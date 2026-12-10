@@ -1,3 +1,4 @@
+import { expect } from "bun:test";
 import * as fs from "fs";
 import * as fsPromises from "node:fs/promises";
 import * as path from "path";
@@ -22,6 +23,19 @@ export function zodInputSchemaOf(tool: { inputSchema: unknown }): z.ZodType {
   const schema = tool.inputSchema;
   if (!(schema instanceof z.ZodType)) throw new Error("Expected a Zod input schema");
   return schema;
+}
+
+/**
+ * A tool's cut of `full` splits no surrogate pair: it holds no lone half (which would reach a
+ * provider request), ends with `note` ("" when the tool reports the cut elsewhere), and the
+ * text before the note is a prefix of `full`.
+ */
+export function expectPairSafeCut(content: string | undefined, full: string, note: string): void {
+  const cut = content ?? "";
+  expect(/\p{Cs}/u.test(cut)).toBe(false);
+  expect(cut.endsWith(note)).toBe(true);
+  expect(cut.length).toBeGreaterThan(note.length);
+  expect(full.startsWith(cut.slice(0, cut.length - note.length))).toBe(true);
 }
 
 export class TestTempDir implements Disposable {

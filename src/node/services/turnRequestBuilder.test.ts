@@ -650,7 +650,7 @@ describe("TurnRequestBuilder model attempt preparation", () => {
         },
       });
       spyOn(providerOptionsModule, "buildProviderOptions").mockReturnValue({
-        openrouter: { reasoning: { enabled: true, effort: "high", exclude: false } },
+        openrouter: { reasoning: { effort: "high" } },
       });
       const prepared = harness.builder.prepareModelAttempt(
         preparationOptions(harness.providerService.getConfig() ?? {}, {
@@ -667,7 +667,7 @@ describe("TurnRequestBuilder model attempt preparation", () => {
       expect(prepared.resolvedOverrides.standard).toEqual({ temperature: 0.7 });
       expect(prepared.providerOptions).toEqual({
         openrouter: {
-          reasoning: { enabled: true, effort: "high", exclude: false, max_tokens: 4096 },
+          reasoning: { effort: "high", max_tokens: 4096 },
         },
       });
     } finally {

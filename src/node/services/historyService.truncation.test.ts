@@ -588,13 +588,13 @@ describe("HistoryService rotation over a crashed foreign truncation", () => {
       }) as typeof fs.rename);
       // skip = 2 reaches the archived epoch. Swallowing the failure as a best-effort rotation
       // error would read without the archive and silently clamp to the boundary-1 epoch.
-      const read = await new HistoryService(h.config).getHistoryFromLatestBoundary(ws, 2);
+      const read = await new HistoryService(h.config).getHistoryFromEarlierBoundary(ws, 2);
       mock.restore();
       expect(race.raced).toBe(true);
       expect(failure === "artifact probe" ? race.probeFailed : renameFailed).toBe(true);
       expect(read.success).toBe(false);
 
-      const retry = await new HistoryService(h.config).getHistoryFromLatestBoundary(ws, 2);
+      const retry = await new HistoryService(h.config).getHistoryFromEarlierBoundary(ws, 2);
       assert(retry.success, retry.success ? "" : retry.error);
       expect(retry.data.map((message) => message.id)).toEqual(allIds);
       expect(await fullIds()).toEqual(allIds);

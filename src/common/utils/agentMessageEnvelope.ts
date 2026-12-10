@@ -236,6 +236,59 @@ export function neutralizeAgentEnvelopeLookalikes(
   return text.replace(RESERVED_TAG_PATTERN, `<$1${LOOKALIKE_TAG_BY_SOURCE[source]}>`);
 }
 
+/**
+ * neutralizeAgentEnvelopeLookalikes over strings the request joins into one, such as a reply's
+ * streamed deltas (replaceAcrossStrings).
+ */
+export function neutralizeAgentEnvelopeLookalikesAcross(
+  texts: readonly string[],
+  source: AgentEnvelopeLookalikeSource
+): string[] {
+  const label = LOOKALIKE_TAG_BY_SOURCE[source];
+  return replaceAcrossStrings(texts, RESERVED_TAG_PATTERN, (slash) => `<${slash}${label}>`);
+}
+
+/**
+ * Each match of `pattern` (global, its first group the close tag's slash) in `texts` joined,
+ * replaced, and the result cut back into as many strings, each keeping its own characters: a
+ * replaced match that spans a cut goes whole into the string where it starts, and a match whose
+ * replacement is itself stays as it was. The request joins an assistant row's adjacent text parts
+ * into one string, and the stream persists a reply one part per delta, so a rename that saw each
+ * part alone would miss a tag the deltas split. One pass over the strings and the matches: a reply
+ * can hold thousands of deltas and tags.
+ */
+export function replaceAcrossStrings(
+  texts: readonly string[],
+  pattern: RegExp,
+  replace: (slash: string) => string
+): string[] {
+  const joined = texts.join("");
+  const renamed = [...joined.matchAll(pattern)]
+    .map((match) => ({
+      start: match.index,
+      end: match.index + match[0].length,
+      tag: match[0],
+      text: replace(match[1]),
+    }))
+    .filter((match) => match.text !== match.tag);
+  // The first joined character not yet placed, the end of the current string, the next match.
+  let at = 0;
+  let end = 0;
+  let next = 0;
+  return texts.map((text) => {
+    end += text.length;
+    let out = "";
+    for (; next < renamed.length && renamed[next].start < end; next += 1) {
+      out += joined.slice(at, renamed[next].start) + renamed[next].text;
+      at = renamed[next].end;
+    }
+    // A match that ran past this string's end leaves `at` beyond it, and slice gives "".
+    out += joined.slice(at, end);
+    at = Math.max(at, end);
+    return out;
+  });
+}
+
 /** The tags the model's own text in a turn must not keep: the wrapper and the user's label. */
 const OWN_TEXT_RENAMED_TAG_PATTERN = new RegExp(
   `<(/?)(?:${ROOT_TAG}|${LOOKALIKE_TAG_BY_SOURCE.user})>`,

@@ -28,7 +28,7 @@ struct SlashCommandsTests {
 
     @Test func commandsComeFirstThenSkillsThenPluginCommands() {
         let all = ids("/")
-        #expect(all.prefix(SlashCommands.builtins.count).allSatisfy { $0.hasPrefix("command:") })
+        #expect(all.prefix(SlashCommands.builtins.filter(\.experiments.isEmpty).count).allSatisfy { $0.hasPrefix("command:") })
         // A skill named like a built-in, and one that is not user-invocable, are not offered.
         #expect(!all.contains("skill:compact"))
         #expect(!all.contains("skill:hidden"))
@@ -62,7 +62,8 @@ struct SlashCommandsTests {
         #expect(clear.replacement == "/clear")
         #expect(clear.available)
         #expect(rows.first { $0.id == "command:compact" }?.replacement == "/compact ")
-        #expect(rows.first { $0.id == "command:fork" }?.available == false)
+        #expect(rows.first { $0.id == "command:side" }?.available == true)
+        #expect(rows.first { $0.id == "command:vim" }?.available == false)
         let review = try #require(rows.first { $0.id == "skill:code-review" })
         #expect(review.display == "/code-review [pr]")
         #expect(review.replacement == "/code-review ")
@@ -96,7 +97,10 @@ struct SlashCommandsTests {
             == .invalid("Invalid model format: \"nope\". Use an alias or provider:model-id."))
         #expect(SlashCommands.parse("/compact -t 0", skills: skills) == .invalid("Unknown command: /compact -t requires a positive number, got 0"))
         #expect(SlashCommands.parse("/compact now", skills: skills) == .invalid("Unknown command: /compact Unexpected argument: now"))
-        #expect(SlashCommands.parse("/fork try this", skills: skills) == .unavailable("/fork is not available in the iOS app."))
+        #expect(SlashCommands.parse("/vim", skills: skills) == .unavailable("/vim is not available in the iOS app."))
+        #expect(SlashCommands.parse("/fast", skills: skills) == .speedToggle(ultrafast: false))
+        #expect(SlashCommands.parse(" /ultrafast ", skills: skills) == .speedToggle(ultrafast: true))
+        #expect(SlashCommands.parse("/fast on now", skills: skills) == .invalid("'on now' is not valid for /fast. Usage: /fast"))
         #expect(SlashCommands.parse("/nope x", skills: skills) == .invalid("Unknown command: /nope x"))
         #expect(SlashCommands.parse("/hidden", skills: skills) == .invalid("Unknown command: /hidden"))
     }
@@ -164,5 +168,27 @@ struct SlashCommandsTests {
         #expect(server.bodies("workspace/truncateHistory") == [["workspaceId": "ws", "percentage": 1]])
         #expect(store.draft.text == "")
         #expect(store.commandNotice?.text == "Chat history cleared")
+        #expect(store.commandNotice?.kind == .success)
+    }
+
+    /// An informational notice (a side chat closed elsewhere) is not a command result: it renders
+    /// as info and leaves the error a failed command left.
+    @Test func anInfoNoticeKeepsTheErrorASuccessNoticeWouldClear() async throws {
+        let server = FakeServer()
+        let store = ChatStore(workspaceId: "ws", client: APIClient(baseURL: URL(string: "http://127.0.0.1:1")!, token: "t"),
+                              call: { try await server.call($0, $1) })
+        server.failures["workspace/truncateHistory"] = APIError.rejected("busy")
+        store.apply(["type": "caught-up", "workspaceId": "ws"])
+        store.draft.setText("/clear")
+        await store.clear(soft: false, typed: "/clear")
+        #expect(store.lastError != nil)
+
+        store.notice("The side chat was closed elsewhere.", kind: .info)
+        #expect(store.commandNotice?.kind == .info)
+        #expect(store.lastError != nil)
+
+        store.notice("Model changed to sonnet")
+        #expect(store.commandNotice?.kind == .success)
+        #expect(store.lastError == nil)
     }
 }

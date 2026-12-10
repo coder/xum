@@ -3,6 +3,7 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 
 import { describe, expect, mock, test } from "bun:test";
+import { describeFailedWorkflowRunRecovery } from "@/common/utils/workflowRetryEligibility";
 import type { ToolExecutionOptions } from "ai";
 import {
   COMPLETED_REPORT_REFETCH_NOTE,
@@ -549,6 +550,44 @@ describe("workflow_run tool", () => {
     const note = WorkflowRunToolResultSchema.parse(result).note;
     expect(note).toContain("pending");
     expect(note).toContain("Do not start another copy");
+  });
+
+  test("a run that failed in the foreground reports how to continue it", async () => {
+    using tempDir = new TestTempDir("test-workflow-run-tool-failed-run-recovery");
+    const scriptPath = await writeWorkflowScript(tempDir.path);
+    const failedRun = createWorkflowRunRecord({ id: "wfr_script_error", status: "failed" });
+    const startWorkflow = mock(
+      async (input: {
+        onRunCreated?: (event: {
+          runId: string;
+          status: "pending";
+          result: null;
+          run: unknown;
+        }) => Promise<void> | void;
+      }) => {
+        await input.onRunCreated?.({
+          runId: failedRun.id,
+          status: "pending",
+          result: null,
+          run: failedRun,
+        });
+        throw new Error("TypeError: cannot read property 'id' of undefined");
+      }
+    );
+    const tool = createWorkflowRunTool({
+      ...createTestToolConfig(tempDir.path, { workspaceId: "workspace-1" }),
+      trusted: true,
+      workflowService: { startWorkflow, getRun: mock(async () => failedRun) },
+    });
+
+    const result = await tool.execute!(
+      { script_path: scriptPath, args: { topic: "workflow tools" }, run_in_background: false },
+      mockToolCallOptions
+    );
+
+    const note = WorkflowRunToolResultSchema.parse(result).note;
+    expect(note).toContain("TypeError: cannot read property 'id' of undefined");
+    expect(note).toContain(describeFailedWorkflowRunRecovery(failedRun));
   });
 
   test("still rejects when foreground start throws before durable creation", async () => {

@@ -100,6 +100,10 @@ private struct WelcomeContent: View {
                     }
                     .secondaryActionStyle()
                 }
+                Button { model.push(.coder(.new), in: .welcome) } label: {
+                    ActionLabel(title: "Connect with Coder", systemImage: "cloud")
+                }
+                .secondaryActionStyle()
                 Button { model.enterDemo() } label: {
                     Text("Try the demo").frame(maxWidth: .infinity)
                 }

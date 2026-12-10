@@ -1474,10 +1474,12 @@ describe("redactSecretLike", () => {
       String.raw`a\tCookie: v1 ` + "\n?sig=[redacted]",
       String.raw`a\tCookie: [redacted] ` + "\n?sig=[redacted]",
     ],
+    // The bracket closes the list's inner `[`, so the list ends at the text's own `]` and takes the
+    // bracket with it: the reader's edit covers the tracked position, which goes.
     [
-      "a reader list that ends at it",
+      "a reader list that holds it",
       String.raw`a\tcookie": [token=?sig=[redacted]`,
-      String.raw`a\tcookie": [redacted]]`,
+      String.raw`a\tcookie": [redacted]`,
     ],
   ])("follows the added bracket past another pass: %s", (_label, text, expected) => {
     const redacted = redactSecretLike(text);
@@ -1603,6 +1605,300 @@ describe("redactSecretLike", () => {
       expect(containsSecretLike(text)).toBe(true);
       expect(addsSecretLike("", text)).toBe(true);
     });
+
+    // A key's value can take a header's name: a quoted value glued to it (`password="` reads to the
+    // quote of `-H "` and on through `Cookie:`), or one unquoted word. The header's value still goes,
+    // through what the shell joins behind its close or to the end of its line.
+    it.each([
+      [
+        "a quoted value from the line above",
+        'password="\ncurl -H "Cookie: sid=prefix","x"SEKRIT https://example.com',
+        "password=[redacted] [redacted] https://example.com",
+      ],
+      [
+        "a quoted value on the header's line",
+        'token=" curl -H "Cookie: sid=a",SEKRIT https://example.com',
+        "token=[redacted] [redacted] https://example.com",
+      ],
+      [
+        "an unquoted word",
+        'password=Cookie: sid=a"SEKRIT\nNext line.',
+        "password=[redacted] [redacted]\nNext line.",
+      ],
+    ])("redacts a cookie header's value when %s takes its name", (_label, text, expected) => {
+      expect(redactSecretLike(text)).toBe(expected);
+    });
+
+    // And a header's value can take a key's name: it reads on past a quote that a value character
+    // follows (`"=`) and stops at the quote behind `password=`, which opens the key's value.
+    it.each([
+      ["a header in a quoted string", '"Cookie:="=password=" SEKRIT', '"Cookie:[redacted]'],
+      [
+        "a curl header argument",
+        'curl -H "Cookie: a"=token=" SEKRIT x',
+        'curl -H "Cookie: [redacted]',
+      ],
+    ])("redacts a key's value when %s takes its name", (_label, text, expected) => {
+      expect(redactSecretLike(text)).toBe(expected);
+    });
+
+    // And a header's value can take another header's name: a quoted value reads on past a quote that
+    // a value character follows (`"C`) and ends at `\n`, the escape of a line break at its depth. The
+    // name stands in raw text behind that quote, so it starts a value of its own, which runs to the
+    // end of the line, and a key's value over both changes nothing.
+    it.each([
+      [
+        "a quoted value",
+        String.raw`x "Cookie: a"Cookie: \nSEKRIT` + "\nNext line.",
+        'x "Cookie: [redacted]\nNext line.',
+      ],
+      [
+        "a value behind a key's open quote",
+        String.raw`password="Cookie: ""Cookie: \nSEKRIT`,
+        "password=[redacted]",
+      ],
+      [
+        "a curl header argument",
+        String.raw`curl -H "Cookie: a"=x"Cookie: \nsid=SEKRIT x`,
+        'curl -H "Cookie: [redacted]',
+      ],
+    ])("redacts the value of a header whose name %s takes", (_label, text, expected) => {
+      expect(redactSecretLike(text)).toBe(expected);
+      expect(containsSecretLike(text)).toBe(true);
+      expect(addsSecretLike("", text)).toBe(true);
+    });
+
+    // A name behind a quote that opens a frame inside the value is the value's own text, and so is a
+    // quoted key: what follows the value's close stays.
+    it.each([
+      [
+        "behind a frame's quote",
+        String.raw`{"cmd": "curl -H \"Cookie: a\"; curl -H \"Cookie: sid=SEKRIT\" x", "ok": 1}`,
+        String.raw`{"cmd": "curl -H \"Cookie: [redacted]\" x", "ok": 1}`,
+      ],
+      ["as a quoted key", `x 'Cookie: a "cookie": "SEKRIT" c' y`, "x 'Cookie: [redacted]' y"],
+    ])("keeps what follows a value that holds a header name %s", (_label, text, expected) => {
+      expect(redactSecretLike(text)).toBe(expected);
+    });
+
+    // The reader also reads the key pass's output, as main's reader did: behind the key's marker, the
+    // quote before the header opens its value, which reads through the escaped line break to the end
+    // of the tool result's JSON string. In the text before the key pass the value ends at the escape.
+    it("redacts a header's value that only the key pass's output shows", () => {
+      const text = String.raw`{"success":true,"output":"password=:'Cookie:\nSEKRIT"}`;
+
+      expect(redactSecretLike(text)).toBe(
+        `{"success":true,"output":"password=[redacted]'Cookie:[redacted]`
+      );
+      expect(containsSecretLike(text)).toBe(true);
+      expect(addsSecretLike("", text)).toBe(true);
+    });
+
+    // In a note escaped twice, the first header's `'` frame reads on through the escaped line break
+    // and ends at the close of the curl argument on the next line.
+    it("redacts the word glued behind a shell argument that a header's value reads on into", () => {
+      const note = `password=:'Cookie: a\ncurl -H 'Cookie: sid=prefix':SEKRIT https://example.com`;
+      const text = JSON.stringify(JSON.stringify(note));
+
+      expect(redactSecretLike(text)).toBe(
+        JSON.stringify(JSON.stringify("password=[redacted] https://example.com"))
+      );
+    });
+
+    // The key pass reads a quoted value across a line break whole, so the break ends no header's
+    // value: behind the key's close the header's value goes on, as main's reader read it behind the
+    // key's marker. Escaped, the break is an escaped one inside the tool result's JSON string.
+    it.each([0, 1, 2])(
+      "redacts a header's value behind a key's quoted value across a line break, escaped %i times",
+      (layers) => {
+        let text = `Cookie: a"password="foo\nbar" SEKRIT\nnext line`;
+        let redacted = "Cookie: [redacted]\nnext line";
+        for (let i = 0; i < layers; i++) {
+          text = JSON.stringify(text);
+          redacted = JSON.stringify(redacted);
+        }
+
+        expect(redactSecretLike(text)).toBe(redacted);
+      }
+    );
+
+    // The key's value can open at the quote that closes a curl argument, an escaped line break
+    // behind it: the shell glues what follows onto the argument, up to the next close. Outside the
+    // argument's double quotes, a single-quoted segment holds its `"` as text: behind `a"b'c"d'`,
+    // the quote after the segment opens the argument again, and the key's value opens at its close.
+    it.each(
+      [`a'`, `a"b'c"d'"`].flatMap((lead) => [0, 1, 2].map((layers) => [lead, layers] as const))
+    )(
+      "redacts a curl cookie's value behind a key's value that opens at its close after %s, escaped %i times",
+      (lead, layers) => {
+        let text = `curl -H "Cookie: ${lead}password="\\nbar" SEKRIT" https://example.com\nnext line`;
+        let redacted = `curl -H "Cookie: [redacted]" https://example.com\nnext line`;
+        for (let i = 0; i < layers; i++) {
+          text = JSON.stringify(text);
+          redacted = JSON.stringify(redacted);
+        }
+
+        expect(redactSecretLike(text)).toBe(redacted);
+      }
+    );
+
+    // Text glued behind a key's quoted value that opens behind the argument's close: the header's
+    // value reads on behind the key's value to the argument's next close, which a glued
+    // double-quoted segment holds, or else to the end of the line, though a shell keeps
+    // ` -o out.txt` as words of their own.
+    it.each(
+      [
+        [`"SEKRITSEKRIT"`, `curl -H "Cookie: [redacted]" -o out.txt\nnext line`],
+        [`'SEKRITSEKRIT'`, `curl -H "Cookie: [redacted]\nnext line`],
+        [`"x"SEKRITSEKRIT`, `curl -H "Cookie: [redacted]\nnext line`],
+        [`""SEKRITSEKRIT`, `curl -H "Cookie: [redacted]\nnext line`],
+        [`\\"SEKRITSEKRIT`, `curl -H "Cookie: [redacted]\nnext line`],
+      ].flatMap(([glue, expected]) => [0, 1, 2].map((layers) => [glue, expected, layers] as const))
+    )(
+      "redacts the word glued as %s behind a key's value outside its argument as %j, escaped %i times",
+      (glue, expected, layers) => {
+        let text = `curl -H "Cookie: a"password="\\nbar"${glue} -o out.txt\nnext line`;
+        for (let i = 0; i < layers; i++) text = JSON.stringify(text);
+        let redacted = redactSecretLike(text);
+        for (let i = 0; i < layers; i++) redacted = JSON.parse(redacted) as string;
+
+        expect(redacted).toBe(expected);
+      }
+    );
+
+    // A header name inside a key's quoted value reads on over the name of a curl cookie behind it,
+    // so only the key pass's output shows that header: its value goes with the word glued to it.
+    it.each(
+      [
+        `password="Cookie: a"curl -H "Cookie: b"":"SEKRITSEKRIT" -o out.txt`,
+        `password="Cookie: a"; curl -H "Cookie: b"":"SEKRITSEKRIT" -o out.txt`,
+      ].flatMap((note) => [0, 1, 2].map((layers) => [note, layers] as const))
+    )(
+      "redacts a curl cookie behind a key's value that holds a header name in %s, escaped %i times",
+      (note, layers) => {
+        let text = `${note}\nnext line`;
+        for (let i = 0; i < layers; i++) text = JSON.stringify(text);
+        let redacted = redactSecretLike(text);
+        for (let i = 0; i < layers; i++) redacted = JSON.parse(redacted) as string;
+
+        expect(redacted).not.toContain("SEKRIT");
+        expect(redacted).toMatch(/^password=\[redacted\].* -o out\.txt\nnext line$/);
+      }
+    );
+
+    // In a single-quoted argument that no `'` closes behind the key's value, the value reads on to
+    // the end of its line, and in a note escaped twice to the end of the text, as main's reader
+    // does: JSON.stringify never escapes `'`, so the argument's quote does not tell how deep the
+    // string around it is, and read at the quote's depth a line break escaped twice is an escaped
+    // backslash and an `n`. Below it, the same curl cookie as above: in the key pass's output the
+    // line above reads on over it once escaped, and its value goes anyway.
+    it.each([
+      [
+        `curl -H 'Cookie: a"b'password='\\nSEKRIT' -o out.txt\nnext line`,
+        `curl -H 'Cookie: [redacted]\nnext line`,
+        `"\\"curl -H 'Cookie: [redacted]`,
+      ],
+      [
+        `curl -H 'Cookie: a"b'password='\\nSEKRIT' -o out.txt\npassword="Cookie: a"curl -H "Cookie: b"":"SEKRITSEKRIT" -o out.txt\nnext line`,
+        `curl -H 'Cookie: [redacted]\npassword=[redacted]" -o out.txt\nnext line`,
+        `"\\"curl -H 'Cookie: [redacted]`,
+      ],
+      // The argument closes behind the header's name, and a key's value opens at the close of a
+      // segment glued behind it (Codex's security review of 7dc597e15): the shared read ends at
+      // the `'` behind the key's value, and main's read of the key pass's output reads on.
+      [
+        `curl -H 'Cookie:''password='\\n'' CorrectHorseBatteryStaple\nnext line`,
+        `curl -H 'Cookie:[redacted]\nnext line`,
+        `"\\"curl -H 'Cookie:[redacted]`,
+      ],
+    ])(
+      "redacts %j in a single-quoted argument as %j, and escaped twice as %j",
+      (raw, redacted, escapedTwice) => {
+        expect(redactSecretLike(raw)).toBe(redacted);
+        expect(redactSecretLike(JSON.stringify(raw))).toBe(JSON.stringify(redacted));
+        expect(redactSecretLike(JSON.stringify(JSON.stringify(raw)))).toBe(escapedTwice);
+      }
+    );
+
+    // Codex's text as a tool result reads it: the value takes the rest of the string.
+    it("redacts a single-quoted curl cookie behind a glued segment's key in a tool result", () => {
+      const redacted = redactSecretLike(
+        JSON.stringify({
+          success: true,
+          output: "curl -H 'Cookie:''password='\\n'' CorrectHorseBatteryStaple",
+        })
+      );
+
+      expect(redacted).not.toContain("CorrectHorse");
+      expect(redacted.startsWith(`{"success":true,"output":"curl -H 'Cookie:[redacted]`)).toBe(
+        true
+      );
+    });
+
+    // A key's quoted value that opens at a quote of the argument's kind: the header's value reads on
+    // behind it to the argument's next close, or to the end of the line, whichever quotes a shell
+    // would pair before it: in and behind single-quoted segments, behind a double-quoted segment in
+    // a single-quoted argument, behind an escaped quote, behind the shell's `'\''`, and behind a
+    // quoted cookie header earlier on the line. Which quotes a shell pairs depends on every quote
+    // before, and a guess that keeps a word keeps a credential (Codex's security reviews of
+    // 3632e6e8a, e4b733bf0 and d707e1665).
+    it.each(
+      [
+        [
+          `curl -H "Cookie: a"b'c"password="\\nbar" SEKRIT'\nnext line`,
+          `curl -H "Cookie: [redacted]\nnext line`,
+        ],
+        [
+          `curl -H "Cookie: a'b"c'd'password="\\nSEKRIT" -o out.txt\nnext line`,
+          `curl -H "Cookie: [redacted]\nnext line`,
+        ],
+        [
+          `curl -H 'Cookie: a'b"c'd"'password='\\nbar' SEKRIT' https://example.com\nnext line`,
+          `curl -H 'Cookie: [redacted]' https://example.com\nnext line`,
+        ],
+        [
+          `curl -H "Cookie: a"\\"password="\\nSEKRIT" -o out.txt\nnext line`,
+          `curl -H "Cookie: [redacted]\nnext line`,
+        ],
+        [
+          `curl -H 'Cookie: a'\\''password='\\nbar' SEKRIT' https://example.com\nnext line`,
+          `curl -H 'Cookie: [redacted]' https://example.com\nnext line`,
+        ],
+        [
+          `curl -H 'Cookie: a\\''password='\\nbar' SEKRIT' https://example.com\nnext line`,
+          `curl -H 'Cookie: [redacted]' https://example.com\nnext line`,
+        ],
+        [
+          `"Cookie:i";'curl -H "Cookie: a"b'c"d'"password="\\nbar" SEKRIT" https://example.com\nnext line`,
+          `"Cookie:[redacted]" https://example.com\nnext line`,
+        ],
+      ].flatMap(([text, redacted]) => [0, 1, 2].map((layers) => [text, redacted, layers] as const))
+    )("redacts %j as %j, escaped %i times", (raw, expected, layers) => {
+      let text = raw;
+      let redacted = expected;
+      for (let i = 0; i < layers; i++) {
+        text = JSON.stringify(text);
+        redacted = JSON.stringify(redacted);
+      }
+
+      expect(redactSecretLike(text)).toBe(redacted);
+    });
+
+    // A header inside a key's quoted value ends with that value, which the key pass takes whole:
+    // the text behind the key's close stays.
+    it.each([0, 1, 2])(
+      "keeps the text behind a key's value across a line break that holds a header, escaped %i times",
+      (layers) => {
+        let text = `password="Cookie: sid=SEKRIT\nbar" and more\nnext line`;
+        let redacted = "password=[redacted] and more\nnext line";
+        for (let i = 0; i < layers; i++) {
+          text = JSON.stringify(text);
+          redacted = JSON.stringify(redacted);
+        }
+
+        expect(redactSecretLike(text)).toBe(redacted);
+      }
+    );
 
     // Behind `[`, `,`, `:` or `=` the quote opens a JSON or list item, whose close ends the value.
     it.each([
@@ -2255,6 +2551,25 @@ describe("redactSecretLike", () => {
       repeated(`\\n${"\\".repeat(31)}nCookie`, 2_500),
     ],
     ["nested cookie list openers", repeated("Cookie: [", 10_000, { tail: "]" })],
+    // Each value takes the next header's name; reading each name's value would cost a scan apiece.
+    ["quoted cookie values that each take the next name", repeated(' "Cookie: a', 10_000)],
+    [
+      "raw names in quoted cookie values, line after line",
+      repeated('"Cookie: a"Cookie: b\n', 6_000),
+    ],
+    [
+      "raw names in quoted cookie values on one line",
+      repeated('x "Cookie: a"b Cookie: c" ', 4_000),
+    ],
+    // Main's read of each value goes on behind the key's marker, past where the shared read ends.
+    [
+      "single-quoted curl cookies whose keys open at a glued segment's close",
+      repeated(String.raw`curl -H 'Cookie:''password='\n'' x `, 3_000),
+    ],
+    [
+      "curl cookies in a JSON string that each take the next name",
+      repeated(String.raw`curl -H \"Cookie: a\"; `, 4_000, { head: '{"c": "', tail: '"}' }),
+    ],
     ["a key and a run of markers", repeated("[redacted]", 5_000, { head: "token=", tail: "x" })],
     ["a key and markers each with a tail", repeated("[redacted]x", 5_000, { head: "token=" })],
     ["keys that each hold a marker and a tail", repeated("token=[redacted]x ", 4_000)],

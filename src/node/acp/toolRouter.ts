@@ -7,6 +7,7 @@ import type {
 } from "@agentclientprotocol/sdk";
 import { BASH_DEFAULT_TIMEOUT_SECS } from "@/common/constants/toolLimits";
 import type { RuntimeMode } from "@/common/types/runtime";
+import { validateFileSize } from "@/node/services/tools/fileCommon";
 import { handleStringReplace } from "@/node/services/tools/file_edit_replace_shared";
 
 // Defined locally while ACP capability negotiation modules are developed.
@@ -365,6 +366,15 @@ export class ToolRouter {
       timeoutSecs,
       toolName
     );
+    // The editor's text never passes the runtime's size check, and the replace's line-break view
+    // takes memory for each lone break, so the runtime's file size cap applies here too (Codex
+    // security review: an 8 MiB file of lone breaks took 1.35 s and +125 MiB RSS).
+    const sizeValidation = validateFileSize({
+      size: Buffer.byteLength(readResponse.content, "utf8"),
+    });
+    if (sizeValidation) {
+      return { success: false, error: sizeValidation.error };
+    }
     const replaceResult = handleStringReplace(
       {
         path,

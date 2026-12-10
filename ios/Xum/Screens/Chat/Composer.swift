@@ -8,14 +8,21 @@ import UniformTypeIdentifiers
 /// on regular width.
 struct Composer: View {
     @Binding var text: String
-    /// The caret, for the inline `$skill` menu.
+    /// The caret, for the inline `$skill` and `@file` menus.
     var selection: Binding<TextSelection?>?
     @Binding var agent: String
     @Binding var modelId: String
     @Binding var thinking: ThinkingLevel
     var agents: [AgentDescriptor]?
+    /// The auto model routing experiment is on and Auto is the model dimension's pick: the chip
+    /// reads Auto and the picker pins its row (ModelSelector's trigger).
+    var autoRouting = false
+    var autoActive = false
+    var onPickAuto: (() -> Void)?
     var placeholder: String
     var isStreaming: Bool
+    /// A command's request is in flight (the web's sending state): Send waits and shows it.
+    var sending = false
     var contextFraction: Double?
     /// False while the chat cannot take a send yet (transcript or models still loading).
     var ready = true
@@ -29,17 +36,32 @@ struct Composer: View {
     /// A pick: how many files it holds and how to read them (photos load for a while).
     var onPick: ((Int, @escaping @MainActor () async -> [PickedFile]) -> Void)?
     var onRemoveAttachment: (String) -> Void = { _ in }
+    /// Review notes attached from the Changes tab, sent before the text.
+    var reviews: [ReviewNote] = []
+    var onDetachReview: (String) -> Void = { _ in }
+    var onDeleteReview: (String) -> Void = { _ in }
     var onSend: () -> Void
     /// The web's long-press choice on Send: queue for after the turn instead of after the step.
     var onSendAfterTurn: (() -> Void)?
     var onStop: () -> Void
-    /// Each change focuses the field (the plan card's Revise).
-    var focusRequest = 0
-    /// A sheet covers the composer. Its focus must end with the sheet's arrival: SwiftUI keeps
-    /// it otherwise, and the keyboard comes back over the sheet when a menu there opens.
-    var covered = false
+    /// Set while a sent message is open for editing: the banner's Cancel (Escape on a keyboard).
+    var onCancelEdit: (() -> Void)?
+    /// Focus asks for the field (the plan card's Revise), blur ends its focus: a tap elsewhere
+    /// in the chat, or a sheet's arrival. SwiftUI keeps a covered field's focus, and the
+    /// keyboard came back over the sheet when a menu there opened.
+    var focusRequester: ComposerFocusRequester?
     /// The context ring opens the workspace's Stats.
     var onContext: (() -> Void)?
+    /// Nil hides the model popover's speed rows (this model's route has no Fast mode).
+    var onPickSpeed: ((String) -> Void)? = nil
+    var ultrafast = false
+    var shownTier: String? = nil
+    /// Nil hides the model popover's Pro row (this model's route cannot send Pro).
+    var onPickPro: (() -> Void)? = nil
+    var proActive = false
+    /// A deliberate thinking tap (picker slider or segments) marks the chat's thinking pick;
+    /// the clamp a model row applies is not a pick (issue #8502 item 4).
+    var onPickThinking: (() -> Void)? = nil
 
     @Environment(AppModel.self) private var app
     @Environment(\.horizontalSizeClass) private var sizeClass
@@ -50,17 +72,21 @@ struct Composer: View {
     @State private var photoItems: [PhotosPickerItem] = []
 
     private var canSend: Bool {
-        ready && hasContent && processingAttachments == 0
+        ready && hasContent && processingAttachments == 0 && !sending
     }
 
     private var hasContent: Bool {
-        !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !attachments.isEmpty
+        !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !attachments.isEmpty || !reviews.isEmpty
     }
 
     private var regular: Bool { sizeClass == .regular }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
+            if let onCancelEdit { editBanner(onCancel: onCancelEdit) }
+            if !reviews.isEmpty {
+                ComposerReviewStrip(reviews: reviews, onDetach: onDetachReview, onDelete: onDeleteReview)
+            }
             if !attachments.isEmpty || processingAttachments > 0 {
                 ComposerAttachmentStrip(attachments: attachments, processing: processingAttachments, onRemove: onRemoveAttachment)
             }
@@ -74,21 +100,23 @@ struct Composer: View {
                     agentChip
                     field.padding(.horizontal, 6)
                     // The field gives up width first: the chip keeps the whole model name.
-                    modelChip(full: true, showsLevel: true)
+                    modelChip(full: true)
                     contextRing
                     attachButton
                     actionButtons
                 }
             } else {
                 field
-                // The model name reads in full whenever the row has room for it; only a row too
-                // narrow for the whole name truncates it.
-                // The level's word goes before the name truncates.
+                // One bar for roomy rows (full model name), one tight fallback: the thinking level
+                // always stays (the web ThinkingSelector keeps the label visible at every width)
+                // while the name truncates first (the web ModelSelector truncates the model label
+                // before the level, #8502). ViewThatFits measures candidates at their ideal
+                // widths, so a truncating-name rung cannot win by measuring smaller; when no rung
+                // fits, the last child renders under the real proposal and its compressible name
+                // truncates while the fixedSize level survives.
                 ViewThatFits(in: .horizontal) {
-                    controlBar(fullModelName: true, tight: false, showsLevel: true)
-                    controlBar(fullModelName: true, tight: true, showsLevel: true)
-                    controlBar(fullModelName: true, tight: true, showsLevel: false)
-                    controlBar(fullModelName: false, tight: true, showsLevel: false)
+                    controlBar(fullModelName: true, tight: false)
+                    controlBar(fullModelName: false, tight: true)
                 }
                 // The control bar reaches 8 pt into the composer's leading padding (the package's
                 // `.k-c2-bar { margin-left: -8px }`), which keeps "Opus 5.5" whole at 393 pt.
@@ -97,8 +125,9 @@ struct Composer: View {
         }
         .padding(.init(top: 12, leading: 14, bottom: 8, trailing: 10))
         .glassRect(26)
-        .onChange(of: focusRequest) { focused = true }
-        .onChange(of: covered) { if covered { focused = false } }
+        .onChange(of: focusRequester?.requests ?? ComposerFocusRequests()) { old, new in
+            if let focus = ComposerFocusRequests.resolve(from: old, to: new) { focused = focus }
+        }
         .photosPicker(isPresented: $showPhotos, selection: $photoItems, maxSelectionCount: 10, matching: .images)
         .onChange(of: photoItems) { _, items in
             guard !items.isEmpty else { return }
@@ -112,6 +141,21 @@ struct Composer: View {
         }
     }
 
+    private func editBanner(onCancel: @escaping () -> Void) -> some View {
+        HStack(spacing: 6) {
+            Image(systemName: "pencil")
+                .font(.system(size: 12, weight: .semibold))
+            Text("Editing message")
+                .textStyle(.caption)
+            Spacer(minLength: 8)
+            Button("Cancel", action: onCancel)
+                .textStyle(.caption)
+                .fontWeight(.semibold)
+                .keyboardShortcut(.escape, modifiers: [])
+        }
+        .foregroundStyle(XumColor.warning)
+    }
+
     private var field: some View {
         textField
             .textStyle(.body)
@@ -121,6 +165,7 @@ struct Composer: View {
             .focused($focused)
             .frame(minHeight: oneRow ? ComposerMetrics.roundButton : nil)
             .modifier(PasteImages(enabled: onPick != nil, attach: attach))
+            .background(PlainPunctuation(plain: text.hasPrefix("/")))
     }
 
     @ViewBuilder private var textField: some View {
@@ -179,10 +224,10 @@ struct Composer: View {
     }
 
     /// `tight` narrows the gaps and chip padding first, so the model name truncates last.
-    private func controlBar(fullModelName: Bool, tight: Bool, showsLevel: Bool) -> some View {
+    private func controlBar(fullModelName: Bool, tight: Bool) -> some View {
         HStack(spacing: tight ? ComposerMetrics.spacing - 2 : ComposerMetrics.spacing) {
             agentChip
-            modelChip(full: fullModelName, showsLevel: showsLevel)
+            modelChip(full: fullModelName)
             Spacer(minLength: 0)
             contextRing
             attachButton
@@ -192,14 +237,26 @@ struct Composer: View {
     }
 
     /// One chip for the model and its thinking level, as in the Coder app.
-    private func modelChip(full: Bool, showsLevel: Bool) -> some View {
+    private func modelChip(full: Bool) -> some View {
         let level = ThinkingPolicy.clamp(thinking, for: modelId)
+        let label = autoRouting && autoActive ? "Auto" : ModelName.display(modelId)
+        let speed = shownTier == "priority" ? "fast mode" : ultrafast && shownTier == "ultrafast" ? "ultrafast mode" : nil
         return Button { showModels = true } label: {
             HStack(spacing: 5) {
-                Text(ModelName.display(modelId)).lineLimit(1).truncationMode(.tail)
+                Text(label).lineLimit(1).truncationMode(.tail)
                     .fixedSize(horizontal: full, vertical: false)
                 EffortBars(fraction: EffortBars.fraction(of: level))
-                if showsLevel { Text(level.shortLabel).fixedSize() }
+                Text(level.shortLabel).fixedSize()
+                if proActive {
+                    // The web chip's data-thinking-pro-status badge.
+                    Text("PRO")
+                        .textStyle(.meta)
+                        .foregroundStyle(XumColor.contentSecondary)
+                        .padding(.horizontal, 4)
+                        .overlay(RoundedRectangle(cornerRadius: 3).strokeBorder(XumColor.border, lineWidth: 1))
+                        .accessibilityHidden(true)
+                }
+                SpeedGlyph(shownTier: shownTier, ultrafast: ultrafast)
                 Image(systemName: "chevron.down")
                     .font(.system(size: 9, weight: .bold))
                     .foregroundStyle(XumColor.contentSecondary)
@@ -209,10 +266,17 @@ struct Composer: View {
         }
         .buttonStyle(.plain)
         .frame(minWidth: 64)
-        .accessibilityLabel("Model: \(ModelName.display(modelId)), thinking \(level.label)")
+        .accessibilityLabel("Model: \(label), thinking \(level.label)\(proActive ? ", pro mode" : "")\(speed.map { ", \($0)" } ?? "")")
         .popover(isPresented: $showModels, arrowEdge: .bottom) {
             ModelPicker(modelId: $modelId, thinking: $thinking, catalog: app.composerModels, hidden: app.composerHiddenModels,
-                        defaultModel: app.defaultModel)
+                        defaultModel: app.defaultModel, autoRouting: autoRouting, autoActive: autoActive,
+                        onPickAuto: {
+                            onPickAuto?()
+                            showModels = false
+                        },
+                        onPickModel: { showModels = false },
+                        onPickSpeed: onPickSpeed, ultrafast: ultrafast, shownTier: shownTier,
+                        onPickPro: onPickPro, proActive: proActive, onPickThinking: onPickThinking)
                 .presentationCompactAdaptation(.popover)
         }
     }
@@ -257,23 +321,65 @@ struct Composer: View {
             .buttonStyle(.plain)
             .accessibilityLabel("Stop the agent")
         }
-        if !isStreaming || hasContent {
+        if !isStreaming || hasContent || sending {
             Button(action: onSend) {
-                Image(systemName: "arrow.up")
-                    .composerRoundButton(prominent: true)
+                Group {
+                    if sending { ProgressView().tint(XumColor.contentInvert).controlSize(.small) } else { Image(systemName: "arrow.up") }
+                }
+                .composerRoundButton(prominent: true)
             }
             .buttonStyle(.plain)
             .disabled(!canSend)
-            .opacity(canSend ? 1 : 0.32)
+            .opacity(canSend || sending ? 1 : 0.32)
             .keyboardShortcut(.return, modifiers: .command)
             .contextMenu {
-                if canSend, let onSendAfterTurn {
+                if canSend, onCancelEdit == nil, let onSendAfterTurn {
                     Button(QueuedMessage.DispatchMode.toolEnd.menuLabel, action: onSend)
                     Button(QueuedMessage.DispatchMode.turnEnd.menuLabel, action: onSendAfterTurn)
                 }
             }
-            .accessibilityLabel("Send")
+            .accessibilityLabel(sending ? "Sending" : "Send")
         }
+    }
+}
+
+/// Smart Punctuation off while the text is a slash command, so `--turns` and `"quoted"` stay as
+/// typed. SwiftUI has no modifier for it: this finds the field's UITextView, the nearest one
+/// above the marker.
+private struct PlainPunctuation: UIViewRepresentable {
+    var plain: Bool
+
+    func makeUIView(context: Context) -> UIView {
+        let view = UIView()
+        view.isUserInteractionEnabled = false
+        return view
+    }
+
+    func updateUIView(_ view: UIView, context: Context) {
+        let plain = plain
+        // The marker joins the hierarchy after this update returns.
+        DispatchQueue.main.async {
+            var ancestor = view.superview
+            while let current = ancestor {
+                if let field = Self.textView(in: current) {
+                    let dashes: UITextSmartDashesType = plain ? .no : .default
+                    let quotes: UITextSmartQuotesType = plain ? .no : .default
+                    guard field.smartDashesType != dashes || field.smartQuotesType != quotes else { return }
+                    field.smartDashesType = dashes
+                    field.smartQuotesType = quotes
+                    // The keyboard reads the traits when the field gains focus.
+                    if field.isFirstResponder { field.reloadInputViews() }
+                    return
+                }
+                ancestor = current.superview
+            }
+        }
+    }
+
+    private static func textView(in view: UIView) -> UITextView? {
+        if let field = view as? UITextView { return field }
+        for child in view.subviews { if let field = textView(in: child) { return field } }
+        return nil
     }
 }
 

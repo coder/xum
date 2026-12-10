@@ -39,7 +39,9 @@ enum ChatRole: String, Sendable { case user, assistant, system }
 /// Compaction rows: the `/compact` request (a user row whose text is the long summarization
 /// prompt) and the summary that replaces the history before it.
 enum CompactionKind: Hashable, Sendable {
-    case request(command: String)
+    /// `parsed` is `muxMetadata.parsed` (model, maxOutputTokens, followUpContent): the settings a
+    /// failed compaction is retried with (the web's retryWithCompaction keeps them).
+    case request(command: String, parsed: JSONValue?)
     /// `source` is the server's `compacted` value: "user", "idle", "heartbeat" (or "auto").
     case summary(source: String)
 }
@@ -64,10 +66,21 @@ struct ChatMessage: Identifiable, Hashable, Sendable {
     var answersQuestionIds: [String] = []
     /// The turn ended on an error (`metadata.error`, or a live `stream-error`).
     var failure: StreamFailure?
+    /// The row's original `muxMetadata` (skill and slash-command refs), kept so a retry can
+    /// re-send them (the web's buildFollowUpFromSource preserves the skill metadata).
+    var muxMetadata: JSONValue?
     /// The turn was cut short (`metadata.partial`, or a `stream-abort`).
     var isPartial = false
     /// A machine-authored row's presentation (sub-agent report, wake, nudge, peer message).
     var special: SpecialMessage?
+    /// A local row for this send, shown until the server's row for it arrives.
+    var sendingId: String?
+    /// A refine summary row's staged proposal (`muxMetadata.stagedSetHash`), which /refine apply approves.
+    var refineStagedSetHash: String?
+    /// What Edit puts back in the composer; nil for a row that cannot be edited.
+    var editText: String?
+    /// Review notes the message carries (`muxMetadata.reviews`), shown as cards, not as its text.
+    var reviews: [JSONValue] = []
 
     var text: String {
         parts.compactMap { if case .text(_, let t) = $0 { return t }; return nil }.joined()
@@ -85,10 +98,15 @@ struct AttachedFile: Hashable, Sendable {
 extension AttachedFile {
     init?(part: JSONValue) {
         guard part["type"]?.string == "file" else { return nil }
-        mediaType = part["mediaType"]?.string ?? ""
-        name = part["filename"]?.string ?? (mediaType.hasPrefix("image/") ? "Image" : "File")
-        url = part["url"]?.string
+        let mediaType = part["mediaType"]?.string ?? ""
+        self.init(name: part["filename"]?.string ?? Self.unnamed(mediaType), mediaType: mediaType, url: part["url"]?.string)
     }
+
+    init(_ part: FilePart) {
+        self.init(name: part.filename ?? Self.unnamed(part.mediaType), mediaType: part.mediaType, url: part.url)
+    }
+
+    private static func unnamed(_ mediaType: String) -> String { mediaType.hasPrefix("image/") ? "Image" : "File" }
 
     var isImage: Bool { mediaType.hasPrefix("image/") && url != nil }
     var filePart: FilePart? { url.map { FilePart(url: $0, mediaType: mediaType, filename: name) } }
@@ -111,7 +129,8 @@ struct QueuedMessage: Equatable, Sendable {
     var id: String
     var text: String
     var fileParts: [FilePart]
-    var reviewCount: Int
+    /// ReviewNoteData, as sent: Edit puts them back in the composer.
+    var reviews: [JSONValue]
     var sendIds: [String]
     var dispatchMode: DispatchMode
     var isCompaction: Bool
@@ -125,7 +144,7 @@ struct QueuedMessage: Equatable, Sendable {
         guard !texts.isEmpty || !parts.isEmpty || !reviews.isEmpty else { return nil }
         text = ev["displayText"]?.string ?? ""
         fileParts = parts
-        reviewCount = reviews.count
+        self.reviews = reviews
         sendIds = (ev["sendIds"]?.array ?? []).compactMap(\.string)
         dispatchMode = DispatchMode(rawValue: ev["queueDispatchMode"]?.string ?? "") ?? .toolEnd
         isCompaction = ev["hasCompactionRequest"]?.bool == true
@@ -140,7 +159,7 @@ struct QueuedMessage: Equatable, Sendable {
 
     /// What the card shows: review blocks are left out when the message carries reviews.
     var preview: String {
-        let shown = reviewCount > 0
+        let shown = !reviews.isEmpty
             ? text.replacing(/<review>[\s\S]*?<\/review>\s*/, with: "").replacing(/<artifact_annotation\b[^>]*>[\s\S]*?<\/artifact_annotation>\s*/, with: "")
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             : text
@@ -229,6 +248,7 @@ final class ChatStore {
             return rowStorage
         }
         set {
+            if !keepsRowPositions { rowPositions = nil }
             if holdsRowUpdates {
                 rowStorage = newValue
             } else {
@@ -238,6 +258,7 @@ final class ChatStore {
         }
         _modify {
             access(keyPath: \.rows)
+            if !keepsRowPositions { rowPositions = nil }
             if holdsRowUpdates {
                 yield &rowStorage
             } else {
@@ -249,6 +270,11 @@ final class ChatStore {
         }
     }
     @ObservationIgnored private var rowStorage: [ChatMessage] = []
+    /// Where each message ID sits in `rows`. A replay looks every row up, and scanning `rows` for
+    /// it made opening a long chat quadratic. Any change to `rows` but `upsert` and `mutate`
+    /// drops it, and the next lookup rebuilds it.
+    @ObservationIgnored private var rowPositions: [String: Int]?
+    @ObservationIgnored private var keepsRowPositions = false
     private var holdsRowUpdates: Bool { !caughtUp && !replayFailed }
     private func publishReplay() {
         withMutation(keyPath: \.rows) {}
@@ -256,20 +282,28 @@ final class ChatStore {
     }
     private(set) var heldTranscript: [ChatMessage]? { didSet { transcriptChanged() } }
     var messages: [ChatMessage] { heldTranscript ?? rows }
+    /// Sends that start a turn, shown after `messages` from the tap until their rows arrive: on a
+    /// slow link the row can come seconds after the composer clears.
+    private(set) var sendingMessages: [ChatMessage] = []
+    /// Sends whose rows a replay brought before it caught up: their local rows go at `caught-up`,
+    /// when the replay is on screen.
+    @ObservationIgnored private var replayedSendIds: Set<String> = []
+    /// New-chat first messages still being sent outside the draft (AppModel.startFirstSend).
+    @ObservationIgnored private var firstSendIds: Set<String> = []
 
     /// `messages` for readers that do not show streamed text (open questions, plans, todos, the
     /// inspected call): it changes with every event except text and reasoning deltas, so their
     /// views do not re-render on each delta.
     var structuralMessages: [ChatMessage] {
         _ = structureVersion
-        return untrackedMessages
+        // Read untracked, and never kept: a kept copy shared the rows' buffer, so the next change
+        // to `rows` copied every row, once per replayed event.
+        return heldTranscript ?? rowStorage
     }
     private(set) var structureVersion = 0
-    @ObservationIgnored private var untrackedMessages: [ChatMessage] = []
     @ObservationIgnored private var applyingTextDelta = false
 
     private func transcriptChanged() {
-        untrackedMessages = heldTranscript ?? rows
         if !applyingTextDelta, !holdsRowUpdates { structureVersion &+= 1 }
     }
     /// A transcript is on screen: the first replay caught up, or a reconnect keeps the last one.
@@ -283,6 +317,9 @@ final class ChatStore {
     /// still the outcome; a local error (a refused send, the first message) is not replayed.
     private var lastErrorFromStream = false
     private(set) var contextTokens: Int?
+    private var streamUsage: (messageId: String, usage: ModelUsage)?
+    /// The running turn's cumulative usage (the web's liveCostUsage); nil once the turn ends.
+    var liveUsage: ModelUsage? { streamUsage.flatMap { $0.messageId == streamingMessageId ? $0.usage : nil } }
     private(set) var hasQueued = false
     private(set) var queued: QueuedMessage?
     /// The last queued action's failure, shown on the card it belongs to.
@@ -297,17 +334,30 @@ final class ChatStore {
 
     private var client: APIClient
     private var task: Task<Void, Never>?
+    @ObservationIgnored private let clock: StreamClock
+    @ObservationIgnored private let stream: WatchedStream
     /// The composer's draft and its sends (the web client's DraftStore, for this workspace).
     let draft: ComposerDraft
     /// Unary calls of the composer actions (a test answers them).
     private let call: ComposerDraft.Call
 
-    init(workspaceId: String, client: APIClient, call injected: ComposerDraft.Call? = nil) {
+    init(workspaceId: String, client: APIClient, call injected: ComposerDraft.Call? = nil, clock: StreamClock = .live) {
         self.workspaceId = workspaceId
         self.client = client
+        self.clock = clock
+        stream = WatchedStream(clock: clock)
         call = injected ?? { try await client.call($0, $1) }
         draft = injected.map { ComposerDraft(workspaceId: workspaceId, call: $0) } ?? ComposerDraft(workspaceId: workspaceId, client: client)
         draft.onNotAccepted = { [weak self] reason, sendId in self?.reportNotSent(reason, sendId: sendId) }
+        draft.onUnconfirmed = { [weak self] sendIds in
+            // Nothing is in flight for it: the status line must not stay on "Starting…".
+            if let self, let id = startingSendId, sendIds.contains(id) { endStartingTurn() }
+        }
+        draft.onReturned = { [weak self] sendIds in
+            guard let self else { return }
+            if let id = startingSendId, sendIds.contains(id) { endStartingTurn() }
+            dropSending(Array(sendIds))
+        }
     }
 
     /// A turn is running: streaming, or still being prepared (runtime startup on SSH or Coder can
@@ -460,10 +510,12 @@ final class ChatStore {
     }
 
     private func run() async {
+        let watchdog = clock.watchdog { [weak self] in self?.checkStream() }
+        defer { watchdog.cancel() }
         while !Task.isCancelled {
             var fresh = true
             do {
-                for try await ev in client.subscribe("workspace/onChat", ["workspaceId": .string(workspaceId), "mode": ["type": "full"]]) {
+                for try await ev in stream.attach(client.subscribe("workspace/onChat", ["workspaceId": .string(workspaceId), "mode": ["type": "full"]])) {
                     // Reset on the first event, not before subscribing: while the server is away
                     // the last transcript, docks and turn state stay on screen.
                     if fresh {
@@ -485,16 +537,24 @@ final class ChatStore {
                 connectionError = error.localizedDescription
             }
             if Task.isCancelled { return }
+            stream.detach()
             reconnectAttempt += 1
             let delay = ReconnectBackoff.delay(attempt: reconnectAttempt)
             nextAttemptAt = Date().addingTimeInterval(TimeInterval(delay))
-            let s = Task { _ = try? await Task.sleep(nanoseconds: UInt64(delay) * 1_000_000_000) }
+            let s = Task { [clock] in await clock.sleep(.seconds(delay)) }
             sleeper = s
             await s.value
             // The sleeper does not inherit cancellation: a stopped run must not clear the countdown of the run after it.
             if Task.isCancelled { return }
             nextAttemptAt = nil
         }
+    }
+
+    /// Ends a subscription that has been silent for longer than the server's heartbeats allow,
+    /// so the run reconnects and replays what it missed. Runs every `StreamWatchdog.checkInterval`
+    /// and when the app returns to the foreground, where the wait would otherwise still be ahead.
+    func checkStream() {
+        stream.endIfSilent()
     }
 
     /// The connection dock's Try Now: ends the wait before the next attempt.
@@ -520,6 +580,7 @@ final class ChatStore {
         // Another client may have retried or truncated the failed turn while this one was away.
         if lastErrorFromStream { lastError = nil }
         rows = []
+        evidence.removeAll()
         replayedFailures = [:]
         answeredQuestionIds = sentAnswers
         sandboxApprovals = []
@@ -591,6 +652,7 @@ final class ChatStore {
 
     func apply(_ ev: JSONValue) {
         applyEvent(ev)
+        if caughtUp, ["caught-up", "stream-end", "stream-abort", "stream-error", "error"].contains(ev["type"]?.string) { settleSending() }
         updateTurnClock(start: ev["type"]?.string == "stream-start" ? date(ev["startTime"]) : nil)
     }
 
@@ -628,10 +690,13 @@ final class ChatStore {
             } else if let first = rows.first {
                 hasOlder = (first.historySequence ?? 0) > 0
             }
+            recaptureEdit()
         case "stream-lifecycle":
             let phase = ev["phase"]?.string
             lifecyclePhase = phase
-            preparing = phase == "preparing"
+            // The server reports `streaming` just before `stream-start`: until it arrives the turn
+            // is still starting, or the chat looks idle for a frame (#8346).
+            preparing = phase == "preparing" || (phase == "streaming" && streamingMessageId == nil)
             if phase == "preparing" || phase == "streaming" || caughtUp { startingSendArrived() }
             if phase != nil, phase != "preparing", !startingTurn { awaitingStart = false }
             if phase == "interrupted" || phase == "failed" || phase == "idle" { runtimeDetail = nil }
@@ -653,9 +718,11 @@ final class ChatStore {
                 m.compaction = .summary(source: autoCompacting ? "auto" : "user")
             }
             upsert(m)
+            evidence.streamStarted(id: id, historySequence: ev["historySequence"])
             streamingMessageId = id
             startingSendArrived()
             awaitingStart = false
+            preparing = false
             runtimeDetail = nil
             autoRetry = nil
             lastAbortReason = nil
@@ -746,6 +813,7 @@ final class ChatStore {
                 if let ctx = ev["metadata"]?["contextUsage"]?["inputTokens"]?.int { contextTokens = ctx }
                 if m.reasoningStartedAt != nil, m.reasoningEndedAt == nil { m.reasoningEndedAt = Date() }
             }
+            evidence.streamEnded(ev, aborted: false)
             if streamingMessageId == ev["messageId"]?.string { streamingMessageId = nil }
             autoRetry = nil
             draft.onSendEvent()
@@ -789,6 +857,7 @@ final class ChatStore {
                 m.isPartial = true
                 m.parts = Self.interruptingRunningTools(m.parts)
             }
+            evidence.streamEnded(ev, aborted: true)
             if streamingMessageId == ev["messageId"]?.string { streamingMessageId = nil }
         case "auto-retry-abandoned":
             autoRetry = AutoRetryStatus(event: ev)
@@ -797,7 +866,7 @@ final class ChatStore {
         case "stream-error", "error":
             let failure = StreamFailure(message: ev["error"]?.string ?? "Stream failed", type: ev["errorType"]?.string ?? "unknown")
             if let id = ev["messageId"]?.string {
-                if !caughtUp, !rows.contains(where: { $0.id == id }) {
+                if !caughtUp, position(of: id) == nil {
                     // A replay sends the turn's error before the history: its row comes later.
                     replayedFailures[id] = failure
                 } else {
@@ -817,10 +886,14 @@ final class ChatStore {
             preparing = false
         case "usage-delta":
             if let n = ev["usage"]?["inputTokens"]?.int { contextTokens = n }
+            if let id = ev["messageId"]?.string, let u = ev["cumulativeUsage"], let model = position(of: id).flatMap({ rows[$0].model }) {
+                streamUsage = (id, ModelUsage(model: model, streamUsage: u, providerMetadata: ev["cumulativeProviderMetadata"]))
+            }
         case "delete":
             let seqs = Set((ev["historySequences"]?.array ?? []).compactMap(\.int))
             let deleted = rows.filter { $0.historySequence.map(seqs.contains) ?? false }
             rows.removeAll { $0.historySequence.map(seqs.contains) ?? false }
+            evidence.remove(sequences: seqs)
             // An edited or truncated answer reopens its question.
             answeredQuestionIds.subtract(deleted.flatMap(\.answersQuestionIds))
             sentAnswers.subtract(deleted.flatMap(\.answersQuestionIds))
@@ -831,6 +904,7 @@ final class ChatStore {
             if queuedActionError?.queuedId != queued?.id { queuedActionError = nil }
             let queuedIds = (ev["sendIds"]?.array ?? []).compactMap(\.string)
             if let id = startingSendId, queuedIds.contains(id) { startingSendArrived() }
+            dropSending(queuedIds)
             draft.onQueuedSends(queuedIds)
         default:
             break
@@ -843,11 +917,20 @@ final class ChatStore {
             let rowIds = ids.compactMap(\.string)
             if let id = startingSendId, rowIds.contains(id) { startingSendArrived() }
             if caughtUp { draft.onSendEvent(rowSendIds: rowIds) }
+            // In the step that adds the row, so the transcript swaps one for the other.
+            if !holdsRowUpdates {
+                dropSending(rowIds)
+            } else if !sendingMessages.isEmpty {
+                replayedSendIds.formUnion(rowIds)
+            }
         }
+        evidence.record(ev)
         guard let m = persistedMessage(ev) else { return }
-        if m.parts.isEmpty, m.role == .assistant, rows.contains(where: { $0.id == m.id }) { return }
+        let i = position(of: m.id)
+        if m.parts.isEmpty, m.role == .assistant, i != nil { return }
         var merged = m
-        if let existing = rows.first(where: { $0.id == m.id }) {
+        if let i {
+            let existing = rows[i]
             merged.isStreaming = existing.isStreaming && streamingMessageId == m.id
             merged.reasoningStartedAt = existing.reasoningStartedAt
             merged.reasoningEndedAt = existing.reasoningEndedAt
@@ -880,15 +963,25 @@ final class ChatStore {
             if m.isPartial || m.failure != nil, caughtUp, id != streamingMessageId { m.parts = Self.interruptingRunningTools(m.parts) }
         }
         m.answersQuestionIds = answered
+        if role == .user { m.reviews = meta?["muxMetadata"]?["reviews"]?.array ?? [] }
+        m.muxMetadata = meta?["muxMetadata"]
+        if muxType == "refine-summary", let hash = meta?["muxMetadata"]?["stagedSetHash"]?.string, !hash.isEmpty { m.refineStagedSetHash = hash }
         if !isCompactionRequest { m.special = SpecialMessage.classify(role: roleS, text: m.text, meta: meta) }
         if role == .assistant, let ctx = meta?["contextUsage"]?["inputTokens"]?.int { contextTokens = ctx }
         if isCompactionRequest {
             let raw = meta?["muxMetadata"]?["commandPrefix"]?.string ?? meta?["muxMetadata"]?["rawCommand"]?.string
-            m.compaction = .request(command: raw.map(ChatFormat.firstLine) ?? "/compact")
+            m.compaction = .request(command: raw.map(ChatFormat.firstLine) ?? "/compact", parsed: meta?["muxMetadata"]?["parsed"])
         } else if role == .assistant, let c = meta?["compacted"], c.bool != false, !c.isNull {
             m.compaction = .summary(source: c.string ?? "user")
         } else if role == .assistant, muxType == "compaction-summary" {
             m.compaction = .summary(source: "user")
+        }
+        // chatEditing.ts canEditDisplayedUserMessage: a machine-authored row, plan-review
+        // feedback (re-sent through its own route) and command output are not the user's text.
+        if role == .user, m.special == nil, m.compaction == nil, m.historySequence != nil, muxType != "plan-review",
+           !(m.text.hasPrefix("<local-command-stdout>") && m.text.hasSuffix("</local-command-stdout>")) {
+            let raw = muxType == "normal" || muxType == "agent-skill" ? meta?["muxMetadata"]?["rawCommand"]?.string : nil
+            m.editText = raw ?? ReviewNote.typedText(m.text, reviews: m.reviews)
         }
         return m
     }
@@ -906,27 +999,51 @@ final class ChatStore {
             // A replay that began meanwhile rebuilt the rows: this page no longer joins the oldest one.
             guard rows.first?.id == first.id else { return }
             let known = Set(rows.map(\.id))
-            let older = (res["messages"]?.array ?? []).compactMap(persistedMessage).filter { !known.contains($0.id) }
+            let page = res["messages"]?.array ?? []
+            for row in page where !known.contains(row["id"]?.string ?? "") { evidence.record(row) }
+            let older = page.compactMap(persistedMessage).filter { !known.contains($0.id) }
             rows.insert(contentsOf: older, at: 0)
             hasOlder = res["hasOlder"]?.bool ?? false
+            // A retried page can bring an unfenced edit's message back.
+            recaptureEdit()
         } catch {
             lastError = error.localizedDescription
         }
     }
 
+    private func position(of id: String) -> Int? {
+        if rowPositions == nil {
+            rowPositions = Dictionary(rowStorage.enumerated().map { ($1.id, $0) }, uniquingKeysWith: { first, _ in first })
+        }
+        return rowPositions?[id]
+    }
+
+    /// Changes `rows` without dropping `rowPositions`: the change keeps or updates them itself.
+    private func keepingRowPositions(_ change: () -> Void) {
+        keepsRowPositions = true
+        defer { keepsRowPositions = false }
+        change()
+    }
+
     private func upsert(_ m: ChatMessage) {
-        if let i = rows.firstIndex(where: { $0.id == m.id }) { rows[i] = m } else { rows.append(m) }
+        if let i = position(of: m.id) {
+            keepingRowPositions { rows[i] = m }
+        } else {
+            keepingRowPositions { rows.append(m) }
+            rowPositions?[m.id] = rowStorage.count - 1
+        }
     }
 
     private func mutate(_ id: String?, _ f: (inout ChatMessage) -> Void) {
         guard let id else { return }
-        if rows.firstIndex(where: { $0.id == id }) == nil {
+        if position(of: id) == nil {
             var m = ChatMessage(id: id, role: .assistant, parts: [])
             m.isStreaming = true
-            rows.append(m)
+            upsert(m)
         }
-        guard let i = rows.firstIndex(where: { $0.id == id }) else { return }
-        f(&rows[i])
+        guard let i = position(of: id) else { return }
+        keepingRowPositions { f(&rows[i]) }
+        if rowStorage[i].id != id { rowPositions = nil }
     }
 
     private func date(_ v: JSONValue?) -> Date? { Self.date(v) }
@@ -1001,9 +1118,18 @@ final class ChatStore {
     /// message's `<attached-files>` notice); `dispatch` is the web's "Send after turn" choice
     /// while a turn runs (the default, after step, sends no mode).
     /// `message` and `metadata` replace the text and the `normal` metadata for a skill invocation.
+    /// `reviews` (ReviewNoteData) go before the text and in the metadata, as the web sends them.
+    /// True when the send was taken. `settled` learns, later, whether the backend took it too
+    /// (the web's point for checking the sent reviews: a refused send's text comes back, so must
+    /// they); a send that starts a turn is answered only when the turn ends, so the composer
+    /// does not wait for it.
+    @discardableResult
     func send(_ text: String, message: String? = nil, metadata: JSONValue? = nil, attachments: [DraftAttachment] = [],
-              model: String, agentId: String, thinking: ThinkingLevel?, dispatch: QueuedMessage.DispatchMode = .toolEnd,
-              oneShot: SlashCommands.OneShot? = nil, selection: [String: JSONValue] = [:]) async throws {
+reviews: [JSONValue] = [], model: String, agentId: String, thinking: ThinkingLevel?,
+              dispatch: QueuedMessage.DispatchMode = .toolEnd, oneShot: SlashCommands.OneShot? = nil,
+              selection: [String: JSONValue] = [:], aiSelectionIntent: JSONValue? = nil,
+              taken: (@MainActor () -> Void)? = nil,
+              settled: (@MainActor (Bool) async -> Void)? = nil) async throws -> Bool {
         // prepareMessagePayload.ts: a one-shot pins the model and/or level for this turn only.
         let model = oneShot?.model ?? model
         let thinking = oneShot?.thinking?.resolve(for: model) ?? thinking
@@ -1021,28 +1147,63 @@ final class ChatStore {
             options["skipAiSettingsPersistence"] = true
             if oneShot.model != nil { options["autoModelRouting"] = false }
             if oneShot.thinking != nil { options["autoThinkingLevel"] = false }
+        } else if let aiSelectionIntent {
+            // aiSelectionIntent.ts: deliberate picks ride the send so the backend pins them
+            // on agent-task workspaces; a one-shot does not persist settings, so it skips it.
+            options["aiSelectionIntent"] = aiSelectionIntent
+        }
+        let authored = StagedAttachmentNotice.append(message ?? oneShot?.message ?? ComposerDraft.messageText(text), attachments)
+        if !reviews.isEmpty {
+            meta["reviews"] = .array(reviews)
+            options["authoredText"] = .string(authored)
         }
         options["muxMetadata"] = .object(meta)
-        if dispatch == .turnEnd { options["queueDispatchMode"] = .string(dispatch.rawValue) }
         let parts = attachments.compactMap(\.filePart)
-        if !parts.isEmpty { options["fileParts"] = .array(parts.map(\.json)) }
-        let startsTurn = !isStreaming
-        if startsTurn {
-            awaitingStart = true
-            startingTurn = true
-            startingSendId = nil
-            updateTurnClock()
+        // An edit without fileParts keeps the original message's files: one that removed them all says so.
+        if !parts.isEmpty || editing != nil { options["fileParts"] = .array(parts.map(\.json)) }
+        let sent = ReviewNote.message(reviews, text: authored)
+        if let editing {
+            let ok = await sendEdit(editing, message: sent, options: options, taken: taken)
+            if ok, let settled { await settled(true) }
+            return ok
         }
+        if dispatch == .turnEnd { options["queueDispatchMode"] = .string(dispatch.rawValue) }
+        let startsTurn = !isStreaming
+        if startsTurn { beginStartingTurn() }
+        var shownId: String?
         do {
-            let id = try await draft.send(text: text, message: StagedAttachmentNotice.append(message ?? oneShot?.message ?? ComposerDraft.messageText(text), attachments), attachments: attachments, options: options)
+            // A send while a turn runs is queued: the queued dock shows it, not the transcript.
+            let id = try await draft.send(text: text, message: sent, attachments: attachments, options: options) { sendId in
+                taken?()
+                // This send stands in for the refused one; its own refusal shows a notice again.
+                notSent = nil
+                guard startsTurn else { return }
+                shownId = sendId
+                var row = ChatMessage(id: "sending." + sendId, role: .user, parts: [.text(id: "text", sent)],
+                                      timestamp: Date(), files: parts.map(AttachedFile.init), sendingId: sendId)
+                row.reviews = reviews
+                sendingMessages.append(row)
+            }
             if startsTurn, startingTurn {
                 if let id { startingSendId = id } else { endStartingTurn() }
             }
+            guard let id else { return false }
+            if let settled { Task { [draft] in await settled(await draft.accepted(id)) } }
+            return true
         } catch {
+            if let shownId { dropSending([shownId]) }
             if startsTurn, startingTurn { endStartingTurn() }
             reportNotSent(error.localizedDescription)
             throw error
         }
+    }
+
+    /// A send that starts a turn: "Starting…" from the tap until the server reports the turn.
+    private func beginStartingTurn(sendId: String? = nil, at tap: Date? = nil) {
+        awaitingStart = true
+        startingTurn = true
+        startingSendId = sendId
+        updateTurnClock(start: tap)
     }
 
     private func startingSendArrived() {
@@ -1060,6 +1221,7 @@ final class ChatStore {
     /// the send that started the wait for a turn ends it: another may still be on its way.
     func reportNotSent(_ reason: String, sendId: String? = nil) {
         if let sendId, sendId == startingSendId { endStartingTurn() }
+        if let sendId { dropSending([sendId]) }
         updateTurnClock()
         notSentSeq += 1
         notSent = (notSentSeq, reason)
@@ -1067,8 +1229,202 @@ final class ChatStore {
 
     func dismissNotSent() { notSent = nil }
 
+    private func dropSending(_ sendIds: [String]) {
+        guard sendingMessages.contains(where: { $0.sendingId.map(sendIds.contains) ?? false }) else { return }
+        sendingMessages.removeAll { $0.sendingId.map(sendIds.contains) ?? false }
+    }
+
+    /// A replay or a turn's end has brought every row the server holds: a local row whose send the
+    /// draft no longer retains will not get one.
+    private func settleSending() {
+        dropSending(Array(replayedSendIds))
+        replayedSendIds = []
+        let gone = sendingMessages.compactMap(\.sendingId).filter { !draft.retains($0) && !firstSendIds.contains($0) }
+        dropSending(gone)
+    }
+
+    /// A new chat's first message, which AppModel sends without the draft: shown as sending
+    /// from the moment the chat opens until its row arrives, and starting a turn as `send` does,
+    /// with the clock from the New Chat sheet's Send tap.
+    func showFirstSend(_ sendId: String, text: String, tappedAt: Date) {
+        firstSendIds.insert(sendId)
+        sendingMessages.append(ChatMessage(id: "sending." + sendId, role: .user, parts: [.text(id: "text", text)],
+                                           timestamp: Date(), sendingId: sendId))
+        if !isStreaming { beginStartingTurn(sendId: sendId, at: tappedAt) }
+    }
+
+    /// The first send's request ended. A refused one's row goes (its text goes back to the
+    /// composer); an accepted one's stays until its row arrives, as a draft send's does.
+    func endFirstSend(_ sendId: String, accepted: Bool) {
+        firstSendIds.remove(sendId)
+        guard !accepted else { return }
+        if sendId == startingSendId { endStartingTurn() }
+        dropSending([sendId])
+    }
+
     func report(_ error: String) { lastError = error }
     func dismissError() { lastError = nil }
+
+    // MARK: - Editing a sent message (the web's ChatInput edit mode)
+
+    /// A sent message open in the composer: Send replaces it and every row after it.
+    struct MessageEdit: Equatable {
+        let messageId: String
+        let historySequence: Int
+        /// The fence the send carries (HistoryEdit). Nil after a `history-changed` refusal, until
+        /// the re-read transcript catches up and it is captured again: no send goes unfenced.
+        var precondition: JSONValue?
+        /// A compaction summary or context reset comes after the row: the send discards it, so Send asks first.
+        var crossesBoundary: Bool
+        /// The composer's draft from before the edit, back after the send or Cancel.
+        let preEditText: String
+        let preEditAttachments: [DraftAttachment]
+        /// The message's review notes (ReviewNoteData), sent again with the edit unless removed,
+        /// as the web's edit draft keeps them; the Changes tab's attached notes wait meanwhile.
+        var reviews: [JSONValue] = []
+    }
+
+    private(set) var editing: MessageEdit?
+    /// No other edit starts while one is sending (the web's editSendPending).
+    private(set) var editSending = false
+    /// A recapture paging older history back to the edited message.
+    @ObservationIgnored private var pagingToEdit = false
+    /// The raw rows the edit fence is computed from.
+    @ObservationIgnored private var evidence = HistoryEvidence()
+
+    var isCompacting: Bool {
+        autoCompacting || streamingMessageId.flatMap(position(of:)).map { rows[$0].compaction != nil } == true
+    }
+
+    /// Edit: the row's text and files replace the composer's draft, which is kept to come back.
+    /// The rows it would replace are fenced now, as the client holds them.
+    func beginEdit(_ m: ChatMessage) {
+        guard let text = m.editText, let seq = m.historySequence, !editSending else { return }
+        guard caughtUp, draft.hydrated else { return report(Self.transcriptLoading) }
+        guard let precondition = evidence.precondition(editing: m.id, streamingId: streamingMessageId) else {
+            return report(HistoryEdit.notHeld)
+        }
+        let crossesBoundary = boundary(after: seq)
+        // Switching to another message keeps the draft from before the first edit.
+        editing = MessageEdit(messageId: m.id, historySequence: seq, precondition: precondition, crossesBoundary: crossesBoundary,
+                              preEditText: editing?.preEditText ?? draft.text,
+                              preEditAttachments: editing?.preEditAttachments ?? draft.visibleAttachments,
+                              reviews: m.reviews)
+        let shown = StagedAttachmentNotice.parse(text)
+        draft.setText(shown.text)
+        draft.setAttachments(m.files.compactMap(\.filePart).map { DraftAttachment(filePart: $0) } + shown.attachments)
+    }
+
+    private func boundary(after seq: Int) -> Bool {
+        rows.contains { row in
+            guard (row.historySequence ?? -1) > seq else { return false }
+            if case .summary? = row.compaction { return true }
+            if case .contextBoundary? = row.special { return true }
+            return false
+        }
+    }
+
+    func removeEditReview(at index: Int) {
+        guard editing?.reviews.indices.contains(index) == true else { return }
+        editing?.reviews.remove(at: index)
+    }
+
+    func cancelEdit() {
+        guard let e = editing, !editSending else { return }
+        editing = nil
+        draft.setText(e.preEditText)
+        draft.setAttachments(e.preEditAttachments)
+    }
+
+    /// The edit send goes straight to `sendMessage`, not through the draft's pending sends (which
+    /// do not carry an edit, see ComposerDraft.send): the composer gives its text back on any
+    /// refusal. A `history-changed` one keeps the edit open and re-reads the transcript.
+    @discardableResult
+    private func sendEdit(_ e: MessageEdit, message: String, options: [String: JSONValue], taken: (@MainActor () -> Void)? = nil) async -> Bool {
+        guard let precondition = e.precondition else { report(HistoryEdit.historyChanged); return false }
+        editSending = true
+        defer { editSending = false }
+        // Dismissed while it sends (the web's optimisticallyDismissedEditId): the request lasts
+        // until the turn ends, and a follow-up typed meanwhile is a new message, not this edit.
+        editing = nil
+        let typed = draft.text, attached = draft.visibleAttachments
+        draft.setText("")
+        draft.setAttachments([])
+        taken?()
+        let sendId = UUID().uuidString.lowercased()
+        var options = options
+        options["sendId"] = .string(sendId)
+        options["editMessageId"] = .string(e.messageId)
+        options["historyEditPrecondition"] = precondition
+        beginStartingTurn(sendId: sendId)
+        var refusal: String?
+        do {
+            _ = try await call("workspace/sendMessage", ["workspaceId": .string(workspaceId), "message": .string(message), "options": .object(options)])
+        } catch APIError.rejected(let reason) {
+            // Other refusals can come after the server already replaced the history (a later
+            // step failed): the send's status decides, as for a lost reply.
+            if reason == "history-changed" { refusal = reason } else if !(await sendAccepted(sendId)) { refusal = reason }
+        } catch {
+            if !(await sendAccepted(sendId)) { refusal = error.localizedDescription }
+        }
+        guard let refusal else {
+            // A refusal of this edit said to send again: it was.
+            notSent = nil
+            draft.setText(ComposerDraft.join(e.preEditText, draft.text))
+            draft.setAttachments(e.preEditAttachments + draft.visibleAttachments)
+            return true
+        }
+        editing = e
+        draft.setText(ComposerDraft.join(typed, draft.text))
+        draft.setAttachments(attached + draft.visibleAttachments)
+        if refusal == "history-changed" {
+            editing?.precondition = nil
+            reportNotSent(HistoryEdit.historyChanged, sendId: sendId)
+            rereadTranscript()
+        } else {
+            reportNotSent(refusal, sendId: sendId)
+        }
+        return false
+    }
+
+    private func sendAccepted(_ sendId: String) async -> Bool {
+        guard let v = try? await call("workspace/getSendStatus", ["workspaceId": .string(workspaceId), "sendIds": [.string(sendId)]]) else { return false }
+        return ((v["data"] ?? v)["statuses"]?.array ?? []).contains { $0["status"]?.string == "accepted" }
+    }
+
+    private func rereadTranscript() {
+        guard task != nil else { return }
+        task?.cancel()
+        task = Task { [weak self] in await self?.run() }
+    }
+
+    /// A transcript that caught up after a `history-changed` refusal: the edit is fenced again
+    /// against it, or ends if its message is gone (its text stays in the composer).
+    private func recaptureEdit() {
+        guard caughtUp, let e = editing, e.precondition == nil, !pagingToEdit else { return }
+        if let p = evidence.precondition(editing: e.messageId, streamingId: streamingMessageId) {
+            editing?.precondition = p
+            // A compaction or reset that came meanwhile is in the new fence: Send asks again.
+            editing?.crossesBoundary = boundary(after: e.historySequence)
+            return
+        }
+        // The replay holds the latest epoch only: an edit of an older one pages back to it first.
+        if hasOlder, let first = rows.first?.id, (rows.first?.historySequence ?? -1) > e.historySequence {
+            pagingToEdit = true
+            Task { [weak self] in
+                guard let self else { return }
+                await loadOlder()
+                pagingToEdit = false
+                // A failed page leaves the edit unfenced until the next catch-up tries again.
+                if rows.first?.id != first { recaptureEdit() }
+            }
+            return
+        }
+        editing = nil
+        draft.setText(ComposerDraft.join(e.preEditText, draft.text))
+        draft.setAttachments(e.preEditAttachments + draft.visibleAttachments)
+        report(HistoryEdit.targetGone)
+    }
 
     // MARK: - Queued message (ChatPane's queued card handlers)
 
@@ -1076,7 +1432,8 @@ final class ChatStore {
     /// The clear races the dispatch and its reply can be lost, so the sends' status decides:
     /// one the agent already got is not restored, one the clear took is restored either way.
     func editQueued() async {
-        guard let q = queued, !q.isArtifactSend else { return }
+        // The queued text would land in a sent message's edit, under its target and fence.
+        guard let q = queued, !q.isArtifactSend, editing == nil, !editSending else { return }
         let failure = await clearQueue()
         if let failure, case APIError.rejected = failure {
             queuedActionError = (q.id, failure.localizedDescription)
@@ -1088,7 +1445,41 @@ final class ChatStore {
             queuedActionError = (q.id, failure.localizedDescription)
             return
         }
-        draft.restoreQueued(text: q.text, fileParts: q.fileParts, sendIds: q.sendIds)
+        // The queue shows the sent text, review blocks included; the notes come back as notes.
+        draft.restoreQueued(text: ReviewNote.typedText(q.text, reviews: q.reviews), fileParts: q.fileParts, sendIds: q.sendIds)
+        // restoreDraft's setDraftReviews: the queued notes were checked when sent, so they come
+        // back as the composer's own until the next send takes them.
+        // An empty list too: nil would let the notes attached meanwhile ride along.
+        restoredReviews = q.reviews
+    }
+
+    /// The web's draftReviews override: a taken-back queued message's notes, which the composer
+    /// shows and sends instead of the attached ones. Nil: the attached notes.
+    private(set) var restoredReviews: [JSONValue]?
+
+    func removeRestoredReview(at index: Int) {
+        guard restoredReviews?.indices.contains(index) == true else { return }
+        // An empty override stays until the send: nil would let the attached notes take its place.
+        restoredReviews?.remove(at: index)
+    }
+
+    /// Notes a send took that the backend has not taken yet: left out of the composer and the
+    /// next send, so it does not carry them again, and back if the send is refused.
+    private(set) var heldReviewIds: Set<String> = []
+    private var heldRestoredReviews: [JSONValue]?
+
+    func holdReviews(_ ids: [String], restored: Bool) {
+        heldReviewIds.formUnion(ids)
+        guard restored else { return }
+        heldRestoredReviews = restoredReviews
+        restoredReviews = nil
+    }
+
+    func releaseReviews(_ ids: [String], restored: Bool, refused: Bool) {
+        heldReviewIds.subtract(ids)
+        guard restored else { return }
+        if refused, restoredReviews == nil { restoredReviews = heldRestoredReviews }
+        heldRestoredReviews = nil
     }
 
     /// Remove: the queue is cleared and its text is dropped. The web offers only Edit, which makes
@@ -1168,12 +1559,22 @@ final class ChatStore {
     }
 
     /// What the web's toast would say after a command ran.
-    private(set) var commandNotice: (id: Int, text: String)?
+    enum NoticeKind: Equatable, Sendable {
+        /// A command's result (the web's success toast).
+        case success
+        /// Information, not a result (the web's info toast).
+        case info
+    }
+
+    private(set) var commandNotice: (id: Int, text: String, kind: NoticeKind)?
     private var noticeSeq = 0
 
-    private func notice(_ text: String) {
+    /// A command's success also ends the error a failed command left (not a turn's failure);
+    /// an informational notice is no result and leaves the error alone.
+    func notice(_ text: String, kind: NoticeKind = .success) {
+        if kind == .success, !lastErrorFromStream { lastError = nil }
         noticeSeq += 1
-        commandNotice = (noticeSeq, text)
+        commandNotice = (noticeSeq, text, kind)
     }
 
     func dismissNotice(_ id: Int) {
@@ -1206,10 +1607,226 @@ final class ChatStore {
 
     static let transcriptLoading = "Transcript is still loading. Wait until it is up to date before sending or editing."
 
+    /// The web's clear-input, then the route; a success shows `done`'s notice and a failure
+    /// puts the typed text back with the error (complete("restore")).
+    private func runCommand(typed: String, _ done: () async throws -> String) async {
+        draft.setText("")
+        do {
+            notice(try await done())
+        } catch {
+            draft.restore(typed)
+            lastError = error.localizedDescription
+        }
+    }
+
+    /// /idle: the project's idle compaction hours (`projects.idleCompaction.set`).
+    func setIdle(hours: Int?, projectPath: String, typed: String) async {
+        await runCommand(typed: typed) {
+            let c = CompactionSettings.setIdle(projectPath, hours: hours)
+            _ = try await call(c.procedure, c.body)
+            return hours.map { "Idle compaction set to \($0) hours" } ?? "Idle compaction disabled"
+        }
+    }
+
+    /// /heartbeat: turning it off keeps the saved interval, and the saved message is sent back
+    /// so the set does not drop it.
+    func setHeartbeat(minutes: Int?, typed: String) async {
+        await runCommand(typed: typed) {
+            let current = try? await call("workspace/heartbeat/get", ["workspaceId": .string(workspaceId)])
+            var body: [String: JSONValue] = ["workspaceId": .string(workspaceId), "enabled": .bool(minutes != nil)]
+            if let minutes { body["intervalMs"] = .number(Double(minutes * 60_000)) }
+            if let message = current?["message"], !message.isNull { body["message"] = message }
+            _ = try await call("workspace/heartbeat/set", .object(body))
+            return minutes.map { "Heartbeat set to every \($0) minutes" } ?? "Heartbeat disabled"
+        }
+    }
+
+    /// /workflow: started in the background; the server records the invocation in the chat and
+    /// continues the agent with `options` when the run ends.
+    func startWorkflow(scriptPath: String, args: JSONValue, options: [String: JSONValue], typed: String) async {
+        await runCommand(typed: typed) {
+            _ = try await call("workflows/start", [
+                "workspaceId": .string(workspaceId), "scriptPath": .string(scriptPath), "runInBackground": true, "args": args,
+                "continuationOptions": .object(options), "rawCommand": .string(typed.trimmingCharacters(in: .whitespacesAndNewlines)),
+            ])
+            return "Workflow \(scriptPath) started"
+        }
+    }
+
+    /// /dream: the command is consumed either way; a failure is the toast's error.
+    func dream() async {
+        draft.setText("")
+        do {
+            let r = try await call("memory/consolidate", ["workspaceId": .string(workspaceId)])
+            let applied = (r["data"]?["ops"]?.array ?? []).filter { $0["applied"]?.bool == true }.count
+            notice(applied == 0 ? "Memory consolidation: no changes needed" : "Memory consolidated: \(applied) change(s)")
+        } catch {
+            lastError = "Memory consolidation failed: \(error.localizedDescription)"
+        }
+    }
+
+    /// The staged proposal the chat shows: the newest refine summary row's hash
+    /// (findRenderedRefineProposalHash), so an approval names what the user saw.
+    var refineProposalHash: String? { rows.last { $0.refineStagedSetHash != nil }?.refineStagedSetHash }
+
+    /// /refine and /refine apply.
+    func refine(apply: Bool) async {
+        draft.setText("")
+        let hash = apply ? refineProposalHash : nil
+        if apply, hash == nil {
+            lastError = "Refine failed: no staged /refine proposal is visible in this chat; run /refine first"
+            return
+        }
+        do {
+            let r = try await call(hash != nil ? "refinements/apply" : "refinements/run",
+                                   hash.map { ["workspaceId": .string(workspaceId), "approvedProposalHash": .string($0)] } ?? ["workspaceId": .string(workspaceId)])
+            let data = r["data"]
+            let applied = (data?["applied"]?.array?.count ?? 0) + (data?["untrackedApplied"]?.int ?? 0)
+            let failed = data?["failed"]?.array?.count ?? 0
+            if data?["noOp"]?.bool == true {
+                notice(apply ? "Refine: nothing was applied" : "Refine: nothing worth distilling")
+            } else if apply {
+                let text = "Refine: \(applied) edit(s) applied\(failed > 0 ? ", \(failed) failed" : "") (see chat summary)"
+                if applied == 0, failed > 0 { lastError = text } else { notice(text) }
+            } else {
+                notice("Refine: \(data?["staged"]?.array?.count ?? 0) edit(s) staged. Approve with /refine apply")
+            }
+        } catch {
+            lastError = "Refine failed: \(error.localizedDescription)"
+        }
+    }
+
+    /// /goal asks the chat to open the Goal tab, with its completion summary editor for a bare
+    /// `/goal complete` (the web's OPEN_GOAL_TAB event).
+    struct GoalTabRequest: Equatable {
+        var id: Int
+        var completeInput: Bool
+    }
+
+    private(set) var goalTabRequest: GoalTabRequest?
+
+    private var goalTabSeq = 0
+
+    func takeGoalTabRequest() -> GoalTabRequest? {
+        defer { goalTabRequest = nil }
+        return goalTabRequest
+    }
+
+    private func openGoalTab(completeInput: Bool = false) {
+        goalTabSeq += 1
+        goalTabRequest = GoalTabRequest(id: goalTabSeq, completeInput: completeInput)
+    }
+
+    /// /goal (handleGoalCommand). A refusal or a failed route puts the typed text back.
+    func goal(_ command: SlashCommands.Goal, typed: String) async {
+        let ws: [String: JSONValue] = ["workspaceId": .string(workspaceId)]
+        func current() async throws -> GoalSnapshot? { GoalSnapshot(json: try await call("workspace/getGoal", .object(ws))["goal"]) }
+        // setGoalForIntendedGoal: the edit targets the goal the server has now.
+        func set(_ fields: [String: JSONValue]) async throws {
+            let expected = try await current()?.goalId
+            _ = try await call("workspace/setGoal", .object(ws.merging(fields) { $1 }.merging(["expectedGoalId": expected.map(JSONValue.string) ?? .null]) { $1 }))
+        }
+        draft.setText("")
+        do {
+            switch command {
+            case .show:
+                if try await current() != nil { openGoalTab() } else { notice("No goal is set. Use /goal <objective> to create one.") }
+            case .pause:
+                // Only a running goal pauses: the backend would also reopen a completed one.
+                guard try await current()?.status == .active else { throw GoalCommandRefusal(message: "No running goal to pause.") }
+                try await set(["status": "paused"])
+                notice("Goal paused")
+            case .resume:
+                try await set(["status": "active"])
+                notice("Goal resumed")
+            case .complete(nil):
+                guard let goal = try await current(), goal.status != .complete else { throw GoalCommandRefusal(message: "No goal to complete.") }
+                openGoalTab(completeInput: true)
+            case .complete(let summary?):
+                try await set(["status": "complete", "completionSummary": .string(summary)])
+                openGoalTab()
+                notice("Goal marked complete")
+            case .clear:
+                let r = try await call("workspace/clearGoal", .object(ws))
+                notice(r["cleared"]?.bool == true ? "Goal cleared" : "No goal was set")
+            case .budget(let cents):
+                try await set(["budgetCents": .number(Double(cents))])
+                openGoalTab()
+                notice("Goal budget updated")
+            case .set(let objective, let budget, let turnCap):
+                let defaults = await GoalDefaults.load(workspaceId: workspaceId, call: call)
+                let r = defaults.resolve(budget: budget.map { .some($0) }, turnCap: turnCap.map { .some($0) })
+                try await set(["objective": .string(objective), "budgetCents": r.budgetCents.map { .number(Double($0)) } ?? .null,
+                               "turnCap": r.turnCap.map { .number(Double($0)) } ?? .null])
+                openGoalTab()
+            }
+        } catch {
+            draft.restore(typed)
+            lastError = (error as? GoalCommandRefusal)?.message ?? GoalStore.message(error)
+        }
+    }
+
+    private struct GoalCommandRefusal: Error { var message: String }
+
+    /// What /plan and /debug-llm-request open over the chat.
+    enum CommandSheet: Identifiable, Equatable {
+        case plan(title: String, content: String)
+        /// nil: no request captured yet.
+        case llmRequest(JSONValue?)
+
+        var id: String {
+            switch self {
+            case .plan: "plan"
+            case .llmRequest: "llm-request"
+            }
+        }
+    }
+
+    var commandSheet: CommandSheet? { didSet { if commandSheet != nil, !lastErrorFromStream { lastError = nil } } }
+
+    /// /plan: the plan file, read now (handlePlanShowCommand).
+    func showPlan(typed: String) async {
+        draft.setText("")
+        do {
+            let r = try await call("workspace/getPlanContent", ["workspaceId": .string(workspaceId)])
+            guard let content = r["data"]?["content"]?.string else { throw APIError.decoding }
+            let path = r["data"]?["path"]?.string ?? ""
+            commandSheet = .plan(title: path.isEmpty ? "Plan" : (path as NSString).lastPathComponent, content: content)
+        } catch APIError.rejected {
+            lastError = "No plan found for this workspace"
+        } catch {
+            draft.restore(typed)
+            lastError = error.localizedDescription
+        }
+    }
+
+    /// /debug-llm-request: the snapshot of the last provider request.
+    func showLastLlmRequest() async {
+        draft.setText("")
+        do {
+            let r = try await call("workspace/getLastLlmRequest", ["workspaceId": .string(workspaceId)])
+            let snapshot = r["data"].flatMap { $0.isNull ? nil : $0 }
+            commandSheet = .llmRequest(snapshot)
+        } catch {
+            lastError = error.localizedDescription
+        }
+    }
+
+    /// A speed change while a turn runs nudges that turn (setWorkspaceServiceTier's IPC, best
+    /// effort): a failure must not surface and must not discard the next-send pick.
+    func setActiveTurnServiceTier(_ tier: String) {
+        Task { [workspaceId, call] in
+            _ = try? await call("workspace/setActiveTurnServiceTier",
+                                ["workspaceId": .string(workspaceId), "serviceTier": .string(tier)])
+        }
+    }
+
     /// /compact: sent straight to `workspace.sendMessage` (no draft send), as executeCompaction does.
     func compact(maxOutputTokens: Int?, model: String?, continueMessage: String?, typed: String,
                  attachments: [DraftAttachment], options base: [String: JSONValue], dispatch: QueuedMessage.DispatchMode = .toolEnd,
-                 fromComposer: Bool = true, skillRefs: [InlineSkills.Ref] = []) async {
+                 fromComposer: Bool = true, skillRefs: [InlineSkills.Ref] = [],
+                 followUpMetadata: JSONValue? = nil, reviews: JSONValue? = nil,
+                 nestedFollowUp: JSONValue? = nil) async {
         // One at a time: a second Send while this one starts would compact twice.
         guard !compacting else { return }
         compacting = true
@@ -1220,6 +1837,9 @@ final class ChatStore {
         let config = try? await call("config/getConfig", nil)
         var options = base
         if dispatch == .turnEnd { options["queueDispatchMode"] = .string(dispatch.rawValue) }
+        // The web builds the follow-up from the caller's options before applyCompactionOverrides:
+        // the compact agent's reasoning must not leak into the resumed task's execution mode.
+        let followUpSendOptions = JSONValue.object(options)
         // applyCompactionOverrides: the compact agent's Settings reasoning (or its implicit Exec
         // base's) outranks the chat's.
         if let mode = AgentDefaults.configured(config, agentId: "compact", bases: [:]).reasoningMode {
@@ -1227,7 +1847,9 @@ final class ChatStore {
         }
         let body = SlashCommands.compactionRequest(workspaceId: workspaceId, maxOutputTokens: maxOutputTokens, model: model,
                                                    continueMessage: continueMessage, attachments: attachments, base: options,
-                                                   compactDefaults: config?["agentAiDefaults"]?["compact"], skillRefs: skillRefs)
+                                                   compactDefaults: config?["agentAiDefaults"]?["compact"], skillRefs: skillRefs,
+                                                   followUpMetadata: followUpMetadata, reviews: reviews,
+                                                   nestedFollowUp: nestedFollowUp, followUpSendOptions: followUpSendOptions)
         do {
             _ = try await call("workspace/sendMessage", body)
             if fromComposer { draft.setAttachments(draft.visibleAttachments.filter { a in !attachments.contains { $0.id == a.id } }) }
@@ -1244,6 +1866,43 @@ final class ChatStore {
     }
 
     private var compacting = false
+
+    /// The web's "Compact & retry" (src/browser/hooks/useCompactAndRetry.ts): compacts, then the
+    /// failed turn runs again because the compaction carries a follow-up built from its trigger
+    /// user row (the latest user row excepting context-budget warnings, the web's
+    /// findTriggerUserMessage). A trigger that is itself a failed compaction request is retried
+    /// with its original parsed settings and nested follow-up, never as an unrelated turn's
+    /// retry (the web's `source.compactionRequest` branch).
+    func compactAndRetry(options: [String: JSONValue]) async {
+        let userRow = messages.last(where: { $0.role == .user })
+        if case .request(_, let stored)? = userRow?.compaction {
+            let parsed = stored ?? .object([:])
+            let nested = parsed["followUpContent"] ?? .object([:])
+            let files = (nested["fileParts"]?.array ?? []).compactMap(FilePart.init(json:)).map { DraftAttachment(filePart: $0) }
+            // The nested follow-up's own model/agent (the failed turn's) win over the current
+            // selection (the web's prepareCompactionMessage only fills in missing fields).
+            var followUpOptions = options
+            followUpOptions["model"] = nested["model"] ?? options["model"]
+            followUpOptions["agentId"] = nested["agentId"] ?? options["agentId"]
+            // The nested follow-up's preserved send options (toolPolicy, disableWorkspaceAgents,
+            // ...) ride recovery; the composer's own values win when it carries one (the web's
+            // pickPreservedSendOptions only fills fields the composer actually sets).
+            for key in SlashCommands.followUpSendOptionKeys where options[key] == nil {
+                if let v = nested[key] { followUpOptions[key] = v }
+            }
+            await compact(maxOutputTokens: parsed["maxOutputTokens"]?.int, model: parsed["model"]?.string,
+                          continueMessage: nested["text"]?.string, typed: "", attachments: files,
+                          options: followUpOptions, fromComposer: false, followUpMetadata: nested["muxMetadata"],
+                          reviews: nested["reviews"], nestedFollowUp: parsed["followUpContent"])
+            return
+        }
+        let source = messages.last {
+            $0.role == .user && $0.muxMetadata?["type"]?.string != "context-budget-warning"
+        }
+        await compact(maxOutputTokens: nil, model: nil, continueMessage: source?.text, typed: "",
+                      attachments: source?.files.compactMap(\.filePart).map { DraftAttachment(filePart: $0) } ?? [],
+                      options: options, fromComposer: false, followUpMetadata: source?.muxMetadata)
+    }
     /// Changes when a compaction request or summary row arrives.
     private var compactionMarker: [String] {
         rows.compactMap { m in
@@ -1393,6 +2052,11 @@ final class ChatStore {
     /// Stop, as the web client's stopStream: fence the draft's re-sends first, then interrupt.
     func interrupt() async throws {
         await draft.abortRetries()
+        // A new chat's first message still on its way (no draft entry) is fenced the same way:
+        // looked up first, so one that has not arrived is refused instead of starting after Stop.
+        if !firstSendIds.isEmpty {
+            _ = try? await call("workspace/getSendStatus", ["workspaceId": .string(workspaceId), "sendIds": .array(firstSendIds.map { .string($0) })])
+        }
         if isStreaming { interrupting = true }
         do {
             _ = try await call("workspace/interruptStream", [

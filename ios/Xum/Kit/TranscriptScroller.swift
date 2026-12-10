@@ -84,6 +84,12 @@ final class TranscriptScroller {
     /// The end within this distance counts as reaching it.
     static let endTolerance: CGFloat = 2
 
+    /// Off the end and not following it, the web's condition for its Jump to bottom button.
+    var offersJumpToEnd: Bool {
+        guard case .reading = mode, let geometry = viewport?.geometry else { return false }
+        return geometry.distanceToEnd > Self.endTolerance
+    }
+
     /// The reader moved the content. Only a drag that moves up leaves following; reaching the
     /// end by hand enters it.
     func userDidScroll(from previousOffset: CGFloat, isDragging: Bool) {
@@ -275,9 +281,10 @@ final class TranscriptScroller {
         let unclamped = frame.minY - distance - geometry.insetTop
         let target = min(max(unclamped, geometry.minOffset), geometry.maxOffset)
         if anchorID == toggledID, unclamped > geometry.maxOffset {
-            // A collapse near the end cannot hold the row: it stays where the end leaves it
-            // instead of moving back up as output arrives below.
-            mode = .reading(anchorID: anchorID, distanceFromTop: frame.minY - target - geometry.insetTop)
+            // A collapse near the end cannot hold the row, so it follows the end it leaves, as
+            // reaching the end by hand does. Held in reading mode, the keyboard covered the last
+            // rows and new output arrived out of sight.
+            mode = .following
         }
         if abs(geometry.offset - target) > 0.25 {
             viewport.setOffset(target, animated: false)

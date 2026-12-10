@@ -26,12 +26,14 @@ struct MarkdownProse: View {
 /// scrolls sideways instead of squashing its columns; a long cell wraps at `maxCellWidth`.
 struct MarkdownTableView: View {
     let table: MarkdownTable
+    /// Cells as plain text (CSV and JSON artifacts), as the web's DataTable escapes them.
+    var plainCells = false
 
     private static let maxCellWidth: CGFloat = 280
 
     var body: some View {
         ScrollView(.horizontal, showsIndicators: false) {
-            Grid(alignment: .topLeading, horizontalSpacing: 1, verticalSpacing: 1) {
+            TableGrid(columns: table.header.count, spacing: 1) {
                 row(table.header, tint: 0.05, header: true)
                 ForEach(table.rows.indices, id: \.self) { r in
                     row(table.rows[r], tint: r % 2 == 1 ? 0.02 : 0, header: false)
@@ -45,10 +47,9 @@ struct MarkdownTableView: View {
     }
 
     private func row(_ cells: [String], tint: Double, header: Bool) -> some View {
-        GridRow {
-            ForEach(cells.indices, id: \.self) { c in
+        ForEach(cells.indices, id: \.self) { c in
                 let alignment = table.alignments[c]
-                MarkdownInline(text: cells[c])
+                Group { if plainCells { Text(verbatim: cells[c]) } else { MarkdownInline(text: cells[c]) } }
                     .fontWeight(header ? .semibold : nil)
                     .multilineTextAlignment(alignment.text)
                     .fixedSize(horizontal: false, vertical: true)
@@ -58,8 +59,44 @@ struct MarkdownTableView: View {
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: alignment.frame)
                     .background(XumColor.contentPrimary.opacity(tint))
                     .background(XumColor.surfacePrimary)
-            }
         }
+    }
+}
+
+/// Cells in row order, `columns` to a row. SwiftUI's `Grid` in a horizontal scroll view sized
+/// some rows for a narrower column than it drew, so a wrapped cell's last line fell below the
+/// table; here every cell is drawn at the width and height it was measured at.
+private struct TableGrid: Layout {
+    let columns: Int
+    let spacing: CGFloat
+
+    func makeCache(subviews: Subviews) -> MarkdownTableMetrics { metrics(subviews) }
+    func updateCache(_ cache: inout MarkdownTableMetrics, subviews: Subviews) { cache = metrics(subviews) }
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout MarkdownTableMetrics) -> CGSize {
+        cache.size(spacing: spacing)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout MarkdownTableMetrics) {
+        var y = bounds.minY
+        for (r, height) in cache.rowHeights.enumerated() {
+            var x = bounds.minX
+            for (c, width) in cache.columnWidths.enumerated() {
+                let i = r * columns + c
+                guard i < subviews.count else { return }
+                subviews[i].place(at: CGPoint(x: x, y: y), proposal: ProposedViewSize(width: width, height: height))
+                x += width + spacing
+            }
+            y += height + spacing
+        }
+    }
+
+    private func metrics(_ subviews: Subviews) -> MarkdownTableMetrics {
+        MarkdownTableMetrics(
+            cells: subviews.count, columns: columns,
+            width: { subviews[$0].sizeThatFits(.unspecified).width },
+            height: { subviews[$0].sizeThatFits(ProposedViewSize(width: $1, height: nil)).height }
+        )
     }
 }
 

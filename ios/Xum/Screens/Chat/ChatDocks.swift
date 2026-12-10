@@ -123,8 +123,9 @@ struct ConnectionDock: View {
 
 // MARK: - Queued
 
-/// H2: the queued follow-up (QueuedMessage.tsx). Caption with its dispatch mode, the text on
-/// one line, Send Now and remove. The caption opens the mode switch and Edit.
+/// H2: the queued follow-up (QueuedMessage.tsx). Caption with its dispatch mode, the text (the
+/// web shows all of it; a few lines here keep the composer in view), Send Now and remove. The
+/// caption opens the mode switch and Edit.
 struct QueuedDock: View {
     let queued: QueuedMessage
     var error: String?
@@ -134,6 +135,8 @@ struct QueuedDock: View {
     var onSendNow: () -> Void
     var onRemove: () -> Void
     var onEdit: () -> Void
+    /// While a sent message is open for editing.
+    var editDisabled = false
     var onMode: (QueuedMessage.DispatchMode) -> Void
 
     var body: some View {
@@ -149,15 +152,23 @@ struct QueuedDock: View {
                         if !queued.isArtifactSend {
                             Divider()
                             Button(action: onEdit) { Label("Edit", systemImage: "pencil") }
+                                .disabled(editDisabled)
                         }
                     } label: {
                         DockCaption(text: "Queued · \(queued.dispatchMode.statusLabel)")
                     }
                     .accessibilityLabel("Queued, \(queued.dispatchMode.statusLabel.lowercased())")
+                    if !queued.reviews.isEmpty {
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 6) {
+                                ForEach(Array(queued.reviews.enumerated()), id: \.offset) { _, r in ReviewNoteChip(data: r) }
+                            }
+                        }
+                    }
                     Text(queued.preview)
                         .textStyle(.body)
                         .foregroundStyle(XumColor.contentPrimary)
-                        .lineLimit(1)
+                        .lineLimit(3)
                     if let error {
                         Text(error).textStyle(.caption).foregroundStyle(XumColor.destructive).lineLimit(2)
                     }

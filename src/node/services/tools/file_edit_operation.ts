@@ -13,15 +13,17 @@ import {
 import { fileToolSandboxContext } from "@/node/services/agentSandbox/fileToolSandbox";
 import { RuntimeError } from "@/node/runtime/Runtime";
 import type { Runtime } from "@/node/runtime/Runtime";
-import { readFileString, writeFileString } from "@/node/utils/runtime/helpers";
+import { readFileBytes, writeFileString } from "@/node/utils/runtime/helpers";
 import { getErrorMessage } from "@/common/utils/errors";
 import { MutexMap } from "@/node/utils/concurrency/mutexMap";
+import { decodeEditableText, type EditableText } from "./editableText";
 
 type FileEditOperationResult<TMetadata> =
   | {
       success: true;
       newContent: string;
-      metadata: TMetadata;
+      /** What the tool's result adds; an operation without any omits it. */
+      metadata?: TMetadata;
     }
   | {
       success: false;
@@ -103,6 +105,35 @@ async function waitForFileEditOrAbort<TMetadata>(
 }
 
 /**
+ * The file's text for an edit, or why it cannot be edited. The bytes are decoded here, not by a
+ * lenient reader: the edit writes back every byte it read, so only text that decodes exactly may
+ * be edited (every runtime's readFile streams the stored bytes, so SSH and Docker files decode
+ * the same way).
+ */
+async function readEditableFile(
+  runtime: Runtime,
+  path: string,
+  abortSignal?: AbortSignal
+): Promise<EditableText> {
+  let bytes: Uint8Array;
+  try {
+    bytes = await readFileBytes(runtime, path, abortSignal);
+  } catch (err) {
+    if (err instanceof RuntimeError) {
+      return { success: false, error: err.message };
+    }
+    throw err;
+  }
+  // The file can grow between its stat and this read, and an edit's line-break view takes memory
+  // for each lone break, so the size cap holds for the bytes read too.
+  const sizeValidation = validateFileSize({ size: bytes.length });
+  if (sizeValidation) {
+    return { success: false, error: sizeValidation.error };
+  }
+  return decodeEditableText(bytes);
+}
+
+/**
  * Shared execution pipeline for file edit tools.
  * Handles validation, file IO, diff generation, and common error handling.
  */
@@ -116,9 +147,9 @@ export async function executeFileEditOperation<TMetadata>({
 > {
   try {
     const {
-      correctedPath: validatedPath,
       warning: pathWarning,
       resolvedPath,
+      reportedPath,
     } = await resolvePathWithinCwd(
       filePath,
       config.cwd,
@@ -126,9 +157,8 @@ export async function executeFileEditOperation<TMetadata>({
       "write",
       fileToolSandboxContext(config)
     );
-    filePath = validatedPath;
 
-    // Validate plan mode access restrictions
+    // Validate plan mode access restrictions: the plan lock compares the path as asked.
     const planModeError = await validatePlanModeAccess(filePath, config);
     if (planModeError) {
       return planModeError;
@@ -169,7 +199,7 @@ export async function executeFileEditOperation<TMetadata>({
       if (fileStat.isDirectory) {
         return {
           success: false,
-          error: `Path is a directory, not a file: ${resolvedPath}`,
+          error: `Path is a directory, not a file: ${reportedPath}`,
         };
       }
 
@@ -181,27 +211,16 @@ export async function executeFileEditOperation<TMetadata>({
         };
       }
 
-      // Read file content using runtime helper
-      let originalContent: string;
-      try {
-        originalContent = await readFileString(config.runtime, resolvedPath, abortSignal);
-      } catch (err) {
-        if (err instanceof RuntimeError) {
-          return {
-            success: false,
-            error: err.message,
-          };
-        }
-        throw err;
+      const read = await readEditableFile(config.runtime, resolvedPath, abortSignal);
+      if (!read.success) {
+        return read;
       }
+      const originalContent = read.text;
 
       const operationResult = await operation(originalContent);
+      // The refusal as the operation built it, agent-only note included.
       if (!operationResult.success) {
-        return {
-          success: false,
-          error: operationResult.error,
-          note: operationResult.note, // Pass through agent-only message
-        };
+        return operationResult;
       }
 
       const abortedBeforeWrite = getAbortedFileEditResult(abortSignal);
@@ -241,7 +260,7 @@ export async function executeFileEditOperation<TMetadata>({
         }
       }
 
-      const diff = generateDiff(resolvedPath, originalContent, operationResult.newContent);
+      const diff = generateDiff(reportedPath, originalContent, operationResult.newContent);
 
       return {
         success: true,
@@ -256,7 +275,8 @@ export async function executeFileEditOperation<TMetadata>({
       };
     });
 
-    return waitForFileEditOrAbort(lockedEditPromise, abortSignal, () => !writeStarted);
+    // Awaited here, so the catch below turns a rejection of the locked edit into a result.
+    return await waitForFileEditOrAbort(lockedEditPromise, abortSignal, () => !writeStarted);
   } catch (error) {
     if (error && typeof error === "object" && "code" in error) {
       const nodeError = error as { code?: string };

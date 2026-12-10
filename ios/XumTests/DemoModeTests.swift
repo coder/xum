@@ -26,6 +26,15 @@ struct DemoModeTests {
         return chat
     }
 
+    /// Leaves the chat and opens it again. `caughtUp` stays true from the last replay until the
+    /// new one sends its first event, so the wait is for one more replay to catch up.
+    private func reopen(_ chat: ChatStore) async {
+        let replays = chat.catchUps
+        chat.stop()
+        chat.start()
+        await demoWait { chat.catchUps > replays }
+    }
+
     @Test func enterListOpenSendReceiveAndExitWithoutTheNetwork() async throws {
         let (app, seen, secrets) = try await enter()
         #expect(app.servers.current?.isDemo == true)
@@ -125,9 +134,7 @@ struct DemoModeTests {
         #expect(chat.messages.last?.isStreaming == false)
 
         // The chat opened again shows the same partial turn, and a new send still works.
-        chat.stop()
-        chat.start()
-        await demoWait { chat.caughtUp }
+        await reopen(chat)
         #expect(chat.messages.count == 4 && chat.messages.last?.isPartial == true)
         try await chat.send("Carry on", model: model, agentId: "exec", thinking: .medium)
         await demoWait { !chat.isStreaming && chat.messages.count == 6 && chat.draft.pendingSends.isEmpty }
@@ -152,9 +159,7 @@ struct DemoModeTests {
         await demoWait { chat.pendingQuestion == nil }
         #expect(chat.pendingQuestion == nil)
 
-        chat.stop()
-        chat.start()
-        await demoWait { chat.caughtUp }
+        await reopen(chat)
         #expect(chat.pendingQuestion == nil)
         #expect(chat.messages.last?.tools.first { $0.id == question.toolCallId }?.state == .done)
         app.exitDemo()

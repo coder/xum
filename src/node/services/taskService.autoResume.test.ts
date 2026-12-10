@@ -914,8 +914,13 @@ describe("TaskService", () => {
       { runId: workflowRunId, status: "running", result: null },
       Date.now()
     );
+    // Persist the card the way WorkspaceService.appendWorkflowRunInvocation does: it replaces the
+    // builder's metadata, so the row never keeps the builder's display-only sequence
+    // (Number.MAX_SAFE_INTEGER, which leaves no safe sequence for the next append).
     slashCard.metadata = {
-      ...slashCard.metadata,
+      timestamp: slashCard.metadata?.timestamp,
+      synthetic: true,
+      uiVisible: true,
       muxMetadata: { type: WORKFLOW_RUN_CARD_DISPLAY_METADATA_TYPE, runId: workflowRunId },
     };
     const appendCard = await historyService.appendToHistory(rootWorkspaceId, slashCard);

@@ -41,6 +41,60 @@ enum FastMode {
             && tier.map(ultrafastTiers.contains) == true
     }
 
+    /// resolveChatServiceTier: speed belongs to the chat like its reasoning level, so the chat's
+    /// own pick drives Fast for every provider and only a chat without a pick inherits that
+    /// provider's default. Anthropic's provider-agnostic Fast choice is "priority", which the
+    /// backend maps to the provider's `speed`.
+    static func shownTier(_ chatTier: String?, provider: Provider, providers: JSONValue?) -> String? {
+        if let chatTier { return chatTier }
+        let config = providers?[provider.rawValue]
+        if provider == .anthropic { return config?["speed"]?.string == "fast" ? "priority" : nil }
+        return config?["serviceTier"]?.string
+    }
+
+    /// toggleServiceTier: tapping the shown tier again turns speed off ("default"), so an
+    /// inherited premium provider default is not re-inherited on the next shown tier.
+    static func toggledTier(from current: String?, target: String) -> String {
+        current == target ? "default" : target
+    }
+
+    /// The composer's speed wiring ChatView and NewChatView share: the three popover props
+    /// (ThinkingSelector.tsx's Fast and Ultrafast rows). A nil provider hides the rows; the shown
+    /// tier fills the chat's own pick with the provider's preference behind it.
+    struct SpeedRows {
+        /// Nil hides the speed rows: this model's route cannot send a premium tier.
+        let provider: Provider?
+        /// Whether this route sends Ultrafast as well as Fast.
+        let ultrafast: Bool
+        let shownTier: String?
+
+        init(providers: JSONValue?, serverConfig: JSONValue?, modelId: String, chatTier: String?) {
+            let routing = ProviderRouting(providers: providers, config: serverConfig)
+            provider = FastMode.provider(modelId, routing: routing)
+            ultrafast = provider != nil && FastMode.ultrafastAvailable(modelId, routing: routing)
+            shownTier = provider.flatMap { FastMode.shownTier(chatTier, provider: $0, providers: providers) }
+        }
+
+        enum SlashToggle: Equatable {
+            /// The web's error toast; the typed command stays in the composer.
+            case refuse(String)
+            /// The chat's next tier and the web's success toast.
+            case apply(tier: String, notice: String)
+        }
+
+        /// chatCommands.ts speed-mode-toggle: the speed rows' route rules, then the same toggle
+        /// as tapping the row.
+        func slashToggle(ultrafast wantsUltrafast: Bool, model: String) -> SlashToggle {
+            let label = wantsUltrafast ? "Ultrafast" : "Fast"
+            guard provider != nil, !wantsUltrafast || ultrafast else {
+                return .refuse("\(label) mode is not available for \(model) on its current provider route and wire format.")
+            }
+            let target = wantsUltrafast ? "ultrafast" : "priority"
+            let tier = FastMode.toggledTier(from: shownTier, target: target)
+            return .apply(tier: tier, notice: "\(label) mode \(tier == target ? "enabled" : "disabled")")
+        }
+    }
+
     private static func resolvedRoute(_ model: String, routing: ProviderRouting) -> String {
         let r = routing.resolveRouteProvider(ModelIdentity.normalizeToCanonical(model))
         return r.provider == r.origin ? "direct" : r.provider

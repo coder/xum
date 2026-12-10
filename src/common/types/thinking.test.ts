@@ -1,6 +1,8 @@
 import { describe, expect, test } from "bun:test";
 import {
+  anthropicSupportsNativeXhigh,
   coerceThinkingLevel,
+  getAnthropicEffort,
   getOpenAIReasoningEffort,
   getThinkingDisplayLabel,
   getThinkingOptionLabel,
@@ -200,11 +202,15 @@ describe("getOpenAIReasoningEffort", () => {
     expect(getOpenAIReasoningEffort("max", "openai:gpt-5.5-pro")).toBe("xhigh");
   });
 
-  test("maps off to the explicit none effort on GPT-6 Luna (omission defaults to medium)", () => {
+  test("maps off to the explicit none effort on GPT-6 Luna and GPT-5.5 (omission defaults to medium)", () => {
     expect(getOpenAIReasoningEffort("off", "openai:gpt-6-luna")).toBe("none");
     expect(getOpenAIReasoningEffort("off", "openrouter:openai/gpt-6-luna")).toBe("none");
-    // Older models keep the omit-on-off behavior.
-    expect(getOpenAIReasoningEffort("off", "openai:gpt-5.5")).toBeUndefined();
+    // GPT-5.5 documents none through xhigh, so its off is none too.
+    expect(getOpenAIReasoningEffort("off", "openai:gpt-5.5")).toBe("none");
+    expect(getOpenAIReasoningEffort("off", "openai:gpt-5.5-2026-04-23")).toBe("none");
+    // Its Pro id and older models keep the omit-on-off behavior.
+    expect(getOpenAIReasoningEffort("off", "openai:gpt-5.5-pro")).toBeUndefined();
+    expect(getOpenAIReasoningEffort("off", "openai:gpt-5.4")).toBeUndefined();
   });
 
   test("keeps the standard mapping for lower levels", () => {
@@ -291,8 +297,35 @@ describe("GPT-5.6 catalogue models", () => {
       expect(openaiSupportsNativeMaxEffort(id)).toBe(false);
       expect(openaiSupportsProMode(id)).toBe(false);
       expect(getOpenAIReasoningEffort("max", id)).toBe("xhigh");
-      expect(getOpenAIReasoningEffort("off", id)).toBeUndefined();
+      // GPT-5.5 alone sends its documented none (see getOpenAIReasoningEffort).
+      expect(getOpenAIReasoningEffort("off", id)).toBe(
+        id === "openai:gpt-5.5" ? "none" : undefined
+      );
     }
+  });
+});
+
+describe("anthropicSupportsNativeXhigh", () => {
+  test("reads a dated Opus 4 snapshot as Opus 4, not Opus 4.20", () => {
+    for (const id of [
+      "anthropic:claude-opus-4-20250514",
+      "bedrock:us.anthropic.claude-opus-4-20250514-v1:0",
+    ]) {
+      expect(anthropicSupportsNativeXhigh(id)).toBe(false);
+    }
+    for (const id of [
+      "anthropic:claude-opus-4-7",
+      "anthropic:claude-opus-4-10",
+      "anthropic:claude-opus-4-8-20261001",
+    ]) {
+      expect(anthropicSupportsNativeXhigh(id)).toBe(true);
+    }
+  });
+
+  test("leaves Claude Mythos Preview at max, which has no xhigh effort", () => {
+    expect(anthropicSupportsNativeXhigh("anthropic:claude-mythos-preview")).toBe(false);
+    expect(getAnthropicEffort("xhigh", "anthropic:claude-mythos-preview")).toBe("max");
+    expect(anthropicSupportsNativeXhigh("anthropic:claude-mythos-5-2")).toBe(true);
   });
 });
 

@@ -1,3 +1,4 @@
+import * as path from "node:path";
 import { createPatch } from "diff";
 import type { FileStat, Runtime } from "@/node/runtime/Runtime";
 import type { ToolConfiguration } from "@/common/utils/tools/tools";
@@ -94,10 +95,10 @@ export async function isPlanFilePath(
  * Validates that a file size is within the allowed limit.
  * Returns an error object if the file is too large, null if valid.
  *
- * @param stats - File stats from fs.stat()
+ * @param stats - File stats from fs.stat(), or the byte size of text read another way
  * @returns Error object if file is too large, null if valid
  */
-export function validateFileSize(stats: FileStat): { error: string } | null {
+export function validateFileSize(stats: Pick<FileStat, "size">): { error: string } | null {
   if (stats.size > MAX_FILE_SIZE) {
     const sizeMB = (stats.size / (1024 * 1024)).toFixed(2);
     const maxMB = (MAX_FILE_SIZE / (1024 * 1024)).toFixed(2);
@@ -109,69 +110,49 @@ export function validateFileSize(stats: FileStat): { error: string } | null {
 }
 
 /**
- * Validates that a file path doesn't contain redundant workspace prefix.
- * If the path contains the cwd prefix, returns the corrected relative path and a warning.
- * This helps save tokens by encouraging relative paths.
- *
- * Works for both local and SSH runtimes by using runtime.normalizePath()
- * for consistent path handling across different runtime types.
- *
- * @param filePath - The file path to validate
- * @param cwd - The working directory
- * @param runtime - The runtime to use for path normalization
- * @returns Object with corrected path and warning if redundant prefix found, null if valid
+ * A path spelled so that a file tool, given it back, names the same file: the tools drop blanks
+ * at either end of a path, so a path whose last name ends in one gets a trailing `/`.
  */
-export function validateNoRedundantPrefix(
-  filePath: string,
-  cwd: string,
-  runtime: Runtime
-): { correctedPath: string; warning: string } | null {
-  // Only check absolute paths (start with /) - relative paths are fine
-  // This works for both local and SSH since both use Unix-style paths
-  if (!filePath.startsWith("/")) {
-    return null;
-  }
-
-  // Use runtime's normalizePath to ensure consistent handling across local and SSH
-  // Normalize the cwd to get canonical form (removes trailing slashes, etc.)
-  const normalizedCwd = runtime.normalizePath(".", cwd);
-
-  // For absolute paths, we can't use normalizePath directly (it resolves relative paths)
-  // so just clean up trailing slashes manually
-  const normalizedPath = filePath.replace(/\/+$/, "");
-  const cleanCwd = normalizedCwd.replace(/\/+$/, "");
-
-  // Check if the absolute path starts with the cwd
-  // Use startsWith + check for path separator to avoid partial matches
-  // e.g., /workspace/project should match /workspace/project/src but not /workspace/project2
-  if (normalizedPath === cleanCwd || normalizedPath.startsWith(cleanCwd + "/")) {
-    // Calculate what the relative path would be
-    const relativePath =
-      normalizedPath === cleanCwd ? "." : normalizedPath.substring(cleanCwd.length + 1);
-    return {
-      correctedPath: relativePath,
-      warning: `Note: Using relative paths like '${relativePath}' instead of '${filePath}' saves tokens. The path has been auto-corrected for you.`,
-    };
-  }
-
-  return null;
+function spellForFileTools(filePath: string): string {
+  return /\s$/.test(filePath) ? `${filePath}/` : filePath;
 }
 
 /**
- * Resolve a file-tool path after applying redundant-prefix auto-correction, without any access
- * check: for callers that only need the path a file tool touched.
+ * Resolve a file-tool path, without any access check: for callers that only need the path a file
+ * tool touched.
+ *
+ * The path resolves as POSIX names it, after blanks at either end are dropped: `W//x` and
+ * `W/~/x` name files in W, as bash reads them. `reportedPath` is `resolvedPath` spelled so that a
+ * file tool given it back names the same file. `warning` tells the model which spelling the tool
+ * used when it dropped blanks, and offers the shorter workspace-relative spelling of an absolute
+ * path inside `cwd` (it saves tokens). Both name the file the path names.
  */
 export function resolveFileToolPath(
   filePath: string,
   cwd: string,
   runtime: Runtime
-): { correctedPath: string; resolvedPath: string; warning?: string } {
-  const redundantPrefixResult = validateNoRedundantPrefix(filePath, cwd, runtime);
-  const correctedPath = redundantPrefixResult?.correctedPath ?? filePath;
+): { resolvedPath: string; reportedPath: string; warning?: string } {
+  const asked = filePath.trim();
+  const resolvedPath = runtime.normalizePath(asked, cwd);
+  const notes: string[] = [];
+  if (asked !== filePath) {
+    notes.push(
+      `Note: file tools drop blanks at either end of a path, so '${asked}' was used for '${filePath}'.`
+    );
+  }
+  // Remote runtimes keep `//` and `..` in an absolute path until the I/O; the hint names the
+  // normalized file, so its spelling never depends on them.
+  const named = path.posix.normalize(resolvedPath);
+  const base = runtime.normalizePath(".", cwd);
+  if (asked.startsWith("/") && named.startsWith(`${base}/`)) {
+    // `./` keeps a first name of `~` or a blank in W.
+    const relative = spellForFileTools(`./${named.slice(base.length + 1)}`);
+    notes.push(`Note: Using relative paths like '${relative}' instead of '${asked}' saves tokens.`);
+  }
   return {
-    correctedPath,
-    resolvedPath: runtime.normalizePath(correctedPath, cwd),
-    warning: redundantPrefixResult?.warning,
+    resolvedPath,
+    reportedPath: spellForFileTools(resolvedPath),
+    warning: notes.join(" ") || undefined,
   };
 }
 
@@ -181,6 +162,11 @@ export function resolveFileToolPath(
  * Despite the historical name, this helper does not enforce a cwd boundary: bash reaches the
  * same files, so file tools resolve the exact path asked for. When the macOS agent sandbox
  * applies, it throws AgentSandboxPathError for a path the sandbox closes to bash for `access`.
+ *
+ * A NUL names no file on any system, and it is refused here, before any I/O or command on every
+ * runtime. Node refuses it in a local path and in a spawned command, but the SSH2 transport
+ * sends a command's bytes to the host as they are, NUL included, and what the host then runs is
+ * up to the host.
  */
 export async function resolvePathWithinCwd(
   filePath: string,
@@ -188,7 +174,10 @@ export async function resolvePathWithinCwd(
   runtime: Runtime,
   access: "read" | "write",
   sandbox?: FileToolSandboxContext
-): Promise<{ correctedPath: string; resolvedPath: string; warning?: string }> {
+): Promise<{ resolvedPath: string; reportedPath: string; warning?: string }> {
+  if (filePath.includes("\u0000")) {
+    throw new Error("A file path cannot contain a NUL character");
+  }
   const resolved = resolveFileToolPath(filePath, cwd, runtime);
   await assertFileToolSandboxAllows(runtime, cwd, resolved.resolvedPath, access, sandbox);
   return resolved;

@@ -109,13 +109,15 @@ describe("MessageQueue", () => {
       expect(queue.isEmpty()).toBe(true);
     });
 
-    it("removing a keyed manual add restores the remaining automatic origin", () => {
+    it("a keyed manual add never lends its manual origin to automatic work", () => {
       const automatic = { acceptanceOrigin: "automatic" as const };
       queue.addOnce("automatic", undefined, "auto:1", automatic);
       queue.addOnce("manual", undefined, "manual:1");
-      expect(queue.peekNext()?.acceptanceOrigin).toBe("manual");
+      // Each keyed add owns its entry, so the automatic one stays automatic.
+      expect(queue.peekNext()?.acceptanceOrigin).toBe("automatic");
       expect(queue.removeByDedupeKeyPrefix("manual:").removedCount).toBe(1);
       expect(queue.dequeueNext()).toMatchObject({ message: "automatic", internal: automatic });
+      expect(queue.isEmpty()).toBe(true);
     });
 
     it("retains file-only origin and ignores duplicate adds that were never queued", () => {
@@ -125,10 +127,13 @@ describe("MessageQueue", () => {
       expect(queue.addOnce("duplicate manual", undefined, "files")).toBe(false);
       queue.add("automatic text", undefined, automatic);
       expect(queue.dequeueNext()).toMatchObject({
-        message: "automatic text",
+        message: "",
         options: { fileParts: [file] },
         internal: automatic,
       });
+      // The keyed add owns its entry, so the later text dispatches on its own.
+      expect(queue.dequeueNext()).toMatchObject({ message: "automatic text", internal: automatic });
+      expect(queue.isEmpty()).toBe(true);
     });
   });
 
@@ -342,8 +347,8 @@ describe("MessageQueue", () => {
       queue.add(
         "<mux_agent_message>...</mux_agent_message>",
         { model: "gpt-4", agentId: "exec", muxMetadata: peerMetadata },
-        // Matches the peer-send path: a removable dedupe key forces a sealed entry.
-        { synthetic: true, agentInitiated: true, removableDedupeKey: true }
+        // Matches the peer-send path, whose dedupe key seals its entry.
+        { synthetic: true, agentInitiated: true, sealed: true }
       );
       queue.add("User follow-up");
 
@@ -392,7 +397,7 @@ describe("MessageQueue", () => {
           },
         },
         "agent-msg:task-sibling:uuid-1",
-        { synthetic: true, agentInitiated: true, removableDedupeKey: true }
+        { synthetic: true, agentInitiated: true }
       );
       queue.add("User follow-up");
 
@@ -853,7 +858,7 @@ describe("MessageQueue", () => {
           "progress report",
           { ...validOptions, queueDispatchMode: "tool-end" },
           "agent-report:child:call-1",
-          { ...hidden, removableDedupeKey: true, promoteAheadOfHiddenTurnEnd: true }
+          { ...hidden, promoteAheadOfHiddenTurnEnd: true }
         )
       ).toBe(true);
 
@@ -1556,11 +1561,9 @@ describe("MessageQueue", () => {
       const queue = new MessageQueue();
       queue.addOnce("child one", undefined, "agent-report:child-one:update", {
         synthetic: true,
-        removableDedupeKey: true,
       });
       queue.addOnce("child two", undefined, "agent-report:child-two:update", {
         synthetic: true,
-        removableDedupeKey: true,
       });
       queue.add("other synthetic", undefined, { synthetic: true });
 
@@ -1823,34 +1826,53 @@ describe("MessageQueue", () => {
       expect(queue.peekNext()?.refusedManualSend()).toBeUndefined();
     });
 
-    it("should preserve compaction metadata when follow-up is added", () => {
+    it("runs a send typed behind a queued /compact as its own turn after the compaction", () => {
       const metadata: MuxMessageMetadata = {
         type: "compaction-request",
         rawCommand: "/compact",
         parsed: {},
       };
+      const review = {
+        filePath: "src/a.ts",
+        lineRange: "+1",
+        selectedCode: "x",
+        userNote: "check this",
+      };
 
       queue.add("Summarize...", {
-        model: "claude-3-5-sonnet-20241022",
-        agentId: "exec",
+        model: "anthropic:claude-haiku-4-5",
+        agentId: "compact",
+        maxOutputTokens: 2000,
+        toolPolicy: [{ regex_match: ".*", action: "disable" }],
         muxMetadata: metadata,
       });
-      queue.add("And then do this follow-up task");
+      queue.add("And then do this follow-up task", {
+        model: "anthropic:claude-sonnet-4-5",
+        agentId: "exec",
+        muxMetadata: { type: "normal", reviews: [review] },
+      });
 
-      // Display shows all messages (multiple messages = not just compaction)
-      expect(queue.getDisplayText()).toBe("Summarize...\nAnd then do this follow-up task");
+      expect(queue.getDisplayText()).toBe("/compact\nAnd then do this follow-up task");
 
-      // getMessages includes both
-      expect(queue.getMessages()).toEqual(["Summarize...", "And then do this follow-up task"]);
-
-      // dequeueNext preserves compaction metadata from the entry's first message
-      const { message, options } = queue.dequeueNext();
-      expect(message).toBe("Summarize...\nAnd then do this follow-up task");
-      const muxMeta = options?.muxMetadata as MuxMessageMetadata;
-      expect(muxMeta.type).toBe("compaction-request");
-      if (muxMeta.type === "compaction-request") {
-        expect(muxMeta.rawCommand).toBe("/compact");
-      }
+      // The compaction runs with only its own text, options and metadata.
+      const compaction = queue.dequeueNext();
+      expect(compaction.message).toBe("Summarize...");
+      expect(compaction.options).toMatchObject({
+        model: "anthropic:claude-haiku-4-5",
+        agentId: "compact",
+        maxOutputTokens: 2000,
+        toolPolicy: [{ regex_match: ".*", action: "disable" }],
+        muxMetadata: metadata,
+      });
+      // The typed send follows with its own options and review cards.
+      const followUp = queue.dequeueNext();
+      expect(followUp.message).toBe("And then do this follow-up task");
+      expect(followUp.options).toMatchObject({
+        model: "anthropic:claude-sonnet-4-5",
+        agentId: "exec",
+        muxMetadata: { type: "normal", reviews: [review] },
+      });
+      expect(queue.isEmpty()).toBe(true);
     });
 
     it("keeps plan-review feedback one-to-one with its metadata in both queue orderings", () => {

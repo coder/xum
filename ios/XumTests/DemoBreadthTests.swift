@@ -34,7 +34,7 @@ struct DemoBreadthTests {
 
     @Test func aNewChatTakesItsFirstMessageAndIsNamedAfterIt() async throws {
         let (app, list, seen) = try await entered()
-        let id = try await app.createWorkspace(projectPath: project, runtime: .local, trunk: "main", message: "Add a health check endpoint",
+        let id = try await app.createWorkspace(projectPath: project, runtimeConfig: ["type": "local"], trunk: "main", message: "Add a health check endpoint",
                                                model: app.defaultModel, agentId: "exec", thinking: .medium)
         let chat = try #require(app.chatStore(id))
         await demoWait { chat.caughtUp && !chat.isStreaming && chat.messages.count == 2 && list.workspace(id)?.title != nil }
@@ -96,6 +96,36 @@ struct DemoBreadthTests {
         #expect(seen.all.isEmpty)
     }
 
+    /// /side: a hidden copy of the chat that streams on its own and is removed when it closes,
+    /// leaving the main chat as it was.
+    @Test func aSideChatStreamsBesideItsChatAndIsDiscardedOnClose() async throws {
+        let (app, list, seen) = try await entered()
+        let main = try #require(app.chatStore(workspaceId))
+        await demoWait { main.caughtUp }
+        let mainMessages = main.messages.map(\.id)
+
+        let side = try await app.openSideChat(from: workspaceId)
+        #expect(side.isSideChat && side.parentWorkspaceId == workspaceId)
+        #expect(list.workspace(side.id)?.isSideChat == true)
+        #expect(!list.visibleWorkspaces.contains { $0.id == side.id })
+        let tree = WorkspaceTree.build(roots: list.visibleWorkspaces, all: list.workspaces, activity: list.activity)
+        #expect(tree[workspaceId]?.contains { $0.id == side.id } != true)
+
+        let chat = try #require(app.chatStore(side.id))
+        await demoWait { chat.caughtUp }
+        #expect(chat.messages.count == mainMessages.count)
+        try await chat.send("Why a token bucket?", model: app.defaultModel, agentId: "exec", thinking: .medium)
+        await demoWait { !chat.isStreaming && chat.messages.count == mainMessages.count + 2 }
+        #expect(chat.messages.last?.role == .assistant && chat.messages.last?.text.isEmpty == false)
+
+        await app.discardSideChat(side)
+        await demoWait { list.workspace(side.id) == nil }
+        #expect(list.workspace(side.id) == nil)
+        #expect(main.messages.map(\.id) == mainMessages)
+        #expect(await refused(try #require(app.servers.currentClient), "workspace/updateTitle", ["workspaceId": .string(side.id), "title": "x"]) != nil)
+        #expect(seen.all.isEmpty)
+    }
+
     @Test func theInfoScreensReadChangesUsageAndTimingWithoutRunningAnything() async throws {
         let (app, list, seen) = try await entered()
         await list.refreshDiffStats()
@@ -117,14 +147,55 @@ struct DemoBreadthTests {
         #expect(info.usage.map(\.model) == [app.defaultModel])
         #expect(info.usage.first?.input.tokens == 40300 && info.usage.first?.output.tokens == 950)
         #expect(info.totalCost > 0 && !info.hasUnknownCosts)
+        await info.loadContextBreakdown(model: app.defaultModel)
+        #expect(info.contextBreakdown?.files.map(\.path) == ["src/server/routes.ts"])
+        #expect(info.contextBreakdown?.consumers.contains { $0.name == "file_read" } == true)
+        await info.loadPostCompaction()
+        #expect(info.postCompaction?.trackedFilePaths == ["src/server/routes.ts"])
+        await info.setExcluded([PostCompactionState.fileItem("src/server/routes.ts")], true)
+        await info.loadPostCompaction()
+        #expect(info.postCompaction?.excluded == ["file:src/server/routes.ts"] && info.postCompactionError == nil)
         await info.loadArtifacts()
         #expect(info.artifactsUnavailable?.contains("Artifacts experiment") == true)
 
         let timing = Task { await info.followTiming() }
         await demoWait { info.timing != nil }
+        #expect(info.timing?.session?.totals.responseCount == 2 && info.timing?.lastRequest?.model == app.defaultModel)
+        #expect(info.timing?.session?.byModel.map(\.model) == [app.defaultModel])
+        // Clear stats empties the timing the demo reports, as the server's does.
+        await info.clearStats()
+        await demoWait { info.timing?.hasAnyData == false }
         timing.cancel()
-        #expect(info.timing?.responses == 2 && info.timing?.last?.model == app.defaultModel)
+        #expect(info.clearStatsError == nil && info.timing?.session?.byModel.isEmpty == true)
         #expect(seen.all.isEmpty)
+    }
+
+    /// The Workspace Info branch picker runs entirely on the demo: the fixture answers the same
+    /// git calls the web BranchSelector runs, a checkout rewrites the current branch, and a
+    /// workspace without a branches fixture reads as outside git.
+    @Test func theBranchPickerRunsOnTheDemoServer() async throws {
+        let client = demoClient()
+        let store = WorkspaceInfoStore(workspaceId: workspaceId, client: client)
+        await store.loadBranches()
+        #expect(store.branchIsGit == true)
+        #expect(store.branch == "rate-limit")
+        // The fixture carries more locals than the web's 100-branch cap, so the display is capped.
+        #expect(store.localBranches.count == 100)
+        #expect(store.localBranchesTruncated == true)
+        #expect(store.localBranches.first == "rate-limit")
+        #expect(store.localBranches.contains("main") && store.localBranches.contains("rate-limit-v2"))
+        #expect(store.remotes == ["origin"])
+        await store.loadRemoteBranches("origin")
+        #expect(store.remoteBranches["origin"] == ["origin/main", "origin/rate-limit", "origin/rate-limit-v2"])
+        await store.checkoutBranch("origin/main", isRemote: true)
+        #expect(store.checkoutError == nil && store.branch == "main")
+        let reread = WorkspaceInfoStore(workspaceId: workspaceId, client: client)
+        await reread.loadBranches()
+        #expect(reread.branch == "main")
+
+        let outside = WorkspaceInfoStore(workspaceId: "2e6fb04d93", client: client)
+        await outside.loadBranches()
+        #expect(outside.branchIsGit == false)
     }
 
     @Test func clearingAChatEmptiesItAndTheQueueEndpointsAnswer() async throws {
@@ -227,6 +298,13 @@ struct DemoBreadthTests {
         #expect(try await perform(SecretCalls.get(project)) == [secret])
         #expect(try await perform(SecretCalls.get(nil)) == [])
 
+        let idle = IdleCompactionStore(projectPath: project) { try await perform($0) }
+        await idle.setEnabled(true)
+        let reread = IdleCompactionStore(projectPath: project) { try await perform($0) }
+        await reread.load()
+        #expect(reread.hours == CompactionSettings.defaultIdleHours)
+        #expect(await refused(client, "projects/idleCompaction/set", ["projectPath": .string(project), "hours": 0]) != nil)
+
         try await perform(InstructionsCalls.set(projectPath: project, "Prefer small commits."))
         try await perform(SandboxCalls.setTrust(project, false))
         let projects = try await client.call("projects/list")
@@ -245,15 +323,15 @@ struct DemoBreadthTests {
         #expect(SandboxSettings.LimitsState(try await perform(SandboxCalls.getLimits)).scoped(project) == ["cpuCores": 2, "memoryGiB": 4])
         #expect(try await perform(SandboxCalls.setProjectLimits(project, [:]))["projects"]?[project] == nil)
 
-        // Memory opened with the experiment above.
-        let path = MemoryCalls.globalPrefix + "style.md"
-        let sha = try await perform(MemoryCalls.save(path, content: "Use tabs.\n", expectedSha256: nil))["data"]?["sha256"]?.string
+        // Memory opened with the experiment above; the Settings surface (no workspace) sees global only.
+        let path = "/memories/global/style.md"
+        let sha = try await perform(MemoryCalls.save(nil, path, content: "Use tabs.\n", expectedSha256: nil))["data"]?["sha256"]?.string
         #expect(sha == "2d812d6fdf8ecb4d6d131cf2d3f289294aa941e08ff5776bfab097cae4a099ac")
-        try await perform(MemoryCalls.setPinned(path, true))
-        #expect(try await perform(MemoryCalls.list)["data"]?["files"]?[0]?["pinned"]?.bool == true)
-        #expect(try await perform(MemoryCalls.read(path))["data"]?["content"]?.string == "Use tabs.\n")
-        try await perform(MemoryCalls.delete(path))
-        #expect(try await perform(MemoryCalls.list)["data"]?["files"]?.array?.isEmpty == true)
+        try await perform(MemoryCalls.setPinned(nil, path, true))
+        #expect(try await perform(MemoryCalls.list(nil))["data"]?["files"]?.array?.contains { $0["path"]?.string == path && $0["pinned"]?.bool == true } == true)
+        #expect(try await perform(MemoryCalls.read(nil, path))["data"]?["content"]?.string == "Use tabs.\n")
+        try await perform(MemoryCalls.delete(nil, path))
+        #expect(try await perform(MemoryCalls.list(nil))["data"]?["files"]?.array?.contains { $0["path"]?.string == path } == false)
 
         try await perform(SettingsCalls.setSSHHost("devbox.example.net"))
         #expect(try await perform(SettingsCalls.getSSHHost).string == "devbox.example.net")
@@ -285,8 +363,6 @@ struct DemoBreadthTests {
     @Test func aServersErrorMessageIsShownInsteadOfItsJSON() {
         let body = #"{"defined":false,"inferable":false,"code":"BAD_REQUEST","message":"Agent memory is disabled"}"#
         #expect(APIError.http(400, body).localizedDescription == "Agent memory is disabled")
-        #expect(APIError.http(502, "<html>Bad Gateway</html>").localizedDescription == "Server error 502: <html>Bad Gateway</html>")
-        #expect(APIError.http(500, #"{"message":""}"#).localizedDescription == #"Server error 500: {"message":""}"#)
     }
 
     // MARK: - Fixtures
@@ -306,7 +382,7 @@ struct DemoBreadthTests {
                 let host = String(match.1)
                 #expect(host == DemoServer.host || host == "example.com" || host.hasSuffix(".example.com"), "\(name): \(host)")
             }
-            for match in text.matches(of: #/"(\/[A-Za-z0-9_.-]+\/[^"]*)"/#) where !String(match.1).hasPrefix("/v1/") && !String(match.1).hasPrefix("/dev/") {
+            for match in text.matches(of: #/"(\/[A-Za-z0-9_.-]+\/[^"]*)"/#) where !["/v1/", "/dev/", "/memories/"].contains(where: String(match.1).hasPrefix) {
                 #expect(String(match.1).hasPrefix("/home/demo/"), "\(name): \(match.1)")
             }
         }

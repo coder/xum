@@ -140,6 +140,16 @@ struct DemoServerTests {
         return events
     }
 
+    @Test func theWorkflowsTabLoadsAnEmptyRunList() async throws {
+        let store = WorkflowRunsStore(workspaceId: workspaceId, client: demoClient())
+        let follow = Task { await store.follow() }
+        defer { follow.cancel() }
+        await demoWait { store.loaded }
+        #expect(store.loaded)
+        #expect(store.runs.isEmpty)
+        #expect(store.error == nil)
+    }
+
     @Test func everySubscriptionCanBeOpenedAgainAndStartsTheSame() async throws {
         let client = demoClient()
         for _ in 0..<2 {

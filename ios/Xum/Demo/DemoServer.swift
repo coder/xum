@@ -43,6 +43,8 @@ actor DemoServer {
         case metadata, activity, drafts, config
         case chat(String)
         case stats(String)
+        case timeline(String)
+        case workflows(String)
         case backgroundBashes(String)
     }
 
@@ -104,6 +106,9 @@ actor DemoServer {
 
     func open(_ request: URLRequest) -> (AsyncThrowingStream<Data, Error>, URLResponse) {
         load()
+        if let (procedure, body) = Self.procedure(of: request), procedure == "projects/clone" {
+            return (clone(body), Self.response(request, status: 200, contentType: "text/event-stream"))
+        }
         guard let (procedure, body) = Self.procedure(of: request), let channel = channel(procedure, body) else {
             return (AsyncThrowingStream { $0.finish() }, Self.response(request, status: 501, contentType: "application/json"))
         }
@@ -134,6 +139,8 @@ actor DemoServer {
         case "config/onConfigChanged": .config
         case "workspace/onChat": known(body).map(Channel.chat)
         case "workspace/stats/subscribe": known(body).map(Channel.stats)
+        case "workspace/timeline/subscribe": known(body).map(Channel.timeline)
+        case "workflows/subscribe": known(body).map(Channel.workflows)
         case "workspace/backgroundBashes/subscribe": known(body).map(Channel.backgroundBashes)
         default: nil
         }
@@ -151,6 +158,9 @@ actor DemoServer {
         case .activity, .config: []
         case .chat(let id): chatReplay(id)
         case .stats(let id): [state.stats(id)]
+        case .timeline(let id): [state.timelineSnapshot(id)]
+        // The demo's chats start no workflows.
+        case .workflows: [["type": "snapshot", "runs": []]]
         case .backgroundBashes: [["processes": [], "foregroundToolCallIds": []]]
         }
     }
@@ -175,13 +185,17 @@ actor DemoServer {
         // A question's answer also asks for these two; the demo's turn is still running, so
         // there is nothing to resume.
         case "workspace/setAutoRetryEnabled": return .success(["previousEnabled": true, "enabled": body?["enabled"] ?? true])
+        case "workspace/setActiveTurnServiceTier":
+            guard let id = body?["workspaceId"]?.string, let tier = body?["serviceTier"]?.string else { return .badRequest }
+            // Only a running turn accepts a nudge; the next send carries the pick either way.
+            return .success(["accepted": .bool(state.turns[id] != nil)])
         case "workspace/resumeStream": return .success(["started": false])
         case "drafts/get": return draftScope(body).map { .ok(state.draftView($0)) } ?? .badRequest
         case "drafts/update": return draftUpdate(body)
         case "drafts/beginSend": return draftBeginSend(body)
         case "drafts/setSendReceiver": return draftSetSendReceiver(body)
         case "drafts/resolveSends": return draftResolveSends(body)
-        default: return workspaceReply(procedure, body) ?? settingsReply(procedure, body) ?? state.reads[procedure].map(Reply.ok) ?? .unavailable
+        default: return workspaceReply(procedure, body) ?? projectsReply(procedure, body) ?? goalReply(procedure, body) ?? settingsReply(procedure, body) ?? state.reads[procedure].map(Reply.ok) ?? .unavailable
         }
     }
 
@@ -343,7 +357,7 @@ actor DemoServer {
     }
 
     /// One oRPC event-iterator frame; a void event has no data line.
-    nonisolated private static func frame(_ event: JSONValue?) -> Data {
+    nonisolated static func frame(_ event: JSONValue?) -> Data {
         guard let event, let data = try? JSONEncoder().encode(event) else { return Data("event: message\n\n".utf8) }
         return Data("event: message\ndata: ".utf8) + data + Data("\n\n".utf8)
     }
@@ -388,15 +402,34 @@ nonisolated struct DemoState: Sendable {
     var config: JSONValue
     var providers: JSONValue
     var projects: [DemoProject]
+    /// The server's folders the directory picker walks, and which of them are not git repositories.
+    var folders: Set<String>
+    var nonGit: Set<String> = [DemoState.sketches]
     var mcp: [String: JSONValue]
+    /// `workspace.mcp.get`, by workspace; the revision counts saves.
+    var mcpOverrides: [String: JSONValue] = [:]
+    var mcpRevisions: [String: Int] = [:]
     /// By project path; "" holds the global ones.
     var secrets: [String: [JSONValue]] = [:]
     var sandbox: JSONValue
     var limits: JSONValue
+    /// By virtual path (`/memories/<scope>/<name>.md`), seeded from the fixtures.
     var memory: [String: DemoMemoryFile] = [:]
+    /// The last manual consolidation run (`memory/consolidationStatus` reads it back).
+    var consolidationRecord: JSONValue?
     var reads: [String: JSONValue]
     /// `workspace.getAdditionalSystemContext`, by workspace.
     var systemContext: [String: JSONValue] = [:]
+    /// Replies that `workspace.stats.clear` took out of each workspace's timing.
+    var statsCleared: [String: Set<String>] = [:]
+/// The branch a checkout switched to, by workspace, overriding the fixture's current branch.
+    var branchCheckout: [String: String] = [:]
+    /// `workspace.setPostCompactionExclusion` items (`plan`, `file:<path>`), by workspace.
+    var postCompactionExcluded: [String: Set<String>] = [:]
+    /// The current goal (a GoalRecordV1), the board's ended goals and the defaults override, by workspace.
+    var goals: [String: JSONValue] = [:]
+    var goalBoards: [String: [JSONValue]] = [:]
+    var goalOverrides: [String: JSONValue] = [:]
 
     init(fixtures: DemoFixtures) {
         self.fixtures = fixtures
@@ -408,9 +441,15 @@ nonisolated struct DemoState: Sendable {
         projects = (fixtures.projects.array ?? []).compactMap { pair in
             pair[0]?.string.map { DemoProject(path: $0, config: (pair[1] ?? [:]).setting("workspaces", orRemoving: nil)) }
         }
+        folders = Set(projects.map(\.path) + [Self.sketches])
         mcp = fixtures.mcp
         sandbox = fixtures.sandbox
         limits = fixtures.limits
+        for entry in fixtures.memory.array ?? [] {
+            guard let path = entry["path"]?.string, let content = entry["content"]?.string else { continue }
+            memory[path] = DemoMemoryFile(content: content, pinned: entry["pinned"]?.bool ?? false,
+                                          lastAccessedAt: (Date().timeIntervalSince1970 * 1000).rounded())
+        }
         reads = fixtures.reads
     }
 

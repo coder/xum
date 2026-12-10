@@ -242,6 +242,8 @@ struct QuestionCard: View {
     @Binding var form: QuestionForm
     /// Its answer is on its way.
     var busy = false
+    /// The docked card's room in the chat, which the keyboard shrinks.
+    var maxHeight: CGFloat?
     var onSubmit: (QuestionAnswers) -> Void = { _ in }
 
     @State private var windowHeight: CGFloat = 0
@@ -260,13 +262,24 @@ struct QuestionCard: View {
             header
                 .padding(.bottom, 10)
                 .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { chromeHeight = $0 + buttonsHeight }
-            ScrollView {
-                questionBody
-                    .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { bodyHeight = $0 }
+            ScrollViewReader { proxy in
+                ScrollView {
+                    questionBody
+                        .id(Self.bodyID)
+                        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { bodyHeight = $0; followOther(proxy) }
+                }
+                .scrollBounceBehavior(.basedOnSize)
+                .frame(height: panel ? nil : scrollHeight)
+                .frame(maxHeight: panel ? .infinity : nil)
+                // The typed answer grows to four lines and the keyboard shrinks the card: keep the
+                // field's last line, where the caret is, in view.
+                .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { _ in followOther(proxy) }
+                .onChange(of: otherFocused) { followOther(proxy) }
+                // A scroll during the keyboard's animation lands short of the field's bottom.
+                .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardDidShowNotification)) { _ in followOther(proxy) }
+                // Each question opens at its text, not at the offset the last one was left at.
+                .onChange(of: index) { proxy.scrollTo(Self.bodyID, anchor: .top) }
             }
-            .scrollBounceBehavior(.basedOnSize)
-            .frame(height: panel ? nil : scrollHeight)
-            .frame(maxHeight: panel ? .infinity : nil)
             buttons
                 .padding(.top, 10)
                 .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { buttonsHeight = $0 }
@@ -278,12 +291,30 @@ struct QuestionCard: View {
     }
 
     @State private var buttonsHeight: CGFloat = 0
+    private static let otherFieldID = "other-answer"
+    private static let bodyID = "question-body"
+
+    private func followOther(_ proxy: ScrollViewProxy) {
+        guard otherFocused else { return }
+        proxy.scrollTo(Self.otherFieldID, anchor: .bottom)
+    }
 
     /// The card is at most 55% of the window (docs/04 §2); what does not fit scrolls.
-    private var scrollHeight: CGFloat {
-        guard windowHeight > 0 else { return bodyHeight }
-        let limit = max(120, windowHeight * Self.maxWindowFraction - chromeHeight - 26)
-        return min(bodyHeight, limit)
+    private var scrollHeight: CGFloat { min(bodyHeight, scrollLimit ?? bodyHeight) }
+
+    private var scrollLimit: CGFloat? {
+        guard !panel, windowHeight > 0 else { return nil }
+        var limit = max(120, windowHeight * Self.maxWindowFraction - chromeHeight - 26)
+        if let maxHeight { limit = min(limit, max(60, maxHeight - chromeHeight - 26)) }
+        return limit
+    }
+
+    /// The typed answer grows up to five lines, fewer where the keyboard leaves the card less
+    /// room, so the whole field stays in view and scrolls its own text past that.
+    private var ownAnswerMaxLines: Int {
+        guard let scrollLimit else { return Self.ownAnswerMaxLines }
+        let fits = Int((scrollLimit - Self.ownAnswerPadding * 2) / ownAnswerLineHeight)
+        return min(Self.ownAnswerMaxLines, max(1, fits))
     }
 
     private struct QuestionChrome: ViewModifier {
@@ -328,7 +359,7 @@ struct QuestionCard: View {
                 .padding(.bottom, 4)
                 .accessibilityAddTraits(.isHeader)
             ForEach(q.options.indices, id: \.self) { i in optionRow(i) }
-            otherRow
+            ownAnswerField
         }
         .frame(maxWidth: .infinity, alignment: .leading)
     }
@@ -339,69 +370,33 @@ struct QuestionCard: View {
         return Button {
             form.toggle(index, option: i, multi: q.multiSelect)
         } label: {
-            optionLabel(title: QuestionForm.displayLabel(option.label), detail: option.description,
-                        recommended: QuestionForm.isRecommended(option.label), selected: selected)
+            QuestionOptionLabel(title: QuestionForm.displayLabel(option.label), detail: option.description,
+                                recommended: QuestionForm.isRecommended(option.label), selected: selected, multiSelect: q.multiSelect)
         }
         .buttonStyle(.plain)
         .accessibilityAddTraits(selected ? .isSelected : [])
         .accessibilityHint(q.multiSelect ? "Select one or more" : "Select one")
     }
 
-    private func optionLabel(title: String, detail: String, recommended: Bool, selected: Bool) -> some View {
-        HStack(alignment: .center, spacing: 12) {
-            VStack(alignment: .leading, spacing: 2) {
-                HStack(alignment: .firstTextBaseline, spacing: 8) {
-                    Text(title).textStyle(.rowTitle, size: 15).foregroundStyle(XumColor.contentPrimary)
-                    if recommended {
-                        Text("Recommended").textStyle(.label).foregroundStyle(XumColor.contentSecondary)
-                    }
-                }
-                if !detail.isEmpty {
-                    Text(detail).textStyle(.caption).foregroundStyle(XumColor.contentSecondary)
-                }
-            }
-            .fixedSize(horizontal: false, vertical: true)
-            Spacer(minLength: 0)
-            if selected {
-                Image(systemName: "checkmark").font(.system(size: 14, weight: .semibold)).foregroundStyle(XumColor.contentPrimary)
-            } else if q.multiSelect {
-                RoundedRectangle(cornerRadius: 4).strokeBorder(XumColor.borderControl).frame(width: 16, height: 16)
-            }
-        }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 10)
-        .frame(minHeight: 52)
-        .background(selected ? XumColor.surfaceTertiary : .clear, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous)
-            .strokeBorder(selected ? XumColor.contentSecondary : XumColor.borderSecondary))
-        .contentShape(Rectangle())
+    /// The own answer is typed straight into the card, below the options, with no row to pick first.
+    private var ownAnswerField: some View {
+        TextField("Type your own answer", text: Binding(get: { form.otherText[index] ?? "" },
+                                                        set: { form.setOther(index, $0, multi: q.multiSelect) }), axis: .vertical)
+            .textStyle(.callout, size: 15)
+            .lineLimit(1...ownAnswerMaxLines)
+            .focused($otherFocused)
+            .padding(.horizontal, 14)
+            .padding(.vertical, Self.ownAnswerPadding)
+            .frame(minHeight: 52)
+            .background(XumColor.surfacePrimary, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(XumColor.borderControl))
+            .id(Self.otherFieldID)
     }
 
-    private var otherRow: some View {
-        let selected = form.otherChosen(index)
-        return VStack(alignment: .leading, spacing: 8) {
-            Button {
-                form.toggleOther(index, multi: q.multiSelect)
-                otherFocused = form.otherChosen(index)
-            } label: {
-                optionLabel(title: "Other", detail: "Type your own answer", recommended: false, selected: selected)
-            }
-            .buttonStyle(.plain)
-            .accessibilityAddTraits(selected ? .isSelected : [])
-            .accessibilityHint(q.multiSelect ? "Select one or more" : "Select one")
-            if selected {
-                TextField("Your answer", text: Binding(get: { form.otherText[index] ?? "" }, set: { form.setOther(index, $0) }), axis: .vertical)
-                    .textStyle(.callout, size: 15)
-                    .lineLimit(1...4)
-                    .focused($otherFocused)
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 10)
-                    .frame(minHeight: 44)
-                    .background(XumColor.surfacePrimary, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                    .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(XumColor.borderControl))
-            }
-        }
-    }
+    private static let ownAnswerMaxLines = 5
+    private static let ownAnswerPadding: CGFloat = 10
+    /// The callout style's line height at the field's 15 pt.
+    @ScaledMetric(relativeTo: .subheadline) private var ownAnswerLineHeight: CGFloat = 21
 
     private var buttons: some View {
         HStack(spacing: 8) {
@@ -424,20 +419,63 @@ struct QuestionCard: View {
     }
 }
 
+/// An option row of the question card: title, Recommended tag, description, and the trailing mark.
+struct QuestionOptionLabel: View {
+    let title: String
+    let detail: String
+    let recommended: Bool
+    let selected: Bool
+    let multiSelect: Bool
+
+    static let markWidth: CGFloat = 20
+
+    var body: some View {
+        HStack(alignment: .center, spacing: 12) {
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    Text(title).textStyle(.rowTitle, size: 15).foregroundStyle(XumColor.contentPrimary)
+                    if recommended {
+                        Text("Recommended").textStyle(.label).foregroundStyle(XumColor.contentSecondary)
+                    }
+                }
+                if !detail.isEmpty {
+                    Text(detail).textStyle(.caption).foregroundStyle(XumColor.contentSecondary)
+                }
+            }
+            .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 0)
+            // A fixed slot, empty or not: picking a row must not rewrap its text.
+            ZStack {
+                if selected {
+                    Image(systemName: "checkmark").font(.system(size: 14, weight: .semibold)).foregroundStyle(XumColor.contentPrimary)
+                } else if multiSelect {
+                    RoundedRectangle(cornerRadius: 4).strokeBorder(XumColor.borderControl).frame(width: 16, height: 16)
+                }
+            }
+            .frame(width: Self.markWidth)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .frame(minHeight: 52)
+        .background(selected ? XumColor.surfaceTertiary : .clear, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous)
+            .strokeBorder(selected ? XumColor.contentSecondary : XumColor.borderSecondary))
+        .contentShape(Rectangle())
+    }
+}
+
 /// The question card's choices across pages; nothing is chosen until the user picks.
 struct QuestionForm: Equatable {
     var index = 0
     var chosen: [Int: Set<Int>] = [:]
-    var other: Set<Int> = []
     var otherText: [Int: String] = [:]
     var skipped: Set<Int> = []
 
     func isChosen(_ q: Int, _ option: Int) -> Bool { chosen[q]?.contains(option) == true }
-    func otherChosen(_ q: Int) -> Bool { other.contains(q) }
 
     private func typed(_ q: Int) -> String { (otherText[q] ?? "").trimmingCharacters(in: .whitespacesAndNewlines) }
 
-    func hasAnswer(_ q: Int) -> Bool { !(chosen[q] ?? []).isEmpty || (other.contains(q) && !typed(q).isEmpty) }
+    func hasAnswer(_ q: Int) -> Bool { !(chosen[q] ?? []).isEmpty || !typed(q).isEmpty }
     func canAdvance(_ q: Int) -> Bool { hasAnswer(q) || skipped.contains(q) }
 
     mutating func toggle(_ q: Int, option: Int, multi: Bool) {
@@ -448,28 +486,21 @@ struct QuestionForm: Equatable {
             chosen[q] = set
         } else {
             chosen[q] = [option]
-            other.remove(q)
+            otherText[q] = nil
         }
     }
 
-    mutating func toggleOther(_ q: Int, multi: Bool) {
-        skipped.remove(q)
-        if other.contains(q) {
-            other.remove(q)
-        } else {
-            other.insert(q)
-            if !multi { chosen[q] = [] }
-        }
-    }
-
-    mutating func setOther(_ q: Int, _ text: String) {
+    /// In a single-select question the typed answer replaces the picked option, as on the web.
+    mutating func setOther(_ q: Int, _ text: String, multi: Bool) {
         otherText[q] = text
-        if !text.isEmpty { skipped.remove(q) }
+        guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        skipped.remove(q)
+        if !multi { chosen[q] = [] }
     }
 
     mutating func skip(_ q: Int) {
         chosen[q] = []
-        other.remove(q)
+        otherText[q] = nil
         skipped.insert(q)
     }
 
@@ -479,7 +510,7 @@ struct QuestionForm: Equatable {
         var out = QuestionAnswers()
         for (i, q) in questions.enumerated() {
             let picked = (chosen[i] ?? []).sorted().filter(q.options.indices.contains)
-            let typedText = other.contains(i) ? typed(i) : ""
+            let typedText = typed(i)
             var parts = picked.map { q.options[$0].label }
             if !typedText.isEmpty { parts.append(typedText) }
             out.answers[q.question] = parts.joined(separator: ", ")

@@ -62,6 +62,15 @@ struct AddServerView: View {
             if let error {
                 Section { Text(error).foregroundStyle(XumColor.destructive) }
             }
+            if stack != .welcome, checker.text.isEmpty {
+                Section {
+                    Button { model.push(.coder(.new), in: stack) } label: {
+                        Label("Connect with Coder", systemImage: "cloud")
+                    }
+                } footer: {
+                    Text("For a Xum server that runs in a Coder workspace. Sign in to Coder and pick the workspace.")
+                }
+            }
             // Welcome has its own button; here the demo is offered beside the first empty field.
             if stack != .welcome, checker.text.isEmpty, !model.servers.servers.contains(where: \.isDemo) {
                 Section {

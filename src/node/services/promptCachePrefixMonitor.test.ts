@@ -9,6 +9,7 @@ import {
 
 const SECRET_OUTPUT = "SECRET-FILE-CONTENTS ".repeat(800);
 const ENDPOINT = "https://api.anthropic.com/v1/messages";
+const FIVE_MINUTES = 5 * 60 * 1000;
 const ANTHROPIC = {
   route: "anthropic",
   modelString: "anthropic:claude-sonnet-5-5",
@@ -171,7 +172,7 @@ describe("PromptCachePrefixMonitor through the Anthropic wire wrapper", () => {
     expect(events).toEqual([]);
   });
 
-  test("a new context or an expired cache entry starts a new baseline without an event", async () => {
+  test("a new context or an expired cache entry starts a new baseline without a break", async () => {
     const events: TimelineEventDraft[] = [];
     let now = 0;
     const monitor = new PromptCachePrefixMonitor(() => now);
@@ -189,10 +190,71 @@ describe("PromptCachePrefixMonitor through the Anthropic wire wrapper", () => {
     // Past the 5-minute TTL the old entry is gone: a later difference is expiry, not a break.
     now = 6 * 60 * 1000;
     await send(monitor, [{ scope: scope("row-9"), body: requestBody("changed after expiry") }]);
-    expect(events).toEqual([]);
+    expect(events).toHaveLength(1);
+    expect(TimelineEventDraftSchema.safeParse(events[0]).success).toBe(true);
+    expect(events[0]).toMatchObject({
+      kind: "cache.cold_start",
+      source: { system: "chat" },
+      data: { model: ANTHROPIC.modelString },
+    });
+    expect(events[0].data?.description).toStartWith(
+      "Prompt cache expired: 6 min since the previous request, past its 5 min cache lifetime; "
+    );
+    expect(JSON.stringify(events[0])).not.toMatch(/SECRET|README|changed/);
     // Within the TTL and in the same context, the same difference is still reported.
     now += 60 * 1000;
     await send(monitor, [{ scope: scope("row-9"), body: requestBody("changed again") }]);
+    expect(events.map((event) => event.kind)).toEqual(["cache.cold_start", "cache.prefix_break"]);
+  });
+
+  test("an entry lives less than its TTL: a difference 1 ms before it is a break, at it a cold start", async () => {
+    const events: TimelineEventDraft[] = [];
+    let now = 0;
+    const monitor = new PromptCachePrefixMonitor(() => now);
+    const scope = () => monitor.createTurnScope("ws-1", recorderFor(events));
+    await send(monitor, [{ scope: scope(), body: requestBody("first") }]);
+    now = FIVE_MINUTES - 1;
+    await send(monitor, [{ scope: scope(), body: requestBody("second") }]);
+    expect(events.map((event) => event.kind)).toEqual(["cache.prefix_break"]);
+    now += FIVE_MINUTES;
+    await send(monitor, [{ scope: scope(), body: requestBody("third") }]);
+    expect(events.map((event) => event.kind)).toEqual(["cache.prefix_break", "cache.cold_start"]);
+  });
+
+  test("a keep-warm refresh renews the baseline's entry from its start, never backwards", async () => {
+    const events: TimelineEventDraft[] = [];
+    let now = 0;
+    const monitor = new PromptCachePrefixMonitor(() => now);
+    const scope = () => monitor.createTurnScope("ws-1", recorderFor(events));
+    // A refresh for an identity with no baseline has nothing to renew.
+    monitor.refreshed("ws-1", ANTHROPIC, 0);
+    await send(monitor, [{ scope: scope(), body: requestBody("first") }]);
+    monitor.refreshed("ws-1", ANTHROPIC, FIVE_MINUTES - 30_000);
+    monitor.refreshed("ws-1", ANTHROPIC, 0);
+    // Past the first request's TTL, inside the refresh's: the entry is alive, so a break.
+    now = FIVE_MINUTES + 60_000;
+    await send(monitor, [{ scope: scope(), body: requestBody("second") }]);
+    expect(events).toHaveLength(1);
+  });
+
+  test("past 128 baselines the least recent is dropped, and every other one still compares", async () => {
+    const events: TimelineEventDraft[] = [];
+    const monitor = new PromptCachePrefixMonitor();
+    const scope = () => monitor.createTurnScope("ws-1", recorderFor(events));
+    const identity = (n: number) => ({ ...ANTHROPIC, modelString: `anthropic:model-${n}` });
+    const fill = (from: number, to: number) =>
+      Array.from({ length: to - from }, (_, i) => ({
+        scope: scope(),
+        body: requestBody("first"),
+        identity: identity(from + i),
+      }));
+    // 128 baselines: the first one is still tracked.
+    await send(monitor, fill(0, 128));
+    await send(monitor, [{ scope: scope(), body: requestBody("changed"), identity: identity(0) }]);
+    expect(events).toHaveLength(1);
+    // A 129th drops the least recent (model-1 now), which then has nothing to compare with.
+    await send(monitor, fill(128, 129));
+    await send(monitor, [{ scope: scope(), body: requestBody("changed"), identity: identity(1) }]);
     expect(events).toHaveLength(1);
   });
 
@@ -215,7 +277,8 @@ describe("PromptCachePrefixMonitor through the Anthropic wire wrapper", () => {
     await send(monitor, [{ scope: scope(), body: withSchemaTtl(SECRET_OUTPUT) }]);
     now = 6 * 60 * 1000;
     await send(monitor, [{ scope: scope(), body: withSchemaTtl("changed after expiry") }]);
-    expect(events).toEqual([]);
+    expect(events.map((event) => event.kind)).toEqual(["cache.cold_start"]);
+    events.length = 0;
     // A real 1h marker keeps the entry: the same gap still reports the difference.
     const hourMonitor = new PromptCachePrefixMonitor(() => now);
     const hourScope = () => hourMonitor.createTurnScope("ws-1", recorderFor(events));
@@ -224,7 +287,12 @@ describe("PromptCachePrefixMonitor through the Anthropic wire wrapper", () => {
     ]);
     now += 6 * 60 * 1000;
     await send(hourMonitor, [{ scope: hourScope(), body: requestBody("changed"), cacheTtl: "1h" }]);
-    expect(events).toHaveLength(1);
+    expect(events.map((event) => event.kind)).toEqual(["cache.prefix_break"]);
+    // Past the hour the entry is gone, and the cold start names the 1h lifetime.
+    now += 61 * 60 * 1000;
+    await send(hourMonitor, [{ scope: hourScope(), body: requestBody("later"), cacheTtl: "1h" }]);
+    expect(events.map((event) => event.kind)).toEqual(["cache.prefix_break", "cache.cold_start"]);
+    expect(events[1].data?.description).toContain("past its 60 min cache lifetime");
   });
 
   test("a context-editing request records nothing and replaces the baseline", async () => {

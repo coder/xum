@@ -1,5 +1,6 @@
 import { tool } from "ai";
 import { TOOL_DEFINITIONS } from "@/common/utils/tools/toolDefinitions";
+import { pageToolText } from "@/common/utils/tools/pageToolText";
 import type { ToolFactory } from "@/common/utils/tools/tools";
 import { isBinaryArtifactKind } from "@/common/utils/artifactKind";
 import { assert } from "@/common/utils/assert";
@@ -64,7 +65,7 @@ export const createArtifactReadTool: ToolFactory = (config) =>
         title: read.meta.title,
         kind: read.meta.kind,
         sourcePath: read.meta.sourcePath,
-        content: truncated ? text.slice(0, ARTIFACT_READ_MAX_CHARS) : text,
+        content: truncated ? pageToolText(text, 0, ARTIFACT_READ_MAX_CHARS).text : text,
         ...(truncated
           ? {
               truncated: true,

@@ -1,5 +1,8 @@
 import type { FilePart, ImagePart, ModelMessage, TextPart, ToolResultPart } from "ai";
-import { MAX_EXTRACTED_TOOL_MEDIA_PARTS_PER_REQUEST } from "@/common/constants/imageAttachments";
+import {
+  MAX_EXTRACTED_TOOL_MEDIA_PARTS_PER_REQUEST,
+  TOOL_MEDIA_EVICTION_BLOCK,
+} from "@/common/constants/imageAttachments";
 import { isRasterAttachmentMediaType } from "@/node/utils/attachments/resizeRasterImageAttachment";
 import { sanitizeAnthropicDocumentFilename } from "@/node/utils/messages/sanitizeAnthropicDocumentFilename";
 import {
@@ -257,7 +260,9 @@ function unpreparedInlineMedia(messages: ModelMessage[]): object[] {
  * evicted, and new extractions are omitted behind bounded placeholders. One order for both
  * keeps a rebuild (which extracts every step's media again) and an in-turn step (which sees
  * earlier steps' media as synthetic parts) dropping the same items. `dropToolMedia` leaves no
- * allowance, so every item is dropped.
+ * allowance, so every item is dropped. The drop count is rounded up to whole eviction blocks
+ * (see TOOL_MEDIA_EVICTION_BLOCK); it must stay monotone in the item count, or an evicted
+ * image would come back and rewrite the cache prefix again.
  */
 function planRequestMediaCap(pools: ToolMediaPools, dropToolMedia: boolean) {
   const allowance = dropToolMedia ? 0 : MAX_EXTRACTED_TOOL_MEDIA_PARTS_PER_REQUEST;
@@ -266,7 +271,8 @@ function planRequestMediaCap(pools: ToolMediaPools, dropToolMedia: boolean) {
     0,
     pools.syntheticMediaParts.length + pools.totalAttachments - budget
   );
-  return planMediaCap(pools.order, overBudget);
+  const block = budget >= 2 * TOOL_MEDIA_EVICTION_BLOCK ? TOOL_MEDIA_EVICTION_BLOCK : 1;
+  return planMediaCap(pools.order, Math.ceil(overBudget / block) * block);
 }
 
 /**
@@ -313,11 +319,11 @@ interface ToolMediaPools {
   order: Array<{ key: object; count: number; extraction: boolean }>;
 }
 
-/** Drops the oldest `overBudget` media items of `order`: evicts existing ones, omits extractions. */
-function planMediaCap(order: ToolMediaPools["order"], overBudget: number) {
+/** Drops the oldest `dropCount` media items of `order`: evicts existing ones, omits extractions. */
+function planMediaCap(order: ToolMediaPools["order"], dropCount: number) {
   const evictedSyntheticParts = new Set<unknown>();
   const omittedByPart = new Map<object, number>();
-  let remaining = overBudget;
+  let remaining = dropCount;
   for (const entry of order) {
     if (remaining === 0) break;
     const dropped = Math.min(remaining, entry.count);

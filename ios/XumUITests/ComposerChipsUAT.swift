@@ -40,6 +40,30 @@ final class ComposerChipsUAT: UATCase {
         dismissMenu()
     }
 
+    /// Issue #8480: a short slash menu with room to spare above it swallowed taps on the
+    /// composer's bottom row, so Send and the chips did nothing while it was open.
+    func testChipsTakeTapsUnderAShortSlashMenu() throws {
+        launch()
+        XCTAssertTrue(cell(named: "Filler").waitForExistence(timeout: 20))
+        revealCell("Chat target").tap()
+        XCTAssertTrue(app.buttons["Workspace info"].waitForExistence(timeout: 10))
+        sleep(2)
+        let field = app.textViews.firstMatch.waitForExistence(timeout: 3) ? app.textViews.firstMatch : app.textFields.firstMatch
+        XCTAssertTrue(field.waitForExistence(timeout: 5), "composer not found")
+        field.tap()
+        field.typeText("/model")
+        XCTAssertTrue(app.buttons["/compact"].waitForExistence(timeout: 5), "the slash menu did not open")
+        let agent = app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Agent: '")).firstMatch
+        guard agent.exists else { return finding("composer", "no Agent chip") }
+        event("agent chip tap under the slash menu")
+        agent.tap()
+        if !app.buttons["Plan"].waitForExistence(timeout: 3) {
+            attachScreenshot("short-slash-menu")
+            finding("composer", "the Agent chip under a short slash menu took no tap")
+        }
+        dismissMenu()
+    }
+
     func attachElement(_ e: XCUIElement, _ name: String) {
         let a = XCTAttachment(screenshot: e.screenshot())
         a.name = name

@@ -25,6 +25,7 @@ import writeFileAtomic from "@/node/utils/writeFileAtomic";
 import YAML from "yaml";
 import assert from "@/common/utils/assert";
 import { FRONTMATTER_PATTERN } from "@/common/utils/markdownFrontmatter";
+import { findOccurrenceOffsets } from "@/common/utils/occurrenceOffsets";
 import { hasErrorCode } from "@/node/services/tools/skillFileUtils";
 import {
   MEMORY_INDEX_DESCRIPTION_MAX_CHARS,
@@ -3028,7 +3029,7 @@ export class MemoryService extends EventEmitter {
   async view(
     ctx: MemoryScopeContext,
     virtualPath: string,
-    options?: { offset?: number; limit?: number }
+    options?: MemoryViewOptions
   ): Promise<MemoryCommandResult> {
     return this.runCommand(ctx, async () => {
       const parsed = parseMemoryPath(virtualPath);
@@ -3913,6 +3914,13 @@ function computeInsertUpdate(
   return { updated: lines.join("\n"), insertedLineCount: insertedLines.length };
 }
 
+export interface MemoryViewOptions {
+  offset?: number;
+  limit?: number;
+  /** Without `limit`, return whole lines up to this many bytes (at least one) and a trailer. */
+  maxBytes?: number;
+}
+
 /** Opt-in rails for a mutating command (create, str_replace, insert, delete, rename). */
 export interface MemoryWriteOptions {
   /**
@@ -4041,49 +4049,6 @@ function assertWithinFileSizeCap(content: string, maxFileBytes?: number): void {
 const NEWLINE_CODE_UNIT = "\n".charCodeAt(0);
 
 /**
- * Offsets of every occurrence of needle in content, ascending, with overlapping occurrences counted
- * ("aa" in "aaa" occurs twice). Memory content and old_str are untrusted model input, so this is
- * Knuth-Morris-Pratt over UTF-16 code units, linear in both lengths. A loop of
- * `indexOf(needle, index + 1)` is not: each overlapping hit re-compares most of the needle, so a
- * 50 KiB run of "a" searched in a 100 KiB file cost about 1.7 s per pass.
- */
-export function findOccurrenceOffsets(content: string, needle: string): number[] {
-  const offsets: number[] = [];
-  // No occurrence fits, and the border table below would be as large as the needle.
-  if (needle.length > content.length) return offsets;
-  const borders = borderTable(needle);
-  let matched = 0;
-  // mutation-equivalent: i === content.length reads NaN, which matches no needle unit
-  for (let i = 0; i < content.length; i++) {
-    const unit = content.charCodeAt(i);
-    while (matched > 0 && unit !== needle.charCodeAt(matched)) matched = borders[matched - 1];
-    if (unit === needle.charCodeAt(matched)) matched += 1;
-    if (matched === needle.length) {
-      offsets.push(i - needle.length + 1);
-      // Fall back to the longest border: the next occurrence can start inside this one.
-      matched = borders[matched - 1];
-    }
-  }
-  return offsets;
-}
-
-/** borders[i] is the length of the longest proper prefix of needle[0..i] that is also its suffix. */
-function borderTable(needle: string): Int32Array {
-  // Callers refuse an empty old_str: it would match at every offset.
-  if (needle.length === 0) throw new Error("needle must not be empty");
-  const borders = new Int32Array(needle.length);
-  let length = 0;
-  // mutation-equivalent: i === needle.length reads NaN, and a write past the Int32Array is ignored
-  for (let i = 1; i < needle.length; i++) {
-    const unit = needle.charCodeAt(i);
-    while (length > 0 && unit !== needle.charCodeAt(length)) length = borders[length - 1];
-    if (unit === needle.charCodeAt(length)) length += 1;
-    borders[i] = length;
-  }
-  return borders;
-}
-
-/**
  * The line list of the ambiguity error: every matching line while there are at most
  * MEMORY_STR_REPLACE_ERROR_MAX_LINES of them, so the text stays as it was for those inputs, and
  * otherwise the first ones and how many more matching lines there are. The cap counts lines, not
@@ -4142,9 +4107,21 @@ function renderTree(files: string[], maxDepth: number, baseIndent: string): stri
   return lines;
 }
 
-function renderFileView(content: string, options?: { offset?: number; limit?: number }): string {
+function renderFileView(content: string, options?: MemoryViewOptions): string {
   const lines = content === "" ? [] : content.split("\n");
-  const offset = options?.offset ?? 1;
+  const startIndex = viewStartIndex(lines, options?.offset);
+  const maxBytes = options?.limit == null ? options?.maxBytes : undefined;
+  if (maxBytes != null) {
+    return renderFileViewPage(content, lines, startIndex, maxBytes);
+  }
+  const endIndex = options?.limit != null ? startIndex + options.limit : lines.length;
+  return lines
+    .slice(startIndex, endIndex)
+    .map((line, i) => `${startIndex + i + 1}\t${line}`)
+    .join("\n");
+}
+
+function viewStartIndex(lines: readonly string[], offset = 1): number {
   if (offset < 1) {
     throw new MemoryCommandError(`offset must be positive (got ${offset})`);
   }
@@ -4153,10 +4130,31 @@ function renderFileView(content: string, options?: { offset?: number; limit?: nu
       `offset ${offset} is beyond the end of the file (${lines.length} lines)`
     );
   }
-  const startIndex = offset - 1;
-  const endIndex = options?.limit != null ? startIndex + options.limit : lines.length;
-  return lines
-    .slice(startIndex, endIndex)
-    .map((line, i) => `${startIndex + i + 1}\t${line}`)
-    .join("\n");
+  return offset - 1;
+}
+
+/** Whole lines from `startIndex` up to `maxBytes` (at least one), then a trailer if any remain. */
+function renderFileViewPage(
+  content: string,
+  lines: readonly string[],
+  startIndex: number,
+  maxBytes: number
+): string {
+  const page: string[] = [];
+  let pageBytes = 0;
+  for (let index = startIndex; index < lines.length; index++) {
+    const rendered = `${index + 1}\t${lines[index]}`;
+    const renderedBytes = Buffer.byteLength(rendered, "utf8") + (page.length > 0 ? 1 : 0);
+    if (page.length > 0 && pageBytes + renderedBytes > maxBytes) break;
+    page.push(rendered);
+    pageBytes += renderedBytes;
+  }
+  const lastLine = startIndex + page.length;
+  if (lastLine < lines.length) {
+    const fileBytes = Buffer.byteLength(content, "utf8");
+    page.push(
+      `[lines ${startIndex + 1}-${lastLine} of ${lines.length}; file is ${fileBytes} bytes. Continue with offset: ${lastLine + 1}, or pass limit.]`
+    );
+  }
+  return page.join("\n");
 }

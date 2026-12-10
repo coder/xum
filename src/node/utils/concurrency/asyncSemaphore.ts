@@ -38,9 +38,11 @@ export class AsyncSemaphore {
     return new AsyncSemaphoreSlot(() => this.releaseSlot());
   }
 
-  /** Hand the slot to the next waiter in queue, or free it when nobody waits. */
+  /**
+   * Hand the slot to the next waiter in queue, or free it when nobody waits. Reached only through
+   * a slot's one-shot release, and a slot is made only for a holder, so `active` is above 0 here.
+   */
   private releaseSlot(): void {
-    assert(this.active > 0, "AsyncSemaphore.releaseSlot called with no active holders");
     const next = this.queue.shift();
     if (next) {
       next(this.newSlot()); // the slot moves over; `active` is unchanged

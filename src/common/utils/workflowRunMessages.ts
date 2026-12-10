@@ -1,6 +1,9 @@
+import { TOOL_TEXT_PAGE_MAX_CHARS } from "@/common/constants/toolLimits";
 import type { MuxMessage } from "@/common/types/message";
 import type { WorkflowRunRecord } from "@/common/types/workflow";
 import assert from "@/common/utils/assert";
+import { pageTaskReportForResult } from "@/common/utils/tools/pageToolText";
+import { describeFailedWorkflowRunRecovery } from "@/common/utils/workflowRetryEligibility";
 
 export const WORKFLOW_TRIGGER_DISPLAY_METADATA_TYPE = "workflow-trigger-display";
 export const WORKFLOW_RUN_CARD_DISPLAY_METADATA_TYPE = "workflow-run-card-display";
@@ -140,6 +143,47 @@ function getResidualWorkflowResult(
   return Object.keys(residual).length > 0 ? residual : null;
 }
 
+function measureJsonChars(value: unknown): number {
+  try {
+    return JSON.stringify(value)?.length ?? 0;
+  } catch {
+    return 0;
+  }
+}
+
+/**
+ * The context message is injected whole, so a payload field past the page size is replaced
+ * by its size and the call that returns it. task_await returns only reportMarkdown and
+ * structuredOutput of a workflow result, so other result fields point at workflow_resume,
+ * which returns a completed run's stored result without re-running it.
+ */
+function capWorkflowResultField(
+  field: "structuredOutput" | "result",
+  value: unknown,
+  runId: string
+): unknown {
+  const chars = measureJsonChars(value);
+  if (chars <= TOOL_TEXT_PAGE_MAX_CHARS) {
+    return value;
+  }
+  const fetchCall =
+    field === "structuredOutput"
+      ? `task_await(task_ids: ["${runId}"], timeout_secs: 0)`
+      : `workflow_resume(run_id: "${runId}")`;
+  return {
+    omitted: true,
+    chars,
+    note:
+      `${field} is ${chars} chars of JSON, over the ${TOOL_TEXT_PAGE_MAX_CHARS}-char limit of this ` +
+      `message. Fetch it with ${fetchCall} only if you need it.`,
+  };
+}
+
+function pageWorkflowReport(runId: string, reportMarkdown: string) {
+  const { text, ...paging } = pageTaskReportForResult(runId, reportMarkdown, 0);
+  return { reportMarkdown: text, ...paging };
+}
+
 function stringifyWorkflowResultPayload(payload: unknown): string {
   try {
     return JSON.stringify(payload, null, 2);
@@ -182,10 +226,23 @@ export function buildWorkflowResultContextMessage(input: {
       runId: input.runId,
       status: input.status,
     },
-    ...(typeof reportMarkdown === "string" ? { reportMarkdown } : {}),
-    ...(structuredOutput !== undefined ? { structuredOutput } : {}),
-    ...(residualResult != null ? { result: residualResult } : {}),
+    ...(typeof reportMarkdown === "string" ? pageWorkflowReport(input.runId, reportMarkdown) : {}),
+    ...(structuredOutput !== undefined
+      ? {
+          structuredOutput: capWorkflowResultField(
+            "structuredOutput",
+            structuredOutput,
+            input.runId
+          ),
+        }
+      : {}),
+    ...(residualResult != null
+      ? { result: capWorkflowResultField("result", residualResult, input.runId) }
+      : {}),
     ...(workflowError ? { error: workflowError } : {}),
+    ...(input.status === "failed" && input.run?.status === "failed"
+      ? { recovery: describeFailedWorkflowRunRecovery(input.run) }
+      : {}),
   };
 
   return [

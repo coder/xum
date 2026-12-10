@@ -5,7 +5,10 @@ import { createWorkflowResumeTool } from "./workflow_resume";
 import { WorkflowRunAlreadyActiveError } from "@/node/services/workflows/WorkflowRunner";
 import { TestTempDir, createTestToolConfig } from "./testHelpers";
 import { readAgentWorkflowRunReferences } from "@/node/services/agentWorkflowRunReferences";
-import { WORKFLOW_CHECKPOINT_RETRY_ERROR_MESSAGE } from "@/common/utils/workflowRetryEligibility";
+import {
+  WORKFLOW_CHECKPOINT_RETRY_ERROR_MESSAGE,
+  describeFailedWorkflowRunRecovery,
+} from "@/common/utils/workflowRetryEligibility";
 import type { WorkflowRunRecord } from "@/common/types/workflow";
 import type { TaskService } from "@/node/services/taskService";
 import type { WorkflowRunAttachedEvent } from "@/common/types/stream";
@@ -55,6 +58,9 @@ function buildFailedRun(
     ],
   });
 }
+
+const CORRECTED_SOURCE =
+  'export default function workflow() { return { reportMarkdown: "corrected" }; }\n';
 
 interface WorkflowServiceMockOverrides {
   getRun?: ReturnType<typeof mock>;
@@ -403,7 +409,7 @@ describe("workflow_resume tool", () => {
     expect(workflowService.retryRunFromCheckpoint).not.toHaveBeenCalled();
   });
 
-  test("explains when a failed run cannot be retried and suggests a fresh run", async () => {
+  test("rejects default resume of a run its own script failed, and asks for a corrected script", async () => {
     using tempDir = new TestTempDir("test-workflow-resume-failed-ineligible");
     const workflowService = buildWorkflowService({
       getRun: mock(async () => buildFailedRun("SyntaxError: Unexpected token")),
@@ -421,8 +427,89 @@ describe("workflow_resume tool", () => {
           mockToolCallOptions
         )
       )
-    ).rejects.toThrow(/start a fresh run with workflow_run/);
+    ).rejects.toThrow(/script_source/);
     expect(workflowService.resumeRun).not.toHaveBeenCalled();
+    expect(workflowService.retryRunFromCheckpoint).not.toHaveBeenCalled();
+  });
+
+  test("an unchanged rerun of a run its own script failed is refused, with how to continue it", async () => {
+    using tempDir = new TestTempDir("test-workflow-resume-same-script-refused");
+    const failedRun = buildFailedRun("SyntaxError: Unexpected token");
+    const workflowService = buildWorkflowService({ getRun: mock(async () => failedRun) });
+    const tool = createWorkflowResumeTool({
+      ...createTestToolConfig(tempDir.path, { workspaceId: "workspace-1" }),
+      trusted: true,
+      workflowService,
+    });
+
+    await expect(
+      Promise.resolve(
+        tool.execute!(
+          { run_id: "wfr_resume_me", run_in_background: false, mode: "retry_from_checkpoint" },
+          mockToolCallOptions
+        )
+      )
+    ).rejects.toThrow(describeFailedWorkflowRunRecovery(failedRun));
+    expect(workflowService.retryRunFromCheckpoint).not.toHaveBeenCalled();
+  });
+
+  test("a resumed run that fails again reports how to continue it", async () => {
+    using tempDir = new TestTempDir("test-workflow-resume-fails-again");
+    const failedBefore = buildFailedRun();
+    const failedAgain = buildRun({
+      status: "failed",
+      events: [
+        ...failedBefore.events,
+        { sequence: 4, type: "status", at: "2026-05-29T00:00:02.000Z", status: "running" },
+        { sequence: 5, type: "error", at: "2026-05-29T00:00:03.000Z", message: "later stage" },
+        { sequence: 6, type: "status", at: "2026-05-29T00:00:03.000Z", status: "failed" },
+      ],
+    });
+    const getRun = mock(async () => failedAgain);
+    getRun.mockImplementationOnce(async () => failedBefore);
+    const tool = createWorkflowResumeTool({
+      ...createTestToolConfig(tempDir.path, { workspaceId: "workspace-1" }),
+      trusted: true,
+      workflowService: buildWorkflowService({
+        getRun,
+        retryRunFromCheckpoint: mock(async () => {
+          throw new Error("later stage");
+        }),
+      }),
+    });
+
+    await expect(
+      Promise.resolve(
+        tool.execute!(
+          { run_id: "wfr_resume_me", run_in_background: false, script_source: CORRECTED_SOURCE },
+          mockToolCallOptions
+        )
+      )
+    ).rejects.toThrow(`later stage. ${describeFailedWorkflowRunRecovery(failedAgain)}`);
+  });
+
+  test("a resume refused before its runner starts keeps its own error", async () => {
+    using tempDir = new TestTempDir("test-workflow-resume-refused");
+    const refusal = new Error("Project trust is required to resume project-local workflow runs");
+    const tool = createWorkflowResumeTool({
+      ...createTestToolConfig(tempDir.path, { workspaceId: "workspace-1" }),
+      trusted: true,
+      workflowService: buildWorkflowService({
+        getRun: mock(async () => buildFailedRun()),
+        retryRunFromCheckpoint: mock(async () => {
+          throw refusal;
+        }),
+      }),
+    });
+
+    const thrown: unknown = await Promise.resolve(
+      tool.execute!(
+        { run_id: "wfr_resume_me", run_in_background: false, script_source: CORRECTED_SOURCE },
+        mockToolCallOptions
+      )
+    ).catch((error: unknown) => error);
+
+    expect(thrown).toBe(refusal);
   });
 
   test("retries a failed run from checkpoint when explicitly requested", async () => {
@@ -489,7 +576,10 @@ describe("workflow_resume tool", () => {
     expect(result).not.toHaveProperty("run");
   });
 
-  test("rejects checkpoint retry of an ineligible failed run", async () => {
+  test.each([
+    ["an explicit mode", { mode: "retry_from_checkpoint" as const }],
+    ["a corrected script", { mode: null, script_source: CORRECTED_SOURCE }],
+  ])("rejects checkpoint retry of an ineligible failed run with %s", async (_label, request) => {
     using tempDir = new TestTempDir("test-workflow-resume-retry-unsafe");
     // An unfinished patch step makes checkpoint retry unsafe.
     const unsafeRun = buildRun({
@@ -516,11 +606,89 @@ describe("workflow_resume tool", () => {
     await expect(
       Promise.resolve(
         tool.execute!(
-          { run_id: "wfr_resume_me", run_in_background: false, mode: "retry_from_checkpoint" },
+          { run_id: "wfr_resume_me", run_in_background: false, ...request },
           mockToolCallOptions
         )
       )
     ).rejects.toThrow(/cannot be retried from checkpoint/i);
+    expect(workflowService.retryRunFromCheckpoint).not.toHaveBeenCalled();
+  });
+
+  test.each([
+    ["failed", false, "retryRunFromCheckpoint", "retry_from_checkpoint"],
+    ["failed", true, "retryRunFromCheckpointInBackground", "retry_from_checkpoint"],
+    ["interrupted", false, "resumeRun", "resume"],
+    ["interrupted", true, "resumeRunInBackground", "resume"],
+  ] as const)(
+    "continues a %s run from a corrected script (background: %s) through %s",
+    async (status, background, method, mode) => {
+      using tempDir = new TestTempDir("test-workflow-resume-corrected-script");
+      // A script error: rerunning the stored script is refused, the corrected one is not.
+      const run =
+        status === "failed"
+          ? buildFailedRun("TypeError: cannot read property 'id' of undefined")
+          : buildRun();
+      const workflowService = buildWorkflowService({ getRun: mock(async () => run) });
+      const tool = createWorkflowResumeTool({
+        ...createTestToolConfig(tempDir.path, { workspaceId: "workspace-1" }),
+        trusted: true,
+        workflowService,
+      });
+
+      const result = await tool.execute!(
+        {
+          run_id: "wfr_resume_me",
+          run_in_background: background,
+          mode: null,
+          script_source: CORRECTED_SOURCE,
+        },
+        mockToolCallOptions
+      );
+
+      const methods = [
+        "resumeRun",
+        "resumeRunInBackground",
+        "retryRunFromCheckpoint",
+        "retryRunFromCheckpointInBackground",
+      ] as const;
+      for (const other of methods.filter((name) => name !== method)) {
+        expect(workflowService[other]).not.toHaveBeenCalled();
+      }
+      expect(workflowService[method]).toHaveBeenCalledTimes(1);
+      expect(workflowService[method]).toHaveBeenCalledWith(
+        expect.objectContaining({
+          runId: "wfr_resume_me",
+          script: expect.objectContaining({ source: CORRECTED_SOURCE, sourceKind: "inline" }),
+        })
+      );
+      expect(result).toMatchObject({ runId: "wfr_resume_me", mode });
+    }
+  );
+
+  test("refuses a corrected inline script when the project is not trusted", async () => {
+    using tempDir = new TestTempDir("test-workflow-resume-corrected-untrusted");
+    const workflowService = buildWorkflowService({
+      getRun: mock(async () => buildFailedRun("TypeError: boom")),
+    });
+    const tool = createWorkflowResumeTool({
+      ...createTestToolConfig(tempDir.path, { workspaceId: "workspace-1" }),
+      trusted: false,
+      workflowService,
+    });
+
+    await expect(
+      Promise.resolve(
+        tool.execute!(
+          {
+            run_id: "wfr_resume_me",
+            run_in_background: false,
+            mode: null,
+            script_source: CORRECTED_SOURCE,
+          },
+          mockToolCallOptions
+        )
+      )
+    ).rejects.toThrow(/Project trust is required/);
     expect(workflowService.retryRunFromCheckpoint).not.toHaveBeenCalled();
   });
 

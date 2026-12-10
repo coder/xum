@@ -13,6 +13,8 @@ struct WorkspacesView: View {
             if let list = model.list {
                 if list.loaded {
                     if list.listSections.isEmpty { emptyView } else { listView(list) }
+                } else if let coder = coderStatus {
+                    CoderStatusPanel(server: coder.server, status: coder.status, card: false)
                 } else if let server = unauthorizedServer {
                     EmptyStateView(
                         "Sign in to \(server.name)",
@@ -45,17 +47,28 @@ struct WorkspacesView: View {
         model.servers.current.flatMap { model.servers.currentStatus?.signInReason != nil ? $0 : nil }
     }
 
+    /// The current server is reached through Coder, and Coder answered instead of the server.
+    private var coderStatus: (server: ServerRecord, status: ServerStatus)? {
+        guard let server = model.servers.current, let status = model.servers.currentStatus,
+              CoderStatusPanel.shows(status) else { return nil }
+        return (server, status)
+    }
+
     private var emptyView: some View {
         EmptyStateView("No workspaces", systemImage: "square.stack.3d.up", description: "Start a new chat to create one.") {
             Button("New Chat") { model.sheet = .newChat(projectPath: nil) }
                 .primaryActionStyle(controlSize: .large)
                 .disabled(model.currentOffline)
+            Button("Projects") { model.sheet = .projects }
+                .secondaryActionStyle(controlSize: .large)
         }
     }
 
     /// Cards above the rows: sign-in needed, a failed refresh, and the Offline card.
     @ViewBuilder private func statusBanner(_ list: WorkspaceListStore) -> some View {
-        if let offline {
+        if let coder = coderStatus {
+            CoderStatusPanel(server: coder.server, status: coder.status)
+        } else if let offline {
             OfflineCard(server: offline.server, since: offline.since, plainHTTPOnly: offline.plainHTTPOnly)
         } else if let server = unauthorizedServer {
             HStack(alignment: .top, spacing: 8) {
@@ -85,7 +98,7 @@ struct WorkspacesView: View {
         }
     }
 
-    private var hasBanner: Bool { offline != nil || unauthorizedServer != nil || model.list?.error != nil }
+    private var hasBanner: Bool { coderStatus != nil || offline != nil || unauthorizedServer != nil || model.list?.error != nil }
 
     /// S5 (docs/01 §7.7): the current server went Offline with the list loaded. The rows stay,
     /// dimmed, under the Offline card; the navigation title and the filter keep full contrast.
@@ -107,7 +120,7 @@ struct WorkspacesView: View {
             }
             ForEach(sections) { section in
                 Section {
-                    ForEach(section.items) { w in rootRow(w, list: list) }
+                    ForEach(list.visibleItems(section)) { w in rootRow(w, list: list) }
                     ForEach(list.tierHeaders(section)) { header in
                         AgeTierRow(header: header, sidebar: sidebar) {
                             list.toggleExpanded(WorkspaceListStore.tierKey(section.id, header.tier.index), showing: header.open)
@@ -118,25 +131,13 @@ struct WorkspacesView: View {
                         }
                     }
                 } header: {
-                    sectionHeader(section, first: section.id == sections.first?.id)
+                    sectionHeader(section, first: section.id == sections.first?.id, list: list)
                 }
             }
             if filter == .all {
                 Section {
-                    Button { model.sheet = .archived } label: {
-                        HStack {
-                            Label("Archived", systemImage: "archivebox")
-                                .textStyle(.rowTitle)
-                                .foregroundStyle(XumColor.contentPrimary)
-                            Spacer(minLength: 8)
-                            Image(systemName: "chevron.right")
-                                .font(.footnote.weight(.semibold))
-                                .foregroundStyle(XumColor.contentSecondary)
-                        }
-                        .contentShape(Rectangle())
-                    }
-                    .surfaceListRow(minHeight: 48)
-                    .opacity(offline == nil ? 1 : 0.5)
+                    footRow("Projects", systemImage: "folder", sheet: .projects)
+                    footRow("Archived", systemImage: "archivebox", sheet: .archived)
                 }
             }
         }
@@ -158,6 +159,23 @@ struct WorkspacesView: View {
         .refreshable { await list.refresh() }
     }
 
+    private func footRow(_ title: String, systemImage: String, sheet: AppSheet) -> some View {
+        Button { model.sheet = sheet } label: {
+            HStack {
+                Label(title, systemImage: systemImage)
+                    .textStyle(.rowTitle)
+                    .foregroundStyle(XumColor.contentPrimary)
+                Spacer(minLength: 8)
+                Image(systemName: "chevron.right")
+                    .font(.footnote.weight(.semibold))
+                    .foregroundStyle(XumColor.contentSecondary)
+            }
+            .contentShape(Rectangle())
+        }
+        .surfaceListRow(minHeight: 48)
+        .opacity(offline == nil ? 1 : 0.5)
+    }
+
     @ViewBuilder private func rootRow(_ w: Workspace, list: WorkspaceListStore) -> some View {
         let expanded = list.isExpanded(w.id)
         WorkspaceListRow(workspace: w, state: list.rowState(w.id), sidebar: sidebar, dimmed: offline != nil,
@@ -171,8 +189,30 @@ struct WorkspacesView: View {
         }
     }
 
+    /// Tapping a header collapses or expands its section (the web sidebar's project toggle).
+    private func sectionHeader(_ section: WorkspaceSection, first: Bool, list: WorkspaceListStore) -> some View {
+        let open = list.isSectionExpanded(section.id)
+        return Button {
+            withAnimation(.easeInOut(duration: 0.2)) { list.toggleExpanded(WorkspaceListStore.sectionKey(section.id), showing: open) }
+        } label: {
+            HStack(spacing: XumMetrics.space4) {
+                sectionLabel(section, first: first)
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 10, weight: .semibold))
+                    .rotationEffect(.degrees(open ? 90 : 0))
+                    .foregroundStyle(XumColor.contentSecondary)
+                Spacer(minLength: 0)
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("\(section.title), \(section.allItems.count)")
+        .accessibilityValue(open ? "Expanded" : "Collapsed")
+        .accessibilityAddTraits(.isHeader)
+    }
+
     /// The first header ends "As of <relative>" while offline: the rows are what the server last sent.
-    @ViewBuilder private func sectionHeader(_ section: WorkspaceSection, first: Bool) -> some View {
+    @ViewBuilder private func sectionLabel(_ section: WorkspaceSection, first: Bool) -> some View {
         let base = "\(section.title) · \(section.allItems.count)"
         if first, let offline {
             // Ticks with the Offline card's "Last answered" line so the two never disagree.
@@ -355,9 +395,13 @@ struct WorkspaceRow: View {
 
     private var time: String { RelativeTime.short(activity?.recency ?? workspace.createdAt) }
 
+    /// AgentListItem's pin mark; the flat list's avatar rows show pinning by their section instead.
+    var showsPin: Bool { workspace.isPinned && badge == nil && !compact }
+
     /// "<title>, <status>, <project>, <time>" (docs/03 §1).
     var accessibilityText: String {
         var parts = [workspace.displayName, mark.label, badge?.name ?? (workspace.isScratch ? "Chats" : workspace.projectName), time]
+        if showsPin { parts.append("Pinned") }
         if unread { parts.append("Unread") }
         return parts.filter { !$0.isEmpty }.joined(separator: ", ")
     }
@@ -381,10 +425,17 @@ struct WorkspaceRow: View {
                 if unread { StatusDot(color: XumColor.contentLink, size: 9).accessibilityLabel("Unread") }
             } else {
                 VStack(alignment: .trailing, spacing: 5) {
-                    Text(time)
-                        .textStyle(.caption)
-                        .foregroundStyle(XumColor.contentSecondary)
-                        .monospacedDigit()
+                    HStack(spacing: XumMetrics.space4) {
+                        if showsPin {
+                            Image(systemName: "pin.fill")
+                                .font(.system(size: 10, weight: .semibold))
+                                .accessibilityHidden(true)
+                        }
+                        Text(time)
+                            .textStyle(.caption)
+                            .monospacedDigit()
+                    }
+                    .foregroundStyle(XumColor.contentSecondary)
                     if unread {
                         StatusDot(color: XumColor.contentLink, size: 9).accessibilityLabel("Unread")
                     } else if let diff, diff.added + diff.removed > 0 {
