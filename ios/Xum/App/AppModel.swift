@@ -9,6 +9,7 @@ enum AppSheet: Identifiable, Hashable {
     /// Sign-in for one server, opened from its page or the server menu.
     case signIn(serverID: String)
     case archived
+    case projects
 
     var id: String {
         switch self {
@@ -17,6 +18,7 @@ enum AppSheet: Identifiable, Hashable {
         case .newChat: "new"
         case .signIn(let id): "signin-\(id)"
         case .archived: "archived"
+        case .projects: "projects"
         }
     }
 }

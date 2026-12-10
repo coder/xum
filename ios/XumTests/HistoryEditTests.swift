@@ -221,9 +221,12 @@ struct HistoryEditTests {
         let s = await store(server)
         s.beginEdit(try message(s, "u1"))
         s.draft.setText("rewritten")
-        let edit = Task { try await s.send(s.draft.text, model: "m", agentId: "exec", thinking: nil) }
+        final class Took { var taken = false }
+        let took = Took()
+        let edit = Task { try await s.send(s.draft.text, model: "m", agentId: "exec", thinking: nil, taken: { took.taken = true }) }
         await settle()
-        #expect(s.editing == nil)
+        // Taken while its request still waits for the turn's end: the composer can send again.
+        #expect(s.editing == nil && took.taken)
 
         s.draft.setText("follow-up")
         let followUp = Task { try await s.send(s.draft.text, model: "m", agentId: "exec", thinking: nil) }

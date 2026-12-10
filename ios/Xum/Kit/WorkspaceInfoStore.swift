@@ -43,6 +43,86 @@ struct ModelUsage: Identifiable, Hashable, Sendable {
     }
 }
 
+/// What fills the context (`tokenizer.calculateStats`): token consumers and the files the file
+/// tools read, each a share of `totalTokens`.
+struct ContextBreakdown: Hashable, Sendable {
+    struct Consumer: Hashable, Sendable {
+        var name: String
+        var tokens: Int
+        var percentage: Double
+        /// Tool definitions versus the calls themselves, when the server splits them.
+        var fixedTokens: Int?
+        var variableTokens: Int?
+    }
+    struct File: Hashable, Sendable { var path: String; var tokens: Int }
+
+    var consumers: [Consumer]
+    var files: [File]
+    var totalTokens: Int
+
+    init(json j: JSONValue) {
+        consumers = (j["consumers"]?.array ?? []).compactMap { c in
+            guard let name = c["name"]?.string else { return nil }
+            return Consumer(name: name, tokens: c["tokens"]?.int ?? 0, percentage: c["percentage"]?.double ?? 0,
+                            fixedTokens: c["fixedTokens"]?.int, variableTokens: c["variableTokens"]?.int)
+        }
+        files = (j["topFilePaths"]?.array ?? []).compactMap { f in
+            f["path"]?.string.map { File(path: $0, tokens: f["tokens"]?.int ?? 0) }
+        }
+        totalTokens = j["totalTokens"]?.int ?? 0
+    }
+
+    var isEmpty: Bool { totalTokens == 0 }
+}
+
+/// What compaction attaches to the next message (`workspace.getPostCompactionState`): the plan
+/// and the tracked file diffs, minus the items the user excluded (`plan`, `file:<path>`).
+struct PostCompactionState: Hashable, Sendable {
+    static let planItem = "plan"
+    static func fileItem(_ path: String) -> String { "file:" + path }
+
+    var planPath: String?
+    var trackedFilePaths: [String]
+    var excluded: Set<String>
+
+    init(json j: JSONValue) {
+        planPath = j["planPath"]?.string
+        trackedFilePaths = (j["trackedFilePaths"]?.array ?? []).compactMap(\.string)
+        excluded = Set((j["excludedItems"]?.array ?? []).compactMap(\.string))
+    }
+
+    var isEmpty: Bool { planPath == nil && trackedFilePaths.isEmpty }
+}
+
+/// Prompt-cache health of the session (cacheHealth.ts getCacheHealth over the session buckets).
+struct CacheHealth: Hashable, Sendable {
+    /// Cache reads over all prompt tokens; nil without prompt tokens.
+    var readRatio: Double?
+    var writeTokens: Int
+    /// What the cache writes cost; nil when a bucket that wrote to the cache is unpriced.
+    var rewriteCost: Double?
+
+    /// nil when no bucket touched a prompt cache: most providers report none, and a 0% read
+    /// share would be noise (getSessionCacheHealth).
+    init?(parts: [ModelUsage]) {
+        guard parts.contains(where: { $0.cached.tokens + $0.cacheCreate.tokens > 0 }) else { return nil }
+        var uncached = 0, read = 0, write = 0
+        var cost: Double? = 0
+        for p in parts {
+            uncached += p.input.tokens
+            read += p.cached.tokens
+            write += p.cacheCreate.tokens
+            guard p.cacheCreate.tokens > 0 else { continue }
+            let c = p.hasUnknownCosts ? nil : p.cacheCreate.cost
+            cost = cost.flatMap { total in c.map { total + $0 } }
+        }
+        let prompt = uncached + read + write
+        readRatio = prompt > 0 ? Double(read) / Double(prompt) : nil
+        writeTokens = write
+        rewriteCost = cost
+    }
+}
+
 /// Response timing (`workspace.stats.subscribe`): the last request and session totals.
 struct TimingStats: Hashable, Sendable {
     struct Request: Hashable, Sendable {
@@ -115,6 +195,8 @@ struct ChangedFile: Identifiable, Hashable, Sendable {
     var added: Int
     var removed: Int
     var untracked: Bool
+    /// A rename's old path.
+    var oldPath: String? = nil
 }
 
 /// The right-sidebar data of one workspace (desktop's Costs, Stats, Artifacts and Review tabs),
@@ -129,6 +211,16 @@ final class WorkspaceInfoStore {
     private(set) var contextModel: String?
     private(set) var usageLoaded = false
     private(set) var timing: TimingStats?
+    private(set) var cacheHealth: CacheHealth?
+    /// Open sub-agents' share of the session cost, and how many sub-agents it comes from.
+    private(set) var subagentCost: Double = 0
+    private(set) var subagentCount = 0
+
+    private(set) var contextBreakdown: ContextBreakdown?
+    private(set) var contextBreakdownLoading = false
+    private var contextBreakdownRun = 0
+    private(set) var postCompaction: PostCompactionState?
+    private(set) var postCompactionError: String?
 
     private(set) var artifacts: [ArtifactEntry] = []
     /// Set when the server cannot list artifacts (experiment off, runtime without a scratch dir).
@@ -155,12 +247,15 @@ final class WorkspaceInfoStore {
     private(set) var timelineErrorKind: TimelineErrorKind?
 
     let workflows: WorkflowRunsStore
+    let reviewState: ReviewStateStore
     let goals: GoalStore
 
-    init(workspaceId: String, client: APIClient) {
+    init(workspaceId: String, client: APIClient, defaults: UserDefaults = .standard) {
         self.workspaceId = workspaceId
         self.client = client
+        self.defaults = defaults
         workflows = WorkflowRunsStore(workspaceId: workspaceId, client: client)
+        reviewState = ReviewStateStore(workspaceId: workspaceId, client: client)
         goals = GoalStore(workspaceId: workspaceId, client: client)
     }
 
@@ -177,18 +272,64 @@ final class WorkspaceInfoStore {
         // Live sub-agents are not in the ledger yet; skip a child already rolled up into it, as
         // the desktop Costs tab does, so it is not counted twice.
         let rolledUp = Set((r["rolledUpFrom"]?.object ?? [:]).keys)
+        let ledger = Array(byModel.values)
+        var subagentByModel: [String: ModelUsage] = [:]
+        var count = 0
         for (child, entry) in await subagents?["children"]?.object ?? [:] where !rolledUp.contains(child) {
+            count += entry["workspaceCount"]?.int ?? 0
             for (k, v) in entry["byModel"]?.object ?? [:] {
                 let u = ModelUsage(model: k, json: v)
-                if byModel[k] == nil { byModel[k] = u } else { byModel[k]?.add(u) }
+                if subagentByModel[k] == nil { subagentByModel[k] = u } else { subagentByModel[k]?.add(u) }
             }
         }
+        for (k, u) in subagentByModel {
+            if byModel[k] == nil { byModel[k] = u } else { byModel[k]?.add(u) }
+        }
         usage = byModel.values.sorted { $0.cost == $1.cost ? $0.totalTokens > $1.totalTokens : $0.cost > $1.cost }
+        // Ledger and sub-agent buckets stay separate parts, so an unpriced bucket that wrote
+        // nothing cannot hide a known rewrite cost.
+        cacheHealth = CacheHealth(parts: ledger + Array(subagentByModel.values))
+        subagentCost = subagentByModel.values.reduce(0) { $0 + $1.cost }
+        subagentCount = subagentByModel.isEmpty ? 0 : count
         if let u = r["lastRequest"]?["usage"] {
             contextTokens = ["input", "cached", "cacheCreate"].reduce(0) { $0 + (u[$1]?["tokens"]?.int ?? 0) }
             contextModel = r["lastRequest"]?["model"]?.string
         }
         usageLoaded = true
+    }
+
+    /// The backend counts the history itself; only the newest request may land, as the web
+    /// drops a superseded one (WorkspaceConsumerManager). A failure leaves an empty breakdown.
+    func loadContextBreakdown(model: String) async {
+        contextBreakdownRun += 1
+        let run = contextBreakdownRun
+        contextBreakdownLoading = true
+        let r = try? await client.call("tokenizer/calculateStats", ["workspaceId": .string(workspaceId), "model": .string(model)])
+        guard run == contextBreakdownRun else { return }
+        contextBreakdown = r.map(ContextBreakdown.init(json:)) ?? ContextBreakdown(json: [:])
+        contextBreakdownLoading = false
+    }
+
+    /// A failed fetch keeps the state already shown, as the web does.
+    func loadPostCompaction() async {
+        guard let r = try? await client.call("workspace/getPostCompactionState", ws) else { return }
+        postCompaction = PostCompactionState(json: r)
+    }
+
+    /// Sets each item to `excluded` in turn (the web's toggle-all loop). An item changes on
+    /// screen only once the server took it; a refusal leaves it and says why.
+    func setExcluded(_ items: [String], _ excluded: Bool) async {
+        postCompactionError = nil
+        for item in items where postCompaction?.excluded.contains(item) != excluded {
+            do {
+                _ = try await client.call("workspace/setPostCompactionExclusion",
+                                          ["workspaceId": .string(workspaceId), "itemId": .string(item), "excluded": .bool(excluded)])
+                if excluded { postCompaction?.excluded.insert(item) } else { postCompaction?.excluded.remove(item) }
+            } catch {
+                postCompactionError = error.localizedDescription
+                return
+            }
+        }
     }
 
     /// Follows the timing snapshot stream until the calling task is cancelled, reconnecting
@@ -351,7 +492,7 @@ final class WorkspaceInfoStore {
     /// Diff base (sets `$b`): the merge base with the project's review base when one is set (the
     /// desktop Review panel's `defaultBaseByProject`), else with origin's default branch
     /// (origin/HEAD, so `develop` or `master` trunks work), else origin/main, main or master, else
-    /// HEAD. Shared with the list's diff badges so both count the same changes.
+    /// HEAD. The list's diff badges count against it; the Changes tab follows the desktop's base picker.
     static func base(reviewBase: String?) -> String {
         let fallback = #"t=$(git symbolic-ref -q --short refs/remotes/origin/HEAD 2>/dev/null); b=$({ [ -n "$t" ] && git merge-base HEAD "$t"; } 2>/dev/null || git merge-base HEAD origin/main 2>/dev/null || git merge-base HEAD main 2>/dev/null || git merge-base HEAD master 2>/dev/null || git rev-parse HEAD)"#
         // A base that starts with "-" would reach git as an option, so it falls back instead.
@@ -370,10 +511,121 @@ final class WorkspaceInfoStore {
         return (config?["userPreferences"]?["review"]?["defaultBaseByProject"]?.object ?? [:]).compactMapValues(\.string)
     }
 
-    /// The workspace's project, for its review base; nil uses the automatic base.
+    /// The workspace's project, for its review base.
     var projectPath: String?
-    /// The review base the Changes list was loaded against, so a file's diff uses the same one.
-    private var reviewBase: String?
+    /// The trunk a sub-agent task was created from (`taskTrunkBranch`), which the desktop prefers
+    /// over the project default and the detected trunk.
+    var taskTrunkBranch: String?
+
+    // The desktop Review panel's base and filter (ReviewPanel.tsx): the workspace's own pick (kept
+    // on this device, as the desktop keeps it in local storage), else the project's default
+    // (`review.defaultBaseByProject`), else the detected trunk; `review.includeUncommitted` is global.
+    private let defaults: UserDefaults
+    private var baseKey: String { "review.diffBase.\(workspaceId)" }
+    private(set) var diffBase: String?
+    private(set) var projectBase: String?
+    private(set) var includeUncommitted = false
+    /// The suggested bases that exist in this checkout, for the picker.
+    private(set) var availableBases: [String] = []
+    /// What the Changes list was loaded against, so a file's diff uses the same.
+    private var loadedBase: (base: String, uncommitted: Bool)?
+
+    private func loadPreferences() async {
+        let config = try? await client.call("config/getConfig")
+        let prefs = config?["userPreferences"]?["review"]
+        includeUncommitted = prefs?["includeUncommitted"]?.bool ?? false
+        projectBase = projectPath.flatMap { prefs?["defaultBaseByProject"]?[$0]?.string }
+        if let picked = defaults.string(forKey: baseKey) {
+            diffBase = picked
+        } else if let trunk = Self.metadataBase(taskTrunkBranch) {
+            diffBase = trunk
+            defaults.set(trunk, forKey: baseKey)
+        } else if let projectBase {
+            diffBase = projectBase
+        } else if let projectPath {
+            // Persisted like the desktop's, so a later project default does not move this one; but
+            // only once the config has loaded, since a failed read may hide a project default.
+            // ReviewPanel rechecks the key too: a base picked during detection wins.
+            if let detected = try? await detectedBase(projectPath), defaults.string(forKey: baseKey) == nil {
+                diffBase = detected
+                if config != nil { defaults.set(detected, forKey: baseKey) }
+            }
+        }
+    }
+
+    /// ReviewPanel toMetadataDiffBase: the branch name, without a `refs/heads/` prefix.
+    static func metadataBase(_ trunk: String?) -> String? {
+        guard var t = trunk?.trimmingCharacters(in: .whitespacesAndNewlines), !t.isEmpty else { return nil }
+        if t.hasPrefix("refs/heads/") { t.removeFirst("refs/heads/".count) }
+        return t.isEmpty ? nil : t
+    }
+
+    /// The recommended trunk's origin copy when that ref exists, else the local branch.
+    private func detectedBase(_ projectPath: String) async throws -> String {
+        guard let trunk = try await client.call("projects/listBranches", ["projectPath": .string(projectPath)])["recommendedTrunk"]?.string,
+              !trunk.isEmpty else { return "origin/main" }
+        let existing = try? await existingRefs(["origin/" + trunk])
+        return existing?.isEmpty == false ? "origin/" + trunk : trunk
+    }
+
+    private func existingRefs(_ refs: [String]) async throws -> [String] {
+        let words = refs.map(Self.shellQuoted).joined(separator: " ")
+        let out = try await bash("for r in \(words); do git rev-parse --verify --quiet \"$r^{commit}\" >/dev/null && printf '%s\\n' \"$r\"; done; true")
+        return out.split(separator: "\n").map(String.init)
+    }
+
+    func loadBaseSuggestions() async {
+        let refs = ReviewDiff.suggestedBases.filter { $0 != "--staged" }
+        let found = (try? await existingRefs(refs)) ?? refs
+        availableBases = ReviewDiff.suggestedBases.filter { $0 == "--staged" || found.contains($0) }
+    }
+
+    func setDiffBase(_ base: String) async {
+        let base = base.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard ReviewDiff.isUsableBase(base) else { return }
+        defaults.set(base, forKey: baseKey)
+        diffBase = base
+        await loadChanges()
+    }
+
+    /// "Set as default" for the project: the desktop's `defaultBaseByProject` write.
+    func makeProjectDefault() async {
+        guard let projectPath, let diffBase else { return }
+        let call = SettingsCalls.preferences(["review": ["defaultBaseByProject": [projectPath: .string(diffBase)]]])
+        if (try? await client.call(call.procedure, call.body)) != nil { projectBase = diffBase }
+    }
+
+    /// A review preference write that failed, shown over the Changes list until the next write.
+    private(set) var preferenceError: String?
+
+    /// What the server said, when it said it in words: a JSON body yields only its string
+    /// `message` or `error`, never the body itself.
+    static func plainMessage(_ error: Error) -> String? {
+        let text: String?
+        switch error as? APIError {
+        case .http(_, let body)?:
+            if let json = JSONValue.parse(Data(body.utf8)) { text = json.string ?? json["message"]?.string ?? json["error"]?.string }
+            else { text = body.contains("<") ? nil : body }
+        case .rejected(let m)?, .transport(let m)?: text = m
+        default: text = nil
+        }
+        guard let t = text?.trimmingCharacters(in: .whitespacesAndNewlines), !t.isEmpty, t.count <= 200, !t.contains("\n"), !t.hasPrefix("{") else { return nil }
+        return t
+    }
+
+    /// The toggle moves only once the preference is saved: every refresh reads it back.
+    func setIncludeUncommitted(_ on: Bool) async {
+        let call = SettingsCalls.preference(["review", "includeUncommitted"], .bool(on))
+        do {
+            _ = try await client.call(call.procedure, call.body)
+        } catch {
+            preferenceError = "Could not save the uncommitted filter" + (Self.plainMessage(error).map { ": \($0)" } ?? ".")
+            return
+        }
+        preferenceError = nil
+        includeUncommitted = on
+        await loadChanges()
+    }
 
     private func bash(_ script: String) async throws -> String {
         let r = try await client.call("workspace/executeBash", ["workspaceId": .string(workspaceId), "script": .string(script),
@@ -396,11 +648,19 @@ final class WorkspaceInfoStore {
         changesLoad += 1
         let load = changesLoad
         do {
-            var base = reviewBase
-            if let projectPath { base = await Self.reviewBases(client)[projectPath] }
-            let out = try await bash(Self.base(reviewBase: base) + #"; printf 'BASE %s\0' "$b"; git diff --numstat -z "$b"; printf 'UNTRACKED\0'; git ls-files --others --exclude-standard -z | while IFS= read -r -d '' f; do printf '%s\0%s\0' "$(awk 'END {print NR}' "./$f" 2>/dev/null)" "$f"; done"#)
+            await loadPreferences()
+            let base = diffBase ?? "origin/main", uncommitted = includeUncommitted
+            guard ReviewDiff.isUsableBase(base) else { throw APIError.rejected("\(base) is not a usable diff base") }
+            let head = base == "HEAD" || base == "--staged"
+                ? "b=$(git rev-parse HEAD)" : "b=$(git merge-base \(Self.shellQuoted(base)) HEAD)"
+            // The desktop lists untracked files only where its diff reaches the working tree.
+            let untracked = uncommitted || base == "HEAD"
+                ? #" && git ls-files --others --exclude-standard -z | while IFS= read -r -d '' f; do printf '%s\0%s\0' "$(awk 'END {print NR}' "./$f" 2>/dev/null)" "$f"; done"# : ""
+            let out = try await bash(head + #" && printf 'BASE %s\0' "$b" && "#
+                                     + ReviewDiff.command(base: base, includeUncommitted: uncommitted, output: .numstat)
+                                     + #" && printf 'UNTRACKED\0'"# + untracked)
             guard load == changesLoad else { return }
-            reviewBase = base
+            loadedBase = (base, uncommitted)
             (changesBase, changes) = Self.parseChanges(out)
             changesError = nil
         } catch {
@@ -425,23 +685,39 @@ final class WorkspaceInfoStore {
         while let record = fields.popFirst(), record != "UNTRACKED" {
             let cols = record.split(separator: "\t", maxSplits: 2, omittingEmptySubsequences: false).map(String.init)
             guard cols.count == 3 else { continue }
-            var path = cols[2]
+            var path = cols[2], oldPath: String?
             if path.isEmpty {
-                _ = fields.popFirst()
+                oldPath = fields.popFirst()
                 path = fields.popFirst() ?? ""
             }
-            if !path.isEmpty { files.append(ChangedFile(path: path, added: Int(cols[0]) ?? 0, removed: Int(cols[1]) ?? 0, untracked: false)) }
+            if !path.isEmpty {
+                files.append(ChangedFile(path: path, added: Int(cols[0]) ?? 0, removed: Int(cols[1]) ?? 0, untracked: false,
+                                         oldPath: oldPath.flatMap { $0.isEmpty || $0 == path ? nil : $0 }))
+            }
         }
         while let lines = fields.popFirst(), let path = fields.popFirst() {
             if !path.isEmpty { files.append(ChangedFile(path: path, added: Int(lines) ?? 0, removed: 0, untracked: true)) }
         }
-        return (base, files)
+        // `--staged` with uncommitted changes lists a file once per diff; the desktop's
+        // buildFileTree keeps its first record.
+        var seen = Set<String>()
+        return (base, files.filter { seen.insert($0.path).inserted })
     }
 
     func diff(_ file: ChangedFile) async throws -> String {
         let quoted = Self.shellQuoted(file.path)
         if file.untracked { return try await bash("git diff --no-index -- /dev/null \(quoted); true") }
-        return try await bash(Self.base(reviewBase: reviewBase) + "; git diff \"$b\" -- \(quoted)")
+        let loaded = loadedBase ?? (diffBase ?? "origin/main", includeUncommitted)
+        let paths = [file.oldPath, file.path].compactMap { $0 }
+        let out = try await bash(ReviewDiff.command(base: loaded.base, includeUncommitted: loaded.uncommitted, output: .patch, paths: paths))
+        return Self.webFileDiff(out)
+    }
+
+    /// The desktop's Review panel parses one executeBash output of every file, which ends without
+    /// the final newline; hunk ids (read marks) hash every line, so no file's diff keeps it, the
+    /// last one included. A git patch line is never empty, so this drops nothing else.
+    static func webFileDiff(_ out: String) -> String {
+        out.hasSuffix("\n") ? String(out.dropLast()) : out
     }
 
     // MARK: - Timeline (`workspace/timeline/*`)

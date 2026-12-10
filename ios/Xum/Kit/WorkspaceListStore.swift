@@ -153,10 +153,20 @@ final class WorkspaceListStore {
     var creatableProjects: [Project] { Self.creatable(projects, configs: projectConfigs) }
 
     static func creatable(_ projects: [Project], configs: [String: JSONValue]) -> [Project] {
-        projects.filter { p in
-            let c = configs[p.path]
-            return c?["projectKind"]?.string != "system" && c?["parentProjectPath"]?.string == nil && p.path != "_scratch"
-        }
+        user(projects, configs: configs).filter { configs[$0.path]?["parentProjectPath"]?.string == nil }
+    }
+
+    /// Every project the user added, sub-projects included: the Projects sheet lists and removes
+    /// these (removing a sub-project only unlinks it).
+    var userProjects: [Project] { Self.user(projects, configs: projectConfigs) }
+
+    static func user(_ projects: [Project], configs: [String: JSONValue]) -> [Project] {
+        projects.filter { configs[$0.path]?["projectKind"]?.string != "system" && $0.path != "_scratch" }
+    }
+
+    func parentProject(of path: String) -> String? {
+        guard let parent = projectConfigs[path]?["parentProjectPath"]?.string, !parent.isEmpty else { return nil }
+        return parent
     }
 
     /// nil while the project list has not loaded the project (the server then decides).
@@ -188,12 +198,52 @@ final class WorkspaceListStore {
         projects = (p.array ?? []).compactMap { pair in
             guard let path = pair[0]?.string else { return nil }
             configs[path] = pair[1] ?? .null
-            let custom = pair[1]?["displayName"]?.string?.trimmingCharacters(in: .whitespaces)
-            return Project(path: path, name: custom?.isEmpty == false ? custom! : URL(fileURLWithPath: path).lastPathComponent)
+            return Self.project(path, pair[1])
         }
         projectConfigs = configs
         // An older project list must not hide a workspace whose project was made since it was read.
         workspaces.forEach(addProject(of:))
+    }
+
+    private static func project(_ path: String, _ config: JSONValue?) -> Project {
+        let custom = config?["displayName"]?.string?.trimmingCharacters(in: .whitespaces)
+        return Project(path: path, name: custom?.isEmpty == false ? custom! : URL(fileURLWithPath: path).lastPathComponent)
+    }
+
+    /// ProjectContext.addProject: a project the server just added is listed at once, so a chat
+    /// can start in it before the next `projects/list`.
+    func added(_ added: ProjectManagement.Added) {
+        projectConfigs[added.path] = added.config
+        trustedNow.remove(added.path)
+        let p = Self.project(added.path, added.config)
+        if let i = projects.firstIndex(where: { $0.path == added.path }) { projects[i] = p } else { projects.append(p) }
+    }
+
+    /// GitInitBanner's git init, but only in a trusted project: the server commits in the folder,
+    /// which runs an existing repository's hooks. An untrusted project returns false unless
+    /// `trusting` says the user confirmed, which trusts it first.
+    func gitInit(_ path: String, trusting: Bool) async throws -> Bool {
+        if isTrusted(path) != true {
+            guard trusting else { return false }
+            try await trust(path)
+        }
+        try await ProjectManagement.gitInit(client, path: path)
+        return true
+    }
+
+    /// The web's removal: `projects.remove`, then the projects and workspaces read again (a
+    /// forced removal deleted the project's workspaces too).
+    func removeProject(_ path: String, force: Bool) async throws {
+        try await ProjectManagement.remove(client, path: path, force: force)
+        // The refresh re-adds the project of every workspace still listed here, and the
+        // deletion events of a forced removal may not have arrived yet. Through setWorkspaces,
+        // so the removed chats' watchers and navigation are cleaned up as for any removal.
+        setWorkspaces(workspaces.filter { $0.projectPath != path })
+        projects.removeAll { $0.path == path }
+        projectConfigs[path] = nil
+        // A project re-added at this path starts untrusted on the server.
+        trustedNow.remove(path)
+        await refresh()
     }
 
     func workspace(_ id: String) -> Workspace? { workspaces.first { $0.id == id } }
