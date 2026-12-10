@@ -716,7 +716,10 @@ final class WorkspaceListStore {
         runtimeStatuses = statuses
         await withTaskGroup(of: (String, (Int, Int)?).self) { g in
             for w in workspaces where !w.isScratch {
-                if devcontainers.contains(w.id), statuses[w.id] != "running" { continue }
+                // Read the runtime here, not from the ID set captured before the probe: a
+                // devcontainer a metadata event added while getRuntimeStatuses ran has no probed
+                // status, and an unprobed devcontainer gets no command either.
+                if w.runtime == .devcontainer, statuses[w.id] != "running" { continue }
                 let script = WorkspaceInfoStore.base(reviewBase: reviewBases[w.projectPath]) + #"; u=$(git ls-files --others --exclude-standard -z | while IFS= read -r -d '' f; do awk 'END {print NR}' "./$f" 2>/dev/null; done | awk '{s+=$1} END {print s+0}'); git diff --numstat "$b" | awk -v u="$u" '{a+=$1;d+=$2} END {print a+u, d+0}'"#
                 g.addTask {
                     let r = try? await self.client.call("workspace/executeBash", ["workspaceId": .string(w.id), "script": .string(script), "options": ["timeout_secs": 10]])

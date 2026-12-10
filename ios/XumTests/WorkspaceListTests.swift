@@ -372,6 +372,9 @@ struct WorkspaceListTests {
 private final class DiffStatsServer {
     var statuses: [String: String]
     var diff = "3 0"
+    /// Runs while getRuntimeStatuses is answered, before its response returns: a test can apply
+    /// a metadata event mid-probe to reach the race the gate must cover.
+    var onProbe: (() -> Void)?
     private(set) var calls: [(procedure: String, body: JSONValue?)] = []
 
     init(statuses: [String: String]) { self.statuses = statuses }
@@ -383,6 +386,7 @@ private final class DiffStatsServer {
         let json: String
         switch procedure {
         case "workspace/getRuntimeStatuses":
+            onProbe?()
             let ids = (body["workspaceIds"]?.array ?? []).compactMap(\.string)
             let statusesJSON = JSONValue.object(["success": .bool(true), "data": .object(ids.reduce(into: [:]) { $0[$1] = .string(statuses[$1] ?? "unknown") })])
             json = String(decoding: (try? JSONEncoder().encode(statusesJSON)) ?? Data("{}".utf8), as: UTF8.self)
@@ -467,5 +471,16 @@ struct WorkspaceListDiffStatsTests {
         ]))
         for _ in 0..<1000 where s.diffStats["dc1"] == nil { await Task.yield() }
         #expect(s.diffStats["dc1"].map { [$0.added, $0.removed] } == [7, 2])
+    }
+
+    /// A devcontainer that joins the list while the runtime probe is in flight was never probed:
+    /// it must get no executeBash until a later refresh answers its status (no wake on suspicion).
+    @Test func aDevcontainerAddedDuringTheProbeGetsNoUnprobedExecuteBash() async throws {
+        let server = DiffStatsServer(statuses: ["dc1": "running"])
+        let s = store(server, [devcontainerJSON("dc1")])
+        server.onProbe = { s.applyMetadata(.object(["workspaceId": .string("late"), "metadata": devcontainerJSON("late")])) }
+        await s.refreshDiffStats()
+        #expect(server.executeBashIds() == ["dc1"])
+        #expect(s.diffStats["late"] == nil)
     }
 }
