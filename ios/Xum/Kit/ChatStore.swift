@@ -1116,7 +1116,8 @@ final class ChatStore {
     func send(_ text: String, message: String? = nil, metadata: JSONValue? = nil, attachments: [DraftAttachment] = [],
               reviews: [JSONValue] = [], model: String, agentId: String, thinking: ThinkingLevel?,
               dispatch: QueuedMessage.DispatchMode = .toolEnd, oneShot: SlashCommands.OneShot? = nil,
-              selection: [String: JSONValue] = [:], settled: (@MainActor (Bool) async -> Void)? = nil) async throws -> Bool {
+              selection: [String: JSONValue] = [:], taken: (@MainActor () -> Void)? = nil,
+              settled: (@MainActor (Bool) async -> Void)? = nil) async throws -> Bool {
         // prepareMessagePayload.ts: a one-shot pins the model and/or level for this turn only.
         let model = oneShot?.model ?? model
         let thinking = oneShot?.thinking?.resolve(for: model) ?? thinking
@@ -1146,7 +1147,7 @@ final class ChatStore {
         if !parts.isEmpty || editing != nil { options["fileParts"] = .array(parts.map(\.json)) }
         let sent = ReviewNote.message(reviews, text: authored)
         if let editing {
-            let ok = await sendEdit(editing, message: sent, options: options)
+            let ok = await sendEdit(editing, message: sent, options: options, taken: taken)
             if ok, let settled { await settled(true) }
             return ok
         }
@@ -1157,6 +1158,7 @@ final class ChatStore {
         do {
             // A send while a turn runs is queued: the queued dock shows it, not the transcript.
             let id = try await draft.send(text: text, message: sent, attachments: attachments, options: options) { sendId in
+                taken?()
                 guard startsTurn else { return }
                 shownId = sendId
                 var row = ChatMessage(id: "sending." + sendId, role: .user, parts: [.text(id: "text", sent)],
@@ -1320,7 +1322,7 @@ final class ChatStore {
     /// do not carry an edit, see ComposerDraft.send): the composer gives its text back on any
     /// refusal. A `history-changed` one keeps the edit open and re-reads the transcript.
     @discardableResult
-    private func sendEdit(_ e: MessageEdit, message: String, options: [String: JSONValue]) async -> Bool {
+    private func sendEdit(_ e: MessageEdit, message: String, options: [String: JSONValue], taken: (@MainActor () -> Void)? = nil) async -> Bool {
         guard let precondition = e.precondition else { report(HistoryEdit.historyChanged); return false }
         editSending = true
         defer { editSending = false }
@@ -1330,6 +1332,7 @@ final class ChatStore {
         let typed = draft.text, attached = draft.visibleAttachments
         draft.setText("")
         draft.setAttachments([])
+        taken?()
         let sendId = UUID().uuidString.lowercased()
         var options = options
         options["sendId"] = .string(sendId)

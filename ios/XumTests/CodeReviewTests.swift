@@ -411,6 +411,14 @@ struct CodeReviewTests {
         #expect(anchors == [3: ["new"], 1: ["old"], 2: ["both"]])
     }
 
+    @Test func aHunkPrintedByBothDiffsOfAStagedBaseIsListedOnce() {
+        let file = "diff --git a/a.txt b/a.txt\n--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-a\n+b\n"
+        // A file before the last, so its final newline is trimmed as in the desktop's whole diff.
+        let out = WorkspaceInfoStore.webFileDiff(file + file + "\u{0}FILES\u{0}a.txt\u{0}b.txt\u{0}", path: "a.txt")
+        let hunks = ReviewDiff.parse(out, path: "a.txt")
+        #expect(hunks.count == 1)
+    }
+
     // MARK: - Diff base
 
     @Test func theDiffCommandsAreTheDesktops() {

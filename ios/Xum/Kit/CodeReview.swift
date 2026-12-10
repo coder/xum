@@ -35,8 +35,12 @@ enum ReviewDiff {
                     }
                     return ReviewDiffLine(raw: raw, oldLine: raw.hasPrefix("+") ? nil : old, newLine: raw.hasPrefix("-") ? nil : new)
                 }
-                hunks.append(ReviewDiffHunk(id: hunkId(path: path, oldStart: h.oldStart, newStart: h.newStart, content: lines.joined(separator: "\n")),
-                                            header: h.header, lines: numbered))
+                let id = hunkId(path: path, oldStart: h.oldStart, newStart: h.newStart, content: lines.joined(separator: "\n"))
+                // `--staged` with uncommitted changes prints a staged-only file in both diffs: one
+                // hunk, one identity (the list's ForEach and its read mark).
+                if !hunks.contains(where: { $0.id == id && $0.lines == numbered }) {
+                    hunks.append(ReviewDiffHunk(id: id, header: h.header, lines: numbered))
+                }
             }
             open = nil
             lines = []

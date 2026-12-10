@@ -74,7 +74,9 @@ struct ChatView: View {
     @State private var revisingPlan = false
     /// A send waiting on the review notes: the draft still holds its text and the notes are still
     /// attached, so a second tap would send them twice (ChatInput's in-flight guard around readReviewsForSend).
-    @State private var preparingSend = false
+    /// The send between the tap and the store taking its text and notes (an edit's request then
+    /// lasts until its turn ends); a token, so an earlier send's end does not release a later one.
+    @State private var preparingSend: UUID?
     @State private var composerFocus = ComposerFocusRequester()
     /// Replies shown as their markdown source (the footer's More menu).
     @State private var sourceShown: Set<String> = []
@@ -1362,15 +1364,17 @@ struct ChatView: View {
     private func sendMessage(_ store: ChatStore, typed: String, message: String? = nil, metadata: JSONValue?, attachments: [DraftAttachment],
                              editReviews: [ReviewNote]?, dispatch: QueuedMessage.DispatchMode, oneShot: SlashCommands.OneShot? = nil) {
         let restored = store.editing == nil && store.restoredReviews != nil
-        preparingSend = true
+        let token = UUID()
+        preparingSend = token
+        let release: @MainActor () -> Void = { if preparingSend == token { preparingSend = nil } }
         Task {
             let reviews = await reviewsForSend(store, editReviews: editReviews)
             holdSent(reviews, store, restored: restored)
             let sent = try? await store.send(typed, message: message, metadata: metadata, attachments: attachments, reviews: reviews.map(\.data),
                                              model: modelId, agentId: agent, thinking: effectiveThinking, dispatch: dispatch, oneShot: oneShot,
-                                             selection: selectionOptions, settled: { await settleSent(reviews, store, restored: restored, accepted: $0) })
+                                             selection: selectionOptions, taken: release, settled: { await settleSent(reviews, store, restored: restored, accepted: $0) })
             if sent != true { await settleSent(reviews, store, restored: restored, accepted: false) }
-            preparingSend = false
+            release()
         }
     }
 
@@ -1384,7 +1388,7 @@ struct ChatView: View {
         let attachments = store.draft.visibleAttachments
         // An edit or a restored queue sends its own notes (the web's draftReviews); else the attached ones.
         let editReviews = ownsReviews(store) ? composerReviews(store) : nil
-        guard !text.isEmpty || !attachments.isEmpty || !composerReviews(store).isEmpty, store.processingAttachments == 0, !preparingSend else { return }
+        guard !text.isEmpty || !attachments.isEmpty || !composerReviews(store).isEmpty, store.processingAttachments == 0, preparingSend == nil else { return }
         if canDefer(store) {
             store.deferredSend = dispatch
             return
