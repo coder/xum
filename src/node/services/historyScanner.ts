@@ -786,9 +786,14 @@ export async function findProviderHistoryStart(
   };
   // What one delivered row decides: the start, a stop, or nothing yet (undefined).
   type Delivered = LocatedHistoryBoundary | typeof STOPPED | undefined;
-  const settle = (start: number, message: MuxMessage | null): Delivered => {
+  /** `endsRun`: the row ends the run of unreadable rows that a reset floor excludes. */
+  const settle = (
+    start: number,
+    message: MuxMessage | null,
+    endsRun = message !== null
+  ): Delivered => {
     const stopRequested = visit?.({ start, size, message }) === true;
-    if (message) unreadableRunEnd = null;
+    if (endsRun) unreadableRunEnd = null;
     else unreadableRunEnd ??= rowEnd;
     const durableBoundary = isDurableBoundaryRow(message);
     if (isManualHistoryReset(message, probe.possibleReset)) {
@@ -848,7 +853,11 @@ export async function findProviderHistoryStart(
     // A row turns oversized when its probe starts (add), so the probe marks it.
     if (oversizedProbe)
       return recoverOversizedBoundary(start, oversizedProbe).then((message) =>
-        settle(start, message)
+        // Never parsed here, an oversized row can be a message that the full read returns, so it
+        // ends the run a reset floor excludes, as a readable row does (#8525). Fail-closed: once
+        // the probe has matched a reset value token in this row or a newer one of the run, the
+        // row may lie inside a fragmented marker, and it stays in the run.
+        settle(start, message, message !== null || probe.resetStage === 0)
       );
     return settle(start, readBufferedRow());
   };

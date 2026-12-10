@@ -125,24 +125,33 @@ export function generateRows(random: () => number, options: GenerateRowsOptions)
     else rows.push(json(createMuxMessage(id, "user", `plain ${i}`)));
     if (options.oversized && random() < 0.02) {
       const big = "y".repeat(OVERSIZED);
-      const shapes = [
-        json(createMuxMessage(`${id}-big`, "user", big)),
+      const bigMessage = json(createMuxMessage(`${id}-big`, "user", big));
+      const shapes: GeneratedRow[][] = [
+        [bigMessage],
         // Raw reset tokens inside a readable oversized row: the locator floors at it.
-        toolRow(`${id}-big`, { note: big, nested: { contextBoundaryKind: "reset" } }),
+        [toolRow(`${id}-big`, { note: big, nested: { contextBoundaryKind: "reset" } })],
         // A value token only: chains with an older key-bearing junk row into a floor.
-        json(
-          createMuxMessage(`${id}-big`, "user", big, { note: "reset" } as MuxMessage["metadata"])
-        ),
+        [
+          json(
+            createMuxMessage(`${id}-big`, "user", big, { note: "reset" } as MuxMessage["metadata"])
+          ),
+        ],
         // An oversized compaction boundary the locator re-reads and accepts as the start (#4551).
-        json(
-          createMuxMessage(`${id}-big`, "assistant", big, {
-            compactionBoundary: true,
-            compacted: true,
-            compactionEpoch: i + 1,
-          })
-        ),
+        [
+          json(
+            createMuxMessage(`${id}-big`, "assistant", big, {
+              compactionBoundary: true,
+              compacted: true,
+              compactionEpoch: i + 1,
+            })
+          ),
+        ],
+        // #8525: the oversized message after a garbage floor ends the floor's unreadable run, so
+        // the read returns it; between a marker's key and its value it stays in the run.
+        ['{"metadata":{"contextBoundaryKind":"reset"},broken', "not json", bigMessage],
+        ['junk "contextBoundaryKind" :', bigMessage, 'junk "reset" }'],
       ];
-      rows.push(shapes[Math.floor(random() * shapes.length)]);
+      rows.push(...shapes[Math.floor(random() * shapes.length)]);
     }
     if (options.adversarial && random() < 0.35)
       rows.push(...adversarialRows(random, `${id}-a`, i, options.oversized));
