@@ -1518,7 +1518,15 @@ async function runTurn(
       ? turn.thinking
         ? { anthropic: { thinking: { type: "adaptive" as const } } }
         : {}
-      : buildProviderOptions(modelString, thinkingLevel, history, undefined, {}, WORKSPACE_ID);
+      : buildProviderOptions(
+          modelString,
+          thinkingLevel,
+          history,
+          undefined,
+          // As Settings passes the Zero Data Retention setting (providers.jsonc openai.store).
+          plan.store ? {} : { openai: { store: false } },
+          WORKSPACE_ID
+        );
   const started = await streamManager.startStream({
     workspaceId: WORKSPACE_ID,
     messageId,
