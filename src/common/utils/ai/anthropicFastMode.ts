@@ -9,8 +9,8 @@
  * Which endpoints accept it keeps changing: the Claude API, then Claude on Google Cloud, then
  * Microsoft Foundry (through `-fast` model IDs rather than `speed`), and still not Amazon
  * Bedrock. Xum therefore does not judge the endpoint: it sends the chat's pick on every
- * Anthropic-wire route, an endpoint without Fast mode rejects the request (see
- * withFastModeRejectionHint), and the response's `usage.speed` decides the bill
+ * Anthropic-wire route, an endpoint without Fast mode rejects the request (whose error then
+ * carries FAST_MODE_REJECTED_HINT, streamErrors.ts), and the response's `usage.speed` decides the bill
  * (serviceTierPricing.ts), so an endpoint that ignores `speed` bills Standard.
  *
  * Sources: https://platform.claude.com/docs/en/build-with-claude/fast-mode and

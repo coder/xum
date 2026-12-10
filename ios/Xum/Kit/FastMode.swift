@@ -144,7 +144,6 @@ enum FastMode {
         return (providers?["openai"]?["wireFormat"]?.string ?? "responses") != "chatCompletions"
     }
 
-    /// anthropicFastModeAvailable: the first-party Claude API on a documented model only.
     /// anthropicFastModeAvailable: the request is built with the Anthropic SDK (the only one
     /// that sends `speed`), the model has Fast mode, and beta features are on. The endpoint is
     /// not judged: a base URL proxy, custom provider or Coder instance answers for its upstream.

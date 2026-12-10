@@ -289,7 +289,13 @@ export function describeProviderStreamError(input: {
   if (errorType === "request_too_large") {
     errorMessage = `${errorMessage}\n\n${REQUEST_TOO_LARGE_HINT}`;
   }
-  if (isRejectedFastModeRequest(actualError)) {
+  // Only an unexplained rejection can be the endpoint refusing Fast mode. One already classified
+  // by its cause (a full context window, an unknown model, quota) fails the same way at
+  // standard speed, so pointing at Fast mode would mislead.
+  if (
+    (errorType === "request_rejected" || errorType === "api") &&
+    isRejectedFastModeRequest(actualError)
+  ) {
     errorMessage = `${errorMessage}\n\n${FAST_MODE_REJECTED_HINT}`;
   }
 

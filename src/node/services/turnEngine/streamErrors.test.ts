@@ -421,10 +421,10 @@ describe("describeProviderStreamError", () => {
         statusCode,
         responseBody: "{}",
       });
-    const described = (actualError: unknown) =>
+    const described = (actualError: unknown, errorType: StreamErrorType = "request_rejected") =>
       describeProviderStreamError({
         ...base,
-        errorType: "request_rejected",
+        errorType,
         actualError,
         model: "anthropic:claude-opus-5-5",
       });
@@ -437,6 +437,13 @@ describe("describeProviderStreamError", () => {
     expect(described(rejected(400))).toBe("raw");
     expect(described(rejected(429, "fast"))).toBe("raw");
     expect(described(rejected(401, "fast"))).toBe("raw");
+    // A generic untyped rejection (a proxy's 4xx) may be the endpoint refusing Fast mode.
+    expect(described(rejected(400, "fast"), "api")).toContain(FAST_MODE_REJECTED_HINT);
+    // A rejection already classified by its real cause is not about Fast mode: turning it off
+    // would not help.
+    for (const errorType of ["context_exceeded", "model_not_found", "quota"] as const) {
+      expect(described(rejected(400, "fast"), errorType)).not.toContain(FAST_MODE_REJECTED_HINT);
+    }
   });
 
   test("rewrites an overload only on Anthropic models", () => {
