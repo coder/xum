@@ -246,18 +246,24 @@ async function estimateNextRequestTokens(
   // provider-reported usage by ~10% (#4855). Measure that same request here so the
   // budget decision can roll over before the preflight blocks. Invariant: this measure
   // is never below the one prepareStep will enforce for the next step. The SDK builds
-  // the next input as this step's input plus its response messages.
+  // the next input as this step's input plus its response messages; the responses no step
+  // has transformed yet are the turn's own output.
+  const sent = stepTracker?.latestMessages;
+  const prefix = sent ?? request.messages;
   const nextMessages =
     request.contextBudgetLimit == null
       ? undefined
       : dedupeNativeToolReferences(
-          await transformStepMessages([
-            ...(stepTracker?.latestMessages ?? [
-              ...request.messages,
-              ...steps.slice(0, -1).flatMap((prior) => prior.response.messages),
-            ]),
-            ...step.response.messages,
-          ])
+          await transformStepMessages(
+            [
+              ...prefix,
+              ...(sent == null
+                ? steps.slice(0, -1).flatMap((prior) => prior.response.messages)
+                : []),
+              ...step.response.messages,
+            ],
+            prefix.length
+          )
         );
   const nextRequest =
     nextMessages == null

@@ -248,19 +248,23 @@ function readAgentMessageDelivery(msg: MuxMessage): AgentMessageEnvelope | null 
  * unsigned reasoning. The model's own text from an earlier step of this turn reached step N+1
  * with the exact wrapper, so a reply that forged a peer envelope read like one at once. Assistant
  * content can carry no authentic agent-message envelope here (deliveries replay as tool
- * results). Its renames (neutralizeAgentEnvelopeLookalikesInOwnText, and the plan-review rename
- * as self) keep the self and quoted labels the history path gave the built request, so a second
- * pass over it changes nothing and the prefix of every later step stays the same. User text is
- * left alone: at this seam the row metadata that proves a plan-feedback envelope authentic is
- * gone, and the history path has already neutralized every non-authentic user row. Returns the
- * same array when nothing changed.
+ * results). The assistant messages from `ownFrom` on are the turn's own step output, so every
+ * reserved tag in them gets the model's label, as the history path labels that row on the next
+ * turn: the request repeats the bytes the turn sent. Before `ownFrom`, the renames
+ * (neutralizeAgentEnvelopeLookalikesInOwnText, and the plan-review rename as self) keep the self
+ * and quoted labels the history path gave the built request (a damaged payload row's text is
+ * quoted), so a second pass over it changes nothing and the prefix of every later step stays the
+ * same. User text is left alone: at this seam the row metadata that proves a plan-feedback
+ * envelope authentic is gone, and the history path has already neutralized every non-authentic
+ * user row. Returns the same array when nothing changed.
  */
 export function neutralizeAgentEnvelopeLookalikesInModelToolParts(
-  messages: ModelMessage[]
+  messages: ModelMessage[],
+  ownFrom = messages.length
 ): ModelMessage[] {
   let didChange = false;
 
-  const result = messages.map((message): ModelMessage => {
+  const result = messages.map((message, index): ModelMessage => {
     let changedMessage = false;
     const onChange = () => {
       didChange = true;
@@ -268,13 +272,14 @@ export function neutralizeAgentEnvelopeLookalikesInModelToolParts(
     };
     if (message.role === "tool") {
       const content: ToolModelMessage["content"] = message.content.map((part) =>
-        neutralizeModelPart(part, onChange)
+        neutralizeToolPart(part, onChange)
       );
       return changedMessage ? { ...message, content } : message;
     }
     if (message.role === "assistant" && Array.isArray(message.content)) {
+      const relabel = index >= ownFrom ? relabelOwnText : relabelBuiltText;
       const content: Exclude<AssistantModelMessage["content"], string> = message.content.map(
-        (part) => neutralizeModelPart(part, onChange)
+        (part) => neutralizeAssistantPart(part, onChange, relabel)
       );
       return changedMessage ? { ...message, content } : message;
     }
@@ -284,19 +289,32 @@ export function neutralizeAgentEnvelopeLookalikesInModelToolParts(
   return didChange ? result : messages;
 }
 
-function neutralizeModelPart<P extends { type: string }>(part: P, onChange: () => void): P {
-  if (part.type === "text" || part.type === "reasoning") {
-    const textPart = part as P & TextPart;
-    // Signed reasoning keeps its bytes, as in the history pass.
-    if (part.type === "reasoning" && textPart.providerOptions != null) return part;
-    const text = neutralizePlanReviewEnvelopeLookalikes(
-      neutralizeAgentEnvelopeLookalikesInOwnText(textPart.text),
-      "self"
-    );
-    if (text === textPart.text) return part;
-    onChange();
-    return { ...part, text };
-  }
+/** Assistant text of the built request: its self and quoted labels stay as the history gave them. */
+const relabelBuiltText = (text: string) =>
+  neutralizePlanReviewEnvelopeLookalikes(neutralizeAgentEnvelopeLookalikesInOwnText(text), "self");
+
+/** The turn's own step output: every reserved tag gets the model's label. */
+const relabelOwnText = (text: string) => neutralizeString(text, "self");
+
+function neutralizeAssistantPart<P extends { type: string }>(
+  part: P,
+  onChange: () => void,
+  relabel: (text: string) => string
+): P {
+  if (part.type !== "text" && part.type !== "reasoning") return neutralizeToolPart(part, onChange);
+  const textPart = part as P & TextPart;
+  // Signed reasoning keeps its bytes, as in the history pass.
+  if (part.type === "reasoning" && textPart.providerOptions != null) return part;
+  const text = relabel(textPart.text);
+  if (text === textPart.text) return part;
+  onChange();
+  // A text part's provider options name the provider's stored item (OpenAI Responses' itemId),
+  // and the SDK sends that item by reference, with the bytes it streamed, not these. Without
+  // them the text goes inline, as the rebuild sends it from history, which keeps no item IDs.
+  return { ...part, text, providerOptions: undefined };
+}
+
+function neutralizeToolPart<P extends { type: string }>(part: P, onChange: () => void): P {
   if (part.type === "tool-call") {
     const call = part as P & ToolCallPart;
     const input = neutralizeStringsDeep(call.input, toolFieldSource("input"));

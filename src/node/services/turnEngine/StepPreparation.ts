@@ -74,14 +74,20 @@ export type { StepMessageTracker } from "@/node/services/turnEngine/types";
  * already-transformed prefix. The settled-step budget floor reuses it so it measures exactly the
  * request the next step's preflight will check. Native tool_reference dedupe is NOT part of
  * this transform: it must run after a prefix swap (see prepareStep), which replaces the prefix
- * the projection is decided against.
+ * the projection is decided against. Messages from `ownFrom` on are the turn's own step output,
+ * which the envelope rename labels as the model's (neutralizeAgentEnvelopeLookalikesInModelToolParts);
+ * by default there is none.
  */
-export function transformStepMessages(messages: ModelMessage[]): Promise<ModelMessage[]> {
+export function transformStepMessages(
+  messages: ModelMessage[],
+  ownFrom = messages.length
+): Promise<ModelMessage[]> {
   return extractToolMediaAsUserMessagesFromModelMessages(
     neutralizeAgentEnvelopeLookalikesInModelToolParts(
       blankInvalidToolCallInputs(
         dropWhitespaceOnlyAssistantText(stripWorkflowRunRecordsFromModelMessages(messages))
-      )
+      ),
+      ownFrom
     )
   );
 }
@@ -350,6 +356,15 @@ type StepPreparationInput = Pick<
   "messages" | "stepNumber" | "steps"
 >;
 
+/**
+ * Where the previous step's output starts in a step's messages. The SDK builds them as the
+ * previous step's request plus that step's response messages, so the response is the tail: the
+ * turn's own output, which no step has transformed yet.
+ */
+function newestStepOutputStart(step: StepPreparationInput): number {
+  return step.messages.length - (step.steps.at(-1)?.response.messages.length ?? 0);
+}
+
 /** A step after prepareStep's messages phase, as its request phase takes it. */
 interface StagedStepMessages {
   effectiveMessages: ModelMessage[];
@@ -603,7 +618,7 @@ export class StepPreparation {
     const { request, abortController, stepTracker } = context;
     const { messages: stepMessages, stepNumber } = step;
     // streamText runs multiple internal LLM calls (steps) when tools are enabled.
-    const rewritten = await transformStepMessages(stepMessages);
+    const rewritten = await transformStepMessages(stepMessages, newestStepOutputStart(step));
     let effectiveMessages = rewritten === stepMessages ? stepMessages : rewritten;
     if (stepTracker?.prefixSwapInvalidated) {
       // Cross-family fallback must not send the old provider's cached prefix.
