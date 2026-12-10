@@ -158,4 +158,123 @@ struct GoalStoreTests {
         #expect(store.defaults == saved)
         #expect(store.error != nil)
     }
+
+    /// GoalOverrideWriter: a refused workspace override write restores the override it replaced.
+    @Test func aRefusedOverrideWriteRestoresTheSavedOverride() async {
+        let server = GoalServer()
+        server.reply = { p in
+            switch p {
+            case "workspace/goalDefaults/get": #"{"defaultBudgetCents":700}"#
+            case "workspace/goalDefaults/set": #"{"success":false,"error":"disk full"}"#
+            default: "null"
+            }
+        }
+        let store = GoalStore(workspaceId: "w", client: server.client)
+        await store.loadDefaults()
+        await store.setOverride(GoalDefaultsOverride(defaultBudgetCents: 900))?.value
+        #expect(store.override == GoalDefaultsOverride(defaultBudgetCents: 700))
+        #expect(store.error == "disk full")
+    }
+
+    private func upcoming(budget: Int? = 500, turnCap: Int? = nil) -> GoalSnapshot {
+        GoalSnapshot(json: ["goalId": "7d0c5b2e-3f43-4a8e-9a55-1f0b6f3c2a10", "status": "paused", "objective": "Next",
+                            "budgetCents": budget.map { .number(Double($0)) } ?? .null,
+                            "turnCap": turnCap.map { .number(Double($0)) } ?? .null])!
+    }
+
+    /// UpcomingAdder: blank fields take the effective defaults, and the board is read again.
+    @Test func queueingAGoalTakesTheDefaultsAndReloadsTheBoard() async {
+        let server = GoalServer()
+        server.reply = { p in
+            switch p {
+            case "config/getConfig": #"{"goalDefaults":{"defaultBudgetCents":300,"defaultTurnCap":6,"alwaysRequireExplicitBudget":true}}"#
+            case "workspace/goalDefaults/get": "null"
+            case "workspace/getGoalBoard": #"{"entries":[{"section":"upcoming","goal":{"goalId":"g","status":"paused","objective":"Next"}}]}"#
+            default: #"{"goalId":"g","status":"paused","objective":"Next"}"#
+            }
+        }
+        let store = GoalStore(workspaceId: "w", client: server.client)
+        #expect(await store.addUpcoming(objective: "Next", budget: nil, turnCap: nil))
+        let body = server.body("workspace/addUpcomingGoal")
+        #expect(body?["objective"]?.string == "Next" && body?["budgetCents"]?.int == 300 && body?["turnCap"]?.int == 6)
+        #expect(store.entries(.upcoming).map(\.id) == ["g"])
+        #expect(await store.addUpcoming(objective: "Next", budget: .some(0), turnCap: .some(2)))
+        let typed = server.body("workspace/addUpcomingGoal")
+        #expect(typed?["budgetCents"]?.isNull == true && typed?["turnCap"]?.int == 2)
+    }
+
+    /// UpcomingRowEditor: only changed fields are sent, a blank limit clears it, and an edit that
+    /// changes nothing makes no call.
+    @Test func editingAnUpcomingGoalSendsOnlyWhatChanged() async {
+        let server = GoalServer()
+        server.reply = { p in p == "workspace/getGoalBoard" ? #"{"entries":[]}"# : "null" }
+        let store = GoalStore(workspaceId: "w", client: server.client)
+        let goal = upcoming()
+        #expect(await store.updateUpcoming(goal, objective: "Next", budget: nil, turnCap: 4))
+        let body = server.body("workspace/updateUpcomingGoal")?.object
+        #expect(body?["goalId"]?.string == goal.goalId)
+        #expect(body?.keys.contains("objective") == false)
+        #expect(body?["budgetCents"]?.isNull == true && body?["turnCap"]?.int == 4)
+        #expect(server.calls.last?.procedure == "workspace/getGoalBoard")
+        let sent = server.calls.count
+        #expect(await store.updateUpcoming(goal, objective: "Next", budget: 500, turnCap: nil))
+        #expect(server.calls.count == sent)
+    }
+
+    /// A refused upcoming-goal change keeps the server's reason for the tab to show.
+    @Test func aRefusedPromoteSaysWhy() async {
+        let server = GoalServer()
+        server.reply = { p in
+            p == "workspace/promoteUpcomingGoal" ? #"{"success":false,"error":"Switch to a priced model first."}"# : #"{"entries":[]}"#
+        }
+        let store = GoalStore(workspaceId: "w", client: server.client)
+        #expect(await store.promote("g") == false)
+        #expect(server.body("workspace/promoteUpcomingGoal")?["goalId"]?.string == "g")
+        #expect(store.error == "Switch to a priced model first.")
+    }
+
+    /// Moving an upcoming goal sends the whole new order, like the web's drag reorder.
+    @Test func movingAnUpcomingGoalSendsTheNewOrder() async {
+        let server = GoalServer()
+        let entries = ["a", "b", "c"].map { #"{"section":"upcoming","goal":{"goalId":"\#($0)","status":"paused","objective":"\#($0)"}}"# }
+        server.reply = { p in p == "workspace/getGoalBoard" ? #"{"entries":[\#(entries.joined(separator: ","))]}"# : "null" }
+        let store = GoalStore(workspaceId: "w", client: server.client)
+        await store.loadBoard()
+        #expect(await store.moveUpcoming("c", by: -1))
+        #expect(server.body("workspace/reorderUpcomingGoals")?["upcomingIds"] == ["a", "c", "b"])
+        #expect(await store.moveUpcoming("a", by: -1) == false)
+    }
+}
+
+/// The demo server queues, edits, reorders, promotes and removes upcoming goals as the server does.
+@MainActor
+struct GoalDemoTests {
+    @Test func upcomingGoalsRoundTripThroughTheDemo() async throws {
+        let client = APIClient(baseURL: ServerAddress.demo.url, credential: nil, transport: DemoServer(pace: .instant).transport)
+        let store = GoalStore(workspaceId: "4b1e9a70c2", client: client)
+        #expect(await store.create(objective: "Now", budget: .some(nil), turnCap: .some(nil)))
+        #expect(await store.addUpcoming(objective: "First", budget: .some(500), turnCap: .some(nil)))
+        #expect(await store.addUpcoming(objective: "Second", budget: .some(nil), turnCap: .some(3)))
+        #expect(store.entries(.upcoming).map(\.goal.objective) == ["First", "Second"])
+
+        let second = try #require(store.entries(.upcoming).last?.goal)
+        #expect(await store.updateUpcoming(second, objective: "Second, sooner", budget: 200, turnCap: nil))
+        #expect(await store.moveUpcoming(second.goalId, by: -1))
+        let edited = try #require(store.entries(.upcoming).first?.goal)
+        #expect(edited.objective == "Second, sooner" && edited.budgetCents == 200 && edited.turnCap == nil)
+
+        // The promoted goal takes the slot and the current one goes back to the head of the queue.
+        #expect(await store.promote(edited.goalId))
+        let current = try await client.call("workspace/getGoal", ["workspaceId": "4b1e9a70c2"])
+        #expect(current["goal"]?["objective"]?.string == "Second, sooner" && current["goal"]?["status"]?.string == "active")
+        #expect(store.entries(.upcoming).map(\.goal.objective) == ["Now", "First"])
+
+        let first = try #require(store.entries(.upcoming).last?.goal)
+        #expect(await store.archive(first.goalId))
+        #expect(store.entries(.upcoming).map(\.goal.objective) == ["Now"])
+        #expect(store.entries(.archived).map(\.goal.objective) == ["First"])
+
+        #expect(await store.updateUpcoming(store.entries(.upcoming)[0].goal, objective: " ", budget: nil, turnCap: nil) == false)
+        #expect(store.error == "Goal objective cannot be empty.")
+    }
 }
