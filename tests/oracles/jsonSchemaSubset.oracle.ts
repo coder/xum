@@ -742,6 +742,18 @@ function requiredNames(schema: Json | undefined): Set<string> {
 const isObjectType = (type: Json | undefined): boolean =>
   type === "object" || (Array.isArray(type) && type.includes("object"));
 
+/** Whether a schema accepts every value: `true` or `{}`. */
+const acceptsAll = (schema: Json): boolean =>
+  schema === true || (isRecord(schema) && Object.keys(schema).length === 0);
+
+/**
+ * The schema of a name that an allOf branch declares again: both schemas apply. A later one that
+ * accepts every value adds nothing to an earlier one that holds keywords, which stands as it is,
+ * with its items and its branches.
+ */
+const bothApply = (earlier: Json, later: Json): Json =>
+  isRecord(earlier) && acceptsAll(later) ? earlier : { allOf: [earlier, later] };
+
 /**
  * The object a workflow schema node describes, with the properties its allOf branches declare
  * merged in (both schemas apply to a shared name): the sanitizer keeps "object properties and
@@ -757,7 +769,7 @@ function workflowObject(schema: JsonObject): DeclaredObject | undefined {
     if (isRecord(node.properties)) {
       for (const [name, propSchema] of Object.entries(node.properties)) {
         const earlier = properties.get(name);
-        properties.set(name, earlier === undefined ? propSchema : { allOf: [earlier, propSchema] });
+        properties.set(name, earlier === undefined ? propSchema : bothApply(earlier, propSchema));
       }
     }
     if (Array.isArray(node.allOf)) node.allOf.forEach(collect);
@@ -799,8 +811,14 @@ function liftWorkflow(schema: Json, value: Json): Json {
   return branch === undefined ? value : liftWorkflow(branch, value);
 }
 
-/** What the workflow host owes for a value the model sent. */
-function lowerWorkflow(schema: Json, value: Json): Json {
+/** A branch as it is written, for a reader that is not the host's Ajv. */
+const asWritten = (branch: Json): Json => branch;
+
+/**
+ * What the workflow host owes for a value the model sent. `view` is how the reader sees a
+ * composition's branch: as the host's Ajv does, unless the caller says otherwise.
+ */
+function lowerWorkflow(schema: Json, value: Json, view: (branch: Json) => Json = hostView): Json {
   if (!isRecord(schema)) return value;
   let lowered = value;
   const object = isRecord(value) ? workflowObject(schema) : undefined;
@@ -810,15 +828,16 @@ function lowerWorkflow(schema: Json, value: Json): Json {
         const propSchema = object.properties.get(name);
         if (propSchema === undefined) return [[name, inner]];
         if (inner === null && !object.required.has(name) && !acceptsNull(propSchema)) return [];
-        return [[name, lowerWorkflow(propSchema, inner)]];
+        return [[name, lowerWorkflow(propSchema, inner, view)]];
       })
     );
   else if (Array.isArray(value) && schema.items !== undefined)
-    lowered = mapItems(schema.items, value, lowerWorkflow);
-  // A value inside a composition is matched to the first branch that validates.
+    lowered = mapItems(schema.items, value, (items, item) => lowerWorkflow(items, item, view));
+  // A value inside a composition is matched to the first branch that validates, as the reader
+  // sees the branch: the host, without a property named __proto__.
   for (const branch of branchesOf(schema)) {
-    const candidate = lowerWorkflow(branch, lowered);
-    if (accepts(branch, candidate)) return candidate;
+    const candidate = lowerWorkflow(branch, lowered, view);
+    if (accepts(view(branch), candidate)) return candidate;
   }
   return lowered;
 }
@@ -1910,6 +1929,12 @@ const object = (
   ...options,
 });
 
+/** An array of objects under a name that the object's allOf branch declares again, as true. */
+const REDECLARED_ARRAY_ROOT = object(
+  [required("a", { kind: "array", items: object([optional("b", leaf("string"))]), bound: 0 })],
+  { allOf: true, allOfExtra: ALL_OF_EXTRAS.indexOf("the first property again, as true") }
+);
+
 interface Shape {
   name: string;
   enters: string[];
@@ -2150,6 +2175,12 @@ const SHAPES: readonly Shape[] = [
       allOf: true,
       allOfExtra: ALL_OF_EXTRAS.indexOf("the first property again, as true"),
     }),
+  },
+  {
+    // The array keeps its items under the name, so a null inside them is still lifted and lowered.
+    name: "an allOf branch that declares an array of objects again, as true",
+    enters: ["an optional property that rejects null"],
+    root: REDECLARED_ARRAY_ROOT,
   },
   {
     name: "an allOf branch that declares an optional false property",
@@ -2455,10 +2486,13 @@ function faithfulBreak(plan: SchemaPlan, provider: Json, sent: readonly Sent[]):
         );
       if (differ !== undefined) return differ;
     }
-    if (!accepts(degradeWorkflow(plan.schema), lowered))
+    // The degraded schema is not the host's: a branch that only an own __proto__ key keeps the
+    // host from matching still says which nulls stand for an omission.
+    const within = lowerWorkflow(plan.schema, candidate, asWritten);
+    if (!accepts(degradeWorkflow(plan.schema), within))
       return violation(
         "sent",
-        `the provider schema accepts ${shown}, whose lowering ${canonical(lowered)} even the degraded schema rejects`,
+        `the provider schema accepts ${shown}, whose lowering ${canonical(within)} even the degraded schema rejects`,
         "faithful"
       );
   }
@@ -3639,7 +3673,23 @@ const EVERY_KIND_ROOT = object(
   ],
   { extra: EXTRAS.indexOf("false") }
 );
-const HOST_VALUES: readonly { name: string; values: Json[]; enters?: string[] }[] = [
+/** A union branch whose __proto__ property is the only one that rejects a value. */
+const PROTO_BRANCH_ROOT = object([
+  required("a", {
+    kind: "union",
+    keyword: UNION_KEYWORDS.indexOf("anyOf"),
+    branches: [
+      object([optional("b", leaf("string")), optional("__proto__", leaf("bounded number"))]),
+    ],
+  }),
+]);
+const HOST_VALUES: readonly {
+  name: string;
+  values: Json[];
+  enters?: string[];
+  /** The schema the values are checked against; EVERY_KIND_ROOT when absent. */
+  root?: ObjectSpec;
+}[] = [
   {
     name: "a value that breaks every kind of rule",
     // The second value: Ajv finds the other kind (minLength on b) before the type error on c.
@@ -3680,12 +3730,33 @@ const HOST_VALUES: readonly { name: string; values: Json[]; enters?: string[] }[
       { a: 3, c: "s" },
     ],
   },
+  {
+    // Both declarations apply to `a`, so the host lowers the items by the array's own schema.
+    name: "a null inside the items of an array that an allOf branch declares again, as true",
+    enters: [],
+    root: REDECLARED_ARRAY_ROOT,
+    values: [{ a: [{ b: null }, {}], m: "s" }],
+  },
+  {
+    // The host's Ajv does not read the 9 under __proto__, so the branch matches and lowers b.
+    name: "a union branch that only its __proto__ property keeps from matching",
+    enters: [],
+    root: PROTO_BRANCH_ROOT,
+    values: [
+      {
+        a: objectOf([
+          ["__proto__", 9],
+          ["b", null],
+        ]),
+      },
+    ],
+  },
 ];
-const hostConstructed = HOST_VALUES.map(({ name, values, enters }) => ({
+const hostConstructed = HOST_VALUES.map(({ name, values, enters, root }) => ({
   name,
   enters: enters ?? HOST_STATES.slice(0, 2),
   build: (generated: HostHistory): HostHistory => ({
-    root: EVERY_KIND_ROOT,
+    root: root ?? EVERY_KIND_ROOT,
     seed: generated.seed,
     values,
   }),
