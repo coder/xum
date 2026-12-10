@@ -1329,7 +1329,9 @@ export interface MuxMetadata {
   pluginHookContext?: PluginHookContextEntry[];
   /**
    * The MCP Apps model context blocks (`<mcp-app-context>`) sent at this row. Every later
-   * request sends them there again (placeRequestContext), so the cached prefix stays the same.
+   * request sends them there again (placeRequestContext), so the cached prefix stays the same,
+   * until a new block comes past the context budget: from that request on, the blocks before it
+   * stay recorded here but no longer go out (withinContextBudget).
    * Request-only: never shown in the user's bubble. The oRPC message schema leaves it out.
    */
   mcpAppContext?: McpAppContextRecord;

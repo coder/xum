@@ -50,6 +50,7 @@ import type { WorkspaceMetadata } from "@/common/types/workspace";
 import type { ProvidersConfigMap } from "@/common/orpc/types";
 import type { OpenAIWireFormat } from "@/common/types/providerOptions";
 import { isValidProvider } from "@/common/constants/providers";
+import { MCP_APP_MODEL_CONTEXT_BUDGET_BYTES } from "@/common/utils/mcpApps";
 import { resolveRequestProviderOptionsNamespaceKey } from "@/common/utils/ai/providerOptions";
 import type { TaskSettings } from "@/common/types/tasks";
 import {
@@ -379,7 +380,7 @@ function requestContextBlock(id: string, text: string): MuxMessage {
 
 /** The MCP Apps context records of a request's rows by row id, and the live block it adds. */
 export interface PlacedRequestContext {
-  /** In history order. */
+  /** In history order, with only the blocks the request sends (withinContextBudget). */
   records: Map<string, McpAppContextRecord>;
   /**
    * The block this request adds at its newest row (`history.at(-1)`), whose record it changes,
@@ -407,6 +408,14 @@ function withLiveBlock(record: McpAppContextRecord, block: LiveBlock): McpAppCon
     : { ...record, after: [...(record.after ?? []), block.after] };
 }
 
+/** The texts of a record's blocks, in the order a request sends them. */
+function recordTexts(record: McpAppContextRecord): string[] {
+  return [
+    ...(record.before === undefined ? [] : [record.before]),
+    ...(record.after ?? []).map((block) => block.text),
+  ];
+}
+
 /**
  * MCP Apps context blocks (decision 10 of tests/oracles/requestPrefixParity.oracle.ts). A block
  * stays where it was first sent: the row records it (MuxMetadata.mcpAppContext), and every later
@@ -415,7 +424,8 @@ function withLiveBlock(record: McpAppContextRecord, block: LiveBlock): McpAppCon
  * block an earlier request sent. A new message sends it before its new user row. A resume or a
  * retry (`resumesTurn`) sends it after everything the last request sent: after the row it
  * retries, after AgentSession's [CONTINUE] row, or after a partial reply and its [CONTINUE]
- * sentinel (contextAfterRows), and before the agent switch note the request sends there.
+ * sentinel (contextAfterRows), and before the agent switch note the request sends there. The
+ * blocks before one past the context budget leave the request (withinContextBudget).
  */
 export function placeRequestContext(
   history: MuxMessage[],
@@ -423,18 +433,52 @@ export function placeRequestContext(
   resumesTurn: boolean
 ): PlacedRequestContext {
   const records = new Map(history.map((row) => [row.id, recordedRequestContext(row)]));
-  if (context === undefined) return { records };
+  if (context === undefined) return { records: withinContextBudget(records) };
   const live = context.parts.map((part) => (part.type === "text" ? part.text : "")).join("");
-  const sent = [...records.values()]
-    .map((record) => record.after?.at(-1)?.text ?? record.before)
-    .findLast((text) => text !== undefined);
-  if (live === sent) return { records };
+  const sent = [...records.values()].flatMap(recordTexts).at(-1);
+  if (live === sent) return { records: withinContextBudget(records) };
   const row = history.at(-1);
-  // Every row can leave the request (hidden or trimmed rows): then the block rides on none.
+  // Every row can leave the request (hidden or trimmed rows): then the block rides on none, and
+  // no row records a block either.
   if (row === undefined) return { records, alone: context };
   const block = liveBlock(row, live, resumesTurn);
   records.set(row.id, withLiveBlock(recordedRequestContext(row), block));
-  return { records, added: block };
+  return { records: withinContextBudget(records), added: block };
+}
+
+/**
+ * `records` with only the blocks a request sends. A view that keeps changing would grow every
+ * request by a block per change, so a block whose run, the blocks before it since the newest block
+ * that started one, totals more than MCP_APP_MODEL_CONTEXT_BUDGET_BYTES starts a run of its own,
+ * and the request sends no block before it: one cache miss there, and every later request repeats
+ * it. The rule reads only the records, which keep every block, so every later request and a
+ * reload send the same blocks. Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-10
+ * (context cap, Option A): "For every request that adds an MCP Apps context block while the
+ * context blocks it would send before that block total more than 64 KB (the UTF-8 bytes of their
+ * texts, MCP_APP_MODEL_CONTEXT_MAX_VIEWS × MCP_APP_MODEL_CONTEXT_MAX_BYTES), the request sends
+ * none of those earlier blocks, and every later request starts with its bytes."
+ */
+function withinContextBudget(
+  records: Map<string, McpAppContextRecord>
+): Map<string, McpAppContextRecord> {
+  let first = 0;
+  let run = 0;
+  for (const [index, text] of [...records.values()].flatMap(recordTexts).entries()) {
+    if (run > MCP_APP_MODEL_CONTEXT_BUDGET_BYTES) [first, run] = [index, 0];
+    run += Buffer.byteLength(text, "utf8");
+  }
+  // The blocks in send order: each row's before block, then its after blocks.
+  let index = 0;
+  const sends = () => index++ >= first;
+  return new Map(
+    [...records].map(([rowId, record]) => [
+      rowId,
+      {
+        before: record.before !== undefined && sends() ? record.before : undefined,
+        after: (record.after ?? []).filter(sends),
+      },
+    ])
+  );
 }
 
 /**
@@ -479,12 +523,7 @@ function requestContextBlocks(
   // Sizing counts the blocks' texts, wherever they go.
   const { records, alone } = placeRequestContext(history, context, false);
   return [
-    ...[...records.values()]
-      .flatMap((record) => [
-        ...(record.before === undefined ? [] : [record.before]),
-        ...(record.after ?? []).map((block) => block.text),
-      ])
-      .map((text) => requestContextBlock("size", text)),
+    ...[...records.values()].flatMap(recordTexts).map((text) => requestContextBlock("size", text)),
     ...(alone === undefined ? [] : [alone]),
   ];
 }
