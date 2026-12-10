@@ -24,10 +24,11 @@ const CLI_ENTRY = /[\\/]cli[\\/]index\.[cm]?[jt]s$/;
 /**
  * The launch of this process's CLI: its runtime binary and the router script it started from.
  * Null when the process did not start from the router (the Docker server bundle), which has no
- * `xum tool` to run.
+ * `xum tool` to run. Bun sets `require.main` only in the entry module, so a CLI that bun runs from
+ * source falls back to its script argument.
  */
 export function resolveXumCliLaunch(
-  mainFilename: string | undefined = require.main?.filename,
+  mainFilename: string | undefined = require.main?.filename ?? process.argv[1],
   execPath: string = process.execPath,
   versions: NodeJS.ProcessVersions = process.versions
 ): XumCliLaunch | null {
