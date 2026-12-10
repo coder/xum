@@ -31,29 +31,37 @@ function CredentialPromptText(props: { request: SshCredentialPromptRequest }) {
     <>
       <DialogHeader>
         <DialogTitle>SSH Authentication Required</DialogTitle>
-        {props.request.cloneEndpoint ? (
-          <DialogDescription>
-            Cloning from{" "}
-            <code className="text-foreground font-semibold">
-              {formatCloneEndpoint(props.request.cloneEndpoint)}
-            </code>
-          </DialogDescription>
-        ) : null}
       </DialogHeader>
 
-      {/* A remote host can word its prompt like a local passphrase request, so the
-        endpoint above and this warning come first, in text it cannot write. */}
-      <WarningBox>
-        <WarningTitle>Check before you answer</WarningTitle>
-        <WarningText>The text below comes from SSH and may be written by that server.</WarningText>
-      </WarningBox>
+      {/* One description holds all three parts so screen readers announce them with the
+          dialog. A remote host can word its prompt like a local passphrase request, so the
+          endpoint and the warning come first, in text it cannot write. */}
+      <DialogDescription asChild>
+        <div>
+          {props.request.cloneEndpoint ? (
+            <p>
+              Cloning from{" "}
+              <code className="text-foreground font-semibold">
+                {formatCloneEndpoint(props.request.cloneEndpoint)}
+              </code>
+            </p>
+          ) : null}
 
-      <div className="bg-background-secondary border-border rounded p-3 font-mono text-sm">
-        <div className="text-muted">SSH asks:</div>
-        <div className="text-foreground mt-1 break-words whitespace-pre-wrap">
-          {props.request.prompt}
+          <WarningBox>
+            <WarningTitle>Check before you answer</WarningTitle>
+            <WarningText>
+              The text below comes from SSH and may be written by that server.
+            </WarningText>
+          </WarningBox>
+
+          <div className="bg-background-secondary border-border rounded p-3 font-mono text-sm">
+            <div className="text-muted">SSH asks:</div>
+            <div className="text-foreground mt-1 break-words whitespace-pre-wrap">
+              {props.request.prompt}
+            </div>
+          </div>
         </div>
-      </div>
+      </DialogDescription>
     </>
   );
 }
