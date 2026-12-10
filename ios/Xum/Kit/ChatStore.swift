@@ -1431,7 +1431,8 @@ final class ChatStore {
         draft.restoreQueued(text: ReviewNote.typedText(q.text, reviews: q.reviews), fileParts: q.fileParts, sendIds: q.sendIds)
         // restoreDraft's setDraftReviews: the queued notes were checked when sent, so they come
         // back as the composer's own until the next send takes them.
-        restoredReviews = q.reviews.isEmpty ? nil : q.reviews
+        // An empty list too: nil would let the notes attached meanwhile ride along.
+        restoredReviews = q.reviews
     }
 
     /// The web's draftReviews override: a taken-back queued message's notes, which the composer

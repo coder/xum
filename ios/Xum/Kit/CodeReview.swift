@@ -215,13 +215,15 @@ struct ReviewNote: Identifiable, Hashable, Sendable {
 
     /// The header line takes a file path as data: a newline or other control character in a path
     /// would otherwise end the line and let the path write its own lines of the message.
+    /// A bidi control would reorder what the reviewer sees of it, not what the agent reads.
     static func oneLine(_ s: String) -> String {
         s.unicodeScalars.map { c -> String in
             switch c {
             case "\n": "\\n"
             case "\r": "\\r"
             case "\t": "\\t"
-            case _ where c.properties.generalCategory == .control || c == "\u{2028}" || c == "\u{2029}":
+            case _ where c.properties.generalCategory == .control || c == "\u{2028}" || c == "\u{2029}" || c.value == 0x061C
+                || (0x200E...0x200F).contains(c.value) || (0x202A...0x202E).contains(c.value) || (0x2066...0x2069).contains(c.value):
                 String(format: "\\u{%04X}", c.value)
             default: String(c)
             }
