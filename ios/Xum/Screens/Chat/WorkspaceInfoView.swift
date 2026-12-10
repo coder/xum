@@ -24,7 +24,11 @@ struct WorkspaceInfoView: View {
     var onRevealAnchor: ((TimelineAnchor) async -> TimelineRevealOutcome)?
     /// Opens a child workspace when the user taps Open child workspace on a sub-agent event.
     var onOpenChildWorkspace: ((String) -> Void)?
+    /// Reopens one of this chat's side chats over it; the Side chats list hides without it.
+    var onOpenSideChat: ((Workspace) -> Void)?
     @State private var shelfError: String?
+    /// A bare `/goal complete` opens the Goal tab's completion summary editor.
+    @State private var goalCompleteRequested = false
 
     enum Tab: String, CaseIterable {
         case stats = "Stats"
@@ -43,7 +47,7 @@ struct WorkspaceInfoView: View {
         var title: String {
             switch self {
             case .artifact(let e): (e.path as NSString).lastPathComponent
-            case .file(let f): (f.path as NSString).lastPathComponent
+case .file(let f): f.shownName
             case .branches: "Branch"
             }
         }
@@ -79,13 +83,14 @@ struct WorkspaceInfoView: View {
                             switch tab {
                             case .stats: StatsTab(store: store, chat: chat, workspace: workspace,
                                                   serverName: model.servers.current?.name, onCompact: onCompact,
-                                                  composerModel: composerModel) { open(.branches) }
+composerModel: composerModel, onOpenSideChat: onOpenSideChat) { open(.branches) }
                             case .artifacts: ArtifactsTab(store: store) { open(.artifact($0)) }
                             case .changes: ChangesTab(store: store) { open(.file($0)) }
                             case .timeline: EmptyView()
                             case .workflows: WorkflowsTab(store: store.workflows)
                             case .goal: GoalTab(store: store.goals, goal: model.list?.activity[store.workspaceId]?.goal,
-                                                isChild: workspace?.raw["parentWorkspaceId"]?.string != nil)
+                                                isChild: workspace?.raw["parentWorkspaceId"]?.string != nil,
+                                                completeRequested: $goalCompleteRequested)
                             }
                         }
                         .padding(.horizontal, 16)
@@ -99,6 +104,12 @@ struct WorkspaceInfoView: View {
         .frame(maxHeight: .infinity, alignment: .top)
         .background(XumColor.surfacePrimary)
         .presentationDragIndicator(.visible)
+        .task(id: chat?.goalTabRequest?.id) {
+            guard let request = chat?.takeGoalTabRequest() else { return }
+            detail = nil
+            tab = .goal
+            goalCompleteRequested = request.completeInput
+        }
     }
 
     private func open(_ d: Detail) { withAnimation(.easeOut(duration: 0.2)) { detail = d } }
@@ -322,8 +333,12 @@ private struct StatsTab: View {
     let serverName: String?
     let onCompact: (() -> Void)?
     let composerModel: String?
+    let onOpenSideChat: ((Workspace) -> Void)?
     /// Opens the branch picker (the web BranchSelector's surface in Workspace Info).
     var onBranches: (() -> Void)?
+
+    @Environment(AppModel.self) private var model
+    @State private var closeSideChatError: String?
 
     private var contextModel: String? { store.contextModel ?? chat?.lastModel }
     /// The web's context display model: the streaming one, else the composer's.
@@ -334,6 +349,7 @@ private struct StatsTab: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             summary
+            sideChats
             if let tokens = store.contextTokens ?? chat?.contextTokens {
                 InfoSection(title: "Context") {
                     contextCard(ContextUse(tokens: tokens, window: ModelName.knownContextWindow(contextModel)))
@@ -411,6 +427,11 @@ private struct StatsTab: View {
             }
         }
         .task { await store.followTiming() }
+        .alert("Could not close side chat", isPresented: Binding(get: { closeSideChatError != nil }, set: { if !$0 { closeSideChatError = nil } })) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text(closeSideChatError ?? "")
+        }
         .task(id: breakdownModel) { if let breakdownModel { await store.loadContextBreakdown(model: breakdownModel) } }
         // A finished turn changes the totals and what fills the context.
         .onChange(of: chat?.isStreaming) { _, streaming in
@@ -468,6 +489,26 @@ private struct StatsTab: View {
         }
     }
 
+    /// RightSidebarOverview's Side chats: the only way back to a side chat whose sheet the app
+    /// lost (every other list hides side chats).
+    @ViewBuilder private var sideChats: some View {
+        let rows = onOpenSideChat == nil ? [] : SideChats.rows(of: store.workspaceId, in: model.list?.workspaces ?? [])
+        if let onOpenSideChat, !rows.isEmpty {
+            InfoSection(title: "Side chats") {
+                ForEach(Array(rows.enumerated()), id: \.element.id) { i, row in
+                    if i > 0 { Divider().overlay(XumColor.border).padding(.leading, 44) }
+                    SideChatRow(row: row, onOpen: { onOpenSideChat(row.workspace) }) {
+                        Task {
+                            do { try await model.closeSideChat(row.workspace) } catch {
+                                closeSideChatError = error.localizedDescription
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     private func contextCard(_ use: ContextUse) -> some View {
         HStack(spacing: 14) {
             if let fraction = use.fraction {
@@ -499,6 +540,47 @@ private struct StatsTab: View {
         if let window = use.window { parts.append("\(InfoFormat.tokens(use.tokens)) of \(InfoFormat.tokens(window)) tokens") }
         if let contextModel { parts.append(ModelName.display(contextModel)) }
         return parts.joined(separator: " · ")
+    }
+}
+
+private struct SideChatRow: View {
+    let row: SideChats.Row
+    let onOpen: () -> Void
+    let onClose: () -> Void
+
+    var body: some View {
+        HStack(spacing: 0) {
+            Button(action: onOpen) {
+                HStack(spacing: 12) {
+                    Image(systemName: "bubble.left.and.bubble.right")
+                        .font(.system(size: 14))
+                        .foregroundStyle(XumColor.contentSecondary)
+                        .frame(width: 18)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(row.label).textStyle(.callout, size: 15).foregroundStyle(XumColor.contentPrimary).lineLimit(1)
+                        if let ordinal = row.ordinal {
+                            Text(ordinal).textStyle(.caption).monospacedDigit().foregroundStyle(XumColor.contentSecondary)
+                        }
+                    }
+                    Spacer(minLength: 8)
+                }
+                .padding(.leading, 14)
+                .frame(minHeight: 46)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(row.ordinal.map { "\(row.label) \($0)" } ?? row.label)
+            .accessibilityHint("Opens the side chat")
+            Button(action: onClose) {
+                Image(systemName: "xmark")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(XumColor.contentSecondary)
+                    .frame(width: 44, height: 46)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Close side chat")
+        }
     }
 }
 
@@ -1071,7 +1153,7 @@ private struct ChangesTab: View {
                 InfoSection(title: "\(store.changes.count) \(store.changes.count == 1 ? "file" : "files") · +\(added) −\(removed)", trailing: store.changesBase.map { "vs \($0)" }) {
                     ForEach(Array(store.changes.enumerated()), id: \.element.id) { i, f in
                         if i > 0 { Divider().overlay(XumColor.border).padding(.leading, 14) }
-                        Button { onOpen(f) } label: { ChangeRow(file: f, notes: store.reviewState.notes(for: f.path).count) }.buttonStyle(.plain)
+                        Button { onOpen(f) } label: { ChangeRow(file: f, notes: store.reviewState.openNotes(for: f.path).count) }.buttonStyle(.plain)
                     }
                 }
             }
@@ -1085,7 +1167,7 @@ private struct ReviewBaseBar: View {
     @State private var customBase: String?
 
     var body: some View {
-        let base = store.diffBase ?? "origin/main"
+        let base = store.diffBase ?? WorkspaceInfoStore.fallbackBase
         HStack(spacing: 10) {
             Menu {
                 ForEach(store.availableBases, id: \.self) { b in
@@ -1135,8 +1217,8 @@ private struct ChangeRow: View {
     var body: some View {
         HStack(spacing: 10) {
             VStack(alignment: .leading, spacing: 2) {
-                Text((file.path as NSString).lastPathComponent).textStyle(.code, size: 14).foregroundStyle(XumColor.contentPrimary).lineLimit(1)
-                let dir = (file.path as NSString).deletingLastPathComponent
+                Text(file.shownName).textStyle(.code, size: 14).foregroundStyle(XumColor.contentPrimary).lineLimit(1)
+                let dir = file.shownFolder
                 if !dir.isEmpty || file.untracked {
                     Text([dir.isEmpty ? nil : dir, file.untracked ? "new" : nil].compactMap { $0 }.joined(separator: " · "))
                         .textStyle(.caption, size: 12).foregroundStyle(XumColor.contentSecondary).lineLimit(1).truncationMode(.head)
@@ -1147,7 +1229,11 @@ private struct ChangeRow: View {
                 Label("\(notes)", systemImage: "text.bubble").labelStyle(.titleAndIcon).textStyle(.caption, size: 12)
                     .foregroundStyle(XumColor.highlightSky).accessibilityLabel("\(notes) review notes")
             }
-            DiffStatText(additions: file.added, deletions: file.removed)
+            if file.binary {
+                Text("binary").textStyle(.caption, size: 12).foregroundStyle(XumColor.contentSecondary)
+            } else {
+                DiffStatText(additions: file.added, deletions: file.removed)
+            }
             Image(systemName: "chevron.right").font(.system(size: 12, weight: .semibold)).foregroundStyle(XumColor.contentSecondary)
         }
         .padding(.horizontal, 14)
@@ -1180,7 +1266,7 @@ private struct FileDiffView: View {
             } else if let hunks {
                 ScrollView([.vertical, .horizontal]) {
                     LazyVStack(alignment: .leading, spacing: 0) {
-                        if hunks.isEmpty { Text("(no textual changes)").textStyle(.code, size: 12.5).padding(12) }
+                        if hunks.isEmpty { Text(file.binary ? "(binary file)" : "(no textual changes)").textStyle(.code, size: 12.5).padding(12) }
                         ForEach(hunks) { hunk in
                             // One lazy item per hunk: rows keyed by their offset alone repeat
                             // across hunks, and the lazy stack then dropped a later hunk's rows.
@@ -1304,16 +1390,21 @@ private struct FileDiffView: View {
         VStack(alignment: .leading, spacing: 0) {
             ReviewNoteChip(data: note.data, maxWidth: 300)
             Menu {
-                if note.status == .attached {
+                switch note.status {
+                case .attached:
                     Button { change { await reviews.setStatus([note.id], .pending) } } label: { Label("Detach from message", systemImage: "arrow.uturn.left") }
-                } else {
+                    Button { change { await reviews.setStatus([note.id], .checked) } } label: { Label("Mark as done", systemImage: "checkmark") }
+                case .pending:
                     Button { change { await reviews.setStatus([note.id], .attached) } } label: { Label("Attach to message", systemImage: "paperclip") }
+                    Button { change { await reviews.setStatus([note.id], .checked) } } label: { Label("Mark as done", systemImage: "checkmark") }
+                case .checked:
+                    Button { change { await reviews.setStatus([note.id], .pending) } } label: { Label("Mark as not done", systemImage: "arrow.uturn.left") }
                 }
                 Button(role: .destructive) { change { await reviews.delete(note.id) } } label: { Label("Delete", systemImage: "trash") }
             } label: {
-                Text(note.status == .attached ? "In message" : "Not attached")
+                Text(note.status == .attached ? "In message" : note.status == .checked ? "Done" : "Not attached")
                     .textStyle(.caption, size: 12)
-                    .foregroundStyle(note.status == .attached ? XumColor.highlightSky : XumColor.contentSecondary)
+                    .foregroundStyle(note.status == .attached ? XumColor.highlightSky : note.status == .checked ? XumColor.success : XumColor.contentSecondary)
                     .frame(minHeight: 32)
             }
         }

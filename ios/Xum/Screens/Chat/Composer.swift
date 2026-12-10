@@ -157,6 +157,7 @@ struct Composer: View {
             .focused($focused)
             .frame(minHeight: oneRow ? ComposerMetrics.roundButton : nil)
             .modifier(PasteImages(enabled: onPick != nil, attach: attach))
+            .background(PlainPunctuation(plain: text.hasPrefix("/")))
     }
 
     @ViewBuilder private var textField: some View {
@@ -320,6 +321,46 @@ struct Composer: View {
             }
             .accessibilityLabel(sending ? "Sending" : "Send")
         }
+    }
+}
+
+/// Smart Punctuation off while the text is a slash command, so `--turns` and `"quoted"` stay as
+/// typed. SwiftUI has no modifier for it: this finds the field's UITextView, the nearest one
+/// above the marker.
+private struct PlainPunctuation: UIViewRepresentable {
+    var plain: Bool
+
+    func makeUIView(context: Context) -> UIView {
+        let view = UIView()
+        view.isUserInteractionEnabled = false
+        return view
+    }
+
+    func updateUIView(_ view: UIView, context: Context) {
+        let plain = plain
+        // The marker joins the hierarchy after this update returns.
+        DispatchQueue.main.async {
+            var ancestor = view.superview
+            while let current = ancestor {
+                if let field = Self.textView(in: current) {
+                    let dashes: UITextSmartDashesType = plain ? .no : .default
+                    let quotes: UITextSmartQuotesType = plain ? .no : .default
+                    guard field.smartDashesType != dashes || field.smartQuotesType != quotes else { return }
+                    field.smartDashesType = dashes
+                    field.smartQuotesType = quotes
+                    // The keyboard reads the traits when the field gains focus.
+                    if field.isFirstResponder { field.reloadInputViews() }
+                    return
+                }
+                ancestor = current.superview
+            }
+        }
+    }
+
+    private static func textView(in view: UIView) -> UITextView? {
+        if let field = view as? UITextView { return field }
+        for child in view.subviews { if let field = textView(in: child) { return field } }
+        return nil
     }
 }
 
