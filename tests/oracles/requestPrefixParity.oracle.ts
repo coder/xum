@@ -872,6 +872,10 @@ const STATES = {
   "thinking turned off after thinking went out": (plan: Plan) =>
     turnsThinkingOff(plan) &&
     allSteps(plan).some((step) => step.reasoning === "signed" || step.reasoning === "redacted"),
+  // The notes a request sent are blocks of their tool-media row: no join takes them.
+  "thinking turned off after a 413's omission notes went out": (plan: Plan) =>
+    turnsThinkingOff(plan) &&
+    plan.turns.some((turn) => turn.thinking && turn.dropToolMedia && mediaBefore(plan, turn.index)),
   // The direct build (L5) over each row no current writer writes.
   "direct: a user row without metadata": direct("a user row without metadata"),
   "direct: an assistant row without metadata": direct("an assistant row without metadata"),
@@ -2473,6 +2477,19 @@ const CONSTRUCTED: readonly Construction[] = [
           }),
         ],
       }),
+  },
+  {
+    name: "tool media, a 413, its retry, then a final wake with thinking off",
+    enters: [
+      "thinking turned off after a 413's omission notes went out",
+      "older tool media after the turn that completed after a 413",
+    ],
+    build: (generated) => ({
+      ...mediaThen413(generated, "anthropic"),
+      thinking: true,
+      finalThinkingOff: true,
+      turns: [...mediaThen413(generated, "anthropic").turns, turn()],
+    }),
   },
 ];
 
