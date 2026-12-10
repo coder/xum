@@ -1973,7 +1973,9 @@ ${scriptWithEnv}`;
                   script,
                   migrateResult.outputDir,
                   safeDisplayName,
-                  { exitWake: bashOnlyCall }
+                  // The wake names the host-local log for the model's bash to read, so only a
+                  // command that runs on this host gets one (bash-only runs on local runtimes).
+                  { exitWake: bashOnlyCall && execStream.localProcess != null }
                 );
                 // The processes map now holds the name; the reservation has done its job.
                 claimLock.releaseName();

@@ -137,6 +137,33 @@ describe("ACP ToolRouter", () => {
     );
   });
 
+  it("passes the ACP terminal options of a bash call that spells script as command", async () => {
+    const requests: unknown[] = [];
+    const { router } = createRouter({
+      createTerminal: async (request: unknown) => {
+        requests.push(request);
+        return {
+          id: "term-1",
+          currentOutput: async () => ({ output: "hello\n", truncated: false }),
+          waitForExit: async () => ({ exitCode: 0 }),
+          kill: async () => undefined,
+          release: async () => undefined,
+          [Symbol.asyncDispose]: async () => undefined,
+        };
+      },
+    });
+
+    const result = await router.delegateToEditor("session-1", "bash", {
+      command: "echo hello",
+      cwd: "/tmp",
+      env: { A: "1" },
+      outputByteLimit: 1024,
+    });
+
+    expect(result).toMatchObject({ success: true, output: "hello\n" });
+    expect(requests).toEqual([expect.objectContaining({ cwd: "/tmp", outputByteLimit: 1024 })]);
+  });
+
   it("reads terminal output after delegated command exit", async () => {
     let waitForExitResolved = false;
     const callOrder: string[] = [];

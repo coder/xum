@@ -616,9 +616,13 @@ function isFileEditInsertTool(normalizedToolName: string): boolean {
   return FILE_EDIT_INSERT_TOOL_NAMES.has(normalizedToolName);
 }
 
-/** The internal view of a delegated bash call, in any stored input shape bashInput reads. */
+/**
+ * The internal view of a delegated bash call, in any stored input shape bashInput reads. The ACP
+ * terminal options are no bash input (buildCreateTerminalRequest reads them), so they are left out.
+ */
 function requireBashInput(params: Record<string, unknown>, toolName: string): BashToolArgs {
-  const bash = bashInput(params);
+  const { cwd: _cwd, env: _env, outputByteLimit: _outputByteLimit, ...bashParams } = params;
+  const bash = bashInput(bashParams);
   if (bash === null || bash.script.trim().length === 0) {
     throw new Error(`ToolRouter: ${toolName} requires a non-empty script or command parameter`);
   }

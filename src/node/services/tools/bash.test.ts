@@ -3499,6 +3499,24 @@ describe.skipIf(process.platform === "win32")("bash-only calls", () => {
     expect(fs.readFileSync(logPath, "utf8")).toBe("first\nsecond\n");
   }, 15000);
 
+  it("a call moved off this host gets no pid, log path or exit wake", async () => {
+    await using env = setup("test-bash-only-moved-remote");
+    // A remote exec (SSH, containers) has no local process; its migrated log is on this host.
+    const runtime = env.config.runtime;
+    const exec = runtime.exec.bind(runtime);
+    spyOn(runtime, "exec").mockImplementation(async (...args) => ({
+      ...(await exec(...args)),
+      localProcess: undefined,
+    }));
+    const registerMigrated = spyOn(env.manager, "registerMigratedProcess");
+
+    const result = expectBackground(await env.run(bashOnlyView("echo started; sleep 30", 300)));
+
+    expect(result).not.toHaveProperty("pid");
+    expect(result).not.toHaveProperty("log_path");
+    expect(registerMigrated.mock.calls.map((call) => call[6])).toEqual([{ exitWake: false }]);
+  }, 15000);
+
   it("starts a call with async_after_ms 0 in the background, with its pid and log path", async () => {
     await using env = setup("test-bash-only-spawn");
     const spawn = spyOn(env.manager, "spawn");
