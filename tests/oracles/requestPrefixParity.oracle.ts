@@ -135,9 +135,12 @@
  *   thrown tool error as `content: "Error: boom", is_error: true` on Anthropic and
  *   `{"error":"Error: boom"}` on OpenAI (observed).
  * - Within a turn, OpenAI Responses requests name earlier output items by `item_reference` when
- *   the provider stores them (observed); the rebuild sends them inline (decision 12). A reference
- *   reads as the item the provider streamed, so a text the step relabels must go inline
- *   (observed: the AI SDK references a text part only while it carries its itemId).
+ *   the provider stores them (observed); the rebuild sends them inline (decision 12). A live
+ *   check showed the inline form reads the cache entry the reference form wrote
+ *   (tests/fixtures/openai/item-reference-cache.json), so every law reads a reference as the
+ *   item it names (readItemReferences). A reference reads as the item the provider streamed, so
+ *   a text the step relabels must go inline (observed: the AI SDK references a text part only
+ *   while it carries its itemId).
  * - OpenAI rejects a reasoning item replayed without its following item with a 400 (reported in
  *   vercel/ai#7099 and OpenAI community threads, not in OpenAI's documentation), so the rebuild
  *   drops a reasoning-only reply (decision P-DQ4). Like an empty reply, it leaves nothing on its
@@ -153,10 +156,9 @@
  * Limits: the system prompt and tools sections (other code and other oracles); compaction and a
  * new context, which start cold on purpose (promptCachePrefixMonitor.ts:183); the `images`
  * option at a step boundary (Anthropic's own rule); L2's exception for a thinking-strip receipt
- * the turn writes is not generated (no generated turn changes its thinking or tool set). Class
- * 12 is decided and fixed in a later change; until then it is one limit
- * function in requestPrefixParityModel.ts, worded about what the code does, applied to both
- * sides of each comparison. Two class 1 limits are decided as limits (D2, D3):
+ * the turn writes is not generated (no generated turn changes its thinking or tool set). No
+ * class waits for a fix. Two class 1 limits are decided as permanent limits (D2, D3), each one
+ * function in requestPrefixParityModel.ts, worded about what the code does:
  * - limitOpenDeferredSearch: a turn that ends while a deferred native web search is open (a
  *   provider error on the request after its step, or a Stop before its result) sent the open
  *   server_tool_use, and the rebuild drops it. No request both repeats those bytes and is
@@ -229,7 +231,7 @@ const DECISIONS = [
   `${DECISION}: (9) whitespace-only text in a non-final step is stripped in-turn too.`,
   `${DECISION}: (10) MCP Apps context: keep the block on the user row it first rode on (record where, re-attach there, still request-only), so later turns repeat it.`,
   `${DECISION}: (11) an agent-message label the model echoes is relabeled quoted to self in-turn too.`,
-  `${DECISION}: (12) OpenAI item_reference and inline items count as the same rendered tokens.`,
+  `${DECISION}: (12) OpenAI item_reference and inline items count as the same rendered tokens, after one live check that both read the same cache entry (tests/fixtures/openai/item-reference-cache.json: the inline form of a gpt-6.2-sol request read 8087 of its 8090 input tokens from the entry the reference form wrote).`,
   `${DECISION_Q}: (Q1) a tool input Xum rejected (nested too deep) goes out as \`{}\` in-turn and on rebuild, and its result carries the rejection text (D4 extended to inputs, Option A).`,
   `${DECISION_Q}: (Q3a) thinking turned off on a model that strips old thinking (#5086) changes the rebuilt bytes on purpose, a stated exception to L1 worded about the code.`,
   `${DECISION_Q}: (Q3b) the retry after a 413 "request too large" drops media on purpose (dropToolMedia), a stated exception to L1 worded about the code.`,
@@ -243,7 +245,7 @@ const DECISIONS = [
 const SCOPE =
   "The system prompt and tools sections, compaction and a new context (cold on purpose, promptCachePrefixMonitor.ts:183) and the `images` option at a step boundary are out of scope.";
 const CLASS_LIMITS =
-  "Until their changes land, both sides of each comparison pass through one limit function per class (requestPrefixParityModel.ts): in-turn OpenAI requests name earlier items by item_reference (class 12, read as the item it names). Decided limit D2 (limitOpenDeferredSearch): a turn that ends while a deferred native web search is open (a provider error on the request after its step, or a Stop before its result) sent the open server_tool_use, which the rebuild drops, because any content after the tool results while it is open is a 400.";
+  "Decided limit D2 (limitOpenDeferredSearch, requestPrefixParityModel.ts): a turn that ends while a deferred native web search is open (a provider error on the request after its step, or a Stop before its result) sent the open server_tool_use, which the rebuild drops, because any content after the tool results while it is open is a 400.";
 /** An MCP Apps placement no approved law makes: a resume's block beside its [CONTINUE]. */
 const Q10A =
   "Q10a Option A, pending the maintainer: a resume's new MCP Apps context block goes after the [CONTINUE] the resume adds (addInterruptedSentinel's sentinel, or AgentSession's row, which no request sent before).";
@@ -2625,6 +2627,21 @@ oracleProperty({
             (block) => typeof block.text === "string",
             "text",
             (text) => text.replace(/\[Agent switched from exec to plan\.[^\]]*\]\n?/, "")
+          )
+        ),
+    },
+    {
+      // Decision 12 reads a reference as the item it names, not as any item.
+      name: "a reference names an item the turn did not stream",
+      law: "the next request repeats the last one",
+      history: { constructed: "OpenAI reasoning and text before a call" },
+      corrupt: (trace) =>
+        editSent(trace, 0, 1, (body) =>
+          rewrite(
+            body,
+            (item) => item.type === "item_reference",
+            "id",
+            (id) => `${id}_stale`
           )
         ),
     },
