@@ -41,8 +41,3 @@ final class InfoSectionUAT: XCTestCase {
         XCTAssertTrue(element(containing: "routes.ts").waitForExistence(timeout: 10), "the Changes section does not show")
     }
 }
-
-/// Mirrors `WorkspaceInfoView.sectionPickerID`; the UI test target cannot import the app.
-enum InfoSectionIDs {
-    static let picker = "info-section-picker"
-}

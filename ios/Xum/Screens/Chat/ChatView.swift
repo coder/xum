@@ -198,7 +198,8 @@ struct ChatView: View {
                     .id(tool.id)
             }
         }
-        .sheet(isPresented: sizeClass == .regular ? .constant(false) : $showInfo, onDismiss: presentReopenedSideChat) {
+        // Full screen: the info sections need the whole phone, and a sheet's medium detent left them half.
+        .fullScreenCover(isPresented: sizeClass == .regular ? .constant(false) : $showInfo, onDismiss: presentReopenedSideChat) {
             if let info {
                 WorkspaceInfoView(
                     store: info,
@@ -210,7 +211,9 @@ struct ChatView: View {
                     onOpenChildWorkspace: openChildFromInfo,
                     onOpenSideChat: sideChatOpener
                 )
-                    .presentationDetents([.medium, .large])
+                    // A presentation does not inherit the root's opt-out: on the Duo's cover it kept the
+                    // 84 pt status column, so the cards stopped short of the right edge.
+                    .horizontalStatusBar()
                     .presentationBackground(XumColor.surfacePrimary)
             }
         }

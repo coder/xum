@@ -163,11 +163,11 @@ final class DemoWalkUAT: XCTestCase {
 
         tap("Workspace info")
         for tab in ["Stats", "Changes", "Artifacts"] {
-            tap(tab)
+            XCTAssertTrue(app.pickInfoSection(tab), "the section menu has no \(tab)")
             usleep(1_500_000)
             record("info-" + tab.lowercased())
         }
-        tap("Changes")
+        XCTAssertTrue(app.pickInfoSection("Changes"), "the section menu has no Changes")
         if element(containing: "routes.ts").waitForExistence(timeout: 5) {
             element(containing: "routes.ts").tap()
             wait(for: "rateLimit", timeout: 8)
