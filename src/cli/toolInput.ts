@@ -11,10 +11,10 @@ type ScalarKind = "string" | "number" | "boolean";
 type Flag = {
   name: string;
   required: boolean;
-  schema: Schema;
+  nonNullSchema: Schema;
 } & ({ kind: ScalarKind | "json" } | { kind: "list"; itemKind: ScalarKind });
 
-const RESERVED = new Set(["json", "output", "help"]);
+const CLI_OPTION_NAMES = new Set(["json", "output", "help"]);
 
 export type JsonSource =
   | { kind: "inline"; text: string }
@@ -67,14 +67,15 @@ function scalarKind(schema: Schema): ScalarKind | undefined {
 }
 
 function flagOf(name: string, property: Schema, required: boolean): Flag {
-  const schema = withoutNull(property);
-  const scalar = scalarKind(schema);
-  if (scalar !== undefined) return { name, kind: scalar, required, schema };
-  const itemKind = isSchema(schema.items) ? scalarKind(withoutNull(schema.items)) : undefined;
-  if (schema.type === "array" && itemKind !== undefined) {
-    return { name, kind: "list", itemKind, required, schema };
+  const nonNullSchema = withoutNull(property);
+  const scalar = scalarKind(nonNullSchema);
+  if (scalar !== undefined) return { name, kind: scalar, required, nonNullSchema };
+  const items = nonNullSchema.items;
+  const itemKind = isSchema(items) ? scalarKind(withoutNull(items)) : undefined;
+  if (nonNullSchema.type === "array" && itemKind !== undefined) {
+    return { name, kind: "list", itemKind, required, nonNullSchema };
   }
-  return { name, kind: "json", required, schema };
+  return { name, kind: "json", required, nonNullSchema };
 }
 
 function requiredNames(node: Schema): unknown[] {
@@ -135,7 +136,7 @@ function tryJson(text: string): { ok: true; value: unknown } | { ok: false; erro
 function jsonFlagValue(flag: Flag, text: string): unknown {
   const parsed = tryJson(text);
   if (parsed.ok) return parsed.value;
-  if (acceptsString(flag.schema)) return text;
+  if (acceptsString(flag.nonNullSchema)) return text;
   throw new ToolArgsError(`--${flag.name} takes JSON text: ${parsed.error}`);
 }
 
@@ -237,7 +238,7 @@ export function parseToolArgs(
   description: BridgedToolDescription,
   args: readonly string[]
 ): ParsedToolArgs {
-  const flags = flagsOf(description.inputSchema).filter((flag) => !RESERVED.has(flag.name));
+  const flags = flagsOf(description.inputSchema).filter((flag) => !CLI_OPTION_NAMES.has(flag.name));
   const parsed: ParsedToolArgs = { flags: {}, output: "text" };
   const reader = new ArgReader(args);
   while (reader.hasNext()) {
@@ -275,7 +276,7 @@ function flagUsage(flag: Flag): string {
     case "json":
       return `--${flag.name} <JSON>`;
     default:
-      return `--${flag.name} <${flag.schema.type === "integer" ? "integer" : flag.kind}>`;
+      return `--${flag.name} <${flag.nonNullSchema.type === "integer" ? "integer" : flag.kind}>`;
   }
 }
 
@@ -311,7 +312,7 @@ function enumNote(schema: Schema): string[] {
 }
 
 function flagNotes(flag: Flag): string[] {
-  const { description, default: fallback, ...shape } = flag.schema;
+  const { description, default: fallback, ...shape } = flag.nonNullSchema;
   const defaultNote = fallback !== undefined ? [`Default: ${JSON.stringify(fallback)}.`] : [];
   if (flag.kind === "json") {
     return [
@@ -321,19 +322,19 @@ function flagNotes(flag: Flag): string[] {
     ];
   }
   if (flag.kind === "list") {
-    const items = isSchema(flag.schema.items) ? withoutNull(flag.schema.items) : {};
+    const items = isSchema(flag.nonNullSchema.items) ? withoutNull(flag.nonNullSchema.items) : {};
     return [
       ...descriptionNote(description),
       ...enumNote(items),
       "Repeat the flag for each value.",
-      ...limitsNote(flag.schema),
+      ...limitsNote(flag.nonNullSchema),
       ...defaultNote,
     ];
   }
   return [
     ...descriptionNote(description),
-    ...enumNote(flag.schema),
-    ...limitsNote(flag.schema),
+    ...enumNote(flag.nonNullSchema),
+    ...limitsNote(flag.nonNullSchema),
     ...defaultNote,
   ];
 }
@@ -380,14 +381,14 @@ function wrapLine(line: string): string[] {
 
 export function toolHelpText(description: BridgedToolDescription): string {
   const all = flagsOf(description.inputSchema);
-  const jsonOnly = all.filter((flag) => RESERVED.has(flag.name)).map((flag) => flag.name);
+  const jsonOnly = all.filter((flag) => CLI_OPTION_NAMES.has(flag.name)).map((flag) => flag.name);
   const lines = [
     `Usage: xum tool ${description.name} [flags] [--json <object|-|@file>] [--output json]`,
     "",
     description.description.trim(),
     "",
     ...flagLines(
-      all.filter((flag) => !RESERVED.has(flag.name)),
+      all.filter((flag) => !CLI_OPTION_NAMES.has(flag.name)),
       description.inputSchema
     ),
     ...(jsonOnly.length > 0 ? [`  Set through --json only: ${jsonOnly.join(", ")}.`] : []),

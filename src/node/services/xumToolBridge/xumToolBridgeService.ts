@@ -35,6 +35,7 @@ import {
   callBridgedTool,
   describeBridgedTool,
   parseBridgedInput,
+  type BridgedTool,
 } from "./bridgedTools";
 import { ensureXumShim, type XumCliLaunch, type XumShim } from "./shim";
 import {
@@ -61,7 +62,7 @@ export class BridgeRefusal extends Error {
   }
 }
 
-function requestedTool(call: BridgeCall, input: unknown): { name: string; tool: Tool } {
+function requestedTool(call: BridgeCall, input: unknown): { name: string; tool: BridgedTool } {
   const name = isPlainObject(input) ? input.name : undefined;
   if (typeof name !== "string") throw new BridgeRefusal(400, "the request names no tool");
   const tool = bridgedTool(call.turnTools(), name);

@@ -42,9 +42,12 @@ export interface ToolCliIo {
   stdin: AsyncIterable<Buffer | string> | Iterable<Buffer | string>;
 }
 
+const EXIT = { done: 0, failed: 1, badInput: 2 } as const;
+type ExitCode = (typeof EXIT)[keyof typeof EXIT];
+
 class CliExit extends Error {
   constructor(
-    readonly code: 1 | 2,
+    readonly code: Exclude<ExitCode, typeof EXIT.done>,
     message: string
   ) {
     super(message);
@@ -109,9 +112,11 @@ function invalidInputText(error: BridgeErrorBody, tool: string | undefined): str
 
 function refusal(reply: BridgeReply, tool: string | undefined): CliExit {
   const error = reply.answer?.error;
-  if (error === undefined) return new CliExit(1, `the bridge answered HTTP ${reply.status}`);
-  if (error.kind === "invalid_input") return new CliExit(2, invalidInputText(error, tool));
-  return new CliExit(error.kind === "unknown_tool" ? 2 : 1, error.message);
+  if (error === undefined)
+    return new CliExit(EXIT.failed, `the bridge answered HTTP ${reply.status}`);
+  if (error.kind === "invalid_input")
+    return new CliExit(EXIT.badInput, invalidInputText(error, tool));
+  return new CliExit(error.kind === "unknown_tool" ? EXIT.badInput : EXIT.failed, error.message);
 }
 
 async function callBridge(
@@ -123,7 +128,10 @@ async function callBridge(
   try {
     reply = await post(bridge, op, body);
   } catch (error) {
-    throw new CliExit(1, `cannot reach the bridge at ${bridge.url}: ${getErrorMessage(error)}`);
+    throw new CliExit(
+      EXIT.failed,
+      `cannot reach the bridge at ${bridge.url}: ${getErrorMessage(error)}`
+    );
   }
   if (reply.answer?.ok === true) return reply.answer.result;
   throw refusal(reply, body.name);
@@ -162,7 +170,7 @@ async function readInput(
   } catch (error) {
     if (!(error instanceof ToolArgsError)) throw error;
     throw new CliExit(
-      2,
+      EXIT.badInput,
       `${error.message}\nRun \`xum tool ${description.name} --help\` for its flags.`
     );
   }
@@ -201,13 +209,13 @@ async function writeAnswer(
   answer: BridgedToolCallAnswer,
   io: ToolCliIo,
   env: NodeJS.ProcessEnv
-): Promise<number> {
+): Promise<ExitCode> {
   if (answer.format === "json") {
     io.stdout.write(`${JSON.stringify(answer.value, null, 2)}\n`);
   } else {
     (answer.isError ? io.stderr : io.stdout).write(await outputText(answer.parts, env));
   }
-  return answer.isError ? 1 : 0;
+  return answer.isError ? EXIT.failed : EXIT.done;
 }
 
 async function runTool(
@@ -215,11 +223,11 @@ async function runTool(
   name: string,
   args: readonly string[],
   context: { io: ToolCliIo; env: NodeJS.ProcessEnv }
-): Promise<number> {
+): Promise<ExitCode> {
   const description = (await callBridge(bridge, "describe", { name })) as BridgedToolDescription;
   if (args.includes("--help") || args.includes("-h")) {
     context.io.stdout.write(toolHelpText(description));
-    return 0;
+    return EXIT.done;
   }
   const request = { name, ...(await readInput(description, args, context.io)) };
   const answer = (await callBridge(bridge, "call", request)) as BridgedToolCallAnswer;
@@ -245,16 +253,16 @@ async function run(
   bridge: Bridge,
   args: readonly string[],
   context: { io: ToolCliIo; env: NodeJS.ProcessEnv }
-): Promise<number> {
+): Promise<ExitCode> {
   const [command, ...rest] = args;
   if (command === "list") {
     const rows = (await callBridge(bridge, "list", {})) as BridgedToolSummary[];
     context.io.stdout.write(listText(rows));
-    return 0;
+    return EXIT.done;
   }
   if (command === "whoami") {
     context.io.stdout.write(`${JSON.stringify(await callBridge(bridge, "whoami", {}))}\n`);
-    return 0;
+    return EXIT.done;
   }
   return runTool(bridge, command, rest, context);
 }
@@ -263,22 +271,22 @@ export async function main(
   args: readonly string[] = getArgsAfterSplice(),
   env: NodeJS.ProcessEnv = process.env,
   io: ToolCliIo = process
-): Promise<number> {
+): Promise<ExitCode> {
   if (args[0] === "--help" || args[0] === "-h") {
     io.stdout.write(USAGE);
-    return 0;
+    return EXIT.done;
   }
   const problem = usageProblem(args);
   if (problem !== undefined) {
     io.stderr.write(`xum tool: ${problem}\n\n${USAGE}`);
-    return 2;
+    return EXIT.badInput;
   }
   const bridge = bridgeOf(env);
   if (bridge === undefined) {
     io.stderr.write(
       `xum tool: ${XUM_TOOL_URL_ENV} and ${XUM_TOOL_TOKEN_ENV} are not set; run this in a Xum bash call with the tool bridge\n`
     );
-    return 1;
+    return EXIT.failed;
   }
   try {
     return await run(bridge, args, { io, env });

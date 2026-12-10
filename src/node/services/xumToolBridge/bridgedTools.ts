@@ -62,11 +62,20 @@ const HANDLE_TEXT = new RegExp(
 
 const MAX_INPUT_ISSUES = 10;
 
-export function bridgedTool(tools: Readonly<Record<string, Tool>>, name: string): Tool | undefined {
+export type BridgedTool = Tool & { execute: NonNullable<Tool["execute"]> };
+
+function hasExecute(tool: Tool): tool is BridgedTool {
+  return typeof tool.execute === "function";
+}
+
+export function bridgedTool(
+  tools: Readonly<Record<string, Tool>>,
+  name: string
+): BridgedTool | undefined {
   if (!Object.hasOwn(tools, name) || NOT_BRIDGED.has(name)) return undefined;
   const tool = tools[name];
   // Provider tools run at the provider or take provider-defined input: they stay model tools.
-  return tool.type !== "provider" && typeof tool.execute === "function" ? tool : undefined;
+  return tool.type !== "provider" && hasExecute(tool) ? tool : undefined;
 }
 
 /**
@@ -289,7 +298,7 @@ function ajvIssue(error: ErrorObject): BridgedToolInputIssue {
  */
 export async function callBridgedTool(request: {
   name: string;
-  tool: Tool;
+  tool: BridgedTool;
   input: unknown;
   format: BridgedToolOutputFormat;
   signal: AbortSignal;
@@ -304,8 +313,7 @@ export async function callBridgedTool(request: {
   };
   let output: unknown;
   try {
-    // eslint-disable-next-line @typescript-eslint/no-non-null-assertion -- bridgedTool() serves only tools with execute
-    output = await tool.execute!(input, options);
+    output = await tool.execute(input, options);
   } catch (error) {
     const message = getErrorMessage(error);
     return format === "json"
@@ -347,12 +355,20 @@ async function modelOutputOf(
 }
 
 function isErrorResult(output: unknown): boolean {
-  if (!isPlainObject(output)) return false;
-  if (output.success === false || output.isError === true) return true;
-  if (typeof output.error === "string" && !("success" in output) && !("status" in output)) {
-    return true;
-  }
-  return isMCPErrorContentOutput(output);
+  return (
+    isPlainObject(output) &&
+    (isFailureFlag(output) || isHookBlock(output) || isMCPErrorContentOutput(output))
+  );
+}
+
+/** Xum's `{ success: false }` or MCP's `{ isError: true }`. */
+function isFailureFlag(output: Record<string, unknown>): boolean {
+  return output.success === false || output.isError === true;
+}
+
+/** A hook that blocks the call answers `{ error }`, with no `success` or `status` of its own. */
+function isHookBlock(output: Record<string, unknown>): boolean {
+  return typeof output.error === "string" && !("success" in output) && !("status" in output);
 }
 
 function outputParts(output: SdkModelOutput, isError: boolean): BridgedToolCallAnswer {
