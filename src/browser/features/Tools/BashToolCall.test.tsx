@@ -6,7 +6,7 @@ import { TooltipProvider } from "@radix-ui/react-tooltip";
 import { BackgroundBashProvider } from "@/browser/contexts/BackgroundBashContext";
 import { BASH_DEFAULT_TIMEOUT_SECS } from "@/common/constants/toolLimits";
 import type { BashToolResult } from "@/common/types/tools";
-import { BashToolCall } from "./BashToolCall";
+import { BashToolCall, StoredBashToolCall } from "./BashToolCall";
 
 let windowInstance: GlobalWindow | null = null;
 
@@ -73,7 +73,7 @@ function renderStored(args: unknown, result: BashToolResult) {
   return render(
     <TooltipProvider>
       <BackgroundBashProvider workspaceId="ws-test">
-        <BashToolCall
+        <StoredBashToolCall
           workspaceId="ws-test"
           toolCallId="call-stored"
           args={args}

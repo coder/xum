@@ -39,14 +39,16 @@ import { GenericToolCall } from "./GenericToolCall";
 interface BashToolCallProps {
   workspaceId?: string;
   toolCallId?: string;
-  /** The input as stored, in any shape bashInput reads. */
-  args: unknown;
+  args: BashToolArgs;
   result?: BashToolResult;
   status?: ToolStatus;
   startedAt?: number;
 }
 
-type BashCardProps = Omit<BashToolCallProps, "args"> & { args: BashToolArgs };
+interface StoredBashToolCallProps extends Omit<BashToolCallProps, "args"> {
+  /** The input as stored, in any shape bashInput reads. */
+  args: unknown;
+}
 
 type BashLiveOutputView = NonNullable<ReturnType<typeof useBashToolLiveOutput>>;
 
@@ -85,8 +87,23 @@ function SandboxDenialFooter(props: { summary: string | null }) {
   );
 }
 
-/** Maps the stored input to the internal view once, so the card reads one shape. */
-export function BashToolCall(props: BashToolCallProps) {
+/**
+ * Where the call runs and how long it may: a bash-only call starts in the background at
+ * async_after_ms 0 and moves there later otherwise, with no kill deadline; a flat call keeps its
+ * stored run_in_background, also after a send to background.
+ */
+function describeBashRun(args: BashToolArgs, backgroundProcessId: string | null) {
+  const isBackground =
+    args.async_after_ms != null
+      ? args.async_after_ms === 0 || backgroundProcessId !== null
+      : (args.run_in_background ?? Boolean(backgroundProcessId));
+  const deadlineSecs = bashForegroundDeadlineSecs(args);
+  const timeoutLabel = deadlineSecs === undefined ? null : `timeout: ${deadlineSecs}s`;
+  return { isBackground, timeoutLabel, durationSeparator: timeoutLabel === null ? "" : " • " };
+}
+
+/** The bash card for a stored input: maps it once to the internal view the card reads. */
+export function StoredBashToolCall(props: StoredBashToolCallProps) {
   const args = bashInput(props.args);
   // The card picker routes an input bashInput cannot read to the generic card already.
   if (args === null) {
@@ -101,10 +118,10 @@ export function BashToolCall(props: BashToolCallProps) {
       />
     );
   }
-  return <BashCard {...props} args={args} />;
+  return <BashToolCall {...props} args={args} />;
 }
 
-const BashCard: React.FC<BashCardProps> = ({
+export const BashToolCall: React.FC<BashToolCallProps> = ({
   workspaceId,
   toolCallId,
   args,
@@ -161,16 +178,10 @@ const BashCard: React.FC<BashCardProps> = ({
   const isPending = status === "executing" || status === "pending";
   const backgroundProcessId =
     result && "backgroundProcessId" in result ? result.backgroundProcessId : null;
-  // A bash-only call starts in the background at async_after_ms 0 and moves there later
-  // otherwise; a flat call keeps its stored run_in_background, also after a send to background.
-  const isBackground =
-    args.async_after_ms != null
-      ? args.async_after_ms === 0 || backgroundProcessId !== null
-      : (args.run_in_background ?? Boolean(backgroundProcessId));
-  // A bash-only call has no kill deadline, so its header shows only the elapsed time.
-  const deadlineSecs = bashForegroundDeadlineSecs(args);
-  const timeoutLabel = deadlineSecs === undefined ? null : `timeout: ${deadlineSecs}s`;
-  const durationSeparator = timeoutLabel === null ? "" : " • ";
+  const { isBackground, timeoutLabel, durationSeparator } = describeBashRun(
+    args,
+    backgroundProcessId
+  );
   const intent = bashIntent(args);
 
   const bashCollapsedSummary = buildBashCollapsedSummary({

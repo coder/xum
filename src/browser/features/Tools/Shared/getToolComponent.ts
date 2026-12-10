@@ -17,7 +17,7 @@ import { AnalyticsQueryToolCall } from "../analyticsQuery/AnalyticsQueryToolCall
 import { AttachFileToolCall } from "../AttachFileToolCall";
 import { ArtifactToolCall } from "../ArtifactToolCall";
 import { GenericToolCall } from "../GenericToolCall";
-import { BashToolCall } from "../BashToolCall";
+import { StoredBashToolCall } from "../BashToolCall";
 import { bashInput } from "@/common/utils/tools/bashInput";
 import { DesktopActionToolCall } from "../DesktopActionToolCall";
 import { DesktopScreenshotToolCall } from "../DesktopScreenshotToolCall";
@@ -76,7 +76,7 @@ type AnyToolComponent = ComponentType<any>;
 
 /** Component bindings stay separate because UI components are browser-only. */
 const TOOL_REGISTRY: Record<string, AnyToolComponent> = {
-  bash: BashToolCall,
+  bash: StoredBashToolCall,
   file_read: FileReadToolCall,
   memory: MemoryToolCall,
   attach_file: AttachFileToolCall,
