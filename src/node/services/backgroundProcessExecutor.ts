@@ -153,6 +153,11 @@ export const BG_OUTPUT_SUBDIR = "mux-bashes";
 /** Output filename for combined stdout/stderr */
 const OUTPUT_FILENAME = "output.log";
 
+/** The file that receives a background process's combined output, in its output directory. */
+export function backgroundOutputLogPath(outputDir: string): string {
+  return `${outputDir}/${OUTPUT_FILENAME}`;
+}
+
 /** Exit code filename */
 const EXIT_CODE_FILENAME = "exit_code";
 
@@ -204,7 +209,7 @@ function computeOutputPaths(
   const outputDir = `${bgOutputDir}/${workspaceId}/${processId}`;
   return {
     outputDir,
-    outputPath: `${outputDir}/${OUTPUT_FILENAME}`,
+    outputPath: backgroundOutputLogPath(outputDir),
     exitCodePath: `${outputDir}/${EXIT_CODE_FILENAME}`,
   };
 }

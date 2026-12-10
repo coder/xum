@@ -10,6 +10,9 @@ import { BASH_MAX_TOTAL_BYTES } from "@/common/constants/toolLimits";
 import { EXIT_CODE_ABORTED } from "@/common/constants/exitCodes";
 import { shellQuote } from "@/common/utils/shell";
 import { TOOL_DEFINITIONS } from "@/common/utils/tools/toolDefinitions";
+import { bashInput } from "@/common/utils/tools/bashInput";
+import { localBgWorkspaceDir } from "@/node/services/backgroundProcessExecutor";
+import { nodeClock } from "@/node/utils/hostClock";
 import * as path from "path";
 import * as fs from "fs";
 import { execFileSync } from "child_process";
@@ -3393,4 +3396,190 @@ console.log("ready");
     },
     15000
   );
+});
+
+describe.skipIf(process.platform === "win32")("bash-only calls", () => {
+  type BackgroundResult = Extract<BashToolResult, { backgroundProcessId: string }>;
+
+  // The view getToolsForModel's adapter passes on for a model's bash-only input.
+  function bashOnlyView(command: string, asyncAfterMs?: number): BashToolArgs {
+    const view = bashInput({
+      command,
+      description: "bash-only",
+      ...(asyncAfterMs != null ? { async_after_ms: asyncAfterMs } : {}),
+    });
+    if (view == null) throw new Error("Expected a bash-only input");
+    return view;
+  }
+
+  function setup(name: string) {
+    const tempDir = new TestTempDir(name);
+    // Unique: local spawn records live in the shared host directory (see TEST_WS).
+    const workspaceId = path.basename(tempDir.path);
+    const manager = new BackgroundProcessManager(path.join(tempDir.path, "bg-root"));
+    const config = createTestToolConfig(tempDir.path, { workspaceId });
+    config.backgroundProcessManager = manager;
+    // Trusted: untrusted repos run an extra git-automation probe per call.
+    config.trusted = true;
+    const run = async (args: BashToolArgs) =>
+      (await createBashTool(config).execute!(args, mockToolCallOptions)) as BashToolResult;
+    return {
+      manager,
+      config,
+      run,
+      async [Symbol.asyncDispose]() {
+        await manager.cleanup(workspaceId);
+        fs.rmSync(localBgWorkspaceDir(workspaceId), { recursive: true, force: true });
+        tempDir[Symbol.dispose]();
+      },
+    };
+  }
+
+  function expectBackground(result: BashToolResult): BackgroundResult {
+    if (!(result.success && "backgroundProcessId" in result)) {
+      throw new Error(`Expected a background result, got ${JSON.stringify(result)}`);
+    }
+    return result;
+  }
+
+  // Signal 0 to the negative PID probes the whole process group, so this also checks that the
+  // result's pid is a process group ID (what `kill -- -<pid>` needs).
+  function processGroupAlive(pgid: number): boolean {
+    try {
+      process.kill(-pgid, 0);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  async function waitUntil(condition: () => boolean): Promise<void> {
+    const deadline = Date.now() + 5000;
+    while (!condition()) {
+      if (Date.now() > deadline) throw new Error("Timed out waiting for the condition");
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+  }
+
+  const fileSize = (filePath: string) => (fs.existsSync(filePath) ? fs.statSync(filePath).size : 0);
+
+  it("moves a call still running after async_after_ms to the background, with its pid and log path", async () => {
+    await using env = setup("test-bash-only-moved");
+    const registerMigrated = spyOn(env.manager, "registerMigratedProcess");
+
+    const result = expectBackground(
+      await env.run(bashOnlyView("echo started; while true; do echo tick; sleep 0.05; done", 300))
+    );
+
+    expect(result.output).toContain("started");
+    // It waited for async_after_ms before it moved.
+    expect(result.wall_duration_ms).toBeGreaterThanOrEqual(300);
+    if (result.pid == null || result.log_path == null) throw new Error("Expected pid and log_path");
+    expect(processGroupAlive(result.pid)).toBe(true);
+    // The command keeps writing to the log the result names.
+    const logPath = result.log_path;
+    const sizeAtResult = fileSize(logPath);
+    await waitUntil(() => fileSize(logPath) > sizeAtResult);
+    expect(fs.readFileSync(logPath, "utf8")).toContain("tick");
+    expect(registerMigrated.mock.calls.map((call) => call[6])).toEqual([{ exitWake: true }]);
+  }, 15000);
+
+  it("starts a call with async_after_ms 0 in the background, with its pid and log path", async () => {
+    await using env = setup("test-bash-only-spawn");
+    const spawn = spyOn(env.manager, "spawn");
+
+    const result = expectBackground(await env.run(bashOnlyView("echo started; sleep 30", 0)));
+
+    if (result.pid == null || result.log_path == null) throw new Error("Expected pid and log_path");
+    expect(processGroupAlive(result.pid)).toBe(true);
+    const logPath = result.log_path;
+    await waitUntil(
+      () => fs.existsSync(logPath) && fs.readFileSync(logPath, "utf8").includes("started")
+    );
+    expect(spawn.mock.calls.map(([, , , options]) => options.exitWake)).toEqual([true]);
+  }, 15000);
+
+  it("moves a bash-only call when a message is queued", async () => {
+    await using env = setup("test-bash-only-queued");
+    env.config.hasQueuedMessages = () => true;
+
+    const result = expectBackground(await env.run(bashOnlyView("sleep 30", 60_000)));
+
+    expect(result.pid).toBeNumber();
+    expect(processGroupAlive(result.pid!)).toBe(true);
+    expect(result.log_path).toBeString();
+  }, 15000);
+
+  it("returns the foreground result of a call that ends before async_after_ms", async () => {
+    await using env = setup("test-bash-only-quick");
+    // The session clock, recording each timer so the test sees the async_after_ms one cancelled.
+    const timers: Array<{ ms: number; cancelled: boolean }> = [];
+    env.config.clock = {
+      nowMs: () => nodeClock.nowMs(),
+      setTimer: (fn, ms, options) => {
+        const timer = { ms, cancelled: false };
+        timers.push(timer);
+        const cancel = nodeClock.setTimer(fn, ms, options);
+        return () => {
+          timer.cancelled = true;
+          cancel();
+        };
+      },
+    };
+
+    const result = await env.run(bashOnlyView("echo hi", 10_000));
+
+    expect(result).toMatchObject({ success: true, output: "hi", exitCode: 0 });
+    expect(result).not.toHaveProperty("backgroundProcessId");
+    expect(timers.filter((timer) => timer.ms === 10_000)).toEqual([
+      { ms: 10_000, cancelled: true },
+    ]);
+  });
+
+  it("gives a bash-only call no default deadline, but keeps a hook's timeout_secs", async () => {
+    using tempDir = new TestTempDir("test-bash-only-deadline");
+    const deadlines: Array<number | undefined> = [];
+    class DeadlineRecordingRuntime extends LocalRuntime {
+      override exec(command: string, options: ExecOptions): Promise<ExecStream> {
+        deadlines.push(options.timeout);
+        return super.exec(command, options);
+      }
+    }
+    const config = createTestToolConfig(tempDir.path, {
+      runtime: new DeadlineRecordingRuntime(tempDir.path),
+    });
+    config.trusted = true;
+    const tool = createBashTool(config);
+
+    for (const args of [
+      bashOnlyView("echo hello"),
+      { ...bashOnlyView("echo hello"), timeout_secs: 7 },
+    ]) {
+      expect(await tool.execute!(args, mockToolCallOptions)).toMatchObject({ success: true });
+    }
+
+    expect(deadlines).toEqual([undefined, 7]);
+  });
+
+  // Calibration for the tests above: a flat call keeps today's results and options.
+  it("gives flat background calls no pid, log path or exit wake", async () => {
+    await using env = setup("test-bash-flat-background");
+    const spawn = spyOn(env.manager, "spawn");
+    const registerMigrated = spyOn(env.manager, "registerMigratedProcess");
+
+    const started = expectBackground(
+      await env.run({ script: "sleep 30", run_in_background: true, display_name: "flat-bg" })
+    );
+    env.config.hasQueuedMessages = () => true;
+    const moved = expectBackground(
+      await env.run({ script: "sleep 30", run_in_background: false, display_name: "flat-moved" })
+    );
+
+    for (const result of [started, moved]) {
+      expect(result).not.toHaveProperty("pid");
+      expect(result).not.toHaveProperty("log_path");
+    }
+    expect(spawn.mock.calls.map(([, , , options]) => options.exitWake)).toEqual([false]);
+    expect(registerMigrated.mock.calls.map((call) => call[6])).toEqual([{ exitWake: false }]);
+  }, 15000);
 });

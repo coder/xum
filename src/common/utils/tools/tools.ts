@@ -161,6 +161,8 @@ export interface WorkflowResumeServiceInput {
   script?: WorkflowServiceScriptInput;
 }
 
+export type BashVariant = "flat" | "bashOnly";
+
 export interface ToolConfiguration {
   /** Working directory for command execution - actual path in runtime's context (local or remote) */
   cwd: string;
@@ -204,6 +206,11 @@ export interface ToolConfiguration {
   xaiSearchParameters?: NonNullable<NonNullable<MuxProviderOptions["xai"]>["searchParameters"]>;
   /** Overflow policy for bash tool output (optional, not exposed to AI) */
   overflow_policy?: "truncate" | "tmpfile";
+  /**
+   * The bash tool the model gets. "bashOnly": `{command, description, async_after_ms?}`, no default
+   * deadline, moved to the background after async_after_ms. Absent: flat bash.
+   */
+  bashVariant?: BashVariant;
   /** Background process manager for bash tool (optional, AI-only) */
   backgroundProcessManager?: BackgroundProcessManager;
   /**
