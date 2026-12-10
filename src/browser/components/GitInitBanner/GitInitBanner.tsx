@@ -24,8 +24,11 @@ function useTrustBeforeGitInit(
   const { getProjectConfig, refreshProjects } = useProjectContext();
   const [isConfirming, setIsConfirming] = useState(false);
 
+  // A sub-project inherits its parent's trust, and the server checks the parent.
+  const trustOwnerPath = getProjectConfig(projectPath)?.parentProjectPath ?? projectPath;
+
   const request = () => {
-    if (getProjectConfig(projectPath)?.trusted === true) {
+    if (getProjectConfig(trustOwnerPath)?.trusted === true) {
       void runGitInit();
     } else {
       setIsConfirming(true);
@@ -35,7 +38,7 @@ function useTrustBeforeGitInit(
   const trustAndRun = async () => {
     try {
       if (!liveApi) throw new Error("API not available");
-      await liveApi.projects.setTrust({ projectPath, trusted: true });
+      await liveApi.projects.setTrust({ projectPath: trustOwnerPath, trusted: true });
     } catch {
       setIsConfirming(false);
       onTrustFailed("Failed to trust project. Please try again.");

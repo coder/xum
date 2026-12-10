@@ -6,6 +6,7 @@
  * - Banner does not appear for git repositories
  * - Clicking "Run git init" initializes the repo and refreshes branch list
  * - An untrusted project is trusted (after the user confirms) before git init runs
+ * - A sub-project's parent, the owner of its trust, is the project trusted
  */
 
 import "../dom";
@@ -30,9 +31,17 @@ function projectWithNoWorkspaces(path: string, trusted?: boolean): [string, Proj
 
 const NON_GIT_PROJECT = "/Users/dev/non-git-project";
 
-/** The creation view of an untrusted non-git project, with every git init call recorded. */
-async function renderUntrustedNonGitProject() {
-  const projects = new Map([projectWithNoWorkspaces(NON_GIT_PROJECT)]);
+const NON_GIT_SUB_PROJECT = `${NON_GIT_PROJECT}/packages/app`;
+
+/**
+ * The creation view of an untrusted non-git project, with every git init call recorded as the
+ * server sees trust: a sub-project inherits its parent's.
+ */
+async function renderUntrustedNonGitProject(
+  openPath: string = NON_GIT_PROJECT,
+  extraProjects: [string, ProjectConfig][] = []
+) {
+  const projects = new Map([projectWithNoWorkspaces(NON_GIT_PROJECT), ...extraProjects]);
   const gitInitCalls: { trusted: boolean }[] = [];
   expandProjects([NON_GIT_PROJECT]);
   const client = createMockORPCClient({
@@ -42,11 +51,16 @@ async function renderUntrustedNonGitProject() {
       gitInitCalls.length > 0
         ? { branches: ["main"], recommendedTrunk: "main" }
         : { branches: [], recommendedTrunk: null },
-    gitInit: async () => {
-      gitInitCalls.push({ trusted: projects.get(NON_GIT_PROJECT)?.trusted === true });
+    gitInit: async (input) => {
+      const ownerPath = projects.get(input.projectPath)?.parentProjectPath ?? input.projectPath;
+      gitInitCalls.push({ trusted: projects.get(ownerPath)?.trusted === true });
       return { success: true };
     },
   });
+  // The sidebar lists no sub-project row, but a /project?path= link opens a sub-project's page.
+  if (openPath !== NON_GIT_PROJECT) {
+    window.history.replaceState(null, "", `/project?path=${encodeURIComponent(openPath)}`);
+  }
   const view = renderApp({
     apiClient: client,
     metadata: {
@@ -59,7 +73,7 @@ async function renderUntrustedNonGitProject() {
     },
   });
   await view.waitForReady();
-  await openProjectCreationView(view, NON_GIT_PROJECT);
+  if (openPath === NON_GIT_PROJECT) await openProjectCreationView(view, openPath);
   return { view, projects, gitInitCalls };
 }
 
@@ -273,6 +287,30 @@ describeIntegration("Git Init Banner (UI)", () => {
       expect(gitInitCalls).toEqual([]);
 
       fireEvent.keyDown(dialog, { key: "y" });
+
+      await waitFor(
+        () => {
+          if (gitInitCalls.length === 0) throw new Error("git init not called after trusting");
+        },
+        { timeout: 5_000 }
+      );
+      expect(gitInitCalls).toEqual([{ trusted: true }]);
+      expect(projects.get(NON_GIT_PROJECT)?.trusted).toBe(true);
+    } finally {
+      await cleanupView(view, cleanupDom);
+    }
+  }, 30_000);
+
+  test("trusts a sub-project's parent, whose trust the server checks, before running git init", async () => {
+    const cleanupDom = installDom();
+    const { view, projects, gitInitCalls } = await renderUntrustedNonGitProject(
+      NON_GIT_SUB_PROJECT,
+      [[NON_GIT_SUB_PROJECT, { workspaces: [], parentProjectPath: NON_GIT_PROJECT }]]
+    );
+
+    try {
+      await clickRunGitInit(view);
+      fireEvent.keyDown(await findTrustDialog(view), { key: "y" });
 
       await waitFor(
         () => {
