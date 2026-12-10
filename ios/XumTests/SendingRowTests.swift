@@ -98,6 +98,24 @@ struct SendingRowTests {
         #expect(s.draft.text == "hello")
     }
 
+    /// A send again replaces the earlier refusal's notice: it would otherwise stay over the
+    /// message that went through.
+    @Test func aResendTakesTheNotSentNoticeAway() async throws {
+        let server = FakeServer()
+        let s = store(server)
+        try await send(s, "hello").value
+        server.statuses[try sendId(server)] = "not-accepted"
+        server.sendReply = .failure(Refused())
+        server.finishSend()
+        await settle()
+        #expect(s.notSent != nil)
+        server.sendReply = .success(["success": true, "data": [:]])
+        try await send(s, "hello").value
+        await settle()
+        #expect(s.notSent == nil)
+        server.finishSend()
+    }
+
     /// After a backend restart the first answer is unknown and the send goes again: a refusal of
     /// that second attempt ends the wait like a refusal of the first.
     @Test func aRetriedSendTheServerDidNotTakeLeavesTheTranscriptAndReturnsItsText() async throws {

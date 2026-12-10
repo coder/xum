@@ -197,6 +197,9 @@ struct ChangedFile: Identifiable, Hashable, Sendable {
     var untracked: Bool
     /// A rename's old path.
     var oldPath: String? = nil
+    var binary = false
+    var shownName: String { (path as NSString).lastPathComponent }
+    var shownFolder: String { (path as NSString).deletingLastPathComponent }
 }
 
 /// The right-sidebar data of one workspace (desktop's Costs, Stats, Artifacts and Review tabs),

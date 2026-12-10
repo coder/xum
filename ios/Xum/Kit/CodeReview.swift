@@ -312,6 +312,7 @@ final class ReviewStateStore {
     }
 
     func notes(for path: String) -> [ReviewNote] { notes.filter { $0.filePath == path && $0.status != .checked } }
+    func openNotes(for path: String) -> [ReviewNote] { notes(for: path) }
 
     /// A subscription's first snapshot sets the base whatever its revision; anything later that is
     /// older than what was seen is stale (ReviewStateStore.ts).

@@ -128,6 +128,25 @@ struct CodeReviewTests {
         #expect(ReviewNote.typedText(sent, reviews: [plan, plan]) == "please check")
     }
 
+    /// A plan note re-sent from this app names the plan as the desktop does (`Re Plan:L2`), so the
+    /// agent reads the same block whichever client sent it.
+    @Test func aPlanNoteIsResentAsTheDesktopFormatsIt() {
+        func re(_ path: String, _ range: String) -> String {
+            let data: JSONValue = ["filePath": .string(path), "lineRange": .string(range), "selectedCode": "x", "userNote": "n"]
+            return ReviewNote.forModel(data).components(separatedBy: "\n")[1]
+        }
+        // Expected lines from the web's formatReviewForModel on the same data.
+        #expect(re("/Users/me/.xum/plans/proj/ws.md", "-1-2 +3-4") == "Re Plan:L3-4")
+        #expect(re("~/.mux-dev/plans/proj/ws.md", "-5") == "Re Plan:L5")
+        #expect(re(".mux/plans/p.md", "7-9") == "Re Plan:L7-9")
+        #expect(re(#"C:\Users\me\.xum\plans\p.md"#, "+2") == "Re Plan:L2")
+        #expect(re("/var/mux/plans/p.md", "x") == "Re Plan:x")
+        #expect(re("/var/mux/plans/p.md", "a\n<b>") == #"Re Plan:a\n&lt;b&gt;"#)
+        // A relative path that only contains a plans folder is a file of the project.
+        #expect(re("project/.mux/plans/foo.md", "+2") == "Re project/.mux/plans/foo.md:+2")
+        #expect(re("/Users/me/.xum/plans/", "+2") == "Re /Users/me/.xum/plans/:+2")
+    }
+
     @Test func selectedCodeCannotCloseItsFenceOrTheReview() {
         var data = ReviewNote.data(filePath: "a.txt", lines: [ReviewDiffLine(raw: "+x", oldLine: nil, newLine: 2)], note: "n")
         guard case .object(var o) = data else { return }
@@ -269,6 +288,17 @@ struct CodeReviewTests {
         ]]], revision: 1, first: true)
         #expect(store.attached.map(\.id) == ["a", "d"])
         #expect(store.notes.map(\.id) == ["d"])
+    }
+
+    /// The desktop keeps a done note on its lines, marked done; only open notes count on the file.
+    @Test func aDoneNoteStaysOnItsLinesButNotInTheFilesCount() {
+        let store = ReviewStateStore(workspaceId: "w", client: client(Server { _, _ in [:] }))
+        store.apply(["sections": ["reviews": [
+            "c": ["id": "c", "status": "checked", "createdAt": 1, "data": ["filePath": "a.txt"]],
+            "p": ["id": "p", "status": "pending", "createdAt": 2, "data": ["filePath": "a.txt"]],
+        ]]], revision: 1, first: true)
+        #expect(store.notes(for: "a.txt").map(\.id) == ["c", "p"])
+        #expect(store.openNotes(for: "a.txt").map(\.id) == ["p"])
     }
 
     @Test func aWriteReplyOlderThanTheFeedIsIgnored() {
@@ -591,5 +621,64 @@ struct CodeReviewTests {
         open.yield()
         await first.value
         #expect(store.diffBase == "HEAD" && defaults.string(forKey: "review.diffBase.w") == "HEAD")
+    }
+
+    /// The preferences are read once a load succeeds; a failed read later keeps what was read.
+    @Test func theReviewPreferencesAreReadUntilOneReadSucceeds() async throws {
+        nonisolated final class Calls: @unchecked Sendable { var config = 0 }
+        let calls = Calls()
+        let server = Server { procedure, _ in
+            switch procedure {
+            case "config/getConfig": return ["userPreferences": ["review": ["includeUncommitted": true, "defaultBaseByProject": ["/p": "develop"]]]]
+            case "workspace/executeBash": return CodeReviewTests.bash("BASE abcdef1234\u{0}UNTRACKED\u{0}")
+            default: return [:]
+            }
+        }
+        let flaky = APIClient(baseURL: URL(string: "http://127.0.0.1:9/")!, credential: nil, transport: HTTPTransport { req in
+            if req.url?.path().hasSuffix("config/getConfig") == true {
+                calls.config += 1
+                if calls.config != 2 { throw URLError(.networkConnectionLost) }
+            }
+            return try await server.handle(req)
+        })
+        let defaults = try #require(UserDefaults(suiteName: "CodeReviewTests-\(UUID().uuidString)"))
+        defaults.set("main", forKey: "review.diffBase.w")
+        let store = WorkspaceInfoStore(workspaceId: "w", client: flaky, defaults: defaults)
+        store.projectPath = "/p"
+        await store.loadChanges()
+        #expect(!store.includeUncommitted && store.projectBase == nil)
+        await store.loadChanges()
+        #expect(store.includeUncommitted && store.projectBase == "develop")
+        await store.loadChanges()
+        #expect(calls.config == 2)
+        #expect(store.includeUncommitted && store.projectBase == "develop")
+    }
+
+    /// Without a detected base the list falls back to origin/main as the desktop does, and says
+    /// so when this checkout has no such branch, instead of failing on a git error.
+    @Test func aMissingFallbackBaseAsksForAPick() async throws {
+        let server = Server { procedure, body in
+            guard procedure == "workspace/executeBash" else { return [:] }
+            if body["script"]?.string?.contains("rev-parse --verify") == true { return CodeReviewTests.bash("") }
+            return ["success": false, "error": "fatal: Not a valid object name origin/main"]
+        }
+        let defaults = try #require(UserDefaults(suiteName: "CodeReviewTests-\(UUID().uuidString)"))
+        let store = WorkspaceInfoStore(workspaceId: "w", client: client(server), defaults: defaults)
+        await store.loadChanges()
+        #expect(store.changesError == "Could not detect the base branch, and origin/main is not in this checkout. Pick a base above.")
+        #expect(!server.scripts.contains { $0.contains("--numstat") })
+    }
+
+    /// git's numstat gives a binary file `-` counts, which are not zero lines.
+    @Test func aBinaryFileIsListedAsBinary() {
+        let files = WorkspaceInfoStore.parseChanges("BASE abcdef1234\u{0}-\t-\timg.png\u{0}0\t0\tempty.txt\u{0}UNTRACKED\u{0}").files
+        #expect(files.map(\.binary) == [true, false])
+    }
+
+    /// A bidi control in a changed file's path shows escaped in its row and title, as in its notes.
+    @Test func aChangedFilesNameShowsItsBidiControlsEscaped() {
+        let file = ChangedFile(path: "src\u{2066}/ev\u{202E}lif.txt", added: 1, removed: 0, untracked: false)
+        #expect(file.shownName == #"ev\u{202E}lif.txt"#)
+        #expect(file.shownFolder == #"src\u{2066}"#)
     }
 }
