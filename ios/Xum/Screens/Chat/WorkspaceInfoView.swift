@@ -16,6 +16,7 @@ struct WorkspaceInfoView: View {
     var composerModel: String?
 
     @Environment(AppModel.self) private var model
+    @Environment(\.horizontalSizeClass) private var sizeClass
     @State private var tab: Tab = .stats
     /// Pages are pushed in this view rather than a NavigationStack: a nested stack in the Duo's
     /// detail column takes over (and hides) the chat's navigation bar.
@@ -188,9 +189,15 @@ struct WorkspaceInfoView: View {
             }
         }
         .padding(.horizontal, 16)
-        .padding(.top, 12)
+        .padding(.top, sizeClass == .compact ? Self.sheetHeaderTop : 12)
         .padding(.bottom, 4)
     }
+
+    /// On compact width the view is a sheet whose grabber takes taps down to about 30 pt below the
+    /// sheet's top edge (measured on the iPhone 17, iOS 27.2), across the middle where the section
+    /// menu sits. With only the large detent such a tap dismisses the sheet, so the header starts
+    /// below that band.
+    static let sheetHeaderTop: CGFloat = 32
 
     /// The section on screen, with the workspace's name under it. A menu rather than a tab strip:
     /// seven tabs overflow a phone's width and cost a row of the sheet.
