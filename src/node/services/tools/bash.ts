@@ -25,7 +25,7 @@ import type { ProjectRef } from "@/common/types/workspace";
 import type { BashToolArgs, BashToolResult } from "@/common/types/tools";
 import { describeReceivedCommandLine } from "@/common/utils/tools/bashCommandAlias";
 import { resolveBashDisplayName } from "@/common/utils/tools/bashDisplayName";
-import type { ToolConfiguration, ToolFactory } from "@/common/utils/tools/tools";
+import type { BashVariant, ToolConfiguration, ToolFactory } from "@/common/utils/tools/tools";
 import {
   BASH_ONLY_BASH_DESCRIPTION,
   BashInternalArgsSchema,
@@ -1275,6 +1275,87 @@ async function openBashBridge(
 }
 
 /**
+ * The base description and input schema of each bash variant. Bash-only bash takes the internal
+ * view, which getToolsForModel's adapter maps the model's input to, so hooks check and rewrite the
+ * same fields as for flat bash. Flat args are the internal view without async_after_ms.
+ */
+const BASH_TOOL_VARIANTS: Record<
+  BashVariant,
+  { description: string; inputSchema: FlexibleSchema<BashToolArgs> }
+> = {
+  flat: {
+    description: TOOL_DEFINITIONS.bash.description,
+    inputSchema: TOOL_DEFINITIONS.bash.schema,
+  },
+  bashOnly: { description: BASH_ONLY_BASH_DESCRIPTION, inputSchema: BashInternalArgsSchema },
+};
+
+function bashToolShape(config: ToolConfiguration): {
+  description: string;
+  inputSchema: FlexibleSchema<BashToolArgs>;
+} {
+  const variant = BASH_TOOL_VARIANTS[config.bashVariant ?? "flat"];
+  return {
+    description: buildBashToolDescription(config.cwd, config.projects ?? [], variant.description),
+    inputSchema: variant.inputSchema,
+  };
+}
+
+type BashMonitorResult = NonNullable<
+  Extract<BashToolResult, { success: true; taskId: string }>["monitor"]
+>;
+
+/**
+ * A background call's monitor with its defaults filled in: the manager's config and the result's
+ * echo of it, or the error for a filter that is no valid regex.
+ */
+function resolveBashMonitor(
+  monitor: NonNullable<BashToolArgs["monitor"]>
+): { error: string } | { config: BackgroundProcessMonitorConfig; result: BashMonitorResult } {
+  let pattern: RegExp;
+  try {
+    pattern = new RegExp(monitor.filter);
+  } catch (error) {
+    return { error: `Invalid monitor filter regex: ${getErrorMessage(error)}` };
+  }
+
+  const filterExclude = monitor.filter_exclude ?? false;
+  const cooldownMs = monitor.cooldown_ms ?? 1000;
+  const wakeOnExit = monitor.wake_on_exit ?? true;
+  return {
+    config: {
+      filter: monitor.filter,
+      pattern,
+      exclude: filterExclude,
+      cooldownMs,
+      wakeOnExit,
+      ...(monitor.max_events != null ? { maxEvents: monitor.max_events } : {}),
+    },
+    result: {
+      filter: monitor.filter,
+      filter_exclude: filterExclude,
+      cooldown_ms: cooldownMs,
+      wake_on_exit: wakeOnExit,
+      ...(monitor.max_events != null ? { max_events: monitor.max_events } : {}),
+    },
+  };
+}
+
+/**
+ * A bash-only call's background result names its process group (`kill -- -<pid>` stops the whole
+ * command) and the file its output goes to. Neither is given when the process group is unknown.
+ */
+function bashOnlyBackgroundFields(
+  bashOnlyCall: boolean,
+  pgid: number | undefined,
+  outputDir: string
+): { pid?: number; log_path?: string } {
+  return bashOnlyCall && pgid != null
+    ? { pid: pgid, log_path: backgroundOutputLogPath(outputDir) }
+    : {};
+}
+
+/**
  * Bash execution tool factory for AI assistant
  * Creates a bash tool that can execute commands with a configurable timeout
  * @param config Required configuration including working directory
@@ -1290,21 +1371,9 @@ export const createBashTool: ToolFactory = (config: ToolConfiguration) => {
     overflowPolicy === "truncate" ? BASH_TRUNCATE_MAX_FILE_BYTES : BASH_MAX_FILE_BYTES;
   const maxLines = overflowPolicy === "truncate" ? Infinity : BASH_HARD_MAX_LINES;
   const maxLineBytes = overflowPolicy === "truncate" ? Infinity : BASH_MAX_LINE_BYTES;
-  // Bash-only bash takes the internal view, which getToolsForModel's adapter maps the model's
-  // input to, so hooks check and rewrite the same fields as for flat bash.
-  const bashOnlyVariant = config.bashVariant === "bashOnly";
-  // Flat args are the internal view without async_after_ms.
-  const inputSchema: FlexibleSchema<BashToolArgs> = bashOnlyVariant
-    ? BashInternalArgsSchema
-    : TOOL_DEFINITIONS.bash.schema;
 
   return tool({
-    description: buildBashToolDescription(
-      config.cwd,
-      config.projects ?? [],
-      bashOnlyVariant ? BASH_ONLY_BASH_DESCRIPTION : TOOL_DEFINITIONS.bash.description
-    ),
-    inputSchema,
+    ...bashToolShape(config),
     execute: async (
       {
         script,
@@ -1448,40 +1517,19 @@ export const createBashTool: ToolFactory = (config: ToolConfiguration) => {
         }
 
         let monitorConfig: BackgroundProcessMonitorConfig | undefined;
-        let monitorResult:
-          | NonNullable<Extract<BashToolResult, { success: true; taskId: string }>["monitor"]>
-          | undefined;
+        let monitorResult: BashMonitorResult | undefined;
         if (monitor != null) {
-          let pattern: RegExp;
-          try {
-            pattern = new RegExp(monitor.filter);
-          } catch (error) {
+          const resolved = resolveBashMonitor(monitor);
+          if ("error" in resolved) {
             return withNotice({
               success: false,
-              error: `Invalid monitor filter regex: ${getErrorMessage(error)}`,
+              error: resolved.error,
               exitCode: -1,
               wall_duration_ms: 0,
             });
           }
-
-          const filterExclude = monitor.filter_exclude ?? false;
-          const cooldownMs = monitor.cooldown_ms ?? 1000;
-          const wakeOnExit = monitor.wake_on_exit ?? true;
-          monitorConfig = {
-            filter: monitor.filter,
-            pattern,
-            exclude: filterExclude,
-            cooldownMs,
-            wakeOnExit,
-            ...(monitor.max_events != null ? { maxEvents: monitor.max_events } : {}),
-          };
-          monitorResult = {
-            filter: monitor.filter,
-            filter_exclude: filterExclude,
-            cooldown_ms: cooldownMs,
-            wake_on_exit: wakeOnExit,
-            ...(monitor.max_events != null ? { max_events: monitor.max_events } : {}),
-          };
+          monitorConfig = resolved.config;
+          monitorResult = resolved.result;
         }
 
         // B2: a stopped stream (archive, removal) must not start a background process. Checked
@@ -1535,9 +1583,7 @@ export const createBashTool: ToolFactory = (config: ToolConfiguration) => {
           backgroundProcessId: spawnResult.processId,
           ...(monitorResult ? { monitor: monitorResult } : {}),
           // The spawn wrapper runs the script under `set -m`, so its PID is the process group ID.
-          ...(bashOnlyCall
-            ? { pid: spawnResult.pid, log_path: backgroundOutputLogPath(spawnResult.outputDir) }
-            : {}),
+          ...bashOnlyBackgroundFields(bashOnlyCall, spawnResult.pid, spawnResult.outputDir),
         });
       }
 
@@ -1614,7 +1660,7 @@ ${scriptWithEnv}`;
       const cancelAsyncAfterTimer =
         async_after_ms != null && fgRegistration
           ? clockOf(config).setTimer(sendToBackground, Math.min(async_after_ms, MAX_TIMER_DELAY_MS))
-          : undefined;
+          : () => undefined;
 
       let exitCodeResolved = false;
       const exitCodePromise = execStream.exitCode.then((code) => {
@@ -1946,11 +1992,6 @@ ${scriptWithEnv}`;
                 claimLock.releaseName();
                 bridge.bindProcess(processId);
 
-                // The migrated output file is on this host, so pid and log_path are given only
-                // for a command that runs here: exec spawns it detached, so its PID is the
-                // process group ID. Elsewhere (SSH, containers) neither names anything the
-                // command's own shell can reach.
-                const localProcess = execStream.localProcess;
                 return withNotice({
                   success: true,
                   output: `Process sent to background with ID: ${processId}\n\nOutput so far (${lines.length} lines):\n${lines.slice(-20).join("\n")}${lines.length > 20 ? "\n...(showing last 20 lines)" : ""}`,
@@ -1958,12 +1999,15 @@ ${scriptWithEnv}`;
                   wall_duration_ms,
                   taskId: toBashTaskId(processId),
                   backgroundProcessId: processId,
-                  ...(bashOnlyCall && localProcess != null
-                    ? {
-                        pid: localProcess.pid,
-                        log_path: backgroundOutputLogPath(migrateResult.outputDir),
-                      }
-                    : {}),
+                  // The migrated output file is on this host, so pid and log_path are given only
+                  // for a command that runs here (localProcess): exec spawns it detached, so its
+                  // PID is the process group ID. Elsewhere (SSH, containers) neither names
+                  // anything the command's own shell can reach.
+                  ...bashOnlyBackgroundFields(
+                    bashOnlyCall,
+                    execStream.localProcess?.pid,
+                    migrateResult.outputDir
+                  ),
                 });
               }
               // Migration failed, fall through to fail-closed termination below. Keep the
@@ -2033,7 +2077,7 @@ ${scriptWithEnv}`;
           })
         );
       } finally {
-        cancelAsyncAfterTimer?.();
+        cancelAsyncAfterTimer();
         stopLiveOutput(true);
       }
 
