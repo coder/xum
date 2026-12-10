@@ -818,6 +818,9 @@ function lowerWorkflow(schema: Json, value: Json): Json {
     );
   else if (Array.isArray(value) && schema.items !== undefined)
     lowered = mapItems(schema.items, value, lowerWorkflow);
+  // Each allOf branch applies to the same value, so its items and compositions lower it too.
+  if (Array.isArray(schema.allOf))
+    for (const part of schema.allOf) lowered = lowerWorkflow(part, lowered);
   // A value inside a composition is matched to the first branch that validates.
   for (const branch of branchesOf(schema)) {
     const candidate = lowerWorkflow(branch, lowered);
