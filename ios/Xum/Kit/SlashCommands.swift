@@ -532,8 +532,13 @@ nonisolated enum SlashCommands {
     }
 
     /// Words and "quoted strings" (the parser's tokenizeSlashCommandTokens).
+    /// iOS Smart Punctuation types `--` as an em dash and `"` as curly quotes, and a pasted
+    /// command can carry them: a dash that starts a word is a flag's `--` and curly double quotes
+    /// are straight, so flags and quoted words read as typed.
     private static func tokenize(_ s: String) -> [String] {
-        s.matches(of: /(?:[^\s"]+|"[^"]*")+/).map { String($0.output) }
+        let plain = s.replacing(/(^|\s)[\u{2013}\u{2014}](?=\p{L})/) { String($0.1) + "--" }
+            .replacing(/[\u{201C}\u{201D}]/, with: "\"")
+        return plain.matches(of: /(?:[^\s"]+|"[^"]*")+/).map { String($0.output) }
     }
 
     private static func unquote(_ t: String) -> String {
