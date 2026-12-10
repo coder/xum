@@ -522,17 +522,11 @@ struct ChatView: View {
         model.serverConfig?["experiments"]?[Experiment.autoModelRouting]?.bool == true
     }
 
-    /// The route this chat's model takes (FastMode): nil means the composer hides the speed rows.
-    private var composerRouting: ProviderRouting {
-        ProviderRouting(providers: model.providersConfig, config: model.serverConfig)
-    }
-    private var speedRouting: FastMode.Provider? {
-        FastMode.provider(modelId, routing: composerRouting)
-    }
-
-    /// The shown tier: the chat's own pick, else the provider's preference (resolveChatServiceTier).
-    private var shownServiceTier: String? {
-        speedRouting.flatMap { FastMode.shownTier(selection.serviceTier, provider: $0, providers: model.providersConfig) }
+    /// The composer's speed wiring (FastMode.SpeedRows): which speed rows the popover shows and
+    /// the tier it marks, from the chat's own pick with the provider's preference filled in.
+    private var speedRows: FastMode.SpeedRows {
+        FastMode.SpeedRows(providers: model.providersConfig, serverConfig: model.serverConfig,
+                           modelId: modelId, chatTier: selection.serviceTier)
     }
 
     /// The pending deliberate speed pick's intent for the next send; nil once the pick retired
@@ -544,7 +538,7 @@ struct ChatView: View {
     /// A speed row tap: toggling the shown tier off saves "default", so an inherited premium
     /// provider default does not come back, and a running turn gets the new tier right away.
     private func pickSpeed(_ tier: String) {
-        let next = FastMode.toggledTier(from: shownServiceTier, target: tier)
+        let next = FastMode.toggledTier(from: speedRows.shownTier, target: tier)
         selection.serviceTier = next
         rememberPick()
         ComposerChoiceMemory.picks[workspaceId]?.tierPicked = true
@@ -1114,9 +1108,9 @@ struct ChatView: View {
                     onCancelEdit: store.editing == nil ? nil : { store.cancelEdit() },
                     focusRequester: composerFocus,
                     onContext: { openInfo() },
-                    onPickSpeed: speedRouting == nil ? nil : { pickSpeed($0) },
-                    ultrafast: speedRouting != nil && FastMode.ultrafastAvailable(modelId, routing: composerRouting),
-                    shownTier: shownServiceTier
+                    onPickSpeed: speedRows.provider == nil ? nil : { pickSpeed($0) },
+                    ultrafast: speedRows.ultrafast,
+                    shownTier: speedRows.shownTier
                 )
                 .task(id: FileCompletionTaskKey(server: model.servers.currentID, scope: fileScope, token: fileToken)) {
                     fileCompletions.setClient(model.servers.currentClient)

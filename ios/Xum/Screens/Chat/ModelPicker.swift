@@ -25,9 +25,20 @@ struct ModelPicker: View {
 
     @State private var query = ""
     @State private var showAll = false
+    // The popover hugs its content up to the 480 pt cap: a fixed 480 pt once pushed the pinned
+    // speed rows' lower halves past the popover's bottom edge, where taps missed.
+    @State private var searchHeight: CGFloat = 0
+    @State private var listHeight: CGFloat = 0
+    @State private var controlsHeight: CGFloat = 0
 
     private var shownCatalog: [String] { showAll ? catalog + hidden : catalog }
     private var matchingModels: [String] { ModelCatalog.filtered(shownCatalog, query: query) }
+
+    /// Content height once measured; 0 before the first layout keeps today's 480 pt first frame.
+    private var fittedHeight: CGFloat {
+        let content = searchHeight + listHeight + controlsHeight
+        return content > 0 ? min(480, content) : 480
+    }
 
     /// One row of the picker's list in display order: the Auto entry pinned above the models while
     /// the routing experiment is on, then the models. `selected` is the checkmark the user sees.
@@ -47,9 +58,11 @@ struct ModelPicker: View {
         VStack(spacing: 0) {
             searchField
                 .padding(.init(top: 12, leading: 12, bottom: 8, trailing: 12))
+                .onHeightChange { searchHeight = $0 }
             ScrollViewReader { proxy in
                 ScrollView {
                     list
+                        .onHeightChange { listHeight = $0 }
                 }
                 .scrollDismissesKeyboard(.immediately)
                 .onAppear { proxy.scrollTo(modelId, anchor: .center) }
@@ -59,12 +72,15 @@ struct ModelPicker: View {
                     Text("No matching models").textStyle(.callout).foregroundStyle(XumColor.contentSecondary)
                 }
             }
-            ThinkingControl(modelId: modelId, thinking: $thinking)
-            if let onPickSpeed {
-                SpeedControl(ultrafast: ultrafast, shownTier: shownTier, onPick: onPickSpeed)
+            VStack(spacing: 0) {
+                ThinkingControl(modelId: modelId, thinking: $thinking)
+                if let onPickSpeed {
+                    SpeedControl(ultrafast: ultrafast, shownTier: shownTier, onPick: onPickSpeed)
+                }
             }
+            .onHeightChange { controlsHeight = $0 }
         }
-        .frame(width: 340, height: 480)
+        .frame(width: 340, height: fittedHeight)
     }
 
     private var searchField: some View {
@@ -272,5 +288,12 @@ struct SpeedControl: View {
             }
         }
         .overlay(alignment: .top) { Divider() }
+    }
+}
+
+private extension View {
+    /// Reports the view's laid-out height to the popover's fit-to-content height.
+    func onHeightChange(_ action: @escaping (CGFloat) -> Void) -> some View {
+        onGeometryChange(for: CGFloat.self, of: { $0.size.height }, action: action)
     }
 }

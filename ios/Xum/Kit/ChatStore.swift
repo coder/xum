@@ -949,7 +949,7 @@ final class ChatStore {
             if m.isPartial || m.failure != nil, caughtUp, id != streamingMessageId { m.parts = Self.interruptingRunningTools(m.parts) }
         }
         m.answersQuestionIds = answered
-m.muxMetadata = meta?["muxMetadata"]
+        m.muxMetadata = meta?["muxMetadata"]
         if muxType == "refine-summary", let hash = meta?["muxMetadata"]?["stagedSetHash"]?.string, !hash.isEmpty { m.refineStagedSetHash = hash }
         if !isCompactionRequest { m.special = SpecialMessage.classify(role: roleS, text: m.text, meta: meta) }
         if role == .assistant, let ctx = meta?["contextUsage"]?["inputTokens"]?.int { contextTokens = ctx }

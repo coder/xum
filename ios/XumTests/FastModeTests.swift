@@ -99,6 +99,29 @@ struct FastModeTests {
         #expect(FastMode.toggledTier(from: nil, target: "priority") == "priority")
     }
 
+    /// The composer's speed props ChatView and NewChatView share: the route decides the rows and
+    /// Ultrafast, the shown tier fills the chat's pick with the provider's preference.
+    @Test func speedRowsWireThePopoverFromTheRouteAndTheChatTier() {
+        func rows(_ providers: JSONValue, chatTier: String?) -> FastMode.SpeedRows {
+            FastMode.SpeedRows(providers: providers, serverConfig: ["routePriority": .array(["direct"].map { .string($0) })],
+                               modelId: "openai:gpt-6.1-sol", chatTier: chatTier)
+        }
+        let openai = rows(["openai": Self.configured], chatTier: nil)
+        #expect(openai.provider == .openai)
+        #expect(openai.ultrafast)
+        #expect(openai.shownTier == nil)
+        // The chat's own pick wins; a chat with no pick inherits the provider's preference.
+        #expect(rows(["openai": Self.configured], chatTier: "ultrafast").shownTier == "ultrafast")
+        #expect(rows(["openai": Self.configured.mergePatched(with: ["serviceTier": "priority"])], chatTier: nil).shownTier == "priority")
+        // A route without speed hides the rows entirely.
+        let anthropicOnly = FastMode.SpeedRows(providers: ["anthropic": Self.configured], serverConfig: ["routePriority": .array(["direct"].map { .string($0) })],
+                                               modelId: "openai:gpt-6.1-sol", chatTier: "priority")
+        #expect(anthropicOnly.provider == nil && !anthropicOnly.ultrafast && anthropicOnly.shownTier == nil)
+        // Ultrafast on a chatCompletions wire: Fast rows stay, the Ultrafast row does not.
+        let chat = rows(["openai": Self.configured.mergePatched(with: ["wireFormat": "chatCompletions"])], chatTier: nil)
+        #expect(chat.provider == .openai && !chat.ultrafast)
+    }
+
     /// aiSelectionIntent.ts: only a deliberate speed pick rides the send, and only while the
     /// sent tier still equals it; the pick retiring (saved or changed) ends the intent.
     @Test func aDeliberateSpeedPickRidesTheSendUntilItRetires() {

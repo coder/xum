@@ -58,6 +58,24 @@ enum FastMode {
         current == target ? "default" : target
     }
 
+    /// The composer's speed wiring ChatView and NewChatView share: the three popover props
+    /// (ThinkingSelector.tsx's Fast and Ultrafast rows). A nil provider hides the rows; the shown
+    /// tier fills the chat's own pick with the provider's preference behind it.
+    struct SpeedRows {
+        /// Nil hides the speed rows: this model's route cannot send a premium tier.
+        let provider: Provider?
+        /// Whether this route sends Ultrafast as well as Fast.
+        let ultrafast: Bool
+        let shownTier: String?
+
+        init(providers: JSONValue?, serverConfig: JSONValue?, modelId: String, chatTier: String?) {
+            let routing = ProviderRouting(providers: providers, config: serverConfig)
+            provider = FastMode.provider(modelId, routing: routing)
+            ultrafast = provider != nil && FastMode.ultrafastAvailable(modelId, routing: routing)
+            shownTier = provider.flatMap { FastMode.shownTier(chatTier, provider: $0, providers: providers) }
+        }
+    }
+
     /// getAiSelectionIntentForSend: the deliberate speed pick rides the send as aiSelectionIntent
     /// while the sent tier still equals it, so the backend pins the tier on agent-task workspaces
     /// (a reawakening resolves pins ahead of configured defaults). nil otherwise.

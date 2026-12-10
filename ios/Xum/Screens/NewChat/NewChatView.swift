@@ -104,9 +104,9 @@ struct NewChatView: View {
                     onPickAuto: { pickedAutoModel = true },
                     placeholder: "Describe the task", isStreaming: false, contextFraction: nil,
                     ready: ready, onSend: { Task { await send() } }, onStop: {},
-                    onPickSpeed: speedRouting == nil ? nil : { pickedServiceTier = FastMode.toggledTier(from: shownServiceTier, target: $0) },
-                    ultrafast: speedRouting != nil && FastMode.ultrafastAvailable(modelId, routing: composerRouting),
-                    shownTier: shownServiceTier
+                    onPickSpeed: speedRows.provider == nil ? nil : { pickedServiceTier = FastMode.toggledTier(from: speedRows.shownTier, target: $0) },
+                    ultrafast: speedRows.ultrafast,
+                    shownTier: speedRows.shownTier
                 )
                 .task(id: FileCompletionTaskKey(server: model.servers.currentID, scope: fileScope, token: fileToken)) {
                     fileCompletions.setClient(model.servers.currentClient)
@@ -366,15 +366,11 @@ struct NewChatView: View {
 
     private var thinking: ThinkingLevel { pickedThinking ?? selection.thinking ?? model.defaultThinking }
 
-    /// The route this chat's model takes (FastMode): nil hides the composer's speed rows.
-    private var composerRouting: ProviderRouting {
-        ProviderRouting(providers: model.providersConfig, config: model.serverConfig)
-    }
-    private var speedRouting: FastMode.Provider? {
-        FastMode.provider(modelId, routing: composerRouting)
-    }
-    private var shownServiceTier: String? {
-        speedRouting.flatMap { FastMode.shownTier(pickedServiceTier, provider: $0, providers: model.providersConfig) }
+    /// The composer's speed wiring (FastMode.SpeedRows): which speed rows the popover shows and
+    /// the tier it marks, from the creation pick with the provider's preference filled in.
+    private var speedRows: FastMode.SpeedRows {
+        FastMode.SpeedRows(providers: model.providersConfig, serverConfig: model.serverConfig,
+                           modelId: modelId, chatTier: pickedServiceTier)
     }
 
     /// The auto model routing experiment gates the picker's Auto row and the send's Auto flags.
