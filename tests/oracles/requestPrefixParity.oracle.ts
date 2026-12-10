@@ -134,7 +134,9 @@
  *   thrown tool error as `content: "Error: boom", is_error: true` on Anthropic and
  *   `{"error":"Error: boom"}` on OpenAI (observed).
  * - Within a turn, OpenAI Responses requests name earlier output items by `item_reference` when
- *   the provider stores them (observed); the rebuild sends them inline (decision 12).
+ *   the provider stores them (observed); the rebuild sends them inline (decision 12). A reference
+ *   reads as the item the provider streamed, so a text the step relabels must go inline
+ *   (observed: the AI SDK references a text part only while it carries its itemId).
  * - OpenAI rejects a reasoning item replayed without its following item with a 400 (reported in
  *   vercel/ai#7099 and OpenAI community threads, not in OpenAI's documentation), so the rebuild
  *   drops a reasoning-only reply (decision P-DQ4). Like an empty reply, it leaves nothing on its
@@ -151,7 +153,7 @@
  * new context, which start cold on purpose (promptCachePrefixMonitor.ts:183); the `images`
  * option at a step boundary (Anthropic's own rule); L2's exception for a thinking-strip receipt
  * the turn writes is not generated (no generated turn changes its thinking or tool set). Classes
- * 10, 11 and 12 are decided and fixed in later changes; until then each is one limit
+ * 10 and 12 are decided and fixed in later changes; until then each is one limit
  * function in requestPrefixParityModel.ts, worded about what the code does, applied to both
  * sides of each comparison. Two class 1 limits are decided as limits (D2, D3):
  * - limitOpenDeferredSearch: a turn that ends while a deferred native web search is open (a
@@ -235,7 +237,7 @@ const DECISIONS = [
 const SCOPE =
   "The system prompt and tools sections, compaction and a new context (cold on purpose, promptCachePrefixMonitor.ts:183) and the `images` option at a step boundary are out of scope.";
 const CLASS_LIMITS =
-  "Until their changes land, both sides of each comparison pass through one limit function per class (requestPrefixParityModel.ts): turnRequestBuilder inserts MCP Apps context before the newest user row on every request (class 10); in-turn requests carry the model's agent-message and plan-review tags that the rebuild renames (class 11); in-turn OpenAI requests name earlier items by item_reference (class 12, read as the item it names). Decided limit D2 (limitOpenDeferredSearch): a turn that ends while a deferred native web search is open (a provider error on the request after its step, or a Stop before its result) sent the open server_tool_use, which the rebuild drops, because any content after the tool results while it is open is a 400.";
+  "Until their changes land, both sides of each comparison pass through one limit function per class (requestPrefixParityModel.ts): turnRequestBuilder inserts MCP Apps context before the newest user row on every request (class 10); in-turn OpenAI requests name earlier items by item_reference (class 12, read as the item it names). Decided limit D2 (limitOpenDeferredSearch): a turn that ends while a deferred native web search is open (a provider error on the request after its step, or a Stop before its result) sent the open server_tool_use, which the rebuild drops, because any content after the tool results while it is open is a 400.";
 const EXCEPTIONS = `Exceptions, each one predicate in requestPrefixParityModel.ts over the owed entries, applied to the owed side alone so a rebuild that keeps what it excepts still fails. A request with thinking off on a model that binds thinking to its prefix replays no thinking of history (thinkingTurnedOff: messagePipeline.ts's anthropicThinkingReplay picks "strip" for it, #5086; ${DECISION_Q}, Q3 a). It is generated as a final wake that turns thinking off after Anthropic turns that thought, on Claude Sonnet 5.5, which binds and offers off; where a reply thinks alone, the request with thinking off drops its row or message, so the rows around it meet as after an empty reply (each keeps its blocks, decision 5) and no [CONTINUE] follows a partial row of thinking alone, neither at a resume with thinking off nor where an earlier resume sent one (thinkingOffForm; F8c Option A, pending the maintainer). AgentSession builds every request from a 413 "request too large" until a turn completes with dropToolMedia (toolMediaRetryInput), which sends each tool attachment of the history as an omission note (toolMediaDroppedAt: extractToolMediaAsUserMessagesFromModelMessages; ${DECISION_Q}, Q3 b): the images of a tool-media row become one note after its "[Attached N ...]" text, a block of its own that a user text after them does not join (decision 5), a tool result's images one note at its end, and the user's own images stay. Every later rebuild owes the same notes for the media of the turns before the newest such turn, and the media of that turn and later ones as they went out.`;
 const NOT_GENERATED =
   "Not generated: a web search result block without the fields the Anthropic provider's replay schema requires, or with a null title, which the API rejects with a 400 (decision D3, widened 2026-12-09; such a result is stored as a client tool part, isReplayableWebSearchResult; real reach 0 of 215). Not generated: a thinking-strip receipt written within a turn (L2's exception), a tool set that changes between turns, a thinking level that changes other than at the final wake (thinking turned back on after an off turn, a switch on OpenAI or on a model that does not bind thinking), provider-side compaction, an OpenAI request without server-side storage.";
@@ -1079,6 +1081,17 @@ const CONSTRUCTED: readonly Construction[] = [
     enters: ["an agent-message label in the model's text"],
     build: (generated) =>
       chat(generated, { turns: [turn({ steps: [step({ text: "agentLookalike" })] })] }),
+  },
+  {
+    // OpenAI sends a stored text item by reference, so the relabelled text must go inline.
+    name: "the model writes an agent-message tag after OpenAI reasoning",
+    enters: ["an agent-message label in the model's text", "OpenAI item references"],
+    build: (generated) =>
+      chat(generated, {
+        wire: "openai",
+        thinking: true,
+        turns: [turn({ steps: [step({ reasoning: "signed", text: "agentLookalike" })] }), turn()],
+      }),
   },
   {
     name: "Token Budget tags, a warning and a synthetic row",
@@ -2011,6 +2024,8 @@ oracleProperty({
     "src/browser/utils/messages/modelMessageTransform.ts#isPartialAssistant",
     "src/node/services/turnEngine/StepPreparation.ts#transformStepMessages",
     "src/node/services/messagePipeline.ts#dropWhitespaceOnlyAssistantText",
+    "src/node/services/turnEngine/StepPreparation.ts#newestStepOutputStart",
+    "src/node/utils/messages/neutralizeAgentEnvelopeLookalikesForProvider.ts#neutralizeAgentEnvelopeLookalikesInModelToolParts",
     "src/node/services/mcpModelOutput.ts#prepareMcpReplay",
     "src/node/services/mcpModelOutput.ts#createReplayTool",
     "src/node/services/mcpModelOutput.ts#inTurnReplay",
@@ -2185,6 +2200,8 @@ oracleProperty({
     "src/browser/utils/messages/modelMessageTransform.ts#isPartialAssistant",
     "src/node/services/turnEngine/StepPreparation.ts#transformStepMessages",
     "src/node/services/messagePipeline.ts#dropWhitespaceOnlyAssistantText",
+    "src/node/services/turnEngine/StepPreparation.ts#newestStepOutputStart",
+    "src/node/utils/messages/neutralizeAgentEnvelopeLookalikesForProvider.ts#neutralizeAgentEnvelopeLookalikesInModelToolParts",
     "src/node/services/mcpModelOutput.ts#prepareMcpReplay",
     "src/node/services/mcpModelOutput.ts#createReplayTool",
     "src/node/services/mcpModelOutput.ts#inTurnReplay",
@@ -2295,6 +2312,8 @@ oracleProperty({
     "src/browser/utils/messages/modelMessageTransform.ts#isPartialAssistant",
     "src/node/services/turnEngine/StepPreparation.ts#transformStepMessages",
     "src/node/services/messagePipeline.ts#dropWhitespaceOnlyAssistantText",
+    "src/node/services/turnEngine/StepPreparation.ts#newestStepOutputStart",
+    "src/node/utils/messages/neutralizeAgentEnvelopeLookalikesForProvider.ts#neutralizeAgentEnvelopeLookalikesInModelToolParts",
     "src/node/services/mcpModelOutput.ts#prepareMcpReplay",
     "src/node/services/mcpModelOutput.ts#createReplayTool",
     "src/node/services/mcpModelOutput.ts#inTurnReplay",
@@ -2421,6 +2440,8 @@ oracleProperty({
     "src/browser/utils/messages/modelMessageTransform.ts#isPartialAssistant",
     "src/node/services/turnEngine/StepPreparation.ts#transformStepMessages",
     "src/node/services/messagePipeline.ts#dropWhitespaceOnlyAssistantText",
+    "src/node/services/turnEngine/StepPreparation.ts#newestStepOutputStart",
+    "src/node/utils/messages/neutralizeAgentEnvelopeLookalikesForProvider.ts#neutralizeAgentEnvelopeLookalikesInModelToolParts",
     "src/node/services/mcpModelOutput.ts#prepareMcpReplay",
     "src/node/services/mcpModelOutput.ts#createReplayTool",
     "src/node/services/mcpModelOutput.ts#inTurnReplay",
@@ -2499,6 +2520,8 @@ oracleProperty({
     "src/browser/utils/messages/modelMessageTransform.ts#isPartialAssistant",
     "src/node/services/turnEngine/StepPreparation.ts#transformStepMessages",
     "src/node/services/messagePipeline.ts#dropWhitespaceOnlyAssistantText",
+    "src/node/services/turnEngine/StepPreparation.ts#newestStepOutputStart",
+    "src/node/utils/messages/neutralizeAgentEnvelopeLookalikesForProvider.ts#neutralizeAgentEnvelopeLookalikesInModelToolParts",
     "src/node/services/mcpModelOutput.ts#prepareMcpReplay",
     "src/node/services/mcpModelOutput.ts#createReplayTool",
     "src/node/services/mcpModelOutput.ts#inTurnReplay",

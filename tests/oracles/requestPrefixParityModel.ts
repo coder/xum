@@ -1526,15 +1526,6 @@ export function limitAppContext(entries: readonly Entry[]): Entry[] {
 }
 
 /**
- * Class 11 (limit). Within a turn the request carries the model's own text as streamed; the
- * rebuild renames the agent-message and plan-review tags in it
- * (neutralizeAgentEnvelopeLookalikesForProvider). The in-turn side is renamed the same way.
- */
-export function limitOwnTextLabels(entries: readonly Entry[]): Entry[] {
-  return mapOwnText(entries, ownText);
-}
-
-/**
  * Class 12 (limit). Within a turn, OpenAI Responses requests name earlier output items by
  * `item_reference`; the rebuild sends them inline. A reference reads as the item it names, as the
  * provider streamed it.
@@ -2081,7 +2072,7 @@ function checkRan(expected: Expected, seenValues: Seen, law: string): Verdict | 
 
 /** Entries a turn appended to its requests, in the form a rebuild owes them. */
 const inTurnForm = (plan: Plan, entries: readonly Entry[]): Entry[] =>
-  limitOwnTextLabels(limitItemReferences(plan, entries));
+  limitItemReferences(plan, entries);
 
 /** A request's entries: those it was rebuilt with, then those its turn appended. */
 const requestForm = (plan: Plan, entries: readonly Entry[], rebuilt: number): Entry[] => [
