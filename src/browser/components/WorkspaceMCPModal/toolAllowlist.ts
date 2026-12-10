@@ -20,3 +20,15 @@ export function toggleToolInAllowlist(
   if (allTools.length === 0) return next;
   return allTools.every((t) => next.includes(t)) ? undefined : next;
 }
+
+/**
+ * The offered tools a server allows. Retired names stay in the saved list (a save keeps them)
+ * but are not shown or counted as enabled.
+ */
+export function offeredAllowedTools(
+  allowlist: readonly string[] | undefined,
+  tools: readonly string[] | undefined
+): string[] {
+  const allowed = allowlist ?? tools ?? [];
+  return tools ? allowed.filter((tool) => tools.includes(tool)) : [...allowed];
+}

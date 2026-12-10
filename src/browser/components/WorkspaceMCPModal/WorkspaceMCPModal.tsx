@@ -36,7 +36,7 @@ import {
   useSettingsToolRuns,
 } from "./settingsToolRuns";
 import { ToolSelector } from "@/browser/components/ToolSelector/ToolSelector";
-import { toggleToolInAllowlist } from "./toolAllowlist";
+import { offeredAllowedTools, toggleToolInAllowlist } from "./toolAllowlist";
 import {
   MCPServerIdentityBadge,
   describeConfiguredConnection,
@@ -498,12 +498,10 @@ export const WorkspaceMCPModal: React.FC<WorkspaceMCPModalProps> = ({
                 const tools = getTools(name);
                 // Own-property reads: a server may be named "constructor" (#5740).
                 const isLoadingTools = getOwn(loadingTools, name);
-                // Retired tool names stay in the saved list but are not counted as enabled.
-                const allowedTools = (
-                  getOwn(overrides.toolAllowlist ?? {}, name) ??
-                  tools ??
-                  []
-                ).filter((tool) => tools?.includes(tool) ?? true);
+                const allowedTools = offeredAllowedTools(
+                  getOwn(overrides.toolAllowlist ?? {}, name),
+                  tools
+                );
                 const serverBranding = getOwn(branding, name);
                 // Agent Plugin servers keep the instance key as the override
                 // name but display readable provenance (plugin/server).
