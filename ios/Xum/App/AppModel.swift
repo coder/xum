@@ -192,6 +192,7 @@ final class AppModel {
     }
 
     @ObservationIgnored private var configTask: Task<Void, Never>?
+    @ObservationIgnored private var providersTask: Task<Void, Never>?
 
     /// AppConfigStore: each `config.onConfigChanged` re-reads the config, so a preference changed
     /// on the web or another device shows here without reopening Settings. A (re)opened stream
@@ -283,6 +284,29 @@ final class AppModel {
             }
         }
     }
+    /// The web keeps its providers catalog fresh with a live `providers.onConfigChanged`
+    /// subscription (ProvidersConfigStore.runConfigChangedSubscription), so a wire format or
+    /// model change made elsewhere reaches a chat that is already open (#8502).
+    private func followProviders(_ c: APIClient, serverID: String?) {
+        providersTask?.cancel()
+        let retry = configRetryDelay
+        providersTask = Task { [weak self] in
+            while !Task.isCancelled {
+                do {
+                    for try await _ in c.subscribe("providers/onConfigChanged") {
+                        await self?.reloadProviders(c, serverID: serverID)
+                    }
+                } catch {}
+                try? await Task.sleep(for: retry)
+            }
+        }
+    }
+
+    func reloadProviders(_ c: APIClient, serverID: String?) async {
+        guard let providers = try? await c.call("providers/getConfig"), servers.currentID == serverID else { return }
+        providersChanged(providers)
+    }
+
     /// The Settings default agent new chats start on.
     var defaultAgent: String {
         AgentChoices.resolveDefaultAgent(serverConfig?["userPreferences"]?["ai"]?["globalDefaults"]?["agentId"]?.string)
@@ -561,6 +585,7 @@ final class AppModel {
     func connectCurrent() {
         list?.stop()
         configTask?.cancel()
+        providersTask?.cancel()
         chatStores.forEach { close($0.value, of: $0.key) }
         chatStores = [:]
         chatOrder = []
@@ -588,6 +613,7 @@ final class AppModel {
         modelsLoaded = false
         startLoadingModels()
         followConfig(c, serverID: serverId)
+        followProviders(c, serverID: serverId)
         l.preferences = listPreferences
         l.workspaceNotify = { [weak self] in self?.notifyOnResponse($0) == true }
     }
