@@ -68,6 +68,7 @@ import { assemblePromptPayload, recordRequestRows } from "@/node/services/turnCo
 import {
   DEEP_ROW,
   LEGACY_SENT,
+  LEAVING_ROWS,
   CONTINUE_SENTINEL,
   NOTE_TOOLS,
   ONE_PIXEL_PNG,
@@ -958,10 +959,34 @@ async function buildDirect(
   }
 }
 
+/**
+ * The direct build over rows that all leave the request (Plan.allRowsLeave), with turn 0's MCP
+ * Apps context, then its records written as turnRequestBuilder writes them after every build.
+ * The rows are not in chat.jsonl, and a request with no row records nothing there.
+ */
+async function buildLeaving(
+  run: ChatRun,
+  turn: PlanTurn,
+  tools: Record<string, Tool>
+): Promise<void> {
+  const rows = LEAVING_ROWS.map((row, index) => writtenRow(row, `leaving-${index}`, 1));
+  try {
+    const payload = await buildPayload(run.plan, turn, rows, tools);
+    await recordRequestRows(run.session.historyService, WORKSPACE_ID, payload);
+    run.observe("leaving: rebuild", data(payload.messages));
+  } catch (error) {
+    run.observe("leaving: build threw", String(error));
+  }
+}
+
 /** Writes one row as its writer does (ROW_KINDS). */
 async function appendRow(session: Session, row: PlanRow): Promise<void> {
   const id = `row-${session.nextSequence}`;
-  const timestamp = 1_000 + session.nextSequence;
+  await append(session, writtenRow(row, id, 1_000 + session.nextSequence));
+}
+
+/** One row as its writer writes it (ROW_KINDS). */
+function writtenRow(row: PlanRow, id: string, timestamp: number): MuxMessage {
   const rows: Record<PlanRow["kind"], () => MuxMessage> = {
     warning: () =>
       createMuxMessage(id, "user", row.text, {
@@ -989,7 +1014,7 @@ async function appendRow(session: Session, row: PlanRow): Promise<void> {
       createContextBudgetRejectedMessage(createMuxMessage(id, "user", row.text, { timestamp })),
     late: () => createMuxMessage(id, "user", row.text, { timestamp }),
   };
-  await append(session, rows[row.kind]());
+  return rows[row.kind]();
 }
 
 async function readHistory(historyService: HistoryService): Promise<MuxMessage[]> {
@@ -1248,6 +1273,7 @@ async function driveTurn(run: ChatRun, turn: PlanTurn, tools: Record<string, Too
     history = await readHistory(session.historyService);
   }
   if (turn.index === 0 && plan.corrupt.length > 0) await buildDirect(run, turn, history, tools);
+  if (turn.index === 0 && plan.allRowsLeave) await buildLeaving(run, turn, tools);
   let payload: Awaited<ReturnType<typeof buildPayload>>;
   const writes: RecordWrite[] = [];
   const reads = { count: 0 };

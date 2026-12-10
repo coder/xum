@@ -1024,6 +1024,9 @@ const STATES = {
   "direct: an MCP Apps context record of other shapes": direct(
     "an MCP Apps context record of other shapes"
   ),
+  // No history row reaches the request: placeRequestContext sends the live block alone.
+  "direct: rows that all leave the request, with a live MCP Apps context": (plan: Plan) =>
+    plan.allRowsLeave && plan.turns[0].appContext != null,
   // placeRequestContext reads the newest block each row recorded: this row's record keeps none.
   "direct: an MCP Apps context record of other shapes, with a live context": (plan: Plan) =>
     plan.corrupt.includes("an MCP Apps context record of other shapes") &&
@@ -1081,6 +1084,7 @@ const chat = (generated: ChatHistory, shape: Partial<ChatHistory>): ChatHistory 
   toolsChange: false,
   untitledSearch: false,
   switchClient: false,
+  allRowsLeave: false,
   ...shape,
 });
 /** A deep-row payload one container past the bound, of objects, along the first child. */
@@ -2512,6 +2516,12 @@ const CONSTRUCTED: readonly Construction[] = [
       }),
   },
   {
+    name: "a direct build with a live MCP Apps context over rows that all leave the request",
+    enters: ["direct: rows that all leave the request, with a live MCP Apps context"],
+    build: (generated) =>
+      chat(generated, { appContext: true, allRowsLeave: true, turns: [turn({ view: "zoom3" })] }),
+  },
+  {
     name: "a direct build over an assistant row with nothing to send before every other row",
     enters: ["direct: an assistant row with nothing to send before every other row"],
     build: (generated) => chat(generated, { corrupt: ["an assistant row with nothing to send"] }),
@@ -3782,7 +3792,7 @@ oracleProperty({
     statement:
       "For every history StreamManager can write (partial rows from Stop / provider error included), and every history holding rows no current writer writes (corrupt rows, rows without metadata), building the request does not throw; over those rows, each tool call of the request it builds has exactly one result, in the message right after the call's own (modelMessageTransform.oracle.ts's \"tool calls answered in place\", held over Q2's rows).",
     authority: `AGENTS.md: invalid persisted state is sanitized or filtered at load/request time, never allowed to brick a workspace. ${DECISION_Q}: (Q2) L5 covers corrupt rows and rows without metadata that no current writer writes; the oracle feeds such rows directly (Option A). One result per call is modelMessageTransform.oracle.ts's law "tool calls answered in place" (every tool_use is answered in the next message, for every history, well-formed or corrupt), held here over Q2's rows, which that oracle does not generate; L3 says the same of the generated rebuilds (each call has exactly one result right after its message). ${DECISIONS}`,
-    limits: `${SCOPE} No writer can put a row it does not write in chat.jsonl, so the driver feeds those rows, with turn 0's history after them, straight to the request build (a direct call): the history read's own filter is historyLoad.oracle.ts's, and this law judges that the build returns and answers each call it sends once, not what else it sends for them, which no authority fixes. The rows are the ones CORRUPT_ROWS lists, each one isReadableHistoryMessage takes. ${NOT_GENERATED}`,
+    limits: `${SCOPE} No writer can put a row it does not write in chat.jsonl, so the driver feeds those rows, with turn 0's history after them, straight to the request build (a direct call): the history read's own filter is historyLoad.oracle.ts's, and this law judges that the build returns and answers each call it sends once, not what else it sends for them, which no authority fixes. The rows are the ones CORRUPT_ROWS lists, each one isReadableHistoryMessage takes. Rows that all leave the request (LEAVING_ROWS: a /workflow display-only row and a budget-rejected row, which current writers write) are fed the same way, with turn 0's MCP Apps context, and the request's records are written after it as turnRequestBuilder writes them (recordRequestRows): no generated turn builds a request that no history row reaches. ${NOT_GENERATED}`,
   },
   histories,
   resolve: resolveChat,
@@ -3811,6 +3821,20 @@ oracleProperty({
         trace.map((observation) =>
           observation.checkpoint === "direct: rebuild"
             ? { checkpoint: "direct: build threw", value: "TypeError: planted" }
+            : observation
+        ),
+    },
+    {
+      name: "the build over rows that all leave the request throws",
+      law: "no throw",
+      history: {
+        constructed:
+          "a direct build with a live MCP Apps context over rows that all leave the request",
+      },
+      corrupt: (trace) =>
+        trace.map((observation) =>
+          observation.checkpoint === "leaving: rebuild"
+            ? { checkpoint: "leaving: build threw", value: "TypeError: planted" }
             : observation
         ),
     },

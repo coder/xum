@@ -103,6 +103,14 @@ export type Reasoning = "none" | "signed" | "unsigned" | "redacted";
  */
 export const ROW_KINDS = ["warning", "synthetic", "hidden", "rejected"] as const;
 export type RowKind = (typeof ROW_KINDS)[number];
+/**
+ * The rows of the direct build over rows that all leave the request (ChatHistory.allRowsLeave):
+ * a /workflow display-only row and a budget-rejected row, which no request sends.
+ */
+export const LEAVING_ROWS: readonly PlanRow[] = [
+  { kind: "hidden", text: "/workflow review", sequence: 0 },
+  { kind: "rejected", text: "A message over the context budget.", sequence: 1 },
+];
 const SENT_ROWS: Record<RowKind, boolean> = {
   warning: true,
   synthetic: true,
@@ -272,6 +280,14 @@ export interface ChatHistory {
    * client gets of the chat's native web searches (L7).
    */
   switchClient: boolean;
+  /**
+   * A second direct build before turn 0 (L5): over rows that all leave the request, a /workflow
+   * display-only row and a budget-rejected row, which current writers write, with turn 0's MCP
+   * Apps context. No history row reaches that request, so placeRequestContext sends the live
+   * block alone (PlacedRequestContext.alone), and recordRequestRows runs over a request with no
+   * row, as turnRequestBuilder runs it after every build.
+   */
+  allRowsLeave: boolean;
 }
 
 /**
@@ -434,6 +450,18 @@ export const chatArb: fc.Arbitrary<ChatHistory> = fc.record({
     false,
     true
   ),
+  allRowsLeave: fc.constantFrom(
+    false,
+    false,
+    false,
+    false,
+    false,
+    false,
+    false,
+    false,
+    false,
+    true
+  ),
 });
 
 // ---------------------------------------------------------------------------------------------
@@ -570,6 +598,8 @@ export interface Plan {
   deepRow: PlanDeepRow | null;
   /** The rows the direct build reads before turn 0's history (CORRUPT_ROWS). */
   corrupt: CorruptRow[];
+  /** Whether the direct build over rows that all leave the request runs (ChatHistory.allRowsLeave). */
+  allRowsLeave: boolean;
   /**
    * The turn whose [CONTINUE] record write the driver fails, or null: only the failed-write
    * law's histories (FailedWriteHistory) fail one.
@@ -997,6 +1027,7 @@ export function resolveChat(history: ChatHistory): Plan {
     switched,
     deepRow,
     corrupt: history.corrupt,
+    allRowsLeave: history.allRowsLeave,
     failWrite: null,
     toolsChange: history.toolsChange,
   };
@@ -3354,7 +3385,7 @@ export function checkDeepRow(
 
 /**
  * L5: building any turn's request does not throw, nor does the direct build over the rows no
- * writer writes.
+ * writer writes, nor the one over rows that all leave the request (with its records written).
  */
 /**
  * Over the direct build (L5): each tool call of the request it builds has exactly one result, in
@@ -3392,6 +3423,21 @@ export function checkNoThrow(plan: Plan, observations: readonly Observation[]): 
     const unanswered = unansweredCall(seenValues.get("direct: tool blocks"));
     if (unanswered != null)
       return violation("direct: tool blocks", unanswered, "one result per call");
+  }
+  if (plan.allRowsLeave) {
+    const threw = seenValues.get("leaving: build threw");
+    if (threw != null)
+      return violation(
+        "leaving: build threw",
+        `building a request over rows that all leave it threw: ${JSON.stringify(threw)}`,
+        law
+      );
+    if (!seenValues.has("leaving: rebuild"))
+      return violation(
+        "leaving: rebuild",
+        "the build over rows that all leave gave no request",
+        law
+      );
   }
   for (const turn of wakes(plan)) {
     const threw = seenValues.get(`turn ${turn.index}: build threw`);
