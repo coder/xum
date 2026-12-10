@@ -607,12 +607,12 @@ struct ChatView: View {
                     .onTapGesture { store.dismissError() }
                     .accessibilityHint("Dismisses the error")
             }
-            if let failure = model.serverSettings.chatSaveFailure {
+            if let failure = model.serverSettings.chatSaveFailure(in: workspaceId) {
                 banner(failure.text, style: .error, icon: "exclamationmark.triangle")
                     .onTapGesture { model.serverSettings.dismissChatSaveFailure(failure.id) }
                     .accessibilityHint("Dismisses the error")
                     .task(id: failure.id) {
-                        try? await Task.sleep(for: .seconds(4))
+                        try? await Task.sleep(for: .seconds(max(0, failure.expiresAt.timeIntervalSinceNow)))
                         model.serverSettings.dismissChatSaveFailure(failure.id)
                     }
             }
@@ -1826,7 +1826,7 @@ private struct WorkspaceNotifyMenu: View {
     }
     private var autoEnable: Binding<Bool> {
         Binding(get: { model.notifyAutoEnable(NotifyPreferences.autoEnableScope(workspace)) },
-                set: { on in Task { await model.setNotifyAutoEnable(NotifyPreferences.autoEnableScope(workspace), on) } })
+                set: { on in Task { await model.setNotifyAutoEnable(NotifyPreferences.autoEnableScope(workspace), on, from: workspace.id) } })
     }
 
     var body: some View {

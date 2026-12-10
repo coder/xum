@@ -172,23 +172,24 @@ final class AppModel {
     /// be loaded for this server first: before Settings ever opened, `serverConfig` ignores the
     /// patched snapshot and the bell would keep its old value until the next config reload.
     /// The write is for the server seen here: a switch during the load must not redirect it.
-    private func sendNotifyPatch(_ patch: JSONValue) async {
+    private func sendNotifyPatch(_ patch: JSONValue, from workspaceId: String) async {
         let serverID = servers.currentID
         if serverSettings.loadedServerID != serverID {
             await serverSettings.load(serverID: serverID)
         }
         guard servers.currentID == serverID else { return }
-        await serverSettings.send(SettingsCalls.preferences(patch), from: .chat) { c in
+        await serverSettings.send(SettingsCalls.preferences(patch), from: .chat(workspaceId)) { c in
             c = c.mergePatched(with: ["userPreferences": patch])
         }
     }
 
     func setNotifyOnResponse(_ workspaceId: String, _ enabled: Bool) async {
-        await sendNotifyPatch(NotifyPreferences.setWorkspacePatch(workspaceId, enabled))
+        await sendNotifyPatch(NotifyPreferences.setWorkspacePatch(workspaceId, enabled), from: workspaceId)
     }
 
-    func setNotifyAutoEnable(_ scope: String, _ enabled: Bool) async {
-        await sendNotifyPatch(NotifyPreferences.setAutoEnablePatch(scope, enabled))
+    /// `workspaceId` is the chat whose bell made the change, where a failure shows.
+    func setNotifyAutoEnable(_ scope: String, _ enabled: Bool, from workspaceId: String) async {
+        await sendNotifyPatch(NotifyPreferences.setAutoEnablePatch(scope, enabled), from: workspaceId)
     }
 
     @ObservationIgnored private var configTask: Task<Void, Never>?

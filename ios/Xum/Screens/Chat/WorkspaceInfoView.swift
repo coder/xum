@@ -394,7 +394,7 @@ private struct StatsTab: View {
                 }
             }
             InfoSection(title: "Compaction") {
-                CompactionSettingsCard(model: thresholdModel, projectPath: workspace?.projectPath)
+                CompactionSettingsCard(model: thresholdModel, projectPath: workspace?.projectPath, workspaceId: store.workspaceId)
             }
             if let state = store.postCompaction, !state.isEmpty {
                 InfoSection(title: "Kept after compaction") {

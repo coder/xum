@@ -231,7 +231,25 @@ struct TaskSettings: Equatable {
 }
 
 /// Where a settings write was made, which decides where its failure shows.
-enum SettingsWriteOrigin: Sendable { case settingsPage, chat }
+enum SettingsWriteOrigin: Sendable, Equatable {
+    case settingsPage
+    /// A chat's own controls (its bell, its compaction card), by workspace id.
+    case chat(String)
+}
+
+/// A failed write made from a chat, shown only in that chat. Each failure gets a new id, so a
+/// repeat shows again.
+struct ChatSaveFailure: Equatable, Sendable {
+    let id: Int
+    let workspaceId: String
+    let text: String
+    let failedAt: Date
+
+    /// As the web's toast, the notice times out from the failure, not from when the chat shows it:
+    /// a failure that lands after you left the chat must not greet you whenever you return.
+    static let shownFor: TimeInterval = 4
+    var expiresAt: Date { failedAt.addingTimeInterval(Self.shownFor) }
+}
 
 /// The current server's `config.getConfig` snapshot plus writes that update it optimistically and
 /// then re-read it, as the web's AppConfigStore does after each `onConfigChanged`.
@@ -245,10 +263,22 @@ final class ServerSettingsStore {
     /// The last failed write, shown by the page that made it.
     var saveError: String?
     /// The last failed write made from a chat, shown there for a moment with the web's
-    /// AppConfigStore copy. Each failure gets a new id, so a repeat shows again.
-    private(set) var chatSaveFailure: (id: Int, text: String)?
+    /// AppConfigStore copy.
+    private var chatSaveFailure: ChatSaveFailure?
     private var chatSaveFailureSeq = 0
     static let chatSaveFailureText = "Settings could not be saved"
+    /// AppConfigStore says this when the request was cut off: the server may still have applied it.
+    static let chatSaveUnconfirmedText = "Connection lost: settings may not have been saved"
+
+    func chatSaveFailure(in workspaceId: String, at now: Date = Date()) -> ChatSaveFailure? {
+        guard let failure = chatSaveFailure, failure.workspaceId == workspaceId, now < failure.expiresAt else { return nil }
+        return failure
+    }
+
+    /// AppConfigStore's `isAbortError` test: with no answer from the server, the write may have landed.
+    private static func chatSaveFailureMessage(for error: Error) -> String {
+        if case .transport? = error as? APIError { chatSaveUnconfirmedText } else { chatSaveFailureText }
+    }
 
     func dismissChatSaveFailure(_ id: Int) {
         if chatSaveFailure?.id == id { chatSaveFailure = nil }
@@ -345,9 +375,10 @@ final class ServerSettingsStore {
                 guard self.currentServerID() == server else { return }
                 switch origin {
                 case .settingsPage: self.saveError = error.localizedDescription
-                case .chat:
+                case .chat(let workspaceId):
                     self.chatSaveFailureSeq += 1
-                    self.chatSaveFailure = (self.chatSaveFailureSeq, Self.chatSaveFailureText)
+                    self.chatSaveFailure = ChatSaveFailure(id: self.chatSaveFailureSeq, workspaceId: workspaceId,
+                                                           text: Self.chatSaveFailureMessage(for: error), failedAt: Date())
                 }
             }
             if let fresh = try? await call(SettingsCalls.getConfig.procedure, nil), self.currentServerID() == server {
