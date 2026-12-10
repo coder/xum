@@ -4,15 +4,18 @@ import { validateJsonSchemaSubset, validateJsonSchemaSubsetSchema } from "./json
 describe("validateJsonSchemaSubset", () => {
   test("validates schemas without requiring an example value", () => {
     expect(
-      validateJsonSchemaSubsetSchema({
-        type: "object",
-        required: ["summary"],
-        properties: { summary: { type: "string" } },
-        additionalProperties: false,
-      })
+      validateJsonSchemaSubsetSchema(
+        {
+          type: "object",
+          required: ["summary"],
+          properties: { summary: { type: "string" } },
+          additionalProperties: false,
+        },
+        {}
+      )
     ).toEqual({ success: true });
 
-    expect(validateJsonSchemaSubsetSchema({ type: ["string", "null"] })).toEqual({
+    expect(validateJsonSchemaSubsetSchema({ type: ["string", "null"] }, {})).toEqual({
       success: true,
     });
   });
@@ -191,7 +194,7 @@ describe("validateJsonSchemaSubset", () => {
   });
 
   test("rejects $ref and overly deep schemas", () => {
-    expect(validateJsonSchemaSubsetSchema({ $ref: "#/defs/value" })).toEqual({
+    expect(validateJsonSchemaSubsetSchema({ $ref: "#/defs/value" }, {})).toEqual({
       success: false,
       errors: [{ path: "$", message: "$ref is not supported in workflow schemas" }],
     });
@@ -201,7 +204,7 @@ describe("validateJsonSchemaSubset", () => {
       schema = { type: "object", properties: { nested: schema } };
     }
 
-    const result = validateJsonSchemaSubsetSchema(schema);
+    const result = validateJsonSchemaSubsetSchema(schema, {});
     expect(result.success).toBe(false);
     if (!result.success) {
       expect(result.errors[0]?.message).toBe("Schema is too deeply nested");
@@ -229,5 +232,110 @@ describe("validateJsonSchemaSubset", () => {
         { path: "$.extra", message: "Additional property is not allowed" },
       ],
     });
+  });
+
+  const workflow = { requireObjectSchema: true };
+  const verdict = (schema: unknown) => validateJsonSchemaSubsetSchema(schema, workflow).success;
+
+  test("returns a verdict instead of throwing for a $schema it cannot load", () => {
+    for (const $schema of [
+      "https://json-schema.org/draft/2020-12/schema",
+      "http://json-schema.org/draft-04/schema#",
+      "not a schema",
+    ]) {
+      expect(verdict({ $schema, type: "object" })).toBe(false);
+    }
+    expect(verdict({ $schema: "http://json-schema.org/draft-07/schema#", type: "object" })).toBe(
+      true
+    );
+  });
+
+  test("gives the same verdict for a schema whose $id an earlier schema used", () => {
+    const first = { $id: "result", type: "object", properties: { a: { type: "string" } } };
+    const second = { $id: "result", type: "object", properties: { b: { type: "boolean" } } };
+    expect([verdict(first), verdict(second), verdict(second)]).toEqual([true, true, true]);
+  });
+
+  test("rejects $ref only in schema positions", () => {
+    expect(verdict({ type: "object", properties: { r: { not: { $ref: "#" } } } })).toBe(false);
+    expect(verdict({ type: "object", properties: { $ref: { type: "string" } } })).toBe(true);
+    expect(verdict({ type: "object", properties: { r: { const: { $ref: "x" } } } })).toBe(true);
+  });
+
+  test("reports what a strict workflow tool cannot send", () => {
+    const branch = { properties: { c: { type: "string" } } };
+    expect(verdict({ type: "object", anyOf: [{ type: "object" }] })).toBe(false);
+    expect(
+      verdict({ type: "object", properties: { b: { type: "string" } }, anyOf: [branch] })
+    ).toBe(false);
+    expect(verdict({ type: "object", dependentRequired: { a: ["b"] } })).toBe(false);
+    // An object that requires a name it does not declare: strict mode forbids that key.
+    const items = { allOf: [{ required: ["a"] }, { type: "object" }] };
+    expect(verdict({ type: "object", properties: { r: { type: "array", items } } })).toBe(false);
+  });
+
+  test("reports a node that holds both anyOf and oneOf, with its path", () => {
+    // The provider schema keeps one composition, so the model would see a looser schema.
+    const value = { anyOf: [{ type: "string" }], oneOf: [{ type: "integer" }] };
+    const result = validateJsonSchemaSubsetSchema(
+      { type: "object", properties: { value } },
+      workflow
+    );
+    expect(result.success ? [] : result.errors.map((error) => error.path)).toEqual([
+      "$.properties.value",
+    ]);
+    expect(verdict({ type: "object", properties: { value: { anyOf: value.anyOf } } })).toBe(true);
+    expect(verdict({ type: "object", properties: { value: { oneOf: value.oneOf } } })).toBe(true);
+    // The MCP gate has no strict provider schema to keep, so it does not report the pair.
+    expect(
+      validateJsonSchemaSubsetSchema({ type: "object", properties: { value } }, {}).success
+    ).toBe(true);
+  });
+
+  test("accepts required names declared through allOf or meant for the parent", () => {
+    expect(
+      verdict({
+        type: "object",
+        required: ["m"],
+        allOf: [{ properties: { m: { type: "string" } } }],
+      })
+    ).toBe(true);
+    // A property-less branch beside properties constrains the parent's own properties.
+    expect(
+      verdict({
+        type: "object",
+        properties: {
+          r: {
+            type: "object",
+            properties: { b: { type: "string" } },
+            anyOf: [{ type: "object", required: ["b"] }],
+          },
+        },
+      })
+    ).toBe(true);
+    // `not` is not sent to the provider, so its required names constrain nothing there.
+    expect(
+      verdict({
+        type: "object",
+        properties: { r: { type: "string", not: { type: "object", required: ["x"] } } },
+      })
+    ).toBe(true);
+  });
+
+  test("applies OpenAI's size limits to workflow schemas", () => {
+    let nested: Record<string, unknown> = {
+      type: "object",
+      properties: { leaf: { type: "string" } },
+    };
+    for (let level = 1; level < 11; level++) {
+      nested = { type: "object", properties: { next: nested } };
+    }
+    expect(verdict(nested)).toBe(false);
+    const enumValues = (count: number) => ({
+      type: "object",
+      properties: { e: { enum: Array.from({ length: count }, (_, i) => i) } },
+    });
+    expect(verdict(enumValues(1000))).toBe(true);
+    expect(verdict(enumValues(1001))).toBe(false);
   });
 });

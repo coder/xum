@@ -15,7 +15,16 @@ struct ChatView: View {
     @State private var pickedModel: String?
     @State private var selection = AgentDefaults.Selection()
     private var modelId: String {
-        pickedModel.flatMap { model.modelChoices.contains($0) ? $0 : nil } ?? model.defaultModel
+        pickedModel.flatMap { isOffered($0) ? $0 : nil } ?? model.defaultModel
+    }
+
+    /// What /model accepts stays picked, as on the web, though the catalog misses it: an explicit
+    /// gateway ID (openrouter:...) or a custom model saved on a provider that only a gateway routes.
+    private func isOffered(_ m: String) -> Bool {
+        if model.modelChoices.contains(m) || ModelIdentity.explicitGatewayPrefix(m) != nil { return true }
+        let provider = ModelName.provider(m)
+        let id = String(m.dropFirst(provider.count + 1))
+        return model.providersConfig?[provider]?["models"]?.array?.contains { ModelIdentity.modelEntryId($0) == id } == true
     }
     @State private var thinking: ThinkingLevel = .medium
     /// The user picked an agent, model or thinking level here: the workspace's saved settings
@@ -68,6 +77,13 @@ struct ChatView: View {
     @State private var sourceShown: Set<String> = []
     /// The reader's own toggles of hyper density's work bundles, by message id.
     @State private var workBundleExpanded: [String: Bool] = [:]
+    /// Tool call requested by Timeline Reveal (with a monotonic nonce so repeated reveals of the
+    /// same tool re-expand a steps card the reader collapsed in between).
+    @State private var revealedTool: ToolRevealRequest?
+    @State private var revealNonce = 0
+    /// Bumped whenever the reader drags the transcript or starts a new reveal so an in-flight
+    /// `revealTimelineAnchor` history-loading loop stops instead of snapping back after the drag.
+    @State private var revealGeneration = 0
     /// The reply whose Start Here waits for its confirmation.
     @State private var startHereTarget: ChatMessage?
     @State private var startingHere = false
@@ -167,8 +183,15 @@ struct ChatView: View {
         }
         .sheet(isPresented: sizeClass == .regular ? .constant(false) : $showInfo) {
             if let info {
-                WorkspaceInfoView(store: info, chat: store, onClose: { showInfo = false }, onCompact: compactFromInfo,
-                                  composerModel: modelId)
+                WorkspaceInfoView(
+                    store: info,
+                    chat: store,
+                    onClose: { showInfo = false },
+                    onCompact: compactFromInfo,
+                    composerModel: modelId,
+                    onRevealAnchor: revealTimelineAnchor,
+                    onOpenChildWorkspace: openChildFromInfo
+                )
                     .presentationDetents([.medium, .large])
                     .presentationBackground(XumColor.surfacePrimary)
             }
@@ -200,8 +223,15 @@ struct ChatView: View {
                     ActivityPanel(state: activityState(store), lineStore: lineStore, open: $openActivity, onOpenWorkspace: { model.open($0) })
                 }
             } else if showInfo, let info {
-                WorkspaceInfoView(store: info, chat: store, onClose: { withAnimation { showInfo = false } }, onCompact: compactFromInfo,
-                                  composerModel: modelId)
+                WorkspaceInfoView(
+                    store: info,
+                    chat: store,
+                    onClose: { withAnimation { showInfo = false } },
+                    onCompact: compactFromInfo,
+                    composerModel: modelId,
+                    onRevealAnchor: revealTimelineAnchor,
+                    onOpenChildWorkspace: openChildFromInfo
+                )
             } else if let tool = selectedTool {
                 ToolDetailSheet(tool: tool, onAsk: askAbout, onClose: { selectedToolId = nil }, steps: steps(around: tool),
                                 onNavigate: { selectedToolId = $0.id })
@@ -247,6 +277,108 @@ struct ChatView: View {
         Task {
             await store.compact(maxOutputTokens: nil, model: nil, continueMessage: nil, typed: "/compact", attachments: [],
                                 options: options, fromComposer: false)
+        }
+    }
+
+    private func openChildFromInfo(_ childWorkspaceId: String) {
+        if sizeClass != .regular { showInfo = false }
+        model.open(childWorkspaceId)
+    }
+
+    /// Loads up to 10 older history pages (matching `DEFAULT_MAX_REVEAL_HISTORY_PAGES`) until the
+    /// anchored message/tool is loaded, stopping early if the reader drags the transcript or starts
+    /// another reveal. Extracted so the pagination-and-cancel loop is directly unit-testable.
+    static func loadAnchorMessage(
+        _ anchor: TimelineAnchor,
+        messages: () -> [ChatMessage],
+        hasOlder: () -> Bool,
+        loadOlder: () async -> Void,
+        isCancelled: () -> Bool,
+        maxPages: Int = 10
+    ) async -> TimelineAnchorLoadResult {
+        func findMessage() -> ChatMessage? {
+            let current = messages()
+            let matched: ChatMessage?
+            if let toolCallId = anchor.toolCallId {
+                matched = current.first { $0.tools.contains { $0.id == toolCallId } }
+            } else if let messageId = anchor.messageId, let m = current.first(where: { $0.id == messageId }) {
+                matched = m
+            } else if let seq = anchor.historySequence {
+                matched = current.first { $0.historySequence == seq }
+            } else {
+                matched = nil
+            }
+            guard let matched else { return nil }
+            // Peer-message trigger rows are folded into their payload card by `foldingPeerTriggers`,
+            // so resolve them to the rendered payload row instead of queuing an unrenderable ID.
+            let rendered = SpecialMessage.resolvedRenderedMessage(matched, in: current)
+            guard Self.showsRow(rendered) else { return nil }
+            return rendered
+        }
+
+        if isCancelled() { return .cancelled }
+        if let message = findMessage() { return .found(message) }
+
+        for _ in 0..<maxPages {
+            if isCancelled() { return .cancelled }
+            guard hasOlder() else { return .notFound }
+            let previousFirst = messages().first?.id
+            await loadOlder()
+            if isCancelled() { return .cancelled }
+            if let message = findMessage() { return .found(message) }
+            if messages().first?.id == previousFirst {
+                return hasOlder() ? .error : .notFound
+            }
+        }
+
+        return hasOlder() ? .notLoaded : .notFound
+    }
+
+    enum TimelineAnchorLoadResult {
+        case found(ChatMessage)
+        case cancelled
+        case notLoaded
+        case notFound
+        case error
+    }
+
+    /// Loads up to 10 older history pages (matching `DEFAULT_MAX_REVEAL_HISTORY_PAGES`) until the
+    /// anchored message/tool is loaded, expands any collapsed Hyper work bundle containing the
+    /// target tool, and schedules the collection view reveal (applied immediately if already in the
+    /// snapshot, or as soon as `apply(_:)` lands the newly loaded row).
+    private func revealTimelineAnchor(_ anchor: TimelineAnchor) async -> TimelineRevealOutcome {
+        guard let store else { return .error }
+        revealGeneration += 1
+        let generation = revealGeneration
+
+        let result = await Self.loadAnchorMessage(
+            anchor,
+            messages: { store.messages },
+            hasOlder: { store.hasOlder },
+            loadOlder: { await store.loadOlder() },
+            isCancelled: { Task.isCancelled || revealGeneration != generation }
+        )
+
+        switch result {
+        case .found(let message):
+            if let toolCallId = anchor.toolCallId {
+                workBundleExpanded[message.id] = true
+                revealNonce += 1
+                revealedTool = ToolRevealRequest(toolId: toolCallId, nonce: revealNonce)
+            } else {
+                revealedTool = nil
+            }
+            if sizeClass != .regular { showInfo = false }
+            transcript.revealRow(message.id, toolCallId: anchor.toolCallId, animated: true)
+            return .revealed
+        case .cancelled:
+            return .cancelled
+        case .notLoaded:
+            return .notLoaded
+        case .notFound:
+            return .notFound
+        case .error:
+            return .error
         }
     }
 
@@ -416,6 +548,12 @@ struct ChatView: View {
         // Its top is the bars' bottom edge, the ceiling for the slash and skill menus.
         .coordinateSpace(.named(Self.chatSpace))
         .task { await store.loadSlashSources() }
+        .sheet(item: Binding(get: { store.commandSheet }, set: { store.commandSheet = $0 })) { sheet in
+            switch sheet {
+            case .plan(let title, let content): PlanReader(title: title, markdown: content)
+            case .llmRequest(let snapshot): LlmRequestSheet(snapshot: snapshot)
+            }
+        }
         .alert("Clear Chat History?", isPresented: Binding(get: { confirmingClear != nil }, set: { if !$0 { confirmingClear = nil } })) {
             Button("Clear", role: .destructive) {
                 let typed = confirmingClear ?? ""
@@ -467,6 +605,8 @@ struct ChatView: View {
         var density: TranscriptDensity
         /// The transcript's last tool call when it is a plan: its work bundle opens by default.
         var tailPlanToolId: String?
+        /// Tool call being revealed from the Timeline tab, so its steps card expands and reports its frame.
+        var revealedTool: ToolRevealRequest?
     }
 
     struct LatestUserRow: Equatable {
@@ -502,7 +642,8 @@ struct ChatView: View {
             turnActive: store.isStreaming || !store.caughtUp,
             bashSummaryMode: model.bashSummaryMode,
             density: model.transcriptDensity,
-            tailPlanToolId: messages.last(where: { !$0.tools.isEmpty })?.tools.last.flatMap { $0.name == "propose_plan" ? $0.id : nil }
+            tailPlanToolId: messages.last(where: { !$0.tools.isEmpty })?.tools.last.flatMap { $0.name == "propose_plan" ? $0.id : nil },
+            revealedTool: revealedTool
         )
         var rows: [TranscriptRow] = []
         if store.hasOlder { rows.append(TranscriptRow(id: TranscriptCollection.olderID, value: store.loadingOlder)) }
@@ -549,7 +690,8 @@ struct ChatView: View {
                 bottomSafeArea: bottomSafeArea,
                 onScrolledChange: { transcriptScrolled = $0 },
                 onTap: { composerFocus.blur() },
-                onJumpToEndChange: { offersJumpToEnd = $0 }
+                onJumpToEndChange: { offersJumpToEnd = $0 },
+                onUserDrag: { revealGeneration += 1 }
             ) { id in
                 if id == TranscriptCollection.olderID {
                     AnyView(LoadOlderButton(loading: store.loadingOlder) { loadOlder(store) })
@@ -594,12 +736,7 @@ struct ChatView: View {
             StreamErrorCard(failure: failure, retry: retry, actionable: actionable, busy: busy, retryError: retryError,
                             onRetry: { Task { await store.retry(options: sendOptions) } },
                             onStopRetrying: { Task { await store.stopRetrying() } },
-                            onCompact: {
-                                Task {
-                                    await store.compact(maxOutputTokens: nil, model: nil, continueMessage: nil, typed: "", attachments: [],
-                                                        options: sendOptions, fromComposer: false)
-                                }
-                            })
+                            onCompact: { Task { await store.compactAndRetry(options: sendOptions) } })
         case .interrupted(let canContinue, let busy, let error):
             InterruptedMarker(canContinue: canContinue, busy: busy, error: error) { continueTurn(store) }
         case .status(let phrase, let startedAt, let model):
@@ -658,7 +795,7 @@ struct ChatView: View {
 
     @ViewBuilder private func messageRow(_ value: RowValue, store: ChatStore) -> some View {
         let m = value.message
-        if case .request(let command)? = m.compaction {
+        if case .request(let command, _)? = m.compaction {
             CompactionRequestMarker(command: command)
         } else if case .summary(let source)? = m.compaction {
             CompactionCard(message: m, source: source)
@@ -705,7 +842,8 @@ struct ChatView: View {
                     WorkBundleHeader(bundle: bundle, expanded: expanded) { workBundleExpanded[m.id] = !expanded }
                 }
                 ForEach(elements[bundle?.shown(elements.count, expanded: expanded) ?? 0..<elements.count]) { element in
-                    elementView(element, message: m, showSource: value.showSource, bashSummaryMode: value.context.bashSummaryMode, store: store)
+                    elementView(element, message: m, showSource: value.showSource, bashSummaryMode: value.context.bashSummaryMode,
+                                revealedTool: value.context.revealedTool, store: store)
                 }
                 if value.footer {
                     MessageFooter(message: m, onFork: workspace?.isScratch == true ? nil : { fork(from: m) },
@@ -725,7 +863,7 @@ struct ChatView: View {
             case reasoning(String, live: Bool)
             case tools([ToolCall])
             case plan(ToolCall)
-            case answered(AnsweredQuestions)
+            case answered(AnsweredQuestions, toolCallId: String)
         }
         let id: String
         let kind: Kind
@@ -757,7 +895,7 @@ struct ChatView: View {
                     out.append(BodyElement(id: tool.id, kind: .plan(tool)))
                 } else if let answered = AnsweredQuestions(tool: tool) {
                     pushGroup()
-                    out.append(BodyElement(id: "ans-" + tool.id, kind: .answered(answered)))
+                    out.append(BodyElement(id: "ans-" + tool.id, kind: .answered(answered, toolCallId: tool.id)))
                 } else if !ToolMeta.hidden.contains(tool.name) {
                     group.append(tool)
                 }
@@ -796,7 +934,7 @@ struct ChatView: View {
     }
 
     @ViewBuilder private func elementView(_ el: BodyElement, message m: ChatMessage, showSource: Bool, bashSummaryMode: BashSummaryMode,
-                                         store: ChatStore) -> some View {
+                                         revealedTool: ToolRevealRequest?, store: ChatStore) -> some View {
         switch el.kind {
         case .text(let text):
             if showSource { MarkdownSourceView(text: text) } else { AssistantTextView(text: text) }
@@ -804,13 +942,15 @@ struct ChatView: View {
             ThinkingBlock(text: text, startedAt: m.reasoningStartedAt, endedAt: m.reasoningEndedAt, isStreaming: live)
         case .tools(let tools):
             ToolGroupCard(tools: tools, inspectedId: sizeClass == .regular ? selectedTool?.id : nil,
+                          revealedTool: revealedTool,
                           isLatestTurn: isLatestTurn(m, in: store.messages), bashSummaryMode: bashSummaryMode) { tool in
                 if sizeClass == .regular { withAnimation { model.splitColumns = .detailOnly } }
                 showInfo = false
                 selectedToolId = tool.id
             }
-        case .answered(let answered):
+        case .answered(let answered, let toolCallId):
             AnsweredQuestionsLine(answered: answered)
+                .modifier(TranscriptToolFrameModifier(toolCallId: toolCallId))
         case .plan(let tool):
             PlanCard(
                 tool: tool,
@@ -837,6 +977,7 @@ struct ChatView: View {
                 },
                 startHereDisabled: store.isStreaming || !store.caughtUp
             )
+            .modifier(TranscriptToolFrameModifier(toolCallId: tool.id))
         }
     }
 
@@ -910,7 +1051,7 @@ struct ChatView: View {
                 let inlineToken = fileToken == nil && pickedInline != text ? caret.flatMap { InlineSkills.token(in: text, cursor: $0) } : nil
                 let inlineRows = inlineToken.map { InlineSkills.suggestions($0.partial, skills: store.skills) } ?? []
                 let slash = fileToken == nil && inlineToken == nil && pickedSlash != text
-                    ? SlashCommands.suggestions(text, skills: store.skills, plugins: store.pluginCommands) : []
+                    ? SlashCommands.suggestions(text, skills: store.skills, plugins: store.pluginCommands, experiments: experiments) : []
                 Composer(
                     text: Binding(get: { store.draft.text }, set: { store.draft.setText($0) }),
                     selection: $composerSelection,
@@ -952,22 +1093,19 @@ struct ChatView: View {
                     let room = max(composerTop - ComposerBottomPadding.gap - 8, 56)
                     if let fileToken, !fileRows.isEmpty {
                         SlashMenu(suggestions: fileRows, maxHeight: room) { s in
-                            let picked = FileCompletions.apply(s, token: fileToken, to: text)
                             fileCompletions.clear()
-                            store.draft.setText(picked.text)
-                            composerSelection = TextSelection(insertionPoint: picked.text.index(picked.text.startIndex, offsetBy: picked.cursor))
+                            setComposer(store, FileCompletions.apply(s, token: fileToken, to: text))
                         }
                     } else if let inlineToken, !inlineRows.isEmpty {
                         SlashMenu(suggestions: inlineRows, maxHeight: room) { s in
                             let picked = InlineSkills.apply(s, token: inlineToken, to: text)
                             pickedInline = picked.text
-                            store.draft.setText(picked.text)
-                            composerSelection = TextSelection(insertionPoint: picked.text.index(picked.text.startIndex, offsetBy: picked.cursor))
+                            setComposer(store, picked)
                         }
                     } else if !slash.isEmpty {
                         SlashMenu(suggestions: slash, maxHeight: room) { s in
                             pickedSlash = s.replacement
-                            store.draft.setText(s.replacement)
+                            setComposer(store, SlashCommands.apply(s))
                         }
                     }
                 }
@@ -1096,7 +1234,7 @@ struct ChatView: View {
 
     /// A picked model the server no longer offers falls back to its default, said once.
     private func noteMissingModel() {
-        guard model.modelsLoaded, let picked = pickedModel, !model.modelChoices.contains(picked), noticedMissingModel != picked else { return }
+        guard model.modelsLoaded, let picked = pickedModel, !isOffered(picked), noticedMissingModel != picked else { return }
         noticedMissingModel = picked
         modelNotice = "\(ModelName.display(picked)) is not available on \(serverName). Using \(ModelName.display(model.defaultModel))."
     }
@@ -1132,6 +1270,18 @@ struct ChatView: View {
 
     /// Where the caret sits in `text`, in Characters: the end before the field reports one, nil
     /// while a range is selected.
+    /// A menu pick's text, with the caret where the pick puts it: a text change alone leaves
+    /// the caret where it was, so typing went into the middle of the picked word (#8422).
+    private func setComposer(_ store: ChatStore, _ picked: (text: String, cursor: Int)) {
+        store.draft.setText(picked.text)
+        composerSelection = TextSelection(insertionPoint: picked.text.index(picked.text.startIndex, offsetBy: picked.cursor))
+    }
+
+    /// The experiments the server has on, for the slash menu's gated commands.
+    private var experiments: Set<String> {
+        Set((model.serverConfig?["experiments"]?.object ?? [:]).filter { $0.value.bool == true }.keys)
+    }
+
     private func cursorOffset(in text: String) -> Int? {
         guard let indices = composerSelection?.indices else { return text.count }
         guard case .selection(let range) = indices, range.isEmpty else { return nil }
@@ -1200,8 +1350,84 @@ struct ChatView: View {
                 try? await store.send(typed, metadata: inlineMetadata, attachments: attachments, model: modelId, agentId: agent,
                                       thinking: effectiveThinking, dispatch: dispatch, oneShot: oneShot, selection: selectionOptions)
             }
+        case .modelSet(let newModel)?:
+            Task { await setModel(newModel, store: store, typed: typed) }
+        case .planShow?:
+            Task { await store.showPlan(typed: typed) }
+        case .fork(let message)?:
+            Task { await forkOrCreate(store, typed: typed, message: message, fork: true) }
+        case .new(let message)?:
+            Task { await forkOrCreate(store, typed: typed, message: message, fork: false) }
+        case .idle(let hours)?:
+            if let projectPath = workspace?.projectPath {
+                Task { await store.setIdle(hours: hours, projectPath: projectPath, typed: typed) }
+            } else {
+                store.report("No project selected")
+            }
+        case .heartbeat(let minutes)?:
+            Task { await store.setHeartbeat(minutes: minutes, typed: typed) }
+        case .workflow(let scriptPath, let args)?:
+            Task { await store.startWorkflow(scriptPath: scriptPath, args: args, options: options, typed: typed) }
+        case .debugLlmRequest?:
+            Task { await store.showLastLlmRequest() }
+        case .dream?:
+            Task { await store.dream() }
+        case .refine(let apply)?:
+            Task { await store.refine(apply: apply) }
         case .unavailable(let reason)?, .invalid(let reason)?:
             store.report(reason)
+        }
+    }
+
+    /// /model: the composer's model from now on (the web's model-set), with a custom model
+    /// added to its provider's list so the pickers offer it.
+    private func setModel(_ newModel: String, store: ChatStore, typed: String) async {
+        guard let c = model.servers.currentClient else { return }
+        let serverID = model.servers.currentID
+        store.draft.setText("")
+        let providers = try? await c.call("providers/getConfig", nil)
+        guard model.servers.currentID == serverID else { return }
+        switch SlashCommands.modelSet(newModel, providers: providers, providersLoadFailed: providers == nil) {
+        case .refuse(let reason):
+            store.draft.restore(typed)
+            store.report(reason)
+        case .apply(let save):
+            if let save {
+                let call = ModelCalls.setModels(save.provider, save.models)
+                if (try? await c.call(call.procedure, call.body)) != nil, let fresh = try? await c.call("providers/getConfig", nil),
+                   model.servers.currentID == serverID {
+                    model.providersChanged(fresh)
+                }
+                guard model.servers.currentID == serverID else { return }
+            }
+            pickedModel = newModel
+            selection.autoModel = false
+            rememberPick()
+            store.notice("Model changed to \(newModel)")
+        }
+    }
+
+    /// /fork and /new: the new workspace opens, with the start message sent there. The draft is
+    /// saved first because a fork copies it.
+    private func forkOrCreate(_ store: ChatStore, typed: String, message: String?, fork: Bool) async {
+        store.draft.setText("")
+        let serverID = model.servers.currentID
+        do {
+            if fork, message == nil {
+                try await model.forkAndOpen(workspaceId)
+            } else if fork, let message {
+                await store.draft.flush()
+                let id = try await model.fork(workspaceId, message: message, model: modelId, agentId: agent, thinking: effectiveThinking,
+                                              selection: selectionOptions)
+                if model.servers.currentID == serverID { model.open(id) }
+            } else {
+                guard let projectPath = workspace?.projectPath else { throw APIError.rejected("Failed to get workspace info") }
+                try await model.createFromTrunk(projectPath: projectPath, message: message, model: modelId, agentId: agent,
+                                                thinking: effectiveThinking, selection: selectionOptions)
+            }
+        } catch {
+            store.draft.restore(typed)
+            store.report("\(fork ? "Fork Failed" : "Create Failed"): \(error.localizedDescription)")
         }
     }
 

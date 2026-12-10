@@ -20,13 +20,19 @@ struct WorkspaceInfoView: View {
     /// Pages are pushed in this view rather than a NavigationStack: a nested stack in the Duo's
     /// detail column takes over (and hides) the chat's navigation bar.
     @State private var detail: Detail?
+    /// Scrolls the chat transcript to an anchored message/tool when the user taps Reveal.
+    var onRevealAnchor: ((TimelineAnchor) async -> TimelineRevealOutcome)?
+    /// Opens a child workspace when the user taps Open child workspace on a sub-agent event.
+    var onOpenChildWorkspace: ((String) -> Void)?
     @State private var shelfError: String?
 
     enum Tab: String, CaseIterable {
         case stats = "Stats"
         case changes = "Changes"
         case artifacts = "Artifacts"
+        case timeline = "Timeline"
         case workflows = "Workflows"
+        case goal = "Goal"
     }
 
     enum Detail: Hashable {
@@ -60,28 +66,34 @@ struct WorkspaceInfoView: View {
                 .id(detail)
                 .transition(.move(edge: .trailing))
             } else {
-                Picker("Workspace info", selection: $tab) {
-                    ForEach(Tab.allCases, id: \.self) { Text($0.rawValue).tag($0) }
-                }
-                .pickerStyle(.segmented)
-                .padding(.horizontal, 16)
-                .padding(.vertical, 8)
-                ScrollView {
-                    Group {
-                        switch tab {
-                        case .stats: StatsTab(store: store, chat: chat, workspace: workspace,
-                                              serverName: model.servers.current?.name, onCompact: onCompact,
-                                              composerModel: composerModel) { open(.branches) }
-                        case .artifacts: ArtifactsTab(store: store) { open(.artifact($0)) }
-                        case .changes: ChangesTab(store: store) { open(.file($0)) }
-                        case .workflows: WorkflowsTab(store: store.workflows)
+                InfoTabStrip(selection: $tab)
+                if tab == .timeline {
+                    TimelineTab(
+                        store: store,
+                        onRevealAnchor: onRevealAnchor,
+                        onOpenChildWorkspace: onOpenChildWorkspace
+                    )
+                } else {
+                    ScrollView {
+                        Group {
+                            switch tab {
+                            case .stats: StatsTab(store: store, chat: chat, workspace: workspace,
+                                                  serverName: model.servers.current?.name, onCompact: onCompact,
+                                                  composerModel: composerModel) { open(.branches) }
+                            case .artifacts: ArtifactsTab(store: store) { open(.artifact($0)) }
+                            case .changes: ChangesTab(store: store) { open(.file($0)) }
+                            case .timeline: EmptyView()
+                            case .workflows: WorkflowsTab(store: store.workflows)
+                            case .goal: GoalTab(store: store.goals, goal: model.list?.activity[store.workspaceId]?.goal,
+                                                isChild: workspace?.raw["parentWorkspaceId"]?.string != nil)
+                            }
                         }
+                        .padding(.horizontal, 16)
+                        .padding(.bottom, 24)
                     }
-                    .padding(.horizontal, 16)
-                    .padding(.bottom, 24)
+                    .refreshable { await refresh() }
+                    .task(id: tab) { await refresh() }
                 }
-                .refreshable { await refresh() }
-                .task(id: tab) { await refresh() }
             }
         }
         .frame(maxHeight: .infinity, alignment: .top)
@@ -200,8 +212,11 @@ struct WorkspaceInfoView: View {
         case .stats: await store.loadUsage()
         case .artifacts: await store.loadArtifacts()
         case .changes: await store.loadChanges()
+        case .timeline: break
         // The tab follows workflows.subscribe, whose next snapshot or change refreshes it.
         case .workflows: break
+        // The goal comes from the activity stream; the board reloads with it.
+        case .goal: await store.goals.loadBoard()
         }
     }
 }
@@ -1127,6 +1142,44 @@ private struct BranchPickerView: View {
         Task {
             await store.checkoutBranch(row, isRemote: isRemote)
             if store.checkoutError == nil { onDone() }
+        }
+    }
+}
+
+/// The info tabs as buttons sized to their labels. Six tabs do not fit a phone width as equal
+/// segments, and a segmented control truncates them and takes a horizontal drag as a tab change,
+/// so the strip scrolls instead.
+private struct InfoTabStrip: View {
+    @Binding var selection: WorkspaceInfoView.Tab
+
+    var body: some View {
+        ScrollViewReader { proxy in
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 2) {
+                    ForEach(WorkspaceInfoView.Tab.allCases, id: \.self) { tab in
+                        let selected = tab == selection
+                        Button { selection = tab } label: {
+                            Text(tab.rawValue)
+                                .font(.footnote.weight(selected ? .semibold : .medium))
+                                .lineLimit(1)
+                                .fixedSize()
+                                .foregroundStyle(selected ? XumColor.contentPrimary : XumColor.contentSecondary)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 6)
+                                .background(selected ? XumColor.surfaceQuaternary : .clear, in: .capsule)
+                                .contentShape(.capsule)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityAddTraits(selected ? .isSelected : [])
+                        .id(tab)
+                    }
+                }
+                .padding(2)
+                .background(XumColor.surfaceTertiary, in: .capsule)
+                .padding(.horizontal, 16)
+            }
+            .padding(.vertical, 8)
+            .onChange(of: selection) { _, tab in proxy.scrollTo(tab) }
         }
     }
 }

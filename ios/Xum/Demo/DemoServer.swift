@@ -43,6 +43,7 @@ actor DemoServer {
         case metadata, activity, drafts, config
         case chat(String)
         case stats(String)
+        case timeline(String)
         case workflows(String)
         case backgroundBashes(String)
     }
@@ -135,6 +136,7 @@ actor DemoServer {
         case "config/onConfigChanged": .config
         case "workspace/onChat": known(body).map(Channel.chat)
         case "workspace/stats/subscribe": known(body).map(Channel.stats)
+        case "workspace/timeline/subscribe": known(body).map(Channel.timeline)
         case "workflows/subscribe": known(body).map(Channel.workflows)
         case "workspace/backgroundBashes/subscribe": known(body).map(Channel.backgroundBashes)
         default: nil
@@ -153,6 +155,7 @@ actor DemoServer {
         case .activity, .config: []
         case .chat(let id): chatReplay(id)
         case .stats(let id): [state.stats(id)]
+        case .timeline(let id): [state.timelineSnapshot(id)]
         // The demo's chats start no workflows.
         case .workflows: [["type": "snapshot", "runs": []]]
         case .backgroundBashes: [["processes": [], "foregroundToolCallIds": []]]
@@ -185,7 +188,7 @@ actor DemoServer {
         case "drafts/beginSend": return draftBeginSend(body)
         case "drafts/setSendReceiver": return draftSetSendReceiver(body)
         case "drafts/resolveSends": return draftResolveSends(body)
-        default: return workspaceReply(procedure, body) ?? settingsReply(procedure, body) ?? state.reads[procedure].map(Reply.ok) ?? .unavailable
+        default: return workspaceReply(procedure, body) ?? goalReply(procedure, body) ?? settingsReply(procedure, body) ?? state.reads[procedure].map(Reply.ok) ?? .unavailable
         }
     }
 
@@ -393,6 +396,9 @@ nonisolated struct DemoState: Sendable {
     var providers: JSONValue
     var projects: [DemoProject]
     var mcp: [String: JSONValue]
+    /// `workspace.mcp.get`, by workspace; the revision counts saves.
+    var mcpOverrides: [String: JSONValue] = [:]
+    var mcpRevisions: [String: Int] = [:]
     /// By project path; "" holds the global ones.
     var secrets: [String: [JSONValue]] = [:]
     var sandbox: JSONValue
@@ -401,8 +407,12 @@ nonisolated struct DemoState: Sendable {
     var reads: [String: JSONValue]
     /// `workspace.getAdditionalSystemContext`, by workspace.
     var systemContext: [String: JSONValue] = [:]
-    /// The branch a checkout switched to, by workspace, overriding the fixture's current branch.
+/// The branch a checkout switched to, by workspace, overriding the fixture's current branch.
     var branchCheckout: [String: String] = [:]
+    /// The current goal (a GoalRecordV1), the board's ended goals and the defaults override, by workspace.
+    var goals: [String: JSONValue] = [:]
+    var goalBoards: [String: [JSONValue]] = [:]
+    var goalOverrides: [String: JSONValue] = [:]
 
     init(fixtures: DemoFixtures) {
         self.fixtures = fixtures

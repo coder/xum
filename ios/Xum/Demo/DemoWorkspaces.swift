@@ -79,6 +79,88 @@ nonisolated extension DemoState {
         return JSONValue.object(["workspaceId": .string(id), "generatedAt": .number((Date().timeIntervalSince1970 * 1000).rounded()), "session": session])
             .setting("lastRequest", orRemoving: lastRequest)
     }
+
+    /// Derives newest-first timeline events from the workspace's demo history rows.
+    func timelineEvents(_ id: String) -> [JSONValue] {
+        var events: [JSONValue] = []
+        var seq = 0
+        for row in histories[id] ?? [] {
+            let role = row["role"]?.string ?? ""
+            let msgId = row["id"]?.string ?? ""
+            let meta = row["metadata"]
+            let ts = meta?["timestamp"]?.double ?? (Date().timeIntervalSince1970 * 1000).rounded()
+            let historySeq = meta?["historySequence"]?.int
+            var anchor: [String: JSONValue] = [:]
+            if let historySeq { anchor["historySequence"] = .number(Double(historySeq)) }
+            if !msgId.isEmpty { anchor["messageId"] = .string(msgId) }
+            let text = (row["parts"]?.array ?? [])
+                .compactMap { $0["type"]?.string == "text" ? $0["text"]?.string : nil }
+                .joined(separator: " ")
+                .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+
+            if role == "user" {
+                seq += 1
+                let digest = text.count <= 120 ? text : String(text.prefix(117)) + "..."
+                var data: [String: JSONValue] = [:]
+                if !digest.isEmpty { data["digest"] = .string(digest) }
+                events.append([
+                    "v": 1, "seq": .number(Double(seq)), "id": .string("demo-\(id)-\(seq)"),
+                    "ts": .number(ts), "kind": "turn.user",
+                    "source": ["system": "chat", "key": .string("message:\(msgId)")],
+                    "anchor": .object(anchor),
+                    "data": .object(data),
+                ])
+            } else if role == "assistant" {
+                seq += 1
+                var data: [String: JSONValue] = [:]
+                if let model = meta?["model"]?.string { data["model"] = .string(model) }
+                if let agentId = meta?["agentId"]?.string { data["agentId"] = .string(agentId) }
+                if let duration = meta?["duration"]?.double { data["durationMs"] = .number(duration) }
+                let partial = meta?["partial"]?.bool == true
+                events.append([
+                    "v": 1, "seq": .number(Double(seq)), "id": .string("demo-\(id)-\(seq)"),
+                    "ts": .number(ts), "kind": partial ? "turn.interrupted" : "turn.completed",
+                    "source": ["system": "chat", "key": .string("stream-end:\(msgId)")],
+                    "anchor": .object(anchor),
+                    "status": partial ? "interrupted" : "completed",
+                    "data": .object(data),
+                ])
+            }
+        }
+        return events.reversed()
+    }
+
+    func timelinePage(_ id: String, cursor: Int?, limit: Int = 50) -> JSONValue {
+        let all = timelineEvents(id)
+        let filtered = cursor.map { c in all.filter { ($0["seq"]?.int ?? 0) < c } } ?? all
+        let page = Array(filtered.prefix(max(1, limit)))
+        let hasOlder = filtered.count > page.count
+        let nextCursor: JSONValue = hasOlder ? (page.last?["seq"] ?? .null) : .null
+        return ["events": .array(page), "nextCursor": nextCursor, "hasOlder": .bool(hasOlder)]
+    }
+
+    func timelineSnapshot(_ id: String) -> JSONValue {
+        timelinePage(id, cursor: nil, limit: 50).setting("type", "snapshot")
+    }
+
+    func timelinePreview(_ id: String, body: JSONValue?) -> JSONValue {
+        let targetMsgId = body?["messageId"]?.string
+        let targetSeq = body?["historySequence"]?.int
+        guard targetMsgId != nil || targetSeq != nil else { return .null }
+        guard let row = (histories[id] ?? []).reversed().first(where: { r in
+            if let m = targetMsgId, r["id"]?.string != m { return false }
+            if let s = targetSeq, r["metadata"]?["historySequence"]?.int != s { return false }
+            return true
+        }) else { return .null }
+        let role = row["role"]?.string ?? "assistant"
+        let text = (row["parts"]?.array ?? [])
+            .compactMap { ($0["type"]?.string == "text" || $0["type"]?.string == "reasoning") ? $0["text"]?.string : nil }
+            .joined(separator: "\n")
+            .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return ["role": .string(role), "textExcerpt": .string(String(text.prefix(600)))]
+    }
 }
 
 /// Workspace actions: each changes the session's state and tells the open streams, as the
@@ -139,13 +221,20 @@ extension DemoServer {
         case "workspace/truncateHistory": return truncateHistory(id)
         case "workspace/replaceChatHistory": return appendBoundary(id, body)
         case "workspace/getPlanContent": return planContent(id)
+        case "workspace/getLastLlmRequest": return exists ? .success(.null) : Self.workspaceNotFound
         case "workspace/getFileCompletions": return fileCompletions(workspaceId: id, body: body)
         case "projects/getFileCompletions": return fileCompletions(projectPath: body?["projectPath"]?.string, body: body)
         case "workspace/executeBash": return executeBash(id, body)
         case "workspace/getSessionUsage": return id.map { .ok(state.usage($0)) } ?? .badRequest
+        case "workspace/timeline/list": return id.map { .ok(state.timelinePage($0, cursor: body?["cursor"]?.int, limit: body?["limit"]?.int ?? 50)) } ?? .badRequest
+        case "workspace/timeline/preview": return id.map { .ok(state.timelinePreview($0, body: body)) } ?? .badRequest
         case "workspace/getAdditionalSystemContext": return id.map { .ok(state.systemContext[$0] ?? ["content": "", "enabled": true]) } ?? .badRequest
         case "workspace/heartbeat/get": return id.flatMap(state.workspace).map { .ok($0["heartbeat"] ?? .null) } ?? Self.workspaceNotFound
         case "workspace/heartbeat/set": return setHeartbeat(id, body)
+        case "workspace/mcp/get":
+            guard let id, exists else { return Self.workspaceNotFound }
+            return .ok(["overrides": state.mcpOverrides[id] ?? [:], "revision": .string(String(state.mcpRevisions[id] ?? 0))])
+        case "workspace/mcp/set": return setMCPOverrides(id, body)
         case "workspace/setAdditionalSystemContext":
             guard let id, let content = body?["content"]?.string, let enabled = body?["enabled"]?.bool else { return .badRequest }
             let saved: JSONValue = ["content": .string(content), "enabled": .bool(enabled)]
@@ -177,6 +266,19 @@ extension DemoServer {
             if let mode = body["contextMode"], !mode.isNull { next["contextMode"] = mode }
             return metadata.setting("heartbeat", .object(next))
         }
+    }
+
+    /// workspaceMcpOverridesService.setOverridesForWorkspace: a save from an older read is refused.
+    private func setMCPOverrides(_ id: String?, _ body: JSONValue?) -> Reply {
+        guard let id, state.workspace(id) != nil else { return Self.workspaceNotFound }
+        guard let overrides = body?["overrides"], let expected = body?["expectedRevision"]?.string else { return .badRequest }
+        let revision = state.mcpRevisions[id] ?? 0
+        guard expected == String(revision) else {
+            return .failure("Workspace MCP settings changed while this dialog was open. Close and reopen it to load the latest values, then reapply your changes.")
+        }
+        state.mcpOverrides[id] = overrides
+        state.mcpRevisions[id] = revision + 1
+        return .success()
     }
 
     /// Changes one workspace's metadata and tells the list.

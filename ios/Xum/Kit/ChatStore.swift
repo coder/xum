@@ -39,7 +39,9 @@ enum ChatRole: String, Sendable { case user, assistant, system }
 /// Compaction rows: the `/compact` request (a user row whose text is the long summarization
 /// prompt) and the summary that replaces the history before it.
 enum CompactionKind: Hashable, Sendable {
-    case request(command: String)
+    /// `parsed` is `muxMetadata.parsed` (model, maxOutputTokens, followUpContent): the settings a
+    /// failed compaction is retried with (the web's retryWithCompaction keeps them).
+    case request(command: String, parsed: JSONValue?)
     /// `source` is the server's `compacted` value: "user", "idle", "heartbeat" (or "auto").
     case summary(source: String)
 }
@@ -64,12 +66,17 @@ struct ChatMessage: Identifiable, Hashable, Sendable {
     var answersQuestionIds: [String] = []
     /// The turn ended on an error (`metadata.error`, or a live `stream-error`).
     var failure: StreamFailure?
+    /// The row's original `muxMetadata` (skill and slash-command refs), kept so a retry can
+    /// re-send them (the web's buildFollowUpFromSource preserves the skill metadata).
+    var muxMetadata: JSONValue?
     /// The turn was cut short (`metadata.partial`, or a `stream-abort`).
     var isPartial = false
     /// A machine-authored row's presentation (sub-agent report, wake, nudge, peer message).
     var special: SpecialMessage?
     /// A local row for this send, shown until the server's row for it arrives.
     var sendingId: String?
+    /// A refine summary row's staged proposal (`muxMetadata.stagedSetHash`), which /refine apply approves.
+    var refineStagedSetHash: String?
     /// What Edit puts back in the composer; nil for a row that cannot be edited.
     var editText: String?
 
@@ -942,11 +949,13 @@ final class ChatStore {
             if m.isPartial || m.failure != nil, caughtUp, id != streamingMessageId { m.parts = Self.interruptingRunningTools(m.parts) }
         }
         m.answersQuestionIds = answered
+m.muxMetadata = meta?["muxMetadata"]
+        if muxType == "refine-summary", let hash = meta?["muxMetadata"]?["stagedSetHash"]?.string, !hash.isEmpty { m.refineStagedSetHash = hash }
         if !isCompactionRequest { m.special = SpecialMessage.classify(role: roleS, text: m.text, meta: meta) }
         if role == .assistant, let ctx = meta?["contextUsage"]?["inputTokens"]?.int { contextTokens = ctx }
         if isCompactionRequest {
             let raw = meta?["muxMetadata"]?["commandPrefix"]?.string ?? meta?["muxMetadata"]?["rawCommand"]?.string
-            m.compaction = .request(command: raw.map(ChatFormat.firstLine) ?? "/compact")
+            m.compaction = .request(command: raw.map(ChatFormat.firstLine) ?? "/compact", parsed: meta?["muxMetadata"]?["parsed"])
         } else if role == .assistant, let c = meta?["compacted"], c.bool != false, !c.isNull {
             m.compaction = .summary(source: c.string ?? "user")
         } else if role == .assistant, muxType == "compaction-summary" {
@@ -1462,7 +1471,9 @@ final class ChatStore {
     private(set) var commandNotice: (id: Int, text: String)?
     private var noticeSeq = 0
 
-    private func notice(_ text: String) {
+    /// A command's success also ends the error a failed command left (not a turn's failure).
+    func notice(_ text: String) {
+        if !lastErrorFromStream { lastError = nil }
         noticeSeq += 1
         commandNotice = (noticeSeq, text)
     }
@@ -1497,10 +1508,145 @@ final class ChatStore {
 
     static let transcriptLoading = "Transcript is still loading. Wait until it is up to date before sending or editing."
 
+    /// The web's clear-input, then the route; a success shows `done`'s notice and a failure
+    /// puts the typed text back with the error (complete("restore")).
+    private func runCommand(typed: String, _ done: () async throws -> String) async {
+        draft.setText("")
+        do {
+            notice(try await done())
+        } catch {
+            draft.restore(typed)
+            lastError = error.localizedDescription
+        }
+    }
+
+    /// /idle: the project's idle compaction hours (`projects.idleCompaction.set`).
+    func setIdle(hours: Int?, projectPath: String, typed: String) async {
+        await runCommand(typed: typed) {
+            let c = CompactionSettings.setIdle(projectPath, hours: hours)
+            _ = try await call(c.procedure, c.body)
+            return hours.map { "Idle compaction set to \($0) hours" } ?? "Idle compaction disabled"
+        }
+    }
+
+    /// /heartbeat: turning it off keeps the saved interval, and the saved message is sent back
+    /// so the set does not drop it.
+    func setHeartbeat(minutes: Int?, typed: String) async {
+        await runCommand(typed: typed) {
+            let current = try? await call("workspace/heartbeat/get", ["workspaceId": .string(workspaceId)])
+            var body: [String: JSONValue] = ["workspaceId": .string(workspaceId), "enabled": .bool(minutes != nil)]
+            if let minutes { body["intervalMs"] = .number(Double(minutes * 60_000)) }
+            if let message = current?["message"], !message.isNull { body["message"] = message }
+            _ = try await call("workspace/heartbeat/set", .object(body))
+            return minutes.map { "Heartbeat set to every \($0) minutes" } ?? "Heartbeat disabled"
+        }
+    }
+
+    /// /workflow: started in the background; the server records the invocation in the chat and
+    /// continues the agent with `options` when the run ends.
+    func startWorkflow(scriptPath: String, args: JSONValue, options: [String: JSONValue], typed: String) async {
+        await runCommand(typed: typed) {
+            _ = try await call("workflows/start", [
+                "workspaceId": .string(workspaceId), "scriptPath": .string(scriptPath), "runInBackground": true, "args": args,
+                "continuationOptions": .object(options), "rawCommand": .string(typed.trimmingCharacters(in: .whitespacesAndNewlines)),
+            ])
+            return "Workflow \(scriptPath) started"
+        }
+    }
+
+    /// /dream: the command is consumed either way; a failure is the toast's error.
+    func dream() async {
+        draft.setText("")
+        do {
+            let r = try await call("memory/consolidate", ["workspaceId": .string(workspaceId)])
+            let applied = (r["data"]?["ops"]?.array ?? []).filter { $0["applied"]?.bool == true }.count
+            notice(applied == 0 ? "Memory consolidation: no changes needed" : "Memory consolidated: \(applied) change(s)")
+        } catch {
+            lastError = "Memory consolidation failed: \(error.localizedDescription)"
+        }
+    }
+
+    /// The staged proposal the chat shows: the newest refine summary row's hash
+    /// (findRenderedRefineProposalHash), so an approval names what the user saw.
+    var refineProposalHash: String? { rows.last { $0.refineStagedSetHash != nil }?.refineStagedSetHash }
+
+    /// /refine and /refine apply.
+    func refine(apply: Bool) async {
+        draft.setText("")
+        let hash = apply ? refineProposalHash : nil
+        if apply, hash == nil {
+            lastError = "Refine failed: no staged /refine proposal is visible in this chat; run /refine first"
+            return
+        }
+        do {
+            let r = try await call(hash != nil ? "refinements/apply" : "refinements/run",
+                                   hash.map { ["workspaceId": .string(workspaceId), "approvedProposalHash": .string($0)] } ?? ["workspaceId": .string(workspaceId)])
+            let data = r["data"]
+            let applied = (data?["applied"]?.array?.count ?? 0) + (data?["untrackedApplied"]?.int ?? 0)
+            let failed = data?["failed"]?.array?.count ?? 0
+            if data?["noOp"]?.bool == true {
+                notice(apply ? "Refine: nothing was applied" : "Refine: nothing worth distilling")
+            } else if apply {
+                let text = "Refine: \(applied) edit(s) applied\(failed > 0 ? ", \(failed) failed" : "") (see chat summary)"
+                if applied == 0, failed > 0 { lastError = text } else { notice(text) }
+            } else {
+                notice("Refine: \(data?["staged"]?.array?.count ?? 0) edit(s) staged. Approve with /refine apply")
+            }
+        } catch {
+            lastError = "Refine failed: \(error.localizedDescription)"
+        }
+    }
+
+    /// What /plan and /debug-llm-request open over the chat.
+    enum CommandSheet: Identifiable, Equatable {
+        case plan(title: String, content: String)
+        /// nil: no request captured yet.
+        case llmRequest(JSONValue?)
+
+        var id: String {
+            switch self {
+            case .plan: "plan"
+            case .llmRequest: "llm-request"
+            }
+        }
+    }
+
+    var commandSheet: CommandSheet? { didSet { if commandSheet != nil, !lastErrorFromStream { lastError = nil } } }
+
+    /// /plan: the plan file, read now (handlePlanShowCommand).
+    func showPlan(typed: String) async {
+        draft.setText("")
+        do {
+            let r = try await call("workspace/getPlanContent", ["workspaceId": .string(workspaceId)])
+            guard let content = r["data"]?["content"]?.string else { throw APIError.decoding }
+            let path = r["data"]?["path"]?.string ?? ""
+            commandSheet = .plan(title: path.isEmpty ? "Plan" : (path as NSString).lastPathComponent, content: content)
+        } catch APIError.rejected {
+            lastError = "No plan found for this workspace"
+        } catch {
+            draft.restore(typed)
+            lastError = error.localizedDescription
+        }
+    }
+
+    /// /debug-llm-request: the snapshot of the last provider request.
+    func showLastLlmRequest() async {
+        draft.setText("")
+        do {
+            let r = try await call("workspace/getLastLlmRequest", ["workspaceId": .string(workspaceId)])
+            let snapshot = r["data"].flatMap { $0.isNull ? nil : $0 }
+            commandSheet = .llmRequest(snapshot)
+        } catch {
+            lastError = error.localizedDescription
+        }
+    }
+
     /// /compact: sent straight to `workspace.sendMessage` (no draft send), as executeCompaction does.
     func compact(maxOutputTokens: Int?, model: String?, continueMessage: String?, typed: String,
                  attachments: [DraftAttachment], options base: [String: JSONValue], dispatch: QueuedMessage.DispatchMode = .toolEnd,
-                 fromComposer: Bool = true, skillRefs: [InlineSkills.Ref] = []) async {
+                 fromComposer: Bool = true, skillRefs: [InlineSkills.Ref] = [],
+                 followUpMetadata: JSONValue? = nil, reviews: JSONValue? = nil,
+                 nestedFollowUp: JSONValue? = nil) async {
         // One at a time: a second Send while this one starts would compact twice.
         guard !compacting else { return }
         compacting = true
@@ -1511,6 +1657,9 @@ final class ChatStore {
         let config = try? await call("config/getConfig", nil)
         var options = base
         if dispatch == .turnEnd { options["queueDispatchMode"] = .string(dispatch.rawValue) }
+        // The web builds the follow-up from the caller's options before applyCompactionOverrides:
+        // the compact agent's reasoning must not leak into the resumed task's execution mode.
+        let followUpSendOptions = JSONValue.object(options)
         // applyCompactionOverrides: the compact agent's Settings reasoning (or its implicit Exec
         // base's) outranks the chat's.
         if let mode = AgentDefaults.configured(config, agentId: "compact", bases: [:]).reasoningMode {
@@ -1518,7 +1667,9 @@ final class ChatStore {
         }
         let body = SlashCommands.compactionRequest(workspaceId: workspaceId, maxOutputTokens: maxOutputTokens, model: model,
                                                    continueMessage: continueMessage, attachments: attachments, base: options,
-                                                   compactDefaults: config?["agentAiDefaults"]?["compact"], skillRefs: skillRefs)
+                                                   compactDefaults: config?["agentAiDefaults"]?["compact"], skillRefs: skillRefs,
+                                                   followUpMetadata: followUpMetadata, reviews: reviews,
+                                                   nestedFollowUp: nestedFollowUp, followUpSendOptions: followUpSendOptions)
         do {
             _ = try await call("workspace/sendMessage", body)
             if fromComposer { draft.setAttachments(draft.visibleAttachments.filter { a in !attachments.contains { $0.id == a.id } }) }
@@ -1535,6 +1686,43 @@ final class ChatStore {
     }
 
     private var compacting = false
+
+    /// The web's "Compact & retry" (src/browser/hooks/useCompactAndRetry.ts): compacts, then the
+    /// failed turn runs again because the compaction carries a follow-up built from its trigger
+    /// user row (the latest user row excepting context-budget warnings, the web's
+    /// findTriggerUserMessage). A trigger that is itself a failed compaction request is retried
+    /// with its original parsed settings and nested follow-up, never as an unrelated turn's
+    /// retry (the web's `source.compactionRequest` branch).
+    func compactAndRetry(options: [String: JSONValue]) async {
+        let userRow = messages.last(where: { $0.role == .user })
+        if case .request(_, let stored)? = userRow?.compaction {
+            let parsed = stored ?? .object([:])
+            let nested = parsed["followUpContent"] ?? .object([:])
+            let files = (nested["fileParts"]?.array ?? []).compactMap(FilePart.init(json:)).map { DraftAttachment(filePart: $0) }
+            // The nested follow-up's own model/agent (the failed turn's) win over the current
+            // selection (the web's prepareCompactionMessage only fills in missing fields).
+            var followUpOptions = options
+            followUpOptions["model"] = nested["model"] ?? options["model"]
+            followUpOptions["agentId"] = nested["agentId"] ?? options["agentId"]
+            // The nested follow-up's preserved send options (toolPolicy, disableWorkspaceAgents,
+            // ...) ride recovery; the composer's own values win when it carries one (the web's
+            // pickPreservedSendOptions only fills fields the composer actually sets).
+            for key in SlashCommands.followUpSendOptionKeys where options[key] == nil {
+                if let v = nested[key] { followUpOptions[key] = v }
+            }
+            await compact(maxOutputTokens: parsed["maxOutputTokens"]?.int, model: parsed["model"]?.string,
+                          continueMessage: nested["text"]?.string, typed: "", attachments: files,
+                          options: followUpOptions, fromComposer: false, followUpMetadata: nested["muxMetadata"],
+                          reviews: nested["reviews"], nestedFollowUp: parsed["followUpContent"])
+            return
+        }
+        let source = messages.last {
+            $0.role == .user && $0.muxMetadata?["type"]?.string != "context-budget-warning"
+        }
+        await compact(maxOutputTokens: nil, model: nil, continueMessage: source?.text, typed: "",
+                      attachments: source?.files.compactMap(\.filePart).map { DraftAttachment(filePart: $0) } ?? [],
+                      options: options, fromComposer: false, followUpMetadata: source?.muxMetadata)
+    }
     /// Changes when a compaction request or summary row arrives.
     private var compactionMarker: [String] {
         rows.compactMap { m in
