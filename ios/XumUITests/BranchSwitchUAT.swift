@@ -80,6 +80,9 @@ final class BranchSwitchUAT: XCTestCase {
         tap("Workspace info")
         tap("Stats")
         XCTAssertTrue(element(containing: "rate-limit").waitForExistence(timeout: 10), "the Branch row is missing")
+        // The Stats tab's load probes the repo and reads the current branch, so the row shows
+        // it without the picker ever opening.
+        XCTAssertTrue(element(containing: "Branch rate-limit").waitForExistence(timeout: 15), "the Branch row did not pick up the current branch from the Stats load")
         record("info-branch-row")
 
         // The demo's locals: "v2" narrows to rate-limit-v2, and every committed lag frame (needle
@@ -87,6 +90,11 @@ final class BranchSwitchUAT: XCTestCase {
         // local branch.
         tap("Branch")
         let search = focusSearch()
+        // An empty needle lists every branch (Foundation's contains("") is false, so an
+        // unguarded filter opened on an empty list) and the truncation note still shows.
+        XCTAssertTrue(element(containing: "rate-limit-v2").waitForExistence(timeout: 15), "an empty search does not list every local branch")
+        XCTAssertTrue(element(containing: "origin").waitForExistence(timeout: 10), "an empty search does not list the remotes")
+        XCTAssertTrue(element(containing: "+more branches").waitForExistence(timeout: 10), "the truncation note is missing on an empty search")
         search.typeText("v2")
         XCTAssertTrue(element(containing: "rate-limit-v2").waitForExistence(timeout: 15), "the local branches did not load")
         clear(search, count: 2)

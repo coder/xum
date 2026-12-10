@@ -212,6 +212,9 @@ struct WorkspaceInfoView: View {
         case .stats:
             await store.loadUsage()
             await store.loadPostCompaction()
+            // The Branch row's git state and current branch: cheap probes so it is right
+            // before the picker ever opens (an external checkout included).
+            await store.loadBranchState()
         case .artifacts: await store.loadArtifacts()
         case .changes: await store.loadChanges()
         case .timeline: break
@@ -440,8 +443,9 @@ private struct StatsTab: View {
     }
 
     /// The web BranchSelector is offered for every repository workspace; outside a git repo it
-    /// shows plain text (the workspace name) with no interactive features. The git branch itself
-    /// is only known once the picker probed the repo, so an unloaded row keeps the workspace name.
+    /// shows plain text (the workspace name) with no interactive features. The Stats tab's load
+    /// probes the repo and the current branch (loadBranchState), so the row knows before the
+    /// picker ever opens; until that probe answers, an unloaded row keeps the workspace name.
     @ViewBuilder private func branchRow(_ workspace: Workspace) -> some View {
         if store.branchIsGit == false {
             InfoRow(label: "Branch", value: workspace.name, secondaryLabel: true)
@@ -1346,7 +1350,9 @@ private struct BranchPickerView: View {
     @State private var expanded: Set<String> = []
 
     private var needle: String { search.lowercased() }
-    private var filteredLocals: [String] { store.localBranches.filter { $0.lowercased().contains(needle) } }
+    /// One match rule for headers and rows: an empty search matches every branch.
+    private var branchMatches: (String) -> Bool { WorkspaceInfoStore.matchesBranchFilter(needle) }
+    private var filteredLocals: [String] { store.localBranches.filter(branchMatches) }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -1362,7 +1368,6 @@ private struct BranchPickerView: View {
                             Text(error)
                                 .textStyle(.caption)
                                 .foregroundStyle(XumColor.destructive)
-                                .lineLimit(4)
                         }
                     }
                     .padding(.bottom, 24)
@@ -1400,8 +1405,8 @@ private struct BranchPickerView: View {
     @ViewBuilder private var remotesSection: some View {
         ForEach(store.remotes, id: \.self) { remote in
             let fetched = store.remotesFetched(remote)
-            let matches = (store.remoteBranches[remote] ?? []).filter { $0.lowercased().contains(needle) }
-            if !fetched || !matches.isEmpty || needle.isEmpty {
+            let matches = (store.remoteBranches[remote] ?? []).filter(branchMatches)
+            if !fetched || !matches.isEmpty {
                 VStack(alignment: .leading, spacing: 0) {
                     Button {
                         toggle(remote)

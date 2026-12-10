@@ -765,23 +765,34 @@ final class WorkspaceInfoStore {
     /// clears it (the web resets its remote state when the popover closes).
     private var fetchedRemotes: Set<String> = []
 
-    /// The picker opens on this: a fresh remote state, then the same commands the web runs.
+    /// A search needle matches a branch the picker's one way: an empty search matches every
+    /// branch (the web filters with `contains("")`, which Foundation answers false for), any
+    /// other one is a case-insensitive substring.
+    nonisolated static func matchesBranchFilter(_ needle: String) -> (String) -> Bool {
+        let lowered = needle.lowercased()
+        return lowered.isEmpty ? { _ in true } : { $0.lowercased().contains(lowered) }
+    }
+
+    /// The picker opens on this: a fresh remote state, a search reset of any stale error,
+    /// then the same commands the web runs.
     func openBranchPicker() async {
         fetchedRemotes = []
         remoteBranches = [:]
         remoteTruncated = [:]
+        checkoutError = nil
         await loadBranches()
     }
 
     func remotesFetched(_ remote: String) -> Bool { fetchedRemotes.contains(remote) }
 
     /// One executeBash round trip with git's own success, output and error kept apart. nil is the
-    /// runtime/IPC layer failing (a thrown call), the web's `result.success` false.
+    /// runtime/IPC layer failing (a thrown call), the web's `result.success` false. A response
+    /// without a `success` field is also a failure: only git's own answer says the command ran.
     private func bashRaw(_ body: [String: JSONValue]) async -> (ok: Bool, output: String, error: String)? {
         let r: JSONValue
         do { r = try await client.call("workspace/executeBash", .object(body)) } catch { return nil }
         let result = r["data"] ?? r
-        return (result["success"]?.bool != false, result["output"]?.string ?? "", result["error"]?.string ?? "")
+        return (result["success"]?.bool == true, result["output"]?.string ?? "", result["error"]?.string ?? "")
     }
 
     private func scriptBody(_ script: String, timeout: Double) -> [String: JSONValue] {
@@ -796,7 +807,13 @@ final class WorkspaceInfoStore {
 
     /// Explicit opens may wake a stopped runtime, so the probe distinguishes a definitive "not a
     /// git repository" from a transient failure (the web's repoState unknown keeps the old state).
-    func loadBranches() async {
+    /// The Info sheet's Stats tab runs the cheap form (`loadBranchState`) so the Branch row is
+    /// right before the picker ever opens; the picker's open fetches the branch lists on top.
+    func loadBranchState() async {
+        await loadBranches(loadLists: false)
+    }
+
+    func loadBranches(loadLists: Bool = true) async {
         branchesLoading = true
         defer { branchesLoading = false }
         guard let probe = await bashRaw(scriptBody("git rev-parse --is-inside-work-tree", timeout: 5)) else { return }
@@ -812,30 +829,34 @@ final class WorkspaceInfoStore {
         } else {
             return
         }
+        guard loadLists else { await loadCurrentBranch(); return }
         async let current = bashRaw(scriptBody("git branch --show-current 2>/dev/null", timeout: 5))
         async let locals = bashRaw(scriptBody("git branch --sort=-committerdate --format='%(refname:short)' 2>/dev/null | head -\(Self.maxLocalBranches + 1)", timeout: 5))
         async let remoteList = bashRaw(scriptBody("git remote 2>/dev/null", timeout: 5))
         let (c, l, rs) = await (current, locals, remoteList)
 
-        if c?.ok == true {
-            branch = c!.output.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : c!.output.trimmingCharacters(in: .whitespacesAndNewlines)
-        }
-        if l?.ok == true {
-            let list = l!.output.split(separator: "\n").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+        if let c, c.ok { setCurrentBranch(c.output) }
+        if let l, l.ok {
+            let list = l.output.split(separator: "\n").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
             var display = list
             if let b = branch, !list.contains(b) { display.insert(b, at: 0) }
             localBranchesTruncated = display.count > Self.maxLocalBranches
             localBranches = localBranchesTruncated ? Array(display.prefix(Self.maxLocalBranches)) : display
         }
-        if rs?.ok == true {
-            remotes = rs!.output.split(separator: "\n").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+        if let rs, rs.ok {
+            remotes = rs.output.split(separator: "\n").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
         }
-        // Three clean answers (all succeeded) that all came back empty: the checkout lives outside git,
-        // like the web's currentBranch false. A failed command says nothing about the repo, so it
-        // keeps the previous state instead.
-        if c?.ok == true, l?.ok == true, rs?.ok == true, branch == nil, localBranches.isEmpty, remotes.isEmpty {
-            branchIsGit = false
-        }
+    }
+
+    /// The current branch alone, shared by the cheap stats load and the picker's full load.
+    private func loadCurrentBranch() async {
+        guard let c = await bashRaw(scriptBody("git branch --show-current 2>/dev/null", timeout: 5)), c.ok else { return }
+        setCurrentBranch(c.output)
+    }
+
+    private func setCurrentBranch(_ raw: String) {
+        let name = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        branch = name.isEmpty ? nil : name
     }
 
     func loadRemoteBranches(_ remote: String) async {

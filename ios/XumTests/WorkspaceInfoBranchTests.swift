@@ -18,6 +18,8 @@ struct WorkspaceInfoBranchTests {
         var blockedCheckout = "feature/a"
         /// The listing commands fail after a good probe, like a hung git would.
         var failListing = false
+        /// The workspace checkout is not inside a git repository.
+        var nonGit = false
 
         func reply(_ req: URLRequest) async throws -> (Data, URLResponse) {
             let path = req.url?.path() ?? ""
@@ -37,7 +39,9 @@ struct WorkspaceInfoBranchTests {
             }
             let out: Data
             if script == "git rev-parse --is-inside-work-tree" {
-                out = ok("true\n")
+                out = nonGit
+                    ? commandFailed("fatal: not a git repository (or any of the parent directories): .git")
+                    : ok("true\n")
             } else if failListing, script.contains("branch --show-current") || script.contains("branch --sort=-committerdate") || script.contains("git remote") {
                 out = commandFailed("timed out")
             } else if script.contains("branch --show-current") {
@@ -136,13 +140,83 @@ struct WorkspaceInfoBranchTests {
 
     @Test func aWorkspaceOutsideGitIsNotOfferedTheSelector() async throws {
         let server = Server()
-        server.current = ""
-        server.locals = []
-        server.remoteRefs = []
+        server.nonGit = true
         let s = store(server)
         await s.loadBranches()
         #expect(s.branchIsGit == false)
         #expect(s.localBranches.isEmpty)
+    }
+
+    @Test func anEmptySearchListsEveryLocalAndRemoteBranch() async throws {
+        let server = Server()
+        server.locals = ["feature/a", "main", "rate-limit-v2"]
+        server.remoteRefs = ["origin/HEAD", "origin/main", "origin/feature/b"]
+        let s = store(server)
+        await s.loadBranches()
+        await s.loadRemoteBranches("origin")
+
+        // The web's contains("") is false with Foundation, so an empty needle filtered
+        // everything out: the picker opened on "No matching branches" / "No branches".
+        // One rule for header and rows: an empty needle matches every branch.
+        let empty: String = ""
+        let locals = s.localBranches.filter(matches(s, needle: empty))
+        #expect(locals == ["feature/a", "main", "rate-limit-v2"])
+        let remote = (s.remoteBranches["origin"] ?? []).filter(matches(s, needle: empty))
+        #expect(remote == ["origin/main", "origin/feature/b"])
+    }
+
+    /// Mirror of the picker's row filter, called through the same helper the view uses.
+    private func matches(_ s: WorkspaceInfoStore, needle: String) -> (String) -> Bool {
+        WorkspaceInfoStore.matchesBranchFilter(needle)
+    }
+
+    @Test func openingThePickerClearsAPreviousCheckoutError() async throws {
+        let server = Server()
+        let s = store(server)
+        await s.loadBranches()
+        await s.checkoutBranch("feature/a")
+        #expect(s.checkoutError != nil)
+        server.blockedCheckout = "feature/b"
+        await s.openBranchPicker()
+        #expect(s.checkoutError == nil)
+        #expect(s.branch == "main")
+    }
+
+    @Test func loadingTheBranchStateOnStatsShowIsAGitRepoAndCurrentBranch() async throws {
+        let server = Server()
+        server.locals = ["feature/a", "main"]
+        let s = store(server)
+        #expect(s.branchIsGit == nil)
+        #expect(s.branch == nil)
+        await s.loadBranchState()
+        #expect(s.branchIsGit == true)
+        #expect(s.branch == "main")
+        // The stats load probes the repo cheaply; it does not fetch the picker's lists.
+        #expect(s.localBranches.isEmpty)
+        #expect(s.remotes.isEmpty)
+        #expect(server.bodies.filter { (($0["script"] as? String)?.contains("branch --sort=-committerdate")) == true }.count == 0)
+    }
+
+    @Test func loadingBranchStateOutsideGitShowsPlainTextRowData() async throws {
+        let server = Server()
+        server.nonGit = true
+        let s = store(server)
+        await s.loadBranchState()
+        #expect(s.branchIsGit == false)
+        #expect(s.branch == nil)
+    }
+
+    @Test func aMissingSuccessFieldIsNotASuccessfulCommand() async throws {
+        final class OddServer: @unchecked Sendable {
+            func reply(_ req: URLRequest) async throws -> (Data, URLResponse) {
+                let out = try JSONSerialization.data(withJSONObject: ["output": "true\n"])
+                return (out, HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!)
+            }
+        }
+        let client = APIClient(baseURL: URL(string: "http://127.0.0.1:9/")!, credential: nil, transport: HTTPTransport { try await OddServer().reply($0) })
+        let s = WorkspaceInfoStore(workspaceId: "w", client: client)
+        await s.loadBranches()
+        #expect(s.branchIsGit == nil)
     }
 
     @Test func failedListingCommandsDoNotMarkTheWorkspaceNonGit() async throws {

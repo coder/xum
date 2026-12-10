@@ -174,7 +174,11 @@ struct DemoBreadthTests {
         await store.loadBranches()
         #expect(store.branchIsGit == true)
         #expect(store.branch == "rate-limit")
-        #expect(store.localBranches == ["rate-limit", "main", "rate-limit-v2"])
+        // The fixture carries more locals than the web's 100-branch cap, so the display is capped.
+        #expect(store.localBranches.count == 100)
+        #expect(store.localBranchesTruncated == true)
+        #expect(store.localBranches.first == "rate-limit")
+        #expect(store.localBranches.contains("main") && store.localBranches.contains("rate-limit-v2"))
         #expect(store.remotes == ["origin"])
         await store.loadRemoteBranches("origin")
         #expect(store.remoteBranches["origin"] == ["origin/main", "origin/rate-limit", "origin/rate-limit-v2"])
