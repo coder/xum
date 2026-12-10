@@ -1,11 +1,12 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import fs from "node:fs";
 import path from "node:path";
-import { cleanup, render } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, within } from "@testing-library/react";
 import postcss from "postcss";
 import { MOBILE_TOUCH_TARGET_PX } from "@/constants/layout";
 import { installDom } from "../../../../tests/ui/dom";
 import { TooltipProvider } from "@/browser/components/Tooltip/Tooltip";
+import type { LoadedSkill } from "@/browser/utils/messages/StreamingMessageAggregator";
 import { SkillIndicator } from "./SkillIndicator";
 
 const GLOBALS_CSS = path.join(import.meta.dirname, "../../styles/globals.css");
@@ -108,6 +109,81 @@ describe("SkillIndicator plugin skill names", () => {
       </TooltipProvider>
     );
     expect(view.getByRole("button").getAttribute("aria-label")).toContain("1 of 1 skill loaded");
+  });
+});
+
+describe("SkillIndicator loaded skills", () => {
+  let cleanupDom: (() => void) | null = null;
+  beforeEach(() => {
+    cleanupDom = installDom();
+  });
+  afterEach(() => {
+    cleanup();
+    cleanupDom?.();
+    cleanupDom = null;
+  });
+
+  const init = { name: "init", description: "Bootstrap AGENTS.md", scope: "project" as const };
+  const tdd = {
+    name: "tdd",
+    description: "Test first",
+    scope: "global" as const,
+    pluginName: "pstack",
+  };
+  const review = { name: "review", description: "Review the diff", scope: "global" as const };
+  const deploy = { name: "deploy", description: "Ship it", scope: "built-in" as const };
+  const headings = ["Loaded skills", "Project skills", "Global skills", "Built-in skills"];
+  const descriptions = [init, tdd, review, deploy].map((skill) => skill.description);
+
+  async function openPopover(loadedSkills: LoadedSkill[]) {
+    const view = render(
+      <TooltipProvider>
+        <SkillIndicator loadedSkills={loadedSkills} availableSkills={[init, tdd, review, deploy]} />
+      </TooltipProvider>
+    );
+    // Radix positions the content asynchronously; settle it inside act.
+    await act(async () => {
+      fireEvent.click(view.getByRole("button"));
+      await Promise.resolve();
+    });
+    return view;
+  }
+
+  /** Opens the popover and returns the given texts in the order the popover shows them. */
+  async function shownOrder(loadedSkills: LoadedSkill[], markers: string[]): Promise<string[]> {
+    await openPopover(loadedSkills);
+    const text = document.body.textContent ?? "";
+    return markers
+      .filter((marker) => text.includes(marker))
+      .sort((a, b) => text.indexOf(a) - text.indexOf(b));
+  }
+
+  test("lists the loaded skills first, in the order they were loaded", async () => {
+    const order = await shownOrder(
+      [deploy, { ...tdd, name: "pstack:tdd" }],
+      [...headings, ...descriptions]
+    );
+    expect(order).toEqual([
+      "Loaded skills",
+      "Ship it",
+      "Test first",
+      "Project skills",
+      "Bootstrap AGENTS.md",
+      "Global skills",
+      "Review the diff",
+    ]);
+  });
+
+  test("moves a loaded skill out of its scope section and names its source", async () => {
+    const view = await openPopover([{ ...review, description: "(loaded via /review)" }, tdd]);
+    const body = within(document.body);
+    // Shown once, with its own description rather than the slash command's placeholder.
+    expect(body.getAllByText("Review the diff")).toHaveLength(1);
+    expect(body.queryByText("(loaded via /review)")).toBeNull();
+    // Both global skills left, so the list holds no Global section.
+    expect(body.queryByText("Global skills")).toBeNull();
+    expect(body.getByText("global · pstack")).toBeTruthy();
+    expect(view.getByRole("button").getAttribute("aria-label")).toContain("2 of 4 skills loaded");
   });
 });
 
