@@ -70,6 +70,12 @@ export const STARTUP_ENTRIES: readonly StartupEntry[] = [
     dist: "dist/cli/index.js",
   },
   {
+    entry: "src/cli/tool.ts",
+    reason: "`xum tool`; every tool call that bash makes through the bridge starts it",
+    output: "commonjs",
+    dist: "dist/cli/tool.js",
+  },
+  {
     entry: "src/desktop/main.ts",
     reason: "Electron main process before the splash screen (loadServices() loads the rest)",
     output: "commonjs",

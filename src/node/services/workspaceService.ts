@@ -110,6 +110,7 @@ import { nodeSessionFiles } from "@/node/services/sessionFiles/nodeSessionFiles"
 import { readTodosForSessionDir } from "@/node/services/todos/todoStorage";
 import { normalizeLegacyMuxMetadata } from "@/node/utils/messages/legacy";
 import type { TelemetryService } from "@/node/services/telemetryService";
+import type { XumToolBridgeService } from "@/node/services/xumToolBridge/xumToolBridgeService";
 import type { ExperimentsService } from "@/node/services/experimentsService";
 import { ARTIFACT_INTERACTION_METADATA_RESERVED_MESSAGE } from "@/common/constants/artifactInteractions";
 import {
@@ -3394,6 +3395,15 @@ export class WorkspaceService
   };
   /** Narrow overrides-cleanup surface; wired by ServiceContainer for stale plugin-key sanitization. */
   private workspaceMcpOverridesService?: WorkspaceServiceMcpOverridesPort;
+  /** Revokes `xum tool` bridge tokens on a user Stop, a banner Terminate and a workspace stop. */
+  private xumToolBridge: Pick<XumToolBridgeService, "revokeWorkspace" | "revokeProcess"> = {
+    revokeWorkspace: () => undefined,
+    revokeProcess: () => undefined,
+  };
+
+  setXumToolBridge(bridge: Pick<XumToolBridgeService, "revokeWorkspace" | "revokeProcess">): void {
+    this.xumToolBridge = bridge;
+  }
 
   setTimelineRecorder(recorder: TimelineRecorder): void {
     this.timelineRecorder = recorder;
@@ -7802,6 +7812,9 @@ export class WorkspaceService
         });
       }
 
+      // Every removal path, with or without metadata: a process that outlives the removal
+      // (setsid, tmux) keeps no bridge.
+      this.xumToolBridge.revokeWorkspace(workspaceId);
       const metadataResult = await this.aiService.getWorkspaceMetadata(workspaceId);
       if (metadataResult.success) {
         const metadata = metadataResult.data;
@@ -12398,6 +12411,8 @@ export class WorkspaceService
       // running in a deleted checkout. stopLiveWorkspaceActivityForArchive cleans up again
       // once the stream is stopped.
       backgroundAdmissionSeal = this.backgroundProcessManager.sealAdmissions(workspaceId);
+      // A process that outlives the archive (setsid, tmux) keeps no bridge.
+      this.xumToolBridge.revokeWorkspace(workspaceId);
       await this.backgroundProcessManager.cleanup(workspaceId, {
         failClosedAfterDrainTimeout: true,
       });
@@ -17031,6 +17046,7 @@ export class WorkspaceService
    * when the retirement, or a withdrawn wake's startup abandon marker, is not recorded.
    */
   private async retireStoppedDescendantBashMonitorAttention(workspaceId: string): Promise<boolean> {
+    this.xumToolBridge.revokeWorkspace(workspaceId);
     const withdrawnWakeSend = this.inFlightBashMonitorWakeSendsByOwner.get(workspaceId);
     let recorded = true;
     try {
@@ -17048,6 +17064,20 @@ export class WorkspaceService
       if (session != null && !(await session.recordPendingAutoRetryState())) recorded = false;
     }
     return recorded;
+  }
+
+  /**
+   * Whether an interrupt is the user's Stop (it carries `retireBashMonitorAttention`). A Stop
+   * also ends the `xum tool` bridge of everything this workspace's bash calls started; the
+   * descendants it stops lose theirs in the cascade. Other interrupts keep the bridge.
+   */
+  private beginUserStop(
+    workspaceId: string,
+    options: { retireBashMonitorAttention?: boolean } | undefined
+  ): boolean {
+    const userStop = options?.retireBashMonitorAttention === true;
+    if (userStop) this.xumToolBridge.revokeWorkspace(workspaceId);
+    return userStop;
   }
 
   async interruptStream(
@@ -17092,7 +17122,7 @@ export class WorkspaceService
       // below: that obligation is not durable, so a restart before the retry could wake the agent
       // on the dismissed output. Never behind the history lock (a wake admission holds it across
       // stream construction).
-      const retiring = options?.retireBashMonitorAttention === true;
+      const retiring = this.beginUserStop(workspaceId, options);
       const withdrawnWakeSend = retiring
         ? this.inFlightBashMonitorWakeSendsByOwner.get(workspaceId)
         : undefined;
@@ -20710,6 +20740,8 @@ export class WorkspaceService
       return Err(`Process ${processId} does not belong to workspace ${workspaceId}`);
     }
 
+    // The banner's Terminate is the user's per-call stop: it ends that call's bridge token too.
+    this.xumToolBridge.revokeProcess(workspaceId, processId);
     const result = await this.backgroundProcessManager.terminate(processId, {
       monitorDisposition: "discard",
     });

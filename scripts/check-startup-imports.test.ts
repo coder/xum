@@ -241,11 +241,21 @@ test("every runtime entry point is registered in STARTUP_ENTRIES", async () => {
 
 test("STARTUP_ENTRIES dist paths match the build", async () => {
   const makefile = await readRepoFile("Makefile");
+  // A module that only a require() reaches (a CLI subcommand) is built only when listed here.
+  const mainInclude = (
+    JSON.parse(await readRepoFile("tsconfig.main.json")) as { include: string[] }
+  ).include;
   for (const { entry, output, dist } of STARTUP_ENTRIES) {
     expect(existsSync(path.join(repoRoot, entry))).toBe(true);
     if (output === "commonjs") {
       // tsconfig.main.json: rootDir src, outDir dist.
       expect(dist).toBe(entry.replace(/^src\//, "dist/").replace(/\.tsx?$/, ".js"));
+      const built = mainInclude.some(
+        (pattern) =>
+          pattern === entry ||
+          (pattern.endsWith("/**/*") && entry.startsWith(pattern.slice(0, -"**/*".length)))
+      );
+      expect({ entry, built }).toEqual({ entry, built: true });
     } else {
       const rule = makefile.split("\n").some((line) => line.startsWith(`${dist}: ${entry}`));
       expect({ dist, rule }).toEqual({ dist, rule: true });

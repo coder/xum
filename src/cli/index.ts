@@ -47,12 +47,31 @@ async function bootstrapCli(): Promise<void> {
     // One stderr line on a Node older than xum server supports (#6968) or affected by
     // CVE-2026-111497. It never exits.
     warnIfUnsupportedNode();
-    const transition = await initializeXumHomeTransition();
-    cleanupObsoleteXumBinArtifacts(transition.activePath);
+    // `xum tool` only talks to its bash call's bridge and runs once per bridged tool call, so it
+    // skips the home migration; the process that serves the bridge already ran it.
+    if (getSubcommand(process.argv, detectCliEnvironment()) !== "tool") {
+      const transition = await initializeXumHomeTransition();
+      cleanupObsoleteXumBinArtifacts(transition.activePath);
+    }
   } catch {
     // Startup-time compatibility work must never stop the CLI or corrupt command output.
   }
   startCli();
+}
+
+interface CliModule {
+  main: () => Promise<number>;
+}
+
+/** Runs a subcommand module's main() and exits with its code. */
+function runMain(cli: CliModule): void {
+  void cli
+    .main()
+    .then(exitAfterStdoutFlush)
+    .catch((error: unknown) => {
+      console.error(error instanceof Error ? error.message : String(error));
+      process.exit(1);
+    });
 }
 
 function startCli(): void {
@@ -83,14 +102,7 @@ function startCli(): void {
     }
     process.argv.splice(env.firstArgIndex, 1); // Remove "workflow"/"wf" since workflow.ts defines .name("xum workflow")
     // eslint-disable-next-line @typescript-eslint/no-require-imports
-    const workflowCli = require("./workflow") as { main: () => Promise<number> };
-    void workflowCli
-      .main()
-      .then(exitAfterStdoutFlush)
-      .catch((error: unknown) => {
-        console.error(error instanceof Error ? error.message : String(error));
-        process.exit(1);
-      });
+    runMain(require("./workflow") as CliModule);
   } else if (subcommand === "trust") {
     if (!isCommandAvailable("trust", env)) {
       console.error("The 'trust' command is only available via the CLI (bun xum trust).");
@@ -99,14 +111,11 @@ function startCli(): void {
     }
     process.argv.splice(env.firstArgIndex, 1); // Remove "trust" since trust.ts defines .name("xum trust")
     // eslint-disable-next-line @typescript-eslint/no-require-imports
-    const trustCli = require("./trust") as { main: () => Promise<number> };
-    void trustCli
-      .main()
-      .then(exitAfterStdoutFlush)
-      .catch((error: unknown) => {
-        console.error(error instanceof Error ? error.message : String(error));
-        process.exit(1);
-      });
+    runMain(require("./trust") as CliModule);
+  } else if (subcommand === "tool") {
+    process.argv.splice(env.firstArgIndex, 1);
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    runMain(require("./tool") as CliModule);
   } else if (subcommand === "server") {
     process.argv.splice(env.firstArgIndex, 1);
     // eslint-disable-next-line @typescript-eslint/no-require-imports
@@ -181,6 +190,9 @@ function startCli(): void {
     program.command("server").description("Start the HTTP/WebSocket ORPC server");
     program.command("acp").description("ACP stdio interface for editor integration");
     program.command("api").description("Interact with the xum API via a running server");
+    program
+      .command("tool")
+      .description("Call Xum tools from a Xum bash call (bash-only mode experiment)");
     if (isCommandAvailable("desktop", env)) {
       program
         .command("desktop")

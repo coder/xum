@@ -2211,6 +2211,8 @@ export class BackgroundProcessManager extends EventEmitter<BackgroundProcessMana
       timeoutSecs?: number;
       /** "off" only for a bash call the user approved to run outside the macOS agent sandbox. */
       sandbox?: "off";
+      sandboxReadPaths?: string[];
+      unsetHostEnv?: readonly string[];
     }
   ): Promise<
     | { success: true; processId: string; outputDir: string; pid: number }
@@ -2353,6 +2355,8 @@ export class BackgroundProcessManager extends EventEmitter<BackgroundProcessMana
       pathEnv: config.pathEnv,
       recordDirClaimed: !spawnRecordsAreHostLocal(runtime),
       sandbox: config.sandbox,
+      sandboxReadPaths: config.sandboxReadPaths,
+      unsetHostEnv: config.unsetHostEnv,
     });
 
     if (!result.success) {

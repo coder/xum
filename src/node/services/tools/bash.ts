@@ -14,6 +14,9 @@ import {
   BASH_TRUNCATE_MAX_FILE_BYTES,
 } from "@/common/constants/toolLimits";
 import { NON_INTERACTIVE_ENV_VARS } from "@/common/constants/env";
+import { SERVER_AUTH_TOKEN_ENV_NAMES } from "@/common/constants/xumToolBridge";
+import type { BashCallBridge } from "@/node/services/xumToolBridge/xumToolBridgeService";
+import { shellQuote } from "@/common/utils/shell";
 import { EXIT_CODE_ABORTED, EXIT_CODE_TIMEOUT } from "@/common/constants/exitCodes";
 
 import type { BashOutputEvent } from "@/common/types/stream";
@@ -27,7 +30,7 @@ import { toBashTaskId } from "./taskId";
 import { migrateToBackground } from "@/node/services/backgroundProcessExecutor";
 import { raceWithAbortAndTimeout } from "@/node/utils/concurrency/withTimeout";
 import { getToolEnvPath } from "@/node/services/hooks";
-import { isLocalBaseRuntime } from "@/node/runtime/Runtime";
+import { isLocalBaseRuntime, type ExecOptions } from "@/node/runtime/Runtime";
 import { mergeSecretsOverXumEnv } from "@/node/runtime/runtimeScratchDir";
 import {
   combineGitNoRepoAutomationEnvs,
@@ -1217,6 +1220,43 @@ function backgroundTimeoutSecs(requested: number | null | undefined): number | u
   return requested ?? undefined;
 }
 
+interface BashBridgeExec {
+  env: Readonly<Record<string, string>>;
+  /** Puts the `xum` shim first on PATH. It runs after tool_env, which may rewrite PATH. */
+  pathPrelude: string;
+  execOptions: Pick<ExecOptions, "unsetHostEnv" | "sandboxReadPaths">;
+  /** The call's command now runs as this background process (banner Terminate revokes it). */
+  bindProcess: (processId: string) => void;
+}
+
+const NO_BASH_BRIDGE: BashBridgeExec = {
+  env: {},
+  pathPrelude: "",
+  execOptions: {},
+  bindProcess: () => undefined,
+};
+
+/**
+ * The `xum tool` bridge of one bash call: its own token and the shim. Without a bridge bash runs
+ * as it always did. With one, the call never gets the instance API token, even when no token
+ * could be minted for it.
+ */
+async function openBashBridge(
+  bridge: BashCallBridge | undefined,
+  toolCallId: string | undefined
+): Promise<BashBridgeExec> {
+  if (bridge === undefined) return NO_BASH_BRIDGE;
+  const unset = { unsetHostEnv: SERVER_AUTH_TOKEN_ENV_NAMES };
+  const grant = toolCallId ? await bridge.openCall(toolCallId) : null;
+  if (grant === null) return { ...NO_BASH_BRIDGE, execOptions: unset };
+  return {
+    env: grant.env,
+    pathPrelude: `export PATH=${shellQuote(grant.pathDir)}":$PATH"\n`,
+    execOptions: { ...unset, sandboxReadPaths: [...grant.sandboxReadPaths] },
+    bindProcess: grant.bindProcess,
+  };
+}
+
 /**
  * Bash execution tool factory for AI assistant
  * Creates a bash tool that can execute commands with a configurable timeout
@@ -1308,7 +1348,7 @@ export const createBashTool: ToolFactory = (config: ToolConfiguration) => {
       const nulRedirectRewrite = shouldRewriteNullRedirects
         ? rewriteWindowsNullRedirects(script)
         : { script, didRewrite: false };
-      const scriptWithEnv = toolEnvPrelude + nulRedirectRewrite.script;
+      const scriptBody = nulRedirectRewrite.script;
 
       const nulRedirectNote = nulRedirectRewrite.didRewrite
         ? "Rewrote `>nul`/`2>nul` → `/dev/null` (bash tool runs in bash; use `/dev/null` to discard output)."
@@ -1347,6 +1387,14 @@ export const createBashTool: ToolFactory = (config: ToolConfiguration) => {
           wall_duration_ms: 0,
         });
       }
+
+      const bridge = await openBashBridge(config.xumToolBridge, toolCallId);
+      const scriptWithEnv = toolEnvPrelude + bridge.pathPrelude + scriptBody;
+      const callEnv = {
+        ...mergeSecretsOverXumEnv(config.xumEnv, config.secrets),
+        ...hooksEnv,
+        ...bridge.env,
+      };
 
       if (run_in_background) {
         if (!config.workspaceId || !config.backgroundProcessManager || !config.runtime) {
@@ -1414,7 +1462,8 @@ export const createBashTool: ToolFactory = (config: ToolConfiguration) => {
           scriptWithEnv,
           {
             cwd: config.cwd,
-            env: { ...mergeSecretsOverXumEnv(config.xumEnv, config.secrets), ...hooksEnv },
+            env: callEnv,
+            ...bridge.execOptions,
             ...sandboxExecOptions(approval),
             pathEnv: toolEnvPath ? { [TOOL_ENV_PATH_ENV]: toolEnvPath } : undefined,
             displayName: safeDisplayName,
@@ -1432,6 +1481,7 @@ export const createBashTool: ToolFactory = (config: ToolConfiguration) => {
             wall_duration_ms: Math.round(performance.now() - startTime),
           });
         }
+        bridge.bindProcess(spawnResult.processId);
 
         return withNotice({
           success: true,
@@ -1505,11 +1555,8 @@ export const createBashTool: ToolFactory = (config: ToolConfiguration) => {
 ${scriptWithEnv}`;
       const execStream = await config.runtime.exec(scriptWithClosedStdin, {
         cwd: config.cwd,
-        env: {
-          ...mergeSecretsOverXumEnv(config.xumEnv, config.secrets),
-          ...hooksEnv,
-          ...NON_INTERACTIVE_ENV_VARS,
-        },
+        env: { ...callEnv, ...NON_INTERACTIVE_ENV_VARS },
+        ...bridge.execOptions,
         ...sandboxExecOptions(approval),
         pathEnv: toolEnvPath ? { [TOOL_ENV_PATH_ENV]: toolEnvPath } : undefined,
         timeout: effectiveTimeout,
@@ -1843,6 +1890,7 @@ ${scriptWithEnv}`;
                 );
                 // The processes map now holds the name; the reservation has done its job.
                 claimLock.releaseName();
+                bridge.bindProcess(processId);
 
                 return withNotice({
                   success: true,

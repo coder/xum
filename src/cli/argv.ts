@@ -19,17 +19,22 @@ export interface CliEnvironment {
 /**
  * Detect CLI environment from process state.
  *
- * | Environment       | isElectron | defaultApp | firstArgIndex |
- * |-------------------|------------|------------|---------------|
- * | bun/node          | false      | undefined  | 2             |
- * | electron dev      | true       | true       | 2             |
- * | packaged electron | true       | undefined  | 1             |
+ * | Environment                        | isElectron | defaultApp | firstArgIndex |
+ * |------------------------------------|------------|------------|---------------|
+ * | bun/node                           | false      | undefined  | 2             |
+ * | electron with ELECTRON_RUN_AS_NODE | false      | undefined  | 2             |
+ * | electron dev                       | true       | true       | 2             |
+ * | packaged electron                  | true       | undefined  | 1             |
+ *
+ * ELECTRON_RUN_AS_NODE makes the Electron binary plain Node (argv = [binary, script, ...args]):
+ * the desktop app's `xum` shim starts the CLI that way.
  */
 export function detectCliEnvironment(
   versions: Record<string, string | undefined> = process.versions,
-  defaultApp: boolean | undefined = process.defaultApp
+  defaultApp: boolean | undefined = process.defaultApp,
+  runAsNode: string | undefined = process.env.ELECTRON_RUN_AS_NODE
 ): CliEnvironment {
-  const isElectron = "electron" in versions;
+  const isElectron = "electron" in versions && (runAsNode === undefined || runAsNode === "");
   const isPackagedElectron = isElectron && !defaultApp;
   const firstArgIndex = isPackagedElectron ? 1 : 2;
   return { isElectron, isPackagedElectron, firstArgIndex };

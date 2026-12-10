@@ -230,6 +230,10 @@ export interface SpawnOptions {
   recordDirClaimed?: boolean;
   /** "off" only for a bash call the user approved to run outside the macOS agent sandbox. */
   sandbox?: "off";
+  /** Extra paths the sandbox opens for reads (ExecOptions.sandboxReadPaths). */
+  sandboxReadPaths?: string[];
+  /** Host variables the process must not inherit (ExecOptions.unsetHostEnv). */
+  unsetHostEnv?: readonly string[];
 }
 
 /**
@@ -398,6 +402,8 @@ export async function spawnProcess(
       pathEnv: { ...options.pathEnv, [BACKGROUND_CWD_ENV]: options.cwd },
       // The command starts in FALLBACK_CWD and cd's into the workspace, which the sandbox opens.
       sandboxRoots: backgroundSandboxRoots(options),
+      sandboxReadPaths: options.sandboxReadPaths,
+      unsetHostEnv: options.unsetHostEnv,
       sandbox: options.sandbox,
       keepSandboxNetwork: (release) => (releaseSandboxNetwork = release),
     });

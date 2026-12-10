@@ -584,6 +584,7 @@ async function main(): Promise<number> {
     idleDispatcher,
     streamManager,
     turnRequestBuilderBindings,
+    xumToolBridge,
     runtime: coreRuntime,
     appFiberScope,
   } = createCoreServices({
@@ -1518,6 +1519,8 @@ async function main(): Promise<number> {
                 run: () => backgroundProcessManager.terminateAll(),
               },
             ]),
+        // After the processes end, so none keeps the bridge into teardown.
+        { name: "xumToolBridge.stop", run: () => xumToolBridge.stop() },
         // Hygiene, as in ServiceContainer.dispose: the watches are non-persistent, so they
         // never hold the process open, but no callback reaches torn-down services.
         { name: "config.stopWatchingConfigFile", run: () => config.stopWatchingConfigFile() },
