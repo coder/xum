@@ -115,6 +115,44 @@ struct AppModelNotifyTests {
     }
 }
 
+/// Refuses every preference write, as a server that cannot save them would.
+nonisolated private final class RefusingPreferencesBackend: @unchecked Sendable {
+    func answer(_ req: URLRequest) -> (Int, String) {
+        switch req.url?.path {
+        case "/api/config/updateUserPreferences": (500, #"{"error":"simulated failure"}"#)
+        case "/api/config/getConfig": (200, #"{"userPreferences":{}}"#)
+        default: (404, "{}")
+        }
+    }
+}
+
+extension AppModelNotifyTests {
+    @Test func aFailedBellWriteLeavesNoErrorForTheSettingsPages() async {
+        let backend = RefusingPreferencesBackend()
+        let file = FileManager.default.temporaryDirectory.appending(path: "servers-\(UUID().uuidString).json")
+        try? Data(Self.one.utf8).write(to: file)
+        let secrets = MemorySecrets()
+        secrets.items["a"] = "token"
+        let net = HTTPTransport { req in
+            let (code, body) = backend.answer(req)
+            return (Data(body.utf8), HTTPURLResponse(url: req.url!, statusCode: code, httpVersion: nil, headerFields: nil)!)
+        }
+        let store = ServerStore(fileURL: file, secrets: secrets, defaults: UserDefaults(suiteName: "xum-tests-\(UUID().uuidString)")!,
+                                transport: net, routeClients: true)
+        store.currentID = "a"
+        let m = AppModel(servers: store)
+
+        await m.setNotifyOnResponse("w1", true)
+        await m.setNotifyAutoEnable("/p", true)
+        #expect(m.notifyOnResponse("w1") == false)
+        #expect(m.serverSettings.saveError == nil)
+
+        // A write made on a Settings page still reports its failure there.
+        await m.serverSettings.setPreference(["ui", "x"], .bool(true))
+        #expect(m.serverSettings.saveError == "simulated failure")
+    }
+}
+
 /// A notify write must land on the server it was made for: a server switch while the initial
 /// settings load is pending must not redirect the patch to the server switched to.
 nonisolated private final class TwoServerNotifyBackend: @unchecked Sendable {

@@ -178,7 +178,7 @@ final class AppModel {
             await serverSettings.load(serverID: serverID)
         }
         guard servers.currentID == serverID else { return }
-        await serverSettings.send(SettingsCalls.preferences(patch)) { c in
+        await serverSettings.send(SettingsCalls.preferences(patch), reportsError: false) { c in
             c = c.mergePatched(with: ["userPreferences": patch])
         }
     }

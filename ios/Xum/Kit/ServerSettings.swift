@@ -308,8 +308,10 @@ final class ServerSettingsStore {
     }
 
     /// Sends `calls` in order after `optimistic` updates the snapshot; a failure restores the
-    /// last server value and keeps the error for the page.
-    func send(_ calls: [SettingsCall], optimistic: ((inout JSONValue) -> Void)? = nil) async {
+    /// last server value and keeps the error for the page. A write made outside Settings (the
+    /// chat's bell, its compaction card) passes `reportsError: false`: its failure is not a
+    /// Settings page's, so a page opened later must not show it.
+    func send(_ calls: [SettingsCall], reportsError: Bool = true, optimistic: ((inout JSONValue) -> Void)? = nil) async {
         if var c = config, let optimistic {
             optimistic(&c)
             config = c
@@ -325,10 +327,10 @@ final class ServerSettingsStore {
                     _ = try await call(c.procedure, c.body)
                     guard self.currentServerID() == server else { return }
                 }
-                self.saveError = nil
+                if reportsError { self.saveError = nil }
             } catch {
                 guard self.currentServerID() == server else { return }
-                self.saveError = error.localizedDescription
+                if reportsError { self.saveError = error.localizedDescription }
             }
             if let fresh = try? await call(SettingsCalls.getConfig.procedure, nil), self.currentServerID() == server {
                 self.config = fresh
@@ -338,13 +340,13 @@ final class ServerSettingsStore {
         await task.value
     }
 
-    func send(_ call: SettingsCall, optimistic: ((inout JSONValue) -> Void)? = nil) async {
-        await send([call], optimistic: optimistic)
+    func send(_ call: SettingsCall, reportsError: Bool = true, optimistic: ((inout JSONValue) -> Void)? = nil) async {
+        await send([call], reportsError: reportsError, optimistic: optimistic)
     }
 
-    func setPreference(_ path: [String], _ value: JSONValue) async {
+    func setPreference(_ path: [String], _ value: JSONValue, reportsError: Bool = true) async {
         let patch = JSONValue.nested(path, value)
-        await send(SettingsCalls.preferences(patch)) { c in
+        await send(SettingsCalls.preferences(patch), reportsError: reportsError) { c in
             c = c.mergePatched(with: ["userPreferences": patch])
         }
     }

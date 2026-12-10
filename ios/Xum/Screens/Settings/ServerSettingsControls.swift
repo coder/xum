@@ -48,6 +48,8 @@ struct ServerSettingsPage<Content: View>: View {
         .background(XumColor.surfacePrimary.ignoresSafeArea())
         .navigationTitle(title)
         .navigationBarTitleDisplayMode(.inline)
+        // A page opens without another page's failed write: the error belongs to the page that made it.
+        .onAppear { model.serverSettings.saveError = nil }
         .task(id: "\(model.servers.currentID ?? "")|\(attempt)") { await reload() }
     }
 

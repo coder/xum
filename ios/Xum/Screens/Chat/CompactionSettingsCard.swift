@@ -37,7 +37,7 @@ struct CompactionSettingsCard: View {
             if supports1M, let model {
                 Toggle(isOn: Binding(get: { uses1M }, set: { _ in
                     Task { await settings.setPreference(["ai", "providerOptions", "anthropic"],
-                                                        ModelSettings.toggling1MContext(preferences, model, providers)) }
+                                                        ModelSettings.toggling1MContext(preferences, model, providers), reportsError: false) }
                 })) {
                     SettingTitle(title: "1M context (beta)", detail: "For \(ModelName.display(model))")
                 }
@@ -104,7 +104,7 @@ struct CompactionSettingsCard: View {
         let value = CompactionSettings.threshold(atStop: Int(stop.rounded()))
         guard value != threshold else { draftStop = nil; return }
         Task {
-            await settings.setPreference(CompactionSettings.thresholdPath(model), .number(Double(value)))
+            await settings.setPreference(CompactionSettings.thresholdPath(model), .number(Double(value)), reportsError: false)
             if draftStop == stop, !dragging { draftStop = nil }
         }
     }
