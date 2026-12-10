@@ -71,7 +71,9 @@
  * MCP tool without an object inputSchema, which no MCP server can produce, is outside the domain,
  * and so are an inputSchema the MCP specification rules out (a properties that is not an object),
  * MCP arguments that are not an object, and a workflow schema the gate reports; a nullable form
- * that states neither a type nor an enum only has to admit null.
+ * that states neither a type nor an enum only has to admit null. A value that S accepts only
+ * through keys lift drops is outside "sound" as well: S rejects it once they are gone, and a
+ * closed object cannot carry them.
  */
 
 import fc from "fast-check";
@@ -847,11 +849,11 @@ function lowerWorkflow(schema: Json, value: Json, view: (branch: Json) => Json =
  * items are widened (composition branches are left as they are), and only the root defaults to
  * `additionalProperties: false`.
  */
-function liftMcp(schema: Json, value: Json, root: boolean): Json {
+function liftMcp(schema: Json, value: Json, root: boolean, nulls = true): Json {
   if (!isRecord(schema)) return value;
   if (Array.isArray(value)) {
     const items = schema.items;
-    return isRecord(items) ? value.map((item) => liftMcp(items, item, false)) : value;
+    return isRecord(items) ? value.map((item) => liftMcp(items, item, false, nulls)) : value;
   }
   const properties = isRecord(schema.properties) ? schema.properties : root ? {} : undefined;
   if (!isRecord(value) || properties === undefined) return value;
@@ -866,16 +868,30 @@ function liftMcp(schema: Json, value: Json, root: boolean): Json {
   const required = requiredNames(schema);
   const kept = Object.entries(value).flatMap(([name, inner]): [string, Json][] =>
     hasOwn(properties, name)
-      ? [[name, liftMcp(properties[name], inner, false)]]
+      ? [[name, liftMcp(properties[name], inner, false, nulls)]]
       : strict
         ? []
         : [[name, inner]]
   );
   const omitted = Object.keys(properties)
-    .filter((name) => !required.has(name) && !hasOwn(value, name))
+    .filter((name) => nulls && !required.has(name) && !hasOwn(value, name))
     .map((name): [string, Json] => [name, null]);
   return objectOf([...kept, ...omitted]);
 }
+
+/**
+ * Whether S accepts a value only through keys that lift drops: without them, and with no null
+ * written, S rejects it. A closed object cannot carry those keys, so no provider schema accepts
+ * such a value: a const or an enum names the keys, or a oneOf or uniqueItems tells two values
+ * apart by them.
+ */
+const onlyThroughDroppedKeys = (plan: Pick<SchemaPlan, "path" | "schema">, value: Json): boolean =>
+  !accepts(
+    plan.schema,
+    plan.path === "workflow"
+      ? roundTrip(plan.schema, value, false)
+      : liftMcp(plan.schema, value, true, false)
+  );
 
 /**
  * What an MCP server receives for the arguments the model sent: on an optional parameter, ""
@@ -1804,6 +1820,8 @@ function schemaStates(plan: SchemaPlan): string[] {
   if (plan.report !== undefined) states.add("a schema the gate reports");
   if (plan.values.some((value, index) => canonical(value) !== canonical(plan.lifted[index])))
     states.add("a lifted value differs from its original");
+  if (plan.values.some((value) => onlyThroughDroppedKeys(plan, value)))
+    states.add("a value accepted only through keys that lift drops");
   for (const { schema, depth } of positions(plan.schema)) {
     if (!isRecord(schema)) continue;
     if (depth > 0 && isRecord(schema.properties) && branchesOf(schema).length > 0)
@@ -1825,6 +1843,7 @@ const SCHEMA_STATES = [
   "a mcp schema",
   "a schema the gate reports",
   "a lifted value differs from its original",
+  "a value accepted only through keys that lift drops",
   "a composition beside properties below the root",
   "an optional prototype-named property",
   "an optional const",
@@ -2030,6 +2049,32 @@ const SHAPES: readonly Shape[] = [
         "a",
         object([optional("b", leaf("string")), required("c", leaf("boolean"))], {
           union: { keyword: 1, branches: [leaf("free-form object")] },
+        })
+      ),
+    ]),
+  },
+  {
+    // Values a closed object cannot carry: two free-form items that differ by an undeclared key,
+    // and a const whose keys the object beside it does not declare.
+    name: "unique free-form items, and a const object beside an empty properties map",
+    enters: [
+      "an optional property that rejects null",
+      "a composition beside properties below the root",
+    ],
+    root: object([
+      optional("a", {
+        kind: "array",
+        items: leaf("free-form object"),
+        bound: ARRAY_BOUNDS.indexOf("uniqueItems"),
+      }),
+      optional(
+        "b",
+        object([], {
+          type: OBJECT_TYPES.indexOf("object or null"),
+          union: {
+            keyword: UNION_KEYWORDS.indexOf("anyOf"),
+            branches: [leaf("const object with a propertyNames key")],
+          },
         })
       ),
     ]),
@@ -2314,7 +2359,7 @@ oracleProperty({
     statement:
       "For every schema S that the gate accepts (workflow) or that a server sends (MCP), and every value v that S accepts, the provider schema P accepts lift(v): v with null written for each omitted optional property reachable through properties and items, and without the keys a strict object no longer declares. So every optional field can be omitted by sending null.",
     authority: `${SANITIZER_DOCS} ${OPENAI_STRICT} Commit bad3c4f2f (#4206). ${DECISIONS}`,
-    limits: `Properties inside composition branches and in $defs are not widened on the MCP path (schemaSanitizer.ts widenOptionalProperties). lift drops undeclared keys under a strict object: every workflow object, and the MCP root when the server sends no additionalProperties and no root allOf, anyOf or oneOf branch declares properties, itself or in a nested anyOf or oneOf (mcpClient.ts declaredToolInputSchema; ${DECIDED_0812}). An object-level oneOf or anyOf is not lifted on the MCP path: OpenAI runs such a tool non-strict (${DECIDED_0712}). Generated MCP schemas hold no $ref or $defs; one constructed history holds an optional $ref into definitions, which the sanitizer wraps as nullable. ${TOOL_SHAPE_LIMIT}`,
+    limits: `Properties inside composition branches and in $defs are not widened on the MCP path (schemaSanitizer.ts widenOptionalProperties). lift drops undeclared keys under a strict object: every workflow object, and the MCP root when the server sends no additionalProperties and no root allOf, anyOf or oneOf branch declares properties, itself or in a nested anyOf or oneOf (mcpClient.ts declaredToolInputSchema; ${DECIDED_0812}). An object-level oneOf or anyOf is not lifted on the MCP path: OpenAI runs such a tool non-strict (${DECIDED_0712}). A value that S accepts only through keys lift drops is outside the domain: S rejects it once they are gone (a const or an enum names them, or a oneOf or uniqueItems tells two values apart by them), and a closed object cannot carry them. Generated MCP schemas hold no $ref or $defs; one constructed history holds an optional $ref into definitions, which the sanitizer wraps as nullable. ${TOOL_SHAPE_LIMIT}`,
   },
   histories: {
     arbitrary: schemaHistory,
@@ -2326,7 +2371,11 @@ oracleProperty({
   },
   resolve: resolveSchema,
   reached: (plan) => schemaStates(plan),
-  model: (plan) => plan.lifted,
+  // Outside the law (null): a value that S accepts only through keys that lift drops.
+  model: (plan) =>
+    plan.values.map((value, index) =>
+      onlyThroughDroppedKeys(plan, value) ? null : plan.lifted[index]
+    ),
   driver: async (plan, observe) => {
     await driveProvider(plan, observe);
   },
@@ -2334,7 +2383,9 @@ oracleProperty({
     const provider = providerOrVerdict(plan, observations);
     if ("verdict" in provider) return provider.verdict;
     if ("skip" in provider) return pass;
-    const index = lifted.findIndex((value) => !accepts(provider.provider, value));
+    const index = lifted.findIndex(
+      (value) => value !== null && !accepts(provider.provider, value)
+    );
     return index === -1
       ? pass
       : violation(
