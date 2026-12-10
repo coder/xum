@@ -3422,6 +3422,9 @@ const rotationReached = (plan: RotationPlan): string[] => {
       ? ["archive torn at its end"]
       : []),
     ...(boundaryAppend ? ["boundary appended"] : []),
+    ...(boundaryAt > 0 && plan.floorName === "a directory"
+      ? ["rotation at load past a floor directory"]
+      : []),
   ];
 };
 const ROTATION_STATES = [
@@ -3434,6 +3437,7 @@ const ROTATION_STATES = [
   "rotation at a respelled boundary",
   "archive torn at its end",
   "boundary appended",
+  "rotation at load past a floor directory",
 ];
 
 oracleProperty({
@@ -3516,6 +3520,20 @@ oracleProperty({
             line(MESSAGE),
           ],
           tornEnd: false,
+          replay: 0,
+        }),
+      },
+      {
+        // Rotation reserves the sequences it seals in the floor file, which takes the place of an
+        // empty directory at its path rather than leaving the sealed rows in chat.jsonl.
+        name: "rows before a boundary past a floor directory",
+        enters: ["rotation at load", "rotation at load past a floor directory"],
+        build: (generated: RotationHistory): RotationHistory => ({
+          ...withOps(generated, op("append")),
+          noChat: false,
+          chat: [line(MESSAGE), line(MESSAGE, { role: ASSISTANT }), line(COMPACTION_BOUNDARY)],
+          tornEnd: false,
+          floor: floorNamed("a directory"),
           replay: 0,
         }),
       },
