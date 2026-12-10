@@ -41,7 +41,8 @@
  * from, through a second pass and an object spread ("unsanitized link"). The gate returns a
  * verdict for any JSON value, the same on every call, and reports `$ref` in a schema position, a
  * root composition, a node holding both anyOf and oneOf, a composition beside properties whose
- * branch declares properties, a strict object that requires a property it does not declare, a
+ * branch declares properties, a strict object that requires a property it does not declare
+ * (itself or through a property-less branch), a
  * draft other than draft-07, the 2019 keywords and OpenAI's size limits ("reported"). The host
  * check compiles each schema text once per process, validates the value's lowering, returns a
  * result, and lists a rejection's errors by kind: missing required property, enum, type, any
@@ -1458,7 +1459,21 @@ function* strictNodes(node: Json, strict = true): Generator<JsonObject> {
   for (const branch of branchesOf(node)) yield* strictNodes(branch, strict && !declares(node));
 }
 
-/** Whether an object requires, itself or through allOf, a name that no merged branch declares. */
+/**
+ * The names an object's anyOf/oneOf branches that declare no properties require, theirs nested
+ * included: such a branch stays as written and constrains the object itself.
+ */
+const branchRequired = (node: JsonObject): string[] =>
+  branchesOf(node).flatMap((branch) =>
+    isRecord(branch) && !declares(branch)
+      ? [...requiredNames(branch), ...branchRequired(branch)]
+      : []
+  );
+
+/**
+ * Whether an object requires, itself, through allOf or through a property-less anyOf/oneOf
+ * branch, a name that no merged branch declares.
+ */
 function requiresUndeclared(node: JsonObject): boolean {
   if (!objectTyped(node) && !declares(node)) return false;
   const declared = new Set(
@@ -1466,7 +1481,7 @@ function requiresUndeclared(node: JsonObject): boolean {
       isRecord(merged.properties) ? Object.keys(merged.properties) : []
     )
   );
-  return [...requiredNames(node)].some((name) => !declared.has(name));
+  return [...requiredNames(node), ...branchRequired(node)].some((name) => !declared.has(name));
 }
 
 /** Why the gate must report a workflow output schema, or undefined when it must accept it. */
@@ -3514,6 +3529,29 @@ const gateConstructed = [
       inputs: [{ root: GATE_ROOT, feature: featureNamed("a JSON value"), value }],
     }),
   })),
+  {
+    // A property-less branch constrains its strict object, which can never hold x (#8525).
+    name: "the gate on a property-less branch that requires a name its object does not declare",
+    enters: ["a schema the gate reports"],
+    build: (): GateHistory => ({
+      inputs: [
+        {
+          root: GATE_ROOT,
+          feature: featureNamed("a JSON value"),
+          value: {
+            type: "object",
+            properties: {
+              r: {
+                type: "object",
+                properties: { b: { type: "string" } },
+                anyOf: [{ anyOf: [{ required: ["x"] }] }, { required: ["b"] }],
+              },
+            },
+          },
+        },
+      ],
+    }),
+  },
 ];
 
 /**
@@ -3537,8 +3575,8 @@ oracleProperty({
   owns: ["src/common/utils/jsonSchemaSubset.ts#validateJsonSchemaSubsetSchema"],
   law: {
     statement:
-      "For every JSON value given as a workflow output schema, validateJsonSchemaSubsetSchema(schema, { requireObjectSchema: true }) returns a result and never throws, gives the same verdict on every call in a process, and reports: anything but an object schema, $ref in a schema position (not in data or a property name), a root anyOf or oneOf, a node in a schema position that holds both anyOf and oneOf, an anyOf or oneOf beside properties whose branch declares properties (itself, through allOf or in a nested anyOf/oneOf) at any depth, an object the provider schema makes strict whose required list (its own or an allOf branch's) names a property it does not declare, a $schema other than draft-07, dependentRequired, dependentSchemas, unevaluatedProperties or prefixItems in a schema position, more than 10 nested properties levels, more than 5,000 properties, more than 1,000 enum values, a schema more than 64 subschemas deep, and a schema the draft-07 meta-schema rejects. It accepts every other schema.",
-    authority: `jsonSchemaSubset.ts: the result type JsonSchemaSubsetValidationResult, the try/catch around compileSchema, "$ref is not supported in workflow schemas", "Schema is too deeply nested"; AGENTS.md ("never allowed to brick a workspace"); OpenAI structured outputs: "A schema may have up to 5000 object properties total, with up to 10 levels of nesting", "up to 1000 enum values across all enum properties", "Root objects must not be anyOf". ${DECISIONS} The composition beside properties, the undeclared required name and the anyOf beside a oneOf: ${DECIDED_0712}.`,
+      "For every JSON value given as a workflow output schema, validateJsonSchemaSubsetSchema(schema, { requireObjectSchema: true }) returns a result and never throws, gives the same verdict on every call in a process, and reports: anything but an object schema, $ref in a schema position (not in data or a property name), a root anyOf or oneOf, a node in a schema position that holds both anyOf and oneOf, an anyOf or oneOf beside properties whose branch declares properties (itself, through allOf or in a nested anyOf/oneOf) at any depth, an object the provider schema makes strict whose required list (its own, an allOf branch's, or that of an anyOf or oneOf branch beside it that declares no properties, nested ones included) names a property it does not declare, a $schema other than draft-07, dependentRequired, dependentSchemas, unevaluatedProperties or prefixItems in a schema position, more than 10 nested properties levels, more than 5,000 properties, more than 1,000 enum values, a schema more than 64 subschemas deep, and a schema the draft-07 meta-schema rejects. It accepts every other schema.",
+    authority: `jsonSchemaSubset.ts: the result type JsonSchemaSubsetValidationResult, the try/catch around compileSchema, "$ref is not supported in workflow schemas", "Schema is too deeply nested"; AGENTS.md ("never allowed to brick a workspace"); OpenAI structured outputs: "A schema may have up to 5000 object properties total, with up to 10 levels of nesting", "up to 1000 enum values across all enum properties", "Root objects must not be anyOf". ${DECISIONS} The composition beside properties, the undeclared required name and the anyOf beside a oneOf: ${DECIDED_0712}. The undeclared name a property-less branch requires: ${DECIDED_1012}.`,
     limits: `Nesting counts properties maps on a path, the root's own included. Enum values count every enum array in a schema position. $schema is read at the root only. The strict objects are those the sanitizer reaches through properties, items and anyOf/oneOf, allOf branches merged into their node; a branch beside an object that declares properties stays as written. A report is a rejection with at least one error that names a path and a message; the wording, and which path an error names, are not checked (${DECIDED_0712}). How many times Ajv checks a schema the gate accepts against the meta-schema is not checked: a repeat check of an accepted schema finds nothing, and a work bound counts no work inside Ajv (${DECIDED_0812}).`,
   },
   histories: {
