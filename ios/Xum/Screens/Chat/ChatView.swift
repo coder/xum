@@ -1374,6 +1374,8 @@ struct ChatView: View {
             Task { await store.dream() }
         case .refine(let apply)?:
             Task { await store.refine(apply: apply) }
+        case .goal(let command)?:
+            Task { await store.goal(command, typed: typed) }
         case .unavailable(let reason)?, .invalid(let reason)?:
             store.report(reason)
         }

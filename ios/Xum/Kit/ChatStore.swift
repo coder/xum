@@ -1597,6 +1597,17 @@ m.muxMetadata = meta?["muxMetadata"]
         }
     }
 
+    /// /goal asks the chat to open the Goal tab, with its completion summary editor for a bare
+    /// `/goal complete` (the web's OPEN_GOAL_TAB event).
+    struct GoalTabRequest: Equatable {
+        var id: Int
+        var completeInput: Bool
+    }
+
+    private(set) var goalTabRequest: GoalTabRequest?
+
+    func goal(_ command: SlashCommands.Goal, typed: String) async {}
+
     /// What /plan and /debug-llm-request open over the chat.
     enum CommandSheet: Identifiable, Equatable {
         case plan(title: String, content: String)

@@ -218,6 +218,16 @@ nonisolated enum SlashCommands {
         case dream
         /// `apply` approves the staged proposal the chat shows.
         case refine(apply: Bool)
+        case goal(Goal)
+    }
+
+    /// The registry's goal-* commands.
+    enum Goal: Equatable, Sendable {
+        case show, pause, resume, clear
+        case complete(summary: String?)
+        case budget(cents: Int)
+        /// A nil budget or turn cap was not typed: the goal defaults decide it.
+        case set(objective: String, budgetCents: Int?, turnCap: Int?)
     }
 
     static func missingArgs(_ command: String, usage: String) -> Command {
