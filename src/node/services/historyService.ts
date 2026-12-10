@@ -106,6 +106,7 @@ import {
   type SendIdentity,
 } from "./sendIds";
 import { log } from "./log";
+import { dropBridgeCallsOfMessages } from "./xumToolBridge/bridgeCallLog";
 import { getTokenizerForModel } from "@/node/utils/main/tokenizer";
 import { KNOWN_MODELS } from "@/common/constants/knownModels";
 import { safeStringifyForCounting } from "@/common/utils/tokens/safeStringifyForCounting";
@@ -5836,6 +5837,7 @@ export class HistoryService {
           this.sequenceCounters.set(workspaceId, nextSeq);
 
           await this.retirePartialOfRemovedRowsUnlocked(workspaceId, removedMessages);
+          await this.dropBridgeCallsOfRemovedRows(workspaceId, removedMessages);
 
           return Ok({ removedMessages });
         } catch (error) {
@@ -5958,12 +5960,24 @@ export class HistoryService {
       this.sequenceCounters.set(workspaceId, nextSeq);
 
       await this.retirePartialOfRemovedRowsUnlocked(workspaceId, removedMessages);
+      await this.dropBridgeCallsOfRemovedRows(workspaceId, removedMessages);
 
       return Ok({ removedMessages });
     } catch (error) {
       const message = getErrorMessage(error);
       return Err(`Failed to truncate history: ${message}`);
     }
+  }
+
+  /** The `xum tool` calls of removed rows go with them (bash-only side log; never throws). */
+  private async dropBridgeCallsOfRemovedRows(
+    workspaceId: string,
+    removedMessages: readonly MuxMessage[]
+  ): Promise<void> {
+    await dropBridgeCallsOfMessages(
+      this.getSessionDir(workspaceId),
+      new Set(removedMessages.map((message) => message.id))
+    );
   }
 
   /**
@@ -6099,6 +6113,7 @@ export class HistoryService {
             }
             await this.rewriteHistoryFilesUnlocked(workspaceId, null, null);
             this.sequenceCounters.set(workspaceId, reservedNext);
+            await this.dropBridgeCallsOfRemovedRows(workspaceId, messages);
             return Ok(allSequences);
           }
 
@@ -6162,6 +6177,7 @@ export class HistoryService {
             ).advanceGenerationUnderHistoryLock();
             await this.rewriteHistoryFilesUnlocked(workspaceId, null, null);
             this.sequenceCounters.set(workspaceId, reservedNext);
+            await this.dropBridgeCallsOfRemovedRows(workspaceId, messages);
             return Ok(allSequences);
           }
 
@@ -6256,6 +6272,7 @@ export class HistoryService {
             "next history sequence counter after truncateHistory must be a non-negative integer"
           );
           this.sequenceCounters.set(workspaceId, nextSeq);
+          await this.dropBridgeCallsOfRemovedRows(workspaceId, deletedMessages);
 
           return Ok(deletedSequences);
         } catch (error) {

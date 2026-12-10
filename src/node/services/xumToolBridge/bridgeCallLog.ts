@@ -81,6 +81,8 @@ const OpenCallSchema = z.object({
   toolName: z.string().min(1),
   input: z.unknown(),
   work: StartedWorkSchema.nullable(),
+  /** A shutdown already ended the call; the next start only tells its workspace. */
+  endedByShutdown: z.boolean().optional(),
 });
 export type OpenBridgeCall = z.infer<typeof OpenCallSchema>;
 
@@ -109,8 +111,14 @@ type RowBody =
 /** Writes the side log of every workspace in one sessions folder. */
 export class BridgeCallLog {
   private readonly journals = new Map<string, Journal<BridgeCallRow>>();
+  private shuttingDown = false;
 
   constructor(private readonly sessionsDir: string) {}
+
+  /** From now on a blocking call that fails was ended by the shutdown: its record stays. */
+  beginShutdown(): void {
+    this.shuttingDown = true;
+  }
 
   sessionDir(workspaceId: string): string {
     return path.join(this.sessionsDir, workspaceId);
@@ -131,14 +139,25 @@ export class BridgeCallLog {
     body: { input: unknown; output: unknown; ui_only: unknown; ok: boolean }
   ): Promise<void> {
     await this.append(key, { kind: "end", ...body });
-    await nodeSessionFiles.promises
-      .rm(openCallPath(this.sessionDir(key.workspaceId), key.callId), { force: true })
-      .catch((error: unknown) => {
-        log.warn("[xum-tool-bridge] could not remove an open-call record", {
-          workspaceId: key.workspaceId,
-          error: getErrorMessage(error),
-        });
+    const file = openCallPath(this.sessionDir(key.workspaceId), key.callId);
+    const record = this.shuttingDown && !body.ok ? await readOpenCall(file, false) : null;
+    if (record !== null) {
+      // The next start owes the workspace a notice of what the shutdown ended.
+      await this.writeOpenCall({ ...record, endedByShutdown: true });
+      return;
+    }
+    await this.forgetOpenCall(key);
+  }
+
+  /** Drops a call's open-call record: nothing is owed for it any more. */
+  async forgetOpenCall(key: Pick<BridgeCallKey, "workspaceId" | "callId">): Promise<void> {
+    const file = openCallPath(this.sessionDir(key.workspaceId), key.callId);
+    await nodeSessionFiles.promises.rm(file, { force: true }).catch((error: unknown) => {
+      log.warn("[xum-tool-bridge] could not remove an open-call record", {
+        workspaceId: key.workspaceId,
+        error: getErrorMessage(error),
       });
+    });
   }
 
   /** The open-call records of every workspace: the calls no end row closed yet. */
@@ -212,16 +231,16 @@ async function readdirOrEmpty(dir: string): Promise<string[]> {
   }
 }
 
-async function readOpenCall(file: string): Promise<OpenBridgeCall | null> {
+async function readOpenCall(file: string, warn = true): Promise<OpenBridgeCall | null> {
   try {
     const parsed = OpenCallSchema.safeParse(
       JSON.parse(await nodeSessionFiles.promises.readFile(file, "utf8"))
     );
     if (parsed.success) return parsed.data;
   } catch {
-    // Unreadable: treated as malformed below.
+    // Missing or unreadable: no record.
   }
-  log.warn("[xum-tool-bridge] skipping a malformed open-call record", { file });
+  if (warn) log.warn("[xum-tool-bridge] skipping a malformed open-call record", { file });
   return null;
 }
 
@@ -267,6 +286,8 @@ export async function dropBridgeCallsOfMessages(
 ): Promise<void> {
   if (removedMessageIds.size === 0) return;
   const file = logPath(sessionDir);
+  // Most workspaces never call `xum tool`: no log, no lock file.
+  if ((await nodeSessionFiles.promises.stat(file).catch(() => null)) === null) return;
   try {
     await using _lock = await nodeSessionLocks.acquireProcessFileLock({
       lockPath: `${file}.lock`,

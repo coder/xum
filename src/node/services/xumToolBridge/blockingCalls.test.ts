@@ -28,9 +28,10 @@ const WORKSPACE = "ws-blocking";
 
 /** What the stand-ins did, by the prompt or script each call named. */
 const stopped: string[] = [];
-const reports = new Map<string, PromiseWithResolvers<string>>();
+type Resolvers = ReturnType<typeof Promise.withResolvers<string>>;
+const reports = new Map<string, Resolvers>();
 
-function reportFor(name: string): PromiseWithResolvers<string> {
+function reportFor(name: string): Resolvers {
   let report = reports.get(name);
   if (report === undefined) {
     report = Promise.withResolvers<string>();
@@ -75,7 +76,11 @@ const workflowRun = tool({
 const notify = tool({
   description: "Shows a notification.",
   inputSchema: z.object({ title: z.string() }),
-  execute: ({ title }) => ({ success: true, title, ui_only: { notify: { notifiedVia: "browser" } } }),
+  execute: ({ title }) => ({
+    success: true,
+    title,
+    ui_only: { notify: { notifiedVia: "browser" } },
+  }),
 });
 
 let home: DisposableTempDir;

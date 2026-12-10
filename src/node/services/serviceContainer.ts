@@ -9,6 +9,10 @@ import {
   replayPendingArtifactInteractions,
 } from "@/node/services/artifactInteractions";
 import { log } from "@/node/services/log";
+import { getErrorMessage } from "@/common/utils/errors";
+import { isWorkspaceTurnTaskId } from "@/node/services/taskHandleStore";
+import { interruptWorkflowRun } from "@/node/services/workflows/WorkflowService";
+import { endBridgeCallsLeftOpen } from "@/node/services/xumToolBridge/bridgeRestart";
 import { installBrotliResponseGuard } from "@/node/utils/network/brotliResponseGuard";
 import type { Config, ConfigStores, WorkspaceSessionLocator } from "@/node/config";
 import type { FileLeaseManager, ProvidersConfigStore, SecretsStore } from "@/node/config";
@@ -317,6 +321,8 @@ export class ServiceContainer {
   // Settles when the latest task recovery run settles, even one the startup bound abandoned:
   // housekeeping and the periodic services must not overlap the recovery transitions.
   private taskRecoverySettled: Promise<void> = Promise.resolve();
+  /** The wake text of each workspace whose blocking `xum tool` calls the restart ended. */
+  private bridgeRestartNotices = new Map<string, string>();
 
   /**
    * The in-flight (or completed) `dispose()` teardown. Every caller shares it,
@@ -495,6 +501,15 @@ export class ServiceContainer {
       run: () => this.agentSandbox.start(),
       bestEffort: true,
     },
+    // Before task recovery, so a child that a blocking `xum tool` call started (bash-only) is
+    // stopped instead of re-driven: the call's CLI lost the bridge with the old process.
+    {
+      name: "xumToolBridge.endCallsLeftOpen",
+      run: async () => {
+        this.bridgeRestartNotices = await this.endBridgeCallsLeftOpen();
+      },
+      bestEffort: true,
+    },
     // Best-effort: a slow or failing recovery (e.g. a large instance re-launching many tasks)
     // must not keep the server from starting, and a fatal timeout crash-loops under a supervisor
     // that restarts xum, re-driving the same partial recovery each time. The listener still waits
@@ -671,6 +686,12 @@ export class ServiceContainer {
       log.info("[startup] Startup housekeeping cancelled by dispose before periodic services");
       return;
     }
+    // After chat recovery: each notice waits for its workspace to be idle, then wakes it once.
+    void Promise.all(
+      [...this.bridgeRestartNotices].map(([workspaceId, text]) =>
+        this.workspaceService.sendRestartNotice(workspaceId, text)
+      )
+    );
 
     const idleCompactionStartedAt = Date.now();
     // Start idle compaction checker
@@ -753,6 +774,32 @@ export class ServiceContainer {
     }
     log.info("[startup] ServiceContainer housekeeping settled", {
       durationMs: Date.now() - housekeepingStartedAt,
+    });
+  }
+
+  /** Ends the blocking `xum tool` calls the previous process left open (bridgeRestart.ts). */
+  private endBridgeCallsLeftOpen(): Promise<Map<string, string>> {
+    const sideLog = this.xumToolBridge.sideLog;
+    if (sideLog === null) return Promise.resolve(new Map());
+    return endBridgeCallsLeftOpen({
+      sideLog,
+      stopTask: async (workspaceId, taskId) => {
+        const stopped = isWorkspaceTurnTaskId(taskId)
+          ? await this.workspaceTurnManager.interruptWorkspaceTurn(workspaceId, taskId)
+          : await this.taskService.stopDescendantAgentTask(workspaceId, taskId);
+        if (!stopped.success) log.debug("[startup] bridged task already ended", { taskId });
+      },
+      interruptRun: async (workspaceId, runId) => {
+        await interruptWorkflowRun(this.toORPCContext(), { workspaceId, runId }).catch(
+          (error: unknown) => {
+            // A run that already ended cannot be interrupted, and needs not be.
+            log.debug("[startup] bridged workflow run not interrupted", {
+              runId,
+              error: getErrorMessage(error),
+            });
+          }
+        );
+      },
     });
   }
 
@@ -952,6 +999,8 @@ export class ServiceContainer {
     shutdownStep("backgroundProcessManager.beginShutdown", () =>
       this.backgroundProcessManager.beginShutdown()
     );
+    // Blocking `xum tool` calls that the teardown ends keep their records for the restart notice.
+    shutdownStep("xumToolBridge.beginShutdown", () => this.xumToolBridge.beginShutdown());
     // Background startup housekeeping (server mode) must not start periodic services or keep
     // issuing work against the services torn down below. Its steps only observe the abort at
     // their boundaries, so give the one in flight a bounded chance to settle first.

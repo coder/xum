@@ -117,8 +117,10 @@ describe("bridged task", () => {
 describe("bridged task_send_message", () => {
   function setup(params: { descendant: boolean }) {
     const report = Promise.withResolvers<{ reportMarkdown: string; title?: string }>();
-    const release = mock(() => undefined);
-    const holdNextAgentReport = mock(() => ({ report: report.promise, release }));
+    const holdNextAgentReport = mock(() => ({
+      report: report.promise,
+      release: (): void => undefined,
+    }));
     const sendAgentTreeMessage = mock(() =>
       Promise.resolve(
         Ok({

@@ -67,6 +67,7 @@ import { Ok, Err } from "@/common/types/result";
 import { askUserQuestionManager } from "@/node/services/askUserQuestionManager";
 import { delegatedToolCallManager } from "@/node/services/delegatedToolCallManager";
 import { log } from "@/node/services/log";
+import { BRIDGE_CALL_LOG_FILE } from "@/node/services/xumToolBridge/bridgeCallLog";
 import {
   isSessionTapeReplayMode,
   SESSION_TAPE_REPLAY_READ_ONLY_MESSAGE,
@@ -14071,6 +14072,9 @@ export class WorkspaceService
           // Preserve the enabled/disabled toggle when forking so the fork
           // behaves identically to its source from the very first turn.
           ADDITIONAL_SYSTEM_CONTEXT_DISABLED_FILENAME,
+          // The `xum tool` calls of the copied bash calls; a fork at a message then drops the
+          // calls of the messages it cuts (HistoryService.truncateAfterMessage).
+          BRIDGE_CALL_LOG_FILE,
         ] as const;
         for (const fileName of sessionFiles) {
           await copyIfExists(
@@ -17682,6 +17686,34 @@ export class WorkspaceService
   async waitForIdle(workspaceId: string): Promise<void> {
     const session = this.sessions.get(workspaceId.trim());
     await session?.waitForIdle();
+  }
+
+  /**
+   * One synthetic wake that tells a workspace what a Xum restart ended for it (bash-only `xum
+   * tool` calls left open). Sent once the workspace is idle; logged and dropped when it cannot be
+   * sent (no send settings, archived, or a new turn took the idle slot first).
+   */
+  async sendRestartNotice(workspaceId: string, text: string): Promise<void> {
+    try {
+      await this.waitForIdleAndNoQueuedMessages(workspaceId);
+      const options =
+        (await this.getDelegatedTurnContinuationSendOptions(workspaceId)) ??
+        (await this.getWorkflowContinuationSendOptions(workspaceId));
+      if (options == null) throw new Error("no send settings to wake it with");
+      const sent = await this.sendMessage(workspaceId, text, options, {
+        acceptanceOrigin: "automatic",
+        agentInitiated: true,
+        requireIdle: true,
+        skipAutoResumeReset: true,
+        synthetic: true,
+      });
+      if (!sent.success) throw new Error(JSON.stringify(sent.error));
+    } catch (error) {
+      log.warn("[xum-tool-bridge] could not send a restart notice", {
+        workspaceId,
+        error: getErrorMessage(error),
+      });
+    }
   }
 
   async waitForIdleAndNoQueuedMessages(workspaceId: string): Promise<void> {

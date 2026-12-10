@@ -152,7 +152,11 @@ export const BRIDGE_OPS: Readonly<Record<string, BridgeOp>> = {
 /** Calls that wait on a child task or a workflow run: they also get a start row and a record. */
 const BLOCKING_TOOLS: ReadonlySet<string> = new Set(["task", "task_send_message", "workflow_run"]);
 
-function liveRecord(key: BridgeCallKey, input: unknown, processId: string | null): BridgeCallRecord {
+function liveRecord(
+  key: BridgeCallKey,
+  input: unknown,
+  processId: string | null
+): BridgeCallRecord {
   return {
     callId: key.callId,
     messageId: key.messageId,
@@ -283,7 +287,8 @@ export class XumToolBridgeService {
 
   constructor(private readonly options: XumToolBridgeServiceOptions) {
     this.ops = new Map(Object.entries(options.ops ?? BRIDGE_OPS));
-    this.sideLog = options.sessionsDir !== undefined ? new BridgeCallLog(options.sessionsDir) : null;
+    this.sideLog =
+      options.sessionsDir !== undefined ? new BridgeCallLog(options.sessionsDir) : null;
   }
 
   forTurn(turn: XumToolBridgeTurn): TurnBridge {
@@ -309,7 +314,16 @@ export class XumToolBridgeService {
     this.tokens.revokeProcess(workspaceId, processId);
   }
 
+  /**
+   * Shutdown began: the blocking calls it ends (their CLI processes die with the streams and
+   * background processes) keep their open-call records, so the next start tells each workspace.
+   */
+  beginShutdown(): void {
+    this.sideLog?.beginShutdown();
+  }
+
   async stop(): Promise<void> {
+    this.beginShutdown();
     this.stopped = true;
     this.tokens.revokeAll();
     const server = this.server;
