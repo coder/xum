@@ -238,6 +238,11 @@ struct ThinkingControl: View {
         if next != level { thinking = next }
     }
 
+    /// The slider's touch ended. SwiftUI's Slider calls its setter only when the value changes,
+    /// so a tap on the thumb that leaves it in place reaches only this.
+    func sliderEditingChanged(_ editing: Bool) {
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack {
@@ -252,7 +257,7 @@ struct ThinkingControl: View {
                         set: { value in
                             pick(allowed[min(max(Int(value.rounded()), 0), allowed.count - 1)])
                         }
-                    ), in: 0...Double(allowed.count - 1), step: 1)
+                    ), in: 0...Double(allowed.count - 1), step: 1, onEditingChanged: sliderEditingChanged)
                     .tint(XumColor.contentPrimary)
                     .accessibilityLabel("Thinking")
                     .accessibilityValue(level.label)

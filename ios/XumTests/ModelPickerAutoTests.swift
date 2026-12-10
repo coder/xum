@@ -112,4 +112,20 @@ struct ModelPickerAutoTests {
         #expect(writes == [.low])
         #expect(picks == 2)
     }
+
+    /// Issue #8515: a tap on the slider's thumb that does not move it never reaches the Slider's
+    /// setter, yet the web marks a pick of the shown level. The touch's end marks it.
+    @Test func aSliderTouchThatLeavesTheLevelMarksThePickWhenItEnds() {
+        var stored: ThinkingLevel = .high
+        var writes: [ThinkingLevel] = []
+        var picks = 0
+        let control = ThinkingControl(modelId: "openai:gpt-6.2-sol",
+                                      thinking: Binding(get: { stored }, set: { stored = $0; writes.append($0) }),
+                                      onPick: { picks += 1 })
+        control.sliderEditingChanged(true)
+        #expect(picks == 0, "the touch has not ended yet")
+        control.sliderEditingChanged(false)
+        #expect(picks == 1)
+        #expect(writes.isEmpty, "the level stays")
+    }
 }
