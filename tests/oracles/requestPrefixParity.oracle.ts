@@ -192,8 +192,10 @@
  *   a text the step relabels must go inline (observed: the AI SDK references a text part only
  *   while it carries its itemId).
  *   Without server-side storage (`store: false`) the AI SDK sends them inline, an earlier step's
- *   reasoning item with its id (observed), a form the API accepts (observed: every in-turn
- *   request of such a turn sends it in production), so the rebuild owes that id.
+ *   reasoning item with its id (observed); the rebuild sends it without. A live check showed
+ *   both forms read the same cache entry and the API accepts both
+ *   (tests/fixtures/openai/store-false-reasoning-id-cache.json), so L1 and L3 read such an item
+ *   without its id (readReasoningId) and L2 holds the turn's requests to the form they sent.
  * - OpenAI rejects a reasoning item replayed without its following item with a 400 (reported in
  *   vercel/ai#7099 and OpenAI community threads, not in OpenAI's documentation), so the rebuild
  *   drops a reasoning-only reply (decision P-DQ4). Like an empty reply, it leaves nothing on its
@@ -341,6 +343,7 @@ const DECISIONS = [
   `${DECISION_R7}: (F8c, Option A) a reply of which the thinking-off request sends nothing counts as an empty reply in that request; class 5 covers the rows that meet; no \`[CONTINUE]\` follows (the row is gone).`,
   `${DECISION_R7}: (F6 / 5b, Option A) class 5's "empty reply" includes a whitespace-only reply (no thinking, no calls).`,
   `${DECISION_R7}: (J1, Option A) the agent switch note goes before the send's user row when the request ends with that row; otherwise it follows the newest row (one write records note and context block).`,
+  `${DECISION_R7}: (store=false, Option B) the normalization lists of L1 and L3 include an OpenAI reasoning item's id on a request without server-side storage (store=false, including Codex OAuth's forced store=false), after a live check like D12's (tests/fixtures/openai/store-false-reasoning-id-cache.json: on gpt-6-luna with store=false, the next turn's request read all but 3 tokens of the turn's last request from the cache with the ids and without them, in each of 8 chats, and the API accepted both forms).`,
   `${DECISION_R7}: (L7, round 8, Option A) ${L7_RULE} The oracle generates a switched final wake (OpenAI after Anthropic turns); L1-L3 state the switched wake as outside their one-client domain.`,
 ].join(" ");
 const SCOPE =
@@ -1003,7 +1006,7 @@ const STATES = {
     plan.wire === "openai" &&
     plan.thinking &&
     after(plan, (previous, turn) => !previous.thinking && turn.thinking),
-  // The next request sends the step's reasoning item inline with its id (sentForm).
+  // The next request of the turn sends the step's reasoning item inline with its id (sentForm).
   "a reasoning step on OpenAI without server-side storage": (plan: Plan) =>
     plan.wire === "openai" &&
     !plan.store &&
@@ -3195,7 +3198,7 @@ oracleProperty({
   ],
   law: {
     statement:
-      'For every chat and every rebuild point (next user message, resume after Stop, reload, retry after a provider error), the first request rebuilt from chat.jsonl starts with the bytes of the last request the turn sent plus that step\'s response (after a short fixed normalization list: cache-marker positions, Anthropic `caller: {type:"direct"}`, and the OpenAI reference form per D12), and then adds only new content.',
+      "For every chat and every rebuild point (next user message, resume after Stop, reload, retry after a provider error), the first request rebuilt from chat.jsonl starts with the bytes of the last request the turn sent plus that step's response (after a short fixed normalization list: cache-marker positions, Anthropic `caller: {type:\"direct\"}`, the OpenAI reference form per D12, and an OpenAI reasoning item's id on a request without server-side storage (store=false, including Codex OAuth's forced store=false)), and then adds only new content.",
     authority: `The contract texts, cited by symbol: anthropicThinkingReplay.ts, markAnthropicThinkingStrip's doc ("the next turn's rebuild sends the bytes the turn sent"); providerOutputSanitization.ts, sanitizeUnknownForProviderOutput's doc ("The next turn must repeat the exact bytes the previous turn's steps sent"); promptCachePrefix.inTurnVsRebuild.test.ts, expectNextTurnExtendsLastStep's doc ("the next turn's first request repeats the previous turn's LAST step request ... then appends"); internalToolResultFields.ts, readModelOnlyToolNotifications's doc ("the next turn must resend the tool_result bytes the in-turn step sent"); mcpModelOutput.ts, prepareMcpReplay's doc ("convert MCP and thrown-tool results the way their in-turn step did"); messagePipeline.ts, convertMessagesForProvider's preserved-thinking comment ("Removed blocks must never come back"). ${DECISIONS}`,
     limits: `${SCOPE} ${ONE_CLIENT} ${CLASS_LIMITS} Its domain excludes a row an older build wrote with a tool payload deeper than MAX_TOOL_PAYLOAD_JSON_DEPTH: every rebuild sends the rejection text in that payload's place, not the bytes that build sent, and L6 covers it (${DECISION}, D4). A turn's new content is its last response, a result for each call a Stop left running (the failed result INTERRUPTED_TOOL_RESULT, ${DECISION_Q}, Q3c) beside the result of each call of that step that returned before it (owed by the call it answers: no request carried it, and what a tool's result looks like is the tool's) and the row of their media, and the rows that start the next turn: its user row, or the [CONTINUE] row a resume adds (AgentSession's after a complete reply, addInterruptedSentinel's after a row StreamManager left partial), and the turn's new MCP Apps context block. Decision 10 keeps a block on the user row it first rode on, so a context the view left unchanged adds none. By L1, a block a request adds where its rows already went out (a retry of a user row, a resume after a reply, a retry of a resume) goes after the bytes the last request sent, and every later rebuild repeats it there. ${Q10A} ${Q10B} ${EXCEPTIONS} ${NOT_GENERATED}`,
   },
@@ -3394,8 +3397,8 @@ oracleProperty({
         editSent(trace, 1, 0, (body) => dropBlocks(body, (block) => block.type === "reasoning")),
     },
     {
-      // The rebuild before the fix: an OpenAI reasoning item always lost its id.
-      name: "the rebuild without server-side storage drops a reasoning item's id",
+      // The store=false normalization reads the id alone: the content next to it still counts.
+      name: "the rebuild without server-side storage keeps the id but changes the reasoning next to it",
       law: "the next request repeats the last one",
       history: {
         constructed: "OpenAI reasoning steps without server-side storage, then a message",
@@ -3405,7 +3408,11 @@ oracleProperty({
           replaceBlocks(
             body,
             (block) => block.type === "reasoning",
-            ({ id: _id, ...rest }) => rest
+            (block) => ({
+              ...block,
+              id: "rs_kept",
+              encrypted_content: `${String(block.encrypted_content)}-changed`,
+            })
           )
         ),
     },
@@ -3623,7 +3630,7 @@ oracleProperty({
   ],
   law: {
     statement:
-      "For every rebuild, each step the turn ran is one assistant message with its text, thinking and calls in the order produced; each call has exactly one result right after its message, with the same content and the same error flag the turn sent (a call a Stop left running: a failed result that says it was interrupted); no turn vanishes; two user rows stay two (on Anthropic separate blocks, see D5; on OpenAI separate input items, see F4).",
+      "For every rebuild, each step the turn ran is one assistant message with its text, thinking and calls in the order produced; each call has exactly one result right after its message, with the same content and the same error flag the turn sent (a call a Stop left running: a failed result that says it was interrupted); no turn vanishes; two user rows stay two (on Anthropic separate blocks, see D5; on OpenAI separate input items, see F4); an OpenAI reasoning item's id on a request without server-side storage (store=false, including Codex OAuth's forced store=false) is not compared.",
     authority: `The provider documents that tool results answer the calls of the message right before them, and thinking blocks go back unmodified (Anthropic tool use and extended thinking pages). ${DECISIONS}`,
     limits: `${SCOPE} ${ONE_CLIENT} ${CLASS_LIMITS} A result's content is the one the turn sent, read from the turn's requests; the model does not say what a tool's result looks like. A call of the step a Stop came during that returned before it (a step's calls run one at a time, withSequentialExecution) has a result no request carried, so it is judged by the call it answers here, and its bytes by L1 on every later rebuild. A call a Stop left running has no result any request sent: the model owes INTERRUPTED_TOOL_RESULT in the form the AI SDK writes a tool's error text (Anthropic: the text with \`is_error: true\`; OpenAI: \`{"error": text}\` as the output; observed in @ai-sdk/anthropic and @ai-sdk/openai and in the request bodies here; ${DECISION_Q}, Q3c). ${Q10A} ${EXCEPTIONS} ${NOT_GENERATED}`,
   },
@@ -3635,6 +3642,23 @@ oracleProperty({
   check: checkConversation,
   timeout: 300_000,
   calibrations: [
+    {
+      // The store=false normalization reads the id alone: the thinking still goes back as sent.
+      name: "the rebuild without server-side storage changes a reasoning item's encrypted content",
+      law: "the model sees the same conversation",
+      history: {
+        constructed: "OpenAI without server-side storage: a Stop after reasoning, then resume",
+      },
+      corrupt: (trace) =>
+        editSent(trace, 1, 0, (body) =>
+          rewrite(
+            body,
+            (block) => block.type === "reasoning",
+            "encrypted_content",
+            (content) => `${content}-changed`
+          )
+        ),
+    },
     {
       name: "the rebuild replays a result with other content",
       law: "the model sees the same conversation",

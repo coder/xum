@@ -1281,6 +1281,25 @@ export function readItemReferences(plan: Plan, entries: readonly Entry[]): Entry
   );
 }
 
+/**
+ * Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-10 (store=false normalization, Option
+ * B): L1 and L3 do not compare an OpenAI reasoning item's id on a request without server-side
+ * storage (store=false, including Codex OAuth's forced store=false), on the owed side and the
+ * rebuild alike. Within a turn the AI SDK sends an earlier step's reasoning item inline with the
+ * id it streamed (sentForm, which L2 judges); the rebuild sends it without. A live check on
+ * 2026-12-10 showed the two render the same tokens: after a two-step gpt-6-luna turn with
+ * store=false, the next turn's request read all but 3 tokens of the turn's last request from the
+ * cache with the ids and without them, whichever went first, and the other form then read the
+ * first one's entry the same way, in each of 8 chats; the API answered all 32 requests with a 200
+ * (tests/fixtures/openai/store-false-reasoning-id-cache.json). Only the id: the item's encrypted
+ * content and summary still count.
+ */
+function readReasoningId(plan: Plan, entry: Entry): Entry {
+  if (plan.wire !== "openai" || plan.store || entry.type !== "reasoning") return entry;
+  const { id: _id, ...rest } = entry;
+  return rest;
+}
+
 /** The entries of one captured request body. */
 export function entriesOf(wire: Wire, body: unknown): Entry[] {
   if (!isRecord(body)) return [];
@@ -1551,7 +1570,8 @@ function openaiItems(step: PlanStep): { id: string; entry: Entry }[] {
 /**
  * A step's entries as requests send them. Without server-side storage (Plan.store false) the AI
  * SDK sends an earlier step's reasoning item inline with the id it streamed (observed), and every
- * later request owes the same bytes (L1).
+ * later request of the turn owes the same bytes (L2); L1 and L3 read it without its id
+ * (readReasoningId).
  */
 function sentForm(plan: Plan, step: PlanStep, entries: Entry[]): Entry[] {
   if (plan.wire !== "openai" || plan.store) return entries;
@@ -2852,8 +2872,15 @@ function checkRebuilds(
     }
     const allowed = owedSince(plan, expected, seenValues, fromOf(index), index, sentStarts);
     if (typeof allowed === "string") return violation(`turn ${index}: sent`, allowed, law);
-    const actual = entriesOf(plan.wire, first);
-    const { member, verdict } = matchAllowed(`turn ${index}: sent`, law, actual, allowed);
+    // Both sides read a reasoning item without the id store=false leaves uncompared.
+    const read = (entry: Entry) => readReasoningId(plan, entry);
+    const actual = entriesOf(plan.wire, first).map(read);
+    const { member, verdict } = matchAllowed(
+      `turn ${index}: sent`,
+      law,
+      actual,
+      allowed.map((owed) => owed.map((item) => ({ ...item, entry: read(item.entry) })))
+    );
     if (verdict) return verdict;
     sentStarts.push(startOwed(plan, expected, index)[member]);
   }

@@ -1,0 +1,699 @@
+{
+  "about": "Live check for the store=false reasoning id normalization of tests/oracles/requestPrefixParity.oracle.ts (L1, L3; 2026-12-10): with OpenAI Responses storage off, the AI SDK sends an earlier step's reasoning item inline with its id within a turn; a next-turn request that sends the same items without the ids (Xum's rebuild) reads the cache entry the turn wrote as well as the form with ids, and the API accepts both. Recorded request bodies (no headers) and response usage of one chat; allRuns lists every chat's usage. The developer message is stored once under `system`, and each body names it by sha256.",
+  "model": "gpt-6-luna",
+  "route": "OpenAI Responses through the workspace AI gateway, store: false, prompt_cache_key per chat",
+  "sdk": {
+    "ai": "7.0.172",
+    "@ai-sdk/openai": "4.0.117"
+  },
+  "system": {
+    "sha256": "b1acbc9560cfe8561664c99d63f8614b6a57504e901a2835e409eac07ffa7840",
+    "firstLine": "Session SF-1796930549959-85iy5b. You are a terse weather assistant.",
+    "line": "Guideline {i}: when a question mentions region {i}, prefer metric units, cite the lookup tool, and keep the answer under twenty words.",
+    "lines": "1..140",
+    "joinedWith": "\\n"
+  },
+  "exchanges": [
+    {
+      "request": "in-turn step 1",
+      "status": 200,
+      "body": {
+        "model": "gpt-6-luna",
+        "input": [
+          {
+            "role": "developer",
+            "content": {
+              "$system": "b1acbc9560cfe8561664c99d63f8614b6a57504e901a2835e409eac07ffa7840"
+            }
+          },
+          {
+            "role": "user",
+            "content": [
+              {
+                "type": "input_text",
+                "text": "First write the word Checking. Then find the smallest prime p > 50 such that p+2 and p+6 are also prime; if p mod 4 is 1 the city is Lisbon, otherwise Oslo. Call lookup_weather for that city, and answer in one sentence."
+              }
+            ]
+          }
+        ],
+        "store": false,
+        "include": ["reasoning.encrypted_content"],
+        "prompt_cache_key": "mux-v1-livesf-SF-1796930549959-85iy5b",
+        "truncation": "disabled",
+        "reasoning": {
+          "effort": "high",
+          "summary": "detailed"
+        },
+        "tools": [
+          {
+            "type": "function",
+            "name": "lookup_weather",
+            "description": "Look up the current weather for a city.",
+            "parameters": {
+              "$schema": "http://json-schema.org/draft-07/schema#",
+              "type": "object",
+              "properties": {
+                "city": {
+                  "type": "string"
+                }
+              },
+              "required": ["city"],
+              "additionalProperties": false
+            },
+            "strict": false
+          }
+        ],
+        "tool_choice": "auto"
+      },
+      "usage": {
+        "input_tokens": 4327,
+        "input_tokens_details": {
+          "cache_write_tokens": 4324,
+          "cache_write_tokens_details": {
+            "ttl_12h_tokens": 0,
+            "ttl_30m_tokens": 4324
+          },
+          "cached_tokens": 0
+        },
+        "output_tokens": 191,
+        "output_tokens_details": {
+          "reasoning_tokens": 162
+        },
+        "total_tokens": 4518
+      }
+    },
+    {
+      "request": "in-turn step 2",
+      "status": 200,
+      "body": {
+        "model": "gpt-6-luna",
+        "input": [
+          {
+            "role": "developer",
+            "content": {
+              "$system": "b1acbc9560cfe8561664c99d63f8614b6a57504e901a2835e409eac07ffa7840"
+            }
+          },
+          {
+            "role": "user",
+            "content": [
+              {
+                "type": "input_text",
+                "text": "First write the word Checking. Then find the smallest prime p > 50 such that p+2 and p+6 are also prime; if p mod 4 is 1 the city is Lisbon, otherwise Oslo. Call lookup_weather for that city, and answer in one sentence."
+              }
+            ]
+          },
+          {
+            "type": "reasoning",
+            "id": "rs_03307db97bc1dade016b1afbf6f18487d287ae3e7908d6835f",
+            "encrypted_content": "gAAAAABrGvv5Ee4buqE0LouLQh2NWxx-0PmVD_cqqVoaPkTMs5CSkeGYCpOeagr46CiFqQlUYUZict-lKm40ypooY5byl9OefCXmboolrB1upRGraw2hieASfkHFuIvnoewErTDcWTMwU4E3NpvxxTNmpd7xrK_L2_vUicyttqvRZkb7OPWskWO7svIvwc6B76VWOZGbyDJBqRHAhnmnvW-IUdS6vudxxUQNdQBjV3lXRBvlb1fPZzROrPDlIBF7SgrokQmIvoDlkRrz8_B8eRY6rWYutDTFdv6Fgyz4Cdhnbvfxq6jal8K5TRZ_LtfJsAha7KsRLdqJq6BQ49Ba6PYB4BOtkqdFZhcbSiwq44Ewh1_h_SEXVGgpulXmsTVEY6XKpOZMel7avrxOWTF7gUm3V66rpvYfQ2nyIKsTlQzlMmFv9A7OFDCFK4XX6itjc5-icn-nmmyysd8d1q56f2QwjvhgRFra9yh1OgJPBRSdviwcKa-NQVx5mJFVadf6krcuDJZy_qLAloADbxDUb4cBftWF48RM3yPK6-36Kzowk-0L6MMBNLAhMY_pQnW3GXh0C0phd5SonqpB0ZdJ23SbbqkTck1L5FoCSyjhZsjZZm1LODr0q22NS2yWmvoi1HiMR6tkB1LEEmWDWkYenkPCp70c4OQOp7oUgN6Tnyb2_J9MqX_gf__HfXOg4EvXkYMSpKXjyRF3cfsEx7eFt1HGeOrU_SLxh-rNjfz4LUG4AoydKPr_E9RISVMSUZDLW1_D_63w09fRypPs_zTK_NhRbQnMEDTNrHSY5lntb2Y1Y6q6HsatD-nQXg59jBXuYzbutjvg7X976lMYhlx81YffClMM43oe2CfrMBmOc1RavKoTfRXGO9fWsrzDB3ICuyoofJlEoZkuDiwfOqL-wJyHBLGgktxwURo04-yCmD3NSuFmSCSlY5SRnDus4Y3rv30WPcxS4I4MNwrgeKJwwxCgRju61s2cFUh132bfOMIvNj71KLfZPsKAT0882uEMbwogqIu2DgD0mOo20FZUr-6nCIU-KFUietxRCEEjdo36Gbx-FJY0mJC_uXEUEuDa5yUhU5HtPx3MbgHdwgXuIOzy-6N3j8JNFSAHWv0tt4mgQ-Y7M8MR-S886Wi5DebTSDKHKhsMUKFR-HU3lXRU_oSx5z470fAHqbtAwUEpw5quWldqW0TgS7rANWMIsQeCbZ1GGoCtRX-DxDVkHl6pmLlmJWvoQlAe6zQmtLVqh6q2B4cv6LCxr7Ehg_dzMAVThWgCVXM5f4b3ubSCevC3160Y0YjgGj4lXEOvPcfikGJCgo17K_kbtJ-9dJCVH2SyJAbihZX1oRQ-oT2v7incLN15Md26WrM8P-vfHwpuOC0TmTYfKaKIexR4fjqK55ImsZ6UqsRmHQ6YH-n7DhqHNUTWRVLXy_5tRYVbQp4TJZkssCqcXi6EKBCtnFmmZukXMgz2pVtz_zrGBr-QIY17FsX3gYqI9d-hYYxb7GSDx14ZhUg478X4nZBrOMGC46jwtSbsIdxSlkfjy94LM1063YbC75tTi-aPJlqmJLkxIC3YM2Ui04XDDGf2nXkhams3uae-CcbpGOndCMADq_577nL0hUgFDLpuXCIJopw6d0ioVnh_PcCoWVggTNWV-aKdahdHCcGZdwyw9HzRAzhcbDgoIVDcvTt15tzoEPyrqLSc-zqTc0kL0YreR34_gNjHX9mXg4jzyEmsTQ4DgwCKclixautMP-a3VNYy-R5YvtYp5Kl7mVeTP2dF3yHqzZtAqcadkDfvdV5CHO_ScM8liTfyjy9YcYFz0WtKHhOao14m5gJO1B_jnsDmmAJ0C7hvOzcTePLAdaIHOdLp2L4NkjkstfOaq32gdkKkVqT8h8TT-KOpqr9_3ZKXPNKaO6FRohvH92I18jFd7hKRbh5WR9dP4sVMdwPNtWmZqNoVb5fgVhgwrwRWP3H2HHhzC3taT_PLj2EP9OOXa3qdSpCCKHnhhqLzPdEr5zeeSgP7mY4NCQGmpYnlubhUc-kpKcbjyzsTbhQEqFWEJ-JnjXTLc0Y4AYwiHJFkh8hsiIo-bDefQYQ-FJ7YpJqPQwIMrSOYdYlw7miCvjsdlb-TUcaykiEi6910WYSV-dDg4GSJHbwB1WpODMYdxTm9OjMxSPTRcKeeI3DnF-Ac4lAIJr3yqMmzxVT00QUHL0ydHMVMgccYxrVvEj2ypM8Ys66oTwMk_37MkTu-mAccUCrXkti-YidrmKj5Q0gH8fS7jMw0AODP41VqKs9UdjxM_0FbriNexGMJ9S1FnSAPi9tkl2zEcbbVncSryp_2bqKDD4NBJ2o6BkHHA7pLOKshhI0tgp9GdAIxxN5v_-An-1YWwMOm2YvfKppWSiGaTpq42dEqZxD6NiKm3Dn5plzgRMeL3v5_99KmxmuxpUgeM75FBqNEQqypbpV-Ar3q65_Gu1Ol349gHVq0XSqkQRrzcyhwsIrFXmsd8Lixr4916Dlpe-XZUsm_OBoUUaxpwyrhXQaYUjPKhjy4pcu4pdt_nhR6BBkrz3N213HMV5ewfeDx7XSvplaR2m2cgWB7AXTJ9rfsUhJvkOJhvY6_UQdncvltmcSGt_81V31898WrSrM1kbI18flaRWieD0WISCeAGgSsvOEbjxIFKm580ujz8VJhWvo4LOcbaNAUSl13bTe7wEcN0AG9TQBXoCTazy4z_Egid6UfsT0ScJc7fjRlYsxyYIasCzqztbfthazL9v0rP-rAS6Ga4lHcW7-RHRXXk5e9GZ5qWfP7o14LKYXPaFBDED5lgWbudmWTYQCO2_PDpiiehwGzIFt5-oCTNfl0m35-VqDrXKolcxm25b1wd8I8CRAbVAV1HKFBN-07e3J3RfZV_NKpXxJ6GgkAbTye6_S_JvglSFFDFFp4SMkXjOVB-KetDW_EcoasQPe5ShAbCpu-L7Z9NP2TwF0UO1IlRCgXCllJowDuOLyXxaWBxr5XVBswKhR9X7GW9E6OJwkCcCiI8bENP6edsexQdiwGYkSbLN4olkohpAdNdNy_OjsZKOuslhFRh1MHFxCSWUeXSb2Mu5g3xOFk7j-rh2LBXN7mmnJu7If7LXdN1rNa0eChL8aGhp4dbkgzE7-sNo8krIrigjGcgyaAQrVqmAe5-QmZRVuDTX9gwEYxerrG1zEirh4TYTjXCb8clmn-1t86wBF8jfVrm9bUSAPv-ol4HLdqZZu2i1zx_wgbABBiPUD-uZ59gXtl02KVwr1OVZ03UQtpSR4ZGul2R-BRz-vjqsNmzDadF73mgUMwt6AgBm3PB-Og-EZGBBIP_LFLP4PgKrPyYKZ-C3brqc03zBXQUIF5h43QwJNxxJfvgoRruxjHG2DnfNlgayCj5cXU5ztY90A1aaMebXowc7s8JdamkOHln7Iqn2VLSGfZTknSuCsdSBI5F9bl3ofjP7ilYslNo7W8f7o8M9VYRWRUkz0sqW8SQHlwMZimLx_b18RxAlm5xCO0dHCD68qgjbwGrPbZ_kGTPXRJCnP-cqw9OkgHlAysGp2ZnSIW3YDubWaa3N0de-89PO5DTnxHM2QyMBtw71-fJGK9c4M7l1_bARvevGtFjT0Yfg9lU11byX630rE9C4eHK9pyo0dcYmDlwOVZfsjc-pBuKGihl5FKxf14Od9lyMEl3rJjD4DmYDxbVL_Rmx42r8LvxzeKGeEVHlz4NsQx-1ifSzyU2ieUJcr0y0JYFJh2mk7f6V4UhnSxi_vpyeW28BwElFMjMCAVVpNNkhi6UcYdioqCJmnzDgB4ya0XhpQ_zcqnwasp5JwbFZQnFERmqmTXkc6v9qT0RLXAZFfx9arWBnTHbWG3_SwkIw09ERiGbXDoxe4x8HKbvzuna6Nzcm4XWEj7Ny3Gq6R0m6vZfFNnfOdZzjfxPvy7nmBYOXPjhhTfVjAJbekFzqcmYkn3vvjnJQJrF8bAB07PxgQ0v14weaeDF3bEgyi4s0oIG0TLfKALKajamH7Yk-jfsiTzgn4B0dSawp2xV2XcI8TMNJDuI41VRp-e-lcYc1dEwP5vGHjwlyhbum6PUVjtAYtaVTyz_gzzqU0SKEGLT-__q_0_rPph-ozhJMuuYBaLn1IGvd3yYz5hymg=",
+            "summary": [
+              {
+                "type": "summary_text",
+                "text": "**Checking for prime numbers**\n\nI need to find prime numbers greater than 50 in the form of p, p+2, and p+6. Starting with p=53, I quickly realize that 53 is prime, but 55 is composite. Continuing, I check 59, 61, 65 and so on, until I confirm that 101, 103, and 107 are all prime. Since my initial response should focus on “Checking,” I’ll make sure to include that in my tool invocation before proceeding with the lookup."
+              }
+            ]
+          },
+          {
+            "role": "assistant",
+            "content": "Checking",
+            "phase": "commentary"
+          },
+          {
+            "type": "function_call",
+            "call_id": "call_3fa645a2d54e4d8e9e014dffb8574bc0",
+            "name": "lookup_weather",
+            "arguments": "{\"city\":\"Lisbon\"}"
+          },
+          {
+            "type": "function_call_output",
+            "call_id": "call_3fa645a2d54e4d8e9e014dffb8574bc0",
+            "output": "Lisbon: 14 C, light rain, wind 12 km/h from the west."
+          }
+        ],
+        "store": false,
+        "include": ["reasoning.encrypted_content"],
+        "prompt_cache_key": "mux-v1-livesf-SF-1796930549959-85iy5b",
+        "truncation": "disabled",
+        "reasoning": {
+          "effort": "high",
+          "summary": "detailed"
+        },
+        "tools": [
+          {
+            "type": "function",
+            "name": "lookup_weather",
+            "description": "Look up the current weather for a city.",
+            "parameters": {
+              "$schema": "http://json-schema.org/draft-07/schema#",
+              "type": "object",
+              "properties": {
+                "city": {
+                  "type": "string"
+                }
+              },
+              "required": ["city"],
+              "additionalProperties": false
+            },
+            "strict": false
+          }
+        ],
+        "tool_choice": "auto"
+      },
+      "usage": {
+        "input_tokens": 4548,
+        "input_tokens_details": {
+          "cache_write_tokens": 221,
+          "cache_write_tokens_details": {
+            "ttl_12h_tokens": 0,
+            "ttl_30m_tokens": 221
+          },
+          "cached_tokens": 4324
+        },
+        "output_tokens": 271,
+        "output_tokens_details": {
+          "reasoning_tokens": 233
+        },
+        "total_tokens": 4819
+      }
+    },
+    {
+      "request": "rebuild without ids",
+      "status": 200,
+      "body": {
+        "model": "gpt-6-luna",
+        "input": [
+          {
+            "role": "developer",
+            "content": {
+              "$system": "b1acbc9560cfe8561664c99d63f8614b6a57504e901a2835e409eac07ffa7840"
+            }
+          },
+          {
+            "role": "user",
+            "content": [
+              {
+                "type": "input_text",
+                "text": "First write the word Checking. Then find the smallest prime p > 50 such that p+2 and p+6 are also prime; if p mod 4 is 1 the city is Lisbon, otherwise Oslo. Call lookup_weather for that city, and answer in one sentence."
+              }
+            ]
+          },
+          {
+            "type": "reasoning",
+            "encrypted_content": "gAAAAABrGvv5Ee4buqE0LouLQh2NWxx-0PmVD_cqqVoaPkTMs5CSkeGYCpOeagr46CiFqQlUYUZict-lKm40ypooY5byl9OefCXmboolrB1upRGraw2hieASfkHFuIvnoewErTDcWTMwU4E3NpvxxTNmpd7xrK_L2_vUicyttqvRZkb7OPWskWO7svIvwc6B76VWOZGbyDJBqRHAhnmnvW-IUdS6vudxxUQNdQBjV3lXRBvlb1fPZzROrPDlIBF7SgrokQmIvoDlkRrz8_B8eRY6rWYutDTFdv6Fgyz4Cdhnbvfxq6jal8K5TRZ_LtfJsAha7KsRLdqJq6BQ49Ba6PYB4BOtkqdFZhcbSiwq44Ewh1_h_SEXVGgpulXmsTVEY6XKpOZMel7avrxOWTF7gUm3V66rpvYfQ2nyIKsTlQzlMmFv9A7OFDCFK4XX6itjc5-icn-nmmyysd8d1q56f2QwjvhgRFra9yh1OgJPBRSdviwcKa-NQVx5mJFVadf6krcuDJZy_qLAloADbxDUb4cBftWF48RM3yPK6-36Kzowk-0L6MMBNLAhMY_pQnW3GXh0C0phd5SonqpB0ZdJ23SbbqkTck1L5FoCSyjhZsjZZm1LODr0q22NS2yWmvoi1HiMR6tkB1LEEmWDWkYenkPCp70c4OQOp7oUgN6Tnyb2_J9MqX_gf__HfXOg4EvXkYMSpKXjyRF3cfsEx7eFt1HGeOrU_SLxh-rNjfz4LUG4AoydKPr_E9RISVMSUZDLW1_D_63w09fRypPs_zTK_NhRbQnMEDTNrHSY5lntb2Y1Y6q6HsatD-nQXg59jBXuYzbutjvg7X976lMYhlx81YffClMM43oe2CfrMBmOc1RavKoTfRXGO9fWsrzDB3ICuyoofJlEoZkuDiwfOqL-wJyHBLGgktxwURo04-yCmD3NSuFmSCSlY5SRnDus4Y3rv30WPcxS4I4MNwrgeKJwwxCgRju61s2cFUh132bfOMIvNj71KLfZPsKAT0882uEMbwogqIu2DgD0mOo20FZUr-6nCIU-KFUietxRCEEjdo36Gbx-FJY0mJC_uXEUEuDa5yUhU5HtPx3MbgHdwgXuIOzy-6N3j8JNFSAHWv0tt4mgQ-Y7M8MR-S886Wi5DebTSDKHKhsMUKFR-HU3lXRU_oSx5z470fAHqbtAwUEpw5quWldqW0TgS7rANWMIsQeCbZ1GGoCtRX-DxDVkHl6pmLlmJWvoQlAe6zQmtLVqh6q2B4cv6LCxr7Ehg_dzMAVThWgCVXM5f4b3ubSCevC3160Y0YjgGj4lXEOvPcfikGJCgo17K_kbtJ-9dJCVH2SyJAbihZX1oRQ-oT2v7incLN15Md26WrM8P-vfHwpuOC0TmTYfKaKIexR4fjqK55ImsZ6UqsRmHQ6YH-n7DhqHNUTWRVLXy_5tRYVbQp4TJZkssCqcXi6EKBCtnFmmZukXMgz2pVtz_zrGBr-QIY17FsX3gYqI9d-hYYxb7GSDx14ZhUg478X4nZBrOMGC46jwtSbsIdxSlkfjy94LM1063YbC75tTi-aPJlqmJLkxIC3YM2Ui04XDDGf2nXkhams3uae-CcbpGOndCMADq_577nL0hUgFDLpuXCIJopw6d0ioVnh_PcCoWVggTNWV-aKdahdHCcGZdwyw9HzRAzhcbDgoIVDcvTt15tzoEPyrqLSc-zqTc0kL0YreR34_gNjHX9mXg4jzyEmsTQ4DgwCKclixautMP-a3VNYy-R5YvtYp5Kl7mVeTP2dF3yHqzZtAqcadkDfvdV5CHO_ScM8liTfyjy9YcYFz0WtKHhOao14m5gJO1B_jnsDmmAJ0C7hvOzcTePLAdaIHOdLp2L4NkjkstfOaq32gdkKkVqT8h8TT-KOpqr9_3ZKXPNKaO6FRohvH92I18jFd7hKRbh5WR9dP4sVMdwPNtWmZqNoVb5fgVhgwrwRWP3H2HHhzC3taT_PLj2EP9OOXa3qdSpCCKHnhhqLzPdEr5zeeSgP7mY4NCQGmpYnlubhUc-kpKcbjyzsTbhQEqFWEJ-JnjXTLc0Y4AYwiHJFkh8hsiIo-bDefQYQ-FJ7YpJqPQwIMrSOYdYlw7miCvjsdlb-TUcaykiEi6910WYSV-dDg4GSJHbwB1WpODMYdxTm9OjMxSPTRcKeeI3DnF-Ac4lAIJr3yqMmzxVT00QUHL0ydHMVMgccYxrVvEj2ypM8Ys66oTwMk_37MkTu-mAccUCrXkti-YidrmKj5Q0gH8fS7jMw0AODP41VqKs9UdjxM_0FbriNexGMJ9S1FnSAPi9tkl2zEcbbVncSryp_2bqKDD4NBJ2o6BkHHA7pLOKshhI0tgp9GdAIxxN5v_-An-1YWwMOm2YvfKppWSiGaTpq42dEqZxD6NiKm3Dn5plzgRMeL3v5_99KmxmuxpUgeM75FBqNEQqypbpV-Ar3q65_Gu1Ol349gHVq0XSqkQRrzcyhwsIrFXmsd8Lixr4916Dlpe-XZUsm_OBoUUaxpwyrhXQaYUjPKhjy4pcu4pdt_nhR6BBkrz3N213HMV5ewfeDx7XSvplaR2m2cgWB7AXTJ9rfsUhJvkOJhvY6_UQdncvltmcSGt_81V31898WrSrM1kbI18flaRWieD0WISCeAGgSsvOEbjxIFKm580ujz8VJhWvo4LOcbaNAUSl13bTe7wEcN0AG9TQBXoCTazy4z_Egid6UfsT0ScJc7fjRlYsxyYIasCzqztbfthazL9v0rP-rAS6Ga4lHcW7-RHRXXk5e9GZ5qWfP7o14LKYXPaFBDED5lgWbudmWTYQCO2_PDpiiehwGzIFt5-oCTNfl0m35-VqDrXKolcxm25b1wd8I8CRAbVAV1HKFBN-07e3J3RfZV_NKpXxJ6GgkAbTye6_S_JvglSFFDFFp4SMkXjOVB-KetDW_EcoasQPe5ShAbCpu-L7Z9NP2TwF0UO1IlRCgXCllJowDuOLyXxaWBxr5XVBswKhR9X7GW9E6OJwkCcCiI8bENP6edsexQdiwGYkSbLN4olkohpAdNdNy_OjsZKOuslhFRh1MHFxCSWUeXSb2Mu5g3xOFk7j-rh2LBXN7mmnJu7If7LXdN1rNa0eChL8aGhp4dbkgzE7-sNo8krIrigjGcgyaAQrVqmAe5-QmZRVuDTX9gwEYxerrG1zEirh4TYTjXCb8clmn-1t86wBF8jfVrm9bUSAPv-ol4HLdqZZu2i1zx_wgbABBiPUD-uZ59gXtl02KVwr1OVZ03UQtpSR4ZGul2R-BRz-vjqsNmzDadF73mgUMwt6AgBm3PB-Og-EZGBBIP_LFLP4PgKrPyYKZ-C3brqc03zBXQUIF5h43QwJNxxJfvgoRruxjHG2DnfNlgayCj5cXU5ztY90A1aaMebXowc7s8JdamkOHln7Iqn2VLSGfZTknSuCsdSBI5F9bl3ofjP7ilYslNo7W8f7o8M9VYRWRUkz0sqW8SQHlwMZimLx_b18RxAlm5xCO0dHCD68qgjbwGrPbZ_kGTPXRJCnP-cqw9OkgHlAysGp2ZnSIW3YDubWaa3N0de-89PO5DTnxHM2QyMBtw71-fJGK9c4M7l1_bARvevGtFjT0Yfg9lU11byX630rE9C4eHK9pyo0dcYmDlwOVZfsjc-pBuKGihl5FKxf14Od9lyMEl3rJjD4DmYDxbVL_Rmx42r8LvxzeKGeEVHlz4NsQx-1ifSzyU2ieUJcr0y0JYFJh2mk7f6V4UhnSxi_vpyeW28BwElFMjMCAVVpNNkhi6UcYdioqCJmnzDgB4ya0XhpQ_zcqnwasp5JwbFZQnFERmqmTXkc6v9qT0RLXAZFfx9arWBnTHbWG3_SwkIw09ERiGbXDoxe4x8HKbvzuna6Nzcm4XWEj7Ny3Gq6R0m6vZfFNnfOdZzjfxPvy7nmBYOXPjhhTfVjAJbekFzqcmYkn3vvjnJQJrF8bAB07PxgQ0v14weaeDF3bEgyi4s0oIG0TLfKALKajamH7Yk-jfsiTzgn4B0dSawp2xV2XcI8TMNJDuI41VRp-e-lcYc1dEwP5vGHjwlyhbum6PUVjtAYtaVTyz_gzzqU0SKEGLT-__q_0_rPph-ozhJMuuYBaLn1IGvd3yYz5hymg=",
+            "summary": [
+              {
+                "type": "summary_text",
+                "text": "**Checking for prime numbers**\n\nI need to find prime numbers greater than 50 in the form of p, p+2, and p+6. Starting with p=53, I quickly realize that 53 is prime, but 55 is composite. Continuing, I check 59, 61, 65 and so on, until I confirm that 101, 103, and 107 are all prime. Since my initial response should focus on “Checking,” I’ll make sure to include that in my tool invocation before proceeding with the lookup."
+              }
+            ]
+          },
+          {
+            "role": "assistant",
+            "content": "Checking",
+            "phase": "commentary"
+          },
+          {
+            "type": "function_call",
+            "call_id": "call_3fa645a2d54e4d8e9e014dffb8574bc0",
+            "name": "lookup_weather",
+            "arguments": "{\"city\":\"Lisbon\"}"
+          },
+          {
+            "type": "function_call_output",
+            "call_id": "call_3fa645a2d54e4d8e9e014dffb8574bc0",
+            "output": "Lisbon: 14 C, light rain, wind 12 km/h from the west."
+          },
+          {
+            "type": "reasoning",
+            "encrypted_content": "gAAAAABrGvv9e8xskjyCrzBfgIp2yQKCO6gplHvQcU3lize3NswgoPvuryySLv1ofw8z7Jlm-pK-P6FV_nStXZToGCFFrA9QvhdytDe-5y5KhaB0XCBNzf1SVCyIABcaqdk_iKWhzaLD5zfQQJ66AXNTy2uv4rC4susGPjuBcnKYIrmDHVN5GCqDPslrr1RC58hDIFoU4uF3pRGl0siwiZ-mRPdMWIVNlzg_NqAbSyi3H-PsiwoiNmKzDUMa-DrTqdDGyQw_TvJlepyEbTYZmXTly-kz9d6rLD2FfCRqYbwgjIZrpiWgvrvtUa6N7yoMkorsnD8vxw2KkZS1yVJLrJPCIBqNMfhbcQNcu7c_aHwWHT1AdilsB1pMwdI92YHQZaFd84x88EvbdvhRJgLVgxfgYjoxQiilsozI-RHZifATQksLJNMXpkI5MBuiGaw5vLeZnnEbSS0HGUnaSwGbsWrzZuTwyom6evt5W-eJC5zip79GNTbQVU7Q9qOhyf24Q0HOHk4HXnmB_09RwpvPIGTqk2tARvGIvXnqK0xIAf7Ofr1_4lbyrYCSngD5SyF7wuSqgZGrE7lh3ym5qN0ezcGvlzgiKR5F0lfngbbyU5MVumTQ_lyAOMkr0GveEKININOzxogIDuWGZz_W_6-vTUd243_j9iRwA9YRqJEGz4Vyf5LmRHBqvu23oNTPMOoPkv3fR_HTfpI1AlZOFjvv7Dn-ml6W3SQDkZuSXrsk9IVVpHpMdJ_0NBsX0bW5-z_QdY0yNzbcQ8FpmWLD-n7bZc9KBShC06XM1YJc1RgucMeweuA31168x8OK67jmPnvHrgYM3fytI6-Pj9cqsN0Zo_lQdB8WCXEeLSt0ee84UVMeTjjyVtf1vQpYu16NEmOtcKu8j7gznwGcEZDsudh2ger_-6xgvyyIz0btR9blOrvDUuCK7ujSbcAwxSWvf-kfBOqN6La1LvMSi-8PJ6g-SzuNYoGTYMSBluglBVdiK5PZpLcMjh9n8w02JoumBYH1cQsCW04jlInEOLrP0wrGcbRU-rNpy5C7Xtpco1iMeCuvHFab8vRenpiUgmpQJg45yN-61cnwf19tNsd0f7zPyjQwcC038E7HM0UDM5ZG2-B6NctFukCpqfCG0bEt8u0DMZ_yC3Ea36sE6X5LXJOco4i7FyhkbA2hjthNTsep1USEiz21AmDKs-hjOcIuMGBjz0Hnf6sSoTB_ZRZ_ASdNHBCS3wovVlrnAUieupW4KkyMn1_PBPsTZeJCxpYqeyY8GypSf9OaJsi6Zvn4hmmhh8f2hpXn-RW6OCq2LMYmtUSWniAJc8CLhcqlmBTJNcNS9FL-iizMhr5xlM_BZMEP2YDlGh9_p8VV1C9mx20YSAfTMqZhAT8wkKHs2zXcKyv12nA3-3qs8KZCBBFuWF-dTafBATSNbkjgFP9IXSEOLzAbpmkf9zBLEAuC3z6BKc6-LtNl2C6cdILNynxK7kdUqEuCWOKI_0lOCf377ljEKJFFvT7SXRuP777z7ApiU0aDKr3ZCCwWUCf5z7SI4S_Hlh6C6nATocZ-rFhIOlN2OQXWWKZFkZ60Y-D49GDnSOzt3jXdOUi7k5Qc9BLzn6zkQPJ4kdwtut4nAWg-ZWuv8tjWK0NC74ErU7qplBdUry1BgwBlrrJrmb-S2XSf-d5HZxFeeJ322s1lAmFbnKn3T8LnCgYeyLTNzA2de5Pg86LjxNclf-jz8Bv6-iG2EleaY4g5boxxI7b-HaNaFQCnQjVVCS8t61N3GRX-t8zi46YM9O735Aog4mrS7f3wElQ2SPKwWVUTiGxY1PNvghcxSnSCYe7SzHJvAuB5qRdWKcVP6Wp_IHPjumJ1UIHwfzftk7_Eap97PUW-ANdtyRQ5Im04wMN-xuTlQcW-XlIb7ZrEmfTHtE7RwQlOLVRnzu1QEMFKw0QWkLPC7WmWnikrGbaReImk7rgqH4ACVL1TWc3STz4Kv46Dvc9D-xVpBDasyxkzezWTICyZKdy9zAYj4_zgcLiO6GZdHjusABlg8GsBD3bXEqzkaw5Kxw-l6nkwqQtf9v-GIM7S47HytsGKy_PmtA0xy4NfJ-kSMWlpcqBDo1udCGJuMbok4GjWnk-L2dirXELaSggaHcOkKXIiJk5qRRAJ3rBxSaNRmADidlHfa3JIYAUotEwsJM_LZNqAsP-CQHZQor34aKLluEp_QMOdJ1638U-juU3UY4jqtS1sp_WAoUIaoiamekZcGGqORqsz-KAinteDblSFmbd4Eb24mWvBBSS5nHdQSH7lMBYDEc2f93S0SY7mTPaiAe4YTdcB5B_F_HMM5_hfclyUGExP3LWgDtJDsQ1bd2GhKXV4iaqXCNdidXkhEia7q6Eljab3WThiNRij0mbA-oi4KpiOJF4-kAX2edAvBL1EoQ1cRM85QGpcA1THQwCXBe7PLH602pNkXZEDJ9LwS2HtpcHd2IuCotRl5txNek-i4myflTCkEMkoq39SYRo8e0pS3EHBRIG9BXqvWclPXYl_TRw7ttAfUM3fiS2PE81nL6UbAfj5IzD-7lArywxdK-Spx_fqhvF60BwkOKnJJ9QkQUBU3iT6bKwQUh8vqNLWqKRaXA8DJXBc76UtH0RhjRgyExSXTqfRD3DLikhN0Y-XiOU0580udzelgznwY7M4lqqvtz0DgDSOgP21YivCc-aV7nXI2LF81cq2fg45ED4XAq-r2YD7RUKPPVQLZxOin5-dAlmyvOPlh8fCUTmHIsmyVGOwSYeT17dHubVV7ArL_4cK4DUtHZE86Edhf7sMUbkHx8d7KCEFvZ4_yK_2mDsNAjDEKrzy6JpP0vchRC5ipaaPY_Ia6n9ADOonZINthQ0DUxJgQhcUhDZnxoX96UEdIvdJxj-tQBS1dWi95EDty5wS9Mg4vpzLdighjiDLXudT1BuOA5Eu00kpmQp5yGPtwI__79GB-TYclfa3sbShylhXySg2mYdKS6_f_inZFT3m33Mvhl_3AakIw0R8sn0UbnCTBlihvszsnTuuUxWCW1KQasZAALoQctk7oBLupSKJhQ2dxsz7XV9-ml-znxOVjHOowPprlAhDzI500yHz6o_ygfLPEf4UIJgeqJ4Oc51gZ4S-M3cnInJ1HsYCsELp7WLWbWRhAX_jqJfg33oZkKb4gWC-KSYblddJsJwxoJIWaac48sWCAcxNO5wX5IjYOj1aupmb0v4rm2EzCFYO85Yf84gJtxuwiaLov5ws7B1amN9YDA2_3DBOdAK5eDL89n3GdYIzwxkqLqLSIhvw9qvBk2tbjhiRuKoxAOj2xHmBvQ2JucyJvLo5bvi4AXEwzSWmpZaaKfZOCgOZOx7n44Ly44aO8J_AVL3crhm-13g5Jgeo-53cqu8MdkVE9G8TYeNd7ZwOpU5NIghX1PbuqtGQDgU8WmXxnXW_qLgK72pmAmHbUm_GMl7mETN9AONNDKqHL751iAE6niHkytJnQ9iXUCs7lMkmDWHko9iJPkzLFD4cNFj_9OENO_oIiAph4s7gJ5k18eOsET4S3h9pjvc71wg1NQPJITu4_3haiC2VGwS0S47TuZDnu3zHuX9tBMCG6TfZ9T6L2haD2klGP86-V13aTSfTitQ18S8SFsPJYBwpHn_EWS5QMVEOSeCqM-caH1L0ozf_Xy1RL4hHAEtKYzBzrZ_un-mWHvWJh5nfEoO2YRD3-s2OKpOKFqJQ_Dpx6ICo9N9604tHmVe00G5S75z_QuF4e5CDpCVmFJY30bsWlqnqueYQ-O-8afRTMSJmz9O0KayIn0Y07Obn_wBOnfve-SaWTjqjf9HdU4vk9lu_PuKJgVuUBKy53b-_beb9HfhuGi_wuh29NvznA8o8bc1f1XlGNYBoCXlyKFhqPcYyZZv7Ww1FRwvk0bIUQLC7mYzInHzG5OEhYLZ5gKK8dus_d8XvtE_cNZgXkZeODcoXFpaFob2AeEjFGpIWju-SNlHX3FafU4G4go0UZooBoS4ok9Hb0p4KXHsj4In8xEXe1OqnPMLtF2mvRAQQo9eFba6VvNW0IcpQBbwJqxwLMEY48DNhYGnoZAnlAGIjm8KAKF5xfI_HGoyOcFGtJLvhrVBValX5xxWfSBWhtlu9nt6mMCzBqWP3Fl6DZemCxI4pxLdnj8fPOU0NzfYOa4oXZAV-xEvjPAIOmOkj-l8AVTbjhJlV3l5pRaE9USFDdUj9MMK4raYF0CV-DuU8m4W1uLfHOpgD6bn4M1ATDJboOA2QpkzOE3ewL3JRbcuL4_38yrYNZbSNq2E_-7p9qfR5Y5_S2fGqX5QdEn2RMxcwD5fD1cZ-THNuWwKunSHL4KYgRLaFdVP7wlvh_OhsBQK8x5dkb5H0R2j4J11A9Z7UH5H3mBKGRYwWSpvuo6yK9G7s3dfxh8VxbkjsaTyOOWDGuMST_0or0uaKbvku8Kw5ycyHTNz9-VeuSHcUO-2LtithllynNfksuyV7OAkiSO3ScUTKCGHMKU6SBolcfwEm8IFFsqqR2JevLqCAsTb8K57lVaI87BuwgVIh0Rgk95P4feHRLLCQA6W0avZXoJayxnGvUTfm-A0tfJE8cbvd6L_dteKSGMnHyUzsUI7e6P7mw1amrj_LxyeKiW5K5pOZuYesitfDYGAOtjUJz4x0gUTL2gCdJZnf-3MHQekgzH-6xIxtxJg2TPNDuzhMs1yRxgzRrTx8P4QxzW1N_zR9W1mEpowT6ez4BQkFiWetl7bIjMMCCBjJQfk20XmuSJV8TmCNL_pZQVCI12MvU5zSNaQAAsf-GqpqFmyMLf3uEWHYZw2sSQjETK_ZoIkmU06p_ROVhLMwnPSTttFhwke_svvU4vrzreIWq9d-3NVBAXSzvuWLvNThoxUkBTnLUjMY5EoiKSWYbEWFvHf9yk-xfhLPWWYKoj2th-izlQ4Xnl0OM5ns_nXuDo4NSX6QDjd-Dx423qAVs2lPc5rcFUpMJMgMlmMR9NSNZsYsKVXdU2GsDNsrUXi9-VS5RUteqQy8nPt8iQgcVCiUBOiXR-6BECufDuRxwHw7CfWPs8GDDeDeWuNwEVZ9wSn7VYs_XPYL_LQ7UC3L7luNFNWCNvNYBxPz0GnLzhS0nrtj12FEfzNtUvXwTr84v67TH2yUITaqwFDwHE8P4HY-Ms4ZmMKPCEWZDoifvZZqwvilHZ0M2pq7zrgncRRiaXe_dSHpAu0cc6LKgXdPZQR_aJb2yWewSc_nqB6ryGXc3ysxO9qXck6myrJM0w5hYjdPIixSMOgHOAItdg2ZYSwZe0_A_bRtmVkgMj7ZCirOjlKdSQYV-ci7ydc3Ha3H2OP9WKuMfNFldsaq3aPKCo6XeQvRbxGo_rn0oZWChYiAbSRiztKu-TCiRSlvPpvAWBl5Xxoc-12rJZmd1EZpS7l6QTEIaBni2MogpVXE9qJmLXb0Rxuhzh9uobkGdjJsmsnDylYYfBFr1ez_5bpqGvqOCg6yqMTjnjT5g8RjZ8WbGgJHQ0C224oifroLLvY9--ezfK06_mYxzcKoyi1AmG3UUWSuiGrBECEEJGEqmC41ALkqNU-fXMdrmLDZ6LSsmgibg-nwxk7L95hh12sOwa8_p-ArNDJwagQkUPO0ahS8iJhEOm0PCDRTiRJV60tNsoaOeWZArKITDt1mT5-HSbTyBI30ZTaSClzDL5zM9j_tFIp03IJg0Sic-_tYHSYVyl7z6tGj7M_YoEMi03LIPpPHatMqX90CAc__83d01CyOZHuPi1PKaPYSJ34gYMtzsoknzcJxKdytElUnPJ3QG3lto8fcoyfC3I3LGeevNKThe104DkHERR40THeP-y3FKkpTX9RlRw-3v4ABnbsEtsc=",
+            "summary": []
+          },
+          {
+            "role": "assistant",
+            "content": "The smallest prime is 101, so Lisbon is 14°C with light rain and 12 km/h westerly wind, according to the weather lookup.",
+            "phase": "final_answer"
+          },
+          {
+            "role": "user",
+            "content": [
+              {
+                "type": "input_text",
+                "text": "Thanks. Reply with one word."
+              }
+            ]
+          }
+        ],
+        "store": false,
+        "include": ["reasoning.encrypted_content"],
+        "prompt_cache_key": "mux-v1-livesf-SF-1796930549959-85iy5b",
+        "truncation": "disabled",
+        "reasoning": {
+          "effort": "high",
+          "summary": "detailed"
+        },
+        "tools": [
+          {
+            "type": "function",
+            "name": "lookup_weather",
+            "description": "Look up the current weather for a city.",
+            "parameters": {
+              "$schema": "http://json-schema.org/draft-07/schema#",
+              "type": "object",
+              "properties": {
+                "city": {
+                  "type": "string"
+                }
+              },
+              "required": ["city"],
+              "additionalProperties": false
+            },
+            "strict": false
+          }
+        ],
+        "tool_choice": "auto"
+      },
+      "usage": {
+        "input_tokens": 4832,
+        "input_tokens_details": {
+          "cache_write_tokens": 284,
+          "cache_write_tokens_details": {
+            "ttl_12h_tokens": 0,
+            "ttl_30m_tokens": 284
+          },
+          "cached_tokens": 4545
+        },
+        "output_tokens": 29,
+        "output_tokens_details": {
+          "reasoning_tokens": 21
+        },
+        "total_tokens": 4861
+      }
+    },
+    {
+      "request": "rebuild with ids",
+      "status": 200,
+      "body": {
+        "model": "gpt-6-luna",
+        "input": [
+          {
+            "role": "developer",
+            "content": {
+              "$system": "b1acbc9560cfe8561664c99d63f8614b6a57504e901a2835e409eac07ffa7840"
+            }
+          },
+          {
+            "role": "user",
+            "content": [
+              {
+                "type": "input_text",
+                "text": "First write the word Checking. Then find the smallest prime p > 50 such that p+2 and p+6 are also prime; if p mod 4 is 1 the city is Lisbon, otherwise Oslo. Call lookup_weather for that city, and answer in one sentence."
+              }
+            ]
+          },
+          {
+            "type": "reasoning",
+            "id": "rs_03307db97bc1dade016b1afbf6f18487d287ae3e7908d6835f",
+            "encrypted_content": "gAAAAABrGvv5Ee4buqE0LouLQh2NWxx-0PmVD_cqqVoaPkTMs5CSkeGYCpOeagr46CiFqQlUYUZict-lKm40ypooY5byl9OefCXmboolrB1upRGraw2hieASfkHFuIvnoewErTDcWTMwU4E3NpvxxTNmpd7xrK_L2_vUicyttqvRZkb7OPWskWO7svIvwc6B76VWOZGbyDJBqRHAhnmnvW-IUdS6vudxxUQNdQBjV3lXRBvlb1fPZzROrPDlIBF7SgrokQmIvoDlkRrz8_B8eRY6rWYutDTFdv6Fgyz4Cdhnbvfxq6jal8K5TRZ_LtfJsAha7KsRLdqJq6BQ49Ba6PYB4BOtkqdFZhcbSiwq44Ewh1_h_SEXVGgpulXmsTVEY6XKpOZMel7avrxOWTF7gUm3V66rpvYfQ2nyIKsTlQzlMmFv9A7OFDCFK4XX6itjc5-icn-nmmyysd8d1q56f2QwjvhgRFra9yh1OgJPBRSdviwcKa-NQVx5mJFVadf6krcuDJZy_qLAloADbxDUb4cBftWF48RM3yPK6-36Kzowk-0L6MMBNLAhMY_pQnW3GXh0C0phd5SonqpB0ZdJ23SbbqkTck1L5FoCSyjhZsjZZm1LODr0q22NS2yWmvoi1HiMR6tkB1LEEmWDWkYenkPCp70c4OQOp7oUgN6Tnyb2_J9MqX_gf__HfXOg4EvXkYMSpKXjyRF3cfsEx7eFt1HGeOrU_SLxh-rNjfz4LUG4AoydKPr_E9RISVMSUZDLW1_D_63w09fRypPs_zTK_NhRbQnMEDTNrHSY5lntb2Y1Y6q6HsatD-nQXg59jBXuYzbutjvg7X976lMYhlx81YffClMM43oe2CfrMBmOc1RavKoTfRXGO9fWsrzDB3ICuyoofJlEoZkuDiwfOqL-wJyHBLGgktxwURo04-yCmD3NSuFmSCSlY5SRnDus4Y3rv30WPcxS4I4MNwrgeKJwwxCgRju61s2cFUh132bfOMIvNj71KLfZPsKAT0882uEMbwogqIu2DgD0mOo20FZUr-6nCIU-KFUietxRCEEjdo36Gbx-FJY0mJC_uXEUEuDa5yUhU5HtPx3MbgHdwgXuIOzy-6N3j8JNFSAHWv0tt4mgQ-Y7M8MR-S886Wi5DebTSDKHKhsMUKFR-HU3lXRU_oSx5z470fAHqbtAwUEpw5quWldqW0TgS7rANWMIsQeCbZ1GGoCtRX-DxDVkHl6pmLlmJWvoQlAe6zQmtLVqh6q2B4cv6LCxr7Ehg_dzMAVThWgCVXM5f4b3ubSCevC3160Y0YjgGj4lXEOvPcfikGJCgo17K_kbtJ-9dJCVH2SyJAbihZX1oRQ-oT2v7incLN15Md26WrM8P-vfHwpuOC0TmTYfKaKIexR4fjqK55ImsZ6UqsRmHQ6YH-n7DhqHNUTWRVLXy_5tRYVbQp4TJZkssCqcXi6EKBCtnFmmZukXMgz2pVtz_zrGBr-QIY17FsX3gYqI9d-hYYxb7GSDx14ZhUg478X4nZBrOMGC46jwtSbsIdxSlkfjy94LM1063YbC75tTi-aPJlqmJLkxIC3YM2Ui04XDDGf2nXkhams3uae-CcbpGOndCMADq_577nL0hUgFDLpuXCIJopw6d0ioVnh_PcCoWVggTNWV-aKdahdHCcGZdwyw9HzRAzhcbDgoIVDcvTt15tzoEPyrqLSc-zqTc0kL0YreR34_gNjHX9mXg4jzyEmsTQ4DgwCKclixautMP-a3VNYy-R5YvtYp5Kl7mVeTP2dF3yHqzZtAqcadkDfvdV5CHO_ScM8liTfyjy9YcYFz0WtKHhOao14m5gJO1B_jnsDmmAJ0C7hvOzcTePLAdaIHOdLp2L4NkjkstfOaq32gdkKkVqT8h8TT-KOpqr9_3ZKXPNKaO6FRohvH92I18jFd7hKRbh5WR9dP4sVMdwPNtWmZqNoVb5fgVhgwrwRWP3H2HHhzC3taT_PLj2EP9OOXa3qdSpCCKHnhhqLzPdEr5zeeSgP7mY4NCQGmpYnlubhUc-kpKcbjyzsTbhQEqFWEJ-JnjXTLc0Y4AYwiHJFkh8hsiIo-bDefQYQ-FJ7YpJqPQwIMrSOYdYlw7miCvjsdlb-TUcaykiEi6910WYSV-dDg4GSJHbwB1WpODMYdxTm9OjMxSPTRcKeeI3DnF-Ac4lAIJr3yqMmzxVT00QUHL0ydHMVMgccYxrVvEj2ypM8Ys66oTwMk_37MkTu-mAccUCrXkti-YidrmKj5Q0gH8fS7jMw0AODP41VqKs9UdjxM_0FbriNexGMJ9S1FnSAPi9tkl2zEcbbVncSryp_2bqKDD4NBJ2o6BkHHA7pLOKshhI0tgp9GdAIxxN5v_-An-1YWwMOm2YvfKppWSiGaTpq42dEqZxD6NiKm3Dn5plzgRMeL3v5_99KmxmuxpUgeM75FBqNEQqypbpV-Ar3q65_Gu1Ol349gHVq0XSqkQRrzcyhwsIrFXmsd8Lixr4916Dlpe-XZUsm_OBoUUaxpwyrhXQaYUjPKhjy4pcu4pdt_nhR6BBkrz3N213HMV5ewfeDx7XSvplaR2m2cgWB7AXTJ9rfsUhJvkOJhvY6_UQdncvltmcSGt_81V31898WrSrM1kbI18flaRWieD0WISCeAGgSsvOEbjxIFKm580ujz8VJhWvo4LOcbaNAUSl13bTe7wEcN0AG9TQBXoCTazy4z_Egid6UfsT0ScJc7fjRlYsxyYIasCzqztbfthazL9v0rP-rAS6Ga4lHcW7-RHRXXk5e9GZ5qWfP7o14LKYXPaFBDED5lgWbudmWTYQCO2_PDpiiehwGzIFt5-oCTNfl0m35-VqDrXKolcxm25b1wd8I8CRAbVAV1HKFBN-07e3J3RfZV_NKpXxJ6GgkAbTye6_S_JvglSFFDFFp4SMkXjOVB-KetDW_EcoasQPe5ShAbCpu-L7Z9NP2TwF0UO1IlRCgXCllJowDuOLyXxaWBxr5XVBswKhR9X7GW9E6OJwkCcCiI8bENP6edsexQdiwGYkSbLN4olkohpAdNdNy_OjsZKOuslhFRh1MHFxCSWUeXSb2Mu5g3xOFk7j-rh2LBXN7mmnJu7If7LXdN1rNa0eChL8aGhp4dbkgzE7-sNo8krIrigjGcgyaAQrVqmAe5-QmZRVuDTX9gwEYxerrG1zEirh4TYTjXCb8clmn-1t86wBF8jfVrm9bUSAPv-ol4HLdqZZu2i1zx_wgbABBiPUD-uZ59gXtl02KVwr1OVZ03UQtpSR4ZGul2R-BRz-vjqsNmzDadF73mgUMwt6AgBm3PB-Og-EZGBBIP_LFLP4PgKrPyYKZ-C3brqc03zBXQUIF5h43QwJNxxJfvgoRruxjHG2DnfNlgayCj5cXU5ztY90A1aaMebXowc7s8JdamkOHln7Iqn2VLSGfZTknSuCsdSBI5F9bl3ofjP7ilYslNo7W8f7o8M9VYRWRUkz0sqW8SQHlwMZimLx_b18RxAlm5xCO0dHCD68qgjbwGrPbZ_kGTPXRJCnP-cqw9OkgHlAysGp2ZnSIW3YDubWaa3N0de-89PO5DTnxHM2QyMBtw71-fJGK9c4M7l1_bARvevGtFjT0Yfg9lU11byX630rE9C4eHK9pyo0dcYmDlwOVZfsjc-pBuKGihl5FKxf14Od9lyMEl3rJjD4DmYDxbVL_Rmx42r8LvxzeKGeEVHlz4NsQx-1ifSzyU2ieUJcr0y0JYFJh2mk7f6V4UhnSxi_vpyeW28BwElFMjMCAVVpNNkhi6UcYdioqCJmnzDgB4ya0XhpQ_zcqnwasp5JwbFZQnFERmqmTXkc6v9qT0RLXAZFfx9arWBnTHbWG3_SwkIw09ERiGbXDoxe4x8HKbvzuna6Nzcm4XWEj7Ny3Gq6R0m6vZfFNnfOdZzjfxPvy7nmBYOXPjhhTfVjAJbekFzqcmYkn3vvjnJQJrF8bAB07PxgQ0v14weaeDF3bEgyi4s0oIG0TLfKALKajamH7Yk-jfsiTzgn4B0dSawp2xV2XcI8TMNJDuI41VRp-e-lcYc1dEwP5vGHjwlyhbum6PUVjtAYtaVTyz_gzzqU0SKEGLT-__q_0_rPph-ozhJMuuYBaLn1IGvd3yYz5hymg=",
+            "summary": [
+              {
+                "type": "summary_text",
+                "text": "**Checking for prime numbers**\n\nI need to find prime numbers greater than 50 in the form of p, p+2, and p+6. Starting with p=53, I quickly realize that 53 is prime, but 55 is composite. Continuing, I check 59, 61, 65 and so on, until I confirm that 101, 103, and 107 are all prime. Since my initial response should focus on “Checking,” I’ll make sure to include that in my tool invocation before proceeding with the lookup."
+              }
+            ]
+          },
+          {
+            "role": "assistant",
+            "content": "Checking",
+            "phase": "commentary"
+          },
+          {
+            "type": "function_call",
+            "call_id": "call_3fa645a2d54e4d8e9e014dffb8574bc0",
+            "name": "lookup_weather",
+            "arguments": "{\"city\":\"Lisbon\"}"
+          },
+          {
+            "type": "function_call_output",
+            "call_id": "call_3fa645a2d54e4d8e9e014dffb8574bc0",
+            "output": "Lisbon: 14 C, light rain, wind 12 km/h from the west."
+          },
+          {
+            "type": "reasoning",
+            "id": "rs_03307db97bc1dade016b1afbfb3cf887d2bd1a7ad49ca09f09",
+            "encrypted_content": "gAAAAABrGvv9e8xskjyCrzBfgIp2yQKCO6gplHvQcU3lize3NswgoPvuryySLv1ofw8z7Jlm-pK-P6FV_nStXZToGCFFrA9QvhdytDe-5y5KhaB0XCBNzf1SVCyIABcaqdk_iKWhzaLD5zfQQJ66AXNTy2uv4rC4susGPjuBcnKYIrmDHVN5GCqDPslrr1RC58hDIFoU4uF3pRGl0siwiZ-mRPdMWIVNlzg_NqAbSyi3H-PsiwoiNmKzDUMa-DrTqdDGyQw_TvJlepyEbTYZmXTly-kz9d6rLD2FfCRqYbwgjIZrpiWgvrvtUa6N7yoMkorsnD8vxw2KkZS1yVJLrJPCIBqNMfhbcQNcu7c_aHwWHT1AdilsB1pMwdI92YHQZaFd84x88EvbdvhRJgLVgxfgYjoxQiilsozI-RHZifATQksLJNMXpkI5MBuiGaw5vLeZnnEbSS0HGUnaSwGbsWrzZuTwyom6evt5W-eJC5zip79GNTbQVU7Q9qOhyf24Q0HOHk4HXnmB_09RwpvPIGTqk2tARvGIvXnqK0xIAf7Ofr1_4lbyrYCSngD5SyF7wuSqgZGrE7lh3ym5qN0ezcGvlzgiKR5F0lfngbbyU5MVumTQ_lyAOMkr0GveEKININOzxogIDuWGZz_W_6-vTUd243_j9iRwA9YRqJEGz4Vyf5LmRHBqvu23oNTPMOoPkv3fR_HTfpI1AlZOFjvv7Dn-ml6W3SQDkZuSXrsk9IVVpHpMdJ_0NBsX0bW5-z_QdY0yNzbcQ8FpmWLD-n7bZc9KBShC06XM1YJc1RgucMeweuA31168x8OK67jmPnvHrgYM3fytI6-Pj9cqsN0Zo_lQdB8WCXEeLSt0ee84UVMeTjjyVtf1vQpYu16NEmOtcKu8j7gznwGcEZDsudh2ger_-6xgvyyIz0btR9blOrvDUuCK7ujSbcAwxSWvf-kfBOqN6La1LvMSi-8PJ6g-SzuNYoGTYMSBluglBVdiK5PZpLcMjh9n8w02JoumBYH1cQsCW04jlInEOLrP0wrGcbRU-rNpy5C7Xtpco1iMeCuvHFab8vRenpiUgmpQJg45yN-61cnwf19tNsd0f7zPyjQwcC038E7HM0UDM5ZG2-B6NctFukCpqfCG0bEt8u0DMZ_yC3Ea36sE6X5LXJOco4i7FyhkbA2hjthNTsep1USEiz21AmDKs-hjOcIuMGBjz0Hnf6sSoTB_ZRZ_ASdNHBCS3wovVlrnAUieupW4KkyMn1_PBPsTZeJCxpYqeyY8GypSf9OaJsi6Zvn4hmmhh8f2hpXn-RW6OCq2LMYmtUSWniAJc8CLhcqlmBTJNcNS9FL-iizMhr5xlM_BZMEP2YDlGh9_p8VV1C9mx20YSAfTMqZhAT8wkKHs2zXcKyv12nA3-3qs8KZCBBFuWF-dTafBATSNbkjgFP9IXSEOLzAbpmkf9zBLEAuC3z6BKc6-LtNl2C6cdILNynxK7kdUqEuCWOKI_0lOCf377ljEKJFFvT7SXRuP777z7ApiU0aDKr3ZCCwWUCf5z7SI4S_Hlh6C6nATocZ-rFhIOlN2OQXWWKZFkZ60Y-D49GDnSOzt3jXdOUi7k5Qc9BLzn6zkQPJ4kdwtut4nAWg-ZWuv8tjWK0NC74ErU7qplBdUry1BgwBlrrJrmb-S2XSf-d5HZxFeeJ322s1lAmFbnKn3T8LnCgYeyLTNzA2de5Pg86LjxNclf-jz8Bv6-iG2EleaY4g5boxxI7b-HaNaFQCnQjVVCS8t61N3GRX-t8zi46YM9O735Aog4mrS7f3wElQ2SPKwWVUTiGxY1PNvghcxSnSCYe7SzHJvAuB5qRdWKcVP6Wp_IHPjumJ1UIHwfzftk7_Eap97PUW-ANdtyRQ5Im04wMN-xuTlQcW-XlIb7ZrEmfTHtE7RwQlOLVRnzu1QEMFKw0QWkLPC7WmWnikrGbaReImk7rgqH4ACVL1TWc3STz4Kv46Dvc9D-xVpBDasyxkzezWTICyZKdy9zAYj4_zgcLiO6GZdHjusABlg8GsBD3bXEqzkaw5Kxw-l6nkwqQtf9v-GIM7S47HytsGKy_PmtA0xy4NfJ-kSMWlpcqBDo1udCGJuMbok4GjWnk-L2dirXELaSggaHcOkKXIiJk5qRRAJ3rBxSaNRmADidlHfa3JIYAUotEwsJM_LZNqAsP-CQHZQor34aKLluEp_QMOdJ1638U-juU3UY4jqtS1sp_WAoUIaoiamekZcGGqORqsz-KAinteDblSFmbd4Eb24mWvBBSS5nHdQSH7lMBYDEc2f93S0SY7mTPaiAe4YTdcB5B_F_HMM5_hfclyUGExP3LWgDtJDsQ1bd2GhKXV4iaqXCNdidXkhEia7q6Eljab3WThiNRij0mbA-oi4KpiOJF4-kAX2edAvBL1EoQ1cRM85QGpcA1THQwCXBe7PLH602pNkXZEDJ9LwS2HtpcHd2IuCotRl5txNek-i4myflTCkEMkoq39SYRo8e0pS3EHBRIG9BXqvWclPXYl_TRw7ttAfUM3fiS2PE81nL6UbAfj5IzD-7lArywxdK-Spx_fqhvF60BwkOKnJJ9QkQUBU3iT6bKwQUh8vqNLWqKRaXA8DJXBc76UtH0RhjRgyExSXTqfRD3DLikhN0Y-XiOU0580udzelgznwY7M4lqqvtz0DgDSOgP21YivCc-aV7nXI2LF81cq2fg45ED4XAq-r2YD7RUKPPVQLZxOin5-dAlmyvOPlh8fCUTmHIsmyVGOwSYeT17dHubVV7ArL_4cK4DUtHZE86Edhf7sMUbkHx8d7KCEFvZ4_yK_2mDsNAjDEKrzy6JpP0vchRC5ipaaPY_Ia6n9ADOonZINthQ0DUxJgQhcUhDZnxoX96UEdIvdJxj-tQBS1dWi95EDty5wS9Mg4vpzLdighjiDLXudT1BuOA5Eu00kpmQp5yGPtwI__79GB-TYclfa3sbShylhXySg2mYdKS6_f_inZFT3m33Mvhl_3AakIw0R8sn0UbnCTBlihvszsnTuuUxWCW1KQasZAALoQctk7oBLupSKJhQ2dxsz7XV9-ml-znxOVjHOowPprlAhDzI500yHz6o_ygfLPEf4UIJgeqJ4Oc51gZ4S-M3cnInJ1HsYCsELp7WLWbWRhAX_jqJfg33oZkKb4gWC-KSYblddJsJwxoJIWaac48sWCAcxNO5wX5IjYOj1aupmb0v4rm2EzCFYO85Yf84gJtxuwiaLov5ws7B1amN9YDA2_3DBOdAK5eDL89n3GdYIzwxkqLqLSIhvw9qvBk2tbjhiRuKoxAOj2xHmBvQ2JucyJvLo5bvi4AXEwzSWmpZaaKfZOCgOZOx7n44Ly44aO8J_AVL3crhm-13g5Jgeo-53cqu8MdkVE9G8TYeNd7ZwOpU5NIghX1PbuqtGQDgU8WmXxnXW_qLgK72pmAmHbUm_GMl7mETN9AONNDKqHL751iAE6niHkytJnQ9iXUCs7lMkmDWHko9iJPkzLFD4cNFj_9OENO_oIiAph4s7gJ5k18eOsET4S3h9pjvc71wg1NQPJITu4_3haiC2VGwS0S47TuZDnu3zHuX9tBMCG6TfZ9T6L2haD2klGP86-V13aTSfTitQ18S8SFsPJYBwpHn_EWS5QMVEOSeCqM-caH1L0ozf_Xy1RL4hHAEtKYzBzrZ_un-mWHvWJh5nfEoO2YRD3-s2OKpOKFqJQ_Dpx6ICo9N9604tHmVe00G5S75z_QuF4e5CDpCVmFJY30bsWlqnqueYQ-O-8afRTMSJmz9O0KayIn0Y07Obn_wBOnfve-SaWTjqjf9HdU4vk9lu_PuKJgVuUBKy53b-_beb9HfhuGi_wuh29NvznA8o8bc1f1XlGNYBoCXlyKFhqPcYyZZv7Ww1FRwvk0bIUQLC7mYzInHzG5OEhYLZ5gKK8dus_d8XvtE_cNZgXkZeODcoXFpaFob2AeEjFGpIWju-SNlHX3FafU4G4go0UZooBoS4ok9Hb0p4KXHsj4In8xEXe1OqnPMLtF2mvRAQQo9eFba6VvNW0IcpQBbwJqxwLMEY48DNhYGnoZAnlAGIjm8KAKF5xfI_HGoyOcFGtJLvhrVBValX5xxWfSBWhtlu9nt6mMCzBqWP3Fl6DZemCxI4pxLdnj8fPOU0NzfYOa4oXZAV-xEvjPAIOmOkj-l8AVTbjhJlV3l5pRaE9USFDdUj9MMK4raYF0CV-DuU8m4W1uLfHOpgD6bn4M1ATDJboOA2QpkzOE3ewL3JRbcuL4_38yrYNZbSNq2E_-7p9qfR5Y5_S2fGqX5QdEn2RMxcwD5fD1cZ-THNuWwKunSHL4KYgRLaFdVP7wlvh_OhsBQK8x5dkb5H0R2j4J11A9Z7UH5H3mBKGRYwWSpvuo6yK9G7s3dfxh8VxbkjsaTyOOWDGuMST_0or0uaKbvku8Kw5ycyHTNz9-VeuSHcUO-2LtithllynNfksuyV7OAkiSO3ScUTKCGHMKU6SBolcfwEm8IFFsqqR2JevLqCAsTb8K57lVaI87BuwgVIh0Rgk95P4feHRLLCQA6W0avZXoJayxnGvUTfm-A0tfJE8cbvd6L_dteKSGMnHyUzsUI7e6P7mw1amrj_LxyeKiW5K5pOZuYesitfDYGAOtjUJz4x0gUTL2gCdJZnf-3MHQekgzH-6xIxtxJg2TPNDuzhMs1yRxgzRrTx8P4QxzW1N_zR9W1mEpowT6ez4BQkFiWetl7bIjMMCCBjJQfk20XmuSJV8TmCNL_pZQVCI12MvU5zSNaQAAsf-GqpqFmyMLf3uEWHYZw2sSQjETK_ZoIkmU06p_ROVhLMwnPSTttFhwke_svvU4vrzreIWq9d-3NVBAXSzvuWLvNThoxUkBTnLUjMY5EoiKSWYbEWFvHf9yk-xfhLPWWYKoj2th-izlQ4Xnl0OM5ns_nXuDo4NSX6QDjd-Dx423qAVs2lPc5rcFUpMJMgMlmMR9NSNZsYsKVXdU2GsDNsrUXi9-VS5RUteqQy8nPt8iQgcVCiUBOiXR-6BECufDuRxwHw7CfWPs8GDDeDeWuNwEVZ9wSn7VYs_XPYL_LQ7UC3L7luNFNWCNvNYBxPz0GnLzhS0nrtj12FEfzNtUvXwTr84v67TH2yUITaqwFDwHE8P4HY-Ms4ZmMKPCEWZDoifvZZqwvilHZ0M2pq7zrgncRRiaXe_dSHpAu0cc6LKgXdPZQR_aJb2yWewSc_nqB6ryGXc3ysxO9qXck6myrJM0w5hYjdPIixSMOgHOAItdg2ZYSwZe0_A_bRtmVkgMj7ZCirOjlKdSQYV-ci7ydc3Ha3H2OP9WKuMfNFldsaq3aPKCo6XeQvRbxGo_rn0oZWChYiAbSRiztKu-TCiRSlvPpvAWBl5Xxoc-12rJZmd1EZpS7l6QTEIaBni2MogpVXE9qJmLXb0Rxuhzh9uobkGdjJsmsnDylYYfBFr1ez_5bpqGvqOCg6yqMTjnjT5g8RjZ8WbGgJHQ0C224oifroLLvY9--ezfK06_mYxzcKoyi1AmG3UUWSuiGrBECEEJGEqmC41ALkqNU-fXMdrmLDZ6LSsmgibg-nwxk7L95hh12sOwa8_p-ArNDJwagQkUPO0ahS8iJhEOm0PCDRTiRJV60tNsoaOeWZArKITDt1mT5-HSbTyBI30ZTaSClzDL5zM9j_tFIp03IJg0Sic-_tYHSYVyl7z6tGj7M_YoEMi03LIPpPHatMqX90CAc__83d01CyOZHuPi1PKaPYSJ34gYMtzsoknzcJxKdytElUnPJ3QG3lto8fcoyfC3I3LGeevNKThe104DkHERR40THeP-y3FKkpTX9RlRw-3v4ABnbsEtsc=",
+            "summary": []
+          },
+          {
+            "role": "assistant",
+            "content": "The smallest prime is 101, so Lisbon is 14°C with light rain and 12 km/h westerly wind, according to the weather lookup.",
+            "phase": "final_answer"
+          },
+          {
+            "role": "user",
+            "content": [
+              {
+                "type": "input_text",
+                "text": "Thanks. Reply with one word."
+              }
+            ]
+          }
+        ],
+        "store": false,
+        "include": ["reasoning.encrypted_content"],
+        "prompt_cache_key": "mux-v1-livesf-SF-1796930549959-85iy5b",
+        "truncation": "disabled",
+        "reasoning": {
+          "effort": "high",
+          "summary": "detailed"
+        },
+        "tools": [
+          {
+            "type": "function",
+            "name": "lookup_weather",
+            "description": "Look up the current weather for a city.",
+            "parameters": {
+              "$schema": "http://json-schema.org/draft-07/schema#",
+              "type": "object",
+              "properties": {
+                "city": {
+                  "type": "string"
+                }
+              },
+              "required": ["city"],
+              "additionalProperties": false
+            },
+            "strict": false
+          }
+        ],
+        "tool_choice": "auto"
+      },
+      "usage": {
+        "input_tokens": 4832,
+        "input_tokens_details": {
+          "cache_write_tokens": 0,
+          "cache_write_tokens_details": {
+            "ttl_12h_tokens": 0,
+            "ttl_30m_tokens": 0
+          },
+          "cached_tokens": 4829
+        },
+        "output_tokens": 29,
+        "output_tokens_details": {
+          "reasoning_tokens": 22
+        },
+        "total_tokens": 4861
+      }
+    }
+  ],
+  "allRuns": [
+    {
+      "chat": "0-without-then-with",
+      "request": "in-turn step 1",
+      "status": 200,
+      "reasoningIds": false,
+      "input_tokens": 4327,
+      "cached_tokens": 0,
+      "last_in_turn_input_tokens": 4548
+    },
+    {
+      "chat": "0-without-then-with",
+      "request": "in-turn step 2",
+      "status": 200,
+      "reasoningIds": true,
+      "input_tokens": 4548,
+      "cached_tokens": 4324,
+      "last_in_turn_input_tokens": 4548
+    },
+    {
+      "chat": "0-without-then-with",
+      "request": "rebuild without ids",
+      "status": 200,
+      "reasoningIds": false,
+      "input_tokens": 4832,
+      "cached_tokens": 4545,
+      "last_in_turn_input_tokens": 4548
+    },
+    {
+      "chat": "0-without-then-with",
+      "request": "rebuild with ids",
+      "status": 200,
+      "reasoningIds": true,
+      "input_tokens": 4832,
+      "cached_tokens": 4829,
+      "last_in_turn_input_tokens": 4548
+    },
+    {
+      "chat": "0-with-then-without",
+      "request": "in-turn step 1",
+      "status": 200,
+      "reasoningIds": false,
+      "input_tokens": 4325,
+      "cached_tokens": 0,
+      "last_in_turn_input_tokens": 4512
+    },
+    {
+      "chat": "0-with-then-without",
+      "request": "in-turn step 2",
+      "status": 200,
+      "reasoningIds": true,
+      "input_tokens": 4512,
+      "cached_tokens": 4322,
+      "last_in_turn_input_tokens": 4512
+    },
+    {
+      "chat": "0-with-then-without",
+      "request": "rebuild with ids",
+      "status": 200,
+      "reasoningIds": true,
+      "input_tokens": 4724,
+      "cached_tokens": 4509,
+      "last_in_turn_input_tokens": 4512
+    },
+    {
+      "chat": "0-with-then-without",
+      "request": "rebuild without ids",
+      "status": 200,
+      "reasoningIds": false,
+      "input_tokens": 4724,
+      "cached_tokens": 4721,
+      "last_in_turn_input_tokens": 4512
+    },
+    {
+      "chat": "1-without-then-with",
+      "request": "in-turn step 1",
+      "status": 200,
+      "reasoningIds": false,
+      "input_tokens": 4327,
+      "cached_tokens": 0,
+      "last_in_turn_input_tokens": 4499
+    },
+    {
+      "chat": "1-without-then-with",
+      "request": "in-turn step 2",
+      "status": 200,
+      "reasoningIds": true,
+      "input_tokens": 4499,
+      "cached_tokens": 4324,
+      "last_in_turn_input_tokens": 4499
+    },
+    {
+      "chat": "1-without-then-with",
+      "request": "rebuild without ids",
+      "status": 200,
+      "reasoningIds": false,
+      "input_tokens": 4652,
+      "cached_tokens": 4496,
+      "last_in_turn_input_tokens": 4499
+    },
+    {
+      "chat": "1-without-then-with",
+      "request": "rebuild with ids",
+      "status": 200,
+      "reasoningIds": true,
+      "input_tokens": 4652,
+      "cached_tokens": 4649,
+      "last_in_turn_input_tokens": 4499
+    },
+    {
+      "chat": "1-with-then-without",
+      "request": "in-turn step 1",
+      "status": 200,
+      "reasoningIds": false,
+      "input_tokens": 4327,
+      "cached_tokens": 0,
+      "last_in_turn_input_tokens": 4544
+    },
+    {
+      "chat": "1-with-then-without",
+      "request": "in-turn step 2",
+      "status": 200,
+      "reasoningIds": true,
+      "input_tokens": 4544,
+      "cached_tokens": 4324,
+      "last_in_turn_input_tokens": 4544
+    },
+    {
+      "chat": "1-with-then-without",
+      "request": "rebuild with ids",
+      "status": 200,
+      "reasoningIds": true,
+      "input_tokens": 4696,
+      "cached_tokens": 4541,
+      "last_in_turn_input_tokens": 4544
+    },
+    {
+      "chat": "1-with-then-without",
+      "request": "rebuild without ids",
+      "status": 200,
+      "reasoningIds": false,
+      "input_tokens": 4696,
+      "cached_tokens": 4693,
+      "last_in_turn_input_tokens": 4544
+    },
+    {
+      "chat": "2-without-then-with",
+      "request": "in-turn step 1",
+      "status": 200,
+      "reasoningIds": false,
+      "input_tokens": 4326,
+      "cached_tokens": 0,
+      "last_in_turn_input_tokens": 4511
+    },
+    {
+      "chat": "2-without-then-with",
+      "request": "in-turn step 2",
+      "status": 200,
+      "reasoningIds": true,
+      "input_tokens": 4511,
+      "cached_tokens": 4323,
+      "last_in_turn_input_tokens": 4511
+    },
+    {
+      "chat": "2-without-then-with",
+      "request": "rebuild without ids",
+      "status": 200,
+      "reasoningIds": false,
+      "input_tokens": 4652,
+      "cached_tokens": 4508,
+      "last_in_turn_input_tokens": 4511
+    },
+    {
+      "chat": "2-without-then-with",
+      "request": "rebuild with ids",
+      "status": 200,
+      "reasoningIds": true,
+      "input_tokens": 4652,
+      "cached_tokens": 4649,
+      "last_in_turn_input_tokens": 4511
+    },
+    {
+      "chat": "2-with-then-without",
+      "request": "in-turn step 1",
+      "status": 200,
+      "reasoningIds": false,
+      "input_tokens": 4326,
+      "cached_tokens": 0,
+      "last_in_turn_input_tokens": 4375
+    },
+    {
+      "chat": "2-with-then-without",
+      "request": "in-turn step 2",
+      "status": 200,
+      "reasoningIds": false,
+      "input_tokens": 4375,
+      "cached_tokens": 4323,
+      "last_in_turn_input_tokens": 4375
+    },
+    {
+      "chat": "2-with-then-without",
+      "request": "rebuild with ids",
+      "status": 200,
+      "reasoningIds": true,
+      "input_tokens": 4651,
+      "cached_tokens": 4372,
+      "last_in_turn_input_tokens": 4375
+    },
+    {
+      "chat": "2-with-then-without",
+      "request": "rebuild without ids",
+      "status": 200,
+      "reasoningIds": false,
+      "input_tokens": 4651,
+      "cached_tokens": 4648,
+      "last_in_turn_input_tokens": 4375
+    },
+    {
+      "chat": "3-without-then-with",
+      "request": "in-turn step 1",
+      "status": 200,
+      "reasoningIds": false,
+      "input_tokens": 4326,
+      "cached_tokens": 0,
+      "last_in_turn_input_tokens": 4504
+    },
+    {
+      "chat": "3-without-then-with",
+      "request": "in-turn step 2",
+      "status": 200,
+      "reasoningIds": true,
+      "input_tokens": 4504,
+      "cached_tokens": 4323,
+      "last_in_turn_input_tokens": 4504
+    },
+    {
+      "chat": "3-without-then-with",
+      "request": "rebuild without ids",
+      "status": 200,
+      "reasoningIds": false,
+      "input_tokens": 4655,
+      "cached_tokens": 4501,
+      "last_in_turn_input_tokens": 4504
+    },
+    {
+      "chat": "3-without-then-with",
+      "request": "rebuild with ids",
+      "status": 200,
+      "reasoningIds": true,
+      "input_tokens": 4655,
+      "cached_tokens": 4652,
+      "last_in_turn_input_tokens": 4504
+    },
+    {
+      "chat": "3-with-then-without",
+      "request": "in-turn step 1",
+      "status": 200,
+      "reasoningIds": false,
+      "input_tokens": 4326,
+      "cached_tokens": 0,
+      "last_in_turn_input_tokens": 4517
+    },
+    {
+      "chat": "3-with-then-without",
+      "request": "in-turn step 2",
+      "status": 200,
+      "reasoningIds": true,
+      "input_tokens": 4517,
+      "cached_tokens": 4323,
+      "last_in_turn_input_tokens": 4517
+    },
+    {
+      "chat": "3-with-then-without",
+      "request": "rebuild with ids",
+      "status": 200,
+      "reasoningIds": true,
+      "input_tokens": 4688,
+      "cached_tokens": 4514,
+      "last_in_turn_input_tokens": 4517
+    },
+    {
+      "chat": "3-with-then-without",
+      "request": "rebuild without ids",
+      "status": 200,
+      "reasoningIds": false,
+      "input_tokens": 4688,
+      "cached_tokens": 4685,
+      "last_in_turn_input_tokens": 4517
+    }
+  ]
+}
