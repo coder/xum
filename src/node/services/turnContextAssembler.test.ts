@@ -2671,13 +2671,17 @@ describe("buildStreamSystemContext", () => {
       text.split("<context-window-guidance>")[1]?.split("</context-window-guidance>")[0];
     const pluginContext = "\nPlugin-specific context to preserve.";
 
-    const build = async (setting: { memoryToolAvailable: boolean; writable: boolean }) =>
+    const build = async (setting: {
+      memoryToolAvailable: boolean;
+      writable: boolean;
+      tokenBudgetEnabled?: boolean;
+    }) =>
       (
         await buildSystemContextForTest({
           ...buildArgs,
           memoryToolAvailable: setting.memoryToolAvailable,
           workspaceMemoryWritable: setting.writable,
-          tokenBudgetEnabled: true,
+          tokenBudgetEnabled: setting.tokenBudgetEnabled ?? true,
         })
       ).systemMessage;
     const writable = await build({ memoryToolAvailable: true, writable: true });
@@ -2702,6 +2706,13 @@ describe("buildStreamSystemContext", () => {
     expect(withoutMemorySection(readOnly)).toBe(withoutMemorySection(writable));
     // Every agent may write its session checkpoint, so read-only agents get the same guidance.
     expect(guidanceSection(readOnly)).toBeDefined();
+    // The checkpoint guidance comes with the token budget, not with memory alone.
+    const noBudget = await build({
+      memoryToolAvailable: true,
+      writable: true,
+      tokenBudgetEnabled: false,
+    });
+    expect(guidanceSection(noBudget)).toBeUndefined();
 
     // Late middleware that keeps the memory tool leaves the prompt untouched.
     expect(removeMemoryGuidance(writable + pluginContext, true)).toBe(writable + pluginContext);
