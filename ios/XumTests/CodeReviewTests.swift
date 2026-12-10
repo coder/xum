@@ -147,6 +147,19 @@ struct CodeReviewTests {
         #expect(re("/Users/me/.xum/plans/", "+2") == "Re /Users/me/.xum/plans/:+2")
     }
 
+    /// isPlanPath ports normalizePlanFilePath's regexes, so it reads the web test's cases
+    /// (src/common/types/planFilePathCases.json) rather than a copy that could drift.
+    @Test func planPathsMatchTheWebCases() throws {
+        struct Case: Decodable { let path: String; let normalized: String? }
+        let fixture = URL(filePath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+            .deletingLastPathComponent().appending(path: "src/common/types/planFilePathCases.json")
+        let cases = try JSONDecoder().decode([Case].self, from: Data(contentsOf: fixture))
+        #expect(cases.count > 20)
+        for c in cases {
+            #expect(ReviewNote.isPlanPath(c.path) == (c.normalized != nil), "\(c.path)")
+        }
+    }
+
     @Test func selectedCodeCannotCloseItsFenceOrTheReview() {
         var data = ReviewNote.data(filePath: "a.txt", lines: [ReviewDiffLine(raw: "+x", oldLine: nil, newLine: 2)], note: "n")
         guard case .object(var o) = data else { return }

@@ -123,8 +123,9 @@ struct ConnectionDock: View {
 
 // MARK: - Queued
 
-/// H2: the queued follow-up (QueuedMessage.tsx). Caption with its dispatch mode, the text on
-/// one line, Send Now and remove. The caption opens the mode switch and Edit.
+/// H2: the queued follow-up (QueuedMessage.tsx). Caption with its dispatch mode, the text (the
+/// web shows all of it; a few lines here keep the composer in view), Send Now and remove. The
+/// caption opens the mode switch and Edit.
 struct QueuedDock: View {
     let queued: QueuedMessage
     var error: String?
@@ -167,7 +168,7 @@ struct QueuedDock: View {
                     Text(queued.preview)
                         .textStyle(.body)
                         .foregroundStyle(XumColor.contentPrimary)
-                        .lineLimit(1)
+                        .lineLimit(3)
                     if let error {
                         Text(error).textStyle(.caption).foregroundStyle(XumColor.destructive).lineLimit(2)
                     }

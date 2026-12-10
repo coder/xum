@@ -1,0 +1,63 @@
+[
+  { "path": "/opt/user/.mux/plans/project/ws.md", "normalized": ".mux/plans/project/ws.md" },
+  {
+    "path": "/home/user/.mux/plans/workspace/plan.md",
+    "normalized": ".mux/plans/workspace/plan.md"
+  },
+  {
+    "path": "/Users/user/.mux/plans/workspace/plan.md",
+    "normalized": ".mux/plans/workspace/plan.md"
+  },
+  {
+    "path": "/Users/user/.xum/plans/workspace/plan.md",
+    "normalized": ".mux/plans/workspace/plan.md"
+  },
+  { "path": "/root/.mux/plans/workspace/plan.md", "normalized": ".mux/plans/workspace/plan.md" },
+  { "path": "/tmp/.mux/plans/workspace/plan.md", "normalized": ".mux/plans/workspace/plan.md" },
+  { "path": "~/.mux/plans/workspace/plan.md", "normalized": ".mux/plans/workspace/plan.md" },
+  { "path": "~/.xum/plans/workspace/plan.md", "normalized": ".mux/plans/workspace/plan.md" },
+  { "path": "~/.mux-dev/plans/workspace/plan.md", "normalized": ".mux/plans/workspace/plan.md" },
+  { "path": "~/.mux-test/plans/workspace/plan.md", "normalized": ".mux/plans/workspace/plan.md" },
+  { "path": "~/.xum-dev/plans/workspace/plan.md", "normalized": ".mux/plans/workspace/plan.md" },
+  {
+    "path": "/home/user/.mux-dev/plans/workspace/plan.md",
+    "normalized": ".mux/plans/workspace/plan.md"
+  },
+  {
+    "path": "/home/user/.mux-test/plans/workspace/plan.md",
+    "normalized": ".mux/plans/workspace/plan.md"
+  },
+  {
+    "path": "C:\\Users\\user\\.mux-dev\\plans\\workspace\\plan.md",
+    "normalized": ".mux/plans/workspace/plan.md"
+  },
+  {
+    "path": "C:\\Users\\user\\.mux\\plans\\workspace\\plan.md",
+    "normalized": ".mux/plans/workspace/plan.md"
+  },
+  {
+    "path": "C:\\Users\\user\\.xum\\plans\\workspace\\plan.md",
+    "normalized": ".mux/plans/workspace/plan.md"
+  },
+  {
+    "path": "/var/mux/plans/myproject/workspace.md",
+    "normalized": ".mux/plans/myproject/workspace.md"
+  },
+  {
+    "path": "C:\\var\\mux\\plans\\myproject\\workspace.md",
+    "normalized": ".mux/plans/myproject/workspace.md"
+  },
+  { "path": ".mux/plans/project/ws.md", "normalized": ".mux/plans/project/ws.md" },
+  { "path": "", "normalized": null },
+  { "path": "project/.mux/plans/workspace/plan.md", "normalized": null },
+  { "path": ".mux-dev/plans/workspace/plan.md", "normalized": null },
+  { "path": "project/.mux-dev/plans/workspace/plan.md", "normalized": null },
+  { "path": "~/.mux/plans/", "normalized": null },
+  { "path": "/Users/user/.xum/plans/", "normalized": null },
+  { "path": "/var/mux/plans/", "normalized": null },
+  { "path": "src/plans/utils.ts", "normalized": null },
+  { "path": "/src/deeply/plans/a/b/c.ts", "normalized": null },
+  { "path": "/tmp/custom-root/plans/project/ws.md", "normalized": null },
+  { "path": "/opt/mux-production/plans/project/ws.md", "normalized": null },
+  { "path": "/workspace/repo/plans/roadmap/v1.txt", "normalized": null }
+]
