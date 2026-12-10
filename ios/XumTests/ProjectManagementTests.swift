@@ -170,10 +170,14 @@ struct ProjectManagementTests {
         }
         let list = WorkspaceListStore(client: client(net), defaults: UserDefaults(suiteName: "projects-\(UUID().uuidString)")!)
         await list.refresh()
+        var gone: [String] = []
+        list.onRemoved = { gone.append($0) }
         #expect(list.userProjects.map(\.path) == ["/srv/app"])
         try await list.removeProject("/srv/app", force: true)
         #expect(list.userProjects.isEmpty)
         #expect(list.workspaces.isEmpty)
+        // Its chats' selection and watchers are cleaned up as for any removed workspace.
+        #expect(gone == ["w1"])
     }
 
     /// The server's git init commits, which runs an existing repository's hooks: an untrusted

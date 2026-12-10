@@ -233,8 +233,9 @@ final class WorkspaceListStore {
     func removeProject(_ path: String, force: Bool) async throws {
         try await ProjectManagement.remove(client, path: path, force: force)
         // The refresh re-adds the project of every workspace still listed here, and the
-        // deletion events of a forced removal may not have arrived yet.
-        workspaces.removeAll { $0.projectPath == path }
+        // deletion events of a forced removal may not have arrived yet. Through setWorkspaces,
+        // so the removed chats' watchers and navigation are cleaned up as for any removal.
+        setWorkspaces(workspaces.filter { $0.projectPath != path })
         projects.removeAll { $0.path == path }
         projectConfigs[path] = nil
         // A project re-added at this path starts untrusted on the server.
