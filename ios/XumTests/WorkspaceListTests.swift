@@ -473,6 +473,40 @@ struct WorkspaceListDiffStatsTests {
         #expect(s.diffStats["dc1"].map { [$0.added, $0.removed] } == [7, 2])
     }
 
+    /// Issue #8512: launching the list refreshes twice at once (the list's start and the server
+    /// turning connected). The refreshes share one runtime probe and one round of diff commands.
+    @Test func overlappingRefreshesShareOneProbeAndOneRoundOfCommands() async throws {
+        let server = DiffStatsServer(statuses: ["dc1": "running"])
+        let s = store(server, [devcontainerJSON("dc1"), workspaceJSON("local1")])
+        async let first: Void = s.refreshDiffStats()
+        async let second: Void = s.refreshDiffStats()
+        _ = await (first, second)
+        #expect(server.bodies("workspace/getRuntimeStatuses").count == 1)
+        #expect(server.executeBashIds().sorted() == ["dc1", "local1"])
+        // A refresh after that one ended probes again.
+        await s.refreshDiffStats()
+        #expect(server.bodies("workspace/getRuntimeStatuses").count == 2)
+    }
+
+    /// A task status change during a probe may have started the runtime after the probe read it:
+    /// the re-probe it asks for runs once that probe ends, not folded into it.
+    @Test func aTaskStatusChangeDuringAProbeProbesAgainAfterIt() async throws {
+        let server = DiffStatsServer(statuses: ["dc1": "stopped"])
+        let s = store(server, [devcontainerJSON("dc1")])
+        server.onProbe = {
+            // This probe still answers stopped; the runtime runs by the next one.
+            server.onProbe = { server.statuses["dc1"] = "running" }
+            s.applyMetadata(.object([
+                "workspaceId": .string("dc1"),
+                "metadata": .object(devcontainerJSON("dc1").object!.merging(["taskStatus": "running"]) { _, new in new }),
+            ]))
+        }
+        await s.refreshDiffStats()
+        for _ in 0..<1000 where s.diffStats["dc1"] == nil { await Task.yield() }
+        #expect(server.bodies("workspace/getRuntimeStatuses").count == 2)
+        #expect(s.diffStats["dc1"].map { [$0.added, $0.removed] } == [3, 0])
+    }
+
     /// A devcontainer that joins the list while the runtime probe is in flight was never probed:
     /// it must get no executeBash until a later refresh answers its status (no wake on suspicion).
     @Test func aDevcontainerAddedDuringTheProbeGetsNoUnprobedExecuteBash() async throws {

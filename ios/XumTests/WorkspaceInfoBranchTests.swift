@@ -23,8 +23,12 @@ struct WorkspaceInfoBranchTests {
         /// The repo probe fails inconclusively (HTTP 500), like a stopped runtime's executeBash.
         var transientProbeFailure = false
 
+        /// Every procedure called, in order.
+        private(set) var procedures: [String] = []
+
         func reply(_ req: URLRequest) async throws -> (Data, URLResponse) {
             let path = req.url?.path() ?? ""
+            lock.withLock { procedures.append(String(path.dropFirst("/api/".count))) }
             guard path.hasSuffix("executeBash") else {
                 return (Data("{}".utf8), HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!)
             }
@@ -79,6 +83,21 @@ struct WorkspaceInfoBranchTests {
     private func store(_ server: Server) -> WorkspaceInfoStore {
         let client = APIClient(baseURL: URL(string: "http://127.0.0.1:9/")!, credential: nil, transport: HTTPTransport { try await server.reply($0) })
         return WorkspaceInfoStore(workspaceId: "w", client: client)
+    }
+
+    /// Issue #8512: the web BranchSelector lets an explicit open wake a stopped runtime (its
+    /// fetchLocalBranches runs executeBash with no runtime check), so opening the picker on a
+    /// stopped devcontainer runs the repo probe without asking for the runtime status first.
+    /// Opening Workspace Info itself runs no command, so only the picker can wake it.
+    @Test func onlyOpeningThePickerRunsCommandsOnAStoppedDevcontainer() async throws {
+        let server = Server()
+        let s = store(server)
+        await WorkspaceInfoView.refresh(.stats, visible: WorkspaceInfoView.visibleTabs(memoryOn: false), store: s, consolidationOn: false)
+        #expect(!server.procedures.contains("workspace/executeBash"))
+        await s.openBranchPicker()
+        #expect(server.procedures.filter { $0 == "workspace/executeBash" }.count == 4)
+        #expect(!server.procedures.contains("workspace/getRuntimeStatuses"))
+        #expect(s.branch == "main")
     }
 
     @Test func loadBranchesFetchesTheCurrentBranchListAndRemotesLikeTheWeb() async throws {
