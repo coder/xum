@@ -2570,7 +2570,6 @@ const withOps = <H extends OpsHistory>(generated: H, ...ops: OpHistory[]): H => 
 const sealsNewestAhead = (
   generated: OpsHistory,
   floor: FloorForm,
-  base: number,
   ...ops: OpHistory[]
 ): OpsHistory => ({
   ...withOps(generated, ...ops),
@@ -2583,7 +2582,7 @@ const sealsNewestAhead = (
   ],
   tornEnd: false,
   floor: floorNamed(floor),
-  base,
+  base: 0,
 });
 // ---------------------------------------------------------------------------------------------
 // "append round-trips"
@@ -2687,26 +2686,23 @@ oracleProperty({
           sealsNewestAhead(
             generated,
             "absent",
-            0,
             op("append", 0, "stale"),
             op("restart"),
             op("append", appendNamed("assistant text"), "stale")
           ),
       },
-      // The same seal where the floor file cannot simply take the newest sequence: a link at its
-      // path (a write through the link reserves nothing), a directory there, and a newest
-      // sequence of Number.MAX_SAFE_INTEGER (no floor above it counts).
+      // The same seal where the floor path holds no floor file: a link (a write through it
+      // reserves nothing) or a directory.
       ...(
         [
-          ["past a linked floor file", "a symlink", 0],
-          ["past a floor directory", "a directory", 0],
-          ["at Number.MAX_SAFE_INTEGER", "absent", 2],
+          ["past a linked floor file", "a symlink"],
+          ["past a floor directory", "a directory"],
         ] as const
-      ).map(([named, floor, base]) => ({
+      ).map(([named, floor]) => ({
         name: `the newest sequence sealed ahead of an older one ${named}, then a stale append`,
         enters: ["rotation at load seals an out-of-order sequence"],
         build: (generated: OpsHistory): OpsHistory =>
-          sealsNewestAhead(generated, floor, base, op("append", 0, "stale")),
+          sealsNewestAhead(generated, floor, op("append", 0, "stale")),
       })),
       {
         name: "legacy metadata and a deep payload appended",

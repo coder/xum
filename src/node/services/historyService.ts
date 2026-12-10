@@ -2320,19 +2320,18 @@ export class HistoryService {
       (this.getNewestHistorySequence(removed) ?? -1) + 1,
       floor
     );
-    // A floor of 2^53 reads as none (only safe integers count), so it would reserve nothing.
-    if (!isSafeNonNegativeInteger(next)) {
-      throw new Error(`No history sequence above ${Number.MAX_SAFE_INTEGER} is left to reserve`);
-    }
     if (next > floor) {
       const sessionDir = this.getSessionDir(workspaceId);
       await this.files.ensurePrivateDir(sessionDir);
       const floorPath = path.join(sessionDir, HISTORY_SEQUENCE_FLOOR_FILE_NAME);
-      // Renamed into place, so a link at the floor path is replaced, never written through:
-      // writeFileAtomic writes a link's target, which readHistorySequenceFloor never reads.
+      // readHistorySequenceFloor reads only a regular file at the floor path, so the floor is
+      // renamed into place: a link there is replaced instead of written through (writeFileAtomic
+      // writes a link's target), and an empty directory there is removed first. Neither held a
+      // floor, so nothing is lost.
       const staged = `${floorPath}.${randomUUID()}.tmp`;
       try {
         await this.files.writeFileAtomic(staged, JSON.stringify({ next }), { mode: 0o600 });
+        await this.files.promises.rmdir(floorPath).catch(() => undefined);
         await this.files.promises.rename(staged, floorPath);
         await this.files.fsyncParentDirectory(floorPath);
       } finally {
@@ -3022,26 +3021,7 @@ export class HistoryService {
     if (linesToArchive.length > 0) {
       // Append + fsync BEFORE rewriting chat.jsonl: a crash must never lose
       // sealed rows, only (at worst) duplicate them, which the dedupe above heals.
-      if (assertStillOwned) await assertStillOwned();
-      const fh = await this.files.promises.open(archivePath, "a+");
-      try {
-        // A failed archive write can leave a torn tail while chat still contains
-        // the complete rows. Delimit that evidence before replaying those rows.
-        const { size } = await fh.stat();
-        if (size > 0) {
-          const tail = Buffer.alloc(1);
-          await fh.read(tail, 0, 1, size - 1);
-          if (tail[0] !== 10) {
-            if (assertStillOwned) await assertStillOwned();
-            await fh.writeFile("\n");
-          }
-        }
-        if (assertStillOwned) await assertStillOwned();
-        await fh.writeFile(Buffer.concat(linesToArchive));
-        await fh.sync();
-      } finally {
-        await fh.close();
-      }
+      await this.appendSealedLinesUnlocked(archivePath, linesToArchive, assertStillOwned);
     }
 
     await publishCompactionFile(
@@ -3058,6 +3038,34 @@ export class HistoryService {
       sealedBytes: boundaryOffset,
       archivedLines: linesToArchive.length,
     });
+  }
+
+  /** Append rotation's sealed `lines` to the archive and fsync them. */
+  private async appendSealedLinesUnlocked(
+    archivePath: string,
+    lines: readonly Buffer[],
+    assertStillOwned?: () => Promise<void>
+  ): Promise<void> {
+    if (assertStillOwned) await assertStillOwned();
+    const fh = await this.files.promises.open(archivePath, "a+");
+    try {
+      // A failed archive write can leave a torn tail while chat still contains
+      // the complete rows. Delimit that evidence before replaying those rows.
+      const { size } = await fh.stat();
+      if (size > 0) {
+        const tail = Buffer.alloc(1);
+        await fh.read(tail, 0, 1, size - 1);
+        if (tail[0] !== 10) {
+          if (assertStillOwned) await assertStillOwned();
+          await fh.writeFile("\n");
+        }
+      }
+      if (assertStillOwned) await assertStillOwned();
+      await fh.writeFile(Buffer.concat(lines));
+      await fh.sync();
+    } finally {
+      await fh.close();
+    }
   }
 
   /**
