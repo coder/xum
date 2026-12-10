@@ -182,6 +182,10 @@ export class BashMonitorPersistence {
       await this.deps.registry().remove(workspaceId, payload.processId, createdAt);
       return true;
     }
+    // An exit wake has no registry record to update (see MonitorArmedPayload.exitWake), and a
+    // runtime failure must not create one: its monitor-lost wake offers task_await and a filter,
+    // which a bash-only model does not have. The failed exit wake ends without a wake.
+    if (payload.armMetadata?.exitWake != null) return true;
     if (payload.reason === "failed") {
       return await this.persistFailed(workspaceId, payload, wasCanceled);
     }

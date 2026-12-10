@@ -2,6 +2,9 @@ import { shellQuote } from "@/common/utils/shell";
 import { buildGuardedCommand, buildShellExport } from "./shellEnv";
 export { shellQuote };
 
+/** Exit codes above this record a signal: 128 + N for signal N, the shell's convention. */
+export const EXIT_CODE_SIGNAL_BASE = 128;
+
 /** Exit code for process killed by SIGKILL (128 + 9) */
 export const EXIT_CODE_SIGKILL = 137;
 

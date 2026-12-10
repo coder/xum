@@ -19,6 +19,7 @@ import type {
   BackgroundOutputRead,
   ExecOptions,
   ExecStream,
+  LocalChildProcess,
   OutputReadOptions,
 } from "@/node/runtime/Runtime";
 import { constants } from "fs";
@@ -1042,7 +1043,8 @@ function settleFailedMigration(exitCode: Promise<number>, realOutputDir: string)
  * Both stdout and stderr are written to a unified output.log file.
  */
 class MigratedBackgroundHandle implements BackgroundHandle {
-  readonly localProcess?: HolderEvidence;
+  // The exec's own evidence object: its exitSignal is set when the command exits.
+  readonly localProcess?: LocalChildProcess;
   private exitCodeValue: number | null = null;
   private consuming = false;
   private outputFd: fs.FileHandle | null = null;

@@ -21,7 +21,12 @@ import {
   type OutputShownPayload,
 } from "./backgroundProcessManager";
 import { shellQuote } from "@/node/runtime/backgroundCommands";
-import { localBgWorkspaceDir, spawnProcess } from "./backgroundProcessExecutor";
+import {
+  localBgWorkspaceDir,
+  migrateToBackground,
+  spawnProcess,
+} from "./backgroundProcessExecutor";
+import assert from "@/common/utils/assert";
 import { getSelfIdentity, linuxBirth } from "@/node/utils/concurrency/processLiveness";
 import { LocalRuntime } from "@/node/runtime/LocalRuntime";
 import { makeTestEffectRunner } from "./di/testEffectRunner";
@@ -2699,6 +2704,215 @@ describe("BackgroundProcessManager", () => {
         expect(shownEvents).toHaveLength(1);
         expect(shownEvents[0].terminalStatusShown).toBe(true);
       });
+    });
+  });
+
+  // A bash-only call in the background wakes its owner once, when the process exits on its own
+  // with a code. The manager's side of that promise is the settlement it records: `wakeOnExit`
+  // on the snapshot the wake reconciler reads says whether a wake is owed.
+  describe("exit wakes", () => {
+    function stoppedEvent(processId: string): Promise<MonitorStoppedPayload> {
+      return new Promise((resolve) => {
+        const handler = (_workspaceId: string, payload: MonitorStoppedPayload) => {
+          if (payload.processId !== processId) return;
+          manager.off("monitor:stopped", handler);
+          resolve(payload);
+        };
+        manager.on("monitor:stopped", handler);
+      });
+    }
+
+    function wakeSnapshot(processId: string) {
+      return manager
+        .pullMonitorWakeSignals(testWorkspaceId)
+        .find((snapshot) => snapshot.processId === processId);
+    }
+
+    function recordEvents() {
+      const armed: MonitorArmedPayload[] = [];
+      const matches: MonitorMatchPayload[] = [];
+      manager.on("monitor:armed", (_workspaceId, payload) => armed.push(payload));
+      manager.on("monitor:match", (_workspaceId, payload) => matches.push(payload));
+      return { armed, matches };
+    }
+
+    /** A command started in the foreground and moved to the background, as bash.ts does. */
+    async function migrate(script: string, processId: string) {
+      const stream = await runtime.exec(script, { cwd: process.cwd(), timeout: 60 });
+      const migrated = await migrateToBackground(
+        stream,
+        { cwd: process.cwd(), workspaceId: testWorkspaceId, processId, script, existingOutput: [] },
+        bgOutputDir
+      );
+      assert(migrated.success, "migration failed");
+      const stopped = stoppedEvent(processId);
+      manager.registerMigratedProcess(
+        migrated.handle,
+        processId,
+        testWorkspaceId,
+        script,
+        migrated.outputDir,
+        processId,
+        { exitWake: true }
+      );
+      const pid = migrated.handle.localProcess?.pid;
+      assert(pid != null, "a local exec records its pid");
+      return { handle: migrated.handle, outputDir: migrated.outputDir, pid, stopped };
+    }
+
+    it.each([0, 3])(
+      "owes one wake for its own exit with code %i, naming its process group and log",
+      async (code) => {
+        const events = recordEvents();
+        const result = await manager.spawn(
+          runtime,
+          testWorkspaceId,
+          `printf 'exit wake output\\n'; exit ${code}`,
+          { cwd: process.cwd(), displayName: `exit-wake-${code}`, exitWake: true }
+        );
+        assert(result.success, "spawn failed");
+        const stopped = await stoppedEvent(result.processId);
+
+        expect(stopped).toMatchObject({
+          reason: "completed",
+          terminal: { status: "exited", exitCode: code, wakeOnExit: true },
+        });
+        const snapshot = wakeSnapshot(result.processId);
+        expect(snapshot?.terminal).toMatchObject({
+          status: "exited",
+          exitCode: code,
+          wakeOnExit: true,
+        });
+        const logPath = `${result.outputDir}/output.log`;
+        expect(snapshot?.exitWake).toEqual({ pid: result.pid, logPath });
+        expect(await fs.readFile(logPath, "utf8")).toBe("exit wake output\n");
+        // One settlement notice, carrying no output, and nothing for the persisted registry.
+        expect(events.matches).toHaveLength(1);
+        expect(events.matches[0]).toMatchObject({
+          lines: [],
+          terminal: { status: "exited", exitCode: code },
+        });
+        expect(events.armed).toEqual([]);
+      }
+    );
+
+    it.each([
+      ["an exit wake", false, { exitWake: true }],
+      // Calibration: a filter monitor still wakes on any settlement, as before exit wakes.
+      [
+        "a filter monitor",
+        true,
+        { monitor: { filter: "NEVER", pattern: /NEVER/, exclude: false, cooldownMs: 0 } },
+      ],
+    ] as const)(
+      "%s settles on a kill of its process group, owing a wake: %p",
+      async (_kind, owed, options) => {
+        const result = await manager.spawn(runtime, testWorkspaceId, "sleep 30", {
+          cwd: process.cwd(),
+          displayName: "exit-wake-signal",
+          ...options,
+        });
+        assert(result.success, "spawn failed");
+        const stopped = stoppedEvent(result.processId);
+        process.kill(-result.pid, "SIGTERM");
+
+        expect((await stopped).terminal).toMatchObject({
+          status: "exited",
+          exitCode: 143,
+          wakeOnExit: owed,
+        });
+      }
+    );
+
+    it("owes no wake when Xum terminates the process", async () => {
+      const timedOut = await manager.spawn(runtime, testWorkspaceId, "sleep 30", {
+        cwd: process.cwd(),
+        displayName: "exit-wake-timeout",
+        exitWake: true,
+        timeoutSecs: 1,
+      });
+      const stopped = await manager.spawn(runtime, testWorkspaceId, "sleep 30", {
+        cwd: process.cwd(),
+        displayName: "exit-wake-task-stop",
+        exitWake: true,
+      });
+      assert(timedOut.success && stopped.success, "spawn failed");
+      const timeoutSettled = stoppedEvent(timedOut.processId);
+      const stopSettled = stoppedEvent(stopped.processId);
+      await manager.terminate(stopped.processId, { monitorDisposition: "discard" });
+
+      expect((await timeoutSettled).terminal).toMatchObject({
+        status: "killed",
+        wakeOnExit: false,
+      });
+      expect(await stopSettled).toMatchObject({ reason: "canceled" });
+      expect(wakeSnapshot(stopped.processId)?.terminal).toBeUndefined();
+    });
+
+    it.each([
+      ["exits with code 3", "exit 3", { status: "exited", exitCode: 3, wakeOnExit: true }],
+      // A local exec reports a signal death as code 0; flat results keep reporting that.
+      ["is killed by a signal", "sleep 30", { status: "exited", exitCode: 0, wakeOnExit: false }],
+    ] as const)(
+      "a process moved from the foreground owes a wake as a spawned one does when it %s",
+      async (_case, script, terminal) => {
+        const migrated = await migrate(script, "exit-wake-migrated");
+        if (script === "sleep 30") process.kill(-migrated.pid, "SIGTERM");
+
+        expect((await migrated.stopped).terminal).toMatchObject(terminal);
+        expect(await migrated.handle.getExitCode()).toBe(terminal.exitCode);
+        expect(wakeSnapshot("exit-wake-migrated")?.exitWake).toEqual({
+          pid: migrated.pid,
+          logPath: `${migrated.outputDir}/output.log`,
+        });
+      }
+    );
+
+    it("is not an armed monitor: the sidebar count and the process list leave it out", async () => {
+      const result = await manager.spawn(runtime, testWorkspaceId, "sleep 30", {
+        cwd: process.cwd(),
+        displayName: "exit-wake-listing",
+        exitWake: true,
+      });
+      assert(result.success, "spawn failed");
+      const proc = await manager.getProcess(result.processId);
+      assert(proc != null, "process is tracked");
+
+      expect(manager.getActiveMonitorCount(testWorkspaceId)).toBe(0);
+      expect(manager.getMonitorSnapshot(proc)).toBeUndefined();
+      expect(wakeSnapshot(result.processId)?.retired).toBe(false);
+    });
+
+    it("a canceled exit wake never wakes, though the process keeps running and exits later", async () => {
+      const gate = path.join(bgOutputDir, "exit-wake-gate");
+      const result = await manager.spawn(
+        runtime,
+        testWorkspaceId,
+        `while [ ! -f ${shellQuote(gate)} ]; do sleep 0.05; done; exit 0`,
+        { cwd: process.cwd(), displayName: "exit-wake-canceled", exitWake: true }
+      );
+      assert(result.success, "spawn failed");
+      const events = recordEvents();
+      const createdAt = wakeSnapshot(result.processId)?.createdAt;
+      assert(createdAt != null, "the exit wake is armed");
+      // Another generation's Stop does not reach this one.
+      manager.cancelExitWake(result.processId, "2000-01-01T00:00:00.000Z");
+      expect(wakeSnapshot(result.processId)?.retired).toBe(false);
+
+      const canceled = stoppedEvent(result.processId);
+      manager.cancelExitWake(result.processId, createdAt);
+      expect(await canceled).toMatchObject({ reason: "canceled" });
+      expect((await manager.getProcess(result.processId))?.status).toBe("running");
+
+      await fs.writeFile(gate, "");
+      await waitForCondition(
+        async () => (await manager.getProcess(result.processId))?.status === "exited",
+        MONITOR_WAIT
+      );
+      // A wake left armed would settle now; a canceled one is already retired.
+      await waitForCondition(() => wakeSnapshot(result.processId)?.retired === true, MONITOR_WAIT);
+      expect(wakeSnapshot(result.processId)?.terminal).toBeUndefined();
+      expect(events.matches).toEqual([]);
     });
   });
 

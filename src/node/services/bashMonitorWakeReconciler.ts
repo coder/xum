@@ -45,6 +45,18 @@ interface BashMonitorMatchSnapshot {
   throughOffset: number;
 }
 
+/**
+ * A bash-only exit wake: a monitor that watches no output and wakes its owner once, when the
+ * process exits on its own with a code. A bash-only model has no task_await, so the wake names
+ * where it reads the output itself.
+ */
+export interface BashMonitorExitWake {
+  /** Process group ID; absent when Xum has none (a command moved from a remote exec). */
+  pid?: number;
+  /** The file that receives the process's output. */
+  logPath: string;
+}
+
 export interface BashMonitorProcessSnapshot {
   processId: string;
   taskId: string;
@@ -54,6 +66,8 @@ export interface BashMonitorProcessSnapshot {
   filterExclude: boolean;
   script: string;
   createdAt: string;
+  /** Set for an exit wake, whose filter is empty. */
+  exitWake?: BashMonitorExitWake;
   match?: BashMonitorMatchSnapshot;
   terminal?: BashMonitorTerminalSummary;
   lost?: BashMonitorLostSummary;

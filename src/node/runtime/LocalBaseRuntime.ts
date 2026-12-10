@@ -18,6 +18,7 @@ import type {
   WorkspaceForkResult,
   InitLogger,
   EnsureReadyResult,
+  LocalChildProcess,
   ReadFileOptions,
   RuntimeLocation,
 } from "./Runtime";
@@ -503,7 +504,7 @@ export abstract class LocalBaseRuntime implements Runtime {
         })
     );
 
-    const localProcess = getLocalProcessEvidence(childProcess.pid);
+    const localProcess: LocalChildProcess | undefined = getLocalProcessEvidence(childProcess.pid);
 
     // Wrap in DisposableProcess for automatic cleanup
     const disposable = new DisposableProcess(childProcess);
@@ -529,7 +530,10 @@ export abstract class LocalBaseRuntime implements Runtime {
       // The 'close' event waits for ALL child processes (including background ones) to exit,
       // which causes hangs when users spawn background processes like servers.
       // The 'exit' event fires when the main bash process exits, which is what we want.
-      childProcess.on("exit", (code) => {
+      childProcess.on("exit", (code, signal) => {
+        // Before exitCode resolves, so a reader of the exit code sees the signal too. A plain
+        // field, not a getter: the evidence outlives the exec, and a closure would keep it alive.
+        if (localProcess != null) localProcess.exitSignal = signal;
         // Clean up any background processes (process group cleanup)
         // This prevents zombie processes when scripts spawn background tasks
         if (childProcess.pid !== undefined) {
