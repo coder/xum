@@ -20,6 +20,9 @@ const TURN: WakeSignals = {
   heartbeat: null,
 };
 
+/** A promise and its settlers (bun's typings; ES2023's lib has no PromiseWithResolvers). */
+type Pending<T> = ReturnType<typeof Promise.withResolvers<T>>;
+
 const flush = async () => {
   for (let i = 0; i < 5; i++) await new Promise((resolve) => setImmediate(resolve));
 };
@@ -53,7 +56,7 @@ function setup(wakeSignals: () => Promise<WakeSignals>) {
       return () => (timer.live = false);
     },
   };
-  const calls: Array<{ refresh: boolean; answer: PromiseWithResolvers<Response> }> = [];
+  const calls: Array<{ refresh: boolean; answer: Pending<Response> }> = [];
   const inner = Object.assign((_input: RequestInfo | URL, init?: RequestInit) => {
     const body = JSON.parse(init?.body as string) as { max_tokens: number };
     const answer = Promise.withResolvers<Response>();
@@ -100,7 +103,7 @@ function setup(wakeSignals: () => Promise<WakeSignals>) {
 
 describe("a refused or lost request while a refresh is underway", () => {
   test("lost during the wake lookup: one refresh leaves, not two", async () => {
-    const lookups: Array<PromiseWithResolvers<WakeSignals>> = [];
+    const lookups: Array<Pending<WakeSignals>> = [];
     const ws = setup(() => {
       const lookup = Promise.withResolvers<WakeSignals>();
       lookups.push(lookup);
