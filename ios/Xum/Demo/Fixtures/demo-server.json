@@ -333,7 +333,7 @@
     "keepScreenAwake": false,
     "toolSearchEnabled": true,
     "bashAiProxyEnabled": false,
-    "agentHeartbeatsEnabled": false,"agentHeartbeatsEnabled": false,
+    "agentHeartbeatsEnabled": false,
     "userPreferences": {
       "notifications": { "notifyOnResponseByWorkspace": { "c7a2185e0f": true } },
       "workspaceCreation": { "byProject": { "/home/demo/src/tidepool-web": { "notifyOnResponseAutoEnable": true } } }

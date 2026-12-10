@@ -69,10 +69,12 @@ struct AlertTracker {
         seen[workspaceId] = .some(now.attention)
         // Without a turn end, an unseen workspace's state is not news: record it as a snapshot.
         guard turnEnded || known != nil else { return nil }
-        // The workspace's notify-on-response (WorkspaceMenuBar) gates every kind, like the web.
-        guard notify else { return nil }
         let previous = known ?? nil
         guard let kind = Self.kind(previous: previous, now: now, turnEnded: turnEnded) else { return nil }
+        // The workspace's notify-on-response (WorkspaceMenuBar) silences only the response-complete
+        // alert, like the web (App.tsx gates that notification alone): needs-you and failed
+        // still reach the user on a muted workspace.
+        guard kind != .finished || notify else { return nil }
         // Side chats and sub-agents are part of another chat's flow (App.tsx skips side chats).
         guard let workspace, workspace.parentWorkspaceId == nil, !onScreen, enabled.contains(kind) else { return nil }
         return LocalAlert(workspaceId: workspaceId, kind: kind, title: workspace.displayName, body: Self.body(now))

@@ -294,7 +294,7 @@ extension AppModelNotifyTests {
     }
 }
 
-/// A muted workspace alerts nothing and a watched one alerts, whatever the kinds allow.
+/// A muted workspace keeps needsYou and failed alerts; the bell only silences response-complete.
 extension LocalAlertTests {
     @Test func aMutedWorkspaceStaysQuietAndAWatchedOneAlerts() {
         var t = AlertTracker()
@@ -303,8 +303,12 @@ extension LocalAlertTests {
         func obs(_ a: Attention?) -> WorkspaceObservation {
             WorkspaceObservation(attention: a, finalText: nil, wasCompaction: false)
         }
+        // The web gates only the response-complete notification (App.tsx): an unwatched
+        // workspace still raises needsYou and failed alerts.
         t.snapshot("w1", nil)
         #expect(t.observe("w1", obs(nil), turnEnded: true, workspace: root, onScreen: false, enabled: all, notify: false) == nil)
+        #expect(t.observe("w1", obs(.question("Which DB?")), turnEnded: true, workspace: root, onScreen: false, enabled: all, notify: false)?.kind == .needsYou)
+        #expect(t.observe("w1", obs(.error("Rate limited")), turnEnded: true, workspace: root, onScreen: false, enabled: all, notify: false)?.kind == .failed)
         #expect(t.observe("w1", obs(nil), turnEnded: true, workspace: root, onScreen: false, enabled: all, notify: true)?.kind == .finished)
         // The gate precedes the kinds: a watched workspace with the kind off is still quiet.
         #expect(t.observe("w2", obs(nil), turnEnded: true, workspace: root, onScreen: false, enabled: [], notify: true) == nil)

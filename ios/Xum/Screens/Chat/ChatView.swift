@@ -1663,18 +1663,19 @@ private struct WorkspaceNotifyMenu: View {
     }
 
     var body: some View {
+        let on = notify.wrappedValue
         Menu {
             Toggle("Notify on all responses", isOn: notify)
             Toggle("Auto-enable for new workspaces in this project", isOn: autoEnable)
         } label: {
-            Image(systemName: notify.wrappedValue ? "bell.fill" : "bell.slash")
+            Image(systemName: on ? "bell.fill" : "bell.slash")
                 .font(.system(size: 14, weight: .semibold))
                 .frame(width: 32, height: 32)
                 .contentShape(Rectangle())
         }
-        .foregroundStyle(notify.wrappedValue ? XumColor.contentPrimary : XumColor.contentSecondary)
+        .foregroundStyle(on ? XumColor.contentPrimary : XumColor.contentSecondary)
         .accessibilityLabel("Notifications")
-        .accessibilityValue(notify.wrappedValue ? "Notify on all responses: on" : "Notify on all responses: off")
+        .accessibilityValue(on ? "Notify on all responses: on" : "Notify on all responses: off")
     }
 }
 
