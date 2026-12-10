@@ -225,7 +225,7 @@ async function lockFile(): Promise<string> {
   return read.data.content;
 }
 
-function dream(model: MockLanguageModelV3) {
+function dream(model: MockLanguageModelV3, options: { excludeProjectSkillContent?: boolean } = {}) {
   return runMemoryConsolidation({
     model,
     agentBody: "Consolidate the memory directories.",
@@ -234,6 +234,7 @@ function dream(model: MockLanguageModelV3) {
     ctx,
     dryRun: false,
     historyIndex: index,
+    ...options,
   });
 }
 
@@ -279,6 +280,17 @@ describe("dream source checks", () => {
     // The run's transcript is not kept: the op's note is the record of the checks it made.
     expect(result.ops[0].note).toContain(`a1:${staleSeq} read`);
     expect(result.ops[0].note).toContain(`a1:${newerSeq} read (added)`);
+  });
+
+  it("gives a run that excludes project skill content no history tool", async () => {
+    // Transcript rows can carry project skill content: an untrusted project's run must not read
+    // them for its provider, and with no reads it can cite none.
+    for (const excludeProjectSkillContent of [false, true]) {
+      const model = scriptedModel([[...say("nothing to do"), finish("stop")]]);
+      await dream(model, { excludeProjectSkillContent });
+      const offered = (model.doStreamCalls[0]?.tools ?? []).map((tool) => tool.name);
+      expect(offered.includes("history")).toBe(!excludeProjectSkillContent);
+    }
   });
 
   it("refuses a citation of a row the run did not read", async () => {
