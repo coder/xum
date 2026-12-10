@@ -221,6 +221,31 @@ struct SendingRowTests {
         #expect(server.bodies("workspace/sendMessage").count == 1)
     }
 
+    /// A send whose reply and first lookup were lost, refused by a later lookup a chat event ran:
+    /// no attempt is left to report it, so its text comes back without a notice, as on the web,
+    /// and the wait for its turn ends with it (#8470).
+    @Test func aSendALaterLookupRefusesEndsTheWaitForItsTurn() async throws {
+        let server = FakeServer()
+        let s = store(server)
+        s.draft.retryDelay = { _ in .seconds(3600) }
+        try await send(s, "hello").value
+        let id = try sendId(server)
+        server.failures["drafts/resolveSends"] = APIError.transport("offline")
+        server.sendReply = .failure(APIError.transport("The network connection was lost."))
+        server.finishSend()
+        await settle()
+        #expect(s.isStreaming)
+        server.failures = [:]
+        server.statuses[id] = "not-accepted"
+        s.draft.onSendEvent()
+        await settle()
+        #expect(!s.isStreaming)
+        #expect(transcript(s).isEmpty)
+        #expect(s.draft.text == "hello")
+        #expect(s.notSent == nil)
+        await s.draft.abortRetries()
+    }
+
     /// Retry on an unconfirmed send the server never got: its answer returns the text, as any
     /// refusal does.
     @Test func retryingAnUnconfirmedSendTheServerNeverGotReturnsItsText() async throws {
