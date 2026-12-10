@@ -1559,14 +1559,22 @@ reviews: [JSONValue] = [], model: String, agentId: String, thinking: ThinkingLev
     }
 
     /// What the web's toast would say after a command ran.
-    private(set) var commandNotice: (id: Int, text: String)?
+    enum NoticeKind: Equatable, Sendable {
+        /// A command's result (the web's success toast).
+        case success
+        /// Information, not a result (the web's info toast).
+        case info
+    }
+
+    private(set) var commandNotice: (id: Int, text: String, kind: NoticeKind)?
     private var noticeSeq = 0
 
-    /// A command's success also ends the error a failed command left (not a turn's failure).
-    func notice(_ text: String) {
-        if !lastErrorFromStream { lastError = nil }
+    /// A command's success also ends the error a failed command left (not a turn's failure);
+    /// an informational notice is no result and leaves the error alone.
+    func notice(_ text: String, kind: NoticeKind = .success) {
+        if kind == .success, !lastErrorFromStream { lastError = nil }
         noticeSeq += 1
-        commandNotice = (noticeSeq, text)
+        commandNotice = (noticeSeq, text, kind)
     }
 
     func dismissNotice(_ id: Int) {

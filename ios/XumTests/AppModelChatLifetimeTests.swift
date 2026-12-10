@@ -181,6 +181,26 @@ struct AppModelChatLifetimeTests {
         #expect(backend.removeRequests.map { $0["workspaceId"]?.string } == ["side1"])
     }
 
+    /// A side chat that left the list on its own (the web closed its tab) keeps no local traces and
+    /// sends no second forced remove: the server already dropped it.
+    @Test func aSideChatGoneElsewhereClosesItsLocalTracesWithoutARemove() async throws {
+        let backend = Backend()
+        let m = model(backend)
+        ComposerChoiceMemory.picks["w1"] = ComposerChoiceMemory.Choice(agent: "exec", model: nil, thinking: .medium)
+        defer { ComposerChoiceMemory.picks = [:] }
+        let side = try await m.openSideChat(from: "w1")
+        #expect(ComposerChoiceMemory.picks["side1"] != nil)
+        let opened = try #require(m.chatStore("side1"))
+        // The server dropped it, as the web's tab close does: a metadata event without one.
+        m.list?.applyMetadata(["type": "update", "workspaceId": "side1"])
+        #expect(m.list?.workspace("side1") == nil)
+
+        m.sideChatDropped(side)
+        #expect(backend.removeRequests.isEmpty)
+        #expect(ComposerChoiceMemory.picks["side1"] == nil)
+        #expect(m.chatStore("side1") !== opened)
+    }
+
     /// useDiscardSideChatOnLeave: closing a side chat is not a delete the user asked for, so a
     /// refused removal opens no dialog.
     @Test func aRefusedSideChatDiscardShowsNoDialog() async throws {
