@@ -65,18 +65,18 @@
  * cache wrapper. The model (requestPrefixParityModel.ts) renders each step's response from the plan
  * alone, in the block forms each provider documents, and reads the tool results the turn sent from
  * the requests the turn made: what a tool result looks like is the tool's, and L3 only asks that
- * the rebuild repeat it. The histories are chats of up to three turns over 22 tool kinds (MCP text,
+ * the rebuild repeat it. The histories are chats of up to three turns over 26 tool kinds (MCP text,
  * image, link, resource, structured and error results, a call without server identity, a throwing
  * tool, a result of `undefined`, deep JSON, binary and ANSI bytes, lookalike tags, attachments,
- * task_await polls, a result shaped like the removed image tools', a native web search), thinking
- * signed, unsigned and redacted, text before and after calls, and each way a turn ends: an answer,
- * a Stop (in the answer, or while one of the last tool step's calls runs, after the ones before
- * it returned), a provider 500, 529 or 400;
- * the next turn is a new message or a resume. Each turn runs
- * under the exec or the plan agent: once the model has a reply, a request under another agent
- * than the conversation's (the newest reply's, or the newest note's after it) sends
- * injectAgentTransition's note right before the user row the turn starts with (decision F5), or
- * on a resume right after the newest row it sends, with the plan file the plan
+ * task_await polls, a result shaped like the removed image tools', a native web search that
+ * answers, fails, or is deferred past a parallel client call),
+ * thinking signed, unsigned and redacted, text before and after calls, and each way a turn ends:
+ * an answer, a Stop (in the answer, or while one of the last tool step's calls runs, after the
+ * ones before it returned), a provider 500, 529 or 400; the next turn is a new message or a
+ * resume. Each turn runs under the exec or the plan agent: once the model has a reply, a request
+ * under another agent than the conversation's (the newest reply's, or the newest note's after
+ * it) sends injectAgentTransition's note right before the user row the turn starts with
+ * (decision F5), or on a resume right after the newest row it sends, with the plan file the plan
  * agent wrote on a plan handoff, and every later request owes that note where the switch sent
  * it, though the plan file and the agent change later and the switch turn may leave no reply
  * row. Rows other
@@ -91,7 +91,9 @@
  * container past the bound or exactly at it, in objects or arrays, along a first or a later
  * child, beside shallow parts. A constructed history reaches each bug class and each rebuild
  * point. One history replays the real Anthropic response recorded in
- * tests/fixtures/anthropic/opus-5-5-fast-mode.json.
+ * tests/fixtures/anthropic/opus-5-5-fast-mode.json, and every native web search that answers
+ * streams the search blocks of a real exchange recorded through the Coder AI gateway
+ * (src/node/services/__fixtures__/anthropicNativeWebSearchTurn.json).
  *
  * Wire facts the model encodes, each observed in the request bodies the real SDKs wrote here or
  * documented:
@@ -102,6 +104,17 @@
  *   where it goes), so both sides drop it.
  * - A response's `caller: {type: "direct"}` on a tool_use block is the default; the AI SDK sends
  *   it back in-turn and the rebuild does not (observed; decision L1).
+ * - A native web search goes back as the `server_tool_use` and `web_search_tool_result` blocks the
+ *   API returned, each result's `encrypted_content` included (documented: "send the assistant's
+ *   content blocks back exactly as you received them"; a missing or modified one fails with a
+ *   400), so the thinking after it replays as sent (decision 1). The rebuild of the recorded
+ *   exchange got a 200 that read all of the previous request from the cache (observed). A failed
+ *   search is a 200 whose result block holds `{type: "web_search_tool_result_error", error_code}`
+ *   (documented, "Errors"), and goes back the same way. A search run beside a client call can
+ *   be deferred: its server_tool_use ends the step, and its result opens the next step's
+ *   response (documented: the search runs in the next request). The API rejects a request whose
+ *   search result has `title: null` or no title with a 400 (observed live), though the Anthropic
+ *   provider's response schema allows a null title; such a result is out of the domain (D3).
  * - The AI SDK sends a step's client tool calls after its other blocks (observed: a text streamed
  *   after the calls comes first), a signature-less thinking block not at all (observed), and a
  *   thrown tool error as `content: "Error: boom", is_error: true` on Anthropic and
@@ -116,9 +129,19 @@
  * new context, which start cold on purpose (promptCachePrefixMonitor.ts:183); the `images`
  * option at a step boundary (Anthropic's own rule); L2's exception for a thinking-strip receipt
  * the turn writes is not generated (no generated turn changes its thinking or tool set). Classes
- * 1, 5, 9, 10, 11 and 12 are decided and fixed in later changes; until then each is one limit
+ * 5, 9, 10, 11 and 12 are decided and fixed in later changes; until then each is one limit
  * function in requestPrefixParityModel.ts, worded about what the code does, applied to both
- * sides of each comparison.
+ * sides of each comparison. Two class 1 limits are decided as limits (D2, D3):
+ * - limitOpenDeferredSearch: a turn that ends while a deferred native web search is open (a
+ *   provider error on the request after its step, or a Stop before its result) sent the open
+ *   server_tool_use, and the rebuild drops it. No request both repeats those bytes and is
+ *   accepted: anything after the tool results while the search is open is a 400.
+ * - limitMalformedSearchResults: the laws judge well-formed responses; a search result without
+ *   the fields the SDK's replay schema requires, or with a title the API rejects (null), is
+ *   stored as a client tool part and is never streamed (real reach 0 of 215 stored result lists).
+ *   For an untitled result the code does what main does: beside a client call, the next step
+ *   fails to build within the turn, so no request sends the result, and the rebuild sends the
+ *   search as a client tool call and result.
  */
 
 import { oracleProperty, type Observation } from "@tanstack/oracles";
@@ -180,14 +203,17 @@ const DECISIONS = [
   `${DECISION_Q}: (Q3b) the retry after a 413 "request too large" drops media on purpose (dropToolMedia), a stated exception to L1 worded about the code.`,
   `${DECISION_Q}: (F5) the agent switch note goes before the switch turn's first user row (a fixed row, so L1 holds), restoring main's order: note first, the user's text last (Option A, round 6).`,
   `${DECISION_Q}: (Q3c) a Stop during tool execution is no exception: every request after it answers each call the Stop left running with a synthetic "interrupted" result, so the prefix holds and every tool_use is answered.`,
+  `${DECISION}: D2 (Option B) a turn that ends while a deferred native web search is open is a stated limit of L1: the rebuild drops the open call.`,
+  `${DECISION}: D3 (Option A) L1's domain is well-formed provider responses; a web search result failing the SDK replay schema is a stated limit.`,
+  `${DECISION_Q}: D3's limit widens: a web search result the API rejects (title null) counts as non-replayable and is dropped as main does, on in-turn and rebuild paths alike. Reason: no request both repeats the bytes and is accepted (as D2). In-turn the code does what main does: beside a client call, the next step fails to build (limitMalformedSearchResults).`,
 ].join(" ");
 const SCOPE =
   "The system prompt and tools sections, compaction and a new context (cold on purpose, promptCachePrefixMonitor.ts:183) and the `images` option at a step boundary are out of scope.";
 const CLASS_LIMITS =
-  "Until their changes land, both sides of each comparison pass through one limit function per class (requestPrefixParityModel.ts): after a native web_search StepApply writes an `end` thinking-replay receipt and the rebuild strips the thinking of every turn up to it and replays the search as a client call (class 1); where a turn's reply leaves no sendable content on its wire (an empty reply, class 5; a whitespace-only one, which the rebuild drops as it drops an empty one, so class 5 covers it by reading F6 Option A, pending the maintainer; or, on OpenAI, a reasoning-only reply, which the rebuild drops by decision P-DQ4 because OpenAI rejects a reasoning item without its following item with a 400 reported in vercel/ai#7099 and OpenAI community threads; decision 5b) the rebuild joins the user rows that meet with a newline and drops a [CONTINUE] row a user row now follows, and it joins user rows that meet for any other reason (a Token Budget warning or another row before a user row, a row written between a request and its reply) the same way, which class 5's decided rule covers: user rows that meet become separate blocks of one message (class 5); in-turn requests carry a whitespace-only text of a step with calls that the rebuild drops (class 9); turnRequestBuilder inserts MCP Apps context before the newest user row on every request (class 10); in-turn requests carry the model's agent-message and plan-review tags that the rebuild renames (class 11); in-turn OpenAI requests name earlier items by item_reference (class 12, read as the item it names).";
+  "Until their changes land, both sides of each comparison pass through one limit function per class (requestPrefixParityModel.ts): where a turn's reply leaves no sendable content on its wire (an empty reply, class 5; a whitespace-only one, which the rebuild drops as it drops an empty one, so class 5 covers it by reading F6 Option A, pending the maintainer; or, on OpenAI, a reasoning-only reply, which the rebuild drops by decision P-DQ4 because OpenAI rejects a reasoning item without its following item with a 400 reported in vercel/ai#7099 and OpenAI community threads; decision 5b) the rebuild joins the user rows that meet with a newline and drops a [CONTINUE] row a user row now follows, and it joins user rows that meet for any other reason (a Token Budget warning or another row before a user row, a row written between a request and its reply) the same way, which class 5's decided rule covers: user rows that meet become separate blocks of one message (class 5); in-turn requests carry a whitespace-only text of a step with calls that the rebuild drops (class 9); turnRequestBuilder inserts MCP Apps context before the newest user row on every request (class 10); in-turn requests carry the model's agent-message and plan-review tags that the rebuild renames (class 11); in-turn OpenAI requests name earlier items by item_reference (class 12, read as the item it names). Decided limit D2 (limitOpenDeferredSearch): a turn that ends while a deferred native web search is open (a provider error on the request after its step, or a Stop before its result) sent the open server_tool_use, which the rebuild drops, because any content after the tool results while it is open is a 400.";
 const EXCEPTIONS = `Exceptions, each one predicate in requestPrefixParityModel.ts over the owed entries, applied to the owed side alone so a rebuild that keeps what it excepts still fails. A request with thinking off on a model that binds thinking to its prefix replays no thinking of history (thinkingTurnedOff: messagePipeline.ts's anthropicThinkingReplay picks "strip" for it, #5086; ${DECISION_Q}, Q3 a). It is generated as a final wake that turns thinking off after Anthropic turns that thought, on Claude Sonnet 5.5, which binds and offers off; where a reply thinks alone, the request with thinking off drops its row or message, so the rows around it meet as after an empty reply (class 5's limit joins them) and a resume after a partial row of thinking alone adds no [CONTINUE] (F8c Option A, pending the maintainer). AgentSession builds every request from a 413 "request too large" until a turn completes with dropToolMedia (toolMediaRetryInput), which sends each tool attachment of the history as an omission note (toolMediaDroppedAt: extractToolMediaAsUserMessagesFromModelMessages; ${DECISION_Q}, Q3 b): the images of a tool-media row become one note after its "[Attached N ...]" text, which a user text after them joins with a newline, a tool result's images one note at its end, and the user's own images stay. Every later rebuild owes the same notes for the media of the turns before the newest such turn, and the media of that turn and later ones as they went out.`;
 const NOT_GENERATED =
-  "Not generated: a thinking-strip receipt written within a turn (L2's exception), a tool set that changes between turns, a thinking level that changes other than at the final wake (thinking turned back on after an off turn, a switch on OpenAI or on a model that does not bind thinking), provider-side compaction, an OpenAI request without server-side storage.";
+  "Not generated: a web search result block without the fields the Anthropic provider's replay schema requires, or with a null title, which the API rejects with a 400 (decision D3, widened 2026-12-09; such a result is stored as a client tool part, isReplayableWebSearchResult; real reach 0 of 215). Not generated: a thinking-strip receipt written within a turn (L2's exception), a tool set that changes between turns, a thinking level that changes other than at the final wake (thinking turned back on after an off turn, a switch on OpenAI or on a model that does not bind thinking), provider-side compaction, an OpenAI request without server-side storage.";
 
 // ---------------------------------------------------------------------------------------------
 // States: the rebuild points and the bug classes, each entered by a constructed history.
@@ -316,9 +342,13 @@ const STATES = {
     plan.turns.some(
       (turn) => turn.partial?.calls.some((call) => call.kind.startsWith("mcp_")) === true
     ),
-  // Its search goes out as class 1's client call; thinking after it gives the row a receipt.
+  // Its search replays as the blocks it streamed, so the thinking after it stays.
   "a Stop while calls ran after a native web search": (plan: Plan) =>
-    plan.turns.some((turn) => stoppedInTools(turn) && turn.partial?.search === true),
+    plan.turns.some((turn) => stoppedInTools(turn) && turn.partial?.search === "results"),
+  // D2 and Q3 together: the search never gets its result, and its step's client calls get the
+  // interrupted result.
+  "a Stop while the calls beside a deferred native web search ran": (plan: Plan) =>
+    plan.turns.some((turn) => stoppedInTools(turn) && turn.partial?.search === "deferred"),
   "a Stop while calls ran after thinking": (plan: Plan) =>
     plan.turns.some(
       (turn) =>
@@ -345,7 +375,18 @@ const STATES = {
         previous.end.kind === "error" && previous.end.status === 400 && turn.start === "resume"
     ),
   "the recorded Anthropic response": (plan: Plan) => allSteps(plan).some((step) => step.recorded),
-  "a native web search": (plan: Plan) => allSteps(plan).some((step) => step.search),
+  "a native web search": (plan: Plan) => allSteps(plan).some((step) => step.search === "results"),
+  "a native web search that fails": (plan: Plan) =>
+    allSteps(plan).some((step) => step.search === "error"),
+  "a deferred native web search": (plan: Plan) =>
+    allSteps(plan).some((step) => step.search === "deferred"),
+  "a turn that ends while a deferred native web search is open": (plan: Plan) =>
+    plan.turns.some(
+      (turn) =>
+        turn.end.kind !== "answer" &&
+        turn.steps.at(-1)?.search === "deferred" &&
+        turn.partial?.opensWith == null
+    ),
   "a tool that throws": (plan: Plan) => calls(plan, "fails") || calls(plan, "string_fails"),
   "an ordinary call of a tool that threw": (plan: Plan) => {
     const all = plan.turns.flatMap((turn) => turn.steps.flatMap((step) => step.calls));
@@ -408,7 +449,8 @@ const STATES = {
       turn.steps.some((step) => step.reasoning === "unsigned" && step.calls.length > 0)
     ),
   "an older build's thinking before a native web search": (plan: Plan) =>
-    plan.legacy?.steps[0].reasoning === "signed" && allSteps(plan).some((step) => step.search),
+    plan.legacy?.steps[0].reasoning === "signed" &&
+    allSteps(plan).some((step) => step.search != null),
   // addInterruptedSentinel sees the resume's row, so the [CONTINUE] row stays.
   "a resume answered with thinking the wire drops, then a user row": (plan: Plan) =>
     plan.turns.some(
@@ -545,8 +587,8 @@ const STATES = {
         previous.partial != null &&
         thinksAlone(previous.partial)
     ),
-  // Class 1's strip already left the thinking out of the requests with thinking on, which kept
-  // the row: those sent the user rows around it apart.
+  // The search writes no thinking-replay receipt (decision 1), so the requests with thinking on
+  // after it send the reply of thinking alone as sent, and thinking off drops it as without one.
   "thinking turned off after a reply of thinking alone, then a native web search": (plan: Plan) =>
     turnsThinkingOff(plan) &&
     plan.turns.some(
@@ -664,6 +706,22 @@ const mediaThen413 = (generated: ChatHistory, wire: ChatHistory["wire"]) =>
       turn({ steps: [step({ calls: ["attach_file"] })], end: "error400", next: "resume" }),
     ],
   });
+/**
+ * D2: a turn that ends before its deferred search's result arrives. Its attachment rode inside
+ * the tool result while the search was open, and the rebuild keeps it there.
+ */
+const deferredThenEnd = (generated: ChatHistory, end: TurnHistory["end"]) =>
+  chat(generated, {
+    wire: "anthropic",
+    thinking: true,
+    turns: [
+      turn({
+        steps: [step({ reasoning: "signed", calls: ["web_search_deferred", "attach_file"] })],
+        final: { reasoning: "none", answer: "none" },
+        end,
+      }),
+    ],
+  });
 const oneCall = (
   generated: ChatHistory,
   kind: StepHistory["calls"][number],
@@ -755,6 +813,63 @@ const CONSTRUCTED: readonly Construction[] = [
         turns: [
           turn({
             steps: [step({ reasoning: "signed", calls: ["web_search", "bash"] })],
+            final: { reasoning: "signed", answer: "text" },
+          }),
+        ],
+      }),
+  },
+  {
+    // The recorded exchange's shape: the search is the step's first block.
+    name: "a native web search that opens its step",
+    enters: ["a native web search"],
+    build: (generated) =>
+      chat(generated, {
+        wire: "anthropic",
+        thinking: true,
+        turns: [
+          turn({
+            steps: [step({ text: null, calls: ["web_search", "bash"] })],
+            final: { reasoning: "signed", answer: "text" },
+          }),
+        ],
+      }),
+  },
+  {
+    name: "a deferred native web search",
+    enters: ["a deferred native web search"],
+    build: (generated) =>
+      chat(generated, {
+        wire: "anthropic",
+        thinking: true,
+        turns: [
+          turn({
+            steps: [step({ reasoning: "signed", calls: ["web_search_deferred", "bash"] })],
+            final: { reasoning: "signed", answer: "text" },
+          }),
+        ],
+      }),
+  },
+  {
+    name: "a deferred native web search, then a 500",
+    enters: ["a turn that ends while a deferred native web search is open"],
+    build: (generated) => deferredThenEnd(generated, "error500"),
+  },
+  {
+    // The final step answers nothing, so the Stop comes before the deferred result.
+    name: "a deferred native web search, then a Stop before its result",
+    enters: ["a turn that ends while a deferred native web search is open"],
+    build: (generated) => deferredThenEnd(generated, "stop"),
+  },
+  {
+    name: "a native web search that fails",
+    enters: ["a native web search that fails"],
+    build: (generated) =>
+      chat(generated, {
+        wire: "anthropic",
+        thinking: true,
+        turns: [
+          turn({
+            steps: [step({ reasoning: "signed", calls: ["web_search_error", "bash"] })],
             final: { reasoning: "signed", answer: "text" },
           }),
         ],
@@ -1336,7 +1451,6 @@ const CONSTRUCTED: readonly Construction[] = [
       }),
   },
   {
-    // No thinking follows the search in the row, so no receipt: the turn's thinking stays.
     name: "a Stop while the calls after a native web search run, thinking only before it",
     enters: [
       "a message after a Stop while calls ran",
@@ -1355,6 +1469,26 @@ const CONSTRUCTED: readonly Construction[] = [
             ],
             end: "stop",
             next: "message",
+          }),
+        ],
+      }),
+  },
+  {
+    name: "a Stop while the call beside a deferred native web search runs, then resume",
+    enters: [
+      "a resume after a Stop while calls ran",
+      "a Stop while the calls beside a deferred native web search ran",
+    ],
+    build: (generated) =>
+      chat(generated, {
+        wire: "anthropic",
+        thinking: true,
+        stopInTools: true,
+        turns: [
+          turn({
+            steps: [step({ reasoning: "signed", calls: ["web_search_deferred", "bash"] })],
+            end: "stop",
+            next: "resume",
           }),
         ],
       }),
@@ -1621,7 +1755,7 @@ const CONSTRUCTED: readonly Construction[] = [
         turns: [
           turn({ steps: [], final: { reasoning: "signed", answer: "none" }, end: "stop" }),
           turn({ steps: [step({ reasoning: "signed", calls: ["web_search", "bash"] })] }),
-          // Its requests come after the search's receipt, so they sent the user rows apart.
+          // Its requests come after the search and send turn 0's thinking as the turn sent it.
           turn(),
         ],
       }),
@@ -1817,6 +1951,19 @@ oracleProperty({
     "src/node/services/turnEngine/StepApply.ts#persistableToolOutput",
     "src/node/services/turnEngine/partFold.ts#foldToolError",
     "src/node/services/turnEngine/partFold.ts#sdkToolErrorText",
+    "src/node/services/turnEngine/partFold.ts#foldToolResult",
+    "src/node/services/turnEngine/StepApply.ts#foldView",
+    "src/node/utils/messages/anthropicServerToolReplay.ts#isReplayableWebSearch",
+    "src/node/utils/messages/anthropicServerToolReplay.ts#isReplayableWebSearchError",
+    "src/node/utils/messages/anthropicServerToolReplay.ts#anthropicServerToolsForClient",
+    "src/node/utils/messages/anthropicServerToolReplay.ts#serverToolResultPlacement",
+    "src/node/utils/messages/anthropicServerToolReplay.ts#holdOpenServerToolCalls",
+    "src/node/services/turnEngine/partFold.ts#foldToolCall",
+    "src/node/utils/messages/anthropicServerToolReplay.ts#placeDeferredServerToolResults",
+    "src/node/utils/messages/anthropicServerToolReplay.ts#splitDeferredResults",
+    "src/node/services/turnEngine/partFold.ts#storesNativeServerTool",
+    "src/node/utils/messages/extractToolMediaAsUserMessagesFromModelMessages.ts#holdsDeferredProviderToolCall",
+    "src/browser/utils/messages/modelMessageTransform.ts#callsAwaitingResults",
     "src/browser/utils/messages/applyToolOutputRedaction.ts#redactToolOutputsForModel",
     "src/browser/utils/messages/modelMessageTransform.ts#injectAgentTransition",
     "src/browser/utils/messages/modelMessageTransform.ts#agentTransitionNote",
@@ -1919,6 +2066,21 @@ oracleProperty({
       },
     },
     {
+      // What the turn sent for an untitled result before D3 widened: the null the API returned.
+      name: "a request sends a web search result with a null title",
+      law: "the next request repeats the last one",
+      difference: "sends a web search result the API rejects",
+      history: { constructed: "a native web search" },
+      corrupt: (trace) =>
+        editSent(trace, 0, 1, (body) =>
+          replaceBlocks(
+            body,
+            (block) => block.type === "web_search_result",
+            (block) => ({ ...block, title: null })
+          )
+        ),
+    },
+    {
       name: "the turn after a switch turn that left no reply row drops that turn's note",
       law: "the next request repeats the last one",
       history: { constructed: "exec answers, a plan turn fails before any output, then exec" },
@@ -1959,6 +2121,19 @@ oracleProperty({
     "src/node/services/turnEngine/StepApply.ts#persistableToolOutput",
     "src/node/services/turnEngine/partFold.ts#foldToolError",
     "src/node/services/turnEngine/partFold.ts#sdkToolErrorText",
+    "src/node/services/turnEngine/partFold.ts#foldToolResult",
+    "src/node/services/turnEngine/StepApply.ts#foldView",
+    "src/node/utils/messages/anthropicServerToolReplay.ts#isReplayableWebSearch",
+    "src/node/utils/messages/anthropicServerToolReplay.ts#isReplayableWebSearchError",
+    "src/node/utils/messages/anthropicServerToolReplay.ts#anthropicServerToolsForClient",
+    "src/node/utils/messages/anthropicServerToolReplay.ts#serverToolResultPlacement",
+    "src/node/utils/messages/anthropicServerToolReplay.ts#holdOpenServerToolCalls",
+    "src/node/services/turnEngine/partFold.ts#foldToolCall",
+    "src/node/utils/messages/anthropicServerToolReplay.ts#placeDeferredServerToolResults",
+    "src/node/utils/messages/anthropicServerToolReplay.ts#splitDeferredResults",
+    "src/node/services/turnEngine/partFold.ts#storesNativeServerTool",
+    "src/node/utils/messages/extractToolMediaAsUserMessagesFromModelMessages.ts#holdsDeferredProviderToolCall",
+    "src/browser/utils/messages/modelMessageTransform.ts#callsAwaitingResults",
     "src/browser/utils/messages/applyToolOutputRedaction.ts#redactToolOutputsForModel",
     "src/browser/utils/messages/modelMessageTransform.ts#injectAgentTransition",
     "src/browser/utils/messages/modelMessageTransform.ts#agentTransitionNote",
@@ -2052,6 +2227,19 @@ oracleProperty({
     "src/node/services/turnEngine/StepApply.ts#persistableToolOutput",
     "src/node/services/turnEngine/partFold.ts#foldToolError",
     "src/node/services/turnEngine/partFold.ts#sdkToolErrorText",
+    "src/node/services/turnEngine/partFold.ts#foldToolResult",
+    "src/node/services/turnEngine/StepApply.ts#foldView",
+    "src/node/utils/messages/anthropicServerToolReplay.ts#isReplayableWebSearch",
+    "src/node/utils/messages/anthropicServerToolReplay.ts#isReplayableWebSearchError",
+    "src/node/utils/messages/anthropicServerToolReplay.ts#anthropicServerToolsForClient",
+    "src/node/utils/messages/anthropicServerToolReplay.ts#serverToolResultPlacement",
+    "src/node/utils/messages/anthropicServerToolReplay.ts#holdOpenServerToolCalls",
+    "src/node/services/turnEngine/partFold.ts#foldToolCall",
+    "src/node/utils/messages/anthropicServerToolReplay.ts#placeDeferredServerToolResults",
+    "src/node/utils/messages/anthropicServerToolReplay.ts#splitDeferredResults",
+    "src/node/services/turnEngine/partFold.ts#storesNativeServerTool",
+    "src/node/utils/messages/extractToolMediaAsUserMessagesFromModelMessages.ts#holdsDeferredProviderToolCall",
+    "src/browser/utils/messages/modelMessageTransform.ts#callsAwaitingResults",
     "src/browser/utils/messages/applyToolOutputRedaction.ts#redactToolOutputsForModel",
     "src/browser/utils/messages/modelMessageTransform.ts#injectAgentTransition",
     "src/browser/utils/messages/modelMessageTransform.ts#agentTransitionNote",
@@ -2161,6 +2349,19 @@ oracleProperty({
     "src/node/services/turnEngine/StepApply.ts#persistableToolOutput",
     "src/node/services/turnEngine/partFold.ts#foldToolError",
     "src/node/services/turnEngine/partFold.ts#sdkToolErrorText",
+    "src/node/services/turnEngine/partFold.ts#foldToolResult",
+    "src/node/services/turnEngine/StepApply.ts#foldView",
+    "src/node/utils/messages/anthropicServerToolReplay.ts#isReplayableWebSearch",
+    "src/node/utils/messages/anthropicServerToolReplay.ts#isReplayableWebSearchError",
+    "src/node/utils/messages/anthropicServerToolReplay.ts#anthropicServerToolsForClient",
+    "src/node/utils/messages/anthropicServerToolReplay.ts#serverToolResultPlacement",
+    "src/node/utils/messages/anthropicServerToolReplay.ts#holdOpenServerToolCalls",
+    "src/node/services/turnEngine/partFold.ts#foldToolCall",
+    "src/node/utils/messages/anthropicServerToolReplay.ts#placeDeferredServerToolResults",
+    "src/node/utils/messages/anthropicServerToolReplay.ts#splitDeferredResults",
+    "src/node/services/turnEngine/partFold.ts#storesNativeServerTool",
+    "src/node/utils/messages/extractToolMediaAsUserMessagesFromModelMessages.ts#holdsDeferredProviderToolCall",
+    "src/browser/utils/messages/modelMessageTransform.ts#callsAwaitingResults",
     "src/browser/utils/messages/applyToolOutputRedaction.ts#redactToolOutputsForModel",
     "src/browser/utils/messages/modelMessageTransform.ts#injectAgentTransition",
     "src/browser/utils/messages/modelMessageTransform.ts#agentTransitionNote",
@@ -2222,6 +2423,19 @@ oracleProperty({
     "src/node/services/turnEngine/StepApply.ts#persistableToolOutput",
     "src/node/services/turnEngine/partFold.ts#foldToolError",
     "src/node/services/turnEngine/partFold.ts#sdkToolErrorText",
+    "src/node/services/turnEngine/partFold.ts#foldToolResult",
+    "src/node/services/turnEngine/StepApply.ts#foldView",
+    "src/node/utils/messages/anthropicServerToolReplay.ts#isReplayableWebSearch",
+    "src/node/utils/messages/anthropicServerToolReplay.ts#isReplayableWebSearchError",
+    "src/node/utils/messages/anthropicServerToolReplay.ts#anthropicServerToolsForClient",
+    "src/node/utils/messages/anthropicServerToolReplay.ts#serverToolResultPlacement",
+    "src/node/utils/messages/anthropicServerToolReplay.ts#holdOpenServerToolCalls",
+    "src/node/services/turnEngine/partFold.ts#foldToolCall",
+    "src/node/utils/messages/anthropicServerToolReplay.ts#placeDeferredServerToolResults",
+    "src/node/utils/messages/anthropicServerToolReplay.ts#splitDeferredResults",
+    "src/node/services/turnEngine/partFold.ts#storesNativeServerTool",
+    "src/node/utils/messages/extractToolMediaAsUserMessagesFromModelMessages.ts#holdsDeferredProviderToolCall",
+    "src/browser/utils/messages/modelMessageTransform.ts#callsAwaitingResults",
     "src/browser/utils/messages/applyToolOutputRedaction.ts#redactToolOutputsForModel",
     "src/browser/utils/messages/modelMessageTransform.ts#injectAgentTransition",
     "src/browser/utils/messages/modelMessageTransform.ts#agentTransitionNote",
@@ -2330,6 +2544,19 @@ oracleProperty({
     "src/node/services/turnEngine/StepApply.ts#persistableToolOutput",
     "src/node/services/turnEngine/partFold.ts#foldToolError",
     "src/node/services/turnEngine/partFold.ts#sdkToolErrorText",
+    "src/node/services/turnEngine/partFold.ts#foldToolResult",
+    "src/node/services/turnEngine/StepApply.ts#foldView",
+    "src/node/utils/messages/anthropicServerToolReplay.ts#isReplayableWebSearch",
+    "src/node/utils/messages/anthropicServerToolReplay.ts#isReplayableWebSearchError",
+    "src/node/utils/messages/anthropicServerToolReplay.ts#anthropicServerToolsForClient",
+    "src/node/utils/messages/anthropicServerToolReplay.ts#serverToolResultPlacement",
+    "src/node/utils/messages/anthropicServerToolReplay.ts#holdOpenServerToolCalls",
+    "src/node/services/turnEngine/partFold.ts#foldToolCall",
+    "src/node/utils/messages/anthropicServerToolReplay.ts#placeDeferredServerToolResults",
+    "src/node/utils/messages/anthropicServerToolReplay.ts#splitDeferredResults",
+    "src/node/services/turnEngine/partFold.ts#storesNativeServerTool",
+    "src/node/utils/messages/extractToolMediaAsUserMessagesFromModelMessages.ts#holdsDeferredProviderToolCall",
+    "src/browser/utils/messages/modelMessageTransform.ts#callsAwaitingResults",
     "src/browser/utils/messages/applyToolOutputRedaction.ts#redactToolOutputsForModel",
     "src/common/utils/tools/toolPayloadDepth.ts#boundToolPayloadDepth",
     "src/node/services/historyScanner.ts#isReadableHistoryMessage",

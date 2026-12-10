@@ -24,7 +24,7 @@
  * became the test that keeps it fixed.
  */
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { createAnthropic } from "@ai-sdk/anthropic";
+import { anthropic as anthropicProvider, createAnthropic } from "@ai-sdk/anthropic";
 import { tool, type Tool } from "ai";
 import { z } from "zod";
 
@@ -910,6 +910,83 @@ describe("prompt-cache prefix: thinking-replay receipt", () => {
       keptThinking: "plan-call-3",
     });
     expect(receipt?.anthropicThinkingReplayFromStep).toBe(2);
+  });
+});
+
+/** Anthropic's native web search: the call and its result, as the API streams them. */
+function webSearchBlocks(index: number, id: string): ScriptedStep {
+  return [
+    {
+      type: "content_block_start",
+      index,
+      content_block: { type: "server_tool_use", id, name: "web_search", input: {} },
+    },
+    {
+      type: "content_block_delta",
+      index,
+      delta: { type: "input_json_delta", partial_json: JSON.stringify({ query: "xum" }) },
+    },
+    { type: "content_block_stop", index },
+    {
+      type: "content_block_start",
+      index: index + 1,
+      content_block: {
+        type: "web_search_tool_result",
+        tool_use_id: id,
+        content: [
+          {
+            type: "web_search_result",
+            url: "https://example.com/xum",
+            title: "Xum",
+            encrypted_content: `enc-${id}`,
+            page_age: null,
+          },
+        ],
+      },
+    },
+    { type: "content_block_stop", index: index + 1 },
+  ];
+}
+
+describe("prompt-cache prefix: Anthropic server tools", () => {
+  // #5887: StreamManager stored a native web search as a client tool part without its
+  // encrypted results, so the rebuild could only send a client tool_use/tool_result pair, and
+  // the thinking after it was bound to native blocks the rebuild never sent. The containment
+  // receipt then stripped every thinking block of the segment up to that row, while the turn
+  // itself had sent them: the next turn rewrote the whole conversation from its first thinking
+  // block. The search is now stored as the API returned it and replays natively.
+  test("a native web search between thinking blocks keeps the prefix", async () => {
+    const tools: Record<string, Tool> = {
+      bash: plainTool("bash"),
+      probe: plainTool("probe"),
+      web_search: anthropicProvider.tools.webSearch_20250305({ maxUses: 1000 }) as Tool,
+    };
+    const anthropic = createScriptedAnthropic();
+    await appendUser("Start the job and wait for it.");
+    await runTurn(anthropic, tools, [thinkThenCall("call-0", "bash"), thinkThenAnswer("0")]);
+    await appendUser("Search the web, then run the job.");
+    const searchTurn = await runTurn(anthropic, tools, [
+      [
+        messageStart(),
+        ...thinkingBlock(0, "plan-search"),
+        ...webSearchBlocks(1, "srvtoolu_1"),
+        ...thinkingBlock(3, "after-search"),
+        ...toolUseBlock(4, "call-1", "bash", { script: "echo hi" }),
+        ...finish("tool_use"),
+      ],
+      thinkThenAnswer("1"),
+    ]);
+    const searchLast = searchTurn[searchTurn.length - 1];
+    // The turn's last step sent every thinking block, the search's included.
+    expect(sentThinking(searchLast)).toEqual([
+      "plan-call-0",
+      "done-0",
+      "plan-search",
+      "after-search",
+    ]);
+    await appendUser(MONITOR_WAKE);
+    const [nextFirst] = await runTurn(anthropic, tools, toolThenTextTurn("probe", "call-n"));
+    expectExtendsLastStep(searchLast, nextFirst, MONITOR_WAKE);
   });
 });
 

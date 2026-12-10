@@ -30,6 +30,7 @@ import type {
 import type { TurnState, WorkspaceStreamInfo } from "@/node/services/turnEngine/turnState";
 import type { UsageLedger } from "@/node/services/turnEngine/UsageLedger";
 import { nodeClock } from "@/node/utils/hostClock";
+import { isNativeServerToolPart } from "@/node/utils/messages/anthropicServerToolReplay";
 import {
   laterAnthropicThinkingReplayPoint,
   type AnthropicThinkingReplayPoint,
@@ -98,18 +99,20 @@ export function foldView(
     lastPartTimestamp: streamInfo.lastPartTimestamp,
     model: streamInfo.model,
     anthropicMessagesWire: isAnthropicMessagesModel(streamInfo.request.model),
+    currentStepStartIndex: streamInfo.currentStepStartIndex,
     toolCalls: loop.toolCalls,
   };
 }
 
 /**
- * #5887 containment: thinking that follows an Anthropic server tool in this row cannot
- * replay as the API returned it (see anthropicServerToolCallIds). Write the receipt with
- * the point at the row's end, so later requests in the context segment send no thinking
- * up to and including this row (removing every thinking block is valid; a gap or a
- * put-back block is not). Rows after it replay theirs. It wins over a step point and
- * never moves back. It rides on the partial write that stores this reasoning part (every
- * reasoning append schedules one).
+ * #5887 containment, for the Anthropic server tools history cannot replay natively (an error
+ * result, a deferred one: see anthropicServerToolReplay): Xum stores those as client tool
+ * parts, so thinking that follows one in this row cannot replay as the API returned it.
+ * Write the receipt with the point at the row's end, so later requests in the context
+ * segment send no thinking up to and including this row (removing every thinking block is
+ * valid; a gap or a put-back block is not). Rows after it replay theirs. It wins over a step
+ * point and never moves back. It rides on the partial write that stores this reasoning part
+ * (every reasoning append schedules one). A native search (isNativeServerToolPart) needs none.
  */
 export function turnReplayOffAfterServerTool(streamInfo: StepStream): void {
   const serverToolIds = streamInfo.anthropicServerToolCallIds;
@@ -124,12 +127,16 @@ export function turnReplayOffAfterServerTool(streamInfo: StepStream): void {
   if (!isAnthropicMessagesModel(streamInfo.request.model)) return;
   // Read the parts, not only the ID set: a retry that drops parts drops the server tool too.
   const followsServerTool = streamInfo.parts.some(
-    (part) => part.type === "dynamic-tool" && serverToolIds.has(part.toolCallId)
+    (part) =>
+      part.type === "dynamic-tool" &&
+      serverToolIds.has(part.toolCallId) &&
+      !isNativeServerToolPart(part)
   );
   if (!followsServerTool) {
-    // Every recorded server tool's part is gone. The tool-call case records an ID and
-    // stores its part before any later reasoning, so the IDs are stale: drop them, or
-    // every later reasoning delta would scan all parts again (perf).
+    // Every recorded server tool's part is gone or replays natively. The tool-call case
+    // records an ID and stores its part before any later reasoning, and a stored result
+    // never changes, so the IDs are spent: drop them, or every later reasoning delta would
+    // scan all parts again (perf).
     streamInfo.anthropicServerToolCallIds = undefined;
     return;
   }
@@ -262,10 +269,24 @@ function storeToolResult(
   completion: ToolCompletion,
   result: ToolResultFields
 ): void {
-  const { toolCallId, modelOnlyNotifications, errorText } = completion;
+  const { toolCallId, modelOnlyNotifications, errorText, nativeServerTool } = completion;
+  // A native server tool replays as the API returned it (anthropicServerToolReplay); its error
+  // (errorText) is marked apart, so that builds before the mark read it (nativeServerToolError).
+  const native =
+    nativeServerTool === null
+      ? {}
+      : errorText == null
+        ? { providerExecuted: true as const }
+        : { nativeServerToolError: true as const };
   // Set even when undefined: an earlier completion's notes (or error) must not outlive it
   // (#6665).
-  const fields = { ...result, modelOnlyNotifications, errorText };
+  const fields = {
+    ...result,
+    modelOnlyNotifications,
+    errorText,
+    ...native,
+    ...(nativeServerTool === "deferred" ? { deferredResult: true as const } : {}),
+  };
   const index = streamInfo.parts.findIndex(
     (p) => p.type === "dynamic-tool" && p.toolCallId === toolCallId
   );
@@ -282,8 +303,9 @@ function storeToolResult(
     });
     return;
   }
-  // findIndex above matched a dynamic-tool part.
-  const existingPart = streamInfo.parts[index] as MuxToolPart;
+  // findIndex above matched a dynamic-tool part. The call's open-search marker gives way to the
+  // result's: a result that does not replay natively is a client part.
+  const { providerExecuted: _call, ...existingPart } = streamInfo.parts[index] as MuxToolPart;
   streamInfo.parts[index] = { ...existingPart, ...fields };
 }
 

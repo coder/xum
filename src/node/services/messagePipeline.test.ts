@@ -1355,6 +1355,145 @@ describe("step boundaries in built provider requests", () => {
   }
 });
 
+describe("Anthropic native web search in built provider requests", () => {
+  const results = [
+    {
+      type: "web_search_result",
+      url: "https://example.com/xum",
+      title: "Xum",
+      pageAge: null,
+      encryptedContent: "enc-1",
+    },
+  ];
+  // A row as StreamManager stores a native search between two thinking blocks (#5887).
+  const history: MuxMessage[] = [
+    createMuxMessage("user-1", "user", "search", { timestamp: 1000 }),
+    {
+      id: "assistant-1",
+      role: "assistant",
+      metadata: { timestamp: 1001, model: "anthropic:claude-opus-5-5" },
+      parts: [
+        { type: "reasoning", text: "plan", providerOptions: { anthropic: { signature: "sig-1" } } },
+        {
+          type: "dynamic-tool",
+          toolCallId: "srvtoolu_1",
+          toolName: "web_search",
+          state: "output-available",
+          input: { query: "xum" },
+          output: results,
+          providerExecuted: true,
+        },
+        { type: "reasoning", text: "read", providerOptions: { anthropic: { signature: "sig-2" } } },
+        { type: "text", text: "Found." },
+      ],
+    },
+    createMuxMessage("user-2", "user", "continue", { timestamp: 1002 }),
+  ];
+
+  function build(provider: string, toolCallReplayNamespace?: string): Promise<ModelMessage[]> {
+    return prepareMessagesForProvider({
+      messagesWithSentinel: history,
+      effectiveAgentId: "exec",
+      toolNamesForSentinel: [],
+      providerForMessages: provider,
+      effectiveThinkingLevel: "high",
+      modelString: `${provider}:claude-opus-5-5`,
+      workspaceId: "test-ws",
+      toolCallReplayNamespace,
+    });
+  }
+
+  /** Roles with their content part types; a provider-executed call is marked "native-". */
+  function shape(messages: ModelMessage[]): string[] {
+    return messages.map((message) => {
+      const content = typeof message.content === "string" ? [] : message.content;
+      const items = content.map((part) =>
+        "providerExecuted" in part && part.providerExecuted === true
+          ? `native-${part.type}`
+          : part.type
+      );
+      return `${message.role}(${items.join(",")})`;
+    });
+  }
+
+  it("replays the search inside its assistant message, ciphertext included", async () => {
+    const built = await build("anthropic");
+    expect(shape(built)).toEqual([
+      "user(text)",
+      // The SDK sends a result in the assistant message as the server tool's own block.
+      "assistant(reasoning,native-tool-call,tool-result,reasoning,text)",
+      "user(text)",
+    ]);
+    expect(JSON.stringify(built)).toContain("enc-1");
+    // The call is answered in its own message: no orphan for the compliance check.
+    expect(validateAnthropicCompliance(built)).toEqual({ valid: true });
+  });
+
+  it("sends any other client the client tool pair, without ciphertext", async () => {
+    const clients: Array<[string, string | undefined]> = [
+      ["openai", undefined],
+      ["anthropic", "bedrock"],
+    ];
+    for (const [provider, namespace] of clients) {
+      const built = await build(provider, namespace);
+      const sent = JSON.stringify(built);
+      expect(sent).toContain("srvtoolu_1");
+      expect(sent).not.toContain("enc-1");
+      expect(sent).not.toContain("providerExecuted");
+      expect(built.some((message) => message.role === "tool")).toBe(true);
+    }
+  });
+
+  // A search the API failed, as StreamManager stores it: the transcript's output, and the
+  // error the SDK streamed beside it, marked apart from providerExecuted (older builds read it).
+  const failed: MuxMessage[] = history.map((message) =>
+    message.id !== "assistant-1"
+      ? message
+      : {
+          ...message,
+          parts: message.parts.map((part) =>
+            part.type === "dynamic-tool"
+              ? {
+                  ...part,
+                  providerExecuted: undefined,
+                  nativeServerToolError: true,
+                  output: { success: false, error: "max_uses_exceeded" },
+                  errorText: JSON.stringify({
+                    type: "web_search_tool_result_error",
+                    errorCode: "max_uses_exceeded",
+                  }),
+                }
+              : part
+          ),
+        }
+  );
+
+  it("replays a failed search as the server tool's error, and other clients the client pair", async () => {
+    const build = (provider: string) =>
+      prepareMessagesForProvider({
+        messagesWithSentinel: failed,
+        effectiveAgentId: "exec",
+        toolNamesForSentinel: [],
+        providerForMessages: provider,
+        effectiveThinkingLevel: "high",
+        modelString: `${provider}:claude-opus-5-5`,
+        workspaceId: "test-ws",
+      });
+    const native = await build("anthropic");
+    expect(shape(native)).toEqual([
+      "user(text)",
+      "assistant(reasoning,native-tool-call,tool-result,reasoning,text)",
+      "user(text)",
+    ]);
+    const result = native[1].content.at(2);
+    expect(result).toMatchObject({ type: "tool-result", output: { type: "error-json" } });
+
+    const other = JSON.stringify(await build("openai"));
+    expect(other).not.toContain("web_search_tool_result_error");
+    expect(other).not.toContain("error-json");
+  });
+});
+
 describe("prepareMessagesForProvider: MCP tool results", () => {
   const options = {
     effectiveAgentId: "exec",
