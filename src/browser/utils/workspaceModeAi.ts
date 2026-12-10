@@ -47,6 +47,14 @@ export function resolveInheritedLayerModel(
   return tier === "config" || tier === "definition" ? resolved.selected.model : undefined;
 }
 
+/** The chat speed of the closest agent in a declared chain (the agent first) that sets one. */
+function closestChatServiceTier(
+  chainIds: readonly string[],
+  agentAiDefaults: AgentAiDefaults
+): ServiceTier | undefined {
+  return chainIds.map((id) => agentAiDefaults[id]?.chatServiceTier).find((tier) => tier != null);
+}
+
 /**
  * Field-wise configured defaults for an agent through its declared base chain,
  * delegating precedence to the shared resolver. Values are "configured" only
@@ -111,9 +119,7 @@ export function resolveConfiguredAiDefaults(
     reasoningMode: fromConfig(resolved.sources.reasoningMode)
       ? resolved.selected.reasoningMode
       : undefined,
-    serviceTier: chainIds
-      .map((id) => agentAiDefaults[id]?.chatServiceTier)
-      .find((tier) => tier != null),
+    serviceTier: closestChatServiceTier(chainIds, agentAiDefaults),
     autoModelRouting: resolveConfiguredAuto("autoModelRouting", resolved.sources.model),
     autoThinkingLevel: resolveConfiguredAuto("autoThinkingLevel", resolved.sources.thinkingLevel),
   };

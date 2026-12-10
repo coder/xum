@@ -432,9 +432,8 @@ interface SpeedControlProps {
 }
 
 /**
- * Which stored speed a card edits: a UI agent's card sets the speed its chats start with, a
- * sub-agent's card the speed of its delegated runs. The resolver keeps the two apart, so a chat
- * default never reaches sub-agents (resolveAgentAiSettings).
+ * Which stored speed a card edits: a UI agent's card sets the speed the composer starts its chats
+ * at, a sub-agent's card the speed of its delegated runs, which never read the chat speed.
  */
 type AgentSpeedField = "chatServiceTier" | "serviceTier";
 
@@ -467,6 +466,15 @@ function applyAgentSpeed(
  * profile, then its entry. The implicit Exec fallback contributes no speed (it is reasoning-only
  * in resolveAgentAiSettings).
  */
+/** A base's speed for that kind of run: its chat speed, else its delegated profile, then entry. */
+function storedAgentSpeed(
+  entry: AgentAiDefaultsEntry | undefined,
+  field: AgentSpeedField
+): ServiceTier | undefined {
+  if (field === "chatServiceTier") return entry?.chatServiceTier;
+  return entry?.subagent?.serviceTier ?? entry?.serviceTier;
+}
+
 function inheritedAgentSpeed(
   agentId: string,
   field: AgentSpeedField,
@@ -476,11 +484,7 @@ function inheritedAgentSpeed(
   const visited = new Set<string>([agentId]);
   for (let base = bases.get(agentId); base != null && !visited.has(base); base = bases.get(base)) {
     visited.add(base);
-    const entry = agentAiDefaults[base];
-    const tier =
-      field === "chatServiceTier"
-        ? entry?.chatServiceTier
-        : (entry?.subagent?.serviceTier ?? entry?.serviceTier);
+    const tier = storedAgentSpeed(agentAiDefaults[base], field);
     if (tier != null) return tier;
   }
   return undefined;
@@ -505,6 +509,26 @@ function fastModeSelectorProps(speed: SpeedControlProps | undefined): {
 }
 
 /** A card's Fast control over the speed stored on `target` (its entry or delegated profile). */
+/**
+ * An agent card's Fast control over the speed its kind of card stores (agentSpeedField), or none
+ * for internal agents. Kept outside TasksSection so the component's branching does not grow.
+ */
+function agentCardSpeedControl(
+  agent: AgentDefinitionDescriptor,
+  entry: AgentAiDefaultsEntry | undefined,
+  bases: ReadonlyMap<string, string | undefined>,
+  agentAiDefaults: AgentAiDefaults,
+  onChange: (field: AgentSpeedField, tier: ServiceTier) => void
+): SpeedControlProps | undefined {
+  const field = agentSpeedField(agent);
+  if (field == null) return undefined;
+  return {
+    value: entry?.[field],
+    inheritedValue: inheritedAgentSpeed(agent.id, field, bases, agentAiDefaults),
+    onChange: (tier) => onChange(field, tier),
+  };
+}
+
 function speedControlOf(
   target: { serviceTier?: ServiceTier } | undefined,
   onChange: (tier: ServiceTier) => void,
@@ -1198,25 +1222,6 @@ export function TasksSection(props: { part: TasksSectionPart }) {
     );
   };
 
-  /** An agent card's Fast control, over the speed its kind of card stores (agentSpeedField). */
-  const getAgentSpeedProps = (
-    agent: AgentDefinitionDescriptor,
-    entry: AgentAiDefaultsEntry | undefined
-  ): SpeedControlProps | undefined => {
-    const field = agentSpeedField(agent);
-    if (field == null) return undefined;
-    return {
-      value: entry?.[field],
-      inheritedValue: inheritedAgentSpeed(
-        agent.id,
-        field,
-        getAgentAiSettingsBases(listedAgents),
-        agentAiDefaults
-      ),
-      onChange: (tier) => setAgentSpeed(agent.id, field, tier),
-    };
-  };
-
   const setAgentEnabled = (agentId: string, value: boolean) => {
     setAgentAiDefaults((prev) =>
       updateAgentDefaultEntry(prev, agentId, (updated) => {
@@ -1437,7 +1442,13 @@ export function TasksSection(props: { part: TasksSectionPart }) {
           hiddenModelsForSelector={hiddenModelsForSelector}
           {...(agent.uiSelectable ? getAutoRoutingProps(agent.id, entry) : {})}
           cacheTtl={getCacheTtlProps(agent.id, agent)}
-          speed={getAgentSpeedProps(agent, entry)}
+          speed={agentCardSpeedControl(
+            agent,
+            entry,
+            getAgentAiSettingsBases(listedAgents),
+            agentAiDefaults,
+            (field, tier) => setAgentSpeed(agent.id, field, tier)
+          )}
           onModelChange={(value) => setAgentModel(agent.id, value)}
           onThinkingChange={(value) => setAgentThinking(agent.id, value)}
           onReasoningModeChange={(mode) => setAgentReasoningMode(agent.id, mode)}

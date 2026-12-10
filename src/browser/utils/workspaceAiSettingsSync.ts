@@ -59,6 +59,13 @@ interface WorkspaceAiSelectionInput {
   selectionVersion?: number;
 }
 
+/** The first valid speed, highest precedence first; an invalid persisted one falls through. */
+function firstServiceTier(...candidates: unknown[]): ServiceTier | undefined {
+  return candidates
+    .map((candidate) => ServiceTierSchema.safeParse(candidate).data)
+    .find((tier) => tier != null);
+}
+
 /**
  * Per field: the unsent pick, the workspace's saved settings for the agent, the agent's
  * configured defaults, then project and global defaults.
@@ -97,10 +104,7 @@ function resolveWorkspaceAiSelection(input: WorkspaceAiSelectionInput): Workspac
     reasoningMode,
     // Unlike reasoning, a saved bucket without a speed still inherits: absence there means the
     // chat never picked one (see WorkspaceAISettingsSchema), as targetWorkspaceBucketToLayer reads it.
-    serviceTier:
-      ServiceTierSchema.safeParse(pick("serviceTier")).data ??
-      ServiceTierSchema.safeParse(saved?.serviceTier).data ??
-      configured.serviceTier,
+    serviceTier: firstServiceTier(pick("serviceTier"), saved?.serviceTier, configured.serviceTier),
   };
 }
 
