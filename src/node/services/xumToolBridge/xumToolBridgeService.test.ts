@@ -94,6 +94,7 @@ describe("XumToolBridgeService", () => {
   test("an operation that throws answers 500: an Error's message, else a fixed message", async () => {
     const { bridge } = createBridge({
       broken: () => Promise.reject(new Error("the disk is gone")),
+      // eslint-disable-next-line @typescript-eslint/prefer-promise-reject-errors -- the case under test
       odd: () => Promise.reject({ secret: "kept on the host" }),
     });
     const grant = await openCall(bridge, "ws-a", "call-1");
