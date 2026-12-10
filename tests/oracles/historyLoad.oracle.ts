@@ -81,9 +81,10 @@
  * room the appends need and one at Number.MAX_SAFE_INTEGER, floor files no build wrote, appends
  * with no chat.jsonl or an empty one, a torn tail with two appends, a second backend's append
  * between two appends, an oversized boundary, an oversized malformed one and one that is no
- * JSON, a newline at a scan chunk's first byte, both reset floors, a garbage-only file, a
- * boundary with malformed parts, a BOM-wrapped replay copy and an archive torn at its end into
- * every campaign. The driver runs real HistoryServices on a temporary root, through a
+ * JSON, an oversized row among the unreadable lines after a garbage floor (the provider scan
+ * never parses it), a newline at a scan chunk's first byte, both reset floors, a garbage-only
+ * file, a boundary with malformed parts, a BOM-wrapped replay copy and an archive torn at its end
+ * into every campaign. The driver runs real HistoryServices on a temporary root, through a
  * SessionFiles that counts open handles and SessionLocks that refuse a lock already held, and
  * records every read, every append's result and each file's lines.
  *
@@ -1499,6 +1500,13 @@ const fileReached = (plan: FilePlan): string[] => {
     ...(lines.some((line) => line.kind === "reset floor" || line.kind === "garbage floor")
       ? ["reset floor"]
       : []),
+    // The provider scan never parses a row over the line limit, so it cannot tell that row from
+    // the unreadable lines after a garbage floor; the read owes it all the same.
+    ...(newestStart?.kind === "garbage floor" &&
+    ((plan.chat ?? []).slice(newestStartIndex + 1).find((line) => isRow(line.kind))?.bytes.length ??
+      0) > SESSION_HISTORY_MAX_LINE_BYTES
+      ? ["oversized row first after a garbage floor"]
+      : []),
     ...(tight.kind === "window" && !tight.reachedEpochStart ? ["trimmed window"] : []),
     ...(tight.kind === "not-windowable" ? ["window not windowable"] : []),
     ...(plan.tornEnd && lastChat?.form === "torn row" ? ["torn tail"] : []),
@@ -1576,6 +1584,7 @@ const FILE_STATES = [
   "provider read crosses an oversized row",
   "provider read crosses a row at the line limit",
   "reset floor",
+  "oversized row first after a garbage floor",
   "trimmed window",
   "torn tail",
   "oversized row spelling the boundary key",
@@ -1734,6 +1743,30 @@ const FILE_CONSTRUCTED = [
         line(formNamed("garbage holding the reset marker")),
         line(MESSAGE)
       ),
+  },
+  {
+    // #8525: unreadable lines on both sides of the row over the line limit, so the row ends the
+    // run of unreadable lines that the garbage floor excludes whichever side of it they lie.
+    name: "an oversized row between unreadable lines after a garbage floor",
+    enters: [
+      "oversized row first after a garbage floor",
+      "provider read crosses an oversized row",
+      "reset floor",
+    ],
+    build: (generated: FileHistory): FileHistory => ({
+      ...generated,
+      archive: [],
+      noChat: false,
+      chat: [
+        line(MESSAGE),
+        line(formNamed("garbage holding the reset marker")),
+        line(formNamed("malformed JSON")),
+        line(MESSAGE, { role: ASSISTANT, size: 2 }),
+        line(formNamed("malformed JSON"), { variant: 1 }),
+        line(MESSAGE),
+      ],
+      tornEnd: false,
+    }),
   },
   {
     name: "a tight window over turns",
@@ -2577,6 +2610,26 @@ oracleProperty({
           noChat: false,
           chat: [
             ...generated.chat.slice(0, MAX_CHAT - 1),
+            line(formNamed("torn row"), { variant: 2 }),
+          ],
+          tornEnd: true,
+        }),
+      },
+      {
+        // The random seed of #8525: the provider read dropped the row over the line limit.
+        name: "a garbage floor, an oversized row and a torn tail, then two appends",
+        enters: ["torn tail then two appends"],
+        build: (generated: OpsHistory): OpsHistory => ({
+          ...withOps(
+            generated,
+            op("append", appendNamed("user text")),
+            op("append", appendNamed("assistant text"))
+          ),
+          archive: [],
+          noChat: false,
+          chat: [
+            line(formNamed("garbage holding the reset marker")),
+            line(MESSAGE, { size: 2 }),
             line(formNamed("torn row"), { variant: 2 }),
           ],
           tornEnd: true,

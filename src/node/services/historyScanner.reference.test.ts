@@ -21,8 +21,8 @@ import { mulberry32 } from "./historyScanner.generator.testHarness";
 // frozen copy of the same algorithm, the expected answer here never runs the production
 // recognizers.
 //
-// The cases at the end pin three fixed findings, where the production locator used to break the
-// rule on inputs outside its assumptions.
+// The cases at the end pin fixed findings, where the production locator used to break the rule
+// on inputs outside its assumptions, and the oversized row after a garbage floor (#8525).
 
 type Tok = "key" | "colon" | "value";
 type Kind = "plain" | "boundary" | "resetMarker" | "resetFloor" | "unreadable";
@@ -33,6 +33,8 @@ interface Label {
   localEv: boolean;
   /** Id of the message the provider projection would return, if the row is a message. */
   id?: string;
+  /** Longer than SESSION_HISTORY_MAX_LINE_BYTES: the locator never parses it. */
+  oversized?: boolean;
 }
 interface GenRow {
   text: string;
@@ -55,21 +57,44 @@ function runEvidence(run: readonly Label[]): boolean {
 interface Event {
   floor: boolean;
   cut: number;
+  /** A floor whose run starts right after an oversized row that ended the newer run. */
+  afterOversized?: boolean;
+  /** A floor whose run holds an oversized row (one at or older than a reset value token). */
+  oversizedInside?: boolean;
+}
+/**
+ * An oversized row is never parsed, yet the read returns it when it is a message (#8525). With no
+ * reset value token in it or in the newer rows of its run, no marker can reach it, so it ends the
+ * run as a readable row does. Otherwise it may lie inside a fragmented marker and stays (fail-closed).
+ */
+function endsRun(row: Label, run: { rows: readonly Label[] } | null): boolean {
+  return (
+    row.oversized === true && ![...(run?.rows ?? []), row].some((r) => r.toks.includes("value"))
+  );
 }
 function events(newestFirst: readonly Label[]): Event[] {
   const out: Event[] = [];
   let run: { start: number; rows: Label[] } | null = null;
+  let afterOversized = false;
   const flush = () => {
-    if (run && runEvidence(run.rows)) out.push({ floor: true, cut: run.start });
+    if (run && runEvidence(run.rows))
+      out.push({
+        floor: true,
+        cut: run.start,
+        afterOversized,
+        oversizedInside: run.rows.some((r) => r.oversized === true),
+      });
     run = null;
   };
   newestFirst.forEach((row, d) => {
-    if (row.kind === "unreadable") {
+    const ends = endsRun(row, run);
+    if (row.kind === "unreadable" && !ends) {
       run ??= { start: d, rows: [] };
       run.rows.push(row);
       return;
     }
     flush();
+    afterOversized = ends;
     if (row.kind === "boundary") out.push({ floor: false, cut: d + 1 });
     if (row.kind === "resetMarker") out.push({ floor: true, cut: d + 1 });
     if (row.kind === "resetFloor") out.push({ floor: true, cut: d });
@@ -144,7 +169,13 @@ function generator(random: () => number) {
   });
   const unreadable = (text: string, toks: Tok[], localEv: boolean, messageId?: string) => ({
     text,
-    label: { kind: "unreadable" as const, toks, localEv, id: messageId },
+    label: {
+      kind: "unreadable" as const,
+      toks,
+      localEv,
+      id: messageId,
+      oversized: text.length > SESSION_HISTORY_MAX_LINE_BYTES,
+    },
   });
 
   /** One or more rows (a fragmented marker spans several). */
@@ -265,11 +296,15 @@ function generator(random: () => number) {
       ];
     }
     if (r < 0.82) return [{ text: "", label: null }];
+    const oversizedPad = () =>
+      "q".repeat(SESSION_HISTORY_MAX_LINE_BYTES + 1 + Math.floor(random() * 4096));
+    // The locator reads the ':' tokens of the message's JSON, and a marker can use one of them.
+    const oversizedMessage = (pad: string) =>
+      unreadable(JSON.stringify(createMuxMessage(m, "user", pad)), ["colon"], false, m);
     if (allowOversized && r < 0.9) {
-      const pad = "q".repeat(SESSION_HISTORY_MAX_LINE_BYTES + 1 + Math.floor(random() * 4096));
+      const pad = oversizedPad();
       const shape = pick(["message", "boundary", "tokens", "marker"] as const);
-      if (shape === "message")
-        return [unreadable(JSON.stringify(createMuxMessage(m, "user", pad)), [], false, m)];
+      if (shape === "message") return [oversizedMessage(pad)];
       if (shape === "boundary")
         return [
           readable(
@@ -293,6 +328,26 @@ function generator(random: () => number) {
           ),
         ];
       return [unreadable(`{bad ${TOKEN_TEXT.key}:${TOKEN_TEXT.value} ${pad}`, [...MARKER], true)];
+    }
+    if (r < 0.93) {
+      // #8525, on every seed: an oversized message after a floor's marker ends the floor's run,
+      // so the read returns it; between a marker's key and its value it stays in the run.
+      const message = oversizedMessage(oversizedPad());
+      if (random() < 0.5)
+        return [
+          unreadable(
+            `{bad ${rawToken("key")}${rawToken("colon")}${rawToken("value")}`,
+            [...MARKER],
+            true
+          ),
+          unreadable(junk(), [], false),
+          message,
+        ];
+      return [
+        unreadable(`{bad ${rawToken("key")}`, ["key"], false),
+        message,
+        unreadable(`${rawToken("value")} ${junk()}`, ["value"], false),
+      ];
     }
     const role = pick(["user", "assistant"] as const);
     return [readable("plain", JSON.stringify(createMuxMessage(m, role, `row ${m}`)), m)];
@@ -342,8 +397,14 @@ describe("findProviderHistoryStart against the reference rule", () => {
   async function check(name: string, rows: readonly GenRow[], finalNewline: boolean) {
     const { content, starts, labels } = layout(rows, finalNewline);
     for (const skip of [0, 1]) {
-      const rule = decidingRule(skip, [...labels].reverse());
-      coverage.set(rule, (coverage.get(rule) ?? 0) + 1);
+      const newestFirst = [...labels].reverse();
+      const event = decidingEvent(skip, newestFirst);
+      for (const rule of [
+        decidingRule(skip, newestFirst),
+        ...(event?.afterOversized ? ["floor after an oversized row"] : []),
+        ...(event?.oversizedInside ? ["oversized row inside a floor"] : []),
+      ])
+        coverage.set(rule, (coverage.get(rule) ?? 0) + 1);
     }
     const oversized = rows.filter((row) => row.text.length > SESSION_HISTORY_MAX_LINE_BYTES);
     coverage.set("oversized", (coverage.get("oversized") ?? 0) + oversized.length);
@@ -406,6 +467,8 @@ describe("findProviderHistoryStart against the reference rule", () => {
       "run-tokens",
       "run-fragmented",
       "oversized",
+      "floor after an oversized row",
+      "oversized row inside a floor",
     ])
       expect(coverage.get(rule) ?? 0, rule).toBeGreaterThan(5);
   }, 120_000);
@@ -450,6 +513,32 @@ describe("provider history privacy findings", () => {
     expect(await providerIds([message("old"), nulKeyMarker + pad, message("new")])).toEqual([
       "new",
     ]);
+  });
+
+  // #8525: the locator never parses an oversized row, so it took this message for part of the
+  // unreadable run that the garbage floor before it excludes, and the provider never saw it.
+  test("an oversized message after a garbage floor reaches the provider", async () => {
+    expect(
+      await providerIds([
+        message("old"),
+        '{"metadata":{"contextBoundaryKind":"reset"},broken',
+        "not json",
+        message("big", pad),
+        "{",
+        message("new"),
+      ])
+    ).toEqual(["big", "new"]);
+  });
+  test("control: an oversized message between a reset key and its value stays excluded", async () => {
+    expect(
+      await providerIds([
+        message("old"),
+        '{"metadata":{"contextBoundaryKind":',
+        message("big", pad),
+        '"reset"},broken',
+        message("new"),
+      ])
+    ).toEqual(["new"]);
   });
 
   // A marker fragmented over rows is matched by concatenating unreadable rows without their
