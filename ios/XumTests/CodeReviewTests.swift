@@ -381,7 +381,7 @@ struct CodeReviewTests {
         #expect(file.path == "new.txt" && file.oldPath == "old.txt")
         _ = try await store.diff(file)
         let script = try #require(server.bodies("workspace/executeBash").last?["script"]?.string)
-        #expect(script.hasPrefix(#"git diff 'main'...HEAD -M -- 'old.txt' 'new.txt' && "#))
+        #expect(script == #"git diff 'main'...HEAD -M -- 'old.txt' 'new.txt'"#)
     }
 
     /// formatReviewLocationLabel: new lines first, else old, else the range as written.
@@ -416,8 +416,7 @@ struct CodeReviewTests {
 
     @Test func aHunkPrintedByBothDiffsOfAStagedBaseIsListedOnce() {
         let file = "diff --git a/a.txt b/a.txt\n--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-a\n+b\n"
-        // A file before the last, so its final newline is trimmed as in the desktop's whole diff.
-        let out = WorkspaceInfoStore.webFileDiff(file + file + "\u{0}FILES\u{0}a.txt\u{0}b.txt\u{0}", path: "a.txt")
+        let out = WorkspaceInfoStore.webFileDiff(file + file)
         let hunks = ReviewDiff.parse(out, path: "a.txt")
         #expect(hunks.count == 1)
     }
@@ -526,7 +525,7 @@ struct CodeReviewTests {
         await store.makeProjectDefault()
         #expect(server.bodies("config/updateUserPreferences").last == ["patches": [["review": ["defaultBaseByProject": ["/p": "HEAD"]]]]])
         _ = try await store.diff(ChangedFile(path: "a.txt", added: 1, removed: 0, untracked: false))
-        #expect(server.scripts.last?.hasPrefix("git diff HEAD -M -- 'a.txt' && ") == true)
+        #expect(server.scripts.last == "git diff HEAD -M -- 'a.txt'")
     }
 
     /// A failed write leaves the toggle where it was and says so, instead of flipping back on the next refresh.

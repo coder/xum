@@ -558,21 +558,15 @@ final class WorkspaceInfoStore {
         if file.untracked { return try await bash("git diff --no-index -- /dev/null \(quoted); true") }
         let loaded = loadedBase ?? (diffBase ?? "origin/main", includeUncommitted)
         let paths = [file.oldPath, file.path].compactMap { $0 }
-        let out = try await bash(ReviewDiff.command(base: loaded.base, includeUncommitted: loaded.uncommitted, output: .patch, paths: paths)
-                                 + #" && printf '\0FILES\0' && "#
-                                 + ReviewDiff.command(base: loaded.base, includeUncommitted: loaded.uncommitted, output: .names))
-        return Self.webFileDiff(out, path: file.path)
+        let out = try await bash(ReviewDiff.command(base: loaded.base, includeUncommitted: loaded.uncommitted, output: .patch, paths: paths))
+        return Self.webFileDiff(out)
     }
 
-    /// The desktop's Review panel parses one diff of every file, where only the last file ends in
-    /// the final newline that becomes a context line; hunk ids (read marks) hash that line, so any
-    /// other file's diff drops it. `out` is the file's diff, then `FILES` and the whole diff's
-    /// files in git's order, so the answer does not hang on a list that may be stale.
-    static func webFileDiff(_ out: String, path: String) -> String {
-        guard let marker = out.range(of: "\0FILES\0") else { return out }
-        let patch = String(out[..<marker.lowerBound])
-        let last = out[marker.upperBound...].split(separator: "\0").last.map(String.init)
-        return last == path || !patch.hasSuffix("\n") ? patch : String(patch.dropLast())
+    /// The desktop's Review panel parses one executeBash output of every file, which ends without
+    /// the final newline; hunk ids (read marks) hash every line, so no file's diff keeps it, the
+    /// last one included. A git patch line is never empty, so this drops nothing else.
+    static func webFileDiff(_ out: String) -> String {
+        out.hasSuffix("\n") ? String(out.dropLast()) : out
     }
 
     // MARK: - Timeline (`workspace/timeline/*`)

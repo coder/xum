@@ -485,12 +485,9 @@ extension DemoServer {
         if script.contains("git diff --no-index") || script.contains(" -M -- ") {
             let file = files.first { f in
                 let quoted = "'\(f["path"]?.string ?? "")'"
-                return script.hasSuffix(quoted) || script.contains(quoted + ";") || script.contains(quoted + " && ")
+                return script.hasSuffix(quoted) || script.contains(quoted + ";")
             }
-            let diff = file?["diff"]?.string ?? ""
-            // A tracked file's diff is followed by the whole diff's file list, as git prints it.
-            guard script.contains(" -M -- ") else { return ran(diff) }
-            return ran(diff + "\0FILES\0" + tracked.map { ($0["path"]?.string ?? "") + "\0" }.joined())
+            return ran(file?["diff"]?.string ?? "")
         }
         if script.contains("git diff --numstat") {
             return ran("\(files.reduce(0) { $0 + count($1, "added") }) \(tracked.reduce(0) { $0 + count($1, "removed") })")
