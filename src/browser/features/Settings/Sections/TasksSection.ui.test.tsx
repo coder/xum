@@ -1328,9 +1328,7 @@ describe("TasksSection limit inputs", () => {
     // happy-dom does not apply a disabled <fieldset> to `:disabled`: read the fieldset.
     const isDisabled = (element: HTMLElement) =>
       element.hasAttribute("disabled") || element.closest("fieldset")?.disabled === true;
-    await waitFor(() =>
-      expect(isDisabled(limitInput(view, "Max Parallel Agents"))).toBe(true)
-    );
+    await waitFor(() => expect(isDisabled(limitInput(view, "Max Parallel Agents"))).toBe(true));
     expect(isDisabled(view.getByRole("switch", { name: "Toggle Usage Telemetry" }))).toBe(false);
   });
 

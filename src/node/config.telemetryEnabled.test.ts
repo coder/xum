@@ -93,9 +93,14 @@ describe("Config telemetryEnabled persistence", () => {
     expect(fsSync.existsSync(markerPath)).toBe(true);
     expect(config.isTelemetryDisabledByConfig()).toBe(true);
 
-    // Hand-declared re-enable (explicit true) removes a stale marker.
+    // A hand-edited explicit true beside the marker stays fail-closed: removing the marker here
+    // would resume collection in peer processes with no config.json write to notify them.
     await fs.writeFile(path.join(tempDir, "config.json"), `{ "telemetryEnabled": true }`, "utf-8");
     await config.reconcileTelemetryOptOutMarker();
+    expect(fsSync.existsSync(markerPath)).toBe(true);
+    expect(config.isTelemetryDisabledByConfig()).toBe(true);
+    // The next toggle is the explicit re-enable.
+    await config.setTelemetryEnabledPersisted(true);
     expect(fsSync.existsSync(markerPath)).toBe(false);
     expect(config.isTelemetryDisabledByConfig()).toBe(false);
 
@@ -304,9 +309,9 @@ describe("Config telemetryEnabled persistence", () => {
   });
 
   it("leaves the marker alone when the startup reconciliation lock was displaced", async () => {
-    // Startup reconciliation mutates the marker from the explicit field. A hold
-    // displaced between the field read and that mutation (a peer completed a
-    // newer toggle meanwhile) must not create or remove the peer's marker.
+    // Startup reconciliation creates the marker from an explicit false. A hold
+    // displaced between the field read and that write (a peer completed a
+    // newer re-enable meanwhile) must not recreate the marker it removed.
     const config = new Config(tempDir);
     await fs.writeFile(path.join(tempDir, "config.json"), `{ "telemetryEnabled": false }`, "utf-8");
     const lockPath = path.join(tempDir, "locks", "project-registration.lock");
