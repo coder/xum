@@ -933,8 +933,11 @@ export interface MigrateOptions {
   processId: string;
   /** Original script being executed */
   script: string;
-  /** Output already captured while running in foreground */
-  existingOutput: string[];
+  /**
+   * Output already captured while running in foreground, written before the stream. Absent: the
+   * file holds only the stream, which replays the output from its start.
+   */
+  existingOutput?: string[];
   /** Human-readable name for the process */
   displayName?: string;
   /** Kills the running process tree (the foreground exec's abort); see MigratedBackgroundHandle.terminate */
@@ -991,7 +994,7 @@ export async function migrateToBackground(
     // Write existing output to unified output.log
     await writeRecordFile(
       await realRecordPath(path.dirname(bgOutputDir), outputPath),
-      options.existingOutput.join("\n") + "\n"
+      options.existingOutput == null ? "" : options.existingOutput.join("\n") + "\n"
     );
 
     // Create handle that will continue writing to file

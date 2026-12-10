@@ -1954,7 +1954,10 @@ ${scriptWithEnv}`;
                   workspaceId: config.workspaceId,
                   processId,
                   script,
-                  existingOutput: lines,
+                  // The migration branch of the tee replays the output from the start, so writing
+                  // the lines read so far first would show them twice in the log a bash-only
+                  // model reads. Flat calls keep today's file (task_await reads it).
+                  ...(bashOnlyCall ? {} : { existingOutput: lines }),
                   // Abort is detached from the tool call once backgrounded, so the wrapped
                   // controller now only fires through the handle's terminate (#4760).
                   kill: abortOnKill(wrappedAbortController),
