@@ -740,7 +740,8 @@ const OTHER_REASONING_REPLAY: ReasoningReplay = { keep: everyReasoning, then: un
  * 4. Merge consecutive assistant messages - Anthropic
  *
  * Note: encryptedContent stripping happens earlier in streamManager when tool results
- * are first stored, not during message transformation.
+ * are first stored (except for native Anthropic web searches, which replay with it), not
+ * during message transformation.
  *
  * @param messages The messages to transform (left as given)
  * @param provider The provider name (e.g., "anthropic", "openai")
@@ -772,6 +773,18 @@ export function transformModelMessages(
 }
 
 /**
+ * The tool calls of `message` that the next tool message must answer. A provider-executed call
+ * (an Anthropic server tool) is answered by the provider: in its own message, or at the start of
+ * the next step's when the API deferred it (placeDeferredServerToolResults).
+ */
+function callsAwaitingResults(message: ModelMessage): string[] {
+  if (typeof message.content === "string") return [];
+  return message.content.flatMap((part) =>
+    part.type === "tool-call" && part.providerExecuted !== true ? [part.toolCallId] : []
+  );
+}
+
+/**
  * Validate that the transformed messages follow Anthropic's requirements:
  * - Every tool-call must be immediately followed by its tool-result message
  */
@@ -793,10 +806,8 @@ export function validateAnthropicCompliance(messages: ModelMessage[]): {
       }
 
       // Track any tool calls in this message
-      for (const content of assistantMsg.content) {
-        if (content.type === "tool-call") {
-          pendingToolCalls.set(content.toolCallId, i);
-        }
+      for (const toolCallId of callsAwaitingResults(assistantMsg)) {
+        pendingToolCalls.set(toolCallId, i);
       }
 
       // If we have pending tool calls and encounter text or more tool calls,

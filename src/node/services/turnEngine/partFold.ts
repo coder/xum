@@ -30,7 +30,11 @@ import {
 } from "@/common/utils/tools/internalToolResultFields";
 import { getErrorMessage as getSdkErrorMessage, type LanguageModelV2Usage } from "@ai-sdk/provider";
 import { countAnthropicInputTransformations } from "@/node/utils/messages/anthropicInputTransformations";
-import { stripEncryptedContent } from "@/node/utils/messages/stripEncryptedContent";
+import { stripEncryptedContent } from "@/common/utils/messages/stripEncryptedContent";
+import {
+  isReplayableWebSearch,
+  isReplayableWebSearchError,
+} from "@/node/utils/messages/anthropicServerToolReplay";
 import { toolCallReplayMetadataFrom } from "@/node/utils/messages/toolCallReplayMetadata";
 import {
   findFirstReasoningPartIndexInTrailingRun,
@@ -79,6 +83,8 @@ export interface FoldView {
   readonly model: string;
   /** The request runs on the Anthropic Messages wire (server-tool IDs are tracked). */
   readonly anthropicMessagesWire: boolean;
+  /** Index of the current step's first part (TurnState.currentStepStartIndex). */
+  readonly currentStepStartIndex: number;
   /** Tool calls of the current attempt, by toolCallId. */
   readonly toolCalls: ReadonlyMap<string, unknown>;
 }
@@ -139,6 +145,8 @@ export type FoldIntent =
       toolName: string;
       output: unknown;
       providerExecuted: boolean | undefined;
+      /** Store the part as an Anthropic server tool that replays natively (keeps its ciphertext). */
+      nativeServerTool: NativeServerTool | null;
       /** Absent on an error: storeToolResult still clears an earlier completion's notes. */
       modelOnlyNotifications?: string[];
       /** The error-text output the SDK sent the model when the tool threw. */
@@ -239,7 +247,10 @@ function foldToolPart(view: FoldView, part: FoldablePart, cursor: StampCursor): 
     case "tool-error": {
       const errorPart = part as FoldablePart & ToolPart & { error: unknown };
       const { toolCallId, toolName, error } = errorPart;
-      return [{ _tag: "LogToolError", toolCallId, toolName, error }, foldToolError(errorPart)];
+      return [
+        { _tag: "LogToolError", toolCallId, toolName, error },
+        foldToolError(view, errorPart),
+      ];
     }
     default:
       return foldTurnPart(view, part);
@@ -476,6 +487,13 @@ function foldToolCall(
     input: part.input,
     timestamp: stamp(cursor),
     ...(providerOptions != null ? { providerOptions } : {}),
+    // A native web search's call, so a request built before its result knows it is open
+    // (serverToolResultPlacement). Its result decides how the part replays (storeToolResult).
+    ...(part.providerExecuted === true &&
+    view.anthropicMessagesWire &&
+    part.toolName === "web_search"
+      ? { providerExecuted: true as const }
+      : {}),
   };
   const intents: FoldIntent[] = [
     {
@@ -498,9 +516,41 @@ function foldToolCall(
   return intents;
 }
 
+/**
+ * Where a native server tool's result went on the wire: right after its call, in the call's
+ * step (`inline`), or at the start of the next step's response, where the API sends a search it
+ * deferred past a parallel client call (`deferred`).
+ */
+export type NativeServerTool = "inline" | "deferred";
+
+/**
+ * Whether this provider-executed result or error is stored for native replay
+ * (anthropicServerToolReplay), and where it went: an Anthropic web search that `replays` given
+ * its call's input. The API sends a search's result right after its call, or, deferred, as the
+ * first block of the next step's response (then nothing of the step is stored yet).
+ */
+function storesNativeServerTool(
+  view: FoldView,
+  part: ToolPart,
+  replays: (input: unknown) => boolean
+): NativeServerTool | null {
+  if (part.providerExecuted !== true || !view.anthropicMessagesWire) return null;
+  const call = view.parts.findLast(
+    (held) => held.type === "dynamic-tool" && held.toolCallId === part.toolCallId
+  );
+  if (call?.type !== "dynamic-tool" || !replays(call.input)) return null;
+  return view.parts.length === view.currentStepStartIndex ? "deferred" : "inline";
+}
+
 function foldToolResult(view: FoldView, part: ToolPart & { output: unknown }): FoldIntent[] {
-  // Strip encrypted content from web search results before storing
-  const output = stripInternalToolResultFields(stripEncryptedContent(part.output));
+  const nativeServerTool = storesNativeServerTool(view, part, (input) =>
+    isReplayableWebSearch(part.toolName, input, part.output)
+  );
+  // Strip encrypted content from web search results before storing, unless the search
+  // replays natively: the API needs its ciphertext back.
+  const output = stripInternalToolResultFields(
+    nativeServerTool !== null ? part.output : stripEncryptedContent(part.output)
+  );
   const { toolCallId, toolName } = part;
   return [
     view.toolCalls.has(toolCallId)
@@ -512,11 +562,29 @@ function foldToolResult(view: FoldView, part: ToolPart & { output: unknown }): F
       toolName,
       output,
       providerExecuted: part.providerExecuted,
+      nativeServerTool,
       // Kept beside the output, so the next turn's rebuild can resend them.
       modelOnlyNotifications: readModelOnlyToolNotifications(part.output),
       errorText: undefined,
     },
   ];
+}
+
+/**
+ * What the request build sends for a tool error, kept beside the transcript's output.
+ * - A thrown client tool: the SDK sends its next step { type: "error-text", value } with this
+ *   text (its createToolModelOutput), so the next turn's rebuild sends the same bytes and error
+ *   flag (Anthropic: content "Error: boom", is_error true).
+ * - A native server tool's error: the SDK sent it as error-json, which the Anthropic provider
+ *   turns back into the API's error block; its JSON goes back the same way.
+ * - Any other provider-executed error keeps the output form.
+ */
+function toolErrorReplay(
+  part: ToolPart & { error: unknown },
+  nativeServerTool: NativeServerTool | null
+) {
+  if (nativeServerTool !== null) return JSON.stringify(part.error);
+  return part.providerExecuted === true ? undefined : sdkToolErrorText(part.error);
 }
 
 /** The SDK's error-text value for a thrown tool (its getErrorMessage). Never throws. */
@@ -530,8 +598,11 @@ function sdkToolErrorText(error: unknown): string {
   }
 }
 
-function foldToolError(part: ToolPart & { error: unknown }): FoldIntent {
+function foldToolError(view: FoldView, part: ToolPart & { error: unknown }): FoldIntent {
   const { toolCallId, toolName, error } = part;
+  const nativeServerTool = storesNativeServerTool(view, part, (input) =>
+    isReplayableWebSearchError(toolName, input, error)
+  );
   // Format error output. getErrorMessage (not bare JSON.stringify) so a
   // cyclic/BigInt tool-error payload stays a recoverable tool error instead
   // of throwing here and failing the whole stream.
@@ -550,11 +621,8 @@ function foldToolError(part: ToolPart & { error: unknown }): FoldIntent {
     toolName,
     output,
     providerExecuted: part.providerExecuted,
-    // The SDK sends a thrown client tool's next step { type: "error-text", value } with this
-    // text (its createToolModelOutput), not the output above. Kept so the next turn's rebuild
-    // sends the same bytes and error flag (Anthropic: content "Error: boom", is_error true).
-    // A provider-executed error is sent as error-json instead and keeps the output form.
-    errorText: part.providerExecuted === true ? undefined : sdkToolErrorText(error),
+    nativeServerTool,
+    errorText: toolErrorReplay(part, nativeServerTool),
   };
 }
 

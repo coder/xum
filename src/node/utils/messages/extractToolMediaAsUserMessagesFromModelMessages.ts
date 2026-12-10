@@ -40,7 +40,11 @@ type ToolResultOutput = ToolResultPart["output"];
  */
 export async function extractToolMediaAsUserMessagesFromModelMessages(
   input: ModelMessage[],
-  options: { dropToolMedia?: boolean; droppedToolCallIds?: ReadonlySet<string> } = {}
+  options: {
+    dropToolMedia?: boolean;
+    droppedToolCallIds?: ReadonlySet<string>;
+    deferredServerToolResults?: ReadonlySet<string>;
+  } = {}
 ): Promise<ModelMessage[]> {
   const { messages, pools, evictedSyntheticParts, omittedByPart } = await planWithInlineMedia(
     input,
@@ -71,7 +75,8 @@ export async function extractToolMediaAsUserMessagesFromModelMessages(
     // message after it may hold only tool_result blocks, so the media rides
     // inside the tool results instead of in a synthetic user message.
     const inlineMedia =
-      message.role === "tool" && holdsDeferredProviderToolCall(messages[messageIndex - 1]);
+      message.role === "tool" &&
+      holdsDeferredProviderToolCall(messages[messageIndex - 1], options.deferredServerToolResults);
 
     let keptAttachments: ExtractedToolAttachment[] = [];
     let totalExtracted = 0;
@@ -146,12 +151,18 @@ export async function extractToolMediaAsUserMessagesFromModelMessages(
  * fails with "`web_search` tool use with id ... was found without a
  * corresponding `web_search_tool_result` block". The result arrives at the
  * start of the NEXT assistant message, so this shape stays stable in every
- * later step of the turn.
+ * later step of the turn. A rebuilt request still holds a `deferred` result beside its call
+ * here (placeDeferredServerToolResults moves it last), so that call counts as open too.
  */
-function holdsDeferredProviderToolCall(message: ModelMessage | undefined): boolean {
+function holdsDeferredProviderToolCall(
+  message: ModelMessage | undefined,
+  deferred: ReadonlySet<string> = new Set()
+): boolean {
   if (message?.role !== "assistant" || !Array.isArray(message.content)) return false;
   const resolved = new Set(
-    message.content.flatMap((part) => (part.type === "tool-result" ? [part.toolCallId] : []))
+    message.content.flatMap((part) =>
+      part.type === "tool-result" && !deferred.has(part.toolCallId) ? [part.toolCallId] : []
+    )
   );
   return message.content.some(
     (part) =>

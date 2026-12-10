@@ -48,6 +48,12 @@ import {
   normalizeLegacyToolSearchMessages,
 } from "@/common/utils/tools/toolCatalog";
 import { applyCacheControl, type AnthropicCacheTtl } from "@/common/utils/ai/cacheStrategy";
+import {
+  anthropicServerToolsForClient,
+  holdOpenServerToolCalls,
+  placeDeferredServerToolResults,
+  serverToolResultPlacement,
+} from "@/node/utils/messages/anthropicServerToolReplay";
 import { log } from "./log";
 
 /** Options for the full message preparation pipeline. */
@@ -265,11 +271,18 @@ export async function convertMessagesForProvider(
   // can trigger URL-download validation in downstream provider utilities.
   const messagesWithSdkSafeFileParts = convertDataUriFilePartsForSdk(messagesWithSanitizedPdf);
 
+  // Native Anthropic web searches replay natively only to an Anthropic Messages client.
+  const messagesForClient = anthropicServerToolsForClient(
+    messagesWithSdkSafeFileParts,
+    providerForMessages,
+    toolCallReplayNamespace
+  );
+
   // Mirror persisted reasoning replay data (signatures, encrypted reasoning) into
   // providerMetadata, the only field convertToModelMessages forwards to the request.
   // Tool calls get their thought signatures back the same way (callProviderMetadata).
   const messagesWithReasoningReplay = attachToolCallReplayMetadata(
-    attachReasoningReplayMetadata(messagesWithSdkSafeFileParts),
+    attachReasoningReplayMetadata(messagesForClient),
     toolCallReplayNamespace
   );
 
@@ -294,7 +307,13 @@ export async function convertMessagesForProvider(
   // Every call a Stop (or an error, or a crash) left running gets an "interrupted" result, after
   // the step boundaries, which read each row as it was persisted.
   const mcpReplay = prepareMcpReplay(thinkingStrip.messages);
-  const messagesForSdk = answerInterruptedToolCalls(insertStepStartPartsForSdk(mcpReplay.messages));
+  // A native result away from its call (deferred, or never sent: open) rides beside it until
+  // placeDeferredServerToolResults puts it where the turn sent it. An open call holds its
+  // stand-in result before the interrupted calls are answered, so it is not one of them.
+  const serverToolResults = serverToolResultPlacement(messagesForClient);
+  const messagesForSdk = answerInterruptedToolCalls(
+    insertStepStartPartsForSdk(holdOpenServerToolCalls(mcpReplay.messages, serverToolResults))
+  );
 
   // --- Convert to ModelMessage format ---
 
@@ -321,6 +340,7 @@ export async function convertMessagesForProvider(
     {
       dropToolMedia,
       droppedToolCallIds: droppedToolMediaCallIds(replayReceiptMessages ?? messagesWithSentinel),
+      deferredServerToolResults: new Set(serverToolResults.keys()),
     }
   );
 
@@ -346,7 +366,12 @@ export async function convertMessagesForProvider(
   // interrupted/corrupted history) can remove a result whose reference would
   // otherwise consume a tool's single dedupe slot, unloading the tool from the
   // final request. Decide against the transcript the provider actually sees.
-  const dedupedMessages = dedupeNativeToolReferences(segmentMessages);
+  const dedupedMessages = placeDeferredServerToolResults(
+    dedupeNativeToolReferences(segmentMessages),
+    // Last of the ModelMessage transforms: the ones above pair each provider-executed call
+    // with its result inside one message.
+    serverToolResults
+  );
 
   // Apply cache control for Anthropic models AFTER transformation
   return applyCacheControl(dedupedMessages, modelString, anthropicCacheTtl, providersConfig);

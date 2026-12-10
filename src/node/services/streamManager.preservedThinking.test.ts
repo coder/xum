@@ -8,6 +8,7 @@ import { createMuxMessage, type MuxMessage } from "@/common/types/message";
 import { Ok } from "@/common/types/result";
 import { prepareMessagesForProvider } from "./messagePipeline";
 import { assemblePromptPayload } from "./turnContextAssembler";
+import recordedWebSearchTurn from "./__fixtures__/anthropicNativeWebSearchTurn.json";
 import { createStreamManagerForTests, fakeStreamText } from "./streamManager.testHarness";
 import {
   appendPartialAssistantForTests,
@@ -110,6 +111,22 @@ const textResponse = () =>
     { type: "message_stop" },
   ]);
 
+/** `value` without any `key` entry, at every depth. */
+function withoutKey(value: unknown, key: string): unknown {
+  if (Array.isArray(value)) return value.map((entry) => withoutKey(entry, key));
+  if (value != null && typeof value === "object") {
+    return Object.fromEntries(
+      Object.entries(value)
+        .filter(([entryKey]) => entryKey !== key)
+        .map(([entryKey, entry]) => [entryKey, withoutKey(entry, key)])
+    );
+  }
+  return value;
+}
+
+/** Cache markers move between requests by design; the prefix compares without them. */
+const withoutCacheMarkers = (value: unknown) => withoutKey(value, "cache_control");
+
 /** A real Anthropic Messages model whose responses are scripted; request bodies are captured. */
 function scriptedAnthropicModel(responses: Array<() => Response>) {
   const bodies: AnthropicRequestBody[] = [];
@@ -143,58 +160,68 @@ const expectedBlocks = [
   { type: "tool_use", id: "toolu_1", name: "bash", input: { script: "pwd" } },
 ];
 
+/** The scripted web search's results. */
+const searchResults = [
+  {
+    type: "web_search_result",
+    url: "https://example.com/xum",
+    title: "Xum",
+    encrypted_content: "enc-1",
+    page_age: null,
+  },
+];
+/** The two Anthropic server tools Xum offers, as their blocks stream. */
+const SERVER_TOOLS = {
+  web_search: { input: { query: "xum" }, result: "web_search_tool_result" },
+  web_fetch: { input: { url: "https://example.com/xum" }, result: "web_fetch_tool_result" },
+};
+/** A failed web fetch: history stores a web fetch as a client tool (only a search replays). */
+const fetchError = { type: "web_fetch_tool_result_error", error_code: "url_not_accessible" };
+
 /**
  * One step with a server tool between thinking blocks (#5887): thinking "plan",
- * server_tool_use web_search, web_search_tool_result, thinking "read", client tool_use.
+ * server_tool_use, its result block with `content`, thinking "read", client tool_use.
  */
-const serverToolResponse = () =>
-  sse([
-    messageStart,
-    ...thinkingBlock(0, "plan", "sig-plan"),
-    {
-      type: "content_block_start",
-      index: 1,
-      content_block: {
-        type: "server_tool_use",
-        id: "srvtoolu_1",
-        name: "web_search",
-        input: { query: "xum" },
+const serverToolStep =
+  (content: unknown, name: keyof typeof SERVER_TOOLS = "web_search") =>
+  () =>
+    sse([
+      messageStart,
+      ...thinkingBlock(0, "plan", "sig-plan"),
+      {
+        type: "content_block_start",
+        index: 1,
+        content_block: {
+          type: "server_tool_use",
+          id: "srvtoolu_1",
+          name,
+          input: SERVER_TOOLS[name].input,
+        },
       },
-    },
-    { type: "content_block_stop", index: 1 },
-    {
-      type: "content_block_start",
-      index: 2,
-      content_block: {
-        type: "web_search_tool_result",
-        tool_use_id: "srvtoolu_1",
-        content: [
-          {
-            type: "web_search_result",
-            url: "https://example.com/xum",
-            title: "Xum",
-            encrypted_content: "enc-1",
-            page_age: null,
-          },
-        ],
+      { type: "content_block_stop", index: 1 },
+      {
+        type: "content_block_start",
+        index: 2,
+        content_block: { type: SERVER_TOOLS[name].result, tool_use_id: "srvtoolu_1", content },
       },
-    },
-    { type: "content_block_stop", index: 2 },
-    ...thinkingBlock(3, "read", "sig-read"),
-    {
-      type: "content_block_start",
-      index: 4,
-      content_block: { type: "tool_use", id: "toolu_2", name: "bash", input: {} },
-    },
-    {
-      type: "content_block_delta",
-      index: 4,
-      delta: { type: "input_json_delta", partial_json: '{"script":"pwd"}' },
-    },
-    { type: "content_block_stop", index: 4 },
-    { type: "message_delta", delta: { stop_reason: "tool_use" }, usage: { output_tokens: 5 } },
-    { type: "message_stop" },
-  ]);
+      { type: "content_block_stop", index: 2 },
+      ...thinkingBlock(3, "read", "sig-read"),
+      {
+        type: "content_block_start",
+        index: 4,
+        content_block: { type: "tool_use", id: "toolu_2", name: "bash", input: {} },
+      },
+      {
+        type: "content_block_delta",
+        index: 4,
+        delta: { type: "input_json_delta", partial_json: '{"script":"pwd"}' },
+      },
+      { type: "content_block_stop", index: 4 },
+      { type: "message_delta", delta: { stop_reason: "tool_use" }, usage: { output_tokens: 5 } },
+      { type: "message_stop" },
+    ]);
+const serverToolResponse = serverToolStep(searchResults);
+const webFetchErrorResponse = serverToolStep(fetchError, "web_fetch");
 
 describe("StreamManager - Anthropic preserved thinking replay", () => {
   test("replays every thinking block from history as the API returned it", async () => {
@@ -255,14 +282,15 @@ describe("StreamManager - Anthropic preserved thinking replay", () => {
     expect(firstAssistantBlocks(bodies[2])).toEqual(expectedBlocks);
   });
 
-  describe("server tool between thinking blocks (#5887, containment)", () => {
-    // Xum stores an Anthropic server tool (web_search) as a client tool call without its
-    // encrypted results, so history replays it as a tool_use/tool_result pair instead of
-    // the API's server_tool_use + web_search_tool_result blocks. Thinking after the server
-    // tool is bound to a prefix Xum never sends again. Until native replay exists, such a
-    // turn writes the thinking-replay receipt, and later requests in the context segment
-    // send no thinking (removing all thinking blocks is valid per the preserved-thinking
-    // docs). A scripted fixture proves the drift and the strip, not upstream acceptance.
+  describe("server tool between thinking blocks (#5887)", () => {
+    // Thinking after an Anthropic server tool (web_search) is bound to the API's
+    // server_tool_use + web_search_tool_result blocks. A successful search is stored with
+    // its encrypted results (or the API's error) and replays as those blocks, so its thinking
+    // replays as sent. Any other server tool (web_fetch) is stored as a client tool call, which
+    // replays as a tool_use/tool_result pair: such a turn writes the thinking-replay receipt
+    // (#5887 containment), and later requests in the context segment send no thinking
+    // (removing all thinking blocks is valid per the preserved-thinking docs). A scripted
+    // fixture proves the drift and the strip, not upstream acceptance.
     const bashTool = () =>
       tool({
         inputSchema: z.object({ script: z.string() }),
@@ -274,6 +302,7 @@ describe("StreamManager - Anthropic preserved thinking replay", () => {
       const tools = {
         // Same cast as production (src/common/utils/tools/tools.ts).
         web_search: scripted.provider.tools.webSearch_20250305({ maxUses: 5 }) as Tool,
+        web_fetch: scripted.provider.tools.webFetch_20250910({ maxUses: 5 }) as Tool,
         bash: bashTool(),
       };
       const seeded = await historyService.appendToHistory(
@@ -297,7 +326,9 @@ describe("StreamManager - Anthropic preserved thinking replay", () => {
     /** The next turn's request body, rebuilt from committed history the production way. */
     async function nextTurnBody(
       workspaceId: string,
-      scripted: Pick<Awaited<ReturnType<typeof runServerToolTurn>>, "model" | "bodies" | "tools">
+      scripted: Pick<Awaited<ReturnType<typeof runServerToolTurn>>, "model" | "bodies"> & {
+        tools: Record<string, Tool>;
+      }
     ): Promise<AnthropicRequestBody | undefined> {
       const history = await historyService.getHistoryFromLatestBoundary(workspaceId);
       if (!history.success) throw new Error(history.error);
@@ -360,19 +391,138 @@ describe("StreamManager - Anthropic preserved thinking replay", () => {
       expect(uses).toBeGreaterThan(0);
     }
 
-    test("a server tool before thinking turns thinking replay off for the segment", async () => {
+    test("a native web search before thinking replays as the turn sent it", async () => {
       const workspaceId = "preserved-thinking-server-tool";
       const scripted = await runServerToolTurn(workspaceId, serverToolResponse);
 
       // The SDK's own in-turn replay keeps the API's block order, native result included:
       // that is the prefix the "read" signature is bound to.
-      expect(firstAssistantBlocks(scripted.bodies[1]).map((block) => block.type)).toEqual([
+      const inTurn = firstAssistantBlocks(scripted.bodies[1]);
+      expect(inTurn.map((block) => block.type)).toEqual([
         "thinking",
         "server_tool_use",
         "web_search_tool_result",
         "thinking",
         "tool_use",
       ]);
+
+      const history = await historyService.getHistoryFromLatestBoundary(workspaceId);
+      if (!history.success) throw new Error(history.error);
+      const row = history.data.find((message) => message.id === scripted.messageId);
+      expect(row?.metadata?.partial).not.toBe(true);
+      expect(row?.metadata?.anthropicThinkingReplay).toBeUndefined();
+
+      // The rebuild sends the step's blocks as the turn did, the ciphertext included.
+      const next = await nextTurnBody(workspaceId, scripted);
+      expect(firstAssistantBlocks(next)).toEqual(inTurn);
+      expect(JSON.stringify(inTurn)).toContain("enc-1");
+      expectPairedTools(next);
+    });
+
+    // The real API's bytes (recorded, see the fixture's description): ten results with page ages
+    // and titles, `caller` on every tool block, the gateway's per-event extras. The live next
+    // turn, rebuilt from history, was accepted with a full cache read; this rebuild must match it.
+    test("a recorded native web search turn rebuilds the request Anthropic accepted", async () => {
+      const workspaceId = "preserved-thinking-server-tool-recorded";
+      const scripted = scriptedAnthropicModel([
+        ...recordedWebSearchTurn.turnSteps.map((events) => () => sse(events)),
+        textResponse,
+      ]);
+      const tools = {
+        record_fact: tool({
+          inputSchema: z.object({ fact: z.string() }),
+          execute: () => Promise.resolve({ success: true, output: "recorded" }),
+        }),
+        web_search: scripted.provider.tools.webSearch_20250305({ maxUses: 1 }) as Tool,
+      };
+      const seeded = await historyService.appendToHistory(
+        workspaceId,
+        createMuxMessage("user-1", "user", recordedWebSearchTurn.userText, { historySequence: 0 })
+      );
+      if (!seeded.success) throw new Error(seeded.error);
+      const streamManager = createStreamManagerForTests(historyService, {
+        streamText: fakeStreamText((options) => aiSdk.streamText(options)),
+      });
+      const { messageId } = await runTurnForTests(streamManager, {
+        workspaceId,
+        model: scripted.model,
+        modelString: "anthropic:claude-opus-5-5",
+        messages: [{ role: "user", content: recordedWebSearchTurn.userText }],
+        tools,
+      });
+
+      const history = await historyService.getHistoryFromLatestBoundary(workspaceId);
+      if (!history.success) throw new Error(history.error);
+      const row = history.data.find((message) => message.id === messageId);
+      const search = row?.parts.find((part) => part.type === "dynamic-tool");
+      expect(search?.type === "dynamic-tool" && search.providerExecuted).toBe(true);
+      expect(row?.metadata?.anthropicThinkingReplay).toBeUndefined();
+
+      const accepted = recordedWebSearchTurn.nextTurnAccepted.messages;
+      const next = await nextTurnBody(workspaceId, { ...scripted, tools });
+      expect(withoutCacheMarkers(next?.messages.slice(1, 4))).toEqual(accepted);
+      // The turn's own second step also sent each tool block's `caller` ({ type: "direct" }),
+      // which history keeps for no tool call; its search step matches once that is removed.
+      expect(
+        withoutKey(withoutCacheMarkers(scripted.bodies[1]?.messages.slice(1, 3)), "caller")
+      ).toEqual(accepted.slice(0, 2));
+    });
+
+    // A failed search is a 200 whose result block holds an error object (Anthropic's web search
+    // tool docs, "Errors"); a live run hit max_uses_exceeded. Builds from before the native
+    // replay read its row too, on a downgrade: each hands every stored tool part to the AI SDK's
+    // own conversion (convertToModelMessages, then the Anthropic provider), with no step between
+    // that knows a native search, and a7fa28cbc threw on every request ("expected array, received
+    // object"). Such a build must read it as the client tool pair it stores a failed search as.
+    test("a failed native web search replays as its error block, and older builds read its row", async () => {
+      const workspaceId = "preserved-thinking-server-tool-failed";
+      const failed = { type: "web_search_tool_result_error", error_code: "max_uses_exceeded" };
+      const scripted = await runServerToolTurn(workspaceId, serverToolStep(failed));
+      const inTurn = firstAssistantBlocks(scripted.bodies[1]);
+      expect(inTurn.map((block) => block.type)).toEqual([
+        "thinking",
+        "server_tool_use",
+        "web_search_tool_result",
+        "thinking",
+        "tool_use",
+      ]);
+      const next = await nextTurnBody(workspaceId, scripted);
+      expect(firstAssistantBlocks(next)).toEqual(inTurn);
+
+      const history = await historyService.getHistoryFromLatestBoundary(workspaceId);
+      if (!history.success) throw new Error(history.error);
+      const older = scriptedAnthropicModel([textResponse]);
+      const errors: unknown[] = [];
+      const replay = aiSdk.streamText({
+        model: older.model,
+        messages: await aiSdk.convertToModelMessages(
+          // eslint-disable-next-line @typescript-eslint/no-explicit-any, @typescript-eslint/no-unsafe-argument -- the rows as stored, as an older build reads them
+          [...history.data, createMuxMessage("user-2", "user", "next")] as any
+        ),
+        tools: {
+          web_search: older.provider.tools.webSearch_20250305({ maxUses: 5 }) as Tool,
+          bash: bashTool(),
+        },
+        maxRetries: 0,
+        onError: ({ error }) => {
+          errors.push(error);
+        },
+      });
+      await replay.consumeStream();
+      expect(errors).toEqual([]);
+      const sent = (older.bodies[0]?.messages ?? []).flatMap((message) => blocksOf(message));
+      expect(sent.filter((block) => block.type === "server_tool_use")).toEqual([]);
+      expect(sent.filter((block) => block.id === "srvtoolu_1").map((block) => block.type)).toEqual([
+        "tool_use",
+      ]);
+      expect(
+        sent.filter((block) => block.tool_use_id === "srvtoolu_1").map((block) => block.type)
+      ).toEqual(["tool_result"]);
+    });
+
+    test("a web fetch before thinking turns thinking replay off for the segment", async () => {
+      const workspaceId = "preserved-thinking-server-tool-error";
+      const scripted = await runServerToolTurn(workspaceId, webFetchErrorResponse);
 
       const history = await historyService.getHistoryFromLatestBoundary(workspaceId);
       if (!history.success) throw new Error(history.error);
@@ -400,7 +550,7 @@ describe("StreamManager - Anthropic preserved thinking replay", () => {
       );
       let scripted: Awaited<ReturnType<typeof runServerToolTurn>>;
       try {
-        scripted = await runServerToolTurn(workspaceId, serverToolResponse);
+        scripted = await runServerToolTurn(workspaceId, webFetchErrorResponse);
       } finally {
         writePartial.mockRestore();
       }
@@ -623,15 +773,16 @@ describe("StreamManager - Anthropic preserved thinking replay", () => {
                 {
                   type: "tool-call",
                   toolCallId: "srvtoolu_1",
-                  toolName: "web_search",
-                  input: { query: "xum" },
+                  toolName: "web_fetch",
+                  input: { url: "https://example.com/xum" },
                   providerExecuted: true,
                 },
                 {
-                  type: "tool-result",
+                  // A web fetch is stored as a client tool part: the receipt keeps it.
+                  type: "tool-error",
                   toolCallId: "srvtoolu_1",
-                  toolName: "web_search",
-                  output: [],
+                  toolName: "web_fetch",
+                  error: { type: "web_fetch_tool_result_error", errorCode: "url_not_accessible" },
                   providerExecuted: true,
                 },
                 { type: "reasoning-delta", text: "read" },

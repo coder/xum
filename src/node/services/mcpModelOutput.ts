@@ -66,8 +66,13 @@ function inTurnReplay(
   part: Partial<MuxToolPart & { state: "output-available" }>
 ): ReplayEnvelope | undefined {
   const { errorText, output } = part;
-  // A thrown tool's step sent its error text, whatever the tool (MCP ones included).
-  if (errorText != null) return { replay: () => ({ type: "error-text", value: errorText }) };
+  if (errorText != null) {
+    // A native server tool's error went out as error-json (the provider reads its errorCode
+    // back from the JSON text: anthropicServerToolReplay); a thrown tool's step sent its error
+    // text, whatever the tool (MCP ones included).
+    const type = part.providerExecuted === true ? "error-json" : "error-text";
+    return { replay: () => ({ type, value: errorText }) };
+  }
   // Sanitized after the conversion, as in-turn steps do (stripWorkflowRunRecordsFromModelMessages):
   // applyToolOutputRedaction leaves an MCP output raw, or a binary-like string inside it would be
   // redacted before mcpToModelOutput reads it and the bytes would differ.

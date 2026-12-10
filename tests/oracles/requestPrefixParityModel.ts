@@ -3,8 +3,11 @@
  * (requestPrefixParity.oracle.ts). Kept apart from the oracle file so the driver can read the
  * plan types without registering tests. Nothing here imports production code apart from the
  * depth bound law L6 names: the model renders what a step streamed from the plan alone, as the
- * provider documents the block forms.
+ * provider documents the block forms, with the search blocks of one recorded exchange
+ * (RECORDED_SEARCH).
  */
+import * as fs from "node:fs";
+import { fileURLToPath } from "node:url";
 import { pass, violation, type Observation, type Verdict } from "@tanstack/oracles";
 import fc from "fast-check";
 import { MAX_TOOL_PAYLOAD_JSON_DEPTH } from "@/constants/json";
@@ -47,8 +50,23 @@ export const TOOL_KINDS = [
   "image_like",
   "deep_input",
   "web_search",
+  "web_search_error",
+  "web_search_deferred",
 ] as const;
 export type ToolKind = (typeof TOOL_KINDS)[number];
+
+/**
+ * The native web searches by what the API returns for them: result blocks, or an error object
+ * in the result block's `content` (Anthropic's web search tool docs, "Errors").
+ */
+export const SEARCH_KINDS = {
+  web_search: "results",
+  web_search_error: "error",
+  web_search_deferred: "deferred",
+} as const;
+type SearchToolKind = keyof typeof SEARCH_KINDS;
+export type SearchResult = (typeof SEARCH_KINDS)[SearchToolKind];
+const isSearchKind = (kind: ToolKind): kind is SearchToolKind => kind in SEARCH_KINDS;
 
 /** Assistant texts. Tags are built from parts: Xum's tools display reserved tags rewritten. */
 const tag = (name: string, attrs = "") => [`<${name}${attrs}>`, `</${name}>`] as const;
@@ -354,7 +372,7 @@ export const chatArb: fc.Arbitrary<ChatHistory> = fc.record({
 
 export interface PlanCall {
   id: string;
-  kind: Exclude<ToolKind, "web_search">;
+  kind: Exclude<ToolKind, SearchToolKind>;
   /** The tool it calls: its kind's, or the tool a thrown kind calls (THROWN_KINDS). */
   name: string;
 }
@@ -395,7 +413,9 @@ export interface PlanStep {
   reasoningText: string;
   text: string | null;
   /** Anthropic: a native web_search before the client calls, with thinking after it. */
-  search: boolean;
+  search: SearchResult | null;
+  /** Anthropic: the key of the step before, whose deferred search's result opens this step. */
+  opensWith: string | null;
   calls: PlanCall[];
   textAfter: string | null;
   caller: boolean;
@@ -505,7 +525,7 @@ export const LEGACY_SENT = {
 
 function resolveLegacy(history: ChatHistory): PlanLegacy {
   const { wire, thinking, legacyTool } = history;
-  const base = { search: false, textAfter: null, caller: false, recorded: false };
+  const base = { search: null, opensWith: null, textAfter: null, caller: false, recorded: false };
   const { source: _source, ...generated } = LEGACY_SENT;
   return {
     user: { text: "Edit the image.", sequence: 0 },
@@ -623,12 +643,14 @@ export const INTERRUPTED_TOOL_RESULT =
 
 function resolveStep(wire: Wire, thinking: boolean, step: StepHistory, key: string): PlanStep {
   const anthropic = wire === "anthropic";
-  const search = anthropic && step.calls.includes("web_search");
-  const clientKinds = step.calls.map((kind) => (kind === "web_search" ? "bash" : kind));
+  const searchKind = anthropic ? step.calls.find(isSearchKind) : undefined;
+  const search = searchKind == null ? null : SEARCH_KINDS[searchKind];
+  const clientKinds = step.calls.map((kind) => (isSearchKind(kind) ? "bash" : kind));
   // A search alone still ends in a client call: a step without one would end the turn.
-  const kinds = search
-    ? clientKinds.filter((_, index) => step.calls[index] !== "web_search")
-    : clientKinds;
+  const kinds =
+    search == null
+      ? clientKinds
+      : clientKinds.filter((_, index) => !isSearchKind(step.calls[index]));
   const calls = (kinds.length > 0 ? kinds : ["bash" as const]).map((kind, index) => ({
     id: `${key}c${index}`,
     kind,
@@ -640,6 +662,7 @@ function resolveStep(wire: Wire, thinking: boolean, step: StepHistory, key: stri
     reasoningText: `plan-${key}`,
     text: step.text == null ? null : TEXTS[step.text],
     search,
+    opensWith: null,
     calls,
     textAfter: anthropic && step.textAfter ? STREAMED.textAfter : null,
     caller: anthropic && step.caller,
@@ -677,7 +700,8 @@ function finalStep(
         : final.answer === "none" && !silent
           ? null
           : text,
-    search: false,
+    search: null,
+    opensWith: null,
     calls: [],
     textAfter: null,
     caller: false,
@@ -741,7 +765,19 @@ export function resolveChat(history: ChatHistory): Plan {
           };
     const late = end.kind === "answer" ? Array.from({ length: turn.late }, () => row("late")) : [];
     written++;
-    const steps = turn.steps.map((step, k) => resolveStep(wire, thinking, step, `t${index}s${k}`));
+    // A deferred search's result opens the next step's response (docs: the API runs the search
+    // in the next request). The recorded exchange opens with no result, so that step streams
+    // its text in a scripted response instead.
+    const linked = [
+      ...turn.steps.map((step, k) => resolveStep(wire, thinking, step, `t${index}s${k}`)),
+      finalStep(wire, thinking, turn.final, `t${index}s${turn.steps.length}`, `Answer ${index}.`),
+    ].map((step, k, all) =>
+      all[k - 1]?.search === "deferred"
+        ? { ...step, opensWith: all[k - 1].key, recorded: false }
+        : step
+    );
+    const steps = linked.slice(0, -1);
+    const last = linked[linked.length - 1];
     // The Stop comes while one of the last tool step's calls runs: that step is the partial.
     const running = end.kind === "stop" && history.stopInTools ? steps.at(-1) : undefined;
     const runs = running?.calls.filter((call) => REJECTED_INPUT_KINDS[call.kind] == null) ?? [];
@@ -749,13 +785,6 @@ export function resolveChat(history: ChatHistory): Plan {
     const unanswered = runs
       .slice(Math.min(history.callsBeforeStop, runs.length - 1))
       .map((call) => call.id);
-    const last = finalStep(
-      wire,
-      thinking,
-      turn.final,
-      `t${index}s${steps.length}`,
-      `Answer ${index}.`
-    );
     turns.push({
       index,
       agent: turn.agent,
@@ -813,16 +842,20 @@ export function resolveChat(history: ChatHistory): Plan {
  * What a stopped step streamed before the Stop. On OpenAI an unsigned final reasoning is the
  * reasoning item the Stop cut before its `response.output_item.done`, the only event that carries
  * its encrypted content: the row keeps the reasoning with its bare itemId, which the rebuild has
- * nothing to replay of (attachReasoningReplayMetadata).
+ * nothing to replay of (attachReasoningReplayMetadata). A step that opens with a deferred
+ * search's result and answers nothing is stopped before that result arrives: it streamed no
+ * block.
  */
 function stoppedStep(wire: Wire, turn: TurnHistory, last: PlanStep): PlanStep {
-  const text = partialText(last);
+  const beforeResult = last.opensWith != null && turn.final.answer === "none";
+  const text = beforeResult ? null : partialText(last);
   const cut = wire === "openai" && text == null && turn.final.reasoning === "unsigned";
   return {
     ...last,
     recorded: false,
-    reasoning: last.reasoning === "none" ? "none" : cut ? "unsigned" : "signed",
+    reasoning: last.reasoning === "none" || beforeResult ? "none" : cut ? "unsigned" : "signed",
     text,
+    opensWith: beforeResult ? null : last.opensWith,
   };
 }
 
@@ -894,20 +927,60 @@ function triggerText(index: number, previous: TurnHistory | undefined): string {
 // model renders them, so both read one definition.
 // ---------------------------------------------------------------------------------------------
 
+interface RecordedEvent {
+  type: string;
+  index?: number;
+  content_block?: { type: string; content?: Record<string, unknown>[] };
+  delta?: { partial_json?: string };
+}
+
+/**
+ * The native web search of a real exchange recorded through the Coder AI gateway
+ * (src/node/services/__fixtures__/anthropicNativeWebSearchTurn.json): the call's input in the
+ * chunks the API streamed it, and its ten result blocks as returned (titles with non-ASCII
+ * characters, page ages some null, `encrypted_content` cut to 32 characters).
+ */
+const RECORDED_SEARCH = (() => {
+  const fixture = JSON.parse(
+    fs.readFileSync(
+      fileURLToPath(
+        new URL(
+          "../../src/node/services/__fixtures__/anthropicNativeWebSearchTurn.json",
+          import.meta.url
+        )
+      ),
+      "utf8"
+    )
+  ) as { turnSteps: RecordedEvent[][] };
+  const events = fixture.turnSteps[0];
+  const start = (type: string) =>
+    events.find((event) => event.content_block?.type === type) ?? { type };
+  const call = start("server_tool_use");
+  const inputChunks = events
+    .filter((event) => event.type === "content_block_delta" && event.index === call.index)
+    .map((event) => event.delta?.partial_json ?? "");
+  const results = start("web_search_tool_result").content_block?.content ?? [];
+  return {
+    inputChunks,
+    input: JSON.parse(inputChunks.join("")) as Record<string, unknown>,
+    results: limitMalformedSearchResults(results),
+  };
+})();
+
 export const STREAMED = {
   signature: (text: string) => `sig-${text}`,
   redacted: (key: string) => `redacted-${key}`,
   encrypted: (text: string) => `enc-${text}`,
   afterSearch: (text: string) => `${text}-after-search`,
   searchId: (key: string) => `srvtoolu_${key}`,
-  searchInput: { query: "xum" },
-  searchResult: (key: string) => ({
-    type: "web_search_result",
-    url: "https://example.com",
-    title: "Example",
-    encrypted_content: `enc-page-${key}`,
-    page_age: null,
-  }),
+  /** The recorded search's input, in the input_json_delta chunks the API streamed. */
+  searchInputChunks: RECORDED_SEARCH.inputChunks,
+  searchInput: RECORDED_SEARCH.input,
+  /** A search's result content: the recorded results, or the documented error object. */
+  searchContent: (search: SearchResult): unknown =>
+    search === "error"
+      ? { type: "web_search_tool_result_error", error_code: "max_uses_exceeded" }
+      : RECORDED_SEARCH.results,
   reasoningItem: (key: string) => `rs_${key}`,
   messageItem: (key: string, suffix: "a" | "b") => `msg_${key}_${suffix}`,
   textAfter: "After the calls.",
@@ -1037,19 +1110,28 @@ export function streamedEntries(wire: Wire, step: PlanStep): Entry[] {
   }
   const thinking = (text: string) =>
     add({ type: "thinking", thinking: text, signature: STREAMED.signature(text) });
+  if (step.opensWith != null) {
+    add({
+      type: "web_search_tool_result",
+      tool_use_id: STREAMED.searchId(step.opensWith),
+      content: STREAMED.searchContent("results"),
+    });
+  }
   if (step.reasoning === "signed") thinking(step.reasoningText);
   if (step.reasoning === "redacted")
     add({ type: "redacted_thinking", data: STREAMED.redacted(step.key) });
   if (step.text != null) add({ type: "text", text: step.text });
-  if (step.search) {
+  if (step.search != null) {
     const id = STREAMED.searchId(step.key);
     add({ type: "server_tool_use", id, name: "web_search", input: STREAMED.searchInput });
-    add({
-      type: "web_search_tool_result",
-      tool_use_id: id,
-      content: [STREAMED.searchResult(step.key)],
-    });
-    if (step.reasoning === "signed") thinking(STREAMED.afterSearch(step.reasoningText));
+    if (step.search !== "deferred") {
+      add({
+        type: "web_search_tool_result",
+        tool_use_id: id,
+        content: STREAMED.searchContent(step.search),
+      });
+      if (step.reasoning === "signed") thinking(STREAMED.afterSearch(step.reasoningText));
+    }
   }
   // The AI SDK withholds a step's client tool calls until the model call ends (ai
   // runToolsTransformation, withholdToolParts), so a text streamed after them comes first.
@@ -1208,7 +1290,10 @@ const ATTACHED_TEXT = /^\[Attached (\d+) attachment\(s\) from tool output\]$/;
 
 export function attachmentEntries(wire: Wire, step: PlanStep): Entry[] {
   const count = step.calls.filter((call) => call.kind === "attach_file").length;
-  if (count === 0) return [];
+  // While a deferred search is open, the user message after the call may hold only tool_result
+  // blocks (the API rejects anything after them: extractToolMediaAsUserMessagesFromModelMessages,
+  // holdsDeferredProviderToolCall), so the media rides inside the tool results the turn sent.
+  if (count === 0 || step.search === "deferred") return [];
   const text = attachedText(count);
   const images = Array.from({ length: count }, () => ONE_PIXEL_PNG);
   if (wire === "openai") {
@@ -1389,60 +1474,11 @@ export function startEntries(plan: Plan, index: number): Entry[] {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Limits: what the code does today where it breaks a law in a way the maintainer decided to fix
-// in a later change. One function per class, so the change that fixes a class deletes its
-// function and the call to it.
+// Limits: what the code does today where it breaks a law in a way the maintainer decided on. One
+// function per class. A limit the maintainer decided to fix in a later change goes with that
+// change, which deletes its function and the call to it. A permanent limit, one no request can
+// avoid, says so in its function and cites its decision.
 // ---------------------------------------------------------------------------------------------
-
-const SEARCH_ID_PREFIX = "srvtoolu_";
-const STEP_KEY = /t(\d+)s\d+/;
-
-/**
- * The last turn before turn `before` whose row StepApply gave an `end` thinking-replay receipt,
- * or -1: a completed step ran a native server tool, or the step a Stop came during thought after
- * one (turnReplayOffAfterServerTool writes it with the reasoning that follows the server tool).
- */
-function lastSearchTurn(plan: Plan, before: number): number {
-  let last = -1;
-  for (const turn of plan.turns.slice(0, before)) {
-    const stopped = turn.partial;
-    const thoughtAfter = stopped?.search === true && stopped.reasoning !== "none";
-    if (turn.steps.some((step) => step.search) || thoughtAfter) last = turn.index;
-  }
-  return last;
-}
-
-/**
- * Class 1 (limit). After a step that ran Anthropic's native web_search, StepApply writes an
- * `end` thinking-replay receipt on the turn's row, so the rebuild strips the thinking of every
- * turn up to that one (the legacy turn's too), and replays the search as a client `tool_use` with a text `tool_result`.
- * Both sides of a comparison leave out those thinking blocks and the search's blocks. A step a
- * Stop came during while its calls ran never completed: its search goes out as the client call
- * all the same, and its row gets the receipt only when the step thought after the search
- * (lastSearchTurn).
- */
-export function limitServerToolSegment(
-  plan: Plan,
-  before: number,
-  entries: readonly Entry[]
-): Entry[] {
-  const searched = plan.turns
-    .slice(0, before)
-    .some((turn) => turn.steps.some((step) => step.search) || turn.partial?.search === true);
-  if (!searched) return [...entries];
-  const last = lastSearchTurn(plan, before);
-  return entries.filter((entry) => {
-    if (entry.type === "server_tool_use" || entry.type === "web_search_tool_result") return false;
-    if (entry.type === "tool_use" && String(entry.id).startsWith(SEARCH_ID_PREFIX)) return false;
-    if (entry.type === "tool_result" && String(entry.tool_use_id).startsWith(SEARCH_ID_PREFIX))
-      return false;
-    if (entry.type !== "thinking" && entry.type !== "redacted_thinking") return true;
-    const text = String(entry.thinking ?? entry.data);
-    // The legacy turn comes before turn 0.
-    const turn = text.includes("legacy") ? -1 : Number(STEP_KEY.exec(text)?.[1] ?? Infinity);
-    return last < 0 || turn > last;
-  });
-}
 
 /**
  * Class 5 (limit), widened by Thomas Kosiewski (GitHub ThomasK33) on 2026-12-08 (round 3): the
@@ -1605,6 +1641,66 @@ export function limitItemReferences(plan: Plan, entries: readonly Entry[]): Entr
   return entries.map((entry) =>
     entry.type === "item_reference" ? (items.get(String(entry.id)) ?? entry) : entry
   );
+}
+
+/**
+ * Class 1, D2 (permanent limit). Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-08
+ * (D2 Option B): a turn that ends while a deferred native web search is still open is a stated
+ * limit of L1, and the rebuild drops the open call. Reason: no request both repeats those bytes
+ * and is accepted. Such a turn (a provider error on the request after the search's step, a Stop
+ * before its result arrived, or a Stop while the client calls of the search's own step ran) sent
+ * the search's server_tool_use without a result; the rebuild drops that open call
+ * (messagePipeline: holdOpenServerToolCalls, then placeDeferredServerToolResults), because
+ * anything after the tool results while the search is open is a 400
+ * (extractToolMediaAsUserMessagesFromModelMessages, holdsDeferredProviderToolCall). Both sides
+ * leave the open call out.
+ */
+export function limitOpenDeferredSearch(turn: PlanTurn, entries: readonly Entry[]): Entry[] {
+  const open = openDeferredSearch(turn);
+  return entries.filter((entry) => !(entry.type === "server_tool_use" && entry.id === open));
+}
+
+function openDeferredSearch(turn: PlanTurn): string | null {
+  if (turn.end.kind === "answer") return null;
+  // A Stop while a tool step's calls ran leaves that step as the partial: its own search never
+  // got its result.
+  const stopped = turn.partial;
+  if (stopped?.search === "deferred") return STREAMED.searchId(stopped.key);
+  // Else the last completed step's search, unless the stopped step opened with its result.
+  const last = turn.steps.at(-1);
+  return last?.search === "deferred" && stopped?.opensWith == null
+    ? STREAMED.searchId(last.key)
+    : null;
+}
+
+/**
+ * Class 1, D3 (permanent limit). Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-08
+ * (D3 Option A): L1's domain is well-formed provider responses. A web search result without the
+ * fields the Anthropic provider's replay schema requires (webSearch_20250305OutputSchema: type,
+ * url, encrypted_content, title and page_age, page_age a string or null) is stored as a client
+ * tool part (isReplayableWebSearchResult), and no history streams one. The histories' results
+ * pass this predicate.
+ *
+ * Widened 2026-12-09 (F2 Option A): a result whose title is not a string counts as
+ * non-replayable, though the schema allows null, because the API answers a null title or none
+ * with a 400 (observed live, 2026-12-09), so no request both repeats it and is accepted. The
+ * provider streams a null title as no key. The code does with such a result what main does:
+ * - Within the turn nothing drops it. Beside a client call, the next step fails to build (the
+ *   SDK's replay schema requires the title key), so the turn ends in an error and no request
+ *   sends the result.
+ * - The rebuild sends the search as a client tool call and result.
+ */
+export function limitMalformedSearchResults(results: readonly Json[]): readonly Json[] {
+  const wellFormed = results.every(
+    (result) =>
+      result.type === "web_search_result" &&
+      typeof result.url === "string" &&
+      typeof result.encrypted_content === "string" &&
+      typeof result.title === "string" &&
+      (result.page_age === null || typeof result.page_age === "string")
+  );
+  if (!wellFormed) throw new Error("a history streams a malformed web search result (D3)");
+  return results;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1828,7 +1924,8 @@ function deepRowEntries(plan: Plan): Entry[] {
       reasoning: "none",
       reasoningText: "",
       text,
-      search: false,
+      search: null,
+      opensWith: null,
       calls: [],
       textAfter: null,
       caller: false,
@@ -2008,7 +2105,30 @@ const sentOf = (seenValues: Seen, index: number): unknown[] => {
   return Array.isArray(value) ? value : [];
 };
 
-/** Every turn ran and settled as its plan says: otherwise the plan does not describe it. */
+/**
+ * The first web search result in a request body that the Messages API rejects: one whose title
+ * is not a string. A null title is a 400 ("web_search_tool_result.content.0.title: Input should
+ * be a valid string"), and so is a result without the key ("Field required") (observed live,
+ * 2026-12-09). The scripted provider answers every request, so the oracle rejects these itself.
+ */
+function rejectedSearchResult(body: unknown): unknown {
+  const messages = isRecord(body) && Array.isArray(body.messages) ? body.messages : [];
+  return messages
+    .flatMap((message: unknown) =>
+      isRecord(message) && Array.isArray(message.content) ? (message.content as unknown[]) : []
+    )
+    .flatMap((block) =>
+      isRecord(block) && block.type === "web_search_tool_result" && Array.isArray(block.content)
+        ? (block.content as unknown[])
+        : []
+    )
+    .find((result) => !isRecord(result) || typeof result.title !== "string");
+}
+
+/**
+ * Every turn ran and settled as its plan says, and the API accepts each request it sent:
+ * otherwise the plan does not describe it.
+ */
 function checkRan(expected: Expected, seenValues: Seen, law: string): Verdict | undefined {
   for (const [index, turn] of expected.turns.entries()) {
     const label = `turn ${index}`;
@@ -2019,6 +2139,15 @@ function checkRan(expected: Expected, seenValues: Seen, law: string): Verdict | 
         `building the request threw: ${JSON.stringify(threw)}`,
         law
       );
+    for (const [k, body] of sentOf(seenValues, index).entries()) {
+      const rejected = rejectedSearchResult(body);
+      if (rejected !== undefined)
+        return violation(
+          `${label}: sent`,
+          `request ${k} sends a web search result the API rejects with a 400 (its title is not a string): ${JSON.stringify(rejected)}`,
+          law
+        );
+    }
     const outcome = seenValues.get(`${label}: outcome`);
     const status = isRecord(outcome) ? outcome.status : undefined;
     if (status !== turn.outcome) {
@@ -2069,9 +2198,8 @@ function endsWithResults(out: readonly Owed[]): boolean {
   return count != null && (noted || images === Number(count));
 }
 
-/** Both sides of a rebuild comparison before turn `before`. */
-const rebuildForm = (plan: Plan, before: number, entries: readonly Entry[]): Entry[] =>
-  limitAppContext(limitServerToolSegment(plan, before, entries));
+/** Both sides of a rebuild comparison. */
+const rebuildForm = (entries: readonly Entry[]): Entry[] => limitAppContext(entries);
 
 /**
  * Marks a reply row the sentinel pass sees and the wire drops: on Anthropic with thinking on,
@@ -2133,13 +2261,12 @@ function keptRow(
  */
 function owedRebuildForm(plan: Plan, before: number, given: readonly Owed[], mediaCut = 0): Owed[] {
   const owed = mediaCut > 0 ? omitOwedMedia(plan.wire, given, mediaCut) : given;
-  // The limits drop and rewrite entries; each owed entry keeps its source through them.
+  // The limits drop and rewrite entries and thinkingTurnedOff drops some; each owed entry keeps
+  // its source through them.
   const out: Owed[] = [];
   // Whether out's last entry comes from the owed entry right before this one. Class 5 covers
-  // user rows that meet because a turn left no assistant content, not rows that meet because
-  // another limit dropped the entries between them (class 1's thinking strip): those stay two.
-  // Two entries an observed request sent apart stay apart too: where rows met, the request
-  // already shows them joined.
+  // user rows that meet because a turn left no assistant content, not rows that meet because a
+  // limit dropped the entries between them: those stay two.
   let adjacent = false;
   // Whether a KEPT_ROW or AFTER_SENTINEL mark came after out's last entry: a [CONTINUE] row there
   // stays.
@@ -2150,11 +2277,6 @@ function owedRebuildForm(plan: Plan, before: number, given: readonly Owed[], med
   // (Q3 a): that reply then leaves no content, so the rows around it meet, though the requests
   // that sent the thinking sent them apart, and class 5 covers them.
   let thinkingLeft = false;
-  // With thinking off, filterEmptyAssistantMessages drops every row of thinking alone before the
-  // user rows around it are joined, so rows a request with thinking on sent apart, because the
-  // wire dropped such a row between them after the join (KEPT_ROW, class 1's strip), meet too.
-  const rowsOfThinkingLeave =
-    plan.wire === "anthropic" && plan.thinking && !plan.turns[before].thinking;
   for (const item of owed) {
     if (item.entry === KEPT_ROW || item.entry === AFTER_SENTINEL) {
       // With thinking off, filterEmptyAssistantMessages keeps no row of thinking alone.
@@ -2163,14 +2285,14 @@ function owedRebuildForm(plan: Plan, before: number, given: readonly Owed[], med
       continueStays ||= item.entry === KEPT_ROW;
       continue;
     }
-    // Thinking off drops the thinking before any limit reads it, class 1's strip included. It
-    // starts a row unless it follows a step's results: then it belongs to a later step of the
-    // row of the calls before it, which stays, and so does the [CONTINUE] after it.
+    // Thinking off drops the thinking. It starts a row unless it follows a step's results: then
+    // it belongs to a later step of the row of the calls before it, which stays, and so does the
+    // [CONTINUE] after it.
     if (thinkingTurnedOff(plan, before, item.entry)) {
       thinkingLeft = !endsWithResults(out);
       continue;
     }
-    let [entry] = rebuildForm(plan, before, [item.entry]);
+    let [entry] = rebuildForm([item.entry]);
     if (entry == null) {
       adjacent = false;
       continue;
@@ -2183,7 +2305,9 @@ function owedRebuildForm(plan: Plan, before: number, given: readonly Owed[], med
       entry = kept;
     }
     const last = out.at(-1);
-    const apart = last?.observed === true && item.observed && !thinkingLeft && !rowsOfThinkingLeave;
+    // Two entries an observed request sent apart stay apart: where rows met, the request
+    // already shows them joined.
+    const apart = last?.observed === true && item.observed && !thinkingLeft;
     thinkingLeft = false;
     const merged =
       last == null || !adjacent || apart || item.sameRow === true
@@ -2210,7 +2334,10 @@ function tailOwed(plan: Plan, expected: Expected, index: number): Owed[] {
   const answered = turn.end.kind === "answer";
   const response = answered ? (previous.steps.at(-1)?.response ?? []) : previous.partial;
   return [
-    ...model(limitReasoningOnlyReply(plan.wire, response), `turn ${index - 1}'s last response`),
+    ...model(
+      limitOpenDeferredSearch(turn, limitReasoningOnlyReply(plan.wire, response)),
+      `turn ${index - 1}'s last response`
+    ),
     ...keptRow(plan, answered ? turn.steps.at(-1) : turn.partial, response),
     ...owedResults(previous.stoppedResults, `turn ${index - 1}'s stopped calls`),
     ...model(previous.stoppedAttachments, `turn ${index - 1}'s stopped calls' attachments`),
@@ -2236,10 +2363,9 @@ export function checkPrefix(
     if (last == null || first == null) {
       return violation(`turn ${index}: sent`, "a turn sent no request", law);
     }
-    const lastEntries = requestForm(
-      plan,
-      entriesOf(plan.wire, last),
-      entriesOf(plan.wire, before[0]).length
+    const lastEntries = limitOpenDeferredSearch(
+      plan.turns[index - 1],
+      requestForm(plan, entriesOf(plan.wire, last), entriesOf(plan.wire, before[0]).length)
     );
     const owedSent = [
       ...seen(lastEntries, `turn ${index - 1}'s last request`),
@@ -2248,7 +2374,7 @@ export function checkPrefix(
     // From the turn after the one that dropped them, the last request already sends the notes.
     const cut = toolMediaDroppedAt(plan, index) === index ? owedSent.length : 0;
     const owed = owedRebuildForm(plan, index, owedSent, cut);
-    const actual = rebuildForm(plan, index, entriesOf(plan.wire, first));
+    const actual = rebuildForm(entriesOf(plan.wire, first));
     const verdict = compareEntries(`turn ${index}: sent`, law, actual, owed);
     if (verdict) return verdict;
   }
@@ -2288,10 +2414,7 @@ function deepRowSent(plan: Plan, expected: Expected, seenValues: Seen): Entry[] 
   const first = sentOf(seenValues, 0)[0];
   if (expected.deepRow.length === 0 || first == null) return [];
   const start = owedRebuildForm(plan, 0, model(expected.legacy, "the legacy turn")).length;
-  return rebuildForm(plan, 0, entriesOf(plan.wire, first)).slice(
-    start,
-    start + expected.deepRow.length
-  );
+  return rebuildForm(entriesOf(plan.wire, first)).slice(start, start + expected.deepRow.length);
 }
 
 /** L3: the rebuild before turn N is the conversation the turns ran. */
@@ -2319,7 +2442,10 @@ export function checkConversation(
     for (const [k, step] of owes.steps.entries()) {
       // Only a step without calls can be reasoning only: the turn's answer.
       owed.push(
-        ...model(limitReasoningOnlyReply(plan.wire, step.response), `turn ${turn.index} step ${k}`),
+        ...model(
+          limitOpenDeferredSearch(turn, limitReasoningOnlyReply(plan.wire, step.response)),
+          `turn ${turn.index} step ${k}`
+        ),
         ...keptRow(plan, turn.steps[k], step.response)
       );
       const results = sentResults(plan, turn, k, sent);
@@ -2329,7 +2455,7 @@ export function checkConversation(
     }
     owed.push(
       ...model(
-        limitReasoningOnlyReply(plan.wire, owes.partial),
+        limitOpenDeferredSearch(turn, limitReasoningOnlyReply(plan.wire, owes.partial)),
         `turn ${turn.index}'s stopped step`
       ),
       ...keptRow(plan, turn.partial, owes.partial),
@@ -2343,7 +2469,7 @@ export function checkConversation(
     const verdict = compareEntries(
       `turn ${index}: sent`,
       law,
-      rebuildForm(plan, index, entriesOf(plan.wire, first)),
+      rebuildForm(entriesOf(plan.wire, first)),
       owedRebuildForm(
         plan,
         index,
@@ -2505,7 +2631,7 @@ export function checkDeepRow(
       ...model(expected.legacy, "the legacy turn"),
       ...model(expected.deepRow, "the deep row"),
     ]);
-    const actual = rebuildForm(plan, turn.index, entriesOf(plan.wire, first));
+    const actual = rebuildForm(entriesOf(plan.wire, first));
     const verdict = compareEntries(
       `turn ${turn.index}: sent`,
       law,

@@ -151,24 +151,43 @@ function anthropicEvents(step: PlanStep, modelId: string, finish: boolean): SseE
       { type: "thinking_delta", thinking: text },
       ...(signed ? [{ type: "signature_delta", signature: STREAMED.signature(text) }] : [])
     );
+  if (step.opensWith != null) {
+    block({
+      type: "web_search_tool_result",
+      tool_use_id: STREAMED.searchId(step.opensWith),
+      content: STREAMED.searchContent("results"),
+    });
+  }
   if (step.reasoning === "redacted") {
     block({ type: "redacted_thinking", data: STREAMED.redacted(step.key) });
   } else if (step.reasoning !== "none") {
     thinking(step.reasoningText, step.reasoning === "signed");
   }
   if (step.text != null) block({ type: "text", text: "" }, { type: "text_delta", text: step.text });
-  if (step.search) {
+  if (step.search != null) {
     const id = STREAMED.searchId(step.key);
+    // The blocks of the recorded exchange (STREAMED's search fields), under this step's id.
     block(
-      { type: "server_tool_use", id, name: "web_search", input: {} },
-      { type: "input_json_delta", partial_json: JSON.stringify(STREAMED.searchInput) }
+      {
+        type: "server_tool_use",
+        id,
+        name: "web_search",
+        input: {},
+        ...(step.caller ? { caller: { type: "direct" } } : {}),
+      },
+      ...STREAMED.searchInputChunks.map((chunk) => ({
+        type: "input_json_delta",
+        partial_json: chunk,
+      }))
     );
-    block({
-      type: "web_search_tool_result",
-      tool_use_id: id,
-      content: [STREAMED.searchResult(step.key)],
-    });
-    if (step.reasoning === "signed") thinking(STREAMED.afterSearch(step.reasoningText), true);
+    if (step.search !== "deferred") {
+      block({
+        type: "web_search_tool_result",
+        tool_use_id: id,
+        content: STREAMED.searchContent(step.search),
+      });
+      if (step.reasoning === "signed") thinking(STREAMED.afterSearch(step.reasoningText), true);
+    }
   }
   for (const call of step.calls) {
     block(

@@ -20,6 +20,7 @@ interface ReplayState {
   lastPartTimestamp: number;
   toolCalls: Map<string, unknown>;
   anthropicMessagesWire: boolean;
+  currentStepStartIndex: number;
 }
 
 function applyToState(state: ReplayState, step: FoldStep): void {
@@ -27,6 +28,8 @@ function applyToState(state: ReplayState, step: FoldStep): void {
   for (const intent of step.intents) {
     if (intent._tag === "OpenReasoningBlock") {
       state.block = {};
+    } else if (intent._tag === "StartStep") {
+      state.currentStepStartIndex = state.parts.length;
     } else if (intent._tag === "Append") {
       state.parts.push(intent.part);
       if (intent.trackInBlock && state.block) state.block.lastPart = intent.part;
@@ -52,6 +55,7 @@ function replay(
     lastPartTimestamp: 0,
     toolCalls: new Map(),
     anthropicMessagesWire: false,
+    currentStepStartIndex: 0,
     ...initial,
   };
   const steps = sequence.map(([part, now]) => {
@@ -65,6 +69,7 @@ function replay(
         lastPartTimestamp: state.lastPartTimestamp,
         model: MODEL,
         anthropicMessagesWire: state.anthropicMessagesWire,
+        currentStepStartIndex: state.currentStepStartIndex,
         toolCalls: state.toolCalls,
       },
       part,
@@ -434,6 +439,7 @@ describe("partFold", () => {
             toolName: "bash",
             output,
             providerExecuted: undefined,
+            nativeServerTool: null,
             modelOnlyNotifications: undefined,
             errorText: undefined,
           },
@@ -468,6 +474,59 @@ describe("partFold", () => {
       ]);
     });
 
+    test("a web search result keeps its ciphertext only when it replays natively", () => {
+      const results = [
+        {
+          type: "web_search_result",
+          url: "https://example.com",
+          title: "Example",
+          pageAge: null,
+          encryptedContent: "enc",
+        },
+      ];
+      const stripped = [
+        { type: "web_search_result", url: "https://example.com", title: "Example", pageAge: null },
+      ];
+      const search = toolCall("web_search", { providerExecuted: true, input: { query: "xum" } });
+      const result = (output: unknown): FoldablePart => ({
+        type: "tool-result",
+        toolCallId: "call-1",
+        toolName: "web_search",
+        output,
+        providerExecuted: true,
+      });
+      const stored = (between: FoldablePart[], output: unknown = results, wire = true) => {
+        const sequence: Array<[FoldablePart, number]> = [search, ...between, result(output)].map(
+          (part) => [part, 100]
+        );
+        const finish = replay(sequence, { anthropicMessagesWire: wire })
+          .steps.at(-1)
+          ?.intents.find((intent) => intent._tag === "FinishToolCall");
+        return finish?._tag === "FinishToolCall"
+          ? { native: finish.nativeServerTool, output: finish.output }
+          : null;
+      };
+      // The result right after its call, in the same step, on the Anthropic wire.
+      expect(stored([])).toEqual({ native: "inline", output: results });
+      // Deferred: the result opens the step after its call's (a parallel client call between).
+      const bash: FoldablePart = { ...toolCall("bash"), toolCallId: "call-2" };
+      expect(stored([bash, { type: "start-step" }])).toEqual({
+        native: "deferred",
+        output: results,
+      });
+      // A client call between them in its step: the request still sends the call and its result
+      // together, before the client call (the AI SDK sends client calls last).
+      expect(stored([bash])).toEqual({ native: "inline", output: results });
+      // A result the SDK's replay schema rejects (no url), one the API rejects (its title null,
+      // or missing as the SDK streams a null title), and any other wire.
+      expect(stored([], [{ ...results[0], url: undefined }])?.native).toBe(null);
+      const { title: _title, ...untitled } = results[0];
+      const { title: _strippedTitle, ...untitledStripped } = stripped[0];
+      expect(stored([], [{ ...untitled, title: null }])?.native).toBe(null);
+      expect(stored([], [untitled])).toEqual({ native: null, output: [untitledStripped] });
+      expect(stored([], results, false)).toEqual({ native: null, output: stripped });
+    });
+
     test("a result without a tracked call is logged as an orphan and still completed", () => {
       const { steps } = replay([
         [
@@ -489,6 +548,7 @@ describe("partFold", () => {
           toolName: "web_search",
           output: "ok",
           providerExecuted: true,
+          nativeServerTool: null,
           modelOnlyNotifications: undefined,
           errorText: undefined,
         },
