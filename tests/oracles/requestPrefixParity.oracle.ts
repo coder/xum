@@ -1024,6 +1024,10 @@ const STATES = {
   "direct: an MCP Apps context record of other shapes": direct(
     "an MCP Apps context record of other shapes"
   ),
+  // placeRequestContext reads the newest block each row recorded: this row's record keeps none.
+  "direct: an MCP Apps context record of other shapes, with a live context": (plan: Plan) =>
+    plan.corrupt.includes("an MCP Apps context record of other shapes") &&
+    plan.turns[0].appContext != null,
   // filterEmptyAssistantMessages drops it with no kept row before it to carry its notes to.
   "direct: an assistant row with nothing to send before every other row": (plan: Plan) =>
     plan.corrupt[0] === "an assistant row with nothing to send",
@@ -2491,6 +2495,21 @@ const CONSTRUCTED: readonly Construction[] = [
     enters: ["direct: an MCP Apps context record of other shapes"],
     build: (generated) =>
       chat(generated, { corrupt: ["an MCP Apps context record of other shapes"] }),
+  },
+  {
+    // The record's blocks all fall away (an empty `after`), so the newest sent block is none and
+    // the live context goes in.
+    name: "a direct build with a live MCP Apps context over a record of other shapes",
+    enters: [
+      "direct: an MCP Apps context record of other shapes",
+      "direct: an MCP Apps context record of other shapes, with a live context",
+    ],
+    build: (generated) =>
+      chat(generated, {
+        appContext: true,
+        corrupt: ["an MCP Apps context record of other shapes"],
+        turns: [turn({ view: "zoom3" })],
+      }),
   },
   {
     name: "a direct build over an assistant row with nothing to send before every other row",
