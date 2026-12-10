@@ -58,7 +58,29 @@ const NON_RETRYABLE_STREAM_ERRORS = [
   "reasoning_rejected", // In-stream repair failed or was unsafe; repeating the same input cannot recover
   "session_tape_replay", // The tape cannot be served; a retry is refused again
   "plugin_blocked", // The plugin refuses the same message again
+  // The provider typed the rejection or said not to retry: the same request fails the same way.
+  // Untyped gateway 4xx stay `api` (Decision by Thomas Kosiewski, 2026-12-06).
+  "request_rejected",
 ] as const satisfies readonly StreamErrorType[];
+
+/**
+ * Retryable stream errors that an identical request usually reproduces: RetryManager retries
+ * each at most this many times in a row, then abandons and leaves the error to the user.
+ */
+const CONSECUTIVE_AUTO_RETRY_LIMITS: Partial<Record<StreamErrorType, number>> = {
+  // The retry is smaller (AgentSession drops older tool attachments); another one is not.
+  request_too_large: 1,
+  // Unclassified provider rejections, mostly 4xx. Bounded so one cannot retry for hours.
+  api: 10,
+};
+
+/** How many consecutive auto-retries an error type gets, or undefined for no limit. */
+export function getConsecutiveAutoRetryLimit(type: string): number | undefined {
+  if (isForceAllRetryableEnabled()) return undefined;
+  return Object.hasOwn(CONSECUTIVE_AUTO_RETRY_LIMITS, type)
+    ? CONSECUTIVE_AUTO_RETRY_LIMITS[type as StreamErrorType]
+    : undefined;
+}
 
 const NON_RETRYABLE_STREAM_ERROR_SET = new Set<string>(NON_RETRYABLE_STREAM_ERRORS);
 const PROVIDER_CONFIG_FIXABLE_ERROR_SET = new Set<string>([
@@ -70,49 +92,49 @@ export function isProviderConfigFixableError(type: string): boolean {
   return PROVIDER_CONFIG_FIXABLE_ERROR_SET.has(type);
 }
 
+// SendMessageError types (from resumeStream failures) that the user must act on first.
+// runtime_start_failed (a runtime that is still starting) and unknown errors stay retryable.
+const NON_RETRYABLE_SEND_ERROR_SET = new Set<string>([
+  ...PROVIDER_CONFIG_FIXABLE_ERROR_SET,
+  "provider_not_supported", // Unsupported provider - user must switch
+  "model_not_available", // Model missing from fetched provider catalog - user must refresh or switch
+  "invalid_model_string", // Bad model format - user must fix
+  "incompatible_workspace", // Workspace from newer mux version - user must upgrade
+  "runtime_not_ready", // Container doesn't exist - user must recreate workspace
+  "task_checkout_unsanitized", // Permanent until the task is removed (#4674)
+  "context_budget_exceeded", // Parent may roll over explicitly; never retry the oversized request
+  "context_budget_blocked",
+  "plan_review_feedback_edit_blocked", // Feedback rows never become editable
+  "session_tape_replay", // Replay mode refuses every turn until the process restarts
+  "plugin_blocked", // The plugin refuses the same message again; never auto-retried
+]);
+
 /**
- * Check if a SendMessageError (from resumeStream failures) is non-retryable
+ * Check if a SendMessageError (from resumeStream failures) is non-retryable. The debug flag
+ * makes every error retryable.
  */
 export function isNonRetryableSendError(error: { type: string }): boolean {
-  // Debug flag: force all errors to be retryable
-  if (isForceAllRetryableEnabled()) {
-    return false;
-  }
-
-  if (PROVIDER_CONFIG_FIXABLE_ERROR_SET.has(error.type)) {
-    return true;
-  }
-
-  switch (error.type) {
-    case "provider_not_supported": // Unsupported provider - user must switch
-    case "model_not_available": // Model missing from fetched provider catalog - user must refresh or switch
-    case "invalid_model_string": // Bad model format - user must fix
-    case "incompatible_workspace": // Workspace from newer mux version - user must upgrade
-    case "runtime_not_ready": // Container doesn't exist - user must recreate workspace
-    case "task_checkout_unsanitized": // Permanent until the task is removed (#4674)
-    case "context_budget_exceeded": // Parent may roll over explicitly; never retry the oversized request
-    case "context_budget_blocked":
-    case "plan_review_feedback_edit_blocked": // Feedback rows never become editable
-    case "session_tape_replay": // Replay mode refuses every turn until the process restarts
-    case "plugin_blocked": // The plugin refuses the same message again; never auto-retried
-      return true;
-    case "runtime_start_failed": // Runtime is starting - transient, worth retrying
-    case "unknown":
-    default:
-      return false; // Transient or unknown errors might resolve on their own
-  }
+  return !isForceAllRetryableEnabled() && NON_RETRYABLE_SEND_ERROR_SET.has(error.type);
 }
 
 /**
- * Check if a stream-error type is non-retryable.
+ * Check if a stream-error type is non-retryable. The debug flag makes every error retryable.
  */
 export function isNonRetryableStreamError(error: { type: string }): boolean {
-  // Debug flag: force all errors to be retryable
-  if (isForceAllRetryableEnabled()) {
-    return false;
-  }
+  return !isForceAllRetryableEnabled() && NON_RETRYABLE_STREAM_ERROR_SET.has(error.type);
+}
 
-  return NON_RETRYABLE_STREAM_ERROR_SET.has(error.type);
+/**
+ * Whether startup recovery honors a saved startup abandon marker of `type`, so a restart starts no
+ * retry of the request the marker names. The session saves a marker of a type with a consecutive
+ * limit only once its run is used up, and a restart must not start that run again.
+ */
+export function isStartupAbandonReason(type: string): boolean {
+  return (
+    isNonRetryableSendError({ type }) ||
+    isNonRetryableStreamError({ type }) ||
+    getConsecutiveAutoRetryLimit(type) !== undefined
+  );
 }
 
 interface InterruptionContext {

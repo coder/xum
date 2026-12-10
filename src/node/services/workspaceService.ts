@@ -131,6 +131,7 @@ import {
   runFullInit,
 } from "@/node/runtime/runtimeFactory";
 import { MultiProjectRuntime } from "@/node/runtime/multiProjectRuntime";
+import { listLeftoverProcesses, type LeftoverProcesses } from "@/node/runtime/leftoverProcesses";
 import { DockerRuntime, getContainerName } from "@/node/runtime/DockerRuntime";
 import {
   createRuntimeContextForWorkspace,
@@ -541,6 +542,7 @@ import type { WorkspaceMcpOverridesService } from "@/node/services/workspaceMcpO
 
 import { DisposableTempDir } from "@/node/services/tempDir";
 import { createBashTool } from "@/node/services/tools/bash";
+import { toBashTaskId } from "@/node/services/tools/taskId";
 import type { AskUserQuestionToolSuccessResult, BashToolResult } from "@/common/types/tools";
 import { secretsToRecord } from "@/common/types/secrets";
 
@@ -653,6 +655,32 @@ export function nameRestartBlockerWorkspaces(
   return labeled
     .map(({ id, label }) => ((labelCounts.get(label) ?? 0) > 1 ? `${label} (${id})` : label))
     .sort((a, b) => a.localeCompare(b));
+}
+
+/**
+ * A removal without metadata has no runtime to list leftover processes with, so a sub-agent
+ * removal (checkLeftoverProcesses) reports the check unavailable instead of reading clean.
+ */
+function leftoverCheckWithoutRuntime(checkLeftoverProcesses: boolean | undefined): {
+  leftoverProcesses?: LeftoverProcesses;
+} {
+  return checkLeftoverProcesses === true
+    ? { leftoverProcesses: { processes: [], processCheck: "unavailable" } }
+    : {};
+}
+
+/**
+ * A deleted Docker or devcontainer workspace took its container with it: `docker rm -f` kills
+ * every process inside, so the processes listed before the deletion are no longer running.
+ */
+function leftoverCheckAfterDelete(
+  leftoverCheck: { leftoverProcesses?: LeftoverProcesses },
+  runtimeConfig: RuntimeConfig,
+  deleted: boolean
+): { leftoverProcesses?: LeftoverProcesses } {
+  const containerRemoved =
+    deleted && (runtimeConfig.type === "docker" || isDevcontainerRuntime(runtimeConfig));
+  return containerRemoved ? {} : leftoverCheck;
 }
 
 /**
@@ -2331,6 +2359,11 @@ export interface WorkspaceServiceEvents {
   "usage-changed": (event: { workspaceId: string }) => void;
   /** Request an incremental analytics ingest outside the stream-end path. */
   analyticsIngest: (event: { workspaceId: string }) => void;
+  /**
+   * A manual reset or a full clear is durable: everything before it is no longer readable, so
+   * derived copies of the transcript (the project history index) catch this workspace up now.
+   */
+  "history-reset": (event: { workspaceId: string }) => void;
   /** An admitted session turn generation ended for good (see TurnAdmissionHost). */
   "workspace-turn-settled": (event: { workspaceId: string; turnGeneration: symbol }) => void;
   "workspace-turn-superseded": (event: {
@@ -3368,6 +3401,8 @@ export class WorkspaceService
   };
   /** Cancels running /refine passes before removal deletes the session dir; wired post-construction (RefineService is built later). */
   private refinePassCanceller?: { cancelInFlightRefinePass(workspaceId: string): Promise<void> };
+  /** Prompt-cache keep-warm: a history change that replaces the prompt drops its prefix. */
+  private promptCacheKeepWarm?: { forget(workspaceId: string): void };
   /** Aborts a running status page agent pass before removal deletes the session dir; wired post-construction. */
   private statusPageAgentCanceller: { cancelInFlightPass(workspaceId: string): Promise<void> } = {
     cancelInFlightPass: () => Promise.resolve(),
@@ -4147,6 +4182,19 @@ export class WorkspaceService
     cancelInFlightPass(workspaceId: string): Promise<void>;
   }): void {
     this.statusPageAgentCanceller = service;
+  }
+
+  setPromptCacheKeepWarm(service: { forget(workspaceId: string): void }): void {
+    this.promptCacheKeepWarm = service;
+  }
+
+  /**
+   * The workspace's prompt is no longer the one its last request sent (clear, reset, start
+   * here, rollover, a replaced history) or the workspace goes away: its cached prefix must not
+   * be refreshed again.
+   */
+  private forgetPromptCachePrefix(workspaceId: string): void {
+    this.promptCacheKeepWarm?.forget(workspaceId);
   }
 
   /**
@@ -5381,8 +5429,10 @@ export class WorkspaceService
           args.workspacePath,
           args.runtimeConfig
         ),
-      onContextWindowRollover: () =>
-        this.contextMutationGate.advanceContextMutationEpoch(workspaceId),
+      onContextWindowRollover: () => {
+        this.contextMutationGate.advanceContextMutationEpoch(workspaceId);
+        this.forgetPromptCachePrefix(workspaceId);
+      },
       onCompactionComplete: (metadata) => {
         this.schedulePostCompactionMetadataRefresh(workspaceId);
         // Compaction marks a long session with accumulated learnings: harvest
@@ -5616,6 +5666,8 @@ export class WorkspaceService
 
   public disposeSession(workspaceId: string): Promise<void> {
     const trimmed = workspaceId.trim();
+    // Archive and removal end here: the workspace's cached prefix is never refreshed again.
+    this.forgetPromptCachePrefix(trimmed);
     const transientSession = this.transientStartupRecoverySessions.get(trimmed);
     const session = this.sessions.get(trimmed);
     const subscriptions = this.sessionSubscriptions.get(trimmed);
@@ -7527,9 +7579,49 @@ export class WorkspaceService
     Result<void> & {
       warnings?: WorkspaceRemoveWarning[];
       backgroundProcesses?: WorkspaceBackgroundProcessBlocker[];
+      leftoverProcesses?: LeftoverProcesses;
     }
   > {
     return await this.removeUnlocked(workspaceId, force, binding, options);
+  }
+
+  /**
+   * Removal's background cleanup, before the checkout deletion: it stops the process groups of
+   * the running tasks, as every removal does. A cleanup that throws fails the removal (#5477).
+   * A sub-agent removal (checkLeftoverProcesses) then lists, while its checkout still exists, the
+   * processes the sub-agent left running outside those groups (leftoverProcesses.ts). It stops
+   * none of them, and a check that cannot run says so in its result instead of failing the
+   * removal. Without the check, cleanup starts in the caller's tick, as before.
+   */
+  private async stopTasksAndListLeftoverProcesses(removal: {
+    workspaceId: string;
+    checkLeftoverProcesses: boolean | undefined;
+    metadata: { runtimeConfig: RuntimeConfig; projectPath: string; name: string };
+    workspacePath: string | undefined;
+  }): Promise<{ leftoverProcesses?: LeftoverProcesses }> {
+    const { workspaceId, metadata } = removal;
+    // Read before cleanup forgets them: each task's recorded pid is its process group, so the
+    // list can name the task a leftover process came from.
+    const tasks =
+      removal.checkLeftoverProcesses === true
+        ? await this.backgroundProcessManager.list(workspaceId)
+        : undefined;
+    await this.backgroundProcessManager.cleanup(workspaceId, { failClosedAfterDrainTimeout: true });
+    if (tasks == null) return {};
+    const taskIdByProcessGroup = new Map(
+      tasks.map((proc) => [proc.pid, toBashTaskId(proc.id)] as const)
+    );
+    const leftoverProcesses = await listLeftoverProcesses(
+      () =>
+        createRuntime(metadata.runtimeConfig, {
+          projectPath: metadata.projectPath,
+          workspaceName: metadata.name,
+          workspacePath: removal.workspacePath,
+        }),
+      workspaceId,
+      taskIdByProcessGroup
+    );
+    return { leftoverProcesses };
   }
 
   /**
@@ -7612,6 +7704,7 @@ export class WorkspaceService
     Result<void> & {
       warnings?: WorkspaceRemoveWarning[];
       backgroundProcesses?: WorkspaceBackgroundProcessBlocker[];
+      leftoverProcesses?: LeftoverProcesses;
     }
   > {
     const result = await this.removeSingleWorkspaceUnlocked(workspaceId, force, binding, options);
@@ -7633,12 +7726,17 @@ export class WorkspaceService
     Result<void> & {
       warnings?: WorkspaceRemoveWarning[];
       backgroundProcesses?: WorkspaceBackgroundProcessBlocker[];
+      leftoverProcesses?: LeftoverProcesses;
     }
   > {
     if (this.shuttingDown) return Err("Server is shutting down");
     // Only the checkout options reach the runtime.
-    const { mutationGateHeld, acknowledgedUnknownProcessRecords, ...checkoutOptions } =
-      options ?? {};
+    const {
+      mutationGateHeld,
+      acknowledgedUnknownProcessRecords,
+      checkLeftoverProcesses,
+      ...checkoutOptions
+    } = options ?? {};
     const runtimeOptions = Object.keys(checkoutOptions).length > 0 ? checkoutOptions : undefined;
     // Idempotent: if already removing, return success to prevent race conditions
     if (this.removingWorkspaces.has(workspaceId)) {
@@ -7652,6 +7750,9 @@ export class WorkspaceService
     let containerRemovalConfirmed = false;
     // What a forced removal left behind, returned with its success for the user (#5143).
     let removalWarnings: WorkspaceRemoveWarning[] = [];
+    // The processes a sub-agent removal (checkLeftoverProcesses) found still running, or that
+    // it could not check.
+    let leftoverCheck: { leftoverProcesses?: LeftoverProcesses } = {};
     // Set once this attempt published the durable removal tombstone (sealed
     // sub-agent handover, or the session-dir teardown). If the removal then
     // ends with the workspace STILL REGISTERED — a refused checkout deletion,
@@ -8002,8 +8103,11 @@ export class WorkspaceService
         await this.mcpServerManager?.stopServers(workspaceId);
         this.terminalService?.closeWorkspaceSessions(workspaceId);
         // Bounded (#5477): a throw fails the removal before the deletion below.
-        await this.backgroundProcessManager.cleanup(workspaceId, {
-          failClosedAfterDrainTimeout: true,
+        leftoverCheck = await this.stopTasksAndListLeftoverProcesses({
+          workspaceId,
+          checkLeftoverProcesses,
+          metadata,
+          workspacePath: persistedWorkspacePath,
         });
 
         if (isMultiProject(metadata)) {
@@ -8251,6 +8355,11 @@ export class WorkspaceService
 
           // A devcontainer's delete succeeds only once its container is gone (#5126, #5124).
           containerRemovalConfirmed = deleteResult.success;
+          leftoverCheck = leftoverCheckAfterDelete(
+            leftoverCheck,
+            metadata.runtimeConfig,
+            deleteResult.success
+          );
           if (!deleteResult.success) {
             // If force is true, we continue to remove from config even if fs removal failed
             if (!force) {
@@ -8336,6 +8445,7 @@ export class WorkspaceService
         await this.markRemotePlanMigratedForRemoval(workspaceId, metadata);
       } else {
         log.error(`Could not find metadata for workspace ${workspaceId}, creating phantom cleanup`);
+        leftoverCheck = leftoverCheckWithoutRuntime(checkLeftoverProcesses);
       }
 
       // Avoid leaking init waiters/logs after workspace deletion.
@@ -8618,6 +8728,7 @@ export class WorkspaceService
       return {
         ...Ok(undefined),
         ...(removalWarnings.length > 0 ? { warnings: removalWarnings } : {}),
+        ...leftoverCheck,
       };
     } catch (error) {
       // An abort before the workspace left the config leaves it usable, so undo the timeline close:
@@ -16522,10 +16633,8 @@ export class WorkspaceService
           }
         }
 
-        // The reverse of yieldToQueuedMessages below: a pending scheduled heartbeat must
-        // never absorb real input. MessageQueue batches later texts under the first entry's
-        // muxMetadata, so a message queued behind a heartbeat would dispatch tagged (and
-        // displayed) as a heartbeat. New input supersedes the check-in instead — the
+        // The reverse of yieldToQueuedMessages below: real input must never wait behind a
+        // pending scheduled heartbeat. New input supersedes the check-in instead — the
         // heartbeat is periodic and its next slot will fire anyway.
         if (
           internal?.queueDedupeKey !== HEARTBEAT_QUEUE_DEDUPE_KEY &&
@@ -16588,7 +16697,6 @@ export class WorkspaceService
             // provenance must reach the dispatched send.
             taskTurnKind: internal?.taskTurnKind,
             dedupeKey: internal?.queueDedupeKey,
-            removableDedupeKey: internal?.removableQueueDedupeKey,
             promoteAheadOfHiddenTurnEnd: internal?.promoteAheadOfHiddenTurnEnd,
             cancelState: internal?.cancelState,
             cancelSignal: internal?.cancelSignal,
@@ -16769,6 +16877,7 @@ export class WorkspaceService
         onTurnAdmissionCommitted: () => sessionInvisiblePreflight.release(),
         onContextWindowRollover: () => {
           this.contextMutationGate.advanceContextMutationEpoch(workspaceId);
+          this.forgetPromptCachePrefix(workspaceId);
           admissionEpoch = this.contextMutationGate.epoch(workspaceId);
         },
         synthetic: internal?.synthetic,
@@ -18072,6 +18181,12 @@ export class WorkspaceService
     return session?.hasPendingAutoRetry() ?? false;
   }
 
+  /** Whether the session's auto-retry gave up on `errorType` at its consecutive limit. */
+  hasExhaustedAutoRetryLimit(workspaceId: string, errorType: string): boolean {
+    const session = this.sessions.get(workspaceId.trim());
+    return session?.hasExhaustedAutoRetryLimit(errorType) ?? false;
+  }
+
   /**
    * Delete a workspace's plan files (new + legacy paths) before a history commit that discards
    * them (full clear, replaceHistory with deletePlanFile). Missing files are fine; any other
@@ -18627,6 +18742,7 @@ export class WorkspaceService
     // admitted afterwards (their content references the discarded context).
     if (isFullClear) {
       this.contextMutationGate.advanceContextMutationEpoch(workspaceId);
+      this.emit("history-reset", { workspaceId });
     }
     // r43: a fork's settled branch-summary registration stays consumable
     // until the first send; its row was just deleted, so drop the
@@ -18643,6 +18759,8 @@ export class WorkspaceService
       await clearPendingBranchSummary(workspaceId);
     }
 
+    // The first rows of the prompt changed (or all of it went): the old prefix is stale.
+    this.forgetPromptCachePrefix(workspaceId);
     const deletedSequences = truncateResult.data;
     if (deletedSequences.length > 0) {
       const deleteMessage: DeleteMessage = {
@@ -18781,10 +18899,12 @@ export class WorkspaceService
       if (!appendResult.success) {
         return Err(`Failed to append context reset boundary: ${appendResult.error}`);
       }
+      this.emit("history-reset", { workspaceId });
       // r41: the boundary is durable — sends that entered before it must not
       // be admitted afterwards (their content references the discarded
       // context).
       this.contextMutationGate.advanceContextMutationEpoch(workspaceId);
+      this.forgetPromptCachePrefix(workspaceId);
       // r43: drop any settled-but-unconsumed branch-summary registration —
       // its row now sits behind the new boundary, and the next send would
       // otherwise re-emit that pre-reset summary into the live transcript.
@@ -19046,10 +19166,12 @@ export class WorkspaceService
         if (!clearResult.success) {
           return Err(`Failed to clear history: ${clearResult.error}`);
         }
+        this.forgetPromptCachePrefix(workspaceId);
         if (!isCompaction) {
           // r41: the destructive replacement is durable — refuse sends that
           // entered before it (see ContextMutationGate.contextMutationEpochs).
           this.contextMutationGate.advanceContextMutationEpoch(workspaceId);
+          this.emit("history-reset", { workspaceId });
           // r43: same branch-summary hygiene as full clear, and same r44
           // ordering — drop the registration only after the clear commits
           // (see truncateHistory).
@@ -19124,6 +19246,7 @@ export class WorkspaceService
         return Err("History append refused: its precondition no longer holds.");
       }
 
+      this.forgetPromptCachePrefix(workspaceId);
       this.sessions.get(workspaceId)?.clearUsageState();
 
       // Emit through the session so ORPC subscriptions receive the events
@@ -20322,10 +20445,8 @@ export class WorkspaceService
 
       if (beforeHistorySequence === undefined) {
         // Initial load-more request (no cursor) should page one epoch older than startup replay.
-        const latestBoundaryResult = await this.historyService.getHistoryFromLatestBoundary(
-          workspaceId,
-          0
-        );
+        const latestBoundaryResult =
+          await this.historyService.getHistoryFromLatestBoundary(workspaceId);
         if (!latestBoundaryResult.success) {
           throw new Error(
             `workspace.history.loadMore: failed to read latest boundary: ${latestBoundaryResult.error}`

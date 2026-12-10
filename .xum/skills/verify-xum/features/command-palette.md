@@ -50,13 +50,10 @@ Preconditions:
 ## Gotchas
 
 - Wait for the option you want to be selected before you press Enter. The first palette open after
-  a page load shows a plain input while the palette's code loads (`LoadingPaletteInput` at
-  `src/browser/components/CommandPalette/LazyCommandPalette.tsx:38`), with the same label
-  `Command palette`. A snapshot shows it as `textbox "Command palette"` until the code loads, then
-  as `combobox "Command palette"`. agent-browser types and presses Enter in a few milliseconds, before the code
-  arrives. Since #7897 that input keeps the Enter and runs it on the first option once the code
-  loads. Before it, the Enter was lost. The wait proves that the option Enter runs is the one the
-  recipe expects.
+  a page load shows a plain `textbox "Command palette"` (`LoadingPaletteInput` in
+  `src/browser/components/CommandPalette/LazyCommandPalette.tsx`) until the palette's code loads,
+  and agent-browser types and presses Enter before that. The wait proves that the option Enter runs
+  is the one the recipe expects.
 - Type into the palette with `agent-browser keyboard type`. The combobox has focus as soon as it
   opens.
 - Workspace options show the title only. A leading `•` marks the open workspace.

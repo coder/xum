@@ -8,6 +8,12 @@ export interface SubagentReportEnvelope {
   status: SubagentReportStatus;
   title: string;
   reportMarkdown: string;
+  /**
+   * ISO time of the child's final report (its first reportedAt), set only on a report from a turn
+   * the child's own background monitor started after that report. The parent never asked for such
+   * a report; its presence is what marks the report late.
+   */
+  lateAfter?: string;
   executionVersion?: string;
   executionId?: string;
   model?: string;
@@ -50,16 +56,50 @@ function isThinkingLevel(value: unknown): value is ThinkingLevel {
   return typeof value === "string" && (THINKING_LEVELS as readonly string[]).includes(value);
 }
 
+/** What the parent (model and task_await caller) is told about a late report. */
+export function formatLateSubagentReportNote(lateAfter: string): string {
+  return `Late report: the sub-agent's own background monitor woke it after its final report at ${lateAfter}. You did not ask for it. Its final report stands unless this one changes it.`;
+}
+
 /**
  * New reports use JSON framing so arbitrary Markdown and protocol examples round-trip exactly while
  * remaining readable to the parent model. The outer tag preserves the existing prompt contract.
  */
 export function formatSubagentReportEnvelope(report: SubagentReportEnvelope): string {
-  const json = JSON.stringify(report, null, 2);
+  // A late report also carries the note the parent model reads, next to its status and before the
+  // report text. The note is derived from lateAfter, so the parser drops it.
+  const { taskId, agentType, status, lateAfter, ...rest } = report;
+  const framed =
+    lateAfter == null
+      ? report
+      : {
+          taskId,
+          agentType,
+          status,
+          lateAfter,
+          note: formatLateSubagentReportNote(lateAfter),
+          ...rest,
+        };
+  const json = JSON.stringify(framed, null, 2);
   if (json === undefined) {
     throw new Error("Subagent report envelope must be JSON-serializable");
   }
   return `${ROOT_OPEN}\n${json}\n${ROOT_CLOSE}`;
+}
+
+const OPTIONAL_STRING_FIELDS = ["lateAfter", "executionVersion", "executionId", "model"] as const;
+type OptionalStringField = (typeof OPTIONAL_STRING_FIELDS)[number];
+
+/** The optional string fields a report carries; an absent or malformed one is left out. */
+function pickOptionalStringFields(
+  record: Record<string, unknown>
+): Pick<SubagentReportEnvelope, OptionalStringField> {
+  const picked: Pick<SubagentReportEnvelope, OptionalStringField> = {};
+  for (const field of OPTIONAL_STRING_FIELDS) {
+    const value = record[field];
+    if (isNonEmptyString(value)) picked[field] = value;
+  }
+  return picked;
 }
 
 function parseJsonEnvelope(inner: string): SubagentReportEnvelope | null {
@@ -88,13 +128,9 @@ function parseJsonEnvelope(inner: string): SubagentReportEnvelope | null {
     status: record.status,
     title: record.title,
     reportMarkdown: record.reportMarkdown,
-    ...(isNonEmptyString(record.executionVersion)
-      ? { executionVersion: record.executionVersion }
-      : {}),
-    ...(isNonEmptyString(record.executionId) ? { executionId: record.executionId } : {}),
-    // Model/thinking are display metadata: tolerate absent or malformed values so a bad
-    // producer can never invalidate an otherwise well-formed report.
-    ...(isNonEmptyString(record.model) ? { model: record.model } : {}),
+    // Optional and display fields tolerate absent or malformed values so a bad producer can
+    // never invalidate an otherwise well-formed report.
+    ...pickOptionalStringFields(record),
     ...(isThinkingLevel(record.thinkingLevel) ? { thinkingLevel: record.thinkingLevel } : {}),
     ...(Object.hasOwn(record, "structuredOutput")
       ? { structuredOutput: record.structuredOutput }

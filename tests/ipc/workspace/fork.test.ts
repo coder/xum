@@ -13,7 +13,6 @@ import {
   assertStreamSuccess,
   configureTestRetries,
   waitFor,
-  modelString,
   resolveOrpcClient,
   createWorkspaceWithInit,
   TEST_TIMEOUT_SSH_MS,
@@ -28,6 +27,7 @@ import {
 import type { RuntimeConfig } from "../../../src/common/types/runtime";
 import { getContainerName } from "../../../src/node/runtime/DockerRuntime";
 import { HistoryService } from "../../../src/node/services/historyService";
+import { KNOWN_MODELS } from "../../../src/common/constants/knownModels";
 import { createMuxMessage, type MuxMessage } from "../../../src/common/types/message";
 import assert from "node:assert";
 
@@ -182,7 +182,7 @@ describeIntegration("Workspace fork", () => {
               env,
               forkedWorkspaceId,
               "What is 2+2? Answer with just the number.",
-              modelString("anthropic", "claude-sonnet-4-5")
+              KNOWN_MODELS.SONNET.id
             );
             expect(sendResult).toEqual(expect.objectContaining({ success: true }));
 
@@ -304,13 +304,13 @@ describeIntegration("Workspace fork", () => {
                 env,
                 sourceWorkspaceId,
                 "What is 5+5? Answer with just the number.",
-                modelString("anthropic", "claude-sonnet-4-5")
+                KNOWN_MODELS.SONNET.id
               ),
               sendMessageWithModel(
                 env,
                 forkedWorkspaceId,
                 "What is 3+3? Answer with just the number.",
-                modelString("anthropic", "claude-sonnet-4-5")
+                KNOWN_MODELS.SONNET.id
               ),
             ]);
 
@@ -361,7 +361,7 @@ describeIntegration("Workspace fork", () => {
               env,
               sourceWorkspaceId,
               'Count from 1 to 25, one number per line, and include the word "alpha" after each number.',
-              modelString("anthropic", "claude-sonnet-4-5")
+              KNOWN_MODELS.SONNET.id
             );
             expect(sendResult.success).toBe(true);
 
@@ -432,7 +432,7 @@ describeIntegration("Workspace fork", () => {
               env,
               forkedWorkspaceId,
               "What is 7+3? Answer with just the number.",
-              modelString("anthropic", "claude-sonnet-4-5")
+              KNOWN_MODELS.SONNET.id
             );
             expect(forkedSendResult.success).toBe(true);
 

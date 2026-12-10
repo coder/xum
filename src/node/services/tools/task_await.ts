@@ -16,7 +16,8 @@ import {
   TaskAwaitToolResultSchema,
   TOOL_DEFINITIONS,
 } from "@/common/utils/tools/toolDefinitions";
-import { canRetryWorkflowFromCheckpoint } from "@/common/utils/workflowRetryEligibility";
+import { formatLateSubagentReportNote } from "@/common/utils/subagentReportEnvelope";
+import { describeFailedWorkflowRunRecovery } from "@/common/utils/workflowRetryEligibility";
 import {
   isActiveWorkflowRunStatus,
   isNestedWorkflowRun,
@@ -48,6 +49,7 @@ import {
   type AgentTaskStatusLookup,
   type AgentTaskTimestamps,
 } from "@/node/services/taskService";
+import type { WorkspaceTurnSnapshot } from "@/node/services/workspaceTurnManager";
 
 const DEFAULT_TASK_AWAIT_TIMEOUT_MS = 600_000;
 const WORKFLOW_AWAIT_POLL_INTERVAL_MS = 250;
@@ -102,6 +104,20 @@ function getAgentTaskElapsedMs(
 
 function withElapsedMs(elapsedMs: number | undefined): { elapsed_ms?: number } {
   return elapsedMs == null ? {} : { elapsed_ms: elapsedMs };
+}
+
+/**
+ * A completed workspace turn's note. A late sub-agent report (one its own background monitor
+ * started after its final report) names that report's time and says so before the refetch hint.
+ */
+function completedWorkspaceTurnNoteFields(
+  lateAfter: string | undefined
+): { note: string } | { lateAfter: string; note: string } {
+  if (lateAfter == null) return { note: COMPLETED_REPORT_REFETCH_NOTE };
+  return {
+    lateAfter,
+    note: `${formatLateSubagentReportNote(lateAfter)} ${COMPLETED_REPORT_REFETCH_NOTE}`,
+  };
 }
 
 function buildTaskAwaitSequencingError(taskId: string, suggestedTaskIds: string[]) {
@@ -177,10 +193,7 @@ function getWorkflowRunError(run: WorkflowRunRecord): string {
     run.events.findLast((event) => event.type === "error")?.message ??
     `Workflow ${run.workflow.name} failed.`;
   // Surface the recovery affordance exactly where the agent sees the failure.
-  if (canRetryWorkflowFromCheckpoint(run)) {
-    return `${message} The run can be retried from its last durable checkpoint with workflow_resume (mode 'retry_from_checkpoint').`;
-  }
-  return message;
+  return `${message} ${describeFailedWorkflowRunRecovery(run)}`;
 }
 
 // Failure is the one case where workflow state helps the model decide between
@@ -658,7 +671,7 @@ export const createTaskAwaitTool: ToolFactory = (config: ToolConfiguration) => {
             carries: await workspaceHistoryCarriesProjectSkillContent(config, targetWorkspaceId),
             excludes: await toolExcludesProjectSkillContent(config),
           });
-          const completedWorkspaceTurnResult = async (record: WorkspaceTurnTaskHandleRecord) => ({
+          const completedWorkspaceTurnResult = async (record: WorkspaceTurnSnapshot) => ({
             status: "completed" as const,
             taskId,
             ...workspaceTurnIdentityFields(record.workspaceId),
@@ -672,7 +685,7 @@ export const createTaskAwaitTool: ToolFactory = (config: ToolConfiguration) => {
             ),
             messageId: record.messageId,
             finalMessageRef: record.finalMessageRef,
-            note: COMPLETED_REPORT_REFETCH_NOTE,
+            ...completedWorkspaceTurnNoteFields(record.lateAfter),
           });
           // Interrupted handles persist a human-readable reason (e.g. "superseded by
           // new input in the target workspace") that lets the owner distinguish
@@ -734,7 +747,7 @@ export const createTaskAwaitTool: ToolFactory = (config: ToolConfiguration) => {
               ),
               messageId: report.messageId,
               finalMessageRef: report.finalMessageRef,
-              note: COMPLETED_REPORT_REFETCH_NOTE,
+              ...completedWorkspaceTurnNoteFields(report.lateAfter),
             };
           } catch (error: unknown) {
             const message = getErrorMessage(error);

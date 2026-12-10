@@ -14,6 +14,7 @@ import type {
   WorkspaceTurnTaskCorrelation,
 } from "@/common/types/message";
 import type { Result } from "@/common/types/result";
+import type { LeftoverProcesses } from "@/node/runtime/leftoverProcesses";
 import type { StreamErrorRecoveryOutcome } from "@/node/services/agentSession";
 import type { TurnId } from "@/node/services/turnCoordinator";
 import type { SendIdentity } from "@/node/services/sendIds";
@@ -95,6 +96,8 @@ export interface TaskCreateArgs {
    * in resolveTaskAISettings, mirroring the UI's `/model+level` semantics.
    */
   thinkingLevel?: ParsedThinkingInput;
+  /** Explicit speed override (the task tool's `speed`, or a `-fast` model slug). */
+  serviceTier?: ServiceTier;
   /**
    * Workspace isolation for this task. "none" runs the sub-agent directly in the parent
    * workspace's checkout (shared working tree, no fork) on runtimes that support it; defaults to
@@ -148,6 +151,7 @@ export function formatSubagentReportUserMessage(params: {
   title: string;
   reportMarkdown: string;
   status: "in_progress" | "completed";
+  lateAfter?: string;
   executionVersion?: string;
   executionId?: string;
   model?: string;
@@ -165,6 +169,7 @@ export function formatSubagentReportUserMessage(params: {
     status: params.status,
     title: params.title,
     reportMarkdown: params.reportMarkdown,
+    ...(params.lateAfter != null ? { lateAfter: params.lateAfter } : {}),
     ...(params.executionVersion != null ? { executionVersion: params.executionVersion } : {}),
     ...(params.executionId != null ? { executionId: params.executionId } : {}),
     ...(params.model != null ? { model: params.model } : {}),
@@ -283,6 +288,12 @@ export interface RemovalCheckoutOptions {
    * its whole sub-agent tree before removing any of it (#4477).
    */
   mutationGateHeld?: boolean;
+  /**
+   * A sub-agent removal (task_remove, the user's sub-agent removal): after the background
+   * cleanup and before the checkout deletion, list the processes the workspace left running,
+   * without stopping them (leftoverProcesses.ts). A root workspace's removal does not set it.
+   */
+  checkLeftoverProcesses?: boolean;
 }
 
 /**
@@ -462,12 +473,13 @@ export interface SendMessageInternalOptions {
   planReviewFeedback?: true;
   /** Preserve workspace-turn correlation only when this send is the next continuation. */
   workspaceTurnContinuation?: boolean;
-  /** Coalescing for queued sends: drop the message when the same key is already queued. */
+  /**
+   * Coalescing for queued sends: drop the message when the same key is already queued. A keyed
+   * send owns its queue entry, so it can be selectively superseded by key prefix.
+   */
   queueDedupeKey?: string;
   /** Restore durable guidance behind a restarted question without dispatching a turn. */
   restoreQueued?: boolean;
-  /** Keep this dedupe-keyed queue entry isolated so it can be selectively superseded. */
-  removableQueueDedupeKey?: boolean;
   /**
    * For queued tool-end sends: enqueue ahead of hidden (non-user-authored) turn-end entries so
    * a background turn-end predecessor cannot hold this send until the turn ends naturally.
@@ -596,6 +608,7 @@ export interface TurnAdmissionHost {
    */
   drainQueuedMessagesIfIdle(workspaceId: string): void;
   hasPendingAutoRetry(workspaceId: string): boolean;
+  hasExhaustedAutoRetryLimit(workspaceId: string, errorType: string): boolean;
   hasPendingBashMonitorWakeContinuation(workspaceId: string): boolean;
   hasPendingWorkspaceTurnContinuation(
     workspaceId: string,
@@ -789,7 +802,9 @@ export interface WorkspaceLifecycleHost {
     force?: boolean,
     binding?: RemovalAttemptBinding,
     options?: RemovalCheckoutOptions
-  ): Promise<Result<void> & { warnings?: WorkspaceRemoveWarning[] }>;
+  ): Promise<
+    Result<void> & { warnings?: WorkspaceRemoveWarning[]; leftoverProcesses?: LeftoverProcesses }
+  >;
   /** Own cleanup outside the originating session callback and inside bounded app shutdown. */
   deferWorkspaceCleanup(run: () => Promise<void>): void;
 }

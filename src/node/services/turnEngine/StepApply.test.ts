@@ -111,4 +111,16 @@ describe("turnReplayOffAfterServerTool", () => {
     expect(streamInfo.initialMetadata?.anthropicThinkingReplay).toBeUndefined();
     expect(streamInfo.anthropicServerToolCallIds).toBeUndefined();
   });
+
+  // A native search replays as the API returned it, a failed one as its error block, so the
+  // thinking after it replays too.
+  test("reasoning after a natively stored server tool keeps replay on, and its IDs go", () => {
+    const stored = [{ providerExecuted: true as const }, { nativeServerToolError: true as const }];
+    for (const native of stored) {
+      const streamInfo = anthropicStream([{ ...serverToolPart, ...native }]);
+      turnReplayOffAfterServerTool(streamInfo);
+      expect(streamInfo.initialMetadata?.anthropicThinkingReplay).toBeUndefined();
+      expect(streamInfo.anthropicServerToolCallIds).toBeUndefined();
+    }
+  });
 });

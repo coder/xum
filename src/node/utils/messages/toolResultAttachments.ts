@@ -627,10 +627,11 @@ export function createToolAttachmentSummaryText(count: number): string {
  * (see MAX_EXTRACTED_TOOL_MEDIA_PARTS_PER_REQUEST): capture bounds bytes and
  * per-container parts, not distinct records across a transcript, so a looped
  * media tool could otherwise fan out tens of thousands of synthetic provider
- * parts (r28 security). The newest attachments are kept.
+ * parts (r28 security). The newest attachments are kept. The retry of a request
+ * the provider rejected as too large drops them all (dropToolMedia).
  */
 export function createOmittedToolAttachmentText(omitted: number): string {
-  return `[${omitted} extracted media attachment(s) omitted: request-wide cap of ${MAX_EXTRACTED_TOOL_MEDIA_PARTS_PER_REQUEST} media parts reached; newest attachments are kept]`;
+  return `[${omitted} extracted media attachment(s) omitted: the request-wide cap of ${MAX_EXTRACTED_TOOL_MEDIA_PARTS_PER_REQUEST} media parts keeps the newest, or the provider rejected the request as too large. Attach a file again if you still need it.]`;
 }
 
 /**
@@ -876,7 +877,8 @@ function createInlineSvgAttachmentText(attachment: ExtractedToolAttachment): str
   // peer message or as the user's plan feedback, and size the fence past the longest backtick
   // run so the SVG body cannot close it and continue as prose.
   const neutralizedSvgText = neutralizePlanReviewEnvelopeLookalikes(
-    neutralizeAgentEnvelopeLookalikes(svgText)
+    neutralizeAgentEnvelopeLookalikes(svgText, "quoted"),
+    "quoted"
   );
   const fence = createUnclosableFence(neutralizedSvgText);
   return (

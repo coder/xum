@@ -60,7 +60,11 @@ describe("real MCP identity negotiation", () => {
         expect(JSON.stringify(output)).not.toContain("preserved");
         const snapshot = registry.take(scope, "probe");
         if (mode === "plain") {
-          expect(snapshot).toBeUndefined();
+          // No identity, no badge; the snapshot still marks the call as MCP.
+          expect(snapshot).toStrictEqual({
+            connection: { key: "fixture", transport: "stdio" },
+            source: "connection",
+          });
         } else {
           const response = mode === "modern" || mode === "response-only";
           expect(snapshot).toMatchObject({

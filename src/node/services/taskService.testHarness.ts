@@ -30,6 +30,7 @@ import type { SessionUsageService } from "@/node/services/sessionUsageService";
 import type { WorkspaceGoalService } from "@/node/services/workspaceGoalService";
 import type { DesktopInputCoordinator } from "@/node/services/desktop/DesktopInputCoordinator";
 import type { MutexMap } from "@/node/utils/concurrency/mutexMap";
+import { createDeferred, type Deferred } from "@/node/utils/oauthUtils";
 import type {
   TaskHandleStore,
   WorkspaceTurnTaskHandleRecord,
@@ -717,6 +718,7 @@ export function createTaskServiceStack(
     recordHandlerFailures(taskService, "handleStreamEnd");
     recordHandlerFailures(taskService, "handleStreamAbort");
     recordHandlerFailures(taskService, "handleTaskStreamError");
+    recordRetryExhaustionFollowUps(taskService);
   }
   return {
     historyService,
@@ -804,12 +806,43 @@ function recordHandlerFailures(
   };
 }
 
+/** The error listener's failTaskIfAutoRetryExhausted, which runs after the handler's lock. */
+const retryExhaustionFollowUps = new WeakMap<object, Deferred<void>>();
+
+/**
+ * Observe (never alter) the error listener's follow-up: a handler run that asks for it registers it
+ * inside the lock, so a delivery can wait for it without depending on microtask order.
+ */
+function recordRetryExhaustionFollowUps(taskService: TaskService): void {
+  const target = taskService as unknown as Record<
+    "handleTaskStreamError" | "failTaskIfAutoRetryExhausted",
+    (event: object, ...rest: unknown[]) => Promise<unknown>
+  >;
+  const handle = target.handleTaskStreamError.bind(taskService);
+  target.handleTaskStreamError = async (event, ...rest) => {
+    const next = await handle(event, ...rest);
+    if (next !== undefined) retryExhaustionFollowUps.set(event, createDeferred<void>());
+    return next;
+  };
+  const followUp = target.failTaskIfAutoRetryExhausted.bind(taskService);
+  target.failTaskIfAutoRetryExhausted = async (event, ...rest) => {
+    try {
+      return await followUp(event, ...rest);
+    } catch (error) {
+      handlerFailures.set(event, error);
+      throw error;
+    } finally {
+      retryExhaustionFollowUps.get(event)?.resolve();
+    }
+  };
+}
+
 /**
  * Deliver a stream event the way StreamManager does: emit it on the AIService TaskService
  * subscribed to, so the production listener captures its event-time state (queue-cut snapshot,
  * attempt origin) in the event's own tick, registers the stream-end decision and serializes on the
- * workspace event lock. Resolves once that lock drained, and rethrows this event's handler failure,
- * which the listener only logs.
+ * workspace event lock. Resolves once that lock drained (and the error listener's follow-up ran),
+ * and rethrows this event's handler failure, which the listener only logs.
  */
 async function deliverStreamEvent(
   taskService: TaskService,
@@ -825,6 +858,7 @@ async function deliverStreamEvent(
     .workspaceEventLocks;
   events.emit(name, event);
   await locks.withLock(event.workspaceId, () => Promise.resolve());
+  await retryExhaustionFollowUps.get(event)?.promise;
   if (handlerFailures.has(event)) throw handlerFailures.get(event);
 }
 

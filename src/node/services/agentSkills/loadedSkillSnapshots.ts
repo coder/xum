@@ -184,6 +184,17 @@ function extractLoadedSkillSnapshotFromSyntheticMessage(
   if (!snapshotMeta) {
     return null;
   }
+  // Persisted metadata is not schema-checked on read. A damaged name or scope drops this
+  // snapshot: createLoadedSkillSnapshot asserts on both, and a throw here would fail every
+  // compaction or rollover that reads the window.
+  const name: unknown = snapshotMeta.skillName;
+  if (
+    typeof name !== "string" ||
+    name.trim().length === 0 ||
+    !AgentSkillScopeSchema.safeParse(snapshotMeta.scope).success
+  ) {
+    return null;
+  }
 
   const snapshotText = getMessageTextContent(message);
   if (snapshotText.length === 0) {

@@ -327,6 +327,15 @@ describe("getThinkingPolicyForModel", () => {
     }
   });
 
+  test("offers Claude Mythos Preview its four documented efforts (max, no xhigh)", () => {
+    expect(getThinkingPolicyForModel("anthropic:claude-mythos-preview")).toEqual([
+      "low",
+      "medium",
+      "high",
+      "max",
+    ]);
+  });
+
   test("clamps 'off' up to 'low' for Mythos-class models", () => {
     // A stored/legacy "off" selection must not reach the wire as disabled thinking.
     expect(enforceThinkingPolicy("anthropic:claude-fable-5", "off")).toBe("low");
@@ -356,15 +365,18 @@ describe("getThinkingPolicyForModel", () => {
     expect(resolveEffectiveThinkingLevel("anthropic:claude-sonnet-4-5", "high")).toBe("high");
   });
 
-  test("resolveEffectiveThinkingLevel clamps unset/off for Gemini 3.8 Flash, Argon, Carbon and Neon but not older Flash", () => {
-    // 3.8 Flash rejects "minimal": the tracked level must already be "low" so the
+  test("resolveEffectiveThinkingLevel clamps unset/off for Gemini 3.7 and 3.8 Flash, Argon, Carbon and Neon but not older Flash", () => {
+    // 3.7 and 3.8 Flash reject "minimal": the tracked level must already be "low" so the
     // request envelope and debug snapshots agree with what the Google adapter sends.
     // Argon, Carbon and Neon have no "off" either; unclamped, they would run at their own default.
     for (const model of [
+      "google:gemini-3.7-flash",
       "google:gemini-3.8-flash",
       "openrouter:google/gemini-3.8-flash",
       "google:gemini-4-argon",
       "google:gemini-4-carbon",
+      "google:gemini-4-hydrogen",
+      "openrouter:google/gemini-4-hydrogen",
       "google-vertex:gemini-4-carbon-cyber-permissive",
       "google:gemini-4-neon",
     ]) {
@@ -373,7 +385,7 @@ describe("getThinkingPolicyForModel", () => {
       expect(resolveEffectiveThinkingLevel(model, "high")).toBe("high");
     }
     // Older Flash tiers still express "off" as minimal, so nothing is forced.
-    expect(resolveEffectiveThinkingLevel("google:gemini-3.7-flash", undefined)).toBe("off");
+    expect(resolveEffectiveThinkingLevel("google:gemini-3.6-flash", undefined)).toBe("off");
     expect(resolveEffectiveThinkingLevel("google:gemini-3.8-flash-lite", undefined)).toBe("off");
   });
 
@@ -568,8 +580,13 @@ describe("getThinkingPolicyForModel", () => {
     }
   });
 
-  test("returns low/medium/high/xhigh (no off) for Gemini 4 Neon", () => {
-    for (const model of ["google:gemini-4-neon", "google-vertex:gemini-4-neon"]) {
+  test("returns low/medium/high/xhigh (no off) for Gemini 4 Neon and Hydrogen", () => {
+    for (const model of [
+      "google:gemini-4-neon",
+      "google-vertex:gemini-4-neon",
+      "google:gemini-4-hydrogen",
+      "openrouter:google/gemini-4-hydrogen",
+    ]) {
       expect(getThinkingPolicyForModel(model)).toEqual(["low", "medium", "high", "xhigh"]);
       expect(enforceThinkingPolicy(model, "off")).toBe("low");
       expect(enforceThinkingPolicy(model, "xhigh")).toBe("xhigh");
@@ -606,13 +623,13 @@ describe("getThinkingPolicyForModel", () => {
     }
   });
 
-  test("returns off/low/medium/high for stable Gemini 3.7 Flash", () => {
+  test("returns low/medium/high (no off) for Gemini 3.7 Flash, which rejects minimal", () => {
     for (const model of [
       "google:gemini-3.7-flash",
       "openrouter:google/gemini-3.7-flash",
       "google:gemini-3.7-flash-001",
     ]) {
-      expect(getThinkingPolicyForModel(model)).toEqual(["off", "low", "medium", "high"]);
+      expect(getThinkingPolicyForModel(model)).toEqual(["low", "medium", "high"]);
     }
   });
 
@@ -708,12 +725,14 @@ describe("isGeminiFlashThinkingLevelModelName", () => {
 });
 
 describe("isGeminiFlashMinimalRejectingModelName", () => {
-  test("matches only Gemini 3.8 Flash chat IDs, not older Flash tiers or Lite variants", () => {
+  test("matches only Gemini 3.7 and 3.8 Flash chat IDs, not older Flash tiers or Lite variants", () => {
     expect(isGeminiFlashMinimalRejectingModelName("gemini-3.8-flash")).toBe(true);
     expect(isGeminiFlashMinimalRejectingModelName("Gemini-3.8-Flash ")).toBe(true);
     expect(isGeminiFlashMinimalRejectingModelName("gemini-3.8-flash-001")).toBe(true);
+    expect(isGeminiFlashMinimalRejectingModelName("gemini-3.7-flash")).toBe(true);
     expect(isGeminiFlashMinimalRejectingModelName("gemini-3.8-flash-lite")).toBe(false);
-    expect(isGeminiFlashMinimalRejectingModelName("gemini-3.7-flash")).toBe(false);
+    expect(isGeminiFlashMinimalRejectingModelName("gemini-3.7-flash-lite")).toBe(false);
+    expect(isGeminiFlashMinimalRejectingModelName("gemini-3.6-flash")).toBe(false);
     expect(isGeminiFlashMinimalRejectingModelName("gemini-3-flash")).toBe(false);
   });
 });

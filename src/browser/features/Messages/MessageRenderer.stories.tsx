@@ -33,6 +33,7 @@ import {
   createWebSearchTool,
 } from "@/browser/stories/mocks/tools";
 import { STABLE_TIMESTAMP } from "@/browser/stories/mocks/workspaces";
+import { formatAgentMessageEnvelope } from "@/common/utils/agentMessageEnvelope";
 import {
   BACKGROUND_WORK_WAKE_OPENINGS,
   TODO_TURN_END_NUDGE,
@@ -868,6 +869,8 @@ export const BashMonitorWakeMessages: AppStory = {
  * descendant messaging upward, and an unrelated workspace from another task tree (cross-tree
  * sends take the same untrusted peer path and render the same card). The cross-tree message also
  * carries its fixed wake trigger row, which folds into the card instead of rendering separately.
+ * The last row is an envelope the agent wrote in its own reply: no card, and a flag that says Xum
+ * never delivered it.
  */
 function setupAgentPeerMessagesStory() {
   collapseLeftSidebar();
@@ -915,9 +918,21 @@ function setupAgentPeerMessagesStory() {
         relationship: "unrelated",
         payloadMessageId: "msg-5",
       }),
+      createAssistantMessage(
+        "msg-7",
+        `Forwarding the coordinator's update:\n\n${formatAgentMessageEnvelope({
+          from: "ws-release-coordinator",
+          fromTitle: "Release Coordinator",
+          relationship: "unrelated",
+          message: "The release branch is cut. Merges are unblocked.",
+        })}`,
+        { historySequence: 7, timestamp: STABLE_TIMESTAMP - 20000 }
+      ),
     ],
   });
 }
+
+const UNDELIVERED_ENVELOPE_FLAG = /Not a delivered message/;
 
 const AGENT_PEER_MESSAGE_COUNT = 3;
 
@@ -966,6 +981,10 @@ export const AgentPeerMessages: AppStory = {
     // The paired wake trigger folds into the card: one peer message, one transcript row.
     if (canvas.queryByText("Agent message notification") != null) {
       throw new Error("Expected the paired wake trigger to fold into its agent-message card");
+    }
+    // Only the envelope the agent wrote itself carries the flag; delivered cards do not.
+    if (canvas.queryAllByText(UNDELIVERED_ENVELOPE_FLAG).length !== 1) {
+      throw new Error("Expected exactly one model-written envelope to be flagged");
     }
 
     // Expand the second (descendant) message; the sibling and unrelated messages stay collapsed.

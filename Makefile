@@ -141,6 +141,10 @@ ESBUILD_MCP_ICON_WORKER_FLAGS := --bundle --platform=node --target=node22 --form
 # The analytics worker loads DuckDB's native bindings, which esbuild cannot bundle; the
 # Docker runtime stage copies node_modules/@duckdb next to the other externalized modules.
 ESBUILD_ANALYTICS_WORKER_FLAGS := --bundle --platform=node --target=node22 --format=cjs --outfile=dist/runtime/analyticsWorker.js --external:@duckdb/* --external:electron --minify
+# The history index worker uses the runtime's built-in SQLite (node:sqlite), loaded through
+# createRequire, so the bundle has no native dependency. jsonc-parser takes the server bundle's
+# ESM alias: its UMD build requires ./impl/* at run time, which a bundle does not ship.
+ESBUILD_HISTORY_INDEX_WORKER_FLAGS := --bundle --platform=node --target=node22 --format=cjs --outfile=dist/runtime/historyIndexWorker.js --external:electron --alias:jsonc-parser=jsonc-parser/lib/esm/main.js --minify
 
 # Include formatting rules
 include fmt.mk
@@ -148,7 +152,7 @@ include fmt.mk
 .PHONY: all build dev start clean help
 .PHONY: build-renderer version build-icons build-static build-docker-runtime verify-docker-runtime-artifacts
 .PHONY: lint lint-eslint lint-full lint-fix check-oxlint-config check-no-css-zoom typecheck static-check static-check-full
-.PHONY: crap crap-check test-crap-scripts tree-sitter-grammars dry-check test-dry-scripts mutate-check test-mutate-scripts
+.PHONY: crap crap-check test-crap-scripts tree-sitter-grammars dry-check test-dry-scripts mutate-check test-mutate-scripts test-oracles check-oracles
 .PHONY: formal-check
 .PHONY: test-bugbash-repros test-bugbash-known-failures bugbash-sandbox-key bugbash-sandbox-image bugbash-sandbox-publish bug-bash-sandbox-recover bug-bash-sandbox-check test-bugbash-repros-sandbox
 .PHONY: test test-unit test-unit-ci test-host-proof test-integration test-watch test-coverage test-e2e test-e2e-perf perf-tape-replay smoke-test
@@ -513,7 +517,7 @@ build-static: ## Copy static assets to dist
 		cp "$$f" "dist/typescript-lib/$$(basename $$f).txt"; \
 	done
 
-build-docker-runtime: build-main build-renderer build-static dist/runtime/server-bundle.js dist/runtime/tokenizer.worker.js dist/runtime/mcpIconDecode.js dist/runtime/analyticsWorker.js dist/static/.copied ## Build Docker runtime artifacts
+build-docker-runtime: build-main build-renderer build-static dist/runtime/server-bundle.js dist/runtime/tokenizer.worker.js dist/runtime/mcpIconDecode.js dist/runtime/analyticsWorker.js dist/runtime/historyIndexWorker.js dist/static/.copied ## Build Docker runtime artifacts
 
 verify-docker-runtime-artifacts: build-docker-runtime ## Verify required Docker runtime artifacts exist
 	@$(SERVICE_WORKER_STAMP_CHECK)
@@ -525,6 +529,7 @@ verify-docker-runtime-artifacts: build-docker-runtime ## Verify required Docker 
 	done
 	@test -f dist/runtime/mcpIconDecode.js
 	@test -f dist/runtime/analyticsWorker.js
+	@test -f dist/runtime/historyIndexWorker.js
 	@test -f dist/workers/staticRowTree.worker.js
 	@test -f dist/static/splash.html
 	@test -f dist/typescript-lib/lib.es2023.d.ts.txt
@@ -563,6 +568,13 @@ dist/runtime/analyticsWorker.js: build-main
 	@test -f dist/node/services/analytics/analyticsWorker.js
 	@mkdir -p dist/runtime
 	@$(ESBUILD_BIN) dist/node/services/analytics/analyticsWorker.js $(ESBUILD_ANALYTICS_WORKER_FLAGS)
+
+# HistoryIndexService also starts its worker beside the running server bundle.
+dist/runtime/historyIndexWorker.js: build-main
+	@echo "Bundling history index worker for Docker..."
+	@test -f dist/node/services/historyIndex/historyIndexWorker.js
+	@mkdir -p dist/runtime
+	@$(ESBUILD_BIN) dist/node/services/historyIndex/historyIndexWorker.js $(ESBUILD_HISTORY_INDEX_WORKER_FLAGS)
 
 .PHONY: test-mcp-icon-electron
 test-mcp-icon-electron: dist/runtime/mcpIconDecode.js ## Verify emitted and bundled icon workers with Electron's executable
@@ -674,8 +686,8 @@ test-dry-scripts: tree-sitter-grammars ## Test the dryer adapter and dry-check e
 # Mutation gate (scripts/mutate/): mutants in the functions changed since BASE
 # that the unit tests do not kill (CI's mode: MUTATION_MODE; see
 # .xum/skills/gauntlet). The script exits 0 no survivors, 1 survivors that no
-# marker accepts, 2 tool error, 3 a test failed
-# without a mutant; CI calls it through scripts/mutate/ci.ts.
+# marker accepts, 2 tool error, 3 a dropped test file (failed without a mutant,
+# hung or out of time); CI calls it through scripts/mutate/ci.ts.
 mutate-check: ## Mutation gate on functions changed since BASE (default: merge-base with origin/main) [COVERAGE="<lcov>..."] [MUTATE_CHECK_ARGS=--json]
 	@bun scripts/mutate/check.ts --base "$(or $(BASE),$$(git merge-base origin/main HEAD))" \
 		$(foreach lcov,$(COVERAGE),--coverage $(lcov)) $(MUTATE_CHECK_ARGS)
@@ -685,6 +697,23 @@ MUTATE_PYTHON := PYTHONDONTWRITEBYTECODE=1 uv run --locked --quiet --only-group 
 test-mutate-scripts: tree-sitter-grammars ## Test the mutation runner and mutate-check end to end (needs uv)
 	@$(MUTATE_PYTHON) -m pytest -q -p no:cacheprovider scripts/mutate/mutate_report_test.py
 	@bun test ./scripts/mutate/check.test.ts
+
+# Oracle tests (@tanstack/oracles, tests/oracles/*.oracle.ts): the gap check runs every oracle,
+# then mutates the source the oracles own and lists each change no law notices. It is also the
+# way agents run the oracles (see "Oracle tests" in AGENTS.md). Add a new oracle's owned source
+# to ORACLE_SOURCES (comma-separated). Exit 0 means the check completed, whatever its gaps, and
+# even when an oracle fails (it reports the run as provisional), so CI runs check-oracles instead.
+ORACLE_SOURCES := src/node/services/memorySecretRedaction.ts,src/browser/utils/messages/modelMessageTransform.ts,src/node/services/messagePipeline.ts,src/common/utils/agentMessageEnvelope.ts,src/node/utils/messages/neutralizeAgentEnvelopeLookalikesForProvider.ts,src/node/services/agentPeerMessageBroker.ts,src/browser/utils/messages/displayedMessageBuilder.ts,src/common/utils/planReview/planReviewEnvelope.ts,src/node/services/turnEngine/streamErrors.ts,src/common/utils/errors/classify429Capacity.ts,src/node/services/utils/sendMessageError.ts,src/common/utils/messages/retryEligibility.ts,src/node/services/retryManager.ts,src/common/utils/messages/retryState.ts,src/node/services/tools/file_edit_replace_shared.ts,src/node/services/tools/eol.ts,src/node/services/tools/file_edit_insert.ts,src/node/services/tools/editableText.ts,src/common/utils/tools/toolDefinitions.ts,src/common/utils/ai/cacheStrategy.ts,src/node/services/providerModelFactory.ts,src/common/utils/atMentions.ts,src/node/services/fileAtMentions.ts,src/node/services/tools/fileCommon.ts,src/node/runtime/LocalBaseRuntime.ts,src/node/runtime/RemoteRuntime.ts,src/node/runtime/SSHRuntime.ts,src/node/runtime/DockerRuntime.ts,src/node/runtime/tildeExpansion.ts,src/node/utils/paths.main.ts,src/common/compat/legacyMux.ts,src/node/services/artifactStore.ts,src/browser/features/RightSidebar/ArtifactsTab/artifactDownload.ts,src/common/utils/ai/providerOptions.ts,src/common/types/thinking.ts,src/common/utils/thinking/policy.ts,src/node/services/messageQueue.ts,src/node/services/historyService.ts,src/node/services/historyScanner.ts,src/node/services/historyAppendProvenance.ts,src/common/utils/messages/compactionBoundary.ts,src/common/utils/applyMergePatch.ts,src/common/utils/isPlainObject.ts,src/common/utils/stableStringify.ts,src/node/config/userPreferencesPatch.ts,src/browser/stores/AppConfigStore.ts,src/node/services/tools/bash.ts,src/node/services/backgroundProcessManager.ts,src/node/services/tools/bashTaskReport.ts,src/node/services/promptCacheKeepWarm/policy.ts,src/node/services/promptCacheKeepWarm/promptCacheKeepWarm.ts,src/node/utils/concurrency/keyedTurnQueue.ts,src/node/utils/concurrency/mutexMap.ts,src/node/utils/concurrency/asyncMutex.ts,src/node/utils/concurrency/asyncSemaphore.ts,src/node/utils/concurrency/withTimeout.ts,src/common/utils/providerOutputSanitization.ts,src/common/utils/tools/schemaSanitizer.ts,src/common/utils/tools/workflowReportPayload.ts,src/common/utils/jsonSchemaSubset.ts,src/node/services/mcpServerManager.ts,src/node/services/mcpClient.ts,src/node/services/turnContextAssembler.ts,src/node/services/turnEngine/StepPreparation.ts,src/node/services/mcpModelOutput.ts,src/node/utils/messages/reasoningProviderOptions.ts,src/node/utils/messages/anthropicThinkingReplay.ts,src/node/utils/messages/insertStepStartPartsForSdk.ts,src/node/services/turnEngine/StepApply.ts,src/common/utils/tools/toolPayloadDepth.ts,src/node/services/turnEngine/partFold.ts,src/browser/utils/messages/applyToolOutputRedaction.ts,src/node/utils/messages/answerInterruptedToolCalls.ts,src/browser/utils/messages/sanitizeToolInput.ts,src/node/services/toolInputDepthGuardMiddleware.ts,src/browser/components/SkillIndicator/skillPopoverSections.ts
+ORACLE_GAPS_ARGS ?= --seed 1
+
+test-oracles: node_modules/.installed ## Run the oracles and their gap check [ORACLE_GAPS_ARGS="--only <id>"]
+	@node_modules/.bin/oracle-gaps --package . --config vitest.oracle.config.mts \
+		--source $(ORACLE_SOURCES) $(ORACLE_GAPS_ARGS)
+
+# CI's law check (Test / Unit, shard 1): fails when any oracle's law fails on the unchanged code.
+# It judges no gaps, so it is no substitute for test-oracles when you change an oracle.
+check-oracles: node_modules/.installed ## Fail when an oracle law fails (CI; agents use test-oracles)
+	@node_modules/.bin/vitest run --config vitest.oracle.config.mts
 
 formal-check: ## Model-check that a Stop ends the auto-retry loop (TLA+/TLC, Java 11+; see .xum/skills/formal-stop-retry)
 	@./.xum/skills/formal-stop-retry/check.sh
@@ -1144,7 +1173,7 @@ check-phone-chrome: node_modules/.installed ## Fail when the built live phone wo
 test-layout-audit-browser: node_modules/.installed ## Run the shipped layout audit in Chromium over tests/fixtures/layout-audit at 390, 1440 and 768 px
 	@bun tests/layoutAudit/runFixtureAudit.ts $(LAYOUT_AUDIT_BROWSER_ARGS)
 
-benchmark-terminal: ## Run Terminal-Bench 2.0 with Harbor (use TB_DATASET/TB_CONCURRENCY/TB_TIMEOUT/TB_ENV/TB_MODEL/TB_ARGS to customize)
+benchmark-terminal: ## Run Terminal-Bench 2.0 with Harbor (TB_DATASET/TB_CONCURRENCY/TB_TIMEOUT/TB_ENV/TB_MODEL/TB_TASK_NAMES/TB_ARGS; mux run flags in MUX_RUN_ARGS, goal runs with MUX_RUN_AS_GOAL=1)
 	@# Harbor and its Daytona SDK come from the harbor group in pyproject.toml; bump them there.
 	@# Harbor removed --task-name, so keep smoke-test task filtering on the current dataset filter flag.
 	@TB_DATASET=$${TB_DATASET:-terminal-bench@2.0}; \

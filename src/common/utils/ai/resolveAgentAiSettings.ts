@@ -1,8 +1,8 @@
 import { CacheTtlSchema, ServiceTierSchema } from "@/common/config/schemas/providersConfig";
 /**
  * Pure field-wise resolver for agent AI settings (model, thinkingLevel,
- * reasoningMode). Every execution surface resolves through this one precedence
- * order; adapters differ only in which input tiers they supply:
+ * reasoningMode, serviceTier). Every execution surface resolves through this
+ * one precedence order; adapters differ only in which input tiers they supply:
  *
  *   1. explicit invocation overrides
  *   2. target workspace per-agent bucket
@@ -16,14 +16,19 @@ import { CacheTtlSchema, ServiceTierSchema } from "@/common/config/schemas/provi
  *   8. system fallback (default model, thinking off, no reasoning preference)
  *
  * Each field resolves independently: a model-only value at a higher tier never
- * blocks thinking or reasoning from lower tiers. Invalid persisted/config
+ * blocks thinking or reasoning from lower tiers. Configured speed (serviceTier;
+ * Fast is "priority") counts in tiers 3 and 5 only for delegated runs (profile
+ * "subagent"). Interactive runs skip it there, so their speed stays a per-chat
+ * choice. Invalid persisted/config
  * candidates fall through with a diagnostic (self-healing); invalid explicit
  * values throw so callers surface an error instead of silently running a
  * fallback model. No I/O, no logging.
  */
 
 import { DEFAULT_MODEL } from "@/common/constants/knownModels";
+import type { AgentAiDefaultsEntry } from "@/common/types/agentAiDefaults";
 import type {
+  AgentAiProfile,
   AgentAiSettingsLayerValues,
   AiSettingSource,
   ResolveAgentAiSettingsInput,
@@ -73,6 +78,24 @@ interface Candidate {
   reasoningOnly?: boolean;
 }
 
+/**
+ * What an agent's base Settings entry contributes to a run. Its speed applies to delegated runs
+ * only: Settings offers Fast only on sub-agent cards, and an interactive chat's speed stays its
+ * own choice.
+ */
+function configEntryLayerValues(
+  entry: AgentAiDefaultsEntry,
+  profile: AgentAiProfile
+): AgentAiSettingsLayerValues {
+  return {
+    model: entry.modelString,
+    thinkingLevel: entry.thinkingLevel,
+    reasoningMode: entry.reasoningMode,
+    ...(profile === "subagent" ? { serviceTier: entry.serviceTier } : {}),
+    cacheTtl: entry.cacheTtl,
+  };
+}
+
 function buildCandidates(input: ResolveAgentAiSettingsInput): Candidate[] {
   const candidates: Candidate[] = [];
   const defaults = input.agentAiDefaults ?? {};
@@ -92,6 +115,8 @@ function buildCandidates(input: ResolveAgentAiSettingsInput): Candidate[] {
           model: entry.subagent.modelString,
           thinkingLevel: entry.subagent.thinkingLevel,
           reasoningMode: entry.subagent.reasoningMode,
+          serviceTier: entry.subagent.serviceTier,
+          cacheTtl: entry.subagent.cacheTtl,
         },
         source: { tier: "config-subagent", agentId },
         reasoningOnly,
@@ -112,12 +137,7 @@ function buildCandidates(input: ResolveAgentAiSettingsInput): Candidate[] {
     }
     if (!entry) return;
     candidates.push({
-      values: {
-        model: entry.modelString,
-        thinkingLevel: entry.thinkingLevel,
-        reasoningMode: entry.reasoningMode,
-        cacheTtl: entry.cacheTtl,
-      },
+      values: configEntryLayerValues(entry, input.profile),
       source: { tier: "config", agentId },
       reasoningOnly,
     });
@@ -207,17 +227,18 @@ function coerceModel(raw: unknown): string | undefined {
  * The agent's Anthropic prompt-cache TTL from its Settings value, its frontmatter, then each
  * declared base (Settings, then frontmatter), on the same walk as model/thinking. Undefined
  * when no layer sets one: the caller then uses the global providers.jsonc TTL and the
- * legacy request-level fallbacks. Per agent for every run kind, so the delegated profile and
- * the implicit exec fallback contribute nothing.
+ * legacy request-level fallbacks. The "subagent" profile reads each agent's delegated
+ * `subagent.cacheTtl` before its base value, as for model/thinking; the implicit exec fallback
+ * contributes nothing.
  */
 export function resolveAgentCacheTtl(
   input: Pick<
     ResolveAgentAiSettingsInput,
     "targetAgentId" | "agentAiDefaults" | "targetDefinitionAiDefaults" | "ancestors"
-  >
+  > & { profile?: AgentAiProfile }
 ): { value: AnthropicCacheTtl; source: AiSettingSource } | undefined {
   return pickField(
-    buildCandidates({ ...input, profile: "interactive" }),
+    buildCandidates({ ...input, profile: input.profile ?? "interactive" }),
     "cacheTtl",
     (raw) => CacheTtlSchema.safeParse(raw).data,
     []

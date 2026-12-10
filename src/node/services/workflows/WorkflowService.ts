@@ -39,6 +39,7 @@ import {
   WorkflowRunStore,
   getWorkflowRunStatusesForOwners,
   listActiveWorkflowRunsForOwners,
+  type WorkflowRunScriptReplacement,
   type WorkflowRunStarterRecord,
   type WorkflowRunStatusSnapshot,
 } from "./WorkflowRunStore";
@@ -162,6 +163,19 @@ export interface StartWorkflowInput {
    */
   attentionPolicy?: BackgroundWorkAttentionPolicy;
 }
+
+export interface ResumeWorkflowRunInput {
+  workspaceId: string;
+  runId: string;
+  projectTrusted: boolean;
+  /** A corrected script the run continues from in place of its stored one. */
+  script?: ResolvedWorkflowScript;
+}
+
+type WorkflowResumeRunnerOptions = Pick<
+  WorkflowRunnerRunOptions,
+  "allowResumeFromInterrupted" | "allowRetryFromFailedCheckpoint" | "replaceScript"
+>;
 
 export interface StartNamedWorkflowResult {
   runId: string;
@@ -359,7 +373,7 @@ export class WorkflowService {
     try {
       await this.onRunStatusChanged({ workspaceId: run.workspaceId, runId: run.id, status });
     } catch (error) {
-      console.error("Workflow run activity notification failed:", error);
+      log.error("Workflow run activity notification failed:", error);
     }
   }
 
@@ -370,11 +384,19 @@ export class WorkflowService {
     try {
       await this.notifyRunStatusChanged(await this.runStore.getRunStatusSnapshot(runId));
     } catch (error) {
-      console.error("Failed to load workflow run for activity notification:", error);
+      log.error("Failed to load workflow run for activity notification:", error);
     }
   }
 
   async interruptRun(input: { workspaceId: string; runId: string }): Promise<WorkflowRunRecord> {
+    const run = await this.requireRunForWorkspace(input);
+    if (run.status === "failed") {
+      // A failed run keeps its running children for a resume (workflowRunKeepsChildTasks) and has
+      // no runner to abort, so the Stop is the end of those children. Its status stays failed:
+      // workflow_resume can still continue it from its finished steps.
+      await (this.taskAdapterFactory?.(input.runId) ?? this.requireTaskAdapter()).interruptRun?.();
+      return run;
+    }
     return await this.interruptRunTree(input, new Set(), false);
   }
 
@@ -566,36 +588,30 @@ export class WorkflowService {
     return { tails };
   }
 
-  async retryRunFromCheckpointInBackground(input: {
-    workspaceId: string;
-    runId: string;
-    projectTrusted: boolean;
-  }): Promise<StartNamedWorkflowResult> {
+  async retryRunFromCheckpointInBackground(
+    input: ResumeWorkflowRunInput
+  ): Promise<StartNamedWorkflowResult> {
     // Archive admission pairing; see resumeRunInBackground.
     using _archiveAdmission = acquireWorkflowArchiveAdmission(
       this.archiveAdmission,
       input.workspaceId
     );
     const run = await this.requireRunForWorkspace(input);
-    assertRunCanResumeWithCurrentTrust(run, input.projectTrusted);
-    await this.assertStoredRunReviewed(run);
-    assertWorkflowRunCanRetryFromCheckpoint(run);
+    const replaceScript = await this.admitResumeScript(run, input);
+    assertWorkflowRunCanRetryFromCheckpoint(run, replaceScript != null);
     // A checkpoint retry dispatched in the background is non-blocking just like background resume:
     // persist notify_on_terminal before starting the background runner.
     await this.runStore.setAttentionPolicy(input.runId, "notify_on_terminal");
     await this.runInBackground(input.runId, "Background workflow checkpoint retry failed:", {
       allowRetryFromFailedCheckpoint: true,
+      replaceScript,
       projectTrusted: input.projectTrusted,
     });
     await this.notifyRunStatusChanged(run, "running");
     return { runId: input.runId, status: "running", result: null };
   }
 
-  async resumeRunInBackground(input: {
-    workspaceId: string;
-    runId: string;
-    projectTrusted: boolean;
-  }): Promise<StartNamedWorkflowResult> {
+  async resumeRunInBackground(input: ResumeWorkflowRunInput): Promise<StartNamedWorkflowResult> {
     // Archive admission pairing: refuse while the workspace is archiving/archived, and hold
     // the admission across the method so the archive sink observes a resume that has not yet
     // durably re-activated its run (see workflowArchiveAdmission).
@@ -604,66 +620,58 @@ export class WorkflowService {
       input.workspaceId
     );
     const run = await this.requireRunForWorkspace(input);
-    assertRunCanResumeWithCurrentTrust(run, input.projectTrusted);
-    await this.assertStoredRunReviewed(run);
+    const replaceScript = await this.admitResumeScript(run, input);
     assertWorkflowRunCanTransition(run.status, "running");
     // A run resumed in the background becomes non-blocking; persist so future stream-ends do not
     // re-force a task_await even if the run was originally started in the foreground.
     await this.runStore.setAttentionPolicy(input.runId, "notify_on_terminal");
     await this.runInBackground(input.runId, "Background workflow resume failed:", {
       allowResumeFromInterrupted: run.status === "interrupted",
+      replaceScript,
       projectTrusted: input.projectTrusted,
     });
     await this.notifyRunStatusChanged(run, "running");
     return { runId: input.runId, status: "running", result: null };
   }
 
-  async resumeRun(input: {
-    workspaceId: string;
-    runId: string;
-    projectTrusted: boolean;
-    abortSignal?: AbortSignal;
-  }): Promise<StartNamedWorkflowResult> {
+  async resumeRun(
+    input: ResumeWorkflowRunInput & { abortSignal?: AbortSignal }
+  ): Promise<StartNamedWorkflowResult> {
     // Archive admission pairing; see resumeRunInBackground.
     using _archiveAdmission = acquireWorkflowArchiveAdmission(
       this.archiveAdmission,
       input.workspaceId
     );
     const run = await this.requireRunForWorkspace(input);
-    assertRunCanResumeWithCurrentTrust(run, input.projectTrusted);
-    await this.assertStoredRunReviewed(run);
+    const replaceScript = await this.admitResumeScript(run, input);
     assertWorkflowRunCanTransition(run.status, "running");
     return await this.runForegroundWithAbortInterrupt({
       workspaceId: input.workspaceId,
       run,
       projectTrusted: input.projectTrusted,
       abortSignal: input.abortSignal,
-      runnerOptions: { allowResumeFromInterrupted: run.status === "interrupted" },
+      runnerOptions: { allowResumeFromInterrupted: run.status === "interrupted", replaceScript },
       backgroundedFailureMessage: "Backgrounded workflow resume failed:",
     });
   }
 
-  async retryRunFromCheckpoint(input: {
-    workspaceId: string;
-    runId: string;
-    projectTrusted: boolean;
-    abortSignal?: AbortSignal;
-  }): Promise<StartNamedWorkflowResult> {
+  async retryRunFromCheckpoint(
+    input: ResumeWorkflowRunInput & { abortSignal?: AbortSignal }
+  ): Promise<StartNamedWorkflowResult> {
     // Archive admission pairing; see resumeRunInBackground.
     using _archiveAdmission = acquireWorkflowArchiveAdmission(
       this.archiveAdmission,
       input.workspaceId
     );
     const run = await this.requireRunForWorkspace(input);
-    assertRunCanResumeWithCurrentTrust(run, input.projectTrusted);
-    await this.assertStoredRunReviewed(run);
-    assertWorkflowRunCanRetryFromCheckpoint(run);
+    const replaceScript = await this.admitResumeScript(run, input);
+    assertWorkflowRunCanRetryFromCheckpoint(run, replaceScript != null);
     return await this.runForegroundWithAbortInterrupt({
       workspaceId: input.workspaceId,
       run,
       projectTrusted: input.projectTrusted,
       abortSignal: input.abortSignal,
-      runnerOptions: { allowRetryFromFailedCheckpoint: true },
+      runnerOptions: { allowRetryFromFailedCheckpoint: true, replaceScript },
       backgroundedFailureMessage: "Backgrounded workflow checkpoint retry failed:",
     });
   }
@@ -677,10 +685,7 @@ export class WorkflowService {
     run: WorkflowRunStatusSnapshot;
     projectTrusted: boolean;
     abortSignal?: AbortSignal;
-    runnerOptions: Pick<
-      WorkflowRunnerRunOptions,
-      "allowResumeFromInterrupted" | "allowRetryFromFailedCheckpoint"
-    >;
+    runnerOptions: WorkflowResumeRunnerOptions;
     backgroundedFailureMessage: string;
   }): Promise<StartNamedWorkflowResult> {
     const runId = input.run.id;
@@ -702,7 +707,10 @@ export class WorkflowService {
       runnerAbortController
     );
     try {
-      const runner = await this.createRunner(runId);
+      const runner = await this.createRunner(
+        runId,
+        input.runnerOptions.replaceScript?.workflow.name
+      );
       const result = await runner.run(runId, {
         abortSignal: runnerAbortController.signal,
         leaseHold,
@@ -933,9 +941,38 @@ export class WorkflowService {
         this.scheduleCrashResumeRetry(input, Math.max(1, nextRetryDelayMs));
         return true;
       }
-      console.error(input.failureMessage, error);
+      log.error(input.failureMessage, error);
       return false;
     }
+  }
+
+  /**
+   * Admits what a resume runs: the run's stored script, or the corrected one the caller supplies
+   * (returned for the runner to put in place under its lease). A corrected script gets the checks
+   * of a new run, and must accept the args the run was started with.
+   */
+  private async admitResumeScript(
+    run: WorkflowRunRecord,
+    input: ResumeWorkflowRunInput
+  ): Promise<WorkflowRunScriptReplacement | undefined> {
+    const { script } = input;
+    const continued =
+      script == null
+        ? run
+        : { workflow: buildWorkflowScriptDescriptor(script), source: script.source };
+    assertRunCanResumeWithCurrentTrust(continued, input.projectTrusted);
+    await this.assertStoredRunReviewed(continued);
+    if (script == null) {
+      return undefined;
+    }
+    parseDeclaredPhasesFromSource(script.source);
+    // Stored with the script, as a new run stores them: the script then receives the values
+    // (its schema's defaults and coercions included) that this check accepted.
+    return {
+      workflow: continued.workflow,
+      source: script.source,
+      args: normalizeWorkflowArgsForSource(script.source, run.args).args,
+    };
   }
 
   /**
@@ -1045,7 +1082,7 @@ export class WorkflowService {
     const timer = setTimeout(() => {
       pendingCrashResumeTimers.delete(input.runId);
       void this.resumeCrashRecoveredRun(input).catch((error: unknown) => {
-        console.error(input.failureMessage, error);
+        log.error(input.failureMessage, error);
       });
     }, delayMs);
     unrefTimer(timer);
@@ -1196,15 +1233,12 @@ export class WorkflowService {
   private async runInBackground(
     runId: string,
     failureMessage: string,
-    runnerOptions: Pick<
-      WorkflowRunnerRunOptions,
-      "allowResumeFromInterrupted" | "allowRetryFromFailedCheckpoint"
-    > & {
+    runnerOptions: WorkflowResumeRunnerOptions & {
       projectTrusted: boolean;
     }
   ): Promise<void> {
     const runStatus = await this.runStore.getRunStatusSnapshot(runId);
-    const runner = await this.createRunner(runId);
+    const runner = await this.createRunner(runId, runnerOptions.replaceScript?.workflow.name);
     const runnerAbortController = new AbortController();
     const leaseHold = new WorkflowRunnerLeaseHold();
     let unregisterRunnerAbort: () => void = () => undefined;
@@ -1259,7 +1293,7 @@ export class WorkflowService {
           return;
         }
         if (!(await this.isInterruptedBackgroundRun(runId))) {
-          console.error(failureMessage, error);
+          log.error(failureMessage, error);
         }
         await this.notifyLatestRunStatus(runId);
         await this.notifyBackgroundRunTerminal(runId, null);
@@ -1294,7 +1328,7 @@ export class WorkflowService {
     try {
       run = await this.runStore.getRun(runId);
     } catch (error) {
-      console.error("Failed to load terminal workflow run for notification:", error);
+      log.error("Failed to load terminal workflow run for notification:", error);
       return;
     }
 
@@ -1308,7 +1342,7 @@ export class WorkflowService {
     try {
       await this.onBackgroundRunTerminal({ runId, status: run.status, result, run });
     } catch (error) {
-      console.error("Workflow background terminal notification failed:", error);
+      log.error("Workflow background terminal notification failed:", error);
     }
   }
 
@@ -1363,12 +1397,12 @@ export class WorkflowService {
     });
   }
 
-  private async createRunner(runId: string): Promise<WorkflowRunner> {
+  private async createRunner(runId: string, replacedName?: string): Promise<WorkflowRunner> {
     // The run record always exists by the time a runner is created (create/resume/retry
     // paths persist it first), so resolve the display name for task labeling here.
     const workflowName =
       this.taskAdapterFactory != null
-        ? (await this.runStore.getRun(runId)).workflow.name
+        ? (replacedName ?? (await this.runStore.getRun(runId)).workflow.name)
         : undefined;
     return new WorkflowRunner({
       runStore: this.runStore,
@@ -1866,18 +1900,27 @@ function isAbortSignalAborted(abortSignal?: AbortSignal): boolean {
   return abortSignal?.aborted === true;
 }
 
-function canResumeRunWithCurrentTrust(run: WorkflowRunRecord, projectTrusted: boolean): boolean {
+function canResumeRunWithCurrentTrust(
+  run: Pick<WorkflowRunRecord, "workflow">,
+  projectTrusted: boolean
+): boolean {
   return run.workflow.scope !== "project" || projectTrusted;
 }
 
-function assertRunCanResumeWithCurrentTrust(run: WorkflowRunRecord, projectTrusted: boolean): void {
+function assertRunCanResumeWithCurrentTrust(
+  run: Pick<WorkflowRunRecord, "workflow">,
+  projectTrusted: boolean
+): void {
   if (!canResumeRunWithCurrentTrust(run, projectTrusted)) {
     throw new Error("Project trust is required to resume project-local workflow runs");
   }
 }
 
-function assertWorkflowRunCanRetryFromCheckpoint(run: WorkflowRunRecord): void {
-  const eligibility = getWorkflowCheckpointRetryEligibility(run);
+function assertWorkflowRunCanRetryFromCheckpoint(
+  run: WorkflowRunRecord,
+  correctedScript: boolean
+): void {
+  const eligibility = getWorkflowCheckpointRetryEligibility(run, { correctedScript });
   if (!eligibility.canRetry) {
     throw new Error(eligibility.reason ?? "Workflow run cannot be retried from checkpoint");
   }

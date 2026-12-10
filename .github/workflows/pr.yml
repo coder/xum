@@ -82,7 +82,7 @@ jobs:
               - 'tests/fixtures/**'
               - 'tests/run/**'
               - 'jest.config.js'
-              - 'babel.config.cjs'
+              - 'babel.config.js'
               - 'scripts/lib/worker_budget.js'
             browser:
               - 'src/browser/**'
@@ -91,20 +91,26 @@ jobs:
               - '.github/**'
               - 'scripts/**'
               - 'packages/mux-compat/**'
-              # scripts/verifyXumWebkit.test.ts runs the verify-xum skill's helper and reads its script.
-              - '.xum/skills/verify-xum/scripts/**'
+              # scripts/verifyXum*.test.ts run the verify-xum skill's helper and check its Markdown
+              # and the sandbox skills' links into it.
+              - '.xum/skills/verify-xum/**'
+              - '.xum/skills/dev-server-sandbox/**'
+              - '.xum/skills/dev-desktop-sandbox/**'
+              # scripts/formalStopRetrySkill.test.ts checks the formal-stop-retry skill and model against src/.
+              - '.xum/skills/formal-stop-retry/**'
               - 'jest.config.js'
               # e2e_tests below lists it too: without it here, `tests` stays false on a
               # Playwright-config-only change and test-e2e never runs.
               - 'playwright.config.ts'
               - 'bunfig.toml'
-              - 'babel.config.cjs'
+              - 'babel.config.js'
               - 'package.json'
               - 'bun.lock'
               - 'tsconfig*.json'
               - 'vite*.ts'
+              # The oracles' Vitest config (Test / Unit runs make check-oracles).
+              - 'vitest.oracle.config.mts'
               - 'Makefile'
-              - 'electron-builder.yml'
               # The entitlements that Sign / macOS gives the app.
               - 'build/**'
               # Pixel's default matrix and the Storybook config decide which snapshots exist,
@@ -413,6 +419,11 @@ jobs:
       - name: Host proof (own process)
         if: matrix.shard == 1 && github.event.inputs.test_filter == ''
         run: make test-host-proof
+      # The oracles (tests/oracles/*.oracle.ts) run under Vitest, not bun test, so the shards
+      # above never load them. Their laws run once, here; the gap check stays a local tool.
+      - name: Oracle laws
+        if: matrix.shard == 1 && github.event.inputs.test_filter == ''
+        run: make check-oracles
       # A shard writes one report per process: coverage/lcov.info for the shared
       # process, plus coverage/isolated/<n>/ and coverage/tooling/ (see
       # scripts/test-unit-ci.sh). Upload them all.

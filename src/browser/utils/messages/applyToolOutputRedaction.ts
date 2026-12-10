@@ -3,7 +3,10 @@
  * Produces a cloned array safe for sending to providers without touching persisted history/UI.
  */
 import type { MuxMessage, MuxToolPart } from "@/common/types/message";
-import { sanitizeUnknownForProviderOutput } from "@/common/utils/providerOutputSanitization";
+import {
+  sanitizeString,
+  sanitizeUnknownForProviderOutput,
+} from "@/common/utils/providerOutputSanitization";
 import { attachModelOnlyToolNotifications } from "@/common/utils/tools/internalToolResultFields";
 import { stripToolOutputUiOnly } from "@/common/utils/tools/toolOutputUiOnly";
 import { stripWorkflowRunRecordForModel } from "@/common/utils/workflowRunMessages";
@@ -12,32 +15,36 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-function stripThumbnailFromLegacyImage(image: unknown): unknown {
-  if (!isRecord(image)) {
-    return image;
-  }
+/**
+ * The image tools #3419 removed (3ea1af51e). Their rows keep the bounded thumbnails and the
+ * resolved source path the transcript showed, and their toModelOutput sent each result without
+ * them (stripImageToolOutputForModel), so the rebuild sends it the same way. Every other tool's
+ * result went out whole and replays whole, also where it is shaped like theirs: stripping such a
+ * result changed bytes the provider had cached (requestPrefixParity.oracle.ts).
+ */
+const LEGACY_IMAGE_TOOLS: ReadonlySet<string> = new Set(["image_generate", "image_edit"]);
 
-  const stripped: Record<string, unknown> = {};
-  for (const [key, value] of Object.entries(image)) {
-    if (key !== "thumbnail") {
-      stripped[key] = value;
-    }
-  }
-  return stripped;
+/** `value` without `key`; a value that is no record (a corrupt row) stays as it is. */
+function withoutKey(value: unknown, key: string): unknown {
+  if (!isRecord(value)) return value;
+  const { [key]: _omitted, ...rest } = value;
+  return rest;
 }
 
-function stripResolvedSourcePath(source: unknown): unknown {
-  if (!isRecord(source)) {
-    return source;
+/**
+ * A removed image tool's result as its turn sent it. Their results are flat records, and only a
+ * success holds `images`. image_generate has no `source`: the key it gets here is undefined, which
+ * the request's JSON drops (the AI SDK's toJSONValue goes through JSON.stringify).
+ */
+function legacyImageToolOutputForModel(toolName: string, output: unknown): unknown {
+  if (!LEGACY_IMAGE_TOOLS.has(toolName) || !isRecord(output) || !Array.isArray(output.images)) {
+    return output;
   }
-
-  const stripped: Record<string, unknown> = {};
-  for (const [key, value] of Object.entries(source)) {
-    if (key !== "resolvedPath") {
-      stripped[key] = value;
-    }
-  }
-  return stripped;
+  return {
+    ...output,
+    images: output.images.map((image) => withoutKey(image, "thumbnail")),
+    source: withoutKey(output.source, "resolvedPath"),
+  };
 }
 
 function stripWorkflowRunAttachment(part: MuxToolPart): MuxToolPart {
@@ -58,75 +65,84 @@ function stripWorkflowRunAttachment(part: MuxToolPart): MuxToolPart {
   return stripped;
 }
 
-function stripLegacyImageToolOutputForModel(output: unknown): unknown {
-  if (Array.isArray(output)) {
-    return output.map(stripLegacyImageToolOutputForModel);
-  }
-  if (!isRecord(output)) {
-    return output;
-  }
-
-  const images = output.images;
-  const isLegacyImageToolSuccess = output.success === true && Array.isArray(images);
-  const record: Record<string, unknown> = isLegacyImageToolSuccess
-    ? {
-        ...output,
-        images: images.map(stripThumbnailFromLegacyImage),
-        ...(isRecord(output.source) ? { source: stripResolvedSourcePath(output.source) } : {}),
-      }
-    : output;
-
-  const stripped: Record<string, unknown> = {};
-  for (const [key, value] of Object.entries(record)) {
-    stripped[key] =
-      isLegacyImageToolSuccess && key === "images"
-        ? value
-        : stripLegacyImageToolOutputForModel(value);
-  }
-  return stripped;
-}
-
 function withModelOnlyNotes(output: unknown, notes: string[] | undefined): unknown {
   return notes === undefined ? output : attachModelOnlyToolNotifications(output, notes);
 }
 
+/**
+ * The tool parts as projections of what a provider receives keep them (compaction sizing, memory
+ * harvesting): redactToolOutputsForModel, then the fields convertToModelMessages never reads,
+ * which a request therefore skips: no workflow run attachment (UI only), and each nested call's
+ * output as the model would see it.
+ */
 export function applyToolOutputRedaction(messages: MuxMessage[]): MuxMessage[] {
-  return messages.map((msg) => {
-    if (msg.role !== "assistant") return msg;
+  return redactToolOutputsForModel(messages).map((msg) =>
+    msg.role === "assistant"
+      ? {
+          ...msg,
+          parts: msg.parts.map((part) =>
+            part.type === "dynamic-tool"
+              ? redactNestedCalls(stripWorkflowRunAttachment(part))
+              : part
+          ),
+        }
+      : msg
+  );
+}
 
-    const newParts = msg.parts.map((part) => {
-      if (part.type !== "dynamic-tool") return part;
-      const providerPart = stripWorkflowRunAttachment(part);
-      if (providerPart.state !== "output-available") return providerPart;
+function redactNestedCalls(part: MuxToolPart): MuxToolPart {
+  if (part.state !== "output-available" || part.nestedCalls == null) return part;
+  const nestedCalls = part.nestedCalls.map((nestedCall) => {
+    if (nestedCall.state !== "output-available") {
+      return nestedCall;
+    }
+    const nestedOutputWithoutUiOnly = stripWorkflowRunRecordForModel(
+      nestedCall.toolName,
+      stripToolOutputUiOnly(nestedCall.output)
+    );
+    return {
+      ...nestedCall,
+      output: sanitizeUnknownForProviderOutput(
+        legacyImageToolOutputForModel(nestedCall.toolName, nestedOutputWithoutUiOnly)
+      ),
+    };
+  });
+  return { ...part, nestedCalls };
+}
+
+/** A call whose result the turn sent: the only part that holds an output. */
+type AnsweredToolPart = Extract<MuxToolPart, { state: "output-available" }>;
+
+/**
+ * Each tool output as the turn sent it to the model. A request needs no workflow run strip:
+ * convertToModelMessages never reads a tool part's `workflowRun`. Every row is copied: only
+ * assistant rows hold tool parts, so the others keep their parts.
+ */
+export function redactToolOutputsForModel(messages: MuxMessage[]): MuxMessage[] {
+  return messages.map((msg) => {
+    const newParts = msg.parts.map((anyPart) => {
+      // Only a dynamic-tool part has a `state` of output-available (a text, reasoning or file
+      // part has none), so this one test finds every answered call.
+      if ((anyPart as { state?: unknown }).state !== "output-available") return anyPart;
+      const part = anyPart as AnsweredToolPart;
 
       // The in-turn result carried these notes at its end, so the rebuild sends the same bytes.
-      const { modelOnlyNotifications, ...partWithoutNotes } = providerPart;
+      const { modelOnlyNotifications, ...partWithoutNotes } = part;
       const outputWithoutUiOnly = stripWorkflowRunRecordForModel(
-        providerPart.toolName,
-        stripToolOutputUiOnly(withModelOnlyNotes(providerPart.output, modelOnlyNotifications))
+        part.toolName,
+        stripToolOutputUiOnly(withModelOnlyNotes(part.output, modelOnlyNotifications))
       );
-      const sanitizedOutput = sanitizeUnknownForProviderOutput(
-        stripLegacyImageToolOutputForModel(outputWithoutUiOnly)
-      );
-      const nestedCalls = providerPart.nestedCalls?.map((nestedCall) => {
-        if (nestedCall.state !== "output-available") {
-          return nestedCall;
-        }
-        const nestedOutputWithoutUiOnly = stripWorkflowRunRecordForModel(
-          nestedCall.toolName,
-          stripToolOutputUiOnly(nestedCall.output)
-        );
-        return {
-          ...nestedCall,
-          output: sanitizeUnknownForProviderOutput(
-            stripLegacyImageToolOutputForModel(nestedOutputWithoutUiOnly)
-          ),
-        };
-      });
+      const strippedOutput = legacyImageToolOutputForModel(part.toolName, outputWithoutUiOnly);
+      // An MCP output stays raw here: the replay converts it with mcpToModelOutput first and
+      // sanitizes after, in the in-turn order (prepareMcpReplay).
+      const sanitizedOutput =
+        part.mcpServer != null ? strippedOutput : sanitizeUnknownForProviderOutput(strippedOutput);
       return {
         ...partWithoutNotes,
-        ...(nestedCalls ? { nestedCalls } : {}),
         output: sanitizedOutput,
+        // A thrown tool's error text is the result the model saw (see prepareMcpReplay): the
+        // same sanitizer as the in-turn error-text value, before the envelope neutralizer.
+        ...(part.errorText != null ? { errorText: sanitizeString(part.errorText) } : {}),
       };
     });
 

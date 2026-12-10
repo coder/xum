@@ -107,7 +107,10 @@ describe("applyToolOutputRedaction", () => {
     expect("workflowRun" in part).toBe(false);
   });
 
-  it("scrubs legacy image tool payloads before replaying history to providers", () => {
+  // The removed image tools' toModelOutput sent their result without thumbnails and the resolved
+  // source path, so their own result replays that way. code_execution has no toModelOutput: its
+  // copy of a nested call's result went out whole and replays whole (requestPrefixParity.oracle.ts).
+  it("scrubs a removed image tool's own result and keeps another tool's copy as sent", () => {
     const imageResult = {
       success: true,
       model: "openai:gpt-image-2",
@@ -174,22 +177,7 @@ describe("applyToolOutputRedaction", () => {
 
     expect(part.output).toEqual({
       success: true,
-      toolCalls: [
-        {
-          toolName: "image_generate",
-          result: {
-            success: true,
-            model: "openai:gpt-image-2",
-            prompt: "square",
-            requestedCount: 1,
-            source: {
-              path: "/tmp/source.png",
-              sizeBytes: 100,
-            },
-            images: [{ path: "/tmp/image.png", filename: "image.png", mediaType: "image/png" }],
-          },
-        },
-      ],
+      toolCalls: [{ toolName: "image_generate", result: imageResult }],
     });
     expect(part.nestedCalls?.[0]?.output).toEqual({
       success: true,
@@ -276,7 +264,7 @@ describe("applyToolOutputRedaction", () => {
     expect(bashPart.output).toEqual({ success: true, run: "value preserved" });
   });
 
-  it("sanitizes binary-like provider output strings for top-level and nested tools", () => {
+  it("escapes stray control characters in provider output strings for top-level and nested tools", () => {
     const messages: MuxMessage[] = [
       {
         id: "assistant-1",
@@ -317,15 +305,13 @@ describe("applyToolOutputRedaction", () => {
 
     const output = part.output as { success?: unknown; error?: unknown };
     expect(output.success).toBe(false);
-    expect(output.error).not.toBe("Invalid JSON response: \u001b\u0000\ufffdpayload");
-    expect(output.error).toEqual(expect.stringContaining("nul=1"));
+    expect(output.error).toBe("Invalid JSON response: \\u{1b}\\u{0}\ufffdpayload");
 
     const nestedOutput = part.nestedCalls?.[0]?.output as
       | { success?: unknown; error?: unknown }
       | undefined;
     expect(nestedOutput?.success).toBe(false);
-    expect(nestedOutput?.error).not.toBe("Nested bad body \u0000");
-    expect(nestedOutput?.error).toEqual(expect.stringContaining("nul=1"));
+    expect(nestedOutput?.error).toBe("Nested bad body \\u{0}");
   });
 
   it("replays long tool output strings in full for top-level and nested tools", () => {

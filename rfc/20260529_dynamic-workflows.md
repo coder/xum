@@ -661,7 +661,7 @@ These should be resolved during implementation planning, not before this RFC can
 4. Exact child-task prompt/report-tool injection for output schemas.
 5. Exact lifecycle for cleaning old scratch workflow definitions and old run journals.
 6. Exact default built-in deep research script and structured output schema.
-7. Exact migration behavior if a workflow definition changes while an old run is resumable.
+7. Exact migration behavior if a workflow definition changes while an old run is resumable. Resolved: a run resumes its own stored source snapshot. `workflow_resume` can replace that snapshot with a corrected script; steps then replay by id and input hash, and changed steps run anew.
 
 ## Evidence Map
 

@@ -28,7 +28,10 @@ import type {
   WorkspaceTurnManager,
   WorkspaceTurnWaitResult,
 } from "@/node/services/workspaceTurnManager";
-import { WORKFLOW_CHECKPOINT_RETRY_ERROR_MESSAGE } from "@/common/utils/workflowRetryEligibility";
+import {
+  WORKFLOW_CHECKPOINT_RETRY_ERROR_MESSAGE,
+  describeFailedWorkflowRunRecovery,
+} from "@/common/utils/workflowRetryEligibility";
 
 const mockToolCallOptions: ToolExecutionOptions<unknown> = {
   toolCallId: "test-call-id",
@@ -1722,7 +1725,7 @@ describe("task_await tool", () => {
     expect(workflowResult.results[0]?.error).toContain("retry_from_checkpoint");
   });
 
-  it("does not show checkpoint retry guidance for ordinary failed workflow runs", async () => {
+  it("reports an ordinary failed workflow run with its steps and how to continue it", async () => {
     using tempDir = new TestTempDir("test-task-await-tool-workflow-ordinary-failed");
     const baseConfig = {
       ...createTestToolConfig(tempDir.path, { workspaceId: "parent-workspace" }),
@@ -1789,7 +1792,7 @@ describe("task_await tool", () => {
         {
           status: "error",
           taskId: "wfr_demo",
-          error: "boom",
+          error: `boom ${describeFailedWorkflowRunRecovery(failedRun)}`,
           elapsed_ms: 5000,
           workflow: {
             name: "demo",

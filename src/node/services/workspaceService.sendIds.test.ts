@@ -349,7 +349,7 @@ describe("idempotent sends (real host)", () => {
     expect((await h.userRows()).map((row) => row.text)).toEqual(["first", "two"]);
   });
 
-  test("a queued [/compact, follow-up] batch whose /compact was accepted elsewhere is refused whole, never sent as a compaction", async () => {
+  test("a queued /compact accepted elsewhere is never sent again, and the send typed behind it runs as its own turn", async () => {
     const h = await createStack();
     await h.startBusyTurn("first");
     const compactMetadata = { type: "compaction-request", rawCommand: "/compact", parsed: {} };
@@ -388,10 +388,15 @@ describe("idempotent sends (real host)", () => {
       }
     );
     await h.endStream();
-    await h.until(() => h.session.getHeldInputs().length === 1, "the refused batch to be held");
-    // No row for the follow-up, and nothing streamed it as a compaction request.
-    expect((await h.userRows()).map((row) => row.text)).toEqual(["first", "/compact"]);
-    expect(h.streamCalls()).toBe(1);
+    // The follow-up is its own queued turn, not part of the compaction request, and the
+    // /compact's accepted id covers its queued copy.
+    await h.until(() => h.streamCalls() === 2, "the follow-up to dispatch");
+    expect(h.session.getHeldInputs()).toEqual([]);
+    expect(await h.userRows()).toEqual([
+      { text: "first", sendIds: [expect.any(String)] },
+      { text: "/compact", sendIds: ["c1"] },
+      { text: "follow-up", sendIds: ["c2"] },
+    ]);
   });
 
   test("a client id repeated while queued is queued once; under another payload it is held as a conflict", async () => {

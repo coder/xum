@@ -131,6 +131,11 @@ import {
   type PromptCacheTurnScope,
 } from "@/node/services/promptCachePrefixMonitor";
 import {
+  canPricePromptCache,
+  isPromptCacheKeepWarmOn,
+} from "@/node/services/promptCacheKeepWarm/createPromptCacheKeepWarm";
+import type { PromptCacheKeepWarm } from "@/node/services/promptCacheKeepWarm/promptCacheKeepWarm";
+import {
   isSessionTapeReplayMode,
   SESSION_TAPE_REPLAY_READ_ONLY_MESSAGE,
 } from "@/node/services/sessionTapes/sessionTapeReplaySource";
@@ -141,8 +146,7 @@ import {
   getExplicitGatewayPrefix as getExplicitGatewayProvider,
   normalizeToCanonical,
 } from "@/common/utils/ai/models";
-import type { AnthropicCacheTtl } from "@/common/utils/ai/cacheStrategy";
-import { isDeferLoadingTool } from "@/common/utils/tools/toolCatalog";
+import { parseAnthropicCacheTtl, type AnthropicCacheTtl } from "@/common/utils/ai/cacheStrategy";
 import { resolveXumEnvironmentValue } from "@/common/compat/legacyMux";
 import { XUM_APP_ATTRIBUTION_TITLE, XUM_APP_ATTRIBUTION_URL } from "@/constants/appAttribution";
 import { TYPESAFE_PROVIDER_KEY } from "@/constants/autoModelRouting";
@@ -153,23 +157,9 @@ import {
   resolveTypeSafeCredentials,
   type ProviderRequirementError,
 } from "@/node/utils/providerRequirements";
-import { EnvHttpProxyAgent, type Dispatcher } from "undici";
-import { guardAgainstBrotliResponses } from "@/node/utils/network/brotliResponseGuard";
+import type { Dispatcher } from "undici";
+import { providerDispatcher } from "@/node/utils/network/providerDispatcher";
 import packageJson from "../../../package.json";
-
-// ---------------------------------------------------------------------------
-// Undici agent with unlimited timeouts for AI streaming requests.
-// Safe because users control cancellation via AbortSignal from the UI.
-// Uses EnvHttpProxyAgent to automatically respect HTTP_PROXY, HTTPS_PROXY,
-// and NO_PROXY environment variables for debugging/corporate network support.
-// ---------------------------------------------------------------------------
-
-const unlimitedTimeoutAgent = guardAgainstBrotliResponses(
-  new EnvHttpProxyAgent({
-    bodyTimeout: 0, // No timeout - prevents BodyTimeoutError on long reasoning pauses
-    headersTimeout: 0, // No timeout for headers
-  })
-);
 
 // Extend RequestInit with undici-specific dispatcher property (Node.js only)
 type RequestInitWithDispatcher = RequestInit & { dispatcher?: Dispatcher };
@@ -272,7 +262,7 @@ const defaultFetchWithUnlimitedTimeout = (async (
   const requestInit: RequestInitWithDispatcher = {
     ...(init ?? {}),
     headers,
-    dispatcher: unlimitedTimeoutAgent,
+    dispatcher: providerDispatcher,
   };
   return fetch(input, requestInit);
 }) as typeof fetch;
@@ -392,19 +382,35 @@ function readChatServiceTier(
 }
 
 /**
- * Anthropic `speed` for a model that supports Fast mode: pinned from the chat's pick (else the
- * provider preference), and like the OpenAI tier, a mid-turn pick applies to the next call.
- * None when the caller opts out (refusal-fallback hops): see CreateModelOptions.
+ * Whether the route's request is built by @ai-sdk/anthropic, the only SDK here that sends
+ * `speed`: a Coder instance on the Anthropic wire, a custom anthropic-messages provider, or the
+ * built-in anthropic provider at any base URL.
+ */
+function buildsWithAnthropicSdk(route: {
+  isCoderGatewayModel: boolean;
+  coderWire: { origin: string } | null;
+  customProviderType: string | null;
+  providerName: string;
+}): boolean {
+  if (route.isCoderGatewayModel) return route.coderWire?.origin === "anthropic";
+  if (route.customProviderType !== null) return route.customProviderType === "anthropic-messages";
+  return route.providerName === "anthropic";
+}
+
+/**
+ * Anthropic `speed` for a model that supports Fast mode: pinned from the pick of the chat, task or
+ * sub-agent, and like the OpenAI tier, a mid-turn pick applies to the next call. Without a pick
+ * there is no Fast: the old provider-wide `anthropic.speed` default reached every route and
+ * background call (titles, helpers), which an endpoint without Fast mode then rejected, so it is
+ * no longer read. None when the caller opts out (refusal-fallback hops): see CreateModelOptions.
  */
 function resolveAnthropicFastMode(
   chatServiceTier: ServiceTier | undefined,
-  providerSpeed: unknown,
   opts: Pick<CreateModelOptions, "getServiceTierOverride" | "withoutAnthropicFastMode"> | undefined
 ): { defaults: { speed?: "fast" }; liveOverrides?: () => { speed?: "fast" } } | undefined {
   if (opts?.withoutAnthropicFastMode === true) return undefined;
   const getServiceTierOverride = opts?.getServiceTierOverride;
-  const pinned =
-    chatServiceTier != null ? chatServiceTier === "priority" : providerSpeed === "fast";
+  const pinned = chatServiceTier === "priority";
   if (getServiceTierOverride == null) return pinned ? { defaults: { speed: "fast" } } : undefined;
   return {
     defaults: pinned ? { speed: "fast" } : {},
@@ -954,65 +960,71 @@ if (typeof globalFetchWithExtras.certificate === "function") {
 // Fetch wrappers
 // ---------------------------------------------------------------------------
 
-function mergeAnthropicCacheControl(
-  existing: unknown,
-  cacheTtl?: AnthropicCacheTtl | null
-): Record<string, string> {
-  const merged: Record<string, string> = { type: "ephemeral" };
-
-  if (typeof existing === "object" && existing !== null) {
-    const existingRecord = existing as Record<string, unknown>;
-    if (typeof existingRecord.type === "string") {
-      merged.type = existingRecord.type;
-    }
-    if (typeof existingRecord.ttl === "string") {
-      merged.ttl = existingRecord.ttl;
-    }
-  }
-
-  if (cacheTtl) {
-    merged.ttl = cacheTtl;
-  }
-
-  return merged;
-}
-
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null;
 }
 
-/** Anthropic wire form (`defer_loading`) or AI SDK prompt form (providerOptions). */
-function isWireDeferLoadingTool(tool: Record<string, unknown>): boolean {
-  return tool.defer_loading === true || isDeferLoadingTool(tool);
+/** A block of a Messages API body that can hold a cache marker. */
+interface AnthropicWireBlock {
+  cache_control?: unknown;
+  content?: unknown;
+  defer_loading?: unknown;
 }
 
 /**
- * Visits every entry of the request body that can hold a cache marker: system/message/tool
- * entries and their nested content parts (tool_result content included), with the entry's
- * prompt-form providerOptions.anthropic record when it has one.
+ * The Messages API body @ai-sdk/anthropic sends. Any other shape throws while it is marked, and
+ * the wrapper forwards it unchanged.
+ */
+interface AnthropicMessagesBody {
+  [key: string]: unknown;
+  cache_control?: unknown;
+  tools?: AnthropicWireBlock[];
+  system?: AnthropicWireBlock[];
+  messages: Array<{ content: AnthropicWireBlock[] }>;
+}
+
+/** Anthropic's one marker shape: "`ephemeral` is the only supported cache type". */
+interface AnthropicCacheMarker {
+  type: "ephemeral";
+  /** None takes Anthropic's 5m default (JSON drops an undefined ttl). */
+  ttl: AnthropicCacheTtl | undefined;
+}
+
+/**
+ * The marker for a block that holds `existing`: the request's TTL, else a TTL Anthropic accepts
+ * that the block already had, so a second pass over the wrapper's own body changes nothing.
+ * Nothing else of an upstream marker survives.
+ */
+function anthropicCacheMarker(
+  existing: unknown,
+  cacheTtl: AnthropicCacheTtl | undefined
+): AnthropicCacheMarker {
+  return {
+    type: "ephemeral",
+    ttl: cacheTtl ?? parseAnthropicCacheTtl(isRecord(existing) ? existing.ttl : undefined),
+  };
+}
+
+/**
+ * Visits every block of the body that can hold a cache marker: the tools, the system blocks,
+ * the messages' content blocks and their nested content (a tool_result's).
  */
 function forEachAnthropicCacheMarkerHolder(
-  json: Record<string, unknown>,
-  visit: (record: Record<string, unknown>, anthropicOptions?: Record<string, unknown>) => void
+  json: AnthropicMessagesBody,
+  visit: (holder: AnthropicWireBlock) => void
 ): void {
-  const visitEntry = (entry: unknown): void => {
-    if (!isRecord(entry) || Array.isArray(entry)) {
-      return;
-    }
-    const providerOptions = entry.providerOptions;
-    const anthropicOptions = isRecord(providerOptions) ? providerOptions.anthropic : undefined;
-    visit(entry, isRecord(anthropicOptions) ? anthropicOptions : undefined);
+  const visitEntry = (entry: AnthropicWireBlock): void => {
+    visit(entry);
     if (Array.isArray(entry.content)) {
-      for (const part of entry.content) {
+      for (const part of entry.content as AnthropicWireBlock[]) {
         visitEntry(part);
       }
     }
   };
 
-  for (const key of ["system", "messages", "prompt", "tools"]) {
-    const value = json[key];
-    if (Array.isArray(value)) {
-      for (const entry of value) {
+  for (const entries of [json.tools, json.system, json.messages]) {
+    if (Array.isArray(entries)) {
+      for (const entry of entries) {
         visitEntry(entry);
       }
     }
@@ -1020,34 +1032,53 @@ function forEachAnthropicCacheMarkerHolder(
 }
 
 /**
- * Remove every cache marker the request pipeline may have serialized:
- * `cache_control` on system/message/tool entries and nested content parts,
- * plus prompt-form providerOptions.anthropic.cacheControl. ZDR enforcement
- * happens HERE, at the wire, so no upstream eligibility check is load-bearing
- * for the global anthropic disableBetaFeatures flag.
+ * Remove every cache marker the request pipeline may have serialized. ZDR
+ * enforcement happens HERE, at the wire, so no upstream eligibility check is
+ * load-bearing for the global anthropic disableBetaFeatures flag.
  */
-function stripAnthropicCacheControlMarkers(json: Record<string, unknown>): void {
-  forEachAnthropicCacheMarkerHolder(json, (record, anthropicOptions) => {
-    delete record.cache_control;
-    if (anthropicOptions) delete anthropicOptions.cacheControl;
+function stripAnthropicCacheControlMarkers(json: AnthropicMessagesBody): void {
+  forEachAnthropicCacheMarkerHolder(json, (holder) => {
+    delete holder.cache_control;
   });
 }
 
 /**
- * Puts one TTL on every existing cache marker. Anthropic rejects a request whose ttl=1h marker
- * follows a ttl=5m one (order: tools, system, messages), so a marker serialized upstream with
- * another TTL (a per-model extra, a continuous-compaction prefix) must not keep it. An identical
- * prefix still reads its cache entry across a TTL change, so this costs no cache hit.
+ * Puts the request's TTL on every existing cache marker, in Anthropic's one marker shape.
+ * Anthropic rejects a request whose ttl=1h marker follows a ttl=5m one (order: tools, system,
+ * messages), so a marker serialized upstream with another TTL (a per-model extra, a
+ * continuous-compaction prefix) must not keep it. An identical prefix still reads its cache
+ * entry across a TTL change, so this costs no cache hit.
  */
-function setAnthropicCacheMarkerTtl(json: Record<string, unknown>, cacheTtl: AnthropicCacheTtl) {
-  const retag = (holder: Record<string, unknown>, key: string) => {
-    if (isRecord(holder[key])) holder[key] = mergeAnthropicCacheControl(holder[key], cacheTtl);
-  };
-  retag(json, "cache_control");
-  forEachAnthropicCacheMarkerHolder(json, (record, anthropicOptions) => {
-    retag(record, "cache_control");
-    if (anthropicOptions) retag(anthropicOptions, "cacheControl");
+function setAnthropicCacheMarkerTtl(
+  json: AnthropicMessagesBody,
+  cacheTtl: AnthropicCacheTtl | undefined
+) {
+  forEachAnthropicCacheMarkerHolder(json, (holder) => {
+    if (holder.cache_control !== undefined) {
+      holder.cache_control = anthropicCacheMarker(holder.cache_control, cacheTtl);
+    }
   });
+}
+
+/**
+ * Adds the wrapper's own markers: the last non-deferred tool (caches all tool definitions) and
+ * the newest block, the last message's last block (caches the entire conversation).
+ */
+function injectAnthropicCacheMarkers(
+  json: AnthropicMessagesBody,
+  cacheTtl: AnthropicCacheTtl | undefined
+) {
+  const tools = json.tools ?? [];
+  const lastTool = tools.findLast((tool) => tool.defer_loading !== true);
+  if (lastTool) lastTool.cache_control = anthropicCacheMarker(lastTool.cache_control, cacheTtl);
+  // Anthropic rejects cache_control on a defer_loading tool (#5262), so none may keep one, even a
+  // marker the tool kept from before tool search deferred it.
+  for (const tool of tools) {
+    if (tool.defer_loading === true) delete tool.cache_control;
+  }
+  const lastMessage = json.messages[json.messages.length - 1];
+  const newest = lastMessage.content[lastMessage.content.length - 1];
+  newest.cache_control = anthropicCacheMarker(newest.cache_control, cacheTtl);
 }
 
 type AnthropicCacheTtlSource =
@@ -1056,27 +1087,66 @@ type AnthropicCacheTtlSource =
   | undefined
   | (() => AnthropicCacheTtl | null | undefined);
 
-/** The last wire-shaping step: strip every marker (ZDR), or put the TTL on every marker. */
+/**
+ * The last wire-shaping step: strip every marker (ZDR), or add the wrapper's markers and put
+ * the TTL on every marker.
+ *
+ * The body never keeps a top-level cache_control. The SDK sends a providerOptions extra's
+ * `cacheControl` (providers.jsonc modelParameters) there, Anthropic counts it as one of the 4
+ * breakpoints, and from a turn's second step on the explicit markers use all 4 (#3112: "A
+ * maximum of 4 blocks with cache_control may be provided. Found 5."). Its TTL stays the
+ * request's when no other is set, as getAnthropicCacheTtl reads it for the helpers' markers.
+ */
 function finalizeAnthropicCacheMarkers(
-  json: Record<string, unknown>,
+  json: AnthropicMessagesBody,
   injectCacheControl: boolean,
   cacheTtlSource: AnthropicCacheTtlSource
 ): void {
+  const extra = json.cache_control;
+  delete json.cache_control;
   if (!injectCacheControl) {
     stripAnthropicCacheControlMarkers(json);
     return;
   }
-  const cacheTtl = typeof cacheTtlSource === "function" ? cacheTtlSource() : cacheTtlSource;
-  if (cacheTtl) setAnthropicCacheMarkerTtl(json, cacheTtl);
+  const cacheTtl =
+    (typeof cacheTtlSource === "function" ? cacheTtlSource() : cacheTtlSource) ??
+    parseAnthropicCacheTtl(isRecord(extra) ? extra.ttl : undefined);
+  injectAnthropicCacheMarkers(json, cacheTtl);
+  setAnthropicCacheMarkerTtl(json, cacheTtl);
 }
 
 /** The running agent's TTL wins over the configured one, read per request (see CreateModelOptions). */
-function wireAnthropicCacheTtl(
+export function wireAnthropicCacheTtl(
   configured: AnthropicCacheTtl | undefined,
   opts: CreateModelOptions | undefined
 ): AnthropicCacheTtlSource {
   const getOverride = opts?.getAnthropicCacheTtlOverride;
   return getOverride ? () => getOverride() ?? configured : configured;
+}
+
+/**
+ * The Anthropic request body with Xum's cache markers, or undefined when the wrapper must forward
+ * the request unchanged: not a POST with a JSON body, or a body that is not a Messages API body.
+ * When injectCacheControl is false (beta features disabled), existing markers are STRIPPED
+ * instead (see stripAnthropicCacheControlMarkers).
+ */
+function markAnthropicCacheBody(
+  init: RequestInit,
+  injectCacheControl: boolean,
+  cacheTtl: AnthropicCacheTtlSource
+): AnthropicMessagesBody | undefined {
+  // Only modify POST requests with JSON body
+  if (init.method?.toUpperCase() !== "POST" || typeof init.body !== "string") {
+    return undefined;
+  }
+  try {
+    const json = JSON.parse(init.body) as AnthropicMessagesBody;
+    finalizeAnthropicCacheMarkers(json, injectCacheControl, cacheTtl);
+    return json;
+  } catch {
+    // A body that is not a Messages API body cannot be marked; forward it unchanged.
+    return undefined;
+  }
 }
 
 /**
@@ -1149,14 +1219,8 @@ async function fetchRecordingPromptCacheWire(
  * Wrap fetch to normalize Anthropic cache_control directly on the final request body.
  *
  * This keeps routed Anthropic payloads aligned with Xum's manual cache markers
- * and lets a higher-level cacheTtl override win at the last wire-shaping step.
- *
- * Injects cache_control on:
- * 1. Last non-deferred tool (caches all tool definitions)
- * 2. Last message's last content part (caches entire conversation)
- *
- * When injectCacheControl is false (beta features disabled), existing markers
- * are STRIPPED instead (see stripAnthropicCacheControlMarkers).
+ * and lets a higher-level cacheTtl override win at the last wire-shaping step
+ * (see markAnthropicCacheBody).
  */
 export function wrapFetchWithAnthropicCacheControl(
   baseFetch: typeof fetch,
@@ -1183,75 +1247,17 @@ export function wrapFetchWithAnthropicCacheControl(
     input: Parameters<typeof fetch>[0],
     init?: Parameters<typeof fetch>[1]
   ): Promise<Response> => {
-    // Only modify POST requests with JSON body
-    if (init?.method?.toUpperCase() !== "POST" || typeof init?.body !== "string") {
+    if (init === undefined) {
       return baseFetch(input, init);
     }
-
-    let json: Record<string, unknown>;
-    let newBody: string;
-    try {
-      json = JSON.parse(init.body) as Record<string, unknown>;
-
-      // Inject cache_control on the last non-deferred tool if tools array exists.
-      // If the SDK already populated cache_control, preserve it (the final pass
-      // sets a configured TTL on every marker). Anthropic rejects
-      // cache_control on a defer_loading tool (#5262), so none may keep one.
-      if (injectCacheControl && Array.isArray(json.tools) && json.tools.length > 0) {
-        const tools = json.tools.filter(isRecord);
-        for (const tool of tools) {
-          if (isWireDeferLoadingTool(tool)) delete tool.cache_control;
-        }
-        const lastTool = tools.findLast((tool) => !isWireDeferLoadingTool(tool));
-        if (lastTool) {
-          lastTool.cache_control = mergeAnthropicCacheControl(lastTool.cache_control);
-        }
-      }
-
-      // Inject cache_control on last message's last content part
-      // This caches the entire conversation
-      // Handle both formats:
-      // - Direct Anthropic provider: json.messages (Anthropic API format)
-      // - AI SDK prompt form: json.prompt
-      const messages =
-        injectCacheControl && Array.isArray(json.messages)
-          ? json.messages
-          : injectCacheControl && Array.isArray(json.prompt)
-            ? json.prompt
-            : null;
-
-      if (messages && messages.length >= 1) {
-        const lastMsg = messages[messages.length - 1] as Record<string, unknown>;
-
-        // For the prompt form: add providerOptions.anthropic.cacheControl at message level
-        // (that schema is validated strictly and has no raw cache_control on messages)
-        if (Array.isArray(json.prompt)) {
-          const providerOpts = (lastMsg.providerOptions ?? {}) as Record<string, unknown>;
-          const anthropicOpts = (providerOpts.anthropic ?? {}) as Record<string, unknown>;
-          anthropicOpts.cacheControl = mergeAnthropicCacheControl(anthropicOpts.cacheControl);
-          providerOpts.anthropic = anthropicOpts;
-          lastMsg.providerOptions = providerOpts;
-        }
-
-        // For direct Anthropic: add cache_control to last content part
-        const content = lastMsg.content;
-        if (Array.isArray(content) && content.length > 0) {
-          const lastPart = content[content.length - 1] as Record<string, unknown>;
-          lastPart.cache_control = mergeAnthropicCacheControl(lastPart.cache_control);
-        }
-      }
-
-      finalizeAnthropicCacheMarkers(json, injectCacheControl, cacheTtl);
-
-      // Update body with modified JSON
-      newBody = JSON.stringify(json);
-    } catch {
-      // If JSON parsing fails we can't touch the body; forward unchanged.
+    const json = markAnthropicCacheBody(init, injectCacheControl, cacheTtl);
+    if (json === undefined) {
       return baseFetch(input, init);
     }
+    const newBody = JSON.stringify(json);
     const outHeaders = new Headers(init.headers);
     outHeaders.delete("content-length"); // Body size changed
-    // Outside the try above: a rejected dispatch must not be re-sent unchanged.
+    // After the body is built: a rejected dispatch must not be re-sent unchanged.
     const response = await fetchRecordingPromptCacheWire(
       baseFetch,
       input,
@@ -1611,13 +1617,6 @@ export function classifyCopilotInitiator(body: string | null | undefined): "user
   }
 }
 
-function parseAnthropicCacheTtl(value: unknown): AnthropicCacheTtl | undefined {
-  if (value === "5m" || value === "1h") {
-    return value;
-  }
-  return undefined;
-}
-
 const CODEX_ALLOWED_PARAMS = new Set([
   "model",
   "input",
@@ -1830,6 +1829,14 @@ function formatCustomProviderRequirementError(
 export interface OauthServiceBindings {
   codexOauthService?: CodexOauthService;
   coderOauthService?: CoderOauthService;
+  /** Prompt-cache keep-warm, wired after construction like the OAuth services. */
+  promptCacheKeepWarm?: PromptCacheKeepWarm;
+}
+
+/** The TTL an Anthropic wire's markers carry when the request leaves (5m unless one is set). */
+function wireCacheTtl(source: AnthropicCacheTtlSource): AnthropicCacheTtl {
+  // mutation-equivalent: a TTL is "5m", "1h" or nullish, so ?? and || agree
+  return (typeof source === "function" ? source() : source) ?? "5m";
 }
 
 /** Success payload of {@link ProviderModelFactory.resolveAndCreateModel}. */
@@ -2000,12 +2007,78 @@ export class ProviderModelFactory {
     this.providersConfigStore = providersConfigStore ?? new ProvidersConfigStore(config.rootDir);
   }
 
-  /** A chat turn's prompt-cache scope (see PromptCachePrefixMonitor.createTurnScope). */
+  /**
+   * A chat turn's prompt-cache scope (see PromptCachePrefixMonitor.createTurnScope). A
+   * compaction also drops the workspace's keep-warm prefix: the summary replaces it.
+   */
   createPromptCacheTurnScope(
     workspaceId: string,
     recorder: TimelineRecorder
   ): PromptCacheTurnScope {
-    return this.promptCachePrefixMonitor.createTurnScope(workspaceId, recorder);
+    return this.promptCachePrefixMonitor.createTurnScope(workspaceId, recorder, () =>
+      this.oauthServices?.promptCacheKeepWarm?.forget(workspaceId)
+    );
+  }
+
+  /**
+   * The inner fetch of an Anthropic chat wire, with its requests captured for prompt-cache
+   * keep-warm while the model's providers config has it on (`keepWarmOn`): chat turns only (a
+   * prompt-cache scope), with cache markers, on a model Xum can price (the spend cap needs
+   * prices). A refresh goes through the same fetch, so a route that sets fresh auth per call
+   * (Coder) sets it on refreshes too, and it moves the prefix monitor's baseline to its start.
+   */
+  private keepWarmFetch(
+    baseFetch: typeof fetch,
+    opts: CreateModelOptions | undefined,
+    identity: Omit<PromptCacheRouteIdentity, "endpoint">,
+    cacheTtl: AnthropicCacheTtlSource,
+    injectCacheControl: boolean,
+    keepWarmOn: boolean
+  ): typeof fetch {
+    const keepWarm = this.oauthServices?.promptCacheKeepWarm;
+    const scope = opts?.promptCacheScope;
+    if (
+      keepWarm == null ||
+      scope == null ||
+      !injectCacheControl ||
+      !keepWarmOn ||
+      !canPricePromptCache(identity.modelString)
+    ) {
+      return baseFetch;
+    }
+    return keepWarm.wrapFetch(baseFetch, {
+      workspaceId: scope.workspaceId,
+      route: identity.route,
+      modelString: identity.modelString,
+      scope,
+      ttl: () => wireCacheTtl(cacheTtl),
+      refreshFetch: this.refreshFetch(baseFetch, scope.workspaceId, identity),
+    });
+  }
+
+  /** The wire's fetch for refreshes: an accepted one moves the monitor's baseline to its start. */
+  private refreshFetch(
+    baseFetch: typeof fetch,
+    workspaceId: string,
+    identity: Omit<PromptCacheRouteIdentity, "endpoint">
+  ): typeof fetch {
+    const monitor = this.promptCachePrefixMonitor;
+    const refreshFn = async (
+      input: Parameters<typeof fetch>[0],
+      init?: Parameters<typeof fetch>[1]
+    ): Promise<Response> => {
+      const startedAt = Date.now();
+      const response = await baseFetch(input, init);
+      if (response.ok) {
+        monitor.refreshed(
+          workspaceId,
+          { ...identity, endpoint: requestEndpoint(requestUrlOf(input)) },
+          startedAt
+        );
+      }
+      return response;
+    };
+    return Object.assign(refreshFn, baseFetch) as typeof fetch;
   }
 
   /**
@@ -2285,6 +2358,8 @@ export class ProviderModelFactory {
           muxProviderOptions?.anthropic?.cacheTtl ?? configAnthropicCacheTtl,
           opts
         );
+        // Like cacheTtl, the anthropic entry's keep-warm setting governs every Anthropic route.
+        const promptCacheKeepWarmOn = isPromptCacheKeepWarmOn(providersConfig);
 
         // Capture the chat's speed before non-OpenAI routes strip the OpenAI tier below.
         const chatServiceTier = readChatServiceTier(
@@ -2349,18 +2424,23 @@ export class ProviderModelFactory {
           };
         }
 
-        // Anthropic Fast mode is a first-party-API-only beta. Pin it at creation
-        // like the OpenAI tier so fallbacks and headless callers cannot drift, and
-        // never send `speed` where it is unsupported (the API rejects it).
+        // Anthropic Fast mode goes on every route this factory builds with @ai-sdk/anthropic,
+        // whatever endpoint it reaches: the endpoint answers for itself (anthropicFastMode.ts).
+        // Pin it at creation like the OpenAI tier so fallbacks and headless callers cannot
+        // drift. Other wires never carry `speed`.
         const anthropicFastModeSupported =
-          providerName === "anthropic" &&
-          !providerIsCustom &&
+          buildsWithAnthropicSdk({
+            isCoderGatewayModel,
+            coderWire,
+            customProviderType,
+            providerName,
+          }) &&
           muxProviderOptions?.anthropic?.disableBetaFeatures !== true &&
           anthropicFastModeAvailable(modelString, {
             providersConfig: self.providerService.getConfig(providersConfig),
           });
         anthropicFastMode = anthropicFastModeSupported
-          ? resolveAnthropicFastMode(chatServiceTier, providersConfig.anthropic?.speed, opts)
+          ? resolveAnthropicFastMode(chatServiceTier, opts)
           : undefined;
 
         // OpenAI-specific: merge global store setting into muxProviderOptions.
@@ -2464,7 +2544,14 @@ export class ProviderModelFactory {
                 apiKey: isolatedApiKey,
                 headers: { ...muxAttributionHeaders },
                 fetch: wrapFetchWithAnthropicCacheControl(
-                  customAdapterFetch,
+                  self.keepWarmFetch(
+                    customAdapterFetch,
+                    opts,
+                    customRoute,
+                    effectiveAnthropicCacheTtl,
+                    !disableBeta,
+                    promptCacheKeepWarmOn
+                  ),
                   effectiveAnthropicCacheTtl,
                   {
                     injectCacheControl: !disableBeta,
@@ -2514,7 +2601,14 @@ export class ProviderModelFactory {
           const anthropicRoute = { route: "anthropic", modelString };
           // Wrap for cache_control normalization; skip injection when beta features are off.
           const fetchWithCacheControl = wrapFetchWithAnthropicCacheControl(
-            baseFetch,
+            self.keepWarmFetch(
+              baseFetch,
+              opts,
+              anthropicRoute,
+              effectiveAnthropicCacheTtl,
+              !disableBeta,
+              promptCacheKeepWarmOn
+            ),
             effectiveAnthropicCacheTtl,
             {
               injectCacheControl: !disableBeta,
@@ -3285,7 +3379,14 @@ export class ProviderModelFactory {
             // Same cache_control normalization as direct Anthropic:
             // the bridge forwards origin-shaped payloads to the real Anthropic API.
             const providerFetch = wrapFetchWithAnthropicCacheControl(
-              coderFetch,
+              self.keepWarmFetch(
+                coderFetch,
+                opts,
+                coderRoute,
+                effectiveAnthropicCacheTtl,
+                !disableBeta,
+                promptCacheKeepWarmOn
+              ),
               effectiveAnthropicCacheTtl,
               {
                 injectCacheControl: !disableBeta,

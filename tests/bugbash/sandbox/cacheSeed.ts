@@ -9,7 +9,9 @@
  *   show the entries and one `git add -A` would commit them.
  * - Container: the launcher sets BUGBASH_CACHE_DIR to `<output>/cache` (jobEnv). The output
  *   folder is a tmpfs that the export stream sends back, so the cache comes back to
- *   `<output>/cache` on the host. To warm the next run, copy those files into the seed folder.
+ *   `<output>/cache` on the host. To warm the next run, `bun tests/stories/summary.ts --next-seed
+ *   tests/stories/.e2e-cache-seed` replaces the seed with them. Copying new entries into an old
+ *   seed only grows it until checkSeed refuses it.
  * - e2e forks its workers with no argv, and each worker loads the config again, with the same
  *   env. So the cache dir comes by env (it is part of the config digest), and the seed copy
  *   (seedCacheDir) runs in every process but copies only once.

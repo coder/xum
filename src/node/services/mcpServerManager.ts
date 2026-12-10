@@ -534,7 +534,9 @@ export function wrapMCPTools(
             });
             appResultRecorded = true;
           }
-          if (scope && identity && options?.display) {
+          // Published with or without an identity: the snapshot also marks the part as an MCP
+          // call, so the next request replays this result as mcpToModelOutput converts it.
+          if (scope && options?.display) {
             const { display } = options;
             // A result that names its own identity also owns its artwork: a
             // response identity without icons stays unbranded instead of
@@ -565,7 +567,7 @@ export function wrapMCPTools(
           // here, not before every call, so a successful result's own identity
           // is still the first and only snapshot for its call.
           const scope = getExecutionScope(context);
-          if (!published && scope && options?.display?.identity) {
+          if (!published && scope && options?.display) {
             const snapshot = buildToolCallDisplay({
               connection: options.display.connection,
               identity: options.display.identity,
@@ -3149,9 +3151,6 @@ export class MCPServerManager {
 
     const result: MCPServerMap = {};
     for (const [name, info] of Object.entries(servers)) {
-      // Checkout-local overrides can be tracked by an untrusted contributor. They
-      // must not grant access to borrowed credentials without backend user enablement.
-      if (info.transport !== "stdio" && info.managed === "claude-design" && info.disabled) continue;
       // Workspace overrides take precedence
       if (enabledSet.has(name)) {
         // Explicitly enabled at workspace level (overrides project disabled)
@@ -4601,14 +4600,6 @@ export class MCPServerManager {
         continue;
       }
 
-      if (info.managed === "claude-design") {
-        signatureEntries[name] = {
-          transport: "http",
-          managed: info.managed,
-          generation: this.configService.claudeDesign.generation,
-        };
-        continue;
-      }
       // OAuth status affects whether we can attach authProvider during server start.
       // Include this (redacted) information in the signature so we retry starting
       // remote servers after a user logs in/out.
@@ -6942,9 +6933,6 @@ export class MCPServerManager {
         return { success: false, error: `Server "${trimmedName}" not found in configuration` };
       }
 
-      if (server.transport !== "stdio" && server.managed === "claude-design") {
-        return this.configService.claudeDesign.test();
-      }
       const testNamedServer = async (
         launch: Parameters<typeof runServerTest>[0]
       ): Promise<MCPTestResult> => {
@@ -8428,19 +8416,15 @@ export class MCPServerManager {
     workspaceId?: string
   ): Promise<MCPServerInstance | null> {
     const { headers } = resolveHeaders(info.headers, projectSecrets);
-    const design = info.managed === "claude-design" ? this.configService.claudeDesign : undefined;
-    const designGeneration = design?.generation;
 
     // Only attach authProvider when we have stored OAuth tokens for this server.
     // Passing an authProvider with no tokens can trigger user-interactive auth flows
     // on background MCP calls (undesirable).
-    const authProvider = design
-      ? undefined
-      : await this.mcpOauthService?.getAuthProviderForServer({
-          serverName: name,
-          serverUrl: info.url,
-          oauth: info.oauth,
-        });
+    const authProvider = await this.mcpOauthService?.getAuthProviderForServer({
+      serverName: name,
+      serverUrl: info.url,
+      oauth: info.oauth,
+    });
 
     if (signal.aborted) {
       return null;
@@ -8462,20 +8446,18 @@ export class MCPServerManager {
       }
     };
 
-    const transportBase = design
-      ? design.transport(headers)
-      : {
-          url: info.url,
-          headers,
-          ...(authProvider ? { authProvider } : {}),
-          ...this.insufficientScopeOption(info.url, authProvider),
-        };
+    const transportBase = {
+      url: info.url,
+      headers,
+      ...(authProvider ? { authProvider } : {}),
+      ...this.insufficientScopeOption(info.url, authProvider),
+    };
 
     const verdictKey = JSON.stringify(["remote", name, info.transport, info.url, headers ?? null]);
     // Read once per connect: the extension announcement and tool metadata stay consistent for
     // the connection's lifetime even if the experiment flips meanwhile.
     const appResultStore = this.mcpAppsStoreForConnect();
-    let prior = design ? { kind: "legacy" as const } : this.getCachedEraVerdict(verdictKey);
+    let prior = this.getCachedEraVerdict(verdictKey);
 
     // Connection initiation is fenced like a stdio spawn (see
     // launchUnderOverrideFence): the authenticated handshake must not start
@@ -8587,13 +8569,11 @@ export class MCPServerManager {
       }
     };
 
-    // Observe sibling shutdown throughout cold startup, including tools/list.
-    const unsubscribeStartupDesign = design?.onChange(cleanupStartupClient);
     try {
       try {
         client = await establishClient();
       } catch (error) {
-        if (prior === undefined || design) {
+        if (prior === undefined) {
           throw error;
         }
         // A cached verdict of either kind can go stale without a config
@@ -8664,7 +8644,6 @@ export class MCPServerManager {
         protocolVersion: activeClient.negotiatedProtocolVersion(),
       });
 
-      let unsubscribeDesign: (() => void) | undefined;
       const instance: MCPServerInstance = {
         name,
         identity,
@@ -8689,7 +8668,6 @@ export class MCPServerManager {
             }
           : {}),
         close: async () => {
-          unsubscribeDesign?.();
           // Mark closed first to prevent any new tool calls from being treated as
           // valid by higher-level caching logic.
           if (!clientClosed) {
@@ -8707,16 +8685,6 @@ export class MCPServerManager {
       };
 
       instanceRef.current = instance;
-      if (design) {
-        // Revalidate before publication even when filesystem notifications are unavailable.
-        await design.getStatus();
-        if (designGeneration !== design.generation) {
-          await instance.close();
-          return null;
-        }
-        unsubscribeDesign = design.onChange(() => instance.close());
-        design.markConnected(design.generation);
-      }
       return instance;
     } catch (error) {
       await cleanupStartupClient();
@@ -8725,7 +8693,6 @@ export class MCPServerManager {
       }
       throw error;
     } finally {
-      unsubscribeStartupDesign?.();
       signal.removeEventListener("abort", onAbort);
     }
   }

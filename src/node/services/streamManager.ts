@@ -5,8 +5,7 @@ import {
   estimateAnchoredRequestTokensForModel,
   estimateToolResultTokensForModel,
 } from "./contextBudgetCounting";
-import { getRequestAnthropicCacheTtl } from "@/common/utils/ai/cacheStrategy";
-import { type ContinuousPrefixSwap } from "./continuousCompactionJournal";
+import { requestSystemPrefix, type ContinuousPrefixSwap } from "./continuousCompactionJournal";
 import type { Scope } from "effect";
 import { type streamText, type stepCountIs } from "ai";
 import type { LanguageModelV2Usage } from "@ai-sdk/provider";
@@ -249,18 +248,24 @@ async function estimateNextRequestTokens(
   // provider-reported usage by ~10% (#4855). Measure that same request here so the
   // budget decision can roll over before the preflight blocks. Invariant: this measure
   // is never below the one prepareStep will enforce for the next step. The SDK builds
-  // the next input as this step's input plus its response messages.
+  // the next input as this step's input plus its response messages; the responses no step
+  // has transformed yet are the turn's own output.
+  const sent = stepTracker?.latestMessages;
+  const prefix = sent ?? request.messages;
   const nextMessages =
     request.contextBudgetLimit == null
       ? undefined
       : dedupeNativeToolReferences(
-          await transformStepMessages([
-            ...(stepTracker?.latestMessages ?? [
-              ...request.messages,
-              ...steps.slice(0, -1).flatMap((prior) => prior.response.messages),
-            ]),
-            ...step.response.messages,
-          ])
+          await transformStepMessages(
+            [
+              ...prefix,
+              ...(sent == null
+                ? steps.slice(0, -1).flatMap((prior) => prior.response.messages)
+                : []),
+              ...step.response.messages,
+            ],
+            prefix.length
+          )
         );
   const nextRequest =
     nextMessages == null
@@ -1006,7 +1011,7 @@ export class StreamManager {
     const deferLoadingToolNames = [...collectDeferLoadingToolNames(tools)];
     return {
       requestProviderOptions: info.request.providerOptions,
-      systemPrefix: info.request.messages.filter((message) => message.role === "system"),
+      systemPrefix: requestSystemPrefix(info.request.messages),
       cacheEnabled: info.request.cacheEnabled ?? false,
       preparation: {
         effectiveAgentId: info.initialMetadata?.agentId ?? "exec",
@@ -1016,7 +1021,7 @@ export class StreamManager {
         effectiveThinkingLevel: ThinkingLevelSchema.parse(info.thinkingLevel ?? "off"),
         modelString: info.model,
         providerForMessages: info.metadataModel.split(":", 1)[0],
-        anthropicCacheTtl: getRequestAnthropicCacheTtl(info.request),
+        anthropicCacheTtl: info.request.anthropicCacheTtl,
         ...(deferLoadingToolNames.length > 0 ? { deferLoadingToolNames } : {}),
       },
     };

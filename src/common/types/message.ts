@@ -539,6 +539,25 @@ export function sanitizeAgentSkillRefs(value: unknown): AgentSkillReference[] {
   return Array.isArray(value) ? value.filter(isAgentSkillReference) : [];
 }
 
+/** The skills a user row invokes: its skill refs, plus its slash command when the refs omit it. */
+export function extractAgentSkillRefs(
+  metadata: MuxMessageMetadata | undefined
+): AgentSkillReference[] {
+  if (!metadata) return [];
+
+  const refs = sanitizeAgentSkillRefs(metadata.agentSkillRefs);
+  if (metadata.type === "agent-skill") {
+    const hasLegacySlashRef = refs.some(
+      (ref) => ref.skillName === metadata.skillName && ref.source === "slash"
+    );
+    if (!hasLegacySlashRef) {
+      refs.push({ skillName: metadata.skillName, scope: metadata.scope, source: "slash" });
+    }
+  }
+
+  return dedupeAgentSkillRefs(refs);
+}
+
 /** Shared with the node-side ID factory so snapshot rows stay identifiable. */
 export const MCP_PROMPT_SNAPSHOT_MESSAGE_ID_PREFIX = "mcp-prompt-snapshot-";
 
@@ -1263,6 +1282,28 @@ export function hasTokenUsage(
   );
 }
 
+/** A block McpAppContextRecord.after records. */
+export interface McpAppContextAfterBlock {
+  text: string;
+  /**
+   * How many of the agent switch notes sent after the row (MuxMetadata.agentTransition) went out
+   * before this block, so a rebuild sends the notes and the blocks in the order they went out.
+   */
+  notes: number;
+}
+
+/** MuxMetadata.mcpAppContext: the MCP Apps context blocks sent at a row. */
+export interface McpAppContextRecord {
+  /** The block sent before this user row's text, when the row first went out. */
+  before?: string;
+  /**
+   * Blocks sent right after this row once it had gone out, in order: a context that changed
+   * before a request that resumed or retried the turn this row ends. After a partial reply they
+   * follow its [CONTINUE] sentinel.
+   */
+  after?: McpAppContextAfterBlock[];
+}
+
 /** One plugin's message.send context for a user row (see MuxMetadata.pluginHookContext). */
 export interface PluginHookContextEntry {
   pluginId: string;
@@ -1289,6 +1330,17 @@ export const SYSTEM_SECTION_RECORD_FIELDS = [
   "toolInstructions",
 ] as const;
 export type SystemSectionRecords = Pick<MuxMetadata, (typeof SYSTEM_SECTION_RECORD_FIELDS)[number]>;
+
+/** MuxMetadata.agentTransition: an agent switch note a request sent, and the agent it ran under. */
+export interface AgentTransitionRecord {
+  agentId: string;
+  text: string;
+  /**
+   * The note went right before this row, the user row of the turn that switched (the user's text
+   * last); without it, after the row (and after its [CONTINUE] sentinel).
+   */
+  before?: true;
+}
 
 export interface ModelFallbackRecord {
   requestedModel: string;
@@ -1388,10 +1440,34 @@ export interface MuxMetadata {
    * JSON map of tool to instructions, "" for none), with the same rule as skillIndex.
    */
   toolInstructions?: VolatileSystemTailRecord;
+  /**
+   * The agent switch notes requests sent next to this row, in the order they went out
+   * (injectAgentTransition): right before it, the user row a switch turn's send wrote
+   * (AgentTransitionRecord.before), else right after it, the newest row a resume sent. A note's
+   * tools and plan change later, so every rebuild puts these texts back here instead of writing
+   * the note again. Written before the request goes out, so the row holds it even when the turn
+   * leaves no reply row.
+   */
+  agentTransition?: AgentTransitionRecord[];
+  /**
+   * This turn's requests were built with dropToolMedia (the retry after a 413 and every request
+   * until a turn completes): they sent the tool media of every row before this one as omission
+   * notes. Every later request sends the same notes for those rows (droppedToolMediaCallIds), so
+   * the prefix the retry sent holds and the media that drew the 413 stays out. Written on the
+   * placeholder row before the request goes out, and with the turn's metadata after it.
+   */
+  toolMediaDropped?: boolean;
   // Last step's provider metadata (for context window cache display)
   contextProviderMetadata?: Record<string, unknown>;
   systemMessageTokens?: number; // Token count for system message sent with this request (calculated by AIService)
   partial?: boolean; // Whether this message was interrupted and is incomplete
+  /**
+   * On a partial assistant row: a request ended with the [CONTINUE] sentinel after this row (a
+   * resume or a retry), written before that request was sent (recordRequestRows). The sentinel
+   * is request-only, so without this record a rebuild drops it once a user row follows this row,
+   * and the request no longer starts with the bytes the resume sent (prompt cache).
+   */
+  continueSent?: true;
   /**
    * partial.json only, never a chat.jsonl row: the provider finished this turn but its final
    * history write failed, so the kept partial is a completed reply, not an interrupted one
@@ -1517,6 +1593,12 @@ export interface MuxMetadata {
    * stays stable and later turns keep it. Not shown in the user's bubble.
    */
   pluginHookContext?: PluginHookContextEntry[];
+  /**
+   * The MCP Apps model context blocks (`<mcp-app-context>`) sent at this row. Every later
+   * request sends them there again (placeRequestContext), so the cached prefix stays the same.
+   * Request-only: never shown in the user's bubble. The oRPC message schema leaves it out.
+   */
+  mcpAppContext?: McpAppContextRecord;
 
   /**
    * ACP-only correlation id propagated through stream events so prompt() can
@@ -1796,6 +1878,11 @@ export type DisplayedMessage =
         fromTitle?: string;
         relationship: AgentMessageRelationship;
       };
+      /**
+       * Present when this text holds an agent-message tag that no send wrote: the agent wrote it,
+       * so it is not a delivered message.
+       */
+      isUndeliveredEnvelope?: true;
     }
   | {
       type: "tool";

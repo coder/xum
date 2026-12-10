@@ -33,6 +33,7 @@ import {
   workspaceTurnWakeReplacedByStop,
   type WorkspaceTurnCreateArgs,
   type WorkspaceTurnManager,
+  type WorkspaceTurnSnapshot,
 } from "@/node/services/workspaceTurnManager";
 import {
   TASK_RECOVERY_FALLBACK_AGENT_ID,
@@ -144,6 +145,7 @@ import {
 } from "@/node/runtime/runtimeHelpers";
 import { MultiProjectRuntime } from "@/node/runtime/multiProjectRuntime";
 import { runBackgroundInit } from "@/node/runtime/runtimeFactory";
+import type { LeftoverProcesses } from "@/node/runtime/leftoverProcesses";
 import {
   WorkspaceMutationInProgressError,
   workspaceUseLeasesFor,
@@ -258,7 +260,9 @@ import {
 } from "@/common/types/thinking";
 import {
   targetWorkspaceBucketToLayer,
+  delegatedServiceTier,
   type AgentAiSettingsLayerValues,
+  type ResolvedAgentAiSettings,
   type TaskAiPins,
 } from "@/common/types/agentAiSettings";
 import {
@@ -280,6 +284,7 @@ import type { StreamStopCause } from "@/common/types/streamStopCause";
 import {
   isActiveWorkflowRunStatus,
   isTerminalWorkflowRunStatus,
+  workflowRunKeepsChildTasks,
   WORKFLOW_BACKGROUND_CONTINUATION_STATUSES,
   type WorkflowRunRecord,
   type WorkflowRunStatus,
@@ -328,7 +333,10 @@ import {
 } from "@/node/services/subagentFailureArtifacts";
 import { secretsToRecord } from "@/common/types/secrets";
 import { getErrorMessage } from "@/common/utils/errors";
-import { isNonRetryableStreamError } from "@/common/utils/messages/retryEligibility";
+import {
+  getConsecutiveAutoRetryLimit,
+  isNonRetryableStreamError,
+} from "@/common/utils/messages/retryEligibility";
 import type { SendMessageAccepted, SendMessageError, StreamErrorType } from "@/common/types/errors";
 import { hasCompletedAgentReport } from "@/common/utils/agentTaskCompletion";
 import { isWorkspaceArchived } from "@/common/utils/archive";
@@ -455,6 +463,13 @@ export interface SubagentRemovalOptions {
    * found under the locks differs, so it never deletes what the confirmation did not list.
    */
   acknowledgedWork?: SubagentRemovalPreview;
+  /**
+   * List the processes the sub-agent left running, without stopping them
+   * (RemovalCheckoutOptions).
+   * Set by removeInactiveDescendantAgentTask, the entry of task_remove and the user's removal;
+   * the parent removal's cascade does not set it.
+   */
+  checkLeftoverProcesses?: boolean;
 }
 
 export interface SubagentRemovalPreview {
@@ -487,6 +502,39 @@ interface InactiveTaskRemovalUnderPatchLock extends InactiveTaskRemoval {
   readonly patchArtifact: SubagentGitPatchArtifact | null;
 }
 
+/**
+ * The lateAfter of a bash-monitor wake's turn. A reported child already gave the parent its final
+ * report, so the wake's report is one the parent never asked for: late after that report
+ * (reportedAt, which later continuations keep). A wake of an interrupted child stays unmarked:
+ * its report can be the first the parent gets.
+ */
+function monitorWakeLateAfter(child: WorkspaceConfigEntry): string | undefined {
+  return child.taskStatus === "reported" ? child.reportedAt : undefined;
+}
+
+/** The parent's row for a sub-agent's agent_report progress update (status in_progress). */
+function formatAgentProgressUpdate(
+  childWorkspaceId: string,
+  child: WorkspaceConfigEntry,
+  report: { reportMarkdown: string; title?: string; structuredOutput?: unknown },
+  lateAfter: string | undefined
+): string {
+  const agentType = coerceNonEmptyString(child.agentType) ?? "agent";
+  return formatSubagentReportUserMessage({
+    childWorkspaceId,
+    agentType,
+    title: coerceNonEmptyString(report.title) ?? subagentUpdateFallbackTitle(agentType),
+    reportMarkdown: report.reportMarkdown,
+    status: "in_progress",
+    // An update from a turn the child's own monitor started after its final report is late
+    // too, like that turn's completed report.
+    ...(lateAfter != null ? { lateAfter } : {}),
+    ...(child.taskModelString != null ? { model: child.taskModelString } : {}),
+    ...(child.taskThinkingLevel != null ? { thinkingLevel: child.taskThinkingLevel } : {}),
+    ...(report.structuredOutput !== undefined ? { structuredOutput: report.structuredOutput } : {}),
+  });
+}
+
 /** The removal after the background-process check; guardLiveWriters gates the hold (#4761). */
 interface GuardedInactiveTaskRemoval extends InactiveTaskRemovalUnderPatchLock {
   readonly guardLiveWriters: boolean;
@@ -494,7 +542,10 @@ interface GuardedInactiveTaskRemoval extends InactiveTaskRemovalUnderPatchLock {
 
 /** Forwards a successful removal's warnings to the caller and maps the removal result. */
 function reportInactiveTaskRemoval(
-  result: Result<void> & { warnings?: WorkspaceRemoveWarning[] },
+  result: Result<void> & {
+    warnings?: WorkspaceRemoveWarning[];
+    leftoverProcesses?: LeftoverProcesses;
+  },
   removal: InactiveTaskRemoval
 ): Result<WorkspaceLifecycleResult, string> {
   if (result.success && result.warnings?.length)
@@ -506,6 +557,7 @@ function reportInactiveTaskRemoval(
           action: "remove",
           ...removal.target,
           ...forcedDeletionFields(removal.forcedDeletion, true, result.warnings),
+          ...leftoverProcessFields(result.leftoverProcesses),
         }
       : {
           status: "error",
@@ -516,6 +568,53 @@ function reportInactiveTaskRemoval(
           ...forcedDeletionFields(removal.forcedDeletion, false),
         }
   );
+}
+
+type LeftoverProcessFields = Pick<
+  WorkspaceLifecycleResult,
+  "processes" | "processesOmitted" | "processCheck"
+>;
+
+/**
+ * What a sub-agent removal found, in words: one sentence with the count and the pids of the
+ * processes the sub-agent left running, which removal did not stop, and one when it could not
+ * check (no /proc, as on macOS, or a check that failed), so a removal never reads clean when
+ * nothing was checked. The model reads them in the result's processNote, the user as warnings.
+ */
+function leftoverProcessNotes(fields: LeftoverProcessFields): string[] {
+  const pids = (fields.processes ?? []).map((process) => process.pid).join(", ");
+  const omitted = fields.processesOmitted ?? 0;
+  const count = (fields.processes?.length ?? 0) + omitted;
+  const more = omitted > 0 ? ` and ${omitted} more` : "";
+  return [
+    ...(count > 0
+      ? [
+          `${count} process(es) this sub-agent started are still running (pids ${pids}${more}); removal did not stop them.`,
+        ]
+      : []),
+    ...(fields.processCheck === "unavailable"
+      ? ["Could not check for processes this sub-agent left running; some may still be running."]
+      : []),
+  ];
+}
+
+/** The removed result's fields for the leftover processes; none when it found none. */
+function leftoverProcessFields(
+  leftovers: LeftoverProcesses | undefined
+): LeftoverProcessFields & Pick<WorkspaceLifecycleResult, "processNote"> {
+  if (leftovers == null) return {};
+  const fields: LeftoverProcessFields = {
+    ...(leftovers.processes.length > 0 ? { processes: leftovers.processes } : {}),
+    ...(leftovers.processesOmitted != null ? { processesOmitted: leftovers.processesOmitted } : {}),
+    ...(leftovers.processCheck != null ? { processCheck: leftovers.processCheck } : {}),
+  };
+  const notes = leftoverProcessNotes(fields);
+  return { ...fields, ...(notes.length > 0 ? { processNote: notes.join(" ") } : {}) };
+}
+
+/** The user's removal gives each of leftoverProcessNotes as a warning. */
+function leftoverProcessWarnings(fields: LeftoverProcessFields): WorkspaceRemoveWarning[] {
+  return leftoverProcessNotes(fields).map((description) => ({ kind: "leftover", description }));
 }
 
 /**
@@ -1136,6 +1235,8 @@ interface ReactivationCommit {
   committedProven: boolean;
   /** The completed report the row this CAS wrote still carries (OwnedTaskAttempt.inheritedReport). */
   inheritedReport: InheritedReport | null;
+  /** A monitor wake's lateAfter, from the row this CAS wrote (ReactivationParams.monitorWake). */
+  lateAfter: string | undefined;
   published: boolean;
 }
 
@@ -1265,6 +1366,27 @@ export interface StreamEndDecision {
   turn: symbol | undefined;
 }
 
+/**
+ * A new child's persisted aiSettings (canonical model, effective thinking level, selected
+ * reasoning mode and speed), built once by resolveTaskAISettings. Every creation site persists
+ * this object and the child's first send reads its thinking, reasoning and speed from it.
+ */
+type TaskChildAiSettings = NonNullable<WorkspaceConfigEntry["aiSettings"]>;
+
+/** The fields explicit task arguments set: pinned, so an ancestor's later reawakening keeps them. */
+function explicitTaskAiPins(resolved: ResolvedAgentAiSettings): TaskAiPins {
+  const { selected, sources } = resolved;
+  // The resolver reports a source only for a field it resolved, so an explicit source has a value.
+  return {
+    ...(sources.model.tier === "explicit" ? { model: selected.model } : {}),
+    ...(sources.thinkingLevel.tier === "explicit" ? { thinkingLevel: selected.thinkingLevel } : {}),
+    ...(sources.reasoningMode?.tier === "explicit"
+      ? { reasoningMode: selected.reasoningMode }
+      : {}),
+    ...(sources.serviceTier?.tier === "explicit" ? { serviceTier: selected.serviceTier } : {}),
+  };
+}
+
 interface TaskLaunchPlan {
   taskId: string;
   parentWorkspaceId: string;
@@ -1280,9 +1402,12 @@ interface TaskLaunchPlan {
   configProjectPath: string;
   workspaceKind?: "scratch";
   taskModelString: string;
-  canonicalModel: string;
-  effectiveThinkingLevel?: ThinkingLevel;
-  effectiveReasoningMode?: OpenAIReasoningMode;
+  /**
+   * The child's AI settings: what its first send runs with and, for a new reservation, what its
+   * row persists as aiSettings. A queued relaunch rebuilds them from the queued row, whose
+   * thinking level a legacy row may lack.
+   */
+  childAiSettings: ResolvedWorkspaceAiSettings;
   /** New reservations only (always an object); relaunches of existing entries keep theirs. */
   taskAiPins?: TaskAiPins;
   skipInitHook: boolean;
@@ -1370,9 +1495,7 @@ interface TaskCreatePlan extends TaskCreatePlacement {
   readonly parentBranchName: string | undefined;
   readonly skipInitHook: boolean;
   readonly taskModelString: string;
-  readonly canonicalModel: string;
-  readonly effectiveThinkingLevel: ThinkingLevel;
-  readonly effectiveReasoningMode: OpenAIReasoningMode | undefined;
+  readonly childAiSettings: TaskChildAiSettings;
   readonly taskAiPins: TaskAiPins;
   readonly createdAt: string;
 }
@@ -1487,7 +1610,7 @@ function launchedTaskCreateResult(plan: TaskCreatePlan): Result<TaskCreateResult
     kind: "agent",
     status: "running",
     modelString: plan.taskModelString,
-    thinkingLevel: plan.effectiveThinkingLevel,
+    thinkingLevel: plan.childAiSettings.thinkingLevel,
     desktopOwnerWorkspaceId: plan.taskDesktopOwnerWorkspaceId ?? plan.taskId,
   });
 }
@@ -1921,9 +2044,7 @@ interface PreparedTaskReservation {
   definitionSource: string | undefined;
   frontmatter: string;
   taskModelString: string;
-  canonicalModel: string;
-  effectiveThinkingLevel: ThinkingLevel;
-  effectiveReasoningMode: OpenAIReasoningMode | undefined;
+  childAiSettings: TaskChildAiSettings;
   taskAiPins: TaskAiPins;
   inputs: string;
   /** pinParentMetaForReservation(parentMeta) at preparation time. */
@@ -1986,6 +2107,8 @@ interface ReservationAgentDefinition
 
 /** A plan createMany reserved, with the status it was reserved in. */
 type ReservationLaunchPlan = TaskLaunchPlan & {
+  /** Resolved at creation, so the thinking level is always set. */
+  childAiSettings: TaskChildAiSettings;
   status: "queued" | "starting";
   // sharedWorkspacePath is set for honored isolation: "none" plans; the entry is persisted
   // pointing at the parent's checkout and startReservedAgentTask reuses it without fork/init.
@@ -3164,7 +3287,12 @@ const RUNNING_TASK_TERMINAL_STREAM_ERRORS: ReadonlySet<StreamErrorType> = new Se
   "runtime_not_ready",
   // The child's in-stream repair failed or was unsafe; no automatic recovery remains.
   "reasoning_rejected",
+  // A typed 4xx or a 5xx that says not to retry: the same request fails the same way.
+  "request_rejected",
 ]);
+
+/** handleTaskStreamError's request to run failTaskIfAutoRetryExhausted once its lock is released. */
+const SETTLE_AFTER_RETRY_DECISION = "settle-after-retry-decision";
 
 type WorkflowTaskConfig = NonNullable<WorkspaceConfigEntry["workflowTask"]>;
 
@@ -4077,7 +4205,8 @@ export class TaskService implements AgentTaskIntegration {
 
   // Workflow abort/interrupt is the source of truth: task-level restart and stream-end
   // recovery must not resurrect a workflow child (or its descendants) once the owning run
-  // is no longer active. Manual workflow_resume replays from the workflow journal instead.
+  // was stopped or completed (workflowRunKeepsChildTasks). Manual workflow_resume replays
+  // from the workflow journal instead.
   private findWorkflowTaskOwnersInAncestry(
     index: AgentTaskIndex,
     taskId: string
@@ -4137,7 +4266,7 @@ export class TaskService implements AgentTaskIntegration {
           reason: `workflow run belongs to ${run.workspaceId}, not ${parentWorkspaceId}`,
         };
       }
-      if (isActiveWorkflowRunStatus(run.status)) {
+      if (workflowRunKeepsChildTasks(run)) {
         return null;
       }
       return {
@@ -5186,8 +5315,11 @@ export class TaskService implements AgentTaskIntegration {
       // another writer re-admit the row): the error settles that attempt only.
       const errorAttemptId = this.streamAttemptIdAtEvent(payload.workspaceId);
       void this.workspaceEventLocks
-        .withLock(payload.workspaceId, async () => {
-          await this.handleTaskStreamError(payload, errorAttemptId);
+        .withLock(payload.workspaceId, () => this.handleTaskStreamError(payload, errorAttemptId))
+        .then(async (next) => {
+          if (next === SETTLE_AFTER_RETRY_DECISION) {
+            await this.failTaskIfAutoRetryExhausted(payload, errorAttemptId);
+          }
         })
         .catch((error: unknown) => {
           log.error("TaskService.handleTaskStreamError failed", { error });
@@ -5277,14 +5409,13 @@ export class TaskService implements AgentTaskIntegration {
     agentId: string;
     modelString?: string;
     thinkingLevel?: ParsedThinkingInput;
+    serviceTier?: ServiceTier;
     parentRuntimeAiSettings?: { modelString?: string; thinkingLevel?: ThinkingLevel };
     /** Checkout for definition/base-chain tiers; omit to use the implicit fallback chain. */
     definitionContext?: NodeAgentDefinitionContext;
   }): Promise<{
     taskModelString: string;
-    canonicalModel: string;
-    effectiveThinkingLevel: ThinkingLevel;
-    effectiveReasoningMode?: OpenAIReasoningMode;
+    childAiSettings: TaskChildAiSettings;
     /** Fields set by explicit arguments; persisted as taskAiPins (always an object). */
     pins: TaskAiPins;
   }> {
@@ -5297,6 +5428,7 @@ export class TaskService implements AgentTaskIntegration {
       explicit: {
         model: coerceNonEmptyString(params.modelString) ?? undefined,
         thinkingLevel: params.thinkingLevel ?? undefined,
+        serviceTier: params.serviceTier,
       },
       parentWorkspaceExecSettings: resolveParentWorkspaceExecSettings(parent),
       parentRuntime: params.parentRuntimeAiSettings
@@ -5309,26 +5441,17 @@ export class TaskService implements AgentTaskIntegration {
       definitionContext: params.definitionContext,
     });
 
-    // Explicit task arguments stay pinned when an ancestor later reawakens the task.
-    const pins: TaskAiPins = {
-      ...(resolved.sources.model.tier === "explicit" ? { model: resolved.selected.model } : {}),
-      ...(resolved.sources.thinkingLevel.tier === "explicit"
-        ? { thinkingLevel: resolved.selected.thinkingLevel }
-        : {}),
-      ...(resolved.sources.reasoningMode?.tier === "explicit" &&
-      resolved.selected.reasoningMode != null
-        ? { reasoningMode: resolved.selected.reasoningMode }
-        : {}),
-    };
-
     return {
       taskModelString: resolved.selected.model,
-      canonicalModel: resolved.effective.model,
-      effectiveThinkingLevel: resolved.effective.thinkingLevel,
-      ...(resolved.selected.reasoningMode != null
-        ? { effectiveReasoningMode: resolved.selected.reasoningMode }
-        : {}),
-      pins,
+      // Saved on the child, so a Fast choice inherited from the parent or Settings survives
+      // queueing, restarts and resumes, which rebuild send options from the row.
+      childAiSettings: {
+        model: resolved.effective.model,
+        thinkingLevel: resolved.effective.thinkingLevel,
+        reasoningMode: resolved.selected.reasoningMode,
+        serviceTier: delegatedServiceTier(resolved),
+      },
+      pins: explicitTaskAiPins(resolved),
     };
   }
 
@@ -7203,9 +7326,7 @@ export class TaskService implements AgentTaskIntegration {
       frontmatter: frontmatterJson,
     } = reservation;
     let taskModelString: string;
-    let canonicalModel: string;
-    let effectiveThinkingLevel: ThinkingLevel;
-    let effectiveReasoningMode: OpenAIReasoningMode | undefined;
+    let childAiSettings: TaskChildAiSettings;
     let taskAiPins: TaskAiPins;
     try {
       const aiSettingsRead = await this.readCancellable(
@@ -7216,6 +7337,7 @@ export class TaskService implements AgentTaskIntegration {
           agentId,
           modelString: args.modelString,
           thinkingLevel: args.thinkingLevel,
+          serviceTier: args.serviceTier,
           parentRuntimeAiSettings: args.parentRuntimeAiSettings,
           definitionContext: {
             runtime,
@@ -7228,13 +7350,7 @@ export class TaskService implements AgentTaskIntegration {
         signal
       );
       if (aiSettingsRead.kind !== "ok") return Err(progress.interruptedError());
-      ({
-        taskModelString,
-        canonicalModel,
-        effectiveThinkingLevel,
-        effectiveReasoningMode,
-        pins: taskAiPins,
-      } = aiSettingsRead.value);
+      ({ taskModelString, childAiSettings, pins: taskAiPins } = aiSettingsRead.value);
     } catch (error) {
       if (error instanceof InvalidExplicitAiSettingError) {
         return Err(`Task.createMany: ${error.message}`);
@@ -7267,9 +7383,7 @@ export class TaskService implements AgentTaskIntegration {
       definitionSource,
       frontmatter: frontmatterJson,
       taskModelString,
-      canonicalModel,
-      effectiveThinkingLevel,
-      effectiveReasoningMode,
+      childAiSettings,
       taskAiPins,
       inputs: this.snapshotReservationInputs(
         cfg,
@@ -7483,7 +7597,7 @@ export class TaskService implements AgentTaskIntegration {
       kind: "agent",
       status,
       modelString: plan.taskModelString,
-      thinkingLevel: plan.effectiveThinkingLevel,
+      thinkingLevel: plan.childAiSettings.thinkingLevel,
       desktopOwnerWorkspaceId: plan.taskDesktopOwnerWorkspaceId ?? taskId,
     });
     return Ok(undefined);
@@ -7521,9 +7635,7 @@ export class TaskService implements AgentTaskIntegration {
       configProjectPath: plan.configProjectPath,
       workspaceKind: plan.parentIsScratch ? "scratch" : undefined,
       taskModelString: plan.taskModelString,
-      canonicalModel: plan.canonicalModel,
-      effectiveThinkingLevel: plan.effectiveThinkingLevel,
-      effectiveReasoningMode: plan.effectiveReasoningMode,
+      childAiSettings: plan.childAiSettings,
       taskAiPins: plan.taskAiPins,
       skipInitHook: plan.skipInitHook,
       workflowTask: plan.args.workflowTask,
@@ -7775,9 +7887,7 @@ export class TaskService implements AgentTaskIntegration {
 
   /** The reservation's owned config write (see createManyUnderTaskTreeLifecycleLocks). */
   private async commitReservations(
-    plans: ReadonlyArray<
-      TaskLaunchPlan & { status: "queued" | "starting"; sharedWorkspacePath?: string }
-    >,
+    plans: readonly ReservationLaunchPlan[],
     signal: AbortSignal | undefined,
     onCanceledInsideCommit: () => void,
     retires?: ReadonlyArray<TaskRetiresClaim | undefined>
@@ -7855,16 +7965,7 @@ export class TaskService implements AgentTaskIntegration {
           runtimeConfig: plan.taskRuntimeConfig,
           // New rows have no legacy plan to migrate (#5174).
           remotePlanMigrated: true,
-          aiSettings:
-            plan.effectiveThinkingLevel !== undefined
-              ? {
-                  model: plan.canonicalModel,
-                  thinkingLevel: plan.effectiveThinkingLevel,
-                  ...(plan.effectiveReasoningMode != null
-                    ? { reasoningMode: plan.effectiveReasoningMode }
-                    : {}),
-                }
-              : undefined,
+          aiSettings: { ...plan.childAiSettings },
           parentWorkspaceId: plan.parentWorkspaceId,
           agentId: plan.agentId,
           agentType: plan.agentType,
@@ -7881,7 +7982,7 @@ export class TaskService implements AgentTaskIntegration {
           taskPromptSendId: plan.start.kind === "sendMessage" ? plan.start.sendId : undefined,
           taskTrunkBranch: trunkBranch,
           taskModelString: plan.taskModelString,
-          taskThinkingLevel: plan.effectiveThinkingLevel,
+          taskThinkingLevel: plan.childAiSettings.thinkingLevel,
           taskAiPins: plan.taskAiPins ?? {},
           taskOnRefusal: plan.onRefusal,
           taskIsolation: plan.sharedWorkspacePath != null ? "none" : undefined,
@@ -8971,10 +9072,11 @@ export class TaskService implements AgentTaskIntegration {
     const startOptions = {
       model: plan.taskModelString,
       agentId: plan.agentId,
-      thinkingLevel: plan.effectiveThinkingLevel,
-      // Inherited pro mode: the send path re-gates per model/route, so this is
-      // inert for non-GPT-5.6 task models.
-      reasoningMode: plan.effectiveReasoningMode,
+      thinkingLevel: plan.childAiSettings.thinkingLevel,
+      // Inherited pro mode and speed: the send path re-gates both per model/route, so they
+      // are inert where unsupported (pro off GPT-5.6, Fast off its models and direct routes).
+      reasoningMode: plan.childAiSettings.reasoningMode,
+      serviceTier: plan.childAiSettings.serviceTier,
     };
     // Linearization point: cancellation observed here guarantees "never launched"; past the
     // admission below only a Stop (Layer 2) ends the execution.
@@ -9570,16 +9672,12 @@ export class TaskService implements AgentTaskIntegration {
       prompt,
     } = placement;
     let taskModelString: string;
-    let canonicalModel: string;
-    let effectiveThinkingLevel: ThinkingLevel;
-    let effectiveReasoningMode: OpenAIReasoningMode | undefined;
+    let childAiSettings: TaskChildAiSettings;
     let taskAiPins: TaskAiPins;
     try {
       ({
         taskModelString,
-        canonicalModel,
-        effectiveThinkingLevel,
-        effectiveReasoningMode,
+        childAiSettings,
         pins: taskAiPins,
       } = await this.resolveTaskAISettings({
         cfg,
@@ -9588,6 +9686,7 @@ export class TaskService implements AgentTaskIntegration {
         agentId,
         modelString: args.modelString,
         thinkingLevel: args.thinkingLevel,
+        serviceTier: args.serviceTier,
         parentRuntimeAiSettings: args.parentRuntimeAiSettings,
         definitionContext: {
           runtime,
@@ -9623,7 +9722,7 @@ export class TaskService implements AgentTaskIntegration {
       workflowStepId: args.workflowTask?.stepId,
       promptLength: prompt.length,
       model: taskModelString,
-      thinkingLevel: effectiveThinkingLevel,
+      thinkingLevel: childAiSettings.thinkingLevel,
     });
 
     const plan: TaskCreatePlan = {
@@ -9631,9 +9730,7 @@ export class TaskService implements AgentTaskIntegration {
       parentBranchName,
       skipInitHook,
       taskModelString,
-      canonicalModel,
-      effectiveThinkingLevel,
-      effectiveReasoningMode,
+      childAiSettings,
       taskAiPins,
       createdAt,
     };
@@ -9858,7 +9955,7 @@ export class TaskService implements AgentTaskIntegration {
     checkout: MaterializedTaskCheckout,
     base: Pick<WorkspaceConfigEntry, "taskBaseCommitSha" | "taskBaseCommitShaByProjectPath">
   ): ProjectsConfig {
-    const { taskId, parentWorkspaceId, effectiveThinkingLevel, effectiveReasoningMode } = plan;
+    const { taskId, parentWorkspaceId, childAiSettings } = plan;
     const { sourceRuntimeConfigUpdate } = checkout;
     assertParentAdmitsChild(config, parentWorkspaceId, {
       requireRow: plan.parentEntry != null,
@@ -9889,11 +9986,7 @@ export class TaskService implements AgentTaskIntegration {
       runtimeConfig: checkout.forkedRuntimeConfig,
       // New rows have no legacy plan to migrate (#5174).
       remotePlanMigrated: true,
-      aiSettings: {
-        model: plan.canonicalModel,
-        thinkingLevel: effectiveThinkingLevel,
-        ...(effectiveReasoningMode != null ? { reasoningMode: effectiveReasoningMode } : {}),
-      },
+      aiSettings: { ...childAiSettings },
       agentId: plan.agentId,
       parentWorkspaceId,
       agentType: plan.agentType,
@@ -9912,7 +10005,7 @@ export class TaskService implements AgentTaskIntegration {
       taskBaseCommitSha: base.taskBaseCommitSha,
       taskBaseCommitShaByProjectPath: base.taskBaseCommitShaByProjectPath,
       taskModelString: plan.taskModelString,
-      taskThinkingLevel: effectiveThinkingLevel,
+      taskThinkingLevel: childAiSettings.thinkingLevel,
       taskAiPins: plan.taskAiPins,
       taskOnRefusal: plan.args.onRefusal,
       taskIsolation: plan.useSharedWorkspace ? "none" : undefined,
@@ -10130,8 +10223,9 @@ export class TaskService implements AgentTaskIntegration {
           {
             model: plan.taskModelString,
             agentId: plan.agentId,
-            thinkingLevel: plan.effectiveThinkingLevel,
-            reasoningMode: plan.effectiveReasoningMode,
+            thinkingLevel: plan.childAiSettings.thinkingLevel,
+            reasoningMode: plan.childAiSettings.reasoningMode,
+            serviceTier: plan.childAiSettings.serviceTier,
           },
           {
             acceptanceOrigin: "automatic",
@@ -10457,7 +10551,7 @@ export class TaskService implements AgentTaskIntegration {
       kind: "agent",
       status: "queued",
       modelString: plan.taskModelString,
-      thinkingLevel: plan.effectiveThinkingLevel,
+      thinkingLevel: plan.childAiSettings.thinkingLevel,
       desktopOwnerWorkspaceId: plan.taskDesktopOwnerWorkspaceId ?? taskId,
     });
   }
@@ -10469,7 +10563,7 @@ export class TaskService implements AgentTaskIntegration {
     workspacePath: string,
     trunkBranch: string
   ): ProjectsConfig {
-    const { taskId, parentWorkspaceId, effectiveThinkingLevel, effectiveReasoningMode } = plan;
+    const { taskId, parentWorkspaceId, childAiSettings } = plan;
     assertParentAdmitsChild(config, parentWorkspaceId, {
       requireRow: plan.parentEntry != null,
       legacyRow: plan.legacyParentRow,
@@ -10490,11 +10584,7 @@ export class TaskService implements AgentTaskIntegration {
       runtimeConfig: plan.taskRuntimeConfig,
       // New rows have no legacy plan to migrate (#5174).
       remotePlanMigrated: true,
-      aiSettings: {
-        model: plan.canonicalModel,
-        thinkingLevel: effectiveThinkingLevel,
-        ...(effectiveReasoningMode != null ? { reasoningMode: effectiveReasoningMode } : {}),
-      },
+      aiSettings: { ...childAiSettings },
       parentWorkspaceId,
       agentId: plan.agentId,
       agentType: plan.agentType,
@@ -10511,7 +10601,7 @@ export class TaskService implements AgentTaskIntegration {
         : {}),
       taskTrunkBranch: trunkBranch,
       taskModelString: plan.taskModelString,
-      taskThinkingLevel: effectiveThinkingLevel,
+      taskThinkingLevel: childAiSettings.thinkingLevel,
       taskAiPins: plan.taskAiPins,
       taskOnRefusal: plan.args.onRefusal,
       taskIsolation: plan.useSharedWorkspace ? "none" : undefined,
@@ -10633,6 +10723,11 @@ export class TaskService implements AgentTaskIntegration {
      * Stop overlapping the reawakening does not invalidate it (bash-monitor wakes).
      */
     stopFence: ReadonlyMap<string, number> | null;
+    /**
+     * Bash-monitor wakes only: the identity CAS reads the row it claims (monitorWakeLateAfter),
+     * and a reported row makes the turn's reports reach the parent late.
+     */
+    monitorWake?: true;
   }): Promise<Result<SendAgentTaskMessageResult, SendAgentTaskMessageError>> {
     const { taskId } = params;
     assert(
@@ -10792,6 +10887,7 @@ export class TaskService implements AgentTaskIntegration {
     const commit: ReactivationCommit = {
       committedProven: false,
       inheritedReport: null,
+      lateAfter: undefined,
       published: false,
     };
     {
@@ -10824,7 +10920,7 @@ export class TaskService implements AgentTaskIntegration {
       }
     }
     // After the block: createWorkspaceTurn takes the same mutex, which is not reentrant.
-    return await this.runReactivationTurn(plan);
+    return await this.runReactivationTurn(plan, commit.lateAfter);
   }
 
   /** The refusals under the mutex, before the identity CAS: the refusal, or undefined. */
@@ -10875,8 +10971,10 @@ export class TaskService implements AgentTaskIntegration {
     commit.committedProven = lineage.proven && ws.taskAttemptUnproven !== true;
     if (!commit.committedProven) ws.taskAttemptUnproven = true;
     // Read here, from the row this CAS wrote: after the commit, a report on the row may be
-    // another backend's report of the fresh attempt.
+    // another backend's report of the fresh attempt. Before the CAS, another backend may still
+    // report the claimed attempt (interrupted to reported, same id), so lateness is read here too.
     commit.inheritedReport = readInheritedReport(ws);
+    if (plan.params.monitorWake === true) commit.lateAfter = monitorWakeLateAfter(ws);
     commit.published = true;
   }
 
@@ -10938,14 +11036,15 @@ export class TaskService implements AgentTaskIntegration {
    * until createWorkspaceTurn returns or throws.
    */
   private async runReactivationTurn(
-    plan: ReactivationPlan
+    plan: ReactivationPlan,
+    lateAfter: string | undefined
   ): Promise<Result<SendAgentTaskMessageResult, SendAgentTaskMessageError>> {
     const { params, reactivationAttemptId } = plan;
     const { taskId } = params;
     let execution: Awaited<ReturnType<WorkspaceTurnManager["createWorkspaceTurn"]>>;
     try {
       execution = await this.getWorkspaceTurnManager().createWorkspaceTurn(
-        this.buildReactivationTurnArgs(plan)
+        this.buildReactivationTurnArgs(plan, lateAfter)
       );
     } finally {
       this.attemptLedger.endReawakening(taskId, reactivationAttemptId);
@@ -10968,7 +11067,10 @@ export class TaskService implements AgentTaskIntegration {
   }
 
   /** The reactivation turn's arguments: the kept brief (if any) precedes the message. */
-  private buildReactivationTurnArgs(plan: ReactivationPlan): WorkspaceTurnCreateArgs {
+  private buildReactivationTurnArgs(
+    plan: ReactivationPlan,
+    lateAfter: string | undefined
+  ): WorkspaceTurnCreateArgs {
     const { params, refreshedEntry, agentTaskAi, keptBrief, briefSendId } = plan;
     const { ancestorWorkspaceId, taskId } = params;
     return {
@@ -10986,6 +11088,7 @@ export class TaskService implements AgentTaskIntegration {
       allowAgentWorkspace: true,
       attentionPolicy: "notify_on_terminal",
       ...(params.sendMessage != null ? { sendMessage: params.sendMessage } : {}),
+      ...(lateAfter != null ? { lateAfter } : {}),
       ...(agentTaskAi != null ? { agentTaskAi } : {}),
       ...(keptBrief != null && briefSendId != null
         ? {
@@ -11114,6 +11217,7 @@ export class TaskService implements AgentTaskIntegration {
         // Stop is the wake-after-Stop order. The wake dispatcher retries a wake refused during
         // a Stop instead of sending it plainly.
         stopFence: null,
+        monitorWake: true,
       });
       if (result.success) {
         return Ok(undefined);
@@ -11559,6 +11663,7 @@ export class TaskService implements AgentTaskIntegration {
         onAccepted: async () => {
           await guidance.onAccepted();
           accepted = true;
+          this.endLateTurnOnOwnerGuidance(deferral, workspaceTurnMuxMetadata);
         },
       }
     );
@@ -11572,6 +11677,26 @@ export class TaskService implements AgentTaskIntegration {
     }
 
     return Ok(accepted ? { delivery: "accepted" } : { delivery: "queued", queueDispatchMode });
+  }
+
+  /**
+   * Guidance the continuation's owner sent joined the turn: the turn now answers the owner, so
+   * its later reports are not late (WorkspaceTurnCreateArgs.lateAfter). A sibling's message or
+   * another ancestor's leaves the owner's late marker as it is: the owner still did not ask.
+   */
+  private endLateTurnOnOwnerGuidance(
+    deferral: DescendantMessageDeferral,
+    continuation: Awaited<
+      ReturnType<WorkspaceTurnManager["getActiveWorkspaceTurnMuxMetadataForWorkspace"]>
+    >
+  ): void {
+    if (
+      continuation != null &&
+      deferral.sender === "ancestor" &&
+      deferral.ancestorWorkspaceId === continuation.ownerWorkspaceId
+    ) {
+      this.getWorkspaceTurnManager().clearWorkspaceTurnLateAfter(continuation.taskHandleId);
+    }
   }
 
   /** A failed guidance send: drop the reservation, then settle the continuation it rode, if any. */
@@ -11945,6 +12070,8 @@ export class TaskService implements AgentTaskIntegration {
       // SECURITY: sender-controlled content and title stay in an untrusted assistant row. A fixed
       // user-row trigger containing only server-generated IDs wakes the recipient (r21/r25), and
       // both rows ride turn admission together so neither can land in a PREPARING window (r30).
+      // Only the persisted row is assistant text: the provider request replays it as a tool
+      // result (replayAgentMessagePayloadsAsToolResults).
       const payloadRow = createMuxMessage(
         prepared.payloadMessageId,
         "assistant",
@@ -12523,7 +12650,9 @@ export class TaskService implements AgentTaskIntegration {
     // ZERO sender-controlled bytes (workspace IDs are server-generated; the capped title stays
     // inside the untrusted envelope row). The trigger names the payload row by its
     // server-generated message ID, not adjacency — a streaming target's own assistant row can
-    // land between payload and queued trigger.
+    // land between payload and queued trigger. Only the persisted row is assistant text: the
+    // provider request replays it as a tool result, because a model that reads the envelope as
+    // its own output imitates it (replayAgentMessagePayloadsAsToolResults).
     return { envelope, payloadMessageId, trigger, muxMetadata, peerTriggerMeta };
   }
 
@@ -12718,10 +12847,9 @@ export class TaskService implements AgentTaskIntegration {
         // Peer sends must not count as fresh user attention: resetAutoResumeCount clears the
         // auto-resume budget and the user's interrupt latch, which only the user or parent may do.
         skipAutoResumeReset: true,
-        // Unique key ⇒ never coalesces (removable dedupe keys force a sealed queue entry), so
-        // sender attribution, queue caps, and previews survive later queued messages.
+        // Unique key ⇒ never coalesces (a dedupe key seals its queue entry), so sender
+        // attribution, queue caps, and previews survive later queued messages.
         queueDedupeKey: `${AGENT_PEER_MESSAGE_DEDUPE_PREFIX}${senderWorkspaceId}:${randomUUID()}`,
-        removableQueueDedupeKey: true,
         workspaceTurnContinuation: workspaceTurnMuxMetadata != null,
         preTurnMessages: [payloadRow],
         ...(spec.carriesProjectSkillContent === true
@@ -13730,13 +13858,13 @@ export class TaskService implements AgentTaskIntegration {
    * owning workflow run is no longer active. Covers both children the startup prepass
    * just transitioned to "interrupted" (inactive workflow owner) and historical garbage
    * left by interrupts before this sweep existed. Delegates to
-   * sweepEndedWorkflowRunTasks per inactive run so blocked reported ancestors are also
-   * resolved. Returns the number of inactive runs swept.
+   * sweepEndedWorkflowRunTasks per owning run so blocked reported ancestors are also
+   * resolved.
    */
-  private async archiveLeftoverTasksOfInactiveWorkflowRuns(): Promise<number> {
+  private async archiveLeftoverTasksOfInactiveWorkflowRuns(): Promise<void> {
     const cfg = this.config.loadConfigOrDefault();
     const index = this.buildAgentTaskIndex(cfg);
-    const inactiveRunIds = new Set<string>();
+    const runIds = new Set<string>();
     for (const [taskId, workspace] of index.byId) {
       if (isWorkspaceArchived(workspace.archivedAt, workspace.unarchivedAt)) continue;
       // Seed from two unarchived shapes so a crash mid-sweep still self-heals:
@@ -13744,20 +13872,20 @@ export class TaskService implements AgentTaskIntegration {
       // - reported tasks, covering a crash after phase 1 archived the interrupted
       //   children but before phase 2 archived the reported ancestor they block —
       //   at that point no unarchived interrupted task remains to re-seed the run.
-      // Reported tasks of ACTIVE runs are filtered out by the inactivity check below.
       if (workspace.taskStatus !== "interrupted" && !hasCompletedAgentReport(workspace)) {
         continue;
       }
-      // Non-workflow-owned tasks have no owner in ancestry → null → skipped (user-spawned
-      // interrupted tasks intentionally stay visible).
-      const inactiveOwner = await this.getInactiveWorkflowTaskOwnerForRecovery(taskId, cfg, index);
-      if (inactiveOwner == null) continue;
-      inactiveRunIds.add(inactiveOwner.runId);
+      // Non-workflow-owned tasks have no owner in ancestry → skipped (user-spawned
+      // interrupted tasks intentionally stay visible). Every owning run is a candidate and the
+      // sweep skips the active ones: a failed run keeps its running children
+      // (getInactiveWorkflowTaskOwner), but these leftovers of it are swept all the same.
+      for (const owner of this.findWorkflowTaskOwnersInAncestry(index, taskId)) {
+        runIds.add(owner.workflowTask.runId);
+      }
     }
-    for (const runId of inactiveRunIds) {
+    for (const runId of runIds) {
       await this.sweepEndedWorkflowRunTasks(runId);
     }
-    return inactiveRunIds.size;
   }
 
   /**
@@ -15832,24 +15960,14 @@ export class TaskService implements AgentTaskIntegration {
         );
       }
 
-      const agentType = coerceNonEmptyString(childEntry.workspace.agentType) ?? "agent";
-      const title = coerceNonEmptyString(report.title) ?? subagentUpdateFallbackTitle(agentType);
-      const reportContent = formatSubagentReportUserMessage({
+      const reportContent = formatAgentProgressUpdate(
         childWorkspaceId,
-        agentType,
-        title,
-        reportMarkdown: report.reportMarkdown,
-        status: "in_progress",
-        ...(childEntry.workspace.taskModelString != null
-          ? { model: childEntry.workspace.taskModelString }
-          : {}),
-        ...(childEntry.workspace.taskThinkingLevel != null
-          ? { thinkingLevel: childEntry.workspace.taskThinkingLevel }
-          : {}),
-        ...(report.structuredOutput !== undefined
-          ? { structuredOutput: report.structuredOutput }
-          : {}),
-      });
+        childEntry.workspace,
+        report,
+        activeExecution != null
+          ? this.getWorkspaceTurnManager().getWorkspaceTurnLateAfter(activeExecution.handleId)
+          : undefined
+      );
       // A progress report is itself the wake-up message. Unlike terminal attention, it must be
       // allowed through while this child is still active so review findings and other incremental
       // results can immediately background a foreground wait or queue behind a busy parent turn.
@@ -16051,9 +16169,7 @@ export class TaskService implements AgentTaskIntegration {
         ...(params.resolveRecipientHold === true ? { honorRecipientHold: true } : {}),
         ...(params.preTurnMessages != null ? { preTurnMessages: params.preTurnMessages } : {}),
         ...(params.onAccepted != null ? { onAccepted: params.onAccepted } : {}),
-        ...(params.queueDedupeKey != null
-          ? { queueDedupeKey: params.queueDedupeKey, removableQueueDedupeKey: true }
-          : {}),
+        ...(params.queueDedupeKey != null ? { queueDedupeKey: params.queueDedupeKey } : {}),
         ...(params.promoteAheadOfHiddenTurnEnd === true
           ? { promoteAheadOfHiddenTurnEnd: true }
           : {}),
@@ -16282,7 +16398,6 @@ export class TaskService implements AgentTaskIntegration {
         taskTurnKind: "required_report",
         startStreamInBackground: true,
         queueDedupeKey: taskRecoveryPromptDedupeKey(taskId, "timeout-finalization"),
-        removableQueueDedupeKey: true,
         onAccepted: persistFinalizationToken,
         onCanceled: (reason) => {
           log.debug("Workflow timeout finalization prompt was canceled", {
@@ -16784,7 +16899,7 @@ export class TaskService implements AgentTaskIntegration {
     options: { consumingWorkspaceId?: string } = {}
   ): Promise<{
     ownerWorkspaceId: string;
-    record: WorkspaceTurnTaskHandleRecord;
+    record: WorkspaceTurnSnapshot;
   } | null> {
     assert(
       ancestorWorkspaceId.length > 0,
@@ -16896,6 +17011,17 @@ export class TaskService implements AgentTaskIntegration {
     return this.listDescendantAgentTaskIdsFromIndex(index, workspaceId).length > 0;
   }
 
+  /**
+   * Whether the workspace owns live work that will report back: a child task, a workspace turn
+   * or a workflow run (prompt-cache keep-warm treats it as a pending wake).
+   */
+  async hasPendingTaskOwnedWork(workspaceId: string): Promise<boolean> {
+    return this.hasActiveTaskOwnedWork(
+      workspaceId,
+      this.buildAgentTaskIndex(this.config.loadConfigOrDefault())
+    );
+  }
+
   hasActiveDescendantAgentTasksForWorkspace(workspaceId: string): boolean {
     assert(
       workspaceId.length > 0,
@@ -16995,8 +17121,13 @@ export class TaskService implements AgentTaskIntegration {
     assert(ownerWorkspaceId.length > 0, "removeInactiveDescendantAgentTask requires owner");
     assert(taskId.length > 0, "removeInactiveDescendantAgentTask requires taskId");
 
+    // Only a removal someone asked for (task_remove, the user's removal) lists the processes the
+    // sub-agent left running; a root workspace's removal cascade calls the locked variant.
     return await this.withTaskTreeLifecycleLock(taskId, () =>
-      this.removeInactiveDescendantAgentTaskWhileTaskTreeLocked(ownerWorkspaceId, taskId, options)
+      this.removeInactiveDescendantAgentTaskWhileTaskTreeLocked(ownerWorkspaceId, taskId, {
+        ...options,
+        checkLeftoverProcesses: true,
+      })
     );
   }
 
@@ -17233,11 +17364,15 @@ export class TaskService implements AgentTaskIntegration {
     }
     // Bound to the attempt checked inactive above (#4478): another backend can reawaken the task
     // during the awaits since, and the removal must then refuse instead of deleting its checkout.
+    const checkoutOptions = {
+      ...(removal.options?.mutationGateHeld === true ? { mutationGateHeld: true } : {}),
+      ...(removal.options?.checkLeftoverProcesses === true ? { checkLeftoverProcesses: true } : {}),
+    };
     const result = await this.workspaceService.removeWhileTaskTreeLocked(
       removal.taskId,
       true,
       { expectedAttemptId: removal.entry.workspace.taskAttemptId },
-      removal.options?.mutationGateHeld === true ? { mutationGateHeld: true } : undefined
+      Object.keys(checkoutOptions).length > 0 ? checkoutOptions : undefined
     );
     return reportInactiveTaskRemoval(result, removal);
   }
@@ -17413,6 +17548,7 @@ export class TaskService implements AgentTaskIntegration {
     switch (result.data.status) {
       case "removed":
       case "already_removed":
+        warnings.push(...leftoverProcessWarnings(result.data));
         return Ok(warnings.length > 0 ? { warnings } : {});
       case "active":
         return Err("Stop the sub-agent before removing it.");
@@ -19263,11 +19399,14 @@ export class TaskService implements AgentTaskIntegration {
       configProjectPath: request.configProjectPath,
       workspaceKind: task.kind,
       taskModelString: task.taskModelString ?? defaultModel,
-      canonicalModel: request.canonicalModel,
-      effectiveThinkingLevel: task.taskThinkingLevel,
-      // Durable pro-mode source: the task record's aiSettings (written at
+      // Durable pro-mode and speed source: the task record's aiSettings (written at
       // creation, kept current by subsequent sends' persistence merge).
-      effectiveReasoningMode: coerceOpenAIReasoningMode(task.aiSettings?.reasoningMode),
+      childAiSettings: {
+        model: request.canonicalModel,
+        thinkingLevel: task.taskThinkingLevel,
+        reasoningMode: coerceOpenAIReasoningMode(task.aiSettings?.reasoningMode),
+        serviceTier: ServiceTierSchema.safeParse(task.aiSettings?.serviceTier).data,
+      },
       skipInitHook: request.skipInitHook,
       preferredTrunkBranch: task.taskTrunkBranch,
       workflowTask: task.workflowTask,
@@ -20046,7 +20185,6 @@ export class TaskService implements AgentTaskIntegration {
         agentInitiated: true,
         taskTurnKind: "required_report",
         queueDedupeKey: taskRecoveryPromptDedupeKey(workspaceId, "completion"),
-        removableQueueDedupeKey: true,
         // Startup recovery gates the server listener: return once the prompt is accepted and
         // let stream startup (runtime readiness, MCP, model) continue in the background.
         startStreamInBackground: options?.reason === "startup",
@@ -21314,7 +21452,6 @@ export class TaskService implements AgentTaskIntegration {
         goalId: goal.goalId,
         taskTurnKind: kind,
         queueDedupeKey: taskRecoveryPromptDedupeKey(workspaceId, "goal"),
-        removableQueueDedupeKey: true,
         turnAdmission: token,
         admissionStale: isStale,
         // The one wrap-up is consumed only by an accepted send (a canceled or refused one leaves
@@ -21738,7 +21875,7 @@ export class TaskService implements AgentTaskIntegration {
     event: ErrorEvent,
     /** Captured by the error listener in the event's own tick, before the lock wait. */
     errorAttemptId: string | undefined
-  ): Promise<void> {
+  ): Promise<typeof SETTLE_AFTER_RETRY_DECISION | undefined> {
     if (await this.getWorkspaceTurnManager().finalizeWorkspaceTurnFromStreamError(event)) {
       return;
     }
@@ -21870,8 +22007,9 @@ export class TaskService implements AgentTaskIntegration {
 
     if (status !== "awaiting_report") {
       // Retryable errors during `running` are handled by the agent session's
-      // retry loop; TaskService only intervenes once the task owes its report.
-      return;
+      // retry loop; TaskService only intervenes once the task owes its report,
+      // or once that loop gave up (checked after the lock: see failTaskIfAutoRetryExhausted).
+      return SETTLE_AFTER_RETRY_DECISION;
     }
 
     log.warn(
@@ -21888,6 +22026,57 @@ export class TaskService implements AgentTaskIntegration {
       reason: "error",
       error: event,
     });
+  }
+
+  /**
+   * A retryable error type with a consecutive limit (getConsecutiveAutoRetryLimit) that the
+   * session's RetryManager abandoned: no retry and no later stream event follow, so the task
+   * settles like a non-retryable error instead of leaving its parent waiting until timeout.
+   *
+   * The session's decision is awaited outside the workspace event lock: a stop or hard timeout
+   * takes that lock and can be what ends the error handling, so waiting inside it deadlocks.
+   * The row is re-read under the lock, since anything may have settled it meanwhile.
+   */
+  private async failTaskIfAutoRetryExhausted(
+    event: ErrorEvent,
+    errorAttemptId: string | undefined
+  ): Promise<void> {
+    const { workspaceId, errorType } = event;
+    if (errorType == null || getConsecutiveAutoRetryLimit(errorType) == null) return;
+    const outcome = await this.workspaceService.waitForPendingStreamErrorRecoveryDecision(
+      workspaceId,
+      event.messageId
+    );
+    if (outcome === "retry-started") return;
+    await this.workspaceEventLocks.withLock(workspaceId, async () => {
+      const entry = this.findRunningTaskEntryOfAttempt(workspaceId, errorAttemptId);
+      if (!entry || !this.workspaceService.hasExhaustedAutoRetryLimit(workspaceId, errorType)) {
+        return;
+      }
+      log.error("Task stream error exhausted its auto-retries; interrupting task", {
+        workspaceId,
+        errorType,
+        error: event.error,
+      });
+      await this.failAgentTaskTerminally(
+        workspaceId,
+        entry,
+        { errorType, errorMessage: event.error },
+        { expectedAttemptId: errorAttemptId ?? null }
+      );
+    });
+  }
+
+  /** The task row while it runs under the given attempt (no other writer re-admitted it). */
+  private findRunningTaskEntryOfAttempt(
+    workspaceId: string,
+    attemptId: string | undefined
+  ): ReturnType<typeof findWorkspaceEntry> {
+    const entry = findWorkspaceEntry(this.config.loadConfigOrDefault(), workspaceId);
+    if (!entry?.workspace.parentWorkspaceId || entry.workspace.taskStatus !== "running") {
+      return null;
+    }
+    return rowSupersedes(entry.workspace, attemptId) ? null : entry;
   }
 
   /**
@@ -22526,17 +22715,16 @@ export class TaskService implements AgentTaskIntegration {
 
       // Resolve a new Exec phase from this workspace, not its parent. A Plan-only
       // PRO preference still falls through via the existing workspace fallback.
-      const { taskModelString, canonicalModel, effectiveThinkingLevel, effectiveReasoningMode } =
-        await this.resolveTaskAISettings({
-          cfg: this.config.loadConfigOrDefault(),
-          parentWorkspaceId: args.workspaceId,
-          parentMeta: args.entry.workspace,
-          agentId: targetAgentId,
-          parentRuntimeAiSettings: {
-            modelString: args.entry.workspace.taskModelString,
-            thinkingLevel: args.entry.workspace.taskThinkingLevel,
-          },
-        });
+      const { taskModelString, childAiSettings } = await this.resolveTaskAISettings({
+        cfg: this.config.loadConfigOrDefault(),
+        parentWorkspaceId: args.workspaceId,
+        parentMeta: args.entry.workspace,
+        agentId: targetAgentId,
+        parentRuntimeAiSettings: {
+          modelString: args.entry.workspace.taskModelString,
+          thinkingLevel: args.entry.workspace.taskThinkingLevel,
+        },
+      });
 
       let handoffSuperseded = false;
       await this.editWorkspaceEntry(args.workspaceId, (workspace) => {
@@ -22544,13 +22732,9 @@ export class TaskService implements AgentTaskIntegration {
         if (handoffSuperseded) return;
         workspace.agentId = targetAgentId;
         workspace.agentType = targetAgentId;
-        workspace.aiSettings = {
-          model: canonicalModel,
-          thinkingLevel: effectiveThinkingLevel,
-          ...(effectiveReasoningMode != null ? { reasoningMode: effectiveReasoningMode } : {}),
-        };
+        workspace.aiSettings = { ...childAiSettings };
         workspace.taskModelString = taskModelString;
-        workspace.taskThinkingLevel = effectiveThinkingLevel;
+        workspace.taskThinkingLevel = childAiSettings.thinkingLevel;
         // The handoff starts a fresh Exec phase and ignores explicit spawn arguments, so
         // plan-phase pins end here. Keep the marker: the task stays new-style (refreshable).
         if (workspace.taskAiPins != null) workspace.taskAiPins = {};
@@ -22598,8 +22782,9 @@ export class TaskService implements AgentTaskIntegration {
           {
             model: taskModelString,
             agentId: targetAgentId,
-            thinkingLevel: effectiveThinkingLevel,
-            ...(effectiveReasoningMode != null ? { reasoningMode: effectiveReasoningMode } : {}),
+            thinkingLevel: childAiSettings.thinkingLevel,
+            reasoningMode: childAiSettings.reasoningMode,
+            serviceTier: childAiSettings.serviceTier,
           },
           {
             acceptanceOrigin: "automatic",

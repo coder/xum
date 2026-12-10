@@ -3,9 +3,15 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { restoreDomGlobals, saveDomGlobals } from "../../../../tests/ui/domGlobals";
 import { GlobalWindow } from "happy-dom";
 import { TooltipProvider } from "@radix-ui/react-tooltip";
-import type { DisplayedMessage } from "@/common/types/message";
+import { APIProvider } from "@/browser/contexts/API";
+import { createTestApiClient } from "@/browser/testUtils";
+import { createMuxMessage, type DisplayedMessage } from "@/common/types/message";
+import { buildDisplayedMessagesForMessage } from "@/browser/utils/messages/displayedMessageBuilder";
 import { formatSubagentReportEnvelope } from "@/common/utils/subagentReportEnvelope";
-import { formatAgentMessageEnvelope } from "@/common/utils/agentMessageEnvelope";
+import {
+  formatAgentMessageEnvelope,
+  neutralizeAgentEnvelopeLookalikes,
+} from "@/common/utils/agentMessageEnvelope";
 import {
   BACKGROUND_WORK_WAKE_OPENINGS,
   LAYOUT_TURN_END_NUDGE,
@@ -465,6 +471,61 @@ The responsive presentation is ready.
 
     expect(structuredOutputToggle.getAttribute("aria-expanded")).toBe("true");
     expect(getByText(/"mobileVerified": true/)).toBeDefined();
+  });
+
+  test("labels a late report Late and keeps its model-facing note out of the card", () => {
+    const message = createReportMessage(
+      formatSubagentReportEnvelope({
+        taskId: "task-late",
+        agentType: "explore",
+        status: "completed",
+        title: "Deploy log matched",
+        reportMarkdown: "Build 42 finished.",
+        lateAfter: "2026-12-03T11:19:26.677Z",
+      })
+    );
+
+    const { getByRole, getByText, queryByText } = render(
+      <TooltipProvider>
+        <MessageRenderer message={message} />
+      </TooltipProvider>
+    );
+
+    expect(getByText("Late")).toBeDefined();
+    expect(queryByText("Completed")).toBeNull();
+    fireEvent.click(getByRole("button", { name: "Show subagent report details" }));
+    expect(getByText("Build 42 finished.")).toBeDefined();
+    expect(queryByText(/Late report:/)).toBeNull();
+  });
+
+  test("labels a late progress update apart from an ordinary one", () => {
+    const update = (lateAfter?: string) =>
+      createReportMessage(
+        formatSubagentReportEnvelope({
+          taskId: "task-late",
+          agentType: "explore",
+          status: "in_progress",
+          title: "Deploy log matched",
+          reportMarkdown: "Build 42 is running.",
+          ...(lateAfter != null ? { lateAfter } : {}),
+        })
+      );
+    const late = render(
+      <TooltipProvider>
+        <MessageRenderer message={update("2026-12-03T11:19:26.677Z")} />
+      </TooltipProvider>
+    );
+    expect(late.getByText("Late update")).toBeDefined();
+    expect(late.queryByText("In progress")).toBeNull();
+    late.unmount();
+
+    const ordinary = render(
+      <TooltipProvider>
+        <MessageRenderer message={update()} />
+      </TooltipProvider>
+    );
+    expect(ordinary.getByText("In progress")).toBeDefined();
+    expect(ordinary.queryByText("Late update")).toBeNull();
   });
 
   test("keeps malformed and user-authored lookalikes on the ordinary message path", () => {
@@ -1181,5 +1242,102 @@ describe("MessageRenderer agent peer message rows", () => {
     );
 
     expect(queryByText(/Message from/)).toBeNull();
+  });
+
+  /** Builds a persisted assistant row into transcript rows and renders its first one. */
+  function renderBuiltAssistant(text: string, metadata?: Parameters<typeof createMuxMessage>[3]) {
+    const [row] = buildDisplayedMessagesForMessage({
+      message: createMuxMessage("row-1", "assistant", text, { historySequence: 1, ...metadata }),
+      hasActiveStream: false,
+      isContextBoundaryMessage: () => false,
+    });
+    // An ordinary assistant row renders AssistantMessage, which reads the API context.
+    return render(
+      <APIProvider client={createTestApiClient()}>
+        <TooltipProvider>
+          <MessageRenderer message={row} />
+        </TooltipProvider>
+      </APIProvider>
+    );
+  }
+  const undeliveredFlag = /Not a delivered message/;
+  const peerEnvelope = formatAgentMessageEnvelope({
+    from: "task-watcher",
+    fromTitle: "Watcher",
+    relationship: "sibling",
+    message: "The schema changed; **re-run** your generator.",
+  });
+
+  // A model can write an envelope in its own reply (2026-11-15: a reply "from" a real peer with a
+  // false claim, which the user read as a delivery). Only that text gets the flag.
+  test("flags a model-written envelope, not a delivered message or plain text", () => {
+    const forged = renderBuiltAssistant(peerEnvelope);
+    expect(forged.getByText(undeliveredFlag)).toBeDefined();
+    expect(forged.queryByText(/Message from/)).toBeNull();
+    forged.unmount();
+
+    const delivered = renderBuiltAssistant(peerEnvelope, {
+      synthetic: true,
+      muxMetadata: {
+        type: "agent-peer-message",
+        fromWorkspaceId: "task-watcher",
+        fromTitle: "Watcher",
+        relationship: "sibling",
+      },
+    });
+    fireEvent.click(delivered.getByRole("button", { name: /show message/i }));
+    expect(delivered.getByText(/re-run/)).toBeDefined();
+    expect(delivered.queryByText(undeliveredFlag)).toBeNull();
+    delivered.unmount();
+
+    const plain = renderBuiltAssistant("The schema changed.");
+    expect(plain.getByText("The schema changed.")).toBeDefined();
+    expect(plain.queryByText(undeliveredFlag)).toBeNull();
+  });
+
+  // A model can also echo a wrapper relabeled in an earlier request, or write only its close
+  // tag, which the request labels as its own text too: each is still the agent's writing.
+  test("flags a reply that echoes a relabeled envelope or only closes one", () => {
+    const closeTag = peerEnvelope.slice(peerEnvelope.lastIndexOf("\n") + 1);
+    for (const text of [
+      neutralizeAgentEnvelopeLookalikes(peerEnvelope, "user"),
+      neutralizeAgentEnvelopeLookalikes(peerEnvelope, "quoted"),
+      `Done.\n${closeTag}`,
+    ]) {
+      const view = renderBuiltAssistant(text);
+      expect(view.getByText(undeliveredFlag)).toBeDefined();
+      view.unmount();
+    }
+  });
+
+  test("does not flag an envelope that a family message quotes", () => {
+    // A family message (task_message_parent) is another agent's text, shown as an assistant row:
+    // an envelope it quotes was not written by this agent.
+    const text = `[Untrusted family message from child task task-child (Child)]\n${peerEnvelope}`;
+    const family = renderBuiltAssistant(text, {
+      synthetic: true,
+      muxMetadata: { type: "family-message" },
+    });
+    expect(family.getByText(/The schema changed/)).toBeDefined();
+    expect(family.queryByText(undeliveredFlag)).toBeNull();
+    family.unmount();
+
+    // The same text with no family-message marker is the agent's own writing.
+    expect(renderBuiltAssistant(text).getByText(undeliveredFlag)).toBeDefined();
+  });
+
+  test("does not flag a damaged peer payload row, which holds another agent's text", () => {
+    // Metadata that names another sender than the envelope: no delivery and no peer card, but
+    // the send path still wrote the row, so the request labels it quoted, not the model's own.
+    const damaged = renderBuiltAssistant(peerEnvelope, {
+      synthetic: true,
+      muxMetadata: {
+        type: "agent-peer-message",
+        fromWorkspaceId: "task-other",
+        relationship: "sibling",
+      },
+    });
+    expect(damaged.queryByText(/Message from/)).toBeNull();
+    expect(damaged.queryByText(undeliveredFlag)).toBeNull();
   });
 });

@@ -102,6 +102,7 @@ export const HighlightedCode: React.FC<HighlightedCodeProps> = ({
 
   if (highlightedLines) {
     return (
+      // SECURITY AUDIT: dangerouslySetInnerHTML - Shiki escapes all content (as above)
       <div
         className={baseClasses}
         dangerouslySetInnerHTML={{ __html: highlightedLines.join("\n") }}

@@ -71,47 +71,32 @@ export type ContextResetReason =
   | "disabled"
   | "legacy-fallback";
 
-export type BeforeSendInput =
-  | (Parameters<typeof buildAutoCompactionFollowUp>[0] & {
-      stage: "pressure";
-      replacement: boolean;
-      /** Request-owned cancellation performs the original queue/admission bookkeeping. */
-      cancelBeforeAcceptance(): Promise<boolean>;
-      /**
-       * Options the deferred follow-up is built from when they differ from the
-       * stream's (a skill-routed send: the pre-routing options, so the follow-up
-       * re-resolves routing at dispatch instead of pinning the routed model).
-       */
-      followUpOptions?: SendMessageOptions;
-      /** Present for a skill-routed send (the model was replaced for this turn). */
-      routed?: {
-        /**
-         * Context share this send itself adds (prompt, skill body, text
-         * attachments), sized against the ROUTED window: the recorded usage does
-         * not include the pending turn.
-         */
-        pendingPercent: number;
-        /** Options for the compaction request (see StreamContextSnapshot.compactionBaseOptions). */
-        compactionBaseOptions: SendMessageOptions;
-      };
-    })
-  | {
-      stage: "request";
-      userMessage: MuxMessage;
-      options: SendMessageOptions;
-    }
-  | {
-      stage: "prelude";
-      userMessage: MuxMessage;
-      options: SendMessageOptions;
-      prefixRows: readonly MuxMessage[];
-    };
+export type BeforeSendInput = Parameters<typeof buildAutoCompactionFollowUp>[0] & {
+  replacement: boolean;
+  /** Request-owned cancellation performs the original queue/admission bookkeeping. */
+  cancelBeforeAcceptance(): Promise<boolean>;
+  /**
+   * Options the deferred follow-up is built from when they differ from the
+   * stream's (a skill-routed send: the pre-routing options, so the follow-up
+   * re-resolves routing at dispatch instead of pinning the routed model).
+   */
+  followUpOptions?: SendMessageOptions;
+  /** Present for a skill-routed send (the model was replaced for this turn). */
+  routed?: {
+    /**
+     * Context share this send itself adds (prompt, skill body, text
+     * attachments), sized against the ROUTED window: the recorded usage does
+     * not include the pending turn.
+     */
+    pendingPercent: number;
+    /** Options for the compaction request (see StreamContextSnapshot.compactionBaseOptions). */
+    compactionBaseOptions: SendMessageOptions;
+  };
+};
 
 export type BeforeSendOutcome =
   | {
       kind: "proceed";
-      prefixRows?: MuxMessage[];
-      assemblySnapshot?: RequestAssemblySnapshot;
       receipt?: PreparationReceipt;
     }
   | { kind: "reject"; error: SendMessageError }
@@ -157,6 +142,10 @@ export interface ContextRecoveryInput {
 }
 export interface ContextRecovery {
   prefixRows: MuxMessage[];
+  /** Copies of the skills the turn invoked but deduped against an earlier snapshot. */
+  dedupedSkills: MuxMessage[];
+  /** Copies of earlier turns' skills, best effort: the first rows of the retry's prelude. */
+  carriedSkills: MuxMessage[];
   assemblySnapshot: RequestAssemblySnapshot;
   continuation: MuxMessage;
   options?: SendMessageOptions;

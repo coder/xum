@@ -600,6 +600,29 @@ describe("ProviderService.getConfig", () => {
     });
   });
 
+  it("sends the entries a partly failed Coder catalog refresh kept as a partial catalog", () => {
+    withTempConfig((config, service) => {
+      // #5659: such a refresh writes no discoveredModels (readCoderCatalogState).
+      const store = new ProvidersConfigStore(config.rootDir);
+      store.saveProvidersConfig({
+        coder: {
+          deploymentUrl: "https://coder.example.com",
+          staleDiscoveredModels: ["anthropic/claude-sonnet-4-5"],
+        },
+      });
+      const partial = service.getConfig().coder;
+      expect(partial.discoveredModels).toEqual(["anthropic/claude-sonnet-4-5"]);
+      expect(partial.catalogPartial).toBe(true);
+
+      store.saveProvidersConfig({
+        coder: { deploymentUrl: "https://coder.example.com", discoveredModels: [] },
+      });
+      const loaded = service.getConfig().coder;
+      expect(loaded.discoveredModels).toEqual([]);
+      expect(loaded.catalogPartial).toBeUndefined();
+    });
+  });
+
   it("exposes Coder canonicalRoutes limited to known origins with instance names", () => {
     withTempConfig((config, service) => {
       new ProvidersConfigStore(config.rootDir).saveProvidersConfig({
@@ -1708,6 +1731,29 @@ describe("ProviderService.setConfig", () => {
       expect(cfg.anthropic.apiKeySet).toBe(true);
       expect(cfg.anthropic.cacheTtl).toBeUndefined();
       expect(Object.prototype.hasOwnProperty.call(cfg.anthropic, "cacheTtl")).toBe(false);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  // Keep-warm is on unless turned off: Settings shows it on for an absent or malformed value,
+  // as the backend treats it.
+  it.each([
+    { stored: false, surfaced: false },
+    { stored: true, surfaced: undefined },
+    { stored: undefined, surfaced: undefined },
+    { stored: "false", surfaced: undefined },
+  ])("surfaces Anthropic cacheKeepWarm $stored as $surfaced", ({ stored, surfaced }) => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "mux-provider-service-"));
+    try {
+      const config = new Config(tmpDir);
+      new ProvidersConfigStore(config.rootDir).saveProvidersConfig({
+        anthropic: { apiKey: "sk-ant-test", cacheKeepWarm: stored },
+      } as Parameters<ProvidersConfigStore["saveProvidersConfig"]>[0]);
+
+      const cfg = new ProviderService(config).getConfig();
+
+      expect(cfg.anthropic.cacheKeepWarm).toBe(surfaced);
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }

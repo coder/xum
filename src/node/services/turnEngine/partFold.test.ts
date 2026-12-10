@@ -20,6 +20,7 @@ interface ReplayState {
   lastPartTimestamp: number;
   toolCalls: Map<string, unknown>;
   anthropicMessagesWire: boolean;
+  currentStepStartIndex: number;
 }
 
 function applyToState(state: ReplayState, step: FoldStep): void {
@@ -27,13 +28,14 @@ function applyToState(state: ReplayState, step: FoldStep): void {
   for (const intent of step.intents) {
     if (intent._tag === "OpenReasoningBlock") {
       state.block = {};
+    } else if (intent._tag === "StartStep") {
+      state.currentStepStartIndex = state.parts.length;
     } else if (intent._tag === "Append") {
       state.parts.push(intent.part);
       if (intent.trackInBlock && state.block) state.block.lastPart = intent.part;
     } else if (intent._tag === "UpdateReasoningPart") {
       const target = state.parts[intent.index];
       if (target?.type !== "reasoning") throw new Error("update of a non-reasoning part");
-      if (intent.signature) target.signature = intent.signature;
       target.providerOptions = intent.providerOptions;
       if (intent.trackInBlock && state.block) state.block.lastPart = target;
     } else if (intent._tag === "RecordToolCall") {
@@ -53,6 +55,7 @@ function replay(
     lastPartTimestamp: 0,
     toolCalls: new Map(),
     anthropicMessagesWire: false,
+    currentStepStartIndex: 0,
     ...initial,
   };
   const steps = sequence.map(([part, now]) => {
@@ -66,6 +69,7 @@ function replay(
         lastPartTimestamp: state.lastPartTimestamp,
         model: MODEL,
         anthropicMessagesWire: state.anthropicMessagesWire,
+        currentStepStartIndex: state.currentStepStartIndex,
         toolCalls: state.toolCalls,
       },
       part,
@@ -164,7 +168,7 @@ describe("partFold", () => {
     ]);
     expect(tags(steps[3])).toEqual(["OpenReasoningBlock", "Append"]);
     expect(state.parts).toEqual([
-      { type: "reasoning", text: "thinking", timestamp: 11, signature: undefined },
+      { type: "reasoning", text: "thinking", timestamp: 11, providerOptions: undefined },
       { type: "reasoning", text: "", timestamp: 13, providerOptions: redacted },
     ]);
     expect(state.block?.lastPart).toBe(state.parts[1]);
@@ -181,7 +185,6 @@ describe("partFold", () => {
         {
           _tag: "UpdateReasoningPart",
           index: 0,
-          signature: undefined,
           providerOptions: { openai: { itemId: "rs_1", reasoningEncryptedContent: "enc" } },
           trackInBlock: true,
         },
@@ -225,7 +228,6 @@ describe("partFold", () => {
         {
           _tag: "UpdateReasoningPart",
           index: 0,
-          signature: "sig",
           providerOptions: { anthropic: { signature: "sig" } },
           trackInBlock: false,
         },
@@ -250,7 +252,6 @@ describe("partFold", () => {
         type: "reasoning",
         text: "thinking",
         timestamp: 10,
-        signature: "sig",
         providerOptions: { anthropic: { signature: "sig" } },
       },
     ]);
@@ -267,15 +268,15 @@ describe("partFold", () => {
       [reasoningDelta("", { anthropic: { signature: "sig2" } }), 10],
     ]);
     expect(tags(steps[5])).toEqual(["Append"]);
-    expect(state.parts.map((part) => (part.type === "reasoning" ? part.signature : null))).toEqual([
-      "sig1",
-      "sig2",
-    ]);
+    expect(
+      state.parts.map((part) =>
+        part.type === "reasoning" ? part.providerOptions?.anthropic?.signature : null
+      )
+    ).toEqual(["sig1", "sig2"]);
     expect(state.parts[1]).toEqual({
       type: "reasoning",
       text: "",
       timestamp: 12,
-      signature: "sig2",
       providerOptions: { anthropic: { signature: "sig2" } },
     });
     expect(state.block?.lastPart).toBe(state.parts[1]);
@@ -300,7 +301,6 @@ describe("partFold", () => {
         {
           _tag: "UpdateReasoningPart",
           index: 0,
-          signature: undefined,
           providerOptions: { openai: { itemId: "rs_1" } },
           trackInBlock: false,
         },
@@ -334,7 +334,6 @@ describe("partFold", () => {
         {
           _tag: "UpdateReasoningPart",
           index: 2,
-          signature: undefined,
           providerOptions: endOptions,
           trackInBlock: false,
         },
@@ -440,7 +439,9 @@ describe("partFold", () => {
             toolName: "bash",
             output,
             providerExecuted: undefined,
+            nativeServerTool: null,
             modelOnlyNotifications: undefined,
+            errorText: undefined,
           },
         ],
         lastPartTimestamp: 100,
@@ -473,6 +474,59 @@ describe("partFold", () => {
       ]);
     });
 
+    test("a web search result keeps its ciphertext only when it replays natively", () => {
+      const results = [
+        {
+          type: "web_search_result",
+          url: "https://example.com",
+          title: "Example",
+          pageAge: null,
+          encryptedContent: "enc",
+        },
+      ];
+      const stripped = [
+        { type: "web_search_result", url: "https://example.com", title: "Example", pageAge: null },
+      ];
+      const search = toolCall("web_search", { providerExecuted: true, input: { query: "xum" } });
+      const result = (output: unknown): FoldablePart => ({
+        type: "tool-result",
+        toolCallId: "call-1",
+        toolName: "web_search",
+        output,
+        providerExecuted: true,
+      });
+      const stored = (between: FoldablePart[], output: unknown = results, wire = true) => {
+        const sequence: Array<[FoldablePart, number]> = [search, ...between, result(output)].map(
+          (part) => [part, 100]
+        );
+        const finish = replay(sequence, { anthropicMessagesWire: wire })
+          .steps.at(-1)
+          ?.intents.find((intent) => intent._tag === "FinishToolCall");
+        return finish?._tag === "FinishToolCall"
+          ? { native: finish.nativeServerTool, output: finish.output }
+          : null;
+      };
+      // The result right after its call, in the same step, on the Anthropic wire.
+      expect(stored([])).toEqual({ native: "inline", output: results });
+      // Deferred: the result opens the step after its call's (a parallel client call between).
+      const bash: FoldablePart = { ...toolCall("bash"), toolCallId: "call-2" };
+      expect(stored([bash, { type: "start-step" }])).toEqual({
+        native: "deferred",
+        output: results,
+      });
+      // A client call between them in its step: the request still sends the call and its result
+      // together, before the client call (the AI SDK sends client calls last).
+      expect(stored([bash])).toEqual({ native: "inline", output: results });
+      // A result the SDK's replay schema rejects (no url), one the API rejects (its title null,
+      // or missing as the SDK streams a null title), and any other wire.
+      expect(stored([], [{ ...results[0], url: undefined }])?.native).toBe(null);
+      const { title: _title, ...untitled } = results[0];
+      const { title: _strippedTitle, ...untitledStripped } = stripped[0];
+      expect(stored([], [{ ...untitled, title: null }])?.native).toBe(null);
+      expect(stored([], [untitled])).toEqual({ native: null, output: [untitledStripped] });
+      expect(stored([], results, false)).toEqual({ native: null, output: stripped });
+    });
+
     test("a result without a tracked call is logged as an orphan and still completed", () => {
       const { steps } = replay([
         [
@@ -494,7 +548,9 @@ describe("partFold", () => {
           toolName: "web_search",
           output: "ok",
           providerExecuted: true,
+          nativeServerTool: null,
           modelOnlyNotifications: undefined,
+          errorText: undefined,
         },
       ]);
     });
@@ -516,6 +572,29 @@ describe("partFold", () => {
       const cyclicOutput = errorText(cyclic) as { success: boolean; error: unknown };
       expect(cyclicOutput.success).toBe(false);
       expect(typeof cyclicOutput.error).toBe("string");
+    });
+
+    test("a client tool error keeps the error text the SDK sends the model", () => {
+      const cyclic: Record<string, unknown> = { code: 7 };
+      cyclic.self = cyclic;
+      const sentText = (error: unknown, providerExecuted?: boolean) => {
+        const { steps } = replay([
+          [
+            { type: "tool-error", toolCallId: "call-1", toolName: "bash", error, providerExecuted },
+            100,
+          ],
+        ]);
+        const finish = steps[0].intents[1];
+        return finish._tag === "FinishToolCall" ? finish.errorText : null;
+      };
+      // The SDK's getErrorMessage: an Error's toString(), not its message.
+      expect(sentText(new Error("exit 1"))).toBe("Error: exit 1");
+      expect(sentText("not found")).toBe("not found");
+      expect(sentText({ code: 7 })).toBe('{"code":7}');
+      // A cyclic payload must not throw out of the fold.
+      expect(typeof sentText(cyclic)).toBe("string");
+      // A provider-executed error is sent as error-json, so it keeps the output form.
+      expect(sentText(new Error("exit 1"), true)).toBeUndefined();
     });
   });
 

@@ -37,6 +37,7 @@ const STATUS_PAGE: ArtifactReadResult = {
   modifiedMs: 1,
   encoding: "utf8",
   content: STATUS_HTML,
+  lossless: true,
 };
 
 function setup(

@@ -394,7 +394,7 @@ type ResolveAndCreateModelSpy = ReturnType<
 >;
 
 /** The real pipeline, before stubCommonStreamMessageDependencies replaces it. */
-const realPrepareMessagesForProvider = messagePipeline.prepareMessagesForProvider;
+const realConvertMessagesForProvider = messagePipeline.convertMessagesForProvider;
 
 function stubCommonStreamMessageDependencies(args: {
   service: AIService;
@@ -417,8 +417,8 @@ function stubCommonStreamMessageDependencies(args: {
     args: Parameters<typeof turnContextAssembler.buildStreamSystemContext>[0],
     builtInstructionSources: InstructionSources
   ) => void;
-  onPrepareMessagesForProvider?: (
-    args: Parameters<typeof messagePipeline.prepareMessagesForProvider>[0]
+  onConvertMessagesForProvider?: (
+    args: Parameters<typeof messagePipeline.convertMessagesForProvider>[0]
   ) => void;
   /** Skills the stubbed system context advertises to the turn (agent_skill_read's description). */
   availableSkills?: AgentSkillDescriptor[];
@@ -462,11 +462,14 @@ function stubCommonStreamMessageDependencies(args: {
       ancestorPlanFilePaths: [],
     });
   });
-  spyOn(messagePipeline, "prepareMessagesForProvider").mockImplementation((pipelineArgs) => {
-    args.onPrepareMessagesForProvider?.(pipelineArgs);
+  // The stub below hands back history rows, not provider messages, and the request's debug
+  // report (reportProviderMessages) validates provider messages, so it is stubbed with it.
+  spyOn(messagePipeline, "reportProviderMessages").mockImplementation(() => undefined);
+  spyOn(messagePipeline, "convertMessagesForProvider").mockImplementation((pipelineArgs) => {
+    args.onConvertMessagesForProvider?.(pipelineArgs);
     return Promise.resolve(
       pipelineArgs.messagesWithSentinel as unknown as Awaited<
-        ReturnType<typeof messagePipeline.prepareMessagesForProvider>
+        ReturnType<typeof messagePipeline.convertMessagesForProvider>
       >
     );
   });
@@ -793,6 +796,109 @@ describe("AIService side-chat tool ceiling", () => {
       }
     );
   }
+});
+
+describe("AIService [CONTINUE] record", () => {
+  afterEach(() => mock.restore());
+
+  // A resume's request ends with [CONTINUE] after the partial row. The record must be in
+  // chat.jsonl before the turn's own row is appended, while the partial row is still the newest
+  // one; a request that ends with a user row records nothing.
+  it.each([
+    { name: "a resume after a partial row", resume: true },
+    { name: "a new user message", resume: false },
+  ])("$name: the partial row records whether the request ended with [CONTINUE]", async (c) => {
+    const testHistory = await createTestHistoryService();
+    try {
+      const metadata = createLocalWorkspaceMetadata("continue-record", testHistory.tempDir);
+      const harness = createBasicAIService(testHistory.tempDir, {
+        historyService: testHistory.historyService,
+      });
+      const startStreamCalls: TurnExecutionOptions[] = [];
+      stubCommonStreamMessageDependencies({ ...harness, metadata, startStreamCalls });
+      spyOn(harness.historyService, "appendToHistory").mockRestore();
+      spyOn(harness.historyService, "commitPartial").mockRestore();
+      const rows = [
+        createMuxMessage("u1", "user", "first prompt"),
+        createMuxMessage("a1", "assistant", "Starting response...", { partial: true }),
+        ...(c.resume ? [] : [createMuxMessage("u2", "user", "follow-up")]),
+      ];
+      for (const row of rows) {
+        expect((await harness.historyService.appendToHistory(metadata.id, row)).success).toBe(true);
+      }
+      const history = await harness.historyService.getHistoryFromLatestBoundary(metadata.id);
+      if (!history.success) throw new Error(history.error);
+
+      const result = await harness.service.streamMessage({
+        messages: history.data,
+        workspaceId: metadata.id,
+        modelString: "openai:gpt-5.2",
+        thinkingLevel: "off",
+      });
+      expect(result.success).toBe(true);
+
+      // convertMessagesForProvider is stubbed: the request's last message is still a row.
+      const sent = JSON.stringify(startStreamCalls.at(-1)?.messages.at(-1) ?? null);
+      expect(sent.includes("[CONTINUE]")).toBe(c.resume);
+      const after = await harness.historyService.getHistoryFromLatestBoundary(metadata.id);
+      if (!after.success) throw new Error(after.error);
+      const partial = after.data.find((row) => row.id === "a1");
+      expect(partial?.metadata?.continueSent === true).toBe(c.resume);
+    } finally {
+      await testHistory.cleanup();
+    }
+  });
+});
+
+describe("AIService records on one row", () => {
+  afterEach(() => mock.restore());
+
+  // An exec resume after a plan reply's partial row ends with [CONTINUE] and the agent switch
+  // note after it, and that row records both. The note's record is the row as the request read
+  // it, so written after continueSent it would drop that record. Each updateHistory rewrites all
+  // of chat.jsonl, so both records go in one write.
+  it("a resume that switches agents records the note and the [CONTINUE] in one row write", async () => {
+    const testHistory = await createTestHistoryService();
+    try {
+      const metadata = createLocalWorkspaceMetadata("both-records", testHistory.tempDir);
+      const harness = createBasicAIService(testHistory.tempDir, {
+        historyService: testHistory.historyService,
+      });
+      // The stubbed agent resolution runs every request under exec.
+      stubCommonStreamMessageDependencies({ ...harness, metadata });
+      spyOn(harness.historyService, "appendToHistory").mockRestore();
+      spyOn(harness.historyService, "commitPartial").mockRestore();
+      const rows = [
+        createMuxMessage("u1", "user", "first prompt"),
+        createMuxMessage("a1", "assistant", "Planning...", { partial: true, agentId: "plan" }),
+      ];
+      for (const row of rows) {
+        expect((await harness.historyService.appendToHistory(metadata.id, row)).success).toBe(true);
+      }
+      const history = await harness.historyService.getHistoryFromLatestBoundary(metadata.id);
+      if (!history.success) throw new Error(history.error);
+      const writes = spyOn(harness.historyService, "updateHistory");
+
+      const result = await harness.service.streamMessage({
+        messages: history.data,
+        workspaceId: metadata.id,
+        modelString: "openai:gpt-5.2",
+        thinkingLevel: "off",
+      });
+      expect(result.success).toBe(true);
+
+      expect(writes.mock.calls.filter(([, row]) => row.id === "a1")).toHaveLength(1);
+      const after = await harness.historyService.getHistoryFromLatestBoundary(metadata.id);
+      if (!after.success) throw new Error(after.error);
+      const partial = after.data.find((row) => row.id === "a1");
+      expect(partial?.metadata?.continueSent).toBe(true);
+      const notes = partial?.metadata?.agentTransition ?? [];
+      expect(notes.map((note) => note.agentId)).toEqual(["exec"]);
+      expect(notes[0]?.text).toContain("Agent switched from plan to exec");
+    } finally {
+      await testHistory.cleanup();
+    }
+  });
 });
 
 describe("AIService workspace metadata lookup", () => {
@@ -1690,7 +1796,7 @@ describe("AIService.streamMessage compaction boundary slicing", () => {
         streamSystemContextMemoryToolFlags.push(contextArgs.memoryToolAvailable);
         streamSystemContextStatusPageFlags.push(contextArgs.statusPageAgent);
       },
-      onPrepareMessagesForProvider: (pipelineArgs) => {
+      onConvertMessagesForProvider: (pipelineArgs) => {
         preparedPayloadMessageIds.push(
           pipelineArgs.messagesWithSentinel.map((message) => message.id)
         );
@@ -2284,7 +2390,7 @@ describe("AIService.streamMessage compaction boundary slicing", () => {
     expect(result.success).toBe(true);
     const ids = harness.preparedPayloadMessageIds[0] ?? [];
     expect(ids.filter((id) => id === "t1" || id === "t2")).toEqual([...testCase.expected]);
-    expect(ids.includes("mcp-app-context")).toBe(testCase.contextShare > 0);
+    expect(ids.some((id) => id.endsWith("mcp-app-context"))).toBe(testCase.contextShare > 0);
   });
 
   // Every top-level workspace may set a goal: delegated workspace turns,
@@ -2801,9 +2907,10 @@ describe("AIService.streamMessage compaction boundary slicing", () => {
 
   // Anthropic limits Fast mode to some models (Opus 5 needs a waitlist) and rejects `speed: "fast"`
   // elsewhere, so a refusal fallback must not inherit the refused model's Fast pick.
+  // Only a pick turns Fast on (the provider-wide speed is no longer read; see
+  // providerModelFactory.test.ts), so the chat's pick is the one case.
   it.each([
     { pick: "the chat's Fast pick", chatTier: "priority" as const, providerSpeed: undefined },
-    { pick: "the provider's Fast preference", chatTier: undefined, providerSpeed: "fast" as const },
   ])("a refusal fallback never sends Anthropic Fast mode ($pick)", async (c) => {
     using xumHome = new DisposableTempDir("ai-service-fallback-no-fast");
     const sourceModel = KNOWN_MODELS.FABLE.id;
@@ -3059,7 +3166,7 @@ describe("AIService.streamMessage compaction boundary slicing", () => {
       });
       // Real history and real provider messages: the dispatched payload is what a provider gets.
       spyOn(harness.historyService, "appendToHistory").mockRestore();
-      spyOn(messagePipeline, "prepareMessagesForProvider").mockRestore();
+      spyOn(messagePipeline, "convertMessagesForProvider").mockRestore();
       if (options.duringPlaceholderAppend) {
         const realAppend = harness.historyService.appendToHistory.bind(harness.historyService);
         spyOn(harness.historyService, "appendToHistory").mockImplementation((id, message) => {
@@ -3084,6 +3191,7 @@ describe("AIService.streamMessage compaction boundary slicing", () => {
         { workspaceId: metadata.id, state: {} } as unknown as SessionContextHost,
         () => options.slider ?? DUE_SLIDER,
         {} as unknown as CompactionHandler,
+        () => true,
         () => true
       );
       const estimates: number[] = [];
@@ -3643,12 +3751,12 @@ describe("AIService.streamMessage compaction boundary slicing", () => {
     expect(discarded).toEqual([main.id]);
   });
 
-  it("sends MCP Apps model context at the start of the newest user message, not in the system prompt", async () => {
+  it("sends MCP Apps model context right before the newest user message, not in the system prompt", async () => {
     using xumHome = new DisposableTempDir("ai-mcp-app-context");
     const metadata = createLocalWorkspaceMetadata("mcp-app-context", xumHome.path);
     const harness = createHarness(xumHome.path, metadata);
-    // The real pipeline: the provider shape (after mergeConsecutiveUserMessages) is under test.
-    spyOn(messagePipeline, "prepareMessagesForProvider").mockRestore();
+    // The real pipeline: the provider shape (after transformModelMessages) is under test.
+    spyOn(messagePipeline, "convertMessagesForProvider").mockRestore();
     const server = { transport: "stdio" as const, command: "dice", disabled: false };
     const view = (toolCallId: string, serverName: string, text: string) => ({
       toolCallId,
@@ -3701,15 +3809,17 @@ describe("AIService.streamMessage compaction boundary slicing", () => {
     };
     const first = await send();
     expect(first.system).not.toContain("mcp-app-context");
-    // Provider shape: the context row merged into the newest user message, block first.
-    expect(first.messages.map((m) => m.role)).toEqual(["user", "assistant", "user"]);
+    // Provider shape on OpenAI: the context row is an input item of its own, right before the
+    // newest user message (user rows that meet stay two items).
+    expect(first.messages.map((m) => m.role)).toEqual(["user", "assistant", "user", "user"]);
     expect(textOf(first.messages[0])).toBe("first prompt");
     const newest = textOf(first.messages[2]);
+    expect(textOf(first.messages[3])).toBe("newest prompt");
     expect(newest.startsWith("<mcp-app-context>\n")).toBe(true);
     expect(newest).toContain('<view server="dice" tool="roll" tool_call_id="call-1">');
-    // Exactly one block end, written by the host, and only the user's text after it.
+    // Exactly one block end, written by the host, at the end of the block.
     expect(newest.split("</mcp-app-context>")).toHaveLength(2);
-    expect(newest.endsWith("</view>\n</mcp-app-context>\nnewest prompt")).toBe(true);
+    expect(newest.endsWith("</view>\n</mcp-app-context>")).toBe(true);
     expect(newest).not.toContain("disabled server");
     expect(newest).not.toContain("removed server");
 
@@ -3724,7 +3834,7 @@ describe("AIService.streamMessage compaction boundary slicing", () => {
       (await journal.blobs.getText(envelope.data.mcpAppModelContextHash)) ?? "{}"
     ) as { role?: string; parts?: Array<{ text?: string }> };
     expect(logged.role).toBe("user");
-    expect(`${logged.parts?.[0]?.text ?? ""}\nnewest prompt`).toBe(newest);
+    expect(logged.parts?.[0]?.text).toBe(newest);
     expect(events.findIndex((event) => event.kind === "hook-context")).toBeLessThan(
       events.indexOf(envelope)
     );
@@ -4637,7 +4747,7 @@ describe("AIService.streamMessage compaction boundary slicing", () => {
       harness.getToolsForModelSpy.mockImplementation(realGetToolsForModel);
       spyOn(agentResolution, "resolveAgentForStream").mockRestore();
       spyOn(turnContextAssembler, "buildStreamSystemContext").mockRestore();
-      spyOn(messagePipeline, "prepareMessagesForProvider").mockRestore();
+      spyOn(messagePipeline, "convertMessagesForProvider").mockRestore();
       spyOn(systemMessageModule, "extractToolInstructionsFromSources").mockRestore();
       // Real plan instructions too: additional instructions reach the prompt through them.
       spyOn(turnContextAssembler, "buildPlanInstructions").mockRestore();
@@ -4830,6 +4940,60 @@ describe("AIService.streamMessage compaction boundary slicing", () => {
       // Expected difference until #5292: the system prompt still carries the
       // active agent's instructions. Flip this once #5292 lands.
       expect(stableSystemRow(plan)).not.toBe(stableSystemRow(exec));
+    });
+
+    it("sends the agent switch note again on the turn after the switch", async () => {
+      // The switch turn sends a note after its newest row. It was request-only, so the next exec
+      // turn dropped it and rewrote the cached history from that row on. The row now records it
+      // before the request goes out, so it holds the note even when the turn leaves no reply.
+      using xumHome = new DisposableTempDir("ai-service-prefix-guard");
+      const recorded = spyOn(HistoryService.prototype, "updateHistory").mockResolvedValue(
+        Ok(undefined)
+      );
+      // The row each request recorded its note on, by request.
+      const recordedBy: Array<MuxMessage | undefined> = [];
+      let written = 0;
+      // Each earlier request as the persisted turn it became: its user row as it recorded it,
+      // and its reply.
+      const ledger = (requests: TurnExecutionOptions[]) => {
+        recordedBy[requests.length - 1] = recorded.mock.calls.slice(written).at(-1)?.[1];
+        written = recorded.mock.calls.length;
+        return requests.flatMap((request, index) => [
+          createMuxMessage(`u${index}`, "user", "hello", recordedBy[index]?.metadata),
+          createMuxMessage(`a${index}`, "assistant", `answer ${index}`, {
+            agentId: request.initialMetadata?.agentId,
+          }),
+        ]);
+      };
+      const {
+        requests: [, switched, next],
+      } = await streamPair(xumHome.path, [
+        { agentId: "plan" },
+        { agentId: "exec", history: ledger },
+        { agentId: "exec", history: ledger },
+      ]);
+      // The note merges into the user message before it; the cache markers move between turns.
+      const notes = (request: TurnExecutionOptions) =>
+        request.messages.flatMap((message, index) => {
+          const parts = Array.isArray(message.content) ? message.content : [message.content];
+          const content = JSON.stringify(
+            parts.map((part) =>
+              typeof part === "object" && "providerOptions" in part
+                ? { ...part, providerOptions: undefined }
+                : part
+            )
+          );
+          return content.includes("Agent switched from plan to exec") ? [{ index, content }] : [];
+        });
+      expect(notes(switched)).toHaveLength(1);
+      expect(notes(next)).toEqual(notes(switched));
+      // The switch request recorded its note on the row it ended with; the next one adds none.
+      expect(recordedBy[1]?.id).toBe("latest-user");
+      const records = recordedBy[1]?.metadata?.agentTransition ?? [];
+      expect(records.map((record) => record.agentId)).toEqual(["exec"]);
+      expect(records[0]?.text).toContain("Agent switched from plan to exec");
+      expect(recorded.mock.calls.slice(written)).toEqual([]);
+      recorded.mockRestore();
     });
 
     it("keeps the tool block and the cached system row across an AGENTS.md change", async () => {
@@ -5698,28 +5862,33 @@ describe("AIService.streamMessage compaction boundary slicing", () => {
         agentId: "exec",
         overrides: {},
         toolChars: 46_000,
-        systemChars: 6_500,
+        // The memory guidance asks for transcript sources (measured 6524).
+        systemChars: 6_600,
       },
       {
         label: "explore sub-agent",
         agentId: "explore",
         overrides: { parentWorkspaceId: "parent-workspace", agentId: "explore" },
-        toolChars: 26_500,
+        // The task_await wake-cost sentence (about 26530 in CI).
+        toolChars: 26_600,
         systemChars: 6_500,
       },
       {
         label: "exec sub-agent",
         agentId: "exec",
         overrides: { parentWorkspaceId: "parent-workspace", agentId: "exec" },
-        toolChars: 42_000,
+        // The task_await wake-cost sentence plus the memory view page note (about 42065 in CI).
+        toolChars: 42_100,
         systemChars: 8_300,
       },
       {
         label: "root scratch",
         agentId: "exec",
         overrides: { kind: "scratch" as const },
-        toolChars: 43_800,
-        systemChars: 6_700,
+        // The task_await and heartbeat wake-cost sentences (about 44020 in CI).
+        toolChars: 44_100,
+        // The memory guidance asks for transcript sources (measured 6703).
+        systemChars: 6_800,
         // A scratch chat has no repository, and its sub-agents never return patches.
         absentTools: ["review_pane_get", "review_pane_update", "task_apply_git_patch"],
       },
@@ -5779,7 +5948,7 @@ describe("AIService.streamMessage compaction boundary slicing", () => {
         harness.getToolsForModelSpy.mockImplementation(realGetToolsForModel);
         spyOn(agentResolution, "resolveAgentForStream").mockRestore();
         spyOn(turnContextAssembler, "buildStreamSystemContext").mockRestore();
-        spyOn(messagePipeline, "prepareMessagesForProvider").mockRestore();
+        spyOn(messagePipeline, "convertMessagesForProvider").mockRestore();
         spyOn(systemMessageModule, "extractToolInstructionsFromSources").mockRestore();
         const goalService = {
           getGoal: mock(() => Promise.resolve(null)),
@@ -6697,8 +6866,8 @@ describe("AIService.streamMessage volatile tail rows (mechanism 10)", () => {
       routeProvider: "anthropic",
     });
     // The real request pipeline: the bytes below are what Anthropic receives.
-    spyOn(messagePipeline, "prepareMessagesForProvider").mockImplementation(
-      realPrepareMessagesForProvider
+    spyOn(messagePipeline, "convertMessagesForProvider").mockImplementation(
+      realConvertMessagesForProvider
     );
     service.turnRequestBuilderBindings.memoryService = new MemoryService(
       config,
@@ -7070,7 +7239,7 @@ describe("AIService.streamMessage rows appended while a request is built", () =>
       stubCommonStreamMessageDependencies({
         ...harness,
         metadata,
-        onPrepareMessagesForProvider: (pipelineArgs) => {
+        onConvertMessagesForProvider: (pipelineArgs) => {
           prepared.push(pipelineArgs.messagesWithSentinel.map((message) => message.id));
         },
       });
@@ -7094,7 +7263,7 @@ describe("AIService.streamMessage rows appended while a request is built", () =>
       };
 
       await history.appendToHistory(workspaceId, createMuxMessage("u1", "user", "Start the job"));
-      const prepare = spyOn(messagePipeline, "prepareMessagesForProvider");
+      const prepare = spyOn(messagePipeline, "convertMessagesForProvider");
       const stubbed = prepare.getMockImplementation()!;
       prepare.mockImplementation(async (pipelineArgs) => {
         if (appendLateRow) {
@@ -7511,6 +7680,10 @@ describe("per-agent prompt cache TTL", () => {
     modelString?: string;
     /** Project agent definitions by agent ID. */
     projectAgents?: Record<string, string>;
+    /** Run the turn in a sub-agent workspace (a delegated task run) of this agent. */
+    delegatedAgentId?: string;
+    /** Send the turn's user row as a /compact request. */
+    compactionRequest?: boolean;
   }
 
   /**
@@ -7525,7 +7698,13 @@ describe("per-agent prompt cache TTL", () => {
       await fs.writeFile(path.join(agentsDir, `${agentId}.md`), source);
     }
     const workspaceId = "workspace-agent-cache-ttl";
-    const metadata = createLocalWorkspaceMetadata(workspaceId, projectPath);
+    const metadata = createLocalWorkspaceMetadata(
+      workspaceId,
+      projectPath,
+      input.delegatedAgentId != null
+        ? { parentWorkspaceId: "workspace-parent", agentType: input.delegatedAgentId }
+        : undefined
+    );
     const {
       config,
       historyService,
@@ -7550,7 +7729,7 @@ describe("per-agent prompt cache TTL", () => {
     });
     // Real agent resolution and message preparation: the final wire body is under test.
     spyOn(agentResolution, "resolveAgentForStream").mockRestore();
-    spyOn(messagePipeline, "prepareMessagesForProvider").mockRestore();
+    spyOn(messagePipeline, "convertMessagesForProvider").mockRestore();
     resolveAndCreateModelSpy.mockImplementation(realResolveAndCreateModel);
     if (input.agentAiDefaults) await config.updateAgentAiDefaults(input.agentAiDefaults);
     const bodies: unknown[] = [];
@@ -7606,7 +7785,16 @@ describe("per-agent prompt cache TTL", () => {
 
     {
       const result = await service.streamMessage({
-        messages: [createMuxMessage("user-message", "user", "hello")],
+        messages: [
+          createMuxMessage(
+            "user-message",
+            "user",
+            "hello",
+            input.compactionRequest === true
+              ? { muxMetadata: { type: "compaction-request", rawCommand: "/compact", parsed: {} } }
+              : {}
+          ),
+        ],
         workspaceId,
         modelString,
         thinkingLevel: "off",
@@ -7696,6 +7884,33 @@ describe("per-agent prompt cache TTL", () => {
           "ci-watcher":
             "---\nname: ci-watcher\nbase: exec\nai:\n  settingsBase: explore\n---\nWatch CI.\n",
         },
+      },
+      expected: "5m",
+    },
+    {
+      name: "a delegated Exec run takes Exec's sub-agent value over its interactive one",
+      input: {
+        agentId: "exec",
+        delegatedAgentId: "exec",
+        agentAiDefaults: { exec: { cacheTtl: "5m", subagent: { cacheTtl: "1h" } } },
+      },
+      expected: "1h",
+    },
+    {
+      name: "a /compact summary in a sub-agent workspace ignores Exec's sub-agent value",
+      input: {
+        agentId: "exec",
+        delegatedAgentId: "exec",
+        compactionRequest: true,
+        agentAiDefaults: { exec: { cacheTtl: "5m", subagent: { cacheTtl: "1h" } } },
+      },
+      expected: "5m",
+    },
+    {
+      name: "an interactive Exec run ignores Exec's sub-agent value",
+      input: {
+        agentId: "exec",
+        agentAiDefaults: { exec: { cacheTtl: "5m", subagent: { cacheTtl: "1h" } } },
       },
       expected: "5m",
     },

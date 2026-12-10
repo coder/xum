@@ -12,10 +12,12 @@ import assert from "@/common/utils/assert";
 import { isBlockedHostname, isBlockedIpAddress, normalizeHostname } from "./blockedTargets";
 
 /**
- * Credential-free, redirect-free, address-pinned HTTPS GET for small untrusted
- * resources (MCP server icons).
+ * Credential-free, redirect-free, address-pinned HTTPS GETs to untrusted URLs:
+ * a bounded body fetch for small resources (MCP server icons), and a
+ * status-only probe (the MCP OAuth client document probe, which GETs an
+ * authorization endpoint named by untrusted discovery metadata).
  *
- * Security posture, in order:
+ * Security posture, in order (steps 1-3 are shared by both):
  * 1. Only `https:` URLs without userinfo; blocked hostnames never resolve.
  * 2. DNS runs once (`lookup all`) and EVERY returned address must pass the
  *    block list — a mixed public/private answer rejects the whole fetch so a
@@ -31,6 +33,12 @@ import { isBlockedHostname, isBlockedIpAddress, normalizeHostname } from "./bloc
  *    SUCCESS_CLOSE_TIMEOUT_MS and then destroys it. The caller's `signal` is
  *    the absolute job deadline and covers DNS, connect, headers, body, and
  *    cleanup.
+ *
+ * The status probe replaces 4-5: it sends only `accept: text/html`, returns
+ * the status line's code (a redirect's included, never followed), never reads
+ * the body, and always destroys the body and the agent. A refused target or
+ * any failure answers null, so a caller cannot tell a blocked target from an
+ * unreachable one.
  */
 
 /** Maximum body bytes accepted (declared or streamed); larger responses yield null. */
@@ -56,6 +64,9 @@ export type PinnedHttpsFetch = (
   url: URL,
   signal: AbortSignal
 ) => Promise<PinnedHttpsFetchResult | null>;
+
+/** A GET's status code, or null when the target is refused or any step fails. */
+export type PinnedHttpsStatusProbe = (url: URL, signal: AbortSignal) => Promise<number | null>;
 
 /**
  * Test-only seams for a controlled loopback harness. Neither seam can widen
@@ -175,13 +186,15 @@ async function readBounded(
   return Buffer.concat(chunks, total);
 }
 
+type PinnedAgentOpener = (url: URL, signal: AbortSignal) => Promise<Dispatcher | null>;
+
 /**
- * Build a fetcher. Production callers use `pinnedHttpsFetch` (no transport
- * seams); tests inject a controlled loopback transport.
+ * Posture steps 1-3, shared by every request this module sends: validate the
+ * URL and every resolved address, then build an agent whose sockets dial only
+ * those addresses. Null when the target is refused, DNS fails, or the signal
+ * aborted; otherwise the caller owns the agent and must destroy it.
  */
-export function createPinnedHttpsFetch(
-  transport: PinnedHttpsFetchTransport = {}
-): PinnedHttpsFetch {
+function createPinnedAgentOpener(transport: PinnedHttpsFetchTransport): PinnedAgentOpener {
   const lookup = transport.lookup ?? ((hostname: string) => dns.lookup(hostname, { all: true }));
   const createAgent =
     transport.createAgent ?? ((options: Client.Options) => new RealAgent(options));
@@ -200,12 +213,37 @@ export function createPinnedHttpsFetch(
     const hostname = normalizeHostname(url.hostname);
     // SNI carries hostnames only; a literal IP is verified against the
     // certificate's IP entries by the TLS layer without a servername.
-    const agent = createAgent({
+    return createAgent({
       connect: {
         lookup: createPinnedLookup(addresses),
         ...(net.isIP(hostname) === 0 ? { servername: hostname } : {}),
       },
     });
+  };
+}
+
+async function destroyAgent(agent: Dispatcher): Promise<void> {
+  try {
+    await agent.destroy();
+  } catch {
+    // Nothing left to release.
+  }
+}
+
+/**
+ * Build a fetcher. Production callers use `pinnedHttpsFetch` (no transport
+ * seams); tests inject a controlled loopback transport.
+ */
+export function createPinnedHttpsFetch(
+  transport: PinnedHttpsFetchTransport = {}
+): PinnedHttpsFetch {
+  const openAgent = createPinnedAgentOpener(transport);
+
+  return async (url, signal) => {
+    const agent = await openAgent(url, signal);
+    if (!agent) {
+      return null;
+    }
 
     let body: Dispatcher.ResponseData["body"] | undefined;
     let succeeded = false;
@@ -253,14 +291,51 @@ export function createPinnedHttpsFetch(
           if (timer) clearTimeout(timer);
         }
       }
-      try {
-        await agent.destroy();
-      } catch {
-        // Nothing left to release.
+      await destroyAgent(agent);
+    }
+  };
+}
+
+/**
+ * Build a status-only probe with the fetcher's guard (posture steps 1-3; see
+ * the module comment). Production callers use `pinnedHttpsStatusProbe`; tests
+ * inject a controlled loopback transport.
+ */
+export function createPinnedHttpsStatusProbe(
+  transport: PinnedHttpsFetchTransport = {}
+): PinnedHttpsStatusProbe {
+  const openAgent = createPinnedAgentOpener(transport);
+
+  return async (url, signal) => {
+    const agent = await openAgent(url, signal);
+    if (!agent) {
+      return null;
+    }
+
+    let body: Dispatcher.ResponseData["body"] | undefined;
+    try {
+      const response = await request(url, {
+        dispatcher: agent,
+        method: "GET",
+        headers: { accept: "text/html" },
+        signal,
+      });
+      body = response.body;
+      return response.statusCode;
+    } catch {
+      return null;
+    } finally {
+      // Only the status is read: discard the body unread, then the connection.
+      if (body && !body.destroyed) {
+        destroyBody(body);
       }
+      await destroyAgent(agent);
     }
   };
 }
 
 /** Production fetcher: real DNS, real undici Agent, no seams. */
 export const pinnedHttpsFetch: PinnedHttpsFetch = createPinnedHttpsFetch();
+
+/** Production status probe: real DNS, real undici Agent, no seams. */
+export const pinnedHttpsStatusProbe: PinnedHttpsStatusProbe = createPinnedHttpsStatusProbe();

@@ -31,6 +31,7 @@ import {
   SESSION_HISTORY_MAX_QUERY_CHARS,
   SESSION_HISTORY_MAX_ID_CHARS,
   SESSION_HISTORY_MAX_READ_CHARS,
+  SESSION_HISTORY_MAX_DATE_CHARS,
 } from "@/common/constants/contextBudget";
 import {
   SUBAGENT_REUSABLE_BENCH_EXCLUSIVE_LIMIT,
@@ -71,6 +72,7 @@ import {
 import {
   BASH_DEFAULT_TIMEOUT_SECS,
   BASH_HARD_MAX_LINES,
+  BASH_MAX_FILE_BYTES,
   BASH_MAX_LINE_BYTES,
   BASH_MAX_TOTAL_BYTES,
   MAX_TODOS,
@@ -235,6 +237,13 @@ const TaskToolBestOfCountSchema = z.number().int().min(1).max(20);
 // named levels OR numeric indices for thinking). A numeric thinking value may arrive
 // as a JSON number, so coerce it to a string before parsing in the handler.
 const TaskToolModelSchema = z.string().trim().min(1);
+/**
+ * A task's speed choice; the task tool maps it to the chat speed (ServiceTier) values. No
+ * Ultrafast: at about 6x Standard, an agent (possibly steered by repository content) must not
+ * pick it for children. The user can still set it in Settings or in the child's chat.
+ */
+export const TASK_TOOL_SPEEDS = ["standard", "fast"] as const;
+export type TaskToolSpeed = (typeof TASK_TOOL_SPEEDS)[number];
 const TaskToolThinkingSchema = z.preprocess(
   (value) => (typeof value === "number" ? String(value) : value),
   z.string().trim().min(1)
@@ -441,6 +450,12 @@ const taskToolBaseShape = {
   thinking: TaskToolThinkingSchema.nullish().describe(
     `Thinking override: ${THINKING_LEVELS.join(", ")}, or a numeric index for the chosen model. Only when the user or an invoked skill asks; default inherits yours. Stays pinned when reawakened.`
   ),
+  speed: z
+    .enum(TASK_TOOL_SPEEDS)
+    .nullish()
+    .describe(
+      'Speed override; a model slug ending in "-fast" also asks for fast. Fast costs about 2x; ignored on models without it. If an endpoint rejects it, relaunch "standard". Only when the user or an invoked skill asks; default inherits Settings, then yours. Stays pinned when reawakened.'
+    ),
 };
 
 // Canonical schema (always includes `isolation`) — used for the execute() re-parse and token
@@ -640,7 +655,8 @@ export const TaskAwaitToolArgsSchema = z
       .nullish()
       .default(600)
       .describe(
-        "Max wait per task in seconds (0 = status check). Bash tasks wait for new output or exit. On timeout the task stays active."
+        "Max wait per task in seconds (0 = status check). Bash tasks wait for new output or exit. On timeout the task stays active." +
+          " Past the provider's cache lifetime (5 min by default on Anthropic) the next step is uncached: prefer 240 or less, or end the turn if a wake-up follows."
       ),
     min_completed: z
       .number()
@@ -762,6 +778,11 @@ export const TaskAwaitToolCompletedResultSchema = z
     reportMarkdown: z.string(),
     /** The report's context carried project skill content (see task tool provenance). */
     carriesProjectSkillContent: z.boolean().optional(),
+    /**
+     * Set when this report came from a turn the sub-agent's own background monitor started after
+     * its final report (that report's ISO time). The parent never asked for it.
+     */
+    lateAfter: z.string().optional(),
     handleKind: TaskHandleKindSchema.optional(),
     workspaceId: z.string().optional(),
     messageId: z.string().optional(),
@@ -1233,6 +1254,31 @@ export const TaskRemoveToolArgsSchema = z
   })
   .strict();
 
+/**
+ * A process a removed sub-agent started that is still running after its removal. Removal does not
+ * stop it (leftoverProcesses.ts says why), and the entry holds no name or command line: argv can
+ * hold the project's secrets, and this result goes to the model and to disk.
+ */
+export const LeftoverProcessSchema = z
+  .object({
+    pid: z.number().int(),
+    /** The background task (bash:<id>) whose process group it is in. */
+    taskId: z.string().optional(),
+  })
+  .strict();
+export type LeftoverProcess = z.infer<typeof LeftoverProcessSchema>;
+
+/** The processes a removed sub-agent left running, which its removal did not stop. */
+const LeftoverProcessesResultFields = {
+  processes: z.array(LeftoverProcessSchema).optional(),
+  /** How many more are still running than `processes` lists (TASK_REMOVE_MAX_LISTED_PROCESSES). */
+  processesOmitted: z.number().int().optional(),
+  /** The check could not run or finish (no /proc, for one): unlisted processes may still run. */
+  processCheck: z.literal("unavailable").optional(),
+  /** The fields above in words, so the reader knows removal did not stop these processes. */
+  processNote: z.string().optional(),
+};
+
 const TaskRemoveToolBaseResultSchema = z.object({
   taskId: z.string(),
   workspaceId: z.string().optional(),
@@ -1240,6 +1286,7 @@ const TaskRemoveToolBaseResultSchema = z.object({
   paths: z.array(z.string()).optional(),
   /** What a forced removal deleted: the work, the checkout and the branch. */
   deletedWork: z.string().optional(),
+  ...LeftoverProcessesResultFields,
   error: z.string().optional(),
 });
 
@@ -1429,6 +1476,8 @@ const TaskWorkspaceLifecycleBaseResultSchema = z.object({
   deletedWork: z.string().optional(),
   activeTaskIds: z.array(z.string()).optional(),
   descendantTaskIds: z.array(z.string()).optional(),
+  // Set only by a sub-agent removal (TaskService.removeInactiveDescendantAgentTask).
+  ...LeftoverProcessesResultFields,
   note: z.string().optional(),
   error: z.string().optional(),
 });
@@ -1642,8 +1691,27 @@ export const WorkflowResumeToolArgsSchema = z
     mode: WorkflowResumeModeSchema.nullish().describe(
       "Default 'resume'; 'retry_from_checkpoint' only for failed runs."
     ),
+    script_source: z
+      .string()
+      .min(1)
+      .nullish()
+      .describe("Corrected inline workflow source that replaces the run's stored script."),
+    script_path: z
+      .string()
+      .min(1)
+      .nullish()
+      .describe("Or the corrected script's path, as in workflow_run."),
   })
-  .strict();
+  .strict()
+  .superRefine((args, ctx) => {
+    if (args.script_path != null && args.script_source != null) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: "Provide at most one of script_path or script_source.",
+        path: ["script_path"],
+      });
+    }
+  });
 
 export const WorkflowResumeToolResultSchema = z
   .object({
@@ -2402,12 +2470,48 @@ const BASH_ACCEPTED_KEYS: ReadonlySet<string> = new Set([
   "description",
 ]);
 
+// The edit tools' arguments, apart from their preprocess (path and alias spellings), so the
+// file edit oracle (tests/oracles/fileEditTools.oracle.ts) owns what they accept.
+const FileEditReplaceStringArgsObjectSchema = z.object({
+  path: FILE_TOOL_PATH,
+  // An empty old_string matches between every two characters, so there is nothing to replace.
+  old_string: z
+    .string()
+    .min(1)
+    .describe("Exact text to replace; include surrounding lines to make it unique"),
+  new_string: z.string().describe("Replacement text"),
+  // 0 and counts below -1 replace nothing; refused, not reported as a successful edit.
+  replace_count: z
+    .number()
+    .int()
+    .refine((count) => count === -1 || count >= 1, {
+      message: "replace_count is -1 (every copy) or at least 1",
+    })
+    .nullish()
+    .describe("Occurrences to replace (default 1; -1 = all)"),
+});
+const FileEditInsertArgsObjectSchema = z
+  .object({
+    path: FILE_TOOL_PATH,
+    insert_before: z
+      .string()
+      .min(1)
+      .nullish()
+      .describe("Anchor; content goes immediately before it"),
+    insert_after: z.string().min(1).nullish().describe("Anchor; content goes immediately after it"),
+    content: z.string().describe("Text to insert"),
+  })
+  .refine((data) => !(data.insert_before != null && data.insert_after != null), {
+    message: "Provide only one of insert_before or insert_after (not both).",
+    path: ["insert_before"],
+  });
+
 export const TOOL_DEFINITIONS = {
   bash: {
     resultSchema: BashToolResultSchema,
     description:
       `Run a bash script. Output over ${BASH_HARD_MAX_LINES} lines, ${BASH_MAX_LINE_BYTES} bytes per line, or ${BASH_MAX_TOTAL_BYTES} bytes total FAILS with no partial output, so filter it first (head, tail, grep). ` +
-      "Large outputs may be auto-filtered; the result's note says what was kept and where the full output was saved. " +
+      `The result's note then names the limit and the file that holds the output: all of it, or, where reading stopped at a line over ${BASH_MAX_LINE_BYTES} bytes or past ${BASH_MAX_FILE_BYTES} bytes in all, the lines before that one. ` +
       "On Windows this is Git Bash: discard output with `>/dev/null`, not `>nul`.",
     schema: z.preprocess(
       (value, ctx) => {
@@ -2465,10 +2569,20 @@ export const TOOL_DEFINITIONS = {
       "item_id is a returned itemId or a message's [id: ...] value; window IDs are w:<n> (w:0 = root). " +
       "Only list_items and search take role and tool_name (exact, includes nested calls; AND-combined) and max_chars_per_item (per-snippet cap). Lists are oldest-first; recent_first reverses them (IDs unchanged). " +
       "task_id reads a descendant sub-agent spawned in an earlier, settled turn, from its latest manual reset. " +
-      "has_more means more matches: narrow by window_id, filters, or a smaller limit instead of paging. Retry history_changed; narrow and retry history_timeout; search again when an item_id stops resolving.",
+      "has_more means more matches: narrow by window_id, filters, or a smaller limit instead of paging. Retry history_changed; narrow and retry history_timeout; search again when an item_id stops resolving. " +
+      'scope "project" reads every workspace of this project (archived and sub-agent ones too) from a full-text index: list_sessions (newest first; since/until ISO dates; cursor; max_chars_per_item caps first_ask), search (ranked terms or "quoted phrases", all in one part, else any term; match "any" skips to any term; role, tool_name, human_only, since, until, workspace_id, max_chars_per_item), read (workspace_id, from_item..to_item; cursor; max_chars_per_item caps each part). ' +
+      "Project results name each row's workspace_id and report coverage: pending > 0 means some sessions were not indexed yet, so retry for complete results; indexed_since means history before that time was dropped from the index and cannot be found.",
     schema: z
       .object({
-        action: z.enum(["list_windows", "list_items", "search", "read_item"]),
+        action: z.enum([
+          "list_windows",
+          "list_items",
+          "search",
+          "read_item",
+          "list_sessions",
+          "read",
+        ]),
+        scope: z.enum(["self", "project"]).nullish(),
         query: z.string().max(SESSION_HISTORY_MAX_QUERY_CHARS).nullish(),
         window_id: z.string().max(SESSION_HISTORY_MAX_ID_CHARS).nullish(),
         item_id: z.string().max(SESSION_HISTORY_MAX_ID_CHARS).nullish(),
@@ -2485,6 +2599,15 @@ export const TOOL_DEFINITIONS = {
         limit: z.number().int().positive().max(SESSION_HISTORY_MAX_WINDOW_LIMIT).nullish(),
         offset_chars: z.number().int().nonnegative().safe().nullish(),
         limit_chars: z.number().int().positive().max(SESSION_HISTORY_MAX_READ_CHARS).nullish(),
+        workspace_id: z.string().min(1).max(SESSION_HISTORY_MAX_ID_CHARS).nullish(),
+        human_only: z.boolean().nullish(),
+        since: z.string().max(SESSION_HISTORY_MAX_DATE_CHARS).nullish(),
+        until: z.string().max(SESSION_HISTORY_MAX_DATE_CHARS).nullish(),
+        cursor: z.string().max(SESSION_HISTORY_MAX_ID_CHARS).nullish(),
+        from_item: z.string().max(SESSION_HISTORY_MAX_ID_CHARS).nullish(),
+        to_item: z.string().max(SESSION_HISTORY_MAX_ID_CHARS).nullish(),
+        // Project search: "all" (default) tries every term in one part first, then any term.
+        match: z.enum(["all", "any"]).nullish(),
       })
       .strict(),
     resultSchema: z.object({
@@ -2497,6 +2620,8 @@ export const TOOL_DEFINITIONS = {
       /** Rows left out because the turn must not read project skill content. */
       withheldProjectSkillRows: z.number().int().nonnegative().optional(),
       error: z.string().optional(),
+      // filters_unsupported in scope "project": the arguments the action does not take.
+      unsupported_args: z.array(z.string()).optional(),
       notice: z.string().optional(),
       // list_windows / list_items / search only: at least one further matching window/row exists
       // beyond this response (limit reached or the response budget filled). Absent for read_item.
@@ -2529,6 +2654,70 @@ export const TOOL_DEFINITIONS = {
         )
         .optional(),
       truncated: z.boolean().optional(),
+      // scope "project" only. coverage: sessions in scope, how many the index holds up to date,
+      // and how many it has not caught up yet (results are partial while pending > 0).
+      // indexed_since (ISO time): the index's size cap dropped everything older, so older history
+      // cannot be found.
+      coverage: z
+        .object({
+          sessions: z.number().int().nonnegative(),
+          indexed: z.number().int().nonnegative(),
+          pending: z.number().int().nonnegative(),
+          indexed_since: z.string().optional(),
+        })
+        .optional(),
+      sessions: z
+        .array(
+          z.object({
+            workspace_id: z.string(),
+            title: z.string().optional(),
+            name: z.string().optional(),
+            created: z.string().optional(),
+            last_active: z.string().optional(),
+            archived: z.boolean(),
+            agent_id: z.string().optional(),
+            parent: z.string().optional(),
+            parts: z.number().int().nonnegative(),
+            human_parts: z.number().int().nonnegative(),
+            first_ask: z.string().optional(),
+          })
+        )
+        .optional(),
+      // search: "all" when every hit holds every term; "any" when no row held them all, so the
+      // hits are rows that hold at least one term.
+      match: z.enum(["all", "any"]).optional(),
+      hits: z
+        .array(
+          z.object({
+            workspace_id: z.string(),
+            title: z.string().optional(),
+            item_id: z.string(),
+            part: z.number().int().nonnegative(),
+            ts: z.string().optional(),
+            role: z.string(),
+            kind: z.string(),
+            tool: z.string().optional(),
+            snippet: z.string(),
+          })
+        )
+        .optional(),
+      // read: the workspace the parts belong to.
+      workspace_id: z.string().optional(),
+      parts: z
+        .array(
+          z.object({
+            item_id: z.string(),
+            part: z.number().int().nonnegative(),
+            ts: z.string().optional(),
+            role: z.string(),
+            kind: z.string(),
+            tool: z.string().optional(),
+            text: z.string(),
+          })
+        )
+        .optional(),
+      // list_sessions / read: pass back as cursor to continue.
+      next_cursor: z.string().optional(),
     }),
   },
   new_context: {
@@ -2597,7 +2786,18 @@ export const TOOL_DEFINITIONS = {
           .positive()
           .nullish()
           .describe("view on a file: 1-based start line"),
-        limit: z.number().int().positive().nullish().describe("view on a file: number of lines"),
+        limit: z
+          .number()
+          .int()
+          .positive()
+          .nullish()
+          .describe("view on a file: lines (default one page)"),
+        sources: z
+          .array(z.string())
+          .nullish()
+          .describe(
+            "create, str_replace, insert: transcript rows the fact came from, as self:<n> (this chat's [id: n] marker) or <workspace_id>:<item_id> (a session_history scope \"project\" row); added to the file's frontmatter sources: line"
+          ),
       })
     ),
   },
@@ -2605,7 +2805,8 @@ export const TOOL_DEFINITIONS = {
     resultSchema: AttachFileToolResultSchema,
     description:
       "Attach a file of any type from any path, including outside the workspace, for later model steps. " +
-      "Only raster images, SVG, and PDF reach the model; other types are shown to the user for preview/download and you get a notice, so read text with file_read.",
+      "Only raster images, SVG, and PDF reach the model; other types are shown to the user for preview/download and you get a notice, so read text with file_read. " +
+      "Each attachment is sent again with every later request, so attach only what you need and prefer small or cropped images.",
     schema: z.preprocess(
       normalizeFilePath,
       z
@@ -2903,33 +3104,19 @@ export const TOOL_DEFINITIONS = {
     resultSchema: FileEditReplaceStringToolResultSchema,
     description:
       "Replace exact text in a file. Fails if old_string is missing, or not unique while replace_count is 1; check the result before dependent steps such as commits, pushes, or builds.",
-    schema: z.preprocess(
-      (value) => {
-        // Compatibility shim (mirrors memory's reverse shim): models trained on
-        // Anthropic's text editor and memory tools, and on our own memory tool,
-        // emit old_str/new_str.
-        const normalized = normalizeFilePath(value);
-        if (typeof normalized !== "object" || normalized === null || Array.isArray(normalized)) {
-          return normalized;
-        }
-        let obj = normalized as Record<string, unknown>;
-        obj = renameAliasField(obj, "old_str", "old_string");
-        obj = renameAliasField(obj, "new_str", "new_string");
-        return obj;
-      },
-      z.object({
-        path: FILE_TOOL_PATH,
-        old_string: z
-          .string()
-          .describe("Exact text to replace; include surrounding lines to make it unique"),
-        new_string: z.string().describe("Replacement text"),
-        replace_count: z
-          .number()
-          .int()
-          .nullish()
-          .describe("Occurrences to replace (default 1; -1 = all)"),
-      })
-    ),
+    schema: z.preprocess((value) => {
+      // Compatibility shim (mirrors memory's reverse shim): models trained on
+      // Anthropic's text editor and memory tools, and on our own memory tool,
+      // emit old_str/new_str.
+      const normalized = normalizeFilePath(value);
+      if (typeof normalized !== "object" || normalized === null || Array.isArray(normalized)) {
+        return normalized;
+      }
+      let obj = normalized as Record<string, unknown>;
+      obj = renameAliasField(obj, "old_str", "old_string");
+      obj = renameAliasField(obj, "new_str", "new_string");
+      return obj;
+    }, FileEditReplaceStringArgsObjectSchema),
   },
   file_edit_replace_lines: {
     description:
@@ -2954,28 +3141,7 @@ export const TOOL_DEFINITIONS = {
     description:
       "Insert content into a file. In a non-empty file, anchor with exactly one of insert_before or insert_after; a missing or empty file is written without one. " +
       `Anchors must match once, so use a full signature or unique comment, not \`}\`. ${TOOL_EDIT_WARNING}`,
-    schema: z.preprocess(
-      normalizeFilePath,
-      z
-        .object({
-          path: FILE_TOOL_PATH,
-          insert_before: z
-            .string()
-            .min(1)
-            .nullish()
-            .describe("Anchor; content goes immediately before it"),
-          insert_after: z
-            .string()
-            .min(1)
-            .nullish()
-            .describe("Anchor; content goes immediately after it"),
-          content: z.string().describe("Text to insert"),
-        })
-        .refine((data) => !(data.insert_before != null && data.insert_after != null), {
-          message: "Provide only one of insert_before or insert_after (not both).",
-          path: ["insert_before"],
-        })
-    ),
+    schema: z.preprocess(normalizeFilePath, FileEditInsertArgsObjectSchema),
   },
   ask_user_question: {
     ptcExcluded: "Requires UI interaction",
@@ -3028,7 +3194,7 @@ export const TOOL_DEFINITIONS = {
       "Wait for tasks or workflow runs and return their results. Call it only when your answer or next step depends on a task's output; for unrelated messages, answer directly and let tasks run. " +
       "Await the listed IDs when a system follow-up says they block your turn. When a wake-up says a report is already in context, use it without awaiting; when one asks you to retrieve a workspace turn's output, call with those IDs and timeout_secs 0. " +
       "\n\nNever call it in the same parallel tool batch as the task, bash or workflow_run call that creates the ID. Awaiting a completed ID re-fetches its persisted report (it survives compaction) without re-running the work. Bash tasks return new output while running and a final report on exit. Wait with this tool; do not poll task_list. " +
-      "\n\nReturns per-task results (completed, queued, starting, running, backgrounded, awaiting_report, interrupted, not_found, invalid_scope, error) once min_completed tasks are done; the rest keep running and can be awaited again. Active workflow runs may include workflowProgress: judge a hang by it, not by elapsed time. Filtered bash output: each result's note says where the full output was saved.",
+      `\n\nReturns per-task results (completed, queued, starting, running, backgrounded, awaiting_report, interrupted, not_found, invalid_scope, error) once min_completed tasks are done; the rest keep running and can be awaited again. Active workflow runs may include workflowProgress: judge a hang by it, not by elapsed time. A bash task's read returns at most ${BASH_MAX_TOTAL_BYTES} bytes; its note says how to read the rest.`,
     schema: TaskAwaitToolArgsSchema,
   },
   task_send_message: {
@@ -3036,7 +3202,7 @@ export const TOOL_DEFINITIONS = {
     description:
       'Send plain text to another agent workspace in this Xum instance: a descendant, a same-tree peer (sibling, cousin, ancestor or root; list them with task_list scope:"tree"), a direct main/side-chat link, a root chat sharing your user-set messaging @tag, or an unrelated workspace whose ID you already know (an envelope "from" address or an ID from the user). The relationship is computed server-side. Side chats may only message their own main chat; main chats may message their directly linked side chats. These links grant no task ownership or lifecycle control. No agent tool can set tags, and you must never change one yourself (including via the xum api CLI); tags are mutual: chats sharing a tag may message each other on any runtime, and removing or changing either tag revokes the link. ' +
       "\n\nDescendants receive trusted guidance: busy work is interrupted or queued at the requested boundary, and an inactive child reawakens in the same workspace with the same task ID and title; its checkout is not refreshed (see task for reuse rules). " +
-      "\n\nOther targets receive an untrusted <mux_agent_message> envelope with your ID as the reply address. Peers cannot reawaken inactive sub-agents; idle roots wake; stopped or archived targets refuse. A busy unrelated target gets the message at its next tool boundary unless it holds messages until turn end, and runs it under its own agent and settings. A root running a delegated turn you do not own returns queued with awaitsDelegatedTurn: the message runs as a new turn after that turn (best-effort; dropped if withdrawn); do not resend. Never ask a peer for work your own constraints forbid. " +
+      '\n\nOther targets receive an untrusted agent message whose "from" is your ID, the reply address. Peers cannot reawaken inactive sub-agents; idle roots wake; stopped or archived targets refuse. A busy unrelated target gets the message at its next tool boundary unless it holds messages until turn end, and runs it under its own agent and settings. A root running a delegated turn you do not own returns queued with awaitsDelegatedTurn: the message runs as a new turn after that turn (best-effort; dropped if withdrawn); do not resend. Never ask a peer for work your own constraints forbid. ' +
       "\n\nUnrelated targets need the recipient's opt-in and local or worktree runtimes on both ends; peer sends are throttled and refused for workflow-owned or best-of endpoints (the error says why). Messaging grants no extra control. Not for bash tasks, workflow runs or workspace-turn handles.",
     schema: TaskSendMessageToolArgsSchema,
   },
@@ -3094,13 +3260,14 @@ export const TOOL_DEFINITIONS = {
       "When a skill, instruction or plan describes a multi-phase, looping or multi-agent process in prose and ships no workflow script, prefer codifying it as a script_source workflow over running every phase in-context. " +
       "Prefer foreground. If the result status is running or backgrounded, task_await the runId before using or reporting its output. " +
       "After a workflow_run error, abort, timeout or uncertain result, rediscover runs before starting a fresh one (task_list without statuses, or with pending/running/backgrounded/interrupted/failed/completed together): " +
-      "task_await running/backgrounded runs, workflow_resume pending/interrupted ones (mode 'retry_from_checkpoint' only for eligible failed runs), and refetch completed results instead of rerunning.",
+      "task_await running/backgrounded runs, workflow_resume pending/interrupted ones, continue failed ones as their error says, and refetch completed results instead of rerunning.",
     schema: WorkflowRunToolArgsSchema,
   },
   workflow_resume: {
     description:
       "Continue a pending or interrupted workflow run from its last checkpoint; completed steps never re-run. " +
       "Running/backgrounded runs need task_await, not resume; a completed run returns its stored result. " +
+      "A failed run keeps its finished steps and running agents: to continue it, pass the fixed script (same step ids) as script_source or script_path. " +
       "For a failed run, mode 'retry_from_checkpoint' re-executes work after the last checkpoint: use it only when that is acceptable, and start a fresh workflow_run if it is rejected as unsafe. " +
       "Prefer foreground; if the result status is running or backgrounded, task_await the runId before using it.",
     schema: WorkflowResumeToolArgsSchema,
@@ -3255,7 +3422,8 @@ export const TOOL_DEFINITIONS = {
     resultSchema: HeartbeatToolResultSchema,
     description:
       "Read (get), configure (set) or remove (unset) this workspace's scheduled heartbeat. " +
-      "set changes only the fields you pass; omitted fields keep their current values (use get first to see them).",
+      "set changes only the fields you pass; omitted fields keep their current values (use get first to see them). " +
+      "Each fire usually re-sends the conversation uncached: use the longest useful interval.",
     schema: HeartbeatToolArgsSchema,
   },
   todo_write: {
@@ -3315,7 +3483,7 @@ export const TOOL_DEFINITIONS = {
     description:
       'DEPRECATED: use task_await (taskId "bash:<processId>"). ' +
       "Returns stdout, stderr, and status, with only output new since the last check. Wait with timeout_secs instead of polling. " +
-      "Large outputs may be auto-filtered; the result's note says what was kept and where the full output was saved.",
+      `Each read returns at most ${BASH_MAX_TOTAL_BYTES} bytes; when more is unread, its note says how to read the next part and whether that part continues the current line.`,
     schema: z.object({
       process_id: z.string().describe("Background process ID"),
       filter: z
@@ -3523,7 +3691,10 @@ export function getAvailableTools(
     enableDynamicWorkflows?: boolean;
     /** Whether the agent memory tool is available (memory experiment enabled). */
     enableMemory?: boolean;
+    /** session_history: token budget (sealed windows) or agent memory (project history search). */
     enableSessionHistory?: boolean;
+    /** new_context: token-budget rollover only. */
+    enableNewContext?: boolean;
     enableTimelineEvent?: boolean;
     enableArtifacts?: boolean;
     /** Whether status_update is available (status page agent mode active this turn). */
@@ -3541,8 +3712,6 @@ export function getAvailableTools(
     enableReviewPane?: boolean;
     /** Whether task_apply_git_patch is available (false in scratch chats). Defaults to true. */
     enableGitPatches?: boolean;
-    /** @deprecated Xum global tools are always included. */
-    enableMuxGlobalAgentsTools?: boolean;
   } = {}
 ): string[] {
   const [provider] = modelString.split(":");
@@ -3580,7 +3749,8 @@ export function getAvailableTools(
     "file_edit_replace_string",
     // "file_edit_replace_lines", // DISABLED: causes models to break repo state
     "file_edit_insert",
-    ...whenEnabled(options.enableSessionHistory, ["session_history", "new_context"]),
+    ...whenEnabled(options.enableSessionHistory, ["session_history"]),
+    ...whenEnabled(options.enableNewContext, ["new_context"]),
     ...whenEnabled(options.enableMemory, ["memory"]),
     ...whenEnabled(options.enableTimelineEvent, ["timeline_event"]),
     ...whenEnabled(options.enableArtifacts, ["artifact_list", "artifact", "artifact_read"]),

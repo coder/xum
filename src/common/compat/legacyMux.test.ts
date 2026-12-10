@@ -124,15 +124,32 @@ describe("local product-home tilde prefixes", () => {
       LEGACY_MUX_HOME_DIR_NAME,
       LEGACY_CMUX_HOME_DIR_NAME,
     ]) {
-      expect(getLocalProductHomeTildeSuffix(`~/${dirName}`)).toBe("");
-      expect(getLocalProductHomeTildeSuffix(`~/${dirName}/src/project`)).toBe("src/project");
-      expect(getLocalProductHomeTildeSuffix(`~\\${dirName}\\src\\project`)).toBe("src\\project");
+      expect(getLocalProductHomeTildeSuffix(`~/${dirName}`, false)).toBe("");
+      expect(getLocalProductHomeTildeSuffix(`~/${dirName}/src/project`, false)).toBe("src/project");
+      expect(getLocalProductHomeTildeSuffix(`~\\${dirName}\\src\\project`, false)).toBe(
+        "src/project"
+      );
     }
   });
 
+  test("skips empty and . names before the home, as a path resolver does", () => {
+    expect(getLocalProductHomeTildeSuffix(`~//${XUM_HOME_DIR_NAME}/x.md`, false)).toBe("x.md");
+    expect(getLocalProductHomeTildeSuffix(`~/./${XUM_HOME_DIR_NAME}//x.md`, false)).toBe("x.md");
+  });
+
+  test("splits on a backslash after ~/ only where backslashes separate names", () => {
+    const spelled = `~/${XUM_HOME_DIR_NAME}\\notes\\x.md`;
+    expect(getLocalProductHomeTildeSuffix(spelled, false)).toBeUndefined();
+    expect(getLocalProductHomeTildeSuffix(spelled, true)).toBe("notes/x.md");
+    expect(getLocalProductHomeTildeSuffix(`~/${XUM_HOME_DIR_NAME}/a\\b.md`, false)).toBe("a\\b.md");
+  });
+
   test("does not treat lookalike or unrelated tilde paths as the product home", () => {
-    expect(getLocalProductHomeTildeSuffix(`~/${XUM_HOME_DIR_NAME}-dev`)).toBeUndefined();
-    expect(getLocalProductHomeTildeSuffix(`~/${LEGACY_MUX_HOME_DIR_NAME}rc`)).toBeUndefined();
-    expect(getLocalProductHomeTildeSuffix("~/projects")).toBeUndefined();
+    expect(getLocalProductHomeTildeSuffix(`~/${XUM_HOME_DIR_NAME}-dev`, false)).toBeUndefined();
+    expect(
+      getLocalProductHomeTildeSuffix(`~/${LEGACY_MUX_HOME_DIR_NAME}rc`, false)
+    ).toBeUndefined();
+    expect(getLocalProductHomeTildeSuffix("~/projects", false)).toBeUndefined();
+    expect(getLocalProductHomeTildeSuffix(`/${XUM_HOME_DIR_NAME}/x.md`, false)).toBeUndefined();
   });
 });

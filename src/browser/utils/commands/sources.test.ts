@@ -1063,6 +1063,35 @@ test("Disconnect Coder command revokes via RPC and is gated on a stored credenti
   expect(hidden?.visible?.()).toBe(false);
 });
 
+test("Load Coder model catalog command reports the providers a load could not reach", async () => {
+  await withTestWindow(async () => {
+    // #5659: the load succeeds when only some providers fail, so a plain
+    // success toast would hide them.
+    const warning = "Model discovery failed for AI Gateway providers: openai (HTTP 502).";
+    const outcomes = [{ warning }, {}];
+    const refreshModels = mock(() =>
+      Promise.resolve({ success: true as const, data: outcomes.shift() ?? {} })
+    );
+    const events = collectCommandEvents();
+    try {
+      const action = getActions({
+        api: createTestApiClient({ coderOauth: { refreshModels } }),
+        providersConfig: {
+          coder: { coderOauthSet: true },
+        } as unknown as Parameters<typeof buildCoreSources>[0]["providersConfig"],
+      }).find((a) => a.title === "Settings: Load Coder model catalog");
+
+      await action!.run();
+      await action!.run();
+
+      expect(events.receivedToasts.map((toast) => toast.type)).toEqual(["error", "success"]);
+      expect(events.receivedToasts[0].message).toBe(warning);
+    } finally {
+      events.dispose();
+    }
+  });
+});
+
 test("project commands exclude system projects from options", async () => {
   const allProjects = new Map<string, ProjectConfig>([
     [

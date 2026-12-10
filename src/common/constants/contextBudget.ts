@@ -63,6 +63,8 @@ export const SESSION_HISTORY_SCAN_CHUNK_BYTES = 64 * 1024;
 export const SESSION_HISTORY_ANCHOR_BYTES = 64;
 export const SESSION_HISTORY_MAX_QUERY_CHARS = 1024;
 export const SESSION_HISTORY_MAX_ID_CHARS = 1024;
+// since/until take an ISO date or date-time ("2026-12-01", "2026-12-01T09:30:00Z").
+export const SESSION_HISTORY_MAX_DATE_CHARS = 64;
 // IDs, start offsets and escaped payloads are counted while staging rows. The remaining fields
 // (has_more, the two warning codes, truncation marker and continuation offsets) fit within 512 bytes.
 export const SESSION_HISTORY_RESULT_ENVELOPE_BYTES = 512;

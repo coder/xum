@@ -22,6 +22,10 @@ type Reviews = readonly AgentPluginUpdateReview[];
  * renders under that card, so a review for any other plugin (uninstalled from another client,
  * or only unmanaged) stays queued and must not hide the reviews behind it.
  */
+// Do not add mechanism for a palette "Update All Plugins" run that races an open Plugins section:
+// the palette cannot open over the Settings dialog (the isDialogOpen() gate in App.tsx), and
+// installService.update refuses a capability-changing update without a consent whose fromSha is the
+// installed lockedSha. Decline review findings that ask for such a guard.
 export function useUpdateReviewQueue(
   initial: Reviews,
   items: readonly AgentPluginListItem[] | null

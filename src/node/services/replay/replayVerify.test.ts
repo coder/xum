@@ -337,42 +337,52 @@ describe("replayVerifySession pairing", () => {
     expect(result.stepPrefix).toMatchObject({ auditedSteps: 3, comparedPairs: 2 });
   });
 
-  test("a step that failed before reaching the provider is not an audited request", async () => {
-    using tmp = new DisposableTempDir("replay-verify-failed-step");
-    const ctx = createReplayFixtureSessionContext(tmp.path);
-    for (const userText of ["First.", "Second."]) {
-      await appendReplayFixtureTurn(ctx, {
-        userText,
-        assistantText: "Done.",
-        systemPrompt: SYSTEM_PROMPT,
-        tools: tools(),
-      });
-    }
-    // Turn 1 started a second step with another prompt that was aborted locally: the step row
-    // exists, and its update records only the error.
-    const [, firstStepLine] = ctx.devtoolsLines;
-    const firstStep = (JSON.parse(firstStepLine) as { step: DevToolsStep }).step;
-    ctx.devtoolsLines.splice(
-      2,
-      0,
-      JSON.stringify({
-        type: "step",
-        step: {
-          ...firstStep,
-          id: "step-aborted",
-          stepNumber: 1,
-          input: {
-            ...firstStep.input,
-            prompt: [{ role: "user", content: [{ type: "text", text: "x" }] }],
-          },
+  // A compacted log (DevToolsService) has the update merged into the step row.
+  test.each([["an update row"], ["the step row"]])(
+    "a step that failed before reaching the provider is not an audited request (error in %s)",
+    async (layout) => {
+      using tmp = new DisposableTempDir("replay-verify-failed-step");
+      const ctx = createReplayFixtureSessionContext(tmp.path);
+      for (const userText of ["First.", "Second."]) {
+        await appendReplayFixtureTurn(ctx, {
+          userText,
+          assistantText: "Done.",
+          systemPrompt: SYSTEM_PROMPT,
+          tools: tools(),
+        });
+      }
+      // Turn 1 started a second step with another prompt that was aborted locally: the step row
+      // exists, and its update records only the error.
+      const [, firstStepLine] = ctx.devtoolsLines;
+      const firstStep = (JSON.parse(firstStepLine) as { step: DevToolsStep }).step;
+      const abortedStep: DevToolsStep = {
+        ...firstStep,
+        id: "step-aborted",
+        stepNumber: 1,
+        input: {
+          ...firstStep.input,
+          prompt: [{ role: "user", content: [{ type: "text", text: "x" }] }],
         },
-      }),
-      JSON.stringify({ type: "step-update", stepId: "step-aborted", update: { error: "aborted" } })
-    );
+      };
+      ctx.devtoolsLines.splice(
+        2,
+        0,
+        ...(layout === "the step row"
+          ? [JSON.stringify({ type: "step", step: { ...abortedStep, error: "aborted" } })]
+          : [
+              JSON.stringify({ type: "step", step: abortedStep }),
+              JSON.stringify({
+                type: "step-update",
+                stepId: "step-aborted",
+                update: { error: "aborted" },
+              }),
+            ])
+      );
 
-    const result = await verify(ctx);
-    expect(result.stepPrefix).toMatchObject({ comparedPairs: 1, breaks: [] });
-  });
+      const result = await verify(ctx);
+      expect(result.stepPrefix).toMatchObject({ comparedPairs: 1, breaks: [] });
+    }
+  );
 
   test("a step whose stream failed after its OK response is audited from its wire facts", async () => {
     using tmp = new DisposableTempDir("replay-verify-wire-facts");
@@ -745,8 +755,21 @@ describe("replayVerifySession pairing", () => {
 
     // Guard against a vacuous pass: the context is model-visible in the recorded request.
     const devtoolsRaw = await fs.readFile(`${tmp.path}/devtools.jsonl`, "utf-8");
-    // Provider shape: merged into the newest user message, block first (as live).
-    expect(devtoolsRaw).toContain("The view shows 4 and 6.</mcp-app-context>\\nRoll the dice.");
+    const firstStep = devtoolsRaw
+      .split("\n")
+      .filter((line) => line.length > 0)
+      .map((line) => JSON.parse(line) as { type: string; step?: DevToolsStep })
+      .find((entry) => entry.step?.runId === "run-1")?.step;
+    const firstPrompt = firstStep?.input?.prompt as Array<{ role: string }> | undefined;
+    // Provider shape, as live: user rows that meet are separate blocks of one message, so the
+    // context is the newest user message's first block and the prompt its own block after it.
+    expect(firstPrompt?.at(-1)).toMatchObject({
+      role: "user",
+      content: [
+        { type: "text", text: "<mcp-app-context>The view shows 4 and 6.</mcp-app-context>" },
+        { type: "text", text: "Roll the dice." },
+      ],
+    });
   });
 
   test("native tool search results replay as tool references", async () => {

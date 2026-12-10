@@ -26,6 +26,21 @@ import type { Result } from "@/common/types/result";
 import { Err, Ok } from "@/common/types/result";
 import { roundToBase2 } from "@/common/telemetry/utils";
 import type { MCPServerOAuthConfig } from "@/common/types/mcp";
+import {
+  MCP_OAUTH_SERVER_CALLBACK_PATH,
+  clientDocumentCandidates,
+  flowIdOfState,
+  relayState,
+  selfHostedClientMetadataDocument,
+  type ClientDocumentCandidate,
+  type ClientMetadataDocument,
+} from "@/common/constants/mcpOauthClientMetadata";
+import {
+  chooseFlowClient,
+  probeClientDocument,
+  serverClientFacts,
+  type ClientDocumentProbe,
+} from "@/node/services/mcpOauthClientChoice";
 import { readPluginClientSecret } from "@/node/services/agentPlugins/openaiMcpAuth";
 import type {
   MCPOAuthAuthStatus,
@@ -39,6 +54,10 @@ import { MutexMap } from "@/node/utils/concurrency/mutexMap";
 import { closeServer, createDeferred, renderOAuthCallbackHtml } from "@/node/utils/oauthUtils";
 import { getErrorMessage } from "@/common/utils/errors";
 import { hasErrorCode } from "@/node/services/tools/skillFileUtils";
+import {
+  pinnedHttpsStatusProbe,
+  type PinnedHttpsStatusProbe,
+} from "@/node/utils/network/pinnedHttpsFetch";
 
 const DEFAULT_DESKTOP_TIMEOUT_MS = 5 * 60 * 1000;
 const DEFAULT_SERVER_TIMEOUT_MS = 10 * 60 * 1000;
@@ -126,7 +145,17 @@ interface OAuthFlowBase {
   clientInformation: MCPOAuthClientInformation | null;
 
   authorizeUrl: string;
+  /**
+   * The redirect URI the authorization request sends and the code exchange repeats. It starts
+   * as the callback where this Xum server receives the response; the start's client choice
+   * replaces it with the relay page's URL for a sign-in through the relay (chooseFlowClient).
+   */
   redirectUri: string;
+  /**
+   * The state the authorization request sends: the flow ID, or for a sign-in through the relay
+   * the flow ID with this server's origin (relayState). A callback must send it back whole.
+   */
+  state: string;
 
   /** Optional values discovered from WWW-Authenticate. */
   scope?: string;
@@ -267,6 +296,31 @@ function abortableFetch(signal: AbortSignal): FetchLike {
       ...init,
       signal: init?.signal ? AbortSignal.any([init.signal, signal]) : signal,
     });
+}
+
+/** The first value of a comma-separated proxy header, trimmed ("" when absent). */
+function firstHeaderValue(value: string | string[] | undefined): string {
+  return typeof value === "string" ? (value.split(",")[0]?.trim() ?? "") : "";
+}
+
+/** The origin a proxy (or the client) names: X-Forwarded-Proto (default http), X-Forwarded-Host or Host. */
+function forwardedOrigin(headers: IncomingHttpHeaders | undefined): string | undefined {
+  const host = firstHeaderValue(headers?.["x-forwarded-host"] ?? headers?.host);
+  if (!host) return undefined;
+  const raw = `${firstHeaderValue(headers?.["x-forwarded-proto"]) || "http"}://${host}`;
+  // An unparseable host stays raw, so the flow start reports an invalid redirect URI.
+  return URL.canParse(raw) ? new URL(raw).origin : raw;
+}
+
+/**
+ * The public origin of a request to this Xum server: its Origin header, else forwardedOrigin.
+ * A server-mode sign-in's redirect URI derives from it. The self-hosted client ID metadata
+ * document uses forwardedOrigin, which gives the same origin when the browser's Origin matches
+ * the proxy's headers; when they differ, no document matches and the sign-in keeps DCR.
+ */
+function requestOrigin(headers: IncomingHttpHeaders | undefined): string | undefined {
+  const origin = typeof headers?.origin === "string" ? headers.origin.trim() : "";
+  return URL.canParse(origin) ? new URL(origin).origin : forwardedOrigin(headers);
 }
 
 /** A plugin's registered client (skips DCR). The SDK sends client_secret to the token endpoint only. */
@@ -1228,16 +1282,32 @@ export class McpOauthService {
   private readonly preCancelledFlowIds = new Map<string, number>();
   /** Caller flow IDs of starts that run but have not registered a flow yet. */
   private readonly startingFlowIds = new Set<string>();
+  /**
+   * Self-hosted document URLs that running probes wait for (probeFlowClientDocument), not a
+   * count of every serve: the document route is unauthenticated, so requests with made-up Host
+   * headers must not grow this.
+   */
+  private readonly documentServeWatchers = new Set<{ url: string; served: boolean }>();
   private readonly telemetryService?: TelemetryService;
+  /** Sends the client document probe (probeClientDocument). */
+  private readonly probeStatus: PinnedHttpsStatusProbe;
 
   constructor(
     private readonly config: Config,
     private readonly mcpConfigService: MCPConfigService,
     private readonly windowService?: WindowService,
-    telemetryService?: TelemetryService
+    telemetryService?: TelemetryService,
+    options: {
+      /**
+       * Test seam for the loopback http fixture servers, which the production probe refuses.
+       * Production keeps the default, the SSRF-guarded pinnedHttpsStatusProbe.
+       */
+      probeStatus?: PinnedHttpsStatusProbe;
+    } = {}
   ) {
     this.telemetryService = telemetryService;
     this.storeFilePath = path.join(config.rootDir, STORE_FILE_NAME);
+    this.probeStatus = options.probeStatus ?? pinnedHttpsStatusProbe;
   }
 
   async dispose(): Promise<void> {
@@ -1292,26 +1362,29 @@ export class McpOauthService {
     headers?: IncomingHttpHeaders
   ): Promise<Result<{ flowId: string; authorizeUrl: string; redirectUri: string }, string>> {
     const projectPath = input.projectPath ?? this.config.rootDir;
-    const origin = typeof headers?.origin === "string" ? headers.origin.trim() : "";
-    if (origin) {
-      try {
-        const redirectUri = new URL("/auth/mcp-oauth/callback", origin).toString();
-        return this.startServerFlow({ ...input, projectPath, redirectUri });
-      } catch {
-        // Fall back to Host header.
-      }
-    }
-
-    const hostHeader = headers?.["x-forwarded-host"] ?? headers?.host;
-    const host = typeof hostHeader === "string" ? hostHeader.split(",")[0]?.trim() : "";
-    if (!host) {
+    const origin = requestOrigin(headers);
+    if (origin === undefined) {
       return Err("Missing Host header");
     }
-    const protoHeader = headers?.["x-forwarded-proto"];
-    const forwardedProto = typeof protoHeader === "string" ? protoHeader.split(",")[0]?.trim() : "";
-    const proto = forwardedProto.length ? forwardedProto : "http";
-    const redirectUri = `${proto}://${host}/auth/mcp-oauth/callback`;
+    const redirectUri = `${origin}${MCP_OAUTH_SERVER_CALLBACK_PATH}`;
     return this.startServerFlow({ ...input, projectPath, redirectUri });
+  }
+
+  /**
+   * The client ID metadata document this Xum server serves at
+   * SELF_HOSTED_CLIENT_METADATA_PATH for the request's public origin, or undefined (404) when
+   * a sign-in from that origin has no self-hosted document. An authorization server fetches
+   * it, without a Xum token, while it checks a server-mode sign-in's authorization request.
+   * It holds no secret. The origin is the one this request was sent to (Host or the proxy's
+   * headers): an authorization server may send its own Origin header, which names it, not Xum.
+   */
+  serveClientMetadataDocument(headers: IncomingHttpHeaders): ClientMetadataDocument | undefined {
+    const origin = forwardedOrigin(headers);
+    const document = origin === undefined ? undefined : selfHostedClientMetadataDocument(origin);
+    for (const watcher of this.documentServeWatchers) {
+      if (watcher.url === document?.client_id) watcher.served = true;
+    }
+    return document;
   }
 
   async getProjectAuthStatus(input: {
@@ -1723,12 +1796,11 @@ export class McpOauthService {
     // Register the flow and start its deadline before any network request, so the deadline,
     // Cancel and a sign-out also end a stalled discovery (#6164).
     const flow: DesktopFlow = {
-      ...this.newFlowBase(input, server.data, redirectUri),
+      ...this.newFlowBase(flowId, input, server.data, redirectUri),
       server: serverListener,
       timeout: setTimeout(() => {
         void this.finishDesktopFlow(flowId, Err("Timed out waiting for OAuth callback"));
       }, DEFAULT_DESKTOP_TIMEOUT_MS),
-      flowId,
       resultPromise,
       resolveResult,
     };
@@ -1749,6 +1821,7 @@ export class McpOauthService {
 
   /** The fields every new flow starts with (the plugin fields are filled in by discovery). */
   private newFlowBase(
+    flowId: string,
     input: { projectPath: string; serverName: string },
     server: {
       serverUrlForDiscovery: string;
@@ -1756,8 +1829,9 @@ export class McpOauthService {
       transport: OAuthFlowBase["transport"];
     },
     redirectUri: string
-  ): Omit<OAuthFlowBase, "flowId" | "timeout" | "resultPromise" | "resolveResult"> {
+  ): Omit<OAuthFlowBase, "timeout" | "resultPromise" | "resolveResult"> {
     return {
+      flowId,
       projectPath: normalizeProjectPathKey(input.projectPath),
       serverName: input.serverName,
       serverUrlForDiscovery: server.serverUrlForDiscovery,
@@ -1767,6 +1841,7 @@ export class McpOauthService {
       clientInformation: null,
       authorizeUrl: "",
       redirectUri,
+      state: flowId,
       discoveryState: undefined,
       codeVerifier: null,
       cleanupTimeout: null,
@@ -1974,11 +2049,10 @@ export class McpOauthService {
 
     // Registered before any network request, like the desktop flow (#6164).
     const flow: ServerFlow = {
-      ...this.newFlowBase(input, server.data, redirectUri.toString()),
+      ...this.newFlowBase(flowId, input, server.data, redirectUri.toString()),
       timeout: setTimeout(() => {
         void this.finishServerFlow(flowId, Err("Timed out waiting for OAuth callback"));
       }, DEFAULT_SERVER_TIMEOUT_MS),
-      flowId,
       resultPromise,
       resolveResult,
     };
@@ -2048,8 +2122,10 @@ export class McpOauthService {
       return Err("Missing OAuth state");
     }
 
-    const flow = this.serverFlows.get(state);
-    if (!flow) {
+    // The whole state must be the one the flow sent: a relay state also names this server's
+    // origin, and a callback that names another origin is not this sign-in's.
+    const flow = this.serverFlows.get(flowIdOfState(state));
+    if (flow?.state !== state) {
       return Err("Unknown OAuth state");
     }
 
@@ -2057,7 +2133,7 @@ export class McpOauthService {
       return Err("OAuth flow already completed");
     }
 
-    log.debug("[MCP OAuth] Server callback received", { flowId: state });
+    log.debug("[MCP OAuth] Server callback received", { flowId: flow.flowId });
 
     const result = await this.exchangeAuthorizationCode(flow, {
       code: input.code,
@@ -2066,7 +2142,7 @@ export class McpOauthService {
       errorDescription: input.errorDescription,
     });
 
-    await this.finishServerFlow(state, result);
+    await this.finishServerFlow(flow.flowId, result);
 
     return result;
   }
@@ -2130,6 +2206,7 @@ export class McpOauthService {
   }
 
   private createFlowProvider(flow: OAuthFlowBase): OAuthClientProvider {
+    let resource: string | undefined;
     return {
       tokens: () => Promise.resolve(undefined),
       saveTokens: async (tokens) => {
@@ -2173,9 +2250,12 @@ export class McpOauthService {
           scope,
         });
       },
+      // auth() reads this after clientInformation(), so it sends the chosen client's redirect.
       get redirectUrl() {
         return flow.redirectUri;
       },
+      // auth() reads this before clientInformation(), so a registration (DCR) lists the
+      // callback: only a document choice replaces flow.redirectUri.
       get clientMetadata() {
         return {
           redirect_uris: [flow.redirectUri],
@@ -2186,16 +2266,13 @@ export class McpOauthService {
           scope: flow.scope,
         };
       },
-      clientInformation: () => {
-        // We intentionally register an OAuth client per interactive flow because the
-        // redirect URI may vary between environments (desktop loopback ports, proxied
-        // server origins, etc.). A plugin-provided client skips registration.
-        return Promise.resolve(
-          flow.clientInformation ??
-            pluginClient(flow.plugin?.config, flow.plugin?.clientSecret) ??
-            undefined
-        );
+      // auth() saves the resource before it reads the client, so the probe can send it.
+      saveResourceUrl: (resourceUrl) => {
+        resource = resourceUrl;
       },
+      // The callback leg reuses the client the start chose, so only the start chooses.
+      clientInformation: async () =>
+        flow.clientInformation ?? (await this.chooseFlowClient(flow, resource)),
       ...(flow.plugin?.config.resource !== undefined
         ? { validateResourceURL: pluginResourceValidator(flow.plugin.config.resource) }
         : {}),
@@ -2212,8 +2289,73 @@ export class McpOauthService {
           flowGeneration: flow.signOutGeneration,
         });
       },
-      state: () => Promise.resolve(flow.flowId),
+      state: () => Promise.resolve(flow.state),
     };
+  }
+
+  /**
+   * The client a flow's start signs in with (see mcpOauthClientChoice): a plugin's client, a
+   * client ID metadata document, or undefined, which makes auth() register one (DCR). A client
+   * is registered per flow because the redirect URI varies (desktop loopback ports, proxied
+   * server origins). A document also sets the flow's redirect URI and state, which auth() reads
+   * next. auth() calls this after it saved the discovery state.
+   */
+  private async chooseFlowClient(
+    flow: OAuthFlowBase,
+    resource: string | undefined
+  ): Promise<MCPOAuthClientInformation | undefined> {
+    const plugin = pluginClient(flow.plugin?.config, flow.plugin?.clientSecret);
+    const candidates = clientDocumentCandidates(flow.redirectUri);
+    const choice = await chooseFlowClient(
+      {
+        hasPluginClient: plugin !== undefined,
+        candidates,
+        ...serverClientFacts(flow.discoveryState?.authorizationServerMetadata),
+      },
+      (candidate) => this.probeFlowClientDocument(flow, candidate, resource)
+    );
+    log.debug("[MCP OAuth] Chose the sign-in client", {
+      flowId: flow.flowId,
+      candidates: candidates.map((candidate) => candidate.kind),
+      choice: typeof choice === "string" ? choice : choice.document.kind,
+    });
+    if (choice === "plugin") return plugin;
+    if (choice === "dcr") return undefined;
+    const document = choice.document;
+    flow.redirectUri = document.redirectUri;
+    if (document.kind === "relay") flow.state = relayState(flow.flowId, document.origin);
+    return { client_id: document.url };
+  }
+
+  /**
+   * Probes the flow's candidate document and watches whether this server serves it meanwhile
+   * (serveClientMetadataDocument). Two sign-ins from one origin probe the same document, so
+   * one can count the other's fetch as its own. That matters only when the server accepted
+   * this probe without fetching: the sign-in then uses the document and can fail in the browser.
+   */
+  private async probeFlowClientDocument(
+    flow: OAuthFlowBase,
+    candidate: ClientDocumentCandidate,
+    resource: string | undefined
+  ): Promise<ClientDocumentProbe> {
+    const discoveryState = flow.discoveryState;
+    assert(discoveryState, "chooseFlowClient probes only a discovered server");
+    const watcher = { url: candidate.url, served: false };
+    this.documentServeWatchers.add(watcher);
+    try {
+      const outcome = await probeClientDocument({
+        discoveryState,
+        documentUrl: candidate.url,
+        redirectUri: candidate.redirectUri,
+        scope: flow.scope,
+        resource,
+        probeStatus: this.probeStatus,
+        signal: flow.startAbort.signal,
+      });
+      return { outcome, documentServed: watcher.served };
+    } finally {
+      this.documentServeWatchers.delete(watcher);
+    }
   }
 
   /** The stored tokens when they may serve this server (storedClientMatches). */

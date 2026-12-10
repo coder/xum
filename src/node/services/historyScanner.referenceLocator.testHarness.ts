@@ -5,7 +5,12 @@
 // Re-frozen once, deliberately, with the F1-F3 privacy fixes (historyScanner.reference.test.ts):
 // the reset token window strips separators, and oversized rows stream through the raw probe for
 // their own reset evidence and for any JSON spelling of the compaction boundary. Those rules
-// changed on both sides; the fast-path comparison is unchanged.
+// changed on both sides; the fast-path comparison is unchanged. Re-frozen again with the row
+// rule of historyScanner.ts parseHistoryRow (whitespace around a row follows trim(); Decision by
+// Thomas Kosiewski (GitHub ThomasK33), 2026-12-05): the classifier trims before JSON.parse.
+// Re-frozen a third time with the run rule of #8525: an oversized row with no reset value token
+// in it or a newer row of its run ends the unreadable run a floor excludes, as a readable row does
+// (the full read returns it when it is a message; the historyLoad oracle owes it).
 // historyScanner.differential.test.ts compares production against this copy, so a change in
 // historyScanner.ts to which rows the locator parses, probes, floors at or delivers shows up as a
 // divergence. Blind spot: helpers and constants imported from other modules below
@@ -382,7 +387,7 @@ function classifyHistoryScanRow(text: string, probe: HistoryResetProbe): MuxMess
   let rowReset = hasRawResetMarker(text);
   probe.possibleReset ||= rowReset;
   try {
-    const raw: unknown = JSON.parse(text);
+    const raw: unknown = JSON.parse(text.trim());
     try {
       rowReset ||= JSON.stringify(raw).includes(SESSION_HISTORY_RESET_NEEDLE);
       probe.possibleReset ||= rowReset;
@@ -500,7 +505,9 @@ export async function referenceFindProviderHistoryStart(
         ? await recoverOversizedBoundary(start)
         : classifyHistoryScanRow(Buffer.concat(parts.reverse()).toString("utf8"), probe);
     const stopRequested = visit?.({ start, size, message }) === true;
-    if (message) unreadableRunEnd = null;
+    // Re-frozen with #8525: an oversized row ends the run unless the probe holds a value token.
+    if (message || (size > SESSION_HISTORY_MAX_LINE_BYTES && probe.resetStage === 0))
+      unreadableRunEnd = null;
     else unreadableRunEnd ??= rowEnd;
     const durableBoundary = message !== null && isDurableContextBoundaryMarker(message);
     if (isManualHistoryReset(message, probe.possibleReset)) {

@@ -9,6 +9,7 @@ import {
   FileText,
   GitBranch,
   ListStart,
+  MessageSquareWarning,
   Moon,
   Package,
 } from "lucide-react";
@@ -32,6 +33,20 @@ import { ModelFallbackBadge } from "./ModelFallbackBadge";
 import { AutoModelRoutingBadge } from "./AutoModelRoutingBadge";
 import { TypewriterMarkdown } from "./TypewriterMarkdown";
 import { runWithCatch } from "@/browser/utils/compilerSafeControlFlow";
+
+/**
+ * A model can write an agent-message envelope in its own reply, and its text reads like a
+ * delivery. The transcript builder decides which rows those are.
+ */
+function UndeliveredEnvelopeFlag(props: { message: AssistantMessageProps["message"] }) {
+  if (props.message.isUndeliveredEnvelope !== true) return null;
+  return (
+    <div className="text-warning mb-1 flex items-start gap-1 text-[11px]">
+      <MessageSquareWarning aria-hidden="true" className="mt-0.5 h-3 w-3 shrink-0" />
+      <span>Written by this agent. Not a delivered message.</span>
+    </div>
+  );
+}
 
 interface AssistantMessageProps {
   message: DisplayedMessage & { type: "assistant" };
@@ -254,6 +269,7 @@ export const AssistantMessage: React.FC<AssistantMessageProps> = ({
       className={className}
       backgroundEffect={isStreamingCompaction ? <CompactionBackground /> : undefined}
     >
+      <UndeliveredEnvelopeFlag message={message} />
       {renderContent()}
     </MessageWindow>
   );

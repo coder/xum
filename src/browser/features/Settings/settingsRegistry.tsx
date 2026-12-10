@@ -198,7 +198,6 @@ export const SETTINGS_SECTION_META: readonly SettingsSectionMeta[] = [
       "tool search",
       "oauth",
       "stdio",
-      "claude design",
       "tools",
     ],
   },
@@ -501,6 +500,14 @@ export const SETTING_DEFINITIONS = {
     description: "How to manage context as conversations grow.",
     keywords: ["context", "summarize", "continuous", "token budget", "compact"],
   },
+  "token-budget-carry-skills": {
+    section: "behavior",
+    parent: "compaction-strategy",
+    label: "Re-attach invoked skills after a rollover",
+    description:
+      "On: the new context window starts with copies of the skills you invoked with /skill or $skill. Off: it only lists the skills the last window loaded, and the agent re-reads the ones it needs.",
+    keywords: ["token budget", "skills", "rollover", "context window"],
+  },
   "keep-screen-awake": {
     section: "behavior",
     platform: "desktop",
@@ -643,6 +650,12 @@ export const SETTING_DEFINITIONS = {
     "How long Anthropic keeps cached prompts.",
     ["1 hour", "5 minutes"]
   ),
+  "anthropic-keep-warm": providerField(
+    "anthropic",
+    "Keep prompt cache warm",
+    "Refresh a waiting chat's prompt cache before it expires.",
+    ["keep-warm", "refresh", "cache read"]
+  ),
   "anthropic-beta": providerField(
     "anthropic",
     "Anthropic beta features",
@@ -777,13 +790,6 @@ export const SETTING_DEFINITIONS = {
     description: "Name, transport (stdio, HTTP, SSE), command or URL, headers.",
     keywords: ["stdio", "http", "sse", "transport", "headers", "command", "url"],
   },
-  "claude-design": {
-    section: "mcp",
-    label: "Claude Design",
-    description: "Reuse Claude Code credentials read-only for Claude Design.",
-    keywords: ["keychain", "credentials"],
-    experiment: EXPERIMENT_IDS.CLAUDE_DESIGN_MCP,
-  },
   "plugins-installed": {
     section: "plugins",
     label: "Installed plugins",
@@ -898,7 +904,3 @@ export function subExperimentsOf(parent: ExperimentId): readonly ExperimentId[] 
 export const experimentAnchorId = (experimentId: string) => `experiment:${experimentId}`;
 export const keybindAnchorId = (keybindId: string) => `keybind:${keybindId}`;
 export const providerAnchorId = (provider: string) => `provider:${provider}`;
-
-export function getSettingDefinition(id: SettingId): SettingDefinition {
-  return SETTING_DEFINITIONS[id];
-}

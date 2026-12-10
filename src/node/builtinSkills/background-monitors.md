@@ -29,6 +29,7 @@ Every monitor must be bounded and idempotent. Before launching one, define:
 - **Bound:** max attempts or wall-clock deadline, and what terminal report says on timeout.
 - **Idempotency key:** PR number, deployment id, run id, or another stable identifier so duplicate monitors are recognizable in the report/title.
 - **Output policy:** report only state transitions, convergence, or blockers; do not stream noisy logs into the parent.
+- **Wake cost:** every wake re-sends the whole conversation, and after an idle gap longer than the provider's prompt-cache lifetime (5 minutes by default on Anthropic) it is billed uncached. Let the script decide, print one line only when the agent must act, and filter on that line's prefix.
 
 ## Preferred patterns
 
@@ -118,6 +119,7 @@ Heartbeat is still useful as a coarse fallback reminder, but it should not repla
 
 - Use the monitor to wake promptly when the condition changes.
 - Use heartbeat only for periodic reconciliation if a monitor is interrupted, times out, or misses an external event.
+- A heartbeat on an idle workspace is usually such an uncached wake: use the longest interval that still helps.
 
 ## Avoid these traps
 

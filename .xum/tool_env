@@ -5,6 +5,11 @@
 # Keep PATH resolution and step logging deterministic across tool calls.
 # This mirrors the proven workflow the team liked in coder-k8s.
 
+# Leaked SSH vars make Debian's /etc/bash.bashrc SSH heuristic source itself in
+# non-interactive make recipe shells, where its unguarded $PS1 fails under
+# `.SHELLFLAGS -eu` and breaks make targets.
+unset SSH_CLIENT SSH_CONNECTION SSH2_CLIENT
+
 xum_use_nix_devshell_path() {
 	local flake_root=""
 
@@ -144,6 +149,29 @@ fi
 if [[ -n "${XUM_PROJECT_PATH:-}" && -d "${XUM_PROJECT_PATH}/node_modules/.bin" ]]; then
 	export PATH="${XUM_PROJECT_PATH}/node_modules/.bin:${PATH}"
 fi
+
+# Agent shells do not activate mise, so a host's default bun can differ from the .tool-versions
+# pin and fail tests in ways that look like regressions (agents kept hitting this). Put an
+# installed pinned bun first on PATH, or say which one is missing.
+xum_use_pinned_bun() {
+	local root="${XUM_PROJECT_PATH:-}"
+	[[ -n "${root}" && -f "${root}/.tool-versions" ]] || root="$(git rev-parse --show-toplevel 2>/dev/null || true)"
+	[[ -n "${root}" && -f "${root}/.tool-versions" ]] || return 0
+	local pin
+	pin="$(awk '$1 == "bun" { print $2 }' "${root}/.tool-versions")"
+	[[ -n "${pin}" ]] || return 0
+	[[ "$(bun --version 2>/dev/null || true)" == "${pin}" ]] && return 0
+	local data dir
+	for data in "${MISE_DATA_DIR:-}" "${HOME}/.local/share/mise" /opt/mise/data; do
+		dir="${data}/installs/bun/${pin}/bin"
+		if [[ -n "${data}" && -x "${dir}/bun" ]]; then
+			export PATH="${dir}:${PATH}"
+			return 0
+		fi
+	done
+	echo "warning: bun on PATH is not the pinned ${pin} (.tool-versions); run 'mise install bun@${pin}'" >&2
+}
+xum_use_pinned_bun
 
 if [[ -n "${XUM_VENDORED_BIN_DIR:-}" ]]; then
 	export PATH="${XUM_VENDORED_BIN_DIR}:${PATH}"

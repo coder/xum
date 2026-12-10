@@ -387,6 +387,15 @@ async function buildLiveFixtureRequest(
     toolInstructions: payload.toolInstructions,
     volatileSystemTail: payload.volatileSystemTail,
   };
+  // As turnRequestBuilder does before the request goes out: the newest row the request sends
+  // records its agent switch note and its new MCP Apps context block.
+  if (payload.recordRow != null) {
+    const recorded = await ctx.historyService.updateHistory(ctx.workspaceId, payload.recordRow);
+    assert(
+      recorded.success,
+      `fixture record write failed: ${String(!recorded.success && recorded.error)}`
+    );
+  }
   return {
     prompt,
     tools,

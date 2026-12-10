@@ -1277,6 +1277,88 @@
       }
     },
     {
+      "files": ["src/node/**/*.ts"],
+      "rules": {
+        "no-console": "error"
+      }
+    },
+    {
+      "files": [
+        "**/*.test.ts",
+        "**/*.testHarness.ts",
+        "**/*.testChild.ts",
+        "**/*.raceChild.ts",
+        "**/*.nodeFixture.ts",
+        "src/node/acp/**",
+        "src/node/services/log.ts"
+      ],
+      "rules": {
+        "no-console": "off"
+      }
+    },
+    {
+      "files": ["src/browser/**/*.tsx", "vscode/src/webview/**/*.tsx"],
+      "jsPlugins": [
+        {
+          "name": "local",
+          "specifier": "./eslint-local-rules.mjs"
+        }
+      ],
+      "rules": {
+        "local/no-emoji-in-jsx": "error"
+      }
+    },
+    {
+      "files": [
+        "**/*.test.tsx",
+        "**/*.stories.tsx",
+        "src/browser/stories/**",
+        "src/**/*StoryUtils.tsx",
+        "src/browser/components/icons/EmojiIcon/EmojiIcon.tsx"
+      ],
+      "rules": {
+        "local/no-emoji-in-jsx": "off"
+      }
+    },
+    {
+      "files": ["**/*.test.ts", "**/*.test.tsx", "**/*.testHarness.ts", "tests/**/*.ts"],
+      "jsPlugins": [
+        {
+          "name": "local",
+          "specifier": "./eslint-local-rules.mjs"
+        }
+      ],
+      "rules": {
+        "local/no-history-service-double": "error"
+      }
+    },
+    {
+      "files": ["src/**/*.{ts,tsx}", "vscode/src/**/*.{ts,tsx}"],
+      "jsPlugins": [
+        {
+          "name": "local",
+          "specifier": "./eslint-local-rules.mjs"
+        }
+      ],
+      "rules": {
+        "local/require-html-sink-audit": "error"
+      }
+    },
+    {
+      "files": [
+        "**/*.test.ts",
+        "**/*.test.tsx",
+        "**/*.stories.ts",
+        "**/*.stories.tsx",
+        "src/browser/stories/**",
+        "**/*.testHarness.ts",
+        "**/*.hostProof.ts"
+      ],
+      "rules": {
+        "local/require-html-sink-audit": "off"
+      }
+    },
+    {
       "files": [
         "src/node/services/agentSession.ts",
         "src/node/services/aiService.ts",
@@ -1642,6 +1724,30 @@
             }
           }
         ]
+      }
+    },
+    {
+      "files": [
+        "**/*oracle*.ts",
+        "**/*oracle*.tsx",
+        "**/*oracle*.js",
+        "**/*oracle*.mjs",
+        "**/*oracle*.jsx"
+      ],
+      "jsPlugins": [{ "name": "oracle", "specifier": "@tanstack/eslint-plugin-oracles" }],
+      "rules": {
+        "oracle/no-disabled": "error",
+        "oracle/no-unit-test": "error",
+        "oracle/oracle-property-only": "error",
+        "oracle/pure-model": "error",
+        "oracle/replayable-seed": "error"
+      }
+    },
+    {
+      "files": ["src/**/*.ts", "src/**/*.tsx", "src/**/*.js", "src/**/*.jsx", "src/**/*.mjs"],
+      "jsPlugins": [{ "name": "oracle", "specifier": "@tanstack/eslint-plugin-oracles" }],
+      "rules": {
+        "oracle/probe-form": "error"
       }
     }
   ],

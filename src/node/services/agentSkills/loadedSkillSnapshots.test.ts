@@ -215,6 +215,39 @@ describe("extractLoadedSkillSnapshotsFromMessages", () => {
     expect(snapshots[0]?.sha256).toBeTruthy();
   });
 
+  it("drops a synthetic snapshot whose persisted name or scope is damaged, and keeps the rest", () => {
+    const valid = createSyntheticSkillSnapshotMessage({
+      id: "valid",
+      skillName: "kept",
+      body: "a",
+    });
+    const damaged = [
+      { skillName: "kept", scope: "bogus" },
+      { skillName: "", scope: "project" },
+      { skillName: 42, scope: "project" },
+    ].map((meta, index) => {
+      const row = createSyntheticSkillSnapshotMessage({
+        id: `bad-${index}`,
+        skillName: "x",
+        body: "b",
+      });
+      // Hand-edited history: the row text frames the damaged values, as a render of them would.
+      row.parts = [
+        {
+          type: "text",
+          text: `<agent-skill name="${meta.skillName}" scope="${meta.scope}">\nb\n</agent-skill>`,
+        },
+      ];
+      Object.assign(row.metadata!.agentSkillSnapshot!, meta);
+      return row;
+    });
+
+    const snapshots = extractLoadedSkillSnapshotsFromMessages([...damaged, valid]);
+    expect(snapshots.map((snapshot) => `${snapshot.scope}:${snapshot.name}`)).toEqual([
+      "project:kept",
+    ]);
+  });
+
   it("lets a later agent_skill_read output override an earlier synthetic snapshot", () => {
     const snapshots = extractLoadedSkillSnapshotsFromMessages([
       createSyntheticSkillSnapshotMessage({

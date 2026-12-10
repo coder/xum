@@ -717,66 +717,76 @@ describe("TaskService", () => {
     }
   });
 
-  test("handleStreamEnd interrupts workflow-owned tasks when owning workflow is already interrupted", async () => {
-    const config = await createTestConfig(rootDir);
+  // A failed run is resumable and a resume re-attaches its running children, so only a stopped
+  // run ends them here. This is where a script error used to lose every child still working.
+  test.each([
+    { runStatus: "interrupted", childStatus: "interrupted", prompted: false },
+    { runStatus: "failed", childStatus: "awaiting_report", prompted: true },
+  ] as const)(
+    "handleStreamEnd interrupts a workflow-owned task only when its run was stopped (%j)",
+    async ({ runStatus, childStatus, prompted }) => {
+      const config = await createTestConfig(rootDir);
 
-    const projectPath = path.join(rootDir, "repo");
-    const parentId = "parent-stream-workflow-interrupted";
-    const childId = "child-stream-workflow-interrupted";
-    const workflowRunId = "wfr_stream_interrupted_owner";
+      const projectPath = path.join(rootDir, "repo");
+      const parentId = "parent-stream-workflow-interrupted";
+      const childId = "child-stream-workflow-interrupted";
+      const workflowRunId = "wfr_stream_interrupted_owner";
 
-    await saveWorkspaces(
-      config,
-      projectPath,
-      [
-        projectWorkspace(projectPath, "parent", parentId),
-        projectWorkspace(projectPath, "child", childId, {
-          name: "agent_explore_child",
-          parentWorkspaceId: parentId,
-          agentId: "explore",
-          agentType: "explore",
-          taskStatus: "running",
-          taskModelString: "openai:gpt-4o-mini",
-          workflowTask: { runId: workflowRunId, stepId: "slow-step" },
-        }),
-      ],
-      testTaskSettings()
-    );
-    const runStore = new WorkflowRunStore({ sessionDir: path.join(config.sessionsDir, parentId) });
-    await runStore.createRun({
-      id: workflowRunId,
-      workspaceId: parentId,
-      workflow: {
-        name: "interrupted",
-        description: "Interrupted",
-        scope: "built-in",
-        executable: true,
-      },
-      source: "export default function workflow() { return {}; }\n",
-      args: {},
-      now: "2026-05-29T00:00:00.000Z",
-    });
-    await runStore.appendStatus(workflowRunId, "interrupted", "2026-05-29T00:00:01.000Z");
+      await saveWorkspaces(
+        config,
+        projectPath,
+        [
+          projectWorkspace(projectPath, "parent", parentId),
+          projectWorkspace(projectPath, "child", childId, {
+            name: "agent_explore_child",
+            parentWorkspaceId: parentId,
+            agentId: "explore",
+            agentType: "explore",
+            taskStatus: "running",
+            taskModelString: "openai:gpt-4o-mini",
+            workflowTask: { runId: workflowRunId, stepId: "slow-step" },
+          }),
+        ],
+        testTaskSettings()
+      );
+      const runStore = new WorkflowRunStore({
+        sessionDir: path.join(config.sessionsDir, parentId),
+      });
+      await runStore.createRun({
+        id: workflowRunId,
+        workspaceId: parentId,
+        workflow: {
+          name: "interrupted",
+          description: "Interrupted",
+          scope: "built-in",
+          executable: true,
+        },
+        source: "export default function workflow() { return {}; }\n",
+        args: {},
+        now: "2026-05-29T00:00:00.000Z",
+      });
+      await runStore.appendStatus(workflowRunId, runStatus, "2026-05-29T00:00:01.000Z");
 
-    const { workspaceService, sendMessage } = createWorkspaceServiceMocks();
-    const { taskService } = createTaskServiceHarness(config, { workspaceService });
-    const maybeStartQueuedTasks = spyOn(
-      taskService as unknown as { maybeStartQueuedTasks: () => Promise<void> },
-      "maybeStartQueuedTasks"
-    ).mockResolvedValue(undefined);
+      const { workspaceService, sendMessage } = createWorkspaceServiceMocks();
+      const { taskService } = createTaskServiceHarness(config, { workspaceService });
+      const maybeStartQueuedTasks = spyOn(
+        taskService as unknown as { maybeStartQueuedTasks: () => Promise<void> },
+        "maybeStartQueuedTasks"
+      ).mockResolvedValue(undefined);
 
-    await streamEnd(taskService, {
-      type: "stream-end",
-      workspaceId: childId,
-      messageId: "assistant-child-output",
-      metadata: { model: "openai:gpt-4o-mini", finishReason: "stop" },
-      parts: [],
-    });
+      await streamEnd(taskService, {
+        type: "stream-end",
+        workspaceId: childId,
+        messageId: "assistant-child-output",
+        metadata: { model: "openai:gpt-4o-mini", finishReason: "stop" },
+        parts: [],
+      });
 
-    expect(sendMessage).not.toHaveBeenCalled();
-    expect(findWorkspaceInConfig(config, childId)?.taskStatus).toBe("interrupted");
-    expect(maybeStartQueuedTasks).toHaveBeenCalledTimes(1);
-  });
+      expect(sendMessage.mock.calls.length > 0).toBe(prompted);
+      expect(findWorkspaceInConfig(config, childId)?.taskStatus).toBe(childStatus);
+      expect(maybeStartQueuedTasks).toHaveBeenCalledTimes(prompted ? 0 : 1);
+    }
+  );
 
   test("agent_report stamps the wake row from the child's live stream verdict before its history holds the skill read", async () => {
     // A skill read earlier in the SAME stream is still in the child's partial

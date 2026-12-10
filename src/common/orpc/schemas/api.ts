@@ -1,9 +1,4 @@
 import { AgentPluginImportedComponentsSchema } from "@/common/config/schemas/agentPluginInstalls";
-import {
-  ClaudeDesignSettingsSchema,
-  ClaudeDesignStatusSchema,
-  ClaudeDesignExperimentSnapshotSchema,
-} from "./claudeDesign";
 import { FlightRecorderStatusSchema } from "./perfFlightRecorder";
 import { ComputerUsePermissionKindSchema, ComputerUseStatusSchema } from "./computerUse";
 import { eventIterator } from "@orpc/server";
@@ -267,10 +262,6 @@ export const computerUse = {
 
 // Experiments
 export const experiments = {
-  onDesignChange: {
-    input: z.void(),
-    output: eventIterator(ClaudeDesignExperimentSnapshotSchema),
-  },
   // Experiment control for the perf flight recorder: pushes the backend-adopted
   // status so every renderer follows toggles made anywhere (Settings, CLI, reload).
   onPerfFlightRecorderChange: {
@@ -438,6 +429,8 @@ export const ProviderConfigInfoSchema = z.object({
   cyberModelEnabled: z.boolean().optional(),
   /** Anthropic-specific fields */
   cacheTtl: CacheTtlSchema.optional(),
+  /** Anthropic prompt-cache keep-warm: present only as false (turned off); absent = on. */
+  cacheKeepWarm: z.boolean().optional(),
   /** Anthropic Fast mode preference ("fast" sends `speed: "fast"` on supported routes). */
   speed: AnthropicSpeedSchema.optional(),
   disableBetaFeatures: z.boolean().optional(),
@@ -476,6 +469,12 @@ export const ProviderConfigInfoSchema = z.object({
    * into `models`, which holds only the entries the user added.
    */
   discoveredModels: z.array(z.string()).optional(),
+  /**
+   * Coder-only: `discoveredModels` loaded for some gateway instances only.
+   * An instance with no listed model passes the catalog gate (see
+   * readCoderCatalogState in gatewayModelCatalog.ts).
+   */
+  catalogPartial: z.boolean().optional(),
   /**
    * Coder-only: legacy routing tombstones — model IDs the user removed while
    * discovery still merged the catalog into `models`. Excluded from
@@ -742,9 +741,10 @@ export const coderOauth = {
   // Load (or re-load) the AI Gateway provider list and every instance's model
   // catalog with the stored credential. User-triggered only: login discovers
   // provider instances, not catalogs.
+  // `warning` reports the instances whose catalog failed when the others loaded.
   refreshModels: {
     input: z.void(),
-    output: ResultSchema(z.void(), z.string()),
+    output: ResultSchema(z.object({ warning: z.string().optional() }), z.string()),
   },
   // Re-list the deployment's AI Gateway provider instances only (no catalogs).
   refreshProviders: {
@@ -1172,7 +1172,6 @@ export const projects = {
  * Global config lives in <xumHome>/mcp.jsonc, with optional repo overrides in <projectPath>/.xum/mcp.jsonc.
  */
 export const mcp = {
-  designStatus: { input: z.void(), output: ClaudeDesignStatusSchema },
   /** OpenAI structured settings of one workspace server (`openai/settings`). */
   settings: {
     read: {
@@ -1206,12 +1205,6 @@ export const mcp = {
       input: MCPSettingsRunToolParamsSchema,
       output: ResultSchema(MCPSettingsOpenAppResultSchema, z.string()),
     },
-  },
-  configureDesign: {
-    input: ClaudeDesignSettingsSchema.pick({ source: true, reuseEnabled: true }).partial({
-      source: true,
-    }),
-    output: ClaudeDesignStatusSchema,
   },
   list: {
     input: MCPListParamsSchema,

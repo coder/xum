@@ -3267,30 +3267,72 @@ describe("ProviderModelFactory Anthropic Fast mode", () => {
     new Headers(call.init.headers).get("anthropic-beta") ?? "";
 
   it("pins speed=fast and the beta header for supported direct models", async () => {
-    const call = await sendOnce({ speed: "fast" }, "anthropic:claude-opus-5-5");
+    const call = await sendOnce({}, "anthropic:claude-opus-5-5", "priority");
     expect(parseSentBody(call)).toMatchObject({ speed: "fast" });
     expect(betaHeader(call)).toContain("fast-mode-2026-02-01");
   });
 
   it.each([
-    ["unsupported model", { speed: "fast" }, "anthropic:claude-opus-4-7"],
+    ["unsupported model", {}, "anthropic:claude-opus-4-7", "priority"],
     // Anthropic removes Fast mode from Opus 4.8 on 2026-11-30 and then rejects it.
-    ["Opus 4.8", { speed: "fast" }, "anthropic:claude-opus-4-8"],
-    ["ZDR beta opt-out", { speed: "fast", disableBetaFeatures: true }, "anthropic:claude-opus-5-5"],
-    ["preference unset", {}, "anthropic:claude-opus-5-5"],
+    ["Opus 4.8", {}, "anthropic:claude-opus-4-8", "priority"],
+    ["ZDR beta opt-out", { disableBetaFeatures: true }, "anthropic:claude-opus-5-5", "priority"],
+    ["no pick", {}, "anthropic:claude-opus-5-5", undefined],
+    // The provider-wide default reached every endpoint and background call (titles, helpers),
+    // which an endpoint without Fast mode then rejected, so only a pick turns Fast on.
     [
-      "non-first-party base URL",
-      { speed: "fast", baseUrl: "https://llm-proxy.example.com/anthropic" },
+      "a provider-wide speed without a pick",
+      { speed: "fast" },
       "anthropic:claude-opus-5-5",
+      undefined,
     ],
-  ] as const)("omits speed for %s", async (_label, anthropicConfig, modelString) => {
-    const call = await sendOnce(anthropicConfig, modelString);
+  ] as const)("omits speed for %s", async (_label, anthropicConfig, modelString, chatTier) => {
+    const call = await sendOnce(anthropicConfig, modelString, chatTier);
     expect(parseSentBody(call)).not.toHaveProperty("speed");
     expect(betaHeader(call)).not.toContain("fast-mode-2026-02-01");
   });
 
+  // Which endpoints accept Fast mode keeps changing (Google Cloud and Foundry gained it after
+  // Xum first shipped it), so the endpoint answers for itself: an unsupported one rejects the
+  // request, and the response's usage.speed bills what actually ran.
+  it("sends speed to whatever endpoint the Anthropic base URL names", async () => {
+    const call = await sendOnce(
+      { baseUrl: "https://llm-proxy.example.com/anthropic" },
+      "anthropic:claude-opus-5-5",
+      "priority"
+    );
+    expect(call.url).toStartWith("https://llm-proxy.example.com/anthropic");
+    expect(parseSentBody(call)).toMatchObject({ speed: "fast" });
+    expect(betaHeader(call)).toContain("fast-mode-2026-02-01");
+  });
+
+  it("sends the chat's Fast pick through a custom anthropic-messages provider", async () => {
+    await withTempConfig(async (config, factory) => {
+      saveLocalVllmConfig(config, { providerType: "anthropic-messages", apiKey: "test-key" });
+      const { calls, fakeFetch } = createCapturingFetch();
+      const fetchSpy = spyOn(globalThis, "fetch").mockImplementation(fakeFetch);
+      try {
+        const send = async (modelId: string) => {
+          const result = await factory.createModel(`local-vllm:${modelId}`, {
+            openai: { serviceTier: "priority" },
+          });
+          if (!result.success) throw new Error(result.error.type);
+          await generateText({ model: result.data, prompt: "hello", maxRetries: 0 }).catch(
+            () => undefined
+          );
+        };
+        await send("claude-opus-5-5");
+        // A model with no Fast mode on any endpoint still never gets it.
+        await send("claude-haiku-4-5");
+        expect(calls.map((call) => parseSentBody(call).speed)).toEqual(["fast", undefined]);
+      } finally {
+        fetchSpy.mockRestore();
+      }
+    });
+  });
+
   // Speed is the chat's choice, like reasoning: it follows the chat across models.
-  it("lets the chat's speed pick override the provider preference", async () => {
+  it("follows the chat's speed pick, whatever the provider config holds", async () => {
     const fast = await sendOnce({}, "anthropic:claude-opus-5-5", "priority");
     expect(parseSentBody(fast)).toMatchObject({ speed: "fast" });
     expect(betaHeader(fast)).toContain("fast-mode-2026-02-01");
@@ -3546,7 +3588,6 @@ describe("wrapFetchWithAnthropicCacheControl — ZDR stripping", () => {
           {
             role: "user",
             content: [{ type: "text", text: "hi", cache_control: { type: "ephemeral" } }],
-            providerOptions: { anthropic: { cacheControl: { type: "ephemeral" } } },
           },
         ],
         tools: [{ name: "bash", cache_control: { type: "ephemeral" } }],
@@ -3554,9 +3595,7 @@ describe("wrapFetchWithAnthropicCacheControl — ZDR stripping", () => {
     });
 
     expect(calls).toHaveLength(1);
-    const sent = JSON.stringify(parseSentBody(calls[0]));
-    expect(sent).not.toContain("cache_control");
-    expect(sent).not.toContain("cacheControl");
+    expect(JSON.stringify(parseSentBody(calls[0]))).not.toContain("cache_control");
   });
 
   it("keeps markers when injection is enabled", async () => {
@@ -3591,8 +3630,8 @@ describe("wrapFetchWithAnthropicCacheControl — one TTL per request", () => {
         }
       }
     };
-    const { tools, system, messages, prompt } = body as Record<string, unknown>;
-    walk([tools, system, messages, prompt]);
+    const { tools, system, messages } = body as Record<string, unknown>;
+    walk([tools, system, messages]);
     return ttls;
   };
   // Markers of mixed TTLs, as a per-model extra or a continuous-compaction prefix can leave them.
@@ -3616,32 +3655,19 @@ describe("wrapFetchWithAnthropicCacheControl — one TTL per request", () => {
       },
     ],
   };
-  const mixedPromptBody = {
-    prompt: [
-      {
-        role: "system",
-        content: "sys",
-        providerOptions: { anthropic: { cacheControl: { type: "ephemeral", ttl: "5m" } } },
-      },
-      { role: "user", content: [{ type: "text", text: "hi" }] },
-    ],
-  };
   const send = (wrapped: typeof fetch, body: unknown) =>
     wrapped("https://api.anthropic.com/v1/messages", {
       method: "POST",
       body: JSON.stringify(body),
     });
 
-  it("puts the TTL on every marker of both wire forms", async () => {
+  it("puts the TTL on every marker", async () => {
     const { calls, fakeFetch } = createCapturingFetch();
     const wrapped = wrapFetchWithAnthropicCacheControl(fakeFetch, () => "1h");
 
     await send(wrapped, mixedMessagesBody);
-    await send(wrapped, mixedPromptBody);
 
     expect(markerTtls(parseSentBody(calls[0]))).toEqual(["1h", "1h", "1h", "1h"]);
-    // The prompt form's last message gets both the message-level and the part-level marker.
-    expect(markerTtls(parseSentBody(calls[1]))).toEqual(["1h", "1h", "1h"]);
   });
 
   it("samples the TTL getter at each request", async () => {
@@ -3665,6 +3691,72 @@ describe("wrapFetchWithAnthropicCacheControl — one TTL per request", () => {
 
     expect(markerTtls(parseSentBody(calls[0]))).toEqual(["5m", "5m", undefined, "1h"]);
   });
+
+  it("sends only Anthropic's marker shape, whatever shape an upstream marker had", async () => {
+    const { calls, fakeFetch } = createCapturingFetch();
+    const body = {
+      messages: [
+        {
+          role: "user",
+          content: [
+            { type: "text", text: "a", cache_control: { type: "persistent", ttl: "2h" } },
+            { type: "text", text: "b", cache_control: { ttl: "1h", note: "kept" } },
+          ],
+        },
+      ],
+    };
+    await send(
+      wrapFetchWithAnthropicCacheControl(fakeFetch, () => undefined),
+      body
+    );
+    await send(wrapFetchWithAnthropicCacheControl(fakeFetch, "1h"), body);
+
+    const shapes = calls.map((call) =>
+      (
+        parseSentBody(call) as { messages: Array<{ content: Array<{ cache_control?: unknown }> }> }
+      ).messages[0].content.map((block) => block.cache_control)
+    );
+    // Without a TTL, a TTL Anthropic accepts survives; nothing else of the upstream marker does.
+    expect(shapes).toEqual([
+      [{ type: "ephemeral" }, { type: "ephemeral", ttl: "1h" }],
+      [
+        { type: "ephemeral", ttl: "1h" },
+        { type: "ephemeral", ttl: "1h" },
+      ],
+    ]);
+  });
+
+  it("drops the extra's top-level marker and uses its TTL when no other is set", async () => {
+    // A providers.jsonc cacheControl extra reaches the body as a top-level cache_control, which
+    // Anthropic counts as a fifth breakpoint beside the four explicit markers of a tool step.
+    const { calls, fakeFetch } = createCapturingFetch();
+    const extra = { cache_control: { type: "ephemeral", ttl: "1h" } };
+    await send(
+      wrapFetchWithAnthropicCacheControl(fakeFetch, () => undefined),
+      {
+        ...mixedMessagesBody,
+        ...extra,
+      }
+    );
+    await send(wrapFetchWithAnthropicCacheControl(fakeFetch, "5m"), {
+      ...mixedMessagesBody,
+      ...extra,
+    });
+    await send(
+      wrapFetchWithAnthropicCacheControl(fakeFetch, undefined, { injectCacheControl: false }),
+      { ...mixedMessagesBody, ...extra }
+    );
+
+    const [extraTtl, configuredTtl, zdr] = calls.map(parseSentBody);
+    expect(calls.map((call) => "cache_control" in parseSentBody(call))).toEqual([
+      false,
+      false,
+      false,
+    ]);
+    expect(markerTtls(extraTtl)).toEqual(["1h", "1h", "1h", "1h"]);
+    expect(markerTtls(configuredTtl)).toEqual(["5m", "5m", "5m", "5m"]);
+    expect(markerTtls(zdr)).toEqual([]);
+  });
 });
 
 describe("wrapFetchWithAnthropicCacheControl — deferred tools (#5262)", () => {
@@ -3680,8 +3772,6 @@ describe("wrapFetchWithAnthropicCacheControl — deferred tools (#5262)", () => 
           { name: "bash" },
           { name: "tool_catalog_search" },
           { name: "zulip_list", defer_loading: true, cache_control: { type: "ephemeral" } },
-          // Gateway prompt format carries the marker in providerOptions.
-          { name: "zulip_send", providerOptions: { anthropic: { deferLoading: true } } },
         ],
       }),
     });
@@ -3691,7 +3781,6 @@ describe("wrapFetchWithAnthropicCacheControl — deferred tools (#5262)", () => 
       ["bash", undefined],
       ["tool_catalog_search", { type: "ephemeral", ttl: "1h" }],
       ["zulip_list", undefined],
-      ["zulip_send", undefined],
     ]);
   });
 });
@@ -5135,6 +5224,37 @@ describe("ProviderModelFactory Coder", () => {
     });
   });
 
+  it("sends the chat's Fast pick to every instance that speaks the Anthropic wire", async () => {
+    await withTempConfig(async (config, factory, oauth) => {
+      // The instance's upstream decides whether Fast mode works (a bedrock-typed one may reject
+      // it); Xum sends it wherever the request is Anthropic-shaped and lets the upstream answer.
+      saveCoderConfig(config, {
+        discoveredProviders: [
+          { name: "claude-direct", type: "anthropic" },
+          { name: "claude-aws", type: "bedrock" },
+          { name: "compat", type: "openai-compat" },
+        ],
+      });
+      oauth.coderOauthService = stubCoderOauthService();
+      const { calls, fakeFetch } = createCapturingFetch();
+      const fetchSpy = spyOn(globalThis, "fetch").mockImplementation(fakeFetch);
+      try {
+        for (const instance of ["claude-direct", "claude-aws", "compat"]) {
+          const result = await factory.createModel(`coder:${instance}/claude-opus-5-5`, {
+            openai: { serviceTier: "priority" },
+          });
+          if (!result.success) throw new Error(result.error.type);
+          await generateText({ model: result.data, prompt: "hello", maxRetries: 0 }).catch(
+            () => undefined
+          );
+        }
+        expect(calls.map((call) => parseSentBody(call).speed)).toEqual(["fast", "fast", undefined]);
+      } finally {
+        fetchSpy.mockRestore();
+      }
+    });
+  });
+
   it("routes custom-named provider instances using the discovered type", async () => {
     await withTempConfig(async (config, factory, oauth) => {
       const originalOpenAIRegistry = PROVIDER_REGISTRY.openai;
@@ -6268,6 +6388,7 @@ describe("ProviderModelFactory.createEvaluationModel", () => {
   // which Gemini 4 models reject; older Gemini models keep the SDK mapping.
   it.each([
     ["google:gemini-4-neon", "low"],
+    ["google:gemini-4-hydrogen", "low"],
     ["google:gemini-4-carbon", "low"],
     ["google:gemini-3-flash", "minimal"],
   ] as const)(

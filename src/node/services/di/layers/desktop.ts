@@ -64,6 +64,7 @@ import { DesktopTokenManager } from "@/node/services/desktop/DesktopTokenManager
 import { DevToolsService } from "@/node/services/devToolsService";
 import { ReviewStateService } from "@/node/services/reviewStateService";
 import { DraftService } from "@/node/services/draftService";
+import { HistoryIndexService } from "@/node/services/historyIndex/historyIndexService";
 import { EffectRunnerTag } from "@/node/services/di/effectRunner";
 import {
   AgentBrowserSessionDiscovery,
@@ -96,6 +97,7 @@ import {
   ExtensionMetadata,
   FileLeaseManagerTag,
   Heartbeat,
+  HistoryIndex,
   History,
   IdleCompaction,
   IdleDispatcherTag,
@@ -151,6 +153,11 @@ import {
   createWorkspaceBoardBashRunner,
 } from "@/node/services/goalStatusBoard";
 import { HeartbeatService } from "@/node/services/heartbeatService";
+import {
+  createPromptCacheKeepWarm,
+  isPromptCacheKeepWarmOn,
+  PROMPT_CACHE_KEEP_WARM_ANALYTICS_SOURCE,
+} from "@/node/services/promptCacheKeepWarm/createPromptCacheKeepWarm";
 import { IdleCompactionService } from "@/node/services/idleCompactionService";
 import { InstructionsService } from "@/node/services/instructionsService";
 import { McpOauthService } from "@/node/services/mcpOauthService";
@@ -215,6 +222,11 @@ export const CrossCuttingLive: Layer.Layer<CrossCuttingTags, never, ConfigTag> =
       );
       const sessionTimingService = new SessionTimingService(config, telemetryService);
       const analyticsService = new AnalyticsService(config);
+      // session_history scope "project" ships with Agent Memory, so the index's background work
+      // (backfill, stream-end catch-up) runs only while that experiment is on.
+      const historyIndexService = new HistoryIndexService(config, () =>
+        experimentsService.isExperimentEnabled(EXPERIMENT_IDS.MEMORY)
+      );
       const devToolsService = new DevToolsService(config);
       const reviewStateService = new ReviewStateService(config);
       const draftService = new DraftService(config);
@@ -226,6 +238,7 @@ export const CrossCuttingLive: Layer.Layer<CrossCuttingTags, never, ConfigTag> =
         Context.add(Experiments, experimentsService),
         Context.add(SessionTiming, sessionTimingService),
         Context.add(Analytics, analyticsService),
+        Context.add(HistoryIndex, historyIndexService),
         Context.add(DevTools, devToolsService),
         Context.add(ReviewState, reviewStateService),
         Context.add(Drafts, draftService),
@@ -685,6 +698,10 @@ export const DesktopWiringLive: Layer.Layer<
     const experimentsService = yield* Experiments;
 
     turnRequestBuilderBindings.analyticsService = analyticsService;
+    const historyIndexService = yield* HistoryIndex;
+    turnRequestBuilderBindings.historyIndexService = historyIndexService;
+    // The dream reads the transcripts that memory cites; the index is built after the dream service.
+    memoryConsolidationService.setHistoryIndex(historyIndexService);
     const bashAiProxy = yield* BashAiProxy;
     turnRequestBuilderBindings.bashAiProxy = bashAiProxy;
 
@@ -759,6 +776,45 @@ export const DesktopWiringLive: Layer.Layer<
     (yield* AgentPluginInstall).setMcpOauthService(mcpOauthService);
     turnRequestBuilderBindings.codexOauthService = codexOauthService;
     turnRequestBuilderBindings.coderOauthService = coderOauthService;
+
+    // Prompt-cache keep-warm: while a workspace waits for a wake it can predict, refresh its
+    // Anthropic cache entry shortly before it expires. On unless `cacheKeepWarm` is false under
+    // `anthropic` in providers.jsonc: the factory captures no chat wire while it is off, and a
+    // refresh that comes due reads the saved setting, so turning it off mid-wait stops it.
+    const providersConfigStore = (yield* Provider).providersConfigStore;
+    const keepWarmUsage = yield* SessionUsage;
+    const promptCacheKeepWarm = createPromptCacheKeepWarm({
+      isEnabled: () => isPromptCacheKeepWarmOn(providersConfigStore.loadProvidersConfig()),
+      isTurnInProgress: (workspaceId) =>
+        workspaceService.getActiveTurnGeneration(workspaceId) !== undefined,
+      hasTaskOwnedWork: (workspaceId) => taskService.hasPendingTaskOwnedWork(workspaceId),
+      armedMonitorCount: (workspaceId) =>
+        backgroundProcessManager.getActiveMonitorCount(workspaceId),
+      msUntilNextHeartbeat: (workspaceId, nowMs) =>
+        heartbeatService.getMsUntilNextHeartbeat(workspaceId, nowMs),
+      heartbeatContextMode: (workspaceId) =>
+        workspaceService.getHeartbeatSettings(workspaceId)?.contextMode ?? undefined,
+      recordUsage: async (workspaceId, modelString, usage, providerMetadata) => {
+        const recorded = await keepWarmUsage.recordHeadlessUsage(
+          workspaceId,
+          modelString,
+          usage,
+          providerMetadata,
+          { analyticsSource: PROMPT_CACHE_KEEP_WARM_ANALYTICS_SOURCE }
+        );
+        workspaceService.emit("analyticsIngest", { workspaceId });
+        if (recorded === undefined) return;
+        workspaceService.emitChatEvent(workspaceId, {
+          type: "session-usage-delta",
+          workspaceId,
+          sourceWorkspaceId: workspaceId,
+          byModelDelta: { [recorded.model]: recorded.usage },
+          timestamp: Date.now(),
+        });
+      },
+    });
+    turnRequestBuilderBindings.promptCacheKeepWarm = promptCacheKeepWarm;
+    workspaceService.setPromptCacheKeepWarm(promptCacheKeepWarm);
 
     // Wire terminal service to workspace service for cleanup on removal
     workspaceService.setTerminalService(terminalService);
@@ -843,11 +899,18 @@ export const DesktopWiringLive: Layer.Layer<
     aiService.on("stream-end", (data: StreamEndEvent) => {
       sessionTimingService.handleStreamEnd(data);
       ingestWorkspaceAnalytics(data.workspaceId);
+      // Keeps the project history index warm; searches catch up on their own regardless.
+      historyIndexService.noteHistoryChanged(data.workspaceId);
     });
     // Billable usage persisted outside StreamManager stream-end requests its
     // own incremental ingest pass.
     workspaceService.on("analyticsIngest", (event) => {
       ingestWorkspaceAnalytics(event.workspaceId);
+    });
+    // A reset or /clear catches its session up at once, so a later search does not find it
+    // pending (and so missing from results) behind larger sessions in its own catch-up.
+    workspaceService.on("history-reset", (event) => {
+      historyIndexService.noteHistoryChanged(event.workspaceId);
     });
     // Memory consolidation/harvest spend rides the headless-usage sidecar
     // without any chat activity; ingest promptly so background sweeps reach
@@ -888,6 +951,7 @@ export const DesktopWiringLive: Layer.Layer<
       }
 
       analyticsService.clearWorkspace(event.workspaceId, { reingestAfterClear });
+      historyIndexService.noteWorkspaceRemoved(event.workspaceId);
     });
 
     aiService.on("stream-abort", (data: StreamAbortEvent) => {

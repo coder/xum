@@ -143,7 +143,7 @@ import {
   type TaskTurnKind,
 } from "@/constants/goals";
 import { synthesizeSilentContinuationSummary } from "@/constants/goalPrompts";
-import type { SendMessageAccepted, SendMessageError } from "@/common/types/errors";
+import type { SendMessageAccepted, SendMessageError, StreamErrorType } from "@/common/types/errors";
 import { ChatMuxMessageSchema, SendMessageOptionsSchema } from "@/common/orpc/schemas";
 import { AutoModelRoutingRecordSchema } from "@/common/orpc/schemas/message";
 import { readPersistedPluginHookContext } from "@/common/utils/messages/pluginHookContext";
@@ -186,6 +186,7 @@ import {
   createAgentSkillSnapshotMessageId,
   createMcpPromptSnapshotMessageId,
 } from "@/node/services/utils/messageIds";
+import { fitCarriedSkillSnapshots } from "@/node/services/contextWindowRollover";
 import {
   FileChangeTracker,
   createFileChangeNotificationMessage,
@@ -220,17 +221,15 @@ import {
   isCommittedAssistantReply,
   createMuxMessage,
   STARTUP_RETRY_DURABLE_SEND_OPTION_KEYS,
-  dedupeAgentSkillRefs,
+  extractAgentSkillRefs,
   getCompactionFollowUpContent,
   dedupeMcpPromptRefs,
   filterOrphanedMcpPromptSnapshots,
-  sanitizeAgentSkillRefs,
   sanitizeMcpPromptRefs,
   isCompactionSummaryMetadata,
   parseWorkspaceTurnTaskCorrelation,
   pickStartupRetrySendOptions,
   prepareUserMessageForSend,
-  type AgentSkillReference,
   isContextBudgetWarningMessage,
   isSyntheticSnapshotUserMessage,
   isTurnStartingUserRow,
@@ -352,6 +351,7 @@ import {
   isNonRetryableSendError,
   isNonRetryableStreamError,
   isProviderConfigFixableError,
+  isStartupAbandonReason,
 } from "@/common/utils/messages/retryEligibility";
 import { createDisplayUsage } from "@/common/utils/tokens/displayUsage";
 import {
@@ -638,6 +638,19 @@ function overflowedModel(request: { modelString: string }, failedModel: string |
   return failedModel ?? request.modelString;
 }
 
+/** Sequences an edit truncated, until the renderer is told to drop them (flushEditTailDelete). */
+interface EditTailDelete {
+  sequences: number[] | null;
+}
+
+/** The rows' persisted historySequence values, skipping malformed ones. */
+function historySequencesOf(messages: readonly MuxMessage[]): number[] {
+  return messages.flatMap((message) => {
+    const sequence = message.metadata?.historySequence;
+    return isNonNegativeInteger(sequence) ? [sequence] : [];
+  });
+}
+
 function isProviderVisibleUserRow(message: MuxMessage): boolean {
   return (
     message.role === "user" && isProviderEligibleMessage(message) && !isModelHiddenMessage(message)
@@ -868,22 +881,6 @@ interface StopContinuationProvenance {
   admissionStopEpoch: number;
   /** A message the user sent started the turn (see AgentSession.turnStartedByUserMessage). */
   startedByUserMessage: boolean;
-}
-
-function extractAgentSkillRefs(metadata: MuxMessageMetadata | undefined): AgentSkillReference[] {
-  if (!metadata) return [];
-
-  const refs = sanitizeAgentSkillRefs(metadata.agentSkillRefs);
-  if (metadata.type === "agent-skill") {
-    const hasLegacySlashRef = refs.some(
-      (ref) => ref.skillName === metadata.skillName && ref.source === "slash"
-    );
-    if (!hasLegacySlashRef) {
-      refs.push({ skillName: metadata.skillName, scope: metadata.scope, source: "slash" });
-    }
-  }
-
-  return dedupeAgentSkillRefs(refs);
 }
 
 function normalizeMediaType(mediaType: string): string {
@@ -1678,12 +1675,6 @@ interface SendMessageInternalOptions {
    */
   skipPromptHooks?: boolean;
   /**
-   * Texts sent after a queued compaction request and batched into it (MessageQueue joins them
-   * into the request's message). The message.send prompt hooks run on these texts only: the
-   * compaction prompt never reaches them, but separately sent user text must.
-   */
-  textBatchedBehindCompaction?: string;
-  /**
    * Task-attempt obligation for this send (see TurnAdmissionToken): notified of the coordinator's
    * admission inside the synchronous prepare callback. Its staleness is already composed into
    * `admissionStale` by WorkspaceService.
@@ -1798,6 +1789,22 @@ interface PreparationAttempt {
   evaluatorGoalCostUsd?: number;
   /** The send ids this attempt carries: pending (getPendingSendIds) until the attempt settles. */
   sendIdentities?: readonly SendIdentity[];
+}
+
+/**
+ * The user row a send wrote, which its agent switch note goes right before (decision F5). A resume
+ * or retry wrote none, and the row its request ends with already went out without the note.
+ */
+function sendUserRowId(preparation: PreparationAttempt | undefined): string | undefined {
+  return preparation?.intent === "send" ? preparation.inputPublication?.id : undefined;
+}
+
+/**
+ * StreamMessageOptions.resumesTurn: only a send's own preparation starts a new message. A resume,
+ * and each retry of a request (they pass no preparation), sends rows that already went out.
+ */
+function resumesTurn(preparation: PreparationAttempt | undefined): boolean {
+  return preparation?.intent !== "send";
 }
 
 /**
@@ -2209,6 +2216,8 @@ export class AgentSession {
    * automatic retry starts its stream (see maybeRetryCompactionOnContextExceeded).
    */
   private readonly compactionRetryBudgetScales = new Map<string, number>();
+  /** Terminal stream failure types since the last successful turn (see toolMediaRetryInput). */
+  private readonly failureTypesSinceSuccess = new Set<StreamErrorType>();
   /**
    * Active compaction request metadata for retry decisions (cleared on stream end/abort).
    */
@@ -3129,6 +3138,7 @@ export class AgentSession {
           {
             type: "unknown",
             message: "retry_deferred_busy",
+            deferred: true,
           },
           isCurrent
         );
@@ -3490,12 +3500,14 @@ export class AgentSession {
     // clear below would erase the repair marker the rejection callback just
     // persisted, and a restart would lose the quarantine key with it.
     if (errorMessage?.includes(ROUTED_SKILL_TRUST_REVOKED_MESSAGE)) {
-      await this.persistStartupAutoRetryAbandon("pre_stream_rejected", userMessageId);
+      await this.persistStartupAutoRetryAbandon("pre_stream_rejected", userMessageId, isCurrent);
       return;
     }
+    // A type past its consecutive retry limit would only fail the same way after a restart.
     if (
       isNonRetryableSendError({ type: errorType }) ||
-      isNonRetryableStreamError({ type: errorType })
+      isNonRetryableStreamError({ type: errorType }) ||
+      this.retryManager.hasExhaustedRetryLimit(errorType)
     ) {
       await this.persistStartupAutoRetryAbandon(errorType, userMessageId, isCurrent);
       return;
@@ -3582,6 +3594,20 @@ export class AgentSession {
     );
     if (!scanned.success) return Err(scanned.error);
     return Ok(isFeedback(target));
+  }
+
+  /**
+   * historySequence values are never reused, so an edit's rows land above the rows it removed,
+   * and the renderer cannot drop those by seeing a new row at their sequence (handleMuxMessage's
+   * edit replacement). Remove them explicitly, right before the first row this edit emits: the
+   * old tail stays on screen until its replacement arrives, as it did when sequences were
+   * reused. Emitting at the truncation instead opened a window in which the old tail was gone
+   * but the edited row and its pending stream start had not arrived yet.
+   */
+  private flushEditTailDelete(tail: EditTailDelete): void {
+    if (tail.sequences === null) return;
+    this.emitChatEvent({ type: "delete", historySequences: tail.sequences });
+    tail.sequences = null;
   }
 
   private async getEditTruncateTargetId(editMessageId: string): Promise<string> {
@@ -4301,9 +4327,7 @@ export class AgentSession {
 
       if (
         abandonMatchesCurrentTail &&
-        (abandonReason === "pre_stream_rejected" ||
-          isNonRetryableSendError({ type: abandonReason }) ||
-          isNonRetryableStreamError({ type: abandonReason }))
+        (abandonReason === "pre_stream_rejected" || isStartupAbandonReason(abandonReason))
       ) {
         this.emitRetryEvent({ type: "auto-retry-abandoned", reason: abandonReason });
         return "completed";
@@ -4805,11 +4829,11 @@ export class AgentSession {
         windowHasOlderHistory = true;
         return Ok(window.data.messages);
       };
-      // Load chat history from the latest compaction boundary onward (skip=0).
+      // Load chat history from the latest compaction boundary onward.
       // Older compaction epochs are fetched on demand through workspace.history.loadMore.
       const readFullHistory = () =>
         replayTimer.timeLocked("historyLockWait", "historyRead", (onLockAcquired) =>
-          this.historyService.getHistoryFromLatestBoundary(this.workspaceId, 0, {
+          this.historyService.getHistoryFromLatestBoundary(this.workspaceId, {
             onLockAcquired,
             onBytesRead: (bytes) => {
               historyBytesRead += bytes;
@@ -5575,29 +5599,18 @@ export class AgentSession {
       );
     if (!isCompactionRequestMetadata(muxMetadata))
       return this.assertSendHookOutcome(await run(message), canBlock);
-    // A compaction request carries up to two user messages; its own prompt never reaches the
-    // hooks. The follow-up and the texts batched behind the request each get their own run, so
-    // each one's context stays with the row that carries that text: the follow-up's travels with
-    // the follow-up (withHookedCompactionFollowUp), the batched texts' stays on this row. A
-    // manual request's follow-up is checked here, where a block can still stop the whole send:
-    // it later dispatches as an automatic send, which no plugin may block. Automatic requests
-    // (mid-stream, idle, heartbeat) carry no user text in their follow-up.
+    // A compaction request's own prompt never reaches the hooks; only its follow-up does, and
+    // that run's context travels with the follow-up (withHookedCompactionFollowUp). A send typed
+    // behind a queued /compact is its own queued turn, so it runs the hooks itself. A manual
+    // request's follow-up is checked here, where a block can still stop the whole send: it later
+    // dispatches as an automatic send, which no plugin may block. Automatic requests (mid-stream,
+    // idle, heartbeat) carry no user text in their follow-up.
     const followUpText = canBlock ? compactionFollowUpText(muxMetadata) : undefined;
-    const batchedText = internal?.textBatchedBehindCompaction;
-    const followUp =
-      followUpText != null
-        ? this.assertSendHookOutcome(await run(followUpText), canBlock)
-        : undefined;
-    if (followUp?.kind === "blocked") return followUp;
-    const request =
-      // Empty text with attachments behind the request is still a send (Codex
-      // PRRT_kwDOPxxmWM6rZqyv): the queue reports it as "".
-      batchedText != null
-        ? this.assertSendHookOutcome(await run(batchedText), canBlock)
-        : ({ kind: "none" } as const);
-    if (request.kind === "blocked" || followUp == null) return request;
+    if (followUpText == null) return { kind: "none" };
+    const followUp = this.assertSendHookOutcome(await run(followUpText), canBlock);
+    if (followUp.kind === "blocked") return followUp;
     return {
-      ...request,
+      kind: "none",
       followUpHook: followUp.kind === "context" ? { context: followUp.entries } : {},
     };
   }
@@ -5657,6 +5670,7 @@ export class AgentSession {
     // input, so shutdown must let that row land (the PREPARING gate then refuses with rows
     // retained and startup recovery resumes the edit) rather than lose both versions.
     let editTailTruncated = false;
+    const editTailDelete: EditTailDelete = { sequences: null };
     const shutdownRefusesBeforePersist = (): boolean =>
       this.coordinator.closing && !editTailTruncated;
 
@@ -6556,6 +6570,7 @@ export class AgentSession {
 
       if (truncateResult.success) {
         editTailTruncated = true;
+        editTailDelete.sequences = historySequencesOf(truncateResult.data.removedMessages);
         // RLM mode: summarize the truncated tail into a durable labeled row
         // BEFORE the edited user message is appended and this turn's request is
         // built (log purity by construction). Best-effort with a hard deadline —
@@ -6591,6 +6606,7 @@ export class AgentSession {
         if (branchSummaryMessage) {
           // The renderer just truncated its visible chat; surface the durable
           // summary row without requiring a history reload.
+          this.flushEditTailDelete(editTailDelete);
           this.emitChatEvent({ ...branchSummaryMessage, type: "message" });
         }
       }
@@ -6913,9 +6929,10 @@ export class AgentSession {
     // This ensures prompt-cache stability: we read files once and persist the content,
     // so subsequent turns don't re-read (which would change the prompt prefix if files changed).
     // File changes after this point are surfaced via <system-file-update> notices instead.
-    const snapshotResult = isPlanReviewFeedbackSend
-      ? null
-      : await this.materializeFileAtMentionsSnapshot(trimmedMessage);
+    const snapshotResult = await this.materializeFileAtMentionsSnapshot(trimmedMessage, {
+      isPlanReviewFeedbackSend,
+      agentInitiated,
+    });
 
     if (await cancelBeforeAcceptance()) {
       return Ok(undefined);
@@ -6967,23 +6984,21 @@ export class AgentSession {
       return Err(error);
     };
     let contextBudgetPrefix: MuxMessage[] = [];
+    let carriedSkills: MuxMessage[] = [];
     let requestAssemblySnapshot: RequestAssemblySnapshot | undefined;
     if (tokenBudgetActive && !editMessageId) {
       // A stopped turn's partial belongs to the old window, never after its reset.
       const committed = await this.historyService.commitPartial(this.workspaceId);
       if (!committed.success) return Err(createUnknownSendMessageError(committed.error));
       await this.seedUsageStateFromHistory();
-      const prepared = await this.contextController.beforeSend({
-        stage: "request",
+      const prepared = await this.contextController.prepareContextBudgetSend(
         userMessage,
-        options: optionsForStream,
-      });
-      if (prepared.kind === "reject") {
-        return await rejectBudgetSend(prepared.error);
-      }
-      assert(prepared.kind === "proceed", "Request preparation must proceed or reject");
-      contextBudgetPrefix = prepared.prefixRows ?? [];
-      requestAssemblySnapshot = prepared.assemblySnapshot;
+        optionsForStream
+      );
+      if (!prepared.success) return await rejectBudgetSend(prepared.error);
+      contextBudgetPrefix = prepared.data.prefix;
+      carriedSkills = prepared.data.carriedSkills;
+      requestAssemblySnapshot = prepared.data.requestAssemblySnapshot;
     }
     const contextRollover =
       contextBudgetPrefix[0]?.metadata?.muxMetadata?.type === "context-window-rollover";
@@ -7102,7 +7117,6 @@ export class AgentSession {
             })
           : 0;
       const preparation = await this.contextController.beforeSend({
-        stage: "pressure",
         messageText: message,
         options: optionsForStream,
         modelForStream,
@@ -7608,67 +7622,76 @@ export class AgentSession {
         : undefined;
 
     if (tokenBudgetActive) {
-      const requestPrelude = [
+      const turnPrelude = [
         ...(snapshotResult?.snapshotMessage ? [snapshotResult.snapshotMessage] : []),
         ...skillSnapshotMessages,
         ...mcpPromptSnapshotMessages,
         ...(internal?.preTurnMessages ?? []),
       ];
+      let requestPrelude = turnPrelude;
       // Admit the exact materialized snapshots, not their short invocation text,
       // before clearing context state or publishing a reset. Reuse these rows below:
       // skill directives and MCP prompt expansion must not execute a second time.
-      if (requestPrelude.length > 0) {
-        const freshBudget = await this.contextController.beforeSend({
-          stage: "prelude",
-          userMessage,
-          options: optionsForStream,
-          prefixRows: [...contextBudgetPrefix, ...requestPrelude],
+      const estimatesPrelude = carriedSkills.length + turnPrelude.length > 0;
+      if (estimatesPrelude || contextRollover) {
+        const receipt = this.contextController.capturePreparation();
+        // A rollover prepares each candidate's complete request too: system instructions and
+        // tool schemas can leave less room for carried skills than the estimate assumes.
+        const fitted = await fitCarriedSkillSnapshots(carriedSkills, async (carried) => {
+          const prelude = [...carried, ...turnPrelude];
+          if (estimatesPrelude) {
+            // Carried skills join the prelude, so a terminal rejection quarantines them too.
+            // The search stops at the admitted candidate, so these IDs end as its rows.
+            userMessage.metadata = {
+              ...userMessage.metadata,
+              requestPreludeMessageIds: prelude.map((row) => row.id),
+            };
+            const fits = await this.contextController.checkFreshRequest(
+              userMessage,
+              optionsForStream.model,
+              optionsForStream,
+              [...contextBudgetPrefix, ...prelude]
+            );
+            if (!fits.success) return fits;
+          }
+          if (!contextRollover) return Ok(undefined);
+          assert(requestAssemblySnapshot != null, "Rollover must pin request assembly");
+          const rows = [...contextBudgetPrefix, ...prelude, userMessage];
+          // Per candidate: the resolver records what this preparation's memory context included.
+          const rolloverMemoryConsent =
+            await this.createRoutedMemoryConsent(streamConsentRejection);
+          return await this.prepareRolloverRequest(
+            rows,
+            optionsForStream.model,
+            optionsForStream,
+            requestAssemblySnapshot,
+            agentInitiated,
+            goalKind,
+            internal?.goalId,
+            taskTurnKind,
+            cancelSignal,
+            // A prepared request bakes its turn options in NOW, not at start():
+            // the gate streamWithHistory passes later cannot be added to it, so
+            // the routed turn's consent gate rides the preparation itself.
+            this.bindRolloverConsentGate(streamConsentRejection, rows, rolloverMemoryConsent),
+            rolloverMemoryConsent
+          );
         });
+        // Only the admitted candidate was left alive; the attempt owns it from here.
+        if (fitted.success) attempt.preparedRequest = fitted.data.value;
         if (await cancelBeforeAcceptance()) return Ok(undefined);
         if (
           isAdmissionStale() ||
           this.coordinator.admissionBlocked ||
-          shutdownRefusesBeforePersist()
+          shutdownRefusesBeforePersist() ||
+          (contextRollover && !this.contextController.validatePreparation(receipt))
         ) {
           return Err(createUnknownSendMessageError(CONTEXT_MUTATION_SEND_BLOCKED_MESSAGE));
         }
-        if (freshBudget.kind === "reject") return await rejectBudgetSend(freshBudget.error);
-        userMessage.metadata = {
-          ...userMessage.metadata,
-          requestPreludeMessageIds: requestPrelude.map((row) => row.id),
-        };
+        if (!fitted.success) return await rejectBudgetSend(fitted.error);
+        requestPrelude = [...fitted.data.carried, ...turnPrelude];
       }
       const batch = [...contextBudgetPrefix, ...requestPrelude, userMessage];
-      if (contextRollover) {
-        assert(requestAssemblySnapshot != null, "Rollover must pin request assembly");
-        const receipt = this.contextController.capturePreparation();
-        const rolloverMemoryConsent = await this.createRoutedMemoryConsent(streamConsentRejection);
-        const candidate = await this.prepareRolloverRequest(
-          batch,
-          optionsForStream.model,
-          optionsForStream,
-          requestAssemblySnapshot,
-          agentInitiated,
-          goalKind,
-          internal?.goalId,
-          taskTurnKind,
-          cancelSignal,
-          // A prepared request bakes its turn options in NOW, not at start():
-          // the gate streamWithHistory passes later cannot be added to it, so
-          // the routed turn's consent gate rides the preparation itself.
-          this.bindRolloverConsentGate(streamConsentRejection, batch, rolloverMemoryConsent),
-          rolloverMemoryConsent
-        );
-        if (candidate.success) attempt.preparedRequest = candidate.data;
-        if (await cancelBeforeAcceptance()) return Ok(undefined);
-        if (
-          isAdmissionStale() ||
-          this.coordinator.closing ||
-          !this.contextController.validatePreparation(receipt)
-        )
-          return Err(createUnknownSendMessageError(CONTEXT_MUTATION_SEND_BLOCKED_MESSAGE));
-        if (!candidate.success) return await rejectBudgetSend(candidate.error);
-      }
       try {
         if (contextRollover) {
           if (await cancelBeforeAcceptance()) return Ok(undefined);
@@ -7884,6 +7907,7 @@ export class AgentSession {
       attempt.owner ?? attempt.expectedTurn
     );
 
+    this.flushEditTailDelete(editTailDelete);
     for (const row of contextBudgetPrefix) this.emitChatEvent({ ...row, type: "message" });
 
     // Emit snapshots only for immediately-sent turns. On on-send compaction paths,
@@ -8894,7 +8918,15 @@ export class AgentSession {
       });
       if (!recovery.success) return recovery;
       if (!recovery.data) return Ok(undefined);
-      const { continuation, options: retryOptions, preludeIds, assemblySnapshot } = recovery.data;
+      const {
+        prefixRows,
+        dedupedSkills,
+        carriedSkills,
+        continuation,
+        options: retryOptions,
+        preludeIds,
+        assemblySnapshot,
+      } = recovery.data;
       // Snapshot/payload rows are part of the accepted request, not just its
       // fixed trigger. Preserve their roles and rebind server-owned ID references.
       let copiedFileBaseline: AgentSession["acceptedFileSnapshotBaseline"];
@@ -8941,37 +8973,48 @@ export class AgentSession {
           },
         };
       });
-      // Retry the accepted skill instructions, not their dynamic commands. They
-      // may have been deduped against a snapshot elsewhere in the sealed window.
-      const skillSnapshots = extractAgentSkillRefs(user.metadata?.muxMetadata).flatMap((ref) => {
-        const snapshot = history.data.findLast(
-          (row) =>
-            !row.metadata?.contextBudgetRejected &&
-            row.metadata?.agentSkillSnapshot?.skillName === ref.skillName
-        );
-        if (!snapshot || preludeIds.has(snapshot.id)) return [];
-        // eslint-disable-next-line @typescript-eslint/no-non-null-assertion -- legacy site from before the ban; remove when touching this line
-        const { historySequence: _snapshotSequence, ...snapshotMetadata } = snapshot.metadata!;
-        return [
-          { ...snapshot, id: createAgentSkillSnapshotMessageId(), metadata: snapshotMetadata },
-        ];
-      });
-      // The retry owns deduped skill copies too: a terminal rejection must quarantine them.
-      // eslint-disable-next-line @typescript-eslint/no-non-null-assertion -- legacy site from before the ban; remove when touching this line
-      continuation.metadata!.requestPreludeMessageIds = [...skillSnapshots, ...requestPrelude].map(
-        (row) => row.id
-      );
-      const retryPrelude = [...recovery.data.prefixRows, ...skillSnapshots, ...requestPrelude];
+      // Retry the accepted skill instructions, not their dynamic commands.
+      const acceptedPrelude = [...dedupedSkills, ...requestPrelude];
       // A smaller fallback can reject snapshots that fit the primary. Admit the
       // complete copied payload before clearing state or sealing the old window;
       // neither dynamic skill commands nor other accepted inputs may be rerun.
-      const freshBudget = await this.contextController.checkFreshRequest(
-        continuation,
-        model,
-        retryOptions,
-        retryPrelude,
-        context.providersConfig
-      );
+      const fitted = await fitCarriedSkillSnapshots(carriedSkills, async (carried) => {
+        const prelude = [...prefixRows, ...carried, ...acceptedPrelude];
+        const fits = await this.contextController.checkFreshRequest(
+          continuation,
+          model,
+          retryOptions,
+          prelude,
+          context.providersConfig
+        );
+        if (!fits.success) return fits;
+        const rows = [...prelude, continuation];
+        const retryMemoryConsent = await this.createRoutedMemoryConsent(
+          context.routedConsentRejection
+        );
+        return await this.prepareRolloverRequest(
+          rows,
+          model,
+          retryOptions,
+          assemblySnapshot,
+          context.agentInitiated,
+          context.goalKind,
+          context.goalId,
+          context.taskTurnKind,
+          undefined,
+          // The fresh window copies the routed turn's snapshot rows: the class
+          // provider must not receive them without the turn's consent verdict.
+          this.bindRolloverConsentGate(context.routedConsentRejection, rows, retryMemoryConsent),
+          retryMemoryConsent
+        );
+      });
+      // Only the admitted candidate was left alive: dispose it unless it is handed off.
+      let transferred = false;
+      await using _candidateOwner = {
+        [Symbol.asyncDispose]: async () => {
+          if (fitted.success && !transferred) await fitted.data.value[Symbol.asyncDispose]();
+        },
+      };
       if (
         !this.coordinator.isCurrentTurn(turn) ||
         !this.coordinator.isCurrentOperation(operation) ||
@@ -8983,41 +9026,14 @@ export class AgentSession {
         this.coordinator.closing
       )
         return Ok(undefined);
-      if (!freshBudget.success) return freshBudget;
-      const rows = [...retryPrelude, continuation];
-      const retryMemoryConsent = await this.createRoutedMemoryConsent(
-        context.routedConsentRejection
-      );
-      const candidate = await this.prepareRolloverRequest(
-        rows,
-        model,
-        retryOptions,
-        assemblySnapshot,
-        context.agentInitiated,
-        context.goalKind,
-        context.goalId,
-        context.taskTurnKind,
-        undefined,
-        // The fresh window copies the routed turn's snapshot rows: the class
-        // provider must not receive them without the turn's consent verdict.
-        this.bindRolloverConsentGate(context.routedConsentRejection, rows, retryMemoryConsent),
-        retryMemoryConsent
-      );
-      if (!candidate.success) return candidate;
-      let transferred = false;
-      await using _candidateOwner = {
-        [Symbol.asyncDispose]: async () => {
-          if (!transferred) await candidate.data[Symbol.asyncDispose]();
-        },
+      if (!fitted.success) return fitted;
+      const retryRequestPrelude = [...fitted.data.carried, ...acceptedPrelude];
+      // The retry owns its skill copies too: a terminal rejection must quarantine them.
+      continuation.metadata = {
+        ...continuation.metadata,
+        requestPreludeMessageIds: retryRequestPrelude.map((row) => row.id),
       };
-      if (
-        !this.coordinator.isCurrentTurn(turn) ||
-        !this.coordinator.isCurrentOperation(operation) ||
-        this.coordinator.closing ||
-        this.coordinator.admissionBlocked ||
-        !this.contextController.validatePreparation(receipt)
-      )
-        return Ok(undefined);
+      const rows = [...prefixRows, ...retryRequestPrelude, continuation];
       await this.applyContextResetSideEffects({ deferCarryoverDiscard: true });
       if (
         !this.coordinator.isCurrentTurn(turn) ||
@@ -9049,7 +9065,7 @@ export class AgentSession {
         return Ok(undefined);
       for (const row of rows) this.emitChatEvent({ ...row, type: "message" });
       transferred = true;
-      return Ok({ snapshot: assemblySnapshot, request: candidate.data, options: retryOptions });
+      return Ok({ snapshot: assemblySnapshot, request: fitted.data.value, options: retryOptions });
     } catch (error) {
       return Err(createUnknownSendMessageError(getErrorMessage(error)));
     }
@@ -9266,7 +9282,6 @@ export class AgentSession {
       synthetic: true,
       agentInitiated: true,
       sealed: true,
-      removableDedupeKey: true,
       goalKind: args.goalKind,
       goalId: args.goalId,
       taskTurnKind: args.taskTurnKind,
@@ -11265,6 +11280,7 @@ export class AgentSession {
         stopFence,
         messages: requestMessages,
         preDispatchConsentGate,
+        resumesTurn: resumesTurn(preparation),
         workspaceId: this.workspaceId,
         modelString,
         abortSignal,
@@ -11342,6 +11358,8 @@ export class AgentSession {
         ),
         openaiTruncationModeOverride,
         ...this.compactionRetryInputBudget(),
+        ...this.toolMediaRetryInput(),
+        turnUserRowId: sendUserRowId(preparation),
         compactionContextRetryAvailable: this.hasCompactionContextRetry(),
         // Mid-turn thinking overrides clamp against the same floor as the
         // send-time level above (single source of truth for the floor).
@@ -11605,6 +11623,15 @@ export class AgentSession {
     const request = this.activeCompactionRequest;
     const scale = request != null ? this.compactionRetryBudgetScales.get(request.id) : undefined;
     return scale != null ? { compactionInputBudgetScale: scale } : {};
+  }
+
+  /**
+   * After the provider rejected a request as too large (request_too_large), and until a turn
+   * succeeds, requests (RetryManager's one retry, a manual retry, the next send) carry no older
+   * tool media: the history only grows, so the same request would be rejected again.
+   */
+  private toolMediaRetryInput(): { dropToolMedia?: boolean } {
+    return this.failureTypesSinceSuccess.has("request_too_large") ? { dropToolMedia: true } : {};
   }
 
   /**
@@ -12167,6 +12194,7 @@ export class AgentSession {
     // Terminal error — no retry succeeded
     const failedUserMessageId = this.activeStreamUserMessageId;
     const failureType = data.errorType ?? "unknown";
+    this.failureTypesSinceSuccess.add(failureType);
     const streamErrorMessage = createStreamErrorMessage(data);
     this.setTerminalStreamLifecycle("failed");
     this.terminalStreamError = streamErrorMessage;
@@ -12605,6 +12633,7 @@ export class AgentSession {
     if (!this.coordinator.isCurrentTurn(turn) || !this.coordinator.isCurrentOperation(operation))
       return;
     this.retryManager.handleStreamSuccess();
+    this.failureTypesSinceSuccess.clear();
     // A stream that ended normally proves the provider recovered: the next terminal error starts a
     // new goal resume episode, whatever path (queued successor or stream-end hook) follows.
     this.workspaceGoalService?.resetStreamErrorResumeEpisode(this.workspaceId);
@@ -13705,10 +13734,11 @@ export class AgentSession {
       /** Goal-loop provenance carried to the dispatched send (seals the entry). */
       goalKind?: GoalSyntheticMessageKind;
       goalId?: string;
-      /** Coalescing: drop the message when an entry with the same key is already queued. */
+      /**
+       * Coalescing: drop the message when an entry with the same key is already queued. A keyed
+       * message owns its queue entry, so it can be selectively superseded later.
+       */
       dedupeKey?: string;
-      /** Isolate this keyed message so it can be selectively superseded later. */
-      removableDedupeKey?: boolean;
       /** Queue ahead of hidden turn-end predecessors (see MessageQueue). */
       promoteAheadOfHiddenTurnEnd?: boolean;
       onAccepted?: () => Promise<void> | void;
@@ -14367,6 +14397,10 @@ export class AgentSession {
 
   hasPendingAutoRetry(): boolean {
     return this.retryManager.isRetryPending || this.coordinator.retryStarting;
+  }
+
+  hasExhaustedAutoRetryLimit(errorType: string): boolean {
+    return this.retryManager.hasExhaustedRetryLimit(errorType);
   }
 
   hasPendingManualFollowUp(): boolean {
@@ -16142,11 +16176,20 @@ export class AgentSession {
    *
    * @returns The snapshot message and list of materialized mentions, or null if no mentions found
    */
-  private async materializeFileAtMentionsSnapshot(messageText: string): Promise<{
+  private async materializeFileAtMentionsSnapshot(
+    messageText: string,
+    send: { isPlanReviewFeedbackSend: boolean; agentInitiated: boolean }
+  ): Promise<{
     snapshotMessage: MuxMessage;
     materializedTokens: string[];
     fileStates: Array<{ path: string; state: FileState }>;
   } | null> {
+    // Only text the user typed reads files: a model-written send (a task prompt, guidance to a
+    // sub-agent, an automatic turn) is agentInitiated, and an `@path` in it is the model's
+    // words, not the user's request for that file. A compaction follow-up keeps the
+    // agentInitiated of the send it continues, so a user's mentions still read after compaction.
+    // Plan-review feedback reads none either.
+    if (send.isPlanReviewFeedbackSend || send.agentInitiated) return null;
     const metadataResult = await this.aiService.getWorkspaceMetadata(this.workspaceId);
     if (!metadataResult.success) {
       log.debug("Cannot materialize @file mentions: workspace metadata not found", {

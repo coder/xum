@@ -395,6 +395,32 @@ describe("getToolsForModel", () => {
     expect(continuous.new_context).toBeUndefined();
   });
 
+  test("offers session_history with Agent Memory alone, and new_context only with token budget", async () => {
+    const runtime = new LocalRuntime(process.cwd());
+    const initStateManager = createInitStateManager();
+    const build = (experiments: ToolConfiguration["experiments"]) =>
+      getToolsForModel(
+        "noop:model",
+        {
+          sessionLocks: nodeSessionLocks,
+          cwd: process.cwd(),
+          runtime,
+          runtimeTempDir: "/tmp",
+          workspaceId: "ws-1",
+          // eslint-disable-next-line @typescript-eslint/consistent-type-assertions
+          historyService: {} as never,
+          experiments,
+        },
+        "ws-1",
+        initStateManager
+      );
+    const memoryOnly = await build({ memory: true });
+    expect(memoryOnly.session_history).toBeDefined();
+    expect(memoryOnly.new_context).toBeUndefined();
+    const neither = await build({});
+    expect(neither.session_history).toBeUndefined();
+  });
+
   test("withholds review_pane_* tools from sub-agents (enableAgentReport=true)", async () => {
     const runtime = new LocalRuntime(process.cwd());
     const initStateManager = createInitStateManager();

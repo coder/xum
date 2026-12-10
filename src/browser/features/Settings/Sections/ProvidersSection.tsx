@@ -611,6 +611,94 @@ const loadBashAiProxyEnabled = async (api: SettingsApi) =>
 const saveBashAiProxyEnabled = (api: SettingsApi, enabled: boolean) =>
   api.config.updateBashAiProxyEnabled({ enabled });
 
+/**
+ * The explicit AI Gateway catalog load. `warning`: the last load wrote the catalog, but the
+ * fetch failed for some providers.
+ */
+type CoderModelRefreshState =
+  | { kind: "idle"; warning?: string }
+  | { kind: "refreshing" }
+  | { kind: "error"; message: string };
+
+function CoderModelRefreshStatus(props: { state: CoderModelRefreshState }) {
+  if (props.state.kind === "error") {
+    return (
+      <p className="text-destructive text-xs">
+        Model catalog refresh failed: {props.state.message}
+      </p>
+    );
+  }
+  if (props.state.kind === "idle" && props.state.warning !== undefined) {
+    return <p className="text-warning text-xs">{props.state.warning}</p>;
+  }
+  return null;
+}
+
+/**
+ * Saves Anthropic's prompt-cache keep-warm, then publishes it: a rejected write refetches instead,
+ * so the switch never shows keep-warm off while the backend still refreshes, and bills, waiting
+ * chats' caches. On unless `cacheKeepWarm` is false, so turning it on clears the key.
+ */
+async function persistPromptCacheKeepWarm(
+  api: SettingsApi,
+  on: boolean,
+  providers: Pick<ReturnType<typeof useProvidersConfig>, "refresh" | "updateOptimistically">
+): Promise<void> {
+  const result = await api.providers
+    .setProviderConfig({
+      provider: "anthropic",
+      keyPath: ["cacheKeepWarm"],
+      value: on ? "" : false,
+    })
+    .catch(() => null);
+  if (result?.success) {
+    providers.updateOptimistically("anthropic", { cacheKeepWarm: on ? undefined : false });
+    return;
+  }
+  await providers.refresh();
+}
+
+function PromptCacheKeepWarmSetting() {
+  const api = useLiveAPI();
+  const providers = useProvidersConfig();
+  const [saving, setSaving] = useState(false);
+  return (
+    <div className="border-border-light border-t pt-3">
+      <SettingsMark id="anthropic-keep-warm" />
+      <div className="mb-1 flex items-center gap-1">
+        <label className="text-muted block text-xs">Keep prompt cache warm</label>
+        <TooltipProvider>
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <HelpIndicator aria-label="Anthropic prompt cache keep-warm help">?</HelpIndicator>
+            </TooltipTrigger>
+            <TooltipContent>
+              <div className="max-w-[280px]">
+                <div className="font-semibold">Keep prompt cache warm</div>
+                <div className="mt-1">
+                  While a chat waits for a running tool, a sub-agent, a monitor or a heartbeat, Xum
+                  refreshes its prompt cache shortly before it expires, and each refresh bills a
+                  cache read.
+                </div>
+              </div>
+            </TooltipContent>
+          </Tooltip>
+        </TooltipProvider>
+      </div>
+      <Switch
+        checked={providers.config?.anthropic?.cacheKeepWarm !== false}
+        disabled={!api || saving}
+        onCheckedChange={(on) => {
+          if (!api || saving) return;
+          setSaving(true);
+          void persistPromptCacheKeepWarm(api, on, providers).finally(() => setSaving(false));
+        }}
+        aria-label="Keep prompt cache warm"
+      />
+    </div>
+  );
+}
+
 export function ProvidersSection() {
   const {
     providersExpandedProvider,
@@ -1117,9 +1205,9 @@ export function ProvidersSection() {
 
   // Explicit AI Gateway catalog load: login discovers provider instances only,
   // because a full catalog can hold thousands of IDs and gates routing.
-  const [coderModelRefreshState, setCoderModelRefreshState] = useState<
-    { kind: "idle" } | { kind: "refreshing" } | { kind: "error"; message: string }
-  >({ kind: "idle" });
+  const [coderModelRefreshState, setCoderModelRefreshState] = useState<CoderModelRefreshState>({
+    kind: "idle",
+  });
 
   // Synchronous reentrancy guard: the button's disabled={refreshing} prop
   // lags a render behind, so repeated or programmatic activation could start
@@ -1138,7 +1226,7 @@ export function ProvidersSection() {
         setCoderModelRefreshState({ kind: "error", message: result.error });
         return;
       }
-      setCoderModelRefreshState({ kind: "idle" });
+      setCoderModelRefreshState({ kind: "idle", warning: result.data.warning });
       await refresh();
     } catch (err) {
       setCoderModelRefreshState({ kind: "error", message: getErrorMessage(err) });
@@ -2312,11 +2400,7 @@ export function ProvidersSection() {
                               </p>
                             )}
 
-                            {coderModelRefreshState.kind === "error" && (
-                              <p className="text-destructive text-xs">
-                                Model catalog refresh failed: {coderModelRefreshState.message}
-                              </p>
-                            )}
+                            <CoderModelRefreshStatus state={coderModelRefreshState} />
                           </div>
 
                           {coderOauthIsConnected && <CoderCanonicalRoutes />}
@@ -2380,6 +2464,8 @@ export function ProvidersSection() {
                               </SelectContent>
                             </Select>
                           </div>
+
+                          <PromptCacheKeepWarmSetting />
 
                           <div className="border-border-light border-t pt-3">
                             <SettingsMark id="anthropic-beta" />

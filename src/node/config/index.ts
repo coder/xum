@@ -6,7 +6,6 @@ import { EventEmitter } from "events";
 import writeFileAtomic from "@/node/utils/writeFileAtomic";
 import { isTaskAttemptId } from "@/node/utils/taskAttemptId";
 import { Effect, Semaphore } from "effect";
-import { ORPCError } from "@orpc/server";
 import { resolveXumEnvironmentValue } from "@/common/compat/legacyMux";
 import { log } from "@/node/services/log";
 import { getErrorMessage } from "@/common/utils/errors";
@@ -59,10 +58,9 @@ import {
 } from "@/common/types/autoModelRouting";
 import {
   normalizeUserPreferences,
-  UserPreferencesSchema,
   type UserPreferences,
 } from "@/common/config/schemas/userPreferences";
-import { applyMergePatch } from "@/common/utils/applyMergePatch";
+import { applyUserPreferencesPatches } from "@/node/config/userPreferencesPatch";
 import { SettingsBackupSchema } from "@/common/config/schemas/settingsBackup";
 import {
   deriveLegacySubagentAiDefaultsProjection,
@@ -1740,7 +1738,7 @@ function projectNameOfEntry(
  * The project path a row's metadata reports (getAllWorkspaceMetadata): its first project for a
  * multi-project row, which is stored under _multi.
  */
-function projectPathOfEntry(
+export function projectPathOfEntry(
   configProjectPath: string,
   workspace: Pick<Workspace, "kind" | "path" | "projects">
 ): string {
@@ -3252,13 +3250,8 @@ export class Config {
               continue;
             }
 
-            const usagePath = path.join(
-              path.join(this.sessionsDir, sessionEntry.name),
-              "session-usage.json"
-            );
-            if (fs.existsSync(usagePath)) {
-              fs.rmSync(usagePath, { force: true });
-            }
+            const usagePath = path.join(this.sessionsDir, sessionEntry.name, "session-usage.json");
+            fs.rmSync(usagePath, { force: true });
           }
         }
       } catch (error) {
@@ -4281,18 +4274,10 @@ export class Config {
   }
 
   async updateUserPreferences(patches: readonly unknown[]): Promise<void> {
-    await this.editConfig((config) => {
-      const merged = patches.reduce<unknown>(
-        (prefs, patch) => applyMergePatch(prefs, patch),
-        config.userPreferences
-      );
-      // Normalization drops invalid fields, so an invalid patch would silently delete the
-      // stored value; refuse it instead.
-      if (!UserPreferencesSchema.safeParse(merged ?? {}).success) {
-        throw new ORPCError("BAD_REQUEST", { message: "Invalid user preferences patch" });
-      }
-      return { ...config, userPreferences: normalizeUserPreferences(merged) };
-    });
+    await this.editConfig((config) => ({
+      ...config,
+      userPreferences: applyUserPreferencesPatches(config.userPreferences, patches),
+    }));
   }
 
   async saveUserConfig(input: {

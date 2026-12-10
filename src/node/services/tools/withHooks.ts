@@ -25,6 +25,7 @@ import { asSchema, type FlexibleSchema, type Tool } from "ai";
 import type { ToolConfiguration } from "@/common/utils/tools/tools";
 import { cloneToolPreservingDescriptors } from "@/common/utils/tools/cloneToolPreservingDescriptors";
 import { extractToolJsonSchema } from "@/common/utils/tools/extractToolJsonSchema";
+import { pageToolText } from "@/common/utils/tools/pageToolText";
 import { readMcpToolOrigin } from "@/node/services/agentPlugins/codexToolNames";
 import { unsanitizedTool } from "@/common/utils/tools/schemaSanitizer";
 import type { Runtime } from "@/node/runtime/Runtime";
@@ -98,7 +99,7 @@ function truncateHookOutput(output: string): string {
   if (output.length <= HOOK_OUTPUT_MAX_CHARS) {
     return output;
   }
-  return output.slice(0, HOOK_OUTPUT_MAX_CHARS) + "\n\n[hook_output truncated]";
+  return pageToolText(output, 0, HOOK_OUTPUT_MAX_CHARS).text + "\n\n[hook_output truncated]";
 }
 
 /**
@@ -399,7 +400,6 @@ async function shellToolHookMiddleware(
         onSlowHook: (phase, elapsedMs) => {
           const seconds = (elapsedMs / 1000).toFixed(1);
           log.warn(`[withHooks] Slow ${phase}-hook for ${toolName}: ${seconds}s`);
-          console.warn(`⚠️  Slow tool hook (${phase}): ${toolName} took ${seconds}s`);
         },
       }
     );

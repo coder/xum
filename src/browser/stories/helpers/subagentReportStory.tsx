@@ -65,6 +65,18 @@ const REPORT_MESSAGES = [
       timestamp: STABLE_TIMESTAMP - 50_000,
     }
   ),
+  // The child's own background monitor woke it after its final report above.
+  createSubagentReportMessage("report-late", {
+    historySequence: 6,
+    timestamp: STABLE_TIMESTAMP - 20_000,
+    taskId: "18c2511cea",
+    agentType: "explore",
+    lateAfter: new Date(STABLE_TIMESTAMP - 60_000).toISOString(),
+    model: "anthropic:claude-opus-5",
+    thinkingLevel: "high",
+    title: "Storybook build monitor fired",
+    reportMarkdown: "The background build monitor finished: the Storybook build passed.",
+  }),
 ] as const;
 
 export function setupSubagentReportStory() {

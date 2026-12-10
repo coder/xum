@@ -20,13 +20,11 @@
  *
  * No network: the fetch is local and scripted.
  *
- * The control and the fixed mechanisms are plain tests. Every other case is a repro wrapped in
- * expectReproFailure: it passes while the break still exists, at the pinned divergence index,
- * and fails with "repro passed" once a fix removes it. That makes the fix PR turn the repro into a plain test, so CI keeps each fixed
- * mechanism fixed.
+ * Every case is a plain test: each mechanism that broke the prefix was fixed, and its repro
+ * became the test that keeps it fixed.
  */
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { createAnthropic } from "@ai-sdk/anthropic";
+import { anthropic as anthropicProvider, createAnthropic } from "@ai-sdk/anthropic";
 import { tool, type Tool } from "ai";
 import { z } from "zod";
 
@@ -42,7 +40,6 @@ import { createStreamManagerForTests } from "./streamManager.testHarness";
 import { ToolCallDisplayRegistry } from "./toolCallDisplayRegistry";
 import { withExecutionScope } from "./tools/withExecutionScope";
 import { createTestHistoryService } from "./testHistoryService";
-import { expectReproFailure } from "@/node/utils/repro.testHarness";
 import { assemblePromptPayload, formatMcpWarningSection } from "./turnContextAssembler";
 
 const WORKSPACE_ID = "prefix-ws";
@@ -417,18 +414,6 @@ function expectExtendsLastStep(lastStep: WireBody, sentFirst: WireBody, trigger:
   expect(firstPrefixDivergence(lastStep, nextFirst)).toBe(-1);
 }
 
-/**
- * Each repro below states the CORRECT contract and fails today at its target assertion, at the
- * first diverging index given here. expectReproFailure passes only on that exact mismatch, so a
- * repro broken elsewhere fails instead of passing. When a fix lands, the repro fails with "repro
- * passed": the fix PR unwraps it into a plain test.
- */
-const divergesAt = (index: number) => ({
-  matcher: "toBe",
-  expected: "-1",
-  received: String(index),
-});
-
 const ONE_PIXEL_PNG =
   "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==";
 
@@ -618,11 +603,37 @@ describe("prompt-cache prefix: next turn vs the previous turn's last step", () =
     });
   });
 
-  // modelMessageTransform.ts coalesceConsecutiveNoProgressTaskAwaitPairs keeps only the
-  // last of consecutive identical no-progress task_await polls. It runs in the rebuild
-  // (transformModelMessages) but not on in-turn steps (StreamManager transformStepMessages),
-  // so the polls the previous turn sent one by one vanish from the next turn's prefix.
-  // Only polls without a thinking block qualify (the pair's assistant must hold just the call).
+  // Colored output with one stray control is not binary-like: both paths strip the same CSI
+  // sequences and escape the same control in place, so the next turn repeats the step's bytes.
+  test("colored tool results with a stray control keep the prefix", async () => {
+    const coloredRun = tool({
+      description: "bash tool",
+      inputSchema: z.object({ script: z.string() }),
+      execute: () =>
+        Promise.resolve({ success: true, output: "\u001b[32mPASS\u001b[0m all tests\u0007" }),
+    });
+    const anthropic = createScriptedAnthropic();
+    await appendUser("Run the tests.");
+    const [, afterTool] = await runTurn(
+      anthropic,
+      { bash: coloredRun },
+      toolThenTextTurn("bash", "call-1")
+    );
+    // The in-turn step after the tool call already carries the readable text: no raw ESC or BEL.
+    const sent = JSON.stringify(afterTool.messages);
+    expect(sent).toContain("PASS all tests");
+    expect(sent).not.toContain("\\u001b");
+    expect(sent).not.toContain("\\u0007");
+    await expectNextTurnExtendsLastStep({
+      tools: { bash: coloredRun, probe: plainTool("probe") },
+      firstTurn: toolThenTextTurn("bash", "call-2"),
+    });
+  });
+
+  // The rebuild coalesced consecutive identical no-progress task_await polls to the last one
+  // (transformModelMessages), but in-turn steps (StreamManager transformStepMessages) never did,
+  // so the polls the previous turn sent one by one vanished from the next turn's prefix. Every
+  // poll stays now (decision by Thomas Kosiewski, 2026-12-08).
   test("repeated no-progress task_await polls keep the prefix", async () => {
     const taskAwait = tool({
       description: "task_await tool",
@@ -634,18 +645,14 @@ describe("prompt-cache prefix: next turn vs the previous turn's last step", () =
       ...toolUseBlock(0, id, "task_await", { task_ids: ["t1"] }),
       ...finish("tool_use"),
     ];
-    await expectReproFailure(
-      () =>
-        expectNextTurnExtendsLastStep({
-          tools: { task_await: taskAwait, probe: plainTool("probe") },
-          firstTurn: [
-            poll("call-1"),
-            poll("call-2"),
-            [messageStart(), ...textBlock(0, "Still waiting."), ...finish("end_turn")],
-          ],
-        }),
-      divergesAt(1)
-    );
+    await expectNextTurnExtendsLastStep({
+      tools: { task_await: taskAwait, probe: plainTool("probe") },
+      firstTurn: [
+        poll("call-1"),
+        poll("call-2"),
+        [messageStart(), ...textBlock(0, "Still waiting."), ...finish("end_turn")],
+      ],
+    });
   });
 
   // StreamManager persists step boundaries only as `metadata.stepStartPartIndices`, and
@@ -674,22 +681,18 @@ describe("prompt-cache prefix: next turn vs the previous turn's last step", () =
   });
 
   // A thrown tool error reaches the in-turn step as an AI SDK tool-error
-  // (`is_error: true`, "Error: <message>"). StreamManager persists it as
-  // `{ success: false, error }`, which the rebuild replays as a normal JSON result.
+  // (`is_error: true`, "Error: <message>"). StreamManager persists the transcript's
+  // `{ success: false, error }` and the error text beside it, and the rebuild replays that text.
   test("a tool that throws replays the same error result", async () => {
     const failing = tool({
       description: "bash tool",
       inputSchema: z.object({ script: z.string() }),
       execute: (): Promise<{ success: boolean }> => Promise.reject(new Error("boom")),
     });
-    await expectReproFailure(
-      () =>
-        expectNextTurnExtendsLastStep({
-          tools: { bash: failing, probe: plainTool("probe") },
-          firstTurn: toolThenTextTurn("bash", "call-1"),
-        }),
-      divergesAt(2)
-    );
+    await expectNextTurnExtendsLastStep({
+      tools: { bash: failing, probe: plainTool("probe") },
+      firstTurn: toolThenTextTurn("bash", "call-1"),
+    });
   });
 
   // In-turn, StreamManager's transformStepMessages
@@ -907,6 +910,83 @@ describe("prompt-cache prefix: thinking-replay receipt", () => {
       keptThinking: "plan-call-3",
     });
     expect(receipt?.anthropicThinkingReplayFromStep).toBe(2);
+  });
+});
+
+/** Anthropic's native web search: the call and its result, as the API streams them. */
+function webSearchBlocks(index: number, id: string): ScriptedStep {
+  return [
+    {
+      type: "content_block_start",
+      index,
+      content_block: { type: "server_tool_use", id, name: "web_search", input: {} },
+    },
+    {
+      type: "content_block_delta",
+      index,
+      delta: { type: "input_json_delta", partial_json: JSON.stringify({ query: "xum" }) },
+    },
+    { type: "content_block_stop", index },
+    {
+      type: "content_block_start",
+      index: index + 1,
+      content_block: {
+        type: "web_search_tool_result",
+        tool_use_id: id,
+        content: [
+          {
+            type: "web_search_result",
+            url: "https://example.com/xum",
+            title: "Xum",
+            encrypted_content: `enc-${id}`,
+            page_age: null,
+          },
+        ],
+      },
+    },
+    { type: "content_block_stop", index: index + 1 },
+  ];
+}
+
+describe("prompt-cache prefix: Anthropic server tools", () => {
+  // #5887: StreamManager stored a native web search as a client tool part without its
+  // encrypted results, so the rebuild could only send a client tool_use/tool_result pair, and
+  // the thinking after it was bound to native blocks the rebuild never sent. The containment
+  // receipt then stripped every thinking block of the segment up to that row, while the turn
+  // itself had sent them: the next turn rewrote the whole conversation from its first thinking
+  // block. The search is now stored as the API returned it and replays natively.
+  test("a native web search between thinking blocks keeps the prefix", async () => {
+    const tools: Record<string, Tool> = {
+      bash: plainTool("bash"),
+      probe: plainTool("probe"),
+      web_search: anthropicProvider.tools.webSearch_20250305({ maxUses: 1000 }) as Tool,
+    };
+    const anthropic = createScriptedAnthropic();
+    await appendUser("Start the job and wait for it.");
+    await runTurn(anthropic, tools, [thinkThenCall("call-0", "bash"), thinkThenAnswer("0")]);
+    await appendUser("Search the web, then run the job.");
+    const searchTurn = await runTurn(anthropic, tools, [
+      [
+        messageStart(),
+        ...thinkingBlock(0, "plan-search"),
+        ...webSearchBlocks(1, "srvtoolu_1"),
+        ...thinkingBlock(3, "after-search"),
+        ...toolUseBlock(4, "call-1", "bash", { script: "echo hi" }),
+        ...finish("tool_use"),
+      ],
+      thinkThenAnswer("1"),
+    ]);
+    const searchLast = searchTurn[searchTurn.length - 1];
+    // The turn's last step sent every thinking block, the search's included.
+    expect(sentThinking(searchLast)).toEqual([
+      "plan-call-0",
+      "done-0",
+      "plan-search",
+      "after-search",
+    ]);
+    await appendUser(MONITOR_WAKE);
+    const [nextFirst] = await runTurn(anthropic, tools, toolThenTextTurn("probe", "call-n"));
+    expectExtendsLastStep(searchLast, nextFirst, MONITOR_WAKE);
   });
 });
 

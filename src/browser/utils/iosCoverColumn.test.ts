@@ -1,7 +1,8 @@
 import "../../../tests/ui/dom";
 
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, test, vi } from "bun:test";
 import { installDom } from "../../../tests/ui/dom";
+import { advanceClock } from "@/browser/testFakeClock";
 import { IOS_STATUS_BAND_HEIGHT_PX } from "@/constants/layout";
 import {
   getCoverColumnWidth,
@@ -154,6 +155,29 @@ function touchInColumn(path: Array<{ x: number; y: number; time?: number }>) {
   });
 }
 
+/**
+ * The boxes on the root under the point where WebKit hit-tests to pick the color it extends over
+ * the column (`LocalFrameView::fixedContainerEdges`: 4px in from the layout's right edge, halfway
+ * down), bottom to top. WebKit takes the color of a colored box there. A transparent box ends the
+ * search with nothing unless it takes no hits, when WebKit looks again past it.
+ */
+function rightEdgeBoxes(): string[] {
+  return Array.from(document.documentElement.children)
+    .map((element) => (element as HTMLElement).style)
+    .filter(
+      (style) =>
+        style.position === "fixed" &&
+        style.right === "0px" &&
+        style.top === "0px" &&
+        style.bottom === "0px" &&
+        Number.parseFloat(style.width) > 4
+    )
+    .map(
+      (style) =>
+        `${style.backgroundColor ? "colored" : "transparent"}, ${style.pointerEvents === "none" ? "no hits" : "takes hits"}`
+    );
+}
+
 describe("installIosCoverColumn", () => {
   let cleanupDom: (() => void) | null = null;
   let uninstall: (() => void) | null = null;
@@ -216,6 +240,57 @@ describe("installIosCoverColumn", () => {
     expect(column()).toBe("84px");
   });
 
+  // WebKit paints a fixed or sticky box's color over the column when that box is under its
+  // sampling point, and keeps it while the box renders: a tall composer hid the column's content.
+  test("guards the column's right edge from WebKit's color sampling only while it is taken", async () => {
+    vi.useFakeTimers();
+    try {
+      setStandalone(true);
+      uninstall = installIosCoverColumn();
+      await advanceClock(1000);
+      expect(rightEdgeBoxes()).toEqual(["transparent, takes hits"]);
+
+      // On the inner display that edge is inside the page, where a guard would take its taps.
+      display.current = INNER;
+      window.dispatchEvent(new window.Event("resize"));
+      expect(rightEdgeBoxes()).toEqual([]);
+
+      display.current = COVER;
+      window.dispatchEvent(new window.Event("resize"));
+      await advanceClock(1000);
+      expect(rightEdgeBoxes()).toEqual(["transparent, takes hits"]);
+
+      uninstall();
+      uninstall = null;
+      expect(rightEdgeBoxes()).toEqual([]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  // WebKit keeps the color it sampled while nothing else gets sampled, so the guard alone leaves
+  // one sampled on the inner display (with no guard) in place after a fold.
+  test("clears a color WebKit sampled before the column was taken", async () => {
+    vi.useFakeTimers();
+    try {
+      setStandalone(true);
+      display.current = INNER;
+      uninstall = installIosCoverColumn();
+
+      display.current = COVER;
+      window.dispatchEvent(new window.Event("resize"));
+      // WebKit samples a box on top of the guard instead, which takes the color with it when it
+      // goes. It samples with the cover's layout only some 40ms or more later.
+      await advanceClock(100);
+      expect(rightEdgeBoxes().at(-1)).toStartWith("colored");
+
+      await advanceClock(1000);
+      expect(rightEdgeBoxes()).toEqual(["transparent, takes hits"]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   test("gives the column back when the unfold reaches the page after its window resize", () => {
     setStandalone(true);
     const visualViewport = new window.EventTarget();
@@ -228,6 +303,63 @@ describe("installIosCoverColumn", () => {
 
     expect(meta.content).toBe(DEVICE_WIDTH_META);
     expect(document.documentElement.style.getPropertyValue(IOS_COVER_COLUMN_PROPERTY)).toBe("");
+  });
+
+  test("takes the column back when the fold settles after its resize events with no further one", () => {
+    setStandalone(true);
+    const visualViewport = new window.EventTarget();
+    Object.defineProperty(window, "visualViewport", { configurable: true, value: visualViewport });
+    // The real observer fires when the layout actually settles; the tests drive it by hand.
+    const settled: Array<() => void> = [];
+    class RecordingResizeObserver {
+      constructor(callback: () => void) {
+        settled.push(callback);
+      }
+      observe(): void {
+        return undefined;
+      }
+      disconnect(): void {
+        return undefined;
+      }
+    }
+    Object.defineProperty(window, "ResizeObserver", {
+      configurable: true,
+      value: RecordingResizeObserver,
+    });
+    uninstall = installIosCoverColumn();
+
+    // Fold back from the inner display: the resize events fire while the page still lays out at
+    // the inner display's size, so neither re-checks the geometry, and the cover layout then
+    // settles with no event of its own.
+    display.current = INNER;
+    window.dispatchEvent(new window.Event("resize"));
+    visualViewport.dispatchEvent(new window.Event("resize"));
+    expect(meta.content).toBe(DEVICE_WIDTH_META);
+
+    // The cover layout settles to 678: the observer fires on that settle and re-syncs, although no
+    // resize or visualViewport event names it.
+    display.current = COVER;
+    for (const callback of settled) callback();
+
+    expect(meta.content).toStartWith("width=466, height=678,");
+    expect(document.documentElement.style.getPropertyValue(IOS_COVER_COLUMN_PROPERTY)).toBe("84px");
+  });
+
+  test("re-syncs only when a resize or settle changes the display, not on every fire", () => {
+    setStandalone(true);
+    const layoutLog: string[] = [];
+    const mutationObserver = new window.MutationObserver(() => layoutLog.push(meta.content));
+    mutationObserver.observe(meta, { attributes: true });
+    try {
+      uninstall = installIosCoverColumn();
+
+      // The keyboard fires window resizes that change no geometry: re-laying the page out on each
+      // would flicker the composer the way the typing-flicker fix (#7986) had to undo.
+      window.dispatchEvent(new window.Event("resize"));
+      expect(layoutLog).toEqual([]);
+    } finally {
+      mutationObserver.disconnect();
+    }
   });
 
   describe("a sideways scroll of the page", () => {
@@ -270,10 +402,13 @@ describe("installIosCoverColumn", () => {
       panPage();
       await frames(2);
       expect(meta.content).toBe(DEVICE_WIDTH_META);
+      // At device width the guard's strip is inside the page, where it would take taps.
+      expect(rightEdgeBoxes()).toEqual([]);
 
       Object.defineProperty(window, "scrollX", { configurable: true, value: 0 });
       await frames(3);
       expect(meta.content).toStartWith("width=466, height=678,");
+      expect(rightEdgeBoxes()).toContain("transparent, takes hits");
     });
 
     test("is scrolled back without a relayout when key repeat reveals the caret every frame", async () => {
@@ -355,6 +490,21 @@ describe("installIosCoverColumn", () => {
       ]);
       // WebKit's own click for the tap would land somewhere else.
       expect(events.find((event) => event.type === "touchend")?.defaultPrevented).toBe(true);
+    });
+
+    test("clicks what lies under the guard on the column's right edge", () => {
+      let clicks = 0;
+      button.addEventListener("click", () => clicks++);
+      // The bridge's hit test, shifted left by the column, finds the guard on the layout's right
+      // 8px instead of the button unless the guard takes no hits at that moment.
+      document.elementFromPoint = (x: number) => {
+        if (rightEdgeBoxes().includes("transparent, takes hits") && x >= 466 - 8 - 84) return null;
+        return x === 462 - 84 ? button : null;
+      };
+
+      touchInColumn([{ x: 462, y: 600 }]);
+
+      expect(clicks).toBe(1);
     });
 
     test("focuses a text field it taps", () => {

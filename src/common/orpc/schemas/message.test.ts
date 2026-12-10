@@ -222,16 +222,17 @@ describe("MuxMessageSchema compactionEpoch parsing", () => {
 });
 
 describe("MuxMessageSchema mcpServer snapshots", () => {
+  const validIdentity = { name: "Response identity", version: "2" };
   const validSnapshot: MCPToolCallDisplay = {
     connection: { key: "identity", transport: "stdio" },
-    identity: { name: "Response identity", version: "2" },
+    identity: validIdentity,
     source: "response",
   };
   // Every field individually valid, but the serialized whole exceeds the snapshot byte budget.
   const overBudget: MCPToolCallDisplay = {
     ...validSnapshot,
     identity: {
-      ...validSnapshot.identity,
+      ...validIdentity,
       title: "字".repeat(80),
       description: "字".repeat(300),
       websiteUrl: `https://example.com/${"a".repeat(490)}`,
@@ -291,12 +292,21 @@ describe("MuxMessageSchema mcpServer snapshots", () => {
     });
   });
 
+  test("a snapshot without a valid identity keeps its connection, the MCP mark", () => {
+    const unnamed: MCPToolCallDisplay = {
+      connection: validSnapshot.connection,
+      source: "response",
+    };
+    expect(parsedSnapshots(unnamed, unnamed)).toEqual({ top: unnamed, nested: unnamed });
+    expect(
+      parsedSnapshots({ ...validSnapshot, identity: { name: "", version: "2" } }, validSnapshot)
+    ).toEqual({ top: unnamed, nested: validSnapshot });
+  });
+
   const malformed: unknown[] = [
     null,
     "snapshot",
     [],
-    { connection: validSnapshot.connection, source: "response" },
-    { ...validSnapshot, identity: { name: "", version: "2" } },
     { ...validSnapshot, connection: { key: "identity", transport: "auto" } },
     { ...validSnapshot, source: "handshake" },
     overBudget,

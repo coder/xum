@@ -25,6 +25,7 @@ import writeFileAtomic from "@/node/utils/writeFileAtomic";
 import YAML from "yaml";
 import assert from "@/common/utils/assert";
 import { FRONTMATTER_PATTERN } from "@/common/utils/markdownFrontmatter";
+import { findOccurrenceOffsets } from "@/common/utils/occurrenceOffsets";
 import { hasErrorCode } from "@/node/services/tools/skillFileUtils";
 import {
   MEMORY_INDEX_DESCRIPTION_MAX_CHARS,
@@ -56,6 +57,11 @@ import {
   memoryEntryCarriesProjectSkillContent,
 } from "@/node/services/memoryMeta";
 import { addsSecretLike, containsSecretLike } from "@/node/services/memorySecretRedaction";
+import {
+  checkWriteSources,
+  refuseAddedSources,
+  type SourceCheck,
+} from "@/node/services/memorySources";
 import {
   adoptionTargetPresence,
   adoptionTargetStamp,
@@ -3166,9 +3172,7 @@ export class MemoryService extends EventEmitter {
   async view(
     ctx: MemoryScopeContext,
     virtualPath: string,
-    options?: {
-      offset?: number;
-      limit?: number;
+    options?: MemoryViewOptions & {
       /** Routed turn without Project Trust: refuse files carrying (or of unknown) provenance. */
       excludeProjectSkillContent?: boolean;
     }
@@ -3289,7 +3293,8 @@ export class MemoryService extends EventEmitter {
     return this.runCommand(ctx, async () => {
       const parsed = parseMemoryPath(virtualPath);
       const scope = this.requireFilePath(parsed, virtualPath);
-      assertWithinFileSizeCap(fileText);
+      const text = withCheckedSources("", fileText, options);
+      assertWithinFileSizeCap(text);
       const store = await this.resolveStore(ctx, scope, parsed.relPath);
       return withTargetMutationLock(this.config.rootDir, this.storeLockKey(store), async () => {
         // create is a write: materialize the scope root on first use — but
@@ -3311,10 +3316,10 @@ export class MemoryService extends EventEmitter {
           );
         }
         assertNoSecretPath(options, virtualPath);
-        assertNoNewSecret(options, "", fileText, virtualPath);
+        assertNoNewSecret(options, "", text, virtualPath);
         await this.assertMutationCommittable(ctx, store, abortSignal, virtualPath);
         await this.commitWriteProvenance(ctx, scope, parsed.relPath);
-        await store.writeFile(parsed.relPath, fileText);
+        await store.writeFile(parsed.relPath, text);
         // Row is written before the create is acknowledged (mutation → row → ack).
         await this.journalRefinement(
           ctx,
@@ -3322,7 +3327,7 @@ export class MemoryService extends EventEmitter {
           { op: "delete-files", paths: [store.physicalPath(parsed.relPath)] },
           actor,
           toolCallId,
-          [{ path: store.physicalPath(parsed.relPath), content: fileText }],
+          [{ path: store.physicalPath(parsed.relPath), content: text }],
           options
         );
         await this.recordUsage(ctx, scope, parsed.relPath, { write: true, replacesContent: true });
@@ -3354,7 +3359,11 @@ export class MemoryService extends EventEmitter {
       const store = await this.resolveStore(ctx, scope, parsed.relPath);
       return withTargetMutationLock(this.config.rootDir, this.storeLockKey(store), async () => {
         const content = await this.readTextFileForEdit(store, parsed.relPath, virtualPath);
-        const updated = computeStrReplaceUpdate(content, oldStr, newStr, virtualPath);
+        const updated = withCheckedSources(
+          content,
+          computeStrReplaceUpdate(content, oldStr, newStr, virtualPath),
+          options
+        );
         assertWithinFileSizeCap(updated);
         assertNoNewSecret(options, content, updated, virtualPath);
         await this.assertMutationCommittable(ctx, store, abortSignal, virtualPath);
@@ -3411,7 +3420,8 @@ export class MemoryService extends EventEmitter {
           }
         }
         const content = await this.readTextFileForEdit(store, parsed.relPath, virtualPath);
-        const { updated, insertedLineCount } = computeInsertUpdate(content, insertLine, insertText);
+        const inserted = computeInsertUpdate(content, insertLine, insertText);
+        const updated = withCheckedSources(content, inserted.updated, options);
         assertWithinFileSizeCap(updated);
         assertNoNewSecret(options, content, updated, virtualPath);
         await this.assertMutationCommittable(ctx, store, abortSignal, virtualPath);
@@ -3434,7 +3444,7 @@ export class MemoryService extends EventEmitter {
         this.emitChange(ctx, scope, parsed.relPath, actor);
         return {
           success: true as const,
-          output: `Inserted ${insertedLineCount} line(s) into ${toVirtualPath(scope, parsed.relPath)} after line ${insertLine}`,
+          output: `Inserted ${inserted.insertedLineCount} line(s) into ${toVirtualPath(scope, parsed.relPath)} after line ${insertLine}`,
         };
       });
     });
@@ -3466,7 +3476,7 @@ export class MemoryService extends EventEmitter {
       const scope = this.requireFilePath(parsed, command.path);
       switch (command.command) {
         case "create": {
-          assertWithinFileSizeCap(command.file_text);
+          assertWithinFileSizeCap(withCheckedSources("", command.file_text, options));
           // No createRoot: validation must not materialize scope roots.
           const store = this.getStore(ctx, scope);
           await store.assertContained(parsed.relPath);
@@ -3494,11 +3504,10 @@ export class MemoryService extends EventEmitter {
           }
           const store = await this.resolveStore(ctx, scope, parsed.relPath);
           const content = await this.readTextFileForEdit(store, parsed.relPath, command.path);
-          const updated = computeStrReplaceUpdate(
+          const updated = withCheckedSources(
             content,
-            command.old_str,
-            command.new_str,
-            command.path
+            computeStrReplaceUpdate(content, command.old_str, command.new_str, command.path),
+            options
           );
           assertWithinFileSizeCap(updated);
           assertNoNewSecret(options, content, updated, command.path);
@@ -3507,10 +3516,10 @@ export class MemoryService extends EventEmitter {
         case "insert": {
           const store = await this.resolveStore(ctx, scope, parsed.relPath);
           const content = await this.readTextFileForEdit(store, parsed.relPath, command.path);
-          const { updated } = computeInsertUpdate(
+          const updated = withCheckedSources(
             content,
-            command.insert_line,
-            command.insert_text
+            computeInsertUpdate(content, command.insert_line, command.insert_text).updated,
+            options
           );
           assertWithinFileSizeCap(updated);
           assertNoNewSecret(options, content, updated, command.path);
@@ -4185,6 +4194,13 @@ function computeInsertUpdate(
   return { updated: lines.join("\n"), insertedLineCount: insertedLines.length };
 }
 
+export interface MemoryViewOptions {
+  offset?: number;
+  limit?: number;
+  /** Without `limit`, return whole lines up to this many bytes (at least one) and a trailer. */
+  maxBytes?: number;
+}
+
 /** Opt-in rails for a mutating command (create, str_replace, insert, delete, rename). */
 export interface MemoryWriteOptions {
   /**
@@ -4198,6 +4214,39 @@ export interface MemoryWriteOptions {
    * refinement journal when its row would carry credential-like text (see journalRefinement).
    */
   rejectSecretLike?: boolean;
+  /**
+   * The tool's `sources` input, as given (create, str_replace, insert): resolved by
+   * `checkSources` and merged into the file's frontmatter `sources:` line.
+   */
+  sources?: readonly string[] | null;
+  /**
+   * The writer's check of every citation a create, str_replace or insert adds: its `sources`
+   * input and the entries its text adds to the `sources:` line, which is file text too. Run
+   * INSIDE the mutation lock against the content being replaced (see withCheckedSources), so a
+   * concurrent edit to the line is never lost and no citation is judged against a stale file.
+   * Absent refuses every added citation: a writer that cannot check one cannot add one.
+   */
+  checkSources?: SourceCheck;
+}
+
+/**
+ * `edited`, the text a write leaves over `previous`, with the citations it adds checked by the
+ * writer's `checkSources` (checkWriteSources); throws the refusal. Every write that changes a
+ * file's text (create, str_replace, insert, and their dry runs) passes here.
+ */
+function withCheckedSources(
+  previous: string,
+  edited: string,
+  options: MemoryWriteOptions | undefined
+): string {
+  const checked = checkWriteSources(
+    previous,
+    edited,
+    options?.sources,
+    options?.checkSources ?? refuseAddedSources
+  );
+  if (!checked.ok) throw new MemoryCommandError(checked.error);
+  return checked.content;
 }
 
 /**
@@ -4280,49 +4329,6 @@ function assertWithinFileSizeCap(content: string, maxFileBytes?: number): void {
 const NEWLINE_CODE_UNIT = "\n".charCodeAt(0);
 
 /**
- * Offsets of every occurrence of needle in content, ascending, with overlapping occurrences counted
- * ("aa" in "aaa" occurs twice). Memory content and old_str are untrusted model input, so this is
- * Knuth-Morris-Pratt over UTF-16 code units, linear in both lengths. A loop of
- * `indexOf(needle, index + 1)` is not: each overlapping hit re-compares most of the needle, so a
- * 50 KiB run of "a" searched in a 100 KiB file cost about 1.7 s per pass.
- */
-export function findOccurrenceOffsets(content: string, needle: string): number[] {
-  const offsets: number[] = [];
-  // No occurrence fits, and the border table below would be as large as the needle.
-  if (needle.length > content.length) return offsets;
-  const borders = borderTable(needle);
-  let matched = 0;
-  // mutation-equivalent: i === content.length reads NaN, which matches no needle unit
-  for (let i = 0; i < content.length; i++) {
-    const unit = content.charCodeAt(i);
-    while (matched > 0 && unit !== needle.charCodeAt(matched)) matched = borders[matched - 1];
-    if (unit === needle.charCodeAt(matched)) matched += 1;
-    if (matched === needle.length) {
-      offsets.push(i - needle.length + 1);
-      // Fall back to the longest border: the next occurrence can start inside this one.
-      matched = borders[matched - 1];
-    }
-  }
-  return offsets;
-}
-
-/** borders[i] is the length of the longest proper prefix of needle[0..i] that is also its suffix. */
-function borderTable(needle: string): Int32Array {
-  // Callers refuse an empty old_str: it would match at every offset.
-  if (needle.length === 0) throw new Error("needle must not be empty");
-  const borders = new Int32Array(needle.length);
-  let length = 0;
-  // mutation-equivalent: i === needle.length reads NaN, and a write past the Int32Array is ignored
-  for (let i = 1; i < needle.length; i++) {
-    const unit = needle.charCodeAt(i);
-    while (length > 0 && unit !== needle.charCodeAt(length)) length = borders[length - 1];
-    if (unit === needle.charCodeAt(length)) length += 1;
-    borders[i] = length;
-  }
-  return borders;
-}
-
-/**
  * The line list of the ambiguity error: every matching line while there are at most
  * MEMORY_STR_REPLACE_ERROR_MAX_LINES of them, so the text stays as it was for those inputs, and
  * otherwise the first ones and how many more matching lines there are. The cap counts lines, not
@@ -4381,9 +4387,21 @@ function renderTree(files: string[], maxDepth: number, baseIndent: string): stri
   return lines;
 }
 
-function renderFileView(content: string, options?: { offset?: number; limit?: number }): string {
+function renderFileView(content: string, options?: MemoryViewOptions): string {
   const lines = content === "" ? [] : content.split("\n");
-  const offset = options?.offset ?? 1;
+  const startIndex = viewStartIndex(lines, options?.offset);
+  const maxBytes = options?.limit == null ? options?.maxBytes : undefined;
+  if (maxBytes != null) {
+    return renderFileViewPage(content, lines, startIndex, maxBytes);
+  }
+  const endIndex = options?.limit != null ? startIndex + options.limit : lines.length;
+  return lines
+    .slice(startIndex, endIndex)
+    .map((line, i) => `${startIndex + i + 1}\t${line}`)
+    .join("\n");
+}
+
+function viewStartIndex(lines: readonly string[], offset = 1): number {
   if (offset < 1) {
     throw new MemoryCommandError(`offset must be positive (got ${offset})`);
   }
@@ -4392,10 +4410,31 @@ function renderFileView(content: string, options?: { offset?: number; limit?: nu
       `offset ${offset} is beyond the end of the file (${lines.length} lines)`
     );
   }
-  const startIndex = offset - 1;
-  const endIndex = options?.limit != null ? startIndex + options.limit : lines.length;
-  return lines
-    .slice(startIndex, endIndex)
-    .map((line, i) => `${startIndex + i + 1}\t${line}`)
-    .join("\n");
+  return offset - 1;
+}
+
+/** Whole lines from `startIndex` up to `maxBytes` (at least one), then a trailer if any remain. */
+function renderFileViewPage(
+  content: string,
+  lines: readonly string[],
+  startIndex: number,
+  maxBytes: number
+): string {
+  const page: string[] = [];
+  let pageBytes = 0;
+  for (let index = startIndex; index < lines.length; index++) {
+    const rendered = `${index + 1}\t${lines[index]}`;
+    const renderedBytes = Buffer.byteLength(rendered, "utf8") + (page.length > 0 ? 1 : 0);
+    if (page.length > 0 && pageBytes + renderedBytes > maxBytes) break;
+    page.push(rendered);
+    pageBytes += renderedBytes;
+  }
+  const lastLine = startIndex + page.length;
+  if (lastLine < lines.length) {
+    const fileBytes = Buffer.byteLength(content, "utf8");
+    page.push(
+      `[lines ${startIndex + 1}-${lastLine} of ${lines.length}; file is ${fileBytes} bytes. Continue with offset: ${lastLine + 1}, or pass limit.]`
+    );
+  }
+  return page.join("\n");
 }

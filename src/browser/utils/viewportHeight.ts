@@ -2,28 +2,75 @@ import { isIosStandaloneWebApp } from "@/browser/utils/env";
 
 export const APP_VIEWPORT_HEIGHT_PROPERTY = "--app-viewport-height";
 
-function syncViewportHeight(): void {
+/** Pinch zoom. The page cannot zoom out below 1, yet iOS has reported about 0.4 with no zoom. */
+function readZoom(viewport: VisualViewport): number {
+  return Math.max(viewport.scale, 1);
+}
+
+const NO_KEYBOARD_INPUT_TYPES = new Set([
+  "button",
+  "checkbox",
+  "color",
+  "file",
+  "hidden",
+  "image",
+  "radio",
+  "range",
+  "reset",
+  "submit",
+]);
+
+/** Whether the focused element is a field iOS opens the software keyboard for. */
+function canShowKeyboard(element: Element | null): boolean {
+  if (element instanceof window.HTMLTextAreaElement) return !element.readOnly && !element.disabled;
+  if (element instanceof window.HTMLInputElement) {
+    return !element.readOnly && !element.disabled && !NO_KEYBOARD_INPUT_TYPES.has(element.type);
+  }
+  return element instanceof window.HTMLElement && element.isContentEditable;
+}
+
+/**
+ * The visual viewport's height in its own units, or a stand-in when iOS reports a wrong one. On
+ * the iPhone Duo iOS has reported -33554432 after a fold until the app restarted, and kept reporting
+ * 273 of 669pt after it was unfolded while the app was in the background. Only
+ * the software keyboard makes the visible area shorter than the layout viewport, and it shows only
+ * for a focused text field, so a shorter height without one is wrong.
+ */
+function correctVisualViewportHeight(reported: number, zoom: number): number {
+  const keyboardMayShow = canShowKeyboard(document.activeElement);
+  if (reported > 0 && (keyboardMayShow || reported * zoom + 1 >= window.innerHeight)) {
+    return reported;
+  }
+  return window.innerHeight / zoom;
+}
+
+function syncViewportHeight(floor: HTMLElement): void {
   const viewport = window.visualViewport;
   // The software keyboard resizes only the visual viewport: iOS fires no window resize when it
   // opens or closes. A height read from innerHeight on a resize while it was up stuck, and left a
-  // blank band under the shell after it closed. Height times scale ignores pinch zoom.
-  const height =
-    viewport != null && viewport.height > 0
-      ? Math.round(viewport.height * viewport.scale)
-      : window.innerHeight;
+  // blank band under the shell after it closed. Height times zoom ignores pinch zoom.
+  let height = window.innerHeight;
+  if (viewport != null) {
+    // Reads the corrected height even when installVisualViewportHeightFix could not install.
+    const prototype = Object.getPrototypeOf(viewport) as object;
+    const reported = Reflect.get(prototype, "height", viewport) as number;
+    const zoom = readZoom(viewport);
+    height = Math.round(correctVisualViewportHeight(reported, zoom) * zoom);
+  }
   document.documentElement.style.setProperty(APP_VIEWPORT_HEIGHT_PROPERTY, `${height}px`);
+  // Above the keyboard the floor would only give iOS room to scroll the shell away.
+  floor.style.display = height + 1 < window.innerHeight ? "none" : "";
   // To reveal the focused field over the keyboard iOS scrolls the window, which moved the whole
   // shell up and hid the header. The shell now fits above the keyboard, so undo that scroll
   // (unless pinch zoomed in, where scrolling is the user's pan).
-  if (window.scrollY !== 0 && (viewport == null || viewport.scale === 1)) {
+  if (window.scrollY !== 0 && (viewport == null || viewport.scale <= 1)) {
     window.scrollTo(0, 0);
   }
 }
 
 /**
- * iOS reports a visual viewport height of -33554432 after the iPhone Duo folds, until the app
- * restarts, and Floating UI sizes every popper's collision viewport from it, so poppers open pinned
- * to the top of the screen.
+ * Floating UI sizes every popper's collision viewport from the visual viewport's height, so a wrong
+ * one (see correctVisualViewportHeight) opened poppers pinned to the top of the screen.
  */
 function installVisualViewportHeightFix(): () => void {
   const viewport = window.visualViewport;
@@ -35,11 +82,11 @@ function installVisualViewportHeightFix(): () => void {
   try {
     Object.defineProperty(viewport, "height", {
       configurable: true,
-      get: () => {
-        const height = Reflect.get(prototype, "height", viewport) as number;
-        // Visual viewport units shrink with pinch zoom, so the stand-in height must too.
-        return height > 0 ? height : window.innerHeight / viewport.scale;
-      },
+      get: () =>
+        correctVisualViewportHeight(
+          Reflect.get(prototype, "height", viewport) as number,
+          readZoom(viewport)
+        ),
     });
   } catch (error) {
     // main.tsx calls this before React mounts, and startup must never fail on it.
@@ -49,6 +96,56 @@ function installVisualViewportHeightFix(): () => void {
   return () => {
     Reflect.deleteProperty(viewport, "height");
   };
+}
+
+/**
+ * Calls the callback when the layout viewport's size actually changes: a fixed box spanning the
+ * viewport resizes once the new layout exists. A display change can settle its real layout a few
+ * frames after its last resize event with no event of its own, so an event-time re-read misses it
+ * and this catches the settle. The keyboard does not resize the box while a pinned viewport height
+ * holds the layout, and callers re-read nothing but their own state on a fire.
+ *
+ * Returns a remover that disconnects the observer and drops the box. Startup must never fail on
+ * the probe: with no ResizeObserver, or when observing throws, it removes the box and returns a
+ * remover that only does that cleanup, after one console.error.
+ */
+export function observeLayoutViewportSize(callback: () => void, label: string): () => void {
+  const box = document.createElement("div");
+  box.setAttribute("aria-hidden", "true");
+  box.style.cssText = "position:fixed;inset:0;visibility:hidden;pointer-events:none;z-index:-1";
+  let observer: ResizeObserver | undefined;
+  try {
+    document.body.appendChild(box);
+    if (typeof window.ResizeObserver === "function") {
+      observer = new window.ResizeObserver(callback);
+      observer.observe(box);
+    }
+  } catch (error) {
+    console.error(`${label}: could not observe the viewport`, error);
+    observer?.disconnect();
+    box.remove();
+  }
+  return () => {
+    observer?.disconnect();
+    box.remove();
+  };
+}
+
+/**
+ * Keeps the document as tall as the web view. iOS grows a web app's viewport only as far as the
+ * document reaches, and the shell is sized from that viewport, so the two can lock each other at
+ * a smaller height. The unfolded iPhone Duo did this on each trip to the background: iOS lays the
+ * page out at its other display sizes for the app switcher, the viewport comes back at 596 of 669pt,
+ * the shell followed, and the bottom of the app stayed cut off until a fold. `100lvh` stays the web
+ * view's full height through that, and a document that reaches it brings the viewport back.
+ */
+function createDocumentHeightFloor(): HTMLElement {
+  const floor = document.createElement("div");
+  floor.setAttribute("aria-hidden", "true");
+  floor.style.cssText =
+    "position:absolute;top:0;left:0;width:1px;height:100lvh;visibility:hidden;pointer-events:none";
+  document.documentElement.appendChild(floor);
+  return floor;
 }
 
 /**
@@ -63,41 +160,32 @@ export function installViewportHeightSync(): () => void {
   }
 
   const removeVisualViewportHeightFix = installVisualViewportHeightFix();
-  syncViewportHeight();
-  window.addEventListener("resize", syncViewportHeight);
-  window.visualViewport?.addEventListener("resize", syncViewportHeight);
-  window.visualViewport?.addEventListener("scroll", syncViewportHeight);
+  const floor = createDocumentHeightFloor();
+  const sync = () => syncViewportHeight(floor);
+  sync();
+  window.addEventListener("resize", sync);
+  window.visualViewport?.addEventListener("resize", sync);
+  window.visualViewport?.addEventListener("scroll", sync);
+  // A wrong visual viewport height is ignored only while no text field has focus, and blurring one
+  // in that state changes no size, so focus changes re-read it.
+  document.addEventListener("focusin", sync);
+  document.addEventListener("focusout", sync);
 
   // Turning an iPad from landscape to portrait can fire resize while innerHeight still holds the
   // landscape height, and no later resize follows, so the app kept filling only the old height.
   // Folding the iPhone Duo does the same once iosCoverColumn.ts has taken the cover display's
-  // column back, and its height arrives about three frames later, so a next-frame re-read misses it.
-  // A fixed box spanning the viewport resizes once the new layout exists; sync again then.
-  const viewportBox = document.createElement("div");
-  viewportBox.setAttribute("aria-hidden", "true");
-  viewportBox.style.cssText =
-    "position:fixed;inset:0;visibility:hidden;pointer-events:none;z-index:-1";
-  let observer: ResizeObserver | undefined;
-  try {
-    document.body.appendChild(viewportBox);
-    if (typeof window.ResizeObserver === "function") {
-      observer = new window.ResizeObserver(syncViewportHeight);
-      observer.observe(viewportBox);
-    }
-  } catch (error) {
-    // main.tsx calls this before React mounts, and startup must never fail on the probe:
-    // keep the resize listener alone.
-    console.error("Viewport height sync: could not observe the viewport", error);
-    observer?.disconnect();
-    viewportBox.remove();
-  }
+  // column back, and its height arrives about three frames later, so a next-frame re-read misses
+  // it. observeLayoutViewportSize syncs again once the new layout exists.
+  const removeLayoutObserver = observeLayoutViewportSize(sync, "Viewport height sync");
 
   return () => {
-    window.removeEventListener("resize", syncViewportHeight);
-    window.visualViewport?.removeEventListener("resize", syncViewportHeight);
-    window.visualViewport?.removeEventListener("scroll", syncViewportHeight);
-    observer?.disconnect();
-    viewportBox.remove();
+    window.removeEventListener("resize", sync);
+    window.visualViewport?.removeEventListener("resize", sync);
+    window.visualViewport?.removeEventListener("scroll", sync);
+    document.removeEventListener("focusin", sync);
+    document.removeEventListener("focusout", sync);
+    removeLayoutObserver();
+    floor.remove();
     document.documentElement.style.removeProperty(APP_VIEWPORT_HEIGHT_PROPERTY);
     removeVisualViewportHeightFix();
   };

@@ -2,6 +2,7 @@ import * as path from "path";
 import { describe, test, expect, beforeEach, afterEach, mock, spyOn } from "bun:test";
 import { HistoryService, mergeTranscriptPartial } from "./historyService";
 import type { Config } from "@/node/config";
+import { HISTORY_SEQUENCE_FLOOR_FILE_NAME } from "@/common/constants/paths";
 import { createMuxMessage, type MuxMessage } from "@/common/types/message";
 import { Ok } from "@/common/types/result";
 import { createTestHistoryService } from "./testHistoryService";
@@ -361,7 +362,7 @@ describe("HistoryService partial persistence - Error Recovery", () => {
     expect(await partialService.readPartial(workspaceId)).toBeNull();
   });
 
-  test("commitPartial should skip tool-only incomplete partials", async () => {
+  test("commitPartial commits a partial of calls that never returned", async () => {
     const workspaceId = "test-workspace";
     const toolOnlyPartial: MuxMessage = {
       id: "msg-1",
@@ -391,9 +392,12 @@ describe("HistoryService partial persistence - Error Recovery", () => {
     const result = await partialService.commitPartial(workspaceId);
     expect(result.success).toBe(true);
 
-    // Nothing committed (the blank errored placeholder is dropped), partial still cleaned up.
+    // The calls went out in the request the stream error came after, and every later request
+    // answers them as interrupted, so the row keeps them (error metadata stripped).
     const committed = await partialService.getHistoryFromLatestBoundary(workspaceId);
-    expect(committed.success && committed.data).toEqual([]);
+    const row = committed.success ? committed.data : [];
+    expect(row.map((message) => message.parts)).toEqual([toolOnlyPartial.parts]);
+    expect(row[0]?.metadata?.error).toBeUndefined();
     expect(await partialService.readPartial(workspaceId)).toBeNull();
   });
   test("commitPartial should skip empty errored partial", async () => {
@@ -670,6 +674,17 @@ describe("HistoryService partial persistence - Orphaned partials", () => {
     return partial;
   }
 
+  /**
+   * A foreign backend of an older build: it ignores the no-reuse floor file, so after an edit
+   * truncation it hands the removed sequences to new rows. This build never reuses them.
+   */
+  async function olderBuildBackend(workspaceId: string): Promise<HistoryService> {
+    await fs.rm(path.join(config.sessionsDir, workspaceId, HISTORY_SEQUENCE_FLOOR_FILE_NAME), {
+      force: true,
+    });
+    return new HistoryService(config);
+  }
+
   /** The next turn after an orphan was retired still commits its own partial. */
   async function expectNextTurnCommits(service: HistoryService, workspaceId: string) {
     await startTurn(service, workspaceId, "u-next", "a-next");
@@ -743,9 +758,11 @@ describe("HistoryService partial persistence - Orphaned partials", () => {
 
   test("a late completion of a discarded turn cannot overwrite a newer row that reused its sequence", async () => {
     const workspaceId = "orphan-f2-overwrite";
-    const b = new HistoryService(config);
     const partial = await startTurn(a, workspaceId, "u0", "a0");
-    expect((await b.truncateAfterMessage(workspaceId, "u0")).success).toBe(true);
+    expect((await new HistoryService(config).truncateAfterMessage(workspaceId, "u0")).success).toBe(
+      true
+    );
+    const b = await olderBuildBackend(workspaceId);
     const u1 = createMuxMessage("u1", "user", "new prompt");
     expect((await b.appendToHistory(workspaceId, u1)).success).toBe(true);
     const a1 = createMuxMessage("a1", "assistant", "fresh answer");
@@ -796,9 +813,11 @@ describe("HistoryService partial persistence - Orphaned partials", () => {
 
     /** A foreign edit discards A's turn and A's next delta recreates its partial. */
     async function discardTurnAndRecreatePartial(workspaceId: string): Promise<HistoryService> {
-      const b = new HistoryService(config);
       const partial = await startTurn(a, workspaceId, "u0", "a0");
-      expect((await b.truncateAfterMessage(workspaceId, "u0")).success).toBe(true);
+      expect(
+        (await new HistoryService(config).truncateAfterMessage(workspaceId, "u0")).success
+      ).toBe(true);
+      const b = await olderBuildBackend(workspaceId);
       const more = {
         ...partial,
         parts: [

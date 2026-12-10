@@ -50,7 +50,8 @@ export function setWorkspaceServiceTier(
 /**
  * Speed belongs to the chat, like its reasoning level: the chat's own pick drives Fast mode
  * for every provider, so switching the chat's model keeps its speed instead of adopting the
- * new provider's setting. Only a chat without a pick inherits that provider's default.
+ * new provider's setting. Only a chat without a pick inherits that provider's default, and
+ * Anthropic has none: its provider-wide `speed` is no longer read (see resolveAnthropicFastMode).
  * "priority" is the provider-agnostic Fast choice; the backend maps it to Anthropic `speed`.
  */
 export function resolveChatServiceTier(
@@ -60,8 +61,35 @@ export function resolveChatServiceTier(
 ): ServiceTier | undefined {
   if (chatServiceTier != null) return chatServiceTier;
   const providerConfig = providersConfig?.[provider];
-  if (provider === "anthropic") return providerConfig?.speed === "fast" ? "priority" : undefined;
+  if (provider === "anthropic") return undefined;
   return providerConfig?.serviceTier;
+}
+
+/**
+ * Whether the Fast toggle shows, and the speed it shows. A model known to support Fast on its
+ * route shows the chat's pick with that provider's default filled in. A Settings default whose
+ * model is only picked at launch (`deferred`) has no provider yet: like Pro, it offers Fast and
+ * shows only its own stored pick, and the send path gates the speed per model and route.
+ */
+export function resolveFastModeToggle(input: {
+  fastModeProvider: FastModeProvider | null;
+  deferred: boolean;
+  serviceTier: ServiceTier | undefined;
+  providersConfig: ProvidersConfigMap | null | undefined;
+}): { available: boolean; serviceTier: ServiceTier | undefined } {
+  if (input.fastModeProvider != null) {
+    return {
+      available: true,
+      serviceTier: resolveChatServiceTier(
+        input.fastModeProvider,
+        input.serviceTier,
+        input.providersConfig
+      ),
+    };
+  }
+  return input.deferred
+    ? { available: true, serviceTier: input.serviceTier }
+    : { available: false, serviceTier: undefined };
 }
 
 /** Turning a premium tier off must not re-inherit a premium provider default. */

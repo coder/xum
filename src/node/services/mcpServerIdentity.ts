@@ -196,13 +196,12 @@ function withoutUndefinedValues<T extends object>(value: T): T {
 }
 
 /**
- * Build the per-call snapshot persisted on an MCP tool part. Returns
- * undefined when there is no identity or the connection ref is invalid;
- * otherwise drops optional identity fields (description, then websiteUrl,
- * then title) until the snapshot passes `MCPToolCallDisplaySchema`,
- * including its aggregate byte budget; if it still does not fit, it starts
- * over without the MCP Apps `app` link. The result carries no
- * undefined-valued keys.
+ * Build the per-call snapshot persisted on an MCP tool part, with or without an identity (the
+ * snapshot also marks the call as MCP for the request replay). Returns undefined when the
+ * connection ref is invalid; otherwise drops optional identity fields (description, then
+ * websiteUrl, then title) until the snapshot passes `MCPToolCallDisplaySchema`, including its
+ * aggregate byte budget; if it still does not fit, it starts over without the MCP Apps `app`
+ * link. The result carries no undefined-valued keys.
  */
 export function buildToolCallDisplay(input: {
   connection: MCPConnectionRef;
@@ -212,18 +211,17 @@ export function buildToolCallDisplay(input: {
   /** MCP Apps view of the tool (mcp-apps experiment). */
   app?: { resourceUri: string };
 }): MCPToolCallDisplay | undefined {
-  if (!input.identity) {
-    return undefined;
-  }
+  // A copy: the trim below deletes its fields.
+  const identityCopy = () => (input.identity ? { ...input.identity } : undefined);
   const candidate: {
     connection: MCPConnectionRef;
-    identity: MCPServerIdentity;
+    identity: MCPServerIdentity | undefined;
     source: MCPToolCallDisplaySource;
     iconRef: string | undefined;
     app: { resourceUri: string } | undefined;
   } = {
     connection: input.connection,
-    identity: { ...input.identity },
+    identity: identityCopy(),
     source: input.source,
     iconRef: input.iconRef,
     app: input.app,
@@ -231,9 +229,10 @@ export function buildToolCallDisplay(input: {
   for (let attempt = 0; ; attempt++) {
     const parsed = MCPToolCallDisplaySchema.safeParse(candidate);
     if (parsed.success) {
+      const { identity } = parsed.data;
       return {
         connection: withoutUndefinedValues(parsed.data.connection),
-        identity: withoutUndefinedValues(parsed.data.identity),
+        ...(identity ? { identity: withoutUndefinedValues(identity) } : {}),
         source: parsed.data.source,
         ...(parsed.data.iconRef ? { iconRef: parsed.data.iconRef } : {}),
         ...(parsed.data.app ? { app: parsed.data.app } : {}),
@@ -246,13 +245,13 @@ export function buildToolCallDisplay(input: {
       // identity keeps every field that fits without it.
       if (candidate.app !== undefined) {
         candidate.app = undefined;
-        candidate.identity = { ...input.identity };
+        candidate.identity = identityCopy();
         attempt = -1;
         continue;
       }
       return undefined;
     }
-    delete candidate.identity[field];
+    delete candidate.identity?.[field];
   }
 }
 

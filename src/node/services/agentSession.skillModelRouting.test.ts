@@ -2132,32 +2132,30 @@ describe("AgentSession.sendMessage (per-skill model routing)", () => {
     );
     const internals = session as unknown as {
       aiService: { prepareStreamMessage: { mock: { calls: unknown[][] } } };
-      contextController: { beforeSend: (input: { stage: string }) => Promise<unknown> };
+      contextController: { prepareContextBudgetSend: () => Promise<unknown> };
     };
-    // Force the rollover branch: the request-stage preparation answers with a budget
-    // prefix headed by a rollover boundary (the token-budget strategy's own verdict);
-    // the later stages proceed untouched.
-    spyOn(internals.contextController, "beforeSend").mockImplementation((input) =>
-      Promise.resolve(
-        input.stage === "request"
-          ? {
-              kind: "proceed",
-              prefixRows: [
-                createMuxMessage("rollover-boundary", "assistant", "", {
-                  timestamp: Date.now(),
-                  contextBoundaryKind: CONTEXT_BOUNDARY_KINDS.RESET,
-                  muxMetadata: {
-                    type: "context-window-rollover",
-                    rolloverId: "rollover-1",
-                    reason: "on-send",
-                    previousWindowId: "window-0",
-                  } as unknown as MuxMessageMetadata,
-                }),
-              ],
-              assemblySnapshot: {},
-            }
-          : { kind: "proceed" }
-      )
+    // Force the rollover branch: the budget preparation answers with a prefix headed
+    // by a rollover boundary (the token-budget strategy's own verdict).
+    spyOn(internals.contextController, "prepareContextBudgetSend").mockImplementation(() =>
+      Promise.resolve({
+        success: true,
+        data: {
+          prefix: [
+            createMuxMessage("rollover-boundary", "assistant", "", {
+              timestamp: Date.now(),
+              contextBoundaryKind: CONTEXT_BOUNDARY_KINDS.RESET,
+              muxMetadata: {
+                type: "context-window-rollover",
+                rolloverId: "rollover-1",
+                reason: "on-send",
+                previousWindowId: "window-0",
+              } as unknown as MuxMessageMetadata,
+            }),
+          ],
+          carriedSkills: [],
+          requestAssemblySnapshot: {},
+        },
+      })
     );
 
     const result = await session.sendMessage("Use skill done", skillSendOptions());

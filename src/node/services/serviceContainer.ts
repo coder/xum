@@ -49,6 +49,7 @@ import type { DraftService } from "@/node/services/draftService";
 import type { SessionTimingService } from "@/node/services/sessionTimingService";
 import type { TimelineService } from "@/node/services/timelineService";
 import type { AnalyticsService } from "@/node/services/analytics/analyticsService";
+import type { HistoryIndexService } from "@/node/services/historyIndex/historyIndexService";
 import type { ExperimentsService } from "@/node/services/experimentsService";
 import { FlightRecorder } from "@/node/services/perf/flightRecorder";
 import {
@@ -102,6 +103,7 @@ import {
   BashAiProxy,
   AI,
   Analytics,
+  HistoryIndex,
   BackgroundProcessManagerTag,
   Backup,
   BrowserBridgeServerTag,
@@ -274,6 +276,7 @@ export class ServiceContainer {
   public readonly browserControlService: BrowserControlService;
   public readonly browserSessionStateHub: BrowserSessionStateHub;
   public readonly analyticsService: AnalyticsService;
+  public readonly historyIndexService: HistoryIndexService;
   public readonly experimentsService: ExperimentsService;
   // Opt-in perf flight recorder (experiment perfFlightRecorder). Constructed directly (no DI
   // tag): it has no dependencies, and construction creates no observers or timers.
@@ -403,6 +406,7 @@ export class ServiceContainer {
     this.browserControlService = get(BrowserControl);
     this.browserSessionStateHub = get(BrowserSessionStateHubTag);
     this.analyticsService = get(Analytics);
+    this.historyIndexService = get(HistoryIndex);
     this.experimentsService = get(Experiments);
     this.coderService = get(Coder);
     this.serverAuthService = get(ServerAuth);
@@ -678,6 +682,10 @@ export class ServiceContainer {
     this.agentStatusService.start();
     this.startupStepDurationsMs["agentStatusService.start"] = Date.now() - agentStatusStartedAt;
 
+    // Project history index (session_history scope "project"): a newest-first backfill while
+    // Agent Memory is on. It runs on its own worker and catches and logs its own failures.
+    this.historyIndexService.startBackfill();
+
     // Dream launch sweep (PRD #3534): consolidate memory for workspaces idle
     // ≥24h with writes since their last run. Fire-and-forget after the await
     // chain — startup must never block or crash on background housekeeping.
@@ -846,6 +854,7 @@ export class ServiceContainer {
     this.browserBridgeTokenManager.dispose();
     await this.timelineService.flush();
     await this.analyticsService.dispose();
+    await this.historyIndexService.dispose();
     await this.telemetryService.shutdown();
   }
 
@@ -1013,6 +1022,7 @@ export class ServiceContainer {
       this.browserBridgeTokenManager.dispose()
     );
     await shutdownStep("analyticsService.dispose", () => this.analyticsService.dispose());
+    await shutdownStep("historyIndexService.dispose", () => this.historyIndexService.dispose());
     shutdownStep("mcpServerManager.dispose", () => this.mcpServerManager.dispose());
     await shutdownStep("mcpOauthService.dispose", () => this.mcpOauthService.dispose());
     await shutdownStep("codexOauthService.dispose", () => this.codexOauthService.dispose());

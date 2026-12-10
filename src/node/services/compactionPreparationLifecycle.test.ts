@@ -4,6 +4,7 @@ import * as syncFs from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import * as atomicWrite from "@/node/utils/writeFileAtomic";
+import { HISTORY_SEQUENCE_FLOOR_FILE_NAME } from "@/common/constants/paths";
 import { createMuxMessage } from "@/common/types/message";
 import { CompactionPendingState, type CompactionPendingRetention } from "./compactionPendingState";
 import { CompactionPreparationLifecycle } from "./compactionPreparationLifecycle";
@@ -1637,8 +1638,12 @@ describe("inactive local compaction preparation lifecycle", () => {
       success: true,
       data: { outcome: "applied" },
     });
-    // A restarted publisher can reuse the removed sequence and identical summary bytes.
-    // Only attachment ownership differs; local row-content hashes cannot distinguish it.
+    // A restarted publisher of an older build, which ignores the no-reuse floor file, can
+    // reuse the removed sequence and identical summary bytes. Only attachment ownership
+    // differs; local row-content hashes cannot distinguish it.
+    await fs.rm(path.join(h.config.sessionsDir, workspaceId, HISTORY_SEQUENCE_FLOOR_FILE_NAME), {
+      force: true,
+    });
     const writer = new CompactionPreparationLifecycle(restart());
     const replacement = await input("B", true);
     replacement.summaryMessage = structuredClone(first.data.summaryMessage);

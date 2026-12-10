@@ -15,6 +15,7 @@
 import { ServiceTierSchema, type ServiceTier } from "@/common/config/schemas/providersConfig";
 import type { ProvidersConfigMap } from "@/common/orpc/types";
 import {
+  delegatedServiceTier,
   taskAiPinsToLayer,
   targetWorkspaceBucketToLayer,
   type AgentAiSettingsLayerValues,
@@ -29,6 +30,7 @@ import { formatReawakenCommitRefusedMessage } from "@/constants/taskMessages";
 import { normalizeAgentId } from "@/common/utils/agentIds";
 import { normalizeSelectedModel } from "@/common/utils/ai/models";
 import assert from "@/common/utils/assert";
+import { stableStringify } from "@/common/utils/stableStringify";
 import type { Config, Workspace as WorkspaceConfigEntry } from "@/node/config";
 import {
   resolveNodeAgentAiSettingsWithLayers,
@@ -90,18 +92,6 @@ export type ReawakenAiPlan =
       inputsKey: string;
       usedDefinitionLayers: boolean;
     };
-
-/** JSON serialization with sorted object keys, so equal inputs always produce equal keys. */
-function stableStringify(value: unknown): string {
-  return JSON.stringify(value, (_key, raw: unknown) => {
-    if (raw == null || typeof raw !== "object" || Array.isArray(raw)) return raw;
-    const sorted: Record<string, unknown> = {};
-    for (const key of Object.keys(raw).sort()) {
-      sorted[key] = (raw as Record<string, unknown>)[key];
-    }
-    return sorted;
-  });
-}
 
 /** Identity of the checkout the definition layers were read from. */
 export function buildReawakenContextKey(entry: {
@@ -303,15 +293,15 @@ export function planReawakenAi(params: {
 
   const inputsKey = computeReawakenInputsKey(config, taskId, freshContextKey);
   assert(inputsKey != null, "planReawakenAi: inputs key requires the task entry");
+  // A parent's Ultrafast must not come back on reawaken either (see delegatedServiceTier).
+  const serviceTier = delegatedServiceTier(resolved);
   const snapshot: AgentTaskTurnAiSnapshot = {
     agentId,
     taskModelString: resolved.selected.model,
     canonicalModel: resolved.effective.model,
     thinkingLevel: resolved.effective.thinkingLevel,
     reasoningMode: resolved.selected.reasoningMode ?? "standard",
-    ...(resolved.selected.serviceTier != null
-      ? { serviceTier: resolved.selected.serviceTier }
-      : {}),
+    ...(serviceTier != null ? { serviceTier } : {}),
   };
   assert(snapshot.taskModelString.length > 0, "planReawakenAi: resolved model must be non-empty");
   return { kind: "resolved", snapshot, inputsKey, usedDefinitionLayers: layers != null };

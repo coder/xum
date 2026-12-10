@@ -123,8 +123,6 @@ export interface MCPServerOAuthConfig {
 
 /** HTTP-based server definition. */
 export interface MCPHttpServerInfo extends MCPServerBaseInfo {
-  /** Backend-only provenance; never accepted from mcp.jsonc. */
-  managed?: "claude-design";
   /** Backend-only plugin OAuth settings (see MCPServerOAuthConfig). */
   oauth?: MCPServerOAuthConfig;
   transport: "http" | "sse" | "auto";

@@ -365,7 +365,7 @@ export async function recover(o: LaunchOptions & { log?: (line: string) => void 
       const named = jobName.test(job.name);
       if (owner !== "dead" || !named) {
         say(`recover: left ${job.name}: owner ${owner}${named ? "" : ", not a job name"}`);
-        // An owner it cannot tell needs the manual check (docs/AGENTS.md), so the run is not
+        // An owner it cannot tell needs the manual check (the bug-bash skill), so the run is not
         // clean: exit 3. A live launcher's container is not a leftover to fix.
         if (owner === "cannot tell") unproved += 1;
         continue;

@@ -42,22 +42,33 @@ import { projectStatusHistoryRow } from "./historyStatusProjection";
 const [resetKeyToken, resetValueToken] = SESSION_HISTORY_RESET_NEEDLE.split(":");
 const RESET_PROBE_TOKENS = [resetKeyToken, resetValueToken, ":"] as const;
 
+/** A message row: a string id, a role of user, assistant or system, plain metadata, valid parts. */
 export function isReadableHistoryMessage(value: unknown): value is MuxMessage {
   return (
-    !!value &&
-    typeof value === "object" &&
-    "id" in value &&
+    isPlainObject(value) &&
     typeof value.id === "string" &&
-    "role" in value &&
+    // String(): legacy rows may hold the role as a one-element array (["user"]).
     ["user", "assistant", "system"].includes(String(value.role)) &&
-    (!("metadata" in value) ||
-      value.metadata === undefined ||
-      (value.metadata !== null &&
-        typeof value.metadata === "object" &&
-        !Array.isArray(value.metadata))) &&
-    "parts" in value &&
+    (value.metadata === undefined || isPlainObject(value.metadata)) &&
     MuxMessageSchema.shape.parts.safeParse(value.parts).success
   );
+}
+
+/**
+ * One chat.jsonl line as every history read takes it: the message it holds, normalized, or null
+ * when the line is no row. Whitespace around a row follows JavaScript's trim(), which also strips
+ * a BOM, NBSP, U+2028 or U+3000 that JSON.parse refuses, and a line is a row only when it parses
+ * as a readable message; any other JSON value ({}, [1], null) is no row. Decision by Thomas
+ * Kosiewski (GitHub ThomasK33), 2026-12-05: every read applies the same whitespace rule, and
+ * the full and tail reads return only real messages, with the provider read's filter.
+ */
+export function parseHistoryRow(line: string): MuxMessage | null {
+  try {
+    const value: unknown = JSON.parse(line.trim());
+    return isReadableHistoryMessage(value) ? normalizePersistedMessage(value) : null;
+  } catch {
+    return null;
+  }
 }
 
 // Corrupted JSON can contain JS hex escapes; raw and incremental probes must
@@ -499,7 +510,8 @@ export function classifyHistoryScanRow(text: string, probe: HistoryResetProbe): 
   let rowReset = hasRawResetMarker(text);
   probe.possibleReset ||= rowReset;
   try {
-    const raw: unknown = JSON.parse(text);
+    // The row rule of parseHistoryRow: whitespace around a row follows trim().
+    const raw: unknown = JSON.parse(text.trim());
     try {
       rowReset ||= JSON.stringify(raw).includes(SESSION_HISTORY_RESET_NEEDLE);
       probe.possibleReset ||= rowReset;
@@ -614,7 +626,7 @@ export function readPlainHistoryRow(
   if (!plainRowFastPathEnabled || RESET_OR_BOUNDARY_CANDIDATE.test(text)) return null;
   if (exceedsPlainRowBrackets(segments, size)) return null;
   try {
-    const raw: unknown = JSON.parse(text);
+    const raw: unknown = JSON.parse(text.trim());
     if (!isReadableHistoryMessage(raw)) return null;
     return normalizePersistedMessage(raw);
   } catch {
@@ -654,10 +666,13 @@ interface LocatedHistoryBoundary {
   boundaryPublicationId?: string;
   boundary: Exclude<PendingBoundary, { kind: "none" }>;
 }
+/**
+ * "exhausted": no start among the rows visited, which are the whole file unless `visit` stopped
+ * the scan. Its boundary fields count those rows for the two-pass reader, which never stops.
+ */
 type ProviderHistoryStart =
   | ({ kind: "start" } & LocatedHistoryBoundary)
-  | { kind: "exhausted"; oldestBoundary: LocatedHistoryBoundary | null; boundaryCount: number }
-  | { kind: "stopped" };
+  | { kind: "exhausted"; oldestBoundary: LocatedHistoryBoundary | null; boundaryCount: number };
 
 /** One non-empty row delivered by the provider locator, newest first. */
 interface ScannedHistoryRow {
@@ -672,10 +687,27 @@ interface ScannedHistoryRow {
 }
 const STOPPED = Symbol("stopped");
 
+/** A durable boundary row. getContextBoundaryKind reads every boundary kind from metadata. */
+type DurableBoundaryRow = MuxMessage & { metadata: NonNullable<MuxMessage["metadata"]> };
+function isDurableBoundaryRow(message: MuxMessage | null): message is DurableBoundaryRow {
+  return message !== null && isDurableContextBoundaryMarker(message);
+}
+
+/**
+ * Whether an oversized row ends the run of unreadable rows that a reset floor excludes. The locator
+ * never parses it, but the full read returns it when it is a message, so it ends the run as a
+ * readable row does (#8525). Fail-closed: once the probe has matched a reset value token in the
+ * row or in a newer row of the run, the row may lie inside a fragmented marker, and it stays.
+ */
+function oversizedRowEndsRun(message: MuxMessage | null, probe: HistoryResetProbe): boolean {
+  return message !== null || probe.resetStage === 0;
+}
+
 /**
  * Provider-only location: bound row/probe carryover, not the amount of context scanned.
  * `visit` sees every delivered row and may request a stop; the stop is honored only right
- * after a readable row that is not the start, where no scan state carries over.
+ * after a readable row that is not the start, where no scan state carries over. A stopped scan
+ * is "exhausted" (it found no start); the caller knows it asked to stop and ends its read.
  */
 // Exported for tests: historyScanner.differential.test.ts compares it with the frozen #4655 oracle.
 export async function findProviderHistoryStart(
@@ -728,9 +760,11 @@ export async function findProviderHistoryStart(
    * evidence keeps the row an unreadable floor (the classifier also treats reset keys in oversized
    * text as ambiguous).
    */
-  const recoverOversizedBoundary = async (start: number): Promise<MuxMessage | null> => {
-    assert(oversizedProbe, "an oversized row streams through the raw probe");
-    const evidence = oversizedProbe.finish();
+  const recoverOversizedBoundary = async (
+    start: number,
+    oversized: ReturnType<typeof createReverseRawHistoryProbe>
+  ): Promise<MuxMessage | null> => {
+    const evidence = oversized.finish();
     // Local reset evidence floors an oversized row exactly like a classified one.
     probe.possibleReset ||= evidence.reset;
     if (!evidence.boundary || probe.possibleReset) return null;
@@ -760,32 +794,35 @@ export async function findProviderHistoryStart(
     feedProbe(parts);
     return classifyHistoryScanRow(text, probe);
   };
-  type Delivered = LocatedHistoryBoundary | typeof STOPPED | null;
-  const settle = (start: number, message: MuxMessage | null): Delivered => {
+  // What one delivered row decides: the start, a stop, or nothing yet (undefined).
+  type Delivered = LocatedHistoryBoundary | typeof STOPPED | undefined;
+  /** `endsRun`: the row ends the run of unreadable rows that a reset floor excludes. */
+  const settle = (start: number, message: MuxMessage | null, endsRun: boolean): Delivered => {
     const stopRequested = visit?.({ start, size, message }) === true;
-    if (message) unreadableRunEnd = null;
+    if (endsRun) unreadableRunEnd = null;
     else unreadableRunEnd ??= rowEnd;
-    const durableBoundary = message !== null && isDurableContextBoundaryMarker(message);
+    const durableBoundary = isDurableBoundaryRow(message);
     if (isManualHistoryReset(message, probe.possibleReset)) {
       // Retain readable reset markers, but never count them as skippable boundaries.
-      // Deletion also needs readable malformed-role floors that provider requests exclude.
-      if (durableBoundary || (includeReadableResetFloor && message))
+      if (durableBoundary)
         return {
           offset: start,
-          boundaryPublicationId: message.metadata?.compactionPublicationId,
-          boundary: durableBoundary
-            ? { kind: "identified", messageId: message.id }
-            : { kind: "unreadable-reset" },
+          boundaryPublicationId: message.metadata.compactionPublicationId,
+          boundary: { kind: "identified", messageId: message.id },
         };
-      // A fragmented marker may end several rows to the right of the key that
-      // completed recognition. Never return any of that unreadable evidence.
-      return { offset: unreadableRunEnd ?? rowEnd, boundary: { kind: "unreadable-reset" } };
+      // Deletion also needs readable malformed-role floors that provider requests exclude (it
+      // reads only their rows). A fragmented marker may end several rows to the right of the
+      // key that completed recognition. Never return any of that unreadable evidence.
+      return {
+        offset: includeReadableResetFloor && message ? start : (unreadableRunEnd ?? rowEnd),
+        boundary: { kind: "unreadable-reset" },
+      };
     }
     if (durableBoundary) {
       oldestBoundary = {
         offset: start,
         boundary: { kind: "identified", messageId: message.id },
-        boundaryPublicationId: message.metadata?.compactionPublicationId,
+        boundaryPublicationId: message.metadata.compactionPublicationId,
       };
       if (boundaryCount++ === skip) return oldestBoundary;
     }
@@ -805,50 +842,57 @@ export async function findProviderHistoryStart(
       //   (including oversized rows the classifier never parses). When it completes further
       //   left, the floor is unreadableRunEnd, which also drops the NEWER rows of that run, so
       //   stopping on an unreadable row could return rows the full read excludes.
-      if (stopRequested) {
-        assert(skip === 0, "provider suffix stops require skip 0");
-        return STOPPED;
-      }
+      if (stopRequested) return STOPPED;
     }
     parts = [];
     size = 0;
     rowEnd = start;
     oversizedProbe = null;
-    return null;
+    return undefined;
   };
   /** Synchronous for rows up to the line limit: only an oversized row may re-read the file. */
   const deliver = (start: number): Delivered | Promise<Delivered> => {
     if (size === 0) {
       rowEnd = start;
-      return null;
+      return undefined;
     }
-    if (size > SESSION_HISTORY_MAX_LINE_BYTES)
-      return recoverOversizedBoundary(start).then((message) => settle(start, message));
-    return settle(start, readBufferedRow());
+    // A row turns oversized when its probe starts (add), so the probe marks it.
+    if (oversizedProbe)
+      return recoverOversizedBoundary(start, oversizedProbe).then((message) =>
+        settle(start, message, oversizedRowEndsRun(message, probe))
+      );
+    const message = readBufferedRow();
+    return settle(start, message, message !== null);
   };
-  for (let end = fileSize; end > 0; ) {
+  // Chunks by index from the end of the file, so every chunk is read once and the loop always
+  // ends (a moving offset could stop moving).
+  const chunks = Math.ceil(fileSize / SESSION_HISTORY_SCAN_CHUNK_BYTES);
+  let location: Delivered;
+  scan: for (let index = 0; index < chunks; index++) {
+    const end = fileSize - index * SESSION_HISTORY_SCAN_CHUNK_BYTES;
     const start = Math.max(0, end - SESSION_HISTORY_SCAN_CHUNK_BYTES);
     const chunk = Buffer.alloc(end - start);
     const read = await handle.read(chunk, 0, chunk.length, start);
     if (read.bytesRead !== chunk.length) throw new Error("History changed during provider read");
     let edge = chunk.length;
-    // Native newline search. Stop explicitly at index 0: a negative offset would search from the
-    // end of the chunk again.
-    for (let i = chunk.lastIndexOf(10); i >= 0; i = i > 0 ? chunk.lastIndexOf(10, i - 1) : -1) {
+    // Native newline search, each time only below the newline just found: every newline is
+    // visited once and the search ends below index 0 (a negative fromIndex would search from the
+    // end of the chunk again).
+    for (let i = chunk.lastIndexOf(10); i >= 0; i = chunk.subarray(0, i).lastIndexOf(10)) {
       add(chunk.subarray(i + 1, edge));
       const delivered = deliver(start + i + 1);
-      const location = delivered instanceof Promise ? await delivered : delivered;
-      if (location === STOPPED) return { kind: "stopped" };
-      if (location !== null) return { kind: "start", ...location };
+      location = delivered instanceof Promise ? await delivered : delivered;
+      if (location !== undefined) break scan;
       edge = i;
     }
     add(chunk.subarray(0, edge));
-    end = start;
   }
-  const delivered = deliver(0);
-  const location = delivered instanceof Promise ? await delivered : delivered;
-  if (location === STOPPED) return { kind: "stopped" };
-  return location === null
+  // The file's first row, which no newline starts.
+  if (location === undefined) {
+    const delivered = deliver(0);
+    location = delivered instanceof Promise ? await delivered : delivered;
+  }
+  return location === undefined || location === STOPPED
     ? { kind: "exhausted", oldestBoundary, boundaryCount }
     : { kind: "start", ...location };
 }
@@ -950,17 +994,11 @@ async function readHistoryProjectionFromLatestBoundary<Row>(
     const locate = async (
       artifact: HistoryArtifact,
       skipCount: number
-    ): Promise<Exclude<ProviderHistoryStart, { kind: "stopped" }>> => {
+    ): Promise<ProviderHistoryStart> => {
       const file = files.get(artifact);
       if (!file) return { kind: "exhausted", oldestBoundary: null, boundaryCount: 0 };
-      const location = await findProviderHistoryStart(
-        file.handle,
-        file.size,
-        skipCount,
-        includeReadableResetFloor
-      );
-      assert(location.kind !== "stopped", "provider reads without a visitor never stop");
-      return location;
+      // Without a visitor the scan never stops, so "exhausted" means the whole file.
+      return findProviderHistoryStart(file.handle, file.size, skipCount, includeReadableResetFloor);
     };
     const readTail = async (artifact: HistoryArtifact, offset: number): Promise<Row[]> => {
       const file = files.get(artifact);
@@ -981,9 +1019,9 @@ async function readHistoryProjectionFromLatestBoundary<Row>(
         if (yielder.isDue()) await yielder.yield();
         const newline = buffer.indexOf(10, pos);
         const end = newline === -1 ? buffer.length : newline;
-        const line = buffer.toString("utf8", pos, end);
+        const line = buffer.toString("utf8", pos, end).trim();
         pos = end + 1;
-        if (!line.trim()) continue;
+        if (!line) continue;
         try {
           const row = project(JSON.parse(line) as unknown);
           if (row !== null) messages.push(row);
@@ -1136,19 +1174,15 @@ async function scanHistorySnapshot(
     const rows: ScannedHistoryRow[] = [];
     const location = await findProviderHistoryStart(file.handle, file.size, 0, false, (row) => {
       rows.push(row);
-      if (!stop) return false;
       // Only rows the full read projects count; oversized rows are parsed below.
-      if (row.message !== null && stop.matches(row.message)) matching++;
+      if (stop && row.message !== null && stop.matches(row.message)) matching++;
       // Monotonic: the stop stays requested across unreadable rows until a safe one.
-      return matching >= stop.minMatching;
+      return stop !== undefined && matching >= stop.minMatching;
     });
-    assert(
-      stop !== undefined || location.kind !== "stopped",
-      "provider reads without a stop never stop"
-    );
     scanned.push({ file, rows, from: location.kind === "start" ? location.offset : 0 });
-    // A start or a clean stop ends the read. An exhausted file keeps all its rows (no older
-    // file can exclude them); continue into the archive only while the window is short.
+    // A start ends the read, and so does a full window (whose stop leaves the file
+    // "exhausted"). An exhausted file keeps all its rows (no older file can exclude them);
+    // continue into the archive only while the window is short.
     if (location.kind !== "exhausted" || (stop && matching >= stop.minMatching)) break;
   }
   const messages: MuxMessage[] = [];
@@ -1168,13 +1202,16 @@ async function scanHistorySnapshot(
   return messages;
 }
 
-/** A located row as the full read projects it: the locator's parse, or a re-read if oversized. */
+/**
+ * A located row as the full read projects it: the locator's parse, or a re-read if oversized.
+ * Undefined when it is no row (both callers test it for truthiness).
+ */
 async function projectScannedRow(
   file: HistorySnapshotFile,
   row: ScannedHistoryRow,
   projectOversized: boolean
-): Promise<MuxMessage | null> {
-  if (row.size <= SESSION_HISTORY_MAX_LINE_BYTES) return row.message;
+): Promise<MuxMessage | undefined> {
+  if (row.size <= SESSION_HISTORY_MAX_LINE_BYTES) return row.message ?? undefined;
   // The locator does not parse oversized rows, but the full read's tail projection does.
   // allocUnsafe is safe only because a short read throws before any byte is decoded.
   const buffer = Buffer.allocUnsafe(row.size);
@@ -1184,11 +1221,11 @@ async function projectScannedRow(
     // Status only: cut the payloads it never reads before decoding (#4790).
     const text =
       (projectOversized ? projectStatusHistoryRow(buffer) : null) ?? buffer.toString("utf8");
-    const value: unknown = JSON.parse(text);
-    return isReadableHistoryMessage(value) ? normalizePersistedMessage(value) : null;
+    const value: unknown = JSON.parse(text.trim());
+    return isReadableHistoryMessage(value) ? normalizePersistedMessage(value) : undefined;
   } catch {
     // Same as the full read: unusable rows are not projected.
-    return null;
+    return undefined;
   }
 }
 
@@ -1254,7 +1291,6 @@ export async function readProviderHistoryWindow(
   sessionFiles: SessionFiles = nodeSessionFiles
 ): Promise<HistoryWindow> {
   const tail = await readActiveEpochTail(paths, sessionFiles, caps, undefined);
-  assert(tail.kind !== "before-epoch", "a window has no cursor");
   return tail.kind === "page" ? { ...tail, kind: "window" } : { kind: "not-windowable" };
 }
 
@@ -1297,8 +1333,6 @@ function readActiveEpochTail(
   before: number | undefined,
   since?: { floor: number; anchor: number }
 ): Promise<HistoryPage> {
-  assert(Number.isSafeInteger(caps.maxRows) && caps.maxRows > 0, "window maxRows must be > 0");
-  assert(Number.isSafeInteger(caps.maxBytes) && caps.maxBytes > 0, "window maxBytes must be > 0");
   return withVerifiedHistorySnapshot(paths, sessionFiles, async (files) => {
     // Newest first, like scanHistorySnapshot: rows starting before a file's located start are
     // not part of full replay, and the archive is read only after chat.jsonl is exhausted.
@@ -1355,14 +1389,22 @@ function readActiveEpochTail(
       // A cursor row below the file's epoch start is not a row of full replay.
       if (cursor?.file === file && cursor.start < from) unpageable = true;
       for (const row of fileRows) if (row.start >= from) kept.push({ file, row });
-      if (location.kind !== "exhausted" || overBudget || unpageable) break;
+      // A start ends the read, and so does every stop the visitor asks for (which leaves the
+      // file "exhausted"): a full budget, an unpageable range, or the since floor row.
+      if (
+        location.kind !== "exhausted" ||
+        overBudget ||
+        unpageable ||
+        (since !== undefined && cursor !== undefined)
+      )
+        break;
     }
-    if (unpageable) return { kind: "not-pageable" };
     // The floor row is found only within the budget; the since read then ends at it.
-    if (since && !cursor) return { kind: "not-pageable" };
+    if (unpageable || (since && !cursor)) return { kind: "not-pageable" };
     if (before !== undefined && !cursor) {
-      // Missing from the epoch: older than all of it, or gone (truncated) while held.
-      const older = oldestSequence === undefined || before < oldestSequence;
+      // Missing from the epoch: older than all of it, or gone (truncated) while held. No row
+      // holds `before`, so it is never the oldest sequence: older means it is the minimum.
+      const older = oldestSequence === undefined || Math.min(before, oldestSequence) === before;
       return { kind: older ? "before-epoch" : "not-pageable" };
     }
     const messages: MuxMessage[] = [];

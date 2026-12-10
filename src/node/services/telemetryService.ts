@@ -21,6 +21,7 @@ import * as fs from "fs/promises";
 import * as path from "path";
 import { getXumHome } from "@/common/constants/paths";
 import { VERSION } from "@/version";
+import { log } from "@/node/services/log";
 import type { TelemetryEventPayload, BaseTelemetryProperties } from "@/common/telemetry/payload";
 
 // Default configuration (public keys, safe to commit)
@@ -220,7 +221,7 @@ export class TelemetryService {
       disableGeoip: true,
     });
 
-    console.debug("[TelemetryService] Initialized", { host: DEFAULT_POSTHOG_HOST });
+    log.debug("[TelemetryService] Initialized", { host: DEFAULT_POSTHOG_HOST });
   }
 
   /**

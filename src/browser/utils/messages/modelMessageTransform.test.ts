@@ -4,13 +4,15 @@ import {
   transformModelMessages,
   validateAnthropicCompliance,
   addInterruptedSentinel,
+  agentTransitionNote,
   injectAgentTransition,
   filterEmptyAssistantMessages,
   injectPostCompactionAttachments,
-  stripOrphanedToolCalls,
+  keepSendableParts,
+  coalesceAssistantParts,
 } from "./modelMessageTransform";
 import { MAX_POST_COMPACTION_INJECTION_CHARS } from "@/common/constants/attachments";
-import type { MuxMessage } from "@/common/types/message";
+import type { AgentTransitionRecord, MuxMessage } from "@/common/types/message";
 
 describe("modelMessageTransform", () => {
   describe("transformModelMessages", () => {
@@ -32,7 +34,9 @@ describe("modelMessageTransform", () => {
       expect(result).toEqual(messages);
     });
 
-    it("should split mixed text and tool-call content into ordered segments", () => {
+    // One response goes back as one assistant message: the in-turn request repeated it so, and
+    // the next turn must repeat the same bytes (prompt cache, preserved thinking).
+    it("keeps text after a tool call in its response's message", () => {
       const assistantMsg: AssistantModelMessage = {
         role: "assistant",
         content: [
@@ -53,28 +57,15 @@ describe("modelMessageTransform", () => {
         ],
       };
 
-      const result = transformModelMessages([assistantMsg, toolMsg], "anthropic");
-
-      expect(result).toHaveLength(3);
-      expect(result[0].role).toBe("assistant");
-      expect((result[0] as AssistantModelMessage).content).toEqual([
-        { type: "text", text: "Before" },
-        { type: "tool-call", toolCallId: "call1", toolName: "bash", input: { script: "pwd" } },
-      ]);
-      expect(result[1].role).toBe("tool");
-      expect((result[1] as ToolModelMessage).content[0]).toEqual({
-        type: "tool-result",
-        toolCallId: "call1",
-        toolName: "bash",
-        output: { type: "json", value: { stdout: "/home/user" } },
-      });
-      expect(result[2].role).toBe("assistant");
-      expect((result[2] as AssistantModelMessage).content).toEqual([
-        { type: "text", text: "After" },
-      ]);
+      for (const provider of ["anthropic", "openai"]) {
+        expect(transformModelMessages([assistantMsg, toolMsg], provider)).toEqual([
+          assistantMsg,
+          toolMsg,
+        ]);
+      }
     });
 
-    it("should interleave multiple tool-call groups with their results", () => {
+    it("keeps a response that calls two tools as one message, both results after it", () => {
       const assistantMsg: AssistantModelMessage = {
         role: "assistant",
         content: [
@@ -102,23 +93,10 @@ describe("modelMessageTransform", () => {
         ],
       };
 
-      const result = transformModelMessages([assistantMsg, toolMsg], "anthropic");
-
-      expect(result).toHaveLength(4);
-      expect(result[0].role).toBe("assistant");
-      expect((result[0] as AssistantModelMessage).content).toEqual([
-        { type: "text", text: "Step 1" },
-        { type: "tool-call", toolCallId: "call1", toolName: "bash", input: { script: "pwd" } },
+      expect(transformModelMessages([assistantMsg, toolMsg], "anthropic")).toEqual([
+        assistantMsg,
+        toolMsg,
       ]);
-      expect(result[1].role).toBe("tool");
-      expect((result[1] as ToolModelMessage).content[0]).toMatchObject({ toolCallId: "call1" });
-      expect(result[2].role).toBe("assistant");
-      expect((result[2] as AssistantModelMessage).content).toEqual([
-        { type: "text", text: "Step 2" },
-        { type: "tool-call", toolCallId: "call2", toolName: "bash", input: { script: "ls" } },
-      ]);
-      expect(result[3].role).toBe("tool");
-      expect((result[3] as ToolModelMessage).content[0]).toMatchObject({ toolCallId: "call2" });
     });
 
     it("preserves signed reasoning in assistant messages that contain tool calls when thinking is enabled", () => {
@@ -148,7 +126,7 @@ describe("modelMessageTransform", () => {
       };
 
       const result = transformModelMessages([assistantMsg, toolMsg], "anthropic", {
-        anthropicThinkingEnabled: true,
+        anthropicThinking: "manual",
       });
 
       expect(result).toHaveLength(2);
@@ -158,25 +136,19 @@ describe("modelMessageTransform", () => {
       });
     });
 
-    it("should insert empty reasoning for final assistant message when Anthropic thinking is enabled", () => {
+    it("adds no placeholder thinking to an open turn without thinking", () => {
+      // The SDK drops reasoning without a signature, so a placeholder never reached the wire.
       const messages: ModelMessage[] = [
         { role: "user", content: [{ type: "text", text: "Hello" }] },
         { role: "assistant", content: [{ type: "text", text: "Subagent report text" }] },
         { role: "user", content: [{ type: "text", text: "Continue" }] },
+        { role: "assistant", content: "Partial answer" },
       ];
 
-      const result = transformModelMessages(messages, "anthropic", {
-        anthropicThinkingEnabled: true,
-      });
-
-      // Find last assistant message and ensure it starts with reasoning
-      const lastAssistant = [...result]
-        .reverse()
-        .find((m): m is AssistantModelMessage => m.role === "assistant");
-      expect(lastAssistant).toBeTruthy();
-      expect(Array.isArray(lastAssistant?.content)).toBe(true);
-      if (Array.isArray(lastAssistant?.content)) {
-        expect(lastAssistant.content[0]).toEqual({ type: "reasoning", text: "..." });
+      for (const anthropicThinking of ["manual", "adaptive"] as const) {
+        expect(transformModelMessages(messages, "anthropic", { anthropicThinking })).toEqual(
+          messages
+        );
       }
     });
     it("merges consecutive text-only assistant messages (Anthropic alternation)", () => {
@@ -207,7 +179,9 @@ describe("modelMessageTransform", () => {
       ]);
     });
 
-    it("coalesces 3 consecutive identical no-progress task_await pairs into 1 (keep last pair)", () => {
+    it("keeps every no-progress task_await poll the turn sent", () => {
+      // The turn's steps sent each poll, so the next request repeats each one (prompt-cache
+      // prefix): decision by Thomas Kosiewski, 2026-12-08.
       const input = { task_ids: ["task1"], timeout_secs: 10 };
 
       const assistantMsg1: AssistantModelMessage = {
@@ -272,123 +246,14 @@ describe("modelMessageTransform", () => {
         "anthropic"
       );
 
-      expect(result).toEqual([assistantMsg3, toolMsg3]);
-    });
-
-    it("does not coalesce task_await polls when a later poll returns progress", () => {
-      const input = { task_ids: ["task1"], timeout_secs: 10 };
-
-      const assistantMsg1: AssistantModelMessage = {
-        role: "assistant",
-        content: [{ type: "tool-call", toolCallId: "call1", toolName: "task_await", input }],
-      };
-      const toolMsg1: ToolModelMessage = {
-        role: "tool",
-        content: [
-          {
-            type: "tool-result",
-            toolCallId: "call1",
-            toolName: "task_await",
-            output: {
-              type: "json",
-              value: { results: [{ status: "running", taskId: "task1" }] },
-            },
-          },
-        ],
-      };
-
-      const assistantMsg2: AssistantModelMessage = {
-        role: "assistant",
-        content: [{ type: "tool-call", toolCallId: "call2", toolName: "task_await", input }],
-      };
-      const toolMsg2: ToolModelMessage = {
-        role: "tool",
-        content: [
-          {
-            type: "tool-result",
-            toolCallId: "call2",
-            toolName: "task_await",
-            output: {
-              type: "json",
-              value: { results: [{ status: "running", taskId: "task1" }] },
-            },
-          },
-        ],
-      };
-
-      // Progress: output is non-empty.
-      const assistantMsg3: AssistantModelMessage = {
-        role: "assistant",
-        content: [{ type: "tool-call", toolCallId: "call3", toolName: "task_await", input }],
-      };
-      const toolMsg3: ToolModelMessage = {
-        role: "tool",
-        content: [
-          {
-            type: "tool-result",
-            toolCallId: "call3",
-            toolName: "task_await",
-            output: {
-              type: "json",
-              value: { results: [{ status: "running", taskId: "task1", output: "new output" }] },
-            },
-          },
-        ],
-      };
-
-      const result = transformModelMessages(
-        [assistantMsg1, toolMsg1, assistantMsg2, toolMsg2, assistantMsg3, toolMsg3],
-        "anthropic"
-      );
-
-      // The no-progress polls are coalesced, but the progress poll must remain.
-      expect(result).toEqual([assistantMsg2, toolMsg2, assistantMsg3, toolMsg3]);
-    });
-
-    it("preserves Anthropic tool_use/tool_result adjacency after coalescing task_await polls", () => {
-      const input = { task_ids: ["task1"], timeout_secs: 10 };
-
-      const messages: ModelMessage[] = [
-        {
-          role: "assistant",
-          content: [{ type: "tool-call", toolCallId: "call1", toolName: "task_await", input }],
-        },
-        {
-          role: "tool",
-          content: [
-            {
-              type: "tool-result",
-              toolCallId: "call1",
-              toolName: "task_await",
-              output: {
-                type: "json",
-                value: { results: [{ status: "running", taskId: "task1" }] },
-              },
-            },
-          ],
-        },
-        {
-          role: "assistant",
-          content: [{ type: "tool-call", toolCallId: "call2", toolName: "task_await", input }],
-        },
-        {
-          role: "tool",
-          content: [
-            {
-              type: "tool-result",
-              toolCallId: "call2",
-              toolName: "task_await",
-              output: {
-                type: "json",
-                value: { results: [{ status: "running", taskId: "task1" }] },
-              },
-            },
-          ],
-        },
-      ];
-
-      const result = transformModelMessages(messages, "anthropic");
-      expect(validateAnthropicCompliance(result).valid).toBe(true);
+      expect(result).toEqual([
+        assistantMsg1,
+        toolMsg1,
+        assistantMsg2,
+        toolMsg2,
+        assistantMsg3,
+        toolMsg3,
+      ]);
     });
   });
 
@@ -499,53 +364,42 @@ describe("modelMessageTransform", () => {
       expect((result[0].content as Array<{ type: string; text: string }>)[0].text).toBe("Hello");
     });
 
-    it("should merge two consecutive user messages with newline", () => {
+    // An empty reply between two user rows leaves the request: the rows meet. The earlier row's
+    // text stays its own block, so the next request repeats the block the last one ended with.
+    it("keeps each consecutive user message's text: blocks, items, or one joined text per wire", () => {
       const messages: ModelMessage[] = [
-        {
-          role: "user",
-          content: [{ type: "text", text: "Hello" }],
-        },
-        {
-          role: "user",
-          content: [{ type: "text", text: "World" }],
-        },
+        { role: "user", content: [{ type: "text", text: "First" }] },
+        { role: "user", content: [{ type: "text", text: "Second" }] },
+        { role: "user", content: [{ type: "text", text: "Third" }] },
       ];
 
-      const result = transformModelMessages(messages, "anthropic");
-      expect(result).toHaveLength(1);
-      expect(result[0].role).toBe("user");
-      expect((result[0].content as Array<{ type: string; text: string }>)[0].text).toBe(
-        "Hello\nWorld"
-      );
-    });
-
-    it("should merge three consecutive user messages with newlines", () => {
-      const messages: ModelMessage[] = [
-        {
-          role: "user",
-          content: [{ type: "text", text: "First" }],
-        },
-        {
-          role: "user",
-          content: [{ type: "text", text: "Second" }],
-        },
-        {
-          role: "user",
-          content: [{ type: "text", text: "Third" }],
-        },
-      ];
-
-      const result = transformModelMessages(messages, "anthropic");
-      expect(result).toHaveLength(1);
-      expect(result[0].role).toBe("user");
-      expect((result[0].content as Array<{ type: string; text: string }>)[0].text).toBe(
-        "First\nSecond\nThird"
-      );
+      // A wire whose SDK sends a block per part: one message, each text its own block.
+      for (const provider of ["anthropic", "google", "xai", "bedrock"]) {
+        expect(transformModelMessages(messages, provider)).toEqual([
+          {
+            role: "user",
+            content: [
+              { type: "text", text: "First" },
+              { type: "text", text: "Second" },
+              { type: "text", text: "Third" },
+            ],
+          },
+        ]);
+      }
+      // OpenAI: each its own input item.
+      expect(transformModelMessages(messages, "openai")).toEqual(messages);
+      // A wire whose SDK runs text parts together or sends a lone text as a string, and a custom
+      // OpenAI-compatible provider's own name: one message, the texts joined with a newline.
+      for (const provider of ["deepseek", "ollama", "openrouter", "github-copilot", "my-gateway"]) {
+        expect(transformModelMessages(messages, provider)).toEqual([
+          { role: "user", content: [{ type: "text", text: "First\nSecond\nThird" }] },
+        ]);
+      }
     });
 
     // Text, a PNG, then an SVG inlined as text (inlineSvgAsTextForProvider): the model must see
     // the parts in the order the user attached them.
-    it("keeps each merged message's parts in order, joining text only across the boundary", () => {
+    it("keeps each merged message's parts in order", () => {
       const png = { type: "file" as const, mediaType: "image/png", data: "AAAA" };
       const messages: ModelMessage[] = [
         { role: "user", content: [{ type: "text", text: "Context" }] },
@@ -562,7 +416,8 @@ describe("modelMessageTransform", () => {
         {
           role: "user",
           content: [
-            { type: "text", text: "Context\nRequest" },
+            { type: "text", text: "Context" },
+            { type: "text", text: "Request" },
             png,
             { type: "text", text: "<svg/>" },
             png,
@@ -658,79 +513,6 @@ describe("modelMessageTransform", () => {
       // Non-Anthropic providers: consecutive assistant rows pass through.
       expect(transformModelMessages(messages, "openai")).toEqual(messages);
       expect(transformModelMessages(messages, "google")).toEqual(messages);
-    });
-
-    it("filters empty text parts from both sides of the merge", () => {
-      // History recorded with extended thinking can carry a signed-reasoning
-      // assistant row whose trailing text part is empty; when a synthetic
-      // summary merges into it (replayed with thinking off — reasoning parts
-      // inside mixed rows are preserved), the previous row's empty block must
-      // be dropped too, not just the incoming row's — Anthropic rejects empty
-      // text blocks. The signed reasoning part itself is preserved verbatim.
-      // (With thinking ON the summary row gains a placeholder reasoning part
-      // and is no longer text-only, so this merge does not fire there.)
-      const messages: ModelMessage[] = [
-        { role: "user", content: [{ type: "text", text: "question" }] },
-        {
-          role: "assistant",
-          content: [
-            {
-              type: "reasoning",
-              text: "thinking...",
-              providerOptions: { anthropic: { signature: "sig" } },
-            },
-            { type: "text", text: "" },
-          ],
-        },
-        {
-          role: "assistant",
-          content: [{ type: "text", text: "Summary of the abandoned branch: explored a race." }],
-        },
-      ];
-      const result = transformModelMessages(messages, "anthropic");
-      expect(result).toHaveLength(2);
-      expect(result[1].content).toEqual([
-        {
-          type: "reasoning",
-          text: "thinking...",
-          providerOptions: { anthropic: { signature: "sig" } },
-        },
-        { type: "text", text: "Summary of the abandoned branch: explored a race." },
-      ]);
-    });
-
-    it("filters whitespace-only text from both sides of the merge (r46)", () => {
-      // An interrupted stream can persist a whitespace-only text delta on the
-      // signed-reasoning row; Anthropic rejects text blocks without
-      // non-whitespace content, so a nonzero-length whitespace part must be
-      // dropped like an empty one — from the previous row's parts and from
-      // incoming string content alike.
-      const messages: ModelMessage[] = [
-        { role: "user", content: [{ type: "text", text: "question" }] },
-        {
-          role: "assistant",
-          content: [
-            {
-              type: "reasoning",
-              text: "thinking...",
-              providerOptions: { anthropic: { signature: "sig" } },
-            },
-            { type: "text", text: "  \n" },
-          ],
-        },
-        { role: "assistant", content: "Summary of the abandoned branch: explored a race." },
-        { role: "assistant", content: " \t" },
-      ];
-      const result = transformModelMessages(messages, "anthropic");
-      expect(result).toHaveLength(2);
-      expect(result[1].content).toEqual([
-        {
-          type: "reasoning",
-          text: "thinking...",
-          providerOptions: { anthropic: { signature: "sig" } },
-        },
-        { type: "text", text: "Summary of the abandoned branch: explored a race." },
-      ]);
     });
 
     it("keeps a summary row standalone after a tool-call/tool-result pair", () => {
@@ -919,12 +701,47 @@ describe("modelMessageTransform", () => {
       // No synthetic sentinel should exist
       expect(result.every((msg) => !msg.metadata?.synthetic)).toBe(true);
     });
+
+    it("keeps the sentinel a request already sent after the partial when a user message follows", () => {
+      // A resume sent [CONTINUE] after assistant-1 and its turn left nothing (continueSent);
+      // user-2 came next. The rebuild repeats the block the resume ended with.
+      const messages: MuxMessage[] = [
+        {
+          id: "user-1",
+          role: "user",
+          parts: [{ type: "text", text: "Question" }],
+          metadata: { timestamp: 1000 },
+        },
+        {
+          id: "assistant-1",
+          role: "assistant",
+          parts: [{ type: "text", text: "Starting response..." }],
+          metadata: { timestamp: 2000, partial: true, continueSent: true },
+        },
+        {
+          id: "user-2",
+          role: "user",
+          parts: [{ type: "text", text: "Follow-up question" }],
+          metadata: { timestamp: 3000 },
+        },
+      ];
+
+      const result = addInterruptedSentinel(messages);
+
+      expect(result.map((msg) => msg.id)).toEqual([
+        "user-1",
+        "assistant-1",
+        "interrupted-assistant-1",
+        "user-2",
+      ]);
+      expect(result[2].parts).toEqual([{ type: "text", text: "[CONTINUE]" }]);
+    });
   });
 
   describe("Anthropic preserved thinking blocks", () => {
     // Newer Claude models bind every replayed thinking block to its prefix, so
     // each block must go back as returned: own signature, own position.
-    const thinkingOn = { anthropicThinkingEnabled: true };
+    const thinkingOn = { anthropicThinking: "manual" } as const;
     const sig = (signature: string) => ({ anthropic: { signature } });
 
     function assistantContent(messages: ModelMessage[]) {
@@ -933,6 +750,12 @@ describe("modelMessageTransform", () => {
       );
       expect(assistant).toBeDefined();
       return assistant?.content;
+    }
+
+    /** The first assistant message's parts, coalesced per block (the stage's first pass). */
+    function coalesced(messages: ModelMessage[]) {
+      const content = assistantContent(messages);
+      return Array.isArray(content) ? coalesceAssistantParts(content) : content;
     }
 
     it("joins the streamed deltas of one block but keeps adjacent signed blocks apart", () => {
@@ -953,7 +776,7 @@ describe("modelMessageTransform", () => {
         },
       ];
 
-      expect(assistantContent(transformModelMessages(messages, "anthropic", thinkingOn))).toEqual([
+      expect(coalesced(messages)).toEqual([
         { type: "reasoning", text: "plan", providerOptions: sig("sig-1") },
         { type: "reasoning", text: "check", providerOptions: sig("sig-2") },
         { type: "reasoning", text: "", providerOptions: sig("sig-3") },
@@ -977,12 +800,36 @@ describe("modelMessageTransform", () => {
         },
       ];
 
-      expect(assistantContent(transformModelMessages(messages, "anthropic", thinkingOn))).toEqual([
+      expect(coalesced(messages)).toEqual([
         { type: "reasoning", text: "", providerOptions: redacted },
         { type: "reasoning", text: "", providerOptions: redacted },
         { type: "reasoning", text: "next", providerOptions: sig("sig-1") },
         { type: "text", text: "done" },
       ]);
+    });
+
+    it("keeps the parts of two OpenAI reasoning items apart", () => {
+      const item = (itemId: string, text: string) => ({
+        type: "reasoning" as const,
+        text,
+        providerOptions: { openai: { itemId } },
+      });
+      // The SDK sends one input item per itemId: a fused part would drop rs_1.
+      expect(
+        coalesceAssistantParts([item("rs_1", "a"), item("rs_1", "b"), item("rs_2", "c")])
+      ).toEqual([item("rs_1", "ab"), item("rs_2", "c")]);
+    });
+
+    it("leaves the parts it merges as they were", () => {
+      const parts: AssistantModelMessage["content"] = [
+        { type: "text", text: "a" },
+        { type: "text", text: "b" },
+        { type: "reasoning", text: "c" },
+        { type: "reasoning", text: "d", providerOptions: sig("sig-1") },
+      ];
+      const before = structuredClone(parts);
+      coalesceAssistantParts(parts);
+      expect(parts).toEqual(before);
     });
 
     it("still merges OpenAI reasoning deltas that carry the itemId on the first part", () => {
@@ -1002,7 +849,7 @@ describe("modelMessageTransform", () => {
         },
       ];
 
-      expect(assistantContent(transformModelMessages(messages, "openai"))).toEqual([
+      expect(coalesced(messages)).toEqual([
         {
           type: "reasoning",
           text: "ab",
@@ -1056,16 +903,16 @@ describe("modelMessageTransform", () => {
       }
     });
 
-    it("still moves thinking first when a tool-call message starts with text", () => {
+    it("moves thinking first only for manual thinking, in the open turn's first message", () => {
       // Manual extended thinking requires the final assistant turn to start with thinking.
-      const messages: ModelMessage[] = [
-        { role: "user", content: [{ type: "text", text: "go" }] },
+      // Adaptive thinking has no such rule, and a finished turn goes back as it was sent.
+      const step = (id: string): ModelMessage[] => [
         {
           role: "assistant",
           content: [
             { type: "text", text: "Let me check." },
-            { type: "reasoning", text: "check", providerOptions: sig("sig-1") },
-            { type: "tool-call", toolCallId: "c1", toolName: "bash", input: {} },
+            { type: "reasoning", text: "check", providerOptions: sig(`sig-${id}`) },
+            { type: "tool-call", toolCallId: id, toolName: "bash", input: {} },
           ],
         },
         {
@@ -1073,17 +920,27 @@ describe("modelMessageTransform", () => {
           content: [
             {
               type: "tool-result",
-              toolCallId: "c1",
+              toolCallId: id,
               toolName: "bash",
               output: { type: "text", value: "ok" },
             },
           ],
         },
       ];
+      const messages: ModelMessage[] = [
+        { role: "user", content: [{ type: "text", text: "go" }] },
+        ...step("c1"),
+        { role: "assistant", content: [{ type: "text", text: "done" }] },
+        { role: "user", content: [{ type: "text", text: "again" }] },
+        ...step("c2"),
+      ];
+      const openers = (anthropicThinking: "manual" | "adaptive") =>
+        transformModelMessages(messages, "anthropic", { anthropicThinking }).flatMap((msg) =>
+          msg.role === "assistant" && Array.isArray(msg.content) ? [msg.content[0]?.type] : []
+        );
 
-      expect(
-        assistantContent(transformModelMessages(messages, "anthropic", thinkingOn))?.[0]
-      ).toEqual({ type: "reasoning", text: "check", providerOptions: sig("sig-1") });
+      expect(openers("manual")).toEqual(["text", "text", "reasoning"]);
+      expect(openers("adaptive")).toEqual(["text", "text", "text"]);
     });
   });
 
@@ -1114,33 +971,36 @@ describe("modelMessageTransform", () => {
       ]);
     });
 
-    it("should preserve reasoning parts for Anthropic provider", () => {
+    it("keeps signed reasoning for Anthropic and drops the unsigned run the SDK cannot replay", () => {
+      const signed = {
+        type: "reasoning" as const,
+        text: "Let me think about this...",
+        providerOptions: { anthropic: { signature: "sig" } },
+      };
       const messages: ModelMessage[] = [
+        { role: "user", content: [{ type: "text", text: "Solve this problem" }] },
         {
-          role: "user",
-          content: [{ type: "text", text: "Solve this problem" }],
+          role: "assistant",
+          content: [signed, { type: "text", text: "Here's the solution" }],
         },
+        { role: "user", content: [{ type: "text", text: "And this one?" }] },
         {
           role: "assistant",
           content: [
-            { type: "reasoning", text: "Let me think about this..." },
-            { type: "text", text: "Here's the solution" },
+            { type: "reasoning", text: "Stopped before its signature" },
+            { type: "text", text: "Here's the second" },
           ],
         },
       ];
 
       const result = transformModelMessages(messages, "anthropic");
 
-      // Should have 2 messages, assistant message should have both reasoning and text
-      expect(result).toHaveLength(2);
-      expect(result[1].role).toBe("assistant");
-      const content = (result[1] as AssistantModelMessage).content;
-      expect(Array.isArray(content)).toBe(true);
-      if (Array.isArray(content)) {
-        expect(content).toHaveLength(2);
-        expect(content[0]).toEqual({ type: "reasoning", text: "Let me think about this..." });
-        expect(content[1]).toEqual({ type: "text", text: "Here's the solution" });
-      }
+      expect(result.map((message) => message.content)).toEqual([
+        messages[0].content,
+        [signed, { type: "text", text: "Here's the solution" }],
+        messages[2].content,
+        [{ type: "text", text: "Here's the second" }],
+      ]);
     });
 
     it("should filter out reasoning-only messages for OpenAI", () => {
@@ -1234,20 +1094,38 @@ describe("modelMessageTransform", () => {
         },
       ];
 
-      const result = transformModelMessages(messages, "openai");
-
-      // Should have 2 messages, assistant should keep all reasoning + text (coalesced)
-      expect(result).toHaveLength(2);
-      expect(result[1].role).toBe("assistant");
-      expect((result[1] as AssistantModelMessage).content).toEqual([
-        { type: "reasoning", text: "First, I'll consider...Then, I'll analyze..." },
-        { type: "text", text: "Final answer" },
-      ]);
+      // Every reasoning part and the text stay (coalescing is the sanitize pass's job).
+      expect(transformModelMessages(messages, "openai")).toEqual(messages);
     });
   });
 });
 
-describe("stripOrphanedToolCalls", () => {
+describe("keepSendableParts", () => {
+  const call = (id: string): ModelMessage => ({
+    role: "assistant",
+    content: [{ type: "tool-call", toolCallId: id, toolName: "bash", input: {} }],
+  });
+  const results = (...ids: string[]): ModelMessage => ({
+    role: "tool",
+    content: ids.map((id) => ({
+      type: "tool-result" as const,
+      toolCallId: id,
+      toolName: "bash",
+      output: { type: "text" as const, value: id },
+    })),
+  });
+
+  // Anthropic needs each result in the message right after its call, and the AI SDK throws on
+  // a call whose result comes later: a misplaced pair leaves whole (P-DQ3 A, by position).
+  it("drops a call whose result sits in a later tool message, and that result", () => {
+    const user: ModelMessage = { role: "user", content: [{ type: "text", text: "next" }] };
+    expect(keepSendableParts([call("a"), user, call("b"), results("b", "a")], () => true)).toEqual([
+      user,
+      call("b"),
+      results("b"),
+    ]);
+  });
+
   it("drops tool calls without results and orphaned tool results", () => {
     const messages: ModelMessage[] = [
       { role: "user", content: [{ type: "text", text: "Run it" }] },
@@ -1268,7 +1146,7 @@ describe("stripOrphanedToolCalls", () => {
       },
     ];
 
-    const result = stripOrphanedToolCalls(messages);
+    const result = keepSendableParts(messages, () => true);
 
     expect(result).toHaveLength(1);
     expect(result[0].role).toBe("user");
@@ -1290,7 +1168,7 @@ describe("stripOrphanedToolCalls", () => {
       },
     ];
 
-    const result = stripOrphanedToolCalls(messages);
+    const result = keepSendableParts(messages, () => true);
 
     expect(result).toEqual(messages);
   });
@@ -1311,7 +1189,7 @@ describe("stripOrphanedToolCalls", () => {
       },
     ];
 
-    const result = stripOrphanedToolCalls(messages);
+    const result = keepSendableParts(messages, () => true);
 
     expect(result).toEqual([
       {
@@ -1340,13 +1218,177 @@ describe("stripOrphanedToolCalls", () => {
       },
     ];
 
-    const result = stripOrphanedToolCalls(messages);
+    const result = keepSendableParts(messages, () => true);
 
     expect(result).toEqual(messages);
   });
 });
 
 describe("injectAgentTransition", () => {
+  /**
+   * The rows a request under `agentId` sends, with its own note (agentTransitionNote) after its
+   * newest row, as messagePipeline puts it there.
+   */
+  const injectFor = (
+    messages: MuxMessage[],
+    agentId?: string,
+    toolNames?: string[],
+    planContent?: string,
+    planFilePath?: string
+  ) => {
+    const text = agentTransitionNote(messages, agentId, toolNames, planContent, planFilePath);
+    const rowId = messages.at(-1)?.id;
+    return injectAgentTransition(
+      messages,
+      text === undefined || rowId === undefined || agentId === undefined
+        ? undefined
+        : { rowId, record: { agentId, text } }
+    );
+  };
+  const row = (id: string, role: "user" | "assistant", metadata: MuxMessage["metadata"] = {}) => {
+    const message: MuxMessage = { id, role, parts: [{ type: "text", text: id }], metadata };
+    return message;
+  };
+  const ids = (messages: MuxMessage[]) =>
+    messages.map((message) =>
+      message.metadata?.synthetic === true && message.parts[0]?.type === "text"
+        ? `note: ${message.parts[0].text}`
+        : message.id
+    );
+
+  it("puts each recorded note back right after its row and after that row's [CONTINUE]", () => {
+    const messages = addInterruptedSentinel([
+      row("user-1", "user"),
+      row("plan-reply", "assistant", { agentId: "plan" }),
+      row("user-2", "user", { agentTransition: [{ agentId: "exec", text: "to exec" }] }),
+      row("partial", "assistant", {
+        agentId: "exec",
+        partial: true,
+        agentTransition: [
+          { agentId: "plan", text: "to plan" },
+          { agentId: "exec", text: "back to exec" },
+        ],
+      }),
+    ]);
+
+    expect(ids(injectFor(messages, "exec"))).toEqual([
+      "user-1",
+      "plan-reply",
+      "user-2",
+      "note: to exec",
+      "partial",
+      "note: [CONTINUE]",
+      "note: to plan",
+      "note: back to exec",
+    ]);
+  });
+
+  it("puts each row sent after a row among its notes where it went out", () => {
+    const messages = addInterruptedSentinel([
+      row("user-1", "user"),
+      row("plan-reply", "assistant", { agentId: "plan" }),
+      row("partial", "assistant", {
+        agentId: "plan",
+        partial: true,
+        agentTransition: [
+          { agentId: "exec", text: "to exec" },
+          { agentId: "plan", text: "back to plan" },
+        ],
+      }),
+    ]);
+    const block = (id: string, notes: number) => ({ message: row(id, "user"), notes });
+    const after = new Map([
+      // A count over the notes the row holds (chat.jsonl is untrusted) follows them all.
+      ["partial", [block("first", 0), block("second", 1), block("third", 9)]],
+    ]);
+
+    expect(ids(injectAgentTransition(messages, undefined, after))).toEqual([
+      "user-1",
+      "plan-reply",
+      "partial",
+      "note: [CONTINUE]",
+      "first",
+      "note: to exec",
+      "second",
+      "note: back to plan",
+      "third",
+    ]);
+  });
+
+  it("puts a new note right after the newest row, and switches from the agent a note left", () => {
+    // A turn under exec left no reply row; its note, recorded on its user row, switched to exec.
+    const messages = [
+      row("user-1", "user"),
+      row("plan-reply", "assistant", { agentId: "plan" }),
+      row("user-2", "user", { agentTransition: [{ agentId: "exec", text: "to exec" }] }),
+      row("user-3", "user"),
+    ];
+
+    expect(ids(injectFor(messages, "plan"))).toEqual([
+      "user-1",
+      "plan-reply",
+      "user-2",
+      "note: to exec",
+      "user-3",
+      "note: [Agent switched from exec to plan. Follow plan agent instructions.]",
+    ]);
+    expect(injectFor(messages, "exec")).toEqual(injectAgentTransition(messages));
+  });
+
+  it("puts a switch turn's note right before the user row its send wrote, the user's text last", () => {
+    // user-2's send switched to exec (recorded before it); a resume under plan followed exec's
+    // partial reply (recorded after it); user-3's send switches back to exec.
+    const messages = addInterruptedSentinel([
+      row("user-1", "user"),
+      row("plan-reply", "assistant", { agentId: "plan" }),
+      row("user-2", "user", {
+        agentTransition: [{ agentId: "exec", text: "to exec", before: true }],
+      }),
+      row("partial", "assistant", {
+        agentId: "exec",
+        partial: true,
+        agentTransition: [{ agentId: "plan", text: "to plan" }],
+      }),
+      row("user-3", "user"),
+    ]);
+
+    expect(
+      ids(
+        injectAgentTransition(messages, {
+          rowId: "user-3",
+          record: { agentId: "exec", text: "back to exec", before: true },
+        })
+      )
+    ).toEqual([
+      "user-1",
+      "plan-reply",
+      "note: to exec",
+      "user-2",
+      "partial",
+      "note: to plan",
+      "note: back to exec",
+      "user-3",
+    ]);
+  });
+
+  it("sends no note before any reply or on an assistant-last request, and skips a corrupt record", () => {
+    const beforeReply = [row("user-1", "user"), row("user-2", "user")];
+    expect(injectFor(beforeReply, "exec")).toEqual(beforeReply);
+
+    const corrupt = [
+      row("user-1", "user"),
+      row("plan-reply", "assistant", { agentId: "plan" }),
+      row("user-2", "user", {
+        agentTransition: [42, { agentId: "exec" }] as unknown as AgentTransitionRecord[],
+      }),
+      row("exec-reply", "assistant", {
+        agentId: "exec",
+        agentTransition: "sent note" as unknown as AgentTransitionRecord[],
+      }),
+    ];
+    expect(injectFor(corrupt, "plan")).toEqual(corrupt);
+  });
+
   it("should inject transition message when agent changes", () => {
     const messages: MuxMessage[] = [
       {
@@ -1369,15 +1411,15 @@ describe("injectAgentTransition", () => {
       },
     ];
 
-    const result = injectAgentTransition(messages, "exec");
+    const result = injectFor(messages, "exec");
 
-    // Should have 4 messages: user, assistant, agent-transition, user
+    // Should have 4 messages: user, assistant, user, agent-transition
     expect(result.length).toBe(4);
 
-    // Third message should be agent transition
-    expect(result[2].role).toBe("user");
-    expect(result[2].metadata?.synthetic).toBe(true);
-    expect(result[2].parts[0]).toMatchObject({
+    // The newest row is followed by the agent transition
+    expect(result[3].role).toBe("user");
+    expect(result[3].metadata?.synthetic).toBe(true);
+    expect(result[3].parts[0]).toMatchObject({
       type: "text",
       text: "[Agent switched from plan to exec. Follow exec agent instructions.]",
     });
@@ -1385,10 +1427,10 @@ describe("injectAgentTransition", () => {
     // Original messages should be preserved
     expect(result[0]).toEqual(messages[0]);
     expect(result[1]).toEqual(messages[1]);
-    expect(result[3]).toEqual(messages[2]); // Last user message shifted
+    expect(result[2]).toEqual(messages[2]);
   });
 
-  it("injects the transition before the user prompt, not before a trailing Token Budget warning", () => {
+  it("injects the transition after the newest row, a trailing Token Budget warning included", () => {
     const messages: MuxMessage[] = [
       {
         id: "assistant-1",
@@ -1420,15 +1462,17 @@ describe("injectAgentTransition", () => {
       },
     ];
 
-    const result = injectAgentTransition(messages, "exec");
+    const result = injectFor(messages, "exec");
 
     expect(result.map((message) => message.id)).toEqual([
       "assistant-1",
-      result[1].id,
       "user-1",
       "warning-1",
+      result[3].id,
     ]);
-    expect(result[1].metadata?.synthetic).toBe(true);
+    expect(result[3].parts[0]).toMatchObject({
+      text: "[Agent switched from plan to exec. Follow exec agent instructions.]",
+    });
   });
 
   it("should not inject transition when agent is the same", () => {
@@ -1453,7 +1497,7 @@ describe("injectAgentTransition", () => {
       },
     ];
 
-    const result = injectAgentTransition(messages, "plan");
+    const result = injectFor(messages, "plan");
 
     // Should be unchanged
     expect(result.length).toBe(3);
@@ -1470,7 +1514,7 @@ describe("injectAgentTransition", () => {
       },
     ];
 
-    const result = injectAgentTransition(messages, "exec");
+    const result = injectFor(messages, "exec");
 
     // Should be unchanged (no assistant message to compare)
     expect(result.length).toBe(1);
@@ -1499,7 +1543,7 @@ describe("injectAgentTransition", () => {
       },
     ];
 
-    const result = injectAgentTransition(messages, undefined);
+    const result = injectFor(messages, undefined);
 
     // Should be unchanged
     expect(result.length).toBe(3);
@@ -1516,7 +1560,7 @@ describe("injectAgentTransition", () => {
       },
     ];
 
-    const result = injectAgentTransition(messages, "exec");
+    const result = injectFor(messages, "exec");
 
     // Should be unchanged (no user message to inject before)
     expect(result.length).toBe(1);
@@ -1546,15 +1590,15 @@ describe("injectAgentTransition", () => {
     ];
 
     const toolNames = ["file_read", "bash", "file_edit_replace_string", "web_search"];
-    const result = injectAgentTransition(messages, "exec", toolNames);
+    const result = injectFor(messages, "exec", toolNames);
 
-    // Should have 4 messages: user, assistant, agent-transition, user
+    // Should have 4 messages: user, assistant, user, agent-transition
     expect(result.length).toBe(4);
 
-    // Third message should be agent transition with tool names
-    expect(result[2].role).toBe("user");
-    expect(result[2].metadata?.synthetic).toBe(true);
-    expect(result[2].parts[0]).toMatchObject({
+    // The newest row is followed by the agent transition with tool names
+    expect(result[3].role).toBe("user");
+    expect(result[3].metadata?.synthetic).toBe(true);
+    expect(result[3].parts[0]).toMatchObject({
       type: "text",
       text: "[Agent switched from plan to exec. Follow exec agent instructions. Available tools: file_read, bash, file_edit_replace_string, web_search.]",
     });
@@ -1582,11 +1626,11 @@ describe("injectAgentTransition", () => {
       },
     ];
 
-    const result = injectAgentTransition(messages, "exec");
+    const result = injectFor(messages, "exec");
 
     // Should have 4 messages with transition, but no tool info
     expect(result.length).toBe(4);
-    expect(result[2].parts[0]).toMatchObject({
+    expect(result[3].parts[0]).toMatchObject({
       type: "text",
       text: "[Agent switched from plan to exec. Follow exec agent instructions.]",
     });
@@ -1614,11 +1658,11 @@ describe("injectAgentTransition", () => {
       },
     ];
 
-    const result = injectAgentTransition(messages, "exec", []);
+    const result = injectFor(messages, "exec", []);
 
     // Should have 4 messages with transition, but no tool info (empty array handled gracefully)
     expect(result.length).toBe(4);
-    expect(result[2].parts[0]).toMatchObject({
+    expect(result[3].parts[0]).toMatchObject({
       type: "text",
       text: "[Agent switched from plan to exec. Follow exec agent instructions.]",
     });
@@ -1648,10 +1692,10 @@ describe("injectAgentTransition", () => {
 
     const planContent = "# My Plan\n\n## Step 1\nDo something\n\n## Step 2\nDo more";
     const planFilePath = "~/.mux/plans/demo/ws-123.md";
-    const result = injectAgentTransition(messages, "exec", undefined, planContent, planFilePath);
+    const result = injectFor(messages, "exec", undefined, planContent, planFilePath);
 
     expect(result.length).toBe(4);
-    const transitionMessage = result[2];
+    const transitionMessage = result[3];
     expect(transitionMessage.role).toBe("user");
     expect(transitionMessage.metadata?.synthetic).toBe(true);
 
@@ -1692,10 +1736,10 @@ describe("injectAgentTransition", () => {
     ];
 
     const planContent = "# Old Plan\n\nSome content";
-    const result = injectAgentTransition(messages, "plan", undefined, planContent);
+    const result = injectFor(messages, "plan", undefined, planContent);
 
     expect(result.length).toBe(4);
-    const transitionMessage = result[2];
+    const transitionMessage = result[3];
     const textPart = transitionMessage.parts[0];
     if (textPart.type === "text") {
       expect(textPart.text).toBe(
@@ -1727,10 +1771,10 @@ describe("injectAgentTransition", () => {
       },
     ];
 
-    const result = injectAgentTransition(messages, "exec", undefined, undefined);
+    const result = injectFor(messages, "exec", undefined, undefined);
 
     expect(result.length).toBe(4);
-    const transitionMessage = result[2];
+    const transitionMessage = result[3];
     const textPart = transitionMessage.parts[0];
     if (textPart.type === "text") {
       expect(textPart.text).toBe(
@@ -1764,10 +1808,10 @@ describe("injectAgentTransition", () => {
 
     const toolNames = ["file_read", "bash"];
     const planContent = "# Plan\n\nDo stuff";
-    const result = injectAgentTransition(messages, "exec", toolNames, planContent);
+    const result = injectFor(messages, "exec", toolNames, planContent);
 
     expect(result.length).toBe(4);
-    const textPart = result[2].parts[0];
+    const textPart = result[3].parts[0];
     if (textPart.type === "text") {
       expect(textPart.text).toContain("Available tools: file_read, bash.]");
       expect(textPart.text).toContain("<plan>");
@@ -1880,7 +1924,7 @@ describe("filterEmptyAssistantMessages", () => {
     expect(result2[0].id).toBe("assistant-1");
   });
 
-  it("should filter out assistant messages with only incomplete tool calls (input-available)", () => {
+  it("keeps an assistant message of calls a Stop left running (input-available)", () => {
     const messages: MuxMessage[] = [
       {
         id: "user-1",
@@ -1910,10 +1954,10 @@ describe("filterEmptyAssistantMessages", () => {
       },
     ];
 
-    // Incomplete tool calls are dropped by convertToModelMessages(ignoreIncompleteToolCalls: true),
-    // so we must treat them as empty here to avoid generating an invalid request.
+    // The request answers each running call as interrupted (answerInterruptedToolCalls), so the
+    // row has content to send.
     const result = filterEmptyAssistantMessages(messages, false);
-    expect(result.map((m) => m.id)).toEqual(["user-1", "user-2"]);
+    expect(result.map((m) => m.id)).toEqual(["user-1", "assistant-1", "user-2"]);
   });
 
   it("should preserve assistant messages with completed tool calls (output-available)", () => {
@@ -1994,6 +2038,92 @@ describe("filterEmptyAssistantMessages", () => {
     expect(result2.length).toBe(2);
     expect(result2[1].id).toBe("assistant-1");
     expect(result2[1].metadata?.partial).toBe(true);
+  });
+
+  it("keeps the agent switch notes of a row it drops, after the notes of the row before it", () => {
+    // A resume under exec followed a plan Stop in thinking alone, so its note is recorded on the
+    // partial row; a request with thinking off drops that row but still sends the note.
+    const toPlan = { agentId: "plan", text: "[Agent switched from exec to plan.]" };
+    const toExec = { agentId: "exec", text: "[Agent switched from plan to exec.]" };
+    const messages: MuxMessage[] = [
+      {
+        id: "user-1",
+        role: "user",
+        parts: [{ type: "text", text: "Start the job." }],
+        metadata: { timestamp: 1000, agentTransition: [toPlan] },
+      },
+      {
+        id: "assistant-1",
+        role: "assistant",
+        parts: [{ type: "reasoning", text: "Planning..." }],
+        metadata: { timestamp: 2000, partial: true, agentId: "plan", agentTransition: [toExec] },
+      },
+    ];
+
+    const result = filterEmptyAssistantMessages(messages, false);
+
+    expect(result.map((message) => message.id)).toEqual(["user-1"]);
+    expect(result[0].metadata?.agentTransition).toEqual([toPlan, toExec]);
+    expect(injectAgentTransition(result).map((message) => message.id)).toEqual([
+      "user-1",
+      "agent-transition-user-1-0",
+      "agent-transition-user-1-1",
+    ]);
+    // Request-only: the history row keeps its own record.
+    expect(messages[0].metadata?.agentTransition).toEqual([toPlan]);
+  });
+
+  it("keeps the MCP Apps context blocks a row it drops records, counted after the moved notes", () => {
+    // A resume after a Stop in thinking alone sent its block after the partial row; a request with
+    // thinking off drops that row but still sends the block where it went out.
+    const toPlan = { agentId: "plan", text: "[Agent switched from exec to plan.]" };
+    const toExec = { agentId: "exec", text: "[Agent switched from plan to exec.]" };
+    const messages: MuxMessage[] = [
+      {
+        id: "user-1",
+        role: "user",
+        parts: [{ type: "text", text: "Start the job." }],
+        metadata: {
+          timestamp: 1000,
+          agentTransition: [toPlan],
+          mcpAppContext: { before: "VIEW-1", after: [{ text: "VIEW-2", notes: 1 }] },
+        },
+      },
+      {
+        id: "assistant-1",
+        role: "assistant",
+        parts: [{ type: "reasoning", text: "Planning..." }],
+        metadata: {
+          timestamp: 2000,
+          partial: true,
+          agentTransition: [toExec],
+          mcpAppContext: {
+            after: [
+              { text: "VIEW-3", notes: 0 },
+              { text: "VIEW-4", notes: 1 },
+            ],
+          },
+        },
+      },
+    ];
+
+    const result = filterEmptyAssistantMessages(messages, false);
+
+    expect(result.map((message) => message.id)).toEqual(["user-1"]);
+    expect(result[0].metadata?.agentTransition).toEqual([toPlan, toExec]);
+    expect(result[0].metadata?.mcpAppContext).toEqual({
+      before: "VIEW-1",
+      after: [
+        { text: "VIEW-2", notes: 1 },
+        { text: "VIEW-3", notes: 1 },
+        { text: "VIEW-4", notes: 2 },
+      ],
+    });
+    // Request-only: the history row keeps its own record.
+    expect(messages[0].metadata?.mcpAppContext).toEqual({
+      before: "VIEW-1",
+      after: [{ text: "VIEW-2", notes: 1 }],
+    });
   });
 });
 

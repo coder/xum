@@ -108,24 +108,23 @@ export function reasoningProviderOptionsFromMetadata(
   return sanitizeReasoningReplayMetadata(providerMetadata);
 }
 
+/**
+ * Stream-time accumulation of one reasoning part's replay data (partFold): each namespace of
+ * `incoming` merges field by field into `existing`, so a later partial record (an OpenAI
+ * reasoning-end's encrypted content after its start's itemId) cannot drop fields an earlier one
+ * set. `incoming` is sanitized (sanitizeReasoningReplayMetadata), so each of its keys is a
+ * namespace with a record. A part without replay data yet merges into nothing: the result is a
+ * copy of `incoming`.
+ */
 export function mergeReasoningProviderOptions(
   existing: ReasoningProviderMetadata | undefined,
-  incoming: ReasoningProviderMetadata | undefined
-): ReasoningProviderMetadata | undefined {
-  if (!existing) return incoming;
-  if (!incoming) return existing;
-
-  const merged: ReasoningProviderMetadata = { ...existing };
-
-  if (incoming.anthropic) {
-    merged.anthropic = { ...existing.anthropic, ...incoming.anthropic };
+  incoming: ReasoningProviderMetadata
+): ReasoningProviderMetadata {
+  const merged: Record<string, object | undefined> = { ...existing };
+  for (const [namespace, fields] of Object.entries(incoming)) {
+    merged[namespace] = { ...merged[namespace], ...fields };
   }
-  for (const provider of ["openai", "xai", "google", "googleVertex"] as const) {
-    if (!incoming[provider]) continue;
-    merged[provider] = { ...existing[provider], ...incoming[provider] };
-  }
-
-  return merged;
+  return merged as ReasoningProviderMetadata;
 }
 
 /**
@@ -145,24 +144,21 @@ type ReasoningPartWithReplayMetadata = MuxReasoningPart & {
  * Non-mutating: history objects are reused elsewhere (e.g. debug logging).
  */
 export function attachReasoningReplayMetadata(messages: MuxMessage[]): MuxMessage[] {
-  return messages.map((message) => {
-    if (message.role !== "assistant") return message;
-
-    let changed = false;
-    const parts = message.parts.map((part) => {
+  // Every row is copied: only assistant rows hold reasoning parts, so the others keep their parts.
+  return messages.map((message) => ({
+    ...message,
+    parts: message.parts.map((part) => {
       if (part.type !== "reasoning") return part;
 
       // Sanitize both sources: history rows are unchecked JSON casts, so
       // malformed values must be dropped instead of forwarded to the provider.
-      const legacySignatureValue = nonEmptyString(part.signature);
-      const legacySignature = legacySignatureValue
-        ? { anthropic: { signature: legacySignatureValue } }
-        : undefined;
-      // providerOptions wins over the legacy field when both carry a signature.
-      const replayMetadata = mergeReasoningProviderOptions(
-        legacySignature,
-        sanitizeReasoningReplayMetadata(part.providerOptions)
-      );
+      // The legacy field is read only when providerOptions has nothing: rows of
+      // the oldest builds hold the signature there alone, and the builds that
+      // wrote both fields wrote one stream delta's signature to each.
+      const legacySignature = nonEmptyString(part.signature);
+      const replayMetadata =
+        sanitizeReasoningReplayMetadata(part.providerOptions) ??
+        (legacySignature ? { anthropic: { signature: legacySignature } } : undefined);
       if (!replayMetadata) return part;
 
       // A bare itemId is the interrupted-stream shape: reasoning-end never
@@ -193,16 +189,13 @@ export function attachReasoningReplayMetadata(messages: MuxMessage[]): MuxMessag
       }
       if (Object.keys(replayMetadata).length === 0) return part;
 
-      changed = true;
       const bridged: ReasoningPartWithReplayMetadata = {
         ...part,
         providerMetadata: replayMetadata,
       };
       return bridged;
-    });
-
-    return changed ? { ...message, parts } : message;
-  });
+    }),
+  }));
 }
 
 /** True for a reasoning part that replays `namespace` reasoning data. */

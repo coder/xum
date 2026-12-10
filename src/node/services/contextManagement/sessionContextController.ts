@@ -27,6 +27,7 @@ import type { StreamContextSnapshot, ContextResetReason } from "./types";
 import { CompactionHandler } from "../compactionHandler";
 import { CompactionMonitor } from "../compactionMonitor";
 import { resolveAutoCompactionThreshold } from "@/common/utils/compaction/autoCompactionThreshold";
+import { resolveTokenBudgetCarrySkills } from "@/common/utils/compaction/tokenBudgetCarrySkills";
 import type { ContextManagementDependencies } from "./contextManagementService";
 import type { SessionContextHost } from "./sessionContextHost";
 
@@ -87,14 +88,15 @@ export class SessionContextController {
       (model) => this.autoCompactionThreshold(model)
     );
     this.summarize = new SummarizeStrategy(host, this.continuous);
-    // The threshold is persisted per model (config.json) and resolved once per decision; the
-    // strategy holds no cached copy, so a slider change lands on its next decision.
+    // The threshold (per model) and the skill carry are persisted in config.json and resolved
+    // once per decision; the strategy holds no cached copy, so a change lands on its next one.
     this.tokenBudget = new TokenBudgetStrategy(
       deps,
       host,
       (model) => this.autoCompactionThreshold(model),
       this.compactionHandler,
-      (options) => this.isTokenBudgetActive(options)
+      (options) => this.isTokenBudgetActive(options),
+      () => resolveTokenBudgetCarrySkills(this.deps.config.loadConfigOrDefault().userPreferences)
     );
   }
 
@@ -133,6 +135,11 @@ export class SessionContextController {
   }
   prepareRecovery(input: Parameters<TokenBudgetStrategy["prepareRecovery"]>[0]) {
     return this.tokenBudget.prepareRecovery(input);
+  }
+  prepareContextBudgetSend(
+    ...args: Parameters<TokenBudgetStrategy["prepareContextBudgetSend"]>
+  ): ReturnType<TokenBudgetStrategy["prepareContextBudgetSend"]> {
+    return this.tokenBudget.prepareContextBudgetSend(...args);
   }
   checkFreshRequest(...args: Parameters<TokenBudgetStrategy["checkFreshContextBudget"]>) {
     return this.tokenBudget.checkFreshContextBudget(...args);
@@ -411,28 +418,6 @@ export class SessionContextController {
   }
 
   async beforeSend(input: BeforeSendInput): Promise<BeforeSendOutcome> {
-    if (input.stage === "request") {
-      const prepared = await this.tokenBudget.prepareContextBudgetSend(
-        input.userMessage,
-        input.options
-      );
-      return prepared.success
-        ? {
-            kind: "proceed",
-            prefixRows: prepared.data.prefix,
-            assemblySnapshot: prepared.data.requestAssemblySnapshot,
-          }
-        : { kind: "reject", error: prepared.error };
-    }
-    if (input.stage === "prelude") {
-      const checked = await this.tokenBudget.checkFreshContextBudget(
-        input.userMessage,
-        input.options.model,
-        input.options,
-        input.prefixRows
-      );
-      return checked.success ? { kind: "proceed" } : { kind: "reject", error: checked.error };
-    }
     const modelForStream = input.modelForStream;
     const optionsForStream = input.options;
     const providersConfigForCompaction = this.host.state.providersConfig;

@@ -29,6 +29,8 @@
  *   - VITE_READY_TIMEOUT_MS=60000      # override Vite readiness timeout
  *   - ELECTRON_DEBUG_PORT=9223         # override picked Electron remote debugging port
  *   - ELECTRON_DEBUG_PORT=0            # disable Electron remote debugging port entirely
+ *   - XUM_SERVER_PORT=<port>           # pin the API server port (default 0: a free one, so a
+ *                                       config.json apiServerPort cannot collide)
  *   - XUM_ENABLE_TUTORIALS_IN_SANDBOX=1 # re-enable tutorials inside the sandbox
  *   - MAKE=gmake                       # override make binary
  */

@@ -633,6 +633,57 @@ describe("ProvidersSection", () => {
     });
   });
 
+  const ANTHROPIC: ProvidersConfigMap = {
+    anthropic: { apiKeySet: true, isEnabled: true, isConfigured: true },
+  };
+
+  test.each([
+    { name: "off (stores false)", initial: undefined, checked: true, persisted: false },
+    { name: "on (removes the key)", initial: false, checked: false, persisted: "" },
+  ])("persists prompt cache keep-warm when toggled $name", async (testCase) => {
+    const view = renderProvidersSection(ANTHROPIC);
+    view.providersConfig.anthropic.cacheKeepWarm = testCase.initial;
+    const anthropicButton = await view.findByRole("button", { name: /^Anthropic\b/ });
+    fireEvent.click(anthropicButton);
+
+    const keepWarm = within(getProviderCard(anthropicButton)).getByRole("switch", {
+      name: "Keep prompt cache warm",
+    });
+    expect(keepWarm.getAttribute("aria-checked")).toBe(String(testCase.checked));
+
+    fireEvent.click(keepWarm);
+
+    await waitFor(() => {
+      expect(view.setProviderConfig).toHaveBeenCalledWith({
+        provider: "anthropic",
+        keyPath: ["cacheKeepWarm"],
+        value: testCase.persisted,
+      });
+    });
+  });
+
+  test("keeps prompt cache keep-warm on and resyncs when turning it off fails to persist", async () => {
+    const view = renderProvidersSection(ANTHROPIC);
+    view.setProviderConfig.mockImplementationOnce(() =>
+      Promise.resolve({ success: false as const, error: "write failed" })
+    );
+    const anthropicButton = await view.findByRole("button", { name: /^Anthropic\b/ });
+    fireEvent.click(anthropicButton);
+
+    fireEvent.click(
+      within(getProviderCard(anthropicButton)).getByRole("switch", {
+        name: "Keep prompt cache warm",
+      })
+    );
+
+    await waitFor(() => {
+      expect(providersRefreshMock).toHaveBeenCalled();
+    });
+    expect(updateOptimisticallyMock).not.toHaveBeenCalledWith("anthropic", {
+      cacheKeepWarm: false,
+    });
+  });
+
   test("shows the OpenAI WebSocket transport toggle when Codex OAuth is the active default", async () => {
     const view = renderProvidersSection();
     view.providersConfig.openai.codexOauthSet = true;
@@ -932,6 +983,36 @@ describe("ProvidersSection", () => {
     );
     expect(await view.findByText("Saving model routing failed: connection lost")).toBeTruthy();
     expect(providersRefreshMock).toHaveBeenCalledTimes(1);
+  });
+
+  test("a catalog load that some providers failed shows which ones", async () => {
+    const providersConfig = createProvidersConfig();
+    providersConfig.coder = {
+      apiKeySet: false,
+      isEnabled: true,
+      isConfigured: true,
+      deploymentUrl: "https://coder.example.com",
+      coderOauthSet: true,
+    };
+    providersConfigMock = providersConfig;
+    const client = setupSettingsStory({ providersConfig: {} });
+    patchProviderMethods(client, providersConfig);
+    // #5659: the load succeeds when only some providers fail.
+    const warning = "Model discovery failed for AI Gateway providers: openai (HTTP 502).";
+    (client as unknown as Record<string, unknown>).coderOauth = {
+      refreshModels: () => Promise.resolve({ success: true as const, data: { warning } }),
+    };
+    const view = render(
+      <SettingsSectionStory setup={() => client}>
+        <ProvidersSection />
+      </SettingsSectionStory>
+    );
+
+    fireEvent.click(await view.findByRole("button", { name: /^Coder/ }));
+    fireEvent.click(await view.findByRole("button", { name: "Load model catalog" }));
+
+    expect(await view.findByText(warning)).toBeTruthy();
+    expect(view.queryByText(/Model catalog refresh failed/)).toBeNull();
   });
 
   test("startCoderLogin hint launches the Coder OAuth flow against the configured deployment", async () => {

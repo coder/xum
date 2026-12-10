@@ -1,5 +1,6 @@
 // For more info, see https://github.com/storybookjs/eslint-plugin-storybook#configuration-flat-config-format
 import storybook from "eslint-plugin-storybook";
+import oracles from "@tanstack/eslint-plugin-oracles";
 
 import js from "@eslint/js";
 import { defineConfig } from "eslint/config";
@@ -610,6 +611,61 @@ export default defineConfig([
     },
   },
   {
+    // Backend code logs through `log` from @/node/services/log (log.debug for noisy output), which
+    // writes the log file and the Logs panel as well as the console. ACP talks over stdio and owns
+    // its console; log.ts is the sink itself.
+    files: ["src/node/**/*.ts"],
+    ignores: [
+      "**/*.test.ts",
+      "**/*.testHarness.ts",
+      "**/*.testChild.ts",
+      "**/*.raceChild.ts",
+      "**/*.nodeFixture.ts",
+      "src/node/acp/**",
+      "src/node/services/log.ts",
+    ],
+    rules: {
+      "no-console": "error",
+    },
+  },
+  {
+    // UI icons are SVG, never emoji (local/no-emoji-in-jsx). EmojiIcon owns the emoji-to-SVG map.
+    files: ["src/browser/**/*.tsx", "vscode/src/webview/**/*.tsx"],
+    ignores: [
+      "**/*.test.tsx",
+      "**/*.stories.tsx",
+      "src/browser/stories/**",
+      "src/**/*StoryUtils.tsx",
+      "src/browser/components/icons/EmojiIcon/EmojiIcon.tsx",
+    ],
+    rules: {
+      "local/no-emoji-in-jsx": "error",
+    },
+  },
+  {
+    // Tests use a real HistoryService (local/no-history-service-double).
+    files: ["**/*.test.ts", "**/*.test.tsx", "**/*.testHarness.ts", "tests/**/*.ts"],
+    rules: {
+      "local/no-history-service-double": "error",
+    },
+  },
+  {
+    // Every raw HTML sink names its sanitizer or trust boundary (local/require-html-sink-audit).
+    files: ["src/**/*.{ts,tsx}", "vscode/src/**/*.{ts,tsx}"],
+    ignores: [
+      "**/*.test.ts",
+      "**/*.test.tsx",
+      "**/*.stories.ts",
+      "**/*.stories.tsx",
+      "src/browser/stories/**",
+      "**/*.testHarness.ts",
+      "**/*.hostProof.ts",
+    ],
+    rules: {
+      "local/require-html-sink-audit": "error",
+    },
+  },
+  {
     // Agent-loop files get host access from Effect services, not by an import (agent loop
     // refactor, phase 1). The allow map is today's debt: later phases only remove entries, and
     // scripts/noHostImports.test.ts freezes it.
@@ -1187,4 +1243,9 @@ export default defineConfig([
     },
   },
   ...storybook.configs["flat/recommended"],
+  // Oracle files (tests/oracles/*.oracle.ts, @tanstack/oracles): the rules that report an oracle
+  // that passes without enforcing its law. Inline disables have no effect in oracle files.
+  oracles.configs.recommended,
+  // State probes in production source must keep the one form the production build strips.
+  oracles.configs.production,
 ]);

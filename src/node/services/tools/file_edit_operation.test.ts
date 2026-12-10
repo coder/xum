@@ -2,6 +2,7 @@ import { describe, test, expect, jest } from "@jest/globals";
 import * as fs from "fs/promises";
 import * as path from "path";
 import { executeFileEditOperation } from "./file_edit_operation";
+import { MAX_FILE_SIZE } from "./fileCommon";
 import type { Runtime } from "@/node/runtime/Runtime";
 import { LocalRuntime } from "@/node/runtime/LocalRuntime";
 
@@ -72,6 +73,74 @@ describe("executeFileEditOperation", () => {
     if (normalizeCallForFilePath) {
       expect(normalizeCallForFilePath.basePath).toBe(testCwd);
     }
+  });
+
+  test("returns an error result when the locked edit rejects with a non-runtime error", async () => {
+    // A spawn that throws (Node refuses some command strings) rejects the locked edit with a
+    // TypeError, which is no RuntimeError; the pipeline must still answer with a result.
+    const mockRuntime = {
+      stat: jest.fn<() => Promise<never>>().mockRejectedValue(new TypeError("spawn refused")),
+      normalizePath: jest.fn<(targetPath: string, basePath: string) => string>(
+        (targetPath: string, basePath: string) =>
+          targetPath === "." ? basePath : `${basePath}/${targetPath}`
+      ),
+    } as unknown as Runtime;
+
+    const result = await executeFileEditOperation({
+      config: {
+        sessionLocks: nodeSessionLocks,
+        cwd: "/remote/workspace/dir",
+        runtime: mockRuntime,
+        runtimeTempDir: "/tmp",
+        ...getTestDeps(),
+      },
+      filePath: "file.txt",
+      operation: () => ({ success: true, newContent: "", metadata: {} }),
+    });
+
+    expect(result.success).toBe(false);
+  });
+});
+
+describe("executeFileEditOperation size cap", () => {
+  test("refuses a file that grew past the cap after its stat, editing and writing nothing", async () => {
+    const grown = new Uint8Array(MAX_FILE_SIZE + 1).fill(0x0d);
+    const writeFile = jest.fn();
+    const operation = jest.fn(() => ({ success: false as const, error: "edited" }));
+    const runtime = {
+      stat: jest
+        .fn<() => Promise<{ size: number; modifiedTime: Date; isDirectory: boolean }>>()
+        .mockResolvedValue({ size: 100, modifiedTime: new Date(), isDirectory: false }),
+      readFile: jest.fn<() => ReadableStream<Uint8Array>>(
+        () =>
+          new ReadableStream<Uint8Array>({
+            start(controller) {
+              controller.enqueue(grown);
+              controller.close();
+            },
+          })
+      ),
+      writeFile,
+      normalizePath: jest.fn<(targetPath: string, basePath: string) => string>((targetPath) =>
+        targetPath.startsWith("/") ? targetPath : `/workspace/${targetPath}`
+      ),
+    } as unknown as Runtime;
+
+    const result = await executeFileEditOperation({
+      config: {
+        sessionLocks: nodeSessionLocks,
+        cwd: "/workspace",
+        runtime,
+        runtimeTempDir: "/tmp",
+        ...getTestDeps(),
+      },
+      filePath: "grown.txt",
+      operation,
+    });
+
+    expect(result.success).toBe(false);
+    expect(operation).not.toHaveBeenCalled();
+    expect(writeFile).not.toHaveBeenCalled();
   });
 });
 

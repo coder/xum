@@ -1,7 +1,10 @@
 import { describe, expect, it } from "@jest/globals";
 import type { FilePart, ImagePart, ModelMessage, TextPart, ToolResultPart } from "ai";
 import sharp from "sharp";
-import { MAX_EXTRACTED_TOOL_MEDIA_PARTS_PER_REQUEST } from "@/common/constants/imageAttachments";
+import {
+  MAX_EXTRACTED_TOOL_MEDIA_PARTS_PER_REQUEST,
+  TOOL_MEDIA_EVICTION_BLOCK,
+} from "@/common/constants/imageAttachments";
 import { expectContentOutputValue } from "./testToolOutputHelpers";
 import { extractToolMediaAsUserMessagesFromModelMessages } from "./extractToolMediaAsUserMessagesFromModelMessages";
 
@@ -506,14 +509,14 @@ describe("toolResultAttachments (via extractToolMediaAsUserMessagesFromModelMess
 
     const result = await extractToolCall("mcp__shots__take", {}, { type: "content", value });
     expect(result.messages).toHaveLength(3);
-    // 1 summary + capped inlined attachments + 1 omission placeholder.
-    expect(result.synthetic).toHaveLength(2 + MAX_EXTRACTED_TOOL_MEDIA_PARTS_PER_REQUEST);
+    // 1 summary + inlined attachments past one evicted block + 1 omission placeholder.
+    expect(result.synthetic).toHaveLength(2 + total - TOOL_MEDIA_EVICTION_BLOCK);
     const text = JSON.stringify(result.synthetic);
     expect(text).toContain(`[Attached ${total} attachment(s) from tool output]`);
-    expect(text).toContain("2 extracted media attachment(s) omitted");
+    expect(text).toContain(`${TOOL_MEDIA_EVICTION_BLOCK} extracted media attachment(s) omitted`);
     expect(text).not.toContain("marker-00");
-    expect(text).not.toContain("marker-01");
-    expect(text).toContain("marker-02");
+    expect(text).not.toContain(`marker-${TOOL_MEDIA_EVICTION_BLOCK - 1}`);
+    expect(text).toContain(`marker-${TOOL_MEDIA_EVICTION_BLOCK}`);
     expect(text).toContain(`marker-${total - 1}`);
 
     // The rewritten TOOL OUTPUT coalesces the per-item placeholders too (r29
@@ -558,13 +561,13 @@ describe("toolResultAttachments (via extractToolMediaAsUserMessagesFromModelMess
     expect(outputJson).not.toContain("[Attachment attached");
     expect(outputJson.split("placeholders coalesced").length - 1).toBe(1);
     expect(outputJson).toContain(`${total} attachments attached from tool output`);
-    // Newest attachments still ride in the synthetic message; the two oldest
-    // were omitted by the request-wide cap.
+    // Newest attachments still ride in the synthetic message; one block of
+    // the oldest was omitted by the request-wide cap.
     const syntheticJson = JSON.stringify(result.synthetic);
-    expect(syntheticJson).toContain("rec-02");
+    expect(syntheticJson).toContain(`rec-${TOOL_MEDIA_EVICTION_BLOCK}`);
     expect(syntheticJson).toContain(`rec-${total - 1}`);
     expect(syntheticJson).not.toContain("rec-00");
-    expect(syntheticJson).not.toContain("rec-01");
+    expect(syntheticJson).not.toContain(`rec-${TOOL_MEDIA_EVICTION_BLOCK - 1}`);
   });
 
   it("coalesces placeholders when dedup leaves excess without any cap omission", async () => {
@@ -622,9 +625,11 @@ describe("toolResultAttachments (via extractToolMediaAsUserMessagesFromModelMess
     const outputJson = JSON.stringify(result.output);
     expect(outputJson).not.toContain("[Attachment attached");
     expect(outputJson).toContain(`${total} attachments attached from tool output`);
-    // The newest attachments survive the cap; the two oldest were omitted.
+    // The newest attachments survive the cap; one block of the oldest was omitted.
     const syntheticJson = JSON.stringify(result.synthetic);
-    expect(syntheticJson).toContain("2 extracted media attachment(s) omitted");
+    expect(syntheticJson).toContain(
+      `${TOOL_MEDIA_EVICTION_BLOCK} extracted media attachment(s) omitted`
+    );
     expect(syntheticJson).not.toContain("deep-00");
     expect(syntheticJson).toContain(`deep-${total - 1}`);
   });
@@ -781,9 +786,9 @@ describe("toolResultAttachments (via extractToolMediaAsUserMessagesFromModelMess
     );
     expect(text?.type).toBe("text");
     if (text?.type !== "text") return;
-    expect(text.text).toContain("<user_pasted_mux_plan_review>");
-    expect(text.text).toContain("</user_pasted_mux_plan_review>");
-    expect(text.text).toContain("<user_pasted_mux_agent_message>");
+    expect(text.text).toContain("<quoted_mux_plan_review>");
+    expect(text.text).toContain("</quoted_mux_plan_review>");
+    expect(text.text).toContain("<quoted_mux_agent_message>");
     expect(text.text).not.toContain("<mux_plan_review>");
     expect(text.text).not.toContain("<mux_agent_message>");
     // Longest run inside is 4 backticks, so the fence is 5 and the body cannot close it.

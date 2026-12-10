@@ -227,6 +227,7 @@ export function createSubagentReportMessage(
     title: string;
     reportMarkdown: string;
     status?: "in_progress" | "completed";
+    lateAfter?: string;
     model?: string;
     thinkingLevel?: ThinkingLevel;
     structuredOutput?: unknown;
@@ -240,6 +241,7 @@ export function createSubagentReportMessage(
       status: opts.status ?? "completed",
       title: opts.title,
       reportMarkdown: opts.reportMarkdown,
+      ...(opts.lateAfter !== undefined ? { lateAfter: opts.lateAfter } : {}),
       ...(opts.model !== undefined ? { model: opts.model } : {}),
       ...(opts.thinkingLevel !== undefined ? { thinkingLevel: opts.thinkingLevel } : {}),
       ...(opts.structuredOutput !== undefined ? { structuredOutput: opts.structuredOutput } : {}),

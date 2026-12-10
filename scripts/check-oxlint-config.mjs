@@ -26,6 +26,10 @@ export const INTENTIONAL_GAPS = new Map([
   ["local/no-required-member-typeof-guard", "needs the TypeScript checker, which JS plugins lack"],
   ["no-unsafe-optional-chaining", "oxlint looks through `as` casts and reports ~40 accepted sites"],
   ["typescript/no-inferrable-types", "oxlint also reports defaulted literal-typed parameters"],
+  [
+    "oracle/no-oracle-disable",
+    "oxlint's JS plugin API has no sourceCode.getInlineConfigNodes, which the rule reads",
+  ],
 ]);
 
 const SEVERITIES = { 0: "off", 1: "warn", 2: "error", off: "off", warn: "warn", error: "error" };

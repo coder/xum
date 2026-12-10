@@ -56,36 +56,32 @@ export function isGeminiFlashThinkingLevelModelName(modelName: string): boolean 
       !normalized.startsWith("gemini-3.5-flash-lite")) ||
     (normalized.startsWith("gemini-3.6-flash") &&
       !normalized.startsWith("gemini-3.6-flash-lite")) ||
-    (normalized.startsWith("gemini-3.7-flash") &&
-      !normalized.startsWith("gemini-3.7-flash-lite")) ||
     isGeminiFlashMinimalRejectingModelName(normalized)
   );
 }
 
 /**
  * True for Gemini Flash thinking-level models that reject `thinkingLevel: "minimal"`.
- * Gemini 3.8 Flash only accepts low/medium/high; sending MINIMAL returns an API
- * validation error ("Thinking level MINIMAL is not supported for this model"), so Xum
- * cannot expose "off" for it the way it does for 3–3.7 Flash.
+ * Gemini 3.7 Flash and 3.8 Flash only accept low/medium/high; sending MINIMAL returns an
+ * API validation error ("Thinking level MINIMAL is not supported for this model"; the
+ * Gemini 3.7 Flash model page: "`minimal` is not supported and returns an error"), so Xum
+ * cannot expose "off" for them the way it does for 3–3.6 Flash.
  * @param modelName Provider model ID without the provider prefix.
  */
 export function isGeminiFlashMinimalRejectingModelName(modelName: string): boolean {
-  const normalized = modelName.trim().toLowerCase();
-  return (
-    normalized.startsWith("gemini-3.8-flash") && !normalized.startsWith("gemini-3.8-flash-lite")
-  );
+  return /^gemini-3\.[78]-flash(?!-lite)/.test(modelName.trim().toLowerCase());
 }
 
 /**
  * True for Gemini models with no minimal thinking level, so Xum cannot expose "off":
- * Gemini 3.8 Flash (rejects minimal) and Gemini 4 Argon, Carbon and Neon (document no
- * minimal level; Carbon and Neon return HTTP 400 for minimal).
+ * Gemini 3.7 and 3.8 Flash (reject minimal) and Gemini 4 Argon, Carbon, Neon and Hydrogen (document
+ * no minimal level; Carbon, Neon and Hydrogen return HTTP 400 for minimal).
  * @param modelName Provider model ID without the provider prefix.
  */
 export function isGeminiNoOffModelName(modelName: string): boolean {
   return (
     isGeminiFlashMinimalRejectingModelName(modelName) ||
-    /^gemini-4-(?:argon|carbon|neon)/.test(modelName.trim().toLowerCase())
+    /^gemini-4-(?:argon|carbon|neon|hydrogen)/.test(modelName.trim().toLowerCase())
   );
 }
 
@@ -106,7 +102,7 @@ function geminiNoOffPolicy(modelName: string): ThinkingPolicy {
  * - openai:gpt-6-luna → ["off", "low", "medium", "high", "xhigh", "max"] (6 levels)
  * - openai:gpt-5.6 / -sol / -terra / -luna → ["off", "low", "medium", "high", "xhigh", "max"]
  * - Gemini 3.8 Flash / Gemini 4 Argon / Carbon → ["low", "medium", "high"] (no minimal, so no "off")
- * - Gemini 4 Neon → ["low", "medium", "high", "xhigh"] (native XHIGH, no minimal)
+ * - Gemini 4 Neon / Hydrogen → ["low", "medium", "high", "xhigh"] (native XHIGH, no minimal)
  * - Older Gemini Flash chat variants → ["off", "low", "medium", "high"]
  * - gemini-3 Pro variants → ["low", "high"] (thinking level only)
  * - xai:grok-4.7 / xai:grok-4.6 → ["low", "medium", "high", "xhigh"] (reasoning cannot be disabled)
@@ -145,6 +141,17 @@ const ALWAYS_ON_FIVE_LEVEL_MODELS = [
   isMuseWonderModel,
 ];
 
+/**
+ * Levels of a model that cannot turn thinking off. Claude Mythos Preview's effort ladder has
+ * max and no xhigh (the effort docs), so it offers four levels rather than an xhigh that would
+ * send what max sends.
+ */
+function alwaysOnPolicy(modelString: string): ThinkingPolicy {
+  return anthropicRejectsDisabledThinking(modelString) && !anthropicSupportsNativeXhigh(modelString)
+    ? ["low", "medium", "high", "max"]
+    : ["low", "medium", "high", "xhigh", "max"];
+}
+
 const DEFAULT_THINKING_POLICY: ThinkingPolicy = ["off", "low", "medium", "high"];
 
 /**
@@ -170,7 +177,7 @@ function getExplicitThinkingPolicy(modelString: string): ThinkingPolicy | null {
   // API rejects `thinking: { type: "disabled" }` and always thinks (adaptive by
   // default) — so "off" is not offered and requests for it clamp up to "low".
   if (ALWAYS_ON_FIVE_LEVEL_MODELS.some((matches) => matches(modelString))) {
-    return ["low", "medium", "high", "xhigh", "max"];
+    return alwaysOnPolicy(modelString);
   }
 
   // Opus 4.7+ supports all 6 levels: xhigh is a native API effort level distinct from max.
@@ -191,8 +198,8 @@ function getExplicitThinkingPolicy(modelString: string): ThinkingPolicy | null {
     return ["off", "low", "medium", "high", "xhigh", "max"];
   }
 
-  // Gemini 3.8 Flash and Gemini 4 Argon/Carbon/Neon have no "minimal" level, so thinking cannot be
-  // disabled; "off" clamps to "low". Neon alone adds a native XHIGH level.
+  // Gemini 3.7/3.8 Flash and Gemini 4 Argon/Carbon/Neon/Hydrogen have no "minimal" level, so thinking
+  // cannot be disabled; "off" clamps to "low". Neon and Hydrogen add a native XHIGH level.
   if (isGeminiNoOffModelName(withoutProviderNamespace)) {
     return geminiNoOffPolicy(withoutProviderNamespace);
   }
@@ -363,8 +370,8 @@ export function resolveEffectiveThinkingLevel(
   const capabilityModel = resolveModelForMetadata(modelString, providersConfig ?? null);
   // Gemini 3.8 Flash rejects "minimal" and GPT-6 Astra rejects "none", so an
   // unset/"off" level must clamp here too; otherwise the tracked level would say
-  // "off" while the adapter sends "low". Gemini 4 Argon, Carbon and Neon have no "off" either: an
-  // unclamped "off" sends no thinkingConfig and the model thinks at its own default.
+  // "off" while the adapter sends "low". Gemini 4 Argon, Carbon, Neon and Hydrogen have no "off"
+  // either: an unclamped "off" sends no thinkingConfig and the model thinks at its own default.
   return ALWAYS_ON_FIVE_LEVEL_MODELS.some((matches) => matches(capabilityModel)) ||
     isGlm53Model(capabilityModel) ||
     isGeminiNoOffModelName(stripModelProviderPrefixes(capabilityModel))

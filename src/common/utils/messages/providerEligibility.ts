@@ -23,29 +23,31 @@ export function hasProviderReplayableContent(
     return false;
   }
 
-  const hasContent = message.parts.some((part) => {
-    if (part.type === "text") {
-      return part.text.trim().length > 0;
-    }
-
-    if (part.type === "reasoning") {
-      return false;
-    }
-
-    // Incomplete tool calls are dropped by convertToModelMessages with
-    // ignoreIncompleteToolCalls, so they must not make an empty assistant turn replayable.
-    if (part.type === "dynamic-tool") {
-      return part.state === "output-available";
-    }
-
-    return true;
-  });
-
-  if (hasContent) {
+  if (message.parts.some(isSentAssistantContent)) {
     return true;
   }
 
   return options.preserveReasoningOnly === true
     ? message.parts.some((part) => part.type === "reasoning")
     : false;
+}
+
+/** Whether an assistant part goes out as content of its own (reasoning only rides along). */
+function isSentAssistantContent(part: MuxMessage["parts"][number]): boolean {
+  if (part.type === "text") {
+    return part.text.trim().length > 0;
+  }
+
+  if (part.type === "reasoning") {
+    return false;
+  }
+
+  // A call left running (a Stop while it ran) goes out with an "interrupted" result
+  // (answerInterruptedToolCalls); a part no request can answer is dropped, so it must not make
+  // an empty assistant turn replayable.
+  if (part.type === "dynamic-tool") {
+    return part.state === "output-available" || part.state === "input-available";
+  }
+
+  return true;
 }

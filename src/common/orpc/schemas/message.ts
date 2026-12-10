@@ -52,6 +52,13 @@ const MuxToolPartBase = z.object({
   workflowRun: WorkflowRunToolAttachmentSchema.optional(),
   // Host-authored display data must not enter the model-visible output.
   mcpServer: MCPToolCallDisplaySchema.optional().catch(undefined),
+  // An Anthropic server tool (native web search) stored as the API returned it, ciphertext
+  // included, so history replays it natively (src/node/utils/messages/anthropicServerToolReplay.ts).
+  // On a call still waiting for its result, it marks the search open.
+  providerExecuted: z.literal(true).optional().catch(undefined),
+  // Its result opened the next step's response (the API deferred the search past a parallel
+  // client call), so the request sends it there (placeDeferredServerToolResults).
+  deferredResult: z.literal(true).optional().catch(undefined),
 });
 
 /**
@@ -101,6 +108,15 @@ const DynamicToolPartAvailableSchema = MuxToolPartBase.extend({
   // so the transcript never shows them. The request build attaches them again: see
   // readModelOnlyToolNotifications.
   modelOnlyNotifications: z.array(z.string()).optional().catch(undefined),
+  // Set when the tool threw: the error text the in-turn result sent the model (the AI SDK's
+  // error-text output). `output` keeps the transcript's { success: false, error } form; the
+  // request build sends this instead, so the next turn repeats the bytes the turn sent.
+  errorText: z.string().optional().catch(undefined),
+  // A native web search the API failed, its error in `errorText`: the request build sends it
+  // as the provider-executed error it was (anthropicServerToolReplay). Not `providerExecuted`:
+  // builds before it hand that part's `output` to the AI SDK's result conversion, which throws
+  // on the error object, and read this part as the client tool pair they store themselves.
+  nativeServerToolError: z.literal(true).optional().catch(undefined),
   nestedCalls: z.array(NestedToolCallSchema).optional(),
 });
 const DynamicToolPartRedactedSchema = MuxToolPartBase.extend({
@@ -247,6 +263,8 @@ export const MuxMessageSchema = z.object({
         .array(z.object({ pluginId: z.string(), text: z.string() }))
         .optional()
         .catch(undefined),
+      // A resume's [CONTINUE] record (MuxMetadata.continueSent); corrupt degrades to none.
+      continueSent: z.literal(true).optional().catch(undefined),
       // Anthropic thinking-signature repair receipt (see MuxMetadata.anthropicThinkingReplay).
       anthropicThinkingReplay: z.literal("off").optional().catch(undefined),
       // A corrupt point degrades to the strip-all receipt, which is always valid.

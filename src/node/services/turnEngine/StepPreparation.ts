@@ -43,6 +43,7 @@ import type { HistoryService } from "@/node/services/historyService";
 import type { ContinuousPrefixSwap } from "@/node/services/continuousCompactionJournal";
 import { log } from "@/node/services/log";
 import { formatSendMessageError } from "@/node/services/utils/sendMessageError";
+import { dropWhitespaceOnlyAssistantText } from "@/node/services/messagePipeline";
 import type {
   ActiveTurnThinkingOverride,
   RebuildFirstStepForThinkingLevel,
@@ -66,19 +67,28 @@ export type { StepMessageTracker } from "@/node/services/turnEngine/types";
 /**
  * Same-turn message transforms applied before every provider step: strip workflow run records
  * and redact binary-like strings in same-turn tool results (history-level redaction in
- * applyToolOutputRedaction can't see these), neutralize protocol-envelope lookalikes in same-turn tool inputs/results
+ * applyToolOutputRedaction can't see these), drop whitespace-only assistant text as the rebuild
+ * does (dropWhitespaceOnlyAssistantText), neutralize protocol-envelope lookalikes in same-turn tool inputs/results
  * (messagePipeline's neutralizer only sees persisted history), blank the inputs of calls the
  * SDK rejected as invalid (same-turn and history), then extract supported
  * attachments out of tool-result JSON so providers don't treat them as text. Idempotent on an
  * already-transformed prefix. The settled-step budget floor reuses it so it measures exactly the
  * request the next step's preflight will check. Native tool_reference dedupe is NOT part of
  * this transform: it must run after a prefix swap (see prepareStep), which replaces the prefix
- * the projection is decided against.
+ * the projection is decided against. Messages from `ownFrom` on are the turn's own step output,
+ * which the envelope rename labels as the model's (neutralizeAgentEnvelopeLookalikesInModelToolParts);
+ * by default there is none.
  */
-export function transformStepMessages(messages: ModelMessage[]): Promise<ModelMessage[]> {
+export function transformStepMessages(
+  messages: ModelMessage[],
+  ownFrom = messages.length
+): Promise<ModelMessage[]> {
   return extractToolMediaAsUserMessagesFromModelMessages(
     neutralizeAgentEnvelopeLookalikesInModelToolParts(
-      blankInvalidToolCallInputs(stripWorkflowRunRecordsFromModelMessages(messages))
+      blankInvalidToolCallInputs(
+        dropWhitespaceOnlyAssistantText(stripWorkflowRunRecordsFromModelMessages(messages))
+      ),
+      ownFrom
     )
   );
 }
@@ -347,6 +357,15 @@ type StepPreparationInput = Pick<
   "messages" | "stepNumber" | "steps"
 >;
 
+/**
+ * Where the previous step's output starts in a step's messages. The SDK builds them as the
+ * previous step's request plus that step's response messages, so the response is the tail: the
+ * turn's own output, which no step has transformed yet.
+ */
+function newestStepOutputStart(step: StepPreparationInput): number {
+  return step.messages.length - (step.steps.at(-1)?.response.messages.length ?? 0);
+}
+
 /** A step after prepareStep's messages phase, as its request phase takes it. */
 interface StagedStepMessages {
   effectiveMessages: ModelMessage[];
@@ -600,7 +619,7 @@ export class StepPreparation {
     const { request, abortController, stepTracker } = context;
     const { messages: stepMessages, stepNumber } = step;
     // streamText runs multiple internal LLM calls (steps) when tools are enabled.
-    const rewritten = await transformStepMessages(stepMessages);
+    const rewritten = await transformStepMessages(stepMessages, newestStepOutputStart(step));
     let effectiveMessages = rewritten === stepMessages ? stepMessages : rewritten;
     if (stepTracker?.prefixSwapInvalidated) {
       // Cross-family fallback must not send the old provider's cached prefix.

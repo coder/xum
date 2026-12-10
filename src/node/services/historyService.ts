@@ -2,12 +2,19 @@ import {
   HistoryAppendProvenance,
   HISTORY_PROVENANCE_MAX_RECEIPT_BYTES,
   historyAppendReceiptKey,
-  invalidateHistoryAppendProvenance,
+  type HistoryAppendReceipts,
 } from "./historyAppendProvenance";
+import {
+  JournalContextResetFence,
+  type HistoryContextResetFence,
+} from "./historyContextResetFence";
+import {
+  FileHistoryTruncateRecovery,
+  type HistoryTruncateRecovery,
+} from "./historyTruncateRecovery";
 import {
   SESSION_HISTORY_MAX_SCAN_BYTES,
   SESSION_HISTORY_MAX_LINE_BYTES,
-  SESSION_HISTORY_COMPACTION_BOUNDARY_NEEDLE,
 } from "@/common/constants/contextBudget";
 import {
   hasRawResetMarker,
@@ -33,6 +40,7 @@ import {
   readHistoryControlEvidenceFromLatestBoundary,
   type HistoryControlRow,
   type BoundedHistoryScanOptions,
+  parseHistoryRow,
 } from "./historyScanner";
 import {
   scanHistoryReplacementRows,
@@ -104,14 +112,17 @@ import { safeStringifyForCounting } from "@/common/utils/tokens/safeStringifyFor
 import { normalizePersistedMessage } from "@/node/utils/messages/normalizePersistedMessage";
 import { CONTEXT_BOUNDARY_KINDS } from "@/common/constants/contextBoundary";
 import {
-  getContextBoundaryKind,
   hasProviderEligibleMessages,
   isDurableCompactedMarker,
   isDurableContextBoundaryMarker,
   leavesCompactionFollowUpPending,
 } from "@/common/utils/messages/compactionBoundary";
 import { filterWorkflowDisplayOnlyMessages } from "@/common/utils/workflowRunMessages";
-import { CHAT_FILE_NAME, CHAT_ARCHIVE_FILE_NAME } from "@/common/constants/paths";
+import {
+  CHAT_FILE_NAME,
+  CHAT_ARCHIVE_FILE_NAME,
+  HISTORY_SEQUENCE_FLOOR_FILE_NAME,
+} from "@/common/constants/paths";
 import { coerceThinkingLevel, type ThinkingLevel } from "@/common/types/thinking";
 import {
   readSubagentTranscriptArtifactsFile,
@@ -119,7 +130,12 @@ import {
 } from "@/node/services/subagentTranscriptArtifacts";
 import { isRefusalFinishReason } from "@/common/utils/messages/refusalFinishReason";
 import { getErrorMessage } from "@/common/utils/errors";
-import { isNonNegativeInteger, isPositiveInteger } from "@/common/utils/numbers";
+import {
+  isNonNegativeInteger,
+  isPositiveInteger,
+  isSafeNonNegativeInteger,
+} from "@/common/utils/numbers";
+import { isPlainObject } from "@/common/utils/isPlainObject";
 import {
   historyWriteLockPath,
   isWorkspaceRemovalTombstoned,
@@ -133,6 +149,22 @@ import {
  * workspace removal can hold it across its tombstone+delete critical section.
  */
 const HISTORY_WRITE_LOCK_TIMEOUT_MS = 10_000;
+/** `{ "next": N }` is a few dozen bytes; anything larger is not a floor this build wrote. */
+const HISTORY_SEQUENCE_FLOOR_MAX_BYTES = 256;
+
+/**
+ * The floor file's `next`; malformed, negative, fractional and unsafe values read as 0
+ * (self-healing): allocation counts only safe sequences (isSafeNonNegativeInteger).
+ */
+function parseHistorySequenceFloor(text: string): number {
+  try {
+    const parsed: unknown = JSON.parse(text);
+    const next = isPlainObject(parsed) ? parsed.next : undefined;
+    return isSafeNonNegativeInteger(next) ? next : 0;
+  } catch {
+    return 0;
+  }
+}
 
 const STATUS_SUFFIX_ERROR_PREFIX = "Failed to read history suffix from boundary";
 // Windows: libuv's rename (MoveFileExW + MOVEFILE_REPLACE_EXISTING) fails with EPERM while any
@@ -142,15 +174,6 @@ const STATUS_SUFFIX_ERROR_PREFIX = "Failed to read history suffix from boundary"
 const TOKEN_STATS_SCAN_RELEASES_HISTORY_LOCK = process.platform !== "win32";
 
 export type CompactionFollowUpCleanupOutcome = "applied" | "skipped";
-
-interface HistoryTruncateHashes {
-  finalArchiveHash: string | null;
-  finalChatHash: string | null;
-}
-
-interface HistoryTruncateTransaction extends HistoryTruncateHashes {
-  rawHashes?: HistoryTruncateHashes & { version: 1 };
-}
 
 interface CompactionReplacementEdit {
   capture: CompactionReplacementCapture;
@@ -198,15 +221,28 @@ function replacementIdKey(
     : `${id.length}:${id.sha256}`;
 }
 
-function splitHistoryLines(raw: Buffer): Buffer[] {
-  const lines: Buffer[] = [];
-  for (let start = 0; start < raw.length; ) {
-    const newline = raw.indexOf(10, start);
-    const end = newline < 0 ? raw.length : newline + 1;
-    lines.push(raw.subarray(start, end));
-    start = end;
+/**
+ * The historySequence a JSON line holds, of any JSON value, trimmed as the row rule trims
+ * (parseHistoryRow), so a copy wrapped in a BOM or NBSP holds its sequence too. Malformed lines
+ * (reset fragments among them) hold none, and rotation moves them byte for byte.
+ */
+function lineHistorySequence(line: Buffer): unknown {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(line.toString("utf8").trim());
+  } catch {
+    return undefined;
   }
-  return lines;
+  const metadata = isPlainObject(parsed) ? parsed.metadata : undefined;
+  return isPlainObject(metadata) ? metadata.historySequence : undefined;
+}
+
+/** The lines of `raw`, each with its newline; a torn last line has none. */
+function splitHistoryLines(raw: Buffer): Buffer[] {
+  // latin1 decodes one character per byte, so each match's offsets are byte offsets.
+  return Array.from(raw.toString("latin1").matchAll(/[^\n]*\n|[^\n]+$/gu), (match) =>
+    raw.subarray(match.index, match.index + match[0].length)
+  );
 }
 
 function hasDurableCompactionBoundary(metadata: MuxMetadata | undefined): boolean {
@@ -417,7 +453,7 @@ function getReplacementMetadataToPreserve(
  * Whether a partial message's parts are durable enough to commit to
  * chat.jsonl. Exported so StreamManager's abort path can apply the SAME
  * predicate commitPartial uses: aborted turns whose partial will be dropped
- * (e.g. only an input-available tool call) must route their billed usage
+ * (e.g. nothing but blank text) must route their billed usage
  * through the headless-usage sidecar instead — exactly one of {chat row,
  * sidecar row} may carry a turn's usage.
  */
@@ -432,9 +468,11 @@ export function hasCommitWorthyParts(parts: MuxMessage["parts"] | undefined): bo
     }
 
     if (part.type === "dynamic-tool") {
-      // Incomplete tool calls (input-available) are dropped during provider request
-      // conversion. Persisting tool-only incomplete partials can brick future requests.
-      return part.state === "output-available";
+      // A call left running (input-available: a Stop while it ran) is part of the response the
+      // request before the Stop got, and every later request answers it as interrupted
+      // (answerInterruptedToolCalls), so a row of such calls alone commits too: dropping it
+      // rewrote that response and missed the prompt cache from there.
+      return part.state === "output-available" || part.state === "input-available";
     }
 
     return false;
@@ -623,16 +661,62 @@ class TruncateRecoveryError extends Error {}
 /** Size of each chunk when scanning the file in reverse (256KB covers typical post-compaction content). */
 const REVERSE_READ_CHUNK_SIZE = 256 * 1024;
 
-/** String-search needles for context boundary lines. */
-const BOUNDARY_NEEDLES = [
-  // Shared with the provider scanner so rotation and provider reads recognize the same rows.
-  SESSION_HISTORY_COMPACTION_BOUNDARY_NEEDLE,
-  `"contextBoundaryKind":"${CONTEXT_BOUNDARY_KINDS.RESET}"`,
-] as const;
+/** One line of a history file: its bytes without the newline, and where they start. */
+interface HistoryFileLine {
+  offset: number;
+  bytes: Buffer;
+}
+
+/**
+ * The lines of the first `size` bytes of an open history file, newest first, in one batch per
+ * chunk read (the file's first line comes last, alone). Lines split on raw 0x0A bytes, which never
+ * occur inside a multi-byte UTF-8 sequence, so a chunk boundary that splits a character corrupts
+ * neither a line nor its offset. Empty lines and empty batches are yielded too; every reader skips
+ * them as no row.
+ */
+async function* historyLinesBackward(
+  handle: fs.FileHandle,
+  size: number
+): AsyncGenerator<HistoryFileLine[]> {
+  // The start of a line whose rest a later chunk held. It holds no newline.
+  let carryover = Buffer.alloc(0);
+  // Chunk by index, not by a moving offset, so every chunk is read once and the loop always ends.
+  for (let index = Math.ceil(size / REVERSE_READ_CHUNK_SIZE) - 1; index >= 0; index--) {
+    const readStart = index * REVERSE_READ_CHUNK_SIZE;
+    const chunk = Buffer.alloc(Math.min(size, readStart + REVERSE_READ_CHUNK_SIZE) - readStart);
+    await handle.read(chunk, 0, chunk.length, readStart);
+    // Contiguous file bytes [readStart, readStart + buffer.length).
+    const buffer = Buffer.concat([chunk, carryover]);
+    // latin1 decodes one character per byte, so each part's length is its byte length.
+    const parts = buffer.toString("latin1").split("\n");
+    const lines: HistoryFileLine[] = [];
+    let end = buffer.length;
+    for (let part = parts.length - 1; part > 0; part--) {
+      const start = end - parts[part].length;
+      lines.push({ offset: readStart + start, bytes: buffer.subarray(start, end) });
+      end = start - 1;
+    }
+    // A copy, so the carried bytes do not keep the whole chunk alive.
+    carryover = Buffer.from(buffer.subarray(0, end));
+    yield lines;
+  }
+  // The file's first line, which no chunk ended.
+  yield [{ offset: 0, bytes: carryover }];
+}
+
+/**
+ * The parts of history storage that keep a protocol of their own; each replaces whole. Defaults:
+ * file-backed append receipts, file-backed truncate recovery, and the journal's reset fence.
+ */
+export interface HistoryServiceParts {
+  appendReceipts: (sessionDir: string, files: SessionFiles) => HistoryAppendReceipts;
+  truncateRecovery: HistoryTruncateRecovery;
+  contextResetFence: HistoryContextResetFence;
+}
 
 export class HistoryService {
-  private getAppendProvenance(workspaceId: string): HistoryAppendProvenance {
-    return new HistoryAppendProvenance(this.getSessionDir(workspaceId), this.files);
+  private getAppendProvenance(workspaceId: string): HistoryAppendReceipts {
+    return this.appendReceipts(this.getSessionDir(workspaceId), this.files);
   }
 
   /**
@@ -757,10 +841,8 @@ export class HistoryService {
   }
 
   private getTruncateMarkerPaths(workspaceId: string): string[] {
-    return [
-      this.getTruncateTransactionPath(workspaceId),
-      `${this.getChatArchivePath(workspaceId)}.truncate`,
-    ];
+    const { marker, tombstone } = this.truncateRecovery.artifactPaths(workspaceId);
+    return [marker, tombstone];
   }
 
   /** Token-stats cache identity of the history files under both history locks (like the
@@ -797,7 +879,7 @@ export class HistoryService {
   }
 
   /**
-   * getHistoryFromLatestBoundary(workspaceId, 0) for a token-stats miss (#5301) and the Context
+   * getHistoryFromLatestBoundary(workspaceId) for a token-stats miss (#5301) and the Context
    * tab's edited-file list (#5315), with the receipt
    * key certifying those rows (null: no history or an untrusted receipt; never cached). Locks
    * cover recovery + receipt + open and the final receipt check, not the scan, which runs on the
@@ -874,16 +956,55 @@ export class HistoryService {
    * Phase 4: the other owners of session locks take them from here.
    */
   readonly locks: SessionLocks;
+  private readonly appendReceipts: HistoryServiceParts["appendReceipts"];
+  private readonly truncateRecovery: HistoryTruncateRecovery;
+  private readonly contextResetFence: HistoryContextResetFence;
 
   constructor(
     config: HistorySessionLocation,
     files: SessionFiles = nodeSessionFiles,
-    locks: SessionLocks = nodeSessionLocks
+    locks: SessionLocks = nodeSessionLocks,
+    parts: Partial<HistoryServiceParts> = {}
   ) {
     this.config = config;
     this.files = files;
     this.locks = locks;
     this.fileLocks = locks.workspaceFiles;
+    this.appendReceipts =
+      parts.appendReceipts ??
+      ((sessionDir, sessionFiles) => new HistoryAppendProvenance(sessionDir, sessionFiles));
+    this.truncateRecovery =
+      parts.truncateRecovery ??
+      new FileHistoryTruncateRecovery({
+        files,
+        sessionDir: (workspaceId) => this.getSessionDir(workspaceId),
+        receipts: (workspaceId) => this.getAppendProvenance(workspaceId),
+        underWriteLock: (workspaceId, recover) =>
+          this.recoverTruncateUnderWriteLock(workspaceId, recover),
+      });
+    this.contextResetFence =
+      parts.contextResetFence ??
+      new JournalContextResetFence((workspaceId) =>
+        this.getContinuousCompactionJournal(workspaceId)
+      );
+  }
+
+  /** The write lock and receipts transaction of a read path's truncate recovery. */
+  private async recoverTruncateUnderWriteLock(
+    workspaceId: string,
+    recover: (assertStillOwned: () => Promise<void>) => Promise<void>
+  ): Promise<void> {
+    await this.withHistoryWriteFileLock(workspaceId, async (assertStillOwned) => {
+      // Recovery must never resurrect files inside a session directory removal is deleting;
+      // the read proceeds against whatever remains.
+      if (await isWorkspaceRemovalTombstoned(this.config.rootDir, workspaceId, this.files)) {
+        return;
+      }
+      await this.getAppendProvenance(workspaceId).runMutation(
+        () => recover(assertStillOwned),
+        assertStillOwned
+      );
+    });
   }
 
   private readonly emptyErroredReplyDeletedListeners = new Set<
@@ -1109,8 +1230,8 @@ export class HistoryService {
     if (!isCurrent()) return false;
     return this.getAppendProvenance(workspaceId).runMutation(async () => {
       if (!isCurrent()) return false;
-      invalidateHistoryAppendProvenance();
-      await this.recoverTruncateTransactionUnlocked(workspaceId, assertStillOwned);
+      this.getAppendProvenance(workspaceId).invalidate();
+      await this.truncateRecovery.recover(workspaceId, assertStillOwned);
       const clearFollowUp = (row: MuxMessage): MuxMessage => {
         const metadata = row.metadata?.muxMetadata;
         if (!isCompactionSummaryMetadata(metadata) || metadata.pendingFollowUp === undefined)
@@ -1209,7 +1330,7 @@ export class HistoryService {
   ): Promise<boolean> {
     return this.getAppendProvenance(workspaceId).runMutation(async () => {
       if (!isCurrent()) return false;
-      await this.recoverTruncateTransactionUnlocked(workspaceId, assertStillOwned);
+      await this.truncateRecovery.recover(workspaceId, assertStillOwned);
       const archive = await this.readHistoryForRewrite(this.getChatArchivePath(workspaceId));
       const chat = await this.readHistoryForRewrite(this.getChatHistoryPath(workspaceId));
       const messages = [...archive.messages, ...chat.messages];
@@ -1224,6 +1345,10 @@ export class HistoryService {
       const sequences = messages
         .map((row) => row.metadata?.historySequence)
         .filter((sequence): sequence is number => isNonNegativeInteger(sequence));
+      const nextSequence = await this.reserveRemovedHistorySequencesUnderWriteLock(
+        workspaceId,
+        messages
+      );
       await assertStillOwned();
       if (!isCurrent()) return false;
       // A foreign partial may arrive after workspace preflight; it must not restore the
@@ -1233,7 +1358,7 @@ export class HistoryService {
         isCurrent,
         assertStillOwned,
         onCommitted: () => {
-          this.sequenceCounters.set(workspaceId, 0);
+          this.sequenceCounters.set(workspaceId, nextSequence);
           onCommitted(sequences);
           return undefined;
         },
@@ -1380,7 +1505,8 @@ export class HistoryService {
     const messages: MuxMessage[] = [];
     for (let i = 0; i < lines.length; i++) {
       try {
-        const message = normalize(JSON.parse(lines[i]) as unknown);
+        // The row rule of parseHistoryRow: whitespace around a row follows trim().
+        const message = normalize(JSON.parse(lines[i].trim()) as unknown);
         if (message) messages.push(message);
       } catch (parseError) {
         log.warn(
@@ -1486,10 +1612,6 @@ export class HistoryService {
     return path.join(this.getSessionDir(workspaceId), this.CHAT_ARCHIVE_FILE);
   }
 
-  private getTruncateTransactionPath(workspaceId: string): string {
-    return `${this.getChatArchivePath(workspaceId)}.truncate.json`;
-  }
-
   private async readExistingFile(filePath: string): Promise<string | null> {
     return (await this.readExistingFileBytes(filePath))?.toString("utf8") ?? null;
   }
@@ -1505,202 +1627,6 @@ export class HistoryService {
     }
   }
 
-  private historyContentsHash(contents: string | Buffer): string {
-    return createHash("sha256").update(contents).digest("hex");
-  }
-
-  private parseTruncateTransaction(contents: string): HistoryTruncateTransaction | null {
-    try {
-      const parsed: unknown = JSON.parse(contents);
-      if (parsed === null || typeof parsed !== "object") {
-        return null;
-      }
-      const marker = parsed as Record<string, unknown>;
-      const finalArchiveHash = marker.finalArchiveHash;
-      const finalChatHash = marker.finalChatHash;
-      const isHash = (value: unknown): value is string | null =>
-        value === null || (typeof value === "string" && /^[a-f0-9]{64}$/.test(value));
-      if (!isHash(finalArchiveHash) || !isHash(finalChatHash)) return null;
-      const result: HistoryTruncateTransaction = { finalArchiveHash, finalChatHash };
-      if ("rawHashes" in marker) {
-        const raw = marker.rawHashes;
-        // An invalid extension is not a legacy marker: never downgrade its
-        // verification to decoded hashes, which can hide changed invalid bytes.
-        if (
-          !raw ||
-          typeof raw !== "object" ||
-          !("version" in raw) ||
-          raw.version !== 1 ||
-          !("finalArchiveHash" in raw) ||
-          !isHash(raw.finalArchiveHash) ||
-          !("finalChatHash" in raw) ||
-          !isHash(raw.finalChatHash)
-        )
-          return null;
-        result.rawHashes = {
-          version: 1,
-          finalArchiveHash: raw.finalArchiveHash,
-          finalChatHash: raw.finalChatHash,
-        };
-      }
-      return result;
-    } catch {
-      return null;
-    }
-  }
-
-  private historyContentsMatch(
-    contents: Buffer | null,
-    hash: string | null,
-    rawHash?: string | null
-  ): boolean {
-    if (hash === null) return contents === null && (rawHash === undefined || rawHash === null);
-    return (
-      contents !== null &&
-      this.historyContentsHash(contents.toString("utf8")) === hash &&
-      (rawHash === undefined || this.historyContentsHash(contents) === rawHash)
-    );
-  }
-
-  private async recoverTruncateTransactionUnlocked(
-    workspaceId: string,
-    assertStillOwned?: () => Promise<void>
-  ): Promise<boolean> {
-    const archivePath = this.getChatArchivePath(workspaceId);
-    const archiveTombstonePath = `${archivePath}.truncate`;
-    const tombstoneExists = await this.files.promises.stat(archiveTombstonePath).then(
-      () => true,
-      (error: unknown) => {
-        if (error && typeof error === "object" && "code" in error && error.code === "ENOENT") {
-          return false;
-        }
-        throw error;
-      }
-    );
-    const markerPath = this.getTruncateTransactionPath(workspaceId);
-    const markerContents = await this.readExistingFile(markerPath);
-    if (markerContents === null) {
-      if (!tombstoneExists) {
-        return false;
-      }
-      const archiveExists = (await this.readExistingFileBytes(archivePath)) !== null;
-      if (assertStillOwned) await assertStillOwned();
-      if (archiveExists) {
-        await this.files.promises.rm(archiveTombstonePath);
-      } else {
-        await this.files.promises.rename(archiveTombstonePath, archivePath);
-      }
-      return false;
-    }
-
-    const marker = this.parseTruncateTransaction(markerContents);
-    if (!tombstoneExists) {
-      if (assertStillOwned) await assertStillOwned();
-      await this.files.promises.rm(markerPath, { force: true });
-      if (marker === null) {
-        return false;
-      }
-      const archiveContents = await this.readExistingFileBytes(archivePath);
-      const chatContents = await this.readExistingFileBytes(this.getChatHistoryPath(workspaceId));
-      return (
-        this.historyContentsMatch(
-          archiveContents,
-          marker.finalArchiveHash,
-          marker.rawHashes?.finalArchiveHash
-        ) &&
-        this.historyContentsMatch(
-          chatContents,
-          marker.finalChatHash,
-          marker.rawHashes?.finalChatHash
-        )
-      );
-    }
-
-    if (marker !== null) {
-      const archiveContents = await this.readExistingFileBytes(archivePath);
-      const chatContents = await this.readExistingFileBytes(this.getChatHistoryPath(workspaceId));
-      const committed =
-        this.historyContentsMatch(
-          archiveContents,
-          marker.finalArchiveHash,
-          marker.rawHashes?.finalArchiveHash
-        ) &&
-        this.historyContentsMatch(
-          chatContents,
-          marker.finalChatHash,
-          marker.rawHashes?.finalChatHash
-        );
-      if (committed) {
-        if (assertStillOwned) await assertStillOwned();
-        await this.files.promises.rm(archiveTombstonePath);
-        if (assertStillOwned) await assertStillOwned();
-        await this.files.promises.rm(markerPath, { force: true });
-        return true;
-      }
-    }
-
-    if (assertStillOwned) await assertStillOwned();
-    await this.files.promises.rm(archivePath, { force: true });
-    if (assertStillOwned) await assertStillOwned();
-    await this.files.promises.rename(archiveTombstonePath, archivePath);
-    if (assertStillOwned) await assertStillOwned();
-    await this.files.promises.rm(markerPath, { force: true });
-    return false;
-  }
-
-  /**
-   * Cheap unlocked probe for truncation-recovery artifacts. Recovery only
-   * MUTATES files when the marker or the archive tombstone exists, so a
-   * clean probe lets read paths stay lock-free (r64).
-   */
-  private async truncateRecoveryArtifactsPresent(workspaceId: string): Promise<boolean> {
-    const exists = (p: string) =>
-      this.files.promises.stat(p).then(
-        () => true,
-        (error: unknown) => {
-          if (error && typeof error === "object" && "code" in error && error.code === "ENOENT") {
-            return false;
-          }
-          throw error;
-        }
-      );
-    const [tombstone, marker] = await Promise.all([
-      exists(`${this.getChatArchivePath(workspaceId)}.truncate`),
-      exists(this.getTruncateTransactionPath(workspaceId)),
-    ]);
-    return tombstone || marker;
-  }
-
-  /**
-   * Read-path truncation recovery (r64). Recovery mutates the archive, chat
-   * file, and marker — and an UNLOCKED recovery cannot distinguish a crashed
-   * truncation from a LIVE rewriteHistoryFilesUnlocked() in another backend
-   * (XUM_ALLOW_MULTIPLE_INSTANCES=1): rolling back a live transaction can
-   * restore the old archive between the foreign writer's archive and chat
-   * writes, letting discarded history reappear with mismatched archive/chat
-   * state. Probe without the lock (no artifacts ⇒ nothing to mutate ⇒ reads
-   * stay lock-free); when artifacts exist, take the cross-process write lock
-   * and re-run recovery inside it — recovery re-stats its inputs, so a live
-   * foreign transaction that commits while we wait leaves nothing to do.
-   * Skips recovery for removal-tombstoned workspaces: recovery must never
-   * resurrect files inside a session directory removal is deleting; the read
-   * proceeds against whatever remains.
-   */
-  private async recoverTruncateTransactionForReads(workspaceId: string): Promise<void> {
-    if (!(await this.truncateRecoveryArtifactsPresent(workspaceId))) {
-      return;
-    }
-    await this.withHistoryWriteFileLock(workspaceId, async (assertStillOwned) => {
-      if (await isWorkspaceRemovalTombstoned(this.config.rootDir, workspaceId, this.files)) {
-        return;
-      }
-      await this.getAppendProvenance(workspaceId).runMutation(async () => {
-        invalidateHistoryAppendProvenance();
-        await this.recoverTruncateTransactionUnlocked(workspaceId, assertStillOwned);
-      }, assertStillOwned);
-    });
-  }
-
   private async withRecoveredHistoryLock<T>(
     workspaceId: string,
     operation: () => Promise<T>,
@@ -1708,7 +1634,7 @@ export class HistoryService {
   ): Promise<T> {
     return this.fileLocks.withLock(workspaceId, async () => {
       onLockAcquired?.();
-      await this.recoverTruncateTransactionForReads(workspaceId);
+      await this.truncateRecovery.recoverBeforeRead(workspaceId);
       return operation();
     });
   }
@@ -1731,10 +1657,10 @@ export class HistoryService {
     finalChatContents: Buffer | null,
     publication?: HistoryPublicationObserver
   ): Promise<void> {
-    invalidateHistoryAppendProvenance();
+    this.getAppendProvenance(workspaceId).invalidate();
     const archivePath = this.getChatArchivePath(workspaceId);
-    const archiveTombstonePath = `${archivePath}.truncate`;
-    const markerPath = this.getTruncateTransactionPath(workspaceId);
+    const { marker: markerPath, tombstone: archiveTombstonePath } =
+      this.truncateRecovery.artifactPaths(workspaceId);
     // An unlocked scan's open handle can make Windows fail these unlinks and renames, or a later
     // create at a delete-pending name. Callers hold the history mutex, so no scan opens before
     // the transaction ends.
@@ -1774,25 +1700,7 @@ export class HistoryService {
       return;
     }
 
-    const markerContents = JSON.stringify({
-      // Older builds hash decoded UTF-8. Keep these fields compatible so a
-      // downgrade cannot roll back a committed byte-preserving truncation.
-      finalArchiveHash:
-        finalArchiveContents === null
-          ? null
-          : this.historyContentsHash(finalArchiveContents.toString("utf8")),
-      finalChatHash:
-        finalChatContents === null
-          ? null
-          : this.historyContentsHash(finalChatContents.toString("utf8")),
-      rawHashes: {
-        version: 1,
-        finalArchiveHash:
-          finalArchiveContents === null ? null : this.historyContentsHash(finalArchiveContents),
-        finalChatHash:
-          finalChatContents === null ? null : this.historyContentsHash(finalChatContents),
-      },
-    });
+    const markerContents = this.truncateRecovery.marker(finalArchiveContents, finalChatContents);
     if (publication) {
       return this.publishTruncationUnderWriteLock(
         workspaceId,
@@ -1822,7 +1730,7 @@ export class HistoryService {
     } catch (error) {
       let committed = false;
       try {
-        committed = await this.recoverTruncateTransactionUnlocked(workspaceId);
+        committed = await this.truncateRecovery.recover(workspaceId);
       } catch (recoveryError) {
         log.error("Failed to recover history truncation after write failure", {
           workspaceId,
@@ -1856,7 +1764,7 @@ export class HistoryService {
   ): Promise<void> {
     const archivePath = this.getChatArchivePath(workspaceId);
     const chatPath = this.getChatHistoryPath(workspaceId);
-    const markerPath = this.getTruncateTransactionPath(workspaceId);
+    const markerPath = this.truncateRecovery.artifactPaths(workspaceId).marker;
     const outputs: Array<[string, Buffer | null]> = [
       [markerPath, Buffer.from(marker)],
       [archivePath, archive],
@@ -1880,7 +1788,10 @@ export class HistoryService {
         // between the final ownership check and the complete destructive transaction.
         // eslint-disable-next-line @typescript-eslint/no-non-null-assertion -- legacy site from before the ban; remove when touching this line
         this.files.renameSync(staged.get(markerPath)!, markerPath);
-        this.files.renameSync(archivePath, `${archivePath}.truncate`);
+        this.files.renameSync(
+          archivePath,
+          this.truncateRecovery.artifactPaths(workspaceId).tombstone
+        );
         // eslint-disable-next-line @typescript-eslint/no-non-null-assertion -- legacy site from before the ban; remove when touching this line
         if (archive !== null) this.files.renameSync(staged.get(archivePath)!, archivePath);
         if (chat === null) this.files.rmSync(chatPath, { force: true });
@@ -1890,10 +1801,7 @@ export class HistoryService {
       } catch (error) {
         // Lease loss forbids recovery over a successor. The next owner can reconcile
         // an interrupted transaction using the same marker format as earlier builds.
-        committed = await this.recoverTruncateTransactionUnlocked(
-          workspaceId,
-          publication.assertStillOwned
-        );
+        committed = await this.truncateRecovery.recover(workspaceId, publication.assertStillOwned);
         if (!committed) throw error;
       }
       // Rename/remove durability is part of the edit receipt. A recovered transaction must
@@ -1901,7 +1809,7 @@ export class HistoryService {
       if (directory) this.files.fsyncSync(directory.fd);
       publication.onCommitted();
       try {
-        await this.recoverTruncateTransactionUnlocked(workspaceId, publication.assertStillOwned);
+        await this.truncateRecovery.recover(workspaceId, publication.assertStillOwned);
       } catch (error) {
         log.warn("History truncation cleanup deferred to the next owner", { workspaceId, error });
       }
@@ -1928,117 +1836,39 @@ export class HistoryService {
   // chat-archive.jsonl.
 
   /**
-   * Scan a history file in reverse to find the byte offset of a durable compaction boundary.
-   * Returns `null` when no (matching) boundary exists.
-   *
-   * @param skip How many boundaries to skip before returning. 0 = last boundary,
-   *             1 = second-to-last (penultimate), etc.
+   * The byte offsets of a history file's durable context boundaries, newest first; none for a
+   * missing file. Every line goes through the provider read's row rule (no literal-needle
+   * prefilter: JSON spells a key many ways, and the provider read takes each spelling for the
+   * boundary), so rotation seals only behind a boundary every read sees, and behind every one.
    *
    * Byte offsets are computed from raw \n positions in the buffer (not from decoded string
    * lengths) so that chunk boundaries splitting multi-byte UTF-8 sequences don't corrupt
    * the returned offset.
    */
-  private async findLastBoundaryByteOffset(filePath: string, skip = 0): Promise<number | null> {
+  private async *boundaryByteOffsetsBackward(filePath: string): AsyncGenerator<number> {
     let fileSize: number;
     try {
-      const stat = await this.files.promises.stat(filePath);
-      fileSize = stat.size;
+      fileSize = (await this.files.promises.stat(filePath)).size;
     } catch {
-      return null;
+      return;
     }
-    if (fileSize === 0) return null;
-
     const fh = await this.files.promises.open(filePath, "r");
     try {
-      let readEnd = fileSize;
-      // Raw bytes of the incomplete first line from the previous (rightward) chunk.
-      // Kept as Buffer (not string) so multi-byte chars split at chunk boundaries
-      // don't corrupt byte offsets via UTF-8 replacement characters.
-      let carryoverBytes = Buffer.alloc(0);
-      let skipped = 0;
-
-      while (readEnd > 0) {
-        const readStart = Math.max(0, readEnd - REVERSE_READ_CHUNK_SIZE);
-        const chunkSize = readEnd - readStart;
-        const rawChunk = Buffer.alloc(chunkSize);
-        await fh.read(rawChunk, 0, chunkSize, readStart);
-
-        // Combine with carryover (the start of a line whose tail was in the previous chunk).
-        // The combined buffer represents contiguous file bytes [readStart, readStart + buffer.length).
-        const buffer =
-          carryoverBytes.length > 0 ? Buffer.concat([rawChunk, carryoverBytes]) : rawChunk;
-
-        // Find \n byte positions in the raw buffer for accurate byte offsets.
-        // 0x0A never appears inside multi-byte UTF-8 sequences, so this is byte-safe
-        // even when a chunk boundary splits a multibyte character.
-        const newlinePositions: number[] = [];
-        for (let b = 0; b < buffer.length; b++) {
-          if (buffer[b] === 0x0a) {
-            newlinePositions.push(b);
-          }
-        }
-
-        if (newlinePositions.length === 0) {
-          // No newlines — entire buffer is one partial line, carry it all forward
-          carryoverBytes = Buffer.from(buffer);
-          readEnd = readStart;
-          continue;
-        }
-
-        // Bytes before the first \n are an incomplete line — carry forward
-        carryoverBytes = Buffer.from(buffer.subarray(0, newlinePositions[0]));
-
-        // Scan complete lines in reverse. Each line occupies
-        // [newlinePositions[nl] + 1, nextNewline) in the buffer.
-        for (let nl = newlinePositions.length - 1; nl >= 0; nl--) {
-          const lineStart = newlinePositions[nl] + 1;
-          const lineEnd =
-            nl < newlinePositions.length - 1 ? newlinePositions[nl + 1] : buffer.length;
-          if (lineEnd <= lineStart) continue; // empty line
-
-          const line = buffer.subarray(lineStart, lineEnd).toString("utf-8");
-          if (BOUNDARY_NEEDLES.some((needle) => line.includes(needle))) {
-            try {
-              const msg = JSON.parse(line) as MuxMessage;
-              if (isDurableContextBoundaryMarker(msg)) {
-                if (skipped < skip) {
-                  skipped++;
-                } else {
-                  return readStart + lineStart;
-                }
-              }
-            } catch {
-              // Malformed line — not a real boundary, skip
-            }
-          }
-        }
-
-        readEnd = readStart;
-      }
-
-      // Check the very first line (accumulated in carryover)
-      if (carryoverBytes.length > 0) {
-        const line = carryoverBytes.toString("utf-8");
-        if (BOUNDARY_NEEDLES.some((needle) => line.includes(needle))) {
-          try {
-            const msg = JSON.parse(line) as MuxMessage;
-            if (isDurableContextBoundaryMarker(msg)) {
-              if (skipped < skip) {
-                // Not enough boundaries in the file to satisfy skip
-                return null;
-              }
-              return 0;
-            }
-          } catch {
-            // skip
-          }
+      for await (const lines of historyLinesBackward(fh, fileSize)) {
+        for (const line of lines) {
+          const msg = parseHistoryRow(line.bytes.toString("utf-8"));
+          if (msg && isDurableContextBoundaryMarker(msg)) yield line.offset;
         }
       }
-
-      return null;
     } finally {
       await fh.close();
     }
+  }
+
+  /** The byte offset of a history file's latest durable context boundary, or null for none. */
+  private async findLastBoundaryByteOffset(filePath: string): Promise<number | null> {
+    for await (const offset of this.boundaryByteOffsetsBackward(filePath)) return offset;
+    return null;
   }
 
   /**
@@ -2054,19 +1884,12 @@ export class HistoryService {
     try {
       const buffer = Buffer.alloc(tailSize);
       await fh.read(buffer, 0, tailSize, byteOffset);
-      const lines = buffer
+      // Lines that are no row are skipped (self-healing), as every history read does.
+      return buffer
         .toString("utf-8")
         .split("\n")
-        .filter((l) => l.trim());
-      const messages: MuxMessage[] = [];
-      for (const line of lines) {
-        try {
-          messages.push(normalizePersistedMessage(JSON.parse(line) as MuxMessage));
-        } catch {
-          // Skip malformed lines — same self-healing behavior as readChatHistory
-        }
-      }
-      return messages;
+        .map(parseHistoryRow)
+        .filter((message): message is MuxMessage => message !== null);
     } finally {
       await fh.close();
     }
@@ -2076,8 +1899,8 @@ export class HistoryService {
    * Read the last N messages from a history file by scanning it in reverse.
    * Much cheaper than a full read when only the tail is needed.
    *
-   * Uses raw byte scanning for \n positions (same approach as findLastBoundaryByteOffset)
-   * so that chunk boundaries splitting multi-byte UTF-8 sequences don't corrupt lines.
+   * Reads the lines of historyLinesBackward, as boundaryByteOffsetsBackward does, so chunk
+   * boundaries splitting multi-byte UTF-8 sequences don't corrupt lines.
    */
   private async readLastMessagesFromFile(filePath: string, n: number): Promise<MuxMessage[]> {
     let fileSize: number;
@@ -2087,72 +1910,19 @@ export class HistoryService {
     } catch {
       return [];
     }
-    if (fileSize === 0) return [];
-
     const fh = await this.files.promises.open(filePath, "r");
     try {
       const collected: MuxMessage[] = [];
-      let readEnd = fileSize;
-      let carryoverBytes = Buffer.alloc(0);
-
-      while (readEnd > 0 && collected.length < n) {
-        const readStart = Math.max(0, readEnd - REVERSE_READ_CHUNK_SIZE);
-        const chunkSize = readEnd - readStart;
-        const rawChunk = Buffer.alloc(chunkSize);
-        await fh.read(rawChunk, 0, chunkSize, readStart);
-
-        const buffer =
-          carryoverBytes.length > 0 ? Buffer.concat([rawChunk, carryoverBytes]) : rawChunk;
-
-        const newlinePositions: number[] = [];
-        for (let b = 0; b < buffer.length; b++) {
-          if (buffer[b] === 0x0a) {
-            newlinePositions.push(b);
-          }
-        }
-
-        if (newlinePositions.length === 0) {
-          carryoverBytes = Buffer.from(buffer);
-          readEnd = readStart;
-          continue;
-        }
-
-        carryoverBytes = Buffer.from(buffer.subarray(0, newlinePositions[0]));
-
-        // Parse complete lines in reverse, stopping once we have enough
-        for (let nl = newlinePositions.length - 1; nl >= 0 && collected.length < n; nl--) {
-          const lineStart = newlinePositions[nl] + 1;
-          const lineEnd =
-            nl < newlinePositions.length - 1 ? newlinePositions[nl + 1] : buffer.length;
-          if (lineEnd <= lineStart) continue;
-
-          const line = buffer.subarray(lineStart, lineEnd).toString("utf-8").trim();
-          if (line.length === 0) continue;
-          try {
-            collected.push(normalizePersistedMessage(JSON.parse(line) as MuxMessage));
-          } catch {
-            // Skip malformed lines
-          }
-        }
-
-        readEnd = readStart;
-      }
-
-      // Check the very first line if we still need more
-      if (collected.length < n && carryoverBytes.length > 0) {
-        const line = carryoverBytes.toString("utf-8").trim();
-        if (line.length > 0) {
-          try {
-            collected.push(normalizePersistedMessage(JSON.parse(line) as MuxMessage));
-          } catch {
-            // skip
-          }
+      for await (const lines of historyLinesBackward(fh, fileSize)) {
+        for (const line of lines) {
+          // Stop reading once there are enough.
+          if (collected.length >= n) return collected.reverse();
+          const message = parseHistoryRow(line.bytes.toString("utf-8"));
+          if (message) collected.push(message);
         }
       }
-
       // Reverse to restore chronological order
-      collected.reverse();
-      return collected;
+      return collected.reverse();
     } finally {
       await fh.close();
     }
@@ -2168,7 +1938,7 @@ export class HistoryService {
     return data === null
       ? []
       : this.parseMessages(data, logLabel, (value) =>
-          normalizePersistedMessage(value as MuxMessage)
+          isReadableHistoryMessage(value) ? normalizePersistedMessage(value) : null
         );
   }
 
@@ -2200,7 +1970,7 @@ export class HistoryService {
 
   /**
    * Read a history file from start to end in chunks, calling visitor with each
-   * batch of parsed messages and the original trimmed lines. Uses raw byte scanning for \n to handle
+   * batch of parsed messages and the raw bytes of its lines. Uses raw byte scanning for \n to handle
    * multi-byte UTF-8 safely at chunk boundaries.
    *
    * Returns false when the visitor stopped iteration early, true otherwise —
@@ -2208,11 +1978,7 @@ export class HistoryService {
    */
   private async iterateForward(
     filePath: string,
-    visitor: (
-      messages: MuxMessage[],
-      rawLines: readonly string[],
-      rawBytes: Buffer
-    ) => boolean | void | Promise<boolean | void>
+    visitor: (messages: MuxMessage[], rawBytes: Buffer) => boolean | void | Promise<boolean | void>
   ): Promise<boolean> {
     let fileSize: number;
     try {
@@ -2224,8 +1990,6 @@ export class HistoryService {
       }
       throw error;
     }
-    if (fileSize === 0) return true;
-
     const fh = await this.files.promises.open(filePath, "r");
     try {
       let readPos = 0;
@@ -2242,18 +2006,11 @@ export class HistoryService {
         const rawChunk = allocation.subarray(0, bytesRead);
         readPos += bytesRead;
 
-        const buffer =
-          carryoverBytes.length > 0 ? Buffer.concat([carryoverBytes, rawChunk]) : rawChunk;
+        const buffer = Buffer.concat([carryoverBytes, rawChunk]);
 
         // Find the last \n to split complete lines from the trailing incomplete line.
         // 0x0A is byte-safe (never inside multi-byte UTF-8 sequences).
-        let lastNewline = -1;
-        for (let b = buffer.length - 1; b >= 0; b--) {
-          if (buffer[b] === 0x0a) {
-            lastNewline = b;
-            break;
-          }
-        }
+        const lastNewline = buffer.lastIndexOf(0x0a);
 
         if (lastNewline === -1) {
           // No newline in entire buffer — carry everything forward
@@ -2265,42 +2022,24 @@ export class HistoryService {
         const completeText = buffer.subarray(0, lastNewline).toString("utf-8");
         carryoverBytes = Buffer.from(buffer.subarray(lastNewline + 1));
 
-        const messages: MuxMessage[] = [];
-        const rawLines = completeText
+        // Lines that are no row are skipped (self-healing).
+        const messages = completeText
           .split("\n")
-          .map((line) => line.trim())
-          .filter(Boolean);
-        for (const trimmed of rawLines) {
-          try {
-            messages.push(normalizePersistedMessage(JSON.parse(trimmed) as MuxMessage));
-          } catch {
-            // Skip malformed lines — same self-healing behavior as readChatHistory
-          }
-        }
+          .map(parseHistoryRow)
+          .filter((message): message is MuxMessage => message !== null);
 
         if (messages.length > 0) {
-          const shouldContinue = await visitor(
-            messages,
-            rawLines,
-            buffer.subarray(0, lastNewline + 1)
-          );
+          const shouldContinue = await visitor(messages, buffer.subarray(0, lastNewline + 1));
           if (shouldContinue === false) return false;
         }
       }
 
-      // Handle remaining carryover (last line without trailing newline)
-      if (carryoverBytes.length > 0) {
-        const line = carryoverBytes.toString("utf-8").trim();
-        if (line.length > 0) {
-          let msg: MuxMessage;
-          try {
-            msg = normalizePersistedMessage(JSON.parse(line) as MuxMessage);
-          } catch {
-            return true; // Skip malformed JSON, but never swallow a visitor's I/O failure.
-          }
-          const shouldContinue = await visitor([msg], [line], carryoverBytes);
-          if (shouldContinue === false) return false;
-        }
+      // Handle remaining carryover (last line without trailing newline). A line that is no row
+      // is skipped, but a visitor's I/O failure is never swallowed.
+      const msg = parseHistoryRow(carryoverBytes.toString("utf-8"));
+      if (msg) {
+        const shouldContinue = await visitor([msg], carryoverBytes);
+        if (shouldContinue === false) return false;
       }
       return true;
     } finally {
@@ -2310,8 +2049,8 @@ export class HistoryService {
 
   /**
    * Read a history file from end to start in chunks, calling visitor with each
-   * batch of parsed messages (newest first within each chunk). Uses the same
-   * raw-byte \n scanning as findLastBoundaryByteOffset.
+   * batch of parsed messages (newest first within each chunk), from the lines of
+   * historyLinesBackward.
    *
    * Returns false when the visitor stopped iteration early, true otherwise.
    */
@@ -2329,73 +2068,17 @@ export class HistoryService {
       }
       throw error;
     }
-    if (fileSize === 0) return true;
-
     const fh = await this.files.promises.open(filePath, "r");
     try {
-      let readEnd = fileSize;
-      let carryoverBytes = Buffer.alloc(0);
-
-      while (readEnd > 0) {
-        const readStart = Math.max(0, readEnd - REVERSE_READ_CHUNK_SIZE);
-        const chunkSize = readEnd - readStart;
-        const rawChunk = Buffer.alloc(chunkSize);
-        await fh.read(rawChunk, 0, chunkSize, readStart);
-
-        const buffer =
-          carryoverBytes.length > 0 ? Buffer.concat([rawChunk, carryoverBytes]) : rawChunk;
-
-        const newlinePositions: number[] = [];
-        for (let b = 0; b < buffer.length; b++) {
-          if (buffer[b] === 0x0a) {
-            newlinePositions.push(b);
-          }
-        }
-
-        if (newlinePositions.length === 0) {
-          carryoverBytes = Buffer.from(buffer);
-          readEnd = readStart;
-          continue;
-        }
-
-        carryoverBytes = Buffer.from(buffer.subarray(0, newlinePositions[0]));
-
-        // Parse complete lines in reverse (newest → oldest for backward iteration)
-        const messages: MuxMessage[] = [];
-        for (let nl = newlinePositions.length - 1; nl >= 0; nl--) {
-          const lineStart = newlinePositions[nl] + 1;
-          const lineEnd =
-            nl < newlinePositions.length - 1 ? newlinePositions[nl + 1] : buffer.length;
-          if (lineEnd <= lineStart) continue;
-
-          const line = buffer.subarray(lineStart, lineEnd).toString("utf-8").trim();
-          if (line.length === 0) continue;
-          try {
-            messages.push(normalizePersistedMessage(JSON.parse(line) as MuxMessage));
-          } catch {
-            // Skip malformed lines
-          }
-        }
-
+      for await (const lines of historyLinesBackward(fh, fileSize)) {
+        // Newest first; a line that is no row is skipped, and a visitor's failure is not
+        // swallowed.
+        const messages = lines
+          .map((line) => parseHistoryRow(line.bytes.toString("utf-8")))
+          .filter((message): message is MuxMessage => message !== null);
         if (messages.length > 0) {
           const shouldContinue = await visitor(messages);
           if (shouldContinue === false) return false;
-        }
-
-        readEnd = readStart;
-      }
-
-      // Check the very first line (accumulated in carryover)
-      if (carryoverBytes.length > 0) {
-        const line = carryoverBytes.toString("utf-8").trim();
-        if (line.length > 0) {
-          try {
-            const msg = normalizePersistedMessage(JSON.parse(line) as MuxMessage);
-            const shouldContinue = await visitor([msg]);
-            if (shouldContinue === false) return false;
-          } catch {
-            // Skip malformed line
-          }
         }
       }
       return true;
@@ -2439,7 +2122,7 @@ export class HistoryService {
     visitor: (messages: MuxMessage[]) => boolean | void | Promise<boolean | void>
   ): Promise<Result<void>> {
     try {
-      await this.recoverTruncateTransactionForReads(workspaceId);
+      await this.truncateRecovery.recoverBeforeRead(workspaceId);
       return await this.iterateFullHistoryUnlocked(workspaceId, direction, visitor);
     } catch (error) {
       return Err(`Failed to iterate history: ${getErrorMessage(error)}`);
@@ -2471,7 +2154,7 @@ export class HistoryService {
       targetWorkspaceId,
       "Failed to copy history snapshot",
       async () => {
-        invalidateHistoryAppendProvenance();
+        this.getAppendProvenance(targetWorkspaceId).invalidate();
         for (const [targetPath, contents] of [
           [this.getChatArchivePath(targetWorkspaceId), snapshot.data.archive],
           [this.getChatHistoryPath(targetWorkspaceId), snapshot.data.chat],
@@ -2578,33 +2261,98 @@ export class HistoryService {
     return oldest;
   }
 
+  /**
+   * Newest sequence allocation counts. An unsafe one (2^53, 1e300) counts for nothing, as a
+   * fraction does: above Number.MAX_SAFE_INTEGER, n + 1 can equal n and repeat a sequence.
+   */
   private getNewestHistorySequence(messages: readonly MuxMessage[]): number | undefined {
     let newest: number | undefined;
 
     for (const message of messages) {
       const sequence = message.metadata?.historySequence;
-      if (!isNonNegativeInteger(sequence)) {
-        continue;
-      }
-
-      if (newest === undefined || sequence > newest) {
-        newest = sequence;
-      }
+      if (isSafeNonNegativeInteger(sequence)) newest = Math.max(newest ?? sequence, sequence);
     }
 
     return newest;
   }
 
+  /**
+   * Newest sequence any row ever held: the persisted rows and the durable no-reuse floor.
+   * Allocation starts above it (refreshSequenceCounterUnderWriteLock).
+   */
   private async getMaxHistorySequence(workspaceId: string): Promise<number> {
+    const rowMax = await this.getMaxRowHistorySequence(workspaceId);
+    return Math.max(rowMax, (await this.readHistorySequenceFloor(workspaceId)) - 1);
+  }
+
+  /**
+   * Sequences are never reused in a workspace. User rationale: memory files cite transcript
+   * rows as `<workspaceId>:<historySequence>`, and `[id: N]` markers and session_history
+   * item_ids name rows by sequence. A citation must keep naming the same row forever, or fail
+   * as missing; a reused sequence would silently point it at an unrelated message (a saved
+   * `a1:0` citation resolving to the first message after `/clear`).
+   *
+   * Removed rows no longer witness their sequences, so every path that removes rows calls this
+   * under the write lock BEFORE its rewrite commits: it persists the next free sequence in the
+   * floor file (persist before the visible state changes) and returns it for the post-removal
+   * counter. A crash between the floor write and the rewrite only leaves a gap. Appends never
+   * write the floor; their rows witness their own sequences. Older builds ignore the file and
+   * may still reuse after their own removals, so keep the defenses against reused sequences.
+   */
+  private async reserveRemovedHistorySequencesUnderWriteLock(
+    workspaceId: string,
+    removed: readonly MuxMessage[]
+  ): Promise<number> {
+    const floor = await this.readHistorySequenceFloor(workspaceId);
+    // `removed` covers rows the scanners skip (oversized lines) but a rewrite still removes.
+    const next = Math.max(
+      this.sequenceCounters.get(workspaceId) ?? 0,
+      (await this.getMaxRowHistorySequence(workspaceId)) + 1,
+      (this.getNewestHistorySequence(removed) ?? -1) + 1,
+      floor
+    );
+    if (next > floor) {
+      const sessionDir = this.getSessionDir(workspaceId);
+      await this.files.ensurePrivateDir(sessionDir);
+      await this.files.writeFileAtomic(
+        path.join(sessionDir, HISTORY_SEQUENCE_FLOOR_FILE_NAME),
+        JSON.stringify({ next }),
+        { mode: 0o600 }
+      );
+    }
+    return next;
+  }
+
+  /** Self-healing: a missing, unreadable or malformed floor file reads as 0 and never throws. */
+  private async readHistorySequenceFloor(workspaceId: string): Promise<number> {
+    let handle: fs.FileHandle | undefined;
+    try {
+      // Like the append-provenance receipt: never follow a link or block on a FIFO.
+      handle = await this.files.promises.open(
+        path.join(this.getSessionDir(workspaceId), HISTORY_SEQUENCE_FLOOR_FILE_NAME),
+        this.files.constants.O_RDONLY |
+          (this.files.constants.O_NOFOLLOW ?? 0) |
+          (this.files.constants.O_NONBLOCK ?? 0)
+      );
+      const stat = await handle.stat();
+      if (!stat.isFile() || stat.size > HISTORY_SEQUENCE_FLOOR_MAX_BYTES) return 0;
+      const buffer = Buffer.alloc(HISTORY_SEQUENCE_FLOOR_MAX_BYTES);
+      const { bytesRead } = await handle.read(buffer, 0, buffer.length, 0);
+      return parseHistorySequenceFloor(buffer.subarray(0, bytesRead).toString("utf8"));
+    } catch {
+      return 0;
+    } finally {
+      await handle?.close().catch(() => undefined);
+    }
+  }
+
+  private async getMaxRowHistorySequence(workspaceId: string): Promise<number> {
     let maxSequence = -1;
 
-    // Full scan of the active file (cheap post-rotation; see getNextHistorySequence
+    // Full scan of the active file (cheap post-rotation; see refreshSequenceCounterUnderWriteLock
     // for why we don't trust the tail alone).
     await this.iterateForward(this.getChatHistoryPath(workspaceId), (messages) => {
-      const newest = this.getNewestHistorySequence(messages);
-      if (newest !== undefined && newest > maxSequence) {
-        maxSequence = newest;
-      }
+      maxSequence = Math.max(maxSequence, this.getNewestHistorySequence(messages) ?? -1);
     });
 
     // The archive holds strictly-older sequences than chat.jsonl, so it only
@@ -2622,10 +2370,7 @@ export class HistoryService {
   private async getArchiveTailMaxSequence(workspaceId: string): Promise<number> {
     let archiveMax = -1;
     await this.iterateBackward(this.getChatArchivePath(workspaceId), (messages) => {
-      const newest = this.getNewestHistorySequence(messages);
-      if (newest !== undefined && newest > archiveMax) {
-        archiveMax = newest;
-      }
+      archiveMax = Math.max(archiveMax, this.getNewestHistorySequence(messages) ?? -1);
       return archiveMax === -1; // keep scanning until any sequence is found
     });
     return archiveMax;
@@ -2739,12 +2484,7 @@ export class HistoryService {
         this.getChatHistoryPath(workspaceId),
         this.getChatArchivePath(workspaceId),
       ]) {
-        for (let skip = 0; ; skip++) {
-          const boundaryOffset = await this.findLastBoundaryByteOffset(filePath, skip);
-          if (boundaryOffset === null) {
-            break;
-          }
-
+        for await (const boundaryOffset of this.boundaryByteOffsetsBackward(filePath)) {
           const tailMessages = await this.readHistoryFromOffset(filePath, boundaryOffset);
           const windowMessages = tailMessages.filter((message) => {
             const sequence = message.metadata?.historySequence;
@@ -2869,8 +2609,32 @@ export class HistoryService {
   }
 
   /**
-   * Read messages from a compaction boundary onward.
+   * Read messages from the latest compaction boundary onward.
    * Falls back to full history if no boundary exists (new/uncompacted workspace).
+   * Unreadable reset evidence is a provider privacy floor that the fallback cannot cross.
+   *
+   * Prefer this over iterateFullHistory() for provider-request assembly and any path
+   * that only needs the active compaction epoch.
+   */
+  async getHistoryFromLatestBoundary(
+    workspaceId: string,
+    observer?: HistoryReadObserver
+  ): Promise<Result<MuxMessage[]>> {
+    try {
+      return await this.withRecoveredHistoryLock(
+        workspaceId,
+        () => this.getHistoryFromLatestBoundaryUnlocked(workspaceId, observer?.onBytesRead),
+        observer?.onLockAcquired
+      );
+    } catch (error) {
+      const message = getErrorMessage(error);
+      return Err(`Failed to read history from boundary: ${message}`);
+    }
+  }
+
+  /**
+   * Read messages from an earlier compaction boundary onward, like
+   * getHistoryFromLatestBoundary but `skip` boundaries further back.
    * Unreadable reset evidence is a provider privacy floor that skip/fallback cannot cross.
    *
    * @param skip How many boundaries to skip (counting from the latest, across
@@ -2878,19 +2642,30 @@ export class HistoryService {
    *             boundary, 1 = from the penultimate, etc. When the requested
    *             boundary doesn't exist, falls back to the next-available
    *             boundary, then to full history.
-   *
-   * Prefer this over iterateFullHistory() for provider-request assembly and any path
-   * that only needs the active compaction epoch.
    */
-  async getHistoryFromLatestBoundary(
+  async getHistoryFromEarlierBoundary(
     workspaceId: string,
-    skip = 0,
+    skip: number,
     observer?: HistoryReadObserver
   ): Promise<Result<MuxMessage[]>> {
     try {
       return await this.withRecoveredHistoryLock(
         workspaceId,
-        () => this.getHistoryFromLatestBoundaryUnlocked(workspaceId, skip, observer?.onBytesRead),
+        async () => {
+          await this.ensureSealedHistoryRotatedUnlocked(workspaceId);
+          // The two-pass reader: its clamp-to-oldest fallback needs the full boundary location.
+          return Ok(
+            await readProviderHistoryFromLatestBoundary(
+              {
+                chat: this.getChatHistoryPath(workspaceId),
+                archive: this.getChatArchivePath(workspaceId),
+              },
+              skip,
+              { onBytesRead: observer?.onBytesRead },
+              this.files
+            )
+          );
+        },
         observer?.onLockAcquired
       );
     } catch (error) {
@@ -3074,7 +2849,6 @@ export class HistoryService {
 
   private async getHistoryFromLatestBoundaryUnlocked(
     workspaceId: string,
-    skip: number,
     onBytesRead?: (bytes: number) => void,
     /** Write-lock ownership check when the caller already holds the history write lock. */
     assertStillOwned?: () => Promise<void>
@@ -3085,16 +2859,16 @@ export class HistoryService {
 
     // Provider and control-evidence reads share raw privacy floors. UI browsing
     // and archival rotation keep the durable-boundary locator and the full log.
-    const paths = {
-      chat: this.getChatHistoryPath(workspaceId),
-      archive: this.getChatArchivePath(workspaceId),
-    };
-    // Skip 0 (every provider request and replay) reads the active epoch once (#4655); older
-    // epochs keep the two-pass reader, whose clamp-to-oldest fallback needs the full location.
+    // Every provider request and replay reads the active epoch once (#4655).
     return Ok(
-      skip === 0
-        ? await readProviderHistory(paths, { onBytesRead }, this.files)
-        : await readProviderHistoryFromLatestBoundary(paths, skip, { onBytesRead }, this.files)
+      await readProviderHistory(
+        {
+          chat: this.getChatHistoryPath(workspaceId),
+          archive: this.getChatArchivePath(workspaceId),
+        },
+        { onBytesRead },
+        this.files
+      )
     );
   }
 
@@ -3125,23 +2899,16 @@ export class HistoryService {
     try {
       const provenance = this.getAppendProvenance(workspaceId);
       if (!provenance.inTransaction()) {
+        // The appends' lock prologue (removal gate, private directory, receipts transaction).
         // Pass the lock's ownership check through, like the eager path after a boundary
         // write: a reclaimed stale lock must stop rotation before its destructive steps.
-        await this.withHistoryWriteFileLock(workspaceId, async (assertLockOwned) => {
-          if (await isWorkspaceRemovalTombstoned(this.config.rootDir, workspaceId, this.files))
-            return;
-          await this.files.ensurePrivateDir(this.getSessionDir(workspaceId));
-          await provenance.runMutation(
-            () => this.ensureSealedHistoryRotatedUnlocked(workspaceId, assertLockOwned),
-            assertLockOwned
-          );
-        });
+        await this.withCrossProcessWriteLock(workspaceId, (assertLockOwned) =>
+          this.ensureSealedHistoryRotatedUnlocked(workspaceId, assertLockOwned)
+        );
         return;
       }
-      const offset = await this.findLastBoundaryByteOffset(this.getChatHistoryPath(workspaceId));
-      if (offset !== null && offset !== 0) {
-        await this.rotateSealedHistoryUnlocked(workspaceId, assertStillOwned);
-      }
+      // Rotation finds the latest boundary itself and returns when nothing precedes it.
+      await this.rotateSealedHistoryUnlocked(workspaceId, assertStillOwned);
       this.sealedRotationChecked.add(workspaceId);
     } catch (error) {
       this.sealedRotationChecked.delete(workspaceId);
@@ -3181,22 +2948,14 @@ export class HistoryService {
     // recovery cannot match to the marker, so recovery deletes it with the rotated rows.
     // Rolling back first restores the tombstoned archive, and rotation appends to it. Two
     // stats when there is nothing to do.
-    // The artifact probe is part of recovery: a failed stat must not pass as a rotation error.
-    try {
-      if (await this.truncateRecoveryArtifactsPresent(workspaceId)) {
-        invalidateHistoryAppendProvenance();
-        await this.recoverTruncateTransactionUnlocked(workspaceId, assertStillOwned);
-      }
-    } catch (error) {
-      throw new TruncateRecoveryError(getErrorMessage(error), { cause: error });
-    }
+    await this.recoverTruncateBeforeWrite(workspaceId, assertStillOwned);
 
     const boundaryOffset = await this.findLastBoundaryByteOffset(chatPath);
     if (boundaryOffset === null || boundaryOffset === 0) {
       return; // Nothing sealed — boundary already starts the file (or no boundary).
     }
 
-    invalidateHistoryAppendProvenance();
+    this.getAppendProvenance(workspaceId).invalidate();
     const fileBuffer = await this.files.promises.readFile(chatPath);
     const sealedPrefix = fileBuffer.subarray(0, boundaryOffset);
     const activeTail = fileBuffer.subarray(boundaryOffset);
@@ -3208,23 +2967,18 @@ export class HistoryService {
     // Parsed equality loses duplicate-key reset markers. Compare exact bytes,
     // including whitespace and invalid UTF-8, before discarding a replayed row.
     const fingerprint = (line: Buffer) => createHash("sha256").update(line).digest("hex");
-    const prefixRows = splitHistoryLines(sealedPrefix).map((line) => {
-      try {
-        const message = JSON.parse(line.toString("utf8")) as MuxMessage;
-        const sequence = message.metadata?.historySequence;
-        if (isNonNegativeInteger(sequence) && sequence <= archivedMaxSequence) {
-          const key = fingerprint(line);
-          candidates.add(key);
-          return { line, fingerprint: key };
-        }
-      } catch {
-        // Malformed reset fragments must survive rotation byte-for-byte.
+    const prefixRows = splitHistoryLines(sealedPrefix).map(
+      (line): { line: Buffer; fingerprint?: string } => {
+        const sequence = lineHistorySequence(line);
+        if (!isNonNegativeInteger(sequence) || sequence > archivedMaxSequence) return { line };
+        const key = fingerprint(line);
+        candidates.add(key);
+        return { line, fingerprint: key };
       }
-      return { line, fingerprint: undefined };
-    });
+    );
     const verifiedCopies = new Set<string>();
     if (candidates.size > 0) {
-      await this.iterateForward(archivePath, (_messages, _rawLines, rawBytes) => {
+      await this.iterateForward(archivePath, (_messages, rawBytes) => {
         for (const line of splitHistoryLines(rawBytes)) {
           const key = fingerprint(line);
           if (candidates.delete(key)) verifiedCopies.add(key);
@@ -3247,8 +3001,7 @@ export class HistoryService {
         const { size } = await fh.stat();
         if (size > 0) {
           const tail = Buffer.alloc(1);
-          const read = await fh.read(tail, 0, 1, size - 1);
-          assert(read.bytesRead === 1, "archive tail must remain readable under the history lock");
+          await fh.read(tail, 0, 1, size - 1);
           if (tail[0] !== 10) {
             if (assertStillOwned) await assertStillOwned();
             await fh.writeFile("\n");
@@ -3262,16 +3015,14 @@ export class HistoryService {
       }
     }
 
-    if (assertStillOwned)
-      await publishCompactionFile(
-        chatPath,
-        activeTail,
-        () => true,
-        this.files,
-        undefined,
-        assertStillOwned
-      );
-    else await this.files.writeFileAtomic(chatPath, activeTail);
+    await publishCompactionFile(
+      chatPath,
+      activeTail,
+      () => true,
+      this.files,
+      undefined,
+      assertStillOwned
+    );
 
     log.debug("Rotated sealed chat history into archive", {
       workspaceId,
@@ -3698,7 +3449,6 @@ export class HistoryService {
 
       const historyResult = await this.getHistoryFromLatestBoundaryUnlocked(
         workspaceId,
-        0,
         undefined,
         assertStillOwned
       );
@@ -3811,94 +3561,34 @@ export class HistoryService {
   }
 
   /**
-   * Get or initialize the next history sequence number for a workspace.
-   */
-  private async getNextHistorySequence(workspaceId: string): Promise<number> {
-    // Check if we already have it in memory.
-    const cachedCounter = this.sequenceCounters.get(workspaceId);
-    if (cachedCounter !== undefined) {
-      return cachedCounter;
-    }
-
-    // User rationale: a stale partial or hand-edited chat.jsonl can leave an old
-    // historySequence at the tail. Initializing from the tail would make the next
-    // live message look like an edit/truncation to the renderer, so scan for max.
-    const nextSeqNum = (await this.getMaxHistorySequence(workspaceId)) + 1;
-    assert(
-      isNonNegativeInteger(nextSeqNum),
-      "next history sequence counter must be a non-negative integer"
-    );
-    this.sequenceCounters.set(workspaceId, nextSeqNum);
-    return nextSeqNum;
-  }
-
-  /**
    * Internal helper for appending to history without acquiring lock.
    */
   private async _appendToHistoryUnlocked(
     workspaceId: string,
-    message: MuxMessage
+    message: MuxMessage,
+    /** The next free sequence, from refreshSequenceCounterUnderWriteLock under the same lock. */
+    next: number
   ): Promise<Result<void>> {
     try {
-      const workspaceDir = this.getSessionDir(workspaceId);
-      await this.files.ensurePrivateDir(workspaceDir);
-
-      // DEBUG: Log message append with caller stack trace
-      const stack = new Error().stack?.split("\n").slice(2, 6).join("\n") ?? "no stack";
-      log.debug(
-        `[HISTORY APPEND] workspaceId=${workspaceId} role=${message.role} id=${message.id}`
-      );
-      log.debug(`[HISTORY APPEND] Call stack:\n${stack}`);
-
-      // Ensure message has a history sequence number
-      if (!message.metadata) {
-        // Create metadata with history sequence
-        const nextSeqNum = await this.getNextHistorySequence(workspaceId);
-        assert(
-          isNonNegativeInteger(nextSeqNum),
-          "getNextHistorySequence must return a non-negative integer"
+      // withCrossProcessWriteLock, which every caller holds, made the session directory.
+      // A message without a sequence takes the next one; one that brings its own keeps it. The
+      // next comes from the persisted max, so a stale recovered row cannot regress the counter and
+      // make the next live append look like a user edit/truncation in the renderer.
+      const sequence = message.metadata?.historySequence ?? next;
+      if (sequence < next) {
+        return Err(
+          `Refusing to append stale historySequence ${sequence}; next sequence is ${next}`
         );
-        message.metadata = {
-          historySequence: nextSeqNum,
-        };
-        this.sequenceCounters.set(workspaceId, nextSeqNum + 1);
-      } else {
-        // Message already has metadata, but may need historySequence assigned
-        const existingSeqNum = message.metadata.historySequence;
-        if (existingSeqNum !== undefined) {
-          assert(
-            isNonNegativeInteger(existingSeqNum),
-            "appendToHistory requires historySequence to be a non-negative integer when provided"
-          );
-
-          // Already has a history sequence. Initialize from persisted max first so a stale
-          // recovered row cannot regress the counter and make the next live append look like
-          // a user edit/truncation in the renderer.
-          const currentCounter = await this.getNextHistorySequence(workspaceId);
-          assert(
-            isNonNegativeInteger(currentCounter),
-            "history sequence counter must remain a non-negative integer"
-          );
-          if (existingSeqNum < currentCounter) {
-            return Err(
-              `Refusing to append stale historySequence ${existingSeqNum}; next sequence is ${currentCounter}`
-            );
-          }
-          this.sequenceCounters.set(workspaceId, existingSeqNum + 1);
-        } else {
-          // Has metadata but no historySequence, assign one
-          const nextSeqNum = await this.getNextHistorySequence(workspaceId);
-          assert(
-            isNonNegativeInteger(nextSeqNum),
-            "getNextHistorySequence must return a non-negative integer"
-          );
-          message.metadata = {
-            ...message.metadata,
-            historySequence: nextSeqNum,
-          };
-          this.sequenceCounters.set(workspaceId, nextSeqNum + 1);
-        }
       }
+      // An unsafe sequence (2^53, 1e300, or past Number.MAX_SAFE_INTEGER once the sequences are
+      // exhausted) would leave the counter where n + 1 can equal n.
+      if (!isSafeNonNegativeInteger(sequence)) {
+        return Err(
+          `Refusing to append historySequence ${String(sequence)}; it is not a safe non-negative integer`
+        );
+      }
+      message.metadata = { ...message.metadata, historySequence: sequence };
+      this.advanceSequenceCounter(workspaceId, sequence + 1);
 
       // Store the message with workspace context
       const historyEntry = {
@@ -3906,12 +3596,7 @@ export class HistoryService {
         workspaceId,
       };
 
-      // DEBUG: Log assigned sequence number
-      log.debug(
-        `[HISTORY APPEND] Assigned historySequence=${message.metadata.historySequence ?? "unknown"} role=${message.role}`
-      );
-
-      await this.fenceContextResetUnderHistoryLock(workspaceId, [message]);
+      await this.contextResetFence.beforeAppend(workspaceId, [message]);
       await this.getAppendProvenance(workspaceId).appendChat(
         Buffer.from(JSON.stringify(historyEntry) + "\n")
       );
@@ -3919,27 +3604,6 @@ export class HistoryService {
     } catch (error) {
       const message = getErrorMessage(error);
       return Err(`Failed to append to history: ${message}`);
-    }
-  }
-
-  private async fenceContextResetUnderHistoryLock(
-    workspaceId: string,
-    messages: readonly MuxMessage[],
-    publication?: HistoryPublicationObserver
-  ): Promise<void> {
-    if (
-      messages.some((message) => getContextBoundaryKind(message) === CONTEXT_BOUNDARY_KINDS.RESET)
-    ) {
-      // Reset/rollover discards context captured by foreign compactors too. Advance
-      // after admission but before appending under the same lock, so a failed
-      // generation write cannot leave a durable reset open to stale publication.
-      // If later history staging loses ownership, keep this conservative fence: it
-      // may require recomputing a summary, but only the history receipt accepts input.
-      await this.getContinuousCompactionJournal(workspaceId).advanceGenerationUnderHistoryLock(
-        publication?.onGenerationAdvanced,
-        publication?.assertStillOwned,
-        publication?.isCurrent
-      );
     }
   }
 
@@ -4125,12 +3789,25 @@ export class HistoryService {
       // mismatched archive/chat state.
       // Receipt finalization must also leave a successor's provenance untouched after reclamation.
       return this.getAppendProvenance(workspaceId).runMutation(async () => {
-        if (await this.truncateRecoveryArtifactsPresent(workspaceId))
-          invalidateHistoryAppendProvenance();
-        await this.recoverTruncateTransactionUnlocked(workspaceId, assertStillOwned);
+        await this.recoverTruncateBeforeWrite(workspaceId, assertStillOwned);
         return operation(assertStillOwned);
       }, assertStillOwned);
     });
+  }
+
+  /**
+   * Truncate recovery for a writer under the history write lock. The artifact probe is part of
+   * recovery: a failed stat must not pass as a rotation error (TruncateRecoveryError).
+   */
+  private async recoverTruncateBeforeWrite(
+    workspaceId: string,
+    assertStillOwned: (() => Promise<void>) | undefined
+  ): Promise<void> {
+    try {
+      await this.truncateRecovery.recoverBeforeWrite(workspaceId, assertStillOwned);
+    } catch (error) {
+      throw new TruncateRecoveryError(getErrorMessage(error), { cause: error });
+    }
   }
 
   /** Bare cross-process history file lock; see withCrossProcessWriteLock. */
@@ -4151,21 +3828,35 @@ export class HistoryService {
    * FIRST inside the write lock from every path that ASSIGNS new sequences
    * from the cached counter (the append family): the cache can be stale once
    * the lock lands — a foreign backend may have appended rows with higher
-   * sequences since this process last looked — and a stale assignment would
-   * duplicate a foreign row's sequence (updateHistory() replaces the first
-   * row matching a sequence, so a duplicate lets a later stream finalization
-   * overwrite an unrelated foreign row). Advance-only: delete/truncate flows
-   * recompute their own counters from the post-mutation file under this same
-   * lock and may deliberately allow removed sequences to be reused, so they
-   * must not be pre-seeded here. Same cost class as the recovery scan that
-   * precedes every operation (active file is bounded by rotation).
+   * sequences, or removed rows and raised the no-reuse floor, since this
+   * process last looked — and a stale assignment would duplicate a foreign
+   * row's sequence (citations name a row by its sequence, see
+   * reserveRemovedHistorySequencesUnderWriteLock, and updateHistory() finds a
+   * row by its message id and checks that sequence). Advance-only: delete/truncate flows reserve their
+   * removed sequences in the floor file instead
+   * (reserveRemovedHistorySequencesUnderWriteLock). Same cost class as the
+   * recovery scan that precedes every operation (active file is bounded by
+   * rotation).
+   *
+   * User rationale: a stale partial or hand-edited chat.jsonl can leave an old
+   * historySequence at the tail. Initializing from the tail would make the next
+   * live message look like an edit/truncation to the renderer, so scan for max.
    */
-  private async refreshSequenceCounterUnderWriteLock(workspaceId: string): Promise<void> {
-    const persistedNext = (await this.getMaxHistorySequence(workspaceId)) + 1;
-    const cached = this.sequenceCounters.get(workspaceId);
-    if (cached === undefined || persistedNext > cached) {
-      this.sequenceCounters.set(workspaceId, persistedNext);
-    }
+  private async refreshSequenceCounterUnderWriteLock(workspaceId: string): Promise<number> {
+    return this.advanceSequenceCounter(
+      workspaceId,
+      (await this.getMaxHistorySequence(workspaceId)) + 1
+    );
+  }
+
+  /**
+   * Advance-only: the counter moves up to `next` (a sequence the files showed, or one past an
+   * issued one) and never down, and returns where it stands.
+   */
+  private advanceSequenceCounter(workspaceId: string, next: number): number {
+    const advanced = Math.max(next, this.sequenceCounters.get(workspaceId) ?? next);
+    this.sequenceCounters.set(workspaceId, advanced);
+    return advanced;
   }
 
   /**
@@ -4186,7 +3877,7 @@ export class HistoryService {
       return await this.fileLocks.withLock(workspaceId, () =>
         this.withCrossProcessWriteLock(workspaceId, async (assertStillOwned) => {
           const result = await operation(assertStillOwned);
-          if (!result.success) invalidateHistoryAppendProvenance();
+          if (!result.success) this.getAppendProvenance(workspaceId).invalidate();
           return result;
         })
       );
@@ -4260,8 +3951,8 @@ export class HistoryService {
     message: MuxMessage,
     assertStillOwned: () => Promise<void>
   ): Promise<Result<void>> {
-    await this.refreshSequenceCounterUnderWriteLock(workspaceId);
-    const result = await this._appendToHistoryUnlocked(workspaceId, message);
+    const next = await this.refreshSequenceCounterUnderWriteLock(workspaceId);
+    const result = await this._appendToHistoryUnlocked(workspaceId, message, next);
     if (result.success) {
       // A new durable boundary seals the previous epoch — rotate it out of
       // chat.jsonl so subsequent reads/rewrites stay O(active epoch).
@@ -4335,7 +4026,7 @@ export class HistoryService {
           options.replaceUnreadable
         );
         return this.getAppendProvenance(workspaceId).runMutation(async () => {
-          await this.recoverTruncateTransactionUnlocked(workspaceId, checkLock);
+          await this.truncateRecovery.recover(workspaceId, checkLock);
           return Ok(await this.captureCompactionReplacementUnderHistoryLock(workspaceId));
         }, checkLock);
       }).catch((error: unknown) => Err(`Failed to capture replacement: ${getErrorMessage(error)}`));
@@ -4887,7 +4578,7 @@ export class HistoryService {
       await assertUnchanged();
       return Ok(async () => {
         // The cancellation adapter holds a bare lock; only the public history path recovers.
-        if (await this.truncateRecoveryArtifactsPresent(workspaceId))
+        if (await this.truncateRecovery.pending(workspaceId))
           throw new Error("Compaction history requires recovery before verification");
         await assertUnchanged();
         return value;
@@ -4949,7 +4640,7 @@ export class HistoryService {
     publication?: HistoryPublicationObserver
   ): Promise<Result<void>> {
     try {
-      await this.refreshSequenceCounterUnderWriteLock(workspaceId);
+      let next = await this.refreshSequenceCounterUnderWriteLock(workspaceId);
       const workspaceDir = this.getSessionDir(workspaceId);
       await this.files.ensurePrivateDir(workspaceDir);
       for (const message of messages) {
@@ -4957,13 +4648,9 @@ export class HistoryService {
           message.metadata?.historySequence === undefined,
           "appendManyToHistory messages must not carry pre-assigned historySequence values"
         );
-        const nextSeqNum = await this.getNextHistorySequence(workspaceId);
-        assert(
-          isNonNegativeInteger(nextSeqNum),
-          "getNextHistorySequence must return a non-negative integer"
-        );
-        message.metadata = { ...message.metadata, historySequence: nextSeqNum };
-        this.sequenceCounters.set(workspaceId, nextSeqNum + 1);
+        message.metadata = { ...message.metadata, historySequence: next };
+        next++;
+        this.sequenceCounters.set(workspaceId, next);
       }
       // Atomic all-or-nothing commit (r48): fs.appendFile is not
       // transactional — an ENOSPC or crash mid-write could persist the
@@ -4974,7 +4661,7 @@ export class HistoryService {
       // temp-and-rename helper the other history mutations use, under the
       // cross-process append lock (r50) so a foreign backend's row cannot
       // land between this read and the replace and be silently deleted.
-      await this.fenceContextResetUnderHistoryLock(workspaceId, messages, publication);
+      await this.contextResetFence.beforeAppend(workspaceId, messages, publication);
       // A single accepted trigger needs no batch rewrite. Keep ordinary typing append-only
       // while provenance still owns torn-tail handling and exact byte certification.
       const atomic = !publication || messages.length !== 1;
@@ -5023,14 +4710,14 @@ export class HistoryService {
       workspaceId,
       "Failed to append history",
       async (assertStillOwned) => {
-        await this.refreshSequenceCounterUnderWriteLock(workspaceId);
+        const next = await this.refreshSequenceCounterUnderWriteLock(workspaceId);
         // Tail check + append under the cross-process lock (r50) so a foreign
         // backend's append cannot land between the check and this write.
         const tail = await this.readLastMessagesFromFile(this.getChatHistoryPath(workspaceId), 1);
         if (tail.length === 0 || tail[0].id !== expectedTailMessageId) {
           return Ok("tail-mismatch");
         }
-        const result = await this._appendToHistoryUnlocked(workspaceId, message);
+        const result = await this._appendToHistoryUnlocked(workspaceId, message, next);
         if (!result.success) {
           return Err(result.error);
         }
@@ -5160,6 +4847,7 @@ export class HistoryService {
           row === current ? replacement : row
         );
         let removedCurrentBoundary = false;
+        let nextSequence = 0;
         if (action === "rollback-heartbeat") {
           const boundary = await readCompactionPendingHistoryBoundary(
             { chat: historyPath, archive: this.getChatArchivePath(workspaceId) },
@@ -5185,6 +4873,9 @@ export class HistoryService {
               1
             )
           );
+          nextSequence = await this.reserveRemovedHistorySequencesUnderWriteLock(workspaceId, [
+            current,
+          ]);
           await assertStillOwned();
           if (!isCurrent()) return Ok("skipped");
         }
@@ -5197,7 +4888,7 @@ export class HistoryService {
           // Admission may change while the file is staged. The final check and rename
           // are synchronous, so the retired owner cannot publish in that gap.
           if (!isCurrent()) return Ok("skipped");
-          invalidateHistoryAppendProvenance();
+          this.getAppendProvenance(workspaceId).invalidate();
           this.files.renameSync(stagedPath, historyPath);
           published = true;
           // Inactive G2a receipt seam: absence alone cannot authorize restoring pending
@@ -5208,11 +4899,8 @@ export class HistoryService {
             log.error("Compaction cleanup commit observer failed", error);
           }
           if (action === "rollback-heartbeat") {
-            // Do not reuse the removed row's sequence within this process.
-            this.sequenceCounters.set(
-              workspaceId,
-              Math.max(this.sequenceCounters.get(workspaceId) ?? 0, sequence + 1)
-            );
+            // Never reuse the removed row's sequence: the reservation covers it and the cache.
+            this.sequenceCounters.set(workspaceId, nextSequence);
           }
           if (reconcileUnderLock) {
             try {
@@ -5260,7 +4948,7 @@ export class HistoryService {
       workspaceId,
       "Failed to reject context-budget request",
       async () => {
-        invalidateHistoryAppendProvenance();
+        this.getAppendProvenance(workspaceId).invalidate();
         const historyPath = this.getChatHistoryPath(workspaceId);
         const { rows, messages } = await this.readHistoryForRewrite(historyPath);
         // Match request assembly's newest identity when repaired history reuses an id/sequence.
@@ -5409,7 +5097,7 @@ export class HistoryService {
     assertStillOwned: (() => Promise<void>) | undefined,
     publication?: HistoryPublicationObserver
   ): Promise<Result<void>> {
-    invalidateHistoryAppendProvenance();
+    this.getAppendProvenance(workspaceId).invalidate();
     try {
       const historyPath = this.getChatHistoryPath(workspaceId);
 
@@ -5428,9 +5116,9 @@ export class HistoryService {
       );
 
       // Find and replace the message's own row: match by message id, with historySequence as a
-      // consistency check. After an edit truncation (possibly by a foreign backend) the sequence
-      // can be reused by a newer row, and a late completion of the discarded turn must not
-      // overwrite it.
+      // consistency check. This build never reuses a removed sequence, but after an edit
+      // truncation by an older build (or a foreign backend running one) a newer row can hold
+      // it, and a late completion of the discarded turn must not overwrite that row.
       let found = false;
       let persistedMessage: MuxMessage | undefined;
       for (let i = 0; i < messages.length; i++) {
@@ -5563,14 +5251,14 @@ export class HistoryService {
       ))
     )
       return Err("Compaction publication changed");
-    invalidateHistoryAppendProvenance();
+    this.getAppendProvenance(workspaceId).invalidate();
     try {
       // r52: this path assigns fresh sequences (appended summary + every
       // preserved tail copy) from the cached counter, so it needs the
       // same in-lock refresh as the append family — a stale cache would
       // duplicate a foreign backend's sequences and let a later
       // updateHistory() replace an unrelated row.
-      await this.refreshSequenceCounterUnderWriteLock(workspaceId);
+      let next = await this.refreshSequenceCounterUnderWriteLock(workspaceId);
       if (assertStillOwned) await assertStillOwned();
       await this.files.ensurePrivateDir(this.getSessionDir(workspaceId));
       const historyPath = this.getChatHistoryPath(workspaceId);
@@ -5624,12 +5312,12 @@ export class HistoryService {
           summaryMessage.metadata?.historySequence === undefined,
           "persistBoundaryWithTailCopies append expects an unsequenced summary"
         );
-        const nextSeqNum = await this.getNextHistorySequence(workspaceId);
         persistedSummary = {
           ...summaryMessage,
-          metadata: { ...summaryMessage.metadata, historySequence: nextSeqNum },
+          metadata: { ...summaryMessage.metadata, historySequence: next },
         };
-        this.sequenceCounters.set(workspaceId, nextSeqNum + 1);
+        next++;
+        this.sequenceCounters.set(workspaceId, next);
         appended.set(summaryMessage, persistedSummary);
         messages.push(persistedSummary);
       }
@@ -5639,9 +5327,9 @@ export class HistoryService {
           copy.metadata?.historySequence === undefined,
           "persistBoundaryWithTailCopies expects unsequenced tail copies"
         );
-        const seq = await this.getNextHistorySequence(workspaceId);
-        const persistedCopy = { ...copy, metadata: { ...copy.metadata, historySequence: seq } };
-        this.sequenceCounters.set(workspaceId, seq + 1);
+        const persistedCopy = { ...copy, metadata: { ...copy.metadata, historySequence: next } };
+        next++;
+        this.sequenceCounters.set(workspaceId, next);
         appended.set(copy, persistedCopy);
         messages.push(persistedCopy);
       }
@@ -5711,7 +5399,7 @@ export class HistoryService {
       workspaceId,
       "Failed to delete messages",
       async () => {
-        invalidateHistoryAppendProvenance();
+        this.getAppendProvenance(workspaceId).invalidate();
         try {
           const { rows, messages } = await this.readHistoryForRewrite(
             this.getChatHistoryPath(workspaceId)
@@ -5727,6 +5415,10 @@ export class HistoryService {
           const filteredMessages = messages.filter((message) => !ids.has(message.id));
           const historyEntries = this.serializeHistoryRewrite(rows, workspaceId, (row) =>
             ids.has(row.id) ? null : row
+          );
+          const reservedNext = await this.reserveRemovedHistorySequencesUnderWriteLock(
+            workspaceId,
+            messages.filter((message) => ids.has(message.id))
           );
           await this.fenceDeletedMessagesUnderHistoryLock(workspaceId, rows, ids);
           await this.files.writeFileAtomic(this.getChatHistoryPath(workspaceId), historyEntries);
@@ -5748,7 +5440,7 @@ export class HistoryService {
             return sequence > max ? sequence : max;
           }, this.getProtectedRewriteMaxSequence(rows));
           const archiveMaxSeq = await this.getArchiveTailMaxSequence(workspaceId);
-          const nextSeq = Math.max(maxSeq, archiveMaxSeq) + 1;
+          const nextSeq = Math.max(maxSeq + 1, archiveMaxSeq + 1, reservedNext);
           assert(
             isNonNegativeInteger(nextSeq),
             "next history sequence counter after batch delete must be a non-negative integer"
@@ -5820,7 +5512,7 @@ export class HistoryService {
     workspaceId: string,
     messageId: string
   ): Promise<Result<number[]>> {
-    invalidateHistoryAppendProvenance();
+    this.getAppendProvenance(workspaceId).invalidate();
     // The sequences of the removed rows (every row with this id), for callers that publish them.
     const sequencesOf = (removed: readonly MuxMessage[]) =>
       removed.flatMap((msg) => {
@@ -5848,10 +5540,14 @@ export class HistoryService {
           return Err(`Message with ID ${messageId} not found in history`);
         }
 
-        // Archived rows are strictly older than active rows, so deleting one
-        // can never affect the sequence counter.
+        // Archived rows are strictly older than active rows, but an archive-only session's
+        // newest row may be the deleted one, so it still raises the no-reuse floor.
         const archiveEntries = this.serializeHistoryRewrite(archiveRows, workspaceId, (row) =>
           row.id === messageId ? null : row
+        );
+        const reservedNext = await this.reserveRemovedHistorySequencesUnderWriteLock(
+          workspaceId,
+          archiveMessages.filter((msg) => msg.id === messageId)
         );
         await this.fenceDeletedMessagesUnderHistoryLock(
           workspaceId,
@@ -5860,6 +5556,8 @@ export class HistoryService {
           messages.length
         );
         await this.files.writeFileAtomic(this.getChatArchivePath(workspaceId), archiveEntries);
+        // The reservation already covers the cached counter.
+        this.sequenceCounters.set(workspaceId, reservedNext);
         return Ok(sequencesOf(archiveMessages));
       }
 
@@ -5868,12 +5566,16 @@ export class HistoryService {
         row.id === messageId ? null : row
       );
 
+      const reservedNext = await this.reserveRemovedHistorySequencesUnderWriteLock(
+        workspaceId,
+        messages.filter((msg) => msg.id === messageId)
+      );
       await this.fenceDeletedMessagesUnderHistoryLock(workspaceId, rows, new Set([messageId]));
       // Atomic write prevents corruption if app crashes mid-write
       await this.files.writeFileAtomic(historyPath, historyEntries);
 
-      // Keep the in-memory sequence counter monotonic. It's okay to reuse deleted sequence
-      // numbers on restart, but we must not regress within a running process.
+      // Keep the sequence counter monotonic, now and after a restart: the floor file
+      // (reservedNext) keeps the deleted sequences from being reused.
       const maxSeq = filteredMessages.reduce((max, msg) => {
         const seq = msg.metadata?.historySequence;
         if (seq === undefined) {
@@ -5899,7 +5601,7 @@ export class HistoryService {
       // process would cache a counter below archived rows and reuse their
       // historySequence values on the next append.
       const archiveMaxSeq = await this.getArchiveTailMaxSequence(workspaceId);
-      const nextSeq = Math.max(maxSeq, archiveMaxSeq) + 1;
+      const nextSeq = Math.max(maxSeq + 1, archiveMaxSeq + 1, reservedNext);
       assert(
         isNonNegativeInteger(nextSeq),
         "next history sequence counter after delete must be a non-negative integer"
@@ -6035,7 +5737,7 @@ export class HistoryService {
       workspaceId,
       "Failed to truncate history",
       async (assertStillOwned) => {
-        invalidateHistoryAppendProvenance();
+        this.getAppendProvenance(workspaceId).invalidate();
         try {
           const replacement = options?.replacement;
           const publication: HistoryPublicationObserver | undefined = replacement && {
@@ -6109,6 +5811,10 @@ export class HistoryService {
           );
 
           const archiveMaxSeq = await this.getArchiveTailMaxSequence(workspaceId);
+          const reservedNext = await this.reserveRemovedHistorySequencesUnderWriteLock(
+            workspaceId,
+            removedMessages
+          );
 
           // A real edit must retire captured provider context; missing targets,
           // keep-target-at-tail no-ops and display-only cuts retain publication.
@@ -6146,10 +5852,9 @@ export class HistoryService {
             return seq > max ? seq : max;
           }, this.getProtectedRewriteMaxSequence(rows));
           // Sealed archive rows keep their sequences across an active-epoch
-          // truncation. When the truncation empties the active file, floor the
-          // counter with the archive max so new appends can never reuse archived
-          // sequence numbers.
-          const nextSeq = Math.max(maxTruncatedSeq, archiveMaxSeq) + 1;
+          // truncation, and the floor file keeps the removed ones: an edit's new
+          // message lands above every row it replaced.
+          const nextSeq = Math.max(maxTruncatedSeq + 1, archiveMaxSeq + 1, reservedNext);
           assert(
             isNonNegativeInteger(nextSeq),
             "next history sequence counter after truncation must be a non-negative integer"
@@ -6220,6 +5925,10 @@ export class HistoryService {
       if (lastArchiveRow && lastArchiveRow.raw.at(-1) !== 10 && activeEpochRows.length > 0) {
         archiveRows.push({ raw: Buffer.from("\n"), message: undefined });
       }
+      const reservedNext = await this.reserveRemovedHistorySequencesUnderWriteLock(
+        workspaceId,
+        removedMessages
+      );
       if (tailCutChangesProviderContext(removedMessages)) {
         await this.getContinuousCompactionJournal(workspaceId).advanceGenerationUnderHistoryLock(
           replacement?.onGenerationAdvanced,
@@ -6267,7 +5976,7 @@ export class HistoryService {
 
         return seq > max ? seq : max;
       }, protectedMaxSeq);
-      const nextSeq = maxTruncatedSeq + 1;
+      const nextSeq = Math.max(maxTruncatedSeq + 1, reservedNext);
       assert(
         isNonNegativeInteger(nextSeq),
         "next history sequence counter after archived truncation must be a non-negative integer"
@@ -6389,7 +6098,7 @@ export class HistoryService {
       workspaceId,
       "Failed to truncate history",
       async (assertStillOwned) => {
-        invalidateHistoryAppendProvenance();
+        this.getAppendProvenance(workspaceId).invalidate();
         try {
           const { rows: archiveRows, messages: archivedMessages } =
             await this.readHistoryForRewrite(this.getChatArchivePath(workspaceId));
@@ -6405,13 +6114,17 @@ export class HistoryService {
             // Explicit full-clear intent includes display-only or malformed history.
             // Plain storage cleanup may be a no-op; explicit context destruction also fences
             // attachments from legacy sessions whose transcript is already empty.
+            const reservedNext = await this.reserveRemovedHistorySequencesUnderWriteLock(
+              workspaceId,
+              messages
+            );
             if (options?.fenceEmptyHistory || archiveRows.length > 0 || chatRows.length > 0) {
               await this.getContinuousCompactionJournal(
                 workspaceId
               ).advanceGenerationUnderHistoryLock(undefined, assertStillOwned);
             }
             await this.rewriteHistoryFilesUnlocked(workspaceId, null, null);
-            this.sequenceCounters.set(workspaceId, 0);
+            this.sequenceCounters.set(workspaceId, reservedNext);
             return Ok(allSequences);
           }
 
@@ -6466,11 +6179,15 @@ export class HistoryService {
                 "Truncation would remove every remaining message; retry to run it as a full clear."
               );
             }
+            const reservedNext = await this.reserveRemovedHistorySequencesUnderWriteLock(
+              workspaceId,
+              messages
+            );
             await this.getContinuousCompactionJournal(
               workspaceId
             ).advanceGenerationUnderHistoryLock();
             await this.rewriteHistoryFilesUnlocked(workspaceId, null, null);
-            this.sequenceCounters.set(workspaceId, 0);
+            this.sequenceCounters.set(workspaceId, reservedNext);
             return Ok(allSequences);
           }
 
@@ -6515,6 +6232,10 @@ export class HistoryService {
             retainedMessages,
             sanitize
           );
+          const reservedNext = await this.reserveRemovedHistorySequencesUnderWriteLock(
+            workspaceId,
+            deletedMessages
+          );
           // Trimming sealed or display-only rows does not change a compactor's
           // active provider context, so only an active-context cut retires it.
           if (activeContextChanged) {
@@ -6555,7 +6276,7 @@ export class HistoryService {
 
             return seq > max ? seq : max;
           }, protectedMaxSeq);
-          const nextSeq = maxRemainingSeq + 1;
+          const nextSeq = Math.max(maxRemainingSeq + 1, reservedNext);
           assert(
             isNonNegativeInteger(nextSeq),
             "next history sequence counter after truncateHistory must be a non-negative integer"
@@ -6623,7 +6344,7 @@ export class HistoryService {
       newWorkspaceId,
       "Failed to migrate workspace history",
       async () => {
-        invalidateHistoryAppendProvenance();
+        this.getAppendProvenance(newWorkspaceId).invalidate();
         try {
           // Migrate the sealed archive first so a crash mid-migration never leaves
           // the active file pointing at a stale-ID archive.
@@ -6653,17 +6374,17 @@ export class HistoryService {
           const { rows, messages } = await this.readHistoryForRewrite(
             this.getChatHistoryPath(newWorkspaceId)
           );
+          // Transfer the sequence counter, floored by everything the renamed session dir
+          // witnesses: archived rows and the no-reuse floor file (it moved with the dir). A
+          // cleared or archive-only session renamed in a fresh process has no cached counter,
+          // and seeding 0 would reuse removed or archived historySequence values.
           const oldCounter = Math.max(
             this.sequenceCounters.get(oldWorkspaceId) ?? 0,
-            this.getProtectedRewriteMaxSequence([...archiveRows, ...rows]) + 1
+            this.getProtectedRewriteMaxSequence([...archiveRows, ...rows]) + 1,
+            (await this.getMaxHistorySequence(newWorkspaceId)) + 1
           );
           if (messages.length === 0) {
-            // No active messages to migrate, just transfer the sequence counter.
-            // Floor it with the archive max: an archive-only session (active file
-            // deleted/truncated) renamed in a fresh process has no cached counter,
-            // and seeding 0 would reuse archived historySequence values.
-            const archiveFloor = (await this.getArchiveTailMaxSequence(newWorkspaceId)) + 1;
-            this.sequenceCounters.set(newWorkspaceId, Math.max(oldCounter, archiveFloor));
+            this.sequenceCounters.set(newWorkspaceId, oldCounter);
             this.sequenceCounters.delete(oldWorkspaceId);
             return Ok(undefined);
           }

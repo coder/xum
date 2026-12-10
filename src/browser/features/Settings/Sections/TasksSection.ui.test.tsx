@@ -255,6 +255,27 @@ function getLatestSavePayload(saveConfig: ReturnType<typeof mock>) {
   };
 }
 
+/** Anthropic documents Fast mode for this model on the direct API (see anthropicFastMode.ts). */
+const FAST_CAPABLE_MODEL = "anthropic:claude-opus-5-5";
+
+/** Opens the card's Reasoning menu unless it is open, and returns its Fast mode toggle. */
+function openFastToggle(container: HTMLElement): HTMLElement {
+  if (within(container).queryByRole("listbox", { name: "Reasoning effort" }) == null) {
+    fireEvent.click(within(container).getByRole("button", { name: "Reasoning" }));
+  }
+  const toggle = container.querySelector('[data-component="FastModeToggle"]');
+  if (!(toggle instanceof HTMLElement)) throw new Error("Fast mode toggle not rendered");
+  return toggle;
+}
+
+function clickFastToggle(container: HTMLElement): void {
+  fireEvent.click(openFastToggle(container));
+}
+
+function readFastToggle(container: HTMLElement): string | null {
+  return openFastToggle(container).getAttribute("aria-pressed");
+}
+
 // The Reasoning control is the shared ThinkingSelectorControl (inline menu, not
 // a native select), so tests drive it by opening the trigger and clicking rows.
 function selectReasoningOption(container: HTMLElement, optionName: string) {
@@ -441,7 +462,12 @@ describe("TasksSection Exec subagent defaults", () => {
           .getByRole("button", { name: /Pro mode/ })
           .getAttribute("aria-pressed")
       ).toBe("mixed");
-      expect(within(row).queryByRole("button", { name: /Fast mode/ })).toBeNull();
+      // Fast is offered for the launch-time model but not borrowed from global Exec.
+      expect(
+        within(row)
+          .getByRole("button", { name: /Fast mode/ })
+          .getAttribute("aria-pressed")
+      ).toBe("false");
       expect(view.saveConfig).not.toHaveBeenCalled();
     }
   );
@@ -851,6 +877,93 @@ describe("TasksSection Exec subagent defaults", () => {
 
     expect(within(card).getByRole("listbox", { name: "Reasoning effort" })).toBeTruthy();
     expect(card.querySelector('[data-component="ProModeToggle"]')).toBeNull();
+  });
+
+  test("the Exec sub-agent card's Fast toggle saves and clears the delegated speed", async () => {
+    const view = renderTasksSection();
+    const row = await view.findByRole("group", { name: "Exec defaults" });
+
+    // The model is the calling chat's, known only at launch, so Fast is offered (like Pro).
+    expect(readFastToggle(row)).toBe("false");
+    clickFastToggle(row);
+    await waitFor(() =>
+      expect(getLatestSavePayload(view.saveConfig).agentAiDefaults.exec?.subagent).toEqual({
+        serviceTier: "priority",
+      })
+    );
+    expect(readFastToggle(row)).toBe("true");
+
+    // Off returns the card to inherit: the field goes and the emptied entry with it.
+    clickFastToggle(row);
+    await waitFor(() =>
+      expect(getLatestSavePayload(view.saveConfig).agentAiDefaults.exec).toBeUndefined()
+    );
+    expect(readFastToggle(row)).toBe("false");
+  });
+
+  test("a sub-agent card's Fast toggle saves and clears its speed; UI agent cards offer none", async () => {
+    providersConfigSpy = spyOn(getProvidersConfigStore(), "getConfig").mockReturnValue({
+      anthropic: { apiKeySet: true, isEnabled: true, isConfigured: true },
+    });
+    const view = renderTasksSection({
+      agentAiDefaults: {
+        explore: { modelString: FAST_CAPABLE_MODEL },
+        plan: { modelString: FAST_CAPABLE_MODEL },
+      },
+    });
+    await view.findByText("Explore");
+    const explore = getAgentCardByName(view, "Explore");
+
+    clickFastToggle(explore);
+    await waitFor(() =>
+      expect(getLatestSavePayload(view.saveConfig).agentAiDefaults.explore).toEqual({
+        modelString: FAST_CAPABLE_MODEL,
+        serviceTier: "priority",
+      })
+    );
+    clickFastToggle(explore);
+    await waitFor(() =>
+      expect(getLatestSavePayload(view.saveConfig).agentAiDefaults.explore).toEqual({
+        modelString: FAST_CAPABLE_MODEL,
+      })
+    );
+
+    // Interactive speed stays a per-chat choice, so a UI agent card has no Fast toggle.
+    const plan = getAgentCardByName(view, "Plan");
+    fireEvent.click(within(plan).getByRole("button", { name: "Reasoning" }));
+    expect(within(plan).getByRole("listbox", { name: "Reasoning effort" })).toBeTruthy();
+    expect(plan.querySelector('[data-component="FastModeToggle"]')).toBeNull();
+  });
+
+  test("a sub-agent card shows the speed its base gives it; off under a Fast base saves Standard", async () => {
+    providersConfigSpy = spyOn(getProvidersConfigStore(), "getConfig").mockReturnValue({
+      anthropic: { apiKeySet: true, isEnabled: true, isConfigured: true },
+    });
+    const view = renderTasksSection({
+      agentAiDefaults: {
+        // Explore's declared base is Exec, so a delegated Exec Fast default reaches it.
+        exec: { subagent: { serviceTier: "priority" } },
+        explore: { modelString: FAST_CAPABLE_MODEL },
+      },
+    });
+    await view.findByText("Explore");
+    const explore = getAgentCardByName(view, "Explore");
+    expect(readFastToggle(explore)).toBe("true");
+
+    clickFastToggle(explore);
+    await waitFor(() =>
+      expect(getLatestSavePayload(view.saveConfig).agentAiDefaults.explore).toEqual({
+        modelString: FAST_CAPABLE_MODEL,
+        serviceTier: "default",
+      })
+    );
+    expect(readFastToggle(explore)).toBe("false");
+    clickFastToggle(explore);
+    await waitFor(() =>
+      expect(getLatestSavePayload(view.saveConfig).agentAiDefaults.explore).toEqual({
+        modelString: FAST_CAPABLE_MODEL,
+      })
+    );
   });
 });
 
@@ -1283,6 +1396,36 @@ describe("TasksSection prompt cache TTL", () => {
     );
   });
 
+  test("the sub-agent Exec card keeps its own TTL apart from UI Exec's", async () => {
+    setGlobalCacheTtl("5m");
+    const view = renderTasksSection({ agentAiDefaults: { exec: { cacheTtl: "1h" } } });
+    await view.findByRole("group", { name: "Exec defaults" });
+    const subagentSelect = () => cacheSelect(view, "exec sub-agent");
+
+    // Without its own value a delegated Exec run takes UI Exec's, not the global 5m.
+    expect(selectedOptionText(subagentSelect())).toBe("Inherit (1 hour)");
+
+    fireEvent.change(subagentSelect()!, { target: { value: "5m" } });
+    await waitFor(() =>
+      expect(getLatestSavePayload(view.saveConfig).agentAiDefaults.exec).toEqual({
+        cacheTtl: "1h",
+        subagent: { cacheTtl: "5m" },
+      })
+    );
+    expect(selectedOptionText(cacheSelect(view, "exec"))).toBe("1 hour");
+
+    fireEvent.change(subagentSelect()!, { target: { value: "__inherit__" } });
+    await waitFor(() =>
+      expect(getLatestSavePayload(view.saveConfig).agentAiDefaults.exec).toEqual({
+        cacheTtl: "1h",
+      })
+    );
+
+    // Inherit follows a later UI Exec change.
+    fireEvent.change(cacheSelect(view, "exec")!, { target: { value: "5m" } });
+    await waitFor(() => expect(selectedOptionText(subagentSelect())).toBe("Inherit (5 minutes)"));
+  });
+
   test("an unknown agent's stale value shows and resets to Inherit", async () => {
     const view = renderTasksSection({ agentAiDefaults: { mystery: { cacheTtl: "1h" } } });
     await view.findAllByText("Plan");
@@ -1431,15 +1574,17 @@ describe("TasksSection prompt cache TTL", () => {
     );
   });
 
-  test("is absent on the delegated Exec card and on headless agents", async () => {
+  test("is absent on headless agents, and the delegated Exec card has its own", async () => {
     experimentsEnabledByDefault = true; // shows the Dream and Status Page cards
     const view = renderTasksSection();
     await view.findByText("Dream");
 
     expect(cacheSelect(view, "exec")).toBeTruthy();
     expect(
-      within(getExecSubagentRow(view)).queryByRole("combobox", { name: /prompt cache/ })
-    ).toBeNull();
+      within(getExecSubagentRow(view))
+        .getAllByRole("combobox", { name: /prompt cache/ })
+        .map((select) => select.getAttribute("aria-label"))
+    ).toEqual(["exec sub-agent prompt cache duration"]);
     for (const agentId of ["dream", "name_workspace", "status_page"]) {
       expect(cacheSelect(view, agentId)).toBeNull();
     }

@@ -1,5 +1,4 @@
 import React from "react";
-import { formatQualifiedSkillName } from "@/common/utils/agentSkills/skillLookupName";
 import { AlertTriangle, Check, CloudOff, EyeOff, Info, XCircle } from "lucide-react";
 import { cn } from "@/common/lib/utils";
 import { SkillIcon } from "@/browser/components/icons/SkillIcon/SkillIcon";
@@ -14,6 +13,13 @@ import type {
   AgentSkillScope,
   AgentSkillUnavailableSource,
 } from "@/common/types/agentSkill";
+import {
+  getSkillPopoverSections,
+  loadedSkillCount,
+  SKILL_SCOPE_ORDER,
+  type SkillPopoverSection,
+  type SkillPopoverSectionKey,
+} from "./skillPopoverSections";
 
 interface SkillIndicatorProps {
   /** Skills that have been loaded in the current session */
@@ -33,36 +39,19 @@ interface SkillIndicatorProps {
   className?: string;
 }
 
-/** Scope display order and labels */
-const SCOPE_CONFIG: Array<{ scope: AgentSkillScope; label: string }> = [
-  { scope: "project", label: "Project" },
-  { scope: "global", label: "Global" },
-  { scope: "built-in", label: "Built-in" },
-];
+const SECTION_LABELS: Record<SkillPopoverSectionKey, string> = {
+  loaded: "Loaded",
+  project: "Project",
+  global: "Global",
+  "built-in": "Built-in",
+};
 
 interface SkillsPopoverContentProps {
-  loadedSkills: LoadedSkill[];
-  availableSkills: InvocableSkill[];
+  sections: SkillPopoverSection[];
   invalidSkills: AgentSkillIssue[];
   skillWarnings?: AgentSkillIssue[];
   unavailableSources: AgentSkillUnavailableSource[];
   skillLoadErrors: SkillLoadError[];
-}
-
-/**
- * Loaded skill names, with a qualified `<plugin>:<skill>` read folded onto the
- * winning plugin skill that the list shows under its bare name.
- */
-function getLoadedSkillNames(
-  loadedSkills: LoadedSkill[],
-  availableSkills: InvocableSkill[]
-): Set<string> {
-  const names = new Set(loadedSkills.map((skill) => skill.name));
-  for (const skill of availableSkills) {
-    if (skill.pluginName == null) continue;
-    if (names.delete(formatQualifiedSkillName(skill.pluginName, skill.name))) names.add(skill.name);
-  }
-  return names;
 }
 
 /** A display name (SKILL.md `name` that is not the ID) leads; the ID follows, muted. */
@@ -75,6 +64,45 @@ const SkillRowName: React.FC<{ skill: InvocableSkill }> = (props) => {
     </>
   );
 };
+
+/** A loaded row left its scope section, so it names where the skill comes from. */
+function formatSkillSource(skill: InvocableSkill): string {
+  return skill.pluginName == null ? skill.scope : `${skill.scope} · ${skill.pluginName}`;
+}
+
+const SkillRow: React.FC<{ skill: InvocableSkill; loaded: boolean }> = (props) => (
+  <div className="flex items-start gap-1.5">
+    <div className="bg-muted-foreground/30 mt-1.5 h-1 w-1 shrink-0 rounded-full" />
+    <div className="flex min-w-0 flex-col">
+      <span
+        className={cn(
+          "text-xs font-medium",
+          props.loaded ? "text-foreground" : "text-muted-foreground"
+        )}
+      >
+        <SkillRowName skill={props.skill} />
+        {props.skill.advertise === false && (
+          <EyeOff
+            className="text-muted-foreground ml-1 inline h-3 w-3"
+            aria-label="Not advertised in system prompt"
+          />
+        )}
+        {props.loaded && (
+          <>
+            <Check className="text-success-text ml-1 inline h-3 w-3" />
+            <span className="text-muted-foreground ml-1 text-[10px] font-normal">
+              {formatSkillSource(props.skill)}
+            </span>
+          </>
+        )}
+      </span>
+      {/* Full text (#5697): the list already scrolls, and a clamp left no way to read the rest. */}
+      <span className="text-muted-foreground text-[11px] leading-snug break-words">
+        {props.skill.description}
+      </span>
+    </div>
+  </div>
+);
 
 function formatWarningCount(warnings: AgentSkillIssue[] | undefined): string[] {
   const count = warnings?.length ?? 0;
@@ -116,15 +144,6 @@ const SkillWarningsSection: React.FC<{ warnings?: AgentSkillIssue[] }> = (props)
 };
 
 const SkillsPopoverContent: React.FC<SkillsPopoverContentProps> = (props) => {
-  const loadedSkillNames = getLoadedSkillNames(props.loadedSkills, props.availableSkills);
-
-  const skillsByScope = new Map<AgentSkillScope, InvocableSkill[]>();
-  for (const skill of props.availableSkills) {
-    const existing = skillsByScope.get(skill.scope) ?? [];
-    existing.push(skill);
-    skillsByScope.set(skill.scope, existing);
-  }
-
   const invalidSkillsByScope = new Map<AgentSkillScope, AgentSkillIssue[]>();
   for (const issue of props.invalidSkills) {
     const existing = invalidSkillsByScope.get(issue.scope) ?? [];
@@ -136,49 +155,16 @@ const SkillsPopoverContent: React.FC<SkillsPopoverContentProps> = (props) => {
     // Scroll container lives inside PopoverContent (whose overflow-visible
     // powers the hover-bridge pseudo-element and must not be overridden).
     <div className="flex max-h-[min(400px,60vh)] flex-col gap-2 overflow-y-auto">
-      {SCOPE_CONFIG.map(({ scope, label }) => {
-        const skills = skillsByScope.get(scope);
-        if (!skills || skills.length === 0) return null;
-
-        return (
-          <div key={scope} className="flex flex-col gap-1">
-            <div className="text-muted-foreground text-[10px] font-medium tracking-wider uppercase">
-              {label} skills
-            </div>
-            {skills.map((skill) => {
-              const isLoaded = loadedSkillNames.has(skill.name);
-              const isUnadvertised = skill.advertise === false;
-              return (
-                <div key={skill.name} className="flex items-start gap-1.5">
-                  <div className="bg-muted-foreground/30 mt-1.5 h-1 w-1 shrink-0 rounded-full" />
-                  <div className="flex min-w-0 flex-col">
-                    <span
-                      className={cn(
-                        "text-xs font-medium",
-                        isLoaded ? "text-foreground" : "text-muted-foreground"
-                      )}
-                    >
-                      <SkillRowName skill={skill} />
-                      {isUnadvertised && (
-                        <EyeOff
-                          className="text-muted-foreground ml-1 inline h-3 w-3"
-                          aria-label="Not advertised in system prompt"
-                        />
-                      )}
-                      {isLoaded && <Check className="text-success-text ml-1 inline h-3 w-3" />}
-                    </span>
-                    {/* Full text (#5697): the list already scrolls, and a clamp left no way to read
-                        the rest. */}
-                    <span className="text-muted-foreground text-[11px] leading-snug break-words">
-                      {skill.description}
-                    </span>
-                  </div>
-                </div>
-              );
-            })}
+      {props.sections.map((section) => (
+        <div key={section.key} className="flex flex-col gap-1">
+          <div className="text-muted-foreground text-[10px] font-medium tracking-wider uppercase">
+            {SECTION_LABELS[section.key]} skills
           </div>
-        );
-      })}
+          {section.skills.map((skill) => (
+            <SkillRow key={skill.name} skill={skill} loaded={section.key === "loaded"} />
+          ))}
+        </div>
+      ))}
       {props.invalidSkills.length > 0 && (
         <div className="border-separator-light border-t pt-2">
           <div className="text-danger-soft flex items-center gap-1 text-[10px] font-medium tracking-wider uppercase">
@@ -186,14 +172,14 @@ const SkillsPopoverContent: React.FC<SkillsPopoverContentProps> = (props) => {
             Invalid skills
           </div>
           <div className="mt-1.5 flex flex-col gap-2">
-            {SCOPE_CONFIG.map(({ scope, label }) => {
+            {SKILL_SCOPE_ORDER.map((scope) => {
               const issues = invalidSkillsByScope.get(scope);
               if (!issues || issues.length === 0) return null;
 
               return (
                 <div key={`invalid-${scope}`} className="flex flex-col gap-1">
                   <div className="text-muted-foreground text-[10px] font-medium tracking-wider uppercase">
-                    {label}
+                    {SECTION_LABELS[scope]}
                   </div>
                   {issues.map((issue) => (
                     <div
@@ -275,10 +261,12 @@ const SkillsPopoverContent: React.FC<SkillsPopoverContentProps> = (props) => {
 /**
  * Indicator showing loaded and available skills in a workspace.
  * Displays in the WorkspaceMenuBar to the right of the notification bell.
- * Hover to preview skills organized by scope (Project, Global, Built-in); click to pin the list open.
+ * Hover to preview the session's loaded skills first, then the other skills organized by scope
+ * (Project, Global, Built-in); click to pin the list open.
  */
 export const SkillIndicator: React.FC<SkillIndicatorProps> = (props) => {
-  const loadedCount = getLoadedSkillNames(props.loadedSkills, props.availableSkills).size;
+  const sections = getSkillPopoverSections(props.loadedSkills, props.availableSkills);
+  const loadedCount = loadedSkillCount(sections);
   const totalCount = props.availableSkills.length;
   const invalidCount = props.invalidSkills?.length ?? 0;
   const unavailableCount = props.unavailableSources?.length ?? 0;
@@ -330,8 +318,7 @@ export const SkillIndicator: React.FC<SkillIndicatorProps> = (props) => {
     <HoverClickPopover
       content={
         <SkillsPopoverContent
-          loadedSkills={props.loadedSkills}
-          availableSkills={props.availableSkills}
+          sections={sections}
           invalidSkills={props.invalidSkills ?? []}
           skillWarnings={props.skillWarnings}
           unavailableSources={props.unavailableSources ?? []}

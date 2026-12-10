@@ -1,4 +1,5 @@
 import type { HistoryService } from "@/node/services/historyService";
+import type { HistoryIndexService } from "@/node/services/historyIndex/historyIndexService";
 import { nodeClock, type HostClock } from "@/node/utils/hostClock";
 import { createSessionHistoryTool } from "@/node/services/tools/session_history";
 import { createNewContextTool } from "@/node/services/tools/new_context";
@@ -149,6 +150,14 @@ export interface WorkflowServiceScriptInput {
   source: string;
   sourceHash: string;
   sourceKind: "skill" | "workspace-file" | "inline" | "plugin";
+}
+
+export interface WorkflowResumeServiceInput {
+  workspaceId: string;
+  runId: string;
+  projectTrusted: boolean;
+  /** A corrected script the run continues from in place of its stored one. */
+  script?: WorkflowServiceScriptInput;
 }
 
 export interface ToolConfiguration {
@@ -332,28 +341,18 @@ export interface ToolConfiguration {
       }) => Promise<void> | void;
     }): Promise<{ runId: string; status: string; result: unknown }>;
     interruptRun?(input: { workspaceId: string; runId: string }): Promise<unknown>;
-    resumeRun?(input: {
-      workspaceId: string;
-      runId: string;
-      projectTrusted: boolean;
-      abortSignal?: AbortSignal;
-    }): Promise<{ runId: string; status: string; result: unknown }>;
-    resumeRunInBackground?(input: {
-      workspaceId: string;
-      runId: string;
-      projectTrusted: boolean;
-    }): Promise<{ runId: string; status: string; result: unknown }>;
-    retryRunFromCheckpoint?(input: {
-      workspaceId: string;
-      runId: string;
-      projectTrusted: boolean;
-      abortSignal?: AbortSignal;
-    }): Promise<{ runId: string; status: string; result: unknown }>;
-    retryRunFromCheckpointInBackground?(input: {
-      workspaceId: string;
-      runId: string;
-      projectTrusted: boolean;
-    }): Promise<{ runId: string; status: string; result: unknown }>;
+    resumeRun?(
+      input: WorkflowResumeServiceInput & { abortSignal?: AbortSignal }
+    ): Promise<{ runId: string; status: string; result: unknown }>;
+    resumeRunInBackground?(
+      input: WorkflowResumeServiceInput
+    ): Promise<{ runId: string; status: string; result: unknown }>;
+    retryRunFromCheckpoint?(
+      input: WorkflowResumeServiceInput & { abortSignal?: AbortSignal }
+    ): Promise<{ runId: string; status: string; result: unknown }>;
+    retryRunFromCheckpointInBackground?(
+      input: WorkflowResumeServiceInput
+    ): Promise<{ runId: string; status: string; result: unknown }>;
   };
   /** Workspace heartbeat settings service for model-facing heartbeat configuration. */
   workspaceHeartbeatService?: WorkspaceHeartbeatToolService;
@@ -426,6 +425,11 @@ export interface ToolConfiguration {
   memoryIndexEntries?: Array<Pick<MemoryIndexEntry, "path" | "description">>;
   /** Whether the project is trusted for hook/script execution */
   trusted?: boolean;
+  /** Project history index behind session_history's scope "project" actions. */
+  historyIndexService?: Pick<
+    HistoryIndexService,
+    "projectScope" | "search" | "listSessions" | "read"
+  >;
   /** Analytics service for raw SQL queries against DuckDB analytics data */
   analyticsService?: {
     executeRawQuery(sql: string): Promise<unknown>;
@@ -989,6 +993,31 @@ export function getForcedXaiSearchToolNames(
   return toolNames.length > 0 ? toolNames : undefined;
 }
 
+/**
+ * session_history reads sealed context windows (token budget) and, with Agent Memory, the
+ * transcripts of every workspace in the project (scope "project"). new_context stays
+ * token-budget only.
+ */
+function isSessionHistoryEnabled(config: ToolConfiguration): boolean {
+  return config.experiments?.tokenBudget === true || config.experiments?.memory === true;
+}
+
+/**
+ * Continuous compaction and PTC+RLM take precedence over token-budget rollover
+ * (AgentSession.isTokenBudgetActive), so new_context is not offered with them. A 100% threshold
+ * also disables sealing, but that is a settings edit during the workspace's life: the tool stays
+ * registered (stable tool block for prompt caching, #5249) and refuses at execution, so no stale
+ * receipt is persisted.
+ */
+function isNewContextOffered(config: ToolConfiguration): boolean {
+  const experiments = config.experiments;
+  return (
+    experiments?.tokenBudget === true &&
+    experiments.continuousCompaction !== true &&
+    !(experiments.programmaticToolCalling === true && experiments.rlm === true)
+  );
+}
+
 function toolAllowlistOptions(
   config: ToolConfiguration
 ): NonNullable<Parameters<typeof getAvailableTools>[1]> {
@@ -997,7 +1026,8 @@ function toolAllowlistOptions(
     enableFamilyMessaging: config.enableFamilyMessaging,
     enableAnalyticsQuery: Boolean(config.analyticsService),
     enableDynamicWorkflows: Boolean(config.workflowService),
-    enableSessionHistory: config.experiments?.tokenBudget === true,
+    enableSessionHistory: isSessionHistoryEnabled(config),
+    enableNewContext: config.experiments?.tokenBudget === true,
     enableMemory: Boolean(config.memoryService && config.experiments?.memory),
     enableTimelineEvent: Boolean(config.timelineService),
     enableArtifacts:
@@ -1011,9 +1041,6 @@ function toolAllowlistOptions(
     enableReviewPane: !config.enableAgentReport && !config.scratchWorkspace,
     // Scratch sub-agents share the chat's folder and never produce patches.
     enableGitPatches: !config.scratchWorkspace,
-    // Xum global tools are always created; tool policy (agent frontmatter)
-    // controls which agents can actually use them.
-    enableMuxGlobalAgentsTools: true,
   };
 }
 
@@ -1070,20 +1097,10 @@ export async function getToolsForModel(
     bash_background_terminate: wrap(createBashBackgroundTerminateTool(config)),
 
     web_fetch: wrap(createWebFetchTool(config)),
-    ...(config.experiments?.tokenBudget
-      ? {
-          session_history: wrap(createSessionHistoryTool(config)),
-          // Continuous compaction and PTC+RLM take precedence over token-budget rollover
-          // (AgentSession.isTokenBudgetActive), so the tool is not offered with them. A 100%
-          // threshold also disables sealing, but that is a settings edit during the
-          // workspace's life: the tool stays registered (stable tool block for prompt
-          // caching, #5249) and refuses at execution, so no stale receipt is persisted.
-          ...(config.experiments.continuousCompaction !== true &&
-          !(config.experiments.programmaticToolCalling === true && config.experiments.rlm === true)
-            ? { new_context: wrap(createNewContextTool(config)) }
-            : {}),
-        }
+    ...(isSessionHistoryEnabled(config)
+      ? { session_history: wrap(createSessionHistoryTool(config)) }
       : {}),
+    ...(isNewContextOffered(config) ? { new_context: wrap(createNewContextTool(config)) } : {}),
 
     // Agent memory (experiment-gated; off => no tool, no context cost)
     ...(config.memoryService && config.experiments?.memory

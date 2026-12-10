@@ -17,9 +17,11 @@ import {
 } from "@/common/types/message";
 import type { StreamErrorType } from "@/common/types/errors";
 import {
+  getAuthenticAgentPeerPayload,
   getValidAgentPeerMessageMeta,
   getValidAgentPeerTriggerMeta,
-  parseAgentMessageEnvelope,
+  containsAgentMessageTag,
+  isAgentMessageSendRow,
   type AgentPeerMessageMeta,
 } from "@/common/utils/agentMessageEnvelope";
 import { GOAL_BUDGET_LIMIT_KIND, GOAL_CONTINUATION_KIND } from "@/constants/goals";
@@ -239,32 +241,17 @@ function getValidBashMonitorWakeRecords(
 /**
  * Same self-healing contract as getValidBashMonitorWakeRecords: peer metadata is persisted
  * black-box data, so a corrupted row (e.g. object-valued fromTitle rendered as a React child)
- * must fall back to normal user-message rendering instead of bricking the transcript.
+ * must fall back to normal assistant rendering instead of bricking the transcript.
  *
- * Authenticity mirrors the provider sanitizer: the row must carry synthetic provenance and its
- * text must be a well-formed envelope whose sender fields MATCH the metadata. A partially
- * corrupted row (valid-looking metadata on ordinary model output, or a metadata/envelope sender
- * mismatch) renders as an ordinary assistant message instead of collapsing under another
- * sender's attribution.
+ * The card follows the provider request's rule (getAuthenticAgentPeerPayload): a row shows
+ * one exactly when the request delivers it as another agent's message. A damaged row (metadata
+ * on ordinary model output, a metadata/envelope sender mismatch, an extra part) renders as an
+ * ordinary assistant message instead of collapsing under another sender's attribution.
  */
 function getValidAgentPeerMessage(
-  message: { metadata?: { muxMetadata?: MuxMessageMetadata; synthetic?: boolean } },
-  partText: string
+  message: MuxMessage
 ): NonNullable<Extract<DisplayedMessage, { type: "assistant" }>["agentPeerMessage"]> | undefined {
-  const meta = getValidAgentPeerMessageMeta(message.metadata?.muxMetadata);
-  if (meta == null || message.metadata?.synthetic !== true) {
-    return undefined;
-  }
-  const parsed = parseAgentMessageEnvelope(partText);
-  if (
-    parsed == null ||
-    parsed.from !== meta.fromWorkspaceId ||
-    parsed.relationship !== meta.relationship ||
-    parsed.fromTitle !== meta.fromTitle
-  ) {
-    return undefined;
-  }
-  return meta;
+  return getAuthenticAgentPeerPayload(message)?.meta;
 }
 
 /**
@@ -558,8 +545,23 @@ function appendAssistantTextRow(
       : undefined,
     // Backend-attached metadata (never model-authored text) gates the peer-message card, so a
     // model-emitted lookalike envelope still renders as an ordinary assistant message.
-    agentPeerMessage: getValidAgentPeerMessage(message, part.text),
+    agentPeerMessage: getValidAgentPeerMessage(message),
+    ...undeliveredEnvelopeFields(message, part.text),
   });
+}
+
+/**
+ * Flags text that holds an agent-message tag (open or close) in a row no send wrote: the agent
+ * wrote it, so it reads like a delivery it never was. A send row's text is another agent's bytes
+ * however damaged the row is now, so it is never flagged.
+ */
+function undeliveredEnvelopeFields(
+  message: MuxMessage,
+  text: string
+): { isUndeliveredEnvelope?: true } {
+  return !isAgentMessageSendRow(message) && containsAgentMessageTag(text)
+    ? { isUndeliveredEnvelope: true }
+    : {};
 }
 
 function getToolDisplayStatus(part: DynamicToolPart, isPartial: boolean): ToolDisplayStatus {

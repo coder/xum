@@ -23,7 +23,7 @@ import assert from "node:assert/strict";
 import * as http from "node:http";
 import type { AddressInfo } from "node:net";
 
-import { EnvHttpProxyAgent, type Dispatcher } from "undici";
+import type { Dispatcher } from "undici";
 
 import { isProviderDisabledInConfig } from "@/common/utils/providers/isProviderDisabled";
 import {
@@ -34,7 +34,7 @@ import type { RuntimeMode } from "@/common/types/runtime";
 import type { ChatUsageDisplay } from "@/common/utils/tokens/usageAggregator";
 import type { AiSdkUsageLike } from "@/common/utils/tokens/usageHelpers";
 import { log } from "@/node/services/log";
-import { guardAgainstBrotliResponses } from "@/node/utils/network/brotliResponseGuard";
+import { providerDispatcher as outboundDispatcher } from "@/node/utils/network/providerDispatcher";
 import {
   resolveProviderCredentials,
   type ProviderConfigRaw,
@@ -243,12 +243,6 @@ function skipLogKey(workspaceId: string, provider: BashAiProxyProvider): string 
 }
 
 type RequestInitWithDispatcher = RequestInit & { dispatcher?: Dispatcher };
-
-// Same outbound behavior as chat requests (providerModelFactory): honor HTTP(S)_PROXY and never
-// time out a long stream. One process-wide agent, like the chat path's.
-const outboundDispatcher = guardAgainstBrotliResponses(
-  new EnvHttpProxyAgent({ bodyTimeout: 0, headersTimeout: 0 })
-);
 
 class ProxyRefusal extends Error {
   constructor(

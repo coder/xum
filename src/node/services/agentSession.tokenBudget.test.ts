@@ -88,6 +88,14 @@ function step(inputTokens: number, overrides?: Partial<SettledStepBudget>): Sett
   };
 }
 
+/** A request the full preparation admits, as the harness prepares it; `dispose` sees its release. */
+function preparedRequest(h: AgentSessionHarness, dispose = () => Promise.resolve()) {
+  return Ok({
+    start: (startOptions: Request) => h.aiService.streamMessage(startOptions),
+    [Symbol.asyncDispose]: dispose,
+  });
+}
+
 function rolloverRows(rows: MuxMessage[]): MuxMessage[] {
   return rows.filter((row) => row.metadata?.muxMetadata?.type === "context-window-rollover");
 }
@@ -1277,6 +1285,250 @@ describe("AgentSession token-budget lifecycle", () => {
     expect(next.some((row) => row.metadata?.agentSkillSnapshot?.skillName === skillName)).toBe(
       false
     );
+  });
+
+  describe("skills invoked in a sealed window", () => {
+    async function writeSkill(h: AgentSessionHarness, skillName: string, body: string) {
+      const skillDir = path.join(h.config.rootDir, ".xum", "skills", skillName);
+      await fs.mkdir(skillDir, { recursive: true });
+      await fs.writeFile(
+        path.join(skillDir, "SKILL.md"),
+        `---\nname: ${skillName}\ndescription: Carried skill\n---\n${body}\n`
+      );
+    }
+    // The carry is off by default; these tests cover it turned on.
+    async function setupCarryOn(...args: Parameters<typeof setup>) {
+      const h = await setup(...args);
+      await h.config.updateUserPreferences([{ ai: { tokenBudgetCarrySkills: true } }]);
+      return h;
+    }
+    const slashSkill = (skillName: string): SendMessageOptions => ({
+      ...options,
+      muxMetadata: {
+        type: "agent-skill",
+        rawCommand: `/${skillName}`,
+        skillName,
+        scope: "project",
+      },
+    });
+    /** The next send reads this provider usage, as after a completed reply. */
+    async function settleAt(h: Awaited<ReturnType<typeof setup>>, index: number, tokens: number) {
+      h.settleStream(index, { finishReason: "stop", contextUsage: { inputTokens: tokens } });
+      await h.session.waitForIdle();
+    }
+    /** The newest window's rows: its markers by type, skill snapshots by name, the rest by text. */
+    async function latestWindow(h: AgentSessionHarness) {
+      const rows = await allRows(h);
+      const window = rows.slice(rows.findLastIndex((row) => rolloverRows([row]).length > 0));
+      const labels = window.map((row) => {
+        const skillName = row.metadata?.agentSkillSnapshot?.skillName;
+        if (skillName != null) return `skill:${skillName}`;
+        const type = row.metadata?.muxMetadata?.type;
+        return type === "context-window-rollover" || type === "context-window-lead-in"
+          ? type
+          : text(row);
+      });
+      return { rows, window, labels };
+    }
+    const windowStart = ["context-window-rollover", "context-window-lead-in"];
+    /**
+     * Long system instructions and tool schemas: the complete request has room for `room`
+     * characters of rows, far less than the estimate's floor assumes.
+     */
+    function limitCompleteRequest(h: Awaited<ReturnType<typeof setup>>, room: number) {
+      spyOn(h.aiService, "prepareStreamMessage").mockImplementation((request) => {
+        const estimate = request.messages.reduce((sum, row) => sum + text(row).length, 0);
+        return Promise.resolve(
+          estimate > room
+            ? Err({
+                type: "context_budget_exceeded",
+                model: request.modelString,
+                estimate,
+                hardCeiling: room,
+              })
+            : preparedRequest(h)
+        );
+      });
+    }
+    /** Two invoked skills, the older one large: a fresh window can only fit the small one. */
+    async function invokeLargeThenSmall(h: Awaited<ReturnType<typeof setup>>, usage: number) {
+      await writeSkill(h, "large-skill", ("漢".repeat(100) + "\n").repeat(40));
+      await writeSkill(h, "small-skill", "Small instructions.");
+      expect((await h.session.sendMessage("Use large", slashSkill("large-skill"))).success).toBe(
+        true
+      );
+      await settleAt(h, 0, 1_000);
+      expect((await h.session.sendMessage("Use small", slashSkill("small-skill"))).success).toBe(
+        true
+      );
+      await settleAt(h, 1, usage);
+    }
+
+    test("an on-send rollover carries a slash-invoked skill into the fresh request", async () => {
+      const h = await setupCarryOn();
+      await writeSkill(h, "carry-skill", "Keep following these instructions.");
+      expect(
+        (await h.session.sendMessage("Use the skill", slashSkill("carry-skill"))).success
+      ).toBe(true);
+      await settleAt(h, 0, 120_000);
+      expect((await h.session.sendMessage("Unrelated work", options)).success).toBe(true);
+      const { rows, window, labels } = await latestWindow(h);
+      expect(labels).toEqual([...windowStart, "skill:carry-skill", "Unrelated work"]);
+      const original = rows.find((row) => row.metadata?.agentSkillSnapshot)!;
+      const [, leadIn, carried, user] = window;
+      expect(carried.id).not.toBe(original.id);
+      expect(carried.parts).toEqual(original.parts);
+      expect(carried.metadata?.agentSkillSnapshot).toEqual(original.metadata?.agentSkillSnapshot);
+      const sent = sliceMessagesForProviderFromLatestContextBoundary(h.requests[1].messages);
+      expect(sent.map((row) => row.id)).toEqual([leadIn.id, carried.id, user.id]);
+    });
+
+    test("a model-requested rollover carries an inline skill reference", async () => {
+      const h = await setupCarryOn();
+      await writeSkill(h, "inline-skill", "Inline skill instructions.");
+      const inline: SendMessageOptions = {
+        ...options,
+        muxMetadata: {
+          type: "normal",
+          agentSkillRefs: [{ skillName: "inline-skill", scope: "project", source: "inline" }],
+        },
+      };
+      expect((await h.session.sendMessage("Work with $inline-skill", inline)).success).toBe(true);
+      expect(
+        (await h.requests[0].onStepSettled?.(step(20_000, { newContextRequested: true })))?.decision
+      ).toBe("rollover");
+      await h.finishAndDispatch();
+      const { window, labels } = await latestWindow(h);
+      expect(labels).toEqual([...windowStart, "skill:inline-skill", "Continue"]);
+      const sent = sliceMessagesForProviderFromLatestContextBoundary(h.requests[1].messages);
+      expect(sent.some((row) => row.id === window[2].id)).toBe(true);
+    });
+
+    test("carried skills survive successive rollovers", async () => {
+      const h = await setupCarryOn();
+      await writeSkill(h, "chained-skill", "Chained instructions.");
+      expect(
+        (await h.session.sendMessage("Use the skill", slashSkill("chained-skill"))).success
+      ).toBe(true);
+      await settleAt(h, 0, 120_000);
+      expect((await h.session.sendMessage("Second window", options)).success).toBe(true);
+      await settleAt(h, 1, 120_000);
+      expect((await h.session.sendMessage("Third window", options)).success).toBe(true);
+      const { rows, window, labels } = await latestWindow(h);
+      expect(rolloverRows(rows)).toHaveLength(2);
+      expect(labels).toEqual([...windowStart, "skill:chained-skill", "Third window"]);
+      expect(window[2].parts).toEqual(rows.find((row) => row.metadata?.agentSkillSnapshot)!.parts);
+      const sent = sliceMessagesForProviderFromLatestContextBoundary(h.requests[2].messages);
+      expect(sent.some((row) => row.id === window[2].id)).toBe(true);
+    });
+
+    test("a skill invoked again in the rollover send is loaded once, beside the carried ones", async () => {
+      const h = await setupCarryOn();
+      await writeSkill(h, "kept-skill", "Kept instructions.");
+      await writeSkill(h, "again-skill", "Repeated instructions.");
+      expect((await h.session.sendMessage("Use kept", slashSkill("kept-skill"))).success).toBe(
+        true
+      );
+      await settleAt(h, 0, 1_000);
+      expect((await h.session.sendMessage("Use again", slashSkill("again-skill"))).success).toBe(
+        true
+      );
+      await settleAt(h, 1, 120_000);
+      expect(
+        (await h.session.sendMessage("Use it once more", slashSkill("again-skill"))).success
+      ).toBe(true);
+      const { labels } = await latestWindow(h);
+      expect(labels).toEqual([
+        ...windowStart,
+        "skill:kept-skill",
+        "skill:again-skill",
+        "Use it once more",
+      ]);
+    });
+
+    test("carried skills that do not fit a fresh window are dropped oldest first, and the send proceeds", async () => {
+      const h = await setupCarryOn();
+      await invokeLargeThenSmall(h, 120_000);
+      // A smaller model: its fresh window holds the small skill, but not the large one too.
+      spyOn(contextLimits, "getEffectiveContextLimit").mockReturnValue(10_000);
+      expect((await h.session.sendMessage("Work on a small model", options)).success).toBe(true);
+      const { labels } = await latestWindow(h);
+      expect(labels).toEqual([...windowStart, "skill:small-skill", "Work on a small model"]);
+    });
+
+    test("an emergency rollover carries earlier turns' skills that fit its fresh window", async () => {
+      const h = await setupCarryOn({
+        failure: (attempt) => (attempt === 3 ? exceeded : undefined),
+      });
+      await invokeLargeThenSmall(h, 1_000);
+      spyOn(contextLimits, "getEffectiveContextLimit").mockReturnValue(10_000);
+      expect((await h.session.sendMessage("Overflowing work", options)).success).toBe(true);
+      expect(h.requests).toHaveLength(4);
+      const { window, labels } = await latestWindow(h);
+      expect(labels).toEqual([...windowStart, "skill:small-skill", "Overflowing work"]);
+      const sent = sliceMessagesForProviderFromLatestContextBoundary(h.requests[3].messages);
+      expect(sent.some((row) => row.id === window[2].id)).toBe(true);
+    });
+
+    // The estimate admits both copies here; only the complete request shows that the system
+    // instructions and tool schemas leave room for the small one alone.
+    test.each([false, true])(
+      "carried skills the complete request has no room for are dropped oldest first (emergency=%s)",
+      async (emergency) => {
+        const h = await setupCarryOn({
+          failure: emergency ? (attempt) => (attempt === 3 ? exceeded : undefined) : undefined,
+        });
+        await invokeLargeThenSmall(h, emergency ? 1_000 : 120_000);
+        limitCompleteRequest(h, 3_000);
+        expect((await h.session.sendMessage("Long system prompt", options)).success).toBe(true);
+        const { window, labels } = await latestWindow(h);
+        expect(labels).toEqual([...windowStart, "skill:small-skill", "Long system prompt"]);
+        const [, leadIn, carried, user] = window;
+        // A rejected request quarantines exactly the rows it was sent with.
+        expect(user.metadata?.requestPreludeMessageIds).toEqual([carried.id]);
+        expect(h.requests).toHaveLength(emergency ? 4 : 3);
+        const sent = sliceMessagesForProviderFromLatestContextBoundary(h.requests.at(-1)!.messages);
+        expect(sent.map((row) => row.id)).toEqual([leadIn.id, carried.id, user.id]);
+      }
+    );
+
+    describe("with the carry turned off", () => {
+      const carryOff = (h: AgentSessionHarness) =>
+        h.config.updateUserPreferences([{ ai: { tokenBudgetCarrySkills: false } }]);
+      const named = "Skills loaded in the previous window: named-skill.";
+
+      test("an on-send rollover names the invoked skill in the lead-in and carries no copy", async () => {
+        const h = await setup();
+        await carryOff(h);
+        await writeSkill(h, "named-skill", "Named instructions.");
+        expect(
+          (await h.session.sendMessage("Use the skill", slashSkill("named-skill"))).success
+        ).toBe(true);
+        await settleAt(h, 0, 120_000);
+        expect((await h.session.sendMessage("Unrelated work", options)).success).toBe(true);
+        const { window, labels } = await latestWindow(h);
+        expect(labels).toEqual([...windowStart, "Unrelated work"]);
+        const [, leadIn, user] = window;
+        expect(text(leadIn)).toContain(named);
+        const sent = sliceMessagesForProviderFromLatestContextBoundary(h.requests[1].messages);
+        expect(sent.map((row) => row.id)).toEqual([leadIn.id, user.id]);
+      });
+
+      test("an emergency rollover names earlier turns' skills in the lead-in and carries none", async () => {
+        const h = await setup({ failure: (attempt) => (attempt === 2 ? exceeded : undefined) });
+        await carryOff(h);
+        await writeSkill(h, "named-skill", "Named instructions.");
+        expect(
+          (await h.session.sendMessage("Use the skill", slashSkill("named-skill"))).success
+        ).toBe(true);
+        await settleAt(h, 0, 1_000);
+        expect((await h.session.sendMessage("Overflowing work", options)).success).toBe(true);
+        expect(h.requests).toHaveLength(3);
+        const { window, labels } = await latestWindow(h);
+        expect(labels).toEqual([...windowStart, "Overflowing work"]);
+        expect(text(window[1])).toContain(named);
+      });
+    });
   });
 
   test.each([
@@ -3320,8 +3572,9 @@ describe("AgentSession token-budget lifecycle", () => {
         microtaskAfter: true,
       });
     }
-    // The earlier fence checks yield to awaited work; only the final checkpoints are no-await.
-    expect(witness.order.slice(0, 2)).toEqual(["validate:1", "microtask:1"]);
+    // Calibration: the witness sees a yield. The last fence check is followed by awaited work.
+    const last = witness.order.findLast((item) => item.startsWith("validate:"))!;
+    expect(witness.order.slice(-2)).toEqual([last, last.replace("validate", "microtask")]);
   });
 
   test("budget invalidation before the fence check aborts recovery without replacement", async () => {
@@ -3330,16 +3583,27 @@ describe("AgentSession token-budget lifecycle", () => {
     expect((await h.session.sendMessage("Continue my task", options)).success).toBe(true);
     const before = await allRows(h);
     const witness = armRecoveryFenceWitness(h);
-    // Invalidate right before the checkpoint that guards cleanup: the prepared candidate is
-    // complete, but the fence must reject it instead of sealing the old window.
-    let checks = 0;
+    // Invalidate right before the first checkpoint after the complete request is prepared: it
+    // guards cleanup, so the fence must reject and release the candidate instead of sealing
+    // the old window.
+    let prepared = false;
+    const dispose = mock(() => Promise.resolve());
+    spyOn(h.aiService, "prepareStreamMessage").mockImplementation(() => {
+      prepared = true;
+      return Promise.resolve(preparedRequest(h, dispose));
+    });
+    let invalidated = false;
     const validate = witness.validateSpy.getMockImplementation()!;
     witness.validateSpy.mockImplementation((receipt) => {
-      if (++checks === 2) witness.controller.clearBudgetState();
+      if (prepared && !invalidated) {
+        invalidated = true;
+        witness.controller.clearBudgetState();
+      }
       return validate(receipt);
     });
     expect(await witness.failFirstRequest()).toBe("terminal");
-    expect(checks).toBeGreaterThanOrEqual(2);
+    expect(invalidated).toBe(true);
+    expect(dispose).toHaveBeenCalledTimes(1);
     expect(witness.applySpy).not.toHaveBeenCalled();
     expect(witness.appendSpy).not.toHaveBeenCalled();
     expect(h.requests).toHaveLength(1);
@@ -4482,7 +4746,9 @@ describe("AgentSession token-budget lifecycle", () => {
       const newest = rows.find((row) => row.id === crashLeft.id)?.metadata?.historySequence;
       assert(newest != null);
       // Non-vacuous: the provider request drops the row, and it was the newest before the warning.
-      expect(filterEmptyAssistantMessages(rows).map((row) => row.id)).not.toContain(crashLeft.id);
+      expect(filterEmptyAssistantMessages(rows, false).map((row) => row.id)).not.toContain(
+        crashLeft.id
+      );
       const fenced = accept.mock.calls.map(([, , , observer]) => observer.maxHistorySequence);
       expect(fenced.filter((sequence) => sequence != null)).toEqual([newest]);
       expect(warningRows(rows).map(isHandoffRow)).toEqual([true]);

@@ -498,6 +498,29 @@ describe("bash tool", () => {
     }
   });
 
+  it("keeps NUL-separated output whole under the truncate policy (IPC executeBash)", async () => {
+    const tempDir = new TestTempDir("test-bash-truncate-nul");
+    const config = createTestToolConfig(process.cwd());
+    config.runtimeTempDir = tempDir.path;
+    config.overflow_policy = "truncate";
+    const tool = createBashTool(config);
+
+    const result = (await tool.execute!(
+      {
+        script: "printf 'a\\0b c\\0\\033[1md\\n'",
+        timeout_secs: 5,
+        run_in_background: false,
+        display_name: "test",
+      },
+      mockToolCallOptions
+    )) as BashToolResult;
+
+    // IPC callers split on NUL (git -z), so this policy returns the decoded text, not safe text.
+    expect(isForegroundSuccess(result) && result.output).toBe("a\0b c\0\x1b[1md");
+
+    tempDir[Symbol.dispose]();
+  });
+
   it("should truncate overflow output when overflow_policy is 'truncate'", async () => {
     const tempDir = new TestTempDir("test-bash-truncate");
     const config = createTestToolConfig(process.cwd());
@@ -944,7 +967,7 @@ describe("bash tool", () => {
     tempDir[Symbol.dispose]();
   });
 
-  it("should kill process immediately when single line exceeds per-line limit", async () => {
+  it("stops reading at a line over the per-line limit and says the command may be cut", async () => {
     const tempDir = new TestTempDir("test-bash-per-line-kill");
     const tool = createBashTool({
       sessionLocks: nodeSessionLocks,
@@ -964,27 +987,17 @@ describe("bash tool", () => {
 
     const result = (await tool.execute!(args, mockToolCallOptions)) as BashToolResult;
 
-    expect(result.success).toBe(true);
-    if (isForegroundSuccess(result)) {
-      // Should hit per-line limit (file truncation, not display)
-      expect(result.output).toBe("");
-      expect(result.note).toContain("per-line limit");
-      expect(result.exitCode).toBe(0);
-
-      // Extract and verify temp file does NOT contain the second echo
-      const match = /saved to (\/.*?\.txt)/.exec(result.note ?? "");
-      expect(match).toBeDefined();
-      if (match) {
-        const overflowPath = match[1];
-        const fileContent = fs.readFileSync(overflowPath, "utf-8");
-
-        // CRITICAL: File must NOT contain SHOULD_NOT_APPEAR
-        // This proves process was killed immediately at per-line limit
-        expect(fileContent).not.toContain("SHOULD_NOT_APPEAR");
-
-        // Clean up
-        fs.unlinkSync(overflowPath);
-      }
+    // The status is the command's: the closed streams may cut the second echo, or it may finish.
+    expect("output" in result && result.output).toBe("");
+    const note = "note" in result ? (result.note ?? "") : "";
+    expect(note).toContain("Output stopped at line 1 (Line 1 exceeded per-line limit");
+    expect(note).toContain("the command may have been cut short");
+    const match = /The first 0 lines are saved to (\/.*?\.txt)/.exec(note);
+    expect(match).not.toBeNull();
+    if (match) {
+      // Reading stopped at the long line, so the file holds none of the output after it.
+      expect(fs.readFileSync(match[1], "utf-8")).toBe("");
+      fs.unlinkSync(match[1]);
     }
 
     tempDir[Symbol.dispose]();
@@ -1024,7 +1037,7 @@ describe("bash tool", () => {
     tempDir[Symbol.dispose]();
   });
 
-  it("should trigger display truncation at exactly 300 lines", async () => {
+  it("passes exactly 300 lines and overflows at 301", async () => {
     const tempDir = new TestTempDir("test-bash-exact-limit");
     const tool = createBashTool({
       sessionLocks: nodeSessionLocks,
@@ -1034,27 +1047,85 @@ describe("bash tool", () => {
       runtimeTempDir: tempDir.path,
     });
 
-    // Generate exactly 300 lines (hits line limit exactly)
-    const args: BashToolArgs = {
+    // The description says output "over" 300 lines fails, so exactly 300 lines pass.
+    const lines = (count: number): BashToolArgs => ({
       run_in_background: false,
-      script: "for i in {1..300}; do printf 'line%04d\\n' $i; done",
+      script: `for i in {1..${count}}; do printf 'line%04d\\n' $i; done`,
       timeout_secs: 5,
       display_name: "test",
-    };
+    });
 
-    const result = (await tool.execute!(args, mockToolCallOptions)) as BashToolResult;
+    const within = (await tool.execute!(lines(300), mockToolCallOptions)) as BashToolResult;
+    expect(isForegroundSuccess(within) && within.output.split("\n").length).toBe(300);
+    expect("note" in within ? within.note : undefined).toBeUndefined();
 
-    // Should trigger display truncation at exactly 300 lines
-    expect(result.success).toBe(true);
-    if (isForegroundSuccess(result)) {
-      expect(result.output).toBe("");
-      expect(result.note).toContain("[OUTPUT OVERFLOW");
-      expect(result.note).toContain("300 lines");
-      expect(result.note).toContain("display limit");
-      expect(result.exitCode).toBe(0);
-    }
+    const over = (await tool.execute!(lines(301), mockToolCallOptions)) as BashToolResult;
+    expect(isForegroundSuccess(over) && over.output).toBe("");
+    expect("note" in over ? over.note : "").toContain("301 lines > 300 lines");
 
     tempDir[Symbol.dispose]();
+  });
+
+  it("keeps the command's status after an overflow", async () => {
+    using testEnv = createTestBashTool();
+    const result = (await testEnv.tool.execute!(
+      { run_in_background: false, script: "seq 400; exit 7", timeout_secs: 5, display_name: "t" },
+      mockToolCallOptions
+    )) as BashToolResult;
+
+    expect(result.success).toBe(false);
+    expect(result.exitCode).toBe(7);
+    expect("error" in result ? result.error : "").toContain("7");
+    expect("output" in result && result.output).toBe("");
+    expect("note" in result ? result.note : "").toContain("Full output (400 lines) saved to");
+  });
+
+  it("ends a line at CRLF, LF or a lone CR, and shows each as LF", async () => {
+    using testEnv = createTestBashTool();
+    const result = (await testEnv.tool.execute!(
+      {
+        run_in_background: false,
+        script: "printf 'a\\r\\nb\\rc\\n\\r\\n'",
+        timeout_secs: 5,
+        display_name: "t",
+      },
+      mockToolCallOptions
+    )) as BashToolResult;
+
+    expect(isForegroundSuccess(result) && result.output).toBe("a\nb\nc\n");
+  });
+
+  it("strips ANSI colors and shows control bytes and invalid UTF-8 as escapes", async () => {
+    using testEnv = createTestBashTool();
+    const result = (await testEnv.tool.execute!(
+      {
+        run_in_background: false,
+        script: "printf '\\033[1;31mred\\033[0m \\000\\033[K \\377\\303\\251\\n'",
+        timeout_secs: 5,
+        display_name: "t",
+      },
+      mockToolCallOptions
+    )) as BashToolResult;
+
+    // The color goes; NUL, the non-SGR escape and the stray byte show as \xHH; é stays.
+    expect(isForegroundSuccess(result) && result.output).toBe("red \\x00\\x1b[K \\xffé");
+  });
+
+  it("shows C1 controls as the escapes of their UTF-8 bytes", async () => {
+    using testEnv = createTestBashTool();
+    const result = (await testEnv.tool.execute!(
+      {
+        run_in_background: false,
+        // U+0085 (NEL) and U+009B (CSI) in UTF-8.
+        script: "printf 'a\\302\\205b\\302\\233c\\n'",
+        timeout_secs: 5,
+        display_name: "t",
+      },
+      mockToolCallOptions
+    )) as BashToolResult;
+
+    // The provider sanitizer counts C1 controls against a string, so bash escapes them too.
+    expect(isForegroundSuccess(result) && result.output).toBe("a\\xc2\\x85b\\xc2\\x9bc");
   });
 
   it("should interleave stdout and stderr", async () => {
@@ -2201,6 +2272,28 @@ describe("xumEnv environment variables", () => {
     )) as BashToolResult;
 
     expect(result).toMatchObject({ success: true, output: "SCRATCH:/xum/scratch|/xum/scratch" });
+  });
+
+  it("keeps Xum's workspace ID when a secret has its name", async () => {
+    using tempDir = new TestTempDir("test-mux-env-workspace-id");
+    const config = createTestToolConfig(process.cwd());
+    config.runtimeTempDir = tempDir.path;
+    config.xumEnv = { XUM_WORKSPACE_ID: "ws-real" };
+    // Removal finds the workspace's leftover processes by this entry, so this would hide them.
+    config.secrets = { XUM_WORKSPACE_ID: "ws-other" };
+    const tool = createBashTool(config);
+
+    const result = (await tool.execute!(
+      {
+        script: 'echo "ID:$XUM_WORKSPACE_ID"',
+        timeout_secs: 5,
+        run_in_background: false,
+        display_name: "test",
+      },
+      mockToolCallOptions
+    )) as BashToolResult;
+
+    expect(result).toMatchObject({ success: true, output: "ID:ws-real" });
   });
 });
 

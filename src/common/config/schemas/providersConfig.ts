@@ -6,7 +6,10 @@ import { ModelParametersByModelSchema } from "./modelParameters";
 import { ProviderModelEntrySchema } from "./providerModelEntry";
 
 export const CacheTtlSchema = z.enum(["5m", "1h"]);
-/** Anthropic request speed; "fast" opts into Fast mode (see anthropicFastMode.ts). */
+/**
+ * Anthropic request speed. No longer read: Fast mode is the pick of a chat, task or sub-agent
+ * (see resolveAnthropicFastMode). Still parsed so configs written by earlier versions load.
+ */
 export const AnthropicSpeedSchema = z.enum(["standard", "fast"]);
 // "ultrafast" is OpenAI's model-gated premium tier (DevDay 2026-09-29); requests for
 // models without it drop the tier, as GPT-6.2 requests do for "flex" (see
@@ -45,6 +48,11 @@ export const BaseProviderConfigSchema = z
 
 export const AnthropicProviderConfigSchema = BaseProviderConfigSchema.extend({
   cacheTtl: CacheTtlSchema.optional(),
+  /**
+   * Prompt-cache keep-warm on every Anthropic route, like `cacheTtl`: refresh a waiting chat's
+   * cache shortly before it expires (see promptCacheKeepWarm.ts). Absent = on; only false is stored.
+   */
+  cacheKeepWarm: z.boolean().optional(),
   speed: AnthropicSpeedSchema.optional(),
 });
 
@@ -100,9 +108,11 @@ export const CoderProviderConfigSchema = BaseProviderConfigSchema.extend({
   coderOauth: z.record(z.string(), z.unknown()).optional(),
   /**
    * Model IDs discovered from the deployment's AI Bridge catalogs (written by
-   * coderOauthService only). The ONLY place the catalog is persisted, and the
-   * authoritative-catalog marker for gateway routing (see
-   * gatewayModelCatalog.ts): present = known, absent = unknown (fail open).
+   * coderOauthService only). The authoritative-catalog marker for gateway
+   * routing (see gatewayModelCatalog.ts): present = known. When absent, the
+   * catalog is unknown (fail open), or partial when a refresh that loaded some
+   * instances only kept their IDs in `staleDiscoveredModels`
+   * (readCoderCatalogState).
    * Discovery never copies these into `models`; Settings offers them in an
    * "add model" dropdown so the user adds the few they want.
    */

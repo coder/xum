@@ -91,6 +91,7 @@ import {
   runMemoryConsolidation,
   type MemoryConsolidationResult,
 } from "@/node/services/memoryConsolidation";
+import type { DreamHistoryIndex } from "@/node/services/memoryDreamHistory";
 import type { MemoryScopeContext, MemoryService } from "@/node/services/memoryService";
 import { memoryLogicalKey, type MemoryMetaService } from "@/node/services/memoryMeta";
 import { KeyedTurnQueue } from "@/node/utils/concurrency/keyedTurnQueue";
@@ -960,6 +961,16 @@ export class MemoryConsolidationService extends EventEmitter {
     this.getQuarantinedRowIds = lookup;
   }
 
+  /**
+   * The project history index, set by the root that owns it (it is built after this service):
+   * dream runs read the transcripts that memory cites through it. Unset, runs have no history tool.
+   */
+  private historyIndex: DreamHistoryIndex | undefined;
+
+  setHistoryIndex(historyIndex: DreamHistoryIndex): void {
+    this.historyIndex = historyIndex;
+  }
+
   private enabled(): boolean {
     return (
       this.experiments.isExperimentEnabled(EXPERIMENT_IDS.MEMORY) &&
@@ -1824,6 +1835,7 @@ export class MemoryConsolidationService extends EventEmitter {
           beforeDispatch: () =>
             Promise.resolve(!sweepTrusted || self.isHarvestProjectTrusted(workspaceId)),
           finalPass: trigger === "archive",
+          historyIndex: self.historyIndex,
           // The user's run timeout (5 minutes unless set): a wedged provider stream must not
           // hold the in-flight lock forever (and stall the sequential launch sweep behind it).
           // A user who turned it off accepts that risk: runs queued behind a hung one wait

@@ -13,6 +13,7 @@ import {
   type LanguageModel,
 } from "ai";
 import type { SendMessageError, StreamErrorType } from "@/common/types/errors";
+import { isFirstPartyAnthropicBaseUrl } from "@/common/utils/ai/anthropicFastMode";
 import { normalizeToCanonical } from "@/common/utils/ai/models";
 import { getErrorMessage } from "@/common/utils/errors";
 import { classify429Capacity } from "@/common/utils/errors/classify429Capacity";
@@ -111,6 +112,67 @@ function isStreamTruncatedMessage(message: string): boolean {
   );
 }
 
+const REQUEST_TOO_LARGE_HINT =
+  "The request is larger than the provider accepts, usually because of image or file attachments. Xum retries once without older tool attachments. If it fails again, compact the conversation (/compact) or clear it (/clear), and attach fewer or smaller files.";
+
+/**
+ * Xum sends Fast mode to every Anthropic endpoint rather than guessing which ones accept it
+ * (anthropicFastMode.ts), so a rejected Fast request says how to recover: turn it off, or, for
+ * an agent, relaunch the task at standard speed.
+ */
+export const FAST_MODE_REJECTED_HINT =
+  'This request used Fast mode, which this provider or model may not support. Turn Fast mode off and retry (a task can be relaunched with speed "standard").';
+
+/**
+ * Statuses that reject the request itself. Bad credentials (401), billing (402), size (413) and
+ * rate limits (429, which Fast mode has of its own) are not about whether the endpoint has Fast
+ * mode.
+ */
+function isRequestRejectionStatus(statusCode: number | undefined): boolean {
+  return (
+    statusCode != null &&
+    statusCode >= 400 &&
+    statusCode < 500 &&
+    ![401, 402, 408, 413, 429].includes(statusCode)
+  );
+}
+
+/**
+ * Whether the failure is a rejection of a request that sent Anthropic `speed: "fast"` and may
+ * be about it. Any other endpoint's rejection may be (a proxy's error need not name the field);
+ * the Claude API names Fast mode when it is the cause, so its other rejections are not.
+ */
+function isRejectedFastModeRequest(error: unknown): boolean {
+  const failures = RetryError.isInstance(error) ? error.errors : [error];
+  return failures.some(
+    (failure) =>
+      APICallError.isInstance(failure) &&
+      isRequestRejectionStatus(failure.statusCode) &&
+      (failure.requestBodyValues as { speed?: unknown } | undefined)?.speed === "fast" &&
+      (!isFirstPartyAnthropicBaseUrl(failure.url) ||
+        /\bspeed\b|fast[\s_-]?mode/i.test(`${failure.message} ${failure.responseBody ?? ""}`))
+  );
+}
+
+/** The hint that says how to recover from a failure whose cause the user can act on. */
+function appendRecoveryHint(
+  errorMessage: string,
+  errorType: StreamErrorType,
+  error: unknown
+): string {
+  if (errorType === "request_too_large") return `${errorMessage}\n\n${REQUEST_TOO_LARGE_HINT}`;
+  // Only an unexplained rejection can be the endpoint refusing Fast mode. One already classified
+  // by its cause (a full context window, an unknown model, quota) fails the same way at
+  // standard speed, so pointing at Fast mode would mislead.
+  if (
+    (errorType === "request_rejected" || errorType === "api") &&
+    isRejectedFastModeRequest(error)
+  ) {
+    return `${errorMessage}\n\n${FAST_MODE_REJECTED_HINT}`;
+  }
+  return errorMessage;
+}
+
 // Lowercased prefix that google-auth-library puts on every failure to read or parse
 // the GOOGLE_APPLICATION_CREDENTIALS file.
 const GOOGLE_ADC_ENV_FILE_ERROR_PREFIX =
@@ -129,16 +191,22 @@ const OPENAI_ACCESS_PROGRAM_ERROR_HINTS: Record<string, string> = {
     "The OpenAI API key's project does not have this Daybreak program enabled. Ask your OpenAI organization admin, or turn off Cyber in the thinking menu to use standard safeguards.",
 };
 
+type AccessProgramBody = { error?: { code?: unknown; message?: unknown } } | undefined;
+
+/** The code of an OpenAI access-program rejection in a failure's body, or null. */
+function openAIAccessProgramCode(failure: { data?: unknown }): string | null {
+  const code = (failure.data as AccessProgramBody)?.error?.code;
+  return Object.keys(OPENAI_ACCESS_PROGRAM_ERROR_HINTS).find((known) => known === code) ?? null;
+}
+
+/** An access-program rejection, after the SDK's retries too, with OpenAI's own explanation. */
 function getOpenAIAccessProgramError(error: unknown): { code: string; message: string } | null {
   const apiError =
     RetryError.isInstance(error) && error.lastError != null ? error.lastError : error;
   if (!APICallError.isInstance(apiError)) return null;
-  const data = apiError.data as { error?: { code?: unknown; message?: unknown } } | undefined;
-  const code = data?.error?.code;
-  if (typeof code !== "string" || !Object.hasOwn(OPENAI_ACCESS_PROGRAM_ERROR_HINTS, code)) {
-    return null;
-  }
-  const message = data?.error?.message;
+  const code = openAIAccessProgramCode(apiError);
+  if (code == null) return null;
+  const message = (apiError.data as AccessProgramBody)?.error?.message;
   return { code, message: typeof message === "string" ? message : apiError.message };
 }
 
@@ -158,27 +226,18 @@ const ANTHROPIC_THINKING_SIGNATURE_INVALID_PATTERN = /Invalid `signature` in `th
  * The provider's Retry-After in ms from a failed request's response headers, or null when it
  * sent none (or an unusable value). Parsed like the AI SDK's own retry loop
  * (`getRetryDelayInMs` in `ai`): `retry-after-ms` first, then `retry-after` as seconds or an
- * HTTP date. A RetryError (the SDK exhausted its retries) reports its last attempt's headers.
+ * HTTP date. Header names are lowercase: the SDK collects them from a fetch Headers object.
  */
-function getProviderRetryAfterMs(error: unknown): number | null {
-  const apiError = RetryError.isInstance(error) ? error.lastError : error;
-  if (!APICallError.isInstance(apiError)) return null;
-  // Header names are lowercase: the SDK collects them from a fetch Headers object.
-  const headers = apiError.responseHeaders;
-  if (!headers) return null;
-  const parse = (): number => {
-    const retryAfterMs = headers["retry-after-ms"];
-    if (retryAfterMs) {
-      const ms = Number.parseFloat(retryAfterMs);
-      if (!Number.isNaN(ms)) return ms;
-    }
-    const retryAfter = headers["retry-after"];
-    if (!retryAfter) return Number.NaN;
-    const seconds = Number.parseFloat(retryAfter);
+function getProviderRetryAfterMs(headers: Readonly<Record<string, string>> = {}): number | null {
+  const retryAfterMs = Number.parseFloat(headers["retry-after-ms"] ?? "");
+  const retryAfter = headers["retry-after"] ?? "";
+  const seconds = Number.parseFloat(retryAfter);
+  let ms = retryAfterMs;
+  if (Number.isNaN(ms)) {
     // Wall clock: the header is an HTTP date (#7282).
-    return Number.isNaN(seconds) ? Date.parse(retryAfter) - nodeClock.nowMs() : seconds * 1000;
-  };
-  const ms = parse();
+    ms = Number.isNaN(seconds) ? Date.parse(retryAfter) - nodeClock.nowMs() : seconds * 1000;
+  }
+  // A negative value (or a date in the past) is no Retry-After: the backoff decides.
   return Number.isFinite(ms) && ms >= 0 ? ms : null;
 }
 
@@ -219,8 +278,8 @@ export function getContextBudgetStreamError(error: unknown): StreamErrorClass | 
 }
 
 /**
- * Rewrites a provider error's message into user-facing text, and maps an
- * Anthropic overload to `server_error`. Runs after categorizeError.
+ * Rewrites a provider error's message into user-facing text. Runs after categorizeError, and
+ * never changes the type: the message is for the user, the type for the retry.
  */
 export function describeProviderStreamError(input: {
   errorMessage: string;
@@ -228,9 +287,9 @@ export function describeProviderStreamError(input: {
   actualError: unknown;
   model: string;
   routeProvider: string;
-}): { errorMessage: string; errorType: StreamErrorType } {
-  const { actualError, model } = input;
-  let { errorMessage, errorType } = input;
+}): string {
+  const { actualError, model, errorType } = input;
+  let { errorMessage } = input;
 
   // Enhance previous-response and model-not-found error messages
   if (extractPreviousResponseIdFromError(actualError)) {
@@ -247,13 +306,13 @@ export function describeProviderStreamError(input: {
   }
 
   // Normalize Anthropic overload errors (HTTP 529 / overloaded_error) into a stable,
-  // user-friendly message. Keep errorType = server_error so the frontend's auto-retry
-  // behavior remains unchanged.
+  // user-friendly message. categorizeError already gave them server_error.
   const isAnthropic = normalizeToCanonical(model).startsWith("anthropic:");
   if (isAnthropic && isAnthropicOverloadError(actualError)) {
     errorMessage = "Anthropic is temporarily overloaded (HTTP 529). Please try again later.";
-    errorType = "server_error";
   }
+
+  errorMessage = appendRecoveryHint(errorMessage, errorType, actualError);
 
   const openAIResponsesBaseUrlHint = getOpenAIResponsesBaseUrlHint({
     providerId: input.routeProvider,
@@ -263,21 +322,90 @@ export function describeProviderStreamError(input: {
   if (openAIResponsesBaseUrlHint && accessProgramError == null) {
     errorMessage = `${errorMessage}\n\n${openAIResponsesBaseUrlHint}`;
   }
-  return { errorMessage, errorType };
+  return errorMessage;
 }
 
-function isAPICallModelNotFound(error: APICallError): boolean {
-  if (!hasErrorType(error.data)) return false;
-  // OpenAI: error.code === 'model_not_found'. The status has flipped between 400 and
-  // 404 over time, so key on the code rather than the status.
-  if (error.data.error.code === "model_not_found") return true;
-  // Anthropic: 404 with error.type === 'not_found_error'
-  return error.statusCode === 404 && error.data.error.type === "not_found_error";
+/**
+ * What the classifier reads of a failed provider request: an HTTP error response (APICallError)
+ * or an error event inside a 200 stream (streamEventFailure).
+ */
+type ProviderFailure = Pick<APICallError, "statusCode" | "data" | "message"> &
+  Partial<Pick<APICallError, "responseBody" | "responseHeaders">>;
+
+/**
+ * The status Anthropic documents for each error type (https://docs.claude.com/en/api/errors). A
+ * stream error event has no HTTP status of its own: the SDK infers one for some types (none for
+ * timeout_error, 400 for billing_error), and none when a proxy wraps the event in a generic one,
+ * so the type stands for its status: a wrapped request_too_large whose message names an API key
+ * or tokens is still a byte limit.
+ */
+const DOCUMENTED_ERROR_TYPE_STATUS: Readonly<Record<string, number>> = {
+  invalid_request_error: 400,
+  authentication_error: 401,
+  billing_error: 402,
+  permission_error: 403,
+  not_found_error: 404,
+  request_too_large: 413,
+  rate_limit_error: 429,
+  api_error: 500,
+  timeout_error: 504,
+  overloaded_error: 529,
+};
+
+/**
+ * A mid-stream error event as a provider failure, classified by its type and status before its
+ * words (Decision by Thomas Kosiewski, 2026-12-06): a rate_limit_error whose message counts
+ * "input tokens per minute" is a rate limit, not a full context window. Undefined when the event
+ * has neither, so only its message can tell.
+ */
+function streamEventFailure(error: StreamProviderError): ProviderFailure | undefined {
+  const type = wrappedAnthropicErrorType(error) ?? error.type;
+  const statusCode =
+    type !== undefined && Object.hasOwn(DOCUMENTED_ERROR_TYPE_STATUS, type)
+      ? DOCUMENTED_ERROR_TYPE_STATUS[type]
+      : error.statusCode;
+  if (statusCode === undefined) return undefined;
+  return { statusCode, message: error.message, data: { error: { type, code: error.code } } };
+}
+
+function isModelNotFoundFailure(failure: ProviderFailure): boolean {
+  const error = hasErrorType(failure.data) ? failure.data.error : null;
+  return (
+    // OpenAI: error.code === 'model_not_found'. The status has flipped between 400 and
+    // 404 over time, so key on the code rather than the status.
+    error?.code === "model_not_found" ||
+    // Anthropic: 404 with error.type === 'not_found_error'
+    (failure.statusCode === 404 && error?.type === "not_found_error")
+  );
+}
+
+/**
+ * A request body over a byte limit: the provider's (Anthropic 413 `request_too_large`, Google
+ * "Request payload size exceeds the limit") or a proxy's (a bare 413, as nginx or a gateway
+ * sends it). Bytes, not tokens: context_exceeded recovery does not shrink attachments. OpenAI's
+ * "Request too large for <model> ... on tokens per min" is a 429 rate limit, so the bare phrase
+ * only counts when no "for" follows it. Text about tokens or context is a context overflow
+ * (some gateways say "request too large: maximum token limit exceeded").
+ */
+const REQUEST_TOO_LARGE_PATTERN =
+  /request entity too large|payload too large|request_too_large|request too large(?! for)|request payload size exceeds|exceeds the maximum allowed number of bytes/i;
+const TOKEN_LIMIT_PATTERN = /token|context/i;
+
+function isRequestTooLargeMessage(message: string): boolean {
+  return REQUEST_TOO_LARGE_PATTERN.test(message) && !TOKEN_LIMIT_PATTERN.test(message);
+}
+
+function isRequestTooLargeFailure(failure: ProviderFailure): boolean {
+  if (failure.statusCode === 413) return true;
+  if (hasErrorType(failure.data) && failure.data.error.type === "request_too_large") return true;
+  return [failure.responseBody, failure.message].some(
+    (text) => typeof text === "string" && isRequestTooLargeMessage(text)
+  );
 }
 
 /** Context exceeded errors (Anthropic + OpenAI-compatible / Copilot). */
-function isAPICallContextExceeded(error: APICallError): boolean {
-  const msgLower = error.message.toLowerCase();
+function isContextExceededFailure(failure: ProviderFailure): boolean {
+  const msgLower = failure.message.toLowerCase();
   // Anthropic: "prompt is too long" / "input is too long"
   // Copilot / OpenAI-compatible: "prompt token count of X exceeds the limit of Y"
   return (
@@ -287,28 +415,112 @@ function isAPICallContextExceeded(error: APICallError): boolean {
   );
 }
 
-export function categorizeAPICallError(error: APICallError): StreamErrorType {
-  if (error.statusCode === 401) return "authentication";
+/**
+ * The 4xx that a retry can get past: a timeout (408), a conflict (409), and OpenAI's lost
+ * previous response, whose docs say "Retry with full input context" (the retry sends it).
+ */
+function isRetryableRejection(failure: ProviderFailure): boolean {
+  return (
+    failure.statusCode === 408 ||
+    failure.statusCode === 409 ||
+    (hasErrorType(failure.data) && failure.data.error.code === "previous_response_not_found")
+  );
+}
+
+/**
+ * A body the provider typed: `error.type` (Anthropic, OpenAI) or `error.status` (Gemini). A
+ * gateway's own body (a message and a code) is not typed.
+ */
+function hasProviderErrorType(data: unknown): boolean {
+  const error: { type?: unknown; status?: unknown } | undefined = hasErrorType(data)
+    ? data.error
+    : undefined;
+  return typeof error?.type === "string" || typeof error?.status === "string";
+}
+
+/** The class a failure's status alone decides, or null when the status leaves it open. */
+function categorizeByStatus(failure: ProviderFailure): StreamErrorType | null {
+  const { statusCode } = failure;
+  if (statusCode === 401) return "authentication";
   // Daybreak access-program rejections are deterministic: a retry resends
   // the same program. Like a bad key, the user must change provider config
   // or turn Cyber off, so reuse the non-retryable authentication class.
-  if (getOpenAIAccessProgramError(error) != null) return "authentication";
+  if (openAIAccessProgramCode(failure) != null) return "authentication";
   // 402 (Payment Required) signals a billing problem on the provider account.
   // Treat as non-retryable quota. Some providers also encode quota failures as
   // 429, so classify 429 by payload intent instead of status code alone.
-  if (error.statusCode === 402) return "quota";
-  if (error.statusCode === 429) {
+  if (statusCode === 402) return "quota";
+  if (statusCode === 429) {
     return classify429Capacity({
-      message: error.message,
-      data: error.data,
-      responseBody: error.responseBody,
+      message: failure.message,
+      data: failure.data,
+      responseBody: failure.responseBody,
     });
   }
-  if (error.statusCode && error.statusCode >= 500) return "server_error";
+  return (statusCode ?? 0) >= 500 ? categorizeServerFailure(failure) : null;
+}
+
+/** Anthropic: a 5xx is retried unless the response says x-should-retry: false. */
+function categorizeServerFailure(failure: ProviderFailure): StreamErrorType {
+  return failure.responseHeaders?.["x-should-retry"] === "false"
+    ? "request_rejected"
+    : "server_error";
+}
+
+/** The class of a failure the provider rejected (a 4xx, or no status at all). */
+function categorizeRejection(failure: ProviderFailure): StreamErrorType {
+  if (isRequestTooLargeFailure(failure)) return "request_too_large";
   // Check for model_not_found errors (OpenAI and Anthropic)
-  if (isAPICallModelNotFound(error)) return "model_not_found";
-  if (isAPICallContextExceeded(error)) return "context_exceeded";
-  return "api";
+  if (isModelNotFoundFailure(failure)) return "model_not_found";
+  if (isContextExceededFailure(failure)) return "context_exceeded";
+  if (isRetryableRejection(failure)) return "api";
+  // A typed rejection fails the same way again; a gateway's untyped 4xx keeps the bounded `api`
+  // retries (Decision by Thomas Kosiewski, 2026-12-06).
+  const rejected = hasProviderErrorType(failure.data) ? "request_rejected" : "api";
+  return coerceStreamErrorTypeForMessage(rejected, failure.message);
+}
+
+export function categorizeProviderFailure(failure: ProviderFailure): StreamErrorType {
+  return categorizeByStatus(failure) ?? categorizeRejection(failure);
+}
+
+/** A failure's stream error type and, for a rate limit, the provider's Retry-After in ms. */
+export interface FailureRetryClass {
+  errorType: StreamErrorType;
+  retryAfterMs: number | null;
+}
+
+/**
+ * The retry class of a failure that carries a documented signal: an HTTP error response, a stream
+ * error event with a type or a status, or either after the AI SDK's own retries. Undefined for
+ * every other failure, which only its words can classify (categorizeError).
+ */
+export function classifyDocumentedFailure(error: unknown): FailureRetryClass | undefined {
+  if (RetryError.isInstance(error)) {
+    // The SDK retried a retryable status and gave up. A generic rejection says that it did
+    // (retry_failed); any other class, a never-retried one above all, stays as it is.
+    const last = classifyDocumentedFailure(error.lastError);
+    return last?.errorType === "api" ? { ...last, errorType: "retry_failed" } : last;
+  }
+  const failure = APICallError.isInstance(error)
+    ? error
+    : StreamProviderError.isInstance(error)
+      ? streamEventFailure(error)
+      : undefined;
+  if (failure === undefined) return undefined;
+  const errorType = categorizeProviderFailure(failure);
+  // The AI SDK honors Retry-After only for its own short in-request retries; once they are
+  // exhausted, Xum's auto-retry must not come back sooner than the provider asked.
+  const retryAfterMs =
+    errorType === "rate_limit" ? getProviderRetryAfterMs(failure.responseHeaders) : null;
+  return { errorType, retryAfterMs };
+}
+
+/** The retry class of any failure: its documented signals first, else its words. */
+function failureRetryClass(error: unknown): FailureRetryClass {
+  return (
+    classifyDocumentedFailure(error) ?? { errorType: categorizeError(error), retryAfterMs: null }
+  );
 }
 
 function categorizeRetryError(error: RetryError): StreamErrorType {
@@ -343,6 +555,7 @@ export function categorizeStructuredError(error: unknown): StreamErrorType | nul
   }
   // OpenAI context length errors have code: 'context_length_exceeded'
   if (structuredError.code === "context_length_exceeded") return "context_exceeded";
+  if (structuredError.type === "request_too_large") return "request_too_large";
   // Check for other specific error codes/types
   if (structuredError.code === "rate_limit_exceeded") return "rate_limit";
   return null;
@@ -390,6 +603,10 @@ function isQuotaMessage(message: string): boolean {
   );
 }
 
+function isAuthenticationMessage(message: string): boolean {
+  return message.includes("auth") || message.includes("key");
+}
+
 /** Fall back to string matching for other errors. Rule order matters: the first match wins. */
 export function categorizeErrorMessage(error: Error): StreamErrorType {
   const message = error.message.toLowerCase();
@@ -401,9 +618,11 @@ export function categorizeErrorMessage(error: Error): StreamErrorType {
   if (error.name === "AbortError" || message.includes("abort")) return "aborted";
   if (isNetworkErrorMessage(message)) return "network";
   if (isModelNotFoundMessage(message)) return "model_not_found";
+  // Before the context rule: Anthropic's byte-limit text says "maximum".
+  if (isRequestTooLargeMessage(message)) return "request_too_large";
   if (isContextExceededMessage(message)) return "context_exceeded";
   if (isQuotaMessage(message)) return "quota";
-  if (message.includes("auth") || message.includes("key")) return "authentication";
+  if (isAuthenticationMessage(message)) return "authentication";
   return "api";
 }
 
@@ -418,12 +637,14 @@ export function categorizeError(error: unknown): StreamErrorType {
   }
   // Use AI SDK error type guards first
   if (LoadAPIKeyError.isInstance(error)) return "authentication";
-  if (APICallError.isInstance(error)) return categorizeAPICallError(error);
+  const documented = classifyDocumentedFailure(error);
+  if (documented != null) return documented.errorType;
   if (RetryError.isInstance(error)) return categorizeRetryError(error);
   const structuredType = categorizeStructuredError(error);
   if (structuredType != null) return structuredType;
-  if (error instanceof Error) return categorizeErrorMessage(error);
-  return "unknown";
+  // Only the words are left. A message that names an API key outranks the other wording rules.
+  const worded = error instanceof Error ? categorizeErrorMessage(error) : "unknown";
+  return coerceStreamErrorTypeForMessage(worded, getErrorMessage(error));
 }
 
 // Use the resolved SDK model, not the requested prefix: OpenAI Responses can
@@ -450,19 +671,27 @@ function hasErrorType(data: unknown): data is { error: { code?: string; type?: s
  * in front of Anthropic can wrap the provider's error event in a generic one (`type: "error"`),
  * as in `unknown stream error: received error while streaming: {"type":"error","error":{...}}`.
  * Only that wrapper counts: a typed error (an invalid_request_error) can echo request text,
- * such as a tool description, that holds an overload body.
+ * such as a tool description, that holds an overload body. So can an OpenAI Responses `error`
+ * event, whose type is `error` too, but the SDK reads a status off its code; the wrapper has none.
  */
 function wrappedAnthropicErrorType(error: StreamProviderError): string | undefined {
-  if (error.type !== "error") return undefined;
+  if (error.type !== "error" || error.statusCode !== undefined) return undefined;
   const message = error.message;
-  const start = message.indexOf("{");
-  if (start < 0) return undefined;
   try {
-    const body: unknown = JSON.parse(message.slice(start));
+    // With no "{" this parses the last character alone: a digit or a throw, never an error body.
+    const body: unknown = JSON.parse(message.slice(message.indexOf("{")));
     return hasErrorType(body) ? body.error.type : undefined;
   } catch {
     return undefined;
   }
+}
+
+/** A mid-stream provider error of `type`, typed as such or wrapped by a proxy. */
+function isStreamProviderErrorOfType(error: unknown, type: string): boolean {
+  return (
+    StreamProviderError.isInstance(error) &&
+    (error.type === type || wrappedAnthropicErrorType(error) === type)
+  );
 }
 
 function isOverloadedApiCallError(error: APICallError): boolean {
@@ -479,11 +708,7 @@ function isAnthropicOverloadError(error: unknown): boolean {
     return APICallError.isInstance(error.lastError) && isOverloadedApiCallError(error.lastError);
   }
   if (StreamProviderError.isInstance(error)) {
-    return (
-      error.statusCode === 529 ||
-      error.type === "overloaded_error" ||
-      wrappedAnthropicErrorType(error) === "overloaded_error"
-    );
+    return error.statusCode === 529 || isStreamProviderErrorOfType(error, "overloaded_error");
   }
   return false;
 }
@@ -580,7 +805,8 @@ export function buildStreamErrorPayload(
     return { messageId, ...contextBudget, acpPromptId };
   }
 
-  let errorType = categorizeError(actualError);
+  const retryClass = failureRetryClass(actualError);
+  let errorType = retryClass.errorType;
 
   // A matching rejection that reaches failure handling is final: the one-shot
   // repair (retryStreamWithoutReasoningReplay) already ran, or was
@@ -591,7 +817,7 @@ export function buildStreamErrorPayload(
     errorType = "reasoning_rejected";
   }
 
-  const described = describeProviderStreamError({
+  const errorMessage = describeProviderStreamError({
     // Extract error message (errors thrown from 'error' parts already have the correct message)
     // Apply prefix stripping to remove noisy "undefined: " prefixes from provider errors
     errorMessage: stripNoisyErrorPrefix(getErrorMessage(error)),
@@ -604,14 +830,11 @@ export function buildStreamErrorPayload(
     routeProvider: streamInfo.initialMetadata?.routeProvider ?? "",
   });
 
-  errorType = coerceStreamErrorTypeForMessage(described.errorType, described.errorMessage);
-  // The AI SDK honors Retry-After only for its own short in-request retries; once they are
-  // exhausted, Xum's auto-retry must not come back sooner than the provider asked.
-  const retryAfterMs = errorType === "rate_limit" ? getProviderRetryAfterMs(actualError) : null;
+  const retryAfterMs = errorType === "rate_limit" ? retryClass.retryAfterMs : null;
 
   return {
     messageId,
-    error: described.errorMessage,
+    error: errorMessage,
     errorType,
     acpPromptId,
     ...(retryAfterMs != null ? { retryAfterMs } : {}),

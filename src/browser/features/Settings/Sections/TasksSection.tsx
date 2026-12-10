@@ -27,10 +27,13 @@ import {
 import { CUSTOM_EVENTS, createCustomEvent } from "@/common/constants/events";
 import { SCRATCH_PROJECT_CONFIG_KEY } from "@/common/constants/scratch";
 import type { AgentDefinitionDescriptor } from "@/common/types/agentDefinition";
+import type { AgentAiProfile } from "@/common/types/agentAiSettings";
 import type { ProvidersConfigMap } from "@/common/orpc/types";
 import {
   AGENT_AI_DEFAULTS_SCALAR_FIELDS,
+  AGENT_AI_SUBAGENT_PROFILE_FIELDS,
   isEmptyAgentAiDefaultsEntry,
+  isEmptyAgentAiSubagentProfile,
   normalizeAgentAiDefaults,
   type AgentAiDefaults,
   type AgentAiDefaultsEntry,
@@ -54,7 +57,7 @@ import {
   collectDeclaredAncestorLayers,
   getAgentAiSettingsBases,
 } from "@/common/utils/ai/agentAncestorLayers";
-import { CacheTtlSchema } from "@/common/config/schemas/providersConfig";
+import { CacheTtlSchema, type ServiceTier } from "@/common/config/schemas/providersConfig";
 import type { AnthropicCacheTtl } from "@/common/utils/ai/cacheStrategy";
 import { resolveAgentCacheTtl } from "@/common/utils/ai/resolveAgentAiSettings";
 import { useProvidersConfig } from "@/browser/hooks/useProvidersConfig";
@@ -63,7 +66,11 @@ import { isConnectionLostError } from "@/browser/contexts/connectionLink";
 import { enforceThinkingPolicy } from "@/common/utils/thinking/policy";
 import { normalizeAgentId } from "@/common/utils/agentIds";
 import { WORKSPACE_DEFAULTS } from "@/constants/workspaceDefaults";
-import { FALLBACK_AGENTS, deriveTasksSectionAgentGroups } from "./TasksSection.agents";
+import {
+  FALLBACK_AGENTS,
+  deriveTasksSectionAgentGroups,
+  isSubagentOnlyAgent,
+} from "./TasksSection.agents";
 import { SettingRow, SettingsGroup, SettingsMark } from "../Components/SettingsLayout";
 import { CompactionStrategySetting } from "./CompactionStrategySetting";
 import { KeepScreenAwakeSetting } from "./KeepScreenAwakeSetting";
@@ -153,11 +160,7 @@ function updateAgentSubagentProfile(
       profile.thinkingLevel = enforceThinkingPolicy(profile.modelString, profile.thinkingLevel);
     }
 
-    if (
-      profile.modelString === undefined &&
-      profile.thinkingLevel === undefined &&
-      profile.reasoningMode === undefined
-    ) {
+    if (isEmptyAgentAiSubagentProfile(profile)) {
       delete entry.subagent;
     } else {
       entry.subagent = profile;
@@ -343,10 +346,8 @@ function areSubagentProfilesEqual(
   a: AgentAiSubagentProfile | undefined,
   b: AgentAiSubagentProfile | undefined
 ): boolean {
-  return (
-    (a?.modelString ?? undefined) === (b?.modelString ?? undefined) &&
-    (a?.thinkingLevel ?? undefined) === (b?.thinkingLevel ?? undefined) &&
-    (a?.reasoningMode ?? undefined) === (b?.reasoningMode ?? undefined)
+  return AGENT_AI_SUBAGENT_PROFILE_FIELDS.every(
+    (field) => (a?.[field] ?? undefined) === (b?.[field] ?? undefined)
   );
 }
 
@@ -413,16 +414,105 @@ interface AiDefaultsControlsProps {
   showThinkingResetButton?: boolean;
   modelAutoRouting?: { active: boolean; onSelect: () => void };
   thinkingAutoRouting?: { active: boolean; onSelect: () => void };
-  /** Absent hides the Prompt cache control (delegated Exec card, headless agents). */
+  /** Absent hides the Prompt cache control (headless agents). */
   cacheTtl?: PromptCacheTtlControlProps;
+  /** Absent hides Fast mode: only sub-agent cards offer a speed (see agentCardSpeedControl). */
+  speed?: SubagentSpeedControlProps;
   onModelChange: (value: string) => void;
   onThinkingChange: (value: string) => void;
   onReasoningModeChange: (mode: OpenAIReasoningMode) => void;
 }
 
+interface SubagentSpeedControlProps {
+  /** The card's own Settings value; undefined inherits. */
+  value: ServiceTier | undefined;
+  /** The speed a declared base's Settings give this agent when it sets none. */
+  inheritedValue?: ServiceTier;
+  onChange: (tier: ServiceTier) => void;
+}
+
+/**
+ * Stores a sub-agent card's Fast toggle. A pick equal to what the card inherits (a base's
+ * speed, else Standard) deletes the field so the map stays sparse; any other pick is stored,
+ * so turning Fast off under a Fast base saves Standard.
+ */
+function applySubagentSpeed(
+  target: { serviceTier?: ServiceTier },
+  tier: ServiceTier,
+  inherited: ServiceTier | undefined
+): void {
+  if (tier === (inherited ?? "default")) {
+    delete target.serviceTier;
+  } else {
+    target.serviceTier = tier;
+  }
+}
+
+/**
+ * The delegated speed an agent inherits from its declared bases' Settings, as the resolver
+ * ranks them for a sub-agent run: each base's delegated profile, then its entry. The implicit
+ * Exec fallback contributes no speed (it is reasoning-only in resolveAgentAiSettings).
+ */
+function inheritedSubagentSpeed(
+  agentId: string,
+  bases: ReadonlyMap<string, string | undefined>,
+  agentAiDefaults: AgentAiDefaults
+): ServiceTier | undefined {
+  const visited = new Set<string>([agentId]);
+  for (let base = bases.get(agentId); base != null && !visited.has(base); base = bases.get(base)) {
+    visited.add(base);
+    const entry = agentAiDefaults[base];
+    const tier = entry?.subagent?.serviceTier ?? entry?.serviceTier;
+    if (tier != null) return tier;
+  }
+  return undefined;
+}
+
+/**
+ * The picker's Fast props for a card: none without a speed control. A card shows its own value,
+ * else what its bases give it, never the provider's default speed: unset reads as off, so
+ * turning Fast off returns the card to inherit.
+ */
+function fastModeSelectorProps(speed: SubagentSpeedControlProps | undefined): {
+  allowFastMode: boolean;
+  serviceTier: ServiceTier;
+  onServiceTierChange?: (tier: ServiceTier) => void;
+} {
+  if (speed == null) return { allowFastMode: false, serviceTier: "default" };
+  return {
+    allowFastMode: true,
+    serviceTier: speed.value ?? speed.inheritedValue ?? "default",
+    onServiceTierChange: speed.onChange,
+  };
+}
+
+/** A card's Fast control over the speed stored on `target` (its entry or delegated profile). */
+function speedControlOf(
+  target: { serviceTier?: ServiceTier } | undefined,
+  onChange: (tier: ServiceTier) => void,
+  inheritedValue?: ServiceTier
+): SubagentSpeedControlProps {
+  return { value: target?.serviceTier, inheritedValue, onChange };
+}
+
+/**
+ * An agent card's Fast control. Interactive speed stays a per-chat choice, so only the
+ * Sub-agents group's cards offer one. It stores the base entry's speed, which the resolver
+ * reads for delegated runs only.
+ */
+function agentCardSpeedControl(
+  agent: AgentDefinitionDescriptor,
+  entry: AgentAiDefaultsEntry | undefined,
+  inheritedValue: ServiceTier | undefined,
+  onChange: (tier: ServiceTier) => void
+): SubagentSpeedControlProps | undefined {
+  return isSubagentOnlyAgent(agent) ? speedControlOf(entry, onChange, inheritedValue) : undefined;
+}
+
 interface PromptCacheTtlControlProps {
-  agentId: string;
-  /** The agent's own Settings value; undefined inherits. */
+  /** Distinct per card: the UI Exec and delegated Exec cards both show one. */
+  ariaLabel: string;
+  /** The agent's own Settings value for this kind of run; undefined inherits. */
   value: AnthropicCacheTtl | undefined;
   /** What Inherit resolves to, shown in its label. */
   inheritedValue: AnthropicCacheTtl;
@@ -437,10 +527,7 @@ function PromptCacheTtlControl(props: PromptCacheTtlControlProps) {
         value={props.value ?? INHERIT}
         onValueChange={(next) => props.onChange(CacheTtlSchema.safeParse(next).data)}
       >
-        <SelectTrigger
-          className="bg-modal-bg h-9 w-full max-w-60"
-          aria-label={`${props.agentId} prompt cache duration`}
-        >
+        <SelectTrigger className="bg-modal-bg h-9 w-full max-w-60" aria-label={props.ariaLabel}>
           <SelectValue />
         </SelectTrigger>
         <SelectContent>
@@ -456,27 +543,58 @@ function PromptCacheTtlControl(props: PromptCacheTtlControlProps) {
   );
 }
 
+/**
+ * Where each kind of run keeps an agent's own prompt-cache TTL: interactive runs in its entry,
+ * delegated runs in its `subagent` profile, so delegated Exec can differ from UI Exec.
+ */
+const CACHE_TTL_SLOTS: Record<
+  AgentAiProfile,
+  {
+    ariaLabel: (agentId: string) => string;
+    read: (entry: AgentAiDefaultsEntry | undefined) => AnthropicCacheTtl | undefined;
+    update: (
+      previous: AgentAiDefaults,
+      agentId: string,
+      update: (target: { cacheTtl?: AnthropicCacheTtl }) => void
+    ) => AgentAiDefaults;
+  }
+> = {
+  interactive: {
+    ariaLabel: (agentId) => `${agentId} prompt cache duration`,
+    read: (entry) => entry?.cacheTtl,
+    update: updateAgentDefaultEntry,
+  },
+  subagent: {
+    ariaLabel: (agentId) => `${agentId} sub-agent prompt cache duration`,
+    read: (entry) => entry?.subagent?.cacheTtl,
+    update: updateAgentSubagentProfile,
+  },
+};
+
 function withAgentCacheTtl(
   previous: AgentAiDefaults,
   agentId: string,
+  profile: AgentAiProfile,
   value: AnthropicCacheTtl | undefined
 ): AgentAiDefaults {
-  return updateAgentDefaultEntry(previous, agentId, (updated) => {
+  return CACHE_TTL_SLOTS[profile].update(previous, agentId, (target) => {
     if (value === undefined) {
-      delete updated.cacheTtl;
+      delete target.cacheTtl;
     } else {
-      updated.cacheTtl = value;
+      target.cacheTtl = value;
     }
   });
 }
 
 /**
  * The Prompt cache control of one agent card, or undefined where a TTL does nothing. Inherit
- * shows what the backend resolves without the agent's own Settings value: the shared per-agent
- * walk (its frontmatter, then each declared base), then the global Anthropic TTL.
+ * shows what the backend resolves for this kind of run without the agent's own value: the
+ * shared per-agent walk (a delegated run first reads the agent's interactive value; then its
+ * frontmatter and each declared base), then the global Anthropic TTL.
  */
 function buildPromptCacheTtlProps(input: {
   agentId: string;
+  profile: AgentAiProfile;
   definition: AgentDefinitionDescriptor | undefined;
   listedAgents: readonly AgentDefinitionDescriptor[];
   agentAiDefaults: AgentAiDefaults;
@@ -505,18 +623,21 @@ function buildPromptCacheTtlProps(input: {
       )
     ),
   };
-  const ownEntry = input.agentAiDefaults[input.agentId];
+  const slot = CACHE_TTL_SLOTS[input.profile];
   const inherited = resolveAgentCacheTtl({
     targetAgentId: input.agentId,
-    agentAiDefaults: {
-      ...input.agentAiDefaults,
-      [input.agentId]: { ...ownEntry, cacheTtl: undefined },
-    },
+    profile: input.profile,
+    agentAiDefaults: withAgentCacheTtl(
+      input.agentAiDefaults,
+      input.agentId,
+      input.profile,
+      undefined
+    ),
     ...layers,
   });
   return {
-    agentId: input.agentId,
-    value: ownEntry?.cacheTtl,
+    ariaLabel: slot.ariaLabel(input.agentId),
+    value: slot.read(input.agentAiDefaults[input.agentId]),
     inheritedValue: inherited?.value ?? input.providersConfig?.anthropic?.cacheTtl ?? "5m",
     onChange: input.onChange,
   };
@@ -528,7 +649,8 @@ function ReasoningDefaultsControl(props: AiDefaultsControlsProps & { inheritLabe
     <div className="space-y-1">
       <div className="text-muted text-xs">Reasoning</div>
       <div className="flex items-center gap-2">
-        {/* Reasoning defaults share the composer picker; speed remains a per-chat choice. */}
+        {/* Reasoning defaults share the composer picker. Speed stays a per-chat choice for
+            interactive runs, so only sub-agent cards offer Fast. */}
         <ThinkingSelectorControl
           modelString={props.effectiveModel}
           modelCapabilitiesDeferred={props.modelCapabilitiesDeferred}
@@ -538,7 +660,7 @@ function ReasoningDefaultsControl(props: AiDefaultsControlsProps & { inheritLabe
           reasoningModeInherited={props.reasoningModeInherited}
           onReasoningModeChange={props.onReasoningModeChange}
           allowReasoningModes={props.allowReasoningModes}
-          allowFastMode={false}
+          {...fastModeSelectorProps(props.speed)}
           variant="box"
           inheritOption={{
             label: props.inheritLabel,
@@ -915,9 +1037,11 @@ export function TasksSection(props: { part: TasksSectionPart }) {
         if (value === INHERIT) {
           // The Inherit row resets the whole reasoning config: a retained
           // reasoning override would be invisible (explicit "standard" renders
-          // identically to absent) with no other way to remove it.
+          // identically to absent) with no other way to remove it. Speed too: its
+          // toggle hides on models without Fast.
           delete updated.thinkingLevel;
           delete updated.reasoningMode;
+          delete updated.serviceTier;
           return;
         }
 
@@ -1025,9 +1149,10 @@ export function TasksSection(props: { part: TasksSectionPart }) {
     setAgentAiDefaults((prev) =>
       updateAgentSubagentProfile(prev, agentId, (profile) => {
         if (value === INHERIT) {
-          // Clear the reasoning override too (same rationale as setAgentThinking).
+          // Clear the reasoning and speed overrides too (same rationale as setAgentThinking).
           delete profile.thinkingLevel;
           delete profile.reasoningMode;
+          delete profile.serviceTier;
           return;
         }
 
@@ -1046,6 +1171,27 @@ export function TasksSection(props: { part: TasksSectionPart }) {
     );
   };
 
+  const setSubagentServiceTier = (agentId: string, tier: ServiceTier) => {
+    setAgentAiDefaults((prev) =>
+      // The calling chat's speed is unknown here, so off always returns this card to inherit.
+      updateAgentSubagentProfile(prev, agentId, (profile) =>
+        applySubagentSpeed(profile, tier, undefined)
+      )
+    );
+  };
+
+  const setAgentServiceTier = (agentId: string, tier: ServiceTier) => {
+    setAgentAiDefaults((prev) =>
+      updateAgentDefaultEntry(prev, agentId, (updated) =>
+        applySubagentSpeed(
+          updated,
+          tier,
+          inheritedSubagentSpeed(agentId, getAgentAiSettingsBases(listedAgents), prev)
+        )
+      )
+    );
+  };
+
   const setAgentEnabled = (agentId: string, value: boolean) => {
     setAgentAiDefaults((prev) =>
       updateAgentDefaultEntry(prev, agentId, (updated) => {
@@ -1054,14 +1200,20 @@ export function TasksSection(props: { part: TasksSectionPart }) {
     );
   };
 
-  const getCacheTtlProps = (agentId: string, definition: AgentDefinitionDescriptor | undefined) =>
+  const getCacheTtlProps = (
+    agentId: string,
+    definition: AgentDefinitionDescriptor | undefined,
+    profile: AgentAiProfile = "interactive"
+  ) =>
     buildPromptCacheTtlProps({
       agentId,
+      profile,
       definition,
       listedAgents,
       agentAiDefaults,
       providersConfig,
-      onChange: (value) => setAgentAiDefaults((prev) => withAgentCacheTtl(prev, agentId, value)),
+      onChange: (value) =>
+        setAgentAiDefaults((prev) => withAgentCacheTtl(prev, agentId, profile, value)),
     });
 
   const resetAgentEnabled = (agentId: string) => {
@@ -1260,6 +1412,16 @@ export function TasksSection(props: { part: TasksSectionPart }) {
           hiddenModelsForSelector={hiddenModelsForSelector}
           {...(agent.uiSelectable ? getAutoRoutingProps(agent.id, entry) : {})}
           cacheTtl={getCacheTtlProps(agent.id, agent)}
+          speed={agentCardSpeedControl(
+            agent,
+            entry,
+            inheritedSubagentSpeed(
+              agent.id,
+              getAgentAiSettingsBases(listedAgents),
+              agentAiDefaults
+            ),
+            (tier) => setAgentServiceTier(agent.id, tier)
+          )}
           onModelChange={(value) => setAgentModel(agent.id, value)}
           onThinkingChange={(value) => setAgentThinking(agent.id, value)}
           onReasoningModeChange={(mode) => setAgentReasoningMode(agent.id, mode)}
@@ -1303,6 +1465,8 @@ export function TasksSection(props: { part: TasksSectionPart }) {
           hiddenModelsForSelector={hiddenModelsForSelector}
           inheritLabel="Use calling chat’s Exec"
           showThinkingResetButton
+          speed={speedControlOf(entry, (tier) => setSubagentServiceTier("exec", tier))}
+          cacheTtl={getCacheTtlProps("exec", agent, "subagent")}
           onModelChange={(value) => setSubagentModel("exec", value)}
           onThinkingChange={(value) => setSubagentThinking("exec", value)}
           onReasoningModeChange={(mode) => setSubagentReasoningMode("exec", mode)}

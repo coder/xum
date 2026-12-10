@@ -1,7 +1,7 @@
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 
-import { describe, expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
 
 import { CONTEXT_BOUNDARY_KINDS } from "@/common/constants/contextBoundary";
 import { DEFAULT_RUNTIME_CONFIG } from "@/common/constants/workspace";
@@ -28,6 +28,7 @@ import { RuntimeError, type Runtime } from "@/node/runtime/Runtime";
 import type { PlanFileLocation } from "@/node/utils/runtime/planLocation";
 import { createRemoteProjectId } from "@/node/runtime/remoteProjectLayout";
 import { DisposableTempDir } from "@/node/services/tempDir";
+import { addInterruptedSentinel } from "@/browser/utils/messages/modelMessageTransform";
 import { createTestHistoryService } from "./testHistoryService";
 import { createFileChangeNotificationMessage } from "./utils/fileChangeTracker";
 import { createContextBudgetWarning } from "./contextWindowRollover";
@@ -39,7 +40,9 @@ import {
   measureVolatileSystemSuffix,
   buildPlanInstructions,
   buildStreamSystemContext,
+  countContextBoundarySlicedRows,
   prepareProviderRequestMessages,
+  recordSentContinue,
   removeMemoryGuidance,
 } from "./turnContextAssembler";
 // The Node layer: these tests read through host runtimes.
@@ -150,6 +153,111 @@ function localPlanLocation(
   };
 }
 
+describe("recordSentContinue", () => {
+  const workspaceId = "record-sent-continue";
+  const question = () => createMuxMessage("user-1", "user", "Question", { historySequence: 0 });
+  const partial = () =>
+    createMuxMessage("assistant-1", "assistant", "Starting response...", {
+      historySequence: 1,
+      partial: true,
+    });
+
+  test("a resume's [CONTINUE] stays in the rebuild after a user follow-up", async () => {
+    const { historyService, cleanup } = await createTestHistoryService();
+    try {
+      for (const row of [question(), partial()]) {
+        expect((await historyService.appendToHistory(workspaceId, row)).success).toBe(true);
+      }
+      const resumed = await historyService.getHistoryFromLatestBoundary(workspaceId);
+      if (!resumed.success) throw new Error(resumed.error);
+      await recordSentContinue(historyService, workspaceId, resumed.data);
+      // The resume's turn left nothing; the user follows up.
+      expect((await historyService.appendToHistory(workspaceId, followUpRow())).success).toBe(true);
+
+      const rebuilt = await historyService.getHistoryFromLatestBoundary(workspaceId);
+      if (!rebuilt.success) throw new Error(rebuilt.error);
+      expect(addInterruptedSentinel(rebuilt.data).map((row) => row.id)).toEqual([
+        "user-1",
+        "assistant-1",
+        "interrupted-assistant-1",
+        "user-2",
+      ]);
+    } finally {
+      await cleanup();
+    }
+  });
+
+  test("rewrites chat.jsonl once when a retry sends the [CONTINUE] the resume sent", async () => {
+    const { historyService, cleanup } = await createTestHistoryService();
+    try {
+      for (const row of [question(), partial()]) {
+        expect((await historyService.appendToHistory(workspaceId, row)).success).toBe(true);
+      }
+      const updateHistory = spyOn(historyService, "updateHistory");
+      // The resume, then its retry after a provider error: each rebuilds from chat.jsonl and
+      // ends with [CONTINUE] after the same partial row.
+      for (let request = 0; request < 2; request++) {
+        const rows = await historyService.getHistoryFromLatestBoundary(workspaceId);
+        if (!rows.success) throw new Error(rows.error);
+        await recordSentContinue(historyService, workspaceId, rows.data);
+      }
+      expect(updateHistory).toHaveBeenCalledTimes(1);
+      const newest = await historyService.getLastMessages(workspaceId, 1);
+      if (!newest.success) throw new Error(newest.error);
+      expect(newest.data[0]?.metadata?.continueSent).toBe(true);
+    } finally {
+      await cleanup();
+    }
+  });
+
+  test("marks nothing when the request does not end with the newest partial row", async () => {
+    const { historyService, cleanup } = await createTestHistoryService();
+    try {
+      const rows = [question(), partial()];
+      for (const row of rows) {
+        expect((await historyService.appendToHistory(workspaceId, row)).success).toBe(true);
+      }
+      const updateHistory = spyOn(historyService, "updateHistory");
+      // The request ends with a user row: no sentinel follows the partial.
+      await recordSentContinue(historyService, workspaceId, [...rows, followUpRow()]);
+      // The request's partial is not the newest row (a stale snapshot).
+      await recordSentContinue(historyService, workspaceId, [
+        question(),
+        createMuxMessage("assistant-0", "assistant", "Older", {
+          historySequence: 1,
+          partial: true,
+        }),
+      ]);
+      expect(updateHistory).not.toHaveBeenCalled();
+    } finally {
+      await cleanup();
+    }
+  });
+
+  test("a failed write leaves the row as it was and does not fail the request", async () => {
+    const { historyService, cleanup } = await createTestHistoryService();
+    try {
+      for (const row of [question(), partial()]) {
+        expect((await historyService.appendToHistory(workspaceId, row)).success).toBe(true);
+      }
+      spyOn(historyService, "updateHistory").mockResolvedValueOnce({
+        success: false,
+        error: "disk full",
+      });
+      await recordSentContinue(historyService, workspaceId, [question(), partial()]);
+      const newest = await historyService.getLastMessages(workspaceId, 1);
+      if (!newest.success) throw new Error(newest.error);
+      expect(newest.data[0]?.metadata?.continueSent).toBeUndefined();
+    } finally {
+      await cleanup();
+    }
+  });
+});
+
+function followUpRow(): MuxMessage {
+  return createMuxMessage("user-2", "user", "Follow-up", { historySequence: 2 });
+}
+
 describe("prepareProviderRequestMessages", () => {
   test("slices at reset boundaries before filtering empty assistant messages", () => {
     const oldMessage = createMuxMessage("old-user", "user", "old context", {
@@ -225,14 +333,13 @@ describe("prepareProviderRequestMessages", () => {
         ).toEqual([current.id]);
         // The provider reader now clamps first; broader replay snapshots still
         // need the assembler's independent boundary-before-filtering protection.
-        const prepared = prepareProviderRequestMessages(
-          [archived, oldActive, ...loaded.data],
-          "openai",
-          "off"
-        );
+        const rows = [archived, oldActive, ...loaded.data];
+        const prepared = prepareProviderRequestMessages(rows, "openai", "off");
         expect(prepared.activeContextMessages.map((row) => row.id)).toEqual([current.id]);
         expect(prepared.providerRequestMessages.map((row) => row.id)).toEqual([current.id]);
-        expect(prepared.contextBoundarySlicedCount).toBe(kind === "normal" ? 3 : 2);
+        expect(countContextBoundarySlicedRows(rows, prepared.activeContextMessages)).toBe(
+          kind === "normal" ? 3 : 2
+        );
         expect(await fs.readFile(path.join(sessionDir, "chat.jsonl"), "utf8")).toContain(resetLine);
       } finally {
         await cleanup();
@@ -347,11 +454,8 @@ describe("prepareProviderRequestMessages", () => {
     );
     const nextUser = createMuxMessage("next-user", "user", "continue", { historySequence: 6 });
 
-    const prepared = prepareProviderRequestMessages(
-      [snapshot, feedback, answer, resolve, corruptedKind, nextUser],
-      "openai",
-      "off"
-    );
+    const rows = [snapshot, feedback, answer, resolve, corruptedKind, nextUser];
+    const prepared = prepareProviderRequestMessages(rows, "openai", "off");
 
     expect(prepared.activeContextMessages.map((message) => message.id)).toEqual([
       "plan-review-feedback",
@@ -364,7 +468,7 @@ describe("prepareProviderRequestMessages", () => {
       "next-user",
     ]);
     // Hidden rows are ordinary content filtering, not a boundary/keep-recent removal.
-    expect(prepared.contextBoundarySlicedCount).toBe(0);
+    expect(countContextBoundarySlicedRows(rows, prepared.activeContextMessages)).toBe(0);
   });
 
   test("excludes the stamped keep-recent tail from RLM compaction summarization requests", () => {
@@ -430,7 +534,7 @@ describe("prepareProviderRequestMessages", () => {
     ];
     const prepared = prepareProviderRequestMessages(rows, "openai", "off");
     expect(prepared.providerRequestMessages.map((row) => row.id)).toEqual(["head", "compact"]);
-    expect(prepared.contextBoundarySlicedCount).toBe(3);
+    expect(countContextBoundarySlicedRows(rows, prepared.activeContextMessages)).toBe(3);
   });
 
   test("keeps whole-epoch summarization for unstamped compaction requests (RLM off)", () => {
@@ -479,7 +583,7 @@ describe("assemblePromptPayload", () => {
       ...overrides,
     });
 
-  test("puts request context at the start of the newest user message, or last without one", async () => {
+  test("puts request context at the start of the newest user message", async () => {
     const context = createMuxMessage("ctx", "user", "VIEW-CONTEXT");
     const turns = [
       createMuxMessage("u1", "user", "FIRST"),
@@ -500,17 +604,20 @@ describe("assemblePromptPayload", () => {
       "VIEW-CONTEXT",
       "NEWEST",
     ]);
-    // At the provider the two user rows are one message (mergeConsecutiveUserMessages): the
-    // context block first, then the user's text.
+    // At the provider the two user rows are one message on Google (a wire that sends a block per
+    // part): the context block first, then the user's text as a block of its own.
     const merged = await assemble({
       history: [...turns, createMuxMessage("u2", "user", "NEWEST")],
       requestContextMessage: context,
     });
     expect(merged.messages.map((m) => m.role)).toEqual(["user", "assistant", "user"]);
-    expect(JSON.stringify(merged.messages[2])).toContain("VIEW-CONTEXT\\nNEWEST");
-    expect(await order(turns)).toEqual(["FIRST", "ANSWER", "VIEW-CONTEXT"]);
-    const plain = await assemble({ history: turns });
-    const withContext = await assemble({ history: turns, requestContextMessage: context });
+    expect(merged.messages[2].content).toEqual([
+      expect.objectContaining({ type: "text", text: "VIEW-CONTEXT" }),
+      expect.objectContaining({ type: "text", text: "NEWEST" }),
+    ]);
+    const newest = [...turns, createMuxMessage("u2", "user", "NEWEST")];
+    const plain = await assemble({ history: newest });
+    const withContext = await assemble({ history: newest, requestContextMessage: context });
     expect(withContext.system).toEqual(plain.system);
   });
 
@@ -531,25 +638,292 @@ describe("assemblePromptPayload", () => {
     expect(wire.indexOf("NEWEST")).toBeLessThan(wire.indexOf("SVG-BODY"));
   });
 
-  test("puts request context before the request a trailing partial assistant continues", async () => {
-    const context = createMuxMessage("ctx", "user", "VIEW-CONTEXT");
-    // The refusal fallback (and an interrupted turn) ends the history in the partial reply.
+  // Decision 10 of tests/oracles/requestPrefixParity.oracle.ts: a block stays where it was first
+  // sent, so the next request repeats the bytes the last one sent.
+  const contextOrder = (payload: Awaited<ReturnType<typeof assemble>>, texts: string[]) => {
+    const wire = JSON.stringify(payload.messages);
+    return texts
+      .filter((text) => wire.includes(text))
+      .sort((a, b) => wire.indexOf(a) - wire.indexOf(b));
+  };
+  const recordedTurns = (before: string) => [
+    createMuxMessage("u1", "user", "FIRST", { historySequence: 0, mcpAppContext: { before } }),
+    createMuxMessage("a1", "assistant", "ANSWER", { historySequence: 1 }),
+  ];
+
+  test("request context for a resume goes after the partial reply and its [CONTINUE] row", async () => {
+    // The refusal fallback (and an interrupted turn) ends the history in the partial reply: a
+    // retry of the resume sends the [CONTINUE] sentinel again, so the context goes after it.
     const history = [
       createMuxMessage("u1", "user", "FIRST"),
       createMuxMessage("a1", "assistant", "ANSWER"),
       createMuxMessage("u2", "user", "NEWEST"),
-      createMuxMessage("a2", "assistant", "PARTIAL", { partial: true }),
+      createMuxMessage("a2", "assistant", "PARTIAL", { historySequence: 3, partial: true }),
     ];
-    const payload = await assemble({ history, requestContextMessage: context });
-    const wire = JSON.stringify(payload.messages);
-    const order = ["FIRST", "ANSWER", "VIEW-CONTEXT", "NEWEST", "PARTIAL"]
-      .filter((text) => wire.includes(text))
-      .sort((a, b) => wire.indexOf(a) - wire.indexOf(b));
-    expect(order).toEqual(["FIRST", "ANSWER", "VIEW-CONTEXT", "NEWEST", "PARTIAL"]);
-    // Nothing but the continuation sentinel follows the partial reply.
-    const afterPartial = wire.slice(wire.indexOf("PARTIAL"));
-    expect(afterPartial).not.toContain("VIEW-CONTEXT");
-    expect(afterPartial).toContain("[CONTINUE]");
+    const payload = await assemble({
+      history,
+      requestContextMessage: createMuxMessage("ctx", "user", "VIEW-CONTEXT"),
+      resumesTurn: true,
+    });
+    expect(
+      contextOrder(payload, ["FIRST", "ANSWER", "NEWEST", "PARTIAL", "[CONTINUE]", "VIEW-CONTEXT"])
+    ).toEqual(["FIRST", "ANSWER", "NEWEST", "PARTIAL", "[CONTINUE]", "VIEW-CONTEXT"]);
+    expect(payload.messages.at(-1)?.content).toEqual([
+      expect.objectContaining({ type: "text", text: "[CONTINUE]" }),
+      expect.objectContaining({ type: "text", text: "VIEW-CONTEXT" }),
+    ]);
+    expect(payload.recordRow?.id).toBe("a2");
+    expect(payload.recordRow?.metadata?.mcpAppContext).toEqual({
+      after: [{ text: "VIEW-CONTEXT", notes: 0 }],
+    });
+  });
+
+  test("a new request context is returned on its row for the caller to record", async () => {
+    const newest = createMuxMessage("u2", "user", "NEWEST", { historySequence: 2 });
+    const history = [createMuxMessage("u1", "user", "FIRST", { historySequence: 0 }), newest];
+    const payload = await assemble({
+      history,
+      requestContextMessage: createMuxMessage("ctx", "user", "VIEW-CONTEXT"),
+      // The rendered row carries an [id: ...] tag; the recorded row must be the history's own.
+      tagHistoryItemIds: true,
+    });
+    expect(payload.recordRow).toEqual({
+      ...newest,
+      metadata: { ...newest.metadata, mcpAppContext: { before: "VIEW-CONTEXT" } },
+    });
+  });
+
+  test("an unchanged request context stays on the row that recorded it", async () => {
+    const newest = createMuxMessage("u2", "user", "NEWEST", { historySequence: 2 });
+    const payload = await assemble({
+      history: [...recordedTurns("VIEW-CONTEXT"), newest],
+      requestContextMessage: createMuxMessage("ctx", "user", "VIEW-CONTEXT"),
+    });
+    expect(contextOrder(payload, ["VIEW-CONTEXT", "FIRST", "ANSWER", "NEWEST"])).toEqual([
+      "VIEW-CONTEXT",
+      "FIRST",
+      "ANSWER",
+      "NEWEST",
+    ]);
+    expect(JSON.stringify(payload.messages).split("VIEW-CONTEXT")).toHaveLength(2);
+    expect(payload.recordRow).toBeUndefined();
+    // Without a live context (a view closed), the row keeps the block it was sent with.
+    const closed = await assemble({ history: [...recordedTurns("VIEW-CONTEXT"), newest] });
+    expect(JSON.stringify(closed.messages)).toBe(JSON.stringify(payload.messages));
+    expect(closed.recordRow).toBeUndefined();
+  });
+
+  test("a changed request context rides on the newest row; the recorded row keeps its block", async () => {
+    const payload = await assemble({
+      history: [...recordedTurns("OLD-CONTEXT"), createMuxMessage("u2", "user", "NEWEST")],
+      requestContextMessage: createMuxMessage("ctx", "user", "NEW-CONTEXT"),
+    });
+    expect(
+      contextOrder(payload, ["OLD-CONTEXT", "FIRST", "ANSWER", "NEW-CONTEXT", "NEWEST"])
+    ).toEqual(["OLD-CONTEXT", "FIRST", "ANSWER", "NEW-CONTEXT", "NEWEST"]);
+    expect(payload.recordRow?.id).toBe("u2");
+    expect(payload.recordRow?.metadata?.mcpAppContext).toEqual({ before: "NEW-CONTEXT" });
+  });
+
+  test("a context changed before a retry goes after the row that already went out", async () => {
+    // The failed attempt sent u2 with no block of its own; the retry says so (resumesTurn).
+    const history = [
+      ...recordedTurns("OLD-CONTEXT"),
+      createMuxMessage("u2", "user", "NEWEST", { historySequence: 2 }),
+    ];
+    const payload = await assemble({
+      history,
+      requestContextMessage: createMuxMessage("ctx", "user", "NEW-CONTEXT"),
+      resumesTurn: true,
+    });
+    expect(
+      contextOrder(payload, ["OLD-CONTEXT", "FIRST", "ANSWER", "NEWEST", "NEW-CONTEXT"])
+    ).toEqual(["OLD-CONTEXT", "FIRST", "ANSWER", "NEWEST", "NEW-CONTEXT"]);
+    expect(payload.recordRow?.metadata?.mcpAppContext).toEqual({
+      after: [{ text: "NEW-CONTEXT", notes: 0 }],
+    });
+    // A later request sends both blocks where they went.
+    const later = await assemble({
+      history: [
+        ...history.slice(0, 2),
+        createMuxMessage("u2", "user", "NEWEST", {
+          historySequence: 2,
+          mcpAppContext: { after: [{ text: "NEW-CONTEXT", notes: 0 }] },
+        }),
+        createMuxMessage("a2", "assistant", "REPLY", { historySequence: 3 }),
+        createMuxMessage("u3", "user", "LATEST", { historySequence: 4 }),
+      ],
+      requestContextMessage: createMuxMessage("ctx", "user", "NEW-CONTEXT"),
+    });
+    expect(
+      contextOrder(later, ["OLD-CONTEXT", "FIRST", "NEWEST", "NEW-CONTEXT", "REPLY", "LATEST"])
+    ).toEqual(["OLD-CONTEXT", "FIRST", "NEWEST", "NEW-CONTEXT", "REPLY", "LATEST"]);
+  });
+
+  test("a request that drops a row still sends the blocks it records, and records its own on the row before it", async () => {
+    // A resume after a Stop in thinking alone sent RESUME-CONTEXT after the partial row. With
+    // thinking off the request drops that row (a row of reasoning alone), not the block.
+    const history: MuxMessage[] = [
+      createMuxMessage("u1", "user", "FIRST", { historySequence: 0 }),
+      {
+        id: "a1",
+        role: "assistant",
+        parts: [{ type: "reasoning", text: "THINKING" }],
+        metadata: {
+          historySequence: 1,
+          partial: true,
+          mcpAppContext: { after: [{ text: "RESUME-CONTEXT", notes: 0 }] },
+        },
+      },
+    ];
+    const same = await assemble({
+      history,
+      requestContextMessage: createMuxMessage("ctx", "user", "RESUME-CONTEXT"),
+      resumesTurn: true,
+    });
+    expect(contextOrder(same, ["FIRST", "THINKING", "RESUME-CONTEXT"])).toEqual([
+      "FIRST",
+      "RESUME-CONTEXT",
+    ]);
+    // The newest block sent is still RESUME-CONTEXT: the request adds none.
+    expect(same.recordRow).toBeUndefined();
+
+    const changed = await assemble({
+      history,
+      requestContextMessage: createMuxMessage("ctx", "user", "NEW-CONTEXT"),
+      resumesTurn: true,
+    });
+    expect(contextOrder(changed, ["FIRST", "RESUME-CONTEXT", "NEW-CONTEXT"])).toEqual([
+      "FIRST",
+      "RESUME-CONTEXT",
+      "NEW-CONTEXT",
+    ]);
+    // u1's own record gets the new block alone: RESUME-CONTEXT stays recorded on a1.
+    expect(changed.recordRow?.id).toBe("u1");
+    expect(changed.recordRow?.metadata?.mcpAppContext).toEqual({
+      after: [{ text: "NEW-CONTEXT", notes: 0 }],
+    });
+  });
+
+  test("a context that first appears at a retry goes after the row too", async () => {
+    const payload = await assemble({
+      history: [createMuxMessage("u1", "user", "FIRST", { historySequence: 0 })],
+      requestContextMessage: createMuxMessage("ctx", "user", "VIEW-CONTEXT"),
+      resumesTurn: true,
+    });
+    expect(contextOrder(payload, ["FIRST", "VIEW-CONTEXT"])).toEqual(["FIRST", "VIEW-CONTEXT"]);
+    expect(payload.recordRow?.metadata?.mcpAppContext).toEqual({
+      after: [{ text: "VIEW-CONTEXT", notes: 0 }],
+    });
+  });
+
+  test("a context with no row to ride on goes out alone and records nothing", async () => {
+    // No history row reaches the request: the block is sent last, as before blocks rode on rows.
+    // A compaction request sizes it too.
+    for (const options of [
+      { resumesTurn: false },
+      { resumesTurn: true },
+      { compactionInputBudgetTokens: 1_000 },
+    ]) {
+      const payload = await assemble({
+        history: [],
+        requestContextMessage: createMuxMessage("ctx", "user", "VIEW-CONTEXT"),
+        ...options,
+      });
+      expect(payload.messages.map((message) => message.role)).toEqual(["user"]);
+      expect(JSON.stringify(payload.messages)).toContain("VIEW-CONTEXT");
+      expect(payload.recordRow).toBeUndefined();
+    }
+  });
+
+  test("a context at a resume of a complete reply goes after AgentSession's [CONTINUE] row", async () => {
+    const sentinel = createMuxMessage("u2", "user", "[CONTINUE]", {
+      historySequence: 2,
+      synthetic: true,
+    });
+    const payload = await assemble({
+      history: [
+        createMuxMessage("u1", "user", "FIRST", { historySequence: 0 }),
+        createMuxMessage("a1", "assistant", "ANSWER", { historySequence: 1 }),
+        sentinel,
+      ],
+      requestContextMessage: createMuxMessage("ctx", "user", "VIEW-CONTEXT"),
+      resumesTurn: true,
+    });
+    expect(contextOrder(payload, ["FIRST", "ANSWER", "[CONTINUE]", "VIEW-CONTEXT"])).toEqual([
+      "FIRST",
+      "ANSWER",
+      "[CONTINUE]",
+      "VIEW-CONTEXT",
+    ]);
+    expect(payload.recordRow).toEqual({
+      ...sentinel,
+      metadata: {
+        ...sentinel.metadata,
+        mcpAppContext: { after: [{ text: "VIEW-CONTEXT", notes: 0 }] },
+      },
+    });
+  });
+
+  // A resume and its retries add an agent switch note and a context block at the same row (the
+  // stopped reply): each goes after what already went out there, and one request that adds both
+  // sends the block, then the note. Every later request repeats that order from the row's records.
+  test.each([
+    {
+      name: "one resume adds both: the block, then the note",
+      requests: [{ agent: "plan", context: true }],
+      order: ["VIEW-CONTEXT", "[Agent switched"],
+    },
+    {
+      name: "a retry's note goes after the block its resume sent",
+      requests: [
+        { agent: "exec", context: true },
+        { agent: "plan", context: true },
+      ],
+      order: ["VIEW-CONTEXT", "[Agent switched"],
+    },
+    {
+      name: "a retry's block goes after the note its resume sent",
+      requests: [
+        { agent: "plan", context: false },
+        { agent: "plan", context: true },
+      ],
+      order: ["[Agent switched", "VIEW-CONTEXT"],
+    },
+  ])("an agent switch and a context at one row: $name", async ({ requests, order }) => {
+    let history = [
+      createMuxMessage("u1", "user", "FIRST", { historySequence: 0 }),
+      createMuxMessage("a1", "assistant", "PARTIAL", {
+        historySequence: 1,
+        partial: true,
+        agentId: "exec",
+      }),
+    ];
+    const send = async (request: (typeof requests)[number]) => {
+      const payload = await assemble({
+        history,
+        effectiveAgentId: request.agent,
+        requestContextMessage: request.context
+          ? createMuxMessage("ctx", "user", "VIEW-CONTEXT")
+          : undefined,
+        resumesTurn: true,
+      });
+      // The caller persists the recorded row before the request goes out.
+      const recorded = payload.recordRow;
+      if (recorded) history = history.map((row) => (row.id === recorded.id ? recorded : row));
+      return payload;
+    };
+    let last = await send(requests[0]);
+    for (const request of requests.slice(1)) last = await send(request);
+    expect(contextOrder(last, ["PARTIAL", "[CONTINUE]", ...order])).toEqual([
+      "PARTIAL",
+      "[CONTINUE]",
+      ...order,
+    ]);
+    // Another retry adds nothing and repeats the bytes the last request sent.
+    const again = await send(requests[requests.length - 1]);
+    expect(again.recordRow).toBeUndefined();
+    expect(JSON.stringify(again.messages)).toBe(JSON.stringify(last.messages));
   });
 
   type AssembleOverrides = Partial<Parameters<typeof assemblePromptPayload>[0]>;
@@ -1794,9 +2168,9 @@ describe("assemblePromptPayload", () => {
     };
 
     expect(await userText([hooked])).toEqual([`fix the bug\n${block}\n[id: 7]`]);
-    // Merging keeps one text part per message, so the context must live inside it.
+    // Merged rows are one message with a text block per row; each block ends with its own tag.
     expect(await userText([hooked, next])).toEqual([
-      `fix the bug\n${block}\n[id: 7]\nnow lint\n[id: 8]`,
+      `fix the bug\n${block}\n[id: 7]|now lint\n[id: 8]`,
     ]);
   });
 
@@ -2263,7 +2637,7 @@ describe("buildStreamSystemContext", () => {
     expect(events.indexOf("instruction-read")).toBeLessThan(events.indexOf("agent-scan-released"));
   });
 
-  test("includes proactive memory guidance only when the memory tool is available", async () => {
+  test("builds one memory section from the memory setting", async () => {
     using tempRoot = new DisposableTempDir("stream-system-context-memory-guidance");
 
     const projectPath = path.join(tempRoot.path, "project");
@@ -2288,60 +2662,64 @@ describe("buildStreamSystemContext", () => {
       cfg,
       isSubagentWorkspace: false,
     };
-
-    const withMemory = await buildSystemContextForTest({
-      ...buildArgs,
-      memoryToolAvailable: true,
-    });
-    expect(withMemory.systemMessage).toContain("<memory-tool-guidance>");
-    const memorySection = (text: string) =>
-      text.split("<memory-tool-guidance>")[1].split("</memory-tool-guidance>")[0].split("\n");
-    const pluginContext = "\nPlugin-specific context to preserve.";
-    // Late middleware that keeps the memory tool leaves the prompt untouched.
-    expect(removeMemoryGuidance(withMemory.systemMessage + pluginContext, true)).toBe(
-      withMemory.systemMessage + pluginContext
-    );
-    const lateMemoryDenied = removeMemoryGuidance(withMemory.systemMessage + pluginContext, false);
-    expect(lateMemoryDenied).not.toContain("<memory-tool-guidance>");
-    expect(lateMemoryDenied).toContain(pluginContext);
-
-    // Guidance must stay in lockstep with tool availability: a prompt must
-    // not steer the agent toward a tool the toolset does not have.
-    const withoutMemory = await buildSystemContextForTest(buildArgs);
-    expect(withoutMemory.systemMessage).not.toContain("<memory-tool-guidance>");
-    const writable = await buildSystemContextForTest({
-      ...buildArgs,
-      memoryToolAvailable: true,
-      tokenBudgetEnabled: true,
-      workspaceMemoryWritable: true,
-    });
-    const readOnly = await buildSystemContextForTest({
-      ...buildArgs,
-      memoryToolAvailable: true,
-      tokenBudgetEnabled: true,
-      workspaceMemoryWritable: false,
-    });
-    const noMemory = await buildSystemContextForTest({
-      ...buildArgs,
-      memoryToolAvailable: false,
-      tokenBudgetEnabled: true,
-      workspaceMemoryWritable: true,
-    });
+    const memorySections = (text: string) =>
+      text
+        .split("<memory>")
+        .slice(1)
+        .map((part) => part.split("</memory>")[0]);
     const guidanceSection = (text: string) =>
       text.split("<context-window-guidance>")[1]?.split("</context-window-guidance>")[0];
-    const guidance = guidanceSection(writable.systemMessage);
-    expect(guidance).toBeDefined();
+    const pluginContext = "\nPlugin-specific context to preserve.";
+
+    const build = async (setting: {
+      memoryToolAvailable: boolean;
+      writable: boolean;
+      tokenBudgetEnabled?: boolean;
+    }) =>
+      (
+        await buildSystemContextForTest({
+          ...buildArgs,
+          memoryToolAvailable: setting.memoryToolAvailable,
+          workspaceMemoryWritable: setting.writable,
+          tokenBudgetEnabled: setting.tokenBudgetEnabled ?? true,
+        })
+      ).systemMessage;
+    const writable = await build({ memoryToolAvailable: true, writable: true });
+    const readOnly = await build({ memoryToolAvailable: true, writable: false });
+    const noMemory = await build({ memoryToolAvailable: false, writable: true });
+
+    // Each setting says the memory rules once, in its own form.
+    for (const systemMessage of [writable, readOnly, noMemory]) {
+      expect(memorySections(systemMessage)).toHaveLength(1);
+    }
+    const [writableSection] = memorySections(writable);
+    const [readOnlySection] = memorySections(readOnly);
+    const [offSection] = memorySections(noMemory);
+    expect(new Set([writableSection, readOnlySection, offSection]).size).toBe(3);
+    // A prompt must not steer the agent toward a tool the toolset does not have.
+    expect(offSection).not.toContain("memory tool");
+    expect(guidanceSection(noMemory)).toBeUndefined();
+
+    // Prompt cache: the setting changes the memory section and nothing else.
+    const withoutMemorySection = (text: string) =>
+      text.replace(/<memory>[\s\S]*?<\/memory>/, "<memory/>");
+    expect(withoutMemorySection(readOnly)).toBe(withoutMemorySection(writable));
     // Every agent may write its session checkpoint, so read-only agents get the same guidance.
-    expect(guidanceSection(readOnly.systemMessage)).toBe(guidance);
-    // The checkpoint lives in memory, so the guidance leaves with the memory tool.
-    expect(guidanceSection(noMemory.systemMessage)).toBeUndefined();
-    expect(guidanceSection(withMemory.systemMessage)).toBeUndefined();
-    expect(memorySection(readOnly.systemMessage)).not.toEqual(
-      memorySection(writable.systemMessage)
-    );
-    for (const systemMessage of [readOnly.systemMessage, writable.systemMessage]) {
+    expect(guidanceSection(readOnly)).toBeDefined();
+    // The checkpoint guidance comes with the token budget, not with memory alone.
+    const noBudget = await build({
+      memoryToolAvailable: true,
+      writable: true,
+      tokenBudgetEnabled: false,
+    });
+    expect(guidanceSection(noBudget)).toBeUndefined();
+
+    // Late middleware that keeps the memory tool leaves the prompt untouched.
+    expect(removeMemoryGuidance(writable + pluginContext, true)).toBe(writable + pluginContext);
+    // Late middleware that removes it leaves the memory-off section and the plugin's additions.
+    for (const systemMessage of [readOnly, writable]) {
       const filtered = removeMemoryGuidance(systemMessage + pluginContext, false);
-      expect(filtered).not.toContain("<memory-tool-guidance>");
+      expect(memorySections(filtered)).toEqual([offSection]);
       expect(guidanceSection(filtered)).toBeUndefined();
       expect(filtered).toContain(pluginContext);
     }

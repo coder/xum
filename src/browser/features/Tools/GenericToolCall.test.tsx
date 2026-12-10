@@ -89,6 +89,15 @@ describe("GenericToolCall MCP header label", () => {
     expect(within(header).getByText(PLUGIN_TOOL, { exact: true })).toBeDefined();
   });
 
+  test("a snapshot without an identity shows no badge and the plugin tool verbatim", () => {
+    // No badge names the server, so the short identifier would lose it: the header keeps the
+    // model-facing name, as it did before such calls carried a snapshot.
+    const { identity: _identity, ...unnamed } = snapshot(PLUGIN_KEY);
+    const { badge, header } = renderCall(PLUGIN_TOOL, unnamed);
+    expect(badge).toBeNull();
+    expect(within(header).getByText(PLUGIN_TOOL, { exact: true })).toBeDefined();
+  });
+
   test("non-plugin MCP servers keep the raw tool name even when the prefix matches", () => {
     const { badge, header } = renderCall("notion_work_notion_ai_search", snapshot("notion-work"));
     if (!badge) throw new Error("Server badge not rendered");

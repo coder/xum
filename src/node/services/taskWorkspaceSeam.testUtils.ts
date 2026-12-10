@@ -32,6 +32,7 @@ export function makeWorkspaceHostFake(overrides: Partial<WorkspaceHost> = {}): W
     hasPendingQueuedOrPreparingTurn: () => false,
     drainQueuedMessagesIfIdle: () => undefined,
     hasPendingAutoRetry: () => false,
+    hasExhaustedAutoRetryLimit: () => false,
     hasPendingBashMonitorWakeContinuation: () => false,
     hasPendingWorkspaceTurnContinuation: () => false,
     hasQueuedWorkspaceTurn: () => false,

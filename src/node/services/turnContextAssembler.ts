@@ -10,27 +10,30 @@ import * as path from "node:path";
 
 import assert from "@/common/utils/assert";
 import {
+  createMuxMessage,
   isTokenBudgetInternalMessage,
+  type AgentTransitionRecord,
+  type McpAppContextAfterBlock,
+  type McpAppContextRecord,
   type MuxMessage,
-  type SystemSectionRecords,
   type VolatileSystemTailRecord,
 } from "@/common/types/message";
 import {
-  getHistoryItemId,
   isHiddenFromSessionHistory,
+  persistedHistorySequence,
 } from "@/common/utils/messages/contextWindows";
 import type { ThinkingLevel } from "@/common/types/thinking";
 import type { PostCompactionAttachment } from "@/common/types/attachment";
 import {
   addInterruptedSentinel,
   filterEmptyAssistantMessages,
+  isPartialAssistant,
+  recordedAgentTransitions,
+  recordedRequestContext,
+  type RowAfter,
 } from "@/browser/utils/messages/modelMessageTransform";
-import type { Instructions, ModelMessage, SystemModelMessage, Tool } from "ai";
-import { normalizeToCanonical } from "@/common/utils/ai/models";
-import {
-  findLatestContextBoundaryIndex,
-  sliceMessagesForProviderFromLatestContextBoundary,
-} from "@/common/utils/messages/compactionBoundary";
+import type { Instructions, ModelMessage, Tool } from "ai";
+import { sliceMessagesForProviderFromLatestContextBoundary } from "@/common/utils/messages/compactionBoundary";
 import { excludeKeepRecentTailForCompactionRequest } from "@/common/utils/messages/keepRecentTail";
 import type { CountCompactionRowTokens } from "@/common/utils/messages/compactionRowSizing";
 import { trimCompactionInput } from "@/common/utils/messages/trimCompactionInput";
@@ -56,7 +59,6 @@ import {
 } from "@/node/runtime/Runtime";
 import { isPlanLikeInResolvedChain } from "@/common/utils/agentTools";
 import { collectDeferLoadingToolNames } from "@/common/utils/tools/toolCatalog";
-import { cloneToolPreservingDescriptors } from "@/common/utils/tools/cloneToolPreservingDescriptors";
 import {
   getInstallationScopedPlanFilePath,
   getPlanFilePath,
@@ -93,31 +95,26 @@ import {
   type FileToolSandboxGate,
 } from "@/node/services/agentSandbox/fileToolSandbox";
 import {
+  buildMemorySection,
   buildSystemMessageFromSources,
   loadWorkspaceInstructionSources,
   type InstructionHost,
   type BuiltSystemMessage,
+  type MemorySetting,
 } from "./systemMessage";
 import { getTokenizerForModel } from "@/node/utils/main/tokenizer";
 import { resolveModelForMetadata } from "@/common/utils/providers/modelEntries";
 import { log, type Logger } from "./log";
+import type { HistoryService } from "./historyService";
 import { getErrorMessage } from "@/common/utils/errors";
+import type { AnthropicCacheTtl } from "@/common/utils/ai/cacheStrategy";
 import {
-  applyCacheControlToTools,
-  createCachedSystemMessage,
-  createOpenAICachedSystemMessage,
-  type AnthropicCacheTtl,
-} from "@/common/utils/ai/cacheStrategy";
-import { prepareMessagesForProvider } from "./messagePipeline";
-import {
-  acceptsVolatileSystemTailRow,
-  planCustomInstructions,
-  planSkillIndex,
-  planToolInstructions,
-  parseToolInstructions,
-  planVolatileSystemTail,
-  type VolatileSystemTailPlan,
-} from "@/node/utils/messages/volatileSystemTail";
+  convertMessagesForProvider,
+  reportProviderMessages,
+  requestAgentTransition,
+  type PrepareMessagesOptions,
+} from "./messagePipeline";
+import { planSystemSections, sendSystemSections } from "./turnSystemSections";
 import { renderPluginHookContextForProvider } from "@/node/utils/messages/renderPluginHookContextForProvider";
 
 const keepContextRow = (message: MuxMessage) =>
@@ -137,58 +134,25 @@ const keepContextRow = (message: MuxMessage) =>
  * order, so only provider requests change.
  */
 function placeRowsAfterTheTurnThatMissedThem(messages: MuxMessage[]): MuxMessage[] {
-  let ordered: MuxMessage[] | undefined;
-  for (let index = 0; index < messages.length; index++) {
-    const missedCount = countRowsTheRequestMissed(messages, index);
-    if (missedCount === 0) {
-      ordered?.push(messages[index]);
-      continue;
-    }
-    ordered ??= messages.slice(0, index);
-    // Earlier iterations copied the missed rows already; they are the tail of `ordered`.
-    const missedRows = ordered.splice(ordered.length - missedCount);
-    ordered.push(messages[index], ...missedRows);
+  const ordered: MuxMessage[] = [];
+  for (const message of messages) {
+    const missedRows = ordered.splice(ordered.length - countRowsTheRequestMissed(ordered, message));
+    ordered.push(message, ...missedRows);
   }
-  return ordered ?? messages;
-}
-
-/** Rows directly before an assistant row that its request did not include (0 for other rows). */
-function countRowsTheRequestMissed(messages: MuxMessage[], index: number): number {
-  const { requestHistorySequence, historySequence } = messages[index].metadata ?? {};
-  if (
-    messages[index].role !== "assistant" ||
-    requestHistorySequence == null ||
-    historySequence == null
-  ) {
-    return 0;
-  }
-  // History is in sequence order, so the missed rows sit directly before the assistant row.
-  let count = 0;
-  while (
-    count < index &&
-    isRowAfterRequest(messages[index - count - 1], requestHistorySequence, historySequence)
-  ) {
-    count++;
-  }
-  return count;
+  return ordered;
 }
 
 /**
- * A row between a request's history read and its assistant row. Assistant rows never count,
- * so the walk stops before rows that an earlier turn already moved.
+ * How many rows at the end of `rows` the request of `reply` did not read: 0 unless `reply` is an
+ * assistant row (only those carry a requestHistorySequence). History is in sequence order
+ * (HistoryService refuses a stale sequence on append), so the missed rows sit directly before
+ * the reply, and every earlier reply, with the rows moved after it, has a sequence the request
+ * read.
  */
-function isRowAfterRequest(
-  row: MuxMessage,
-  requestHistorySequence: number,
-  assistantHistorySequence: number
-): boolean {
-  const sequence = row.metadata?.historySequence;
-  return (
-    row.role !== "assistant" &&
-    sequence != null &&
-    sequence > requestHistorySequence &&
-    sequence < assistantHistorySequence
-  );
+function countRowsTheRequestMissed(rows: MuxMessage[], reply: MuxMessage): number {
+  const read = reply.metadata?.requestHistorySequence ?? Infinity;
+  const lastRead = rows.findLastIndex((row) => (row.metadata?.historySequence ?? -1) <= read);
+  return rows.length - lastRead - 1;
 }
 
 /**
@@ -212,12 +176,8 @@ export function prepareProviderRequestMessages(
 ): {
   activeContextMessages: MuxMessage[];
   providerRequestMessages: MuxMessage[];
-  contextBoundarySlicedCount: number;
 } {
   const activeContextMessages = selectActiveContextMessages(messages);
-  // Count only boundary/keep-recent removals, not the ordinary content filtering above.
-  const contextBoundarySlicedCount =
-    messages.filter(keepContextRow).length - activeContextMessages.length;
   const preserveReasoningOnly =
     canonicalProviderName === "anthropic" && effectiveThinkingLevel !== "off";
   return {
@@ -226,8 +186,15 @@ export function prepareProviderRequestMessages(
       activeContextMessages,
       preserveReasoningOnly
     ),
-    contextBoundarySlicedCount,
   };
+}
+
+/** Rows the context boundary and the keep-recent floor removed, not the content filters. */
+export function countContextBoundarySlicedRows(
+  messages: MuxMessage[],
+  activeContextMessages: MuxMessage[]
+): number {
+  return messages.filter(keepContextRow).length - activeContextMessages.length;
 }
 
 /**
@@ -297,6 +264,16 @@ export interface PromptPayload {
   /** The same for the `Tool: <name>` instructions (MuxMetadata.toolInstructions). */
   toolInstructions?: VolatileSystemTailRecord;
   /**
+   * The newest history row this request sends, with what the request adds at it recorded: its
+   * agent switch note (MuxMetadata.agentTransition; right before it when it is the user row the
+   * turn's send wrote, decision F5) and its new MCP Apps context block
+   * (MuxMetadata.mcpAppContext). The caller persists it before the request goes out
+   * (recordRequestRows, which adds the [CONTINUE] record in the same write), so every later
+   * request sends them there again (injectAgentTransition, placeRequestContext). One row carries
+   * both, so one write keeps both. Undefined when the request adds neither.
+   */
+  recordRow?: MuxMessage;
+  /**
    * The system content this request sends (prompt-cache mechanism 10): the stable part plus
    * the tail it actually carries (frozen inside a segment), its volatile length, and the text of
    * the tail rows in the messages. The turn envelope, debug views and system token count must
@@ -359,13 +336,28 @@ export interface AssemblePromptPayloadOptions {
    */
   compactionInputBudgetTokens?: number;
   /**
-   * Request-only user-role context (MCP Apps model context), never persisted. It goes before the
-   * newest user row (insertRequestContextMessage has the trailing-partial rule), or last when
-   * the request ends without one, so the cached prefix (system prompt and earlier turns) is
-   * unchanged when it changes. The provider
-   * transform (mergeConsecutiveUserMessages) merges it into the start of that user message.
+   * The retry of a request the provider rejected as too large: every tool attachment becomes an
+   * omission note (the user's own uploads stay). Later steps of the turn use the normal cap.
+   */
+  dropToolMedia?: boolean;
+  /**
+   * Request-only user-role context (MCP Apps model context), as a block of its text. It stays
+   * where it was first sent (placeRequestContext), never in the system prompt. The provider
+   * transform makes it an input item of its own on OpenAI, a block of its own of the user message
+   * it rides with on wires that send a block per part, and a line of that message's text on wires
+   * that join user texts.
    */
   requestContextMessage?: MuxMessage;
+  /**
+   * The user row this turn's send wrote (AgentSession; a resume writes none). An agent switch note
+   * the request adds goes right before it, so the user's text comes last (decision F5).
+   */
+  turnUserRowId?: string;
+  /**
+   * The request resumes or retries a turn (StreamMessageOptions.resumesTurn): the rows it ends
+   * with already went out, so a new MCP Apps context goes after them (placeRequestContext).
+   */
+  resumesTurn?: boolean;
   /**
    * Replay only: `systemMessage` is the system content the turn sent (its envelope), and this
    * holds the turn's own MuxMetadata.volatileSystemTail, so the planner can derive the live tail.
@@ -380,29 +372,188 @@ export interface AssemblePromptPayloadOptions {
   };
 }
 
+/** The request-only block that sends `text` at a row: recorded and live blocks alike. */
+function requestContextBlock(id: string, text: string): MuxMessage {
+  return createMuxMessage(`${id}-mcp-app-context`, "user", text);
+}
+
+/** The MCP Apps context records of a request's rows by row id, and the row whose record changed. */
+export interface PlacedRequestContext {
+  /** In history order. */
+  records: Map<string, McpAppContextRecord>;
+  /**
+   * The block this request adds at its newest row (`history.at(-1)`), whose record it changes,
+   * for the caller to persist on that row.
+   */
+  added?: LiveBlock;
+  /** The live block when no history row reaches the request: sent last, recorded nowhere. */
+  alone?: MuxMessage;
+}
+
+/** The live block a request adds at a row: before its text, or after it at a resume or retry. */
+type LiveBlock = { before: string } | { after: McpAppContextAfterBlock };
+
+function liveBlock(row: MuxMessage, text: string, resumesTurn: boolean): LiveBlock {
+  // The notes the request sends after the row went out before this block; its own goes after it.
+  return resumesTurn
+    ? { after: { text, notes: recordedAgentTransitions(row).length } }
+    : { before: text };
+}
+
+/** `record` with `block` added. */
+function withLiveBlock(record: McpAppContextRecord, block: LiveBlock): McpAppContextRecord {
+  return "before" in block
+    ? { ...record, before: block.before }
+    : { ...record, after: [...(record.after ?? []), block.after] };
+}
+
 /**
- * `history` with `context` before its trailing user message, or appended without one. When the
- * history ends in a partial assistant (an interrupted turn, or the refusal fallback continuing
- * the refused output), `context` goes before the user request that partial answers: placed
- * after the partial, it would read as a new context-only user turn, and the model would answer
- * it instead of continuing the partial. Runs before addInterruptedSentinel, so the partial
- * still gets its continuation sentinel.
+ * MCP Apps context blocks (decision 10 of tests/oracles/requestPrefixParity.oracle.ts). A block
+ * stays where it was first sent: the row records it (MuxMetadata.mcpAppContext), and every later
+ * request sends it there again, so the request repeats the bytes the last one sent and the
+ * provider's prompt cache holds. The live `context` goes in only when it is not the newest
+ * block an earlier request sent. A new message sends it before its new user row. A resume or a
+ * retry (`resumesTurn`) sends it after everything the last request sent: after the row it
+ * retries, after AgentSession's [CONTINUE] row, or after a partial reply and its [CONTINUE]
+ * sentinel (contextAfterRows), and before the agent switch note the request sends there.
  */
-export function insertRequestContextMessage(
+export function placeRequestContext(
+  history: MuxMessage[],
+  context: MuxMessage | undefined,
+  resumesTurn: boolean
+): PlacedRequestContext {
+  const records = new Map(history.map((row) => [row.id, recordedRequestContext(row)]));
+  if (context === undefined) return { records };
+  const live = context.parts.map((part) => (part.type === "text" ? part.text : "")).join("");
+  const sent = [...records.values()]
+    .map((record) => record.after?.at(-1)?.text ?? record.before)
+    .findLast((text) => text !== undefined);
+  if (live === sent) return { records };
+  const row = history.at(-1);
+  // Every row can leave the request (hidden or trimmed rows): then the block rides on none.
+  if (row === undefined) return { records, alone: context };
+  const block = liveBlock(row, live, resumesTurn);
+  records.set(row.id, withLiveBlock(recordedRequestContext(row), block));
+  return { records, added: block };
+}
+
+/**
+ * `messages` with each row's `before` block of `placed` right before the row, then the block
+ * with no row to ride on.
+ */
+function withContextBeforeBlocks(
+  messages: MuxMessage[],
+  placed: PlacedRequestContext
+): MuxMessage[] {
+  const out = messages.flatMap((message) => {
+    const before = placed.records.get(message.id)?.before;
+    return before === undefined
+      ? [message]
+      : [requestContextBlock(`${message.id}-before`, before), message];
+  });
+  return placed.alone === undefined ? out : [...out, placed.alone];
+}
+
+/**
+ * The `after` blocks of `placed` by row id. injectAgentTransition sends them after the row and
+ * after the [CONTINUE] sentinel addInterruptedSentinel added for it (so the sentinel the last
+ * request sent keeps its place), among the row's agent switch notes where they went out.
+ */
+function contextAfterRows(placed: PlacedRequestContext): Map<string, RowAfter[]> {
+  return new Map(
+    [...placed.records].map(([rowId, record]) => [
+      rowId,
+      (record.after ?? []).map((block, index) => ({
+        message: requestContextBlock(`${rowId}-after-${index}`, block.text),
+        notes: block.notes,
+      })),
+    ])
+  );
+}
+
+/** Every block a request built from `history` with `context` sends (for sizing). */
+function requestContextBlocks(
   history: MuxMessage[],
   context: MuxMessage | undefined
 ): MuxMessage[] {
-  if (context === undefined) return history;
-  assert(context.role === "user", "request context must be a user-role message");
-  const last = history.at(-1);
-  let index = history.length;
-  if (last?.role === "user") {
-    index = history.length - 1;
-  } else if (last?.role === "assistant" && last.metadata?.partial === true) {
-    const request = history.findLastIndex((message) => message.role === "user");
-    index = request === -1 ? history.length - 1 : request;
+  // Sizing counts the blocks' texts, wherever they go.
+  const { records, alone } = placeRequestContext(history, context, false);
+  return [
+    ...[...records.values()]
+      .flatMap((record) => [
+        ...(record.before === undefined ? [] : [record.before]),
+        ...(record.after ?? []).map((block) => block.text),
+      ])
+      .map((text) => requestContextBlock("size", text)),
+    ...(alone === undefined ? [] : [alone]),
+  ];
+}
+
+/**
+ * Before a request built from `providerRequestMessages` is sent: when it ends with a partial
+ * assistant row, it ends with the [CONTINUE] sentinel after that row too (addInterruptedSentinel,
+ * a resume or a retry), so mark the row in chat.jsonl (MuxMetadata.continueSent). The sentinel is
+ * request-only: when the turn this request starts leaves nothing and a user row then follows the
+ * row, the record makes the next rebuild repeat the block this request ended with. The row is the
+ * newest one (commitPartial ran before the request was built); otherwise, or when the write
+ * fails, the row stays as it was and the rebuild behaves as before the record existed. A row
+ * that already records it (a retry, or the next resume of the same row) is not written again:
+ * updateHistory rewrites the whole of chat.jsonl.
+ */
+export async function recordSentContinue(
+  historyService: Pick<HistoryService, "getLastMessages" | "updateHistory">,
+  workspaceId: string,
+  providerRequestMessages: readonly MuxMessage[]
+): Promise<void> {
+  const last = providerRequestMessages.at(-1);
+  if (!isPartialAssistant(last)) return;
+  const newest = await historyService.getLastMessages(workspaceId, 1);
+  const row = newest.success ? newest.data[0] : undefined;
+  // The newest row is the partial row the request ended with: the guard reads its metadata, which
+  // a partial row always has, and continueSent says whether it records this [CONTINUE] already.
+  if (!isPartialAssistant(row) || row.id !== last.id || row.metadata.continueSent === true) return;
+  // HistoryService returns its failures (it never throws them): the request goes ahead unmarked.
+  const marked = await historyService.updateHistory(workspaceId, {
+    ...row,
+    metadata: { ...row.metadata, continueSent: true },
+  });
+  if (!marked.success) {
+    log.warn("Failed to record the [CONTINUE] a request sent", {
+      workspaceId,
+      error: marked.error,
+    });
   }
-  return [...history.slice(0, index), context, ...history.slice(index)];
+}
+
+/**
+ * Before a request built as `payload` goes out, persists what it sends at its newest row, so every
+ * later request, and a reload, sends it there again, even when the turn leaves no reply row. Each
+ * updateHistory rewrites all of chat.jsonl, so the row is written once: the record row
+ * (PromptPayload.recordRow) also records the [CONTINUE] the request ends with after it (the row
+ * is partial: addInterruptedSentinel added the sentinel after the request's newest row). With no
+ * record row, recordSentContinue records a [CONTINUE] alone. Self-healing: a failed write leaves
+ * the records out, and the next request is written from the history as it is.
+ */
+export async function recordRequestRows(
+  historyService: Pick<HistoryService, "getLastMessages" | "updateHistory">,
+  workspaceId: string,
+  payload: Pick<PromptPayload, "recordRow" | "providerRequestMessages">
+): Promise<void> {
+  const row = payload.recordRow;
+  if (row === undefined) {
+    await recordSentContinue(historyService, workspaceId, payload.providerRequestMessages);
+    return;
+  }
+  const recorded = await historyService.updateHistory(
+    workspaceId,
+    isPartialAssistant(row) ? { ...row, metadata: { ...row.metadata, continueSent: true } } : row
+  );
+  if (!recorded.success) {
+    log.warn("Failed to record what the request sent on its row", {
+      workspaceId,
+      error: recorded.error,
+    });
+  }
 }
 
 /**
@@ -413,30 +564,27 @@ export function insertRequestContextMessage(
  */
 function tagUserRowsWithHistoryItemIds(messages: MuxMessage[]): MuxMessage[] {
   return messages.map((message) => {
-    const sequence = message.metadata?.historySequence;
+    const sequence = persistedHistorySequence(message);
     if (
       message.role !== "user" ||
-      sequence == null ||
-      !Number.isSafeInteger(sequence) ||
-      sequence < 0 ||
+      sequence === undefined ||
       isTokenBudgetInternalMessage(message) ||
       isHiddenFromSessionHistory(message)
     ) {
       return message;
     }
-    const tag = `[id: ${getHistoryItemId(message)}]`;
+    // The row's session_history item ID (getHistoryItemId) is its sequence.
+    const tag = `[id: ${sequence}]`;
     // Append inside the last text part: mergeConsecutiveUserMessages keeps each row's parts in
     // order, so the tag stays at the end of this row's text.
-    const lastText = message.parts.findLastIndex((part) => part.type === "text");
+    const last = message.parts.findLast((part) => part.type === "text");
     return {
       ...message,
       parts:
-        lastText === -1
+        last === undefined
           ? [...message.parts, { type: "text", text: tag }]
-          : message.parts.map((part, index) =>
-              index === lastText && part.type === "text"
-                ? { ...part, text: `${part.text}\n${tag}` }
-                : part
+          : message.parts.map((part) =>
+              part === last ? { ...last, text: `${last.text}\n${tag}` } : part
             ),
     };
   });
@@ -459,309 +607,30 @@ async function trimToCompactionInputBudget(
   const sized = projectCompactionInput(messages);
   const trim = await trimCompactionInput(
     sized,
-    await historyShareOfBudget(budgetTokens, requestContextMessage, countRow),
+    await historyShareOfBudget(
+      budgetTokens,
+      requestContextBlocks(messages, requestContextMessage),
+      countRow
+    ),
     countRow
   );
   return trim.messages === sized ? messages : trim.messages;
 }
 
 /**
- * The request-only context (MCP Apps) is inserted after the trim but sent with the history, so
- * it takes its share of the budget first. At least 1 token is left: the trim then cuts all it
- * can, and the context_exceeded retry decides the rest.
+ * The request-only context blocks (MCP Apps, recorded and live) are placed after the trim but
+ * sent with the history, so they take their share of the budget first. They are counted on the
+ * untrimmed history, which only the trim shortens. At least 1 token is left: the trim then cuts
+ * all it can, and the context_exceeded retry decides the rest.
  */
 async function historyShareOfBudget(
   budgetTokens: number,
-  requestContextMessage: MuxMessage | undefined,
+  contextBlocks: MuxMessage[],
   countRow: CountCompactionRowTokens
 ): Promise<number> {
-  const contextTokens = requestContextMessage ? await countRow(requestContextMessage) : 0;
+  let contextTokens = 0;
+  for (const block of contextBlocks) contextTokens += await countRow(block);
   return Math.max(1, budgetTokens - contextTokens);
-}
-
-/**
- * The stable system prompt with its instruction-file blocks (`<custom-instructions>` and the
- * `<model-...>`/`<mode-...>` sections from those files) frozen inside a segment: a change (an
- * AGENTS.md edit merged into the worktree) becomes a system row, so the cached system block
- * and the history after it stay byte-identical. Replay sends the recorded prompt, which
- * already holds the frozen blocks, so there the records alone decide the rows.
- */
-function planStableSystem(
-  options: AssemblePromptPayloadOptions,
-  liveStable: string,
-  history: MuxMessage[],
-  rowsSupported: boolean,
-  switched: boolean
-) {
-  if (options.replayedTurn) {
-    const record = options.replayedTurn.customInstructions;
-    const plan = planCustomInstructions(history, "", rowsSupported, { record });
-    return { stableSystem: liveStable, plan };
-  }
-  const section = options.instructionsSection;
-  const valid = section != null && liveStable.startsWith(section.prefix + section.block);
-  const plan = planCustomInstructions(
-    history,
-    section?.block ?? "",
-    valid && rowsSupported,
-    undefined,
-    switched
-  );
-  const stableSystem = valid
-    ? section.prefix +
-      plan.systemTail +
-      liveStable.slice(section.prefix.length + section.block.length)
-    : liveStable;
-  return { stableSystem, plan };
-}
-
-/**
- * Whether this request's model, route or agent differs from the segment's previous turn. Every
- * system section then re-freezes instead of sending the new model's or agent's sections in a
- * row under the old ones: that costs no cache, since each model has its own prompt cache and an
- * agent switch already changes the `<agent-instructions>` before the instruction blocks
- * (buildSystemMessageFromSources). This holds on an assistant-last request too (Codex
- * PRRT_kwDOPxxmWM6wf11x): a partial turn resumed under another agent must not keep the old
- * agent's frozen Tool: instructions, skill index or tail until the next user turn.
- */
-function switchesModelOrAgent(options: AssemblePromptPayloadOptions, history: MuxMessage[]) {
-  const previous = history
-    .slice(findLatestContextBoundaryIndex(history) + 1)
-    .findLast((message) => message.role === "assistant")?.metadata;
-  // Rows record the canonical model (Coder ids raw), so compare both sides canonicalized.
-  const model = previous?.model == null ? undefined : normalizeToCanonical(previous.model);
-  return (
-    differs(model, normalizeToCanonical(options.modelString)) ||
-    // A route switch for the same model (anthropic: to coder:) is one too: the model section
-    // is tagged with the raw model string, and each route has its own cache.
-    differs(previous?.routeProvider, options.routeProvider) ||
-    differs(previous?.agentId, options.effectiveAgentId)
-  );
-}
-
-/** Both set and different: an old row without the field forces no re-freeze. */
-function differs(before: string | undefined, now: string | undefined): boolean {
-  return before != null && now != null && before !== now;
-}
-
-/**
- * `options.tools` with the agent_skill_read skill index frozen inside a segment: a skill added
- * mid-session (a skill commit merged into the worktree) becomes a system row naming the new
- * list, so the cached tool block stays byte-identical. The model can still load a skill the
- * frozen description lacks: agent_skill_read reads any skill by name. Replay has no tools,
- * so the records alone decide its rows.
- */
-function planSkillIndexTool(
-  options: AssemblePromptPayloadOptions,
-  history: MuxMessage[],
-  rowsSupported: boolean,
-  switched: boolean
-) {
-  if (options.replayedTurn) {
-    const record = options.replayedTurn.skillIndex;
-    return { tools: options.tools, plan: planSkillIndex(history, "", rowsSupported, { record }) };
-  }
-  const live = locateSkillIndex(options);
-  const plan = planSkillIndex(
-    history,
-    live?.block ?? "",
-    live != null && rowsSupported,
-    undefined,
-    switched
-  );
-  if (live == null || plan.systemTail === live.block) return { tools: options.tools, plan };
-  const frozen = withDescription(live.tool, live.prefix + plan.systemTail + live.rest);
-  return { tools: { ...options.tools, agent_skill_read: frozen }, plan };
-}
-
-/**
- * The agent_skill_read tool split at its skill index, only while its description still
- * starts with the section the tools were built with (skillIndexSection).
- */
-function locateSkillIndex(options: AssemblePromptPayloadOptions) {
-  const section = options.skillIndexSection;
-  const tool = options.tools?.agent_skill_read;
-  const description = typeof tool?.description === "string" ? tool.description : "";
-  if (section == null || tool == null) return undefined;
-  const head = section.prefix + section.block;
-  return description.startsWith(head)
-    ? { ...section, tool, rest: description.slice(head.length) }
-    : undefined;
-}
-
-/**
- * `tools` with the `Tool: <name>` instructions frozen inside a segment (Codex
- * PRRT_kwDOPxxmWM6vgBAW): an edited Tool: section becomes a system row, so the cached tool
- * block stays byte-identical. Replay has no tools, so the records alone decide its rows.
- */
-function planToolInstructionsTools(
-  options: AssemblePromptPayloadOptions,
-  tools: Record<string, Tool> | undefined,
-  history: MuxMessage[],
-  rowsSupported: boolean,
-  switched: boolean
-) {
-  if (options.replayedTurn) {
-    const record = options.replayedTurn.toolInstructions;
-    return { tools, plan: planToolInstructions(history, {}, rowsSupported, { record }) };
-  }
-  const live = locateToolInstructions(options);
-  const plan = planToolInstructions(
-    history,
-    live ?? {},
-    live != null && rowsSupported,
-    undefined,
-    switched
-  );
-  // A corrupt frozen record keeps the live descriptions (its rows still name the change).
-  const frozen = parseToolInstructions(plan.systemTail);
-  if (live == null || frozen == null || tools == null) return { tools, plan };
-  const withFrozen = { ...tools };
-  for (const [name, tool] of Object.entries(tools)) {
-    withFrozen[name] = withInstructions(tool, live[name], frozen[name]);
-  }
-  return { tools: withFrozen, plan };
-}
-
-/** `tool` with `frozen` instead of the `live` instructions at the end of its description. */
-function withInstructions(tool: Tool, live: string | undefined, frozen: string | undefined) {
-  if (frozen === live) return tool;
-  // locateToolInstructions checked that the description ends with "\n\n" + live.
-  const description = descriptionOf(tool);
-  const base = live == null ? description : description.slice(0, -live.length - 2);
-  return withDescription(tool, frozen == null ? base : `${base}\n\n${frozen}`);
-}
-
-/**
- * The instructions each tool of `options.tools` carries, only while every one of them still
- * ends its description (getToolsForModel appends them): else the request sends as before.
- */
-function locateToolInstructions(options: AssemblePromptPayloadOptions) {
-  if (options.toolInstructions == null || options.tools == null) return undefined;
-  const live: Record<string, string> = {};
-  for (const [name, tool] of Object.entries(options.tools)) {
-    const instructions = options.toolInstructions[name];
-    if (!instructions) continue;
-    if (!descriptionOf(tool).endsWith(`\n\n${instructions}`)) return undefined;
-    live[name] = instructions;
-  }
-  return live;
-}
-
-function descriptionOf(tool: Tool): string {
-  return typeof tool.description === "string" ? tool.description : "";
-}
-
-/** A copy of `tool` with another description (its other properties and markers kept). */
-function withDescription(tool: Tool, description: string): Tool {
-  const copy = cloneToolPreservingDescriptors(tool);
-  Object.defineProperty(copy, "description", {
-    value: description,
-    enumerable: true,
-    writable: true,
-    configurable: true,
-  });
-  return copy;
-}
-
-/**
- * Whether this request can send system-section rows. A compaction request (it has a budget)
- * sends as before and records nothing: the trim already fitted `history` to its budget, so
- * rows added now could exceed it. Its system prompt is the compact agent's, so no cached
- * prefix is lost, and its summary starts a new segment anyway.
- */
-function acceptsSystemSectionRows(options: AssemblePromptPayloadOptions, liveStable: string) {
-  return (
-    options.compactionInputBudgetTokens == null &&
-    createCachedSystemMessage(
-      liveStable,
-      options.modelString,
-      options.anthropicCacheTtl,
-      options.providersConfig
-    ) != null &&
-    acceptsVolatileSystemTailRow(
-      options.modelString,
-      options.routeProvider,
-      options.providersConfig
-    )
-  );
-}
-
-/**
- * The system prompt split into its cached stable block and the volatile tail, and where the
- * tail goes: a tail change inside a segment becomes a system row instead of a system edit
- * (prompt-cache mechanism 10, volatileSystemTail.ts). The custom-instructions block inside
- * the stable block follows the same rule (planStableSystem).
- */
-function planSystemPrompt(options: AssemblePromptPayloadOptions, history: MuxMessage[]) {
-  const volatileLength = options.volatileSystemSuffixLength ?? 0;
-  assert(
-    Number.isSafeInteger(volatileLength) &&
-      volatileLength >= 0 &&
-      (volatileLength === 0 || volatileLength < options.systemMessage.length),
-    "volatileSystemSuffixLength must leave a non-empty stable system prefix"
-  );
-  const liveStable = options.systemMessage.slice(0, options.systemMessage.length - volatileLength);
-  const rowsSupported = acceptsSystemSectionRows(options, liveStable);
-  const switched = switchesModelOrAgent(options, history);
-  const { stableSystem, plan: instructionsPlan } = planStableSystem(
-    options,
-    liveStable,
-    history,
-    rowsSupported,
-    switched
-  );
-  const cachedSystemMessage = createCachedSystemMessage(
-    stableSystem,
-    options.modelString,
-    options.anthropicCacheTtl,
-    options.providersConfig
-  );
-  const skills = planSkillIndexTool(options, instructionsPlan.messages, rowsSupported, switched);
-  const { tools, plan: toolInstructionsPlan } = planToolInstructionsTools(
-    options,
-    skills.tools,
-    skills.plan.messages,
-    rowsSupported,
-    switched
-  );
-  // Length 0 means no volatile sections, or a tail the caller could not split off (middleware
-  // edited it; turnRequestBuilder passes 0 then). Either way this request sends as before and
-  // records nothing: a row could only claim that sections still in the prompt are gone.
-  const tailPlan = planVolatileSystemTail(
-    toolInstructionsPlan.messages,
-    options.systemMessage.slice(liveStable.length),
-    volatileLength > 0 && rowsSupported,
-    options.replayedTurn,
-    switched
-  );
-  return {
-    stableSystem,
-    cachedSystemMessage,
-    tailPlan,
-    tools,
-    sentVolatileLength: volatileLength === 0 ? 0 : tailPlan.systemTail.length,
-    ...combineSectionPlans([
-      ["customInstructions", instructionsPlan],
-      ["skillIndex", skills.plan],
-      ["toolInstructions", toolInstructionsPlan],
-      ["volatileSystemTail", tailPlan],
-    ]),
-  };
-}
-
-/** The rows and records of the section plans, in the order the plans put their rows back. */
-function combineSectionPlans(plans: Array<[keyof SystemSectionRecords, VolatileSystemTailPlan]>) {
-  const records: SystemSectionRecords = {};
-  for (const [field, plan] of plans) {
-    if (plan.record != null) records[field] = plan.record;
-  }
-  return {
-    // The new rows go last, after the newest user row and its request context.
-    appendedRows: plans.flatMap(([, plan]) => plan.appendedRow ?? []),
-    records,
-    rowsText: plans.map(([, plan]) => plan.rowsText).join(""),
-  };
 }
 
 /** The providerOptions namespace this request's client reads (see messagePipeline). */
@@ -778,6 +647,87 @@ function requestProviderOptionsNamespace(
     options.providersConfig,
     routeProvider != null && isValidProvider(routeProvider) ? routeProvider : undefined
   );
+}
+
+/**
+ * The provider messages of a request: its history rows (each user row tagged with its
+ * session_history item ID under a token budget, the [CONTINUE] sentinel after a partial row, the
+ * MCP Apps context blocks at the rows they ride on), then the system-section rows,
+ * through the message pipeline with the request's options (assemblePromptPayload reports them),
+ * and the row that records the agent switch note and the new context block they add (both go
+ * at the newest row: the note right before it when it is the user row the turn's send wrote,
+ * else right after it). `rows` are the rows the request sends
+ * (prepareProviderRequestMessages, after the system-section plan), `replayReceiptMessages` the
+ * rows searched for a thinking-repair receipt.
+ */
+export async function buildRequestMessages(
+  options: AssemblePromptPayloadOptions,
+  rows: MuxMessage[],
+  replayReceiptMessages: MuxMessage[],
+  sectionRows: MuxMessage[],
+  wire: Pick<PrepareMessagesOptions, "deferLoadingToolNames" | "toolCallReplayNamespace">
+): Promise<{ messages: ModelMessage[]; recordRow?: MuxMessage }> {
+  const taggedRows =
+    options.tagHistoryItemIds === true ? tagUserRowsWithHistoryItemIds(rows) : rows;
+  const placedContext = placeRequestContext(
+    taggedRows,
+    options.requestContextMessage,
+    options.resumesTurn === true
+  );
+  const historyWithSentinel = withContextBeforeBlocks(
+    addInterruptedSentinel(taggedRows),
+    placedContext
+  );
+  // The send's own user row, when the request ends with it: it is new in this request, so a note
+  // before it keeps the last request a prefix of this one, and the note and a new MCP Apps
+  // context block both go at that row, so one write records both. Otherwise (a resume, or a row
+  // written after the send's) the note follows the newest row. Decision by Thomas Kosiewski
+  // (GitHub ThomasK33), 2026-12-10 (J1): the agent switch note goes before the send's user row
+  // when the request ends with that row; otherwise it follows the newest row (one write records
+  // note and context block).
+  const newestRowId = rows.at(-1)?.id;
+  const userRow = newestRowId === options.turnUserRowId ? options.turnUserRowId : undefined;
+  const pipeline: PrepareMessagesOptions = {
+    ...options,
+    ...wire,
+    messagesWithSentinel: [...historyWithSentinel, ...sectionRows],
+    replayReceiptMessages,
+    agentTransitionRowId: userRow ?? newestRowId,
+    agentTransitionBefore: userRow !== undefined,
+    afterRows: contextAfterRows(placedContext),
+  };
+  return {
+    messages: await convertMessagesForProvider(pipeline),
+    recordRow: recordRow(
+      options.history.find((row) => row.id === newestRowId),
+      requestAgentTransition(pipeline)?.record,
+      placedContext.added
+    ),
+  };
+}
+
+/**
+ * `row` (the history's own copy of the newest row the request sends, not the row as rendered for
+ * it) with the request's agent switch note and new MCP Apps context block added to its records:
+ * both go at that row (requestAgentTransition's row, placeRequestContext's anchor). They go onto
+ * the history's own records, so the notes and blocks the request-only copy carries for a row the
+ * request dropped (filterEmptyAssistantMessages) stay on that row. Undefined when the request adds
+ * neither.
+ */
+function recordRow(
+  row: MuxMessage | undefined,
+  note: AgentTransitionRecord | undefined,
+  block: LiveBlock | undefined
+): MuxMessage | undefined {
+  if (row === undefined || (note === undefined && block === undefined)) return undefined;
+  return {
+    ...row,
+    metadata: {
+      ...row.metadata,
+      ...(note ? { agentTransition: [...recordedAgentTransitions(row), note] } : {}),
+      ...(block ? { mcpAppContext: withLiveBlock(recordedRequestContext(row), block) } : {}),
+    },
+  };
 }
 
 export async function assemblePromptPayload(
@@ -803,80 +753,24 @@ export async function assemblePromptPayload(
     options.modelString,
     options.requestContextMessage
   );
-  const { stableSystem, cachedSystemMessage, tailPlan, appendedRows, tools, ...sent } =
-    planSystemPrompt(options, providerRequestMessages);
-  const historyWithSentinel = addInterruptedSentinel(
-    insertRequestContextMessage(
-      options.tagHistoryItemIds === true
-        ? tagUserRowsWithHistoryItemIds(tailPlan.messages)
-        : tailPlan.messages,
-      options.requestContextMessage
-    )
+  const sections = planSystemSections(options, providerRequestMessages);
+  const { messages, recordRow } = await buildRequestMessages(
+    options,
+    sections.tailPlan.messages,
+    prepared.activeContextMessages,
+    sections.appendedRows,
+    {
+      deferLoadingToolNames: options.tools
+        ? collectDeferLoadingToolNames(options.tools)
+        : options.deferLoadingToolNames,
+      toolCallReplayNamespace: requestProviderOptionsNamespace(options),
+    }
   );
-  let messages = await prepareMessagesForProvider({
-    messagesWithSentinel: [...historyWithSentinel, ...appendedRows],
-    replayReceiptMessages: prepared.activeContextMessages,
-    effectiveAgentId: options.effectiveAgentId,
-    toolNamesForSentinel: options.toolNamesForSentinel,
-    planContentForTransition: options.planContentForTransition,
-    planFilePath: options.planFilePath,
-    postCompactionAttachments: options.postCompactionAttachments,
-    providerForMessages: options.providerForMessages,
-    effectiveThinkingLevel: options.effectiveThinkingLevel,
-    modelString: options.modelString,
-    providersConfig: options.providersConfig,
-    anthropicCacheTtl: options.anthropicCacheTtl,
-    workspaceId: options.workspaceId,
-    deferLoadingToolNames: options.tools
-      ? collectDeferLoadingToolNames(options.tools)
-      : options.deferLoadingToolNames,
-    toolCallReplayNamespace: requestProviderOptionsNamespace(options),
-  });
-  // Without a cached system row nothing is frozen (rowsSupported), so this is also the sent one.
-  let system: Instructions | undefined = options.systemMessage;
-  // Uncached trailing block: the stable block keeps the cache breakpoint.
-  const volatileRows: SystemModelMessage[] =
-    tailPlan.systemTail.length > 0 ? [{ role: "system", content: tailPlan.systemTail }] : [];
-  if (cachedSystemMessage) {
-    // Anthropic requires the cached system row in messages and no separate system parameter.
-    messages = [cachedSystemMessage, ...volatileRows, ...messages];
-    system = undefined;
-  } else {
-    const openaiCachedSystem = createOpenAICachedSystemMessage(
-      stableSystem,
-      options.modelString,
-      options.routeProvider,
-      options.providersConfig ?? null,
-      { openaiWireFormat: options.openaiWireFormat }
-    );
-    // Providers without explicit breakpoints get the full string; the
-    // volatile tail is still last, which suits automatic prefix caching.
-    system =
-      openaiCachedSystem == null
-        ? options.systemMessage
-        : volatileRows.length > 0
-          ? [openaiCachedSystem, ...volatileRows]
-          : openaiCachedSystem;
-  }
-
+  reportProviderMessages(options.workspaceId, options.providerForMessages, messages);
   return {
     providerRequestMessages,
-    messages,
-    system,
-    ...sent.records,
-    sentSystem: {
-      message: stableSystem + tailPlan.systemTail,
-      volatileSuffixLength: sent.sentVolatileLength,
-      rowsText: sent.rowsText,
-    },
-    tools: tools
-      ? applyCacheControlToTools(
-          tools,
-          options.modelString,
-          options.anthropicCacheTtl,
-          options.providersConfig
-        )
-      : undefined,
+    recordRow,
+    ...sendSystemSections(options, sections, messages),
   };
 }
 
@@ -1353,34 +1247,6 @@ function mergeAdditionalInstructions(
 }
 
 /**
- * Proactive-memory guidance (memory experiment). Modeled on Anthropic's
- * memory-tool system-prompt protocol and Claude Code's auto-memory
- * selectivity rules: memory should accumulate quietly during normal work and
- * stay high-signal — noise is the classic failure mode of agent memory.
- * Complements the static <memory> prelude section, which routes explicit
- * user "remember this" requests to AGENTS.md / code comments or the memory tool.
- */
-function buildMemoryGuidanceSection(writable = true): string {
-  if (!writable) {
-    return [
-      "<memory-tool-guidance>",
-      "Your access to shared memory scopes is read-only. Read relevant memories as evidence; do not create, update, or delete them.",
-      "When prior context could affect your answer or next action, skim the memory index and view relevant files not already in context.",
-      "</memory-tool-guidance>",
-    ].join("\n");
-  }
-  return [
-    "<memory-tool-guidance>",
-    "Your memory directory (memory tool) is your notebook; use it quietly during normal work, without announcing it or asking permission:",
-    "- When prior context could affect your answer or next action, skim the memory index (in the memory tool description) and `view` relevant files not already in context.",
-    "- Record durable lessons when you learn them: user corrections and confirmed judgment calls, hard-won debugging insights, environment quirks, facts not discoverable from the code. Skip one-off task details, anything obvious from the code or instruction files, and secrets.",
-    "- Update or delete memories that prove wrong or stale, extend an existing file rather than add a near-duplicate, and give new files a one-line frontmatter `description:`.",
-    "- Explicit requests to remember something follow <memory>.",
-    "</memory-tool-guidance>",
-  ].join("\n");
-}
-
-/**
  * Token budget follows Codex: a fresh window injects nothing from the old one, so the agent keeps
  * its own checkpoint in the session scope and pulls detail back through session_history. Every
  * agent may write its session scope, so the text needs no read-only variant.
@@ -1406,12 +1272,23 @@ export function buildContextWindowSection(ids: ContextWindowIds): string {
   ].join("\n");
 }
 
-/** Remove only our generated guidance when late middleware filters tools; preserve its context additions. */
+function resolveMemorySetting(
+  memoryToolAvailable: boolean | undefined,
+  writable: boolean | undefined
+): MemorySetting {
+  if (memoryToolAvailable !== true) return "off";
+  return writable === false ? "read" : "readwrite";
+}
+
+/**
+ * Late middleware removed the memory tool: swap our memory section for its memory-off form and
+ * drop the checkpoint guidance, preserving the middleware's own context additions.
+ */
 export function removeMemoryGuidance(systemMessage: string, memoryToolAvailable: boolean): string {
   if (memoryToolAvailable) return systemMessage;
   let result = systemMessage;
-  for (const writable of [true, false]) {
-    result = result.replace(buildMemoryGuidanceSection(writable), "");
+  for (const setting of ["readwrite", "read"] as const) {
+    result = result.replace(buildMemorySection(setting), buildMemorySection("off"));
   }
   // The checkpoint lives in memory, so its guidance leaves with the memory tool.
   return result.replace(buildContextWindowGuidance(), "");
@@ -1574,15 +1451,11 @@ export async function buildStreamSystemContext(
   if (isSubagentWorkspace && subagentAppendPrompt) {
     agentSystemPromptSections.push(subagentAppendPrompt);
   }
-  if (opts.memoryToolAvailable) {
-    // The post-policy system-context rebuild strips this section when tool
-    // policy removes the memory tool.
-    agentSystemPromptSections.push(
-      buildMemoryGuidanceSection(opts.workspaceMemoryWritable ?? true)
-    );
-    if (opts.tokenBudgetEnabled === true) {
-      agentSystemPromptSections.push(buildContextWindowGuidance());
-    }
+  // The post-policy system-context rebuild passes memoryToolAvailable false when tool
+  // policy removes the memory tool.
+  const memory = resolveMemorySetting(opts.memoryToolAvailable, opts.workspaceMemoryWritable);
+  if (memory !== "off" && opts.tokenBudgetEnabled === true) {
+    agentSystemPromptSections.push(buildContextWindowGuidance());
   }
 
   const ancestorPlanContext = resolveAncestorPlanContext({
@@ -1618,6 +1491,7 @@ export async function buildStreamSystemContext(
       scratchDirSet: opts.scratchDirSet,
       agentInterfaceView: opts.agentInterfaceView,
       statusPageAgent: opts.statusPageAgent,
+      memory,
     }
   );
   const systemMessage = built.systemMessage;

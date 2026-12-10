@@ -31,7 +31,11 @@ async function exerciseInheritance(canvasElement: HTMLElement) {
   await userEvent.click(trigger);
   const mode = controls.getByRole("button", { name: /Pro mode/ });
   await expect(mode).toHaveAttribute("aria-pressed", "mixed");
-  await expect(controls.queryByRole("button", { name: /Fast mode/ })).toBeNull();
+  // Delegated speed is a sub-agent default: the card offers Fast, off until set.
+  await expect(controls.getByRole("button", { name: /Fast mode/ })).toHaveAttribute(
+    "aria-pressed",
+    "false"
+  );
   const levels = within(controls.getByRole("listbox", { name: "Reasoning effort" }));
   await userEvent.click(levels.getByRole("option", { name: "Max" }));
   await expect(mode).toHaveAttribute("aria-pressed", "mixed");

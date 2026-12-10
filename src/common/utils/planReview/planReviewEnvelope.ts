@@ -1,4 +1,8 @@
 import type { MuxMessage, MuxMessageMetadata } from "@/common/types/message";
+import {
+  replaceAcrossStrings,
+  type AgentEnvelopeLookalikeSource,
+} from "@/common/utils/agentMessageEnvelope";
 import { PLAN_REVIEW_METADATA_TYPE } from "@/constants/planReview";
 import {
   PlanReviewRecordSchema,
@@ -42,16 +46,51 @@ export function parsePlanReviewEnvelope(content: string): PlanReviewRecord | nul
 }
 
 /**
+ * The plan-review label that names who wrote text holding a lookalike wrapper, as the
+ * agent-message labels do (AgentEnvelopeLookalikeSource): the tag is the only provenance the
+ * model reads, so the user's label must not reach text the user did not write.
+ */
+const LOOKALIKE_TAG_BY_SOURCE: Record<AgentEnvelopeLookalikeSource, string> = {
+  user: "user_pasted_mux_plan_review",
+  self: "self_written_mux_plan_review",
+  quoted: "quoted_mux_plan_review",
+};
+
+/**
+ * The wrapper and the user's label, open or close. A model or a tool can write the user's label
+ * as easily as the wrapper, so both become the label of the text's own writer.
+ */
+const RESERVED_TAG_PATTERN = new RegExp(
+  `<(/?)(?:mux_plan_review|${LOOKALIKE_TAG_BY_SOURCE.user})>`,
+  "g"
+);
+
+/**
  * Anti-spoof provenance for the model request: only the plan-review send path writes rows whose
  * metadata AND envelope agree, so every other occurrence of the wrapper (pasted text, model
- * output, repository content in tool results) is renamed rather than stripped — the model still
- * sees what was pasted, but cannot mistake it for the review protocol.
+ * output, repository content in tool results) is renamed rather than stripped: the model still
+ * sees the text, but cannot mistake it for the review protocol, and the label says who wrote it.
  */
-export function neutralizePlanReviewEnvelopeLookalikes(text: string): string {
-  if (!text.includes("mux_plan_review")) return text;
-  return text
-    .replaceAll(ROOT_OPEN, "<user_pasted_mux_plan_review>")
-    .replaceAll(ROOT_CLOSE, "</user_pasted_mux_plan_review>");
+// dry-duplicate-ok: the agent-message rename has the same one-call shape, but each protocol keeps
+// its own reserved tags and labels, and a shared helper would be a one-line wrapper of its own
+export function neutralizePlanReviewEnvelopeLookalikes(
+  text: string,
+  source: AgentEnvelopeLookalikeSource
+): string {
+  return text.replace(RESERVED_TAG_PATTERN, `<$1${LOOKALIKE_TAG_BY_SOURCE[source]}>`);
+}
+
+/**
+ * neutralizePlanReviewEnvelopeLookalikes over strings the request joins into one, such as a
+ * reply's streamed deltas (replaceAcrossStrings).
+ */
+// dry-duplicate-ok: the same pairing as the one-string rename above, over this protocol's tags
+export function neutralizePlanReviewEnvelopeLookalikesAcross(
+  texts: readonly string[],
+  source: AgentEnvelopeLookalikeSource
+): string[] {
+  const label = LOOKALIKE_TAG_BY_SOURCE[source];
+  return replaceAcrossStrings(texts, RESERVED_TAG_PATTERN, (slash) => `<${slash}${label}>`);
 }
 
 /** Validated shape of the persisted `plan-review` metadata variant. */

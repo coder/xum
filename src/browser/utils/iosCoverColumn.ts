@@ -1,4 +1,5 @@
 import { isIosStandaloneWebApp } from "@/browser/utils/env";
+import { observeLayoutViewportSize } from "@/browser/utils/viewportHeight";
 import { IOS_STATUS_BAND_HEIGHT_PX } from "@/constants/layout";
 
 /**
@@ -25,6 +26,9 @@ import { IOS_STATUS_BAND_HEIGHT_PX } from "@/constants/layout";
  *   when iOS holds it, undone by laying the page out once at device width.
  * - iOS takes the touches on its clock and status glyphs itself. globals.css keeps that band
  *   (`--ios-cover-column`) clear of controls.
+ * - WebKit extends the color of a fixed or sticky box over an obscured edge, painting above the
+ *   page, and keeps it there while that box renders. On the cover it sampled the composer (tall
+ *   with a long draft) and hid the whole column until a reload. A guard on that edge stops it.
  */
 
 /** Set on <html> while the column is taken back; globals.css reserves the status band from it. */
@@ -81,15 +85,64 @@ function readReportedRightInset(): number {
   return inset;
 }
 
+// WebKit samples with the cover's layout only once iOS hands it over, 40 to 100ms after the fold
+// takes the column on the simulator. Nothing the page can observe marks that moment (a box removed
+// two frames after the last viewport resize was too early in one fold of four), so the release box
+// stays up well past it. Until it goes, WebKit paints the page's background over the column.
+const COLOR_RELEASE_MS = 500;
+
+function appendRightEdgeBox(style: string): HTMLElement {
+  const box = document.createElement("div");
+  box.style.cssText = `position:fixed;top:0;bottom:0;right:0;width:8px;z-index:2147483647;${style}`;
+  document.documentElement.appendChild(box);
+  return box;
+}
+
+/**
+ * Keeps WebKit from painting a box's color over the column. WebKit picks that box with one hit
+ * test, 4px in from the layout's right edge and halfway down (LocalFrameView::fixedContainerEdges
+ * in WebKit). That test ends on this empty fixed box, which WebKit skips as transparent, so nothing
+ * gets sampled. It has to take hits: WebKit hit-tests again past a box with `pointer-events: none`.
+ * The column takes no native hits, so it blocks no touch.
+ */
+class ColorExtensionGuard {
+  readonly element = appendRightEdgeBox("pointer-events:auto");
+  // WebKit keeps the color it sampled last while nothing else gets sampled and that box still
+  // renders, so the guard alone leaves one sampled before it in place: the composer's on the inner
+  // display, where the column has no guard, stayed over the cover's column after a fold. A
+  // colored box on top of the guard gets sampled instead, and takes the color with it when it
+  // goes. WebKit's first hit test ignores `pointer-events`, so this box takes no touches either.
+  private readonly release = appendRightEdgeBox(
+    "pointer-events:none;background-color:rgba(0,0,0,0.01)"
+  );
+  private readonly releaseTimer = setTimeout(() => this.release.remove(), COLOR_RELEASE_MS);
+
+  remove(): void {
+    clearTimeout(this.releaseTimer);
+    this.element.remove();
+    this.release.remove();
+  }
+}
+
+/** The column the page is laid out across, as the touch bridge reads it. */
+interface TakenColumn {
+  /** The column's width while the page is laid out across it, else 0. */
+  readonly column: number;
+  readonly guard: ColorExtensionGuard | null;
+}
+
 /** The element under a point in the column, which WebKit's own hit testing never returns. */
-function hitTestColumn(x: number, y: number, column: number): Element | null {
-  // Shift the page left by the column for one synchronous hit test: nothing paints in between.
+function hitTestColumn(x: number, y: number, taken: TakenColumn): Element | null {
+  // Shift the page left by the column for one synchronous hit test: nothing paints in between, and
+  // WebKit samples colors only when it commits a frame.
   const root = document.documentElement;
   const transform = root.style.getPropertyValue("transform");
-  root.style.setProperty("transform", `translateX(-${column}px)`);
+  root.style.setProperty("transform", `translateX(-${taken.column}px)`);
+  taken.guard?.element.style.setProperty("pointer-events", "none");
   try {
-    return document.elementFromPoint(x - column, y);
+    return document.elementFromPoint(x - taken.column, y);
   } finally {
+    taken.guard?.element.style.setProperty("pointer-events", "auto");
     if (transform) root.style.setProperty("transform", transform);
     else root.style.removeProperty("transform");
   }
@@ -270,14 +323,14 @@ const ACTIVE_CAPTURE = { capture: true, passive: false } as const;
  * (see the module comment), and blocks sideways pans of the page everywhere.
  */
 class ColumnTouchBridge {
-  private readonly getColumn: () => number;
+  private readonly taken: TakenColumn;
   private readonly replayed = new WeakSet<Event>();
   private gesture: ColumnGesture | null = null;
   private pan: PanState | null = null;
   private stopGlide: () => void = () => undefined;
 
-  constructor(getColumn: () => number) {
-    this.getColumn = getColumn;
+  constructor(taken: TakenColumn) {
+    this.taken = taken;
   }
 
   install(): () => void {
@@ -359,9 +412,8 @@ class ColumnTouchBridge {
     if (this.replayed.has(event)) return;
     // Any new touch stops a glide, as it stops a native one, including a touch left of the column.
     this.stopGlide();
-    const column = this.getColumn();
-    if (!isColumnTouch(event, column)) return;
-    const target = hitTestColumn(event.clientX, event.clientY, column);
+    if (!isColumnTouch(event, this.taken.column)) return;
+    const target = hitTestColumn(event.clientX, event.clientY, this.taken);
     if (target == null) return;
     this.gesture = {
       target,
@@ -464,7 +516,7 @@ class ColumnTouchBridge {
 
   private onTouchMove(event: TouchEvent): void {
     const touch = event.touches[0];
-    if (this.replayed.has(event) || touch == null || this.getColumn() === 0) return;
+    if (this.replayed.has(event) || touch == null || this.taken.column === 0) return;
     if (this.gesture == null) {
       this.blockPagePan(touch, event);
       return;
@@ -515,9 +567,9 @@ function afterTwoFrames(callback: () => void): void {
 }
 
 /** The viewport size that lays the page out across the column, kept in step with the display. */
-class CoverColumnViewport {
-  /** The column's width while the page is laid out across it, else 0. */
+class CoverColumnViewport implements TakenColumn {
   column = 0;
+  guard: ColorExtensionGuard | null = null;
   private readonly meta: HTMLMetaElement;
   // A numeric width alone keeps the device's aspect ratio (466x827 here) and leaves the page room
   // to scroll down, so the height is pinned to the device-width layout's height too.
@@ -543,10 +595,26 @@ class CoverColumnViewport {
     setViewportSize(this.meta, this.size);
     if (this.size) root.style.setProperty(IOS_COVER_COLUMN_PROPERTY, `${this.column}px`);
     else root.style.removeProperty(IOS_COVER_COLUMN_PROPERTY);
+    // At device width the guard's edge is inside the page, where it would take taps.
+    this.showGuard(this.size != null);
     this.geometryKey = readGeometryKey();
   }
 
+  private showGuard(show: boolean): void {
+    if (show) {
+      this.guard ??= new ColorExtensionGuard();
+      return;
+    }
+    this.guard?.remove();
+    this.guard = null;
+  }
+
   // Re-laying the page out fires resize too, so only a change of display or orientation syncs.
+  // The layout viewport box's resize (see installIosCoverColumn) re-checks through the same path: a
+  // fold's real layout can settle a few frames after its last resize event with no event of its
+  // own (the same settle installViewportHeightSync observes), which would leave the takeover on
+  // the wrong display. The keyboard also resizes that box while the takeover is off, but changes
+  // neither the geometry key nor a pinned layout, so it re-syncs nothing.
   onResize(): void {
     if (readGeometryKey() !== this.geometryKey) this.sync();
   }
@@ -571,20 +639,25 @@ class CoverColumnViewport {
 
   // Laying the page out at device width clamps a pan iOS holds back to 0. iOS applies that only
   // from the next frame it draws, so the size returns two frames later (about 50ms on the
-  // simulator): in the same task the layout never reaches iOS.
+  // simulator): in the same task the layout never reaches iOS. The guard goes for those frames
+  // too, as at device width it would take taps, and comes back with a release box that clears
+  // whatever WebKit sampled meanwhile.
   private healPan(): void {
     if (this.size == null || this.healing) return;
     this.healing = true;
     setViewportSize(this.meta, null);
+    this.showGuard(false);
     afterTwoFrames(() => {
       this.healing = false;
       setViewportSize(this.meta, this.size);
+      this.showGuard(this.size != null);
     });
   }
 
   dispose(): void {
     setViewportSize(this.meta, null);
     document.documentElement.style.removeProperty(IOS_COVER_COLUMN_PROPERTY);
+    this.showGuard(false);
   }
 }
 
@@ -604,9 +677,10 @@ export function installIosCoverColumn(): () => void {
   const visualViewport = window.visualViewport;
   visualViewport?.addEventListener("resize", onResize);
   const removers = [
-    new ColumnTouchBridge(() => viewport.column).install(),
+    new ColumnTouchBridge(viewport).install(),
     listen("resize", onResize),
     listen("scroll", () => viewport.onScroll()),
+    observeLayoutViewportSize(onResize, "iOS cover column"),
     () => visualViewport?.removeEventListener("resize", onResize),
   ];
   return () => {

@@ -1,0 +1,150 @@
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import * as fs from "fs/promises";
+import * as path from "path";
+import { HISTORY_SEQUENCE_FLOOR_FILE_NAME } from "@/common/constants/paths";
+import { createMuxMessage } from "@/common/types/message";
+import { HistoryService } from "./historyService";
+import { createTestHistoryService } from "./testHistoryService";
+
+// historySequence values are never reused in a workspace: memory citations
+// (`<workspaceId>:<historySequence>`) and `[id: N]` markers must keep naming the same row,
+// or fail as missing, after clears, truncations, deletes, renames and restarts.
+
+const ws = "floor-ws";
+
+describe("historySequence floor", () => {
+  let store: Awaited<ReturnType<typeof createTestHistoryService>>;
+  beforeEach(async () => {
+    store = await createTestHistoryService();
+  });
+  afterEach(async () => {
+    await store.cleanup();
+  });
+
+  const restart = () => new HistoryService(store.config, store.files);
+  const floorPath = (workspaceId = ws) =>
+    path.join(store.config.sessionsDir, workspaceId, HISTORY_SEQUENCE_FLOOR_FILE_NAME);
+
+  /** Seeds rows m0..m2 (sequences 0..2). */
+  async function seed(service: HistoryService = store.historyService): Promise<void> {
+    for (const id of ["m0", "m1", "m2"]) {
+      const appended = await service.appendToHistory(
+        ws,
+        createMuxMessage(id, id === "m1" ? "assistant" : "user", id)
+      );
+      expect(appended.success).toBe(true);
+    }
+  }
+
+  async function nextSequence(service: HistoryService, workspaceId = ws): Promise<number> {
+    const message = createMuxMessage(`next-${Math.random()}`, "user", "next");
+    const appended = await service.appendToHistory(workspaceId, message);
+    expect(appended.success).toBe(true);
+    const sequence = message.metadata?.historySequence;
+    if (sequence === undefined) throw new Error("append must assign a historySequence");
+    return sequence;
+  }
+
+  const removals = {
+    "full clear": (service: HistoryService) => service.truncateHistory(ws, 1.0),
+    "compaction full clear": (service: HistoryService) =>
+      service.withHistoryScanLocks(ws, async () => ({
+        success: await service.clearCompactionHistoryUnderHistoryLock(
+          ws,
+          1,
+          () => true,
+          () => Promise.resolve(),
+          () => undefined
+        ),
+      })),
+    "edit truncation": (service: HistoryService) => service.truncateAfterMessage(ws, "m1"),
+    "delete of the last row": (service: HistoryService) => service.deleteMessage(ws, "m2"),
+    "batch delete of the last rows": (service: HistoryService) =>
+      service.deleteMessages(ws, ["m1", "m2"]),
+  } as const;
+
+  for (const [name, remove] of Object.entries(removals)) {
+    test(`${name} never hands a removed sequence to the next row in the same process`, async () => {
+      await seed();
+      expect((await remove(store.historyService)).success).toBe(true);
+      expect(await nextSequence(store.historyService)).toBe(3);
+    });
+
+    test(`${name} in a fresh process never hands out a removed sequence after a restart`, async () => {
+      await seed();
+      // The removing process has no cached counter: only disk tells it what was assigned.
+      expect((await remove(restart())).success).toBe(true);
+      expect(await nextSequence(restart())).toBe(3);
+    });
+  }
+
+  test.each([
+    ["not JSON", "{oops"],
+    ["a negative floor", JSON.stringify({ next: -5 })],
+    ["a fractional floor", JSON.stringify({ next: 1.5 })],
+    // Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-05: only safe integers count.
+    ["an unsafe floor", JSON.stringify({ next: 2 ** 53 })],
+    ["a huge floor", JSON.stringify({ next: 1e300 })],
+    ["a missing field", JSON.stringify({})],
+    ["an oversized file", JSON.stringify({ next: 1, pad: "x".repeat(1024) })],
+  ])(
+    "a floor file with %s reads as no floor and is rewritten by the next removal",
+    async (_, bytes) => {
+      await seed();
+      await fs.writeFile(floorPath(), bytes);
+      // Allocation still starts above the persisted rows; startup never fails on the file.
+      expect(await nextSequence(restart())).toBe(3);
+      expect((await restart().truncateHistory(ws, 1.0)).success).toBe(true);
+      expect(JSON.parse(await fs.readFile(floorPath(), "utf8"))).toEqual({ next: 4 });
+      expect(await nextSequence(restart())).toBe(4);
+    }
+  );
+
+  // Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-05: allocation counts only safe
+  // non-negative sequences, so a row holding 1e300 (where n + 1 === n) never repeats one.
+  test.each([
+    ["2^53", 2 ** 53],
+    ["1e300", 1e300],
+  ])("a row holding the unsafe sequence %s counts for nothing", async (_, unsafe) => {
+    await seed();
+    const chatPath = path.join(store.config.sessionsDir, ws, "chat.jsonl");
+    const row = createMuxMessage("huge", "user", "huge", { historySequence: unsafe });
+    await fs.appendFile(chatPath, JSON.stringify({ ...row, workspaceId: ws }) + "\n");
+    const service = restart();
+    expect(await nextSequence(service)).toBe(3);
+    expect(await nextSequence(service)).toBe(4);
+  });
+
+  test.each([
+    ["2^53", 2 ** 53],
+    ["1e300", 1e300],
+  ])("an explicit unsafe sequence %s is refused with the files unchanged", async (_, unsafe) => {
+    await seed();
+    const chatPath = path.join(store.config.sessionsDir, ws, "chat.jsonl");
+    const before = await fs.readFile(chatPath);
+    const message = createMuxMessage("unsafe", "user", "unsafe", { historySequence: unsafe });
+    expect((await store.historyService.appendToHistory(ws, message)).success).toBe(false);
+    expect(await fs.readFile(chatPath)).toEqual(before);
+    expect(await nextSequence(store.historyService)).toBe(3);
+  });
+
+  test("a floor directory in place of the file does not break allocation", async () => {
+    await seed();
+    await fs.mkdir(floorPath());
+    expect(await nextSequence(restart())).toBe(3);
+  });
+
+  test("workspace rename carries the floor to the new id", async () => {
+    await seed();
+    expect((await store.historyService.truncateHistory(ws, 1.0)).success).toBe(true);
+    const renamed = `${ws}-renamed`;
+    await fs.rename(
+      path.join(store.config.sessionsDir, ws),
+      path.join(store.config.sessionsDir, renamed)
+    );
+    const service = restart();
+    expect((await service.migrateWorkspaceId(ws, renamed)).success).toBe(true);
+    expect(await nextSequence(service, renamed)).toBe(3);
+    expect(await nextSequence(restart(), renamed)).toBe(4);
+  });
+});

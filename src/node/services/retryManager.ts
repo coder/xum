@@ -7,6 +7,7 @@ import {
   type RetryState,
 } from "@/common/utils/messages/retryState";
 import {
+  getConsecutiveAutoRetryLimit,
   isNonRetryableSendError,
   isNonRetryableStreamError,
 } from "@/common/utils/messages/retryEligibility";
@@ -18,6 +19,8 @@ export interface RetryFailureError {
   message?: string;
   /** Provider-requested wait (Retry-After) for a rate-limited stream; see calculateRetryDelay. */
   retryAfterMs?: number;
+  /** The retry sent no request (the session was busy): see exceedsConsecutiveRetryLimit. */
+  deferred?: boolean;
 }
 
 // Status events emitted during auto-retry lifecycle
@@ -42,6 +45,8 @@ export type RetryStatusEvent =
 
 export class RetryManager {
   private state: RetryState<RetryFailureError>;
+  /** Provider failures in a row of one type (getConsecutiveAutoRetryLimit), until cancel(). */
+  private consecutiveFailures: { type: string; count: number } | null = null;
   /**
    * The forked retry fiber: sleeps for the backoff delay (Effect's clock
    * registers a plain `setTimeout` under the hood), then emits
@@ -99,15 +104,17 @@ export class RetryManager {
       return;
     }
 
+    // A failure while the retry still sleeps is another report of the same failed request.
+    const repeatsPendingFailure = this.retryPending;
     const scheduledGeneration = ++this.retryGeneration;
     this.interruptRetryFiber();
     // Retiring ownership can synchronously schedule a replacement through its finalizer.
     if (scheduledGeneration !== this.retryGeneration) return;
 
-    // Check non-retryable errors using extracted common utils.
-    // Cancel any pending retry first — a retryable error may have scheduled
-    // a timer, but a later non-retryable error supersedes it.
-    if (isNonRetryableSendError(error) || isNonRetryableStreamError(error)) {
+    // Count first: a never-retried failure is another type, so it ends the run before it.
+    const exceedsLimit = this.exceedsConsecutiveRetryLimit(error, repeatsPendingFailure);
+    // The pending retry is already cancelled above: a later non-retryable error supersedes it.
+    if (isNonRetryableSendError(error) || isNonRetryableStreamError(error) || exceedsLimit) {
       this.onStatusChange({ type: "auto-retry-abandoned", reason: error.type });
       return;
     }
@@ -134,6 +141,28 @@ export class RetryManager {
     }
 
     this.scheduleRetry(delay, scheduledGeneration, scheduledEvent.attempt);
+  }
+
+  /**
+   * Counts this failure in its type's run; true once the run is longer than the type's limit
+   * allows. A repeated report before the retry runs is the same failure, and a deferred retry
+   * sent no request: neither counts nor breaks the run.
+   */
+  private exceedsConsecutiveRetryLimit(error: RetryFailureError, repeat: boolean): boolean {
+    const run = this.consecutiveFailures;
+    // A deferred retry's type (unknown) has no limit, so it only needs to count nothing.
+    if (error.deferred !== true) {
+      if (run?.type !== error.type) this.consecutiveFailures = { type: error.type, count: 1 };
+      else if (!repeat) run.count++;
+    }
+    return this.hasExhaustedRetryLimit(error.type);
+  }
+
+  /** True once handleStreamFailure abandoned `type` at its consecutive limit, until cancel(). */
+  hasExhaustedRetryLimit(type: string): boolean {
+    const limit = getConsecutiveAutoRetryLimit(type);
+    const run = this.consecutiveFailures;
+    return limit != null && run?.type === type && run.count > limit;
   }
 
   /**
@@ -255,6 +284,7 @@ export class RetryManager {
   cancel(): void {
     this.retryGeneration += 1;
     this.state = createFreshRetryState<RetryFailureError>();
+    this.consecutiveFailures = null;
     this.interruptRetryFiber();
   }
 

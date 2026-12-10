@@ -1,9 +1,4 @@
-import { createAsyncMessageQueue } from "@/common/utils/asyncMessageQueue";
-import { wrapAsyncIterator } from "@orpc/shared";
-import { EXPERIMENT_IDS, type ExperimentId } from "@/common/constants/experiments";
 import { getAppConfigStore } from "@/browser/stores/AppConfigStore";
-import { CLAUDE_DESIGN_URL } from "@/common/constants/claudeDesign";
-import type { ClaudeDesignStatus } from "@/common/orpc/schemas/claudeDesign";
 import { useEffect, useRef } from "react";
 import type { FC, ReactNode } from "react";
 import type { Meta, StoryObj } from "@storybook/react-vite";
@@ -21,7 +16,6 @@ import type { MCPServerInfo } from "@/common/types/mcp";
 import type { MCPOAuthAuthStatus } from "@/common/types/mcpOauth";
 import type { Secret } from "@/common/types/secrets";
 
-import { ClaudeDesignCard } from "./ClaudeDesignCard";
 import { MCPSettingsSection } from "./MCPSettingsSection";
 
 const MOCK_TOOLS = [
@@ -60,7 +54,6 @@ interface MCPSectionStoryOptions {
   testResults?: Record<string, string[]>;
   secrets?: Secret[];
   preCacheTools?: boolean;
-  experiments?: Partial<Record<ExperimentId, boolean>>;
   mcpAppViewDomainsListError?: string;
 }
 
@@ -100,7 +93,6 @@ function setupMCPSettingsSectionStory(options: MCPSectionStoryOptions = {}): API
     globalSecrets: options.secrets ?? [],
     mcpTestResults,
     mcpOauthAuthStatus: options.mcpOauthAuthStatus,
-    experiments: options.experiments,
     mcpAppViewDomainsListError: options.mcpAppViewDomainsListError,
   });
 }
@@ -604,150 +596,6 @@ export const ProjectSettingsOAuthInsufficientScope: Story = {
   },
 };
 
-function setupDesignStory(
-  enabled = true,
-  reuseEnabled = false,
-  sibling?: { disconnect: () => void },
-  pendingDisable?: { finish: () => void }
-): APIClient {
-  // One stream per subscription, like the backend: the section and its card both subscribe.
-  const subscribers: Array<(update: { enabled: boolean; revision: number }) => void> = [];
-  let revision = 0;
-  let streamEnabled = enabled;
-  const publish = () => {
-    revision++;
-    for (const push of subscribers) push({ enabled: streamEnabled, revision });
-  };
-  const client = setupMCPSettingsSectionStory({
-    // A pending disable: the config snapshot already reads off while the stream still reports on.
-    experiments: { [EXPERIMENT_IDS.CLAUDE_DESIGN_MCP]: enabled && !pendingDisable },
-    servers: enabled
-      ? {
-          claude_design: {
-            transport: "http",
-            url: CLAUDE_DESIGN_URL,
-            managed: "claude-design",
-            disabled: true,
-          },
-        }
-      : {},
-  });
-  let status: ClaudeDesignStatus = {
-    state: reuseEnabled ? "connected" : "disabled",
-    backendHost: "remote-backend.example.test",
-    platform: "linux",
-    settings: {
-      source: { type: "file", path: "/home/example/.claude/.credentials.json" },
-      reuseEnabled,
-      serverEnabled: sibling !== undefined,
-    },
-  };
-  client.experiments = {
-    onDesignChange: (_input, { signal } = {}) => {
-      const updates = createAsyncMessageQueue<{ enabled: boolean; revision: number }>();
-      updates.push({ enabled: streamEnabled, revision });
-      subscribers.push(updates.push);
-      signal?.addEventListener("abort", updates.end, { once: true });
-      return Promise.resolve(wrapAsyncIterator(updates.iterate(), {}));
-    },
-    set: () => Promise.resolve(),
-    // The flight recorder status stream: off, like a fresh profile.
-    onPerfFlightRecorderChange: () =>
-      Promise.resolve(
-        wrapAsyncIterator(
-          (async function* () {
-            yield await Promise.resolve({ enabled: false, state: "off" as const });
-          })(),
-          {}
-        )
-      ),
-  };
-  client.mcp.designStatus = () => Promise.resolve(status);
-  client.mcp.configureDesign = (settings) => {
-    status = {
-      ...status,
-      settings: { ...status.settings, ...settings },
-      state: settings.reuseEnabled ? "not_configured" : "disabled",
-    };
-    publish();
-    return Promise.resolve(status);
-  };
-  if (sibling) {
-    client.mcp.list = () =>
-      Promise.resolve({
-        claude_design: {
-          transport: "http",
-          url: CLAUDE_DESIGN_URL,
-          managed: "claude-design",
-          disabled: !status.settings.serverEnabled,
-        },
-      });
-    sibling.disconnect = () => {
-      status = {
-        ...status,
-        state: "disabled",
-        settings: { ...status.settings, reuseEnabled: false, serverEnabled: false },
-      };
-      publish();
-    };
-  }
-  if (pendingDisable) {
-    pendingDisable.finish = () => {
-      streamEnabled = false;
-      publish();
-      // An update from before the disable that arrives late.
-      for (const push of subscribers) push({ enabled: true, revision: revision - 1 });
-    };
-  }
-  client.mcp.test = () => {
-    status = { ...status, state: "consent_required" };
-    return Promise.resolve({ success: false, error: "Claude Design: consent_required" });
-  };
-  return client;
-}
-
-export const ClaudeDesignOptIn: Story = {
-  tags: ["claude-design"],
-  render: () => (
-    <MCPSettingsSectionStoryShell setup={() => setupDesignStory()}>
-      <MCPSettingsSection />
-    </MCPSettingsSectionStoryShell>
-  ),
-  play: async ({ canvasElement }) => {
-    const canvas = within(canvasElement);
-    const connect = await canvas.findByRole("button", { name: "Use Claude Code credentials" });
-    await expect(canvas.queryByRole("button", { name: "Login" })).toBeNull();
-    await expect(canvas.queryByRole("button", { name: "Edit server" })).toBeNull();
-    await expect(canvas.getByRole("button", { name: "Disconnect" })).toBeDisabled();
-    await userEvent.click(connect);
-    await canvas.findByText(/Design requires consent/);
-    await userEvent.click(canvas.getByRole("button", { name: "Disconnect" }));
-    await canvas.findByRole("button", { name: "Use Claude Code credentials" });
-    await expect(canvas.getByRole("button", { name: "Disconnect" })).toBeDisabled();
-  },
-};
-
-export const ClaudeDesignPhone: Story = {
-  ...ClaudeDesignOptIn,
-  tags: ["claude-design"],
-  globals: { viewport: { value: "mobile1", isRotated: false } },
-  parameters: { pixel: { matrix: { viewports: ["phone"] } } },
-  // The test-runner ignores viewport globals; the wrapper enforces the contract there too.
-  render: () => (
-    <div style={{ width: 375, maxWidth: "100%" }}>
-      <MCPSettingsSectionStoryShell setup={() => setupDesignStory()}>
-        <MCPSettingsSection />
-      </MCPSettingsSectionStoryShell>
-    </div>
-  ),
-  play: async (context) => {
-    await ClaudeDesignOptIn.play?.(context);
-    const card = within(context.canvasElement).getByRole("region", { name: "Claude Design" });
-    await expect(card.getBoundingClientRect().width).toBeLessThanOrEqual(375);
-    await expect(card.scrollWidth).toBeLessThanOrEqual(card.clientWidth);
-  },
-};
-
 // A failed load of the MCP App view-domain approvals shows its error with a Retry instead of an
 // empty list (#6181). Phone width: the error wraps and Retry stays on screen.
 export const ViewDomainsLoadErrorPhone: Story = {
@@ -771,87 +619,5 @@ export const ViewDomainsLoadErrorPhone: Story = {
     const row = error.parentElement!;
     await expect(within(row).getByRole("button", { name: "Retry" })).toBeVisible();
     await expect(row.getBoundingClientRect().right).toBeLessThanOrEqual(375);
-  },
-};
-
-export const ClaudeDesignDisabled: Story = {
-  tags: ["claude-design"],
-  render: () => (
-    <MCPSettingsSectionStoryShell setup={() => setupDesignStory(false)}>
-      <MCPSettingsSection />
-    </MCPSettingsSectionStoryShell>
-  ),
-  play: async ({ canvasElement }) => {
-    const canvas = within(canvasElement);
-    await canvas.findByText("No MCP servers configured yet.");
-    await expect(canvas.queryByRole("region", { name: "Claude Design" })).toBeNull();
-  },
-};
-
-export const ClaudeDesignConflictDisconnect: Story = {
-  tags: ["claude-design"],
-  render: () => (
-    <MCPSettingsSectionStoryShell setup={() => setupDesignStory(true, true)}>
-      <ClaudeDesignCard conflict onChange={() => Promise.resolve()} />
-    </MCPSettingsSectionStoryShell>
-  ),
-  play: async ({ canvasElement }) => {
-    const canvas = within(canvasElement);
-    const disconnect = await canvas.findByRole("button", { name: "Disconnect" });
-    await expect(canvas.getByRole("button", { name: "Retry connection" })).toBeDisabled();
-    await expect(disconnect).toBeEnabled();
-    await userEvent.click(disconnect);
-    await canvas.findByRole("button", { name: "Use Claude Code credentials" });
-    await expect(canvas.getByRole("button", { name: "Disconnect" })).toBeDisabled();
-  },
-};
-
-export const ClaudeDesignSiblingDisconnect: Story = {
-  tags: ["claude-design"],
-  render: () => {
-    const sibling: { disconnect: () => void } = { disconnect: () => undefined };
-    return (
-      <MCPSettingsSectionStoryShell setup={() => setupDesignStory(true, true, sibling)}>
-        <button onClick={() => sibling.disconnect()}>Disconnect in sibling window</button>
-        <MCPSettingsSection />
-      </MCPSettingsSectionStoryShell>
-    );
-  },
-  play: async ({ canvasElement }) => {
-    const canvas = within(canvasElement);
-    await canvas.findByRole("button", { name: "Retry connection" });
-    await expect(
-      canvas.getByRole("switch", { name: "Toggle claude_design enabled" })
-    ).toBeChecked();
-    await userEvent.click(canvas.getByRole("button", { name: "Disconnect in sibling window" }));
-    await canvas.findByRole("button", { name: "Use Claude Code credentials" });
-    await expect(canvas.queryByRole("button", { name: "Retry connection" })).toBeNull();
-    await expect(canvas.getByRole("button", { name: "Disconnect" })).toBeDisabled();
-    await expect(
-      canvas.getByRole("switch", { name: "Toggle claude_design enabled" })
-    ).not.toBeChecked();
-  },
-};
-
-const pendingDesignDisable: { finish: () => void } = { finish: () => undefined };
-
-export const ClaudeDesignHidesAfterRetirement: Story = {
-  tags: ["claude-design"],
-  parameters: { pixel: { exclude: true } },
-  render: () => (
-    <MCPSettingsSectionStoryShell
-      setup={() => setupDesignStory(true, false, undefined, pendingDesignDisable)}
-    >
-      <MCPSettingsSection />
-    </MCPSettingsSectionStoryShell>
-  ),
-  play: async ({ canvasElement }) => {
-    const canvas = within(canvasElement);
-    // The Design stream reports a disable only after the backend retired affected clients.
-    await canvas.findByRole("region", { name: "Claude Design" });
-    // A direct call, not a click, so React renders the disable and the late older update
-    // together: the card hides only if the older update is ignored.
-    pendingDesignDisable.finish();
-    await waitFor(() => expect(canvas.queryByRole("region", { name: "Claude Design" })).toBeNull());
   },
 };
