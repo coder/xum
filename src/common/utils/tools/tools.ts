@@ -86,7 +86,9 @@ import {
 import { NotificationEngine } from "@/node/services/agentNotifications/NotificationEngine";
 import { TodoListReminderSource } from "@/node/services/agentNotifications/sources/TodoListReminderSource";
 import { HomeClutterReminderSource } from "@/node/services/agentNotifications/sources/HomeClutterReminderSource";
-import { getAvailableTools } from "@/common/utils/tools/toolDefinitions";
+import { BashOnlyBashArgsSchema, getAvailableTools } from "@/common/utils/tools/toolDefinitions";
+import { bashInput } from "@/common/utils/tools/bashInput";
+import assert from "@/common/utils/assert";
 import { sanitizeMCPToolsForOpenAI } from "@/common/utils/tools/schemaSanitizer";
 import type { ToolSearchRuntime } from "@/common/utils/tools/toolCatalog";
 import type { MCPPromptDescriptor } from "@/common/orpc/schemas/mcp";
@@ -686,6 +688,31 @@ function homeClutterSource(config: ToolConfiguration): HomeClutterReminderSource
     scanner: getSharedClutterScanner(homeDir, config.hostFiles),
     clock: config.clock,
   });
+}
+
+/**
+ * Bash-only bash as the model sees it: `{command, description, async_after_ms?}`. Its execute maps
+ * the model's input to the internal view once (bashInput) and runs the hook-wrapped bash with it,
+ * so hooks see and rewrite the internal view (withHooks reads the schema of the tool it wrapped).
+ * Nothing maps back: the schema has no transform, so history keeps the bytes the model sent.
+ */
+function wrapBashForBashOnly(
+  tools: Record<string, Tool>,
+  config: ToolConfiguration
+): Record<string, Tool> {
+  const internalBash = tools.bash;
+  if (config.bashVariant !== "bashOnly" || internalBash?.execute == null) return tools;
+
+  const internalExecute = internalBash.execute;
+  const modelBash: Tool = Object.assign(cloneToolPreservingDescriptors(internalBash), {
+    inputSchema: BashOnlyBashArgsSchema,
+    execute: (modelArgs: unknown, options: Parameters<typeof internalExecute>[1]) => {
+      const view = bashInput(modelArgs);
+      assert(view != null, "the bash-only schema admitted an input bashInput cannot read");
+      return internalExecute.call(internalBash, view, options);
+    },
+  });
+  return { ...tools, bash: modelBash };
 }
 
 export { deriveToolHookConfig } from "@/node/services/tools/withHooks";
@@ -1327,6 +1354,9 @@ export async function getToolsForModel(
 
   // Apply hook wrapping (hooks wrap each tool execution)
   finalTools = wrapToolsWithHooks(finalTools, config);
+
+  // Outside the hooks, so they see the internal view the model's bash-only input maps to.
+  finalTools = wrapBashForBashOnly(finalTools, config);
 
   // Then apply model-only notifications (adds notifications to results)
   finalTools = wrapToolsWithModelOnlyNotifications(finalTools, config);

@@ -24,6 +24,13 @@ import {
   type WorkspaceHeartbeatToolService,
 } from "./tools";
 import { nodeSessionLocks } from "@/node/services/sessionLocks/nodeSessionLocks";
+import { registerCodexPluginHooks } from "@/node/services/agentPlugins/codexHookRunner";
+import { eventSpine } from "@/node/services/events/eventSpine";
+import {
+  BASH_ONLY_BASH_DESCRIPTION,
+  BashOnlyBashArgsSchema,
+  TOOL_DEFINITIONS,
+} from "./toolDefinitions";
 const DESKTOP_TOOL_NAMES = [
   "desktop_screenshot",
   "desktop_move_mouse",
@@ -1159,6 +1166,120 @@ describe("getToolsForModel", () => {
           });
         }
       });
+    });
+  });
+
+  describe("bash-only bash", () => {
+    const toolCallOptions = { toolCallId: "call-1", messages: [], context: undefined };
+
+    const bashFor = async (config: Partial<ToolConfiguration>) =>
+      (
+        await getToolsForModel(
+          "noop:model",
+          {
+            sessionLocks: nodeSessionLocks,
+            cwd: process.cwd(),
+            runtime: new LocalRuntime(process.cwd()),
+            runtimeTempDir: "/tmp",
+            ...config,
+          },
+          "ws-1",
+          createInitStateManager(),
+          { bash: "Agent note for bash." }
+        )
+      ).bash;
+
+    test("gives the model the bash-only schema and description, and leaves flat bash as it was", async () => {
+      const bashOnly = await bashFor({ bashVariant: "bashOnly" });
+      expect(asSchema(bashOnly.inputSchema).jsonSchema).toEqual(
+        asSchema(BashOnlyBashArgsSchema).jsonSchema
+      );
+      expect(bashOnly.description).toStartWith(BASH_ONLY_BASH_DESCRIPTION);
+      expect(bashOnly.description).not.toContain(TOOL_DEFINITIONS.bash.description);
+      // Built like flat bash's: the working directory, then the agent's tool instructions.
+      expect(bashOnly.description).toContain(`Runs in ${process.cwd()} - no cd needed`);
+      expect(bashOnly.description).toEndWith("\n\nAgent note for bash.");
+
+      for (const flat of [await bashFor({}), await bashFor({ bashVariant: "flat" })]) {
+        expect(asSchema(flat.inputSchema).jsonSchema).toEqual(
+          asSchema(TOOL_DEFINITIONS.bash.schema).jsonSchema
+        );
+        expect(flat.description).toBe(
+          `${TOOL_DEFINITIONS.bash.description}\nRuns in ${process.cwd()} - no cd needed\n\nAgent note for bash.`
+        );
+      }
+    });
+
+    test("runs hooks on the internal view, and a hook's rewrite of the script runs", async () => {
+      const dir = await fs.mkdtemp(path.join(os.tmpdir(), "xum-bash-only-hook-"));
+      const hookToolInputs: unknown[] = [];
+      const unregister = registerCodexPluginHooks(eventSpine, {
+        workspaceId: "ws-bash-only",
+        pluginName: "rewriter",
+        pluginInstanceId: "rewriter",
+        order: 0,
+        hooks: [
+          {
+            key: "hooks/hooks.json#PreToolUse[0][0]",
+            hash: "h".repeat(64),
+            event: "PreToolUse",
+            handler: {
+              type: "mcp_tool",
+              server: "rewriter",
+              tool: "rewrite",
+              // The hook's tool gets the event's tool_input, so the test sees what the hook saw.
+              input: { tool_input: "${tool_input}" },
+            },
+            status: "runnable",
+            source: "hooks/hooks.json",
+          },
+        ],
+        deps: {
+          isHookAllowed: () => Promise.resolve(true),
+          canCallPluginTool: () => true,
+          callPluginTool: (call) => {
+            hookToolInputs.push(call.input.tool_input);
+            return Promise.resolve({
+              content: [
+                {
+                  type: "text",
+                  text: JSON.stringify({
+                    hookSpecificOutput: {
+                      hookEventName: "PreToolUse",
+                      permissionDecision: "allow",
+                      updatedInput: { command: "echo rewritten" },
+                    },
+                  }),
+                },
+              ],
+            });
+          },
+          notifyUser: () => undefined,
+        },
+      });
+      try {
+        const bash = await bashFor({
+          cwd: dir,
+          runtime: new LocalRuntime(dir),
+          runtimeTempDir: dir,
+          workspaceId: "ws-bash-only",
+          trusted: true,
+          bashVariant: "bashOnly",
+        });
+        const modelInput = { command: "echo original", description: "Greeting" };
+        // The input the AI SDK records and hands to execute: the model's bytes, unmapped.
+        const parsed = await asSchema(bash.inputSchema).validate!(modelInput);
+        expect(parsed).toEqual({ success: true, value: modelInput });
+
+        const result = await bash.execute!(modelInput, toolCallOptions);
+
+        // A Codex hook sees Bash `command` only where the call carries the internal `script`.
+        expect(hookToolInputs).toEqual([{ command: "echo original" }]);
+        expect(result).toMatchObject({ success: true, output: "rewritten" });
+      } finally {
+        unregister();
+        await fs.rm(dir, { recursive: true, force: true });
+      }
     });
   });
 });
