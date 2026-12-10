@@ -1205,6 +1205,74 @@ describe("continuous prefix prepareStep and journal", () => {
     }
   );
 
+  it.each([
+    { route: "anthropic" },
+    { route: "openrouter" },
+    { route: "bedrock" },
+    { route: "github-copilot" },
+  ] as const)(
+    "a swap prefix on the $route route sends a native web search as the live request did",
+    async ({ route }) => {
+      // A native Anthropic search replays natively only to the Anthropic Messages client; a
+      // gateway's client gets its client form (anthropicServerToolsForClient). The chat keeps
+      // its Claude model and a route preference sends it through the gateway.
+      const modelString = "anthropic:claude-opus-5-5";
+      const journal = journalFixture();
+      journal.prefixSourceRows = [
+        journal.boundary,
+        createMuxMessage("user-1", "user", "search"),
+        createMuxMessage("search", "assistant", "", undefined, [
+          {
+            type: "dynamic-tool",
+            toolCallId: "srvtoolu_1",
+            toolName: "web_search",
+            state: "output-available",
+            input: { query: "xum" },
+            output: [
+              {
+                type: "web_search_result",
+                url: "https://example.com/xum",
+                title: "Xum",
+                encryptedContent: "ciphertext",
+                pageAge: null,
+              },
+            ],
+            providerExecuted: true,
+          },
+          { type: "text", text: "found it" },
+        ]),
+        createMuxMessage("user-2", "user", "current prompt"),
+      ];
+      const live = await assemblePromptPayload({
+        modelString,
+        routeProvider: route,
+        providerForMessages: "anthropic",
+        effectiveThinkingLevel: "off",
+        effectiveAgentId: "exec",
+        toolNamesForSentinel: [],
+        workspaceId,
+        systemMessage: "",
+        history: journal.prefixSourceRows,
+        postCompactionAttachments: journal.postCompactionAttachments,
+      });
+      const turn = await startLiveTurn({
+        requestOptions: {
+          modelString,
+          messages: live.messages,
+          toolCallReplayNamespace: live.toolCallReplayNamespace,
+        },
+      });
+      const prepared = turn.manager.getPrefixSwapPreparation(workspaceId);
+      assert(prepared, "Expected a live stream to prepare");
+      journal.preparation = prepared.preparation;
+      const conversation = (messages: ai.ModelMessage[]) =>
+        stripMessageCacheControl(messages.filter((message) => message.role !== "system"));
+      expect(conversation(await rebuildContinuousPrefix(journal, workspaceId))).toEqual(
+        conversation(live.messages)
+      );
+    }
+  );
+
   it("a swapped prefix lists only deferred tools a retained search still loads (#5262)", async () => {
     const journal = journalFixture();
     journal.preparation.deferLoadingToolNames = ["jira_create_issue", "slack_send_message"];
