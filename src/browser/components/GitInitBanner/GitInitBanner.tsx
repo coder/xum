@@ -1,6 +1,6 @@
 import { useCallback, useState } from "react";
 import { Check, GitBranch, Loader2 } from "lucide-react";
-import { useAPI } from "@/browser/contexts/API";
+import { useAPI, useLiveAPI } from "@/browser/contexts/API";
 import { useProjectContext } from "@/browser/contexts/ProjectContext";
 import { ConfirmationModal } from "@/browser/components/ConfirmationModal/ConfirmationModal";
 import { publishProjectTrustChanged } from "@/browser/utils/workspaceMcpMutations";
@@ -20,7 +20,7 @@ function useTrustBeforeGitInit(
   runGitInit: () => Promise<void>,
   onTrustFailed: (message: string) => void
 ) {
-  const { api } = useAPI();
+  const liveApi = useLiveAPI();
   const { getProjectConfig, refreshProjects } = useProjectContext();
   const [isConfirming, setIsConfirming] = useState(false);
 
@@ -34,8 +34,8 @@ function useTrustBeforeGitInit(
 
   const trustAndRun = async () => {
     try {
-      if (!api) throw new Error("API not available");
-      await api.projects.setTrust({ projectPath, trusted: true });
+      if (!liveApi) throw new Error("API not available");
+      await liveApi.projects.setTrust({ projectPath, trusted: true });
     } catch {
       setIsConfirming(false);
       onTrustFailed("Failed to trust project. Please try again.");
