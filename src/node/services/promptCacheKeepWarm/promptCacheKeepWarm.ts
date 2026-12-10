@@ -65,6 +65,11 @@ interface Capture {
   headers: Headers;
   body: string;
   prefix: WarmPrefix;
+  /**
+   * A refresh of this capture is out. A refused or lost request can hand the capture back
+   * meanwhile; the refresh still read the entry, so its reply arms the next one, not the request.
+   */
+  refreshing?: boolean;
 }
 
 interface WorkspaceState {
@@ -130,7 +135,7 @@ export class PromptCacheKeepWarm {
     const settle = () => {
       if (state.generation !== generation) return;
       state.capture ??= previous;
-      this.arm(wire.workspaceId, state);
+      if (state.capture?.refreshing !== true) this.arm(wire.workspaceId, state);
     };
     let response: Response;
     try {
@@ -198,10 +203,13 @@ export class PromptCacheKeepWarm {
     state: WorkspaceState,
     capture: Capture
   ): Promise<void> {
+    const generation = state.generation;
     const nowMs = this.deps.clock.nowMs();
     const signals = await this.deps.wakeSignals(workspaceId, nowMs);
-    // A real request that started meanwhile supersedes this refresh.
-    if (state.capture !== capture || !shouldRefresh(capture.prefix, signals, nowMs)) return;
+    // A real request that started meanwhile supersedes this refresh, even a refused or lost one
+    // that handed the capture back: it armed the next refresh itself.
+    if (state.generation !== generation || !shouldRefresh(capture.prefix, signals, nowMs)) return;
+    capture.refreshing = true;
     let usage: CacheUsage;
     try {
       const json = JSON.parse(capture.body) as Record<string, unknown>;
@@ -219,15 +227,17 @@ export class PromptCacheKeepWarm {
     } catch {
       // A lost or refused refresh ends refreshing for this wait: it is never retried.
       return;
+    } finally {
+      capture.refreshing = false;
     }
     this.deps.recordSpend(workspaceId, capture.wire.modelString, usage);
-    if (state.capture !== capture) return;
+    // Kept even while a real request supersedes the capture: a refused or lost one hands it back.
     capture.prefix = {
       ...capture.prefix,
       lastStartMs: nowMs,
       spentThisWait: capture.prefix.spentThisWait + capture.prefix.refreshCost,
     };
-    this.arm(workspaceId, state);
+    if (state.capture === capture) this.arm(workspaceId, state);
   }
 }
 
