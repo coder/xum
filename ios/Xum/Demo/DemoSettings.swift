@@ -328,7 +328,7 @@ extension DemoServer {
             guard workspaceId != nil else { return .badRequest }
             let record: JSONValue = ["lastRunAt": .number(Self.now()), "trigger": "manual",
                                      "summary": "Consolidated this workspace's memory files.", "ops": [],
-                                     "usage": ["inputTokens": 1180, "outputTokens": 320]]
+                                     "usage": ["inputTokens": 1180, "outputTokens": 320], "spentUsd": .number(0.02)]
             state.consolidationRecord = record
             return .success(record)
         default:

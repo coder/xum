@@ -804,6 +804,8 @@ final class WorkspaceInfoStore {
         /// Why the run ended before finishing (cost ceiling, timeout), as the web's
         /// formatRunCostParts appends it, so a stopped run does not read like a completed one.
         var note: String?
+        /// What the run's steps cost; absent in older records.
+        var spentUsd: Double?
 
         init?(json j: JSONValue?, scope: String) {
             guard let j, !j.isNull else { return nil }
@@ -811,6 +813,7 @@ final class WorkspaceInfoStore {
             trigger = j["trigger"]?.string ?? ""
             summary = j["summary"]?.string ?? ""
             note = j["note"]?.string
+            spentUsd = j["spentUsd"]?.double
             let prefix = "/memories/\(scope)/"
             changes = (j["ops"]?.array ?? []).filter { op in
                 op["applied"]?.bool == true && ((op["path"]?.string ?? "").hasPrefix(prefix)
@@ -825,12 +828,38 @@ final class WorkspaceInfoStore {
     /// False in multi-project workspaces, which have no project memory (as the web shows "unavailable").
     private(set) var projectConsolidationAvailable = true
 
+    /// The workspace's newest transcript harvest (`latestHarvestRecord`, MemoryHarvestRecordSchema).
+    struct HarvestRecord {
+        var status: String
+        var acceptedCandidates: Int
+        var skippedCandidates: Int
+        /// Records written before the analyzer have no `ops`: their counts are inbox candidates, not edits.
+        var hasOps: Bool
+        var spentUsd: Double?
+        var note: String?
+        var error: String?
+
+        init?(json j: JSONValue?) {
+            guard let j, !j.isNull, let status = j["status"]?.string else { return nil }
+            self.status = status
+            acceptedCandidates = j["acceptedCandidates"]?.int ?? 0
+            skippedCandidates = j["skippedCandidates"]?.int ?? 0
+            hasOps = j["ops"]?.array != nil
+            spentUsd = j["spentUsd"]?.double
+            note = j["note"]?.string
+            error = j["error"]?.string
+        }
+    }
+
+    private(set) var latestHarvest: HarvestRecord?
+
     func loadConsolidation() async {
         guard let d = try? await client.call("memory/consolidationStatus", ws)["data"] else { return }
         workspaceConsolidation = ConsolidationRecord(json: d["workspaceRecord"], scope: "workspace")
         projectConsolidation = ConsolidationRecord(json: d["projectRecord"], scope: "project")
         globalConsolidation = ConsolidationRecord(json: d["globalRecord"], scope: "global")
         projectConsolidationAvailable = d["projectAvailable"]?.bool ?? true
+        latestHarvest = HarvestRecord(json: d["latestHarvestRecord"])
     }
 
     /// A manual `/dream` run; the caller reloads the list and the status afterwards.

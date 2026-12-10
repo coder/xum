@@ -79,6 +79,90 @@ struct WorkspaceMemoryTests {
         #expect(WorkspaceInfoView.effectiveTab(.goal, visible: all) == .goal)
     }
 
+    /// Pull to refresh on the Stats tab a Memory selection fell back to reloads the Stats data,
+    /// not the hidden Memory tab's list (#8494).
+    @Test func refreshingTheFallbackTabReloadsWhatItShows() async {
+        let server = ArtifactShelfTests.Server([:])
+        let store = WorkspaceInfoStore(workspaceId: "w", client: APIClient(
+            baseURL: URL(string: "http://127.0.0.1:9/")!, credential: nil, transport: HTTPTransport { try await server.reply($0) }))
+        await WorkspaceInfoView.refresh(.memory, visible: WorkspaceInfoView.visibleTabs(memoryOn: false), store: store, consolidationOn: true)
+        #expect(server.bodies("workspace/getSessionUsage").count == 1)
+        #expect(server.bodies("memory/list").isEmpty)
+        #expect(server.bodies("memory/consolidationStatus").isEmpty)
+
+        // With the tab shown, the same selection reloads memory and its consolidation status.
+        await WorkspaceInfoView.refresh(.memory, visible: WorkspaceInfoView.visibleTabs(memoryOn: true), store: store, consolidationOn: true)
+        #expect(server.bodies("memory/list").count == 1)
+        #expect(server.bodies("memory/consolidationStatus").count == 1)
+        #expect(server.bodies("workspace/getSessionUsage").count == 1)
+    }
+
+    private func record(_ scope: String, at ms: Double = 1_700_000_000_000, trigger: String = "compaction",
+                        spent: Double? = nil, note: String? = nil) -> WorkspaceInfoStore.ConsolidationRecord? {
+        var j: [String: JSONValue] = ["lastRunAt": .number(ms), "trigger": .string(trigger), "summary": "",
+                                      "ops": [["applied": true, "path": .string("/memories/\(scope)/a.md")]]]
+        if let spent { j["spentUsd"] = .number(spent) }
+        if let note { j["note"] = .string(note) }
+        return WorkspaceInfoStore.ConsolidationRecord(json: .object(j), scope: scope)
+    }
+
+    private func footer(workspace: WorkspaceInfoStore.ConsolidationRecord? = nil, project: WorkspaceInfoStore.ConsolidationRecord? = nil,
+                        projectAvailable: Bool = true, global: WorkspaceInfoStore.ConsolidationRecord? = nil,
+                        harvest: JSONValue? = nil) -> ConsolidationFooter {
+        ConsolidationFooter(workspace: workspace, project: project, projectAvailable: projectAvailable, global: global,
+                            harvest: WorkspaceInfoStore.HarvestRecord(json: harvest), relative: { _ in "then" })
+    }
+
+    private func occurrences(_ needle: String, in f: ConsolidationFooter) -> Int {
+        (f.scopeLines.map(\.text) + [f.sharedRunLine, f.harvest].compactMap { $0 })
+            .reduce(0) { $0 + $1.components(separatedBy: needle).count - 1 }
+    }
+
+    /// One pass writes its record to every scope it covers: its cost and early-stop note show
+    /// once, on a line naming those scopes, so three scopes of a $0.90 run do not read as $2.70
+    /// (web formatConsolidationScopes, #8484).
+    @Test func aRunSharedByScopesShowsItsCostAndNoteOnce() throws {
+        let note = "stopped at the cost ceiling"
+        let f = footer(workspace: record("workspace", spent: 0.9, note: note),
+                       project: record("project", at: 1_600_000_000_000, spent: 0.25),
+                       global: record("global", spent: 0.9, note: note))
+        #expect(occurrences("$0.90", in: f) == 1)
+        #expect(occurrences(note, in: f) == 1)
+        let shared = try #require(f.sharedRunLine)
+        #expect(shared.contains("$0.90") && shared.contains(note))
+        #expect(shared.contains("workspace") && shared.contains("global") && !shared.contains("project"))
+        // The project ran on its own: that line keeps its cost, and every line keeps its changes.
+        #expect(f.scopeLines[1].text.contains("$0.25"))
+        #expect(f.scopeLines.allSatisfy { $0.text.contains("1 change") })
+
+        // A run on one line keeps its cost there, and no shared line appears.
+        let single = footer(workspace: record("workspace", spent: 0.004, note: note))
+        #expect(single.sharedRunLine == nil)
+        #expect(single.scopeLines[0].text.contains("~$0.00") && single.scopeLines[0].text.contains(note))
+        // A shared run with neither cost nor note has nothing to show on a shared line.
+        #expect(footer(workspace: record("workspace"), global: record("global")).sharedRunLine == nil)
+        // An unavailable project never joins a shared run.
+        let unavailable = footer(workspace: record("workspace", spent: 0.9), project: record("project", spent: 0.9),
+                                 projectAvailable: false)
+        #expect(unavailable.sharedRunLine == nil && unavailable.scopeLines[0].text.contains("$0.90"))
+    }
+
+    /// The Harvest line always shows; its error shows only for a failed harvest, and records
+    /// written before the analyzer count inbox candidates rather than edits (web formatHarvestRecord).
+    @Test func theHarvestLineReportsTheLatestHarvest() {
+        #expect(footer().harvest == "never" && footer().harvestError == nil)
+        let failed = footer(harvest: ["status": "failed", "acceptedCandidates": 2, "skippedCandidates": 1, "ops": [],
+                                      "spentUsd": .number(0.12), "error": "Provider returned 429"])
+        #expect(failed.harvestError == "Provider returned 429")
+        #expect(failed.harvest.hasPrefix("failed") && failed.harvest.contains("2 edits / 1 rejected") && failed.harvest.contains("$0.12"))
+        let completed = footer(harvest: ["status": "completed", "acceptedCandidates": 1, "skippedCandidates": 0, "ops": [],
+                                         "error": "an earlier attempt failed", "note": "edit budget ran out"])
+        #expect(completed.harvestError == nil)
+        #expect(completed.harvest.contains("1 edit / 0 rejected") && completed.harvest.hasSuffix("edit budget ran out"))
+        let legacy = footer(harvest: ["status": "completed", "acceptedCandidates": 3, "skippedCandidates": 2])
+        #expect(legacy.harvest.contains("3 accepted / 2 skipped"))
+    }
+
     /// A consolidation record counts the applied edits of its own scope only
     /// (the web's countScopeChanges counts an op whose path OR newPath is in the scope).
     @Test func aConsolidationRecordCountsItsScopeEdits() {
@@ -123,6 +207,11 @@ struct WorkspaceMemoryTests {
         let record = try #require(store.workspaceConsolidation)
         #expect(record.trigger == "manual")
         #expect(store.globalConsolidation?.lastRunAt == record.lastRunAt)
+        // The demo run covers the workspace and global scopes, so its cost shows once, shared.
+        let footer = ConsolidationFooter(workspace: store.workspaceConsolidation, project: store.projectConsolidation,
+                                         projectAvailable: store.projectConsolidationAvailable,
+                                         global: store.globalConsolidation, harvest: store.latestHarvest)
+        #expect(record.spentUsd != nil && footer.sharedRunLine != nil)
 
         // A refused listing (the experiment off) initializes with an error, not a crash.
         try await client.call("experiments/set", ["experimentId": "memory", "enabled": false])
