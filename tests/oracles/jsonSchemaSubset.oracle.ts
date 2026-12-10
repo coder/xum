@@ -73,7 +73,8 @@
  * MCP arguments that are not an object, and a workflow schema the gate reports; a nullable form
  * that states neither a type nor an enum only has to admit null. A value that S accepts only
  * through keys lift drops is outside "sound" as well: S rejects it once they are gone, and a
- * closed object cannot carry them.
+ * closed object cannot carry them. So is, on the MCP path, a value that S rejects once every
+ * propertyNames is gone: dropping one inside a oneOf, a not or an if can narrow the schema.
  */
 
 import fc from "fast-check";
@@ -892,6 +893,16 @@ const onlyThroughDroppedKeys = (plan: Pick<SchemaPlan, "path" | "schema">, value
       ? roundTrip(plan.schema, value, false)
       : liftMcp(plan.schema, value, true, false)
   );
+
+/**
+ * Whether, on the MCP path, S accepts a value only because of a propertyNames: with every one
+ * gone, S rejects it. The sanitizer drops propertyNames from every position, and inside a
+ * oneOf, a not or an if that narrows the schema (a second oneOf branch starts to match).
+ */
+const onlyThroughPropertyNames = (
+  plan: Pick<SchemaPlan, "path" | "schema">,
+  value: Json
+): boolean => plan.path === "mcp" && !accepts(degradeMcp(plan.schema, false), value);
 
 /**
  * What an MCP server receives for the arguments the model sent: on an optional parameter, ""
@@ -1822,6 +1833,8 @@ function schemaStates(plan: SchemaPlan): string[] {
     states.add("a lifted value differs from its original");
   if (plan.values.some((value) => onlyThroughDroppedKeys(plan, value)))
     states.add("a value accepted only through keys that lift drops");
+  if (plan.values.some((value) => onlyThroughPropertyNames(plan, value)))
+    states.add("a value accepted only through a propertyNames the MCP sanitizer drops");
   for (const { schema, depth } of positions(plan.schema)) {
     if (!isRecord(schema)) continue;
     if (depth > 0 && isRecord(schema.properties) && branchesOf(schema).length > 0)
@@ -1844,6 +1857,7 @@ const SCHEMA_STATES = [
   "a schema the gate reports",
   "a lifted value differs from its original",
   "a value accepted only through keys that lift drops",
+  "a value accepted only through a propertyNames the MCP sanitizer drops",
   "a composition beside properties below the root",
   "an optional prototype-named property",
   "an optional const",
@@ -2077,6 +2091,18 @@ const SHAPES: readonly Shape[] = [
           },
         })
       ),
+    ]),
+  },
+  {
+    // Without its propertyNames the second branch matches every object, and the oneOf none.
+    name: "a oneOf that a propertyNames keeps exclusive",
+    enters: ["an optional property that admits null"],
+    root: object([
+      optional("a", {
+        kind: "union",
+        keyword: UNION_KEYWORDS.indexOf("oneOf"),
+        branches: [leaf("any"), leaf("propertyNames false")],
+      }),
     ]),
   },
   {
@@ -2359,7 +2385,7 @@ oracleProperty({
     statement:
       "For every schema S that the gate accepts (workflow) or that a server sends (MCP), and every value v that S accepts, the provider schema P accepts lift(v): v with null written for each omitted optional property reachable through properties and items, and without the keys a strict object no longer declares. So every optional field can be omitted by sending null.",
     authority: `${SANITIZER_DOCS} ${OPENAI_STRICT} Commit bad3c4f2f (#4206). ${DECISIONS}`,
-    limits: `Properties inside composition branches and in $defs are not widened on the MCP path (schemaSanitizer.ts widenOptionalProperties). lift drops undeclared keys under a strict object: every workflow object, and the MCP root when the server sends no additionalProperties and no root allOf, anyOf or oneOf branch declares properties, itself or in a nested anyOf or oneOf (mcpClient.ts declaredToolInputSchema; ${DECIDED_0812}). An object-level oneOf or anyOf is not lifted on the MCP path: OpenAI runs such a tool non-strict (${DECIDED_0712}). A value that S accepts only through keys lift drops is outside the domain: S rejects it once they are gone (a const or an enum names them, or a oneOf or uniqueItems tells two values apart by them), and a closed object cannot carry them. Generated MCP schemas hold no $ref or $defs; one constructed history holds an optional $ref into definitions, which the sanitizer wraps as nullable. ${TOOL_SHAPE_LIMIT}`,
+    limits: `Properties inside composition branches and in $defs are not widened on the MCP path (schemaSanitizer.ts widenOptionalProperties). lift drops undeclared keys under a strict object: every workflow object, and the MCP root when the server sends no additionalProperties and no root allOf, anyOf or oneOf branch declares properties, itself or in a nested anyOf or oneOf (mcpClient.ts declaredToolInputSchema; ${DECIDED_0812}). An object-level oneOf or anyOf is not lifted on the MCP path: OpenAI runs such a tool non-strict (${DECIDED_0712}). A value that S accepts only through keys lift drops is outside the domain: S rejects it once they are gone (a const or an enum names them, or a oneOf or uniqueItems tells two values apart by them), and a closed object cannot carry them. On the MCP path a value that S rejects once every propertyNames is gone is outside the domain too: the sanitizer drops propertyNames from every position the SDK reads, and inside a oneOf, a not or an if that can narrow the schema (a second oneOf branch starts to match). Generated MCP schemas hold no $ref or $defs; one constructed history holds an optional $ref into definitions, which the sanitizer wraps as nullable. ${TOOL_SHAPE_LIMIT}`,
   },
   histories: {
     arbitrary: schemaHistory,
@@ -2371,10 +2397,13 @@ oracleProperty({
   },
   resolve: resolveSchema,
   reached: (plan) => schemaStates(plan),
-  // Outside the law (null): a value that S accepts only through keys that lift drops.
+  // Outside the law (null): a value that S accepts only through keys that lift drops, or only
+  // through a propertyNames that the MCP sanitizer drops.
   model: (plan) =>
     plan.values.map((value, index) =>
-      onlyThroughDroppedKeys(plan, value) ? null : plan.lifted[index]
+      onlyThroughDroppedKeys(plan, value) || onlyThroughPropertyNames(plan, value)
+        ? null
+        : plan.lifted[index]
     ),
   driver: async (plan, observe) => {
     await driveProvider(plan, observe);
