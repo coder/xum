@@ -20,6 +20,8 @@ struct WorkspaceInfoBranchTests {
         var failListing = false
         /// The workspace checkout is not inside a git repository.
         var nonGit = false
+        /// The repo probe fails inconclusively (HTTP 500), like a stopped runtime's executeBash.
+        var transientProbeFailure = false
 
         func reply(_ req: URLRequest) async throws -> (Data, URLResponse) {
             let path = req.url?.path() ?? ""
@@ -31,6 +33,9 @@ struct WorkspaceInfoBranchTests {
             let script = body["script"] as? String ?? ""
             let command = body["command"] as? String ?? ""
             let args = (body["args"] as? [Any])?.compactMap { $0 as? String } ?? []
+            if transientProbeFailure, script.contains("is-inside-work-tree") {
+                return (Data("{}".utf8), HTTPURLResponse(url: req.url!, statusCode: 500, httpVersion: nil, headerFields: nil)!)
+            }
             func ok(_ out: String) -> Data {
                 try! JSONSerialization.data(withJSONObject: ["success": true, "output": out])
             }
@@ -246,5 +251,17 @@ struct WorkspaceInfoBranchTests {
         // An already fetched remote is not refetched while the picker stays open.
         await s.loadRemoteBranches("origin")
         #expect(server.bodies.filter { (($0["args"] as? [Any])?.first as? String) == "for-each-ref" }.count == 1)
+    }
+
+    /// A transient failure (runtime not ready, IPC loss) is not an empty repository: the probe's
+    /// unknown answer keeps the old state like the web (repoState unknown), and the picker shows
+    /// the failure instead of "No matching branches", which reads like an empty repository.
+    @Test func aFailedRepoProbeShowsAnErrorNotAnEmptyRepository() async throws {
+        let server = Server()
+        server.transientProbeFailure = true
+        let s = store(server)
+        await s.openBranchPicker()
+        #expect(s.branchIsGit == nil)
+        #expect(s.branchError != nil)
     }
 }
