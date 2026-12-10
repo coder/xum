@@ -5,7 +5,6 @@ import assert from "node:assert/strict";
 // NOTE: We avoid readline; consume Web Streams directly to prevent race conditions
 import * as path from "path";
 import {
-  BASH_DEFAULT_TIMEOUT_SECS,
   BASH_HARD_MAX_LINES,
   BASH_MAX_LINE_BYTES,
   BASH_MAX_TOTAL_BYTES,
@@ -23,6 +22,10 @@ import { EXIT_CODE_ABORTED, EXIT_CODE_TIMEOUT } from "@/common/constants/exitCod
 import type { BashOutputEvent } from "@/common/types/stream";
 import type { ProjectRef } from "@/common/types/workspace";
 import type { BashToolArgs, BashToolResult } from "@/common/types/tools";
+import {
+  bashForegroundDeadlineSecs,
+  bashStartsInBackground,
+} from "@/common/utils/tools/bashInput";
 import { describeReceivedCommandLine } from "@/common/utils/tools/bashCommandAlias";
 import { resolveBashDisplayName } from "@/common/utils/tools/bashDisplayName";
 import type { BashVariant, ToolConfiguration, ToolFactory } from "@/common/utils/tools/tools";
@@ -1217,19 +1220,6 @@ async function assertLocalRepoDirectoryExists(repoPath: string): Promise<void> {
 }
 
 /**
- * Foreground kill deadline. Providers send null for an omitted optional input, so null and absent
- * both mean the model named no deadline and it gets the shared default. A bash-only call gets none:
- * it moves to the background after async_after_ms instead of being killed (a hook's timeout_secs
- * still applies).
- */
-function foregroundTimeoutSecs(
-  requested: number | null | undefined,
-  bashOnlyCall: boolean
-): number | undefined {
-  return requested ?? (bashOnlyCall ? undefined : BASH_DEFAULT_TIMEOUT_SECS);
-}
-
-/**
  * Background max lifetime, in the shape BackgroundProcessManager wants: absence stays absence, so a
  * dev server started without a timeout outlives the foreground default until it is stopped.
  */
@@ -1374,18 +1364,9 @@ export const createBashTool: ToolFactory = (config: ToolConfiguration) => {
 
   return tool({
     ...bashToolShape(config),
-    execute: async (
-      {
-        script,
-        timeout_secs,
-        run_in_background,
-        display_name,
-        monitor,
-        outside_sandbox_reason,
-        async_after_ms,
-      },
-      { abortSignal, toolCallId }
-    ): Promise<BashToolResult> => {
+    execute: async (args, { abortSignal, toolCallId }): Promise<BashToolResult> => {
+      const { script, timeout_secs, display_name, monitor, outside_sandbox_reason, async_after_ms } =
+        args;
       // A bash-only call: no default deadline, moves to the background after async_after_ms, and
       // wakes its owner when it exits. Read from the view the call runs with, so a hook's rewrite
       // decides.
@@ -1470,7 +1451,7 @@ export const createBashTool: ToolFactory = (config: ToolConfiguration) => {
           fileReadNotice
         );
 
-      if (monitor != null && !run_in_background) {
+      if (monitor != null && !args.run_in_background) {
         return withNotice({
           success: false,
           error: "monitor requires run_in_background=true",
@@ -1505,7 +1486,7 @@ export const createBashTool: ToolFactory = (config: ToolConfiguration) => {
         ...bridge.env,
       };
 
-      if (run_in_background === true || async_after_ms === 0) {
+      if (bashStartsInBackground(args)) {
         if (!config.workspaceId || !config.backgroundProcessManager || !config.runtime) {
           return withNotice({
             success: false,
@@ -1588,7 +1569,7 @@ export const createBashTool: ToolFactory = (config: ToolConfiguration) => {
       }
 
       // Setup execution parameters
-      const effectiveTimeout = foregroundTimeoutSecs(timeout_secs, bashOnlyCall);
+      const effectiveTimeout = bashForegroundDeadlineSecs(args);
       const startTime = performance.now();
 
       // Track backgrounding state
