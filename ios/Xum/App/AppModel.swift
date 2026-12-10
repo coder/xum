@@ -169,10 +169,13 @@ final class AppModel {
     /// Sends a preferences patch, optimistically applied like Settings writes. The snapshot must
     /// be loaded for this server first: before Settings ever opened, `serverConfig` ignores the
     /// patched snapshot and the bell would keep its old value until the next config reload.
+    /// The write is for the server seen here: a switch during the load must not redirect it.
     private func sendNotifyPatch(_ patch: JSONValue) async {
-        if serverSettings.loadedServerID != servers.currentID {
-            await serverSettings.load(serverID: servers.currentID)
+        let serverID = servers.currentID
+        if serverSettings.loadedServerID != serverID {
+            await serverSettings.load(serverID: serverID)
         }
+        guard servers.currentID == serverID else { return }
         await serverSettings.send(SettingsCalls.preferences(patch)) { c in
             c = c.mergePatched(with: ["userPreferences": patch])
         }

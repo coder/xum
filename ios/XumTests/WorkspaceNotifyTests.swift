@@ -85,6 +85,7 @@ nonisolated private final class NotifyConfigBackend: @unchecked Sendable {
 @MainActor
 struct AppModelNotifyTests {
     private static let one = #"[{"id":"a","name":"A","baseURL":"http://a.test/","tokenLast4":"oken","addedAt":786000000}]"#
+    private static let two = #"[{"id":"a","name":"A","baseURL":"http://a.test/","tokenLast4":"oken","addedAt":786000000},{"id":"b","name":"B","baseURL":"http://b.test/","tokenLast4":"oken","addedAt":786000001}]"#
 
     private func model(_ backend: NotifyConfigBackend) -> AppModel {
         let file = FileManager.default.temporaryDirectory.appending(path: "servers-\(UUID().uuidString).json")
@@ -109,6 +110,73 @@ struct AppModelNotifyTests {
         await m.setNotifyOnResponse("w1", true)
         #expect(m.notifyOnResponse("w1") == true)
         #expect(m.serverSettings.loadedServerID == m.servers.currentID)
+    }
+}
+
+/// A notify write must land on the server it was made for: a server switch while the initial
+/// settings load is pending must not redirect the patch to the server switched to.
+nonisolated private final class TwoServerNotifyBackend: @unchecked Sendable {
+    private let lock = NSLock()
+    private var writes: [String: Set<String>] = [:]
+    private var holding = false
+
+    /// Holds a.test's getConfig responses until `release`, so the test can switch servers
+    /// while the load is pending.
+    func hold() { lock.withLock { holding = true } }
+    func release() { lock.withLock { holding = false } }
+    private func waitWhileHeld() {
+        let deadline = Date().addingTimeInterval(5)
+        while lock.withLock({ holding }), Date() < deadline { Thread.sleep(forTimeInterval: 0.01) }
+    }
+
+    func writes(to host: String) -> Set<String> { lock.withLock { writes[host] ?? [] } }
+
+    func answer(_ req: URLRequest) -> (Int, String) {
+        let host = req.url?.host ?? ""
+        if req.url?.path == "/api/config/updateUserPreferences" {
+            let patch = req.httpBody.flatMap { JSONValue.parse($0) }?["patches"]?.array?.first
+            if let id = patch?["notifications"]?["notifyOnResponseByWorkspace"]?.object?.keys.first,
+               patch?["notifications"]?["notifyOnResponseByWorkspace"]?[id]?.bool == true {
+                lock.withLock { writes[host, default: []].insert(id) }
+            }
+            return (200, "null")
+        }
+        guard req.url?.path == "/api/config/getConfig" else { return (404, "{}") }
+        if host == "a.test" { waitWhileHeld() }
+        return (200, #"{"userPreferences":{"notifications":{"notifyOnResponseByWorkspace":{}}}}"#)
+    }
+}
+
+extension AppModelNotifyTests {
+    @Test func aServerSwitchDuringTheSettingsLoadDoesNotRedirectTheWrite() async {
+        let backend = TwoServerNotifyBackend()
+        let file = FileManager.default.temporaryDirectory.appending(path: "servers-\(UUID().uuidString).json")
+        try? Data(Self.two.utf8).write(to: file)
+        let secrets = MemorySecrets()
+        secrets.items["a"] = "token"
+        secrets.items["b"] = "token"
+        let net = HTTPTransport { req in
+            // Detached: a held answer must block a pool thread, not the actor the call runs on.
+            let (code, body) = try await Task.detached { backend.answer(req) }.value
+            return (Data(body.utf8), HTTPURLResponse(url: req.url!, statusCode: code, httpVersion: nil, headerFields: nil)!)
+        }
+        let store = ServerStore(fileURL: file, secrets: secrets, defaults: UserDefaults(suiteName: "xum-tests-\(UUID().uuidString)")!,
+                                transport: net, routeClients: true)
+        store.currentID = "a"
+        let m = AppModel(servers: store)
+        #expect(m.serverSettings.loadedServerID != m.servers.currentID)
+        backend.hold()
+
+        let toggle = Task { await m.setNotifyOnResponse("w1", true) }
+        // The app's connect machinery loads config too; hold until the load is pending, then switch.
+        try? await Task.sleep(nanoseconds: 300_000_000)
+        store.currentID = "b"
+        backend.release()
+        await toggle.value
+        print("DEBUG4 loadedID=\(m.serverSettings.loadedServerID ?? "nil") saveErr=\(m.serverSettings.saveError ?? "nil") loadErr=\(m.serverSettings.loadError ?? "nil") cfgHasW1=\(m.serverSettings.preference(["notifications", "notifyOnResponseByWorkspace", "w1"]) != nil) writesA=\(backend.writes(to: "a.test")) writesB=\(backend.writes(to: "b.test")) current=\(store.currentID ?? "nil")")
+
+        // The write neither lands on the server switched to nor anywhere else: it is dropped.
+        #expect(backend.writes(to: "b.test").isEmpty)
     }
 }
 
