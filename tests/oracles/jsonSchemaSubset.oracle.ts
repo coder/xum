@@ -2437,6 +2437,144 @@ const CAMPAIGN_SHAPES: readonly Shape[] = [
       ),
     ]),
   },
+  {
+    // The root's allOf declares a again, so the branch beside a's properties sits in an allOf.
+    name: "a property-less anyOf branch, merged through allOf, that rejects a written null",
+    enters: [
+      "a composition beside properties below the root",
+      "an optional property that admits null",
+    ],
+    paths: ["workflow"],
+    root: object(
+      [
+        required(
+          "a",
+          object(
+            [
+              optional("b", nullable("type list", leaf("string"))),
+              optional("c", nullable("type list", leaf("string"))),
+            ],
+            { union: { keyword: 0, branches: [leaf("map of strings")] } }
+          )
+        ),
+      ],
+      { allOf: true, allOfExtra: ALL_OF_EXTRAS.indexOf("the first property again, as true") }
+    ),
+  },
+  {
+    // The sanitizer drops the allOf branch's anyOf, and the host still enforces it.
+    name: "a property-less anyOf branch inside an allOf branch that rejects a written null",
+    enters: [
+      "a branch beside properties that rejects the lift",
+      "an optional property that admits null",
+    ],
+    paths: ["workflow"],
+    root: object([
+      required("a", {
+        kind: "union",
+        keyword: UNION_KEYWORDS.indexOf("allOf"),
+        branches: [
+          object(
+            [
+              optional("b", nullable("type list", leaf("string"))),
+              optional("c", nullable("type list", leaf("string"))),
+            ],
+            { union: { keyword: 0, branches: [leaf("map of strings")] } }
+          ),
+        ],
+      }),
+    ]),
+  },
+  {
+    // The host's Ajv does not validate the root field __proto__, and reads the branch's own
+    // __proto__ key as one its additionalProperties: false forbids, so it matches no branch and
+    // keeps the null written for constructor (seed 99 of the round trip's campaign).
+    name: "an optional __proto__ in a oneOf branch that forbids undeclared keys",
+    enters: [
+      "an optional prototype-named property",
+      "an optional property that admits null",
+      "an optional property that rejects null",
+    ],
+    paths: ["workflow"],
+    root: object([
+      required("__proto__", {
+        kind: "union",
+        keyword: UNION_ONE_OF,
+        branches: [
+          object(
+            [
+              required("id", leaf("string")),
+              optional("__proto__", leaf("enum with null")),
+              optional("constructor", leaf("bounded number")),
+            ],
+            { extra: EXTRAS.indexOf("false") }
+          ),
+          leaf("null"),
+        ],
+      }),
+    ]),
+  },
+  {
+    // Only the second branch accepts {c: null}; once the host drops c's null, both branches
+    // accept what is left, and oneOf rejects it (seed 2024 of the round trip's campaign).
+    name: "oneOf branches that both accept what a dropped null leaves",
+    enters: ["an optional property that admits null", "an optional property that rejects null"],
+    paths: ["workflow"],
+    root: object([
+      required("b", {
+        kind: "union",
+        keyword: UNION_ONE_OF,
+        branches: [object([optional("c", leaf("string"))]), object([optional("c", leaf("null"))])],
+      }),
+    ]),
+  },
+  {
+    // The host keeps the null the lift writes for an omitted b (its schema accepts null), so
+    // [{}, {b: null}] comes back as two equal items (seed 2024 of the round trip's campaign).
+    name: "unique items that a kept null makes equal",
+    enters: ["an optional property that admits null"],
+    paths: ["workflow"],
+    root: object(
+      (["a", "c"] as const).map((name) =>
+        required(name, {
+          kind: "array",
+          items: object([optional("b", leaf("null enum"))]),
+          bound: ARRAY_BOUNDS.indexOf("uniqueItems"),
+        })
+      )
+    ),
+  },
+  {
+    // The allOf branch that declares no properties judges the null written for c as an
+    // additional property (seed 2024 of the round trip's campaign).
+    name: "a property-less allOf branch whose additionalProperties rejects a written null",
+    enters: ["an optional property that admits null"],
+    paths: ["workflow"],
+    root: object([
+      required("b", {
+        kind: "union",
+        keyword: UNION_KEYWORDS.indexOf("allOf"),
+        branches: [
+          object([optional("c", nullable("type list", leaf("string")))]),
+          leaf("map of strings"),
+        ],
+      }),
+    ]),
+  },
+  {
+    // The branch's minProperties, a keyword the workflow path drops, rejects what dropping
+    // kind's null leaves, so the lowering keeps the null (seed 7 of the faithful campaign).
+    name: "an anyOf branch whose minProperties rejects what the null drop leaves",
+    enters: ["an optional property that rejects null"],
+    paths: ["workflow"],
+    root: object([
+      required("a", {
+        kind: "union",
+        keyword: UNION_KEYWORDS.indexOf("anyOf"),
+        branches: [object([optional("kind", leaf("string"))], { minProperties: true })],
+      }),
+    ]),
+  },
 ];
 
 /** The constructed histories of `shapes` on each of `paths`, entering the `states` they declare. */
@@ -3891,7 +4029,40 @@ const EVERY_KIND_ROOT = object(
   ],
   { extra: EXTRAS.indexOf("false") }
 );
-const HOST_VALUES: readonly { name: string; values: Json[]; enters?: string[] }[] = [
+/**
+ * A root whose allOf declares b again (so b's items sit in an allOf) and whose kind holds an anyOf
+ * inside an allOf: the host lowers through both.
+ */
+const ALL_OF_LOWERING_ROOT = object(
+  [
+    optional("b", {
+      kind: "array",
+      items: object([optional("id", leaf("string enum"))]),
+      bound: ARRAY_BOUNDS.indexOf("none"),
+    }),
+    optional("kind", {
+      kind: "union",
+      keyword: UNION_KEYWORDS.indexOf("allOf"),
+      branches: [
+        {
+          kind: "union",
+          keyword: UNION_KEYWORDS.indexOf("anyOf"),
+          branches: [
+            object([optional("a", leaf("bounded number"))], { minProperties: true }),
+            leaf("null"),
+          ],
+        },
+      ],
+    }),
+  ],
+  { allOf: true, allOfExtra: ALL_OF_EXTRAS.indexOf("the first property again, as true") }
+);
+const HOST_VALUES: readonly {
+  name: string;
+  values: Json[];
+  enters?: string[];
+  root?: ObjectSpec;
+}[] = [
   {
     name: "a value that breaks every kind of rule",
     // The second value: Ajv finds the other kind (minLength on b) before the type error on c.
@@ -3932,12 +4103,23 @@ const HOST_VALUES: readonly { name: string; values: Json[]; enters?: string[] }[
       { a: 3, c: "s" },
     ],
   },
+  {
+    // The null of an optional property declared in items or a branch that an allOf holds
+    // (seed 7 of the host check's campaign); the last value breaks an enum and a type.
+    name: "nulls to drop through an allOf",
+    root: ALL_OF_LOWERING_ROOT,
+    values: [
+      { b: [{ id: null }], m: "a" },
+      { kind: { a: null, x: "s" }, m: "a" },
+      { b: [{ id: "z" }], m: 3 },
+    ],
+  },
 ];
-const hostConstructed = HOST_VALUES.map(({ name, values, enters }) => ({
+const hostConstructed = HOST_VALUES.map(({ name, values, enters, root }) => ({
   name,
   enters: enters ?? HOST_STATES.slice(0, 2),
   build: (generated: HostHistory): HostHistory => ({
-    root: EVERY_KIND_ROOT,
+    root: root ?? EVERY_KIND_ROOT,
     seed: generated.seed,
     values,
   }),
