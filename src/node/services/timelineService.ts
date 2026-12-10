@@ -21,7 +21,6 @@ import {
 } from "@/common/orpc/schemas/timeline";
 import type { WorkspaceChatMessage } from "@/common/orpc/types";
 import type { MuxMessage, MuxToolPart } from "@/common/types/message";
-import { bashInput } from "@/common/utils/tools/bashInput";
 import type { WorkspaceSessionLocator } from "@/node/config";
 import type { HistoryService } from "@/node/services/historyService";
 import { log } from "@/node/services/log";
@@ -489,10 +488,7 @@ export class TimelineService implements TimelineRecorder {
   // Serialized tool payloads are unreadable in a preview card, so surface the human-readable
   // field the call was built around (a task title, a prompt) and show nothing otherwise.
   private toolPartText(part: MuxToolPart): string {
-    // A bash call is built around its display_name, which every stored bash input shape has in
-    // its internal view (a bash-only call stores it as description, a native call derives it).
-    const bashName = part.toolName === "bash" ? bashInput(part.input)?.display_name : undefined;
-    const fromInput = bashName ?? readPreviewText(part.input);
+    const fromInput = readPreviewText(part.input);
     if (fromInput !== "") {
       return fromInput;
     }
