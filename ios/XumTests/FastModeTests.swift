@@ -1,3 +1,4 @@
+import Foundation
 import Testing
 @testable import Xum
 
@@ -71,6 +72,94 @@ struct FastModeTests {
         #expect(FastMode.provider("xai:grok-code-fast-1", routing: routing(["xai": Self.configured])) == nil)
         let viaOpenRouter = routing(["xai": Self.configured, "openrouter": Self.configured], priority: ["openrouter", "direct"])
         #expect(FastMode.provider("xai:grok-4.7", routing: viaOpenRouter) == nil)
+    }
+
+    /// The composer's speed toggle (ThinkingSelector.tsx's Fast and Ultrafast rows): the shown
+    /// tier falls back to the provider's own preference until the chat picks one.
+    @Test func chatSpeedFallsBackToTheProviderPreference() {
+        // resolveChatServiceTier: the chat's own pick wins; a provider default fills the rest.
+        #expect(FastMode.shownTier("ultrafast", provider: .openai, providers: ["openai": ["serviceTier": "priority"]]) == "ultrafast")
+        #expect(FastMode.shownTier(nil, provider: .openai, providers: ["openai": ["serviceTier": "ultrafast"]]) == "ultrafast")
+        // Anthropic's speed preference is the provider-agnostic Fast tier.
+        #expect(FastMode.shownTier(nil, provider: .anthropic, providers: ["anthropic": ["speed": "fast"]]) == "priority")
+        #expect(FastMode.shownTier(nil, provider: .anthropic, providers: ["anthropic": ["speed": "standard"]]) == nil)
+        // Every other provider inherits its own shared tier preference, xAI's included.
+        #expect(FastMode.shownTier(nil, provider: .xai, providers: ["xai": ["serviceTier": "priority"]]) == "priority")
+        #expect(FastMode.shownTier("default", provider: .openai, providers: ["openai": ["serviceTier": "ultrafast"]]) == "default")
+    }
+
+    /// toggleServiceTier: tapping the shown tier again turns speed off, and must not re-inherit
+    /// a premium provider default.
+    @Test func chatSpeedToggleTurnsTheShownTierOff() {
+        #expect(FastMode.toggledTier(from: "priority", target: "priority") == "default")
+        #expect(FastMode.toggledTier(from: "ultrafast", target: "ultrafast") == "default")
+        #expect(FastMode.toggledTier(from: "ultrafast", target: "priority") == "priority")
+        #expect(FastMode.toggledTier(from: "priority", target: "ultrafast") == "ultrafast")
+        // An inherited provider default toggles off the same way.
+        #expect(FastMode.toggledTier(from: nil, target: "priority") == "priority")
+    }
+
+    /// The composer's speed props ChatView and NewChatView share: the route decides the rows and
+    /// Ultrafast, the shown tier fills the chat's pick with the provider's preference.
+    @Test func speedRowsWireThePopoverFromTheRouteAndTheChatTier() {
+        func rows(_ providers: JSONValue, chatTier: String?) -> FastMode.SpeedRows {
+            FastMode.SpeedRows(providers: providers, serverConfig: ["routePriority": .array(["direct"].map { .string($0) })],
+                               modelId: "openai:gpt-6.1-sol", chatTier: chatTier)
+        }
+        let openai = rows(["openai": Self.configured], chatTier: nil)
+        #expect(openai.provider == .openai)
+        #expect(openai.ultrafast)
+        #expect(openai.shownTier == nil)
+        // The chat's own pick wins; a chat with no pick inherits the provider's preference.
+        #expect(rows(["openai": Self.configured], chatTier: "ultrafast").shownTier == "ultrafast")
+        #expect(rows(["openai": Self.configured.mergePatched(with: ["serviceTier": "priority"])], chatTier: nil).shownTier == "priority")
+        // A route without speed hides the rows entirely.
+        let anthropicOnly = FastMode.SpeedRows(providers: ["anthropic": Self.configured], serverConfig: ["routePriority": .array(["direct"].map { .string($0) })],
+                                               modelId: "openai:gpt-6.1-sol", chatTier: "priority")
+        #expect(anthropicOnly.provider == nil && !anthropicOnly.ultrafast && anthropicOnly.shownTier == nil)
+        // Ultrafast on a chatCompletions wire: Fast rows stay, the Ultrafast row does not.
+        let chat = rows(["openai": Self.configured.mergePatched(with: ["wireFormat": "chatCompletions"])], chatTier: nil)
+        #expect(chat.provider == .openai && !chat.ultrafast)
+    }
+
+    /// aiSelectionIntent.ts: only a deliberate speed pick rides the send, and only while the
+    /// sent tier still equals it; the pick retiring (saved or changed) ends the intent.
+    @Test func aDeliberateSpeedPickRidesTheSendUntilItRetires() {
+        var pick = ComposerChoiceMemory.Choice(agent: "exec", model: "m", thinking: .high)
+        // An inherited tier is not a pick: no intent.
+        pick.selection.serviceTier = "priority"
+        #expect(FastMode.tierIntent(pick: pick, sentTier: "priority") == nil)
+
+        pick.tierPicked = true
+        #expect(FastMode.tierIntent(pick: pick, sentTier: "priority") == ["serviceTier": .bool(true)])
+        // The sent options must still carry the pick's tier.
+        #expect(FastMode.tierIntent(pick: pick, sentTier: "default") == nil)
+
+        // A retired pick (markSent saved it, or the saved settings changed) ends the intent.
+        #expect(FastMode.tierIntent(pick: nil, sentTier: "priority") == nil)
+    }
+
+    /// setWorkspaceServiceTier: a speed change while a turn runs nudges the active turn.
+    @Test func chatSpeedChangeWhileATurnRunsNudgesIt() async {
+        let server = FakeServer()
+        let s = ChatStore(workspaceId: "ws", client: APIClient(baseURL: URL(string: "http://127.0.0.1:1")!, token: "t"),
+                          call: { try await server.call($0, $1) })
+        s.setActiveTurnServiceTier("ultrafast")
+        for _ in 0..<20 { await Task.yield() }
+        #expect(server.procedures() == ["workspace/setActiveTurnServiceTier"])
+        #expect(server.bodies("workspace/setActiveTurnServiceTier").first?["workspaceId"]?.string == "ws")
+        #expect(server.bodies("workspace/setActiveTurnServiceTier").first?["serviceTier"]?.string == "ultrafast")
+    }
+
+    /// A failed nudge does not surface and does not discard the next-send pick (best effort).
+    @Test func chatSpeedNudgeFailureStaysQuiet() async {
+        let server = FakeServer()
+        server.failures["workspace/setActiveTurnServiceTier"] = APIError.http(500, "no")
+        let s = ChatStore(workspaceId: "ws", client: APIClient(baseURL: URL(string: "http://127.0.0.1:1")!, token: "t"),
+                          call: { try await server.call($0, $1) })
+        s.setActiveTurnServiceTier("priority")
+        for _ in 0..<20 { await Task.yield() }
+        #expect(server.procedures() == ["workspace/setActiveTurnServiceTier"])
     }
 
     @Test func settingsCardsOfferSpeedOnlyWhereItIsSent() {

@@ -501,7 +501,11 @@ struct ChatView: View {
 
     private func rememberPick() {
         settingsEdited = true
-        ComposerChoiceMemory.picks[workspaceId] = .init(agent: agent, model: pickedModel, thinking: thinking, selection: selection)
+        var pick = ComposerChoiceMemory.Choice(agent: agent, model: pickedModel, thinking: thinking, selection: selection)
+        // A deliberate speed pick stays the pending tier intent for the same agent; an agent
+        // switch re-resolves the selection from the saved bucket and starts without it.
+        if let old = ComposerChoiceMemory.picks[workspaceId], old.agent == agent { pick.tierPicked = old.tierPicked }
+        ComposerChoiceMemory.picks[workspaceId] = pick
     }
 
     /// The thinking level the server accepts for this model (ThinkingPolicy).
@@ -525,6 +529,29 @@ struct ChatView: View {
     /// The auto model routing experiment gates the picker's Auto row and the send's Auto flags.
     private var autoRoutingOn: Bool {
         model.serverConfig?["experiments"]?[Experiment.autoModelRouting]?.bool == true
+    }
+
+    /// The composer's speed wiring (FastMode.SpeedRows): which speed rows the popover shows and
+    /// the tier it marks, from the chat's own pick with the provider's preference filled in.
+    private var speedRows: FastMode.SpeedRows {
+        FastMode.SpeedRows(providers: model.providersConfig, serverConfig: model.serverConfig,
+                           modelId: modelId, chatTier: selection.serviceTier)
+    }
+
+    /// The pending deliberate speed pick's intent for the next send; nil once the pick retired
+    /// (the send's tier is saved, or the saved settings changed after it).
+    private var tierIntent: JSONValue? {
+        FastMode.tierIntent(pick: ComposerChoiceMemory.picks[workspaceId], sentTier: selectionOptions["serviceTier"]?.string)
+    }
+
+    /// A speed row tap: toggling the shown tier off saves "default", so an inherited premium
+    /// provider default does not come back, and a running turn gets the new tier right away.
+    private func pickSpeed(_ tier: String) {
+        let next = FastMode.toggledTier(from: speedRows.shownTier, target: tier)
+        selection.serviceTier = next
+        rememberPick()
+        ComposerChoiceMemory.picks[workspaceId]?.tierPicked = true
+        if let store, store.isStreaming { store.setActiveTurnServiceTier(next) }
     }
 
     // MARK: - Layout
@@ -1095,7 +1122,10 @@ struct ChatView: View {
                     onStop: { Task { try? await store.interrupt() } },
                     onCancelEdit: store.editing == nil ? nil : { store.cancelEdit() },
                     focusRequester: composerFocus,
-                    onContext: { openInfo() }
+                    onContext: { openInfo() },
+                    onPickSpeed: speedRows.provider == nil ? nil : { pickSpeed($0) },
+                    ultrafast: speedRows.ultrafast,
+                    shownTier: speedRows.shownTier
                 )
                 .task(id: FileCompletionTaskKey(server: model.servers.currentID, scope: fileScope, token: fileToken)) {
                     fileCompletions.setClient(model.servers.currentClient)
@@ -1361,8 +1391,10 @@ struct ChatView: View {
     }
 
     /// A message, a skill's message or a one-shot: the notes it takes are held until the backend settles it.
+    /// `aiSelectionIntent` is a deliberate pick captured before its send consumed it (ChatView's dispatch).
     private func sendMessage(_ store: ChatStore, typed: String, message: String? = nil, metadata: JSONValue?, attachments: [DraftAttachment],
-                             editReviews: [ReviewNote]?, dispatch: QueuedMessage.DispatchMode, oneShot: SlashCommands.OneShot? = nil) {
+                             editReviews: [ReviewNote]?, dispatch: QueuedMessage.DispatchMode, aiSelectionIntent: JSONValue? = nil,
+                             oneShot: SlashCommands.OneShot? = nil) {
         let restored = store.editing == nil && store.restoredReviews != nil
         let token = UUID()
         preparingSend = token
@@ -1372,7 +1404,8 @@ struct ChatView: View {
             holdSent(reviews, store, restored: restored)
             let sent = try? await store.send(typed, message: message, metadata: metadata, attachments: attachments, reviews: reviews.map(\.data),
                                              model: modelId, agentId: agent, thinking: effectiveThinking, dispatch: dispatch, oneShot: oneShot,
-                                             selection: selectionOptions, taken: release, settled: { await settleSent(reviews, store, restored: restored, accepted: $0) })
+                                             selection: selectionOptions, aiSelectionIntent: aiSelectionIntent,
+                                             taken: release, settled: { await settleSent(reviews, store, restored: restored, accepted: $0) })
             if sent != true { await settleSent(reviews, store, restored: restored, accepted: false) }
             release()
         }
@@ -1406,8 +1439,12 @@ struct ChatView: View {
         let inlineMetadata = InlineSkills.metadata(nil, adding: inline)
         switch SlashCommands.parse(text, skills: store.skills) {
         case nil:
+            // Captured before markPickSent: a re-pick equal to the saved settings retires the
+            // pick at once, and its deliberate intent must still ride the send (the web
+            // captures the intent before it consumes the pick).
+            let intent = tierIntent
             markPickSent()
-            sendMessage(store, typed: typed, metadata: inlineMetadata, attachments: attachments, editReviews: editReviews, dispatch: dispatch)
+            sendMessage(store, typed: typed, metadata: inlineMetadata, attachments: attachments, editReviews: editReviews, dispatch: dispatch, aiSelectionIntent: intent)
         case .clear? where store.editing != nil, .compact? where store.editing != nil:
             store.report("Cancel editing to run this command.")
         case .clear(let soft)?:
@@ -1426,8 +1463,11 @@ struct ChatView: View {
         case .skill(let skill, let message, let arguments)?:
             let metadata = InlineSkills.metadata(SlashCommands.skillMetadata(skill, rawCommand: StagedAttachmentNotice.append(text, attachments), arguments: arguments),
                                                  adding: inline)
+            // Same as a plain message: a slash-skill send consumes the pick, so its deliberate
+            // intent must ride it too or a later reawakening can overwrite the user's choice.
+            let intent = tierIntent
             markPickSent()
-            sendMessage(store, typed: typed, message: message, metadata: metadata, attachments: attachments, editReviews: editReviews, dispatch: dispatch)
+            sendMessage(store, typed: typed, message: message, metadata: metadata, attachments: attachments, editReviews: editReviews, dispatch: dispatch, aiSelectionIntent: intent)
         case .modelOneShot(let oneShot)?:
             // A send modifier, not a command: the store swaps in the one-shot model and level for
             // this message and leaves the composer's choices as they are.

@@ -46,12 +46,18 @@ enum ComposerChoiceMemory {
         var thinking: ThinkingLevel
         /// The resolved reasoning, speed and Auto choices under the picks.
         var selection = AgentDefaults.Selection()
+        /// A deliberate speed pick (a speed row tap) rides the next send's aiSelectionIntent
+        /// so the backend pins the tier on agent-task workspaces and a reawakening keeps it.
+        var tierPicked = false
         /// What a send with this pick carried, and the saved settings it was made over; nil while unsent.
         var sent: Sent?
 
         struct Sent: Equatable {
             var model: String
             var thinking: ThinkingLevel
+            /// What the send carried for speed; a speed-only pick must not retire until the
+            /// saved settings show it, or a matching send would revert the tier on failure.
+            var serviceTier: String?
             var savedBefore: JSONValue
         }
     }
@@ -63,7 +69,8 @@ enum ComposerChoiceMemory {
     static func markSent(_ workspaceId: String, pick: Choice?, model: String, thinking: ThinkingLevel,
                          agentId: String?, aiSettingsByAgent: JSONValue?) {
         guard let pick, picks[workspaceId] == pick else { return }
-        picks[workspaceId]?.sent = Choice.Sent(model: model, thinking: thinking, savedBefore: saved(agentId, aiSettingsByAgent))
+        picks[workspaceId]?.sent = Choice.Sent(model: model, thinking: thinking, serviceTier: pick.selection.serviceTier,
+                                               savedBefore: saved(agentId, aiSettingsByAgent))
         retireIfSaved(workspaceId, agentId: agentId, aiSettingsByAgent: aiSettingsByAgent)
     }
 
@@ -76,6 +83,7 @@ enum ComposerChoiceMemory {
         let bucket = aiSettingsByAgent?[pick.agent]
         let shown = agentId == pick.agent && bucket?["model"]?.string == sent.model
             && bucket?["thinkingLevel"]?.string == sent.thinking.rawValue
+            && bucket?["serviceTier"]?.string == sent.serviceTier
         guard shown || saved(agentId, aiSettingsByAgent) != sent.savedBefore else { return false }
         picks[workspaceId] = nil
         return true

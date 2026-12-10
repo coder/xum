@@ -185,6 +185,10 @@ actor DemoServer {
         // A question's answer also asks for these two; the demo's turn is still running, so
         // there is nothing to resume.
         case "workspace/setAutoRetryEnabled": return .success(["previousEnabled": true, "enabled": body?["enabled"] ?? true])
+        case "workspace/setActiveTurnServiceTier":
+            guard let id = body?["workspaceId"]?.string, let tier = body?["serviceTier"]?.string else { return .badRequest }
+            // Only a running turn accepts a nudge; the next send carries the pick either way.
+            return .success(["accepted": .bool(state.turns[id] != nil)])
         case "workspace/resumeStream": return .success(["started": false])
         case "drafts/get": return draftScope(body).map { .ok(state.draftView($0)) } ?? .badRequest
         case "drafts/update": return draftUpdate(body)
