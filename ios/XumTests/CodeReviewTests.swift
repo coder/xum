@@ -346,19 +346,22 @@ struct CodeReviewTests {
         let server = Server { procedure, body in
             guard procedure == "workspace/executeBash" else { return [:] }
             let script = body["script"]?.string ?? ""
-            // The list is stale (b before a); git's own order puts b last.
             if script.contains("--numstat") { return CodeReviewTests.bash("BASE abcdef1234\u{0}1\t1\tb.txt\u{0}1\t1\ta.txt\u{0}UNTRACKED\u{0}") }
-            return CodeReviewTests.bash((script.contains("-M -- 'a.txt'") ? a : b) + "\u{0}FILES\u{0}a.txt\u{0}b.txt\u{0}")
+            // Kept final newline (the demo server, or a script whose output goes on after the patch).
+            return CodeReviewTests.bash(script.contains("-M -- 'a.txt'") ? a : b)
         }
         let defaults = try #require(UserDefaults(suiteName: "CodeReviewTests-\(UUID().uuidString)"))
         defaults.set("main", forKey: "review.diffBase.w")
         let store = WorkspaceInfoStore(workspaceId: "w", client: client(server), defaults: defaults)
         await store.loadChanges()
         #expect(store.changes.map(\.path) == ["b.txt", "a.txt"])
-        // Expected ids from the web's parseDiff on a + b, the desktop Review panel's whole diff.
-        var ids: [[String]] = []
-        for file in store.changes { ids.append(ReviewDiff.parse(try await store.diff(file), path: file.path).map(\.id)) }
-        #expect(ids == [["hunk-3943c008"], ["hunk-747b3aa9"]])
+        // Expected ids from the web's parseDiff on a + b as executeBash returns it (no final
+        // newline), the desktop Review panel's whole diff; b is its last file.
+        var hunks: [[ReviewDiffHunk]] = []
+        for file in store.changes { hunks.append(ReviewDiff.parse(try await store.diff(file), path: file.path)) }
+        #expect(hunks.map { $0.map(\.id) } == [["hunk-5bd83cce"], ["hunk-747b3aa9"]])
+        // No empty context row from the final newline.
+        #expect(hunks.map { $0.map(\.lines.count) } == [[2], [3]])
     }
 
     /// A rename's diff names both paths, so git pairs them into one rename hunk as the web's whole diff does.
