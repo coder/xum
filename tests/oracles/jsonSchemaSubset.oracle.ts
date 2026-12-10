@@ -2352,6 +2352,28 @@ const SHAPES: readonly Shape[] = [
     paths: ["workflow"],
   },
   {
+    // The host's Ajv reads the null kept under __proto__ as an undeclared key, so it does not
+    // match the branch and the null that stands for the omitted `b` stays.
+    name: "a strict union branch whose optional __proto__ admits null",
+    enters: ["an optional property that admits null", "an optional prototype-named property"],
+    root: object([
+      required("a", {
+        kind: "union",
+        keyword: UNION_KEYWORDS.indexOf("anyOf"),
+        branches: [
+          object(
+            [
+              optional("__proto__", nullable("type list", leaf("string"))),
+              optional("b", leaf("string")),
+            ],
+            { extra: EXTRAS.indexOf("false") }
+          ),
+        ],
+      }),
+    ]),
+    paths: ["workflow"],
+  },
+  {
     // minProperties is dropped, so in what the provider schema accepts a null under the branch
     // still stands for an omission, though the branch itself rejects the object without it.
     name: "a union branch that only minProperties keeps from matching",
@@ -2879,11 +2901,19 @@ oracleProperty({
   model: (plan) =>
     plan.values.map((value, index) => {
       const lowered = lowerWorkflow(plan.schema, plan.lifted[index]);
+      // The lowering by S's own branches counts too: a branch whose kept __proto__ key the host
+      // reads as undeclared is one the host does not match, so its lowering stops short of it.
+      const keepsProtoKey = [
+        lowered,
+        lowerWorkflow(plan.schema, plan.lifted[index], asWritten),
+      ].some(
+        (lowering) => accepts(plan.schema, lowering) && !accepts(hostView(plan.schema), lowering)
+      );
       const outside =
         !accepts(hostView(plan.schema), roundTrip(plan.schema, value, false)) ||
         nullBreaksBranch(plan.schema, value, roundTrip, hostView) ||
         nullsEqualItems(plan.schema, value, roundTrip) ||
-        (accepts(plan.schema, lowered) && !accepts(hostView(plan.schema), lowered)) ||
+        keepsProtoKey ||
         comparesMethodKey(plan.schema, plan.lifted[index]);
       return outside ? null : [canonical(roundTrip(plan.schema, value)), canonical(lowered)];
     }),
