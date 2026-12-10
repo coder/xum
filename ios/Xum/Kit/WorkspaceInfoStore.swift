@@ -788,6 +788,10 @@ final class WorkspaceInfoStore {
     private(set) var branchesLoading = false
     private(set) var isSwitchingBranch = false
     private(set) var checkoutError: String?
+    /// The probe could not tell (a transient runtime/IPC failure, the web's `repoState` unknown):
+    /// the picker shows this instead of an empty repository. A definitive non-git answer is not
+    /// an error.
+    private(set) var branchError: String?
     /// Remotes whose branch list was fetched while this picker stayed open; a reopened picker
     /// clears it (the web resets its remote state when the popover closes).
     private var fetchedRemotes: Set<String> = []
@@ -815,11 +819,13 @@ final class WorkspaceInfoStore {
     /// One executeBash round trip with git's own success, output and error kept apart. nil is the
     /// runtime/IPC layer failing (a thrown call), the web's `result.success` false. A response
     /// without a `success` field is also a failure: only git's own answer says the command ran.
-    private func bashRaw(_ body: [String: JSONValue]) async -> (ok: Bool, output: String, error: String)? {
+    private func bashRaw(_ body: [String: JSONValue]) async -> (ok: Bool, output: String, error: String, transport: String?)? {
         let r: JSONValue
-        do { r = try await client.call("workspace/executeBash", .object(body)) } catch { return nil }
+        do { r = try await client.call("workspace/executeBash", .object(body)) } catch {
+            return (ok: false, output: "", error: "", transport: APIError.plainMessage(error) ?? error.localizedDescription)
+        }
         let result = r["data"] ?? r
-        return (result["success"]?.bool == true, result["output"]?.string ?? "", result["error"]?.string ?? "")
+        return (result["success"]?.bool == true, result["output"]?.string ?? "", result["error"]?.string ?? "", nil)
     }
 
     private func scriptBody(_ script: String, timeout: Double) -> [String: JSONValue] {
@@ -834,13 +840,23 @@ final class WorkspaceInfoStore {
 
     /// Explicit opens may wake a stopped runtime, so the probe distinguishes a definitive "not a
     /// git repository" from a transient failure (the web's repoState unknown keeps the old state).
-    /// Only the picker's open runs these commands: opening Workspace Info itself must not wake a
-    /// stopped container runtime (executeBash calls ensureReady), so the Branch row shows the
-    /// workspace's metadata name until then, like the web's overview row.
+    /// Waking is deliberate and matches the web BranchSelector, whose fetchLocalBranches runs on
+    /// the popover's open with no runtime check: a stopped devcontainer starts (executeBash calls
+    /// ensureReady) because the user asked for its branches, so this asks no
+    /// `workspace/getRuntimeStatuses` first. Only the picker's open runs these commands: opening
+    /// Workspace Info itself must not wake the runtime, so the Branch row shows the workspace's
+    /// metadata name until then, like the web's overview row.
     func loadBranches() async {
         branchesLoading = true
         defer { branchesLoading = false }
         guard let probe = await bashRaw(scriptBody("git rev-parse --is-inside-work-tree", timeout: 5)) else { return }
+        if let transport = probe.transport {
+            // The probe's answer is unknown, not that the workspace has no branches: keep the
+            // old lists and say why, like the web keeps its state on a failed probe.
+            branchError = "Could not check the repository" + (transport.isEmpty ? "." : ": \(transport)")
+            return
+        }
+        branchError = nil
         if probe.ok && probe.output.trimmingCharacters(in: .whitespacesAndNewlines) == "true" {
             branchIsGit = true
         } else if "\(probe.error)\n\(probe.output)".lowercased().contains("not a git repository") {
@@ -912,8 +928,12 @@ final class WorkspaceInfoStore {
             await branches
         } else {
             if let r {
-                let text = r.output.trimmingCharacters(in: .whitespacesAndNewlines)
-                checkoutError = !text.isEmpty ? text : (r.error.isEmpty ? "Checkout failed" : r.error)
+                if let transport = r.transport {
+                    checkoutError = "Checkout failed" + (transport.isEmpty ? "." : ": \(transport)")
+                } else {
+                    let text = r.output.trimmingCharacters(in: .whitespacesAndNewlines)
+                    checkoutError = !text.isEmpty ? text : (r.error.isEmpty ? "Checkout failed" : r.error)
+                }
             } else {
                 checkoutError = "Checkout failed"
             }

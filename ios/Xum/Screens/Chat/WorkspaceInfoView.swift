@@ -1625,6 +1625,13 @@ private struct BranchPickerView: View {
         VStack(alignment: .leading, spacing: 0) {
             if store.branchesLoading && store.localBranches.count <= 1 {
                 HStack { Spacer(); ProgressView().controlSize(.small); Spacer() }.padding(.vertical, 12)
+            } else if let error = store.branchError, store.localBranches.isEmpty {
+                // A probe that cannot tell is not an empty repository: say why instead.
+                Text(error)
+                    .textStyle(.caption)
+                    .foregroundStyle(XumColor.destructive)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 12)
             } else if filteredLocals.isEmpty {
                 Text("No matching branches")
                     .textStyle(.caption)

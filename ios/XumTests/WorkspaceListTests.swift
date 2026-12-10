@@ -365,3 +365,156 @@ struct WorkspaceListTests {
         #expect(NewChatView.orderedBranches(["branches": [["name": "a"]], "recommendedTrunk": "gone"]) == ["a"])
     }
 }
+
+/// Answers `workspace/getRuntimeStatuses` from `statuses` and every executeBash with the
+/// `diff` line, recording what ran: the list's diff badges must not wake stopped runtimes.
+@MainActor
+private final class DiffStatsServer {
+    var statuses: [String: String]
+    var diff = "3 0"
+    /// Runs while getRuntimeStatuses is answered, before its response returns: a test can apply
+    /// a metadata event mid-probe to reach the race the gate must cover.
+    var onProbe: (() -> Void)?
+    private(set) var calls: [(procedure: String, body: JSONValue?)] = []
+
+    init(statuses: [String: String]) { self.statuses = statuses }
+
+    func reply(_ req: URLRequest) async throws -> (Data, URLResponse) {
+        let procedure = String((req.url?.path() ?? "").split(separator: "/api/").last ?? "")
+        let body = JSONValue.parse(req.httpBody ?? Data()) ?? .null
+        calls.append((procedure, body))
+        let json: String
+        switch procedure {
+        case "workspace/getRuntimeStatuses":
+            onProbe?()
+            let ids = (body["workspaceIds"]?.array ?? []).compactMap(\.string)
+            let statusesJSON = JSONValue.object(["success": .bool(true), "data": .object(ids.reduce(into: [:]) { $0[$1] = .string(statuses[$1] ?? "unknown") })])
+            json = String(decoding: (try? JSONEncoder().encode(statusesJSON)) ?? Data("{}".utf8), as: UTF8.self)
+        case "workspace/executeBash":
+            json = String(decoding: (try? JSONEncoder().encode(JSONValue.object([
+                "success": .bool(true),
+                "data": .object(["success": .bool(true), "output": .string(diff)]),
+            ]))) ?? Data("{}".utf8), as: UTF8.self)
+        default:
+            json = String(decoding: (try? JSONEncoder().encode(JSONValue.object(["success": .bool(true), "data": .array([])]))) ?? Data("{}".utf8), as: UTF8.self)
+        }
+        return (Data(json.utf8), HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!)
+    }
+
+    func bodies(_ procedure: String) -> [JSONValue] { calls.filter { $0.procedure == procedure }.compactMap(\.body) }
+    func executeBashIds() -> [String] {
+        bodies("workspace/executeBash").compactMap { $0["workspaceId"]?.string }
+    }
+}
+
+@MainActor
+struct WorkspaceListDiffStatsTests {
+    private func devcontainerJSON(_ id: String) -> JSONValue {
+        .object(workspaceJSON(id).object!.merging(["runtimeConfig": ["type": "devcontainer"]]) { a, _ in a })
+    }
+
+    private func store(_ server: DiffStatsServer, _ ws: [JSONValue]) -> WorkspaceListStore {
+        let client = APIClient(baseURL: URL(string: "http://127.0.0.1:9/")!, credential: nil, transport: HTTPTransport { try await server.reply($0) })
+        let s = WorkspaceListStore(client: client, defaults: UserDefaults(suiteName: "test.\(UUID().uuidString)")!)
+        ws.compactMap(Workspace.init(json:)).forEach(s.upsert)
+        return s
+    }
+
+    /// Issue #8499: the list's passive diff badges run executeBash (ensureReady) and can wake a
+    /// stopped runtime. Like the web's canRunPassiveRuntimeCommand, a devcontainer that is not
+    /// running gets no command and keeps its last badge.
+    @Test func aStoppedDevcontainerGetsNoExecuteBashOnListOpen() async throws {
+        let server = DiffStatsServer(statuses: ["dc1": "stopped"])
+        let s = store(server, [devcontainerJSON("dc1"), workspaceJSON("local1")])
+        await s.refreshDiffStats()
+        #expect(server.executeBashIds() == ["local1"])
+        #expect(server.bodies("workspace/getRuntimeStatuses") == [["workspaceIds": ["dc1"]]])
+        #expect(s.diffStats["dc1"] == nil)
+        #expect(s.diffStats["local1"].map { [$0.added, $0.removed] } == [3, 0])
+    }
+
+    @Test func aRunningDevcontainerGetsItsBadgeLikeAnyWorkspace() async throws {
+        let server = DiffStatsServer(statuses: ["dc1": "running"])
+        let s = store(server, [devcontainerJSON("dc1")])
+        await s.refreshDiffStats()
+        #expect(server.executeBashIds() == ["dc1"])
+        #expect(s.diffStats["dc1"].map { [$0.added, $0.removed] } == [3, 0])
+    }
+
+    /// Gating means no fresh snapshot, not that the last known badge became invalid.
+    @Test func aGatedDevcontainerKeepsItsLastBadge() async throws {
+        let server = DiffStatsServer(statuses: ["dc1": "running"])
+        let s = store(server, [devcontainerJSON("dc1")])
+        await s.refreshDiffStats()
+        server.statuses["dc1"] = "stopped"
+        server.diff = "9 1"
+        await s.refreshDiffStats()
+        #expect(s.diffStats["dc1"].map { [$0.added, $0.removed] } == [3, 0])
+        // Once the runtime runs again, the next refresh picks the badge back up.
+        server.statuses["dc1"] = "running"
+        await s.refreshDiffStats()
+        #expect(s.diffStats["dc1"].map { [$0.added, $0.removed] } == [9, 1])
+    }
+
+    /// Launching or resuming a task starts a stopped devcontainer (the web RuntimeStatusStore's
+    /// signal): the metadata event alone re-probes the runtime and the badge, no list refresh.
+    @Test func aTaskStatusChangeReprobesAGatedDevcontainerWithoutARefresh() async throws {
+        let server = DiffStatsServer(statuses: ["dc1": "stopped"])
+        let s = store(server, [devcontainerJSON("dc1")])
+        await s.refreshDiffStats()
+        #expect(s.diffStats["dc1"] == nil)
+        server.statuses["dc1"] = "running"
+        server.diff = "7 2"
+        s.applyMetadata(.object([
+            "workspaceId": .string("dc1"),
+            "metadata": .object(devcontainerJSON("dc1").object!.merging(["taskStatus": "running"]) { _, new in new }),
+        ]))
+        for _ in 0..<1000 where s.diffStats["dc1"] == nil { await Task.yield() }
+        #expect(s.diffStats["dc1"].map { [$0.added, $0.removed] } == [7, 2])
+    }
+
+    /// Issue #8512: launching the list refreshes twice at once (the list's start and the server
+    /// turning connected). The refreshes share one runtime probe and one round of diff commands.
+    @Test func overlappingRefreshesShareOneProbeAndOneRoundOfCommands() async throws {
+        let server = DiffStatsServer(statuses: ["dc1": "running"])
+        let s = store(server, [devcontainerJSON("dc1"), workspaceJSON("local1")])
+        async let first: Void = s.refreshDiffStats()
+        async let second: Void = s.refreshDiffStats()
+        _ = await (first, second)
+        #expect(server.bodies("workspace/getRuntimeStatuses").count == 1)
+        #expect(server.executeBashIds().sorted() == ["dc1", "local1"])
+        // A refresh after that one ended probes again.
+        await s.refreshDiffStats()
+        #expect(server.bodies("workspace/getRuntimeStatuses").count == 2)
+    }
+
+    /// A task status change during a probe may have started the runtime after the probe read it:
+    /// the re-probe it asks for runs once that probe ends, not folded into it.
+    @Test func aTaskStatusChangeDuringAProbeProbesAgainAfterIt() async throws {
+        let server = DiffStatsServer(statuses: ["dc1": "stopped"])
+        let s = store(server, [devcontainerJSON("dc1")])
+        server.onProbe = {
+            // This probe still answers stopped; the runtime runs by the next one.
+            server.onProbe = { server.statuses["dc1"] = "running" }
+            s.applyMetadata(.object([
+                "workspaceId": .string("dc1"),
+                "metadata": .object(devcontainerJSON("dc1").object!.merging(["taskStatus": "running"]) { _, new in new }),
+            ]))
+        }
+        await s.refreshDiffStats()
+        for _ in 0..<1000 where s.diffStats["dc1"] == nil { await Task.yield() }
+        #expect(server.bodies("workspace/getRuntimeStatuses").count == 2)
+        #expect(s.diffStats["dc1"].map { [$0.added, $0.removed] } == [3, 0])
+    }
+
+    /// A devcontainer that joins the list while the runtime probe is in flight was never probed:
+    /// it must get no executeBash until a later refresh answers its status (no wake on suspicion).
+    @Test func aDevcontainerAddedDuringTheProbeGetsNoUnprobedExecuteBash() async throws {
+        let server = DiffStatsServer(statuses: ["dc1": "running"])
+        let s = store(server, [devcontainerJSON("dc1")])
+        server.onProbe = { s.applyMetadata(.object(["workspaceId": .string("late"), "metadata": devcontainerJSON("late")])) }
+        await s.refreshDiffStats()
+        #expect(server.executeBashIds() == ["dc1"])
+        #expect(s.diffStats["late"] == nil)
+    }
+}

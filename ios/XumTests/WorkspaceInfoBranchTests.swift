@@ -20,9 +20,15 @@ struct WorkspaceInfoBranchTests {
         var failListing = false
         /// The workspace checkout is not inside a git repository.
         var nonGit = false
+        /// The repo probe fails inconclusively (HTTP 500), like a stopped runtime's executeBash.
+        var transientProbeFailure = false
+
+        /// Every procedure called, in order.
+        private(set) var procedures: [String] = []
 
         func reply(_ req: URLRequest) async throws -> (Data, URLResponse) {
             let path = req.url?.path() ?? ""
+            lock.withLock { procedures.append(String(path.dropFirst("/api/".count))) }
             guard path.hasSuffix("executeBash") else {
                 return (Data("{}".utf8), HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!)
             }
@@ -31,6 +37,9 @@ struct WorkspaceInfoBranchTests {
             let script = body["script"] as? String ?? ""
             let command = body["command"] as? String ?? ""
             let args = (body["args"] as? [Any])?.compactMap { $0 as? String } ?? []
+            if transientProbeFailure, script.contains("is-inside-work-tree") {
+                return (Data("{}".utf8), HTTPURLResponse(url: req.url!, statusCode: 500, httpVersion: nil, headerFields: nil)!)
+            }
             func ok(_ out: String) -> Data {
                 try! JSONSerialization.data(withJSONObject: ["success": true, "output": out])
             }
@@ -74,6 +83,21 @@ struct WorkspaceInfoBranchTests {
     private func store(_ server: Server) -> WorkspaceInfoStore {
         let client = APIClient(baseURL: URL(string: "http://127.0.0.1:9/")!, credential: nil, transport: HTTPTransport { try await server.reply($0) })
         return WorkspaceInfoStore(workspaceId: "w", client: client)
+    }
+
+    /// Issue #8512: the web BranchSelector lets an explicit open wake a stopped runtime (its
+    /// fetchLocalBranches runs executeBash with no runtime check), so opening the picker on a
+    /// stopped devcontainer runs the repo probe without asking for the runtime status first.
+    /// Opening Workspace Info itself runs no command, so only the picker can wake it.
+    @Test func onlyOpeningThePickerRunsCommandsOnAStoppedDevcontainer() async throws {
+        let server = Server()
+        let s = store(server)
+        await WorkspaceInfoView.refresh(.stats, visible: WorkspaceInfoView.visibleTabs(memoryOn: false), store: s, consolidationOn: false)
+        #expect(!server.procedures.contains("workspace/executeBash"))
+        await s.openBranchPicker()
+        #expect(server.procedures.filter { $0 == "workspace/executeBash" }.count == 4)
+        #expect(!server.procedures.contains("workspace/getRuntimeStatuses"))
+        #expect(s.branch == "main")
     }
 
     @Test func loadBranchesFetchesTheCurrentBranchListAndRemotesLikeTheWeb() async throws {
@@ -246,5 +270,17 @@ struct WorkspaceInfoBranchTests {
         // An already fetched remote is not refetched while the picker stays open.
         await s.loadRemoteBranches("origin")
         #expect(server.bodies.filter { (($0["args"] as? [Any])?.first as? String) == "for-each-ref" }.count == 1)
+    }
+
+    /// A transient failure (runtime not ready, IPC loss) is not an empty repository: the probe's
+    /// unknown answer keeps the old state like the web (repoState unknown), and the picker shows
+    /// the failure instead of "No matching branches", which reads like an empty repository.
+    @Test func aFailedRepoProbeShowsAnErrorNotAnEmptyRepository() async throws {
+        let server = Server()
+        server.transientProbeFailure = true
+        let s = store(server)
+        await s.openBranchPicker()
+        #expect(s.branchIsGit == nil)
+        #expect(s.branchError != nil)
     }
 }
