@@ -375,13 +375,11 @@ final class WorkspaceInfoStore {
                                          modified: Date(timeIntervalSince1970: (e["modifiedMs"]?.double ?? 0) / 1000))
                 }
             }
-        } catch APIError.http(_, let body) {
-            let message = JSONValue.parse(Data(body.utf8))?["message"]?.string ?? body
+        } catch {
+            let message = APIError.plainMessage(error) ?? error.localizedDescription
             artifactsUnavailable = message == "Artifacts are disabled"
                 ? "Artifacts are turned off on this server. Turn on the Artifacts experiment in Xum's Settings → Experiments."
                 : message
-        } catch {
-            artifactsUnavailable = error.localizedDescription
         }
         artifactsLoaded = true
     }
