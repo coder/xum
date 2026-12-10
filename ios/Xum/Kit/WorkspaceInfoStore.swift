@@ -140,41 +140,6 @@ struct CacheHealth: Hashable, Sendable {
     }
 }
 
-/// Response timing (`workspace.stats.subscribe`): the last request and session totals.
-struct TimingStats: Hashable, Sendable {
-    struct Request: Hashable, Sendable {
-        var model: String?
-        var totalMs: Double
-        var ttftMs: Double?
-        var toolMs: Double
-        var modelMs: Double
-        var streamingMs: Double
-        var outputTokens: Int
-        var tokensPerSecond: Double? { streamingMs > 0 && outputTokens > 0 ? Double(outputTokens) / (streamingMs / 1000) : nil }
-    }
-    var last: Request?
-    var responses: Int
-    var sessionMs: Double
-    var sessionToolMs: Double
-    var avgTtftMs: Double?
-    var sessionOutputTokens: Int
-
-    init(json j: JSONValue) {
-        if let r = j["lastRequest"], !r.isNull {
-            last = Request(model: r["model"]?.string, totalMs: r["totalDurationMs"]?.double ?? 0, ttftMs: r["ttftMs"]?.double,
-                           toolMs: r["toolExecutionMs"]?.double ?? 0, modelMs: r["modelTimeMs"]?.double ?? 0,
-                           streamingMs: r["streamingMs"]?.double ?? 0, outputTokens: r["outputTokens"]?.int ?? 0)
-        }
-        let s = j["session"]
-        responses = s?["responseCount"]?.int ?? 0
-        sessionMs = s?["totalDurationMs"]?.double ?? 0
-        sessionToolMs = s?["totalToolExecutionMs"]?.double ?? 0
-        let ttftCount = s?["ttftCount"]?.double ?? 0
-        avgTtftMs = ttftCount > 0 ? (s?["totalTtftMs"]?.double ?? 0) / ttftCount : nil
-        sessionOutputTokens = s?["totalOutputTokens"]?.int ?? 0
-    }
-}
-
 /// A file the Artifacts tab lists: a workspace artifact, a pinned checkout file, or a read-only
 /// shelf copy (the web's selection scopes "artifact", "pinned" and "shelf").
 struct ArtifactEntry: Identifiable, Hashable, Sendable {
@@ -234,7 +199,9 @@ final class WorkspaceInfoStore {
     private(set) var contextTokens: Int?
     private(set) var contextModel: String?
     private(set) var usageLoaded = false
-    private(set) var timing: TimingStats?
+    private(set) var timing: WorkspaceStats?
+    private(set) var clearingStats = false
+    private(set) var clearStatsError: String?
     /// Ledger and sub-agent buckets stay separate parts, so an unpriced bucket that wrote
     /// nothing cannot hide a known rewrite cost.
     private var cacheParts: [ModelUsage] = []
@@ -387,11 +354,24 @@ final class WorkspaceInfoStore {
             do {
                 for try await ev in client.subscribe("workspace/stats/subscribe", ws) {
                     backoff = 1
-                    timing = TimingStats(json: ev)
+                    timing = WorkspaceStats(json: ev)
                 }
             } catch {}
             try? await Task.sleep(nanoseconds: backoff * 1_000_000_000)
             backoff = min(backoff * 2, 15)
+        }
+    }
+
+    /// The Timing panel's Clear stats (`workspace.stats.clear`): the next snapshot shows the reset.
+    func clearStats() async {
+        guard !clearingStats else { return }
+        clearingStats = true
+        clearStatsError = nil
+        defer { clearingStats = false }
+        do {
+            _ = try await client.call("workspace/stats/clear", ws)
+        } catch {
+            clearStatsError = "Failed to clear stats. Please try again."
         }
     }
 
