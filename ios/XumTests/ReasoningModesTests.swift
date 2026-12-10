@@ -26,6 +26,31 @@ struct ReasoningModesTests {
         base.mergePatched(with: [key: patch])
     }
 
+/// The composer's Pro row wiring (ThinkingSelector.tsx's Pro row): the route decides whether the
+/// row shows, the chat's own reasoning mode is what it marks, and tapping the shown mode again
+/// saves standard (toggleReasoningModeFromPalette).
+struct ReasoningModesProRowTests {
+    private let routingConfig: JSONValue = ["routePriority": .array(["direct"].map { .string($0) })]
+
+    private func rows(_ modelId: String, mode: String) -> ReasoningModes.ProRows {
+        ReasoningModes.ProRows(providers: ["openai": ["apiKeySet": true, "isEnabled": true, "isConfigured": true]],
+                               serverConfig: routingConfig, modelId: modelId, chatMode: mode)
+    }
+
+    @Test func theProRowFollowsTheRouteAndMarksTheChatMode() {
+        #expect(rows("openai:gpt-6.2-sol", mode: "standard").available)
+        #expect(rows("openai:gpt-6.2-sol", mode: "standard").shownMode == "standard")
+        #expect(rows("openai:gpt-6.2-sol", mode: "pro").shownMode == "pro")
+        #expect(!rows("anthropic:claude-opus-5-5", mode: "standard").available,
+                "a non-OpenAI route cannot send Pro")
+    }
+
+    @Test func tappingTheShownProModeSavesStandard() {
+        #expect(ReasoningModes.toggledMode(from: "standard", target: "pro") == "pro")
+        #expect(ReasoningModes.toggledMode(from: "pro", target: "pro") == "standard")
+    }
+}
+
     @Test func cyberMapsOnlyTheDaybreakModelIdsOnDirectResponses() {
         for model in [" openai:gpt-6.1-sol ", "openai:gpt-6.1-sol", "openai:gpt-6-astra"] {
             #expect(ReasoningModes.cyberAccessProgram(model, routing: routing()) == "daybreak_blue")
