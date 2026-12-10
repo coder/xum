@@ -5,7 +5,12 @@ import type {
   PermissionOption,
   RequestPermissionOutcome,
 } from "@agentclientprotocol/sdk";
-import { BASH_DEFAULT_TIMEOUT_SECS } from "@/common/constants/toolLimits";
+import type { BashToolArgs } from "@/common/types/tools";
+import {
+  bashForegroundDeadlineSecs,
+  bashInput,
+  bashStartsInBackground,
+} from "@/common/utils/tools/bashInput";
 import type { RuntimeMode } from "@/common/types/runtime";
 import { validateFileSize } from "@/node/services/tools/fileCommon";
 import { handleStringReplace } from "@/node/services/tools/file_edit_replace_shared";
@@ -26,6 +31,7 @@ interface SessionRouting {
 }
 
 type DelegatedTerminalHandle = Awaited<ReturnType<AgentSideConnection["createTerminal"]>>;
+type DelegatedTerminalExitStatus = Awaited<ReturnType<DelegatedTerminalHandle["waitForExit"]>>;
 
 class TerminalWaitTimeoutError extends Error {
   readonly timeoutSecs: number;
@@ -219,38 +225,31 @@ export class ToolRouter {
 
     if (isTerminalTool(normalizedToolName)) {
       const startedAt = Date.now();
-      // Only bash has a timeout_secs, so only bash can omit one.
-      const isBash = normalizedToolName === "bash";
-      const bashTimeoutSecs = isBash
-        ? getOptionalNumber(params, "timeout_secs", toolName)
-        : undefined;
-      const foregroundWaitSecs = delegatedForegroundWaitSecs(isBash, bashTimeoutSecs);
-      const runInBackground =
-        isBash && (getOptionalBoolean(params, "run_in_background", toolName) ?? false);
 
       try {
+        const bash = normalizedToolName === "bash" ? requireBashInput(params, toolName) : null;
+        const run = delegatedTerminalRun(bash);
         const terminal = await this.connection.createTerminal(
-          this.buildCreateTerminalRequest(sessionId, params, toolName)
+          this.buildCreateTerminalRequest(sessionId, params, toolName, bash)
         );
         const processId = terminal.id.trim();
         assert(processId.length > 0, "delegateToEditor: terminal id must be non-empty");
 
-        if (runInBackground) {
-          detachBackgroundTerminal(terminal, bashTimeoutSecs);
-          return {
-            success: true,
-            output: `Background process started with ID: ${processId}`,
-            exitCode: 0,
-            wall_duration_ms: Date.now() - startedAt,
-            note: "ACP delegated background terminals cannot be managed via task_await/task_stop yet.",
-          };
+        if (run.startsInBackground) {
+          detachBackgroundTerminal(terminal, run.killAfterSecs);
+          return backgroundTerminalResult(processId, startedAt);
         }
+        // A bash-only call still running after async_after_ms moves to the background.
+        const exitedEarly = await exitWithinOrDetach(terminal, run.backgroundAfterMs);
+        if (exitedEarly === null) return backgroundTerminalResult(processId, startedAt);
 
         await using foregroundTerminal = terminal;
 
-        let exitStatus: Awaited<ReturnType<DelegatedTerminalHandle["waitForExit"]>>;
+        let exitStatus: DelegatedTerminalExitStatus;
         try {
-          exitStatus = await waitForTerminalExitWithTimeout(foregroundTerminal, foregroundWaitSecs);
+          exitStatus =
+            exitedEarly ??
+            (await waitForTerminalExitWithTimeout(foregroundTerminal, run.killAfterSecs));
         } catch (error) {
           if (!(error instanceof TerminalWaitTimeoutError)) {
             throw error;
@@ -533,7 +532,8 @@ export class ToolRouter {
   private buildCreateTerminalRequest(
     sessionId: string,
     params: Record<string, unknown>,
-    toolName: string
+    toolName: string,
+    bash: BashToolArgs | null
   ): {
     sessionId: string;
     command: string;
@@ -542,8 +542,8 @@ export class ToolRouter {
     env?: EnvVariable[];
     outputByteLimit?: number;
   } {
-    if (normalizeToolName(toolName) === "bash") {
-      const script = getScriptFromParams(params, toolName);
+    if (bash !== null) {
+      const script = bash.script;
       const cwd = getOptionalString(params, "cwd", toolName);
       const outputByteLimit = getOptionalNumber(params, "outputByteLimit", toolName);
       const env = getOptionalEnvVariables(params, "env", toolName);
@@ -616,18 +616,13 @@ function isFileEditInsertTool(normalizedToolName: string): boolean {
   return FILE_EDIT_INSERT_TOOL_NAMES.has(normalizedToolName);
 }
 
-function getScriptFromParams(params: Record<string, unknown>, toolName: string): string {
-  const scriptValue = params.script;
-  if (typeof scriptValue === "string" && scriptValue.trim().length > 0) {
-    return scriptValue;
+/** The internal view of a delegated bash call, in any stored input shape bashInput reads. */
+function requireBashInput(params: Record<string, unknown>, toolName: string): BashToolArgs {
+  const bash = bashInput(params);
+  if (bash === null || bash.script.trim().length === 0) {
+    throw new Error(`ToolRouter: ${toolName} requires a non-empty script or command parameter`);
   }
-
-  const commandValue = params.command;
-  if (typeof commandValue === "string" && commandValue.trim().length > 0) {
-    return commandValue;
-  }
-
-  throw new Error(`ToolRouter: ${toolName} requires a non-empty script or command parameter`);
+  return bash;
 }
 
 function getRequiredString(params: Record<string, unknown>, key: string, toolName: string): string {
@@ -667,23 +662,6 @@ function getOptionalNumber(
       `ToolRouter: ${toolName} parameter '${key}' must be a finite number when provided`
     );
   }
-  return value;
-}
-
-function getOptionalBoolean(
-  params: Record<string, unknown>,
-  key: string,
-  toolName: string
-): boolean | undefined {
-  const value = params[key];
-  if (value == null) {
-    return undefined;
-  }
-
-  if (typeof value !== "boolean") {
-    throw new Error(`ToolRouter: ${toolName} parameter '${key}' must be a boolean when provided`);
-  }
-
   return value;
 }
 
@@ -826,23 +804,75 @@ function buildBashTimeoutErrorMessage(timeoutSecs: number): string {
   return `Command exceeded timeout of ${timeoutSecs} seconds. You can increase the timeout by setting the \`timeout_secs\` parameter on the tool call. Do not use the \`timeout\` bash command to increase the timeout.`;
 }
 
+/** How a delegated terminal call runs. */
+interface DelegatedTerminalRun {
+  startsInBackground: boolean;
+  /** When the terminal is killed: the foreground wait's deadline, or a background terminal's lifetime. */
+  killAfterSecs: number | undefined;
+  /** A bash-only call's foreground wait, after which it moves to the background instead. */
+  backgroundAfterMs: number | undefined;
+}
+
 /**
- * Foreground wait deadline for a delegated terminal. Bash carries an optional timeout_secs and an
- * omitted one gets the shared bash deadline, so a hung command cannot block the turn without end; a
- * terminal tool without that field keeps being waited on until it exits. A background terminal is
- * bound by neither.
+ * A flat bash call waits up to its timeout_secs, with the shared bash default, so a hung command
+ * cannot block the turn without end; in the background, timeout_secs bounds its life. A bash-only
+ * call has no kill deadline: it moves to the background after async_after_ms (0 starts it there).
+ * A terminal tool other than bash is waited on until it exits.
  */
-function delegatedForegroundWaitSecs(
-  isBash: boolean,
-  requestedSecs: number | undefined
-): number | undefined {
-  return isBash ? (requestedSecs ?? BASH_DEFAULT_TIMEOUT_SECS) : requestedSecs;
+function delegatedTerminalRun(bash: BashToolArgs | null): DelegatedTerminalRun {
+  if (bash === null) {
+    return { startsInBackground: false, killAfterSecs: undefined, backgroundAfterMs: undefined };
+  }
+  if (bashStartsInBackground(bash)) {
+    return {
+      startsInBackground: true,
+      killAfterSecs: bash.timeout_secs ?? undefined,
+      backgroundAfterMs: undefined,
+    };
+  }
+  return {
+    startsInBackground: false,
+    killAfterSecs: bashForegroundDeadlineSecs(bash),
+    backgroundAfterMs: bash.async_after_ms ?? undefined,
+  };
+}
+
+function backgroundTerminalResult(processId: string, startedAt: number) {
+  return {
+    success: true,
+    output: `Background process started with ID: ${processId}`,
+    exitCode: 0,
+    wall_duration_ms: Date.now() - startedAt,
+    note: "ACP delegated background terminals cannot be managed via task_await/task_stop yet.",
+  };
+}
+
+/**
+ * The exit status of a terminal that exits within `ms`; null once it outlives `ms`, when it
+ * moves to the background (detached, released on exit); undefined with no `ms` to wait. A failed
+ * wait releases the terminal.
+ */
+async function exitWithinOrDetach(
+  terminal: DelegatedTerminalHandle,
+  ms: number | undefined
+): Promise<DelegatedTerminalExitStatus | null | undefined> {
+  if (ms === undefined) return undefined;
+  try {
+    return await waitForTerminalExitWithTimeout(terminal, ms / 1000);
+  } catch (error) {
+    if (error instanceof TerminalWaitTimeoutError) {
+      detachBackgroundTerminal(terminal, undefined);
+      return null;
+    }
+    await safeReleaseTerminal(terminal);
+    throw error;
+  }
 }
 
 async function waitForTerminalExitWithTimeout(
   terminal: DelegatedTerminalHandle,
   timeoutSecs: number | undefined
-): Promise<Awaited<ReturnType<DelegatedTerminalHandle["waitForExit"]>>> {
+): Promise<DelegatedTerminalExitStatus> {
   if (timeoutSecs == null) {
     return terminal.waitForExit();
   }
