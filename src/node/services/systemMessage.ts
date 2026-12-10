@@ -791,6 +791,24 @@ function buildInstructionBlocks(
   );
 }
 
+/** The prelude, the memory section and the environment: the start of every system message. */
+function buildPromptHead(
+  metadata: WorkspaceMetadata,
+  workspacePath: string,
+  options: BuildSystemMessageFromSourcesOptions | undefined
+): string {
+  // Legacy workspaces without runtimeConfig are local.
+  const runtimeType = metadata.runtimeConfig?.type ?? "local";
+  const environment = buildEnvironmentContext(
+    workspacePath,
+    runtimeType,
+    metadata.bestOf,
+    options?.scratchDirSet === true,
+    isSshSharedProjectDirRuntime(metadata.runtimeConfig)
+  );
+  return `${PRELUDE.trim()}\n\n${buildMemorySection(options?.memory ?? "off")}\n${environment}`;
+}
+
 /**
  * Builds a system message for the AI model by combining instruction sources.
  *
@@ -833,17 +851,7 @@ export function buildSystemMessageFromSources(
   if (!metadata) throw new Error("Invalid workspace metadata: metadata is required");
   if (!workspacePath) throw new Error("Invalid workspace path: workspacePath is required");
 
-  // Read instruction sets
-  // Get runtime type from metadata (defaults to "local" for legacy workspaces without runtimeConfig)
-  const runtimeType = metadata.runtimeConfig?.type ?? "local";
-
-  let systemMessage = `${PRELUDE.trim()}\n\n${buildMemorySection(options?.memory ?? "off")}\n${buildEnvironmentContext(
-    workspacePath,
-    runtimeType,
-    metadata.bestOf,
-    options?.scratchDirSet === true,
-    isSshSharedProjectDirRuntime(metadata.runtimeConfig)
-  )}`;
+  let systemMessage = buildPromptHead(metadata, workspacePath, options);
 
   if (metadata.kind === "scratch") {
     systemMessage +=

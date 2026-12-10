@@ -1272,6 +1272,14 @@ export function buildContextWindowSection(ids: ContextWindowIds): string {
   ].join("\n");
 }
 
+function resolveMemorySetting(
+  memoryToolAvailable: boolean | undefined,
+  writable: boolean | undefined
+): MemorySetting {
+  if (memoryToolAvailable !== true) return "off";
+  return writable === false ? "read" : "readwrite";
+}
+
 /**
  * Late middleware removed the memory tool: swap our memory section for its memory-off form and
  * drop the checkpoint guidance, preserving the middleware's own context additions.
@@ -1445,10 +1453,7 @@ export async function buildStreamSystemContext(
   }
   // The post-policy system-context rebuild passes memoryToolAvailable false when tool
   // policy removes the memory tool.
-  let memory: MemorySetting = "off";
-  if (opts.memoryToolAvailable) {
-    memory = opts.workspaceMemoryWritable === false ? "read" : "readwrite";
-  }
+  const memory = resolveMemorySetting(opts.memoryToolAvailable, opts.workspaceMemoryWritable);
   if (memory !== "off" && opts.tokenBudgetEnabled === true) {
     agentSystemPromptSections.push(buildContextWindowGuidance());
   }
