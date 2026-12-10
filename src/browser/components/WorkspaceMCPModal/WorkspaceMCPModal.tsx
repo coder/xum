@@ -36,6 +36,7 @@ import {
   useSettingsToolRuns,
 } from "./settingsToolRuns";
 import { ToolSelector } from "@/browser/components/ToolSelector/ToolSelector";
+import { toggleToolInAllowlist } from "./toolAllowlist";
 import {
   MCPServerIdentityBadge,
   describeConfiguredConnection,
@@ -328,30 +329,18 @@ export const WorkspaceMCPModal: React.FC<WorkspaceMCPModalProps> = ({
       setOverrides((prev) => {
         const currentAllowlist = prev.toolAllowlist ?? {};
         const serverAllowlist = getOwn(currentAllowlist, serverName);
+        // Every tool is already allowed: keep the state object unchanged.
+        if (allowed && !serverAllowlist) return prev;
 
-        let newServerAllowlist: string[];
-        if (allowed) {
-          // Adding tool to allowlist
-          if (!serverAllowlist) {
-            // No allowlist yet - create one with all tools except this one removed
-            // Actually, if we're adding and there's no allowlist, all are already allowed
-            // So we don't need to do anything
-            return prev;
-          }
-          newServerAllowlist = [...serverAllowlist, toolName];
-        } else {
-          // Removing tool from allowlist
-          if (!serverAllowlist) {
-            // No allowlist yet - create one with all tools except this one
-            newServerAllowlist = allTools.filter((t) => t !== toolName);
-          } else {
-            newServerAllowlist = serverAllowlist.filter((t) => t !== toolName);
-          }
-        }
+        const newServerAllowlist = toggleToolInAllowlist(
+          serverAllowlist,
+          allTools,
+          toolName,
+          allowed
+        );
 
-        // If allowlist contains all tools, remove it (same as no restriction)
         const newAllowlist = { ...currentAllowlist };
-        if (newServerAllowlist.length === allTools.length) {
+        if (!newServerAllowlist) {
           delete newAllowlist[serverName];
         } else {
           newAllowlist[serverName] = newServerAllowlist;
@@ -509,7 +498,12 @@ export const WorkspaceMCPModal: React.FC<WorkspaceMCPModalProps> = ({
                 const tools = getTools(name);
                 // Own-property reads: a server may be named "constructor" (#5740).
                 const isLoadingTools = getOwn(loadingTools, name);
-                const allowedTools = getOwn(overrides.toolAllowlist ?? {}, name) ?? tools ?? [];
+                // Retired tool names stay in the saved list but are not counted as enabled.
+                const allowedTools = (
+                  getOwn(overrides.toolAllowlist ?? {}, name) ??
+                  tools ??
+                  []
+                ).filter((tool) => tools?.includes(tool) ?? true);
                 const serverBranding = getOwn(branding, name);
                 // Agent Plugin servers keep the instance key as the override
                 // name but display readable provenance (plugin/server).
