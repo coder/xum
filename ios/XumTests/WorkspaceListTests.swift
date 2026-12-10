@@ -135,14 +135,18 @@ struct WorkspaceListTests {
             [.togglePinned], [.rename, .generateTitle], [.configureMCP, .configureHeartbeat], [.markRead, .copyName], [.fork, .archive, .delete],
         ])
         #expect(WorkspaceAction.groups(plain, surface: .list, unread: false)[3] == [.markUnread, .copyName])
-        // The open chat has no read state, but keeps the list's order.
+        // The open chat has no read state, but keeps the list's order; its settings group alone
+        // adds the goal item, since Workspace info lives only in the chat.
         #expect(WorkspaceAction.groups(plain, surface: .chat) == [
-            [.togglePinned], [.rename, .generateTitle], [.configureMCP, .configureHeartbeat], [.copyName], [.fork, .archive, .delete],
+            [.togglePinned], [.rename, .generateTitle], [.configureMCP, .configureHeartbeat, .configureGoal], [.copyName], [.fork, .archive, .delete],
         ])
+        // The list rows cannot open Workspace info, so the goal item stays out of their menus.
+        #expect(!WorkspaceAction.groups(plain, surface: .list, unread: false).joined().contains(.configureGoal))
         #expect(WorkspaceAction.groups(ws("s", kind: "scratch"), surface: .chat).last == [.archive, .delete])
         // A sub-agent cannot be pinned: its menu starts at the title group.
         #expect(WorkspaceAction.groups(ws("c", parent: "w"), surface: .chat).first == [.rename, .generateTitle])
-        // Sub-agents never fire heartbeats but keep their own MCP overrides, as on the web.
+        // Sub-agents never fire heartbeats but keep their own MCP overrides, as on the web; their
+        // Goal section is a read-only "No goal is set" note, so no goal item either.
         #expect(WorkspaceAction.groups(ws("c", parent: "w"), surface: .chat)[1] == [.configureMCP])
         #expect(WorkspaceAction.groups(plain, surface: .info) == [[.copyName, .fork], [.archive]])
         #expect(WorkspaceAction.groups(ws("s", kind: "scratch"), surface: .info) == [[.copyName], [.archive]])

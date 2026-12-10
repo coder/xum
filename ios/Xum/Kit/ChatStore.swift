@@ -1712,7 +1712,9 @@ reviews: [JSONValue] = [], model: String, agentId: String, thinking: ThinkingLev
         return goalTabRequest
     }
 
-    private func openGoalTab(completeInput: Bool = false) {
+    /// The workspace menu's "Configure goal" uses this too: Workspace info lives only in the chat,
+    /// so the request goes through the chat's own store.
+    func openGoalTab(completeInput: Bool = false) {
         goalTabSeq += 1
         goalTabRequest = GoalTabRequest(id: goalTabSeq, completeInput: completeInput)
     }
