@@ -45,7 +45,9 @@ struct SlashMenu: View {
         .fixedSize(horizontal: false, vertical: true)
         // Glass does not clip: without this, rows past the card's edge draw over the composer.
         .clipShape(.rect(cornerRadius: 20))
-        .glassRect(20)
+        // Glass on the menu itself took every tap meant for the composer under its overlay (Send,
+        // the field, the chips) while the field had focus; as a background it takes none.
+        .background { Color.clear.glassRect(20).allowsHitTesting(false) }
     }
 }
 
