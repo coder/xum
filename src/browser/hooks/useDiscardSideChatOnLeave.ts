@@ -46,7 +46,8 @@ export function useDiscardSideChatOnLeave(
           }
         })
         .catch((error: unknown) => {
-          // The backend sweeps leftover side chats at startup.
+          // Nothing retries: the side chat stays until it is closed from the Side chats list or its
+          // main chat is removed or archived.
           console.warn("Failed to discard side chat:", error);
         });
     }

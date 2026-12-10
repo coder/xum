@@ -64,6 +64,8 @@ struct ChatView: View {
     @State private var sideChat: OpenSideChat?
     @State private var isShown = false
     @State private var sideChatOpening = false
+    /// A side chat picked in the info sheet, shown once that sheet is gone (one sheet at a time).
+    @State private var reopeningSideChat: Workspace?
     /// The typed /clear waiting for its confirmation.
     @State private var confirmingClear: String?
     @State private var confirmingBoundaryEdit = false
@@ -196,7 +198,7 @@ struct ChatView: View {
                     .id(tool.id)
             }
         }
-        .sheet(isPresented: sizeClass == .regular ? .constant(false) : $showInfo) {
+        .sheet(isPresented: sizeClass == .regular ? .constant(false) : $showInfo, onDismiss: presentReopenedSideChat) {
             if let info {
                 WorkspaceInfoView(
                     store: info,
@@ -205,7 +207,8 @@ struct ChatView: View {
                     onCompact: compactFromInfo,
                     composerModel: modelId,
                     onRevealAnchor: revealTimelineAnchor,
-                    onOpenChildWorkspace: openChildFromInfo
+                    onOpenChildWorkspace: openChildFromInfo,
+                    onOpenSideChat: sideChatOpener
                 )
                     .presentationDetents([.medium, .large])
                     .presentationBackground(XumColor.surfacePrimary)
@@ -221,7 +224,7 @@ struct ChatView: View {
             }
         }
         .sheet(item: Binding(get: { sideChat }, set: { if $0 == nil { sideChatClosed() } })) { opened in
-            SideChatSheet(workspace: opened.workspace, parentId: workspaceId, onClose: sideChatClosed)
+            SideChatSheet(workspace: opened.workspace, parentId: workspaceId, onClose: sideChatClosed, onGone: sideChatGone)
         }
         .task(id: lineStore == nil) { await lineStore?.loadInstructions() }
         .task(id: lineStore == nil) { await lineStore?.followBashes() }
@@ -248,7 +251,8 @@ struct ChatView: View {
                     onCompact: compactFromInfo,
                     composerModel: modelId,
                     onRevealAnchor: revealTimelineAnchor,
-                    onOpenChildWorkspace: openChildFromInfo
+                    onOpenChildWorkspace: openChildFromInfo,
+                    onOpenSideChat: sideChatOpener
                 )
             } else if let tool = selectedTool {
                 ToolDetailSheet(tool: tool, onAsk: askAbout, onClose: { selectedToolId = nil }, steps: steps(around: tool),
@@ -1607,11 +1611,45 @@ struct ChatView: View {
         }
     }
 
+    /// A side chat has no side chats of its own to list.
+    private var sideChatOpener: ((Workspace) -> Void)? {
+        if workspace?.isSideChat == true { return nil }
+        return { reopenSideChat($0) }
+    }
+
+    /// The info's Side chats list: reopens a side chat whose sheet is gone (the app died with it
+    /// open) so it can be read or closed.
+    private func reopenSideChat(_ w: Workspace) {
+        guard !sideChatOpening, sideChat == nil else { return }
+        if sizeClass == .regular {
+            sideChat = OpenSideChat(workspace: w, list: model.list)
+        } else {
+            reopeningSideChat = w
+            showInfo = false
+        }
+    }
+
+    private func presentReopenedSideChat() {
+        guard let w = reopeningSideChat else { return }
+        reopeningSideChat = nil
+        guard isShown, sideChat == nil, model.list?.workspace(w.id) != nil else { return }
+        sideChat = OpenSideChat(workspace: w, list: model.list)
+    }
+
     private func sideChatClosed() {
         guard let opened = sideChat else { return }
         sideChat = nil
         if model.visibleChatId == opened.workspace.id || model.visibleChatId == nil { model.visibleChatId = workspaceId }
         Task { await model.discardSideChat(opened.workspace, on: opened.list) }
+    }
+
+    /// Closed elsewhere (the web closed its tab, or the main chat was archived): say so, as the
+    /// sheet would otherwise vanish under the user. A server switch only takes it along.
+    private func sideChatGone() {
+        guard let opened = sideChat else { return }
+        let closedElsewhere = model.list === opened.list
+        sideChatClosed()
+        if closedElsewhere { store?.notice("The side chat was closed elsewhere.") }
     }
 
     // MARK: - Toolbar
