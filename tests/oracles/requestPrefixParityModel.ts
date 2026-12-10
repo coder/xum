@@ -17,6 +17,13 @@ import { MAX_TOOL_PAYLOAD_JSON_DEPTH } from "@/constants/json";
 // ---------------------------------------------------------------------------------------------
 
 export type Wire = "anthropic" | "openai";
+/**
+ * The client the switched wake (Plan.switched) goes to: OpenAI Responses, or Claude through
+ * OpenRouter, an OpenAI Chat Completions client whose provider is the Anthropic wire and whose
+ * options namespace is `openrouter` (resolveRequestProviderOptionsNamespaceKey), so the provider
+ * and the namespace anthropicServerToolsForClient reads disagree.
+ */
+export type SwitchedClient = "openai" | "openrouter";
 
 /**
  * The tools a step calls, by what their result looks like (`image_like`: a result shaped like the
@@ -103,6 +110,14 @@ export type Reasoning = "none" | "signed" | "unsigned" | "redacted";
  */
 export const ROW_KINDS = ["warning", "synthetic", "hidden", "rejected"] as const;
 export type RowKind = (typeof ROW_KINDS)[number];
+/**
+ * The rows of the direct build over rows that all leave the request (ChatHistory.allRowsLeave):
+ * a /workflow display-only row and a budget-rejected row, which no request sends.
+ */
+export const LEAVING_ROWS: readonly PlanRow[] = [
+  { kind: "hidden", text: "/workflow review", sequence: 0 },
+  { kind: "rejected", text: "A message over the context budget.", sequence: 1 },
+];
 const SENT_ROWS: Record<RowKind, boolean> = {
   warning: true,
   synthetic: true,
@@ -267,11 +282,21 @@ export interface ChatHistory {
    */
   untitledSearch: boolean;
   /**
-   * An Anthropic chat whose user switches to OpenAI Responses after the final wake: one more
-   * wake runs on that client (Plan.switched), and its first request is the first one another
+   * An Anthropic chat whose user switches to another client (switchTo) after the final wake: one
+   * more wake runs on that client (Plan.switched), and its first request is the first one another
    * client gets of the chat's native web searches (L7).
    */
   switchClient: boolean;
+  /** The client the switched wake goes to (SwitchedClient). */
+  switchTo: SwitchedClient;
+  /**
+   * A second direct build before turn 0 (L5): over rows that all leave the request, a /workflow
+   * display-only row and a budget-rejected row, which current writers write, with turn 0's MCP
+   * Apps context. No history row reaches that request, so placeRequestContext sends the live
+   * block alone (PlacedRequestContext.alone), and recordRequestRows runs over a request with no
+   * row, as turnRequestBuilder runs it after every build.
+   */
+  allRowsLeave: boolean;
 }
 
 /**
@@ -434,6 +459,19 @@ export const chatArb: fc.Arbitrary<ChatHistory> = fc.record({
     false,
     true
   ),
+  allRowsLeave: fc.constantFrom(
+    false,
+    false,
+    false,
+    false,
+    false,
+    false,
+    false,
+    false,
+    false,
+    true
+  ),
+  switchTo: fc.constantFrom<SwitchedClient>("openai", "openrouter"),
 });
 
 // ---------------------------------------------------------------------------------------------
@@ -562,14 +600,18 @@ export interface Plan {
   /** The generated turns, then a final wake whose first request is the last rebuild. */
   turns: PlanTurn[];
   /**
-   * After the final wake, a wake on OpenAI Responses (ChatHistory.switchClient), whose index
+   * After the final wake, a wake on another client (ChatHistory.switchClient), whose index
    * follows the final wake's: the laws of one client's requests leave it out (L7 judges it).
    */
   switched: PlanTurn | null;
+  /** The client the switched wake goes to. */
+  switchedTo: SwitchedClient;
   /** The turn an older build wrote with deep tool payloads, after the legacy turn. */
   deepRow: PlanDeepRow | null;
   /** The rows the direct build reads before turn 0's history (CORRUPT_ROWS). */
   corrupt: CorruptRow[];
+  /** Whether the direct build over rows that all leave the request runs (ChatHistory.allRowsLeave). */
+  allRowsLeave: boolean;
   /**
    * The turn whose [CONTINUE] record write the driver fails, or null: only the failed-write
    * law's histories (FailedWriteHistory) fail one.
@@ -995,8 +1037,10 @@ export function resolveChat(history: ChatHistory): Plan {
     legacy,
     turns,
     switched,
+    switchedTo: history.switchTo,
     deepRow,
     corrupt: history.corrupt,
+    allRowsLeave: history.allRowsLeave,
     failWrite: null,
     toolsChange: history.toolsChange,
   };
@@ -1446,7 +1490,9 @@ export interface SwitchedSearch {
  * came) owes them as clientResults gives them; a failed one, the output StreamManager stores for
  * the transcript, Xum's tool-failure record whose error is the SDK's error object as JSON (its
  * `errorCode` is the API's `error_code`; observed in the stored part); an open one
- * (openDeferredSearch), the tool error INTERRUPTED_TOOL_RESULT in the OpenAI form (errorResult).
+ * (openDeferredSearch), the tool error INTERRUPTED_TOOL_RESULT in the client's form: OpenAI
+ * Responses sends `{"error": <text>}` (errorResult), OpenRouter's Chat Completions the text itself
+ * as the `tool` message's content (observed).
  */
 export function switchedSearches(plan: Plan): SwitchedSearch[] {
   const failed = STREAMED.searchContent("error") as Json;
@@ -1461,7 +1507,9 @@ export function switchedSearches(plan: Plan): SwitchedSearch[] {
       const id = STREAMED.searchId(step.key);
       const output =
         id === open
-          ? { error: INTERRUPTED_TOOL_RESULT }
+          ? plan.switchedTo === "openrouter"
+            ? INTERRUPTED_TOOL_RESULT
+            : { error: INTERRUPTED_TOOL_RESULT }
           : step.search === "error"
             ? failedOutput
             : clientResults(
@@ -2928,7 +2976,62 @@ export function checkAppendOnly(
 export const wakes = (plan: Plan): PlanTurn[] =>
   plan.switched == null ? plan.turns : [...plan.turns, plan.switched];
 
-/** The wire a turn's requests go out on: the switched wake's is OpenAI Responses. */
+/**
+ * A Chat Completions request body (Claude through OpenRouter) as the OpenAI Responses items the
+ * readers of the switched wake take: a message's text as one content part each, a tool call as a
+ * `function_call`, a tool message as a `function_call_output`. The OpenRouter provider sends a call
+ * as `tool_calls[].function` with its input as JSON text, and a result as a `tool` message whose
+ * content is a JSON output's JSON text or a text output's text (observed in the bodies captured
+ * here; @openrouter/ai-sdk-provider 3.0.0).
+ */
+function responsesItems(body: unknown): Json[] {
+  if (!isRecord(body) || !Array.isArray(body.messages)) return [];
+  return body.messages.flatMap((message: unknown): Json[] => {
+    if (!isRecord(message) || message.role === "system") return [];
+    if (message.role === "tool") {
+      const { tool_call_id: callId, content } = message;
+      return [{ type: "function_call_output", call_id: callId, output: content }];
+    }
+    const parts: unknown[] =
+      typeof message.content === "string"
+        ? [{ text: message.content }]
+        : Array.isArray(message.content)
+          ? message.content
+          : [];
+    const textType = message.role === "assistant" ? "output_text" : "input_text";
+    const text =
+      parts.length === 0
+        ? []
+        : [
+            {
+              role: message.role,
+              content: parts.map((part) => ({
+                type: textType,
+                text: isRecord(part) ? part.text : undefined,
+              })),
+            },
+          ];
+    const calls = (Array.isArray(message.tool_calls) ? message.tool_calls : []).map(
+      (call: unknown) => {
+        const fn = isRecord(call) && isRecord(call.function) ? call.function : {};
+        return {
+          type: "function_call",
+          call_id: isRecord(call) ? call.id : undefined,
+          name: fn.name,
+          arguments: fn.arguments,
+        };
+      }
+    );
+    return [...text, ...calls];
+  });
+}
+
+/** The switched wake's request body in the OpenAI Responses form its readers take. */
+export function switchedBody(plan: Plan, body: unknown): unknown {
+  return plan.switchedTo === "openrouter" && body != null ? { input: responsesItems(body) } : body;
+}
+
+/** The wire a turn's requests are read on: the switched wake's as OpenAI Responses (switchedBody). */
 const wireOf = (plan: Plan, turn: PlanTurn): Wire =>
   turn === plan.switched ? "openai" : plan.wire;
 
@@ -2964,7 +3067,7 @@ export function checkSwitchedSearches(plan: Plan, observations: readonly Observa
     );
   const first = sentOf(seenValues, switched.index)[0];
   if (first == null) return violation(`${label}: sent`, "the switched wake sent no request", law);
-  const entries = entriesOf("openai", first);
+  const entries = entriesOf("openai", switchedBody(plan, first));
   for (const search of switchedSearches(plan)) {
     const at = (type: string) =>
       entries.flatMap((entry, k) =>
@@ -3139,7 +3242,8 @@ export function checkContinueRecord(plan: Plan, observations: readonly Observati
     const records = rows as RowRecord[];
     const ends = seenValues.get(`${label}: request ends after`);
     const newest = records.find((row) => row.id === ends);
-    const first = sentOf(seenValues, turn.index)[0];
+    const sent = sentOf(seenValues, turn.index)[0];
+    const first = turn === plan.switched ? switchedBody(plan, sent) : sent;
     if (
       newest != null &&
       first != null &&
@@ -3353,10 +3457,6 @@ export function checkDeepRow(
 }
 
 /**
- * L5: building any turn's request does not throw, nor does the direct build over the rows no
- * writer writes.
- */
-/**
  * Over the direct build (L5): each tool call of the request it builds has exactly one result, in
  * the message right after the call's own, as L3 and modelMessageTransform.oracle.ts's "tool calls
  * answered in place" say for every history. Reads the driver's "direct: tool blocks": each
@@ -3376,6 +3476,49 @@ function unansweredCall(blocks: unknown): string | undefined {
   return undefined;
 }
 
+/** The text of a built request's last block: its last message's last content part. */
+function lastBlockText(messages: unknown): unknown {
+  const last: unknown = Array.isArray(messages) ? messages.at(-1) : undefined;
+  if (!isRecord(last)) return undefined;
+  if (typeof last.content === "string") return last.content;
+  const block: unknown = Array.isArray(last.content) ? last.content.at(-1) : undefined;
+  return isRecord(block) ? block.text : undefined;
+}
+
+/**
+ * Over the build no history row reaches (L5, decision 10's clause for it): the live MCP Apps
+ * context goes out as the request's last block, and its records rewrite no row of chat.jsonl.
+ * Reads the driver's "leaving: rebuild" (the request's messages) and "leaving: record writes".
+ */
+function unplacedContext(plan: Plan, seenValues: Seen): Verdict | undefined {
+  const law = "a context no row reaches goes last";
+  const context = plan.turns[0].appContext;
+  if (context == null) return undefined;
+  const last = lastBlockText(seenValues.get("leaving: rebuild"));
+  if (last !== context)
+    return violation(
+      "leaving: rebuild",
+      "the live MCP Apps context is not the request's last block",
+      law,
+      { actual: last ?? null, expected: context }
+    );
+  const writes = seenValues.get("leaving: record writes");
+  if (!Array.isArray(writes))
+    return violation("leaving: record writes", "the build recorded no record writes", law);
+  if (writes.length > 0)
+    return violation(
+      "leaving: record writes",
+      `the request's records rewrote ${writes.length} row${writes.length === 1 ? "" : "s"}`,
+      law
+    );
+  return undefined;
+}
+
+/**
+ * L5: building any turn's request does not throw, nor does the direct build over the rows no
+ * writer writes, nor the one over rows that all leave the request (with its records written);
+ * the direct build answers each call once, and the one no row reaches sends the live context last.
+ */
 export function checkNoThrow(plan: Plan, observations: readonly Observation[]): Verdict {
   const law = "no throw";
   const seenValues = byCheckpoint(observations);
@@ -3392,6 +3535,23 @@ export function checkNoThrow(plan: Plan, observations: readonly Observation[]): 
     const unanswered = unansweredCall(seenValues.get("direct: tool blocks"));
     if (unanswered != null)
       return violation("direct: tool blocks", unanswered, "one result per call");
+  }
+  if (plan.allRowsLeave) {
+    const threw = seenValues.get("leaving: build threw");
+    if (threw != null)
+      return violation(
+        "leaving: build threw",
+        `building a request over rows that all leave it threw: ${JSON.stringify(threw)}`,
+        law
+      );
+    if (!seenValues.has("leaving: rebuild"))
+      return violation(
+        "leaving: rebuild",
+        "the build over rows that all leave gave no request",
+        law
+      );
+    const unplaced = unplacedContext(plan, seenValues);
+    if (unplaced != null) return unplaced;
   }
   for (const turn of wakes(plan)) {
     const threw = seenValues.get(`turn ${turn.index}: build threw`);

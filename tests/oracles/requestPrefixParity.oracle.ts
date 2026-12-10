@@ -27,8 +27,9 @@
  * thinking turned off (Sonnet 5.5):  [same bytes without thinking blocks..., user(new message)]
  * thinking back on:        [the last thinking request's bytes..., the off turn, user(new message)]
  * a 413, then retry:       [same bytes, each older tool attachment an omission note, [CONTINUE]]
- * a switch to OpenAI after Anthropic turns: [each native web search as a function_call and its
- *   function_call_output: the call's input, the results without ciphertext, ...]
+ * a switch to OpenAI (or to Claude through OpenRouter) after Anthropic turns: [each native web
+ *   search as a function call and its output: the call's input, the results without
+ *   ciphertext, ...]
  * ```
  *
  * The cache charges a full write for every byte after the first one that differs, so one changed
@@ -51,7 +52,9 @@
  * the same messages as the live one ("a reload changes nothing", L4). Building the request never
  * throws ("no throw", L5), also over rows chat.jsonl can hold that no current writer writes (a row
  * without metadata, a missing or unreadable MCP result, a tool input that is no object), which a
- * direct build reads before turn 0. For every persisted row whose tool payload nests deeper than
+ * direct build reads before turn 0; a request that no history row reaches sends the live MCP
+ * Apps context as its last block and records it on no row ("a context no row reaches goes
+ * last", decision 10). For every persisted row whose tool payload nests deeper than
  * MAX_TOOL_PAYLOAD_JSON_DEPTH (written by an older build), the rebuild sends the rejection text
  * in place of that payload, and nothing else changes ("an over-deep payload becomes the
  * rejection text", L6); L1's domain excludes such rows, since no rebuild repeats what that build
@@ -108,9 +111,12 @@
  * request to another client sends each search as the client tool call and result Xum sent
  * before #5887: the call's input, its results without `encrypted_content`, a failed search's
  * error output, and an open one answered as interrupted ("another client gets each search as a
- * client call", L7). The oracle generates that switch as one more wake on OpenAI Responses after
- * an Anthropic chat's final wake (the switched wake, Plan.switched). L1-L3 and L6 are laws of one
- * client's requests and leave it out; L4, L5 and the laws of a request's records judge it too.
+ * client call", L7). The oracle generates that switch as one more wake after an Anthropic chat's
+ * final wake (the switched wake, Plan.switched), on OpenAI Responses or on Claude through
+ * OpenRouter, whose provider is the Anthropic wire while its options namespace is `openrouter`
+ * (the Chat Completions body is read as the Responses items, switchedBody). L1-L3 and L6 are
+ * laws of one client's requests and leave it out; L4, L5 and the laws of a request's records
+ * judge it too.
  *
  * The driver (requestPrefixParityDriver.ts) runs each chat as a workspace runs it: the real
  * StreamManager, the real AI SDK providers (Anthropic Messages behind Xum's wire cache wrapper,
@@ -154,7 +160,7 @@
  * persistence: bash parts whose input, output, nested call's payloads or another key nest one
  * container past the bound or exactly at it, in objects or arrays, along a first or a later
  * child, beside shallow parts. An Anthropic chat may end with the switched wake on OpenAI
- * Responses (L7). A constructed history reaches each bug class and each rebuild point. One history replays the real Anthropic response recorded in
+ * Responses or on Claude through OpenRouter (L7). A constructed history reaches each bug class and each rebuild point. One history replays the real Anthropic response recorded in
  * tests/fixtures/anthropic/opus-5-5-fast-mode.json, and every native web search that answers
  * streams the search blocks of a real exchange recorded through the Coder AI gateway
  * (src/node/services/__fixtures__/anthropicNativeWebSearchTurn.json).
@@ -304,8 +310,11 @@ const DECISION_Q = "Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-09"
 const DECISION_R7 = "Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-10";
 const L7_RULE =
   "For every chat whose native web searches ran on Anthropic Messages, the first request to another client sends each search as the client tool call and result Xum sent before #5887: the call's input, its results without `encrypted_content`, a failed search's error output, and an open one answered as interrupted.";
+/** Decision 10's clause for a request that no history row reaches (L5 judges it). */
+const CONTEXT_ALONE_RULE =
+  "For every request that no history row reaches, the live MCP Apps context goes out as the request's last block and is recorded on no row.";
 /** The laws of one client's requests (L1-L3) leave the switched wake to L7. */
-const ONE_CLIENT = `Its domain is one client's requests: the switched wake, a wake on OpenAI Responses after an Anthropic chat's final wake, is outside it, and L7 judges what that request sends of the chat's native web searches (${DECISION_R7}, L7, Option A).`;
+const ONE_CLIENT = `Its domain is one client's requests: the switched wake, a wake on another client (OpenAI Responses, or Claude through OpenRouter) after an Anthropic chat's final wake, is outside it, and L7 judges what that request sends of the chat's native web searches (${DECISION_R7}, L7, Option A).`;
 const DECISIONS = [
   `${DECISION}: the laws L1-L5 are adopted as written (Option B).`,
   `${DECISION}: (1) after a native server tool, persist what the segment's thinking needs to replay as sent; L1 holds.`,
@@ -319,6 +328,7 @@ const DECISIONS = [
   `${DECISION}: (8) an MCP part with a NUL goes through one redaction order on both paths.`,
   `${DECISION}: (9) whitespace-only text in a non-final step is stripped in-turn too.`,
   `${DECISION}: (10) MCP Apps context: keep the block on the user row it first rode on (record where, re-attach there, still request-only), so later turns repeat it.`,
+  `${DECISION_R7}: (10, a new clause for a request no row reaches, Option A) ${CONTEXT_ALONE_RULE}`,
   `${DECISION}: (11) an agent-message label the model echoes is relabeled quoted to self in-turn too.`,
   `${DECISION}: (12) OpenAI item_reference and inline items count as the same rendered tokens, after one live check that both read the same cache entry (tests/fixtures/openai/item-reference-cache.json: the inline form of a gpt-6.2-sol request read 8087 of its 8090 input tokens from the entry the reference form wrote).`,
   `${DECISION_Q}: (Q1) a tool input Xum rejected (nested too deep) goes out as \`{}\` in-turn and on rebuild, and its result carries the rejection text (D4 extended to inputs, Option A).`,
@@ -600,6 +610,13 @@ const STATES = {
   ) => switchedAfter(plan, (step, turn) => step === turn.partial && leftOpen(turn, step)),
   "a switch to another client after an untitled web search result": (plan: Plan) =>
     switchedAfter(plan, (step) => step.search === "untitled"),
+  // Claude through OpenRouter: the wire is Anthropic's, the options namespace is not.
+  "a switch to Claude through OpenRouter after a native web search": (plan: Plan) =>
+    plan.switchedTo === "openrouter" && switchedAfter(plan, (step) => step.search != null),
+  "a switch to Claude through OpenRouter after a deferred native web search left open": (
+    plan: Plan
+  ) =>
+    plan.switchedTo === "openrouter" && switchedAfter(plan, (step, turn) => leftOpen(turn, step)),
   "a tool that throws": (plan: Plan) => calls(plan, "fails") || calls(plan, "string_fails"),
   "an ordinary call of a tool that threw": (plan: Plan) => {
     const all = plan.turns.flatMap((turn) => turn.steps.flatMap((step) => step.calls));
@@ -1024,6 +1041,9 @@ const STATES = {
   "direct: an MCP Apps context record of other shapes": direct(
     "an MCP Apps context record of other shapes"
   ),
+  // No history row reaches the request: placeRequestContext sends the live block alone.
+  "direct: rows that all leave the request, with a live MCP Apps context": (plan: Plan) =>
+    plan.allRowsLeave && plan.turns[0].appContext != null,
   // placeRequestContext reads the newest block each row recorded: this row's record keeps none.
   "direct: an MCP Apps context record of other shapes, with a live context": (plan: Plan) =>
     plan.corrupt.includes("an MCP Apps context record of other shapes") &&
@@ -1081,6 +1101,8 @@ const chat = (generated: ChatHistory, shape: Partial<ChatHistory>): ChatHistory 
   toolsChange: false,
   untitledSearch: false,
   switchClient: false,
+  allRowsLeave: false,
+  switchTo: "openai",
   ...shape,
 });
 /** A deep-row payload one container past the bound, of objects, along the first child. */
@@ -2303,6 +2325,37 @@ const CONSTRUCTED: readonly Construction[] = [
       }),
   },
   {
+    // As "every native web search kind, then a switch to another client", on OpenRouter.
+    name: "every native web search kind, then a switch to Claude through OpenRouter",
+    enters: ["a switch to Claude through OpenRouter after a native web search"],
+    build: (generated) =>
+      chat(generated, {
+        wire: "anthropic",
+        thinking: true,
+        switchClient: true,
+        switchTo: "openrouter",
+        turns: [
+          turn({
+            steps: [
+              step({ reasoning: "signed", calls: ["web_search", "bash"] }),
+              step({ reasoning: "signed", calls: ["web_search_error", "bash"] }),
+              step({ reasoning: "signed", calls: ["web_search_deferred", "bash"] }),
+            ],
+            final: { reasoning: "signed", answer: "text" },
+          }),
+        ],
+      }),
+  },
+  {
+    name: "a deferred native web search, then a 500, then a switch to Claude through OpenRouter",
+    enters: ["a switch to Claude through OpenRouter after a deferred native web search left open"],
+    build: (generated) => ({
+      ...deferredThenEnd(generated, "error500"),
+      switchClient: true,
+      switchTo: "openrouter",
+    }),
+  },
+  {
     // The deferred search's result opens the answer's step.
     name: "every native web search kind, then a switch to another client",
     enters: [
@@ -2510,6 +2563,12 @@ const CONSTRUCTED: readonly Construction[] = [
         corrupt: ["an MCP Apps context record of other shapes"],
         turns: [turn({ view: "zoom3" })],
       }),
+  },
+  {
+    name: "a direct build with a live MCP Apps context over rows that all leave the request",
+    enters: ["direct: rows that all leave the request, with a live MCP Apps context"],
+    build: (generated) =>
+      chat(generated, { appContext: true, allRowsLeave: true, turns: [turn({ view: "zoom3" })] }),
   },
   {
     name: "a direct build over an assistant row with nothing to send before every other row",
@@ -3779,10 +3838,9 @@ oracleProperty({
     "src/node/services/toolInputDepthGuardMiddleware.ts#rejectDeepToolCallInput",
   ],
   law: {
-    statement:
-      "For every history StreamManager can write (partial rows from Stop / provider error included), and every history holding rows no current writer writes (corrupt rows, rows without metadata), building the request does not throw; over those rows, each tool call of the request it builds has exactly one result, in the message right after the call's own (modelMessageTransform.oracle.ts's \"tool calls answered in place\", held over Q2's rows).",
-    authority: `AGENTS.md: invalid persisted state is sanitized or filtered at load/request time, never allowed to brick a workspace. ${DECISION_Q}: (Q2) L5 covers corrupt rows and rows without metadata that no current writer writes; the oracle feeds such rows directly (Option A). One result per call is modelMessageTransform.oracle.ts's law "tool calls answered in place" (every tool_use is answered in the next message, for every history, well-formed or corrupt), held here over Q2's rows, which that oracle does not generate; L3 says the same of the generated rebuilds (each call has exactly one result right after its message). ${DECISIONS}`,
-    limits: `${SCOPE} No writer can put a row it does not write in chat.jsonl, so the driver feeds those rows, with turn 0's history after them, straight to the request build (a direct call): the history read's own filter is historyLoad.oracle.ts's, and this law judges that the build returns and answers each call it sends once, not what else it sends for them, which no authority fixes. The rows are the ones CORRUPT_ROWS lists, each one isReadableHistoryMessage takes. ${NOT_GENERATED}`,
+    statement: `For every history StreamManager can write (partial rows from Stop / provider error included), and every history holding rows no current writer writes (corrupt rows, rows without metadata), building the request does not throw; over those rows, each tool call of the request it builds has exactly one result, in the message right after the call's own (modelMessageTransform.oracle.ts's "tool calls answered in place", held over Q2's rows). ${CONTEXT_ALONE_RULE}`,
+    authority: `AGENTS.md: invalid persisted state is sanitized or filtered at load/request time, never allowed to brick a workspace. ${DECISION_Q}: (Q2) L5 covers corrupt rows and rows without metadata that no current writer writes; the oracle feeds such rows directly (Option A). ${DECISION_R7}: (decision 10, a new clause, Option A) "${CONTEXT_ALONE_RULE}" One result per call is modelMessageTransform.oracle.ts's law "tool calls answered in place" (every tool_use is answered in the next message, for every history, well-formed or corrupt), held here over Q2's rows, which that oracle does not generate; L3 says the same of the generated rebuilds (each call has exactly one result right after its message). ${DECISIONS}`,
+    limits: `${SCOPE} No writer can put a row it does not write in chat.jsonl, so the driver feeds those rows, with turn 0's history after them, straight to the request build (a direct call): the history read's own filter is historyLoad.oracle.ts's, and this law judges that the build returns and answers each call it sends once, not what else it sends for them, which no authority fixes. The rows are the ones CORRUPT_ROWS lists, each one isReadableHistoryMessage takes. Rows that all leave the request (LEAVING_ROWS: a /workflow display-only row and a budget-rejected row, which current writers write) are fed the same way, with turn 0's MCP Apps context, and the request's records are written after it as turnRequestBuilder writes them (recordRequestRows): no generated turn builds a request that no history row reaches. Over that build, the context clause reads the request's last block (its last message's last content part, whose text must be the live context's) and each rewrite of chat.jsonl its records make (none); a turn 0 without a live context gives it nothing to judge. ${NOT_GENERATED}`,
   },
   histories,
   resolve: resolveChat,
@@ -3813,6 +3871,45 @@ oracleProperty({
             ? { checkpoint: "direct: build threw", value: "TypeError: planted" }
             : observation
         ),
+    },
+    {
+      name: "the build over rows that all leave the request throws",
+      law: "no throw",
+      history: {
+        constructed:
+          "a direct build with a live MCP Apps context over rows that all leave the request",
+      },
+      corrupt: (trace) =>
+        trace.map((observation) =>
+          observation.checkpoint === "leaving: rebuild"
+            ? { checkpoint: "leaving: build threw", value: "TypeError: planted" }
+            : observation
+        ),
+    },
+    {
+      // What the build sends when placeRequestContext drops the block with no row to ride on.
+      name: "the request no row reaches leaves out the live MCP Apps context",
+      law: "a context no row reaches goes last",
+      difference: "is not the request's last block",
+      history: {
+        constructed:
+          "a direct build with a live MCP Apps context over rows that all leave the request",
+      },
+      corrupt: (trace) =>
+        editValue(trace, "leaving: rebuild", (messages) => (messages as unknown[]).slice(0, -1)),
+    },
+    {
+      name: "the request no row reaches records its context on a row",
+      law: "a context no row reaches goes last",
+      difference: "rewrote 1 row",
+      history: {
+        constructed:
+          "a direct build with a live MCP Apps context over rows that all leave the request",
+      },
+      corrupt: (trace) =>
+        editValue(trace, "leaving: record writes", () => [
+          { id: "leaving-0", recorded: false, adds: true },
+        ]),
     },
     {
       // The request the build sends if no stage drops the redacted call: the AI SDK's
@@ -4307,8 +4404,14 @@ const switchedOutputSent = (
   editSent(trace, index, 0, (body) =>
     replaceBlocks(
       body,
-      (block) => block.type === "function_call_output" && block.call_id === callId,
-      (block) => ({ ...block, output: JSON.stringify(output(JSON.parse(String(block.output)))) })
+      (block) =>
+        (block.type === "function_call_output" && block.call_id === callId) ||
+        (block.role === "tool" && block.tool_call_id === callId),
+      (block) => {
+        // OpenRouter's Chat Completions carries a result as a `tool` message's content.
+        const field = block.role === "tool" ? "content" : "output";
+        return { ...block, [field]: JSON.stringify(output(JSON.parse(String(block[field])))) };
+      }
     )
   );
 
@@ -4331,7 +4434,7 @@ oracleProperty({
   law: {
     statement: L7_RULE,
     authority: `${DECISION_R7}: (L7, Option A) "${L7_RULE}" anthropicServerToolReplay.ts clientForm: "That provider never saw the native blocks, so it gets the tool call and result Xum sent before #5887." ${DECISIONS}`,
-    limits: `${SCOPE} The other client is OpenAI Responses, the driver's other wire, and the switched wake runs once, after an Anthropic chat's final wake: the rest of that request and the requests after it are no law's (L1-L3 and L6 are one client's; L4, L5 and the laws of a request's records, D1, the record writes and reads laws and the failed-write law's no-warning half, judge it too). A call's input and a result's output are compared as data, since each goes out as JSON text whose key order is the SDK's. A failed search's output is the one StreamManager stores for the transcript (observed: Xum's \`{success: false, error}\` record, its error the SDK's error object as JSON). ${NOT_GENERATED}`,
+    limits: `${SCOPE} The other client is OpenAI Responses, the driver's other wire, or Claude through OpenRouter (OpenAI Chat Completions, read as the same items by switchedBody), the route where the provider anthropicServerToolsForClient reads is the Anthropic wire and the options namespace is \`openrouter\`; the switched wake runs once, after an Anthropic chat's final wake: the rest of that request and the requests after it are no law's (L1-L3 and L6 are one client's; L4, L5 and the laws of a request's records, D1, the record writes and reads laws and the failed-write law's no-warning half, judge it too). A call's input and a result's output are compared as data, since each goes out as JSON text whose key order is the SDK's. A failed search's output is the one StreamManager stores for the transcript (observed: Xum's \`{success: false, error}\` record, its error the SDK's error object as JSON). ${NOT_GENERATED}`,
   },
   histories,
   resolve: resolveChat,
@@ -4362,6 +4465,35 @@ oracleProperty({
       corrupt: (trace) =>
         editSent(trace, 2, 0, (body) =>
           dropBlocks(body, (block) => block.call_id === "srvtoolu_t0s0")
+        ),
+    },
+    {
+      // The Chat Completions reader: a result's ciphertext in its `tool` message's content.
+      name: "the request to OpenRouter keeps the results' ciphertext",
+      law: "another client gets each search as a client call",
+      history: {
+        constructed: "every native web search kind, then a switch to Claude through OpenRouter",
+      },
+      corrupt: (trace) =>
+        switchedOutputSent(trace, 2, "srvtoolu_t0s0", (results) =>
+          (results as Body[]).map((result) => ({ ...result, encryptedContent: "enc-page" }))
+        ),
+    },
+    {
+      // What the native form sends there: the OpenRouter provider sends the call among the
+      // assistant's tool_calls and drops a provider-executed result (read in its converter).
+      name: "the request to OpenRouter sends a search's call without its result",
+      law: "another client gets each search as a client call",
+      difference: "goes out as 1 calls and 0 outputs",
+      history: {
+        constructed: "every native web search kind, then a switch to Claude through OpenRouter",
+      },
+      corrupt: (trace) =>
+        editSent(trace, 2, 0, (body) =>
+          dropBlocks(
+            body,
+            (block) => block.role === "tool" && block.tool_call_id === "srvtoolu_t0s0"
+          )
         ),
     },
   ],

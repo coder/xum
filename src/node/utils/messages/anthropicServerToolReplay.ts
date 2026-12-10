@@ -108,14 +108,11 @@ export function anthropicServerToolsForClient(
 ): MuxMessage[] {
   const anthropicMessagesClient =
     provider === "anthropic" && (optionsNamespace ?? "anthropic") === "anthropic";
-  return messages.map((message) => {
-    if (!message.parts.some(isNativeServerToolPart)) return message;
-    const form = anthropicMessagesClient ? nativeForm : clientForm;
-    return {
-      ...message,
-      parts: message.parts.map((part) => (isNativeServerToolPart(part) ? form(part) : part)),
-    };
-  });
+  const form = anthropicMessagesClient ? nativeForm : clientForm;
+  return messages.map((message) => ({
+    ...message,
+    parts: message.parts.map((part) => (isNativeServerToolPart(part) ? form(part) : part)),
+  }));
 }
 
 /**
