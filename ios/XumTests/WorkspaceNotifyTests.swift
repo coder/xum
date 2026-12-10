@@ -180,7 +180,117 @@ extension AppModelNotifyTests {
     }
 }
 
-/// A muted workspace alerts nothing and a watched one alerts, whatever the kinds allow.
+/// The creator's server: auto-enable true for the project and the scratch scope, a settings
+/// read that can be held, and a record of whether the notify write preceded the first send.
+nonisolated private final class AutoEnableBackend: @unchecked Sendable {
+    private let lock = NSLock()
+    private var calls: [String] = []
+    private var holding = false
+    private var heldSeen = false
+    private var sendSeen = false
+    private var writePrecededSend = false
+    private var watched: Set<String> = []
+
+    func hold() { lock.withLock { holding = true } }
+    func release() { lock.withLock { holding = false } }
+    var heldGetConfig: Bool { lock.withLock { heldSeen } }
+    var firstSendSeen: Bool { lock.withLock { sendSeen } }
+    /// Captured when the first send arrives: had the notify write already landed?
+    var notifyWritePrecededSend: Bool { lock.withLock { writePrecededSend } }
+
+    private func config() -> String {
+        let entries = lock.withLock { watched.map { "\"\($0)\":true" }.joined(separator: ",") }
+        return #"{"userPreferences":{"notifications":{"notifyOnResponseByWorkspace":{\#(entries)}},"workspaceCreation":{"byProject":{"/p/app":{"notifyOnResponseAutoEnable":true},"_scratch":{"notifyOnResponseAutoEnable":true}}}}}"#
+    }
+
+    func answer(_ req: URLRequest) async -> (Int, String) {
+        let path = req.url?.path ?? ""
+        lock.withLock { calls.append(path) }
+        switch path {
+        case "/api/config/getConfig":
+            lock.withLock { heldSeen = true }
+            let deadline = Date().addingTimeInterval(5)
+            while lock.withLock({ holding }), Date() < deadline {
+                try? await Task.sleep(nanoseconds: 10_000_000)
+            }
+            return (200, config())
+        case "/api/providers/getConfig":
+            return (200, #"{"models":[]}"#)
+        case "/api/workspace/create":
+            return (200, #"{"success":true,"metadata":{"id":"ws-auto","name":"ws","projectPath":"/p/app","projectName":"app"}}"#)
+        case "/api/workspace/createScratch":
+            return (200, #"{"success":true,"metadata":{"id":"ws-scratch"}}"#)
+        case "/api/config/updateUserPreferences":
+            let patch = req.httpBody.flatMap { JSONValue.parse($0) }?["patches"]?.array?.first
+            if let id = patch?["notifications"]?["notifyOnResponseByWorkspace"]?.object?.keys.first,
+               patch?["notifications"]?["notifyOnResponseByWorkspace"]?[id]?.bool == true {
+                lock.withLock { watched.insert(id) }
+            }
+            return (200, "null")
+        case "/api/workspace/sendMessage":
+            lock.withLock {
+                sendSeen = true
+                writePrecededSend = calls.contains("/api/config/updateUserPreferences")
+            }
+            return (200, #"{"success":true}"#)
+        default:
+            return (404, "{}")
+        }
+    }
+}
+
+extension AppModelNotifyTests {
+    /// The auto-enabled workspace is watched before its first send starts: the write's settings
+    /// load is awaited, so the first turn's end can already alert (useCreationWorkspace
+    /// syncCreationPreferences, AGENTS.md's no-fire-and-forget rule).
+    private func awaitAutoEnabledCreation(_ run: @escaping (AppModel, AutoEnableBackend) async throws -> String) async throws {
+        let backend = AutoEnableBackend()
+        let file = FileManager.default.temporaryDirectory.appending(path: "servers-\(UUID().uuidString).json")
+        try? Data(Self.one.utf8).write(to: file)
+        let secrets = MemorySecrets()
+        secrets.items["a"] = "token"
+        let net = HTTPTransport(stream: { req in
+            (AsyncThrowingStream { _ in }, HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "text/event-stream"])!)
+        }, send: { req in
+            let (code, body) = await backend.answer(req)
+            return (Data(body.utf8), HTTPURLResponse(url: req.url!, statusCode: code, httpVersion: nil, headerFields: nil)!)
+        })
+        let store = ServerStore(fileURL: file, secrets: secrets, defaults: UserDefaults(suiteName: "xum-tests-\(UUID().uuidString)")!,
+                                transport: net, routeClients: true)
+        store.currentID = "a"
+        let m = AppModel(servers: store)
+        // The connect load settles first, so the project's auto-enable preference is known.
+        let settled = Date().addingTimeInterval(5)
+        while m.serverConfig == nil, Date() < settled { try? await Task.sleep(nanoseconds: 10_000_000) }
+        #expect(m.serverConfig != nil)
+
+        backend.hold()
+        let createTask = Task { try await run(m, backend) }
+        // Either the creation returned while its notify write was still pending (the bug), or
+        // the awaited settings load is what holds it up.
+        let deadline = Date().addingTimeInterval(5)
+        while !backend.firstSendSeen || !backend.heldGetConfig, Date() < deadline {
+            try? await Task.sleep(nanoseconds: 10_000_000)
+        }
+        backend.release()
+        let id = try await createTask.value
+        #expect(backend.notifyWritePrecededSend == true)
+        #expect(m.notifyOnResponse(id) == true)
+    }
+
+    @Test func aCreatedWorkspaceIsWatchedBeforeItsFirstSendStarts() async throws {
+        try await awaitAutoEnabledCreation { m, _ in
+            try await m.createWorkspace(projectPath: "/p/app", runtimeConfig: nil, trunk: nil, message: "Fix the flaky test",
+                                        model: "m", agentId: "exec", thinking: .medium)
+        }
+    }
+
+    @Test func aCreatedScratchChatIsWatchedBeforeItsFirstSendStarts() async throws {
+        try await awaitAutoEnabledCreation { m, _ in
+            try await m.createScratch(projectPath: nil, message: "Explain token buckets", model: "m", agentId: "exec", thinking: .medium)
+        }
+    }
+}/// A muted workspace alerts nothing and a watched one alerts, whatever the kinds allow.
 extension LocalAlertTests {
     @Test func aMutedWorkspaceStaysQuietAndAWatchedOneAlerts() {
         var t = AlertTracker()

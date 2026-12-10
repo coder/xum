@@ -930,9 +930,10 @@ final class AppModel {
         guard let id = res["metadata"]?["id"]?.string ?? res["id"]?.string else {
             throw APIError.http(0, res["error"]?.string ?? "Could not create workspace")
         }
-        // useCreationWorkspace syncCreationPreferences: the project's auto-enable starts it watched.
+        // useCreationWorkspace syncCreationPreferences: the project's auto-enable starts it
+        // watched, applied before the first send so the turn it starts can alert at once.
         if servers.currentID == serverID, NotifyPreferences.autoEnable(serverConfig, projectPath) {
-            Task { await setNotifyOnResponse(id, true) }
+            await setNotifyOnResponse(id, true)
         }
         startFirstSend(c, serverID, id, message, model: model, agentId: agentId, thinking: thinking, selection: selection, tappedAt: tappedAt)
         return id
@@ -1054,9 +1055,10 @@ final class AppModel {
         guard let id = res["metadata"]?["id"]?.string ?? res["id"]?.string else {
             throw APIError.http(0, res["error"]?.string ?? "Could not create chat")
         }
-        // The web creates scratch chats under the `_scratch` scope too (ScratchPage.tsx).
+        // The web creates scratch chats under the `_scratch` scope too (ScratchPage.tsx), applied
+        // before the first send so the turn it starts can alert at once.
         if servers.currentID == serverID, NotifyPreferences.autoEnable(serverConfig, NotifyPreferences.scratchScope) {
-            Task { await setNotifyOnResponse(id, true) }
+            await setNotifyOnResponse(id, true)
         }
         startFirstSend(c, serverID, id, message, model: model, agentId: agentId, thinking: thinking, selection: selection, tappedAt: tappedAt)
         return id
