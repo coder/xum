@@ -279,6 +279,24 @@ struct ChatStoreReplayOrderTests {
 }
 
 @MainActor
+struct ChatStoreLiveUsageTests {
+    @Test func liveUsageFollowsTheRunningTurnOnlyUntilItEnds() {
+        let s = ChatStore(workspaceId: "ws", client: APIClient(baseURL: URL(string: "http://127.0.0.1:1")!, token: "t"))
+        s.apply(["type": "caught-up"])
+        s.apply(["type": "stream-start", "workspaceId": "ws", "messageId": "a1", "model": "anthropic:m", "historySequence": 1])
+        #expect(s.liveUsage == nil)
+        s.apply(["type": "usage-delta", "workspaceId": "ws", "messageId": "a1", "usage": ["inputTokens": 300],
+                 "cumulativeUsage": ["inputTokens": 500, "cachedInputTokens": 300, "outputTokens": 9],
+                 "cumulativeProviderMetadata": ["anthropic": ["cacheCreationInputTokens": 150]]])
+        let live = s.liveUsage
+        #expect(live?.model == "anthropic:m")
+        #expect([live?.input.tokens, live?.cached.tokens, live?.cacheCreate.tokens, live?.output.tokens] == [50, 300, 150, 9])
+        s.apply(["type": "stream-end", "workspaceId": "ws", "messageId": "a1", "parts": [], "metadata": [:]])
+        #expect(s.liveUsage == nil)
+    }
+}
+
+@MainActor
 struct ChatStoreDeltaCoalescingTests {
     private func store() -> ChatStore {
         let s = ChatStore(workspaceId: "ws", client: APIClient(baseURL: URL(string: "http://127.0.0.1:1")!, token: "t"))
