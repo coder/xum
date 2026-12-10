@@ -44,6 +44,14 @@ export function UsageTelemetrySetting() {
   });
   const telemetryEnabledUpdateChainRef = useRef<Promise<void>>(Promise.resolve());
 
+  // Unknown backend truth renders ON. The environment lock is cleared with it:
+  // it may come from a backend this client no longer talks to (a reconnect to
+  // one restarted without the variable), and it alone holds the switch off.
+  const showIndeterminateTelemetry = () => {
+    setTelemetryEnabled(true);
+    setTelemetryDisabledByEnv(false);
+  };
+
   // Re-read the persisted telemetry state and apply it unless a newer local
   // action (toggle or later refresh) superseded this read.
   const refreshTelemetryFromBackend = async () => {
@@ -64,7 +72,7 @@ export function UsageTelemetrySetting() {
       // privacy toggle can't tell (same doctrine as the toggle failure path).
       // The nonce guard keeps a newer local action authoritative.
       if (nonce === telemetryEnabledLoadNonceRef.current) {
-        setTelemetryEnabled(true);
+        showIndeterminateTelemetry();
       }
     }
   };
@@ -87,8 +95,11 @@ export function UsageTelemetrySetting() {
         }
       })
       .catch(() => {
-        // Keep the optimistic default; a lost connection reads again on reconnect, and
-        // the subscription's connect refresh re-syncs.
+        // Indeterminate: after an API replacement the state on screen is the
+        // previous backend's. The subscription's connect refresh re-syncs.
+        if (telemetryEnabledNonce === telemetryEnabledLoadNonceRef.current) {
+          showIndeterminateTelemetry();
+        }
       })
       .finally(() => {
         telemetryMountLoadPendingRef.current = false;

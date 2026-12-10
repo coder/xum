@@ -1419,6 +1419,79 @@ describe("GeneralSection", () => {
     });
   });
 
+  test("a failed read after a reconnect drops the previous backend's environment lock", async () => {
+    const setupA = createMockAPI({ telemetryEnabled: true, telemetryDisabledByEnv: true });
+    mockApi = setupA.api;
+    const view = render(
+      <TestProviders>
+        <UsageTelemetrySetting />
+      </TestProviders>
+    );
+    const toggle = view.getByRole("switch", { name: "Toggle Usage Telemetry" });
+    await waitFor(() => {
+      expect(toggle.hasAttribute("disabled")).toBe(true);
+      expect(toggle.getAttribute("aria-checked")).toBe("false");
+    });
+
+    // The replacement backend (restarted without the variable) cannot be read
+    // yet, and its change stream has not connected: the switch must not keep
+    // reading off while it may be collecting.
+    const setupB = createMockAPI({ telemetryEnabled: true });
+    setupB.api.config.getConfig = mock(() => Promise.reject(new Error("connection dropped")));
+    setupB.api.config.onConfigChanged = () => new Promise<never>(() => undefined);
+    mockApi = setupB.api;
+    view.rerender(
+      <TestProviders>
+        <UsageTelemetrySetting />
+      </TestProviders>
+    );
+
+    await waitFor(() => {
+      expect(toggle.getAttribute("aria-checked")).toBe("true");
+      expect(toggle.hasAttribute("disabled")).toBe(false);
+    });
+    expect(view.queryByText(/Disabled by the environment/i)).toBeNull();
+  });
+
+  test("a failed refresh drops the environment lock with the rest of the backend state", async () => {
+    const { api } = createMockAPI({ telemetryEnabled: true, telemetryDisabledByEnv: true });
+    const pushResolvers = new Set<() => void>();
+    api.config.onConfigChanged = () =>
+      Promise.resolve(
+        (async function* () {
+          for (;;) {
+            await new Promise<void>((resolve) => {
+              pushResolvers.add(resolve);
+            });
+            yield;
+          }
+        })()
+      );
+    mockApi = api;
+    const view = render(
+      <TestProviders>
+        <UsageTelemetrySetting />
+      </TestProviders>
+    );
+    const toggle = view.getByRole("switch", { name: "Toggle Usage Telemetry" });
+    await waitFor(() => {
+      expect(toggle.hasAttribute("disabled")).toBe(true);
+      expect(pushResolvers.size).toBeGreaterThan(0);
+    });
+
+    // A change notification whose re-read fails leaves the backend's state,
+    // environment included, unknown: indeterminate renders ON.
+    api.config.getConfig = mock(() => Promise.reject(new Error("connection dropped")));
+    const waiting = [...pushResolvers];
+    pushResolvers.clear();
+    for (const resolve of waiting) resolve();
+
+    await waitFor(() => {
+      expect(toggle.getAttribute("aria-checked")).toBe("true");
+      expect(toggle.hasAttribute("disabled")).toBe(false);
+    });
+  });
+
   test("disables the telemetry switch while the API is unavailable", () => {
     // Browser-mode outage: APIProvider keeps settings mounted with api: null.
     mockApi = null;

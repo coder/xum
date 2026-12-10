@@ -4726,15 +4726,19 @@ export class Config {
 
   /**
    * Startup reconciliation for a crash that split the telemetry records — the
-   * process dying between the verified field write and the marker sync in
-   * setTelemetryEnabledPersisted. The marker follows an EXPLICIT field:
-   * telemetryEnabled: false recreates a missing marker (this also durably
-   * codifies a hand-edited opt-out), and an explicit true removes a stale one
-   * (a hand-declared re-enable). An ABSENT field with a marker present is
-   * left alone: that state is exactly the downgrade round-trip the marker
-   * exists to survive, a crash-mid-enable is indistinguishable from it, and
-   * failing closed (disabled) is the privacy-safe direction — the next
-   * explicit toggle repairs it. Best-effort by contract: startup
+   * process dying between the verified opt-out write and its marker sync in
+   * setTelemetryEnabledPersisted. An EXPLICIT telemetryEnabled: false
+   * recreates a missing marker (this also durably codifies a hand-edited
+   * opt-out). Creating it changes no process's reading — the field already
+   * reads disabled — so no peer needs a change notification.
+   *
+   * It never removes a marker. Removal would resume collection in peer
+   * processes with no config.json write to notify them, and a crash cannot
+   * leave an explicit true beside a marker (a re-enable removes the marker
+   * before it writes the field). Only a hand edit produces that state; it
+   * stays fail-closed, with the switch reading off, until the next toggle.
+   * An ABSENT field with a marker present is the downgrade round-trip the
+   * marker exists to survive. Best-effort by contract: startup
    * initialization must never crash the app.
    */
   async reconcileTelemetryOptOutMarker(): Promise<void> {
@@ -4752,14 +4756,12 @@ export class Config {
         timeoutMs: TELEMETRY_RECONCILE_LOCK_TIMEOUT_MS,
         label: "project registration lock",
       });
-      const field = this.loadConfigOrDefault().telemetryEnabled;
-      if (field === false || field === true) {
+      if (this.loadConfigOrDefault().telemetryEnabled === false) {
         // The field read is a displacement window too: a holder frozen past
-        // the lease can be reclaimed by a peer that completes a newer toggle,
-        // and mutating the marker afterwards would undo it — a removed opt-out
-        // marker is lost for good once an old build's save drops the field.
+        // the lease can be reclaimed by a peer that completes a newer toggle
+        // (a re-enable), and a marker created afterwards would undo it.
         await lock.assertStillOwned();
-        this.setTelemetryOptOutMarker(field === false);
+        this.setTelemetryOptOutMarker(true);
       }
     } catch {
       // Best-effort: an unwritable home leaves the records as they were; the
