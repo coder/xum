@@ -3,6 +3,7 @@ import type { Meta, StoryObj } from "@storybook/react-vite";
 
 import { APIProvider, type APIClient } from "@/browser/contexts/API";
 import { ThemeProvider } from "@/browser/contexts/ThemeContext";
+import { PIXEL_DISABLED } from "@/browser/stories/meta.js";
 import { createMockORPCClient } from "@/browser/stories/mocks/orpc";
 import type { SshPromptEvent, SshPromptRequest } from "@/common/orpc/schemas/ssh";
 
@@ -46,6 +47,8 @@ type Story = StoryObj<typeof meta>;
 
 // A clone endpoint's server can word its prompt like a local key-passphrase request.
 export const CloneCredentialPrompt: Story = {
+  // The Pixel snapshot budget is full; the dialog tests cover the endpoint and its order.
+  parameters: { pixel: PIXEL_DISABLED },
   render: () => (
     <SshPromptStory
       request={{
