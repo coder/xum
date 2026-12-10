@@ -205,6 +205,8 @@ struct ReviewNote: Identifiable, Hashable, Sendable {
 
     /// normalizePlanFilePath != nil: a plan under a Xum home (`~/.xum/plans/`, legacy `.mux`,
     /// suffixed dev homes, Docker `/var/mux/plans/`). A relative path is a project file.
+    /// A port of the regexes in src/common/types/review.ts; both sides test against
+    /// src/common/types/planFilePathCases.json, so change them together.
     static func isPlanPath(_ path: String) -> Bool {
         let p = path.replacingOccurrences(of: "\\", with: "/")
         if p.contains(/^~\/\.(?:xum|mux)(?:-[^\/]+)?\/plans\/./) || p.hasPrefix(".mux/plans/") { return true }

@@ -41,6 +41,23 @@ struct ModelUsage: Identifiable, Hashable, Sendable {
         reasoning = bucket("reasoning")
         hasUnknownCosts = j["hasUnknownCosts"]?.bool ?? false
     }
+
+    /// A running turn's usage (a `usage-delta`'s cumulative usage, split as readUsageTokens
+    /// splits it), unpriced: iOS has no price table.
+    init(model: String, streamUsage u: JSONValue, providerMetadata meta: JSONValue?) {
+        let cached = u["cachedInputTokens"]?.int ?? u["inputTokenDetails"]?["cacheReadTokens"]?.int ?? 0
+        let write = meta?["anthropic"]?["cacheCreationInputTokens"]?.int ?? u["inputTokenDetails"]?["cacheWriteTokens"]?.int ?? 0
+        let reasoning = u["reasoningTokens"]?.int ?? u["outputTokenDetails"]?["reasoningTokens"]?.int
+            ?? meta?["openai"]?["reasoningTokens"]?.int ?? 0
+        let output = u["outputTokens"]?.int ?? 0
+        self.model = model
+        input = Bucket(tokens: max(0, (u["inputTokens"]?.int ?? 0) - cached - write), cost: nil)
+        self.cached = Bucket(tokens: cached, cost: nil)
+        cacheCreate = Bucket(tokens: write, cost: nil)
+        self.output = Bucket(tokens: output >= reasoning ? output - reasoning : output, cost: nil)
+        self.reasoning = Bucket(tokens: reasoning, cost: nil)
+        hasUnknownCosts = true
+    }
 }
 
 /// What fills the context (`tokenizer.calculateStats`): token consumers and the files the file
@@ -218,10 +235,35 @@ final class WorkspaceInfoStore {
     private(set) var contextModel: String?
     private(set) var usageLoaded = false
     private(set) var timing: TimingStats?
-    private(set) var cacheHealth: CacheHealth?
+    /// Ledger and sub-agent buckets stay separate parts, so an unpriced bucket that wrote
+    /// nothing cannot hide a known rewrite cost.
+    private var cacheParts: [ModelUsage] = []
     /// Open sub-agents' share of the session cost, and how many sub-agents it comes from.
     private(set) var subagentCost: Double = 0
     private(set) var subagentCount = 0
+
+    /// The web's SubagentCostNote, which a sub-agent that has cost nothing yet does not show.
+    var subagentNote: String? {
+        guard subagentCount > 0, subagentCost > 0 else { return nil }
+        return "Includes \(InfoFormat.cost(subagentCost)) from \(subagentCount) open sub-agent\(subagentCount == 1 ? "" : "s")."
+    }
+
+    /// The session's cache health with the running turn's usage, as getSessionCacheHealth adds
+    /// liveCostUsage. Without a price table, the turn's cache writes cost what this model's
+    /// earlier writes cost per token, and are unpriced when it has none.
+    func cacheHealth(live: ModelUsage? = nil) -> CacheHealth? {
+        guard var live else { return CacheHealth(parts: cacheParts) }
+        if live.cacheCreate.tokens > 0 {
+            let priced = cacheParts.filter { $0.model == live.model && !$0.hasUnknownCosts && $0.cacheCreate.tokens > 0 && $0.cacheCreate.cost != nil }
+            let tokens = priced.reduce(0) { $0 + $1.cacheCreate.tokens }
+            if tokens > 0 {
+                let cost = priced.reduce(0) { $0 + ($1.cacheCreate.cost ?? 0) }
+                live.cacheCreate.cost = cost / Double(tokens) * Double(live.cacheCreate.tokens)
+                live.hasUnknownCosts = false
+            }
+        }
+        return CacheHealth(parts: cacheParts + [live])
+    }
 
     private(set) var contextBreakdown: ContextBreakdown?
     private(set) var contextBreakdownLoading = false
@@ -293,9 +335,7 @@ final class WorkspaceInfoStore {
             if byModel[k] == nil { byModel[k] = u } else { byModel[k]?.add(u) }
         }
         usage = byModel.values.sorted { $0.cost == $1.cost ? $0.totalTokens > $1.totalTokens : $0.cost > $1.cost }
-        // Ledger and sub-agent buckets stay separate parts, so an unpriced bucket that wrote
-        // nothing cannot hide a known rewrite cost.
-        cacheHealth = CacheHealth(parts: ledger + Array(subagentByModel.values))
+        cacheParts = ledger + Array(subagentByModel.values)
         subagentCost = subagentByModel.values.reduce(0) { $0 + $1.cost }
         subagentCount = subagentByModel.isEmpty ? 0 : count
         if let u = r["lastRequest"]?["usage"] {

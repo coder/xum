@@ -7,6 +7,7 @@ import {
   normalizePlanFilePath,
   type ReviewNoteData,
 } from "./review";
+import planFilePathCases from "./planFilePathCases.json";
 
 const baseReviewData: ReviewNoteData = {
   filePath: "src/common/types/review.ts",
@@ -165,49 +166,10 @@ describe("formatReviewForModel", () => {
 });
 
 describe("normalizePlanFilePath", () => {
-  test("normalizes absolute, tilde-prefixed mux, mux-suffix, and Docker plan paths to a stable .mux/plans suffix", () => {
-    expect(normalizePlanFilePath("/opt/user/.mux/plans/project/ws.md")).toBe(
-      ".mux/plans/project/ws.md"
-    );
-    expect(normalizePlanFilePath("/home/user/.mux/plans/workspace/plan.md")).toBe(
-      ".mux/plans/workspace/plan.md"
-    );
-    expect(normalizePlanFilePath("/Users/user/.mux/plans/workspace/plan.md")).toBe(
-      ".mux/plans/workspace/plan.md"
-    );
-    expect(normalizePlanFilePath("/root/.mux/plans/workspace/plan.md")).toBe(
-      ".mux/plans/workspace/plan.md"
-    );
-    expect(normalizePlanFilePath("/tmp/.mux/plans/workspace/plan.md")).toBe(
-      ".mux/plans/workspace/plan.md"
-    );
-    expect(normalizePlanFilePath("~/.mux/plans/workspace/plan.md")).toBe(
-      ".mux/plans/workspace/plan.md"
-    );
-    expect(normalizePlanFilePath("~/.mux-dev/plans/workspace/plan.md")).toBe(
-      ".mux/plans/workspace/plan.md"
-    );
-    expect(normalizePlanFilePath("~/.mux-test/plans/workspace/plan.md")).toBe(
-      ".mux/plans/workspace/plan.md"
-    );
-    expect(normalizePlanFilePath("/home/user/.mux-dev/plans/workspace/plan.md")).toBe(
-      ".mux/plans/workspace/plan.md"
-    );
-    expect(normalizePlanFilePath("/home/user/.mux-test/plans/workspace/plan.md")).toBe(
-      ".mux/plans/workspace/plan.md"
-    );
-    expect(normalizePlanFilePath("C:\\Users\\user\\.mux-dev\\plans\\workspace\\plan.md")).toBe(
-      ".mux/plans/workspace/plan.md"
-    );
-    expect(normalizePlanFilePath("C:\\Users\\user\\.mux\\plans\\workspace\\plan.md")).toBe(
-      ".mux/plans/workspace/plan.md"
-    );
-    expect(normalizePlanFilePath("/var/mux/plans/myproject/workspace.md")).toBe(
-      ".mux/plans/myproject/workspace.md"
-    );
-    expect(normalizePlanFilePath("C:\\var\\mux\\plans\\myproject\\workspace.md")).toBe(
-      ".mux/plans/myproject/workspace.md"
-    );
+  // ios/Xum/Kit/CodeReview.swift (ReviewNote.isPlanPath) ports these regexes and reads the same
+  // cases, so a change here that iOS does not mirror fails its tests too.
+  test.each(planFilePathCases)("normalizes $path to $normalized", ({ path, normalized }) => {
+    expect(normalizePlanFilePath(path)).toBe(normalized);
   });
 
   test("round-trips already-normalized plan paths", () => {
@@ -216,18 +178,6 @@ describe("normalizePlanFilePath", () => {
     // Second pass should return the same result
     const secondPass = normalizePlanFilePath(firstPass!);
     expect(secondPass).toBe(".mux/plans/project/ws.md");
-  });
-
-  test("rejects embedded/relative mux paths and non-plan /plans patterns", () => {
-    expect(normalizePlanFilePath("project/.mux/plans/workspace/plan.md")).toBeNull();
-    expect(normalizePlanFilePath(".mux-dev/plans/workspace/plan.md")).toBeNull();
-    expect(normalizePlanFilePath("project/.mux-dev/plans/workspace/plan.md")).toBeNull();
-    expect(normalizePlanFilePath("/var/mux/plans/")).toBeNull();
-    expect(normalizePlanFilePath("src/plans/utils.ts")).toBeNull();
-    expect(normalizePlanFilePath("/src/deeply/plans/a/b/c.ts")).toBeNull();
-    expect(normalizePlanFilePath("/tmp/custom-root/plans/project/ws.md")).toBeNull();
-    expect(normalizePlanFilePath("/opt/mux-production/plans/project/ws.md")).toBeNull();
-    expect(normalizePlanFilePath("/workspace/repo/plans/roadmap/v1.txt")).toBeNull();
   });
 });
 

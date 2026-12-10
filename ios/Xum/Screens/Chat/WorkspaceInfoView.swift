@@ -431,15 +431,15 @@ private struct StatsTab: View {
                         Text("Some prices are unknown.").textStyle(.caption).foregroundStyle(XumColor.contentSecondary)
                             .padding(.horizontal, 14).frame(minHeight: 40)
                     }
-                    if store.subagentCount > 0 {
+                    if let note = store.subagentNote {
                         Divider().overlay(XumColor.border).padding(.leading, 14)
-                        Text("Includes \(InfoFormat.cost(store.subagentCost)) from \(store.subagentCount) open sub-agent\(store.subagentCount == 1 ? "" : "s").")
+                        Text(note)
                             .textStyle(.caption).foregroundStyle(XumColor.contentSecondary)
                             .padding(.horizontal, 14).frame(minHeight: 40)
                     }
                 }
             }
-            if let health = store.cacheHealth {
+            if let health = store.cacheHealth(live: chat?.liveUsage) {
                 InfoSection(title: "Prompt cache", trailing: health.readRatio.map { "\(Int(($0 * 100).rounded()))% read" } ?? "– read") {
                     InfoRow(label: "Writes", value: InfoFormat.tokens(health.writeTokens))
                     Divider().overlay(XumColor.border).padding(.leading, 14)
@@ -645,7 +645,7 @@ private struct PostCompactionCard: View {
                 let items = state.trackedFilePaths.map(PostCompactionState.fileItem)
                 let included = items.filter { !state.excluded.contains($0) }.count
                 HStack {
-                    Text("\(included) of \(items.count) file diffs").textStyle(.callout, size: 15).foregroundStyle(XumColor.contentSecondary)
+                    Text("\(included) of \(items.count) file diff\(items.count == 1 ? "" : "s")").textStyle(.callout, size: 15).foregroundStyle(XumColor.contentSecondary)
                     Spacer(minLength: 12)
                     Button(included == 0 ? "Include all" : "Exclude all") { toggle(items, included > 0) }
                         .buttonStyle(CardChipStyle(kind: .secondary))
