@@ -10,6 +10,12 @@ final class WorkspaceListStore {
     private(set) var attention: [String: Attention] = [:] { didSet { rowsChanged() } }
     /// `+N −N` against the trunk, computed client side like the web GitStatusStore.
     private(set) var diffStats: [String: (added: Int, removed: Int)] = [:] { didSet { rowsChanged() } }
+    /// Each devcontainer workspace's `taskStatus` as metadata events delivered it: launching or
+    /// resuming a task starts a stopped container (the web's RuntimeStatusStore signal), and no
+    /// other event tells this store.
+    @ObservationIgnored private var taskStatuses: [String: String] = [:]
+    /// The in-flight `retryDiffStats` task, cancelled when a newer metadata change re-probes.
+    @ObservationIgnored private var diffStatsRetry: Task<Void, Never>?
     private(set) var loaded = false { didSet { syncRows() } }
 
     /// What the Workspaces list and its badges show, kept apart from the live dictionaries:
@@ -389,13 +395,25 @@ final class WorkspaceListStore {
             let w = ev["metadata"].flatMap(Workspace.init(json:)).flatMap { $0.isArchived ? nil : $0 }
             if refreshing > 0 { eventLog.append((metadataSeq, id, w)) }
             lastEventSeq[id] = metadataSeq
+            let previous = taskStatuses[id]
+            taskStatuses[id] = w?.raw["taskStatus"]?.string
             if let w {
                 Self.apply(id, w, to: &workspaces)
                 addProject(of: w)
             } else {
                 setWorkspaces(workspaces.filter { $0.id != id })
             }
+            // Launching or resuming a task starts a stopped devcontainer: re-probe so a gated
+            // badge returns once the runtime runs (web RuntimeStatusStore.hasDisplayedRuntimeChange).
+            if let w, w.runtime == .devcontainer, taskStatuses[id] != previous { retryDiffStats() }
         }
+    }
+
+    /// Re-probes the runtime statuses and the badges off the metadata stream: a gated devcontainer
+    /// whose task just launched picks its badge back up without reopening the list.
+    private func retryDiffStats() {
+        diffStatsRetry?.cancel()
+        diffStatsRetry = Task { await self.refreshDiffStats() }
     }
 
     /// One metadata event: the workspace's new metadata, or nil when it is gone.
@@ -504,6 +522,9 @@ final class WorkspaceListStore {
         workspaces = new
         // A project created elsewhere arrives only as its workspaces' path.
         workspaces.forEach(addProject(of:))
+        // The snapshot is what the taskStatus retry compares against: seeding it here keeps a
+        // workspace's first event after a refresh from looking like a task-status change.
+        for w in new { taskStatuses[w.id] = w.raw["taskStatus"]?.string }
         attention = attention.filter { ids.contains($0.key) }
         scannedRecency = scannedRecency.filter { ids.contains($0.key) }
         lastEventSeq = lastEventSeq.filter { ids.contains($0.key) }
@@ -673,10 +694,28 @@ final class WorkspaceListStore {
 
     /// File names reach `awk` as `./`-prefixed arguments, never as options, assignments or shell
     /// text: a repository can hold untracked files with any name, and this runs when the list opens.
+    /// Like the web's `canRunPassiveRuntimeCommand`, a devcontainer whose runtime is not running
+    /// gets no command (executeBash calls ensureReady and would wake it): its last badge stays,
+    /// and a metadata event or the next refresh picks it back up once the runtime runs.
     func refreshDiffStats() async {
         let reviewBases = await WorkspaceInfoStore.reviewBases(client)
+        let devcontainers = Set(workspaces.filter { !$0.isScratch && $0.runtime == .devcontainer }.map(\.id))
+        var statuses: [String: String] = [:]
+        if !devcontainers.isEmpty {
+            // One call for every devcontainer workspace; the backend probes Docker labels only
+            // and never wakes anything. A failed probe answers nothing: every devcontainer
+            // stays gated with its last badge rather than risking a wake.
+            if let r = try? await client.call("workspace/getRuntimeStatuses", ["workspaceIds": .array(devcontainers.sorted().map(JSONValue.string))]) {
+                let map = r["data"]?.object ?? r.object ?? [:]
+                statuses = map.compactMapValues { $0.string }
+            }
+        }
         await withTaskGroup(of: (String, (Int, Int)?).self) { g in
             for w in workspaces where !w.isScratch {
+                // Read the runtime here, not from the ID set captured before the probe: a
+                // devcontainer a metadata event added while getRuntimeStatuses ran has no probed
+                // status, and an unprobed devcontainer gets no command either.
+                if w.runtime == .devcontainer, statuses[w.id] != "running" { continue }
                 let script = WorkspaceInfoStore.base(reviewBase: reviewBases[w.projectPath]) + #"; u=$(git ls-files --others --exclude-standard -z | while IFS= read -r -d '' f; do awk 'END {print NR}' "./$f" 2>/dev/null; done | awk '{s+=$1} END {print s+0}'); git diff --numstat "$b" | awk -v u="$u" '{a+=$1;d+=$2} END {print a+u, d+0}'"#
                 g.addTask {
                     let r = try? await self.client.call("workspace/executeBash", ["workspaceId": .string(w.id), "script": .string(script), "options": ["timeout_secs": 10]])
@@ -855,6 +894,7 @@ final class WorkspaceListStore {
     func upsert(_ w: Workspace) {
         if let i = workspaces.firstIndex(where: { $0.id == w.id }) { workspaces[i] = w } else { workspaces.append(w) }
         addProject(of: w)
+        taskStatuses[w.id] = w.raw["taskStatus"]?.string
     }
 }
 
