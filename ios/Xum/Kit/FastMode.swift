@@ -74,15 +74,25 @@ enum FastMode {
             ultrafast = provider != nil && FastMode.ultrafastAvailable(modelId, routing: routing)
             shownTier = provider.flatMap { FastMode.shownTier(chatTier, provider: $0, providers: providers) }
         }
-    }
 
-    /// getAiSelectionIntentForSend: the deliberate speed pick rides the send as aiSelectionIntent
-    /// while the sent tier still equals it, so the backend pins the tier on agent-task workspaces
-    /// (a reawakening resolves pins ahead of configured defaults). nil otherwise.
-    @MainActor
-    static func tierIntent(pick: ComposerChoiceMemory.Choice?, sentTier: String?) -> JSONValue? {
-        guard let pick, pick.tierPicked, let tier = pick.selection.serviceTier, tier == sentTier else { return nil }
-        return ["serviceTier": .bool(true)]
+        enum SlashToggle: Equatable {
+            /// The web's error toast; the typed command stays in the composer.
+            case refuse(String)
+            /// The chat's next tier and the web's success toast.
+            case apply(tier: String, notice: String)
+        }
+
+        /// chatCommands.ts speed-mode-toggle: the speed rows' route rules, then the same toggle
+        /// as tapping the row.
+        func slashToggle(ultrafast wantsUltrafast: Bool, model: String) -> SlashToggle {
+            let label = wantsUltrafast ? "Ultrafast" : "Fast"
+            guard provider != nil, !wantsUltrafast || ultrafast else {
+                return .refuse("\(label) mode is not available for \(model) on its current provider route and wire format.")
+            }
+            let target = wantsUltrafast ? "ultrafast" : "priority"
+            let tier = FastMode.toggledTier(from: shownTier, target: target)
+            return .apply(tier: tier, notice: "\(label) mode \(tier == target ? "enabled" : "disabled")")
+        }
     }
 
     private static func resolvedRoute(_ model: String, routing: ProviderRouting) -> String {

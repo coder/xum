@@ -158,6 +158,40 @@ final class AppModel {
         list?.preferences = prefs
     }
 
+    /// The web's notify-on-response for one workspace (WorkspaceMenuBar.tsx): off unless set true.
+    func notifyOnResponse(_ workspaceId: String) -> Bool {
+        NotifyPreferences.workspaceEnabled(serverConfig, workspaceId)
+    }
+
+    /// The project scope's auto-enable for new workspaces (WorkspaceMenuBar's bell popover).
+    func notifyAutoEnable(_ scope: String) -> Bool {
+        NotifyPreferences.autoEnable(serverConfig, scope)
+    }
+
+    /// Sends a preferences patch, optimistically applied like Settings writes. The snapshot must
+    /// be loaded for this server first: before Settings ever opened, `serverConfig` ignores the
+    /// patched snapshot and the bell would keep its old value until the next config reload.
+    /// The write is for the server seen here: a switch during the load must not redirect it.
+    private func sendNotifyPatch(_ patch: JSONValue, from workspaceId: String) async {
+        let serverID = servers.currentID
+        if serverSettings.loadedServerID != serverID {
+            await serverSettings.load(serverID: serverID)
+        }
+        guard servers.currentID == serverID else { return }
+        await serverSettings.send(SettingsCalls.preferences(patch), from: .chat(workspaceId)) { c in
+            c = c.mergePatched(with: ["userPreferences": patch])
+        }
+    }
+
+    func setNotifyOnResponse(_ workspaceId: String, _ enabled: Bool) async {
+        await sendNotifyPatch(NotifyPreferences.setWorkspacePatch(workspaceId, enabled), from: workspaceId)
+    }
+
+    /// `workspaceId` is the chat whose bell made the change, where a failure shows.
+    func setNotifyAutoEnable(_ scope: String, _ enabled: Bool, from workspaceId: String) async {
+        await sendNotifyPatch(NotifyPreferences.setAutoEnablePatch(scope, enabled), from: workspaceId)
+    }
+
     @ObservationIgnored private var configTask: Task<Void, Never>?
 
     /// AppConfigStore: each `config.onConfigChanged` re-reads the config, so a preference changed
@@ -556,6 +590,7 @@ final class AppModel {
         startLoadingModels()
         followConfig(c, serverID: serverId)
         l.preferences = listPreferences
+        l.workspaceNotify = { [weak self] in self?.notifyOnResponse($0) == true }
     }
 
     func switchServer(_ id: String) {
@@ -943,6 +978,11 @@ final class AppModel {
         guard let id = res["metadata"]?["id"]?.string ?? res["id"]?.string else {
             throw APIError.http(0, res["error"]?.string ?? "Could not create workspace")
         }
+        // useCreationWorkspace syncCreationPreferences: the project's auto-enable starts it
+        // watched, applied before the first send so the turn it starts can alert at once.
+        if servers.currentID == serverID, NotifyPreferences.autoEnable(serverConfig, projectPath) {
+            await setNotifyOnResponse(id, true)
+        }
         startFirstSend(c, serverID, id, message, model: model, agentId: agentId, thinking: thinking, selection: selection, tappedAt: tappedAt)
         return id
     }
@@ -1062,6 +1102,11 @@ final class AppModel {
         let res = try await c.call("workspace/createScratch", ["title": .string(String(message.prefix(48)))])
         guard let id = res["metadata"]?["id"]?.string ?? res["id"]?.string else {
             throw APIError.http(0, res["error"]?.string ?? "Could not create chat")
+        }
+        // The web creates scratch chats under the `_scratch` scope too (ScratchPage.tsx), applied
+        // before the first send so the turn it starts can alert at once.
+        if servers.currentID == serverID, NotifyPreferences.autoEnable(serverConfig, NotifyPreferences.scratchScope) {
+            await setNotifyOnResponse(id, true)
         }
         startFirstSend(c, serverID, id, message, model: model, agentId: agentId, thinking: thinking, selection: selection, tappedAt: tappedAt)
         return id

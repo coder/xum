@@ -98,6 +98,9 @@ struct SlashCommandsTests {
         #expect(SlashCommands.parse("/compact -t 0", skills: skills) == .invalid("Unknown command: /compact -t requires a positive number, got 0"))
         #expect(SlashCommands.parse("/compact now", skills: skills) == .invalid("Unknown command: /compact Unexpected argument: now"))
         #expect(SlashCommands.parse("/vim", skills: skills) == .unavailable("/vim is not available in the iOS app."))
+        #expect(SlashCommands.parse("/fast", skills: skills) == .speedToggle(ultrafast: false))
+        #expect(SlashCommands.parse(" /ultrafast ", skills: skills) == .speedToggle(ultrafast: true))
+        #expect(SlashCommands.parse("/fast on now", skills: skills) == .invalid("'on now' is not valid for /fast. Usage: /fast"))
         #expect(SlashCommands.parse("/nope x", skills: skills) == .invalid("Unknown command: /nope x"))
         #expect(SlashCommands.parse("/hidden", skills: skills) == .invalid("Unknown command: /hidden"))
     }

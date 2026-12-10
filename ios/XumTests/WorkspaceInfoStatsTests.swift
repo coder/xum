@@ -41,7 +41,7 @@ struct WorkspaceInfoStatsTests {
         }
         let st = store(s)
         await st.loadUsage()
-        let h = try #require(st.cacheHealth)
+        let h = try #require(st.cacheHealth())
         #expect(h.writeTokens == 300)
         #expect(h.rewriteCost == 0.5)
         #expect(abs((h.readRatio ?? 0) - 600.0 / 1050.0) < 1e-9)
@@ -55,12 +55,12 @@ struct WorkspaceInfoStatsTests {
         }
         let st = store(s)
         await st.loadUsage()
-        #expect(st.cacheHealth?.rewriteCost == nil)
-        #expect(st.cacheHealth?.writeTokens == 305)
+        #expect(st.cacheHealth()?.rewriteCost == nil)
+        #expect(st.cacheHealth()?.writeTokens == 305)
 
         let plain = store(Server { path, _ in path == "workspace/getSessionUsage" ? #"{"byModel":{"a":\#(Self.bucket(input: 100))}}"# : "{}" })
         await plain.loadUsage()
-        #expect(plain.cacheHealth == nil)
+        #expect(plain.cacheHealth() == nil)
     }
 
     @Test func subagentNoteCountsOnlyOpenSubagentsNotRolledUpIntoTheLedger() async throws {
@@ -78,6 +78,50 @@ struct WorkspaceInfoStatsTests {
         #expect(st.subagentCount == 2)
         #expect(abs(st.subagentCost - 0.031) < 1e-9)
         #expect(abs(st.totalCost - 0.062) < 1e-9)
+        #expect(st.subagentNote == "Includes \(InfoFormat.cost(0.031)) from 2 open sub-agents.")
+    }
+
+    @Test func subagentNoteIsHiddenWhileTheOpenSubagentsHaveCostNothing() async throws {
+        let free = #"{"input":{"tokens":5,"cost_usd":0},"output":{"tokens":1,"cost_usd":0}}"#
+        let s = Server { path, _ in
+            switch path {
+            case "workspace/getSessionUsage": return #"{"byModel":{"a":\#(Self.bucket(input: 1))}}"#
+            case "workspace/getSubagentUsage": return #"{"children":{"open":{"workspaceCount":1,"byModel":{"a":\#(free)}}}}"#
+            default: return "{}"
+            }
+        }
+        let st = store(s)
+        await st.loadUsage()
+        #expect(st.subagentCount == 1)
+        #expect(st.subagentNote == nil)
+    }
+
+    @Test func cacheHealthCountsTheRunningTurnAndPricesItsWritesAtTheModelsRate() async throws {
+        let s = Server { path, _ in
+            path == "workspace/getSessionUsage"
+                ? #"{"byModel":{"a":\#(Self.bucket(input: 100, cached: 600, write: 300, writeCost: 0.6))}}"#
+                : "{}"
+        }
+        let st = store(s)
+        await st.loadUsage()
+        // Inclusive input: 550 = 50 uncached + 400 read + 100 written.
+        let live = ModelUsage(model: "a", streamUsage: ["inputTokens": 550, "cachedInputTokens": 400, "outputTokens": 5],
+                              providerMetadata: ["anthropic": ["cacheCreationInputTokens": 100]])
+        let h = try #require(st.cacheHealth(live: live))
+        #expect(h.writeTokens == 400)
+        #expect(abs((h.readRatio ?? 0) - 1000.0 / 1550.0) < 1e-9)
+        #expect(abs((h.rewriteCost ?? 0) - 0.8) < 1e-9)
+
+        // A model with no priced writes yet leaves the rewrite cost unknown while it streams.
+        let other = ModelUsage(model: "b", streamUsage: ["inputTokens": 20, "cachedInputTokens": 0],
+                               providerMetadata: ["anthropic": ["cacheCreationInputTokens": 20]])
+        #expect(st.cacheHealth(live: other)?.rewriteCost == nil)
+
+        // The first turn's cache reads show before it ends.
+        let fresh = store(Server { _, _ in "{}" })
+        await fresh.loadUsage()
+        #expect(fresh.cacheHealth() == nil)
+        #expect(fresh.cacheHealth(live: ModelUsage(model: "a", streamUsage: ["inputTokens": 100, "cachedInputTokens": 80], providerMetadata: nil))?.readRatio == 0.8)
     }
 
     @Test func onlyTheNewestContextBreakdownLands() async throws {

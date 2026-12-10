@@ -49,6 +49,11 @@ enum ComposerChoiceMemory {
         /// A deliberate speed pick (a speed row tap) rides the next send's aiSelectionIntent
         /// so the backend pins the tier on agent-task workspaces and a reawakening keeps it.
         var tierPicked = false
+        /// A deliberate model, thinking or reasoning pick rides the next send the same way
+        /// (aiSelectionIntent.ts marks each field the picker touched).
+        var modelPicked = false
+        var thinkingPicked = false
+        var reasoningPicked = false
         /// What a send with this pick carried, and the saved settings it was made over; nil while unsent.
         var sent: Sent?
 
@@ -58,6 +63,7 @@ enum ComposerChoiceMemory {
             /// What the send carried for speed; a speed-only pick must not retire until the
             /// saved settings show it, or a matching send would revert the tier on failure.
             var serviceTier: String?
+            var reasoningMode: String?
             var savedBefore: JSONValue
         }
     }
@@ -70,8 +76,28 @@ enum ComposerChoiceMemory {
                          agentId: String?, aiSettingsByAgent: JSONValue?) {
         guard let pick, picks[workspaceId] == pick else { return }
         picks[workspaceId]?.sent = Choice.Sent(model: model, thinking: thinking, serviceTier: pick.selection.serviceTier,
+                                               reasoningMode: pick.selection.reasoningMode,
                                                savedBefore: saved(agentId, aiSettingsByAgent))
         retireIfSaved(workspaceId, agentId: agentId, aiSettingsByAgent: aiSettingsByAgent)
+    }
+
+    /// getAiSelectionIntentForSendOptions: each field the user deliberately picked rides the send
+    /// with a true flag, while the sent value still equals the pick. An Auto-routed dimension was
+    /// not deliberately picked for this send (the web deletes it for that send), and a one-shot
+    /// skips the intent in ChatStore.send like the web's skipAiSettingsPersistence. nil when
+    /// nothing pins.
+    static func aiSelectionIntent(pick: Choice?, sentModel: String, sentThinking: ThinkingLevel,
+                                  sentReasoning: String?, sentTier: String?,
+                                  autoModelRouting: Bool, autoThinkingLevel: Bool) -> JSONValue? {
+        guard let pick else { return nil }
+        var intent: [String: JSONValue] = [:]
+        if pick.modelPicked, pick.model == sentModel { intent["model"] = .bool(true) }
+        if pick.thinkingPicked, pick.thinking == sentThinking { intent["thinkingLevel"] = .bool(true) }
+        if pick.reasoningPicked, pick.selection.reasoningMode == (sentReasoning ?? "standard") { intent["reasoningMode"] = .bool(true) }
+        if pick.tierPicked, pick.selection.serviceTier == sentTier { intent["serviceTier"] = .bool(true) }
+        if autoModelRouting { intent["model"] = nil }
+        if autoThinkingLevel { intent["thinkingLevel"] = nil }
+        return intent.isEmpty ? nil : .object(intent)
     }
 
     /// setWorkspaceAiMetadata: a sent pick retires once the saved settings show what it carried,
@@ -84,6 +110,7 @@ enum ComposerChoiceMemory {
         let shown = agentId == pick.agent && bucket?["model"]?.string == sent.model
             && bucket?["thinkingLevel"]?.string == sent.thinking.rawValue
             && bucket?["serviceTier"]?.string == sent.serviceTier
+            && (bucket?["reasoningMode"]?.string ?? "standard") == (sent.reasoningMode ?? "standard")
         guard shown || saved(agentId, aiSettingsByAgent) != sent.savedBefore else { return false }
         picks[workspaceId] = nil
         return true

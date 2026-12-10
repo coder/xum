@@ -12,13 +12,27 @@ enum APIError: Error, LocalizedError, Equatable {
     var errorDescription: String? {
         switch self {
         case .unauthorized: "Sign-in required"
-        // An oRPC error says what went wrong in `message`; any other body is shown as it came.
-        case .http(let code, let body):
-            JSONValue.parse(Data(body.utf8))?["message"]?.string.flatMap { $0.isEmpty ? nil : $0 } ?? "Server error \(code): \(body.prefix(120))"
+        // A raw JSON or HTML body means nothing to a reader: the status says more.
+        case .http(let code, _): Self.plainMessage(self) ?? "Server error \(code)"
         case .transport(let m): m
         case .decoding: "Unexpected response"
         case .rejected(let m): m
         }
+    }
+
+    /// What the server said, when it said it in words: a JSON body yields only its string
+    /// `message` or `error`, never the body itself.
+    static func plainMessage(_ error: Error) -> String? {
+        let text: String?
+        switch error as? APIError {
+        case .http(_, let body)?:
+            if let json = JSONValue.parse(Data(body.utf8)) { text = json.string ?? json["message"]?.string ?? json["error"]?.string }
+            else { text = body.contains("<") ? nil : body }
+        case .rejected(let m)?, .transport(let m)?: text = m
+        default: text = nil
+        }
+        guard let t = text?.trimmingCharacters(in: .whitespacesAndNewlines), !t.isEmpty, t.count <= 200, !t.contains("\n"), !t.hasPrefix("{") else { return nil }
+        return t
     }
 }
 

@@ -1,4 +1,5 @@
 import Testing
+import SwiftUI
 @testable import Xum
 
 /// Issue #8410: with the auto model routing experiment on, the picker offered no Auto entry, so a
@@ -33,5 +34,32 @@ struct ModelPickerAutoTests {
         #expect(rows.first == .auto(active: true))
         #expect(!rows.contains(.model(id: "anthropic:claude-opus-5-5", selected: true)),
                 "the concrete row loses its checkmark while Auto is active")
+    }
+
+    /// A model row tap marks only model intent: the thinking setter's write marks a deliberate
+    /// thinking pick, so an unchanged thinking clamp must not reach it (web's
+    /// setWorkspaceModelWithOrigin marks only model intent).
+    @Test func aModelPickWhoseThinkingStaysValidReachesNoThinkingSetter() {
+        var model = "openai:gpt-6-luna"
+        var thinkingWrites: [ThinkingLevel] = []
+        let picker = ModelPicker(modelId: Binding(get: { model }, set: { model = $0 }),
+                                 thinking: Binding(get: { .medium }, set: { thinkingWrites.append($0) }),
+                                 catalog: ["openai:gpt-6-luna", "openai:gpt-6.2-sol"],
+                                 defaultModel: "openai:gpt-6-luna")
+        picker.pickModel("openai:gpt-6.2-sol")
+        #expect(model == "openai:gpt-6.2-sol")
+        #expect(thinkingWrites.isEmpty, "medium is valid for both GPT tiers: no clamp, no thinking write")
+    }
+
+    @Test func aModelPickThatClampsTheLevelStillNormalizesTheStoredThinking() {
+        var model = "openai:gpt-6.2-sol"
+        var raw: ThinkingLevel = .max
+        var thinkingWrites: [ThinkingLevel] = []
+        let picker = ModelPicker(modelId: Binding(get: { model }, set: { model = $0 }),
+                                 thinking: Binding(get: { raw }, set: { raw = $0; thinkingWrites.append($0) }),
+                                 catalog: ["openai:gpt-6.2-sol", "anthropic:claude-opus-4-6"],
+                                 defaultModel: "openai:gpt-6.2-sol")
+        picker.pickModel("anthropic:claude-opus-4-6")
+        #expect(thinkingWrites == [.xhigh], "max clamps onto the opus-4-6 ladder and the stored value follows")
     }
 }

@@ -165,6 +165,34 @@ struct DemoBreadthTests {
         #expect(seen.all.isEmpty)
     }
 
+    /// The Workspace Info branch picker runs entirely on the demo: the fixture answers the same
+    /// git calls the web BranchSelector runs, a checkout rewrites the current branch, and a
+    /// workspace without a branches fixture reads as outside git.
+    @Test func theBranchPickerRunsOnTheDemoServer() async throws {
+        let client = demoClient()
+        let store = WorkspaceInfoStore(workspaceId: workspaceId, client: client)
+        await store.loadBranches()
+        #expect(store.branchIsGit == true)
+        #expect(store.branch == "rate-limit")
+        // The fixture carries more locals than the web's 100-branch cap, so the display is capped.
+        #expect(store.localBranches.count == 100)
+        #expect(store.localBranchesTruncated == true)
+        #expect(store.localBranches.first == "rate-limit")
+        #expect(store.localBranches.contains("main") && store.localBranches.contains("rate-limit-v2"))
+        #expect(store.remotes == ["origin"])
+        await store.loadRemoteBranches("origin")
+        #expect(store.remoteBranches["origin"] == ["origin/main", "origin/rate-limit", "origin/rate-limit-v2"])
+        await store.checkoutBranch("origin/main", isRemote: true)
+        #expect(store.checkoutError == nil && store.branch == "main")
+        let reread = WorkspaceInfoStore(workspaceId: workspaceId, client: client)
+        await reread.loadBranches()
+        #expect(reread.branch == "main")
+
+        let outside = WorkspaceInfoStore(workspaceId: "2e6fb04d93", client: client)
+        await outside.loadBranches()
+        #expect(outside.branchIsGit == false)
+    }
+
     @Test func clearingAChatEmptiesItAndTheQueueEndpointsAnswer() async throws {
         let (app, _, _) = try await entered()
         let chat = try #require(app.chatStore(workspaceId))
@@ -290,15 +318,15 @@ struct DemoBreadthTests {
         #expect(SandboxSettings.LimitsState(try await perform(SandboxCalls.getLimits)).scoped(project) == ["cpuCores": 2, "memoryGiB": 4])
         #expect(try await perform(SandboxCalls.setProjectLimits(project, [:]))["projects"]?[project] == nil)
 
-        // Memory opened with the experiment above.
-        let path = MemoryCalls.globalPrefix + "style.md"
-        let sha = try await perform(MemoryCalls.save(path, content: "Use tabs.\n", expectedSha256: nil))["data"]?["sha256"]?.string
+        // Memory opened with the experiment above; the Settings surface (no workspace) sees global only.
+        let path = "/memories/global/style.md"
+        let sha = try await perform(MemoryCalls.save(nil, path, content: "Use tabs.\n", expectedSha256: nil))["data"]?["sha256"]?.string
         #expect(sha == "2d812d6fdf8ecb4d6d131cf2d3f289294aa941e08ff5776bfab097cae4a099ac")
-        try await perform(MemoryCalls.setPinned(path, true))
-        #expect(try await perform(MemoryCalls.list)["data"]?["files"]?[0]?["pinned"]?.bool == true)
-        #expect(try await perform(MemoryCalls.read(path))["data"]?["content"]?.string == "Use tabs.\n")
-        try await perform(MemoryCalls.delete(path))
-        #expect(try await perform(MemoryCalls.list)["data"]?["files"]?.array?.isEmpty == true)
+        try await perform(MemoryCalls.setPinned(nil, path, true))
+        #expect(try await perform(MemoryCalls.list(nil))["data"]?["files"]?.array?.contains { $0["path"]?.string == path && $0["pinned"]?.bool == true } == true)
+        #expect(try await perform(MemoryCalls.read(nil, path))["data"]?["content"]?.string == "Use tabs.\n")
+        try await perform(MemoryCalls.delete(nil, path))
+        #expect(try await perform(MemoryCalls.list(nil))["data"]?["files"]?.array?.contains { $0["path"]?.string == path } == false)
 
         try await perform(SettingsCalls.setSSHHost("devbox.example.net"))
         #expect(try await perform(SettingsCalls.getSSHHost).string == "devbox.example.net")
@@ -330,8 +358,6 @@ struct DemoBreadthTests {
     @Test func aServersErrorMessageIsShownInsteadOfItsJSON() {
         let body = #"{"defined":false,"inferable":false,"code":"BAD_REQUEST","message":"Agent memory is disabled"}"#
         #expect(APIError.http(400, body).localizedDescription == "Agent memory is disabled")
-        #expect(APIError.http(502, "<html>Bad Gateway</html>").localizedDescription == "Server error 502: <html>Bad Gateway</html>")
-        #expect(APIError.http(500, #"{"message":""}"#).localizedDescription == #"Server error 500: {"message":""}"#)
     }
 
     // MARK: - Fixtures

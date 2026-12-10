@@ -413,10 +413,15 @@ nonisolated struct DemoState: Sendable {
     var secrets: [String: [JSONValue]] = [:]
     var sandbox: JSONValue
     var limits: JSONValue
+    /// By virtual path (`/memories/<scope>/<name>.md`), seeded from the fixtures.
     var memory: [String: DemoMemoryFile] = [:]
+    /// The last manual consolidation run (`memory/consolidationStatus` reads it back).
+    var consolidationRecord: JSONValue?
     var reads: [String: JSONValue]
     /// `workspace.getAdditionalSystemContext`, by workspace.
     var systemContext: [String: JSONValue] = [:]
+/// The branch a checkout switched to, by workspace, overriding the fixture's current branch.
+    var branchCheckout: [String: String] = [:]
     /// `workspace.setPostCompactionExclusion` items (`plan`, `file:<path>`), by workspace.
     var postCompactionExcluded: [String: Set<String>] = [:]
     /// The current goal (a GoalRecordV1), the board's ended goals and the defaults override, by workspace.
@@ -438,6 +443,11 @@ nonisolated struct DemoState: Sendable {
         mcp = fixtures.mcp
         sandbox = fixtures.sandbox
         limits = fixtures.limits
+        for entry in fixtures.memory.array ?? [] {
+            guard let path = entry["path"]?.string, let content = entry["content"]?.string else { continue }
+            memory[path] = DemoMemoryFile(content: content, pinned: entry["pinned"]?.bool ?? false,
+                                          lastAccessedAt: (Date().timeIntervalSince1970 * 1000).rounded())
+        }
         reads = fixtures.reads
     }
 

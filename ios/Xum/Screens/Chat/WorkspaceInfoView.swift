@@ -37,21 +37,49 @@ struct WorkspaceInfoView: View {
         case timeline = "Timeline"
         case workflows = "Workflows"
         case goal = "Goal"
+        case memory = "Memory"
     }
 
     enum Detail: Hashable {
         case artifact(ArtifactEntry)
         case file(ChangedFile)
+        case branches
+        case memory(MemoryFile)
 
         var title: String {
             switch self {
             case .artifact(let e): (e.path as NSString).lastPathComponent
             case .file(let f): f.shownName
+            case .branches: "Branch"
+            case .memory(let f): f.name
             }
         }
     }
 
     private var workspace: Workspace? { model.list?.workspace(store.workspaceId) }
+
+    /// The pushed memory file editor: saving reloads the tab's list, deleting closes the detail.
+    private func memoryDetail(_ f: MemoryFile) -> some View {
+        MemoryFileView(file: f, workspaceId: store.workspaceId,
+                       changed: { await store.loadMemory() },
+                       inNavigationStack: false,
+                       onDeleted: { withAnimation(.easeOut(duration: 0.2)) { detail = nil } })
+    }
+
+    /// The Memory tab shows only while the memory experiment is on, as the web right sidebar does.
+    private var tabs: [Tab] { Self.visibleTabs(memoryOn: memoryOn) }
+
+    private var memoryOn: Bool { model.serverConfig?["experiments"]?[Experiment.memory]?.bool == true }
+
+    static func visibleTabs(memoryOn: Bool) -> [Tab] {
+        Tab.allCases.filter { $0 != .memory || memoryOn }
+    }
+
+    /// A tab that left the strip (its experiment turned off while selected) falls back to Stats
+    /// instead of leaving the sheet with no tab selected and no body.
+    static func effectiveTab(_ tab: Tab, visible: [Tab]) -> Tab {
+        visible.contains(tab) ? tab : .stats
+    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -61,13 +89,20 @@ struct WorkspaceInfoView: View {
                     switch detail {
                     case .artifact(let e): ArtifactPreview(store: store, entry: e)
                     case .file(let f): FileDiffView(store: store, file: f)
+                    case .branches: BranchPickerView(store: store, workspaceName: workspace?.displayName ?? "Workspace",
+                                                     onDone: closeDetail)
+                    case .memory(let f): memoryDetail(f)
                     }
                 }
                 .id(detail)
                 .transition(.move(edge: .trailing))
             } else {
-                InfoTabStrip(selection: $tab)
-                if tab == .timeline {
+                InfoTabStrip(selection: Binding(
+                    get: { Self.effectiveTab(tab, visible: tabs) },
+                    set: { tab = $0 }
+                ), tabs: tabs)
+                let effective = Self.effectiveTab(tab, visible: tabs)
+                if effective == .timeline {
                     TimelineTab(
                         store: store,
                         onRevealAnchor: onRevealAnchor,
@@ -76,10 +111,10 @@ struct WorkspaceInfoView: View {
                 } else {
                     ScrollView {
                         Group {
-                            switch tab {
+                            switch effective {
                             case .stats: StatsTab(store: store, chat: chat, workspace: workspace,
                                                   serverName: model.servers.current?.name, onCompact: onCompact,
-                                                  composerModel: composerModel, onOpenSideChat: onOpenSideChat)
+                                                  composerModel: composerModel, onOpenSideChat: onOpenSideChat) { open(.branches) }
                             case .artifacts: ArtifactsTab(store: store) { open(.artifact($0)) }
                             case .changes: ChangesTab(store: store) { open(.file($0)) }
                             case .timeline: EmptyView()
@@ -87,13 +122,14 @@ struct WorkspaceInfoView: View {
                             case .goal: GoalTab(store: store.goals, goal: model.list?.activity[store.workspaceId]?.goal,
                                                 isChild: workspace?.raw["parentWorkspaceId"]?.string != nil,
                                                 completeRequested: $goalCompleteRequested)
+                            case .memory: MemoryTab(store: store) { open(.memory($0)) }
                             }
                         }
                         .padding(.horizontal, 16)
                         .padding(.bottom, 24)
                     }
                     .refreshable { await refresh() }
-                    .task(id: tab) { await refresh() }
+                    .task(id: effective) { await refresh() }
                 }
             }
         }
@@ -109,6 +145,8 @@ struct WorkspaceInfoView: View {
     }
 
     private func open(_ d: Detail) { withAnimation(.easeOut(duration: 0.2)) { detail = d } }
+
+    private func closeDetail() { withAnimation(.easeOut(duration: 0.2)) { detail = nil } }
 
     private var header: some View {
         HStack(spacing: 8) {
@@ -213,7 +251,13 @@ struct WorkspaceInfoView: View {
     }
 
     private func refresh() async {
-        switch tab {
+        await Self.refresh(tab, visible: tabs, store: store,
+                           consolidationOn: model.serverConfig?["experiments"]?[Experiment.memoryConsolidation]?.bool == true)
+    }
+
+    /// Reloads the tab on screen: a selection that left the strip refreshes the Stats fallback it shows.
+    static func refresh(_ tab: Tab, visible: [Tab], store: WorkspaceInfoStore, consolidationOn: Bool) async {
+        switch effectiveTab(tab, visible: visible) {
         case .stats:
             await store.loadUsage()
             await store.loadPostCompaction()
@@ -224,6 +268,9 @@ struct WorkspaceInfoView: View {
         case .workflows: break
         // The goal comes from the activity stream; the board reloads with it.
         case .goal: await store.goals.loadBoard()
+        case .memory:
+            await store.loadMemory()
+            if consolidationOn { await store.loadConsolidation() }
         }
     }
 }
@@ -325,6 +372,8 @@ private struct StatsTab: View {
     let onCompact: (() -> Void)?
     let composerModel: String?
     let onOpenSideChat: ((Workspace) -> Void)?
+    /// Opens the branch picker (the web BranchSelector's surface in Workspace Info).
+    var onBranches: (() -> Void)?
 
     @Environment(AppModel.self) private var model
     @State private var closeSideChatError: String?
@@ -345,7 +394,7 @@ private struct StatsTab: View {
                 }
             }
             InfoSection(title: "Compaction") {
-                CompactionSettingsCard(model: thresholdModel, projectPath: workspace?.projectPath)
+                CompactionSettingsCard(model: thresholdModel, projectPath: workspace?.projectPath, workspaceId: store.workspaceId)
             }
             if let state = store.postCompaction, !state.isEmpty {
                 InfoSection(title: "Kept after compaction") {
@@ -390,15 +439,15 @@ private struct StatsTab: View {
                         Text("Some prices are unknown.").textStyle(.caption).foregroundStyle(XumColor.contentSecondary)
                             .padding(.horizontal, 14).frame(minHeight: 40)
                     }
-                    if store.subagentCount > 0 {
+                    if let note = store.subagentNote {
                         Divider().overlay(XumColor.border).padding(.leading, 14)
-                        Text("Includes \(InfoFormat.cost(store.subagentCost)) from \(store.subagentCount) open sub-agent\(store.subagentCount == 1 ? "" : "s").")
+                        Text(note)
                             .textStyle(.caption).foregroundStyle(XumColor.contentSecondary)
                             .padding(.horizontal, 14).frame(minHeight: 40)
                     }
                 }
             }
-            if let health = store.cacheHealth {
+            if let health = store.cacheHealth(live: chat?.liveUsage) {
                 InfoSection(title: "Prompt cache", trailing: health.readRatio.map { "\(Int(($0 * 100).rounded()))% read" } ?? "– read") {
                     InfoRow(label: "Writes", value: InfoFormat.tokens(health.writeTokens))
                     Divider().overlay(XumColor.border).padding(.leading, 14)
@@ -437,7 +486,7 @@ private struct StatsTab: View {
         if let workspace {
             VStack(spacing: 0) {
                 if !workspace.isScratch {
-                    InfoRow(label: "Branch", value: workspace.name, secondaryLabel: true)
+                    branchRow(workspace)
                     Divider().overlay(XumColor.border).padding(.leading, 14)
                 }
                 InfoRow(label: "Runs on", value: RunsOn.label(workspace.runtime), secondaryLabel: true, mono: false)
@@ -449,6 +498,33 @@ private struct StatsTab: View {
             .padding(.vertical, 2)
             .card(radius: 24)
             .padding(.top, 8)
+        }
+    }
+
+    /// The web BranchSelector is offered for every repository workspace; outside a git repo the
+    /// picker says so when opened. The row never probes on its own: opening Workspace Info must
+    /// not wake a stopped container runtime (executeBash calls ensureReady), so until the user
+    /// opens the picker the row shows the workspace's metadata name, like the web's overview row
+    /// before its gated passive git status answers.
+    @ViewBuilder private func branchRow(_ workspace: Workspace) -> some View {
+        if store.branchIsGit == false {
+            InfoRow(label: "Branch", value: workspace.name, secondaryLabel: true)
+        } else {
+            Button {
+                onBranches?()
+            } label: {
+                HStack(spacing: 0) {
+                    InfoRow(label: "Branch", value: store.branch ?? workspace.name, secondaryLabel: true)
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(XumColor.contentSecondary)
+                        .padding(.trailing, 14)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(store.isSwitchingBranch)
+            .accessibilityLabel("Branch \(store.branch ?? workspace.name)")
         }
     }
 
@@ -606,7 +682,7 @@ private struct PostCompactionCard: View {
                 let items = state.trackedFilePaths.map(PostCompactionState.fileItem)
                 let included = items.filter { !state.excluded.contains($0) }.count
                 HStack {
-                    Text("\(included) of \(items.count) file diffs").textStyle(.callout, size: 15).foregroundStyle(XumColor.contentSecondary)
+                    Text("\(included) of \(items.count) file diff\(items.count == 1 ? "" : "s")").textStyle(.callout, size: 15).foregroundStyle(XumColor.contentSecondary)
                     Spacer(minLength: 12)
                     Button(included == 0 ? "Include all" : "Exclude all") { toggle(items, included > 0) }
                         .buttonStyle(CardChipStyle(kind: .secondary))
@@ -1391,17 +1467,207 @@ private struct FileDiffView: View {
     }
 }
 
+// MARK: - Branch picker
+
+/// The web BranchSelector as a pushed page: a search field, expandable remotes and a tap-to-checkout
+/// list running the same git commands through `workspace/executeBash`. Outside a git repo it shows
+/// plain text only. A failed checkout keeps the page open with git's own error; a success closes it
+/// (the web closes the popover) with the branch row already showing the new branch.
+private struct BranchPickerView: View {
+    let store: WorkspaceInfoStore
+    let workspaceName: String
+    var onDone: () -> Void
+
+    @State private var search = ""
+    @State private var expanded: Set<String> = []
+
+    private var needle: String { search.lowercased() }
+    /// One match rule for headers and rows: an empty search matches every branch.
+    private var branchMatches: (String) -> Bool { WorkspaceInfoStore.matchesBranchFilter(needle) }
+    private var filteredLocals: [String] { store.localBranches.filter(branchMatches) }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            searchField
+            if store.branchIsGit == false {
+                EmptyNote(icon: "arrow.triangle.branch", text: "\(workspaceName) is not a git repository.")
+            } else {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 12) {
+                        remotesSection
+                        localSection
+                        if let error = store.checkoutError {
+                            Text(error)
+                                .textStyle(.caption)
+                                .foregroundStyle(XumColor.destructive)
+                        }
+                    }
+                    .padding(.bottom, 24)
+                }
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.top, 8)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        .background(XumColor.surfacePrimary)
+        .task { await store.openBranchPicker() }
+    }
+
+    private var searchField: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "magnifyingglass")
+                .font(.system(size: 14))
+                .foregroundStyle(XumColor.contentSecondary)
+            TextField("Search branches", text: $search)
+                .font(XumTextStyle.code.font(size: 14))
+                .foregroundStyle(XumColor.contentPrimary)
+                .autocorrectionDisabled()
+                .textInputAutocapitalization(.never)
+            if store.branchesLoading || store.isSwitchingBranch {
+                ProgressView().controlSize(.small)
+            }
+        }
+        .padding(.horizontal, 12)
+        .frame(minHeight: 44)
+        .card(radius: 12)
+    }
+
+    /// Remotes as expandable groups, their branch lists lazy-loaded the web's way; fetched remotes
+    /// with no match for the search hide themselves.
+    @ViewBuilder private var remotesSection: some View {
+        ForEach(store.remotes, id: \.self) { remote in
+            let fetched = store.remotesFetched(remote)
+            let matches = (store.remoteBranches[remote] ?? []).filter(branchMatches)
+            if !fetched || !matches.isEmpty {
+                VStack(alignment: .leading, spacing: 0) {
+                    Button {
+                        toggle(remote)
+                    } label: {
+                        HStack(spacing: 8) {
+                            Image(systemName: "chevron.right")
+                                .font(.system(size: 11, weight: .semibold))
+                                .rotationEffect(.degrees(expanded.contains(remote) ? 90 : 0))
+                            Image(systemName: "globe").font(.system(size: 13))
+                            Text(remote).font(XumTextStyle.code.font(size: 13))
+                            Spacer(minLength: 0)
+                        }
+                        .foregroundStyle(XumColor.contentPrimary)
+                        .padding(.horizontal, 12)
+                        .frame(minHeight: 40)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    if expanded.contains(remote) {
+                        Group {
+                            if store.remoteBranches[remote] == nil {
+                                HStack { Spacer(); ProgressView().controlSize(.small); Spacer() }.padding(.vertical, 8)
+                            } else if matches.isEmpty {
+                                Text("No branches").textStyle(.caption).foregroundStyle(XumColor.contentSecondary).padding(.leading, 24)
+                            } else {
+                                ForEach(matches, id: \.self) { ref in
+                                    branchRow(shortName(ref, in: remote), checked: WorkspaceInfoStore.shortRemoteBranch(ref) == store.branch) {
+                                        checkout(ref, isRemote: true)
+                                    }
+                                }
+                                if store.remoteTruncated[remote] == true && needle.isEmpty {
+                                    moreNote
+                                }
+                            }
+                        }
+                        .padding(.leading, 16)
+                    }
+                }
+            }
+        }
+    }
+
+    @ViewBuilder private var localSection: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            if store.branchesLoading && store.localBranches.count <= 1 {
+                HStack { Spacer(); ProgressView().controlSize(.small); Spacer() }.padding(.vertical, 12)
+            } else if filteredLocals.isEmpty {
+                Text("No matching branches")
+                    .textStyle(.caption)
+                    .foregroundStyle(XumColor.contentSecondary)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 12)
+            } else {
+                ForEach(filteredLocals, id: \.self) { name in
+                    branchRow(name, checked: name == store.branch) { checkout(name, isRemote: false) }
+                }
+                if store.localBranchesTruncated && needle.isEmpty { moreNote }
+            }
+        }
+    }
+
+    private var moreNote: some View {
+        Text("+more branches (use search)")
+            .textStyle(.caption)
+            .italic()
+            .foregroundStyle(XumColor.contentSecondary)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 4)
+    }
+
+    private func branchRow(_ name: String, checked: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 8) {
+                Image(systemName: "checkmark")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(XumColor.contentPrimary)
+                    .opacity(checked ? 1 : 0)
+                    .frame(width: 14)
+                Text(name)
+                    .font(XumTextStyle.code.font(size: 13))
+                    .foregroundStyle(XumColor.contentPrimary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, 12)
+            .frame(minHeight: 40)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(store.isSwitchingBranch)
+        .accessibilityLabel(checked ? "\(name), current branch" : name)
+    }
+
+    /// A remote row shows the web's display name (`<branch>` for `origin/<branch>`).
+    private func shortName(_ ref: String, in remote: String) -> String {
+        ref.hasPrefix("\(remote)/") ? String(ref.dropFirst(remote.count + 1)) : ref
+    }
+
+    private func toggle(_ remote: String) {
+        if expanded.contains(remote) {
+            expanded.remove(remote)
+        } else {
+            expanded.insert(remote)
+            Task { await store.loadRemoteBranches(remote) }
+        }
+    }
+
+    private func checkout(_ row: String, isRemote: Bool) {
+        Task {
+            await store.checkoutBranch(row, isRemote: isRemote)
+            if store.checkoutError == nil { onDone() }
+        }
+    }
+}
+
 /// The info tabs as buttons sized to their labels. Six tabs do not fit a phone width as equal
 /// segments, and a segmented control truncates them and takes a horizontal drag as a tab change,
 /// so the strip scrolls instead.
 private struct InfoTabStrip: View {
     @Binding var selection: WorkspaceInfoView.Tab
+    /// Gated tabs stay out of the strip: the Memory tab shows only while its experiment is on.
+    var tabs: [WorkspaceInfoView.Tab] = WorkspaceInfoView.Tab.allCases
 
     var body: some View {
         ScrollViewReader { proxy in
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 2) {
-                    ForEach(WorkspaceInfoView.Tab.allCases, id: \.self) { tab in
+                    ForEach(tabs, id: \.self) { tab in
                         let selected = tab == selection
                         Button { selection = tab } label: {
                             Text(tab.rawValue)
@@ -1424,6 +1690,9 @@ private struct InfoTabStrip: View {
                 .padding(.horizontal, 16)
             }
             .padding(.vertical, 8)
+            // Returning from a detail rebuilds the strip, so bring the selected chip back into
+            // view; on a fresh open this is a no-op for the leading Stats chip.
+            .onAppear { proxy.scrollTo(selection) }
             .onChange(of: selection) { _, tab in proxy.scrollTo(tab) }
         }
     }
