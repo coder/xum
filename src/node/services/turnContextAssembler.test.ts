@@ -2637,7 +2637,7 @@ describe("buildStreamSystemContext", () => {
     expect(events.indexOf("instruction-read")).toBeLessThan(events.indexOf("agent-scan-released"));
   });
 
-  test("includes proactive memory guidance only when the memory tool is available", async () => {
+  test("builds one memory section from the memory setting", async () => {
     using tempRoot = new DisposableTempDir("stream-system-context-memory-guidance");
 
     const projectPath = path.join(tempRoot.path, "project");
@@ -2662,60 +2662,53 @@ describe("buildStreamSystemContext", () => {
       cfg,
       isSubagentWorkspace: false,
     };
-
-    const withMemory = await buildSystemContextForTest({
-      ...buildArgs,
-      memoryToolAvailable: true,
-    });
-    expect(withMemory.systemMessage).toContain("<memory-tool-guidance>");
-    const memorySection = (text: string) =>
-      text.split("<memory-tool-guidance>")[1].split("</memory-tool-guidance>")[0].split("\n");
-    const pluginContext = "\nPlugin-specific context to preserve.";
-    // Late middleware that keeps the memory tool leaves the prompt untouched.
-    expect(removeMemoryGuidance(withMemory.systemMessage + pluginContext, true)).toBe(
-      withMemory.systemMessage + pluginContext
-    );
-    const lateMemoryDenied = removeMemoryGuidance(withMemory.systemMessage + pluginContext, false);
-    expect(lateMemoryDenied).not.toContain("<memory-tool-guidance>");
-    expect(lateMemoryDenied).toContain(pluginContext);
-
-    // Guidance must stay in lockstep with tool availability: a prompt must
-    // not steer the agent toward a tool the toolset does not have.
-    const withoutMemory = await buildSystemContextForTest(buildArgs);
-    expect(withoutMemory.systemMessage).not.toContain("<memory-tool-guidance>");
-    const writable = await buildSystemContextForTest({
-      ...buildArgs,
-      memoryToolAvailable: true,
-      tokenBudgetEnabled: true,
-      workspaceMemoryWritable: true,
-    });
-    const readOnly = await buildSystemContextForTest({
-      ...buildArgs,
-      memoryToolAvailable: true,
-      tokenBudgetEnabled: true,
-      workspaceMemoryWritable: false,
-    });
-    const noMemory = await buildSystemContextForTest({
-      ...buildArgs,
-      memoryToolAvailable: false,
-      tokenBudgetEnabled: true,
-      workspaceMemoryWritable: true,
-    });
+    const memorySections = (text: string) =>
+      text
+        .split("<memory>")
+        .slice(1)
+        .map((part) => part.split("</memory>")[0]);
     const guidanceSection = (text: string) =>
       text.split("<context-window-guidance>")[1]?.split("</context-window-guidance>")[0];
-    const guidance = guidanceSection(writable.systemMessage);
-    expect(guidance).toBeDefined();
+    const pluginContext = "\nPlugin-specific context to preserve.";
+
+    const build = async (setting: { memoryToolAvailable: boolean; writable: boolean }) =>
+      (
+        await buildSystemContextForTest({
+          ...buildArgs,
+          memoryToolAvailable: setting.memoryToolAvailable,
+          workspaceMemoryWritable: setting.writable,
+          tokenBudgetEnabled: true,
+        })
+      ).systemMessage;
+    const writable = await build({ memoryToolAvailable: true, writable: true });
+    const readOnly = await build({ memoryToolAvailable: true, writable: false });
+    const noMemory = await build({ memoryToolAvailable: false, writable: true });
+
+    // Each setting says the memory rules once, in its own form.
+    for (const systemMessage of [writable, readOnly, noMemory]) {
+      expect(memorySections(systemMessage)).toHaveLength(1);
+    }
+    const [writableSection] = memorySections(writable);
+    const [readOnlySection] = memorySections(readOnly);
+    const [offSection] = memorySections(noMemory);
+    expect(new Set([writableSection, readOnlySection, offSection]).size).toBe(3);
+    // A prompt must not steer the agent toward a tool the toolset does not have.
+    expect(offSection).not.toContain("memory tool");
+    expect(guidanceSection(noMemory)).toBeUndefined();
+
+    // Prompt cache: the setting changes the memory section and nothing else.
+    const withoutMemorySection = (text: string) =>
+      text.replace(/<memory>[\s\S]*?<\/memory>/, "<memory/>");
+    expect(withoutMemorySection(readOnly)).toBe(withoutMemorySection(writable));
     // Every agent may write its session checkpoint, so read-only agents get the same guidance.
-    expect(guidanceSection(readOnly.systemMessage)).toBe(guidance);
-    // The checkpoint lives in memory, so the guidance leaves with the memory tool.
-    expect(guidanceSection(noMemory.systemMessage)).toBeUndefined();
-    expect(guidanceSection(withMemory.systemMessage)).toBeUndefined();
-    expect(memorySection(readOnly.systemMessage)).not.toEqual(
-      memorySection(writable.systemMessage)
-    );
-    for (const systemMessage of [readOnly.systemMessage, writable.systemMessage]) {
+    expect(guidanceSection(readOnly)).toBeDefined();
+
+    // Late middleware that keeps the memory tool leaves the prompt untouched.
+    expect(removeMemoryGuidance(writable + pluginContext, true)).toBe(writable + pluginContext);
+    // Late middleware that removes it leaves the memory-off section and the plugin's additions.
+    for (const systemMessage of [readOnly, writable]) {
       const filtered = removeMemoryGuidance(systemMessage + pluginContext, false);
-      expect(filtered).not.toContain("<memory-tool-guidance>");
+      expect(memorySections(filtered)).toEqual([offSection]);
       expect(guidanceSection(filtered)).toBeUndefined();
       expect(filtered).toContain(pluginContext);
     }
