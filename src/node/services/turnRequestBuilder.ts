@@ -3368,12 +3368,16 @@ export class TurnRequestBuilder {
     // outrank tool results, and a view update must not change the cached system prefix.
     // chat.jsonl keeps it only as that row's MuxMetadata.mcpAppContext, so later requests send
     // it at the same place and the cached prefix holds; a changed context rides on the newest
-    // row. It never becomes user text. It goes in only (1) for servers this turn actually
+    // row. It never becomes user text. A new block goes in only (1) for servers this turn actually
     // enabled (the validated inventory above; none when the serve failed closed), (2) attributed
     // to the server and view named by the view's result record, inside the block, whose text
     // cannot close a <view> or the block, so nothing after the host's own closing tag can pose
     // as the user's text, and (3) after a durable hook-context row, so "model-visible => logged"
     // holds.
+    // A block recorded on an earlier row keeps going out after its server is disabled or its view
+    // clears its context, the same way that server's earlier tool results stay in history: the
+    // model already read it, and dropping it would rewrite the cached prefix. Decision by Thomas
+    // Kosiewski (GitHub ThomasK33), 2026-12-10.
     // Each view's latest update replaces its previous one in the store, so only the last update
     // before this request is sent. It is kept for later turns too, not cleared on use: the spec
     // says "This context will be used in future turns" (MCP Apps 2026-01-26).
