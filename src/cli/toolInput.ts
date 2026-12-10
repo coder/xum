@@ -101,11 +101,18 @@ function flagsOf(schema: ToolInputJsonSchema): Flag[] {
   return [...flags.values()];
 }
 
+/** `--goal-id` also names `goal_id` or `goalId`: models write flags in kebab case by habit. */
 function lookupFlag(flags: readonly Flag[], key: string): Flag | undefined {
-  return (
-    flags.find((flag) => flag.name === key) ??
-    flags.find((flag) => flag.name === key.replace(/-/g, "_"))
-  );
+  const names = [
+    key,
+    key.replace(/-/g, "_"),
+    key.replace(/-([a-z0-9])/g, (_, c: string) => c.toUpperCase()),
+  ];
+  for (const name of names) {
+    const flag = flags.find((candidate) => candidate.name === name);
+    if (flag !== undefined) return flag;
+  }
+  return undefined;
 }
 
 function scalarValue(kind: ScalarKind, text: string): unknown {

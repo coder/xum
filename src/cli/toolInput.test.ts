@@ -73,8 +73,14 @@ describe("parseToolArgs", () => {
     expect(parseError(["--options", "{depth"])).toContain("--options takes JSON text");
   });
 
-  test("kebab-case flags name snake_case properties", () => {
+  test("kebab-case flags name snake_case and camelCase properties", () => {
     expect(parse(["--task-id", "t2"]).flags).toEqual({ task_id: "t2" });
+    const camel: ToolInputJsonSchema = {
+      type: "object",
+      properties: { goalId: { type: "string" } },
+    };
+    expect(parse(["--goal-id", "g1"], camel).flags).toEqual({ goalId: "g1" });
+    expect(parse(["--goalId", "g2"], camel).flags).toEqual({ goalId: "g2" });
   });
 
   test("--json and --output are the CLI's: a property named output is set through --json", () => {
