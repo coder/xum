@@ -32,6 +32,7 @@ struct WorkspaceInfoView: View {
         case artifacts = "Artifacts"
         case timeline = "Timeline"
         case workflows = "Workflows"
+        case goal = "Goal"
     }
 
     enum Detail: Hashable {
@@ -61,12 +62,7 @@ struct WorkspaceInfoView: View {
                 .id(detail)
                 .transition(.move(edge: .trailing))
             } else {
-                Picker("Workspace info", selection: $tab) {
-                    ForEach(Tab.allCases, id: \.self) { Text($0.rawValue).tag($0) }
-                }
-                .pickerStyle(.segmented)
-                .padding(.horizontal, 16)
-                .padding(.vertical, 8)
+                InfoTabStrip(selection: $tab)
                 if tab == .timeline {
                     TimelineTab(
                         store: store,
@@ -84,6 +80,8 @@ struct WorkspaceInfoView: View {
                             case .changes: ChangesTab(store: store) { open(.file($0)) }
                             case .timeline: EmptyView()
                             case .workflows: WorkflowsTab(store: store.workflows)
+                            case .goal: GoalTab(store: store.goals, goal: model.list?.activity[store.workspaceId]?.goal,
+                                                isChild: workspace?.raw["parentWorkspaceId"]?.string != nil)
                             }
                         }
                         .padding(.horizontal, 16)
@@ -211,6 +209,8 @@ struct WorkspaceInfoView: View {
         case .timeline: break
         // The tab follows workflows.subscribe, whose next snapshot or change refreshes it.
         case .workflows: break
+        // The goal comes from the activity stream; the board reloads with it.
+        case .goal: await store.goals.loadBoard()
         }
     }
 }
@@ -923,5 +923,43 @@ private struct FileDiffView: View {
             .padding(.horizontal, 12)
             .frame(minWidth: 600, minHeight: 20, alignment: .leading)
             .background(add ? XumColor.surfaceGitAdded : del ? XumColor.surfaceGitDeleted : Color.clear)
+    }
+}
+
+/// The info tabs as buttons sized to their labels. Six tabs do not fit a phone width as equal
+/// segments, and a segmented control truncates them and takes a horizontal drag as a tab change,
+/// so the strip scrolls instead.
+private struct InfoTabStrip: View {
+    @Binding var selection: WorkspaceInfoView.Tab
+
+    var body: some View {
+        ScrollViewReader { proxy in
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 2) {
+                    ForEach(WorkspaceInfoView.Tab.allCases, id: \.self) { tab in
+                        let selected = tab == selection
+                        Button { selection = tab } label: {
+                            Text(tab.rawValue)
+                                .font(.footnote.weight(selected ? .semibold : .medium))
+                                .lineLimit(1)
+                                .fixedSize()
+                                .foregroundStyle(selected ? XumColor.contentPrimary : XumColor.contentSecondary)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 6)
+                                .background(selected ? XumColor.surfaceQuaternary : .clear, in: .capsule)
+                                .contentShape(.capsule)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityAddTraits(selected ? .isSelected : [])
+                        .id(tab)
+                    }
+                }
+                .padding(2)
+                .background(XumColor.surfaceTertiary, in: .capsule)
+                .padding(.horizontal, 16)
+            }
+            .padding(.vertical, 8)
+            .onChange(of: selection) { _, tab in proxy.scrollTo(tab) }
+        }
     }
 }

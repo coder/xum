@@ -395,7 +395,13 @@ final class WorkspaceListStore {
         guard ev["type"]?.string == "activity", let id = ev["workspaceId"]?.string else { return }
         let before = activity[id]
         let wasStreaming = before?.streaming ?? false
-        let a = ev["activity"].flatMap { $0.isNull ? nil : WorkspaceActivity(json: $0) }
+        var a = ev["activity"].flatMap { $0.isNull ? nil : WorkspaceActivity(json: $0) }
+        // WorkspaceStore.applyWorkspaceActivitySnapshot: a transientGoalOnly event overlays a live
+        // goal on a stale baseline, so only its goal replaces what is shown.
+        if ev["activity"]?["transientGoalOnly"]?.bool == true, var merged = before {
+            merged.goal = a?.goal
+            a = merged
+        }
         activitySeq += 1
         if refreshing > 0 { activityLog.append((activitySeq, id, a)) }
         activity[id] = a
