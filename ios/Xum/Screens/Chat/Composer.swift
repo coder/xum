@@ -21,6 +21,8 @@ struct Composer: View {
     var onPickAuto: (() -> Void)?
     var placeholder: String
     var isStreaming: Bool
+    /// A command's request is in flight (the web's sending state): Send waits and shows it.
+    var sending = false
     var contextFraction: Double?
     /// False while the chat cannot take a send yet (transcript or models still loading).
     var ready = true
@@ -64,7 +66,7 @@ struct Composer: View {
     @State private var photoItems: [PhotosPickerItem] = []
 
     private var canSend: Bool {
-        ready && hasContent && processingAttachments == 0
+        ready && hasContent && processingAttachments == 0 && !sending
     }
 
     private var hasContent: Bool {
@@ -299,14 +301,16 @@ struct Composer: View {
             .buttonStyle(.plain)
             .accessibilityLabel("Stop the agent")
         }
-        if !isStreaming || hasContent {
+        if !isStreaming || hasContent || sending {
             Button(action: onSend) {
-                Image(systemName: "arrow.up")
-                    .composerRoundButton(prominent: true)
+                Group {
+                    if sending { ProgressView().tint(XumColor.contentInvert).controlSize(.small) } else { Image(systemName: "arrow.up") }
+                }
+                .composerRoundButton(prominent: true)
             }
             .buttonStyle(.plain)
             .disabled(!canSend)
-            .opacity(canSend ? 1 : 0.32)
+            .opacity(canSend || sending ? 1 : 0.32)
             .keyboardShortcut(.return, modifiers: .command)
             .contextMenu {
                 if canSend, onCancelEdit == nil, let onSendAfterTurn {
@@ -314,7 +318,7 @@ struct Composer: View {
                     Button(QueuedMessage.DispatchMode.turnEnd.menuLabel, action: onSendAfterTurn)
                 }
             }
-            .accessibilityLabel("Send")
+            .accessibilityLabel(sending ? "Sending" : "Send")
         }
     }
 }

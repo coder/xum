@@ -96,6 +96,36 @@ struct DemoBreadthTests {
         #expect(seen.all.isEmpty)
     }
 
+    /// /side: a hidden copy of the chat that streams on its own and is removed when it closes,
+    /// leaving the main chat as it was.
+    @Test func aSideChatStreamsBesideItsChatAndIsDiscardedOnClose() async throws {
+        let (app, list, seen) = try await entered()
+        let main = try #require(app.chatStore(workspaceId))
+        await demoWait { main.caughtUp }
+        let mainMessages = main.messages.map(\.id)
+
+        let side = try await app.openSideChat(from: workspaceId)
+        #expect(side.isSideChat && side.parentWorkspaceId == workspaceId)
+        #expect(list.workspace(side.id)?.isSideChat == true)
+        #expect(!list.visibleWorkspaces.contains { $0.id == side.id })
+        let tree = WorkspaceTree.build(roots: list.visibleWorkspaces, all: list.workspaces, activity: list.activity)
+        #expect(tree[workspaceId]?.contains { $0.id == side.id } != true)
+
+        let chat = try #require(app.chatStore(side.id))
+        await demoWait { chat.caughtUp }
+        #expect(chat.messages.count == mainMessages.count)
+        try await chat.send("Why a token bucket?", model: app.defaultModel, agentId: "exec", thinking: .medium)
+        await demoWait { !chat.isStreaming && chat.messages.count == mainMessages.count + 2 }
+        #expect(chat.messages.last?.role == .assistant && chat.messages.last?.text.isEmpty == false)
+
+        await app.discardSideChat(side)
+        await demoWait { list.workspace(side.id) == nil }
+        #expect(list.workspace(side.id) == nil)
+        #expect(main.messages.map(\.id) == mainMessages)
+        #expect(await refused(try #require(app.servers.currentClient), "workspace/updateTitle", ["workspaceId": .string(side.id), "title": "x"]) != nil)
+        #expect(seen.all.isEmpty)
+    }
+
     @Test func theInfoScreensReadChangesUsageAndTimingWithoutRunningAnything() async throws {
         let (app, list, seen) = try await entered()
         await list.refreshDiffStats()

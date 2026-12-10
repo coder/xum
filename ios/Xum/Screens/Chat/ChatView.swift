@@ -60,6 +60,10 @@ struct ChatView: View {
     @State private var planFile: (toolId: String, content: String)?
     /// A response fork is in flight: a second tap would make a second workspace.
     @State private var forking = false
+    /// The /side chat shown over this one; closing it discards it.
+    @State private var sideChat: OpenSideChat?
+    @State private var isShown = false
+    @State private var sideChatOpening = false
     /// The typed /clear waiting for its confirmation.
     @State private var confirmingClear: String?
     @State private var confirmingBoundaryEdit = false
@@ -137,6 +141,7 @@ struct ChatView: View {
         .toolbar { toolbarContent }
         .toolbar(.hidden, for: .tabBar)
         .onAppear {
+            isShown = true
             attach()
             store?.viewerAppeared()
             model.visibleChatId = workspaceId
@@ -173,7 +178,9 @@ struct ChatView: View {
             // Only the shown chat keeps its onChat and drafts streams, as the web subscribes only
             // the active workspace (WorkspaceStore.ts onChatControllers); the transcript stays
             // on screen through the replay when it is opened again.
+            isShown = false
             store?.viewerDisappeared()
+            sideChatClosed()
             if (store?.viewers ?? 0) == 0, model.visibleChatId == workspaceId { model.visibleChatId = nil }
             if let list = model.list {
                 list.markRead(workspaceId)
@@ -212,6 +219,9 @@ struct ChatView: View {
                 .presentationDetents([.medium, .large])
                 .presentationBackground(XumColor.surfacePrimary)
             }
+        }
+        .sheet(item: Binding(get: { sideChat }, set: { if $0 == nil { sideChatClosed() } })) { opened in
+            SideChatSheet(workspace: opened.workspace, parentId: workspaceId, onClose: sideChatClosed)
         }
         .task(id: lineStore == nil) { await lineStore?.loadInstructions() }
         .task(id: lineStore == nil) { await lineStore?.followBashes() }
@@ -1106,6 +1116,7 @@ struct ChatView: View {
                     onPickAuto: { selection.autoModel = true; rememberPick() },
                     placeholder: placeholder(store, question: question != nil),
                     isStreaming: store.isStreaming,
+                    sending: sideChatOpening,
                     contextFraction: store.contextTokens.map { min(1, Double($0) / Double(ModelName.contextWindow(store.lastModel ?? modelId))) },
                     ready: canDispatch(store) || canDefer(store),
                     attachments: store.draft.visibleAttachments,
@@ -1437,6 +1448,10 @@ struct ChatView: View {
         // Read from the text as typed, so `/skill … $other` names both and the slash ref wins.
         let inline = InlineSkills.refs(in: text, skills: store.skills)
         let inlineMetadata = InlineSkills.metadata(nil, adding: inline)
+        if workspace?.isSideChat == true, SlashCommands.refusedInSideChat(text) {
+            store.report(SlashCommands.sideChatRefusal)
+            return
+        }
         switch SlashCommands.parse(text, skills: store.skills) {
         case nil:
             // Captured before markPickSent: a re-pick equal to the saved settings retires the
@@ -1480,6 +1495,8 @@ struct ChatView: View {
             Task { await forkOrCreate(store, typed: typed, message: message, fork: true) }
         case .new(let message)?:
             Task { await forkOrCreate(store, typed: typed, message: message, fork: false) }
+        case .side?:
+            Task { await openSideChat(store, typed: typed) }
         case .idle(let hours)?:
             if let projectPath = workspace?.projectPath {
                 Task { await store.setIdle(hours: hours, projectPath: projectPath, typed: typed) }
@@ -1553,6 +1570,39 @@ struct ChatView: View {
         }
     }
 
+    /// /side and /btw (chatCommands.handleSideCommand): the side chat opens over this chat and
+    /// the typed command comes back if it cannot.
+    private func openSideChat(_ store: ChatStore, typed: String) async {
+        // One side chat at a time (the web's sending state): a second would take the only slot
+        // and leave the first with no sheet to close it.
+        guard !sideChatOpening, sideChat == nil else {
+            store.report("A side chat is already open.")
+            return
+        }
+        sideChatOpening = true
+        defer { sideChatOpening = false }
+        store.draft.setText("")
+        do {
+            let w = try await model.openSideChat(from: workspaceId)
+            // Left before the side chat existed: no sheet could ever close it.
+            guard isShown else {
+                await model.discardSideChat(w, on: model.list)
+                return
+            }
+            sideChat = OpenSideChat(workspace: w, list: model.list)
+        } catch {
+            store.draft.restore(typed)
+            store.report("Side Chat Failed: \(error.localizedDescription)")
+        }
+    }
+
+    private func sideChatClosed() {
+        guard let opened = sideChat else { return }
+        sideChat = nil
+        if model.visibleChatId == opened.workspace.id || model.visibleChatId == nil { model.visibleChatId = workspaceId }
+        Task { await model.discardSideChat(opened.workspace, on: opened.list) }
+    }
+
     // MARK: - Toolbar
 
     @ToolbarContentBuilder private var toolbarContent: some ToolbarContent {
@@ -1582,27 +1632,32 @@ struct ChatView: View {
                 .foregroundStyle(XumColor.contentPrimary)
                 .background(showInfo ? XumColor.surfaceTertiary : .clear, in: Circle())
                 .accessibilityLabel("Workspace info")
-                Menu {
-                    if let workspace {
-                        WorkspaceActionItems(workspace: workspace, surface: .chat)
-                        Divider()
-                    }
-                    Button("Chat Instructions") { activityBinding.wrappedValue = .instructions }
-                    Button("Refresh") {
-                        store?.stop()
-                        store?.start()
-                    }
-                } label: {
-                    Image(systemName: "ellipsis")
-                        .font(.system(size: 14, weight: .semibold))
-                        .frame(width: 32, height: 32)
-                        .contentShape(Rectangle())
-                }
-                .foregroundStyle(XumColor.contentPrimary)
-                .accessibilityLabel("More")
+                // The web's side chat pane has no menu: its settings and lifecycle are the main chat's.
+                if workspace?.isSideChat != true { moreMenu }
             }
 
         }
+    }
+
+    private var moreMenu: some View {
+        Menu {
+            if let workspace {
+                WorkspaceActionItems(workspace: workspace, surface: .chat)
+                Divider()
+            }
+            Button("Chat Instructions") { activityBinding.wrappedValue = .instructions }
+            Button("Refresh") {
+                store?.stop()
+                store?.start()
+            }
+        } label: {
+            Image(systemName: "ellipsis")
+                .font(.system(size: 14, weight: .semibold))
+                .frame(width: 32, height: 32)
+                .contentShape(Rectangle())
+        }
+        .foregroundStyle(XumColor.contentPrimary)
+        .accessibilityLabel("More")
     }
 
     /// What the workspace waits on the user for, in the subtitle (H5, H6).
@@ -1622,7 +1677,8 @@ struct ChatView: View {
                 .textStyle(.code, size: 11)
                 .foregroundStyle(XumColor.warning)
                 .lineLimit(1)
-        } else {
+        } else if workspace?.isSideChat != true {
+            // A side chat runs in its main chat's checkout, so a runtime here would misdescribe it.
             let ws = workspace
             let runtime = ws?.runtime ?? .local
             let base = XumColor.contentSecondary
@@ -1636,6 +1692,13 @@ struct ChatView: View {
             .lineLimit(1)
         }
     }
+}
+
+/// A /side chat over its main chat and the server it lives on, where closing it discards it.
+private struct OpenSideChat: Identifiable {
+    let workspace: Workspace
+    let list: WorkspaceListStore?
+    var id: String { workspace.id }
 }
 
 /// Runs `content` in its own body, so the observable reads in it re-render only this view.
