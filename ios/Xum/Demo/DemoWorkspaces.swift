@@ -102,13 +102,30 @@ nonisolated extension DemoState {
             let ttft = min(600, total - tool)
             return Timing(total: total, tool: tool, streaming: total - tool - ttft, ttft: ttft, output: reply["metadata"]?["usage"]?["outputTokens"]?.double ?? 0)
         }
-        let all = replies(id).map(timing)
-        func sum(_ value: (Timing) -> Double) -> JSONValue { .number(all.reduce(0) { $0 + value($1) }) }
-        let session: JSONValue = ["totalDurationMs": sum(\.total), "totalToolExecutionMs": sum(\.tool), "totalStreamingMs": sum(\.streaming),
-                                  "totalTtftMs": sum(\.ttft), "ttftCount": .number(Double(all.count)), "responseCount": .number(Double(all.count)),
-                                  "totalOutputTokens": sum(\.output), "totalReasoningTokens": 0, "byModel": [:]]
+        let cleared = statsCleared[id] ?? []
+        let counted = replies(id).filter { !cleared.contains($0["id"]?.string ?? "") }
+        func totals(_ all: [Timing]) -> [String: JSONValue] {
+            func sum(_ value: (Timing) -> Double) -> JSONValue { .number(all.reduce(0) { $0 + value($1) }) }
+            return ["totalDurationMs": sum(\.total), "totalToolExecutionMs": sum(\.tool), "totalStreamingMs": sum(\.streaming),
+                    "totalTtftMs": sum(\.ttft), "ttftCount": .number(Double(all.count)), "responseCount": .number(Double(all.count)),
+                    "totalOutputTokens": sum(\.output), "totalReasoningTokens": 0]
+        }
+        let all = counted.map(timing)
+        // Keyed model:agentId, as SessionTimingService keys them.
+        let groups = Dictionary(grouping: counted) { r in
+            "\(r["metadata"]?["model"]?.string ?? ""):\(r["metadata"]?["agentId"]?.string ?? "exec")"
+        }
+        let byModel = groups.mapValues { rs -> JSONValue in
+            var entry = totals(rs.map(timing))
+            entry["model"] = rs[0]["metadata"]?["model"] ?? ""
+            entry["agentId"] = rs[0]["metadata"]?["agentId"] ?? "exec"
+            return .object(entry)
+        }
+        var sessionTotals = totals(all)
+        sessionTotals["byModel"] = .object(byModel)
+        let session = JSONValue.object(sessionTotals)
         var lastRequest: JSONValue?
-        if let reply = replies(id).last, let t = all.last {
+        if let reply = counted.last, let t = all.last {
             lastRequest = ["messageId": reply["id"] ?? "", "model": reply["metadata"]?["model"] ?? "", "mode": "exec",
                            "agentId": reply["metadata"]?["agentId"] ?? "exec", "totalDurationMs": .number(t.total), "ttftMs": .number(t.ttft),
                            "toolExecutionMs": .number(t.tool), "modelTimeMs": .number(t.total - t.tool), "streamingMs": .number(t.streaming),
@@ -264,6 +281,11 @@ extension DemoServer {
         case "workspace/getFileCompletions": return fileCompletions(workspaceId: id, body: body)
         case "projects/getFileCompletions": return fileCompletions(projectPath: body?["projectPath"]?.string, body: body)
         case "workspace/executeBash": return executeBash(id, body)
+        case "workspace/stats/clear":
+            guard let id, state.workspace(id) != nil else { return Self.workspaceNotFound }
+            state.statsCleared[id, default: []].formUnion(state.histories[id]?.compactMap { $0["id"]?.string } ?? [])
+            publish(.stats(id), state.stats(id))
+            return .success()
         case "workspace/getSessionUsage": return id.map { .ok(state.usage($0)) } ?? .badRequest
         case "tokenizer/calculateStats": return id.map { .ok(state.contextStats($0)) } ?? .badRequest
         case "workspace/getPostCompactionState": return id.map { .ok(state.postCompactionState($0)) } ?? .badRequest

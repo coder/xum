@@ -420,6 +420,8 @@ nonisolated struct DemoState: Sendable {
     var reads: [String: JSONValue]
     /// `workspace.getAdditionalSystemContext`, by workspace.
     var systemContext: [String: JSONValue] = [:]
+    /// Replies that `workspace.stats.clear` took out of each workspace's timing.
+    var statsCleared: [String: Set<String>] = [:]
 /// The branch a checkout switched to, by workspace, overriding the fixture's current branch.
     var branchCheckout: [String: String] = [:]
     /// `workspace.setPostCompactionExclusion` items (`plan`, `file:<path>`), by workspace.

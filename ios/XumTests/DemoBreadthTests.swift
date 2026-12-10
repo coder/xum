@@ -160,8 +160,13 @@ struct DemoBreadthTests {
 
         let timing = Task { await info.followTiming() }
         await demoWait { info.timing != nil }
+        #expect(info.timing?.session?.totals.responseCount == 2 && info.timing?.lastRequest?.model == app.defaultModel)
+        #expect(info.timing?.session?.byModel.map(\.model) == [app.defaultModel])
+        // Clear stats empties the timing the demo reports, as the server's does.
+        await info.clearStats()
+        await demoWait { info.timing?.hasAnyData == false }
         timing.cancel()
-        #expect(info.timing?.responses == 2 && info.timing?.last?.model == app.defaultModel)
+        #expect(info.clearStatsError == nil && info.timing?.session?.byModel.isEmpty == true)
         #expect(seen.all.isEmpty)
     }
 

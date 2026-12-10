@@ -140,41 +140,6 @@ struct CacheHealth: Hashable, Sendable {
     }
 }
 
-/// Response timing (`workspace.stats.subscribe`): the last request and session totals.
-struct TimingStats: Hashable, Sendable {
-    struct Request: Hashable, Sendable {
-        var model: String?
-        var totalMs: Double
-        var ttftMs: Double?
-        var toolMs: Double
-        var modelMs: Double
-        var streamingMs: Double
-        var outputTokens: Int
-        var tokensPerSecond: Double? { streamingMs > 0 && outputTokens > 0 ? Double(outputTokens) / (streamingMs / 1000) : nil }
-    }
-    var last: Request?
-    var responses: Int
-    var sessionMs: Double
-    var sessionToolMs: Double
-    var avgTtftMs: Double?
-    var sessionOutputTokens: Int
-
-    init(json j: JSONValue) {
-        if let r = j["lastRequest"], !r.isNull {
-            last = Request(model: r["model"]?.string, totalMs: r["totalDurationMs"]?.double ?? 0, ttftMs: r["ttftMs"]?.double,
-                           toolMs: r["toolExecutionMs"]?.double ?? 0, modelMs: r["modelTimeMs"]?.double ?? 0,
-                           streamingMs: r["streamingMs"]?.double ?? 0, outputTokens: r["outputTokens"]?.int ?? 0)
-        }
-        let s = j["session"]
-        responses = s?["responseCount"]?.int ?? 0
-        sessionMs = s?["totalDurationMs"]?.double ?? 0
-        sessionToolMs = s?["totalToolExecutionMs"]?.double ?? 0
-        let ttftCount = s?["ttftCount"]?.double ?? 0
-        avgTtftMs = ttftCount > 0 ? (s?["totalTtftMs"]?.double ?? 0) / ttftCount : nil
-        sessionOutputTokens = s?["totalOutputTokens"]?.int ?? 0
-    }
-}
-
 /// A file the Artifacts tab lists: a workspace artifact, a pinned checkout file, or a read-only
 /// shelf copy (the web's selection scopes "artifact", "pinned" and "shelf").
 struct ArtifactEntry: Identifiable, Hashable, Sendable {
@@ -234,7 +199,9 @@ final class WorkspaceInfoStore {
     private(set) var contextTokens: Int?
     private(set) var contextModel: String?
     private(set) var usageLoaded = false
-    private(set) var timing: TimingStats?
+    private(set) var timing: WorkspaceStats?
+    private(set) var clearingStats = false
+    private(set) var clearStatsError: String?
     /// Ledger and sub-agent buckets stay separate parts, so an unpriced bucket that wrote
     /// nothing cannot hide a known rewrite cost.
     private var cacheParts: [ModelUsage] = []
@@ -387,11 +354,24 @@ final class WorkspaceInfoStore {
             do {
                 for try await ev in client.subscribe("workspace/stats/subscribe", ws) {
                     backoff = 1
-                    timing = TimingStats(json: ev)
+                    timing = WorkspaceStats(json: ev)
                 }
             } catch {}
             try? await Task.sleep(nanoseconds: backoff * 1_000_000_000)
             backoff = min(backoff * 2, 15)
+        }
+    }
+
+    /// The Timing panel's Clear stats (`workspace.stats.clear`): the next snapshot shows the reset.
+    func clearStats() async {
+        guard !clearingStats else { return }
+        clearingStats = true
+        clearStatsError = nil
+        defer { clearingStats = false }
+        do {
+            _ = try await client.call("workspace/stats/clear", ws)
+        } catch {
+            clearStatsError = "Failed to clear stats. Please try again."
         }
     }
 
@@ -808,6 +788,10 @@ final class WorkspaceInfoStore {
     private(set) var branchesLoading = false
     private(set) var isSwitchingBranch = false
     private(set) var checkoutError: String?
+    /// The probe could not tell (a transient runtime/IPC failure, the web's `repoState` unknown):
+    /// the picker shows this instead of an empty repository. A definitive non-git answer is not
+    /// an error.
+    private(set) var branchError: String?
     /// Remotes whose branch list was fetched while this picker stayed open; a reopened picker
     /// clears it (the web resets its remote state when the popover closes).
     private var fetchedRemotes: Set<String> = []
@@ -835,11 +819,13 @@ final class WorkspaceInfoStore {
     /// One executeBash round trip with git's own success, output and error kept apart. nil is the
     /// runtime/IPC layer failing (a thrown call), the web's `result.success` false. A response
     /// without a `success` field is also a failure: only git's own answer says the command ran.
-    private func bashRaw(_ body: [String: JSONValue]) async -> (ok: Bool, output: String, error: String)? {
+    private func bashRaw(_ body: [String: JSONValue]) async -> (ok: Bool, output: String, error: String, transport: String?)? {
         let r: JSONValue
-        do { r = try await client.call("workspace/executeBash", .object(body)) } catch { return nil }
+        do { r = try await client.call("workspace/executeBash", .object(body)) } catch {
+            return (ok: false, output: "", error: "", transport: APIError.plainMessage(error) ?? error.localizedDescription)
+        }
         let result = r["data"] ?? r
-        return (result["success"]?.bool == true, result["output"]?.string ?? "", result["error"]?.string ?? "")
+        return (result["success"]?.bool == true, result["output"]?.string ?? "", result["error"]?.string ?? "", nil)
     }
 
     private func scriptBody(_ script: String, timeout: Double) -> [String: JSONValue] {
@@ -861,6 +847,13 @@ final class WorkspaceInfoStore {
         branchesLoading = true
         defer { branchesLoading = false }
         guard let probe = await bashRaw(scriptBody("git rev-parse --is-inside-work-tree", timeout: 5)) else { return }
+        if let transport = probe.transport {
+            // The probe's answer is unknown, not that the workspace has no branches: keep the
+            // old lists and say why, like the web keeps its state on a failed probe.
+            branchError = "Could not check the repository" + (transport.isEmpty ? "." : ": \(transport)")
+            return
+        }
+        branchError = nil
         if probe.ok && probe.output.trimmingCharacters(in: .whitespacesAndNewlines) == "true" {
             branchIsGit = true
         } else if "\(probe.error)\n\(probe.output)".lowercased().contains("not a git repository") {
@@ -932,8 +925,12 @@ final class WorkspaceInfoStore {
             await branches
         } else {
             if let r {
-                let text = r.output.trimmingCharacters(in: .whitespacesAndNewlines)
-                checkoutError = !text.isEmpty ? text : (r.error.isEmpty ? "Checkout failed" : r.error)
+                if let transport = r.transport {
+                    checkoutError = "Checkout failed" + (transport.isEmpty ? "." : ": \(transport)")
+                } else {
+                    let text = r.output.trimmingCharacters(in: .whitespacesAndNewlines)
+                    checkoutError = !text.isEmpty ? text : (r.error.isEmpty ? "Checkout failed" : r.error)
+                }
             } else {
                 checkoutError = "Checkout failed"
             }
