@@ -843,7 +843,12 @@ private struct ChangesTab: View {
         } else {
             ReviewBaseBar(store: store)
             if let error = store.preferenceError {
-                EmptyNote(icon: "exclamationmark.triangle", text: error)
+                Label(error, systemImage: "exclamationmark.triangle")
+                    .textStyle(.caption)
+                    .foregroundStyle(XumColor.destructive)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 16)
+                    .padding(.top, 6)
             }
             if let error = store.changesError {
                 EmptyNote(icon: "exclamationmark.triangle", text: error)

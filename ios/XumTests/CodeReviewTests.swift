@@ -416,6 +416,7 @@ struct CodeReviewTests {
 
     @Test func aHunkPrintedByBothDiffsOfAStagedBaseIsListedOnce() {
         let file = "diff --git a/a.txt b/a.txt\n--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-a\n+b\n"
+        // The second copy ends the output, so it loses the final newline and hashes as the first.
         let out = WorkspaceInfoStore.webFileDiff(file + file)
         let hunks = ReviewDiff.parse(out, path: "a.txt")
         #expect(hunks.count == 1)
@@ -528,6 +529,15 @@ struct CodeReviewTests {
         #expect(server.scripts.last == "git diff HEAD -M -- 'a.txt'")
     }
 
+    /// Only a server message in words is shown, never a raw body.
+    @Test func aPreferenceErrorShowsOnlyAPlainServerMessage() {
+        #expect(WorkspaceInfoStore.plainMessage(APIError.http(500, #"{"error":"disk full"}"#)) == "disk full")
+        #expect(WorkspaceInfoStore.plainMessage(APIError.http(500, #"{"error":{"code":"E1","issues":[]}}"#)) == nil)
+        #expect(WorkspaceInfoStore.plainMessage(APIError.http(502, "Bad gateway")) == "Bad gateway")
+        #expect(WorkspaceInfoStore.plainMessage(APIError.http(502, "<html><body>502</body></html>")) == nil)
+        #expect(WorkspaceInfoStore.plainMessage(APIError.rejected("read-only config")) == "read-only config")
+    }
+
     /// A failed write leaves the toggle where it was and says so, instead of flipping back on the next refresh.
     @Test func aFailedUncommittedWriteKeepsTheToggleAndSaysSo() async throws {
         let server = Server(status: { $0 == "config/updateUserPreferences" ? 500 : 200 }) { procedure, _ in
@@ -544,7 +554,7 @@ struct CodeReviewTests {
         let loads = server.scripts.count
         await store.setIncludeUncommitted(true)
         #expect(!store.includeUncommitted)
-        #expect(store.preferenceError?.contains("disk full") == true)
+        #expect(store.preferenceError == "Could not save the uncommitted filter: disk full")
         #expect(server.scripts.count == loads)
     }
 

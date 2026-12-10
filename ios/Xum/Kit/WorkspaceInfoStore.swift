@@ -462,13 +462,28 @@ final class WorkspaceInfoStore {
     /// A review preference write that failed, shown over the Changes list until the next write.
     private(set) var preferenceError: String?
 
+    /// What the server said, when it said it in words: a JSON body yields only its string
+    /// `message` or `error`, never the body itself.
+    static func plainMessage(_ error: Error) -> String? {
+        let text: String?
+        switch error as? APIError {
+        case .http(_, let body)?:
+            if let json = JSONValue.parse(Data(body.utf8)) { text = json.string ?? json["message"]?.string ?? json["error"]?.string }
+            else { text = body.contains("<") ? nil : body }
+        case .rejected(let m)?, .transport(let m)?: text = m
+        default: text = nil
+        }
+        guard let t = text?.trimmingCharacters(in: .whitespacesAndNewlines), !t.isEmpty, t.count <= 200, !t.contains("\n"), !t.hasPrefix("{") else { return nil }
+        return t
+    }
+
     /// The toggle moves only once the preference is saved: every refresh reads it back.
     func setIncludeUncommitted(_ on: Bool) async {
         let call = SettingsCalls.preference(["review", "includeUncommitted"], .bool(on))
         do {
             _ = try await client.call(call.procedure, call.body)
         } catch {
-            preferenceError = "Could not save the uncommitted filter: \(error.localizedDescription)"
+            preferenceError = "Could not save the uncommitted filter" + (Self.plainMessage(error).map { ": \($0)" } ?? ".")
             return
         }
         preferenceError = nil
