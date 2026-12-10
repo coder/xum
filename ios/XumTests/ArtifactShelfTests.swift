@@ -77,6 +77,22 @@ struct ArtifactShelfTests {
         #expect(server.bodies("artifacts/listShelf").count == 3)
     }
 
+    @Test(arguments: [
+        (#"{"error":"simulated failure"}"#, "simulated failure"),
+        (#"{"message":"Artifacts are disabled"}"#, "Artifacts are turned off on this server. Turn on the Artifacts experiment in Xum's Settings → Experiments."),
+        (#"{"code":"boom"}"#, "Server error 500"),
+    ])
+    func aFailedListingShowsTheServersWordsNotItsBody(body: String, shown: String) async {
+        let client = APIClient(baseURL: URL(string: "http://127.0.0.1:9/")!, credential: nil, transport: HTTPTransport { req in
+            let failing = req.url?.path().hasSuffix("artifacts/list") == true
+            let data = failing ? body : #"{"success":true}"#
+            return (Data(data.utf8), HTTPURLResponse(url: req.url!, statusCode: failing ? 500 : 200, httpVersion: nil, headerFields: nil)!)
+        })
+        let store = WorkspaceInfoStore(workspaceId: "w", client: client)
+        await store.loadArtifacts()
+        #expect(store.artifactsUnavailable == shown)
+    }
+
     @Test func aMultiProjectWorkspaceHasNoProjectShelf() async {
         let server = Server(["artifacts/listShelf": #"{"success":true,"data":{"project":{"available":false,"reason":"multi"},"global":[]}}"#])
         let store = store(server)

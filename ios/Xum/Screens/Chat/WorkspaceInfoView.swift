@@ -37,23 +37,49 @@ struct WorkspaceInfoView: View {
         case timeline = "Timeline"
         case workflows = "Workflows"
         case goal = "Goal"
+        case memory = "Memory"
     }
 
     enum Detail: Hashable {
         case artifact(ArtifactEntry)
         case file(ChangedFile)
         case branches
+        case memory(MemoryFile)
 
         var title: String {
             switch self {
             case .artifact(let e): (e.path as NSString).lastPathComponent
             case .file(let f): f.shownName
             case .branches: "Branch"
+            case .memory(let f): f.name
             }
         }
     }
 
     private var workspace: Workspace? { model.list?.workspace(store.workspaceId) }
+
+    /// The pushed memory file editor: saving reloads the tab's list, deleting closes the detail.
+    private func memoryDetail(_ f: MemoryFile) -> some View {
+        MemoryFileView(file: f, workspaceId: store.workspaceId,
+                       changed: { await store.loadMemory() },
+                       inNavigationStack: false,
+                       onDeleted: { withAnimation(.easeOut(duration: 0.2)) { detail = nil } })
+    }
+
+    /// The Memory tab shows only while the memory experiment is on, as the web right sidebar does.
+    private var tabs: [Tab] { Self.visibleTabs(memoryOn: memoryOn) }
+
+    private var memoryOn: Bool { model.serverConfig?["experiments"]?[Experiment.memory]?.bool == true }
+
+    static func visibleTabs(memoryOn: Bool) -> [Tab] {
+        Tab.allCases.filter { $0 != .memory || memoryOn }
+    }
+
+    /// A tab that left the strip (its experiment turned off while selected) falls back to Stats
+    /// instead of leaving the sheet with no tab selected and no body.
+    static func effectiveTab(_ tab: Tab, visible: [Tab]) -> Tab {
+        visible.contains(tab) ? tab : .stats
+    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -65,13 +91,18 @@ struct WorkspaceInfoView: View {
                     case .file(let f): FileDiffView(store: store, file: f)
                     case .branches: BranchPickerView(store: store, workspaceName: workspace?.displayName ?? "Workspace",
                                                      onDone: closeDetail)
+                    case .memory(let f): memoryDetail(f)
                     }
                 }
                 .id(detail)
                 .transition(.move(edge: .trailing))
             } else {
-                InfoTabStrip(selection: $tab)
-                if tab == .timeline {
+                InfoTabStrip(selection: Binding(
+                    get: { Self.effectiveTab(tab, visible: tabs) },
+                    set: { tab = $0 }
+                ), tabs: tabs)
+                let effective = Self.effectiveTab(tab, visible: tabs)
+                if effective == .timeline {
                     TimelineTab(
                         store: store,
                         onRevealAnchor: onRevealAnchor,
@@ -80,7 +111,7 @@ struct WorkspaceInfoView: View {
                 } else {
                     ScrollView {
                         Group {
-                            switch tab {
+                            switch effective {
                             case .stats: StatsTab(store: store, chat: chat, workspace: workspace,
                                                   serverName: model.servers.current?.name, onCompact: onCompact,
                                                   composerModel: composerModel, onOpenSideChat: onOpenSideChat) { open(.branches) }
@@ -91,13 +122,14 @@ struct WorkspaceInfoView: View {
                             case .goal: GoalTab(store: store.goals, goal: model.list?.activity[store.workspaceId]?.goal,
                                                 isChild: workspace?.raw["parentWorkspaceId"]?.string != nil,
                                                 completeRequested: $goalCompleteRequested)
+                            case .memory: MemoryTab(store: store) { open(.memory($0)) }
                             }
                         }
                         .padding(.horizontal, 16)
                         .padding(.bottom, 24)
                     }
                     .refreshable { await refresh() }
-                    .task(id: tab) { await refresh() }
+                    .task(id: effective) { await refresh() }
                 }
             }
         }
@@ -233,6 +265,9 @@ struct WorkspaceInfoView: View {
         case .workflows: break
         // The goal comes from the activity stream; the board reloads with it.
         case .goal: await store.goals.loadBoard()
+        case .memory:
+            await store.loadMemory()
+            if model.serverConfig?["experiments"]?[Experiment.memoryConsolidation]?.bool == true { await store.loadConsolidation() }
         }
     }
 }
@@ -1619,12 +1654,14 @@ private struct BranchPickerView: View {
 /// so the strip scrolls instead.
 private struct InfoTabStrip: View {
     @Binding var selection: WorkspaceInfoView.Tab
+    /// Gated tabs stay out of the strip: the Memory tab shows only while its experiment is on.
+    var tabs: [WorkspaceInfoView.Tab] = WorkspaceInfoView.Tab.allCases
 
     var body: some View {
         ScrollViewReader { proxy in
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 2) {
-                    ForEach(WorkspaceInfoView.Tab.allCases, id: \.self) { tab in
+                    ForEach(tabs, id: \.self) { tab in
                         let selected = tab == selection
                         Button { selection = tab } label: {
                             Text(tab.rawValue)
@@ -1647,6 +1684,9 @@ private struct InfoTabStrip: View {
                 .padding(.horizontal, 16)
             }
             .padding(.vertical, 8)
+            // Returning from a detail rebuilds the strip, so bring the selected chip back into
+            // view; on a fresh open this is a no-op for the leading Stats chip.
+            .onAppear { proxy.scrollTo(selection) }
             .onChange(of: selection) { _, tab in proxy.scrollTo(tab) }
         }
     }

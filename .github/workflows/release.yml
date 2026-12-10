@@ -1,106 +1,222 @@
 name: Release
+run-name: Release ${{ inputs.version }}
 
+# Releases Xum: the desktop apps, the Docker image, the VS Code extension, the npm packages and
+# the GitHub release.
+#
+# To release, merge the "release: vX.Y.Z" pull request, then dispatch this workflow on main:
+#
+#   gh workflow run release.yml --repo coder/xum --ref main -f version=vX.Y.Z
+#
+# For release notes of your own, save them first as a draft release for the tag vX.Y.Z. Without
+# such a draft, GitHub generates the notes.
+#
+# The run waits in the release-approval environment until a mux-core member other than the
+# person who dispatched it approves. Only then is the tag created, by the coder-xum-release
+# App: a tag ruleset lets nobody else create, move or delete v* tags.
+# The files go to the draft release, and the last job publishes it.
 on:
-  release:
-    types: [published]
   workflow_dispatch:
     inputs:
-      tag:
-        description: "Tag to release (e.g., v1.2.3). Dispatch from main: the release builds the tag's commit, which must be on main."
-        required: false
+      version:
+        description: "Version to release, e.g. v1.2.3. Must be the version in package.json on main."
+        required: true
         type: string
 
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
+
 env:
-  RELEASE_TAG: ${{ inputs.tag || github.event.release.tag_name || github.ref_name }}
+  RELEASE_TAG: ${{ inputs.version }}
 
 jobs:
-  # NOTE: npm publishing is handled by publish-npm.yml (triggered by tag push),
-  # not by this workflow. This avoids OIDC trusted publisher filename mismatches.
-  preflight:
-    name: Validate release target
+  # The release is the commit of main that this run started on, and the build jobs run its
+  # scripts in the code-signing environment. Only main's copy of this file can tag it: Google
+  # Cloud KMS signs the release App's JWT for that copy only.
+  validate:
+    name: Validate the release
     runs-on: ubuntu-latest
-    outputs:
-      # The commit every build job checks out: the release tag's commit, which
-      # must be on main. desktop-builds signs in the code-signing environment,
-      # which is granted from the dispatch ref (main), so it must not build a
-      # commit that never reached main.
-      ref: ${{ steps.target.outputs.ref }}
+    permissions:
+      contents: read
     steps:
-      - name: Ensure release tag context
-        id: target
+      - name: Checkout
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+
+      - name: Check the request
+        run: |
+          set -euo pipefail
+          fail() { echo "::error::$*"; exit 1; }
+
+          [[ "$GITHUB_REF" == "refs/heads/main" ]] || fail "Dispatch this workflow on main, not on $GITHUB_REF."
+          [[ "$RELEASE_TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] || fail "version must look like v1.2.3, got '$RELEASE_TAG'."
+          actual="v$(jq -r .version package.json)"
+          [[ "$actual" == "$RELEASE_TAG" ]] || fail "package.json on main is at $actual, not $RELEASE_TAG. Merge the release pull request first."
+
+  # The release is tagged only after a reviewer of the release-approval environment approves
+  # this job. Only the coder-xum-release App may create a v* tag. Its key is in Cloud KMS, and
+  # only this job (main's copy of this file, in release-approval) may sign with it. So the tag
+  # is created here, at a commit on main, and nobody can push one beforehand.
+  approve:
+    name: Approve and tag the release
+    needs: validate
+    runs-on: ubuntu-latest
+    environment: release-approval
+    permissions:
+      contents: read
+      actions: read # Read who approved this run
+      id-token: write # Cloud KMS signs the App's JWT
+    steps:
+      # For the tags and the history of main. Nothing from the tree runs in this job.
+      - name: Checkout
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+          persist-credentials: false
+
+      # The environment stops the person who started the run from approving it. It stops nobody
+      # when a workflow started the run, so a release needs a person at both ends.
+      - name: Check who approved
         env:
-          EVENT_NAME: ${{ github.event_name }}
-          INPUT_TAG: ${{ inputs.tag }}
+          GH_TOKEN: ${{ github.token }}
+          ACTOR: ${{ github.actor }}
+          TRIGGERING_ACTOR: ${{ github.triggering_actor }}
+        run: |
+          set -euo pipefail
+          fail() { echo "::error::$*"; exit 1; }
+
+          for starter in "$ACTOR" "$TRIGGERING_ACTOR"; do
+            [[ "$starter" != *"[bot]" ]] || fail "A person must start a release, not $starter."
+          done
+
+          approver="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/approvals" | jq -r --arg actor "$ACTOR" --arg triggering "$TRIGGERING_ACTOR" '
+            [$actor, $triggering | ascii_downcase] as $starters
+            | [.[]
+               | select(.state == "approved" and any(.environments[]; .name == "release-approval"))
+               | .user.login
+               | select((ascii_downcase | IN($starters[])) | not)]
+            | first // empty')"
+          [[ -n "$approver" ]] || fail "Nobody other than $ACTOR and $TRIGGERING_ACTOR approved this release."
+          echo "Started by $ACTOR, approved by $approver."
+
+      # Here and not in the validate job, because the tags can change while the run waits for
+      # approval.
+      - name: Check the tag
+        id: check
+        run: |
+          set -euo pipefail
+          fail() { echo "::error::$*"; exit 1; }
+
+          # Checked by the validate job too, and again in the job that may tag.
+          [[ "$GITHUB_REF" == "refs/heads/main" ]] || fail "Dispatch this workflow on main, not on $GITHUB_REF."
+          [[ "$RELEASE_TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] || fail "version must look like v1.2.3, got '$RELEASE_TAG'."
+
+          # A re-run finds the tag that the first attempt created.
+          if existing="$(git rev-parse --verify --quiet "refs/tags/$RELEASE_TAG^{commit}")"; then
+            [[ "$existing" == "$GITHUB_SHA" ]] || fail "Tag $RELEASE_TAG already exists at $existing, not at $GITHUB_SHA."
+            echo "Tag $RELEASE_TAG already exists at $GITHUB_SHA."
+            echo "create=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          # The approvals of a run are not tied to an attempt, so only the first attempt may tag.
+          [[ "$GITHUB_RUN_ATTEMPT" == "1" ]] || fail "Tag $RELEASE_TAG does not exist and this is attempt $GITHUB_RUN_ATTEMPT. Start a new run."
+
+          # Versions only go up, and a release never comes from before the last one.
+          tags="$(git tag --list 'v*' --sort=-version:refname)"
+          latest="$(grep -E -m 1 '^v[0-9]+\.[0-9]+\.[0-9]+$' <<<"$tags" || true)"
+          if [[ -n "$latest" ]]; then
+            [[ "$latest" != "$RELEASE_TAG" ]] || fail "$RELEASE_TAG is not newer than $latest, the latest release."
+            printf '%s\n' "$latest" "$RELEASE_TAG" | sort -V -C || fail "$RELEASE_TAG is not newer than $latest, the latest release."
+            git merge-base --is-ancestor "$latest" "$GITHUB_SHA" || fail "$GITHUB_SHA is older than the commit released as $latest."
+          fi
+
+          echo "create=true" >> "$GITHUB_OUTPUT"
+
+      - name: Generate release App token
+        id: app_token
+        if: ${{ steps.check.outputs.create == 'true' }}
+        uses: coder/github-app-token-action@00eaec58ee1bfea9c8b48655b7ab7470b07739e5 # main 2026-11-17
+        with:
+          client-id: ${{ secrets.CODER_RELEASE_PUBLISHER_APP_ID }}
+          kms-key: ${{ secrets.CODER_RELEASE_PUBLISHER_APP_KMS_KEY }}
+          workload-identity-provider: ${{ secrets.APP_KEYS_WORKLOAD_ID_PROVIDER }}
+          owner: coder
+          repositories: xum
+          permissions: |
+            contents: write
+            workflows: write
+
+      # An annotated tag, through the API: nothing is pushed from this job's checkout.
+      - name: Create the tag
+        if: ${{ steps.check.outputs.create == 'true' }}
+        env:
+          GH_TOKEN: ${{ steps.app_token.outputs.token }}
+        run: |
+          set -euo pipefail
+          tag_object="$(gh api "repos/$GITHUB_REPOSITORY/git/tags" -f tag="$RELEASE_TAG" -f message="Release $RELEASE_TAG" -f object="$GITHUB_SHA" -f type=commit --jq .sha)"
+          gh api "repos/$GITHUB_REPOSITORY/git/refs" -f ref="refs/tags/$RELEASE_TAG" -f sha="$tag_object" >/dev/null
+          echo "Created tag $RELEASE_TAG at $GITHUB_SHA."
+
+  # The build jobs upload to a draft. GitHub locks the files and the tag of a release once it is
+  # published, so the publish job comes last.
+  draft-release:
+    name: Draft the GitHub release
+    needs: approve
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # Create the draft release
+    steps:
+      - name: Create the draft
+        env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          if [ -z "$RELEASE_TAG" ]; then
-            echo "::error::RELEASE_TAG is empty. Ensure this workflow runs on a release event or refs/tags/* ref."
-            exit 1
-          fi
-
-          # The macOS release key (coder/gcp, xum_macos.tf) answers a dispatch only on main, and
-          # a release only for a vX.Y.Z tag. Refuse anything else here, before any job signs or
-          # uploads, instead of failing in the macOS signing job after Windows has shipped.
-          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
-            if [ "$GITHUB_REF" != "refs/heads/main" ] || [ -z "$INPUT_TAG" ]; then
-              echo "::error::Dispatch this workflow from main with the 'tag' input. Current ref: $GITHUB_REF"
+          set -euo pipefail
+          if draft="$(gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft 2>/dev/null)"; then
+            if [[ "$draft" != "true" ]]; then
+              echo "::error::$RELEASE_TAG is already published. A published release cannot be built again: re-run only the failed jobs, or release the next version."
               exit 1
             fi
-            echo "workflow_dispatch with explicit tag input: $INPUT_TAG"
-            tag_ref="refs/tags/$INPUT_TAG"
-          else
-            tag_ref="$GITHUB_REF"
+            echo "Using the draft release that already exists for $RELEASE_TAG."
+            exit 0
           fi
-          if [[ ! "${tag_ref#refs/tags/}" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
-            echo "::error::only a release tag like v1.2.3 can be released, got '${tag_ref#refs/tags/}'"
-            exit 1
-          fi
-
-          # Pin the build to the tag's commit, so moving the tag mid-run has
-          # no effect, and require that commit to be on main.
-          if ! sha=$(gh api "repos/$GITHUB_REPOSITORY/commits/$tag_ref" --jq .sha); then
-            echo "::error::tag ${tag_ref#refs/tags/} does not exist"
-            exit 1
-          fi
-          # The branch's commit, not the name main: a tag can have that name too.
-          main=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha)
-          status=$(gh api "repos/$GITHUB_REPOSITORY/compare/$sha...$main" --jq .status)
-          if [ "$status" != "ahead" ] && [ "$status" != "identical" ]; then
-            echo "::error::${tag_ref#refs/tags/} points at $sha, which is not on main"
-            exit 1
-          fi
-          echo "ref=$sha" >> "$GITHUB_OUTPUT"
-
-          echo "Publishing tag $RELEASE_TAG from $sha (${tag_ref#refs/tags/})"
+          # Notes since the last stable release, not since the last nightly.
+          previous="$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name 2>/dev/null || true)"
+          gh release create "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --draft --verify-tag --title "$RELEASE_TAG" --generate-notes ${previous:+--notes-start-tag "$previous"}
 
   desktop-builds:
     name: Build and Release Desktop Apps
-    needs: preflight
+    needs: draft-release
     permissions:
       contents: write # Upload release assets
       id-token: write # GCP workload identity for Windows code signing
     uses: ./.github/workflows/_desktop-release.yml
     with:
-      ref: ${{ needs.preflight.outputs.ref }}
-      release_tag: ${{ inputs.tag || github.event.release.tag_name || github.ref_name }}
+      ref: ${{ github.sha }}
+      release_tag: ${{ inputs.version }}
     secrets: inherit # zizmor: ignore[secrets-inherit] -- reusable workflow needs platform signing secrets
 
   docker-publish:
     name: Build and Push Docker Image
-    needs: preflight
+    needs: draft-release
     permissions:
       contents: read
       id-token: write # Depot OIDC authentication
       packages: write # Push to GHCR
     uses: ./.github/workflows/_docker-release.yml
     with:
-      ref: ${{ needs.preflight.outputs.ref }}
-      version: ${{ inputs.tag || github.event.release.tag_name || github.ref_name }}
+      ref: ${{ github.sha }}
+      version: ${{ inputs.version }}
       is_latest: true
 
   build-vscode-extension:
     name: Build and Release VS Code Extension
-    needs: preflight
+    needs: draft-release
     runs-on: ${{ github.repository_owner == 'coder' && 'depot-ubuntu-22.04-16' || 'ubuntu-latest' }}
     permissions:
       contents: write # Upload .vsix to release
@@ -108,7 +224,7 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
-          ref: ${{ needs.preflight.outputs.ref }}
+          ref: ${{ github.sha }}
           fetch-depth: 0 # Required for git describe to find tags
           persist-credentials: false
 
@@ -155,11 +271,40 @@ jobs:
           # when it is missing.
           ./node_modules/.bin/vsce publish -p "$VSCE_PAT"
 
+  # npm checks the name of the workflow file that started the run, so each package has a
+  # trusted publisher for release.yml next to the one for publish-npm.yml.
+  npm-publish:
+    name: Publish to NPM
+    needs: approve
+    permissions:
+      contents: read
+      id-token: write # OIDC trusted publishing
+    uses: ./.github/workflows/_npm-publish.yml
+    with:
+      channel: latest
+      release_tag: ${{ inputs.version }}
+
+  publish:
+    name: Publish the GitHub release
+    needs: [desktop-builds, docker-publish, build-vscode-extension]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # Publish the draft release
+    steps:
+      - name: Publish the draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$RELEASE_TAG" >/dev/null
+          gh release edit "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --draft=false --latest
+
   notify-slack-failure:
     name: Notify Slack on Failure
     runs-on: ubuntu-latest
-    needs: [desktop-builds, docker-publish, build-vscode-extension]
-    if: failure()
+    needs: [approve, draft-release, desktop-builds, docker-publish, build-vscode-extension, npm-publish, publish]
+    # Not for a release that failed its checks or was rejected.
+    if: failure() && needs.approve.result == 'success'
     steps:
       - name: Send failure notification to Slack
         env:
@@ -198,19 +343,21 @@ jobs:
   notify-discord:
     name: Notify Discord
     runs-on: ubuntu-latest
-    needs: [desktop-builds, docker-publish, build-vscode-extension]
-    # Only notify on actual releases, not manual workflow runs
-    if: github.event_name == 'release'
+    needs: publish
+    permissions:
+      contents: read # Read the release
     steps:
       - name: Send release notification to Discord
         env:
           DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
-          RELEASE_TAG: ${{ github.event.release.tag_name }}
-          RELEASE_NAME: ${{ github.event.release.name }}
-          RELEASE_URL: ${{ github.event.release.html_url }}
-          RELEASE_BODY: ${{ github.event.release.body }}
+          GH_TOKEN: ${{ github.token }}
           REPO_NAME: ${{ github.repository }}
         run: |
+          release=$(gh release view "$RELEASE_TAG" --repo "$REPO_NAME" --json name,url,body)
+          RELEASE_NAME=$(jq -r .name <<<"$release")
+          RELEASE_URL=$(jq -r .url <<<"$release")
+          RELEASE_BODY=$(jq -r .body <<<"$release")
+
           # Truncate body so we don't blow up Discord
           BODY="${RELEASE_BODY}"
           if [ ${#BODY} -gt 1500 ]; then

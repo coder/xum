@@ -37,6 +37,17 @@ struct SlashCommandsRunTests {
         #expect(parse("/vim") == .unavailable("/vim is not available in the iOS app."))
     }
 
+    /// /plan open edits the plan in the computer's editor, so the phone refuses it instead of
+    /// showing the plan or calling it an unknown command; plain /plan still shows it.
+    @Test func planOpenIsRefusedWhilePlanShowsThePlan() {
+        guard case .unavailable? = parse("/plan open") else {
+            Issue.record("/plan open parsed as \(String(describing: parse("/plan open")))")
+            return
+        }
+        #expect(parse("/plan") == .planShow)
+        #expect(parse("/plan edit") == .invalid("Unknown command: /plan edit"))
+    }
+
     /// registry.ts parseSideCommand: /btw is /side, and neither takes a message.
     @Test func sideAndBtwOpenASideChatWithoutArguments() {
         #expect(parse("/side") == .side)
