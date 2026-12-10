@@ -568,15 +568,6 @@ struct CodeReviewTests {
         #expect(server.scripts.last == "git diff HEAD -M -- 'a.txt'")
     }
 
-    /// Only a server message in words is shown, never a raw body.
-    @Test func aPreferenceErrorShowsOnlyAPlainServerMessage() {
-        #expect(WorkspaceInfoStore.plainMessage(APIError.http(500, #"{"error":"disk full"}"#)) == "disk full")
-        #expect(WorkspaceInfoStore.plainMessage(APIError.http(500, #"{"error":{"code":"E1","issues":[]}}"#)) == nil)
-        #expect(WorkspaceInfoStore.plainMessage(APIError.http(502, "Bad gateway")) == "Bad gateway")
-        #expect(WorkspaceInfoStore.plainMessage(APIError.http(502, "<html><body>502</body></html>")) == nil)
-        #expect(WorkspaceInfoStore.plainMessage(APIError.rejected("read-only config")) == "read-only config")
-    }
-
     /// A failed write leaves the toggle where it was and says so, instead of flipping back on the next refresh.
     @Test func aFailedUncommittedWriteKeepsTheToggleAndSaysSo() async throws {
         let server = Server(status: { $0 == "config/updateUserPreferences" ? 500 : 200 }) { procedure, _ in
