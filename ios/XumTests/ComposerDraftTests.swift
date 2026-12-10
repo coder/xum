@@ -235,6 +235,57 @@ struct ComposerDraftTests {
         #expect(failures == ["Model not available"])
     }
 
+    /// What the sent review notes wait for: a refused send is not taken (its notes stay attached),
+    /// one the backend holds queued is.
+    @Test func aSendIsAcceptedOnlyOnceTheBackendTookIt() async throws {
+        let server = FakeServer()
+        server.sendReply = .failure(APIError.rejected("Model not available"))
+        let d = draft(server)
+        let refused = try #require(try await d.send(text: "hi", options: [:]))
+        await settle()
+        server.statuses[refused] = "not-accepted"
+        server.finishSend()
+        #expect(await d.accepted(refused) == false)
+
+        server.sendReply = .failure(APIError.transport("The request timed out."))
+        let queued = try #require(try await d.send(text: "later", options: [:]))
+        await settle()
+        server.statuses[queued] = "pending"
+        server.finishSend()
+        #expect(await d.accepted(queued))
+
+        // A send that starts a turn is answered when the turn ends: its row settles it first.
+        server.sendReply = .success(["success": true, "data": [:]])
+        let running = try #require(try await d.send(text: "go", options: [:]))
+        await settle()
+        d.onSendEvent(rowSendIds: [running])
+        #expect(await d.accepted(running))
+        server.finishSend()
+    }
+
+    /// A send whose answer stays unknown keeps its notes held: only a definitive answer settles it.
+    @Test func anUnresolvedSendIsSettledOnlyByADefinitiveAnswer() async throws {
+        final class Box { var outcome: Bool? }
+        let server = FakeServer()
+        server.sendReply = .failure(APIError.transport("The request timed out."))
+        let d = draft(server)
+        d.retryDelay = { _ in .milliseconds(10) }
+        let id = try #require(try await d.send(text: "hi", options: [:]))
+        await settle()
+        server.statuses[id] = "unknown"
+        let box = Box()
+        Task { box.outcome = await d.accepted(id) }
+        server.finishSend()
+        await settle()
+        #expect(box.outcome == nil)
+        // The retry sends it again, and this time the backend holds it queued.
+        server.statuses[id] = "pending"
+        while server.bodies("workspace/sendMessage").count < 2 { try await Task.sleep(for: .milliseconds(5)) }
+        server.finishSend()
+        await settle()
+        #expect(box.outcome == true)
+    }
+
     @Test func anUnknownSendMovesToThisReceiverAndIsSentAgainWithItsId() async throws {
         let server = FakeServer()
         let d = draft(server)

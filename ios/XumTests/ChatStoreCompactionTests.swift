@@ -74,6 +74,30 @@ struct ChatStoreCompactionTests {
         _ = await task.result
     }
 
+    /// The retried message's review notes reach the follow-up once, in the blocks it was sent
+    /// with: the text keeps them and `reviews` stays unset, since the backend's redispatch would
+    /// format `reviews` into the text a second time (prepareUserMessageForSend).
+    @Test func compactRetryCarriesTheMessagesReviewNotesOnce() async throws {
+        let server = FakeServer()
+        let s = ChatStore(workspaceId: "ws", client: APIClient(baseURL: URL(string: "http://127.0.0.1:1")!, token: "t"),
+                          call: { try await server.call($0, $1) })
+        let note = ReviewNote.data(filePath: "a.txt", lines: [ReviewDiffLine(raw: "+x", oldLine: nil, newLine: 2)], note: "why?")
+        let sent = ReviewNote.message([note], text: "please check")
+        s.apply(row("u", role: "user", seq: 0, text: sent, metadata: ["muxMetadata": ["type": "normal", "reviews": [note]]]))
+        s.apply(row("a", role: "assistant", seq: 1, text: "",
+                    metadata: ["error": "Context length exceeded", "errorType": "context_exceeded"]))
+        #expect(s.messages.first?.editText == "please check")
+        let task = Task { await s.compactAndRetry(options: ["model": "m1"]) }
+        for _ in 0..<20 { await Task.yield() }
+        let body = try #require(server.bodies("workspace/sendMessage").first)
+        let followUp = try #require(body["options"]?["muxMetadata"]?["parsed"]?["followUpContent"])
+        #expect(followUp["text"]?.string == sent)
+        #expect(followUp["reviews"] == nil)
+        #expect(followUp["muxMetadata"]?["reviews"] == [note])
+        server.finishSend()
+        _ = await task.result
+    }
+
     @Test func compactRetryCarriesTheUserRowsFiles() async throws {
         let server = FakeServer()
         let s = ChatStore(workspaceId: "ws", client: APIClient(baseURL: URL(string: "http://127.0.0.1:1")!, token: "t"),

@@ -148,6 +148,16 @@ struct WorkspaceListTests {
         #expect(WorkspaceAction.groups(ws("s", kind: "scratch"), surface: .info) == [[.copyName], [.archive]])
     }
 
+    /// The web's SideChatPanel is only a chat pane: a side chat's checkout and lifecycle belong to
+    /// its main chat, so Fork, Archive, Delete or settings there would detach or remove it.
+    @Test func aSideChatHasNoWorkspaceActions() {
+        let json = workspaceJSON("side1", parent: "w").object!.merging(["sideChatParentWorkspaceId": "w"]) { a, _ in a }
+        let side = Workspace(json: .object(json))!
+        for surface in [WorkspaceAction.Surface.list, .chat, .info] {
+            #expect(WorkspaceAction.groups(side, surface: surface).isEmpty)
+        }
+    }
+
     // MARK: Filter and inbox
 
     @Test func filtersMatchStreamingAndWaitingRowsOnly() {
@@ -176,6 +186,12 @@ struct WorkspaceListTests {
         let projects = ["/a", "/sys", "/child", "_scratch", "/unknown"].map { Project(path: $0, name: $0) }
         let configs: [String: JSONValue] = ["/a": [:], "/sys": ["projectKind": "system"], "/child": ["parentProjectPath": "/a"]]
         #expect(WorkspaceListStore.creatable(projects, configs: configs).map(\.path) == ["/a", "/unknown"])
+    }
+
+    @Test func userProjectsKeepSubProjectsButNotSystemOrScratch() {
+        let projects = ["/a", "/sys", "/child", "_scratch"].map { Project(path: $0, name: $0) }
+        let configs: [String: JSONValue] = ["/a": [:], "/sys": ["projectKind": "system"], "/child": ["parentProjectPath": "/a"]]
+        #expect(WorkspaceListStore.user(projects, configs: configs).map(\.path) == ["/a", "/child"])
     }
 
     // MARK: Plans

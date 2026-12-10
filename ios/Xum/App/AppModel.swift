@@ -9,6 +9,7 @@ enum AppSheet: Identifiable, Hashable {
     /// Sign-in for one server, opened from its page or the server menu.
     case signIn(serverID: String)
     case archived
+    case projects
 
     var id: String {
         switch self {
@@ -17,6 +18,7 @@ enum AppSheet: Identifiable, Hashable {
         case .newChat: "new"
         case .signIn(let id): "signin-\(id)"
         case .archived: "archived"
+        case .projects: "projects"
         }
     }
 }
@@ -805,6 +807,38 @@ final class AppModel {
         guard servers.currentID == serverID, self.list === list else { return }
         list.upsert(w)
         open(w.id)
+    }
+
+    /// chatCommands.openSideChat: a hidden copy of the chat on the same server, with the
+    /// composer's unsent picks carried over as the web copies its workspace storage.
+    func openSideChat(from parentId: String) async throws -> Workspace {
+        guard let list else { throw APIError.unauthorized }
+        let w = try await list.actions.createSideChat(parentId)
+        guard self.list === list else {
+            await discardSideChat(w, on: list)
+            throw APIError.rejected("The server changed before the side chat opened.")
+        }
+        list.upsert(w)
+        if var pick = ComposerChoiceMemory.picks[parentId] {
+            pick.sent = nil
+            ComposerChoiceMemory.picks[w.id] = pick
+        }
+        return w
+    }
+
+    /// Closing a side chat discards it, as closing its tab does on the web: its stream ends and
+    /// the server removes it (forced; it shares the main chat's checkout, which removal keeps).
+    func discardSideChat(_ w: Workspace, on list: WorkspaceListStore? = nil) async {
+        guard let list = list ?? self.list else { return }
+        if self.list === list {
+            chatOrder.removeAll { $0 == w.id }
+            chatStores.removeValue(forKey: w.id)?.close()
+        }
+        ComposerChoiceMemory.picks[w.id] = nil
+        // useDiscardSideChatOnLeave: the user closed a chat, not asked for a delete, so a refused
+        // removal opens no dialog; the server keeps the side chat until its main chat goes.
+        guard (try? await list.actions.remove(w.id, .init(force: true)))?.success == true else { return }
+        await list.refresh()
     }
 
     /// `http(s)://host/?token=…` opens the link sheet prefilled; a `xum://` link never carries a token.
