@@ -326,7 +326,7 @@ struct WorkspaceInfoView: View {
 
 // MARK: - Shared pieces
 
-private struct InfoSection<Content: View>: View {
+struct InfoSection<Content: View>: View {
     let title: String
     var trailing: String?
     var trailingColor = XumColor.contentSecondary
@@ -399,13 +399,6 @@ enum InfoFormat {
         if c == 0 { return "$0.00" }
         if c < 0.01 { return "<$0.01" }
         return String(format: "$%.2f", c)
-    }
-
-    static func ms(_ v: Double?) -> String {
-        guard let v else { return "–" }
-        if v < 1000 { return "\(Int(v)) ms" }
-        if v < 60_000 { return String(format: "%.1fs", v / 1000) }
-        return ChatFormat.duration(v / 1000)
     }
 
     static func bytes(_ n: Int) -> String { ByteCountFormatter.string(fromByteCount: Int64(n), countStyle: .file) }
@@ -503,15 +496,7 @@ private struct StatsTab: View {
                     InfoRow(label: "Rewrite cost", value: health.rewriteCost.map(InfoFormat.cost) ?? "–")
                 }
             }
-            if let last = store.timing?.last {
-                InfoSection(title: "Timing") {
-                    InfoRow(label: "Last response", value: InfoFormat.ms(last.totalMs))
-                    Divider().overlay(XumColor.border).padding(.leading, 14)
-                    InfoRow(label: "First token", value: InfoFormat.ms(last.ttftMs))
-                    Divider().overlay(XumColor.border).padding(.leading, 14)
-                    InfoRow(label: "In tools", value: InfoFormat.ms(last.toolMs))
-                }
-            }
+            StatsPanels(store: store)
         }
         .task { await store.followTiming() }
         .alert("Could not close side chat", isPresented: Binding(get: { closeSideChatError != nil }, set: { if !$0 { closeSideChatError = nil } })) {
