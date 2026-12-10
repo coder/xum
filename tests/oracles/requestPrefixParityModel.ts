@@ -254,6 +254,12 @@ export interface ChatHistory {
    */
   thinkingBackOn: boolean;
   /**
+   * OpenAI: the provider keeps no response (`store: false`, the Zero Data Retention setting
+   * muxProviderOptions.openai.store passes through), so the turn's requests send every earlier
+   * item inline, its reasoning with the encrypted content, instead of an `item_reference`.
+   */
+  store: boolean;
+  /**
    * Each turn runs with only the tools it calls and the note's (NOTE_TOOLS), so the tool set
    * changes between turns, as when MCP servers are turned on and off: earlier turns' calls stay
    * in the history while their tools leave the request.
@@ -420,6 +426,7 @@ export const chatArb: fc.Arbitrary<ChatHistory> = fc.record({
   stopInTools: fc.boolean(),
   callsBeforeStop: fc.constantFrom(0, 0, 1, 2),
   thinkingBackOn: fc.constantFrom(false, false, true),
+  store: fc.constantFrom(true, true, true, false),
   toolsChange: fc.constantFrom(false, false, false, true),
   untitledSearch: fc.constantFrom(false, false, false, false, true),
   switchClient: fc.constantFrom(
@@ -575,6 +582,8 @@ export interface Plan {
    * law's histories (FailedWriteHistory) fail one.
    */
   failWrite: number | null;
+  /** OpenAI: whether the provider stores responses (ChatHistory.store). */
+  store: boolean;
   /** Whether each turn runs with only the tools it calls (ChatHistory.toolsChange). */
   toolsChange: boolean;
 }
@@ -998,6 +1007,7 @@ export function resolveChat(history: ChatHistory): Plan {
     deepRow,
     corrupt: history.corrupt,
     failWrite: null,
+    store: history.store,
     toolsChange: history.toolsChange,
   };
 }
@@ -1536,6 +1546,18 @@ function openaiItems(step: PlanStep): { id: string; entry: Entry }[] {
   }
   if (step.textAfter != null) message(step.textAfter, "b");
   return items;
+}
+
+/**
+ * A step's entries as requests send them. Without server-side storage (Plan.store false) the AI
+ * SDK sends an earlier step's reasoning item inline with the id it streamed (observed), and every
+ * later request owes the same bytes (L1).
+ */
+function sentForm(plan: Plan, step: PlanStep, entries: Entry[]): Entry[] {
+  if (plan.wire !== "openai" || plan.store) return entries;
+  return entries.map((entry) =>
+    entry.type === "reasoning" ? { ...entry, id: STREAMED.reasoningItem(step.key) } : entry
+  );
 }
 
 const isAssistantText = (entry: Entry): entry is Entry & { text: string } =>
@@ -2352,11 +2374,14 @@ export function expectedOf(plan: Plan): Expected {
         switchNote: switchNoteEntries(plan, turn.index),
         starts: startOrders(plan, turn.index),
         steps: turn.steps.map((step) => ({
-          response: stepEntries(plan.wire, step),
+          response: sentForm(plan, step, stepEntries(plan.wire, step)),
           results: stepResults(plan.wire, step),
           attachments: attachmentEntries(plan.wire, step),
         })),
-        partial: turn.partial == null ? [] : stepEntries(plan.wire, turn.partial),
+        partial:
+          turn.partial == null
+            ? []
+            : sentForm(plan, turn.partial, stepEntries(plan.wire, turn.partial)),
         stoppedResults:
           turn.partial == null ? [] : stoppedResults(plan.wire, turn.partial, turn.unanswered),
         stoppedAttachments:

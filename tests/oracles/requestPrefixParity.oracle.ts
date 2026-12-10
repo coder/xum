@@ -134,7 +134,8 @@
  * ends: an answer, a Stop (in the answer, or while one of the last tool step's calls runs, after
  * the ones before it returned), a provider 500, 529 or 400; the next turn is a new message or a
  * resume (of an answer too). Thinking goes off at the final wake, or for the last turn and back
- * on at the final wake, on either wire, and each turn may run with only the tools it calls, so the
+ * on at the final wake, on either wire; an OpenAI chat may run without server-side storage; and
+ * each turn may run with only the tools it calls, so the
  * tool set changes between turns (the tools section stays out of scope; its messages do not).
  * Each turn runs under the exec or the plan agent: once the model has a reply, a request under
  * another agent than the conversation's (the newest reply's, or the newest note's after it) sends
@@ -190,6 +191,9 @@
  *   item it names (readItemReferences). A reference reads as the item the provider streamed, so
  *   a text the step relabels must go inline (observed: the AI SDK references a text part only
  *   while it carries its itemId).
+ *   Without server-side storage (`store: false`) the AI SDK sends them inline, an earlier step's
+ *   reasoning item with its id (observed), a form the API accepts (observed: every in-turn
+ *   request of such a turn sends it in production), so the rebuild owes that id.
  * - OpenAI rejects a reasoning item replayed without its following item with a 400 (reported in
  *   vercel/ai#7099 and OpenAI community threads, not in OpenAI's documentation), so the rebuild
  *   drops a reasoning-only reply (decision P-DQ4). Like an empty reply, it leaves nothing on its
@@ -346,7 +350,7 @@ const CLASS_LIMITS =
 /** Where a resume's new MCP Apps context block goes beside its [CONTINUE]: an allowed set. */
 const Q10A = `${DECISION_R7} (Q10a, Option C): at a resume, a new MCP Apps context block may go before or after the request-only [CONTINUE] the resume adds (addInterruptedSentinel's sentinel, or AgentSession's row, which no request sent before); the oracle accepts either order (startOrders), and every later request, a retry of that resume included, owes the order the resume sent.`;
 const EXCEPTIONS = `Exceptions, each one applied in requestPrefixParityModel.ts to the owed side alone so a rebuild that keeps what it excepts still fails. A request with thinking off on a model that binds thinking to its prefix replays no thinking of history (thinkingTurnedOff, a predicate over the owed entries: messagePipeline.ts's anthropicThinkingReplay picks "strip" for it, #5086; ${DECISION_Q}, Q3 a), and the request that turns it back on replays that thinking again ("adaptive" keeps every block), so its rebuild repeats the last request that ran with thinking on, not the off one, then owes what each turn added since as L3 owes it (thinkingBackOnFrom; ${DECISION_R7}, Q3a extension, round 8). It is generated as a final wake that turns thinking off after Anthropic turns that thought, or as a last turn with thinking off that the final wake turns back on, on Claude Sonnet 5.5, which binds and offers off; where a reply thinks alone, the request with thinking off drops its row or message, so the rows around it meet as after an empty reply (each keeps its blocks, decision 5) and no [CONTINUE] follows a partial row of thinking alone, neither at a resume with thinking off nor where an earlier resume sent one (thinkingOffForm; ${DECISION_R7}, F8c: a reply of which the thinking-off request sends nothing counts as an empty reply in that request; class 5 covers the rows that meet; no \`[CONTINUE]\` follows (the row is gone)). AgentSession builds every request from a 413 "request too large" until a turn completes with dropToolMedia (toolMediaRetryInput), which sends each tool attachment of the history as an omission note (toolMediaDroppedAt: extractToolMediaAsUserMessagesFromModelMessages; ${DECISION_Q}, Q3 b): the images of a tool-media row become one note after its "[Attached N ...]" text, a block of its own that a user text after them does not join (decision 5), a tool result's images one note at its end, and the user's own images stay. Every later rebuild owes the same notes for the media of the turns before the newest such turn, and the media of that turn and later ones as they went out.`;
-const NOT_GENERATED = `Not generated: a web search result block without the fields the Anthropic provider's replay schema requires (decision D3; such a result is stored as a client tool part, isReplayableWebSearchResult; real reach 0 of 215). A result with a null title, which the API rejects with a 400 (decision D3, widened 2026-12-09), is generated beside a client call (untitledSearch) and judged as ${DECISION_R7} (F2 in-turn, round 7) states: the in-turn step fails as on main, and the rebuild sends the search's client form; thinking after it in its step is not generated (the #5887 receipt turnReplayOffAfterServerTool writes then leaves the thinking of the rows up to it out of every later request, which no law states). Not generated: a thinking-strip receipt written within a turn (L2's exception), a thinking level that changes other than off at the final wake or for the last turn and back on at the final wake (a change between two levels with thinking on, thinking off on an Anthropic model that does not bind thinking to its prefix), provider-side compaction, an OpenAI request without server-side storage.`;
+const NOT_GENERATED = `Not generated: a web search result block without the fields the Anthropic provider's replay schema requires (decision D3; such a result is stored as a client tool part, isReplayableWebSearchResult; real reach 0 of 215). A result with a null title, which the API rejects with a 400 (decision D3, widened 2026-12-09), is generated beside a client call (untitledSearch) and judged as ${DECISION_R7} (F2 in-turn, round 7) states: the in-turn step fails as on main, and the rebuild sends the search's client form; thinking after it in its step is not generated (the #5887 receipt turnReplayOffAfterServerTool writes then leaves the thinking of the rows up to it out of every later request, which no law states). Not generated: a thinking-strip receipt written within a turn (L2's exception), a thinking level that changes other than off at the final wake or for the last turn and back on at the final wake (a change between two levels with thinking on, thinking off on an Anthropic model that does not bind thinking to its prefix), provider-side compaction.`;
 /** A view reopened with the newest block's text: it adds none. */
 const Q10B = `${DECISION_R7} (Q10b, Option A): a context equal to the newest block already sent adds nothing, after a view closes and reopens too. So a view that closed and reopened with the text of the newest block the conversation sent adds no block.`;
 
@@ -999,6 +1003,16 @@ const STATES = {
     plan.wire === "openai" &&
     plan.thinking &&
     after(plan, (previous, turn) => !previous.thinking && turn.thinking),
+  // The next request sends the step's reasoning item inline with its id (sentForm).
+  "a reasoning step on OpenAI without server-side storage": (plan: Plan) =>
+    plan.wire === "openai" &&
+    !plan.store &&
+    plan.turns.some((turn) => turn.steps.some((s) => s.calls.length > 0 && thoughtOut(s))),
+  // No request carried the stopped step's reasoning item: the rebuild sends it first.
+  "a Stop after reasoning on OpenAI without server-side storage": (plan: Plan) =>
+    plan.wire === "openai" &&
+    !plan.store &&
+    plan.turns.some((turn) => turn.partial?.reasoning === "signed"),
   "a call whose tool left the tool set": (plan: Plan) =>
     toolLeft(plan, (call) => !NOTE_TOOLS.includes(call.name)),
   // mcpModelOutput's replay tools come from the history's snapshots, not the turn's tool set.
@@ -1078,6 +1092,7 @@ const chat = (generated: ChatHistory, shape: Partial<ChatHistory>): ChatHistory 
   stopInTools: false,
   callsBeforeStop: 0,
   thinkingBackOn: false,
+  store: true,
   toolsChange: false,
   untitledSearch: false,
   switchClient: false,
@@ -2906,6 +2921,48 @@ const CONSTRUCTED: readonly Construction[] = [
       }),
   },
   {
+    name: "OpenAI reasoning steps without server-side storage, then a message",
+    enters: ["a reasoning step on OpenAI without server-side storage", "a message after an answer"],
+    build: (generated) =>
+      chat(generated, {
+        wire: "openai",
+        thinking: true,
+        store: false,
+        turns: [
+          turn({
+            steps: [
+              step({ reasoning: "signed" }),
+              step({ reasoning: "signed", calls: ["mcp_text"] }),
+            ],
+            final: { reasoning: "signed", answer: "text" },
+          }),
+          turn({ steps: [step({ reasoning: "signed" })] }),
+        ],
+      }),
+  },
+  {
+    name: "OpenAI without server-side storage: a Stop after reasoning, then resume",
+    enters: [
+      "a reasoning step on OpenAI without server-side storage",
+      "a Stop after reasoning on OpenAI without server-side storage",
+      "a resume after Stop",
+    ],
+    build: (generated) =>
+      chat(generated, {
+        wire: "openai",
+        thinking: true,
+        store: false,
+        turns: [
+          turn({
+            steps: [step({ reasoning: "signed" })],
+            final: { reasoning: "signed", answer: "text" },
+            end: "stop",
+            next: "resume",
+          }),
+        ],
+      }),
+  },
+  {
     name: "calls whose tools leave the tool set, on Anthropic",
     enters: [
       "a call whose tool left the tool set",
@@ -3335,6 +3392,22 @@ oracleProperty({
       history: { constructed: "OpenAI reasoning, then a final wake with thinking off" },
       corrupt: (trace) =>
         editSent(trace, 1, 0, (body) => dropBlocks(body, (block) => block.type === "reasoning")),
+    },
+    {
+      // The rebuild before the fix: an OpenAI reasoning item always lost its id.
+      name: "the rebuild without server-side storage drops a reasoning item's id",
+      law: "the next request repeats the last one",
+      history: {
+        constructed: "OpenAI reasoning steps without server-side storage, then a message",
+      },
+      corrupt: (trace) =>
+        editSent(trace, 1, 0, (body) =>
+          replaceBlocks(
+            body,
+            (block) => block.type === "reasoning",
+            ({ id: _id, ...rest }) => rest
+          )
+        ),
     },
     {
       name: "the rebuild drops the calls of a tool that left the tool set",
