@@ -563,7 +563,10 @@ struct ChatView: View {
     /// A speed row tap: toggling the shown tier off saves "default", so an inherited premium
     /// provider default does not come back, and a running turn gets the new tier right away.
     private func pickSpeed(_ tier: String) {
-        let next = FastMode.toggledTier(from: speedRows.shownTier, target: tier)
+        setSpeed(FastMode.toggledTier(from: speedRows.shownTier, target: tier))
+    }
+
+    private func setSpeed(_ next: String) {
         selection.serviceTier = next
         rememberPick()
         ComposerChoiceMemory.picks[workspaceId]?.tierPicked = true
@@ -1506,6 +1509,15 @@ struct ChatView: View {
             Task { await forkOrCreate(store, typed: typed, message: message, fork: false) }
         case .side?:
             Task { await openSideChat(store, typed: typed) }
+        case .speedToggle(let ultrafast)?:
+            switch speedRows.slashToggle(ultrafast: ultrafast, model: modelId) {
+            case .refuse(let reason):
+                store.report(reason)
+            case .apply(let tier, let notice):
+                store.draft.setText("")
+                setSpeed(tier)
+                store.notice(notice)
+            }
         case .idle(let hours)?:
             if let projectPath = workspace?.projectPath {
                 Task { await store.setIdle(hours: hours, projectPath: projectPath, typed: typed) }

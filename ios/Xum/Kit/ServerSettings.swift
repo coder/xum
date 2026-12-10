@@ -159,6 +159,7 @@ enum AgentChoices {
 /// Experiment IDs the Settings pages read (src/common/constants/experiments.ts).
 enum Experiment {
     static let memory = "memory"
+    static let memoryConsolidation = "memory-consolidation"
     static let continuousCompaction = "continuous-compaction"
     static let tokenBudget = "tokenBudget"
     static let programmaticToolCalling = "programmatic-tool-calling"

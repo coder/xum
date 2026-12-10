@@ -103,8 +103,8 @@ nonisolated enum SlashCommands {
         Builtin(key: "side", description: "Open a new side chat next to this chat. Closing it discards it.", appendSpace: false, supported: true),
         Builtin(key: "btw", description: "Alias for /side.", appendSpace: false, supported: true),
         Builtin(key: "vim", description: "Toggle Vim mode for the chat input", appendSpace: false),
-        Builtin(key: "fast", description: "Toggle Fast mode (faster responses at higher cost)", appendSpace: false),
-        Builtin(key: "ultrafast", description: "Toggle Ultrafast mode (faster responses at higher cost)", appendSpace: false),
+        Builtin(key: "fast", description: "Toggle Fast mode (faster responses at higher cost)", appendSpace: false, supported: true),
+        Builtin(key: "ultrafast", description: "Toggle Ultrafast mode (faster responses at higher cost)", appendSpace: false, supported: true),
         Builtin(key: "idle", description: "Configure idle compaction for this project. Usage: \(idleUsage)", appendSpace: false, supported: true),
         Builtin(key: "heartbeat", description: "Configure workspace heartbeats. Usage: \(heartbeatUsage)", appendSpace: false, supported: true),
         Builtin(key: "goal", description: "Create, view, or clear a workspace goal. Usage: \(goalUsage)", appendSpace: false, supported: true),
@@ -119,6 +119,7 @@ nonisolated enum SlashCommands {
     /// HEARTBEAT_MIN_INTERVAL_MS and HEARTBEAT_MAX_INTERVAL_MS, in minutes.
     static let heartbeatMinutes = 5...1440
     static let unavailableNote = "Not available in the iOS app"
+    static let planOpenRefusal = "/plan open opens the plan in your computer's editor, so it is not available in the iOS app. Send /plan to view the plan here."
 
     /// matchesNameBySegmentPrefix: a case-insensitive prefix of the name or of one of its
     /// `-`/`:` segments; an empty partial matches everything.
@@ -212,6 +213,8 @@ nonisolated enum SlashCommands {
         case fork(startMessage: String?)
         case new(startMessage: String?)
         case side
+        /// `/fast` or `/ultrafast`: toggles the chat's speed.
+        case speedToggle(ultrafast: Bool)
         /// nil turns it off.
         case idle(hours: Int?)
         case heartbeat(minutes: Int?)
@@ -340,7 +343,8 @@ nonisolated enum SlashCommands {
             if args.count > 1 { return unknown("model", args[1]) }
             return ModelIdentity.normalizeModelInput(token).map { .modelSet($0) } ?? .invalid(invalidModelFormat)
         case "plan":
-            if args.first == "open" { return .unavailable("/plan open is not available in the iOS app.") }
+            // Like /vim, a desktop action: the web opens the plan file in the computer's editor.
+            if args.first == "open" { return .unavailable(planOpenRefusal) }
             return args.isEmpty ? .planShow : unknown("plan", args[0])
         case "fork", "new":
             let message = raw.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -349,6 +353,8 @@ nonisolated enum SlashCommands {
             // Opening a side chat is separate from asking in it: the question goes in its own composer.
             let input = raw.trimmingCharacters(in: .whitespacesAndNewlines)
             return input.isEmpty ? .side : invalidArgs(key, input: input, usage: "/\(key)")
+        case "fast", "ultrafast":
+            return args.isEmpty ? .speedToggle(ultrafast: key == "ultrafast") : invalidArgs(key, input: args.joined(separator: " "), usage: "/\(key)")
         case "idle":
             guard let arg = args.first?.lowercased() else { return missingArgs("idle", usage: idleUsage) }
             if ["off", "disable", "0"].contains(arg) { return .idle(hours: nil) }
