@@ -4125,8 +4125,7 @@ const HOST_VALUES: readonly {
     values: [
       { b: [{ id: null }], m: "a" },
       { kind: { a: null, x: "s" }, m: "a" },
-      { c: [{ id: null }], m: "a" },
-      { b: [{ id: "z" }], m: 3 },
+      { b: [{ id: "z" }], c: [{ id: null }], m: 3 },
     ],
   },
 ];
