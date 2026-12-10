@@ -127,26 +127,33 @@ nonisolated private final class RefusingPreferencesBackend: @unchecked Sendable 
 }
 
 extension AppModelNotifyTests {
-    @Test func aFailedBellWriteShowsInTheChatNotOnTheSettingsPages() async {
+    /// A model whose server refuses every preference write, or with `dropsWrites` cuts each one
+    /// off before an answer comes back.
+    private func refusingModel(dropsWrites: Bool = false) -> AppModel {
         let backend = RefusingPreferencesBackend()
         let file = FileManager.default.temporaryDirectory.appending(path: "servers-\(UUID().uuidString).json")
         try? Data(Self.one.utf8).write(to: file)
         let secrets = MemorySecrets()
         secrets.items["a"] = "token"
         let net = HTTPTransport { req in
+            if dropsWrites, req.url?.path == "/api/config/updateUserPreferences" { throw URLError(.networkConnectionLost) }
             let (code, body) = backend.answer(req)
             return (Data(body.utf8), HTTPURLResponse(url: req.url!, statusCode: code, httpVersion: nil, headerFields: nil)!)
         }
         let store = ServerStore(fileURL: file, secrets: secrets, defaults: UserDefaults(suiteName: "xum-tests-\(UUID().uuidString)")!,
                                 transport: net, routeClients: true)
         store.currentID = "a"
-        let m = AppModel(servers: store)
+        return AppModel(servers: store)
+    }
+
+    @Test func aFailedBellWriteShowsInTheChatNotOnTheSettingsPages() async {
+        let m = refusingModel()
 
         await m.setNotifyOnResponse("w1", true)
-        let first = m.serverSettings.chatSaveFailure
+        let first = m.serverSettings.chatSaveFailure(in: "w1")
         #expect(first?.text == "Settings could not be saved")
-        await m.setNotifyAutoEnable("/p", true)
-        let second = m.serverSettings.chatSaveFailure
+        await m.setNotifyAutoEnable("/p", true, from: "w1")
+        let second = m.serverSettings.chatSaveFailure(in: "w1")
         #expect(second?.text == "Settings could not be saved")
         #expect(second?.id != first?.id, "A repeated failure shows again")
         #expect(m.notifyOnResponse("w1") == false)
@@ -155,12 +162,31 @@ extension AppModelNotifyTests {
         // A write made on a Settings page reports its failure there, not in the chat.
         await m.serverSettings.setPreference(["ui", "x"], .bool(true))
         #expect(m.serverSettings.saveError == "simulated failure")
-        #expect(m.serverSettings.chatSaveFailure?.id == second?.id)
+        #expect(m.serverSettings.chatSaveFailure(in: "w1")?.id == second?.id)
 
         m.serverSettings.dismissChatSaveFailure(first?.id ?? -1)
-        #expect(m.serverSettings.chatSaveFailure != nil, "Dismissing an older notice keeps the newer one")
+        #expect(m.serverSettings.chatSaveFailure(in: "w1") != nil, "Dismissing an older notice keeps the newer one")
         m.serverSettings.dismissChatSaveFailure(second?.id ?? -1)
-        #expect(m.serverSettings.chatSaveFailure == nil)
+        #expect(m.serverSettings.chatSaveFailure(in: "w1") == nil)
+    }
+
+    @Test func aFailedBellWriteShowsOnlyInTheChatThatMadeIt() async {
+        let m = refusingModel()
+
+        await m.setNotifyOnResponse("w1", true)
+        #expect(m.serverSettings.chatSaveFailure(in: "w1") != nil)
+        #expect(m.serverSettings.chatSaveFailure(in: "w2") == nil, "Another chat opened within the notice's 4 s shows nothing")
+
+        await m.setNotifyAutoEnable("/p", true, from: "w2")
+        #expect(m.serverSettings.chatSaveFailure(in: "w2") != nil)
+        #expect(m.serverSettings.chatSaveFailure(in: "w1") == nil, "The newer failure replaces the older chat's notice")
+    }
+
+    @Test func aBellWriteCutOffByALostConnectionMayHaveBeenSaved() async {
+        let m = refusingModel(dropsWrites: true)
+
+        await m.setNotifyOnResponse("w1", true)
+        #expect(m.serverSettings.chatSaveFailure(in: "w1")?.text == "Connection lost: settings may not have been saved")
     }
 }
 
