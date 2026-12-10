@@ -93,19 +93,30 @@ struct MemoryTab: View {
         .accessibilityElement(children: .combine)
     }
 
-    /// The web's ConsolidationFooter: one status line per scope a run can cover, plus the manual
-    /// run button ("Consolidate now", MemoryBrowser.tsx:738).
+    /// The web's ConsolidationFooter: one status line per scope a run can cover, the shared run's
+    /// cost, the latest harvest, plus the manual run button ("Consolidate now", MemoryBrowser.tsx:738).
     @ViewBuilder private var consolidation: some View {
+        let footer = ConsolidationFooter(workspace: store.workspaceConsolidation, project: store.projectConsolidation,
+                                         projectAvailable: store.projectConsolidationAvailable,
+                                         global: store.globalConsolidation, harvest: store.latestHarvest)
+        let summaries = [store.workspaceConsolidation, store.projectConsolidation, store.globalConsolidation].map { $0?.summary ?? "" }
         VStack(alignment: .leading, spacing: 8) {
             SectionLabel("Consolidation").padding(.horizontal, 4)
             VStack(alignment: .leading, spacing: 0) {
-                recordRow("Workspace", store.workspaceConsolidation)
+                ForEach(Array(footer.scopeLines.enumerated()), id: \.offset) { i, line in
+                    recordRow(line.label, line.text, hint: summaries[i])
+                    Divider().overlay(XumColor.border).padding(.leading, 14)
+                }
+                if let shared = footer.sharedRunLine {
+                    fullLine(shared, color: XumColor.contentPrimary)
+                    Divider().overlay(XumColor.border).padding(.leading, 14)
+                }
+                recordRow("Harvest", footer.harvest, hint: "")
                 Divider().overlay(XumColor.border).padding(.leading, 14)
-                recordRow("Project", store.projectConsolidationAvailable ? store.projectConsolidation : nil,
-                          unavailable: !store.projectConsolidationAvailable)
-                Divider().overlay(XumColor.border).padding(.leading, 14)
-                recordRow("Global", store.globalConsolidation)
-                Divider().overlay(XumColor.border).padding(.leading, 14)
+                if let error = footer.harvestError {
+                    fullLine("Harvest error: \(error)", color: XumColor.destructive)
+                    Divider().overlay(XumColor.border).padding(.leading, 14)
+                }
                 HStack {
                     Spacer(minLength: 8)
                     Button(running ? "Consolidating…" : "Consolidate now") { Task { await runConsolidation() } }
@@ -124,25 +135,21 @@ struct MemoryTab: View {
         }
     }
 
-    private func recordRow(_ label: String, _ record: WorkspaceInfoStore.ConsolidationRecord?, unavailable: Bool = false) -> some View {
+    private func recordRow(_ label: String, _ text: String, hint: String) -> some View {
         HStack(alignment: .firstTextBaseline) {
             Text(label).textStyle(.callout, size: 15).foregroundStyle(XumColor.contentSecondary)
             Spacer(minLength: 12)
-            Text(unavailable ? "unavailable" : record.map(Self.line) ?? "never")
-                .textStyle(.callout, size: 15).foregroundStyle(XumColor.contentPrimary).monospacedDigit()
+            Text(text).textStyle(.callout, size: 15).foregroundStyle(XumColor.contentPrimary).monospacedDigit()
         }
         .padding(.horizontal, 14)
         .frame(minHeight: 46)
-        .accessibilityHint(record?.summary ?? "")
+        .accessibilityHint(hint)
     }
 
-    /// `<time> · <trigger> · <n> changes`, plus the early-stop note when one exists
-    /// (the web's formatScopeRecord + formatRunCostParts).
-    private static func line(_ record: WorkspaceInfoStore.ConsolidationRecord) -> String {
-        let when = record.lastRunAt.formatted(.relative(presentation: .named))
-        var line = "\(when) · \(record.trigger) · \(record.changes) change\(record.changes == 1 ? "" : "s")"
-        if let note = record.note { line += " · \(note)" }
-        return line
+    private func fullLine(_ text: String, color: Color) -> some View {
+        Text(text).textStyle(.callout, size: 15).foregroundStyle(color).monospacedDigit()
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 14).padding(.vertical, 12)
     }
 
     private func runConsolidation() async {

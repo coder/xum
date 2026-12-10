@@ -245,7 +245,13 @@ struct WorkspaceInfoView: View {
     }
 
     private func refresh() async {
-        switch tab {
+        await Self.refresh(tab, visible: tabs, store: store,
+                           consolidationOn: model.serverConfig?["experiments"]?[Experiment.memoryConsolidation]?.bool == true)
+    }
+
+    /// Reloads the tab on screen: a selection that left the strip refreshes the Stats fallback it shows.
+    static func refresh(_ tab: Tab, visible: [Tab], store: WorkspaceInfoStore, consolidationOn: Bool) async {
+        switch effectiveTab(tab, visible: visible) {
         case .stats:
             await store.loadUsage()
             await store.loadPostCompaction()
@@ -258,7 +264,7 @@ struct WorkspaceInfoView: View {
         case .goal: await store.goals.loadBoard()
         case .memory:
             await store.loadMemory()
-            if model.serverConfig?["experiments"]?[Experiment.memoryConsolidation]?.bool == true { await store.loadConsolidation() }
+            if consolidationOn { await store.loadConsolidation() }
         }
     }
 }
