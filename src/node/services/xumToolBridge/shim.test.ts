@@ -22,18 +22,13 @@ describe("resolveXumCliLaunch", () => {
 });
 
 describe("ensureXumShim", () => {
-  test("opens the router's package and the macOS app bundle for sandboxed reads", async () => {
+  test("writes the shim under the Xum home's runtime folder", async () => {
     using home = new DisposableTempDir("xum-shim");
     const shim = await ensureXumShim(home.path, {
       execPath: "/Applications/Xum.app/Contents/MacOS/Xum",
       entry: "/Applications/Xum.app/Contents/Resources/app.asar/dist/cli/index.js",
       electron: true,
     });
-    expect(shim.readPaths).toEqual([
-      shim.dir,
-      "/Applications/Xum.app/Contents/Resources/app.asar",
-      "/Applications/Xum.app",
-    ]);
     expect(path.relative(home.path, shim.dir).startsWith(path.join("runtime", "bin"))).toBe(true);
   });
 });

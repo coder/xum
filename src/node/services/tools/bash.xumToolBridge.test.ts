@@ -3,6 +3,7 @@ import * as fs from "fs/promises";
 import * as path from "path";
 import { randomUUID } from "crypto";
 import type { BashToolResult } from "@/common/types/tools";
+import type { AgentSandboxPolicy } from "@/node/runtime/sandbox/agentSandboxTargets";
 import { BackgroundProcessManager } from "@/node/services/backgroundProcessManager";
 import { XumToolBridgeService } from "@/node/services/xumToolBridge/xumToolBridgeService";
 import { createBashTool } from "./bash";
@@ -98,6 +99,33 @@ describe("bash with the xum tool bridge", () => {
       toolCallId: mockToolCallOptions.toolCallId,
       messageId: "assistant-1",
     });
+  });
+
+  it("gives a call the agent sandbox confines no token, and still no instance API token", async () => {
+    const { config } = setup({ bridge: true });
+    // As on macOS with the sandbox on; exec here runs unsandboxed, so the probe can report.
+    const policy: AgentSandboxPolicy = {
+      writeRoots: [config.cwd],
+      gitCommonDirs: [],
+      denyWrite: [],
+      denyRead: [],
+      allowRead: [],
+      network: "loopback",
+      allowedHosts: [],
+      allowLocalBinding: true,
+    };
+    config.runtime.agentSandboxPolicy = () => policy;
+    const result = (await createBashTool(config).execute!(
+      {
+        script:
+          'echo "url=${XUM_TOOL_URL-unset} token=${XUM_TOOL_TOKEN-unset} api=${XUM_SERVER_AUTH_TOKEN-unset}"',
+        timeout_secs: 30,
+        run_in_background: false,
+        display_name: "probe",
+      },
+      mockToolCallOptions
+    )) as BashToolResult;
+    expect(result.success ? result.output : result).toBe("url=unset token=unset api=unset");
   });
 
   // A Xum started from a bridged bash call gets that call's bridge in its env; its own bash must

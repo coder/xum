@@ -53,6 +53,7 @@ import {
 import { getErrorMessage } from "@/common/utils/errors";
 import { emitChatEventBestEffort } from "./toolUtils";
 import {
+  confinedBySandbox,
   requestSandboxApproval,
   SANDBOX_APPROVAL_DENIED,
   sandboxExecOptions,
@@ -1369,7 +1370,7 @@ interface BashBridgeExec {
   env: Readonly<Record<string, string>>;
   /** Puts the `xum` shim first on PATH. It runs after tool_env, which may rewrite PATH. */
   pathPrelude: string;
-  execOptions: Pick<ExecOptions, "unsetHostEnv" | "sandboxReadPaths">;
+  execOptions: Pick<ExecOptions, "unsetHostEnv">;
   /** The call's command now runs as this background process (banner Terminate revokes it). */
   bindProcess: (processId: string) => void;
 }
@@ -1384,20 +1385,23 @@ const NO_BASH_BRIDGE: BashBridgeExec = {
 /**
  * The `xum tool` bridge of one bash call: its own token and the shim. Without a bridge bash runs
  * as it always did. With one, the call never gets the instance API token, even when no token
- * could be minted for it.
+ * could be minted for it. A call the agent sandbox confines gets no token: every process it
+ * starts (a repository's test script included) would hold the token and could call MCP and Xum
+ * tools that the sandbox exists to keep from it.
  */
 async function openBashBridge(
   bridge: BashCallBridge | undefined,
-  toolCallId: string | undefined
+  toolCallId: string | undefined,
+  sandboxed: boolean
 ): Promise<BashBridgeExec> {
   if (bridge === undefined) return NO_BASH_BRIDGE;
   const unset = { unsetHostEnv: SERVER_AUTH_TOKEN_ENV_NAMES };
-  const grant = toolCallId ? await bridge.openCall(toolCallId) : null;
+  const grant = toolCallId && !sandboxed ? await bridge.openCall(toolCallId) : null;
   if (grant === null) return { ...NO_BASH_BRIDGE, execOptions: unset };
   return {
     env: grant.env,
     pathPrelude: `export PATH=${shellQuote(grant.pathDir)}":$PATH"\n`,
-    execOptions: { ...unset, sandboxReadPaths: [...grant.sandboxReadPaths] },
+    execOptions: unset,
     bindProcess: grant.bindProcess,
   };
 }
@@ -1631,7 +1635,11 @@ export const createBashTool: ToolFactory = (config: ToolConfiguration) => {
         });
       }
 
-      const bridge = await openBashBridge(config.xumToolBridge, toolCallId);
+      const bridge = await openBashBridge(
+        config.xumToolBridge,
+        toolCallId,
+        confinedBySandbox(config, approval)
+      );
       const scriptWithEnv = toolEnvPrelude + bridge.pathPrelude + scriptBody;
       const callEnv = {
         ...mergeSecretsOverXumEnv(config.xumEnv, config.secrets),

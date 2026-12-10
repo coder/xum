@@ -127,7 +127,6 @@ export interface BashCallBridgeGrant {
   readonly env: Readonly<Record<string, string>>;
   /** Goes first on PATH: it holds the `xum` shim. */
   readonly pathDir: string;
-  readonly sandboxReadPaths: readonly string[];
   /** The call's command now runs as this background process. */
   readonly bindProcess: (processId: string) => void;
 }
@@ -277,7 +276,6 @@ export class XumToolBridgeService {
         [XUM_TOOL_TOKEN_ENV]: token,
       },
       pathDir: shim.dir,
-      sandboxReadPaths: shim.readPaths,
       bindProcess: (processId) => this.tokens.bindProcess(token, processId),
     };
   }
