@@ -322,18 +322,13 @@ function parseCloneTransport(rawUrl: string): CloneTransport {
   return { kind: "non-ssh" };
 }
 
-/** Detect whether a clone URL will use SSH transport. */
-function isSshCloneUrl(url: string): boolean {
-  return parseCloneTransport(url).kind !== "non-ssh";
-}
-
-function deriveSshClonePromptDedupeKey(cloneUrl: string): string | undefined {
+function deriveSshCloneEndpoint(cloneUrl: string): { host: string; port: number } | undefined {
   const transport = parseCloneTransport(cloneUrl);
   if (transport.kind === "non-ssh") {
     return undefined;
   }
 
-  return formatSshEndpoint(transport.hostname, transport.port);
+  return { host: transport.hostname, port: transport.port };
 }
 
 const FILE_COMPLETIONS_CACHE_TTL_MS = 10_000;
@@ -1271,14 +1266,16 @@ export class ProjectService {
     // Set up SSH askpass mediation for SSH clone URLs.
     // This allows clone to surface host-key and credential prompts through the
     // same in-app dialog used by SSH runtime probes.
+    const cloneEndpoint = deriveSshCloneEndpoint(cloneUrl);
     const askpass =
-      isSshCloneUrl(cloneUrl) && this.sshPromptService
+      cloneEndpoint && this.sshPromptService
         ? await createMediatedAskpassSession({
             sshPromptService: this.sshPromptService,
             promptPolicy: { allowHostKey: true, allowCredential: true },
             // Deduplicate host-key prompts by SSH endpoint identity (host:port),
             // not by full repo path, so concurrent clones to the same host coalesce.
-            dedupeKey: deriveSshClonePromptDedupeKey(cloneUrl),
+            dedupeKey: formatSshEndpoint(cloneEndpoint.host, cloneEndpoint.port),
+            cloneEndpoint,
             getStderrContext: () => collectedStderr,
           })
         : undefined;

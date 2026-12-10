@@ -2135,6 +2135,7 @@ exit 1
         if (promptRequest?.kind !== "credential")
           throw new Error("Expected credential prompt request");
         expect(promptRequest.prompt).toContain("Enter passphrase");
+        expect(promptRequest.cloneEndpoint).toEqual({ host: "github.com", port: 22 });
       } finally {
         sshPromptService.off("request", onRequest);
         release();

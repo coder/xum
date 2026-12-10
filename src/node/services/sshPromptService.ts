@@ -161,6 +161,7 @@ export class SshPromptService extends EventEmitter {
             kind: "credential" as const,
             prompt: params.prompt,
             secret: params.secret,
+            ...(params.cloneEndpoint ? { cloneEndpoint: params.cloneEndpoint } : {}),
           };
 
     return new Promise<SshPromptResolution>((resolve) => {

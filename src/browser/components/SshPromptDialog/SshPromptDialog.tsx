@@ -13,7 +13,18 @@ import {
 } from "@/browser/components/Dialog/Dialog";
 import { Button } from "@/browser/components/Button/Button";
 import { Input } from "@/browser/components/Input/Input";
-import type { SshPromptEvent, SshPromptRequest } from "@/common/orpc/schemas/ssh";
+import type {
+  SshCredentialPromptRequest,
+  SshPromptEvent,
+  SshPromptRequest,
+} from "@/common/orpc/schemas/ssh";
+import { formatSshEndpoint } from "@/common/utils/ssh/formatSshEndpoint";
+
+function formatCloneEndpoint(
+  endpoint: NonNullable<SshCredentialPromptRequest["cloneEndpoint"]>
+): string {
+  return endpoint.port === 22 ? endpoint.host : formatSshEndpoint(endpoint.host, endpoint.port);
+}
 
 export function SshPromptDialog() {
   // The live client only: a drop must end the subscription and clear the prompts (their
@@ -202,8 +213,31 @@ export function SshPromptDialog() {
           <>
             <DialogHeader>
               <DialogTitle>SSH Authentication Required</DialogTitle>
-              <DialogDescription>{pending.prompt}</DialogDescription>
+              {pending.cloneEndpoint ? (
+                <DialogDescription>
+                  Cloning from{" "}
+                  <code className="text-foreground font-semibold">
+                    {formatCloneEndpoint(pending.cloneEndpoint)}
+                  </code>
+                </DialogDescription>
+              ) : null}
             </DialogHeader>
+
+            {/* A remote host can word its prompt like a local passphrase request, so the
+                endpoint above and this warning come first, in text it cannot write. */}
+            <WarningBox>
+              <WarningTitle>Check before you answer</WarningTitle>
+              <WarningText>
+                The text below comes from SSH and may be written by that server.
+              </WarningText>
+            </WarningBox>
+
+            <div className="bg-background-secondary border-border rounded p-3 font-mono text-sm">
+              <div className="text-muted">SSH asks:</div>
+              <div className="text-foreground mt-1 break-words whitespace-pre-wrap">
+                {pending.prompt}
+              </div>
+            </div>
 
             <form
               className="space-y-4"

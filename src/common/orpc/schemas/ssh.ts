@@ -20,6 +20,9 @@ const SshCredentialPromptRequestSchema = z
     kind: z.literal("credential"),
     prompt: z.string(),
     secret: z.boolean(),
+    // The SSH server a clone connects to, from the clone URL. Remote hosts can write `prompt`,
+    // so the dialog states this endpoint separately as text they cannot control.
+    cloneEndpoint: z.object({ host: z.string(), port: z.number().int() }).strict().optional(),
   })
   .strict();
 
