@@ -53,6 +53,9 @@ final class ComposerDraft {
     private var unconfirmedSendIds: Set<String> = []
     private var retriesRanOut = false
     var onUnconfirmed: ((_ sendIds: Set<String>) -> Void)?
+    /// Sends a lookup refused that no attempt or Retry reports (`onNotAccepted` does not run):
+    /// their text is back in the composer without a notice, as on the web.
+    var onReturned: ((_ sendIds: Set<String>) -> Void)?
 
     /// The lookups for this send ran out and none is running: "Couldn't confirm", with Retry.
     func isUnconfirmed(_ sendId: String) -> Bool {
@@ -788,6 +791,7 @@ final class ComposerDraft {
         guard !candidates.isEmpty || !undoneIds.isEmpty else { return }
         // Unconfirmed sends refused now: no attempt is left to report them (reportRefusal).
         var refused: [String] = []
+        var returned: Set<String> = []
         do {
             let v = try await call("drafts/resolveSends", ["scope": scope, "exceptSendIds": .array(issuing.map { .string($0) })])
             if let r = v["receiverId"]?.string { receiverId = r }
@@ -803,6 +807,8 @@ final class ComposerDraft {
                 if status != "unknown", unconfirmedSendIds.remove(id) != nil, status == "not-accepted",
                    settling[id] == nil, !discardedIds.contains(id) {
                     refused.append(id)
+                } else if status == "not-accepted", settling[id] == nil {
+                    returned.insert(id)
                 }
             }
         } catch {
@@ -813,6 +819,7 @@ final class ComposerDraft {
         // Resolved elsewhere: no answer is left to wait for.
         for id in outcomeWaiters.keys where !retains(id) && settling[id] == nil { settleOutcome(id, false) }
         for id in refused { onNotAccepted?("The server did not take the message.", id) }
+        if !returned.isEmpty { onReturned?(returned) }
         scheduleRetry()
     }
 

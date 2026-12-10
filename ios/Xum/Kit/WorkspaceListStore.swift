@@ -74,6 +74,9 @@ final class WorkspaceListStore {
     var onAlert: (LocalAlert) -> Void = { _ in }
     var isOnScreen: (String) -> Bool = { _ in false }
     var enabledAlerts: () -> Set<AlertKind> = { AlertKind.enabled() }
+    /// The workspace's notify-on-response (WorkspaceMenuBar.tsx): off until AppModel wires the
+    /// server's preferences, so an unwired list stays quiet like the web's default.
+    @ObservationIgnored var workspaceNotify: (String) -> Bool = { _ in false }
 
     init(client: APIClient, serverID: String? = nil, defaults: UserDefaults = .standard, actions: WorkspaceActions? = nil, clock: StreamClock = .live) {
         self.client = client
@@ -602,7 +605,7 @@ final class WorkspaceListStore {
     }
 
     private func alert(_ id: String, _ now: WorkspaceObservation, turnEnded: Bool) {
-        if let a = tracker.observe(id, now, turnEnded: turnEnded, workspace: workspace(id), onScreen: isOnScreen(id), enabled: enabledAlerts()) {
+        if let a = tracker.observe(id, now, turnEnded: turnEnded, workspace: workspace(id), onScreen: isOnScreen(id), enabled: enabledAlerts(), notify: workspaceNotify(id)) {
             onAlert(a)
         }
     }

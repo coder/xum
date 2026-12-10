@@ -98,6 +98,24 @@ struct SendingRowTests {
         #expect(s.draft.text == "hello")
     }
 
+    /// A send again replaces the earlier refusal's notice: it would otherwise stay over the
+    /// message that went through.
+    @Test func aResendTakesTheNotSentNoticeAway() async throws {
+        let server = FakeServer()
+        let s = store(server)
+        try await send(s, "hello").value
+        server.statuses[try sendId(server)] = "not-accepted"
+        server.sendReply = .failure(Refused())
+        server.finishSend()
+        await settle()
+        #expect(s.notSent != nil)
+        server.sendReply = .success(["success": true, "data": [:]])
+        try await send(s, "hello").value
+        await settle()
+        #expect(s.notSent == nil)
+        server.finishSend()
+    }
+
     /// After a backend restart the first answer is unknown and the send goes again: a refusal of
     /// that second attempt ends the wait like a refusal of the first.
     @Test func aRetriedSendTheServerDidNotTakeLeavesTheTranscriptAndReturnsItsText() async throws {
@@ -219,6 +237,31 @@ struct SendingRowTests {
         #expect(!s.isStreaming)
         #expect(s.draft.visibleAttachments.isEmpty)
         #expect(server.bodies("workspace/sendMessage").count == 1)
+    }
+
+    /// A send whose reply and first lookup were lost, refused by a later lookup a chat event ran:
+    /// no attempt is left to report it, so its text comes back without a notice, as on the web,
+    /// and the wait for its turn ends with it (#8470).
+    @Test func aSendALaterLookupRefusesEndsTheWaitForItsTurn() async throws {
+        let server = FakeServer()
+        let s = store(server)
+        s.draft.retryDelay = { _ in .seconds(3600) }
+        try await send(s, "hello").value
+        let id = try sendId(server)
+        server.failures["drafts/resolveSends"] = APIError.transport("offline")
+        server.sendReply = .failure(APIError.transport("The network connection was lost."))
+        server.finishSend()
+        await settle()
+        #expect(s.isStreaming)
+        server.failures = [:]
+        server.statuses[id] = "not-accepted"
+        s.draft.onSendEvent()
+        await settle()
+        #expect(!s.isStreaming)
+        #expect(transcript(s).isEmpty)
+        #expect(s.draft.text == "hello")
+        #expect(s.notSent == nil)
+        await s.draft.abortRetries()
     }
 
     /// Retry on an unconfirmed send the server never got: its answer returns the text, as any

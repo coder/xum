@@ -18,7 +18,7 @@ struct ToastView: View {
                 Text(text)
                     .textStyle(.callout)
                     .foregroundStyle(XumColor.contentPrimary)
-                    .lineLimit(3)
+                    .lineLimit(8)
                 if let description {
                     Text(description)
                         .textStyle(.caption)

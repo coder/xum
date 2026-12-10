@@ -157,6 +157,13 @@ struct QueuedDock: View {
                         DockCaption(text: "Queued · \(queued.dispatchMode.statusLabel)")
                     }
                     .accessibilityLabel("Queued, \(queued.dispatchMode.statusLabel.lowercased())")
+                    if !queued.reviews.isEmpty {
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 6) {
+                                ForEach(Array(queued.reviews.enumerated()), id: \.offset) { _, r in ReviewNoteChip(data: r) }
+                            }
+                        }
+                    }
                     Text(queued.preview)
                         .textStyle(.body)
                         .foregroundStyle(XumColor.contentPrimary)

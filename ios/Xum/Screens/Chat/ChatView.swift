@@ -64,6 +64,8 @@ struct ChatView: View {
     @State private var sideChat: OpenSideChat?
     @State private var isShown = false
     @State private var sideChatOpening = false
+    /// A side chat picked in the info sheet, shown once that sheet is gone (one sheet at a time).
+    @State private var reopeningSideChat: Workspace?
     /// The typed /clear waiting for its confirmation.
     @State private var confirmingClear: String?
     @State private var confirmingBoundaryEdit = false
@@ -196,7 +198,7 @@ struct ChatView: View {
                     .id(tool.id)
             }
         }
-        .sheet(isPresented: sizeClass == .regular ? .constant(false) : $showInfo) {
+        .sheet(isPresented: sizeClass == .regular ? .constant(false) : $showInfo, onDismiss: presentReopenedSideChat) {
             if let info {
                 WorkspaceInfoView(
                     store: info,
@@ -205,7 +207,8 @@ struct ChatView: View {
                     onCompact: compactFromInfo,
                     composerModel: modelId,
                     onRevealAnchor: revealTimelineAnchor,
-                    onOpenChildWorkspace: openChildFromInfo
+                    onOpenChildWorkspace: openChildFromInfo,
+                    onOpenSideChat: sideChatOpener
                 )
                     .presentationDetents([.medium, .large])
                     .presentationBackground(XumColor.surfacePrimary)
@@ -221,7 +224,7 @@ struct ChatView: View {
             }
         }
         .sheet(item: Binding(get: { sideChat }, set: { if $0 == nil { sideChatClosed() } })) { opened in
-            SideChatSheet(workspace: opened.workspace, parentId: workspaceId, onClose: sideChatClosed)
+            SideChatSheet(workspace: opened.workspace, parentId: workspaceId, onClose: sideChatClosed, onGone: sideChatGone)
         }
         .task(id: lineStore == nil) { await lineStore?.loadInstructions() }
         .task(id: lineStore == nil) { await lineStore?.followBashes() }
@@ -248,7 +251,8 @@ struct ChatView: View {
                     onCompact: compactFromInfo,
                     composerModel: modelId,
                     onRevealAnchor: revealTimelineAnchor,
-                    onOpenChildWorkspace: openChildFromInfo
+                    onOpenChildWorkspace: openChildFromInfo,
+                    onOpenSideChat: sideChatOpener
                 )
             } else if let tool = selectedTool {
                 ToolDetailSheet(tool: tool, onAsk: askAbout, onClose: { selectedToolId = nil }, steps: steps(around: tool),
@@ -413,6 +417,8 @@ struct ChatView: View {
             .onChange(of: model.modelsLoaded, initial: true) { noteMissingModel() }
             .onChange(of: pickedModel) { noteMissingModel() }
             .onChange(of: deferredSendKey) { sendDeferred() }
+            // The info panel takes the request once it shows.
+            .onChange(of: store?.goalTabRequest?.id) { if store?.goalTabRequest != nil { openInfo() } }
             .onChange(of: ChatPanelContent(toolId: selectedToolId, activity: openActivity, info: showInfo, sheet: sizeClass != .regular)) { old, new in
                 if new.takesFocus(from: old) { composerFocus.blur() }
             }
@@ -1452,7 +1458,10 @@ struct ChatView: View {
             store.report(SlashCommands.sideChatRefusal)
             return
         }
-        switch SlashCommands.parse(text, skills: store.skills) {
+        var command = SlashCommands.parse(text, skills: store.skills)
+        // With attachments, /goal <objective> is sent as a message, which keeps the files.
+        if case .goal(.set)? = command, !attachments.isEmpty { command = nil }
+        switch command {
         case nil:
             // Captured before markPickSent: a re-pick equal to the saved settings retires the
             // pick at once, and its deliberate intent must still ride the send (the web
@@ -1513,6 +1522,12 @@ struct ChatView: View {
             Task { await store.dream() }
         case .refine(let apply)?:
             Task { await store.refine(apply: apply) }
+        case .goal(.set)? where !inline.isEmpty:
+            // #4126: the objective reaches the model as quoted text, so a skill it names never loads.
+            let name = inline[0].skillName
+            store.report("/goal sends $\(name) to the model as plain text, so the skill does not run. Set the goal without it, then send /\(name) (or a message with $\(name)). To keep the text as written, wrap it in backticks.")
+        case .goal(let goal)?:
+            Task { await store.goal(goal, typed: typed) }
         case .unavailable(let reason)?, .invalid(let reason)?:
             store.report(reason)
         }
@@ -1596,11 +1611,45 @@ struct ChatView: View {
         }
     }
 
+    /// A side chat has no side chats of its own to list.
+    private var sideChatOpener: ((Workspace) -> Void)? {
+        if workspace?.isSideChat == true { return nil }
+        return { reopenSideChat($0) }
+    }
+
+    /// The info's Side chats list: reopens a side chat whose sheet is gone (the app died with it
+    /// open) so it can be read or closed.
+    private func reopenSideChat(_ w: Workspace) {
+        guard !sideChatOpening, sideChat == nil else { return }
+        if sizeClass == .regular {
+            sideChat = OpenSideChat(workspace: w, list: model.list)
+        } else {
+            reopeningSideChat = w
+            showInfo = false
+        }
+    }
+
+    private func presentReopenedSideChat() {
+        guard let w = reopeningSideChat else { return }
+        reopeningSideChat = nil
+        guard isShown, sideChat == nil, model.list?.workspace(w.id) != nil else { return }
+        sideChat = OpenSideChat(workspace: w, list: model.list)
+    }
+
     private func sideChatClosed() {
         guard let opened = sideChat else { return }
         sideChat = nil
         if model.visibleChatId == opened.workspace.id || model.visibleChatId == nil { model.visibleChatId = workspaceId }
         Task { await model.discardSideChat(opened.workspace, on: opened.list) }
+    }
+
+    /// Closed elsewhere (the web closed its tab, or the main chat was archived): say so, as the
+    /// sheet would otherwise vanish under the user. A server switch only takes it along.
+    private func sideChatGone() {
+        guard let opened = sideChat else { return }
+        let closedElsewhere = model.list === opened.list
+        sideChatClosed()
+        if closedElsewhere { store?.notice("The side chat was closed elsewhere.") }
     }
 
     // MARK: - Toolbar
@@ -1621,6 +1670,9 @@ struct ChatView: View {
         }
         ToolbarItem(placement: .topBarTrailing) {
             HStack(spacing: 2) {
+                if let workspace, workspace.parentWorkspaceId == nil {
+                    WorkspaceNotifyMenu(workspace: workspace)
+                }
                 Button {
                     if showInfo { withAnimation { showInfo = false } } else { openInfo() }
                 } label: {
@@ -1705,6 +1757,38 @@ private struct OpenSideChat: Identifiable {
 private struct ObservationScope<Content: View>: View {
     @ViewBuilder let content: () -> Content
     var body: some View { content() }
+}
+
+/// The web workspace menu bar's bell (WorkspaceMenuBar.tsx): the two toggles of its popover as a
+/// toolbar menu. The label shows the workspace's own state: watched (bell) or muted (bell.slash).
+private struct WorkspaceNotifyMenu: View {
+    @Environment(AppModel.self) private var model
+    let workspace: Workspace
+
+    private var notify: Binding<Bool> {
+        Binding(get: { model.notifyOnResponse(workspace.id) },
+                set: { on in Task { await model.setNotifyOnResponse(workspace.id, on) } })
+    }
+    private var autoEnable: Binding<Bool> {
+        Binding(get: { model.notifyAutoEnable(NotifyPreferences.autoEnableScope(workspace)) },
+                set: { on in Task { await model.setNotifyAutoEnable(NotifyPreferences.autoEnableScope(workspace), on) } })
+    }
+
+    var body: some View {
+        let on = notify.wrappedValue
+        Menu {
+            Toggle("Notify on all responses", isOn: notify)
+            Toggle("Auto-enable for new workspaces in this project", isOn: autoEnable)
+        } label: {
+            Image(systemName: on ? "bell.fill" : "bell.slash")
+                .font(.system(size: 14, weight: .semibold))
+                .frame(width: 32, height: 32)
+                .contentShape(Rectangle())
+        }
+        .foregroundStyle(on ? XumColor.contentPrimary : XumColor.contentSecondary)
+        .accessibilityLabel("Notifications")
+        .accessibilityValue(on ? "Notify on all responses: on" : "Notify on all responses: off")
+    }
 }
 
 private struct ChatObservers: ViewModifier {
