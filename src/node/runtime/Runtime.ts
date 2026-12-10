@@ -69,6 +69,11 @@ export interface ExecOptions {
    */
   hostEnv?: "inherit" | "minimal";
   /**
+   * Host variables the command must not inherit (the instance API token in bash with the
+   * `xum tool` bridge). Only host-local runtimes read the host environment.
+   */
+  unsetHostEnv?: readonly string[];
+  /**
    * Timeout in seconds.
    *
    * When provided, prevents zombie processes by ensuring spawned processes are killed.

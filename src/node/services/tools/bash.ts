@@ -14,6 +14,8 @@ import {
   BASH_TRUNCATE_MAX_FILE_BYTES,
 } from "@/common/constants/toolLimits";
 import { NON_INTERACTIVE_ENV_VARS } from "@/common/constants/env";
+import { XUM_TOOL_BRIDGE_UNSET_ENV } from "@/common/constants/xumToolBridge";
+import { shellQuote } from "@/common/utils/shell";
 import { EXIT_CODE_ABORTED, EXIT_CODE_TIMEOUT } from "@/common/constants/exitCodes";
 
 import type { BashOutputEvent } from "@/common/types/stream";
@@ -1308,7 +1310,7 @@ export const createBashTool: ToolFactory = (config: ToolConfiguration) => {
       const nulRedirectRewrite = shouldRewriteNullRedirects
         ? rewriteWindowsNullRedirects(script)
         : { script, didRewrite: false };
-      const scriptWithEnv = toolEnvPrelude + nulRedirectRewrite.script;
+      const scriptBody = nulRedirectRewrite.script;
 
       const nulRedirectNote = nulRedirectRewrite.didRewrite
         ? "Rewrote `>nul`/`2>nul` → `/dev/null` (bash tool runs in bash; use `/dev/null` to discard output)."
@@ -1347,6 +1349,30 @@ export const createBashTool: ToolFactory = (config: ToolConfiguration) => {
           wall_duration_ms: 0,
         });
       }
+
+      // The `xum tool` bridge: this call's own token, and the shim first on PATH after tool_env,
+      // which may rewrite PATH. With the bridge the call never gets the instance API token,
+      // even when the token could not be minted.
+      const bridgeGrant =
+        config.xumToolBridge != null && toolCallId
+          ? await config.xumToolBridge.openCall(toolCallId)
+          : null;
+      const bridgeExec =
+        config.xumToolBridge != null
+          ? {
+              unsetHostEnv: XUM_TOOL_BRIDGE_UNSET_ENV,
+              ...(bridgeGrant ? { sandboxReadPaths: [...bridgeGrant.sandboxReadPaths] } : {}),
+            }
+          : {};
+      const bridgePathPrelude = bridgeGrant
+        ? `export PATH=${shellQuote(bridgeGrant.pathDir)}":$PATH"\n`
+        : "";
+      const scriptWithEnv = toolEnvPrelude + bridgePathPrelude + scriptBody;
+      const callEnv = {
+        ...mergeSecretsOverXumEnv(config.xumEnv, config.secrets),
+        ...hooksEnv,
+        ...bridgeGrant?.env,
+      };
 
       if (run_in_background) {
         if (!config.workspaceId || !config.backgroundProcessManager || !config.runtime) {
@@ -1414,7 +1440,8 @@ export const createBashTool: ToolFactory = (config: ToolConfiguration) => {
           scriptWithEnv,
           {
             cwd: config.cwd,
-            env: { ...mergeSecretsOverXumEnv(config.xumEnv, config.secrets), ...hooksEnv },
+            env: callEnv,
+            ...bridgeExec,
             ...sandboxExecOptions(approval),
             pathEnv: toolEnvPath ? { [TOOL_ENV_PATH_ENV]: toolEnvPath } : undefined,
             displayName: safeDisplayName,
@@ -1432,6 +1459,7 @@ export const createBashTool: ToolFactory = (config: ToolConfiguration) => {
             wall_duration_ms: Math.round(performance.now() - startTime),
           });
         }
+        bridgeGrant?.bindProcess(spawnResult.processId);
 
         return withNotice({
           success: true,
@@ -1505,11 +1533,8 @@ export const createBashTool: ToolFactory = (config: ToolConfiguration) => {
 ${scriptWithEnv}`;
       const execStream = await config.runtime.exec(scriptWithClosedStdin, {
         cwd: config.cwd,
-        env: {
-          ...mergeSecretsOverXumEnv(config.xumEnv, config.secrets),
-          ...hooksEnv,
-          ...NON_INTERACTIVE_ENV_VARS,
-        },
+        env: { ...callEnv, ...NON_INTERACTIVE_ENV_VARS },
+        ...bridgeExec,
         ...sandboxExecOptions(approval),
         pathEnv: toolEnvPath ? { [TOOL_ENV_PATH_ENV]: toolEnvPath } : undefined,
         timeout: effectiveTimeout,
@@ -1843,6 +1868,7 @@ ${scriptWithEnv}`;
                 );
                 // The processes map now holds the name; the reservation has done its job.
                 claimLock.releaseName();
+                bridgeGrant?.bindProcess(processId);
 
                 return withNotice({
                   success: true,

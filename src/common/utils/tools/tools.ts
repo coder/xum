@@ -94,6 +94,7 @@ import type { MCPPromptDescriptor } from "@/common/orpc/schemas/mcp";
 import type { Result } from "@/common/types/result";
 import type { Runtime } from "@/node/runtime/Runtime";
 import type { InitStateManager } from "@/node/services/initStateManager";
+import type { BashCallBridge } from "@/node/services/xumToolBridge/xumToolBridgeService";
 import type { BackgroundProcessManager } from "@/node/services/backgroundProcessManager";
 import type { DesktopSessionManager } from "@/node/services/desktop/DesktopSessionManager";
 import type { DesktopNotifications } from "@/node/services/desktopNotifications/desktopNotifications";
@@ -205,6 +206,12 @@ export interface ToolConfiguration {
   overflow_policy?: "truncate" | "tmpfile";
   /** Background process manager for bash tool (optional, AI-only) */
   backgroundProcessManager?: BackgroundProcessManager;
+  /**
+   * The `xum tool` bridge of this turn attempt (bash-only experiment on, local or worktree
+   * runtime). Present: each bash call gets its own bridge token and the `xum` shim, and loses
+   * the instance API token.
+   */
+  xumToolBridge?: BashCallBridge;
   /** Live session queue decision, shared with stream boundaries; never cached by process managers. */
   hasQueuedMessages?: (dispatchMode?: "tool-end" | "turn-end") => boolean;
   /**
