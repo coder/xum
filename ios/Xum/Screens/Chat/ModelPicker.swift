@@ -241,6 +241,7 @@ struct ThinkingControl: View {
     /// The slider's touch ended. SwiftUI's Slider calls its setter only when the value changes,
     /// so a tap on the thumb that leaves it in place reaches only this.
     func sliderEditingChanged(_ editing: Bool) {
+        if !editing { onPick?() }
     }
 
     var body: some View {
