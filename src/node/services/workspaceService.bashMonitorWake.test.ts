@@ -339,6 +339,153 @@ describe("WorkspaceService bash monitor wake reconciler wiring", () => {
     }
   });
 
+  describe("exit wakes (bash-only background processes)", () => {
+    async function withRealManager(
+      run: (
+        h: Awaited<ReturnType<typeof createActiveWakeHarness>>,
+        manager: BackgroundProcessManager
+      ) => Promise<void>
+    ): Promise<void> {
+      const root = await fsPromises.mkdtemp(path.join(os.tmpdir(), "exit-wake-real-stack-"));
+      const manager = new BackgroundProcessManager(root);
+      const h = await createActiveWakeHarness({ realManager: manager });
+      try {
+        await run(h, manager);
+      } finally {
+        await manager.cleanup(h.workspaceId);
+        await h.finish();
+        await fsPromises.rm(root, { recursive: true, force: true });
+      }
+    }
+
+    function spawnWithExitWake(
+      h: { workspaceId: string },
+      manager: BackgroundProcessManager,
+      script: string,
+      displayName: string
+    ) {
+      return manager.spawn(new LocalRuntime(process.cwd()), h.workspaceId, script, {
+        cwd: process.cwd(),
+        displayName,
+        exitWake: true,
+      });
+    }
+
+    async function userRows(h: Awaited<ReturnType<typeof createActiveWakeHarness>>) {
+      const history = await h.historyService.getHistoryFromLatestBoundary(h.workspaceId);
+      assert(history.success, "history read failed");
+      return history.data.filter((message) => message.role === "user");
+    }
+
+    test.each([0, 3])(
+      "a process that exits with code %i wakes its owner once, naming the code and log only",
+      async (code) => {
+        await withRealManager(async (h, manager) => {
+          // Built in the shell, so the marker is in the output and never in the script.
+          const spawned = await spawnWithExitWake(
+            h,
+            manager,
+            `printf 'MARK%s\\n' ER_OUTPUT; exit ${code}`,
+            "exit-wake-real"
+          );
+          assert(spawned.success, "spawn failed");
+          await waitForCondition(() => h.requests.length > 0, { timeoutMs: 10_000 });
+          await h.complete();
+          await h.reconciler.reconcile(h.workspaceId);
+
+          expect(h.requests).toHaveLength(1);
+          const rows = await userRows(h);
+          expect(rows).toHaveLength(1);
+          const text = JSON.stringify(rows[0].parts);
+          expect(text).toContain(`exited (code ${code})`);
+          expect(text).toContain(`${spawned.outputDir}/output.log`);
+          expect(text).toContain(`Process ID: ${spawned.pid}`);
+          expect(text).not.toContain("MARKER_OUTPUT");
+          // The output is there for the model's own read of the log.
+          expect(await fsPromises.readFile(`${spawned.outputDir}/output.log`, "utf8")).toBe(
+            "MARKER_OUTPUT\n"
+          );
+        });
+      }
+    );
+
+    test.each(["a kill of its process group", "a Xum terminate"] as const)(
+      "a process ended by %s wakes no one",
+      async (ending) => {
+        await withRealManager(async (h, manager) => {
+          const spawned = await spawnWithExitWake(h, manager, "sleep 30", "exit-wake-ended");
+          assert(spawned.success, "spawn failed");
+          if (ending === "a Xum terminate") {
+            await manager.terminate(spawned.processId, { monitorDisposition: "discard" });
+          } else {
+            process.kill(-spawned.pid, "SIGTERM");
+          }
+          await waitForCondition(
+            () =>
+              manager.pullMonitorWakeSignals(h.workspaceId).every((snapshot) => snapshot.retired),
+            { timeoutMs: 10_000 }
+          );
+          await h.reconciler.reconcile(h.workspaceId);
+
+          expect(h.requests).toHaveLength(0);
+          expect((await h.reconciler.snapshot(h.workspaceId)).pendingWakeKinds.size).toBe(0);
+        });
+      }
+    );
+
+    test("Stop ends the exit wake of a running process for good; a process started later wakes", async () => {
+      await withRealManager(async (h, manager) => {
+        const gate = path.join(os.tmpdir(), `exit-wake-gate-${process.pid}-${Date.now()}`);
+        await h.session.sendMessage("original", { model: h.model, agentId: "exec" });
+        const running = await spawnWithExitWake(
+          h,
+          manager,
+          `while [ ! -f '${gate}' ]; do sleep 0.05; done; exit 0`,
+          "exit-wake-before-stop"
+        );
+        assert(running.success, "spawn failed");
+        spyOn(h.aiService, "stopStream").mockImplementation(async () => {
+          h.abort("user");
+          await h.session.waitForIdle();
+          return Ok(undefined);
+        });
+        spyOn(h.aiService, "isStreaming").mockReturnValue(false);
+        expect(
+          await h.service.interruptStream(h.workspaceId, { retireBashMonitorAttention: true })
+        ).toEqual(Ok(undefined));
+
+        // The process outlives the Stop and then exits on its own: still no wake.
+        expect((await manager.getProcess(running.processId))?.status).toBe("running");
+        await fsPromises.writeFile(gate, "");
+        await waitForCondition(
+          async () => (await manager.getProcess(running.processId))?.status === "exited",
+          { timeoutMs: 10_000 }
+        );
+        // Had the Stop left the exit wake armed, it would settle now and owe the wake.
+        await waitForCondition(
+          () => {
+            const snapshot = manager
+              .pullMonitorWakeSignals(h.workspaceId)
+              .find((candidate) => candidate.processId === running.processId);
+            return snapshot == null || snapshot.retired;
+          },
+          { timeoutMs: 10_000 }
+        );
+        await h.reconciler.reconcile(h.workspaceId);
+        expect(h.requests).toHaveLength(1);
+
+        const later = await spawnWithExitWake(h, manager, "exit 0", "exit-wake-after-stop");
+        assert(later.success, "spawn failed");
+        await waitForCondition(() => h.requests.length > 1, { timeoutMs: 10_000 });
+        const rows = await userRows(h);
+        expect(JSON.stringify(rows[rows.length - 1].parts)).toContain(
+          `${later.outputDir}/output.log`
+        );
+        await fsPromises.rm(gate, { force: true });
+      });
+    });
+  });
+
   test("a wake row already in history is consumed without a dispatch, even behind a compaction boundary", async () => {
     const h = await createActiveWakeHarness();
     const acknowledged = spyOn(h.backgroundProcessManager, "acknowledgeMonitorWake");
@@ -2447,6 +2594,7 @@ describe("tree Stop and descendant bash monitor attention", () => {
       ),
       acknowledgeMonitorWake: mock(() => undefined),
       dropRetiredMonitor: mock(() => undefined),
+      cancelExitWake: mock((_processId: string, _createdAt: string) => undefined),
       getForegroundToolCallIds: mock(() => []),
     }) as unknown as BackgroundProcessManager;
     let childStreaming = true;
@@ -2522,6 +2670,21 @@ describe("tree Stop and descendant bash monitor attention", () => {
         await reconciler.reconcile(CHILD);
       },
       pendingChildWakes: async () => (await reconciler.snapshot(CHILD)).pendingWakeKinds.size,
+      /** The child runs a bash-only background process: an exit wake with nothing owed yet. */
+      armChildExitWake: (createdAt: string) => {
+        signals.push({
+          processId: "child-tests",
+          taskId: "bash:child-tests",
+          ownerWorkspaceId: CHILD,
+          filter: "",
+          filterExclude: false,
+          script: "npm test",
+          createdAt,
+          exitWake: { pid: 4242, logPath: "/tmp/child-tests/output.log" },
+          retired: false,
+        });
+      },
+      backgroundProcessManager,
       finish: async () => {
         await reconciler.dispose(CHILD);
         await reconciler.dispose(ROOT);
@@ -2596,6 +2759,30 @@ describe("tree Stop and descendant bash monitor attention", () => {
       await h.finish();
     }
   });
+
+  test.each([
+    ["a user Stop ends", { retireBashMonitorAttention: true }, 1],
+    ["an internal interrupt keeps", undefined, 0],
+  ] as const)(
+    "%s the exit wakes of a stopped descendant's running processes",
+    async (_case, options, ended) => {
+      const h = await createTreeHarness();
+      try {
+        const createdAt = "2026-01-01T00:00:00.000Z";
+        h.armChildExitWake(createdAt);
+        spyOn(h.internal, "dispatchBashMonitorWake").mockResolvedValue("deferred");
+        const cancelExitWake = spyOn(h.backgroundProcessManager, "cancelExitWake");
+        expect(await h.service.interruptStream(ROOT, options)).toEqual(Ok(undefined));
+        expect(h.childStatus()).toBe("interrupted");
+
+        expect(cancelExitWake.mock.calls).toEqual(
+          ended === 1 ? [["child-tests", createdAt]] : []
+        );
+      } finally {
+        await h.finish();
+      }
+    }
+  );
 
   test("an internal interrupt of the root keeps a descendant's owed attention", async () => {
     const h = await createTreeHarness();
