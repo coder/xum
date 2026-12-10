@@ -7,6 +7,7 @@ import {
   categorizeStructuredError,
   describeProviderStreamError,
   EmptyStreamOutputError,
+  FAST_MODE_REJECTED_HINT,
   getContextBudgetStreamError,
   getSelfClassifiedStreamError,
   ModelRefusalError,
@@ -407,6 +408,35 @@ describe("describeProviderStreamError", () => {
     });
     expect(accessProgram).toEndWith(" OpenAI: Nope.");
     expect(accessProgram).not.toContain(OPENAI_RESPONSES_BASE_URL_HINT);
+  });
+
+  // Xum sends Fast mode to any Anthropic endpoint and lets it answer (anthropicFastMode.ts), so
+  // a rejection of a Fast request must point at the switch that fixes it.
+  test("points a rejected Fast request at turning Fast mode off", () => {
+    const rejected = (statusCode: number, speed?: string) =>
+      new APICallError({
+        message: "rejected",
+        url: "https://llm-proxy.example.com/anthropic/v1/messages",
+        requestBodyValues: { model: "claude-opus-5-5", ...(speed ? { speed } : {}) },
+        statusCode,
+        responseBody: "{}",
+      });
+    const described = (actualError: unknown) =>
+      describeProviderStreamError({
+        ...base,
+        errorType: "request_rejected",
+        actualError,
+        model: "anthropic:claude-opus-5-5",
+      });
+    expect(described(rejected(400, "fast"))).toBe(`raw\n\n${FAST_MODE_REJECTED_HINT}`);
+    expect(described(rejected(422, "fast"))).toContain(FAST_MODE_REJECTED_HINT);
+    // The AI SDK's own retries wrap the rejection.
+    expect(described(retryError([rejected(400, "fast")]))).toContain(FAST_MODE_REJECTED_HINT);
+    // A standard request, a rate limit (Fast mode has its own limits) and a bad key are
+    // not about the endpoint's Fast support.
+    expect(described(rejected(400))).toBe("raw");
+    expect(described(rejected(429, "fast"))).toBe("raw");
+    expect(described(rejected(401, "fast"))).toBe("raw");
   });
 
   test("rewrites an overload only on Anthropic models", () => {

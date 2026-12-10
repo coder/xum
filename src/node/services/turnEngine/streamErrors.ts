@@ -114,6 +114,39 @@ function isStreamTruncatedMessage(message: string): boolean {
 const REQUEST_TOO_LARGE_HINT =
   "The request is larger than the provider accepts, usually because of image or file attachments. Xum retries once without older tool attachments. If it fails again, compact the conversation (/compact) or clear it (/clear), and attach fewer or smaller files.";
 
+/**
+ * Xum sends Fast mode to every Anthropic endpoint rather than guessing which ones accept it
+ * (anthropicFastMode.ts), so a rejected Fast request says how to recover: turn it off, or, for
+ * an agent, relaunch the task at standard speed.
+ */
+export const FAST_MODE_REJECTED_HINT =
+  'This request used Fast mode, which this provider or model may not support. Turn Fast mode off and retry (a task can be relaunched with speed "standard").';
+
+/**
+ * Statuses that reject the request itself. Bad credentials (401), billing (402), size (413) and
+ * rate limits (429, which Fast mode has of its own) are not about whether the endpoint has Fast
+ * mode.
+ */
+function isRequestRejectionStatus(statusCode: number | undefined): boolean {
+  return (
+    statusCode != null &&
+    statusCode >= 400 &&
+    statusCode < 500 &&
+    ![401, 402, 408, 413, 429].includes(statusCode)
+  );
+}
+
+/** Whether the failure is a rejection of a request that sent Anthropic `speed: "fast"`. */
+function isRejectedFastModeRequest(error: unknown): boolean {
+  const failures = RetryError.isInstance(error) ? error.errors : [error];
+  return failures.some(
+    (failure) =>
+      APICallError.isInstance(failure) &&
+      isRequestRejectionStatus(failure.statusCode) &&
+      (failure.requestBodyValues as { speed?: unknown } | undefined)?.speed === "fast"
+  );
+}
+
 // Lowercased prefix that google-auth-library puts on every failure to read or parse
 // the GOOGLE_APPLICATION_CREDENTIALS file.
 const GOOGLE_ADC_ENV_FILE_ERROR_PREFIX =
@@ -255,6 +288,9 @@ export function describeProviderStreamError(input: {
 
   if (errorType === "request_too_large") {
     errorMessage = `${errorMessage}\n\n${REQUEST_TOO_LARGE_HINT}`;
+  }
+  if (isRejectedFastModeRequest(actualError)) {
+    errorMessage = `${errorMessage}\n\n${FAST_MODE_REJECTED_HINT}`;
   }
 
   const openAIResponsesBaseUrlHint = getOpenAIResponsesBaseUrlHint({

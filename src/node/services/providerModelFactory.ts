@@ -2373,12 +2373,17 @@ export class ProviderModelFactory {
           };
         }
 
-        // Anthropic Fast mode is a first-party-API-only beta. Pin it at creation
-        // like the OpenAI tier so fallbacks and headless callers cannot drift, and
-        // never send `speed` where it is unsupported (the API rejects it).
+        // Anthropic Fast mode goes on every route this factory builds with @ai-sdk/anthropic,
+        // whatever endpoint it reaches: the endpoint answers for itself (anthropicFastMode.ts).
+        // Pin it at creation like the OpenAI tier so fallbacks and headless callers cannot
+        // drift. Other wires never carry `speed`.
+        const buildsWithAnthropicSdk = isCoderGatewayModel
+          ? coderWire?.origin === "anthropic"
+          : providerIsCustom
+            ? customProviderType === "anthropic-messages"
+            : providerName === "anthropic";
         const anthropicFastModeSupported =
-          providerName === "anthropic" &&
-          !providerIsCustom &&
+          buildsWithAnthropicSdk &&
           muxProviderOptions?.anthropic?.disableBetaFeatures !== true &&
           anthropicFastModeAvailable(modelString, {
             providersConfig: self.providerService.getConfig(providersConfig),
