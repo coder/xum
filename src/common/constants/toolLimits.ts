@@ -12,6 +12,8 @@ export const BASH_ONLY_DEFAULT_ASYNC_AFTER_MS = 60_000;
 export const BASH_HARD_MAX_LINES = 300;
 export const BASH_MAX_TOTAL_BYTES = 16 * 1024; // 16KB total output to show agent
 export const BASH_MAX_FILE_BYTES = 100 * 1024; // 100KB max to save to temp file
+// A bash-only call's saved log: reading its output stops past this size.
+export const BASH_ONLY_LOG_MAX_BYTES = 50 * 1024 * 1024;
 
 // truncate policy limits (IPC - generous for UI features like code review)
 // No line limit or per-line byte limit for IPC - only total byte limit applies

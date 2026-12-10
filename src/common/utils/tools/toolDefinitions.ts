@@ -1916,6 +1916,8 @@ const BashToolSuccessSchema = z
     note: z.string().optional(),
     truncated: TruncatedInfoSchema.optional(),
     sandboxDenials: BashSandboxDenialsSchema,
+    // A bash-only call whose shown output left something out: the file with the full output.
+    log_path: z.string().optional(),
   })
   .extend(ToolOutputUiOnlyFieldSchema);
 
@@ -1956,6 +1958,7 @@ const BashToolFailureSchema = z
     note: z.string().optional(),
     truncated: TruncatedInfoSchema.optional(),
     sandboxDenials: BashSandboxDenialsSchema,
+    log_path: z.string().optional(),
   })
   .extend(ToolOutputUiOnlyFieldSchema);
 
@@ -2463,6 +2466,7 @@ export const BashOnlyBashArgsSchema = z.object({
 
 export const BASH_ONLY_BASH_DESCRIPTION =
   "Runs a command in bash in the workspace. The description is shown to the user.\n" +
+  `Output over ${BASH_MAX_TOTAL_BYTES / 1024} KB keeps its first and last ${BASH_MAX_TOTAL_BYTES / 2048} KB; the full output is saved and the result gives its path.\n` +
   `A command still running after async_after_ms (default ${BASH_ONLY_DEFAULT_ASYNC_AFTER_MS / 1000} s; 0 starts it in the background) continues in the background. ` +
   "The result gives its process ID and log path, and Xum wakes you when it exits on its own.";
 

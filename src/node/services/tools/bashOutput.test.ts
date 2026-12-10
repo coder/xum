@@ -1,0 +1,165 @@
+import { describe, expect, it } from "bun:test";
+import { execFileSync } from "child_process";
+import * as fs from "fs";
+import * as path from "path";
+import { BASH_MAX_LINE_BYTES, BASH_MAX_TOTAL_BYTES } from "@/common/constants/toolLimits";
+import { bashOutputDir, capBashOutput, saveBashOutputLog } from "./bashOutput";
+import { TestTempDir } from "./testHelpers";
+
+// Lines as the reader hands them over: their bytes, one Latin-1 character per byte.
+const asBytes = (text: string) => Buffer.from(text, "utf8").toString("latin1");
+const numbered = (count: number, width = 60) =>
+  Array.from({ length: count }, (_, i) => `line ${i + 1} `.padEnd(width, "x"));
+
+const MARKER = /^\[(?:lines (\d+)-(\d+)|line (\d+)) of (\d+) omitted \(([^)]+)\)(?:: (.*))?\]$/;
+
+function parseMarker(shown: string[]) {
+  const index = shown.findIndex((line) => MARKER.test(line));
+  const match = MARKER.exec(shown[index]);
+  if (match == null) throw new Error(`No omission marker in ${shown.join("\n")}`);
+  const first = Number(match[1] ?? match[3]);
+  const last = Number(match[2] ?? match[3]);
+  return { index, first, last, total: Number(match[4]), size: match[5], follow: match[6] };
+}
+
+describe("capBashOutput", () => {
+  it("shows an output within the cap whole", () => {
+    const lines = numbered(100);
+
+    const capped = capBashOutput(lines);
+
+    expect(capped.cut).toBe(false);
+    expect(capped.render(undefined)).toBe(lines.join("\n"));
+  });
+
+  it("shows the head and tail of a long output at whole lines, with the omitted range between", () => {
+    const lines = numbered(2000);
+
+    const capped = capBashOutput(lines);
+    const shown = capped.render("/logs/call.log").split("\n");
+    const marker = parseMarker(shown);
+
+    expect(capped.cut).toBe(true);
+    // Head and tail are whole lines of the output, and the marker covers exactly the rest.
+    expect(shown.slice(0, marker.index)).toEqual(lines.slice(0, marker.first - 1));
+    expect(shown.slice(marker.index + 1)).toEqual(lines.slice(marker.last));
+    expect(marker.total).toBe(2000);
+    // Each half holds at most half the cap.
+    for (const half of [shown.slice(0, marker.index), shown.slice(marker.index + 1)]) {
+      const bytes = half.reduce((sum, line) => sum + Buffer.byteLength(line) + 1, 0);
+      expect(bytes).toBeLessThanOrEqual(BASH_MAX_TOTAL_BYTES / 2);
+      expect(bytes).toBeGreaterThan(BASH_MAX_TOTAL_BYTES / 2 - 64);
+    }
+    expect(marker.follow).toBe(`sed -n '${marker.first},${marker.last}p' '/logs/call.log'`);
+  });
+
+  it("names a single omitted line, and no command without a log", () => {
+    // Just over the cap: two halves of whole lines leave one line out.
+    const lines = numbered(Math.floor(BASH_MAX_TOTAL_BYTES / 64) + 1, 63);
+
+    const shown = capBashOutput(lines).render(undefined).split("\n");
+    const marker = parseMarker(shown);
+
+    expect(marker.first).toBe(marker.last);
+    expect(shown[marker.index]).toBe(`[line ${marker.first} of ${lines.length} omitted (64B)]`);
+  });
+
+  it("clips a long line with a marker and shows the lines after it", () => {
+    const long = asBytes("é".repeat(BASH_MAX_LINE_BYTES));
+    const lines = ["before", long, "after"];
+
+    const capped = capBashOutput(lines);
+    const shown = capped.render(undefined).split("\n");
+
+    expect(capped.cut).toBe(true);
+    expect(shown[0]).toBe("before");
+    expect(shown[2]).toBe("after");
+    // Clipped at a character boundary: whole characters, then the marker.
+    expect(shown[1]).toBe(`${"é".repeat(BASH_MAX_LINE_BYTES / 2)}[… 1.0KB clipped]`);
+  });
+
+  it("shows control bytes and invalid UTF-8 as escapes", () => {
+    const shown = capBashOutput(["\x1b[31mred\x1b[0m \x07 \xff"]).render(undefined);
+
+    expect(shown).toBe("red \\x07 \\xff");
+  });
+});
+
+describe("saveBashOutputLog", () => {
+  it("saves the bytes of every line, each ended by LF, readable by the marker's command", async () => {
+    using tempDir = new TestTempDir("bash-output-log");
+    const lines = [...numbered(2000), asBytes("ünïcode"), "\xff"];
+    const dir = bashOutputDir(tempDir.path);
+
+    const logPath = await saveBashOutputLog(dir, "toolu_01", lines);
+    const marker = parseMarker(capBashOutput(lines).render(logPath).split("\n"));
+
+    expect(logPath).toBe(path.join(tempDir.path, "host", "bash-output", "toolu_01.log"));
+    expect(fs.readFileSync(logPath)).toEqual(
+      Buffer.from(lines.map((line) => `${line}\n`).join(""), "latin1")
+    );
+    expect(fs.statSync(logPath).mode & 0o777).toBe(0o600);
+    const printed = execFileSync("sh", ["-c", marker.follow!], { encoding: "latin1" });
+    expect(printed).toBe(
+      lines
+        .slice(marker.first - 1, marker.last)
+        .map((line) => `${line}\n`)
+        .join("")
+    );
+  });
+
+  it("keeps an existing log and saves a call run again under a numbered name", async () => {
+    using tempDir = new TestTempDir("bash-output-log-taken");
+    const dir = bashOutputDir(tempDir.path);
+
+    const first = await saveBashOutputLog(dir, "call", ["one"]);
+    const second = await saveBashOutputLog(dir, "call", ["two"]);
+
+    expect(path.basename(second)).toBe("call-2.log");
+    expect(fs.readFileSync(first, "utf8")).toBe("one\n");
+    expect(fs.readFileSync(second, "utf8")).toBe("two\n");
+  });
+
+  it("keeps a call ID's path characters out of the file name", async () => {
+    using tempDir = new TestTempDir("bash-output-log-name");
+    const dir = bashOutputDir(tempDir.path);
+
+    const logPath = await saveBashOutputLog(dir, "../../escape", ["x"]);
+
+    expect(path.dirname(logPath)).toBe(dir);
+  });
+
+  it("refuses a link in place of its folder", async () => {
+    using tempDir = new TestTempDir("bash-output-log-link");
+    const elsewhere = path.join(tempDir.path, "elsewhere");
+    fs.mkdirSync(path.join(elsewhere, "bash-output"), { recursive: true });
+    const sessionDir = path.join(tempDir.path, "session");
+    fs.mkdirSync(sessionDir);
+    fs.symlinkSync(elsewhere, path.join(sessionDir, "host"));
+
+    let error: unknown;
+    try {
+      await saveBashOutputLog(bashOutputDir(sessionDir), "call", ["secret"]);
+    } catch (caught) {
+      error = caught;
+    }
+
+    expect(error).toBeInstanceOf(Error);
+    expect(fs.readdirSync(path.join(elsewhere, "bash-output"))).toEqual([]);
+  });
+
+  it("refuses a link in place of the log file", async () => {
+    using tempDir = new TestTempDir("bash-output-log-file-link");
+    const dir = bashOutputDir(tempDir.path);
+    fs.mkdirSync(dir, { recursive: true });
+    const target = path.join(tempDir.path, "target");
+    fs.writeFileSync(target, "kept");
+    // Every free name is a link: the save must not write through one.
+    fs.symlinkSync(target, path.join(dir, "call.log"));
+
+    const logPath = await saveBashOutputLog(dir, "call", ["new"]);
+
+    expect(fs.readFileSync(target, "utf8")).toBe("kept");
+    expect(fs.lstatSync(logPath).isFile()).toBe(true);
+  });
+});
