@@ -220,9 +220,10 @@ export interface ChatHistory {
   /** Rows no current writer writes, which only a direct build reads (CORRUPT_ROWS). */
   corrupt: CorruptRow[];
   /**
-   * The final wake turns thinking off after turns that thought (Anthropic): the chat runs on
-   * THINKING_OFF_MODEL, and its last rebuild strips every thinking block (thinkingTurnedOff).
-   * A reply of thinking alone then leaves no content (thinksAlone).
+   * The final wake turns thinking off after turns that thought. On Anthropic the chat runs on
+   * THINKING_OFF_MODEL, and its last rebuild strips every thinking block (thinkingTurnedOff); a
+   * reply of thinking alone then leaves no content (thinksAlone). OpenAI's gpt-5.6 offers off
+   * itself (getAvailableThinkingLevels, observed), and its rebuild keeps every reasoning item.
    */
   finalThinkingOff: boolean;
   /**
@@ -243,6 +244,11 @@ export interface ChatHistory {
    * (withSequentialExecution), so the calls after it never start.
    */
   callsBeforeStop: number;
+  /**
+   * With finalThinkingOff: thinking goes off one turn earlier, for the chat's last generated
+   * turn, and the final wake turns it back on (thinkingBackOnFrom).
+   */
+  thinkingBackOn: boolean;
 }
 
 /**
@@ -386,6 +392,7 @@ export const chatArb: fc.Arbitrary<ChatHistory> = fc.record({
   tooLarge: fc.constantFrom(false, false, false, false, true),
   stopInTools: fc.boolean(),
   callsBeforeStop: fc.constantFrom(0, 0, 1, 2),
+  thinkingBackOn: fc.constantFrom(false, false, true),
 });
 
 // ---------------------------------------------------------------------------------------------
@@ -460,7 +467,10 @@ export interface PlanRow {
 export interface PlanTurn {
   index: number;
   agent: Agent;
-  /** Whether its requests run with thinking on: the chat's level, or off (finalThinkingOff). */
+  /**
+   * Whether its requests run with thinking on: the chat's level, or off (finalThinkingOff, and
+   * thinkingBackOn for the last generated turn). Its steps stream reasoning only with it on.
+   */
   thinking: boolean;
   /**
    * Its rebuild drops every older tool attachment: AgentSession passes dropToolMedia from a 413
@@ -782,7 +792,14 @@ export function resolveChat(history: ChatHistory): Plan {
   let previous: TurnHistory | undefined;
   // A 413 ended a turn, and no turn completed since.
   let dropToolMedia = false;
+  // The turn whose requests run with thinking off: the final wake, or with thinkingBackOn the
+  // last generated turn, after which the final wake turns thinking back on.
+  const offTurn = !history.finalThinkingOff
+    ? -1
+    : history.turns.length - (history.thinkingBackOn ? 1 : 0);
+  const thinkingOf = (index: number) => thinking && index !== offTurn;
   for (const [index, turn] of history.turns.entries()) {
+    const on = thinkingOf(index);
     const start = startAfter(previous);
     const appContext = contextFor(history.appContext, turn.view, turns.at(-1)?.appContext ?? null);
     const end = turn.end === "error400" && history.tooLarge ? TOO_LARGE : END[turn.end];
@@ -811,8 +828,8 @@ export function resolveChat(history: ChatHistory): Plan {
     // in the next request). The recorded exchange opens with no result, so that step streams
     // its text in a scripted response instead.
     const linked = [
-      ...turn.steps.map((step, k) => resolveStep(wire, thinking, step, `t${index}s${k}`)),
-      finalStep(wire, thinking, turn.final, `t${index}s${turn.steps.length}`, `Answer ${index}.`),
+      ...turn.steps.map((step, k) => resolveStep(wire, on, step, `t${index}s${k}`)),
+      finalStep(wire, on, turn.final, `t${index}s${turn.steps.length}`, `Answer ${index}.`),
     ].map((step, k, all) =>
       all[k - 1]?.search === "deferred"
         ? { ...step, opensWith: all[k - 1].key, recorded: false }
@@ -830,7 +847,7 @@ export function resolveChat(history: ChatHistory): Plan {
     turns.push({
       index,
       agent: turn.agent,
-      thinking,
+      thinking: on,
       dropToolMedia,
       appContext,
       start,
@@ -849,12 +866,11 @@ export function resolveChat(history: ChatHistory): Plan {
   }
   const index = turns.length;
   const start = startAfter(previous);
-  const thinkingOff = history.finalThinkingOff && wire === "anthropic";
   turns.push({
     index,
     // The final wake runs under the last turn's agent, so its rebuild repeats a switch turn's note.
     agent: turns[turns.length - 1].agent,
-    thinking: thinking && !thinkingOff,
+    thinking: thinkingOf(index),
     dropToolMedia,
     appContext: contextFor(history.appContext, "same", turns.at(-1)?.appContext ?? null),
     start,
@@ -1742,8 +1758,9 @@ export function limitMalformedSearchResults(results: readonly Json[]): readonly 
 }
 
 // ---------------------------------------------------------------------------------------------
-// Exceptions to L1: rebuilt bytes that change on purpose, each one predicate over an owed entry,
-// applied to the owed side alone (owedRebuildForm), so a rebuild that keeps the entry still fails.
+// Exceptions to L1: rebuilt bytes that change on purpose, each one applied to the owed side alone
+// (a predicate over an owed entry in owedRebuildForm, or the request repeatedTurn picks), so a
+// rebuild that keeps the bytes it excepts still fails.
 // ---------------------------------------------------------------------------------------------
 
 /**
@@ -1807,6 +1824,24 @@ function continueSentinels(plan: Plan, before: number): boolean[] {
     .map((turn) => continueOf(plan, turn.index))
     .filter((kind) => kind != null)
     .map((kind) => kind === "sentinel");
+}
+
+/**
+ * Thinking turned back on after a turn with it off, on a model that binds thinking to its prefix:
+ * anthropicThinkingReplay picks "adaptive" again, which keeps every block where the model put it,
+ * so the rebuild before turn `before` sends the thinking of history again that the off turn's
+ * requests left out (thinkingTurnedOff), and repeats the last request that sent it: the newest
+ * turn before `before` whose requests ran with thinking on, or -1 when none did (the rebuild then
+ * owes the conversation from its first row). Null where the rebuild turns no thinking back on. An
+ * OpenAI rebuild keeps every reasoning item at every level (OPENAI_REASONING_REPLAY), so its next
+ * request repeats the off one. Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-10:
+ * "turning thinking back on after a thinking-off turn is a stated exception to L1 next to Q3a
+ * (Anthropic invalidates cached prefixes on thinking-parameter changes anyway)."
+ */
+export function thinkingBackOnFrom(plan: Plan, before: number): number | null {
+  if (plan.wire !== "anthropic" || before < 1) return null;
+  if (!plan.turns[before].thinking || plan.turns[before - 1].thinking) return null;
+  return plan.turns.slice(0, before).findLastIndex((turn) => turn.thinking);
 }
 
 /**
@@ -2337,65 +2372,23 @@ function owedRebuildForm(plan: Plan, before: number, given: readonly Owed[], med
 }
 
 /**
- * What turn N's rebuild owes after turn N-1's last request: that step's response, then `start`,
- * one order of turn N's start (startOwed).
+ * Turn `k`'s content after its last request, as owed: that request's response (the answer, or what
+ * the stopped step left), a result for each call a Stop left running and their media, and its
+ * late rows.
  */
-function tailOwed(plan: Plan, expected: Expected, index: number, start: readonly Owed[]): Owed[] {
-  const previous = expected.turns[index - 1];
-  const turn = plan.turns[index - 1];
-  const response =
-    turn.end.kind === "answer" ? (previous.steps.at(-1)?.response ?? []) : previous.partial;
+function afterLastRequest(plan: Plan, expected: Expected, k: number): Owed[] {
+  const owes = expected.turns[k];
+  const turn = plan.turns[k];
+  const response = turn.end.kind === "answer" ? (owes.steps.at(-1)?.response ?? []) : owes.partial;
   return [
     ...model(
       limitOpenDeferredSearch(turn, sendableReply(plan.wire, response)),
-      `turn ${index - 1}'s last response`
+      `turn ${k}'s last response`
     ),
-    ...owedResults(previous.stoppedResults, `turn ${index - 1}'s stopped calls`),
-    ...model(previous.stoppedAttachments, `turn ${index - 1}'s stopped calls' attachments`),
-    ...model(previous.late, `turn ${index - 1}'s late rows`),
-    ...start,
+    ...owedResults(owes.stoppedResults, `turn ${k}'s stopped calls`),
+    ...model(owes.stoppedAttachments, `turn ${k}'s stopped calls' attachments`),
+    ...model(owes.late, `turn ${k}'s late rows`),
   ];
-}
-
-/**
- * L1: each rebuild repeats the last request of the turn before it, then adds only new content,
- * its start in any order of its allowed set. The last request is what the turn sent, so a
- * retry of a resume owes the order that resume sent, and no other.
- */
-export function checkPrefix(
-  plan: Plan,
-  observations: readonly Observation[],
-  expected: Expected
-): Verdict {
-  const law = "the next request repeats the last one";
-  const seenValues = byCheckpoint(observations);
-  const ran = checkRan(expected, seenValues, law);
-  if (ran) return ran;
-  for (let index = 1; index < plan.turns.length; index++) {
-    const before = sentOf(seenValues, index - 1);
-    const last = before.at(-1);
-    const first = sentOf(seenValues, index)[0];
-    if (last == null || first == null) {
-      return violation(`turn ${index}: sent`, "a turn sent no request", law);
-    }
-    const lastEntries = limitOpenDeferredSearch(
-      plan.turns[index - 1],
-      requestForm(plan, entriesOf(plan.wire, last), entriesOf(plan.wire, before[0]).length)
-    );
-    const allowed = startOwed(plan, expected, index).map((start) => {
-      const owedSent = [
-        ...seen(lastEntries, `turn ${index - 1}'s last request`),
-        ...tailOwed(plan, expected, index, start),
-      ];
-      // From the turn after the one that dropped them, the last request already sends the notes.
-      const cut = toolMediaDroppedAt(plan, index) === index ? owedSent.length : 0;
-      return owedRebuildForm(plan, index, owedSent, cut);
-    });
-    const actual = entriesOf(plan.wire, first);
-    const { verdict } = matchAllowed(`turn ${index}: sent`, law, actual, allowed);
-    if (verdict) return verdict;
-  }
-  return pass;
 }
 
 /** A step's results as the turn sent them: in the request after the step, in call order. */
@@ -2424,6 +2417,41 @@ function sentResults(
 }
 
 /**
+ * What turn `k` added after its start, as owed: each step's response, its results as the turn
+ * sent them and their media, then what the stopped step left and its late rows; or why its
+ * requests cannot say.
+ */
+function turnOwed(plan: Plan, expected: Expected, k: number, seenValues: Seen): Owed[] | string {
+  const turn = plan.turns[k];
+  const owes = expected.turns[k];
+  const sent = sentOf(seenValues, k);
+  const owed: Owed[] = [];
+  for (const [step, owedStep] of owes.steps.entries()) {
+    // Only a step without calls can be reasoning only: the turn's answer.
+    owed.push(
+      ...model(
+        limitOpenDeferredSearch(turn, sendableReply(plan.wire, owedStep.response)),
+        `turn ${k} step ${step}`
+      )
+    );
+    const results = sentResults(plan, turn, step, sent);
+    if (typeof results === "string") return results;
+    owed.push(...seen(results, `turn ${k} step ${step}'s results`));
+    owed.push(...model(owedStep.attachments, `turn ${k} step ${step}'s attachments`));
+  }
+  return [
+    ...owed,
+    ...model(
+      limitOpenDeferredSearch(turn, sendableReply(plan.wire, owes.partial)),
+      `turn ${k}'s stopped step`
+    ),
+    ...owedResults(owes.stoppedResults, `turn ${k}'s stopped calls`),
+    ...model(owes.stoppedAttachments, `turn ${k}'s stopped calls' attachments`),
+    ...model(owes.late, `turn ${k}'s late rows`),
+  ];
+}
+
+/**
  * The deep row as turn 0's first request sent it: as many entries as L6 owes, after the legacy
  * turn's.
  */
@@ -2435,10 +2463,111 @@ function deepRowSent(plan: Plan, expected: Expected, seenValues: Seen): Entry[] 
 }
 
 /**
- * L3: the rebuild before turn N is the conversation the turns ran. A turn's start goes out in
- * any order of its allowed set (startOrders), and every later rebuild owes the order its first
- * request sent: a retry of a resume repeats that resume's order, not another member.
+ * The rebuild before turn `index`, as owed in the form that rebuild owes it, one member for each
+ * order of turn `index`'s start (startOwed): the bytes of turn `from`'s last request and what that
+ * turn added after it (from -1: the legacy turn, and the deep row as turn 0's first request sent
+ * it), then each later turn's start in the order its first request sent it (`sentStarts`) and what
+ * it added, then turn `index`'s start. L1 starts from the request the rebuild repeats, L3 from the
+ * first row. The tool media of the turns before the newest one whose requests dropped them go out
+ * as omission notes (toolMediaDroppedAt); a request of `from` or after it already sent them so.
  */
+function owedSince(
+  plan: Plan,
+  expected: Expected,
+  seenValues: Seen,
+  from: number,
+  index: number,
+  sentStarts: readonly (readonly Owed[])[]
+): Owed[][] | string {
+  const owed: Owed[] = [];
+  if (from < 0) {
+    owed.push(...model(expected.legacy, "the legacy turn"));
+    // What the deep row's bytes are is L6's: here it is owed as turn 0's request sent it.
+    owed.push(...seen(deepRowSent(plan, expected, seenValues), "the deep row"));
+  } else {
+    const sent = sentOf(seenValues, from);
+    const last = sent.at(-1);
+    if (last == null) return `turn ${from} sent no request`;
+    const lastEntries = limitOpenDeferredSearch(
+      plan.turns[from],
+      requestForm(plan, entriesOf(plan.wire, last), entriesOf(plan.wire, sent[0]).length)
+    );
+    owed.push(...seen(lastEntries, `turn ${from}'s last request`));
+    owed.push(...afterLastRequest(plan, expected, from));
+  }
+  // Where each turn's start begins in `owed`.
+  const starts = new Map<number, number>();
+  for (let k = from + 1; k < index; k++) {
+    starts.set(k, owed.length);
+    owed.push(...sentStarts[k]);
+    const added = turnOwed(plan, expected, k, seenValues);
+    if (typeof added === "string") return added;
+    owed.push(...added);
+  }
+  starts.set(index, owed.length);
+  const dropped = toolMediaDroppedAt(plan, index);
+  const cut = dropped > from ? (starts.get(dropped) ?? 0) : 0;
+  return startOwed(plan, expected, index).map((start) =>
+    owedRebuildForm(plan, index, [...owed, ...start], cut)
+  );
+}
+
+/**
+ * The turn whose last request turn `index`'s rebuild repeats: the turn before it, or where the
+ * rebuild turns thinking back on, the newest one that ran with thinking on (thinkingBackOnFrom).
+ */
+const repeatedTurn = (plan: Plan, index: number): number =>
+  thinkingBackOnFrom(plan, index) ?? index - 1;
+
+/**
+ * Compares each rebuild with the owed side owedSince builds from turn `fromOf(index)`. A turn's
+ * start goes out in any order of its allowed set (startOrders), and every later rebuild owes the
+ * order its first request sent: a retry of a resume repeats that resume's order, not another
+ * member.
+ */
+function checkRebuilds(
+  plan: Plan,
+  expected: Expected,
+  seenValues: Seen,
+  law: string,
+  fromOf: (index: number) => number
+): Verdict {
+  // The order of its allowed set each turn's first request sent its start in (turn 0 starts with
+  // a message, which has one).
+  const sentStarts: Owed[][] = [startOwed(plan, expected, 0)[0]];
+  for (let index = 1; index < plan.turns.length; index++) {
+    const first = sentOf(seenValues, index)[0];
+    if (sentOf(seenValues, index - 1).length === 0 || first == null) {
+      return violation(`turn ${index}: sent`, "a turn sent no request", law);
+    }
+    const allowed = owedSince(plan, expected, seenValues, fromOf(index), index, sentStarts);
+    if (typeof allowed === "string") return violation(`turn ${index}: sent`, allowed, law);
+    const actual = entriesOf(plan.wire, first);
+    const { member, verdict } = matchAllowed(`turn ${index}: sent`, law, actual, allowed);
+    if (verdict) return verdict;
+    sentStarts.push(startOwed(plan, expected, index)[member]);
+  }
+  return pass;
+}
+
+/**
+ * L1: each rebuild repeats the last request of the turn before it (or, where it turns thinking
+ * back on, of the newest turn that ran with thinking on), then adds only new content. The last
+ * request is what the turn sent, so a retry of a resume owes the order that resume sent.
+ */
+export function checkPrefix(
+  plan: Plan,
+  observations: readonly Observation[],
+  expected: Expected
+): Verdict {
+  const law = "the next request repeats the last one";
+  const seenValues = byCheckpoint(observations);
+  const ran = checkRan(expected, seenValues, law);
+  if (ran) return ran;
+  return checkRebuilds(plan, expected, seenValues, law, (index) => repeatedTurn(plan, index));
+}
+
+/** L3: the rebuild before turn N is the conversation the turns ran. */
 export function checkConversation(
   plan: Plan,
   observations: readonly Observation[],
@@ -2448,58 +2577,7 @@ export function checkConversation(
   const seenValues = byCheckpoint(observations);
   const ran = checkRan(expected, seenValues, law);
   if (ran) return ran;
-  const owed: Owed[] = model(expected.legacy, "the legacy turn");
-  // What the deep row's bytes are is L6's: here it is owed as turn 0's request sent it.
-  owed.push(...seen(deepRowSent(plan, expected, seenValues), "the deep row"));
-  // Where each turn's entries start in `owed`: the rebuild sends the tool media of the turns
-  // before the one that dropped them as omission notes (toolMediaDroppedAt).
-  const offsets: number[] = [];
-  // The order of its allowed set the previous turn's first request sent its start in (turn 0
-  // starts with a message, which has one).
-  let sentStart = startOwed(plan, expected, 0)[0];
-  for (let index = 1; index < plan.turns.length; index++) {
-    const turn = plan.turns[index - 1];
-    const owes = expected.turns[index - 1];
-    const sent = sentOf(seenValues, turn.index);
-    offsets.push(owed.length);
-    owed.push(...sentStart);
-    for (const [k, step] of owes.steps.entries()) {
-      // Only a step without calls can be reasoning only: the turn's answer.
-      owed.push(
-        ...model(
-          limitOpenDeferredSearch(turn, sendableReply(plan.wire, step.response)),
-          `turn ${turn.index} step ${k}`
-        )
-      );
-      const results = sentResults(plan, turn, k, sent);
-      if (typeof results === "string") return violation(`turn ${turn.index}: sent`, results, law);
-      owed.push(...seen(results, `turn ${turn.index} step ${k}'s results`));
-      owed.push(...model(step.attachments, `turn ${turn.index} step ${k}'s attachments`));
-    }
-    owed.push(
-      ...model(
-        limitOpenDeferredSearch(turn, sendableReply(plan.wire, owes.partial)),
-        `turn ${turn.index}'s stopped step`
-      ),
-      ...owedResults(owes.stoppedResults, `turn ${turn.index}'s stopped calls`),
-      ...model(owes.stoppedAttachments, `turn ${turn.index}'s stopped calls' attachments`)
-    );
-    owed.push(...model(owes.late, `turn ${turn.index}'s late rows`));
-    const first = sentOf(seenValues, index)[0];
-    if (first == null) return violation(`turn ${index}: sent`, "the turn sent no request", law);
-    const dropped = toolMediaDroppedAt(plan, index);
-    const cut = dropped === index ? owed.length : (offsets[dropped] ?? 0);
-    const starts = startOwed(plan, expected, index);
-    const { member, verdict } = matchAllowed(
-      `turn ${index}: sent`,
-      law,
-      entriesOf(plan.wire, first),
-      starts.map((start) => owedRebuildForm(plan, index, [...owed, ...start], cut))
-    );
-    if (verdict) return verdict;
-    sentStart = starts[member];
-  }
-  return pass;
+  return checkRebuilds(plan, expected, seenValues, law, () => -1);
 }
 
 /** L2: within a turn, each request is the one before it plus that step's response and results. */

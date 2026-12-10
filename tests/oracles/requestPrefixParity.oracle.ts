@@ -24,6 +24,7 @@
  * an older build's tool result 257 deep: "xum rejected this tool payload: ..." in its place
  * a call whose streamed input nests 257 deep: input {} in-turn and on rebuild, the text in its result
  * thinking turned off (Sonnet 5.5):  [same bytes without thinking blocks..., user(new message)]
+ * thinking back on:        [the last thinking request's bytes..., the off turn, user(new message)]
  * a 413, then retry:       [same bytes, each older tool attachment an omission note, [CONTINUE]]
  * ```
  *
@@ -59,7 +60,9 @@
  * request, in-turn and rebuilt, sends the call's input as `{}`. L1 has stated exceptions, bytes the
  * rebuild changes on purpose, each one predicate in requestPrefixParityModel.ts over an owed
  * entry, applied to the owed side alone: a request with thinking off on a model that binds
- * thinking to its prefix replays no thinking of history (#5086, thinkingTurnedOff), and every
+ * thinking to its prefix replays no thinking of history (#5086, thinkingTurnedOff), the request
+ * that turns it back on replays it again, so it repeats the last request that sent thinking, not
+ * the off one (thinkingBackOnFrom), and every
  * request from a 413 until a turn completes sends each older tool attachment as an omission note
  * (dropToolMedia, toolMediaDroppedAt), which every later rebuild sends again. A Stop while a
  * step's calls run is no exception: the step's response went out whole, so every request after
@@ -112,11 +115,12 @@
  * opens, updates or closes before any turn (a resume and a retry included), and each way a turn
  * ends: an answer, a Stop (in the answer, or while one of the last tool step's calls runs, after
  * the ones before it returned), a provider 500, 529 or 400; the next turn is a new message or a
- * resume (of an answer too). Each turn runs under the exec or the plan agent: once the model has a
- * reply, a request under another agent than the conversation's (the newest reply's, or the newest
- * note's after it) sends injectAgentTransition's note right before the user row the turn starts
- * with (decision F5; the request ends with that row), or on a resume right after the newest row
- * it sends (decision J1: otherwise it follows the newest row), with the plan file the
+ * resume (of an answer too). Thinking goes off at the final wake, or for the last turn and back
+ * on at the final wake, on either wire. Each turn runs under the exec or the plan agent: once the
+ * model has a reply, a request under another agent than the conversation's (the newest reply's,
+ * or the newest note's after it) sends injectAgentTransition's note right before the user row the
+ * turn starts with (decision F5; the request ends with that row), or on a resume right after the
+ * newest row it sends (decision J1: otherwise it follows the newest row), with the plan file the
  * plan agent wrote on a plan handoff, and every later request owes that note where the switch sent
  * it, though the plan file and the agent change later and the switch turn may leave no reply
  * row. Rows other
@@ -178,11 +182,13 @@
  *   meet the same way, and so do the rows around a whitespace-only reply, which the rebuild drops
  *   as it drops an empty one: Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-10 (F6):
  *   class 5's "empty reply" includes a whitespace-only reply (no thinking, no calls).
+ * - An OpenAI request with thinking off (`reasoning.effort: "none"`) replays the earlier reasoning
+ *   items (assumed: the bodies are observed here, never sent live).
  *
  * Limits: the system prompt and tools sections (other code and other oracles); compaction and a
  * new context, which start cold on purpose (promptCachePrefixMonitor.ts:183); the `images`
  * option at a step boundary (Anthropic's own rule); L2's exception for a thinking-strip receipt
- * the turn writes is not generated (no generated turn changes its thinking or tool set). No
+ * the turn writes is not generated (no generated turn changes its thinking within it). No
  * class waits for a fix. Two class 1 limits are decided as permanent limits (D2, D3), each one
  * function in requestPrefixParityModel.ts, worded about what the code does:
  * - limitOpenDeferredSearch: a turn that ends while a deferred native web search is open (a
@@ -234,6 +240,7 @@ import {
   resumesAfterPartialRow,
   startOrders,
   stepEntries,
+  thinkingBackOnFrom,
   thinksAlone,
   turnsThinkingOff,
   type ChatHistory,
@@ -274,6 +281,7 @@ const DECISIONS = [
   `${DECISION}: (12) OpenAI item_reference and inline items count as the same rendered tokens, after one live check that both read the same cache entry (tests/fixtures/openai/item-reference-cache.json: the inline form of a gpt-6.2-sol request read 8087 of its 8090 input tokens from the entry the reference form wrote).`,
   `${DECISION_Q}: (Q1) a tool input Xum rejected (nested too deep) goes out as \`{}\` in-turn and on rebuild, and its result carries the rejection text (D4 extended to inputs, Option A).`,
   `${DECISION_Q}: (Q3a) thinking turned off on a model that strips old thinking (#5086) changes the rebuilt bytes on purpose, a stated exception to L1 worded about the code.`,
+  `${DECISION_R7}: (Q3a extension, round 8) turning thinking back on after a thinking-off turn is a stated exception to L1 next to Q3a (Anthropic invalidates cached prefixes on thinking-parameter changes anyway) (Option A).`,
   `${DECISION_Q}: (Q3b) the retry after a 413 "request too large" drops media on purpose (dropToolMedia), a stated exception to L1 worded about the code.`,
   `${DECISION_Q}: (F5) the agent switch note goes before the switch turn's first user row (a fixed row, so L1 holds), restoring main's order: note first, the user's text last (Option A, round 6).`,
   `${DECISION_Q}: (Q3c) a Stop during tool execution is no exception: every request after it answers each call the Stop left running with a synthetic "interrupted" result, so the prefix holds and every tool_use is answered.`,
@@ -294,9 +302,9 @@ const CLASS_LIMITS =
   "Decided limit D2 (limitOpenDeferredSearch, requestPrefixParityModel.ts): a turn that ends while a deferred native web search is open (a provider error on the request after its step, or a Stop before its result) sent the open server_tool_use, which the rebuild drops, because any content after the tool results while it is open is a 400.";
 /** Where a resume's new MCP Apps context block goes beside its [CONTINUE]: an allowed set. */
 const Q10A = `${DECISION_R7} (Q10a, Option C): at a resume, a new MCP Apps context block may go before or after the request-only [CONTINUE] the resume adds (addInterruptedSentinel's sentinel, or AgentSession's row, which no request sent before); the oracle accepts either order (startOrders), and every later request, a retry of that resume included, owes the order the resume sent.`;
-const EXCEPTIONS = `Exceptions, each one predicate in requestPrefixParityModel.ts over the owed entries, applied to the owed side alone so a rebuild that keeps what it excepts still fails. A request with thinking off on a model that binds thinking to its prefix replays no thinking of history (thinkingTurnedOff: messagePipeline.ts's anthropicThinkingReplay picks "strip" for it, #5086; ${DECISION_Q}, Q3 a). It is generated as a final wake that turns thinking off after Anthropic turns that thought, on Claude Sonnet 5.5, which binds and offers off; where a reply thinks alone, the request with thinking off drops its row or message, so the rows around it meet as after an empty reply (each keeps its blocks, decision 5) and no [CONTINUE] follows a partial row of thinking alone, neither at a resume with thinking off nor where an earlier resume sent one (thinkingOffForm; ${DECISION_R7}, F8c: a reply of which the thinking-off request sends nothing counts as an empty reply in that request; class 5 covers the rows that meet; no \`[CONTINUE]\` follows (the row is gone)). AgentSession builds every request from a 413 "request too large" until a turn completes with dropToolMedia (toolMediaRetryInput), which sends each tool attachment of the history as an omission note (toolMediaDroppedAt: extractToolMediaAsUserMessagesFromModelMessages; ${DECISION_Q}, Q3 b): the images of a tool-media row become one note after its "[Attached N ...]" text, a block of its own that a user text after them does not join (decision 5), a tool result's images one note at its end, and the user's own images stay. Every later rebuild owes the same notes for the media of the turns before the newest such turn, and the media of that turn and later ones as they went out.`;
+const EXCEPTIONS = `Exceptions, each one applied in requestPrefixParityModel.ts to the owed side alone so a rebuild that keeps what it excepts still fails. A request with thinking off on a model that binds thinking to its prefix replays no thinking of history (thinkingTurnedOff, a predicate over the owed entries: messagePipeline.ts's anthropicThinkingReplay picks "strip" for it, #5086; ${DECISION_Q}, Q3 a), and the request that turns it back on replays that thinking again ("adaptive" keeps every block), so its rebuild repeats the last request that ran with thinking on, not the off one, then owes what each turn added since as L3 owes it (thinkingBackOnFrom; ${DECISION_R7}, Q3a extension, round 8). It is generated as a final wake that turns thinking off after Anthropic turns that thought, or as a last turn with thinking off that the final wake turns back on, on Claude Sonnet 5.5, which binds and offers off; where a reply thinks alone, the request with thinking off drops its row or message, so the rows around it meet as after an empty reply (each keeps its blocks, decision 5) and no [CONTINUE] follows a partial row of thinking alone, neither at a resume with thinking off nor where an earlier resume sent one (thinkingOffForm; ${DECISION_R7}, F8c: a reply of which the thinking-off request sends nothing counts as an empty reply in that request; class 5 covers the rows that meet; no \`[CONTINUE]\` follows (the row is gone)). AgentSession builds every request from a 413 "request too large" until a turn completes with dropToolMedia (toolMediaRetryInput), which sends each tool attachment of the history as an omission note (toolMediaDroppedAt: extractToolMediaAsUserMessagesFromModelMessages; ${DECISION_Q}, Q3 b): the images of a tool-media row become one note after its "[Attached N ...]" text, a block of its own that a user text after them does not join (decision 5), a tool result's images one note at its end, and the user's own images stay. Every later rebuild owes the same notes for the media of the turns before the newest such turn, and the media of that turn and later ones as they went out.`;
 const NOT_GENERATED =
-  "Not generated: a web search result block without the fields the Anthropic provider's replay schema requires, or with a null title, which the API rejects with a 400 (decision D3, widened 2026-12-09; such a result is stored as a client tool part, isReplayableWebSearchResult; real reach 0 of 215). Not generated: a thinking-strip receipt written within a turn (L2's exception), a tool set that changes between turns, a thinking level that changes other than at the final wake (thinking turned back on after an off turn, a switch on OpenAI or on a model that does not bind thinking), provider-side compaction, an OpenAI request without server-side storage.";
+  "Not generated: a web search result block without the fields the Anthropic provider's replay schema requires, or with a null title, which the API rejects with a 400 (decision D3, widened 2026-12-09; such a result is stored as a client tool part, isReplayableWebSearchResult; real reach 0 of 215). Not generated: a thinking-strip receipt written within a turn (L2's exception), a tool set that changes between turns, a thinking level that changes other than off at the final wake or for the last turn and back on at the final wake (a change between two levels with thinking on, thinking off on an Anthropic model that does not bind thinking to its prefix), provider-side compaction, an OpenAI request without server-side storage.";
 /** A view reopened with the newest block's text: it adds none. */
 const Q10B = `${DECISION_R7} (Q10b, Option A): a context equal to the newest block already sent adds nothing, after a view closes and reopens too. So a view that closed and reopened with the text of the newest block the conversation sent adds no block.`;
 
@@ -387,6 +395,10 @@ const changedAtResume = (plan: Plan, turn: PlanTurn) =>
 /** A retry: the turn before it failed and left no row the resume continues. */
 const isRetryOf = (plan: Plan, previous: PlanTurn) =>
   previous.end.kind === "error" && !leftPartialRow(plan, previous.index + 1);
+/** The turns whose rebuild turns thinking back on and repeats the last one that sent it. */
+const backOnFrom = (plan: Plan): number[] =>
+  plan.turns.flatMap((_, index) => thinkingBackOnFrom(plan, index) ?? []);
+const thoughtOut = (step: PlanStep) => step.reasoning === "signed" || step.reasoning === "redacted";
 
 const STATES = {
   "a message after an answer": (plan: Plan) =>
@@ -876,6 +888,29 @@ const STATES = {
   "thinking turned off after a 413's omission notes went out": (plan: Plan) =>
     turnsThinkingOff(plan) &&
     plan.turns.some((turn) => turn.thinking && turn.dropToolMedia && mediaBefore(plan, turn.index)),
+  // The rebuild repeats the last request with thinking on, not the off turn's (thinkingBackOnFrom).
+  "thinking turned back on after thinking went out": (plan: Plan) =>
+    backOnFrom(plan).some((from) => from >= 0) && allSteps(plan).some(thoughtOut),
+  // The off turn's requests met the user rows around the reply; the rebuild sends them apart again.
+  "thinking turned back on after a reply of thinking alone": (plan: Plan) =>
+    backOnFrom(plan).length > 0 && allSteps(plan).some(thinksAlone),
+  // What the off turn added is owed as its requests sent its results.
+  "thinking turned back on after a turn with thinking off ran tools": (plan: Plan) =>
+    plan.turns.some(
+      (_, index) =>
+        thinkingBackOnFrom(plan, index) != null &&
+        plan.turns[index - 1].steps.some((s) => s.calls.length > 0)
+    ),
+  // No turn before the off one ran with thinking on: only the older build's turn thought.
+  "thinking turned back on after an older build's thinking alone": (plan: Plan) =>
+    plan.legacy != null && backOnFrom(plan).includes(-1),
+  "thinking turned off on OpenAI after reasoning went out": (plan: Plan) =>
+    plan.wire === "openai" && turnsThinkingOff(plan) && allSteps(plan).some(thoughtOut),
+  // An OpenAI rebuild keeps every reasoning item, so it repeats the off turn's last request.
+  "thinking turned back on on OpenAI": (plan: Plan) =>
+    plan.wire === "openai" &&
+    plan.thinking &&
+    after(plan, (previous, turn) => !previous.thinking && turn.thinking),
   // The direct build (L5) over each row no current writer writes.
   "direct: a user row without metadata": direct("a user row without metadata"),
   "direct: an assistant row without metadata": direct("an assistant row without metadata"),
@@ -935,6 +970,7 @@ const chat = (generated: ChatHistory, shape: Partial<ChatHistory>): ChatHistory 
   tooLarge: false,
   stopInTools: false,
   callsBeforeStop: 0,
+  thinkingBackOn: false,
   ...shape,
 });
 /** A deep-row payload one container past the bound, of objects, along the first child. */
@@ -2491,6 +2527,111 @@ const CONSTRUCTED: readonly Construction[] = [
       turns: [...mediaThen413(generated, "anthropic").turns, turn()],
     }),
   },
+  {
+    name: "signed and redacted thinking, a turn with thinking off, then thinking back on",
+    enters: [
+      "thinking turned back on after thinking went out",
+      "thinking turned back on after a turn with thinking off ran tools",
+      "thinking turned off after thinking went out",
+    ],
+    build: (generated) =>
+      chat(generated, {
+        wire: "anthropic",
+        thinking: true,
+        finalThinkingOff: true,
+        thinkingBackOn: true,
+        turns: [
+          turn({
+            steps: [step({ reasoning: "signed" }), step({ reasoning: "redacted" })],
+            final: { reasoning: "signed", answer: "text" },
+          }),
+          turn({ steps: [step({ calls: ["attach_file", "bash"] })] }),
+        ],
+      }),
+  },
+  {
+    name: "a reply of thinking alone, a turn with thinking off, then thinking back on",
+    enters: [
+      "thinking turned back on after a reply of thinking alone",
+      "thinking turned off after a reply of thinking alone",
+    ],
+    build: (generated) =>
+      chat(generated, {
+        wire: "anthropic",
+        thinking: true,
+        finalThinkingOff: true,
+        thinkingBackOn: true,
+        turns: [turn({ steps: [], final: { reasoning: "signed", answer: "none" } }), turn()],
+      }),
+  },
+  {
+    name: "signed thinking, a Stop with thinking off, then a resume with thinking back on",
+    enters: ["thinking turned back on after thinking went out", "a resume after Stop"],
+    build: (generated) =>
+      chat(generated, {
+        wire: "anthropic",
+        thinking: true,
+        finalThinkingOff: true,
+        thinkingBackOn: true,
+        turns: [
+          turn({ steps: [step({ reasoning: "signed" })] }),
+          turn({ end: "stop", next: "resume" }),
+        ],
+      }),
+  },
+  {
+    name: "an older build's turn, a turn with thinking off, then thinking back on",
+    enters: ["thinking turned back on after an older build's thinking alone"],
+    build: (generated) =>
+      chat(generated, {
+        wire: "anthropic",
+        thinking: true,
+        legacy: true,
+        finalThinkingOff: true,
+        thinkingBackOn: true,
+        turns: [turn()],
+      }),
+  },
+  {
+    name: "OpenAI reasoning, then a final wake with thinking off",
+    enters: ["thinking turned off on OpenAI after reasoning went out"],
+    build: (generated) =>
+      chat(generated, {
+        wire: "openai",
+        thinking: true,
+        finalThinkingOff: true,
+        turns: [
+          turn({
+            steps: [
+              step({ reasoning: "signed" }),
+              step({ reasoning: "signed", calls: ["mcp_text"] }),
+            ],
+            final: { reasoning: "signed", answer: "text" },
+          }),
+        ],
+      }),
+  },
+  {
+    name: "OpenAI reasoning, a turn with thinking off, then thinking back on",
+    enters: [
+      "thinking turned back on on OpenAI",
+      "thinking turned off on OpenAI after reasoning went out",
+    ],
+    build: (generated) =>
+      chat(generated, {
+        wire: "openai",
+        thinking: true,
+        finalThinkingOff: true,
+        thinkingBackOn: true,
+        turns: [
+          turn({
+            steps: [step({ reasoning: "signed" })],
+            final: { reasoning: "signed", answer: "text" },
+          }),
+          turn({ steps: [step({ calls: ["attach_file"] })] }),
+        ],
+      }),
+  },
 ];
 
 const histories = {
@@ -2840,6 +2981,30 @@ oracleProperty({
             (id) => `${id}_stale`
           )
         ),
+    },
+    {
+      // The off turn's bytes, which the rebuild that turns thinking back on does not repeat.
+      name: "the rebuild that turns thinking back on leaves the thinking out",
+      law: "the next request repeats the last one",
+      history: {
+        constructed:
+          "signed and redacted thinking, a turn with thinking off, then thinking back on",
+      },
+      corrupt: (trace) =>
+        editSent(trace, 2, 0, (body) =>
+          dropBlocks(
+            body,
+            (block) => block.type === "thinking" || block.type === "redacted_thinking"
+          )
+        ),
+    },
+    {
+      // thinkingTurnedOff is Anthropic's: an OpenAI rebuild keeps every reasoning item.
+      name: "the OpenAI rebuild with thinking off drops the reasoning items",
+      law: "the next request repeats the last one",
+      history: { constructed: "OpenAI reasoning, then a final wake with thinking off" },
+      corrupt: (trace) =>
+        editSent(trace, 1, 0, (body) => dropBlocks(body, (block) => block.type === "reasoning")),
     },
   ],
 });
