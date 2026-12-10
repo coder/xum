@@ -95,10 +95,12 @@ import {
   type FileToolSandboxGate,
 } from "@/node/services/agentSandbox/fileToolSandbox";
 import {
+  buildMemorySection,
   buildSystemMessageFromSources,
   loadWorkspaceInstructionSources,
   type InstructionHost,
   type BuiltSystemMessage,
+  type MemorySetting,
 } from "./systemMessage";
 import { getTokenizerForModel } from "@/node/utils/main/tokenizer";
 import { resolveModelForMetadata } from "@/common/utils/providers/modelEntries";
@@ -1245,36 +1247,6 @@ function mergeAdditionalInstructions(
 }
 
 /**
- * Proactive-memory guidance (memory experiment). Modeled on Anthropic's
- * memory-tool system-prompt protocol and Claude Code's auto-memory
- * selectivity rules: memory should accumulate quietly during normal work and
- * stay high-signal — noise is the classic failure mode of agent memory.
- * Complements the static <memory> prelude section, which routes explicit
- * user "remember this" requests to AGENTS.md / code comments or the memory tool.
- */
-function buildMemoryGuidanceSection(writable = true): string {
-  if (!writable) {
-    return [
-      "<memory-tool-guidance>",
-      "Your access to shared memory scopes is read-only. Read relevant memories as evidence; do not create, update, or delete them.",
-      "When prior context could affect your answer or next action, skim the memory index and view relevant files not already in context.",
-      "</memory-tool-guidance>",
-    ].join("\n");
-  }
-  return [
-    "<memory-tool-guidance>",
-    "Your memory directory (memory tool) is your notebook; use it quietly during normal work, without announcing it or asking permission:",
-    "- When prior context could affect your answer or next action, skim the memory index (in the memory tool description) and `view` relevant files not already in context.",
-    "- Record durable lessons when you learn them: user corrections and confirmed judgment calls, hard-won debugging insights, environment quirks, facts not discoverable from the code. Skip one-off task details, anything obvious from the code or instruction files, and secrets.",
-    "- Update or delete memories that prove wrong or stale, extend an existing file rather than add a near-duplicate, and give new files a one-line frontmatter `description:`.",
-    // Static text (the system prompt is cached): it names the forms, never a concrete row id.
-    '- When a fact comes from a transcript, pass `sources` with the rows it came from (`self:<n>` for an `[id: n]` marker of this chat, `<workspace_id>:<item_id>` for a session_history scope "project" row), so later memory passes can check it against them.',
-    "- Explicit requests to remember something follow <memory>.",
-    "</memory-tool-guidance>",
-  ].join("\n");
-}
-
-/**
  * Token budget follows Codex: a fresh window injects nothing from the old one, so the agent keeps
  * its own checkpoint in the session scope and pulls detail back through session_history. Every
  * agent may write its session scope, so the text needs no read-only variant.
@@ -1300,12 +1272,23 @@ export function buildContextWindowSection(ids: ContextWindowIds): string {
   ].join("\n");
 }
 
-/** Remove only our generated guidance when late middleware filters tools; preserve its context additions. */
+function resolveMemorySetting(
+  memoryToolAvailable: boolean | undefined,
+  writable: boolean | undefined
+): MemorySetting {
+  if (memoryToolAvailable !== true) return "off";
+  return writable === false ? "read" : "readwrite";
+}
+
+/**
+ * Late middleware removed the memory tool: swap our memory section for its memory-off form and
+ * drop the checkpoint guidance, preserving the middleware's own context additions.
+ */
 export function removeMemoryGuidance(systemMessage: string, memoryToolAvailable: boolean): string {
   if (memoryToolAvailable) return systemMessage;
   let result = systemMessage;
-  for (const writable of [true, false]) {
-    result = result.replace(buildMemoryGuidanceSection(writable), "");
+  for (const setting of ["readwrite", "read"] as const) {
+    result = result.replace(buildMemorySection(setting), buildMemorySection("off"));
   }
   // The checkpoint lives in memory, so its guidance leaves with the memory tool.
   return result.replace(buildContextWindowGuidance(), "");
@@ -1468,15 +1451,11 @@ export async function buildStreamSystemContext(
   if (isSubagentWorkspace && subagentAppendPrompt) {
     agentSystemPromptSections.push(subagentAppendPrompt);
   }
-  if (opts.memoryToolAvailable) {
-    // The post-policy system-context rebuild strips this section when tool
-    // policy removes the memory tool.
-    agentSystemPromptSections.push(
-      buildMemoryGuidanceSection(opts.workspaceMemoryWritable ?? true)
-    );
-    if (opts.tokenBudgetEnabled === true) {
-      agentSystemPromptSections.push(buildContextWindowGuidance());
-    }
+  // The post-policy system-context rebuild passes memoryToolAvailable false when tool
+  // policy removes the memory tool.
+  const memory = resolveMemorySetting(opts.memoryToolAvailable, opts.workspaceMemoryWritable);
+  if (memory !== "off" && opts.tokenBudgetEnabled === true) {
+    agentSystemPromptSections.push(buildContextWindowGuidance());
   }
 
   const ancestorPlanContext = resolveAncestorPlanContext({
@@ -1512,6 +1491,7 @@ export async function buildStreamSystemContext(
       scratchDirSet: opts.scratchDirSet,
       agentInterfaceView: opts.agentInterfaceView,
       statusPageAgent: opts.statusPageAgent,
+      memory,
     }
   );
   const systemMessage = built.systemMessage;
