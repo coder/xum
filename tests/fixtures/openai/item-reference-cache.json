@@ -1,0 +1,811 @@
+{
+  "about": "Live check for decision 12 of tests/oracles/requestPrefixParity.oracle.ts (2026-12-08): an OpenAI Responses request that sends inline the reasoning item and assistant message an earlier step of the turn sent by item_reference reads the cache entry that step wrote. Recorded request bodies (no headers) and response usage; the developer message is stored once under `system` and each body names it by sha256.",
+  "model": "gpt-6.2-sol",
+  "route": "OpenAI Responses through the workspace AI gateway, store unset (the SDK default, true), prompt_cache_key per chat",
+  "sdk": {
+    "ai": "7.0.172",
+    "@ai-sdk/openai": "4.0.117"
+  },
+  "system": {
+    "sha256": "9a0bb06b62ce1d36bd7a4945d0e64184a52d00551d78522d6fffbd349db46208",
+    "firstLine": "Session B4-1796752701899-03kf4w. You are a terse weather assistant.",
+    "line": "Guideline {i}: when a question mentions region {i}, prefer metric units, cite the lookup tool, and keep the answer under twenty words.",
+    "lines": "1..260",
+    "joinedWith": "\\n"
+  },
+  "exchanges": [
+    {
+      "request": "in-turn step 1",
+      "status": 200,
+      "body": {
+        "model": "gpt-6.2-sol",
+        "input": [
+          {
+            "role": "developer",
+            "content": {
+              "$system": "9a0bb06b62ce1d36bd7a4945d0e64184a52d00551d78522d6fffbd349db46208"
+            }
+          },
+          {
+            "role": "user",
+            "content": [
+              {
+                "type": "input_text",
+                "text": "First write the word Checking. Then find the smallest prime p > 50 such that p+2 and p+6 are also prime; if p mod 4 is 1 the city is Lisbon, otherwise Oslo. Call lookup_weather for that city, and answer in one sentence."
+              }
+            ]
+          }
+        ],
+        "parallel_tool_calls": true,
+        "include": ["reasoning.encrypted_content"],
+        "prompt_cache_key": "mux-v1-live12-B4-1796752701899-03kf4w",
+        "truncation": "disabled",
+        "reasoning": {
+          "effort": "high",
+          "summary": "detailed"
+        },
+        "tools": [
+          {
+            "type": "function",
+            "name": "lookup_weather",
+            "description": "Look up the current weather for a city.",
+            "parameters": {
+              "type": "object",
+              "properties": {
+                "city": {
+                  "type": "string"
+                }
+              },
+              "required": ["city"],
+              "additionalProperties": false
+            },
+            "strict": false
+          }
+        ],
+        "tool_choice": "auto"
+      },
+      "usage": {
+        "input_tokens": 7928,
+        "input_tokens_details": {
+          "cache_write_tokens": 7925,
+          "cache_write_tokens_details": {
+            "ttl_12h_tokens": 0,
+            "ttl_30m_tokens": 7925
+          },
+          "cached_tokens": 0
+        },
+        "output_tokens": 134,
+        "output_tokens_details": {
+          "reasoning_tokens": 104
+        },
+        "total_tokens": 8062
+      }
+    },
+    {
+      "request": "in-turn step 2 (SDK, item_reference)",
+      "status": 200,
+      "body": {
+        "model": "gpt-6.2-sol",
+        "input": [
+          {
+            "role": "developer",
+            "content": {
+              "$system": "9a0bb06b62ce1d36bd7a4945d0e64184a52d00551d78522d6fffbd349db46208"
+            }
+          },
+          {
+            "role": "user",
+            "content": [
+              {
+                "type": "input_text",
+                "text": "First write the word Checking. Then find the smallest prime p > 50 such that p+2 and p+6 are also prime; if p mod 4 is 1 the city is Lisbon, otherwise Oslo. Call lookup_weather for that city, and answer in one sentence."
+              }
+            ]
+          },
+          {
+            "type": "item_reference",
+            "id": "rs_09618073dcdea41f006b18453efd9487d2adf2368e0cef7c4d"
+          },
+          {
+            "type": "item_reference",
+            "id": "msg_09618073dcdea41f006b184540cf1487d2b3f88461ff49528c"
+          },
+          {
+            "type": "function_call",
+            "call_id": "call_0f9f5d1975864d8cb04dabc6d1d8de77",
+            "name": "lookup_weather",
+            "arguments": "{\"city\":\"Lisbon\"}"
+          },
+          {
+            "type": "function_call_output",
+            "call_id": "call_0f9f5d1975864d8cb04dabc6d1d8de77",
+            "output": "Weather in Lisbon: 18 C, light rain, wind 12 km/h."
+          }
+        ],
+        "parallel_tool_calls": true,
+        "include": ["reasoning.encrypted_content"],
+        "prompt_cache_key": "mux-v1-live12-B4-1796752701899-03kf4w",
+        "truncation": "disabled",
+        "reasoning": {
+          "effort": "high",
+          "summary": "detailed"
+        },
+        "tools": [
+          {
+            "type": "function",
+            "name": "lookup_weather",
+            "description": "Look up the current weather for a city.",
+            "parameters": {
+              "type": "object",
+              "properties": {
+                "city": {
+                  "type": "string"
+                }
+              },
+              "required": ["city"],
+              "additionalProperties": false
+            },
+            "strict": false
+          }
+        ],
+        "tool_choice": "auto"
+      },
+      "usage": {
+        "input_tokens": 8090,
+        "input_tokens_details": {
+          "cache_write_tokens": 162,
+          "cache_write_tokens_details": {
+            "ttl_12h_tokens": 0,
+            "ttl_30m_tokens": 162
+          },
+          "cached_tokens": 7925
+        },
+        "output_tokens": 36,
+        "output_tokens_details": {
+          "reasoning_tokens": 0
+        },
+        "total_tokens": 8126
+      }
+    },
+    {
+      "request": "step2-replay-inline",
+      "status": 200,
+      "body": {
+        "model": "gpt-6.2-sol",
+        "input": [
+          {
+            "role": "developer",
+            "content": {
+              "$system": "9a0bb06b62ce1d36bd7a4945d0e64184a52d00551d78522d6fffbd349db46208"
+            }
+          },
+          {
+            "role": "user",
+            "content": [
+              {
+                "type": "input_text",
+                "text": "First write the word Checking. Then find the smallest prime p > 50 such that p+2 and p+6 are also prime; if p mod 4 is 1 the city is Lisbon, otherwise Oslo. Call lookup_weather for that city, and answer in one sentence."
+              }
+            ]
+          },
+          {
+            "type": "reasoning",
+            "encrypted_content": "gAAAAABrGEVA55WXZUkuXa1TG97ascMRDFizc1SIZkoVlpvbTwaHp6fJcZTkD8EWWAqhs6JRnDMuMKrahkr0fbUFCQL-osSdsVG3Pp6stdIOIOM4ofGJ8OhO3Eih2u6XyTBi4Q-2f1I8ARUt3XE8Mh3BlTDkbC0THmppwiqx5VHt1JITa5JOCo1KhJTIygLtH9GKk0fVbuaLkJymtrY7Qd6dSJcV9GgQMI-62P77_Cwa-J7UCOevUBo5CJiyejrXvgFSnwmfeg-IzemFHgSDyKgx0dOCkj2Lbn0QOXLtwC9On-Fku9rHVtbUS6yS58vZbtXz8ofxyt6WeAqq997jay9pJZx9hCW9ZH9AdBcWIJkEadD0uLRyY6ku-w6fUks1_Uz9Wo5ZDox7TTyTH8v6rXCLFBVcDZpDSe5cRV7jXeUcgNt13vINmfm-3eOeIv0lvZn0mjcS69WwIORKTpRSTVY3BYPJMpOvCT-pPS0vcC7Q16fq9P3YI2njiCAeTfwOyymwXWlA5DZ0iZixk3PRMGzRwzy1u7HOfAYw_aR7Hf99o9Tw2wKx8K605lAGHBq57YKgv76bg_3US2kxZe4HEqVdzpGXDMW8Ehe0CXm-4_-q_YtAj2DfOBZm6CnJgp1eIGV8jMnAo6E7WPIWTaL0FnvVs49qSEfe34ToJhvepusKmSizTEe0CIEsHhH25lwJSTsQOd2D1FZGJfmgVO6WiusL7cOxXE3t3l7EioWUdHAGppdiSQtmsH6ar0qktNEaNktkpXhpc1-v6svpbYBy8tbRblWaTi70p66zhht-w3yxAvN1jRxpAyN8DfzsHLPpJ4Rar39BODBM9VSoYAPM7IxvoJiAnRuB7G-kncOPFOqJQhWqcHdOHP7L3dWHj24WyB30q6gve1H4UipGe4VWJ67QYCnMm1--uUDfEAryMmbTYwKWycwqzLOjtBHURYeurcpR2wQIF3GkB-H28_ncP5D2DNF1MXMYijh1vnOHQQ2GrwDXNLNDao8nTnSfTAn4r2MLpzsbaCpZwQvtymYapJ9lWAJ044PPoQLfmMe_lpxjkowEzkwGVUAxqEiV4iDmHoU2HU5ZV75NnO6jicdA5okqeWIrMjfi2YZ414nS6TNHYlHwUJdei0ftTxoLcpmfM55BvA1qemAmFMmUCWNTBn5jIr2oSvXF0O8rN59A7GYpi25wrggdGaiKVM5Yhg6uD2XUC_br7Nlggbbd7XuAZ-H2TYsbzKTaCbi5R1z7QOomtoJtdYD-GG1pAv8PXwJPpshk-fo552G-zNAJrHNPATayIk5a7XOcOXKOegzng5RPc-vYZMhyFtYsf_s4jYbpiLkTL8QIRlSu6KNVzopBPIwyz-ey7EFs5ytLRz2eYuZFOa5fp4kv-7KO6B4-8dJ9fRx8dccIK87h6-FgYKTefULS5IkXc3zrgnq2ywIPk4YXoadfC-mc79ymfFGAJC25G8LWd5DkR5hw6LqwSBU9DXPmT9dEl94zTjK5-XEY58nEpe2-I1F1qfSiqAfIg0CTLPUBpv8XzDoSm5sxphko7UU8QC0BQA5IpmxpbyHPYuL0FOTTJxTCbIwDyERTbZIzVkADZhIRTxlAti0BfLxcB1IOQbCVJ3qzb0oKZPitdLrR-lqT0lxife_yN5_m5gTuTv_ncqnZtl_2Ewz6j4yPOzo6XzaXHex1NgZOTpN99kfIlkPwW3DeGojDQy6ccV7j-RqvSoK64k9ml6CmqeKt4ZFIo07R0oF7-cpDGw0y1ST2Ns8kPblevCq2DY9DI8O38cgpH_WmPs_ok6otOYa-R8Uqr09ANIZHZzGH7i2W1h0GIYtz2ZhKOtTuY20zbwryC8C92ZaZ2Olv-SkFesx51OSvwL7I8a-la1rCGH_ps4S9s_x8v0mBO_LMCnl1FrE4Chy_6q4t-GMcI0Rp-mWe-WEy5Uzf0vZcqyksDwpp3wZjMB7smIfCQn3oZLTId8sU203cdotLxUfE7N3lKOPNGcZLzwuCuy0oDEWVtTznifa4tjWftnM-s17lxjOckjONRhi844zQW85MKHq_uaUyCm6ikHFhUiVmS3Pbj8vlVHHaqfn8W3Qnae1IeTFeimWHxe60nK6BaFKeK7MpkG3TXPmmfhDcduKslaU5H8Iom0eDrHJf05UY2ydHas09ulsd4nm3ktiXB6Db_iGOstRyk4kucRJMOQvFMCUj7SbXeM9VwvaQr4RNtyIRtLgfCzJM5HeF2vlcCw-sfRvto2q3h7u2n9zNnI-7cb75ZW5Fv_WmsN3Z5W78Nnxru3oKwuh-YMlWpGLymROWsSTS35XnNrVU7JhFbIsVYtZSUK9ZHvjdc3Zn9IErlt2OkggnxV6Hr_Qr13kxIVv2ZOxjykML4o8ihALUVnHdtOoWMLTiw7TDsfc46QGlO7uiRkcaJJLel5xo6cnQtkoDfMv9rvrQ_JIRaEw2lmLw_MHDM097Tn0fGnco_CVAnO74zdH9EnRnWcCeBOIrrCB1-91eK6iHO5O0BpRl4z64EUpCWV-ayHSGphC90fRhvcfQ0nRxTjwuKNQS3fPHz5B44g_06w7WxS9Z1M75SSe16nHmJmW3lV0K9PZL5yLI7H0xTdI8dsSHAoiAQijc_goZYdjPqpOdIzjBuDPt38fUhF8po3Gyld9hFDDuqN5vZ5iRNRTn2SNCE59gOi2X3wOhTWyK_FMkG3MUQ3FD_5eFBJPWdqznuVnEsQ7K6n6tx643bxpuU8D9_Os7DJO-FvmSk24uWGT3j_8a_-n_i_-DwOaQOfVADXCURZKYkP6KPrHaVh_Xt7XwOiQbSLAV5rQ1b0eKoiXZIEUjkBx6qhflA4fEsQuRAjBQxQzx23dPKY6c4WdoY41Rr0cTjMxJJOp57klMeeMjoLEFoCnrTK75M-_KXS1XuJB_z1USEP9P9T1tN1Jki7X1duST1BFR63bDMAylxu7rGL6XD_ppxD5MMsDqZvrGOgwG68D0Hl-sazMh_X_1GlyW7K-hsYgn6zkgeYJ-Pweq1AKuk-SG2g0oADu-hX4hdBhSlzL76mG2iExJyQ9SVzzoP9tOlb7mKPGiuQJ_J99-gq8xL5ZdMH4TXaueqCpP7FIp0YEzKZ395bYt-LG_vthOK3FlKpBykZyF75dbrifMEVOHF_YGI--tGV7i8dYnbFLrWeo-u3bUP-NlzAedFFUiVpUfUeU3KJ-p7BwwJoJwhiODIfeD2IWqy5deCOtRMPskDuybsYVBW_W0N2qY-IHKE3Ad2xUbXFgtaNzd8G64L_71H-WejFuVID1t7xtn3BiiK7pc8Hs76JoRDLQh04avf-9MYDulfirt",
+            "summary": []
+          },
+          {
+            "role": "assistant",
+            "content": "Checking.",
+            "phase": "commentary"
+          },
+          {
+            "type": "function_call",
+            "call_id": "call_0f9f5d1975864d8cb04dabc6d1d8de77",
+            "name": "lookup_weather",
+            "arguments": "{\"city\":\"Lisbon\"}"
+          },
+          {
+            "type": "function_call_output",
+            "call_id": "call_0f9f5d1975864d8cb04dabc6d1d8de77",
+            "output": "Weather in Lisbon: 18 C, light rain, wind 12 km/h."
+          }
+        ],
+        "parallel_tool_calls": true,
+        "include": ["reasoning.encrypted_content"],
+        "prompt_cache_key": "mux-v1-live12-B4-1796752701899-03kf4w",
+        "truncation": "disabled",
+        "reasoning": {
+          "effort": "high",
+          "summary": "detailed"
+        },
+        "tools": [
+          {
+            "type": "function",
+            "name": "lookup_weather",
+            "description": "Look up the current weather for a city.",
+            "parameters": {
+              "type": "object",
+              "properties": {
+                "city": {
+                  "type": "string"
+                }
+              },
+              "required": ["city"],
+              "additionalProperties": false
+            },
+            "strict": false
+          }
+        ],
+        "tool_choice": "auto"
+      },
+      "usage": {
+        "input_tokens": 8090,
+        "input_tokens_details": {
+          "cache_write_tokens": 0,
+          "cache_write_tokens_details": {
+            "ttl_12h_tokens": 0,
+            "ttl_30m_tokens": 0
+          },
+          "cached_tokens": 8087
+        },
+        "output_tokens": 35,
+        "output_tokens_details": {
+          "reasoning_tokens": 0
+        },
+        "total_tokens": 8125
+      }
+    },
+    {
+      "request": "turn2-inline",
+      "status": 200,
+      "body": {
+        "model": "gpt-6.2-sol",
+        "input": [
+          {
+            "role": "developer",
+            "content": {
+              "$system": "9a0bb06b62ce1d36bd7a4945d0e64184a52d00551d78522d6fffbd349db46208"
+            }
+          },
+          {
+            "role": "user",
+            "content": [
+              {
+                "type": "input_text",
+                "text": "First write the word Checking. Then find the smallest prime p > 50 such that p+2 and p+6 are also prime; if p mod 4 is 1 the city is Lisbon, otherwise Oslo. Call lookup_weather for that city, and answer in one sentence."
+              }
+            ]
+          },
+          {
+            "type": "reasoning",
+            "encrypted_content": "gAAAAABrGEVA55WXZUkuXa1TG97ascMRDFizc1SIZkoVlpvbTwaHp6fJcZTkD8EWWAqhs6JRnDMuMKrahkr0fbUFCQL-osSdsVG3Pp6stdIOIOM4ofGJ8OhO3Eih2u6XyTBi4Q-2f1I8ARUt3XE8Mh3BlTDkbC0THmppwiqx5VHt1JITa5JOCo1KhJTIygLtH9GKk0fVbuaLkJymtrY7Qd6dSJcV9GgQMI-62P77_Cwa-J7UCOevUBo5CJiyejrXvgFSnwmfeg-IzemFHgSDyKgx0dOCkj2Lbn0QOXLtwC9On-Fku9rHVtbUS6yS58vZbtXz8ofxyt6WeAqq997jay9pJZx9hCW9ZH9AdBcWIJkEadD0uLRyY6ku-w6fUks1_Uz9Wo5ZDox7TTyTH8v6rXCLFBVcDZpDSe5cRV7jXeUcgNt13vINmfm-3eOeIv0lvZn0mjcS69WwIORKTpRSTVY3BYPJMpOvCT-pPS0vcC7Q16fq9P3YI2njiCAeTfwOyymwXWlA5DZ0iZixk3PRMGzRwzy1u7HOfAYw_aR7Hf99o9Tw2wKx8K605lAGHBq57YKgv76bg_3US2kxZe4HEqVdzpGXDMW8Ehe0CXm-4_-q_YtAj2DfOBZm6CnJgp1eIGV8jMnAo6E7WPIWTaL0FnvVs49qSEfe34ToJhvepusKmSizTEe0CIEsHhH25lwJSTsQOd2D1FZGJfmgVO6WiusL7cOxXE3t3l7EioWUdHAGppdiSQtmsH6ar0qktNEaNktkpXhpc1-v6svpbYBy8tbRblWaTi70p66zhht-w3yxAvN1jRxpAyN8DfzsHLPpJ4Rar39BODBM9VSoYAPM7IxvoJiAnRuB7G-kncOPFOqJQhWqcHdOHP7L3dWHj24WyB30q6gve1H4UipGe4VWJ67QYCnMm1--uUDfEAryMmbTYwKWycwqzLOjtBHURYeurcpR2wQIF3GkB-H28_ncP5D2DNF1MXMYijh1vnOHQQ2GrwDXNLNDao8nTnSfTAn4r2MLpzsbaCpZwQvtymYapJ9lWAJ044PPoQLfmMe_lpxjkowEzkwGVUAxqEiV4iDmHoU2HU5ZV75NnO6jicdA5okqeWIrMjfi2YZ414nS6TNHYlHwUJdei0ftTxoLcpmfM55BvA1qemAmFMmUCWNTBn5jIr2oSvXF0O8rN59A7GYpi25wrggdGaiKVM5Yhg6uD2XUC_br7Nlggbbd7XuAZ-H2TYsbzKTaCbi5R1z7QOomtoJtdYD-GG1pAv8PXwJPpshk-fo552G-zNAJrHNPATayIk5a7XOcOXKOegzng5RPc-vYZMhyFtYsf_s4jYbpiLkTL8QIRlSu6KNVzopBPIwyz-ey7EFs5ytLRz2eYuZFOa5fp4kv-7KO6B4-8dJ9fRx8dccIK87h6-FgYKTefULS5IkXc3zrgnq2ywIPk4YXoadfC-mc79ymfFGAJC25G8LWd5DkR5hw6LqwSBU9DXPmT9dEl94zTjK5-XEY58nEpe2-I1F1qfSiqAfIg0CTLPUBpv8XzDoSm5sxphko7UU8QC0BQA5IpmxpbyHPYuL0FOTTJxTCbIwDyERTbZIzVkADZhIRTxlAti0BfLxcB1IOQbCVJ3qzb0oKZPitdLrR-lqT0lxife_yN5_m5gTuTv_ncqnZtl_2Ewz6j4yPOzo6XzaXHex1NgZOTpN99kfIlkPwW3DeGojDQy6ccV7j-RqvSoK64k9ml6CmqeKt4ZFIo07R0oF7-cpDGw0y1ST2Ns8kPblevCq2DY9DI8O38cgpH_WmPs_ok6otOYa-R8Uqr09ANIZHZzGH7i2W1h0GIYtz2ZhKOtTuY20zbwryC8C92ZaZ2Olv-SkFesx51OSvwL7I8a-la1rCGH_ps4S9s_x8v0mBO_LMCnl1FrE4Chy_6q4t-GMcI0Rp-mWe-WEy5Uzf0vZcqyksDwpp3wZjMB7smIfCQn3oZLTId8sU203cdotLxUfE7N3lKOPNGcZLzwuCuy0oDEWVtTznifa4tjWftnM-s17lxjOckjONRhi844zQW85MKHq_uaUyCm6ikHFhUiVmS3Pbj8vlVHHaqfn8W3Qnae1IeTFeimWHxe60nK6BaFKeK7MpkG3TXPmmfhDcduKslaU5H8Iom0eDrHJf05UY2ydHas09ulsd4nm3ktiXB6Db_iGOstRyk4kucRJMOQvFMCUj7SbXeM9VwvaQr4RNtyIRtLgfCzJM5HeF2vlcCw-sfRvto2q3h7u2n9zNnI-7cb75ZW5Fv_WmsN3Z5W78Nnxru3oKwuh-YMlWpGLymROWsSTS35XnNrVU7JhFbIsVYtZSUK9ZHvjdc3Zn9IErlt2OkggnxV6Hr_Qr13kxIVv2ZOxjykML4o8ihALUVnHdtOoWMLTiw7TDsfc46QGlO7uiRkcaJJLel5xo6cnQtkoDfMv9rvrQ_JIRaEw2lmLw_MHDM097Tn0fGnco_CVAnO74zdH9EnRnWcCeBOIrrCB1-91eK6iHO5O0BpRl4z64EUpCWV-ayHSGphC90fRhvcfQ0nRxTjwuKNQS3fPHz5B44g_06w7WxS9Z1M75SSe16nHmJmW3lV0K9PZL5yLI7H0xTdI8dsSHAoiAQijc_goZYdjPqpOdIzjBuDPt38fUhF8po3Gyld9hFDDuqN5vZ5iRNRTn2SNCE59gOi2X3wOhTWyK_FMkG3MUQ3FD_5eFBJPWdqznuVnEsQ7K6n6tx643bxpuU8D9_Os7DJO-FvmSk24uWGT3j_8a_-n_i_-DwOaQOfVADXCURZKYkP6KPrHaVh_Xt7XwOiQbSLAV5rQ1b0eKoiXZIEUjkBx6qhflA4fEsQuRAjBQxQzx23dPKY6c4WdoY41Rr0cTjMxJJOp57klMeeMjoLEFoCnrTK75M-_KXS1XuJB_z1USEP9P9T1tN1Jki7X1duST1BFR63bDMAylxu7rGL6XD_ppxD5MMsDqZvrGOgwG68D0Hl-sazMh_X_1GlyW7K-hsYgn6zkgeYJ-Pweq1AKuk-SG2g0oADu-hX4hdBhSlzL76mG2iExJyQ9SVzzoP9tOlb7mKPGiuQJ_J99-gq8xL5ZdMH4TXaueqCpP7FIp0YEzKZ395bYt-LG_vthOK3FlKpBykZyF75dbrifMEVOHF_YGI--tGV7i8dYnbFLrWeo-u3bUP-NlzAedFFUiVpUfUeU3KJ-p7BwwJoJwhiODIfeD2IWqy5deCOtRMPskDuybsYVBW_W0N2qY-IHKE3Ad2xUbXFgtaNzd8G64L_71H-WejFuVID1t7xtn3BiiK7pc8Hs76JoRDLQh04avf-9MYDulfirt",
+            "summary": []
+          },
+          {
+            "role": "assistant",
+            "content": "Checking.",
+            "phase": "commentary"
+          },
+          {
+            "type": "function_call",
+            "call_id": "call_0f9f5d1975864d8cb04dabc6d1d8de77",
+            "name": "lookup_weather",
+            "arguments": "{\"city\":\"Lisbon\"}"
+          },
+          {
+            "type": "function_call_output",
+            "call_id": "call_0f9f5d1975864d8cb04dabc6d1d8de77",
+            "output": "Weather in Lisbon: 18 C, light rain, wind 12 km/h."
+          },
+          {
+            "role": "assistant",
+            "content": "The smallest qualifying prime is 101, so the city is Lisbon, where it\u2019s 18 \u00b0C with light rain and winds of 12 km/h.",
+            "phase": "final_answer"
+          },
+          {
+            "role": "user",
+            "content": [
+              {
+                "type": "input_text",
+                "text": "Thanks. One word: is it raining there?"
+              }
+            ]
+          }
+        ],
+        "parallel_tool_calls": true,
+        "include": ["reasoning.encrypted_content"],
+        "prompt_cache_key": "mux-v1-live12-B4-1796752701899-03kf4w",
+        "truncation": "disabled",
+        "reasoning": {
+          "effort": "high",
+          "summary": "detailed"
+        },
+        "tools": [
+          {
+            "type": "function",
+            "name": "lookup_weather",
+            "description": "Look up the current weather for a city.",
+            "parameters": {
+              "type": "object",
+              "properties": {
+                "city": {
+                  "type": "string"
+                }
+              },
+              "required": ["city"],
+              "additionalProperties": false
+            },
+            "strict": false
+          }
+        ],
+        "tool_choice": "none"
+      },
+      "usage": {
+        "input_tokens": 8142,
+        "input_tokens_details": {
+          "cache_write_tokens": 52,
+          "cache_write_tokens_details": {
+            "ttl_12h_tokens": 0,
+            "ttl_30m_tokens": 52
+          },
+          "cached_tokens": 8015
+        },
+        "output_tokens": 6,
+        "output_tokens_details": {
+          "reasoning_tokens": 0
+        },
+        "total_tokens": 8148
+      }
+    }
+  ],
+  "allRuns": [
+    {
+      "chat": "A1",
+      "label": "turn1",
+      "refs": [],
+      "input_tokens": 7926,
+      "cached_tokens": 0,
+      "run": "out2"
+    },
+    {
+      "chat": "A1",
+      "label": "turn1",
+      "refs": ["rs_"],
+      "input_tokens": 8083,
+      "cached_tokens": 7923,
+      "run": "out2"
+    },
+    {
+      "chat": "A1",
+      "label": "step2-replay-inline",
+      "refs": [],
+      "input_tokens": 8083,
+      "cached_tokens": 8080,
+      "run": "out2"
+    },
+    {
+      "chat": "A1",
+      "label": "turn2-inline",
+      "refs": [],
+      "input_tokens": 8133,
+      "cached_tokens": 8008,
+      "run": "out2"
+    },
+    {
+      "chat": "B1",
+      "label": "turn1",
+      "refs": [],
+      "input_tokens": 7928,
+      "cached_tokens": 0,
+      "run": "out2"
+    },
+    {
+      "chat": "B1",
+      "label": "turn1",
+      "refs": ["rs_"],
+      "input_tokens": 8083,
+      "cached_tokens": 7925,
+      "run": "out2"
+    },
+    {
+      "chat": "B1",
+      "label": "step2-replay-reference",
+      "refs": ["rs_"],
+      "input_tokens": 8083,
+      "cached_tokens": 8080,
+      "run": "out2"
+    },
+    {
+      "chat": "B1",
+      "label": "turn2-reference",
+      "refs": ["rs_"],
+      "input_tokens": 8135,
+      "cached_tokens": 8008,
+      "run": "out2"
+    },
+    {
+      "chat": "A1",
+      "label": "turn1",
+      "refs": [],
+      "input_tokens": 7929,
+      "cached_tokens": 0,
+      "run": "out3"
+    },
+    {
+      "chat": "A1",
+      "label": "turn1",
+      "refs": ["rs_"],
+      "input_tokens": 8088,
+      "cached_tokens": 7926,
+      "run": "out3"
+    },
+    {
+      "chat": "A1",
+      "label": "step2-replay-inline",
+      "refs": [],
+      "input_tokens": 8088,
+      "cached_tokens": 8085,
+      "run": "out3"
+    },
+    {
+      "chat": "A1",
+      "label": "turn2-inline",
+      "refs": [],
+      "input_tokens": 8143,
+      "cached_tokens": 8013,
+      "run": "out3"
+    },
+    {
+      "chat": "B1",
+      "label": "turn1",
+      "refs": [],
+      "input_tokens": 7928,
+      "cached_tokens": 0,
+      "run": "out3"
+    },
+    {
+      "chat": "B1",
+      "label": "turn1",
+      "refs": ["rs_", "msg"],
+      "input_tokens": 8106,
+      "cached_tokens": 7925,
+      "run": "out3"
+    },
+    {
+      "chat": "B1",
+      "label": "step2-replay-reference",
+      "refs": ["rs_", "msg"],
+      "input_tokens": 8106,
+      "cached_tokens": 8103,
+      "run": "out3"
+    },
+    {
+      "chat": "B1",
+      "label": "turn2-reference",
+      "refs": ["rs_", "msg"],
+      "input_tokens": 8155,
+      "cached_tokens": 8031,
+      "run": "out3"
+    },
+    {
+      "chat": "A2",
+      "label": "turn1",
+      "refs": [],
+      "input_tokens": 7927,
+      "cached_tokens": 0,
+      "run": "out3"
+    },
+    {
+      "chat": "A2",
+      "label": "turn1",
+      "refs": ["rs_"],
+      "input_tokens": 8079,
+      "cached_tokens": 7924,
+      "run": "out3"
+    },
+    {
+      "chat": "A2",
+      "label": "step2-replay-inline",
+      "refs": [],
+      "input_tokens": 8079,
+      "cached_tokens": 8076,
+      "run": "out3"
+    },
+    {
+      "chat": "A2",
+      "label": "turn2-inline",
+      "refs": [],
+      "input_tokens": 8128,
+      "cached_tokens": 8004,
+      "run": "out3"
+    },
+    {
+      "chat": "B2",
+      "label": "turn1",
+      "refs": [],
+      "input_tokens": 7929,
+      "cached_tokens": 0,
+      "run": "out3"
+    },
+    {
+      "chat": "B2",
+      "label": "turn1",
+      "refs": ["rs_", "msg"],
+      "input_tokens": 8099,
+      "cached_tokens": 7926,
+      "run": "out3"
+    },
+    {
+      "chat": "B2",
+      "label": "step2-replay-reference",
+      "refs": ["rs_", "msg"],
+      "input_tokens": 8099,
+      "cached_tokens": 8096,
+      "run": "out3"
+    },
+    {
+      "chat": "B2",
+      "label": "turn2-reference",
+      "refs": ["rs_", "msg"],
+      "input_tokens": 8152,
+      "cached_tokens": 8024,
+      "run": "out3"
+    },
+    {
+      "chat": "A1",
+      "label": "turn1",
+      "refs": [],
+      "input_tokens": 7927,
+      "cached_tokens": 0,
+      "run": "out4"
+    },
+    {
+      "chat": "A1",
+      "label": "turn1",
+      "refs": ["rs_"],
+      "input_tokens": 8077,
+      "cached_tokens": 7924,
+      "run": "out4"
+    },
+    {
+      "chat": "A1",
+      "label": "step2-replay-inline",
+      "refs": [],
+      "input_tokens": 8077,
+      "cached_tokens": 8074,
+      "run": "out4"
+    },
+    {
+      "chat": "A1",
+      "label": "turn2-inline",
+      "refs": [],
+      "input_tokens": 8116,
+      "cached_tokens": 8002,
+      "run": "out4"
+    },
+    {
+      "chat": "A2",
+      "label": "turn1",
+      "refs": [],
+      "input_tokens": 7927,
+      "cached_tokens": 0,
+      "run": "out4"
+    },
+    {
+      "chat": "A2",
+      "label": "turn1",
+      "refs": ["rs_"],
+      "input_tokens": 8079,
+      "cached_tokens": 7924,
+      "run": "out4"
+    },
+    {
+      "chat": "A2",
+      "label": "step2-replay-inline",
+      "refs": [],
+      "input_tokens": 8079,
+      "cached_tokens": 8076,
+      "run": "out4"
+    },
+    {
+      "chat": "A2",
+      "label": "turn2-inline",
+      "refs": [],
+      "input_tokens": 8129,
+      "cached_tokens": 8004,
+      "run": "out4"
+    },
+    {
+      "chat": "A3",
+      "label": "turn1",
+      "refs": [],
+      "input_tokens": 7927,
+      "cached_tokens": 0,
+      "run": "out4"
+    },
+    {
+      "chat": "A3",
+      "label": "turn1",
+      "refs": ["rs_"],
+      "input_tokens": 8070,
+      "cached_tokens": 7924,
+      "run": "out4"
+    },
+    {
+      "chat": "A3",
+      "label": "step2-replay-inline",
+      "refs": [],
+      "input_tokens": 8070,
+      "cached_tokens": 8067,
+      "run": "out4"
+    },
+    {
+      "chat": "A3",
+      "label": "turn2-inline",
+      "refs": [],
+      "input_tokens": 8120,
+      "cached_tokens": 7995,
+      "run": "out4"
+    },
+    {
+      "chat": "A4",
+      "label": "turn1",
+      "refs": [],
+      "input_tokens": 7927,
+      "cached_tokens": 0,
+      "run": "out4"
+    },
+    {
+      "chat": "A4",
+      "label": "turn1",
+      "refs": ["rs_"],
+      "input_tokens": 8079,
+      "cached_tokens": 7924,
+      "run": "out4"
+    },
+    {
+      "chat": "A4",
+      "label": "step2-replay-inline",
+      "refs": [],
+      "input_tokens": 8079,
+      "cached_tokens": 8076,
+      "run": "out4"
+    },
+    {
+      "chat": "A4",
+      "label": "turn2-inline",
+      "refs": [],
+      "input_tokens": 8140,
+      "cached_tokens": 8004,
+      "run": "out4"
+    },
+    {
+      "chat": "B1",
+      "label": "turn1",
+      "refs": [],
+      "input_tokens": 7928,
+      "cached_tokens": 0,
+      "run": "out5"
+    },
+    {
+      "chat": "B1",
+      "label": "turn1",
+      "refs": ["rs_"],
+      "input_tokens": 8078,
+      "cached_tokens": 7925,
+      "run": "out5"
+    },
+    {
+      "chat": "B1",
+      "label": "step2-replay-inline",
+      "refs": [],
+      "input_tokens": 8078,
+      "cached_tokens": 8075,
+      "run": "out5"
+    },
+    {
+      "chat": "B1",
+      "label": "turn2-inline",
+      "refs": [],
+      "input_tokens": 8127,
+      "cached_tokens": 8003,
+      "run": "out5"
+    },
+    {
+      "chat": "B2",
+      "label": "turn1",
+      "refs": [],
+      "input_tokens": 7927,
+      "cached_tokens": 0,
+      "run": "out5"
+    },
+    {
+      "chat": "B2",
+      "label": "turn1",
+      "refs": ["rs_"],
+      "input_tokens": 8080,
+      "cached_tokens": 7924,
+      "run": "out5"
+    },
+    {
+      "chat": "B2",
+      "label": "step2-replay-inline",
+      "refs": [],
+      "input_tokens": 8080,
+      "cached_tokens": 8077,
+      "run": "out5"
+    },
+    {
+      "chat": "B2",
+      "label": "turn2-inline",
+      "refs": [],
+      "input_tokens": 8132,
+      "cached_tokens": 8005,
+      "run": "out5"
+    },
+    {
+      "chat": "B3",
+      "label": "turn1",
+      "refs": [],
+      "input_tokens": 7927,
+      "cached_tokens": 0,
+      "run": "out5"
+    },
+    {
+      "chat": "B3",
+      "label": "turn1",
+      "refs": ["rs_"],
+      "input_tokens": 8086,
+      "cached_tokens": 7924,
+      "run": "out5"
+    },
+    {
+      "chat": "B3",
+      "label": "step2-replay-inline",
+      "refs": [],
+      "input_tokens": 8086,
+      "cached_tokens": 8083,
+      "run": "out5"
+    },
+    {
+      "chat": "B3",
+      "label": "turn2-inline",
+      "refs": [],
+      "input_tokens": 8139,
+      "cached_tokens": 8011,
+      "run": "out5"
+    },
+    {
+      "chat": "B4",
+      "label": "turn1",
+      "refs": [],
+      "input_tokens": 7928,
+      "cached_tokens": 0,
+      "run": "out5"
+    },
+    {
+      "chat": "B4",
+      "label": "turn1",
+      "refs": ["rs_", "msg"],
+      "input_tokens": 8090,
+      "cached_tokens": 7925,
+      "run": "out5"
+    },
+    {
+      "chat": "B4",
+      "label": "step2-replay-inline",
+      "refs": [],
+      "input_tokens": 8090,
+      "cached_tokens": 8087,
+      "run": "out5"
+    },
+    {
+      "chat": "B4",
+      "label": "turn2-inline",
+      "refs": [],
+      "input_tokens": 8142,
+      "cached_tokens": 8015,
+      "run": "out5"
+    }
+  ]
+}

@@ -1078,6 +1078,29 @@ function withoutDirectCaller(block: Json): Json {
   return rest;
 }
 
+/**
+ * Decision 12 (normalization): an OpenAI Responses `item_reference` reads as the item it names,
+ * as the provider streamed it. Within a turn the AI SDK names a stored step's reasoning item and
+ * the message after it by reference; the rebuild sends them inline, without ids
+ * (reasoningProviderOptions.ts). A live check on 2026-12-08 showed the two render the same
+ * tokens: after a gpt-6.2-sol step sent its reasoning and message by reference (8090 input
+ * tokens), the same request sent inline read 8087 of them from that step's cache entry, as many
+ * as the reference form read (tests/fixtures/openai/item-reference-cache.json).
+ */
+export function readItemReferences(plan: Plan, entries: readonly Entry[]): Entry[] {
+  if (plan.wire !== "openai") return [...entries];
+  const items = new Map(
+    plan.turns.flatMap((turn) =>
+      [...turn.steps, ...(turn.partial ? [turn.partial] : [])].flatMap((step) =>
+        openaiItems(step).map((item) => [item.id, item.entry] as const)
+      )
+    )
+  );
+  return entries.map((entry) =>
+    entry.type === "item_reference" ? (items.get(String(entry.id)) ?? entry) : entry
+  );
+}
+
 /** The entries of one captured request body. */
 export function entriesOf(wire: Wire, body: unknown): Entry[] {
   if (!isRecord(body)) return [];
@@ -1596,30 +1619,11 @@ export function startEntries(plan: Plan, index: number): Entry[] {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Limits: what the code does today where it breaks a law in a way the maintainer decided on. One
-// function per class. A limit the maintainer decided to fix in a later change goes with that
-// change, which deletes its function and the call to it. A permanent limit, one no request can
-// avoid, says so in its function and cites its decision.
+// Limits: what the code does today where it breaks a law in a way the maintainer decided on, one
+// function per limit. No limit waits for a fix: each class the maintainer decided to fix deleted
+// its function and the call to it with its fix. What remains are the permanent limits D2 and D3,
+// which no request can avoid; each says so in its function and cites its decision.
 // ---------------------------------------------------------------------------------------------
-
-/**
- * Class 12 (limit). Within a turn, OpenAI Responses requests name earlier output items by
- * `item_reference`; the rebuild sends them inline. A reference reads as the item it names, as the
- * provider streamed it.
- */
-export function limitItemReferences(plan: Plan, entries: readonly Entry[]): Entry[] {
-  if (plan.wire !== "openai") return [...entries];
-  const items = new Map(
-    plan.turns.flatMap((turn) =>
-      [...turn.steps, ...(turn.partial ? [turn.partial] : [])].flatMap((step) =>
-        openaiItems(step).map((item) => [item.id, item.entry] as const)
-      )
-    )
-  );
-  return entries.map((entry) =>
-    entry.type === "item_reference" ? (items.get(String(entry.id)) ?? entry) : entry
-  );
-}
 
 /**
  * Class 1, D2 (permanent limit). Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-08
@@ -2166,7 +2170,7 @@ function checkRan(expected: Expected, seenValues: Seen, law: string): Verdict | 
 
 /** Entries a turn appended to its requests, in the form a rebuild owes them. */
 const inTurnForm = (plan: Plan, entries: readonly Entry[]): Entry[] =>
-  limitItemReferences(plan, entries);
+  readItemReferences(plan, entries);
 
 /** A request's entries: those it was rebuilt with, then those its turn appended. */
 const requestForm = (plan: Plan, entries: readonly Entry[], rebuilt: number): Entry[] => [
