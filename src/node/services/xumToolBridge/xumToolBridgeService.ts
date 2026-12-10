@@ -330,7 +330,9 @@ export class XumToolBridgeService {
         send(res, 409, { ok: false, error: { message: error.message } });
         return;
       }
-      send(res, 500, { ok: false, error: { message: getErrorMessage(error) } });
+      // A thrown non-Error could carry anything: the CLI gets a fixed message for it.
+      const message = error instanceof Error ? error.message : "the bridge operation failed";
+      send(res, 500, { ok: false, error: { message } });
     }
   }
 
@@ -344,7 +346,9 @@ export class XumToolBridgeService {
       );
     }
     const op = this.ops.get(target.op);
-    if (op === undefined) throw new BridgeRefusal(404, `unknown bridge operation: ${target.op}`);
+    if (typeof op !== "function") {
+      throw new BridgeRefusal(404, `unknown bridge operation: ${target.op}`);
+    }
     // Before the body is read: a CLI that dies while it sends must abort the operation too.
     const disconnected = new AbortController();
     res.once("close", () => {

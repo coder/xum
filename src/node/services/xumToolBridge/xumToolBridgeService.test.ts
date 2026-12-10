@@ -91,6 +91,22 @@ describe("XumToolBridgeService", () => {
     });
   });
 
+  test("an operation that throws answers 500: an Error's message, else a fixed message", async () => {
+    const { bridge } = createBridge({
+      broken: () => Promise.reject(new Error("the disk is gone")),
+      odd: () => Promise.reject({ secret: "kept on the host" }),
+    });
+    const grant = await openCall(bridge, "ws-a", "call-1");
+    expect(await post(grant, "broken")).toEqual({
+      status: 500,
+      body: { ok: false, error: { message: "the disk is gone" } },
+    });
+    const odd = await post(grant, "odd");
+    expect(odd.status).toBe(500);
+    expect(JSON.stringify(odd.body)).not.toContain("kept on the host");
+    expect((await post(grant, "toString")).status).toBe(404);
+  });
+
   test("a token reaches only its own workspace's bridge", async () => {
     const { bridge } = createBridge();
     const a = await openCall(bridge, "ws-a", "call-1");
