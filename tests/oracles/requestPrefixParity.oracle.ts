@@ -973,6 +973,9 @@ const STATES = {
   "direct: reasoning replay data of other types": direct("reasoning replay data of other types"),
   "direct: step boundaries out of order": direct("step boundaries out of order"),
   "direct: a tool part with its output redacted": direct("a tool part with its output redacted"),
+  "direct: an MCP Apps context record of other shapes": direct(
+    "an MCP Apps context record of other shapes"
+  ),
   // filterEmptyAssistantMessages drops it with no kept row before it to carry its notes to.
   "direct: an assistant row with nothing to send before every other row": (plan: Plan) =>
     plan.corrupt[0] === "an assistant row with nothing to send",
@@ -2363,6 +2366,13 @@ const CONSTRUCTED: readonly Construction[] = [
     name: "a direct build over a tool part with its output redacted",
     enters: ["direct: a tool part with its output redacted"],
     build: (generated) => chat(generated, { corrupt: ["a tool part with its output redacted"] }),
+  },
+  {
+    // recordedRequestContext keeps no block of another shape (isAfterBlock), so none is sent.
+    name: "a direct build over an MCP Apps context record of other shapes",
+    enters: ["direct: an MCP Apps context record of other shapes"],
+    build: (generated) =>
+      chat(generated, { corrupt: ["an MCP Apps context record of other shapes"] }),
   },
   {
     name: "a direct build over an assistant row with nothing to send before every other row",

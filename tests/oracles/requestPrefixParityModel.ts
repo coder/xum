@@ -276,9 +276,12 @@ export interface ChatHistory {
  * result that is missing or that mcpToModelOutput cannot read, tool inputs that are no object, a
  * removed image tool's result whose images and source are no records, reasoning replay data of
  * the wrong types, step boundaries out of order, a tool part in the `output-redacted` state,
- * which the part schema admits (DynamicToolPartRedactedSchema) and no current writer writes, and
- * an assistant row with nothing to send (no parts), which every writer puts after a user row:
- * placed before every other row, filterEmptyAssistantMessages drops it with no row before it.
+ * which the part schema admits (DynamicToolPartRedactedSchema) and no current writer writes, an
+ * assistant row with nothing to send (no parts), which every writer puts after a user row:
+ * placed before every other row, filterEmptyAssistantMessages drops it with no row before it,
+ * and a user row whose MCP Apps context record (MuxMetadata.mcpAppContext) holds blocks of other
+ * shapes (a null, a string, a text or count of the wrong type, a block without one of them),
+ * which recordedRequestContext reads from every row a request sends.
  */
 export const CORRUPT_ROWS = [
   "a user row without metadata",
@@ -291,6 +294,7 @@ export const CORRUPT_ROWS = [
   "step boundaries out of order",
   "a tool part with its output redacted",
   "an assistant row with nothing to send",
+  "an MCP Apps context record of other shapes",
 ] as const;
 export type CorruptRow = (typeof CORRUPT_ROWS)[number];
 

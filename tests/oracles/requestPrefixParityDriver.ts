@@ -900,6 +900,25 @@ const CORRUPT: Record<CorruptRow, () => Record<string, unknown>> = {
     metadata: { timestamp: 1 },
     parts: [],
   }),
+  "an MCP Apps context record of other shapes": () => ({
+    id: "corrupt-app-context",
+    role: "user",
+    metadata: {
+      timestamp: 1,
+      mcpAppContext: {
+        before: 7,
+        after: [
+          null,
+          "A block as a string.",
+          { text: 3, notes: 0 },
+          { text: "A count of the wrong type.", notes: "0" },
+          { text: "No count." },
+          { notes: 0 },
+        ],
+      },
+    },
+    parts: [{ type: "text", text: "A row whose MCP Apps context record has other shapes." }],
+  }),
 };
 
 /** Each message's tool blocks in order: `call <id>` for a tool call, `result <id>` for a result. */
