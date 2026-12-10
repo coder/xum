@@ -143,6 +143,15 @@ struct ChangesParserTests {
     }
 }
 
+extension ChangesParserTests {
+    @Test func aFileInBothTheStagedAndWorkingTreeDiffsIsListedOnce() {
+        let out = "BASE f7da711ca4\u{0}1\t0\ta.txt\u{0}2\t1\ta.txt\u{0}1\t1\tb.txt\u{0}UNTRACKED\u{0}"
+        let files = WorkspaceInfoStore.parseChanges(out).files
+        #expect(files.map(\.path) == ["a.txt", "b.txt"])
+        #expect(files.map(\.added) == [1, 1])
+    }
+}
+
 struct APIResultErrorTests {
     @Test(arguments: [
         (JSONValue.string("nope"), "nope"),

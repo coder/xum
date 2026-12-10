@@ -61,8 +61,11 @@ enum WorkspaceAction: Hashable {
         ].filter { !$0.isEmpty }
     }
 
+    /// A side chat has none: the web shows it as a bare chat pane (SideChatPanel), since its
+    /// checkout and lifecycle belong to its main chat and Fork would turn it into a workspace.
     static func groups(_ w: Workspace, surface: Surface, unread: Bool = false) -> [[WorkspaceAction]] {
-        switch surface {
+        if w.isSideChat { return [] }
+        return switch surface {
         case .list: groups(w, unread: unread)
         case .chat: groups(w, unread: nil)
         // Workspace info's More menu (docs/02 §10): copy, Fork, then Archive on its own.
@@ -168,8 +171,9 @@ extension AppModel {
 
     /// ArchivedWorkspaces.handleDelete: a plain `workspace.remove`, then the force dialog with
     /// what the server reported.
-    func delete(_ w: Workspace, _ options: WorkspaceActions.RemoveOptions = .init()) async {
-        guard let list else { return }
+    /// `list`: the workspace's server, when the request started before a server switch.
+    func delete(_ w: Workspace, _ options: WorkspaceActions.RemoveOptions = .init(), on list: WorkspaceListStore? = nil) async {
+        guard let list = list ?? self.list else { return }
         do {
             let r = try await list.actions.remove(w.id, options)
             if r.success {

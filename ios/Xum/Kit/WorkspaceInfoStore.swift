@@ -195,6 +195,8 @@ struct ChangedFile: Identifiable, Hashable, Sendable {
     var added: Int
     var removed: Int
     var untracked: Bool
+    /// A rename's old path.
+    var oldPath: String? = nil
 }
 
 /// The right-sidebar data of one workspace (desktop's Costs, Stats, Artifacts and Review tabs),
@@ -245,12 +247,15 @@ final class WorkspaceInfoStore {
     private(set) var timelineErrorKind: TimelineErrorKind?
 
     let workflows: WorkflowRunsStore
+    let reviewState: ReviewStateStore
     let goals: GoalStore
 
-    init(workspaceId: String, client: APIClient) {
+    init(workspaceId: String, client: APIClient, defaults: UserDefaults = .standard) {
         self.workspaceId = workspaceId
         self.client = client
+        self.defaults = defaults
         workflows = WorkflowRunsStore(workspaceId: workspaceId, client: client)
+        reviewState = ReviewStateStore(workspaceId: workspaceId, client: client)
         goals = GoalStore(workspaceId: workspaceId, client: client)
     }
 
@@ -487,7 +492,7 @@ final class WorkspaceInfoStore {
     /// Diff base (sets `$b`): the merge base with the project's review base when one is set (the
     /// desktop Review panel's `defaultBaseByProject`), else with origin's default branch
     /// (origin/HEAD, so `develop` or `master` trunks work), else origin/main, main or master, else
-    /// HEAD. Shared with the list's diff badges so both count the same changes.
+    /// HEAD. The list's diff badges count against it; the Changes tab follows the desktop's base picker.
     static func base(reviewBase: String?) -> String {
         let fallback = #"t=$(git symbolic-ref -q --short refs/remotes/origin/HEAD 2>/dev/null); b=$({ [ -n "$t" ] && git merge-base HEAD "$t"; } 2>/dev/null || git merge-base HEAD origin/main 2>/dev/null || git merge-base HEAD main 2>/dev/null || git merge-base HEAD master 2>/dev/null || git rev-parse HEAD)"#
         // A base that starts with "-" would reach git as an option, so it falls back instead.
@@ -506,10 +511,121 @@ final class WorkspaceInfoStore {
         return (config?["userPreferences"]?["review"]?["defaultBaseByProject"]?.object ?? [:]).compactMapValues(\.string)
     }
 
-    /// The workspace's project, for its review base; nil uses the automatic base.
+    /// The workspace's project, for its review base.
     var projectPath: String?
-    /// The review base the Changes list was loaded against, so a file's diff uses the same one.
-    private var reviewBase: String?
+    /// The trunk a sub-agent task was created from (`taskTrunkBranch`), which the desktop prefers
+    /// over the project default and the detected trunk.
+    var taskTrunkBranch: String?
+
+    // The desktop Review panel's base and filter (ReviewPanel.tsx): the workspace's own pick (kept
+    // on this device, as the desktop keeps it in local storage), else the project's default
+    // (`review.defaultBaseByProject`), else the detected trunk; `review.includeUncommitted` is global.
+    private let defaults: UserDefaults
+    private var baseKey: String { "review.diffBase.\(workspaceId)" }
+    private(set) var diffBase: String?
+    private(set) var projectBase: String?
+    private(set) var includeUncommitted = false
+    /// The suggested bases that exist in this checkout, for the picker.
+    private(set) var availableBases: [String] = []
+    /// What the Changes list was loaded against, so a file's diff uses the same.
+    private var loadedBase: (base: String, uncommitted: Bool)?
+
+    private func loadPreferences() async {
+        let config = try? await client.call("config/getConfig")
+        let prefs = config?["userPreferences"]?["review"]
+        includeUncommitted = prefs?["includeUncommitted"]?.bool ?? false
+        projectBase = projectPath.flatMap { prefs?["defaultBaseByProject"]?[$0]?.string }
+        if let picked = defaults.string(forKey: baseKey) {
+            diffBase = picked
+        } else if let trunk = Self.metadataBase(taskTrunkBranch) {
+            diffBase = trunk
+            defaults.set(trunk, forKey: baseKey)
+        } else if let projectBase {
+            diffBase = projectBase
+        } else if let projectPath {
+            // Persisted like the desktop's, so a later project default does not move this one; but
+            // only once the config has loaded, since a failed read may hide a project default.
+            // ReviewPanel rechecks the key too: a base picked during detection wins.
+            if let detected = try? await detectedBase(projectPath), defaults.string(forKey: baseKey) == nil {
+                diffBase = detected
+                if config != nil { defaults.set(detected, forKey: baseKey) }
+            }
+        }
+    }
+
+    /// ReviewPanel toMetadataDiffBase: the branch name, without a `refs/heads/` prefix.
+    static func metadataBase(_ trunk: String?) -> String? {
+        guard var t = trunk?.trimmingCharacters(in: .whitespacesAndNewlines), !t.isEmpty else { return nil }
+        if t.hasPrefix("refs/heads/") { t.removeFirst("refs/heads/".count) }
+        return t.isEmpty ? nil : t
+    }
+
+    /// The recommended trunk's origin copy when that ref exists, else the local branch.
+    private func detectedBase(_ projectPath: String) async throws -> String {
+        guard let trunk = try await client.call("projects/listBranches", ["projectPath": .string(projectPath)])["recommendedTrunk"]?.string,
+              !trunk.isEmpty else { return "origin/main" }
+        let existing = try? await existingRefs(["origin/" + trunk])
+        return existing?.isEmpty == false ? "origin/" + trunk : trunk
+    }
+
+    private func existingRefs(_ refs: [String]) async throws -> [String] {
+        let words = refs.map(Self.shellQuoted).joined(separator: " ")
+        let out = try await bash("for r in \(words); do git rev-parse --verify --quiet \"$r^{commit}\" >/dev/null && printf '%s\\n' \"$r\"; done; true")
+        return out.split(separator: "\n").map(String.init)
+    }
+
+    func loadBaseSuggestions() async {
+        let refs = ReviewDiff.suggestedBases.filter { $0 != "--staged" }
+        let found = (try? await existingRefs(refs)) ?? refs
+        availableBases = ReviewDiff.suggestedBases.filter { $0 == "--staged" || found.contains($0) }
+    }
+
+    func setDiffBase(_ base: String) async {
+        let base = base.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard ReviewDiff.isUsableBase(base) else { return }
+        defaults.set(base, forKey: baseKey)
+        diffBase = base
+        await loadChanges()
+    }
+
+    /// "Set as default" for the project: the desktop's `defaultBaseByProject` write.
+    func makeProjectDefault() async {
+        guard let projectPath, let diffBase else { return }
+        let call = SettingsCalls.preferences(["review": ["defaultBaseByProject": [projectPath: .string(diffBase)]]])
+        if (try? await client.call(call.procedure, call.body)) != nil { projectBase = diffBase }
+    }
+
+    /// A review preference write that failed, shown over the Changes list until the next write.
+    private(set) var preferenceError: String?
+
+    /// What the server said, when it said it in words: a JSON body yields only its string
+    /// `message` or `error`, never the body itself.
+    static func plainMessage(_ error: Error) -> String? {
+        let text: String?
+        switch error as? APIError {
+        case .http(_, let body)?:
+            if let json = JSONValue.parse(Data(body.utf8)) { text = json.string ?? json["message"]?.string ?? json["error"]?.string }
+            else { text = body.contains("<") ? nil : body }
+        case .rejected(let m)?, .transport(let m)?: text = m
+        default: text = nil
+        }
+        guard let t = text?.trimmingCharacters(in: .whitespacesAndNewlines), !t.isEmpty, t.count <= 200, !t.contains("\n"), !t.hasPrefix("{") else { return nil }
+        return t
+    }
+
+    /// The toggle moves only once the preference is saved: every refresh reads it back.
+    func setIncludeUncommitted(_ on: Bool) async {
+        let call = SettingsCalls.preference(["review", "includeUncommitted"], .bool(on))
+        do {
+            _ = try await client.call(call.procedure, call.body)
+        } catch {
+            preferenceError = "Could not save the uncommitted filter" + (Self.plainMessage(error).map { ": \($0)" } ?? ".")
+            return
+        }
+        preferenceError = nil
+        includeUncommitted = on
+        await loadChanges()
+    }
 
     private func bash(_ script: String) async throws -> String {
         let r = try await client.call("workspace/executeBash", ["workspaceId": .string(workspaceId), "script": .string(script),
@@ -532,11 +648,19 @@ final class WorkspaceInfoStore {
         changesLoad += 1
         let load = changesLoad
         do {
-            var base = reviewBase
-            if let projectPath { base = await Self.reviewBases(client)[projectPath] }
-            let out = try await bash(Self.base(reviewBase: base) + #"; printf 'BASE %s\0' "$b"; git diff --numstat -z "$b"; printf 'UNTRACKED\0'; git ls-files --others --exclude-standard -z | while IFS= read -r -d '' f; do printf '%s\0%s\0' "$(awk 'END {print NR}' "./$f" 2>/dev/null)" "$f"; done"#)
+            await loadPreferences()
+            let base = diffBase ?? "origin/main", uncommitted = includeUncommitted
+            guard ReviewDiff.isUsableBase(base) else { throw APIError.rejected("\(base) is not a usable diff base") }
+            let head = base == "HEAD" || base == "--staged"
+                ? "b=$(git rev-parse HEAD)" : "b=$(git merge-base \(Self.shellQuoted(base)) HEAD)"
+            // The desktop lists untracked files only where its diff reaches the working tree.
+            let untracked = uncommitted || base == "HEAD"
+                ? #" && git ls-files --others --exclude-standard -z | while IFS= read -r -d '' f; do printf '%s\0%s\0' "$(awk 'END {print NR}' "./$f" 2>/dev/null)" "$f"; done"# : ""
+            let out = try await bash(head + #" && printf 'BASE %s\0' "$b" && "#
+                                     + ReviewDiff.command(base: base, includeUncommitted: uncommitted, output: .numstat)
+                                     + #" && printf 'UNTRACKED\0'"# + untracked)
             guard load == changesLoad else { return }
-            reviewBase = base
+            loadedBase = (base, uncommitted)
             (changesBase, changes) = Self.parseChanges(out)
             changesError = nil
         } catch {
@@ -561,23 +685,39 @@ final class WorkspaceInfoStore {
         while let record = fields.popFirst(), record != "UNTRACKED" {
             let cols = record.split(separator: "\t", maxSplits: 2, omittingEmptySubsequences: false).map(String.init)
             guard cols.count == 3 else { continue }
-            var path = cols[2]
+            var path = cols[2], oldPath: String?
             if path.isEmpty {
-                _ = fields.popFirst()
+                oldPath = fields.popFirst()
                 path = fields.popFirst() ?? ""
             }
-            if !path.isEmpty { files.append(ChangedFile(path: path, added: Int(cols[0]) ?? 0, removed: Int(cols[1]) ?? 0, untracked: false)) }
+            if !path.isEmpty {
+                files.append(ChangedFile(path: path, added: Int(cols[0]) ?? 0, removed: Int(cols[1]) ?? 0, untracked: false,
+                                         oldPath: oldPath.flatMap { $0.isEmpty || $0 == path ? nil : $0 }))
+            }
         }
         while let lines = fields.popFirst(), let path = fields.popFirst() {
             if !path.isEmpty { files.append(ChangedFile(path: path, added: Int(lines) ?? 0, removed: 0, untracked: true)) }
         }
-        return (base, files)
+        // `--staged` with uncommitted changes lists a file once per diff; the desktop's
+        // buildFileTree keeps its first record.
+        var seen = Set<String>()
+        return (base, files.filter { seen.insert($0.path).inserted })
     }
 
     func diff(_ file: ChangedFile) async throws -> String {
         let quoted = Self.shellQuoted(file.path)
         if file.untracked { return try await bash("git diff --no-index -- /dev/null \(quoted); true") }
-        return try await bash(Self.base(reviewBase: reviewBase) + "; git diff \"$b\" -- \(quoted)")
+        let loaded = loadedBase ?? (diffBase ?? "origin/main", includeUncommitted)
+        let paths = [file.oldPath, file.path].compactMap { $0 }
+        let out = try await bash(ReviewDiff.command(base: loaded.base, includeUncommitted: loaded.uncommitted, output: .patch, paths: paths))
+        return Self.webFileDiff(out)
+    }
+
+    /// The desktop's Review panel parses one executeBash output of every file, which ends without
+    /// the final newline; hunk ids (read marks) hash every line, so no file's diff keeps it, the
+    /// last one included. A git patch line is never empty, so this drops nothing else.
+    static func webFileDiff(_ out: String) -> String {
+        out.hasSuffix("\n") ? String(out.dropLast()) : out
     }
 
     // MARK: - Branches (git, like the desktop BranchSelector)

@@ -242,6 +242,7 @@ extension DemoServer {
             return .success(["name": .string(Self.workspaceName()), "title": .string(Self.title(from: message)), "modelUsed": "demo"])
         case "workspace/createScratch": return createScratch(body)
         case "workspace/fork": return fork(body)
+        case "workspace/createSideChat": return createSideChat(body)
         case "workspace/updateTitle":
             guard let title = body?["title"]?.string, !title.isEmpty else { return .badRequest }
             return edit(id) { $0.setting("title", .string(title)).setting("pendingAutoTitle", orRemoving: nil) }
@@ -409,6 +410,24 @@ extension DemoServer {
         return add(metadata, history: history, reply: ["projectPath": metadata["projectPath"] ?? .null])
     }
 
+    /// `workspace.createSideChat`: a hidden copy of the chat that shares its checkout.
+    private func createSideChat(_ body: JSONValue?) -> Reply {
+        guard let parentId = body?["parentWorkspaceId"]?.string else { return .badRequest }
+        guard var metadata = state.workspace(parentId)?.object else { return Self.workspaceNotFound }
+        if metadata["sideChatParentWorkspaceId"] != nil { return .failure("Side chats cannot be nested. Press Esc to return to the main chat first.") }
+        if metadata["kind"]?.string == "scratch" { return .failure("Side chats are not supported in scratch chats yet.") }
+        let id = Self.workspaceId()
+        metadata["id"] = .string(id)
+        metadata["name"] = .string("side-\(id)")
+        metadata["title"] = "New chat"
+        metadata["pendingAutoTitle"] = true
+        metadata["createdAt"] = .string(Self.nowISO())
+        metadata["taskIsolation"] = "none"
+        metadata["sideChatParentWorkspaceId"] = .string(parentId)
+        for key in ["pinnedAt", "archivedAt", "unarchivedAt", "forkFamilyBaseName"] { metadata[key] = nil }
+        return add(metadata, history: state.histories[parentId] ?? [])
+    }
+
     private func regenerateTitle(_ id: String?) -> Reply {
         guard let id, state.workspace(id) != nil else { return Self.workspaceNotFound }
         let first = (state.histories[id] ?? []).first { $0["role"]?.string == "user" }
@@ -527,8 +546,11 @@ extension DemoServer {
                 + untracked.flatMap { ["\(count($0, "added"))", $0["path"]?.string ?? ""] }
             return ran(records.map { $0 + "\0" }.joined())
         }
-        if script.contains("git diff --no-index") || script.contains(#"git diff "$b" -- "#) {
-            let file = files.first { script.hasSuffix("'\($0["path"]?.string ?? "")'") || script.contains("'\($0["path"]?.string ?? "")';") }
+        if script.contains("git diff --no-index") || script.contains(" -M -- ") {
+            let file = files.first { f in
+                let quoted = "'\(f["path"]?.string ?? "")'"
+                return script.hasSuffix(quoted) || script.contains(quoted + ";")
+            }
             return ran(file?["diff"]?.string ?? "")
         }
         if script.contains("git diff --numstat") {
