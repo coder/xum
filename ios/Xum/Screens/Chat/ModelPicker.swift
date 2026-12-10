@@ -16,11 +16,29 @@ struct ModelPicker: View {
     var autoActive: Bool = false
     var onPickAuto: (() -> Void)? = nil
 
+    /// Nil hides the speed rows: this model's route cannot send a premium tier.
+    var onPickSpeed: ((String) -> Void)? = nil
+    /// Whether this route sends Ultrafast as well as Fast.
+    var ultrafast = false
+    /// The tier the chat shows: its own pick, else the provider's preference.
+    var shownTier: String? = nil
+
     @State private var query = ""
     @State private var showAll = false
+    // The popover hugs its content up to the 480 pt cap: a fixed 480 pt once pushed the pinned
+    // speed rows' lower halves past the popover's bottom edge, where taps missed.
+    @State private var searchHeight: CGFloat = 0
+    @State private var listHeight: CGFloat = 0
+    @State private var controlsHeight: CGFloat = 0
 
     private var shownCatalog: [String] { showAll ? catalog + hidden : catalog }
     private var matchingModels: [String] { ModelCatalog.filtered(shownCatalog, query: query) }
+
+    /// Content height once measured; 0 before the first layout keeps today's 480 pt first frame.
+    private var fittedHeight: CGFloat {
+        let content = searchHeight + listHeight + controlsHeight
+        return content > 0 ? min(480, content) : 480
+    }
 
     /// One row of the picker's list in display order: the Auto entry pinned above the models while
     /// the routing experiment is on, then the models. `selected` is the checkmark the user sees.
@@ -40,9 +58,11 @@ struct ModelPicker: View {
         VStack(spacing: 0) {
             searchField
                 .padding(.init(top: 12, leading: 12, bottom: 8, trailing: 12))
+                .onHeightChange { searchHeight = $0 }
             ScrollViewReader { proxy in
                 ScrollView {
                     list
+                        .onHeightChange { listHeight = $0 }
                 }
                 .scrollDismissesKeyboard(.immediately)
                 .onAppear { proxy.scrollTo(modelId, anchor: .center) }
@@ -52,9 +72,15 @@ struct ModelPicker: View {
                     Text("No matching models").textStyle(.callout).foregroundStyle(XumColor.contentSecondary)
                 }
             }
-            ThinkingControl(modelId: modelId, thinking: $thinking)
+            VStack(spacing: 0) {
+                ThinkingControl(modelId: modelId, thinking: $thinking)
+                if let onPickSpeed {
+                    SpeedControl(ultrafast: ultrafast, shownTier: shownTier, onPick: onPickSpeed)
+                }
+            }
+            .onHeightChange { controlsHeight = $0 }
         }
-        .frame(width: 340, height: 480)
+        .frame(width: 340, height: fittedHeight)
     }
 
     private var searchField: some View {
@@ -217,5 +243,57 @@ struct ThinkingControl: View {
         .padding(16)
         .frame(maxWidth: .infinity, alignment: .leading)
         .overlay(alignment: .top) { Divider() }
+    }
+}
+
+/// The composer's speed rows (ThinkingSelector.tsx's Fast and Ultrafast): the chat's own pick
+/// with the provider's preference filled in, and tapping the shown tier again turns speed off.
+/// A pick keeps the popover open, like a model pick does for Thinking.
+struct SpeedControl: View {
+    let ultrafast: Bool
+    let shownTier: String?
+    let onPick: (String) -> Void
+
+    private func row(_ title: String, detail: String, tier: String) -> some View {
+        let selected = shownTier == tier
+        return Button {
+            onPick(tier)
+        } label: {
+            HStack(spacing: 10) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(title).textStyle(.rowTitle).foregroundStyle(XumColor.contentPrimary).lineLimit(1)
+                    Text(detail).textStyle(.caption).foregroundStyle(XumColor.contentSecondary).lineLimit(1)
+                }
+                Spacer(minLength: 8)
+                Image(systemName: "checkmark")
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(XumColor.contentPrimary)
+                    .opacity(selected ? 1 : 0)
+                    .accessibilityHidden(true)
+            }
+            .padding(.horizontal, 16)
+            .frame(minHeight: 44)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            row("Fast mode", detail: "Faster responses at higher cost", tier: "priority")
+            if ultrafast {
+                Divider().padding(.leading, 16)
+                row("Ultrafast mode", detail: "Fastest responses, highest cost", tier: "ultrafast")
+            }
+        }
+        .overlay(alignment: .top) { Divider() }
+    }
+}
+
+private extension View {
+    /// Reports the view's laid-out height to the popover's fit-to-content height.
+    func onHeightChange(_ action: @escaping (CGFloat) -> Void) -> some View {
+        onGeometryChange(for: CGFloat.self, of: { $0.size.height }, action: action)
     }
 }

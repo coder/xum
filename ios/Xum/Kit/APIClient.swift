@@ -237,7 +237,8 @@ struct APIClient: Sendable {
         return (id, authorize)
     }
 
-    private func sender(_ base: @escaping @Sendable (URLRequest) async throws -> (Data, URLResponse))
+    /// Wraps `base` in the Coder gate of a Coder-hosted server, as every call here is.
+    func sender(_ base: @escaping @Sendable (URLRequest) async throws -> (Data, URLResponse))
         -> @Sendable (URLRequest) async throws -> (Data, URLResponse) {
         guard let coder else { return base }
         return { try await coder.send($0, via: base) }
@@ -285,7 +286,9 @@ struct APIClient: Sendable {
     /// Subscription: yields each SSE `data:` payload as JSON. Ends when the server closes the
     /// stream or the consuming task is cancelled. `opened` runs once the server accepted it,
     /// before any event is read.
+    /// `buffering` bounds the events waiting for a slow consumer; the default keeps them all.
     func subscribe(_ procedure: String, _ body: JSONValue? = nil,
+                   buffering: AsyncThrowingStream<JSONValue, Error>.Continuation.BufferingPolicy = .unbounded,
                    opened: (@MainActor @Sendable () async -> Void)? = nil) -> AsyncThrowingStream<JSONValue, Error> {
         let req = request(procedure, body: body, stream: true)
         let session = Self.streamSession
@@ -298,7 +301,7 @@ struct APIClient: Sendable {
         }
         let onUnauthorized = onUnauthorized
         let onTransportFailure = onTransportFailure
-        return AsyncThrowingStream { continuation in
+        return AsyncThrowingStream(bufferingPolicy: buffering) { continuation in
             // Off the main actor: with several chats streaming, reading and decoding every SSE
             // line there competed with rendering.
             let task = Task.detached {

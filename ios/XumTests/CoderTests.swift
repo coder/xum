@@ -154,6 +154,17 @@ struct CoderGateTests {
         #expect(sent.url?.absoluteString.contains("coder-tok") == false)
     }
 
+    /// Calls that read a `{success: false}` body (project and workspace removal) go through the
+    /// gate too, or a Coder-hosted server sends them to its sign-in page.
+    @Test func resultCallsCarryTheCoderToken() async throws {
+        let log = Log()
+        var client = APIClient(baseURL: appURL, credential: nil,
+                               transport: HTTPTransport { req in log.add(req); return answer(req, 200, #"{"success":true}"#) })
+        client.coder = gate()
+        _ = try await WorkspaceActions(client: client).callResult("projects/remove", ["projectPath": "/srv/app"])
+        #expect(log.requests.first?.value(forHTTPHeaderField: CoderGate.header) == "coder-tok")
+    }
+
     @Test(arguments: [
         (303, ["Location": authRedirect], "", CoderGate.Answer.signInNeeded),
         (307, ["Location": "/login?redirect=%2F%40alice%2Fdev.main%2Fapps%2Fxum%2F"], "", .signInNeeded),

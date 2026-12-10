@@ -79,6 +79,8 @@ struct ChatMessage: Identifiable, Hashable, Sendable {
     var refineStagedSetHash: String?
     /// What Edit puts back in the composer; nil for a row that cannot be edited.
     var editText: String?
+    /// Review notes the message carries (`muxMetadata.reviews`), shown as cards, not as its text.
+    var reviews: [JSONValue] = []
 
     var text: String {
         parts.compactMap { if case .text(_, let t) = $0 { return t }; return nil }.joined()
@@ -127,7 +129,8 @@ struct QueuedMessage: Equatable, Sendable {
     var id: String
     var text: String
     var fileParts: [FilePart]
-    var reviewCount: Int
+    /// ReviewNoteData, as sent: Edit puts them back in the composer.
+    var reviews: [JSONValue]
     var sendIds: [String]
     var dispatchMode: DispatchMode
     var isCompaction: Bool
@@ -141,7 +144,7 @@ struct QueuedMessage: Equatable, Sendable {
         guard !texts.isEmpty || !parts.isEmpty || !reviews.isEmpty else { return nil }
         text = ev["displayText"]?.string ?? ""
         fileParts = parts
-        reviewCount = reviews.count
+        self.reviews = reviews
         sendIds = (ev["sendIds"]?.array ?? []).compactMap(\.string)
         dispatchMode = DispatchMode(rawValue: ev["queueDispatchMode"]?.string ?? "") ?? .toolEnd
         isCompaction = ev["hasCompactionRequest"]?.bool == true
@@ -156,7 +159,7 @@ struct QueuedMessage: Equatable, Sendable {
 
     /// What the card shows: review blocks are left out when the message carries reviews.
     var preview: String {
-        let shown = reviewCount > 0
+        let shown = !reviews.isEmpty
             ? text.replacing(/<review>[\s\S]*?<\/review>\s*/, with: "").replacing(/<artifact_annotation\b[^>]*>[\s\S]*?<\/artifact_annotation>\s*/, with: "")
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             : text
@@ -949,7 +952,8 @@ final class ChatStore {
             if m.isPartial || m.failure != nil, caughtUp, id != streamingMessageId { m.parts = Self.interruptingRunningTools(m.parts) }
         }
         m.answersQuestionIds = answered
-m.muxMetadata = meta?["muxMetadata"]
+        if role == .user { m.reviews = meta?["muxMetadata"]?["reviews"]?.array ?? [] }
+        m.muxMetadata = meta?["muxMetadata"]
         if muxType == "refine-summary", let hash = meta?["muxMetadata"]?["stagedSetHash"]?.string, !hash.isEmpty { m.refineStagedSetHash = hash }
         if !isCompactionRequest { m.special = SpecialMessage.classify(role: roleS, text: m.text, meta: meta) }
         if role == .assistant, let ctx = meta?["contextUsage"]?["inputTokens"]?.int { contextTokens = ctx }
@@ -966,7 +970,7 @@ m.muxMetadata = meta?["muxMetadata"]
         if role == .user, m.special == nil, m.compaction == nil, m.historySequence != nil, muxType != "plan-review",
            !(m.text.hasPrefix("<local-command-stdout>") && m.text.hasSuffix("</local-command-stdout>")) {
             let raw = muxType == "normal" || muxType == "agent-skill" ? meta?["muxMetadata"]?["rawCommand"]?.string : nil
-            m.editText = raw ?? m.text
+            m.editText = raw ?? ReviewNote.typedText(m.text, reviews: m.reviews)
         }
         return m
     }
@@ -1103,9 +1107,18 @@ m.muxMetadata = meta?["muxMetadata"]
     /// message's `<attached-files>` notice); `dispatch` is the web's "Send after turn" choice
     /// while a turn runs (the default, after step, sends no mode).
     /// `message` and `metadata` replace the text and the `normal` metadata for a skill invocation.
+    /// `reviews` (ReviewNoteData) go before the text and in the metadata, as the web sends them.
+    /// True when the send was taken. `settled` learns, later, whether the backend took it too
+    /// (the web's point for checking the sent reviews: a refused send's text comes back, so must
+    /// they); a send that starts a turn is answered only when the turn ends, so the composer
+    /// does not wait for it.
+    @discardableResult
     func send(_ text: String, message: String? = nil, metadata: JSONValue? = nil, attachments: [DraftAttachment] = [],
-              model: String, agentId: String, thinking: ThinkingLevel?, dispatch: QueuedMessage.DispatchMode = .toolEnd,
-              oneShot: SlashCommands.OneShot? = nil, selection: [String: JSONValue] = [:]) async throws {
+reviews: [JSONValue] = [], model: String, agentId: String, thinking: ThinkingLevel?,
+              dispatch: QueuedMessage.DispatchMode = .toolEnd, oneShot: SlashCommands.OneShot? = nil,
+              selection: [String: JSONValue] = [:], aiSelectionIntent: JSONValue? = nil,
+              taken: (@MainActor () -> Void)? = nil,
+              settled: (@MainActor (Bool) async -> Void)? = nil) async throws -> Bool {
         // prepareMessagePayload.ts: a one-shot pins the model and/or level for this turn only.
         let model = oneShot?.model ?? model
         let thinking = oneShot?.thinking?.resolve(for: model) ?? thinking
@@ -1123,13 +1136,26 @@ m.muxMetadata = meta?["muxMetadata"]
             options["skipAiSettingsPersistence"] = true
             if oneShot.model != nil { options["autoModelRouting"] = false }
             if oneShot.thinking != nil { options["autoThinkingLevel"] = false }
+        } else if let aiSelectionIntent {
+            // aiSelectionIntent.ts: deliberate picks ride the send so the backend pins them
+            // on agent-task workspaces; a one-shot does not persist settings, so it skips it.
+            options["aiSelectionIntent"] = aiSelectionIntent
+        }
+        let authored = StagedAttachmentNotice.append(message ?? oneShot?.message ?? ComposerDraft.messageText(text), attachments)
+        if !reviews.isEmpty {
+            meta["reviews"] = .array(reviews)
+            options["authoredText"] = .string(authored)
         }
         options["muxMetadata"] = .object(meta)
         let parts = attachments.compactMap(\.filePart)
         // An edit without fileParts keeps the original message's files: one that removed them all says so.
         if !parts.isEmpty || editing != nil { options["fileParts"] = .array(parts.map(\.json)) }
-        let sent = StagedAttachmentNotice.append(message ?? oneShot?.message ?? ComposerDraft.messageText(text), attachments)
-        if let editing { return await sendEdit(editing, message: sent, options: options) }
+        let sent = ReviewNote.message(reviews, text: authored)
+        if let editing {
+            let ok = await sendEdit(editing, message: sent, options: options, taken: taken)
+            if ok, let settled { await settled(true) }
+            return ok
+        }
         if dispatch == .turnEnd { options["queueDispatchMode"] = .string(dispatch.rawValue) }
         let startsTurn = !isStreaming
         if startsTurn { beginStartingTurn() }
@@ -1137,14 +1163,20 @@ m.muxMetadata = meta?["muxMetadata"]
         do {
             // A send while a turn runs is queued: the queued dock shows it, not the transcript.
             let id = try await draft.send(text: text, message: sent, attachments: attachments, options: options) { sendId in
+                taken?()
                 guard startsTurn else { return }
                 shownId = sendId
-                sendingMessages.append(ChatMessage(id: "sending." + sendId, role: .user, parts: [.text(id: "text", sent)],
-                                                   timestamp: Date(), files: parts.map(AttachedFile.init), sendingId: sendId))
+                var row = ChatMessage(id: "sending." + sendId, role: .user, parts: [.text(id: "text", sent)],
+                                      timestamp: Date(), files: parts.map(AttachedFile.init), sendingId: sendId)
+                row.reviews = reviews
+                sendingMessages.append(row)
             }
             if startsTurn, startingTurn {
                 if let id { startingSendId = id } else { endStartingTurn() }
             }
+            guard let id else { return false }
+            if let settled { Task { [draft] in await settled(await draft.accepted(id)) } }
+            return true
         } catch {
             if let shownId { dropSending([shownId]) }
             if startsTurn, startingTurn { endStartingTurn() }
@@ -1234,6 +1266,9 @@ m.muxMetadata = meta?["muxMetadata"]
         /// The composer's draft from before the edit, back after the send or Cancel.
         let preEditText: String
         let preEditAttachments: [DraftAttachment]
+        /// The message's review notes (ReviewNoteData), sent again with the edit unless removed,
+        /// as the web's edit draft keeps them; the Changes tab's attached notes wait meanwhile.
+        var reviews: [JSONValue] = []
     }
 
     private(set) var editing: MessageEdit?
@@ -1260,7 +1295,8 @@ m.muxMetadata = meta?["muxMetadata"]
         // Switching to another message keeps the draft from before the first edit.
         editing = MessageEdit(messageId: m.id, historySequence: seq, precondition: precondition, crossesBoundary: crossesBoundary,
                               preEditText: editing?.preEditText ?? draft.text,
-                              preEditAttachments: editing?.preEditAttachments ?? draft.visibleAttachments)
+                              preEditAttachments: editing?.preEditAttachments ?? draft.visibleAttachments,
+                              reviews: m.reviews)
         let shown = StagedAttachmentNotice.parse(text)
         draft.setText(shown.text)
         draft.setAttachments(m.files.compactMap(\.filePart).map { DraftAttachment(filePart: $0) } + shown.attachments)
@@ -1275,6 +1311,11 @@ m.muxMetadata = meta?["muxMetadata"]
         }
     }
 
+    func removeEditReview(at index: Int) {
+        guard editing?.reviews.indices.contains(index) == true else { return }
+        editing?.reviews.remove(at: index)
+    }
+
     func cancelEdit() {
         guard let e = editing, !editSending else { return }
         editing = nil
@@ -1285,8 +1326,9 @@ m.muxMetadata = meta?["muxMetadata"]
     /// The edit send goes straight to `sendMessage`, not through the draft's pending sends (which
     /// do not carry an edit, see ComposerDraft.send): the composer gives its text back on any
     /// refusal. A `history-changed` one keeps the edit open and re-reads the transcript.
-    private func sendEdit(_ e: MessageEdit, message: String, options: [String: JSONValue]) async {
-        guard let precondition = e.precondition else { return report(HistoryEdit.historyChanged) }
+    @discardableResult
+    private func sendEdit(_ e: MessageEdit, message: String, options: [String: JSONValue], taken: (@MainActor () -> Void)? = nil) async -> Bool {
+        guard let precondition = e.precondition else { report(HistoryEdit.historyChanged); return false }
         editSending = true
         defer { editSending = false }
         // Dismissed while it sends (the web's optimisticallyDismissedEditId): the request lasts
@@ -1295,6 +1337,7 @@ m.muxMetadata = meta?["muxMetadata"]
         let typed = draft.text, attached = draft.visibleAttachments
         draft.setText("")
         draft.setAttachments([])
+        taken?()
         let sendId = UUID().uuidString.lowercased()
         var options = options
         options["sendId"] = .string(sendId)
@@ -1316,7 +1359,7 @@ m.muxMetadata = meta?["muxMetadata"]
             notSent = nil
             draft.setText(ComposerDraft.join(e.preEditText, draft.text))
             draft.setAttachments(e.preEditAttachments + draft.visibleAttachments)
-            return
+            return true
         }
         editing = e
         draft.setText(ComposerDraft.join(typed, draft.text))
@@ -1328,6 +1371,7 @@ m.muxMetadata = meta?["muxMetadata"]
         } else {
             reportNotSent(refusal, sendId: sendId)
         }
+        return false
     }
 
     private func sendAccepted(_ sendId: String) async -> Bool {
@@ -1388,7 +1432,41 @@ m.muxMetadata = meta?["muxMetadata"]
             queuedActionError = (q.id, failure.localizedDescription)
             return
         }
-        draft.restoreQueued(text: q.text, fileParts: q.fileParts, sendIds: q.sendIds)
+        // The queue shows the sent text, review blocks included; the notes come back as notes.
+        draft.restoreQueued(text: ReviewNote.typedText(q.text, reviews: q.reviews), fileParts: q.fileParts, sendIds: q.sendIds)
+        // restoreDraft's setDraftReviews: the queued notes were checked when sent, so they come
+        // back as the composer's own until the next send takes them.
+        // An empty list too: nil would let the notes attached meanwhile ride along.
+        restoredReviews = q.reviews
+    }
+
+    /// The web's draftReviews override: a taken-back queued message's notes, which the composer
+    /// shows and sends instead of the attached ones. Nil: the attached notes.
+    private(set) var restoredReviews: [JSONValue]?
+
+    func removeRestoredReview(at index: Int) {
+        guard restoredReviews?.indices.contains(index) == true else { return }
+        // An empty override stays until the send: nil would let the attached notes take its place.
+        restoredReviews?.remove(at: index)
+    }
+
+    /// Notes a send took that the backend has not taken yet: left out of the composer and the
+    /// next send, so it does not carry them again, and back if the send is refused.
+    private(set) var heldReviewIds: Set<String> = []
+    private var heldRestoredReviews: [JSONValue]?
+
+    func holdReviews(_ ids: [String], restored: Bool) {
+        heldReviewIds.formUnion(ids)
+        guard restored else { return }
+        heldRestoredReviews = restoredReviews
+        restoredReviews = nil
+    }
+
+    func releaseReviews(_ ids: [String], restored: Bool, refused: Bool) {
+        heldReviewIds.subtract(ids)
+        guard restored else { return }
+        if refused, restoredReviews == nil { restoredReviews = heldRestoredReviews }
+        heldRestoredReviews = nil
     }
 
     /// Remove: the queue is cleared and its text is dropped. The web offers only Edit, which makes
@@ -1710,6 +1788,15 @@ m.muxMetadata = meta?["muxMetadata"]
             commandSheet = .llmRequest(snapshot)
         } catch {
             lastError = error.localizedDescription
+        }
+    }
+
+    /// A speed change while a turn runs nudges that turn (setWorkspaceServiceTier's IPC, best
+    /// effort): a failure must not surface and must not discard the next-send pick.
+    func setActiveTurnServiceTier(_ tier: String) {
+        Task { [workspaceId, call] in
+            _ = try? await call("workspace/setActiveTurnServiceTier",
+                                ["workspaceId": .string(workspaceId), "serviceTier": .string(tier)])
         }
     }
 
