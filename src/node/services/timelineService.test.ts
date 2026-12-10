@@ -252,6 +252,36 @@ describe("TimelineService", () => {
     expect(preview).toEqual({ role: "assistant", textExcerpt: "Investigate retry backoff" });
   });
 
+  test("previews a bash anchor with its name in every stored input shape", async () => {
+    const inputs = [
+      [{ command: "bun test", description: "Run tests", async_after_ms: 0 }, "Run tests"],
+      [{ script: "bun run dev", display_name: "Dev Server" }, "Dev Server"],
+      [{ command: "pwd" }, "pwd"],
+    ] as const;
+    for (const [index, [input]] of inputs.entries()) {
+      await historyService.appendToHistory(WORKSPACE_ID, {
+        id: `assistant-bash-${index}`,
+        role: "assistant",
+        parts: [
+          {
+            type: "dynamic-tool",
+            toolCallId: `bash-${index}`,
+            toolName: "bash",
+            state: "output-available",
+            input,
+            output: { success: true, output: "", exitCode: 0, wall_duration_ms: 1 },
+          },
+        ],
+        metadata: {},
+      });
+    }
+
+    for (const [index, [, name]] of inputs.entries()) {
+      const preview = await service.previewAnchor(WORKSPACE_ID, { toolCallId: `bash-${index}` });
+      expect(preview).toEqual({ role: "assistant", textExcerpt: name });
+    }
+  });
+
   test("rejects an invalid draft without consuming a sequence number", async () => {
     service.record(WORKSPACE_ID, {
       kind: "turn.user",
