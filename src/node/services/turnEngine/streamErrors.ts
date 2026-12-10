@@ -13,6 +13,7 @@ import {
   type LanguageModel,
 } from "ai";
 import type { SendMessageError, StreamErrorType } from "@/common/types/errors";
+import { isFirstPartyAnthropicBaseUrl } from "@/common/utils/ai/anthropicFastMode";
 import { normalizeToCanonical } from "@/common/utils/ai/models";
 import { getErrorMessage } from "@/common/utils/errors";
 import { classify429Capacity } from "@/common/utils/errors/classify429Capacity";
@@ -136,14 +137,20 @@ function isRequestRejectionStatus(statusCode: number | undefined): boolean {
   );
 }
 
-/** Whether the failure is a rejection of a request that sent Anthropic `speed: "fast"`. */
+/**
+ * Whether the failure is a rejection of a request that sent Anthropic `speed: "fast"` and may
+ * be about it. Any other endpoint's rejection may be (a proxy's error need not name the field);
+ * the Claude API names Fast mode when it is the cause, so its other rejections are not.
+ */
 function isRejectedFastModeRequest(error: unknown): boolean {
   const failures = RetryError.isInstance(error) ? error.errors : [error];
   return failures.some(
     (failure) =>
       APICallError.isInstance(failure) &&
       isRequestRejectionStatus(failure.statusCode) &&
-      (failure.requestBodyValues as { speed?: unknown } | undefined)?.speed === "fast"
+      (failure.requestBodyValues as { speed?: unknown } | undefined)?.speed === "fast" &&
+      (!isFirstPartyAnthropicBaseUrl(failure.url) ||
+        /\bspeed\b|fast[\s_-]?mode/i.test(`${failure.message} ${failure.responseBody ?? ""}`))
   );
 }
 

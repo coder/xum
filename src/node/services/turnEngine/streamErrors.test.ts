@@ -444,6 +444,20 @@ describe("describeProviderStreamError", () => {
     for (const errorType of ["context_exceeded", "model_not_found", "quota"] as const) {
       expect(described(rejected(400, "fast"), errorType)).not.toContain(FAST_MODE_REJECTED_HINT);
     }
+    // The Claude API names Fast mode when it is the cause, so its other rejections (an empty
+    // text block, a bad tool schema) do not point at Fast mode.
+    const firstParty = (message: string) =>
+      new APICallError({
+        message,
+        url: "https://api.anthropic.com/v1/messages",
+        requestBodyValues: { model: "claude-opus-4-7", speed: "fast" },
+        statusCode: 400,
+        responseBody: "{}",
+      });
+    expect(described(firstParty("text content blocks must be non-empty"))).toBe("raw");
+    expect(described(firstParty("Fast mode is not supported for this model"))).toContain(
+      FAST_MODE_REJECTED_HINT
+    );
   });
 
   test("rewrites an overload only on Anthropic models", () => {
