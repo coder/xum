@@ -612,7 +612,7 @@ struct ChatView: View {
                     .onTapGesture { model.serverSettings.dismissChatSaveFailure(failure.id) }
                     .accessibilityHint("Dismisses the error")
                     .task(id: failure.id) {
-                        try? await Task.sleep(for: .seconds(4))
+                        try? await Task.sleep(for: .seconds(max(0, failure.expiresAt.timeIntervalSinceNow)))
                         model.serverSettings.dismissChatSaveFailure(failure.id)
                     }
             }
@@ -625,7 +625,7 @@ struct ChatView: View {
                 banner(notice.text, style: .success, icon: "checkmark.circle")
                     .onTapGesture { store.dismissNotice(notice.id) }
                     .task(id: notice.id) {
-                        try? await Task.sleep(for: .seconds(4))
+                        try? await Task.sleep(for: .seconds(max(0, failure.expiresAt.timeIntervalSinceNow)))
                         store.dismissNotice(notice.id)
                     }
             }

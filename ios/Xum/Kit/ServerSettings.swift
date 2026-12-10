@@ -243,6 +243,12 @@ struct ChatSaveFailure: Equatable, Sendable {
     let id: Int
     let workspaceId: String
     let text: String
+    let failedAt: Date
+
+    /// As the web's toast, the notice times out from the failure, not from when the chat shows it:
+    /// a failure that lands after you left the chat must not greet you whenever you return.
+    static let shownFor: TimeInterval = 4
+    var expiresAt: Date { failedAt.addingTimeInterval(Self.shownFor) }
 }
 
 /// The current server's `config.getConfig` snapshot plus writes that update it optimistically and
@@ -264,8 +270,9 @@ final class ServerSettingsStore {
     /// AppConfigStore says this when the request was cut off: the server may still have applied it.
     static let chatSaveUnconfirmedText = "Connection lost: settings may not have been saved"
 
-    func chatSaveFailure(in workspaceId: String) -> ChatSaveFailure? {
-        chatSaveFailure?.workspaceId == workspaceId ? chatSaveFailure : nil
+    func chatSaveFailure(in workspaceId: String, at now: Date = Date()) -> ChatSaveFailure? {
+        guard let failure = chatSaveFailure, failure.workspaceId == workspaceId else { return nil }
+        return failure
     }
 
     /// AppConfigStore's `isAbortError` test: with no answer from the server, the write may have landed.
@@ -371,7 +378,7 @@ final class ServerSettingsStore {
                 case .chat(let workspaceId):
                     self.chatSaveFailureSeq += 1
                     self.chatSaveFailure = ChatSaveFailure(id: self.chatSaveFailureSeq, workspaceId: workspaceId,
-                                                           text: Self.chatSaveFailureMessage(for: error))
+                                                           text: Self.chatSaveFailureMessage(for: error), failedAt: Date())
                 }
             }
             if let fresh = try? await call(SettingsCalls.getConfig.procedure, nil), self.currentServerID() == server {
