@@ -76,7 +76,9 @@
  * closed object cannot carry them. So is, on the MCP path, a value that S rejects once every
  * propertyNames is gone: dropping one inside a oneOf, a not or an if can narrow the schema. On
  * the workflow path the degraded original lowers a value by its own branches: a keyword it drops
- * can keep a branch of S from matching.
+ * can keep a branch of S from matching. A value is outside "sound" and the round trip when a
+ * property-less branch beside the properties rejects the null written for an omitted property:
+ * the branch stays as written, and its additionalProperties rules the declared properties too.
  */
 
 import fc from "fast-check";
@@ -905,6 +907,68 @@ const onlyThroughPropertyNames = (
   plan: Pick<SchemaPlan, "path" | "schema">,
   value: Json
 ): boolean => plan.path === "mcp" && !accepts(degradeMcp(plan.schema, false), value);
+
+/**
+ * Whether `test` holds at a node of S that lift passes through, with the part of the value the
+ * node describes: the walk lift makes, through declared properties, items and the first branch
+ * that accepts.
+ */
+function someLiftedNode(
+  schema: Json,
+  value: Json,
+  test: (node: JsonObject, part: Json) => boolean
+): boolean {
+  if (!isRecord(schema)) return false;
+  if (test(schema, value)) return true;
+  const inside = (inner: Json, part: Json): boolean => someLiftedNode(inner, part, test);
+  const object = isRecord(value) ? workflowObject(schema) : undefined;
+  if (object !== undefined && isRecord(value))
+    return Array.from(object.properties).some(
+      ([name, propSchema]) => hasOwn(value, name) && inside(propSchema, value[name])
+    );
+  if (Array.isArray(value) && schema.items !== undefined) {
+    const items = schema.items;
+    return value.some((item, index) =>
+      Array.isArray(items)
+        ? index < items.length && inside(items[index], item)
+        : inside(items, item)
+    );
+  }
+  const branch = branchesOf(schema).find((option) => accepts(option, value));
+  return branch !== undefined && inside(branch, value);
+}
+
+/** A value with its nulls: those lift writes (the provider gets them) or those the host keeps. */
+type WithNulls = (schema: Json, value: Json) => Json;
+
+/**
+ * Whether a null written for an omitted property makes the composition of an object reject it:
+ * the branches beside the properties (as `view` reads them) accept the object as it was, its
+ * undeclared keys gone, and none accepts it with the nulls. Such a branch declares no properties
+ * (the gate reports one that does) and stays as its author wrote it, so its additionalProperties
+ * rules the properties the object declares too, null included.
+ */
+const nullBreaksBranch = (
+  schema: Json,
+  value: Json,
+  withNulls: WithNulls,
+  view: (branch: Json) => Json
+): boolean =>
+  someLiftedNode(schema, value, (node, part) => {
+    if (!isRecord(part) || workflowObject(node) === undefined) return false;
+    const branches = branchesOf(node).map(view);
+    const accepted = (candidate: Json): boolean =>
+      branches.some((branch) => accepts(branch, candidate));
+    return (
+      branches.length > 0 &&
+      accepted(roundTrip(node, part, false)) &&
+      !accepted(withNulls(node, part))
+    );
+  });
+
+/** Whether the provider schema must reject a workflow value's lift for such a null. */
+const liftBreaksBranch = (plan: Pick<SchemaPlan, "path" | "schema">, value: Json): boolean =>
+  plan.path === "workflow" && nullBreaksBranch(plan.schema, value, liftWorkflow, degradeWorkflow);
 
 /**
  * What an MCP server receives for the arguments the model sent: on an optional parameter, ""
@@ -1837,6 +1901,8 @@ function schemaStates(plan: SchemaPlan): string[] {
     states.add("a value accepted only through keys that lift drops");
   if (plan.values.some((value) => onlyThroughPropertyNames(plan, value)))
     states.add("a value accepted only through a propertyNames the MCP sanitizer drops");
+  if (plan.values.some((value) => liftBreaksBranch(plan, value)))
+    states.add("a lift whose null a branch beside the properties rejects");
   for (const { schema, depth } of positions(plan.schema)) {
     if (!isRecord(schema)) continue;
     if (depth > 0 && isRecord(schema.properties) && branchesOf(schema).length > 0)
@@ -1860,6 +1926,7 @@ const SCHEMA_STATES = [
   "a lifted value differs from its original",
   "a value accepted only through keys that lift drops",
   "a value accepted only through a propertyNames the MCP sanitizer drops",
+  "a lift whose null a branch beside the properties rejects",
   "a composition beside properties below the root",
   "an optional prototype-named property",
   "an optional const",
@@ -2225,6 +2292,24 @@ const SHAPES: readonly Shape[] = [
     }),
   },
   {
+    // The branch stays as written, so its additionalProperties rules the declared `a` too: the
+    // null that stands for an omitted `a` is no string.
+    name: "a map of strings beside an optional property",
+    enters: [
+      "an optional property that rejects null",
+      "a composition beside properties below the root",
+    ],
+    root: object([
+      required(
+        "a",
+        object([optional("a", leaf("string"))], {
+          union: { keyword: UNION_KEYWORDS.indexOf("anyOf"), branches: [leaf("map of strings")] },
+        })
+      ),
+    ]),
+    paths: ["workflow"],
+  },
+  {
     // minProperties is dropped, so in what the provider schema accepts a null under the branch
     // still stands for an omission, though the branch itself rejects the object without it.
     name: "a union branch that only minProperties keeps from matching",
@@ -2401,7 +2486,7 @@ oracleProperty({
     statement:
       "For every schema S that the gate accepts (workflow) or that a server sends (MCP), and every value v that S accepts, the provider schema P accepts lift(v): v with null written for each omitted optional property reachable through properties and items, and without the keys a strict object no longer declares. So every optional field can be omitted by sending null.",
     authority: `${SANITIZER_DOCS} ${OPENAI_STRICT} Commit bad3c4f2f (#4206). ${DECISIONS}`,
-    limits: `Properties inside composition branches and in $defs are not widened on the MCP path (schemaSanitizer.ts widenOptionalProperties). lift drops undeclared keys under a strict object: every workflow object, and the MCP root when the server sends no additionalProperties and no root allOf, anyOf or oneOf branch declares properties, itself or in a nested anyOf or oneOf (mcpClient.ts declaredToolInputSchema; ${DECIDED_0812}). An object-level oneOf or anyOf is not lifted on the MCP path: OpenAI runs such a tool non-strict (${DECIDED_0712}). A value that S accepts only through keys lift drops is outside the domain: S rejects it once they are gone (a const or an enum names them, or a oneOf or uniqueItems tells two values apart by them), and a closed object cannot carry them. On the MCP path a value that S rejects once every propertyNames is gone is outside the domain too: the sanitizer drops propertyNames from every position the SDK reads, and inside a oneOf, a not or an if that can narrow the schema (a second oneOf branch starts to match). Generated MCP schemas hold no $ref or $defs; one constructed history holds an optional $ref into definitions, which the sanitizer wraps as nullable. ${TOOL_SHAPE_LIMIT}`,
+    limits: `Properties inside composition branches and in $defs are not widened on the MCP path (schemaSanitizer.ts widenOptionalProperties). lift drops undeclared keys under a strict object: every workflow object, and the MCP root when the server sends no additionalProperties and no root allOf, anyOf or oneOf branch declares properties, itself or in a nested anyOf or oneOf (mcpClient.ts declaredToolInputSchema; ${DECIDED_0812}). An object-level oneOf or anyOf is not lifted on the MCP path: OpenAI runs such a tool non-strict (${DECIDED_0712}). A value that S accepts only through keys lift drops is outside the domain: S rejects it once they are gone (a const or an enum names them, or a oneOf or uniqueItems tells two values apart by them), and a closed object cannot carry them. On the MCP path a value that S rejects once every propertyNames is gone is outside the domain too: the sanitizer drops propertyNames from every position the SDK reads, and inside a oneOf, a not or an if that can narrow the schema (a second oneOf branch starts to match). On the workflow path a value is outside the domain when a branch beside the properties accepts its object but rejects the lifted one for a null that lift writes: the branch declares no properties and stays as its author wrote it ("strict shape"), so its additionalProperties rules the declared properties too, and OpenAI runs that tool non-strict. Generated MCP schemas hold no $ref or $defs; one constructed history holds an optional $ref into definitions, which the sanitizer wraps as nullable. ${TOOL_SHAPE_LIMIT}`,
   },
   histories: {
     arbitrary: schemaHistory,
@@ -2414,10 +2499,13 @@ oracleProperty({
   resolve: resolveSchema,
   reached: (plan) => schemaStates(plan),
   // Outside the law (null): a value that S accepts only through keys that lift drops, or only
-  // through a propertyNames that the MCP sanitizer drops.
+  // through a propertyNames that the MCP sanitizer drops, and a lift whose null a branch beside
+  // the properties rejects.
   model: (plan) =>
     plan.values.map((value, index) =>
-      onlyThroughDroppedKeys(plan, value) || onlyThroughPropertyNames(plan, value)
+      onlyThroughDroppedKeys(plan, value) ||
+      onlyThroughPropertyNames(plan, value) ||
+      liftBreaksBranch(plan, value)
         ? null
         : plan.lifted[index]
     ),
@@ -2428,9 +2516,7 @@ oracleProperty({
     const provider = providerOrVerdict(plan, observations);
     if ("verdict" in provider) return provider.verdict;
     if ("skip" in provider) return pass;
-    const index = lifted.findIndex(
-      (value) => value !== null && !accepts(provider.provider, value)
-    );
+    const index = lifted.findIndex((value) => value !== null && !accepts(provider.provider, value));
     return index === -1
       ? pass
       : violation(
@@ -2728,7 +2814,7 @@ oracleProperty({
     statement:
       "For every workflow output schema S the gate accepts and every value v that S accepts, the host accepts lift(v) and returns v: undeclared keys dropped, every declared value kept, and an explicit null kept where S accepts it.",
     authority: `${HOST_NULL} agent_report.test.ts (strict-provider nulls for optional fields, nullable branch values kept). ${DECISIONS}`,
-    limits: `A value inside a composition is matched to the first branch that validates (workflowReportPayload.ts), so the host may give back that branch's lowering. An omitted optional property whose schema accepts null comes back as null. A value that S accepts only because of undeclared keys (minProperties met by them) is outside the round trip (${DECIDED_0712}). So is a value whose lowering keeps an own __proto__ key where its object forbids undeclared keys: the host's Ajv drops that name from properties and reads the key as undeclared (${DECIDED_0712}). ${GATE_DOMAIN_LIMIT} ${METHOD_KEY_LIMIT}`,
+    limits: `A value inside a composition is matched to the first branch that validates (workflowReportPayload.ts), so the host may give back that branch's lowering. An omitted optional property whose schema accepts null comes back as null. A value that S accepts only because of undeclared keys (minProperties met by them) is outside the round trip (${DECIDED_0712}). So is a value that a branch beside the properties accepts but rejects once an omitted optional property comes back as the null its schema accepts: the branch declares no properties and stays as its author wrote it ("strict shape"), so its additionalProperties rules the declared properties too. So is a value whose lowering keeps an own __proto__ key where its object forbids undeclared keys: the host's Ajv drops that name from properties and reads the key as undeclared (${DECIDED_0712}). ${GATE_DOMAIN_LIMIT} ${METHOD_KEY_LIMIT}`,
   },
   histories: {
     arbitrary: workflowHistory,
@@ -2743,7 +2829,8 @@ oracleProperty({
   resolve: resolveSchema,
   reached: (plan) => schemaStates(plan),
   // Outside the round trip: a value that S accepts only because of keys a strict object does not
-  // declare (the host rejects what remains once they are dropped), a lowering that keeps an own
+  // declare (the host rejects what remains once they are dropped), a value whose kept null a
+  // branch beside the properties rejects, a lowering that keeps an own
   // __proto__ key where the object forbids undeclared ones (the host's Ajv reads it as one), and
   // a value whose own valueOf or toString key Ajv may compare.
   model: (plan) =>
@@ -2751,6 +2838,7 @@ oracleProperty({
       const lowered = lowerWorkflow(plan.schema, plan.lifted[index]);
       const outside =
         !accepts(hostView(plan.schema), roundTrip(plan.schema, value, false)) ||
+        nullBreaksBranch(plan.schema, value, roundTrip, hostView) ||
         (accepts(plan.schema, lowered) && !accepts(hostView(plan.schema), lowered)) ||
         comparesMethodKey(plan.schema, plan.lifted[index]);
       return outside ? null : [canonical(roundTrip(plan.schema, value)), canonical(lowered)];
