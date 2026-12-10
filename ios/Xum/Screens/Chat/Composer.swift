@@ -107,12 +107,12 @@ struct Composer: View {
                 }
             } else {
                 field
-                // The model name reads in full whenever the row has room for it; only a row too
-                // narrow for the whole name truncates it. The web keeps the thinking label
+                // The model name reads in full whenever the row has room for it; a row too narrow
+                // for it truncates the name and keeps the level. The web keeps the thinking label
                 // visible at every width (ThinkingSelector.tsx:245+252, a shrink-0 trigger with
                 // a min-w-[3ch] label) and truncates the model label first
-                // (ModelSelector.tsx:442), so a truncated name with the level shown comes
-                // before any variant that drops the level (issue #8502).
+                // (ModelSelector.tsx:442); the ladder has no level-less rung, so the fallback
+                // render compresses the name instead of dropping the level (issue #8502).
                 ViewThatFits(in: .horizontal) {
                     ForEach(Array(Self.chipLadder.enumerated()), id: \.offset) { _, variant in
                         controlBar(fullModelName: variant.full, tight: variant.tight, showsLevel: variant.showsLevel)
@@ -223,9 +223,13 @@ struct Composer: View {
         .accessibilityLabel("Agent: \(agents?.first { $0.id == agent }?.name ?? AgentOption.label(agent))")
     }
 
-    /// The control-bar variants ViewThatFits walks, widest first: the model name truncates before
-    /// the thinking level is dropped (issue #8502; web ThinkingSelector.tsx:245+252 keeps the
-    /// thinking label visible at every width, ModelSelector.tsx:442 truncates the model label).
+    /// The control-bar variants ViewThatFits walks, widest first: every rung keeps the thinking
+    /// level and the model name gives up width first (issue #8502; web ThinkingSelector.tsx:245+252
+    /// keeps the thinking label visible at every width, ModelSelector.tsx:442 truncates the model
+    /// label). ViewThatFits measures candidates at their ideal widths, so a truncating-name rung
+    /// cannot win by measuring smaller; instead the ladder has no level-less rung at all, and when
+    /// no rung fits ViewThatFits renders its last child under the real proposal, whose
+    /// compressible name (fixedSize horizontal off) truncates while the fixedSize level survives.
     struct ChipVariant: Equatable, Hashable {
         let full: Bool
         let tight: Bool
@@ -234,9 +238,7 @@ struct Composer: View {
 
     static let chipLadder: [ChipVariant] = [
         .init(full: true, tight: false, showsLevel: true),
-        .init(full: true, tight: true, showsLevel: true),
         .init(full: false, tight: true, showsLevel: true),
-        .init(full: false, tight: true, showsLevel: false),
     ]
 
     /// `tight` narrows the gaps and chip padding first, so the model name truncates last.

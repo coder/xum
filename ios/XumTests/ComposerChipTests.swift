@@ -7,17 +7,17 @@ import Testing
 /// the model label with `min-w-0 truncate`).
 @MainActor
 struct ComposerChipTests {
-    @Test func theChipLadderTruncatesTheNameBeforeItDropsTheThinkingLevel() {
+    @Test func theChipLadderAlwaysKeepsTheLevelAndTruncatesTheNameWhenTight() {
         let ladder = Composer.chipLadder
         // The first variant shows the whole chip: full name, loose gaps, level.
         #expect(ladder.first == .init(full: true, tight: false, showsLevel: true))
-        // The name truncates while the level is still shown, before the level is dropped.
-        let levelDroppedAt = ladder.firstIndex { !$0.showsLevel } ?? ladder.count
-        #expect(ladder[..<levelDroppedAt].contains { !$0.full },
-                "a truncated-name variant with the level shown comes before any level-less one")
-        // The last resort still truncates.
-        #expect(ladder.last?.showsLevel == false)
-        #expect(ladder.last?.full == false)
+        // No rung drops the level: the web chip never loses the thinking label; a too-narrow
+        // row falls back to the last rung, whose compressible name truncates under the real
+        // proposal while the level (fixedSize) survives.
+        #expect(ladder.allSatisfy { $0.showsLevel })
+        // The fallback rung is tight and its name is compressible (full == false), so the
+        // fallback render truncates the name instead of overflowing.
+        #expect(ladder.last == .init(full: false, tight: true, showsLevel: true))
         // Every variant is distinct: ViewThatFits would otherwise always pick the first twin.
         #expect(Set(ladder).count == ladder.count)
     }
