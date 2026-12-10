@@ -242,6 +242,7 @@ extension DemoServer {
             return .success(["name": .string(Self.workspaceName()), "title": .string(Self.title(from: message)), "modelUsed": "demo"])
         case "workspace/createScratch": return createScratch(body)
         case "workspace/fork": return fork(body)
+        case "workspace/createSideChat": return createSideChat(body)
         case "workspace/updateTitle":
             guard let title = body?["title"]?.string, !title.isEmpty else { return .badRequest }
             return edit(id) { $0.setting("title", .string(title)).setting("pendingAutoTitle", orRemoving: nil) }
@@ -407,6 +408,24 @@ extension DemoServer {
         }
         if let activity = state.activity[sourceId] { state.activity[id] = activity.setting("streaming", false) }
         return add(metadata, history: history, reply: ["projectPath": metadata["projectPath"] ?? .null])
+    }
+
+    /// `workspace.createSideChat`: a hidden copy of the chat that shares its checkout.
+    private func createSideChat(_ body: JSONValue?) -> Reply {
+        guard let parentId = body?["parentWorkspaceId"]?.string else { return .badRequest }
+        guard var metadata = state.workspace(parentId)?.object else { return Self.workspaceNotFound }
+        if metadata["sideChatParentWorkspaceId"] != nil { return .failure("Side chats cannot be nested. Press Esc to return to the main chat first.") }
+        if metadata["kind"]?.string == "scratch" { return .failure("Side chats are not supported in scratch chats yet.") }
+        let id = Self.workspaceId()
+        metadata["id"] = .string(id)
+        metadata["name"] = .string("side-\(id)")
+        metadata["title"] = "New chat"
+        metadata["pendingAutoTitle"] = true
+        metadata["createdAt"] = .string(Self.nowISO())
+        metadata["taskIsolation"] = "none"
+        metadata["sideChatParentWorkspaceId"] = .string(parentId)
+        for key in ["pinnedAt", "archivedAt", "unarchivedAt", "forkFamilyBaseName"] { metadata[key] = nil }
+        return add(metadata, history: state.histories[parentId] ?? [])
     }
 
     private func regenerateTitle(_ id: String?) -> Reply {

@@ -162,4 +162,14 @@ struct WorkspaceActions {
         }
         return w
     }
+
+    /// chatCommands.openSideChat: the server copies the chat's history and settings into a
+    /// hidden chat that shares its checkout.
+    func createSideChat(_ parentWorkspaceId: String) async throws -> Workspace {
+        let r = try await call("workspace/createSideChat", ["parentWorkspaceId": .string(parentWorkspaceId)])
+        guard let m = r["metadata"], let w = Workspace(json: m) else {
+            throw APIError.rejected(r["error"]?.string ?? "Failed to start side chat")
+        }
+        return w
+    }
 }

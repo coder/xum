@@ -13,14 +13,20 @@ private final class Backend: @unchecked Sendable {
     private var isolation: JSONValue = .null
     private var projectsDown = false
     private var creates: [JSONValue] = []
+    private var sideChats = 0
+    private var removes: [JSONValue] = []
+    private var removeFails = false
 
     var text: String { lock.withLock { stored } }
     var attachments: JSONValue? { lock.withLock { JSONValue.parse(Data(storedAttachments.utf8)) } }
     var forkRequests: Int { lock.withLock { forks } }
     var createRequests: [JSONValue] { lock.withLock { creates } }
+    var sideChatRequests: Int { lock.withLock { sideChats } }
+    var removeRequests: [JSONValue] { lock.withLock { removes } }
     func setDefaultIsolation(_ value: JSONValue) { lock.withLock { isolation = value } }
     func setProjectsDown(_ value: Bool) { lock.withLock { projectsDown = value } }
     func setDown(_ value: Bool) { lock.withLock { down = value } }
+    func setRemoveFails(_ value: Bool) { lock.withLock { removeFails = value } }
 
     private func view() -> String {
         let t = String(decoding: (try? JSONEncoder().encode(stored)) ?? Data(), as: UTF8.self)
@@ -34,6 +40,11 @@ private final class Backend: @unchecked Sendable {
             try? await Task.sleep(nanoseconds: 300_000_000)
             return (200, #"{"success":true,"metadata":{"id":"fork1","name":"fork1","projectPath":"/p/app","projectName":"app"}}"#)
         }
+        if url == "http://a.test/api/workspace/createSideChat" {
+            lock.withLock { sideChats += 1 }
+            try? await Task.sleep(nanoseconds: 300_000_000)
+            return (200, #"{"success":true,"metadata":{"id":"side1","name":"side1","projectPath":"/p/app","projectName":"app"}}"#)
+        }
         return lock.withLock {
             switch url {
             case "http://a.test/api/projects/listBranches":
@@ -45,6 +56,9 @@ private final class Backend: @unchecked Sendable {
             case "http://a.test/api/workspace/create":
                 creates.append(req.httpBody.flatMap { JSONValue.parse($0) } ?? .null)
                 return (200, #"{"success":true,"metadata":{"id":"new1","name":"new1","projectPath":"/p/app","projectName":"app"}}"#)
+            case "http://a.test/api/workspace/remove":
+                removes.append(req.httpBody.flatMap { JSONValue.parse($0) } ?? .null)
+                return (200, removeFails ? #"{"success":false,"error":"busy"}"# : #"{"success":true}"#)
             case "http://a.test/api/drafts/get":
                 return (200, view())
             case "http://a.test/api/drafts/update":
@@ -154,6 +168,29 @@ struct AppModelChatLifetimeTests {
         m.switchServer("b")
         try await forking.value
         #expect(m.path.isEmpty)
+    }
+
+    /// A side chat the old server made after a switch has no sheet to close it, so it goes at once.
+    @Test func aSideChatMadeBeforeAServerSwitchIsDiscarded() async throws {
+        let backend = Backend()
+        let m = model(backend)
+        let opening = Task { try await m.openSideChat(from: "w1") }
+        await wait { backend.sideChatRequests == 1 }
+        m.switchServer("b")
+        await #expect(throws: APIError.self) { try await opening.value }
+        #expect(backend.removeRequests.map { $0["workspaceId"]?.string } == ["side1"])
+    }
+
+    /// useDiscardSideChatOnLeave: closing a side chat is not a delete the user asked for, so a
+    /// refused removal opens no dialog.
+    @Test func aRefusedSideChatDiscardShowsNoDialog() async throws {
+        let backend = Backend()
+        backend.setRemoveFails(true)
+        let m = model(backend)
+        let side = try await m.openSideChat(from: "w1")
+        await m.discardSideChat(side)
+        #expect(backend.removeRequests.map { $0["workspaceId"]?.string } == ["side1"])
+        #expect(m.workspaceDialog == nil)
     }
 
     @Test func newKeepsALocalDefaultAndRefusesOneItCannotCreate() async throws {
