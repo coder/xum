@@ -12,29 +12,13 @@ import { PromptCacheKeepWarm } from "./promptCacheKeepWarm";
 const T0 = Date.UTC(2026, 11, 8, 9, 0, 0);
 /** A 5m entry's refresh comes due 30 s before it expires. */
 const DUE_MS = 270_000;
-const URL = "https://api.anthropic.com/v1/messages";
+const MESSAGES_URL = "https://api.anthropic.com/v1/messages";
 const TURN: WakeSignals = {
   turnInProgress: true,
   taskOwnedWork: false,
   armedMonitors: 0,
   heartbeat: null,
 };
-
-interface Deferred<T> {
-  promise: Promise<T>;
-  resolve: (value: T) => void;
-  reject: (error: unknown) => void;
-}
-
-function deferred<T>(): Deferred<T> {
-  let resolve!: (value: T) => void;
-  let reject!: (error: unknown) => void;
-  const promise = new Promise<T>((res, rej) => {
-    resolve = res;
-    reject = rej;
-  });
-  return { promise, resolve, reject };
-}
 
 const flush = async () => {
   for (let i = 0; i < 5; i++) await new Promise((resolve) => setImmediate(resolve));
@@ -69,10 +53,10 @@ function setup(wakeSignals: () => Promise<WakeSignals>) {
       return () => (timer.live = false);
     },
   };
-  const calls: Array<{ refresh: boolean; answer: Deferred<Response> }> = [];
+  const calls: Array<{ refresh: boolean; answer: PromiseWithResolvers<Response> }> = [];
   const inner = Object.assign((_input: RequestInfo | URL, init?: RequestInit) => {
     const body = JSON.parse(init?.body as string) as { max_tokens: number };
-    const answer = deferred<Response>();
+    const answer = Promise.withResolvers<Response>();
     calls.push({ refresh: body.max_tokens === 0, answer });
     return answer.promise;
   }, fetch) as typeof fetch;
@@ -95,7 +79,7 @@ function setup(wakeSignals: () => Promise<WakeSignals>) {
     refreshes: () => calls.filter((call) => call.refresh).length,
     /** Starts a chat request; its answer is the call it adds. */
     request: () =>
-      send(URL, {
+      send(MESSAGES_URL, {
         method: "POST",
         body: JSON.stringify({ model: "claude-opus-5-5", max_tokens: 1000, stream: true }),
       }),
@@ -116,9 +100,9 @@ function setup(wakeSignals: () => Promise<WakeSignals>) {
 
 describe("a refused or lost request while a refresh is underway", () => {
   test("lost during the wake lookup: one refresh leaves, not two", async () => {
-    const lookups: Array<Deferred<WakeSignals>> = [];
+    const lookups: Array<PromiseWithResolvers<WakeSignals>> = [];
     const ws = setup(() => {
-      const lookup = deferred<WakeSignals>();
+      const lookup = Promise.withResolvers<WakeSignals>();
       lookups.push(lookup);
       return lookup.promise;
     });

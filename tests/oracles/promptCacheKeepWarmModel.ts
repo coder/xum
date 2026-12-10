@@ -1901,6 +1901,16 @@ export const HISTORIES: Construction[] = [
       ]),
   },
   {
+    name: "a lost request after a refresh",
+    enters: [STATES.lostInWait],
+    build: (base) =>
+      built(base, { ...exact, refreshLatencyMs: 0 }, [
+        ["request", 0],
+        ["request", STRIDE_5M + 10_000, { reply: "lost" }],
+        ["request", FIVE + 20_000],
+      ]),
+  },
+  {
     name: "the cap reached across a lost request during a refresh",
     enters: [STATES.capReached, STATES.duringRefresh, STATES.failedDuringRefresh],
     build: (base) =>

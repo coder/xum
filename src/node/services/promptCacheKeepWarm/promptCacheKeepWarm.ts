@@ -69,7 +69,7 @@ interface Capture {
    * A refresh of this capture is out. A refused or lost request can hand the capture back
    * meanwhile; the refresh still read the entry, so its reply arms the next one, not the request.
    */
-  refreshing: boolean;
+  refreshing?: boolean;
 }
 
 interface WorkspaceState {
@@ -157,7 +157,6 @@ export class PromptCacheKeepWarm {
         headers,
         body,
         prefix: this.prefixOf(wire, usage, startMs),
-        refreshing: false,
       };
     };
     // Every Messages API reply has a body: a stream, or a refusal's JSON error, which holds no
