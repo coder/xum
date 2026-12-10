@@ -1149,34 +1149,26 @@ describe("continuous prefix prepareStep and journal", () => {
     ]);
   });
 
-  it.each<{
-    route: string;
-    requestProviderOptions: ContinuousCompactionJournal["requestProviderOptions"];
-    sent: unknown;
-  }>([
+  it.each<{ route: string; toolCallReplayNamespace: string; sent: unknown }>([
     {
       route: "a google-typed Coder instance",
-      requestProviderOptions: { coderGoogle: { extra_body: { google: {} } } },
+      toolCallReplayNamespace: "coderGoogle",
       sent: { coderGoogle: { thoughtSignature: "sig-coder" } },
     },
     {
       route: "the native Gemini API",
-      requestProviderOptions: { google: { thinkingConfig: { includeThoughts: true } } },
+      toolCallReplayNamespace: "google",
       sent: { google: { thoughtSignature: "sig-native" } },
     },
-    {
-      route: "Anthropic",
-      requestProviderOptions: { anthropic: { sendReasoning: true } },
-      sent: undefined,
-    },
+    { route: "Anthropic", toolCallReplayNamespace: "anthropic", sent: undefined },
   ])(
     "prefix rebuild of a signed source row sends $route only that route's signature",
-    async ({ requestProviderOptions, sent }) => {
+    async ({ toolCallReplayNamespace, sent }) => {
       // Compaction copies carry no signatures (stripPrefixBoundReplayFromTailCopy), so this
       // hand-built signed row pins only that the rebuild never hands one route's signature
       // to another.
       const journal = journalFixture();
-      journal.requestProviderOptions = requestProviderOptions;
+      journal.preparation.toolCallReplayNamespace = toolCallReplayNamespace;
       journal.prefixSourceRows = [
         journal.boundary,
         createMuxMessage("call", "assistant", "", undefined, [
@@ -1202,6 +1194,74 @@ describe("continuous prefix prepareStep and journal", () => {
         .filter((part) => part.type === "tool-call")
         .map((part) => part.providerOptions as unknown);
       expect(sentOptions).toEqual([sent]);
+    }
+  );
+
+  it.each([
+    { route: "anthropic" },
+    { route: "openrouter" },
+    { route: "bedrock" },
+    { route: "github-copilot" },
+  ] as const)(
+    "a swap prefix on the $route route sends a native web search as the live request did",
+    async ({ route }) => {
+      // A native Anthropic search replays natively only to the Anthropic Messages client; a
+      // gateway's client gets its client form (anthropicServerToolsForClient). The chat keeps
+      // its Claude model and a route preference sends it through the gateway.
+      const modelString = "anthropic:claude-opus-5-5";
+      const journal = journalFixture();
+      journal.prefixSourceRows = [
+        journal.boundary,
+        createMuxMessage("user-1", "user", "search"),
+        createMuxMessage("search", "assistant", "", undefined, [
+          {
+            type: "dynamic-tool",
+            toolCallId: "srvtoolu_1",
+            toolName: "web_search",
+            state: "output-available",
+            input: { query: "xum" },
+            output: [
+              {
+                type: "web_search_result",
+                url: "https://example.com/xum",
+                title: "Xum",
+                encryptedContent: "ciphertext",
+                pageAge: null,
+              },
+            ],
+            providerExecuted: true,
+          },
+          { type: "text", text: "found it" },
+        ]),
+        createMuxMessage("user-2", "user", "current prompt"),
+      ];
+      const live = await assemblePromptPayload({
+        modelString,
+        routeProvider: route,
+        providerForMessages: "anthropic",
+        effectiveThinkingLevel: "off",
+        effectiveAgentId: "exec",
+        toolNamesForSentinel: [],
+        workspaceId,
+        systemMessage: "",
+        history: journal.prefixSourceRows,
+        postCompactionAttachments: journal.postCompactionAttachments,
+      });
+      const turn = await startLiveTurn({
+        requestOptions: {
+          modelString,
+          messages: live.messages,
+          toolCallReplayNamespace: live.toolCallReplayNamespace,
+        },
+      });
+      const prepared = turn.manager.getPrefixSwapPreparation(workspaceId);
+      assert(prepared, "Expected a live stream to prepare");
+      journal.preparation = prepared.preparation;
+      const conversation = (messages: ai.ModelMessage[]) =>
+        stripMessageCacheControl(messages.filter((message) => message.role !== "system"));
+      expect(conversation(await rebuildContinuousPrefix(journal, workspaceId))).toEqual(
+        conversation(live.messages)
+      );
     }
   );
 
@@ -1501,6 +1561,53 @@ describe("continuous prefix prepareStep and journal", () => {
     const sent = JSON.stringify(firstFallbackStep);
     expect(sent).toContain("kept prefix answer");
     expect(sent).not.toContain("removed prefix thinking");
+  });
+
+  it("after a refusal fallback, a swap prefix converts its rows for the fallback's client", async () => {
+    const nextModel = "anthropic:fallback-model";
+    let fallbackStarted: () => void = () => undefined;
+    const started = new Promise<void>((resolve) => {
+      fallbackStarted = resolve;
+    });
+    const turn = await startLiveTurn({
+      requestOptions: {
+        toolCallReplayNamespace: "anthropic",
+        modelFallback: {
+          chain: [nextModel],
+          prepare: () =>
+            Promise.resolve({
+              success: true as const,
+              data: {
+                model,
+                modelString: nextModel,
+                messages: originalMessages,
+                system: "system",
+                tools: undefined,
+                thinkingLevel: "off" as const,
+                // The fallback model runs through OpenRouter.
+                toolCallReplayNamespace: "openrouter",
+              },
+            }),
+        },
+      },
+      attempts: [
+        async function* () {
+          await Promise.resolve();
+          yield { type: "start-step" };
+          yield { type: "text-delta", text: "refused" };
+          yield { type: "finish-step", usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 } };
+          yield { type: "finish", finishReason: "content-filter" };
+        },
+        async function* (options) {
+          fallbackStarted();
+          yield* hangUntilAborted(options.abortSignal);
+        },
+      ],
+    });
+    await started;
+    expect(
+      turn.manager.getPrefixSwapPreparation(workspaceId)?.preparation.toolCallReplayNamespace
+    ).toBe("openrouter");
   });
 
   for (const family of ["anthropic", "openai"]) {

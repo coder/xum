@@ -68,6 +68,7 @@ export interface StreamRequestOptions {
   tools?: Record<string, Tool>;
   providerOptions?: Record<string, unknown>;
   anthropicCacheTtl?: AnthropicCacheTtl;
+  toolCallReplayNamespace?: string;
   maxOutputTokens?: number;
   callSettingsOverrides?: ResolvedCallSettingsOverrides;
   toolPolicy?: ToolPolicy;
@@ -309,6 +310,7 @@ export class ProviderRequest {
       tools,
       providerOptions,
       anthropicCacheTtl,
+      toolCallReplayNamespace,
       maxOutputTokens,
       callSettingsOverrides,
       toolPolicy,
@@ -366,6 +368,7 @@ export class ProviderRequest {
       tools: withSequentialExecution(tools, onToolExecutionStart),
       providerOptions: finalProviderOptions,
       anthropicCacheTtl,
+      toolCallReplayNamespace,
       headers,
       maxOutputTokens: effectiveMaxOutputTokens,
       streamCallSettings:

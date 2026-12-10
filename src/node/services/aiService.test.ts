@@ -1213,7 +1213,9 @@ describe("AIService turn engine events", () => {
   async function createForwardingHarness(
     tempDirName: string,
     request: Partial<Parameters<AIService["streamMessage"]>[0]> = {},
-    modelFallbacks?: Record<string, { models: string[] }>
+    modelFallbacks?: Record<string, { models: string[] }>,
+    /** Resolve each model to itself, so a fallback gets its own provider. */
+    useRequestedModelString?: boolean
   ): Promise<{
     historyService: HistoryService;
     service: AIService;
@@ -1262,6 +1264,7 @@ describe("AIService turn engine events", () => {
       metadata: createLocalWorkspaceMetadata(workspaceId, xumHome.path),
       startStreamCalls,
       model: { specificationVersion: "v4" } as unknown as LanguageModel,
+      useRequestedModelString,
     });
     const result = await service.streamMessage({
       messages: [createMuxMessage("user-message", "user", "hello")],
@@ -1366,6 +1369,21 @@ describe("AIService turn engine events", () => {
       ["stream-token", budgetOf(primary)],
       ["stream-token", budgetOf(fallback)],
     ]);
+  });
+
+  it("a refusal fallback's request records its own provider's namespace", async () => {
+    // After the hop, a continuous-compaction prefix rebuilds for the fallback's client.
+    const primary = "openai:gpt-5.2";
+    const fallback = "anthropic:claude-haiku-4-5";
+    using harness = await createForwardingHarness(
+      "ai-service-fallback-replay-namespace",
+      { modelString: primary },
+      { [primary]: { models: [fallback] } },
+      true
+    );
+    expect(harness.startStreamCalls[0]?.toolCallReplayNamespace).toBe("openai");
+    const prepared = await harness.startStreamCalls[0]?.modelFallback?.prepare(fallback);
+    expect(prepared?.success && prepared.data.toolCallReplayNamespace).toBe("anthropic");
   });
 
   it("a refusal fallback's tool hooks report the fallback model", async () => {
@@ -1704,6 +1722,7 @@ describe("AIService.streamMessage compaction boundary slicing", () => {
     planPayloadMessageIds: string[][];
     preparedPayloadMessageIds: string[][];
     preparedToolNamesForSentinel: string[][];
+    preparedToolCallReplayNamespaces: Array<string | undefined>;
     streamSystemContextMuxScopes: XumToolScope[];
     streamSystemContextMemoryToolFlags: Array<boolean | undefined>;
     streamSystemContextStatusPageFlags: Array<boolean | undefined>;
@@ -1756,6 +1775,7 @@ describe("AIService.streamMessage compaction boundary slicing", () => {
     const planPayloadMessageIds: string[][] = [];
     const preparedPayloadMessageIds: string[][] = [];
     const preparedToolNamesForSentinel: string[][] = [];
+    const preparedToolCallReplayNamespaces: Array<string | undefined> = [];
     const streamSystemContextMuxScopes: XumToolScope[] = [];
     const streamSystemContextMemoryToolFlags: Array<boolean | undefined> = [];
     const streamSystemContextStatusPageFlags: Array<boolean | undefined> = [];
@@ -1797,6 +1817,7 @@ describe("AIService.streamMessage compaction boundary slicing", () => {
           pipelineArgs.messagesWithSentinel.map((message) => message.id)
         );
         preparedToolNamesForSentinel.push(pipelineArgs.toolNamesForSentinel);
+        preparedToolCallReplayNamespaces.push(pipelineArgs.toolCallReplayNamespace);
       },
       onExtractToolInstructions: (sources) => toolInstructionSources.push(sources),
       onResolveAgentForStream: (resolveArgs) =>
@@ -1814,6 +1835,7 @@ describe("AIService.streamMessage compaction boundary slicing", () => {
       planPayloadMessageIds,
       preparedPayloadMessageIds,
       preparedToolNamesForSentinel,
+      preparedToolCallReplayNamespaces,
       streamSystemContextMuxScopes,
       streamSystemContextMemoryToolFlags,
       streamSystemContextStatusPageFlags,
@@ -5524,6 +5546,33 @@ describe("AIService.streamMessage compaction boundary slicing", () => {
     const initialMetadata = initialMetadataFromStartStreamCall(startStreamCall);
     expect(initialMetadata.routeProvider).toBe("openrouter");
   });
+
+  it.each(["openrouter", "bedrock"] as const)(
+    "hands the stream the namespace the request's messages were converted for on %s",
+    async (routeProvider) => {
+      // A continuous-compaction prefix rebuilt for this stream converts its rows for this
+      // namespace (StreamManager.getPrefixSwapPreparation), so it must be the live one.
+      using xumHome = new DisposableTempDir("ai-service-replay-namespace");
+      const projectPath = path.join(xumHome.path, "project");
+      await fs.mkdir(projectPath, { recursive: true });
+      const metadata = createLocalWorkspaceMetadata("workspace-replay-namespace", projectPath);
+      const harness = createHarness(xumHome.path, metadata, {
+        routeProvider,
+        useRequestedModelString: true,
+      });
+
+      const result = await harness.service.streamMessage({
+        messages: [createMuxMessage("latest-user", "user", "continue")],
+        workspaceId: metadata.id,
+        modelString: "anthropic:claude-opus-5-5",
+        thinkingLevel: "off",
+      });
+
+      expect(result.success).toBe(true);
+      expect(harness.preparedToolCallReplayNamespaces).toEqual([routeProvider]);
+      expect(harness.startStreamCalls[0]?.toolCallReplayNamespace).toBe(routeProvider);
+    }
+  );
 
   it.each([
     // An explicit base URL: a host ANTHROPIC_BASE_URL would otherwise decide the route.

@@ -118,8 +118,11 @@ export const ContinuousCompactionJournalSchema = z
       providerForMessages: z.string(),
       anthropicCacheTtl: z.enum(["5m", "1h"]).optional(),
       deferLoadingToolNames: z.array(z.string()).optional(),
+      // The namespace the live request's messages were converted for (StreamRequestConfig).
+      // Older journals lack it, which is harmless: recovery folds a journal read back, never
+      // rebuilds its prefix.
+      toolCallReplayNamespace: z.string().optional(),
     }),
-    requestProviderOptions: z.json().optional(),
     providerFamily: z.string(),
     parentModel: z.string(),
     summaryModel: z.string(),
