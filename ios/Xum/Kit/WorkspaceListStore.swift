@@ -10,9 +10,6 @@ final class WorkspaceListStore {
     private(set) var attention: [String: Attention] = [:] { didSet { rowsChanged() } }
     /// `+N −N` against the trunk, computed client side like the web GitStatusStore.
     private(set) var diffStats: [String: (added: Int, removed: Int)] = [:] { didSet { rowsChanged() } }
-    /// The last `workspace/getRuntimeStatuses` answer per workspace, for the diff-stats gate and
-    /// its retry: passive commands must not wake a runtime that is not already running.
-    @ObservationIgnored private var runtimeStatuses: [String: String] = [:]
     /// Each devcontainer workspace's `taskStatus` as metadata events delivered it: launching or
     /// resuming a task starts a stopped container (the web's RuntimeStatusStore signal), and no
     /// other event tells this store.
@@ -713,7 +710,6 @@ final class WorkspaceListStore {
                 statuses = map.compactMapValues { $0.string }
             }
         }
-        runtimeStatuses = statuses
         await withTaskGroup(of: (String, (Int, Int)?).self) { g in
             for w in workspaces where !w.isScratch {
                 // Read the runtime here, not from the ID set captured before the probe: a
