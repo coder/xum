@@ -79,12 +79,36 @@ struct WorkspaceInfoView: View {
                 .id(detail)
                 .transition(.move(edge: .trailing))
             } else {
-                Picker("Workspace info", selection: $tab) {
-                    ForEach(tabs, id: \.self) { Text($0.rawValue).tag($0) }
+                // Six tab labels overrun a segmented control at 375 pt, where it clips its last
+                // segment entirely (Memory was unreachable on the mini), so the strip scrolls like
+                // the Timeline tab's filter bar in this sheet.
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        ForEach(tabs, id: \.self) { item in
+                            let active = tab == item
+                            Button(item.rawValue) { tab = item }
+                                .buttonStyle(.plain)
+                                .textStyle(.caption, size: 12)
+                                .fontWeight(.medium)
+                                .foregroundStyle(active ? XumColor.contentPrimary : XumColor.contentSecondary)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 5)
+                                .background(
+                                    active ? XumColor.contentLink.opacity(0.16) : XumColor.surfaceSecondary,
+                                    in: Capsule()
+                                )
+                                .overlay(
+                                    Capsule().strokeBorder(active ? XumColor.contentLink.opacity(0.55) : XumColor.border)
+                                )
+                                .accessibilityAddTraits(active ? .isSelected : [])
+                        }
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 8)
                 }
-                .pickerStyle(.segmented)
-                .padding(.horizontal, 16)
-                .padding(.vertical, 8)
+                .accessibilityLabel("Workspace info")
+                .padding(.horizontal, 6)
+                .padding(.vertical, 0)
                 if tab == .timeline {
                     TimelineTab(
                         store: store,
