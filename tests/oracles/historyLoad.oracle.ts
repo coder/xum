@@ -2439,6 +2439,23 @@ const archiveSequenceBehindTail = (plan: FilePlan): boolean => {
 const rotatesAtLoad = (plan: FilePlan): boolean =>
   (plan.chat ?? []).findLastIndex((line) => line.kind === "boundary") > 0;
 
+/**
+ * Rotation at load seals an out-of-order sequence: the newest sequence leaves chat.jsonl for the
+ * archive ahead of an older one, so the archive's tail no longer holds its newest sequence.
+ */
+const sealsOutOfOrder = (plan: FilePlan): boolean => {
+  const chat = plan.chat ?? [];
+  return (
+    rotatesAtLoad(plan) &&
+    outOfOrder(
+      chat.slice(
+        0,
+        chat.findLastIndex((line) => line.kind === "boundary")
+      )
+    )
+  );
+};
+
 const opsReached = (plan: OpsPlan): string[] => {
   const appends = plan.ops.flatMap((op, index) => (op.kind === "append" ? [{ op, index }] : []));
   const consuming = appends.filter(({ op }) => consumes(op.sequence));
@@ -2492,6 +2509,7 @@ const opsReached = (plan: OpsPlan): string[] => {
     ...(appends.some(({ op }) => op.sequence === "stale") ? ["stale explicit sequence"] : []),
     ...(lines.length > 0 && !lines.some((line) => isRow(line.kind)) ? ["garbage-only file"] : []),
     ...(rotatesAtLoad(plan) ? ["rotation at load"] : []),
+    ...(sealsOutOfOrder(plan) ? ["rotation at load seals an out-of-order sequence"] : []),
     ...(removeIndex !== -1 &&
     appends.some(({ index }) => index < removeIndex) &&
     appends.some(({ index }) => index > removeIndex)
@@ -2522,6 +2540,7 @@ const OPS_MEASURED = [
   "stale explicit sequence",
   "garbage-only file",
   "rotation at load",
+  "rotation at load seals an out-of-order sequence",
   "append after an older build removed the newest row",
 ];
 const op = (
@@ -2557,6 +2576,7 @@ const ROUND_TRIP_STATES = [
   "floor above the rows",
   "append past a floor file no build wrote",
   "append past a malformed floor",
+  "rotation at load seals an out-of-order sequence",
 ];
 
 oracleProperty({
@@ -2633,6 +2653,30 @@ oracleProperty({
             line(formNamed("torn row"), { variant: 2 }),
           ],
           tornEnd: true,
+        }),
+      },
+      {
+        // The random seeds of #8525's second class: the load's rotation moves the newest sequence
+        // into the archive ahead of an older one, and the archive's tail holds the older one.
+        name: "the newest sequence sealed ahead of an older one, then stale appends around a restart",
+        enters: ["rotation at load seals an out-of-order sequence"],
+        build: (generated: OpsHistory): OpsHistory => ({
+          ...withOps(
+            generated,
+            op("append", 0, "stale"),
+            op("restart"),
+            op("append", appendNamed("assistant text"), "stale")
+          ),
+          archive: [],
+          noChat: false,
+          chat: [
+            line(MESSAGE, { sequence: SEQUENCES.indexOf("out of order") }),
+            line(MESSAGE, { role: ASSISTANT }),
+            line(COMPACTION_BOUNDARY),
+          ],
+          tornEnd: false,
+          floor: floorNamed("absent"),
+          base: 0,
         }),
       },
       {
