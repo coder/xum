@@ -134,7 +134,7 @@ struct GoalTab: View {
                 Text("Budget").textStyle(.meta).foregroundStyle(XumColor.contentSecondary)
                 Spacer()
                 if goal.canEdit {
-                    editButton("Edit goal budget") { open(.budget, goal.budgetCents.map { String(format: "%.2f", Double($0) / 100) } ?? "") }
+                    editButton("Edit goal budget") { open(.budget, goal.budgetCents.map(GoalFormat.cents) ?? "") }
                 }
             }
             HStack(alignment: .firstTextBaseline) {
@@ -416,7 +416,7 @@ private struct UpcomingGoalSheet: View {
         self.store = store
         self.goal = goal
         _objective = State(initialValue: goal?.objective ?? "")
-        _budget = State(initialValue: goal?.budgetCents.map { String(format: "%.2f", Double($0) / 100) } ?? "")
+        _budget = State(initialValue: goal?.budgetCents.map(GoalFormat.cents) ?? "")
         _turnCap = State(initialValue: goal?.turnCap.map(String.init) ?? "")
     }
 

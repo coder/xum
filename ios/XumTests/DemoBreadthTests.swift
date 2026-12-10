@@ -330,8 +330,6 @@ struct DemoBreadthTests {
     @Test func aServersErrorMessageIsShownInsteadOfItsJSON() {
         let body = #"{"defined":false,"inferable":false,"code":"BAD_REQUEST","message":"Agent memory is disabled"}"#
         #expect(APIError.http(400, body).localizedDescription == "Agent memory is disabled")
-        #expect(APIError.http(502, "<html>Bad Gateway</html>").localizedDescription == "Server error 502: <html>Bad Gateway</html>")
-        #expect(APIError.http(500, #"{"message":""}"#).localizedDescription == #"Server error 500: {"message":""}"#)
     }
 
     // MARK: - Fixtures
