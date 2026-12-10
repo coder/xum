@@ -270,14 +270,13 @@ describe("xum tool", () => {
     expect(draft07.stderr).toContain("/labels/team: must be string");
   });
 
-  test("the host check skips a server's regexes and stays no stricter than the server", async () => {
+  test("a schema with a server's regex gets no host check: the server checks its own input", async () => {
     // Backtracking: run on the backend's event loop, this input would stall it for minutes.
     const word = `${"a".repeat(40)}!`;
-    const run = await xum(["fixture_match", "--json", JSON.stringify({ word, x_n: 1 })]);
-    expect(run).toMatchObject({ code: 0, stdout: `match got {"word":"${word}","x_n":1}\n` });
-    const missing = await xum(["fixture_match", "--json", "{}"]);
-    expect(missing.code).toBe(2);
-    expect(missing.stderr).toContain("/word: is required");
+    const run = await xum(["fixture_match", "--json", JSON.stringify({ word })]);
+    expect(run).toMatchObject({ code: 0, stdout: `match got {"word":"${word}"}\n` });
+    // With only the regexes dropped, the schema's `not: {}` would reject every word.
+    expect(await xum(["fixture_match", "--json", '{"word":"c"}'])).toMatchObject({ code: 0 });
   });
 
   test("a zod tool's own schema checks the input, and execute gets the parsed value", async () => {

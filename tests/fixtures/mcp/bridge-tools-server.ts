@@ -46,9 +46,7 @@ const TOOLS = [
     description: "Match a word (a backtracking pattern).",
     inputSchema: {
       type: "object",
-      properties: { word: { type: "string", pattern: "^(a+)+$" } },
-      patternProperties: { "^x_": { type: "number" } },
-      additionalProperties: false,
+      properties: { word: { type: "string", pattern: "^(a+)+$", not: { pattern: "^b$" } } },
       required: ["word"],
     },
   },

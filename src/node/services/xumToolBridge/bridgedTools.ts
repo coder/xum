@@ -263,25 +263,18 @@ let ajvDrafts: Array<Ajv | Ajv2020> | undefined;
 const mcpValidators = new WeakMap<object, ValidateFunction | null>();
 
 /**
- * The schema without the regexes a server wrote (`pattern`, `patternProperties`): Ajv runs them on
- * the backend's event loop, where one backtracking pattern stalls every workspace. The server
- * still checks its own input. A node loses its additionalProperties with its patternProperties,
- * so the host check stays looser than the server's, never stricter.
+ * Whether the schema holds a regex the server wrote (`pattern`, `patternProperties`). Ajv would run
+ * it on the backend's event loop, where one backtracking pattern stalls every workspace. Removing
+ * only the regex is no fix: under `not`, `oneOf` or `if` that makes the check stricter.
  */
-function withoutRegexKeywords(node: unknown): unknown {
-  if (Array.isArray(node)) return node.map(withoutRegexKeywords);
-  if (!isPlainObject(node)) return node;
-  const dropsPatternProperties = isPlainObject(node.patternProperties);
-  return Object.fromEntries(
-    Object.entries(node)
-      .filter(([key, value]) => {
-        if (key === "pattern") return typeof value !== "string";
-        if (!dropsPatternProperties) return true;
-        return !["patternProperties", "additionalProperties", "unevaluatedProperties"].includes(
-          key
-        );
-      })
-      .map(([key, value]) => [key, withoutRegexKeywords(value)])
+function hasRegexKeyword(node: unknown): boolean {
+  if (Array.isArray(node)) return node.some(hasRegexKeyword);
+  if (!isPlainObject(node)) return false;
+  return Object.entries(node).some(
+    ([key, value]) =>
+      (key === "pattern" && typeof value === "string") ||
+      (key === "patternProperties" && isPlainObject(value)) ||
+      hasRegexKeyword(value)
   );
 }
 
@@ -290,13 +283,12 @@ function mcpValidator(schema: Record<string, unknown>): ValidateFunction | null 
   const cached = mcpValidators.get(schema);
   if (cached !== undefined) return cached;
   ajvDrafts ??= [new Ajv2020(AJV_OPTIONS), new Ajv(AJV_OPTIONS)];
-  const checked = withoutRegexKeywords(schema) as Record<string, unknown>;
   let validate: ValidateFunction | null = null;
-  for (const ajv of ajvDrafts) {
+  for (const ajv of hasRegexKeyword(schema) ? [] : ajvDrafts) {
     try {
-      validate = ajv.compile(checked);
+      validate = ajv.compile(schema);
       // The compiled function stays; the instance must not keep every schema a relist replaced.
-      ajv.removeSchema(checked);
+      ajv.removeSchema(schema);
       break;
     } catch {
       // Not this draft's schema (its $schema, or a keyword it rejects): try the next one.
