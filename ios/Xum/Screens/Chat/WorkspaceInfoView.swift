@@ -3,8 +3,8 @@ import SwiftUI
 import UIKit
 import WebKit
 
-/// Workspace info (docs/02 §10, H8): the desktop right sidebar on the phone. A sheet on compact
-/// width; the chat's side column on the Duo's inner display. The header stays put while the
+/// Workspace info (docs/02 §10, H8): the desktop right sidebar on the phone. Full screen on
+/// compact width; the chat's side column on the Duo's inner display. The header stays put while the
 /// tab's content scrolls under it.
 struct WorkspaceInfoView: View {
     let store: WorkspaceInfoStore
@@ -91,7 +91,7 @@ struct WorkspaceInfoView: View {
         Tab.allCases.filter { $0 != .memory || memoryOn }
     }
 
-    /// A tab that left the strip (its experiment turned off while selected) falls back to Stats
+    /// A tab that left the menu (its experiment turned off while selected) falls back to Stats
     /// instead of leaving the sheet with no tab selected and no body.
     static func effectiveTab(_ tab: Tab, visible: [Tab]) -> Tab {
         visible.contains(tab) ? tab : .stats
@@ -223,7 +223,6 @@ struct WorkspaceInfoView: View {
         .accessibilityIdentifier(Self.sectionPickerID)
         .accessibilityLabel("Section")
         .accessibilityValue(current.rawValue)
-        .accessibilityHint(workspace?.displayName ?? "Workspace")
     }
 
     /// Share, and the web toolbar's shelf actions: pin a workspace artifact, unpin a shelf copy.
@@ -305,7 +304,7 @@ struct WorkspaceInfoView: View {
                            consolidationOn: model.serverConfig?["experiments"]?[Experiment.memoryConsolidation]?.bool == true)
     }
 
-    /// Reloads the tab on screen: a selection that left the strip refreshes the Stats fallback it shows.
+    /// Reloads the tab on screen: a selection that left the menu refreshes the Stats fallback it shows.
     static func refresh(_ tab: Tab, visible: [Tab], store: WorkspaceInfoStore, consolidationOn: Bool) async {
         switch effectiveTab(tab, visible: visible) {
         case .stats:
