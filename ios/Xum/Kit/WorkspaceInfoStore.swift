@@ -727,6 +727,77 @@ final class WorkspaceInfoStore {
         out.hasSuffix("\n") ? String(out.dropLast()) : out
     }
 
+    // MARK: - Memory (web RightSidebar MemoryTab; the chat's workspace resolves all four scopes)
+
+    private(set) var memories: [MemoryFile] = []
+    /// Set when the server refuses the listing (the memory experiment off, the workspace gone).
+    private(set) var memoryError: String?
+    private(set) var memoriesLoaded = false
+
+    /// Loads overlap (the tab's task, pull to refresh, its poll); only the newest writes.
+    private var memoryLoad = 0
+
+    func loadMemory() async {
+        memoryLoad += 1
+        let load = memoryLoad
+        do {
+            let r = try await client.call("memory/list", ws)
+            guard load == memoryLoad else { return }
+            memories = (r["data"]?["files"]?.array ?? []).compactMap(MemoryFile.init(json:))
+            memoryError = nil
+        } catch {
+            guard load == memoryLoad else { return }
+            memoryError = error.localizedDescription
+        }
+        memoriesLoaded = true
+    }
+
+    /// One persisted consolidation ("dream") record for a scope
+    /// (`memory/consolidationStatus`, MemoryConsolidationRecordSchema).
+    struct ConsolidationRecord {
+        var lastRunAt: Date
+        var trigger: String
+        var summary: String
+        /// Applied edits that touched this scope, as the web's countScopeChanges counts them: an op
+        /// whose path or newPath is in the scope (a rename counts at either end).
+        var changes: Int
+        /// Why the run ended before finishing (cost ceiling, timeout), as the web's
+        /// formatRunCostParts appends it, so a stopped run does not read like a completed one.
+        var note: String?
+
+        init?(json j: JSONValue?, scope: String) {
+            guard let j, !j.isNull else { return nil }
+            lastRunAt = Date(timeIntervalSince1970: (j["lastRunAt"]?.double ?? 0) / 1000)
+            trigger = j["trigger"]?.string ?? ""
+            summary = j["summary"]?.string ?? ""
+            note = j["note"]?.string
+            let prefix = "/memories/\(scope)/"
+            changes = (j["ops"]?.array ?? []).filter { op in
+                op["applied"]?.bool == true && ((op["path"]?.string ?? "").hasPrefix(prefix)
+                    || (op["newPath"]?.string ?? "").hasPrefix(prefix))
+            }.count
+        }
+    }
+
+    private(set) var workspaceConsolidation: ConsolidationRecord?
+    private(set) var projectConsolidation: ConsolidationRecord?
+    private(set) var globalConsolidation: ConsolidationRecord?
+    /// False in multi-project workspaces, which have no project memory (as the web shows "unavailable").
+    private(set) var projectConsolidationAvailable = true
+
+    func loadConsolidation() async {
+        guard let d = try? await client.call("memory/consolidationStatus", ws)["data"] else { return }
+        workspaceConsolidation = ConsolidationRecord(json: d["workspaceRecord"], scope: "workspace")
+        projectConsolidation = ConsolidationRecord(json: d["projectRecord"], scope: "project")
+        globalConsolidation = ConsolidationRecord(json: d["globalRecord"], scope: "global")
+        projectConsolidationAvailable = d["projectAvailable"]?.bool ?? true
+    }
+
+    /// A manual `/dream` run; the caller reloads the list and the status afterwards.
+    func consolidate() async throws {
+        _ = try await client.call("memory/consolidate", ws)
+    }
+
     // MARK: - Timeline (`workspace/timeline/*`)
 
     /// Follows `workspace/timeline/subscribe` until cancelled. Matches WorkspaceStore.ts:

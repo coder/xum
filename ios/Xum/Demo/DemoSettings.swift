@@ -275,25 +275,35 @@ extension DemoServer {
 
     // MARK: - Memory
 
-    /// Global memory files, served once the Memory experiment is on (as on the server).
+    /// Memory files, served once the Memory experiment is on (as on the server). A workspace id
+    /// resolves the chat's global, project, workspace and session scopes; without one (the
+    /// Settings surface) only global memory is reachable, and scoped paths are refused.
     private func memory(_ procedure: String, _ body: JSONValue?) -> Reply? {
         guard state.config["experiments"]?["memory"]?.bool == true else {
             return .error(status: 400, code: "BAD_REQUEST", message: "Agent memory is disabled")
         }
+        let workspaceId = body?["workspaceId"]?.string
         let path = body?["path"]?.string
+        let scope = path.map(Self.memoryScope) ?? "global"
+        // The router's refusal for a scoped path with no workspace (memoryOperations.ts:214).
+        func unavailable() -> Reply {
+            .failure(.string((scope == "project" ? "Project" : "Workspace") + " memory is unavailable: no workspace is associated with this request"))
+        }
         switch procedure {
-        case "memory/consolidate": return .success(["ops": []])
         case "memory/list":
-            let files = state.memory.sorted { $0.key < $1.key }.map { path, file -> JSONValue in
-                ["path": .string(path), "scope": "global", "description": "", "pinned": .bool(file.pinned), "accessCount": 1,
-                 "lastAccessedAt": .number(file.lastAccessedAt)]
+            let files = state.memory.sorted { $0.key < $1.key }.compactMap { path, file -> JSONValue? in
+                guard workspaceId != nil || Self.memoryScope(path) == "global" else { return nil }
+                return ["path": .string(path), "scope": .string(Self.memoryScope(path)), "description": "", "pinned": .bool(file.pinned),
+                        "accessCount": 1, "lastAccessedAt": .number(file.lastAccessedAt)]
             }
             return .success(["files": .array(files)])
         case "memory/read":
             guard let path, let file = state.memory[path] else { return .failure("Memory file not found") }
+            if workspaceId == nil && scope != "global" { return unavailable() }
             return .success(["content": .string(file.content), "sha256": .string(file.sha256)])
         case "memory/save":
             guard let path, let content = body?["content"]?.string else { return .badRequest }
+            if workspaceId == nil && scope != "global" { return unavailable() }
             let expected = body?["expectedSha256"]?.string
             guard state.memory[path]?.sha256 == expected else { return .failure("The memory file changed since it was read") }
             let file = DemoMemoryFile(content: content, pinned: state.memory[path]?.pinned ?? false, lastAccessedAt: Self.now())
@@ -301,14 +311,36 @@ extension DemoServer {
             return .success(["sha256": .string(file.sha256)])
         case "memory/setPinned":
             guard let path, let pinned = body?["pinned"]?.bool, state.memory[path] != nil else { return .failure("Memory file not found") }
+            if workspaceId == nil && scope != "global" { return unavailable() }
             state.memory[path]?.pinned = pinned
             return .success()
         case "memory/delete":
             guard let path else { return .badRequest }
+            if workspaceId == nil && scope != "global" { return unavailable() }
             state.memory[path] = nil
             return .success()
+        case "memory/consolidationStatus":
+            guard workspaceId != nil else { return .badRequest }
+            let record = state.consolidationRecord ?? .null
+            return .success(["workspaceRecord": record, "projectRecord": .null, "globalRecord": record,
+                             "latestHarvestRecord": .null, "projectAvailable": true])
+        case "memory/consolidate":
+            guard workspaceId != nil else { return .badRequest }
+            let record: JSONValue = ["lastRunAt": .number(Self.now()), "trigger": "manual",
+                                     "summary": "Consolidated this workspace's memory files.", "ops": [],
+                                     "usage": ["inputTokens": 1180, "outputTokens": 320]]
+            state.consolidationRecord = record
+            return .success(record)
         default:
             return nil
         }
+    }
+
+    /// The scope a virtual memory path sits in (`/memories/<scope>/...`).
+    nonisolated private static func memoryScope(_ path: String) -> String {
+        guard path.hasPrefix("/memories/") else { return "global" }
+        let rest = path.dropFirst("/memories/".count)
+        guard let slash = rest.firstIndex(of: "/") else { return "global" }
+        return String(rest[..<slash])
     }
 }

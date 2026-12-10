@@ -2519,6 +2519,24 @@
       "state": "supported"
     }
   },
+  "memory": [
+    {
+      "path": "/memories/global/user-prefs.md",
+      "content": "# User preferences\n\n- Terse answers; no filler.\n- Dark theme in every UI."
+    },
+    {
+      "path": "/memories/project/api-limits.md",
+      "content": "# harbor-api limits\n\n- Public API: 60 requests a minute per API key (token bucket, 429 + Retry-After)"
+    },
+    {
+      "path": "/memories/workspace/rate-limiter.md",
+      "content": "# Rate limiter (this workspace)\n\n- Lives in src/server/rateLimit.ts; one bucket per API key.\n- Tests: test/rate-limit.test.ts (4 passing)."
+    },
+    {
+      "path": "/memories/session/next-steps.md",
+      "content": "# Session notes\n\n- Rate limiter landed and tested.\n- Next: share buckets through the cache if the user asks."
+    }
+  ],
   "limits": {
     "enabled": false,
     "limits": {},
