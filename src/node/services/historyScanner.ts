@@ -694,6 +694,16 @@ function isDurableBoundaryRow(message: MuxMessage | null): message is DurableBou
 }
 
 /**
+ * Whether an oversized row ends the run of unreadable rows that a reset floor excludes. The locator
+ * never parses it, but the full read returns it when it is a message, so it ends the run as a
+ * readable row does (#8525). Fail-closed: once the probe has matched a reset value token in the
+ * row or in a newer row of the run, the row may lie inside a fragmented marker, and it stays.
+ */
+function oversizedRowEndsRun(message: MuxMessage | null, probe: HistoryResetProbe): boolean {
+  return message !== null || probe.resetStage === 0;
+}
+
+/**
  * Provider-only location: bound row/probe carryover, not the amount of context scanned.
  * `visit` sees every delivered row and may request a stop; the stop is honored only right
  * after a readable row that is not the start, where no scan state carries over. A stopped scan
@@ -787,11 +797,7 @@ export async function findProviderHistoryStart(
   // What one delivered row decides: the start, a stop, or nothing yet (undefined).
   type Delivered = LocatedHistoryBoundary | typeof STOPPED | undefined;
   /** `endsRun`: the row ends the run of unreadable rows that a reset floor excludes. */
-  const settle = (
-    start: number,
-    message: MuxMessage | null,
-    endsRun = message !== null
-  ): Delivered => {
+  const settle = (start: number, message: MuxMessage | null, endsRun: boolean): Delivered => {
     const stopRequested = visit?.({ start, size, message }) === true;
     if (endsRun) unreadableRunEnd = null;
     else unreadableRunEnd ??= rowEnd;
@@ -853,13 +859,10 @@ export async function findProviderHistoryStart(
     // A row turns oversized when its probe starts (add), so the probe marks it.
     if (oversizedProbe)
       return recoverOversizedBoundary(start, oversizedProbe).then((message) =>
-        // Never parsed here, an oversized row can be a message that the full read returns, so it
-        // ends the run a reset floor excludes, as a readable row does (#8525). Fail-closed: once
-        // the probe has matched a reset value token in this row or a newer one of the run, the
-        // row may lie inside a fragmented marker, and it stays in the run.
-        settle(start, message, message !== null || probe.resetStage === 0)
+        settle(start, message, oversizedRowEndsRun(message, probe))
       );
-    return settle(start, readBufferedRow());
+    const message = readBufferedRow();
+    return settle(start, message, message !== null);
   };
   // Chunks by index from the end of the file, so every chunk is read once and the loop always
   // ends (a moving offset could stop moving).
