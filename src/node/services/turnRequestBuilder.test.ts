@@ -9,6 +9,7 @@ import { afterEach, describe, expect, it, mock, spyOn } from "bun:test";
 import { CODER_GOOGLE_PROVIDER_OPTIONS_NAMESPACE } from "@/common/constants/coderOAuth";
 import { CONTEXT_BOUNDARY_KINDS } from "@/common/constants/contextBoundary";
 import { MULTI_PROJECT_CONFIG_KEY } from "@/common/constants/multiProject";
+import { EXPERIMENT_IDS, type ExperimentId } from "@/common/constants/experiments";
 import type { ProvidersConfigMap } from "@/common/orpc/types";
 import { createMuxMessage, type MuxMessage } from "@/common/types/message";
 import type { WorkspaceMetadata } from "@/common/types/workspace";
@@ -25,6 +26,7 @@ import {
   TurnRequestBuilder,
   assembleBudgetCheckedPromptPayload,
   prepareProviderRequestMessages,
+  resolveBashVariant,
   resolveMuxProjectRootForHostFs,
   resolveXumToolScope,
   type PrepareModelAttemptOptions,
@@ -608,6 +610,26 @@ describe("TurnRequestBuilder tool scope", () => {
     } finally {
       await cleanup();
     }
+  });
+});
+
+describe("resolveBashVariant", () => {
+  const onlyEnabled =
+    (...enabled: ExperimentId[]) =>
+    (id: ExperimentId) =>
+      enabled.includes(id);
+  const allBut = (disabled: ExperimentId) => (id: ExperimentId) => id !== disabled;
+
+  it("selects bash-only bash only with the bash-only experiment and XUM_TEST_BASH_ONLY_BASH=1", () => {
+    const forced = { XUM_TEST_BASH_ONLY_BASH: "1" };
+    expect(resolveBashVariant(onlyEnabled(EXPERIMENT_IDS.BASH_ONLY), forced)).toBe("bashOnly");
+
+    expect(resolveBashVariant(onlyEnabled(), forced)).toBe("flat");
+    expect(resolveBashVariant(allBut(EXPERIMENT_IDS.BASH_ONLY), forced)).toBe("flat");
+    expect(resolveBashVariant(onlyEnabled(EXPERIMENT_IDS.BASH_ONLY), {})).toBe("flat");
+    expect(
+      resolveBashVariant(onlyEnabled(EXPERIMENT_IDS.BASH_ONLY), { XUM_TEST_BASH_ONLY_BASH: "0" })
+    ).toBe("flat");
   });
 });
 
