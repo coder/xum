@@ -78,7 +78,8 @@ async function clickRunGitInit(view: ReturnType<typeof renderApp>) {
 async function findTrustDialog(view: ReturnType<typeof renderApp>) {
   return waitFor(
     () => {
-      const dialog = view.container.ownerDocument.body.querySelector<HTMLElement>('[role="dialog"]');
+      const dialog =
+        view.container.ownerDocument.body.querySelector<HTMLElement>('[role="dialog"]');
       if (!dialog) throw new Error("Trust dialog not found");
       return dialog;
     },

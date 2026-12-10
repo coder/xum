@@ -1928,7 +1928,6 @@ export class ProjectService {
     if (typeof projectPath !== "string" || projectPath.trim().length === 0) {
       return Err("Project path is required");
     }
-    let claimKey: string | null = null;
     try {
       const validation = await validateProjectPath(projectPath);
       if (!validation.valid) {
@@ -1944,26 +1943,34 @@ export class ProjectService {
           "This project must be trusted before running git init. Trust the project in Settings → Project trust."
         );
       }
-      // Same exclusive claim as create(): concurrent initializations of one directory
-      // could double-commit or let one call's failure rollback delete the other's .git.
-      const canonicalPath = await resolveRealProjectPath(normalizedPath).catch(
-        () => normalizedPath
+      const result = await this.withGitInitClaim(normalizedPath, () =>
+        this.initializeGitRepository(normalizedPath, gitHooksAllowed(trusted))
       );
-      if (this.activeGitInits.has(canonicalPath)) {
-        return Err("Another project creation is already initializing this directory");
-      }
-      this.activeGitInits.add(canonicalPath);
-      claimKey = canonicalPath;
-      const result = await this.initializeGitRepository(normalizedPath, gitHooksAllowed(trusted));
       return result.success ? Ok(undefined) : result;
     } catch (error) {
       const message = getErrorMessage(error);
       log.error("Failed to initialize git repository:", error);
       return Err(`Failed to initialize git repository: ${message}`);
+    }
+  }
+
+  /**
+   * Same exclusive claim as create(): concurrent initializations of one directory could
+   * double-commit or let one call's failure rollback delete the other's .git.
+   */
+  private async withGitInitClaim<T>(
+    normalizedPath: string,
+    initialize: () => Promise<Result<T>>
+  ): Promise<Result<T>> {
+    const canonicalPath = await resolveRealProjectPath(normalizedPath).catch(() => normalizedPath);
+    if (this.activeGitInits.has(canonicalPath)) {
+      return Err("Another project creation is already initializing this directory");
+    }
+    this.activeGitInits.add(canonicalPath);
+    try {
+      return await initialize();
     } finally {
-      if (claimKey) {
-        this.activeGitInits.delete(claimKey);
-      }
+      this.activeGitInits.delete(canonicalPath);
     }
   }
 

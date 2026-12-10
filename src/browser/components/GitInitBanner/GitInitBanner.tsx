@@ -11,14 +11,67 @@ interface GitInitBannerProps {
 }
 
 /**
+ * Runs git init at once in a trusted project, else asks to trust it first: the server refuses
+ * git init in an untrusted project (the commit runs the hooks of a repository already in the
+ * folder), as it refuses workspace creation, whose trust dialog this mirrors.
+ */
+function useTrustBeforeGitInit(
+  projectPath: string,
+  runGitInit: () => Promise<void>,
+  onTrustFailed: (message: string) => void
+) {
+  const { api } = useAPI();
+  const { getProjectConfig, refreshProjects } = useProjectContext();
+  const [isConfirming, setIsConfirming] = useState(false);
+
+  const request = () => {
+    if (getProjectConfig(projectPath)?.trusted === true) {
+      void runGitInit();
+    } else {
+      setIsConfirming(true);
+    }
+  };
+
+  const trustAndRun = async () => {
+    try {
+      if (!api) throw new Error("API not available");
+      await api.projects.setTrust({ projectPath, trusted: true });
+    } catch {
+      setIsConfirming(false);
+      onTrustFailed("Failed to trust project. Please try again.");
+      return;
+    }
+    publishProjectTrustChanged();
+    setIsConfirming(false);
+    refreshProjects().catch(() => {
+      // best-effort: trust was already persisted
+    });
+    await runGitInit();
+  };
+
+  const dialog = isConfirming ? (
+    <ConfirmationModal
+      isOpen
+      title="Trust this project?"
+      description="Running git init commits in this folder, which runs its git hooks. Only trust projects from sources you trust."
+      warning="Trusting also lets workspaces run .xum/init, .xum/tool_env, .xum/tool_pre, .xum/tool_post, and git hooks."
+      confirmLabel="Trust and run git init"
+      cancelLabel="Cancel"
+      onConfirm={trustAndRun}
+      onCancel={() => setIsConfirming(false)}
+    />
+  ) : null;
+
+  return { request, dialog };
+}
+
+/**
  * Banner prompting user to run git init for non-git directories.
  * Shown on the creation screen when the project is not a git repository.
  */
 export function GitInitBanner(props: GitInitBannerProps) {
   const { api } = useAPI();
-  const { getProjectConfig, refreshProjects } = useProjectContext();
   const [isLoading, setIsLoading] = useState(false);
-  const [isConfirmingTrust, setIsConfirmingTrust] = useState(false);
   const [isSuccess, setIsSuccess] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -45,32 +98,7 @@ export function GitInitBanner(props: GitInitBannerProps) {
     }
   }, [api, isLoading, isSuccess, props]);
 
-  // The server refuses git init in an untrusted project (the commit runs the hooks of a
-  // repository already in the folder), so ask for trust first, as workspace creation does.
-  const handleRunClick = () => {
-    if (getProjectConfig(props.projectPath)?.trusted === true) {
-      void handleGitInit();
-    } else {
-      setIsConfirmingTrust(true);
-    }
-  };
-
-  const trustAndRunGitInit = async () => {
-    try {
-      if (!api) throw new Error("API not available");
-      await api.projects.setTrust({ projectPath: props.projectPath, trusted: true });
-    } catch {
-      setIsConfirmingTrust(false);
-      setError("Failed to trust project. Please try again.");
-      return;
-    }
-    publishProjectTrustChanged();
-    setIsConfirmingTrust(false);
-    refreshProjects().catch(() => {
-      // best-effort: trust was already persisted
-    });
-    await handleGitInit();
-  };
+  const trustGate = useTrustBeforeGitInit(props.projectPath, handleGitInit, setError);
 
   // Success state
   if (isSuccess) {
@@ -114,7 +142,7 @@ export function GitInitBanner(props: GitInitBannerProps) {
       </div>
       <button
         type="button"
-        onClick={handleRunClick}
+        onClick={trustGate.request}
         disabled={isLoading}
         className="bg-accent hover:bg-accent-button-hover text-accent-foreground inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-sm font-medium transition-colors disabled:opacity-50"
         data-testid="git-init-button"
@@ -128,18 +156,7 @@ export function GitInitBanner(props: GitInitBannerProps) {
           "Run git init"
         )}
       </button>
-      {isConfirmingTrust && (
-        <ConfirmationModal
-          isOpen
-          title="Trust this project?"
-          description="Running git init commits in this folder, which runs its git hooks. Only trust projects from sources you trust."
-          warning="Trusting also lets workspaces run .xum/init, .xum/tool_env, .xum/tool_pre, .xum/tool_post, and git hooks."
-          confirmLabel="Trust and run git init"
-          cancelLabel="Cancel"
-          onConfirm={trustAndRunGitInit}
-          onCancel={() => setIsConfirmingTrust(false)}
-        />
-      )}
+      {trustGate.dialog}
     </div>
   );
 }
