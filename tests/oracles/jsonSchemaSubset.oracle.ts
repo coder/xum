@@ -74,7 +74,9 @@
  * that states neither a type nor an enum only has to admit null. A value that S accepts only
  * through keys lift drops is outside "sound" as well: S rejects it once they are gone, and a
  * closed object cannot carry them. So is, on the MCP path, a value that S rejects once every
- * propertyNames is gone: dropping one inside a oneOf, a not or an if can narrow the schema.
+ * propertyNames is gone: dropping one inside a oneOf, a not or an if can narrow the schema. On
+ * the workflow path the degraded original lowers a value by its own branches: a keyword it drops
+ * can keep a branch of S from matching.
  */
 
 import fc from "fast-check";
@@ -2223,6 +2225,20 @@ const SHAPES: readonly Shape[] = [
     }),
   },
   {
+    // minProperties is dropped, so in what the provider schema accepts a null under the branch
+    // still stands for an omission, though the branch itself rejects the object without it.
+    name: "a union branch that only minProperties keeps from matching",
+    enters: ["an optional property that admits null", "an optional property that rejects null"],
+    root: object([
+      optional("a", {
+        kind: "union",
+        keyword: UNION_KEYWORDS.indexOf("anyOf"),
+        branches: [object([optional("a", leaf("string"))], { minProperties: true }), leaf("null")],
+      }),
+    ]),
+    paths: ["workflow"],
+  },
+  {
     name: "an allOf that declares a property",
     enters: ["an optional property that rejects null"],
     root: object(
@@ -2566,10 +2582,12 @@ function faithfulBreak(plan: SchemaPlan, provider: Json, sent: readonly Sent[]):
         );
       if (differ !== undefined) return differ;
     }
-    // The degraded schema is not the host's: a branch that only an own __proto__ key keeps the
-    // host from matching still says which nulls stand for an omission.
-    const within = lowerWorkflow(plan.schema, candidate, asWritten);
-    if (!accepts(degradeWorkflow(plan.schema), within))
+    // The degraded schema lowers the value by its own branches, as written: one that only a
+    // dropped keyword (minProperties, not, if) or an own __proto__ key keeps from matching still
+    // says which nulls stand for an omission.
+    const degraded = degradeWorkflow(plan.schema);
+    const within = lowerWorkflow(degraded, candidate, asWritten);
+    if (!accepts(degraded, within))
       return violation(
         "sent",
         `the provider schema accepts ${shown}, whose lowering ${canonical(within)} even the degraded schema rejects`,
@@ -2594,7 +2612,7 @@ oracleProperty({
     statement:
       'For every S and every value w that the provider schema P accepts, the tool receives lower(w): w without the null of each optional property whose original schema rejects null (and, on the MCP path, without "" on an optional parameter), through properties and items, a value inside a composition matched to the first branch that validates. degrade(S), the original without the keywords its path states it drops, accepts lower(w), and the workflow host accepts w exactly when S accepts lower(w).',
     authority: `${HOST_NULL} ${SANITIZER_DOCS} OpenAI structured outputs, "Some type-specific keywords are not yet supported". ${DECISIONS}`,
-    limits: `format is not validated (no format validator is installed). The MCP server is not run: what it receives is the observation. The workflow degrade table: allOf beyond object type, properties and required (${DECIDED_0812}), not, if/then/else, dependentRequired, dependentSchemas, minProperties, maxProperties and oneOf's exclusivity (the gate reports a node that holds both anyOf and oneOf, ${DECIDED_0712}); the MCP table: minLength, maxLength, uniqueItems, minProperties, maxProperties, default, examples, deprecated, readOnly, writeOnly under properties, items, additionalProperties, anyOf, allOf and $defs, and propertyNames anywhere. The workflow host does not validate a field named __proto__: Ajv drops that name from properties as a prototype-pollution guard, so the host verdict reads S without it (${DECIDED_0712}). On the MCP path, an object-level oneOf or anyOf (on the object or in one of its allOf branches) can reject what the "" and null drops leave when a branch requires a dropped name (${DECIDED_0712}). The host's error wording and paths are not checked, only its verdict (${DECIDED_0712}). ${GATE_DOMAIN_LIMIT} ${TOOL_SHAPE_LIMIT} ${MCP_SPEC_LIMIT} ${METHOD_KEY_LIMIT}`,
+    limits: `format is not validated (no format validator is installed). The MCP server is not run: what it receives is the observation. The workflow degrade table: allOf beyond object type, properties and required (${DECIDED_0812}), not, if/then/else, dependentRequired, dependentSchemas, minProperties, maxProperties and oneOf's exclusivity (the gate reports a node that holds both anyOf and oneOf, ${DECIDED_0712}); the MCP table: minLength, maxLength, uniqueItems, minProperties, maxProperties, default, examples, deprecated, readOnly, writeOnly under properties, items, additionalProperties, anyOf, allOf and $defs, and propertyNames anywhere. On the workflow path degrade(S) lowers w by its own branches: a branch of S that only a dropped keyword (minProperties, not, if) keeps from validating still says which nulls stand for an omission. The workflow host does not validate a field named __proto__: Ajv drops that name from properties as a prototype-pollution guard, so the host verdict reads S without it (${DECIDED_0712}). On the MCP path, an object-level oneOf or anyOf (on the object or in one of its allOf branches) can reject what the "" and null drops leave when a branch requires a dropped name (${DECIDED_0712}). The host's error wording and paths are not checked, only its verdict (${DECIDED_0712}). ${GATE_DOMAIN_LIMIT} ${TOOL_SHAPE_LIMIT} ${MCP_SPEC_LIMIT} ${METHOD_KEY_LIMIT}`,
   },
   histories: {
     arbitrary: schemaHistory,
