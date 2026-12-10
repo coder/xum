@@ -40,6 +40,7 @@ import {
   injectPostCompactionAttachments,
   type AnthropicThinkingReplay,
   type RequestAgentTransition,
+  type RowAfter,
 } from "@/browser/utils/messages/modelMessageTransform";
 import { anthropicModelUsesAdaptiveThinking } from "@/common/utils/ai/providerOptions";
 import {
@@ -72,6 +73,12 @@ export interface PrepareMessagesOptions {
   agentTransitionRowId?: string;
   /** The note goes right before agentTransitionRowId's row (AgentTransitionRecord.before). */
   agentTransitionBefore?: boolean;
+  /**
+   * The request-only rows sent after a history row, by row id (the MCP Apps context blocks a
+   * resume or retry added there, placeRequestContext): each goes among the row's agent switch
+   * notes where it went out (injectAgentTransition).
+   */
+  afterRows?: ReadonlyMap<string, readonly RowAfter[]>;
   /** Plan content for plan→exec handoff injection. */
   planContentForTransition?: string;
   /** Plan file path for transition context. */
@@ -217,10 +224,11 @@ export async function convertMessagesForProvider(
 
   // --- XumMessage-level transforms ---
 
-  // Agent switch notes, with the plan on a plan→exec handoff.
+  // Agent switch notes, with the plan on a plan→exec handoff, and the rows sent among them.
   const messagesWithAgentContext = injectAgentTransition(
     messagesWithSentinel,
-    requestAgentTransition(opts)
+    requestAgentTransition(opts),
+    opts.afterRows
   );
 
   // Inject post-compaction attachments (plan file, loaded skills, edited files) after compaction summary

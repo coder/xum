@@ -852,8 +852,9 @@ describe("AIService records on one row", () => {
 
   // An exec resume after a plan reply's partial row ends with [CONTINUE] and the agent switch
   // note after it, and that row records both. The note's record is the row as the request read
-  // it, so written after continueSent it would drop that record.
-  it("a resume that switches agents leaves the note and the [CONTINUE] record on the row", async () => {
+  // it, so written after continueSent it would drop that record. Each updateHistory rewrites all
+  // of chat.jsonl, so both records go in one write.
+  it("a resume that switches agents records the note and the [CONTINUE] in one row write", async () => {
     const testHistory = await createTestHistoryService();
     try {
       const metadata = createLocalWorkspaceMetadata("both-records", testHistory.tempDir);
@@ -873,6 +874,7 @@ describe("AIService records on one row", () => {
       }
       const history = await harness.historyService.getHistoryFromLatestBoundary(metadata.id);
       if (!history.success) throw new Error(history.error);
+      const writes = spyOn(harness.historyService, "updateHistory");
 
       const result = await harness.service.streamMessage({
         messages: history.data,
@@ -882,6 +884,7 @@ describe("AIService records on one row", () => {
       });
       expect(result.success).toBe(true);
 
+      expect(writes.mock.calls.filter(([, row]) => row.id === "a1")).toHaveLength(1);
       const after = await harness.historyService.getHistoryFromLatestBoundary(metadata.id);
       if (!after.success) throw new Error(after.error);
       const partial = after.data.find((row) => row.id === "a1");
@@ -2382,7 +2385,7 @@ describe("AIService.streamMessage compaction boundary slicing", () => {
     expect(result.success).toBe(true);
     const ids = harness.preparedPayloadMessageIds[0] ?? [];
     expect(ids.filter((id) => id === "t1" || id === "t2")).toEqual([...testCase.expected]);
-    expect(ids.includes("mcp-app-context")).toBe(testCase.contextShare > 0);
+    expect(ids.some((id) => id.endsWith("mcp-app-context"))).toBe(testCase.contextShare > 0);
   });
 
   // Every top-level workspace may set a goal: delegated workspace turns,

@@ -1,9 +1,9 @@
 /**
  * The driver of the request-prefix parity oracle (requestPrefixParity.oracle.ts). One chat runs
  * the way a workspace runs it: each turn's request is rebuilt from chat.jsonl with
- * `assemblePromptPayload` (after `commitPartial`, as aiService does; then the agent switch note's
- * row and `recordSentContinue`, in that order, as turnRequestBuilder writes them before it
- * appends the turn's row), the real StreamManager streams it through the real AI SDK provider
+ * `assemblePromptPayload` (after `commitPartial`, as aiService does; then `recordRequestRows`
+ * writes the records of the newest row it sends, as turnRequestBuilder does before it appends
+ * the turn's row), the real StreamManager streams it through the real AI SDK provider
  * (Anthropic Messages behind Xum's wire cache wrapper, or OpenAI Responses) against a scripted
  * local `fetch`, and StreamManager writes the assistant row to a real HistoryService on a temp
  * dir. Every request body is captured at `fetch`, after the cache wrapper: the bytes the provider
@@ -34,6 +34,7 @@ import {
 import { createContextBudgetRejectedMessage } from "@/common/utils/messages/contextBudgetRejection";
 import { WORKFLOW_TRIGGER_DISPLAY_METADATA_TYPE } from "@/common/utils/workflowRunMessages";
 import { buildProviderOptions } from "@/common/utils/ai/providerOptions";
+import { isModelHiddenMessage } from "@/common/utils/messages/modelHiddenMessages";
 import { attachModelOnlyToolNotifications } from "@/common/utils/tools/internalToolResultFields";
 import { createRuntime } from "@/node/runtime/runtimeFactory";
 import { HistoryService } from "@/node/services/historyService";
@@ -53,11 +54,11 @@ import { createTestHistoryService } from "@/node/services/testHistoryService";
 import { createToolInputDepthGuardMiddleware } from "@/node/services/toolInputDepthGuardMiddleware";
 import { ToolCallDisplayRegistry } from "@/node/services/toolCallDisplayRegistry";
 import { withExecutionScope } from "@/node/services/tools/withExecutionScope";
-import { assemblePromptPayload, recordSentContinue } from "@/node/services/turnContextAssembler";
+import { assemblePromptPayload, recordRequestRows } from "@/node/services/turnContextAssembler";
 import {
-  APP_CONTEXT_TEXT,
   DEEP_ROW,
   LEGACY_SENT,
+  CONTINUE_SENTINEL,
   NOTE_TOOLS,
   ONE_PIXEL_PNG,
   PLAN_PATH,
@@ -963,17 +964,40 @@ function continueRecords(rows: readonly MuxMessage[]): RowRecord[] {
     id: row.id,
     continueSent: row.metadata?.continueSent === true,
     notes: (row.metadata?.agentTransition ?? []).map((note) => note.text),
+    continueRow:
+      row.role === "user" &&
+      row.parts.length === 1 &&
+      row.parts[0].type === "text" &&
+      row.parts[0].text === CONTINUE_SENTINEL,
   }));
 }
 
-function appContextMessage(): MuxMessage {
-  return createMuxMessage("mcp-app-context", "user", APP_CONTEXT_TEXT, { synthetic: true });
+/**
+ * As AgentSession.streamWithHistory does before every request: a history whose model-visible
+ * tail is a complete reply (a resume after an answer) gets a persisted [CONTINUE] row.
+ */
+async function appendContinueAfterReply(session: Session, history: MuxMessage[]): Promise<boolean> {
+  const last = history.findLast((message) => !isModelHiddenMessage(message));
+  if (last?.role !== "assistant" || last.metadata?.partial === true) return false;
+  const row = createMuxMessage(`user-${session.nextSequence}`, "user", "[CONTINUE]", {
+    timestamp: 1_000 + session.nextSequence,
+    synthetic: true,
+  });
+  const result = await session.historyService.appendToHistory(WORKSPACE_ID, row);
+  if (!result.success) throw new Error(result.error);
+  session.nextSequence = (row.metadata?.historySequence ?? session.nextSequence) + 1;
+  return true;
+}
+
+/** The turn's MCP Apps context, as turnRequestBuilder builds the request-only row. */
+function appContextMessage(text: string): MuxMessage {
+  return createMuxMessage("mcp-app-context", "user", text, { synthetic: true });
 }
 
 /**
- * Each turn's request as turnRequestBuilder assembles it: under the turn's agent, with the tools
- * the agent switch note names, and on an exec turn the plan file buildPlanInstructions reads for a
- * plan handoff (the note sends it only after a plan reply).
+ * Each turn's request as turnRequestBuilder assembles it: under the turn's agent and with its MCP
+ * Apps context, with the tools the agent switch note names, and on an exec turn the plan file
+ * buildPlanInstructions reads for a plan handoff (the note sends it only after a plan reply).
  */
 async function buildPayload(
   plan: Plan,
@@ -999,12 +1023,16 @@ async function buildPayload(
     planFilePath: PLAN_PATH,
     ...(plan.wire === "anthropic" ? { anthropicCacheTtl: "1h" as const } : {}),
     workspaceId: WORKSPACE_ID,
-    ...(plan.appContext ? { requestContextMessage: appContextMessage() } : {}),
+    ...(turn.appContext != null
+      ? { requestContextMessage: appContextMessage(turn.appContext) }
+      : {}),
     tagHistoryItemIds: plan.tagIds,
     // As AgentSession's toolMediaRetryInput passes it, from a 413 until a turn completes.
     ...(turn.dropToolMedia ? { dropToolMedia: true } : {}),
     // As AgentSession passes a send's own user row (its preparation's inputPublication).
     ...(turnUserRowId != null ? { turnUserRowId } : {}),
+    // As AgentSession sets it: a resume or retry sends rows that already went out.
+    resumesTurn: turn.start === "resume",
   });
 }
 
@@ -1099,7 +1127,10 @@ export async function driveChat(
       for (const row of turn.before) await appendRow(session, row);
       const turnUserRowId = turn.user != null ? await appendUser(session, turn.user) : undefined;
       await session.historyService.commitPartial(WORKSPACE_ID);
-      const history = await readHistory(session.historyService);
+      let history = await readHistory(session.historyService);
+      if (await appendContinueAfterReply(session, history)) {
+        history = await readHistory(session.historyService);
+      }
       if (turn.index === 0 && plan.corrupt.length > 0) await buildDirect(run, turn, history, tools);
       let payload: Awaited<ReturnType<typeof buildPayload>>;
       try {
@@ -1114,22 +1145,10 @@ export async function driveChat(
         observe(`${label}: rebuild`, data(payload.messages));
         observe(`${label}: reload`, data(reloaded.messages));
         // What turnRequestBuilder writes once the request is built, before the turn's empty row:
-        // the row the request's agent switch note goes next to records it, then the record of a
-        // [CONTINUE] this request ends with. The note's row is the row as the request read it,
-        // so it goes first; recordSentContinue reads the row fresh and keeps the note. Both are
-        // part of building the request, so a throw from either is a build that threw.
-        if (payload.agentTransitionRow != null) {
-          const recorded = await session.historyService.updateHistory(
-            WORKSPACE_ID,
-            payload.agentTransitionRow
-          );
-          if (!recorded.success) throw new Error(recorded.error);
-        }
-        await recordSentContinue(
-          session.historyService,
-          WORKSPACE_ID,
-          payload.providerRequestMessages
-        );
+        // the newest row the request sends records its agent switch note, its new MCP Apps
+        // context block and a [CONTINUE] this request ends with after it, in one write. It is
+        // part of building the request, so a throw from it is a build that threw.
+        await recordRequestRows(session.historyService, WORKSPACE_ID, payload);
       } catch (error) {
         observe(`${label}: build threw`, String(error));
         return;

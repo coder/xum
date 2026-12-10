@@ -7,6 +7,8 @@ import type { ModelMessage, AssistantModelMessage, ToolModelMessage, UserModelMe
 import {
   isContextBudgetWarningMessage,
   type AgentTransitionRecord,
+  type McpAppContextAfterBlock,
+  type McpAppContextRecord,
   type MuxMessage,
   type MuxMetadata,
   type MuxReasoningPart,
@@ -38,7 +40,9 @@ import { renderAttachmentsToContentWithBudget } from "./attachmentRenderer";
  * went out after that row, so they now follow the row before it, whose request-only copy records
  * them after its own (injectAgentTransition). The notes are fixed user rows, not the row's
  * content: a request with thinking off drops a row of thinking alone that a resume's note
- * followed, and every later request still sends that note.
+ * followed, and every later request still sends that note. The MCP Apps context blocks the row
+ * records after it (MuxMetadata.mcpAppContext) stay the same way, among the moved notes where
+ * they went out (decision 10 of tests/oracles/requestPrefixParity.oracle.ts).
  *
  * @param messages - The messages to filter
  * @param preserveReasoningOnly - If true, keep reasoning-only messages (for Extended Thinking)
@@ -54,8 +58,9 @@ export function filterEmptyAssistantMessages(
       kept.push(msg);
       continue;
     }
-    // Copied even when the dropped row records no note: the copy is request-only, and an empty
-    // list reads as no notes (recordedAgentTransitions), so the request is the same.
+    // Copied even when the dropped row records no note or block: the copy is request-only, and
+    // empty records read as none (recordedAgentTransitions, recordedRequestContext), so the
+    // request is the same.
     const previous = kept.at(-1);
     if (previous !== undefined) {
       kept[kept.length - 1] = {
@@ -66,11 +71,49 @@ export function filterEmptyAssistantMessages(
             ...recordedAgentTransitions(previous),
             ...recordedAgentTransitions(msg),
           ],
+          mcpAppContext: withBlocksAfter(previous, msg),
         },
       };
     }
   }
   return kept;
+}
+
+/**
+ * `previous`'s MCP Apps context record, then the blocks the dropped `row` records after it: they
+ * went out after `row`'s notes, which now follow `previous`'s own, so each counts those too. A
+ * block before `row` is not moved: a request writes one only before the user row it ends with.
+ */
+function withBlocksAfter(previous: MuxMessage, row: MuxMessage): McpAppContextRecord {
+  const own = recordedRequestContext(previous);
+  const notes = recordedAgentTransitions(previous).length;
+  const moved = (recordedRequestContext(row).after ?? []).map((block) => ({
+    text: block.text,
+    notes: notes + block.notes,
+  }));
+  return { ...own, after: [...(own.after ?? []), ...moved] };
+}
+
+/**
+ * The MCP Apps context blocks requests sent at `row` (MuxMetadata.mcpAppContext); a row without
+ * one has an empty record. chat.jsonl is untrusted on read: a field of the wrong type records
+ * nothing.
+ */
+export function recordedRequestContext(row: MuxMessage): McpAppContextRecord {
+  const { before, after } = (row.metadata?.mcpAppContext ?? {}) as Record<string, unknown>;
+  return {
+    ...(typeof before === "string" ? { before } : {}),
+    ...(Array.isArray(after) ? { after: after.filter(isAfterBlock) } : {}),
+  };
+}
+
+function isAfterBlock(block: unknown): block is McpAppContextAfterBlock {
+  return (
+    typeof block === "object" &&
+    block !== null &&
+    typeof (block as { text?: unknown }).text === "string" &&
+    typeof (block as { notes?: unknown }).notes === "number"
+  );
 }
 
 /**
@@ -238,6 +281,15 @@ export interface RequestAgentTransition {
 }
 
 /**
+ * A request-only row a request sends after a history row (an MCP Apps context block), once the
+ * first `notes` of the agent switch notes that row records went out.
+ */
+export interface RowAfter {
+  message: MuxMessage;
+  notes: number;
+}
+
+/**
  * Agent switch notes as synthetic user rows, next to the row that records them
  * (MuxMetadata.agentTransition), then this request's own (`note`). A switch turn's send sends its
  * note right before the user row it wrote, so the user's text comes last, as before the note was
@@ -247,13 +299,15 @@ export interface RequestAgentTransition {
  * so writing it again at each rebuild would rewrite the cached request from the note on (prompt
  * cache). The row is written before the request goes out, so it holds the note even when the turn
  * leaves no reply row, and anything a later request adds comes after it, a resume's next note
- * included.
+ * included. `after` holds the other rows sent after a row, by row id: each goes among the row's
+ * notes where it went out, so a rebuild repeats the order sent.
  *
  * @returns Messages with the agent switch notes put in
  */
 export function injectAgentTransition(
   messages: MuxMessage[],
-  note?: RequestAgentTransition
+  note?: RequestAgentTransition,
+  after?: ReadonlyMap<string, readonly RowAfter[]>
 ): MuxMessage[] {
   const result: MuxMessage[] = [];
   let pending: { sentinelId: string; rows: MuxMessage[] } | undefined;
@@ -264,14 +318,41 @@ export function injectAgentTransition(
     }
     const notes = recordedAgentTransitions(message);
     if (note?.rowId === message.id) notes.push(note.record);
-    const rows = notes.map((record, index) => agentTransitionRow(message.id, index, record.text));
-    result.push(...rows.filter((_row, index) => notes[index].before === true), message);
-    const after = rows.filter((_row, index) => notes[index].before !== true);
-    if (after.length > 0) {
-      pending = { sentinelId: continueSentinelId(message.id), rows: after };
-    }
+    result.push(
+      ...notes.flatMap((record, index) =>
+        record.before === true ? [agentTransitionRow(message.id, index, record.text)] : []
+      ),
+      message
+    );
+    const rows = rowsSentAfter(message.id, notes, after?.get(message.id) ?? []);
+    if (rows.length > 0) pending = { sentinelId: continueSentinelId(message.id), rows };
   }
   return pending === undefined ? result : [...result, ...pending.rows];
+}
+
+/**
+ * What goes out after row `rowId`: its notes as rows (a note that goes before the row counts
+ * among them but went out there), each of `after` once its notes went out.
+ */
+function rowsSentAfter(
+  rowId: string,
+  notes: readonly AgentTransitionRecord[],
+  after: readonly RowAfter[]
+): MuxMessage[] {
+  const rows: MuxMessage[] = [];
+  let sent = 0;
+  // A row that counts more notes than the row holds (chat.jsonl is untrusted) follows them all.
+  const sendNotes = (count: number) => {
+    for (; sent < Math.min(count, notes.length); sent++) {
+      if (notes[sent].before !== true) rows.push(agentTransitionRow(rowId, sent, notes[sent].text));
+    }
+  };
+  for (const row of after) {
+    sendNotes(row.notes);
+    rows.push(row.message);
+  }
+  sendNotes(notes.length);
+  return rows;
 }
 
 /**

@@ -583,7 +583,7 @@ describe("assemblePromptPayload", () => {
       ...overrides,
     });
 
-  test("puts request context at the start of the newest user message, or last without one", async () => {
+  test("puts request context at the start of the newest user message", async () => {
     const context = createMuxMessage("ctx", "user", "VIEW-CONTEXT");
     const turns = [
       createMuxMessage("u1", "user", "FIRST"),
@@ -615,9 +615,9 @@ describe("assemblePromptPayload", () => {
       expect.objectContaining({ type: "text", text: "VIEW-CONTEXT" }),
       expect.objectContaining({ type: "text", text: "NEWEST" }),
     ]);
-    expect(await order(turns)).toEqual(["FIRST", "ANSWER", "VIEW-CONTEXT"]);
-    const plain = await assemble({ history: turns });
-    const withContext = await assemble({ history: turns, requestContextMessage: context });
+    const newest = [...turns, createMuxMessage("u2", "user", "NEWEST")];
+    const plain = await assemble({ history: newest });
+    const withContext = await assemble({ history: newest, requestContextMessage: context });
     expect(withContext.system).toEqual(plain.system);
   });
 
@@ -638,25 +638,292 @@ describe("assemblePromptPayload", () => {
     expect(wire.indexOf("NEWEST")).toBeLessThan(wire.indexOf("SVG-BODY"));
   });
 
-  test("puts request context before the request a trailing partial assistant continues", async () => {
-    const context = createMuxMessage("ctx", "user", "VIEW-CONTEXT");
-    // The refusal fallback (and an interrupted turn) ends the history in the partial reply.
+  // Decision 10 of tests/oracles/requestPrefixParity.oracle.ts: a block stays where it was first
+  // sent, so the next request repeats the bytes the last one sent.
+  const contextOrder = (payload: Awaited<ReturnType<typeof assemble>>, texts: string[]) => {
+    const wire = JSON.stringify(payload.messages);
+    return texts
+      .filter((text) => wire.includes(text))
+      .sort((a, b) => wire.indexOf(a) - wire.indexOf(b));
+  };
+  const recordedTurns = (before: string) => [
+    createMuxMessage("u1", "user", "FIRST", { historySequence: 0, mcpAppContext: { before } }),
+    createMuxMessage("a1", "assistant", "ANSWER", { historySequence: 1 }),
+  ];
+
+  test("request context for a resume goes after the partial reply and its [CONTINUE] row", async () => {
+    // The refusal fallback (and an interrupted turn) ends the history in the partial reply: a
+    // retry of the resume sends the [CONTINUE] sentinel again, so the context goes after it.
     const history = [
       createMuxMessage("u1", "user", "FIRST"),
       createMuxMessage("a1", "assistant", "ANSWER"),
       createMuxMessage("u2", "user", "NEWEST"),
-      createMuxMessage("a2", "assistant", "PARTIAL", { partial: true }),
+      createMuxMessage("a2", "assistant", "PARTIAL", { historySequence: 3, partial: true }),
     ];
-    const payload = await assemble({ history, requestContextMessage: context });
-    const wire = JSON.stringify(payload.messages);
-    const order = ["FIRST", "ANSWER", "VIEW-CONTEXT", "NEWEST", "PARTIAL"]
-      .filter((text) => wire.includes(text))
-      .sort((a, b) => wire.indexOf(a) - wire.indexOf(b));
-    expect(order).toEqual(["FIRST", "ANSWER", "VIEW-CONTEXT", "NEWEST", "PARTIAL"]);
-    // Nothing but the continuation sentinel follows the partial reply.
-    const afterPartial = wire.slice(wire.indexOf("PARTIAL"));
-    expect(afterPartial).not.toContain("VIEW-CONTEXT");
-    expect(afterPartial).toContain("[CONTINUE]");
+    const payload = await assemble({
+      history,
+      requestContextMessage: createMuxMessage("ctx", "user", "VIEW-CONTEXT"),
+      resumesTurn: true,
+    });
+    expect(
+      contextOrder(payload, ["FIRST", "ANSWER", "NEWEST", "PARTIAL", "[CONTINUE]", "VIEW-CONTEXT"])
+    ).toEqual(["FIRST", "ANSWER", "NEWEST", "PARTIAL", "[CONTINUE]", "VIEW-CONTEXT"]);
+    expect(payload.messages.at(-1)?.content).toEqual([
+      expect.objectContaining({ type: "text", text: "[CONTINUE]" }),
+      expect.objectContaining({ type: "text", text: "VIEW-CONTEXT" }),
+    ]);
+    expect(payload.recordRow?.id).toBe("a2");
+    expect(payload.recordRow?.metadata?.mcpAppContext).toEqual({
+      after: [{ text: "VIEW-CONTEXT", notes: 0 }],
+    });
+  });
+
+  test("a new request context is returned on its row for the caller to record", async () => {
+    const newest = createMuxMessage("u2", "user", "NEWEST", { historySequence: 2 });
+    const history = [createMuxMessage("u1", "user", "FIRST", { historySequence: 0 }), newest];
+    const payload = await assemble({
+      history,
+      requestContextMessage: createMuxMessage("ctx", "user", "VIEW-CONTEXT"),
+      // The rendered row carries an [id: ...] tag; the recorded row must be the history's own.
+      tagHistoryItemIds: true,
+    });
+    expect(payload.recordRow).toEqual({
+      ...newest,
+      metadata: { ...newest.metadata, mcpAppContext: { before: "VIEW-CONTEXT" } },
+    });
+  });
+
+  test("an unchanged request context stays on the row that recorded it", async () => {
+    const newest = createMuxMessage("u2", "user", "NEWEST", { historySequence: 2 });
+    const payload = await assemble({
+      history: [...recordedTurns("VIEW-CONTEXT"), newest],
+      requestContextMessage: createMuxMessage("ctx", "user", "VIEW-CONTEXT"),
+    });
+    expect(contextOrder(payload, ["VIEW-CONTEXT", "FIRST", "ANSWER", "NEWEST"])).toEqual([
+      "VIEW-CONTEXT",
+      "FIRST",
+      "ANSWER",
+      "NEWEST",
+    ]);
+    expect(JSON.stringify(payload.messages).split("VIEW-CONTEXT")).toHaveLength(2);
+    expect(payload.recordRow).toBeUndefined();
+    // Without a live context (a view closed), the row keeps the block it was sent with.
+    const closed = await assemble({ history: [...recordedTurns("VIEW-CONTEXT"), newest] });
+    expect(JSON.stringify(closed.messages)).toBe(JSON.stringify(payload.messages));
+    expect(closed.recordRow).toBeUndefined();
+  });
+
+  test("a changed request context rides on the newest row; the recorded row keeps its block", async () => {
+    const payload = await assemble({
+      history: [...recordedTurns("OLD-CONTEXT"), createMuxMessage("u2", "user", "NEWEST")],
+      requestContextMessage: createMuxMessage("ctx", "user", "NEW-CONTEXT"),
+    });
+    expect(
+      contextOrder(payload, ["OLD-CONTEXT", "FIRST", "ANSWER", "NEW-CONTEXT", "NEWEST"])
+    ).toEqual(["OLD-CONTEXT", "FIRST", "ANSWER", "NEW-CONTEXT", "NEWEST"]);
+    expect(payload.recordRow?.id).toBe("u2");
+    expect(payload.recordRow?.metadata?.mcpAppContext).toEqual({ before: "NEW-CONTEXT" });
+  });
+
+  test("a context changed before a retry goes after the row that already went out", async () => {
+    // The failed attempt sent u2 with no block of its own; the retry says so (resumesTurn).
+    const history = [
+      ...recordedTurns("OLD-CONTEXT"),
+      createMuxMessage("u2", "user", "NEWEST", { historySequence: 2 }),
+    ];
+    const payload = await assemble({
+      history,
+      requestContextMessage: createMuxMessage("ctx", "user", "NEW-CONTEXT"),
+      resumesTurn: true,
+    });
+    expect(
+      contextOrder(payload, ["OLD-CONTEXT", "FIRST", "ANSWER", "NEWEST", "NEW-CONTEXT"])
+    ).toEqual(["OLD-CONTEXT", "FIRST", "ANSWER", "NEWEST", "NEW-CONTEXT"]);
+    expect(payload.recordRow?.metadata?.mcpAppContext).toEqual({
+      after: [{ text: "NEW-CONTEXT", notes: 0 }],
+    });
+    // A later request sends both blocks where they went.
+    const later = await assemble({
+      history: [
+        ...history.slice(0, 2),
+        createMuxMessage("u2", "user", "NEWEST", {
+          historySequence: 2,
+          mcpAppContext: { after: [{ text: "NEW-CONTEXT", notes: 0 }] },
+        }),
+        createMuxMessage("a2", "assistant", "REPLY", { historySequence: 3 }),
+        createMuxMessage("u3", "user", "LATEST", { historySequence: 4 }),
+      ],
+      requestContextMessage: createMuxMessage("ctx", "user", "NEW-CONTEXT"),
+    });
+    expect(
+      contextOrder(later, ["OLD-CONTEXT", "FIRST", "NEWEST", "NEW-CONTEXT", "REPLY", "LATEST"])
+    ).toEqual(["OLD-CONTEXT", "FIRST", "NEWEST", "NEW-CONTEXT", "REPLY", "LATEST"]);
+  });
+
+  test("a request that drops a row still sends the blocks it records, and records its own on the row before it", async () => {
+    // A resume after a Stop in thinking alone sent RESUME-CONTEXT after the partial row. With
+    // thinking off the request drops that row (a row of reasoning alone), not the block.
+    const history: MuxMessage[] = [
+      createMuxMessage("u1", "user", "FIRST", { historySequence: 0 }),
+      {
+        id: "a1",
+        role: "assistant",
+        parts: [{ type: "reasoning", text: "THINKING" }],
+        metadata: {
+          historySequence: 1,
+          partial: true,
+          mcpAppContext: { after: [{ text: "RESUME-CONTEXT", notes: 0 }] },
+        },
+      },
+    ];
+    const same = await assemble({
+      history,
+      requestContextMessage: createMuxMessage("ctx", "user", "RESUME-CONTEXT"),
+      resumesTurn: true,
+    });
+    expect(contextOrder(same, ["FIRST", "THINKING", "RESUME-CONTEXT"])).toEqual([
+      "FIRST",
+      "RESUME-CONTEXT",
+    ]);
+    // The newest block sent is still RESUME-CONTEXT: the request adds none.
+    expect(same.recordRow).toBeUndefined();
+
+    const changed = await assemble({
+      history,
+      requestContextMessage: createMuxMessage("ctx", "user", "NEW-CONTEXT"),
+      resumesTurn: true,
+    });
+    expect(contextOrder(changed, ["FIRST", "RESUME-CONTEXT", "NEW-CONTEXT"])).toEqual([
+      "FIRST",
+      "RESUME-CONTEXT",
+      "NEW-CONTEXT",
+    ]);
+    // u1's own record gets the new block alone: RESUME-CONTEXT stays recorded on a1.
+    expect(changed.recordRow?.id).toBe("u1");
+    expect(changed.recordRow?.metadata?.mcpAppContext).toEqual({
+      after: [{ text: "NEW-CONTEXT", notes: 0 }],
+    });
+  });
+
+  test("a context that first appears at a retry goes after the row too", async () => {
+    const payload = await assemble({
+      history: [createMuxMessage("u1", "user", "FIRST", { historySequence: 0 })],
+      requestContextMessage: createMuxMessage("ctx", "user", "VIEW-CONTEXT"),
+      resumesTurn: true,
+    });
+    expect(contextOrder(payload, ["FIRST", "VIEW-CONTEXT"])).toEqual(["FIRST", "VIEW-CONTEXT"]);
+    expect(payload.recordRow?.metadata?.mcpAppContext).toEqual({
+      after: [{ text: "VIEW-CONTEXT", notes: 0 }],
+    });
+  });
+
+  test("a context with no row to ride on goes out alone and records nothing", async () => {
+    // No history row reaches the request: the block is sent last, as before blocks rode on rows.
+    // A compaction request sizes it too.
+    for (const options of [
+      { resumesTurn: false },
+      { resumesTurn: true },
+      { compactionInputBudgetTokens: 1_000 },
+    ]) {
+      const payload = await assemble({
+        history: [],
+        requestContextMessage: createMuxMessage("ctx", "user", "VIEW-CONTEXT"),
+        ...options,
+      });
+      expect(payload.messages.map((message) => message.role)).toEqual(["user"]);
+      expect(JSON.stringify(payload.messages)).toContain("VIEW-CONTEXT");
+      expect(payload.recordRow).toBeUndefined();
+    }
+  });
+
+  test("a context at a resume of a complete reply goes after AgentSession's [CONTINUE] row", async () => {
+    const sentinel = createMuxMessage("u2", "user", "[CONTINUE]", {
+      historySequence: 2,
+      synthetic: true,
+    });
+    const payload = await assemble({
+      history: [
+        createMuxMessage("u1", "user", "FIRST", { historySequence: 0 }),
+        createMuxMessage("a1", "assistant", "ANSWER", { historySequence: 1 }),
+        sentinel,
+      ],
+      requestContextMessage: createMuxMessage("ctx", "user", "VIEW-CONTEXT"),
+      resumesTurn: true,
+    });
+    expect(contextOrder(payload, ["FIRST", "ANSWER", "[CONTINUE]", "VIEW-CONTEXT"])).toEqual([
+      "FIRST",
+      "ANSWER",
+      "[CONTINUE]",
+      "VIEW-CONTEXT",
+    ]);
+    expect(payload.recordRow).toEqual({
+      ...sentinel,
+      metadata: {
+        ...sentinel.metadata,
+        mcpAppContext: { after: [{ text: "VIEW-CONTEXT", notes: 0 }] },
+      },
+    });
+  });
+
+  // A resume and its retries add an agent switch note and a context block at the same row (the
+  // stopped reply): each goes after what already went out there, and one request that adds both
+  // sends the block, then the note. Every later request repeats that order from the row's records.
+  test.each([
+    {
+      name: "one resume adds both: the block, then the note",
+      requests: [{ agent: "plan", context: true }],
+      order: ["VIEW-CONTEXT", "[Agent switched"],
+    },
+    {
+      name: "a retry's note goes after the block its resume sent",
+      requests: [
+        { agent: "exec", context: true },
+        { agent: "plan", context: true },
+      ],
+      order: ["VIEW-CONTEXT", "[Agent switched"],
+    },
+    {
+      name: "a retry's block goes after the note its resume sent",
+      requests: [
+        { agent: "plan", context: false },
+        { agent: "plan", context: true },
+      ],
+      order: ["[Agent switched", "VIEW-CONTEXT"],
+    },
+  ])("an agent switch and a context at one row: $name", async ({ requests, order }) => {
+    let history = [
+      createMuxMessage("u1", "user", "FIRST", { historySequence: 0 }),
+      createMuxMessage("a1", "assistant", "PARTIAL", {
+        historySequence: 1,
+        partial: true,
+        agentId: "exec",
+      }),
+    ];
+    const send = async (request: (typeof requests)[number]) => {
+      const payload = await assemble({
+        history,
+        effectiveAgentId: request.agent,
+        requestContextMessage: request.context
+          ? createMuxMessage("ctx", "user", "VIEW-CONTEXT")
+          : undefined,
+        resumesTurn: true,
+      });
+      // The caller persists the recorded row before the request goes out.
+      const recorded = payload.recordRow;
+      if (recorded) history = history.map((row) => (row.id === recorded.id ? recorded : row));
+      return payload;
+    };
+    let last = await send(requests[0]);
+    for (const request of requests.slice(1)) last = await send(request);
+    expect(contextOrder(last, ["PARTIAL", "[CONTINUE]", ...order])).toEqual([
+      "PARTIAL",
+      "[CONTINUE]",
+      ...order,
+    ]);
+    // Another retry adds nothing and repeats the bytes the last request sent.
+    const again = await send(requests[requests.length - 1]);
+    expect(again.recordRow).toBeUndefined();
+    expect(JSON.stringify(again.messages)).toBe(JSON.stringify(last.messages));
   });
 
   type AssembleOverrides = Partial<Parameters<typeof assemblePromptPayload>[0]>;

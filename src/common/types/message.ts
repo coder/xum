@@ -1046,6 +1046,28 @@ export function hasTokenUsage(
   );
 }
 
+/** A block McpAppContextRecord.after records. */
+export interface McpAppContextAfterBlock {
+  text: string;
+  /**
+   * How many of the agent switch notes sent after the row (MuxMetadata.agentTransition) went out
+   * before this block, so a rebuild sends the notes and the blocks in the order they went out.
+   */
+  notes: number;
+}
+
+/** MuxMetadata.mcpAppContext: the MCP Apps context blocks sent at a row. */
+export interface McpAppContextRecord {
+  /** The block sent before this user row's text, when the row first went out. */
+  before?: string;
+  /**
+   * Blocks sent right after this row once it had gone out, in order: a context that changed
+   * before a request that resumed or retried the turn this row ends. After a partial reply they
+   * follow its [CONTINUE] sentinel.
+   */
+  after?: McpAppContextAfterBlock[];
+}
+
 /** One plugin's message.send context for a user row (see MuxMetadata.pluginHookContext). */
 export interface PluginHookContextEntry {
   pluginId: string;
@@ -1205,7 +1227,7 @@ export interface MuxMetadata {
   partial?: boolean; // Whether this message was interrupted and is incomplete
   /**
    * On a partial assistant row: a request ended with the [CONTINUE] sentinel after this row (a
-   * resume or a retry), written before that request was sent (recordSentContinue). The sentinel
+   * resume or a retry), written before that request was sent (recordRequestRows). The sentinel
    * is request-only, so without this record a rebuild drops it once a user row follows this row,
    * and the request no longer starts with the bytes the resume sent (prompt cache).
    */
@@ -1305,6 +1327,12 @@ export interface MuxMetadata {
    * stays stable and later turns keep it. Not shown in the user's bubble.
    */
   pluginHookContext?: PluginHookContextEntry[];
+  /**
+   * The MCP Apps model context blocks (`<mcp-app-context>`) sent at this row. Every later
+   * request sends them there again (placeRequestContext), so the cached prefix stays the same.
+   * Request-only: never shown in the user's bubble. The oRPC message schema leaves it out.
+   */
+  mcpAppContext?: McpAppContextRecord;
 
   /**
    * ACP-only correlation id propagated through stream events so prompt() can
