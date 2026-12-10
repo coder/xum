@@ -12,13 +12,27 @@ enum APIError: Error, LocalizedError, Equatable {
     var errorDescription: String? {
         switch self {
         case .unauthorized: "Sign-in required"
-        // An oRPC error says what went wrong in `message`; any other body is shown as it came.
-        case .http(let code, let body):
-            JSONValue.parse(Data(body.utf8))?["message"]?.string.flatMap { $0.isEmpty ? nil : $0 } ?? "Server error \(code): \(body.prefix(120))"
+        // A raw JSON or HTML body means nothing to a reader: the status says more.
+        case .http(let code, _): Self.plainMessage(self) ?? "Server error \(code)"
         case .transport(let m): m
         case .decoding: "Unexpected response"
         case .rejected(let m): m
         }
+    }
+
+    /// What the server said, when it said it in words: a JSON body yields only its string
+    /// `message` or `error`, never the body itself.
+    static func plainMessage(_ error: Error) -> String? {
+        let text: String?
+        switch error as? APIError {
+        case .http(_, let body)?:
+            if let json = JSONValue.parse(Data(body.utf8)) { text = json.string ?? json["message"]?.string ?? json["error"]?.string }
+            else { text = body.contains("<") ? nil : body }
+        case .rejected(let m)?, .transport(let m)?: text = m
+        default: text = nil
+        }
+        guard let t = text?.trimmingCharacters(in: .whitespacesAndNewlines), !t.isEmpty, t.count <= 200, !t.contains("\n"), !t.hasPrefix("{") else { return nil }
+        return t
     }
 }
 
@@ -66,6 +80,8 @@ struct APIClient: Sendable {
     /// Runs when a call or stream loses the server, so the app can check whether it went Offline
     /// instead of waiting for the next scheduled probe.
     var onTransportFailure: (@MainActor @Sendable () -> Void)?
+    /// Set for a server reached through Coder's app proxy: adds the Coder credential to its requests.
+    var coder: CoderGate?
     /// The saved provider options (ModelSettings.sendProviderOptions) for every send and resume,
     /// as the web's send options carry them; `nil` until the server's config is loaded.
     var providerOptions: (@MainActor @Sendable () -> JSONValue?)?
@@ -79,7 +95,7 @@ struct APIClient: Sendable {
 
     /// The server names a GitHub session after the User-Agent of its sign-in request, so it must
     /// hold the device noun and must not hold `Safari/` (src/node/services/serverAuthService.ts).
-    static var userAgent: String {
+    nonisolated static var userAgent: String {
         let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0"
         return "Xum-iOS/\(version) (\(DeviceNoun.current))"
     }
@@ -90,7 +106,7 @@ struct APIClient: Sendable {
 
     /// Auth travels only in the headers the credential sets: a cookie jar would add a stored
     /// session to requests for a server that was signed out or edited.
-    private static func configuration() -> URLSessionConfiguration {
+    nonisolated private static func configuration() -> URLSessionConfiguration {
         let c = URLSessionConfiguration.default
         c.httpCookieStorage = nil
         c.httpShouldSetCookies = false
@@ -98,7 +114,9 @@ struct APIClient: Sendable {
         return c
     }
 
-    private static let session: URLSession = {
+    nonisolated static var probeSession: URLSession { session }
+
+    nonisolated private static let session: URLSession = {
         let c = configuration()
         c.timeoutIntervalForRequest = 20
         c.waitsForConnectivity = false
@@ -117,8 +135,11 @@ struct APIClient: Sendable {
         // silent longer than the default idle timeout.
         "agentPlugins/preview", "agentPlugins/install", "agentPlugins/previewUpdate", "agentPlugins/update",
         "agentPlugins/checkUpdates", "agentPlugins/signOutPluginServers",
+        // /dream and /refine answer only after their LLM pass, and a /workflow start waits for
+        // the running turn to end.
+        "memory/consolidate", "refinements/run", "refinements/apply", "workflows/start",
     ]
-    private static let turnSession: URLSession = {
+    nonisolated private static let turnSession: URLSession = {
         let c = configuration()
         c.timeoutIntervalForRequest = 24 * 3600
         c.timeoutIntervalForResource = 24 * 3600
@@ -126,7 +147,7 @@ struct APIClient: Sendable {
         return URLSession(configuration: c)
     }()
 
-    private static let streamSession: URLSession = {
+    nonisolated private static let streamSession: URLSession = {
         let c = configuration()
         c.timeoutIntervalForRequest = 24 * 3600
         c.timeoutIntervalForResource = 7 * 24 * 3600
@@ -154,14 +175,17 @@ struct APIClient: Sendable {
         return r
     }
 
-    private static let sendProcedures: Set<String> = ["workspace/sendMessage", "workspace/resumeStream"]
+    /// Each send procedure's key for its send options; a workflow's continuation is a send too.
+    private static let sendProcedures: [String: String] = [
+        "workspace/sendMessage": "options", "workspace/resumeStream": "options", "workflows/start": "continuationOptions",
+    ]
 
-    /// A send or resume body with `options.providerOptions`, unless its caller set its own.
+    /// A send body with its options' `providerOptions`, unless its caller set its own.
     static func withProviderOptions(_ procedure: String, _ body: JSONValue?, _ providerOptions: JSONValue?) -> JSONValue? {
-        guard sendProcedures.contains(procedure), let providerOptions, var b = body?.object, var options = b["options"]?.object,
+        guard let key = sendProcedures[procedure], let providerOptions, var b = body?.object, var options = b[key]?.object,
               options["providerOptions"] == nil else { return body }
         options["providerOptions"] = providerOptions
-        b["options"] = .object(options)
+        b[key] = .object(options)
         return .object(b)
     }
 
@@ -172,8 +196,8 @@ struct APIClient: Sendable {
         let response: URLResponse
         do {
             let session = Self.turnProcedures.contains(procedure) ? Self.turnSession : Self.session
-            let send = transport?.send ?? { try await session.data(for: $0) }
-            let saved = Self.sendProcedures.contains(procedure) ? await providerOptions?() : nil
+            let send = sender(transport?.send ?? Self.live(session, followRedirects: coder == nil))
+            let saved = Self.sendProcedures[procedure] != nil ? await providerOptions?() : nil
             let body = Self.withProviderOptions(procedure, body, saved)
             (data, response) = try await send(request(procedure, body: body))
         } catch {
@@ -207,7 +231,7 @@ struct APIClient: Sendable {
         let data: Data
         let response: URLResponse
         do {
-            let send = transport?.send ?? { try await Self.session.data(for: $0) }
+            let send = sender(transport?.send ?? Self.live(Self.session, followRedirects: coder == nil))
             (data, response) = try await send(r)
         } catch {
             throw APIError.transport(error.localizedDescription)
@@ -227,6 +251,43 @@ struct APIClient: Sendable {
         return (id, authorize)
     }
 
+    /// Wraps `base` in the Coder gate of a Coder-hosted server, as every call here is.
+    func sender(_ base: @escaping @Sendable (URLRequest) async throws -> (Data, URLResponse))
+        -> @Sendable (URLRequest) async throws -> (Data, URLResponse) {
+        guard let coder else { return base }
+        return { try await coder.send($0, via: base) }
+    }
+
+    /// A Coder app's requests refuse redirects, so the gate sees Coder's sign-in redirect.
+    nonisolated static func live(_ session: URLSession, followRedirects: Bool) -> @Sendable (URLRequest) async throws -> (Data, URLResponse) {
+        let delegate: NoRedirect? = followRedirects ? nil : .shared
+        return { @Sendable r in try await session.data(for: r, delegate: delegate) }
+    }
+
+    /// The stream session's body in line-sized chunks, for a transport that wraps the stream.
+    nonisolated static func liveStream(followRedirects: Bool) -> HTTPTransport.Stream {
+        { request in
+            let (bytes, response) = try await streamSession.bytes(for: request, delegate: followRedirects ? nil : NoRedirect.shared)
+            let chunks = AsyncThrowingStream<Data, Error> { continuation in
+                let task = Task {
+                    do {
+                        var line = Data()
+                        for try await byte in bytes {
+                            line.append(byte)
+                            if byte == 0x0A { continuation.yield(line); line.removeAll(keepingCapacity: true) }
+                        }
+                        if !line.isEmpty { continuation.yield(line) }
+                        continuation.finish()
+                    } catch {
+                        continuation.finish(throwing: error)
+                    }
+                }
+                continuation.onTermination = { _ in task.cancel() }
+            }
+            return (chunks, response)
+        }
+    }
+
     /// A Result's `error` is a string or a typed object (SendMessageError and friends) whose
     /// text is in `message`, `raw` or `reason`, else only its type and provider.
     static func resultError(_ e: JSONValue?) -> String {
@@ -239,14 +300,22 @@ struct APIClient: Sendable {
     /// Subscription: yields each SSE `data:` payload as JSON. Ends when the server closes the
     /// stream or the consuming task is cancelled. `opened` runs once the server accepted it,
     /// before any event is read.
+    /// `buffering` bounds the events waiting for a slow consumer; the default keeps them all.
     func subscribe(_ procedure: String, _ body: JSONValue? = nil,
+                   buffering: AsyncThrowingStream<JSONValue, Error>.Continuation.BufferingPolicy = .unbounded,
                    opened: (@MainActor @Sendable () async -> Void)? = nil) -> AsyncThrowingStream<JSONValue, Error> {
         let req = request(procedure, body: body, stream: true)
         let session = Self.streamSession
-        let open = transport?.stream
+        let open: HTTPTransport.Stream? = if let coder {
+            { [stream = transport?.stream ?? Self.liveStream(followRedirects: false)] r in
+                try await coder.stream(r, via: stream)
+            }
+        } else {
+            transport?.stream
+        }
         let onUnauthorized = onUnauthorized
         let onTransportFailure = onTransportFailure
-        return AsyncThrowingStream { continuation in
+        return AsyncThrowingStream(bufferingPolicy: buffering) { continuation in
             // Off the main actor: with several chats streaming, reading and decoding every SSE
             // line there competed with rendering.
             let task = Task.detached {

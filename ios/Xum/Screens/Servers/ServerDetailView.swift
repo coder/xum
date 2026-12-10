@@ -48,6 +48,7 @@ struct ServerDetailView: View {
         let status = model.servers.shownStatus(serverID)
         return List {
             Section { statusCard(server, status) }
+            if let link = server.coder { CoderSection(server: server, link: link, status: status) }
             addressesSection(server)
             signInSection(server, status)
             Section("Server") {
@@ -229,7 +230,7 @@ struct ServerDetailView: View {
             model.servers.addReported(reported, to: serverID)
         }
         if server.credentialKind == .token {
-            offersGitHub = await ServerProbe.offersGitHub(at: model.servers.url(for: server), transport: APIClient.probeTransport) == true
+            offersGitHub = await ServerProbe.offersGitHub(at: model.servers.url(for: server), transport: model.servers.transport(for: server)) == true
         }
         // Web: src/browser/features/Settings/Sections/ServerAccessSection.tsx:99 (serverAuth.listSessions).
         if server.credentialKind == .githubSession, let sessions = try? await client.call("serverAuth/listSessions").array {

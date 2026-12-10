@@ -1736,6 +1736,29 @@ describe("ProviderService.setConfig", () => {
     }
   });
 
+  // Keep-warm is on unless turned off: Settings shows it on for an absent or malformed value,
+  // as the backend treats it.
+  it.each([
+    { stored: false, surfaced: false },
+    { stored: true, surfaced: undefined },
+    { stored: undefined, surfaced: undefined },
+    { stored: "false", surfaced: undefined },
+  ])("surfaces Anthropic cacheKeepWarm $stored as $surfaced", ({ stored, surfaced }) => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "mux-provider-service-"));
+    try {
+      const config = new Config(tmpDir);
+      new ProvidersConfigStore(config.rootDir).saveProvidersConfig({
+        anthropic: { apiKey: "sk-ant-test", cacheKeepWarm: stored },
+      } as Parameters<ProvidersConfigStore["saveProvidersConfig"]>[0]);
+
+      const cfg = new ProviderService(config).getConfig();
+
+      expect(cfg.anthropic.cacheKeepWarm).toBe(surfaced);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
   it("surfaces disableBetaFeatures: true for Anthropic", () => {
     withTempConfig((config, service) => {
       new ProvidersConfigStore(config.rootDir).saveProvidersConfig({

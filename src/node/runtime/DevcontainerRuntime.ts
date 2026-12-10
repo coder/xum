@@ -812,6 +812,22 @@ export class DevcontainerRuntime extends LocalBaseRuntime {
     );
   }
 
+  /**
+   * A file tool's `~` is the container user's home, as for bash and resolvePath: a path outside
+   * the workspace mount is read and written in the container, where the plan file lives
+   * (planStorage.ts). Before ensureReady the container user is unknown, and `~` keeps the host's
+   * meaning.
+   */
+  override normalizePath(targetPath: string, basePath: string): string {
+    const target = targetPath.trim();
+    // expandTildeForContainer changes only a `~` path whose container home it knows.
+    const containerPath = this.expandTildeForContainer(target);
+    // resolve, not normalize: trailing slashes drop, as they do for every other path.
+    return containerPath === target
+      ? super.normalizePath(target, basePath)
+      : path.posix.resolve(containerPath);
+  }
+
   override async resolvePath(filePath: string): Promise<string> {
     let expanded = this.expandTildeForContainer(filePath);
 

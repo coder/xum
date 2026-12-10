@@ -10,15 +10,20 @@ extension View {
             .listRowSeparatorTint(XumColor.border)
     }
 
+    /// A text input's box inside a surface row, like the web's `Input` (`border-border-medium`,
+    /// rounded). Without it an empty field shows only its placeholder and does not read as editable.
+    func inputFieldChrome() -> some View {
+        self
+            .padding(.horizontal, 10)
+            .padding(.vertical, 8)
+            .background(XumColor.surfacePrimary, in: RoundedRectangle(cornerRadius: XumMetrics.tileSmallRadius))
+            .overlay(RoundedRectangle(cornerRadius: XumMetrics.tileSmallRadius).strokeBorder(XumColor.borderSecondary))
+    }
+
     /// The one primary action on a screen: the web's filled `surface-invert-primary` button with
     /// `content-invert` text.
     func primaryActionStyle(controlSize: ControlSize = .extraLarge) -> some View {
-        self
-            .buttonStyle(.borderedProminent)
-            .buttonBorderShape(.capsule)
-            .controlSize(controlSize)
-            .tint(XumColor.surfaceInvertPrimary)
-            .foregroundStyle(XumColor.contentInvert)
+        buttonStyle(PrimaryActionButtonStyle()).controlSize(controlSize)
     }
 
     /// A button inside a card: the web's `outline` variant.
@@ -33,6 +38,32 @@ extension View {
             .buttonBorderShape(.capsule)
             .controlSize(controlSize)
             .tint(XumColor.contentPrimary)
+    }
+}
+
+/// The primary button at the system prominent button's sizes. Not the system style itself: it
+/// swaps in its own fill when disabled, which is black in the dark theme under the
+/// `content-invert` label. Disabled keeps the look at half opacity, like the web's
+/// `disabled:opacity-50`.
+struct PrimaryActionButtonStyle: ButtonStyle {
+    @Environment(\.isEnabled) private var isEnabled
+    @Environment(\.controlSize) private var controlSize
+
+    func makeBody(configuration: Configuration) -> some View {
+        let (font, horizontal, vertical): (Font, CGFloat, CGFloat) = switch controlSize {
+        case .mini, .small: (.subheadline, 10, 5)
+        case .regular: (.body, 12, 7)
+        default: (.body, 20, 15)
+        }
+        configuration.label
+            .font(font)
+            .multilineTextAlignment(.center)
+            .foregroundStyle(XumColor.contentInvert)
+            .padding(.horizontal, horizontal)
+            .padding(.vertical, vertical)
+            .background(Capsule().fill(XumColor.surfaceInvertPrimary))
+            .contentShape(Capsule())
+            .opacity(isEnabled ? (configuration.isPressed ? 0.8 : 1) : 0.5)
     }
 }
 

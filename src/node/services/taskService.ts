@@ -283,6 +283,7 @@ import type { StreamStopCause } from "@/common/types/streamStopCause";
 import {
   isActiveWorkflowRunStatus,
   isTerminalWorkflowRunStatus,
+  workflowRunKeepsChildTasks,
   WORKFLOW_BACKGROUND_CONTINUATION_STATUSES,
   type WorkflowRunRecord,
   type WorkflowRunStatus,
@@ -4175,7 +4176,8 @@ export class TaskService implements AgentTaskIntegration {
 
   // Workflow abort/interrupt is the source of truth: task-level restart and stream-end
   // recovery must not resurrect a workflow child (or its descendants) once the owning run
-  // is no longer active. Manual workflow_resume replays from the workflow journal instead.
+  // was stopped or completed (workflowRunKeepsChildTasks). Manual workflow_resume replays
+  // from the workflow journal instead.
   private findWorkflowTaskOwnersInAncestry(
     index: AgentTaskIndex,
     taskId: string
@@ -4235,7 +4237,7 @@ export class TaskService implements AgentTaskIntegration {
           reason: `workflow run belongs to ${run.workspaceId}, not ${parentWorkspaceId}`,
         };
       }
-      if (isActiveWorkflowRunStatus(run.status)) {
+      if (workflowRunKeepsChildTasks(run)) {
         return null;
       }
       return {
@@ -12737,10 +12739,9 @@ export class TaskService implements AgentTaskIntegration {
         // Peer sends must not count as fresh user attention: resetAutoResumeCount clears the
         // auto-resume budget and the user's interrupt latch, which only the user or parent may do.
         skipAutoResumeReset: true,
-        // Unique key ⇒ never coalesces (removable dedupe keys force a sealed queue entry), so
-        // sender attribution, queue caps, and previews survive later queued messages.
+        // Unique key ⇒ never coalesces (a dedupe key seals its queue entry), so sender
+        // attribution, queue caps, and previews survive later queued messages.
         queueDedupeKey: `${AGENT_PEER_MESSAGE_DEDUPE_PREFIX}${senderWorkspaceId}:${randomUUID()}`,
-        removableQueueDedupeKey: true,
         workspaceTurnContinuation: workspaceTurnMuxMetadata != null,
         preTurnMessages: [payloadRow],
         onAccepted: () => {
@@ -13746,13 +13747,13 @@ export class TaskService implements AgentTaskIntegration {
    * owning workflow run is no longer active. Covers both children the startup prepass
    * just transitioned to "interrupted" (inactive workflow owner) and historical garbage
    * left by interrupts before this sweep existed. Delegates to
-   * sweepEndedWorkflowRunTasks per inactive run so blocked reported ancestors are also
-   * resolved. Returns the number of inactive runs swept.
+   * sweepEndedWorkflowRunTasks per owning run so blocked reported ancestors are also
+   * resolved.
    */
-  private async archiveLeftoverTasksOfInactiveWorkflowRuns(): Promise<number> {
+  private async archiveLeftoverTasksOfInactiveWorkflowRuns(): Promise<void> {
     const cfg = this.config.loadConfigOrDefault();
     const index = this.buildAgentTaskIndex(cfg);
-    const inactiveRunIds = new Set<string>();
+    const runIds = new Set<string>();
     for (const [taskId, workspace] of index.byId) {
       if (isWorkspaceArchived(workspace.archivedAt, workspace.unarchivedAt)) continue;
       // Seed from two unarchived shapes so a crash mid-sweep still self-heals:
@@ -13760,20 +13761,20 @@ export class TaskService implements AgentTaskIntegration {
       // - reported tasks, covering a crash after phase 1 archived the interrupted
       //   children but before phase 2 archived the reported ancestor they block —
       //   at that point no unarchived interrupted task remains to re-seed the run.
-      // Reported tasks of ACTIVE runs are filtered out by the inactivity check below.
       if (workspace.taskStatus !== "interrupted" && !hasCompletedAgentReport(workspace)) {
         continue;
       }
-      // Non-workflow-owned tasks have no owner in ancestry → null → skipped (user-spawned
-      // interrupted tasks intentionally stay visible).
-      const inactiveOwner = await this.getInactiveWorkflowTaskOwnerForRecovery(taskId, cfg, index);
-      if (inactiveOwner == null) continue;
-      inactiveRunIds.add(inactiveOwner.runId);
+      // Non-workflow-owned tasks have no owner in ancestry → skipped (user-spawned
+      // interrupted tasks intentionally stay visible). Every owning run is a candidate and the
+      // sweep skips the active ones: a failed run keeps its running children
+      // (getInactiveWorkflowTaskOwner), but these leftovers of it are swept all the same.
+      for (const owner of this.findWorkflowTaskOwnersInAncestry(index, taskId)) {
+        runIds.add(owner.workflowTask.runId);
+      }
     }
-    for (const runId of inactiveRunIds) {
+    for (const runId of runIds) {
       await this.sweepEndedWorkflowRunTasks(runId);
     }
-    return inactiveRunIds.size;
   }
 
   /**
@@ -16031,9 +16032,7 @@ export class TaskService implements AgentTaskIntegration {
         ...(params.resolveRecipientHold === true ? { honorRecipientHold: true } : {}),
         ...(params.preTurnMessages != null ? { preTurnMessages: params.preTurnMessages } : {}),
         ...(params.onAccepted != null ? { onAccepted: params.onAccepted } : {}),
-        ...(params.queueDedupeKey != null
-          ? { queueDedupeKey: params.queueDedupeKey, removableQueueDedupeKey: true }
-          : {}),
+        ...(params.queueDedupeKey != null ? { queueDedupeKey: params.queueDedupeKey } : {}),
         ...(params.promoteAheadOfHiddenTurnEnd === true
           ? { promoteAheadOfHiddenTurnEnd: true }
           : {}),
@@ -16252,7 +16251,6 @@ export class TaskService implements AgentTaskIntegration {
         taskTurnKind: "required_report",
         startStreamInBackground: true,
         queueDedupeKey: taskRecoveryPromptDedupeKey(taskId, "timeout-finalization"),
-        removableQueueDedupeKey: true,
         onAccepted: persistFinalizationToken,
         onCanceled: (reason) => {
           log.debug("Workflow timeout finalization prompt was canceled", {
@@ -16864,6 +16862,17 @@ export class TaskService implements AgentTaskIntegration {
     const cfg = this.config.loadConfigOrDefault();
     const index = this.buildAgentTaskIndex(cfg);
     return this.listDescendantAgentTaskIdsFromIndex(index, workspaceId).length > 0;
+  }
+
+  /**
+   * Whether the workspace owns live work that will report back: a child task, a workspace turn
+   * or a workflow run (prompt-cache keep-warm treats it as a pending wake).
+   */
+  async hasPendingTaskOwnedWork(workspaceId: string): Promise<boolean> {
+    return this.hasActiveTaskOwnedWork(
+      workspaceId,
+      this.buildAgentTaskIndex(this.config.loadConfigOrDefault())
+    );
   }
 
   hasActiveDescendantAgentTasksForWorkspace(workspaceId: string): boolean {
@@ -20026,7 +20035,6 @@ export class TaskService implements AgentTaskIntegration {
         agentInitiated: true,
         taskTurnKind: "required_report",
         queueDedupeKey: taskRecoveryPromptDedupeKey(workspaceId, "completion"),
-        removableQueueDedupeKey: true,
         // Startup recovery gates the server listener: return once the prompt is accepted and
         // let stream startup (runtime readiness, MCP, model) continue in the background.
         startStreamInBackground: options?.reason === "startup",
@@ -21294,7 +21302,6 @@ export class TaskService implements AgentTaskIntegration {
         goalId: goal.goalId,
         taskTurnKind: kind,
         queueDedupeKey: taskRecoveryPromptDedupeKey(workspaceId, "goal"),
-        removableQueueDedupeKey: true,
         turnAdmission: token,
         admissionStale: isStale,
         // The one wrap-up is consumed only by an accepted send (a canceled or refused one leaves

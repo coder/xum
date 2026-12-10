@@ -105,14 +105,13 @@ jobs:
 
             echo "Release $RELEASE_TAG is incomplete (missing: ${MISSING_ASSETS[*]})"
             echo "Deleting $RELEASE_TAG so this run can rebuild desktop artifacts"
-            # Use API-only deletion so release cleanup never depends on local git state.
-            if release_id=$(gh api "repos/${GITHUB_REPOSITORY}/releases/tags/$RELEASE_TAG" --jq '.id' 2>/dev/null); then
-              gh api --silent -X DELETE "repos/${GITHUB_REPOSITORY}/releases/$release_id"
-            fi
+            # gh finds a draft by its tag name; the releases/tags API does not.
+            gh release delete "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --yes
             gh api --silent -X DELETE "repos/${GITHUB_REPOSITORY}/git/refs/tags/$RELEASE_TAG" || true
           fi
 
-          gh release create "$RELEASE_TAG" --prerelease --target "$BUILD_SHA" --title "$RELEASE_TAG" --notes "Automated nightly build from main ($(date -u +%Y-%m-%d))"
+          # A draft: the publish job publishes it once every asset is uploaded.
+          gh release create "$RELEASE_TAG" --draft --prerelease --target "$BUILD_SHA" --title "$RELEASE_TAG" --notes "Automated nightly build from main ($(date -u +%Y-%m-%d))"
           echo "should_build=true" >> "$GITHUB_OUTPUT"
 
   desktop-builds:
@@ -166,13 +165,29 @@ jobs:
             nightly-docker.txt --clobber \
             --repo "${{ github.repository }}"
 
-  # Clean up old nightly releases after version computation.
+  # GitHub locks the files of a release once it is published, so the nightly stays a draft until
+  # every asset is uploaded. Publishing creates the tag, and the updater does not see a draft.
+  publish:
+    name: Publish the nightly pre-release
+    needs: [compute-version, desktop-builds, docker-sentinel]
+    if: ${{ !cancelled() && needs.compute-version.result == 'success' && (needs.compute-version.outputs.should_build != 'true' || (needs.desktop-builds.result == 'success' && needs.docker-sentinel.result == 'success')) }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # Publish the draft pre-release
+    steps:
+      - name: Publish the draft
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ needs.compute-version.outputs.release_tag }}
+        run: gh release edit "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --draft=false --prerelease
+
+  # Clean up old nightly releases once this one is published.
   # - Reuse path (should_build=false): run cleanup to enforce single-nightly policy.
   # - Build path (should_build=true): run cleanup only after all builds succeed.
   cleanup-old-nightlies:
     name: Clean up old nightly releases
-    needs: [compute-version, desktop-builds, docker-sentinel]
-    if: needs.compute-version.result == 'success' && (needs.compute-version.outputs.should_build != 'true' || (needs.desktop-builds.result == 'success' && needs.docker-sentinel.result == 'success'))
+    needs: [compute-version, publish]
+    if: ${{ !cancelled() && needs.publish.result == 'success' }}
     runs-on: ubuntu-latest
     permissions:
       contents: write # Delete old pre-releases
@@ -188,10 +203,11 @@ jobs:
               .[]
               | select(.prerelease)
               | select(.tag_name | test("^v?[0-9]+\\.[0-9]+\\.[0-9]+-nightly\\.[0-9]+$"))
-              | .tag_name
+              | "\(.id) \(.tag_name)"
             '
           )
-          for tag in "${EXISTING[@]}"; do
+          for release in "${EXISTING[@]}"; do
+            read -r release_id tag <<< "$release"
             if [ "$tag" = "$CURRENT_TAG" ]; then
               echo "Keeping current nightly release $tag"
               continue
@@ -200,8 +216,7 @@ jobs:
             # Keep this cleanup job checkout-free: use API-only deletion (no local git).
             # A nightly from before the tags lost their v prefix loses its
             # release here but keeps its tag: this token may not delete v* tags.
-            if release_id=$(gh api "repos/${GITHUB_REPOSITORY}/releases/tags/$tag" --jq '.id' 2>/dev/null); then
-              gh api --silent -X DELETE "repos/${GITHUB_REPOSITORY}/releases/$release_id"
-            fi
+            # By id: the releases/tags API does not find the draft of a failed nightly.
+            gh api --silent -X DELETE "repos/${GITHUB_REPOSITORY}/releases/$release_id"
             gh api --silent -X DELETE "repos/${GITHUB_REPOSITORY}/git/refs/tags/$tag" || true
           done

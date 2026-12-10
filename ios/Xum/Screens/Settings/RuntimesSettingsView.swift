@@ -275,7 +275,9 @@ struct CoderDefaultsSection: View {
     static func templateOption(_ t: JSONValue) -> SettingOption? {
         guard let name = t["name"]?.string else { return nil }
         let org = t["organizationName"]?.string
-        let label = (t["displayName"]?.string ?? name) + (org.map { " (\($0))" } ?? "")
+        // The CLI lists an unset display name as "".
+        let display = t["displayName"]?.string.flatMap { $0.isEmpty ? nil : $0 } ?? name
+        let label = display + (org.map { " (\($0))" } ?? "")
         return SettingOption(value: templateKey(name, org), label: label)
     }
 

@@ -22,7 +22,7 @@ struct ServerAddress: Codable, Hashable, Sendable {
     /// `devbox.tail4e2c.ts.net:3000`; the scheme shows only for https.
     var label: String { Self.label(url) }
 
-    static func label(_ url: URL) -> String {
+    nonisolated static func label(_ url: URL) -> String {
         let host = url.host() ?? url.absoluteString
         let hostPort = url.port.map { "\(host):\($0)" } ?? host
         let path = url.path() == "/" ? "" : String(url.path().dropLast())
@@ -87,7 +87,9 @@ struct ServerAddress: Codable, Hashable, Sendable {
     static func isProtected(_ url: URL) -> Bool {
         if url.scheme?.lowercased() == "https" { return true }
         let h = (url.host() ?? "").lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
-        if h == "localhost" { return true }
+        // RFC 6761: resolvers answer every `.localhost` name with loopback (Coder's
+        // `*.localhost` wildcard app hosts rely on it).
+        if h == "localhost" || h.hasSuffix(".localhost") { return true }
         // Only literal addresses count: a hostname such as `127.attacker.example` resolves anywhere.
         return IPAddress(h)?.isLoopback ?? false
     }

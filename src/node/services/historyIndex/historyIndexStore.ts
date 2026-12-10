@@ -240,35 +240,59 @@ function removeDatabaseFiles(dbPath: string): void {
     fs.rmSync(dbPath + suffix, { force: true });
 }
 
+function schemaVersion(db: SqliteDatabase): number {
+  return Number(db.prepare("PRAGMA user_version").get()?.user_version ?? 0);
+}
+
+function isEmpty(db: SqliteDatabase): boolean {
+  return db.prepare("SELECT count(*) AS n FROM sqlite_master").get()?.n === 0;
+}
+
 function openAtVersion(dbPath: string): SqliteDatabase {
   const db = openSqliteDatabase(dbPath);
   try {
     db.exec(`PRAGMA busy_timeout = ${BUSY_TIMEOUT_MS}`);
-    const version = Number(db.prepare("PRAGMA user_version").get()?.user_version ?? 0);
-    const empty = db.prepare("SELECT count(*) AS n FROM sqlite_master").get()?.n === 0;
-    if (!empty && version !== HISTORY_INDEX_SCHEMA_VERSION) {
-      db.close();
-      removeDatabaseFiles(dbPath);
-      return openAtVersion(dbPath);
-    }
     // auto_vacuum takes effect only before the first table exists, so the size cap can free
     // the pages of a file this creates only (historyIndexEviction.ts).
-    if (empty) db.exec("PRAGMA auto_vacuum = INCREMENTAL");
+    if (isEmpty(db)) db.exec("PRAGMA auto_vacuum = INCREMENTAL");
     // journal_size_limit truncates the WAL after a checkpoint, which would otherwise keep the
     // size of the largest transaction it ever held.
     db.exec(
       "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; " +
         `PRAGMA journal_size_limit = ${WAL_SIZE_LIMIT_BYTES};`
     );
-    db.exec(SCHEMA_SQL);
-    // The only write an open of a current index would make: skipped, so the open takes no write
-    // lock and never waits for another connection's catch-up.
-    if (version !== HISTORY_INDEX_SCHEMA_VERSION) {
-      db.exec(`PRAGMA user_version = ${HISTORY_INDEX_SCHEMA_VERSION}`);
-    }
-    return db;
+    // A current index is opened without a write, so the open takes no write lock and never
+    // waits for another connection's catch-up.
+    if (schemaVersion(db) === HISTORY_INDEX_SCHEMA_VERSION || createSchema(db)) return db;
+    db.close();
+    removeDatabaseFiles(dbPath);
+    return openAtVersion(dbPath);
   } catch (error) {
     db.close();
+    throw error;
+  }
+}
+
+/**
+ * Creates the schema and stamps its version in one write transaction, deciding under its lock,
+ * so another connection sees either no tables or the whole schema at its version. It must never
+ * see tables at user_version 0: a second backend takes that for an outdated index and deletes
+ * the file the creating connection is using. False when the file holds another version's index.
+ */
+function createSchema(db: SqliteDatabase): boolean {
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    // Another connection may have created the index since this one read its version.
+    const version = schemaVersion(db);
+    const outdated = version !== HISTORY_INDEX_SCHEMA_VERSION && !isEmpty(db);
+    if (version !== HISTORY_INDEX_SCHEMA_VERSION && !outdated) {
+      db.exec(SCHEMA_SQL);
+      db.exec(`PRAGMA user_version = ${HISTORY_INDEX_SCHEMA_VERSION}`);
+    }
+    db.exec("COMMIT");
+    return !outdated;
+  } catch (error) {
+    db.exec("ROLLBACK");
     throw error;
   }
 }

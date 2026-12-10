@@ -159,6 +159,7 @@ enum AgentChoices {
 /// Experiment IDs the Settings pages read (src/common/constants/experiments.ts).
 enum Experiment {
     static let memory = "memory"
+    static let memoryConsolidation = "memory-consolidation"
     static let continuousCompaction = "continuous-compaction"
     static let tokenBudget = "tokenBudget"
     static let programmaticToolCalling = "programmatic-tool-calling"
@@ -229,6 +230,27 @@ struct TaskSettings: Equatable {
     }
 }
 
+/// Where a settings write was made, which decides where its failure shows.
+enum SettingsWriteOrigin: Sendable, Equatable {
+    case settingsPage
+    /// A chat's own controls (its bell, its compaction card), by workspace id.
+    case chat(String)
+}
+
+/// A failed write made from a chat, shown only in that chat. Each failure gets a new id, so a
+/// repeat shows again.
+struct ChatSaveFailure: Equatable, Sendable {
+    let id: Int
+    let workspaceId: String
+    let text: String
+    let failedAt: Date
+
+    /// As the web's toast, the notice times out from the failure, not from when the chat shows it:
+    /// a failure that lands after you left the chat must not greet you whenever you return.
+    static let shownFor: TimeInterval = 4
+    var expiresAt: Date { failedAt.addingTimeInterval(Self.shownFor) }
+}
+
 /// The current server's `config.getConfig` snapshot plus writes that update it optimistically and
 /// then re-read it, as the web's AppConfigStore does after each `onConfigChanged`.
 @MainActor
@@ -240,6 +262,27 @@ final class ServerSettingsStore {
     private(set) var loadError: String?
     /// The last failed write, shown by the page that made it.
     var saveError: String?
+    /// The last failed write made from a chat, shown there for a moment with the web's
+    /// AppConfigStore copy.
+    private var chatSaveFailure: ChatSaveFailure?
+    private var chatSaveFailureSeq = 0
+    static let chatSaveFailureText = "Settings could not be saved"
+    /// AppConfigStore says this when the request was cut off: the server may still have applied it.
+    static let chatSaveUnconfirmedText = "Connection lost: settings may not have been saved"
+
+    func chatSaveFailure(in workspaceId: String, at now: Date = Date()) -> ChatSaveFailure? {
+        guard let failure = chatSaveFailure, failure.workspaceId == workspaceId, now < failure.expiresAt else { return nil }
+        return failure
+    }
+
+    /// AppConfigStore's `isAbortError` test: with no answer from the server, the write may have landed.
+    private static func chatSaveFailureMessage(for error: Error) -> String {
+        if case .transport? = error as? APIError { chatSaveUnconfirmedText } else { chatSaveFailureText }
+    }
+
+    func dismissChatSaveFailure(_ id: Int) {
+        if chatSaveFailure?.id == id { chatSaveFailure = nil }
+    }
     private(set) var loadedServerID: String?
     private let call: Call
     private let callResult: Call
@@ -308,8 +351,10 @@ final class ServerSettingsStore {
     }
 
     /// Sends `calls` in order after `optimistic` updates the snapshot; a failure restores the
-    /// last server value and keeps the error for the page.
-    func send(_ calls: [SettingsCall], optimistic: ((inout JSONValue) -> Void)? = nil) async {
+    /// last server value and keeps the error for the page. A write made from a chat (its bell,
+    /// its compaction card) passes `.chat`: its failure is not a Settings page's, so a page
+    /// opened later must not show it; the chat shows `chatSaveFailure` instead.
+    func send(_ calls: [SettingsCall], from origin: SettingsWriteOrigin = .settingsPage, optimistic: ((inout JSONValue) -> Void)? = nil) async {
         if var c = config, let optimistic {
             optimistic(&c)
             config = c
@@ -325,10 +370,16 @@ final class ServerSettingsStore {
                     _ = try await call(c.procedure, c.body)
                     guard self.currentServerID() == server else { return }
                 }
-                self.saveError = nil
+                if origin == .settingsPage { self.saveError = nil }
             } catch {
                 guard self.currentServerID() == server else { return }
-                self.saveError = error.localizedDescription
+                switch origin {
+                case .settingsPage: self.saveError = error.localizedDescription
+                case .chat(let workspaceId):
+                    self.chatSaveFailureSeq += 1
+                    self.chatSaveFailure = ChatSaveFailure(id: self.chatSaveFailureSeq, workspaceId: workspaceId,
+                                                           text: Self.chatSaveFailureMessage(for: error), failedAt: Date())
+                }
             }
             if let fresh = try? await call(SettingsCalls.getConfig.procedure, nil), self.currentServerID() == server {
                 self.config = fresh
@@ -338,13 +389,13 @@ final class ServerSettingsStore {
         await task.value
     }
 
-    func send(_ call: SettingsCall, optimistic: ((inout JSONValue) -> Void)? = nil) async {
-        await send([call], optimistic: optimistic)
+    func send(_ call: SettingsCall, from origin: SettingsWriteOrigin = .settingsPage, optimistic: ((inout JSONValue) -> Void)? = nil) async {
+        await send([call], from: origin, optimistic: optimistic)
     }
 
-    func setPreference(_ path: [String], _ value: JSONValue) async {
+    func setPreference(_ path: [String], _ value: JSONValue, from origin: SettingsWriteOrigin = .settingsPage) async {
         let patch = JSONValue.nested(path, value)
-        await send(SettingsCalls.preferences(patch)) { c in
+        await send(SettingsCalls.preferences(patch), from: origin) { c in
             c = c.mergePatched(with: ["userPreferences": patch])
         }
     }

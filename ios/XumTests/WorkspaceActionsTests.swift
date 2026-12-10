@@ -123,6 +123,19 @@ struct WorkspaceActionsTests {
         await #expect(throws: APIError.rejected("Scratch chats cannot be forked")) { try await server.actions.fork("w1") }
     }
 
+    /// chatCommands.openSideChat: only the parent goes to the server, which answers the side chat.
+    @Test func aSideChatIsCreatedFromItsParent() async throws {
+        let server = CallRecorder()
+        server.replies["workspace/createSideChat"] = ["success": true, "metadata": .object(
+            workspaceJSON("side1").object!.merging(["sideChatParentWorkspaceId": "w1"]) { a, _ in a })]
+        let side = try await server.actions.createSideChat("w1")
+        #expect(side.id == "side1" && side.isSideChat && side.parentWorkspaceId == "w1")
+        #expect(server.bodies("workspace/createSideChat") == [["parentWorkspaceId": "w1"]])
+
+        server.replies["workspace/createSideChat"] = ["success": false, "error": "Side chats cannot be nested."]
+        await #expect(throws: APIError.rejected("Side chats cannot be nested.")) { try await server.actions.createSideChat("side1") }
+    }
+
     @Test func unreadFollowsTheWebsReadMarker() {
         let recency = Date(timeIntervalSince1970: 1_000)
         // No marker yet means read (useWorkspaceUnread never coerces a missing marker to 0).

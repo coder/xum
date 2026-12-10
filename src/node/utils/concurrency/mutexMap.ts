@@ -27,8 +27,9 @@ export class MutexMap<K> {
    * Operations for different keys can run concurrently
    */
   async withLock<T>(key: K, operation: () => Promise<T>): Promise<T> {
-    // Chain onto existing lock (or resolved promise if none)
-    const previousLock = this.locks.get(key) ?? Promise.resolve();
+    // Chain onto the existing lock. A free key has none, and awaiting nothing still yields once,
+    // so the operation never runs inside the withLock call that starts it.
+    const previousLock = this.locks.get(key);
 
     let releaseLock: () => void;
     const lockPromise = new Promise<void>((resolve) => {

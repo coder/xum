@@ -26,7 +26,12 @@ import {
 } from "./memory";
 import { TestTempDir, createTestToolConfig, mockToolCallOptions } from "./testHelpers";
 import type { MemoryToolResult } from "@/common/types/tools";
-import { MEMORY_SCOPES, type MemoryScopeAccess, type MemoryScope } from "@/common/constants/memory";
+import {
+  MEMORY_SCOPES,
+  MEMORY_VIEW_DEFAULT_PAGE_BYTES,
+  type MemoryScopeAccess,
+  type MemoryScope,
+} from "@/common/constants/memory";
 import { TOOL_DEFINITIONS } from "@/common/utils/tools/toolDefinitions";
 import { getToolsForModel, type ToolConfiguration } from "@/common/utils/tools/tools";
 import { nodeSessionLocks } from "@/node/services/sessionLocks/nodeSessionLocks";
@@ -277,6 +282,47 @@ describe("memory tool", () => {
       expect(await pathExists(path.join(fixture.xumHome, "memory", "global", "renamed.md"))).toBe(
         false
       );
+    });
+
+    it("pages a long file view by default, while consolidation reads it whole", async () => {
+      using fixture = await createFixture();
+      const fileText = Array.from({ length: 2000 }, (_, i) => `line ${i}`).join("\n");
+      expect(
+        await run(fixture.tool, {
+          command: "create",
+          path: "/memories/global/long.md",
+          file_text: fileText,
+        })
+      ).toMatchObject({ success: true });
+
+      const paged = await run(fixture.tool, { command: "view", path: "/memories/global/long.md" });
+      if (!paged.success) throw new Error(paged.error);
+      const lastLine = paged.output.split("\n").at(-1)!;
+      expect(lastLine).toMatch(
+        /^\[lines 1-\d+ of 2000; .* Continue with offset: \d+, or pass limit\.\]$/
+      );
+      expect(Buffer.byteLength(paged.output)).toBeLessThan(MEMORY_VIEW_DEFAULT_PAGE_BYTES + 200);
+
+      const limited = await run(fixture.tool, {
+        command: "view",
+        path: "/memories/global/long.md",
+        limit: 2000,
+      });
+      expect(limited.success && limited.output.split("\n")).toHaveLength(2000);
+
+      const ctx: MemoryScopeContext = {
+        runtime: new LocalRuntime(fixture.checkout),
+        checkoutCwd: fixture.checkout,
+        workspaceId: "ws-tool",
+        projectPath: FIXTURE_PROJECT_PATH,
+      };
+      const whole = await executeMemoryCommand(
+        fixture.config.memoryService!,
+        ctx,
+        { command: "view", path: "/memories/global/long.md" },
+        () => null
+      );
+      expect(whole.success && whole.output.split("\n")).toHaveLength(2000);
     });
 
     it("returns recoverable errors for missing required fields", async () => {

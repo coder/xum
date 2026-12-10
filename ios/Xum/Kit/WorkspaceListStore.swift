@@ -10,6 +10,14 @@ final class WorkspaceListStore {
     private(set) var attention: [String: Attention] = [:] { didSet { rowsChanged() } }
     /// `+N −N` against the trunk, computed client side like the web GitStatusStore.
     private(set) var diffStats: [String: (added: Int, removed: Int)] = [:] { didSet { rowsChanged() } }
+    /// Each devcontainer workspace's `taskStatus` as metadata events delivered it: launching or
+    /// resuming a task starts a stopped container (the web's RuntimeStatusStore signal), and no
+    /// other event tells this store.
+    @ObservationIgnored private var taskStatuses: [String: String] = [:]
+    /// The in-flight `retryDiffStats` task, cancelled when a newer metadata change re-probes.
+    @ObservationIgnored private var diffStatsRetry: Task<Void, Never>?
+    /// The diff badge refresh in flight: a refresh asked for meanwhile joins it.
+    @ObservationIgnored private var diffStatsRun: Task<Void, Never>?
     private(set) var loaded = false { didSet { syncRows() } }
 
     /// What the Workspaces list and its badges show, kept apart from the live dictionaries:
@@ -41,6 +49,11 @@ final class WorkspaceListStore {
 
     private(set) var client: APIClient
     private var tasks: [Task<Void, Never>] = []
+    @ObservationIgnored private let clock: StreamClock
+    @ObservationIgnored private let activityStream: WatchedStream
+    @ObservationIgnored private let metadataStream: WatchedStream
+    /// The activity list read when the activity stream opened (see `followActivity`).
+    @ObservationIgnored private var catchUp: Task<Void, Never>?
     let actions: WorkspaceActions
 
     /// The web's per-workspace read marker (`workspaceLastRead:<id>`, epoch ms), kept on this
@@ -69,9 +82,15 @@ final class WorkspaceListStore {
     var onAlert: (LocalAlert) -> Void = { _ in }
     var isOnScreen: (String) -> Bool = { _ in false }
     var enabledAlerts: () -> Set<AlertKind> = { AlertKind.enabled() }
+    /// The workspace's notify-on-response (WorkspaceMenuBar.tsx): off until AppModel wires the
+    /// server's preferences, so an unwired list stays quiet like the web's default.
+    @ObservationIgnored var workspaceNotify: (String) -> Bool = { _ in false }
 
-    init(client: APIClient, serverID: String? = nil, defaults: UserDefaults = .standard, actions: WorkspaceActions? = nil) {
+    init(client: APIClient, serverID: String? = nil, defaults: UserDefaults = .standard, actions: WorkspaceActions? = nil, clock: StreamClock = .live) {
         self.client = client
+        self.clock = clock
+        activityStream = WatchedStream(clock: clock)
+        metadataStream = WatchedStream(clock: clock)
         self.defaults = defaults
         self.actions = actions ?? WorkspaceActions(client: client)
         // Builds before server ids kept these by address.
@@ -93,11 +112,22 @@ final class WorkspaceListStore {
     }
 
     /// A section's "Older than" headers; tiers start closed like the web's `expandedOldWorkspaces`.
+    /// A collapsed section draws none.
     func tierHeaders(_ section: WorkspaceSection) -> [AgeTierHeader] {
-        WorkspaceListLayout.tierHeaders(section.tiers) { expanded[Self.tierKey(section.id, $0.index)] ?? false }
+        guard isSectionExpanded(section.id) else { return [] }
+        return WorkspaceListLayout.tierHeaders(section.tiers) { expanded[Self.tierKey(section.id, $0.index)] ?? false }
     }
 
     static func tierKey(_ sectionId: String, _ index: Int) -> String { "tier:\(sectionId):\(index)" }
+
+    /// Whether a section shows its rows or only its header. Sections start expanded like the
+    /// web's flat sections (`useSectionExpansion`), so an update collapses nothing.
+    func isSectionExpanded(_ sectionId: String) -> Bool { expanded[Self.sectionKey(sectionId)] ?? true }
+
+    /// The rows a section draws above its "Older than" headers: none while collapsed.
+    func visibleItems(_ section: WorkspaceSection) -> [Workspace] { isSectionExpanded(section.id) ? section.items : [] }
+
+    static func sectionKey(_ sectionId: String) -> String { "section:\(sectionId)" }
 
     /// The flat list's project avatar for a root row; nil in project sections.
     func badge(_ w: Workspace) -> ProjectBadge? {
@@ -131,10 +161,20 @@ final class WorkspaceListStore {
     var creatableProjects: [Project] { Self.creatable(projects, configs: projectConfigs) }
 
     static func creatable(_ projects: [Project], configs: [String: JSONValue]) -> [Project] {
-        projects.filter { p in
-            let c = configs[p.path]
-            return c?["projectKind"]?.string != "system" && c?["parentProjectPath"]?.string == nil && p.path != "_scratch"
-        }
+        user(projects, configs: configs).filter { configs[$0.path]?["parentProjectPath"]?.string == nil }
+    }
+
+    /// Every project the user added, sub-projects included: the Projects sheet lists and removes
+    /// these (removing a sub-project only unlinks it).
+    var userProjects: [Project] { Self.user(projects, configs: projectConfigs) }
+
+    static func user(_ projects: [Project], configs: [String: JSONValue]) -> [Project] {
+        projects.filter { configs[$0.path]?["projectKind"]?.string != "system" && $0.path != "_scratch" }
+    }
+
+    func parentProject(of path: String) -> String? {
+        guard let parent = projectConfigs[path]?["parentProjectPath"]?.string, !parent.isEmpty else { return nil }
+        return parent
     }
 
     /// nil while the project list has not loaded the project (the server then decides).
@@ -166,12 +206,52 @@ final class WorkspaceListStore {
         projects = (p.array ?? []).compactMap { pair in
             guard let path = pair[0]?.string else { return nil }
             configs[path] = pair[1] ?? .null
-            let custom = pair[1]?["displayName"]?.string?.trimmingCharacters(in: .whitespaces)
-            return Project(path: path, name: custom?.isEmpty == false ? custom! : URL(fileURLWithPath: path).lastPathComponent)
+            return Self.project(path, pair[1])
         }
         projectConfigs = configs
         // An older project list must not hide a workspace whose project was made since it was read.
         workspaces.forEach(addProject(of:))
+    }
+
+    private static func project(_ path: String, _ config: JSONValue?) -> Project {
+        let custom = config?["displayName"]?.string?.trimmingCharacters(in: .whitespaces)
+        return Project(path: path, name: custom?.isEmpty == false ? custom! : URL(fileURLWithPath: path).lastPathComponent)
+    }
+
+    /// ProjectContext.addProject: a project the server just added is listed at once, so a chat
+    /// can start in it before the next `projects/list`.
+    func added(_ added: ProjectManagement.Added) {
+        projectConfigs[added.path] = added.config
+        trustedNow.remove(added.path)
+        let p = Self.project(added.path, added.config)
+        if let i = projects.firstIndex(where: { $0.path == added.path }) { projects[i] = p } else { projects.append(p) }
+    }
+
+    /// GitInitBanner's git init, but only in a trusted project: the server commits in the folder,
+    /// which runs an existing repository's hooks. An untrusted project returns false unless
+    /// `trusting` says the user confirmed, which trusts it first.
+    func gitInit(_ path: String, trusting: Bool) async throws -> Bool {
+        if isTrusted(path) != true {
+            guard trusting else { return false }
+            try await trust(path)
+        }
+        try await ProjectManagement.gitInit(client, path: path)
+        return true
+    }
+
+    /// The web's removal: `projects.remove`, then the projects and workspaces read again (a
+    /// forced removal deleted the project's workspaces too).
+    func removeProject(_ path: String, force: Bool) async throws {
+        try await ProjectManagement.remove(client, path: path, force: force)
+        // The refresh re-adds the project of every workspace still listed here, and the
+        // deletion events of a forced removal may not have arrived yet. Through setWorkspaces,
+        // so the removed chats' watchers and navigation are cleaned up as for any removal.
+        setWorkspaces(workspaces.filter { $0.projectPath != path })
+        projects.removeAll { $0.path == path }
+        projectConfigs[path] = nil
+        // A project re-added at this path starts untrusted on the server.
+        trustedNow.remove(path)
+        await refresh()
     }
 
     func workspace(_ id: String) -> Workspace? { workspaces.first { $0.id == id } }
@@ -212,11 +292,13 @@ final class WorkspaceListStore {
         tasks.append(Task { [weak self] in await self?.refresh() })
         tasks.append(Task { [weak self] in await self?.followMetadata() })
         tasks.append(Task { [weak self] in await self?.followActivity() })
+        tasks.append(clock.watchdog { [weak self] in self?.checkStreams() })
     }
 
     func stop() {
         tasks.forEach { $0.cancel() }
         tasks = []
+        catchUp?.cancel()
         watchers.values.forEach { $0.cancel() }
         watchers = [:]
     }
@@ -295,9 +377,12 @@ final class WorkspaceListStore {
     private func followMetadata() async {
         while !Task.isCancelled {
             do {
-                for try await ev in client.subscribe("workspace/onMetadata", [:]) { applyMetadata(ev) }
+                for try await ev in metadataStream.attach(client.subscribe("workspace/onMetadata", [:])) { applyMetadata(ev) }
             } catch {}
-            try? await Task.sleep(nanoseconds: 3_000_000_000)
+            // A stopped loop leaves the stream to the loop of a restart.
+            if Task.isCancelled { return }
+            metadataStream.detach()
+            await clock.sleep(.seconds(3))
         }
     }
 
@@ -312,12 +397,29 @@ final class WorkspaceListStore {
             let w = ev["metadata"].flatMap(Workspace.init(json:)).flatMap { $0.isArchived ? nil : $0 }
             if refreshing > 0 { eventLog.append((metadataSeq, id, w)) }
             lastEventSeq[id] = metadataSeq
+            let previous = taskStatuses[id]
+            taskStatuses[id] = w?.raw["taskStatus"]?.string
             if let w {
                 Self.apply(id, w, to: &workspaces)
                 addProject(of: w)
             } else {
                 setWorkspaces(workspaces.filter { $0.id != id })
             }
+            // Launching or resuming a task starts a stopped devcontainer: re-probe so a gated
+            // badge returns once the runtime runs (web RuntimeStatusStore.hasDisplayedRuntimeChange).
+            if let w, w.runtime == .devcontainer, taskStatuses[id] != previous { retryDiffStats() }
+        }
+    }
+
+    /// Re-probes the runtime statuses and the badges off the metadata stream: a gated devcontainer
+    /// whose task just launched picks its badge back up without reopening the list.
+    private func retryDiffStats() {
+        diffStatsRetry?.cancel()
+        diffStatsRetry = Task {
+            // A probe in flight may have read the runtime before this change started it.
+            await self.diffStatsRun?.value
+            guard !Task.isCancelled else { return }
+            await self.refreshDiffStats()
         }
     }
 
@@ -334,13 +436,33 @@ final class WorkspaceListStore {
         while !Task.isCancelled {
             // The subscription sends changes only, so a turn that started or ended before it
             // attached shows up only in a list read after that (WorkspaceStore.runActivitySubscription).
-            // Its events wait until that list is applied.
-            let opened: @MainActor @Sendable () async -> Void = { [weak self] in await self?.reconcileActivity() }
+            // Its events wait until that list is applied. The catch-up runs beside the stream rather
+            // than in `opened`, which holds the reading back: its scans can outlast the watchdog's
+            // timeout while healthy heartbeats wait.
+            let opened: @MainActor @Sendable () async -> Void = { [weak self] in
+                guard let self else { return }
+                catchUp = Task { await self.reconcileActivity() }
+            }
             do {
-                for try await ev in client.subscribe("workspace/activity/subscribe", opened: opened) { await applyActivity(ev) }
+                for try await ev in activityStream.attach(client.subscribe("workspace/activity/subscribe", opened: opened)) {
+                    await catchUp?.value
+                    await applyActivity(ev)
+                }
             } catch {}
-            try? await Task.sleep(nanoseconds: 3_000_000_000)
+            // A stopped loop leaves the stream to the loop of a restart.
+            if Task.isCancelled { return }
+            activityStream.detach()
+            await clock.sleep(.seconds(3))
         }
+    }
+
+    /// Restarts an activity stream that went silent (see `StreamWatchdog`), and the metadata
+    /// stream with it: that one carries no heartbeat, so a silent activity stream from the same
+    /// server is the sign it may be dead too, and its restart opens with a fresh snapshot. The
+    /// activity restart reconciles on open. Runs every `StreamWatchdog.checkInterval` and when
+    /// the app returns to the foreground.
+    func checkStreams() {
+        if activityStream.endIfSilent() { metadataStream.end() }
     }
 
     /// One `workspace/activity/subscribe` event.
@@ -348,7 +470,13 @@ final class WorkspaceListStore {
         guard ev["type"]?.string == "activity", let id = ev["workspaceId"]?.string else { return }
         let before = activity[id]
         let wasStreaming = before?.streaming ?? false
-        let a = ev["activity"].flatMap { $0.isNull ? nil : WorkspaceActivity(json: $0) }
+        var a = ev["activity"].flatMap { $0.isNull ? nil : WorkspaceActivity(json: $0) }
+        // WorkspaceStore.applyWorkspaceActivitySnapshot: a transientGoalOnly event overlays a live
+        // goal on a stale baseline, so only its goal replaces what is shown.
+        if ev["activity"]?["transientGoalOnly"]?.bool == true, var merged = before {
+            merged.goal = a?.goal
+            a = merged
+        }
         activitySeq += 1
         if refreshing > 0 { activityLog.append((activitySeq, id, a)) }
         activity[id] = a
@@ -401,6 +529,9 @@ final class WorkspaceListStore {
         workspaces = new
         // A project created elsewhere arrives only as its workspaces' path.
         workspaces.forEach(addProject(of:))
+        // The snapshot is what the taskStatus retry compares against: seeding it here keeps a
+        // workspace's first event after a refresh from looking like a task-status change.
+        for w in new { taskStatuses[w.id] = w.raw["taskStatus"]?.string }
         attention = attention.filter { ids.contains($0.key) }
         scannedRecency = scannedRecency.filter { ids.contains($0.key) }
         lastEventSeq = lastEventSeq.filter { ids.contains($0.key) }
@@ -502,7 +633,7 @@ final class WorkspaceListStore {
     }
 
     private func alert(_ id: String, _ now: WorkspaceObservation, turnEnded: Bool) {
-        if let a = tracker.observe(id, now, turnEnded: turnEnded, workspace: workspace(id), onScreen: isOnScreen(id), enabled: enabledAlerts()) {
+        if let a = tracker.observe(id, now, turnEnded: turnEnded, workspace: workspace(id), onScreen: isOnScreen(id), enabled: enabledAlerts(), notify: workspaceNotify(id)) {
             onAlert(a)
         }
     }
@@ -570,10 +701,40 @@ final class WorkspaceListStore {
 
     /// File names reach `awk` as `./`-prefixed arguments, never as options, assignments or shell
     /// text: a repository can hold untracked files with any name, and this runs when the list opens.
+    /// Like the web's `canRunPassiveRuntimeCommand`, a devcontainer whose runtime is not running
+    /// gets no command (executeBash calls ensureReady and would wake it): its last badge stays,
+    /// and a metadata event or the next refresh picks it back up once the runtime runs.
+    /// Overlapping calls (the list's start and the server turning connected both refresh) share
+    /// one run: one runtime probe and one round of commands.
     func refreshDiffStats() async {
+        if let run = diffStatsRun { return await run.value }
+        let run = Task {
+            await self.loadDiffStats()
+            self.diffStatsRun = nil
+        }
+        diffStatsRun = run
+        await run.value
+    }
+
+    private func loadDiffStats() async {
         let reviewBases = await WorkspaceInfoStore.reviewBases(client)
+        let devcontainers = Set(workspaces.filter { !$0.isScratch && $0.runtime == .devcontainer }.map(\.id))
+        var statuses: [String: String] = [:]
+        if !devcontainers.isEmpty {
+            // One call for every devcontainer workspace; the backend probes Docker labels only
+            // and never wakes anything. A failed probe answers nothing: every devcontainer
+            // stays gated with its last badge rather than risking a wake.
+            if let r = try? await client.call("workspace/getRuntimeStatuses", ["workspaceIds": .array(devcontainers.sorted().map(JSONValue.string))]) {
+                let map = r["data"]?.object ?? r.object ?? [:]
+                statuses = map.compactMapValues { $0.string }
+            }
+        }
         await withTaskGroup(of: (String, (Int, Int)?).self) { g in
             for w in workspaces where !w.isScratch {
+                // Read the runtime here, not from the ID set captured before the probe: a
+                // devcontainer a metadata event added while getRuntimeStatuses ran has no probed
+                // status, and an unprobed devcontainer gets no command either.
+                if w.runtime == .devcontainer, statuses[w.id] != "running" { continue }
                 let script = WorkspaceInfoStore.base(reviewBase: reviewBases[w.projectPath]) + #"; u=$(git ls-files --others --exclude-standard -z | while IFS= read -r -d '' f; do awk 'END {print NR}' "./$f" 2>/dev/null; done | awk '{s+=$1} END {print s+0}'); git diff --numstat "$b" | awk -v u="$u" '{a+=$1;d+=$2} END {print a+u, d+0}'"#
                 g.addTask {
                     let r = try? await self.client.call("workspace/executeBash", ["workspaceId": .string(w.id), "script": .string(script), "options": ["timeout_secs": 10]])
@@ -752,6 +913,7 @@ final class WorkspaceListStore {
     func upsert(_ w: Workspace) {
         if let i = workspaces.firstIndex(where: { $0.id == w.id }) { workspaces[i] = w } else { workspaces.append(w) }
         addProject(of: w)
+        taskStatuses[w.id] = w.raw["taskStatus"]?.string
     }
 }
 

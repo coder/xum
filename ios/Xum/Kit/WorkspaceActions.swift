@@ -29,7 +29,7 @@ struct WorkspaceActions {
     private static func unwrappedCall(_ client: APIClient, _ procedure: String, _ body: JSONValue?) async throws -> JSONValue {
         let (data, response): (Data, URLResponse)
         do {
-            let send = client.transport?.send ?? { try await resultSession.data(for: $0) }
+            let send = client.sender(client.transport?.send ?? APIClient.live(resultSession, followRedirects: client.coder == nil))
             (data, response) = try await send(client.request(procedure, body: body))
         } catch {
             throw APIError.transport(error.localizedDescription)
@@ -159,6 +159,16 @@ struct WorkspaceActions {
         let r = try await call("workspace/fork", .object(body))
         guard let m = r["metadata"], let w = Workspace(json: m) else {
             throw APIError.rejected(r["error"]?.string ?? "Failed to fork workspace")
+        }
+        return w
+    }
+
+    /// chatCommands.openSideChat: the server copies the chat's history and settings into a
+    /// hidden chat that shares its checkout.
+    func createSideChat(_ parentWorkspaceId: String) async throws -> Workspace {
+        let r = try await call("workspace/createSideChat", ["parentWorkspaceId": .string(parentWorkspaceId)])
+        guard let m = r["metadata"], let w = Workspace(json: m) else {
+            throw APIError.rejected(r["error"]?.string ?? "Failed to start side chat")
         }
         return w
     }

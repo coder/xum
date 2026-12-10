@@ -84,7 +84,7 @@ describe("one-pass skip-0 provider read", () => {
 
         // Through the service, which may rotate first; the oracle then reads the same files.
         bytes = 0;
-        const result = await h.historyService.getHistoryFromLatestBoundary(workspaceId, 0, {
+        const result = await h.historyService.getHistoryFromLatestBoundary(workspaceId, {
           onBytesRead: (n) => (bytes += n),
         });
         if (!result.success) throw new Error(result.error);
@@ -127,9 +127,7 @@ describe("one-pass skip-0 provider read", () => {
     await writeLayout(workspaceId, null, [json(createMuxMessage("u", "user", "hello"))]);
     // Warm up once so the one-time rotation check is done and the next chat stat is the
     // snapshot verification after the read.
-    expect((await h.historyService.getHistoryFromLatestBoundary(workspaceId, 0)).success).toBe(
-      true
-    );
+    expect((await h.historyService.getHistoryFromLatestBoundary(workspaceId)).success).toBe(true);
     const paths = pathsFor(workspaceId);
     const stat = fs.stat;
     let changed = false;
@@ -143,7 +141,7 @@ describe("one-pass skip-0 provider read", () => {
       return stat(...args);
     }) as typeof fs.stat);
     try {
-      const result = await h.historyService.getHistoryFromLatestBoundary(workspaceId, 0);
+      const result = await h.historyService.getHistoryFromLatestBoundary(workspaceId);
       expect(changed).toBe(true);
       expect(result.success).toBe(false);
       expect(result.success ? "" : result.error).toContain("History changed during provider read");
@@ -206,7 +204,7 @@ describe("one-pass skip-0 provider read", () => {
       "newest",
     ]);
 
-    const result = await h.historyService.getHistoryFromLatestBoundary(workspaceId, 1);
+    const result = await h.historyService.getHistoryFromEarlierBoundary(workspaceId, 1);
     if (!result.success) throw new Error(result.error);
     expect(result.data).toEqual(expected);
   });

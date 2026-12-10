@@ -1149,6 +1149,22 @@ function projectProviderOptions(value: unknown): BackupProviderOptions | undefin
   return Object.keys(projected).length > 0 ? (projected as BackupProviderOptions) : undefined;
 }
 
+/** Per-project defaults are keyed by local project paths, so a backup leaves them out. */
+function projectAiPreferences(source: AiPreferences | undefined): AiPreferences | undefined {
+  if (!source) return undefined;
+  const ai: AiPreferences = {};
+  if (source.globalDefaults !== undefined) ai.globalDefaults = copyJson(source.globalDefaults);
+  const providerOptions = projectProviderOptions(source.providerOptions);
+  if (providerOptions !== undefined) ai.providerOptions = providerOptions;
+  if (source.autoCompactionThresholdByModel !== undefined) {
+    ai.autoCompactionThresholdByModel = copyJson(source.autoCompactionThresholdByModel);
+  }
+  if (source.tokenBudgetCarrySkills !== undefined) {
+    ai.tokenBudgetCarrySkills = source.tokenBudgetCarrySkills;
+  }
+  return Object.keys(ai).length > 0 ? ai : undefined;
+}
+
 export function projectBackupPreferences(value: unknown): UserPreferences {
   const parsed = UserPreferencesSchema.parse(value ?? {});
   const projected: UserPreferences = {};
@@ -1158,18 +1174,8 @@ export function projectBackupPreferences(value: unknown): UserPreferences {
   if (parsed.navigation?.launchBehavior !== undefined) {
     projected.navigation = { launchBehavior: parsed.navigation.launchBehavior };
   }
-  if (parsed.ai) {
-    const ai: NonNullable<UserPreferences["ai"]> = {};
-    if (parsed.ai.globalDefaults !== undefined) {
-      ai.globalDefaults = copyJson(parsed.ai.globalDefaults);
-    }
-    const providerOptions = projectProviderOptions(parsed.ai.providerOptions);
-    if (providerOptions !== undefined) ai.providerOptions = providerOptions;
-    if (parsed.ai.autoCompactionThresholdByModel !== undefined) {
-      ai.autoCompactionThresholdByModel = copyJson(parsed.ai.autoCompactionThresholdByModel);
-    }
-    if (Object.keys(ai).length > 0) projected.ai = ai;
-  }
+  const ai = projectAiPreferences(parsed.ai);
+  if (ai !== undefined) projected.ai = ai;
   const review = projectFields(parsed.review, BACKED_UP_REVIEW_FIELDS);
   if (review !== undefined) projected.review = review;
   if (parsed.ui !== undefined) {

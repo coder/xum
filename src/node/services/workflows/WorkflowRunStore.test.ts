@@ -746,6 +746,65 @@ describe("WorkflowRunStore", () => {
     expect(run.events.some((event) => event.type === "validation")).toBe(false);
   });
 
+  describe("replaceScript", () => {
+    const corrected = {
+      source: "export default function workflow() { return { reportMarkdown: 'corrected' }; }\n",
+      workflow: { ...definition, name: "corrected", description: "Corrected script" },
+      args: { topic: "as the corrected script reads it" },
+    };
+
+    test("the lease owner replaces the source, descriptor and args and keeps the journal", async () => {
+      using tmp = new DisposableTempDir("workflow-runs-replace-script");
+      const store = await createStore(tmp.path);
+      await store.appendStatus("wfr_123", "running", "2026-05-29T00:00:01.000Z");
+      await store.recordStepStarted("wfr_123", {
+        stepId: "summarize",
+        inputHash: "hash:summarize",
+        taskId: "task_1",
+        startedAt: "2026-05-29T00:00:01.000Z",
+      });
+      await store.appendStatus("wfr_123", "failed", "2026-05-29T00:00:02.000Z");
+      const before = await store.getRun("wfr_123");
+      await expect(store.acquireLease("wfr_123", "runner-a", 1000)).resolves.toBe(true);
+
+      await store.replaceScript("wfr_123", corrected, { expectedLeaseOwnerId: "runner-a" });
+
+      // A second store reads only what reached the disk.
+      const reread = await new WorkflowRunStore({ sessionDir: tmp.path }).getRun("wfr_123");
+      expect(reread).toMatchObject({
+        source: corrected.source,
+        workflow: { name: "corrected" },
+        status: "failed",
+        args: corrected.args,
+      });
+      expect(reread.sourceHash).not.toBe(before.sourceHash);
+      expect(reread.events).toEqual(before.events);
+      expect(reread.steps).toEqual(before.steps);
+    });
+
+    test.each([
+      ["a runner that does not hold the lease", "runner-b", "failed" as const, /lease lost/],
+      ["a completed run", "runner-a", "completed" as const, /already completed/],
+    ])("refuses %s and leaves the script as it was", async (_label, caller, status, message) => {
+      using tmp = new DisposableTempDir("workflow-runs-replace-script-refused");
+      const store = await createStore(tmp.path);
+      await store.appendStatus("wfr_123", "running", "2026-05-29T00:00:01.000Z");
+      await store.appendStatus("wfr_123", status, "2026-05-29T00:00:02.000Z");
+      const before = await store.getRun("wfr_123");
+      await expect(store.acquireLease("wfr_123", "runner-a", 1000)).resolves.toBe(true);
+
+      await expect(
+        store.replaceScript("wfr_123", corrected, { expectedLeaseOwnerId: caller })
+      ).rejects.toThrow(message);
+
+      expect(await store.getRun("wfr_123")).toMatchObject({
+        source,
+        workflow: { name: definition.name },
+        args: before.args,
+      });
+    });
+  });
+
   test("rejects ordinary step writes on terminal runs even with a valid lease", async () => {
     using tmp = new DisposableTempDir("workflow-runs-terminal-fence");
     const store = await createStore(tmp.path);

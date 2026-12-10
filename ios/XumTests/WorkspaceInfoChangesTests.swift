@@ -7,18 +7,13 @@ struct WorkspaceInfoChangesTests {
     /// Counts calls per procedure and records every bash script sent.
     nonisolated final class Server: @unchecked Sendable {
         private let lock = NSLock()
-        private var configCalls = 0
         private var bashCalls = 0
         private(set) var scripts: [String] = []
 
         func reply(_ req: URLRequest) async throws -> (Data, URLResponse) {
             let path = req.url?.path() ?? ""
             var body = "{}"
-            if path.hasSuffix("config/getConfig") {
-                // The project's review base changes on the desktop between the two loads.
-                let n = lock.withLock { configCalls += 1; return configCalls }
-                body = #"{"userPreferences":{"review":{"defaultBaseByProject":{"/p":"\#(n == 1 ? "old" : "new")"}}}}"#
-            } else if path.hasSuffix("executeBash") {
+            if path.hasSuffix("executeBash") {
                 let script = (try? JSONSerialization.jsonObject(with: req.httpBody ?? Data()) as? [String: Any])?["script"] as? String ?? ""
                 let n = lock.withLock { bashCalls += 1; scripts.append(script); return bashCalls }
                 // The first load's list answers last.
@@ -35,11 +30,13 @@ struct WorkspaceInfoChangesTests {
     @Test func overlappingLoadsKeepTheListAndItsDiffBaseTogether() async throws {
         let server = Server()
         let client = APIClient(baseURL: URL(string: "http://127.0.0.1:9/")!, credential: nil, transport: HTTPTransport { try await server.reply($0) })
-        let store = WorkspaceInfoStore(workspaceId: "w", client: client)
-        store.projectPath = "/p"
+        let defaults = try #require(UserDefaults(suiteName: "WorkspaceInfoChangesTests-\(UUID().uuidString)"))
+        defaults.set("old", forKey: "review.diffBase.w")
+        let store = WorkspaceInfoStore(workspaceId: "w", client: client, defaults: defaults)
         async let first: Void = store.loadChanges()
         try await Task.sleep(for: .milliseconds(100))
-        await store.loadChanges()
+        // A new base picked while the first list is on its way.
+        await store.setDiffBase("new")
         await first
         #expect(store.changes.map(\.path) == ["new.txt"])
         #expect(store.changesBase == "bbbbbbbb")

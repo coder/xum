@@ -101,6 +101,36 @@ struct EffortBars: View {
     }
 }
 
+/// The composer chip's speed indicator (ThinkingSelector.tsx's trigger): Fast shows the filled
+/// bolt, Ultrafast the same bolt in motion with two speed trails (UltrafastIcon.tsx).
+struct SpeedGlyph: View {
+    let shownTier: String?
+    /// Whether the route sends Ultrafast; a tier it cannot send shows no glyph.
+    var ultrafast = false
+    @ScaledMetric(relativeTo: .subheadline) private var size: CGFloat = 12
+
+    var body: some View {
+        glyph
+            .font(.system(size: min(size, 12 * ComposerMetrics.maxGlyphScale), weight: .semibold))
+            .foregroundStyle(XumColor.contentLink)
+            .accessibilityHidden(true)
+    }
+
+    @ViewBuilder private var glyph: some View {
+        if shownTier == "priority" {
+            Image(systemName: "bolt.fill")
+        } else if ultrafast, shownTier == "ultrafast" {
+            HStack(spacing: 1.5) {
+                VStack(alignment: .trailing, spacing: 3) {
+                    Capsule().frame(width: size * 0.4, height: 1.2)
+                    Capsule().frame(width: size * 0.3, height: 1.2)
+                }
+                Image(systemName: "bolt.fill")
+            }
+        }
+    }
+}
+
 /// Context usage as a 22 pt ring.
 struct ContextRing: View {
     let fraction: Double

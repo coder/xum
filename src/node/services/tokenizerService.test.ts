@@ -720,7 +720,7 @@ describe("calculateWorkspaceStats persisted cache (real services)", () => {
   const text = (label: string) => `${label} lorem ipsum ${nextId++} dolor sit amet`;
   /** Reads through the prototype so the spy only counts TokenizerService's reads. */
   async function rows(): Promise<MuxMessage[]> {
-    const result = await HistoryService.prototype.getHistoryFromLatestBoundary.call(history, WS, 0);
+    const result = await HistoryService.prototype.getHistoryFromLatestBoundary.call(history, WS);
     assert(result.success);
     return result.data;
   }

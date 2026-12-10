@@ -30,6 +30,7 @@ import { formatReawakenCommitRefusedMessage } from "@/constants/taskMessages";
 import { normalizeAgentId } from "@/common/utils/agentIds";
 import { normalizeSelectedModel } from "@/common/utils/ai/models";
 import assert from "@/common/utils/assert";
+import { stableStringify } from "@/common/utils/stableStringify";
 import type { Config, Workspace as WorkspaceConfigEntry } from "@/node/config";
 import {
   resolveNodeAgentAiSettingsWithLayers,
@@ -91,18 +92,6 @@ export type ReawakenAiPlan =
       inputsKey: string;
       usedDefinitionLayers: boolean;
     };
-
-/** JSON serialization with sorted object keys, so equal inputs always produce equal keys. */
-function stableStringify(value: unknown): string {
-  return JSON.stringify(value, (_key, raw: unknown) => {
-    if (raw == null || typeof raw !== "object" || Array.isArray(raw)) return raw;
-    const sorted: Record<string, unknown> = {};
-    for (const key of Object.keys(raw).sort()) {
-      sorted[key] = (raw as Record<string, unknown>)[key];
-    }
-    return sorted;
-  });
-}
 
 /** Identity of the checkout the definition layers were read from. */
 export function buildReawakenContextKey(entry: {

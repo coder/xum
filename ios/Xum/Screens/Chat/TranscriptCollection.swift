@@ -18,6 +18,47 @@ final class TranscriptController {
     func scrollToEnd(animated: Bool) { viewController?.scrollToEnd(animated: animated) }
     /// Stops following and keeps the visible rows in place (before older messages are added).
     func holdPlace() { viewController?.holdPlace() }
+    /// Scrolls the transcript so the row with `id` (and optionally a specific tool call inside it)
+    /// is visible. If the row is not yet in the collection view's applied snapshot (e.g. just loaded
+    /// via `loadOlder()`), retains it as pending and performs the reveal as soon as `apply(_:)` lands it.
+    func revealRow(_ id: String, toolCallId: String? = nil, animated: Bool = true) {
+        viewController?.revealRow(id, toolCallId: toolCallId, animated: animated)
+    }
+    /// Cancels any pending reveal waiting for a snapshot apply.
+    func cancelPendingReveal() {
+        viewController?.cancelPendingReveal()
+    }
+}
+
+/// Reports a sub-element's vertical frame (in the hosting cell's coordinate space) back to
+/// `TranscriptViewController` so tool-anchored reveals can scroll directly to the tool even inside
+/// an assistant message taller than the viewport.
+struct TranscriptToolFrameReporter {
+    let report: @MainActor (_ toolCallId: String, _ frameInRow: CGRect) -> Void
+
+    @MainActor func callAsFunction(_ toolCallId: String, frameInRow: CGRect) {
+        report(toolCallId, frameInRow)
+    }
+}
+
+extension EnvironmentValues {
+    @Entry var transcriptToolFrameReporter: TranscriptToolFrameReporter?
+}
+
+/// Coordinate space name shared by each transcript cell so tool rows can report their local Y frame.
+nonisolated enum TranscriptRowSpace {
+    static let name = "xum.transcript.row"
+}
+
+struct TranscriptToolFrameModifier: ViewModifier {
+    let toolCallId: String
+    @Environment(\.transcriptToolFrameReporter) private var reporter
+
+    func body(content: Content) -> some View {
+        content.onGeometryChange(for: CGRect.self) { $0.frame(in: .named(TranscriptRowSpace.name)) } action: { frame in
+            reporter?(toolCallId, frameInRow: frame)
+        }
+    }
 }
 
 /// The chat transcript: a collection view whose cells host the SwiftUI rows, scrolled by
@@ -34,6 +75,10 @@ struct TranscriptCollection: UIViewControllerRepresentable {
     let topSafeArea: CGFloat
     let bottomSafeArea: CGFloat
     let onScrolledChange: (Bool) -> Void
+    /// Any tap in the transcript, alongside what the tapped row does with it.
+    let onTap: () -> Void
+    var onJumpToEndChange: (Bool) -> Void = { _ in }
+    var onUserDrag: () -> Void = {}
     let content: (String) -> AnyView
 
     func makeUIViewController(context: Context) -> TranscriptViewController {
@@ -46,6 +91,9 @@ struct TranscriptCollection: UIViewControllerRepresentable {
         controller.viewController = viewController
         viewController.content = content
         viewController.onScrolledChange = onScrolledChange
+        viewController.onTap = onTap
+        viewController.onJumpToEndChange = onJumpToEndChange
+        viewController.onUserDrag = onUserDrag
         viewController.topSafeArea = topSafeArea
         viewController.bottomSafeArea = bottomSafeArea
         viewController.apply(rows)
@@ -105,6 +153,9 @@ nonisolated enum DragKeyboardDismiss {
 final class TranscriptViewController: UIViewController, UICollectionViewDelegate, TranscriptViewport {
     var content: (String) -> AnyView = { _ in AnyView(EmptyView()) }
     var onScrolledChange: (Bool) -> Void = { _ in }
+    var onTap: () -> Void = {}
+    var onJumpToEndChange: (Bool) -> Void = { _ in }
+    var onUserDrag: () -> Void = {}
     var topSafeArea: CGFloat = 0 {
         didSet { if topSafeArea != oldValue { updateInsets() } }
     }
@@ -122,6 +173,16 @@ final class TranscriptViewController: UIViewController, UICollectionViewDelegate
     private var isRevealed = false
     private var isHandlingLayout = false
     private var isAnimatingToEnd = false
+    /// An animated `revealRow` scroll: layout passes along the way must not pull it back to the
+    /// pre-reveal anchor, and once it finishes (or times out) the scroller re-anchors at the destination.
+    private var isAnimatingReveal = false
+    /// Active reveal target kept through animation and self-sizing so late cell-height changes or
+    /// tool geometry reports re-center onto real frames, then cleared on settle, expiry, or user interaction.
+    private var activeReveal: (rowId: String, toolCallId: String?, animated: Bool, deadline: CFTimeInterval)?
+    /// A row reveal waiting for `apply(_:)` to land that row in the diffable snapshot (no sleep).
+    private var pendingReveal: (id: String, toolCallId: String?, animated: Bool)?
+    /// Latest reported tool frames inside their owning message row, keyed by `rowId` -> `toolCallId`.
+    private var toolFramesInRow: [String: [String: CGRect]] = [:]
     /// The status bar tap's scroll: rows measured on the way must not pull it back.
     private var isScrollingToTop = false
     /// When an animated scroll that has not reported its end counts as over. UIKit drops
@@ -130,6 +191,8 @@ final class TranscriptViewController: UIViewController, UICollectionViewDelegate
     /// set skipped every later correction, so the end stayed under the composer.
     private var programmaticScrollDeadline: CFTimeInterval = 0
     private static let programmaticScrollTimeout: CFTimeInterval = 1
+    /// Upper bound on waiting for a revealed cell/tool to mount and report its geometry.
+    static var toolRevealTimeout: CFTimeInterval = 1.5
     /// This drag already checked out the keyboard, so it ends editing at most once.
     private var dragDismissed = false
     /// From a snapshot apply until the next layout pass corrects the offset, frames already
@@ -137,6 +200,7 @@ final class TranscriptViewController: UIViewController, UICollectionViewDelegate
     private var awaitsCorrection = false
     private var isApplying = false
     private var isScrolled = false
+    private var offersJumpToEnd = false
     private var endSlack: CGFloat = 0
     private var slackRelease: DispatchWorkItem?
 
@@ -167,6 +231,9 @@ final class TranscriptViewController: UIViewController, UICollectionViewDelegate
         collectionView.didLayout = { [weak self] in self?.handleLayout() }
         self.collectionView = collectionView
         scroller.viewport = self
+        let tap = TapObservingRecognizer()
+        tap.onTap = { [weak self] in self?.onTap() }
+        collectionView.addGestureRecognizer(tap)
 
         let registration = UICollectionView.CellRegistration<UICollectionViewCell, String> { [weak self] cell, _, id in
             cell.backgroundConfiguration = .clear()
@@ -181,8 +248,12 @@ final class TranscriptViewController: UIViewController, UICollectionViewDelegate
                     // A row whose content changed size draws in its old height for a frame
                     // before the cell resizes; centered, it shifted by half the change.
                     .frame(maxHeight: .infinity, alignment: .top)
+                    .coordinateSpace(name: TranscriptRowSpace.name)
                     .environment(\.transcriptLayoutIntent, TranscriptLayoutIntent { [weak self] revealEnd in
                         self?.userToggled(id, revealEnd: revealEnd)
+                    })
+                    .environment(\.transcriptToolFrameReporter, TranscriptToolFrameReporter { [weak self] toolCallId, frame in
+                        self?.recordToolFrame(rowId: id, toolCallId: toolCallId, frameInRow: frame)
                     })
             }
             .margins(.all, 0)
@@ -229,9 +300,14 @@ final class TranscriptViewController: UIViewController, UICollectionViewDelegate
             ids.append(row.id)
         }
         let changed = ids.filter { id in rows[id].map { $0 != byID[id] } ?? false }
+        for id in changed { toolFramesInRow.removeValue(forKey: id) }
         rows = byID
         scroller.liveRows = Set(byID.values.filter(\.isLive).map(\.id))
         guard ids != itemIDs || !changed.isEmpty else { return }
+        if ids != itemIDs {
+            let live = Set(ids)
+            toolFramesInRow = toolFramesInRow.filter { live.contains($0.key) }
+        }
         var snapshot = NSDiffableDataSourceSnapshot<Int, String>()
         snapshot.appendSections([0])
         snapshot.appendItems(ids)
@@ -241,25 +317,266 @@ final class TranscriptViewController: UIViewController, UICollectionViewDelegate
         isApplying = true
         dataSource.apply(snapshot, animatingDifferences: false)
         isApplying = false
+        if let pending = pendingReveal, dataSource.indexPath(for: pending.id) != nil {
+            pendingReveal = nil
+            // Lay out the new snapshot while holding place (or pinning) first so `lastLayout`
+            // reflects the new content size and `performReveal` scrolls against settled geometry
+            // rather than being undone by the immediately following layout pass.
+            collectionView.layoutIfNeeded()
+            performReveal(pending.id, toolCallId: pending.toolCallId, animated: pending.animated)
+        } else if let active = activeReveal, CACurrentMediaTime() <= active.deadline,
+                  changed.contains(active.rowId),
+                  let indexPath = dataSource.indexPath(for: active.rowId) {
+            // Reconfiguring the active reveal row (e.g. expanding its steps card right after
+            // `revealRow` ran) invalidated its cached tool frame; keep the target row in view
+            // so the expanded tool row mounts and reports its fresh geometry.
+            collectionView.layoutIfNeeded()
+            if !collectionView.indexPathsForVisibleItems.contains(indexPath) {
+                settleAround(indexPath, toolCallId: active.toolCallId)
+                scroller.holdPlace()
+            }
+        }
     }
 
     // MARK: Commands
 
     func scrollToEnd(animated: Bool) {
         isAnimatingToEnd = false
+        isAnimatingReveal = false
+        activeReveal = nil
+        pendingReveal = nil
         // Stops a fling, so the jump does not race the deceleration.
         collectionView.setContentOffset(collectionView.contentOffset, animated: false)
         scroller.scrollToEnd(animated: animated)
+        reportScrolled()
     }
 
     func holdPlace() {
         isAnimatingToEnd = false
+        isAnimatingReveal = false
+        activeReveal = nil
+        scroller.holdPlace()
+        reportScrolled()
+    }
+
+    func cancelPendingReveal() {
+        pendingReveal = nil
+        activeReveal = nil
+    }
+
+    func revealRow(_ id: String, toolCallId: String? = nil, animated: Bool) {
+        if dataSource.indexPath(for: id) != nil {
+            pendingReveal = nil
+            performReveal(id, toolCallId: toolCallId, animated: animated)
+        } else {
+            activeReveal = nil
+            pendingReveal = (id, toolCallId, animated)
+        }
+    }
+
+    private func recordToolFrame(rowId: String, toolCallId: String, frameInRow: CGRect) {
+        guard frameInRow.height > 0 else { return }
+        toolFramesInRow[rowId, default: [:]][toolCallId] = frameInRow
+        guard let active = activeReveal else { return }
+        if CACurrentMediaTime() > active.deadline {
+            activeReveal = nil
+            return
+        }
+        guard active.rowId == rowId, active.toolCallId == toolCallId else { return }
+        scrollToToolFrame(rowId: rowId, toolCallId: toolCallId, frameInRow: frameInRow,
+                          animated: active.animated, clearOnImmediateSettle: true)
+    }
+
+    /// Computes the clamped vertical scroll offset that centers `targetMidY` in the visible transcript.
+    private func centeredOffset(forMidY targetMidY: CGFloat) -> CGFloat {
+        let geom = geometry
+        let centeredY = targetMidY - geom.insetTop - geom.visibleHeight / 2
+        return min(max(centeredY, geom.minOffset), geom.maxOffset)
+    }
+
+    /// Runs bounded non-animated scroll + layout passes around `indexPath` so cells near the target
+    /// materialize and self-size to their real heights before anchoring (mirrors `TranscriptScroller.settle`).
+    private func settleAround(_ indexPath: IndexPath, toolCallId: String?) {
+        let wasHandling = isHandlingLayout
+        isHandlingLayout = true
+        defer {
+            isHandlingLayout = wasHandling
+            lastOffset = collectionView.contentOffset.y
+        }
+        for _ in 0..<8 {
+            let beforeOffset = collectionView.contentOffset.y
+            let beforeHeight = collectionView.contentSize.height
+            let beforeCell = collectionView.layoutAttributesForItem(at: indexPath)?.frame
+            if let toolCallId, let rowId = dataSource.itemIdentifier(for: indexPath),
+               let frameInRow = toolFramesInRow[rowId]?[toolCallId],
+               let cellFrame = beforeCell {
+                let targetY = centeredOffset(forMidY: cellFrame.minY + frameInRow.midY)
+                collectionView.setContentOffset(CGPoint(x: collectionView.contentOffset.x, y: targetY), animated: false)
+            } else {
+                collectionView.scrollToItem(at: indexPath, at: .centeredVertically, animated: false)
+            }
+            collectionView.layoutIfNeeded()
+            let afterCell = collectionView.layoutAttributesForItem(at: indexPath)?.frame
+            let cellStable = beforeCell.map { prev in
+                guard let next = afterCell else { return false }
+                return abs(next.minY - prev.minY) < 0.5 && abs(next.height - prev.height) < 0.5
+            } ?? false
+            if cellStable,
+               abs(collectionView.contentOffset.y - beforeOffset) < 0.5,
+               abs(collectionView.contentSize.height - beforeHeight) < 0.5 {
+                return
+            }
+        }
+    }
+
+    private func scrollToToolFrame(rowId: String, toolCallId: String, frameInRow: CGRect,
+                                   animated: Bool, clearOnImmediateSettle: Bool = false) {
+        guard let indexPath = dataSource.indexPath(for: rowId),
+              let cellFrame = collectionView.layoutAttributesForItem(at: indexPath)?.frame else { return }
+        let targetY = centeredOffset(forMidY: cellFrame.minY + frameInRow.midY)
+        let geom = geometry
+        let farAway = abs(targetY - collectionView.contentOffset.y) > max(geom.visibleHeight * 2, 1)
+        isAnimatingToEnd = false
+        isScrollingToTop = false
+        if farAway {
+            // Far jump: settle around the target on real heights first so unmeasured cells above do
+            // not shift `cellFrame.minY` after an animated scroll already picked its destination.
+            settleAround(indexPath, toolCallId: toolCallId)
+            guard let settledFrame = collectionView.layoutAttributesForItem(at: indexPath)?.frame else {
+                activeReveal = nil
+                isAnimatingReveal = false
+                scroller.holdPlace()
+                reportScrolled()
+                return
+            }
+            let latestToolFrame = toolFramesInRow[rowId]?[toolCallId] ?? frameInRow
+            let settledY = centeredOffset(forMidY: settledFrame.minY + latestToolFrame.midY)
+            collectionView.setContentOffset(CGPoint(x: collectionView.contentOffset.x, y: settledY), animated: false)
+            collectionView.layoutIfNeeded()
+            isAnimatingReveal = false
+            if clearOnImmediateSettle || (activeReveal?.deadline ?? 0) <= CACurrentMediaTime() {
+                activeReveal = nil
+            }
+            scroller.holdPlace()
+            reportScrolled()
+            return
+        }
+        if abs(targetY - collectionView.contentOffset.y) <= 0.5 {
+            isAnimatingReveal = false
+            if clearOnImmediateSettle || (activeReveal?.deadline ?? 0) <= CACurrentMediaTime() {
+                activeReveal = nil
+            }
+            scroller.holdPlace()
+        } else if animated {
+            isAnimatingReveal = true
+            programmaticScrollDeadline = CACurrentMediaTime() + Self.programmaticScrollTimeout
+            scroller.holdPlace()
+            collectionView.setContentOffset(CGPoint(x: collectionView.contentOffset.x, y: targetY), animated: true)
+        } else {
+            isAnimatingReveal = true
+            programmaticScrollDeadline = CACurrentMediaTime() + Self.programmaticScrollTimeout
+            collectionView.setContentOffset(CGPoint(x: collectionView.contentOffset.x, y: targetY), animated: false)
+            collectionView.layoutIfNeeded()
+            isAnimatingReveal = false
+            if clearOnImmediateSettle { activeReveal = nil }
+            scroller.holdPlace()
+        }
+        reportScrolled()
+    }
+
+    private func performReveal(_ id: String, toolCallId: String?, animated: Bool) {
+        guard let indexPath = dataSource.indexPath(for: id) else { return }
+        isAnimatingToEnd = false
+        isScrollingToTop = false
+        isAnimatingReveal = false
+        let deadline = CACurrentMediaTime() + Self.toolRevealTimeout
+        activeReveal = (id, toolCallId, animated, deadline)
+        // Stop any in-flight deceleration before scrolling to the target.
+        collectionView.setContentOffset(collectionView.contentOffset, animated: false)
+        // Leave `.following` immediately before scrolling: otherwise a layout pass that runs
+        // synchronously inside `scrollToItem` (or right after while self-sizing) pins back to the end.
+        scroller.holdPlace()
+
+        let geom = geometry
+        let currentCellFrame = collectionView.layoutAttributesForItem(at: indexPath)?.frame
+        let estimatedMidY: CGFloat? = currentCellFrame.map { frame in
+            if let toolCallId, let frameInRow = toolFramesInRow[id]?[toolCallId] {
+                return frame.minY + frameInRow.midY
+            }
+            return frame.midY
+        }
+        let estimatedTargetY = estimatedMidY.map(centeredOffset(forMidY:))
+        let isCellVisible = collectionView.indexPathsForVisibleItems.contains(indexPath)
+        let farAway = !isCellVisible
+            && (estimatedTargetY.map { abs($0 - collectionView.contentOffset.y) > max(geom.visibleHeight * 2, 1) } ?? true)
+
+        if farAway || !animated {
+            settleAround(indexPath, toolCallId: toolCallId)
+            if let toolCallId, let frameInRow = toolFramesInRow[id]?[toolCallId] {
+                // Re-center directly on the measured tool frame now that surrounding rows have real heights.
+                if let settledFrame = collectionView.layoutAttributesForItem(at: indexPath)?.frame {
+                    let targetY = centeredOffset(forMidY: settledFrame.minY + frameInRow.midY)
+                    collectionView.setContentOffset(CGPoint(x: collectionView.contentOffset.x, y: targetY), animated: false)
+                    collectionView.layoutIfNeeded()
+                }
+                if !animated { activeReveal = nil }
+            } else if toolCallId == nil {
+                activeReveal = nil
+            }
+            isAnimatingReveal = false
+            scroller.holdPlace()
+            reportScrolled()
+            return
+        }
+
+        if let toolCallId, let frameInRow = toolFramesInRow[id]?[toolCallId] {
+            scrollToToolFrame(rowId: id, toolCallId: toolCallId, frameInRow: frameInRow, animated: true)
+            return
+        }
+
+        let beforeY = collectionView.contentOffset.y
+        isAnimatingReveal = true
+        programmaticScrollDeadline = CACurrentMediaTime() + Self.programmaticScrollTimeout
+        collectionView.scrollToItem(at: indexPath, at: .centeredVertically, animated: true)
+        // If the target is already centered, UIKit starts no animation and will not call
+        // scrollViewDidEndScrollingAnimation; anchor immediately in that case.
+        if let attrs = collectionView.layoutAttributesForItem(at: indexPath) {
+            let clampedY = centeredOffset(forMidY: attrs.frame.midY)
+            if abs(clampedY - beforeY) <= 0.5 {
+                isAnimatingReveal = false
+                if toolCallId == nil { activeReveal = nil }
+                scroller.holdPlace()
+            }
+        }
+        reportScrolled()
+    }
+
+    /// Re-verifies the active reveal target once an animated scroll finishes (or times out), settling
+    /// onto its post-layout cell/tool frame if self-sizing shifted it mid-animation.
+    private func finishAnimatedReveal() {
+        isAnimatingReveal = false
+        guard let active = activeReveal else {
+            scroller.holdPlace()
+            return
+        }
+        guard CACurrentMediaTime() <= active.deadline,
+              let indexPath = dataSource.indexPath(for: active.rowId) else {
+            activeReveal = nil
+            scroller.holdPlace()
+            return
+        }
+        settleAround(indexPath, toolCallId: active.toolCallId)
+        if active.toolCallId == nil || toolFramesInRow[active.rowId]?[active.toolCallId!] != nil {
+            activeReveal = nil
+        }
         scroller.holdPlace()
     }
 
     private func userToggled(_ id: String, revealEnd: Bool) {
-        if isAnimatingToEnd {
+        activeReveal = nil
+        if isAnimatingToEnd || isAnimatingReveal {
             isAnimatingToEnd = false
+            isAnimatingReveal = false
             collectionView.setContentOffset(collectionView.contentOffset, animated: false)
         }
         scroller.userToggled(id, revealEnd: revealEnd)
@@ -277,6 +594,10 @@ final class TranscriptViewController: UIViewController, UICollectionViewDelegate
             insets: collectionView.adjustedContentInset
         )
         guard signature != lastLayout else { return }
+        if let previous = lastLayout, abs(previous.boundsSize.width - signature.boundsSize.width) > 0.5 {
+            // Width changes rewrap text and shift tool Y positions inside every offscreen cell.
+            toolFramesInRow.removeAll()
+        }
         lastLayout = signature
         isHandlingLayout = true
         defer { isHandlingLayout = false }
@@ -285,11 +606,13 @@ final class TranscriptViewController: UIViewController, UICollectionViewDelegate
             isRevealed = true
             scroller.settle()
             collectionView.alpha = 1
-        } else if isAnimatingToEnd || isScrollingToTop, CACurrentMediaTime() < programmaticScrollDeadline {
+        } else if isAnimatingToEnd || isAnimatingReveal || isScrollingToTop, CACurrentMediaTime() < programmaticScrollDeadline {
             return
         } else if isAnimatingToEnd {
             isAnimatingToEnd = false
             scroller.settle()
+        } else if isAnimatingReveal {
+            finishAnimatedReveal()
         } else if isScrollingToTop {
             isScrollingToTop = false
             scroller.holdPlace()
@@ -303,6 +626,11 @@ final class TranscriptViewController: UIViewController, UICollectionViewDelegate
     }
 
     private func reportScrolled() {
+        let offers = scroller.offersJumpToEnd
+        if offers != offersJumpToEnd {
+            offersJumpToEnd = offers
+            onJumpToEndChange(offers)
+        }
         let scrolled = collectionView.contentOffset.y + collectionView.adjustedContentInset.top > 1
         guard scrolled != isScrolled else { return }
         isScrolled = scrolled
@@ -405,17 +733,29 @@ final class TranscriptViewController: UIViewController, UICollectionViewDelegate
     func scrollViewWillBeginDragging(_ scrollView: UIScrollView) {
         dragDismissed = false
         isAnimatingToEnd = false
+        isAnimatingReveal = false
+        pendingReveal = nil
+        activeReveal = nil
         isScrollingToTop = false
+        onUserDrag()
     }
 
     func scrollViewDidEndScrollingAnimation(_ scrollView: UIScrollView) {
-        guard isAnimatingToEnd else { return }
-        isAnimatingToEnd = false
-        scroller.settle()
+        if isAnimatingToEnd {
+            isAnimatingToEnd = false
+            scroller.settle()
+            reportScrolled()
+        } else if isAnimatingReveal {
+            finishAnimatedReveal()
+            reportScrolled()
+        }
     }
 
     func scrollViewShouldScrollToTop(_ scrollView: UIScrollView) -> Bool {
         isAnimatingToEnd = false
+        isAnimatingReveal = false
+        pendingReveal = nil
+        activeReveal = nil
         isScrollingToTop = true
         programmaticScrollDeadline = CACurrentMediaTime() + Self.programmaticScrollTimeout
         return true
@@ -425,5 +765,6 @@ final class TranscriptViewController: UIViewController, UICollectionViewDelegate
     func scrollViewDidScrollToTop(_ scrollView: UIScrollView) {
         isScrollingToTop = false
         scroller.holdPlace()
+        reportScrolled()
     }
 }

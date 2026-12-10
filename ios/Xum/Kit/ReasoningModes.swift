@@ -118,4 +118,22 @@ enum ReasoningModes {
         if t.hasPrefix("openai/") { return t.count > "openai/".count ? "openai:\(t.dropFirst("openai/".count))" : nil }
         return t.contains(":") || t.contains("/") ? nil : "openai:\(t)"
     }
+
+    /// The composer's Pro row wiring (ThinkingSelector.tsx's Pro row): the route decides whether
+    /// the row shows, the chat's own reasoning mode is what it marks, and tapping the shown mode
+    /// again saves standard (toggleReasoningModeFromPalette).
+    struct ProRows {
+        let available: Bool
+        let shownMode: String
+
+        init(providers: JSONValue?, serverConfig: JSONValue?, modelId: String, chatMode: String) {
+            available = ReasoningModes.proAvailable(modelId, routing: ProviderRouting(providers: providers, config: serverConfig))
+            shownMode = chatMode
+        }
+    }
+
+    /// toggleReasoningModeFromPalette: tapping the shown mode again saves standard.
+    static func toggledMode(from shown: String, target: String) -> String {
+        shown == target ? "standard" : target
+    }
 }

@@ -8,7 +8,7 @@ import { PassThrough, Writable } from "node:stream";
 import { EXIT_CODE_ABORTED } from "@/common/constants/exitCodes";
 import type { ExecOptions, ExecStream } from "./Runtime";
 import type { SpawnResult } from "./RemoteRuntime";
-import { execBuffered } from "@/node/utils/runtime/helpers";
+import { execBuffered, writeFileString } from "@/node/utils/runtime/helpers";
 import {
   MISSING_CWD_COMMANDS,
   MULTI_LINE_COMMAND_CASES,
@@ -453,4 +453,101 @@ describe("RemoteRuntime.exec multi-line commands", () => {
       });
     });
   }
+});
+
+/** A ShellRemoteRuntime whose file commands run in `root`, a folder on this host. */
+class RootShellRemoteRuntime extends ShellRemoteRuntime {
+  constructor(private readonly root: string) {
+    super(root);
+  }
+
+  protected override getBasePath(): string {
+    return this.root;
+  }
+}
+
+describe("RemoteRuntime.normalizePath", () => {
+  const runtime = new ShellRemoteRuntime("/w");
+
+  it("drops every trailing slash, as path.resolve does locally", () => {
+    expect(runtime.normalizePath("x.txt//", "/w/")).toBe("/w/x.txt");
+    expect(runtime.normalizePath("/w/x.txt//", "/w")).toBe("/w/x.txt");
+    expect(runtime.normalizePath("~/x.txt//", "/w")).toBe("~/x.txt");
+    expect(runtime.normalizePath("~//", "/w")).toBe("~");
+  });
+
+  it("keeps the root", () => {
+    expect(runtime.normalizePath("//", "/w")).toBe("/");
+    expect(runtime.normalizePath(".", "//")).toBe("/");
+    expect(runtime.normalizePath("x.txt", "/")).toBe("/x.txt");
+  });
+});
+
+describe("RemoteRuntime file operations on a relative path", () => {
+  it.skipIf(noShellTransport)(
+    "name a file in the base folder, as path.resolve reads the path",
+    async () => {
+      const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "remote-relative-")));
+      try {
+        await fs.mkdir(path.join(root, "src"));
+        await fs.writeFile(path.join(root, "src", "x.txt"), "x");
+        const runtime = new RootShellRemoteRuntime(root);
+        const relatives = ["src/x.txt", "src/x.txt/", "zz/../src/x.txt"];
+        const stats = await Promise.all(relatives.map((relative) => runtime.stat(relative)));
+        expect(stats.map((stat) => ({ size: stat.size, isDirectory: stat.isDirectory }))).toEqual(
+          relatives.map(() => ({ size: 1, isDirectory: false }))
+        );
+      } finally {
+        await fs.rm(root, { recursive: true, force: true });
+      }
+    }
+  );
+});
+
+describe("RemoteRuntime.writeFile when the write fails", () => {
+  // Longer than a name may be (255 bytes on Linux).
+  const tooLong = "n".repeat(300);
+
+  /** Writes each target under the empty folder `kept`, and expects it to fail and leave `kept` empty. */
+  async function expectEachFailsAndLeavesKeptEmpty(
+    targets: (kept: string) => string[]
+  ): Promise<void> {
+    const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "remote-write-fail-")));
+    try {
+      const kept = path.join(root, "kept");
+      await fs.mkdir(kept);
+      const runtime = new RootShellRemoteRuntime(root);
+      for (const target of targets(kept)) {
+        const failed = await writeFileString(runtime, target, "x").then(
+          () => false,
+          () => true
+        );
+        expect({ failed, left: await fs.readdir(kept) }).toEqual({ failed: true, left: [] });
+      }
+    } finally {
+      await fs.rm(root, { recursive: true, force: true });
+    }
+  }
+
+  it.skipIf(noShellTransport)(
+    "leaves no folder it created and keeps the folders that existed",
+    // The first fails in mkdir -p, the second when it writes its temp file, and the third after
+    // it created 501 folders, which one rmdir -p removes. The fourth creates no folder: the empty
+    // folder it writes into stays.
+    () =>
+      expectEachFailsAndLeavesKeptEmpty((kept) => [
+        path.join(kept, "a", tooLong, "file.txt"),
+        path.join(kept, "a", "b", tooLong),
+        path.join(kept, "a", "a/".repeat(500), tooLong),
+        path.join(kept, tooLong),
+      ]),
+    // Each write starts a shell, which can take a second on a loaded host.
+    20_000
+  );
+
+  it.skipIf(noShellTransport)(
+    "refuses a path with more names than a path may hold before it walks them",
+    // The default time limit is part of the check: a walk that forks once per name takes minutes.
+    () => expectEachFailsAndLeavesKeptEmpty((kept) => [path.join(kept, "a/".repeat(10_000), "x")])
+  );
 });

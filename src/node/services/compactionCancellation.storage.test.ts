@@ -1711,7 +1711,7 @@ describe("inactive real cancellation storage", () => {
         expect(repaired.subarray(0, rawFloor.length)).toEqual(rawFloor);
         expect(repaired.toString()).not.toContain('"pendingFollowUp"');
       }
-      const history = await foreign.getHistoryFromLatestBoundary(workspaceId, 99);
+      const history = await foreign.getHistoryFromEarlierBoundary(workspaceId, 99);
       assert(history.success);
       expect(history.data.map((row) => row.id)).toEqual(["summary"]);
     }

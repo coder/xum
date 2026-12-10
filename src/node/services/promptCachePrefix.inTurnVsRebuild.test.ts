@@ -618,6 +618,33 @@ describe("prompt-cache prefix: next turn vs the previous turn's last step", () =
     });
   });
 
+  // Colored output with one stray control is not binary-like: both paths strip the same CSI
+  // sequences and escape the same control in place, so the next turn repeats the step's bytes.
+  test("colored tool results with a stray control keep the prefix", async () => {
+    const coloredRun = tool({
+      description: "bash tool",
+      inputSchema: z.object({ script: z.string() }),
+      execute: () =>
+        Promise.resolve({ success: true, output: "\u001b[32mPASS\u001b[0m all tests\u0007" }),
+    });
+    const anthropic = createScriptedAnthropic();
+    await appendUser("Run the tests.");
+    const [, afterTool] = await runTurn(
+      anthropic,
+      { bash: coloredRun },
+      toolThenTextTurn("bash", "call-1")
+    );
+    // The in-turn step after the tool call already carries the readable text: no raw ESC or BEL.
+    const sent = JSON.stringify(afterTool.messages);
+    expect(sent).toContain("PASS all tests");
+    expect(sent).not.toContain("\\u001b");
+    expect(sent).not.toContain("\\u0007");
+    await expectNextTurnExtendsLastStep({
+      tools: { bash: coloredRun, probe: plainTool("probe") },
+      firstTurn: toolThenTextTurn("bash", "call-2"),
+    });
+  });
+
   // modelMessageTransform.ts coalesceConsecutiveNoProgressTaskAwaitPairs keeps only the
   // last of consecutive identical no-progress task_await polls. It runs in the rebuild
   // (transformModelMessages) but not on in-turn steps (StreamManager transformStepMessages),

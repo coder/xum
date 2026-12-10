@@ -7,6 +7,7 @@ import type { WebFetchToolResult } from "@/common/types/tools";
 import { shellQuote } from "@/common/utils/shell";
 import type { ToolConfiguration, ToolFactory } from "@/common/utils/tools/tools";
 import { TOOL_DEFINITIONS } from "@/common/utils/tools/toolDefinitions";
+import { pageToolText } from "@/common/utils/tools/pageToolText";
 import {
   WEB_FETCH_TIMEOUT_SECS,
   WEB_FETCH_MAX_OUTPUT_BYTES,
@@ -688,6 +689,12 @@ function isCloudflareChallenge(headers: string, body: string): boolean {
   );
 }
 
+/** Cut content to `maxChars` units with a note; the cut never splits a surrogate pair. */
+function truncateContent(content: string, maxChars: number): string {
+  if (content.length <= maxChars) return content;
+  return pageToolText(content, 0, maxChars).text + "\n\n[Content truncated]";
+}
+
 /** Try to extract readable content from HTML, returns null on failure */
 function tryExtractContent(
   body: string,
@@ -704,10 +711,7 @@ function tryExtractContent(
       headingStyle: "atx",
       codeBlockStyle: "fenced",
     });
-    let content = turndown.turndown(article.content);
-    if (content.length > maxBytes) {
-      content = content.slice(0, maxBytes) + "\n\n[Content truncated]";
-    }
+    const content = truncateContent(turndown.turndown(article.content), maxBytes);
     return { title: article.title ?? "Untitled", content };
   } catch {
     return null;
@@ -796,10 +800,7 @@ export const createWebFetchTool: ToolFactory = (config: ToolConfiguration) => {
 
         // For plain text/markdown, return as-is without HTML processing
         if (isPlainText) {
-          let content = body;
-          if (content.length > WEB_FETCH_MAX_OUTPUT_BYTES) {
-            content = content.slice(0, WEB_FETCH_MAX_OUTPUT_BYTES) + "\n\n[Content truncated]";
-          }
+          const content = truncateContent(body, WEB_FETCH_MAX_OUTPUT_BYTES);
           return {
             success: true,
             title: url,
@@ -829,12 +830,10 @@ export const createWebFetchTool: ToolFactory = (config: ToolConfiguration) => {
           headingStyle: "atx",
           codeBlockStyle: "fenced",
         });
-        let content = turndown.turndown(article.content ?? "");
-
-        // Truncate if needed
-        if (content.length > WEB_FETCH_MAX_OUTPUT_BYTES) {
-          content = content.slice(0, WEB_FETCH_MAX_OUTPUT_BYTES) + "\n\n[Content truncated]";
-        }
+        const content = truncateContent(
+          turndown.turndown(article.content ?? ""),
+          WEB_FETCH_MAX_OUTPUT_BYTES
+        );
 
         return {
           success: true,

@@ -14,19 +14,39 @@ struct NewChatView: View {
     @State private var branches: Branches = .loading
     /// `projects.runtimeAvailability` of the selected project, nil until it answers.
     @State private var availability: JSONValue?
+    @State private var availabilityFailed = false
+    /// The picked runtime's options, seeded from the project's remembered ones.
+    @State private var options = RuntimeOptions()
+    @State private var coder = CoderLists()
+    /// The server's `coder.getInfo`, nil until it answers.
+    @State private var coderInfo: JSONValue?
     @State private var forkSourceId: String?
     @State private var message = ""
+    @State private var composerSelection: TextSelection?
+    @State private var fileCompletions = FileCompletionLoader()
+    @State private var composerTop: CGFloat = 260
+    private static let newChatSpace = "newChat"
     @State private var agentId = ""
     /// The user's picks; until then the sheet follows the Settings defaults of the agent and the
     /// selected project (or Scratch), then the current server's default model, which can change
     /// after the sheet opens (the server's catalog is still loading, or the server changed).
     @State private var pickedModel: String?
     @State private var pickedThinking: ThinkingLevel?
+    /// The sheet's own speed pick; a creation scope has no active turn yet, and its first send
+    /// carries the same choice.
+    @State private var pickedServiceTier: String?
+    /// The sheet's own Pro pick, folded into the selection the creation sends.
+    @State private var pickedReasoningMode: String?
+    /// The user picked Auto routing in the composer: the concrete pick stays the fallback.
+    @State private var pickedAutoModel = false
     /// The selected project's agents, for the bases a custom agent inherits defaults from.
     @State private var agents: [AgentDescriptor]?
     @State private var sending = false
     @State private var error: String?
-    @State private var trustPrompt: Project?
+    @State private var trustPrompt: PendingTrust?
+    @State private var gitInitTrust: PendingTrust?
+    @State private var addingProject = false
+    @State private var gitInit = GitInit.idle
     @State private var keyboardUp = false
     @State private var homeIndicatorInset: CGFloat = 0
 
@@ -39,6 +59,11 @@ struct NewChatView: View {
             case .fork: "Fork"
             }
         }
+    }
+
+    enum GitInit: Equatable {
+        case idle, running, done
+        case failed(String)
     }
 
     enum Branches: Equatable {
@@ -75,17 +100,50 @@ struct NewChatView: View {
             .background(XumColor.surfacePrimary.ignoresSafeArea())
             .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillShowNotification)) { _ in keyboardUp = true }
             .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillHideNotification)) { _ in keyboardUp = false }
-            .safeAreaBar(edge: .bottom) {
+            // safeAreaInset (not safeAreaBar) keeps the `.menuAbove` overlay inside the hit-tested
+            // subtree, matching ChatView.
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                let fileScope = fileCompletionScope
+                let fileToken = cursorOffset(in: message).flatMap { FileCompletions.token(in: message, cursor: $0) }
+                let fileRows = fileCompletions.suggestions(for: fileScope, token: fileToken, server: model.servers.currentID)
                 Composer(
-                    text: $message, agent: $agentId, modelId: modelBinding,
+                    text: $message, selection: $composerSelection, agent: $agentId, modelId: modelBinding,
                     thinking: Binding(get: { thinking }, set: { pickedThinking = $0 }),
+                    autoRouting: autoRoutingOn,
+                    autoActive: autoRoutingOn && selection.autoModel,
+                    onPickAuto: { pickedAutoModel = true },
                     placeholder: "Describe the task", isStreaming: false, contextFraction: nil,
-                    ready: ready, onSend: { Task { await send() } }, onStop: {}
+                    ready: ready, onSend: { Task { await send() } }, onStop: {},
+                    onPickSpeed: speedRows.provider == nil ? nil : { pickedServiceTier = FastMode.toggledTier(from: speedRows.shownTier, target: $0) },
+                    ultrafast: speedRows.ultrafast,
+                    shownTier: speedRows.shownTier,
+                    onPickPro: proRows.available ? { pickedReasoningMode = ReasoningModes.toggledMode(from: proRows.shownMode, target: "pro") } : nil,
+                    // The web chip's proModeActive also requires the route's availability, so a
+                    // retained pro preference on a route that cannot send it shows no badge.
+                    proActive: proRows.available && proRows.shownMode == "pro"
                 )
+                .task(id: FileCompletionTaskKey(server: model.servers.currentID, scope: fileScope, token: fileToken)) {
+                    fileCompletions.setClient(model.servers.currentClient)
+                    await fileCompletions.fetch(scope: fileScope, token: fileToken, server: model.servers.currentID)
+                }
+                .onGeometryChange(for: CGFloat.self) { $0.frame(in: .named(Self.newChatSpace)).minY } action: { composerTop = $0 }
+                .menuAbove {
+                    let room = max(composerTop - ComposerBottomPadding.gap - 8, 56)
+                    if let fileToken, !fileRows.isEmpty {
+                        SlashMenu(suggestions: fileRows, maxHeight: room) { s in
+                            let picked = FileCompletions.apply(s, token: fileToken, to: message)
+                            fileCompletions.clear()
+                            message = picked.text
+                            composerSelection = TextSelection(insertionPoint: picked.text.index(picked.text.startIndex, offsetBy: picked.cursor))
+                        }
+                    }
+                }
                 .padding(.horizontal, 12)
+                .padding(.top, 4)
                 .padding(.bottom, ComposerBottomPadding.value(keyboardUp: keyboardUp, homeIndicatorInset: homeIndicatorInset))
                 .animation(.easeOut(duration: 0.25), value: keyboardUp)
             }
+            .coordinateSpace(.named(Self.newChatSpace))
             // Measured outside the bar: inside it, the List's bottom inset also holds the bar's height.
             .background {
                 Color.clear
@@ -100,15 +158,27 @@ struct NewChatView: View {
                         .accessibilityLabel("Cancel")
                 }
             }
-            .confirmationDialog(trustPrompt.map { "Trust \($0.name) on this server?" } ?? "", isPresented: trustBinding,
-                                titleVisibility: .visible, presenting: trustPrompt) { project in
-                Button("Trust and Create") { Task { await trustAndCreate(project) } }
+            .confirmationDialog(trustPrompt.map { "Trust \($0.project.name) on this server?" } ?? "", isPresented: trustBinding,
+                                titleVisibility: .visible, presenting: trustPrompt) { pending in
+                Button("Trust and Create") { Task { await trustAndCreate(pending) } }
                 Button("Cancel", role: .cancel) {}
             } message: { _ in
                 Text("Creating a workspace will execute repository scripts. Only trust projects from sources you trust.")
             }
+            .confirmationDialog(gitInitTrust.map { "Trust \($0.project.name) on this server?" } ?? "",
+                                isPresented: Binding(get: { gitInitTrust != nil }, set: { if !$0 { gitInitTrust = nil } }),
+                                titleVisibility: .visible, presenting: gitInitTrust) { pending in
+                Button("Trust and Run git init") { Task { await runGitInit(confirmed: pending) } }
+                Button("Cancel", role: .cancel) {}
+            } message: { _ in
+                Text("git init commits in this folder, which runs its repository hooks. Only trust projects from sources you trust.")
+            }
         }
         .presentationDetents([.large])
+        .sheet(isPresented: $addingProject) {
+            AddProjectView { path in select(path) }
+                .xumPresentationTheme()
+        }
         .onAppear {
             if agentId.isEmpty { agentId = model.defaultAgent }
             if selectedPath == nil {
@@ -116,15 +186,20 @@ struct NewChatView: View {
                 select(projects.first { $0.path == projectPath }?.path ?? projects.first?.path)
             }
         }
+        .task(id: model.servers.currentID) { await loadCoderInfo() }
         // As the web composer's agent switch: the agent's own defaults replace the picks they set.
         .onChange(of: agentId) {
             let c = AgentDefaults.configured(model.serverConfig, agentId: agentId, bases: AgentDescriptor.bases(agents))
             if c.model != nil || c.autoModel { pickedModel = nil }
             if c.thinking != nil || c.autoThinking { pickedThinking = nil }
+            pickedAutoModel = false
         }
         // Branches and availability belong to the server they came from.
         .onChange(of: model.servers.currentID) {
             branches = .loading
+            // A trust the user was asked for belongs to the server that asked.
+            trustPrompt = nil
+            gitInitTrust = nil
             select(selectedPath)
         }
     }
@@ -133,6 +208,21 @@ struct NewChatView: View {
 
     private var projects: [Project] { model.list?.creatableProjects ?? [] }
     private var selectedProject: Project? { projects.first { $0.path == selectedPath } }
+
+    private var fileCompletionScope: FileCompletions.Scope? {
+        switch startFrom {
+        case .scratch: nil
+        case .workspace: selectedPath.map(FileCompletions.Scope.project)
+        case .fork: forkSource.map { .workspace($0.id) } ?? selectedPath.map(FileCompletions.Scope.project)
+        }
+    }
+
+    private func cursorOffset(in text: String) -> Int? {
+        guard let indices = composerSelection?.indices else { return text.count }
+        guard case .selection(let range) = indices, range.isEmpty else { return nil }
+        let caret = min(range.lowerBound, text.endIndex)
+        return text.distance(from: text.startIndex, to: caret)
+    }
 
     private var projectSection: some View {
         Section {
@@ -143,6 +233,10 @@ struct NewChatView: View {
             }
             .pickerStyle(.menu)
             .surfaceListRow()
+            Button { addingProject = true } label: { Label("Add Project…", systemImage: "plus") }
+                .disabled(sending)
+                .surfaceListRow()
+            if startFrom == .workspace, notGitRepository { gitInitRow }
             if startFrom == .fork {
                 if forkSources.isEmpty {
                     LabeledContent("Fork from", value: "No workspaces to fork").surfaceListRow()
@@ -159,6 +253,59 @@ struct NewChatView: View {
         }
     }
 
+    /// GitInitBanner's condition: the branches loaded and there are none (a failed load shows no banner).
+    private var notGitRepository: Bool {
+        if case .loaded(let path, let names) = branches, path == selectedPath, names.isEmpty { return true }
+        return gitInit == .done
+    }
+
+    @ViewBuilder private var gitInitRow: some View {
+        HStack(alignment: .center, spacing: XumMetrics.space12) {
+            Image(systemName: gitInit == .done ? "checkmark.circle" : "arrow.triangle.branch")
+                .foregroundStyle(gitInit == .done ? XumColor.success : XumColor.contentSecondary)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(gitInit == .done ? "Git repository initialized" : "This directory is not a git repository")
+                    .foregroundStyle(gitInit == .done ? XumColor.success : XumColor.contentPrimary)
+                Text(gitInit == .done ? "You can now use Worktree and Remote runtimes for isolated workspaces" : "Run git init to enable Worktree and Remote runtimes")
+                    .textStyle(.caption).foregroundStyle(XumColor.contentSecondary)
+                if case .failed(let message) = gitInit {
+                    Text(message).textStyle(.caption).foregroundStyle(XumColor.destructive)
+                }
+            }
+            Spacer(minLength: 8)
+            if gitInit != .done {
+                Button { Task { await runGitInit() } } label: {
+                    if gitInit == .running { ProgressView().controlSize(.small) } else { Text("Run git init") }
+                }
+                .buttonStyle(.borderless)
+                .disabled(gitInit == .running)
+            }
+        }
+        .surfaceListRow()
+    }
+
+    /// `confirmed` is the trust the user granted, valid only for the server and project it named.
+    private func runGitInit(confirmed: PendingTrust? = nil) async {
+        guard let list = model.list, let path = selectedPath, gitInit != .running else { return }
+        if let confirmed, confirmed.list !== list || confirmed.project.path != path { return }
+        gitInit = .running
+        do {
+            let ran = try await list.gitInit(path, trusting: confirmed != nil)
+            guard selectedPath == path, list === model.list else { return }
+            guard ran else {
+                gitInit = .idle
+                gitInitTrust = selectedProject.map { PendingTrust(project: $0, list: list) }
+                return
+            }
+            gitInit = .done
+            await loadBranches(path)
+            await loadAvailability(path)
+        } catch {
+            guard selectedPath == path else { return }
+            gitInit = .failed(error.localizedDescription)
+        }
+    }
+
     /// The project's checkouts, newest first (scratch chats cannot be forked).
     private var forkSources: [Workspace] {
         guard let list = model.list, let path = selectedPath else { return [] }
@@ -172,7 +319,11 @@ struct NewChatView: View {
         guard let path, !path.isEmpty else { return }
         selectedPath = path
         forkSourceId = nil
+        gitInit = .idle
         availability = nil
+        availabilityFailed = false
+        coder = CoderLists()
+        options = RuntimeOptions(remembered: model.serverConfig?["userPreferences"].flatMap { RuntimeSettings.lastRuntimeConfig($0, path) })
         choice = IsolationChoice.projectDefault(model.list?.projectConfigs[path], global: model.serverConfig)
         Task { await loadBranches(path) }
         Task { await loadAvailability(path) }
@@ -195,23 +346,38 @@ struct NewChatView: View {
             optionMenu(title: "Run on", subtitle: choice.runOn.subtitle, value: choice.runOn.label) {
                 ForEach(RunOn.allCases, id: \.self) { r in
                     let c = IsolationChoice(runOn: r, isolation: r == .coder ? .worktree : choice.isolation)
-                    optionButton(r.label, subtitle: c.disabledReason(availability: availability) ?? r.subtitle,
-                                 checked: r == choice.runOn, disabled: c.disabledReason(availability: availability) != nil) { choice = c }
+                    let reason = disabledReason(c)
+                    optionButton(r.label, subtitle: reason ?? r.subtitle, checked: r == choice.runOn, disabled: reason != nil) { choice = c }
                 }
             }
             optionMenu(title: "Isolation", subtitle: choice.isolation.subtitle, value: choice.isolation.label) {
                 ForEach(Isolation.allCases, id: \.self) { i in
                     let c = IsolationChoice(runOn: choice.runOn, isolation: i)
-                    optionButton(i.label, subtitle: c.disabledReason(availability: availability) ?? i.subtitle,
-                                 checked: i == choice.isolation, disabled: c.disabledReason(availability: availability) != nil) { choice = c }
+                    let reason = disabledReason(c)
+                    optionButton(i.label, subtitle: reason ?? i.subtitle, checked: i == choice.isolation, disabled: reason != nil) { choice = c }
                 }
             }
+            // A project switch reloads the Coder lists, which select() clears.
+            NewChatRuntimeFields(choice: choice, options: $options, coder: $coder, devcontainer: devcontainer)
+                .id(selectedPath)
             if choice.needsTrunk { branchRow }
         } header: {
             SectionLabel("Where it runs")
         } footer: {
-            Text("Same choices as Xum on desktop. Pairs a project does not support stay visible and say why. The new branch is named for you.")
+            Text(missingOption ?? "Same choices as Xum on desktop. Pairs a project does not support stay visible and say why. The new branch is named for you.")
         }
+    }
+
+    private func disabledReason(_ c: IsolationChoice) -> String? {
+        c.disabledReason(availability: availability, coderUnavailable: RuntimeSettings.coderUnavailableReason(coderInfo))
+    }
+
+    private var devcontainer: DevcontainerPick {
+        DevcontainerPick.resolve(selected: options.devcontainerConfigPath, availability: availability, failed: availabilityFailed)
+    }
+
+    private var missingOption: String? {
+        choice.missingOption(options, devcontainer: devcontainer, coderPresetCount: coder.presets?.count)
     }
 
     private func optionMenu<Items: View>(title: String, subtitle: String, value: String, @ViewBuilder items: () -> Items) -> some View {
@@ -265,7 +431,8 @@ struct NewChatView: View {
     // MARK: Send
 
     private var modelBinding: Binding<String> {
-        Binding(get: { modelId }, set: { pickedModel = $0 })
+        // A concrete pick ends Auto, as the web composer's pick does.
+        Binding(get: { modelId }, set: { pickedModel = $0; pickedAutoModel = false })
     }
 
     private var modelId: String {
@@ -273,19 +440,41 @@ struct NewChatView: View {
     }
 
     /// The scoped creation defaults (no saved bucket yet), resolved again for each agent, project
-    /// and Scratch scope; a pick ends Auto for its dimension.
+    /// and Scratch scope; a pick ends Auto for its dimension, picking Auto re-enables it.
     private var selection: AgentDefaults.Selection {
         var s = AgentDefaults.selection(model.serverConfig, agentId: agentId, projectPath: startFrom == .scratch ? nil : selectedPath,
                                         bases: AgentDescriptor.bases(agents), saved: nil)
         if pickedModel != nil { s.autoModel = false }
         if pickedThinking != nil { s.autoThinking = false }
+        if let pickedServiceTier { s.serviceTier = pickedServiceTier }
+        if let pickedReasoningMode { s.reasoningMode = pickedReasoningMode }
+        if pickedAutoModel { s.autoModel = true }
         return s
     }
 
     private var thinking: ThinkingLevel { pickedThinking ?? selection.thinking ?? model.defaultThinking }
 
+    /// The composer's speed wiring (FastMode.SpeedRows): which speed rows the popover shows and
+    /// the tier it marks, from the creation pick with the provider's preference filled in.
+    private var speedRows: FastMode.SpeedRows {
+        FastMode.SpeedRows(providers: model.providersConfig, serverConfig: model.serverConfig,
+                           modelId: modelId, chatTier: pickedServiceTier)
+    }
+
+    /// The composer's Pro row wiring (ReasoningModes.ProRows): the route decides whether the row
+    /// shows and the sheet's own reasoning mode is what it marks.
+    private var proRows: ReasoningModes.ProRows {
+        ReasoningModes.ProRows(providers: model.providersConfig, serverConfig: model.serverConfig,
+                               modelId: modelId, chatMode: selection.reasoningMode)
+    }
+
+    /// The auto model routing experiment gates the picker's Auto row and the send's Auto flags.
+    private var autoRoutingOn: Bool {
+        model.serverConfig?["experiments"]?[Experiment.autoModelRouting]?.bool == true
+    }
+
     private var selectionOptions: [String: JSONValue] {
-        selection.sendOptions(autoRouting: model.serverConfig?["experiments"]?[Experiment.autoModelRouting]?.bool == true)
+        selection.sendOptions(autoRouting: autoRoutingOn)
     }
 
     private var branchNames: [String]? {
@@ -303,8 +492,7 @@ struct NewChatView: View {
         case .fork: return forkSource != nil
         case .workspace:
             guard selectedProject != nil, let names = branchNames else { return false }
-            return choice.phoneRuntime != nil && choice.disabledReason(availability: availability) == nil
-                && (!choice.needsTrunk || !names.isEmpty)
+            return disabledReason(choice) == nil && missingOption == nil && (!choice.needsTrunk || !names.isEmpty)
         }
     }
 
@@ -333,9 +521,13 @@ struct NewChatView: View {
 
     private func loadAvailability(_ path: String) async {
         let server = model.servers.currentID
-        guard let client = model.servers.currentClient,
-              let res = try? await client.call("projects/runtimeAvailability", ["projectPath": .string(path)]),
-              selectedPath == path, model.servers.currentID == server else { return }
+        guard let client = model.servers.currentClient else { return }
+        let res = try? await client.call("projects/runtimeAvailability", ["projectPath": .string(path)])
+        guard selectedPath == path, model.servers.currentID == server else { return }
+        guard let res else {
+            availabilityFailed = true
+            return
+        }
         availability = res
         // An unavailable default falls back to a pair the server can run.
         if choice.disabledReason(availability: res) != nil {
@@ -343,17 +535,26 @@ struct NewChatView: View {
         }
     }
 
+    private func loadCoderInfo() async {
+        coderInfo = nil
+        let server = model.servers.currentID
+        guard let client = model.servers.currentClient else { return }
+        let info = try? await client.call(RuntimeCalls.coderInfo.procedure, RuntimeCalls.coderInfo.body)
+        guard model.servers.currentID == server else { return }
+        coderInfo = info ?? ["state": "unavailable", "reason": ["kind": "error", "message": "Could not check the Coder CLI"]]
+    }
+
     private var trustBinding: Binding<Bool> {
         Binding(get: { trustPrompt != nil }, set: { if !$0 { trustPrompt = nil } })
     }
 
-    private func trustAndCreate(_ project: Project) async {
+    private func trustAndCreate(_ pending: PendingTrust) async {
         // Send stays disabled while the trust runs: a tap meanwhile would create a second workspace.
-        guard !sending else { return }
+        guard !sending, pending.list === model.list, pending.project.path == selectedPath else { return }
         sending = true
         let serverID = model.servers.currentID
         do {
-            try await model.list?.trust(project.path)
+            try await pending.list.trust(pending.project.path)
         } catch {
             sending = false
             self.error = "Failed to trust project. Please try again."
@@ -365,12 +566,26 @@ struct NewChatView: View {
         await send()
     }
 
+    /// The options this workspace was made with become the project's remembered ones
+    /// (useDraftWorkspaceSettings writes them as they change; the phone writes what it created).
+    /// They belong to the server the workspace was made on: after a switch they are dropped.
+    private func remember(_ options: RuntimeOptions, _ choice: IsolationChoice, _ path: String, devcontainerPath: String?, serverID: String?) {
+        guard model.servers.currentID == serverID else { return }
+        let s = model.serverSettings
+        guard let patch = options.rememberPatch(model.serverConfig?["userPreferences"], projectPath: path, choice: choice,
+                                                devcontainerPath: devcontainerPath) else { return }
+        Task {
+            guard model.servers.currentID == serverID else { return }
+            await s.send(SettingsCalls.preferences(patch)) { c in c = c.mergePatched(with: ["userPreferences": patch]) }
+        }
+    }
+
     private func send() async {
         guard !sending else { return }
         error = nil
         // useCreationWorkspace: an untrusted project is confirmed before the create request.
-        if startFrom == .workspace, let p = selectedProject, model.list?.isTrusted(p.path) == false {
-            trustPrompt = p
+        if startFrom == .workspace, let p = selectedProject, let list = model.list, list.isTrusted(p.path) == false {
+            trustPrompt = PendingTrust(project: p, list: list)
             return
         }
         sending = true
@@ -385,10 +600,13 @@ struct NewChatView: View {
             case .scratch:
                 id = try await model.createScratch(projectPath: nil, message: message, model: modelId, agentId: agentId, thinking: thinking, selection: selectionOptions)
             case .workspace:
-                guard let project = selectedProject, let runtime = choice.phoneRuntime else { return }
-                id = try await model.createWorkspace(projectPath: project.path, runtime: runtime,
+                guard let project = selectedProject else { return }
+                // The form stays editable while this runs: remember what was submitted.
+                let (submitted, submittedChoice, devcontainerPath) = (options, choice, devcontainer.path)
+                id = try await model.createWorkspace(projectPath: project.path, runtimeConfig: submittedChoice.runtimeConfig(submitted, devcontainerPath: devcontainerPath),
                                                      trunk: trunk.flatMap { branchNames?.contains($0) == true ? $0 : nil },
                                                      message: message, model: modelId, agentId: agentId, thinking: thinking, selection: selectionOptions)
+                remember(submitted, submittedChoice, project.path, devcontainerPath: devcontainerPath, serverID: serverID)
             }
             message = ""
             // Only this sheet: by now the user may have opened another one.
@@ -398,11 +616,19 @@ struct NewChatView: View {
             guard model.servers.currentID == serverID else { return }
             model.open(id)
         } catch {
-            if startFrom == .workspace, let p = selectedProject, error.localizedDescription.contains("must be trusted") {
-                trustPrompt = p
+            if startFrom == .workspace, let p = selectedProject, let list = model.list, model.servers.currentID == serverID,
+               error.localizedDescription.contains("must be trusted") {
+                trustPrompt = PendingTrust(project: p, list: list)
             } else {
                 self.error = error.localizedDescription
             }
         }
     }
+}
+
+/// A trust confirmation and the server store it was asked on: accepting it after a server
+/// switch must not trust a same-path project on the new server.
+private struct PendingTrust {
+    let project: Project
+    let list: WorkspaceListStore
 }

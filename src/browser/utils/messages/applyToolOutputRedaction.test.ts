@@ -276,7 +276,7 @@ describe("applyToolOutputRedaction", () => {
     expect(bashPart.output).toEqual({ success: true, run: "value preserved" });
   });
 
-  it("sanitizes binary-like provider output strings for top-level and nested tools", () => {
+  it("escapes stray control characters in provider output strings for top-level and nested tools", () => {
     const messages: MuxMessage[] = [
       {
         id: "assistant-1",
@@ -317,15 +317,13 @@ describe("applyToolOutputRedaction", () => {
 
     const output = part.output as { success?: unknown; error?: unknown };
     expect(output.success).toBe(false);
-    expect(output.error).not.toBe("Invalid JSON response: \u001b\u0000\ufffdpayload");
-    expect(output.error).toEqual(expect.stringContaining("nul=1"));
+    expect(output.error).toBe("Invalid JSON response: \\u{1b}\\u{0}\ufffdpayload");
 
     const nestedOutput = part.nestedCalls?.[0]?.output as
       | { success?: unknown; error?: unknown }
       | undefined;
     expect(nestedOutput?.success).toBe(false);
-    expect(nestedOutput?.error).not.toBe("Nested bad body \u0000");
-    expect(nestedOutput?.error).toEqual(expect.stringContaining("nul=1"));
+    expect(nestedOutput?.error).toBe("Nested bad body \\u{0}");
   });
 
   it("replays long tool output strings in full for top-level and nested tools", () => {

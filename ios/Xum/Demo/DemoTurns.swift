@@ -86,6 +86,15 @@ extension DemoServer {
         if let sendId = send.sendId, state.refusedSendIds.contains(sendId) {
             return .failure(["type": "unknown", "raw": "This send was already reported as not accepted; send the message again as a new send."])
         }
+        // An edit (agentSession.sendMessage's editMessageId): the turn stops, the edited row and
+        // every row after it go, then the edit runs as a new turn. One client, so no fence check.
+        if let editId = options["editMessageId"]?.string {
+            if let task = state.turns[id]?.task {
+                task.cancel()
+                await task.value
+            }
+            truncateHistory(id, from: editId)
+        }
         if state.turns[id] != nil {
             state.queued[id, default: []].append(send)
             if let sendId = send.sendId { state.pendingSendIds[id, default: []].insert(sendId) }
@@ -94,6 +103,13 @@ extension DemoServer {
         }
         await startTurn(id, [send]).value
         return .success([:])
+    }
+
+    private func truncateHistory(_ id: String, from messageId: String) {
+        guard let rows = state.histories[id], let start = rows.firstIndex(where: { $0["id"]?.string == messageId }) else { return }
+        let removed = rows[start...].compactMap { $0["metadata"]?["historySequence"]?.int }
+        state.histories[id] = Array(rows[..<start])
+        publish(.chat(id), ["type": "delete", "historySequences": .array(removed.map { .number(Double($0)) })])
     }
 
     /// Stop. With `sendQueuedImmediately` (the queue's Send now) the queued sends run as the next
@@ -311,6 +327,7 @@ extension DemoServer {
         lifecycle(id, "idle")
         setActivity(id, streaming: false)
         publish(.stats(id), state.stats(id))
+        publish(.timeline(id), state.timelineSnapshot(id))
         guard let queued = state.queued.removeValue(forKey: id), !queued.isEmpty else { return }
         publish(.chat(id), state.queuedMessageChanged(id))
         _ = startTurn(id, queued)

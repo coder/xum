@@ -68,6 +68,7 @@ import {
 import {
   BASH_DEFAULT_TIMEOUT_SECS,
   BASH_HARD_MAX_LINES,
+  BASH_MAX_FILE_BYTES,
   BASH_MAX_LINE_BYTES,
   BASH_MAX_TOTAL_BYTES,
   MAX_TODOS,
@@ -646,7 +647,8 @@ export const TaskAwaitToolArgsSchema = z
       .nullish()
       .default(600)
       .describe(
-        "Max wait per task in seconds (0 = status check). Bash tasks wait for new output or exit. On timeout the task stays active."
+        "Max wait per task in seconds (0 = status check). Bash tasks wait for new output or exit. On timeout the task stays active." +
+          " Past the provider's cache lifetime (5 min by default on Anthropic) the next step is uncached: prefer 240 or less, or end the turn if a wake-up follows."
       ),
     min_completed: z
       .number()
@@ -1677,8 +1679,27 @@ export const WorkflowResumeToolArgsSchema = z
     mode: WorkflowResumeModeSchema.nullish().describe(
       "Default 'resume'; 'retry_from_checkpoint' only for failed runs."
     ),
+    script_source: z
+      .string()
+      .min(1)
+      .nullish()
+      .describe("Corrected inline workflow source that replaces the run's stored script."),
+    script_path: z
+      .string()
+      .min(1)
+      .nullish()
+      .describe("Or the corrected script's path, as in workflow_run."),
   })
-  .strict();
+  .strict()
+  .superRefine((args, ctx) => {
+    if (args.script_path != null && args.script_source != null) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: "Provide at most one of script_path or script_source.",
+        path: ["script_path"],
+      });
+    }
+  });
 
 export const WorkflowResumeToolResultSchema = z
   .object({
@@ -2469,7 +2490,7 @@ export const TOOL_DEFINITIONS = {
     resultSchema: BashToolResultSchema,
     description:
       `Run a bash script. Output over ${BASH_HARD_MAX_LINES} lines, ${BASH_MAX_LINE_BYTES} bytes per line, or ${BASH_MAX_TOTAL_BYTES} bytes total FAILS with no partial output, so filter it first (head, tail, grep). ` +
-      "Large outputs may be auto-filtered; the result's note says what was kept and where the full output was saved. " +
+      `The result's note then names the limit and the file that holds the output: all of it, or, where reading stopped at a line over ${BASH_MAX_LINE_BYTES} bytes or past ${BASH_MAX_FILE_BYTES} bytes in all, the lines before that one. ` +
       "On Windows this is Git Bash: discard output with `>/dev/null`, not `>nul`.",
     schema: z.preprocess(
       (value, ctx) => {
@@ -2739,7 +2760,12 @@ export const TOOL_DEFINITIONS = {
           .positive()
           .nullish()
           .describe("view on a file: 1-based start line"),
-        limit: z.number().int().positive().nullish().describe("view on a file: number of lines"),
+        limit: z
+          .number()
+          .int()
+          .positive()
+          .nullish()
+          .describe("view on a file: lines (default one page)"),
         sources: z
           .array(z.string())
           .nullish()
@@ -3142,7 +3168,7 @@ export const TOOL_DEFINITIONS = {
       "Wait for tasks or workflow runs and return their results. Call it only when your answer or next step depends on a task's output; for unrelated messages, answer directly and let tasks run. " +
       "Await the listed IDs when a system follow-up says they block your turn. When a wake-up says a report is already in context, use it without awaiting; when one asks you to retrieve a workspace turn's output, call with those IDs and timeout_secs 0. " +
       "\n\nNever call it in the same parallel tool batch as the task, bash or workflow_run call that creates the ID. Awaiting a completed ID re-fetches its persisted report (it survives compaction) without re-running the work. Bash tasks return new output while running and a final report on exit. Wait with this tool; do not poll task_list. " +
-      "\n\nReturns per-task results (completed, queued, starting, running, backgrounded, awaiting_report, interrupted, not_found, invalid_scope, error) once min_completed tasks are done; the rest keep running and can be awaited again. Active workflow runs may include workflowProgress: judge a hang by it, not by elapsed time. Filtered bash output: each result's note says where the full output was saved.",
+      `\n\nReturns per-task results (completed, queued, starting, running, backgrounded, awaiting_report, interrupted, not_found, invalid_scope, error) once min_completed tasks are done; the rest keep running and can be awaited again. Active workflow runs may include workflowProgress: judge a hang by it, not by elapsed time. A bash task's read returns at most ${BASH_MAX_TOTAL_BYTES} bytes; its note says how to read the rest.`,
     schema: TaskAwaitToolArgsSchema,
   },
   task_send_message: {
@@ -3208,13 +3234,14 @@ export const TOOL_DEFINITIONS = {
       "When a skill, instruction or plan describes a multi-phase, looping or multi-agent process in prose and ships no workflow script, prefer codifying it as a script_source workflow over running every phase in-context. " +
       "Prefer foreground. If the result status is running or backgrounded, task_await the runId before using or reporting its output. " +
       "After a workflow_run error, abort, timeout or uncertain result, rediscover runs before starting a fresh one (task_list without statuses, or with pending/running/backgrounded/interrupted/failed/completed together): " +
-      "task_await running/backgrounded runs, workflow_resume pending/interrupted ones (mode 'retry_from_checkpoint' only for eligible failed runs), and refetch completed results instead of rerunning.",
+      "task_await running/backgrounded runs, workflow_resume pending/interrupted ones, continue failed ones as their error says, and refetch completed results instead of rerunning.",
     schema: WorkflowRunToolArgsSchema,
   },
   workflow_resume: {
     description:
       "Continue a pending or interrupted workflow run from its last checkpoint; completed steps never re-run. " +
       "Running/backgrounded runs need task_await, not resume; a completed run returns its stored result. " +
+      "A failed run keeps its finished steps and running agents: to continue it, pass the fixed script (same step ids) as script_source or script_path. " +
       "For a failed run, mode 'retry_from_checkpoint' re-executes work after the last checkpoint: use it only when that is acceptable, and start a fresh workflow_run if it is rejected as unsafe. " +
       "Prefer foreground; if the result status is running or backgrounded, task_await the runId before using it.",
     schema: WorkflowResumeToolArgsSchema,
@@ -3369,7 +3396,8 @@ export const TOOL_DEFINITIONS = {
     resultSchema: HeartbeatToolResultSchema,
     description:
       "Read (get), configure (set) or remove (unset) this workspace's scheduled heartbeat. " +
-      "set changes only the fields you pass; omitted fields keep their current values (use get first to see them).",
+      "set changes only the fields you pass; omitted fields keep their current values (use get first to see them). " +
+      "Each fire usually re-sends the conversation uncached: use the longest useful interval.",
     schema: HeartbeatToolArgsSchema,
   },
   todo_write: {
@@ -3429,7 +3457,7 @@ export const TOOL_DEFINITIONS = {
     description:
       'DEPRECATED: use task_await (taskId "bash:<processId>"). ' +
       "Returns stdout, stderr, and status, with only output new since the last check. Wait with timeout_secs instead of polling. " +
-      "Large outputs may be auto-filtered; the result's note says what was kept and where the full output was saved.",
+      `Each read returns at most ${BASH_MAX_TOTAL_BYTES} bytes; when more is unread, its note says how to read the next part and whether that part continues the current line.`,
     schema: z.object({
       process_id: z.string().describe("Background process ID"),
       filter: z

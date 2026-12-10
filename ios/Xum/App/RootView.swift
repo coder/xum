@@ -23,6 +23,7 @@ struct RootView: View {
                 case .newChat(let path): NewChatView(projectPath: path)
                 case .signIn(let id): SignInSheet(serverID: id)
                 case .archived: ArchivedWorkspacesView()
+                case .projects: ProjectsView()
                 case .scanner: EmptyView()
                 }
             }
@@ -30,6 +31,7 @@ struct RootView: View {
         }
         .measuresTopBarRoom()
         .modifier(WorkspaceDialogs())
+        .modifier(CoderSignOutOffer(inServersSheet: false))
         .fullScreenCover(isPresented: scannerBinding) {
             ScannerView { model.openAddServer(prefill: $0) }
                 .xumPresentationTheme()

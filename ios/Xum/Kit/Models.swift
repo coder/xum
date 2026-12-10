@@ -72,6 +72,9 @@ struct Workspace: Identifiable, Hashable, Sendable {
 
     /// The workspace has its own scheduled heartbeat (`heartbeat.enabled` in its metadata).
     var heartbeatEnabled: Bool { raw["heartbeat"]?["enabled"]?.bool == true }
+    /// Heartbeats never fire for sub-agents (WorkspaceMenuBar canConfigureHeartbeat); a side chat
+    /// has no `parentWorkspaceId`, so it keeps the row as on the web.
+    var canConfigureHeartbeat: Bool { raw["parentWorkspaceId"]?.string == nil }
 
     /// Epoch ms of an ISO timestamp, 0 when it does not parse (the web's Date.parse fallback).
     static func ms(_ iso: String?) -> Double {
@@ -105,6 +108,8 @@ struct WorkspaceActivity: Hashable, Sendable {
     var activeWorkflowRunIds: [String] = []
     /// Background bash processes with an armed wake-on-match monitor.
     var activeBashMonitorCount = 0
+    /// The workspace's current goal (GoalSnapshotSchema), live while a goal turn runs.
+    var goal: GoalSnapshot?
 
     init(json: JSONValue) {
         recency = json["recency"]?.double.map { Date(timeIntervalSince1970: $0 / 1000) }
@@ -121,6 +126,7 @@ struct WorkspaceActivity: Hashable, Sendable {
         isCompaction = json["isCompaction"]?.bool ?? false
         activeWorkflowRunIds = json["activeWorkflowRunIds"]?.array?.compactMap(\.string) ?? []
         activeBashMonitorCount = Int(json["activeBashMonitorCount"]?.double ?? 0)
+        goal = GoalSnapshot(json: json["goal"])
     }
 
     /// src/browser/utils/ui/workspaceFiltering.ts isWorkspaceSidebarStateWorking, from what the

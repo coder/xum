@@ -4,7 +4,7 @@ import UIKit
 /// Every workspace action, defined once: swipe actions, the row context menu, the chat "..."
 /// menu and workspace info draw their labels, symbols, order and roles from here.
 enum WorkspaceAction: Hashable {
-    case togglePinned, rename, generateTitle, fork, markUnread, markRead, copyName, archive, delete
+    case togglePinned, rename, generateTitle, configureMCP, configureHeartbeat, fork, markUnread, markRead, copyName, archive, delete
 
     /// The web's row labels (WorkspaceActionsMenuContent.tsx ACTION_ROWS, UNPIN_ROW): one noun for
     /// every kind of workspace. Mark read, Copy workspace name and Delete workspace are the phone's
@@ -14,6 +14,8 @@ enum WorkspaceAction: Hashable {
         case .togglePinned: w.isPinned ? "Unpin workspace" : "Pin workspace"
         case .rename: "Edit workspace title"
         case .generateTitle: "Generate new title"
+        case .configureMCP: "Configure MCP servers"
+        case .configureHeartbeat: "Configure heartbeat"
         case .fork: "Fork workspace"
         case .markUnread: "Mark unread"
         // The web marks a chat read only by opening it; a swipe needs the inverse action too.
@@ -29,6 +31,8 @@ enum WorkspaceAction: Hashable {
         case .togglePinned: w.isPinned ? "pin.slash" : "pin"
         case .rename: "pencil"
         case .generateTitle: "sparkles"
+        case .configureMCP: "server.rack"
+        case .configureHeartbeat: "waveform.path.ecg"
         case .fork: "arrow.triangle.branch"
         case .markUnread: "envelope.badge"
         case .markRead: "envelope.open"
@@ -43,20 +47,25 @@ enum WorkspaceAction: Hashable {
     enum Surface { case list, chat, info }
 
     /// workspaceActionItems.ts getWorkspaceActionGroups, sidebar order, for every menu: Pin alone,
-    /// title, the row's read state (plus copy), then lifecycle. `unread` is nil where the read state
-    /// does not apply (the open chat, the selected sidebar row). Scratch chats have no repository,
-    /// so no Fork; sub-agents cannot be pinned. Empty groups are dropped.
+    /// title, settings (MCP for every workspace), the row's read state (plus copy), then lifecycle. `unread` is nil where the
+    /// read state does not apply (the open chat, the selected sidebar row). Scratch chats have no
+    /// repository, so no Fork; sub-agents cannot be pinned and never fire heartbeats. Empty groups
+    /// are dropped.
     static func groups(_ w: Workspace, unread: Bool?) -> [[WorkspaceAction]] {
         [
             w.isPinnable ? [.togglePinned] : [],
             [.rename, .generateTitle],
+            [.configureMCP] + (w.canConfigureHeartbeat ? [.configureHeartbeat] : []),
             (unread.map { $0 ? [.markRead] : [.markUnread] } ?? []) + [.copyName],
             (w.isScratch ? [] : [.fork]) + [.archive, .delete],
         ].filter { !$0.isEmpty }
     }
 
+    /// A side chat has none: the web shows it as a bare chat pane (SideChatPanel), since its
+    /// checkout and lifecycle belong to its main chat and Fork would turn it into a workspace.
     static func groups(_ w: Workspace, surface: Surface, unread: Bool = false) -> [[WorkspaceAction]] {
-        switch surface {
+        if w.isSideChat { return [] }
+        return switch surface {
         case .list: groups(w, unread: unread)
         case .chat: groups(w, unread: nil)
         // Workspace info's More menu (docs/02 §10): copy, Fork, then Archive on its own.
@@ -68,6 +77,10 @@ enum WorkspaceAction: Hashable {
 /// Dialogs the actions open, presented once at the root so every screen shares them.
 enum WorkspaceDialog: Identifiable {
     case rename(Workspace)
+    /// WorkspaceHeartbeatModal: a sheet, not an alert.
+    case heartbeat(Workspace)
+    /// WorkspaceMCPModal: a sheet as well.
+    case mcp(Workspace)
     /// useArchiveWorkspaceConfirmation: untracked files the archive would delete, a live stream, or both.
     case archive(Workspace, lossy: JSONValue?, streaming: Bool)
     case delete(Workspace)
@@ -80,6 +93,8 @@ enum WorkspaceDialog: Identifiable {
     var id: String {
         switch self {
         case .rename(let w): "rename-\(w.id)"
+        case .heartbeat(let w): "heartbeat-\(w.id)"
+        case .mcp(let w): "mcp-\(w.id)"
         case .archive(let w, _, _): "archive-\(w.id)"
         case .delete(let w): "delete-\(w.id)"
         case .forceDelete(let w, _): "force-\(w.id)"
@@ -94,6 +109,8 @@ extension AppModel {
         guard let list else { return }
         switch action {
         case .rename: workspaceDialog = .rename(w)
+        case .configureHeartbeat: workspaceDialog = .heartbeat(w)
+        case .configureMCP: workspaceDialog = .mcp(w)
         case .markUnread: list.markUnread(w.id)
         case .markRead: list.markRead(w.id)
         case .copyName: UIPasteboard.general.string = w.displayName
@@ -154,8 +171,9 @@ extension AppModel {
 
     /// ArchivedWorkspaces.handleDelete: a plain `workspace.remove`, then the force dialog with
     /// what the server reported.
-    func delete(_ w: Workspace, _ options: WorkspaceActions.RemoveOptions = .init()) async {
-        guard let list else { return }
+    /// `list`: the workspace's server, when the request started before a server switch.
+    func delete(_ w: Workspace, _ options: WorkspaceActions.RemoveOptions = .init(), on list: WorkspaceListStore? = nil) async {
+        guard let list = list ?? self.list else { return }
         do {
             let r = try await list.actions.remove(w.id, options)
             if r.success {
@@ -309,6 +327,18 @@ struct WorkspaceDialogs: ViewModifier {
             .alert(notice?.0 ?? "", isPresented: binding { if case .notice = $0 { true } else { false } }, presenting: notice) { _ in
                 Button("OK", role: .cancel) {}
             } message: { Text($0.1) }
+            .sheet(isPresented: binding { if case .heartbeat = $0 { true } else { false } }) {
+                if let w = heartbeat, let client = model.list?.client {
+                    WorkspaceHeartbeatSheet(workspaceId: w.id, client: client)
+                        .xumPresentationTheme()
+                }
+            }
+            .sheet(isPresented: binding { if case .mcp = $0 { true } else { false } }) {
+                if let w = mcp, let client = model.list?.client {
+                    WorkspaceMCPSheet(workspace: w, client: client)
+                        .xumPresentationTheme()
+                }
+            }
             .onChange(of: renaming?.id, initial: true) { title = renaming?.displayName ?? "" }
     }
 
@@ -318,6 +348,8 @@ struct WorkspaceDialogs: ViewModifier {
         guard case .archive(let w, let l, let s)? = model.workspaceDialog else { return nil }
         return ArchiveConfirmText(displayTitle: w.displayName, lossy: l, isStreaming: s)
     }
+    private var heartbeat: Workspace? { if case .heartbeat(let w)? = model.workspaceDialog { w } else { nil } }
+    private var mcp: Workspace? { if case .mcp(let w)? = model.workspaceDialog { w } else { nil } }
     private var deleting: Workspace? { if case .delete(let w)? = model.workspaceDialog { w } else { nil } }
     private var forcing: (Workspace, WorkspaceActions.RemoveResult)? { if case .forceDelete(let w, let r)? = model.workspaceDialog { (w, r) } else { nil } }
     private var unknown: (Workspace, WorkspaceActions.RemoveOptions, [WorkspaceActions.RemoveResult.Process])? {
