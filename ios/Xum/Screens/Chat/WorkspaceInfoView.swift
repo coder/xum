@@ -47,7 +47,7 @@ struct WorkspaceInfoView: View {
         var title: String {
             switch self {
             case .artifact(let e): (e.path as NSString).lastPathComponent
-case .file(let f): f.shownName
+            case .file(let f): f.shownName
             case .branches: "Branch"
             }
         }
@@ -83,7 +83,7 @@ case .file(let f): f.shownName
                             switch tab {
                             case .stats: StatsTab(store: store, chat: chat, workspace: workspace,
                                                   serverName: model.servers.current?.name, onCompact: onCompact,
-composerModel: composerModel, onOpenSideChat: onOpenSideChat) { open(.branches) }
+                                                  composerModel: composerModel, onOpenSideChat: onOpenSideChat) { open(.branches) }
                             case .artifacts: ArtifactsTab(store: store) { open(.artifact($0)) }
                             case .changes: ChangesTab(store: store) { open(.file($0)) }
                             case .timeline: EmptyView()
