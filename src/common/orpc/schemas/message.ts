@@ -101,6 +101,10 @@ const DynamicToolPartAvailableSchema = MuxToolPartBase.extend({
   // so the transcript never shows them. The request build attaches them again: see
   // readModelOnlyToolNotifications.
   modelOnlyNotifications: z.array(z.string()).optional().catch(undefined),
+  // Set when the tool threw: the error text the in-turn result sent the model (the AI SDK's
+  // error-text output). `output` keeps the transcript's { success: false, error } form; the
+  // request build sends this instead, so the next turn repeats the bytes the turn sent.
+  errorText: z.string().optional().catch(undefined),
   nestedCalls: z.array(NestedToolCallSchema).optional(),
 });
 const DynamicToolPartRedactedSchema = MuxToolPartBase.extend({

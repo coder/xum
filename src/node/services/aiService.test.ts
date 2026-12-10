@@ -393,7 +393,7 @@ type ResolveAndCreateModelSpy = ReturnType<
 >;
 
 /** The real pipeline, before stubCommonStreamMessageDependencies replaces it. */
-const realPrepareMessagesForProvider = messagePipeline.prepareMessagesForProvider;
+const realConvertMessagesForProvider = messagePipeline.convertMessagesForProvider;
 
 function stubCommonStreamMessageDependencies(args: {
   service: AIService;
@@ -416,8 +416,8 @@ function stubCommonStreamMessageDependencies(args: {
     args: Parameters<typeof turnContextAssembler.buildStreamSystemContext>[0],
     builtInstructionSources: InstructionSources
   ) => void;
-  onPrepareMessagesForProvider?: (
-    args: Parameters<typeof messagePipeline.prepareMessagesForProvider>[0]
+  onConvertMessagesForProvider?: (
+    args: Parameters<typeof messagePipeline.convertMessagesForProvider>[0]
   ) => void;
   onExtractToolInstructions?: (sources: InstructionSources) => void;
   onResolveAgentForStream?: (
@@ -459,11 +459,14 @@ function stubCommonStreamMessageDependencies(args: {
       ancestorPlanFilePaths: [],
     });
   });
-  spyOn(messagePipeline, "prepareMessagesForProvider").mockImplementation((pipelineArgs) => {
-    args.onPrepareMessagesForProvider?.(pipelineArgs);
+  // The stub below hands back history rows, not provider messages, and the request's debug
+  // report (reportProviderMessages) validates provider messages, so it is stubbed with it.
+  spyOn(messagePipeline, "reportProviderMessages").mockImplementation(() => undefined);
+  spyOn(messagePipeline, "convertMessagesForProvider").mockImplementation((pipelineArgs) => {
+    args.onConvertMessagesForProvider?.(pipelineArgs);
     return Promise.resolve(
       pipelineArgs.messagesWithSentinel as unknown as Awaited<
-        ReturnType<typeof messagePipeline.prepareMessagesForProvider>
+        ReturnType<typeof messagePipeline.convertMessagesForProvider>
       >
     );
   });
@@ -1685,7 +1688,7 @@ describe("AIService.streamMessage compaction boundary slicing", () => {
         streamSystemContextMemoryToolFlags.push(contextArgs.memoryToolAvailable);
         streamSystemContextStatusPageFlags.push(contextArgs.statusPageAgent);
       },
-      onPrepareMessagesForProvider: (pipelineArgs) => {
+      onConvertMessagesForProvider: (pipelineArgs) => {
         preparedPayloadMessageIds.push(
           pipelineArgs.messagesWithSentinel.map((message) => message.id)
         );
@@ -3054,7 +3057,7 @@ describe("AIService.streamMessage compaction boundary slicing", () => {
       });
       // Real history and real provider messages: the dispatched payload is what a provider gets.
       spyOn(harness.historyService, "appendToHistory").mockRestore();
-      spyOn(messagePipeline, "prepareMessagesForProvider").mockRestore();
+      spyOn(messagePipeline, "convertMessagesForProvider").mockRestore();
       if (options.duringPlaceholderAppend) {
         const realAppend = harness.historyService.appendToHistory.bind(harness.historyService);
         spyOn(harness.historyService, "appendToHistory").mockImplementation((id, message) => {
@@ -3644,7 +3647,7 @@ describe("AIService.streamMessage compaction boundary slicing", () => {
     const metadata = createLocalWorkspaceMetadata("mcp-app-context", xumHome.path);
     const harness = createHarness(xumHome.path, metadata);
     // The real pipeline: the provider shape (after mergeConsecutiveUserMessages) is under test.
-    spyOn(messagePipeline, "prepareMessagesForProvider").mockRestore();
+    spyOn(messagePipeline, "convertMessagesForProvider").mockRestore();
     const server = { transport: "stdio" as const, command: "dice", disabled: false };
     const view = (toolCallId: string, serverName: string, text: string) => ({
       toolCallId,
@@ -4633,7 +4636,7 @@ describe("AIService.streamMessage compaction boundary slicing", () => {
       harness.getToolsForModelSpy.mockImplementation(realGetToolsForModel);
       spyOn(agentResolution, "resolveAgentForStream").mockRestore();
       spyOn(turnContextAssembler, "buildStreamSystemContext").mockRestore();
-      spyOn(messagePipeline, "prepareMessagesForProvider").mockRestore();
+      spyOn(messagePipeline, "convertMessagesForProvider").mockRestore();
       spyOn(systemMessageModule, "extractToolInstructionsFromSources").mockRestore();
       // Real plan instructions too: additional instructions reach the prompt through them.
       spyOn(turnContextAssembler, "buildPlanInstructions").mockRestore();
@@ -4826,6 +4829,60 @@ describe("AIService.streamMessage compaction boundary slicing", () => {
       // Expected difference until #5292: the system prompt still carries the
       // active agent's instructions. Flip this once #5292 lands.
       expect(stableSystemRow(plan)).not.toBe(stableSystemRow(exec));
+    });
+
+    it("sends the agent switch note again on the turn after the switch", async () => {
+      // The switch turn sends a note after its newest row. It was request-only, so the next exec
+      // turn dropped it and rewrote the cached history from that row on. The row now records it
+      // before the request goes out, so it holds the note even when the turn leaves no reply.
+      using xumHome = new DisposableTempDir("ai-service-prefix-guard");
+      const recorded = spyOn(HistoryService.prototype, "updateHistory").mockResolvedValue(
+        Ok(undefined)
+      );
+      // The row each request recorded its note on, by request.
+      const recordedBy: Array<MuxMessage | undefined> = [];
+      let written = 0;
+      // Each earlier request as the persisted turn it became: its user row as it recorded it,
+      // and its reply.
+      const ledger = (requests: TurnExecutionOptions[]) => {
+        recordedBy[requests.length - 1] = recorded.mock.calls.slice(written).at(-1)?.[1];
+        written = recorded.mock.calls.length;
+        return requests.flatMap((request, index) => [
+          createMuxMessage(`u${index}`, "user", "hello", recordedBy[index]?.metadata),
+          createMuxMessage(`a${index}`, "assistant", `answer ${index}`, {
+            agentId: request.initialMetadata?.agentId,
+          }),
+        ]);
+      };
+      const {
+        requests: [, switched, next],
+      } = await streamPair(xumHome.path, [
+        { agentId: "plan" },
+        { agentId: "exec", history: ledger },
+        { agentId: "exec", history: ledger },
+      ]);
+      // The note merges into the user message before it; the cache markers move between turns.
+      const notes = (request: TurnExecutionOptions) =>
+        request.messages.flatMap((message, index) => {
+          const parts = Array.isArray(message.content) ? message.content : [message.content];
+          const content = JSON.stringify(
+            parts.map((part) =>
+              typeof part === "object" && "providerOptions" in part
+                ? { ...part, providerOptions: undefined }
+                : part
+            )
+          );
+          return content.includes("Agent switched from plan to exec") ? [{ index, content }] : [];
+        });
+      expect(notes(switched)).toHaveLength(1);
+      expect(notes(next)).toEqual(notes(switched));
+      // The switch request recorded its note on the row it ended with; the next one adds none.
+      expect(recordedBy[1]?.id).toBe("latest-user");
+      const records = recordedBy[1]?.metadata?.agentTransition ?? [];
+      expect(records.map((record) => record.agentId)).toEqual(["exec"]);
+      expect(records[0]?.text).toContain("Agent switched from plan to exec");
+      expect(recorded.mock.calls.slice(written)).toEqual([]);
+      recorded.mockRestore();
     });
 
     it("keeps the tool block and the cached system row across an AGENTS.md change", async () => {
@@ -5701,7 +5758,7 @@ describe("AIService.streamMessage compaction boundary slicing", () => {
         harness.getToolsForModelSpy.mockImplementation(realGetToolsForModel);
         spyOn(agentResolution, "resolveAgentForStream").mockRestore();
         spyOn(turnContextAssembler, "buildStreamSystemContext").mockRestore();
-        spyOn(messagePipeline, "prepareMessagesForProvider").mockRestore();
+        spyOn(messagePipeline, "convertMessagesForProvider").mockRestore();
         spyOn(systemMessageModule, "extractToolInstructionsFromSources").mockRestore();
         const goalService = {
           getGoal: mock(() => Promise.resolve(null)),
@@ -6619,8 +6676,8 @@ describe("AIService.streamMessage volatile tail rows (mechanism 10)", () => {
       routeProvider: "anthropic",
     });
     // The real request pipeline: the bytes below are what Anthropic receives.
-    spyOn(messagePipeline, "prepareMessagesForProvider").mockImplementation(
-      realPrepareMessagesForProvider
+    spyOn(messagePipeline, "convertMessagesForProvider").mockImplementation(
+      realConvertMessagesForProvider
     );
     service.turnRequestBuilderBindings.memoryService = new MemoryService(
       config,
@@ -6992,7 +7049,7 @@ describe("AIService.streamMessage rows appended while a request is built", () =>
       stubCommonStreamMessageDependencies({
         ...harness,
         metadata,
-        onPrepareMessagesForProvider: (pipelineArgs) => {
+        onConvertMessagesForProvider: (pipelineArgs) => {
           prepared.push(pipelineArgs.messagesWithSentinel.map((message) => message.id));
         },
       });
@@ -7016,7 +7073,7 @@ describe("AIService.streamMessage rows appended while a request is built", () =>
       };
 
       await history.appendToHistory(workspaceId, createMuxMessage("u1", "user", "Start the job"));
-      const prepare = spyOn(messagePipeline, "prepareMessagesForProvider");
+      const prepare = spyOn(messagePipeline, "convertMessagesForProvider");
       const stubbed = prepare.getMockImplementation()!;
       prepare.mockImplementation(async (pipelineArgs) => {
         if (appendLateRow) {
@@ -7482,7 +7539,7 @@ describe("per-agent prompt cache TTL", () => {
     });
     // Real agent resolution and message preparation: the final wire body is under test.
     spyOn(agentResolution, "resolveAgentForStream").mockRestore();
-    spyOn(messagePipeline, "prepareMessagesForProvider").mockRestore();
+    spyOn(messagePipeline, "convertMessagesForProvider").mockRestore();
     resolveAndCreateModelSpy.mockImplementation(realResolveAndCreateModel);
     if (input.agentAiDefaults) await config.updateAgentAiDefaults(input.agentAiDefaults);
     const bodies: unknown[] = [];

@@ -25,7 +25,7 @@
 import type { LanguageModelV2Usage } from "@ai-sdk/provider";
 import type { NestedToolCall } from "@/common/orpc/schemas/message";
 import type { MCPToolCallDisplay } from "@/common/types/mcp";
-import type { MuxMetadata } from "@/common/types/message";
+import type { MuxMetadata, MuxReasoningPart } from "@/common/types/message";
 import type {
   CompletedMessagePart,
   StreamAbortReason,
@@ -412,6 +412,11 @@ interface ToolPartArrivals {
   bufferedNestedCalls?: NestedToolCall[];
 }
 
+/** A reasoning part's Anthropic signature: rows of the oldest builds hold it in `signature` alone. */
+function anthropicSignatureOf(part: MuxReasoningPart): string | undefined {
+  return part.providerOptions?.anthropic?.signature ?? part.signature;
+}
+
 function getStreamMode(initialMetadata?: Partial<MuxMetadata>): "plan" | "exec" | undefined {
   const rawMode = initialMetadata?.mode;
   // Stats schema only accepts "plan" | "exec".
@@ -638,7 +643,7 @@ export class TurnEventEmitter {
         delta: part.text,
         tokens,
         timestamp,
-        signature: part.signature,
+        signature: anthropicSignatureOf(part),
       });
     } else if (part.type === "dynamic-tool") {
       await this.emitToolPartAsEvent(workspaceId, messageId, part, isReplay, timestamp);

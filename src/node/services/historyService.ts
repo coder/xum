@@ -453,7 +453,7 @@ function getReplacementMetadataToPreserve(
  * Whether a partial message's parts are durable enough to commit to
  * chat.jsonl. Exported so StreamManager's abort path can apply the SAME
  * predicate commitPartial uses: aborted turns whose partial will be dropped
- * (e.g. only an input-available tool call) must route their billed usage
+ * (e.g. nothing but blank text) must route their billed usage
  * through the headless-usage sidecar instead — exactly one of {chat row,
  * sidecar row} may carry a turn's usage.
  */
@@ -468,9 +468,11 @@ export function hasCommitWorthyParts(parts: MuxMessage["parts"] | undefined): bo
     }
 
     if (part.type === "dynamic-tool") {
-      // Incomplete tool calls (input-available) are dropped during provider request
-      // conversion. Persisting tool-only incomplete partials can brick future requests.
-      return part.state === "output-available";
+      // A call left running (input-available: a Stop while it ran) is part of the response the
+      // request before the Stop got, and every later request answers it as interrupted
+      // (answerInterruptedToolCalls), so a row of such calls alone commits too: dropping it
+      // rewrote that response and missed the prompt cache from there.
+      return part.state === "output-available" || part.state === "input-available";
     }
 
     return false;

@@ -313,11 +313,16 @@ export const PngDataUrlSchema = z
  * tool part. `source` records whether the identity came from this result's
  * `_meta` or from the connection handshake. One aggregate byte budget bounds
  * what every MCP tool call persists.
+ *
+ * Every MCP call carries one, with or without an identity: it is also what marks the part as
+ * an MCP call, so the next request replays its result as the in-turn step converted it
+ * (prepareMcpReplay).
  */
 export const MCPToolCallDisplaySchema = z
   .object({
     connection: MCPConnectionRefSchema,
-    identity: MCPServerIdentitySchema,
+    /** Absent when neither the result nor the handshake named the server (no badge). */
+    identity: MCPServerIdentitySchema.optional().catch(undefined),
     source: z.enum(["response", "connection"]),
     /** Immutable session-local ref, never an icon URL or persisted image bytes. */
     iconRef: MCPIconRefSchema.optional().catch(undefined),

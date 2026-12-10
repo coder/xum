@@ -9,7 +9,7 @@
  */
 
 import { convertToModelMessages, type ModelMessage } from "ai";
-import { applyToolOutputRedaction } from "@/browser/utils/messages/applyToolOutputRedaction";
+import { redactToolOutputsForModel } from "@/browser/utils/messages/applyToolOutputRedaction";
 import { sanitizeToolInputs } from "@/browser/utils/messages/sanitizeToolInput";
 import { inlineSvgAsTextForProvider } from "@/node/utils/messages/inlineSvgAsTextForProvider";
 import { renderPluginHookContextForProvider } from "@/node/utils/messages/renderPluginHookContextForProvider";
@@ -21,6 +21,7 @@ import { extractToolMediaAsUserMessagesFromModelMessages } from "@/node/utils/me
 import { sanitizeAnthropicPdfFilenames } from "@/node/utils/messages/sanitizeAnthropicDocumentFilename";
 import { convertDataUriFilePartsForSdk } from "@/node/utils/messages/convertDataUriFilePartsForSdk";
 import { insertStepStartPartsForSdk } from "@/node/utils/messages/insertStepStartPartsForSdk";
+import { answerInterruptedToolCalls } from "@/node/utils/messages/answerInterruptedToolCalls";
 import { prepareMcpReplay } from "@/node/services/mcpModelOutput";
 import { planAnthropicThinkingStrip } from "@/node/utils/messages/anthropicThinkingReplay";
 import { attachReasoningReplayMetadata } from "@/node/utils/messages/reasoningProviderOptions";
@@ -31,12 +32,14 @@ import type { ProvidersConfigMap } from "@/common/orpc/types";
 import { anthropicBindsThinkingToPrefix, type ThinkingLevel } from "@/common/types/thinking";
 import { resolveModelForMetadata } from "@/common/utils/providers/modelEntries";
 import {
+  agentTransitionNote,
   coalesceAssistantParts,
   transformModelMessages,
   validateAnthropicCompliance,
   injectAgentTransition,
   injectPostCompactionAttachments,
   type AnthropicThinkingReplay,
+  type RequestAgentTransition,
 } from "@/browser/utils/messages/modelMessageTransform";
 import { anthropicModelUsesAdaptiveThinking } from "@/common/utils/ai/providerOptions";
 import {
@@ -55,6 +58,14 @@ export interface PrepareMessagesOptions {
   effectiveAgentId: string;
   /** Tool names for mode-transition sentinel detection. */
   toolNamesForSentinel: string[];
+  /**
+   * The history row that records the request's agent switch note (requestAgentTransition): the
+   * newest row the request sends, which the note follows, or with agentTransitionBefore the user
+   * row the turn's send wrote, which the note precedes. Unset: the note follows the last message.
+   */
+  agentTransitionRowId?: string;
+  /** The note goes right before agentTransitionRowId's row (AgentTransitionRecord.before). */
+  agentTransitionBefore?: boolean;
   /** Plan content for plan→exec handoff injection. */
   planContentForTransition?: string;
   /** Plan file path for transition context. */
@@ -104,7 +115,8 @@ export interface PrepareMessagesOptions {
  * Run the full message preparation pipeline.
  *
  * Transforms pre-filtered `XumMessage[]` into provider-ready `ModelMessage[]` by:
- * 1. Injecting agent-transition context (plan→exec handoff)
+ * 1. Putting in the agent switch notes: the one each earlier turn recorded, and this request's
+ *    own (with the plan on a plan→exec handoff)
  * 2. Injecting post-compaction attachments
  * 3. Redacting heavy tool outputs
  * 4. Sanitizing tool inputs
@@ -120,6 +132,9 @@ export interface PrepareMessagesOptions {
  * 13. Applying cache control headers
  * 14. Validating Anthropic compliance (logs warnings only)
  *
+ * Steps 1-13 are convertMessagesForProvider and step 14 is reportProviderMessages, so a caller
+ * that reports the messages itself (assemblePromptPayload) runs the pipeline without its logs.
+ *
  * Log purity: this pipeline never reads live workspace state (disk, file
  * trackers). File-change notifications and @file mention snapshots are
  * materialized into chat.jsonl by AgentSession before the request is built,
@@ -130,19 +145,64 @@ export interface PrepareMessagesOptions {
 export async function prepareMessagesForProvider(
   opts: PrepareMessagesOptions
 ): Promise<ModelMessage[]> {
+  const messages = await convertMessagesForProvider(opts);
+  reportProviderMessages(opts.workspaceId, opts.providerForMessages, messages);
+  return messages;
+}
+
+/**
+ * Debug output for a request's provider messages, which change nothing it sends: the final
+ * messages as a debug file, and an Anthropic tool-call order the API would reject as an error
+ * log (the request goes out anyway, as the API might be more lenient).
+ */
+export function reportProviderMessages(
+  workspaceId: string,
+  providerForMessages: string,
+  messages: ModelMessage[]
+): void {
+  log.debug_obj(`${workspaceId}/3_final_messages.json`, messages);
+  if (providerForMessages !== "anthropic") return;
+  const validation = validateAnthropicCompliance(messages);
+  if (!validation.valid) {
+    log.error(`Anthropic compliance validation failed: ${validation.error ?? "unknown error"}`);
+  }
+}
+
+/**
+ * The agent switch note this request sends (agentTransitionNote) and the row it goes next to,
+ * which records it (MuxMetadata.agentTransition).
+ */
+export function requestAgentTransition(
+  opts: PrepareMessagesOptions
+): RequestAgentTransition | undefined {
+  const text = agentTransitionNote(
+    opts.messagesWithSentinel,
+    opts.effectiveAgentId,
+    opts.toolNamesForSentinel,
+    opts.planContentForTransition,
+    opts.planContentForTransition ? opts.planFilePath : undefined
+  );
+  const rowId = opts.agentTransitionRowId ?? opts.messagesWithSentinel.at(-1)?.id;
+  if (text === undefined || rowId === undefined) return undefined;
+  const record = { agentId: opts.effectiveAgentId, text };
+  return {
+    rowId,
+    record: opts.agentTransitionBefore === true ? { ...record, before: true } : record,
+  };
+}
+
+/** The pipeline of prepareMessagesForProvider without its debug output (reportProviderMessages). */
+export async function convertMessagesForProvider(
+  opts: PrepareMessagesOptions
+): Promise<ModelMessage[]> {
   const {
     messagesWithSentinel,
-    effectiveAgentId,
-    toolNamesForSentinel,
-    planContentForTransition,
-    planFilePath,
     postCompactionAttachments,
     providerForMessages,
     effectiveThinkingLevel,
     modelString,
     providersConfig,
     anthropicCacheTtl,
-    workspaceId,
     deferLoadingToolNames,
     replayReceiptMessages,
     toolCallReplayNamespace,
@@ -151,13 +211,10 @@ export async function prepareMessagesForProvider(
 
   // --- XumMessage-level transforms ---
 
-  // Inject agent transition context with plan content (for plan→exec handoff)
+  // Agent switch notes, with the plan on a plan→exec handoff.
   const messagesWithAgentContext = injectAgentTransition(
     messagesWithSentinel,
-    effectiveAgentId,
-    toolNamesForSentinel,
-    planContentForTransition,
-    planContentForTransition ? planFilePath : undefined
+    requestAgentTransition(opts)
   );
 
   // Inject post-compaction attachments (plan file, loaded skills, edited files) after compaction summary
@@ -168,14 +225,12 @@ export async function prepareMessagesForProvider(
 
   // Apply centralized tool-output redaction BEFORE converting to provider ModelMessages.
   // Keeps the persisted/UI history intact while trimming heavy fields for the request.
-  const redactedForProvider = applyToolOutputRedaction(messagesWithPostCompaction);
-  log.debug_obj(`${workspaceId}/2a_redacted_messages.json`, redactedForProvider);
+  const redactedForProvider = redactToolOutputsForModel(messagesWithPostCompaction);
 
   // Sanitize tool inputs to ensure they are valid objects (not strings or arrays).
   // Fixes cases where corrupted data in history has malformed tool inputs
   // that would cause API errors like "Input should be a valid dictionary".
   const sanitizedMessages = sanitizeToolInputs(redactedForProvider);
-  log.debug_obj(`${workspaceId}/2b_sanitized_messages.json`, sanitizedMessages);
 
   // Inline SVG user attachments as text (providers generally don't accept image/svg+xml).
   // Request-only — does not mutate persisted history.
@@ -234,18 +289,21 @@ export async function prepareMessagesForProvider(
   // Restore each assistant row's step boundaries, so the rebuild splits messages where the
   // in-turn steps did (prompt-cache prefix). Last: every transform above keeps assistant parts
   // 1:1, so the persisted stepStartPartIndices still point at the right parts.
-  // MCP results replay through the toModelOutput their in-turn step used (parts stay 1:1).
+  // MCP results replay through the toModelOutput their in-turn step used, and a thrown tool's
+  // result as the error text it sent (parts stay 1:1).
+  // Every call a Stop (or an error, or a crash) left running gets an "interrupted" result, after
+  // the step boundaries, which read each row as it was persisted.
   const mcpReplay = prepareMcpReplay(thinkingStrip.messages);
-  const messagesWithStepStarts = insertStepStartPartsForSdk(mcpReplay.messages);
+  const messagesForSdk = answerInterruptedToolCalls(insertStepStartPartsForSdk(mcpReplay.messages));
 
   // --- Convert to ModelMessage format ---
 
+  // No ignoreIncompleteToolCalls: every call left running was answered above, and the one part
+  // with no result left (a top-level output-redacted part, which no writer writes) becomes a call
+  // that transformModelMessages drops as not answered in place.
   // Type assertion needed because XumMessage has custom tool parts for interrupted tools
   // eslint-disable-next-line @typescript-eslint/no-explicit-any, @typescript-eslint/no-unsafe-argument
-  const rawModelMessages = await convertToModelMessages(messagesWithStepStarts as any, {
-    // Drop unfinished tool calls (input-streaming/input-available) so downstream
-    // transforms only see tool calls that actually produced outputs.
-    ignoreIncompleteToolCalls: true,
+  const rawModelMessages = await convertToModelMessages(messagesForSdk as any, {
     tools: mcpReplay.tools,
   });
 
@@ -262,6 +320,7 @@ export async function prepareMessagesForProvider(
     rawModelMessages,
     {
       dropToolMedia,
+      droppedToolCallIds: droppedToolMediaCallIds(replayReceiptMessages ?? messagesWithSentinel),
     }
   );
 
@@ -271,8 +330,6 @@ export async function prepareMessagesForProvider(
     ),
     deferLoadingToolNames ?? new Set()
   );
-
-  log.debug_obj(`${workspaceId}/2_model_messages.json`, modelMessages);
 
   // Apply ModelMessage transforms based on provider requirements
   const transformedMessages = transformModelMessages(modelMessages, providerForMessages, {
@@ -292,25 +349,28 @@ export async function prepareMessagesForProvider(
   const dedupedMessages = dedupeNativeToolReferences(segmentMessages);
 
   // Apply cache control for Anthropic models AFTER transformation
-  const finalMessages = applyCacheControl(
-    dedupedMessages,
-    modelString,
-    anthropicCacheTtl,
-    providersConfig
+  return applyCacheControl(dedupedMessages, modelString, anthropicCacheTtl, providersConfig);
+}
+
+/**
+ * The tool calls whose media an earlier request sent as omission notes: the calls of every row
+ * before the newest row that records a turn built with dropToolMedia (MuxMetadata.toolMediaDropped,
+ * the retry after a 413). The request sends the same notes for them, so the prefix the retry sent
+ * holds (prompt cache) and the media that drew the 413 does not go out again; the model no
+ * longer sees it. `rows` holds every row of the context, empty replies included (the record is on
+ * the turn's row even when the reply is empty). Self-healing: without a record, none.
+ */
+function droppedToolMediaCallIds(rows: readonly MuxMessage[]): ReadonlySet<string> {
+  const recorded = rows.findLastIndex((row) => row.metadata?.toolMediaDropped === true);
+  return new Set(
+    rows
+      .slice(0, Math.max(recorded, 0))
+      .flatMap((row) =>
+        row.role === "assistant"
+          ? row.parts.flatMap((part) => (part.type === "dynamic-tool" ? [part.toolCallId] : []))
+          : []
+      )
   );
-
-  log.debug_obj(`${workspaceId}/3_final_messages.json`, finalMessages);
-
-  // Validate the messages meet Anthropic requirements (Anthropic only)
-  if (providerForMessages === "anthropic") {
-    const validation = validateAnthropicCompliance(finalMessages);
-    if (!validation.valid) {
-      log.error(`Anthropic compliance validation failed: ${validation.error ?? "unknown error"}`);
-      // Continue anyway, as the API might be more lenient
-    }
-  }
-
-  return finalMessages;
 }
 
 /**
@@ -339,8 +399,8 @@ function anthropicThinkingReplay(
  * whitespace-only text. An assistant message left with no part leaves the request in
  * transformModelMessages, which drops every empty message (keepSendableParts).
  *
- * The SDK's `ignoreIncompleteToolCalls` can drop all parts from a message,
- * leaving an assistant with an empty content array. The API rejects these with
+ * A message whose only text is blank is left with an empty content array once that text
+ * drops. The API rejects these with
  * "all messages must have non-empty content except for the optional final
  * assistant message".
  *

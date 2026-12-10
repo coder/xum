@@ -33,7 +33,6 @@ function applyToState(state: ReplayState, step: FoldStep): void {
     } else if (intent._tag === "UpdateReasoningPart") {
       const target = state.parts[intent.index];
       if (target?.type !== "reasoning") throw new Error("update of a non-reasoning part");
-      if (intent.signature) target.signature = intent.signature;
       target.providerOptions = intent.providerOptions;
       if (intent.trackInBlock && state.block) state.block.lastPart = target;
     } else if (intent._tag === "RecordToolCall") {
@@ -164,7 +163,7 @@ describe("partFold", () => {
     ]);
     expect(tags(steps[3])).toEqual(["OpenReasoningBlock", "Append"]);
     expect(state.parts).toEqual([
-      { type: "reasoning", text: "thinking", timestamp: 11, signature: undefined },
+      { type: "reasoning", text: "thinking", timestamp: 11, providerOptions: undefined },
       { type: "reasoning", text: "", timestamp: 13, providerOptions: redacted },
     ]);
     expect(state.block?.lastPart).toBe(state.parts[1]);
@@ -181,7 +180,6 @@ describe("partFold", () => {
         {
           _tag: "UpdateReasoningPart",
           index: 0,
-          signature: undefined,
           providerOptions: { openai: { itemId: "rs_1", reasoningEncryptedContent: "enc" } },
           trackInBlock: true,
         },
@@ -225,7 +223,6 @@ describe("partFold", () => {
         {
           _tag: "UpdateReasoningPart",
           index: 0,
-          signature: "sig",
           providerOptions: { anthropic: { signature: "sig" } },
           trackInBlock: false,
         },
@@ -250,7 +247,6 @@ describe("partFold", () => {
         type: "reasoning",
         text: "thinking",
         timestamp: 10,
-        signature: "sig",
         providerOptions: { anthropic: { signature: "sig" } },
       },
     ]);
@@ -267,15 +263,15 @@ describe("partFold", () => {
       [reasoningDelta("", { anthropic: { signature: "sig2" } }), 10],
     ]);
     expect(tags(steps[5])).toEqual(["Append"]);
-    expect(state.parts.map((part) => (part.type === "reasoning" ? part.signature : null))).toEqual([
-      "sig1",
-      "sig2",
-    ]);
+    expect(
+      state.parts.map((part) =>
+        part.type === "reasoning" ? part.providerOptions?.anthropic?.signature : null
+      )
+    ).toEqual(["sig1", "sig2"]);
     expect(state.parts[1]).toEqual({
       type: "reasoning",
       text: "",
       timestamp: 12,
-      signature: "sig2",
       providerOptions: { anthropic: { signature: "sig2" } },
     });
     expect(state.block?.lastPart).toBe(state.parts[1]);
@@ -300,7 +296,6 @@ describe("partFold", () => {
         {
           _tag: "UpdateReasoningPart",
           index: 0,
-          signature: undefined,
           providerOptions: { openai: { itemId: "rs_1" } },
           trackInBlock: false,
         },
@@ -334,7 +329,6 @@ describe("partFold", () => {
         {
           _tag: "UpdateReasoningPart",
           index: 2,
-          signature: undefined,
           providerOptions: endOptions,
           trackInBlock: false,
         },
@@ -441,6 +435,7 @@ describe("partFold", () => {
             output,
             providerExecuted: undefined,
             modelOnlyNotifications: undefined,
+            errorText: undefined,
           },
         ],
         lastPartTimestamp: 100,
@@ -495,6 +490,7 @@ describe("partFold", () => {
           output: "ok",
           providerExecuted: true,
           modelOnlyNotifications: undefined,
+          errorText: undefined,
         },
       ]);
     });
@@ -516,6 +512,29 @@ describe("partFold", () => {
       const cyclicOutput = errorText(cyclic) as { success: boolean; error: unknown };
       expect(cyclicOutput.success).toBe(false);
       expect(typeof cyclicOutput.error).toBe("string");
+    });
+
+    test("a client tool error keeps the error text the SDK sends the model", () => {
+      const cyclic: Record<string, unknown> = { code: 7 };
+      cyclic.self = cyclic;
+      const sentText = (error: unknown, providerExecuted?: boolean) => {
+        const { steps } = replay([
+          [
+            { type: "tool-error", toolCallId: "call-1", toolName: "bash", error, providerExecuted },
+            100,
+          ],
+        ]);
+        const finish = steps[0].intents[1];
+        return finish._tag === "FinishToolCall" ? finish.errorText : null;
+      };
+      // The SDK's getErrorMessage: an Error's toString(), not its message.
+      expect(sentText(new Error("exit 1"))).toBe("Error: exit 1");
+      expect(sentText("not found")).toBe("not found");
+      expect(sentText({ code: 7 })).toBe('{"code":7}');
+      // A cyclic payload must not throw out of the fold.
+      expect(typeof sentText(cyclic)).toBe("string");
+      // A provider-executed error is sent as error-json, so it keeps the output form.
+      expect(sentText(new Error("exit 1"), true)).toBeUndefined();
     });
   });
 

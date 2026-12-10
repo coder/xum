@@ -8,9 +8,10 @@ type ToolResultOutput = ToolResultPart["output"];
 /**
  * Same sanitizer as applyToolOutputRedaction, on the same input: the tool's output value. The
  * rebuild sanitizes the raw output and the SDK wraps it afterwards, so unwrap { type, value }
- * here before sanitizing (the sanitizer's depth limit counts the wrapper otherwise).
+ * here before sanitizing (the sanitizer's depth limit counts the wrapper otherwise). An MCP
+ * result is sanitized after its conversion on both paths (prepareMcpReplay calls this).
  */
-function sanitizeToolResultOutput(output: unknown): unknown {
+export function sanitizeToolResultOutput(output: unknown): unknown {
   if (typeof output !== "object" || output === null || !("value" in output)) {
     return output;
   }

@@ -362,7 +362,7 @@ describe("HistoryService partial persistence - Error Recovery", () => {
     expect(await partialService.readPartial(workspaceId)).toBeNull();
   });
 
-  test("commitPartial should skip tool-only incomplete partials", async () => {
+  test("commitPartial commits a partial of calls that never returned", async () => {
     const workspaceId = "test-workspace";
     const toolOnlyPartial: MuxMessage = {
       id: "msg-1",
@@ -392,9 +392,12 @@ describe("HistoryService partial persistence - Error Recovery", () => {
     const result = await partialService.commitPartial(workspaceId);
     expect(result.success).toBe(true);
 
-    // Nothing committed (the blank errored placeholder is dropped), partial still cleaned up.
+    // The calls went out in the request the stream error came after, and every later request
+    // answers them as interrupted, so the row keeps them (error metadata stripped).
     const committed = await partialService.getHistoryFromLatestBoundary(workspaceId);
-    expect(committed.success && committed.data).toEqual([]);
+    const row = committed.success ? committed.data : [];
+    expect(row.map((message) => message.parts)).toEqual([toolOnlyPartial.parts]);
+    expect(row[0]?.metadata?.error).toBeUndefined();
     expect(await partialService.readPartial(workspaceId)).toBeNull();
   });
   test("commitPartial should skip empty errored partial", async () => {

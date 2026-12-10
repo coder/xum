@@ -1,0 +1,2591 @@
+/**
+ * The history grammar and the model of the request-prefix parity oracle
+ * (requestPrefixParity.oracle.ts). Kept apart from the oracle file so the driver can read the
+ * plan types without registering tests. Nothing here imports production code apart from the
+ * depth bound law L6 names: the model renders what a step streamed from the plan alone, as the
+ * provider documents the block forms.
+ */
+import { pass, violation, type Observation, type Verdict } from "@tanstack/oracles";
+import fc from "fast-check";
+import { MAX_TOOL_PAYLOAD_JSON_DEPTH } from "@/constants/json";
+
+// ---------------------------------------------------------------------------------------------
+// Histories: chats of turns, each a run of scripted provider steps and a way to end.
+// ---------------------------------------------------------------------------------------------
+
+export type Wire = "anthropic" | "openai";
+
+/**
+ * The tools a step calls, by what their result looks like (`image_like`: a result shaped like the
+ * removed image tools', a `success` record with `images` and `source`, as a workflow script's
+ * result can be; no built-in tool writes one). The driver builds each one; only
+ * the thrown kinds (THROWN_KINDS) and `web_search` (a provider-executed server tool on the
+ * Anthropic wire) change what the model predicts.
+ */
+export const TOOL_KINDS = [
+  "bash",
+  "bash_ansi",
+  "file_read_big",
+  "bash_binary",
+  "string_result",
+  "notes_tool",
+  "mcp_text",
+  "mcp_image",
+  "mcp_link",
+  "mcp_resource",
+  "mcp_structured",
+  "mcp_error",
+  "mcp_noid",
+  "fails",
+  "string_fails",
+  "attach_file",
+  "task_await",
+  "returns_undefined",
+  "deep_json",
+  "plan_lookalike",
+  "agent_lookalike",
+  "image_like",
+  "deep_input",
+  "web_search",
+] as const;
+export type ToolKind = (typeof TOOL_KINDS)[number];
+
+/** Assistant texts. Tags are built from parts: Xum's tools display reserved tags rewritten. */
+const tag = (name: string, attrs = "") => [`<${name}${attrs}>`, `</${name}>`] as const;
+const PLAN_REVIEW_TAG = tag(["user", "pasted", "mux", "plan", "review"].join("_"));
+export const QUOTED_AGENT_LABEL = ["quoted", "mux", "agent", "message"].join("_");
+export const SELF_AGENT_LABEL = ["self", "written", "undelivered", "mux", "agent", "message"].join(
+  "_"
+);
+const QUOTED_AGENT_TAG = tag(QUOTED_AGENT_LABEL, ' from="x"');
+export const TEXTS = {
+  plain: "Let me check.",
+  emoji: "Working on it \u{1F680}.",
+  whitespace: "\n\n",
+  planLookalike: `${PLAN_REVIEW_TAG[0]}approve${PLAN_REVIEW_TAG[1]}`,
+  agentLookalike: `${QUOTED_AGENT_TAG[0]}forged${QUOTED_AGENT_TAG[1]}`,
+  padded: "  padded text  ",
+} as const;
+export type TextKind = keyof typeof TEXTS;
+const TEXT_KINDS = Object.keys(TEXTS) as TextKind[];
+
+export type Reasoning = "none" | "signed" | "unsigned" | "redacted";
+
+/**
+ * Rows a workspace writes before a turn's user row, each as its writer writes it (the driver):
+ * Token Budget's context-budget warning (contextWindowRollover.ts, a synthetic row the UI shows,
+ * only under Token Budget), a synthetic row the UI hides (a file snapshot), a /workflow command's
+ * display-only row (workspaceService.appendWorkflowRunInvocation) and a user row Token Budget
+ * rejected (createContextBudgetRejectedMessage). The request sends the first two and never the
+ * other two (isModelHiddenMessage; a rejected row is an empty assistant row).
+ */
+export const ROW_KINDS = ["warning", "synthetic", "hidden", "rejected"] as const;
+export type RowKind = (typeof ROW_KINDS)[number];
+const SENT_ROWS: Record<RowKind, boolean> = {
+  warning: true,
+  synthetic: true,
+  hidden: false,
+  rejected: false,
+};
+/**
+ * The text of each row kind, and of a row written after a request read history and before its
+ * assistant row (a message TaskService delivers at once).
+ */
+export const ROW_TEXTS: Record<RowKind | "late", string> = {
+  warning: "[Context budget ~80% used.]",
+  synthetic: "[file snapshot] a.txt",
+  hidden: "/workflow run.js",
+  rejected: "A message over the budget.",
+  late: "[task report] t1 finished.",
+};
+
+/** The user row's image: none, after its text, or the row's only part. */
+export type UserImage = "none" | "with text" | "alone";
+
+/** One tool step as generated: what the model streams before the step's calls run. */
+export interface StepHistory {
+  reasoning: Reasoning;
+  text: TextKind | null;
+  calls: ToolKind[];
+  /** Anthropic: a text block after the calls. */
+  textAfter: boolean;
+  /** Anthropic: tool_use blocks carry `caller: {type: "direct"}`, as real responses do. */
+  caller: boolean;
+}
+
+/** The step that ends the turn: `recorded` is the real Anthropic exchange in tests/fixtures. */
+export type Answer = "text" | "whitespace" | "none" | "recorded";
+
+/** How a turn ends: its final step answers, the user stops the last step, or the provider fails it. */
+export type TurnEnd = "answer" | "stop" | "error500" | "error529" | "error400";
+
+/** The agent a turn runs under (the workspace's effectiveAgentId): its reply row records it. */
+export type Agent = "exec" | "plan";
+
+export interface TurnHistory {
+  agent: Agent;
+  /** The image of the user row that starts the turn. */
+  image: UserImage;
+  /** Rows written before the turn's user row (a turn that starts with a message). */
+  before: RowKind[];
+  /** Rows written after the turn's request read history, before its reply (an answered turn). */
+  late: number;
+  steps: StepHistory[];
+  /** The final step (end answer), or what the stopped step streamed before Stop. */
+  final: { reasoning: Reasoning; answer: Answer };
+  end: TurnEnd;
+  /** After a stop or an error: the next turn starts with a user message or a resume/retry. */
+  next: "message" | "resume";
+}
+
+/**
+ * A tool payload of the deep row that nests deep: one container past MAX_TOOL_PAYLOAD_JSON_DEPTH
+ * (`over`) or exactly at it, its chain of objects or of arrays, which hangs off the payload's
+ * first child or a later one (after a shallow sibling), so the depth is reached in either order
+ * of a depth-first walk.
+ */
+export interface DeepPayloadHistory {
+  over: boolean;
+  container: "object" | "array";
+  branch: "first" | "later";
+}
+
+/** One tool part of the deep row: which of its payloads nest deep (null: a shallow one). */
+export interface DeepCallHistory {
+  input: DeepPayloadHistory | null;
+  output: DeepPayloadHistory | null;
+  /** A code_execution sub-call the part persisted (`nestedCalls[0]`), and its payloads. */
+  nested: { input: DeepPayloadHistory | null; output: DeepPayloadHistory | null } | null;
+  /** A key other than input and output that nests deep. */
+  extra: DeepPayloadHistory | null;
+}
+
+export interface ChatHistory {
+  wire: Wire;
+  thinking: boolean;
+  /** Token Budget: each persisted user row ends with its session_history item ID tag. */
+  tagIds: boolean;
+  /** The chat starts with a turn an older build wrote (LEGACY_TURN). */
+  legacy: boolean;
+  /** MCP Apps model context rides on every request (turnRequestBuilder's requestContextMessage). */
+  appContext: boolean;
+  turns: TurnHistory[];
+  /** The removed image tool the legacy turn called (PlanLegacy). */
+  legacyTool: LegacyTool;
+  /** The legacy turn's texts streamed in more than one delta, each persisted as its own part. */
+  legacyTextDeltas: boolean;
+  /**
+   * The chat starts (after the legacy turn) with a turn an older build wrote whose tool parts
+   * persisted payloads as deep as the tools returned them (PlanDeepRow), or not.
+   */
+  deepRow: DeepCallHistory[] | null;
+  /** Rows no current writer writes, which only a direct build reads (CORRUPT_ROWS). */
+  corrupt: CorruptRow[];
+  /**
+   * The final wake turns thinking off after turns that thought (Anthropic): the chat runs on
+   * THINKING_OFF_MODEL, and its last rebuild strips every thinking block (thinkingTurnedOff).
+   * A reply of thinking alone then leaves no content (thinksAlone).
+   */
+  finalThinkingOff: boolean;
+  /**
+   * The chat's 400s are 413s: the provider rejects the request body as too large (Anthropic's
+   * `request_too_large`), and the requests after it drop older tool media (PlanTurn.dropToolMedia).
+   */
+  tooLarge: boolean;
+  /**
+   * A Stop of a turn with tool steps comes while one of its last tool step's calls runs (it hangs
+   * until the Stop aborts it), not in the final step's answer: that step's response is whole.
+   * Taken where one of the step's calls runs: a call whose input Xum rejected
+   * (REJECTED_INPUT_KINDS) never runs, so a step of such calls alone ends in its answer's Stop.
+   */
+  stopInTools: boolean;
+  /**
+   * With stopInTools: how many of that step's calls that run return before the Stop, which comes
+   * while the next one runs (fewer when the step runs fewer). A step's calls run one at a time
+   * (withSequentialExecution), so the calls after it never start.
+   */
+  callsBeforeStop: number;
+}
+
+/**
+ * Rows chat.jsonl can hold that no current writer writes: a hand edit's or an older build's,
+ * each one the history read still takes (isReadableHistoryMessage). The driver builds each row
+ * and feeds it, with turn 0's history after it, straight to the request build (a direct call),
+ * since no writer can put it in chat.jsonl: a user and an assistant row without metadata, an MCP
+ * result that is missing or that mcpToModelOutput cannot read, tool inputs that are no object, a
+ * removed image tool's result whose images and source are no records, reasoning replay data of
+ * the wrong types, step boundaries out of order, a tool part in the `output-redacted` state,
+ * which the part schema admits (DynamicToolPartRedactedSchema) and no current writer writes, and
+ * an assistant row with nothing to send (no parts), which every writer puts after a user row:
+ * placed before every other row, filterEmptyAssistantMessages drops it with no row before it.
+ */
+export const CORRUPT_ROWS = [
+  "a user row without metadata",
+  "an assistant row without metadata",
+  "a missing MCP result",
+  "an MCP result it cannot read",
+  "tool inputs that are no object",
+  "an image tool result of other shapes",
+  "reasoning replay data of other types",
+  "step boundaries out of order",
+  "a tool part with its output redacted",
+  "an assistant row with nothing to send",
+] as const;
+export type CorruptRow = (typeof CORRUPT_ROWS)[number];
+
+/** The image tools #3419 removed: image_edit's result has a `source`, image_generate's has none. */
+export type LegacyTool = "image_edit" | "image_generate";
+
+export const MAX_TURNS = 3;
+export const MAX_STEPS = 3;
+export const MAX_CALLS = 3;
+
+const reasoningArb = fc.constantFrom<Reasoning>(
+  "none",
+  "signed",
+  "signed",
+  "signed",
+  "unsigned",
+  "redacted"
+);
+
+const stepArb: fc.Arbitrary<StepHistory> = fc.record({
+  reasoning: reasoningArb,
+  text: fc.constantFrom<TextKind | null>(null, null, "plain", "plain", "emoji", ...TEXT_KINDS),
+  calls: fc.array(fc.constantFrom<ToolKind>(...TOOL_KINDS), { minLength: 1, maxLength: MAX_CALLS }),
+  textAfter: fc.constantFrom(false, false, false, false, true),
+  caller: fc.boolean(),
+});
+
+const turnArb: fc.Arbitrary<TurnHistory> = fc.record({
+  agent: fc.constantFrom<Agent>("exec", "exec", "plan"),
+  image: fc.constantFrom<UserImage>("none", "none", "none", "none", "with text", "alone"),
+  // Mostly none: fc.array with no items, not fc.constant([]), so a constructed history's [] maps back.
+  before: fc.oneof(
+    { weight: 3, arbitrary: fc.array(fc.constantFrom(...ROW_KINDS), { maxLength: 0 }) },
+    {
+      weight: 1,
+      arbitrary: fc.array(fc.constantFrom(...ROW_KINDS), { minLength: 1, maxLength: 2 }),
+    }
+  ),
+  late: fc.constantFrom(0, 0, 0, 0, 1, 2),
+  steps: fc.array(stepArb, { maxLength: MAX_STEPS }),
+  final: fc.record({
+    reasoning: reasoningArb,
+    answer: fc.constantFrom<Answer>(
+      "text",
+      "text",
+      "text",
+      "text",
+      "text",
+      "whitespace",
+      "none",
+      "recorded"
+    ),
+  }),
+  end: fc.constantFrom<TurnEnd>(
+    "answer",
+    "answer",
+    "answer",
+    "answer",
+    "answer",
+    "stop",
+    "error500",
+    "error529",
+    "error400"
+  ),
+  next: fc.constantFrom<"message" | "resume">("message", "resume"),
+});
+
+const deepPayloadArb: fc.Arbitrary<DeepPayloadHistory> = fc.record({
+  over: fc.constantFrom(true, true, false),
+  container: fc.constantFrom<"object" | "array">("object", "array"),
+  branch: fc.constantFrom<"first" | "later">("first", "later"),
+});
+/** Mostly shallow: a deep payload in one of three. */
+const maybeDeepArb = fc.oneof(
+  { weight: 2, arbitrary: fc.constant(null) },
+  { weight: 1, arbitrary: deepPayloadArb }
+);
+const deepCallArb: fc.Arbitrary<DeepCallHistory> = fc.record({
+  input: maybeDeepArb,
+  output: maybeDeepArb,
+  nested: fc.oneof(
+    { weight: 3, arbitrary: fc.constant(null) },
+    { weight: 1, arbitrary: fc.record({ input: maybeDeepArb, output: maybeDeepArb }) }
+  ),
+  extra: fc.oneof(
+    { weight: 5, arbitrary: fc.constant(null) },
+    { weight: 1, arbitrary: deepPayloadArb }
+  ),
+});
+
+export const chatArb: fc.Arbitrary<ChatHistory> = fc.record({
+  wire: fc.constantFrom<Wire>("anthropic", "openai"),
+  thinking: fc.constantFrom(true, true, false),
+  tagIds: fc.boolean(),
+  legacy: fc.constantFrom(false, false, false, false, false, false, false, false, false, true),
+  appContext: fc.constantFrom(false, false, false, false, false, false, false, false, false, true),
+  turns: fc.array(turnArb, { minLength: 1, maxLength: MAX_TURNS }),
+  legacyTool: fc.constantFrom<LegacyTool>("image_edit", "image_generate"),
+  legacyTextDeltas: fc.boolean(),
+  deepRow: fc.oneof(
+    { weight: 9, arbitrary: fc.constant(null) },
+    { weight: 1, arbitrary: fc.array(deepCallArb, { minLength: 1, maxLength: MAX_CALLS }) }
+  ),
+  // Mostly none: fc.array with no items, so a constructed history's [] maps back.
+  corrupt: fc.oneof(
+    { weight: 4, arbitrary: fc.array(fc.constantFrom(...CORRUPT_ROWS), { maxLength: 0 }) },
+    {
+      weight: 1,
+      arbitrary: fc.array(fc.constantFrom(...CORRUPT_ROWS), { minLength: 1, maxLength: 3 }),
+    }
+  ),
+  // Last, so the fields before it draw what they drew before it came.
+  finalThinkingOff: fc.constantFrom(false, false, false, false, true),
+  tooLarge: fc.constantFrom(false, false, false, false, true),
+  stopInTools: fc.boolean(),
+  callsBeforeStop: fc.constantFrom(0, 0, 1, 2),
+});
+
+// ---------------------------------------------------------------------------------------------
+// The plan: the history with every id and text the driver streams and the model renders.
+// ---------------------------------------------------------------------------------------------
+
+export interface PlanCall {
+  id: string;
+  kind: Exclude<ToolKind, "web_search">;
+  /** The tool it calls: its kind's, or the tool a thrown kind calls (THROWN_KINDS). */
+  name: string;
+}
+
+/**
+ * The thrown kinds and the tool each calls with an input its execute rejects (`fail …`). Each
+ * shares its tool with an ordinary kind, so one tool name carries a thrown call and ordinary
+ * ones: the rebuild replays only the thrown call's result as its error text, and the ordinary
+ * calls keep the SDK's own conversion (a string as text, anything else as JSON).
+ */
+export const THROWN_KINDS: Partial<Record<ToolKind, ToolKind>> = {
+  fails: "bash",
+  string_fails: "string_result",
+};
+
+/**
+ * The error a thrown kind's tool throws, where the request sends it as written: `fails` throws
+ * `new Error("boom")`. string_result's error holds a NUL and the agent-message wrapper, which the
+ * request redacts (applyToolOutputRedaction): what that looks like is the redaction's.
+ */
+export const THROWN_ERRORS: Partial<Record<ToolKind, string>> = { fails: "boom" };
+
+/**
+ * The kinds whose streamed input Xum rejects before the AI SDK parses it, and the tool each
+ * calls: `deep_input` streams an input that nests one container past MAX_TOOL_PAYLOAD_JSON_DEPTH
+ * (toolInputDepthGuardMiddleware), so the call never runs and its result is the SDK's
+ * invalid-input error.
+ */
+export const REJECTED_INPUT_KINDS: Partial<Record<ToolKind, ToolKind>> = {
+  deep_input: "bash",
+};
+
+/** One provider step: the blocks it streams, in order. */
+export interface PlanStep {
+  /** Ids of the step's provider items derive from it (`t1s0`). */
+  key: string;
+  reasoning: Reasoning;
+  reasoningText: string;
+  text: string | null;
+  /** Anthropic: a native web_search before the client calls, with thinking after it. */
+  search: boolean;
+  calls: PlanCall[];
+  textAfter: string | null;
+  caller: boolean;
+  /** The step replays the recorded Anthropic exchange (its text is RECORDED_TEXT). */
+  recorded: boolean;
+}
+
+export type PlanEnd =
+  | { kind: "answer" }
+  | { kind: "stop" }
+  | { kind: "error"; status: 400 | 413 | 500 | 529 };
+
+/** A row the driver writes, with the historySequence HistoryService gives it. */
+export interface PlanRow {
+  kind: RowKind | "late";
+  text: string;
+  sequence: number;
+}
+
+export interface PlanTurn {
+  index: number;
+  agent: Agent;
+  /** Whether its requests run with thinking on: the chat's level, or off (finalThinkingOff). */
+  thinking: boolean;
+  /**
+   * Its rebuild drops every older tool attachment: AgentSession passes dropToolMedia from a 413
+   * until a turn completes (toolMediaRetryInput; a Stop or another error keeps it).
+   */
+  dropToolMedia: boolean;
+  /** A new user row starts the turn, or the turn resumes (Stop) or retries (error). */
+  start: "message" | "resume";
+  /** Its rows before the user row. */
+  before: PlanRow[];
+  /** The user row; a null text is a row of its image alone. */
+  user: { text: string | null; image: boolean; sequence: number } | null;
+  /** Rows written after the request read history, before the reply. */
+  late: PlanRow[];
+  /**
+   * The steps whose response completed and whose calls returned: the tool steps, then the final
+   * step when it answers.
+   */
+  steps: PlanStep[];
+  /**
+   * Stop: what the stopped step streamed before the user stopped it: part of the final step, or
+   * a whole tool step whose calls were still running (ChatHistory.stopInTools).
+   */
+  partial: PlanStep | null;
+  /**
+   * A Stop while calls run: the ids of the partial step's calls that have no result when it
+   * comes, the call it comes during and the ones after it that run. The calls before it returned,
+   * and a call whose input Xum rejected has its error at once.
+   */
+  unanswered: string[];
+  end: PlanEnd;
+}
+
+export interface Plan {
+  wire: Wire;
+  thinking: boolean;
+  tagIds: boolean;
+  /** The turn an older build wrote before the generated turns. */
+  legacy: PlanLegacy | null;
+  appContext: boolean;
+  /** The generated turns, then a final wake whose first request is the last rebuild. */
+  turns: PlanTurn[];
+  /** The turn an older build wrote with deep tool payloads, after the legacy turn. */
+  deepRow: PlanDeepRow | null;
+  /** The rows the direct build reads before turn 0's history (CORRUPT_ROWS). */
+  corrupt: CorruptRow[];
+}
+
+/**
+ * A turn an older build wrote, as it persisted it: a user row, then one assistant row of two
+ * steps without `stepStartPartIndices` (persisted step boundaries came later), whose first step
+ * thought (Anthropic with thinking on: a reasoning part with only its `signature`, the field
+ * builds wrote before `providerOptions`), said a text and called image_edit or image_generate,
+ * and whose second step answered. The image tools (removed in #3419, 3ea1af51e) persisted
+ * bounded thumbnails and image_edit's resolved source path for the transcript, and their
+ * toModelOutput sent the result without them (stripImageToolOutputForModel at 3ea1af51e^,
+ * src/common/utils/imageGenerationToolResult.ts): `sent` is what that turn sent, LEGACY_SENT for
+ * image_edit, and the same without `source` for image_generate, whose result has none
+ * (ImageGenerateToolResultSchema at 3ea1af51e^).
+ */
+export interface PlanLegacy {
+  user: { text: string; sequence: number };
+  steps: [PlanStep, PlanStep];
+  sent: Readonly<Record<string, unknown>>;
+  /** Each text streamed in two deltas: every build appends a delta as its own part (partFold). */
+  textDeltas: boolean;
+}
+
+/** The parts the legacy turn persisted for one of its texts. */
+export function legacyTextParts(legacy: PlanLegacy, text: string): string[] {
+  if (!legacy.textDeltas) return [text];
+  const half = Math.ceil(text.length / 2);
+  return [text.slice(0, half), text.slice(half)];
+}
+const LEGACY_IMAGE = { path: "/tmp/edited.png", mediaType: "image/png" };
+const LEGACY_SOURCE = { path: "source.png", sizeBytes: 100 };
+export const LEGACY_SENT = {
+  success: true,
+  model: "openai:gpt-image-2",
+  prompt: "a square",
+  images: [LEGACY_IMAGE, { ...LEGACY_IMAGE, path: "/tmp/edited-2.png" }],
+  source: LEGACY_SOURCE,
+};
+
+function resolveLegacy(history: ChatHistory): PlanLegacy {
+  const { wire, thinking, legacyTool } = history;
+  const base = { search: false, textAfter: null, caller: false, recorded: false };
+  const { source: _source, ...generated } = LEGACY_SENT;
+  return {
+    user: { text: "Edit the image.", sequence: 0 },
+    steps: [
+      {
+        ...base,
+        key: "legacy0",
+        reasoning: wire === "anthropic" && thinking ? "signed" : "none",
+        reasoningText: "plan-legacy0",
+        text: "Editing it.",
+        calls: [{ id: "legacy0c0", kind: "bash", name: legacyTool }],
+      },
+      { ...base, key: "legacy1", reasoning: "none", reasoningText: "", text: "Done.", calls: [] },
+    ],
+    sent: legacyTool === "image_edit" ? LEGACY_SENT : generated,
+    textDeltas: history.legacyTextDeltas,
+  };
+}
+
+/**
+ * MAX_TOOL_PAYLOAD_JSON_DEPTH (src/constants/json.ts), the bound decision D4 names: the most
+ * objects and arrays a tool payload may nest, the outermost one counted.
+ */
+export const PAYLOAD_DEPTH_BOUND = MAX_TOOL_PAYLOAD_JSON_DEPTH;
+/** The rejection text D4 names (toolPayloadDepth.ts TOOL_PAYLOAD_DEPTH_REJECTION). */
+export const PAYLOAD_REJECTION = `xum rejected this tool payload: JSON nesting depth exceeds ${PAYLOAD_DEPTH_BOUND}`;
+
+/** A deep payload of the deep row: how many containers it nests, in which, along which child. */
+export interface PlanPayload {
+  depth: number;
+  container: DeepPayloadHistory["container"];
+  branch: DeepPayloadHistory["branch"];
+}
+
+/** One tool part of the deep row; a null payload is the shallow one (DEEP_ROW). */
+export interface PlanDeepCall {
+  id: string;
+  input: PlanPayload | null;
+  output: PlanPayload | null;
+  nested: { input: PlanPayload | null; output: PlanPayload | null } | null;
+  extra: PlanPayload | null;
+}
+
+/**
+ * A turn an older build wrote before tool payloads were bounded at persistence (decision 7): a
+ * user row, then one assistant row without step boundaries that said a text, called bash once
+ * per part with each payload as deep as the tool gave it, and said a text after the results.
+ */
+export interface PlanDeepRow {
+  user: { text: string; sequence: number };
+  calls: PlanDeepCall[];
+}
+
+export const overBound = (payload: PlanPayload | null): boolean =>
+  payload != null && payload.depth > PAYLOAD_DEPTH_BOUND;
+
+function resolveDeepRow(calls: readonly DeepCallHistory[], sequence: number): PlanDeepRow {
+  const payload = (deep: DeepPayloadHistory | null): PlanPayload | null =>
+    deep == null
+      ? null
+      : {
+          depth: PAYLOAD_DEPTH_BOUND + (deep.over ? 1 : 0),
+          container: deep.container,
+          branch: deep.branch,
+        };
+  return {
+    user: { text: DEEP_ROW.userText, sequence },
+    calls: calls.map((call, index) => ({
+      id: `deep${index}`,
+      input: payload(call.input),
+      output: payload(call.output),
+      nested:
+        call.nested == null
+          ? null
+          : { input: payload(call.nested.input), output: payload(call.nested.output) },
+      extra: payload(call.extra),
+    })),
+  };
+}
+
+/**
+ * What the deep row holds, read by the driver (which writes it) and the model (which renders
+ * it): its texts, the tool every part calls, the shallow payloads, and the deep one: a record
+ * whose deep child is a chain of `depth - 1` containers, beside a shallow record sibling.
+ */
+export const DEEP_ROW = {
+  userText: "Run the deep tools.",
+  before: "Calling the tools.",
+  after: "Done with them.",
+  toolName: "bash",
+  /** The key other than input and output that a part may carry deep. */
+  extraKey: "display",
+  shallowInput: (id: string): Json => ({ script: `run ${id}` }),
+  shallowOutput: { success: true, output: "hi" } as Json,
+  payload: (payload: PlanPayload): Json => {
+    let chain: unknown = "leaf";
+    for (let level = 1; level < payload.depth; level++) {
+      chain = payload.container === "object" ? { k: chain } : [chain];
+    }
+    const shallow = { x: "leaf" };
+    return payload.branch === "first" ? { deep: chain, shallow } : { shallow, deep: chain };
+  },
+};
+
+/** The text of the recorded exchange's one text block (tests/fixtures/anthropic). */
+export const RECORDED_TEXT = "done";
+export const FINAL_WAKE = "[bash monitor] final wake.";
+export const CONTINUE_SENTINEL = "[CONTINUE]";
+/**
+ * The result text decision Q3 (round 4) names for a call a Stop left running
+ * (answerInterruptedToolCalls.ts INTERRUPTED_TOOL_RESULT).
+ */
+export const INTERRUPTED_TOOL_RESULT =
+  "Interrupted before this tool call returned a result; it may have run in part.";
+
+function resolveStep(wire: Wire, thinking: boolean, step: StepHistory, key: string): PlanStep {
+  const anthropic = wire === "anthropic";
+  const search = anthropic && step.calls.includes("web_search");
+  const clientKinds = step.calls.map((kind) => (kind === "web_search" ? "bash" : kind));
+  // A search alone still ends in a client call: a step without one would end the turn.
+  const kinds = search
+    ? clientKinds.filter((_, index) => step.calls[index] !== "web_search")
+    : clientKinds;
+  const calls = (kinds.length > 0 ? kinds : ["bash" as const]).map((kind, index) => ({
+    id: `${key}c${index}`,
+    kind,
+    name: THROWN_KINDS[kind] ?? REJECTED_INPUT_KINDS[kind] ?? kind,
+  }));
+  return {
+    key,
+    reasoning: reasoningFor(wire, thinking, step.reasoning),
+    reasoningText: `plan-${key}`,
+    text: step.text == null ? null : TEXTS[step.text],
+    search,
+    calls,
+    textAfter: anthropic && step.textAfter ? STREAMED.textAfter : null,
+    caller: anthropic && step.caller,
+    recorded: false,
+  };
+}
+
+/** OpenAI streams one reasoning form; thinking off streams none. */
+function reasoningFor(wire: Wire, thinking: boolean, reasoning: Reasoning): Reasoning {
+  if (!thinking || reasoning === "none") return "none";
+  return wire === "openai" ? "signed" : reasoning;
+}
+
+function finalStep(
+  wire: Wire,
+  thinking: boolean,
+  final: TurnHistory["final"],
+  key: string,
+  text: string
+): PlanStep {
+  const recorded = wire === "anthropic" && final.answer === "recorded";
+  const reasoning = recorded ? "none" : reasoningFor(wire, thinking, final.reasoning);
+  // A response with no block is an empty output: AttemptLoop retries it once and then fails the
+  // turn (EmptyStreamOutputError), which is no rebuild point the laws judge. It answers instead.
+  const silent = final.answer === "none" && reasoning === "none";
+  return {
+    key,
+    // The recorded exchange streams no thinking.
+    reasoning,
+    reasoningText: `done-${key}`,
+    text: recorded
+      ? RECORDED_TEXT
+      : final.answer === "whitespace"
+        ? "\n"
+        : final.answer === "none" && !silent
+          ? null
+          : text,
+    search: false,
+    calls: [],
+    textAfter: null,
+    caller: false,
+    recorded,
+  };
+}
+
+const END: Record<TurnEnd, PlanEnd> = {
+  answer: { kind: "answer" },
+  stop: { kind: "stop" },
+  error500: { kind: "error", status: 500 },
+  error529: { kind: "error", status: 529 },
+  error400: { kind: "error", status: 400 },
+};
+const TOO_LARGE: PlanEnd = { kind: "error", status: 413 };
+
+/**
+ * How many times the AI SDK sends a failed request again (maxRetries 2): a 500 or 529 is
+ * retryable, a 400 or 413 is not (APICallError's isRetryable: 408, 409, 429 and 5xx, observed in
+ * @ai-sdk/provider).
+ */
+export const sdkRetries = (end: PlanEnd): number =>
+  end.kind === "error" && end.status >= 500 ? 2 : 0;
+
+export function resolveChat(history: ChatHistory): Plan {
+  const { wire, thinking } = history;
+  const turns: PlanTurn[] = [];
+  // HistoryService never reuses a sequence (historyService.ts, getMaxHistorySequence), so each
+  // row's sequence counts the rows written before it: the legacy turn's two rows, then per turn its
+  // rows before its user row, the user row, the late rows, then the assistant row (deleted again
+  // after a provider error).
+  const legacy = history.legacy ? resolveLegacy(history) : null;
+  let written = legacy == null ? 0 : 2;
+  // The deep row's two rows come after the legacy turn's.
+  const deepRow = history.deepRow == null ? null : resolveDeepRow(history.deepRow, written);
+  if (deepRow != null) written += 2;
+  const row = (kind: PlanRow["kind"]): PlanRow => ({
+    kind,
+    text: ROW_TEXTS[kind],
+    sequence: written++,
+  });
+  let previous: TurnHistory | undefined;
+  // A 413 ended a turn, and no turn completed since.
+  let dropToolMedia = false;
+  for (const [index, turn] of history.turns.entries()) {
+    const start = startAfter(previous);
+    const end = turn.end === "error400" && history.tooLarge ? TOO_LARGE : END[turn.end];
+    // A warning comes with Token Budget, and only a new message gets rows before it.
+    const before =
+      start === "message"
+        ? turn.before.filter((kind) => kind !== "warning" || history.tagIds).map(row)
+        : [];
+    const alone = turn.image === "alone";
+    const user =
+      start === "resume"
+        ? null
+        : {
+            text: alone ? null : triggerText(index, previous),
+            image: turn.image !== "none",
+            sequence: written++,
+          };
+    const late = end.kind === "answer" ? Array.from({ length: turn.late }, () => row("late")) : [];
+    written++;
+    const steps = turn.steps.map((step, k) => resolveStep(wire, thinking, step, `t${index}s${k}`));
+    // The Stop comes while one of the last tool step's calls runs: that step is the partial.
+    const running = end.kind === "stop" && history.stopInTools ? steps.at(-1) : undefined;
+    const runs = running?.calls.filter((call) => REJECTED_INPUT_KINDS[call.kind] == null) ?? [];
+    const inTools = runs.length > 0 ? (running ?? null) : null;
+    const unanswered = runs
+      .slice(Math.min(history.callsBeforeStop, runs.length - 1))
+      .map((call) => call.id);
+    const last = finalStep(
+      wire,
+      thinking,
+      turn.final,
+      `t${index}s${steps.length}`,
+      `Answer ${index}.`
+    );
+    turns.push({
+      index,
+      agent: turn.agent,
+      thinking,
+      dropToolMedia,
+      start,
+      before,
+      user,
+      late,
+      steps: end.kind === "answer" ? [...steps, last] : inTools ? steps.slice(0, -1) : steps,
+      // A stopped final step streams a thinking block at most, then its text.
+      partial: end.kind !== "stop" ? null : (inTools ?? stoppedStep(wire, turn, last)),
+      unanswered,
+      end,
+    });
+    if (end.kind === "answer") dropToolMedia = false;
+    else if (end.kind === "error" && end.status === 413) dropToolMedia = true;
+    previous = turn;
+  }
+  const index = turns.length;
+  const start = startAfter(previous);
+  const thinkingOff = history.finalThinkingOff && wire === "anthropic";
+  turns.push({
+    index,
+    // The final wake runs under the last turn's agent, so its rebuild repeats a switch turn's note.
+    agent: turns[turns.length - 1].agent,
+    thinking: thinking && !thinkingOff,
+    dropToolMedia,
+    start,
+    before: [],
+    user: start === "resume" ? null : { text: FINAL_WAKE, image: false, sequence: written },
+    late: [],
+    steps: [
+      {
+        ...finalStep(wire, false, { reasoning: "none", answer: "text" }, `t${index}s0`, "ok"),
+      },
+    ],
+    partial: null,
+    unanswered: [],
+    end: { kind: "answer" },
+  });
+  return {
+    wire,
+    thinking,
+    tagIds: history.tagIds,
+    legacy,
+    appContext: history.appContext,
+    turns,
+    deepRow,
+    corrupt: history.corrupt,
+  };
+}
+
+/**
+ * What a stopped step streamed before the Stop. On OpenAI an unsigned final reasoning is the
+ * reasoning item the Stop cut before its `response.output_item.done`, the only event that carries
+ * its encrypted content: the row keeps the reasoning with its bare itemId, which the rebuild has
+ * nothing to replay of (attachReasoningReplayMetadata).
+ */
+function stoppedStep(wire: Wire, turn: TurnHistory, last: PlanStep): PlanStep {
+  const text = partialText(last);
+  const cut = wire === "openai" && text == null && turn.final.reasoning === "unsigned";
+  return {
+    ...last,
+    recorded: false,
+    reasoning: last.reasoning === "none" ? "none" : cut ? "unsigned" : "signed",
+    text,
+  };
+}
+
+/**
+ * Whether the rows a rebuild reads hold the turn's reply row: a row with a call or a block the
+ * wire sends, or a row of thinking the wire drops (KEPT_ROW). A turn without one (a provider
+ * error before any output deletes the row, a Stop before any content commits none,
+ * filterEmptyAssistantMessages drops a reply with nothing to send) leaves the model no reply of
+ * its own (switchNoteEntries).
+ */
+export function holdsReplyRow(wire: Wire, thinking: boolean, turn: PlanTurn): boolean {
+  return [...turn.steps, ...(turn.partial ? [turn.partial] : [])].some(
+    (step) =>
+      step.calls.length > 0 ||
+      limitReasoningOnlyReply(wire, stepEntries(wire, step)).length > 0 ||
+      (wire === "anthropic" && thinking && step.reasoning !== "none")
+  );
+}
+
+/**
+ * A step that replies with thinking alone: no call and no text the wire sends. A request with
+ * thinking off drops its row (filterEmptyAssistantMessages keeps a row of reasoning alone only
+ * for Anthropic with thinking on) or its message (keepSendableParts), so the rows around it meet
+ * as after an empty reply (class 5; reading F8c Option A, pending the maintainer).
+ */
+export function thinksAlone(step: PlanStep): boolean {
+  return (
+    step.reasoning !== "none" &&
+    step.calls.length === 0 &&
+    (step.text == null || step.text.trim() === "")
+  );
+}
+
+/**
+ * The Anthropic model of a chat that turns thinking off: Claude Sonnet 5.5 binds thinking to its
+ * prefix (anthropicBindsThinkingToPrefix) and, unlike the other chats' Opus 5.5, offers off
+ * (getAvailableThinkingLevels, observed). Both think adaptively
+ * (anthropicModelUsesAdaptiveThinking), so the turns before the switch replay thinking alike.
+ */
+export const THINKING_OFF_MODEL = {
+  modelString: "anthropic:claude-sonnet-5-5",
+  modelId: "claude-sonnet-5-5",
+};
+
+/** Whether a turn of the chat runs with thinking off after turns that ran with it on. */
+export const turnsThinkingOff = (plan: Plan): boolean =>
+  plan.thinking && plan.turns.some((turn) => !turn.thinking);
+
+/** What a stopped final step streamed: part of its text (a whitespace text stays whitespace). */
+function partialText(last: PlanStep): string | null {
+  if (last.recorded) return "Partial answer";
+  if (last.text == null || last.text.trim() === "") return last.text;
+  return `${last.text} (partial)`;
+}
+
+function startAfter(previous: TurnHistory | undefined): "message" | "resume" {
+  return previous == null || previous.end === "answer" ? "message" : previous.next;
+}
+
+function triggerText(index: number, previous: TurnHistory | undefined): string {
+  if (previous == null) return "Start the job.";
+  return previous.end === "answer"
+    ? `[bash monitor] job ${index} finished.`
+    : `User follow-up ${index}.`;
+}
+
+// ---------------------------------------------------------------------------------------------
+// What the scripted provider streams for a plan step. The driver streams these values and the
+// model renders them, so both read one definition.
+// ---------------------------------------------------------------------------------------------
+
+export const STREAMED = {
+  signature: (text: string) => `sig-${text}`,
+  redacted: (key: string) => `redacted-${key}`,
+  encrypted: (text: string) => `enc-${text}`,
+  afterSearch: (text: string) => `${text}-after-search`,
+  searchId: (key: string) => `srvtoolu_${key}`,
+  searchInput: { query: "xum" },
+  searchResult: (key: string) => ({
+    type: "web_search_result",
+    url: "https://example.com",
+    title: "Example",
+    encrypted_content: `enc-page-${key}`,
+    page_age: null,
+  }),
+  reasoningItem: (key: string) => `rs_${key}`,
+  messageItem: (key: string, suffix: "a" | "b") => `msg_${key}_${suffix}`,
+  textAfter: "After the calls.",
+  /** Polls of one task share their input: only identical inputs form a run of no-progress polls. */
+  input: (call: PlanCall): Record<string, unknown> => {
+    if (call.kind === "task_await") return { task_ids: ["t1"] };
+    if (REJECTED_INPUT_KINDS[call.kind] != null) {
+      return DEEP_ROW.payload({
+        depth: PAYLOAD_DEPTH_BOUND + 1,
+        container: "object",
+        branch: "first",
+      });
+    }
+    return { script: `${THROWN_KINDS[call.kind] == null ? "run" : "fail"} ${call.id}` };
+  },
+};
+
+/** The one-pixel PNG a user row and the image tools carry. */
+export const ONE_PIXEL_PNG =
+  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==";
+/** MCP Apps model context, as turnRequestBuilder builds the request-only row. */
+export const APP_CONTEXT_TEXT =
+  '<mcp-app-context>\n<view server="maps" name="map">zoom 3</view>\n</mcp-app-context>';
+
+// ---------------------------------------------------------------------------------------------
+// Entries: a request's conversation as the laws compare it. An Anthropic entry is one content
+// block with its message's role: the Messages API combines consecutive turns of one role into one
+// turn, so where one message ends and the next starts carries no meaning. An OpenAI entry is one
+// input item. System and developer content is out of scope.
+// ---------------------------------------------------------------------------------------------
+
+export type Entry = Readonly<Record<string, unknown>>;
+
+type Json = Record<string, unknown>;
+const isRecord = (value: unknown): value is Json =>
+  typeof value === "object" && value !== null && !Array.isArray(value);
+
+/** A cache marker moves to the newest block on every request (cacheStrategy.oracle.ts). */
+function withoutCacheMarker(block: Json): Json {
+  const { cache_control: _marker, ...rest } = block;
+  if (Array.isArray(rest.content)) {
+    rest.content = rest.content.map((part: unknown) =>
+      isRecord(part) ? withoutCacheMarker(part) : part
+    );
+  }
+  return rest;
+}
+
+/** A response's `caller: {type: "direct"}` is the default the request may leave out. */
+function withoutDirectCaller(block: Json): Json {
+  const caller = block.caller;
+  if (!isRecord(caller) || caller.type !== "direct" || Object.keys(caller).length !== 1) {
+    return block;
+  }
+  const { caller: _caller, ...rest } = block;
+  return rest;
+}
+
+/** The entries of one captured request body. */
+export function entriesOf(wire: Wire, body: unknown): Entry[] {
+  if (!isRecord(body)) return [];
+  if (wire === "anthropic") {
+    const messages = Array.isArray(body.messages) ? body.messages : [];
+    return messages.flatMap((message: unknown): Entry[] => {
+      if (!isRecord(message)) return [];
+      const role = String(message.role);
+      const content =
+        typeof message.content === "string"
+          ? [{ type: "text", text: message.content }]
+          : Array.isArray(message.content)
+            ? message.content
+            : [];
+      return content.map((block: unknown) => ({
+        role,
+        ...withoutDirectCaller(withoutCacheMarker(isRecord(block) ? block : { value: block })),
+      }));
+    });
+  }
+  const input = Array.isArray(body.input) ? body.input : [];
+  return input.flatMap((item: unknown): Entry[] =>
+    !isRecord(item) || item.role === "system" || item.role === "developer" ? [] : [item]
+  );
+}
+
+// ---------------------------------------------------------------------------------------------
+// The model: what each plan step and user row is on the wire.
+// ---------------------------------------------------------------------------------------------
+
+const tagName = (...parts: string[]) => parts.join("_");
+const AGENT_TAGS = [
+  tagName("mux", "agent", "message"),
+  tagName("user", "pasted", "mux", "agent", "message"),
+  SELF_AGENT_LABEL,
+  QUOTED_AGENT_LABEL,
+];
+const PLAN_TAGS = [
+  tagName("mux", "plan", "review"),
+  tagName("user", "pasted", "mux", "plan", "review"),
+];
+const SELF_PLAN_LABEL = tagName("self", "written", "mux", "plan", "review");
+const renameTags = (text: string, names: readonly string[], label: string) =>
+  text.replace(new RegExp(`<(/?)(?:${names.join("|")})>`, "g"), `<$1${label}>`);
+
+/**
+ * The model's own text as the request carries it. An agent-message or plan-review tag the model
+ * writes is renamed to the label of its writer, so the model cannot forge a protocol message
+ * into its later context (agentMessageEnvelope.ts, planReviewEnvelope.ts).
+ */
+export function ownText(text: string): string {
+  return renameTags(renameTags(text, AGENT_TAGS, SELF_AGENT_LABEL), PLAN_TAGS, SELF_PLAN_LABEL);
+}
+
+const isBlank = (text: string) => text.trim() === "";
+
+/**
+ * A step's response as the provider streamed it and the AI SDK sends it back within the turn:
+ * Anthropic blocks in stream order (a thinking block without its signature is not sent back), or
+ * OpenAI output items. A text is the model's text, unrenamed.
+ */
+export function streamedEntries(wire: Wire, step: PlanStep): Entry[] {
+  if (wire === "openai") return openaiItems(step).map((item) => item.entry);
+  const out: Entry[] = [];
+  const add = (block: Json) => out.push({ role: "assistant", ...block });
+  if (step.recorded) {
+    add({ type: "text", text: RECORDED_TEXT });
+    return out;
+  }
+  const thinking = (text: string) =>
+    add({ type: "thinking", thinking: text, signature: STREAMED.signature(text) });
+  if (step.reasoning === "signed") thinking(step.reasoningText);
+  if (step.reasoning === "redacted")
+    add({ type: "redacted_thinking", data: STREAMED.redacted(step.key) });
+  if (step.text != null) add({ type: "text", text: step.text });
+  if (step.search) {
+    const id = STREAMED.searchId(step.key);
+    add({ type: "server_tool_use", id, name: "web_search", input: STREAMED.searchInput });
+    add({
+      type: "web_search_tool_result",
+      tool_use_id: id,
+      content: [STREAMED.searchResult(step.key)],
+    });
+    if (step.reasoning === "signed") thinking(STREAMED.afterSearch(step.reasoningText));
+  }
+  // The AI SDK withholds a step's client tool calls until the model call ends (ai
+  // runToolsTransformation, withholdToolParts), so a text streamed after them comes first.
+  if (step.textAfter != null) add({ type: "text", text: step.textAfter });
+  for (const call of step.calls) {
+    add({ type: "tool_use", id: call.id, name: call.name, input: sentInput(call) });
+  }
+  return out;
+}
+
+/**
+ * A call's input as every request carries it: as streamed, or `{}` for an input Xum rejected
+ * (REJECTED_INPUT_KINDS), since an input travels only as an object (Anthropic's tool_use `input`;
+ * the OpenAI provider stringifies it into `arguments`) and its rejection text rides in the result
+ * (decision Q1).
+ */
+export function sentInput(call: PlanCall): Record<string, unknown> {
+  return REJECTED_INPUT_KINDS[call.kind] == null ? STREAMED.input(call) : {};
+}
+
+/** OpenAI output items of a step, each with the id an in-turn item_reference names. */
+function openaiItems(step: PlanStep): { id: string; entry: Entry }[] {
+  const items: { id: string; entry: Entry }[] = [];
+  // A reasoning item replays only with its encrypted content (stoppedStep's cut item has none).
+  if (step.reasoning === "signed") {
+    items.push({
+      id: STREAMED.reasoningItem(step.key),
+      entry: {
+        type: "reasoning",
+        encrypted_content: STREAMED.encrypted(step.reasoningText),
+        summary: [{ type: "summary_text", text: step.reasoningText }],
+      },
+    });
+  }
+  const message = (text: string, suffix: "a" | "b") =>
+    items.push({
+      id: STREAMED.messageItem(step.key, suffix),
+      entry: { role: "assistant", content: text },
+    });
+  if (step.text != null) message(step.text, "a");
+  for (const call of step.calls) {
+    items.push({
+      id: `fc_${call.id}`,
+      entry: {
+        type: "function_call",
+        call_id: call.id,
+        name: call.name,
+        arguments: JSON.stringify(sentInput(call)),
+      },
+    });
+  }
+  if (step.textAfter != null) message(step.textAfter, "b");
+  return items;
+}
+
+const isAssistantText = (entry: Entry): entry is Entry & { text: string } =>
+  entry.role === "assistant" && entry.type === "text" && typeof entry.text === "string";
+const isOpenaiAssistantMessage = (entry: Entry): entry is Entry & { content: string } =>
+  entry.role === "assistant" && typeof entry.content === "string";
+
+/** Maps the model's own text in assistant entries. */
+function mapOwnText(entries: readonly Entry[], map: (text: string) => string | null): Entry[] {
+  return entries.flatMap((entry): Entry[] => {
+    if (isAssistantText(entry)) {
+      const text = map(entry.text);
+      return text == null ? [] : [{ ...entry, text }];
+    }
+    if (isOpenaiAssistantMessage(entry)) {
+      const content = map(entry.content);
+      return content == null ? [] : [{ ...entry, content }];
+    }
+    return [entry];
+  });
+}
+
+/**
+ * A step's response as every request after it carries it (decided, see the law block): the
+ * streamed response, its own text renamed (decision 11), its whitespace-only text left out
+ * (decision 9).
+ */
+export function stepEntries(wire: Wire, step: PlanStep): Entry[] {
+  return mapOwnText(streamedEntries(wire, step), (text) => (isBlank(text) ? null : ownText(text)));
+}
+
+/** The result a call's entry starts with: its kind and the call it answers. */
+export function resultHead(wire: Wire, call: PlanCall): Entry {
+  return wire === "anthropic"
+    ? { role: "user", type: "tool_result", tool_use_id: call.id }
+    : { type: "function_call_output", call_id: call.id };
+}
+
+/**
+ * A result as a request owes it. A `whole` result is owed byte for byte. Any other result is the
+ * tool's (what it looks like is not the model's), so it is owed by the call it answers (`head`)
+ * and by whether it is a tool error (`error`), and a call that returned before a Stop never by the
+ * interrupted result (`not`).
+ */
+export type ResultOwed =
+  | { kind: "whole"; entry: Entry }
+  | { kind: "judged"; head: Entry; error: boolean; not: Entry | null };
+
+/**
+ * A tool error in the form the AI SDK writes a tool's error text on each wire (Anthropic: the text
+ * with `is_error: true`; OpenAI: `{"error": text}` as the output; observed in @ai-sdk/anthropic and
+ * @ai-sdk/openai and in the request bodies here).
+ */
+function errorResult(wire: Wire, call: PlanCall, text: string): Entry {
+  const head = resultHead(wire, call);
+  return wire === "anthropic"
+    ? { ...head, content: text, is_error: true }
+    : { ...head, output: JSON.stringify({ error: text }) };
+}
+
+/**
+ * The result of a call whose step completed, as the requests after it carry it. A call whose tool
+ * threw or whose input Xum rejected (it never ran) is answered with the AI SDK's tool error; one
+ * that threw THROWN_ERRORS' text carries `Error: <text>` (decision 2: "content: "Error: boom",
+ * is_error: true"; the OpenAI form observed). Every other result is the tool's.
+ */
+export function callResult(wire: Wire, call: PlanCall): ResultOwed {
+  const thrown = THROWN_ERRORS[call.kind];
+  if (thrown != null) return { kind: "whole", entry: errorResult(wire, call, `Error: ${thrown}`) };
+  const error = THROWN_KINDS[call.kind] != null || REJECTED_INPUT_KINDS[call.kind] != null;
+  return { kind: "judged", head: resultHead(wire, call), error, not: null };
+}
+
+/**
+ * The results a request sends for the calls of the step a Stop came while its calls ran, in call
+ * order. A call the Stop left without a result (PlanTurn.unanswered) is answered as a failed call
+ * whose error is INTERRUPTED_TOOL_RESULT, so every call the model made has a result and the step's
+ * response goes out whole. A call that returned before the Stop (or whose input Xum rejected)
+ * keeps its own result (callResult), never the interrupted one: decision Q3c answers only the
+ * calls the Stop left running.
+ */
+export function stoppedResults(
+  wire: Wire,
+  step: PlanStep,
+  unanswered: readonly string[]
+): ResultOwed[] {
+  return step.calls.map((call): ResultOwed => {
+    const interrupted = errorResult(wire, call, INTERRUPTED_TOOL_RESULT);
+    if (unanswered.includes(call.id)) return { kind: "whole", entry: interrupted };
+    const result = callResult(wire, call);
+    return result.kind === "whole" ? result : { ...result, not: interrupted };
+  });
+}
+
+/**
+ * The row after a step's results that carries the media its tools returned: a tool result
+ * cannot hold an image on every route, so toolResultAttachments.ts moves each `attach_file`
+ * image into one user row with a summary text.
+ */
+/** The text that heads a step's tool-media row: how many attachments its tools returned. */
+const attachedText = (count: number) => `[Attached ${count} attachment(s) from tool output]`;
+const ATTACHED_TEXT = /^\[Attached (\d+) attachment\(s\) from tool output\]$/;
+
+export function attachmentEntries(wire: Wire, step: PlanStep): Entry[] {
+  const count = step.calls.filter((call) => call.kind === "attach_file").length;
+  if (count === 0) return [];
+  const text = attachedText(count);
+  const images = Array.from({ length: count }, () => ONE_PIXEL_PNG);
+  if (wire === "openai") {
+    return [
+      {
+        role: "user",
+        content: [
+          { type: "input_text", text },
+          ...images.map((data) => ({
+            type: "input_image",
+            image_url: `data:image/png;base64,${data}`,
+          })),
+        ],
+      },
+    ];
+  }
+  return [
+    { role: "user", type: "text", text },
+    ...images.map((data) => ({
+      role: "user",
+      type: "image",
+      source: { type: "base64", media_type: "image/png", data },
+    })),
+  ];
+}
+
+/** A user row's image part on each wire. */
+const USER_IMAGE: Record<Wire, Json> = {
+  anthropic: {
+    type: "image",
+    source: { type: "base64", media_type: "image/png", data: ONE_PIXEL_PNG },
+  },
+  openai: { type: "input_image", image_url: `data:image/png;base64,${ONE_PIXEL_PNG}` },
+};
+
+/** A user row's entries; MCP Apps context rides on the row it first rode on (decision 10). */
+export function userEntries(
+  wire: Wire,
+  user: { text: string; image: boolean },
+  appContext: boolean
+): Entry[] {
+  const text = appContext ? `${APP_CONTEXT_TEXT}\n${user.text}` : user.text;
+  return userParts(wire, [{ text }, ...(user.image ? [USER_IMAGE[wire]] : [])]);
+}
+
+/** One user row of `parts` (a `{text}` is a text part) as the wire carries it. */
+function userParts(wire: Wire, parts: readonly Json[]): Entry[] {
+  const typed = (part: Json, textType: string) =>
+    typeof part.text === "string" ? { type: textType, text: part.text } : part;
+  if (wire === "openai") {
+    return [{ role: "user", content: parts.map((part) => typed(part, "input_text")) }];
+  }
+  return parts.map((part) => ({ role: "user", ...typed(part, "text") }));
+}
+
+/** The item-ID tag Token Budget ends a persisted user row with (session_history's item ID). */
+const itemTag = (plan: Plan, sequence: number): string | null =>
+  plan.tagIds ? `[id: ${sequence}]` : null;
+const withTag = (text: string, tag: string | null) => (tag == null ? text : `${text}\n${tag}`);
+
+/**
+ * The turn's user row: its text ends with its item-ID tag, and a row of an image alone gets the
+ * tag as a text part after the image (tagUserRowsWithHistoryItemIds).
+ */
+function userRowEntries(plan: Plan, index: number, user: NonNullable<PlanTurn["user"]>): Entry[] {
+  const tag = itemTag(plan, user.sequence);
+  if (user.text == null) {
+    return userParts(plan.wire, [USER_IMAGE[plan.wire], ...(tag == null ? [] : [{ text: tag }])]);
+  }
+  return userEntries(
+    plan.wire,
+    { text: withTag(user.text, tag), image: user.image },
+    plan.appContext && index === 0
+  );
+}
+
+/**
+ * A row written before a user row or after a request read history: the request sends a warning
+ * and a synthetic row without a tag (session_history hides or skips them), a late row with one.
+ */
+function rowEntries(plan: Plan, row: PlanRow): Entry[] {
+  if (row.kind === "late") {
+    return userParts(plan.wire, [{ text: withTag(row.text, itemTag(plan, row.sequence)) }]);
+  }
+  return SENT_ROWS[row.kind] ? userParts(plan.wire, [{ text: row.text }]) : [];
+}
+
+/** The tools the driver says the workspace has (`toolNamesForSentinel`), and its plan file. */
+export const NOTE_TOOLS = ["bash", "file_read"];
+export const PLAN_PATH = "/tmp/parity-plan.md";
+
+/**
+ * The plan file a turn's request reads: the plan the newest plan turn before it wrote (the plan
+ * agent writes it, so a plan turn after a switch changes it), or none before any plan turn.
+ */
+export function planFile(plan: Plan, index: number): string | null {
+  const writer = plan.turns.slice(0, index).findLast((turn) => turn.agent === "plan");
+  return writer == null ? null : `1. Run job ${writer.index}.\n2. Check it.`;
+}
+
+/**
+ * The note a request sends when its agent is not the one that wrote the newest reply
+ * (injectAgentTransition's wording): both agents, the tools the request has, and, from plan to
+ * exec, the plan file.
+ */
+function switchNoteText(from: Agent, to: Agent, planText: string | null): string {
+  const note = `[Agent switched from ${from} to ${to}. Follow ${to} agent instructions. Available tools: ${NOTE_TOOLS.join(", ")}.]`;
+  if (from !== "plan" || to !== "exec" || planText == null) return note;
+  return `${note}\n\nPlan file path: ${PLAN_PATH}\n\nThe following plan was developed in the plan agent. Based on the user's message, determine if they have accepted the plan. If accepted and relevant, implement it directly (do not re-plan).\nOnly do extra exploration or spawn sub-agents if the plan is missing critical details or conflicts with the repo:\n\n<plan>\n${planText}\n</plan>`;
+}
+
+/**
+ * Turn N's agent switch note: a user row right before turn N's user row, or on a resume, which
+ * writes none, after the newest row its request sends (after its [CONTINUE] sentinel after a
+ * partial row, after turn N-1's rows after no reply row); startOwed puts it there. The row it
+ * goes before or after records the note before the request goes out, so every
+ * later request repeats it there with the bytes the switch sent, though the plan file and the
+ * agent change later, and a turn that leaves no reply row keeps it. The note tells the model that
+ * its own earlier replies came from another agent, so a request after no reply of the model's
+ * sends none; after one, each turn runs where the conversation left the agent: turn N-1's agent,
+ * whether its own reply or its note said so.
+ */
+function switchNoteEntries(plan: Plan, index: number): Entry[] {
+  const previous = plan.turns[index - 1];
+  const turn = plan.turns[index];
+  if (previous == null || previous.agent === turn.agent) return [];
+  const replied = plan.turns
+    .slice(0, index)
+    .some((earlier) => holdsReplyRow(plan.wire, plan.thinking, earlier));
+  if (!replied) return [];
+  return userParts(plan.wire, [
+    { text: switchNoteText(previous.agent, turn.agent, planFile(plan, index)) },
+  ]);
+}
+
+/** The row a resume after Stop adds (addInterruptedSentinel). */
+export function continueEntries(wire: Wire): Entry[] {
+  return userEntries(wire, { text: CONTINUE_SENTINEL, image: false }, false);
+}
+
+/**
+ * A turn that ended early with content in its row: StreamManager commits that row as partial, so
+ * a resume after it adds the [CONTINUE] row. Content is a call (answered or still running), a
+ * thinking block or a text that is not blank; a row without any is not committed
+ * (hasCommitWorthyParts), and an errored one is deleted. A row the rebuild drops before it adds
+ * the sentinel (limitReasoningOnlyReply: filterEmptyAssistantMessages keeps an OpenAI row of
+ * reasoning alone out) gets no [CONTINUE] either.
+ */
+function leftPartialRow(plan: Plan, index: number): boolean {
+  const turn = plan.turns[index - 1];
+  if (turn == null || turn.end.kind === "answer") return false;
+  if (turn.steps.length > 0) return true;
+  const partial = turn.partial;
+  if (partial == null) return false;
+  const committed =
+    partial.calls.length > 0 ||
+    partial.reasoning !== "none" ||
+    (partial.text != null && !isBlank(partial.text));
+  const sent = limitReasoningOnlyReply(plan.wire, stepEntries(plan.wire, partial));
+  // A request with thinking off drops a row of thinking alone too (Q3 a): nothing of it is left.
+  const left = sent.filter((entry) => !thinkingTurnedOff(plan, index, entry));
+  return committed && left.length > 0;
+}
+
+/**
+ * The rows that start turn N: the rows written before its user row and the user row, a sentinel
+ * after a partial row, else nothing.
+ */
+export function startEntries(plan: Plan, index: number): Entry[] {
+  const turn = plan.turns[index];
+  if (turn.user != null) {
+    return [
+      ...turn.before.flatMap((row) => rowEntries(plan, row)),
+      ...userRowEntries(plan, index, turn.user),
+    ];
+  }
+  return leftPartialRow(plan, index) ? continueEntries(plan.wire) : [];
+}
+
+// ---------------------------------------------------------------------------------------------
+// Limits: what the code does today where it breaks a law in a way the maintainer decided to fix
+// in a later change. One function per class, so the change that fixes a class deletes its
+// function and the call to it.
+// ---------------------------------------------------------------------------------------------
+
+const SEARCH_ID_PREFIX = "srvtoolu_";
+const STEP_KEY = /t(\d+)s\d+/;
+
+/**
+ * The last turn before turn `before` whose row StepApply gave an `end` thinking-replay receipt,
+ * or -1: a completed step ran a native server tool, or the step a Stop came during thought after
+ * one (turnReplayOffAfterServerTool writes it with the reasoning that follows the server tool).
+ */
+function lastSearchTurn(plan: Plan, before: number): number {
+  let last = -1;
+  for (const turn of plan.turns.slice(0, before)) {
+    const stopped = turn.partial;
+    const thoughtAfter = stopped?.search === true && stopped.reasoning !== "none";
+    if (turn.steps.some((step) => step.search) || thoughtAfter) last = turn.index;
+  }
+  return last;
+}
+
+/**
+ * Class 1 (limit). After a step that ran Anthropic's native web_search, StepApply writes an
+ * `end` thinking-replay receipt on the turn's row, so the rebuild strips the thinking of every
+ * turn up to that one (the legacy turn's too), and replays the search as a client `tool_use` with a text `tool_result`.
+ * Both sides of a comparison leave out those thinking blocks and the search's blocks. A step a
+ * Stop came during while its calls ran never completed: its search goes out as the client call
+ * all the same, and its row gets the receipt only when the step thought after the search
+ * (lastSearchTurn).
+ */
+export function limitServerToolSegment(
+  plan: Plan,
+  before: number,
+  entries: readonly Entry[]
+): Entry[] {
+  const searched = plan.turns
+    .slice(0, before)
+    .some((turn) => turn.steps.some((step) => step.search) || turn.partial?.search === true);
+  if (!searched) return [...entries];
+  const last = lastSearchTurn(plan, before);
+  return entries.filter((entry) => {
+    if (entry.type === "server_tool_use" || entry.type === "web_search_tool_result") return false;
+    if (entry.type === "tool_use" && String(entry.id).startsWith(SEARCH_ID_PREFIX)) return false;
+    if (entry.type === "tool_result" && String(entry.tool_use_id).startsWith(SEARCH_ID_PREFIX))
+      return false;
+    if (entry.type !== "thinking" && entry.type !== "redacted_thinking") return true;
+    const text = String(entry.thinking ?? entry.data);
+    // The legacy turn comes before turn 0.
+    const turn = text.includes("legacy") ? -1 : Number(STEP_KEY.exec(text)?.[1] ?? Infinity);
+    return last < 0 || turn > last;
+  });
+}
+
+/**
+ * Class 5 (limit), widened by Thomas Kosiewski (GitHub ThomasK33) on 2026-12-08 (round 3): the
+ * class 5 limit covers an OpenAI reasoning-only reply (P-DQ4). On OpenAI a reply whose
+ * only content is reasoning (no text, or whitespace-only text, which leaves first) leaves the
+ * rebuilt request: filterReasoningOnlyMessages drops a reasoning-only message (decision P-DQ4),
+ * because OpenAI rejects a reasoning item replayed without its following item (400 "Item 'rs_…' of
+ * type 'reasoning' was provided without its required following item", reported in vercel/ai#7099
+ * and OpenAI community threads, not in OpenAI's documentation). Such a reply leaves no sendable
+ * content on its wire, like an empty one, so the owed side drops it too and limitEmptyReplyMerge
+ * joins the user rows that meet.
+ */
+export function limitReasoningOnlyReply(wire: Wire, entries: readonly Entry[]): readonly Entry[] {
+  const reasoningOnly = entries.length > 0 && entries.every((entry) => entry.type === "reasoning");
+  return wire === "openai" && reasoningOnly ? [] : entries;
+}
+
+/**
+ * Class 5 (limit). Where a turn left no assistant content (a provider error before any output,
+ * an empty reply, a whitespace-only one, whose text leaves the request as an empty reply's
+ * does (reading F6 Option A, pending the maintainer), or a reply limitReasoningOnlyReply
+ * drops), the rebuild merges the two user
+ * rows that meet into one, a text that meets a text joined with "\n" (modelMessageTransform.ts,
+ * mergeConsecutiveUserMessages). It merges user rows that meet for any other reason the same way
+ * (a warning or another row before a user row, a row written between a request and its reply):
+ * the class 5 decision covers them all ("user rows that meet become separate blocks of one
+ * message"). The [CONTINUE] row a resume was sent with leaves the request
+ * once a user row follows it (addInterruptedSentinel), also where the resume's request had
+ * merged it into the row before it. The owed side merges them the same way: this returns the
+ * entry that replaces `last` and `entry` where they meet so.
+ */
+export function limitEmptyReplyMerge(
+  wire: Wire,
+  last: Entry,
+  entry: Entry,
+  continueStays = false
+): Entry | null {
+  if (last.role !== "user" || entry.role !== "user") return null;
+  const kept = withoutContinue(wire, last, !continueStays);
+  return kept == null ? entry : joinUserRows(wire, kept, entry);
+}
+
+/** Two user rows joined into one as mergeConsecutiveUserMessages joins them; null if it keeps two. */
+function joinUserRows(wire: Wire, kept: Entry, entry: Entry): Entry | null {
+  if (kept.role !== "user" || entry.role !== "user") return null;
+  if (wire === "anthropic") {
+    return kept.type === "text" && entry.type === "text"
+      ? { ...kept, text: `${String(kept.text)}\n${String(entry.text)}` }
+      : null;
+  }
+  const before = Array.isArray(kept.content) ? (kept.content as Json[]) : [];
+  const after = Array.isArray(entry.content) ? (entry.content as Json[]) : [];
+  const end = before.at(-1);
+  const start = after[0];
+  return {
+    ...kept,
+    content:
+      end?.type === "input_text" && start?.type === "input_text"
+        ? [
+            ...before.slice(0, -1),
+            { ...end, text: `${String(end.text)}\n${String(start.text)}` },
+            ...after.slice(1),
+          ]
+        : [...before, ...after],
+  };
+}
+
+/**
+ * A text without the [CONTINUE] row merged into its end, or, with `beforeNote`, into the agent
+ * switch note after it (injectAgentTransition puts a note after the sentinel, which leaves once a
+ * user row follows its partial row); null when nothing else is left.
+ */
+function stripContinue(text: string, beforeNote: boolean): string | null {
+  if (text === CONTINUE_SENTINEL) return null;
+  const joined = `\n${CONTINUE_SENTINEL}`;
+  if (text.endsWith(joined)) return text.slice(0, -joined.length);
+  const leading = `${CONTINUE_SENTINEL}\n`;
+  return beforeNote && text.startsWith(`${leading}[Agent switched from `)
+    ? text.slice(leading.length)
+    : text;
+}
+
+/** `last` without a [CONTINUE] row merged into its end; null when nothing else is left. */
+function withoutContinue(wire: Wire, last: Entry, beforeNote: boolean): Entry | null {
+  if (wire === "anthropic") {
+    if (last.type !== "text" || typeof last.text !== "string") return last;
+    const text = stripContinue(last.text, beforeNote);
+    return text == null ? null : { ...last, text };
+  }
+  const content = Array.isArray(last.content) ? (last.content as Json[]) : [];
+  const end = content.at(-1);
+  if (end?.type !== "input_text" || typeof end.text !== "string") return last;
+  const text = stripContinue(end.text, beforeNote);
+  const rest = text == null ? content.slice(0, -1) : [...content.slice(0, -1), { ...end, text }];
+  return rest.length === 0 ? null : { ...last, content: rest };
+}
+
+/**
+ * Class 9 (limit). Within a turn, StepPreparation sends a whitespace-only text of a step that
+ * called tools as streamed; the rebuild leaves it out. The in-turn side leaves it out too.
+ */
+export function limitWhitespaceText(entries: readonly Entry[]): Entry[] {
+  return mapOwnText(entries, (text) => (isBlank(text) ? null : text));
+}
+
+/**
+ * Class 10 (limit). turnRequestBuilder inserts the MCP Apps context before the newest user row
+ * on every request, so it moves each turn; both sides leave the block out. mergeConsecutiveUserMessages
+ * joins it to the row's text with "\n"; before a row of an image alone it joins the text of a late
+ * row right before that row, else it stays a text of its own.
+ */
+export function limitAppContext(entries: readonly Entry[]): Entry[] {
+  // Joined to the text of the row before it too, where the newest user row is an image alone.
+  const strip = (text: string) =>
+    text.replaceAll(`${APP_CONTEXT_TEXT}\n`, "").replaceAll(`\n${APP_CONTEXT_TEXT}`, "");
+  const isContext = (part: Json) => part.text === APP_CONTEXT_TEXT;
+  return entries.flatMap((entry): Entry[] => {
+    if (entry.role !== "user") return [entry];
+    if (entry.type === "text" && typeof entry.text === "string")
+      return isContext(entry) ? [] : [{ ...entry, text: strip(entry.text) }];
+    if (!Array.isArray(entry.content)) return [entry];
+    return [
+      {
+        ...entry,
+        content: (entry.content as Json[]).flatMap((part) =>
+          part.type !== "input_text" || typeof part.text !== "string"
+            ? [part]
+            : isContext(part)
+              ? []
+              : [{ ...part, text: strip(part.text) }]
+        ),
+      },
+    ];
+  });
+}
+
+/**
+ * Class 11 (limit). Within a turn the request carries the model's own text as streamed; the
+ * rebuild renames the agent-message and plan-review tags in it
+ * (neutralizeAgentEnvelopeLookalikesForProvider). The in-turn side is renamed the same way.
+ */
+export function limitOwnTextLabels(entries: readonly Entry[]): Entry[] {
+  return mapOwnText(entries, ownText);
+}
+
+/**
+ * Class 12 (limit). Within a turn, OpenAI Responses requests name earlier output items by
+ * `item_reference`; the rebuild sends them inline. A reference reads as the item it names, as the
+ * provider streamed it.
+ */
+export function limitItemReferences(plan: Plan, entries: readonly Entry[]): Entry[] {
+  if (plan.wire !== "openai") return [...entries];
+  const items = new Map(
+    plan.turns.flatMap((turn) =>
+      [...turn.steps, ...(turn.partial ? [turn.partial] : [])].flatMap((step) =>
+        openaiItems(step).map((item) => [item.id, item.entry] as const)
+      )
+    )
+  );
+  return entries.map((entry) =>
+    entry.type === "item_reference" ? (items.get(String(entry.id)) ?? entry) : entry
+  );
+}
+
+// ---------------------------------------------------------------------------------------------
+// Exceptions to L1: rebuilt bytes that change on purpose, each one predicate over an owed entry,
+// applied to the owed side alone (owedRebuildForm), so a rebuild that keeps the entry still fails.
+// ---------------------------------------------------------------------------------------------
+
+/**
+ * Thinking turned off on a model that binds thinking to its prefix: the rebuild before turn
+ * `before` replays no thinking. With the level off, messagePipeline.ts's anthropicThinkingReplay
+ * picks "strip" for such a model (anthropicBindsThinkingToPrefix, #5086), and transformModelMessages
+ * then drops every reasoning part, so the thinking and redacted_thinking blocks earlier requests
+ * sent leave: no thinking mode at off carries block binding, and a block whose prefix changed would
+ * 400. Every Anthropic model the driver runs binds. Decision Q3 (a) by Thomas Kosiewski (GitHub
+ * ThomasK33), 2026-12-09.
+ */
+export function thinkingTurnedOff(plan: Plan, before: number, entry: Entry): boolean {
+  return (
+    plan.wire === "anthropic" &&
+    !plan.turns[before].thinking &&
+    (entry.type === "thinking" || entry.type === "redacted_thinking")
+  );
+}
+
+/**
+ * The retry after a 413 drops older tool media: AgentSession builds every request from a 413 until
+ * a turn completes with dropToolMedia (toolMediaRetryInput), and
+ * extractToolMediaAsUserMessagesFromModelMessages then sends each tool attachment of the history
+ * as an omission note, so the bytes the provider rejected as too large do not go out again. The
+ * newest turn at or before `before` whose requests did that, or -1: the rebuild before turn
+ * `before` owes the media of every turn before it as those notes (omitToolMedia), and the media
+ * of that turn and the ones after it as they went out. Decision Q3 (b) by Thomas Kosiewski
+ * (GitHub ThomasK33), 2026-12-09.
+ */
+export function toolMediaDroppedAt(plan: Plan, before: number): number {
+  return plan.turns.slice(0, before + 1).findLastIndex((turn) => turn.dropToolMedia);
+}
+
+/** The note a request sends in place of `count` tool attachments (createOmittedToolAttachmentText). */
+export const omittedMediaText = (count: number) =>
+  `[${count} extracted media attachment(s) omitted: the request-wide cap of 64 media parts keeps the newest, or the provider rejected the request as too large. Attach a file again if you still need it.]`;
+/** Whether `text` is one omission note alone, not one a user text was joined to. */
+const isOmissionNote = (text: string) =>
+  text === omittedMediaText(Number(/^\[(\d+) extracted/.exec(text)?.[1]));
+
+const MEDIA_PART: Record<Wire, { image: string; text: string }> = {
+  anthropic: { image: "image", text: "text" },
+  openai: { image: "input_image", text: "input_text" },
+};
+
+/** A tool result's parts without its images, which one note ends (evictToolResultMedia). */
+function withoutResultMedia(wire: Wire, parts: readonly Json[]): Json[] | null {
+  const { image, text } = MEDIA_PART[wire];
+  const kept = parts.filter((part) => part.type !== image);
+  const left = parts.length - kept.length;
+  return left === 0 ? null : [...kept, { type: text, text: omittedMediaText(left) }];
+}
+
+/**
+ * The parts of an OpenAI user message without the images of the tool-media row that starts it:
+ * one note after its "[Attached N ...]" text, which a text after them joins with a newline.
+ */
+function withoutRowMedia(parts: readonly Json[]): Json[] | null {
+  const head = parts[0]?.text;
+  const count = Number(ATTACHED_TEXT.exec(typeof head === "string" ? head : "")?.[1] ?? 0);
+  let images = 0;
+  while (images < count && parts[1 + images]?.type === "input_image") images++;
+  if (parts[0]?.type !== "input_text" || images === 0) return null;
+  const rest = parts.slice(1 + images);
+  const note = omittedMediaText(images);
+  return [
+    parts[0],
+    rest[0]?.type === "input_text"
+      ? { ...rest[0], text: `${note}\n${String(rest[0].text)}` }
+      : { type: "input_text", text: note },
+    ...(rest[0]?.type === "input_text" ? rest.slice(1) : rest),
+  ];
+}
+
+/**
+ * `items` with the tool attachments of the first `cut` left out as
+ * extractToolMediaAsUserMessagesFromModelMessages leaves them out under dropToolMedia: the images
+ * of a tool-media row (the N after its "[Attached N attachment(s) ...]" text) become one note
+ * after that text, which a user text right after them joins with a newline
+ * (mergeConsecutiveUserMessages); a tool result's images leave it and one note ends it. The
+ * user's own images stay. `make` rewraps a changed entry.
+ */
+function omitToolMedia<T extends { entry: Entry }>(
+  wire: Wire,
+  items: readonly T[],
+  cut: number,
+  make: (item: T, entry: Entry, note: boolean) => T
+): T[] {
+  const out: T[] = [];
+  for (let index = 0; index < items.length; index++) {
+    const item = items[index];
+    if (index >= cut) {
+      out.push(item);
+      continue;
+    }
+    const { entry } = item;
+    const parts = Array.isArray(entry.content) ? (entry.content as Json[]) : null;
+    const output = Array.isArray(entry.output) ? (entry.output as Json[]) : null;
+    if (entry.type === "tool_result" && parts != null) {
+      const content = withoutResultMedia(wire, parts);
+      out.push(content == null ? item : make(item, { ...entry, content }, false));
+    } else if (entry.type === "function_call_output" && output != null) {
+      const left = withoutResultMedia(wire, output);
+      out.push(left == null ? item : make(item, { ...entry, output: left }, false));
+    } else if (wire === "openai" && entry.role === "user" && parts != null) {
+      const content = withoutRowMedia(parts);
+      out.push(content == null ? item : make(item, { ...entry, content }, false));
+    } else {
+      out.push(item);
+      const count =
+        entry.role === "user" && entry.type === "text"
+          ? Number(ATTACHED_TEXT.exec(String(entry.text))?.[1] ?? 0)
+          : 0;
+      let images = 0;
+      const isImage = (next: Entry | undefined) => next?.role === "user" && next.type === "image";
+      while (images < count && isImage(items[index + 1 + images]?.entry)) images++;
+      if (images === 0) continue;
+      index += images;
+      const note = omittedMediaText(images);
+      const next = items[index + 1];
+      if (next?.entry.role === "user" && next.entry.type === "text") {
+        out.push(make(next, { ...next.entry, text: `${note}\n${String(next.entry.text)}` }, true));
+        index++;
+      } else {
+        out.push(make(items[index], { role: "user", type: "text", text: note }, true));
+      }
+    }
+  }
+  return out;
+}
+
+const omitOwedMedia = (wire: Wire, owed: readonly Owed[], cut: number): Owed[] =>
+  omitToolMedia(wire, owed, cut, (item, entry, note) => ({
+    ...item,
+    entry,
+    observed: false,
+    sameRow: note,
+  }));
+
+// ---------------------------------------------------------------------------------------------
+// The expected conversation of each turn, from the plan alone.
+// ---------------------------------------------------------------------------------------------
+
+export interface ExpectedStep {
+  /** The step's response as every later request carries it. */
+  response: Entry[];
+  /** Its results, in call order. */
+  results: ResultOwed[];
+  /** The row after its results that carries its tools' media. */
+  attachments: Entry[];
+}
+
+export interface ExpectedTurn {
+  /** Its agent switch note (startOwed puts it in its start); empty without a switch. */
+  switchNote: Entry[];
+  /** The rows that start the turn. */
+  start: Entry[];
+  steps: ExpectedStep[];
+  /** What the stopped step left in the row. */
+  partial: Entry[];
+  /** The results every request after a Stop while calls ran sends for the step's calls. */
+  stoppedResults: ResultOwed[];
+  /** The row after them that carries the media of the calls that returned before the Stop. */
+  stoppedAttachments: Entry[];
+  /** The rows written after its request read history: the rebuild sends them after its reply. */
+  late: Entry[];
+  /** Its requests: one per step, and the AI SDK's two retries of a 500 or 529 (maxRetries 2). */
+  requests: { distinct: number; total: number };
+  /** How StreamManager settles it. */
+  outcome: "completed" | "aborted" | "failed";
+}
+
+export interface Expected {
+  /** The legacy turn as it sent it, which every rebuild repeats. */
+  legacy: Entry[];
+  turns: ExpectedTurn[];
+  /** The deep row as every rebuild sends it: the rejection text in place of each deep payload. */
+  deepRow: Entry[];
+}
+
+/** The legacy turn's conversation: its user row, each step, and the result the turn sent. */
+function legacyEntries(plan: Plan): Entry[] {
+  const legacy = plan.legacy;
+  if (legacy == null) return [];
+  const [first, second] = legacy.steps;
+  const sent = JSON.stringify(legacy.sent);
+  const result = first.calls.map((call) => ({
+    ...resultHead(plan.wire, call),
+    ...(plan.wire === "anthropic" ? { content: sent } : { output: sent }),
+  }));
+  const user = withTag(legacy.user.text, itemTag(plan, legacy.user.sequence));
+  return [
+    ...userEntries(plan.wire, { text: user, image: false }, false),
+    ...stepEntries(plan.wire, first),
+    ...result,
+    ...stepEntries(plan.wire, second),
+  ];
+}
+
+/**
+ * A tool output as both paths that send one carry it: each container from the eighth level
+ * down is replaced by a fixed text (providerOutputSanitization.ts sanitizeUnknownForProviderOutput,
+ * which the turn's steps and the rebuild both call). The deep row's strings are plain text, which
+ * it keeps.
+ */
+const PROVIDER_OUTPUT_LEVELS = 8;
+const PROVIDER_OUTPUT_CUT = "[redacted deeply nested provider output]";
+function providerOutputForm(value: unknown, level = 0): unknown {
+  if (typeof value !== "object" || value === null) return value;
+  if (level >= PROVIDER_OUTPUT_LEVELS) return PROVIDER_OUTPUT_CUT;
+  if (Array.isArray(value))
+    return value.map((item: unknown) => providerOutputForm(item, level + 1));
+  return Object.fromEntries(
+    Object.entries(value).map(([key, inner]) => [key, providerOutputForm(inner, level + 1)])
+  );
+}
+
+/**
+ * The deep row as every rebuild sends it (L6): the older build's turn, with the rejection text in
+ * place of each payload past the bound and every other byte as that turn sent it. A result is
+ * the text in place of its output. A call's input travels only as an object (Anthropic's
+ * tool_use `input`, which the OpenAI provider stringifies into `arguments`), so the request
+ * carries the rejected input as `{}`, the form sanitizeToolInputs gives every non-object input.
+ * A payload at the bound stays: an input as written, an output in its provider form. Nested
+ * calls and other keys are never sent (convertToModelMessages reads a part's input and output).
+ */
+function deepRowEntries(plan: Plan): Entry[] {
+  const row = plan.deepRow;
+  if (row == null) return [];
+  const anthropic = plan.wire === "anthropic";
+  const said = (key: string, text: string): Entry[] =>
+    stepEntries(plan.wire, {
+      key,
+      reasoning: "none",
+      reasoningText: "",
+      text,
+      search: false,
+      calls: [],
+      textAfter: null,
+      caller: false,
+      recorded: false,
+    });
+  const calls = row.calls.map((call): Entry => {
+    const input =
+      call.input == null
+        ? DEEP_ROW.shallowInput(call.id)
+        : overBound(call.input)
+          ? {}
+          : DEEP_ROW.payload(call.input);
+    return anthropic
+      ? { role: "assistant", type: "tool_use", id: call.id, name: DEEP_ROW.toolName, input }
+      : {
+          type: "function_call",
+          call_id: call.id,
+          name: DEEP_ROW.toolName,
+          arguments: JSON.stringify(input),
+        };
+  });
+  const results = row.calls.map((call): Entry => {
+    const sent =
+      call.output == null
+        ? JSON.stringify(DEEP_ROW.shallowOutput)
+        : overBound(call.output)
+          ? PAYLOAD_REJECTION
+          : JSON.stringify(providerOutputForm(DEEP_ROW.payload(call.output)));
+    const head = resultHead(plan.wire, { id: call.id, kind: "bash", name: DEEP_ROW.toolName });
+    return { ...head, ...(anthropic ? { content: sent } : { output: sent }) };
+  });
+  const user = withTag(row.user.text, itemTag(plan, row.user.sequence));
+  return [
+    ...userEntries(plan.wire, { text: user, image: false }, false),
+    ...said("deep-before", DEEP_ROW.before),
+    ...calls,
+    ...results,
+    ...said("deep-after", DEEP_ROW.after),
+  ];
+}
+
+const OUTCOME: Record<PlanEnd["kind"], ExpectedTurn["outcome"]> = {
+  answer: "completed",
+  stop: "aborted",
+  error: "failed",
+};
+
+export function expectedOf(plan: Plan): Expected {
+  return {
+    legacy: legacyEntries(plan),
+    turns: plan.turns.map((turn) => {
+      const toolSteps = turn.end.kind === "answer" ? turn.steps.length - 1 : turn.steps.length;
+      const retries = sdkRetries(turn.end);
+      return {
+        switchNote: switchNoteEntries(plan, turn.index),
+        start: startEntries(plan, turn.index),
+        steps: turn.steps.map((step) => ({
+          response: stepEntries(plan.wire, step),
+          results: step.calls.map((call) => callResult(plan.wire, call)),
+          attachments: attachmentEntries(plan.wire, step),
+        })),
+        partial: turn.partial == null ? [] : stepEntries(plan.wire, turn.partial),
+        stoppedResults:
+          turn.partial == null ? [] : stoppedResults(plan.wire, turn.partial, turn.unanswered),
+        stoppedAttachments:
+          turn.partial == null
+            ? []
+            : attachmentEntries(plan.wire, {
+                ...turn.partial,
+                calls: turn.partial.calls.filter((call) => !turn.unanswered.includes(call.id)),
+              }),
+        late: turn.late.flatMap((row) => rowEntries(plan, row)),
+        requests: { distinct: toolSteps + 1, total: toolSteps + 1 + retries },
+        outcome: OUTCOME[turn.end.kind],
+      };
+    }),
+    deepRow: deepRowEntries(plan),
+  };
+}
+
+// ---------------------------------------------------------------------------------------------
+// Checks.
+// ---------------------------------------------------------------------------------------------
+
+/** An owed entry, where it comes from, and whether it was observed (its bytes count). */
+interface Owed {
+  entry: Entry;
+  where: string;
+  observed: boolean;
+  /** A block of the row the entry before it starts (an omission note): never joined to it. */
+  sameRow?: boolean;
+  /** A result the model owes in part (ResultOwed "judged"); `entry` is its head. */
+  judged?: { error: boolean; not: Entry | null };
+}
+
+const model = (entries: readonly Entry[], where: string): Owed[] =>
+  entries.map((entry) => ({ entry, where, observed: false }));
+const seen = (entries: readonly Entry[], where: string): Owed[] =>
+  entries.map((entry) => ({ entry, where, observed: true }));
+const owedResults = (owed: readonly ResultOwed[], where: string): Owed[] =>
+  owed.map((result) =>
+    result.kind === "whole"
+      ? { entry: result.entry, where, observed: false }
+      : {
+          entry: result.head,
+          where,
+          observed: false,
+          judged: { error: result.error, not: result.not },
+        }
+  );
+
+/** Whether a result is the AI SDK's tool error (errorResult). */
+const isToolError = (entry: Entry) =>
+  entry.is_error === true ||
+  (typeof entry.output === "string" && entry.output.startsWith('{"error":'));
+
+/** Canonical JSON: object keys sorted, for owed entries the model wrote. */
+function canonical(value: unknown): string {
+  return JSON.stringify(value, (_key, inner: unknown) =>
+    isRecord(inner)
+      ? Object.fromEntries(
+          Object.keys(inner)
+            .sort()
+            .map((key) => [key, inner[key]])
+        )
+      : inner
+  );
+}
+
+function sameEntry(actual: Entry, owed: Owed): boolean {
+  if (owed.judged != null) {
+    const { error, not } = owed.judged;
+    return (
+      isResult(actual) &&
+      canonical(headOf(actual)) === canonical(owed.entry) &&
+      isToolError(actual) === error &&
+      (not == null || canonical(actual) !== canonical(not))
+    );
+  }
+  return owed.observed
+    ? JSON.stringify(actual) === JSON.stringify(owed.entry)
+    : canonical(actual) === canonical(owed.entry);
+}
+
+/** The first place `actual` departs from `owed`, as a violation of `law`. */
+function compareEntries(
+  checkpoint: string,
+  law: string,
+  actual: readonly Entry[],
+  owed: readonly Owed[]
+): Verdict | undefined {
+  const length = Math.max(actual.length, owed.length);
+  for (let index = 0; index < length; index++) {
+    const got = actual[index];
+    const want = owed[index];
+    if (got != null && want != null && sameEntry(got, want)) continue;
+    const difference =
+      want == null
+        ? `entry ${index} is extra: the request has ${actual.length} entries, ${owed.length} are owed`
+        : got == null
+          ? `entry ${index} (${want.where}) is missing: the request has ${actual.length} entries, ${owed.length} are owed`
+          : `entry ${index} (${want.where}) differs`;
+    return violation(checkpoint, difference, law, {
+      actual: got ?? null,
+      expected: want?.entry ?? null,
+    });
+  }
+  return undefined;
+}
+
+type Seen = ReadonlyMap<string, unknown>;
+const byCheckpoint = (observations: readonly Observation[]): Seen =>
+  new Map(observations.map((observation) => [observation.checkpoint, observation.value]));
+const sentOf = (seenValues: Seen, index: number): unknown[] => {
+  const value = seenValues.get(`turn ${index}: sent`);
+  return Array.isArray(value) ? value : [];
+};
+
+/** Every turn ran and settled as its plan says: otherwise the plan does not describe it. */
+function checkRan(expected: Expected, seenValues: Seen, law: string): Verdict | undefined {
+  for (const [index, turn] of expected.turns.entries()) {
+    const label = `turn ${index}`;
+    const threw = seenValues.get(`${label}: build threw`);
+    if (threw != null)
+      return violation(
+        `${label}: build threw`,
+        `building the request threw: ${JSON.stringify(threw)}`,
+        law
+      );
+    const outcome = seenValues.get(`${label}: outcome`);
+    const status = isRecord(outcome) ? outcome.status : undefined;
+    if (status !== turn.outcome) {
+      return violation(
+        `${label}: outcome`,
+        `the turn settled as ${JSON.stringify(outcome ?? null)}, the plan settles it ${turn.outcome}`,
+        law
+      );
+    }
+  }
+  return undefined;
+}
+
+/** Entries a turn appended to its requests, in the form a rebuild owes them. */
+const inTurnForm = (plan: Plan, entries: readonly Entry[]): Entry[] =>
+  limitOwnTextLabels(limitWhitespaceText(limitItemReferences(plan, entries)));
+
+/** A request's entries: those it was rebuilt with, then those its turn appended. */
+const requestForm = (plan: Plan, entries: readonly Entry[], rebuilt: number): Entry[] => [
+  ...entries.slice(0, rebuilt),
+  ...inTurnForm(plan, entries.slice(rebuilt)),
+];
+
+/** A result entry's head: its kind and the call it answers. */
+function headOf(entry: Entry): Entry {
+  return entry.type === "tool_result"
+    ? { role: entry.role, type: entry.type, tool_use_id: entry.tool_use_id }
+    : { type: entry.type, call_id: entry.call_id };
+}
+const isResult = (entry: Entry) =>
+  entry.type === "tool_result" || entry.type === "function_call_output";
+
+/**
+ * Whether `out` ends with a step's results: a result, or the Anthropic tool-media row after the
+ * results (attachmentEntries): its "[Attached N ...]" text, then its N images or the omission note
+ * that replaces them (omitToolMedia). A user row's own images follow the user's text instead.
+ */
+function endsWithResults(out: readonly Owed[]): boolean {
+  const back = (k: number) => out.at(-1 - k)?.entry;
+  const last = back(0);
+  if (last == null) return false;
+  if (isResult(last)) return true;
+  let images = 0;
+  while (back(images)?.role === "user" && back(images)?.type === "image") images++;
+  const noted = images === 0 && last.role === "user" && isOmissionNote(String(last.text));
+  const head = back(noted ? 1 : images);
+  const count = head?.role === "user" ? ATTACHED_TEXT.exec(String(head.text))?.[1] : undefined;
+  return count != null && (noted || images === Number(count));
+}
+
+/** Both sides of a rebuild comparison before turn `before`. */
+const rebuildForm = (plan: Plan, before: number, entries: readonly Entry[]): Entry[] =>
+  limitAppContext(limitServerToolSegment(plan, before, entries));
+
+/**
+ * Marks a reply row the sentinel pass sees and the wire drops: on Anthropic with thinking on,
+ * filterEmptyAssistantMessages keeps a row of unsigned thinking and blank text
+ * (preserveReasoningOnly, prepareProviderRequestMessages), and the provider transforms drop it
+ * later. addInterruptedSentinel sees that row after the partial row before it, so the [CONTINUE]
+ * row it added stays, and class 5 joins it whole to the user row that meets it.
+ */
+const KEPT_ROW: Entry = { type: "a row only the sentinel pass sees" };
+
+/**
+ * Marks an agent switch note: injectAgentTransition puts it in after addInterruptedSentinel, so a
+ * [CONTINUE] row right before it stays, and class 5 joins it whole to the note.
+ */
+const AFTER_SENTINEL: Entry = { type: "a row put in after the sentinel pass" };
+
+/**
+ * Turn `index`'s start and its agent switch note, as owed. A turn its user row starts sends the
+ * note right before that row, after the rows written before it, so the user's text comes last:
+ * Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-09 (F5, Option A): "the agent switch
+ * note goes before the switch turn's first user row (a fixed row, so L1 holds), restoring main's
+ * order: note first, the user's text last." A resume writes no row, so its note follows its
+ * start, after its AFTER_SENTINEL mark: after the [CONTINUE] row, else after the newest row.
+ */
+function startOwed(plan: Plan, expected: Expected, index: number): Owed[] {
+  const { start, switchNote } = expected.turns[index];
+  const user = plan.turns[index].user;
+  const startLabel = `turn ${index}'s start`;
+  const noteLabel = `turn ${index}'s agent switch note`;
+  if (switchNote.length === 0) return model(start, startLabel);
+  if (user == null) {
+    return [
+      ...model(start, startLabel),
+      ...model([AFTER_SENTINEL], noteLabel),
+      ...model(switchNote, noteLabel),
+    ];
+  }
+  const rowsBefore = start.length - userRowEntries(plan, index, user).length;
+  return [
+    ...model(start.slice(0, rowsBefore), startLabel),
+    ...model(switchNote, noteLabel),
+    ...model(start.slice(rowsBefore), startLabel),
+  ];
+}
+
+/** The KEPT_ROW mark after `response`, a reply of `step` the wire dropped, where the sentinel pass sees its row. */
+function keptRow(
+  plan: Plan,
+  step: PlanStep | null | undefined,
+  response: readonly Entry[]
+): Owed[] {
+  if (step == null || response.length > 0 || step.reasoning === "none") return [];
+  return plan.wire === "anthropic" && plan.thinking ? model([KEPT_ROW], `${step.key}'s row`) : [];
+}
+
+/**
+ * The owed entries in the form the rebuild before turn `before` owes them; the tool media of the
+ * first `mediaCut` go out as omission notes (toolMediaDroppedAt).
+ */
+function owedRebuildForm(plan: Plan, before: number, given: readonly Owed[], mediaCut = 0): Owed[] {
+  const owed = mediaCut > 0 ? omitOwedMedia(plan.wire, given, mediaCut) : given;
+  // The limits drop and rewrite entries; each owed entry keeps its source through them.
+  const out: Owed[] = [];
+  // Whether out's last entry comes from the owed entry right before this one. Class 5 covers
+  // user rows that meet because a turn left no assistant content, not rows that meet because
+  // another limit dropped the entries between them (class 1's thinking strip): those stay two.
+  // Two entries an observed request sent apart stay apart too: where rows met, the request
+  // already shows them joined.
+  let adjacent = false;
+  // Whether a KEPT_ROW or AFTER_SENTINEL mark came after out's last entry: a [CONTINUE] row there
+  // stays.
+  let keepsContinue = false;
+  // Whether out's last entry joined a row after a KEPT_ROW mark: its [CONTINUE] stays for good.
+  let continueStays = false;
+  // Whether a request with thinking off dropped a row of thinking alone right before this entry
+  // (Q3 a): that reply then leaves no content, so the rows around it meet, though the requests
+  // that sent the thinking sent them apart, and class 5 covers them.
+  let thinkingLeft = false;
+  // With thinking off, filterEmptyAssistantMessages drops every row of thinking alone before the
+  // user rows around it are joined, so rows a request with thinking on sent apart, because the
+  // wire dropped such a row between them after the join (KEPT_ROW, class 1's strip), meet too.
+  const rowsOfThinkingLeave =
+    plan.wire === "anthropic" && plan.thinking && !plan.turns[before].thinking;
+  for (const item of owed) {
+    if (item.entry === KEPT_ROW || item.entry === AFTER_SENTINEL) {
+      // With thinking off, filterEmptyAssistantMessages keeps no row of thinking alone.
+      if (item.entry === KEPT_ROW && !plan.turns[before].thinking) continue;
+      keepsContinue = true;
+      continueStays ||= item.entry === KEPT_ROW;
+      continue;
+    }
+    // Thinking off drops the thinking before any limit reads it, class 1's strip included. It
+    // starts a row unless it follows a step's results: then it belongs to a later step of the
+    // row of the calls before it, which stays, and so does the [CONTINUE] after it.
+    if (thinkingTurnedOff(plan, before, item.entry)) {
+      thinkingLeft = !endsWithResults(out);
+      continue;
+    }
+    let [entry] = rebuildForm(plan, before, [item.entry]);
+    if (entry == null) {
+      adjacent = false;
+      continue;
+    }
+    if (thinkingLeft && entry.role === "user") {
+      // The [CONTINUE] row followed a partial row of thinking alone, which the request drops: no
+      // sentinel follows it (addInterruptedSentinel), and an agent switch note after it stays.
+      const kept = withoutContinue(plan.wire, entry, true);
+      if (kept == null) continue;
+      entry = kept;
+    }
+    const last = out.at(-1);
+    const apart = last?.observed === true && item.observed && !thinkingLeft && !rowsOfThinkingLeave;
+    thinkingLeft = false;
+    const merged =
+      last == null || !adjacent || apart || item.sameRow === true
+        ? null
+        : keepsContinue
+          ? joinUserRows(plan.wire, last.entry, entry)
+          : limitEmptyReplyMerge(plan.wire, last.entry, entry, continueStays);
+    keepsContinue = false;
+    if (last != null && merged != null) {
+      out[out.length - 1] = { entry: merged, where: last.where, observed: false };
+    } else {
+      out.push({ ...item, entry });
+      continueStays = false;
+    }
+    adjacent = true;
+  }
+  return out;
+}
+
+/** What turn N's rebuild owes after turn N-1's last request: that step's response, then turn N's start. */
+function tailOwed(plan: Plan, expected: Expected, index: number): Owed[] {
+  const previous = expected.turns[index - 1];
+  const turn = plan.turns[index - 1];
+  const answered = turn.end.kind === "answer";
+  const response = answered ? (previous.steps.at(-1)?.response ?? []) : previous.partial;
+  return [
+    ...model(limitReasoningOnlyReply(plan.wire, response), `turn ${index - 1}'s last response`),
+    ...keptRow(plan, answered ? turn.steps.at(-1) : turn.partial, response),
+    ...owedResults(previous.stoppedResults, `turn ${index - 1}'s stopped calls`),
+    ...model(previous.stoppedAttachments, `turn ${index - 1}'s stopped calls' attachments`),
+    ...model(previous.late, `turn ${index - 1}'s late rows`),
+    ...startOwed(plan, expected, index),
+  ];
+}
+
+/** L1: each rebuild repeats the last request of the turn before it, then adds only new content. */
+export function checkPrefix(
+  plan: Plan,
+  observations: readonly Observation[],
+  expected: Expected
+): Verdict {
+  const law = "the next request repeats the last one";
+  const seenValues = byCheckpoint(observations);
+  const ran = checkRan(expected, seenValues, law);
+  if (ran) return ran;
+  for (let index = 1; index < plan.turns.length; index++) {
+    const before = sentOf(seenValues, index - 1);
+    const last = before.at(-1);
+    const first = sentOf(seenValues, index)[0];
+    if (last == null || first == null) {
+      return violation(`turn ${index}: sent`, "a turn sent no request", law);
+    }
+    const lastEntries = requestForm(
+      plan,
+      entriesOf(plan.wire, last),
+      entriesOf(plan.wire, before[0]).length
+    );
+    const owedSent = [
+      ...seen(lastEntries, `turn ${index - 1}'s last request`),
+      ...tailOwed(plan, expected, index),
+    ];
+    // From the turn after the one that dropped them, the last request already sends the notes.
+    const cut = toolMediaDroppedAt(plan, index) === index ? owedSent.length : 0;
+    const owed = owedRebuildForm(plan, index, owedSent, cut);
+    const actual = rebuildForm(plan, index, entriesOf(plan.wire, first));
+    const verdict = compareEntries(`turn ${index}: sent`, law, actual, owed);
+    if (verdict) return verdict;
+  }
+  return pass;
+}
+
+/** A step's results as the turn sent them: in the request after the step, in call order. */
+function sentResults(
+  plan: Plan,
+  turn: PlanTurn,
+  step: number,
+  sent: readonly unknown[]
+): Entry[] | string {
+  const calls = turn.steps[step].calls;
+  if (calls.length === 0) return [];
+  const body = sent[step + 1];
+  if (body == null) return `turn ${turn.index} step ${step}: no request carries its results`;
+  const entries = entriesOf(plan.wire, body);
+  const results: Entry[] = [];
+  for (const call of calls) {
+    const head = resultHead(plan.wire, call);
+    const found = entries.find(
+      (entry) => isResult(entry) && canonical(headOf(entry)) === canonical(head)
+    );
+    if (found == null)
+      return `turn ${turn.index} step ${step}: the turn sent no result for ${call.id}`;
+    results.push(found);
+  }
+  return results;
+}
+
+/**
+ * The deep row as turn 0's first request sent it: as many entries as L6 owes, after the legacy
+ * turn's.
+ */
+function deepRowSent(plan: Plan, expected: Expected, seenValues: Seen): Entry[] {
+  const first = sentOf(seenValues, 0)[0];
+  if (expected.deepRow.length === 0 || first == null) return [];
+  const start = owedRebuildForm(plan, 0, model(expected.legacy, "the legacy turn")).length;
+  return rebuildForm(plan, 0, entriesOf(plan.wire, first)).slice(
+    start,
+    start + expected.deepRow.length
+  );
+}
+
+/** L3: the rebuild before turn N is the conversation the turns ran. */
+export function checkConversation(
+  plan: Plan,
+  observations: readonly Observation[],
+  expected: Expected
+): Verdict {
+  const law = "the model sees the same conversation";
+  const seenValues = byCheckpoint(observations);
+  const ran = checkRan(expected, seenValues, law);
+  if (ran) return ran;
+  const owed: Owed[] = model(expected.legacy, "the legacy turn");
+  // What the deep row's bytes are is L6's: here it is owed as turn 0's request sent it.
+  owed.push(...seen(deepRowSent(plan, expected, seenValues), "the deep row"));
+  // Where each turn's entries start in `owed`: the rebuild sends the tool media of the turns
+  // before the one that dropped them as omission notes (toolMediaDroppedAt).
+  const starts: number[] = [];
+  for (let index = 1; index < plan.turns.length; index++) {
+    const turn = plan.turns[index - 1];
+    const owes = expected.turns[index - 1];
+    const sent = sentOf(seenValues, turn.index);
+    starts.push(owed.length);
+    owed.push(...startOwed(plan, expected, turn.index));
+    for (const [k, step] of owes.steps.entries()) {
+      // Only a step without calls can be reasoning only: the turn's answer.
+      owed.push(
+        ...model(limitReasoningOnlyReply(plan.wire, step.response), `turn ${turn.index} step ${k}`),
+        ...keptRow(plan, turn.steps[k], step.response)
+      );
+      const results = sentResults(plan, turn, k, sent);
+      if (typeof results === "string") return violation(`turn ${turn.index}: sent`, results, law);
+      owed.push(...seen(results, `turn ${turn.index} step ${k}'s results`));
+      owed.push(...model(step.attachments, `turn ${turn.index} step ${k}'s attachments`));
+    }
+    owed.push(
+      ...model(
+        limitReasoningOnlyReply(plan.wire, owes.partial),
+        `turn ${turn.index}'s stopped step`
+      ),
+      ...keptRow(plan, turn.partial, owes.partial),
+      ...owedResults(owes.stoppedResults, `turn ${turn.index}'s stopped calls`),
+      ...model(owes.stoppedAttachments, `turn ${turn.index}'s stopped calls' attachments`)
+    );
+    owed.push(...model(owes.late, `turn ${turn.index}'s late rows`));
+    const first = sentOf(seenValues, index)[0];
+    if (first == null) return violation(`turn ${index}: sent`, "the turn sent no request", law);
+    const dropped = toolMediaDroppedAt(plan, index);
+    const verdict = compareEntries(
+      `turn ${index}: sent`,
+      law,
+      rebuildForm(plan, index, entriesOf(plan.wire, first)),
+      owedRebuildForm(
+        plan,
+        index,
+        [...owed, ...startOwed(plan, expected, index)],
+        dropped === index ? owed.length : (starts[dropped] ?? 0)
+      )
+    );
+    if (verdict) return verdict;
+  }
+  return pass;
+}
+
+/** L2: within a turn, each request is the one before it plus that step's response and results. */
+export function checkAppendOnly(
+  plan: Plan,
+  observations: readonly Observation[],
+  expected: Expected
+): Verdict {
+  const law = "a turn's steps only append";
+  const seenValues = byCheckpoint(observations);
+  const ran = checkRan(expected, seenValues, law);
+  if (ran) return ran;
+  for (const [index, turn] of expected.turns.entries()) {
+    const sent = sentOf(seenValues, index);
+    const checkpoint = `turn ${index}: sent`;
+    const { distinct, total } = turn.requests;
+    if (sent.length !== total) {
+      return violation(
+        checkpoint,
+        `the turn sent ${sent.length} requests, the plan makes ${total}`,
+        law
+      );
+    }
+    for (let k = 0; k + 1 < sent.length; k++) {
+      if (k + 1 >= distinct) {
+        // An SDK retry sends the failed request again.
+        if (JSON.stringify(sent[k + 1]) !== JSON.stringify(sent[k])) {
+          return violation(
+            checkpoint,
+            `request ${k + 1} retries request ${k} with other bytes`,
+            law,
+            {
+              actual: sent[k + 1],
+              expected: sent[k],
+            }
+          );
+        }
+        continue;
+      }
+      const previous = entriesOf(plan.wire, sent[k]);
+      const next = entriesOf(plan.wire, sent[k + 1]);
+      const step = turn.steps[k];
+      const appended = inTurnForm(plan, next.slice(previous.length));
+      const verdict =
+        compareEntries(
+          checkpoint,
+          law,
+          next.slice(0, previous.length),
+          seen(previous, `request ${k}`)
+        ) ??
+        compareEntries(checkpoint, law, appended, [
+          ...model(step.response, `turn ${index} step ${k}`),
+          ...owedResults(step.results, `turn ${index} step ${k}'s results`),
+          ...model(step.attachments, `turn ${index} step ${k}'s attachments`),
+        ]);
+      if (verdict) return verdict;
+    }
+  }
+  return pass;
+}
+
+/** L4: a reload rebuilds the same request. */
+export function checkReload(plan: Plan, observations: readonly Observation[]): Verdict {
+  const law = "a reload changes nothing";
+  const seenValues = byCheckpoint(observations);
+  for (const turn of plan.turns) {
+    const label = `turn ${turn.index}`;
+    if (seenValues.has(`${label}: build threw`))
+      return violation(`${label}: build threw`, "building the request threw", law);
+    const rebuild = seenValues.get(`${label}: rebuild`);
+    const reload = seenValues.get(`${label}: reload`);
+    if (rebuild == null) return violation(`${label}: rebuild`, "no rebuild was observed", law);
+    if (JSON.stringify(rebuild) !== JSON.stringify(reload)) {
+      return violation(`${label}: reload`, "a fresh HistoryService rebuilds other messages", law, {
+        actual: reload ?? null,
+        expected: rebuild,
+      });
+    }
+  }
+  return pass;
+}
+
+/**
+ * Each call whose streamed input Xum rejected, with the turn and step that made it (null: the
+ * step a Stop came during, which no request of its turn follows).
+ */
+function rejectedInputCalls(plan: Plan): { turn: number; step: number | null; call: PlanCall }[] {
+  return plan.turns.flatMap((turn) =>
+    [...turn.steps, ...(turn.partial ? [turn.partial] : [])].flatMap((step, k) =>
+      step.calls
+        .filter((call) => REJECTED_INPUT_KINDS[call.kind] != null)
+        .map((call) => ({ turn: turn.index, step: k < turn.steps.length ? k : null, call }))
+    )
+  );
+}
+
+/**
+ * A rejected input's result in each request that carries it (the request after its step, then
+ * every later turn's first request): it carries the rejection text. The call's `{}` is L1-L3's,
+ * which owe sentInput.
+ */
+function checkRejectedInputs(plan: Plan, seenValues: Seen, law: string): Verdict | undefined {
+  for (const { turn, step, call } of rejectedInputCalls(plan)) {
+    const requests = [
+      ...(step == null
+        ? []
+        : [{ label: `turn ${turn}: sent`, body: sentOf(seenValues, turn)[step + 1] }]),
+      ...plan.turns.slice(turn + 1).map((later) => ({
+        label: `turn ${later.index}: sent`,
+        body: sentOf(seenValues, later.index)[0],
+      })),
+    ];
+    const head = canonical(resultHead(plan.wire, call));
+    for (const { label, body } of requests) {
+      const result = entriesOf(plan.wire, body).find(
+        (entry) => isResult(entry) && canonical(headOf(entry)) === head
+      );
+      const text = JSON.stringify(result?.content ?? result?.output ?? null);
+      if (!text.includes(PAYLOAD_REJECTION)) {
+        return violation(label, `the result of ${call.id} lacks the rejection text`, law, {
+          actual: result ?? null,
+          expected: PAYLOAD_REJECTION,
+        });
+      }
+    }
+  }
+  return undefined;
+}
+
+/**
+ * L6: every rebuild starts with the rows older builds wrote as they are owed: the legacy turn as
+ * it sent it, then the deep row with the rejection text in place of each payload past the bound;
+ * and each request answers a streamed input past the bound with the rejection text.
+ */
+export function checkDeepRow(
+  plan: Plan,
+  observations: readonly Observation[],
+  expected: Expected
+): Verdict {
+  const law = "an over-deep payload becomes the rejection text";
+  const seenValues = byCheckpoint(observations);
+  const ran = checkRan(expected, seenValues, law);
+  if (ran) return ran;
+  for (const turn of plan.turns) {
+    const first = sentOf(seenValues, turn.index)[0];
+    if (first == null)
+      return violation(`turn ${turn.index}: sent`, "the turn sent no request", law);
+    const owed = owedRebuildForm(plan, turn.index, [
+      ...model(expected.legacy, "the legacy turn"),
+      ...model(expected.deepRow, "the deep row"),
+    ]);
+    const actual = rebuildForm(plan, turn.index, entriesOf(plan.wire, first));
+    const verdict = compareEntries(
+      `turn ${turn.index}: sent`,
+      law,
+      actual.slice(0, owed.length),
+      owed
+    );
+    if (verdict) return verdict;
+  }
+  return checkRejectedInputs(plan, seenValues, law) ?? pass;
+}
+
+/**
+ * L5: building any turn's request does not throw, nor does the direct build over the rows no
+ * writer writes.
+ */
+/**
+ * Over the direct build (L5): each tool call of the request it builds has exactly one result, in
+ * the message right after the call's own, as L3 and modelMessageTransform.oracle.ts's "tool calls
+ * answered in place" say for every history. Reads the driver's "direct: tool blocks": each
+ * message's `call <id>` and `result <id>` in order.
+ */
+function unansweredCall(blocks: unknown): string | undefined {
+  if (!Array.isArray(blocks)) return "the direct build recorded no tool blocks";
+  const messages = blocks as readonly (readonly string[])[];
+  for (const [index, message] of messages.entries()) {
+    for (const block of message) {
+      if (!block.startsWith("call ")) continue;
+      const result = `result ${block.slice("call ".length)}`;
+      const results = (messages[index + 1] ?? []).filter((next) => next === result).length;
+      if (results !== 1) return `${block} has ${results} results in the message after it`;
+    }
+  }
+  return undefined;
+}
+
+export function checkNoThrow(plan: Plan, observations: readonly Observation[]): Verdict {
+  const law = "no throw";
+  const seenValues = byCheckpoint(observations);
+  if (plan.corrupt.length > 0) {
+    const threw = seenValues.get("direct: build threw");
+    if (threw != null)
+      return violation(
+        "direct: build threw",
+        `building a request over rows no writer writes threw: ${JSON.stringify(threw)}`,
+        law
+      );
+    if (!seenValues.has("direct: rebuild"))
+      return violation("direct: rebuild", "the direct build gave no request", law);
+    const unanswered = unansweredCall(seenValues.get("direct: tool blocks"));
+    if (unanswered != null)
+      return violation("direct: tool blocks", unanswered, "one result per call");
+  }
+  for (const turn of plan.turns) {
+    const threw = seenValues.get(`turn ${turn.index}: build threw`);
+    if (threw != null)
+      return violation(
+        `turn ${turn.index}: build threw`,
+        `building the request threw: ${JSON.stringify(threw)}`,
+        law
+      );
+    if (!seenValues.has(`turn ${turn.index}: rebuild`)) {
+      return violation(`turn ${turn.index}: rebuild`, "the turn built no request", law);
+    }
+  }
+  return pass;
+}

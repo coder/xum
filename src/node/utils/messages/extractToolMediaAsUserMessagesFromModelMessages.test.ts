@@ -968,6 +968,57 @@ describe("extractToolMediaAsUserMessagesFromModelMessages", () => {
     expect(serialized).not.toContain(latestPng);
   });
 
+  it("droppedToolCallIds drops those calls' media alone, outside the cap", async () => {
+    const attachCall = (index: number): ModelMessage[] => [
+      {
+        role: "assistant",
+        content: [
+          { type: "tool-call", toolCallId: `call-${index}`, toolName: "attach_file", input: {} },
+        ],
+      },
+      {
+        role: "tool",
+        content: [
+          {
+            type: "tool-result",
+            toolCallId: `call-${index}`,
+            toolName: "attach_file",
+            output: {
+              type: "content",
+              value: [{ type: "media", data: `JVBERi${index}AAA`, mediaType: "application/pdf" }],
+            },
+          } as unknown as ToolResultPart,
+        ],
+      },
+    ];
+    // A full cap of kept attachments, then the newest two calls, whose media an earlier retry
+    // dropped: an extraction and an MCP image.
+    const kept = Array.from({ length: MAX_EXTRACTED_TOOL_MEDIA_PARTS_PER_REQUEST }, (_, i) =>
+      attachCall(i)
+    ).flat();
+    const droppedPng = await pngBase64(10);
+    const input: ModelMessage[] = [
+      ...kept,
+      ...attachCall(MAX_EXTRACTED_TOOL_MEDIA_PARTS_PER_REQUEST),
+      ...mcpImageCall(MAX_EXTRACTED_TOOL_MEDIA_PARTS_PER_REQUEST + 1, [droppedPng]),
+    ];
+
+    const serialized = JSON.stringify(
+      await extractToolMediaAsUserMessagesFromModelMessages(input, {
+        droppedToolCallIds: new Set([
+          `call-${MAX_EXTRACTED_TOOL_MEDIA_PARTS_PER_REQUEST}`,
+          `mcp-${MAX_EXTRACTED_TOOL_MEDIA_PARTS_PER_REQUEST + 1}`,
+        ]),
+      })
+    );
+
+    expect(serialized).not.toContain(`JVBERi${MAX_EXTRACTED_TOOL_MEDIA_PARTS_PER_REQUEST}AAA`);
+    expect(serialized).not.toContain(droppedPng);
+    // The dropped media takes no allowance, so the oldest kept attachment stays.
+    expect(serialized).toContain("JVBERi0AAA");
+    expect(serialized).toContain(`JVBERi${MAX_EXTRACTED_TOOL_MEDIA_PARTS_PER_REQUEST - 1}AAA`);
+  });
+
   it("is a no-op when there is no media", async () => {
     const input: ModelMessage[] = [
       {

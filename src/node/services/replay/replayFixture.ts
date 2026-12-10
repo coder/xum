@@ -387,6 +387,18 @@ async function buildLiveFixtureRequest(
     toolInstructions: payload.toolInstructions,
     volatileSystemTail: payload.volatileSystemTail,
   };
+  // As turnRequestBuilder does before the request goes out: the row the agent switch note
+  // follows records it.
+  if (payload.agentTransitionRow != null) {
+    const recorded = await ctx.historyService.updateHistory(
+      ctx.workspaceId,
+      payload.agentTransitionRow
+    );
+    assert(
+      recorded.success,
+      `fixture note record failed: ${String(!recorded.success && recorded.error)}`
+    );
+  }
   return {
     prompt,
     tools,

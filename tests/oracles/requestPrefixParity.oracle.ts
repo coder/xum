@@ -1,0 +1,2384 @@
+/**
+ * This oracle owns the request rebuild: when a turn starts, Xum rebuilds the provider request
+ * from chat.jsonl (`assemblePromptPayload`), and its messages must start with the bytes the last
+ * request already sent, so the provider's prompt cache reads the whole conversation instead of
+ * writing it again. It owns the rows the rebuild sends and the message pipeline
+ * (`prepareProviderRequestMessages`, `buildRequestMessages`, `convertMessagesForProvider`), not
+ * the system prompt and tools sections planned around them (turnSystemSections.ts), and what
+ * StreamManager persists that the rebuild reads back (StepApply's tool results and
+ * thinking-replay receipts, the history reader's row check).
+ *
+ * ```ts
+ * turn 0 sends [user, assistant(step 0), results, assistant(step 1), results] // last request
+ * turn 1 rebuilds [same bytes..., assistant(final answer), user(new message)]  // owed
+ * a Stop, then resume:     [same bytes..., assistant(partial), user("[CONTINUE]")]
+ * a Stop while calls run:  [same bytes..., assistant(step), results("Interrupted ..."), [CONTINUE]]
+ * a 500, then retry:       [same bytes as the failed request]
+ * a reload (fresh HistoryService over the same files): the same bytes as the live rebuild
+ * a build over a row without metadata or another row no writer writes: returns
+ * an older build's tool result 257 deep: "xum rejected this tool payload: ..." in its place
+ * a call whose streamed input nests 257 deep: input {} in-turn and on rebuild, the text in its result
+ * thinking turned off (Sonnet 5.5):  [same bytes without thinking blocks..., user(new message)]
+ * a 413, then retry:       [same bytes, each older tool attachment an omission note, [CONTINUE]]
+ * ```
+ *
+ * The cache charges a full write for every byte after the first one that differs, so one changed
+ * block in turn 1 of a long chat costs the whole chat again. Probes on main a7fa28cbc found the
+ * rebuild breaking at 268 of 612 random turn boundaries on Anthropic, while in-turn steps never
+ * did: the turn and the rebuild render the same history by two paths.
+ *
+ * For every chat and every rebuild point (next user message, resume after Stop, reload, retry
+ * after a provider error), the first request rebuilt from chat.jsonl starts with the last
+ * request the turn sent plus that step's response, and then adds only new content ("the next
+ * request repeats the last one", L1). Within a turn, each request is the previous one plus that
+ * step's response and results ("a turn's steps only append", L2). The rebuild is the
+ * conversation the turns ran: each step one assistant message, its blocks in the order the turn
+ * sent them, each result with the content and error flag the turn sent, no turn lost, two user
+ * rows two blocks ("the model sees the same conversation", L3). A fresh HistoryService rebuilds
+ * the same messages as the live one ("a reload changes nothing", L4). Building the request never
+ * throws ("no throw", L5), also over rows chat.jsonl can hold that no current writer writes (a row
+ * without metadata, a missing or unreadable MCP result, a tool input that is no object), which a
+ * direct build reads before turn 0. For every persisted row whose tool payload nests deeper than
+ * MAX_TOOL_PAYLOAD_JSON_DEPTH (written by an older build), the rebuild sends the rejection text
+ * in place of that payload, and nothing else changes ("an over-deep payload becomes the
+ * rejection text", L6); L1's domain excludes such rows, since no rebuild repeats what that build
+ * sent for them. The bound counts the outermost container, so a payload exactly at it is no such
+ * row, and a call's input, which travels only as an object, goes out as `{}` in the text's place.
+ * A tool input the model streams past the bound gets the same treatment before the call runs:
+ * toolInputDepthGuardMiddleware puts the rejection text in its place before the AI SDK parses it,
+ * so the SDK answers the call with its invalid-input error, which carries the text, and every
+ * request, in-turn and rebuilt, sends the call's input as `{}`. L1 has stated exceptions, bytes the
+ * rebuild changes on purpose, each one predicate in requestPrefixParityModel.ts over an owed
+ * entry, applied to the owed side alone: a request with thinking off on a model that binds
+ * thinking to its prefix replays no thinking of history (#5086, thinkingTurnedOff), and every
+ * request from a 413 until a turn completes sends each older tool attachment as an omission note
+ * (dropToolMedia, toolMediaDroppedAt), which every later rebuild sends again. A Stop while a
+ * step's calls run is no exception: the step's response went out whole, so every request after
+ * the Stop sends it with a failed result for each call it left running, the text
+ * INTERRUPTED_TOOL_RESULT, so every call the model made is answered (answerInterruptedToolCalls),
+ * beside the result of each call that returned before the Stop, which no request carried.
+ *
+ * The driver (requestPrefixParityDriver.ts) runs each chat as a workspace runs it: the real
+ * StreamManager, the real AI SDK providers (Anthropic Messages behind Xum's wire cache wrapper,
+ * OpenAI Responses) against a scripted `fetch`, a real HistoryService on a temp dir, and
+ * `assemblePromptPayload` before each turn. It records every request body at `fetch`, after the
+ * cache wrapper. The model (requestPrefixParityModel.ts) renders each step's response from the plan
+ * alone, in the block forms each provider documents, and reads the tool results the turn sent from
+ * the requests the turn made: what a tool result looks like is the tool's, and L3 only asks that
+ * the rebuild repeat it. The histories are chats of up to three turns over 22 tool kinds (MCP text,
+ * image, link, resource, structured and error results, a call without server identity, a throwing
+ * tool, a result of `undefined`, deep JSON, binary and ANSI bytes, lookalike tags, attachments,
+ * task_await polls, a result shaped like the removed image tools', a native web search), thinking
+ * signed, unsigned and redacted, text before and after calls, and each way a turn ends: an answer,
+ * a Stop (in the answer, or while one of the last tool step's calls runs, after the ones before
+ * it returned), a provider 500, 529 or 400;
+ * the next turn is a new message or a resume. Each turn runs
+ * under the exec or the plan agent: once the model has a reply, a request under another agent
+ * than the conversation's (the newest reply's, or the newest note's after it) sends
+ * injectAgentTransition's note right before the user row the turn starts with (decision F5), or
+ * on a resume right after the newest row it sends, with the plan file the plan
+ * agent wrote on a plan handoff, and every later request owes that note where the switch sent
+ * it, though the plan file and the agent change later and the switch turn may leave no reply
+ * row. Rows other
+ * writers add come between the turns as a workspace writes them: Token Budget's item-ID tags and
+ * budget warnings, a synthetic row, a /workflow display-only row and a budget-rejected row before a
+ * user row, rows written between a request and its reply, and a user row of an image alone; and a
+ * chat may start with a turn an older build wrote (no persisted step boundaries, a thinking
+ * signature in the field builds wrote first, a result of the removed image tools with the
+ * thumbnails and the resolved path they persisted), which every rebuild replays as that build's
+ * request sent it, or with a turn an older build wrote before payloads were bounded at
+ * persistence: bash parts whose input, output, nested call's payloads or another key nest one
+ * container past the bound or exactly at it, in objects or arrays, along a first or a later
+ * child, beside shallow parts. A constructed history reaches each bug class and each rebuild
+ * point. One history replays the real Anthropic response recorded in
+ * tests/fixtures/anthropic/opus-5-5-fast-mode.json.
+ *
+ * Wire facts the model encodes, each observed in the request bodies the real SDKs wrote here or
+ * documented:
+ * - The Messages API combines consecutive turns of one role (documented: "Consecutive user or
+ *   assistant turns in your request will be combined into a single turn"), so an Anthropic
+ *   request is compared as its sequence of (role, block) pairs.
+ * - `cache_control` moves to the newest blocks on every request (cacheStrategy.oracle.ts owns
+ *   where it goes), so both sides drop it.
+ * - A response's `caller: {type: "direct"}` on a tool_use block is the default; the AI SDK sends
+ *   it back in-turn and the rebuild does not (observed; decision L1).
+ * - The AI SDK sends a step's client tool calls after its other blocks (observed: a text streamed
+ *   after the calls comes first), a signature-less thinking block not at all (observed), and a
+ *   thrown tool error as `content: "Error: boom", is_error: true` on Anthropic and
+ *   `{"error":"Error: boom"}` on OpenAI (observed).
+ * - Within a turn, OpenAI Responses requests name earlier output items by `item_reference` when
+ *   the provider stores them (observed); the rebuild sends them inline (decision 12).
+ * - OpenAI rejects a reasoning item replayed without its following item with a 400 (reported in
+ *   vercel/ai#7099 and OpenAI community threads, not in OpenAI's documentation), so the rebuild
+ *   drops a reasoning-only reply (decision P-DQ4) and class 5's limit covers it (decision 5b).
+ *
+ * Limits: the system prompt and tools sections (other code and other oracles); compaction and a
+ * new context, which start cold on purpose (promptCachePrefixMonitor.ts:183); the `images`
+ * option at a step boundary (Anthropic's own rule); L2's exception for a thinking-strip receipt
+ * the turn writes is not generated (no generated turn changes its thinking or tool set). Classes
+ * 1, 5, 9, 10, 11 and 12 are decided and fixed in later changes; until then each is one limit
+ * function in requestPrefixParityModel.ts, worded about what the code does, applied to both
+ * sides of each comparison.
+ */
+
+import { oracleProperty, type Observation } from "@tanstack/oracles";
+import {
+  QUOTED_AGENT_LABEL,
+  THROWN_KINDS,
+  chatArb,
+  checkAppendOnly,
+  checkConversation,
+  checkDeepRow,
+  checkNoThrow,
+  checkPrefix,
+  checkReload,
+  expectedOf,
+  holdsReplyRow,
+  limitReasoningOnlyReply,
+  overBound,
+  INTERRUPTED_TOOL_RESULT,
+  PAYLOAD_REJECTION,
+  REJECTED_INPUT_KINDS,
+  resolveChat,
+  stepEntries,
+  thinksAlone,
+  turnsThinkingOff,
+  type ChatHistory,
+  type CorruptRow,
+  type DeepCallHistory,
+  type DeepPayloadHistory,
+  type PlanDeepCall,
+  type PlanPayload,
+  type Plan,
+  type PlanStep,
+  type PlanRow,
+  type PlanTurn,
+  type StepHistory,
+  type TurnHistory,
+} from "./requestPrefixParityModel";
+import { replayChat } from "./requestPrefixParityDriver";
+
+const DECISION = "Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-08";
+const DECISION_Q = "Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-09";
+const DECISIONS = [
+  `${DECISION}: the laws L1-L5 are adopted as written (Option B).`,
+  `${DECISION}: (1) after a native server tool, persist what the segment's thinking needs to replay as sent; L1 holds.`,
+  `${DECISION}: (2) a thrown tool error replays exactly as in-turn.`,
+  `${DECISION}: (3) no-progress task_await polls agree in-turn and on rebuild.`,
+  `${DECISION}: (4) a tool output of undefined is normalized at persistence, so the read path never drops the row.`,
+  `${DECISION}: (5) after an empty reply, the next user row becomes a separate text block of the same user message (the earlier block keeps its bytes).`,
+  `${DECISION}: (5b, round 3) the class 5 limit covers an OpenAI reasoning-only reply (P-DQ4).`,
+  `${DECISION}: (6) every MCP call is marked, with or without a resolved server identity, so replay uses the in-turn conversion.`,
+  `${DECISION}: (7) deep JSON tool output is normalized at persistence to the depth-bounded form the turn sent.`,
+  `${DECISION}: (8) an MCP part with a NUL goes through one redaction order on both paths.`,
+  `${DECISION}: (9) whitespace-only text in a non-final step is stripped in-turn too.`,
+  `${DECISION}: (10) MCP Apps context stays on the user row it first rode on.`,
+  `${DECISION}: (11) an agent-message label the model echoes is relabeled quoted to self in-turn too.`,
+  `${DECISION}: (12) OpenAI item_reference and inline items count as the same rendered tokens.`,
+  `${DECISION_Q}: (Q1) a tool input Xum rejected (nested too deep) goes out as \`{}\` in-turn and on rebuild, and its result carries the rejection text (D4 extended to inputs, Option A).`,
+  `${DECISION_Q}: (Q3a) thinking turned off on a model that strips old thinking (#5086) changes the rebuilt bytes on purpose, a stated exception to L1 worded about the code.`,
+  `${DECISION_Q}: (Q3b) the retry after a 413 "request too large" drops media on purpose (dropToolMedia), a stated exception to L1 worded about the code.`,
+  `${DECISION_Q}: (F5) the agent switch note goes before the switch turn's first user row (a fixed row, so L1 holds), restoring main's order: note first, the user's text last (Option A, round 6).`,
+  `${DECISION_Q}: (Q3c) a Stop during tool execution is no exception: every request after it answers each call the Stop left running with a synthetic "interrupted" result, so the prefix holds and every tool_use is answered.`,
+].join(" ");
+const SCOPE =
+  "The system prompt and tools sections, compaction and a new context (cold on purpose, promptCachePrefixMonitor.ts:183) and the `images` option at a step boundary are out of scope.";
+const CLASS_LIMITS =
+  "Until their changes land, both sides of each comparison pass through one limit function per class (requestPrefixParityModel.ts): after a native web_search StepApply writes an `end` thinking-replay receipt and the rebuild strips the thinking of every turn up to it and replays the search as a client call (class 1); where a turn's reply leaves no sendable content on its wire (an empty reply, class 5; a whitespace-only one, which the rebuild drops as it drops an empty one, so class 5 covers it by reading F6 Option A, pending the maintainer; or, on OpenAI, a reasoning-only reply, which the rebuild drops by decision P-DQ4 because OpenAI rejects a reasoning item without its following item with a 400 reported in vercel/ai#7099 and OpenAI community threads; decision 5b) the rebuild joins the user rows that meet with a newline and drops a [CONTINUE] row a user row now follows, and it joins user rows that meet for any other reason (a Token Budget warning or another row before a user row, a row written between a request and its reply) the same way, which class 5's decided rule covers: user rows that meet become separate blocks of one message (class 5); in-turn requests carry a whitespace-only text of a step with calls that the rebuild drops (class 9); turnRequestBuilder inserts MCP Apps context before the newest user row on every request (class 10); in-turn requests carry the model's agent-message and plan-review tags that the rebuild renames (class 11); in-turn OpenAI requests name earlier items by item_reference (class 12, read as the item it names).";
+const EXCEPTIONS = `Exceptions, each one predicate in requestPrefixParityModel.ts over the owed entries, applied to the owed side alone so a rebuild that keeps what it excepts still fails. A request with thinking off on a model that binds thinking to its prefix replays no thinking of history (thinkingTurnedOff: messagePipeline.ts's anthropicThinkingReplay picks "strip" for it, #5086; ${DECISION_Q}, Q3 a). It is generated as a final wake that turns thinking off after Anthropic turns that thought, on Claude Sonnet 5.5, which binds and offers off; where a reply thinks alone, the request with thinking off drops its row or message, so the rows around it meet as after an empty reply (class 5's limit joins them) and a resume after a partial row of thinking alone adds no [CONTINUE] (F8c Option A, pending the maintainer). AgentSession builds every request from a 413 "request too large" until a turn completes with dropToolMedia (toolMediaRetryInput), which sends each tool attachment of the history as an omission note (toolMediaDroppedAt: extractToolMediaAsUserMessagesFromModelMessages; ${DECISION_Q}, Q3 b): the images of a tool-media row become one note after its "[Attached N ...]" text, which a user text after them joins with a newline, a tool result's images one note at its end, and the user's own images stay. Every later rebuild owes the same notes for the media of the turns before the newest such turn, and the media of that turn and later ones as they went out.`;
+const NOT_GENERATED =
+  "Not generated: a thinking-strip receipt written within a turn (L2's exception), a tool set that changes between turns, a thinking level that changes other than at the final wake (thinking turned back on after an off turn, a switch on OpenAI or on a model that does not bind thinking), provider-side compaction, an OpenAI request without server-side storage.";
+
+// ---------------------------------------------------------------------------------------------
+// States: the rebuild points and the bug classes, each entered by a constructed history.
+// ---------------------------------------------------------------------------------------------
+
+/** Whether a turn before turn `index` holds a reply row (holdsReplyRow). */
+const repliedBefore = (plan: Plan, index: number): boolean =>
+  plan.turns
+    .slice(0, Math.max(index, 0))
+    .some((turn) => holdsReplyRow(plan.wire, plan.thinking, turn));
+const allSteps = (plan: Plan): PlanStep[] =>
+  plan.turns.flatMap((turn) => [...turn.steps, ...(turn.partial ? [turn.partial] : [])]);
+const calls = (plan: Plan, kind: string) =>
+  plan.turns.some((turn) =>
+    turn.steps.some((step) => step.calls.some((call) => call.kind === kind))
+  );
+const after = (plan: Plan, test: (previous: PlanTurn, turn: PlanTurn) => boolean) =>
+  plan.turns.some((turn, index) => index > 0 && test(plan.turns[index - 1], turn));
+const isPoll = (step: PlanStep) =>
+  step.reasoning === "none" &&
+  step.text == null &&
+  step.textAfter == null &&
+  step.calls.length === 1 &&
+  step.calls[0].kind === "task_await";
+/** A turn whose row holds nothing the request sends. */
+const leftNothing = (plan: Plan, turn: PlanTurn) =>
+  turn.steps.every(
+    (step) => step.calls.length === 0 && stepEntries(plan.wire, step).length === 0
+  ) &&
+  (turn.partial == null || stepEntries(plan.wire, turn.partial).length === 0);
+
+/**
+ * An answer whose row filterEmptyAssistantMessages keeps and the wire drops: Anthropic thinking
+ * without a signature and a blank text.
+ */
+const keptUntilTheWire = (plan: Plan, turn: PlanTurn) =>
+  plan.wire === "anthropic" &&
+  plan.thinking &&
+  turn.end.kind === "answer" &&
+  turn.steps.some((step) => step.reasoning !== "none") &&
+  turn.steps.every((step) => step.calls.length === 0 && stepEntries(plan.wire, step).length === 0);
+
+const rowBefore = (plan: Plan, kind: PlanRow["kind"]) =>
+  plan.turns.some((turn) => turn.before.some((row) => row.kind === kind));
+
+/** A turn without calls whose reply class 5's widening drops: OpenAI reasoning only. */
+const leftReasoningOnly = (plan: Plan, turn: PlanTurn) => {
+  const steps = [...turn.steps, ...(turn.partial ? [turn.partial] : [])];
+  const entries = steps.flatMap((step) => stepEntries(plan.wire, step));
+  return (
+    steps.every((step) => step.calls.length === 0) &&
+    entries.length > 0 &&
+    limitReasoningOnlyReply(plan.wire, entries).length === 0
+  );
+};
+
+const deepCalls = (plan: Plan): PlanDeepCall[] => plan.deepRow?.calls ?? [];
+/** A deep-row part's payloads: its input, its output, its nested call's, its other key. */
+const deepPayloads = (call: PlanDeepCall): (PlanPayload | null)[] => [
+  call.input,
+  call.output,
+  call.nested?.input ?? null,
+  call.nested?.output ?? null,
+  call.extra,
+];
+const atBound = (payload: PlanPayload | null) => payload != null && !overBound(payload);
+const direct = (kind: CorruptRow) => (plan: Plan) => plan.corrupt.includes(kind);
+const tooLarge = (turn: PlanTurn) => turn.end.kind === "error" && turn.end.status === 413;
+/** Whether a turn before turn `index` called a tool that returned media (a running call has none). */
+const mediaBefore = (plan: Plan, index: number) =>
+  plan.turns
+    .slice(0, index)
+    .some((turn) =>
+      turn.steps.some((step) =>
+        step.calls.some((call) => call.kind === "attach_file" || call.kind === "mcp_image")
+      )
+    );
+/** A turn whose Stop came while its last tool step's calls ran (ChatHistory.stopInTools). */
+const stoppedInTools = (turn: PlanTurn) => (turn.partial?.calls.length ?? 0) > 0;
+
+const STATES = {
+  "a message after an answer": (plan: Plan) =>
+    after(plan, (previous, turn) => previous.end.kind === "answer" && turn.steps.length > 0),
+  "a resume after Stop": (plan: Plan) =>
+    after(plan, (previous, turn) => previous.end.kind === "stop" && turn.start === "resume"),
+  "a message after Stop": (plan: Plan) =>
+    after(plan, (previous, turn) => previous.end.kind === "stop" && turn.start === "message"),
+  "a resume after a Stop while calls ran": (plan: Plan) =>
+    after(plan, (previous, turn) => stoppedInTools(previous) && turn.start === "resume"),
+  "a message after a Stop while calls ran": (plan: Plan) =>
+    after(plan, (previous, turn) => stoppedInTools(previous) && turn.start === "message"),
+  // The row holds the running calls alone: they are what makes it worth committing.
+  "a Stop while the calls of a row's only step ran": (plan: Plan) =>
+    plan.turns.some(
+      (turn) =>
+        stoppedInTools(turn) &&
+        turn.steps.length === 0 &&
+        turn.partial?.text == null &&
+        turn.partial?.textAfter == null &&
+        turn.partial?.reasoning === "none"
+    ),
+  // A call before the one the Stop came during returned: its result went out in no request.
+  "a Stop after a call of its step returned": (plan: Plan) =>
+    plan.turns.some(
+      (turn) =>
+        stoppedInTools(turn) &&
+        turn.partial?.calls.some(
+          (call) => REJECTED_INPUT_KINDS[call.kind] == null && !turn.unanswered.includes(call.id)
+        ) === true
+    ),
+  "a Stop while calls ran beside a rejected input": (plan: Plan) =>
+    plan.turns.some(
+      (turn) =>
+        stoppedInTools(turn) &&
+        turn.partial?.calls.some((call) => REJECTED_INPUT_KINDS[call.kind] != null) === true
+    ),
+  "a Stop after a call that returned media": (plan: Plan) =>
+    plan.turns.some(
+      (turn) =>
+        stoppedInTools(turn) &&
+        turn.partial?.calls.some(
+          (call) => call.kind === "attach_file" && !turn.unanswered.includes(call.id)
+        ) === true
+    ),
+  "a Stop while an MCP call ran": (plan: Plan) =>
+    plan.turns.some(
+      (turn) => turn.partial?.calls.some((call) => call.kind.startsWith("mcp_")) === true
+    ),
+  // Its search goes out as class 1's client call; thinking after it gives the row a receipt.
+  "a Stop while calls ran after a native web search": (plan: Plan) =>
+    plan.turns.some((turn) => stoppedInTools(turn) && turn.partial?.search === true),
+  "a Stop while calls ran after thinking": (plan: Plan) =>
+    plan.turns.some(
+      (turn) =>
+        stoppedInTools(turn) &&
+        (turn.partial?.reasoning === "signed" || turn.partial?.reasoning === "redacted")
+    ),
+  "a Stop during thinking": (plan: Plan) =>
+    plan.turns.some(
+      (turn) =>
+        turn.partial?.reasoning === "signed" &&
+        turn.partial.text == null &&
+        turn.partial.calls.length === 0
+    ),
+  "a retry after a 500 or 529": (plan: Plan) =>
+    after(
+      plan,
+      (previous, turn) =>
+        previous.end.kind === "error" && previous.end.status !== 400 && turn.start === "resume"
+    ),
+  "a retry after a 400": (plan: Plan) =>
+    after(
+      plan,
+      (previous, turn) =>
+        previous.end.kind === "error" && previous.end.status === 400 && turn.start === "resume"
+    ),
+  "the recorded Anthropic response": (plan: Plan) => allSteps(plan).some((step) => step.recorded),
+  "a native web search": (plan: Plan) => allSteps(plan).some((step) => step.search),
+  "a tool that throws": (plan: Plan) => calls(plan, "fails") || calls(plan, "string_fails"),
+  "an ordinary call of a tool that threw": (plan: Plan) => {
+    const all = plan.turns.flatMap((turn) => turn.steps.flatMap((step) => step.calls));
+    const thrown = new Set(
+      all.filter((call) => THROWN_KINDS[call.kind] != null).map((c) => c.name)
+    );
+    return all.some((call) => THROWN_KINDS[call.kind] == null && thrown.has(call.name));
+  },
+  "a run of no-progress task_await polls": (plan: Plan) =>
+    plan.turns.some((turn) =>
+      turn.steps.some(
+        (step, index) =>
+          isPoll(step) && turn.steps[index + 1] != null && isPoll(turn.steps[index + 1])
+      )
+    ),
+  "a tool that returns undefined": (plan: Plan) => calls(plan, "returns_undefined"),
+  "a tool with model-only notes": (plan: Plan) => calls(plan, "notes_tool"),
+  "a thrown error text with a NUL": (plan: Plan) => calls(plan, "string_fails"),
+  "an empty reply then a user row": (plan: Plan) =>
+    after(plan, (previous, turn) => leftNothing(plan, previous) && turn.user != null),
+  "an OpenAI reasoning-only reply then a user row": (plan: Plan) =>
+    after(plan, (previous, turn) => leftReasoningOnly(plan, previous) && turn.user != null),
+  "an MCP result without server identity": (plan: Plan) => calls(plan, "mcp_noid"),
+  "deep JSON tool output": (plan: Plan) => calls(plan, "deep_json"),
+  "an MCP part with a NUL": (plan: Plan) => calls(plan, "mcp_link"),
+  "whitespace-only text in a step with calls": (plan: Plan) =>
+    plan.turns.some((turn) =>
+      turn.steps.some(
+        (step) => step.calls.length > 0 && step.text != null && step.text.trim() === ""
+      )
+    ),
+  "MCP Apps context": (plan: Plan) => plan.appContext,
+  // No text for the block to join: it goes out as a text of its own before the image.
+  "MCP Apps context before a user row of an image alone": (plan: Plan) =>
+    plan.appContext && plan.turns.some((turn) => turn.user != null && turn.user.text == null),
+  // A late row before that user row: the block joins the end of the late row's text.
+  "MCP Apps context before a user row of an image alone after a late row": (plan: Plan) =>
+    plan.appContext &&
+    after(
+      plan,
+      (previous, turn) => previous.late.length > 0 && turn.user != null && turn.user.text == null
+    ),
+  // insertRequestContextMessage puts it before the user row a partial assistant row answers.
+  "MCP Apps context at a resume after Stop": (plan: Plan) =>
+    plan.appContext &&
+    after(plan, (previous, turn) => previous.end.kind === "stop" && turn.start === "resume"),
+  "an agent-message label in the model's text": (plan: Plan) =>
+    allSteps(plan).some((step) => step.text?.includes(QUOTED_AGENT_LABEL) === true),
+  "Token Budget item-ID tags": (plan: Plan) => plan.tagIds,
+  "a turn an older build wrote": (plan: Plan) => plan.legacy != null,
+  "a result shaped like an image tool's": (plan: Plan) => calls(plan, "image_like"),
+  "an older build's thinking signature": (plan: Plan) =>
+    plan.legacy?.steps[0].reasoning === "signed",
+  "redacted thinking before a rebuild": (plan: Plan) =>
+    plan.turns
+      .slice(0, -1)
+      .some((turn) => turn.steps.some((step) => step.reasoning === "redacted")),
+  "unsigned thinking in a step with calls": (plan: Plan) =>
+    plan.turns.some((turn) =>
+      turn.steps.some((step) => step.reasoning === "unsigned" && step.calls.length > 0)
+    ),
+  "an older build's thinking before a native web search": (plan: Plan) =>
+    plan.legacy?.steps[0].reasoning === "signed" && allSteps(plan).some((step) => step.search),
+  // addInterruptedSentinel sees the resume's row, so the [CONTINUE] row stays.
+  "a resume answered with thinking the wire drops, then a user row": (plan: Plan) =>
+    plan.turns.some(
+      (turn, index) =>
+        index > 1 &&
+        turn.user != null &&
+        plan.turns[index - 1].start === "resume" &&
+        keptUntilTheWire(plan, plan.turns[index - 1]) &&
+        plan.turns[index - 2].end.kind === "stop"
+    ),
+  "a tagged user row of an image alone": (plan: Plan) =>
+    plan.tagIds && plan.turns.some((turn) => turn.user != null && turn.user.text == null),
+  "a budget warning before a user row": (plan: Plan) => rowBefore(plan, "warning"),
+  "a synthetic row before a user row": (plan: Plan) => rowBefore(plan, "synthetic"),
+  "a display-only row before a user row": (plan: Plan) => rowBefore(plan, "hidden"),
+  "a budget-rejected row before a user row": (plan: Plan) => rowBefore(plan, "rejected"),
+  "two rows written between a request and its reply": (plan: Plan) =>
+    plan.turns.some((turn) => turn.late.length > 1),
+  // The row the switch request ended with records its note (MuxMetadata.agentTransition).
+  "a turn after an agent switch": (plan: Plan) =>
+    plan.turns.some(
+      (turn, index) =>
+        index > 1 &&
+        plan.turns[index - 1].agent !== plan.turns[index - 2].agent &&
+        turn.agent === plan.turns[index - 1].agent
+    ),
+  // A switch turn whose row is gone: the row its request ended with records the note instead.
+  "a switch turn that leaves no reply row": (plan: Plan) =>
+    plan.turns.some(
+      (turn, index) =>
+        repliedBefore(plan, index) &&
+        turn.agent !== plan.turns[index - 1].agent &&
+        !holdsReplyRow(plan.wire, plan.thinking, turn)
+    ),
+  // The conversation left the agent where the turn without a reply ran it.
+  "an agent switch right after a turn that left no reply row": (plan: Plan) =>
+    plan.turns.some(
+      (turn, index) =>
+        repliedBefore(plan, index - 1) &&
+        !holdsReplyRow(plan.wire, plan.thinking, plan.turns[index - 1]) &&
+        turn.agent !== plan.turns[index - 1].agent
+    ),
+  // Nothing the model wrote came from another agent, so there is no switch to note.
+  "an agent change before any reply": (plan: Plan) =>
+    plan.turns.some(
+      (turn, index) =>
+        index > 0 && !repliedBefore(plan, index) && turn.agent !== plan.turns[index - 1].agent
+    ),
+  // The note carries the plan file as the switch read it; a later plan turn rewrites the file.
+  "a plan handoff, then a new plan": (plan: Plan) =>
+    plan.turns.some(
+      (turn, index) =>
+        index > 0 &&
+        plan.turns[index - 1].agent === "plan" &&
+        turn.agent === "exec" &&
+        plan.turns.slice(index + 1).some((later) => later.agent === "plan")
+    ),
+  "OpenAI item references": (plan: Plan) =>
+    plan.wire === "openai" &&
+    plan.turns.some((turn) =>
+      turn.steps.some(
+        (step) => step.calls.length > 0 && (step.reasoning !== "none" || step.text != null)
+      )
+    ),
+  "an older build's image_generate result, which has no source": (plan: Plan) =>
+    plan.legacy?.steps[0].calls[0].name === "image_generate",
+  "an older build's texts in more than one part": (plan: Plan) => plan.legacy?.textDeltas === true,
+  "a Stop that cut an OpenAI reasoning item before its encrypted content": (plan: Plan) =>
+    plan.wire === "openai" && plan.turns.some((turn) => turn.partial?.reasoning === "unsigned"),
+  "an older build's row with a payload over the bound": (plan: Plan) =>
+    deepCalls(plan).some((call) => deepPayloads(call).some(overBound)),
+  "an output over the bound": (plan: Plan) => deepCalls(plan).some((c) => overBound(c.output)),
+  "an input over the bound": (plan: Plan) => deepCalls(plan).some((c) => overBound(c.input)),
+  "an output at the bound": (plan: Plan) => deepCalls(plan).some((c) => atBound(c.output)),
+  "an input at the bound": (plan: Plan) => deepCalls(plan).some((c) => atBound(c.input)),
+  "a chain of arrays over the bound": (plan: Plan) =>
+    deepCalls(plan).some((call) =>
+      deepPayloads(call).some((p) => overBound(p) && p?.container === "array")
+    ),
+  "the depth reached in a later child": (plan: Plan) =>
+    deepCalls(plan).some((call) =>
+      deepPayloads(call).some((p) => overBound(p) && p?.branch === "later")
+    ),
+  "a nested call's input over the bound": (plan: Plan) =>
+    deepCalls(plan).some((c) => overBound(c.nested?.input ?? null)),
+  "a nested call's output over the bound": (plan: Plan) =>
+    deepCalls(plan).some((c) => overBound(c.nested?.output ?? null)),
+  "a tool part over the bound beside shallow ones": (plan: Plan) => {
+    const calls = deepCalls(plan);
+    const deep = calls.filter((call) => deepPayloads(call).some(overBound)).length;
+    return deep > 0 && deep < calls.length;
+  },
+  "a deep key other than input and output": (plan: Plan) =>
+    deepCalls(plan).some((call) => call.extra != null),
+  "a streamed tool input over the bound": (plan: Plan) => calls(plan, "deep_input"),
+  "a retry after a 413": (plan: Plan) =>
+    after(plan, (previous, turn) => tooLarge(previous) && turn.start === "resume"),
+  "a message after a 413": (plan: Plan) =>
+    after(plan, (previous, turn) => tooLarge(previous) && turn.start === "message"),
+  "older tool media at a request after a 413": (plan: Plan) =>
+    plan.turns.some((turn) => turn.dropToolMedia && mediaBefore(plan, turn.index)),
+  // The drop ends with this turn's rebuild, which still sends the older media as notes.
+  "older tool media after the turn that completed after a 413": (plan: Plan) =>
+    plan.turns.some(
+      (turn) =>
+        turn.index > 0 &&
+        plan.turns[turn.index - 1].dropToolMedia &&
+        !turn.dropToolMedia &&
+        mediaBefore(plan, turn.index - 1)
+    ),
+  // The drop's record is on the row of the reply that ended it, a row the request leaves out:
+  // the rebuild reads it from the rows before the empty-reply filter.
+  "older tool media after a 413's drop ended with an empty reply": (plan: Plan) =>
+    plan.turns.some(
+      (turn) =>
+        turn.index > 0 &&
+        plan.turns[turn.index - 1].dropToolMedia &&
+        !turn.dropToolMedia &&
+        leftNothing(plan, plan.turns[turn.index - 1]) &&
+        mediaBefore(plan, turn.index - 1)
+    ),
+  "thinking turned off after a reply of thinking alone": (plan: Plan) =>
+    turnsThinkingOff(plan) && allSteps(plan).some(thinksAlone),
+  // The resume's note is recorded on the partial row, which a request with thinking off drops.
+  "thinking turned off after a switch note that followed a partial row of thinking alone": (
+    plan: Plan
+  ) =>
+    turnsThinkingOff(plan) &&
+    after(
+      plan,
+      (previous, turn) =>
+        turn.start === "resume" &&
+        previous.agent !== turn.agent &&
+        previous.partial != null &&
+        thinksAlone(previous.partial)
+    ),
+  // Class 1's strip already left the thinking out of the requests with thinking on, which kept
+  // the row: those sent the user rows around it apart.
+  "thinking turned off after a reply of thinking alone, then a native web search": (plan: Plan) =>
+    turnsThinkingOff(plan) &&
+    plan.turns.some(
+      (turn, index) =>
+        [...turn.steps, ...(turn.partial == null ? [] : [turn.partial])].some(thinksAlone) &&
+        plan.turns.slice(index + 1).some((later) => later.steps.some((step) => step.search))
+    ),
+  // The row keeps the calls of its earlier steps, so the [CONTINUE] after it stays.
+  "thinking turned off after a Stop in a later step of thinking alone": (plan: Plan) =>
+    turnsThinkingOff(plan) &&
+    after(
+      plan,
+      (previous, turn) =>
+        turn.start === "resume" &&
+        previous.steps.length > 0 &&
+        previous.partial != null &&
+        thinksAlone(previous.partial)
+    ),
+  // The tool-media row after the results is the row of the calls too: the thinking after it
+  // starts no row of its own, so the [CONTINUE] stays.
+  "thinking turned off after a Stop in thinking alone after a tool-media row": (plan: Plan) =>
+    turnsThinkingOff(plan) &&
+    after(
+      plan,
+      (previous, turn) =>
+        turn.start === "resume" &&
+        previous.partial != null &&
+        thinksAlone(previous.partial) &&
+        previous.steps.at(-1)?.calls.some((call) => call.kind === "attach_file") === true
+    ),
+  "thinking turned off after thinking went out": (plan: Plan) =>
+    turnsThinkingOff(plan) &&
+    allSteps(plan).some((step) => step.reasoning === "signed" || step.reasoning === "redacted"),
+  // The direct build (L5) over each row no current writer writes.
+  "direct: a user row without metadata": direct("a user row without metadata"),
+  "direct: an assistant row without metadata": direct("an assistant row without metadata"),
+  "direct: a missing MCP result": direct("a missing MCP result"),
+  "direct: an MCP result it cannot read": direct("an MCP result it cannot read"),
+  "direct: tool inputs that are no object": direct("tool inputs that are no object"),
+  "direct: an image tool result of other shapes": direct("an image tool result of other shapes"),
+  "direct: reasoning replay data of other types": direct("reasoning replay data of other types"),
+  "direct: step boundaries out of order": direct("step boundaries out of order"),
+  "direct: a tool part with its output redacted": direct("a tool part with its output redacted"),
+  // filterEmptyAssistantMessages drops it with no kept row before it to carry its notes to.
+  "direct: an assistant row with nothing to send before every other row": (plan: Plan) =>
+    plan.corrupt[0] === "an assistant row with nothing to send",
+} satisfies Record<string, (plan: Plan) => boolean>;
+type State = keyof typeof STATES;
+const ALL_STATES = Object.keys(STATES) as State[];
+const reached = (plan: Plan): State[] => ALL_STATES.filter((state) => STATES[state](plan));
+
+// ---------------------------------------------------------------------------------------------
+// Constructed histories: each state, built on a generated history and inside its bounds.
+// ---------------------------------------------------------------------------------------------
+
+const step = (shape: Partial<StepHistory> = {}): StepHistory => ({
+  reasoning: "none",
+  text: "plain",
+  calls: ["bash"],
+  textAfter: false,
+  caller: false,
+  ...shape,
+});
+const turn = (shape: Partial<TurnHistory> = {}): TurnHistory => ({
+  agent: "exec",
+  image: "none",
+  before: [],
+  late: 0,
+  steps: [step()],
+  final: { reasoning: "none", answer: "text" },
+  end: "answer",
+  next: "message",
+  ...shape,
+});
+/** A chat on the generated history's wire and thinking, unless `shape` says otherwise. */
+const chat = (generated: ChatHistory, shape: Partial<ChatHistory>): ChatHistory => ({
+  wire: generated.wire,
+  thinking: generated.thinking,
+  tagIds: false,
+  legacy: false,
+  appContext: false,
+  turns: [turn()],
+  legacyTool: "image_edit",
+  legacyTextDeltas: false,
+  deepRow: null,
+  corrupt: [],
+  finalThinkingOff: false,
+  tooLarge: false,
+  stopInTools: false,
+  callsBeforeStop: 0,
+  ...shape,
+});
+/** A deep-row payload one container past the bound, of objects, along the first child. */
+const deep = (shape: Partial<DeepPayloadHistory> = {}): DeepPayloadHistory => ({
+  over: true,
+  container: "object",
+  branch: "first",
+  ...shape,
+});
+/** A deep-row tool part whose payloads are shallow unless `shape` says otherwise. */
+const deepCall = (shape: Partial<DeepCallHistory> = {}): DeepCallHistory => ({
+  input: null,
+  output: null,
+  nested: null,
+  extra: null,
+  ...shape,
+});
+/** Media from turn 0's tools, then a tool step whose next request gets a 413, then the retry. */
+const mediaThen413 = (generated: ChatHistory, wire: ChatHistory["wire"]) =>
+  chat(generated, {
+    wire,
+    tooLarge: true,
+    turns: [
+      turn({ steps: [step({ calls: ["attach_file", "mcp_image", "bash"] })] }),
+      turn({ steps: [step({ calls: ["attach_file"] })], end: "error400", next: "resume" }),
+    ],
+  });
+const oneCall = (
+  generated: ChatHistory,
+  kind: StepHistory["calls"][number],
+  wire = generated.wire
+) => chat(generated, { wire, turns: [turn({ steps: [step({ calls: [kind, "bash"] })] })] });
+
+interface Construction {
+  name: string;
+  enters: readonly State[];
+  build: (generated: ChatHistory) => ChatHistory;
+}
+const CONSTRUCTED: readonly Construction[] = [
+  {
+    name: "two answered turns",
+    enters: ["a message after an answer"],
+    build: (generated) => chat(generated, { turns: [turn(), turn()] }),
+  },
+  {
+    name: "a Stop after a step, then resume",
+    enters: ["a resume after Stop"],
+    build: (generated) => chat(generated, { turns: [turn({ end: "stop", next: "resume" })] }),
+  },
+  {
+    name: "a Stop after a step, then a message",
+    enters: ["a message after Stop"],
+    build: (generated) => chat(generated, { turns: [turn({ end: "stop", next: "message" })] }),
+  },
+  {
+    name: "a Stop during thinking",
+    enters: ["a Stop during thinking"],
+    build: (generated) =>
+      chat(generated, {
+        wire: "anthropic",
+        thinking: true,
+        turns: [
+          turn({ final: { reasoning: "signed", answer: "none" }, end: "stop", next: "resume" }),
+        ],
+      }),
+  },
+  {
+    // filterEmptyAssistantMessages drops the OpenAI row of reasoning alone, so no [CONTINUE].
+    name: "an OpenAI Stop during thinking, then resume",
+    enters: ["a Stop during thinking", "a resume after Stop"],
+    build: (generated) =>
+      chat(generated, {
+        wire: "openai",
+        thinking: true,
+        turns: [
+          turn({
+            steps: [],
+            final: { reasoning: "signed", answer: "none" },
+            end: "stop",
+            next: "resume",
+          }),
+        ],
+      }),
+  },
+  {
+    name: "a 500 after a step, then retry",
+    enters: ["a retry after a 500 or 529"],
+    build: (generated) => chat(generated, { turns: [turn({ end: "error500", next: "resume" })] }),
+  },
+  {
+    name: "a 529 after a step, then retry",
+    enters: ["a retry after a 500 or 529"],
+    build: (generated) => chat(generated, { turns: [turn({ end: "error529", next: "resume" })] }),
+  },
+  {
+    name: "a 400 after a step, then retry",
+    enters: ["a retry after a 400"],
+    build: (generated) => chat(generated, { turns: [turn({ end: "error400", next: "resume" })] }),
+  },
+  {
+    name: "the recorded Anthropic response",
+    enters: ["the recorded Anthropic response", "a message after an answer"],
+    build: (generated) =>
+      chat(generated, {
+        wire: "anthropic",
+        turns: [turn({ final: { reasoning: "none", answer: "recorded" } }), turn()],
+      }),
+  },
+  {
+    name: "a native web search",
+    enters: ["a native web search"],
+    build: (generated) =>
+      chat(generated, {
+        wire: "anthropic",
+        thinking: true,
+        turns: [
+          turn({
+            steps: [step({ reasoning: "signed", calls: ["web_search", "bash"] })],
+            final: { reasoning: "signed", answer: "text" },
+          }),
+        ],
+      }),
+  },
+  {
+    name: "a tool that throws, on Anthropic",
+    enters: ["a tool that throws", "an ordinary call of a tool that threw"],
+    build: (generated) => oneCall(generated, "fails", "anthropic"),
+  },
+  {
+    name: "a tool that throws, on OpenAI",
+    enters: ["a tool that throws", "an ordinary call of a tool that threw"],
+    build: (generated) => oneCall(generated, "fails", "openai"),
+  },
+  {
+    // The replay tool of a thrown call's name converts the other calls of that name too.
+    name: "a tool that throws once and returns a string once",
+    enters: [
+      "a tool that throws",
+      "an ordinary call of a tool that threw",
+      "a thrown error text with a NUL",
+    ],
+    build: (generated) =>
+      chat(generated, {
+        turns: [turn({ steps: [step({ calls: ["string_fails", "string_result"] })] }), turn()],
+      }),
+  },
+  {
+    name: "two no-progress task_await polls",
+    enters: ["a run of no-progress task_await polls"],
+    build: (generated) =>
+      chat(generated, {
+        turns: [
+          turn({
+            steps: [
+              step({ text: null, calls: ["task_await"] }),
+              step({ text: null, calls: ["task_await"] }),
+            ],
+          }),
+        ],
+      }),
+  },
+  {
+    name: "a tool with model-only notes",
+    enters: ["a tool with model-only notes"],
+    build: (generated) => oneCall(generated, "notes_tool"),
+  },
+  {
+    name: "a tool that returns undefined",
+    enters: ["a tool that returns undefined"],
+    build: (generated) => oneCall(generated, "returns_undefined"),
+  },
+  {
+    name: "a 400 before any output, then a message",
+    enters: ["an empty reply then a user row"],
+    build: (generated) =>
+      chat(generated, { turns: [turn({ steps: [], end: "error400", next: "message" })] }),
+  },
+  {
+    // The resume's request merged [CONTINUE] into the attachments row; the rebuild drops it.
+    name: "an OpenAI resume after attachments, a 400 before any output, then a message",
+    enters: ["an empty reply then a user row"],
+    build: (generated) =>
+      chat(generated, {
+        wire: "openai",
+        turns: [
+          turn({ steps: [step({ calls: ["attach_file"] })], end: "error529", next: "resume" }),
+          turn({ steps: [], end: "error400", next: "message" }),
+          turn(),
+        ],
+      }),
+  },
+  {
+    name: "an OpenAI reply of reasoning and whitespace, then a message",
+    enters: ["an OpenAI reasoning-only reply then a user row"],
+    build: (generated) =>
+      chat(generated, {
+        wire: "openai",
+        thinking: true,
+        turns: [turn({ steps: [], final: { reasoning: "signed", answer: "whitespace" } }), turn()],
+      }),
+  },
+  {
+    name: "an MCP result without server identity",
+    enters: ["an MCP result without server identity"],
+    build: (generated) => oneCall(generated, "mcp_noid"),
+  },
+  {
+    name: "deep JSON tool output",
+    enters: ["deep JSON tool output"],
+    build: (generated) => oneCall(generated, "deep_json"),
+  },
+  {
+    name: "an MCP resource link with a NUL",
+    enters: ["an MCP part with a NUL"],
+    build: (generated) => oneCall(generated, "mcp_link"),
+  },
+  {
+    name: "whitespace-only text before a call",
+    enters: ["whitespace-only text in a step with calls"],
+    build: (generated) =>
+      chat(generated, { turns: [turn({ steps: [step({ text: "whitespace" })] })] }),
+  },
+  {
+    name: "MCP Apps context",
+    enters: ["MCP Apps context"],
+    build: (generated) => chat(generated, { appContext: true, turns: [turn(), turn()] }),
+  },
+  {
+    name: "MCP Apps context before user rows of an image alone, on Anthropic",
+    enters: ["MCP Apps context", "MCP Apps context before a user row of an image alone"],
+    build: (generated) =>
+      chat(generated, {
+        wire: "anthropic",
+        appContext: true,
+        turns: [turn({ image: "alone" }), turn({ image: "alone" })],
+      }),
+  },
+  {
+    name: "MCP Apps context before a tagged user row of an image alone, on OpenAI",
+    enters: [
+      "MCP Apps context",
+      "MCP Apps context before a user row of an image alone",
+      "a tagged user row of an image alone",
+    ],
+    build: (generated) =>
+      chat(generated, {
+        wire: "openai",
+        appContext: true,
+        tagIds: true,
+        turns: [turn(), turn({ image: "alone" })],
+      }),
+  },
+  {
+    // turnRequestBuilder puts the block before the image, after the late row: one text.
+    name: "MCP Apps context before a user row of an image alone after a late row, on Anthropic",
+    enters: [
+      "MCP Apps context",
+      "MCP Apps context before a user row of an image alone",
+      "MCP Apps context before a user row of an image alone after a late row",
+    ],
+    build: (generated) =>
+      chat(generated, {
+        wire: "anthropic",
+        appContext: true,
+        turns: [turn({ late: 1 }), turn({ image: "alone" })],
+      }),
+  },
+  {
+    name: "MCP Apps context, a Stop after a step, then resume",
+    enters: ["MCP Apps context", "MCP Apps context at a resume after Stop", "a resume after Stop"],
+    build: (generated) =>
+      chat(generated, { appContext: true, turns: [turn({ end: "stop", next: "resume" })] }),
+  },
+  {
+    name: "the model writes an agent-message tag",
+    enters: ["an agent-message label in the model's text"],
+    build: (generated) =>
+      chat(generated, { turns: [turn({ steps: [step({ text: "agentLookalike" })] })] }),
+  },
+  {
+    name: "Token Budget tags, a warning and a synthetic row",
+    enters: [
+      "Token Budget item-ID tags",
+      "a tagged user row of an image alone",
+      "a budget warning before a user row",
+      "a synthetic row before a user row",
+      "a message after an answer",
+    ],
+    build: (generated) =>
+      chat(generated, {
+        tagIds: true,
+        turns: [turn({ image: "alone" }), turn({ before: ["warning", "synthetic"] })],
+      }),
+  },
+  {
+    name: "a display-only row and a rejected row before a message",
+    enters: [
+      "a display-only row before a user row",
+      "a budget-rejected row before a user row",
+      "a message after an answer",
+    ],
+    build: (generated) =>
+      chat(generated, { turns: [turn(), turn({ before: ["hidden", "rejected"] })] }),
+  },
+  {
+    // placeRowsAfterTheTurnThatMissedThem moves both after the reply their request missed.
+    name: "two rows written between a request and its reply",
+    enters: ["two rows written between a request and its reply", "Token Budget item-ID tags"],
+    build: (generated) => chat(generated, { tagIds: true, turns: [turn({ late: 2 }), turn()] }),
+  },
+  {
+    name: "a result shaped like an image tool's",
+    enters: ["a result shaped like an image tool's", "a message after an answer"],
+    build: (generated) =>
+      chat(generated, { turns: [turn({ steps: [step({ calls: ["image_like"] })] }), turn()] }),
+  },
+  {
+    name: "a turn an older build wrote, on Anthropic with thinking",
+    enters: ["a turn an older build wrote", "an older build's thinking signature"],
+    build: (generated) =>
+      chat(generated, { wire: "anthropic", thinking: true, legacy: true, turns: [turn()] }),
+  },
+  {
+    name: "Anthropic thinking signed, redacted and unsigned, then a message",
+    enters: [
+      "redacted thinking before a rebuild",
+      "unsigned thinking in a step with calls",
+      "a message after an answer",
+    ],
+    build: (generated) =>
+      chat(generated, {
+        wire: "anthropic",
+        thinking: true,
+        turns: [
+          turn({
+            steps: [
+              step({ reasoning: "signed", calls: ["bash"] }),
+              step({ reasoning: "redacted", text: null, calls: ["bash"] }),
+              step({ reasoning: "unsigned", calls: ["bash"] }),
+            ],
+            final: { reasoning: "redacted", answer: "text" },
+          }),
+          turn(),
+        ],
+      }),
+  },
+  {
+    name: "a turn an older build wrote, then a native web search",
+    enters: ["a turn an older build wrote", "an older build's thinking before a native web search"],
+    build: (generated) =>
+      chat(generated, {
+        wire: "anthropic",
+        thinking: true,
+        legacy: true,
+        turns: [turn({ steps: [step({ reasoning: "signed", calls: ["web_search", "bash"] })] })],
+      }),
+  },
+  {
+    name: "a resume answered with thinking the wire drops, then a message",
+    enters: [
+      "a resume after Stop",
+      "a resume answered with thinking the wire drops, then a user row",
+    ],
+    build: (generated) =>
+      chat(generated, {
+        wire: "anthropic",
+        thinking: true,
+        turns: [
+          turn({
+            steps: [],
+            final: { reasoning: "signed", answer: "text" },
+            end: "stop",
+            next: "resume",
+          }),
+          turn({ steps: [], final: { reasoning: "unsigned", answer: "whitespace" } }),
+        ],
+      }),
+  },
+  {
+    name: "a turn an older build wrote, on OpenAI",
+    enters: ["a turn an older build wrote"],
+    build: (generated) => chat(generated, { wire: "openai", legacy: true, turns: [turn()] }),
+  },
+  {
+    name: "plan, exec, then plan again",
+    enters: ["a turn after an agent switch", "a plan handoff, then a new plan"],
+    build: (generated) =>
+      chat(generated, {
+        turns: [turn({ agent: "plan" }), turn({ agent: "exec" }), turn({ agent: "plan" })],
+      }),
+  },
+  {
+    name: "exec answers, a plan turn fails before any output, then exec",
+    enters: [
+      "a switch turn that leaves no reply row",
+      "an agent switch right after a turn that left no reply row",
+    ],
+    build: (generated) =>
+      chat(generated, {
+        turns: [
+          turn(),
+          turn({ agent: "plan", steps: [], end: "error400", next: "message" }),
+          turn(),
+        ],
+      }),
+  },
+  {
+    name: "a Stop in exec's answer, a plan resume fails before any output, then an exec resume",
+    enters: [
+      "a switch turn that leaves no reply row",
+      "an agent switch right after a turn that left no reply row",
+    ],
+    build: (generated) =>
+      chat(generated, {
+        turns: [
+          turn({ steps: [], end: "stop", next: "resume" }),
+          turn({ agent: "plan", steps: [], end: "error500", next: "resume" }),
+          turn(),
+        ],
+      }),
+  },
+  {
+    name: "a Stop in exec's answer, a plan resume fails before any output, then an exec message",
+    enters: [
+      "a switch turn that leaves no reply row",
+      "an agent switch right after a turn that left no reply row",
+    ],
+    build: (generated) =>
+      chat(generated, {
+        turns: [
+          turn({ steps: [], end: "stop", next: "resume" }),
+          turn({ agent: "plan", steps: [], end: "error400", next: "message" }),
+          turn(),
+        ],
+      }),
+  },
+  {
+    name: "a 400 before any output in exec, then plan",
+    enters: ["an agent change before any reply"],
+    build: (generated) =>
+      chat(generated, {
+        turns: [turn({ steps: [], end: "error400", next: "message" }), turn({ agent: "plan" })],
+      }),
+  },
+  {
+    name: "OpenAI reasoning and text before a call",
+    enters: ["OpenAI item references"],
+    build: (generated) =>
+      chat(generated, {
+        wire: "openai",
+        thinking: true,
+        turns: [turn({ steps: [step({ reasoning: "signed" })] })],
+      }),
+  },
+  {
+    name: "a turn an older build wrote with image_generate in text deltas, on Anthropic",
+    enters: [
+      "a turn an older build wrote",
+      "an older build's image_generate result, which has no source",
+      "an older build's texts in more than one part",
+    ],
+    build: (generated) =>
+      chat(generated, {
+        wire: "anthropic",
+        thinking: true,
+        legacy: true,
+        legacyTool: "image_generate",
+        legacyTextDeltas: true,
+      }),
+  },
+  {
+    name: "a turn an older build wrote with image_generate in text deltas, on OpenAI",
+    enters: [
+      "a turn an older build wrote",
+      "an older build's image_generate result, which has no source",
+      "an older build's texts in more than one part",
+    ],
+    build: (generated) =>
+      chat(generated, {
+        wire: "openai",
+        legacy: true,
+        legacyTool: "image_generate",
+        legacyTextDeltas: true,
+      }),
+  },
+  {
+    name: "a Stop during OpenAI reasoning after a step with calls, then resume",
+    enters: [
+      "a resume after Stop",
+      "a Stop that cut an OpenAI reasoning item before its encrypted content",
+    ],
+    build: (generated) =>
+      chat(generated, {
+        wire: "openai",
+        thinking: true,
+        turns: [
+          turn({
+            steps: [step({ reasoning: "signed" })],
+            final: { reasoning: "unsigned", answer: "none" },
+            end: "stop",
+            next: "resume",
+          }),
+          turn(),
+        ],
+      }),
+  },
+  {
+    name: "a Stop while an MCP call and an attachment run after a step, then resume, on Anthropic",
+    enters: [
+      "a resume after Stop",
+      "a resume after a Stop while calls ran",
+      "a Stop while an MCP call ran",
+    ],
+    build: (generated) =>
+      chat(generated, {
+        wire: "anthropic",
+        stopInTools: true,
+        turns: [
+          turn({
+            steps: [step(), step({ calls: ["mcp_text", "attach_file"], textAfter: true })],
+            end: "stop",
+            next: "resume",
+          }),
+        ],
+      }),
+  },
+  {
+    name: "a Stop while the only step's calls run, then a message, on OpenAI",
+    enters: [
+      "a message after Stop",
+      "a message after a Stop while calls ran",
+      "a Stop while the calls of a row's only step ran",
+    ],
+    build: (generated) =>
+      chat(generated, {
+        wire: "openai",
+        stopInTools: true,
+        turns: [
+          turn({
+            steps: [step({ text: null, calls: ["bash", "fails", "mcp_image"] })],
+            end: "stop",
+            next: "message",
+          }),
+        ],
+      }),
+  },
+  {
+    name: "a Stop during a step's second call after its first returned, on Anthropic",
+    enters: ["a resume after a Stop while calls ran", "a Stop after a call of its step returned"],
+    build: (generated) =>
+      chat(generated, {
+        wire: "anthropic",
+        stopInTools: true,
+        callsBeforeStop: 1,
+        turns: [
+          turn({
+            steps: [step({ calls: ["mcp_text", "bash", "fails"] })],
+            end: "stop",
+            next: "resume",
+          }),
+          turn(),
+        ],
+      }),
+  },
+  {
+    name: "a Stop during a step's third call after an attachment and a throw, on OpenAI",
+    enters: [
+      "a message after a Stop while calls ran",
+      "a Stop after a call of its step returned",
+      "a Stop after a call that returned media",
+    ],
+    build: (generated) =>
+      chat(generated, {
+        wire: "openai",
+        stopInTools: true,
+        callsBeforeStop: 2,
+        turns: [
+          turn({
+            steps: [step({ text: null, calls: ["attach_file", "fails", "bash_ansi"] })],
+            end: "stop",
+            next: "message",
+          }),
+          turn(),
+        ],
+      }),
+  },
+  {
+    name: "a Stop after an attachment returned, on Anthropic",
+    enters: ["a Stop after a call of its step returned", "a Stop after a call that returned media"],
+    build: (generated) =>
+      chat(generated, {
+        wire: "anthropic",
+        stopInTools: true,
+        callsBeforeStop: 1,
+        turns: [
+          turn({
+            steps: [step({ calls: ["attach_file", "mcp_image"], textAfter: true })],
+            end: "stop",
+            next: "resume",
+          }),
+        ],
+      }),
+  },
+  {
+    // The rejected call never runs: the Stop comes during the call after it, then the one before.
+    name: "a Stop while calls run beside a rejected input, on Anthropic",
+    enters: ["a Stop while calls ran beside a rejected input", "a resume after Stop"],
+    build: (generated) =>
+      chat(generated, {
+        wire: "anthropic",
+        stopInTools: true,
+        turns: [
+          turn({
+            steps: [step({ calls: ["deep_input", "bash"] })],
+            end: "stop",
+            next: "resume",
+          }),
+          turn({ steps: [step({ calls: ["bash", "deep_input"] })], end: "stop", next: "message" }),
+        ],
+      }),
+  },
+  {
+    name: "a Stop while a call runs after a rejected input, on OpenAI",
+    enters: [
+      "a Stop while calls ran beside a rejected input",
+      "a Stop after a call of its step returned",
+    ],
+    build: (generated) =>
+      chat(generated, {
+        wire: "openai",
+        stopInTools: true,
+        callsBeforeStop: 1,
+        turns: [
+          turn({
+            steps: [step({ text: null, calls: ["deep_input", "mcp_text", "bash"] })],
+            end: "stop",
+            next: "resume",
+          }),
+        ],
+      }),
+  },
+  {
+    // A step of rejected calls alone runs none, so its turn's Stop comes in the answer.
+    name: "a Stop after a step of rejected inputs alone, on Anthropic",
+    enters: ["a resume after Stop", "a streamed tool input over the bound"],
+    build: (generated) =>
+      chat(generated, {
+        wire: "anthropic",
+        stopInTools: true,
+        turns: [
+          turn({ steps: [step({ calls: ["deep_input"] })], end: "stop", next: "resume" }),
+          turn(),
+        ],
+      }),
+  },
+  {
+    name: "a Stop while the calls after signed thinking run, then resume, on Anthropic",
+    enters: ["a resume after a Stop while calls ran", "a Stop while calls ran after thinking"],
+    build: (generated) =>
+      chat(generated, {
+        wire: "anthropic",
+        thinking: true,
+        stopInTools: true,
+        turns: [
+          turn({
+            steps: [step({ reasoning: "signed", text: null, calls: ["bash"] })],
+            end: "stop",
+            next: "resume",
+          }),
+          turn(),
+        ],
+      }),
+  },
+  {
+    name: "a Stop while the calls after a native web search and its thinking run, on Anthropic",
+    enters: [
+      "a resume after a Stop while calls ran",
+      "a Stop while calls ran after a native web search",
+      "a Stop while calls ran after thinking",
+    ],
+    build: (generated) =>
+      chat(generated, {
+        wire: "anthropic",
+        thinking: true,
+        stopInTools: true,
+        turns: [
+          turn({
+            steps: [
+              step({ reasoning: "signed" }),
+              step({ reasoning: "signed", text: null, calls: ["web_search", "mcp_text"] }),
+            ],
+            end: "stop",
+            next: "resume",
+          }),
+          turn(),
+        ],
+      }),
+  },
+  {
+    // No thinking follows the search in the row, so no receipt: the turn's thinking stays.
+    name: "a Stop while the calls after a native web search run, thinking only before it",
+    enters: [
+      "a message after a Stop while calls ran",
+      "a Stop while calls ran after a native web search",
+    ],
+    build: (generated) =>
+      chat(generated, {
+        wire: "anthropic",
+        thinking: true,
+        stopInTools: true,
+        turns: [
+          turn({
+            steps: [
+              step({ reasoning: "signed" }),
+              step({ reasoning: "none", text: null, calls: ["web_search", "bash"] }),
+            ],
+            end: "stop",
+            next: "message",
+          }),
+        ],
+      }),
+  },
+  {
+    name: "an older build's output over the bound, on Anthropic",
+    enters: ["an older build's row with a payload over the bound", "an output over the bound"],
+    build: (generated) =>
+      chat(generated, { wire: "anthropic", deepRow: [deepCall({ output: deep() })] }),
+  },
+  {
+    name: "an older build's output over the bound, on OpenAI",
+    enters: ["an older build's row with a payload over the bound", "an output over the bound"],
+    build: (generated) =>
+      chat(generated, { wire: "openai", deepRow: [deepCall({ output: deep() })] }),
+  },
+  {
+    name: "an older build's input over the bound, on Anthropic",
+    enters: ["an older build's row with a payload over the bound", "an input over the bound"],
+    build: (generated) =>
+      chat(generated, { wire: "anthropic", deepRow: [deepCall({ input: deep() })] }),
+  },
+  {
+    name: "an older build's input over the bound, on OpenAI",
+    enters: ["an older build's row with a payload over the bound", "an input over the bound"],
+    build: (generated) =>
+      chat(generated, { wire: "openai", deepRow: [deepCall({ input: deep() })] }),
+  },
+  {
+    name: "an older build's output at the bound",
+    enters: ["an output at the bound"],
+    build: (generated) =>
+      chat(generated, { deepRow: [deepCall({ output: deep({ over: false }) })] }),
+  },
+  {
+    name: "an older build's input at the bound",
+    enters: ["an input at the bound"],
+    build: (generated) =>
+      chat(generated, { deepRow: [deepCall({ input: deep({ over: false }) })] }),
+  },
+  {
+    name: "an older build's chains of arrays, deep in a later child",
+    enters: [
+      "an older build's row with a payload over the bound",
+      "an output over the bound",
+      "an input over the bound",
+      "a chain of arrays over the bound",
+      "the depth reached in a later child",
+    ],
+    build: (generated) => {
+      const payload = deep({ container: "array", branch: "later" });
+      return chat(generated, { deepRow: [deepCall({ input: payload, output: payload })] });
+    },
+  },
+  {
+    name: "an older build's nested call over the bound",
+    enters: [
+      "an older build's row with a payload over the bound",
+      "a nested call's input over the bound",
+      "a nested call's output over the bound",
+    ],
+    build: (generated) =>
+      chat(generated, { deepRow: [deepCall({ nested: { input: deep(), output: deep() } })] }),
+  },
+  {
+    name: "an older build's tool parts, one over the bound",
+    enters: [
+      "an older build's row with a payload over the bound",
+      "an output over the bound",
+      "a tool part over the bound beside shallow ones",
+    ],
+    build: (generated) =>
+      chat(generated, { deepRow: [deepCall(), deepCall({ output: deep() }), deepCall()] }),
+  },
+  {
+    name: "an older build's deep key other than input and output",
+    enters: [
+      "an older build's row with a payload over the bound",
+      "a deep key other than input and output",
+    ],
+    build: (generated) => chat(generated, { deepRow: [deepCall({ extra: deep() })] }),
+  },
+  {
+    name: "a direct build over rows without metadata",
+    enters: ["direct: a user row without metadata", "direct: an assistant row without metadata"],
+    build: (generated) =>
+      chat(generated, {
+        corrupt: ["a user row without metadata", "an assistant row without metadata"],
+      }),
+  },
+  {
+    name: "a direct build over MCP results missing or unreadable",
+    enters: ["direct: a missing MCP result", "direct: an MCP result it cannot read"],
+    build: (generated) =>
+      chat(generated, { corrupt: ["a missing MCP result", "an MCP result it cannot read"] }),
+  },
+  {
+    name: "a direct build over inputs, image results and reasoning data of other shapes",
+    enters: [
+      "direct: tool inputs that are no object",
+      "direct: an image tool result of other shapes",
+      "direct: reasoning replay data of other types",
+    ],
+    build: (generated) =>
+      chat(generated, {
+        corrupt: [
+          "tool inputs that are no object",
+          "an image tool result of other shapes",
+          "reasoning replay data of other types",
+        ],
+      }),
+  },
+  {
+    name: "a direct build over step boundaries out of order",
+    enters: ["direct: step boundaries out of order"],
+    build: (generated) => chat(generated, { corrupt: ["step boundaries out of order"] }),
+  },
+  {
+    name: "a direct build over a tool part with its output redacted",
+    enters: ["direct: a tool part with its output redacted"],
+    build: (generated) => chat(generated, { corrupt: ["a tool part with its output redacted"] }),
+  },
+  {
+    name: "a direct build over an assistant row with nothing to send before every other row",
+    enters: ["direct: an assistant row with nothing to send before every other row"],
+    build: (generated) => chat(generated, { corrupt: ["an assistant row with nothing to send"] }),
+  },
+  {
+    name: "a streamed tool input over the bound, on Anthropic",
+    enters: ["a streamed tool input over the bound", "a message after an answer"],
+    build: (generated) =>
+      chat(generated, {
+        wire: "anthropic",
+        turns: [turn({ steps: [step({ calls: ["deep_input", "bash"] })] }), turn()],
+      }),
+  },
+  {
+    // OpenAI names the step's reasoning and text by item_reference in-turn, its calls inline.
+    name: "a streamed tool input over the bound after reasoning, on OpenAI",
+    enters: ["a streamed tool input over the bound", "OpenAI item references"],
+    build: (generated) =>
+      chat(generated, {
+        wire: "openai",
+        thinking: true,
+        turns: [turn({ steps: [step({ reasoning: "signed", calls: ["bash", "deep_input"] })] })],
+      }),
+  },
+  {
+    name: "tool media, then a 413 and its retry, on Anthropic",
+    enters: ["a retry after a 413", "older tool media at a request after a 413"],
+    build: (generated) => mediaThen413(generated, "anthropic"),
+  },
+  {
+    name: "tool media, then a 413 and its retry, on OpenAI",
+    enters: ["a retry after a 413", "older tool media at a request after a 413"],
+    build: (generated) => mediaThen413(generated, "openai"),
+  },
+  {
+    // The retry completes, so the final wake builds without the drop.
+    name: "tool media, a 413, a retry that completes, then a message, on Anthropic",
+    enters: [
+      "a retry after a 413",
+      "older tool media at a request after a 413",
+      "older tool media after the turn that completed after a 413",
+    ],
+    build: (generated) =>
+      chat(generated, {
+        wire: "anthropic",
+        tooLarge: true,
+        turns: [
+          turn({ steps: [step({ calls: ["attach_file", "mcp_image", "bash"] })] }),
+          turn({ steps: [step({ calls: ["attach_file"] })], end: "error400", next: "resume" }),
+          turn({ steps: [step({ calls: ["attach_file"] })] }),
+        ],
+      }),
+  },
+  {
+    name: "tool media, a 413 before any output, then a message that completes, on OpenAI",
+    enters: [
+      "a message after a 413",
+      "older tool media at a request after a 413",
+      "older tool media after the turn that completed after a 413",
+    ],
+    build: (generated) =>
+      chat(generated, {
+        wire: "openai",
+        tooLarge: true,
+        turns: [
+          turn({ steps: [step({ calls: ["attach_file", "mcp_image", "bash"] })] }),
+          turn({ steps: [], end: "error400", next: "message" }),
+          turn({ steps: [step({ calls: ["attach_file"] })] }),
+        ],
+      }),
+  },
+  {
+    // The final wake's rebuild reads the drop's record from the whitespace reply's row.
+    name: "tool media, a 413 before any output, then a message answered with whitespace, on Anthropic",
+    enters: [
+      "a message after a 413",
+      "older tool media at a request after a 413",
+      "older tool media after a 413's drop ended with an empty reply",
+    ],
+    build: (generated) =>
+      chat(generated, {
+        wire: "anthropic",
+        tooLarge: true,
+        turns: [
+          turn({ steps: [step({ calls: ["attach_file", "mcp_image", "bash"] })] }),
+          turn({ steps: [], end: "error400", next: "message" }),
+          turn({ steps: [], final: { reasoning: "none", answer: "whitespace" } }),
+        ],
+      }),
+  },
+  {
+    name: "a reply of thinking alone, then a final wake with thinking off",
+    enters: ["thinking turned off after a reply of thinking alone", "a message after an answer"],
+    build: (generated) =>
+      chat(generated, {
+        wire: "anthropic",
+        thinking: true,
+        finalThinkingOff: true,
+        turns: [
+          turn({ steps: [], final: { reasoning: "signed", answer: "none" } }),
+          turn({ final: { reasoning: "redacted", answer: "whitespace" } }),
+        ],
+      }),
+  },
+  {
+    name: "a plan Stop in thinking alone, an exec resume, then a final wake with thinking off",
+    enters: [
+      "thinking turned off after a switch note that followed a partial row of thinking alone",
+      "a turn after an agent switch",
+    ],
+    build: (generated) =>
+      chat(generated, {
+        wire: "anthropic",
+        thinking: true,
+        finalThinkingOff: true,
+        turns: [
+          turn({
+            agent: "plan",
+            steps: [],
+            final: { reasoning: "signed", answer: "whitespace" },
+            end: "stop",
+            next: "resume",
+          }),
+          turn({ agent: "exec" }),
+        ],
+      }),
+  },
+  {
+    name: "a Stop in thinking alone, a message, a native web search, then thinking off",
+    enters: [
+      "thinking turned off after a reply of thinking alone",
+      "thinking turned off after a reply of thinking alone, then a native web search",
+      "a message after Stop",
+      "a native web search",
+    ],
+    build: (generated) =>
+      chat(generated, {
+        wire: "anthropic",
+        thinking: true,
+        finalThinkingOff: true,
+        turns: [
+          turn({ steps: [], final: { reasoning: "signed", answer: "none" }, end: "stop" }),
+          turn({ steps: [step({ reasoning: "signed", calls: ["web_search", "bash"] })] }),
+          // Its requests come after the search's receipt, so they sent the user rows apart.
+          turn(),
+        ],
+      }),
+  },
+  {
+    name: "a Stop in a later step of thinking alone, then a resume with thinking off",
+    enters: [
+      "thinking turned off after a reply of thinking alone",
+      "thinking turned off after a Stop in a later step of thinking alone",
+      "a resume after Stop",
+    ],
+    build: (generated) =>
+      chat(generated, {
+        wire: "anthropic",
+        thinking: true,
+        finalThinkingOff: true,
+        turns: [
+          turn({
+            steps: [step({ reasoning: "signed" })],
+            final: { reasoning: "redacted", answer: "whitespace" },
+            end: "stop",
+            next: "resume",
+          }),
+        ],
+      }),
+  },
+  {
+    name: "a Stop in thinking alone after an attach_file result, then a resume with thinking off",
+    enters: [
+      "thinking turned off after a reply of thinking alone",
+      "thinking turned off after a Stop in a later step of thinking alone",
+      "thinking turned off after a Stop in thinking alone after a tool-media row",
+      "a resume after Stop",
+    ],
+    build: (generated) =>
+      chat(generated, {
+        wire: "anthropic",
+        thinking: true,
+        finalThinkingOff: true,
+        turns: [
+          turn({
+            steps: [step({ reasoning: "signed", calls: ["attach_file"] })],
+            final: { reasoning: "redacted", answer: "whitespace" },
+            end: "stop",
+            next: "resume",
+          }),
+        ],
+      }),
+  },
+  {
+    name: "a Stop in a reply of thinking alone, then a resume with thinking off",
+    enters: ["thinking turned off after a reply of thinking alone", "a resume after Stop"],
+    build: (generated) =>
+      chat(generated, {
+        wire: "anthropic",
+        thinking: true,
+        finalThinkingOff: true,
+        turns: [
+          turn({
+            steps: [],
+            final: { reasoning: "signed", answer: "none" },
+            end: "stop",
+            next: "resume",
+          }),
+        ],
+      }),
+  },
+  {
+    name: "signed and redacted thinking, then a final wake with thinking off",
+    enters: ["thinking turned off after thinking went out"],
+    build: (generated) =>
+      chat(generated, {
+        wire: "anthropic",
+        thinking: true,
+        finalThinkingOff: true,
+        turns: [
+          turn({
+            steps: [step({ reasoning: "signed" }), step({ reasoning: "redacted" })],
+            final: { reasoning: "signed", answer: "text" },
+          }),
+        ],
+      }),
+  },
+];
+
+const histories = {
+  arbitrary: chatArb,
+  runs: 4,
+  fixedSeeds: [1],
+  bases: 1,
+  states: ALL_STATES,
+  constructed: CONSTRUCTED,
+};
+
+// ---------------------------------------------------------------------------------------------
+// Calibrations: wrong answers each law must reject.
+// ---------------------------------------------------------------------------------------------
+
+type Body = Record<string, unknown>;
+/** The trace with turn `index`'s request `k` edited (a copy). */
+function editSent(
+  trace: readonly Observation[],
+  index: number,
+  k: number,
+  edit: (body: Body) => Body
+): Observation[] {
+  return trace.map((observation) =>
+    observation.checkpoint === `turn ${index}: sent` && Array.isArray(observation.value)
+      ? {
+          ...observation,
+          value: observation.value.map((body: unknown, at) =>
+            at === k ? edit(JSON.parse(JSON.stringify(body)) as Body) : body
+          ),
+        }
+      : observation
+  );
+}
+/** Replaces every block or item of the body that `test` selects with `map`'s result. */
+function replaceBlocks(
+  body: Body,
+  test: (block: Body) => boolean,
+  map: (block: Body) => Body
+): Body {
+  const visit = (value: unknown): unknown => {
+    if (Array.isArray(value)) return value.map(visit);
+    if (typeof value !== "object" || value === null) return value;
+    const record = Object.fromEntries(
+      Object.entries(value as Body).map(([key, inner]) => [key, visit(inner)])
+    );
+    return test(record) ? map(record) : record;
+  };
+  return visit(body) as Body;
+}
+/** Drops every block or item of the body that `test` selects. */
+function dropBlocks(body: Body, test: (block: Body) => boolean): Body {
+  const visit = (value: unknown): unknown => {
+    if (Array.isArray(value)) {
+      return value
+        .filter((item) => typeof item !== "object" || item === null || !test(item as Body))
+        .map(visit);
+    }
+    if (typeof value !== "object" || value === null) return value;
+    return Object.fromEntries(
+      Object.entries(value as Body).map(([key, inner]) => [key, visit(inner)])
+    );
+  };
+  return visit(body) as Body;
+}
+/** Rewrites every string field `field` of the body's blocks or items that `test` selects. */
+function rewrite(
+  body: Body,
+  test: (block: Body) => boolean,
+  field: string,
+  map: (value: string) => string
+): Body {
+  const visit = (value: unknown): unknown => {
+    if (Array.isArray(value)) return value.map(visit);
+    if (typeof value !== "object" || value === null) return value;
+    const record = Object.fromEntries(
+      Object.entries(value as Body).map(([key, inner]) => [key, visit(inner)])
+    );
+    return test(record) && typeof record[field] === "string"
+      ? { ...record, [field]: map(record[field]) }
+      : record;
+  };
+  return visit(body) as Body;
+}
+
+oracleProperty({
+  id: "request-prefix-next-request-repeats-the-last",
+  // Every law reads the whole rebuild, so each owns the same functions: the rebuild path and
+  // what StreamManager persists that the rebuild reads back. The gap check's reference tree does
+  // not follow `@/` imports, so each function the path reaches through one is listed here.
+  owns: [
+    "src/node/services/messagePipeline.ts#convertMessagesForProvider",
+    "src/node/services/turnContextAssembler.ts#prepareProviderRequestMessages",
+    "src/node/services/turnContextAssembler.ts#buildRequestMessages",
+    "src/node/services/turnContextAssembler.ts#insertRequestContextMessage",
+    "src/node/services/turnEngine/StepPreparation.ts#transformStepMessages",
+    "src/node/services/mcpModelOutput.ts#prepareMcpReplay",
+    "src/node/services/mcpModelOutput.ts#createReplayTool",
+    "src/node/services/mcpModelOutput.ts#inTurnReplay",
+    "src/node/services/mcpModelOutput.ts#replayMcpModelOutput",
+    "src/node/utils/messages/reasoningProviderOptions.ts#attachReasoningReplayMetadata",
+    "src/node/utils/messages/reasoningProviderOptions.ts#mergeReasoningProviderOptions",
+    "src/node/utils/messages/anthropicThinkingReplay.ts#planAnthropicThinkingStrip",
+    "src/node/utils/messages/insertStepStartPartsForSdk.ts#insertStepStartPartsForSdk",
+    "src/node/utils/messages/answerInterruptedToolCalls.ts#answerInterruptedToolCalls",
+    "src/node/services/turnEngine/StepApply.ts#turnReplayOffAfterServerTool",
+    "src/node/services/turnEngine/StepApply.ts#moveAnthropicThinkingReplayPoint",
+    "src/node/services/turnEngine/StepApply.ts#StepApply.storeCompletion",
+    "src/node/services/turnEngine/StepApply.ts#storeToolResult",
+    "src/node/services/turnEngine/StepApply.ts#persistableToolOutput",
+    "src/node/services/turnEngine/partFold.ts#foldToolError",
+    "src/node/services/turnEngine/partFold.ts#sdkToolErrorText",
+    "src/browser/utils/messages/applyToolOutputRedaction.ts#redactToolOutputsForModel",
+    "src/browser/utils/messages/modelMessageTransform.ts#injectAgentTransition",
+    "src/browser/utils/messages/modelMessageTransform.ts#agentTransitionNote",
+    "src/browser/utils/messages/modelMessageTransform.ts#filterEmptyAssistantMessages",
+    "src/common/utils/tools/toolPayloadDepth.ts#boundToolPayloadDepth",
+    "src/node/services/historyScanner.ts#isReadableHistoryMessage",
+    "src/browser/utils/messages/sanitizeToolInput.ts#sanitizeToolInputs",
+    "src/node/services/toolInputDepthGuardMiddleware.ts#rejectDeepToolCallInput",
+  ],
+  law: {
+    statement:
+      'For every chat and every rebuild point (next user message, resume after Stop, reload, retry after a provider error), the first request rebuilt from chat.jsonl starts with the bytes of the last request the turn sent plus that step\'s response (after a short fixed normalization list: cache-marker positions, Anthropic `caller: {type:"direct"}`, and the OpenAI reference form per D12), and then adds only new content.',
+    authority: `anthropicThinkingReplay.ts:89; providerOutputSanitization.ts:129-130; promptCachePrefix.inTurnVsRebuild.test.ts:372-373; internalToolResultFields.ts:48-50; mcpModelOutput.ts:68-72; messagePipeline.ts:221-227. ${DECISIONS}`,
+    limits: `${SCOPE} ${CLASS_LIMITS} Its domain excludes a row an older build wrote with a tool payload deeper than MAX_TOOL_PAYLOAD_JSON_DEPTH: every rebuild sends the rejection text in that payload's place, not the bytes that build sent, and L6 covers it (${DECISION}, D4). A turn's new content is its last response, a result for each call a Stop left running (the failed result INTERRUPTED_TOOL_RESULT, ${DECISION_Q}, Q3c) beside the result of each call of that step that returned before it (owed by the call it answers: no request carried it, and what a tool's result looks like is the tool's) and the row of their media, and the rows that start the next turn: its user row, or the [CONTINUE] row a resume adds after a row StreamManager left partial. ${EXCEPTIONS} ${NOT_GENERATED}`,
+  },
+  histories,
+  resolve: resolveChat,
+  model: (plan) => expectedOf(plan),
+  reached: (plan) => reached(plan),
+  driver: replayChat,
+  check: checkPrefix,
+  timeout: 300_000,
+  calibrations: [
+    {
+      name: "the rebuild rewrites the recorded answer",
+      law: "the next request repeats the last one",
+      history: { constructed: "the recorded Anthropic response" },
+      corrupt: (trace) =>
+        editSent(trace, 1, 0, (body) =>
+          rewrite(
+            body,
+            (block) => block.type === "text",
+            "text",
+            (text) => (text === "done" ? "done." : text)
+          )
+        ),
+    },
+    {
+      name: "the turn after a switch rewrites its agent note",
+      law: "the next request repeats the last one",
+      history: { constructed: "plan, exec, then plan again" },
+      corrupt: (trace) =>
+        editSent(trace, 3, 0, (body) =>
+          rewrite(
+            body,
+            (block) => typeof block.text === "string",
+            "text",
+            (text) => text.replace("Agent switched from exec to plan", "Agent changed to plan")
+          )
+        ),
+    },
+    {
+      // A retry that ignores the drop: the MCP image of turn 0 goes out again.
+      name: "the retry after a 413 sends an older tool result's image again",
+      law: "the next request repeats the last one",
+      history: { constructed: "tool media, then a 413 and its retry, on Anthropic" },
+      corrupt: (trace) => {
+        const sent = trace.find((observation) => observation.checkpoint === "turn 1: sent");
+        const failed = (Array.isArray(sent?.value) ? sent.value.at(-1) : null) as Body | null;
+        const result = (block: Body) =>
+          block.type === "tool_result" && block.tool_use_id === "t0s0c1";
+        let image: unknown = null;
+        replaceBlocks(failed ?? {}, result, (block) => {
+          image = block.content;
+          return block;
+        });
+        return editSent(trace, 2, 0, (body) =>
+          replaceBlocks(body, result, (block) => ({ ...block, content: image }))
+        );
+      },
+    },
+    {
+      // What the rebuild sent before the fix: ignoreIncompleteToolCalls dropped the running calls.
+      name: "the rebuild after a Stop while calls ran drops those calls",
+      law: "the next request repeats the last one",
+      history: {
+        constructed:
+          "a Stop while an MCP call and an attachment run after a step, then resume, on Anthropic",
+      },
+      corrupt: (trace) =>
+        editSent(trace, 1, 0, (body) =>
+          dropBlocks(body, (block) =>
+            [block.id, block.tool_use_id].some((id) => id === "t0s1c0" || id === "t0s1c1")
+          )
+        ),
+    },
+    {
+      // What the rebuild sends at thinking off on a model that does not bind: the blocks stay.
+      name: "the rebuild with thinking off keeps the thinking earlier requests sent",
+      law: "the next request repeats the last one",
+      history: { constructed: "signed and redacted thinking, then a final wake with thinking off" },
+      corrupt: (trace) => {
+        const sent = trace.find((observation) => observation.checkpoint === "turn 0: sent");
+        const last = (Array.isArray(sent?.value) ? sent.value.at(-1) : null) as Body | null;
+        const kept = Array.isArray(last?.messages) ? (last.messages as unknown[]) : [];
+        return editSent(trace, 1, 0, (body) => ({
+          ...body,
+          messages: [...kept, ...(body.messages as unknown[]).slice(kept.length)],
+        }));
+      },
+    },
+    {
+      name: "the turn after a switch turn that left no reply row drops that turn's note",
+      law: "the next request repeats the last one",
+      history: { constructed: "exec answers, a plan turn fails before any output, then exec" },
+      corrupt: (trace) =>
+        editSent(trace, 2, 0, (body) =>
+          rewrite(
+            body,
+            (block) => typeof block.text === "string",
+            "text",
+            (text) => text.replace(/\[Agent switched from exec to plan\.[^\]]*\]\n?/, "")
+          )
+        ),
+    },
+  ],
+});
+
+oracleProperty({
+  id: "request-prefix-steps-only-append",
+  owns: [
+    "src/node/services/messagePipeline.ts#convertMessagesForProvider",
+    "src/node/services/turnContextAssembler.ts#prepareProviderRequestMessages",
+    "src/node/services/turnContextAssembler.ts#buildRequestMessages",
+    "src/node/services/turnContextAssembler.ts#insertRequestContextMessage",
+    "src/node/services/turnEngine/StepPreparation.ts#transformStepMessages",
+    "src/node/services/mcpModelOutput.ts#prepareMcpReplay",
+    "src/node/services/mcpModelOutput.ts#createReplayTool",
+    "src/node/services/mcpModelOutput.ts#inTurnReplay",
+    "src/node/services/mcpModelOutput.ts#replayMcpModelOutput",
+    "src/node/utils/messages/reasoningProviderOptions.ts#attachReasoningReplayMetadata",
+    "src/node/utils/messages/reasoningProviderOptions.ts#mergeReasoningProviderOptions",
+    "src/node/utils/messages/anthropicThinkingReplay.ts#planAnthropicThinkingStrip",
+    "src/node/utils/messages/insertStepStartPartsForSdk.ts#insertStepStartPartsForSdk",
+    "src/node/utils/messages/answerInterruptedToolCalls.ts#answerInterruptedToolCalls",
+    "src/node/services/turnEngine/StepApply.ts#turnReplayOffAfterServerTool",
+    "src/node/services/turnEngine/StepApply.ts#moveAnthropicThinkingReplayPoint",
+    "src/node/services/turnEngine/StepApply.ts#StepApply.storeCompletion",
+    "src/node/services/turnEngine/StepApply.ts#storeToolResult",
+    "src/node/services/turnEngine/StepApply.ts#persistableToolOutput",
+    "src/node/services/turnEngine/partFold.ts#foldToolError",
+    "src/node/services/turnEngine/partFold.ts#sdkToolErrorText",
+    "src/browser/utils/messages/applyToolOutputRedaction.ts#redactToolOutputsForModel",
+    "src/browser/utils/messages/modelMessageTransform.ts#injectAgentTransition",
+    "src/browser/utils/messages/modelMessageTransform.ts#agentTransitionNote",
+    "src/browser/utils/messages/modelMessageTransform.ts#filterEmptyAssistantMessages",
+    "src/common/utils/tools/toolPayloadDepth.ts#boundToolPayloadDepth",
+    "src/node/services/historyScanner.ts#isReadableHistoryMessage",
+    "src/browser/utils/messages/sanitizeToolInput.ts#sanitizeToolInputs",
+    "src/node/services/toolInputDepthGuardMiddleware.ts#rejectDeepToolCallInput",
+  ],
+  law: {
+    statement:
+      "For every turn, each in-turn request starts with the previous step's request plus that step's response and results, except at a thinking-strip receipt the turn wrote (moves forward only).",
+    authority: `promptCachePrefixMonitor.ts:4-6; promptCachePrefix.inTurnVsRebuild.test.ts:812, :873. The AI SDK sends a failed request again on a retryable status (maxRetries 2), so a 500 or 529 sends the same bytes three times and a 400 once (observed). ${DECISIONS}`,
+    limits: `${SCOPE} ${CLASS_LIMITS} A result is judged whole where a decision states its bytes (a thrown error's \`Error: boom\`, ${DECISION}, decision 2), and otherwise by what it answers (its kind and call id) and whether it is the AI SDK's tool error (a call whose tool threw or whose input Xum rejected); its content is the tool's, and L3 holds the rebuild to it. ${NOT_GENERATED}`,
+  },
+  histories,
+  resolve: resolveChat,
+  model: (plan) => expectedOf(plan),
+  reached: (plan) => reached(plan),
+  driver: replayChat,
+  check: checkAppendOnly,
+  timeout: 300_000,
+  calibrations: [
+    {
+      name: "a step's request rewrites the call the step before it made",
+      law: "a turn's steps only append",
+      history: { constructed: "a Stop after a step, then a message" },
+      corrupt: (trace) =>
+        editSent(trace, 0, 1, (body) =>
+          rewrite(
+            body,
+            (block) => block.type === "tool_use" || block.type === "function_call",
+            "name",
+            (name) => `${name}_renamed`
+          )
+        ),
+    },
+    {
+      // Decision 2 states the thrown error's bytes, so L2 owes that result whole.
+      name: "a step's request sends a thrown call's error with other text",
+      law: "a turn's steps only append",
+      history: { constructed: "a tool that throws, on Anthropic" },
+      corrupt: (trace) =>
+        editSent(trace, 0, 1, (body) =>
+          rewrite(
+            body,
+            (block) => block.type === "tool_result" && block.is_error === true,
+            "content",
+            (content) => content.replace("boom", "bam")
+          )
+        ),
+    },
+    {
+      name: "a step's request sends a rejected input's result as no error",
+      law: "a turn's steps only append",
+      history: { constructed: "a streamed tool input over the bound, on Anthropic" },
+      corrupt: (trace) =>
+        editSent(trace, 0, 1, (body) =>
+          replaceBlocks(
+            body,
+            (block) => block.type === "tool_result" && block.tool_use_id === "t0s0c0",
+            (block) =>
+              Object.fromEntries(Object.entries(block).filter(([key]) => key !== "is_error"))
+          )
+        ),
+    },
+  ],
+});
+
+oracleProperty({
+  id: "request-prefix-same-conversation",
+  owns: [
+    "src/node/services/messagePipeline.ts#convertMessagesForProvider",
+    "src/node/services/turnContextAssembler.ts#prepareProviderRequestMessages",
+    "src/node/services/turnContextAssembler.ts#buildRequestMessages",
+    "src/node/services/turnContextAssembler.ts#insertRequestContextMessage",
+    "src/node/services/turnEngine/StepPreparation.ts#transformStepMessages",
+    "src/node/services/mcpModelOutput.ts#prepareMcpReplay",
+    "src/node/services/mcpModelOutput.ts#createReplayTool",
+    "src/node/services/mcpModelOutput.ts#inTurnReplay",
+    "src/node/services/mcpModelOutput.ts#replayMcpModelOutput",
+    "src/node/utils/messages/reasoningProviderOptions.ts#attachReasoningReplayMetadata",
+    "src/node/utils/messages/reasoningProviderOptions.ts#mergeReasoningProviderOptions",
+    "src/node/utils/messages/anthropicThinkingReplay.ts#planAnthropicThinkingStrip",
+    "src/node/utils/messages/insertStepStartPartsForSdk.ts#insertStepStartPartsForSdk",
+    "src/node/utils/messages/answerInterruptedToolCalls.ts#answerInterruptedToolCalls",
+    "src/node/services/turnEngine/StepApply.ts#turnReplayOffAfterServerTool",
+    "src/node/services/turnEngine/StepApply.ts#moveAnthropicThinkingReplayPoint",
+    "src/node/services/turnEngine/StepApply.ts#StepApply.storeCompletion",
+    "src/node/services/turnEngine/StepApply.ts#storeToolResult",
+    "src/node/services/turnEngine/StepApply.ts#persistableToolOutput",
+    "src/node/services/turnEngine/partFold.ts#foldToolError",
+    "src/node/services/turnEngine/partFold.ts#sdkToolErrorText",
+    "src/browser/utils/messages/applyToolOutputRedaction.ts#redactToolOutputsForModel",
+    "src/browser/utils/messages/modelMessageTransform.ts#injectAgentTransition",
+    "src/browser/utils/messages/modelMessageTransform.ts#agentTransitionNote",
+    "src/browser/utils/messages/modelMessageTransform.ts#filterEmptyAssistantMessages",
+    "src/common/utils/tools/toolPayloadDepth.ts#boundToolPayloadDepth",
+    "src/node/services/historyScanner.ts#isReadableHistoryMessage",
+    "src/browser/utils/messages/sanitizeToolInput.ts#sanitizeToolInputs",
+    "src/node/services/toolInputDepthGuardMiddleware.ts#rejectDeepToolCallInput",
+  ],
+  law: {
+    statement:
+      "For every rebuild, each step the turn ran is one assistant message with its text, thinking and calls in the order produced; each call has exactly one result right after its message, with the same content and the same error flag the turn sent (a call a Stop left running: a failed result that says it was interrupted); no turn vanishes; two user rows stay two (separate blocks, see D5).",
+    authority: `The provider documents that tool results answer the calls of the message right before them, and thinking blocks go back unmodified (Anthropic tool use and extended thinking pages). ${DECISIONS}`,
+    limits: `${SCOPE} ${CLASS_LIMITS} A result's content is the one the turn sent, read from the turn's requests; the model does not say what a tool's result looks like. A call of the step a Stop came during that returned before it (a step's calls run one at a time, withSequentialExecution) has a result no request carried, so it is judged by the call it answers here, and its bytes by L1 on every later rebuild. A call a Stop left running has no result any request sent: the model owes INTERRUPTED_TOOL_RESULT in the form the AI SDK writes a tool's error text (Anthropic: the text with \`is_error: true\`; OpenAI: \`{"error": text}\` as the output; observed in @ai-sdk/anthropic and @ai-sdk/openai and in the request bodies here; ${DECISION_Q}, Q3c). ${EXCEPTIONS} ${NOT_GENERATED}`,
+  },
+  histories,
+  resolve: resolveChat,
+  model: (plan) => expectedOf(plan),
+  reached: (plan) => reached(plan),
+  driver: replayChat,
+  check: checkConversation,
+  timeout: 300_000,
+  calibrations: [
+    {
+      name: "the rebuild replays a result with other content",
+      law: "the model sees the same conversation",
+      history: { constructed: "a Stop after a step, then a message" },
+      corrupt: (trace) =>
+        editSent(trace, 1, 0, (body) =>
+          rewrite(
+            body,
+            (block) => block.type === "tool_result" || block.type === "function_call_output",
+            body.messages === undefined ? "output" : "content",
+            (content) => content.replace("hi", "bye")
+          )
+        ),
+    },
+    {
+      name: "the rebuild answers a call a Stop left running as a success",
+      law: "the model sees the same conversation",
+      history: { constructed: "a Stop while the only step's calls run, then a message, on OpenAI" },
+      corrupt: (trace) =>
+        editSent(trace, 1, 0, (body) =>
+          replaceBlocks(
+            body,
+            (block) => block.type === "function_call_output" && block.call_id === "t0s0c1",
+            (block) => ({ ...block, output: JSON.stringify({ success: true, output: "hi" }) })
+          )
+        ),
+    },
+    {
+      // The MCP Apps context leaves both sides (class 10's limit); the row's image does not.
+      name: "the rebuild drops the image of a row the MCP Apps context went out before",
+      law: "the model sees the same conversation",
+      history: {
+        constructed: "MCP Apps context before user rows of an image alone, on Anthropic",
+      },
+      corrupt: (trace) =>
+        editSent(trace, 1, 0, (body) => {
+          let first = true;
+          return dropBlocks(body, (block) => {
+            const drop = first && block.type === "image";
+            if (drop) first = false;
+            return drop;
+          });
+        }),
+    },
+    {
+      name: "the rebuild answers a call that returned before a Stop as interrupted",
+      law: "the model sees the same conversation",
+      history: {
+        constructed: "a Stop during a step's second call after its first returned, on Anthropic",
+      },
+      corrupt: (trace) =>
+        editSent(trace, 1, 0, (body) =>
+          replaceBlocks(
+            body,
+            (block) => block.type === "tool_result" && block.tool_use_id === "t0s0c0",
+            (block) => ({ ...block, content: INTERRUPTED_TOOL_RESULT, is_error: true })
+          )
+        ),
+    },
+  ],
+});
+
+oracleProperty({
+  id: "request-prefix-reload-changes-nothing",
+  owns: [
+    "src/node/services/messagePipeline.ts#convertMessagesForProvider",
+    "src/node/services/turnContextAssembler.ts#prepareProviderRequestMessages",
+    "src/node/services/turnContextAssembler.ts#buildRequestMessages",
+    "src/node/services/turnContextAssembler.ts#insertRequestContextMessage",
+    "src/node/services/turnEngine/StepPreparation.ts#transformStepMessages",
+    "src/node/services/mcpModelOutput.ts#prepareMcpReplay",
+    "src/node/services/mcpModelOutput.ts#createReplayTool",
+    "src/node/services/mcpModelOutput.ts#inTurnReplay",
+    "src/node/services/mcpModelOutput.ts#replayMcpModelOutput",
+    "src/node/utils/messages/reasoningProviderOptions.ts#attachReasoningReplayMetadata",
+    "src/node/utils/messages/reasoningProviderOptions.ts#mergeReasoningProviderOptions",
+    "src/node/utils/messages/anthropicThinkingReplay.ts#planAnthropicThinkingStrip",
+    "src/node/utils/messages/insertStepStartPartsForSdk.ts#insertStepStartPartsForSdk",
+    "src/node/utils/messages/answerInterruptedToolCalls.ts#answerInterruptedToolCalls",
+    "src/node/services/turnEngine/StepApply.ts#turnReplayOffAfterServerTool",
+    "src/node/services/turnEngine/StepApply.ts#moveAnthropicThinkingReplayPoint",
+    "src/node/services/turnEngine/StepApply.ts#StepApply.storeCompletion",
+    "src/node/services/turnEngine/StepApply.ts#storeToolResult",
+    "src/node/services/turnEngine/StepApply.ts#persistableToolOutput",
+    "src/node/services/turnEngine/partFold.ts#foldToolError",
+    "src/node/services/turnEngine/partFold.ts#sdkToolErrorText",
+    "src/browser/utils/messages/applyToolOutputRedaction.ts#redactToolOutputsForModel",
+    "src/browser/utils/messages/modelMessageTransform.ts#injectAgentTransition",
+    "src/browser/utils/messages/modelMessageTransform.ts#agentTransitionNote",
+    "src/browser/utils/messages/modelMessageTransform.ts#filterEmptyAssistantMessages",
+    "src/common/utils/tools/toolPayloadDepth.ts#boundToolPayloadDepth",
+    "src/node/services/historyScanner.ts#isReadableHistoryMessage",
+    "src/browser/utils/messages/sanitizeToolInput.ts#sanitizeToolInputs",
+    "src/node/services/toolInputDepthGuardMiddleware.ts#rejectDeepToolCallInput",
+  ],
+  law: {
+    statement:
+      "Rebuilding in the live process and with a fresh HistoryService give the same bytes.",
+    authority: `AGENTS.md: a restart must not change what a workspace sends (self-healing reads at load time). ${DECISIONS}`,
+    limits: `${SCOPE} The two rebuilds share one Config and one process; a restart with other settings is not generated. ${NOT_GENERATED}`,
+  },
+  histories,
+  resolve: resolveChat,
+  model: (plan) => expectedOf(plan),
+  reached: (plan) => reached(plan),
+  driver: replayChat,
+  check: (plan, observations) => checkReload(plan, observations),
+  timeout: 300_000,
+  calibrations: [
+    {
+      name: "a reload loses the last row",
+      law: "a reload changes nothing",
+      history: { constructed: "two answered turns" },
+      corrupt: (trace) =>
+        trace.map((observation) =>
+          observation.checkpoint === "turn 1: reload" && Array.isArray(observation.value)
+            ? { ...observation, value: observation.value.slice(0, -1) }
+            : observation
+        ),
+    },
+  ],
+});
+
+oracleProperty({
+  id: "request-prefix-no-throw",
+  owns: [
+    "src/node/services/messagePipeline.ts#convertMessagesForProvider",
+    "src/node/services/turnContextAssembler.ts#prepareProviderRequestMessages",
+    "src/node/services/turnContextAssembler.ts#buildRequestMessages",
+    "src/node/services/turnContextAssembler.ts#insertRequestContextMessage",
+    "src/node/services/turnEngine/StepPreparation.ts#transformStepMessages",
+    "src/node/services/mcpModelOutput.ts#prepareMcpReplay",
+    "src/node/services/mcpModelOutput.ts#createReplayTool",
+    "src/node/services/mcpModelOutput.ts#inTurnReplay",
+    "src/node/services/mcpModelOutput.ts#replayMcpModelOutput",
+    "src/node/utils/messages/reasoningProviderOptions.ts#attachReasoningReplayMetadata",
+    "src/node/utils/messages/reasoningProviderOptions.ts#mergeReasoningProviderOptions",
+    "src/node/utils/messages/anthropicThinkingReplay.ts#planAnthropicThinkingStrip",
+    "src/node/utils/messages/insertStepStartPartsForSdk.ts#insertStepStartPartsForSdk",
+    "src/node/utils/messages/answerInterruptedToolCalls.ts#answerInterruptedToolCalls",
+    "src/node/services/turnEngine/StepApply.ts#turnReplayOffAfterServerTool",
+    "src/node/services/turnEngine/StepApply.ts#moveAnthropicThinkingReplayPoint",
+    "src/node/services/turnEngine/StepApply.ts#StepApply.storeCompletion",
+    "src/node/services/turnEngine/StepApply.ts#storeToolResult",
+    "src/node/services/turnEngine/StepApply.ts#persistableToolOutput",
+    "src/node/services/turnEngine/partFold.ts#foldToolError",
+    "src/node/services/turnEngine/partFold.ts#sdkToolErrorText",
+    "src/browser/utils/messages/applyToolOutputRedaction.ts#redactToolOutputsForModel",
+    "src/browser/utils/messages/modelMessageTransform.ts#injectAgentTransition",
+    "src/browser/utils/messages/modelMessageTransform.ts#agentTransitionNote",
+    "src/browser/utils/messages/modelMessageTransform.ts#filterEmptyAssistantMessages",
+    "src/common/utils/tools/toolPayloadDepth.ts#boundToolPayloadDepth",
+    "src/node/services/historyScanner.ts#isReadableHistoryMessage",
+    "src/browser/utils/messages/sanitizeToolInput.ts#sanitizeToolInputs",
+    "src/node/services/toolInputDepthGuardMiddleware.ts#rejectDeepToolCallInput",
+  ],
+  law: {
+    statement:
+      "For every history StreamManager can write (partial rows from Stop / provider error included), and every history holding rows no current writer writes (corrupt rows, rows without metadata), building the request does not throw; over those rows, each tool call of the request it builds has exactly one result, in the message right after the call's own.",
+    authority: `AGENTS.md: invalid persisted state is sanitized or filtered at load/request time, never allowed to brick a workspace. ${DECISION_Q}: (Q2) L5 covers corrupt rows and rows without metadata that no current writer writes; the oracle feeds such rows directly (Option A). One result per call: L3 (each call has exactly one result right after its message) and modelMessageTransform.oracle.ts's "tool calls answered in place" (every tool_use is answered in the next message, for every history, well-formed or corrupt), held over Q2's rows. ${DECISIONS}`,
+    limits: `${SCOPE} No writer can put a row it does not write in chat.jsonl, so the driver feeds those rows, with turn 0's history after them, straight to the request build (a direct call): the history read's own filter is historyLoad.oracle.ts's, and this law judges that the build returns and answers each call it sends once, not what else it sends for them, which no authority fixes. The rows are the ones CORRUPT_ROWS lists, each one isReadableHistoryMessage takes. ${NOT_GENERATED}`,
+  },
+  histories,
+  resolve: resolveChat,
+  model: (plan) => expectedOf(plan),
+  reached: (plan) => reached(plan),
+  driver: replayChat,
+  check: (plan, observations) => checkNoThrow(plan, observations),
+  timeout: 300_000,
+  calibrations: [
+    {
+      name: "the second turn's build throws",
+      law: "no throw",
+      history: { constructed: "two answered turns" },
+      corrupt: (trace) =>
+        trace.map((observation) =>
+          observation.checkpoint === "turn 1: rebuild"
+            ? { checkpoint: "turn 1: build threw", value: "Error: planted" }
+            : observation
+        ),
+    },
+    {
+      name: "the direct build over rows without metadata throws",
+      law: "no throw",
+      history: { constructed: "a direct build over rows without metadata" },
+      corrupt: (trace) =>
+        trace.map((observation) =>
+          observation.checkpoint === "direct: rebuild"
+            ? { checkpoint: "direct: build threw", value: "TypeError: planted" }
+            : observation
+        ),
+    },
+    {
+      // The request the build sends if no stage drops the redacted call: the AI SDK's
+      // convertToModelMessages without ignoreIncompleteToolCalls makes it a tool call with no
+      // result (observed), as each later stage that kept it would send it.
+      name: "the direct build sends the redacted call with no result",
+      law: "one result per call",
+      difference: "call corrupt-r0 has 0 results",
+      history: { constructed: "a direct build over a tool part with its output redacted" },
+      corrupt: (trace) =>
+        trace.map((observation) =>
+          observation.checkpoint === "direct: tool blocks" && Array.isArray(observation.value)
+            ? {
+                ...observation,
+                value: (observation.value as string[][]).map((blocks) =>
+                  blocks.includes("call corrupt-r1") ? ["call corrupt-r0", ...blocks] : blocks
+                ),
+              }
+            : observation
+        ),
+    },
+  ],
+});
+
+/** Turn 0's first request with the deep-row result of `callId` rewritten by `content`. */
+const deepResultSent = (
+  trace: readonly Observation[],
+  callId: string,
+  content: (sent: string) => string
+) =>
+  editSent(trace, 0, 0, (body) =>
+    rewrite(
+      body,
+      (block) =>
+        (block.type === "tool_result" && block.tool_use_id === callId) ||
+        (block.type === "function_call_output" && block.call_id === callId),
+      body.messages === undefined ? "output" : "content",
+      content
+    )
+  );
+
+oracleProperty({
+  id: "request-prefix-deep-payload-rejected",
+  owns: [
+    "src/node/services/messagePipeline.ts#convertMessagesForProvider",
+    "src/node/services/turnContextAssembler.ts#prepareProviderRequestMessages",
+    "src/node/services/turnContextAssembler.ts#buildRequestMessages",
+    "src/node/services/turnContextAssembler.ts#insertRequestContextMessage",
+    "src/node/services/turnEngine/StepPreparation.ts#transformStepMessages",
+    "src/node/services/mcpModelOutput.ts#prepareMcpReplay",
+    "src/node/services/mcpModelOutput.ts#createReplayTool",
+    "src/node/services/mcpModelOutput.ts#inTurnReplay",
+    "src/node/services/mcpModelOutput.ts#replayMcpModelOutput",
+    "src/node/utils/messages/reasoningProviderOptions.ts#attachReasoningReplayMetadata",
+    "src/node/utils/messages/anthropicThinkingReplay.ts#planAnthropicThinkingStrip",
+    "src/node/utils/messages/insertStepStartPartsForSdk.ts#insertStepStartPartsForSdk",
+    "src/node/utils/messages/answerInterruptedToolCalls.ts#answerInterruptedToolCalls",
+    "src/node/services/turnEngine/StepApply.ts#turnReplayOffAfterServerTool",
+    "src/node/services/turnEngine/StepApply.ts#moveAnthropicThinkingReplayPoint",
+    "src/node/services/turnEngine/StepApply.ts#StepApply.storeCompletion",
+    "src/node/services/turnEngine/StepApply.ts#storeToolResult",
+    "src/node/services/turnEngine/StepApply.ts#persistableToolOutput",
+    "src/node/services/turnEngine/partFold.ts#foldToolError",
+    "src/node/services/turnEngine/partFold.ts#sdkToolErrorText",
+    "src/browser/utils/messages/applyToolOutputRedaction.ts#redactToolOutputsForModel",
+    "src/common/utils/tools/toolPayloadDepth.ts#boundToolPayloadDepth",
+    "src/node/services/historyScanner.ts#isReadableHistoryMessage",
+    "src/browser/utils/messages/sanitizeToolInput.ts#sanitizeToolInputs",
+    "src/node/services/toolInputDepthGuardMiddleware.ts#rejectDeepToolCallInput",
+  ],
+  law: {
+    statement:
+      "For every persisted row whose tool payload nests deeper than MAX_TOOL_PAYLOAD_JSON_DEPTH (written by an older build), the rebuild sends the rejection text in place of that payload, and nothing else changes; for every tool input the model streams deeper than that bound, every request sends the call's input as `{}` and its result carries the rejection text.",
+    authority: `AGENTS.md: invalid persisted state is sanitized or filtered at load/request time, never allowed to brick a workspace. ${DECISION}: (D4) for every persisted row whose tool payload nests deeper than MAX_TOOL_PAYLOAD_JSON_DEPTH (written by an older build), the rebuild sends the rejection text in place of that payload, and nothing else changes; L1's domain excludes such rows (Option A). ${DECISION_Q}: (Q1) a tool input Xum rejected (nested too deep) goes out as \`{}\` in-turn and on rebuild, and the oracle checks the rejection text in the result (D4 extended to inputs, Option A). MAX_TOOL_PAYLOAD_JSON_DEPTH counts the outermost container (src/constants/json.ts).`,
+    limits: `${SCOPE} A call's input travels only as an object (Anthropic's tool_use \`input\` is an object, https://docs.anthropic.com/en/api/messages; the OpenAI provider stringifies it into \`arguments\`), so the request carries a rejected input as \`{}\`, the form sanitizeToolInputs gives every input that is no object: the rejection text itself is seen in a result. A nested call's payload (code_execution's nestedCalls) and a key other than input and output never reach a request (convertToModelMessages reads a part's input and output), so this law sees only that they change nothing; the transcript's rejection of them is the UI's (ToolMessage.depthRejection.test.tsx). A payload at the bound goes out as any payload does: an input as written, an output in the provider sanitizer's form (providerOutputSanitization.ts). A streamed input past the bound is judged by its result's text, not its whole content: the rest is the AI SDK's invalid-input message, which L1-L3 hold to what the turn sent. Not generated: a deep payload in partial.json, a deep part of another tool than bash, a streamed input at the bound or of arrays, a deep output a tool returns today (StreamManager persists the depth-bounded form the turn sent, decision 7). ${EXCEPTIONS} ${NOT_GENERATED}`,
+  },
+  histories,
+  resolve: resolveChat,
+  model: (plan) => expectedOf(plan),
+  reached: (plan) => reached(plan),
+  driver: replayChat,
+  check: checkDeepRow,
+  timeout: 300_000,
+  calibrations: [
+    {
+      // A bound one container short: the payload at MAX_TOOL_PAYLOAD_JSON_DEPTH rejected too.
+      name: "a build that rejects a result at the bound",
+      law: "an over-deep payload becomes the rejection text",
+      history: { constructed: "an older build's output at the bound" },
+      corrupt: (trace) => deepResultSent(trace, "deep0", () => PAYLOAD_REJECTION),
+    },
+    {
+      // No bound at the read: the provider sanitizer's form of the deep output goes out.
+      name: "a build that sends an over-deep result in its provider form",
+      law: "an over-deep payload becomes the rejection text",
+      history: { constructed: "an older build's output over the bound, on Anthropic" },
+      corrupt: (trace) =>
+        deepResultSent(trace, "deep0", () => '{"deep":"[redacted deeply nested provider output]"}'),
+    },
+    {
+      // The SDK's invalid-input error about another text than the rejection: the call still never runs.
+      name: "a build that answers a rejected streamed input without the rejection text",
+      law: "an over-deep payload becomes the rejection text",
+      history: { constructed: "a streamed tool input over the bound, on Anthropic" },
+      corrupt: (trace) =>
+        editSent(trace, 0, 1, (body) =>
+          rewrite(
+            body,
+            (block) => block.type === "tool_result" && block.tool_use_id === "t0s0c0",
+            "content",
+            (content) => content.replace(PAYLOAD_REJECTION, "invalid JSON")
+          )
+        ),
+    },
+  ],
+});

@@ -26,6 +26,7 @@ import {
   neutralizeAgentEnvelopeLookalikes,
 } from "@/common/utils/agentMessageEnvelope";
 import { neutralizeAgentEnvelopeLookalikesInModelToolParts } from "@/node/utils/messages/neutralizeAgentEnvelopeLookalikesForProvider";
+import { INTERRUPTED_TOOL_RESULT } from "@/node/utils/messages/answerInterruptedToolCalls";
 import { AgentPeerMessageBroker } from "./agentPeerMessageBroker";
 import { createTestHistoryService } from "./testHistoryService";
 import { prepareMessagesForProvider, sanitizeAssistantModelMessages } from "./messagePipeline";
@@ -1267,7 +1268,8 @@ describe("step boundaries in built provider requests", () => {
       bashPart("call-1"),
       { type: "reasoning", text: "next" },
       { type: "text", text: "Again." },
-      // An unanswered call never reaches the request, so the text after it stays.
+      // A call a Stop left running ends no step: the text after it is the same step's, and the
+      // request answers the call as interrupted.
       {
         type: "dynamic-tool",
         toolCallId: "call-2",
@@ -1281,8 +1283,31 @@ describe("step boundaries in built provider requests", () => {
       'user("go")',
       'assistant("Looking.",call-1)',
       "tool(call-1)",
-      'assistant(reasoning,"Again. Done.")',
+      'assistant(reasoning,"Again.",call-2," Done.")',
+      "tool(call-2)",
       'user("continue")',
+    ]);
+  });
+
+  it("answers each call a Stop left running with a failed result", async () => {
+    const running: MuxMessage["parts"][number] = {
+      type: "dynamic-tool",
+      toolCallId: "call-2",
+      toolName: "bash",
+      state: "input-available",
+      input: { script: "call-2" },
+    };
+    const result = await build(history([bashPart("call-1"), running], [0, 1]));
+    const outputs = result.flatMap((message) =>
+      typeof message.content === "string"
+        ? []
+        : message.content.flatMap((part) =>
+            part.type === "tool-result" ? [[part.toolCallId, part.output]] : []
+          )
+    );
+    expect(outputs).toEqual([
+      ["call-1", { type: "json", value: { success: true, output: "call-1" } }],
+      ["call-2", { type: "error-text", value: INTERRUPTED_TOOL_RESULT }],
     ]);
   });
 

@@ -28,7 +28,7 @@ import {
   readModelOnlyToolNotifications,
   stripInternalToolResultFields,
 } from "@/common/utils/tools/internalToolResultFields";
-import type { LanguageModelV2Usage } from "@ai-sdk/provider";
+import { getErrorMessage as getSdkErrorMessage, type LanguageModelV2Usage } from "@ai-sdk/provider";
 import { countAnthropicInputTransformations } from "@/node/utils/messages/anthropicInputTransformations";
 import { stripEncryptedContent } from "@/node/utils/messages/stripEncryptedContent";
 import { toolCallReplayMetadataFrom } from "@/node/utils/messages/toolCallReplayMetadata";
@@ -104,13 +104,12 @@ export type FoldIntent =
     }
   /**
    * Update the reasoning part at `index` in place (the object keeps its identity):
-   * set `signature` when present, replace providerOptions, and with trackInBlock
-   * make it the current reasoning block's lastPart.
+   * replace providerOptions, and with trackInBlock make it the current reasoning
+   * block's lastPart.
    */
   | {
       _tag: "UpdateReasoningPart";
       index: number;
-      signature: string | undefined;
       providerOptions: ReasoningProviderMetadata | undefined;
       trackInBlock: boolean;
     }
@@ -140,7 +139,10 @@ export type FoldIntent =
       toolName: string;
       output: unknown;
       providerExecuted: boolean | undefined;
-      modelOnlyNotifications: string[] | undefined;
+      /** Absent on an error: storeToolResult still clears an earlier completion's notes. */
+      modelOnlyNotifications?: string[];
+      /** The error-text output the SDK sent the model when the tool threw. */
+      errorText: string | undefined;
     }
   /** Mark the terminal finish event; each reason is set only when the part had a string. */
   | { _tag: "RecordTerminalFinish"; finishReason?: string; rawFinishReason?: string }
@@ -234,8 +236,11 @@ function foldToolPart(view: FoldView, part: FoldablePart, cursor: StampCursor): 
       return foldToolResult(view, part as FoldablePart & ToolPart & { output: unknown });
     // Handle tool-error parts from the stream (AI SDK 5.0+)
     // These are emitted when tool execution fails (e.g., tool doesn't exist)
-    case "tool-error":
-      return foldToolError(part as FoldablePart & ToolPart & { error: unknown });
+    case "tool-error": {
+      const errorPart = part as FoldablePart & ToolPart & { error: unknown };
+      const { toolCallId, toolName, error } = errorPart;
+      return [{ _tag: "LogToolError", toolCallId, toolName, error }, foldToolError(errorPart)];
+    }
     default:
       return foldTurnPart(view, part);
   }
@@ -305,7 +310,6 @@ function foldReasoningStart(
       {
         _tag: "UpdateReasoningPart",
         index: lastIndex,
-        signature: undefined,
         providerOptions: mergeReasoningProviderOptions(lastPart.providerOptions, startOptions),
         trackInBlock: true,
       },
@@ -330,13 +334,13 @@ function foldReasoningDelta(
 ): FoldIntent[] {
   // Anthropic, OpenAI, and xAI stream reasoning content via reasoning-delta.
   const delta = part.text ?? part.delta ?? "";
-  const signature = part.providerMetadata?.anthropic?.signature;
   const deltaOptions = reasoningProviderOptionsFromMetadata(part.providerMetadata);
 
   // Metadata-only deltas (Anthropic signature, OpenAI/xAI itemId) attach to
-  // the latest reasoning part without creating a new empty text part.
-  if (!delta && (signature || deltaOptions)) {
-    return foldReasoningMetadata(view, signature, deltaOptions, cursor);
+  // the latest reasoning part without creating a new empty text part. The
+  // sanitized options hold a delta's signature whenever it has one.
+  if (!delta && deltaOptions) {
+    return foldReasoningMetadata(view, deltaOptions.anthropic?.signature, deltaOptions, cursor);
   }
 
   // Append each delta as a new part (merging happens at display time)
@@ -345,7 +349,6 @@ function foldReasoningDelta(
     type: "reasoning" as const,
     text: delta,
     timestamp: stamp(cursor),
-    signature, // May be undefined, will be filled by subsequent signature delta
     providerOptions: deltaOptions,
   };
   return [{ _tag: "Append", part: newPart, trackInBlock: true }];
@@ -354,7 +357,7 @@ function foldReasoningDelta(
 function foldReasoningMetadata(
   view: FoldView,
   signature: string | undefined,
-  deltaOptions: ReasoningProviderMetadata | undefined,
+  deltaOptions: ReasoningProviderMetadata,
   cursor: StampCursor
 ): FoldIntent[] {
   const lastIndex = view.parts.length - 1;
@@ -368,7 +371,6 @@ function foldReasoningMetadata(
       type: "reasoning" as const,
       text: "",
       timestamp: stamp(cursor),
-      signature,
       providerOptions: deltaOptions,
     };
     return [{ _tag: "Append", part: signedPart, trackInBlock: true }];
@@ -394,18 +396,14 @@ function attachReasoningMetadata(
   index: number,
   lastPart: ReasoningPart,
   signature: string | undefined,
-  deltaOptions: ReasoningProviderMetadata | undefined,
+  deltaOptions: ReasoningProviderMetadata,
   cursor: StampCursor
 ): FoldIntent[] {
   const intents: FoldIntent[] = [
     {
       _tag: "UpdateReasoningPart",
       index,
-      signature,
-      providerOptions: mergeReasoningProviderOptions(
-        lastPart.providerOptions,
-        deltaOptions ?? (signature ? { anthropic: { signature } } : undefined)
-      ),
+      providerOptions: mergeReasoningProviderOptions(lastPart.providerOptions, deltaOptions),
       trackInBlock: false,
     },
   ];
@@ -438,12 +436,11 @@ function foldReasoningEnd(view: FoldView, part: ReasoningLifecyclePart): FoldInt
   const intents: FoldIntent[] = [];
   const firstIndex = endOptions ? findFirstReasoningPartIndexInTrailingRun(view.parts) : -1;
   const firstPart = view.parts[firstIndex];
-  if (firstIndex >= 0 && firstPart?.type === "reasoning") {
+  if (endOptions && firstPart?.type === "reasoning") {
     intents.push(
       {
         _tag: "UpdateReasoningPart",
         index: firstIndex,
-        signature: undefined,
         providerOptions: mergeReasoningProviderOptions(firstPart.providerOptions, endOptions),
         trackInBlock: false,
       },
@@ -517,11 +514,23 @@ function foldToolResult(view: FoldView, part: ToolPart & { output: unknown }): F
       providerExecuted: part.providerExecuted,
       // Kept beside the output, so the next turn's rebuild can resend them.
       modelOnlyNotifications: readModelOnlyToolNotifications(part.output),
+      errorText: undefined,
     },
   ];
 }
 
-function foldToolError(part: ToolPart & { error: unknown }): FoldIntent[] {
+/** The SDK's error-text value for a thrown tool (its getErrorMessage). Never throws. */
+function sdkToolErrorText(error: unknown): string {
+  try {
+    return getSdkErrorMessage(error);
+  } catch {
+    // Its JSON.stringify throws on a cyclic or BigInt payload; the SDK's next step fails then
+    // too, so no request holds this text.
+    return getErrorMessage(error);
+  }
+}
+
+function foldToolError(part: ToolPart & { error: unknown }): FoldIntent {
   const { toolCallId, toolName, error } = part;
   // Format error output. getErrorMessage (not bare JSON.stringify) so a
   // cyclic/BigInt tool-error payload stays a recoverable tool error instead
@@ -535,17 +544,18 @@ function foldToolError(part: ToolPart & { error: unknown }): FoldIntent[] {
           ? error.message
           : getErrorMessage(error),
   };
-  return [
-    { _tag: "LogToolError", toolCallId, toolName, error },
-    {
-      _tag: "FinishToolCall",
-      toolCallId,
-      toolName,
-      output,
-      providerExecuted: part.providerExecuted,
-      modelOnlyNotifications: undefined,
-    },
-  ];
+  return {
+    _tag: "FinishToolCall",
+    toolCallId,
+    toolName,
+    output,
+    providerExecuted: part.providerExecuted,
+    // The SDK sends a thrown client tool's next step { type: "error-text", value } with this
+    // text (its createToolModelOutput), not the output above. Kept so the next turn's rebuild
+    // sends the same bytes and error flag (Anthropic: content "Error: boom", is_error true).
+    // A provider-executed error is sent as error-json instead and keeps the output form.
+    errorText: part.providerExecuted === true ? undefined : sdkToolErrorText(error),
+  };
 }
 
 /**

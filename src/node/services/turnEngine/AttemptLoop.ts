@@ -1097,12 +1097,12 @@ export class AttemptLoop {
         });
         await this.deps.partialJournal.writeAbortPartial(workspaceId as string, partialMessage);
 
-        // Tool-only aborts (Esc while a tool is still running): commitPartial
-        // refuses to commit partials whose only parts are input-available tool
-        // calls, so the usage stamped above would die with the deleted
-        // partial. Route that spend through the headless-usage sidecar
-        // instead. Same predicate commitPartial applies, so exactly one of
-        // {chat row, sidecar row} carries this turn's usage.
+        // Aborts that leave nothing worth committing (blank text alone):
+        // commitPartial refuses those partials, so the usage stamped above
+        // would die with the deleted partial. Route that spend through the
+        // headless-usage sidecar instead. Same predicate commitPartial
+        // applies, so exactly one of {chat row, sidecar row} carries this
+        // turn's usage.
         if (!hasCommitWorthyParts(partialMessage.parts)) {
           await this.deps.usageLedger.recordDroppedPartialUsage(
             workspaceId,
