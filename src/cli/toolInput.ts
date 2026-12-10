@@ -8,15 +8,12 @@ import type { BridgedToolDescription, ToolInputJsonSchema } from "@/common/types
 type Schema = Record<string, unknown>;
 type ScalarKind = "string" | "number" | "boolean";
 
-/** A flag per top-level property. `list`: an array of scalars, one flag per value. */
 type Flag = {
   name: string;
   required: boolean;
-  /** The property's schema with `.nullish()`'s null branch removed. */
   schema: Schema;
 } & ({ kind: ScalarKind | "json" } | { kind: "list"; itemKind: ScalarKind });
 
-/** CLI options: a property with one of these names is set through `--json`. */
 const RESERVED = new Set(["json", "output", "help"]);
 
 export type JsonSource =
@@ -119,7 +116,6 @@ function scalarValue(kind: ScalarKind, text: string): unknown {
   return text;
 }
 
-/** Whether a property may hold a plain string, so text that is not JSON passes as a string. */
 function acceptsString(schema: Schema): boolean {
   if (schema.type === undefined && !("anyOf" in schema) && !("oneOf" in schema)) return true;
   if (schema.type === "string" || (Array.isArray(schema.type) && schema.type.includes("string"))) {
@@ -143,7 +139,6 @@ function jsonFlagValue(flag: Flag, text: string): unknown {
   throw new ToolArgsError(`--${flag.name} takes JSON text: ${parsed.error}`);
 }
 
-/** A list flag's values: one scalar, or several as a JSON array. */
 function listValues(itemKind: ScalarKind, text: string): unknown[] {
   const parsed = text.trimStart().startsWith("[") ? tryJson(text) : undefined;
   return parsed?.ok === true && Array.isArray(parsed.value)
@@ -151,7 +146,6 @@ function listValues(itemKind: ScalarKind, text: string): unknown[] {
     : [scalarValue(itemKind, text)];
 }
 
-/** The arguments after the tool name, one `--key[=value]` at a time. */
 class ArgReader {
   private index = 0;
 
@@ -161,7 +155,6 @@ class ArgReader {
     return this.index < this.args.length;
   }
 
-  /** The next flag's key, and its `=value` if it has one. */
   nextFlag(): { key: string; inline?: string } {
     const arg = this.args[this.index++];
     if (!arg.startsWith("--") || arg === "--") {
@@ -175,14 +168,12 @@ class ArgReader {
       : { key: arg.slice(2, equals), inline: arg.slice(equals + 1) };
   }
 
-  /** The flag's value: its `=value`, else the next argument. */
   value(key: string, inline: string | undefined): string {
     if (inline !== undefined) return inline;
     if (!this.hasNext()) throw new ToolArgsError(`--${key} needs a value`);
     return this.args[this.index++];
   }
 
-  /** `--x`, `--x=false`, or `--x false`: a following true/false belongs to the flag. */
   booleanValue(inline: string | undefined): unknown {
     if (inline !== undefined) return scalarValue("boolean", inline);
     const next = this.args[this.index];
@@ -204,7 +195,6 @@ function setOnce(values: Record<string, unknown>, flag: Flag, value: unknown): v
   values[flag.name] = value;
 }
 
-/** The boolean flag a `--no-<name>` turns off, if `key` is one. */
 function negatedFlag(
   flags: readonly Flag[],
   arg: { key: string; inline?: string }
@@ -219,7 +209,6 @@ function appendValues(values: Record<string, unknown>, name: string, added: unkn
   values[name] = [...(Array.isArray(previous) ? (previous as unknown[]) : []), ...added];
 }
 
-/** One property flag: `--name value`, `--no-name` for a boolean, repeated for a list. */
 function readFlag(
   reader: ArgReader,
   flags: readonly Flag[],
@@ -270,7 +259,6 @@ function outputFormatOf(format: string): ParsedToolArgs["output"] {
   throw new ToolArgsError(`--output takes json or text, not ${JSON.stringify(format)}`);
 }
 
-/** The `--json` object, from its text. */
 export function parseJsonObject(text: string): Record<string, unknown> {
   const parsed = tryJson(text);
   if (!parsed.ok) throw new ToolArgsError(`--json is not JSON: ${parsed.error}`);
@@ -291,7 +279,6 @@ function flagUsage(flag: Flag): string {
   }
 }
 
-/** Keywords a value must meet that the flag's type does not say. */
 const LIMIT_KEYWORDS = [
   "minimum",
   "maximum",
@@ -370,10 +357,9 @@ function flagLines(flags: readonly Flag[], inputSchema: ToolInputJsonSchema): st
   ];
 }
 
-/** Help lines stay short: bash output stops or clips a line over 1024 bytes. */
+/** Help lines stay short: bash output stops or clips a line over BASH_MAX_LINE_BYTES. */
 const HELP_WIDTH = 120;
 
-/** Breaks a line at spaces (or commas, in JSON) before HELP_WIDTH; flag lines continue indented. */
 function wrapLine(line: string): string[] {
   const indent = line.startsWith("  --") ? "      " : (/^\s*/.exec(line)?.[0] ?? "");
   const json = line.includes('{"');
@@ -383,7 +369,7 @@ function wrapLine(line: string): string[] {
     const head = rest.slice(0, HELP_WIDTH);
     const space = head.lastIndexOf(" ");
     const comma = head.lastIndexOf(",") + 1;
-    // JSON breaks after a comma, so no break lands inside a string.
+    // JSON.stringify puts spaces only inside strings, so JSON breaks after a comma instead.
     const at = json && comma > indent.length ? comma : space;
     const cut = at > indent.length ? at : HELP_WIDTH;
     lines.push(rest.slice(0, cut).trimEnd());
@@ -392,7 +378,6 @@ function wrapLine(line: string): string[] {
   return [...lines, rest];
 }
 
-/** `xum tool <name> --help`: the flags first, then `--json` and the exit codes. */
 export function toolHelpText(description: BridgedToolDescription): string {
   const all = flagsOf(description.inputSchema);
   const jsonOnly = all.filter((flag) => RESERVED.has(flag.name)).map((flag) => flag.name);

@@ -1,7 +1,3 @@
-/**
- * `xum tool` as a model uses it: the shim on PATH runs this checkout's CLI against a bash call's
- * bridge, which serves the turn's real tools (Xum tools and an MCP stdio server).
- */
 import { afterAll, afterEach, beforeAll, describe, expect, test } from "bun:test";
 import { spawn } from "node:child_process";
 import * as fs from "node:fs/promises";
@@ -32,10 +28,8 @@ const SOURCE_CLI: XumCliLaunch = {
 };
 const MCP_FIXTURE = path.join(REPO_ROOT, "tests/fixtures/mcp/bridge-tools-server.ts");
 
-/** Calls that reached execute, by tool. */
 const executed: Record<string, unknown[]> = {};
 
-/** A zod tool whose schema has a default, an alias (preprocess) and a refinement. */
 const paged = tool({
   description: "Reads a page.",
   inputSchema: z.preprocess(
@@ -58,7 +52,6 @@ const paged = tool({
   },
 });
 
-/** A tool with handle fields, as a flat tool that returns an ID to await might have. */
 const spawnish = tool({
   description:
     "Starts a job and waits for it. With run_in_background=true it returns an ID at once; await it with task_await.\nThe job runs in the workspace.",
@@ -158,7 +151,6 @@ interface Run {
   stderr: string;
 }
 
-/** Through the shim on PATH, as a bash call runs it. */
 function sh(script: string, stdin?: string): Promise<Run> {
   return new Promise((resolve, reject) => {
     const child = spawn("bash", ["-c", script], { env, cwd: work.path, stdio: "pipe" });
@@ -257,7 +249,6 @@ describe("xum tool", () => {
     expect(run.stderr).toContain("/limit: must be >= 1");
     expect(run.stderr).toContain("xum tool fixture_search --help");
 
-    // A draft-07 schema is checked too, by the draft-07 validator.
     const draft07 = await xum(["fixture_labels", "--labels", '{"team":7}']);
     expect(draft07.code).toBe(2);
     expect(draft07.stderr).toContain("/labels/team: must be string");
@@ -270,7 +261,6 @@ describe("xum tool", () => {
 
     const run = await xum(["paged", "--json", '{"file":"notes.md"}', "--tags", "x"]);
     expect(run.code).toBe(0);
-    // The alias became `path` and the default filled `limit`, as in a flat-mode call.
     expect(executed.paged?.at(-1)).toEqual({ path: "notes.md", limit: 25, tags: ["x"] });
     expect(JSON.parse(run.stdout)).toEqual({
       success: true,
@@ -313,7 +303,6 @@ describe("xum tool", () => {
     expect(failed).toMatchObject({ code: 1, stdout: "" });
     expect(failed.stderr).toContain("nothing to do");
 
-    // A tool the turn's policy denies is not listed; a call by name gets its refusal.
     expect((await xum(["list"])).stdout).not.toContain("denied");
     const denied = await xum(["denied", "--path", "a.md"]);
     expect(denied).toMatchObject({ code: 1, stdout: "" });
@@ -383,8 +372,6 @@ describe("xum tool", () => {
     const exploreCall = await explore.bash.openCall("explore-call");
     expect((await run(exploreCall?.env, ["list"])).stdout).toContain("paged");
 
-    // The user switches the workspace to exec: a process the explore turn left running keeps its
-    // token, but not the exec turn's tools.
     const exec = bridge.forTurn({ workspaceId: "ws-agents", messageId: "m2", agentId: "exec" });
     exec.publishTools({ paged, failing });
     const leftover = await run(exploreCall?.env, ["paged", "--path", "a.md"]);
@@ -442,7 +429,6 @@ describe("xum tool against a bridge stand-in", () => {
     return { [XUM_TOOL_URL_ENV]: url, [XUM_TOOL_TOKEN_ENV]: "xumtool_test" };
   }
 
-  /** A bridge that gives every request the same answer. */
   async function bridgeAnswering(
     status: number,
     body: string

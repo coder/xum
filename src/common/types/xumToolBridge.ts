@@ -13,7 +13,6 @@ export interface BridgedToolSummary {
   summary: string;
 }
 
-/** `describe` answers with the tool as the bridge serves it. */
 export interface BridgedToolDescription {
   name: string;
   description: string;

@@ -15,7 +15,6 @@
  * - A token resolves the tools its workspace's latest turn attempt published, so a workspace keeps
  *   one tool map alive, not one per bash call. A turn of another agent ends that: a process an
  *   explore turn left running must not call the tools of a later exec turn.
- * - Operations: `list`, `describe` and `call` serve the turn's bridged tools (bridgedTools.ts).
  */
 import * as http from "node:http";
 import type { AddressInfo } from "node:net";
@@ -52,7 +51,6 @@ export type BridgeOp = (request: {
   signal: AbortSignal;
 }) => Promise<unknown>;
 
-/** A refused request: its HTTP status and the `error` body the CLI reads. */
 export class BridgeRefusal extends Error {
   constructor(
     readonly status: number,
@@ -63,7 +61,6 @@ export class BridgeRefusal extends Error {
   }
 }
 
-/** The tool `name` of the request's turn, if `xum tool` serves it. */
 function requestedTool(call: BridgeCall, input: unknown): { name: string; tool: Tool } {
   const name = isPlainObject(input) ? input.name : undefined;
   if (typeof name !== "string") throw new BridgeRefusal(400, "the request names no tool");

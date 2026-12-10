@@ -1,9 +1,7 @@
 import { createInterface } from "node:readline";
 
 /**
- * Legacy-protocol (2025-11-25) MCP stdio server for the `xum tool` bridge: tools with the input
- * shapes the CLI turns into flags, a draft-07 schema, an error result and an image result. Each
- * call answers with the arguments it received, so a test sees what reached the server. Raw
+ * Each call answers with the arguments it received, so a test sees what reached the server. Raw
  * JSON-RPC on purpose (see identity-server.ts).
  */
 const PNG_1X1 =

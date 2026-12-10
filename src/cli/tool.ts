@@ -1,7 +1,7 @@
 /**
  * `xum tool`: calls the Xum tools of the bash call it runs in, through that call's tool bridge
- * (bash-only experiment). The bash tool sets XUM_TOOL_URL and XUM_TOOL_TOKEN for each call. The
- * tool list, the schemas and the input check live in the bridge: this keeps no schema of its own.
+ * (bash-only experiment). The tool list, the schemas and the input check live in the bridge: this
+ * keeps no schema of its own.
  * Every bridged tool call starts this module, so it stays a thin HTTP client.
  */
 import * as fs from "node:fs/promises";
@@ -36,14 +36,12 @@ const USAGE = `Usage:
 Calls the Xum tools of the bash call this command runs in.
 `;
 
-/** Where the command reads and writes; the process's own streams outside tests. */
 export interface ToolCliIo {
   stdout: Pick<NodeJS.WritableStream, "write">;
   stderr: Pick<NodeJS.WritableStream, "write">;
   stdin: AsyncIterable<Buffer | string> | Iterable<Buffer | string>;
 }
 
-/** Exit codes: 0 done, 1 the tool or the bridge failed, 2 a usage or input error. */
 class CliExit extends Error {
   constructor(
     readonly code: 1 | 2,
@@ -72,8 +70,8 @@ function parseAnswer(body: Buffer): BridgeReply["answer"] {
 }
 
 /**
- * One bridge request. node:http, not fetch: fetch's default headers timeout (5 minutes in Node)
- * would end a call that blocks longer.
+ * node:http, not fetch: fetch's default headers timeout (5 minutes in Node) would end a call that
+ * blocks longer.
  */
 function post(bridge: Bridge, op: string, body: unknown): Promise<BridgeReply> {
   return new Promise((resolve, reject) => {
@@ -109,7 +107,6 @@ function invalidInputText(error: BridgeErrorBody, tool: string | undefined): str
   return [error.message, ...issues, hint].join("\n");
 }
 
-/** A refused request as the exit it causes; an invalid input lists each problem. */
 function refusal(reply: BridgeReply, tool: string | undefined): CliExit {
   const error = reply.answer?.error;
   if (error === undefined) return new CliExit(1, `the bridge answered HTTP ${reply.status}`);
@@ -152,7 +149,6 @@ async function readJsonSource(source: JsonSource, io: ToolCliIo): Promise<string
   }
 }
 
-/** The call's input: the `--json` object with the flags over it. */
 async function readInput(
   description: BridgedToolDescription,
   args: readonly string[],
@@ -181,7 +177,6 @@ function mediaExtension(mediaType: string): string {
   return subtype !== "" ? subtype.toLowerCase() : "bin";
 }
 
-/** Text parts as they are; media saved to files, their paths printed. */
 async function outputText(
   parts: readonly BridgedToolOutputPart[],
   env: NodeJS.ProcessEnv
@@ -231,7 +226,6 @@ async function runTool(
   return writeAnswer(answer, context.io, context.env);
 }
 
-/** What is wrong with the command line before any tool is named, if anything. */
 function usageProblem(args: readonly string[]): string | undefined {
   const [command, ...rest] = args;
   if (command === undefined) return "no tool given";

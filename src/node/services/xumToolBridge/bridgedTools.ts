@@ -1,8 +1,3 @@
-/**
- * The tools a bash call reaches through `xum tool` (bash-only experiment), served from the tools
- * its turn attempt sent. Per tool: whether it is served, the description and JSON Schema that
- * `describe` shows, the one input check before execute, and the result as the model would see it.
- */
 import { randomUUID } from "node:crypto";
 import type { Tool, ToolExecutionOptions } from "ai";
 import Ajv, { type ErrorObject, type Options, type ValidateFunction } from "ajv";
@@ -30,7 +25,6 @@ import { isRefusedForTurn } from "@/node/services/toolAssembly";
 import { compactToolInputSchema } from "@/node/services/toolSchemaCompactionMiddleware";
 import { modelFacingToolOutput } from "@/node/utils/messages/stripWorkflowRunRecordsFromModelMessages";
 
-/** Tools of the turn that `xum tool` does not serve. */
 const NOT_BRIDGED: ReadonlySet<string> = new Set([
   // bash runs `xum tool`, and files are read and edited with the shell.
   "bash",
@@ -55,7 +49,7 @@ const NOT_BRIDGED: ReadonlySet<string> = new Set([
   "workflow_run",
 ]);
 
-/** Xum tool fields that return a handle to await later: a bridged call blocks instead. */
+/** Fields that background a call or wait on background work: a bridged call blocks instead. */
 const HANDLE_FIELDS: readonly string[] = ["run_in_background", "min_completed", "timeout_secs"];
 
 /**
@@ -68,7 +62,6 @@ const HANDLE_TEXT = new RegExp(
 
 const MAX_INPUT_ISSUES = 10;
 
-/** The turn's tool `name`, if `xum tool` serves it. */
 export function bridgedTool(tools: Readonly<Record<string, Tool>>, name: string): Tool | undefined {
   if (!Object.hasOwn(tools, name) || NOT_BRIDGED.has(name)) return undefined;
   const tool = tools[name];
@@ -102,7 +95,6 @@ function isMcpTool(tool: Tool): boolean {
   return mcpServerInputSchema(tool) !== undefined;
 }
 
-/** The description `list` and `describe` show. */
 export function bridgedToolDescription(tool: Tool): string {
   const description = typeof tool.description === "string" ? tool.description : "";
   return isMcpTool(tool) ? description : withoutHandleText(description);
@@ -127,7 +119,6 @@ function asSchemaObject(schema: unknown): ToolInputJsonSchema {
   return isPlainObject(schema) ? schema : {};
 }
 
-/** Drops sentences that name a handle; a line left empty goes with them. */
 function withoutHandleText(text: string): string {
   return text
     .split("\n")
@@ -139,7 +130,6 @@ function withoutHandleText(text: string): string {
     .join("\n");
 }
 
-/** The schema without handle fields, and without the text that mentions them. */
 function withoutHandles(schema: ToolInputJsonSchema): ToolInputJsonSchema {
   const properties = isPlainObject(schema.properties)
     ? Object.fromEntries(
@@ -356,7 +346,6 @@ async function modelOutputOf(
     : { type: "json", value: output ?? null };
 }
 
-/** A Xum failure result, a hook's block, or an MCP error result. */
 function isErrorResult(output: unknown): boolean {
   if (!isPlainObject(output)) return false;
   if (output.success === false || output.isError === true) return true;
@@ -366,7 +355,6 @@ function isErrorResult(output: unknown): boolean {
   return isMCPErrorContentOutput(output);
 }
 
-/** The answer's text, or its parts for a content result; error outputs fail the call. */
 function outputParts(output: SdkModelOutput, isError: boolean): BridgedToolCallAnswer {
   if (output.type === "content") {
     return { format: "text", isError, parts: output.value.map(contentPart) };
@@ -404,7 +392,6 @@ function urlOf(part: Record<string, unknown>): unknown {
   return isPlainObject(part.data) && typeof part.data.url === "string" ? part.data.url : part.url;
 }
 
-/** A text part, media with base64 data, a URL, or else the part as JSON text. */
 function contentPart(part: unknown): BridgedToolOutputPart {
   if (!isPlainObject(part)) return { type: "text", text: JSON.stringify(part) ?? "null" };
   if (part.type === "text" && typeof part.text === "string") {

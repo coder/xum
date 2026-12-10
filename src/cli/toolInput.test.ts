@@ -69,7 +69,6 @@ describe("parseToolArgs", () => {
 
   test("a value its flag's type cannot read goes on as text, for the bridge to name", () => {
     expect(parse(["--limit", "many"]).flags).toEqual({ limit: "many" });
-    // An untyped property takes text that is not JSON as a string.
     expect(parse(["--value", "plain words"]).flags).toEqual({ value: "plain words" });
     expect(parseError(["--options", "{depth"])).toContain("--options takes JSON text");
   });

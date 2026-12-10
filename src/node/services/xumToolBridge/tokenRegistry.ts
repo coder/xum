@@ -8,7 +8,6 @@ export interface BridgeCall {
   readonly toolCallId: string;
   /** The assistant message holding that bash call. */
   readonly messageId: string;
-  /** The agent of the turn that minted the token. */
   readonly agentId: string;
   /**
    * The tools the workspace's latest turn attempt sent the model; the tools block never changes
@@ -32,7 +31,6 @@ export interface BridgeGeneration {
   published: { agentId: string; tools: Readonly<Record<string, Tool>> } | undefined;
 }
 
-/** A token's turn ran another agent than the workspace's latest turn. */
 export class AnotherAgentsTools extends Error {
   constructor(tokenAgentId: string, currentAgentId: string) {
     super(
