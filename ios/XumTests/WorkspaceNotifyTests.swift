@@ -175,7 +175,6 @@ extension AppModelNotifyTests {
         store.currentID = "b"
         backend.release()
         await toggle.value
-        print("DEBUG4 loadedID=\(m.serverSettings.loadedServerID ?? "nil") saveErr=\(m.serverSettings.saveError ?? "nil") loadErr=\(m.serverSettings.loadError ?? "nil") cfgHasW1=\(m.serverSettings.preference(["notifications", "notifyOnResponseByWorkspace", "w1"]) != nil) writesA=\(backend.writes(to: "a.test")) writesB=\(backend.writes(to: "b.test")) current=\(store.currentID ?? "nil")")
 
         // The write neither lands on the server switched to nor anywhere else: it is dropped.
         #expect(backend.writes(to: "b.test").isEmpty)
