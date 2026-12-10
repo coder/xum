@@ -47,8 +47,12 @@ async function bootstrapCli(): Promise<void> {
     // One stderr line on a Node older than xum server supports (#6968) or affected by
     // CVE-2026-111497. It never exits.
     warnIfUnsupportedNode();
-    const transition = await initializeXumHomeTransition();
-    cleanupObsoleteXumBinArtifacts(transition.activePath);
+    // `xum tool` only talks to its bash call's bridge and runs once per bridged tool call, so it
+    // skips the home migration; the process that serves the bridge already ran it.
+    if (getSubcommand(process.argv, detectCliEnvironment()) !== "tool") {
+      const transition = await initializeXumHomeTransition();
+      cleanupObsoleteXumBinArtifacts(transition.activePath);
+    }
   } catch {
     // Startup-time compatibility work must never stop the CLI or corrupt command output.
   }
@@ -101,6 +105,17 @@ function startCli(): void {
     // eslint-disable-next-line @typescript-eslint/no-require-imports
     const trustCli = require("./trust") as { main: () => Promise<number> };
     void trustCli
+      .main()
+      .then(exitAfterStdoutFlush)
+      .catch((error: unknown) => {
+        console.error(error instanceof Error ? error.message : String(error));
+        process.exit(1);
+      });
+  } else if (subcommand === "tool") {
+    process.argv.splice(env.firstArgIndex, 1);
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    const toolCli = require("./tool") as { main: () => Promise<number> };
+    void toolCli
       .main()
       .then(exitAfterStdoutFlush)
       .catch((error: unknown) => {
@@ -181,6 +196,9 @@ function startCli(): void {
     program.command("server").description("Start the HTTP/WebSocket ORPC server");
     program.command("acp").description("ACP stdio interface for editor integration");
     program.command("api").description("Interact with the xum API via a running server");
+    program
+      .command("tool")
+      .description("Call Xum tools from a Xum bash call (bash-only mode experiment)");
     if (isCommandAvailable("desktop", env)) {
       program
         .command("desktop")

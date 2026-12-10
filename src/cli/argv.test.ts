@@ -35,6 +35,26 @@ describe("detectCliEnvironment", () => {
       firstArgIndex: 1,
     });
   });
+  // The desktop app's `xum` shim: the Electron binary as Node runs the CLI script.
+  test("electron with ELECTRON_RUN_AS_NODE reads argv like node", () => {
+    const env = detectCliEnvironment({ electron: "33.0.0" }, undefined, "1");
+    expect(env).toEqual({
+      isElectron: false,
+      isPackagedElectron: false,
+      firstArgIndex: 2,
+    });
+    expect(
+      getSubcommand(
+        [
+          "/Applications/Xum.app/Contents/MacOS/Xum",
+          "/app.asar/dist/cli/index.js",
+          "tool",
+          "whoami",
+        ],
+        env
+      )
+    ).toBe("tool");
+  });
 });
 
 describe("getParseOptions", () => {
