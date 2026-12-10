@@ -34,6 +34,33 @@ async function readGoalBoard(
   }
 }
 
+/**
+ * Calls `onChange` once the board's change stream is live (a change made before it opened sent
+ * no tick) and on each tick after. Returns the stop. A lost connection ends the stream; the new
+ * client follows again.
+ */
+function followGoalBoardChanges(
+  api: APIClient | null,
+  workspaceId: string | undefined,
+  onChange: () => void
+): (() => void) | undefined {
+  if (!api || !workspaceId) return;
+  const controller = new AbortController();
+  const follow = async () => {
+    const changes = await api.workspace.onGoalBoardChanged(
+      { workspaceId },
+      { signal: controller.signal }
+    );
+    onChange();
+    for await (const _tick of changes) {
+      if (controller.signal.aborted) break;
+      onChange();
+    }
+  };
+  follow().catch(() => undefined);
+  return () => controller.abort();
+}
+
 export interface UseGoalBoardResult {
   board: GoalBoardSnapshot;
   isLoading: boolean;
@@ -83,25 +110,10 @@ export function useGoalBoard(
     };
   }, [api, workspaceId, refreshKey, activeGoalKey]);
 
-  useEffect(() => {
-    if (!api || !workspaceId) return;
-    const controller = new AbortController();
-    const follow = async () => {
-      const changes = await api.workspace.onGoalBoardChanged(
-        { workspaceId },
-        { signal: controller.signal }
-      );
-      // Read again once the stream is live: a change made before it opened sent no tick.
-      setRefreshKey((k) => k + 1);
-      for await (const _tick of changes) {
-        if (controller.signal.aborted) break;
-        setRefreshKey((k) => k + 1);
-      }
-    };
-    // A lost connection ends the stream; the new client re-runs this effect.
-    follow().catch(() => undefined);
-    return () => controller.abort();
-  }, [api, workspaceId]);
+  useEffect(
+    () => followGoalBoardChanges(api, workspaceId, () => setRefreshKey((k) => k + 1)),
+    [api, workspaceId]
+  );
 
   const refresh = useCallback(() => setRefreshKey((k) => k + 1), []);
 
