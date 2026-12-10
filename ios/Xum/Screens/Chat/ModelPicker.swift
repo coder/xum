@@ -59,6 +59,15 @@ struct ModelPicker: View {
         return result
     }
 
+    /// A model row tap: the model pick rides the send (the chat's setter marks model intent), but
+    /// an unchanged thinking clamp must not reach the thinking setter, whose write marks thinking
+    /// intent too (web's setWorkspaceModelWithOrigin marks only model intent).
+    func pickModel(_ id: String) {
+        modelId = id
+        let clamped = ThinkingPolicy.clamp(thinking, for: id)
+        if clamped != thinking { thinking = clamped }
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             searchField
@@ -170,8 +179,7 @@ struct ModelPicker: View {
 
     private func row(_ id: String, selected: Bool, showProvider: Bool) -> some View {
         Button {
-            modelId = id
-            thinking = ThinkingPolicy.clamp(thinking, for: id)
+            pickModel(id)
         } label: {
             HStack(spacing: 10) {
                 Text(ModelName.display(id)).textStyle(.rowTitle).foregroundStyle(XumColor.contentPrimary).lineLimit(1)
