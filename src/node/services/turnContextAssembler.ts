@@ -375,7 +375,7 @@ function requestContextBlock(id: string, text: string): MuxMessage {
   return createMuxMessage(`${id}-mcp-app-context`, "user", text);
 }
 
-/** The MCP Apps context records of a request's rows by row id, and the row whose record changed. */
+/** The MCP Apps context records of a request's rows by row id, and the live block it adds. */
 export interface PlacedRequestContext {
   /** In history order. */
   records: Map<string, McpAppContextRecord>;
