@@ -60,7 +60,9 @@ struct WorkspaceNotifyTests {
         let chat = Workspace(json: workspaceJSON("w1", title: "Fix the login"))!
         #expect(NotifyPreferences.autoEnableScope(chat) == chat.projectPath)
     }
-}/// A bell toggle made before Settings ever opened on the server still takes effect at once:
+}
+
+/// A bell toggle made before Settings ever opened on the server still takes effect at once:
 /// the snapshot it patches optimistically must be loaded for the current server first
 /// (AppModel.serverConfig ignores a snapshot whose `loadedServerID` does not match).
 nonisolated private final class NotifyConfigBackend: @unchecked Sendable {
@@ -290,7 +292,9 @@ extension AppModelNotifyTests {
             try await m.createScratch(projectPath: nil, message: "Explain token buckets", model: "m", agentId: "exec", thinking: .medium)
         }
     }
-}/// A muted workspace alerts nothing and a watched one alerts, whatever the kinds allow.
+}
+
+/// A muted workspace alerts nothing and a watched one alerts, whatever the kinds allow.
 extension LocalAlertTests {
     @Test func aMutedWorkspaceStaysQuietAndAWatchedOneAlerts() {
         var t = AlertTracker()
