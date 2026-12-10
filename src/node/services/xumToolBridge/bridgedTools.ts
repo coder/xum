@@ -43,6 +43,9 @@ const NOT_BRIDGED: ReadonlySet<string> = new Set([
   "code_execution",
   "propose_plan",
   "tool_catalog_search",
+  // Each real mouse or keyboard action must be its own visible step the user can stop, and the
+  // tool refuses a second action planned in the same model response; it stays a model tool.
+  "computer",
   // Through the bridge they must block until the child or the run ends and stop it when the CLI
   // process dies; until then only the model calls them.
   "task",
