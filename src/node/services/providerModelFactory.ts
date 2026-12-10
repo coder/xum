@@ -157,23 +157,9 @@ import {
   resolveTypeSafeCredentials,
   type ProviderRequirementError,
 } from "@/node/utils/providerRequirements";
-import { EnvHttpProxyAgent, type Dispatcher } from "undici";
-import { guardAgainstBrotliResponses } from "@/node/utils/network/brotliResponseGuard";
+import type { Dispatcher } from "undici";
+import { providerDispatcher } from "@/node/utils/network/providerDispatcher";
 import packageJson from "../../../package.json";
-
-// ---------------------------------------------------------------------------
-// Undici agent with unlimited timeouts for AI streaming requests.
-// Safe because users control cancellation via AbortSignal from the UI.
-// Uses EnvHttpProxyAgent to automatically respect HTTP_PROXY, HTTPS_PROXY,
-// and NO_PROXY environment variables for debugging/corporate network support.
-// ---------------------------------------------------------------------------
-
-const unlimitedTimeoutAgent = guardAgainstBrotliResponses(
-  new EnvHttpProxyAgent({
-    bodyTimeout: 0, // No timeout - prevents BodyTimeoutError on long reasoning pauses
-    headersTimeout: 0, // No timeout for headers
-  })
-);
 
 // Extend RequestInit with undici-specific dispatcher property (Node.js only)
 type RequestInitWithDispatcher = RequestInit & { dispatcher?: Dispatcher };
@@ -276,7 +262,7 @@ const defaultFetchWithUnlimitedTimeout = (async (
   const requestInit: RequestInitWithDispatcher = {
     ...(init ?? {}),
     headers,
-    dispatcher: unlimitedTimeoutAgent,
+    dispatcher: providerDispatcher,
   };
   return fetch(input, requestInit);
 }) as typeof fetch;
