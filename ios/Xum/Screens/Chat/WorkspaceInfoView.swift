@@ -3,8 +3,8 @@ import SwiftUI
 import UIKit
 import WebKit
 
-/// Workspace info (docs/02 §10, H8): the desktop right sidebar on the phone. Full screen on
-/// compact width; the chat's side column on the Duo's inner display. The header stays put while the
+/// Workspace info (docs/02 §10, H8): the desktop right sidebar on the phone. A full-height
+/// sheet on compact width; the chat's side column on the Duo's inner display. The header stays put while the
 /// tab's content scrolls under it.
 struct WorkspaceInfoView: View {
     let store: WorkspaceInfoStore
@@ -147,6 +147,7 @@ struct WorkspaceInfoView: View {
         }
         .frame(maxHeight: .infinity, alignment: .top)
         .background(XumColor.surfacePrimary)
+        .presentationDragIndicator(.visible)
         .task(id: chat?.goalTabRequest?.id) {
             guard let request = chat?.takeGoalTabRequest() else { return }
             detail = nil

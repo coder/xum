@@ -146,7 +146,6 @@ struct ChatView: View {
             isShown = true
             attach()
             store?.viewerAppeared()
-            presentReopenedSideChat()
             model.visibleChatId = workspaceId
             model.list?.markRead(workspaceId)
         }
@@ -199,8 +198,8 @@ struct ChatView: View {
                     .id(tool.id)
             }
         }
-        // Full screen: the info sections need the whole phone, and a sheet's medium detent left them half.
-        .fullScreenCover(isPresented: sizeClass == .regular ? .constant(false) : $showInfo, onDismiss: presentReopenedSideChat) {
+        // Full height only: the medium detent left the info sections half the phone.
+        .sheet(isPresented: sizeClass == .regular ? .constant(false) : $showInfo, onDismiss: presentReopenedSideChat) {
             if let info {
                 WorkspaceInfoView(
                     store: info,
@@ -212,14 +211,11 @@ struct ChatView: View {
                     onOpenChildWorkspace: openChildFromInfo,
                     onOpenSideChat: sideChatOpener
                 )
+                    .presentationDetents([.large])
                     // A presentation does not inherit the root's opt-out: on the Duo's cover it kept the
                     // 84 pt status column, so the cards stopped short of the right edge.
                     .horizontalStatusBar()
                     .presentationBackground(XumColor.surfacePrimary)
-                    // A full-screen cover makes this chat disappear, which drops its last viewer and
-                    // stops the onChat stream that info's Stats (live usage, streaming state) reads.
-                    .onAppear { store?.viewerAppeared() }
-                    .onDisappear { store?.viewerDisappeared() }
             }
         }
         .sheet(isPresented: Binding(get: { sizeClass != .regular && openActivity != nil }, set: { if !$0 { openActivity = nil } })) {
@@ -1688,12 +1684,10 @@ struct ChatView: View {
         }
     }
 
-    /// Runs on the info cover's dismissal and when the chat shows again, whichever comes last:
-    /// the cover hid the chat, so `isShown` may still be false when its dismissal runs.
     private func presentReopenedSideChat() {
-        guard let w = reopeningSideChat, isShown else { return }
+        guard let w = reopeningSideChat else { return }
         reopeningSideChat = nil
-        guard sideChat == nil, model.list?.workspace(w.id) != nil else { return }
+        guard isShown, sideChat == nil, model.list?.workspace(w.id) != nil else { return }
         sideChat = OpenSideChat(workspace: w, list: model.list)
     }
 
