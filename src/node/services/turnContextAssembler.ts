@@ -278,6 +278,12 @@ export interface PromptPayload {
    * describe this, not the live system message.
    */
   sentSystem: { message: string; volatileSuffixLength: number; rowsText: string };
+  /**
+   * The providerOptions namespace the messages were converted for
+   * (PrepareMessagesOptions.toolCallReplayNamespace). The stream records it, so a
+   * continuous-compaction prefix rebuilt for this request converts its rows the same way.
+   */
+  toolCallReplayNamespace: string;
 }
 
 export interface AssemblePromptPayloadOptions {
@@ -752,6 +758,7 @@ export async function assemblePromptPayload(
     options.requestContextMessage
   );
   const sections = planSystemSections(options, providerRequestMessages);
+  const toolCallReplayNamespace = requestProviderOptionsNamespace(options);
   const { messages, recordRow } = await buildRequestMessages(
     options,
     sections.tailPlan.messages,
@@ -761,13 +768,14 @@ export async function assemblePromptPayload(
       deferLoadingToolNames: options.tools
         ? collectDeferLoadingToolNames(options.tools)
         : options.deferLoadingToolNames,
-      toolCallReplayNamespace: requestProviderOptionsNamespace(options),
+      toolCallReplayNamespace,
     }
   );
   reportProviderMessages(options.workspaceId, options.providerForMessages, messages);
   return {
     providerRequestMessages,
     recordRow,
+    toolCallReplayNamespace,
     ...sendSystemSections(options, sections, messages),
   };
 }

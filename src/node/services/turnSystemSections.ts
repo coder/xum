@@ -325,7 +325,7 @@ export function sendSystemSections(
   options: AssemblePromptPayloadOptions,
   plan: SystemSectionsPlan,
   messages: ModelMessage[]
-): Omit<PromptPayload, "providerRequestMessages"> {
+): Omit<PromptPayload, "providerRequestMessages" | "toolCallReplayNamespace"> {
   const { stableSystem, cachedSystemMessage, tailPlan, tools } = plan;
   // Without a cached system row nothing is frozen (rowsSupported), so this is also the sent one.
   let system: Instructions | undefined = options.systemMessage;

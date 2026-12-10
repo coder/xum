@@ -86,7 +86,6 @@ interface Dependencies {
   prepareSwap?(head: MuxMessage[]): Promise<{
     preparation: ContinuousCompactionJournal["preparation"];
     systemPrefix: ModelMessage[];
-    requestProviderOptions?: Record<string, unknown>;
     attachments: PostCompactionAttachment[];
     cacheEnabled: boolean;
   } | null>;
@@ -601,10 +600,6 @@ export class ContinuousCompactor {
         sourceFingerprint: fingerprint(journalSourceRows(visibleRows, source, partIndex)),
         postCompactionAttachments: prepared.attachments,
         preparation: prepared.preparation,
-        requestProviderOptions:
-          prepared.requestProviderOptions == null
-            ? undefined
-            : exactJson(prepared.requestProviderOptions),
         providerFamily: prepared.preparation.providerForMessages,
         parentModel: context.model,
         summaryModel: staged.model,

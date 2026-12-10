@@ -1149,34 +1149,26 @@ describe("continuous prefix prepareStep and journal", () => {
     ]);
   });
 
-  it.each<{
-    route: string;
-    requestProviderOptions: ContinuousCompactionJournal["requestProviderOptions"];
-    sent: unknown;
-  }>([
+  it.each<{ route: string; toolCallReplayNamespace: string; sent: unknown }>([
     {
       route: "a google-typed Coder instance",
-      requestProviderOptions: { coderGoogle: { extra_body: { google: {} } } },
+      toolCallReplayNamespace: "coderGoogle",
       sent: { coderGoogle: { thoughtSignature: "sig-coder" } },
     },
     {
       route: "the native Gemini API",
-      requestProviderOptions: { google: { thinkingConfig: { includeThoughts: true } } },
+      toolCallReplayNamespace: "google",
       sent: { google: { thoughtSignature: "sig-native" } },
     },
-    {
-      route: "Anthropic",
-      requestProviderOptions: { anthropic: { sendReasoning: true } },
-      sent: undefined,
-    },
+    { route: "Anthropic", toolCallReplayNamespace: "anthropic", sent: undefined },
   ])(
     "prefix rebuild of a signed source row sends $route only that route's signature",
-    async ({ requestProviderOptions, sent }) => {
+    async ({ toolCallReplayNamespace, sent }) => {
       // Compaction copies carry no signatures (stripPrefixBoundReplayFromTailCopy), so this
       // hand-built signed row pins only that the rebuild never hands one route's signature
       // to another.
       const journal = journalFixture();
-      journal.requestProviderOptions = requestProviderOptions;
+      journal.preparation.toolCallReplayNamespace = toolCallReplayNamespace;
       journal.prefixSourceRows = [
         journal.boundary,
         createMuxMessage("call", "assistant", "", undefined, [
@@ -1569,6 +1561,53 @@ describe("continuous prefix prepareStep and journal", () => {
     const sent = JSON.stringify(firstFallbackStep);
     expect(sent).toContain("kept prefix answer");
     expect(sent).not.toContain("removed prefix thinking");
+  });
+
+  it("after a refusal fallback, a swap prefix converts its rows for the fallback's client", async () => {
+    const nextModel = "anthropic:fallback-model";
+    let fallbackStarted: () => void = () => undefined;
+    const started = new Promise<void>((resolve) => {
+      fallbackStarted = resolve;
+    });
+    const turn = await startLiveTurn({
+      requestOptions: {
+        toolCallReplayNamespace: "anthropic",
+        modelFallback: {
+          chain: [nextModel],
+          prepare: () =>
+            Promise.resolve({
+              success: true as const,
+              data: {
+                model,
+                modelString: nextModel,
+                messages: originalMessages,
+                system: "system",
+                tools: undefined,
+                thinkingLevel: "off" as const,
+                // The fallback model runs through OpenRouter.
+                toolCallReplayNamespace: "openrouter",
+              },
+            }),
+        },
+      },
+      attempts: [
+        async function* () {
+          await Promise.resolve();
+          yield { type: "start-step" };
+          yield { type: "text-delta", text: "refused" };
+          yield { type: "finish-step", usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 } };
+          yield { type: "finish", finishReason: "content-filter" };
+        },
+        async function* (options) {
+          fallbackStarted();
+          yield* hangUntilAborted(options.abortSignal);
+        },
+      ],
+    });
+    await started;
+    expect(
+      turn.manager.getPrefixSwapPreparation(workspaceId)?.preparation.toolCallReplayNamespace
+    ).toBe("openrouter");
   });
 
   for (const family of ["anthropic", "openai"]) {

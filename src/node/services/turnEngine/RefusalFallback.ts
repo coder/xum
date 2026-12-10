@@ -530,6 +530,7 @@ export class RefusalFallback {
       tools: prepared.tools,
       providerOptions: prepared.providerOptions,
       anthropicCacheTtl: prepared.anthropicCacheTtl,
+      toolCallReplayNamespace: prepared.toolCallReplayNamespace,
       maxOutputTokens: fallbackState.original.maxOutputTokens,
       callSettingsOverrides: prepared.callSettingsOverrides,
       toolPolicy: streamInfo.request.toolPolicy,
