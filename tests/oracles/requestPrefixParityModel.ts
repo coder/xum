@@ -266,6 +266,12 @@ export interface ChatHistory {
    * fails to build within the turn (PlanEnd `rejected`).
    */
   untitledSearch: boolean;
+  /**
+   * An Anthropic chat whose user switches to OpenAI Responses after the final wake: one more
+   * wake runs on that client (Plan.switched), and its first request is the first one another
+   * client gets of the chat's native web searches (L7).
+   */
+  switchClient: boolean;
 }
 
 /**
@@ -416,6 +422,18 @@ export const chatArb: fc.Arbitrary<ChatHistory> = fc.record({
   thinkingBackOn: fc.constantFrom(false, false, true),
   toolsChange: fc.constantFrom(false, false, false, true),
   untitledSearch: fc.constantFrom(false, false, false, false, true),
+  switchClient: fc.constantFrom(
+    false,
+    false,
+    false,
+    false,
+    false,
+    false,
+    false,
+    false,
+    false,
+    true
+  ),
 });
 
 // ---------------------------------------------------------------------------------------------
@@ -543,6 +561,11 @@ export interface Plan {
   legacy: PlanLegacy | null;
   /** The generated turns, then a final wake whose first request is the last rebuild. */
   turns: PlanTurn[];
+  /**
+   * After the final wake, a wake on OpenAI Responses (ChatHistory.switchClient), whose index
+   * follows the final wake's: the laws of one client's requests leave it out (L7 judges it).
+   */
+  switched: PlanTurn | null;
   /** The turn an older build wrote with deep tool payloads, after the legacy turn. */
   deepRow: PlanDeepRow | null;
   /** The rows the direct build reads before turn 0's history (CORRUPT_ROWS). */
@@ -702,6 +725,7 @@ export const DEEP_ROW = {
 /** The text of the recorded exchange's one text block (tests/fixtures/anthropic). */
 export const RECORDED_TEXT = "done";
 export const FINAL_WAKE = "[bash monitor] final wake.";
+export const SWITCHED_WAKE = "[bash monitor] wake on another model.";
 export const CONTINUE_SENTINEL = "[CONTINUE]";
 /**
  * The result text decision Q3 (round 4) names for a call a Stop left running
@@ -935,12 +959,42 @@ export function resolveChat(history: ChatHistory): Plan {
     unanswered: [],
     end: { kind: "answer" },
   });
+  const wake = turns[index];
+  // The final wake answers, so the switched wake's user row comes after the wake's rows: its user
+  // row, or the [CONTINUE] row AgentSession writes for a resume (none after a partial row), then
+  // its reply.
+  const resumed = turns.at(-2);
+  const wakeRows = start === "resume" && resumed != null && !persistsContinue(resumed) ? 1 : 2;
+  const switched: PlanTurn | null =
+    history.switchClient && wire === "anthropic"
+      ? {
+          ...wake,
+          index: index + 1,
+          dropToolMedia: false,
+          start: "message",
+          user: {
+            text: SWITCHED_WAKE,
+            image: false,
+            sequence: written + wakeRows,
+          },
+          steps: [
+            finalStep(
+              "openai",
+              false,
+              { reasoning: "none", answer: "text" },
+              `t${index + 1}s0`,
+              "ok"
+            ),
+          ],
+        }
+      : null;
   return {
     wire,
     thinking,
     tagIds: history.tagIds,
     legacy,
     turns,
+    switched,
     deepRow,
     corrupt: history.corrupt,
     failWrite: null,
@@ -1339,12 +1393,7 @@ export function streamedEntries(wire: Wire, step: PlanStep): Entry[] {
  */
 export function untitledSearchEntries(step: PlanStep): { call: Entry; result: Entry } {
   const id = STREAMED.searchId(step.key);
-  const results = UNTITLED_RESULTS.map((result) => ({
-    url: result.url,
-    ...(result.title != null ? { title: result.title } : {}),
-    pageAge: result.page_age ?? null,
-    type: result.type,
-  }));
+  const results = clientResults(UNTITLED_RESULTS);
   return {
     call: {
       role: "assistant",
@@ -1360,6 +1409,78 @@ export function untitledSearchEntries(step: PlanStep): { call: Entry; result: En
       content: JSON.stringify(results),
     },
   };
+}
+
+/**
+ * Search results in a search's client form: as the Anthropic provider streams them (a title only
+ * where it is not null, the page age or null, the ciphertext, the type: observed in
+ * @ai-sdk/anthropic 4.0.104), without the ciphertext (stripEncryptedContent).
+ */
+function clientResults(results: readonly Json[]): Json[] {
+  return results.map((result) => ({
+    url: result.url,
+    ...(result.title != null ? { title: result.title } : {}),
+    pageAge: result.page_age ?? null,
+    type: result.type,
+  }));
+}
+
+/**
+ * A native web search of the chat, as the first request to another client (the switched wake's,
+ * on OpenAI Responses) owes it: a function call with the search's input, then its output, both
+ * as data (the request carries each as JSON text, whose key order is the SDK's).
+ */
+export interface SwitchedSearch {
+  id: string;
+  call: Entry;
+  result: Entry;
+}
+
+/**
+ * L7. Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-10 (L7, Option A): "For every chat
+ * whose native web searches ran on Anthropic Messages, the first request to another client sends
+ * each search as the client tool call and result Xum sent before #5887: the call's input, its
+ * results without `encrypted_content`, a failed search's error output, and an open one answered as
+ * interrupted." Each step of every turn that ran a search (a step a Stop came during included)
+ * owes one: a search that returned results (an untitled one too, and a deferred one whose result
+ * came) owes them as clientResults gives them; a failed one, the output StreamManager stores for
+ * the transcript, Xum's tool-failure record whose error is the SDK's error object as JSON (its
+ * `errorCode` is the API's `error_code`; observed in the stored part); an open one
+ * (openDeferredSearch), the tool error INTERRUPTED_TOOL_RESULT in the OpenAI form (errorResult).
+ */
+export function switchedSearches(plan: Plan): SwitchedSearch[] {
+  const failed = STREAMED.searchContent("error") as Json;
+  const failedOutput = {
+    success: false,
+    error: JSON.stringify({ type: failed.type, errorCode: failed.error_code }),
+  };
+  return plan.turns.flatMap((turn) => {
+    const open = openDeferredSearch(turn);
+    return [...turn.steps, ...(turn.partial ? [turn.partial] : [])].flatMap((step) => {
+      if (step.search == null) return [];
+      const id = STREAMED.searchId(step.key);
+      const output =
+        id === open
+          ? { error: INTERRUPTED_TOOL_RESULT }
+          : step.search === "error"
+            ? failedOutput
+            : clientResults(
+                step.search === "untitled" ? UNTITLED_RESULTS : RECORDED_SEARCH.results
+              );
+      return [
+        {
+          id,
+          call: {
+            type: "function_call",
+            call_id: id,
+            name: "web_search",
+            arguments: STREAMED.searchInput,
+          },
+          result: { type: "function_call_output", call_id: id, output },
+        },
+      ];
+    });
+  });
 }
 
 /** A step's results as the requests after it owe them, in the order of its parts. */
@@ -1850,7 +1971,8 @@ export function limitOpenDeferredSearch(turn: PlanTurn, entries: readonly Entry[
   return entries.filter((entry) => !(entry.type === "server_tool_use" && entry.id === open));
 }
 
-function openDeferredSearch(turn: PlanTurn): string | null {
+/** The id of the deferred search a turn left open (it ended before the search's result came), if any. */
+export function openDeferredSearch(turn: PlanTurn): string | null {
   if (turn.end.kind === "answer") return null;
   // A Stop while a tool step's calls ran leaves that step as the partial: its own search never
   // got its result.
@@ -2802,11 +2924,84 @@ export function checkAppendOnly(
   return pass;
 }
 
+/** Every turn the chat runs: the plan's turns, then the switched wake on another client. */
+export const wakes = (plan: Plan): PlanTurn[] =>
+  plan.switched == null ? plan.turns : [...plan.turns, plan.switched];
+
+/** The wire a turn's requests go out on: the switched wake's is OpenAI Responses. */
+const wireOf = (plan: Plan, turn: PlanTurn): Wire =>
+  turn === plan.switched ? "openai" : plan.wire;
+
+/** An entry with its JSON text fields (a call's arguments, a result's output) read as data. */
+function decoded(entry: Entry): Entry {
+  const read = (value: unknown): unknown => {
+    if (typeof value !== "string") return value;
+    try {
+      return JSON.parse(value) as unknown;
+    } catch {
+      return value;
+    }
+  };
+  return { ...entry, arguments: read(entry.arguments), output: read(entry.output) };
+}
+
+/**
+ * L7: the switched wake's first request, the first to another client, sends each native web
+ * search of the chat as one function call before one function output (switchedSearches).
+ */
+export function checkSwitchedSearches(plan: Plan, observations: readonly Observation[]): Verdict {
+  const law = "another client gets each search as a client call";
+  const switched = plan.switched;
+  if (switched == null) return pass;
+  const seenValues = byCheckpoint(observations);
+  const label = `turn ${switched.index}`;
+  const threw = seenValues.get(`${label}: build threw`);
+  if (threw != null)
+    return violation(
+      `${label}: build threw`,
+      `building the request threw: ${JSON.stringify(threw)}`,
+      law
+    );
+  const first = sentOf(seenValues, switched.index)[0];
+  if (first == null) return violation(`${label}: sent`, "the switched wake sent no request", law);
+  const entries = entriesOf("openai", first);
+  for (const search of switchedSearches(plan)) {
+    const at = (type: string) =>
+      entries.flatMap((entry, k) =>
+        entry.type === type && entry.call_id === search.id ? [k] : []
+      );
+    const calls = at("function_call");
+    const results = at("function_call_output");
+    if (calls.length !== 1 || results.length !== 1 || calls[0] > results[0]) {
+      return violation(
+        `${label}: sent`,
+        `search ${search.id} goes out as ${calls.length} calls and ${results.length} outputs (at ${JSON.stringify([...calls, ...results])}); one call, then one output, is owed`,
+        law,
+        { actual: entries.filter((entry) => entry.call_id === search.id), expected: search }
+      );
+    }
+    for (const [k, owed] of [
+      [calls[0], search.call],
+      [results[0], search.result],
+    ] as const) {
+      const actual = decoded(entries[k]);
+      // canonical's JSON leaves out the fields decoded left undefined.
+      if (canonical(actual) !== canonical(owed)) {
+        return violation(`${label}: sent`, `entry ${k} (search ${search.id}) differs`, law, {
+          actual,
+          expected: owed,
+        });
+      }
+    }
+  }
+  return pass;
+}
+
 /** L4: a reload rebuilds the same request. */
 export function checkReload(plan: Plan, observations: readonly Observation[]): Verdict {
   const law = "a reload changes nothing";
   const seenValues = byCheckpoint(observations);
-  for (const turn of plan.turns) {
+  for (const turn of wakes(plan)) {
     const label = `turn ${turn.index}`;
     if (seenValues.has(`${label}: build threw`))
       return violation(`${label}: build threw`, "building the request threw", law);
@@ -2934,8 +3129,8 @@ export function checkContinueRecord(plan: Plan, observations: readonly Observati
   const law = "a row records the [CONTINUE] a request sent after it";
   const seenValues = byCheckpoint(observations);
   const sentAfter = new Set<string>();
-  const contexts = plan.turns.flatMap((turn) => turn.appContext ?? []);
-  for (const turn of plan.turns) {
+  const contexts = wakes(plan).flatMap((turn) => turn.appContext ?? []);
+  for (const turn of wakes(plan)) {
     const label = `turn ${turn.index}`;
     // A build that throws ends the chat there; L5 judges it.
     if (seenValues.has(`${label}: build threw`)) return pass;
@@ -2948,7 +3143,7 @@ export function checkContinueRecord(plan: Plan, observations: readonly Observati
     if (
       newest != null &&
       first != null &&
-      endsWithContinue(plan.wire, first, newest, new Set([...newest.notes, ...contexts]))
+      endsWithContinue(wireOf(plan, turn), first, newest, new Set([...newest.notes, ...contexts]))
     ) {
       sentAfter.add(newest.id);
     }
@@ -2989,7 +3184,7 @@ export interface RecordWrite {
 export function checkRecordWrites(plan: Plan, observations: readonly Observation[]): Verdict {
   const law = "a request writes its [CONTINUE] record once at most";
   const seenValues = byCheckpoint(observations);
-  for (const turn of plan.turns) {
+  for (const turn of wakes(plan)) {
     const label = `turn ${turn.index}`;
     // A build that throws ends the chat there; L5 judges it.
     if (seenValues.has(`${label}: build threw`)) return pass;
@@ -3029,7 +3224,7 @@ export function checkRecordWrites(plan: Plan, observations: readonly Observation
 export function checkRecordReads(plan: Plan, observations: readonly Observation[]): Verdict {
   const law = "a request that ends with no partial row reads no record";
   const seenValues = byCheckpoint(observations);
-  for (const turn of plan.turns) {
+  for (const turn of wakes(plan)) {
     const label = `turn ${turn.index}`;
     // A build that throws ends the chat there; L5 judges it.
     if (seenValues.has(`${label}: build threw`)) return pass;
@@ -3074,7 +3269,7 @@ export function checkFailedWrite(plan: Plan, observations: readonly Observation[
   // The domain: the write the plan fails was made (a request that writes no record fails none).
   const failed = failing != null && Array.isArray(writes) && writes.length > 0;
   for (const run of ["", "working: "]) {
-    for (const turn of plan.turns) {
+    for (const turn of wakes(plan)) {
       const warnings = seenValues.get(`${run}turn ${turn.index}: record warnings`);
       if (!Array.isArray(warnings) || (run === "" && failed && turn === failing)) continue;
       if (warnings.length > 0) {
@@ -3198,7 +3393,7 @@ export function checkNoThrow(plan: Plan, observations: readonly Observation[]): 
     if (unanswered != null)
       return violation("direct: tool blocks", unanswered, "one result per call");
   }
-  for (const turn of plan.turns) {
+  for (const turn of wakes(plan)) {
     const threw = seenValues.get(`turn ${turn.index}: build threw`);
     if (threw != null)
       return violation(

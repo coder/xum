@@ -27,6 +27,8 @@
  * thinking turned off (Sonnet 5.5):  [same bytes without thinking blocks..., user(new message)]
  * thinking back on:        [the last thinking request's bytes..., the off turn, user(new message)]
  * a 413, then retry:       [same bytes, each older tool attachment an omission note, [CONTINUE]]
+ * a switch to OpenAI after Anthropic turns: [each native web search as a function_call and its
+ *   function_call_output: the call's input, the results without ciphertext, ...]
  * ```
  *
  * The cache charges a full write for every byte after the first one that differs, so one changed
@@ -100,6 +102,15 @@
  * error, and no warning when no write failed. That law runs histories of its own, a chat and the
  * turn whose record write the driver fails, and drives each chat twice, the second time with
  * every write working, so the failing request is compared with the one a working write sends.
+ * A chat's native web searches ran on Anthropic Messages, so a provider that never saw the native
+ * blocks needs them in another form: Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-10
+ * (L7, Option A): For every chat whose native web searches ran on Anthropic Messages, the first
+ * request to another client sends each search as the client tool call and result Xum sent
+ * before #5887: the call's input, its results without `encrypted_content`, a failed search's
+ * error output, and an open one answered as interrupted ("another client gets each search as a
+ * client call", L7). The oracle generates that switch as one more wake on OpenAI Responses after
+ * an Anthropic chat's final wake (the switched wake, Plan.switched). L1-L3 are laws of one
+ * client's requests and leave it out; L4, L5 and the laws of a request's records judge it too.
  *
  * The driver (requestPrefixParityDriver.ts) runs each chat as a workspace runs it: the real
  * StreamManager, the real AI SDK providers (Anthropic Messages behind Xum's wire cache wrapper,
@@ -142,8 +153,8 @@
  * request sent it, or with a turn an older build wrote before payloads were bounded at
  * persistence: bash parts whose input, output, nested call's payloads or another key nest one
  * container past the bound or exactly at it, in objects or arrays, along a first or a later
- * child, beside shallow parts. A constructed history reaches each bug class and each rebuild
- * point. One history replays the real Anthropic response recorded in
+ * child, beside shallow parts. An Anthropic chat may end with the switched wake on OpenAI
+ * Responses (L7). A constructed history reaches each bug class and each rebuild point. One history replays the real Anthropic response recorded in
  * tests/fixtures/anthropic/opus-5-5-fast-mode.json, and every native web search that answers
  * streams the search blocks of a real exchange recorded through the Coder AI gateway
  * (src/node/services/__fixtures__/anthropicNativeWebSearchTurn.json).
@@ -191,6 +202,12 @@
  *   meet the same way, and so do the rows around a whitespace-only reply, which the rebuild drops
  *   as it drops an empty one: Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-10 (F6):
  *   class 5's "empty reply" includes a whitespace-only reply (no thinking, no calls).
+ * - A native web search's client form, which another client gets (L7): the Anthropic provider
+ *   streams each result with its title only where it is not null, its page age or null, its
+ *   ciphertext and its type, and Xum stores a failed search as its tool-failure record whose error
+ *   is the SDK's error object as JSON, `errorCode` the API's `error_code` (both observed in the
+ *   parts StreamManager stored here); OpenAI Responses carries a function call's arguments and
+ *   output as JSON text (observed).
  * - An OpenAI request with thinking off (`reasoning.effort: "none"`) replays the earlier reasoning
  *   items, and both APIs take earlier calls of tools the request no longer offers (assumed: the
  *   bodies are observed here, never sent live).
@@ -238,11 +255,13 @@ import {
   checkRecordReads,
   checkRecordWrites,
   checkReload,
+  checkSwitchedSearches,
   contextBlockOf,
   expectedOf,
   failedWriteArb,
   holdsReplyRow,
   leftPartialRow,
+  openDeferredSearch,
   stoppedEmpty,
   overBound,
   INTERRUPTED_TOOL_RESULT,
@@ -256,6 +275,7 @@ import {
   recordsRow,
   resumesAfterPartialRow,
   startOrders,
+  STREAMED,
   stepEntries,
   thinkingBackOnFrom,
   thinksAlone,
@@ -282,6 +302,10 @@ import { replayChat, replayFailedWrite } from "./requestPrefixParityDriver";
 const DECISION = "Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-08";
 const DECISION_Q = "Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-09";
 const DECISION_R7 = "Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-10";
+const L7_RULE =
+  "For every chat whose native web searches ran on Anthropic Messages, the first request to another client sends each search as the client tool call and result Xum sent before #5887: the call's input, its results without `encrypted_content`, a failed search's error output, and an open one answered as interrupted.";
+/** The laws of one client's requests (L1-L3) leave the switched wake to L7. */
+const ONE_CLIENT = `Its domain is one client's requests: the switched wake, a wake on OpenAI Responses after an Anthropic chat's final wake, is outside it, and L7 judges what that request sends of the chat's native web searches (${DECISION_R7}, L7, Option A).`;
 const DECISIONS = [
   `${DECISION}: the laws L1-L5 are adopted as written (Option B).`,
   `${DECISION}: (1) after a native server tool, persist what the segment's thinking needs to replay as sent; L1 holds.`,
@@ -313,6 +337,7 @@ const DECISIONS = [
   `${DECISION_R7}: (F8c, Option A) a reply of which the thinking-off request sends nothing counts as an empty reply in that request; class 5 covers the rows that meet; no \`[CONTINUE]\` follows (the row is gone).`,
   `${DECISION_R7}: (F6 / 5b, Option A) class 5's "empty reply" includes a whitespace-only reply (no thinking, no calls).`,
   `${DECISION_R7}: (J1, Option A) the agent switch note goes before the send's user row when the request ends with that row; otherwise it follows the newest row (one write records note and context block).`,
+  `${DECISION_R7}: (L7, round 8, Option A) ${L7_RULE} The oracle generates a switched final wake (OpenAI after Anthropic turns); L1-L3 state the switched wake as outside their one-client domain.`,
 ].join(" ");
 const SCOPE =
   "The system prompt and tools sections, compaction and a new context (cold on purpose, promptCachePrefixMonitor.ts:183) and the `images` option at a step boundary are out of scope.";
@@ -427,6 +452,15 @@ const toolLeft = (plan: Plan, test: (call: PlanStep["calls"][number]) => boolean
           plan.turns.slice(index + 1).some((later) => !turnToolNames(later).has(call.name))
       )
     )
+  );
+/** Whether `step`'s search is the deferred one its turn left open (openDeferredSearch). */
+const leftOpen = (turn: PlanTurn, step: PlanStep) =>
+  step.search != null && openDeferredSearch(turn) === STREAMED.searchId(step.key);
+/** A switched wake after a step (a stopped one included) that `test` selects. */
+const switchedAfter = (plan: Plan, test: (step: PlanStep, turn: PlanTurn) => boolean) =>
+  plan.switched != null &&
+  plan.turns.some((turn) =>
+    [...turn.steps, ...(turn.partial ? [turn.partial] : [])].some((step) => test(step, turn))
   );
 
 const STATES = {
@@ -552,6 +586,20 @@ const STATES = {
         turn.steps.at(-1)?.search === "deferred" &&
         turn.partial?.opensWith == null
     ),
+  // L7: each kind of search, as the first request to another client owes it.
+  "a switch to another client after a native web search": (plan: Plan) =>
+    switchedAfter(plan, (step) => step.search === "results"),
+  "a switch to another client after a native web search that fails": (plan: Plan) =>
+    switchedAfter(plan, (step) => step.search === "error"),
+  "a switch to another client after a deferred native web search's result": (plan: Plan) =>
+    switchedAfter(plan, (step, turn) => step.search === "deferred" && !leftOpen(turn, step)),
+  "a switch to another client after a deferred native web search left open": (plan: Plan) =>
+    switchedAfter(plan, (step, turn) => leftOpen(turn, step)),
+  "a switch to another client after a Stop while the calls beside a deferred search ran": (
+    plan: Plan
+  ) => switchedAfter(plan, (step, turn) => step === turn.partial && leftOpen(turn, step)),
+  "a switch to another client after an untitled web search result": (plan: Plan) =>
+    switchedAfter(plan, (step) => step.search === "untitled"),
   "a tool that throws": (plan: Plan) => calls(plan, "fails") || calls(plan, "string_fails"),
   "an ordinary call of a tool that threw": (plan: Plan) => {
     const all = plan.turns.flatMap((turn) => turn.steps.flatMap((step) => step.calls));
@@ -1028,6 +1076,7 @@ const chat = (generated: ChatHistory, shape: Partial<ChatHistory>): ChatHistory 
   thinkingBackOn: false,
   toolsChange: false,
   untitledSearch: false,
+  switchClient: false,
   ...shape,
 });
 /** A deep-row payload one container past the bound, of objects, along the first child. */
@@ -2250,6 +2299,75 @@ const CONSTRUCTED: readonly Construction[] = [
       }),
   },
   {
+    // The deferred search's result opens the answer's step.
+    name: "every native web search kind, then a switch to another client",
+    enters: [
+      "a switch to another client after a native web search",
+      "a switch to another client after a native web search that fails",
+      "a switch to another client after a deferred native web search's result",
+    ],
+    build: (generated) =>
+      chat(generated, {
+        wire: "anthropic",
+        thinking: true,
+        switchClient: true,
+        turns: [
+          turn({
+            steps: [
+              step({ reasoning: "signed", calls: ["web_search", "bash"] }),
+              step({ reasoning: "signed", calls: ["web_search_error", "bash"] }),
+              step({ reasoning: "signed", calls: ["web_search_deferred", "bash"] }),
+            ],
+            final: { reasoning: "signed", answer: "text" },
+          }),
+        ],
+      }),
+  },
+  {
+    name: "a deferred native web search, then a 500, then a switch to another client",
+    enters: ["a switch to another client after a deferred native web search left open"],
+    build: (generated) => ({ ...deferredThenEnd(generated, "error500"), switchClient: true }),
+  },
+  {
+    name: "a Stop while the call beside a deferred native web search runs, then a switch to another client",
+    enters: [
+      "a switch to another client after a deferred native web search left open",
+      "a switch to another client after a Stop while the calls beside a deferred search ran",
+    ],
+    build: (generated) =>
+      chat(generated, {
+        wire: "anthropic",
+        thinking: true,
+        stopInTools: true,
+        switchClient: true,
+        turns: [
+          turn({
+            steps: [step({ reasoning: "signed", calls: ["web_search_deferred", "bash"] })],
+            end: "stop",
+            next: "message",
+          }),
+        ],
+      }),
+  },
+  {
+    name: "an untitled web search result, then retry, then a switch to another client",
+    enters: ["a switch to another client after an untitled web search result"],
+    build: (generated) =>
+      chat(generated, {
+        wire: "anthropic",
+        thinking: true,
+        untitledSearch: true,
+        switchClient: true,
+        turns: [
+          turn({
+            steps: [step({ reasoning: "signed", calls: ["web_search", "bash"] })],
+            final: { reasoning: "signed", answer: "text" },
+            next: "resume",
+          }),
+        ],
+      }),
+  },
+  {
     name: "an older build's output over the bound, on Anthropic",
     enters: ["an older build's row with a payload over the bound", "an output over the bound"],
     build: (generated) =>
@@ -3003,7 +3121,7 @@ oracleProperty({
     statement:
       'For every chat and every rebuild point (next user message, resume after Stop, reload, retry after a provider error), the first request rebuilt from chat.jsonl starts with the bytes of the last request the turn sent plus that step\'s response (after a short fixed normalization list: cache-marker positions, Anthropic `caller: {type:"direct"}`, and the OpenAI reference form per D12), and then adds only new content.',
     authority: `The contract texts, cited by symbol: anthropicThinkingReplay.ts, markAnthropicThinkingStrip's doc ("the next turn's rebuild sends the bytes the turn sent"); providerOutputSanitization.ts, sanitizeUnknownForProviderOutput's doc ("The next turn must repeat the exact bytes the previous turn's steps sent"); promptCachePrefix.inTurnVsRebuild.test.ts, expectNextTurnExtendsLastStep's doc ("the next turn's first request repeats the previous turn's LAST step request ... then appends"); internalToolResultFields.ts, readModelOnlyToolNotifications's doc ("the next turn must resend the tool_result bytes the in-turn step sent"); mcpModelOutput.ts, prepareMcpReplay's doc ("convert MCP and thrown-tool results the way their in-turn step did"); messagePipeline.ts, convertMessagesForProvider's preserved-thinking comment ("Removed blocks must never come back"). ${DECISIONS}`,
-    limits: `${SCOPE} ${CLASS_LIMITS} Its domain excludes a row an older build wrote with a tool payload deeper than MAX_TOOL_PAYLOAD_JSON_DEPTH: every rebuild sends the rejection text in that payload's place, not the bytes that build sent, and L6 covers it (${DECISION}, D4). A turn's new content is its last response, a result for each call a Stop left running (the failed result INTERRUPTED_TOOL_RESULT, ${DECISION_Q}, Q3c) beside the result of each call of that step that returned before it (owed by the call it answers: no request carried it, and what a tool's result looks like is the tool's) and the row of their media, and the rows that start the next turn: its user row, or the [CONTINUE] row a resume adds (AgentSession's after a complete reply, addInterruptedSentinel's after a row StreamManager left partial), and the turn's new MCP Apps context block. Decision 10 keeps a block on the user row it first rode on, so a context the view left unchanged adds none. By L1, a block a request adds where its rows already went out (a retry of a user row, a resume after a reply, a retry of a resume) goes after the bytes the last request sent, and every later rebuild repeats it there. ${Q10A} ${Q10B} ${EXCEPTIONS} ${NOT_GENERATED}`,
+    limits: `${SCOPE} ${ONE_CLIENT} ${CLASS_LIMITS} Its domain excludes a row an older build wrote with a tool payload deeper than MAX_TOOL_PAYLOAD_JSON_DEPTH: every rebuild sends the rejection text in that payload's place, not the bytes that build sent, and L6 covers it (${DECISION}, D4). A turn's new content is its last response, a result for each call a Stop left running (the failed result INTERRUPTED_TOOL_RESULT, ${DECISION_Q}, Q3c) beside the result of each call of that step that returned before it (owed by the call it answers: no request carried it, and what a tool's result looks like is the tool's) and the row of their media, and the rows that start the next turn: its user row, or the [CONTINUE] row a resume adds (AgentSession's after a complete reply, addInterruptedSentinel's after a row StreamManager left partial), and the turn's new MCP Apps context block. Decision 10 keeps a block on the user row it first rode on, so a context the view left unchanged adds none. By L1, a block a request adds where its rows already went out (a retry of a user row, a resume after a reply, a retry of a resume) goes after the bytes the last request sent, and every later rebuild repeats it there. ${Q10A} ${Q10B} ${EXCEPTIONS} ${NOT_GENERATED}`,
   },
   histories,
   resolve: resolveChat,
@@ -3269,7 +3387,7 @@ oracleProperty({
     statement:
       "For every turn, each in-turn request starts with the previous step's request plus that step's response and results, except at a thinking-strip receipt the turn wrote (moves forward only).",
     authority: `promptCachePrefixMonitor.ts:4-6; promptCachePrefix.inTurnVsRebuild.test.ts:812, :873. The AI SDK sends a failed request again on a retryable status (maxRetries 2), so a 500 or 529 sends the same bytes three times and a 400 once (observed). ${DECISIONS}`,
-    limits: `${SCOPE} ${CLASS_LIMITS} A result is judged whole where a decision states its bytes (a thrown error's \`Error: boom\`, ${DECISION}, decision 2), and otherwise by what it answers (its kind and call id) and whether it is the AI SDK's tool error (a call whose tool threw or whose input Xum rejected); its content is the tool's, and L3 holds the rebuild to it. ${NOT_GENERATED}`,
+    limits: `${SCOPE} ${ONE_CLIENT} ${CLASS_LIMITS} A result is judged whole where a decision states its bytes (a thrown error's \`Error: boom\`, ${DECISION}, decision 2), and otherwise by what it answers (its kind and call id) and whether it is the AI SDK's tool error (a call whose tool threw or whose input Xum rejected); its content is the tool's, and L3 holds the rebuild to it. ${NOT_GENERATED}`,
   },
   histories,
   resolve: resolveChat,
@@ -3415,7 +3533,7 @@ oracleProperty({
     statement:
       "For every rebuild, each step the turn ran is one assistant message with its text, thinking and calls in the order produced; each call has exactly one result right after its message, with the same content and the same error flag the turn sent (a call a Stop left running: a failed result that says it was interrupted); no turn vanishes; two user rows stay two (on Anthropic separate blocks, see D5; on OpenAI separate input items, see F4).",
     authority: `The provider documents that tool results answer the calls of the message right before them, and thinking blocks go back unmodified (Anthropic tool use and extended thinking pages). ${DECISIONS}`,
-    limits: `${SCOPE} ${CLASS_LIMITS} A result's content is the one the turn sent, read from the turn's requests; the model does not say what a tool's result looks like. A call of the step a Stop came during that returned before it (a step's calls run one at a time, withSequentialExecution) has a result no request carried, so it is judged by the call it answers here, and its bytes by L1 on every later rebuild. A call a Stop left running has no result any request sent: the model owes INTERRUPTED_TOOL_RESULT in the form the AI SDK writes a tool's error text (Anthropic: the text with \`is_error: true\`; OpenAI: \`{"error": text}\` as the output; observed in @ai-sdk/anthropic and @ai-sdk/openai and in the request bodies here; ${DECISION_Q}, Q3c). ${Q10A} ${EXCEPTIONS} ${NOT_GENERATED}`,
+    limits: `${SCOPE} ${ONE_CLIENT} ${CLASS_LIMITS} A result's content is the one the turn sent, read from the turn's requests; the model does not say what a tool's result looks like. A call of the step a Stop came during that returned before it (a step's calls run one at a time, withSequentialExecution) has a result no request carried, so it is judged by the call it answers here, and its bytes by L1 on every later rebuild. A call a Stop left running has no result any request sent: the model owes INTERRUPTED_TOOL_RESULT in the form the AI SDK writes a tool's error text (Anthropic: the text with \`is_error: true\`; OpenAI: \`{"error": text}\` as the output; observed in @ai-sdk/anthropic and @ai-sdk/openai and in the request bodies here; ${DECISION_Q}, Q3c). ${Q10A} ${EXCEPTIONS} ${NOT_GENERATED}`,
   },
   histories,
   resolve: resolveChat,
@@ -4156,6 +4274,76 @@ oracleProperty({
         editValue(trace, "working: turn 1: record warnings", () => [
           `Failed to record ${WORKSPACE_ID}`,
         ]),
+    },
+  ],
+});
+
+/** The switched wake's first request with the output of search `callId` rewritten by `output`. */
+const switchedOutputSent = (
+  trace: readonly Observation[],
+  index: number,
+  callId: string,
+  output: (sent: unknown) => unknown
+) =>
+  editSent(trace, index, 0, (body) =>
+    replaceBlocks(
+      body,
+      (block) => block.type === "function_call_output" && block.call_id === callId,
+      (block) => ({ ...block, output: JSON.stringify(output(JSON.parse(String(block.output)))) })
+    )
+  );
+
+oracleProperty({
+  id: "request-prefix-search-to-another-client",
+  // The client form and the parts it reads: what StreamManager stores for a search, the placement
+  // a native result gets, and the interrupted answer of an open call.
+  owns: [
+    "src/node/utils/messages/anthropicServerToolReplay.ts#anthropicServerToolsForClient",
+    "src/node/utils/messages/anthropicServerToolReplay.ts#serverToolResultPlacement",
+    "src/node/utils/messages/anthropicServerToolReplay.ts#holdOpenServerToolCalls",
+    "src/node/utils/messages/anthropicServerToolReplay.ts#placeDeferredServerToolResults",
+    "src/node/utils/messages/answerInterruptedToolCalls.ts#answerInterruptedToolCalls",
+    "src/node/services/turnEngine/StepApply.ts#storeToolResult",
+    "src/node/services/turnEngine/partFold.ts#foldToolCall",
+    "src/node/services/turnEngine/partFold.ts#foldToolResult",
+    "src/node/services/turnEngine/partFold.ts#foldToolError",
+    "src/node/services/turnEngine/partFold.ts#storesNativeServerTool",
+  ],
+  law: {
+    statement: L7_RULE,
+    authority: `${DECISION_R7}: (L7, Option A) "${L7_RULE}" anthropicServerToolReplay.ts clientForm: "That provider never saw the native blocks, so it gets the tool call and result Xum sent before #5887." ${DECISIONS}`,
+    limits: `${SCOPE} The other client is OpenAI Responses, the driver's other wire, and the switched wake runs once, after an Anthropic chat's final wake: the rest of that request and the requests after it are no law's (L1-L3 are one client's; L4, L5 and the laws of a request's records, D1, the record writes and reads laws and the failed-write law's no-warning half, judge it too). A call's input and a result's output are compared as data, since each goes out as JSON text whose key order is the SDK's. A failed search's output is the one StreamManager stores for the transcript (observed: Xum's \`{success: false, error}\` record, its error the SDK's error object as JSON). ${NOT_GENERATED}`,
+  },
+  histories,
+  resolve: resolveChat,
+  model: (plan) => expectedOf(plan),
+  reached: (plan) => reached(plan),
+  driver: replayChat,
+  check: (plan, observations) => checkSwitchedSearches(plan, observations),
+  timeout: 300_000,
+  calibrations: [
+    {
+      // clientForm without stripEncryptedContent: the results as the Anthropic provider streamed them.
+      name: "the switched request keeps the results' ciphertext",
+      law: "another client gets each search as a client call",
+      history: { constructed: "every native web search kind, then a switch to another client" },
+      corrupt: (trace) =>
+        switchedOutputSent(trace, 2, "srvtoolu_t0s0", (results) =>
+          (results as Body[]).map((result) => ({ ...result, encryptedContent: "enc-page" }))
+        ),
+    },
+    {
+      // What ignoreIncompleteToolCalls sent: the open search's call and its answer gone.
+      name: "the switched request drops a search left open",
+      law: "another client gets each search as a client call",
+      difference: "goes out as 0 calls and 0 outputs",
+      history: {
+        constructed: "a deferred native web search, then a 500, then a switch to another client",
+      },
+      corrupt: (trace) =>
+        editSent(trace, 2, 0, (body) =>
+          dropBlocks(body, (block) => block.call_id === "srvtoolu_t0s0")
+        ),
     },
   ],
 });

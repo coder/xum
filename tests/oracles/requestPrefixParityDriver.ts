@@ -21,7 +21,9 @@
  * `turn N: record reads`), and the warnings the log feed received while it ran
  * (`turn N: record warnings`). For the failed-write law, that HistoryService fails
  * the record write of the turn the plan names (`Plan.failWrite`), and `replayFailedWrite` drives
- * the same chat again with every write working.
+ * the same chat again with every write working. After the plan's turns, the switched wake
+ * (Plan.switched) runs as a workspace whose user switched the model: on OpenAI Responses, with
+ * that client's tools, over the rows the Anthropic turns wrote.
  */
 import * as fs from "node:fs";
 import * as os from "node:os";
@@ -1218,63 +1220,78 @@ export async function driveChat(
     if (plan.legacy != null) await appendLegacy(session, plan, plan.legacy);
     if (plan.deepRow != null) await appendDeepRow(session, plan, plan.deepRow);
     for (const turn of plan.turns) {
-      const label = `turn ${turn.index}`;
       const tools = plan.toolsChange ? toolsOf(allTools, turn) : allTools;
-      for (const row of turn.before) await appendRow(session, row);
-      const turnUserRowId = turn.user != null ? await appendUser(session, turn.user) : undefined;
-      await session.historyService.commitPartial(WORKSPACE_ID);
-      let history = await readHistory(session.historyService);
-      if (await appendContinueAfterReply(session, history)) {
-        history = await readHistory(session.historyService);
-      }
-      if (turn.index === 0 && plan.corrupt.length > 0) await buildDirect(run, turn, history, tools);
-      let payload: Awaited<ReturnType<typeof buildPayload>>;
-      const writes: RecordWrite[] = [];
-      const reads = { count: 0 };
-      let warnings: string[] = [];
-      try {
-        payload = await buildPayload(plan, turn, history, tools, turnUserRowId);
-        const reloaded = await buildPayload(
-          plan,
-          turn,
-          await readHistory(session.reload()),
-          tools,
-          turnUserRowId
-        );
-        observe(`${label}: rebuild`, data(payload.messages));
-        observe(`${label}: reload`, data(reloaded.messages));
-        // What turnRequestBuilder writes once the request is built, before the turn's empty row:
-        // the newest row the request sends records its agent switch note, its new MCP Apps
-        // context block and a [CONTINUE] this request ends with after it, in one write. It is
-        // part of building the request, so a throw from it is a build that threw.
-        warnings = await warningsDuring(() =>
-          recordRequestRows(
-            recordWriter(session.historyService, writes, reads, plan.failWrite === turn.index),
-            WORKSPACE_ID,
-            payload
-          )
-        );
-      } catch (error) {
-        observe(`${label}: build threw`, String(error));
-        return;
-      }
-      // What D1 reads: the newest row the request sends, and chat.jsonl's rows once the
-      // request's records are written, before it goes out. What the record writes law reads:
-      // each rewrite of chat.jsonl the request's records made; the record reads law, how often
-      // they read its newest rows; the failed-write law, the warnings the log feed received
-      // meanwhile.
-      observe(`${label}: request ends after`, payload.providerRequestMessages.at(-1)?.id ?? null);
-      observe(`${label}: rows`, continueRecords(await readHistory(session.historyService)));
-      observe(`${label}: record writes`, writes);
-      observe(`${label}: record reads`, reads.count);
-      observe(`${label}: record warnings`, warnings);
-      // Written after the request read history, before its assistant row.
-      for (const row of turn.late) await appendRow(session, row);
-      await runTurn(run, turn, payload, history);
+      if (!(await driveTurn(run, turn, tools))) return;
+    }
+    if (plan.switched != null) {
+      // The user switches the chat's model: its next request goes to OpenAI Responses, with that
+      // client's tools (no Anthropic server tool).
+      run.plan = { ...plan, wire: "openai" };
+      run.scripted = createScripted(run.plan);
+      const switchedTools = hangingTools(buildTools("openai", registry), () => run.running);
+      await driveTurn(run, plan.switched, switchedTools);
     }
   } finally {
     await session.cleanup();
   }
+}
+
+/** Writes a turn's rows, rebuilds its request and runs it; false when the build threw. */
+async function driveTurn(run: ChatRun, turn: PlanTurn, tools: Record<string, Tool>) {
+  const { plan, session, observe } = run;
+  const label = `turn ${turn.index}`;
+  for (const row of turn.before) await appendRow(session, row);
+  const turnUserRowId = turn.user != null ? await appendUser(session, turn.user) : undefined;
+  await session.historyService.commitPartial(WORKSPACE_ID);
+  let history = await readHistory(session.historyService);
+  if (await appendContinueAfterReply(session, history)) {
+    history = await readHistory(session.historyService);
+  }
+  if (turn.index === 0 && plan.corrupt.length > 0) await buildDirect(run, turn, history, tools);
+  let payload: Awaited<ReturnType<typeof buildPayload>>;
+  const writes: RecordWrite[] = [];
+  const reads = { count: 0 };
+  let warnings: string[] = [];
+  try {
+    payload = await buildPayload(plan, turn, history, tools, turnUserRowId);
+    const reloaded = await buildPayload(
+      plan,
+      turn,
+      await readHistory(session.reload()),
+      tools,
+      turnUserRowId
+    );
+    observe(`${label}: rebuild`, data(payload.messages));
+    observe(`${label}: reload`, data(reloaded.messages));
+    // What turnRequestBuilder writes once the request is built, before the turn's empty row:
+    // the newest row the request sends records its agent switch note, its new MCP Apps
+    // context block and a [CONTINUE] this request ends with after it, in one write. It is
+    // part of building the request, so a throw from it is a build that threw.
+    warnings = await warningsDuring(() =>
+      recordRequestRows(
+        recordWriter(session.historyService, writes, reads, plan.failWrite === turn.index),
+        WORKSPACE_ID,
+        payload
+      )
+    );
+  } catch (error) {
+    observe(`${label}: build threw`, String(error));
+    return false;
+  }
+  // What D1 reads: the newest row the request sends, and chat.jsonl's rows once the
+  // request's records are written, before it goes out. What the record writes law reads:
+  // each rewrite of chat.jsonl the request's records made; the record reads law, how often
+  // they read its newest rows; the failed-write law, the warnings the log feed received
+  // meanwhile.
+  observe(`${label}: request ends after`, payload.providerRequestMessages.at(-1)?.id ?? null);
+  observe(`${label}: rows`, continueRecords(await readHistory(session.historyService)));
+  observe(`${label}: record writes`, writes);
+  observe(`${label}: record reads`, reads.count);
+  observe(`${label}: record warnings`, warnings);
+  // Written after the request read history, before its assistant row.
+  for (const row of turn.late) await appendRow(session, row);
+  await runTurn(run, turn, payload, history);
+  return true;
 }
 
 async function runTurn(
