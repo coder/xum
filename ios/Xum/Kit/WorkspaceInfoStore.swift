@@ -197,9 +197,13 @@ struct ChangedFile: Identifiable, Hashable, Sendable {
     var untracked: Bool
     /// A rename's old path.
     var oldPath: String? = nil
+    /// numstat counts no lines of a binary file (`-\t-`).
     var binary = false
-    var shownName: String { (path as NSString).lastPathComponent }
-    var shownFolder: String { (path as NSString).deletingLastPathComponent }
+
+    /// The name and folder as the list and the file's title show them: a bidi control in a path
+    /// would reorder what the reviewer reads.
+    var shownName: String { ReviewNote.oneLine((path as NSString).lastPathComponent) }
+    var shownFolder: String { ReviewNote.oneLine((path as NSString).deletingLastPathComponent) }
 }
 
 /// The right-sidebar data of one workspace (desktop's Costs, Stats, Artifacts and Review tabs),
@@ -533,11 +537,17 @@ final class WorkspaceInfoStore {
     /// What the Changes list was loaded against, so a file's diff uses the same.
     private var loadedBase: (base: String, uncommitted: Bool)?
 
+    /// The project defaults as last read; nil until a config read succeeds. Read once: this app's
+    /// own writes update them, and a failed read later must not reset the filter.
+    private var basesByProject: [String: String]?
+
     private func loadPreferences() async {
-        let config = try? await client.call("config/getConfig")
-        let prefs = config?["userPreferences"]?["review"]
-        includeUncommitted = prefs?["includeUncommitted"]?.bool ?? false
-        projectBase = projectPath.flatMap { prefs?["defaultBaseByProject"]?[$0]?.string }
+        if basesByProject == nil, let config = try? await client.call("config/getConfig") {
+            let prefs = config["userPreferences"]?["review"]
+            includeUncommitted = prefs?["includeUncommitted"]?.bool ?? false
+            basesByProject = (prefs?["defaultBaseByProject"]?.object ?? [:]).compactMapValues(\.string)
+        }
+        projectBase = projectPath.flatMap { basesByProject?[$0] }
         if let picked = defaults.string(forKey: baseKey) {
             diffBase = picked
         } else if let trunk = Self.metadataBase(taskTrunkBranch) {
@@ -551,7 +561,7 @@ final class WorkspaceInfoStore {
             // ReviewPanel rechecks the key too: a base picked during detection wins.
             if let detected = try? await detectedBase(projectPath), defaults.string(forKey: baseKey) == nil {
                 diffBase = detected
-                if config != nil { defaults.set(detected, forKey: baseKey) }
+                if basesByProject != nil { defaults.set(detected, forKey: baseKey) }
             }
         }
     }
@@ -566,7 +576,7 @@ final class WorkspaceInfoStore {
     /// The recommended trunk's origin copy when that ref exists, else the local branch.
     private func detectedBase(_ projectPath: String) async throws -> String {
         guard let trunk = try await client.call("projects/listBranches", ["projectPath": .string(projectPath)])["recommendedTrunk"]?.string,
-              !trunk.isEmpty else { return "origin/main" }
+              !trunk.isEmpty else { return Self.fallbackBase }
         let existing = try? await existingRefs(["origin/" + trunk])
         return existing?.isEmpty == false ? "origin/" + trunk : trunk
     }
@@ -595,7 +605,10 @@ final class WorkspaceInfoStore {
     func makeProjectDefault() async {
         guard let projectPath, let diffBase else { return }
         let call = SettingsCalls.preferences(["review": ["defaultBaseByProject": [projectPath: .string(diffBase)]]])
-        if (try? await client.call(call.procedure, call.body)) != nil { projectBase = diffBase }
+        if (try? await client.call(call.procedure, call.body)) != nil {
+            projectBase = diffBase
+            basesByProject?[projectPath] = diffBase
+        }
     }
 
     /// A review preference write that failed, shown over the Changes list until the next write.
@@ -616,7 +629,7 @@ final class WorkspaceInfoStore {
         return t
     }
 
-    /// The toggle moves only once the preference is saved: every refresh reads it back.
+    /// The toggle moves only once the preference is saved.
     func setIncludeUncommitted(_ on: Bool) async {
         let call = SettingsCalls.preference(["review", "includeUncommitted"], .bool(on))
         do {
@@ -644,6 +657,9 @@ final class WorkspaceInfoStore {
         return result["output"]?.string ?? ""
     }
 
+    /// WORKSPACE_DEFAULTS.reviewBase: the desktop's base when nothing else names one.
+    static let fallbackBase = "origin/main"
+
     /// Loads overlap (the tab's task, pull to refresh, a late projectPath); only the newest writes.
     private var changesLoad = 0
 
@@ -652,8 +668,12 @@ final class WorkspaceInfoStore {
         let load = changesLoad
         do {
             await loadPreferences()
-            let base = diffBase ?? "origin/main", uncommitted = includeUncommitted
+            let base = diffBase ?? Self.fallbackBase, uncommitted = includeUncommitted
             guard ReviewDiff.isUsableBase(base) else { throw APIError.rejected("\(base) is not a usable diff base") }
+            // The desktop falls back the same way; where that branch is missing, git's error would not say what to do.
+            if diffBase == nil, try await existingRefs([base]).isEmpty {
+                throw APIError.rejected("Could not detect the base branch, and \(base) is not in this checkout. Pick a base above.")
+            }
             let head = base == "HEAD" || base == "--staged"
                 ? "b=$(git rev-parse HEAD)" : "b=$(git merge-base \(Self.shellQuoted(base)) HEAD)"
             // The desktop lists untracked files only where its diff reaches the working tree.
@@ -695,7 +715,8 @@ final class WorkspaceInfoStore {
             }
             if !path.isEmpty {
                 files.append(ChangedFile(path: path, added: Int(cols[0]) ?? 0, removed: Int(cols[1]) ?? 0, untracked: false,
-                                         oldPath: oldPath.flatMap { $0.isEmpty || $0 == path ? nil : $0 }))
+                                         oldPath: oldPath.flatMap { $0.isEmpty || $0 == path ? nil : $0 },
+                                         binary: cols[0] == "-" && cols[1] == "-"))
             }
         }
         while let lines = fields.popFirst(), let path = fields.popFirst() {
@@ -710,7 +731,7 @@ final class WorkspaceInfoStore {
     func diff(_ file: ChangedFile) async throws -> String {
         let quoted = Self.shellQuoted(file.path)
         if file.untracked { return try await bash("git diff --no-index -- /dev/null \(quoted); true") }
-        let loaded = loadedBase ?? (diffBase ?? "origin/main", includeUncommitted)
+        let loaded = loadedBase ?? (diffBase ?? Self.fallbackBase, includeUncommitted)
         let paths = [file.oldPath, file.path].compactMap { $0 }
         let out = try await bash(ReviewDiff.command(base: loaded.base, includeUncommitted: loaded.uncommitted, output: .patch, paths: paths))
         return Self.webFileDiff(out)

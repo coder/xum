@@ -42,7 +42,7 @@ struct WorkspaceInfoView: View {
         var title: String {
             switch self {
             case .artifact(let e): (e.path as NSString).lastPathComponent
-            case .file(let f): (f.path as NSString).lastPathComponent
+            case .file(let f): f.shownName
             }
         }
     }
@@ -1034,7 +1034,7 @@ private struct ChangesTab: View {
                 InfoSection(title: "\(store.changes.count) \(store.changes.count == 1 ? "file" : "files") · +\(added) −\(removed)", trailing: store.changesBase.map { "vs \($0)" }) {
                     ForEach(Array(store.changes.enumerated()), id: \.element.id) { i, f in
                         if i > 0 { Divider().overlay(XumColor.border).padding(.leading, 14) }
-                        Button { onOpen(f) } label: { ChangeRow(file: f, notes: store.reviewState.notes(for: f.path).count) }.buttonStyle(.plain)
+                        Button { onOpen(f) } label: { ChangeRow(file: f, notes: store.reviewState.openNotes(for: f.path).count) }.buttonStyle(.plain)
                     }
                 }
             }
@@ -1048,7 +1048,7 @@ private struct ReviewBaseBar: View {
     @State private var customBase: String?
 
     var body: some View {
-        let base = store.diffBase ?? "origin/main"
+        let base = store.diffBase ?? WorkspaceInfoStore.fallbackBase
         HStack(spacing: 10) {
             Menu {
                 ForEach(store.availableBases, id: \.self) { b in
@@ -1098,8 +1098,8 @@ private struct ChangeRow: View {
     var body: some View {
         HStack(spacing: 10) {
             VStack(alignment: .leading, spacing: 2) {
-                Text((file.path as NSString).lastPathComponent).textStyle(.code, size: 14).foregroundStyle(XumColor.contentPrimary).lineLimit(1)
-                let dir = (file.path as NSString).deletingLastPathComponent
+                Text(file.shownName).textStyle(.code, size: 14).foregroundStyle(XumColor.contentPrimary).lineLimit(1)
+                let dir = file.shownFolder
                 if !dir.isEmpty || file.untracked {
                     Text([dir.isEmpty ? nil : dir, file.untracked ? "new" : nil].compactMap { $0 }.joined(separator: " · "))
                         .textStyle(.caption, size: 12).foregroundStyle(XumColor.contentSecondary).lineLimit(1).truncationMode(.head)
@@ -1110,7 +1110,11 @@ private struct ChangeRow: View {
                 Label("\(notes)", systemImage: "text.bubble").labelStyle(.titleAndIcon).textStyle(.caption, size: 12)
                     .foregroundStyle(XumColor.highlightSky).accessibilityLabel("\(notes) review notes")
             }
-            DiffStatText(additions: file.added, deletions: file.removed)
+            if file.binary {
+                Text("binary").textStyle(.caption, size: 12).foregroundStyle(XumColor.contentSecondary)
+            } else {
+                DiffStatText(additions: file.added, deletions: file.removed)
+            }
             Image(systemName: "chevron.right").font(.system(size: 12, weight: .semibold)).foregroundStyle(XumColor.contentSecondary)
         }
         .padding(.horizontal, 14)
@@ -1143,7 +1147,7 @@ private struct FileDiffView: View {
             } else if let hunks {
                 ScrollView([.vertical, .horizontal]) {
                     LazyVStack(alignment: .leading, spacing: 0) {
-                        if hunks.isEmpty { Text("(no textual changes)").textStyle(.code, size: 12.5).padding(12) }
+                        if hunks.isEmpty { Text(file.binary ? "(binary file)" : "(no textual changes)").textStyle(.code, size: 12.5).padding(12) }
                         ForEach(hunks) { hunk in
                             // One lazy item per hunk: rows keyed by their offset alone repeat
                             // across hunks, and the lazy stack then dropped a later hunk's rows.
@@ -1267,16 +1271,21 @@ private struct FileDiffView: View {
         VStack(alignment: .leading, spacing: 0) {
             ReviewNoteChip(data: note.data, maxWidth: 300)
             Menu {
-                if note.status == .attached {
+                switch note.status {
+                case .attached:
                     Button { change { await reviews.setStatus([note.id], .pending) } } label: { Label("Detach from message", systemImage: "arrow.uturn.left") }
-                } else {
+                    Button { change { await reviews.setStatus([note.id], .checked) } } label: { Label("Mark as done", systemImage: "checkmark") }
+                case .pending:
                     Button { change { await reviews.setStatus([note.id], .attached) } } label: { Label("Attach to message", systemImage: "paperclip") }
+                    Button { change { await reviews.setStatus([note.id], .checked) } } label: { Label("Mark as done", systemImage: "checkmark") }
+                case .checked:
+                    Button { change { await reviews.setStatus([note.id], .pending) } } label: { Label("Mark as not done", systemImage: "arrow.uturn.left") }
                 }
                 Button(role: .destructive) { change { await reviews.delete(note.id) } } label: { Label("Delete", systemImage: "trash") }
             } label: {
-                Text(note.status == .attached ? "In message" : "Not attached")
+                Text(note.status == .attached ? "In message" : note.status == .checked ? "Done" : "Not attached")
                     .textStyle(.caption, size: 12)
-                    .foregroundStyle(note.status == .attached ? XumColor.highlightSky : XumColor.contentSecondary)
+                    .foregroundStyle(note.status == .attached ? XumColor.highlightSky : note.status == .checked ? XumColor.success : XumColor.contentSecondary)
                     .frame(minHeight: 32)
             }
         }

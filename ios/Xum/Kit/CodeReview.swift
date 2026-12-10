@@ -197,9 +197,27 @@ struct ReviewNote: Identifiable, Hashable, Sendable {
     /// Where the note points, as the `Re` line gives it: a path from the checkout cannot close
     /// the block with markup either.
     static func location(_ data: JSONValue) -> String {
-        let raw = "\(data["filePath"]?.string ?? ""):\(data["lineRange"]?.string ?? "")"
+        let path = data["filePath"]?.string ?? "", range = data["lineRange"]?.string ?? ""
+        let raw = isPlanPath(path) ? "Plan:" + planRange(range) : "\(path):\(range)"
         return oneLine(raw).replacingOccurrences(of: "&", with: "&amp;").replacingOccurrences(of: "<", with: "&lt;")
             .replacingOccurrences(of: ">", with: "&gt;")
+    }
+
+    /// normalizePlanFilePath != nil: a plan under a Xum home (`~/.xum/plans/`, legacy `.mux`,
+    /// suffixed dev homes, Docker `/var/mux/plans/`). A relative path is a project file.
+    static func isPlanPath(_ path: String) -> Bool {
+        let p = path.replacingOccurrences(of: "\\", with: "/")
+        if p.contains(/^~\/\.(?:xum|mux)(?:-[^\/]+)?\/plans\/./) || p.hasPrefix(".mux/plans/") { return true }
+        guard p.hasPrefix("/") || p.contains(/^[A-Za-z]:\//) else { return false }
+        return p.contains(/\/\.(?:xum|mux)(?:-[^\/]+)?\/plans\/./) || p.contains(/\/var\/mux\/plans\/./)
+    }
+
+    /// formatPlanLineRange: `L` and the new lines, else the old, else a bare range.
+    private static func planRange(_ range: String) -> String {
+        let t = range.trimmingCharacters(in: .whitespacesAndNewlines)
+        let match = t.firstMatch(of: /\+(\d+(?:-\d+)?)/)?.1 ?? t.firstMatch(of: /(?:^|\s)-(\d+(?:-\d+)?)(?=\s|$)/)?.1
+            ?? t.wholeMatch(of: /(\d+(?:-\d+)?)/)?.1
+        return match.map { "L" + $0 } ?? range
     }
 
     /// formatReviewLocationLabel: the card's label, `path:L10-12` (new lines, else old), or the
@@ -311,8 +329,10 @@ final class ReviewStateStore {
         notes.sorted { ($0.json["createdAt"]?.double ?? 0) < ($1.json["createdAt"]?.double ?? 0) }
     }
 
-    func notes(for path: String) -> [ReviewNote] { notes.filter { $0.filePath == path && $0.status != .checked } }
-    func openNotes(for path: String) -> [ReviewNote] { notes(for: path) }
+    /// A file's notes, done ones included: the diff keeps them on their lines (DiffRenderer).
+    func notes(for path: String) -> [ReviewNote] { notes.filter { $0.filePath == path } }
+    /// The notes still to act on, which the file's row counts.
+    func openNotes(for path: String) -> [ReviewNote] { notes(for: path).filter { $0.status != .checked } }
 
     /// A subscription's first snapshot sets the base whatever its revision; anything later that is
     /// older than what was seen is stale (ReviewStateStore.ts).
