@@ -15,6 +15,8 @@
  * turn 1 rebuilds [same bytes..., assistant(final answer), user(new message)]  // owed
  * a Stop, then resume:     [same bytes..., assistant(partial), user("[CONTINUE]")]
  *   chat.jsonl before it goes out: the partial row carries continueSent; no other row does
+ *   a retry of that resume: chat.jsonl is not rewritten for it (the row records it already)
+ *   its record write fails: the same request goes out, and one warning reports the failure
  * a Stop while calls run:  [same bytes..., assistant(step), results("Interrupted ..."), [CONTINUE]]
  * a 500, then retry:       [same bytes as the failed request]
  * a reload (fresh HistoryService over the same files): the same bytes as the live rebuild
@@ -38,7 +40,10 @@
  * conversation the turns ran: each step one assistant message, its blocks in the order the turn
  * sent them, each result with the content and error flag the turn sent, no turn lost, two user
  * rows two blocks on Anthropic and two input items on OpenAI ("the model sees the same
- * conversation", L3). A fresh HistoryService rebuilds
+ * conversation", L3). A resume that adds both a [CONTINUE] and a new MCP Apps context block may
+ * send them in either order: L1 and L3 accept either (an allowed set, decision Q10a) and hold
+ * every later request, a retry of that resume included, to the order it sent. A fresh
+ * HistoryService rebuilds
  * the same messages as the live one ("a reload changes nothing", L4). Building the request never
  * throws ("no throw", L5), also over rows chat.jsonl can hold that no current writer writes (a row
  * without metadata, a missing or unreadable MCP result, a tool input that is no object), which a
@@ -62,21 +67,40 @@
  * INTERRUPTED_TOOL_RESULT, so every call the model made is answered (answerInterruptedToolCalls),
  * beside the result of each call that returned before the Stop, which no request carried.
  * The [CONTINUE] block is request-only, so a resume whose turn leaves nothing would lose it on
- * the next rebuild unless its row records it: for every chat, a row carries `continueSent`
- * exactly when a request carried a request-only `[CONTINUE]` directly after it, followed only by
- * request-only context blocks ("a row records the [CONTINUE] a request sent after it", D1).
- * Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-09: For every chat, a row carries
- * `continueSent` exactly when a request carried `[CONTINUE]` directly after it, followed only by
- * request-only context blocks. Here those blocks are the agent switch notes the row records.
- * Both ways: a row no [CONTINUE] followed (a user row a new message ended with, say) records none.
+ * the next rebuild unless its row records it. Decision by Thomas Kosiewski (GitHub ThomasK33),
+ * 2026-12-10: For every chat, a row carries `continueSent` exactly when a request carried a
+ * request-only `[CONTINUE]` after it, with nothing else between that row and the end of the
+ * request but request-only context blocks ("a row records the [CONTINUE] a request sent after
+ * it", D1). Here those blocks are the agent switch notes the row records, which go after the
+ * sentinel, and a resume's new MCP Apps context block, on either side of it (Q10a). Both ways: a
+ * row no [CONTINUE] followed (a user row a new message ended with, say) records none.
+ * The record is a rewrite of the whole of chat.jsonl (HistoryService.updateHistory), so a retry
+ * of a resume, which ends after the row its resume recorded, must not pay for it again. Decision
+ * by Thomas Kosiewski (GitHub ThomasK33), 2026-12-10: For every request, recordSentContinue
+ * rewrites chat.jsonl at most once, and never for a row that already records `continueSent` ("a
+ * request writes its [CONTINUE] record once at most"). Here a request's records are one write
+ * (recordRequestRows): the row that records the request's agent switch note or new MCP Apps
+ * context block records its [CONTINUE] in the same write, so the law reads: recordRequestRows
+ * rewrites chat.jsonl at most once per request, and never for a row that already records
+ * `continueSent` unless the write records more there.
+ * And a write can fail (HistoryService returns the error): AGENTS.md's self-healing rule and
+ * Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-10: For every request whose row write
+ * fails, the request still goes out and the failure is logged ("a failed row write still sends
+ * and logs"). That law runs histories of its own, a chat and the turn whose record write the
+ * driver fails, and drives each chat twice, the second time with every write working, so the
+ * failing request is compared with the one a working write sends; the warnings the log feed
+ * receives while a request's records are written must be exactly the failure's.
  *
  * The driver (requestPrefixParityDriver.ts) runs each chat as a workspace runs it: the real
  * StreamManager, the real AI SDK providers (Anthropic Messages behind Xum's wire cache wrapper,
  * OpenAI Responses) against a scripted `fetch`, a real HistoryService on a temp dir, and
  * `assemblePromptPayload` before each turn. It records every request body at `fetch`, after the
  * cache wrapper, and, once a request's records are written and before it goes out, the newest row
- * it sends and each chat.jsonl row's continueSent and agent switch notes: D1 reads a request's
- * end after setting aside the notes its newest row records (they go after the sentinel). The model (requestPrefixParityModel.ts) renders each step's response from the plan
+ * it sends, each chat.jsonl row's continueSent and agent switch notes, and each rewrite of
+ * chat.jsonl the request's records made (a spy on the HistoryService recordRequestRows is given,
+ * which reads the row's record just before each write): D1 reads a request's end after setting
+ * aside the notes its newest row records (they go after the sentinel). The model
+ * (requestPrefixParityModel.ts) renders each step's response from the plan
  * alone, in the block forms each provider documents, and reads the tool results the turn sent from
  * the requests the turn made: what a tool result looks like is the tool's, and L3 only asks that
  * the rebuild repeat it. The histories are chats of up to three turns over 26 tool kinds (MCP text,
@@ -91,7 +115,8 @@
  * resume (of an answer too). Each turn runs under the exec or the plan agent: once the model has a
  * reply, a request under another agent than the conversation's (the newest reply's, or the newest
  * note's after it) sends injectAgentTransition's note right before the user row the turn starts
- * with (decision F5), or on a resume right after the newest row it sends, with the plan file the
+ * with (decision F5; the request ends with that row), or on a resume right after the newest row
+ * it sends (decision J1: otherwise it follows the newest row), with the plan file the
  * plan agent wrote on a plan handoff, and every later request owes that note where the switch sent
  * it, though the plan file and the agent change later and the switch turn may leave no reply
  * row. Rows other
@@ -150,8 +175,9 @@
  *   messages as one message, observed), and on OpenAI separate user input items (decision of
  *   2026-12-09: live, a second content part in the earlier row's input message read 0 cached
  *   tokens, a separate item 11,441 of 11,444). An MCP Apps context row and the user row after it
- *   meet the same way, and so do the rows around a whitespace-only reply, which the rebuild
- *   drops as it drops an empty one (reading F6 Option A, pending the maintainer).
+ *   meet the same way, and so do the rows around a whitespace-only reply, which the rebuild drops
+ *   as it drops an empty one: Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-10 (F6):
+ *   class 5's "empty reply" includes a whitespace-only reply (no thinking, no calls).
  *
  * Limits: the system prompt and tools sections (other code and other oracles); compaction and a
  * new context, which start cold on purpose (promptCachePrefixMonitor.ts:183); the `images`
@@ -166,26 +192,33 @@
  * - limitMalformedSearchResults: the laws judge well-formed responses; a search result without
  *   the fields the SDK's replay schema requires, or with a title the API rejects (null), is
  *   stored as a client tool part and is never streamed (real reach 0 of 215 stored result lists).
- *   For an untitled result the code does what main does: beside a client call, the next step
- *   fails to build within the turn, so no request sends the result, and the rebuild sends the
- *   search as a client tool call and result.
- * Two MCP Apps placements wait for the maintainer (Q10a, Q10b, in L1's limits).
+ *   An untitled result follows Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-10: "an
+ *   untitled web search result beside a client tool call fails the in-turn step as on main; the
+ *   rebuild drops the native block (client form), so the retry works." Beside a client call,
+ *   the next step fails to build within the turn, so no request sends the result, and the
+ *   rebuild sends the search as a client tool call and result.
  */
 
 import { oracleProperty, type Observation } from "@tanstack/oracles";
 import {
+  CONTINUE_SENTINEL,
   QUOTED_AGENT_LABEL,
   THROWN_KINDS,
+  WORKSPACE_ID,
+  appContextText,
   chatArb,
   checkAppendOnly,
   checkContinueRecord,
   checkConversation,
   checkDeepRow,
+  checkFailedWrite,
   checkNoThrow,
   checkPrefix,
+  checkRecordWrites,
   checkReload,
   contextBlockOf,
   expectedOf,
+  failedWriteArb,
   holdsReplyRow,
   leftPartialRow,
   stoppedEmpty,
@@ -195,7 +228,11 @@ import {
   newestSentContext,
   REJECTED_INPUT_KINDS,
   resolveChat,
+  resolveFailedWrite,
   sendableReply,
+  recordsRow,
+  resumesAfterPartialRow,
+  startOrders,
   stepEntries,
   thinksAlone,
   turnsThinkingOff,
@@ -203,20 +240,23 @@ import {
   type CorruptRow,
   type DeepCallHistory,
   type DeepPayloadHistory,
+  type FailedWriteHistory,
   type PlanDeepCall,
   type PlanPayload,
   type Plan,
   type PlanStep,
   type PlanRow,
   type PlanTurn,
+  type RecordWrite,
   type RowRecord,
   type StepHistory,
   type TurnHistory,
 } from "./requestPrefixParityModel";
-import { replayChat } from "./requestPrefixParityDriver";
+import { replayChat, replayFailedWrite } from "./requestPrefixParityDriver";
 
 const DECISION = "Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-08";
 const DECISION_Q = "Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-09";
+const DECISION_R7 = "Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-10";
 const DECISIONS = [
   `${DECISION}: the laws L1-L5 are adopted as written (Option B).`,
   `${DECISION}: (1) after a native server tool, persist what the segment's thinking needs to replay as sent; L1 holds.`,
@@ -239,22 +279,26 @@ const DECISIONS = [
   `${DECISION_Q}: (Q3c) a Stop during tool execution is no exception: every request after it answers each call the Stop left running with a synthetic "interrupted" result, so the prefix holds and every tool_use is answered.`,
   `${DECISION}: D2 (Option B) a turn that ends while a deferred native web search is open is a stated limit of L1: the rebuild drops the open call.`,
   `${DECISION}: D3 (Option A) L1's domain is well-formed provider responses; a web search result failing the SDK replay schema is a stated limit.`,
-  `${DECISION_Q}: D3's limit widens: a web search result the API rejects (title null) counts as non-replayable and is dropped as main does, on in-turn and rebuild paths alike. Reason: no request both repeats the bytes and is accepted (as D2). In-turn the code does what main does: beside a client call, the next step fails to build (limitMalformedSearchResults).`,
+  `${DECISION_Q}: D3's limit widens: a web search result the API rejects (title null) counts as non-replayable and is dropped as main does, on in-turn and rebuild paths alike. Reason: no request both repeats the bytes and is accepted (as D2).`,
+  `${DECISION_R7}: (F2 in-turn, round 7) an untitled web search result beside a client tool call fails the in-turn step as on main; the rebuild drops the native block (client form), so the retry works (Option A). In-turn the code does what main does: beside a client call, the next step fails to build (limitMalformedSearchResults).`,
   `${DECISION_Q}: (F4, Option A) on OpenAI Responses, a user row that meets an earlier one goes out as its own user input item (the prefix holds; two rows stay two). Anthropic keeps the separate-block-in-one-message shape.`,
+  `${DECISION_R7}: (Q10a, Option C, allowed set) at a resume, a new MCP Apps context block may go before or after the request-only \`[CONTINUE]\`; the oracle accepts either order. Production keeps its order (after).`,
+  `${DECISION_R7}: (Q10b, Option A) a context equal to the newest block already sent adds nothing, after a view closes and reopens too.`,
+  `${DECISION_R7}: (F8c, Option A) a reply of which the thinking-off request sends nothing counts as an empty reply in that request; class 5 covers the rows that meet; no \`[CONTINUE]\` follows (the row is gone).`,
+  `${DECISION_R7}: (F6 / 5b, Option A) class 5's "empty reply" includes a whitespace-only reply (no thinking, no calls).`,
+  `${DECISION_R7}: (J1, Option A) the agent switch note goes before the send's user row when the request ends with that row; otherwise it follows the newest row (one write records note and context block).`,
 ].join(" ");
 const SCOPE =
   "The system prompt and tools sections, compaction and a new context (cold on purpose, promptCachePrefixMonitor.ts:183) and the `images` option at a step boundary are out of scope.";
 const CLASS_LIMITS =
   "Decided limit D2 (limitOpenDeferredSearch, requestPrefixParityModel.ts): a turn that ends while a deferred native web search is open (a provider error on the request after its step, or a Stop before its result) sent the open server_tool_use, which the rebuild drops, because any content after the tool results while it is open is a 400.";
-/** An MCP Apps placement no approved law makes: a resume's block beside its [CONTINUE]. */
-const Q10A =
-  "Q10a Option A, pending the maintainer: a resume's new MCP Apps context block goes after the [CONTINUE] the resume adds (addInterruptedSentinel's sentinel, or AgentSession's row, which no request sent before).";
-const EXCEPTIONS = `Exceptions, each one predicate in requestPrefixParityModel.ts over the owed entries, applied to the owed side alone so a rebuild that keeps what it excepts still fails. A request with thinking off on a model that binds thinking to its prefix replays no thinking of history (thinkingTurnedOff: messagePipeline.ts's anthropicThinkingReplay picks "strip" for it, #5086; ${DECISION_Q}, Q3 a). It is generated as a final wake that turns thinking off after Anthropic turns that thought, on Claude Sonnet 5.5, which binds and offers off; where a reply thinks alone, the request with thinking off drops its row or message, so the rows around it meet as after an empty reply (each keeps its blocks, decision 5) and no [CONTINUE] follows a partial row of thinking alone, neither at a resume with thinking off nor where an earlier resume sent one (thinkingOffForm; F8c Option A, pending the maintainer). AgentSession builds every request from a 413 "request too large" until a turn completes with dropToolMedia (toolMediaRetryInput), which sends each tool attachment of the history as an omission note (toolMediaDroppedAt: extractToolMediaAsUserMessagesFromModelMessages; ${DECISION_Q}, Q3 b): the images of a tool-media row become one note after its "[Attached N ...]" text, a block of its own that a user text after them does not join (decision 5), a tool result's images one note at its end, and the user's own images stay. Every later rebuild owes the same notes for the media of the turns before the newest such turn, and the media of that turn and later ones as they went out.`;
+/** Where a resume's new MCP Apps context block goes beside its [CONTINUE]: an allowed set. */
+const Q10A = `${DECISION_R7} (Q10a, Option C): at a resume, a new MCP Apps context block may go before or after the request-only [CONTINUE] the resume adds (addInterruptedSentinel's sentinel, or AgentSession's row, which no request sent before); the oracle accepts either order (startOrders), and every later request, a retry of that resume included, owes the order the resume sent.`;
+const EXCEPTIONS = `Exceptions, each one predicate in requestPrefixParityModel.ts over the owed entries, applied to the owed side alone so a rebuild that keeps what it excepts still fails. A request with thinking off on a model that binds thinking to its prefix replays no thinking of history (thinkingTurnedOff: messagePipeline.ts's anthropicThinkingReplay picks "strip" for it, #5086; ${DECISION_Q}, Q3 a). It is generated as a final wake that turns thinking off after Anthropic turns that thought, on Claude Sonnet 5.5, which binds and offers off; where a reply thinks alone, the request with thinking off drops its row or message, so the rows around it meet as after an empty reply (each keeps its blocks, decision 5) and no [CONTINUE] follows a partial row of thinking alone, neither at a resume with thinking off nor where an earlier resume sent one (thinkingOffForm; ${DECISION_R7}, F8c: a reply of which the thinking-off request sends nothing counts as an empty reply in that request; class 5 covers the rows that meet; no \`[CONTINUE]\` follows (the row is gone)). AgentSession builds every request from a 413 "request too large" until a turn completes with dropToolMedia (toolMediaRetryInput), which sends each tool attachment of the history as an omission note (toolMediaDroppedAt: extractToolMediaAsUserMessagesFromModelMessages; ${DECISION_Q}, Q3 b): the images of a tool-media row become one note after its "[Attached N ...]" text, a block of its own that a user text after them does not join (decision 5), a tool result's images one note at its end, and the user's own images stay. Every later rebuild owes the same notes for the media of the turns before the newest such turn, and the media of that turn and later ones as they went out.`;
 const NOT_GENERATED =
   "Not generated: a web search result block without the fields the Anthropic provider's replay schema requires, or with a null title, which the API rejects with a 400 (decision D3, widened 2026-12-09; such a result is stored as a client tool part, isReplayableWebSearchResult; real reach 0 of 215). Not generated: a thinking-strip receipt written within a turn (L2's exception), a tool set that changes between turns, a thinking level that changes other than at the final wake (thinking turned back on after an off turn, a switch on OpenAI or on a model that does not bind thinking), provider-side compaction, an OpenAI request without server-side storage.";
-/** An MCP Apps placement no approved law makes: a view reopened with the newest block's text. */
-const Q10B =
-  "Q10b Option A, pending the maintainer: a view that closed and reopened with the text of the newest block the conversation sent adds no block.";
+/** A view reopened with the newest block's text: it adds none. */
+const Q10B = `${DECISION_R7} (Q10b, Option A): a context equal to the newest block already sent adds nothing, after a view closes and reopens too. So a view that closed and reopened with the text of the newest block the conversation sent adds no block.`;
 
 // ---------------------------------------------------------------------------------------------
 // States: the rebuild points and the bug classes, each entered by a constructed history.
@@ -332,6 +376,9 @@ const mediaBefore = (plan: Plan, index: number) =>
         step.calls.some((call) => call.kind === "attach_file" || call.kind === "mcp_image")
       )
     );
+/** A turn that resumes after a partial row, so its request ends with [CONTINUE] (continueOf). */
+const resumedAfterPartialRow = (plan: Plan, turn: PlanTurn) =>
+  resumesAfterPartialRow(plan, turn.index);
 /** A turn whose Stop came while its last tool step's calls ran (ChatHistory.stopInTools). */
 const stoppedInTools = (turn: PlanTurn) => (turn.partial?.calls.length ?? 0) > 0;
 /** A resume or retry that adds an MCP Apps context block after rows that already went out. */
@@ -430,6 +477,16 @@ const STATES = {
       (previous, turn) =>
         previous.end.kind === "error" && previous.end.status === 400 && turn.start === "resume"
     ),
+  // The request ends after the partial row an earlier resume recorded: its record writes nothing.
+  "a retry of a resume that sent [CONTINUE] and failed before any output": (plan: Plan) =>
+    after(
+      plan,
+      (previous, turn) =>
+        resumedAfterPartialRow(plan, previous) &&
+        previous.end.kind === "error" &&
+        previous.steps.length === 0 &&
+        turn.start === "resume"
+    ),
   "the recorded Anthropic response": (plan: Plan) => allSteps(plan).some((step) => step.recorded),
   "a native web search": (plan: Plan) => allSteps(plan).some((step) => step.search === "results"),
   "a native web search that fails": (plan: Plan) =>
@@ -523,6 +580,18 @@ const STATES = {
     plan.turns.some((turn) => changedAtResume(plan, turn) && leftPartialRow(plan, turn.index)),
   "an MCP Apps context at a resume after an answer": (plan: Plan) =>
     after(plan, (previous, turn) => changedAtResume(plan, turn) && previous.end.kind === "answer"),
+  // The resume's [CONTINUE] and its new block go out in either order (startOrders, Q10a).
+  "a resume that adds an MCP Apps context beside its [CONTINUE]": (plan: Plan) =>
+    plan.turns.some((turn) => startOrders(plan, turn.index).length > 1),
+  // The retry repeats the order that resume sent (L1).
+  "a retry of a resume that added an MCP Apps context beside its [CONTINUE]": (plan: Plan) =>
+    after(
+      plan,
+      (previous, turn) =>
+        turn.user == null &&
+        isRetryOf(plan, previous) &&
+        startOrders(plan, previous.index).length > 1
+    ),
   // The block goes before the image, as before a row's text.
   "an MCP Apps context block on a user row of an image alone": (plan: Plan) =>
     plan.turns.some((turn) => turn.user?.text === null && contextBlockOf(plan, turn.index) != null),
@@ -978,6 +1047,22 @@ const CONSTRUCTED: readonly Construction[] = [
     build: (generated) => chat(generated, { turns: [turn({ end: "error400", next: "resume" })] }),
   },
   {
+    // The resume records turn 0's row; its 500s leave no row, so the retry ends after it again.
+    name: "a Stop after a step, a resume that fails before any output, then its retry",
+    enters: [
+      "a resume after Stop",
+      "a retry after a 500 or 529",
+      "a retry of a resume that sent [CONTINUE] and failed before any output",
+    ],
+    build: (generated) =>
+      chat(generated, {
+        turns: [
+          turn({ end: "stop", next: "resume" }),
+          turn({ steps: [], end: "error500", next: "resume" }),
+        ],
+      }),
+  },
+  {
     name: "the recorded Anthropic response",
     enters: ["the recorded Anthropic response", "a message after an answer"],
     build: (generated) =>
@@ -1233,8 +1318,8 @@ const CONSTRUCTED: readonly Construction[] = [
       }),
   },
   {
-    // The stopped reply goes out with the resume: the new block goes after its [CONTINUE] row
-    // (Q10a Option A, pending the maintainer).
+    // The stopped reply goes out with the resume: the new block goes beside its [CONTINUE]
+    // sentinel, on either side (Q10a).
     name: "a changed MCP Apps context at a resume after Stop",
     enters: ["MCP Apps context", "a changed MCP Apps context at a resume", "a resume after Stop"],
     build: (generated) =>
@@ -1268,6 +1353,8 @@ const CONSTRUCTED: readonly Construction[] = [
       "a changed MCP Apps context at a resume",
       "a changed MCP Apps context at a retry",
       "a changed MCP Apps context at a retry of a resume",
+      "a resume that adds an MCP Apps context beside its [CONTINUE]",
+      "a retry of a resume that added an MCP Apps context beside its [CONTINUE]",
     ],
     build: (generated) =>
       chat(generated, {
@@ -1280,13 +1367,14 @@ const CONSTRUCTED: readonly Construction[] = [
       }),
   },
   {
-    // AgentSession adds a [CONTINUE] row after the complete reply; the block goes after it (Q10a
-    // Option A, pending the maintainer).
+    // AgentSession adds a [CONTINUE] row after the complete reply; the block goes on either side
+    // of it (Q10a).
     name: "an MCP Apps context at a resume after an answer",
     enters: [
       "MCP Apps context",
       "an MCP Apps context at a resume after an answer",
       "a resume after an answer",
+      "a resume that adds an MCP Apps context beside its [CONTINUE]",
     ],
     build: (generated) =>
       chat(generated, {
@@ -1295,8 +1383,27 @@ const CONSTRUCTED: readonly Construction[] = [
       }),
   },
   {
+    // The retry sends AgentSession's [CONTINUE] row and the block in the order the resume did.
+    name: "an MCP Apps context at a resume after an answer, then its retry",
+    enters: [
+      "MCP Apps context",
+      "an MCP Apps context at a resume after an answer",
+      "a resume that adds an MCP Apps context beside its [CONTINUE]",
+      "a retry of a resume that added an MCP Apps context beside its [CONTINUE]",
+    ],
+    build: (generated) =>
+      chat(generated, {
+        appContext: true,
+        turns: [
+          turn({ next: "resume", view: "zoom3" }),
+          turn({ steps: [], end: "error500", next: "resume", view: "zoom4" }),
+          turn(),
+        ],
+      }),
+  },
+  {
     // Closed, the rows keep the blocks they sent; reopened with the text sent last, it adds none
-    // (Q10b Option A, pending the maintainer).
+    // (decision Q10b).
     name: "an MCP Apps view closes and reopens as sent",
     enters: [
       "MCP Apps context",
@@ -1394,8 +1501,8 @@ const CONSTRUCTED: readonly Construction[] = [
       }),
   },
   {
-    // One request adds both at the stopped reply: its [CONTINUE] sentinel, the block (Q10a
-    // Option A, pending the maintainer), the note.
+    // One request adds both at the stopped reply: its [CONTINUE] sentinel and the block, in
+    // either order (Q10a), then the note.
     name: "an agent switch at a resume that changes the MCP Apps context",
     enters: [
       "MCP Apps context",
@@ -1413,8 +1520,8 @@ const CONSTRUCTED: readonly Construction[] = [
       }),
   },
   {
-    // The resume sent its block after the [CONTINUE] sentinel (Q10a Option A, pending the
-    // maintainer); the retry's note goes after it.
+    // The resume sent its block beside the [CONTINUE] sentinel (Q10a); the retry repeats that
+    // order, and its note goes after both.
     name: "an agent switch at a retry of a resume that changed the MCP Apps context",
     enters: [
       "MCP Apps context",
@@ -2452,6 +2559,60 @@ function rewrite(
   return visit(body) as Body;
 }
 
+const isBody = (value: unknown): value is Body => typeof value === "object" && value !== null;
+/** A body's entries as the wire carries them, Anthropic blocks or OpenAI items, with user texts. */
+function entrySlots(body: Body): { list: unknown[]; at: number; text: unknown }[] {
+  const slotsOf = (list: unknown[], textOf: (item: Body) => unknown) =>
+    list.flatMap((item, at) => (isBody(item) ? [{ list, at, text: textOf(item) }] : []));
+  if (Array.isArray(body.messages)) {
+    return body.messages.flatMap((message: unknown) =>
+      isBody(message) && Array.isArray(message.content)
+        ? slotsOf(message.content, (block) => (message.role === "user" ? block.text : undefined))
+        : []
+    );
+  }
+  const input: unknown[] = Array.isArray(body.input) ? body.input : [];
+  return slotsOf(input, (item) => (item.role === "user" ? userItemText(item) : undefined));
+}
+/** The text of an OpenAI user input item's first part. */
+function userItemText(item: Body): unknown {
+  const parts: unknown[] = Array.isArray(item.content) ? item.content : [];
+  const first = parts[0];
+  return isBody(first) ? first.text : undefined;
+}
+/** Swaps the first user entry of text `first` with a user entry of text `second` right after it. */
+function swapUserEntries(body: Body, first: string, second: string): Body {
+  const slots = entrySlots(body);
+  const k = slots.findIndex((slot, i) => slot.text === first && slots[i + 1]?.text === second);
+  if (k >= 0) {
+    const [a, b] = [slots[k], slots[k + 1]];
+    [a.list[a.at], b.list[b.at]] = [b.list[b.at], a.list[a.at]];
+  }
+  return body;
+}
+/**
+ * Moves the user entry of text `text` to right before the request's first reply entry, between
+ * the first user row and its reply (before every row when no reply went out yet).
+ */
+function moveBeforeFirstReply(body: Body, text: string): Body {
+  const anthropic = Array.isArray(body.messages);
+  const kept = dropBlocks(body, (block) =>
+    anthropic
+      ? block.type === "text" && block.text === text
+      : block.role === "user" && userItemText(block) === text
+  );
+  const list = anthropic ? kept.messages : kept.input;
+  if (!Array.isArray(list)) return kept;
+  const at = list.findIndex(
+    (item: unknown) => isBody(item) && !["user", "system", "developer"].includes(String(item.role))
+  );
+  list.splice(Math.max(at, 0), 0, {
+    role: "user",
+    content: [{ type: anthropic ? "text" : "input_text", text }],
+  });
+  return kept;
+}
+
 oracleProperty({
   id: "request-prefix-next-request-repeats-the-last",
   // Every law reads the whole rebuild, so each owns the same functions: the rebuild path and
@@ -2628,6 +2789,24 @@ oracleProperty({
             "text",
             (text) => text.replace(/\[Agent switched from exec to plan\.[^\]]*\]\n?/, "")
           )
+        ),
+    },
+    {
+      // Neither order of the resume's allowed set (startOrders): rows that went out move.
+      name: "a resume sends its new MCP Apps context block between two history rows",
+      law: "the next request repeats the last one",
+      history: { constructed: "a changed MCP Apps context at a resume after Stop" },
+      corrupt: (trace) =>
+        editSent(trace, 1, 0, (body) => moveBeforeFirstReply(body, appContextText(4))),
+    },
+    {
+      // The resume sent its [CONTINUE] and then its block; the retry sends the other order.
+      name: "the retry of a resume sends its [CONTINUE] and MCP Apps context block in the other order",
+      law: "the next request repeats the last one",
+      history: { constructed: "a changed MCP Apps context at each resume and retry after Stop" },
+      corrupt: (trace) =>
+        editSent(trace, 2, 0, (body) =>
+          swapUserEntries(body, CONTINUE_SENTINEL, appContextText(4))
         ),
     },
     {
@@ -2820,7 +2999,7 @@ oracleProperty({
     statement:
       "For every rebuild, each step the turn ran is one assistant message with its text, thinking and calls in the order produced; each call has exactly one result right after its message, with the same content and the same error flag the turn sent (a call a Stop left running: a failed result that says it was interrupted); no turn vanishes; two user rows stay two (on Anthropic separate blocks, see D5; on OpenAI separate input items, see F4).",
     authority: `The provider documents that tool results answer the calls of the message right before them, and thinking blocks go back unmodified (Anthropic tool use and extended thinking pages). ${DECISIONS}`,
-    limits: `${SCOPE} ${CLASS_LIMITS} A result's content is the one the turn sent, read from the turn's requests; the model does not say what a tool's result looks like. A call of the step a Stop came during that returned before it (a step's calls run one at a time, withSequentialExecution) has a result no request carried, so it is judged by the call it answers here, and its bytes by L1 on every later rebuild. A call a Stop left running has no result any request sent: the model owes INTERRUPTED_TOOL_RESULT in the form the AI SDK writes a tool's error text (Anthropic: the text with \`is_error: true\`; OpenAI: \`{"error": text}\` as the output; observed in @ai-sdk/anthropic and @ai-sdk/openai and in the request bodies here; ${DECISION_Q}, Q3c). ${EXCEPTIONS} ${NOT_GENERATED}`,
+    limits: `${SCOPE} ${CLASS_LIMITS} A result's content is the one the turn sent, read from the turn's requests; the model does not say what a tool's result looks like. A call of the step a Stop came during that returned before it (a step's calls run one at a time, withSequentialExecution) has a result no request carried, so it is judged by the call it answers here, and its bytes by L1 on every later rebuild. A call a Stop left running has no result any request sent: the model owes INTERRUPTED_TOOL_RESULT in the form the AI SDK writes a tool's error text (Anthropic: the text with \`is_error: true\`; OpenAI: \`{"error": text}\` as the output; observed in @ai-sdk/anthropic and @ai-sdk/openai and in the request bodies here; ${DECISION_Q}, Q3c). ${Q10A} ${EXCEPTIONS} ${NOT_GENERATED}`,
   },
   histories,
   resolve: resolveChat,
@@ -2887,6 +3066,24 @@ oracleProperty({
             (block) => block.type === "tool_result" && block.tool_use_id === "t0s0c0",
             (block) => ({ ...block, content: INTERRUPTED_TOOL_RESULT, is_error: true })
           )
+        ),
+    },
+    {
+      // Neither order of the resume's allowed set (startOrders): rows that went out move.
+      name: "the rebuild puts a resume's new MCP Apps context block between two history rows",
+      law: "the model sees the same conversation",
+      history: { constructed: "a changed MCP Apps context at a resume after Stop" },
+      corrupt: (trace) =>
+        editSent(trace, 1, 0, (body) => moveBeforeFirstReply(body, appContextText(4))),
+    },
+    {
+      // The order the resume sent binds every later rebuild: the retry may not take the other.
+      name: "the rebuild at a resume's retry takes the other order of its [CONTINUE] and block",
+      law: "the model sees the same conversation",
+      history: { constructed: "a changed MCP Apps context at each resume and retry after Stop" },
+      corrupt: (trace) =>
+        editSent(trace, 2, 0, (body) =>
+          swapUserEntries(body, CONTINUE_SENTINEL, appContextText(4))
         ),
     },
   ],
@@ -3225,9 +3422,9 @@ oracleProperty({
   ],
   law: {
     statement:
-      "For every chat, a row carries `continueSent` exactly when a request carried a request-only `[CONTINUE]` directly after it, followed only by request-only context blocks.",
-    authority: `${DECISION_Q}: For every chat, a row carries \`continueSent\` exactly when a request carried \`[CONTINUE]\` directly after it, followed only by request-only context blocks (the wording of D1, which ${DECISION} adopted as Option A). MuxMetadata.continueSent (src/common/types/message.ts): written before that request is sent, so a rebuild after a resume that left nothing repeats the sentinel.`,
-    limits: `${SCOPE} Judged once each request's records are written, before it goes out, on the rows chat.jsonl then holds; a row the chat deletes later is not judged after that. The row a request ends with is the newest row it sends (PromptPayload.providerRequestMessages), the agent switch notes that row records and a resume's new MCP Apps context (Q10a Option A, pending the maintainer) go after its sentinel, so they are not content after it, and a request that ends with the [CONTINUE] row AgentSession persists after a complete reply ends with that row, not after it. Only a turn's first request is built from rows; its later requests append each step's response and results (L2). ${NOT_GENERATED}`,
+      "For every chat, a row carries `continueSent` exactly when a request carried a request-only `[CONTINUE]` after it, with nothing else between that row and the end of the request but request-only context blocks.",
+    authority: `${DECISION_R7}: For every chat, a row carries \`continueSent\` exactly when a request carried a request-only \`[CONTINUE]\` after it, with nothing else between that row and the end of the request but request-only context blocks (the wording of D1, which ${DECISION} adopted as Option A). MuxMetadata.continueSent (src/common/types/message.ts): written before that request is sent, so a rebuild after a resume that left nothing repeats the sentinel.`,
+    limits: `${SCOPE} Judged once each request's records are written, before it goes out, on the rows chat.jsonl then holds; a row the chat deletes later is not judged after that. The row a request ends with is the newest row it sends (PromptPayload.providerRequestMessages), the agent switch notes that row records go after its sentinel and a resume's new MCP Apps context block on either side of it (${Q10A}), so neither is content after it, and a request that ends with the [CONTINUE] row AgentSession persists after a complete reply ends with that row, not after it. Only a turn's first request is built from rows; its later requests append each step's response and results (L2). ${NOT_GENERATED}`,
   },
   histories,
   resolve: resolveChat,
@@ -3257,6 +3454,252 @@ oracleProperty({
       history: { constructed: "an MCP Apps context at a resume after an answer" },
       corrupt: (trace) =>
         editRows(trace, (row) => (row.continueRow ? { ...row, continueSent: true } : row)),
+    },
+  ],
+});
+
+/** The trace with each `turn N: record writes` list rewritten by `edit` (a copy). */
+function editWrites(
+  trace: readonly Observation[],
+  edit: (writes: RecordWrite[]) => RecordWrite[]
+): Observation[] {
+  return trace.map((observation) =>
+    observation.checkpoint.endsWith(": record writes") && Array.isArray(observation.value)
+      ? { ...observation, value: edit(observation.value as RecordWrite[]) }
+      : observation
+  );
+}
+
+oracleProperty({
+  id: "request-prefix-continue-record-writes",
+  // The records' writers: their rewrites of chat.jsonl are what this law counts.
+  owns: [
+    "src/node/services/turnContextAssembler.ts#recordRequestRows",
+    "src/node/services/turnContextAssembler.ts#recordSentContinue",
+  ],
+  law: {
+    statement:
+      "For every request, recordRequestRows rewrites chat.jsonl at most once, the [CONTINUE] record folded into its row write, and never for a row that already records `continueSent` unless the write records more there.",
+    authority: `${DECISION_R7}: For every request, recordSentContinue rewrites chat.jsonl at most once, and never for a row that already records \`continueSent\` (the F9 law, Option A). Here a request's records are one write (recordRequestRows): the row that records its agent switch note or MCP Apps context block also records the [CONTINUE] the request ends with after it, and recordSentContinue writes a [CONTINUE] record alone. HistoryService.updateHistory rewrites the whole of chat.jsonl (historyService.ts), so each write costs a rewrite of the chat on the request's path, and a write for a row that records its [CONTINUE] already and nothing more changes nothing.`,
+    limits: `${SCOPE} Judged on the rewrites recordRequestRows makes, its own or recordSentContinue's, through the HistoryService it is given while each request's records are written, each with whether its row recorded continueSent already and whether the write changes the row in more than that, read from chat.jsonl just before the write. Reads of chat.jsonl are not judged. Only a turn's first request is built from rows (L2). ${NOT_GENERATED}`,
+  },
+  histories,
+  resolve: resolveChat,
+  model: (plan) => expectedOf(plan),
+  reached: (plan) => reached(plan),
+  driver: replayChat,
+  check: (plan, observations) => checkRecordWrites(plan, observations),
+  timeout: 300_000,
+  calibrations: [
+    {
+      name: "the resume rewrites its row twice",
+      law: "a request writes its [CONTINUE] record once at most",
+      difference: "2 times",
+      history: { constructed: "a Stop after a step, then resume" },
+      corrupt: (trace) => editWrites(trace, (writes) => [...writes, ...writes]),
+    },
+    {
+      name: "the resume rewrites a row that records its [CONTINUE] already",
+      law: "a request writes its [CONTINUE] record once at most",
+      difference: "records its [CONTINUE] already",
+      history: { constructed: "a Stop after a step, then resume" },
+      corrupt: (trace) =>
+        editWrites(trace, (writes) => writes.map((write) => ({ ...write, recorded: true }))),
+    },
+    {
+      // The retry's write records its new block on the row its resume recorded: it may come.
+      name: "the retry's write records nothing more on the row its resume recorded",
+      law: "a request writes its [CONTINUE] record once at most",
+      difference: "records its [CONTINUE] already",
+      history: { constructed: "an MCP Apps context at a retry of a resume after Stop" },
+      corrupt: (trace) =>
+        editWrites(trace, (writes) => writes.map((write) => ({ ...write, adds: false }))),
+    },
+  ],
+});
+
+// ---------------------------------------------------------------------------------------------
+// The failed-write law: its own histories, each a chat and the turn whose record write fails.
+// ---------------------------------------------------------------------------------------------
+
+/** The turn whose record write the plan fails. */
+const failingTurn = (plan: Plan) => plan.turns.find((turn) => turn.index === plan.failWrite);
+const FAILED_WRITE_STATES = {
+  // Its request ends with [CONTINUE] after a partial row no request recorded: it writes the record.
+  "a resume whose [CONTINUE] record write fails": (plan: Plan) => {
+    const turn = failingTurn(plan);
+    return turn != null && resumedAfterPartialRow(plan, turn);
+  },
+  // Its request sends an agent switch note or a new MCP Apps context block: the newest row's one
+  // write records it (and the [CONTINUE] after a partial row), and that write fails.
+  "a request whose row record write fails": (plan: Plan) => {
+    const turn = failingTurn(plan);
+    return turn != null && recordsRow(plan, turn.index);
+  },
+  // The row stays without its record, so the retry's request writes it, and that write works.
+  "a retry after a resume whose record write failed": (plan: Plan) => {
+    const turn = failingTurn(plan);
+    return (
+      turn != null &&
+      resumedAfterPartialRow(plan, turn) &&
+      turn.end.kind === "error" &&
+      turn.steps.length === 0 &&
+      plan.turns[turn.index + 1]?.start === "resume"
+    );
+  },
+};
+type FailedWriteState = keyof typeof FAILED_WRITE_STATES;
+const FAILED_WRITE_STATE_NAMES = Object.keys(FAILED_WRITE_STATES) as FailedWriteState[];
+
+const failedWriteHistories = {
+  arbitrary: failedWriteArb,
+  runs: 4,
+  fixedSeeds: [1],
+  bases: 1,
+  states: FAILED_WRITE_STATE_NAMES,
+  constructed: [
+    {
+      name: "a Stop after a step, then a resume whose [CONTINUE] record write fails",
+      enters: ["a resume whose [CONTINUE] record write fails"],
+      build: (generated: FailedWriteHistory): FailedWriteHistory => ({
+        chat: chat(generated.chat, { turns: [turn({ end: "stop", next: "resume" })] }),
+        failAt: 1,
+      }),
+    },
+    {
+      name: "a Stop after a step, a resume whose record write fails and that fails before any output, then its retry",
+      enters: [
+        "a resume whose [CONTINUE] record write fails",
+        "a retry after a resume whose record write failed",
+      ],
+      build: (generated: FailedWriteHistory): FailedWriteHistory => ({
+        chat: chat(generated.chat, {
+          turns: [
+            turn({ end: "stop", next: "resume" }),
+            turn({ steps: [], end: "error500", next: "resume" }),
+          ],
+        }),
+        failAt: 1,
+      }),
+    },
+    {
+      // J1: the note goes before the send's user row, which records it.
+      name: "an agent switch at a message whose row record write fails",
+      enters: ["a request whose row record write fails"],
+      build: (generated: FailedWriteHistory): FailedWriteHistory => ({
+        chat: chat(generated.chat, { turns: [turn(), turn({ agent: "plan" })] }),
+        failAt: 1,
+      }),
+    },
+    {
+      // The resume's partial row records the new block and the [CONTINUE] in one write.
+      name: "a Stop after a step, then a resume that adds an MCP Apps context block, whose row record write fails",
+      enters: [
+        "a resume whose [CONTINUE] record write fails",
+        "a request whose row record write fails",
+      ],
+      build: (generated: FailedWriteHistory): FailedWriteHistory => ({
+        chat: chat(generated.chat, {
+          appContext: true,
+          turns: [turn({ end: "stop", next: "resume" }), turn({ view: "zoom4" })],
+        }),
+        failAt: 1,
+      }),
+    },
+  ],
+};
+
+/** The trace with the checkpoint `checkpoint`'s value replaced by `edit`'s result (a copy). */
+function editValue(
+  trace: readonly Observation[],
+  checkpoint: string,
+  edit: (value: unknown) => unknown
+): Observation[] {
+  return trace.map((observation) =>
+    observation.checkpoint === checkpoint
+      ? { ...observation, value: edit(observation.value) }
+      : observation
+  );
+}
+
+const FAILED_WRITE = "a Stop after a step, then a resume whose [CONTINUE] record write fails";
+
+oracleProperty({
+  id: "request-prefix-failed-record-write",
+  // The records' writers: what they do when the write fails is what this law judges.
+  owns: [
+    "src/node/services/turnContextAssembler.ts#recordRequestRows",
+    "src/node/services/turnContextAssembler.ts#recordSentContinue",
+  ],
+  law: {
+    statement:
+      "For every request whose row write fails, the request still goes out and the failure is logged.",
+    authority: `AGENTS.md self-healing rule: invalid persisted state is sanitized or filtered at load/request time, never allowed to brick a workspace. ${DECISION_R7}: For every request whose row write fails, the request still goes out and the failure is logged (Option A). HistoryService returns its failures (it never throws them), and recordSentContinue's and recordRequestRows's docs say a row whose write fails stays as it was.`,
+    limits: `${SCOPE} The driver fails the one record write of the turn the history picks, its record row's (an agent switch note or a new MCP Apps context block, the [CONTINUE] folded in) or recordSentContinue's (the HistoryService recordRequestRows is given returns an error and writes nothing), and drives the same chat again with every write working. The law judges the request whose write failed: it goes out with the bytes the working run sends, and the warnings the log feed receives while its records are written are one that names the workspace and carries the write's error. A request whose write works logs none, in either run: a warning there reports a failure that did not happen. The requests after the failure are not compared: their rebuild reads the row without its record. ${NOT_GENERATED}`,
+  },
+  histories: failedWriteHistories,
+  resolve: resolveFailedWrite,
+  model: (plan) => expectedOf(plan),
+  reached: (plan) => FAILED_WRITE_STATE_NAMES.filter((state) => FAILED_WRITE_STATES[state](plan)),
+  driver: replayFailedWrite,
+  check: (plan, observations) => checkFailedWrite(plan, observations),
+  timeout: 300_000,
+  calibrations: [
+    {
+      name: "the failed write logs nothing",
+      law: "a failed row write still sends and logs",
+      difference: "logged 0 warnings",
+      history: { constructed: FAILED_WRITE },
+      corrupt: (trace) => editValue(trace, "turn 1: record warnings", () => []),
+    },
+    {
+      name: "the failed write of the switch note's row logs nothing",
+      law: "a failed row write still sends and logs",
+      difference: "logged 0 warnings",
+      history: { constructed: "an agent switch at a message whose row record write fails" },
+      corrupt: (trace) => editValue(trace, "turn 1: record warnings", () => []),
+    },
+    {
+      name: "the failed write's warning names no workspace",
+      law: "a failed row write still sends and logs",
+      difference: "names the workspace",
+      history: { constructed: FAILED_WRITE },
+      corrupt: (trace) =>
+        editValue(trace, "turn 1: record warnings", (warnings) =>
+          (warnings as string[]).map((warning) => warning.replaceAll(WORKSPACE_ID, ""))
+        ),
+    },
+    {
+      name: "the request whose write failed does not go out",
+      law: "a failed row write still sends and logs",
+      difference: "did not go out",
+      history: { constructed: FAILED_WRITE },
+      corrupt: (trace) => editValue(trace, "turn 1: sent", () => []),
+    },
+    {
+      name: "the request whose write failed drops its [CONTINUE]",
+      law: "a failed row write still sends and logs",
+      difference: "differs from the one the chat sends when the write works",
+      history: { constructed: FAILED_WRITE },
+      corrupt: (trace) =>
+        editValue(trace, "turn 1: sent", (sent) =>
+          (sent as Body[]).map((body) =>
+            dropBlocks(
+              body,
+              (block) => block.text === "[CONTINUE]" || block.content === "[CONTINUE]"
+            )
+          )
+        ),
+    },
+    {
+      name: "a working write logs a failure",
+      law: "a failed row write still sends and logs",
+      difference: "whose record write worked",
+      history: { constructed: FAILED_WRITE },
+      corrupt: (trace) =>
+        editValue(trace, "working: turn 1: record warnings", () => [
+          `Failed to record ${WORKSPACE_ID}`,
+        ]),
     },
   ],
 });

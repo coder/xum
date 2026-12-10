@@ -676,7 +676,10 @@ export async function buildRequestMessages(
   // The send's own user row, when the request ends with it: it is new in this request, so a note
   // before it keeps the last request a prefix of this one, and the note and a new MCP Apps
   // context block both go at that row, so one write records both. Otherwise (a resume, or a row
-  // written after the send's) the note follows the newest row.
+  // written after the send's) the note follows the newest row. Decision by Thomas Kosiewski
+  // (GitHub ThomasK33), 2026-12-10 (J1): the agent switch note goes before the send's user row
+  // when the request ends with that row; otherwise it follows the newest row (one write records
+  // note and context block).
   const newestRowId = rows.at(-1)?.id;
   const userRow = newestRowId === options.turnUserRowId ? options.turnUserRowId : undefined;
   const pipeline: PrepareMessagesOptions = {
