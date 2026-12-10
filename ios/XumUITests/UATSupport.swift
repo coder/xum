@@ -360,3 +360,23 @@ enum ChromeCheck {
         return Drift(key: key, maxDy: dy, maxDh: dh, missingSteps: missing)
     }
 }
+
+/// Mirrors `WorkspaceInfoView.sectionPickerID`; the UI test target cannot import the app.
+enum InfoSectionIDs {
+    static let picker = "info-section-picker"
+}
+
+extension XCUIApplication {
+    /// Opens Workspace Info's section menu in the header and picks `name`.
+    @discardableResult
+    func pickInfoSection(_ name: String, timeout: TimeInterval = 8) -> Bool {
+        let picker = buttons[InfoSectionIDs.picker]
+        guard picker.waitForExistence(timeout: timeout) else { return false }
+        if picker.value as? String == name { return true }
+        picker.tap()
+        let item = buttons[name].firstMatch
+        guard item.waitForExistence(timeout: 5) else { return false }
+        item.tap()
+        return true
+    }
+}

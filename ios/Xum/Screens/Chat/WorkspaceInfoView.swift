@@ -3,8 +3,8 @@ import SwiftUI
 import UIKit
 import WebKit
 
-/// Workspace info (docs/02 §10, H8): the desktop right sidebar on the phone. A sheet on compact
-/// width; the chat's side column on the Duo's inner display. The header stays put while the
+/// Workspace info (docs/02 §10, H8): the desktop right sidebar on the phone. A full-height
+/// sheet on compact width; the chat's side column on the Duo's inner display. The header stays put while the
 /// tab's content scrolls under it.
 struct WorkspaceInfoView: View {
     let store: WorkspaceInfoStore
@@ -16,6 +16,7 @@ struct WorkspaceInfoView: View {
     var composerModel: String?
 
     @Environment(AppModel.self) private var model
+    @Environment(\.horizontalSizeClass) private var sizeClass
     @State private var tab: Tab = .stats
     /// Pages are pushed in this view rather than a NavigationStack: a nested stack in the Duo's
     /// detail column takes over (and hides) the chat's navigation bar.
@@ -38,7 +39,23 @@ struct WorkspaceInfoView: View {
         case workflows = "Workflows"
         case goal = "Goal"
         case memory = "Memory"
+
+        /// SF Symbol counterparts of the web right sidebar's tab icons (`tabIcons.ts`).
+        var icon: String {
+            switch self {
+            case .stats: "chart.bar"
+            case .changes: "arrow.left.arrow.right"
+            case .artifacts: "macwindow"
+            case .timeline: "list.bullet.indent"
+            case .workflows: "point.3.connected.trianglepath.dotted"
+            case .goal: "target"
+            case .memory: "brain"
+            }
+        }
     }
+
+    /// The header's section menu, for UI tests.
+    static let sectionPickerID = "info-section-picker"
 
     enum Detail: Hashable {
         case artifact(ArtifactEntry)
@@ -75,7 +92,7 @@ struct WorkspaceInfoView: View {
         Tab.allCases.filter { $0 != .memory || memoryOn }
     }
 
-    /// A tab that left the strip (its experiment turned off while selected) falls back to Stats
+    /// A tab that left the menu (its experiment turned off while selected) falls back to Stats
     /// instead of leaving the sheet with no tab selected and no body.
     static func effectiveTab(_ tab: Tab, visible: [Tab]) -> Tab {
         visible.contains(tab) ? tab : .stats
@@ -97,10 +114,6 @@ struct WorkspaceInfoView: View {
                 .id(detail)
                 .transition(.move(edge: .trailing))
             } else {
-                InfoTabStrip(selection: Binding(
-                    get: { Self.effectiveTab(tab, visible: tabs) },
-                    set: { tab = $0 }
-                ), tabs: tabs)
                 let effective = Self.effectiveTab(tab, visible: tabs)
                 if effective == .timeline {
                     TimelineTab(
@@ -156,12 +169,16 @@ struct WorkspaceInfoView: View {
                 roundButton("xmark", label: "Close", action: onClose)
             }
             Spacer(minLength: 8)
-            Text(detail?.title ?? workspace?.displayName ?? "Workspace")
-                .textStyle(.rowTitle, size: 17)
-                .foregroundStyle(XumColor.contentPrimary)
-                .lineLimit(1)
-                .truncationMode(.middle)
-                .accessibilityAddTraits(.isHeader)
+            if let detail {
+                Text(detail.title)
+                    .textStyle(.rowTitle, size: 17)
+                    .foregroundStyle(XumColor.contentPrimary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .accessibilityAddTraits(.isHeader)
+            } else {
+                sectionPicker
+            }
             Spacer(minLength: 8)
             if case .artifact(let entry)? = detail {
                 artifactMenu(entry)
@@ -172,8 +189,48 @@ struct WorkspaceInfoView: View {
             }
         }
         .padding(.horizontal, 16)
-        .padding(.top, 12)
+        .padding(.top, sizeClass == .compact ? Self.sheetHeaderTop : 12)
         .padding(.bottom, 4)
+    }
+
+    /// On compact width the view is a sheet whose grabber takes taps down to about 30 pt below the
+    /// sheet's top edge (measured on the iPhone 17, iOS 27.2), across the middle where the section
+    /// menu sits. With only the large detent such a tap dismisses the sheet, so the header starts
+    /// below that band.
+    static let sheetHeaderTop: CGFloat = 32
+
+    /// The section on screen, with the workspace's name under it. A menu rather than a tab strip:
+    /// seven tabs overflow a phone's width and cost a row of the sheet.
+    private var sectionPicker: some View {
+        let current = Self.effectiveTab(tab, visible: tabs)
+        return Menu {
+            Picker("Section", selection: Binding(get: { current }, set: { tab = $0 })) {
+                ForEach(tabs, id: \.self) { t in
+                    Label(t.rawValue, systemImage: t.icon).tag(t)
+                }
+            }
+        } label: {
+            VStack(spacing: 1) {
+                HStack(spacing: 4) {
+                    Text(current.rawValue)
+                        .textStyle(.rowTitle, size: 17)
+                        .foregroundStyle(XumColor.contentPrimary)
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(XumColor.contentSecondary)
+                }
+                Text(workspace?.displayName ?? "Workspace")
+                    .textStyle(.meta)
+                    .foregroundStyle(XumColor.contentSecondary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+            }
+            .frame(minHeight: 44)
+            .contentShape(Rectangle())
+        }
+        .accessibilityIdentifier(Self.sectionPickerID)
+        .accessibilityLabel("Section")
+        .accessibilityValue(current.rawValue)
     }
 
     /// Share, and the web toolbar's shelf actions: pin a workspace artifact, unpin a shelf copy.
@@ -255,7 +312,7 @@ struct WorkspaceInfoView: View {
                            consolidationOn: model.serverConfig?["experiments"]?[Experiment.memoryConsolidation]?.bool == true)
     }
 
-    /// Reloads the tab on screen: a selection that left the strip refreshes the Stats fallback it shows.
+    /// Reloads the tab on screen: a selection that left the menu refreshes the Stats fallback it shows.
     static func refresh(_ tab: Tab, visible: [Tab], store: WorkspaceInfoStore, consolidationOn: Bool) async {
         switch effectiveTab(tab, visible: visible) {
         case .stats:
@@ -1641,49 +1698,6 @@ private struct BranchPickerView: View {
         Task {
             await store.checkoutBranch(row, isRemote: isRemote)
             if store.checkoutError == nil { onDone() }
-        }
-    }
-}
-
-/// The info tabs as buttons sized to their labels. Six tabs do not fit a phone width as equal
-/// segments, and a segmented control truncates them and takes a horizontal drag as a tab change,
-/// so the strip scrolls instead.
-private struct InfoTabStrip: View {
-    @Binding var selection: WorkspaceInfoView.Tab
-    /// Gated tabs stay out of the strip: the Memory tab shows only while its experiment is on.
-    var tabs: [WorkspaceInfoView.Tab] = WorkspaceInfoView.Tab.allCases
-
-    var body: some View {
-        ScrollViewReader { proxy in
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 2) {
-                    ForEach(tabs, id: \.self) { tab in
-                        let selected = tab == selection
-                        Button { selection = tab } label: {
-                            Text(tab.rawValue)
-                                .font(.footnote.weight(selected ? .semibold : .medium))
-                                .lineLimit(1)
-                                .fixedSize()
-                                .foregroundStyle(selected ? XumColor.contentPrimary : XumColor.contentSecondary)
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 6)
-                                .background(selected ? XumColor.surfaceQuaternary : .clear, in: .capsule)
-                                .contentShape(.capsule)
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityAddTraits(selected ? .isSelected : [])
-                        .id(tab)
-                    }
-                }
-                .padding(2)
-                .background(XumColor.surfaceTertiary, in: .capsule)
-                .padding(.horizontal, 16)
-            }
-            .padding(.vertical, 8)
-            // Returning from a detail rebuilds the strip, so bring the selected chip back into
-            // view; on a fresh open this is a no-op for the leading Stats chip.
-            .onAppear { proxy.scrollTo(selection) }
-            .onChange(of: selection) { _, tab in proxy.scrollTo(tab) }
         }
     }
 }

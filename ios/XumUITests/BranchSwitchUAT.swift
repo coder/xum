@@ -78,7 +78,7 @@ final class BranchSwitchUAT: XCTestCase {
         wait(for: "The limit now comes from the key's plan")
 
         tap("Workspace info")
-        tap("Stats")
+        XCTAssertTrue(app.pickInfoSection("Stats"), "the section menu has no Stats")
         // The Stats tab runs no git probe: opening Workspace Info must not wake a stopped
         // runtime. Until the picker is opened, the row shows the workspace's metadata name.
         XCTAssertTrue(element(containing: "Branch rate-limit").waitForExistence(timeout: 15), "the Branch row is missing")
