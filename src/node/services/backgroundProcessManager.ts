@@ -2207,6 +2207,8 @@ export class BackgroundProcessManager extends EventEmitter<BackgroundProcessMana
       isForeground?: boolean;
       /** Optional write-time monitor for background output. */
       monitor?: BackgroundProcessMonitorConfig;
+      /** Wake the owner when the process exits on its own (bash-only calls). */
+      exitWake?: boolean;
       /** Auto-terminate after this many seconds (background processes only) */
       timeoutSecs?: number;
       /** "off" only for a bash call the user approved to run outside the macOS agent sandbox. */
@@ -2517,7 +2519,9 @@ export class BackgroundProcessManager extends EventEmitter<BackgroundProcessMana
     workspaceId: string,
     script: string,
     outputDir: string,
-    displayName?: string
+    displayName?: string,
+    /** exitWake: wake the owner when the process exits on its own (bash-only calls). */
+    _options?: { exitWake?: boolean }
   ): void {
     // Process start time: stored in meta.json, shown and compared with wake origins (#7282).
     const startTime = nodeClock.nowMs();

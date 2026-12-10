@@ -3,6 +3,10 @@
 // stopped), so only a foreground command can be cut short, and its error says to raise the value.
 export const BASH_DEFAULT_TIMEOUT_SECS = 60;
 
+// When a bash-only call that names no async_after_ms moves to the background. In local sessions a
+// call whose model named no deadline ran past 30 s in 0.25% of cases, so this rarely moves one.
+export const BASH_ONLY_DEFAULT_ASYNC_AFTER_MS = 30_000;
+
 // tmpfile policy limits (AI agent - conservative for LLM context)
 export const BASH_HARD_MAX_LINES = 300;
 export const BASH_MAX_TOTAL_BYTES = 16 * 1024; // 16KB total output to show agent

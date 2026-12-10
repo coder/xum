@@ -67,6 +67,7 @@ import {
 } from "@/common/types/runtime";
 import {
   BASH_DEFAULT_TIMEOUT_SECS,
+  BASH_ONLY_DEFAULT_ASYNC_AFTER_MS,
   BASH_HARD_MAX_LINES,
   BASH_MAX_FILE_BYTES,
   BASH_MAX_LINE_BYTES,
@@ -1938,6 +1939,10 @@ const BashToolBackgroundSchema = z
     monitor: BashToolMonitorResultSchema.optional(),
     taskId: z.string(),
     backgroundProcessId: z.string(),
+    // Bash-only calls: the process group ID (`kill -- -<pid>` stops the whole script) and the
+    // file that receives its output.
+    pid: z.number().optional(),
+    log_path: z.string().optional(),
   })
   .extend(ToolOutputUiOnlyFieldSchema);
 
@@ -2442,12 +2447,75 @@ const BashToolArgsObjectSchema = z.object({
   display_name: z.string().describe("Human-readable process name, e.g. 'Dev Server'"),
 });
 
+// The internal view of every bash call: the flat fields plus async_after_ms, which only a
+// bash-only call carries. bashInput maps each stored shape to it; hooks and execute see only it.
+const BashInternalArgsObjectSchema = BashToolArgsObjectSchema.extend({
+  async_after_ms: z.number().min(0).nullish(),
+});
+
+// What the bash-only bash tool takes from the model. History keeps these bytes: the schema has no
+// transform, so the parsed input the AI SDK records is what the model sent.
+export const BashOnlyBashArgsSchema = z.object({
+  command: z.string(),
+  description: z.string(),
+  async_after_ms: z.number().min(0).nullish(),
+});
+
+export const BASH_ONLY_BASH_DESCRIPTION =
+  "Runs a command in bash in the workspace. The description is shown to the user.\n" +
+  `A command still running after async_after_ms (default ${BASH_ONLY_DEFAULT_ASYNC_AFTER_MS / 1000} s; 0 starts it in the background) continues in the background. ` +
+  "The result gives its process ID and log path, and Xum wakes you when it exits on its own.";
+
 // The keys a bash call may carry: its schema fields plus the aliases the preprocess renames.
-const BASH_ACCEPTED_KEYS: ReadonlySet<string> = new Set([
-  ...Object.keys(BashToolArgsObjectSchema.shape),
-  "command",
-  "description",
-]);
+function bashAcceptedKeys(objectSchema: z.ZodObject): ReadonlySet<string> {
+  return new Set([...Object.keys(objectSchema.shape), "command", "description"]);
+}
+
+/**
+ * Compatibility shims for models that emit alias fields:
+ * - some models emit `command` instead of `script`
+ * - DeepSeek v4 emits `description` instead of `display_name`
+ * Normalize both so downstream code (tool runner + UI) sees canonical args.
+ * Aliases are intentionally undocumented in the public schema; we don't
+ * want to invite other models to use the wrong field.
+ */
+function normalizeBashArgs(acceptedKeys: ReadonlySet<string>) {
+  return (value: unknown, ctx: z.RefinementCtx): unknown => {
+    if (typeof value !== "object" || value === null || Array.isArray(value)) return value;
+
+    let obj = value as Record<string, unknown>;
+    const brokenAlias = describeBrokenBashCommandAlias(obj, acceptedKeys);
+    if (brokenAlias != null) {
+      ctx.addIssue({ code: "custom", message: brokenAlias, path: ["command"] });
+      return obj;
+    }
+    obj = renameAliasField(obj, "command", "script");
+    obj = renameAliasField(obj, "description", "display_name");
+    // Some models (mostly Haiku 5.5) omit the required display_name.
+    // Rejecting the call costs a model step and a retry, so fill it here
+    // while the model-visible schema keeps it required. The script-derived
+    // name is the same one bash.ts already falls back to.
+    if (typeof obj.display_name !== "string" && typeof obj.script === "string") {
+      obj = { ...obj, display_name: getDefaultBashDisplayName(obj.script) };
+    }
+    return obj;
+  };
+}
+
+const monitorNeedsBackground = (args: {
+  monitor?: unknown;
+  run_in_background?: boolean | null;
+}): boolean => args.monitor == null || args.run_in_background === true;
+const MONITOR_NEEDS_BACKGROUND_ISSUE = {
+  path: ["monitor"],
+  message: "monitor requires run_in_background=true",
+};
+
+/** Parses the internal view of a bash call: the flat schema plus async_after_ms. */
+export const BashInternalArgsSchema = z.preprocess(
+  normalizeBashArgs(bashAcceptedKeys(BashInternalArgsObjectSchema)),
+  BashInternalArgsObjectSchema.refine(monitorNeedsBackground, MONITOR_NEEDS_BACKGROUND_ISSUE)
+);
 
 // The edit tools' arguments, apart from their preprocess (path and alias spellings), so the
 // file edit oracle (tests/oracles/fileEditTools.oracle.ts) owns what they accept.
@@ -2493,39 +2561,8 @@ export const TOOL_DEFINITIONS = {
       `The result's note then names the limit and the file that holds the output: all of it, or, where reading stopped at a line over ${BASH_MAX_LINE_BYTES} bytes or past ${BASH_MAX_FILE_BYTES} bytes in all, the lines before that one. ` +
       "On Windows this is Git Bash: discard output with `>/dev/null`, not `>nul`.",
     schema: z.preprocess(
-      (value, ctx) => {
-        // Compatibility shims for models that emit alias fields:
-        // - some models emit `command` instead of `script`
-        // - DeepSeek v4 emits `description` instead of `display_name`
-        // Normalize both so downstream code (tool runner + UI) sees canonical args.
-        // Aliases are intentionally undocumented in the public schema; we don't
-        // want to invite other models to use the wrong field.
-        if (typeof value !== "object" || value === null || Array.isArray(value)) return value;
-
-        let obj = value as Record<string, unknown>;
-        const brokenAlias = describeBrokenBashCommandAlias(obj, BASH_ACCEPTED_KEYS);
-        if (brokenAlias != null) {
-          ctx.addIssue({ code: "custom", message: brokenAlias, path: ["command"] });
-          return obj;
-        }
-        obj = renameAliasField(obj, "command", "script");
-        obj = renameAliasField(obj, "description", "display_name");
-        // Some models (mostly Haiku 5.5) omit the required display_name.
-        // Rejecting the call costs a model step and a retry, so fill it here
-        // while the model-visible schema keeps it required. The script-derived
-        // name is the same one bash.ts already falls back to.
-        if (typeof obj.display_name !== "string" && typeof obj.script === "string") {
-          obj = { ...obj, display_name: getDefaultBashDisplayName(obj.script) };
-        }
-        return obj;
-      },
-      BashToolArgsObjectSchema.refine(
-        (args) => args.monitor == null || args.run_in_background === true,
-        {
-          path: ["monitor"],
-          message: "monitor requires run_in_background=true",
-        }
-      )
+      normalizeBashArgs(bashAcceptedKeys(BashToolArgsObjectSchema)),
+      BashToolArgsObjectSchema.refine(monitorNeedsBackground, MONITOR_NEEDS_BACKGROUND_ISSUE)
     ),
   },
   file_read: {

@@ -19,6 +19,8 @@ import type {
   AskUserQuestionToolResultSchema,
   BashBackgroundListResultSchema,
   BashBackgroundTerminateResultSchema,
+  BashInternalArgsSchema,
+  BashOnlyBashArgsSchema,
   BashOutputToolResultSchema,
   BashToolResultSchema,
   FileEditInsertToolResultSchema,
@@ -50,8 +52,9 @@ import type {
   WorkflowResumeToolResultSchema,
 } from "@/common/utils/tools/toolDefinitions";
 
-// Bash Tool Types, derived from schema (avoid drift)
-export type BashToolArgs = z.infer<typeof TOOL_DEFINITIONS.bash.schema>;
+// The internal view of a bash call, whichever shape the model sent (see bashInput).
+export type BashToolArgs = z.infer<typeof BashInternalArgsSchema>;
+export type BashOnlyBashArgs = z.infer<typeof BashOnlyBashArgsSchema>;
 
 // BashToolResult derived from Zod schema (single source of truth)
 export type BashToolResult = z.infer<typeof BashToolResultSchema>;
