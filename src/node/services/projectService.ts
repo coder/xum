@@ -26,6 +26,7 @@ import * as fsPromises from "fs/promises";
 import { execFileAsync, killProcessTree } from "@/node/utils/disposableExec";
 import { normalizeRepoUrlForClone } from "@/node/utils/gitUrls";
 import { GIT_SCOPE_ENV_UNSET } from "@/node/services/backup/credentials";
+import { gitHooksAllowed, gitNoRepoAutomationEnvForLocalRepo } from "@/node/utils/gitNoHooksEnv";
 import {
   buildFileCompletionsIndex,
   EMPTY_FILE_COMPLETIONS_INDEX,
@@ -718,7 +719,9 @@ export class ProjectService {
           this.activeGitInits.add(canonicalPath);
           gitInitClaimKey = canonicalPath;
 
-          const gitInitResult = await this.initializeGitRepository(normalizedPath);
+          // The directory was empty, so the repository git init makes holds nothing from the
+          // project: no repository hook can run, trusted or not.
+          const gitInitResult = await this.initializeGitRepository(normalizedPath, true);
           if (!gitInitResult.success) {
             await cleanupCreatedDirectory();
             return gitInitResult;
@@ -1835,9 +1838,13 @@ export class ProjectService {
     }
   }
 
-  /** Reports whether it created the `.git` directory so callers can roll that back. */
+  /**
+   * Reports whether it created the `.git` directory so callers can roll that back.
+   * `hooksAllowed` false commits with repository automation (hooks, signing) off.
+   */
   private async initializeGitRepository(
-    normalizedPath: string
+    normalizedPath: string,
+    hooksAllowed: boolean
   ): Promise<Result<{ initializedGitDir: boolean }>> {
     // Set before running `git init`: even a failing init can leave a partial .git
     // behind (e.g. a broken init template), which must be rolled back too.
@@ -1881,7 +1888,14 @@ export class ProjectService {
           "-m",
           "Initial commit",
         ],
-        { env: GIT_SCOPE_ENV_UNSET }
+        {
+          env: hooksAllowed
+            ? GIT_SCOPE_ENV_UNSET
+            : {
+                ...GIT_SCOPE_ENV_UNSET,
+                ...(await gitNoRepoAutomationEnvForLocalRepo(normalizedPath)),
+              },
+        }
       );
       await commitProc.result;
 
@@ -1922,6 +1936,14 @@ export class ProjectService {
       }
       // eslint-disable-next-line @typescript-eslint/no-non-null-assertion -- legacy site from before the ban; remove when touching this line
       const normalizedPath = validation.expandedPath!;
+      // The commit runs the hooks of a repository already in the folder (an unborn one), so
+      // like workspace creation this needs the user to have trusted the project.
+      const trusted = isProjectTrusted(this.config, normalizedPath);
+      if (!trusted) {
+        return Err(
+          "This project must be trusted before running git init. Trust the project in Settings → Project trust."
+        );
+      }
       // Same exclusive claim as create(): concurrent initializations of one directory
       // could double-commit or let one call's failure rollback delete the other's .git.
       const canonicalPath = await resolveRealProjectPath(normalizedPath).catch(
@@ -1932,7 +1954,7 @@ export class ProjectService {
       }
       this.activeGitInits.add(canonicalPath);
       claimKey = canonicalPath;
-      const result = await this.initializeGitRepository(normalizedPath);
+      const result = await this.initializeGitRepository(normalizedPath, gitHooksAllowed(trusted));
       return result.success ? Ok(undefined) : result;
     } catch (error) {
       const message = getErrorMessage(error);

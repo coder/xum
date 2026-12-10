@@ -5,6 +5,7 @@
  * - Banner appears when project is not a git repository
  * - Banner does not appear for git repositories
  * - Clicking "Run git init" initializes the repo and refreshes branch list
+ * - An untrusted project is trusted (after the user confirms) before git init runs
  */
 
 import "../dom";
@@ -23,8 +24,66 @@ const describeIntegration = shouldRunIntegrationTests() ? describe : describe.sk
 
 /** Helper to create a project config for a path with no workspaces */
 
-function projectWithNoWorkspaces(path: string): [string, ProjectConfig] {
-  return [path, { workspaces: [] }];
+function projectWithNoWorkspaces(path: string, trusted?: boolean): [string, ProjectConfig] {
+  return [path, { workspaces: [], trusted }];
+}
+
+const NON_GIT_PROJECT = "/Users/dev/non-git-project";
+
+/** The creation view of an untrusted non-git project, with every git init call recorded. */
+async function renderUntrustedNonGitProject() {
+  const projects = new Map([projectWithNoWorkspaces(NON_GIT_PROJECT)]);
+  const gitInitCalls: Array<{ trusted: boolean }> = [];
+  expandProjects([NON_GIT_PROJECT]);
+  const client = createMockORPCClient({
+    projects,
+    workspaces: [],
+    listBranches: async () =>
+      gitInitCalls.length > 0
+        ? { branches: ["main"], recommendedTrunk: "main" }
+        : { branches: [], recommendedTrunk: null },
+    gitInit: async () => {
+      gitInitCalls.push({ trusted: projects.get(NON_GIT_PROJECT)?.trusted === true });
+      return { success: true };
+    },
+  });
+  const view = renderApp({
+    apiClient: client,
+    metadata: {
+      id: "test-ws",
+      name: "test-workspace",
+      projectPath: NON_GIT_PROJECT,
+      projectName: "non-git-project",
+      namedWorkspacePath: NON_GIT_PROJECT,
+      runtimeConfig: DEFAULT_RUNTIME_CONFIG,
+    },
+  });
+  await view.waitForReady();
+  await openProjectCreationView(view, NON_GIT_PROJECT);
+  return { view, projects, gitInitCalls };
+}
+
+async function clickRunGitInit(view: ReturnType<typeof renderApp>) {
+  const button = await waitFor(
+    () => {
+      const el = view.container.querySelector<HTMLElement>('[data-testid="git-init-button"]');
+      if (!el) throw new Error("Git init button not found");
+      return el;
+    },
+    { timeout: 5_000 }
+  );
+  fireEvent.click(button);
+}
+
+async function findTrustDialog(view: ReturnType<typeof renderApp>) {
+  return waitFor(
+    () => {
+      const dialog = view.container.ownerDocument.body.querySelector<HTMLElement>('[role="dialog"]');
+      if (!dialog) throw new Error("Trust dialog not found");
+      return dialog;
+    },
+    { timeout: 5_000 }
+  );
 }
 
 describeIntegration("Git Init Banner (UI)", () => {
@@ -135,7 +194,7 @@ describeIntegration("Git Init Banner (UI)", () => {
 
     // Create mock client with empty branches initially, then return branches after git init
     const client = createMockORPCClient({
-      projects: new Map([projectWithNoWorkspaces("/Users/dev/non-git-project")]),
+      projects: new Map([projectWithNoWorkspaces("/Users/dev/non-git-project", true)]),
       workspaces: [],
       listBranches: async () => {
         if (gitInitCalled) {
@@ -198,6 +257,54 @@ describeIntegration("Git Init Banner (UI)", () => {
         },
         { timeout: 5_000 }
       );
+    } finally {
+      await cleanupView(view, cleanupDom);
+    }
+  }, 30_000);
+
+  test("trusts an untrusted project the user confirms before running git init", async () => {
+    const cleanupDom = installDom();
+    const { view, projects, gitInitCalls } = await renderUntrustedNonGitProject();
+
+    try {
+      await clickRunGitInit(view);
+      const dialog = await findTrustDialog(view);
+      expect(gitInitCalls).toEqual([]);
+
+      fireEvent.keyDown(dialog, { key: "y" });
+
+      await waitFor(
+        () => {
+          if (gitInitCalls.length === 0) throw new Error("git init not called after trusting");
+        },
+        { timeout: 5_000 }
+      );
+      expect(gitInitCalls).toEqual([{ trusted: true }]);
+      expect(projects.get(NON_GIT_PROJECT)?.trusted).toBe(true);
+    } finally {
+      await cleanupView(view, cleanupDom);
+    }
+  }, 30_000);
+
+  test("runs no git init when the user declines to trust the project", async () => {
+    const cleanupDom = installDom();
+    const { view, projects, gitInitCalls } = await renderUntrustedNonGitProject();
+
+    try {
+      await clickRunGitInit(view);
+      fireEvent.keyDown(await findTrustDialog(view), { key: "n" });
+
+      await waitFor(
+        () => {
+          if (view.container.ownerDocument.body.querySelector('[role="dialog"]')) {
+            throw new Error("Trust dialog still open after declining");
+          }
+        },
+        { timeout: 5_000 }
+      );
+      expect(gitInitCalls).toEqual([]);
+      expect(projects.get(NON_GIT_PROJECT)?.trusted).not.toBe(true);
+      expect(view.container.querySelector('[data-testid="git-init-banner"]')).not.toBeNull();
     } finally {
       await cleanupView(view, cleanupDom);
     }
