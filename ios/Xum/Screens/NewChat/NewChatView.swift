@@ -38,7 +38,10 @@ struct NewChatView: View {
     @State private var agents: [AgentDescriptor]?
     @State private var sending = false
     @State private var error: String?
-    @State private var trustPrompt: Project?
+    @State private var trustPrompt: PendingTrust?
+    @State private var gitInitTrust: PendingTrust?
+    @State private var addingProject = false
+    @State private var gitInit = GitInit.idle
     @State private var keyboardUp = false
     @State private var homeIndicatorInset: CGFloat = 0
 
@@ -51,6 +54,11 @@ struct NewChatView: View {
             case .fork: "Fork"
             }
         }
+    }
+
+    enum GitInit: Equatable {
+        case idle, running, done
+        case failed(String)
     }
 
     enum Branches: Equatable {
@@ -138,15 +146,27 @@ struct NewChatView: View {
                         .accessibilityLabel("Cancel")
                 }
             }
-            .confirmationDialog(trustPrompt.map { "Trust \($0.name) on this server?" } ?? "", isPresented: trustBinding,
-                                titleVisibility: .visible, presenting: trustPrompt) { project in
-                Button("Trust and Create") { Task { await trustAndCreate(project) } }
+            .confirmationDialog(trustPrompt.map { "Trust \($0.project.name) on this server?" } ?? "", isPresented: trustBinding,
+                                titleVisibility: .visible, presenting: trustPrompt) { pending in
+                Button("Trust and Create") { Task { await trustAndCreate(pending) } }
                 Button("Cancel", role: .cancel) {}
             } message: { _ in
                 Text("Creating a workspace will execute repository scripts. Only trust projects from sources you trust.")
             }
+            .confirmationDialog(gitInitTrust.map { "Trust \($0.project.name) on this server?" } ?? "",
+                                isPresented: Binding(get: { gitInitTrust != nil }, set: { if !$0 { gitInitTrust = nil } }),
+                                titleVisibility: .visible, presenting: gitInitTrust) { pending in
+                Button("Trust and Run git init") { Task { await runGitInit(confirmed: pending) } }
+                Button("Cancel", role: .cancel) {}
+            } message: { _ in
+                Text("git init commits in this folder, which runs its repository hooks. Only trust projects from sources you trust.")
+            }
         }
         .presentationDetents([.large])
+        .sheet(isPresented: $addingProject) {
+            AddProjectView { path in select(path) }
+                .xumPresentationTheme()
+        }
         .onAppear {
             if agentId.isEmpty { agentId = model.defaultAgent }
             if selectedPath == nil {
@@ -165,6 +185,9 @@ struct NewChatView: View {
         // Branches and availability belong to the server they came from.
         .onChange(of: model.servers.currentID) {
             branches = .loading
+            // A trust the user was asked for belongs to the server that asked.
+            trustPrompt = nil
+            gitInitTrust = nil
             select(selectedPath)
         }
     }
@@ -198,6 +221,10 @@ struct NewChatView: View {
             }
             .pickerStyle(.menu)
             .surfaceListRow()
+            Button { addingProject = true } label: { Label("Add Project…", systemImage: "plus") }
+                .disabled(sending)
+                .surfaceListRow()
+            if startFrom == .workspace, notGitRepository { gitInitRow }
             if startFrom == .fork {
                 if forkSources.isEmpty {
                     LabeledContent("Fork from", value: "No workspaces to fork").surfaceListRow()
@@ -214,6 +241,59 @@ struct NewChatView: View {
         }
     }
 
+    /// GitInitBanner's condition: the branches loaded and there are none (a failed load shows no banner).
+    private var notGitRepository: Bool {
+        if case .loaded(let path, let names) = branches, path == selectedPath, names.isEmpty { return true }
+        return gitInit == .done
+    }
+
+    @ViewBuilder private var gitInitRow: some View {
+        HStack(alignment: .center, spacing: XumMetrics.space12) {
+            Image(systemName: gitInit == .done ? "checkmark.circle" : "arrow.triangle.branch")
+                .foregroundStyle(gitInit == .done ? XumColor.success : XumColor.contentSecondary)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(gitInit == .done ? "Git repository initialized" : "This directory is not a git repository")
+                    .foregroundStyle(gitInit == .done ? XumColor.success : XumColor.contentPrimary)
+                Text(gitInit == .done ? "You can now use Worktree and Remote runtimes for isolated workspaces" : "Run git init to enable Worktree and Remote runtimes")
+                    .textStyle(.caption).foregroundStyle(XumColor.contentSecondary)
+                if case .failed(let message) = gitInit {
+                    Text(message).textStyle(.caption).foregroundStyle(XumColor.destructive)
+                }
+            }
+            Spacer(minLength: 8)
+            if gitInit != .done {
+                Button { Task { await runGitInit() } } label: {
+                    if gitInit == .running { ProgressView().controlSize(.small) } else { Text("Run git init") }
+                }
+                .buttonStyle(.borderless)
+                .disabled(gitInit == .running)
+            }
+        }
+        .surfaceListRow()
+    }
+
+    /// `confirmed` is the trust the user granted, valid only for the server and project it named.
+    private func runGitInit(confirmed: PendingTrust? = nil) async {
+        guard let list = model.list, let path = selectedPath, gitInit != .running else { return }
+        if let confirmed, confirmed.list !== list || confirmed.project.path != path { return }
+        gitInit = .running
+        do {
+            let ran = try await list.gitInit(path, trusting: confirmed != nil)
+            guard selectedPath == path, list === model.list else { return }
+            guard ran else {
+                gitInit = .idle
+                gitInitTrust = selectedProject.map { PendingTrust(project: $0, list: list) }
+                return
+            }
+            gitInit = .done
+            await loadBranches(path)
+            await loadAvailability(path)
+        } catch {
+            guard selectedPath == path else { return }
+            gitInit = .failed(error.localizedDescription)
+        }
+    }
+
     /// The project's checkouts, newest first (scratch chats cannot be forked).
     private var forkSources: [Workspace] {
         guard let list = model.list, let path = selectedPath else { return [] }
@@ -227,6 +307,7 @@ struct NewChatView: View {
         guard let path, !path.isEmpty else { return }
         selectedPath = path
         forkSourceId = nil
+        gitInit = .idle
         availability = nil
         availabilityFailed = false
         coder = CoderLists()
@@ -439,13 +520,13 @@ struct NewChatView: View {
         Binding(get: { trustPrompt != nil }, set: { if !$0 { trustPrompt = nil } })
     }
 
-    private func trustAndCreate(_ project: Project) async {
+    private func trustAndCreate(_ pending: PendingTrust) async {
         // Send stays disabled while the trust runs: a tap meanwhile would create a second workspace.
-        guard !sending else { return }
+        guard !sending, pending.list === model.list, pending.project.path == selectedPath else { return }
         sending = true
         let serverID = model.servers.currentID
         do {
-            try await model.list?.trust(project.path)
+            try await pending.list.trust(pending.project.path)
         } catch {
             sending = false
             self.error = "Failed to trust project. Please try again."
@@ -475,8 +556,8 @@ struct NewChatView: View {
         guard !sending else { return }
         error = nil
         // useCreationWorkspace: an untrusted project is confirmed before the create request.
-        if startFrom == .workspace, let p = selectedProject, model.list?.isTrusted(p.path) == false {
-            trustPrompt = p
+        if startFrom == .workspace, let p = selectedProject, let list = model.list, list.isTrusted(p.path) == false {
+            trustPrompt = PendingTrust(project: p, list: list)
             return
         }
         sending = true
@@ -507,11 +588,19 @@ struct NewChatView: View {
             guard model.servers.currentID == serverID else { return }
             model.open(id)
         } catch {
-            if startFrom == .workspace, let p = selectedProject, error.localizedDescription.contains("must be trusted") {
-                trustPrompt = p
+            if startFrom == .workspace, let p = selectedProject, let list = model.list, model.servers.currentID == serverID,
+               error.localizedDescription.contains("must be trusted") {
+                trustPrompt = PendingTrust(project: p, list: list)
             } else {
                 self.error = error.localizedDescription
             }
         }
     }
+}
+
+/// A trust confirmation and the server store it was asked on: accepting it after a server
+/// switch must not trust a same-path project on the new server.
+private struct PendingTrust {
+    let project: Project
+    let list: WorkspaceListStore
 }
