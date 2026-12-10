@@ -122,6 +122,30 @@ struct FastModeTests {
         #expect(chat.provider == .openai && !chat.ultrafast)
     }
 
+    /// chatCommands.ts speed-mode-toggle: a route without the speed refuses with the web's toast,
+    /// otherwise the command toggles the shown tier like the row does.
+    @Test func slashSpeedTogglesTheShownTierOrRefusesTheRoute() {
+        func rows(_ openai: JSONValue = Self.configured, chatTier: String? = nil) -> FastMode.SpeedRows {
+            FastMode.SpeedRows(providers: ["openai": openai], serverConfig: ["routePriority": .array([.string("direct")])],
+                               modelId: "openai:gpt-6.1-sol", chatTier: chatTier)
+        }
+        let model = "openai:gpt-6.1-sol"
+        #expect(rows().slashToggle(ultrafast: false, model: model) == .apply(tier: "priority", notice: "Fast mode enabled"))
+        #expect(rows(chatTier: "priority").slashToggle(ultrafast: false, model: model) == .apply(tier: "default", notice: "Fast mode disabled"))
+        // An inherited provider default is the shown tier, so the command turns it off for this chat.
+        #expect(rows(Self.configured.mergePatched(with: ["serviceTier": "priority"])).slashToggle(ultrafast: false, model: model)
+            == .apply(tier: "default", notice: "Fast mode disabled"))
+        #expect(rows(chatTier: "priority").slashToggle(ultrafast: true, model: model) == .apply(tier: "ultrafast", notice: "Ultrafast mode enabled"))
+        let chatWire = rows(Self.configured.mergePatched(with: ["wireFormat": "chatCompletions"]))
+        #expect(chatWire.slashToggle(ultrafast: true, model: model)
+            == .refuse("Ultrafast mode is not available for openai:gpt-6.1-sol on its current provider route and wire format."))
+        #expect(chatWire.slashToggle(ultrafast: false, model: model) == .apply(tier: "priority", notice: "Fast mode enabled"))
+        let none = FastMode.SpeedRows(providers: ["anthropic": Self.configured], serverConfig: ["routePriority": .array([.string("direct")])],
+                                      modelId: model, chatTier: "priority")
+        #expect(none.slashToggle(ultrafast: false, model: model)
+            == .refuse("Fast mode is not available for openai:gpt-6.1-sol on its current provider route and wire format."))
+    }
+
     /// aiSelectionIntent.ts: only a deliberate speed pick rides the send, and only while the
     /// sent tier still equals it; the pick retiring (saved or changed) ends the intent.
     @Test func aDeliberateSpeedPickRidesTheSendUntilItRetires() {
