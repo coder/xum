@@ -271,7 +271,7 @@ final class ServerSettingsStore {
     static let chatSaveUnconfirmedText = "Connection lost: settings may not have been saved"
 
     func chatSaveFailure(in workspaceId: String, at now: Date = Date()) -> ChatSaveFailure? {
-        guard let failure = chatSaveFailure, failure.workspaceId == workspaceId else { return nil }
+        guard let failure = chatSaveFailure, failure.workspaceId == workspaceId, now < failure.expiresAt else { return nil }
         return failure
     }
 

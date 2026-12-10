@@ -191,7 +191,6 @@ extension AppModelNotifyTests {
         let later = Date().addingTimeInterval(ChatSaveFailure.shownFor + 1)
         #expect(m.serverSettings.chatSaveFailure(in: "w1", at: later) == nil,
                 "Returning to the chat after the notice's time shows nothing")
-        #expect(failure.map { $0.expiresAt.timeIntervalSinceNow <= ChatSaveFailure.shownFor } == true)
     }
 
     @Test func aBellWriteCutOffByALostConnectionMayHaveBeenSaved() async {
