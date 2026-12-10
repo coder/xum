@@ -35,7 +35,7 @@
  * provider schema is strict, its root is a plain object, it holds no keyword OpenAI does not
  * support, and it keeps every one OpenAI does ("strict shape"). The MCP provider schema holds no
  * keyword the MCP sanitizer strips where it walks and no propertyNames, and its root has
- * properties and is closed unless the server opens it or a root branch declares properties ("MCP
+ * properties and is closed unless the server opens it or it holds allOf, anyOf or oneOf ("MCP
  * shape"). On both paths an optional property that states a type or an enum is made nullable in
  * place, and only the rest is wrapped. A sanitized MCP tool leads back to the tool it was copied
  * from, through a second pass and an object spread ("unsanitized link"). The gate returns a
@@ -108,6 +108,7 @@ const DECIDED_0712 =
   "Decision by the oracle program lead under delegation from Thomas Kosiewski (GitHub ThomasK33), 2026-12-07";
 const DECIDED_0812 =
   "Decision by the oracle program lead under delegation from Thomas Kosiewski (GitHub ThomasK33), 2026-12-08";
+const DECIDED_1012 = "Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-10";
 const TOOL_SHAPE_LIMIT = `MCP tools are built as mcpClient.ts builds them: the MCP SDK's ToolSchema requires an inputSchema with type "object", and the single production caller, tools.ts, passes sanitizeMCPToolsForOpenAI only the tools mcpClient built. A tool with no object inputSchema.jsonSchema, a legacy parameters tool, and a declaredToolInputSchema call without an inputSchema are outside the domain (${DECIDED_0712}).`;
 const MCP_SPEC =
   'MCP specification 2025-11-25 (schema.ts): Tool.inputSchema is "A JSON Schema object defining the expected parameters for the tool", with `properties?: { [key: string]: object }`, and CallToolRequestParams.arguments is `{ [key: string]: unknown }`';
@@ -1335,14 +1336,12 @@ function nullableFormBreak(
 
 /**
  * Whether mcpClient closes the server's root with additionalProperties: false: the server sends
- * none, and no root allOf, anyOf or oneOf branch declares properties, itself or in a nested
- * anyOf or oneOf (false would forbid them).
+ * none, and the root holds no allOf, anyOf or oneOf (false would forbid a key a branch declares,
+ * requires or pins).
  */
 const mcpRootClosed = (schema: JsonObject): boolean =>
   schema.additionalProperties === undefined &&
-  ![...(Array.isArray(schema.allOf) ? schema.allOf : []), ...branchesOf(schema)].some(
-    branchDeclares
-  );
+  ![schema.allOf, schema.anyOf, schema.oneOf].some(Array.isArray);
 
 /**
  * The nodes the MCP sanitizer strips: the root, and every node reached from it through
@@ -1385,7 +1384,7 @@ function mcpShapeBreak(provider: Json, server: JsonObject): string | undefined {
   if (!isRecord(provider) || !isRecord(provider.properties))
     return "the root has no properties map";
   if (mcpRootClosed(server) && provider.additionalProperties !== false)
-    return "the root is open, though the server sends no additionalProperties and no root branch declares properties";
+    return "the root is open, though the server sends no additionalProperties and the root holds no allOf, anyOf or oneOf";
   return nullableFormBreak(server, provider, "oneOf");
 }
 
@@ -2412,7 +2411,7 @@ oracleProperty({
     statement:
       "For every schema S that the gate accepts (workflow) or that a server sends (MCP), and every value v that S accepts, the provider schema P accepts lift(v): v with null written for each omitted optional property reachable through properties and items, and without the keys a strict object no longer declares. So every optional field can be omitted by sending null.",
     authority: `${SANITIZER_DOCS} ${OPENAI_STRICT} Commit bad3c4f2f (#4206). ${DECISIONS}`,
-    limits: `Properties inside composition branches and in $defs are not widened on the MCP path (schemaSanitizer.ts widenOptionalProperties). lift drops undeclared keys under a strict object: every workflow object, and the MCP root when the server sends no additionalProperties and no root allOf, anyOf or oneOf branch declares properties, itself or in a nested anyOf or oneOf (mcpClient.ts declaredToolInputSchema; ${DECIDED_0812}). An object-level oneOf or anyOf is not lifted on the MCP path: OpenAI runs such a tool non-strict (${DECIDED_0712}). Generated MCP schemas hold no $ref or $defs; one constructed history holds an optional $ref into definitions, which the sanitizer wraps as nullable. ${TOOL_SHAPE_LIMIT}`,
+    limits: `Properties inside composition branches and in $defs are not widened on the MCP path (schemaSanitizer.ts widenOptionalProperties). lift drops undeclared keys under a strict object: every workflow object, and the MCP root when the server sends no additionalProperties and the root holds no allOf, anyOf or oneOf (mcpClient.ts declaredToolInputSchema; ${DECIDED_1012}). An object-level oneOf or anyOf is not lifted on the MCP path: OpenAI runs such a tool non-strict (${DECIDED_0712}). Generated MCP schemas hold no $ref or $defs; one constructed history holds an optional $ref into definitions, which the sanitizer wraps as nullable. ${TOOL_SHAPE_LIMIT}`,
   },
   histories: {
     arbitrary: schemaHistory,
@@ -3021,9 +3020,9 @@ oracleProperty({
     "src/node/services/mcpClient.ts#declaredToolInputSchema",
   ],
   law: {
-    statement: `For every MCP server schema S, the provider schema P holds none of the ten keywords the MCP sanitizer strips (${[...MCP_DEGRADED].join(", ")}) at its root or under properties, items, additionalProperties, anyOf, allOf, definitions and $defs, and no propertyNames in any schema position; P's root has a properties map and, when S sends no additionalProperties and no root allOf, anyOf or oneOf branch declares properties (itself or in a nested anyOf or oneOf), additionalProperties: false. ${NULLABLE_FORMS}`,
-    authority: `schemaSanitizer.ts stripUnsupportedProperties: "Only positions where deleting a keyword widens the schema are walked: properties, items, additionalProperties, anyOf, allOf, definitions and $defs"; dropPropertyNames: "@ai-sdk/openai throws UnsupportedFunctionalityError for a boolean or non-string one"; mcpClient.ts declaredToolInputSchema: "default to false only when absent, matching the previous @ai-sdk/mcp behavior for strict providers". ${OPENAI_STRICT} ${DECISIONS} The law itself: ${DECIDED_0812}. ${NULLABLE_FORMS_AUTHORITY}`,
-    limits: `The strip leaves oneOf, not, if/then/else, patternProperties, dependencies, contains and additionalItems as the server wrote them (a deletion there can narrow the schema), so only the walked positions are read. A server-declared additionalProperties is sent as written, and a root whose branch declares properties stays open: "sound" judges the values each admits. Tuple items are not widened on the MCP path. ${NULLABLE_FORMS_LIMIT} ${TOOL_SHAPE_LIMIT}`,
+    statement: `For every MCP server schema S, the provider schema P holds none of the ten keywords the MCP sanitizer strips (${[...MCP_DEGRADED].join(", ")}) at its root or under properties, items, additionalProperties, anyOf, allOf, definitions and $defs, and no propertyNames in any schema position; P's root has a properties map and, when S sends no additionalProperties and its root holds no allOf, anyOf or oneOf, additionalProperties: false. ${NULLABLE_FORMS}`,
+    authority: `schemaSanitizer.ts stripUnsupportedProperties: "Only positions where deleting a keyword widens the schema are walked: properties, items, additionalProperties, anyOf, allOf, definitions and $defs"; dropPropertyNames: "@ai-sdk/openai throws UnsupportedFunctionalityError for a boolean or non-string one"; mcpClient.ts declaredToolInputSchema: "default to false only when absent, matching the previous @ai-sdk/mcp behavior for strict providers". ${OPENAI_STRICT} ${DECISIONS} The law itself: ${DECIDED_0812}. A root that holds allOf, anyOf or oneOf stays open: ${DECIDED_1012}. ${NULLABLE_FORMS_AUTHORITY}`,
+    limits: `The strip leaves oneOf, not, if/then/else, patternProperties, dependencies, contains and additionalItems as the server wrote them (a deletion there can narrow the schema), so only the walked positions are read. A server-declared additionalProperties is sent as written, and a root that holds allOf, anyOf or oneOf stays open: "sound" judges the values each admits. Tuple items are not widened on the MCP path. ${NULLABLE_FORMS_LIMIT} ${TOOL_SHAPE_LIMIT}`,
   },
   histories: {
     arbitrary: mcpHistory,

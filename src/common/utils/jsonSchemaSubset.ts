@@ -319,7 +319,7 @@ function unionBranches(node: Record<string, unknown>): unknown[] {
 }
 
 /** Whether a composition branch declares properties, itself or in a nested anyOf/oneOf. */
-export function branchDeclaresProperties(branch: unknown): boolean {
+function branchDeclaresProperties(branch: unknown): boolean {
   return (
     declaresProperties(branch) ||
     (isPlainRecord(branch) && unionBranches(branch).some(branchDeclaresProperties))
