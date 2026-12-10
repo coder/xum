@@ -3651,6 +3651,7 @@ describe.skipIf(process.platform === "win32")("bash-only calls", () => {
       return {
         head: shown.slice(0, index),
         tail: shown.slice(index + 1),
+        follow,
         first: Number(first),
         last: Number(last),
         total: Number(total),
@@ -3712,15 +3713,17 @@ describe.skipIf(process.platform === "win32")("bash-only calls", () => {
         await env.run(bashOnlyView(`${LONG_OUTPUT}; sleep 30`, 1000))
       );
 
-      if (result.log_path == null) throw new Error("Expected a log path");
-      const lines = commandOutput(LONG_OUTPUT).toString("utf8").trimEnd().split("\n");
+      const logPath = result.log_path;
+      if (logPath == null) throw new Error("Expected a log path");
+      const full = commandOutput(LONG_OUTPUT);
+      // The log fills from the moved stream; the model reads it on a later call.
+      await waitUntil(() => fileSize(logPath) >= full.length);
+      const lines = full.toString("utf8").trimEnd().split("\n");
       const cut = omission(result.output.slice(result.output.indexOf("line 1 ")));
+      expect(cut.follow).toContain(shellQuote(logPath));
       expect(cut.head).toEqual(lines.slice(0, cut.first - 1));
       expect(cut.tail).toEqual(lines.slice(cut.last));
       expect(cut.omitted).toBe(lines.slice(cut.first - 1, cut.last).join("\n") + "\n");
-      expect(
-        OMISSION_MARKER.exec(result.output.split("\n").find((l) => OMISSION_MARKER.test(l))!)![4]
-      ).toContain(shellQuote(result.log_path));
       expect(fs.existsSync(logDir(env))).toBe(false);
     }, 15000);
 

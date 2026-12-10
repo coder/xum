@@ -100,7 +100,7 @@ describe("saveBashOutputLog", () => {
       Buffer.from(lines.map((line) => `${line}\n`).join(""), "latin1")
     );
     expect((await fs.stat(logPath)).mode & 0o777).toBe(0o600);
-    const printed = execFileSync("sh", ["-c", marker.follow!], { encoding: "latin1" });
+    const printed = execFileSync("sh", ["-c", marker.follow], { encoding: "latin1" });
     expect(printed).toBe(
       lines
         .slice(marker.first - 1, marker.last)
