@@ -317,6 +317,9 @@ final class ChatStore {
     /// still the outcome; a local error (a refused send, the first message) is not replayed.
     private var lastErrorFromStream = false
     private(set) var contextTokens: Int?
+    private var streamUsage: (messageId: String, usage: ModelUsage)?
+    /// The running turn's cumulative usage (the web's liveCostUsage); nil once the turn ends.
+    var liveUsage: ModelUsage? { streamUsage.flatMap { $0.messageId == streamingMessageId ? $0.usage : nil } }
     private(set) var hasQueued = false
     private(set) var queued: QueuedMessage?
     /// The last queued action's failure, shown on the card it belongs to.
@@ -883,6 +886,9 @@ final class ChatStore {
             preparing = false
         case "usage-delta":
             if let n = ev["usage"]?["inputTokens"]?.int { contextTokens = n }
+            if let id = ev["messageId"]?.string, let u = ev["cumulativeUsage"], let model = position(of: id).flatMap({ rows[$0].model }) {
+                streamUsage = (id, ModelUsage(model: model, streamUsage: u, providerMetadata: ev["cumulativeProviderMetadata"]))
+            }
         case "delete":
             let seqs = Set((ev["historySequences"]?.array ?? []).compactMap(\.int))
             let deleted = rows.filter { $0.historySequence.map(seqs.contains) ?? false }
