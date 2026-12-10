@@ -413,6 +413,8 @@ nonisolated struct DemoState: Sendable {
     var reads: [String: JSONValue]
     /// `workspace.getAdditionalSystemContext`, by workspace.
     var systemContext: [String: JSONValue] = [:]
+    /// `workspace.setPostCompactionExclusion` items (`plan`, `file:<path>`), by workspace.
+    var postCompactionExcluded: [String: Set<String>] = [:]
     /// The current goal (a GoalRecordV1), the board's ended goals and the defaults override, by workspace.
     var goals: [String: JSONValue] = [:]
     var goalBoards: [String: [JSONValue]] = [:]
