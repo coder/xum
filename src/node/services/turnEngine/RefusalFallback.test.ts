@@ -223,6 +223,21 @@ describe("canReuseFallbackPrefix", () => {
     ).toBe(true);
   });
 
+  test("rejects a fallback whose client reads another providerOptions namespace", () => {
+    // The prefix holds its rows as the parent's client reads them: a native Anthropic web
+    // search, for one, as the blocks only the Anthropic API reads (anthropicServerToolsForClient).
+    const journal = journalFixture();
+    journal.preparation.toolCallReplayNamespace = "anthropic";
+    const swap = swapFixture(journal);
+    const request = (toolCallReplayNamespace: string) => ({
+      tools: undefined,
+      toolCallReplayNamespace,
+    });
+    expect(canReuseFallbackPrefix("anthropic", swap, undefined, request("anthropic"))).toBe(true);
+    // The same Claude family through OpenRouter.
+    expect(canReuseFallbackPrefix("anthropic", swap, undefined, request("openrouter"))).toBe(false);
+  });
+
   test("compares the deferred tool names as sets", () => {
     const swap = swapFixture(journalFixture({ deferLoadingToolNames: ["b", "a"] }));
     const tools = { a: testTool(true), b: testTool(true), c: testTool(false) };
