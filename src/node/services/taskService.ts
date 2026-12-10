@@ -16346,6 +16346,49 @@ export class TaskService implements AgentTaskIntegration {
   }
 
   /**
+   * The next report of descendant `taskId`, held for a blocking `xum tool task_send_message`
+   * (bash-only experiment). Unlike waitForAgentReport it skips any report the task gave before,
+   * so the caller takes the hold before the message that starts the report's turn. A waiter held
+   * at report time takes the report alone: no report row and no wake reach the requester's chat.
+   * A stop or termination of the task rejects the hold; `release` ends it without a report.
+   */
+  holdNextAgentReport(
+    taskId: string,
+    requestingWorkspaceId: string
+  ): { report: Promise<AgentTaskReport>; release: () => void } {
+    assert(taskId.length > 0, "holdNextAgentReport: taskId must be non-empty");
+    const settle = Promise.withResolvers<AgentTaskReport>();
+    const stopBlockingRequester = this.startForegroundAwait(requestingWorkspaceId);
+    let held = true;
+    const waiter: PendingTaskWaiter = {
+      taskId,
+      requestingWorkspaceId,
+      backgroundOnMessageQueued: false,
+      resolve: (report) => {
+        waiter.cleanup();
+        settle.resolve(report);
+      },
+      reject: (error) => {
+        waiter.cleanup();
+        settle.reject(error);
+      },
+      cleanup: () => {
+        if (!held) return;
+        held = false;
+        this.waiters.removePendingWaiter(taskId, waiter);
+        stopBlockingRequester();
+      },
+    };
+    this.waiters.addPendingWaiter(taskId, waiter);
+    // A released hold rejects a promise its caller no longer awaits.
+    settle.promise.catch(() => undefined);
+    return {
+      report: settle.promise,
+      release: () => waiter.reject(new Error("The report hold was released")),
+    };
+  }
+
+  /**
    * The wait once no report is cached. Sync up to the step it returns, so a task that is not
    * interrupted registers its waiter in the caller's own tick (see maybeStartQueuedTasks).
    */

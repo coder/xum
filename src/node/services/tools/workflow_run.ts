@@ -20,6 +20,7 @@ import type { ResolvedWorkflowScript } from "@/node/services/workflows/workflowS
 import { describeFailedWorkflowRunRecovery } from "@/common/utils/workflowRetryEligibility";
 import { resolveToolWorkflowScript } from "./workflowScriptInput";
 import type { Runtime } from "@/node/runtime/Runtime";
+import { bridgedCallOf } from "@/node/services/xumToolBridge/bridgedCall";
 
 function requireWorkflowService(config: ToolConfiguration) {
   if (!config.workflowService) {
@@ -221,6 +222,9 @@ export const createWorkflowRunTool: ToolFactory = (config: ToolConfiguration) =>
       const workspaceId = requireWorkspaceId(config, "workflow_run");
       const workflowService = requireWorkflowService(config);
       const toolCallId = options.toolCallId;
+      // `xum tool workflow_run` (bash-only): blocks until the run ends; the CLI process dying aborts
+      // the call, and the abort interrupts the run.
+      const bridged = bridgedCallOf(options);
 
       const script = await resolveToolWorkflowScript(config, args);
       // Duplicate guard: a retried or replayed turn must not mint a second active run of the
@@ -255,6 +259,7 @@ export const createWorkflowRunTool: ToolFactory = (config: ToolConfiguration) =>
           createdRun.id = event.runId;
           // The run record is durable now, so a concurrent duplicate launch will see it.
           releaseAdmission?.();
+          await bridged?.started({ kind: "workflow_run", runId: event.runId });
           // Provenance must be durable BEFORE the runner starts: a fast background run (or a
           // process exit mid-dispatch) can reach terminal state before any post-dispatch
           // write, and a terminal wake with no sidecar reference is permanently superseded.
@@ -285,6 +290,8 @@ export const createWorkflowRunTool: ToolFactory = (config: ToolConfiguration) =>
             : await requireForegroundWorkflowStart(workflowService)({
                 ...startInput,
                 ...(options.abortSignal != null ? { abortSignal: options.abortSignal } : {}),
+                // A bridged run never backgrounds: a queued message must not end the call early.
+                ...(bridged != null ? { backgroundOnMessageQueued: false } : {}),
               });
       } catch (error: unknown) {
         const createdRunId = createdRun.id;

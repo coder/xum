@@ -69,6 +69,7 @@ import {
   isBashOutputEvent,
   isBashSandboxApprovalEvent,
   isTaskCreatedEvent,
+  isBridgeCallEvent,
   isWorkflowRunAttachedEvent,
   isMuxMessage,
   isHeldInputsChanged,
@@ -5921,6 +5922,9 @@ export class WorkspaceStore {
       this.states.bump(workspaceId);
       return;
     }
+    // A bridged `xum tool` call (bash-only experiment). Nothing shows it yet; the bash-only mode
+    // reads these calls, live and from the side log.
+    if (isBridgeCallEvent(data)) return;
     // Try buffered event handlers (single source of truth)
     if ("type" in data && data.type in this.bufferedEventHandlers) {
       this.bufferedEventHandlers[data.type](workspaceId, aggregator, data);

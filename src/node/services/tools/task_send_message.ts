@@ -5,7 +5,13 @@ import {
   TaskSendMessageToolResultSchema,
   TOOL_DEFINITIONS,
 } from "@/common/utils/tools/toolDefinitions";
-import type { AgentTreeTargetRelation } from "@/node/services/taskService";
+import type { AgentTreeTargetRelation, TaskService } from "@/node/services/taskService";
+import { raceWithAbortAndTimeout } from "@/node/utils/concurrency/withTimeout";
+import {
+  BRIDGED_CALL_MAX_WAIT_MS,
+  bridgedCallOf,
+  type BridgedCall,
+} from "@/node/services/xumToolBridge/bridgedCall";
 
 import { parseToolResult, requireTaskService, requireWorkspaceId } from "./toolUtils";
 
@@ -30,13 +36,76 @@ function targetRelationLabel(
   return TARGET_RELATION_LABELS[relation];
 }
 
+/**
+ * The rest of a bridged send to the caller's own descendant: waits for the child's next report.
+ * A reactivated child runs a workspace turn owned by the caller, whose settlement would wake the
+ * caller; a wait on it by its owner consumes that wake. When the CLI process ends first, the
+ * child is stopped (its workspace stays), as a bridged `task` stops what it started.
+ */
+async function waitForBridgedReport(params: {
+  bridged: BridgedCall;
+  config: ToolConfiguration;
+  workspaceId: string;
+  taskId: string;
+  executionTaskId: string | undefined;
+  hold: ReturnType<TaskService["holdNextAgentReport"]>;
+  abortSignal: AbortSignal | undefined;
+}): Promise<unknown> {
+  const { config, workspaceId, taskId, hold } = params;
+  const taskService = requireTaskService(config, "task_send_message");
+  await params.bridged.started({ kind: "tasks", taskIds: [taskId] });
+  const turn =
+    params.executionTaskId != null
+      ? config.workspaceTurnManager?.waitForWorkspaceTurn(params.executionTaskId, {
+          requestingWorkspaceId: workspaceId,
+          ownerWorkspaceId: workspaceId,
+          backgroundOnMessageQueued: false,
+          timeoutMs: BRIDGED_CALL_MAX_WAIT_MS,
+        })
+      : undefined;
+  // The report is the answer. The turn wait, held until the turn settles, only consumes its wake.
+  turn?.catch(() => undefined);
+  const stop = async () => {
+    await taskService.stopDescendantAgentTask(workspaceId, taskId).catch(() => undefined);
+    hold.release();
+  };
+  const outcome = await raceWithAbortAndTimeout(hold.report, {
+    signal: params.abortSignal,
+    timeoutMs: BRIDGED_CALL_MAX_WAIT_MS,
+  }).catch(async (error: unknown) => {
+    await stop();
+    throw error;
+  });
+  if (outcome.kind !== "ok") {
+    await stop();
+    throw new Error("Interrupted: the xum tool process ended, so the task was stopped");
+  }
+  return parseToolResult(
+    TaskSendMessageToolResultSchema,
+    {
+      status: "reported",
+      taskId,
+      reportMarkdown: outcome.value.reportMarkdown,
+      ...(outcome.value.title != null ? { title: outcome.value.title } : {}),
+    },
+    "task_send_message"
+  );
+}
+
 export const createTaskSendMessageTool: ToolFactory = (config: ToolConfiguration) => {
   return tool({
     description: TOOL_DEFINITIONS.task_send_message.description,
     inputSchema: TOOL_DEFINITIONS.task_send_message.schema,
-    execute: async (args): Promise<unknown> => {
+    execute: async (args, options): Promise<unknown> => {
       const workspaceId = requireWorkspaceId(config, "task_send_message");
       const taskService = requireTaskService(config, "task_send_message");
+      // `xum tool task_send_message` (bash-only) to the caller's own descendant blocks until that
+      // child's next report; a send to anyone else answers at once, as here.
+      const bridged = bridgedCallOf(options);
+      const hold =
+        bridged != null && (await taskService.isDescendantAgentTask(workspaceId, args.task_id))
+          ? taskService.holdNextAgentReport(args.task_id, workspaceId)
+          : undefined;
 
       // The default dispatch mode depends on the target's relation (ancestors default to
       // turn-end), which only the service can compute — pass the raw arg through.
@@ -46,6 +115,19 @@ export const createTaskSendMessageTool: ToolFactory = (config: ToolConfiguration
         args.message,
         args.queue_dispatch_mode ?? undefined
       );
+
+      if (!result.success || result.data.relation !== "target_descendant") hold?.release();
+      if (result.success && hold != null && bridged != null) {
+        return await waitForBridgedReport({
+          bridged,
+          config,
+          workspaceId,
+          taskId: args.task_id,
+          executionTaskId: result.data.executionTaskId,
+          hold,
+          abortSignal: options.abortSignal,
+        });
+      }
 
       if (result.success) {
         const targetRelation = targetRelationLabel(result.data.relation);

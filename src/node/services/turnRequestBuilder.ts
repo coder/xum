@@ -351,7 +351,7 @@ export function resolveXumToolScope(
 }
 
 import type { PostCompactionAttachment } from "@/common/types/attachment";
-import type { ErrorEvent } from "@/common/types/stream";
+import type { BridgeCallEvent, ErrorEvent } from "@/common/types/stream";
 import { applyToolPolicyToNames, type ToolPolicy } from "@/common/utils/tools/toolPolicy";
 import type { FileState } from "@/node/services/agentSession";
 import type { ActiveTurnThinkingOverride } from "@/node/services/thinkingOverride";
@@ -3491,6 +3491,18 @@ export class TurnRequestBuilder {
           workspaceId,
           messageId: assistantMessageId,
           agentId: effectiveAgentId,
+          emitBridgeCall: (call) => {
+            // Live only while the bash call that made it runs in this turn's stream.
+            const stream = this.dependencies.streamManager.getStreamInfo(workspaceId);
+            if (
+              stream?.messageId !== assistantMessageId ||
+              stream.toolCompletionTimestamps.has(call.parentToolCallId)
+            ) {
+              return;
+            }
+            const event: BridgeCallEvent = { type: "bridge-call", workspaceId, call };
+            this.dependencies.emit(event.type, event as never);
+          },
         });
         const getToolsStartedAt = this.hostClock.nowMs();
         const allTools = await getToolsForModel(

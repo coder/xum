@@ -1,5 +1,6 @@
 import { createHash, randomBytes } from "node:crypto";
 import type { Tool } from "ai";
+import type { BridgeCallRecord } from "./bridgeCallLog";
 
 /** A bash call's view of the bridge: everything a bridge request may act on. */
 export interface BridgeCall {
@@ -18,9 +19,13 @@ export interface BridgeCall {
   readonly turnTools: () => Readonly<Record<string, Tool>>;
   /** Aborts when the token is revoked, so an open bridge request stops with it. */
   readonly revoked: AbortSignal;
+  /** Background processes this call became or started, read at request time. */
+  readonly processIds: ReadonlySet<string>;
+  /** Shows a bridged call in the UI (XumToolBridgeTurn.emitBridgeCall). */
+  readonly emitLive: (record: BridgeCallRecord) => void;
 }
 
-export type BridgeCallInput = Omit<BridgeCall, "turnTools" | "revoked">;
+export type BridgeCallInput = Omit<BridgeCall, "turnTools" | "revoked" | "processIds">;
 
 /**
  * A workspace's bridge from one revocation to the next. Its turns mint into it and publish their
@@ -89,12 +94,14 @@ export class BridgeTokenRegistry {
     const token = TOKEN_PREFIX + randomBytes(32).toString("base64url");
     const digest = digestOf(token);
     const revoke = new AbortController();
+    const processIds = new Set<string>();
     const call: BridgeCall = {
       ...input,
       turnTools: () => toolsFor(generation, input.agentId),
       revoked: revoke.signal,
+      processIds,
     };
-    this.byDigest.set(digest, { call, revoke, processIds: new Set() });
+    this.byDigest.set(digest, { call, revoke, processIds });
     let digests = this.digestsByWorkspace.get(input.workspaceId);
     if (digests === undefined) {
       digests = new Set();

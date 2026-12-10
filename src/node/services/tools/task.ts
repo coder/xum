@@ -48,6 +48,11 @@ import { KNOWN_MODELS } from "@/common/constants/knownModels";
 import type { AvailableModel } from "@/common/types/tools";
 import { normalizeModelInput } from "@/common/utils/ai/normalizeModelInput";
 import { coerceNonEmptyString } from "@/node/services/taskUtils";
+import {
+  BRIDGED_CALL_MAX_WAIT_MS,
+  bridgedCallOf,
+  type BridgedCall,
+} from "@/node/services/xumToolBridge/bridgedCall";
 
 // Plan agent is read-only: only `explore` sub-agent tasks may be spawned. Shared by both the
 // workspace-turn guard and the per-launch agent-id guard so the message can't drift between them.
@@ -390,10 +395,12 @@ function toAggregatePendingStatus(
   return "running";
 }
 
-function serializeCompletedReport(report: CompletedTaskInfo) {
+function serializeCompletedReport(report: CompletedTaskInfo, paged = true) {
   // A foreground result holds the first page of a long report, like task_await does; the
-  // note names the task_await call that reads the next page.
-  const page = pageTaskReportForResult(report.taskId, report.reportMarkdown, undefined);
+  // note names the task_await call that reads the next page. A bridged call prints it whole.
+  const page = paged
+    ? pageTaskReportForResult(report.taskId, report.reportMarkdown, undefined)
+    : { text: report.reportMarkdown, nextCharOffset: undefined, note: undefined };
   return {
     taskId: report.taskId,
     reportMarkdown: page.text,
@@ -424,8 +431,8 @@ function pageWorkspaceTurnReport(
   };
 }
 
-function serializeCompletedReports(reports: readonly CompletedTaskInfo[]) {
-  return reports.map(serializeCompletedReport);
+function serializeCompletedReports(reports: readonly CompletedTaskInfo[], paged = true) {
+  return reports.map((report) => serializeCompletedReport(report, paged));
 }
 
 function buildBackgroundStartNote(taskCount: number): string {
@@ -496,8 +503,9 @@ function buildPendingTaskResult(params: {
 
 function buildCompletedTaskResult(params: {
   reports: readonly CompletedTaskInfo[];
+  paged?: boolean;
 }): z.infer<typeof TaskToolResultSchema> {
-  const serializedReports = serializeCompletedReports(params.reports);
+  const serializedReports = serializeCompletedReports(params.reports, params.paged);
   if (serializedReports.length === 1) {
     const report = serializedReports[0];
     return {
@@ -562,6 +570,137 @@ function normalizePendingTaskStatuses(params: {
   });
 }
 
+/** Stops the tasks a bridged call started; each stop is best-effort (a reported task has none). */
+async function stopBridgedTasks(
+  taskService: ReturnType<typeof requireTaskService>,
+  workspaceId: string,
+  taskIds: readonly string[]
+): Promise<void> {
+  await Promise.all(
+    taskIds.map(async (taskId) => {
+      const stopped = await taskService
+        .stopDescendantAgentTask(workspaceId, taskId)
+        .catch((error: unknown) => ({ success: false as const, error: getErrorMessage(error) }));
+      if (!stopped.success) {
+        log.debug("[task tool] bridged task stop skipped", { taskId, error: stopped.error });
+      }
+    })
+  );
+}
+
+const BRIDGED_CALL_ENDED = "Interrupted: the xum tool process ended, so the tasks it started were stopped";
+
+/**
+ * A bridged task call (`xum tool task`): waits for every report with no backgrounding, and stops
+ * the tasks when the CLI process ends first, a create failed or a task failed. The waits get no
+ * abort signal: each waiter stays registered until the stop settles it, so a report that lands
+ * meanwhile is consumed here rather than waking the parent (a held waiter suppresses that wake).
+ */
+async function waitForBridgedAgentReports(params: {
+  bridged: BridgedCall;
+  taskService: ReturnType<typeof requireTaskService>;
+  workspaceId: string;
+  createdTasks: readonly SpawnedTaskInfo[];
+  failure: unknown;
+  agentId: string;
+  abortSignal: AbortSignal | undefined;
+}): Promise<unknown> {
+  const { taskService, workspaceId, createdTasks } = params;
+  const taskIds = createdTasks.map((task) => task.taskId);
+  if (taskIds.length > 0) await params.bridged.started({ kind: "tasks", taskIds });
+  if (params.failure !== undefined) {
+    await stopBridgedTasks(taskService, workspaceId, taskIds);
+    throw params.failure;
+  }
+  const waits = Promise.all(
+    createdTasks.map(async (task): Promise<CompletedTaskInfo> => {
+      const report = await taskService.waitForAgentReport(task.taskId, {
+        requestingWorkspaceId: workspaceId,
+        backgroundOnMessageQueued: false,
+        timeoutMs: BRIDGED_CALL_MAX_WAIT_MS,
+      });
+      return {
+        taskId: task.taskId,
+        reportMarkdown: report.reportMarkdown,
+        structuredOutput: report.structuredOutput,
+        title: report.title,
+        agentId: params.agentId,
+        agentType: params.agentId,
+        modelString: report.model ?? task.modelString,
+        thinkingLevel: report.thinkingLevel ?? task.thinkingLevel,
+        desktopOwnerWorkspaceId: task.desktopOwnerWorkspaceId,
+      };
+    })
+  );
+  const outcome = await raceWithAbortAndTimeout(waits, { signal: params.abortSignal }).catch(
+    async (error: unknown) => {
+      await stopBridgedTasks(taskService, workspaceId, taskIds);
+      throw error;
+    }
+  );
+  if (outcome.kind !== "ok") {
+    await stopBridgedTasks(taskService, workspaceId, taskIds);
+    throw new Error(BRIDGED_CALL_ENDED);
+  }
+  return parseToolResult(
+    TaskToolResultSchema,
+    buildCompletedTaskResult({ reports: outcome.value, paged: false }),
+    "task"
+  );
+}
+
+/** A bridged `task` with kind "workspace": waits for the turn, and interrupts it on an abort. */
+async function waitForBridgedWorkspaceTurn(params: {
+  bridged: BridgedCall;
+  workspaceTurnManager: ReturnType<typeof requireWorkspaceTurnManager>;
+  workspaceId: string;
+  taskId: string;
+  fallbackWorkspaceId: string | undefined;
+  abortSignal: AbortSignal | undefined;
+}): Promise<unknown> {
+  const { workspaceTurnManager, workspaceId, taskId } = params;
+  await params.bridged.started({ kind: "tasks", taskIds: [taskId] });
+  const wait = workspaceTurnManager.waitForWorkspaceTurn(taskId, {
+    requestingWorkspaceId: workspaceId,
+    backgroundOnMessageQueued: false,
+    timeoutMs: BRIDGED_CALL_MAX_WAIT_MS,
+  });
+  const interrupt = async () => {
+    const interrupted = await workspaceTurnManager.interruptWorkspaceTurn(workspaceId, taskId);
+    if (!interrupted.success) {
+      log.debug("[task tool] bridged workspace turn interrupt skipped", {
+        taskId,
+        error: interrupted.error,
+      });
+    }
+  };
+  const outcome = await raceWithAbortAndTimeout(wait, { signal: params.abortSignal }).catch(
+    async (error: unknown) => {
+      await interrupt();
+      throw error;
+    }
+  );
+  if (outcome.kind !== "ok") {
+    await interrupt();
+    throw new Error(BRIDGED_CALL_ENDED);
+  }
+  const report = outcome.value;
+  return parseToolResult(
+    TaskToolResultSchema,
+    {
+      status: "completed" as const,
+      taskId,
+      workspaceId: report.workspaceId ?? params.fallbackWorkspaceId,
+      handleKind: "workspace_turn" as const,
+      title: report.title,
+      messageId: report.messageId,
+      finalMessageRef: report.finalMessageRef,
+      reportMarkdown: report.reportMarkdown,
+    },
+    "task"
+  );
+}
+
 export const createTaskTool: ToolFactory = (config: ToolConfiguration) => {
   // Only advertise the `isolation` parameter where sharing the parent checkout is supported (see
   // supportsSharedIsolation). Elsewhere the field is omitted from the schema entirely, so it never
@@ -572,7 +711,10 @@ export const createTaskTool: ToolFactory = (config: ToolConfiguration) => {
   const taskTool = tool({
     description: buildTaskDescription(config),
     inputSchema,
-    execute: async (args, { abortSignal, toolCallId }): Promise<unknown> => {
+    execute: async (args, options): Promise<unknown> => {
+      const { abortSignal, toolCallId } = options;
+      // `xum tool task` (bash-only): blocks until the reports, and the CLI process owns its life.
+      const bridged = bridgedCallOf(options);
       // Defensive: tool() should have already validated args via inputSchema,
       // but keep runtime validation here to preserve type-safety.
       const parsedArgs = TOOL_DEFINITIONS.task.schema.safeParse(args);
@@ -621,6 +763,12 @@ export const createTaskTool: ToolFactory = (config: ToolConfiguration) => {
       const workspaceTurnManager = requireWorkspaceTurnManager(config, "task");
 
       const parentRuntimeAiSettings = buildParentRuntimeAiSettings(config);
+      // Background launches are non-blocking with terminal wake-up; foreground/default block. A
+      // bridged call waits in its CLI process instead, which a parent's stream end must not hold.
+      const attentionPolicy =
+        run_in_background === true || bridged != null
+          ? "notify_on_terminal"
+          : "blocking_until_terminal";
 
       if (config.planFileOnly && kind === "workspace") {
         throw new Error(PLAN_AGENT_EXPLORE_ONLY_ERROR);
@@ -639,8 +787,7 @@ export const createTaskTool: ToolFactory = (config: ToolConfiguration) => {
             : {}),
           serviceTier: aiOverrides.serviceTier,
           ...(parentRuntimeAiSettings != null ? { parentRuntimeAiSettings } : {}),
-          // Background launches are non-blocking with terminal wake-up; foreground/default block.
-          attentionPolicy: run_in_background ? "notify_on_terminal" : "blocking_until_terminal",
+          attentionPolicy,
           workspace: {
             mode: workspace?.mode ?? "new",
             ...(workspace?.workspaceId != null ? { workspaceId: workspace.workspaceId } : {}),
@@ -654,6 +801,16 @@ export const createTaskTool: ToolFactory = (config: ToolConfiguration) => {
         });
         if (!created.success) {
           throw new Error(created.error);
+        }
+        if (bridged != null) {
+          return await waitForBridgedWorkspaceTurn({
+            bridged,
+            workspaceTurnManager,
+            workspaceId,
+            taskId: created.data.taskId,
+            fallbackWorkspaceId: created.data.workspaceId,
+            abortSignal,
+          });
         }
 
         // Announce the probable quiet supersession at creation time so the
@@ -785,8 +942,7 @@ export const createTaskTool: ToolFactory = (config: ToolConfiguration) => {
             ...(isolation != null ? { isolation } : {}),
             ...(desktop != null ? { desktop } : {}),
             ...(parentRuntimeAiSettings != null ? { parentRuntimeAiSettings } : {}),
-            // Background launches are non-blocking with terminal wake-up; foreground/default block.
-            attentionPolicy: run_in_background ? "notify_on_terminal" : "blocking_until_terminal",
+            attentionPolicy,
             abortSignal,
             bestOf:
               taskGroupId != null
@@ -816,6 +972,18 @@ export const createTaskTool: ToolFactory = (config: ToolConfiguration) => {
           workspaceId,
           toolCallId,
           taskId: task.taskId,
+        });
+      }
+
+      if (bridged != null) {
+        return await waitForBridgedAgentReports({
+          bridged,
+          taskService,
+          workspaceId,
+          createdTasks,
+          failure: failures[0],
+          agentId: requestedAgentId,
+          abortSignal,
         });
       }
 

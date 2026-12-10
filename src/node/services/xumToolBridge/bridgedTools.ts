@@ -1,4 +1,3 @@
-import { randomUUID } from "node:crypto";
 import type { Tool, ToolExecutionOptions } from "ai";
 import Ajv, { type ErrorObject, type Options, type ValidateFunction } from "ajv";
 import Ajv2020 from "ajv/dist/2020";
@@ -46,14 +45,11 @@ const NOT_BRIDGED: ReadonlySet<string> = new Set([
   // Each real mouse or keyboard action must be its own visible step the user can stop, and the
   // tool refuses a second action planned in the same model response; it stays a model tool.
   "computer",
-  // Through the bridge they must block until the child or the run ends and stop it when the CLI
-  // process dies; until then only the model calls them.
-  "task",
-  "workflow_run",
   // What these do reaches the user or the next request only through the call's transcript row
   // (the question card, the todo and review panels, a browser notification, a timeline event's
   // link into the transcript, an attachment, a sub-agent's report, a context rollover). A bridged
-  // call has no row until the side log lands.
+  // call has no row, only its side-log entry, so they stay model tools until those consumers read
+  // the side log.
   "ask_user_question",
   "todo_write",
   "review_pane_update",
@@ -323,9 +319,17 @@ function ajvIssue(error: ErrorObject): BridgedToolInputIssue {
   return { pointer: error.instancePath, message: error.message ?? error.keyword };
 }
 
+/** What a bridged call answers the CLI, and the tool's own result for the side log. */
+export interface BridgedToolOutcome {
+  answer: BridgedToolCallAnswer;
+  /** What execute returned, or `{ error }` when it threw. */
+  output: unknown;
+}
+
 /**
- * Runs the turn's tool (hooks and all) with the checked input. Each call gets its own call ID:
- * tools key their side effects by it (questions, sub-agent progress, notifications).
+ * Runs the turn's tool (hooks and all) with the checked input. Each call has its own call ID:
+ * tools key their side effects by it (questions, sub-agent progress, notifications). `context`
+ * tells the tool that the bridge runs it (bridgedCall.ts).
  */
 export async function callBridgedTool(request: {
   name: string;
@@ -333,29 +337,37 @@ export async function callBridgedTool(request: {
   input: unknown;
   format: BridgedToolOutputFormat;
   signal: AbortSignal;
-}): Promise<BridgedToolCallAnswer> {
-  const { name, tool, input, format } = request;
-  const toolCallId = `xumtool-${randomUUID()}`;
-  const options: ToolExecutionOptions<never> = {
+  toolCallId: string;
+  context: Record<string, unknown>;
+}): Promise<BridgedToolOutcome> {
+  const { name, tool, input, format, toolCallId } = request;
+  const options: ToolExecutionOptions<Record<string, unknown>> = {
     toolCallId,
     messages: [],
     abortSignal: request.signal,
-    context: undefined as never,
+    context: request.context,
   };
   let output: unknown;
   try {
     output = await tool.execute(input, options);
   } catch (error) {
     const message = getErrorMessage(error);
-    return format === "json"
-      ? { format, isError: true, value: { error: message } }
-      : { format, isError: true, parts: [{ type: "text", text: message }] };
+    const answer: BridgedToolCallAnswer =
+      format === "json"
+        ? { format, isError: true, value: { error: message } }
+        : { format, isError: true, parts: [{ type: "text", text: message }] };
+    return { answer, output: { error: message } };
   }
-  const isError = isErrorResult(output);
+  const blocking = BLOCKING_ANSWERS[name]?.(output);
+  const isError = blocking?.isError ?? isErrorResult(output);
+  if (format === "text" && blocking !== undefined) {
+    return { answer: { format, isError, parts: [{ type: "text", text: blocking.text }] }, output };
+  }
   // JSON too is what the model would see: an MCP App's structuredContent is for its view only.
   const modelOutput = await modelOutputOf(tool, toolCallId, input, output);
   const facing = modelFacingToolOutput(name, modelOutput) as SdkModelOutput;
-  return format === "json" ? jsonAnswer(facing, isError) : outputParts(facing, isError);
+  const answer = format === "json" ? jsonAnswer(facing, isError) : outputParts(facing, isError);
+  return { answer, output };
 }
 
 function isFailedOutput(output: SdkModelOutput): boolean {
@@ -366,6 +378,66 @@ function jsonAnswer(output: SdkModelOutput, isError: boolean): BridgedToolCallAn
   const value = output.type === "execution-denied" ? { denied: outputText(output) } : output.value;
   return { format: "json", isError: isError || isFailedOutput(output), value };
 }
+
+/** A report as a shell reads it: its task ID on the first line, then the report itself. */
+function reportBlock(taskId: string, reportMarkdown: string): string {
+  return `task_id: ${taskId}\n${reportMarkdown}`;
+}
+
+function completedReports(output: Record<string, unknown>): string | undefined {
+  if (typeof output.taskId === "string" && typeof output.reportMarkdown === "string") {
+    return reportBlock(output.taskId, output.reportMarkdown);
+  }
+  if (!Array.isArray(output.reports)) return undefined;
+  return output.reports
+    .filter(isPlainObject)
+    .map((report) => reportBlock(String(report.taskId), String(report.reportMarkdown)))
+    .join("\n\n");
+}
+
+const TASK_SEND_MESSAGE_FAILURES: ReadonlySet<unknown> = new Set([
+  "not_found",
+  "invalid_scope",
+  "not_active",
+  "refused",
+  "rate_limited",
+  "error",
+]);
+
+/**
+ * The text answers of the calls that wait on a child task or a workflow run: the reports or the
+ * run's result, and a failure (exit 1) for anything that did not complete.
+ */
+const BLOCKING_ANSWERS: Partial<
+  Record<string, (output: unknown) => { text: string; isError: boolean } | undefined>
+> = {
+  task: (output) => {
+    if (!isPlainObject(output)) return undefined;
+    const reports = output.status === "completed" ? completedReports(output) : undefined;
+    return reports !== undefined
+      ? { text: reports, isError: false }
+      : { text: JSON.stringify(output), isError: true };
+  },
+  task_send_message: (output) => {
+    if (!isPlainObject(output)) return undefined;
+    if (output.status === "reported") {
+      return { text: completedReports(output) ?? JSON.stringify(output), isError: false };
+    }
+    return {
+      text: JSON.stringify(output),
+      isError: TASK_SEND_MESSAGE_FAILURES.has(output.status),
+    };
+  },
+  workflow_run: (output) => {
+    if (!isPlainObject(output)) return undefined;
+    const result =
+      typeof output.result === "string" ? output.result : JSON.stringify(output.result ?? null);
+    return {
+      text: `run_id: ${String(output.runId)}\nstatus: ${String(output.status)}\n${result}`,
+      isError: output.status !== "completed",
+    };
+  },
+};
 
 type SdkModelOutput =
   | { type: "text" | "error-text"; value: string }

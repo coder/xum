@@ -318,6 +318,7 @@ export interface ToolConfiguration {
       projectTrusted: boolean;
       args: unknown;
       abortSignal?: AbortSignal;
+      backgroundOnMessageQueued?: boolean;
       onRunCreated?: (event: {
         runId: string;
         status: "pending";

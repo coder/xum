@@ -515,6 +515,36 @@ export const TaskCreatedEventSchema = z.object({
   timestamp: z.number().meta({ description: "When the task was created (Date.now())" }),
 });
 
+/** What a blocking `xum tool` call started (bash-only experiment). */
+export const BridgeCallStartedWorkSchema = z.discriminatedUnion("kind", [
+  z.object({ kind: z.literal("tasks"), taskIds: z.array(z.string().min(1)).min(1) }),
+  z.object({ kind: z.literal("workflow_run"), runId: z.string().min(1) }),
+]);
+
+/** One `xum tool` call as its workspace's side log tells it (xumToolBridge/bridgeCallLog.ts). */
+export const BridgeCallRecordSchema = z.object({
+  callId: z.string(),
+  messageId: z.string(),
+  /** The bash tool call that ran `xum tool`. */
+  parentToolCallId: z.string(),
+  toolName: z.string(),
+  input: z.unknown(),
+  ts: z.number(),
+  processId: z.string().nullable(),
+  work: BridgeCallStartedWorkSchema.nullable(),
+  /** Null while the call runs. */
+  result: z
+    .object({ output: z.unknown(), ui_only: z.unknown(), ok: z.boolean(), ts: z.number() })
+    .nullable(),
+});
+
+/** A bridged call started, spawned its work or ended, while its bash call runs in the stream. */
+export const BridgeCallEventSchema = z.object({
+  type: z.literal("bridge-call"),
+  workspaceId: z.string(),
+  call: BridgeCallRecordSchema,
+});
+
 export const WorkflowRunAttachedEventSchema = z.object({
   type: z.literal("workflow-run-attached"),
   workspaceId: z.string(),
@@ -885,6 +915,7 @@ export const WorkspaceChatMessageSchema = z.discriminatedUnion("type", [
   LegacyAdvisorPhaseEventSchema,
   TaskCreatedEventSchema,
   WorkflowRunAttachedEventSchema,
+  BridgeCallEventSchema,
   // Reasoning events
   ReasoningDeltaEventSchema,
   ReasoningEndEventSchema,

@@ -1082,6 +1082,16 @@ const TaskSendMessageToolErrorResultSchema = z
   })
   .strict();
 
+/** A bridged send to the caller's own descendant (`xum tool`) waits for that child's next report. */
+const TaskSendMessageToolReportedResultSchema = z
+  .object({
+    status: z.literal("reported"),
+    taskId: z.string(),
+    reportMarkdown: z.string(),
+    title: z.string().optional(),
+  })
+  .strict();
+
 /** Peer/ancestor sends refused by a guard (workflow/best-of endpoints, duplicates, caps). */
 const TaskSendMessageToolRefusedResultSchema = z
   .object({
@@ -1109,6 +1119,7 @@ export const TaskSendMessageToolResultSchema = z.discriminatedUnion("status", [
   TaskSendMessageToolRefusedResultSchema,
   TaskSendMessageToolRateLimitedResultSchema,
   TaskSendMessageToolErrorResultSchema,
+  TaskSendMessageToolReportedResultSchema,
 ]);
 
 // -----------------------------------------------------------------------------
