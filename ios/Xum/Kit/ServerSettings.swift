@@ -230,6 +230,9 @@ struct TaskSettings: Equatable {
     }
 }
 
+/// Where a settings write was made, which decides where its failure shows.
+enum SettingsWriteOrigin: Sendable { case settingsPage, chat }
+
 /// The current server's `config.getConfig` snapshot plus writes that update it optimistically and
 /// then re-read it, as the web's AppConfigStore does after each `onConfigChanged`.
 @MainActor
@@ -241,6 +244,15 @@ final class ServerSettingsStore {
     private(set) var loadError: String?
     /// The last failed write, shown by the page that made it.
     var saveError: String?
+    /// The last failed write made from a chat, shown there for a moment with the web's
+    /// AppConfigStore copy. Each failure gets a new id, so a repeat shows again.
+    private(set) var chatSaveFailure: (id: Int, text: String)?
+    private var chatSaveFailureSeq = 0
+    static let chatSaveFailureText = "Settings could not be saved"
+
+    func dismissChatSaveFailure(_ id: Int) {
+        if chatSaveFailure?.id == id { chatSaveFailure = nil }
+    }
     private(set) var loadedServerID: String?
     private let call: Call
     private let callResult: Call
@@ -309,10 +321,10 @@ final class ServerSettingsStore {
     }
 
     /// Sends `calls` in order after `optimistic` updates the snapshot; a failure restores the
-    /// last server value and keeps the error for the page. A write made outside Settings (the
-    /// chat's bell, its compaction card) passes `reportsError: false`: its failure is not a
-    /// Settings page's, so a page opened later must not show it.
-    func send(_ calls: [SettingsCall], reportsError: Bool = true, optimistic: ((inout JSONValue) -> Void)? = nil) async {
+    /// last server value and keeps the error for the page. A write made from a chat (its bell,
+    /// its compaction card) passes `.chat`: its failure is not a Settings page's, so a page
+    /// opened later must not show it; the chat shows `chatSaveFailure` instead.
+    func send(_ calls: [SettingsCall], from origin: SettingsWriteOrigin = .settingsPage, optimistic: ((inout JSONValue) -> Void)? = nil) async {
         if var c = config, let optimistic {
             optimistic(&c)
             config = c
@@ -328,10 +340,15 @@ final class ServerSettingsStore {
                     _ = try await call(c.procedure, c.body)
                     guard self.currentServerID() == server else { return }
                 }
-                if reportsError { self.saveError = nil }
+                if origin == .settingsPage { self.saveError = nil }
             } catch {
                 guard self.currentServerID() == server else { return }
-                if reportsError { self.saveError = error.localizedDescription }
+                switch origin {
+                case .settingsPage: self.saveError = error.localizedDescription
+                case .chat:
+                    self.chatSaveFailureSeq += 1
+                    self.chatSaveFailure = (self.chatSaveFailureSeq, Self.chatSaveFailureText)
+                }
             }
             if let fresh = try? await call(SettingsCalls.getConfig.procedure, nil), self.currentServerID() == server {
                 self.config = fresh
@@ -341,13 +358,13 @@ final class ServerSettingsStore {
         await task.value
     }
 
-    func send(_ call: SettingsCall, reportsError: Bool = true, optimistic: ((inout JSONValue) -> Void)? = nil) async {
-        await send([call], reportsError: reportsError, optimistic: optimistic)
+    func send(_ call: SettingsCall, from origin: SettingsWriteOrigin = .settingsPage, optimistic: ((inout JSONValue) -> Void)? = nil) async {
+        await send([call], from: origin, optimistic: optimistic)
     }
 
-    func setPreference(_ path: [String], _ value: JSONValue, reportsError: Bool = true) async {
+    func setPreference(_ path: [String], _ value: JSONValue, from origin: SettingsWriteOrigin = .settingsPage) async {
         let patch = JSONValue.nested(path, value)
-        await send(SettingsCalls.preferences(patch), reportsError: reportsError) { c in
+        await send(SettingsCalls.preferences(patch), from: origin) { c in
             c = c.mergePatched(with: ["userPreferences": patch])
         }
     }

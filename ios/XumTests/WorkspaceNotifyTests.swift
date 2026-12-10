@@ -127,7 +127,7 @@ nonisolated private final class RefusingPreferencesBackend: @unchecked Sendable 
 }
 
 extension AppModelNotifyTests {
-    @Test func aFailedBellWriteLeavesNoErrorForTheSettingsPages() async {
+    @Test func aFailedBellWriteShowsInTheChatNotOnTheSettingsPages() async {
         let backend = RefusingPreferencesBackend()
         let file = FileManager.default.temporaryDirectory.appending(path: "servers-\(UUID().uuidString).json")
         try? Data(Self.one.utf8).write(to: file)
@@ -143,13 +143,24 @@ extension AppModelNotifyTests {
         let m = AppModel(servers: store)
 
         await m.setNotifyOnResponse("w1", true)
+        let first = m.serverSettings.chatSaveFailure
+        #expect(first?.text == "Settings could not be saved")
         await m.setNotifyAutoEnable("/p", true)
+        let second = m.serverSettings.chatSaveFailure
+        #expect(second?.text == "Settings could not be saved")
+        #expect(second?.id != first?.id, "A repeated failure shows again")
         #expect(m.notifyOnResponse("w1") == false)
         #expect(m.serverSettings.saveError == nil)
 
-        // A write made on a Settings page still reports its failure there.
+        // A write made on a Settings page reports its failure there, not in the chat.
         await m.serverSettings.setPreference(["ui", "x"], .bool(true))
         #expect(m.serverSettings.saveError == "simulated failure")
+        #expect(m.serverSettings.chatSaveFailure?.id == second?.id)
+
+        m.serverSettings.dismissChatSaveFailure(first?.id ?? -1)
+        #expect(m.serverSettings.chatSaveFailure != nil, "Dismissing an older notice keeps the newer one")
+        m.serverSettings.dismissChatSaveFailure(second?.id ?? -1)
+        #expect(m.serverSettings.chatSaveFailure == nil)
     }
 }
 
