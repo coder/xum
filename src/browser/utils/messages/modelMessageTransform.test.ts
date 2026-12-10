@@ -1283,6 +1283,38 @@ describe("injectAgentTransition", () => {
     ]);
   });
 
+  it("puts each row sent after a row among its notes where it went out", () => {
+    const messages = addInterruptedSentinel([
+      row("user-1", "user"),
+      row("plan-reply", "assistant", { agentId: "plan" }),
+      row("partial", "assistant", {
+        agentId: "plan",
+        partial: true,
+        agentTransition: [
+          { agentId: "exec", text: "to exec" },
+          { agentId: "plan", text: "back to plan" },
+        ],
+      }),
+    ]);
+    const block = (id: string, notes: number) => ({ message: row(id, "user"), notes });
+    const after = new Map([
+      // A count over the notes the row holds (chat.jsonl is untrusted) follows them all.
+      ["partial", [block("first", 0), block("second", 1), block("third", 9)]],
+    ]);
+
+    expect(ids(injectAgentTransition(messages, undefined, after))).toEqual([
+      "user-1",
+      "plan-reply",
+      "partial",
+      "note: [CONTINUE]",
+      "first",
+      "note: to exec",
+      "second",
+      "note: back to plan",
+      "third",
+    ]);
+  });
+
   it("puts a new note right after the newest row, and switches from the agent a note left", () => {
     // A turn under exec left no reply row; its note, recorded on its user row, switched to exec.
     const messages = [
@@ -2039,6 +2071,59 @@ describe("filterEmptyAssistantMessages", () => {
     ]);
     // Request-only: the history row keeps its own record.
     expect(messages[0].metadata?.agentTransition).toEqual([toPlan]);
+  });
+
+  it("keeps the MCP Apps context blocks a row it drops records, counted after the moved notes", () => {
+    // A resume after a Stop in thinking alone sent its block after the partial row; a request with
+    // thinking off drops that row but still sends the block where it went out.
+    const toPlan = { agentId: "plan", text: "[Agent switched from exec to plan.]" };
+    const toExec = { agentId: "exec", text: "[Agent switched from plan to exec.]" };
+    const messages: MuxMessage[] = [
+      {
+        id: "user-1",
+        role: "user",
+        parts: [{ type: "text", text: "Start the job." }],
+        metadata: {
+          timestamp: 1000,
+          agentTransition: [toPlan],
+          mcpAppContext: { before: "VIEW-1", after: [{ text: "VIEW-2", notes: 1 }] },
+        },
+      },
+      {
+        id: "assistant-1",
+        role: "assistant",
+        parts: [{ type: "reasoning", text: "Planning..." }],
+        metadata: {
+          timestamp: 2000,
+          partial: true,
+          agentTransition: [toExec],
+          mcpAppContext: {
+            after: [
+              { text: "VIEW-3", notes: 0 },
+              { text: "VIEW-4", notes: 1 },
+            ],
+          },
+        },
+      },
+    ];
+
+    const result = filterEmptyAssistantMessages(messages, false);
+
+    expect(result.map((message) => message.id)).toEqual(["user-1"]);
+    expect(result[0].metadata?.agentTransition).toEqual([toPlan, toExec]);
+    expect(result[0].metadata?.mcpAppContext).toEqual({
+      before: "VIEW-1",
+      after: [
+        { text: "VIEW-2", notes: 1 },
+        { text: "VIEW-3", notes: 1 },
+        { text: "VIEW-4", notes: 2 },
+      ],
+    });
+    // Request-only: the history row keeps its own record.
+    expect(messages[0].metadata?.mcpAppContext).toEqual({
+      before: "VIEW-1",
+      after: [{ text: "VIEW-2", notes: 1 }],
+    });
   });
 });
 

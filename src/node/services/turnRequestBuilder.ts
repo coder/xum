@@ -91,7 +91,7 @@ import { type DurableEventJournal } from "@/node/utils/journal/durableEventJourn
 import { formatMcpAppModelContextSection } from "@/node/services/mcpAppResultStore";
 import type { InitStateManager } from "./initStateManager";
 import { runLanguageModelCleanup } from "./languageModelCleanup";
-import { log, type Logger } from "./log";
+import { log } from "./log";
 import {
   type AgentInterfaceStatusPageTurn,
   isStatusPageAgentMode,
@@ -265,7 +265,7 @@ import {
   formatMcpWarningSection,
   measureWholeVolatileSystemSuffix,
   prepareProviderRequestMessages,
-  recordSentContinue,
+  recordRequestRows,
   removeMemoryGuidance,
   type PromptPayload,
   selectActiveContextMessages,
@@ -446,6 +446,12 @@ export interface StreamMessageOptions {
   dropToolMedia?: boolean;
   /** See AssemblePromptPayloadOptions.turnUserRowId; AgentSession sets it for a send. */
   turnUserRowId?: string;
+  /**
+   * The request resumes or retries a turn whose rows already went out (resumeStream, and
+   * AgentSession's retries of a request), not the first request of a new message. A new MCP Apps
+   * context then goes after those rows (AssemblePromptPayloadOptions.resumesTurn).
+   */
+  resumesTurn?: boolean;
   /**
    * Model floor already resolved by AgentSession (config.json
    * minThinkingLevelByModel → resolveMinimumThinkingLevel). Passed down so
@@ -630,8 +636,8 @@ interface FoldedStreamState<TMessages, TTail> {
   contextBudgetEstimate?: number;
   /** The turn anchor that count used; a rebuild at another level carries its own (#7662). */
   contextBudgetTurnAnchor?: TurnBudgetAnchor;
-  /** The row that records the note `messages` send (PromptPayload.agentTransitionRow). */
-  agentTransitionRow?: MuxMessage;
+  /** The row that records what `messages` add at it (PromptPayload.recordRow). */
+  recordRow?: MuxMessage;
 }
 
 /**
@@ -659,7 +665,7 @@ async function foldPendingThinkingOverrides<TMessages, TTail>(
       systemMessageTokens: number;
       contextBudgetEstimate?: number;
       contextBudgetTurnAnchor?: TurnBudgetAnchor;
-      agentTransitionRow?: MuxMessage;
+      recordRow?: MuxMessage;
     }>;
     currentEffectiveLevelRef: { current: ThinkingLevel };
     /** Leave pending changes for StreamManager's step 0 (after a published stage, #5286). */
@@ -691,7 +697,7 @@ async function foldPendingThinkingOverrides<TMessages, TTail>(
         systemMessageTokens: rebuilt.systemMessageTokens,
         contextBudgetEstimate: rebuilt.contextBudgetEstimate,
         contextBudgetTurnAnchor: rebuilt.contextBudgetTurnAnchor,
-        agentTransitionRow: rebuilt.agentTransitionRow,
+        recordRow: rebuilt.recordRow,
       };
     } catch (error) {
       if (error instanceof ContextBudgetExceededError) return { exceeded: error.details };
@@ -732,7 +738,7 @@ interface TurnStartPayload<TMessages, TTail> {
   systemRecords: TTail;
   systemMessageTokens: number;
   requestHistorySequence: number;
-  agentTransitionRow?: MuxMessage;
+  recordRow?: MuxMessage;
 }
 
 /**
@@ -752,7 +758,7 @@ async function applyTurnStartStage<TMessages, TTail>(input: {
     systemRecords: TTail;
     systemMessageTokens: number;
     contextBudgetEstimate?: number;
-    agentTransitionRow?: MuxMessage;
+    recordRow?: MuxMessage;
   }>;
   abortSignal: AbortSignal;
   current: TurnStartPayload<TMessages, TTail>;
@@ -775,7 +781,7 @@ async function applyTurnStartStage<TMessages, TTail>(input: {
     systemRecords: candidate.systemRecords,
     systemMessageTokens: candidate.systemMessageTokens,
     requestHistorySequence: stage.row.metadata?.historySequence ?? current.requestHistorySequence,
-    agentTransitionRow: candidate.agentTransitionRow,
+    recordRow: candidate.recordRow,
   };
 }
 
@@ -934,27 +940,6 @@ function rowSystemRecords(
     records[field] = payload[field] ?? continuation?.metadata?.[field];
   }
   return records;
-}
-
-/**
- * Persists the row that records the request's agent switch note (PromptPayload.agentTransitionRow)
- * before the request goes out, so every later request, and a reload, sends the note there again,
- * even when the turn leaves no reply row. Self-healing: a failed write leaves the note unrecorded,
- * and the next request is written from the history as it is.
- */
-async function recordAgentTransitionRow(
-  historyService: Pick<HistoryService, "updateHistory">,
-  workspaceId: string,
-  row: MuxMessage | undefined,
-  workspaceLog: Pick<Logger, "warn">
-): Promise<void> {
-  if (row == null) return;
-  const recorded = await historyService.updateHistory(workspaceId, row);
-  if (!recorded.success) {
-    workspaceLog.warn("Failed to record the agent switch note on its row", {
-      error: recorded.error,
-    });
-  }
 }
 
 /**
@@ -3374,18 +3359,21 @@ export class TurnRequestBuilder {
     }
     // SECURITY AUDIT: MCP Apps model context (ui/update-model-context) is view output, i.e.
     // untrusted text from an MCP server, sent to the model. It is a request-only user-role row
-    // placed right before the newest user row (assemblePromptPayload). At the provider,
-    // the labeled <mcp-app-context> block goes first, and the user's text comes next: its own
-    // input item on OpenAI, its own block of the same message on wires that send a block per
-    // part (Anthropic, Google), the next line on wires that join user texts
-    // (USER_MESSAGES_THAT_MEET in modelMessageTransform.ts). Never the system prompt:
-    // unlike plugin request.assemble text, no user reviewed it, so it must not outrank tool
-    // results, and a view update must not change the cached system prefix. It is never written
-    // to chat.jsonl. It goes in only (1) for servers this turn actually enabled (the validated
-    // inventory above; none when the serve failed closed), (2) attributed to the server and view
-    // named by the view's result record, inside the block, whose text cannot close a <view> or
-    // the block, so nothing after the host's own closing tag can pose as the user's text, and
-    // (3) after a durable hook-context row, so "model-visible => logged" holds.
+    // placed right before the user row it first rides on (placeRequestContext), or, at a retry or
+    // resume, after everything the last request sent. At the provider, the labeled
+    // <mcp-app-context> block is its own input item on OpenAI, its own block of a neighboring user
+    // message on wires that send a block per part (Anthropic, Google), and a line of its own on
+    // wires that join user texts (USER_MESSAGES_THAT_MEET in modelMessageTransform.ts). Never the
+    // system prompt: unlike plugin request.assemble text, no user reviewed it, so it must not
+    // outrank tool results, and a view update must not change the cached system prefix.
+    // chat.jsonl keeps it only as that row's MuxMetadata.mcpAppContext, so later requests send
+    // it at the same place and the cached prefix holds; a changed context rides on the newest
+    // row. It never becomes user text. It goes in only (1) for servers this turn actually
+    // enabled (the validated inventory above; none when the serve failed closed), (2) attributed
+    // to the server and view named by the view's result record, inside the block, whose text
+    // cannot close a <view> or the block, so nothing after the host's own closing tag can pose
+    // as the user's text, and (3) after a durable hook-context row, so "model-visible => logged"
+    // holds.
     // Each view's latest update replaces its previous one in the store, so only the last update
     // before this request is sent. It is kept for later turns too, not cleared on use: the spec
     // says "This context will be used in future turns" (MCP Apps 2026-01-26).
@@ -3774,6 +3762,7 @@ export class TurnRequestBuilder {
               dropToolMedia,
               requestContextMessage: mcpAppContextMessage,
               turnUserRowId,
+              resumesTurn: opts.resumesTurn,
             },
             {
               enabled: tokenBudgetEnabled,
@@ -3837,7 +3826,7 @@ export class TurnRequestBuilder {
             contextBudgetTurnAnchor: rebuiltPayload.contextBudgetTurnAnchor,
             systemMessageTokens: sent.tokens,
             systemRecords: rowSystemRecords(rebuiltPayload, options.partialContinuationMessage),
-            agentTransitionRow: rebuiltPayload.agentTransitionRow,
+            recordRow: rebuiltPayload.recordRow,
           };
         };
         const rebuildFirstStepForThinkingLevel: RebuildFirstStepForThinkingLevel = async (
@@ -3856,7 +3845,7 @@ export class TurnRequestBuilder {
           system: sent.system,
           engineSystem: attemptPayload.system,
           systemRecords: rowSystemRecords(attemptPayload, options.partialContinuationMessage),
-          agentTransitionRow: attemptPayload.agentTransitionRow,
+          recordRow: attemptPayload.recordRow,
           contextBudgetLimit: attemptPayload.contextBudgetLimit,
           contextBudgetTurnAnchor: attemptPayload.contextBudgetTurnAnchor,
           contextBudgetEstimate: attemptPayload.contextBudgetEstimate,
@@ -3887,7 +3876,7 @@ export class TurnRequestBuilder {
               systemMessageTokens: sent.tokens,
               engineSystem: payload.system,
               systemRecords: rowSystemRecords(payload, options.partialContinuationMessage),
-              agentTransitionRow: payload.agentTransitionRow,
+              recordRow: payload.recordRow,
               messages: payload.messages,
               contextBudgetLimit: payload.contextBudgetLimit,
               contextBudgetTurnAnchor: payload.contextBudgetTurnAnchor,
@@ -4013,7 +4002,7 @@ export class TurnRequestBuilder {
         systemMessageTokens,
         contextBudgetEstimate: primaryRequest.contextBudgetEstimate,
         contextBudgetTurnAnchor: primaryRequest.contextBudgetTurnAnchor,
-        agentTransitionRow: primaryRequest.agentTransitionRow,
+        recordRow: primaryRequest.recordRow,
       });
       if ("exceeded" in streamState) {
         runLanguageModelCleanup(modelResult.data.model);
@@ -4027,7 +4016,7 @@ export class TurnRequestBuilder {
         systemRecords: streamState.systemRecords,
         systemMessageTokens: streamState.systemMessageTokens,
         requestHistorySequence,
-        agentTransitionRow: streamState.agentTransitionRow,
+        recordRow: streamState.recordRow,
       };
       const staged = await applyTurnStartStage({
         onTurnStartStage: turnStartStage,
@@ -4047,7 +4036,7 @@ export class TurnRequestBuilder {
         messages: staged.messages,
         systemRecords: staged.systemRecords,
         systemMessageTokens: staged.systemMessageTokens,
-        agentTransitionRow: staged.agentTransitionRow,
+        recordRow: staged.recordRow,
       };
       ({ systemMessageTokens } = streamState);
       if (combinedAbortSignal.aborted)
@@ -4068,20 +4057,10 @@ export class TurnRequestBuilder {
         ...toolMediaDroppedMetadata(dropToolMedia),
       });
 
-      // The note record first: agentTransitionRow is the row as the request read it, so it
-      // would overwrite a continueSent written before it. recordSentContinue reads the row
-      // fresh and keeps the note.
-      await recordAgentTransitionRow(
-        this.dependencies.historyService,
-        workspaceId,
-        streamState.agentTransitionRow,
-        workspaceLog
-      );
-      await recordSentContinue(
-        this.dependencies.historyService,
-        workspaceId,
-        providerRequestMessages
-      );
+      await recordRequestRows(this.dependencies.historyService, workspaceId, {
+        recordRow: streamState.recordRow,
+        providerRequestMessages,
+      });
       const appendResult = await this.dependencies.historyService.appendToHistory(
         workspaceId,
         assistantMessage

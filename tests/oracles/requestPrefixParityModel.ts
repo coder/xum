@@ -158,8 +158,13 @@ export interface TurnHistory {
   /** The final step (end answer), or what the stopped step streamed before Stop. */
   final: { reasoning: Reasoning; answer: Answer };
   end: TurnEnd;
-  /** After a stop or an error: the next turn starts with a user message or a resume/retry. */
+  /**
+   * The next turn starts with a user message or a resume: a retry after an error, a resume after
+   * a Stop, or a resume of the complete reply this turn ended with.
+   */
   next: "message" | "resume";
+  /** In a chat with MCP Apps views: what a view did to the context before this turn. */
+  view: ViewChange;
 }
 
 /**
@@ -184,6 +189,12 @@ export interface DeepCallHistory {
   extra: DeepPayloadHistory | null;
 }
 
+/**
+ * What a view did to the MCP Apps context: nothing, an update to one of two map zooms (a view
+ * opens or changes; an update can repeat a block an earlier request sent), or the view closed.
+ */
+export type ViewChange = "same" | "zoom3" | "zoom4" | "close";
+
 export interface ChatHistory {
   wire: Wire;
   thinking: boolean;
@@ -191,7 +202,10 @@ export interface ChatHistory {
   tagIds: boolean;
   /** The chat starts with a turn an older build wrote (LEGACY_TURN). */
   legacy: boolean;
-  /** MCP Apps model context rides on every request (turnRequestBuilder's requestContextMessage). */
+  /**
+   * The chat has MCP Apps views, whose model context rides on each request while one is open
+   * (turnRequestBuilder's requestContextMessage); each turn's `view` says what changed.
+   */
   appContext: boolean;
   turns: TurnHistory[];
   /** The removed image tool the legacy turn called (PlanLegacy). */
@@ -319,7 +333,8 @@ const turnArb: fc.Arbitrary<TurnHistory> = fc.record({
     "error529",
     "error400"
   ),
-  next: fc.constantFrom<"message" | "resume">("message", "resume"),
+  next: fc.constantFrom<"message" | "resume">("message", "message", "resume"),
+  view: fc.constantFrom<ViewChange>("same", "same", "zoom3", "zoom4", "close"),
 });
 
 const deepPayloadArb: fc.Arbitrary<DeepPayloadHistory> = fc.record({
@@ -350,7 +365,7 @@ export const chatArb: fc.Arbitrary<ChatHistory> = fc.record({
   thinking: fc.constantFrom(true, true, false),
   tagIds: fc.boolean(),
   legacy: fc.constantFrom(false, false, false, false, false, false, false, false, false, true),
-  appContext: fc.constantFrom(false, false, false, false, false, false, false, false, false, true),
+  appContext: fc.constantFrom(false, false, false, false, false, false, false, false, true, true),
   turns: fc.array(turnArb, { minLength: 1, maxLength: MAX_TURNS }),
   legacyTool: fc.constantFrom<LegacyTool>("image_edit", "image_generate"),
   legacyTextDeltas: fc.boolean(),
@@ -452,6 +467,8 @@ export interface PlanTurn {
    * until a turn completes (toolMediaRetryInput; a Stop or another error keeps it).
    */
   dropToolMedia: boolean;
+  /** The MCP Apps context text the turn's requests are built with, or null. */
+  appContext: string | null;
   /** A new user row starts the turn, or the turn resumes (Stop) or retries (error). */
   start: "message" | "resume";
   /** Its rows before the user row. */
@@ -485,7 +502,6 @@ export interface Plan {
   tagIds: boolean;
   /** The turn an older build wrote before the generated turns. */
   legacy: PlanLegacy | null;
-  appContext: boolean;
   /** The generated turns, then a final wake whose first request is the last rebuild. */
   turns: PlanTurn[];
   /** The turn an older build wrote with deep tool payloads, after the legacy turn. */
@@ -733,13 +749,21 @@ const TOO_LARGE: PlanEnd = { kind: "error", status: 413 };
 export const sdkRetries = (end: PlanEnd): number =>
   end.kind === "error" && end.status >= 500 ? 2 : 0;
 
+/** The context a turn is built with: the turn before it's, unless a view changed it. */
+function contextFor(appContext: boolean, view: ViewChange, before: string | null): string | null {
+  if (!appContext || view === "close") return null;
+  if (view === "same") return before;
+  return appContextText(view === "zoom3" ? 3 : 4);
+}
+
 export function resolveChat(history: ChatHistory): Plan {
   const { wire, thinking } = history;
   const turns: PlanTurn[] = [];
   // HistoryService never reuses a sequence (historyService.ts, getMaxHistorySequence), so each
   // row's sequence counts the rows written before it: the legacy turn's two rows, then per turn its
-  // rows before its user row, the user row, the late rows, then the assistant row (deleted again
-  // after a provider error).
+  // rows before its user row, the user row (or the [CONTINUE] row a resume persists after a
+  // complete reply or an empty stopped row, continueOf), the late rows, then the assistant row
+  // (deleted again after a provider error).
   const legacy = history.legacy ? resolveLegacy(history) : null;
   let written = legacy == null ? 0 : 2;
   // The deep row's two rows come after the legacy turn's.
@@ -755,21 +779,27 @@ export function resolveChat(history: ChatHistory): Plan {
   let dropToolMedia = false;
   for (const [index, turn] of history.turns.entries()) {
     const start = startAfter(previous);
+    const appContext = contextFor(history.appContext, turn.view, turns.at(-1)?.appContext ?? null);
     const end = turn.end === "error400" && history.tooLarge ? TOO_LARGE : END[turn.end];
     // A warning comes with Token Budget, and only a new message gets rows before it.
     const before =
       start === "message"
         ? turn.before.filter((kind) => kind !== "warning" || history.tagIds).map(row)
         : [];
-    const alone = turn.image === "alone";
     const user =
       start === "resume"
         ? null
         : {
-            text: turn.blankText ? TEXTS.whitespace : alone ? null : triggerText(index, previous),
+            text: turn.blankText
+              ? TEXTS.whitespace
+              : turn.image === "alone"
+                ? null
+                : triggerText(index, previous),
             image: turn.blankText || turn.image !== "none",
             sequence: written++,
           };
+    const resumed = turns.at(-1);
+    if (start === "resume" && resumed != null && persistsContinue(resumed)) written++;
     const late = end.kind === "answer" ? Array.from({ length: turn.late }, () => row("late")) : [];
     written++;
     // A deferred search's result opens the next step's response (docs: the API runs the search
@@ -797,6 +827,7 @@ export function resolveChat(history: ChatHistory): Plan {
       agent: turn.agent,
       thinking,
       dropToolMedia,
+      appContext,
       start,
       before,
       user,
@@ -820,6 +851,7 @@ export function resolveChat(history: ChatHistory): Plan {
     agent: turns[turns.length - 1].agent,
     thinking: thinking && !thinkingOff,
     dropToolMedia,
+    appContext: contextFor(history.appContext, "same", turns.at(-1)?.appContext ?? null),
     start,
     before: [],
     user: start === "resume" ? null : { text: FINAL_WAKE, image: false, sequence: written },
@@ -838,7 +870,6 @@ export function resolveChat(history: ChatHistory): Plan {
     thinking,
     tagIds: history.tagIds,
     legacy,
-    appContext: history.appContext,
     turns,
     deepRow,
     corrupt: history.corrupt,
@@ -920,7 +951,7 @@ function partialText(last: PlanStep): string | null {
 }
 
 function startAfter(previous: TurnHistory | undefined): "message" | "resume" {
-  return previous == null || previous.end === "answer" ? "message" : previous.next;
+  return previous?.next ?? "message";
 }
 
 function triggerText(index: number, previous: TurnHistory | undefined): string {
@@ -1010,8 +1041,8 @@ export const STREAMED = {
 export const ONE_PIXEL_PNG =
   "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==";
 /** MCP Apps model context, as turnRequestBuilder builds the request-only row. */
-export const APP_CONTEXT_TEXT =
-  '<mcp-app-context>\n<view server="maps" name="map">zoom 3</view>\n</mcp-app-context>';
+export const appContextText = (zoom: number) =>
+  `<mcp-app-context>\n<view server="maps" name="map">zoom ${zoom}</view>\n</mcp-app-context>`;
 
 // ---------------------------------------------------------------------------------------------
 // Entries: a request's conversation as the laws compare it. An Anthropic entry is one content
@@ -1351,20 +1382,24 @@ const USER_IMAGE: Record<Wire, Json> = {
 };
 
 /**
- * A user row's entries. MCP Apps context rides on the row it first rode on (decision 10), as a
- * request-only user row right before it: two user rows that meet, so a block of its own on
- * Anthropic (decision 5) and an input item of its own on OpenAI (owedRebuildForm).
+ * A user row's entries, after the MCP Apps context block it carries, if any: a request-only user
+ * row right before it, so two user rows that meet, a block of its own on Anthropic (decision 5)
+ * and an input item of its own on OpenAI (owedRebuildForm).
  */
 export function userEntries(
   wire: Wire,
   user: { text: string; image: boolean },
-  appContext: boolean
+  context: string | null
 ): Entry[] {
   return [
-    ...(appContext ? userParts(wire, [{ text: APP_CONTEXT_TEXT }]) : []),
+    ...contextRowEntries(wire, context),
     ...userParts(wire, [{ text: user.text }, ...(user.image ? [USER_IMAGE[wire]] : [])]),
   ];
 }
+
+/** The request-only user row of an MCP Apps context block, when there is one. */
+const contextRowEntries = (wire: Wire, block: string | null): Entry[] =>
+  block == null ? [] : userParts(wire, [{ text: block }]);
 
 /** One user row of `parts` (a `{text}` is a text part) as the wire carries it. */
 function userParts(wire: Wire, parts: readonly Json[]): Entry[] {
@@ -1382,19 +1417,22 @@ const itemTag = (plan: Plan, sequence: number): string | null =>
 const withTag = (text: string, tag: string | null) => (tag == null ? text : `${text}\n${tag}`);
 
 /**
- * The turn's user row: its text ends with its item-ID tag, and a row of an image alone gets the
- * tag as a text part after the image (tagUserRowsWithHistoryItemIds).
+ * The turn's user row, after the turn's new MCP Apps context block when it has one: its text ends
+ * with its item-ID tag, and a row of an image alone gets the tag as a text part after the image
+ * (tagUserRowsWithHistoryItemIds).
  */
 function userRowEntries(plan: Plan, index: number, user: NonNullable<PlanTurn["user"]>): Entry[] {
   const tag = itemTag(plan, user.sequence);
+  const block = contextBlockOf(plan, index);
   if (user.text == null) {
-    return userParts(plan.wire, [USER_IMAGE[plan.wire], ...(tag == null ? [] : [{ text: tag }])]);
+    // The block's request-only row meets the user row as userEntries sends it: a block each on
+    // Anthropic, an input item each on OpenAI (owedRebuildForm).
+    return [
+      ...contextRowEntries(plan.wire, block),
+      ...userParts(plan.wire, [USER_IMAGE[plan.wire], ...(tag == null ? [] : [{ text: tag }])]),
+    ];
   }
-  return userEntries(
-    plan.wire,
-    { text: withTag(user.text, tag), image: user.image },
-    plan.appContext && index === 0
-  );
+  return userEntries(plan.wire, { text: withTag(user.text, tag), image: user.image }, block);
 }
 
 /**
@@ -1456,11 +1494,6 @@ function switchNoteEntries(plan: Plan, index: number): Entry[] {
   ]);
 }
 
-/** The row a resume after Stop adds (addInterruptedSentinel). */
-export function continueEntries(wire: Wire): Entry[] {
-  return userEntries(wire, { text: CONTINUE_SENTINEL, image: false }, false);
-}
-
 /**
  * A turn that ended early with content in its row: StreamManager commits that row as partial, so
  * a resume after it adds the [CONTINUE] row. Content is a call (answered or still running), a
@@ -1469,25 +1502,81 @@ export function continueEntries(wire: Wire): Entry[] {
  * the sentinel (sendableReply: filterEmptyAssistantMessages keeps an OpenAI row of reasoning
  * alone out) gets no [CONTINUE] either.
  */
-function leftPartialRow(plan: Plan, index: number): boolean {
+export function leftPartialRow(plan: Plan, index: number): boolean {
   const turn = plan.turns[index - 1];
   if (turn == null || turn.end.kind === "answer") return false;
   if (turn.steps.length > 0) return true;
   const partial = turn.partial;
-  if (partial == null) return false;
-  const committed =
-    partial.calls.length > 0 ||
-    partial.reasoning !== "none" ||
-    (partial.text != null && !isBlank(partial.text));
+  if (partial == null || !commitsPartial(partial)) return false;
   const sent = sendableReply(plan.wire, stepEntries(plan.wire, partial));
   // A request with thinking off drops a row of thinking alone too (Q3 a): nothing of it is left.
-  const left = sent.filter((entry) => !thinkingTurnedOff(plan, index, entry));
-  return committed && left.length > 0;
+  return sent.some((entry) => !thinkingTurnedOff(plan, index, entry));
 }
 
 /**
- * The rows that start turn N: the rows written before its user row and the user row, a sentinel
- * after a partial row, else nothing.
+ * Whether StreamManager commits a stopped step's row as partial: it has content
+ * (hasCommitWorthyParts), a call included (a row holding only running calls is committed).
+ */
+const commitsPartial = (partial: PlanStep) =>
+  partial.calls.length > 0 ||
+  partial.reasoning !== "none" ||
+  (partial.text != null && !isBlank(partial.text));
+
+/**
+ * A turn stopped before its row had any content: StreamManager commits nothing, so the empty row
+ * turnRequestBuilder appended before the stream starts stays, not partial. AgentSession then
+ * treats it as a complete reply: a resume after it persists a [CONTINUE] row (continueOf).
+ */
+export function stoppedEmpty(turn: PlanTurn): boolean {
+  return (
+    turn.end.kind === "stop" &&
+    turn.steps.length === 0 &&
+    (turn.partial == null || !commitsPartial(turn.partial))
+  );
+}
+
+/**
+ * The MCP Apps context block turn N adds: one only when it has a context and that context is not
+ * the newest block an earlier request sent. Decision 10 keeps a block on the user row it first
+ * rode on, so a context the view left unchanged adds none, and a closed view has no context to
+ * send. A view reopened with the newest block's text adds none either (Q10b Option A, pending
+ * the maintainer).
+ */
+export function contextBlockOf(plan: Plan, index: number): string | null {
+  const context = plan.turns[index].appContext;
+  return context == null || context === newestSentContext(plan, index) ? null : context;
+}
+
+/** The newest MCP Apps context block the turns before turn N sent, or null. */
+export function newestSentContext(plan: Plan, index: number): string | null {
+  for (let earlier = index - 1; earlier >= 0; earlier--) {
+    const block = contextBlockOf(plan, earlier);
+    if (block != null) return block;
+  }
+  return null;
+}
+
+/**
+ * The [CONTINUE] row a resume of turn N sends first: AgentSession's persisted row after a row
+ * that is not partial (a complete reply, or the empty row of a Stop that committed nothing),
+ * addInterruptedSentinel's after a partial one; a retry of a row that already went out sends
+ * none.
+ */
+function continueOf(plan: Plan, index: number): "row" | "sentinel" | null {
+  const previous = plan.turns[index - 1];
+  if (plan.turns[index].user != null || previous == null) return null;
+  if (persistsContinue(previous)) return "row";
+  return leftPartialRow(plan, index) ? "sentinel" : null;
+}
+
+/** Whether a resume after `turn` persists AgentSession's [CONTINUE] row (continueOf). */
+const persistsContinue = (turn: PlanTurn) => turn.end.kind === "answer" || stoppedEmpty(turn);
+
+/**
+ * The rows that start turn N: a new message's rows written before its user row and the user
+ * row, with a new block before its text. A resume or retry sends a new block after everything
+ * already sent (L1: the bytes sent stay): alone after the row it retries, or after the
+ * [CONTINUE] the resume adds (Q10a Option A, pending the maintainer).
  */
 export function startEntries(plan: Plan, index: number): Entry[] {
   const turn = plan.turns[index];
@@ -1497,7 +1586,13 @@ export function startEntries(plan: Plan, index: number): Entry[] {
       ...userRowEntries(plan, index, turn.user),
     ];
   }
-  return leftPartialRow(plan, index) ? continueEntries(plan.wire) : [];
+  const block = contextBlockOf(plan, index);
+  const texts = [continueOf(plan, index) == null ? null : CONTINUE_SENTINEL, block].filter(
+    (text) => text != null
+  );
+  // Each is a user row of its own (the [CONTINUE] row, the request-only context row): rows that
+  // meet, so an input item each on OpenAI (owedRebuildForm).
+  return texts.flatMap((text) => userParts(plan.wire, [{ text }]));
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1506,24 +1601,6 @@ export function startEntries(plan: Plan, index: number): Entry[] {
 // change, which deletes its function and the call to it. A permanent limit, one no request can
 // avoid, says so in its function and cites its decision.
 // ---------------------------------------------------------------------------------------------
-
-/**
- * Class 10 (limit). turnRequestBuilder inserts the MCP Apps context before the newest user row
- * on every request, so it moves each turn; both sides leave the block out. It meets the user row
- * after it (a late row's too, before a row of an image alone), so it is a block of its own
- * (decision 5).
- */
-export function limitAppContext(entries: readonly Entry[]): Entry[] {
-  const isContext = (block: Json) => block.text === APP_CONTEXT_TEXT;
-  return entries.flatMap((entry): Entry[] => {
-    if (entry.role !== "user") return [entry];
-    if (isContext(entry)) return [];
-    if (!Array.isArray(entry.content)) return [entry];
-    // On OpenAI the context is an input item of its own, which leaves with it.
-    const content = (entry.content as Json[]).filter((part) => !isContext(part));
-    return content.length === 0 ? [] : [{ ...entry, content }];
-  });
-}
 
 /**
  * Class 12 (limit). Within a turn, OpenAI Responses requests name earlier output items by
@@ -1631,11 +1708,14 @@ export function thinkingTurnedOff(plan: Plan, before: number, entry: Entry): boo
  * step's results starts a row (thinking after them belongs to a later step of the row of the calls
  * before it, which stays); with a user block right after it, that row held thinking alone, and
  * filterEmptyAssistantMessages drops it whole. So addInterruptedSentinel adds no [CONTINUE] after
- * it, and a [CONTINUE] an earlier resume sent there leaves with it; the user rows around it meet,
- * each keeping its blocks (decision 5). Reading F8c Option A, pending the maintainer: that reply
- * is empty in that request, so class 5 covers it.
+ * it, and a [CONTINUE] sentinel an earlier resume sent there leaves with it; the user rows around
+ * it meet, each keeping its blocks (decision 5). AgentSession's [CONTINUE] row after a complete
+ * reply of thinking alone stays: it is a history row. Reading F8c Option A, pending the
+ * maintainer: that reply is empty in that request, so class 5 covers it.
  */
 function thinkingOffForm(plan: Plan, before: number, owed: readonly Owed[]): Owed[] {
+  const sentinels = continueSentinels(plan, before);
+  let continues = 0;
   const out: Owed[] = [];
   // Whether the request dropped a row of thinking alone right before this entry.
   let rowLeft = false;
@@ -1644,11 +1724,25 @@ function thinkingOffForm(plan: Plan, before: number, owed: readonly Owed[]): Owe
       rowLeft = !endsWithResults(out);
       continue;
     }
-    const sentinel = item.entry.role === "user" && item.entry.text === CONTINUE_SENTINEL;
+    const isContinue = item.entry.role === "user" && item.entry.text === CONTINUE_SENTINEL;
+    const sentinel = isContinue && sentinels[continues++];
     if (!(rowLeft && sentinel)) out.push(item);
     rowLeft = false;
   }
   return out;
+}
+
+/**
+ * Whether each [CONTINUE] the requests up to turn `before` send, in order, is
+ * addInterruptedSentinel's after a partial row, which is request-only, and not AgentSession's
+ * [CONTINUE] row, a history row: each resume sends at most one, at its start (continueOf).
+ */
+function continueSentinels(plan: Plan, before: number): boolean[] {
+  return plan.turns
+    .slice(0, before + 1)
+    .map((turn) => continueOf(plan, turn.index))
+    .filter((kind) => kind != null)
+    .map((kind) => kind === "sentinel");
 }
 
 /**
@@ -1809,7 +1903,7 @@ function legacyEntries(plan: Plan): Entry[] {
   }));
   const user = withTag(legacy.user.text, itemTag(plan, legacy.user.sequence));
   return [
-    ...userEntries(plan.wire, { text: user, image: false }, false),
+    ...userEntries(plan.wire, { text: user, image: false }, null),
     ...stepEntries(plan.wire, first),
     ...result,
     ...stepEntries(plan.wire, second),
@@ -1871,7 +1965,7 @@ function deepRowEntries(plan: Plan): Entry[] {
   });
   const user = withTag(row.user.text, itemTag(plan, row.user.sequence));
   return [
-    ...userEntries(plan.wire, { text: user, image: false }, false),
+    ...userEntries(plan.wire, { text: user, image: false }, null),
     ...said("deep-before", DEEP_ROW.before),
     ...calls,
     ...results,
@@ -2107,17 +2201,16 @@ function endsWithResults(out: readonly Owed[]): boolean {
   return count != null && (noted || images === Number(count));
 }
 
-/** Both sides of a rebuild comparison. */
-const rebuildForm = (entries: readonly Entry[]): Entry[] => limitAppContext(entries);
-
 /**
  * Turn `index`'s start and its agent switch note, as owed. A turn its user row starts sends the
- * note right before that row, after the rows written before it, so the user's text comes last:
- * Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-09 (F5, Option A): "the agent switch
- * note goes before the switch turn's first user row (a fixed row, so L1 holds), restoring main's
- * order: note first, the user's text last." The note and that row meet, so each keeps blocks of
- * its own (decision 5). A resume writes no row, so its note follows its start: after the
- * [CONTINUE] row, else after the newest row.
+ * note right before that row, after the rows written before it and the turn's new MCP Apps context
+ * block, so the user's text comes last: Decision by Thomas Kosiewski (GitHub ThomasK33),
+ * 2026-12-09 (F5, Option A): "the agent switch note goes before the switch turn's first user row
+ * (a fixed row, so L1 holds), restoring main's order: note first, the user's text last." Main put
+ * the block before the newest user row first (insertRequestContextMessage), then the note right
+ * before that row (injectAgentTransition), so the block came before the note there too. The note
+ * and that row meet, so each keeps blocks of its own (decision 5). A resume writes no row, so its
+ * note follows its start: after the [CONTINUE] row and the block, else after the newest row.
  */
 function startOwed(plan: Plan, expected: Expected, index: number): Owed[] {
   const { start, switchNote } = expected.turns[index];
@@ -2125,7 +2218,11 @@ function startOwed(plan: Plan, expected: Expected, index: number): Owed[] {
   const startLabel = `turn ${index}'s start`;
   const noteLabel = `turn ${index}'s agent switch note`;
   const rowsBefore =
-    user == null ? start.length : start.length - userRowEntries(plan, index, user).length;
+    user == null
+      ? start.length
+      : start.length -
+        userRowEntries(plan, index, user).length +
+        contextRowEntries(plan.wire, contextBlockOf(plan, index)).length;
   return [
     ...model(start.slice(0, rowsBefore), startLabel),
     ...model(switchNote, noteLabel),
@@ -2134,9 +2231,9 @@ function startOwed(plan: Plan, expected: Expected, index: number): Owed[] {
 }
 
 /**
- * The owed side of the rebuild comparison before turn `before`: the owed conversation, then the
- * limits. The tool media of the first `mediaCut` go out as omission notes (toolMediaDroppedAt),
- * and thinkingOffForm drops the thinking such a request strips. User rows that meet, because a
+ * The owed side of the rebuild comparison before turn `before`: the owed conversation. The tool
+ * media of the first `mediaCut` go out as omission notes (toolMediaDroppedAt), and
+ * thinkingOffForm drops the thinking such a request strips. User rows that meet, because a
  * reply between them left nothing on its wire, stay as they are owed (a whitespace-only reply
  * leaves nothing either, its text leaving the request as an empty reply's does:
  * filterEmptyAssistantMessages, and stepEntries drops blank text; reading F6 Option A, pending
@@ -2149,13 +2246,7 @@ function startOwed(plan: Plan, expected: Expected, index: number): Owed[] {
  */
 function owedRebuildForm(plan: Plan, before: number, given: readonly Owed[], mediaCut = 0): Owed[] {
   const owed = mediaCut > 0 ? omitOwedMedia(plan.wire, given, mediaCut) : given;
-  // The limits drop and rewrite entries and thinkingOffForm drops some; each owed entry keeps
-  // its source through them.
-  return thinkingOffForm(
-    plan,
-    before,
-    owed.flatMap((item) => rebuildForm([item.entry]).map((entry) => ({ ...item, entry })))
-  );
+  return thinkingOffForm(plan, before, owed);
 }
 
 /** What turn N's rebuild owes after turn N-1's last request: that step's response, then turn N's start. */
@@ -2204,7 +2295,7 @@ export function checkPrefix(
     // From the turn after the one that dropped them, the last request already sends the notes.
     const cut = toolMediaDroppedAt(plan, index) === index ? owedSent.length : 0;
     const owed = owedRebuildForm(plan, index, owedSent, cut);
-    const actual = rebuildForm(entriesOf(plan.wire, first));
+    const actual = entriesOf(plan.wire, first);
     const verdict = compareEntries(`turn ${index}: sent`, law, actual, owed);
     if (verdict) return verdict;
   }
@@ -2244,7 +2335,7 @@ function deepRowSent(plan: Plan, expected: Expected, seenValues: Seen): Entry[] 
   const first = sentOf(seenValues, 0)[0];
   if (expected.deepRow.length === 0 || first == null) return [];
   const start = owedRebuildForm(plan, 0, model(expected.legacy, "the legacy turn")).length;
-  return rebuildForm(entriesOf(plan.wire, first)).slice(start, start + expected.deepRow.length);
+  return entriesOf(plan.wire, first).slice(start, start + expected.deepRow.length);
 }
 
 /** L3: the rebuild before turn N is the conversation the turns ran. */
@@ -2297,7 +2388,7 @@ export function checkConversation(
     const verdict = compareEntries(
       `turn ${index}: sent`,
       law,
-      rebuildForm(entriesOf(plan.wire, first)),
+      entriesOf(plan.wire, first),
       owedRebuildForm(
         plan,
         index,
@@ -2443,6 +2534,11 @@ export interface RowRecord {
   continueSent: boolean;
   /** The agent switch notes the row records (MuxMetadata.agentTransition), in order. */
   notes: string[];
+  /**
+   * Whether the row is a user row of [CONTINUE] alone, as AgentSession persists after a complete
+   * reply: a request that ends with it ends with the row, not with a [CONTINUE] after it.
+   */
+  continueRow: boolean;
 }
 
 /** A request's blocks in order, each with its role and its text, if any. */
@@ -2456,17 +2552,28 @@ function wireBlocks(wire: Wire, body: unknown): { role: string; text: unknown }[
 
 /**
  * Whether a request ends with [CONTINUE] right after its newest row: once the agent switch
- * notes that row records are set aside (injectAgentTransition puts them after its sentinel),
- * the request's last block is a user [CONTINUE] block.
+ * notes that row records and the MCP Apps context blocks are set aside (injectAgentTransition
+ * and a resume's new block, by Q10a Option A, pending the maintainer, go after its sentinel), the
+ * request's last block is a user [CONTINUE] block. AgentSession's persisted [CONTINUE] row is
+ * such a block of its own, so a [CONTINUE] after that row makes two.
  */
-function endsWithContinue(wire: Wire, body: unknown, notes: readonly string[]): boolean {
+function endsWithContinue(
+  wire: Wire,
+  body: unknown,
+  newest: RowRecord,
+  after: ReadonlySet<string>
+): boolean {
   const blocks = wireBlocks(wire, body);
   let end = blocks.length;
-  const isNote = (block: { role: string; text: unknown }) =>
-    block.role === "user" && typeof block.text === "string" && notes.includes(block.text);
-  while (end > 0 && isNote(blocks[end - 1])) end--;
-  const last = blocks.at(end - 1);
-  return end > 0 && last?.role === "user" && last.text === CONTINUE_SENTINEL;
+  const isAfter = (block: { role: string; text: unknown }) =>
+    block.role === "user" && typeof block.text === "string" && after.has(block.text);
+  while (end > 0 && isAfter(blocks[end - 1])) end--;
+  const count = newest.continueRow ? 2 : 1;
+  const tail = blocks.slice(0, end).slice(-count);
+  return (
+    tail.length === count &&
+    tail.every((block) => block.role === "user" && block.text === CONTINUE_SENTINEL)
+  );
 }
 
 /**
@@ -2480,6 +2587,7 @@ export function checkContinueRecord(plan: Plan, observations: readonly Observati
   const law = "a row records the [CONTINUE] a request sent after it";
   const seenValues = byCheckpoint(observations);
   const sentAfter = new Set<string>();
+  const contexts = plan.turns.flatMap((turn) => turn.appContext ?? []);
   for (const turn of plan.turns) {
     const label = `turn ${turn.index}`;
     // A build that throws ends the chat there; L5 judges it.
@@ -2490,7 +2598,11 @@ export function checkContinueRecord(plan: Plan, observations: readonly Observati
     const ends = seenValues.get(`${label}: request ends after`);
     const newest = records.find((row) => row.id === ends);
     const first = sentOf(seenValues, turn.index)[0];
-    if (newest != null && first != null && endsWithContinue(plan.wire, first, newest.notes)) {
+    if (
+      newest != null &&
+      first != null &&
+      endsWithContinue(plan.wire, first, newest, new Set([...newest.notes, ...contexts]))
+    ) {
       sentAfter.add(newest.id);
     }
     const wrong = records.find((row) => row.continueSent !== sentAfter.has(row.id));
@@ -2530,7 +2642,7 @@ export function checkDeepRow(
       ...model(expected.legacy, "the legacy turn"),
       ...model(expected.deepRow, "the deep row"),
     ]);
-    const actual = rebuildForm(entriesOf(plan.wire, first));
+    const actual = entriesOf(plan.wire, first);
     const verdict = compareEntries(
       `turn ${turn.index}: sent`,
       law,

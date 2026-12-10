@@ -243,6 +243,33 @@ describe("compaction input trim on the wire", () => {
     expect(text).not.toContain(hookText);
   });
 
+  test("counts a recorded MCP Apps context block, which the provider receives before its row", async () => {
+    // The block lives in the row's metadata (MuxMetadata.mcpAppContext) and is placed after the
+    // trim: uncounted, this history would fit (no trim) and the request would then grow past it.
+    const viewText = "z".repeat(40_000);
+    const history: MuxMessage[] = [
+      createMuxMessage("viewed-user", "user", "check the map", {
+        mcpAppContext: { before: viewText },
+      }),
+      createMuxMessage("viewed-answer", "assistant", "ok"),
+      ...toolTurn("a", 40_000),
+      HISTORY[HISTORY.length - 1],
+    ];
+    const withoutView = history.map((row) => {
+      if (row.metadata?.mcpAppContext === undefined) return row;
+      const { mcpAppContext: _view, ...metadata } = row.metadata;
+      return { ...row, metadata };
+    });
+    const budget = 14_000;
+    const untrimmed = JSON.stringify((await assemble("openai", budget, withoutView)).messages);
+    expect(untrimmed).not.toContain("Compaction input trimmed");
+
+    const text = JSON.stringify((await assemble("openai", budget, history)).messages);
+    expect(text).not.toContain("check the map");
+    expect(text).toContain("read a");
+    expect(text).not.toContain(viewText);
+  });
+
   test("sizes the redacted projection: provider-invisible output does not trigger a trim", async () => {
     // Most of this result is ui_only data, which applyToolOutputRedaction removes before send.
     const uiOnlyTurn: MuxMessage[] = [

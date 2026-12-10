@@ -1438,6 +1438,14 @@ function sendUserRowId(preparation: PreparationAttempt | undefined): string | un
 }
 
 /**
+ * StreamMessageOptions.resumesTurn: only a send's own preparation starts a new message. A resume,
+ * and each retry of a request (they pass no preparation), sends rows that already went out.
+ */
+function resumesTurn(preparation: PreparationAttempt | undefined): boolean {
+  return preparation?.intent !== "send";
+}
+
+/**
  * The model the Stop hooks see, in the form tool events use: the raw provider-qualified string
  * the turn streamed with (gateway prefixes kept), so one guard matches both events. After a
  * refusal fallback only the stream-end payload names the model that answered (Codex
@@ -9281,6 +9289,7 @@ export class AgentSession {
         withAdmissionCurrent,
         stopFence,
         messages: requestMessages,
+        resumesTurn: resumesTurn(preparation),
         workspaceId: this.workspaceId,
         modelString,
         abortSignal,

@@ -8,7 +8,7 @@
  * StreamManager persists that the rebuild reads back (StepApply's tool results and
  * thinking-replay receipts, the history reader's row check), and the [CONTINUE] a request ends
  * with after a partial row: the sentinel (`addInterruptedSentinel`) and its record
- * (`recordSentContinue`).
+ * (`recordRequestRows`, `recordSentContinue`).
  *
  * ```ts
  * turn 0 sends [user, assistant(step 0), results, assistant(step 1), results] // last request
@@ -84,14 +84,15 @@
  * tool, a result of `undefined`, deep JSON, binary and ANSI bytes, lookalike tags, attachments,
  * task_await polls, a result shaped like the removed image tools', a native web search that
  * answers, fails, or is deferred past a parallel client call),
- * thinking signed, unsigned and redacted, text before and after calls, and each way a turn ends:
- * an answer, a Stop (in the answer, or while one of the last tool step's calls runs, after the
- * ones before it returned), a provider 500, 529 or 400; the next turn is a new message or a
- * resume. Each turn runs under the exec or the plan agent: once the model has a reply, a request
- * under another agent than the conversation's (the newest reply's, or the newest note's after
- * it) sends injectAgentTransition's note right before the user row the turn starts with
- * (decision F5), or on a resume right after the newest row it sends, with the plan file the plan
- * agent wrote on a plan handoff, and every later request owes that note where the switch sent
+ * thinking signed, unsigned and redacted, text before and after calls, MCP Apps context that a view
+ * opens, updates or closes before any turn (a resume and a retry included), and each way a turn
+ * ends: an answer, a Stop (in the answer, or while one of the last tool step's calls runs, after
+ * the ones before it returned), a provider 500, 529 or 400; the next turn is a new message or a
+ * resume (of an answer too). Each turn runs under the exec or the plan agent: once the model has a
+ * reply, a request under another agent than the conversation's (the newest reply's, or the newest
+ * note's after it) sends injectAgentTransition's note right before the user row the turn starts
+ * with (decision F5), or on a resume right after the newest row it sends, with the plan file the
+ * plan agent wrote on a plan handoff, and every later request owes that note where the switch sent
  * it, though the plan file and the agent change later and the switch turn may leave no reply
  * row. Rows other
  * writers add come between the turns as a workspace writes them: Token Budget's item-ID tags and
@@ -152,8 +153,8 @@
  * Limits: the system prompt and tools sections (other code and other oracles); compaction and a
  * new context, which start cold on purpose (promptCachePrefixMonitor.ts:183); the `images`
  * option at a step boundary (Anthropic's own rule); L2's exception for a thinking-strip receipt
- * the turn writes is not generated (no generated turn changes its thinking or tool set). Classes
- * 10 and 12 are decided and fixed in later changes; until then each is one limit
+ * the turn writes is not generated (no generated turn changes its thinking or tool set). Class
+ * 12 is decided and fixed in a later change; until then it is one limit
  * function in requestPrefixParityModel.ts, worded about what the code does, applied to both
  * sides of each comparison. Two class 1 limits are decided as limits (D2, D3):
  * - limitOpenDeferredSearch: a turn that ends while a deferred native web search is open (a
@@ -166,6 +167,7 @@
  *   For an untitled result the code does what main does: beside a client call, the next step
  *   fails to build within the turn, so no request sends the result, and the rebuild sends the
  *   search as a client tool call and result.
+ * Two MCP Apps placements wait for the maintainer (Q10a, Q10b, in L1's limits).
  */
 
 import { oracleProperty, type Observation } from "@tanstack/oracles";
@@ -180,11 +182,15 @@ import {
   checkNoThrow,
   checkPrefix,
   checkReload,
+  contextBlockOf,
   expectedOf,
   holdsReplyRow,
+  leftPartialRow,
+  stoppedEmpty,
   overBound,
   INTERRUPTED_TOOL_RESULT,
   PAYLOAD_REJECTION,
+  newestSentContext,
   REJECTED_INPUT_KINDS,
   resolveChat,
   sendableReply,
@@ -221,7 +227,7 @@ const DECISIONS = [
   `${DECISION}: (7) deep JSON tool output is normalized at persistence to the depth-bounded form the turn sent.`,
   `${DECISION}: (8) an MCP part with a NUL goes through one redaction order on both paths.`,
   `${DECISION}: (9) whitespace-only text in a non-final step is stripped in-turn too.`,
-  `${DECISION}: (10) MCP Apps context stays on the user row it first rode on.`,
+  `${DECISION}: (10) MCP Apps context: keep the block on the user row it first rode on (record where, re-attach there, still request-only), so later turns repeat it.`,
   `${DECISION}: (11) an agent-message label the model echoes is relabeled quoted to self in-turn too.`,
   `${DECISION}: (12) OpenAI item_reference and inline items count as the same rendered tokens.`,
   `${DECISION_Q}: (Q1) a tool input Xum rejected (nested too deep) goes out as \`{}\` in-turn and on rebuild, and its result carries the rejection text (D4 extended to inputs, Option A).`,
@@ -237,10 +243,16 @@ const DECISIONS = [
 const SCOPE =
   "The system prompt and tools sections, compaction and a new context (cold on purpose, promptCachePrefixMonitor.ts:183) and the `images` option at a step boundary are out of scope.";
 const CLASS_LIMITS =
-  "Until their changes land, both sides of each comparison pass through one limit function per class (requestPrefixParityModel.ts): turnRequestBuilder inserts MCP Apps context before the newest user row on every request (class 10); in-turn OpenAI requests name earlier items by item_reference (class 12, read as the item it names). Decided limit D2 (limitOpenDeferredSearch): a turn that ends while a deferred native web search is open (a provider error on the request after its step, or a Stop before its result) sent the open server_tool_use, which the rebuild drops, because any content after the tool results while it is open is a 400.";
+  "Until their changes land, both sides of each comparison pass through one limit function per class (requestPrefixParityModel.ts): in-turn OpenAI requests name earlier items by item_reference (class 12, read as the item it names). Decided limit D2 (limitOpenDeferredSearch): a turn that ends while a deferred native web search is open (a provider error on the request after its step, or a Stop before its result) sent the open server_tool_use, which the rebuild drops, because any content after the tool results while it is open is a 400.";
+/** An MCP Apps placement no approved law makes: a resume's block beside its [CONTINUE]. */
+const Q10A =
+  "Q10a Option A, pending the maintainer: a resume's new MCP Apps context block goes after the [CONTINUE] the resume adds (addInterruptedSentinel's sentinel, or AgentSession's row, which no request sent before).";
 const EXCEPTIONS = `Exceptions, each one predicate in requestPrefixParityModel.ts over the owed entries, applied to the owed side alone so a rebuild that keeps what it excepts still fails. A request with thinking off on a model that binds thinking to its prefix replays no thinking of history (thinkingTurnedOff: messagePipeline.ts's anthropicThinkingReplay picks "strip" for it, #5086; ${DECISION_Q}, Q3 a). It is generated as a final wake that turns thinking off after Anthropic turns that thought, on Claude Sonnet 5.5, which binds and offers off; where a reply thinks alone, the request with thinking off drops its row or message, so the rows around it meet as after an empty reply (each keeps its blocks, decision 5) and no [CONTINUE] follows a partial row of thinking alone, neither at a resume with thinking off nor where an earlier resume sent one (thinkingOffForm; F8c Option A, pending the maintainer). AgentSession builds every request from a 413 "request too large" until a turn completes with dropToolMedia (toolMediaRetryInput), which sends each tool attachment of the history as an omission note (toolMediaDroppedAt: extractToolMediaAsUserMessagesFromModelMessages; ${DECISION_Q}, Q3 b): the images of a tool-media row become one note after its "[Attached N ...]" text, a block of its own that a user text after them does not join (decision 5), a tool result's images one note at its end, and the user's own images stay. Every later rebuild owes the same notes for the media of the turns before the newest such turn, and the media of that turn and later ones as they went out.`;
 const NOT_GENERATED =
   "Not generated: a web search result block without the fields the Anthropic provider's replay schema requires, or with a null title, which the API rejects with a 400 (decision D3, widened 2026-12-09; such a result is stored as a client tool part, isReplayableWebSearchResult; real reach 0 of 215). Not generated: a thinking-strip receipt written within a turn (L2's exception), a tool set that changes between turns, a thinking level that changes other than at the final wake (thinking turned back on after an off turn, a switch on OpenAI or on a model that does not bind thinking), provider-side compaction, an OpenAI request without server-side storage.";
+/** An MCP Apps placement no approved law makes: a view reopened with the newest block's text. */
+const Q10B =
+  "Q10b Option A, pending the maintainer: a view that closed and reopened with the text of the newest block the conversation sent adds no block.";
 
 // ---------------------------------------------------------------------------------------------
 // States: the rebuild points and the bug classes, each entered by a constructed history.
@@ -320,12 +332,27 @@ const mediaBefore = (plan: Plan, index: number) =>
     );
 /** A turn whose Stop came while its last tool step's calls ran (ChatHistory.stopInTools). */
 const stoppedInTools = (turn: PlanTurn) => (turn.partial?.calls.length ?? 0) > 0;
+/** A resume or retry that adds an MCP Apps context block after rows that already went out. */
+const changedAtResume = (plan: Plan, turn: PlanTurn) =>
+  turn.user == null && contextBlockOf(plan, turn.index) != null;
+/** A retry: the turn before it failed and left no row the resume continues. */
+const isRetryOf = (plan: Plan, previous: PlanTurn) =>
+  previous.end.kind === "error" && !leftPartialRow(plan, previous.index + 1);
 
 const STATES = {
   "a message after an answer": (plan: Plan) =>
-    after(plan, (previous, turn) => previous.end.kind === "answer" && turn.steps.length > 0),
+    after(
+      plan,
+      (previous, turn) =>
+        previous.end.kind === "answer" && turn.start === "message" && turn.steps.length > 0
+    ),
+  "a resume after an answer": (plan: Plan) =>
+    after(plan, (previous, turn) => previous.end.kind === "answer" && turn.start === "resume"),
   "a resume after Stop": (plan: Plan) =>
     after(plan, (previous, turn) => previous.end.kind === "stop" && turn.start === "resume"),
+  // The row stays empty and not partial: AgentSession persists a [CONTINUE] row after it.
+  "a resume after a Stop that committed nothing": (plan: Plan) =>
+    after(plan, (previous, turn) => stoppedEmpty(previous) && turn.start === "resume"),
   "a message after Stop": (plan: Plan) =>
     after(plan, (previous, turn) => previous.end.kind === "stop" && turn.start === "message"),
   "a resume after a Stop while calls ran": (plan: Plan) =>
@@ -447,21 +474,106 @@ const STATES = {
     ),
   "a user row of whitespace and an image": (plan: Plan) =>
     plan.turns.some((turn) => turn.user?.image === true && turn.user.text?.trim() === ""),
-  "MCP Apps context": (plan: Plan) => plan.appContext,
-  // No text for the block to join: it goes out as a text of its own before the image.
-  "MCP Apps context before a user row of an image alone": (plan: Plan) =>
-    plan.appContext && plan.turns.some((turn) => turn.user != null && turn.user.text == null),
-  // A late row before that user row: the block joins the end of the late row's text.
+  "MCP Apps context": (plan: Plan) => plan.turns.some((turn) => turn.appContext != null),
+  "a changed MCP Apps context": (plan: Plan) =>
+    plan.turns.filter((turn) => turn.user != null && contextBlockOf(plan, turn.index) != null)
+      .length > 1,
+  // A late row before that user row: the block meets the late row too.
   "MCP Apps context before a user row of an image alone after a late row": (plan: Plan) =>
-    plan.appContext &&
     after(
       plan,
-      (previous, turn) => previous.late.length > 0 && turn.user != null && turn.user.text == null
+      (previous, turn) =>
+        previous.late.length > 0 &&
+        turn.user != null &&
+        turn.user.text == null &&
+        contextBlockOf(plan, turn.index) != null
     ),
-  // insertRequestContextMessage puts it before the user row a partial assistant row answers.
+  // A resume after Stop sends the context the stopped turn's rows went out with.
   "MCP Apps context at a resume after Stop": (plan: Plan) =>
-    plan.appContext &&
-    after(plan, (previous, turn) => previous.end.kind === "stop" && turn.start === "resume"),
+    after(
+      plan,
+      (previous, turn) =>
+        previous.end.kind === "stop" && turn.start === "resume" && turn.appContext != null
+    ),
+  "a changed MCP Apps context at a retry": (plan: Plan) =>
+    after(
+      plan,
+      (previous, turn) =>
+        changedAtResume(plan, turn) &&
+        isRetryOf(plan, previous) &&
+        newestSentContext(plan, turn.index) != null
+    ),
+  "an MCP Apps context that first appears at a retry": (plan: Plan) =>
+    after(
+      plan,
+      (previous, turn) =>
+        changedAtResume(plan, turn) &&
+        isRetryOf(plan, previous) &&
+        newestSentContext(plan, turn.index) == null
+    ),
+  "a changed MCP Apps context at a retry of a resume": (plan: Plan) =>
+    after(
+      plan,
+      (previous, turn) =>
+        changedAtResume(plan, turn) && isRetryOf(plan, previous) && previous.start === "resume"
+    ),
+  "a changed MCP Apps context at a resume": (plan: Plan) =>
+    plan.turns.some((turn) => changedAtResume(plan, turn) && leftPartialRow(plan, turn.index)),
+  "an MCP Apps context at a resume after an answer": (plan: Plan) =>
+    after(plan, (previous, turn) => changedAtResume(plan, turn) && previous.end.kind === "answer"),
+  // The block goes before the image, as before a row's text.
+  "an MCP Apps context block on a user row of an image alone": (plan: Plan) =>
+    plan.turns.some((turn) => turn.user?.text === null && contextBlockOf(plan, turn.index) != null),
+  "a closed MCP Apps view": (plan: Plan) =>
+    after(plan, (previous, turn) => previous.appContext != null && turn.appContext == null),
+  "an MCP Apps context that repeats a block already sent": (plan: Plan) =>
+    after(
+      plan,
+      (previous, turn) =>
+        turn.appContext != null &&
+        turn.appContext !== previous.appContext &&
+        contextBlockOf(plan, turn.index) == null
+    ),
+  // A note and a block at one user row: the block that rides on it, the note, then the row (F5).
+  "an agent switch at a message that adds an MCP Apps context": (plan: Plan) =>
+    after(
+      plan,
+      (previous, turn) =>
+        turn.user != null &&
+        contextBlockOf(plan, turn.index) != null &&
+        turn.agent !== previous.agent &&
+        repliedBefore(plan, turn.index)
+    ),
+  // A note and a block at one row: the turn's start (its block), then its note.
+  "an agent switch at a resume that adds an MCP Apps context": (plan: Plan) =>
+    after(
+      plan,
+      (previous, turn) =>
+        changedAtResume(plan, turn) &&
+        turn.agent !== previous.agent &&
+        repliedBefore(plan, turn.index)
+    ),
+  // The retried row already went out with the resume's block: the note goes after it.
+  "an agent switch at a retry after a resume added an MCP Apps context": (plan: Plan) =>
+    plan.turns.some(
+      (turn, index) =>
+        index > 1 &&
+        isRetryOf(plan, plan.turns[index - 1]) &&
+        changedAtResume(plan, plan.turns[index - 1]) &&
+        turn.agent !== plan.turns[index - 1].agent &&
+        repliedBefore(plan, index)
+    ),
+  // The retried row already went out with the resume's note: the block goes after it.
+  "an MCP Apps context at a retry after a resume switched agents": (plan: Plan) =>
+    plan.turns.some(
+      (turn, index) =>
+        index > 1 &&
+        changedAtResume(plan, turn) &&
+        isRetryOf(plan, plan.turns[index - 1]) &&
+        plan.turns[index - 1].user == null &&
+        plan.turns[index - 1].agent !== plan.turns[index - 2].agent &&
+        repliedBefore(plan, index - 1)
+    ),
   "an agent-message label in the model's text": (plan: Plan) =>
     allSteps(plan).some((step) => step.text?.includes(QUOTED_AGENT_LABEL) === true),
   "Token Budget item-ID tags": (plan: Plan) => plan.tagIds,
@@ -660,6 +772,32 @@ const STATES = {
         thinksAlone(previous.partial) &&
         previous.steps.at(-1)?.calls.some((call) => call.kind === "attach_file") === true
     ),
+  // AgentSession's [CONTINUE] row after a complete reply is a history row, not the sentinel after
+  // a partial one: it stays when the request drops the reply of thinking alone before it.
+  "thinking turned off after a resume of a reply of thinking alone": (plan: Plan) =>
+    turnsThinkingOff(plan) &&
+    after(plan, (previous, turn) => {
+      const reply = previous.steps.at(-1);
+      return (
+        turn.start === "resume" &&
+        previous.end.kind === "answer" &&
+        reply != null &&
+        thinksAlone(reply)
+      );
+    }),
+  // The resume's new block is recorded on the partial row, which a request with thinking off
+  // drops: the block still goes out.
+  "thinking turned off after a resume added an MCP Apps context after a partial row of thinking alone":
+    (plan: Plan) =>
+      turnsThinkingOff(plan) &&
+      after(
+        plan,
+        (previous, turn) =>
+          changedAtResume(plan, turn) &&
+          previous.steps.length === 0 &&
+          previous.partial != null &&
+          thinksAlone(previous.partial)
+      ),
   "thinking turned off after thinking went out": (plan: Plan) =>
     turnsThinkingOff(plan) &&
     allSteps(plan).some((step) => step.reasoning === "signed" || step.reasoning === "redacted"),
@@ -703,6 +841,7 @@ const turn = (shape: Partial<TurnHistory> = {}): TurnHistory => ({
   final: { reasoning: "none", answer: "text" },
   end: "answer",
   next: "message",
+  view: "same",
   ...shape,
 });
 /** A chat on the generated history's wire and thinking, unless `shape` says otherwise. */
@@ -1028,23 +1167,161 @@ const CONSTRUCTED: readonly Construction[] = [
   {
     name: "MCP Apps context",
     enters: ["MCP Apps context"],
-    build: (generated) => chat(generated, { appContext: true, turns: [turn(), turn()] }),
+    build: (generated) =>
+      chat(generated, { appContext: true, turns: [turn({ view: "zoom3" }), turn()] }),
+  },
+  {
+    name: "a changed MCP Apps context",
+    enters: ["MCP Apps context", "a changed MCP Apps context"],
+    build: (generated) =>
+      chat(generated, {
+        appContext: true,
+        turns: [turn({ view: "zoom3" }), turn({ view: "zoom4" })],
+      }),
+  },
+  {
+    // The failed turn leaves no row, so its user row and the next one meet (class 5).
+    name: "a changed MCP Apps context after a 400 before any output",
+    enters: ["MCP Apps context", "a changed MCP Apps context", "an empty reply then a user row"],
+    build: (generated) =>
+      chat(generated, {
+        appContext: true,
+        turns: [
+          turn({ steps: [], end: "error400", next: "message", view: "zoom3" }),
+          turn({ view: "zoom4" }),
+        ],
+      }),
+  },
+  {
+    // The user row already went out with the old block: the new one goes after it.
+    name: "a changed MCP Apps context at a retry after a 500 before any output",
+    enters: ["MCP Apps context", "a changed MCP Apps context at a retry"],
+    build: (generated) =>
+      chat(generated, {
+        appContext: true,
+        turns: [
+          turn({ steps: [], end: "error500", next: "resume", view: "zoom3" }),
+          turn({ view: "zoom4" }),
+        ],
+      }),
+  },
+  {
+    // The retried row went out with the context but no block of its own: the new block still
+    // goes after it.
+    name: "a changed MCP Apps context at a retry of a row without a block",
+    enters: ["MCP Apps context", "a changed MCP Apps context at a retry"],
+    build: (generated) =>
+      chat(generated, {
+        appContext: true,
+        turns: [
+          turn({ view: "zoom3" }),
+          turn({ steps: [], end: "error400", next: "resume" }),
+          turn({ view: "zoom4" }),
+        ],
+      }),
+  },
+  {
+    // The row went out with no context at all; the retry still keeps its bytes.
+    name: "an MCP Apps context that first appears at a retry",
+    enters: ["MCP Apps context", "an MCP Apps context that first appears at a retry"],
+    build: (generated) =>
+      chat(generated, {
+        appContext: true,
+        turns: [turn({ steps: [], end: "error500", next: "resume" }), turn({ view: "zoom3" })],
+      }),
+  },
+  {
+    // The stopped reply goes out with the resume: the new block goes after its [CONTINUE] row
+    // (Q10a Option A, pending the maintainer).
+    name: "a changed MCP Apps context at a resume after Stop",
+    enters: ["MCP Apps context", "a changed MCP Apps context at a resume", "a resume after Stop"],
+    build: (generated) =>
+      chat(generated, {
+        appContext: true,
+        turns: [turn({ end: "stop", next: "resume", view: "zoom3" }), turn({ view: "zoom4" })],
+      }),
+  },
+  {
+    // The resume sent the [CONTINUE] sentinel; the retry keeps it and adds the block after it.
+    name: "an MCP Apps context at a retry of a resume after Stop",
+    enters: [
+      "MCP Apps context",
+      "an MCP Apps context that first appears at a retry",
+      "a changed MCP Apps context at a retry of a resume",
+    ],
+    build: (generated) =>
+      chat(generated, {
+        appContext: true,
+        turns: [
+          turn({ end: "stop", next: "resume" }),
+          turn({ steps: [], end: "error500", next: "resume" }),
+          turn({ view: "zoom4" }),
+        ],
+      }),
+  },
+  {
+    name: "a changed MCP Apps context at each resume and retry after Stop",
+    enters: [
+      "MCP Apps context",
+      "a changed MCP Apps context at a resume",
+      "a changed MCP Apps context at a retry",
+      "a changed MCP Apps context at a retry of a resume",
+    ],
+    build: (generated) =>
+      chat(generated, {
+        appContext: true,
+        turns: [
+          turn({ end: "stop", next: "resume", view: "zoom3" }),
+          turn({ steps: [], end: "error500", next: "resume", view: "zoom4" }),
+          turn({ view: "zoom3" }),
+        ],
+      }),
+  },
+  {
+    // AgentSession adds a [CONTINUE] row after the complete reply; the block goes after it (Q10a
+    // Option A, pending the maintainer).
+    name: "an MCP Apps context at a resume after an answer",
+    enters: [
+      "MCP Apps context",
+      "an MCP Apps context at a resume after an answer",
+      "a resume after an answer",
+    ],
+    build: (generated) =>
+      chat(generated, {
+        appContext: true,
+        turns: [turn({ next: "resume", view: "zoom3" }), turn({ view: "zoom4" })],
+      }),
+  },
+  {
+    // Closed, the rows keep the blocks they sent; reopened with the text sent last, it adds none
+    // (Q10b Option A, pending the maintainer).
+    name: "an MCP Apps view closes and reopens as sent",
+    enters: [
+      "MCP Apps context",
+      "a closed MCP Apps view",
+      "an MCP Apps context that repeats a block already sent",
+    ],
+    build: (generated) =>
+      chat(generated, {
+        appContext: true,
+        turns: [turn({ view: "zoom3" }), turn({ view: "close" }), turn({ view: "zoom3" })],
+      }),
   },
   {
     name: "MCP Apps context before user rows of an image alone, on Anthropic",
-    enters: ["MCP Apps context", "MCP Apps context before a user row of an image alone"],
+    enters: ["MCP Apps context", "an MCP Apps context block on a user row of an image alone"],
     build: (generated) =>
       chat(generated, {
         wire: "anthropic",
         appContext: true,
-        turns: [turn({ image: "alone" }), turn({ image: "alone" })],
+        turns: [turn({ image: "alone", view: "zoom3" }), turn({ image: "alone", view: "zoom4" })],
       }),
   },
   {
     name: "MCP Apps context before a tagged user row of an image alone, on OpenAI",
     enters: [
       "MCP Apps context",
-      "MCP Apps context before a user row of an image alone",
+      "an MCP Apps context block on a user row of an image alone",
       "a tagged user row of an image alone",
     ],
     build: (generated) =>
@@ -1052,29 +1329,145 @@ const CONSTRUCTED: readonly Construction[] = [
         wire: "openai",
         appContext: true,
         tagIds: true,
-        turns: [turn(), turn({ image: "alone" })],
+        turns: [turn({ view: "zoom3" }), turn({ image: "alone", view: "zoom4" })],
       }),
   },
   {
-    // turnRequestBuilder puts the block before the image, after the late row: one text.
+    // The block rides on the image row, right after the late row: a block of its own.
     name: "MCP Apps context before a user row of an image alone after a late row, on Anthropic",
     enters: [
       "MCP Apps context",
-      "MCP Apps context before a user row of an image alone",
+      "an MCP Apps context block on a user row of an image alone",
       "MCP Apps context before a user row of an image alone after a late row",
     ],
     build: (generated) =>
       chat(generated, {
         wire: "anthropic",
         appContext: true,
-        turns: [turn({ late: 1 }), turn({ image: "alone" })],
+        turns: [turn({ late: 1, view: "zoom3" }), turn({ image: "alone", view: "zoom4" })],
+      }),
+  },
+  {
+    // Each block goes before its image: the first, then the changed one.
+    name: "MCP Apps context on user rows of an image alone",
+    enters: [
+      "MCP Apps context",
+      "a changed MCP Apps context",
+      "an MCP Apps context block on a user row of an image alone",
+      "a tagged user row of an image alone",
+    ],
+    build: (generated) =>
+      chat(generated, {
+        appContext: true,
+        tagIds: true,
+        turns: [turn({ image: "alone", view: "zoom3" }), turn({ image: "alone", view: "zoom4" })],
       }),
   },
   {
     name: "MCP Apps context, a Stop after a step, then resume",
     enters: ["MCP Apps context", "MCP Apps context at a resume after Stop", "a resume after Stop"],
     build: (generated) =>
-      chat(generated, { appContext: true, turns: [turn({ end: "stop", next: "resume" })] }),
+      chat(generated, {
+        appContext: true,
+        turns: [turn({ end: "stop", next: "resume", view: "zoom3" })],
+      }),
+  },
+  {
+    // The switch turn's user row carries the new block; the note goes between them (F5).
+    name: "an agent switch at a message that changes the MCP Apps context",
+    enters: [
+      "MCP Apps context",
+      "a changed MCP Apps context",
+      "an agent switch at a message that adds an MCP Apps context",
+      "a turn after an agent switch",
+    ],
+    build: (generated) =>
+      chat(generated, {
+        appContext: true,
+        turns: [
+          turn({ view: "zoom3" }),
+          turn({ agent: "plan", view: "zoom4" }),
+          turn({ agent: "plan" }),
+        ],
+      }),
+  },
+  {
+    // One request adds both at the stopped reply: its [CONTINUE] sentinel, the block (Q10a
+    // Option A, pending the maintainer), the note.
+    name: "an agent switch at a resume that changes the MCP Apps context",
+    enters: [
+      "MCP Apps context",
+      "a changed MCP Apps context at a resume",
+      "an agent switch at a resume that adds an MCP Apps context",
+    ],
+    build: (generated) =>
+      chat(generated, {
+        appContext: true,
+        turns: [
+          turn({ end: "stop", next: "resume", view: "zoom3" }),
+          turn({ agent: "plan", view: "zoom4" }),
+          turn({ agent: "plan" }),
+        ],
+      }),
+  },
+  {
+    // The resume sent its block after the [CONTINUE] sentinel (Q10a Option A, pending the
+    // maintainer); the retry's note goes after it.
+    name: "an agent switch at a retry of a resume that changed the MCP Apps context",
+    enters: [
+      "MCP Apps context",
+      "a changed MCP Apps context at a resume",
+      "an agent switch at a retry after a resume added an MCP Apps context",
+    ],
+    build: (generated) =>
+      chat(generated, {
+        appContext: true,
+        turns: [
+          turn({ end: "stop", next: "resume", view: "zoom3" }),
+          turn({ steps: [], end: "error500", next: "resume", view: "zoom4" }),
+          turn({ agent: "plan" }),
+        ],
+      }),
+  },
+  {
+    // The resume sent its note after the [CONTINUE] sentinel; the retry's block goes after it.
+    name: "a changed MCP Apps context at a retry of a resume that switched agents",
+    enters: [
+      "MCP Apps context",
+      "a changed MCP Apps context at a retry of a resume",
+      "an MCP Apps context at a retry after a resume switched agents",
+    ],
+    build: (generated) =>
+      chat(generated, {
+        appContext: true,
+        turns: [
+          turn({ end: "stop", next: "resume", view: "zoom3" }),
+          turn({ agent: "plan", steps: [], end: "error500", next: "resume" }),
+          turn({ agent: "plan", view: "zoom4" }),
+        ],
+      }),
+  },
+  {
+    // Token Budget tags count the [CONTINUE] row's sequence before the next user row's.
+    name: "a Stop before any content, then resume",
+    enters: [
+      "a resume after Stop",
+      "a resume after a Stop that committed nothing",
+      "Token Budget item-ID tags",
+    ],
+    build: (generated) =>
+      chat(generated, {
+        tagIds: true,
+        turns: [
+          turn({
+            steps: [],
+            final: { reasoning: "none", answer: "whitespace" },
+            end: "stop",
+            next: "resume",
+          }),
+          turn(),
+        ],
+      }),
   },
   {
     name: "the model writes an agent-message tag",
@@ -1891,6 +2284,54 @@ const CONSTRUCTED: readonly Construction[] = [
       }),
   },
   {
+    name: "a reply of thinking alone, a resume, then thinking off",
+    enters: [
+      "thinking turned off after a reply of thinking alone",
+      "thinking turned off after a resume of a reply of thinking alone",
+      "a resume after an answer",
+    ],
+    build: (generated) =>
+      chat(generated, {
+        wire: "anthropic",
+        thinking: true,
+        finalThinkingOff: true,
+        turns: [
+          turn({
+            steps: [],
+            final: { reasoning: "signed", answer: "none" },
+            end: "answer",
+            next: "resume",
+          }),
+        ],
+      }),
+  },
+  {
+    name: "a Stop in thinking alone, a resume that changes the MCP Apps context, then thinking off",
+    enters: [
+      "thinking turned off after a reply of thinking alone",
+      "thinking turned off after a resume added an MCP Apps context after a partial row of thinking alone",
+      "a changed MCP Apps context at a resume",
+      "a resume after Stop",
+    ],
+    build: (generated) =>
+      chat(generated, {
+        wire: "anthropic",
+        thinking: true,
+        finalThinkingOff: true,
+        appContext: true,
+        turns: [
+          turn({
+            steps: [],
+            final: { reasoning: "signed", answer: "none" },
+            end: "stop",
+            next: "resume",
+            view: "zoom3",
+          }),
+          turn({ view: "zoom4" }),
+        ],
+      }),
+  },
+  {
     name: "a Stop in a reply of thinking alone, then a resume with thinking off",
     enters: ["thinking turned off after a reply of thinking alone", "a resume after Stop"],
     build: (generated) =>
@@ -2018,8 +2459,9 @@ oracleProperty({
     "src/node/services/messagePipeline.ts#convertMessagesForProvider",
     "src/node/services/turnContextAssembler.ts#prepareProviderRequestMessages",
     "src/node/services/turnContextAssembler.ts#buildRequestMessages",
-    "src/node/services/turnContextAssembler.ts#insertRequestContextMessage",
+    "src/node/services/turnContextAssembler.ts#placeRequestContext",
     "src/node/services/turnContextAssembler.ts#recordSentContinue",
+    "src/node/services/turnContextAssembler.ts#recordRequestRows",
     "src/browser/utils/messages/modelMessageTransform.ts#addInterruptedSentinel",
     "src/browser/utils/messages/modelMessageTransform.ts#isPartialAssistant",
     "src/node/services/turnEngine/StepPreparation.ts#transformStepMessages",
@@ -2057,6 +2499,7 @@ oracleProperty({
     "src/browser/utils/messages/modelMessageTransform.ts#callsAwaitingResults",
     "src/browser/utils/messages/applyToolOutputRedaction.ts#redactToolOutputsForModel",
     "src/browser/utils/messages/modelMessageTransform.ts#injectAgentTransition",
+    "src/browser/utils/messages/modelMessageTransform.ts#rowsSentAfter",
     "src/browser/utils/messages/modelMessageTransform.ts#agentTransitionNote",
     "src/browser/utils/messages/modelMessageTransform.ts#filterEmptyAssistantMessages",
     "src/common/utils/tools/toolPayloadDepth.ts#boundToolPayloadDepth",
@@ -2068,7 +2511,7 @@ oracleProperty({
     statement:
       'For every chat and every rebuild point (next user message, resume after Stop, reload, retry after a provider error), the first request rebuilt from chat.jsonl starts with the bytes of the last request the turn sent plus that step\'s response (after a short fixed normalization list: cache-marker positions, Anthropic `caller: {type:"direct"}`, and the OpenAI reference form per D12), and then adds only new content.',
     authority: `anthropicThinkingReplay.ts:89; providerOutputSanitization.ts:129-130; promptCachePrefix.inTurnVsRebuild.test.ts:372-373; internalToolResultFields.ts:48-50; mcpModelOutput.ts:68-72; messagePipeline.ts:221-227. ${DECISIONS}`,
-    limits: `${SCOPE} ${CLASS_LIMITS} Its domain excludes a row an older build wrote with a tool payload deeper than MAX_TOOL_PAYLOAD_JSON_DEPTH: every rebuild sends the rejection text in that payload's place, not the bytes that build sent, and L6 covers it (${DECISION}, D4). A turn's new content is its last response, a result for each call a Stop left running (the failed result INTERRUPTED_TOOL_RESULT, ${DECISION_Q}, Q3c) beside the result of each call of that step that returned before it (owed by the call it answers: no request carried it, and what a tool's result looks like is the tool's) and the row of their media, and the rows that start the next turn: its user row, or the [CONTINUE] row a resume adds after a row StreamManager left partial. ${EXCEPTIONS} ${NOT_GENERATED}`,
+    limits: `${SCOPE} ${CLASS_LIMITS} Its domain excludes a row an older build wrote with a tool payload deeper than MAX_TOOL_PAYLOAD_JSON_DEPTH: every rebuild sends the rejection text in that payload's place, not the bytes that build sent, and L6 covers it (${DECISION}, D4). A turn's new content is its last response, a result for each call a Stop left running (the failed result INTERRUPTED_TOOL_RESULT, ${DECISION_Q}, Q3c) beside the result of each call of that step that returned before it (owed by the call it answers: no request carried it, and what a tool's result looks like is the tool's) and the row of their media, and the rows that start the next turn: its user row, or the [CONTINUE] row a resume adds (AgentSession's after a complete reply, addInterruptedSentinel's after a row StreamManager left partial), and the turn's new MCP Apps context block. Decision 10 keeps a block on the user row it first rode on, so a context the view left unchanged adds none. By L1, a block a request adds where its rows already went out (a retry of a user row, a resume after a reply, a retry of a resume) goes after the bytes the last request sent, and every later rebuild repeats it there. ${Q10A} ${Q10B} ${EXCEPTIONS} ${NOT_GENERATED}`,
   },
   histories,
   resolve: resolveChat,
@@ -2194,8 +2637,9 @@ oracleProperty({
     "src/node/services/messagePipeline.ts#convertMessagesForProvider",
     "src/node/services/turnContextAssembler.ts#prepareProviderRequestMessages",
     "src/node/services/turnContextAssembler.ts#buildRequestMessages",
-    "src/node/services/turnContextAssembler.ts#insertRequestContextMessage",
+    "src/node/services/turnContextAssembler.ts#placeRequestContext",
     "src/node/services/turnContextAssembler.ts#recordSentContinue",
+    "src/node/services/turnContextAssembler.ts#recordRequestRows",
     "src/browser/utils/messages/modelMessageTransform.ts#addInterruptedSentinel",
     "src/browser/utils/messages/modelMessageTransform.ts#isPartialAssistant",
     "src/node/services/turnEngine/StepPreparation.ts#transformStepMessages",
@@ -2233,6 +2677,7 @@ oracleProperty({
     "src/browser/utils/messages/modelMessageTransform.ts#callsAwaitingResults",
     "src/browser/utils/messages/applyToolOutputRedaction.ts#redactToolOutputsForModel",
     "src/browser/utils/messages/modelMessageTransform.ts#injectAgentTransition",
+    "src/browser/utils/messages/modelMessageTransform.ts#rowsSentAfter",
     "src/browser/utils/messages/modelMessageTransform.ts#agentTransitionNote",
     "src/browser/utils/messages/modelMessageTransform.ts#filterEmptyAssistantMessages",
     "src/common/utils/tools/toolPayloadDepth.ts#boundToolPayloadDepth",
@@ -2306,8 +2751,9 @@ oracleProperty({
     "src/node/services/messagePipeline.ts#convertMessagesForProvider",
     "src/node/services/turnContextAssembler.ts#prepareProviderRequestMessages",
     "src/node/services/turnContextAssembler.ts#buildRequestMessages",
-    "src/node/services/turnContextAssembler.ts#insertRequestContextMessage",
+    "src/node/services/turnContextAssembler.ts#placeRequestContext",
     "src/node/services/turnContextAssembler.ts#recordSentContinue",
+    "src/node/services/turnContextAssembler.ts#recordRequestRows",
     "src/browser/utils/messages/modelMessageTransform.ts#addInterruptedSentinel",
     "src/browser/utils/messages/modelMessageTransform.ts#isPartialAssistant",
     "src/node/services/turnEngine/StepPreparation.ts#transformStepMessages",
@@ -2345,6 +2791,7 @@ oracleProperty({
     "src/browser/utils/messages/modelMessageTransform.ts#callsAwaitingResults",
     "src/browser/utils/messages/applyToolOutputRedaction.ts#redactToolOutputsForModel",
     "src/browser/utils/messages/modelMessageTransform.ts#injectAgentTransition",
+    "src/browser/utils/messages/modelMessageTransform.ts#rowsSentAfter",
     "src/browser/utils/messages/modelMessageTransform.ts#agentTransitionNote",
     "src/browser/utils/messages/modelMessageTransform.ts#filterEmptyAssistantMessages",
     "src/common/utils/tools/toolPayloadDepth.ts#boundToolPayloadDepth",
@@ -2434,8 +2881,9 @@ oracleProperty({
     "src/node/services/messagePipeline.ts#convertMessagesForProvider",
     "src/node/services/turnContextAssembler.ts#prepareProviderRequestMessages",
     "src/node/services/turnContextAssembler.ts#buildRequestMessages",
-    "src/node/services/turnContextAssembler.ts#insertRequestContextMessage",
+    "src/node/services/turnContextAssembler.ts#placeRequestContext",
     "src/node/services/turnContextAssembler.ts#recordSentContinue",
+    "src/node/services/turnContextAssembler.ts#recordRequestRows",
     "src/browser/utils/messages/modelMessageTransform.ts#addInterruptedSentinel",
     "src/browser/utils/messages/modelMessageTransform.ts#isPartialAssistant",
     "src/node/services/turnEngine/StepPreparation.ts#transformStepMessages",
@@ -2473,6 +2921,7 @@ oracleProperty({
     "src/browser/utils/messages/modelMessageTransform.ts#callsAwaitingResults",
     "src/browser/utils/messages/applyToolOutputRedaction.ts#redactToolOutputsForModel",
     "src/browser/utils/messages/modelMessageTransform.ts#injectAgentTransition",
+    "src/browser/utils/messages/modelMessageTransform.ts#rowsSentAfter",
     "src/browser/utils/messages/modelMessageTransform.ts#agentTransitionNote",
     "src/browser/utils/messages/modelMessageTransform.ts#filterEmptyAssistantMessages",
     "src/common/utils/tools/toolPayloadDepth.ts#boundToolPayloadDepth",
@@ -2514,8 +2963,9 @@ oracleProperty({
     "src/node/services/messagePipeline.ts#convertMessagesForProvider",
     "src/node/services/turnContextAssembler.ts#prepareProviderRequestMessages",
     "src/node/services/turnContextAssembler.ts#buildRequestMessages",
-    "src/node/services/turnContextAssembler.ts#insertRequestContextMessage",
+    "src/node/services/turnContextAssembler.ts#placeRequestContext",
     "src/node/services/turnContextAssembler.ts#recordSentContinue",
+    "src/node/services/turnContextAssembler.ts#recordRequestRows",
     "src/browser/utils/messages/modelMessageTransform.ts#addInterruptedSentinel",
     "src/browser/utils/messages/modelMessageTransform.ts#isPartialAssistant",
     "src/node/services/turnEngine/StepPreparation.ts#transformStepMessages",
@@ -2553,6 +3003,7 @@ oracleProperty({
     "src/browser/utils/messages/modelMessageTransform.ts#callsAwaitingResults",
     "src/browser/utils/messages/applyToolOutputRedaction.ts#redactToolOutputsForModel",
     "src/browser/utils/messages/modelMessageTransform.ts#injectAgentTransition",
+    "src/browser/utils/messages/modelMessageTransform.ts#rowsSentAfter",
     "src/browser/utils/messages/modelMessageTransform.ts#agentTransitionNote",
     "src/browser/utils/messages/modelMessageTransform.ts#filterEmptyAssistantMessages",
     "src/common/utils/tools/toolPayloadDepth.ts#boundToolPayloadDepth",
@@ -2642,7 +3093,7 @@ oracleProperty({
     "src/node/services/messagePipeline.ts#convertMessagesForProvider",
     "src/node/services/turnContextAssembler.ts#prepareProviderRequestMessages",
     "src/node/services/turnContextAssembler.ts#buildRequestMessages",
-    "src/node/services/turnContextAssembler.ts#insertRequestContextMessage",
+    "src/node/services/turnContextAssembler.ts#placeRequestContext",
     "src/node/services/turnEngine/StepPreparation.ts#transformStepMessages",
     "src/node/services/mcpModelOutput.ts#prepareMcpReplay",
     "src/node/services/mcpModelOutput.ts#createReplayTool",
@@ -2748,9 +3199,10 @@ function editRows(
 
 oracleProperty({
   id: "request-prefix-continue-record",
-  // The record's writer, and the sentinel pass whose [CONTINUE] it records.
+  // The record's writers, and the sentinel pass whose [CONTINUE] they record.
   owns: [
     "src/node/services/turnContextAssembler.ts#recordSentContinue",
+    "src/node/services/turnContextAssembler.ts#recordRequestRows",
     "src/browser/utils/messages/modelMessageTransform.ts#isPartialAssistant",
     "src/browser/utils/messages/modelMessageTransform.ts#addInterruptedSentinel",
   ],
@@ -2758,7 +3210,7 @@ oracleProperty({
     statement:
       "For every chat, a row carries `continueSent` exactly when a request carried a request-only `[CONTINUE]` directly after it, followed only by request-only context blocks.",
     authority: `${DECISION_Q}: For every chat, a row carries \`continueSent\` exactly when a request carried \`[CONTINUE]\` directly after it, followed only by request-only context blocks (the wording of D1, which ${DECISION} adopted as Option A). MuxMetadata.continueSent (src/common/types/message.ts): written before that request is sent, so a rebuild after a resume that left nothing repeats the sentinel.`,
-    limits: `${SCOPE} Judged once each request's records are written, before it goes out, on the rows chat.jsonl then holds; a row the chat deletes later is not judged after that. The row a request ends with is the newest row it sends (PromptPayload.providerRequestMessages), and the agent switch notes that row records go after its sentinel, so they are not content after it. Only a turn's first request is built from rows; its later requests append each step's response and results (L2). ${NOT_GENERATED}`,
+    limits: `${SCOPE} Judged once each request's records are written, before it goes out, on the rows chat.jsonl then holds; a row the chat deletes later is not judged after that. The row a request ends with is the newest row it sends (PromptPayload.providerRequestMessages), the agent switch notes that row records and a resume's new MCP Apps context (Q10a Option A, pending the maintainer) go after its sentinel, so they are not content after it, and a request that ends with the [CONTINUE] row AgentSession persists after a complete reply ends with that row, not after it. Only a turn's first request is built from rows; its later requests append each step's response and results (L2). ${NOT_GENERATED}`,
   },
   histories,
   resolve: resolveChat,
@@ -2781,6 +3233,13 @@ oracleProperty({
       law: "a row records the [CONTINUE] a request sent after it",
       history: { constructed: "a Stop after a step, then resume" },
       corrupt: (trace) => editRows(trace, (row) => ({ ...row, continueSent: false })),
+    },
+    {
+      name: "AgentSession's [CONTINUE] row records a [CONTINUE]",
+      law: "a row records the [CONTINUE] a request sent after it",
+      history: { constructed: "an MCP Apps context at a resume after an answer" },
+      corrupt: (trace) =>
+        editRows(trace, (row) => (row.continueRow ? { ...row, continueSent: true } : row)),
     },
   ],
 });

@@ -10,7 +10,11 @@ import * as path from "node:path";
 
 import assert from "@/common/utils/assert";
 import {
+  createMuxMessage,
   isTokenBudgetInternalMessage,
+  type AgentTransitionRecord,
+  type McpAppContextAfterBlock,
+  type McpAppContextRecord,
   type MuxMessage,
   type VolatileSystemTailRecord,
 } from "@/common/types/message";
@@ -25,7 +29,8 @@ import {
   filterEmptyAssistantMessages,
   isPartialAssistant,
   recordedAgentTransitions,
-  type RequestAgentTransition,
+  recordedRequestContext,
+  type RowAfter,
 } from "@/browser/utils/messages/modelMessageTransform";
 import type { Instructions, ModelMessage, Tool } from "ai";
 import { sliceMessagesForProviderFromLatestContextBoundary } from "@/common/utils/messages/compactionBoundary";
@@ -257,11 +262,15 @@ export interface PromptPayload {
   /** The same for the `Tool: <name>` instructions (MuxMetadata.toolInstructions). */
   toolInstructions?: VolatileSystemTailRecord;
   /**
-   * The row this request's agent switch note goes next to, with the note added to its record
-   * (MuxMetadata.agentTransition): the caller persists it before the request goes out, so every
-   * later request sends the note there again. Undefined when the request sends no new note.
+   * The newest history row this request sends, with what the request adds at it recorded: its
+   * agent switch note (MuxMetadata.agentTransition; right before it when it is the user row the
+   * turn's send wrote, decision F5) and its new MCP Apps context block
+   * (MuxMetadata.mcpAppContext). The caller persists it before the request goes out
+   * (recordRequestRows, which adds the [CONTINUE] record in the same write), so every later
+   * request sends them there again (injectAgentTransition, placeRequestContext). One row carries
+   * both, so one write keeps both. Undefined when the request adds neither.
    */
-  agentTransitionRow?: MuxMessage;
+  recordRow?: MuxMessage;
   /**
    * The system content this request sends (prompt-cache mechanism 10): the stable part plus
    * the tail it actually carries (frozen inside a segment), its volatile length, and the text of
@@ -330,13 +339,11 @@ export interface AssemblePromptPayloadOptions {
    */
   dropToolMedia?: boolean;
   /**
-   * Request-only user-role context (MCP Apps model context), never persisted. It goes before the
-   * newest user row (insertRequestContextMessage has the trailing-partial rule), or last when
-   * the request ends without one, so the cached prefix (system prompt and earlier turns) is
-   * unchanged when it changes. The provider
-   * transform makes it an input item of its own before it on OpenAI, the first block of that user
-   * message on wires that send a block per part, and the start of its text on wires that join user
-   * texts.
+   * Request-only user-role context (MCP Apps model context), as a block of its text. It stays
+   * where it was first sent (placeRequestContext), never in the system prompt. The provider
+   * transform makes it an input item of its own on OpenAI, a block of its own of the user message
+   * it rides with on wires that send a block per part, and a line of that message's text on wires
+   * that join user texts.
    */
   requestContextMessage?: MuxMessage;
   /**
@@ -344,6 +351,11 @@ export interface AssemblePromptPayloadOptions {
    * the request adds goes right before it, so the user's text comes last (decision F5).
    */
   turnUserRowId?: string;
+  /**
+   * The request resumes or retries a turn (StreamMessageOptions.resumesTurn): the rows it ends
+   * with already went out, so a new MCP Apps context goes after them (placeRequestContext).
+   */
+  resumesTurn?: boolean;
   /**
    * Replay only: `systemMessage` is the system content the turn sent (its envelope), and this
    * holds the turn's own MuxMetadata.volatileSystemTail, so the planner can derive the live tail.
@@ -358,29 +370,118 @@ export interface AssemblePromptPayloadOptions {
   };
 }
 
+/** The request-only block that sends `text` at a row: recorded and live blocks alike. */
+function requestContextBlock(id: string, text: string): MuxMessage {
+  return createMuxMessage(`${id}-mcp-app-context`, "user", text);
+}
+
+/** The MCP Apps context records of a request's rows by row id, and the row whose record changed. */
+export interface PlacedRequestContext {
+  /** In history order. */
+  records: Map<string, McpAppContextRecord>;
+  /** The row whose record this request changes, with the block it adds, for the caller to persist. */
+  changed?: { rowId: string; block: LiveBlock };
+  /** The live block when no history row reaches the request: sent last, recorded nowhere. */
+  alone?: MuxMessage;
+}
+
+/** The live block a request adds at a row: before its text, or after it at a resume or retry. */
+type LiveBlock = { before: string } | { after: McpAppContextAfterBlock };
+
+function liveBlock(row: MuxMessage, text: string, resumesTurn: boolean): LiveBlock {
+  // The notes the request sends after the row went out before this block; its own goes after it.
+  return resumesTurn
+    ? { after: { text, notes: recordedAgentTransitions(row).length } }
+    : { before: text };
+}
+
+/** `record` with `block` added. */
+function withLiveBlock(record: McpAppContextRecord, block: LiveBlock): McpAppContextRecord {
+  return "before" in block
+    ? { ...record, before: block.before }
+    : { ...record, after: [...(record.after ?? []), block.after] };
+}
+
 /**
- * `history` with `context` before its trailing user message, or appended without one. When the
- * history ends in a partial assistant (an interrupted turn, or the refusal fallback continuing
- * the refused output), `context` goes before the user request that partial answers: placed
- * after the partial, it would read as a new context-only user turn, and the model would answer
- * it instead of continuing the partial. Runs before addInterruptedSentinel, so the partial
- * still gets its continuation sentinel.
+ * MCP Apps context blocks (decision 10 of tests/oracles/requestPrefixParity.oracle.ts). A block
+ * stays where it was first sent: the row records it (MuxMetadata.mcpAppContext), and every later
+ * request sends it there again, so the request repeats the bytes the last one sent and the
+ * provider's prompt cache holds. The live `context` goes in only when it is not the newest
+ * block an earlier request sent. A new message sends it before its new user row. A resume or a
+ * retry (`resumesTurn`) sends it after everything the last request sent: after the row it
+ * retries, after AgentSession's [CONTINUE] row, or after a partial reply and its [CONTINUE]
+ * sentinel (contextAfterRows), and before the agent switch note the request sends there.
  */
-export function insertRequestContextMessage(
+export function placeRequestContext(
+  history: MuxMessage[],
+  context: MuxMessage | undefined,
+  resumesTurn: boolean
+): PlacedRequestContext {
+  const records = new Map(history.map((row) => [row.id, recordedRequestContext(row)]));
+  if (context === undefined) return { records };
+  const live = context.parts.map((part) => (part.type === "text" ? part.text : "")).join("");
+  const sent = [...records.values()]
+    .map((record) => record.after?.at(-1)?.text ?? record.before)
+    .findLast((text) => text !== undefined);
+  if (live === sent) return { records };
+  const row = history.at(-1);
+  // Every row can leave the request (hidden or trimmed rows): then the block rides on none.
+  if (row === undefined) return { records, alone: context };
+  const block = liveBlock(row, live, resumesTurn);
+  records.set(row.id, withLiveBlock(recordedRequestContext(row), block));
+  return { records, changed: { rowId: row.id, block } };
+}
+
+/**
+ * `messages` with each row's `before` block of `placed` right before the row, then the block
+ * with no row to ride on.
+ */
+function withContextBeforeBlocks(
+  messages: MuxMessage[],
+  placed: PlacedRequestContext
+): MuxMessage[] {
+  const out = messages.flatMap((message) => {
+    const before = placed.records.get(message.id)?.before;
+    return before === undefined
+      ? [message]
+      : [requestContextBlock(`${message.id}-before`, before), message];
+  });
+  return placed.alone === undefined ? out : [...out, placed.alone];
+}
+
+/**
+ * The `after` blocks of `placed` by row id. injectAgentTransition sends them after the row and
+ * after the [CONTINUE] sentinel addInterruptedSentinel added for it (so the sentinel the last
+ * request sent keeps its place), among the row's agent switch notes where they went out.
+ */
+function contextAfterRows(placed: PlacedRequestContext): Map<string, RowAfter[]> {
+  return new Map(
+    [...placed.records].map(([rowId, record]) => [
+      rowId,
+      (record.after ?? []).map((block, index) => ({
+        message: requestContextBlock(`${rowId}-after-${index}`, block.text),
+        notes: block.notes,
+      })),
+    ])
+  );
+}
+
+/** Every block a request built from `history` with `context` sends (for sizing). */
+function requestContextBlocks(
   history: MuxMessage[],
   context: MuxMessage | undefined
 ): MuxMessage[] {
-  if (context === undefined) return history;
-  assert(context.role === "user", "request context must be a user-role message");
-  const last = history.at(-1);
-  let index = history.length;
-  if (last?.role === "user") {
-    index = history.length - 1;
-  } else if (last?.role === "assistant" && last.metadata?.partial === true) {
-    const request = history.findLastIndex((message) => message.role === "user");
-    index = request === -1 ? history.length - 1 : request;
-  }
-  return [...history.slice(0, index), context, ...history.slice(index)];
+  // Sizing counts the blocks' texts, wherever they go.
+  const { records, alone } = placeRequestContext(history, context, false);
+  return [
+    ...[...records.values()]
+      .flatMap((record) => [
+        ...(record.before === undefined ? [] : [record.before]),
+        ...(record.after ?? []).map((block) => block.text),
+      ])
+      .map((text) => requestContextBlock("size", text)),
+    ...(alone === undefined ? [] : [alone]),
+  ];
 }
 
 /**
@@ -415,6 +516,37 @@ export async function recordSentContinue(
     log.warn("Failed to record the [CONTINUE] a request sent", {
       workspaceId,
       error: marked.error,
+    });
+  }
+}
+
+/**
+ * Before a request built as `payload` goes out, persists what it sends at its newest row, so every
+ * later request, and a reload, sends it there again, even when the turn leaves no reply row. Each
+ * updateHistory rewrites all of chat.jsonl, so the row is written once: the record row
+ * (PromptPayload.recordRow) also records the [CONTINUE] the request ends with after it (the row
+ * is partial: addInterruptedSentinel added the sentinel after the request's newest row). With no
+ * record row, recordSentContinue records a [CONTINUE] alone. Self-healing: a failed write leaves
+ * the records out, and the next request is written from the history as it is.
+ */
+export async function recordRequestRows(
+  historyService: Pick<HistoryService, "getLastMessages" | "updateHistory">,
+  workspaceId: string,
+  payload: Pick<PromptPayload, "recordRow" | "providerRequestMessages">
+): Promise<void> {
+  const row = payload.recordRow;
+  if (row === undefined) {
+    await recordSentContinue(historyService, workspaceId, payload.providerRequestMessages);
+    return;
+  }
+  const recorded = await historyService.updateHistory(
+    workspaceId,
+    isPartialAssistant(row) ? { ...row, metadata: { ...row.metadata, continueSent: true } } : row
+  );
+  if (!recorded.success) {
+    log.warn("Failed to record what the request sent on its row", {
+      workspaceId,
+      error: recorded.error,
     });
   }
 }
@@ -470,23 +602,29 @@ async function trimToCompactionInputBudget(
   const sized = projectCompactionInput(messages);
   const trim = await trimCompactionInput(
     sized,
-    await historyShareOfBudget(budgetTokens, requestContextMessage, countRow),
+    await historyShareOfBudget(
+      budgetTokens,
+      requestContextBlocks(messages, requestContextMessage),
+      countRow
+    ),
     countRow
   );
   return trim.messages === sized ? messages : trim.messages;
 }
 
 /**
- * The request-only context (MCP Apps) is inserted after the trim but sent with the history, so
- * it takes its share of the budget first. At least 1 token is left: the trim then cuts all it
- * can, and the context_exceeded retry decides the rest.
+ * The request-only context blocks (MCP Apps, recorded and live) are placed after the trim but
+ * sent with the history, so they take their share of the budget first. They are counted on the
+ * untrimmed history, which only the trim shortens. At least 1 token is left: the trim then cuts
+ * all it can, and the context_exceeded retry decides the rest.
  */
 async function historyShareOfBudget(
   budgetTokens: number,
-  requestContextMessage: MuxMessage | undefined,
+  contextBlocks: MuxMessage[],
   countRow: CountCompactionRowTokens
 ): Promise<number> {
-  const contextTokens = requestContextMessage ? await countRow(requestContextMessage) : 0;
+  let contextTokens = 0;
+  for (const block of contextBlocks) contextTokens += await countRow(block);
   return Math.max(1, budgetTokens - contextTokens);
 }
 
@@ -508,13 +646,14 @@ function requestProviderOptionsNamespace(
 
 /**
  * The provider messages of a request: its history rows (each user row tagged with its
- * session_history item ID under a token budget, the request context before the newest user row,
- * the [CONTINUE] sentinel after a partial row), then the system-section rows, through the message
- * pipeline with the request's options (assemblePromptPayload reports them), and the row that
- * records the agent switch note they carry: the user row the turn's send wrote, which the note
- * precedes, else the newest row the request sends, which it follows. `rows` are the rows the
- * request sends (prepareProviderRequestMessages, after the system-section plan),
- * `replayReceiptMessages` the rows searched for a thinking-repair receipt.
+ * session_history item ID under a token budget, the [CONTINUE] sentinel after a partial row, the
+ * MCP Apps context blocks at the rows they ride on), then the system-section rows,
+ * through the message pipeline with the request's options (assemblePromptPayload reports them),
+ * and the row that records the agent switch note and the new context block they add (both go
+ * at the newest row: the note right before it when it is the user row the turn's send wrote,
+ * else right after it). `rows` are the rows the request sends
+ * (prepareProviderRequestMessages, after the system-section plan), `replayReceiptMessages` the
+ * rows searched for a thinking-repair receipt.
  */
 export async function buildRequestMessages(
   options: AssemblePromptPayloadOptions,
@@ -522,48 +661,65 @@ export async function buildRequestMessages(
   replayReceiptMessages: MuxMessage[],
   sectionRows: MuxMessage[],
   wire: Pick<PrepareMessagesOptions, "deferLoadingToolNames" | "toolCallReplayNamespace">
-): Promise<{ messages: ModelMessage[]; agentTransitionRow?: MuxMessage }> {
-  const historyWithSentinel = addInterruptedSentinel(
-    insertRequestContextMessage(
-      options.tagHistoryItemIds === true ? tagUserRowsWithHistoryItemIds(rows) : rows,
-      options.requestContextMessage
-    )
+): Promise<{ messages: ModelMessage[]; recordRow?: MuxMessage }> {
+  const taggedRows =
+    options.tagHistoryItemIds === true ? tagUserRowsWithHistoryItemIds(rows) : rows;
+  const placedContext = placeRequestContext(
+    taggedRows,
+    options.requestContextMessage,
+    options.resumesTurn === true
   );
-  // Every row from the send's own user row on is new in this request, so a note before it keeps
-  // the last request a prefix of this one. A row the request does not send records nothing.
-  const userRow = rows.some((row) => row.id === options.turnUserRowId)
-    ? options.turnUserRowId
-    : undefined;
+  const historyWithSentinel = withContextBeforeBlocks(
+    addInterruptedSentinel(taggedRows),
+    placedContext
+  );
+  // The send's own user row, when the request ends with it: it is new in this request, so a note
+  // before it keeps the last request a prefix of this one, and the note and a new MCP Apps
+  // context block both go at that row, so one write records both. Otherwise (a resume, or a row
+  // written after the send's) the note follows the newest row.
+  const newestRowId = rows.at(-1)?.id;
+  const userRow = newestRowId === options.turnUserRowId ? options.turnUserRowId : undefined;
   const pipeline: PrepareMessagesOptions = {
     ...options,
     ...wire,
     messagesWithSentinel: [...historyWithSentinel, ...sectionRows],
     replayReceiptMessages,
-    agentTransitionRowId: userRow ?? rows.at(-1)?.id,
+    agentTransitionRowId: userRow ?? newestRowId,
     agentTransitionBefore: userRow !== undefined,
+    afterRows: contextAfterRows(placedContext),
   };
-  const note = requestAgentTransition(pipeline);
   return {
     messages: await convertMessagesForProvider(pipeline),
-    agentTransitionRow: note && recordingRow(options.history, note),
+    recordRow: recordRow(
+      options.history.find((row) => row.id === newestRowId),
+      requestAgentTransition(pipeline)?.record,
+      placedContext.changed?.block
+    ),
   };
 }
 
 /**
- * The history row `note` goes next to, with the note added to its record
- * (MuxMetadata.agentTransition).
+ * `row` (the history's own copy of the newest row the request sends, not the row as rendered for
+ * it) with the request's agent switch note and new MCP Apps context block added to its records:
+ * both go at that row (requestAgentTransition's row, placeRequestContext's anchor). They go onto
+ * the history's own records, so the notes and blocks the request-only copy carries for a row the
+ * request dropped (filterEmptyAssistantMessages) stay on that row. Undefined when the request adds
+ * neither.
  */
-function recordingRow(history: MuxMessage[], note: RequestAgentTransition): MuxMessage | undefined {
-  const row = history.find((message) => message.id === note.rowId);
-  return (
-    row && {
-      ...row,
-      metadata: {
-        ...row.metadata,
-        agentTransition: [...recordedAgentTransitions(row), note.record],
-      },
-    }
-  );
+function recordRow(
+  row: MuxMessage | undefined,
+  note: AgentTransitionRecord | undefined,
+  block: LiveBlock | undefined
+): MuxMessage | undefined {
+  if (row === undefined || (note === undefined && block === undefined)) return undefined;
+  return {
+    ...row,
+    metadata: {
+      ...row.metadata,
+      ...(note ? { agentTransition: [...recordedAgentTransitions(row), note] } : {}),
+      ...(block ? { mcpAppContext: withLiveBlock(recordedRequestContext(row), block) } : {}),
+    },
+  };
 }
 
 export async function assemblePromptPayload(
@@ -590,7 +746,7 @@ export async function assemblePromptPayload(
     options.requestContextMessage
   );
   const sections = planSystemSections(options, providerRequestMessages);
-  const { messages, agentTransitionRow } = await buildRequestMessages(
+  const { messages, recordRow } = await buildRequestMessages(
     options,
     sections.tailPlan.messages,
     prepared.activeContextMessages,
@@ -605,7 +761,7 @@ export async function assemblePromptPayload(
   reportProviderMessages(options.workspaceId, options.providerForMessages, messages);
   return {
     providerRequestMessages,
-    agentTransitionRow,
+    recordRow,
     ...sendSystemSections(options, sections, messages),
   };
 }
