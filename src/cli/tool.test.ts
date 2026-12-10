@@ -185,7 +185,7 @@ async function xum(args: string[], stdin = "", cliEnv: NodeJS.ProcessEnv = env):
 }
 
 describe("xum tool", () => {
-  test("list names the bridged tools with one-line summaries, and no bash or task handles", async () => {
+  test("list names the bridged tools by name with one-line summaries, and no bash or task handles", async () => {
     const run = await sh("xum tool list");
     expect(run.code).toBe(0);
     const names = run.stdout
@@ -193,16 +193,16 @@ describe("xum tool", () => {
       .map((line) => line.split(/\s+/)[0])
       .filter((name) => name !== "" && name !== "Run");
     expect(names).toEqual([
-      "todo_write",
-      "todo_read",
+      "failing",
+      "fixture_explode",
+      "fixture_labels",
+      "fixture_search",
+      "fixture_snapshot",
       "paged",
       "spawnish",
-      "failing",
       "throwing",
-      "fixture_search",
-      "fixture_labels",
-      "fixture_explode",
-      "fixture_snapshot",
+      "todo_read",
+      "todo_write",
     ]);
     expect(run.stdout).toContain("Search the fixture notes.");
     expect(run.stdout).not.toContain("Answers with the arguments");

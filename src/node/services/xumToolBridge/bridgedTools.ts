@@ -77,14 +77,17 @@ export function bridgedTool(tools: Readonly<Record<string, Tool>>, name: string)
 }
 
 /**
- * The tools `list` shows. A tool the turn advertises only so the tools block stays the same
- * across agent switches refuses every call: a call by name still gets that refusal.
+ * The tools `list` shows, by name: the turn's map order appends late extras (for example
+ * `xum run`'s set_exit_code) out of place. A tool the turn advertises only so the tools block
+ * stays the same across agent switches refuses every call: a call by name still gets that refusal.
  */
 export function bridgedToolNames(tools: Readonly<Record<string, Tool>>): string[] {
-  return Object.keys(tools).filter((name) => {
-    const tool = bridgedTool(tools, name);
-    return tool !== undefined && !isRefusedForTurn(tool);
-  });
+  return Object.keys(tools)
+    .filter((name) => {
+      const tool = bridgedTool(tools, name);
+      return tool !== undefined && !isRefusedForTurn(tool);
+    })
+    .sort();
 }
 
 /**
