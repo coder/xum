@@ -32,6 +32,7 @@ struct WorkspaceInfoView: View {
         case artifacts = "Artifacts"
         case timeline = "Timeline"
         case workflows = "Workflows"
+        case goal = "Goal"
         case memory = "Memory"
     }
 
@@ -79,36 +80,7 @@ struct WorkspaceInfoView: View {
                 .id(detail)
                 .transition(.move(edge: .trailing))
             } else {
-                // Six tab labels overrun a segmented control at 375 pt, where it clips its last
-                // segment entirely (Memory was unreachable on the mini), so the strip scrolls like
-                // the Timeline tab's filter bar in this sheet.
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 6) {
-                        ForEach(tabs, id: \.self) { item in
-                            let active = tab == item
-                            Button(item.rawValue) { tab = item }
-                                .buttonStyle(.plain)
-                                .textStyle(.caption, size: 12)
-                                .fontWeight(.medium)
-                                .foregroundStyle(active ? XumColor.contentPrimary : XumColor.contentSecondary)
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 5)
-                                .background(
-                                    active ? XumColor.contentLink.opacity(0.16) : XumColor.surfaceSecondary,
-                                    in: Capsule()
-                                )
-                                .overlay(
-                                    Capsule().strokeBorder(active ? XumColor.contentLink.opacity(0.55) : XumColor.border)
-                                )
-                                .accessibilityAddTraits(active ? .isSelected : [])
-                        }
-                    }
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 8)
-                }
-                .accessibilityLabel("Workspace info")
-                .padding(.horizontal, 6)
-                .padding(.vertical, 0)
+                InfoTabStrip(selection: $tab, tabs: tabs)
                 if tab == .timeline {
                     TimelineTab(
                         store: store,
@@ -126,6 +98,8 @@ struct WorkspaceInfoView: View {
                             case .changes: ChangesTab(store: store) { open(.file($0)) }
                             case .timeline: EmptyView()
                             case .workflows: WorkflowsTab(store: store.workflows)
+                            case .goal: GoalTab(store: store.goals, goal: model.list?.activity[store.workspaceId]?.goal,
+                                                isChild: workspace?.raw["parentWorkspaceId"]?.string != nil)
                             case .memory: MemoryTab(store: store) { open(.memory($0)) }
                             }
                         }
@@ -254,6 +228,8 @@ struct WorkspaceInfoView: View {
         case .timeline: break
         // The tab follows workflows.subscribe, whose next snapshot or change refreshes it.
         case .workflows: break
+        // The goal comes from the activity stream; the board reloads with it.
+        case .goal: await store.goals.loadBoard()
         case .memory:
             await store.loadMemory()
             if model.serverConfig?["experiments"]?[Experiment.memoryConsolidation]?.bool == true { await store.loadConsolidation() }
@@ -969,5 +945,45 @@ private struct FileDiffView: View {
             .padding(.horizontal, 12)
             .frame(minWidth: 600, minHeight: 20, alignment: .leading)
             .background(add ? XumColor.surfaceGitAdded : del ? XumColor.surfaceGitDeleted : Color.clear)
+    }
+}
+
+/// The info tabs as buttons sized to their labels. Six tabs do not fit a phone width as equal
+/// segments, and a segmented control truncates them and takes a horizontal drag as a tab change,
+/// so the strip scrolls instead.
+private struct InfoTabStrip: View {
+    @Binding var selection: WorkspaceInfoView.Tab
+    /// Gated tabs stay out of the strip: the Memory tab shows only while its experiment is on.
+    var tabs: [WorkspaceInfoView.Tab] = WorkspaceInfoView.Tab.allCases
+
+    var body: some View {
+        ScrollViewReader { proxy in
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 2) {
+                    ForEach(tabs, id: \.self) { tab in
+                        let selected = tab == selection
+                        Button { selection = tab } label: {
+                            Text(tab.rawValue)
+                                .font(.footnote.weight(selected ? .semibold : .medium))
+                                .lineLimit(1)
+                                .fixedSize()
+                                .foregroundStyle(selected ? XumColor.contentPrimary : XumColor.contentSecondary)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 6)
+                                .background(selected ? XumColor.surfaceQuaternary : .clear, in: .capsule)
+                                .contentShape(.capsule)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityAddTraits(selected ? .isSelected : [])
+                        .id(tab)
+                    }
+                }
+                .padding(2)
+                .background(XumColor.surfaceTertiary, in: .capsule)
+                .padding(.horizontal, 16)
+            }
+            .padding(.vertical, 8)
+            .onChange(of: selection) { _, tab in proxy.scrollTo(tab) }
+        }
     }
 }
