@@ -265,7 +265,12 @@ final class ServerSettingsStore {
     static let chatSaveUnconfirmedText = "Connection lost: settings may not have been saved"
 
     func chatSaveFailure(in workspaceId: String) -> ChatSaveFailure? {
-        chatSaveFailure
+        chatSaveFailure?.workspaceId == workspaceId ? chatSaveFailure : nil
+    }
+
+    /// AppConfigStore's `isAbortError` test: with no answer from the server, the write may have landed.
+    private static func chatSaveFailureMessage(for error: Error) -> String {
+        if case .transport? = error as? APIError { chatSaveUnconfirmedText } else { chatSaveFailureText }
     }
 
     func dismissChatSaveFailure(_ id: Int) {
@@ -366,7 +371,7 @@ final class ServerSettingsStore {
                 case .chat(let workspaceId):
                     self.chatSaveFailureSeq += 1
                     self.chatSaveFailure = ChatSaveFailure(id: self.chatSaveFailureSeq, workspaceId: workspaceId,
-                                                           text: Self.chatSaveFailureText)
+                                                           text: Self.chatSaveFailureMessage(for: error))
                 }
             }
             if let fresh = try? await call(SettingsCalls.getConfig.procedure, nil), self.currentServerID() == server {
