@@ -61,8 +61,11 @@ enum WorkspaceAction: Hashable {
         ].filter { !$0.isEmpty }
     }
 
+    /// A side chat has none: the web shows it as a bare chat pane (SideChatPanel), since its
+    /// checkout and lifecycle belong to its main chat and Fork would turn it into a workspace.
     static func groups(_ w: Workspace, surface: Surface, unread: Bool = false) -> [[WorkspaceAction]] {
-        switch surface {
+        if w.isSideChat { return [] }
+        return switch surface {
         case .list: groups(w, unread: unread)
         case .chat: groups(w, unread: nil)
         // Workspace info's More menu (docs/02 §10): copy, Fork, then Archive on its own.

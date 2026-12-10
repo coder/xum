@@ -15,6 +15,7 @@ private final class Backend: @unchecked Sendable {
     private var creates: [JSONValue] = []
     private var sideChats = 0
     private var removes: [JSONValue] = []
+    private var removeFails = false
 
     var text: String { lock.withLock { stored } }
     var attachments: JSONValue? { lock.withLock { JSONValue.parse(Data(storedAttachments.utf8)) } }
@@ -25,6 +26,7 @@ private final class Backend: @unchecked Sendable {
     func setDefaultIsolation(_ value: JSONValue) { lock.withLock { isolation = value } }
     func setProjectsDown(_ value: Bool) { lock.withLock { projectsDown = value } }
     func setDown(_ value: Bool) { lock.withLock { down = value } }
+    func setRemoveFails(_ value: Bool) { lock.withLock { removeFails = value } }
 
     private func view() -> String {
         let t = String(decoding: (try? JSONEncoder().encode(stored)) ?? Data(), as: UTF8.self)
@@ -56,7 +58,7 @@ private final class Backend: @unchecked Sendable {
                 return (200, #"{"success":true,"metadata":{"id":"new1","name":"new1","projectPath":"/p/app","projectName":"app"}}"#)
             case "http://a.test/api/workspace/remove":
                 removes.append(req.httpBody.flatMap { JSONValue.parse($0) } ?? .null)
-                return (200, #"{"success":true}"#)
+                return (200, removeFails ? #"{"success":false,"error":"busy"}"# : #"{"success":true}"#)
             case "http://a.test/api/drafts/get":
                 return (200, view())
             case "http://a.test/api/drafts/update":
@@ -177,6 +179,18 @@ struct AppModelChatLifetimeTests {
         m.switchServer("b")
         await #expect(throws: APIError.self) { try await opening.value }
         #expect(backend.removeRequests.map { $0["workspaceId"]?.string } == ["side1"])
+    }
+
+    /// useDiscardSideChatOnLeave: closing a side chat is not a delete the user asked for, so a
+    /// refused removal opens no dialog.
+    @Test func aRefusedSideChatDiscardShowsNoDialog() async throws {
+        let backend = Backend()
+        backend.setRemoveFails(true)
+        let m = model(backend)
+        let side = try await m.openSideChat(from: "w1")
+        await m.discardSideChat(side)
+        #expect(backend.removeRequests.map { $0["workspaceId"]?.string } == ["side1"])
+        #expect(m.workspaceDialog == nil)
     }
 
     @Test func newKeepsALocalDefaultAndRefusesOneItCannotCreate() async throws {

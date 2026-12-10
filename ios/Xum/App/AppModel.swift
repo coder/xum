@@ -833,7 +833,10 @@ final class AppModel {
             chatStores.removeValue(forKey: w.id)?.close()
         }
         ComposerChoiceMemory.picks[w.id] = nil
-        await delete(w, .init(force: true), on: list)
+        // useDiscardSideChatOnLeave: the user closed a chat, not asked for a delete, so a refused
+        // removal opens no dialog; the server keeps the side chat until its main chat goes.
+        guard (try? await list.actions.remove(w.id, .init(force: true)))?.success == true else { return }
+        await list.refresh()
     }
 
     /// `http(s)://host/?token=…` opens the link sheet prefilled; a `xum://` link never carries a token.
