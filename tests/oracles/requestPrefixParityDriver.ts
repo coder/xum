@@ -15,10 +15,11 @@
  * while building (`turn N: build threw`). Turn N's first sent body is the rebuild the provider
  * received, so the boundary laws read it from `sent`. Once the request's records are written,
  * before it goes out: the newest row it sends (`turn N: request ends after`), each chat.jsonl
- * row's [CONTINUE] record and agent switch notes (`turn N: rows`), and each rewrite of chat.jsonl
- * `recordRequestRows` made (its own or `recordSentContinue`'s), counted through the
- * HistoryService it is given (`turn N: record writes`), and the warnings the log feed received
- * while it ran (`turn N: record warnings`). For the failed-write law, that HistoryService fails
+ * row's [CONTINUE] record, agent switch notes and partial flag (`turn N: rows`), and each rewrite
+ * of chat.jsonl `recordRequestRows` made (its own or `recordSentContinue`'s) and how often it read
+ * the newest rows, counted through the HistoryService it is given (`turn N: record writes`,
+ * `turn N: record reads`), and the warnings the log feed received while it ran
+ * (`turn N: record warnings`). For the failed-write law, that HistoryService fails
  * the record write of the turn the plan names (`Plan.failWrite`), and `replayFailedWrite` drives
  * the same chat again with every write working.
  */
@@ -987,6 +988,7 @@ function continueRecords(rows: readonly MuxMessage[]): RowRecord[] {
       row.parts.length === 1 &&
       row.parts[0].type === "text" &&
       row.parts[0].text === CONTINUE_SENTINEL,
+    partial: row.role === "assistant" && row.metadata?.partial === true,
   }));
 }
 
@@ -994,16 +996,21 @@ function continueRecords(rows: readonly MuxMessage[]): RowRecord[] {
  * The HistoryService a request's records write through (recordRequestRows's own parameter type,
  * which it hands recordSentContinue): each rewrite of chat.jsonl it makes goes to `writes`, with
  * whether its row recorded continueSent already and whether the write changes it in more than
- * that, read from chat.jsonl just before the write. With `fail`, the request's first write fails
- * as HistoryService fails one: it returns the error and writes nothing.
+ * that, read from chat.jsonl just before the write, and each read of its newest rows counts in
+ * `reads`. With `fail`, the request's first write fails as HistoryService fails one: it returns
+ * the error and writes nothing.
  */
 function recordWriter(
   history: HistoryService,
   writes: RecordWrite[],
+  reads: { count: number },
   fail: boolean
 ): Pick<HistoryService, "getLastMessages" | "updateHistory"> {
   return {
-    getLastMessages: (workspaceId, n) => history.getLastMessages(workspaceId, n),
+    getLastMessages: (workspaceId, n) => {
+      reads.count++;
+      return history.getLastMessages(workspaceId, n);
+    },
     updateHistory: async (workspaceId, message) => {
       const stored = (await readHistory(history)).find((row) => row.id === message.id);
       writes.push({
@@ -1204,6 +1211,7 @@ export async function driveChat(
       if (turn.index === 0 && plan.corrupt.length > 0) await buildDirect(run, turn, history, tools);
       let payload: Awaited<ReturnType<typeof buildPayload>>;
       const writes: RecordWrite[] = [];
+      const reads = { count: 0 };
       let warnings: string[] = [];
       try {
         payload = await buildPayload(plan, turn, history, tools, turnUserRowId);
@@ -1222,7 +1230,7 @@ export async function driveChat(
         // part of building the request, so a throw from it is a build that threw.
         warnings = await warningsDuring(() =>
           recordRequestRows(
-            recordWriter(session.historyService, writes, plan.failWrite === turn.index),
+            recordWriter(session.historyService, writes, reads, plan.failWrite === turn.index),
             WORKSPACE_ID,
             payload
           )
@@ -1233,11 +1241,13 @@ export async function driveChat(
       }
       // What D1 reads: the newest row the request sends, and chat.jsonl's rows once the
       // request's records are written, before it goes out. What the record writes law reads:
-      // each rewrite of chat.jsonl the request's records made; the failed-write law, the
-      // warnings the log feed received meanwhile.
+      // each rewrite of chat.jsonl the request's records made; the record reads law, how often
+      // they read its newest rows; the failed-write law, the warnings the log feed received
+      // meanwhile.
       observe(`${label}: request ends after`, payload.providerRequestMessages.at(-1)?.id ?? null);
       observe(`${label}: rows`, continueRecords(await readHistory(session.historyService)));
       observe(`${label}: record writes`, writes);
+      observe(`${label}: record reads`, reads.count);
       observe(`${label}: record warnings`, warnings);
       // Written after the request read history, before its assistant row.
       for (const row of turn.late) await appendRow(session, row);

@@ -2877,6 +2877,8 @@ export interface RowRecord {
    * reply: a request that ends with it ends with the row, not with a [CONTINUE] after it.
    */
   continueRow: boolean;
+  /** Whether the row is a partial assistant row (MuxMetadata.partial), as chat.jsonl stores it. */
+  partial: boolean;
 }
 
 /** A request's blocks in order, each with its role and its text, if any. */
@@ -3006,6 +3008,40 @@ export function checkRecordWrites(plan: Plan, observations: readonly Observation
         `${label}: record writes`,
         `the request rewrote chat.jsonl for row ${again.id}, which records its [CONTINUE] already`,
         law
+      );
+    }
+  }
+  return pass;
+}
+
+/**
+ * The record reads law (R): while the records of a request that does not end with a partial row
+ * are written, nothing reads chat.jsonl for a [CONTINUE] record (`turn N: record reads`, the reads
+ * of the HistoryService recordRequestRows is given). Only after a partial row does a request end
+ * with addInterruptedSentinel's [CONTINUE], the one a record follows; every other request would
+ * read the newest row under the history lock for nothing. Whether the request ends with a partial
+ * row is read from the request's newest row (`turn N: request ends after`) as chat.jsonl stores it.
+ */
+export function checkRecordReads(plan: Plan, observations: readonly Observation[]): Verdict {
+  const law = "a request that ends with no partial row reads no record";
+  const seenValues = byCheckpoint(observations);
+  for (const turn of plan.turns) {
+    const label = `turn ${turn.index}`;
+    // A build that throws ends the chat there; L5 judges it.
+    if (seenValues.has(`${label}: build threw`)) return pass;
+    const reads = seenValues.get(`${label}: record reads`);
+    if (typeof reads !== "number") {
+      return violation(`${label}: record reads`, "no record reads were observed", law);
+    }
+    const newest = seenValues.get(`${label}: request ends after`);
+    const rows = (seenValues.get(`${label}: rows`) ?? []) as RowRecord[];
+    const endsPartial = rows.some((row) => row.id === newest && row.partial);
+    if (!endsPartial && reads > 0) {
+      return violation(
+        `${label}: record reads`,
+        `the request, which ends after row ${String(newest)} and not with a partial row, read chat.jsonl ${reads} times for its record`,
+        law,
+        { actual: reads, expected: 0 }
       );
     }
   }

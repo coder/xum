@@ -17,6 +17,7 @@
  *   chat.jsonl before it goes out: the partial row carries continueSent; no other row does
  *   a retry of that resume: chat.jsonl is not rewritten for it (the row records it already)
  *   its record write fails: the same request goes out, and one warning reports the failure
+ * a new message:           chat.jsonl is not read for a [CONTINUE] record (no partial row ends it)
  * a Stop while calls run:  [same bytes..., assistant(step), results("Interrupted ..."), [CONTINUE]]
  * a 500, then retry:       [same bytes as the failed request]
  * a reload (fresh HistoryService over the same files): the same bytes as the live rebuild
@@ -83,16 +84,22 @@
  * rewrites chat.jsonl at most once, and never for a row that already records `continueSent` ("a
  * request writes its [CONTINUE] record once at most"). Here a request's records are one write
  * (recordRequestRows): the row that records the request's agent switch note or new MCP Apps
- * context block records its [CONTINUE] in the same write, so the law reads: recordRequestRows
- * rewrites chat.jsonl at most once per request, and never for a row that already records
- * `continueSent` unless the write records more there.
+ * context block records its [CONTINUE] in the same write. Decision by Thomas Kosiewski (GitHub
+ * ThomasK33), 2026-12-10 (W7): recordRequestRows rewrites chat.jsonl at most once per request,
+ * with the `[CONTINUE]` record folded into its row write, and never for a row that already
+ * records `continueSent` unless the write records more there. Finding the row costs a read of
+ * chat.jsonl under the history lock, and only a request that ends with a partial row has a
+ * [CONTINUE] to record: Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-10 (R): A
+ * request that does not end with a partial row reads chat.jsonl for no `[CONTINUE]` record ("a
+ * request that ends with no partial row reads no record").
  * And a write can fail (HistoryService returns the error): AGENTS.md's self-healing rule and
  * Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-10: For every request whose row write
  * fails, the request still goes out and the failure is logged ("a failed row write still sends
- * and logs"). That law runs histories of its own, a chat and the turn whose record write the
- * driver fails, and drives each chat twice, the second time with every write working, so the
- * failing request is compared with the one a working write sends; the warnings the log feed
- * receives while a request's records are written must be exactly the failure's.
+ * and logs"), where, by Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-10 (F7L), "the
+ * failure is logged" means exactly one warning that names the workspace and carries the write's
+ * error, and no warning when no write failed. That law runs histories of its own, a chat and the
+ * turn whose record write the driver fails, and drives each chat twice, the second time with
+ * every write working, so the failing request is compared with the one a working write sends.
  *
  * The driver (requestPrefixParityDriver.ts) runs each chat as a workspace runs it: the real
  * StreamManager, the real AI SDK providers (Anthropic Messages behind Xum's wire cache wrapper,
@@ -228,6 +235,7 @@ import {
   checkFailedWrite,
   checkNoThrow,
   checkPrefix,
+  checkRecordReads,
   checkRecordWrites,
   checkReload,
   contextBlockOf,
@@ -1081,6 +1089,12 @@ const CONSTRUCTED: readonly Construction[] = [
     name: "a Stop after a step, then resume",
     enters: ["a resume after Stop"],
     build: (generated) => chat(generated, { turns: [turn({ end: "stop", next: "resume" })] }),
+  },
+  {
+    // AgentSession's [CONTINUE] row is a user row: the request ends with no partial row (R).
+    name: "an answer, then resume",
+    enters: ["a resume after an answer"],
+    build: (generated) => chat(generated, { turns: [turn({ next: "resume" })] }),
   },
   {
     name: "a Stop after a step, then a message",
@@ -3871,9 +3885,9 @@ oracleProperty({
   ],
   law: {
     statement:
-      "For every request, recordRequestRows rewrites chat.jsonl at most once, the [CONTINUE] record folded into its row write, and never for a row that already records `continueSent` unless the write records more there.",
-    authority: `${DECISION_R7}: For every request, recordSentContinue rewrites chat.jsonl at most once, and never for a row that already records \`continueSent\` (the F9 law, Option A). Here a request's records are one write (recordRequestRows): the row that records its agent switch note or MCP Apps context block also records the [CONTINUE] the request ends with after it, and recordSentContinue writes a [CONTINUE] record alone. HistoryService.updateHistory rewrites the whole of chat.jsonl (historyService.ts), so each write costs a rewrite of the chat on the request's path, and a write for a row that records its [CONTINUE] already and nothing more changes nothing.`,
-    limits: `${SCOPE} Judged on the rewrites recordRequestRows makes, its own or recordSentContinue's, through the HistoryService it is given while each request's records are written, each with whether its row recorded continueSent already and whether the write changes the row in more than that, read from chat.jsonl just before the write. Reads of chat.jsonl are not judged. Only a turn's first request is built from rows (L2). ${NOT_GENERATED}`,
+      "recordRequestRows rewrites chat.jsonl at most once per request, with the `[CONTINUE]` record folded into its row write, and never for a row that already records `continueSent` unless the write records more there.",
+    authority: `${DECISION_R7} (W7, round 8, Option A): on branch 7 the write law reads "recordRequestRows rewrites chat.jsonl at most once per request, with the \`[CONTINUE]\` record folded into its row write, and never for a row that already records \`continueSent\` unless the write records more there." recordSentContinue keeps the round-7 F9 sentence word for word: ${DECISION_R7} (F9, Option A): "For every request, recordSentContinue rewrites chat.jsonl at most once, and never for a row that already records \`continueSent\`." A request's records are one write (recordRequestRows): the row that records its agent switch note or MCP Apps context block also records the [CONTINUE] the request ends with after it, and recordSentContinue writes a [CONTINUE] record alone. HistoryService.updateHistory rewrites the whole of chat.jsonl (historyService.ts), so each write costs a rewrite of the chat on the request's path, and a write for a row that records its [CONTINUE] already and nothing more changes nothing.`,
+    limits: `${SCOPE} Judged on the rewrites recordRequestRows makes, its own or recordSentContinue's, through the HistoryService it is given while each request's records are written, each with whether its row recorded continueSent already and whether the write changes the row in more than that, read from chat.jsonl just before the write. Reads of chat.jsonl are the record reads law's. Only a turn's first request is built from rows (L2). ${NOT_GENERATED}`,
   },
   histories,
   resolve: resolveChat,
@@ -3906,6 +3920,46 @@ oracleProperty({
       history: { constructed: "an MCP Apps context at a retry of a resume after Stop" },
       corrupt: (trace) =>
         editWrites(trace, (writes) => writes.map((write) => ({ ...write, adds: false }))),
+    },
+  ],
+});
+
+oracleProperty({
+  id: "request-prefix-continue-record-reads",
+  // The records' readers: recordSentContinue reads the newest row, through recordRequestRows.
+  owns: [
+    "src/node/services/turnContextAssembler.ts#recordRequestRows",
+    "src/node/services/turnContextAssembler.ts#recordSentContinue",
+  ],
+  law: {
+    statement:
+      "A request that does not end with a partial row reads chat.jsonl for no `[CONTINUE]` record.",
+    authority: `${DECISION_R7} (R, round 8, Option A): new law "A request that does not end with a partial row reads chat.jsonl for no \`[CONTINUE]\` record." Only after a partial row does a request end with addInterruptedSentinel's [CONTINUE], the one a record follows (recordSentContinue's doc), and HistoryService reads the newest row under the history lock, so any other read is work on the request's path for nothing.`,
+    limits: `${SCOPE} Judged on the reads of the newest rows (HistoryService.getLastMessages) that recordRequestRows makes, its own or recordSentContinue's, through the HistoryService it is given while each request's records are written. Whether a request ends with a partial row is read from its newest row (PromptPayload.providerRequestMessages) as chat.jsonl stores it. A request that ends with a partial row may read: no law counts its reads. Only a turn's first request is built from rows (L2). ${NOT_GENERATED}`,
+  },
+  histories,
+  resolve: resolveChat,
+  model: (plan) => expectedOf(plan),
+  reached: (plan) => reached(plan),
+  driver: replayChat,
+  check: (plan, observations) => checkRecordReads(plan, observations),
+  timeout: 300_000,
+  calibrations: [
+    {
+      // Turn 0 ends with its user row: no record follows it.
+      name: "a message's request reads chat.jsonl for a record",
+      law: "a request that ends with no partial row reads no record",
+      difference: "not with a partial row",
+      history: { constructed: "a Stop after a step, then resume" },
+      corrupt: (trace) => editValue(trace, "turn 0: record reads", () => 1),
+    },
+    {
+      // The resume after an answer ends with AgentSession's [CONTINUE] row, a user row.
+      name: "a resume after an answer reads chat.jsonl for a record",
+      law: "a request that ends with no partial row reads no record",
+      difference: "not with a partial row",
+      history: { constructed: "an answer, then resume" },
+      corrupt: (trace) => editValue(trace, "turn 1: record reads", () => 1),
     },
   ],
 });
@@ -4026,7 +4080,7 @@ oracleProperty({
   law: {
     statement:
       "For every request whose row write fails, the request still goes out and the failure is logged.",
-    authority: `AGENTS.md self-healing rule: invalid persisted state is sanitized or filtered at load/request time, never allowed to brick a workspace. ${DECISION_R7}: For every request whose row write fails, the request still goes out and the failure is logged (Option A). HistoryService returns its failures (it never throws them), and recordSentContinue's and recordRequestRows's docs say a row whose write fails stays as it was.`,
+    authority: `AGENTS.md self-healing rule: invalid persisted state is sanitized or filtered at load/request time, never allowed to brick a workspace. ${DECISION_R7}: For every request whose row write fails, the request still goes out and the failure is logged (Option A). ${DECISION_R7} (F7L, round 8, Option A): "the failure is logged" means exactly one warning that names the workspace and carries the write's error, and no warning when no write failed. HistoryService returns its failures (it never throws them), and recordSentContinue's and recordRequestRows's docs say a row whose write fails stays as it was.`,
     limits: `${SCOPE} The driver fails the one record write of the turn the history picks, its record row's (an agent switch note or a new MCP Apps context block, the [CONTINUE] folded in) or recordSentContinue's (the HistoryService recordRequestRows is given returns an error and writes nothing), and drives the same chat again with every write working. The law judges the request whose write failed: it goes out with the bytes the working run sends, and the warnings the log feed receives while its records are written are one that names the workspace and carries the write's error. A request whose write works logs none, in either run: a warning there reports a failure that did not happen. The requests after the failure are not compared: their rebuild reads the row without its record. ${NOT_GENERATED}`,
   },
   histories: failedWriteHistories,
