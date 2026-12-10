@@ -122,7 +122,7 @@ struct FastModeTests {
         #expect(chat.provider == .openai && !chat.ultrafast)
     }
 
-/// chatCommands.ts speed-mode-toggle: a route without the speed refuses with the web's toast,
+    /// chatCommands.ts speed-mode-toggle: a route without the speed refuses with the web's toast,
     /// otherwise the command toggles the shown tier like the row does.
     @Test func slashSpeedTogglesTheShownTierOrRefusesTheRoute() {
         func rows(_ openai: JSONValue = Self.configured, chatTier: String? = nil) -> FastMode.SpeedRows {
