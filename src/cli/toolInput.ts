@@ -25,6 +25,7 @@ export interface ParsedToolArgs {
   flags: Record<string, unknown>;
   json?: JsonSource;
   output: "text" | "json";
+  help: boolean;
 }
 
 export class ToolArgsError extends Error {}
@@ -165,6 +166,7 @@ class ArgReader {
 
   nextFlag(): { key: string; inline?: string } {
     const arg = this.args[this.index++];
+    if (arg === "-h") return { key: "help" };
     if (!arg.startsWith("--") || arg === "--") {
       throw new ToolArgsError(
         `unexpected argument ${JSON.stringify(arg)}; every value follows a --flag`
@@ -246,11 +248,14 @@ export function parseToolArgs(
   args: readonly string[]
 ): ParsedToolArgs {
   const flags = flagsOf(description.inputSchema).filter((flag) => !CLI_OPTION_NAMES.has(flag.name));
-  const parsed: ParsedToolArgs = { flags: {}, output: "text" };
+  const parsed: ParsedToolArgs = { flags: {}, output: "text", help: false };
   const reader = new ArgReader(args);
   while (reader.hasNext()) {
+    // Only in a flag's place: `--message --help` is a message.
     const arg = reader.nextFlag();
-    if (arg.key === "json") {
+    if (arg.key === "help") {
+      parsed.help = true;
+    } else if (arg.key === "json") {
       if (parsed.json !== undefined) throw new ToolArgsError("--json given twice");
       parsed.json = jsonSourceOf(reader.value(arg.key, arg.inline));
     } else if (arg.key === "output") {

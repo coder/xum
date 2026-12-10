@@ -73,6 +73,15 @@ describe("parseToolArgs", () => {
     expect(parseError(["--options", "{depth"])).toContain("--options takes JSON text");
   });
 
+  test("--help and -h ask for help only in a flag's place, not as a flag's value", () => {
+    expect(parse(["--note", "x", "-h"]).help).toBe(true);
+    expect(parse(["--help"]).help).toBe(true);
+    expect(parse(["--note", "--help", "--tags", "-h"])).toMatchObject({
+      help: false,
+      flags: { note: "--help", tags: ["-h"] },
+    });
+  });
+
   test("kebab-case flags name snake_case and camelCase properties", () => {
     expect(parse(["--task-id", "t2"]).flags).toEqual({ task_id: "t2" });
     const camel: ToolInputJsonSchema = {
@@ -88,6 +97,7 @@ describe("parseToolArgs", () => {
       flags: {},
       json: { kind: "stdin" },
       output: "json",
+      help: false,
     });
     expect(parse(["--json=@in.json"]).json).toEqual({ kind: "file", path: "in.json" });
     expect(toolHelpText({ name: "t", description: "", inputSchema: SCHEMA })).toContain(

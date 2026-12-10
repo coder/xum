@@ -47,6 +47,15 @@ const NOT_BRIDGED: ReadonlySet<string> = new Set([
   // process dies; until then only the model calls them.
   "task",
   "workflow_run",
+  // What these do reaches the user or the next request only through the call's transcript row
+  // (the question card, the todo and review panels, an attachment, a sub-agent's report, a
+  // context rollover). A bridged call has no row until the side log lands.
+  "ask_user_question",
+  "todo_write",
+  "review_pane_update",
+  "attach_file",
+  "agent_report",
+  "new_context",
 ]);
 
 /** Fields that background a call or wait on background work: a bridged call blocks instead. */
@@ -357,8 +366,26 @@ async function modelOutputOf(
 function isErrorResult(output: unknown): boolean {
   return (
     isPlainObject(output) &&
-    (isFailureFlag(output) || isHookBlock(output) || isMCPErrorContentOutput(output))
+    (isFailureFlag(output) ||
+      isFailureStatus(output) ||
+      isHookBlock(output) ||
+      isMCPErrorContentOutput(output))
   );
+}
+
+/** The task tools' failure statuses (task_send_message, task_retitle, task_workspace_lifecycle). */
+const FAILURE_STATUSES: ReadonlySet<unknown> = new Set([
+  "error",
+  "failed",
+  "not_found",
+  "invalid_scope",
+  "not_active",
+  "refused",
+  "rate_limited",
+]);
+
+function isFailureStatus(output: Record<string, unknown>): boolean {
+  return FAILURE_STATUSES.has(output.status);
 }
 
 /** Xum's `{ success: false }` or MCP's `{ isError: true }`. */

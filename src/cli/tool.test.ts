@@ -72,6 +72,14 @@ const failing = tool({
   execute: () => ({ success: false, error: "nothing to do" }),
 });
 
+/** Answers as the task tools do: a status, with failures among them. */
+const retitle = tool({
+  description: "Retitles a task.",
+  inputSchema: z.object({ task_id: z.string() }),
+  execute: ({ task_id }: { task_id: string }) =>
+    task_id === "missing" ? { status: "not_found", taskId: task_id } : { status: "retitled" },
+});
+
 const throwing = tool({
   description: "Always throws.",
   inputSchema: z.object({}),
@@ -83,11 +91,13 @@ let work: DisposableTempDir;
 let bridge: XumToolBridgeService;
 let mcp: MCPClientHandle;
 let env: NodeJS.ProcessEnv;
+let todoWrite: Tool;
 
 beforeAll(async () => {
   home = new DisposableTempDir("xum-tool-cli-home");
   work = new DisposableTempDir("xum-tool-cli-work");
   const config = createTestToolConfig(work.path, { workspaceId: "ws-cli" });
+  todoWrite = createTodoWriteTool(config);
   mcp = await createMCPClient({
     transport: new StdioClientTransport({
       command: process.execPath,
@@ -117,11 +127,12 @@ beforeAll(async () => {
   const turnTools: Record<string, Tool> = {
     ...assembled,
     bash: createBashTool(config),
-    todo_write: createTodoWriteTool(config),
+    todo_write: todoWrite,
     todo_read: createTodoReadTool(config),
     paged,
     spawnish,
     failing,
+    retitle,
     throwing,
     ...mcpTools,
   };
@@ -191,10 +202,10 @@ describe("xum tool", () => {
       "fixture_search",
       "fixture_snapshot",
       "paged",
+      "retitle",
       "spawnish",
       "throwing",
       "todo_read",
-      "todo_write",
     ]);
     expect(run.stdout).toContain("Search the fixture notes.");
     expect(run.stdout).not.toContain("Answers with the arguments");
@@ -219,6 +230,10 @@ describe("xum tool", () => {
     expect(run).toMatchObject({ code: 0, stderr: "" });
     expect(run.stdout).toBe(
       'search got {"query":"red fox","tags":["a","b"],"limit":2,"exact":false,"filter":{"author":"ann"}}\n'
+    );
+    // A value that reads like --help is still the tool's input.
+    expect((await xum(["fixture_search", "--query", "--help"])).stdout).toBe(
+      'search got {"query":"--help"}\n'
     );
   });
 
@@ -268,17 +283,12 @@ describe("xum tool", () => {
     });
   });
 
-  test("todo_write through the bridge writes the todo list that todo_read returns", async () => {
-    const bad = await xum(["todo_write", "--todos", '[{"content":"a","status":"later"}]']);
-    expect(bad.code).toBe(2);
-    expect(bad.stderr).toContain("/todos/0/status");
-
-    const write = await xum([
-      "todo_write",
-      "--todos",
-      '[{"content":"Read the code","status":"in_progress"}]',
-    ]);
-    expect(write).toMatchObject({ code: 0, stdout: '{"success":true,"count":1}\n' });
+  test("todo_write is not served until the side log; todo_read reads the list execute wrote", async () => {
+    expect(await xum(["todo_write", "--help"])).toMatchObject({ code: 2, stdout: "" });
+    await todoWrite.execute?.(
+      { todos: [{ content: "Read the code", status: "in_progress" }] },
+      { toolCallId: "model-call", messages: [], context: undefined }
+    );
     const read = await xum(["todo_read", "--output", "json"]);
     expect(JSON.parse(read.stdout)).toMatchObject({
       todos: [{ content: "Read the code", status: "in_progress" }],
@@ -314,6 +324,11 @@ describe("xum tool", () => {
     const mcpError = await xum(["fixture_explode"]);
     expect(mcpError).toMatchObject({ code: 1, stdout: "" });
     expect(mcpError.stderr).toContain("explode: it blew up");
+
+    const missing = await xum(["retitle", "--task-id", "missing"]);
+    expect(missing).toMatchObject({ code: 1, stdout: "" });
+    expect(missing.stderr).toContain("not_found");
+    expect(await xum(["retitle", "--task-id", "t1"])).toMatchObject({ code: 0, stderr: "" });
   });
 
   test("media parts are saved to files and their paths printed; --output json prints the whole result", async () => {

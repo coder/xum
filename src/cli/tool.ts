@@ -161,9 +161,10 @@ async function readInput(
   description: BridgedToolDescription,
   args: readonly string[],
   io: ToolCliIo
-): Promise<Pick<BridgedToolCallRequest, "input" | "output">> {
+): Promise<{ help: true } | Pick<BridgedToolCallRequest, "input" | "output">> {
   try {
     const parsed = parseToolArgs(description, args);
+    if (parsed.help) return { help: true };
     const json =
       parsed.json !== undefined ? parseJsonObject(await readJsonSource(parsed.json, io)) : {};
     return { input: { ...json, ...parsed.flags }, output: parsed.output };
@@ -225,12 +226,12 @@ async function runTool(
   context: { io: ToolCliIo; env: NodeJS.ProcessEnv }
 ): Promise<ExitCode> {
   const description = (await callBridge(bridge, "describe", { name })) as BridgedToolDescription;
-  if (args.includes("--help") || args.includes("-h")) {
+  const input = await readInput(description, args, context.io);
+  if ("help" in input) {
     context.io.stdout.write(toolHelpText(description));
     return EXIT.done;
   }
-  const request = { name, ...(await readInput(description, args, context.io)) };
-  const answer = (await callBridge(bridge, "call", request)) as BridgedToolCallAnswer;
+  const answer = (await callBridge(bridge, "call", { name, ...input })) as BridgedToolCallAnswer;
   return writeAnswer(answer, context.io, context.env);
 }
 
