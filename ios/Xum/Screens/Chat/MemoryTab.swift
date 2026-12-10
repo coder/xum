@@ -20,14 +20,14 @@ struct MemoryTab: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            // The web's ConsolidationFooter renders outside the file list (MemoryBrowser.tsx), so a
-            // workspace with no files yet can still run and report a consolidation.
+            // The web's ConsolidationFooter renders outside the file list (MemoryBrowser.tsx), so it shows
+            // even when the listing fails or a workspace has no files yet.
             if !store.memoriesLoaded {
                 ProgressView().frame(maxWidth: .infinity).padding(.vertical, 40)
-            } else if let error = store.memoryError {
-                note("exclamationmark.triangle", error)
             } else {
-                if store.memories.isEmpty {
+                if let error = store.memoryError {
+                    note("exclamationmark.triangle", error)
+                } else if store.memories.isEmpty {
                     note("brain", "No memory files yet. The agent records durable facts and preferences here as it works.")
                 } else {
                     ForEach(Self.scopes, id: \.id) { scope in
@@ -106,11 +106,9 @@ struct MemoryTab: View {
                 Divider().overlay(XumColor.border).padding(.leading, 14)
                 recordRow("Global", store.globalConsolidation)
                 Divider().overlay(XumColor.border).padding(.leading, 14)
-                HStack(alignment: .firstTextBaseline) {
-                    Text("A run summarizes the conversation into these memory files.")
-                        .textStyle(.caption).foregroundStyle(XumColor.contentSecondary)
+                HStack {
                     Spacer(minLength: 8)
-                    Button(running ? "Consolidating" : "Consolidate now") { Task { await runConsolidation() } }
+                    Button(running ? "Consolidating…" : "Consolidate now") { Task { await runConsolidation() } }
                         .buttonStyle(CardChipStyle(kind: .secondary))
                         .disabled(running)
                 }
@@ -149,10 +147,11 @@ struct MemoryTab: View {
 
     private func runConsolidation() async {
         running = true
+        // The web clears a stale error before starting a new run.
+        runError = nil
         defer { running = false }
         do {
             try await store.consolidate()
-            runError = nil
         } catch {
             runError = error.localizedDescription
             return

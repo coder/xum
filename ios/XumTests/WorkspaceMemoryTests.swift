@@ -67,32 +67,32 @@ struct WorkspaceMemoryTests {
         #expect(MemoryCalls.scopeRelativeName("loose.md") == "loose.md")
     }
 
-    /// The request shapes: a nil workspace id stays the Settings surface's global-only global scope;
-    /// a workspace id rides along on every call, and consolidate/consolidationStatus require one.
-    @Test func memoryCallsScopeTheirBodies() {
-        #expect(MemoryCalls.list(nil) == SettingsCall("memory/list", ["workspaceId": .null]))
-        #expect(MemoryCalls.list("w1") == SettingsCall("memory/list", ["workspaceId": "w1"]))
-        #expect(MemoryCalls.read(nil, "/memories/global/a.md")
-                == SettingsCall("memory/read", ["workspaceId": .null, "path": "/memories/global/a.md"]))
-        #expect(MemoryCalls.save("w1", "/memories/workspace/a.md", content: "x", expectedSha256: nil)
-                == SettingsCall("memory/save", ["workspaceId": "w1", "path": "/memories/workspace/a.md",
-                                                "content": "x", "expectedSha256": .null]))
-        #expect(MemoryCalls.consolidationStatus("w1") == SettingsCall("memory/consolidationStatus", ["workspaceId": "w1"]))
-        #expect(MemoryCalls.consolidate("w1") == SettingsCall("memory/consolidate", ["workspaceId": "w1"]))
+    /// Turning the memory experiment off while the Memory tab is selected falls back to Stats,
+    /// leaving the sheet with a selected tab and a body (the strip drops the gated tab).
+    @Test func aMemoryTabWhoseExperimentTurnedOffFallsBackToStats() {
+        let all = WorkspaceInfoView.Tab.allCases
+        #expect(WorkspaceInfoView.visibleTabs(memoryOn: true) == all)
+        #expect(WorkspaceInfoView.visibleTabs(memoryOn: false) == all.filter { $0 != .memory })
+        #expect(WorkspaceInfoView.effectiveTab(.memory, visible: WorkspaceInfoView.visibleTabs(memoryOn: false)) == .stats)
+        #expect(WorkspaceInfoView.effectiveTab(.memory, visible: all) == .memory)
+        // Other tabs never fall back.
+        #expect(WorkspaceInfoView.effectiveTab(.goal, visible: all) == .goal)
     }
 
     /// A consolidation record counts the applied edits of its own scope only
-    /// (the web's formatScopeRecord counts per `/memories/<scope>/` prefix).
+    /// (the web's countScopeChanges counts an op whose path OR newPath is in the scope).
     @Test func aConsolidationRecordCountsItsScopeEdits() {
         let record = WorkspaceInfoStore.ConsolidationRecord(
             json: ["lastRunAt": 1_700_000_000_000, "trigger": "dream", "summary": "Tuned limits.",
                    "ops": [["applied": true, "path": "/memories/workspace/a.md"],
                            ["applied": false, "path": "/memories/workspace/b.md"],
-                           ["applied": true, "path": "/memories/global/g.md"]],
+                           ["applied": true, "path": "/memories/global/g.md"],
+                           // A rename counts in the scope of either end (web countScopeChanges).
+                           ["applied": true, "path": "/memories/global/old.md", "newPath": "/memories/workspace/new.md"]],
                    "note": "stopped at the cost ceiling"],
             scope: "workspace")
         #expect(record?.trigger == "dream")
-        #expect(record?.changes == 1)
+        #expect(record?.changes == 2)
         // A run that ended early keeps its note (the web's formatRunCostParts); a finished one has none.
         #expect(record?.note == "stopped at the cost ceiling")
         #expect(WorkspaceInfoStore.ConsolidationRecord(

@@ -106,14 +106,6 @@ enum MemoryCalls {
         SettingsCall("memory/delete", ["workspaceId": .optional(workspaceId), "path": .string(path)])
     }
 
-    static func consolidationStatus(_ workspaceId: String) -> SettingsCall {
-        SettingsCall("memory/consolidationStatus", ["workspaceId": .string(workspaceId)])
-    }
-
-    static func consolidate(_ workspaceId: String) -> SettingsCall {
-        SettingsCall("memory/consolidate", ["workspaceId": .string(workspaceId)])
-    }
-
     /// The file name shown in a list: the path relative to its scope root
     /// (`/memories/<scope>/...`, MEMORY_VIRTUAL_ROOT on the web).
     static func scopeRelativeName(_ path: String) -> String {

@@ -751,6 +751,8 @@ final class WorkspaceInfoStore {
         var lastRunAt: Date
         var trigger: String
         var summary: String
+        /// Applied edits that touched this scope, as the web's countScopeChanges counts them: an op
+        /// whose path or newPath is in the scope (a rename counts at either end).
         var changes: Int
         /// Why the run ended before finishing (cost ceiling, timeout), as the web's
         /// formatRunCostParts appends it, so a stopped run does not read like a completed one.
@@ -764,7 +766,8 @@ final class WorkspaceInfoStore {
             note = j["note"]?.string
             let prefix = "/memories/\(scope)/"
             changes = (j["ops"]?.array ?? []).filter { op in
-                op["applied"]?.bool == true && (op["path"]?.string ?? "").hasPrefix(prefix)
+                op["applied"]?.bool == true && ((op["path"]?.string ?? "").hasPrefix(prefix)
+                    || (op["newPath"]?.string ?? "").hasPrefix(prefix))
             }.count
         }
     }

@@ -61,9 +61,18 @@ struct WorkspaceInfoView: View {
     }
 
     /// The Memory tab shows only while the memory experiment is on, as the web right sidebar does.
-    private var tabs: [Tab] {
-        let memoryOn = model.serverConfig?["experiments"]?[Experiment.memory]?.bool == true
-        return Tab.allCases.filter { $0 != .memory || memoryOn }
+    private var tabs: [Tab] { Self.visibleTabs(memoryOn: memoryOn) }
+
+    private var memoryOn: Bool { model.serverConfig?["experiments"]?[Experiment.memory]?.bool == true }
+
+    static func visibleTabs(memoryOn: Bool) -> [Tab] {
+        Tab.allCases.filter { $0 != .memory || memoryOn }
+    }
+
+    /// A tab that left the strip (its experiment turned off while selected) falls back to Stats
+    /// instead of leaving the sheet with no tab selected and no body.
+    static func effectiveTab(_ tab: Tab, visible: [Tab]) -> Tab {
+        visible.contains(tab) ? tab : .stats
     }
 
     var body: some View {
@@ -80,8 +89,12 @@ struct WorkspaceInfoView: View {
                 .id(detail)
                 .transition(.move(edge: .trailing))
             } else {
-                InfoTabStrip(selection: $tab, tabs: tabs)
-                if tab == .timeline {
+                InfoTabStrip(selection: Binding(
+                    get: { Self.effectiveTab(tab, visible: tabs) },
+                    set: { tab = $0 }
+                ), tabs: tabs)
+                let effective = Self.effectiveTab(tab, visible: tabs)
+                if effective == .timeline {
                     TimelineTab(
                         store: store,
                         onRevealAnchor: onRevealAnchor,
@@ -90,7 +103,7 @@ struct WorkspaceInfoView: View {
                 } else {
                     ScrollView {
                         Group {
-                            switch tab {
+                            switch effective {
                             case .stats: StatsTab(store: store, chat: chat, workspace: workspace,
                                                   serverName: model.servers.current?.name, onCompact: onCompact,
                                                   composerModel: composerModel)
@@ -107,7 +120,7 @@ struct WorkspaceInfoView: View {
                         .padding(.bottom, 24)
                     }
                     .refreshable { await refresh() }
-                    .task(id: tab) { await refresh() }
+                    .task(id: effective) { await refresh() }
                 }
             }
         }
@@ -1355,6 +1368,9 @@ private struct InfoTabStrip: View {
                 .padding(.horizontal, 16)
             }
             .padding(.vertical, 8)
+            // Returning from a detail rebuilds the strip, so bring the selected chip back into
+            // view; on a fresh open this is a no-op for the leading Stats chip.
+            .onAppear { proxy.scrollTo(selection) }
             .onChange(of: selection) { _, tab in proxy.scrollTo(tab) }
         }
     }
