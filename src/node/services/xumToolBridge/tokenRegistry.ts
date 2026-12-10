@@ -33,16 +33,23 @@ function digestOf(token: string): string {
 }
 
 /**
- * In-memory bridge tokens, one per bash call. A token is never revoked by its script ending:
- * every process the call started keeps the bridge until a user Stop, a banner Terminate of that
- * call, or the workspace stopping. Entries are keyed by the token's digest, so a lookup never
- * compares secrets character by character.
+ * In-memory bridge tokens, one per bash call (the contract is in xumToolBridgeService.ts).
+ * Entries are keyed by the token's digest, so a lookup never compares secrets character by
+ * character.
  */
 export class BridgeTokenRegistry {
   private readonly byDigest = new Map<string, Entry>();
   private readonly digestsByWorkspace = new Map<string, Set<string>>();
+  /** Bumped by every workspace revocation; a turn that saw an older value mints nothing. */
+  private readonly epochs = new Map<string, number>();
 
-  mint(input: BridgeCallInput): { token: string; call: BridgeCall } {
+  epochOf(workspaceId: string): number {
+    return this.epochs.get(workspaceId) ?? 0;
+  }
+
+  /** A new token, unless the workspace's tokens were revoked since `epoch` was read. */
+  mint(input: BridgeCallInput, epoch: number): { token: string; call: BridgeCall } | undefined {
+    if (this.epochOf(input.workspaceId) !== epoch) return undefined;
     const token = TOKEN_PREFIX + randomBytes(32).toString("base64url");
     const digest = digestOf(token);
     const revoke = new AbortController();
@@ -69,8 +76,10 @@ export class BridgeTokenRegistry {
     this.byDigest.get(digestOf(token))?.processIds.add(processId);
   }
 
-  /** User Stop and workspace stop: every token of the workspace. */
+  /** User Stop and workspace stop: every token of the workspace, and every later mint of a turn
+   * that started before it. */
   revokeWorkspace(workspaceId: string): void {
+    this.epochs.set(workspaceId, this.epochOf(workspaceId) + 1);
     for (const digest of [...(this.digestsByWorkspace.get(workspaceId) ?? [])]) {
       this.revokeDigest(digest);
     }

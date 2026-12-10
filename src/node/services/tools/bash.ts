@@ -14,7 +14,7 @@ import {
   BASH_TRUNCATE_MAX_FILE_BYTES,
 } from "@/common/constants/toolLimits";
 import { NON_INTERACTIVE_ENV_VARS } from "@/common/constants/env";
-import { XUM_TOOL_BRIDGE_UNSET_ENV } from "@/common/constants/xumToolBridge";
+import { SERVER_AUTH_TOKEN_ENV_NAMES } from "@/common/constants/xumToolBridge";
 import type { BashCallBridge } from "@/node/services/xumToolBridge/xumToolBridgeService";
 import { shellQuote } from "@/common/utils/shell";
 import { EXIT_CODE_ABORTED, EXIT_CODE_TIMEOUT } from "@/common/constants/exitCodes";
@@ -1220,11 +1220,6 @@ function backgroundTimeoutSecs(requested: number | null | undefined): number | u
   return requested ?? undefined;
 }
 
-/**
- * Bash execution tool factory for AI assistant
- * Creates a bash tool that can execute commands with a configurable timeout
- * @param config Required configuration including working directory
- */
 interface BashBridgeExec {
   env: Readonly<Record<string, string>>;
   /** Puts the `xum` shim first on PATH. It runs after tool_env, which may rewrite PATH. */
@@ -1251,17 +1246,22 @@ async function openBashBridge(
   toolCallId: string | undefined
 ): Promise<BashBridgeExec> {
   if (bridge === undefined) return NO_BASH_BRIDGE;
-  const unset = { unsetHostEnv: XUM_TOOL_BRIDGE_UNSET_ENV };
+  const unset = { unsetHostEnv: SERVER_AUTH_TOKEN_ENV_NAMES };
   const grant = toolCallId ? await bridge.openCall(toolCallId) : null;
   if (grant === null) return { ...NO_BASH_BRIDGE, execOptions: unset };
   return {
     env: grant.env,
     pathPrelude: `export PATH=${shellQuote(grant.pathDir)}":$PATH"\n`,
     execOptions: { ...unset, sandboxReadPaths: [...grant.sandboxReadPaths] },
-    bindProcess: (processId) => grant.bindProcess(processId),
+    bindProcess: grant.bindProcess,
   };
 }
 
+/**
+ * Bash execution tool factory for AI assistant
+ * Creates a bash tool that can execute commands with a configurable timeout
+ * @param config Required configuration including working directory
+ */
 export const createBashTool: ToolFactory = (config: ToolConfiguration) => {
   // Select limits based on overflow policy
   // truncate = IPC calls (generous limits for UI features, no line limit, no per-line limit)

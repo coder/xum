@@ -47,7 +47,7 @@ export interface BashCallBridgeGrant {
   readonly pathDir: string;
   readonly sandboxReadPaths: readonly string[];
   /** The call's command now runs as this background process. */
-  bindProcess(processId: string): void;
+  readonly bindProcess: (processId: string) => void;
 }
 
 /** The bridge as one turn attempt's bash tool sees it. */
@@ -105,7 +105,9 @@ async function readJsonBody(req: http.IncomingMessage): Promise<unknown> {
 
 /** The workspace and operation a request names, after the transport checks. */
 function requestTarget(req: http.IncomingMessage): { workspaceId: string; op: string } {
-  // A page in a browser can send requests to loopback; it cannot make its Host this listener's.
+  // DNS rebinding: a page whose name now points at 127.0.0.1 still sends its own Host. A page
+  // that addresses 127.0.0.1 directly cannot send the Authorization header without a preflight,
+  // which the bridge never answers.
   if (req.headers.host !== `127.0.0.1:${String(req.socket.localPort)}`) {
     throw new BridgeRefusal(403, "wrong host");
   }
@@ -137,7 +139,9 @@ export class XumToolBridgeService {
   }
 
   forTurn(turn: XumToolBridgeTurn): BashCallBridge {
-    return { openCall: (toolCallId) => this.openCall({ ...turn, toolCallId }) };
+    // A Stop or archive revokes while the turn may still run bash calls: they get no token.
+    const epoch = this.tokens.epochOf(turn.workspaceId);
+    return { openCall: (toolCallId) => this.openCall({ ...turn, toolCallId }, epoch) };
   }
 
   revokeWorkspace(workspaceId: string): void {
@@ -160,7 +164,10 @@ export class XumToolBridgeService {
     });
   }
 
-  private async openCall(input: BridgeCallInput): Promise<BashCallBridgeGrant | null> {
+  private async openCall(
+    input: BridgeCallInput,
+    epoch: number
+  ): Promise<BashCallBridgeGrant | null> {
     const launch = this.options.cliLaunch;
     if (this.stopped || launch === null) return null;
     let port: number;
@@ -168,14 +175,16 @@ export class XumToolBridgeService {
     try {
       [port, shim] = await Promise.all([this.ensureListening(), this.ensureShim(launch)]);
     } catch (error) {
+      if (this.stopped) return null;
       log.warn("[xum-tool-bridge] unavailable; the bash call runs without `xum tool`", {
         workspaceId: input.workspaceId,
         error: getErrorMessage(error),
       });
       return null;
     }
-    if (this.stopped) return null;
-    const { token } = this.tokens.mint(input);
+    const minted = this.stopped ? undefined : this.tokens.mint(input, epoch);
+    if (minted === undefined) return null;
+    const { token } = minted;
     return {
       env: {
         [XUM_TOOL_URL_ENV]: `http://127.0.0.1:${port}/workspaces/${encodeURIComponent(input.workspaceId)}`,
@@ -245,11 +254,12 @@ export class XumToolBridgeService {
     }
     const op = this.ops.get(target.op);
     if (op === undefined) throw new BridgeRefusal(404, `unknown bridge operation: ${target.op}`);
-    const input = await readJsonBody(req);
+    // Before the body is read: a CLI that dies while it sends must abort the operation too.
     const disconnected = new AbortController();
     res.once("close", () => {
       if (!res.writableFinished) disconnected.abort();
     });
+    const input = await readJsonBody(req);
     const result = await op({
       call,
       input,

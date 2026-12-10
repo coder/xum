@@ -153,6 +153,25 @@ describe("XumToolBridgeService", () => {
     ).toBeNull();
   });
 
+  // A Stop or archive revokes while the turn may still run a bash call (a descendant before its
+  // stream stops, a call already waiting for the listener): that call gets no token.
+  test("a turn that started before its workspace's tokens were revoked gets no new token", async () => {
+    const { bridge } = createBridge();
+    const before = bridge.forTurn({ workspaceId: "ws-a", messageId: "m1", turnTools: () => ({}) });
+    const otherWorkspace = bridge.forTurn({
+      workspaceId: "ws-b",
+      messageId: "m2",
+      turnTools: () => ({}),
+    });
+    const pending = before.openCall("waiting-for-the-listener");
+    bridge.revokeWorkspace("ws-a");
+    expect(await pending).toBeNull();
+    expect(await before.openCall("after-the-stop")).toBeNull();
+    expect(await otherWorkspace.openCall("unaffected")).not.toBeNull();
+    // The next turn of the workspace has the bridge again.
+    expect(await openCall(bridge, "ws-a", "next-turn")).not.toBeNull();
+  });
+
   test("an operation resolves the tools its turn attempt sent, as they are at request time", async () => {
     const { bridge } = createBridge({
       ...BRIDGE_OPS,

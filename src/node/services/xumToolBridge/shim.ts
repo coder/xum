@@ -62,11 +62,25 @@ export async function ensureXumShim(xumHome: string, launch: XumCliLaunch): Prom
     await fs.mkdir(dir, { recursive: true });
     const temp = `${file}.${randomBytes(6).toString("hex")}.tmp`;
     await fs.writeFile(temp, content, { flag: "wx" });
-    // Explicit: the CLI's umask (077) would drop group and other bits from a create mode.
-    await fs.chmod(temp, 0o555);
-    await fs.rename(temp, file);
+    try {
+      // Explicit: the CLI's umask (077) would drop group and other bits from a create mode.
+      await fs.chmod(temp, 0o555);
+      await fs.rename(temp, file);
+    } catch (error) {
+      await fs.rm(temp, { force: true });
+      throw error;
+    }
   }
-  // The router runs from its package: dist/cli/index.js needs the package's node_modules.
+  return { dir, readPaths: [dir, ...installReadPaths(launch)] };
+}
+
+/**
+ * What the sandbox must open for the launch to run: the router's package (dist/cli/index.js needs
+ * its node_modules) and the runtime, which for the macOS app is its whole bundle (frameworks and
+ * app.asar.unpacked sit beside the binary).
+ */
+function installReadPaths(launch: XumCliLaunch): string[] {
   const packageRoot = path.resolve(path.dirname(launch.entry), "..", "..");
-  return { dir, readPaths: [dir, packageRoot, launch.execPath] };
+  const appBundle = /^(.*\.app)\/Contents\/MacOS\/[^/]+$/.exec(launch.execPath)?.[1];
+  return [packageRoot, appBundle ?? launch.execPath];
 }

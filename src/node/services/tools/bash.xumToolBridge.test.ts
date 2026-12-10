@@ -100,8 +100,12 @@ describe("bash with the xum tool bridge", () => {
     });
   });
 
-  it("leaves bash as it was without the bridge (the experiment is off)", async () => {
+  // A Xum started from a bridged bash call gets that call's bridge in its env; its own bash must
+  // not inherit it, whether it hands out a bridge or not.
+  it("leaves bash as it was without the bridge, minus an outer Xum's bridge", async () => {
     const { config } = setup({ bridge: false });
+    setHostEnv("XUM_TOOL_URL", "http://127.0.0.1:1/workspaces/outer");
+    setHostEnv("XUM_TOOL_TOKEN", "outer-token");
     const result = (await createBashTool(config).execute!(
       {
         script: 'echo "api=${XUM_SERVER_AUTH_TOKEN-unset} url=${XUM_TOOL_URL-unset}"',

@@ -6,10 +6,11 @@ export const XUM_TOOL_URL_ENV = "XUM_TOOL_URL";
 export const XUM_TOOL_TOKEN_ENV = "XUM_TOOL_TOKEN";
 
 /**
- * Bash with the bridge does not get the instance API token: that API answers consent routes
- * (sandbox approvals, questions, trust) that an agent must never answer.
+ * The instance API token, which agent commands do not get where Xum can keep it from them
+ * (sandboxed commands, bash with the bridge): that API answers consent routes (sandbox approvals,
+ * questions, trust) that an agent must never answer.
  */
-export const XUM_TOOL_BRIDGE_UNSET_ENV = [
+export const SERVER_AUTH_TOKEN_ENV_NAMES = [
   "XUM_SERVER_AUTH_TOKEN",
   "MUX_SERVER_AUTH_TOKEN",
 ] as const;

@@ -7446,7 +7446,6 @@ export class WorkspaceService
       removal.checkLeftoverProcesses === true
         ? await this.backgroundProcessManager.list(workspaceId)
         : undefined;
-    this.xumToolBridge.revokeWorkspace(workspaceId);
     await this.backgroundProcessManager.cleanup(workspaceId, { failClosedAfterDrainTimeout: true });
     if (tasks == null) return {};
     const taskIdByProcessGroup = new Map(
@@ -7813,6 +7812,9 @@ export class WorkspaceService
         });
       }
 
+      // Every removal path, with or without metadata: a process that outlives the removal
+      // (setsid, tmux) keeps no bridge.
+      this.xumToolBridge.revokeWorkspace(workspaceId);
       const metadataResult = await this.aiService.getWorkspaceMetadata(workspaceId);
       if (metadataResult.success) {
         const metadata = metadataResult.data;
