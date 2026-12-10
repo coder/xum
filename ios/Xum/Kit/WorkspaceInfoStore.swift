@@ -475,14 +475,17 @@ final class WorkspaceInfoStore {
         var lastRunAt: Date
         var trigger: String
         var summary: String
-        /// Applied edits that touched this record's scope, as the web counts them per scope line.
         var changes: Int
+        /// Why the run ended before finishing (cost ceiling, timeout), as the web's
+        /// formatRunCostParts appends it, so a stopped run does not read like a completed one.
+        var note: String?
 
         init?(json j: JSONValue?, scope: String) {
             guard let j, !j.isNull else { return nil }
             lastRunAt = Date(timeIntervalSince1970: (j["lastRunAt"]?.double ?? 0) / 1000)
             trigger = j["trigger"]?.string ?? ""
             summary = j["summary"]?.string ?? ""
+            note = j["note"]?.string
             let prefix = "/memories/\(scope)/"
             changes = (j["ops"]?.array ?? []).filter { op in
                 op["applied"]?.bool == true && (op["path"]?.string ?? "").hasPrefix(prefix)

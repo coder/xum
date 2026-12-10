@@ -20,16 +20,20 @@ struct MemoryTab: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
+            // The web's ConsolidationFooter renders outside the file list (MemoryBrowser.tsx), so a
+            // workspace with no files yet can still run and report a consolidation.
             if !store.memoriesLoaded {
                 ProgressView().frame(maxWidth: .infinity).padding(.vertical, 40)
             } else if let error = store.memoryError {
                 note("exclamationmark.triangle", error)
-            } else if store.memories.isEmpty {
-                note("brain", "No memory files yet. The agent records durable facts and preferences here as it works.")
             } else {
-                ForEach(Self.scopes, id: \.id) { scope in
-                    let files = store.memories.filter { $0.scope == scope.id }
-                    if !files.isEmpty { section(scope.label, files) }
+                if store.memories.isEmpty {
+                    note("brain", "No memory files yet. The agent records durable facts and preferences here as it works.")
+                } else {
+                    ForEach(Self.scopes, id: \.id) { scope in
+                        let files = store.memories.filter { $0.scope == scope.id }
+                        if !files.isEmpty { section(scope.label, files) }
+                    }
                 }
                 if consolidationOn { consolidation }
             }
@@ -134,10 +138,13 @@ struct MemoryTab: View {
         .accessibilityHint(record?.summary ?? "")
     }
 
-    /// `<time> · <trigger> · <n> changes`, as the web's formatScopeRecord writes it.
+    /// `<time> · <trigger> · <n> changes`, plus the early-stop note when one exists
+    /// (the web's formatScopeRecord + formatRunCostParts).
     private static func line(_ record: WorkspaceInfoStore.ConsolidationRecord) -> String {
         let when = record.lastRunAt.formatted(.relative(presentation: .named))
-        return "\(when) · \(record.trigger) · \(record.changes) change\(record.changes == 1 ? "" : "s")"
+        var line = "\(when) · \(record.trigger) · \(record.changes) change\(record.changes == 1 ? "" : "s")"
+        if let note = record.note { line += " · \(note)" }
+        return line
     }
 
     private func runConsolidation() async {

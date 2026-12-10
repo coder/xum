@@ -88,10 +88,16 @@ struct WorkspaceMemoryTests {
             json: ["lastRunAt": 1_700_000_000_000, "trigger": "dream", "summary": "Tuned limits.",
                    "ops": [["applied": true, "path": "/memories/workspace/a.md"],
                            ["applied": false, "path": "/memories/workspace/b.md"],
-                           ["applied": true, "path": "/memories/global/g.md"]]],
+                           ["applied": true, "path": "/memories/global/g.md"]],
+                   "note": "stopped at the cost ceiling"],
             scope: "workspace")
         #expect(record?.trigger == "dream")
         #expect(record?.changes == 1)
+        // A run that ended early keeps its note (the web's formatRunCostParts); a finished one has none.
+        #expect(record?.note == "stopped at the cost ceiling")
+        #expect(WorkspaceInfoStore.ConsolidationRecord(
+            json: ["lastRunAt": 1_700_000_000_000, "trigger": "dream", "summary": "", "ops": []],
+            scope: "workspace")?.note == nil)
     }
 
     @Test func theStoreLoadsScopedMemoryAndConsolidation() async throws {
