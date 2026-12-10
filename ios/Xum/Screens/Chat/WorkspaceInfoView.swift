@@ -255,9 +255,6 @@ struct WorkspaceInfoView: View {
         case .stats:
             await store.loadUsage()
             await store.loadPostCompaction()
-            // The Branch row's git state and current branch: cheap probes so it is right
-            // before the picker ever opens (an external checkout included).
-            await store.loadBranchState()
         case .artifacts: await store.loadArtifacts()
         case .changes: await store.loadChanges()
         case .timeline: break
@@ -498,10 +495,11 @@ private struct StatsTab: View {
         }
     }
 
-    /// The web BranchSelector is offered for every repository workspace; outside a git repo it
-    /// shows plain text (the workspace name) with no interactive features. The Stats tab's load
-    /// probes the repo and the current branch (loadBranchState), so the row knows before the
-    /// picker ever opens; until that probe answers, an unloaded row keeps the workspace name.
+    /// The web BranchSelector is offered for every repository workspace; outside a git repo the
+    /// picker says so when opened. The row never probes on its own: opening Workspace Info must
+    /// not wake a stopped container runtime (executeBash calls ensureReady), so until the user
+    /// opens the picker the row shows the workspace's metadata name, like the web's overview row
+    /// before its gated passive git status answers.
     @ViewBuilder private func branchRow(_ workspace: Workspace) -> some View {
         if store.branchIsGit == false {
             InfoRow(label: "Branch", value: workspace.name, secondaryLabel: true)

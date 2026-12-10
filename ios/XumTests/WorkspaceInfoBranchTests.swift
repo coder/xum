@@ -182,28 +182,27 @@ struct WorkspaceInfoBranchTests {
         #expect(s.branch == "main")
     }
 
-    @Test func loadingTheBranchStateOnStatsShowIsAGitRepoAndCurrentBranch() async throws {
+    /// The Stats tab's refresh runs no branch probe: opening Workspace Info must not wake a stopped
+    /// container runtime (executeBash calls ensureReady), so the Branch row keeps the workspace's
+    /// metadata name until the picker is explicitly opened, which is what runs the web's commands.
+    @Test func aStatsRefreshRunsNoExecuteBashCallAndKeepsTheMetadataName() async throws {
         let server = Server()
-        server.locals = ["feature/a", "main"]
         let s = store(server)
+        await s.loadUsage()
+        await s.loadPostCompaction()
+        #expect(server.bodies.isEmpty)
         #expect(s.branchIsGit == nil)
         #expect(s.branch == nil)
-        await s.loadBranchState()
-        #expect(s.branchIsGit == true)
-        #expect(s.branch == "main")
-        // The stats load probes the repo cheaply; it does not fetch the picker's lists.
-        #expect(s.localBranches.isEmpty)
-        #expect(s.remotes.isEmpty)
-        #expect(server.bodies.filter { (($0["script"] as? String)?.contains("branch --sort=-committerdate")) == true }.count == 0)
     }
 
-    @Test func loadingBranchStateOutsideGitShowsPlainTextRowData() async throws {
+    @Test func openingThePickerRunsTheWebProbeAndCommands() async throws {
         let server = Server()
-        server.nonGit = true
         let s = store(server)
-        await s.loadBranchState()
-        #expect(s.branchIsGit == false)
-        #expect(s.branch == nil)
+        await s.openBranchPicker()
+        #expect(s.branchIsGit == true)
+        #expect(s.branch == "main")
+        let probe = server.bodies.filter { (($0["script"] as? String)?.contains("is-inside-work-tree")) == true }
+        #expect(probe.count == 1)
     }
 
     @Test func aMissingSuccessFieldIsNotASuccessfulCommand() async throws {

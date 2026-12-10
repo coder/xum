@@ -854,13 +854,10 @@ final class WorkspaceInfoStore {
 
     /// Explicit opens may wake a stopped runtime, so the probe distinguishes a definitive "not a
     /// git repository" from a transient failure (the web's repoState unknown keeps the old state).
-    /// The Info sheet's Stats tab runs the cheap form (`loadBranchState`) so the Branch row is
-    /// right before the picker ever opens; the picker's open fetches the branch lists on top.
-    func loadBranchState() async {
-        await loadBranches(loadLists: false)
-    }
-
-    func loadBranches(loadLists: Bool = true) async {
+    /// Only the picker's open runs these commands: opening Workspace Info itself must not wake a
+    /// stopped container runtime (executeBash calls ensureReady), so the Branch row shows the
+    /// workspace's metadata name until then, like the web's overview row.
+    func loadBranches() async {
         branchesLoading = true
         defer { branchesLoading = false }
         guard let probe = await bashRaw(scriptBody("git rev-parse --is-inside-work-tree", timeout: 5)) else { return }
@@ -876,7 +873,6 @@ final class WorkspaceInfoStore {
         } else {
             return
         }
-        guard loadLists else { await loadCurrentBranch(); return }
         async let current = bashRaw(scriptBody("git branch --show-current 2>/dev/null", timeout: 5))
         async let locals = bashRaw(scriptBody("git branch --sort=-committerdate --format='%(refname:short)' 2>/dev/null | head -\(Self.maxLocalBranches + 1)", timeout: 5))
         async let remoteList = bashRaw(scriptBody("git remote 2>/dev/null", timeout: 5))
@@ -893,12 +889,6 @@ final class WorkspaceInfoStore {
         if let rs, rs.ok {
             remotes = rs.output.split(separator: "\n").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
         }
-    }
-
-    /// The current branch alone, shared by the cheap stats load and the picker's full load.
-    private func loadCurrentBranch() async {
-        guard let c = await bashRaw(scriptBody("git branch --show-current 2>/dev/null", timeout: 5)), c.ok else { return }
-        setCurrentBranch(c.output)
     }
 
     private func setCurrentBranch(_ raw: String) {

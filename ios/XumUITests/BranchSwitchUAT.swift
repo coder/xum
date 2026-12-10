@@ -79,10 +79,10 @@ final class BranchSwitchUAT: XCTestCase {
 
         tap("Workspace info")
         tap("Stats")
-        XCTAssertTrue(element(containing: "rate-limit").waitForExistence(timeout: 10), "the Branch row is missing")
-        // The Stats tab's load probes the repo and reads the current branch, so the row shows
-        // it without the picker ever opening.
-        XCTAssertTrue(element(containing: "Branch rate-limit").waitForExistence(timeout: 15), "the Branch row did not pick up the current branch from the Stats load")
+        // The Stats tab runs no git probe: opening Workspace Info must not wake a stopped
+        // runtime. Until the picker is opened, the row shows the workspace's metadata name.
+        XCTAssertTrue(element(containing: "Branch rate-limit").waitForExistence(timeout: 15), "the Branch row is missing")
+        XCTAssertTrue(app.buttons["Branch rate-limit"].waitForExistence(timeout: 5), "the Branch row is not openable before the picker load")
         record("info-branch-row")
 
         // The demo's locals: "v2" narrows to rate-limit-v2, and every committed lag frame (needle
