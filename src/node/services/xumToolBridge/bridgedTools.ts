@@ -26,6 +26,7 @@ import { unsanitizedTool } from "@/common/utils/tools/schemaSanitizer";
 import { isToolContentResult } from "@/common/utils/tools/toolContentResult";
 import { getMCPServerInputSchema } from "@/node/services/mcpClient";
 import { isMCPErrorContentOutput } from "@/node/services/mcpResultTransform";
+import { isRefusedForTurn } from "@/node/services/toolAssembly";
 import { compactToolInputSchema } from "@/node/services/toolSchemaCompactionMiddleware";
 import { modelFacingToolOutput } from "@/node/utils/messages/stripWorkflowRunRecordsFromModelMessages";
 
@@ -75,8 +76,15 @@ export function bridgedTool(tools: Readonly<Record<string, Tool>>, name: string)
   return tool.type !== "provider" && typeof tool.execute === "function" ? tool : undefined;
 }
 
+/**
+ * The tools `list` shows. A tool the turn advertises only so the tools block stays the same
+ * across agent switches refuses every call: a call by name still gets that refusal.
+ */
 export function bridgedToolNames(tools: Readonly<Record<string, Tool>>): string[] {
-  return Object.keys(tools).filter((name) => bridgedTool(tools, name) !== undefined);
+  return Object.keys(tools).filter((name) => {
+    const tool = bridgedTool(tools, name);
+    return tool !== undefined && !isRefusedForTurn(tool);
+  });
 }
 
 /**

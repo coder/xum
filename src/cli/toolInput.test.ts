@@ -111,3 +111,28 @@ describe("parseToolArgs", () => {
     });
   });
 });
+
+describe("toolHelpText", () => {
+  test("keeps every line short enough for bash output, and JSON whole when its lines are joined", () => {
+    const items = {
+      type: "object",
+      properties: Object.fromEntries(
+        Array.from({ length: 30 }, (_, index) => [`field_${index}`, { type: "string" }])
+      ),
+    };
+    const help = toolHelpText({
+      name: "big",
+      description: "word ".repeat(400).trim(),
+      inputSchema: { type: "object", properties: { rows: { type: "array", items } } },
+    });
+    const lines = help.split("\n");
+    expect(Math.max(...lines.map((line) => line.length))).toBeLessThanOrEqual(120);
+    const start = lines.findIndex((line) => line.startsWith("  --rows <JSON>"));
+    const end = lines.findIndex((line, index) => index > start && !line.startsWith("      "));
+    const joined = lines
+      .slice(start, end)
+      .map((line) => line.trim())
+      .join("");
+    expect(JSON.parse(joined.slice(joined.indexOf("{")))).toEqual({ type: "array", items });
+  });
+});

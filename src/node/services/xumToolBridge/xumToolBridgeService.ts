@@ -87,7 +87,7 @@ export const BRIDGE_OPS: Readonly<Record<string, BridgeOp>> = {
     const tools = call.turnTools();
     const rows: BridgedToolSummary[] = bridgedToolNames(tools).map((name) => ({
       name,
-      summary: firstSentence(bridgedToolDescription(tools[name])),
+      summary: summaryOf(bridgedToolDescription(tools[name])),
     }));
     return Promise.resolve(rows);
   },
@@ -110,9 +110,15 @@ export const BRIDGE_OPS: Readonly<Record<string, BridgeOp>> = {
   },
 };
 
-function firstSentence(text: string): string {
+const MAX_SUMMARY_CHARS = 120;
+
+/** The description's first sentence, cut at a word to keep `list` one short line per tool. */
+function summaryOf(text: string): string {
   const line = text.trim().split("\n")[0] ?? "";
-  return /^.*?[.!?](?=\s|$)/.exec(line)?.[0] ?? line;
+  const sentence = /^.*?[.!?](?=\s|$)/.exec(line)?.[0] ?? line;
+  if (sentence.length <= MAX_SUMMARY_CHARS) return sentence;
+  const cut = sentence.slice(0, MAX_SUMMARY_CHARS - 3);
+  return `${cut.slice(0, Math.max(cut.lastIndexOf(" "), 1))}...`;
 }
 
 const MAX_REQUEST_BODY_BYTES = 16 * 1024 * 1024;

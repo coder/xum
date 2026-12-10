@@ -216,7 +216,7 @@ function negatedFlag(
 
 function appendValues(values: Record<string, unknown>, name: string, added: unknown[]): void {
   const previous = values[name];
-  values[name] = [...(Array.isArray(previous) ? previous : []), ...added];
+  values[name] = [...(Array.isArray(previous) ? (previous as unknown[]) : []), ...added];
 }
 
 /** One property flag: `--name value`, `--no-name` for a boolean, repeated for a list. */
@@ -370,6 +370,28 @@ function flagLines(flags: readonly Flag[], inputSchema: ToolInputJsonSchema): st
   ];
 }
 
+/** Help lines stay short: bash output stops or clips a line over 1024 bytes. */
+const HELP_WIDTH = 120;
+
+/** Breaks a line at spaces (or commas, in JSON) before HELP_WIDTH; flag lines continue indented. */
+function wrapLine(line: string): string[] {
+  const indent = line.startsWith("  --") ? "      " : (/^\s*/.exec(line)?.[0] ?? "");
+  const json = line.includes('{"');
+  const lines: string[] = [];
+  let rest = line;
+  while (rest.length > HELP_WIDTH) {
+    const head = rest.slice(0, HELP_WIDTH);
+    const space = head.lastIndexOf(" ");
+    const comma = head.lastIndexOf(",") + 1;
+    // JSON breaks after a comma, so no break lands inside a string.
+    const at = json && comma > indent.length ? comma : space;
+    const cut = at > indent.length ? at : HELP_WIDTH;
+    lines.push(rest.slice(0, cut).trimEnd());
+    rest = indent + rest.slice(cut).trimStart();
+  }
+  return [...lines, rest];
+}
+
 /** `xum tool <name> --help`: the flags first, then `--json` and the exit codes. */
 export function toolHelpText(description: BridgedToolDescription): string {
   const all = flagsOf(description.inputSchema);
@@ -390,5 +412,8 @@ export function toolHelpText(description: BridgedToolDescription): string {
     "",
     "Exit status: 0 done; 1 the tool failed (its error is on stderr); 2 the input is wrong (the message names the field).",
   ];
-  return `${lines.join("\n")}\n`;
+  return `${lines
+    .flatMap((line) => line.split("\n"))
+    .flatMap(wrapLine)
+    .join("\n")}\n`;
 }
