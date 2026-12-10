@@ -47,7 +47,7 @@ struct FastModeTests {
         }
     }
 
-    @Test func anthropicFastNeedsADocumentedModelOnTheFirstPartyAPI() {
+    @Test func anthropicFastNeedsADocumentedModelOnAnAnthropicWire() {
         let direct = routing(["anthropic": Self.configured])
         for model in ["claude-fable-5-2", "claude-mythos-5-2", "claude-opus-5-5", "claude-opus-5"] {
             #expect(FastMode.provider("anthropic:\(model)", routing: direct) == .anthropic, "\(model)")
@@ -58,13 +58,34 @@ struct FastModeTests {
         func with(_ patch: JSONValue) -> FastMode.Provider? {
             FastMode.provider("anthropic:claude-opus-5-5", routing: routing(["anthropic": Self.configured.mergePatched(with: patch)]))
         }
+        // Any Anthropic endpoint: the endpoint answers for its own Fast support.
         #expect(with(["baseUrl": "https://api.anthropic.com/v1/"]) == .anthropic)
-        #expect(with(["baseUrl": "https://llm-proxy.example.com/anthropic"]) == nil)
-        #expect(with(["baseUrl": "https://api.anthropic.com", "baseUrlResolved": "https://proxy.example"]) == nil)
+        #expect(with(["baseUrl": "https://llm-proxy.example.com/anthropic"]) == .anthropic)
+        #expect(with(["baseUrlResolved": "https://dogfood.example/api/v2/ai-gateway/claude"]) == .anthropic)
         #expect(with(["disableBetaFeatures": true]) == nil)
         let viaOpenRouter = routing(["anthropic": Self.configured, "openrouter": Self.configured], priority: ["openrouter", "direct"])
         #expect(FastMode.provider("anthropic:claude-opus-5-5", routing: viaOpenRouter) == nil)
         #expect(!FastMode.ultrafastAvailable("anthropic:claude-opus-5-5", routing: direct))
+    }
+
+    @Test func anthropicFastFollowsTheAnthropicWireOnCustomProvidersAndCoder() {
+        let custom = routing(["anthropic": Self.configured,
+                              "team-claude": Self.configured.mergePatched(with: ["providerType": "anthropic-messages"]),
+                              "team-compat": Self.configured.mergePatched(with: ["providerType": "openai-compatible"])])
+        #expect(FastMode.provider("team-claude:claude-opus-5-5", routing: custom) == .anthropic)
+        #expect(FastMode.provider("team-claude:claude-haiku-4-5", routing: custom) == nil)
+        #expect(FastMode.provider("team-compat:claude-opus-5-5", routing: custom) == nil)
+        func coder(_ type: String) -> FastMode.Provider? {
+            FastMode.provider("coder:claude/claude-opus-5-5", routing: routing(
+                ["anthropic": Self.configured,
+                 "coder": ["apiKeySet": false, "isEnabled": true, "isConfigured": true,
+                           "discoveredProviders": [["name": "claude", "type": .string(type)]]]],
+                priority: ["coder", "direct"]))
+        }
+        // A bedrock-typed instance speaks the Anthropic wire too; its upstream answers for Fast.
+        #expect(coder("anthropic") == .anthropic)
+        #expect(coder("bedrock") == .anthropic)
+        #expect(coder("openai-compat") == nil)
     }
 
     @Test func xaiFastIsDirectOnlyForFrontierGrok() {
@@ -80,9 +101,8 @@ struct FastModeTests {
         // resolveChatServiceTier: the chat's own pick wins; a provider default fills the rest.
         #expect(FastMode.shownTier("ultrafast", provider: .openai, providers: ["openai": ["serviceTier": "priority"]]) == "ultrafast")
         #expect(FastMode.shownTier(nil, provider: .openai, providers: ["openai": ["serviceTier": "ultrafast"]]) == "ultrafast")
-        // Anthropic's speed preference is the provider-agnostic Fast tier.
-        #expect(FastMode.shownTier(nil, provider: .anthropic, providers: ["anthropic": ["speed": "fast"]]) == "priority")
-        #expect(FastMode.shownTier(nil, provider: .anthropic, providers: ["anthropic": ["speed": "standard"]]) == nil)
+        // Anthropic has no provider default: its provider-wide speed is no longer read.
+        #expect(FastMode.shownTier(nil, provider: .anthropic, providers: ["anthropic": ["speed": "fast"]]) == nil)
         // Every other provider inherits its own shared tier preference, xAI's included.
         #expect(FastMode.shownTier(nil, provider: .xai, providers: ["xai": ["serviceTier": "priority"]]) == "priority")
         #expect(FastMode.shownTier("default", provider: .openai, providers: ["openai": ["serviceTier": "ultrafast"]]) == "default")

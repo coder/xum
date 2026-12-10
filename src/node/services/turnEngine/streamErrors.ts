@@ -13,6 +13,7 @@ import {
   type LanguageModel,
 } from "ai";
 import type { SendMessageError, StreamErrorType } from "@/common/types/errors";
+import { isFirstPartyAnthropicBaseUrl } from "@/common/utils/ai/anthropicFastMode";
 import { normalizeToCanonical } from "@/common/utils/ai/models";
 import { getErrorMessage } from "@/common/utils/errors";
 import { classify429Capacity } from "@/common/utils/errors/classify429Capacity";
@@ -113,6 +114,64 @@ function isStreamTruncatedMessage(message: string): boolean {
 
 const REQUEST_TOO_LARGE_HINT =
   "The request is larger than the provider accepts, usually because of image or file attachments. Xum retries once without older tool attachments. If it fails again, compact the conversation (/compact) or clear it (/clear), and attach fewer or smaller files.";
+
+/**
+ * Xum sends Fast mode to every Anthropic endpoint rather than guessing which ones accept it
+ * (anthropicFastMode.ts), so a rejected Fast request says how to recover: turn it off, or, for
+ * an agent, relaunch the task at standard speed.
+ */
+export const FAST_MODE_REJECTED_HINT =
+  'This request used Fast mode, which this provider or model may not support. Turn Fast mode off and retry (a task can be relaunched with speed "standard").';
+
+/**
+ * Statuses that reject the request itself. Bad credentials (401), billing (402), size (413) and
+ * rate limits (429, which Fast mode has of its own) are not about whether the endpoint has Fast
+ * mode.
+ */
+function isRequestRejectionStatus(statusCode: number | undefined): boolean {
+  return (
+    statusCode != null &&
+    statusCode >= 400 &&
+    statusCode < 500 &&
+    ![401, 402, 408, 413, 429].includes(statusCode)
+  );
+}
+
+/**
+ * Whether the failure is a rejection of a request that sent Anthropic `speed: "fast"` and may
+ * be about it. Any other endpoint's rejection may be (a proxy's error need not name the field);
+ * the Claude API names Fast mode when it is the cause, so its other rejections are not.
+ */
+function isRejectedFastModeRequest(error: unknown): boolean {
+  const failures = RetryError.isInstance(error) ? error.errors : [error];
+  return failures.some(
+    (failure) =>
+      APICallError.isInstance(failure) &&
+      isRequestRejectionStatus(failure.statusCode) &&
+      (failure.requestBodyValues as { speed?: unknown } | undefined)?.speed === "fast" &&
+      (!isFirstPartyAnthropicBaseUrl(failure.url) ||
+        /\bspeed\b|fast[\s_-]?mode/i.test(`${failure.message} ${failure.responseBody ?? ""}`))
+  );
+}
+
+/** The hint that says how to recover from a failure whose cause the user can act on. */
+function appendRecoveryHint(
+  errorMessage: string,
+  errorType: StreamErrorType,
+  error: unknown
+): string {
+  if (errorType === "request_too_large") return `${errorMessage}\n\n${REQUEST_TOO_LARGE_HINT}`;
+  // Only an unexplained rejection can be the endpoint refusing Fast mode. One already classified
+  // by its cause (a full context window, an unknown model, quota) fails the same way at
+  // standard speed, so pointing at Fast mode would mislead.
+  if (
+    (errorType === "request_rejected" || errorType === "api") &&
+    isRejectedFastModeRequest(error)
+  ) {
+    return `${errorMessage}\n\n${FAST_MODE_REJECTED_HINT}`;
+  }
+  return errorMessage;
+}
 
 // Lowercased prefix that google-auth-library puts on every failure to read or parse
 // the GOOGLE_APPLICATION_CREDENTIALS file.
@@ -253,9 +312,7 @@ export function describeProviderStreamError(input: {
     errorMessage = "Anthropic is temporarily overloaded (HTTP 529). Please try again later.";
   }
 
-  if (errorType === "request_too_large") {
-    errorMessage = `${errorMessage}\n\n${REQUEST_TOO_LARGE_HINT}`;
-  }
+  errorMessage = appendRecoveryHint(errorMessage, errorType, actualError);
 
   const openAIResponsesBaseUrlHint = getOpenAIResponsesBaseUrlHint({
     providerId: input.routeProvider,

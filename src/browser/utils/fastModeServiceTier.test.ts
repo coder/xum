@@ -43,11 +43,7 @@ describe("fast mode service tier", () => {
       "team-claude": { ...anthropic, providerType: "anthropic-messages" },
       "team-compat": { ...anthropic, providerType: "openai-compatible" },
     } as unknown as ProvidersConfigMap;
-    // getFastModeProvider refuses custom providers, so the route is the reason for Opus.
-    expect(getFastModeProvider("team-claude:claude-opus-5-5", { providersConfig: custom })).toBe(
-      null
-    );
-    expect(getFastModeUnavailableReason("team-claude:claude-opus-5-5", custom)).toBe("route");
+    // An anthropic-messages provider serving Haiku lacks Fast mode on every endpoint.
     expect(getFastModeUnavailableReason("team-claude:claude-haiku-4-5", custom)).toBe("model");
     // #5764: an unknown identity cannot rule fast mode out, so the route is the reason. A generic
     // OpenAI-compatible dialect, a Copilot model and a bare Coder model have no known identity.
@@ -283,10 +279,11 @@ describe("fast mode service tier", () => {
     ).toBe("anthropic");
   });
 
-  test("hides Anthropic Fast mode on gateways, ZDR configs, and configs without Anthropic", () => {
+  test("hides Anthropic Fast mode where Xum cannot send it: other wires, ZDR, no Anthropic config", () => {
     const anthropic = { apiKeySet: true, isEnabled: true, isConfigured: true };
     const gateway = { apiKeySet: true, isEnabled: true, isConfigured: true };
-    for (const route of ["openrouter", "bedrock", "coder"]) {
+    // These gateways build the request with their own SDKs, which have no Anthropic `speed`.
+    for (const route of ["openrouter", "bedrock"]) {
       expect(
         getFastModeProvider("anthropic:claude-opus-5-5", {
           resolvedRouteProvider: route,
@@ -313,7 +310,9 @@ describe("fast mode service tier", () => {
     ).toBeNull();
   });
 
-  test("offers Anthropic Fast mode only on the official API host", () => {
+  // Endpoint support keeps changing (Google Cloud and Foundry gained Fast mode after Xum first
+  // shipped it), so the endpoint answers for itself: one without Fast mode rejects the request.
+  test("offers Anthropic Fast mode on any Anthropic endpoint, whatever its base URL", () => {
     const anthropic = { apiKeySet: true, isEnabled: true, isConfigured: true };
     const withBase = (config: Record<string, string>) =>
       getFastModeProvider("anthropic:claude-opus-5-5", {
@@ -321,12 +320,46 @@ describe("fast mode service tier", () => {
         providersConfig: { anthropic: { ...anthropic, ...config } },
       });
     expect(withBase({ baseUrl: "https://api.anthropic.com" })).toBe("anthropic");
-    expect(withBase({ baseUrl: "https://api.anthropic.com/v1/" })).toBe("anthropic");
-    expect(withBase({ baseUrl: "https://llm-proxy.example.com/anthropic" })).toBeNull();
-    // Env-resolved base URLs count too, and win over an official config value.
-    expect(
-      withBase({ baseUrl: "https://api.anthropic.com", baseUrlResolved: "https://proxy.example" })
-    ).toBeNull();
+    expect(withBase({ baseUrl: "https://llm-proxy.example.com/anthropic" })).toBe("anthropic");
+    expect(withBase({ baseUrlResolved: "https://dogfood.example/api/v2/ai-gateway/claude" })).toBe(
+      "anthropic"
+    );
+  });
+
+  test("offers Anthropic Fast mode on custom providers and Coder instances that speak the Anthropic wire", () => {
+    const anthropic = { apiKeySet: true, isEnabled: true, isConfigured: true };
+    const custom = {
+      anthropic,
+      "team-claude": { ...anthropic, providerType: "anthropic-messages" },
+      "team-compat": { ...anthropic, providerType: "openai-compatible" },
+    } as unknown as ProvidersConfigMap;
+    expect(getFastModeProvider("team-claude:claude-opus-5-5", { providersConfig: custom })).toBe(
+      "anthropic"
+    );
+    expect(getFastModeProvider("team-claude:claude-haiku-4-5", { providersConfig: custom })).toBe(
+      null
+    );
+    expect(getFastModeProvider("team-compat:claude-opus-5-5", { providersConfig: custom })).toBe(
+      null
+    );
+
+    const coder = (type: string) =>
+      getFastModeProvider("coder:claude/claude-opus-5-5", {
+        resolvedRouteProvider: "coder",
+        providersConfig: {
+          anthropic,
+          coder: {
+            apiKeySet: false,
+            isEnabled: true,
+            isConfigured: true,
+            discoveredProviders: [{ name: "claude", type }],
+          },
+        } as unknown as ProvidersConfigMap,
+      });
+    // A bedrock-typed instance speaks the Anthropic wire too; its upstream answers for Fast.
+    expect(coder("anthropic")).toBe("anthropic");
+    expect(coder("bedrock")).toBe("anthropic");
+    expect(coder("openai-compat")).toBeNull();
   });
 
   test("a chat's speed pick wins over every provider's default, so it survives model switches", () => {
@@ -343,12 +376,14 @@ describe("fast mode service tier", () => {
     // Without a pick, the chat inherits the current provider's default.
     expect(resolveChatServiceTier("openai", undefined, providersConfig)).toBe("flex");
     expect(resolveChatServiceTier("xai", undefined, providersConfig)).toBe("default");
-    expect(resolveChatServiceTier("anthropic", undefined, providersConfig)).toBe("priority");
-    expect(resolveChatServiceTier("anthropic", undefined, {})).toBeUndefined();
+    // Anthropic has none: its provider-wide speed reached every endpoint and background call.
+    expect(resolveChatServiceTier("anthropic", undefined, providersConfig)).toBeUndefined();
   });
 
   test("a Settings default picked at launch offers Fast and shows only its own pick", () => {
-    const providersConfig: ProvidersConfigMap = { anthropic: { ...OPENAI_CONFIG, speed: "fast" } };
+    const providersConfig: ProvidersConfigMap = {
+      openai: { ...OPENAI_CONFIG, serviceTier: "priority" },
+    };
     const deferred = { fastModeProvider: null, deferred: true, providersConfig };
     // No provider default leaks in: unset reads as off, so toggling it on stores Fast.
     expect(resolveFastModeToggle({ ...deferred, serviceTier: undefined })).toEqual({
@@ -361,7 +396,7 @@ describe("fast mode service tier", () => {
     // A known model on a Fast route still inherits its provider's default.
     expect(
       resolveFastModeToggle({
-        fastModeProvider: "anthropic",
+        fastModeProvider: "openai",
         deferred: false,
         serviceTier: undefined,
         providersConfig,
@@ -379,8 +414,10 @@ describe("fast mode service tier", () => {
   });
 
   test("turning an inherited Fast default off pins Standard on the chat", () => {
-    const providersConfig: ProvidersConfigMap = { anthropic: { ...OPENAI_CONFIG, speed: "fast" } };
-    const inherited = resolveChatServiceTier("anthropic", undefined, providersConfig);
+    const providersConfig: ProvidersConfigMap = {
+      openai: { ...OPENAI_CONFIG, serviceTier: "priority" },
+    };
+    const inherited = resolveChatServiceTier("openai", undefined, providersConfig);
     expect(toggleServiceTier(inherited, "priority")).toBe("default");
     expect(toggleServiceTier(undefined, "priority")).toBe("priority");
     expect(toggleServiceTier("ultrafast", "priority")).toBe("priority");

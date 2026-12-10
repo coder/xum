@@ -78,8 +78,8 @@ async function waitFor(condition: () => boolean, timeoutMs: number): Promise<boo
 }
 
 describe("a Fast sub-agent on the real stack", () => {
-  // Fast mode is offered only on the first-party API: a host base URL (a gateway) would route
-  // the child elsewhere, so the test runs with none.
+  // The test captures requests to the default Anthropic URL: a host base URL would send the
+  // child elsewhere, so the test runs with none.
   let savedBaseUrl: string | undefined;
   beforeEach(() => {
     savedBaseUrl = process.env.ANTHROPIC_BASE_URL;
