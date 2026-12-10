@@ -379,8 +379,11 @@ function requestContextBlock(id: string, text: string): MuxMessage {
 export interface PlacedRequestContext {
   /** In history order. */
   records: Map<string, McpAppContextRecord>;
-  /** The row whose record this request changes, with the block it adds, for the caller to persist. */
-  changed?: { rowId: string; block: LiveBlock };
+  /**
+   * The block this request adds at its newest row (`history.at(-1)`), whose record it changes,
+   * for the caller to persist on that row.
+   */
+  added?: LiveBlock;
   /** The live block when no history row reaches the request: sent last, recorded nowhere. */
   alone?: MuxMessage;
 }
@@ -429,7 +432,7 @@ export function placeRequestContext(
   if (row === undefined) return { records, alone: context };
   const block = liveBlock(row, live, resumesTurn);
   records.set(row.id, withLiveBlock(recordedRequestContext(row), block));
-  return { records, changed: { rowId: row.id, block } };
+  return { records, added: block };
 }
 
 /**
@@ -676,7 +679,10 @@ export async function buildRequestMessages(
   // The send's own user row, when the request ends with it: it is new in this request, so a note
   // before it keeps the last request a prefix of this one, and the note and a new MCP Apps
   // context block both go at that row, so one write records both. Otherwise (a resume, or a row
-  // written after the send's) the note follows the newest row.
+  // written after the send's) the note follows the newest row. Decision by Thomas Kosiewski
+  // (GitHub ThomasK33), 2026-12-10 (J1): the agent switch note goes before the send's user row
+  // when the request ends with that row; otherwise it follows the newest row (one write records
+  // note and context block).
   const newestRowId = rows.at(-1)?.id;
   const userRow = newestRowId === options.turnUserRowId ? options.turnUserRowId : undefined;
   const pipeline: PrepareMessagesOptions = {
@@ -693,7 +699,7 @@ export async function buildRequestMessages(
     recordRow: recordRow(
       options.history.find((row) => row.id === newestRowId),
       requestAgentTransition(pipeline)?.record,
-      placedContext.changed?.block
+      placedContext.added
     ),
   };
 }
