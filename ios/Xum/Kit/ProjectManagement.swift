@@ -214,6 +214,15 @@ enum ProjectManagement {
 
         /// DirectoryPickerModal's `..`: the server resolves it with its own path rules.
         var parentRequest: String { path + "/.." }
+
+        /// `/`, a Windows drive root (`C:\`) or a share root (`\\host\share`): no `..` above it.
+        var isRoot: Bool {
+            let parts = path.split(whereSeparator: { $0 == "/" || $0 == "\\" })
+            if path.hasPrefix("\\\\") { return parts.count == 2 }
+            if path.hasPrefix("/") { return parts.isEmpty }
+            guard parts.count == 1, let drive = parts.first else { return false }
+            return drive.count == 2 && drive.last == ":" && drive.first?.isLetter == true
+        }
     }
 
     /// The web's directory picker (`general.listDirectory`): the folder's resolved path and its
@@ -275,5 +284,56 @@ enum ProjectManagement {
             self.error = error.localizedDescription
         }
         loading = false
+    }
+}
+
+/// The Add Project clone as it shows, for one clone at a time: a reset (a server switch) forgets
+/// the shown clone, and events of a clone that ended or was forgotten never show again.
+@MainActor @Observable final class CloneProgress {
+    enum Ending: Equatable {
+        case failed(String, existingPath: String?)
+        /// The user stopped it, or leaving the server did.
+        case stopped
+    }
+
+    /// Which clone shows: the SSH prompts of an older one are dropped too.
+    private(set) var run = 0
+    /// The clone's output; `nil` when no clone shows.
+    private(set) var output: String?
+    private(set) var ending: Ending?
+    private var log = ProjectManagement.CloneLog()
+
+    /// The destination that already exists and can be added instead.
+    var existingPath: String? {
+        if case .failed(_, let path) = ending { path } else { nil }
+    }
+
+    func start() -> Int {
+        reset()
+        output = ""
+        return run
+    }
+
+    func progress(_ line: String, run: Int) {
+        guard run == self.run else { return }
+        log.append(line)
+        output = log.text
+    }
+
+    /// A failed or stopped ending; an added project is the caller's to finish.
+    func end(_ outcome: ProjectManagement.CloneOutcome, run: Int) {
+        guard run == self.run else { return }
+        switch outcome {
+        case .added: break
+        case .failed(let message, let existing): ending = .failed(message, existingPath: existing)
+        case .cancelled: ending = .stopped
+        }
+    }
+
+    func reset() {
+        run += 1
+        output = nil
+        ending = nil
+        log = ProjectManagement.CloneLog()
     }
 }

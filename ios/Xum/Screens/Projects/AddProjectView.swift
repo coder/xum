@@ -15,17 +15,14 @@ struct AddProjectView: View {
     @State private var defaultDir = ""
     @State private var working = false
     @State private var error: String?
-    @State private var existingPath: String?
     @State private var cloneTask: Task<Void, Never>?
-    @State private var cloneOutput: String?
+    @State private var clone = CloneProgress()
     @State private var browsing = false
     @State private var sshPrompts = SSHPrompts.Queue()
     @State private var sshClient: APIClient?
     @State private var sshAnswer = ""
     /// The SSH server of the running clone's URL, fixed when it starts.
     @State private var sshDestination: String?
-    /// Which clone the prompts belong to: a late answer of an ended one is dropped.
-    @State private var cloneRun = 0
 
     enum Mode: String, CaseIterable, Hashable {
         case folder, clone, new
@@ -56,10 +53,10 @@ struct AddProjectView: View {
                 case .folder, .new: pathSection
                 case .clone: cloneSection
                 }
-                if let error {
+                if let error = error ?? cloneFailure {
                     Section {
                         Text(error).textStyle(.caption).foregroundStyle(XumColor.destructive)
-                        if let existingPath, mode == .clone {
+                        if let existingPath = clone.existingPath, mode == .clone {
                             Button("Add this project instead") { Task { await add(existingPath) } }
                                 .disabled(working)
                         }
@@ -118,7 +115,9 @@ struct AddProjectView: View {
         // after a switch must not reach the previous server.
         .onChange(of: model.servers.currentID) {
             cloneTask?.cancel()
-            cloneRun += 1
+            // The clone's log, failure and existing destination name the previous server's paths.
+            clone.reset()
+            error = nil
             sshPrompts = SSHPrompts.Queue()
             sshClient = nil
             sshAnswer = ""
@@ -126,13 +125,11 @@ struct AddProjectView: View {
             browsing = false
             path = ""
             parentDir = ""
-            existingPath = nil
         }
         .interactiveDismissDisabled(working)
         .onChange(of: mode) {
             error = nil
-            existingPath = nil
-            cloneOutput = nil
+            clone.reset()
         }
         .task(id: model.servers.currentID) { await loadDefaultDir() }
         // Leaving the sheet ends a clone, as closing the web dialog aborts it.
@@ -144,6 +141,23 @@ struct AddProjectView: View {
         case .folder: "Add"
         case .clone: "Clone"
         case .new: "Create"
+        }
+    }
+
+    /// The web words a stopped clone "Clone cancelled".
+    private var cloneFailure: String? {
+        switch clone.ending {
+        case .failed(let message, _): message
+        case .stopped: "Clone cancelled"
+        case nil: nil
+        }
+    }
+
+    private var cloneHeader: String {
+        switch clone.ending {
+        case .failed: "Clone failed"
+        case .stopped: "Clone stopped"
+        case nil: "Cloning repository…"
         }
     }
 
@@ -202,7 +216,7 @@ struct AddProjectView: View {
                                                        repoName: ProjectManagement.repoName(repoUrl))
             if !target.isEmpty { Text("Will clone to \(target)") }
         }
-        if let cloneOutput, working || !cloneOutput.isEmpty {
+        if let cloneOutput = clone.output, working || !cloneOutput.isEmpty {
             Section {
                 ScrollView {
                     Text(cloneOutput.isEmpty ? "Starting clone…" : cloneOutput)
@@ -215,7 +229,7 @@ struct AddProjectView: View {
                 .frame(maxHeight: 180)
                 .surfaceListRow()
             } header: {
-                SectionLabel(error == nil ? "Cloning repository…" : "Clone failed")
+                SectionLabel(cloneHeader)
             }
         }
     }
@@ -229,9 +243,11 @@ struct AddProjectView: View {
         }
     }
 
+    /// Another server's default folder never stands in for this one's, even when the read fails.
     private func loadDefaultDir() async {
+        defaultDir = ""
         guard let client = model.servers.currentClient,
-              let dir = try? await client.call("projects/getDefaultProjectDir").string else { return }
+              let dir = try? await client.call("projects/getDefaultProjectDir").string, !Task.isCancelled else { return }
         defaultDir = dir
     }
 
@@ -244,6 +260,7 @@ struct AddProjectView: View {
             let added = try await ProjectManagement.create(client, path: path, initGit: initGit)
             finish(added, on: list)
         } catch {
+            guard list === model.list else { return }
             self.error = error.localizedDescription
         }
     }
@@ -252,37 +269,23 @@ struct AddProjectView: View {
         guard let client = model.servers.currentClient, let list = model.list else { error = "Not connected to server"; return }
         working = true
         error = nil
-        existingPath = nil
-        cloneOutput = ""
         sshClient = client
         sshDestination = SSHPrompts.destination(cloneURL: repoUrl)
-        cloneRun += 1
-        let run = cloneRun
-        var log = ProjectManagement.CloneLog()
+        let run = clone.start()
         let url = repoUrl, parent = parentDir
         cloneTask = Task {
             // As SshPromptDialog: an SSH remote may ask to trust its host key or for a passphrase.
-            let outcome = await SSHPrompts.answering(client, onEvent: { if run == cloneRun { sshPrompts.apply($0) } }) {
-                await ProjectManagement.clone(client, repoUrl: url, parentDir: parent) { line in
-                    log.append(line)
-                    cloneOutput = log.text
-                }
+            let outcome = await SSHPrompts.answering(client, onEvent: { if run == clone.run { sshPrompts.apply($0) } }) {
+                await ProjectManagement.clone(client, repoUrl: url, parentDir: parent) { clone.progress($0, run: run) }
             }
-            if run == cloneRun {
+            if run == clone.run {
                 sshPrompts = SSHPrompts.Queue()
                 sshAnswer = ""
                 sshClient = nil
             }
             cloneTask = nil
             working = false
-            switch outcome {
-            case .added(let added): finish(added, on: list)
-            case .failed(let message, let existing):
-                error = message
-                existingPath = existing
-            case .cancelled:
-                error = "Clone cancelled"
-            }
+            if case .added(let added) = outcome { finish(added, on: list) } else { clone.end(outcome, run: run) }
         }
     }
 
@@ -302,84 +305,16 @@ struct AddProjectView: View {
 extension AddProjectView {
     private func answer(_ p: SSHPrompts.Prompt, _ response: String) {
         guard let client = sshClient else { return }
-        let run = cloneRun
+        let run = clone.run
         sshPrompts.answering(p.id)
         sshAnswer = ""
         Task {
             do {
                 try await SSHPrompts.respond(client, id: p.id, response: response)
             } catch {
-                guard run == cloneRun else { return }
+                guard run == clone.run else { return }
                 sshPrompts.failed(p, error.localizedDescription)
             }
         }
     }
-}
-
-/// The web's DirectoryPickerModal: the server's folders, one level at a time.
-struct ServerFolderPicker: View {
-    var start: String
-    var onPick: (String) -> Void
-
-    @Environment(AppModel.self) private var model
-    @State private var path: String?
-    @State private var browser = FolderBrowser()
-
-    var body: some View {
-        List {
-            if let error = browser.error {
-                ErrorAlertBox(message: error)
-                    .listRowBackground(Color.clear)
-                    .listRowInsets(EdgeInsets())
-                if browser.folder == nil {
-                    // The start folder (often the default project folder) may not exist yet.
-                    Section { row("Home Folder", systemImage: "house") { open("~") } }
-                }
-            }
-            if let folder = browser.folder {
-                Section {
-                    if folder.path != "/" {
-                        row("..", systemImage: "arrow.turn.left.up") { open(folder.parentRequest) }
-                    }
-                    ForEach(folder.children, id: \.self) { child in
-                        row(child.name, systemImage: "folder") { open(child.path) }
-                    }
-                } header: {
-                    Text(folder.path).textStyle(.caption).font(.system(.caption, design: .monospaced)).textCase(nil)
-                }
-            } else if browser.error == nil {
-                ProgressView().frame(maxWidth: .infinity).listRowBackground(Color.clear)
-            }
-        }
-        .scrollContentBackground(.hidden)
-        .background(XumColor.surfacePrimary.ignoresSafeArea())
-        .navigationTitle("Select Folder")
-        .navigationBarTitleDisplayMode(.inline)
-        .toolbar {
-            ToolbarItem(placement: .confirmationAction) {
-                Button("Select") { if let p = browser.selectable { onPick(p) } }
-                    // As DirectoryPickerModal: no pick while a folder loads or after it failed.
-                    .disabled(browser.selectable == nil)
-            }
-        }
-        // As DirectoryPickerModal reloads for a new live API: another server lists from the start.
-        .onChange(of: model.servers.currentID) { path = nil }
-        .task(id: [model.servers.currentID ?? "", path ?? start]) {
-            await browser.load(path ?? start, client: model.servers.currentClient, server: model.servers.currentID)
-        }
-    }
-
-    private func row(_ title: String, systemImage: String, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            HStack {
-                Label(title, systemImage: systemImage).foregroundStyle(XumColor.contentPrimary)
-                Spacer(minLength: 8)
-                Image(systemName: "chevron.right").font(.footnote.weight(.semibold)).foregroundStyle(XumColor.contentSecondary)
-            }
-            .contentShape(Rectangle())
-        }
-        .surfaceListRow()
-    }
-
-    private func open(_ next: String) { path = next }
 }

@@ -286,6 +286,48 @@ struct ProjectManagementTests {
         #expect(browser.selectable == "/b")
     }
 
+    /// A server switch forgets the previous server's clone: its log, its failure and the path it
+    /// offered to add instead, and nothing the ended clone sends afterwards shows again.
+    @Test func aServerSwitchForgetsTheCloneAndDropsItsLateEvents() {
+        let clone = CloneProgress()
+        let a = clone.start()
+        clone.progress("Cloning into '/srv/a/app'...\n", run: a)
+        #expect(clone.output == "Cloning into '/srv/a/app'...\n")
+        clone.reset()
+        #expect(clone.output == nil)
+        clone.progress("Receiving objects\n", run: a)
+        clone.end(.failed("Destination already exists", existingPath: "/srv/a/app"), run: a)
+        #expect(clone.output == nil)
+        #expect(clone.ending == nil)
+        #expect(clone.existingPath == nil)
+
+        let b = clone.start()
+        clone.end(.failed("Destination already exists", existingPath: "/srv/b/app"), run: b)
+        #expect(clone.existingPath == "/srv/b/app")
+        clone.reset()
+        #expect(clone.ending == nil)
+        #expect(clone.existingPath == nil)
+    }
+
+    /// Stopping a clone is not a failure, as the web says "Clone cancelled".
+    @Test func aStoppedCloneEndsStoppedNotFailed() {
+        let clone = CloneProgress()
+        let run = clone.start()
+        clone.end(.cancelled, run: run)
+        #expect(clone.ending == .stopped)
+        #expect(clone.existingPath == nil)
+    }
+
+    /// A drive or share root has no parent to go up to, as `/` has none.
+    @Test func aWindowsRootHasNoParentRow() {
+        for root in ["/", "C:\\", "c:/", "D:", "\\\\host\\share", "\\\\host\\share\\"] {
+            #expect(ProjectManagement.Folder(path: root, children: []).isRoot, "\(root)")
+        }
+        for folder in ["/srv", "C:\\Users", "C:\\Users\\", "\\\\host\\share\\dir"] {
+            #expect(!ProjectManagement.Folder(path: folder, children: []).isRoot, "\(folder)")
+        }
+    }
+
     // MARK: - SSH prompts
 
     private static let hostKey: JSONValue = ["type": "request", "kind": "host-key", "requestId": "a", "host": "git.example",

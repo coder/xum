@@ -64,6 +64,7 @@ struct ProjectsView: View {
         .onChange(of: model.servers.currentID) {
             confirm = nil
             removing.removeAll()
+            error = nil
         }
         .sheet(isPresented: $adding) {
             // As the web's add flow: the new project opens its creation screen.
@@ -127,6 +128,8 @@ struct ProjectsView: View {
             blockers = try await ProjectManagement.blockers(client, path: p.path)
         } catch {
             removing.remove(p.path)
+            // A refusal from the previous server must not show on this one.
+            guard list === model.list else { return }
             self.error = "Failed to remove project: \(error.localizedDescription)"
             return
         }
@@ -150,6 +153,7 @@ struct ProjectsView: View {
         do {
             try await list.removeProject(p.path, force: force)
         } catch {
+            guard list === model.list else { return }
             self.error = "Failed to remove project: \(error.localizedDescription)"
         }
     }
