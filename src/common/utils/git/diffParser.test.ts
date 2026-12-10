@@ -528,6 +528,26 @@ function greet(name) {
     execSync("git reset --hard HEAD~1", { cwd: testRepoPath });
   });
 
+  it("keeps identical edits to two files whose hunk IDs collide", () => {
+    execSync("git reset --hard HEAD", { cwd: testRepoPath });
+
+    // "Aa" and "BB" share a 32-bit string hash, so these hunks get the same ID.
+    writeFileSync(join(testRepoPath, "Aa.txt"), "old\n");
+    writeFileSync(join(testRepoPath, "BB.txt"), "old\n");
+    execSync("git add . && git commit -m 'Add colliding files'", { cwd: testRepoPath });
+    writeFileSync(join(testRepoPath, "Aa.txt"), "new\n");
+    writeFileSync(join(testRepoPath, "BB.txt"), "new\n");
+
+    const diffOutput = execSync("git diff HEAD", { cwd: testRepoPath, encoding: "utf-8" }).replace(
+      /\n$/,
+      ""
+    );
+    const allHunks = extractAllHunks(parseDiff(diffOutput));
+    expect(allHunks.map((hunk) => hunk.filePath)).toEqual(["Aa.txt", "BB.txt"]);
+
+    execSync("git reset --hard HEAD~1", { cwd: testRepoPath });
+  });
+
   it("should not show inverse deltas when branch is behind base ref", () => {
     // Scenario: Branch A is 3 commits behind origin/main
     //

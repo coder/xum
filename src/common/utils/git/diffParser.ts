@@ -179,10 +179,11 @@ export function parseDiff(diffOutput: string): FileDiff[] {
 export function extractAllHunks(fileDiffs: FileDiff[]): DiffHunk[] {
   // `--staged` with uncommitted changes prints a staged-only hunk in both of its diffs; the
   // hunk ID is the list key and the read mark, so keep one copy (the iOS review parser does too).
+  // Key on everything the ID hashes, not the ID: distinct hunks can share a 32-bit hash.
   const seen = new Set<string>();
   return fileDiffs.flatMap((file) =>
     file.hunks.filter((hunk) => {
-      const key = `${hunk.id}\n${hunk.content}`;
+      const key = JSON.stringify([hunk.filePath, hunk.oldStart, hunk.newStart, hunk.content]);
       if (seen.has(key)) return false;
       seen.add(key);
       return true;
