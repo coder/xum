@@ -59,6 +59,9 @@ struct Composer: View {
     /// Nil hides the model popover's Pro row (this model's route cannot send Pro).
     var onPickPro: (() -> Void)? = nil
     var proActive = false
+    /// A deliberate thinking tap (picker slider or segments) marks the chat's thinking pick;
+    /// the clamp a model row applies is not a pick (issue #8502 item 4).
+    var onPickThinking: (() -> Void)? = nil
 
     @Environment(AppModel.self) private var app
     @Environment(\.horizontalSizeClass) private var sizeClass
@@ -97,21 +100,23 @@ struct Composer: View {
                     agentChip
                     field.padding(.horizontal, 6)
                     // The field gives up width first: the chip keeps the whole model name.
-                    modelChip(full: true, showsLevel: true)
+                    modelChip(full: true)
                     contextRing
                     attachButton
                     actionButtons
                 }
             } else {
                 field
-                // The model name reads in full whenever the row has room for it; only a row too
-                // narrow for the whole name truncates it.
-                // The level's word goes before the name truncates.
+                // One bar for roomy rows (full model name), one tight fallback: the thinking level
+                // always stays (the web ThinkingSelector keeps the label visible at every width)
+                // while the name truncates first (the web ModelSelector truncates the model label
+                // before the level, #8502). ViewThatFits measures candidates at their ideal
+                // widths, so a truncating-name rung cannot win by measuring smaller; when no rung
+                // fits, the last child renders under the real proposal and its compressible name
+                // truncates while the fixedSize level survives.
                 ViewThatFits(in: .horizontal) {
-                    controlBar(fullModelName: true, tight: false, showsLevel: true)
-                    controlBar(fullModelName: true, tight: true, showsLevel: true)
-                    controlBar(fullModelName: true, tight: true, showsLevel: false)
-                    controlBar(fullModelName: false, tight: true, showsLevel: false)
+                    controlBar(fullModelName: true, tight: false)
+                    controlBar(fullModelName: false, tight: true)
                 }
                 // The control bar reaches 8 pt into the composer's leading padding (the package's
                 // `.k-c2-bar { margin-left: -8px }`), which keeps "Opus 5.5" whole at 393 pt.
@@ -219,10 +224,10 @@ struct Composer: View {
     }
 
     /// `tight` narrows the gaps and chip padding first, so the model name truncates last.
-    private func controlBar(fullModelName: Bool, tight: Bool, showsLevel: Bool) -> some View {
+    private func controlBar(fullModelName: Bool, tight: Bool) -> some View {
         HStack(spacing: tight ? ComposerMetrics.spacing - 2 : ComposerMetrics.spacing) {
             agentChip
-            modelChip(full: fullModelName, showsLevel: showsLevel)
+            modelChip(full: fullModelName)
             Spacer(minLength: 0)
             contextRing
             attachButton
@@ -232,7 +237,7 @@ struct Composer: View {
     }
 
     /// One chip for the model and its thinking level, as in the Coder app.
-    private func modelChip(full: Bool, showsLevel: Bool) -> some View {
+    private func modelChip(full: Bool) -> some View {
         let level = ThinkingPolicy.clamp(thinking, for: modelId)
         let label = autoRouting && autoActive ? "Auto" : ModelName.display(modelId)
         let speed = shownTier == "priority" ? "fast mode" : ultrafast && shownTier == "ultrafast" ? "ultrafast mode" : nil
@@ -241,7 +246,7 @@ struct Composer: View {
                 Text(label).lineLimit(1).truncationMode(.tail)
                     .fixedSize(horizontal: full, vertical: false)
                 EffortBars(fraction: EffortBars.fraction(of: level))
-                if showsLevel { Text(level.shortLabel).fixedSize() }
+                Text(level.shortLabel).fixedSize()
                 if proActive {
                     // The web chip's data-thinking-pro-status badge.
                     Text("PRO")
@@ -269,8 +274,9 @@ struct Composer: View {
                             onPickAuto?()
                             showModels = false
                         },
+                        onPickModel: { showModels = false },
                         onPickSpeed: onPickSpeed, ultrafast: ultrafast, shownTier: shownTier,
-                        onPickPro: onPickPro, proActive: proActive)
+                        onPickPro: onPickPro, proActive: proActive, onPickThinking: onPickThinking)
                 .presentationCompactAdaptation(.popover)
         }
     }
