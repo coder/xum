@@ -1810,24 +1810,6 @@ function legacyEntries(plan: Plan): Entry[] {
 }
 
 /**
- * A tool output as both paths that send one carry it: each container from the eighth level
- * down is replaced by a fixed text (providerOutputSanitization.ts sanitizeUnknownForProviderOutput,
- * which the turn's steps and the rebuild both call). The deep row's strings are plain text, which
- * it keeps.
- */
-const PROVIDER_OUTPUT_LEVELS = 8;
-const PROVIDER_OUTPUT_CUT = "[redacted deeply nested provider output]";
-function providerOutputForm(value: unknown, level = 0): unknown {
-  if (typeof value !== "object" || value === null) return value;
-  if (level >= PROVIDER_OUTPUT_LEVELS) return PROVIDER_OUTPUT_CUT;
-  if (Array.isArray(value))
-    return value.map((item: unknown) => providerOutputForm(item, level + 1));
-  return Object.fromEntries(
-    Object.entries(value).map(([key, inner]) => [key, providerOutputForm(inner, level + 1)])
-  );
-}
-
-/**
  * The deep row as every rebuild sends it (L6): the older build's turn, with the rejection text in
  * place of each payload past the bound and every other byte as that turn sent it. A result is
  * the text in place of its output. A call's input travels only as an object (Anthropic's
@@ -1874,7 +1856,8 @@ function deepRowEntries(plan: Plan): Entry[] {
         ? JSON.stringify(DEEP_ROW.shallowOutput)
         : overBound(call.output)
           ? PAYLOAD_REJECTION
-          : JSON.stringify(providerOutputForm(DEEP_ROW.payload(call.output)));
+          : // No depth cap in the provider sanitizer (#8309): the output at the bound goes as given.
+            JSON.stringify(DEEP_ROW.payload(call.output));
     const head = resultHead(plan.wire, { id: call.id, kind: "bash", name: DEEP_ROW.toolName });
     return { ...head, ...(anthropic ? { content: sent } : { output: sent }) };
   });

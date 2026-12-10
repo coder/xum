@@ -8,8 +8,10 @@ import type { LanguageModelV2Usage } from "@ai-sdk/provider";
 import type { MuxToolPart } from "@/common/types/message";
 import type { ToolCallEndEvent } from "@/common/types/stream";
 import assert from "@/common/utils/assert";
-import { sanitizeUnknownForProviderOutput } from "@/common/utils/providerOutputSanitization";
-import { valueExceedsDepth } from "@/common/utils/tools/toolPayloadDepth";
+import {
+  TOOL_PAYLOAD_DEPTH_REJECTION,
+  valueExceedsDepth,
+} from "@/common/utils/tools/toolPayloadDepth";
 import { log, type Logger } from "@/node/services/log";
 import type { ToolCallDisplayRegistry } from "@/node/services/toolCallDisplayRegistry";
 import type { FoldIntent, FoldStep, FoldView } from "@/node/services/turnEngine/partFold";
@@ -336,13 +338,13 @@ export interface StepApplyDeps {
  *   readable row (isReadableHistoryMessage), so the whole assistant row vanished from every later
  *   request.
  * - Past MAX_TOOL_PAYLOAD_JSON_DEPTH every read replaces the output with a rejection text
- *   (boundToolPayloadDepth), while the turn sent the provider sanitizer's depth-bounded form
- *   (stripWorkflowRunRecordsFromModelMessages), so the row keeps that form.
+ *   (boundToolPayloadDepth), and the turn's next step sent that text too
+ *   (sanitizeToolResultOutput), so the row keeps it.
  * Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-08: normalize both at persistence.
  */
 export function persistableToolOutput(output: unknown): unknown {
   if (output === undefined) return null;
-  return valueExceedsDepth(output) ? sanitizeUnknownForProviderOutput(output) : output;
+  return valueExceedsDepth(output) ? TOOL_PAYLOAD_DEPTH_REJECTION : output;
 }
 
 export class StepApply {
