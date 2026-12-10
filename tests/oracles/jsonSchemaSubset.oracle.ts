@@ -896,7 +896,10 @@ function lowerMcpNested(schema: Json | undefined, value: Json): Json {
 // schema; the host still enforces the original.
 // ---------------------------------------------------------------------------------------------
 
-/** Workflow: "removes unsupported composition/annotation keys"; minProperties by decision. */
+/**
+ * Workflow: "removes unsupported composition/annotation keys"; minProperties by decision, and
+ * uniqueItems by the decision of 2026-12-10, since the lift can make distinct items equal.
+ */
 const WORKFLOW_DEGRADED = new Set([
   "not",
   "if",
@@ -906,6 +909,7 @@ const WORKFLOW_DEGRADED = new Set([
   "dependentSchemas",
   "minProperties",
   "maxProperties",
+  "uniqueItems",
 ]);
 
 /**
@@ -2611,7 +2615,7 @@ oracleProperty({
     statement:
       'For every S and every value w that the provider schema P accepts, the tool receives lower(w): w without the null of each optional property whose original schema rejects null (and, on the MCP path, without "" on an optional parameter), through properties and items, a value inside a composition matched to the first branch that validates. degrade(S), the original without the keywords its path states it drops, accepts lower(w), and the workflow host accepts w exactly when S accepts lower(w).',
     authority: `${HOST_NULL} ${SANITIZER_DOCS} OpenAI structured outputs, "Some type-specific keywords are not yet supported". ${DECISIONS}`,
-    limits: `format is not validated (no format validator is installed). The MCP server is not run: what it receives is the observation. The workflow degrade table: allOf beyond object type, properties and required (${DECIDED_0812}), not, if/then/else, dependentRequired, dependentSchemas, minProperties, maxProperties and oneOf's exclusivity (the gate reports a node that holds both anyOf and oneOf, ${DECIDED_0712}); the MCP table: minLength, maxLength, uniqueItems, minProperties, maxProperties, default, examples, deprecated, readOnly, writeOnly under properties, items, additionalProperties, anyOf, allOf and $defs, and propertyNames anywhere. The workflow host does not validate a field named __proto__: Ajv drops that name from properties as a prototype-pollution guard, so the host verdict reads S without it (${DECIDED_0712}). On the MCP path, an object-level oneOf or anyOf (on the object or in one of its allOf branches) can reject what the "" and null drops leave when a branch requires a dropped name (${DECIDED_0712}). The host's error wording and paths are not checked, only its verdict (${DECIDED_0712}). ${GATE_DOMAIN_LIMIT} ${TOOL_SHAPE_LIMIT} ${MCP_SPEC_LIMIT} ${METHOD_KEY_LIMIT}`,
+    limits: `format is not validated (no format validator is installed). The MCP server is not run: what it receives is the observation. The workflow degrade table: allOf beyond object type, properties and required (${DECIDED_0812}), not, if/then/else, dependentRequired, dependentSchemas, minProperties, maxProperties, uniqueItems (${DECIDED_1012}) and oneOf's exclusivity (the gate reports a node that holds both anyOf and oneOf, ${DECIDED_0712}); the MCP table: minLength, maxLength, uniqueItems, minProperties, maxProperties, default, examples, deprecated, readOnly, writeOnly under properties, items, additionalProperties, anyOf, allOf and $defs, and propertyNames anywhere. The workflow host does not validate a field named __proto__: Ajv drops that name from properties as a prototype-pollution guard, so the host verdict reads S without it (${DECIDED_0712}). On the MCP path, an object-level oneOf or anyOf (on the object or in one of its allOf branches) can reject what the "" and null drops leave when a branch requires a dropped name (${DECIDED_0712}). The host's error wording and paths are not checked, only its verdict (${DECIDED_0712}). ${GATE_DOMAIN_LIMIT} ${TOOL_SHAPE_LIMIT} ${MCP_SPEC_LIMIT} ${METHOD_KEY_LIMIT}`,
   },
   histories: {
     arbitrary: schemaHistory,
