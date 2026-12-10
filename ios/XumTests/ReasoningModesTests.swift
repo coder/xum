@@ -49,6 +49,18 @@ struct ReasoningModesProRowTests {
         #expect(ReasoningModes.toggledMode(from: "standard", target: "pro") == "pro")
         #expect(ReasoningModes.toggledMode(from: "pro", target: "pro") == "standard")
     }
+
+    /// The web chip's proModeActive also requires the route's availability, so a pro preference
+    /// retained over a model switch to a route that cannot send Pro shows no PRO badge.
+    @Test func theProBadgeNeedsTheRoutesAvailabilityNotJustTheShownMode() {
+        func active(_ modelId: String, mode: String) -> Bool {
+            let proRows = rows(modelId, mode: mode)
+            return proRows.available && proRows.shownMode == "pro"
+        }
+        #expect(active("openai:gpt-6.2-sol", mode: "pro"))
+        #expect(!active("anthropic:claude-opus-5-5", mode: "pro"),
+                "a retained pro preference on an unsupported route is not the effective request")
+    }
 }
 
     @Test func cyberMapsOnlyTheDaybreakModelIdsOnDirectResponses() {

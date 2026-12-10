@@ -1172,7 +1172,9 @@ struct ChatView: View {
                     ultrafast: speedRows.ultrafast,
                     shownTier: speedRows.shownTier,
                     onPickPro: proRows.available ? { pickPro() } : nil,
-                    proActive: proRows.shownMode == "pro"
+                    // The web chip's proModeActive also requires the route's availability, so a
+                    // retained pro preference on a route that cannot send it shows no badge.
+                    proActive: proRows.available && proRows.shownMode == "pro"
                 )
                 .task(id: FileCompletionTaskKey(server: model.servers.currentID, scope: fileScope, token: fileToken)) {
                     fileCompletions.setClient(model.servers.currentClient)
