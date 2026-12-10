@@ -1,10 +1,11 @@
-// Tests for the stall watchdog in scripts/test-unit-ci.sh (#4957): the real script
-// runs against a fake `bun` on PATH, so a hang costs seconds instead of CI minutes.
+// Tests for scripts/test-unit-ci.sh. For the stall watchdog (#4957) and the crash retry,
+// the real script runs against a fake `bun` on PATH, so a hang costs seconds instead of
+// CI minutes. For the shard split, it only lists its files.
 //
 // Runs in CI's unit lane (scripts/test-unit-ci.sh); locally:
 // bun test ./scripts/test-unit-ci.test.ts
 import { afterEach, beforeEach, expect, test } from "bun:test";
-import { chmod, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import * as path from "node:path";
 
@@ -96,7 +97,9 @@ test("kills a silent bun, names the stalled test, and retries it like a crash", 
 test("leaves a slow bun alone while it keeps printing", async () => {
   // Quiet gaps of 0.5 s stay well under the 2 s stall limit, but the run lasts longer than it.
   await writeFakeBun(
-    ['for i in 1 2 3 4 5 6 7 8; do echo "(pass) slow > step $i"; sleep 0.5; done', "exit 0"].join("\n")
+    ['for i in 1 2 3 4 5 6 7 8; do echo "(pass) slow > step $i"; sleep 0.5; done', "exit 0"].join(
+      "\n"
+    )
   );
 
   const result = await runLane();
@@ -109,9 +112,11 @@ test("leaves a slow bun alone while it keeps printing", async () => {
 test("runs the last crash retry of a covered isolated file without coverage", async () => {
   const argsFile = path.join(fakeBinDir, "args");
   await writeFakeBun(
-    [`echo "$*" >> "${argsFile}"`, 'case " $* " in *" --coverage "*) exit 139 ;; esac', "exit 0"].join(
-      "\n"
-    ),
+    [
+      `echo "$*" >> "${argsFile}"`,
+      'case " $* " in *" --coverage "*) exit 139 ;; esac',
+      "exit 0",
+    ].join("\n"),
     COVERED_ISOLATED_FILE
   );
 
@@ -127,4 +132,91 @@ test("runs the last crash retry of a covered isolated file without coverage", as
   const [index] = await readdir(isolated);
   const marker = await readFile(path.join(isolated, index, "ran-without-coverage.txt"), "utf8");
   expect(marker.trim()).toBe(COVERED_ISOLATED_FILE);
+}, 60_000);
+
+async function listShard(
+  index: number,
+  total: number,
+  cwd = REPO_ROOT,
+  mode = "--list"
+): Promise<string[]> {
+  const proc = Bun.spawn(["bash", SCRIPT, mode], {
+    cwd,
+    env: { ...process.env, SHARD_INDEX: String(index), SHARD_TOTAL: String(total) },
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [stdout, exitCode] = await Promise.all([new Response(proc.stdout).text(), proc.exited]);
+  expect(exitCode).toBe(0);
+  return stdout.split("\n").filter(Boolean);
+}
+
+// The script reads every path from its working directory, so a tree of its own gives a
+// test its own files and timings.
+async function writeTree(files: string[], timings: string[]): Promise<string> {
+  const tree = path.join(fakeBinDir, "tree");
+  for (const file of files) {
+    await mkdir(path.dirname(path.join(tree, file)), { recursive: true });
+    await writeFile(path.join(tree, file), "x");
+  }
+  await mkdir(path.join(tree, "scripts"), { recursive: true });
+  await writeFile(
+    path.join(tree, "scripts", "test-unit-timings.tsv"),
+    ["# seconds, then the file", ...timings, ""].join("\n")
+  );
+  return tree;
+}
+
+test("gives every shared file to exactly one shard", async () => {
+  const whole = await listShard(1, 1);
+  const shards = await Promise.all([1, 2, 3, 4, 5, 6].map((index) => listShard(index, 6)));
+
+  expect(shards.flat().toSorted()).toEqual(whole.toSorted());
+  // An even share is a sixth of the files.
+  for (const files of shards) expect(files.length).toBeGreaterThan(whole.length / 12);
+}, 60_000);
+
+test("balances the slow files by the seconds in the timings file", async () => {
+  const [firstIsolated, secondIsolated] = await listShard(1, 1, REPO_ROOT, "--list-isolated");
+  const tree = await writeTree(
+    ["src/slow.test.ts", "src/medium.test.ts", "scripts/tool.test.ts"],
+    [
+      `10\t${firstIsolated}`,
+      `30\t${secondIsolated}`,
+      "40\tscripts/tool.test.ts",
+      "30\tsrc/slow.test.ts",
+      "10\tsrc/medium.test.ts",
+    ]
+  );
+
+  const shards = [await listShard(1, 2, tree), await listShard(2, 2, tree)];
+
+  // Outside the shared process, shard 1 runs the first isolated file and the tooling test
+  // (50 s) and shard 2 runs the second isolated file (30 s); the tree lacks the isolated
+  // files, but the script still counts them. So the slowest shared file goes to shard 2
+  // (60 s), and the next one brings shard 1 level with it.
+  expect(shards).toEqual([["src/medium.test.ts"], ["src/slow.test.ts"]]);
+}, 60_000);
+
+test("keeps every file on its shard when a new test file appears", async () => {
+  const files = ["b", "c", "d", "e", "f", "g", "h", "i"].map((name) => `src/${name}.test.ts`);
+  const tree = await writeTree(files, []);
+  const listShards = () => Promise.all([1, 2, 3].map((index) => listShard(index, 3, tree)));
+
+  const before = await listShards();
+  await writeFile(path.join(tree, "src", "a.test.ts"), "x");
+  const after = await listShards();
+
+  expect(after.flat()).toHaveLength(files.length + 1);
+  expect(after.map((shard) => shard.filter((file) => file !== "src/a.test.ts"))).toEqual(before);
+}, 60_000);
+
+test("fails the shard when it cannot read the timings file", async () => {
+  const tree = path.join(fakeBinDir, "tree");
+  await mkdir(path.join(tree, "src"), { recursive: true });
+  await writeFile(path.join(tree, "src", "a.test.ts"), "");
+
+  const proc = Bun.spawn(["bash", SCRIPT, "--list"], { cwd: tree, stdout: "pipe", stderr: "pipe" });
+
+  expect(await proc.exited).not.toBe(0);
 }, 60_000);
