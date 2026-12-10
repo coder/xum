@@ -144,6 +144,8 @@ struct ChatView: View {
         // The server hands back a queued message it did not run (Stop, a refused send): put it
         // back in the composer, then let the server drop its held copy.
         .onChange(of: store?.restoredInput?.seq) { takeRestoredInput() }
+        // The info panel takes the request once it shows.
+        .onChange(of: store?.goalTabRequest?.id) { if store?.goalTabRequest != nil { openInfo() } }
         // The side column shows one panel: a tapped tool row takes it from the activity panel.
         .onChange(of: selectedToolId) { if selectedToolId != nil, sizeClass == .regular { openActivity = nil } }
         .onChange(of: model.unsentFirstMessages[workspaceId] != nil) { takeUnsentFirstMessage() }
@@ -1313,7 +1315,10 @@ struct ChatView: View {
         // Read from the text as typed, so `/skill … $other` names both and the slash ref wins.
         let inline = InlineSkills.refs(in: text, skills: store.skills)
         let inlineMetadata = InlineSkills.metadata(nil, adding: inline)
-        switch SlashCommands.parse(text, skills: store.skills) {
+        var command = SlashCommands.parse(text, skills: store.skills)
+        // With attachments, /goal <objective> is sent as a message, which keeps the files.
+        if case .goal(.set)? = command, !attachments.isEmpty { command = nil }
+        switch command {
         case nil:
             markPickSent()
             Task {
@@ -1374,8 +1379,12 @@ struct ChatView: View {
             Task { await store.dream() }
         case .refine(let apply)?:
             Task { await store.refine(apply: apply) }
-        case .goal(let command)?:
-            Task { await store.goal(command, typed: typed) }
+        case .goal(.set)? where !inline.isEmpty:
+            // #4126: the objective reaches the model as quoted text, so a skill it names never loads.
+            let name = inline[0].skillName
+            store.report("/goal sends $\(name) to the model as plain text, so the skill does not run. Set the goal without it, then send /\(name) (or a message with $\(name)). To keep the text as written, wrap it in backticks.")
+        case .goal(let goal)?:
+            Task { await store.goal(goal, typed: typed) }
         case .unavailable(let reason)?, .invalid(let reason)?:
             store.report(reason)
         }

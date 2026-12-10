@@ -8,6 +8,7 @@ struct GoalTab: View {
     let goal: GoalSnapshot?
     /// Sub-agents show the goal's status actions only; the board, defaults and create are the parent's.
     let isChild: Bool
+    @Binding var completeRequested: Bool
 
     private enum Editor: Identifiable {
         case objective, budget, turnCap, complete
@@ -53,6 +54,11 @@ struct GoalTab: View {
             }
         }
         .sheet(isPresented: $showDefaults) { GoalDefaultsSheet(store: store) }
+        .task(id: completeRequested) {
+            guard completeRequested else { return }
+            completeRequested = false
+            if goal?.canComplete == true { open(.complete, "") }
+        }
     }
 
     // MARK: - Current goal

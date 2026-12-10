@@ -107,7 +107,7 @@ nonisolated enum SlashCommands {
         Builtin(key: "ultrafast", description: "Toggle Ultrafast mode (faster responses at higher cost)", appendSpace: false),
         Builtin(key: "idle", description: "Configure idle compaction for this project. Usage: \(idleUsage)", appendSpace: false, supported: true),
         Builtin(key: "heartbeat", description: "Configure workspace heartbeats. Usage: \(heartbeatUsage)", appendSpace: false, supported: true),
-        Builtin(key: "goal", description: "Create, view, or clear a workspace goal. Usage: /goal [-b <amount>] [--turns <n>] <objective>|budget <amount>|clear", appendSpace: false),
+        Builtin(key: "goal", description: "Create, view, or clear a workspace goal. Usage: \(goalUsage)", appendSpace: false, supported: true),
         Builtin(key: "workflow", description: "Run an explicit workflow by script path", supported: true),
         Builtin(key: "debug-llm-request", description: "Show the last LLM request sent (debug)", appendSpace: false, supported: true),
     ]
@@ -115,6 +115,7 @@ nonisolated enum SlashCommands {
     static let idleUsage = "/idle <hours>|off"
     static let heartbeatUsage = "/heartbeat <minutes>|off"
     static let workflowUsage = "/workflow <script_path> [json_args]"
+    static let goalUsage = "/goal [-b <amount>] [--turns <n>] <objective>|budget <amount>|clear"
     /// HEARTBEAT_MIN_INTERVAL_MS and HEARTBEAT_MAX_INTERVAL_MS, in minutes.
     static let heartbeatMinutes = 5...1440
     static let unavailableNote = "Not available in the iOS app"
@@ -355,6 +356,8 @@ nonisolated enum SlashCommands {
             return .workflow(scriptPath: String(trimmed[..<split]), args: argsText.isEmpty ? [:] : JSONValue.parse(Data(argsText.utf8)) ?? [:])
         case "debug-llm-request":
             return .debugLlmRequest
+        case "goal":
+            return parseGoal(raw)
         case _ where builtinKeys.contains(key):
             return .unavailable("/\(key) is not available in the iOS app.")
         default:
@@ -415,6 +418,85 @@ nonisolated enum SlashCommands {
         let c = flags["c"]?.trimmingCharacters(in: .whitespaces)
         let continueMessage = c.flatMap { $0.isEmpty ? nil : $0 } ?? (rest.isEmpty ? nil : rest)
         return .compact(maxOutputTokens: maxTokens, model: model, continueMessage: continueMessage)
+    }
+
+    /// The registry's goalCommandDefinition: subcommand and flags on the first line; for an
+    /// objective, the lines after it join the first line's text.
+    private static func parseGoal(_ raw: String) -> Command {
+        let newline = raw.firstIndex(of: "\n")
+        let header = newline.map { String(raw[..<$0]) } ?? raw
+        let rawBody = newline.map { String(raw[raw.index(after: $0)...]) } ?? ""
+        // parseCommandHeaderBody: blank lines around the body go, its indentation stays.
+        var lines = rawBody.split(separator: "\n", omittingEmptySubsequences: false)
+        let blank = { (l: Substring) in l.allSatisfy { $0 == " " || $0 == "\t" } }
+        while lines.count > 1, blank(lines[0]) { lines.removeFirst() }
+        while lines.count > 1, blank(lines[lines.count - 1]) { lines.removeLast() }
+        let bodyText = lines.joined(separator: "\n")
+        let body = bodyText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : bodyText
+        let tokens = tokenize(header).map(unquote)
+        func invalid(_ input: String, _ usage: String = goalUsage) -> Command { invalidArgs("goal", input: input, usage: usage) }
+
+        guard !tokens.isEmpty || body != nil else { return .goal(.show) }
+        let action = tokens.first?.lowercased()
+        let simple: [String: Goal] = ["clear": .clear, "pause": .pause, "resume": .resume]
+        if let action, let goal = simple[action] { return body.map { invalid($0) } ?? .goal(goal) }
+        if action == "complete" {
+            if let body { return invalid(body) }
+            let rest = tokens.dropFirst()
+            if let flag = rest.first(where: { $0.hasPrefix("-") && $0 != "--summary" }) {
+                return .invalid("Unknown flag for /goal: \(flag). Usage: \(goalUsage)")
+            }
+            // minimist with `summary` a string: the flag takes the next word; repeated, it is a list.
+            var summaries: [String] = [], positional: [String] = []
+            var i = rest.startIndex
+            while i < rest.endIndex {
+                if rest[i] == "--summary" {
+                    let next = rest.index(after: i)
+                    let takes = next < rest.endIndex && !rest[next].hasPrefix("-")
+                    summaries.append(takes ? rest[next] : "")
+                    i = takes ? rest.index(after: next) : next
+                } else {
+                    positional.append(rest[i])
+                    i = rest.index(after: i)
+                }
+            }
+            if !positional.isEmpty { return invalid(positional.joined(separator: " "), "/goal complete --summary \"<summary>\"") }
+            let summary = summaries.count == 1 ? summaries[0].trimmingCharacters(in: .whitespacesAndNewlines) : ""
+            return .goal(.complete(summary: summary.isEmpty ? nil : summary))
+        }
+        if action == "budget" {
+            if let body { return invalid(body) }
+            let budgetUsage = "/goal budget <amount>"
+            let rest = Array(tokens.dropFirst())
+            guard let amount = rest.first else { return missingArgs("goal", usage: budgetUsage) }
+            guard rest.count == 1 else { return invalid(rest.joined(separator: " "), budgetUsage) }
+            guard case .value(let cents?) = GoalFormat.budget(amount) else { return invalid(amount, budgetUsage) }
+            return .goal(.budget(cents: cents))
+        }
+
+        var budget: Int?, turnCap: Int?
+        var start = 0
+        if tokens.first == "-b" {
+            guard tokens.count > 1 else { return missingArgs("goal", usage: goalUsage) }
+            guard case .value(let cents?) = GoalFormat.budget(tokens[1]) else { return invalid(tokens[1]) }
+            budget = cents
+            start = 2
+        }
+        if start < tokens.count, tokens[start] == "--turns" {
+            // parseGoalTurnCap: Number(value), a safe positive integer.
+            guard start + 1 < tokens.count else { return missingArgs("goal", usage: goalUsage) }
+            let input = tokens[start + 1]
+            guard let n = Double(input), n > 0, n <= 9_007_199_254_740_991, n.rounded() == n else { return invalid(input) }
+            turnCap = Int(n)
+            start += 2
+        }
+        // Only the leading flags are syntax: the rest is the objective, flag-looking words included.
+        let headerObjective = tokens[start...].joined(separator: " ").trimmingCharacters(in: .whitespaces)
+        let leadingBlankLine = rawBody.prefix(while: \.isWhitespace).contains(where: \.isNewline)
+        let objective = [headerObjective, body ?? ""].filter { !$0.isEmpty }
+            .joined(separator: !headerObjective.isEmpty && leadingBlankLine ? "\n\n" : "\n")
+        guard !objective.isEmpty else { return missingArgs("goal", usage: goalUsage) }
+        return .goal(.set(objective: objective, budgetCents: budget, turnCap: turnCap))
     }
 
     /// What /model does with `model` (provider:model-id) given `providers.getConfig`, as the
