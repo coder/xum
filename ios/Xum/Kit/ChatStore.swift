@@ -350,6 +350,11 @@ final class ChatStore {
             // Nothing is in flight for it: the status line must not stay on "Starting…".
             if let self, let id = startingSendId, sendIds.contains(id) { endStartingTurn() }
         }
+        draft.onReturned = { [weak self] sendIds in
+            guard let self else { return }
+            if let id = startingSendId, sendIds.contains(id) { endStartingTurn() }
+            dropSending(Array(sendIds))
+        }
     }
 
     /// A turn is running: streaming, or still being prepared (runtime startup on SSH or Coder can
@@ -1164,6 +1169,8 @@ reviews: [JSONValue] = [], model: String, agentId: String, thinking: ThinkingLev
             // A send while a turn runs is queued: the queued dock shows it, not the transcript.
             let id = try await draft.send(text: text, message: sent, attachments: attachments, options: options) { sendId in
                 taken?()
+                // This send stands in for the refused one; its own refusal shows a notice again.
+                notSent = nil
                 guard startsTurn else { return }
                 shownId = sendId
                 var row = ChatMessage(id: "sending." + sendId, role: .user, parts: [.text(id: "text", sent)],
@@ -1674,6 +1681,78 @@ reviews: [JSONValue] = [], model: String, agentId: String, thinking: ThinkingLev
             lastError = "Refine failed: \(error.localizedDescription)"
         }
     }
+
+    /// /goal asks the chat to open the Goal tab, with its completion summary editor for a bare
+    /// `/goal complete` (the web's OPEN_GOAL_TAB event).
+    struct GoalTabRequest: Equatable {
+        var id: Int
+        var completeInput: Bool
+    }
+
+    private(set) var goalTabRequest: GoalTabRequest?
+
+    private var goalTabSeq = 0
+
+    func takeGoalTabRequest() -> GoalTabRequest? {
+        defer { goalTabRequest = nil }
+        return goalTabRequest
+    }
+
+    private func openGoalTab(completeInput: Bool = false) {
+        goalTabSeq += 1
+        goalTabRequest = GoalTabRequest(id: goalTabSeq, completeInput: completeInput)
+    }
+
+    /// /goal (handleGoalCommand). A refusal or a failed route puts the typed text back.
+    func goal(_ command: SlashCommands.Goal, typed: String) async {
+        let ws: [String: JSONValue] = ["workspaceId": .string(workspaceId)]
+        func current() async throws -> GoalSnapshot? { GoalSnapshot(json: try await call("workspace/getGoal", .object(ws))["goal"]) }
+        // setGoalForIntendedGoal: the edit targets the goal the server has now.
+        func set(_ fields: [String: JSONValue]) async throws {
+            let expected = try await current()?.goalId
+            _ = try await call("workspace/setGoal", .object(ws.merging(fields) { $1 }.merging(["expectedGoalId": expected.map(JSONValue.string) ?? .null]) { $1 }))
+        }
+        draft.setText("")
+        do {
+            switch command {
+            case .show:
+                if try await current() != nil { openGoalTab() } else { notice("No goal is set. Use /goal <objective> to create one.") }
+            case .pause:
+                // Only a running goal pauses: the backend would also reopen a completed one.
+                guard try await current()?.status == .active else { throw GoalCommandRefusal(message: "No running goal to pause.") }
+                try await set(["status": "paused"])
+                notice("Goal paused")
+            case .resume:
+                try await set(["status": "active"])
+                notice("Goal resumed")
+            case .complete(nil):
+                guard let goal = try await current(), goal.status != .complete else { throw GoalCommandRefusal(message: "No goal to complete.") }
+                openGoalTab(completeInput: true)
+            case .complete(let summary?):
+                try await set(["status": "complete", "completionSummary": .string(summary)])
+                openGoalTab()
+                notice("Goal marked complete")
+            case .clear:
+                let r = try await call("workspace/clearGoal", .object(ws))
+                notice(r["cleared"]?.bool == true ? "Goal cleared" : "No goal was set")
+            case .budget(let cents):
+                try await set(["budgetCents": .number(Double(cents))])
+                openGoalTab()
+                notice("Goal budget updated")
+            case .set(let objective, let budget, let turnCap):
+                let defaults = await GoalDefaults.load(workspaceId: workspaceId, call: call)
+                let r = defaults.resolve(budget: budget.map { .some($0) }, turnCap: turnCap.map { .some($0) })
+                try await set(["objective": .string(objective), "budgetCents": r.budgetCents.map { .number(Double($0)) } ?? .null,
+                               "turnCap": r.turnCap.map { .number(Double($0)) } ?? .null])
+                openGoalTab()
+            }
+        } catch {
+            draft.restore(typed)
+            lastError = (error as? GoalCommandRefusal)?.message ?? GoalStore.message(error)
+        }
+    }
+
+    private struct GoalCommandRefusal: Error { var message: String }
 
     /// What /plan and /debug-llm-request open over the chat.
     enum CommandSheet: Identifiable, Equatable {

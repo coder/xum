@@ -158,6 +158,39 @@ final class AppModel {
         list?.preferences = prefs
     }
 
+    /// The web's notify-on-response for one workspace (WorkspaceMenuBar.tsx): off unless set true.
+    func notifyOnResponse(_ workspaceId: String) -> Bool {
+        NotifyPreferences.workspaceEnabled(serverConfig, workspaceId)
+    }
+
+    /// The project scope's auto-enable for new workspaces (WorkspaceMenuBar's bell popover).
+    func notifyAutoEnable(_ scope: String) -> Bool {
+        NotifyPreferences.autoEnable(serverConfig, scope)
+    }
+
+    /// Sends a preferences patch, optimistically applied like Settings writes. The snapshot must
+    /// be loaded for this server first: before Settings ever opened, `serverConfig` ignores the
+    /// patched snapshot and the bell would keep its old value until the next config reload.
+    /// The write is for the server seen here: a switch during the load must not redirect it.
+    private func sendNotifyPatch(_ patch: JSONValue) async {
+        let serverID = servers.currentID
+        if serverSettings.loadedServerID != serverID {
+            await serverSettings.load(serverID: serverID)
+        }
+        guard servers.currentID == serverID else { return }
+        await serverSettings.send(SettingsCalls.preferences(patch)) { c in
+            c = c.mergePatched(with: ["userPreferences": patch])
+        }
+    }
+
+    func setNotifyOnResponse(_ workspaceId: String, _ enabled: Bool) async {
+        await sendNotifyPatch(NotifyPreferences.setWorkspacePatch(workspaceId, enabled))
+    }
+
+    func setNotifyAutoEnable(_ scope: String, _ enabled: Bool) async {
+        await sendNotifyPatch(NotifyPreferences.setAutoEnablePatch(scope, enabled))
+    }
+
     @ObservationIgnored private var configTask: Task<Void, Never>?
 
     /// AppConfigStore: each `config.onConfigChanged` re-reads the config, so a preference changed
@@ -556,6 +589,7 @@ final class AppModel {
         startLoadingModels()
         followConfig(c, serverID: serverId)
         l.preferences = listPreferences
+        l.workspaceNotify = { [weak self] in self?.notifyOnResponse($0) == true }
     }
 
     func switchServer(_ id: String) {
@@ -829,15 +863,21 @@ final class AppModel {
     /// Closing a side chat discards it, as closing its tab does on the web: its stream ends and
     /// the server removes it (forced; it shares the main chat's checkout, which removal keeps).
     func discardSideChat(_ w: Workspace, on list: WorkspaceListStore? = nil) async {
+        // useDiscardSideChatOnLeave: the user closed a chat, not asked for a delete, so a refused
+        // removal opens no dialog; the server keeps the side chat until its main chat goes.
+        try? await closeSideChat(w, on: list)
+    }
+
+    /// The side chat tab's close on the web: throws the server's refusal, which the caller shows.
+    func closeSideChat(_ w: Workspace, on list: WorkspaceListStore? = nil) async throws {
         guard let list = list ?? self.list else { return }
         if self.list === list {
             chatOrder.removeAll { $0 == w.id }
             chatStores.removeValue(forKey: w.id)?.close()
         }
         ComposerChoiceMemory.picks[w.id] = nil
-        // useDiscardSideChatOnLeave: the user closed a chat, not asked for a delete, so a refused
-        // removal opens no dialog; the server keeps the side chat until its main chat goes.
-        guard (try? await list.actions.remove(w.id, .init(force: true)))?.success == true else { return }
+        let result = try await list.actions.remove(w.id, .init(force: true))
+        guard result.success else { throw APIError.rejected(result.error ?? "The server kept the side chat.") }
         await list.refresh()
     }
 
@@ -929,6 +969,11 @@ final class AppModel {
         let res = try await c.call("workspace/create", .object(body))
         guard let id = res["metadata"]?["id"]?.string ?? res["id"]?.string else {
             throw APIError.http(0, res["error"]?.string ?? "Could not create workspace")
+        }
+        // useCreationWorkspace syncCreationPreferences: the project's auto-enable starts it
+        // watched, applied before the first send so the turn it starts can alert at once.
+        if servers.currentID == serverID, NotifyPreferences.autoEnable(serverConfig, projectPath) {
+            await setNotifyOnResponse(id, true)
         }
         startFirstSend(c, serverID, id, message, model: model, agentId: agentId, thinking: thinking, selection: selection, tappedAt: tappedAt)
         return id
@@ -1049,6 +1094,11 @@ final class AppModel {
         let res = try await c.call("workspace/createScratch", ["title": .string(String(message.prefix(48)))])
         guard let id = res["metadata"]?["id"]?.string ?? res["id"]?.string else {
             throw APIError.http(0, res["error"]?.string ?? "Could not create chat")
+        }
+        // The web creates scratch chats under the `_scratch` scope too (ScratchPage.tsx), applied
+        // before the first send so the turn it starts can alert at once.
+        if servers.currentID == serverID, NotifyPreferences.autoEnable(serverConfig, NotifyPreferences.scratchScope) {
+            await setNotifyOnResponse(id, true)
         }
         startFirstSend(c, serverID, id, message, model: model, agentId: agentId, thinking: thinking, selection: selection, tappedAt: tappedAt)
         return id

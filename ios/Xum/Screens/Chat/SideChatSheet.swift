@@ -7,6 +7,8 @@ struct SideChatSheet: View {
     let workspace: Workspace
     let parentId: String
     let onClose: () -> Void
+    /// The side chat left the list without this sheet closing it.
+    let onGone: () -> Void
 
     @Environment(AppModel.self) private var model
 
@@ -30,7 +32,7 @@ struct SideChatSheet: View {
         .interactiveDismissDisabled()
         .xumPresentationTheme()
         // Archiving or removing the main chat discards its side chats on the server.
-        .onChange(of: model.list?.workspace(workspace.id) == nil) { _, gone in if gone { onClose() } }
+        .onChange(of: model.list?.workspace(workspace.id) == nil) { _, gone in if gone { onGone() } }
     }
 
     private var banner: some View {
