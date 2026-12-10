@@ -31,6 +31,16 @@ final class InfoSectionUAT: XCTestCase {
         XCTAssertTrue(element(containing: "Branch").waitForExistence(timeout: 10), "Stats does not show")
         XCTAssertFalse(app.buttons["Changes"].exists, "a section is reachable without the menu: the tab strip is still there")
 
+        // The whole title opens the menu: its upper edge sits under the sheet's grabber, whose tap
+        // dismisses a sheet that has only the large detent.
+        for (dy, spot) in [(0.05, "upper edge"), (0.5, "centre")] {
+            picker.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: dy)).tap()
+            XCTAssertTrue(app.buttons["Timeline"].waitForExistence(timeout: 5), "a tap on the title's \(spot) did not open the menu")
+            app.buttons["Stats"].tap()
+            XCTAssertTrue(picker.waitForExistence(timeout: 5), "a tap on the title's \(spot) closed the sheet")
+            XCTAssertFalse(app.buttons["Timeline"].waitForExistence(timeout: 2), "picking Stats did not close the menu")
+        }
+
         picker.tap()
         for section in ["Stats", "Changes", "Artifacts", "Timeline", "Workflows", "Goal"] {
             XCTAssertTrue(app.buttons[section].waitForExistence(timeout: 5), "the menu does not list \(section)")
