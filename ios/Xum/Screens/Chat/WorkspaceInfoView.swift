@@ -43,12 +43,14 @@ struct WorkspaceInfoView: View {
     enum Detail: Hashable {
         case artifact(ArtifactEntry)
         case file(ChangedFile)
+        case branches
         case memory(MemoryFile)
 
         var title: String {
             switch self {
             case .artifact(let e): (e.path as NSString).lastPathComponent
             case .file(let f): f.shownName
+            case .branches: "Branch"
             case .memory(let f): f.name
             }
         }
@@ -87,6 +89,8 @@ struct WorkspaceInfoView: View {
                     switch detail {
                     case .artifact(let e): ArtifactPreview(store: store, entry: e)
                     case .file(let f): FileDiffView(store: store, file: f)
+                    case .branches: BranchPickerView(store: store, workspaceName: workspace?.displayName ?? "Workspace",
+                                                     onDone: closeDetail)
                     case .memory(let f): memoryDetail(f)
                     }
                 }
@@ -110,7 +114,7 @@ struct WorkspaceInfoView: View {
                             switch effective {
                             case .stats: StatsTab(store: store, chat: chat, workspace: workspace,
                                                   serverName: model.servers.current?.name, onCompact: onCompact,
-                                                  composerModel: composerModel, onOpenSideChat: onOpenSideChat)
+                                                  composerModel: composerModel, onOpenSideChat: onOpenSideChat) { open(.branches) }
                             case .artifacts: ArtifactsTab(store: store) { open(.artifact($0)) }
                             case .changes: ChangesTab(store: store) { open(.file($0)) }
                             case .timeline: EmptyView()
@@ -141,6 +145,8 @@ struct WorkspaceInfoView: View {
     }
 
     private func open(_ d: Detail) { withAnimation(.easeOut(duration: 0.2)) { detail = d } }
+
+    private func closeDetail() { withAnimation(.easeOut(duration: 0.2)) { detail = nil } }
 
     private var header: some View {
         HStack(spacing: 8) {
@@ -366,6 +372,8 @@ private struct StatsTab: View {
     let onCompact: (() -> Void)?
     let composerModel: String?
     let onOpenSideChat: ((Workspace) -> Void)?
+    /// Opens the branch picker (the web BranchSelector's surface in Workspace Info).
+    var onBranches: (() -> Void)?
 
     @Environment(AppModel.self) private var model
     @State private var closeSideChatError: String?
@@ -478,7 +486,7 @@ private struct StatsTab: View {
         if let workspace {
             VStack(spacing: 0) {
                 if !workspace.isScratch {
-                    InfoRow(label: "Branch", value: workspace.name, secondaryLabel: true)
+                    branchRow(workspace)
                     Divider().overlay(XumColor.border).padding(.leading, 14)
                 }
                 InfoRow(label: "Runs on", value: RunsOn.label(workspace.runtime), secondaryLabel: true, mono: false)
@@ -490,6 +498,33 @@ private struct StatsTab: View {
             .padding(.vertical, 2)
             .card(radius: 24)
             .padding(.top, 8)
+        }
+    }
+
+    /// The web BranchSelector is offered for every repository workspace; outside a git repo the
+    /// picker says so when opened. The row never probes on its own: opening Workspace Info must
+    /// not wake a stopped container runtime (executeBash calls ensureReady), so until the user
+    /// opens the picker the row shows the workspace's metadata name, like the web's overview row
+    /// before its gated passive git status answers.
+    @ViewBuilder private func branchRow(_ workspace: Workspace) -> some View {
+        if store.branchIsGit == false {
+            InfoRow(label: "Branch", value: workspace.name, secondaryLabel: true)
+        } else {
+            Button {
+                onBranches?()
+            } label: {
+                HStack(spacing: 0) {
+                    InfoRow(label: "Branch", value: store.branch ?? workspace.name, secondaryLabel: true)
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(XumColor.contentSecondary)
+                        .padding(.trailing, 14)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(store.isSwitchingBranch)
+            .accessibilityLabel("Branch \(store.branch ?? workspace.name)")
         }
     }
 
@@ -1427,6 +1462,194 @@ private struct FileDiffView: View {
         .padding(.horizontal, 16)
         .padding(.vertical, 10)
         .background(XumColor.surfacePrimary)
+    }
+}
+
+// MARK: - Branch picker
+
+/// The web BranchSelector as a pushed page: a search field, expandable remotes and a tap-to-checkout
+/// list running the same git commands through `workspace/executeBash`. Outside a git repo it shows
+/// plain text only. A failed checkout keeps the page open with git's own error; a success closes it
+/// (the web closes the popover) with the branch row already showing the new branch.
+private struct BranchPickerView: View {
+    let store: WorkspaceInfoStore
+    let workspaceName: String
+    var onDone: () -> Void
+
+    @State private var search = ""
+    @State private var expanded: Set<String> = []
+
+    private var needle: String { search.lowercased() }
+    /// One match rule for headers and rows: an empty search matches every branch.
+    private var branchMatches: (String) -> Bool { WorkspaceInfoStore.matchesBranchFilter(needle) }
+    private var filteredLocals: [String] { store.localBranches.filter(branchMatches) }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            searchField
+            if store.branchIsGit == false {
+                EmptyNote(icon: "arrow.triangle.branch", text: "\(workspaceName) is not a git repository.")
+            } else {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 12) {
+                        remotesSection
+                        localSection
+                        if let error = store.checkoutError {
+                            Text(error)
+                                .textStyle(.caption)
+                                .foregroundStyle(XumColor.destructive)
+                        }
+                    }
+                    .padding(.bottom, 24)
+                }
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.top, 8)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        .background(XumColor.surfacePrimary)
+        .task { await store.openBranchPicker() }
+    }
+
+    private var searchField: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "magnifyingglass")
+                .font(.system(size: 14))
+                .foregroundStyle(XumColor.contentSecondary)
+            TextField("Search branches", text: $search)
+                .font(XumTextStyle.code.font(size: 14))
+                .foregroundStyle(XumColor.contentPrimary)
+                .autocorrectionDisabled()
+                .textInputAutocapitalization(.never)
+            if store.branchesLoading || store.isSwitchingBranch {
+                ProgressView().controlSize(.small)
+            }
+        }
+        .padding(.horizontal, 12)
+        .frame(minHeight: 44)
+        .card(radius: 12)
+    }
+
+    /// Remotes as expandable groups, their branch lists lazy-loaded the web's way; fetched remotes
+    /// with no match for the search hide themselves.
+    @ViewBuilder private var remotesSection: some View {
+        ForEach(store.remotes, id: \.self) { remote in
+            let fetched = store.remotesFetched(remote)
+            let matches = (store.remoteBranches[remote] ?? []).filter(branchMatches)
+            if !fetched || !matches.isEmpty {
+                VStack(alignment: .leading, spacing: 0) {
+                    Button {
+                        toggle(remote)
+                    } label: {
+                        HStack(spacing: 8) {
+                            Image(systemName: "chevron.right")
+                                .font(.system(size: 11, weight: .semibold))
+                                .rotationEffect(.degrees(expanded.contains(remote) ? 90 : 0))
+                            Image(systemName: "globe").font(.system(size: 13))
+                            Text(remote).font(XumTextStyle.code.font(size: 13))
+                            Spacer(minLength: 0)
+                        }
+                        .foregroundStyle(XumColor.contentPrimary)
+                        .padding(.horizontal, 12)
+                        .frame(minHeight: 40)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    if expanded.contains(remote) {
+                        Group {
+                            if store.remoteBranches[remote] == nil {
+                                HStack { Spacer(); ProgressView().controlSize(.small); Spacer() }.padding(.vertical, 8)
+                            } else if matches.isEmpty {
+                                Text("No branches").textStyle(.caption).foregroundStyle(XumColor.contentSecondary).padding(.leading, 24)
+                            } else {
+                                ForEach(matches, id: \.self) { ref in
+                                    branchRow(shortName(ref, in: remote), checked: WorkspaceInfoStore.shortRemoteBranch(ref) == store.branch) {
+                                        checkout(ref, isRemote: true)
+                                    }
+                                }
+                                if store.remoteTruncated[remote] == true && needle.isEmpty {
+                                    moreNote
+                                }
+                            }
+                        }
+                        .padding(.leading, 16)
+                    }
+                }
+            }
+        }
+    }
+
+    @ViewBuilder private var localSection: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            if store.branchesLoading && store.localBranches.count <= 1 {
+                HStack { Spacer(); ProgressView().controlSize(.small); Spacer() }.padding(.vertical, 12)
+            } else if filteredLocals.isEmpty {
+                Text("No matching branches")
+                    .textStyle(.caption)
+                    .foregroundStyle(XumColor.contentSecondary)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 12)
+            } else {
+                ForEach(filteredLocals, id: \.self) { name in
+                    branchRow(name, checked: name == store.branch) { checkout(name, isRemote: false) }
+                }
+                if store.localBranchesTruncated && needle.isEmpty { moreNote }
+            }
+        }
+    }
+
+    private var moreNote: some View {
+        Text("+more branches (use search)")
+            .textStyle(.caption)
+            .italic()
+            .foregroundStyle(XumColor.contentSecondary)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 4)
+    }
+
+    private func branchRow(_ name: String, checked: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 8) {
+                Image(systemName: "checkmark")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(XumColor.contentPrimary)
+                    .opacity(checked ? 1 : 0)
+                    .frame(width: 14)
+                Text(name)
+                    .font(XumTextStyle.code.font(size: 13))
+                    .foregroundStyle(XumColor.contentPrimary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, 12)
+            .frame(minHeight: 40)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(store.isSwitchingBranch)
+        .accessibilityLabel(checked ? "\(name), current branch" : name)
+    }
+
+    /// A remote row shows the web's display name (`<branch>` for `origin/<branch>`).
+    private func shortName(_ ref: String, in remote: String) -> String {
+        ref.hasPrefix("\(remote)/") ? String(ref.dropFirst(remote.count + 1)) : ref
+    }
+
+    private func toggle(_ remote: String) {
+        if expanded.contains(remote) {
+            expanded.remove(remote)
+        } else {
+            expanded.insert(remote)
+            Task { await store.loadRemoteBranches(remote) }
+        }
+    }
+
+    private func checkout(_ row: String, isRemote: Bool) {
+        Task {
+            await store.checkoutBranch(row, isRemote: isRemote)
+            if store.checkoutError == nil { onDone() }
+        }
     }
 }
 

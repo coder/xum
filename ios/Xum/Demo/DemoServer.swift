@@ -420,6 +420,8 @@ nonisolated struct DemoState: Sendable {
     var reads: [String: JSONValue]
     /// `workspace.getAdditionalSystemContext`, by workspace.
     var systemContext: [String: JSONValue] = [:]
+/// The branch a checkout switched to, by workspace, overriding the fixture's current branch.
+    var branchCheckout: [String: String] = [:]
     /// `workspace.setPostCompactionExclusion` items (`plan`, `file:<path>`), by workspace.
     var postCompactionExcluded: [String: Set<String>] = [:]
     /// The current goal (a GoalRecordV1), the board's ended goals and the defaults override, by workspace.

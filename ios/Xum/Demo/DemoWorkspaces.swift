@@ -556,6 +556,57 @@ extension DemoServer {
         if script.contains("git diff --numstat") {
             return ran("\(files.reduce(0) { $0 + count($1, "added") }) \(tracked.reduce(0) { $0 + count($1, "removed") })")
         }
+        let command = body?["command"]?.string
+        let args = (body?["args"]?.array ?? []).compactMap(\.string)
+        if let reply = branchBash(id, script, command, args) { return reply }
         return .success(["success": false, "error": .string(Self.unavailableMessage), "exitCode": 1, "wall_duration_ms": 0])
+    }
+
+    // MARK: - Branches (the picker's git calls, answered from fixtures)
+
+    /// The branch picker's `git` calls, answered from a workspace's `branches` fixture so nothing
+    /// executes: the repo probe, the current branch, the local list, the remotes, one remote's
+    /// refs, and an argv checkout that a later refresh sees (the checkout updates the state, and a
+    /// branch outside the fixture is refused like git refuses an unknown pathspec).
+    private func branchBash(_ id: String, _ script: String, _ command: String?, _ args: [String]) -> Reply? {
+        let fixture = state.fixtures.changes[id]?["branches"]
+        func ran(_ output: String) -> Reply {
+            .success(["success": true, "wall_duration_ms": 12, "output": .string(output), "exitCode": 0])
+        }
+        func failed(_ output: String) -> Reply {
+            // The real route reports a command failure inside the Result's data.
+            .success(["success": false, "output": .string(output), "exitCode": 1, "wall_duration_ms": 3])
+        }
+        func list(_ key: String) -> [String] { fixture?[key]?.array?.compactMap(\.string) ?? [] }
+        let current = state.branchCheckout[id] ?? fixture?["current"]?.string ?? ""
+        if script.contains("rev-parse --is-inside-work-tree") {
+            return fixture == nil ? failed("fatal: not a git repository (or any of the parent directories): .git") : ran("true\n")
+        }
+        if script.contains("branch --show-current") { return ran(current + "\n") }
+        if script.contains("branch --sort=-committerdate") {
+            var names = list("local")
+            if !names.contains(current) { names.insert(current, at: 0) }
+            return ran(names.map { $0 + "\n" }.joined())
+        }
+        if script.contains("git remote") { return ran(list("remotes").map { $0 + "\n" }.joined()) }
+        if command == "git", args.first == "for-each-ref",
+           let namespace = args.last(where: { $0.hasPrefix("refs/remotes/") }) {
+            let remote = String(namespace.dropFirst("refs/remotes/".count))
+            let refs = fixture?["remoteBranches"]?[remote]?.array?.compactMap(\.string) ?? []
+            return ran(refs.map { $0 + "\n" }.joined())
+        }
+        if command == "git", args.first == "checkout", args.count == 3, args.last == "--" {
+            let target = args[1]
+            var known = list("local") + list("remotes").flatMap { remote in
+                (fixture?["remoteBranches"]?[remote]?.array?.compactMap(\.string) ?? []).map { WorkspaceInfoStore.shortRemoteBranch($0) }
+            }
+            if !known.contains(current) { known.append(current) }
+            guard known.contains(target) else {
+                return failed("error: pathspec '\(target)' did not match any file(s) known to git")
+            }
+            state.branchCheckout[id] = target
+            return ran("Switched to branch '\(target)'")
+        }
+        return nil
     }
 }

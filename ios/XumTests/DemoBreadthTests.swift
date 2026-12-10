@@ -165,6 +165,34 @@ struct DemoBreadthTests {
         #expect(seen.all.isEmpty)
     }
 
+    /// The Workspace Info branch picker runs entirely on the demo: the fixture answers the same
+    /// git calls the web BranchSelector runs, a checkout rewrites the current branch, and a
+    /// workspace without a branches fixture reads as outside git.
+    @Test func theBranchPickerRunsOnTheDemoServer() async throws {
+        let client = demoClient()
+        let store = WorkspaceInfoStore(workspaceId: workspaceId, client: client)
+        await store.loadBranches()
+        #expect(store.branchIsGit == true)
+        #expect(store.branch == "rate-limit")
+        // The fixture carries more locals than the web's 100-branch cap, so the display is capped.
+        #expect(store.localBranches.count == 100)
+        #expect(store.localBranchesTruncated == true)
+        #expect(store.localBranches.first == "rate-limit")
+        #expect(store.localBranches.contains("main") && store.localBranches.contains("rate-limit-v2"))
+        #expect(store.remotes == ["origin"])
+        await store.loadRemoteBranches("origin")
+        #expect(store.remoteBranches["origin"] == ["origin/main", "origin/rate-limit", "origin/rate-limit-v2"])
+        await store.checkoutBranch("origin/main", isRemote: true)
+        #expect(store.checkoutError == nil && store.branch == "main")
+        let reread = WorkspaceInfoStore(workspaceId: workspaceId, client: client)
+        await reread.loadBranches()
+        #expect(reread.branch == "main")
+
+        let outside = WorkspaceInfoStore(workspaceId: "2e6fb04d93", client: client)
+        await outside.loadBranches()
+        #expect(outside.branchIsGit == false)
+    }
+
     @Test func clearingAChatEmptiesItAndTheQueueEndpointsAnswer() async throws {
         let (app, _, _) = try await entered()
         let chat = try #require(app.chatStore(workspaceId))
