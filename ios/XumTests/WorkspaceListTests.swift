@@ -188,6 +188,12 @@ struct WorkspaceListTests {
         #expect(WorkspaceListStore.creatable(projects, configs: configs).map(\.path) == ["/a", "/unknown"])
     }
 
+    @Test func userProjectsKeepSubProjectsButNotSystemOrScratch() {
+        let projects = ["/a", "/sys", "/child", "_scratch"].map { Project(path: $0, name: $0) }
+        let configs: [String: JSONValue] = ["/a": [:], "/sys": ["projectKind": "system"], "/child": ["parentProjectPath": "/a"]]
+        #expect(WorkspaceListStore.user(projects, configs: configs).map(\.path) == ["/a", "/child"])
+    }
+
     // MARK: Plans
 
     @Test func planSummaryCountsNumberedStepsElseSections() {

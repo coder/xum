@@ -26,6 +26,48 @@ extension DemoServer {
                 return e.setting("section", .string(archive ? "archived" : "upcoming"))
             }
             return .ok(.null)
+        case "workspace/addUpcomingGoal":
+            guard exists, let objective = body?["objective"]?.string?.trimmingCharacters(in: .whitespacesAndNewlines), !objective.isEmpty else { return .badRequest }
+            // A queued goal waits as `paused` until it is promoted.
+            let goal: JSONValue = ["version": 1, "goalId": .string(UUID().uuidString.lowercased()), "objective": .string(objective), "status": "paused",
+                                   "budgetCents": body?["budgetCents"] ?? .null, "turnCap": body?["turnCap"] ?? .null, "costCents": 0, "turnsUsed": 0,
+                                   "createdAtMs": .number(Date().timeIntervalSince1970 * 1000)]
+            state.goalBoards[id, default: []].append(["section": "upcoming", "goal": goal])
+            return .ok(goal)
+        case "workspace/updateUpcomingGoal":
+            guard let goalId = body?["goalId"]?.string else { return .badRequest }
+            if body?["objective"]?.string?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == true {
+                return .error(status: 400, code: "BAD_REQUEST", message: "Goal objective cannot be empty.")
+            }
+            guard let i = upcomingIndex(id, goalId), var goal = state.goalBoards[id]?[i]["goal"]?.object else { return .ok(.null) }
+            for key in ["objective", "budgetCents", "turnCap"] where body?.object?.keys.contains(key) == true { goal[key] = body?[key] }
+            state.goalBoards[id]?[i] = ["section": "upcoming", "goal": .object(goal)]
+            return .ok(.object(goal))
+        case "workspace/promoteUpcomingGoal":
+            guard let goalId = body?["goalId"]?.string else { return .badRequest }
+            guard let i = upcomingIndex(id, goalId), let queued = state.goalBoards[id]?.remove(at: i)["goal"] else { return .ok(.null) }
+            // promoteUpcomingGoal: a live current goal goes back to the head of the queue; a
+            // completed one moves to Completed.
+            if let current = state.goals[id] {
+                if current["status"]?.string == "complete" {
+                    endGoal(id)
+                } else {
+                    let head = state.goalBoards[id]?.firstIndex { $0["section"]?.string == "upcoming" } ?? state.goalBoards[id]?.count ?? 0
+                    state.goalBoards[id, default: []].insert(["section": "upcoming", "goal": current.setting("status", "paused")], at: head)
+                }
+            }
+            let promoted = queued.setting("status", "active")
+            state.goals[id] = promoted
+            publishGoal(id)
+            return .ok(promoted)
+        case "workspace/reorderUpcomingGoals":
+            let order = (body?["upcomingIds"]?.array ?? []).compactMap(\.string)
+            let entries = state.goalBoards[id] ?? []
+            let upcoming = entries.filter { $0["section"]?.string == "upcoming" }
+            let rank = { (e: JSONValue) in order.firstIndex(of: e["goal"]?["goalId"]?.string ?? "") ?? order.count }
+            let sorted = upcoming.enumerated().sorted { (rank($0.element), $0.offset) < (rank($1.element), $1.offset) }.map(\.element)
+            state.goalBoards[id] = sorted + entries.filter { $0["section"]?.string != "upcoming" }
+            return .ok(.null)
         case "workspace/goalDefaults/get": return .ok(state.goalOverrides[id] ?? .null)
         case "workspace/goalDefaults/set":
             var o = body?.object ?? [:]
@@ -58,6 +100,10 @@ extension DemoServer {
         state.goals[id] = .object(goal)
         publishGoal(id)
         return .success(.object(goal))
+    }
+
+    private func upcomingIndex(_ id: String, _ goalId: String) -> Int? {
+        state.goalBoards[id]?.firstIndex { $0["section"]?.string == "upcoming" && $0["goal"]?["goalId"]?.string == goalId }
     }
 
     /// The current goal leaves the slot: a completed one moves to the board's Completed list.

@@ -1,5 +1,8 @@
 import type { MuxMessage, MuxMessageMetadata } from "@/common/types/message";
-import type { AgentEnvelopeLookalikeSource } from "@/common/utils/agentMessageEnvelope";
+import {
+  replaceAcrossStrings,
+  type AgentEnvelopeLookalikeSource,
+} from "@/common/utils/agentMessageEnvelope";
 import { PLAN_REVIEW_METADATA_TYPE } from "@/constants/planReview";
 import {
   PlanReviewRecordSchema,
@@ -75,6 +78,19 @@ export function neutralizePlanReviewEnvelopeLookalikes(
   source: AgentEnvelopeLookalikeSource
 ): string {
   return text.replace(RESERVED_TAG_PATTERN, `<$1${LOOKALIKE_TAG_BY_SOURCE[source]}>`);
+}
+
+/**
+ * neutralizePlanReviewEnvelopeLookalikes over strings the request joins into one, such as a
+ * reply's streamed deltas (replaceAcrossStrings).
+ */
+// dry-duplicate-ok: the same pairing as the one-string rename above, over this protocol's tags
+export function neutralizePlanReviewEnvelopeLookalikesAcross(
+  texts: readonly string[],
+  source: AgentEnvelopeLookalikeSource
+): string[] {
+  const label = LOOKALIKE_TAG_BY_SOURCE[source];
+  return replaceAcrossStrings(texts, RESERVED_TAG_PATTERN, (slash) => `<${slash}${label}>`);
 }
 
 /** Validated shape of the persisted `plan-review` metadata variant. */
