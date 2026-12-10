@@ -14,6 +14,17 @@ struct SlashGoalTests {
 
     private let usage = "/goal [-b <amount>] [--turns <n>] <objective>|budget <amount>|clear"
 
+    /// iOS Smart Punctuation types `--` as an em dash and quotes as curly ones (a paste can carry
+    /// them too): the header's flags and quoted words still read as the user meant them.
+    @Test func smartPunctuationInTheHeaderReadsAsTyped() {
+        #expect(parse("/goal \u{2014}turns 3 smart test") == .goal(.set(objective: "smart test", budgetCents: nil, turnCap: 3)))
+        #expect(parse("/goal \u{2013}turns 2 x") == .goal(.set(objective: "x", budgetCents: nil, turnCap: 2)))
+        #expect(parse("/goal complete \u{2014}summary \u{201C}all done\u{201D}") == .goal(.complete(summary: "all done")))
+        #expect(parse("/clear \u{2014}soft") == .clear(soft: true))
+        // A dash between words is the objective's own text.
+        #expect(parse("/goal fix it \u{2014} then ship") == .goal(.set(objective: "fix it \u{2014} then ship", budgetCents: nil, turnCap: nil)))
+    }
+
     @Test func subcommandsParseAsTheWebParsesThem() {
         #expect(parse("/goal") == .goal(.show))
         #expect(parse("/goal pause") == .goal(.pause))
