@@ -6,12 +6,15 @@
  * (`prepareProviderRequestMessages`, `buildRequestMessages`, `convertMessagesForProvider`), not
  * the system prompt and tools sections planned around them (turnSystemSections.ts), and what
  * StreamManager persists that the rebuild reads back (StepApply's tool results and
- * thinking-replay receipts, the history reader's row check).
+ * thinking-replay receipts, the history reader's row check), and the [CONTINUE] a request ends
+ * with after a partial row: the sentinel (`addInterruptedSentinel`) and its record
+ * (`recordSentContinue`).
  *
  * ```ts
  * turn 0 sends [user, assistant(step 0), results, assistant(step 1), results] // last request
  * turn 1 rebuilds [same bytes..., assistant(final answer), user(new message)]  // owed
  * a Stop, then resume:     [same bytes..., assistant(partial), user("[CONTINUE]")]
+ *   chat.jsonl before it goes out: the partial row carries continueSent; no other row does
  * a Stop while calls run:  [same bytes..., assistant(step), results("Interrupted ..."), [CONTINUE]]
  * a 500, then retry:       [same bytes as the failed request]
  * a reload (fresh HistoryService over the same files): the same bytes as the live rebuild
@@ -34,7 +37,8 @@
  * step's response and results ("a turn's steps only append", L2). The rebuild is the
  * conversation the turns ran: each step one assistant message, its blocks in the order the turn
  * sent them, each result with the content and error flag the turn sent, no turn lost, two user
- * rows two blocks ("the model sees the same conversation", L3). A fresh HistoryService rebuilds
+ * rows two blocks on Anthropic and two input items on OpenAI ("the model sees the same
+ * conversation", L3). A fresh HistoryService rebuilds
  * the same messages as the live one ("a reload changes nothing", L4). Building the request never
  * throws ("no throw", L5), also over rows chat.jsonl can hold that no current writer writes (a row
  * without metadata, a missing or unreadable MCP result, a tool input that is no object), which a
@@ -57,12 +61,22 @@
  * the Stop sends it with a failed result for each call it left running, the text
  * INTERRUPTED_TOOL_RESULT, so every call the model made is answered (answerInterruptedToolCalls),
  * beside the result of each call that returned before the Stop, which no request carried.
+ * The [CONTINUE] block is request-only, so a resume whose turn leaves nothing would lose it on
+ * the next rebuild unless its row records it: for every chat, a row carries `continueSent`
+ * exactly when a request carried a request-only `[CONTINUE]` directly after it, followed only by
+ * request-only context blocks ("a row records the [CONTINUE] a request sent after it", D1).
+ * Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-09: For every chat, a row carries
+ * `continueSent` exactly when a request carried `[CONTINUE]` directly after it, followed only by
+ * request-only context blocks. Here those blocks are the agent switch notes the row records.
+ * Both ways: a row no [CONTINUE] followed (a user row a new message ended with, say) records none.
  *
  * The driver (requestPrefixParityDriver.ts) runs each chat as a workspace runs it: the real
  * StreamManager, the real AI SDK providers (Anthropic Messages behind Xum's wire cache wrapper,
  * OpenAI Responses) against a scripted `fetch`, a real HistoryService on a temp dir, and
  * `assemblePromptPayload` before each turn. It records every request body at `fetch`, after the
- * cache wrapper. The model (requestPrefixParityModel.ts) renders each step's response from the plan
+ * cache wrapper, and, once a request's records are written and before it goes out, the newest row
+ * it sends and each chat.jsonl row's continueSent and agent switch notes: D1 reads a request's
+ * end after setting aside the notes its newest row records (they go after the sentinel). The model (requestPrefixParityModel.ts) renders each step's response from the plan
  * alone, in the block forms each provider documents, and reads the tool results the turn sent from
  * the requests the turn made: what a tool result looks like is the tool's, and L3 only asks that
  * the rebuild repeat it. The histories are chats of up to three turns over 26 tool kinds (MCP text,
@@ -123,13 +137,21 @@
  *   the provider stores them (observed); the rebuild sends them inline (decision 12).
  * - OpenAI rejects a reasoning item replayed without its following item with a 400 (reported in
  *   vercel/ai#7099 and OpenAI community threads, not in OpenAI's documentation), so the rebuild
- *   drops a reasoning-only reply (decision P-DQ4) and class 5's limit covers it (decision 5b).
+ *   drops a reasoning-only reply (decision P-DQ4). Like an empty reply, it leaves nothing on its
+ *   wire, and the user rows around it meet (decision 5b).
+ * - User rows that meet stay two rows, so the earlier row's blocks keep their bytes: on Anthropic
+ *   they are separate blocks of one user message (decision 5; the SDK sends consecutive user
+ *   messages as one message, observed), and on OpenAI separate user input items (decision of
+ *   2026-12-09: live, a second content part in the earlier row's input message read 0 cached
+ *   tokens, a separate item 11,441 of 11,444). An MCP Apps context row and the user row after it
+ *   meet the same way, and so do the rows around a whitespace-only reply, which the rebuild
+ *   drops as it drops an empty one (reading F6 Option A, pending the maintainer).
  *
  * Limits: the system prompt and tools sections (other code and other oracles); compaction and a
  * new context, which start cold on purpose (promptCachePrefixMonitor.ts:183); the `images`
  * option at a step boundary (Anthropic's own rule); L2's exception for a thinking-strip receipt
  * the turn writes is not generated (no generated turn changes its thinking or tool set). Classes
- * 5, 9, 10, 11 and 12 are decided and fixed in later changes; until then each is one limit
+ * 9, 10, 11 and 12 are decided and fixed in later changes; until then each is one limit
  * function in requestPrefixParityModel.ts, worded about what the code does, applied to both
  * sides of each comparison. Two class 1 limits are decided as limits (D2, D3):
  * - limitOpenDeferredSearch: a turn that ends while a deferred native web search is open (a
@@ -150,6 +172,7 @@ import {
   THROWN_KINDS,
   chatArb,
   checkAppendOnly,
+  checkContinueRecord,
   checkConversation,
   checkDeepRow,
   checkNoThrow,
@@ -157,12 +180,12 @@ import {
   checkReload,
   expectedOf,
   holdsReplyRow,
-  limitReasoningOnlyReply,
   overBound,
   INTERRUPTED_TOOL_RESULT,
   PAYLOAD_REJECTION,
   REJECTED_INPUT_KINDS,
   resolveChat,
+  sendableReply,
   stepEntries,
   thinksAlone,
   turnsThinkingOff,
@@ -176,6 +199,7 @@ import {
   type PlanStep,
   type PlanRow,
   type PlanTurn,
+  type RowRecord,
   type StepHistory,
   type TurnHistory,
 } from "./requestPrefixParityModel";
@@ -206,12 +230,13 @@ const DECISIONS = [
   `${DECISION}: D2 (Option B) a turn that ends while a deferred native web search is open is a stated limit of L1: the rebuild drops the open call.`,
   `${DECISION}: D3 (Option A) L1's domain is well-formed provider responses; a web search result failing the SDK replay schema is a stated limit.`,
   `${DECISION_Q}: D3's limit widens: a web search result the API rejects (title null) counts as non-replayable and is dropped as main does, on in-turn and rebuild paths alike. Reason: no request both repeats the bytes and is accepted (as D2). In-turn the code does what main does: beside a client call, the next step fails to build (limitMalformedSearchResults).`,
+  `${DECISION_Q}: (F4, Option A) on OpenAI Responses, a user row that meets an earlier one goes out as its own user input item (the prefix holds; two rows stay two). Anthropic keeps the separate-block-in-one-message shape.`,
 ].join(" ");
 const SCOPE =
   "The system prompt and tools sections, compaction and a new context (cold on purpose, promptCachePrefixMonitor.ts:183) and the `images` option at a step boundary are out of scope.";
 const CLASS_LIMITS =
-  "Until their changes land, both sides of each comparison pass through one limit function per class (requestPrefixParityModel.ts): where a turn's reply leaves no sendable content on its wire (an empty reply, class 5; a whitespace-only one, which the rebuild drops as it drops an empty one, so class 5 covers it by reading F6 Option A, pending the maintainer; or, on OpenAI, a reasoning-only reply, which the rebuild drops by decision P-DQ4 because OpenAI rejects a reasoning item without its following item with a 400 reported in vercel/ai#7099 and OpenAI community threads; decision 5b) the rebuild joins the user rows that meet with a newline and drops a [CONTINUE] row a user row now follows, and it joins user rows that meet for any other reason (a Token Budget warning or another row before a user row, a row written between a request and its reply) the same way, which class 5's decided rule covers: user rows that meet become separate blocks of one message (class 5); in-turn requests carry a whitespace-only text of a step with calls that the rebuild drops (class 9); turnRequestBuilder inserts MCP Apps context before the newest user row on every request (class 10); in-turn requests carry the model's agent-message and plan-review tags that the rebuild renames (class 11); in-turn OpenAI requests name earlier items by item_reference (class 12, read as the item it names). Decided limit D2 (limitOpenDeferredSearch): a turn that ends while a deferred native web search is open (a provider error on the request after its step, or a Stop before its result) sent the open server_tool_use, which the rebuild drops, because any content after the tool results while it is open is a 400.";
-const EXCEPTIONS = `Exceptions, each one predicate in requestPrefixParityModel.ts over the owed entries, applied to the owed side alone so a rebuild that keeps what it excepts still fails. A request with thinking off on a model that binds thinking to its prefix replays no thinking of history (thinkingTurnedOff: messagePipeline.ts's anthropicThinkingReplay picks "strip" for it, #5086; ${DECISION_Q}, Q3 a). It is generated as a final wake that turns thinking off after Anthropic turns that thought, on Claude Sonnet 5.5, which binds and offers off; where a reply thinks alone, the request with thinking off drops its row or message, so the rows around it meet as after an empty reply (class 5's limit joins them) and a resume after a partial row of thinking alone adds no [CONTINUE] (F8c Option A, pending the maintainer). AgentSession builds every request from a 413 "request too large" until a turn completes with dropToolMedia (toolMediaRetryInput), which sends each tool attachment of the history as an omission note (toolMediaDroppedAt: extractToolMediaAsUserMessagesFromModelMessages; ${DECISION_Q}, Q3 b): the images of a tool-media row become one note after its "[Attached N ...]" text, which a user text after them joins with a newline, a tool result's images one note at its end, and the user's own images stay. Every later rebuild owes the same notes for the media of the turns before the newest such turn, and the media of that turn and later ones as they went out.`;
+  "Until their changes land, both sides of each comparison pass through one limit function per class (requestPrefixParityModel.ts): in-turn requests carry a whitespace-only text of a step with calls that the rebuild drops (class 9); turnRequestBuilder inserts MCP Apps context before the newest user row on every request (class 10); in-turn requests carry the model's agent-message and plan-review tags that the rebuild renames (class 11); in-turn OpenAI requests name earlier items by item_reference (class 12, read as the item it names). Decided limit D2 (limitOpenDeferredSearch): a turn that ends while a deferred native web search is open (a provider error on the request after its step, or a Stop before its result) sent the open server_tool_use, which the rebuild drops, because any content after the tool results while it is open is a 400.";
+const EXCEPTIONS = `Exceptions, each one predicate in requestPrefixParityModel.ts over the owed entries, applied to the owed side alone so a rebuild that keeps what it excepts still fails. A request with thinking off on a model that binds thinking to its prefix replays no thinking of history (thinkingTurnedOff: messagePipeline.ts's anthropicThinkingReplay picks "strip" for it, #5086; ${DECISION_Q}, Q3 a). It is generated as a final wake that turns thinking off after Anthropic turns that thought, on Claude Sonnet 5.5, which binds and offers off; where a reply thinks alone, the request with thinking off drops its row or message, so the rows around it meet as after an empty reply (each keeps its blocks, decision 5) and no [CONTINUE] follows a partial row of thinking alone, neither at a resume with thinking off nor where an earlier resume sent one (thinkingOffForm; F8c Option A, pending the maintainer). AgentSession builds every request from a 413 "request too large" until a turn completes with dropToolMedia (toolMediaRetryInput), which sends each tool attachment of the history as an omission note (toolMediaDroppedAt: extractToolMediaAsUserMessagesFromModelMessages; ${DECISION_Q}, Q3 b): the images of a tool-media row become one note after its "[Attached N ...]" text, a block of its own that a user text after them does not join (decision 5), a tool result's images one note at its end, and the user's own images stay. Every later rebuild owes the same notes for the media of the turns before the newest such turn, and the media of that turn and later ones as they went out.`;
 const NOT_GENERATED =
   "Not generated: a web search result block without the fields the Anthropic provider's replay schema requires, or with a null title, which the API rejects with a 400 (decision D3, widened 2026-12-09; such a result is stored as a client tool part, isReplayableWebSearchResult; real reach 0 of 215). Not generated: a thinking-strip receipt written within a turn (L2's exception), a tool set that changes between turns, a thinking level that changes other than at the final wake (thinking turned back on after an off turn, a switch on OpenAI or on a model that does not bind thinking), provider-side compaction, an OpenAI request without server-side storage.";
 
@@ -259,14 +284,14 @@ const keptUntilTheWire = (plan: Plan, turn: PlanTurn) =>
 const rowBefore = (plan: Plan, kind: PlanRow["kind"]) =>
   plan.turns.some((turn) => turn.before.some((row) => row.kind === kind));
 
-/** A turn without calls whose reply class 5's widening drops: OpenAI reasoning only. */
+/** A turn without calls whose reply the rebuild drops (decision 5b): OpenAI reasoning only. */
 const leftReasoningOnly = (plan: Plan, turn: PlanTurn) => {
   const steps = [...turn.steps, ...(turn.partial ? [turn.partial] : [])];
   const entries = steps.flatMap((step) => stepEntries(plan.wire, step));
   return (
     steps.every((step) => step.calls.length === 0) &&
     entries.length > 0 &&
-    limitReasoningOnlyReply(plan.wire, entries).length === 0
+    sendableReply(plan.wire, entries).length === 0
   );
 };
 
@@ -460,6 +485,18 @@ const STATES = {
         plan.turns[index - 1].start === "resume" &&
         keptUntilTheWire(plan, plan.turns[index - 1]) &&
         plan.turns[index - 2].end.kind === "stop"
+    ),
+  // filterEmptyAssistantMessages drops the newest row (OpenAI reasoning alone), so the request
+  // ends with the sentinel after an older partial row (D1).
+  "a resume after a row the rebuild drops, after a partial row": (plan: Plan) =>
+    plan.turns.some(
+      (turn, index) =>
+        index > 1 &&
+        turn.start === "resume" &&
+        plan.turns[index - 1].end.kind === "stop" &&
+        leftReasoningOnly(plan, plan.turns[index - 1]) &&
+        plan.turns[index - 2].end.kind === "stop" &&
+        plan.turns[index - 2].steps.length > 0
     ),
   "a tagged user row of an image alone": (plan: Plan) =>
     plan.tagIds && plan.turns.some((turn) => turn.user != null && turn.user.text == null),
@@ -930,7 +967,7 @@ const CONSTRUCTED: readonly Construction[] = [
       chat(generated, { turns: [turn({ steps: [], end: "error400", next: "message" })] }),
   },
   {
-    // The resume's request merged [CONTINUE] into the attachments row; the rebuild drops it.
+    // The resume's request sent [CONTINUE] in the attachments row's message; the next rebuild owes it.
     name: "an OpenAI resume after attachments, a 400 before any output, then a message",
     enters: ["an empty reply then a user row"],
     build: (generated) =>
@@ -1127,6 +1164,29 @@ const CONSTRUCTED: readonly Construction[] = [
             next: "resume",
           }),
           turn({ steps: [], final: { reasoning: "unsigned", answer: "whitespace" } }),
+        ],
+      }),
+  },
+  {
+    // The second resume's request ends with [CONTINUE] after turn 0's row, not after its newest.
+    name: "a Stop after a step, an OpenAI resume stopped during thinking, then resume",
+    enters: [
+      "a resume after Stop",
+      "a Stop during thinking",
+      "a resume after a row the rebuild drops, after a partial row",
+    ],
+    build: (generated) =>
+      chat(generated, {
+        wire: "openai",
+        thinking: true,
+        turns: [
+          turn({ end: "stop", next: "resume" }),
+          turn({
+            steps: [],
+            final: { reasoning: "signed", answer: "none" },
+            end: "stop",
+            next: "resume",
+          }),
         ],
       }),
   },
@@ -1934,6 +1994,9 @@ oracleProperty({
     "src/node/services/turnContextAssembler.ts#prepareProviderRequestMessages",
     "src/node/services/turnContextAssembler.ts#buildRequestMessages",
     "src/node/services/turnContextAssembler.ts#insertRequestContextMessage",
+    "src/node/services/turnContextAssembler.ts#recordSentContinue",
+    "src/browser/utils/messages/modelMessageTransform.ts#addInterruptedSentinel",
+    "src/browser/utils/messages/modelMessageTransform.ts#isPartialAssistant",
     "src/node/services/turnEngine/StepPreparation.ts#transformStepMessages",
     "src/node/services/mcpModelOutput.ts#prepareMcpReplay",
     "src/node/services/mcpModelOutput.ts#createReplayTool",
@@ -2104,6 +2167,9 @@ oracleProperty({
     "src/node/services/turnContextAssembler.ts#prepareProviderRequestMessages",
     "src/node/services/turnContextAssembler.ts#buildRequestMessages",
     "src/node/services/turnContextAssembler.ts#insertRequestContextMessage",
+    "src/node/services/turnContextAssembler.ts#recordSentContinue",
+    "src/browser/utils/messages/modelMessageTransform.ts#addInterruptedSentinel",
+    "src/browser/utils/messages/modelMessageTransform.ts#isPartialAssistant",
     "src/node/services/turnEngine/StepPreparation.ts#transformStepMessages",
     "src/node/services/mcpModelOutput.ts#prepareMcpReplay",
     "src/node/services/mcpModelOutput.ts#createReplayTool",
@@ -2210,6 +2276,9 @@ oracleProperty({
     "src/node/services/turnContextAssembler.ts#prepareProviderRequestMessages",
     "src/node/services/turnContextAssembler.ts#buildRequestMessages",
     "src/node/services/turnContextAssembler.ts#insertRequestContextMessage",
+    "src/node/services/turnContextAssembler.ts#recordSentContinue",
+    "src/browser/utils/messages/modelMessageTransform.ts#addInterruptedSentinel",
+    "src/browser/utils/messages/modelMessageTransform.ts#isPartialAssistant",
     "src/node/services/turnEngine/StepPreparation.ts#transformStepMessages",
     "src/node/services/mcpModelOutput.ts#prepareMcpReplay",
     "src/node/services/mcpModelOutput.ts#createReplayTool",
@@ -2251,7 +2320,7 @@ oracleProperty({
   ],
   law: {
     statement:
-      "For every rebuild, each step the turn ran is one assistant message with its text, thinking and calls in the order produced; each call has exactly one result right after its message, with the same content and the same error flag the turn sent (a call a Stop left running: a failed result that says it was interrupted); no turn vanishes; two user rows stay two (separate blocks, see D5).",
+      "For every rebuild, each step the turn ran is one assistant message with its text, thinking and calls in the order produced; each call has exactly one result right after its message, with the same content and the same error flag the turn sent (a call a Stop left running: a failed result that says it was interrupted); no turn vanishes; two user rows stay two (on Anthropic separate blocks, see D5; on OpenAI separate input items, see F4).",
     authority: `The provider documents that tool results answer the calls of the message right before them, and thinking blocks go back unmodified (Anthropic tool use and extended thinking pages). ${DECISIONS}`,
     limits: `${SCOPE} ${CLASS_LIMITS} A result's content is the one the turn sent, read from the turn's requests; the model does not say what a tool's result looks like. A call of the step a Stop came during that returned before it (a step's calls run one at a time, withSequentialExecution) has a result no request carried, so it is judged by the call it answers here, and its bytes by L1 on every later rebuild. A call a Stop left running has no result any request sent: the model owes INTERRUPTED_TOOL_RESULT in the form the AI SDK writes a tool's error text (Anthropic: the text with \`is_error: true\`; OpenAI: \`{"error": text}\` as the output; observed in @ai-sdk/anthropic and @ai-sdk/openai and in the request bodies here; ${DECISION_Q}, Q3c). ${EXCEPTIONS} ${NOT_GENERATED}`,
   },
@@ -2332,6 +2401,9 @@ oracleProperty({
     "src/node/services/turnContextAssembler.ts#prepareProviderRequestMessages",
     "src/node/services/turnContextAssembler.ts#buildRequestMessages",
     "src/node/services/turnContextAssembler.ts#insertRequestContextMessage",
+    "src/node/services/turnContextAssembler.ts#recordSentContinue",
+    "src/browser/utils/messages/modelMessageTransform.ts#addInterruptedSentinel",
+    "src/browser/utils/messages/modelMessageTransform.ts#isPartialAssistant",
     "src/node/services/turnEngine/StepPreparation.ts#transformStepMessages",
     "src/node/services/mcpModelOutput.ts#prepareMcpReplay",
     "src/node/services/mcpModelOutput.ts#createReplayTool",
@@ -2406,6 +2478,9 @@ oracleProperty({
     "src/node/services/turnContextAssembler.ts#prepareProviderRequestMessages",
     "src/node/services/turnContextAssembler.ts#buildRequestMessages",
     "src/node/services/turnContextAssembler.ts#insertRequestContextMessage",
+    "src/node/services/turnContextAssembler.ts#recordSentContinue",
+    "src/browser/utils/messages/modelMessageTransform.ts#addInterruptedSentinel",
+    "src/browser/utils/messages/modelMessageTransform.ts#isPartialAssistant",
     "src/node/services/turnEngine/StepPreparation.ts#transformStepMessages",
     "src/node/services/mcpModelOutput.ts#prepareMcpReplay",
     "src/node/services/mcpModelOutput.ts#createReplayTool",
@@ -2606,6 +2681,66 @@ oracleProperty({
             (content) => content.replace(PAYLOAD_REJECTION, "invalid JSON")
           )
         ),
+    },
+  ],
+});
+
+/**
+ * The trace with each `turn N: rows` row rewritten by `edit`, which also gets the rows the
+ * requests so far ended with (a copy).
+ */
+function editRows(
+  trace: readonly Observation[],
+  edit: (row: RowRecord, ended: ReadonlySet<unknown>) => RowRecord
+): Observation[] {
+  const ended = new Set<unknown>();
+  return trace.map((observation) => {
+    if (observation.checkpoint.endsWith(": request ends after")) ended.add(observation.value);
+    if (!observation.checkpoint.endsWith(": rows") || !Array.isArray(observation.value)) {
+      return observation;
+    }
+    return {
+      ...observation,
+      value: (observation.value as RowRecord[]).map((row) => edit(row, ended)),
+    };
+  });
+}
+
+oracleProperty({
+  id: "request-prefix-continue-record",
+  // The record's writer, and the sentinel pass whose [CONTINUE] it records.
+  owns: [
+    "src/node/services/turnContextAssembler.ts#recordSentContinue",
+    "src/browser/utils/messages/modelMessageTransform.ts#isPartialAssistant",
+    "src/browser/utils/messages/modelMessageTransform.ts#addInterruptedSentinel",
+  ],
+  law: {
+    statement:
+      "For every chat, a row carries `continueSent` exactly when a request carried a request-only `[CONTINUE]` directly after it, followed only by request-only context blocks.",
+    authority: `${DECISION_Q}: For every chat, a row carries \`continueSent\` exactly when a request carried \`[CONTINUE]\` directly after it, followed only by request-only context blocks (the wording of D1, which ${DECISION} adopted as Option A). MuxMetadata.continueSent (src/common/types/message.ts): written before that request is sent, so a rebuild after a resume that left nothing repeats the sentinel.`,
+    limits: `${SCOPE} Judged once each request's records are written, before it goes out, on the rows chat.jsonl then holds; a row the chat deletes later is not judged after that. The row a request ends with is the newest row it sends (PromptPayload.providerRequestMessages), and the agent switch notes that row records go after its sentinel, so they are not content after it. Only a turn's first request is built from rows; its later requests append each step's response and results (L2). ${NOT_GENERATED}`,
+  },
+  histories,
+  resolve: resolveChat,
+  model: (plan) => expectedOf(plan),
+  reached: (plan) => reached(plan),
+  driver: replayChat,
+  check: (plan, observations) => checkContinueRecord(plan, observations),
+  timeout: 300_000,
+  calibrations: [
+    {
+      // The D1 calibration: the record goes on each request's newest row, [CONTINUE] or not.
+      name: "every request's newest row records a [CONTINUE]",
+      law: "a row records the [CONTINUE] a request sent after it",
+      history: { constructed: "a Stop after a step, then resume" },
+      corrupt: (trace) =>
+        editRows(trace, (row, ended) => (ended.has(row.id) ? { ...row, continueSent: true } : row)),
+    },
+    {
+      name: "the partial row a resume continued records nothing",
+      law: "a row records the [CONTINUE] a request sent after it",
+      history: { constructed: "a Stop after a step, then resume" },
+      corrupt: (trace) => editRows(trace, (row) => ({ ...row, continueSent: false })),
     },
   ],
 });

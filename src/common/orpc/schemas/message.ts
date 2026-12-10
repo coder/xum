@@ -263,6 +263,8 @@ export const MuxMessageSchema = z.object({
         .array(z.object({ pluginId: z.string(), text: z.string() }))
         .optional()
         .catch(undefined),
+      // A resume's [CONTINUE] record (MuxMetadata.continueSent); corrupt degrades to none.
+      continueSent: z.literal(true).optional().catch(undefined),
       // Anthropic thinking-signature repair receipt (see MuxMetadata.anthropicThinkingReplay).
       anthropicThinkingReplay: z.literal("off").optional().catch(undefined),
       // A corrupt point degrades to the strip-all receipt, which is always valid.

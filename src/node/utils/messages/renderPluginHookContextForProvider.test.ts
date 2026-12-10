@@ -71,9 +71,9 @@ describe("plugin hook context in provider requests", () => {
       messagesWithSentinel: messages,
     });
 
-    // The three consecutive user rows merge into one request message.
+    // The three consecutive user rows merge into one request message, a text block per row.
     expect(userTexts(result)).toEqual([
-      'one\ntwo\nthree\n<plugin-hook-context plugin="guard">\nAsk first.\n</plugin-hook-context>',
+      'one|two|three\n<plugin-hook-context plugin="guard">\nAsk first.\n</plugin-hook-context>',
     ]);
   });
 
@@ -128,9 +128,9 @@ describe("plugin hook context in provider requests", () => {
     }
   });
 
-  test("the context goes in the text part that merging keeps, before an inlined SVG", async () => {
-    // Codex P2 (PRRT_kwDOPxxmWM6rOv7j): an SVG attachment is inlined as a later text part, and
-    // merging consecutive user rows keeps only each message's first text part.
+  test("the context goes in the row's first text part, before an inlined SVG", async () => {
+    // Codex P2 (PRRT_kwDOPxxmWM6rOv7j): an SVG attachment is inlined as a later text part of the
+    // row, and the context belongs right after the user's own text, not after the SVG.
     const svg = `data:image/svg+xml;base64,${Buffer.from("<svg/>").toString("base64")}`;
     const messages = [
       createMuxMessage("u1", "user", "first", { timestamp: 1 }),

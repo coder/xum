@@ -8,10 +8,12 @@ import {
   isContextBudgetWarningMessage,
   type AgentTransitionRecord,
   type MuxMessage,
+  type MuxMetadata,
   type MuxReasoningPart,
 } from "@/common/types/message";
 import type { PostCompactionAttachment } from "@/common/types/attachment";
 import { MAX_POST_COMPACTION_INJECTION_CHARS } from "@/common/constants/attachments";
+import { isValidProvider, type ProviderName } from "@/common/constants/providers";
 import { hasProviderReplayableContent } from "@/common/utils/messages/providerEligibility";
 import { renderAttachmentsToContentWithBudget } from "./attachmentRenderer";
 
@@ -72,13 +74,25 @@ export function filterEmptyAssistantMessages(
 }
 
 /**
+ * An interrupted assistant row (`metadata.partial`): addInterruptedSentinel puts [CONTINUE] after
+ * it in a request that ends with it, and recordSentContinue records that it did.
+ */
+export function isPartialAssistant(
+  message: MuxMessage | undefined
+): message is MuxMessage & { metadata: MuxMetadata } {
+  return message?.role === "assistant" && message.metadata?.partial === true;
+}
+
+/**
  * Add [CONTINUE] sentinel to partial messages by inserting a user message.
  * This helps the model understand that a message was interrupted and to continue.
  * The sentinel is ONLY for model context, not shown in UI.
  *
  * OPTIMIZATION: If a user message already follows the partial assistant message,
  * we skip the sentinel - the user message itself provides the continuation signal.
- * This saves tokens and creates more natural conversation flow.
+ * This saves tokens and creates more natural conversation flow. Unless a request already sent
+ * the sentinel after it (MuxMetadata.continueSent: a resume whose turn left nothing): the next
+ * request repeats that block, and the user message follows it.
  *
  * We insert a separate user message instead of modifying the assistant message
  * because if the assistant message only has reasoning (no text), it will be
@@ -93,12 +107,12 @@ export function addInterruptedSentinel(messages: MuxMessage[]): MuxMessage[] {
     result.push(msg);
 
     // If this is a partial assistant message, conditionally insert [CONTINUE] sentinel
-    if (msg.role === "assistant" && msg.metadata?.partial) {
+    if (isPartialAssistant(msg)) {
       const nextMsg = messages[i + 1];
 
       // Only add sentinel if there's NO user message following
       // If user message follows, it provides the continuation context itself
-      if (!nextMsg || nextMsg.role !== "user") {
+      if (!nextMsg || nextMsg.role !== "user" || msg.metadata.continueSent === true) {
         result.push({
           id: continueSentinelId(msg.id),
           role: "user",
@@ -568,19 +582,118 @@ function userPartsOf(content: UserModelMessage["content"]): UserContentParts {
   return typeof content === "string" ? [{ type: "text", text: content }] : content;
 }
 
+/** The parts of two user messages that meet, as one message's parts. */
+type JoinUserParts = (earlier: UserContentParts, later: UserContentParts) => UserContentParts;
+
 /**
- * Merge consecutive user messages with newline separators.
- * When filtering removes assistant messages, we can end up with consecutive user messages.
- * Anthropic accepts them ("Consecutive `user` or `assistant` turns in your request will be
- * combined into a single turn", Messages API). The merge stays so a request repeats the bytes
- * earlier requests sent (prompt cache).
- *
- * Each message keeps its parts in their order (text, a PNG, then an SVG inlined as text stays in
- * that order). The separator goes only between the merged messages: where the earlier one ends
- * in text and the later one starts with text, the two join with a newline. Next to a file there
- * is nothing to join, so no separator is added.
+ * Each part stays its own block: the request that sent the earlier message alone sent its parts
+ * as blocks, and joining its last text with the next one would rewrite that block, so the prompt
+ * cache would miss from there. Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-08: user
+ * rows that meet become separate text blocks of one user message.
  */
-function mergeConsecutiveUserMessages(messages: ModelMessage[]): ModelMessage[] {
+const appendUserParts: JoinUserParts = (earlier, later) => [...earlier, ...later];
+
+/**
+ * The earlier message's last text and the later one's first text join with a newline; next to a
+ * file there is nothing to join. The joined text keeps the earlier one a prefix (see
+ * USER_MESSAGES_THAT_MEET for the wires that need it).
+ */
+const joinUserTexts: JoinUserParts = (earlier, later) => {
+  // Neither is empty: an empty user message left the request (keepSendableParts).
+  const last = earlier[earlier.length - 1];
+  const first = later[0];
+  if (last.type !== "text" || first.type !== "text") return [...earlier, ...later];
+  return [
+    ...earlier.slice(0, -1),
+    { ...last, text: `${last.text}\n${first.text}` },
+    ...later.slice(1),
+  ];
+};
+
+/**
+ * How user messages that meet go out on a wire. When filtering removes assistant messages (an
+ * empty reply, a provider error before any output, an OpenAI reply of reasoning alone), user
+ * messages meet; each way keeps the bytes the earlier one went out as.
+ * - "items": each stays its own user input item. Decision by Thomas Kosiewski (GitHub
+ *   ThomasK33), 2026-12-09: on OpenAI Responses, a user row that meets an earlier one goes out as
+ *   its own user input item (the prefix holds; two rows stay two). Live, the later row as a second
+ *   content part of the earlier one's input message read no cached tokens; as its own item, the
+ *   prefix.
+ * - "blocks": separate blocks of one message (appendUserParts), for a wire whose SDK sends each
+ *   part of a user message as its own block. Decision by Thomas Kosiewski (GitHub ThomasK33),
+ *   2026-12-08: user rows that meet become separate text blocks of one user message.
+ * - "joined": one message whose texts join with "\n" (joinUserTexts), for a wire whose SDK runs
+ *   a user message's text parts together, or sends a lone text part as a string: separate blocks
+ *   would run the texts together there, or turn string content into an array, which a server that
+ *   takes only strings rejects (verifier finding F3).
+ */
+type UserMessagesThatMeet = "items" | "blocks" | "joined";
+
+/**
+ * How user messages that meet go out, per wire name (the name messagePipeline.ts passes: a
+ * gateway route's origin, such as "anthropic" for bedrock:anthropic.*, and a custom provider's own
+ * name unless its type selects the OpenAI or Anthropic wire). Each entry is observed unless
+ * marked: the request body the wire's AI SDK provider builds for one text part, two text parts,
+ * a text and an image, and two user messages, captured through a fake fetch (2026-12-09).
+ *
+ * Known limits (keyed on the wire name, not on the SDK that sends it):
+ * - xAI: Grok 4.5 to 4.7 use xAI Responses, which sends a block per part; other Grok models use
+ *   xAI chat, which sends a lone text part as a string, so they send an array where main sent a
+ *   string. The xAI API accepts arrays (observed: an image prompt goes out as one).
+ * - Gateway routes take their origin's entry: openrouter:google/* and openrouter:anthropic/* send
+ *   an array through the OpenRouter SDK where main sent a string. OpenRouter accepts arrays
+ *   (documented: user content is `string | ContentPart[]`,
+ *   https://openrouter.ai/docs/api_reference/overview).
+ */
+const USER_MESSAGES_THAT_MEET: Record<ProviderName, UserMessagesThatMeet> = {
+  // The decision above; @ai-sdk/openai Responses sends each user message as its own item.
+  openai: "items",
+  // A text block per part.
+  anthropic: "blocks",
+  // A part per part (@ai-sdk/google, @ai-sdk/google-vertex).
+  google: "blocks",
+  "google-vertex": "blocks",
+  // xAI Responses: an input_text per part (the chat path: limits above).
+  xai: "blocks",
+  // Meta's endpoint through @ai-sdk/openai Responses: an input_text per part.
+  meta: "blocks",
+  // A content block per part; Bedrock also sends consecutive user messages as one.
+  bedrock: "blocks",
+  // Text parts as one string with nothing between them.
+  deepseek: "joined",
+  ollama: "joined",
+  // A lone text part as a string, more parts as an array (OpenAI-compatible chat SDKs).
+  moonshotai: "joined",
+  zai: "joined",
+  openrouter: "joined",
+  "github-copilot": "joined",
+  // Assumed: a Coder instance whose wire is not resolved here is OpenAI chat or Responses
+  // (createCoderModel); the join is what main sent.
+  coder: "joined",
+};
+
+/**
+ * User messages that meet, as `provider`'s wire sends them (USER_MESSAGES_THAT_MEET). A custom
+ * OpenAI-compatible provider's wire is its own name, and its SDK (@ai-sdk/openai-compatible)
+ * sends a lone text part as a string: the texts join.
+ */
+function userMessagesThatMeet(messages: ModelMessage[], provider: string): ModelMessage[] {
+  const meet = isValidProvider(provider) ? USER_MESSAGES_THAT_MEET[provider] : "joined";
+  switch (meet) {
+    case "items":
+      return messages;
+    case "blocks":
+      return mergeConsecutiveUserMessages(messages, appendUserParts);
+    case "joined":
+      return mergeConsecutiveUserMessages(messages, joinUserTexts);
+  }
+}
+
+/** Merge consecutive user messages into one message, each message's parts in order. */
+function mergeConsecutiveUserMessages(
+  messages: ModelMessage[],
+  join: JoinUserParts
+): ModelMessage[] {
   const merged: ModelMessage[] = [];
 
   for (const msg of messages) {
@@ -589,18 +702,10 @@ function mergeConsecutiveUserMessages(messages: ModelMessage[]): ModelMessage[] 
       merged.push(msg);
       continue;
     }
-    const parts = [...userPartsOf(prevMsg.content)];
-    const next = userPartsOf(msg.content);
-    // Neither is empty: an empty user message left the request (keepSendableParts).
-    const last = parts[parts.length - 1];
-    const first = next[0];
-    if (last.type === "text" && first.type === "text") {
-      parts[parts.length - 1] = { ...last, text: `${last.text}\n${first.text}` };
-      parts.push(...next.slice(1));
-    } else {
-      parts.push(...next);
-    }
-    merged[merged.length - 1] = { role: "user", content: parts };
+    merged[merged.length - 1] = {
+      role: "user",
+      content: join(userPartsOf(prevMsg.content), userPartsOf(msg.content)),
+    };
   }
 
   return merged;
@@ -736,7 +841,9 @@ const OTHER_REASONING_REPLAY: ReasoningReplay = { keep: everyReasoning, then: un
  *    replays (OpenAI: all of it; Anthropic: per AnthropicThinkingReplay)
  * 2. Reasoning-only messages leave (OpenAI, Anthropic at "off"); manual thinking starts the open
  *    turn with thinking
- * 3. Merge consecutive user messages - all providers
+ * 3. User messages that meet: separate input items on OpenAI, separate blocks of one message on
+ *    wires that send a block per part, texts joined with a newline on the others
+ *    (USER_MESSAGES_THAT_MEET)
  * 4. Merge consecutive assistant messages - Anthropic
  *
  * Note: encryptedContent stripping happens earlier in streamManager when tool results
@@ -764,7 +871,7 @@ export function transformModelMessages(
   // Every task_await poll stays, no-progress ones included: the turn's steps sent each one, so
   // the next request repeats them (prompt-cache prefix). Decision by Thomas Kosiewski (GitHub
   // ThomasK33), 2026-12-08.
-  const merged = mergeConsecutiveUserMessages(sendable);
+  const merged = userMessagesThatMeet(sendable, provider);
 
   // Anthropic-only: other providers accept adjacent assistant rows, and an unconditional merge
   // would change provider-request bytes for histories that contain them outside this path

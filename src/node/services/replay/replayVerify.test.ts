@@ -755,8 +755,21 @@ describe("replayVerifySession pairing", () => {
 
     // Guard against a vacuous pass: the context is model-visible in the recorded request.
     const devtoolsRaw = await fs.readFile(`${tmp.path}/devtools.jsonl`, "utf-8");
-    // Provider shape: merged into the newest user message, block first (as live).
-    expect(devtoolsRaw).toContain("The view shows 4 and 6.</mcp-app-context>\\nRoll the dice.");
+    const firstStep = devtoolsRaw
+      .split("\n")
+      .filter((line) => line.length > 0)
+      .map((line) => JSON.parse(line) as { type: string; step?: DevToolsStep })
+      .find((entry) => entry.step?.runId === "run-1")?.step;
+    const firstPrompt = firstStep?.input?.prompt as Array<{ role: string }> | undefined;
+    // Provider shape, as live: user rows that meet are separate blocks of one message, so the
+    // context is the newest user message's first block and the prompt its own block after it.
+    expect(firstPrompt?.at(-1)).toMatchObject({
+      role: "user",
+      content: [
+        { type: "text", text: "<mcp-app-context>The view shows 4 and 6.</mcp-app-context>" },
+        { type: "text", text: "Roll the dice." },
+      ],
+    });
   });
 
   test("native tool search results replay as tool references", async () => {

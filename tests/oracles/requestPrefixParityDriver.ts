@@ -1,17 +1,21 @@
 /**
  * The driver of the request-prefix parity oracle (requestPrefixParity.oracle.ts). One chat runs
  * the way a workspace runs it: each turn's request is rebuilt from chat.jsonl with
- * `assemblePromptPayload` (after `commitPartial`, as aiService does), the real StreamManager
- * streams it through the real AI SDK provider (Anthropic Messages behind Xum's wire cache
- * wrapper, or OpenAI Responses) against a scripted local `fetch`, and StreamManager writes the
- * assistant row to a real HistoryService on a temp dir. Every request body is captured at
- * `fetch`, after the cache wrapper: the bytes the provider would hash. No network.
+ * `assemblePromptPayload` (after `commitPartial`, as aiService does; then the agent switch note's
+ * row and `recordSentContinue`, in that order, as turnRequestBuilder writes them before it
+ * appends the turn's row), the real StreamManager streams it through the real AI SDK provider
+ * (Anthropic Messages behind Xum's wire cache wrapper, or OpenAI Responses) against a scripted
+ * local `fetch`, and StreamManager writes the assistant row to a real HistoryService on a temp
+ * dir. Every request body is captured at `fetch`, after the cache wrapper: the bytes the provider
+ * would hash. No network.
  *
  * Observations per turn: the request bodies the turn sent (`turn N: sent`), how it settled
  * (`turn N: outcome`), the messages the live rebuild and a reload rebuild (a fresh
  * HistoryService over the same files) give (`turn N: rebuild`, `turn N: reload`), and any throw
  * while building (`turn N: build threw`). Turn N's first sent body is the rebuild the provider
- * received, so the boundary laws read it from `sent`.
+ * received, so the boundary laws read it from `sent`. Once the request's records are written,
+ * before it goes out: the newest row it sends (`turn N: request ends after`) and each chat.jsonl
+ * row's [CONTINUE] record and agent switch notes (`turn N: rows`).
  */
 import * as fs from "node:fs";
 import * as os from "node:os";
@@ -49,7 +53,7 @@ import { createTestHistoryService } from "@/node/services/testHistoryService";
 import { createToolInputDepthGuardMiddleware } from "@/node/services/toolInputDepthGuardMiddleware";
 import { ToolCallDisplayRegistry } from "@/node/services/toolCallDisplayRegistry";
 import { withExecutionScope } from "@/node/services/tools/withExecutionScope";
-import { assemblePromptPayload } from "@/node/services/turnContextAssembler";
+import { assemblePromptPayload, recordSentContinue } from "@/node/services/turnContextAssembler";
 import {
   APP_CONTEXT_TEXT,
   DEEP_ROW,
@@ -70,6 +74,7 @@ import {
   type PlanRow,
   type PlanStep,
   type PlanTurn,
+  type RowRecord,
   type Wire,
   planFile,
   type CorruptRow,
@@ -952,6 +957,15 @@ async function readHistory(historyService: HistoryService): Promise<MuxMessage[]
   return result.data;
 }
 
+/** Each row's [CONTINUE] record and the agent switch notes it records, as D1 reads them. */
+function continueRecords(rows: readonly MuxMessage[]): RowRecord[] {
+  return rows.map((row) => ({
+    id: row.id,
+    continueSent: row.metadata?.continueSent === true,
+    notes: (row.metadata?.agentTransition ?? []).map((note) => note.text),
+  }));
+}
+
 function appContextMessage(): MuxMessage {
   return createMuxMessage("mcp-app-context", "user", APP_CONTEXT_TEXT, { synthetic: true });
 }
@@ -1099,19 +1113,31 @@ export async function driveChat(
         );
         observe(`${label}: rebuild`, data(payload.messages));
         observe(`${label}: reload`, data(reloaded.messages));
+        // What turnRequestBuilder writes once the request is built, before the turn's empty row:
+        // the row the request's agent switch note goes next to records it, then the record of a
+        // [CONTINUE] this request ends with. The note's row is the row as the request read it,
+        // so it goes first; recordSentContinue reads the row fresh and keeps the note. Both are
+        // part of building the request, so a throw from either is a build that threw.
+        if (payload.agentTransitionRow != null) {
+          const recorded = await session.historyService.updateHistory(
+            WORKSPACE_ID,
+            payload.agentTransitionRow
+          );
+          if (!recorded.success) throw new Error(recorded.error);
+        }
+        await recordSentContinue(
+          session.historyService,
+          WORKSPACE_ID,
+          payload.providerRequestMessages
+        );
       } catch (error) {
         observe(`${label}: build threw`, String(error));
         return;
       }
-      // As turnRequestBuilder does before the request goes out: the row the request's agent
-      // switch note goes next to records it.
-      if (payload.agentTransitionRow != null) {
-        const recorded = await session.historyService.updateHistory(
-          WORKSPACE_ID,
-          payload.agentTransitionRow
-        );
-        if (!recorded.success) throw new Error(recorded.error);
-      }
+      // What D1 reads: the newest row the request sends, and chat.jsonl's rows once the
+      // request's records are written, before it goes out.
+      observe(`${label}: request ends after`, payload.providerRequestMessages.at(-1)?.id ?? null);
+      observe(`${label}: rows`, continueRecords(await readHistory(session.historyService)));
       // Written after the request read history, before its assistant row.
       for (const row of turn.late) await appendRow(session, row);
       await runTurn(run, turn, payload, history);

@@ -265,6 +265,7 @@ import {
   formatMcpWarningSection,
   measureWholeVolatileSystemSuffix,
   prepareProviderRequestMessages,
+  recordSentContinue,
   removeMemoryGuidance,
   type PromptPayload,
   selectActiveContextMessages,
@@ -3374,8 +3375,10 @@ export class TurnRequestBuilder {
     // SECURITY AUDIT: MCP Apps model context (ui/update-model-context) is view output, i.e.
     // untrusted text from an MCP server, sent to the model. It is a request-only user-role row
     // placed right before the newest user row (assemblePromptPayload). At the provider,
-    // mergeConsecutiveUserMessages joins the two, so the newest user message starts with the
-    // labeled <mcp-app-context> block and the user's text follows it. Never the system prompt:
+    // the labeled <mcp-app-context> block goes first, and the user's text comes next: its own
+    // input item on OpenAI, its own block of the same message on wires that send a block per
+    // part (Anthropic, Google), the next line on wires that join user texts
+    // (USER_MESSAGES_THAT_MEET in modelMessageTransform.ts). Never the system prompt:
     // unlike plugin request.assemble text, no user reviewed it, so it must not outrank tool
     // results, and a view update must not change the cached system prefix. It is never written
     // to chat.jsonl. It goes in only (1) for servers this turn actually enabled (the validated
@@ -4065,11 +4068,19 @@ export class TurnRequestBuilder {
         ...toolMediaDroppedMetadata(dropToolMedia),
       });
 
+      // The note record first: agentTransitionRow is the row as the request read it, so it
+      // would overwrite a continueSent written before it. recordSentContinue reads the row
+      // fresh and keeps the note.
       await recordAgentTransitionRow(
         this.dependencies.historyService,
         workspaceId,
         streamState.agentTransitionRow,
         workspaceLog
+      );
+      await recordSentContinue(
+        this.dependencies.historyService,
+        workspaceId,
+        providerRequestMessages
       );
       const appendResult = await this.dependencies.historyService.appendToHistory(
         workspaceId,
