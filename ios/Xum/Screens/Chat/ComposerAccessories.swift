@@ -46,6 +46,9 @@ struct SlashMenu: View {
         // Glass does not clip: without this, rows past the card's edge draw over the composer.
         .clipShape(.rect(cornerRadius: 20))
         .glassRect(20)
+        // A list shorter than its room took taps below the card, over the composer's chips and
+        // Send (#8480): only the drawn card takes them.
+        .contentShape(.rect(cornerRadius: 20))
     }
 }
 
