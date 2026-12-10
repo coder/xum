@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 
 import type { BashToolArgs, BashToolResult } from "@/common/types/tools";
+import { bashInput } from "@/common/utils/tools/bashInput";
 import { buildBashCollapsedSummary, sanitizeModelIntent } from "./bashCollapsedSummary";
 
 const command = "sleep 30 && tail -30 /tmp/develop.log";
@@ -127,6 +128,31 @@ describe("buildBashCollapsedSummary", () => {
       kind: "intent-command",
       intent: "Starting the dev server",
       command,
+    });
+  });
+});
+
+describe("buildBashCollapsedSummary for stored bash-only and native inputs", () => {
+  test("a bash-only call shows its description as the intent", () => {
+    const args = bashInput({ command: "bun test", description: "running the unit tests" });
+    if (args === null) throw new Error("bashInput rejected a bash-only input");
+    expect(
+      buildBashCollapsedSummary({ args, result: completedResult, isBackground: false })
+    ).toEqual({
+      kind: "intent-command",
+      intent: "Running the unit tests",
+      command: "bun test",
+      durationLabel: "30.1s",
+    });
+  });
+
+  test("a native call, which sends no description, shows only its command", () => {
+    // Its derived display_name ("cd src") differs from the command, yet is no intent.
+    const args = bashInput({ command: "cd src\nls" });
+    if (args === null) throw new Error("bashInput rejected a native input");
+    expect(buildBashCollapsedSummary({ args, isBackground: false })).toEqual({
+      kind: "command",
+      command: "cd src\nls",
     });
   });
 });

@@ -1,5 +1,8 @@
 import { z } from "zod";
-import { BASH_ONLY_DEFAULT_ASYNC_AFTER_MS } from "@/common/constants/toolLimits";
+import {
+  BASH_DEFAULT_TIMEOUT_SECS,
+  BASH_ONLY_DEFAULT_ASYNC_AFTER_MS,
+} from "@/common/constants/toolLimits";
 import type { BashToolArgs } from "@/common/types/tools";
 import { getDefaultBashDisplayName } from "@/common/utils/tools/bashDisplayName";
 import {
@@ -58,4 +61,29 @@ function internalView(
     display_name: displayName,
     async_after_ms: asyncAfterMs ?? BASH_ONLY_DEFAULT_ASYNC_AFTER_MS,
   });
+}
+
+/** Whether the call starts in the background: run_in_background, or a bash-only async_after_ms of 0. */
+export function bashStartsInBackground(view: BashToolArgs): boolean {
+  return view.run_in_background === true || view.async_after_ms === 0;
+}
+
+/**
+ * The kill deadline a foreground run of the call gets, or undefined for none: a bash-only call
+ * moves to the background after async_after_ms instead of being killed.
+ */
+export function bashForegroundDeadlineSecs(view: BashToolArgs): number | undefined {
+  return view.async_after_ms != null ? undefined : (view.timeout_secs ?? BASH_DEFAULT_TIMEOUT_SECS);
+}
+
+/**
+ * The purpose the call shows the user: model_intent, else a bash-only call's description (its
+ * display_name), which that schema tells the model is shown to the user.
+ */
+export function bashIntent(view: BashToolArgs): string | undefined {
+  if (view.model_intent != null) return view.model_intent;
+  // A name derived from the command (the native shape sends none) says nothing the command does not.
+  const describedByModel =
+    view.async_after_ms != null && view.display_name !== getDefaultBashDisplayName(view.script);
+  return describedByModel ? view.display_name : undefined;
 }

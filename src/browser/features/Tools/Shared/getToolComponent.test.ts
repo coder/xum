@@ -27,6 +27,23 @@ describe("getToolComponent", () => {
     );
   });
 
+  test("routes every stored bash input shape to the bash card, and nothing else", () => {
+    const ok = { success: true, output: "" };
+    for (const args of [
+      // bash-only, including a one-word command the flat alias check rejects
+      { command: "ls", description: "List files", async_after_ms: 0 },
+      { command: "make test", description: "Run tests" },
+      // Anthropic-native
+      { command: "pwd" },
+      { restart: true },
+    ]) {
+      expect(getToolComponent("bash", args, ok)).toBe(BashToolCall);
+    }
+    for (const args of [{}, { description: "no command" }, { restart: false }, "ls"]) {
+      expect(getToolComponent("bash", args, ok)).toBe(GenericToolCall);
+    }
+  });
+
   test("falls back to generic rendering for removed or unknown tools", () => {
     expect(getToolComponent("workflow_list", {}, undefined)).toBe(GenericToolCall);
     expect(getToolComponent("unknown_tool", {}, undefined)).toBe(GenericToolCall);

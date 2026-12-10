@@ -4,6 +4,7 @@ import { cleanup, fireEvent, render } from "@testing-library/react";
 import { GlobalWindow } from "happy-dom";
 import { TooltipProvider } from "@radix-ui/react-tooltip";
 import { BackgroundBashProvider } from "@/browser/contexts/BackgroundBashContext";
+import { BASH_DEFAULT_TIMEOUT_SECS } from "@/common/constants/toolLimits";
 import type { BashToolResult } from "@/common/types/tools";
 import { BashToolCall } from "./BashToolCall";
 
@@ -62,6 +63,22 @@ function renderCollapsed(result: BashToolResult) {
           }}
           result={result}
           status="failed"
+        />
+      </BackgroundBashProvider>
+    </TooltipProvider>
+  );
+}
+
+function renderStored(args: unknown, result: BashToolResult) {
+  return render(
+    <TooltipProvider>
+      <BackgroundBashProvider workspaceId="ws-test">
+        <BashToolCall
+          workspaceId="ws-test"
+          toolCallId="call-stored"
+          args={args}
+          result={result}
+          status="completed"
         />
       </BackgroundBashProvider>
     </TooltipProvider>
@@ -136,6 +153,21 @@ describe("BashToolCall", () => {
       expect(view.queryByText("Error")).toBeNull();
       cleanup();
     }
+  });
+
+  test("a stored bash-only call shows its command and description, and no kill deadline", () => {
+    const done = { success: true, output: "ok", exitCode: 0, wall_duration_ms: 2_000 } as const;
+    const view = renderStored(
+      { command: "make test", description: "Run tests", async_after_ms: 5_000 },
+      done
+    );
+    expect(view.getByText("make test")).toBeDefined();
+    expect(view.getByText("Run tests")).toBeDefined();
+    expect(view.container.textContent).not.toContain("timeout:");
+    cleanup();
+    // A flat call keeps the deadline it ran under.
+    const flat = renderStored({ script: "make test", display_name: "Run tests" }, done);
+    expect(flat.container.textContent).toContain(`timeout: ${BASH_DEFAULT_TIMEOUT_SECS}s`);
   });
 
   test("the SDK JSON container shape still shows the hook's reason", () => {
