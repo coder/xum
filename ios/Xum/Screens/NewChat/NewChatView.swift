@@ -35,6 +35,8 @@ struct NewChatView: View {
     /// The sheet's own speed pick; a creation scope has no active turn yet, and its first send
     /// carries the same choice.
     @State private var pickedServiceTier: String?
+    /// The sheet's own Pro pick, folded into the selection the creation sends.
+    @State private var pickedReasoningMode: String?
     /// The user picked Auto routing in the composer: the concrete pick stays the fallback.
     @State private var pickedAutoModel = false
     /// The selected project's agents, for the bases a custom agent inherits defaults from.
@@ -114,7 +116,9 @@ struct NewChatView: View {
                     ready: ready, onSend: { Task { await send() } }, onStop: {},
                     onPickSpeed: speedRows.provider == nil ? nil : { pickedServiceTier = FastMode.toggledTier(from: speedRows.shownTier, target: $0) },
                     ultrafast: speedRows.ultrafast,
-                    shownTier: speedRows.shownTier
+                    shownTier: speedRows.shownTier,
+                    onPickPro: proRows.available ? { pickedReasoningMode = ReasoningModes.toggledMode(from: proRows.shownMode, target: "pro") } : nil,
+                    proActive: proRows.shownMode == "pro"
                 )
                 .task(id: FileCompletionTaskKey(server: model.servers.currentID, scope: fileScope, token: fileToken)) {
                     fileCompletions.setClient(model.servers.currentClient)
@@ -441,6 +445,7 @@ struct NewChatView: View {
         if pickedModel != nil { s.autoModel = false }
         if pickedThinking != nil { s.autoThinking = false }
         if let pickedServiceTier { s.serviceTier = pickedServiceTier }
+        if let pickedReasoningMode { s.reasoningMode = pickedReasoningMode }
         if pickedAutoModel { s.autoModel = true }
         return s
     }
@@ -452,6 +457,13 @@ struct NewChatView: View {
     private var speedRows: FastMode.SpeedRows {
         FastMode.SpeedRows(providers: model.providersConfig, serverConfig: model.serverConfig,
                            modelId: modelId, chatTier: pickedServiceTier)
+    }
+
+    /// The composer's Pro row wiring (ReasoningModes.ProRows): the route decides whether the row
+    /// shows and the sheet's own reasoning mode is what it marks.
+    private var proRows: ReasoningModes.ProRows {
+        ReasoningModes.ProRows(providers: model.providersConfig, serverConfig: model.serverConfig,
+                               modelId: modelId, chatMode: selection.reasoningMode)
     }
 
     /// The auto model routing experiment gates the picker's Auto row and the send's Auto flags.

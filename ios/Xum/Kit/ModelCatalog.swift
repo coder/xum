@@ -54,8 +54,6 @@ enum ComposerChoiceMemory {
         var modelPicked = false
         var thinkingPicked = false
         var reasoningPicked = false
-        /// A deliberate model, thinking or reasoning pick rides the next send the same way
-        /// (aiSelectionIntent.ts marks each field the picker touched).
         /// What a send with this pick carried, and the saved settings it was made over; nil while unsent.
         var sent: Sent?
 
@@ -95,7 +93,7 @@ enum ComposerChoiceMemory {
         var intent: [String: JSONValue] = [:]
         if pick.modelPicked, pick.model == sentModel { intent["model"] = .bool(true) }
         if pick.thinkingPicked, pick.thinking == sentThinking { intent["thinkingLevel"] = .bool(true) }
-        if pick.reasoningPicked, pick.selection.reasoningMode == sentReasoning { intent["reasoningMode"] = .bool(true) }
+        if pick.reasoningPicked, pick.selection.reasoningMode == (sentReasoning ?? "standard") { intent["reasoningMode"] = .bool(true) }
         if pick.tierPicked, pick.selection.serviceTier == sentTier { intent["serviceTier"] = .bool(true) }
         if autoModelRouting { intent["model"] = nil }
         if autoThinkingLevel { intent["thinkingLevel"] = nil }
@@ -112,6 +110,7 @@ enum ComposerChoiceMemory {
         let shown = agentId == pick.agent && bucket?["model"]?.string == sent.model
             && bucket?["thinkingLevel"]?.string == sent.thinking.rawValue
             && bucket?["serviceTier"]?.string == sent.serviceTier
+            && (bucket?["reasoningMode"]?.string ?? "standard") == (sent.reasoningMode ?? "standard")
         guard shown || saved(agentId, aiSettingsByAgent) != sent.savedBefore else { return false }
         picks[workspaceId] = nil
         return true

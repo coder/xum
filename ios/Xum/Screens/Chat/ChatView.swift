@@ -518,9 +518,14 @@ struct ChatView: View {
     private func rememberPick() {
         settingsEdited = true
         var pick = ComposerChoiceMemory.Choice(agent: agent, model: pickedModel, thinking: thinking, selection: selection)
-        // A deliberate speed pick stays the pending tier intent for the same agent; an agent
-        // switch re-resolves the selection from the saved bucket and starts without it.
-        if let old = ComposerChoiceMemory.picks[workspaceId], old.agent == agent { pick.tierPicked = old.tierPicked }
+        // Deliberate picks stay the pending intent for the same agent; an agent switch re-resolves
+        // the selection from the saved bucket and starts without them.
+        if let old = ComposerChoiceMemory.picks[workspaceId], old.agent == agent {
+            pick.tierPicked = old.tierPicked
+            pick.modelPicked = old.modelPicked
+            pick.thinkingPicked = old.thinkingPicked
+            pick.reasoningPicked = old.reasoningPicked
+        }
         ComposerChoiceMemory.picks[workspaceId] = pick
     }
 
@@ -554,10 +559,30 @@ struct ChatView: View {
                            modelId: modelId, chatTier: selection.serviceTier)
     }
 
-    /// The pending deliberate speed pick's intent for the next send; nil once the pick retired
-    /// (the send's tier is saved, or the saved settings changed after it).
-    private var tierIntent: JSONValue? {
-        FastMode.tierIntent(pick: ComposerChoiceMemory.picks[workspaceId], sentTier: selectionOptions["serviceTier"]?.string)
+    /// The composer's Pro row wiring (ReasoningModes.ProRows): the route decides whether the row
+    /// shows and the chat's own reasoning mode is what it marks.
+    private var proRows: ReasoningModes.ProRows {
+        ReasoningModes.ProRows(providers: model.providersConfig, serverConfig: model.serverConfig,
+                               modelId: modelId, chatMode: selection.reasoningMode)
+    }
+
+    /// A Pro row tap: tapping the shown mode again saves standard, and a running turn reads the
+    /// next send's reasoning mode from the selection like the tier does.
+    private func pickPro() {
+        selection.reasoningMode = ReasoningModes.toggledMode(from: proRows.shownMode, target: "pro")
+        rememberPick()
+        ComposerChoiceMemory.picks[workspaceId]?.reasoningPicked = true
+    }
+
+    /// The deliberate picks' intent for the next send (getAiSelectionIntentForSendOptions); nil
+    /// once the pick retired (the send's values are saved, or the saved settings changed after it).
+    private var aiSelectionIntent: JSONValue? {
+        ComposerChoiceMemory.aiSelectionIntent(pick: ComposerChoiceMemory.picks[workspaceId], sentModel: modelId,
+                                               sentThinking: effectiveThinking,
+                                               sentReasoning: selectionOptions["reasoningMode"]?.string,
+                                               sentTier: selectionOptions["serviceTier"]?.string,
+                                               autoModelRouting: selectionOptions["autoModelRouting"]?.bool == true,
+                                               autoThinkingLevel: selectionOptions["autoThinkingLevel"]?.bool == true)
     }
 
     /// A speed row tap: toggling the shown tier off saves "default", so an inherited premium
@@ -1113,8 +1138,8 @@ struct ChatView: View {
                     // Each agent has its own saved model and thinking, as Implement applies them.
                     agent: Binding(get: { agent }, set: { if $0 != agent { applySettings(for: $0); rememberPick() } }),
                     // A concrete pick ends Auto for its dimension, as the web composer's pick does.
-                    modelId: Binding(get: { modelId }, set: { pickedModel = $0; selection.autoModel = false; rememberPick() }),
-                    thinking: Binding(get: { effectiveThinking }, set: { thinking = $0; selection.autoThinking = false; rememberPick() }),
+                    modelId: Binding(get: { modelId }, set: { pickedModel = $0; selection.autoModel = false; rememberPick(); ComposerChoiceMemory.picks[workspaceId]?.modelPicked = true }),
+                    thinking: Binding(get: { effectiveThinking }, set: { thinking = $0; selection.autoThinking = false; rememberPick(); ComposerChoiceMemory.picks[workspaceId]?.thinkingPicked = true }),
                     agents: store.agents,
                     // The Auto row turns Auto back on and keeps the current model as the fallback.
                     autoRouting: autoRoutingOn,
@@ -1142,7 +1167,9 @@ struct ChatView: View {
                     onContext: { openInfo() },
                     onPickSpeed: speedRows.provider == nil ? nil : { pickSpeed($0) },
                     ultrafast: speedRows.ultrafast,
-                    shownTier: speedRows.shownTier
+                    shownTier: speedRows.shownTier,
+                    onPickPro: proRows.available ? { pickPro() } : nil,
+                    proActive: proRows.shownMode == "pro"
                 )
                 .task(id: FileCompletionTaskKey(server: model.servers.currentID, scope: fileScope, token: fileToken)) {
                     fileCompletions.setClient(model.servers.currentClient)
@@ -1466,7 +1493,7 @@ struct ChatView: View {
             // Captured before markPickSent: a re-pick equal to the saved settings retires the
             // pick at once, and its deliberate intent must still ride the send (the web
             // captures the intent before it consumes the pick).
-            let intent = tierIntent
+            let intent = aiSelectionIntent
             markPickSent()
             sendMessage(store, typed: typed, metadata: inlineMetadata, attachments: attachments, editReviews: editReviews, dispatch: dispatch, aiSelectionIntent: intent)
         case .clear? where store.editing != nil, .compact? where store.editing != nil:
@@ -1489,7 +1516,7 @@ struct ChatView: View {
                                                  adding: inline)
             // Same as a plain message: a slash-skill send consumes the pick, so its deliberate
             // intent must ride it too or a later reawakening can overwrite the user's choice.
-            let intent = tierIntent
+            let intent = aiSelectionIntent
             markPickSent()
             sendMessage(store, typed: typed, message: message, metadata: metadata, attachments: attachments, editReviews: editReviews, dispatch: dispatch, aiSelectionIntent: intent)
         case .modelOneShot(let oneShot)?:
@@ -1557,6 +1584,7 @@ struct ChatView: View {
             pickedModel = newModel
             selection.autoModel = false
             rememberPick()
+            ComposerChoiceMemory.picks[workspaceId]?.modelPicked = true
             store.notice("Model changed to \(newModel)")
         }
     }
