@@ -143,6 +143,31 @@ describe("per-chat OpenAI speed", () => {
     expect(getWorkspaceAiSelection("a").serviceTier).toBe("default");
   });
 
+  test("a chat without its own speed starts at its agent's chat speed; its pick wins", () => {
+    getAppConfigStore().updateOptimistically({
+      agentAiDefaults: { exec: { chatServiceTier: "priority", serviceTier: "ultrafast" } },
+    });
+    try {
+      setWorkspaceAiMetadata("a", { aiSettingsByAgent: { exec: saved } });
+      expect(getWorkspaceAiSelection("a").serviceTier).toBe("priority");
+      // The first send carries it, which saves it to the chat like a reasoning default.
+      expect(getSendOptionsFromStorage("a").serviceTier).toBe("priority");
+      expect(getWorkspaceAiSelection("a", "plan").serviceTier).toBeUndefined();
+
+      const creation = getProjectScopeId("/agent-speed");
+      expect(getWorkspaceAiSelection(creation).serviceTier).toBe("priority");
+
+      setWorkspaceAiMetadata("b", {
+        aiSettingsByAgent: { exec: { ...saved, serviceTier: "default" } },
+      });
+      expect(getWorkspaceAiSelection("b").serviceTier).toBe("default");
+      setWorkspaceServiceTier(null, "a", "default");
+      expect(getWorkspaceAiSelection("a").serviceTier).toBe("default");
+    } finally {
+      getAppConfigStore().updateOptimistically({ agentAiDefaults: {} });
+    }
+  });
+
   test("the shared resolver preserves explicit speed, workspace fallback and task pins", () => {
     const base = {
       targetAgentId: "exec",

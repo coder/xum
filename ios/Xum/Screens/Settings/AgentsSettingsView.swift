@@ -146,14 +146,14 @@ struct AgentDefaultsDetailView: View {
                         }
                     }
                 }
-                // TasksSection.tsx agentCardSpeedControl: interactive speed stays a per-chat
-                // choice, so only sub-agent-only cards offer one.
-                if agentId != "status_page", let agent, agent.subagentRunnable, !agent.uiSelectable,
+                // TasksSection.tsx getAgentSpeedProps: a UI agent's card sets the speed its chats
+                // start with, a sub-agent-only card its delegated speed.
+                if agentId != "status_page", let agent, let field = AgentDefaults.speedField(agent),
                    let ultrafast = Self.ultrafastOffer(model: effective, routing: routing) {
-                    let inherited = AgentDefaults.inheritedSubagentSpeed(defaults, agentId, bases: bases)
+                    let inherited = AgentDefaults.inheritedSpeed(defaults, agentId, field: field, bases: bases)
                     SettingPicker(title: "Speed", detail: "Fast costs more", options: AgentDefaults.speedOptions(ultrafast: ultrafast),
-                                  selection: AgentDefaults.speedSelection(e["serviceTier"]?.string ?? inherited, ultrafast: ultrafast)) { v in
-                        await save(AgentDefaults.setServiceTier(defaults, agentId, v, inherited: inherited))
+                                  selection: AgentDefaults.speedSelection(e[field]?.string ?? inherited, ultrafast: ultrafast)) { v in
+                        await save(AgentDefaults.setSpeed(defaults, agentId, field: field, v, inherited: inherited))
                     }
                 }
                 if !AgentDefaults.headless.contains(agentId), agentId != "status_page" {

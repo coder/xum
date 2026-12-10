@@ -51,9 +51,11 @@ export const AgentAiDefaultsEntrySchema = z.object({
   // Sparse like the other fields: only explicit "pro" is persisted; absent
   // inherits the workspace's current reasoning mode.
   reasoningMode: OpenAIReasoningModeSchema.optional(),
-  // Speed for this agent's delegated runs only: interactive chats keep speed a per-chat choice,
-  // so the resolver ignores this field outside the sub-agent profile. Absent inherits.
+  // Speed for this agent's delegated runs only; the resolver ignores it for chats. Absent inherits.
   serviceTier: ServiceTierSchema.optional(),
+  // Speed a chat with this agent starts with until the chat picks its own; delegated runs never
+  // read it, so a chat default cannot multiply its cost across sub-agents. Absent inherits.
+  chatServiceTier: ServiceTierSchema.optional(),
   // Auto routing is interactive-only; only `true` persists, while concrete values remain fallbacks.
   autoModelRouting: z.boolean().optional(),
   autoThinkingLevel: z.boolean().optional(),

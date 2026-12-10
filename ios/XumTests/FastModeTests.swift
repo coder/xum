@@ -200,17 +200,17 @@ struct FastModeTests {
     @Test func aSpeedEqualToTheInheritedOneStaysSparse() {
         let bases = ["explore": "exec"]
         var d: JSONValue = ["exec": ["subagent": ["serviceTier": "priority"]]]
-        let inherited = AgentDefaults.inheritedSubagentSpeed(d, "explore", bases: bases)
+        let inherited = AgentDefaults.inheritedSpeed(d, "explore", field: "serviceTier", bases: bases)
         #expect(inherited == "priority")
         #expect(AgentDefaults.speedSelection(AgentDefaults.entry(d, "explore")["serviceTier"]?.string ?? inherited, ultrafast: false) == "priority")
         // Off under a Fast base saves Standard; Fast again clears the field.
-        d = AgentDefaults.setServiceTier(d, "explore", "default", inherited: inherited)
+        d = AgentDefaults.setSpeed(d, "explore", field: "serviceTier", "default", inherited: inherited)
         #expect(d["explore"]?["serviceTier"]?.string == "default")
-        d = AgentDefaults.setServiceTier(d, "explore", "priority", inherited: inherited)
+        d = AgentDefaults.setSpeed(d, "explore", field: "serviceTier", "priority", inherited: inherited)
         #expect(d["explore"] == nil)
         // Without a base speed, Standard is the inherited value; a cycle ends the walk.
-        #expect(AgentDefaults.inheritedSubagentSpeed(["a": ["enabled": true]], "a", bases: ["a": "b", "b": "a"]) == nil)
-        #expect(AgentDefaults.setServiceTier(nil, "explore", "default", inherited: nil)["explore"] == nil)
+        #expect(AgentDefaults.inheritedSpeed(["a": ["enabled": true]], "a", field: "serviceTier", bases: ["a": "b", "b": "a"]) == nil)
+        #expect(AgentDefaults.setSpeed(nil, "explore", field: "serviceTier", "default", inherited: nil)["explore"] == nil)
         // An Ultrafast pick the model cannot send reads as Standard.
         #expect(AgentDefaults.speedSelection("ultrafast", ultrafast: false) == "default")
     }
@@ -222,7 +222,27 @@ struct FastModeTests {
         d = AgentDefaults.setSubagent(d, "exec", field: "thinkingLevel", "high")
         d = AgentDefaults.setSubagent(d, "exec", field: "thinkingLevel", AgentDefaults.inherit)
         #expect(d["exec"] == nil)
-        let entry = AgentDefaults.setServiceTier(["explore": ["thinkingLevel": "high"]], "explore", "priority", inherited: nil)
+        let entry = AgentDefaults.setSpeed(["explore": ["thinkingLevel": "high"]], "explore", field: "serviceTier", "priority", inherited: nil)
         #expect(AgentDefaults.setThinking(entry, "explore", AgentDefaults.inherit)["explore"] == nil)
+    }
+
+    /// A UI agent's card sets its chats' speed, which a sub-agent based on it never inherits.
+    @Test func aUIAgentCardSetsItsChatSpeedOnly() {
+        var exec = AgentDescriptor(id: "exec", name: "Exec")
+        exec.subagentRunnable = true
+        var explore = AgentDescriptor(id: "explore", name: "Explore", uiSelectable: false)
+        explore.subagentRunnable = true
+        #expect(AgentDefaults.speedField(exec) == "chatServiceTier")
+        #expect(AgentDefaults.speedField(explore) == "serviceTier")
+        #expect(AgentDefaults.speedField(AgentDescriptor(id: "compact", name: "Compact", uiSelectable: false)) == nil)
+
+        let bases = ["explore": "exec", "review": "exec"]
+        var d = AgentDefaults.setSpeed(nil, "exec", field: "chatServiceTier", "priority", inherited: nil)
+        #expect(d["exec"]?["chatServiceTier"]?.string == "priority" && d["exec"]?["serviceTier"] == nil)
+        #expect(AgentDefaults.inheritedSpeed(d, "explore", field: "serviceTier", bases: bases) == nil)
+        #expect(AgentDefaults.inheritedSpeed(d, "review", field: "chatServiceTier", bases: bases) == "priority")
+        // Inherit on the reasoning resets the chat speed with it.
+        d = AgentDefaults.setThinking(d, "exec", "high")
+        #expect(AgentDefaults.setThinking(d, "exec", AgentDefaults.inherit)["exec"] == nil)
     }
 }

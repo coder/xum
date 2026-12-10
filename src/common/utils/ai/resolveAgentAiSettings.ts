@@ -17,9 +17,9 @@ import { CacheTtlSchema, ServiceTierSchema } from "@/common/config/schemas/provi
  *
  * Each field resolves independently: a model-only value at a higher tier never
  * blocks thinking or reasoning from lower tiers. Configured speed (serviceTier;
- * Fast is "priority") counts in tiers 3 and 5 only for delegated runs (profile
- * "subagent"). Interactive runs skip it there, so their speed stays a per-chat
- * choice. Invalid persisted/config
+ * Fast is "priority") counts in tiers 3 and 5 from the field for the kind of run:
+ * an entry's `chatServiceTier` for interactive runs, its `serviceTier` (and the
+ * delegated profile's) for sub-agent runs. Invalid persisted/config
  * candidates fall through with a diagnostic (self-healing); invalid explicit
  * values throw so callers surface an error instead of silently running a
  * fallback model. No I/O, no logging.
@@ -79,9 +79,9 @@ interface Candidate {
 }
 
 /**
- * What an agent's base Settings entry contributes to a run. Its speed applies to delegated runs
- * only: Settings offers Fast only on sub-agent cards, and an interactive chat's speed stays its
- * own choice.
+ * What an agent's base Settings entry contributes to a run. Speed is kept apart per kind of run:
+ * a chat reads the chat speed and a delegated run the delegated one, so Fast or Ultrafast chosen
+ * for an agent's chats never reaches the sub-agents it (or an agent based on it) runs.
  */
 function configEntryLayerValues(
   entry: AgentAiDefaultsEntry,
@@ -91,7 +91,7 @@ function configEntryLayerValues(
     model: entry.modelString,
     thinkingLevel: entry.thinkingLevel,
     reasoningMode: entry.reasoningMode,
-    ...(profile === "subagent" ? { serviceTier: entry.serviceTier } : {}),
+    serviceTier: profile === "subagent" ? entry.serviceTier : entry.chatServiceTier,
     cacheTtl: entry.cacheTtl,
   };
 }

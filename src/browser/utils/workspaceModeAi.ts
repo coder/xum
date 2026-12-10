@@ -1,3 +1,4 @@
+import type { ServiceTier } from "@/common/config/schemas/providersConfig";
 import type { AgentAiDefaults } from "@/common/types/agentAiDefaults";
 import { isValidModelFormat } from "@/common/utils/ai/models";
 import type { AiSettingSource, ResolveAgentAiSettingsInput } from "@/common/types/agentAiSettings";
@@ -66,6 +67,8 @@ export function resolveConfiguredAiDefaults(
   modelString?: string;
   thinkingLevel?: ThinkingLevel;
   reasoningMode?: OpenAIReasoningMode;
+  /** The chat speed from the agent's (or a declared base's) Settings `chatServiceTier`. */
+  serviceTier?: ServiceTier;
   // Each Auto flag is true only when the nearest config layer deciding that dimension chose Auto.
   autoModelRouting?: true;
   autoThinkingLevel?: true;
@@ -102,6 +105,9 @@ export function resolveConfiguredAiDefaults(
       : undefined,
     reasoningMode: fromConfig(resolved.sources.reasoningMode)
       ? resolved.selected.reasoningMode
+      : undefined,
+    serviceTier: fromConfig(resolved.sources.serviceTier)
+      ? resolved.selected.serviceTier
       : undefined,
     autoModelRouting: resolveConfiguredAuto("autoModelRouting", resolved.sources.model),
     autoThinkingLevel: resolveConfiguredAuto("autoThinkingLevel", resolved.sources.thinkingLevel),
