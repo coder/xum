@@ -33,7 +33,7 @@ const NON_GIT_PROJECT = "/Users/dev/non-git-project";
 /** The creation view of an untrusted non-git project, with every git init call recorded. */
 async function renderUntrustedNonGitProject() {
   const projects = new Map([projectWithNoWorkspaces(NON_GIT_PROJECT)]);
-  const gitInitCalls: Array<{ trusted: boolean }> = [];
+  const gitInitCalls: { trusted: boolean }[] = [];
   expandProjects([NON_GIT_PROJECT]);
   const client = createMockORPCClient({
     projects,
