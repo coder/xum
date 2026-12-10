@@ -16,6 +16,8 @@ final class WorkspaceListStore {
     @ObservationIgnored private var taskStatuses: [String: String] = [:]
     /// The in-flight `retryDiffStats` task, cancelled when a newer metadata change re-probes.
     @ObservationIgnored private var diffStatsRetry: Task<Void, Never>?
+    /// The diff badge refresh in flight: a refresh asked for meanwhile joins it.
+    @ObservationIgnored private var diffStatsRun: Task<Void, Never>?
     private(set) var loaded = false { didSet { syncRows() } }
 
     /// What the Workspaces list and its badges show, kept apart from the live dictionaries:
@@ -413,7 +415,12 @@ final class WorkspaceListStore {
     /// whose task just launched picks its badge back up without reopening the list.
     private func retryDiffStats() {
         diffStatsRetry?.cancel()
-        diffStatsRetry = Task { await self.refreshDiffStats() }
+        diffStatsRetry = Task {
+            // A probe in flight may have read the runtime before this change started it.
+            await self.diffStatsRun?.value
+            guard !Task.isCancelled else { return }
+            await self.refreshDiffStats()
+        }
     }
 
     /// One metadata event: the workspace's new metadata, or nil when it is gone.
@@ -697,7 +704,19 @@ final class WorkspaceListStore {
     /// Like the web's `canRunPassiveRuntimeCommand`, a devcontainer whose runtime is not running
     /// gets no command (executeBash calls ensureReady and would wake it): its last badge stays,
     /// and a metadata event or the next refresh picks it back up once the runtime runs.
+    /// Overlapping calls (the list's start and the server turning connected both refresh) share
+    /// one run: one runtime probe and one round of commands.
     func refreshDiffStats() async {
+        if let run = diffStatsRun { return await run.value }
+        let run = Task {
+            await self.loadDiffStats()
+            self.diffStatsRun = nil
+        }
+        diffStatsRun = run
+        await run.value
+    }
+
+    private func loadDiffStats() async {
         let reviewBases = await WorkspaceInfoStore.reviewBases(client)
         let devcontainers = Set(workspaces.filter { !$0.isScratch && $0.runtime == .devcontainer }.map(\.id))
         var statuses: [String: String] = [:]

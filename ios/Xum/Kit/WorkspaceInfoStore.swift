@@ -840,9 +840,12 @@ final class WorkspaceInfoStore {
 
     /// Explicit opens may wake a stopped runtime, so the probe distinguishes a definitive "not a
     /// git repository" from a transient failure (the web's repoState unknown keeps the old state).
-    /// Only the picker's open runs these commands: opening Workspace Info itself must not wake a
-    /// stopped container runtime (executeBash calls ensureReady), so the Branch row shows the
-    /// workspace's metadata name until then, like the web's overview row.
+    /// Waking is deliberate and matches the web BranchSelector, whose fetchLocalBranches runs on
+    /// the popover's open with no runtime check: a stopped devcontainer starts (executeBash calls
+    /// ensureReady) because the user asked for its branches, so this asks no
+    /// `workspace/getRuntimeStatuses` first. Only the picker's open runs these commands: opening
+    /// Workspace Info itself must not wake the runtime, so the Branch row shows the workspace's
+    /// metadata name until then, like the web's overview row.
     func loadBranches() async {
         branchesLoading = true
         defer { branchesLoading = false }
