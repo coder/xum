@@ -120,11 +120,24 @@ export function bridgedToolDescription(tool: Tool): string {
   return isMcpTool(tool) ? description : withoutHandleText(description);
 }
 
+/** How a blocking call answers through the CLI, which its flat description does not say. */
+const BLOCKING_NOTES: Partial<Record<string, string>> = {
+  task: "Through `xum tool` it blocks until every report: it prints `task_id: <id>` and the report for each task, and exits 1 when a task fails. Killing the command stops its tasks.",
+  task_send_message:
+    "Through `xum tool`, a message to your own descendant blocks until that child's next report and prints it as `task_id: <id>` and the report; to anyone else it prints the delivery at once. Killing the command stops the child.",
+  workflow_run:
+    "Through `xum tool` it blocks until the run ends: it prints `run_id`, `status` and the result, and exits 1 unless the run completed. Killing the command interrupts the run.",
+};
+
 export async function describeBridgedTool(
   name: string,
   tool: Tool
 ): Promise<BridgedToolDescription> {
-  const description = bridgedToolDescription(tool);
+  const note = BLOCKING_NOTES[name];
+  const description =
+    note !== undefined
+      ? `${bridgedToolDescription(tool)}\n\n${note}`
+      : bridgedToolDescription(tool);
   const declared = mcpServerInputSchema(tool);
   if (declared !== undefined) return { name, description, inputSchema: declared };
   // As the model reads a built-in tool's schema: without the keywords zod adds.
@@ -139,12 +152,24 @@ function asSchemaObject(schema: unknown): ToolInputJsonSchema {
   return isPlainObject(schema) ? schema : {};
 }
 
+/** A bracketed or parenthesized aside, such as a sub-agent's "[meant to run in the background]". */
+const ASIDE = /\s*(?:\[[^\]\n]*\]|\([^)\n]*\))/g;
+
+/**
+ * Drops what describes a handle: an aside that names one, then a list item that still does (its
+ * later sentences lean on the first, as "true returns at once"), else each sentence that does.
+ */
 function withoutHandleText(text: string): string {
   return text
     .split("\n")
     .flatMap((line) => {
       if (!HANDLE_TEXT.test(line)) return [line];
-      const kept = line.split(/(?<=[.!?])\s+/).filter((sentence) => !HANDLE_TEXT.test(sentence));
+      const trimmed = line.replace(ASIDE, (aside) => (HANDLE_TEXT.test(aside) ? "" : aside));
+      if (!HANDLE_TEXT.test(trimmed)) return [trimmed];
+      if (/^\s*[-*] /.test(trimmed)) return [];
+      const kept = trimmed
+        .split(/(?<=[.!?])\s+/)
+        .filter((sentence) => !HANDLE_TEXT.test(sentence));
       return kept.length > 0 ? [kept.join(" ")] : [];
     })
     .join("\n");

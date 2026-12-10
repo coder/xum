@@ -54,7 +54,7 @@ const paged = tool({
 
 const spawnish = tool({
   description:
-    "Starts a job and waits for it. With run_in_background=true it returns an ID at once; await it with task_await.\nThe job runs in the workspace.",
+    "Starts a job and waits for it. With run_in_background=true it returns an ID at once; await it with task_await.\nThe job runs in the workspace.\n- run_in_background=false waits. true returns at once.\n- quick: a short job [meant to run in the background (run_in_background=true)]",
   inputSchema: z.object({
     prompt: z.string().describe("What to do."),
     run_in_background: z.boolean().nullish().describe("Return at once."),
@@ -323,6 +323,9 @@ describe("xum tool", () => {
     const help = await xum(["spawnish", "--help"]);
     expect(help.stdout).toContain("Starts a job and waits for it.");
     expect(help.stdout).toContain("The job runs in the workspace.");
+    // A list item that names a handle goes whole; an aside that names one goes alone.
+    expect(help.stdout).not.toContain("true returns at once");
+    expect(help.stdout).toContain("- quick: a short job\n");
     expect(help.stdout).toContain("--prompt <string> (required)");
     expect(help.stdout).not.toMatch(/run_in_background|timeout_secs|task_await/);
 
