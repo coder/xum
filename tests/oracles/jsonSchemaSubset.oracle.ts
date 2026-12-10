@@ -2234,6 +2234,135 @@ const SHAPES: readonly Shape[] = [
   },
 ];
 
+/**
+ * Shapes the random campaign found (coder/xum#8525). They come after every other constructed
+ * history of a property, so the bases of the ones before them do not move.
+ */
+const UNION_ONE_OF = UNION_KEYWORDS.indexOf("oneOf");
+const CAMPAIGN_SHAPES: readonly Shape[] = [
+  {
+    // An object matches only the second branch, until the drop leaves the first one {type: object}.
+    name: "oneOf branches that propertyNames false tells apart",
+    enters: ["an optional property that rejects null"],
+    paths: ["mcp"],
+    root: object(
+      (["a", "c", "id", "kind"] as const).map((name) =>
+        optional(name, {
+          kind: "union",
+          keyword: UNION_ONE_OF,
+          branches: [leaf("propertyNames false"), object([required("b", leaf("string"))])],
+        })
+      )
+    ),
+  },
+  {
+    // Every value holds b, a name the root does not declare.
+    name: "a root anyOf branch that requires a name the root does not declare",
+    enters: [],
+    paths: ["mcp"],
+    root: object([], { union: { keyword: 0, branches: [leaf("requires b")] } }),
+  },
+  {
+    // The root of seed -431231141: the const pins a key the root does not declare.
+    name: "a root anyOf branch whose const holds a key the root does not declare",
+    enters: [],
+    paths: ["mcp"],
+    root: object([], {
+      union: { keyword: 0, branches: [guard("not", "const object with a propertyNames key")] },
+    }),
+  },
+  {
+    // The root of seed -380687648.
+    name: "a root anyOf of a const object and a nullable string",
+    enters: [],
+    paths: ["mcp"],
+    root: object([], {
+      union: {
+        keyword: 0,
+        branches: [
+          leaf("const object with a propertyNames key"),
+          nullable("type list", { kind: "union", keyword: 0, branches: [leaf("string")] }),
+        ],
+      },
+    }),
+  },
+  {
+    // Items that differ only in a key the first branch does not declare lift to the same item.
+    name: "unique items that the lift makes equal",
+    enters: [],
+    paths: ["workflow"],
+    root: object(
+      (["a", "c", "kind"] as const).map((name) =>
+        required(name, {
+          kind: "array",
+          items: {
+            kind: "union",
+            keyword: 0,
+            branches: [
+              object([optional("b", leaf("string"))]),
+              object([required("c", leaf("string"))]),
+            ],
+          },
+          bound: ARRAY_BOUNDS.indexOf("uniqueItems"),
+        })
+      )
+    ),
+  },
+  {
+    name: "a property-less oneOf branch that requires a name its object does not declare",
+    enters: ["a composition beside properties below the root"],
+    paths: ["workflow"],
+    root: object([
+      required(
+        "a",
+        object([], {
+          union: { keyword: UNION_ONE_OF, branches: [leaf("requires b"), leaf("null enum")] },
+        })
+      ),
+    ]),
+  },
+  {
+    // The branch's additionalProperties judges the null written for an omitted b or c.
+    name: "a property-less anyOf branch beside properties that rejects a written null",
+    enters: [
+      "a composition beside properties below the root",
+      "an optional property that admits null",
+    ],
+    paths: ["workflow"],
+    root: object([
+      required(
+        "a",
+        object(
+          [
+            optional("b", nullable("type list", leaf("string"))),
+            optional("c", nullable("type list", leaf("string"))),
+          ],
+          { union: { keyword: 0, branches: [leaf("map of strings")] } }
+        )
+      ),
+    ]),
+  },
+  {
+    // The branch's propertyNames rejects the key itself, so S accepts a value only without it.
+    name: "a property-less anyOf branch beside properties whose propertyNames rejects a written key",
+    enters: [
+      "a composition beside properties below the root",
+      "an optional property that admits null",
+      "an optional prototype-named property",
+      "a lifted value differs from its original",
+    ],
+    paths: ["workflow"],
+    root: object([
+      required(
+        "a",
+        object([optional("hasOwnProperty", nullable("type list", leaf("string")))], {
+          union: { keyword: 0, branches: [leaf("propertyNames pattern")] },
+        })
+      ),
+    ]),
+  },
+];
+
 /** The constructed histories of `shapes` on each of `paths`, entering the `states` they declare. */
 function constructedSchemas(
   paths: readonly SchemaPath[],
@@ -2291,7 +2420,10 @@ oracleProperty({
     fixedSeeds: [1],
     states: SOUND_STATES,
     measured: measuredBesides(SOUND_STATES),
-    constructed: constructedSchemas(PATHS, SOUND_STATES),
+    constructed: [
+      ...constructedSchemas(PATHS, SOUND_STATES),
+      ...constructedSchemas(PATHS, SOUND_STATES, CAMPAIGN_SHAPES),
+    ],
   },
   resolve: resolveSchema,
   reached: (plan) => schemaStates(plan),
@@ -2488,7 +2620,10 @@ oracleProperty({
     fixedSeeds: [1],
     states: FAITHFUL_STATES,
     measured: measuredBesides(FAITHFUL_STATES),
-    constructed: constructedSchemas(PATHS, FAITHFUL_STATES),
+    constructed: [
+      ...constructedSchemas(PATHS, FAITHFUL_STATES),
+      ...constructedSchemas(PATHS, FAITHFUL_STATES, CAMPAIGN_SHAPES),
+    ],
   },
   resolve: resolveSchema,
   reached: (plan) => schemaStates(plan),
@@ -2604,9 +2739,12 @@ oracleProperty({
     fixedSeeds: [1],
     states: ROUND_TRIP_STATES,
     measured: measuredBesides(ROUND_TRIP_STATES),
-    constructed: constructedSchemas(["workflow"], ROUND_TRIP_STATES).filter(
-      (history) => history.enters.length > 1
-    ),
+    constructed: [
+      ...constructedSchemas(["workflow"], ROUND_TRIP_STATES).filter(
+        (history) => history.enters.length > 1
+      ),
+      ...constructedSchemas(["workflow"], ROUND_TRIP_STATES, CAMPAIGN_SHAPES),
+    ],
   },
   resolve: resolveSchema,
   reached: (plan) => schemaStates(plan),
@@ -2893,7 +3031,10 @@ oracleProperty({
     fixedSeeds: [1],
     states: MCP_SHAPE_STATES,
     measured: measuredBesides(MCP_SHAPE_STATES),
-    constructed: constructedSchemas(["mcp"], MCP_SHAPE_STATES),
+    constructed: [
+      ...constructedSchemas(["mcp"], MCP_SHAPE_STATES),
+      ...constructedSchemas(["mcp"], MCP_SHAPE_STATES, CAMPAIGN_SHAPES),
+    ],
   },
   resolve: resolveSchema,
   reached: mcpShapeStates,
