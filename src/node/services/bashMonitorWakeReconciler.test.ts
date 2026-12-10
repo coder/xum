@@ -541,9 +541,9 @@ describe("BashMonitorWakeReconciler", () => {
           taskId: "bash:later",
           createdAt: "2026-08-31T12:00:05.000Z",
         });
-        const commit = async () => {
+        const commit = () => {
           live = [...live, later];
-          return kind !== "refused stop";
+          return Promise.resolve(kind !== "refused stop");
         };
 
         if (kind === "clear") {

@@ -22,10 +22,7 @@ import { EXIT_CODE_ABORTED, EXIT_CODE_TIMEOUT } from "@/common/constants/exitCod
 import type { BashOutputEvent } from "@/common/types/stream";
 import type { ProjectRef } from "@/common/types/workspace";
 import type { BashToolArgs, BashToolResult } from "@/common/types/tools";
-import {
-  bashForegroundDeadlineSecs,
-  bashStartsInBackground,
-} from "@/common/utils/tools/bashInput";
+import { bashForegroundDeadlineSecs, bashStartsInBackground } from "@/common/utils/tools/bashInput";
 import { describeReceivedCommandLine } from "@/common/utils/tools/bashCommandAlias";
 import { resolveBashDisplayName } from "@/common/utils/tools/bashDisplayName";
 import type { BashVariant, ToolConfiguration, ToolFactory } from "@/common/utils/tools/tools";
@@ -1365,8 +1362,14 @@ export const createBashTool: ToolFactory = (config: ToolConfiguration) => {
   return tool({
     ...bashToolShape(config),
     execute: async (args, { abortSignal, toolCallId }): Promise<BashToolResult> => {
-      const { script, timeout_secs, display_name, monitor, outside_sandbox_reason, async_after_ms } =
-        args;
+      const {
+        script,
+        timeout_secs,
+        display_name,
+        monitor,
+        outside_sandbox_reason,
+        async_after_ms,
+      } = args;
       // A bash-only call: no default deadline, moves to the background after async_after_ms, and
       // wakes its owner when it exits. Read from the view the call runs with, so a hook's rewrite
       // decides.

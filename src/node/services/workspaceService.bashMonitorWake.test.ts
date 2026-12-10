@@ -2775,9 +2775,7 @@ describe("tree Stop and descendant bash monitor attention", () => {
         expect(await h.service.interruptStream(ROOT, options)).toEqual(Ok(undefined));
         expect(h.childStatus()).toBe("interrupted");
 
-        expect(cancelExitWake.mock.calls).toEqual(
-          ended === 1 ? [["child-tests", createdAt]] : []
-        );
+        expect(cancelExitWake.mock.calls).toEqual(ended === 1 ? [["child-tests", createdAt]] : []);
       } finally {
         await h.finish();
       }

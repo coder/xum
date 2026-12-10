@@ -19,9 +19,7 @@ describe("bashInput", () => {
     for (const asyncAfterMs of [undefined, null]) {
       expect(
         bashInput({ command: "ls", description: "List", async_after_ms: asyncAfterMs })
-      ).toEqual(
-        expect.objectContaining({ script: "ls", async_after_ms: BASH_ONLY_DEFAULT_ASYNC_AFTER_MS })
-      );
+      ).toMatchObject({ script: "ls", async_after_ms: BASH_ONLY_DEFAULT_ASYNC_AFTER_MS });
     }
   });
 
@@ -32,32 +30,29 @@ describe("bashInput", () => {
       run_in_background: true,
       timeout_secs: 600,
     });
-    expect(view).toEqual(
-      expect.objectContaining({
-        script: "bun run dev",
-        display_name: "Dev Server",
-        timeout_secs: 600,
-      })
-    );
+    expect(view).toMatchObject({
+      script: "bun run dev",
+      display_name: "Dev Server",
+      timeout_secs: 600,
+    });
     expect(view?.async_after_ms).toBeUndefined();
   });
 
   test("a flat call that spells script as command keeps its flat fields", () => {
     expect(
       bashInput({ command: "sleep 5 && echo done", display_name: "Wait", timeout_secs: 120 })
-    ).toEqual(
-      expect.objectContaining({
-        script: "sleep 5 && echo done",
-        display_name: "Wait",
-        timeout_secs: 120,
-      })
-    );
+    ).toMatchObject({
+      script: "sleep 5 && echo done",
+      display_name: "Wait",
+      timeout_secs: 120,
+    });
   });
 
   test("Anthropic's native shape maps to a bash-only view; a bare restart runs a no-op", () => {
-    expect(bashInput({ command: "pwd" })).toEqual(
-      expect.objectContaining({ script: "pwd", async_after_ms: BASH_ONLY_DEFAULT_ASYNC_AFTER_MS })
-    );
+    expect(bashInput({ command: "pwd" })).toMatchObject({
+      script: "pwd",
+      async_after_ms: BASH_ONLY_DEFAULT_ASYNC_AFTER_MS,
+    });
     expect(bashInput({ command: "pwd", restart: false })?.script).toBe("pwd");
     expect(bashInput({ restart: true })?.script).toBe(":");
   });
