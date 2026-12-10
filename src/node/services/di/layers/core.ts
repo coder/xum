@@ -5,6 +5,7 @@ import {
 import * as path from "path";
 import { Context, Effect, Layer } from "effect";
 import { EXPERIMENT_IDS } from "@/common/constants/experiments";
+import { getXumHome } from "@/common/constants/paths";
 import { secretsToRecord } from "@/common/types/secrets";
 import { isMultiProject } from "@/common/utils/multiProject";
 import {
@@ -254,14 +255,12 @@ export const MemoryLive = Layer.effect(
   })
 );
 
-// Lazy: the listener and the shim appear on the first bridge token (bash-only experiment).
-export const XumToolBridgeLive = Layer.effect(
+// Lazy: the listener and the shim appear on the first bridge token (bash-only experiment). The
+// shim goes in the Xum home, not the config root: `xum run` and `xum workflow` keep theirs under
+// the temp folder, which every sandboxed command may write.
+export const XumToolBridgeLive = Layer.sync(
   XumToolBridge,
-  Effect.map(
-    ConfigTag,
-    (config) =>
-      new XumToolBridgeService({ xumHome: config.rootDir, cliLaunch: resolveXumCliLaunch() })
-  )
+  () => new XumToolBridgeService({ xumHome: getXumHome(), cliLaunch: resolveXumCliLaunch() })
 );
 
 export const DesktopInputCoordinatorLive = Layer.effect(
