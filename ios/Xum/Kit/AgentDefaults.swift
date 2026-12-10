@@ -77,8 +77,8 @@ enum AgentDefaults {
     }
 
     /// TasksSection.tsx agentSpeedField: a UI agent's card sets its chats' speed
-    /// (`chatServiceTier`), which delegated runs never read, so it cannot multiply across
-    /// sub-agents; a sub-agent-only card sets its delegated speed (`serviceTier`).
+    /// (`chatServiceTier`), which only the composer reads; a sub-agent-only card sets its
+    /// delegated speed (`serviceTier`).
     static func speedField(_ agent: AgentDescriptor) -> String? {
         agent.uiSelectable ? "chatServiceTier" : agent.subagentRunnable ? "serviceTier" : nil
     }

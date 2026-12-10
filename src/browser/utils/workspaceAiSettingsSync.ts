@@ -108,7 +108,9 @@ function resolveCreationScopeSelection(
   scopeId: string,
   scoped: { model: string | undefined; thinkingLevel: ThinkingLevel | undefined },
   defaultModel: string,
-  agentAiDefaults: AgentAiDefaults
+  agentAiDefaults: AgentAiDefaults,
+  /** The agent the new chat starts with (readScopeAgentId), whose chat speed seeds it. */
+  scopeAgentId: string
 ): WorkspaceAiSelection {
   const agentId = getWorkspaceAgentId(scopeId);
   return {
@@ -117,7 +119,8 @@ function resolveCreationScopeSelection(
     // The unsent pick, else the chat speed of the agent the new chat starts with.
     serviceTier:
       ServiceTierSchema.safeParse(getPendingAiSelection(scopeId, agentId, "serviceTier")).data ??
-      resolveConfiguredAiDefaults(agentId, agentAiDefaults, getAgentBases(scopeId)).serviceTier,
+      resolveConfiguredAiDefaults(scopeAgentId, agentAiDefaults, getAgentBases(scopeId))
+        .serviceTier,
     // A creation scope's reasoning mode is only an unsent pick.
     reasoningMode:
       coerceOpenAIReasoningMode(
@@ -143,7 +146,8 @@ export function getWorkspaceAiSelection(
         thinkingLevel: readScopedAiDefault(workspaceId, "thinkingLevel"),
       },
       getDefaultModel(),
-      getAppConfigStore().getSnapshot()?.agentAiDefaults ?? {}
+      getAppConfigStore().getSnapshot()?.agentAiDefaults ?? {},
+      readScopeAgentId(workspaceId)
     );
   }
   return resolveWorkspaceAiSelection({
@@ -166,6 +170,7 @@ export function useWorkspaceAiSelection(
   // Subscribed for creation scopes, which resolve like getWorkspaceAiSelection.
   const scopedModel = useScopedAiDefault(workspaceId, "model");
   const scopedThinkingLevel = useScopedAiDefault(workspaceId, "thinkingLevel");
+  const scopeAgentId = useScopeAgentId(workspaceId);
   const ai = useUserPreferences((preferences) => preferences.ai);
   const agentAiDefaults = useAgentAiDefaults();
   const defaultModel = normalizeModelPreference(
@@ -177,7 +182,8 @@ export function useWorkspaceAiSelection(
       workspaceId,
       { model: scopedModel, thinkingLevel: scopedThinkingLevel },
       defaultModel,
-      agentAiDefaults
+      agentAiDefaults,
+      scopeAgentId
     );
   }
   return resolveWorkspaceAiSelection({

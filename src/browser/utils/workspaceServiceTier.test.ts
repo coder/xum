@@ -154,8 +154,19 @@ describe("per-chat OpenAI speed", () => {
       expect(getSendOptionsFromStorage("a").serviceTier).toBe("priority");
       expect(getWorkspaceAiSelection("a", "plan").serviceTier).toBeUndefined();
 
+      // A declared base's chat speed carries over; the implicit Exec base gives none.
+      expect(
+        getWorkspaceAiSelection("a", "review", new Map([["review", "exec"]])).serviceTier
+      ).toBe("priority");
+      expect(getWorkspaceAiSelection("a", "custom").serviceTier).toBeUndefined();
+
+      // A new chat starts at the chat speed of the agent its scope starts it with.
       const creation = getProjectScopeId("/agent-speed");
       expect(getWorkspaceAiSelection(creation).serviceTier).toBe("priority");
+      getAppConfigStore().updateOptimistically({
+        userPreferences: { ai: { projectDefaults: { "/agent-speed": { agentId: "plan" } } } },
+      });
+      expect(getWorkspaceAiSelection(creation).serviceTier).toBeUndefined();
 
       setWorkspaceAiMetadata("b", {
         aiSettingsByAgent: { exec: { ...saved, serviceTier: "default" } },
@@ -164,7 +175,7 @@ describe("per-chat OpenAI speed", () => {
       setWorkspaceServiceTier(null, "a", "default");
       expect(getWorkspaceAiSelection("a").serviceTier).toBe("default");
     } finally {
-      getAppConfigStore().updateOptimistically({ agentAiDefaults: {} });
+      getAppConfigStore().updateOptimistically({ agentAiDefaults: {}, userPreferences: undefined });
     }
   });
 

@@ -413,7 +413,9 @@ describe("delegated speed (serviceTier) precedence", () => {
     expect(result.sources.serviceTier).toBeUndefined();
   });
 
-  it("gives an interactive run only the chat speed, and a delegated run only the delegated one", () => {
+  it("ignores configured speed for interactive runs, which keep speed per chat", () => {
+    // The chat speed only seeds the composer; a run it never sees (auto-resume, a resumed
+    // sub-agent) keeps the speed its workspace saved.
     const configured: ResolveAgentAiSettingsInput["agentAiDefaults"] = {
       worker: {
         chatServiceTier: "flex",
@@ -422,53 +424,20 @@ describe("delegated speed (serviceTier) precedence", () => {
       },
     };
     const interactive = resolveAgentAiSettings(base({ agentAiDefaults: configured }));
-    expect(interactive.selected.serviceTier).toBe("flex");
-    expect(interactive.sources.serviceTier).toEqual({ tier: "config", agentId: "worker" });
+    expect(interactive.selected.serviceTier).toBeUndefined();
+
+    // The chat's own choice still reaches an interactive run through the lower tiers.
+    const withChat = resolveAgentAiSettings(
+      base({ agentAiDefaults: configured, fallbacks: [{ serviceTier: "default" }] })
+    );
+    expect(withChat.selected.serviceTier).toBe("default");
+    expect(withChat.sources.serviceTier?.tier).toBe("fallback");
 
     const delegated = resolveAgentAiSettings(
-      base({ profile: "subagent", agentAiDefaults: { worker: { chatServiceTier: "priority" } } })
-    );
-    expect(delegated.selected.serviceTier).toBeUndefined();
-
-    const delegatedOwn = resolveAgentAiSettings(
       base({ profile: "subagent", agentAiDefaults: { worker: { serviceTier: "priority" } } })
     );
-    expect(delegatedOwn.selected.serviceTier).toBe("priority");
-
-    // A chat with no own speed: an entry's delegated speed never reaches it.
-    const chatOnlyDelegated = resolveAgentAiSettings(
-      base({ agentAiDefaults: { worker: { serviceTier: "priority" } } })
-    );
-    expect(chatOnlyDelegated.selected.serviceTier).toBeUndefined();
-  });
-
-  it("ranks a chat's own speed above its agent's chat speed", () => {
-    const result = resolveAgentAiSettings(
-      base({
-        targetWorkspaceSettings: { serviceTier: "default" },
-        agentAiDefaults: { worker: { chatServiceTier: "priority" } },
-      })
-    );
-    expect(result.selected.serviceTier).toBe("default");
-    expect(result.sources.serviceTier?.tier).toBe("workspace");
-  });
-
-  it("inherits a declared base's chat speed, but not the implicit base's", () => {
-    const declared = resolveAgentAiSettings(
-      base({
-        agentAiDefaults: { exec: { chatServiceTier: "priority" } },
-        ancestors: [{ agentId: "exec" }],
-      })
-    );
-    expect(declared.selected.serviceTier).toBe("priority");
-    expect(declared.sources.serviceTier).toEqual({ tier: "config", agentId: "exec" });
-
-    // Undeclared agents fall back to Exec for reasoning only, so background agents such as
-    // compact never pick up an Exec chat's Fast default.
-    const implicit = resolveAgentAiSettings(
-      base({ agentAiDefaults: { exec: { chatServiceTier: "priority" } } })
-    );
-    expect(implicit.selected.serviceTier).toBeUndefined();
+    expect(delegated.selected.serviceTier).toBe("priority");
+    expect(delegated.sources.serviceTier).toEqual({ tier: "config", agentId: "worker" });
   });
 
   it("never gives a sub-agent its base's chat speed", () => {

@@ -67,7 +67,11 @@ export function resolveConfiguredAiDefaults(
   modelString?: string;
   thinkingLevel?: ThinkingLevel;
   reasoningMode?: OpenAIReasoningMode;
-  /** The chat speed from the agent's (or a declared base's) Settings `chatServiceTier`. */
+  /**
+   * The chat speed from the agent's (or the closest declared base's) Settings `chatServiceTier`.
+   * Only the composer reads it: the backend resolver ignores it, so a run the composer never
+   * sees (auto-resume, a resumed sub-agent) keeps the speed its workspace saved.
+   */
   serviceTier?: ServiceTier;
   // Each Auto flag is true only when the nearest config layer deciding that dimension chose Auto.
   autoModelRouting?: true;
@@ -84,8 +88,9 @@ export function resolveConfiguredAiDefaults(
   });
   const fromConfig = (source: AiSettingSource | undefined) => source?.tier === "config";
 
-  // The nearest declared layer setting Auto or a concrete value decides each dimension.
-  // The implicit exec fallback contributes only reasoningMode.
+  // The nearest declared layer setting Auto or a concrete value decides each dimension, and the
+  // nearest that sets a chat speed gives it. The implicit exec fallback contributes only
+  // reasoningMode.
   const chainIds = [normalizedAgentId, ...ancestors.map((ancestor) => ancestor.agentId)];
   const resolveConfiguredAuto = (
     flag: "autoModelRouting" | "autoThinkingLevel",
@@ -106,9 +111,9 @@ export function resolveConfiguredAiDefaults(
     reasoningMode: fromConfig(resolved.sources.reasoningMode)
       ? resolved.selected.reasoningMode
       : undefined,
-    serviceTier: fromConfig(resolved.sources.serviceTier)
-      ? resolved.selected.serviceTier
-      : undefined,
+    serviceTier: chainIds
+      .map((id) => agentAiDefaults[id]?.chatServiceTier)
+      .find((tier) => tier != null),
     autoModelRouting: resolveConfiguredAuto("autoModelRouting", resolved.sources.model),
     autoThinkingLevel: resolveConfiguredAuto("autoThinkingLevel", resolved.sources.thinkingLevel),
   };
