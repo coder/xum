@@ -1335,16 +1335,17 @@ struct ChatView: View {
     /// The notes a send took stay out of the composer and the next send until the backend takes
     /// the send (prepareMessagePayload's sentReviewIds: they are checked off) or refuses it (they
     /// come back with its text). An edit's and a restored queue's notes were checked when first sent.
-    private func holdSent(_ reviews: [ReviewNote], _ store: ChatStore) {
-        store.holdReviews(reviews.map(\.id), restored: reviews.contains { $0.id.hasPrefix(Self.restoredReviewPrefix) })
+    /// `restored`: the send took a restored queue's notes, which may be none once the user removed them all.
+    private func holdSent(_ reviews: [ReviewNote], _ store: ChatStore, restored: Bool) {
+        store.holdReviews(reviews.map(\.id), restored: restored)
     }
 
-    private func settleSent(_ reviews: [ReviewNote], _ store: ChatStore, accepted: Bool) async {
+    private func settleSent(_ reviews: [ReviewNote], _ store: ChatStore, restored: Bool, accepted: Bool) async {
         let ids = reviews.map(\.id).filter { !$0.hasPrefix(Self.editReviewPrefix) && !$0.hasPrefix(Self.restoredReviewPrefix) }
         if accepted, !ids.isEmpty, await info?.reviewState.setStatus(ids, .checked) == false {
             store.report("The sent review notes could not be checked off, so they are still attached to the next message.")
         }
-        store.releaseReviews(reviews.map(\.id), restored: reviews.contains { $0.id.hasPrefix(Self.restoredReviewPrefix) }, refused: !accepted)
+        store.releaseReviews(reviews.map(\.id), restored: restored, refused: !accepted)
     }
 
     /// readReviewsForSend: a new message waits for the review state to load, so it does not leave
@@ -1360,14 +1361,15 @@ struct ChatView: View {
     /// A message, a skill's message or a one-shot: the notes it takes are held until the backend settles it.
     private func sendMessage(_ store: ChatStore, typed: String, message: String? = nil, metadata: JSONValue?, attachments: [DraftAttachment],
                              editReviews: [ReviewNote]?, dispatch: QueuedMessage.DispatchMode, oneShot: SlashCommands.OneShot? = nil) {
+        let restored = store.editing == nil && store.restoredReviews != nil
         preparingSend = true
         Task {
             let reviews = await reviewsForSend(store, editReviews: editReviews)
-            holdSent(reviews, store)
+            holdSent(reviews, store, restored: restored)
             let sent = try? await store.send(typed, message: message, metadata: metadata, attachments: attachments, reviews: reviews.map(\.data),
                                              model: modelId, agentId: agent, thinking: effectiveThinking, dispatch: dispatch, oneShot: oneShot,
-                                             selection: selectionOptions, settled: { await settleSent(reviews, store, accepted: $0) })
-            if sent != true { await settleSent(reviews, store, accepted: false) }
+                                             selection: selectionOptions, settled: { await settleSent(reviews, store, restored: restored, accepted: $0) })
+            if sent != true { await settleSent(reviews, store, restored: restored, accepted: false) }
             preparingSend = false
         }
     }

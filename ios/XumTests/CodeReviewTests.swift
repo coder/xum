@@ -12,9 +12,13 @@ struct CodeReviewTests {
         private var log: [(String, JSONValue)] = []
         let reply: @Sendable (String, JSONValue) -> JSONValue
         let status: @Sendable (String) -> Int
+        /// Awaited before a procedure answers, so a test can hold one reply.
+        let before: @Sendable (String) async -> Void
 
-        init(status: @escaping @Sendable (String) -> Int = { _ in 200 }, reply: @escaping @Sendable (String, JSONValue) -> JSONValue) {
+        init(status: @escaping @Sendable (String) -> Int = { _ in 200 }, before: @escaping @Sendable (String) async -> Void = { _ in },
+             reply: @escaping @Sendable (String, JSONValue) -> JSONValue) {
             self.status = status
+            self.before = before
             self.reply = reply
         }
 
@@ -25,6 +29,7 @@ struct CodeReviewTests {
             let procedure = String((req.url?.path() ?? "").dropFirst("/api/".count))
             let body = (try? JSONDecoder().decode(JSONValue.self, from: req.httpBody ?? Data())) ?? .null
             lock.withLock { log.append((procedure, body)) }
+            await before(procedure)
             let out = try JSONEncoder().encode(reply(procedure, body))
             return (out, HTTPURLResponse(url: req.url!, statusCode: status(procedure), httpVersion: nil, headerFields: nil)!)
         }
@@ -531,5 +536,31 @@ struct CodeReviewTests {
         #expect(!store.includeUncommitted)
         #expect(store.preferenceError?.contains("disk full") == true)
         #expect(server.scripts.count == loads)
+    }
+
+    /// ReviewPanel rechecks the persisted pick after detection: a base picked meanwhile stays.
+    @Test func aBasePickedDuringTrunkDetectionStays() async throws {
+        let (gate, open) = AsyncStream<Void>.makeStream()
+        let server = Server(before: { procedure in
+            if procedure == "projects/listBranches" { for await _ in gate { break } }
+        }) { procedure, body in
+            switch procedure {
+            case "config/getConfig": return ["userPreferences": ["review": [:]]]
+            case "projects/listBranches": return ["branches": ["trunk"], "recommendedTrunk": "trunk"]
+            case "workspace/executeBash":
+                if body["script"]?.string?.contains("rev-parse --verify") == true { return CodeReviewTests.bash("origin/trunk\n") }
+                return CodeReviewTests.bash("BASE abcdef1234\u{0}UNTRACKED\u{0}")
+            default: return [:]
+            }
+        }
+        let defaults = try #require(UserDefaults(suiteName: "CodeReviewTests-\(UUID().uuidString)"))
+        let store = WorkspaceInfoStore(workspaceId: "w", client: client(server), defaults: defaults)
+        store.projectPath = "/p"
+        let first = Task { await store.loadChanges() }
+        while server.bodies("projects/listBranches").isEmpty { try await Task.sleep(for: .milliseconds(5)) }
+        await store.setDiffBase("HEAD")
+        open.yield()
+        await first.value
+        #expect(store.diffBase == "HEAD" && defaults.string(forKey: "review.diffBase.w") == "HEAD")
     }
 }

@@ -1437,8 +1437,8 @@ final class ChatStore {
 
     func removeRestoredReview(at index: Int) {
         guard restoredReviews?.indices.contains(index) == true else { return }
+        // An empty override stays until the send: nil would let the attached notes take its place.
         restoredReviews?.remove(at: index)
-        if restoredReviews?.isEmpty == true { restoredReviews = nil }
     }
 
     /// Notes a send took that the backend has not taken yet: left out of the composer and the

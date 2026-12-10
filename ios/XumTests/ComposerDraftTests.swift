@@ -263,6 +263,29 @@ struct ComposerDraftTests {
         server.finishSend()
     }
 
+    /// A send whose answer stays unknown keeps its notes held: only a definitive answer settles it.
+    @Test func anUnresolvedSendIsSettledOnlyByADefinitiveAnswer() async throws {
+        final class Box { var outcome: Bool? }
+        let server = FakeServer()
+        server.sendReply = .failure(APIError.transport("The request timed out."))
+        let d = draft(server)
+        d.retryDelay = { _ in .milliseconds(10) }
+        let id = try #require(try await d.send(text: "hi", options: [:]))
+        await settle()
+        server.statuses[id] = "unknown"
+        let box = Box()
+        Task { box.outcome = await d.accepted(id) }
+        server.finishSend()
+        await settle()
+        #expect(box.outcome == nil)
+        // The retry sends it again, and this time the backend holds it queued.
+        server.statuses[id] = "pending"
+        while server.bodies("workspace/sendMessage").count < 2 { try await Task.sleep(for: .milliseconds(5)) }
+        server.finishSend()
+        await settle()
+        #expect(box.outcome == true)
+    }
+
     @Test func anUnknownSendMovesToThisReceiverAndIsSentAgainWithItsId() async throws {
         let server = FakeServer()
         let d = draft(server)

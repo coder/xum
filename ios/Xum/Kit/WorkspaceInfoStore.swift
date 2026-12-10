@@ -409,7 +409,8 @@ final class WorkspaceInfoStore {
         } else if let projectPath {
             // Persisted like the desktop's, so a later project default does not move this one; but
             // only once the config has loaded, since a failed read may hide a project default.
-            if let detected = try? await detectedBase(projectPath) {
+            // ReviewPanel rechecks the key too: a base picked during detection wins.
+            if let detected = try? await detectedBase(projectPath), defaults.string(forKey: baseKey) == nil {
                 diffBase = detected
                 if config != nil { defaults.set(detected, forKey: baseKey) }
             }

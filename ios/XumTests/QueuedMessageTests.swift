@@ -121,5 +121,11 @@ struct QueuedMessageTests {
         await s.editQueued()
         #expect(s.draft.text == "look")
         #expect(s.restoredReviews == [note])
+        // Removing its last note leaves the composer with none, not with the attached ones.
+        s.removeRestoredReview(at: 0)
+        #expect(s.restoredReviews == [])
+        s.holdReviews([], restored: true)
+        s.releaseReviews([], restored: true, refused: true)
+        #expect(s.restoredReviews == [])
     }
 }

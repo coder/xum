@@ -653,9 +653,9 @@ final class ComposerDraft {
         unconfirmed.removeValue(forKey: send.sendId)
         settling[send.sendId] = .some(nil)
         await resolve()
-        // settleSend: an Ok reply is the send all the same; else the backend's answer decides.
-        let status = settling[send.sendId] ?? nil
-        settleOutcome(send.sendId, reply == nil || status == "accepted" || status == "pending")
+        if let accepted = definitiveOutcome(send.sendId, reply: reply, status: settling[send.sendId] ?? nil) {
+            settleOutcome(send.sendId, accepted)
+        }
         reportRefusal(send.sendId, reply: reply)
     }
 
@@ -669,6 +669,15 @@ final class ComposerDraft {
     func accepted(_ sendId: String) async -> Bool {
         if let outcome = outcomes.removeValue(forKey: sendId) { return outcome }
         return await withCheckedContinuation { outcomeWaiters[sendId] = $0 }
+    }
+
+    /// settleSend: an Ok reply is the send all the same; else the backend's answer decides. Nil
+    /// while the send stays unresolved here (unknown, or the lookup failed): the retries or a
+    /// later lookup settle it, so its notes are not released to another send meanwhile.
+    private func definitiveOutcome(_ sendId: String, reply: String?, status: String?) -> Bool? {
+        if reply == nil || status == "accepted" || status == "pending" { return true }
+        if status == "not-accepted" || !retains(sendId) { return false }
+        return nil
     }
 
     private func settleOutcome(_ sendId: String, _ accepted: Bool) {
@@ -785,7 +794,11 @@ final class ComposerDraft {
             for s in v["statuses"]?.array ?? [] {
                 guard let id = s["sendId"]?.string, let status = s["status"]?.string else { continue }
                 lastStatus[id] = status
-                if settling[id] != nil { settling[id] = .some(status) }
+                if settling[id] != nil {
+                    settling[id] = .some(status)
+                } else if status != "unknown" {
+                    settleOutcome(id, status == "accepted" || status == "pending")
+                }
                 if status != "unknown" { undone.removeValue(forKey: id) }
                 if status != "unknown", unconfirmedSendIds.remove(id) != nil, status == "not-accepted",
                    settling[id] == nil, !discardedIds.contains(id) {
@@ -797,6 +810,8 @@ final class ComposerDraft {
         }
         // The backend applied the answers to the draft: read it (the subscription may lag).
         if let v = try? await call("drafts/get", ["scope": scope]) { applyView(v) }
+        // Resolved elsewhere: no answer is left to wait for.
+        for id in outcomeWaiters.keys where !retains(id) && settling[id] == nil { settleOutcome(id, false) }
         for id in refused { onNotAccepted?("The server did not take the message.", id) }
         scheduleRetry()
     }
@@ -856,7 +871,10 @@ final class ComposerDraft {
             }
         }
         if !retriesStopped { await resolve() }
-        for r in replies { reportRefusal(r.sendId, reply: r.reply) }
+        for r in replies {
+            if let accepted = definitiveOutcome(r.sendId, reply: r.reply, status: settling[r.sendId] ?? nil) { settleOutcome(r.sendId, accepted) }
+            reportRefusal(r.sendId, reply: r.reply)
+        }
     }
 
     /// Stop: no automatic re-send or lookup until the next load, reconnect or send. A send or
