@@ -1474,6 +1474,7 @@ export const STATES = {
   beforeHorizon: "a wake just before the horizon",
   atHorizon: "a wake at the horizon",
   duringRefresh: "a request during a refresh",
+  failedDuringRefresh: "a refused or lost request during a refresh",
   bridged: "a bridged heartbeat",
   beforeExpiry: "a heartbeat due before expiry",
   bridgeEqualsRewrite: "bridging costs one rewrite",
@@ -1722,6 +1723,21 @@ function traceStates(plan: Plan, trace: readonly Observation[]): string[] {
     ),
     STATES.duringRefresh
   );
+  // The refused or lost request hands the capture back while the refresh is still out.
+  add(
+    refreshes.some((r) =>
+      sends.some(
+        (s) =>
+          s.kind === "real" &&
+          s.request !== null &&
+          !accepted(plan.requests[s.request].reply) &&
+          s.identity === r.send.identity &&
+          s.seq > r.send.seq &&
+          s.at < r.send.at + latency
+      )
+    ),
+    STATES.failedDuringRefresh
+  );
   add(
     refreshes.some(
       (r) => r.send.body !== null && JSON.stringify(JSON.parse(r.send.body)) === recordedBody
@@ -1863,6 +1879,35 @@ export const HISTORIES: Construction[] = [
     enters: [STATES.duringRefresh],
     build: (base) =>
       built(base, { ...exact, refreshLatencyMs: 25_000 }, turnWaits(STRIDE_5M + 1000)),
+  },
+  {
+    name: "a lost request during a refresh",
+    enters: [STATES.duringRefresh, STATES.failedDuringRefresh, STATES.lostInWait],
+    build: (base) =>
+      built(base, { ...exact, refreshLatencyMs: 25_000 }, [
+        ["request", 0],
+        ["request", STRIDE_5M + 1, { reply: "lost" }],
+        ["request", FIVE + 30_000],
+      ]),
+  },
+  {
+    name: "a refused request during a refresh",
+    enters: [STATES.duringRefresh, STATES.failedDuringRefresh, STATES.rejectedInWait],
+    build: (base) =>
+      built(base, { ...exact, refreshLatencyMs: 25_000 }, [
+        ["request", 0],
+        ["request", STRIDE_5M + 1, { reply: "rejected" }],
+        ["request", FIVE + 30_000],
+      ]),
+  },
+  {
+    name: "the cap reached across a lost request during a refresh",
+    enters: [STATES.capReached, STATES.duringRefresh, STATES.failedDuringRefresh],
+    build: (base) =>
+      built(base, { ...exact, refreshLatencyMs: 25_000 }, [
+        ["request", 0],
+        ["request", STRIDE_5M + 1, { reply: "lost" }],
+      ]),
   },
   {
     name: "a bridged heartbeat",

@@ -134,6 +134,7 @@ const warmStates = [
   STATES.beforeHorizon,
   STATES.atHorizon,
   STATES.duringRefresh,
+  STATES.failedDuringRefresh,
   STATES.bridged,
   STATES.beforeExpiry,
   STATES.bridgeUnderRewrite,
@@ -237,6 +238,7 @@ const capStates = [
   STATES.refusedRefresh,
   STATES.lostRefresh,
   STATES.duringRefresh,
+  STATES.failedDuringRefresh,
   STATES.hourRefresh,
 ];
 oracleProperty({
@@ -352,6 +354,7 @@ const bodyStates = [
   STATES.hourRefresh,
   STATES.rejectedInWait,
   STATES.lostInWait,
+  STATES.failedDuringRefresh,
 ];
 oracleProperty({
   id: "prompt-cache-keep-warm-refresh-body",
