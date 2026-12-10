@@ -47,3 +47,20 @@ export function extractToolJsonSchema(rawTool: unknown): unknown {
     return rawSchema;
   }
 }
+
+/**
+ * The schema whose `validate` the AI SDK runs on a tool's input (a Zod schema's refinements,
+ * defaults and transforms). asSchema converts a standard schema (Zod) and a lazy schema (a
+ * function, Codex PRRT_kwDOPxxmWM6s5MCg). A plain object would make asSchema call the object as a
+ * lazy schema (see extractToolJsonSchema), so only jsonSchema() wrappers pass through as-is; a
+ * wrapper without `validate` (MCP tools) checks nothing.
+ */
+export function toolInputValidationSchema(rawTool: unknown): { validate?: unknown } | undefined {
+  const raw =
+    rawTool !== null && typeof rawTool === "object"
+      ? (rawTool as { inputSchema?: unknown }).inputSchema
+      : undefined;
+  if (typeof raw === "function") return asSchema(raw as FlexibleSchema<unknown>);
+  if (raw === null || typeof raw !== "object") return undefined;
+  return "~standard" in raw ? asSchema(raw as FlexibleSchema<unknown>) : raw;
+}

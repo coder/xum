@@ -19,8 +19,22 @@ import * as http from "node:http";
 import type { AddressInfo } from "node:net";
 import type { Tool } from "ai";
 import { XUM_TOOL_TOKEN_ENV, XUM_TOOL_URL_ENV } from "@/common/constants/xumToolBridge";
+import type {
+  BridgeErrorBody,
+  BridgedToolCallRequest,
+  BridgedToolSummary,
+} from "@/common/types/xumToolBridge";
 import { getErrorMessage } from "@/common/utils/errors";
+import { isPlainObject } from "@/common/utils/isPlainObject";
 import { log } from "@/node/services/log";
+import {
+  bridgedTool,
+  bridgedToolDescription,
+  bridgedToolNames,
+  callBridgedTool,
+  describeBridgedTool,
+  parseBridgedInput,
+} from "./bridgedTools";
 import { ensureXumShim, type XumCliLaunch, type XumShim } from "./shim";
 import {
   BridgeTokenRegistry,
@@ -35,6 +49,30 @@ export type BridgeOp = (request: {
   signal: AbortSignal;
 }) => Promise<unknown>;
 
+/** A refused request: its HTTP status and the `error` body the CLI reads. */
+export class BridgeRefusal extends Error {
+  constructor(
+    readonly status: number,
+    message: string,
+    readonly details: Omit<BridgeErrorBody, "message"> = {}
+  ) {
+    super(message);
+  }
+}
+
+/** The tool `name` of the request's turn, if `xum tool` serves it. */
+function requestedTool(call: BridgeCall, input: unknown): { name: string; tool: Tool } {
+  const name = isPlainObject(input) ? input.name : undefined;
+  if (typeof name !== "string") throw new BridgeRefusal(400, "the request names no tool");
+  const tool = bridgedTool(call.turnTools(), name);
+  if (tool === undefined) {
+    throw new BridgeRefusal(404, `no tool named ${name} here; run \`xum tool list\``, {
+      kind: "unknown_tool",
+    });
+  }
+  return { name, tool };
+}
+
 export const BRIDGE_OPS: Readonly<Record<string, BridgeOp>> = {
   whoami: ({ call }) =>
     Promise.resolve({
@@ -42,7 +80,37 @@ export const BRIDGE_OPS: Readonly<Record<string, BridgeOp>> = {
       toolCallId: call.toolCallId,
       messageId: call.messageId,
     }),
+  list: ({ call }) => {
+    const tools = call.turnTools();
+    const rows: BridgedToolSummary[] = bridgedToolNames(tools).map((name) => ({
+      name,
+      summary: firstSentence(bridgedToolDescription(tools[name])),
+    }));
+    return Promise.resolve(rows);
+  },
+  describe: ({ call, input }) => {
+    const { name, tool } = requestedTool(call, input);
+    return describeBridgedTool(name, tool);
+  },
+  call: async ({ call, input, signal }) => {
+    const { name, tool } = requestedTool(call, input);
+    const request = input as Partial<BridgedToolCallRequest>;
+    const format = request.output === "json" ? "json" : "text";
+    const parsed = await parseBridgedInput(tool, request.input);
+    if (!parsed.ok) {
+      throw new BridgeRefusal(422, `invalid input for ${name}`, {
+        kind: "invalid_input",
+        issues: parsed.issues,
+      });
+    }
+    return callBridgedTool({ name, tool, input: parsed.value, format, signal });
+  },
 };
+
+function firstSentence(text: string): string {
+  const line = text.trim().split("\n")[0] ?? "";
+  return /^.*?[.!?](?=\s|$)/.exec(line)?.[0] ?? line;
+}
 
 const MAX_REQUEST_BODY_BYTES = 16 * 1024 * 1024;
 const REQUEST_PATH = /^\/workspaces\/([^/?#]+)\/([a-z_]+)$/;
@@ -82,15 +150,6 @@ export interface XumToolBridgeServiceOptions {
   cliLaunch: XumCliLaunch | null;
   /** The operations a token may call; BRIDGE_OPS by default. */
   ops?: Readonly<Record<string, BridgeOp>>;
-}
-
-class BridgeRefusal extends Error {
-  constructor(
-    readonly status: number,
-    message: string
-  ) {
-    super(message);
-  }
 }
 
 function send(res: http.ServerResponse, status: number, body: unknown): void {
@@ -254,7 +313,8 @@ export class XumToolBridgeService {
       send(res, 200, { ok: true, result: await this.dispatch(req, res) });
     } catch (error) {
       if (error instanceof BridgeRefusal) {
-        send(res, error.status, { ok: false, error: { message: error.message } });
+        const body: BridgeErrorBody = { message: error.message, ...error.details };
+        send(res, error.status, { ok: false, error: body });
         return;
       }
       send(res, 500, { ok: false, error: { message: getErrorMessage(error) } });

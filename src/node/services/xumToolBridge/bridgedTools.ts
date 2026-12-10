@@ -1,0 +1,398 @@
+/**
+ * The tools a bash call reaches through `xum tool` (bash-only experiment), served from the tools
+ * its turn attempt sent. Per tool: whether it is served, the description and JSON Schema that
+ * `describe` shows, the one input check before execute, and the result as the model would see it.
+ */
+import { randomUUID } from "node:crypto";
+import type { Tool, ToolExecutionOptions } from "ai";
+import Ajv, { type ErrorObject, type Options, type ValidateFunction } from "ajv";
+import Ajv2020 from "ajv/dist/2020";
+import type {
+  BridgedToolCallAnswer,
+  BridgedToolDescription,
+  BridgedToolInputIssue,
+  BridgedToolOutputFormat,
+  BridgedToolOutputPart,
+  ToolInputJsonSchema,
+} from "@/common/types/xumToolBridge";
+import { getErrorMessage } from "@/common/utils/errors";
+import { isPlainObject } from "@/common/utils/isPlainObject";
+import {
+  extractToolJsonSchema,
+  toolInputValidationSchema,
+} from "@/common/utils/tools/extractToolJsonSchema";
+import { isToolInputIssueArray } from "@/common/utils/tools/formatToolInputIssues";
+import { unsanitizedTool } from "@/common/utils/tools/schemaSanitizer";
+import { isToolContentResult } from "@/common/utils/tools/toolContentResult";
+import { getMCPServerInputSchema } from "@/node/services/mcpClient";
+import { isMCPErrorContentOutput } from "@/node/services/mcpResultTransform";
+import { compactToolInputSchema } from "@/node/services/toolSchemaCompactionMiddleware";
+import { modelFacingToolOutput } from "@/node/utils/messages/stripWorkflowRunRecordsFromModelMessages";
+
+/** Tools of the turn that `xum tool` does not serve. */
+const NOT_BRIDGED: ReadonlySet<string> = new Set([
+  // bash runs `xum tool`, and files are read and edited with the shell.
+  "bash",
+  "file_read",
+  "file_edit_replace_string",
+  "file_edit_insert",
+  // Handles to background work: a bridged call blocks, and the shell runs background work.
+  "task_await",
+  "task_stop",
+  "bash_output",
+  "bash_background_list",
+  "bash_background_terminate",
+  "workflow_resume",
+  // Flat-mode features: programmatic tool calling, plan mode, and tool search (the bridge serves
+  // every tool, and activating one would change the turn's tool set).
+  "code_execution",
+  "propose_plan",
+  "tool_catalog_search",
+  // Through the bridge they must block until the child or the run ends and stop it when the CLI
+  // process dies; until then only the model calls them.
+  "task",
+  "workflow_run",
+]);
+
+/** Xum tool fields that return a handle to await later: a bridged call blocks instead. */
+const HANDLE_FIELDS: readonly string[] = ["run_in_background", "min_completed", "timeout_secs"];
+
+/**
+ * Description text that names a handle field or a handle tool goes too: models call what the text
+ * describes, so a dropped field's sentence fails the call (9% of calls in a live prototype).
+ */
+const HANDLE_TEXT = new RegExp(
+  `\\b(?:${[...HANDLE_FIELDS, "task_await", "task_stop", "bash_output", "workflow_resume"].join("|")})\\b`
+);
+
+const MAX_INPUT_ISSUES = 10;
+
+/** The turn's tool `name`, if `xum tool` serves it. */
+export function bridgedTool(tools: Readonly<Record<string, Tool>>, name: string): Tool | undefined {
+  if (!Object.hasOwn(tools, name) || NOT_BRIDGED.has(name)) return undefined;
+  const tool = tools[name];
+  // Provider tools run at the provider or take provider-defined input: they stay model tools.
+  return tool.type !== "provider" && typeof tool.execute === "function" ? tool : undefined;
+}
+
+export function bridgedToolNames(tools: Readonly<Record<string, Tool>>): string[] {
+  return Object.keys(tools).filter((name) => bridgedTool(tools, name) !== undefined);
+}
+
+/**
+ * The input schema an MCP server declared for the tool; undefined for every other tool. OpenAI
+ * requests carry a sanitized copy that drops constraints, so read the original.
+ */
+function mcpServerInputSchema(tool: Tool): Record<string, unknown> | undefined {
+  return getMCPServerInputSchema(unsanitizedTool(tool) as Tool);
+}
+
+function isMcpTool(tool: Tool): boolean {
+  return mcpServerInputSchema(tool) !== undefined;
+}
+
+/** The description `list` and `describe` show. */
+export function bridgedToolDescription(tool: Tool): string {
+  const description = typeof tool.description === "string" ? tool.description : "";
+  return isMcpTool(tool) ? description : withoutHandleText(description);
+}
+
+export async function describeBridgedTool(
+  name: string,
+  tool: Tool
+): Promise<BridgedToolDescription> {
+  const description = bridgedToolDescription(tool);
+  const declared = mcpServerInputSchema(tool);
+  if (declared !== undefined) return { name, description, inputSchema: declared };
+  // As the model reads a built-in tool's schema: without the keywords zod adds.
+  const inputSchema = compactToolInputSchema(
+    { name, inputSchema: asSchemaObject(await extractToolJsonSchema(tool)), strict: tool.strict },
+    { anthropicWire: true }
+  );
+  return { name, description, inputSchema: withoutHandles(inputSchema as ToolInputJsonSchema) };
+}
+
+function asSchemaObject(schema: unknown): ToolInputJsonSchema {
+  return isPlainObject(schema) ? schema : {};
+}
+
+/** Drops sentences that name a handle; a line left empty goes with them. */
+function withoutHandleText(text: string): string {
+  return text
+    .split("\n")
+    .flatMap((line) => {
+      if (!HANDLE_TEXT.test(line)) return [line];
+      const kept = line.split(/(?<=[.!?])\s+/).filter((sentence) => !HANDLE_TEXT.test(sentence));
+      return kept.length > 0 ? [kept.join(" ")] : [];
+    })
+    .join("\n");
+}
+
+/** The schema without handle fields, and without the text that mentions them. */
+function withoutHandles(schema: ToolInputJsonSchema): ToolInputJsonSchema {
+  const properties = isPlainObject(schema.properties)
+    ? Object.fromEntries(
+        Object.entries(schema.properties).filter(([key]) => !HANDLE_FIELDS.includes(key))
+      )
+    : schema.properties;
+  const required = Array.isArray(schema.required)
+    ? schema.required.filter((key) => typeof key !== "string" || !HANDLE_FIELDS.includes(key))
+    : schema.required;
+  return withoutHandleDescriptions({
+    ...schema,
+    ...(properties !== undefined ? { properties } : {}),
+    ...(required !== undefined ? { required } : {}),
+  }) as ToolInputJsonSchema;
+}
+
+function withoutHandleDescriptions(node: unknown): unknown {
+  if (Array.isArray(node)) return node.map(withoutHandleDescriptions);
+  if (!isPlainObject(node)) return node;
+  return Object.fromEntries(
+    Object.entries(node).map(([key, value]) => [
+      key,
+      key === "description" && typeof value === "string"
+        ? withoutHandleText(value)
+        : withoutHandleDescriptions(value),
+    ])
+  );
+}
+
+export type ParsedToolInput =
+  | { ok: true; value: unknown }
+  | { ok: false; issues: BridgedToolInputIssue[] };
+
+/**
+ * The input check the model's own call gets, run once: the turn's tool schema for Xum tools (its
+ * parsed value goes to execute, so defaults, aliases and refinements apply as in flat mode), and
+ * the server's declared schema for MCP tools.
+ */
+export async function parseBridgedInput(tool: Tool, input: unknown): Promise<ParsedToolInput> {
+  const declared = mcpServerInputSchema(tool);
+  const checked =
+    declared !== undefined
+      ? checkMcpInput(declared, input)
+      : (checkHandleFields(input) ?? (await checkSdkInput(tool, input)));
+  if (!Array.isArray(checked)) return { ok: true, value: checked.value };
+  return { ok: false, issues: checked.slice(0, MAX_INPUT_ISSUES) };
+}
+
+type CheckResult = BridgedToolInputIssue[] | { value: unknown };
+
+function checkHandleFields(input: unknown): BridgedToolInputIssue[] | undefined {
+  if (!isPlainObject(input)) return undefined;
+  const fields = HANDLE_FIELDS.filter((field) => Object.hasOwn(input, field));
+  return fields.length > 0
+    ? fields.map((field) => ({
+        pointer: `/${field}`,
+        message:
+          "xum tool calls block until they end; run background work with the shell (&, wait)",
+      }))
+    : undefined;
+}
+
+async function checkSdkInput(tool: Tool, input: unknown): Promise<CheckResult> {
+  const schema = toolInputValidationSchema(tool);
+  const validate = schema?.validate;
+  if (typeof validate !== "function") return { value: input };
+  try {
+    const result = (await (validate as (value: unknown) => unknown).call(schema, input)) as {
+      success?: unknown;
+      value?: unknown;
+      error?: unknown;
+    };
+    return result.success === true ? { value: result.value } : sdkIssues(result.error);
+  } catch (error) {
+    // A validator that throws rejects the value, as in the AI SDK's own validation.
+    return [{ pointer: "", message: getErrorMessage(error) }];
+  }
+}
+
+/** Zod issues (directly, or behind the SDK's TypeValidationError), else the error's message. */
+function sdkIssues(error: unknown): BridgedToolInputIssue[] {
+  const record = isPlainObject(error) || error instanceof Error ? (error as object) : {};
+  const cause: unknown = (record as { cause?: unknown }).cause;
+  const issues: unknown =
+    (record as { issues?: unknown }).issues ??
+    (isPlainObject(cause) || cause instanceof Error
+      ? (cause as { issues?: unknown }).issues
+      : undefined);
+  if (isToolInputIssueArray(issues)) {
+    return issues.map((issue) => ({
+      pointer: jsonPointer(issue.path.map(String)),
+      message: issue.message,
+    }));
+  }
+  return [{ pointer: "", message: getErrorMessage(error) }];
+}
+
+function jsonPointer(tokens: readonly string[]): string {
+  return tokens.map((token) => `/${token.replace(/~/g, "~0").replace(/\//g, "~1")}`).join("");
+}
+
+const AJV_OPTIONS: Options = {
+  strict: false,
+  allErrors: true,
+  validateFormats: false,
+  logger: false,
+};
+let ajvDrafts: Array<Ajv | Ajv2020> | undefined;
+const mcpValidators = new WeakMap<object, ValidateFunction | null>();
+
+/** Ajv for JSON Schema 2020-12 (the MCP default), then draft-07; null: no host check. */
+function mcpValidator(schema: Record<string, unknown>): ValidateFunction | null {
+  const cached = mcpValidators.get(schema);
+  if (cached !== undefined) return cached;
+  ajvDrafts ??= [new Ajv2020(AJV_OPTIONS), new Ajv(AJV_OPTIONS)];
+  let validate: ValidateFunction | null = null;
+  for (const ajv of ajvDrafts) {
+    try {
+      validate = ajv.compile(schema);
+      // The compiled function stays; the instance must not keep every schema a relist replaced.
+      ajv.removeSchema(schema);
+      break;
+    } catch {
+      // Not this draft's schema (its $schema, or a keyword it rejects): try the next one.
+    }
+  }
+  mcpValidators.set(schema, validate);
+  return validate;
+}
+
+function checkMcpInput(schema: Record<string, unknown>, input: unknown): CheckResult {
+  const validate = mcpValidator(schema);
+  if (validate === null || validate(input)) return { value: input };
+  return (validate.errors ?? []).map(ajvIssue);
+}
+
+function ajvIssue(error: ErrorObject): BridgedToolInputIssue {
+  const params = error.params as Record<string, unknown>;
+  if (error.keyword === "required" && typeof params.missingProperty === "string") {
+    return {
+      pointer: error.instancePath + jsonPointer([params.missingProperty]),
+      message: "is required",
+    };
+  }
+  if (error.keyword === "additionalProperties" && typeof params.additionalProperty === "string") {
+    return {
+      pointer: error.instancePath + jsonPointer([params.additionalProperty]),
+      message: "is not a field of this tool",
+    };
+  }
+  return { pointer: error.instancePath, message: error.message ?? error.keyword };
+}
+
+/**
+ * Runs the turn's tool (hooks and all) with the checked input. Each call gets its own call ID:
+ * tools key their side effects by it (questions, sub-agent progress, notifications).
+ */
+export async function callBridgedTool(request: {
+  name: string;
+  tool: Tool;
+  input: unknown;
+  format: BridgedToolOutputFormat;
+  signal: AbortSignal;
+}): Promise<BridgedToolCallAnswer> {
+  const { name, tool, input, format } = request;
+  const toolCallId = `xumtool-${randomUUID()}`;
+  const options: ToolExecutionOptions<never> = {
+    toolCallId,
+    messages: [],
+    abortSignal: request.signal,
+    context: undefined as never,
+  };
+  let output: unknown;
+  try {
+    // eslint-disable-next-line @typescript-eslint/no-non-null-assertion -- bridgedTool() serves only tools with execute
+    output = await tool.execute!(input, options);
+  } catch (error) {
+    const message = getErrorMessage(error);
+    return format === "json"
+      ? { format, isError: true, value: { error: message } }
+      : { format, isError: true, parts: [{ type: "text", text: message }] };
+  }
+  const isError = isErrorResult(output);
+  if (format === "json") {
+    const facing = modelFacingToolOutput(name, { type: "json", value: output }) as {
+      value: unknown;
+    };
+    return { format, isError, value: facing.value };
+  }
+  const modelOutput = await modelOutputOf(tool, toolCallId, input, output);
+  const facing = modelFacingToolOutput(name, modelOutput) as SdkModelOutput;
+  return outputParts(facing, isError);
+}
+
+type SdkModelOutput =
+  | { type: "text" | "error-text"; value: string }
+  | { type: "json" | "error-json"; value: unknown }
+  | { type: "execution-denied"; reason?: string }
+  | { type: "content"; value: unknown[] };
+
+/** convertToModelMessages' conversion, except that a content result keeps its parts. */
+async function modelOutputOf(
+  tool: Tool,
+  toolCallId: string,
+  input: unknown,
+  output: unknown
+): Promise<SdkModelOutput> {
+  if (tool.toModelOutput !== undefined) {
+    return (await tool.toModelOutput({ toolCallId, input, output })) as SdkModelOutput;
+  }
+  if (isToolContentResult(output)) return { type: "content", value: output.value };
+  return typeof output === "string"
+    ? { type: "text", value: output }
+    : { type: "json", value: output ?? null };
+}
+
+/** A Xum failure result, a hook's block, or an MCP error result. */
+function isErrorResult(output: unknown): boolean {
+  if (!isPlainObject(output)) return false;
+  if (output.success === false || output.isError === true) return true;
+  if (typeof output.error === "string" && !("success" in output) && !("status" in output)) {
+    return true;
+  }
+  return isMCPErrorContentOutput(output);
+}
+
+function outputParts(output: SdkModelOutput, isError: boolean): BridgedToolCallAnswer {
+  const text = (value: string): BridgedToolOutputPart[] => [{ type: "text", text: value }];
+  switch (output.type) {
+    case "text":
+      return { format: "text", isError, parts: text(output.value) };
+    case "json":
+      return { format: "text", isError, parts: text(JSON.stringify(output.value) ?? "null") };
+    case "error-text":
+      return { format: "text", isError: true, parts: text(output.value) };
+    case "error-json":
+      return { format: "text", isError: true, parts: text(JSON.stringify(output.value) ?? "null") };
+    case "execution-denied":
+      return {
+        format: "text",
+        isError: true,
+        parts: text(output.reason ?? "The call was denied."),
+      };
+    case "content":
+      return { format: "text", isError, parts: output.value.map(contentPart) };
+  }
+}
+
+/** A text part, media with base64 data (Xum's `media` and the SDK's file parts), or a URL. */
+function contentPart(part: unknown): BridgedToolOutputPart {
+  if (!isPlainObject(part)) return { type: "text", text: JSON.stringify(part) ?? "null" };
+  if (part.type === "text" && typeof part.text === "string")
+    return { type: "text", text: part.text };
+  const data: unknown = part.data;
+  const base64 =
+    typeof data === "string"
+      ? data
+      : isPlainObject(data) && data.type === "data" && typeof data.data === "string"
+        ? data.data
+        : undefined;
+  if (typeof part.mediaType === "string" && base64 !== undefined) {
+    return { type: "media", mediaType: part.mediaType, data: base64 };
+  }
+  const url = isPlainObject(data) && typeof data.url === "string" ? data.url : part.url;
+  if (typeof url === "string") return { type: "url", url };
+  return { type: "text", text: JSON.stringify(part) };
+}
