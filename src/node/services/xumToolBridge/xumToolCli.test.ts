@@ -16,6 +16,7 @@ import { DisposableTempDir } from "@/node/services/tempDir";
 import { createBashTool } from "@/node/services/tools/bash";
 import { createTestToolConfig } from "@/node/services/tools/testHelpers";
 import { createTodoReadTool, createTodoWriteTool } from "@/node/services/tools/todo";
+import { main } from "@/cli/tool";
 import type { XumCliLaunch } from "./shim";
 import { XumToolBridgeService } from "./xumToolBridgeService";
 
@@ -74,6 +75,14 @@ const failing = tool({
   execute: () => ({ success: false, error: "nothing to do" }),
 });
 
+const throwing = tool({
+  description: "Always throws.",
+  inputSchema: z.object({}),
+  execute: () => {
+    throw new Error("the disk is gone");
+  },
+});
+
 let home: DisposableTempDir;
 let work: DisposableTempDir;
 let bridge: XumToolBridgeService;
@@ -107,12 +116,13 @@ beforeAll(async () => {
     paged,
     spawnish,
     failing,
+    throwing,
     ...mcpTools,
   };
   bridge = new XumToolBridgeService({ xumHome: home.path, cliLaunch: SOURCE_CLI });
-  const grant = await bridge
-    .forTurn({ workspaceId: "ws-cli", messageId: "msg-1", turnTools: () => turnTools })
-    .openCall("call-1");
+  const turn = bridge.forTurn({ workspaceId: "ws-cli", messageId: "msg-1" });
+  turn.publishTools(turnTools);
+  const grant = await turn.bash.openCall("call-1");
   if (grant === null) throw new Error("expected a bridge grant");
   env = {
     ...process.env,
@@ -135,6 +145,7 @@ interface Run {
   stderr: string;
 }
 
+/** Through the shim on PATH, as a bash call runs it. */
 function sh(script: string, stdin?: string): Promise<Run> {
   return new Promise((resolve, reject) => {
     const child = spawn("bash", ["-c", script], { env, cwd: work.path, stdio: "pipe" });
@@ -146,6 +157,18 @@ function sh(script: string, stdin?: string): Promise<Run> {
     child.on("close", (code) => resolve({ code, stdout, stderr }));
     child.stdin.end(stdin ?? "");
   });
+}
+
+/** The same CLI in this process, so its code counts toward coverage. */
+async function xum(args: string[], stdin = ""): Promise<Run> {
+  let stdout = "";
+  let stderr = "";
+  const code = await main(args, env, {
+    stdout: { write: (text: string) => ((stdout += text), true) },
+    stderr: { write: (text: string) => ((stderr += text), true) },
+    stdin: [Buffer.from(stdin)],
+  });
+  return { code, stdout, stderr };
 }
 
 describe("xum tool", () => {
@@ -162,6 +185,7 @@ describe("xum tool", () => {
       "paged",
       "spawnish",
       "failing",
+      "throwing",
       "fixture_search",
       "fixture_labels",
       "fixture_explode",
@@ -194,19 +218,26 @@ describe("xum tool", () => {
   });
 
   test("--json takes the object inline, from stdin or from a file, and flags override it", async () => {
-    const inline = await sh(`xum tool fixture_search --json '{"query":"a","limit":9}' --limit 3`);
+    const inline = await xum([
+      "fixture_search",
+      "--json",
+      '{"query":"a","limit":9}',
+      "--limit",
+      "3",
+    ]);
     expect(inline.stdout).toBe('search got {"query":"a","limit":3}\n');
 
-    const stdin = await sh("xum tool fixture_search --json -", '{"query":"from stdin"}');
+    const stdin = await xum(["fixture_search", "--json", "-"], '{"query":"from stdin"}');
     expect(stdin.stdout).toBe('search got {"query":"from stdin"}\n');
 
-    await fs.writeFile(path.join(work.path, "input.json"), '{"labels":{"team":"core"}}');
-    const file = await sh("xum tool fixture_labels --json @input.json");
-    expect(file).toMatchObject({ code: 0, stdout: 'labels got {"labels":{"team":"core"}}\n' });
+    const file = path.join(work.path, "input.json");
+    await fs.writeFile(file, '{"labels":{"team":"core"}}');
+    const fromFile = await xum(["fixture_labels", "--json", `@${file}`]);
+    expect(fromFile).toMatchObject({ code: 0, stdout: 'labels got {"labels":{"team":"core"}}\n' });
   });
 
   test("an MCP input the server's schema rejects exits 2 with JSON Pointers and a --help hint", async () => {
-    const run = await sh("xum tool fixture_search --limit 0 --tags x");
+    const run = await xum(["fixture_search", "--limit", "0", "--tags", "x"]);
     expect(run.code).toBe(2);
     expect(run.stdout).toBe("");
     expect(run.stderr).toContain("/query: is required");
@@ -214,17 +245,17 @@ describe("xum tool", () => {
     expect(run.stderr).toContain("xum tool fixture_search --help");
 
     // A draft-07 schema is checked too, by the draft-07 validator.
-    const draft07 = await sh(`xum tool fixture_labels --labels '{"team":7}'`);
+    const draft07 = await xum(["fixture_labels", "--labels", '{"team":7}']);
     expect(draft07.code).toBe(2);
     expect(draft07.stderr).toContain("/labels/team: must be string");
   });
 
   test("a zod tool's own schema checks the input, and execute gets the parsed value", async () => {
-    const bad = await sh(`xum tool paged --path /etc/shadow`);
+    const bad = await xum(["paged", "--path", "/etc/shadow"]);
     expect(bad.code).toBe(2);
     expect(bad.stderr).toContain("/path: not that one");
 
-    const run = await sh(`xum tool paged --json '{"file":"notes.md"}' --tags x`);
+    const run = await xum(["paged", "--json", '{"file":"notes.md"}', "--tags", "x"]);
     expect(run.code).toBe(0);
     // The alias became `path` and the default filled `limit`, as in a flat-mode call.
     expect(executed.paged?.at(-1)).toEqual({ path: "notes.md", limit: 25, tags: ["x"] });
@@ -235,45 +266,50 @@ describe("xum tool", () => {
   });
 
   test("todo_write through the bridge writes the todo list that todo_read returns", async () => {
-    const bad = await sh(`xum tool todo_write --todos '[{"content":"a","status":"later"}]'`);
+    const bad = await xum(["todo_write", "--todos", '[{"content":"a","status":"later"}]']);
     expect(bad.code).toBe(2);
     expect(bad.stderr).toContain("/todos/0/status");
 
-    const write = await sh(
-      `xum tool todo_write --todos '[{"content":"Read the code","status":"in_progress"}]'`
-    );
+    const write = await xum([
+      "todo_write",
+      "--todos",
+      '[{"content":"Read the code","status":"in_progress"}]',
+    ]);
     expect(write).toMatchObject({ code: 0, stdout: '{"success":true,"count":1}\n' });
-    const read = await sh("xum tool todo_read --output json");
+    const read = await xum(["todo_read", "--output", "json"]);
     expect(JSON.parse(read.stdout)).toMatchObject({
       todos: [{ content: "Read the code", status: "in_progress" }],
     });
   });
 
   test("handle fields are not served: --help drops them and their text, and --json refuses them", async () => {
-    const help = await sh("xum tool spawnish --help");
+    const help = await xum(["spawnish", "--help"]);
     expect(help.stdout).toContain("Starts a job and waits for it.");
     expect(help.stdout).toContain("The job runs in the workspace.");
     expect(help.stdout).toContain("--prompt <string> (required)");
     expect(help.stdout).not.toMatch(/run_in_background|timeout_secs|task_await/);
 
-    const refused = await sh(`xum tool spawnish --json '{"prompt":"x","run_in_background":true}'`);
+    const refused = await xum(["spawnish", "--json", '{"prompt":"x","run_in_background":true}']);
     expect(refused.code).toBe(2);
     expect(refused.stderr).toContain("/run_in_background");
     expect(executed.spawnish).toBeUndefined();
   });
 
   test("a failed call prints its error on stderr and exits 1", async () => {
-    const xum = await sh("xum tool failing");
-    expect(xum).toMatchObject({ code: 1, stdout: "" });
-    expect(xum.stderr).toContain("nothing to do");
+    const failed = await xum(["failing"]);
+    expect(failed).toMatchObject({ code: 1, stdout: "" });
+    expect(failed.stderr).toContain("nothing to do");
 
-    const mcpError = await sh("xum tool fixture_explode");
+    const thrown = await xum(["throwing"]);
+    expect(thrown).toMatchObject({ code: 1, stdout: "", stderr: "the disk is gone\n" });
+
+    const mcpError = await xum(["fixture_explode"]);
     expect(mcpError).toMatchObject({ code: 1, stdout: "" });
     expect(mcpError.stderr).toContain("explode: it blew up");
   });
 
   test("media parts are saved to files and their paths printed; --output json prints the whole result", async () => {
-    const run = await sh("xum tool fixture_snapshot");
+    const run = await xum(["fixture_snapshot"]);
     expect(run.code).toBe(0);
     const saved = /\[image\/png saved to (.+)\]/.exec(run.stdout)?.[1];
     expect(run.stdout.startsWith("a snapshot\n")).toBe(true);
@@ -281,23 +317,45 @@ describe("xum tool", () => {
     const bytes = await fs.readFile(saved ?? "");
     expect(bytes.subarray(1, 4).toString()).toBe("PNG");
 
-    const json = await sh("xum tool fixture_search --query q --output json");
+    const json = await xum(["fixture_search", "--query", "q", "--output", "json"]);
     expect(JSON.parse(json.stdout)).toMatchObject({
       structuredContent: { received: { query: "q" } },
     });
   });
 
   test("usage errors exit 2: an unknown tool, an unknown flag, a bad --json", async () => {
-    const unknownTool = await sh("xum tool bash --help");
+    const unknownTool = await xum(["bash", "--help"]);
     expect(unknownTool.code).toBe(2);
     expect(unknownTool.stderr).toContain("xum tool list");
 
-    const unknownFlag = await sh("xum tool fixture_search --query q --colour red");
+    const unknownFlag = await xum(["fixture_search", "--query", "q", "--colour", "red"]);
     expect(unknownFlag.code).toBe(2);
     expect(unknownFlag.stderr).toContain("unknown flag --colour");
 
-    const badJson = await sh("xum tool fixture_search --json '{nope'");
+    const badJson = await xum(["fixture_search", "--json", "{nope"]);
     expect(badJson.code).toBe(2);
     expect(badJson.stderr).toContain("--json is not JSON");
+
+    expect((await xum([])).code).toBe(2);
+    expect((await xum(["list", "extra"])).code).toBe(2);
+  });
+
+  test("a revoked token fails every command with exit 1", async () => {
+    const turn = bridge.forTurn({ workspaceId: "ws-revoked", messageId: "msg-2" });
+    turn.publishTools({ failing });
+    const grant = await turn.bash.openCall("call-2");
+    bridge.revokeWorkspace("ws-revoked");
+    let stderr = "";
+    const code = await main(
+      ["list"],
+      { ...env, ...grant?.env },
+      {
+        stdout: { write: () => true },
+        stderr: { write: (text: string) => ((stderr += text), true) },
+        stdin: [],
+      }
+    );
+    expect(code).toBe(1);
+    expect(stderr).toContain("revoked");
   });
 });

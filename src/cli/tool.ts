@@ -101,18 +101,20 @@ function post(bridge: Bridge, op: string, body: unknown): Promise<BridgeReply> {
   });
 }
 
-/** A refused request as the exit it causes; an invalid input lists each problem. */
-function refusal(reply: BridgeReply, tool: string | undefined): CliExit {
-  const error = reply.answer?.error;
-  const message = error?.message ?? `the bridge answered HTTP ${reply.status}`;
-  if (error?.kind !== "invalid_input") {
-    return new CliExit(error?.kind === "unknown_tool" ? 2 : 1, message);
-  }
+function invalidInputText(error: BridgeErrorBody, tool: string | undefined): string {
   const issues = (error.issues ?? []).map(
     (issue) => `  ${issue.pointer === "" ? "(input)" : issue.pointer}: ${issue.message}`
   );
   const hint = `Run \`xum tool ${tool ?? "<name>"} --help\` for its input.`;
-  return new CliExit(2, [message, ...issues, hint].join("\n"));
+  return [error.message, ...issues, hint].join("\n");
+}
+
+/** A refused request as the exit it causes; an invalid input lists each problem. */
+function refusal(reply: BridgeReply, tool: string | undefined): CliExit {
+  const error = reply.answer?.error;
+  if (error === undefined) return new CliExit(1, `the bridge answered HTTP ${reply.status}`);
+  if (error.kind === "invalid_input") return new CliExit(2, invalidInputText(error, tool));
+  return new CliExit(error.kind === "unknown_tool" ? 2 : 1, error.message);
 }
 
 async function callBridge(

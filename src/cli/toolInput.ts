@@ -204,6 +204,21 @@ function setOnce(values: Record<string, unknown>, flag: Flag, value: unknown): v
   values[flag.name] = value;
 }
 
+/** The boolean flag a `--no-<name>` turns off, if `key` is one. */
+function negatedFlag(
+  flags: readonly Flag[],
+  arg: { key: string; inline?: string }
+): Flag | undefined {
+  if (!arg.key.startsWith("no-") || arg.inline !== undefined) return undefined;
+  const flag = lookupFlag(flags, arg.key.slice(3));
+  return flag?.kind === "boolean" ? flag : undefined;
+}
+
+function appendValues(values: Record<string, unknown>, name: string, added: unknown[]): void {
+  const previous = values[name];
+  values[name] = [...(Array.isArray(previous) ? previous : []), ...added];
+}
+
 /** One property flag: `--name value`, `--no-name` for a boolean, repeated for a list. */
 function readFlag(
   reader: ArgReader,
@@ -211,26 +226,13 @@ function readFlag(
   values: Record<string, unknown>,
   arg: { key: string; inline?: string }
 ): void {
-  const negated = arg.key.startsWith("no-") ? lookupFlag(flags, arg.key.slice(3)) : undefined;
-  if (negated?.kind === "boolean" && arg.inline === undefined) {
-    setOnce(values, negated, false);
-    return;
-  }
+  const negated = negatedFlag(flags, arg);
+  if (negated !== undefined) return setOnce(values, negated, false);
   const flag = lookupFlag(flags, arg.key);
   if (flag === undefined) throw new ToolArgsError(`unknown flag --${arg.key}`);
-  if (flag.kind === "boolean") {
-    setOnce(values, flag, reader.booleanValue(arg.inline));
-    return;
-  }
+  if (flag.kind === "boolean") return setOnce(values, flag, reader.booleanValue(arg.inline));
   const text = reader.value(arg.key, arg.inline);
-  if (flag.kind === "list") {
-    const previous = values[flag.name];
-    values[flag.name] = [
-      ...(Array.isArray(previous) ? previous : []),
-      ...listValues(flag.itemKind, text),
-    ];
-    return;
-  }
+  if (flag.kind === "list") return appendValues(values, flag.name, listValues(flag.itemKind, text));
   setOnce(
     values,
     flag,
