@@ -34,6 +34,10 @@ struct Composer: View {
     /// A pick: how many files it holds and how to read them (photos load for a while).
     var onPick: ((Int, @escaping @MainActor () async -> [PickedFile]) -> Void)?
     var onRemoveAttachment: (String) -> Void = { _ in }
+    /// Review notes attached from the Changes tab, sent before the text.
+    var reviews: [ReviewNote] = []
+    var onDetachReview: (String) -> Void = { _ in }
+    var onDeleteReview: (String) -> Void = { _ in }
     var onSend: () -> Void
     /// The web's long-press choice on Send: queue for after the turn instead of after the step.
     var onSendAfterTurn: (() -> Void)?
@@ -60,7 +64,7 @@ struct Composer: View {
     }
 
     private var hasContent: Bool {
-        !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !attachments.isEmpty
+        !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !attachments.isEmpty || !reviews.isEmpty
     }
 
     private var regular: Bool { sizeClass == .regular }
@@ -68,6 +72,9 @@ struct Composer: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             if let onCancelEdit { editBanner(onCancel: onCancelEdit) }
+            if !reviews.isEmpty {
+                ComposerReviewStrip(reviews: reviews, onDetach: onDetachReview, onDelete: onDeleteReview)
+            }
             if !attachments.isEmpty || processingAttachments > 0 {
                 ComposerAttachmentStrip(attachments: attachments, processing: processingAttachments, onRemove: onRemoveAttachment)
             }

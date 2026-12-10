@@ -72,6 +72,11 @@ struct ChatView: View {
     @State private var composerSelection: TextSelection?
     /// The plan card's Revise: the composer asks for plan changes until the next send.
     @State private var revisingPlan = false
+    /// A send waiting on the review notes: the draft still holds its text and the notes are still
+    /// attached, so a second tap would send them twice (ChatInput's in-flight guard around readReviewsForSend).
+    /// The send between the tap and the store taking its text and notes (an edit's request then
+    /// lasts until its turn ends); a token, so an earlier send's end does not release a later one.
+    @State private var preparingSend: UUID?
     @State private var composerFocus = ComposerFocusRequester()
     /// Replies shown as their markdown source (the footer's More menu).
     @State private var sourceShown: Set<String> = []
@@ -155,9 +160,12 @@ struct ChatView: View {
             if !settingsEdited { seedSettings() }
         }
         .modifier(ChatObservers(view: self))
+        // Review notes attach to the composer from the Changes tab, and the desktop's show here.
+        .task(id: info == nil) { await info?.reviewState.follow() }
         // The project's review base needs its path, which late metadata brings too.
         .onChange(of: workspace?.projectPath) {
             info?.projectPath = workspace?.projectPath
+            info?.taskTrunkBranch = workspace?.raw["taskTrunkBranch"]?.string
             if let info, info.changesLoaded { Task { await info.loadChanges() } }
         }
         // Opening a chat does not answer it: rescan so a question or plan stays in the Inbox.
@@ -436,6 +444,7 @@ struct ChatView: View {
         takeUnsentFirstMessage()
         info = model.servers.currentClient.map { WorkspaceInfoStore(workspaceId: workspaceId, client: $0) }
         info?.projectPath = workspace?.projectPath
+        info?.taskTrunkBranch = workspace?.raw["taskTrunkBranch"]?.string
         lineStore = model.servers.currentClient.map { ActivityLineStore(workspaceId: workspaceId, client: $0) }
         seedSettings()
     }
@@ -802,7 +811,7 @@ struct ChatView: View {
         } else if let special = m.special {
             SpecialMessageView(special: special, message: m)
         } else if m.role == .user {
-            let shown = StagedAttachmentNotice.parse(m.text)
+            let shown = StagedAttachmentNotice.parse(ReviewNote.typedText(m.text, reviews: m.reviews))
             let images = m.files.filter(\.isImage).compactMap(\.filePart)
             let onEdit: (() -> Void)? = m.editText == nil || m.sendingId != nil ? nil : {
                 store.beginEdit(m)
@@ -810,6 +819,9 @@ struct ChatView: View {
             }
             let editDisabled = !store.caughtUp || !store.draft.hydrated || store.editSending || store.isCompacting
             VStack(spacing: 6) {
+                ForEach(Array(m.reviews.enumerated()), id: \.offset) { _, r in
+                    ReviewNoteChip(data: r, maxWidth: 300).frame(maxWidth: .infinity, alignment: .trailing)
+                }
                 if !shown.text.isEmpty {
                     UserBubble(text: shown.text, sending: m.sendingId != nil, unconfirmed: value.unconfirmed,
                                onEdit: onEdit, editDisabled: editDisabled)
@@ -1075,6 +1087,9 @@ struct ChatView: View {
                     maxLines: windowHeight < 700 ? 3 : 6,
                     onPick: { count, load in store.attachFiles(count: count, loading: load) },
                     onRemoveAttachment: { store.draft.removeAttachment($0) },
+                    reviews: composerReviews(store),
+                    onDetachReview: { id in removeReview(id, store) { await info?.reviewState.setStatus([id], .pending) } },
+                    onDeleteReview: { id in removeReview(id, store) { await info?.reviewState.delete(id) } },
                     onSend: { send(store) },
                     onSendAfterTurn: { send(store, dispatch: .turnEnd) },
                     onStop: { Task { try? await store.interrupt() } },
@@ -1289,6 +1304,80 @@ struct ChatView: View {
         return text.distance(from: text.startIndex, to: caret)
     }
 
+    private static let editReviewPrefix = "edit-review-"
+    private static let restoredReviewPrefix = "restored-review-"
+
+    /// What the composer shows and sends: the edited message's notes while editing, a taken-back
+    /// queued message's notes, else the notes attached from the Changes tab.
+    private func composerReviews(_ store: ChatStore) -> [ReviewNote] {
+        let prefix = store.editing == nil ? Self.restoredReviewPrefix : Self.editReviewPrefix
+        guard let own = store.editing.map(\.reviews) ?? store.restoredReviews else {
+            return (info?.reviewState.attached ?? []).filter { !store.heldReviewIds.contains($0.id) }
+        }
+        return own.enumerated().compactMap { i, data in
+            ReviewNote(json: ["id": .string(prefix + String(i)), "status": "attached", "data": data])
+        }
+    }
+
+    /// The composer's own notes (an edit's or a restored queue's), which no review-state write checks off.
+    private func ownsReviews(_ store: ChatStore) -> Bool { store.editing != nil || store.restoredReviews != nil }
+
+    private func removeReview(_ id: String, _ store: ChatStore, attached: @escaping () async -> Bool?) {
+        if id.hasPrefix(Self.editReviewPrefix), let i = Int(id.dropFirst(Self.editReviewPrefix.count)) {
+            store.removeEditReview(at: i)
+        } else if id.hasPrefix(Self.restoredReviewPrefix), let i = Int(id.dropFirst(Self.restoredReviewPrefix.count)) {
+            store.removeRestoredReview(at: i)
+        } else {
+            Task {
+                if await attached() == false { store.report("The review note was not changed: \(info?.reviewState.error ?? "Unknown error")") }
+            }
+        }
+    }
+
+    /// The notes a send took stay out of the composer and the next send until the backend takes
+    /// the send (prepareMessagePayload's sentReviewIds: they are checked off) or refuses it (they
+    /// come back with its text). An edit's and a restored queue's notes were checked when first sent.
+    /// `restored`: the send took a restored queue's notes, which may be none once the user removed them all.
+    private func holdSent(_ reviews: [ReviewNote], _ store: ChatStore, restored: Bool) {
+        store.holdReviews(reviews.map(\.id), restored: restored)
+    }
+
+    private func settleSent(_ reviews: [ReviewNote], _ store: ChatStore, restored: Bool, accepted: Bool) async {
+        let ids = reviews.map(\.id).filter { !$0.hasPrefix(Self.editReviewPrefix) && !$0.hasPrefix(Self.restoredReviewPrefix) }
+        if accepted, !ids.isEmpty, await info?.reviewState.setStatus(ids, .checked) == false {
+            store.report("The sent review notes could not be checked off, so they are still attached to the next message.")
+        }
+        store.releaseReviews(reviews.map(\.id), restored: restored, refused: !accepted)
+    }
+
+    /// readReviewsForSend: a new message waits for the review state to load, so it does not leave
+    /// out notes it has not seen yet; if they never load it sends none and says so.
+    private func reviewsForSend(_ store: ChatStore, editReviews: [ReviewNote]?) async -> [ReviewNote] {
+        if let editReviews { return editReviews }
+        guard let state = info?.reviewState else { return [] }
+        if let attached = await state.attachedForSend() { return attached.filter { !store.heldReviewIds.contains($0.id) } }
+        store.report("Review notes could not be loaded, so none were attached. They are kept; send them once they load.")
+        return []
+    }
+
+    /// A message, a skill's message or a one-shot: the notes it takes are held until the backend settles it.
+    private func sendMessage(_ store: ChatStore, typed: String, message: String? = nil, metadata: JSONValue?, attachments: [DraftAttachment],
+                             editReviews: [ReviewNote]?, dispatch: QueuedMessage.DispatchMode, oneShot: SlashCommands.OneShot? = nil) {
+        let restored = store.editing == nil && store.restoredReviews != nil
+        let token = UUID()
+        preparingSend = token
+        let release: @MainActor () -> Void = { if preparingSend == token { preparingSend = nil } }
+        Task {
+            let reviews = await reviewsForSend(store, editReviews: editReviews)
+            holdSent(reviews, store, restored: restored)
+            let sent = try? await store.send(typed, message: message, metadata: metadata, attachments: attachments, reviews: reviews.map(\.data),
+                                             model: modelId, agentId: agent, thinking: effectiveThinking, dispatch: dispatch, oneShot: oneShot,
+                                             selection: selectionOptions, taken: release, settled: { await settleSent(reviews, store, restored: restored, accepted: $0) })
+            if sent != true { await settleSent(reviews, store, restored: restored, accepted: false) }
+            release()
+        }
+    }
+
     /// The web composer's handleSend: a typed command runs as the web runs it, anything else is
     /// a message (the draft takes it out of the composer and puts it back if it was not sent).
     /// The draft takes the text as typed and trims what it sends, as the web composer does: a
@@ -1297,7 +1386,9 @@ struct ChatView: View {
         let typed = store.draft.text
         let text = typed.trimmingCharacters(in: .whitespacesAndNewlines)
         let attachments = store.draft.visibleAttachments
-        guard !text.isEmpty || !attachments.isEmpty, store.processingAttachments == 0 else { return }
+        // An edit or a restored queue sends its own notes (the web's draftReviews); else the attached ones.
+        let editReviews = ownsReviews(store) ? composerReviews(store) : nil
+        guard !text.isEmpty || !attachments.isEmpty || !composerReviews(store).isEmpty, store.processingAttachments == 0, preparingSend == nil else { return }
         if canDefer(store) {
             store.deferredSend = dispatch
             return
@@ -1316,10 +1407,7 @@ struct ChatView: View {
         switch SlashCommands.parse(text, skills: store.skills) {
         case nil:
             markPickSent()
-            Task {
-                try? await store.send(typed, metadata: inlineMetadata, attachments: attachments, model: modelId, agentId: agent, thinking: effectiveThinking,
-                                      dispatch: dispatch, selection: selectionOptions)
-            }
+            sendMessage(store, typed: typed, metadata: inlineMetadata, attachments: attachments, editReviews: editReviews, dispatch: dispatch)
         case .clear? where store.editing != nil, .compact? where store.editing != nil:
             store.report("Cancel editing to run this command.")
         case .clear(let soft)?:
@@ -1339,17 +1427,11 @@ struct ChatView: View {
             let metadata = InlineSkills.metadata(SlashCommands.skillMetadata(skill, rawCommand: StagedAttachmentNotice.append(text, attachments), arguments: arguments),
                                                  adding: inline)
             markPickSent()
-            Task {
-                try? await store.send(typed, message: message, metadata: metadata, attachments: attachments, model: modelId, agentId: agent,
-                                      thinking: effectiveThinking, dispatch: dispatch, selection: selectionOptions)
-            }
+            sendMessage(store, typed: typed, message: message, metadata: metadata, attachments: attachments, editReviews: editReviews, dispatch: dispatch)
         case .modelOneShot(let oneShot)?:
             // A send modifier, not a command: the store swaps in the one-shot model and level for
             // this message and leaves the composer's choices as they are.
-            Task {
-                try? await store.send(typed, metadata: inlineMetadata, attachments: attachments, model: modelId, agentId: agent,
-                                      thinking: effectiveThinking, dispatch: dispatch, oneShot: oneShot, selection: selectionOptions)
-            }
+            sendMessage(store, typed: typed, metadata: inlineMetadata, attachments: attachments, editReviews: editReviews, dispatch: dispatch, oneShot: oneShot)
         case .modelSet(let newModel)?:
             Task { await setModel(newModel, store: store, typed: typed) }
         case .planShow?:

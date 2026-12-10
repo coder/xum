@@ -527,8 +527,11 @@ extension DemoServer {
                 + untracked.flatMap { ["\(count($0, "added"))", $0["path"]?.string ?? ""] }
             return ran(records.map { $0 + "\0" }.joined())
         }
-        if script.contains("git diff --no-index") || script.contains(#"git diff "$b" -- "#) {
-            let file = files.first { script.hasSuffix("'\($0["path"]?.string ?? "")'") || script.contains("'\($0["path"]?.string ?? "")';") }
+        if script.contains("git diff --no-index") || script.contains(" -M -- ") {
+            let file = files.first { f in
+                let quoted = "'\(f["path"]?.string ?? "")'"
+                return script.hasSuffix(quoted) || script.contains(quoted + ";")
+            }
             return ran(file?["diff"]?.string ?? "")
         }
         if script.contains("git diff --numstat") {
