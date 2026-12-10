@@ -625,7 +625,7 @@ struct ChatView: View {
                 banner(notice.text, style: .success, icon: "checkmark.circle")
                     .onTapGesture { store.dismissNotice(notice.id) }
                     .task(id: notice.id) {
-                        try? await Task.sleep(for: .seconds(max(0, failure.expiresAt.timeIntervalSinceNow)))
+                        try? await Task.sleep(for: .seconds(4))
                         store.dismissNotice(notice.id)
                     }
             }
