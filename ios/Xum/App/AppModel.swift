@@ -287,14 +287,16 @@ final class AppModel {
     }
     /// The web keeps its providers catalog fresh with a live `providers.onConfigChanged`
     /// subscription (ProvidersConfigStore.runConfigChangedSubscription), so a wire format or
-    /// model change made elsewhere reaches a chat that is already open (#8502).
+    /// model change made elsewhere reaches a chat that is already open (#8502). A reopened
+    /// stream re-reads too (the route emits only future changes), for changes missed while
+    /// the stream was down.
     private func followProviders(_ c: APIClient, serverID: String?) {
         providersTask?.cancel()
         let retry = configRetryDelay
         providersTask = Task { [weak self] in
             while !Task.isCancelled {
                 do {
-                    for try await _ in c.subscribe("providers/onConfigChanged") {
+                    for try await _ in c.subscribe("providers/onConfigChanged", nil, opened: { await self?.reloadProviders(c, serverID: serverID) }) {
                         await self?.reloadProviders(c, serverID: serverID)
                     }
                 } catch {}
