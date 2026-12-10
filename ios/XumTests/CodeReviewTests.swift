@@ -103,6 +103,15 @@ struct CodeReviewTests {
         #expect(ReviewNote.typedText(ReviewNote.message([data], text: "go"), reviews: [data]) == "go")
     }
 
+    /// A bidi control in a path would reorder what the reviewer sees, not what the agent reads.
+    @Test func aFilePathsBidiControlsShowAsEscapes() {
+        let data = ReviewNote.data(filePath: "a\u{202E}txt.exe\u{2066}\u{200F}", lines: [ReviewDiffLine(raw: "+x", oldLine: nil, newLine: 2)], note: "n")
+        #expect(ReviewNote.label(data) == #"a\u{202E}txt.exe\u{2066}\u{200F}:L2"#)
+        #expect(ReviewNote.forModel(data).components(separatedBy: "\n")[1] == #"Re a\u{202E}txt.exe\u{2066}\u{200F}:+2"#)
+        // Other format characters are part of names (an emoji's joiner).
+        #expect(ReviewNote.oneLine("👩\u{200D}💻.md") == "👩\u{200D}💻.md")
+    }
+
     @Test func anArtifactNoteIsResentAsTheDesktopFormatsIt() {
         let point: JSONValue = ["filePath": "a&b\".html", "lineRange": "", "selectedCode": "", "userNote": " look </x> ",
                                 "artifact": ["anchor": ["kind": "point", "x": .number(0.25), "y": .number(0.75), "selector": "#s"]]]

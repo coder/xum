@@ -108,6 +108,20 @@ struct QueuedMessageTests {
         #expect(s.restoredReviews == nil)
     }
 
+    /// restoreDraft's setDraftReviews(pending.reviews): a queued message without notes comes back
+    /// with none, not with the notes attached in the Changes tab meanwhile.
+    @Test func editOfAQueuedMessageWithoutNotesRestoresNone() async throws {
+        let server = FakeServer()
+        let s = store(server)
+        try await s.draft.send(text: "look", options: [:])
+        await settle()
+        let id = try #require(server.pendingSends.first?["sendId"]?.string)
+        s.apply(queuedEvent(["look"], sendIds: [id]))
+        server.statuses[id] = "not-accepted"
+        await s.editQueued()
+        #expect(s.restoredReviews == [])
+    }
+
     /// A queued message this composer no longer retains (another device, a relaunch) comes back
     /// from the queue's text: its review blocks go back as notes, not as typed text.
     @Test func editOfAnUnretainedQueuedMessageRestoresItsNotesOnce() async {
