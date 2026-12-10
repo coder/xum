@@ -1164,6 +1164,8 @@ reviews: [JSONValue] = [], model: String, agentId: String, thinking: ThinkingLev
             // A send while a turn runs is queued: the queued dock shows it, not the transcript.
             let id = try await draft.send(text: text, message: sent, attachments: attachments, options: options) { sendId in
                 taken?()
+                // This send stands in for the refused one; its own refusal shows a notice again.
+                notSent = nil
                 guard startsTurn else { return }
                 shownId = sendId
                 var row = ChatMessage(id: "sending." + sendId, role: .user, parts: [.text(id: "text", sent)],
