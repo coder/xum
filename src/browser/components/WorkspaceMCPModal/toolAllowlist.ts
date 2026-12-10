@@ -27,7 +27,7 @@ export function toggleToolInAllowlist(
  */
 export function offeredAllowedTools(
   allowlist: readonly string[] | undefined,
-  tools: readonly string[] | undefined
+  tools: readonly string[] | null | undefined
 ): string[] {
   const allowed = allowlist ?? tools ?? [];
   return tools ? allowed.filter((tool) => tools.includes(tool)) : [...allowed];
