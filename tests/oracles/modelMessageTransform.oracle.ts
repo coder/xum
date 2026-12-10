@@ -12,7 +12,7 @@
  * stage([user("a"), user("b")]) // → user text "a\nb"
  * stage([user, step(text, P1, A), results(A)], "manual") // → assistant[P1, text, A]
  * stage([user, step(text, P1, A), results(A)], "adaptive") // → assistant[text, P1, A]
- * stage([poll(t1), waiting(t1), poll(t1), waiting(t1)]) // → the last poll(t1) and its result only
+ * stage([poll(t1), waiting(t1), poll(t1), waiting(t1)]) // → both polls and both results
  * stage([user, step(text), summary(text)], "anthropic") // → one assistant message, both texts
  * transformModelMessages(input, provider) // → input as it was
  * ```
@@ -25,13 +25,12 @@
  * models that bind thinking to its prefix the second block's prefix is not the one it was signed
  * against.
  *
- * Four parts make the behavior. The step: one model message per response, which the history
+ * Three parts make the behavior. The step: one model message per response, which the history
  * rebuild produces by restoring each row's step boundaries before conversion, with its tool
  * message right after it. Answered in place: a call is answered only by a result in the tool
  * message right after its step. The open turn: the assistant messages after the last user message
  * that no tool result joins, which is the turn a request continues ("A tool-use loop is one
- * assistant turn"). The poll run: `task_await` polls of one input whose results show no progress,
- * next to each other in the request once the stage removed what lay between them.
+ * assistant turn").
  *
  * For every history, well-formed or corrupt, and every config: the stage returns and the SDK builds
  * the request ("no throw"); every tool_use is answered in the next message, every tool_result
@@ -44,15 +43,14 @@
  * history's replayable blocks, with their text, signature and order ("thinking goes back
  * unchanged"); each step reaches the wire as the SDK sent it within its turn, minus what the stage
  * removes, with its tool results first in the next message, and only manual thinking moves the
- * thinking of the open turn's first message to its front ("one response, one message"); each poll
- * run keeps only its last poll and that poll's result, a poll being a message of only the call
- * whose result shows every task still waiting with no output ("a poll run keeps its last poll");
+ * thinking of the open turn's first message to its front ("one response, one message"); every
+ * `task_await` call and result reaches the wire as the history holds it, runs of identical polls
+ * whose results show every task still waiting with no output included ("every poll stays");
  * with Anthropic, the stage's output has no text-only assistant message right after an assistant
  * message without a tool call ("assistant text merges"); and the stage leaves its input as it was
  * ("input stays as given"). What the stage removes: whitespace-only text, reasoning the provider
- * cannot replay, calls and results not answered in place, every reasoning part when stripping,
- * reasoning-only messages for OpenAI and for Anthropic without thinking, and every poll of a run but
- * its last.
+ * cannot replay, calls and results not answered in place, every reasoning part when stripping, and
+ * reasoning-only messages for OpenAI and for Anthropic without thinking.
  *
  * The model reads the generated history as the wire rules state it: a thinking block is a run of
  * reasoning parts closed by a signed part, a redacted part is a block of its own, and a run that no
@@ -96,6 +94,7 @@ import { sanitizeAssistantModelMessages } from "@/node/services/messagePipeline"
 
 const DECISION = "Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-05";
 const DECISION_2 = "Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-06";
+const DECISION_3 = "Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-08";
 const MESSAGES_DOC = "https://platform.claude.com/docs/en/api/messages";
 const TOOL_CALLS_DOC =
   "https://platform.claude.com/docs/en/agents-and-tools/tool-use/handle-tool-calls";
@@ -323,7 +322,7 @@ const awaitResults = (results: (Record<string, string | number> | null)[]) => ({
 });
 // `task_await` results without progress: every task still queued, starting, running or awaiting
 // its report, with no output (the statuses of TaskAwaitToolActiveResultSchema, toolDefinitions.ts,
-// of a task that has not reported; the coalescing pass drops polls "When there's no new output").
+// of a task that has not reported). A coalescing pass dropped such polls until 2026-12-08.
 const NO_PROGRESS_OUTPUTS = [
   (taskId: string) => awaitResults([{ taskId, status: "running" }]),
   (taskId: string) => awaitResults([{ taskId, status: "queued" }]),
@@ -874,10 +873,8 @@ type KeptRow =
   | { role: "tool"; results: readonly string[] };
 
 interface Expected {
-  /** The rows the stage must send, with every poll of a run still in them. */
+  /** The rows the stage must send. */
   rows: readonly KeptRow[];
-  /** The calls of the polls that leave the request, each with its result: every poll of a run but its last. */
-  leaving: readonly string[];
   /** The history's replayable thinking blocks, in order, as the wire carries them. */
   thinking: readonly WireBlock[];
   /** The stage's input, as the driver built it. */
@@ -1039,12 +1036,12 @@ function noProgressCalls(plan: Plan): ReadonlyMap<string, number> {
 }
 
 /**
- * The poll runs: a poll is an assistant row of the request that holds only a no-progress
- * `task_await` call, with its tool row right after it, and a run is polls of one task next to each
- * other in the request, whatever the stage removed between them in the history. Each run keeps only
- * its last poll and its result (decision PT-L7). Returns the calls of the polls that leave.
+ * The poll runs, for the states a history reaches: a poll is an assistant row of the request that
+ * holds only a no-progress `task_await` call, with its tool row right after it, and a run is polls
+ * of one task next to each other in the request, whatever the stage removed between them in the
+ * history. Returns the calls of the polls another poll of their run follows (each stays).
  */
-function leavingPolls(rows: readonly KeptRow[], calls: ReadonlyMap<string, number>): string[] {
+function repeatedPolls(rows: readonly KeptRow[], calls: ReadonlyMap<string, number>): string[] {
   const pollAt = (index: number) => {
     const row = rows[index];
     if (row?.role !== "assistant" || row.blocks.length !== 1) return undefined;
@@ -1059,15 +1056,6 @@ function leavingPolls(rows: readonly KeptRow[], calls: ReadonlyMap<string, numbe
   });
 }
 
-/** `rows` without the poll pairs whose call is in `leaving`. */
-const withoutPolls = (rows: readonly KeptRow[], leaving: ReadonlySet<string>): KeptRow[] =>
-  rows.filter(
-    (row) =>
-      !(
-        row.role === "assistant" && row.blocks.some((b) => b.type === "call" && leaving.has(b.id))
-      ) && !(row.role === "tool" && row.results.some((id) => leaving.has(id)))
-  );
-
 function wireThinking(block: ThinkingBlock): WireBlock {
   return block.kind === "redacted"
     ? { type: "redacted_thinking", data: `RD-${block.n}` }
@@ -1080,15 +1068,15 @@ function keptRows(plan: Plan): (KeptRow | undefined)[] {
   return plan.rows.map((row, index) => keptRow(row, index, plan, answered));
 }
 
-/** The rows the stage sends, user rows merged, before poll runs lose their polls and manual thinking moves a block. */
-function sentRows(plan: Plan): { rows: KeptRow[]; leaving: string[] } {
-  const kept = keptRows(plan).filter((row): row is KeptRow => row !== undefined);
-  // Polls leave in pairs and each run keeps its last, so no user rows meet where polls left.
-  return { rows: mergeUserRows(kept), leaving: leavingPolls(kept, noProgressCalls(plan)) };
-}
+/** The rows the stage keeps, in order, before user rows merge. */
+const requestRows = (plan: Plan): KeptRow[] =>
+  keptRows(plan).filter((row): row is KeptRow => row !== undefined);
+
+/** The rows the stage sends, user rows merged, before manual thinking moves a block. */
+const sentRows = (plan: Plan): KeptRow[] => mergeUserRows(requestRows(plan));
 
 function model(plan: Plan): Expected {
-  const { rows: merged, leaving } = sentRows(plan);
+  const merged = sentRows(plan);
   const thinking = plan.rows.flatMap((row) =>
     row.role === "assistant"
       ? row.blocks.flatMap((block) =>
@@ -1098,7 +1086,6 @@ function model(plan: Plan): Expected {
   );
   return {
     rows: plan.config === "anthropic manual" ? startOpenTurnWithThinking(merged) : merged,
-    leaving,
     thinking,
     input: JSON.stringify(inputOf(plan)),
   };
@@ -1367,15 +1354,6 @@ function wireOrThrew(
   return { wire: wire.returned };
 }
 
-/**
- * The model's rows minus the leaving polls the wire left out: which polls of a run leave is the
- * poll law's to judge, so the other laws accept each of them sent or left out, whole.
- */
-function rowsFor(plan: Plan, expected: Expected, wire: unknown): readonly KeptRow[] {
-  const sent = new Set(wireCalls(plan, wire));
-  return withoutPolls(expected.rows, new Set(expected.leaving.filter((poll) => !sent.has(poll))));
-}
-
 /** The wire's calls, in order: tool_use blocks (Anthropic) or function_call items (OpenAI). */
 function wireCalls(plan: Plan, wire: unknown): string[] {
   return isOpenAI(plan.config)
@@ -1406,7 +1384,7 @@ function checkToolCalls(
   const law = "tool calls answered in place";
   const broken = isOpenAI(plan.config) ? openaiPairing(result.wire) : anthropicPairing(result.wire);
   if (broken !== undefined) return violation(WIRE, broken, law);
-  const owed = rowsFor(plan, expected, result.wire).flatMap((row) =>
+  const owed = expected.rows.flatMap((row) =>
     row.role === "assistant"
       ? row.blocks.flatMap((block) => (block.type === "call" ? [block.id] : []))
       : []
@@ -1533,7 +1511,7 @@ function checkUserText(
 ): Verdict {
   const result = wireOrThrew(observations);
   if ("verdict" in result) return result.verdict;
-  const owed = rowsFor(plan, expected, result.wire).flatMap((row) =>
+  const owed = expected.rows.flatMap((row) =>
     row.role === "user" ? row.parts.map(userBlock) : []
   );
   return (
@@ -1598,7 +1576,7 @@ function checkOneMessage(
   const result = wireOrThrew(observations);
   if ("verdict" in result) return result.verdict;
   const law = "one response, one message";
-  const rows = rowsFor(plan, expected, result.wire);
+  const rows = expected.rows;
   if (isOpenAI(plan.config)) {
     const steps = (items: readonly WireItem[]) => items.filter((item) => item.type !== "user");
     return (
@@ -1646,7 +1624,7 @@ function wirePolls(plan: Plan, wire: unknown, polls: ReadonlySet<string>): PollE
   return entries.filter((entry) => polls.has(entry.id));
 }
 
-/** "a poll run keeps its last poll": the wire's `task_await` calls and results are the model's. */
+/** "every poll stays": the wire's `task_await` calls and results are the model's. */
 function checkPolls(plan: Plan, observations: readonly Observation[], expected: Expected): Verdict {
   const result = wireOrThrew(observations);
   if ("verdict" in result) return result.verdict;
@@ -1659,7 +1637,7 @@ function checkPolls(plan: Plan, observations: readonly Observation[], expected: 
         : []
     )
   );
-  const owed = withoutPolls(expected.rows, new Set(expected.leaving)).flatMap((row): PollEntry[] =>
+  const owed = expected.rows.flatMap((row): PollEntry[] =>
     row.role === "assistant"
       ? row.blocks.flatMap((block): PollEntry[] =>
           block.type === "call" && polls.has(block.id) ? [{ kind: "call", id: block.id }] : []
@@ -1671,7 +1649,7 @@ function checkPolls(plan: Plan, observations: readonly Observation[], expected: 
   return (
     differs(
       WIRE,
-      "a poll run keeps its last poll",
+      "every poll stays",
       wirePolls(plan, result.wire, polls),
       owed,
       "the task_await calls and results on the wire differ"
@@ -1752,7 +1730,7 @@ type State = (typeof ALL_STATES)[number];
 
 const isThinking = (block: Block): block is ThinkingBlock => block.type === "thinking";
 
-function reached(plan: Plan, expected: Expected): State[] {
+function reached(plan: Plan): State[] {
   const states = new Set<State>(plan.marks);
   plan.rows.forEach((row, index) => {
     if (row.role !== "tool" && row.asString) states.add("string content");
@@ -1778,8 +1756,8 @@ function reached(plan: Plan, expected: Expected): State[] {
       if (block.kind === "redacted") states.add("a redacted thinking block");
     }
   });
-  for (const state of pollStates(plan, expected)) states.add(state);
-  const sent = sentRows(plan).rows;
+  for (const state of pollStates(plan)) states.add(state);
+  const sent = sentRows(plan);
   const first = sent[openTurnStart(sent)];
   if (
     THINKING_ON.has(plan.config) &&
@@ -1805,11 +1783,11 @@ function reached(plan: Plan, expected: Expected): State[] {
 }
 
 /**
- * The poll states: a run that loses a poll, one whose polls meet only once the stage removed a
- * row or a part, and a pair shaped like a poll that is none (it reports progress, holds more than
+ * The poll states: a run of polls of one task, one whose polls meet only once the stage removed
+ * a row or a part, and a pair shaped like a poll that is none (it reports progress, holds more than
  * its call, or calls another tool) right before a poll of its task.
  */
-function pollStates(plan: Plan, expected: Expected): State[] {
+function pollStates(plan: Plan): State[] {
   const polled = new Map(
     plan.rows.flatMap((row) =>
       row.role === "tool"
@@ -1825,15 +1803,15 @@ function pollStates(plan: Plan, expected: Expected): State[] {
           (block): block is CallBlock => block.type === "call" && polled.has(block.id)
         )
       : undefined;
-  const leaving = new Set(expected.leaving);
+  const repeated = new Set(repeatedPolls(requestRows(plan), noProgressCalls(plan)));
   const states = new Set<State>();
-  if (leaving.size > 0) states.add("a run of no-progress task_await polls");
+  if (repeated.size > 0) states.add("a run of no-progress task_await polls");
   plan.rows.forEach((row, index) => {
     const call = pollCall(row);
     if (row.role !== "assistant" || call === undefined) return;
     const result = polled.get(call.id);
     const next = pollCall(plan.rows[index + 2]);
-    if (leaving.has(call.id) && (row.blocks.length > 1 || next === undefined)) {
+    if (repeated.has(call.id) && (row.blocks.length > 1 || next === undefined)) {
       states.add("a poll run across a removed row or part");
     }
     const lone =
@@ -1841,7 +1819,7 @@ function pollStates(plan: Plan, expected: Expected): State[] {
     const twin = next === undefined ? undefined : polled.get(next.id);
     if (
       !lone &&
-      !leaving.has(call.id) &&
+      !repeated.has(call.id) &&
       twin?.tool === result?.tool &&
       twin?.task === result?.task
     ) {
@@ -2331,6 +2309,17 @@ function withWire(
       );
 }
 
+/** The old coalescing, in part: the stage's output without its first task_await call and result. */
+function withoutFirstPoll(messages: ModelMessage[]): ModelMessage[] {
+  const index = messages.findIndex(
+    (message) =>
+      message.role === "assistant" &&
+      typeof message.content !== "string" &&
+      message.content.some((part) => part.type === "tool-call" && part.toolName === "task_await")
+  );
+  return index < 0 ? messages : messages.filter((_, at) => at !== index && at !== index + 1);
+}
+
 /** The old rebuild: one response cut after its first call, its results cut with it. */
 function splitAfterFirstCall(messages: RawMessage[]): RawMessage[] | undefined {
   const index = messages.findIndex(
@@ -2369,8 +2358,6 @@ const lastUserText = (messages: RawMessage[]): RawBlock | undefined =>
 // The laws.
 // ---------------------------------------------------------------------------------------------
 
-const POLL_LIMIT =
-  'Every poll of a run but its last leaves the request with its result: this law accepts each of them sent or left out, whole, and "a poll run keeps its last poll" judges which.';
 const CORRUPT_STATES: readonly State[] = [
   "a lost tool message",
   "a lost result",
@@ -2398,7 +2385,7 @@ oracleProperty({
   histories: histories([...CORRUPT_STATES]),
   resolve,
   model,
-  reached: (plan, _trace, expected) => reached(plan, expected),
+  reached: (plan) => reached(plan),
   driver: (plan, observe) => drive(plan, observe),
   check: (_plan, observations) => checkNoThrow(observations),
   calibrations: [
@@ -2422,12 +2409,12 @@ oracleProperty({
     statement:
       "For every history and config, every Anthropic tool_use is answered by a tool_result in the next message, every tool_result answers a tool_use of the message before it and comes before the message's other blocks, every OpenAI function_call has its function_call_output and every output names an earlier call, and the calls on the wire are exactly the calls answered in place: those whose result is in the tool message right after their step. A result anywhere else leaves the request, and so does its call.",
     authority: `Anthropic, ${TOOL_CALLS_DOC}: "Tool result blocks must immediately follow their corresponding tool use blocks in the message history", and "the tool_result blocks must come FIRST in the content array". OpenAI, ${FUNCTION_CALLING_DOC}: "When the model calls a function, you must execute it and return the result", and its output references "a specific model tool call". ${DECISION} (P-DQ3 A): calls and results pair by position.`,
-    limits: `${POLL_LIMIT} A call ID is used once (the rule for a repeated ID is assumed).`,
+    limits: "A call ID is used once (the rule for a repeated ID is assumed).",
   },
   histories: histories([...CORRUPT_STATES, "a run of no-progress task_await polls"]),
   resolve,
   model,
-  reached: (plan, _trace, expected) => reached(plan, expected),
+  reached: (plan) => reached(plan),
   driver: (plan, observe) => drive(plan, observe),
   check: checkToolCalls,
   calibrations: [
@@ -2469,7 +2456,7 @@ oracleProperty({
   ]),
   resolve,
   model,
-  reached: (plan, _trace, expected) => reached(plan, expected),
+  reached: (plan) => reached(plan),
   driver: (plan, observe) => drive(plan, observe),
   check: (plan, observations) => checkNoEmptyBlock(plan, observations),
   calibrations: [
@@ -2509,7 +2496,7 @@ oracleProperty({
   ]),
   resolve,
   model,
-  reached: (plan, _trace, expected) => reached(plan, expected),
+  reached: (plan) => reached(plan),
   driver: (plan, observe) => drive(plan, observe),
   check: checkUserText,
   calibrations: [
@@ -2565,7 +2552,7 @@ oracleProperty({
   ]),
   resolve,
   model,
-  reached: (plan, _trace, expected) => reached(plan, expected),
+  reached: (plan) => reached(plan),
   driver: (plan, observe) => drive(plan, observe),
   check: checkThinking,
   calibrations: [
@@ -2597,7 +2584,8 @@ oracleProperty({
     statement:
       "For every history and config, each step (one model message per response, its tool message right after it) reaches the request as the SDK sent it within its turn: one assistant message, its blocks in their order, and its tool results first in the next message, minus what the stage removes (whitespace-only text, reasoning the provider cannot replay, calls not answered in place, every reasoning part when stripping, and reasoning-only messages for OpenAI and for Anthropic with thinking off). With manual thinking alone, the open turn's first assistant message (the first after the last user message that no tool result joins) has its thinking blocks moved to its front, their order kept.",
     authority: `${TOOL_CALLS_DOC}: "add the response's content unchanged as an assistant message". ${THINKING_DOC}: thinking blocks go back "complete and unmodified"; "A tool-use loop is one assistant turn"; "In extended (manual) mode, the API additionally enforces that the final assistant turn of a thinking-enabled request starts with a thinking block. Adaptive mode relaxes this"; thinking is toggled between turns, so a finished turn need not start with thinking. ${EXTENDED_THINKING_DOC}: manual mode adds that one requirement. promptCachePrefix.inTurnVsRebuild.test.ts: the rebuild sends the bytes the turn sent. ${DECISION}: P-DQ1 A (replay each response unchanged), P-DQ2 A (manual thinking only, the open turn's first message only, no placeholder), P-DQ4 A (reasoning-only messages).`,
-    limits: `A row persisted without step boundaries (stepStartPartIndices) is split before conversion (insertStepStartPartsForSdk), outside this stage. ${POLL_LIMIT} Reasoning-only messages of other providers are not judged.`,
+    limits:
+      "A row persisted without step boundaries (stepStartPartIndices) is split before conversion (insertStepStartPartsForSdk), outside this stage. Reasoning-only messages of other providers are not judged.",
   },
   histories: {
     ...histories(
@@ -2614,7 +2602,7 @@ oracleProperty({
   },
   resolve,
   model,
-  reached: (plan, _trace, expected) => reached(plan, expected),
+  reached: (plan) => reached(plan),
   driver: (plan, observe) => drive(plan, observe),
   check: checkOneMessage,
   calibrations: [
@@ -2628,7 +2616,7 @@ oracleProperty({
 });
 
 oracleProperty({
-  id: "provider-request-poll-run-keeps-its-last-poll",
+  id: "provider-request-every-poll-stays",
   owns: [
     "src/browser/utils/messages/modelMessageTransform.ts#transformModelMessages",
     "src/node/services/messagePipeline.ts#sanitizeAssistantModelMessages",
@@ -2636,8 +2624,8 @@ oracleProperty({
   ],
   law: {
     statement:
-      "For every history and config, each run of identical no-progress task_await polls keeps exactly its last poll and that poll's result in the request. A poll is an assistant message that holds only a task_await call, answered by a result in which every task still waits (queued, starting, running or awaiting its report) with no output; a run is polls of one input next to each other in the request, including polls that meet only once the stage removed what lay between them. Every other task_await call and result stays.",
-    authority: `${DECISION_2} (PT-L7). modelMessageTransform.ts, coalesceConsecutiveNoProgressTaskAwaitPairs: "A poll pair leaves when the next pair is the same no-progress poll (same input), so each run keeps only its last pair", because such polls "add near-duplicate tool messages to provider context". toolDefinitions.ts, TaskAwaitToolActiveResultSchema: the statuses of a task that has not reported, and its optional output.`,
+      "For every history and config, every task_await call and result the stage keeps reaches the request as the history holds it, in order, runs of identical no-progress polls included: a run keeps every poll and every result. A poll is an assistant message that holds only a task_await call, answered by a result in which every task still waits (queued, starting, running or awaiting its report) with no output; a run is polls of one input next to each other in the request, including polls that meet only once the stage removed what lay between them.",
+    authority: `${DECISION_3} (Option A for class 3 of requestPrefixParity.oracle.ts): every poll stays as sent; the request no longer coalesces no-progress task_await polls. Within a turn the AI SDK sends each step's call and result to the next step, so the next turn's rebuild must send them too, or the prompt cache misses from the first poll on (L1 of requestPrefixParity.oracle.ts; promptCachePrefix.inTurnVsRebuild.test.ts, "no-progress task_await polls"). toolDefinitions.ts, TaskAwaitToolActiveResultSchema: the statuses of a task that has not reported, and its optional output.`,
     limits:
       "A call ID is used once. The active status `backgrounded` (TaskAwaitToolActiveResultSchema) is not generated.",
   },
@@ -2648,15 +2636,16 @@ oracleProperty({
   ]),
   resolve,
   model,
-  reached: (plan, _trace, expected) => reached(plan, expected),
+  reached: (plan) => reached(plan),
   driver: (plan, observe) => drive(plan, observe),
   check: checkPolls,
   calibrations: [
     {
-      name: "the request keeps every poll of the run",
-      law: "a poll run keeps its last poll",
+      name: "the request drops the first poll of a run",
+      law: "every poll stays",
       history: { constructed: "a run of three no-progress task_await polls" },
-      driver: (plan, observe) => drive(plan, observe, sanitizeAssistantModelMessages),
+      driver: (plan, observe) =>
+        drive(plan, observe, (messages, config) => withoutFirstPoll(stage(messages, config))),
     },
   ],
 });
@@ -2681,7 +2670,7 @@ oracleProperty({
   ]),
   resolve,
   model,
-  reached: (plan, _trace, expected) => reached(plan, expected),
+  reached: (plan) => reached(plan),
   driver: (plan, observe) => drive(plan, observe),
   check: (plan, observations) => checkAssistantText(plan, observations),
   calibrations: [
@@ -2710,7 +2699,7 @@ oracleProperty({
   histories: histories(["a thinking block streamed in parts", "string content"]),
   resolve,
   model,
-  reached: (plan, _trace, expected) => reached(plan, expected),
+  reached: (plan) => reached(plan),
   driver: (plan, observe) => drive(plan, observe),
   check: (_plan, observations, expected) => checkInput(observations, expected),
   calibrations: [

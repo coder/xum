@@ -2,10 +2,14 @@ import { z } from "zod";
 import type { MuxMessage, MuxMessageMetadata } from "@/common/types/message";
 import { isDurableContextBoundaryMarker } from "./compactionBoundary";
 
-export function getHistoryItemId(message: MuxMessage): string {
+/** The row's historySequence when it is one HistoryService writes: a safe non-negative integer. */
+export function persistedHistorySequence(message: MuxMessage): number | undefined {
   const sequence = message.metadata?.historySequence;
-  // eslint-disable-next-line @typescript-eslint/no-non-null-assertion -- legacy site from before the ban; remove when touching this line
-  return Number.isSafeInteger(sequence) && sequence! >= 0 ? String(sequence) : `m:${message.id}`;
+  return sequence != null && Number.isSafeInteger(sequence) && sequence >= 0 ? sequence : undefined;
+}
+export function getHistoryItemId(message: MuxMessage): string {
+  const sequence = persistedHistorySequence(message);
+  return sequence === undefined ? `m:${message.id}` : String(sequence);
 }
 /** Rows session_history never returns, so no prompt may advertise their item IDs. */
 export function isHiddenFromSessionHistory(message: MuxMessage): boolean {

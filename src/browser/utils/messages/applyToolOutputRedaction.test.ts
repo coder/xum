@@ -107,7 +107,10 @@ describe("applyToolOutputRedaction", () => {
     expect("workflowRun" in part).toBe(false);
   });
 
-  it("scrubs legacy image tool payloads before replaying history to providers", () => {
+  // The removed image tools' toModelOutput sent their result without thumbnails and the resolved
+  // source path, so their own result replays that way. code_execution has no toModelOutput: its
+  // copy of a nested call's result went out whole and replays whole (requestPrefixParity.oracle.ts).
+  it("scrubs a removed image tool's own result and keeps another tool's copy as sent", () => {
     const imageResult = {
       success: true,
       model: "openai:gpt-image-2",
@@ -174,22 +177,7 @@ describe("applyToolOutputRedaction", () => {
 
     expect(part.output).toEqual({
       success: true,
-      toolCalls: [
-        {
-          toolName: "image_generate",
-          result: {
-            success: true,
-            model: "openai:gpt-image-2",
-            prompt: "square",
-            requestedCount: 1,
-            source: {
-              path: "/tmp/source.png",
-              sizeBytes: 100,
-            },
-            images: [{ path: "/tmp/image.png", filename: "image.png", mediaType: "image/png" }],
-          },
-        },
-      ],
+      toolCalls: [{ toolName: "image_generate", result: imageResult }],
     });
     expect(part.nestedCalls?.[0]?.output).toEqual({
       success: true,

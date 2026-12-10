@@ -4,6 +4,7 @@ import {
   transformModelMessages,
   validateAnthropicCompliance,
   addInterruptedSentinel,
+  agentTransitionNote,
   injectAgentTransition,
   filterEmptyAssistantMessages,
   injectPostCompactionAttachments,
@@ -11,7 +12,7 @@ import {
   coalesceAssistantParts,
 } from "./modelMessageTransform";
 import { MAX_POST_COMPACTION_INJECTION_CHARS } from "@/common/constants/attachments";
-import type { MuxMessage } from "@/common/types/message";
+import type { AgentTransitionRecord, MuxMessage } from "@/common/types/message";
 
 describe("modelMessageTransform", () => {
   describe("transformModelMessages", () => {
@@ -178,7 +179,9 @@ describe("modelMessageTransform", () => {
       ]);
     });
 
-    it("coalesces 3 consecutive identical no-progress task_await pairs into 1 (keep last pair)", () => {
+    it("keeps every no-progress task_await poll the turn sent", () => {
+      // The turn's steps sent each poll, so the next request repeats each one (prompt-cache
+      // prefix): decision by Thomas Kosiewski, 2026-12-08.
       const input = { task_ids: ["task1"], timeout_secs: 10 };
 
       const assistantMsg1: AssistantModelMessage = {
@@ -243,123 +246,14 @@ describe("modelMessageTransform", () => {
         "anthropic"
       );
 
-      expect(result).toEqual([assistantMsg3, toolMsg3]);
-    });
-
-    it("does not coalesce task_await polls when a later poll returns progress", () => {
-      const input = { task_ids: ["task1"], timeout_secs: 10 };
-
-      const assistantMsg1: AssistantModelMessage = {
-        role: "assistant",
-        content: [{ type: "tool-call", toolCallId: "call1", toolName: "task_await", input }],
-      };
-      const toolMsg1: ToolModelMessage = {
-        role: "tool",
-        content: [
-          {
-            type: "tool-result",
-            toolCallId: "call1",
-            toolName: "task_await",
-            output: {
-              type: "json",
-              value: { results: [{ status: "running", taskId: "task1" }] },
-            },
-          },
-        ],
-      };
-
-      const assistantMsg2: AssistantModelMessage = {
-        role: "assistant",
-        content: [{ type: "tool-call", toolCallId: "call2", toolName: "task_await", input }],
-      };
-      const toolMsg2: ToolModelMessage = {
-        role: "tool",
-        content: [
-          {
-            type: "tool-result",
-            toolCallId: "call2",
-            toolName: "task_await",
-            output: {
-              type: "json",
-              value: { results: [{ status: "running", taskId: "task1" }] },
-            },
-          },
-        ],
-      };
-
-      // Progress: output is non-empty.
-      const assistantMsg3: AssistantModelMessage = {
-        role: "assistant",
-        content: [{ type: "tool-call", toolCallId: "call3", toolName: "task_await", input }],
-      };
-      const toolMsg3: ToolModelMessage = {
-        role: "tool",
-        content: [
-          {
-            type: "tool-result",
-            toolCallId: "call3",
-            toolName: "task_await",
-            output: {
-              type: "json",
-              value: { results: [{ status: "running", taskId: "task1", output: "new output" }] },
-            },
-          },
-        ],
-      };
-
-      const result = transformModelMessages(
-        [assistantMsg1, toolMsg1, assistantMsg2, toolMsg2, assistantMsg3, toolMsg3],
-        "anthropic"
-      );
-
-      // The no-progress polls are coalesced, but the progress poll must remain.
-      expect(result).toEqual([assistantMsg2, toolMsg2, assistantMsg3, toolMsg3]);
-    });
-
-    it("preserves Anthropic tool_use/tool_result adjacency after coalescing task_await polls", () => {
-      const input = { task_ids: ["task1"], timeout_secs: 10 };
-
-      const messages: ModelMessage[] = [
-        {
-          role: "assistant",
-          content: [{ type: "tool-call", toolCallId: "call1", toolName: "task_await", input }],
-        },
-        {
-          role: "tool",
-          content: [
-            {
-              type: "tool-result",
-              toolCallId: "call1",
-              toolName: "task_await",
-              output: {
-                type: "json",
-                value: { results: [{ status: "running", taskId: "task1" }] },
-              },
-            },
-          ],
-        },
-        {
-          role: "assistant",
-          content: [{ type: "tool-call", toolCallId: "call2", toolName: "task_await", input }],
-        },
-        {
-          role: "tool",
-          content: [
-            {
-              type: "tool-result",
-              toolCallId: "call2",
-              toolName: "task_await",
-              output: {
-                type: "json",
-                value: { results: [{ status: "running", taskId: "task1" }] },
-              },
-            },
-          ],
-        },
-      ];
-
-      const result = transformModelMessages(messages, "anthropic");
-      expect(validateAnthropicCompliance(result).valid).toBe(true);
+      expect(result).toEqual([
+        assistantMsg1,
+        toolMsg1,
+        assistantMsg2,
+        toolMsg2,
+        assistantMsg3,
+        toolMsg3,
+      ]);
     });
   });
 
@@ -1306,6 +1200,138 @@ describe("keepSendableParts", () => {
 });
 
 describe("injectAgentTransition", () => {
+  /**
+   * The rows a request under `agentId` sends, with its own note (agentTransitionNote) after its
+   * newest row, as messagePipeline puts it there.
+   */
+  const injectFor = (
+    messages: MuxMessage[],
+    agentId?: string,
+    toolNames?: string[],
+    planContent?: string,
+    planFilePath?: string
+  ) => {
+    const text = agentTransitionNote(messages, agentId, toolNames, planContent, planFilePath);
+    const rowId = messages.at(-1)?.id;
+    return injectAgentTransition(
+      messages,
+      text === undefined || rowId === undefined || agentId === undefined
+        ? undefined
+        : { rowId, record: { agentId, text } }
+    );
+  };
+  const row = (id: string, role: "user" | "assistant", metadata: MuxMessage["metadata"] = {}) => {
+    const message: MuxMessage = { id, role, parts: [{ type: "text", text: id }], metadata };
+    return message;
+  };
+  const ids = (messages: MuxMessage[]) =>
+    messages.map((message) =>
+      message.metadata?.synthetic === true && message.parts[0]?.type === "text"
+        ? `note: ${message.parts[0].text}`
+        : message.id
+    );
+
+  it("puts each recorded note back right after its row and after that row's [CONTINUE]", () => {
+    const messages = addInterruptedSentinel([
+      row("user-1", "user"),
+      row("plan-reply", "assistant", { agentId: "plan" }),
+      row("user-2", "user", { agentTransition: [{ agentId: "exec", text: "to exec" }] }),
+      row("partial", "assistant", {
+        agentId: "exec",
+        partial: true,
+        agentTransition: [
+          { agentId: "plan", text: "to plan" },
+          { agentId: "exec", text: "back to exec" },
+        ],
+      }),
+    ]);
+
+    expect(ids(injectFor(messages, "exec"))).toEqual([
+      "user-1",
+      "plan-reply",
+      "user-2",
+      "note: to exec",
+      "partial",
+      "note: [CONTINUE]",
+      "note: to plan",
+      "note: back to exec",
+    ]);
+  });
+
+  it("puts a new note right after the newest row, and switches from the agent a note left", () => {
+    // A turn under exec left no reply row; its note, recorded on its user row, switched to exec.
+    const messages = [
+      row("user-1", "user"),
+      row("plan-reply", "assistant", { agentId: "plan" }),
+      row("user-2", "user", { agentTransition: [{ agentId: "exec", text: "to exec" }] }),
+      row("user-3", "user"),
+    ];
+
+    expect(ids(injectFor(messages, "plan"))).toEqual([
+      "user-1",
+      "plan-reply",
+      "user-2",
+      "note: to exec",
+      "user-3",
+      "note: [Agent switched from exec to plan. Follow plan agent instructions.]",
+    ]);
+    expect(injectFor(messages, "exec")).toEqual(injectAgentTransition(messages));
+  });
+
+  it("puts a switch turn's note right before the user row its send wrote, the user's text last", () => {
+    // user-2's send switched to exec (recorded before it); a resume under plan followed exec's
+    // partial reply (recorded after it); user-3's send switches back to exec.
+    const messages = addInterruptedSentinel([
+      row("user-1", "user"),
+      row("plan-reply", "assistant", { agentId: "plan" }),
+      row("user-2", "user", {
+        agentTransition: [{ agentId: "exec", text: "to exec", before: true }],
+      }),
+      row("partial", "assistant", {
+        agentId: "exec",
+        partial: true,
+        agentTransition: [{ agentId: "plan", text: "to plan" }],
+      }),
+      row("user-3", "user"),
+    ]);
+
+    expect(
+      ids(
+        injectAgentTransition(messages, {
+          rowId: "user-3",
+          record: { agentId: "exec", text: "back to exec", before: true },
+        })
+      )
+    ).toEqual([
+      "user-1",
+      "plan-reply",
+      "note: to exec",
+      "user-2",
+      "partial",
+      "note: to plan",
+      "note: back to exec",
+      "user-3",
+    ]);
+  });
+
+  it("sends no note before any reply or on an assistant-last request, and skips a corrupt record", () => {
+    const beforeReply = [row("user-1", "user"), row("user-2", "user")];
+    expect(injectFor(beforeReply, "exec")).toEqual(beforeReply);
+
+    const corrupt = [
+      row("user-1", "user"),
+      row("plan-reply", "assistant", { agentId: "plan" }),
+      row("user-2", "user", {
+        agentTransition: [42, { agentId: "exec" }] as unknown as AgentTransitionRecord[],
+      }),
+      row("exec-reply", "assistant", {
+        agentId: "exec",
+        agentTransition: "sent note" as unknown as AgentTransitionRecord[],
+      }),
+    ];
+    expect(injectFor(corrupt, "plan")).toEqual(corrupt);
+  });
+
   it("should inject transition message when agent changes", () => {
     const messages: MuxMessage[] = [
       {
@@ -1328,15 +1354,15 @@ describe("injectAgentTransition", () => {
       },
     ];
 
-    const result = injectAgentTransition(messages, "exec");
+    const result = injectFor(messages, "exec");
 
-    // Should have 4 messages: user, assistant, agent-transition, user
+    // Should have 4 messages: user, assistant, user, agent-transition
     expect(result.length).toBe(4);
 
-    // Third message should be agent transition
-    expect(result[2].role).toBe("user");
-    expect(result[2].metadata?.synthetic).toBe(true);
-    expect(result[2].parts[0]).toMatchObject({
+    // The newest row is followed by the agent transition
+    expect(result[3].role).toBe("user");
+    expect(result[3].metadata?.synthetic).toBe(true);
+    expect(result[3].parts[0]).toMatchObject({
       type: "text",
       text: "[Agent switched from plan to exec. Follow exec agent instructions.]",
     });
@@ -1344,10 +1370,10 @@ describe("injectAgentTransition", () => {
     // Original messages should be preserved
     expect(result[0]).toEqual(messages[0]);
     expect(result[1]).toEqual(messages[1]);
-    expect(result[3]).toEqual(messages[2]); // Last user message shifted
+    expect(result[2]).toEqual(messages[2]);
   });
 
-  it("injects the transition before the user prompt, not before a trailing Token Budget warning", () => {
+  it("injects the transition after the newest row, a trailing Token Budget warning included", () => {
     const messages: MuxMessage[] = [
       {
         id: "assistant-1",
@@ -1379,15 +1405,17 @@ describe("injectAgentTransition", () => {
       },
     ];
 
-    const result = injectAgentTransition(messages, "exec");
+    const result = injectFor(messages, "exec");
 
     expect(result.map((message) => message.id)).toEqual([
       "assistant-1",
-      result[1].id,
       "user-1",
       "warning-1",
+      result[3].id,
     ]);
-    expect(result[1].metadata?.synthetic).toBe(true);
+    expect(result[3].parts[0]).toMatchObject({
+      text: "[Agent switched from plan to exec. Follow exec agent instructions.]",
+    });
   });
 
   it("should not inject transition when agent is the same", () => {
@@ -1412,7 +1440,7 @@ describe("injectAgentTransition", () => {
       },
     ];
 
-    const result = injectAgentTransition(messages, "plan");
+    const result = injectFor(messages, "plan");
 
     // Should be unchanged
     expect(result.length).toBe(3);
@@ -1429,7 +1457,7 @@ describe("injectAgentTransition", () => {
       },
     ];
 
-    const result = injectAgentTransition(messages, "exec");
+    const result = injectFor(messages, "exec");
 
     // Should be unchanged (no assistant message to compare)
     expect(result.length).toBe(1);
@@ -1458,7 +1486,7 @@ describe("injectAgentTransition", () => {
       },
     ];
 
-    const result = injectAgentTransition(messages, undefined);
+    const result = injectFor(messages, undefined);
 
     // Should be unchanged
     expect(result.length).toBe(3);
@@ -1475,7 +1503,7 @@ describe("injectAgentTransition", () => {
       },
     ];
 
-    const result = injectAgentTransition(messages, "exec");
+    const result = injectFor(messages, "exec");
 
     // Should be unchanged (no user message to inject before)
     expect(result.length).toBe(1);
@@ -1505,15 +1533,15 @@ describe("injectAgentTransition", () => {
     ];
 
     const toolNames = ["file_read", "bash", "file_edit_replace_string", "web_search"];
-    const result = injectAgentTransition(messages, "exec", toolNames);
+    const result = injectFor(messages, "exec", toolNames);
 
-    // Should have 4 messages: user, assistant, agent-transition, user
+    // Should have 4 messages: user, assistant, user, agent-transition
     expect(result.length).toBe(4);
 
-    // Third message should be agent transition with tool names
-    expect(result[2].role).toBe("user");
-    expect(result[2].metadata?.synthetic).toBe(true);
-    expect(result[2].parts[0]).toMatchObject({
+    // The newest row is followed by the agent transition with tool names
+    expect(result[3].role).toBe("user");
+    expect(result[3].metadata?.synthetic).toBe(true);
+    expect(result[3].parts[0]).toMatchObject({
       type: "text",
       text: "[Agent switched from plan to exec. Follow exec agent instructions. Available tools: file_read, bash, file_edit_replace_string, web_search.]",
     });
@@ -1541,11 +1569,11 @@ describe("injectAgentTransition", () => {
       },
     ];
 
-    const result = injectAgentTransition(messages, "exec");
+    const result = injectFor(messages, "exec");
 
     // Should have 4 messages with transition, but no tool info
     expect(result.length).toBe(4);
-    expect(result[2].parts[0]).toMatchObject({
+    expect(result[3].parts[0]).toMatchObject({
       type: "text",
       text: "[Agent switched from plan to exec. Follow exec agent instructions.]",
     });
@@ -1573,11 +1601,11 @@ describe("injectAgentTransition", () => {
       },
     ];
 
-    const result = injectAgentTransition(messages, "exec", []);
+    const result = injectFor(messages, "exec", []);
 
     // Should have 4 messages with transition, but no tool info (empty array handled gracefully)
     expect(result.length).toBe(4);
-    expect(result[2].parts[0]).toMatchObject({
+    expect(result[3].parts[0]).toMatchObject({
       type: "text",
       text: "[Agent switched from plan to exec. Follow exec agent instructions.]",
     });
@@ -1607,10 +1635,10 @@ describe("injectAgentTransition", () => {
 
     const planContent = "# My Plan\n\n## Step 1\nDo something\n\n## Step 2\nDo more";
     const planFilePath = "~/.mux/plans/demo/ws-123.md";
-    const result = injectAgentTransition(messages, "exec", undefined, planContent, planFilePath);
+    const result = injectFor(messages, "exec", undefined, planContent, planFilePath);
 
     expect(result.length).toBe(4);
-    const transitionMessage = result[2];
+    const transitionMessage = result[3];
     expect(transitionMessage.role).toBe("user");
     expect(transitionMessage.metadata?.synthetic).toBe(true);
 
@@ -1651,10 +1679,10 @@ describe("injectAgentTransition", () => {
     ];
 
     const planContent = "# Old Plan\n\nSome content";
-    const result = injectAgentTransition(messages, "plan", undefined, planContent);
+    const result = injectFor(messages, "plan", undefined, planContent);
 
     expect(result.length).toBe(4);
-    const transitionMessage = result[2];
+    const transitionMessage = result[3];
     const textPart = transitionMessage.parts[0];
     if (textPart.type === "text") {
       expect(textPart.text).toBe(
@@ -1686,10 +1714,10 @@ describe("injectAgentTransition", () => {
       },
     ];
 
-    const result = injectAgentTransition(messages, "exec", undefined, undefined);
+    const result = injectFor(messages, "exec", undefined, undefined);
 
     expect(result.length).toBe(4);
-    const transitionMessage = result[2];
+    const transitionMessage = result[3];
     const textPart = transitionMessage.parts[0];
     if (textPart.type === "text") {
       expect(textPart.text).toBe(
@@ -1723,10 +1751,10 @@ describe("injectAgentTransition", () => {
 
     const toolNames = ["file_read", "bash"];
     const planContent = "# Plan\n\nDo stuff";
-    const result = injectAgentTransition(messages, "exec", toolNames, planContent);
+    const result = injectFor(messages, "exec", toolNames, planContent);
 
     expect(result.length).toBe(4);
-    const textPart = result[2].parts[0];
+    const textPart = result[3].parts[0];
     if (textPart.type === "text") {
       expect(textPart.text).toContain("Available tools: file_read, bash.]");
       expect(textPart.text).toContain("<plan>");
@@ -1839,7 +1867,7 @@ describe("filterEmptyAssistantMessages", () => {
     expect(result2[0].id).toBe("assistant-1");
   });
 
-  it("should filter out assistant messages with only incomplete tool calls (input-available)", () => {
+  it("keeps an assistant message of calls a Stop left running (input-available)", () => {
     const messages: MuxMessage[] = [
       {
         id: "user-1",
@@ -1869,10 +1897,10 @@ describe("filterEmptyAssistantMessages", () => {
       },
     ];
 
-    // Incomplete tool calls are dropped by convertToModelMessages(ignoreIncompleteToolCalls: true),
-    // so we must treat them as empty here to avoid generating an invalid request.
+    // The request answers each running call as interrupted (answerInterruptedToolCalls), so the
+    // row has content to send.
     const result = filterEmptyAssistantMessages(messages, false);
-    expect(result.map((m) => m.id)).toEqual(["user-1", "user-2"]);
+    expect(result.map((m) => m.id)).toEqual(["user-1", "assistant-1", "user-2"]);
   });
 
   it("should preserve assistant messages with completed tool calls (output-available)", () => {
@@ -1953,6 +1981,39 @@ describe("filterEmptyAssistantMessages", () => {
     expect(result2.length).toBe(2);
     expect(result2[1].id).toBe("assistant-1");
     expect(result2[1].metadata?.partial).toBe(true);
+  });
+
+  it("keeps the agent switch notes of a row it drops, after the notes of the row before it", () => {
+    // A resume under exec followed a plan Stop in thinking alone, so its note is recorded on the
+    // partial row; a request with thinking off drops that row but still sends the note.
+    const toPlan = { agentId: "plan", text: "[Agent switched from exec to plan.]" };
+    const toExec = { agentId: "exec", text: "[Agent switched from plan to exec.]" };
+    const messages: MuxMessage[] = [
+      {
+        id: "user-1",
+        role: "user",
+        parts: [{ type: "text", text: "Start the job." }],
+        metadata: { timestamp: 1000, agentTransition: [toPlan] },
+      },
+      {
+        id: "assistant-1",
+        role: "assistant",
+        parts: [{ type: "reasoning", text: "Planning..." }],
+        metadata: { timestamp: 2000, partial: true, agentId: "plan", agentTransition: [toExec] },
+      },
+    ];
+
+    const result = filterEmptyAssistantMessages(messages, false);
+
+    expect(result.map((message) => message.id)).toEqual(["user-1"]);
+    expect(result[0].metadata?.agentTransition).toEqual([toPlan, toExec]);
+    expect(injectAgentTransition(result).map((message) => message.id)).toEqual([
+      "user-1",
+      "agent-transition-user-1-0",
+      "agent-transition-user-1-1",
+    ]);
+    // Request-only: the history row keeps its own record.
+    expect(messages[0].metadata?.agentTransition).toEqual([toPlan]);
   });
 });
 

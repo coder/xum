@@ -183,8 +183,10 @@ describe("message.send outcomes", () => {
     expect(second?.metadata?.pluginHookContext).toBeUndefined();
     // Every system-prompt input of the request is byte-equal with and without hook context
     // (the cached prefix stays stable). Only the messages differ.
+    // turnUserRowId names each turn's own user row (where the agent switch note anchors), so it
+    // differs per turn by design and is not a system-prompt input.
     const withoutMessages = (request: StreamMessageOptions | undefined) =>
-      JSON.stringify({ ...request, messages: undefined });
+      JSON.stringify({ ...request, messages: undefined, turnUserRowId: undefined });
     expect(streamed).toHaveLength(2);
     expect(withoutMessages(streamed[1])).toBe(withoutMessages(streamed[0]));
     expect(streamed[0]?.additionalSystemInstructions).toBe("Scratchpad.");

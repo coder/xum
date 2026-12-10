@@ -1,5 +1,9 @@
 import type { AssistantModelMessage, ModelMessage, ToolModelMessage, ToolResultPart } from "ai";
 import { sanitizeUnknownForProviderOutput } from "@/common/utils/providerOutputSanitization";
+import {
+  TOOL_PAYLOAD_DEPTH_REJECTION,
+  valueExceedsDepth,
+} from "@/common/utils/tools/toolPayloadDepth";
 import { getToolOutputUiOnly, stripToolOutputUiOnly } from "@/common/utils/tools/toolOutputUiOnly";
 import { stripWorkflowRunRecordForModel } from "@/common/utils/workflowRunMessages";
 
@@ -8,11 +12,19 @@ type ToolResultOutput = ToolResultPart["output"];
 /**
  * Same sanitizer as applyToolOutputRedaction, on the same input: the tool's output value. The
  * rebuild sanitizes the raw output and the SDK wraps it afterwards, so unwrap { type, value }
- * here before sanitizing (the sanitizer's depth limit counts the wrapper otherwise).
+ * here before sanitizing (the sanitizer's depth limit counts the wrapper otherwise). An MCP
+ * result is sanitized after its conversion on both paths (prepareMcpReplay calls this).
  */
-function sanitizeToolResultOutput(output: unknown): unknown {
+export function sanitizeToolResultOutput(output: unknown): unknown {
   if (typeof output !== "object" || output === null || !("value" in output)) {
     return output;
+  }
+  // The sanitizer has no depth cap (#8309), but every read of the row replaces a payload past
+  // MAX_TOOL_PAYLOAD_JSON_DEPTH with the rejection text (boundToolPayloadDepth), and the row
+  // keeps that text (persistableToolOutput). The in-turn step sends it too, so the next turn
+  // repeats the step's bytes.
+  if (valueExceedsDepth(output.value)) {
+    return { type: "text", value: TOOL_PAYLOAD_DEPTH_REJECTION };
   }
   const value = sanitizeUnknownForProviderOutput(output.value);
   return value === output.value ? output : { ...output, value };

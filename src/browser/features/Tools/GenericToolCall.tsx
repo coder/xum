@@ -19,7 +19,7 @@ import { redactToolResultAttachmentsForDisplay } from "./Shared/toolResultDispla
 import { ToolResultImages, extractImagesFromToolResult } from "./Shared/ToolResultImages";
 import { MCPServerIdentityBadge } from "@/browser/components/MCPServerIdentity/MCPServerIdentityBadge";
 import { useMcpIcon } from "@/browser/hooks/useMcpIcon";
-import type { MCPToolCallDisplay } from "@/common/types/mcp";
+import type { MCPServerIdentity, MCPToolCallDisplay } from "@/common/types/mcp";
 import { mcpToolDisplayName } from "@/common/utils/mcp/mcpToolDisplayName";
 import { AppWindow, Braces } from "lucide-react";
 import { TooltipIfPresent } from "@/browser/components/Tooltip/Tooltip";
@@ -148,14 +148,32 @@ const McpAppToolDetails: React.FC<{
  * Own component so only branded rows subscribe to the API context and the
  * icon lookup; plain rows keep their exact previous render tree.
  */
-const McpServerBadge: React.FC<{ mcpServer: MCPToolCallDisplay }> = (props) => (
+const NamedMcpServerBadge: React.FC<{
+  mcpServer: MCPToolCallDisplay;
+  identity: MCPServerIdentity;
+}> = (props) => (
   <MCPServerIdentityBadge
     compact
     connection={props.mcpServer.connection}
-    identity={props.mcpServer.identity}
+    identity={props.identity}
     icon={useMcpIcon(props.mcpServer.iconRef)}
   />
 );
+
+/**
+ * The header's tool name. Display only: a plugin's stable installation ID stays in the
+ * model-facing name (dispatch, history, sticky expansion) but not in the readable label. Only the
+ * badge names the server, so a call without an identity keeps the whole name.
+ */
+function headerToolName(toolName: string, mcpServer: MCPToolCallDisplay | undefined): string {
+  return mcpServer?.identity ? mcpToolDisplayName(toolName, mcpServer.connection) : toolName;
+}
+
+/** A server that named no identity gets no badge; its calls still read as MCP calls. */
+const McpServerBadge: React.FC<{ mcpServer: MCPToolCallDisplay }> = (props) =>
+  props.mcpServer.identity ? (
+    <NamedMcpServerBadge mcpServer={props.mcpServer} identity={props.mcpServer.identity} />
+  ) : null;
 
 export const GenericToolCall: React.FC<GenericToolCallProps> = ({
   toolName,
@@ -234,10 +252,8 @@ export const GenericToolCall: React.FC<GenericToolCallProps> = ({
         {hasDetails && <ExpandIcon expanded={shouldShowDetails}>▶</ExpandIcon>}
         {mcpServer && <McpServerBadge mcpServer={mcpServer} />}
         {TOOL_NAME_TO_ICON[toolName] && <ToolIcon toolName={toolName} />}
-        {/* Display only: a plugin's stable installation ID stays in the model-facing
-            name (dispatch, history, sticky expansion) but not in the readable label. */}
         <ToolName className={appView ? "min-w-0 truncate" : undefined}>
-          {mcpServer ? mcpToolDisplayName(toolName, mcpServer.connection) : toolName}
+          {headerToolName(toolName, mcpServer)}
         </ToolName>
         <StatusIndicator status={status}>{getStatusDisplay(status)}</StatusIndicator>
         {appView && workspaceId && (

@@ -20,10 +20,8 @@
  *
  * No network: the fetch is local and scripted.
  *
- * The control and the fixed mechanisms are plain tests. Every other case is a repro wrapped in
- * expectReproFailure: it passes while the break still exists, at the pinned divergence index,
- * and fails with "repro passed" once a fix removes it. That makes the fix PR turn the repro into a plain test, so CI keeps each fixed
- * mechanism fixed.
+ * Every case is a plain test: each mechanism that broke the prefix was fixed, and its repro
+ * became the test that keeps it fixed.
  */
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { createAnthropic } from "@ai-sdk/anthropic";
@@ -42,7 +40,6 @@ import { createStreamManagerForTests } from "./streamManager.testHarness";
 import { ToolCallDisplayRegistry } from "./toolCallDisplayRegistry";
 import { withExecutionScope } from "./tools/withExecutionScope";
 import { createTestHistoryService } from "./testHistoryService";
-import { expectReproFailure } from "@/node/utils/repro.testHarness";
 import { assemblePromptPayload, formatMcpWarningSection } from "./turnContextAssembler";
 
 const WORKSPACE_ID = "prefix-ws";
@@ -417,18 +414,6 @@ function expectExtendsLastStep(lastStep: WireBody, sentFirst: WireBody, trigger:
   expect(firstPrefixDivergence(lastStep, nextFirst)).toBe(-1);
 }
 
-/**
- * Each repro below states the CORRECT contract and fails today at its target assertion, at the
- * first diverging index given here. expectReproFailure passes only on that exact mismatch, so a
- * repro broken elsewhere fails instead of passing. When a fix lands, the repro fails with "repro
- * passed": the fix PR unwraps it into a plain test.
- */
-const divergesAt = (index: number) => ({
-  matcher: "toBe",
-  expected: "-1",
-  received: String(index),
-});
-
 const ONE_PIXEL_PNG =
   "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==";
 
@@ -645,11 +630,10 @@ describe("prompt-cache prefix: next turn vs the previous turn's last step", () =
     });
   });
 
-  // modelMessageTransform.ts coalesceConsecutiveNoProgressTaskAwaitPairs keeps only the
-  // last of consecutive identical no-progress task_await polls. It runs in the rebuild
-  // (transformModelMessages) but not on in-turn steps (StreamManager transformStepMessages),
-  // so the polls the previous turn sent one by one vanish from the next turn's prefix.
-  // Only polls without a thinking block qualify (the pair's assistant must hold just the call).
+  // The rebuild coalesced consecutive identical no-progress task_await polls to the last one
+  // (transformModelMessages), but in-turn steps (StreamManager transformStepMessages) never did,
+  // so the polls the previous turn sent one by one vanished from the next turn's prefix. Every
+  // poll stays now (decision by Thomas Kosiewski, 2026-12-08).
   test("repeated no-progress task_await polls keep the prefix", async () => {
     const taskAwait = tool({
       description: "task_await tool",
@@ -661,18 +645,14 @@ describe("prompt-cache prefix: next turn vs the previous turn's last step", () =
       ...toolUseBlock(0, id, "task_await", { task_ids: ["t1"] }),
       ...finish("tool_use"),
     ];
-    await expectReproFailure(
-      () =>
-        expectNextTurnExtendsLastStep({
-          tools: { task_await: taskAwait, probe: plainTool("probe") },
-          firstTurn: [
-            poll("call-1"),
-            poll("call-2"),
-            [messageStart(), ...textBlock(0, "Still waiting."), ...finish("end_turn")],
-          ],
-        }),
-      divergesAt(1)
-    );
+    await expectNextTurnExtendsLastStep({
+      tools: { task_await: taskAwait, probe: plainTool("probe") },
+      firstTurn: [
+        poll("call-1"),
+        poll("call-2"),
+        [messageStart(), ...textBlock(0, "Still waiting."), ...finish("end_turn")],
+      ],
+    });
   });
 
   // StreamManager persists step boundaries only as `metadata.stepStartPartIndices`, and
@@ -701,22 +681,18 @@ describe("prompt-cache prefix: next turn vs the previous turn's last step", () =
   });
 
   // A thrown tool error reaches the in-turn step as an AI SDK tool-error
-  // (`is_error: true`, "Error: <message>"). StreamManager persists it as
-  // `{ success: false, error }`, which the rebuild replays as a normal JSON result.
+  // (`is_error: true`, "Error: <message>"). StreamManager persists the transcript's
+  // `{ success: false, error }` and the error text beside it, and the rebuild replays that text.
   test("a tool that throws replays the same error result", async () => {
     const failing = tool({
       description: "bash tool",
       inputSchema: z.object({ script: z.string() }),
       execute: (): Promise<{ success: boolean }> => Promise.reject(new Error("boom")),
     });
-    await expectReproFailure(
-      () =>
-        expectNextTurnExtendsLastStep({
-          tools: { bash: failing, probe: plainTool("probe") },
-          firstTurn: toolThenTextTurn("bash", "call-1"),
-        }),
-      divergesAt(2)
-    );
+    await expectNextTurnExtendsLastStep({
+      tools: { bash: failing, probe: plainTool("probe") },
+      firstTurn: toolThenTextTurn("bash", "call-1"),
+    });
   });
 
   // In-turn, StreamManager's transformStepMessages

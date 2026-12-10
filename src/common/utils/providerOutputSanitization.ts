@@ -127,7 +127,7 @@ function rewrite(char: string): string {
  * that keeps it: building it for a binary-like one cost 100 to 280 ns per character (#8309's
  * verification).
  */
-function sanitizeString(value: string): string {
+export function sanitizeString(value: string): string {
   if (!NEEDS_WORK.test(value)) return value;
   const text = value.replace(CSI_SEQUENCE, "");
   const counts = countUnsafe(text);

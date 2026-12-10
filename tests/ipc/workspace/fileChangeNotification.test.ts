@@ -43,6 +43,32 @@ if (runTests) {
 
 const describeIntegration = runTests ? describe : describe.skip;
 
+/** A provider message as the request's final debug dump (3_final_messages.json) holds it. */
+interface FinalMessage {
+  role: string;
+  content: string | { type: string; text?: string }[];
+}
+
+/**
+ * The text of the user block that carries the file change notice. The pipeline writes only the
+ * final provider messages to debug_obj (it reads no live state and logs nothing else), where a
+ * synthetic row is a user block like any other.
+ */
+function findFileChangeText(messages: FinalMessage[]): string | undefined {
+  for (const message of messages) {
+    if (message.role !== "user") continue;
+    const texts =
+      typeof message.content === "string"
+        ? [message.content]
+        : message.content.flatMap((part) =>
+            part.type === "text" && part.text != null ? [part.text] : []
+          );
+    const notice = texts.find((text) => text.includes("<system-file-update>"));
+    if (notice != null) return notice;
+  }
+  return undefined;
+}
+
 describeIntegration("File Change Notification Integration", () => {
   let env: TestEnvironment;
   let repoPath: string;
@@ -151,42 +177,32 @@ describeIntegration("File Change Notification Integration", () => {
       collector.stop();
 
       // 7. Check the debug log file for the injected message
-      // The messages with file changes are logged to ~/.mux/debug_obj/${workspaceId}/2a_redacted_messages.json
+      // The request's final provider messages are logged to ~/.mux/debug_obj/${workspaceId}/3_final_messages.json
       const debugObjDir = join(getXumHome(), "debug_obj", workspaceId);
       const debugFiles = await readdir(debugObjDir).catch(() => [] as string[]);
 
       // Find the redacted messages file
-      const redactedFile = debugFiles.find((f) => f.includes("2a_redacted_messages"));
+      const redactedFile = debugFiles.find((f) => f.includes("3_final_messages"));
       expect(redactedFile).toBeDefined();
 
       if (redactedFile) {
         const redactedPath = join(debugObjDir, redactedFile);
         const content = await readFile(redactedPath, "utf-8");
-        const messages = JSON.parse(content) as {
-          role: string;
-          parts?: { type: string; text?: string }[];
-          metadata?: { synthetic?: boolean };
-        }[];
+        const messages = JSON.parse(content) as FinalMessage[];
 
         // Find the synthetic file change message
-        const fileChangeMessage = messages.find(
-          (m) =>
-            m.role === "user" &&
-            m.metadata?.synthetic === true &&
-            m.parts?.some((p) => p.type === "text" && p.text?.includes("<system-file-update>"))
-        );
+        const fileChangeMessage = findFileChangeText(messages);
 
         expect(fileChangeMessage).toBeDefined();
 
         if (fileChangeMessage) {
-          const textPart = fileChangeMessage.parts?.find((p) => p.type === "text");
-          expect(textPart?.text).toContain("<system-file-update>");
-          expect(textPart?.text).toContain("</system-file-update>");
+          expect(fileChangeMessage).toContain("<system-file-update>");
+          expect(fileChangeMessage).toContain("</system-file-update>");
           // The notice is a user-role row, so it names the file and copies none of the change:
           // the agent reads the new content through file_read, which returns a tool result.
-          expect(textPart?.text).toContain(workspaceName);
-          expect(textPart?.text).not.toContain("Modified plan content");
-          expect(textPart?.text).not.toContain("New step added");
+          expect(fileChangeMessage).toContain(workspaceName);
+          expect(fileChangeMessage).not.toContain("Modified plan content");
+          expect(fileChangeMessage).not.toContain("New step added");
         }
       }
     } finally {
@@ -260,25 +276,16 @@ describeIntegration("File Change Notification Integration", () => {
       const debugObjDir = join(getXumHome(), "debug_obj", workspaceId);
       const debugFiles = await readdir(debugObjDir).catch(() => [] as string[]);
 
-      const redactedFile = debugFiles.find((f) => f.includes("2a_redacted_messages"));
+      const redactedFile = debugFiles.find((f) => f.includes("3_final_messages"));
       expect(redactedFile).toBeDefined();
 
       if (redactedFile) {
         const redactedPath = join(debugObjDir, redactedFile);
         const content = await readFile(redactedPath, "utf-8");
-        const messages = JSON.parse(content) as {
-          role: string;
-          parts?: { type: string; text?: string }[];
-          metadata?: { synthetic?: boolean };
-        }[];
+        const messages = JSON.parse(content) as FinalMessage[];
 
         // Should NOT find a file change message
-        const fileChangeMessage = messages.find(
-          (m) =>
-            m.role === "user" &&
-            m.metadata?.synthetic === true &&
-            m.parts?.some((p) => p.type === "text" && p.text?.includes("<system-file-update>"))
-        );
+        const fileChangeMessage = findFileChangeText(messages);
 
         expect(fileChangeMessage).toBeUndefined();
       }

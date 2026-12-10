@@ -59,13 +59,6 @@ export function readModelOnlyToolNotifications(result: unknown): string[] | unde
   return strings.length > 0 ? strings : undefined;
 }
 
-/** The persisted tool part field for readModelOnlyToolNotifications' notes (none: no field). */
-export function modelOnlyNotificationsField(notifications: string[] | undefined): {
-  modelOnlyNotifications?: string[];
-} {
-  return notifications === undefined ? {} : { modelOnlyNotifications: notifications };
-}
-
 /**
  * Strip model-only fields from tool results before persisting them to history/partial.
  */

@@ -3,16 +3,10 @@
  * This operates on already-converted ModelMessages from Vercel AI SDK.
  */
 
-import type {
-  ModelMessage,
-  AssistantModelMessage,
-  ToolCallPart,
-  ToolModelMessage,
-  ToolResultPart,
-  UserModelMessage,
-} from "ai";
+import type { ModelMessage, AssistantModelMessage, ToolModelMessage, UserModelMessage } from "ai";
 import {
   isContextBudgetWarningMessage,
+  type AgentTransitionRecord,
   type MuxMessage,
   type MuxReasoningPart,
 } from "@/common/types/message";
@@ -38,21 +32,43 @@ import { renderAttachmentsToContentWithBudget } from "./attachmentRenderer";
  * parts from messages that have other content. Reasoning parts are handled differently
  * per provider (see stripReasoningForOpenAI).
  *
+ * A dropped row's agent switch notes (MuxMetadata.agentTransition) stay in the request: they
+ * went out after that row, so they now follow the row before it, whose request-only copy records
+ * them after its own (injectAgentTransition). The notes are fixed user rows, not the row's
+ * content: a request with thinking off drops a row of thinking alone that a resume's note
+ * followed, and every later request still sends that note.
+ *
  * @param messages - The messages to filter
  * @param preserveReasoningOnly - If true, keep reasoning-only messages (for Extended Thinking)
  */
 export function filterEmptyAssistantMessages(
   messages: MuxMessage[],
-  preserveReasoningOnly = false
+  preserveReasoningOnly: boolean
 ): MuxMessage[] {
-  return messages.filter((msg) => {
+  const kept: MuxMessage[] = [];
+  for (const msg of messages) {
     // Keep all non-assistant messages
-    if (msg.role !== "assistant") {
-      return true;
+    if (msg.role !== "assistant" || hasProviderReplayableContent(msg, { preserveReasoningOnly })) {
+      kept.push(msg);
+      continue;
     }
-
-    return hasProviderReplayableContent(msg, { preserveReasoningOnly });
-  });
+    // Copied even when the dropped row records no note: the copy is request-only, and an empty
+    // list reads as no notes (recordedAgentTransitions), so the request is the same.
+    const previous = kept.at(-1);
+    if (previous !== undefined) {
+      kept[kept.length - 1] = {
+        ...previous,
+        metadata: {
+          ...previous.metadata,
+          agentTransition: [
+            ...recordedAgentTransitions(previous),
+            ...recordedAgentTransitions(msg),
+          ],
+        },
+      };
+    }
+  }
+  return kept;
 }
 
 /**
@@ -84,7 +100,7 @@ export function addInterruptedSentinel(messages: MuxMessage[]): MuxMessage[] {
       // If user message follows, it provides the continuation context itself
       if (!nextMsg || nextMsg.role !== "user") {
         result.push({
-          id: `interrupted-${msg.id}`,
+          id: continueSentinelId(msg.id),
           role: "user",
           parts: [{ type: "text", text: "[CONTINUE]" }],
           metadata: {
@@ -100,88 +116,94 @@ export function addInterruptedSentinel(messages: MuxMessage[]): MuxMessage[] {
   return result;
 }
 
+/** The id of the [CONTINUE] sentinel addInterruptedSentinel adds after the partial row `rowId`. */
+function continueSentinelId(rowId: string): string {
+  return `interrupted-${rowId}`;
+}
+
 /**
- * Inject agent transition context when the active agent changes mid-conversation.
- * Inserts a synthetic user message before the final user message to signal the agent switch.
- * This provides temporal context that helps models understand they should follow new agent instructions.
- *
- * When transitioning from plan → exec with plan content, includes the plan so the model
- * can evaluate its relevance to the current request.
+ * The agent switch note a request under `currentAgentId` sends, or undefined: when the
+ * conversation is in another agent (conversationAgent), a note that the agent switched, with the
+ * tools the request has and, from plan to exec, the plan (the model need not call a tool to read
+ * the plan file). It goes next to the row that records it (injectAgentTransition).
  *
  * @param messages The conversation history
  * @param currentAgentId The agent id for the upcoming assistant response
- * @param toolNames Optional list of available tool names to include in transition message
+ * @param toolNames Optional list of available tool names to include in the note
  * @param planContent Optional plan content to include when transitioning plan → exec
  * @param planFilePath Optional plan file path to include when transitioning plan → exec
- * @returns Messages with agent transition context injected if needed
  */
-export function injectAgentTransition(
+export function agentTransitionNote(
   messages: MuxMessage[],
   currentAgentId?: string,
   toolNames?: string[],
   planContent?: string,
   planFilePath?: string
-): MuxMessage[] {
-  // No agent specified, nothing to do
-  if (!currentAgentId) {
-    return messages;
+): string | undefined {
+  const lastAgentId = conversationAgent(messages);
+  // No agent specified, no previous agent, or the same agent: nothing switched.
+  if (!currentAgentId || !lastAgentId || lastAgentId === currentAgentId) {
+    return undefined;
   }
+  const planHandoff = lastAgentId === "plan" && currentAgentId === "exec";
+  return transitionText(
+    lastAgentId,
+    currentAgentId,
+    toolNames,
+    planHandoff ? planContent : undefined,
+    planFilePath
+  );
+}
 
-  // Need at least one message to have a conversation
-  if (messages.length === 0) {
-    return messages;
+/**
+ * The agent the conversation is in when a user row follows the newest reply: the one the newest
+ * note sent at or after that reply switched to (a turn that left no reply row ran there), else
+ * the one that wrote the reply. None before any reply: no reply of the model's came from another
+ * agent. An assistant-last request stays one, so it gets no note.
+ */
+function conversationAgent(messages: MuxMessage[]): string | undefined {
+  const newestReply = messages.findLastIndex((message) => message.role === "assistant");
+  if (newestReply < 0) return undefined;
+  const since = messages.slice(newestReply);
+  if (!since.some((message) => message.role === "user")) return undefined;
+  return (
+    since.flatMap(recordedAgentTransitions).at(-1)?.agentId ??
+    messages[newestReply].metadata?.agentId
+  );
+}
+
+/**
+ * The agent switch notes requests sent next to `row` (MuxMetadata.agentTransition). Self-healing:
+ * chat.jsonl is untrusted on read, so a malformed record puts nothing back.
+ */
+export function recordedAgentTransitions(row: MuxMessage): AgentTransitionRecord[] {
+  const records: unknown = row.metadata?.agentTransition;
+  if (!Array.isArray(records)) return [];
+  return records.filter(
+    (record): record is AgentTransitionRecord =>
+      typeof record === "object" &&
+      record !== null &&
+      typeof (record as { agentId?: unknown }).agentId === "string" &&
+      typeof (record as { text?: unknown }).text === "string"
+  );
+}
+
+/** The agent switch note's text; with `planContent`, the plan follows it. */
+function transitionText(
+  lastAgentId: string,
+  currentAgentId: string,
+  toolNames: string[] | undefined,
+  planContent: string | undefined,
+  planFilePath: string | undefined
+): string {
+  const tools =
+    toolNames && toolNames.length > 0 ? ` Available tools: ${toolNames.join(", ")}.` : "";
+  const note = `[Agent switched from ${lastAgentId} to ${currentAgentId}. Follow ${currentAgentId} agent instructions.${tools}]`;
+  if (!planContent) {
+    return note;
   }
-
-  // Find the last assistant message to check its agent
-  const lastAssistantMessage = [...messages].reverse().find((m) => m.role === "assistant");
-  const lastAgentId = lastAssistantMessage?.metadata?.agentId;
-
-  // No agent transition if no previous agent or same agent
-  if (!lastAgentId || lastAgentId === currentAgentId) {
-    return messages;
-  }
-
-  // Agent transition detected! Inject a synthetic user message before the last user message
-  // This provides temporal context: user says "switch agents" before their actual request
-
-  // Find the index of the last user message
-  let lastUserIndex = -1;
-  for (let i = messages.length - 1; i >= 0; i--) {
-    if (messages[i].role === "user" && !isContextBudgetWarningMessage(messages[i])) {
-      lastUserIndex = i;
-      break;
-    }
-  }
-
-  // If there's no user message, can't inject transition (nothing to inject before)
-  if (lastUserIndex === -1) {
-    return messages;
-  }
-
-  const result: MuxMessage[] = [];
-
-  // Add all messages up to (but not including) the last user message
-  for (let i = 0; i < lastUserIndex; i++) {
-    result.push(messages[i]);
-  }
-
-  // Inject agent transition message right before the last user message
-  let transitionText = `[Agent switched from ${lastAgentId} to ${currentAgentId}. Follow ${currentAgentId} agent instructions.`;
-
-  // Append tool availability if provided
-  if (toolNames && toolNames.length > 0) {
-    transitionText += ` Available tools: ${toolNames.join(", ")}.]`;
-  } else {
-    transitionText += "]";
-  }
-
-  // When transitioning from the plan agent to exec, include the plan for context.
-  // This avoids wasting tokens on tool calls just to re-read the plan file.
-  const transitioningFromPlan = lastAgentId === "plan";
-  const transitioningToExec = currentAgentId === "exec";
-  if (planContent && transitioningFromPlan && transitioningToExec) {
-    const planFilePathText = planFilePath ? `Plan file path: ${planFilePath}\n\n` : "";
-    transitionText += `
+  const planFilePathText = planFilePath ? `Plan file path: ${planFilePath}\n\n` : "";
+  return `${note}
 
 ${planFilePathText}The following plan was developed in the plan agent. Based on the user's message, determine if they have accepted the plan. If accepted and relevant, implement it directly (do not re-plan).
 Only do extra exploration or spawn sub-agents if the plan is missing critical details or conflicts with the repo:
@@ -189,30 +211,66 @@ Only do extra exploration or spawn sub-agents if the plan is missing critical de
 <plan>
 ${planContent}
 </plan>`;
-  }
+}
 
-  const transitionMessage: MuxMessage = {
-    id: `agent-transition-${Date.now()}`,
+/**
+ * The note a request sends next to the row `rowId`, which records it: right before it when
+ * `record.before` (the user row the switch turn's send wrote), else right after it (the newest row
+ * a resume sends).
+ */
+export interface RequestAgentTransition {
+  rowId: string;
+  record: AgentTransitionRecord;
+}
+
+/**
+ * Agent switch notes as synthetic user rows, next to the row that records them
+ * (MuxMetadata.agentTransition), then this request's own (`note`). A switch turn's send sends its
+ * note right before the user row it wrote, so the user's text comes last, as before the note was
+ * recorded (decision F5, Option A); that row is new in the request, so the request still starts
+ * with the last one. A resume writes no row: its note goes right after the row its request ended
+ * with, after the [CONTINUE] sentinel added for that row. A note's tools and plan change later,
+ * so writing it again at each rebuild would rewrite the cached request from the note on (prompt
+ * cache). The row is written before the request goes out, so it holds the note even when the turn
+ * leaves no reply row, and anything a later request adds comes after it, a resume's next note
+ * included.
+ *
+ * @returns Messages with the agent switch notes put in
+ */
+export function injectAgentTransition(
+  messages: MuxMessage[],
+  note?: RequestAgentTransition
+): MuxMessage[] {
+  const result: MuxMessage[] = [];
+  let pending: { sentinelId: string; rows: MuxMessage[] } | undefined;
+  for (const message of messages) {
+    if (pending !== undefined && message.id !== pending.sentinelId) {
+      result.push(...pending.rows);
+      pending = undefined;
+    }
+    const notes = recordedAgentTransitions(message);
+    if (note?.rowId === message.id) notes.push(note.record);
+    const rows = notes.map((record, index) => agentTransitionRow(message.id, index, record.text));
+    result.push(...rows.filter((_row, index) => notes[index].before === true), message);
+    const after = rows.filter((_row, index) => notes[index].before !== true);
+    if (after.length > 0) {
+      pending = { sentinelId: continueSentinelId(message.id), rows: after };
+    }
+  }
+  return pending === undefined ? result : [...result, ...pending.rows];
+}
+
+/**
+ * A note as Xum writes it: synthetic, so a sub-agent report the quoted plan holds stays quoted,
+ * not the user's (neutralizeAgentEnvelopeLookalikesForProvider).
+ */
+function agentTransitionRow(rowId: string, index: number, text: string): MuxMessage {
+  return {
+    id: `agent-transition-${rowId}-${index}`,
     role: "user",
-    parts: [
-      {
-        type: "text",
-        text: transitionText,
-      },
-    ],
-    metadata: {
-      timestamp: Date.now(),
-      synthetic: true,
-    },
+    parts: [{ type: "text", text }],
+    metadata: { synthetic: true },
   };
-  result.push(transitionMessage);
-
-  // Add the last user message and any remaining messages
-  for (let i = lastUserIndex; i < messages.length; i++) {
-    result.push(messages[i]);
-  }
-
-  return result;
 }
 
 // NOTE: File-change notifications are no longer injected at request time.
@@ -226,7 +284,7 @@ ${planContent}
  * and/or edited files to preserve context that would otherwise be lost.
  *
  * The message goes right before the newest user message (Token Budget warning rows
- * excepted, as in injectAgentTransition), or last without one. It is request-only and comes
+ * excepted), or last without one. It is request-only and comes
  * back every TURNS_BETWEEN_ATTACHMENTS turns for the whole segment, so it must not sit
  * early in the history: placed after the compaction summary, it rewrote the cached history
  * after the summary on the turn it appeared and again on the next turn, when it was gone.
@@ -394,75 +452,6 @@ function sendablePartsOf(
 }
 
 const NO_IDS: ReadonlySet<string> = new Set();
-
-/** The task statuses of a task that has not reported yet. */
-const WAITING_TASK_STATUSES: ReadonlySet<unknown> = new Set([
-  "queued",
-  "starting",
-  "running",
-  "awaiting_report",
-]);
-
-type ToolResultOutput = ToolResultPart["output"];
-
-/**
- * Whether a `task_await` result shows no progress: every task still waits, with no output. A
- * waiting task carries no report (TaskAwaitToolActiveResultSchema has none). Anything else, an
- * error result or JSON without a list of tasks, is progress.
- */
-function isNoProgressTaskAwaitOutput(output: ToolResultOutput): boolean {
-  const results =
-    output.type === "json" ? (output.value as { results?: unknown } | null)?.results : undefined;
-  return Array.isArray(results) && results.every(isWaitingTask);
-}
-
-/** A `task_await` result entry of a task that still waits, with no output yet. */
-function isWaitingTask(entry: unknown): boolean {
-  const { status, output } = (entry ?? {}) as { status?: unknown; output?: unknown };
-  return WAITING_TASK_STATUSES.has(status) && !output;
-}
-
-/**
- * The input fingerprint of the no-progress `task_await` poll at `index`: a message holding only
- * the call, answered by the tool message right after it. Undefined for anything else.
- *
- * After keepSendableParts a tool message answers the message right before it, one result per call
- * (convertToModelMessages), and Xum sends no tool approvals. So a one-part message followed by a
- * tool message is that call, and the tool message holds its result alone.
- */
-function noProgressPollAt(messages: readonly ModelMessage[], index: number): string | undefined {
-  const call = messages[index];
-  const answer = messages[index + 1];
-  if (answer?.role !== "tool" || call.content.length !== 1) return undefined;
-  const [callPart] = call.content as ToolCallPart[];
-  const [result] = answer.content as ToolResultPart[];
-  return callPart.toolName === "task_await" && isNoProgressTaskAwaitOutput(result.output)
-    ? JSON.stringify(callPart.input)
-    : undefined;
-}
-
-/**
- * Coalesce consecutive no-progress `task_await` tool-call/tool-result message pairs.
- *
- * `task_await` is commonly polled in a loop while waiting on sub-agent tasks.
- * When there's no new output, those polls add near-duplicate tool messages to
- * provider context, increasing tokens without adding information.
- *
- * A poll pair leaves when the next pair is the same no-progress poll (same input), so each
- * run keeps only its last pair. Pairs leave whole, which keeps every call answered right
- * after it (Anthropic tool_use/tool_result adjacency). It runs once the request holds only
- * what it sends, so polls that meet there form one run.
- */
-function coalesceConsecutiveNoProgressTaskAwaitPairs(messages: ModelMessage[]): ModelMessage[] {
-  const leaving = new Set<number>();
-  messages.forEach((_, index) => {
-    const poll = noProgressPollAt(messages, index);
-    if (poll !== undefined && poll === noProgressPollAt(messages, index + 2)) {
-      leaving.add(index).add(index + 1);
-    }
-  });
-  return messages.filter((_, index) => !leaving.has(index));
-}
 
 /**
  * Reasoning the Anthropic SDK can replay: a signed `thinking` block or a `redacted_thinking`
@@ -717,8 +706,7 @@ const unchanged = (messages: ModelMessage[]): ModelMessage[] => messages;
 
 const ANTHROPIC_REASONING_REPLAY: Record<AnthropicThinkingReplay, ReasoningReplay> = {
   // The SDK sends signed and redacted blocks and would drop the rest: drop it here, so the
-  // passes after this one see the request the SDK sends (a poll whose message held an unsigned
-  // run is a lone call there).
+  // passes after this one see the request the SDK sends.
   off: { keep: isReplayableAnthropicReasoning, then: filterReasoningOnlyMessages },
   // #5086: at "off", neither `between_tools` (Sonnet 5.5) nor `disabled` (Haiku 5.5) carries
   // blockBinding, so a history block whose prefix changed would 400.
@@ -748,9 +736,8 @@ const OTHER_REASONING_REPLAY: ReasoningReplay = { keep: everyReasoning, then: un
  *    replays (OpenAI: all of it; Anthropic: per AnthropicThinkingReplay)
  * 2. Reasoning-only messages leave (OpenAI, Anthropic at "off"); manual thinking starts the open
  *    turn with thinking
- * 3. Coalesce consecutive no-progress `task_await` polls - all providers
- * 4. Merge consecutive user messages - all providers
- * 5. Merge consecutive assistant messages - Anthropic
+ * 3. Merge consecutive user messages - all providers
+ * 4. Merge consecutive assistant messages - Anthropic
  *
  * Note: encryptedContent stripping happens earlier in streamManager when tool results
  * are first stored, not during message transformation.
@@ -773,9 +760,10 @@ export function transformModelMessages(
         ? ANTHROPIC_REASONING_REPLAY[options?.anthropicThinking ?? "off"]
         : OTHER_REASONING_REPLAY;
   const sendable = replay.then(keepSendableParts(messages, replay.keep));
-  const merged = mergeConsecutiveUserMessages(
-    coalesceConsecutiveNoProgressTaskAwaitPairs(sendable)
-  );
+  // Every task_await poll stays, no-progress ones included: the turn's steps sent each one, so
+  // the next request repeats them (prompt-cache prefix). Decision by Thomas Kosiewski (GitHub
+  // ThomasK33), 2026-12-08.
+  const merged = mergeConsecutiveUserMessages(sendable);
 
   // Anthropic-only: other providers accept adjacent assistant rows, and an unconditional merge
   // would change provider-request bytes for histories that contain them outside this path

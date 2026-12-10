@@ -203,7 +203,7 @@ describe("attachReasoningReplayMetadata", () => {
     });
   });
 
-  test("leaves messages without replay data untouched (same reference)", () => {
+  test("leaves messages without replay data as they were", () => {
     const noReplay = assistantMessage([
       { type: "reasoning", text: "unsigned" },
       { type: "text", text: "answer" },
@@ -217,8 +217,7 @@ describe("attachReasoningReplayMetadata", () => {
 
     const output = attachReasoningReplayMetadata([user, noReplay]);
 
-    expect(output[0]).toBe(user);
-    expect(output[1]).toBe(noReplay);
+    expect(output).toEqual([user, noReplay]);
   });
 
   test("drops a malformed non-string legacy signature instead of forwarding it", () => {
@@ -228,7 +227,7 @@ describe("attachReasoningReplayMetadata", () => {
 
     const [output] = attachReasoningReplayMetadata([input]);
 
-    expect(output).toBe(input);
+    expect(output).toEqual(input);
     expect("providerMetadata" in reasoningParts(output)[0]).toBe(false);
   });
 
@@ -264,7 +263,7 @@ describe("attachReasoningReplayMetadata", () => {
 
     const [output] = attachReasoningReplayMetadata([input]);
 
-    expect(output).toBe(input);
+    expect(output).toEqual(input);
     expect("providerMetadata" in reasoningParts(output)[0]).toBe(false);
   });
 
@@ -275,7 +274,7 @@ describe("attachReasoningReplayMetadata", () => {
 
     const [output] = attachReasoningReplayMetadata([input]);
 
-    expect(output).toBe(input);
+    expect(output).toEqual(input);
     expect("providerMetadata" in reasoningParts(output)[0]).toBe(false);
   });
 

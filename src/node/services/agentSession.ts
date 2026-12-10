@@ -1430,6 +1430,14 @@ interface PreparationAttempt {
 }
 
 /**
+ * The user row a send wrote, which its agent switch note goes right before (decision F5). A resume
+ * or retry wrote none, and the row its request ends with already went out without the note.
+ */
+function sendUserRowId(preparation: PreparationAttempt | undefined): string | undefined {
+  return preparation?.intent === "send" ? preparation.inputPublication?.id : undefined;
+}
+
+/**
  * The model the Stop hooks see, in the form tool events use: the raw provider-qualified string
  * the turn streamed with (gateway prefixes kept), so one guard matches both events. After a
  * refusal fallback only the stream-end payload names the model that answered (Codex
@@ -9332,6 +9340,7 @@ export class AgentSession {
         openaiTruncationModeOverride,
         ...this.compactionRetryInputBudget(),
         ...this.toolMediaRetryInput(),
+        turnUserRowId: sendUserRowId(preparation),
         compactionContextRetryAvailable: this.hasCompactionContextRetry(),
         // Mid-turn thinking overrides clamp against the same floor as the
         // send-time level above (single source of truth for the floor).

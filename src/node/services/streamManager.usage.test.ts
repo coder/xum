@@ -772,10 +772,10 @@ describe("StreamManager - aborted stream usage persistence", () => {
     expect(history.data[0]?.id).toBe("replacement");
   });
 
-  test("routes tool-only aborted usage to the headless sidecar (commit would drop it)", async () => {
-    // Esc while a tool is still running: the partial's only part is an
-    // input-available tool call, which commitPartial refuses to commit —
-    // without the sidecar the billed usage would vanish with the partial.
+  test("a Stop while a tool runs commits the call with its usage, so no sidecar row", async () => {
+    // Esc while a tool is still running: the row keeps the running call (every later request
+    // answers it as interrupted), so the billed usage, the tool's own model call included, rides
+    // the chat row, and a sidecar row would count the turn twice.
     const { historyService: hs, config, cleanup } = await createTestHistoryService();
     try {
       const sessionUsageService = new SessionUsageService(config, hs);
@@ -795,7 +795,7 @@ describe("StreamManager - aborted stream usage persistence", () => {
           },
           finishStep({ inputTokens: 500, outputTokens: 0, totalTokens: 500 }),
           // Tool-internal model call reported before the abort: stamped as
-          // metadata.toolModelUsages on the partial, which is dropped too.
+          // metadata.toolModelUsages on the partial.
           () =>
             activeManager().recordToolModelUsage(workspaceId, messageId, {
               toolName: "agent_report",
@@ -808,14 +808,24 @@ describe("StreamManager - aborted stream usage persistence", () => {
 
       await streamManager.stopStream(workspaceId, { abortReason: "user" });
 
-      const records = await readSidecarRecords(config.sessionsDir, workspaceId);
-      // Parent stream usage AND the tool-internal model call each get a row.
-      expect(records).toHaveLength(2);
-      expect(records[0].source).toBe("aborted_stream");
-      expect((records[0].usage as Record<string, unknown>).inputTokens).toBe(500);
-      expect(records[1].source).toBe("aborted_stream");
-      expect(records[1].model).toBe(KNOWN_MODELS.SONNET.id);
-      expect((records[1].usage as Record<string, unknown>).inputTokens).toBe(70);
+      expect(existsSync(path.join(config.sessionsDir, workspaceId, "headless-usage.jsonl"))).toBe(
+        false
+      );
+      const history = await hs.getLastMessages(workspaceId, 10);
+      if (!history.success) throw new Error(history.error);
+      const row = history.data.find((message) => message.id === messageId);
+      expect(
+        row?.parts.map((part) => (part.type === "dynamic-tool" ? part.state : part.type))
+      ).toEqual(["input-available"]);
+      expect(row?.metadata?.usage?.inputTokens).toBe(500);
+      expect(row?.metadata?.toolModelUsages?.map((entry) => entry.usage.inputTokens)).toEqual([70]);
+      // The session ledger settles the stream's usage once, whichever row carries it.
+      const ledger = await sessionUsageService.getSessionUsage(workspaceId);
+      expect(
+        Object.values(ledger?.byModel ?? {}).map(
+          (usage) => usage.input.tokens + usage.output.tokens
+        )
+      ).toEqual([500]);
     } finally {
       await cleanup();
     }

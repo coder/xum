@@ -20,16 +20,18 @@ export type MuxMessageWithStepStarts = Omit<MuxMessage, "parts"> & {
  * repeating the bytes the previous turn sent and missed the prompt cache from there.
  *
  * Applied for every provider: every provider's in-turn steps used this split, so the rebuild
- * now matches what each provider already accepted. Indices outside the row's parts are skipped,
- * and 0 needs no boundary. A row without indices, or with indices that are not strictly
- * ascending integers starting at 0 (corrupted history), splits where a step must have ended
- * (see legacyStepStarts).
+ * now matches what each provider already accepted. A row without indices, or with indices that
+ * are not strictly ascending integers starting at 0 (corrupted history), splits where a step must
+ * have ended (see legacyStepStarts).
+ *
+ * No guard is needed for the boundaries convertToModelMessages ignores (ai's processBlock returns
+ * on an empty block, and its user and system branches keep only text, file and data parts): a
+ * step-start before part 0 opens an empty block, an index past the parts matches no part, and
+ * a user or system row holds no step-start that reaches the request.
  */
 export function insertStepStartPartsForSdk(messages: MuxMessage[]): MuxMessageWithStepStarts[] {
   return messages.map((message) => {
-    if (message.role !== "assistant") return message;
     const starts = stepStarts(message);
-    if (starts.size === 0) return message;
     return {
       ...message,
       parts: message.parts.flatMap((part, index) =>
@@ -39,11 +41,10 @@ export function insertStepStartPartsForSdk(messages: MuxMessage[]): MuxMessageWi
   });
 }
 
-/** The indices of the parts that open a later step of an assistant row. */
+/** The indices of the parts that open a step of a row. */
 function stepStarts(message: MuxMessage): ReadonlySet<number> {
   const indices: unknown = message.metadata?.stepStartPartIndices;
-  if (!isTrustedStepStartList(indices)) return legacyStepStarts(message.parts);
-  return new Set(indices.filter((index) => index > 0 && index < message.parts.length));
+  return new Set(isTrustedStepStartList(indices) ? indices : legacyStepStarts(message.parts));
 }
 
 /**
@@ -52,15 +53,16 @@ function stepStarts(message: MuxMessage): ReadonlySet<number> {
  * (the split every rebuild made before boundaries were persisted). A step that opens with a call
  * cannot be told apart from a parallel call and stays in the step before it.
  */
-function legacyStepStarts(parts: MuxMessage["parts"]): ReadonlySet<number> {
-  const starts = new Set<number>();
+function legacyStepStarts(parts: MuxMessage["parts"]): number[] {
+  const starts: number[] = [];
   let answeredCall = false;
   parts.forEach((part, index) => {
     if (part.type === "dynamic-tool") {
-      // Only an answered call reaches the request (ignoreIncompleteToolCalls drops the rest).
+      // An unanswered call (a Stop while it ran) ends no step: the model never saw its result, so
+      // a part after it is the same step's (answerInterruptedToolCalls answers it afterwards).
       answeredCall ||= part.state === "output-available";
     } else if (answeredCall) {
-      starts.add(index);
+      starts.push(index);
       answeredCall = false;
     }
   });

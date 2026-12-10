@@ -39,6 +39,7 @@ import {
   measureVolatileSystemSuffix,
   buildPlanInstructions,
   buildStreamSystemContext,
+  countContextBoundarySlicedRows,
   prepareProviderRequestMessages,
   removeMemoryGuidance,
 } from "./turnContextAssembler";
@@ -225,14 +226,13 @@ describe("prepareProviderRequestMessages", () => {
         ).toEqual([current.id]);
         // The provider reader now clamps first; broader replay snapshots still
         // need the assembler's independent boundary-before-filtering protection.
-        const prepared = prepareProviderRequestMessages(
-          [archived, oldActive, ...loaded.data],
-          "openai",
-          "off"
-        );
+        const rows = [archived, oldActive, ...loaded.data];
+        const prepared = prepareProviderRequestMessages(rows, "openai", "off");
         expect(prepared.activeContextMessages.map((row) => row.id)).toEqual([current.id]);
         expect(prepared.providerRequestMessages.map((row) => row.id)).toEqual([current.id]);
-        expect(prepared.contextBoundarySlicedCount).toBe(kind === "normal" ? 3 : 2);
+        expect(countContextBoundarySlicedRows(rows, prepared.activeContextMessages)).toBe(
+          kind === "normal" ? 3 : 2
+        );
         expect(await fs.readFile(path.join(sessionDir, "chat.jsonl"), "utf8")).toContain(resetLine);
       } finally {
         await cleanup();
@@ -347,11 +347,8 @@ describe("prepareProviderRequestMessages", () => {
     );
     const nextUser = createMuxMessage("next-user", "user", "continue", { historySequence: 6 });
 
-    const prepared = prepareProviderRequestMessages(
-      [snapshot, feedback, answer, resolve, corruptedKind, nextUser],
-      "openai",
-      "off"
-    );
+    const rows = [snapshot, feedback, answer, resolve, corruptedKind, nextUser];
+    const prepared = prepareProviderRequestMessages(rows, "openai", "off");
 
     expect(prepared.activeContextMessages.map((message) => message.id)).toEqual([
       "plan-review-feedback",
@@ -364,7 +361,7 @@ describe("prepareProviderRequestMessages", () => {
       "next-user",
     ]);
     // Hidden rows are ordinary content filtering, not a boundary/keep-recent removal.
-    expect(prepared.contextBoundarySlicedCount).toBe(0);
+    expect(countContextBoundarySlicedRows(rows, prepared.activeContextMessages)).toBe(0);
   });
 
   test("excludes the stamped keep-recent tail from RLM compaction summarization requests", () => {
@@ -430,7 +427,7 @@ describe("prepareProviderRequestMessages", () => {
     ];
     const prepared = prepareProviderRequestMessages(rows, "openai", "off");
     expect(prepared.providerRequestMessages.map((row) => row.id)).toEqual(["head", "compact"]);
-    expect(prepared.contextBoundarySlicedCount).toBe(3);
+    expect(countContextBoundarySlicedRows(rows, prepared.activeContextMessages)).toBe(3);
   });
 
   test("keeps whole-epoch summarization for unstamped compaction requests (RLM off)", () => {

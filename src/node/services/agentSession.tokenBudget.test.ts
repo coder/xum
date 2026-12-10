@@ -4746,7 +4746,9 @@ describe("AgentSession token-budget lifecycle", () => {
       const newest = rows.find((row) => row.id === crashLeft.id)?.metadata?.historySequence;
       assert(newest != null);
       // Non-vacuous: the provider request drops the row, and it was the newest before the warning.
-      expect(filterEmptyAssistantMessages(rows).map((row) => row.id)).not.toContain(crashLeft.id);
+      expect(filterEmptyAssistantMessages(rows, false).map((row) => row.id)).not.toContain(
+        crashLeft.id
+      );
       const fenced = accept.mock.calls.map(([, , , observer]) => observer.maxHistorySequence);
       expect(fenced.filter((sequence) => sequence != null)).toEqual([newest]);
       expect(warningRows(rows).map(isHandoffRow)).toEqual([true]);

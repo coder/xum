@@ -1073,6 +1073,17 @@ export const SYSTEM_SECTION_RECORD_FIELDS = [
 ] as const;
 export type SystemSectionRecords = Pick<MuxMetadata, (typeof SYSTEM_SECTION_RECORD_FIELDS)[number]>;
 
+/** MuxMetadata.agentTransition: an agent switch note a request sent, and the agent it ran under. */
+export interface AgentTransitionRecord {
+  agentId: string;
+  text: string;
+  /**
+   * The note went right before this row, the user row of the turn that switched (the user's text
+   * last); without it, after the row (and after its [CONTINUE] sentinel).
+   */
+  before?: true;
+}
+
 export interface ModelFallbackRecord {
   requestedModel: string;
   refusedModels: string[];
@@ -1171,6 +1182,23 @@ export interface MuxMetadata {
    * JSON map of tool to instructions, "" for none), with the same rule as skillIndex.
    */
   toolInstructions?: VolatileSystemTailRecord;
+  /**
+   * The agent switch notes requests sent next to this row, in the order they went out
+   * (injectAgentTransition): right before it, the user row a switch turn's send wrote
+   * (AgentTransitionRecord.before), else right after it, the newest row a resume sent. A note's
+   * tools and plan change later, so every rebuild puts these texts back here instead of writing
+   * the note again. Written before the request goes out, so the row holds it even when the turn
+   * leaves no reply row.
+   */
+  agentTransition?: AgentTransitionRecord[];
+  /**
+   * This turn's requests were built with dropToolMedia (the retry after a 413 and every request
+   * until a turn completes): they sent the tool media of every row before this one as omission
+   * notes. Every later request sends the same notes for those rows (droppedToolMediaCallIds), so
+   * the prefix the retry sent holds and the media that drew the 413 stays out. Written on the
+   * placeholder row before the request goes out, and with the turn's metadata after it.
+   */
+  toolMediaDropped?: boolean;
   // Last step's provider metadata (for context window cache display)
   contextProviderMetadata?: Record<string, unknown>;
   systemMessageTokens?: number; // Token count for system message sent with this request (calculated by AIService)

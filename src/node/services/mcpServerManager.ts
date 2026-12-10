@@ -534,7 +534,9 @@ export function wrapMCPTools(
             });
             appResultRecorded = true;
           }
-          if (scope && identity && options?.display) {
+          // Published with or without an identity: the snapshot also marks the part as an MCP
+          // call, so the next request replays this result as mcpToModelOutput converts it.
+          if (scope && options?.display) {
             const { display } = options;
             // A result that names its own identity also owns its artwork: a
             // response identity without icons stays unbranded instead of
@@ -565,7 +567,7 @@ export function wrapMCPTools(
           // here, not before every call, so a successful result's own identity
           // is still the first and only snapshot for its call.
           const scope = getExecutionScope(context);
-          if (!published && scope && options?.display?.identity) {
+          if (!published && scope && options?.display) {
             const snapshot = buildToolCallDisplay({
               connection: options.display.connection,
               identity: options.display.identity,

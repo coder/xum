@@ -12,25 +12,22 @@ import assert from "@/common/utils/assert";
 import {
   isTokenBudgetInternalMessage,
   type MuxMessage,
-  type SystemSectionRecords,
   type VolatileSystemTailRecord,
 } from "@/common/types/message";
 import {
-  getHistoryItemId,
   isHiddenFromSessionHistory,
+  persistedHistorySequence,
 } from "@/common/utils/messages/contextWindows";
 import type { ThinkingLevel } from "@/common/types/thinking";
 import type { PostCompactionAttachment } from "@/common/types/attachment";
 import {
   addInterruptedSentinel,
   filterEmptyAssistantMessages,
+  recordedAgentTransitions,
+  type RequestAgentTransition,
 } from "@/browser/utils/messages/modelMessageTransform";
-import type { Instructions, ModelMessage, SystemModelMessage, Tool } from "ai";
-import { normalizeToCanonical } from "@/common/utils/ai/models";
-import {
-  findLatestContextBoundaryIndex,
-  sliceMessagesForProviderFromLatestContextBoundary,
-} from "@/common/utils/messages/compactionBoundary";
+import type { Instructions, ModelMessage, Tool } from "ai";
+import { sliceMessagesForProviderFromLatestContextBoundary } from "@/common/utils/messages/compactionBoundary";
 import { excludeKeepRecentTailForCompactionRequest } from "@/common/utils/messages/keepRecentTail";
 import type { CountCompactionRowTokens } from "@/common/utils/messages/compactionRowSizing";
 import { trimCompactionInput } from "@/common/utils/messages/trimCompactionInput";
@@ -56,7 +53,6 @@ import {
 } from "@/node/runtime/Runtime";
 import { isPlanLikeInResolvedChain } from "@/common/utils/agentTools";
 import { collectDeferLoadingToolNames } from "@/common/utils/tools/toolCatalog";
-import { cloneToolPreservingDescriptors } from "@/common/utils/tools/cloneToolPreservingDescriptors";
 import {
   getInstallationScopedPlanFilePath,
   getPlanFilePath,
@@ -102,22 +98,14 @@ import { getTokenizerForModel } from "@/node/utils/main/tokenizer";
 import { resolveModelForMetadata } from "@/common/utils/providers/modelEntries";
 import { log, type Logger } from "./log";
 import { getErrorMessage } from "@/common/utils/errors";
+import type { AnthropicCacheTtl } from "@/common/utils/ai/cacheStrategy";
 import {
-  applyCacheControlToTools,
-  createCachedSystemMessage,
-  createOpenAICachedSystemMessage,
-  type AnthropicCacheTtl,
-} from "@/common/utils/ai/cacheStrategy";
-import { prepareMessagesForProvider } from "./messagePipeline";
-import {
-  acceptsVolatileSystemTailRow,
-  planCustomInstructions,
-  planSkillIndex,
-  planToolInstructions,
-  parseToolInstructions,
-  planVolatileSystemTail,
-  type VolatileSystemTailPlan,
-} from "@/node/utils/messages/volatileSystemTail";
+  convertMessagesForProvider,
+  reportProviderMessages,
+  requestAgentTransition,
+  type PrepareMessagesOptions,
+} from "./messagePipeline";
+import { planSystemSections, sendSystemSections } from "./turnSystemSections";
 import { renderPluginHookContextForProvider } from "@/node/utils/messages/renderPluginHookContextForProvider";
 
 const keepContextRow = (message: MuxMessage) =>
@@ -137,58 +125,25 @@ const keepContextRow = (message: MuxMessage) =>
  * order, so only provider requests change.
  */
 function placeRowsAfterTheTurnThatMissedThem(messages: MuxMessage[]): MuxMessage[] {
-  let ordered: MuxMessage[] | undefined;
-  for (let index = 0; index < messages.length; index++) {
-    const missedCount = countRowsTheRequestMissed(messages, index);
-    if (missedCount === 0) {
-      ordered?.push(messages[index]);
-      continue;
-    }
-    ordered ??= messages.slice(0, index);
-    // Earlier iterations copied the missed rows already; they are the tail of `ordered`.
-    const missedRows = ordered.splice(ordered.length - missedCount);
-    ordered.push(messages[index], ...missedRows);
+  const ordered: MuxMessage[] = [];
+  for (const message of messages) {
+    const missedRows = ordered.splice(ordered.length - countRowsTheRequestMissed(ordered, message));
+    ordered.push(message, ...missedRows);
   }
-  return ordered ?? messages;
-}
-
-/** Rows directly before an assistant row that its request did not include (0 for other rows). */
-function countRowsTheRequestMissed(messages: MuxMessage[], index: number): number {
-  const { requestHistorySequence, historySequence } = messages[index].metadata ?? {};
-  if (
-    messages[index].role !== "assistant" ||
-    requestHistorySequence == null ||
-    historySequence == null
-  ) {
-    return 0;
-  }
-  // History is in sequence order, so the missed rows sit directly before the assistant row.
-  let count = 0;
-  while (
-    count < index &&
-    isRowAfterRequest(messages[index - count - 1], requestHistorySequence, historySequence)
-  ) {
-    count++;
-  }
-  return count;
+  return ordered;
 }
 
 /**
- * A row between a request's history read and its assistant row. Assistant rows never count,
- * so the walk stops before rows that an earlier turn already moved.
+ * How many rows at the end of `rows` the request of `reply` did not read: 0 unless `reply` is an
+ * assistant row (only those carry a requestHistorySequence). History is in sequence order
+ * (HistoryService refuses a stale sequence on append), so the missed rows sit directly before
+ * the reply, and every earlier reply, with the rows moved after it, has a sequence the request
+ * read.
  */
-function isRowAfterRequest(
-  row: MuxMessage,
-  requestHistorySequence: number,
-  assistantHistorySequence: number
-): boolean {
-  const sequence = row.metadata?.historySequence;
-  return (
-    row.role !== "assistant" &&
-    sequence != null &&
-    sequence > requestHistorySequence &&
-    sequence < assistantHistorySequence
-  );
+function countRowsTheRequestMissed(rows: MuxMessage[], reply: MuxMessage): number {
+  const read = reply.metadata?.requestHistorySequence ?? Infinity;
+  const lastRead = rows.findLastIndex((row) => (row.metadata?.historySequence ?? -1) <= read);
+  return rows.length - lastRead - 1;
 }
 
 /**
@@ -212,12 +167,8 @@ export function prepareProviderRequestMessages(
 ): {
   activeContextMessages: MuxMessage[];
   providerRequestMessages: MuxMessage[];
-  contextBoundarySlicedCount: number;
 } {
   const activeContextMessages = selectActiveContextMessages(messages);
-  // Count only boundary/keep-recent removals, not the ordinary content filtering above.
-  const contextBoundarySlicedCount =
-    messages.filter(keepContextRow).length - activeContextMessages.length;
   const preserveReasoningOnly =
     canonicalProviderName === "anthropic" && effectiveThinkingLevel !== "off";
   return {
@@ -226,8 +177,15 @@ export function prepareProviderRequestMessages(
       activeContextMessages,
       preserveReasoningOnly
     ),
-    contextBoundarySlicedCount,
   };
+}
+
+/** Rows the context boundary and the keep-recent floor removed, not the content filters. */
+export function countContextBoundarySlicedRows(
+  messages: MuxMessage[],
+  activeContextMessages: MuxMessage[]
+): number {
+  return messages.filter(keepContextRow).length - activeContextMessages.length;
 }
 
 /**
@@ -296,6 +254,12 @@ export interface PromptPayload {
   skillIndex?: VolatileSystemTailRecord;
   /** The same for the `Tool: <name>` instructions (MuxMetadata.toolInstructions). */
   toolInstructions?: VolatileSystemTailRecord;
+  /**
+   * The row this request's agent switch note goes next to, with the note added to its record
+   * (MuxMetadata.agentTransition): the caller persists it before the request goes out, so every
+   * later request sends the note there again. Undefined when the request sends no new note.
+   */
+  agentTransitionRow?: MuxMessage;
   /**
    * The system content this request sends (prompt-cache mechanism 10): the stable part plus
    * the tail it actually carries (frozen inside a segment), its volatile length, and the text of
@@ -372,6 +336,11 @@ export interface AssemblePromptPayloadOptions {
    */
   requestContextMessage?: MuxMessage;
   /**
+   * The user row this turn's send wrote (AgentSession; a resume writes none). An agent switch note
+   * the request adds goes right before it, so the user's text comes last (decision F5).
+   */
+  turnUserRowId?: string;
+  /**
    * Replay only: `systemMessage` is the system content the turn sent (its envelope), and this
    * holds the turn's own MuxMetadata.volatileSystemTail, so the planner can derive the live tail.
    * `customInstructions`, `skillIndex` and `toolInstructions` are the turn's records of the
@@ -418,30 +387,27 @@ export function insertRequestContextMessage(
  */
 function tagUserRowsWithHistoryItemIds(messages: MuxMessage[]): MuxMessage[] {
   return messages.map((message) => {
-    const sequence = message.metadata?.historySequence;
+    const sequence = persistedHistorySequence(message);
     if (
       message.role !== "user" ||
-      sequence == null ||
-      !Number.isSafeInteger(sequence) ||
-      sequence < 0 ||
+      sequence === undefined ||
       isTokenBudgetInternalMessage(message) ||
       isHiddenFromSessionHistory(message)
     ) {
       return message;
     }
-    const tag = `[id: ${getHistoryItemId(message)}]`;
+    // The row's session_history item ID (getHistoryItemId) is its sequence.
+    const tag = `[id: ${sequence}]`;
     // Append inside the last text part: mergeConsecutiveUserMessages keeps each row's parts in
     // order, so the tag stays at the end of this row's text.
-    const lastText = message.parts.findLastIndex((part) => part.type === "text");
+    const last = message.parts.findLast((part) => part.type === "text");
     return {
       ...message,
       parts:
-        lastText === -1
+        last === undefined
           ? [...message.parts, { type: "text", text: tag }]
-          : message.parts.map((part, index) =>
-              index === lastText && part.type === "text"
-                ? { ...part, text: `${part.text}\n${tag}` }
-                : part
+          : message.parts.map((part) =>
+              part === last ? { ...last, text: `${last.text}\n${tag}` } : part
             ),
     };
   });
@@ -484,291 +450,6 @@ async function historyShareOfBudget(
   return Math.max(1, budgetTokens - contextTokens);
 }
 
-/**
- * The stable system prompt with its instruction-file blocks (`<custom-instructions>` and the
- * `<model-...>`/`<mode-...>` sections from those files) frozen inside a segment: a change (an
- * AGENTS.md edit merged into the worktree) becomes a system row, so the cached system block
- * and the history after it stay byte-identical. Replay sends the recorded prompt, which
- * already holds the frozen blocks, so there the records alone decide the rows.
- */
-function planStableSystem(
-  options: AssemblePromptPayloadOptions,
-  liveStable: string,
-  history: MuxMessage[],
-  rowsSupported: boolean,
-  switched: boolean
-) {
-  if (options.replayedTurn) {
-    const record = options.replayedTurn.customInstructions;
-    const plan = planCustomInstructions(history, "", rowsSupported, { record });
-    return { stableSystem: liveStable, plan };
-  }
-  const section = options.instructionsSection;
-  const valid = section != null && liveStable.startsWith(section.prefix + section.block);
-  const plan = planCustomInstructions(
-    history,
-    section?.block ?? "",
-    valid && rowsSupported,
-    undefined,
-    switched
-  );
-  const stableSystem = valid
-    ? section.prefix +
-      plan.systemTail +
-      liveStable.slice(section.prefix.length + section.block.length)
-    : liveStable;
-  return { stableSystem, plan };
-}
-
-/**
- * Whether this request's model, route or agent differs from the segment's previous turn. Every
- * system section then re-freezes instead of sending the new model's or agent's sections in a
- * row under the old ones: that costs no cache, since each model has its own prompt cache and an
- * agent switch already changes the `<agent-instructions>` before the instruction blocks
- * (buildSystemMessageFromSources). This holds on an assistant-last request too (Codex
- * PRRT_kwDOPxxmWM6wf11x): a partial turn resumed under another agent must not keep the old
- * agent's frozen Tool: instructions, skill index or tail until the next user turn.
- */
-function switchesModelOrAgent(options: AssemblePromptPayloadOptions, history: MuxMessage[]) {
-  const previous = history
-    .slice(findLatestContextBoundaryIndex(history) + 1)
-    .findLast((message) => message.role === "assistant")?.metadata;
-  // Rows record the canonical model (Coder ids raw), so compare both sides canonicalized.
-  const model = previous?.model == null ? undefined : normalizeToCanonical(previous.model);
-  return (
-    differs(model, normalizeToCanonical(options.modelString)) ||
-    // A route switch for the same model (anthropic: to coder:) is one too: the model section
-    // is tagged with the raw model string, and each route has its own cache.
-    differs(previous?.routeProvider, options.routeProvider) ||
-    differs(previous?.agentId, options.effectiveAgentId)
-  );
-}
-
-/** Both set and different: an old row without the field forces no re-freeze. */
-function differs(before: string | undefined, now: string | undefined): boolean {
-  return before != null && now != null && before !== now;
-}
-
-/**
- * `options.tools` with the agent_skill_read skill index frozen inside a segment: a skill added
- * mid-session (a skill commit merged into the worktree) becomes a system row naming the new
- * list, so the cached tool block stays byte-identical. The model can still load a skill the
- * frozen description lacks: agent_skill_read reads any skill by name. Replay has no tools,
- * so the records alone decide its rows.
- */
-function planSkillIndexTool(
-  options: AssemblePromptPayloadOptions,
-  history: MuxMessage[],
-  rowsSupported: boolean,
-  switched: boolean
-) {
-  if (options.replayedTurn) {
-    const record = options.replayedTurn.skillIndex;
-    return { tools: options.tools, plan: planSkillIndex(history, "", rowsSupported, { record }) };
-  }
-  const live = locateSkillIndex(options);
-  const plan = planSkillIndex(
-    history,
-    live?.block ?? "",
-    live != null && rowsSupported,
-    undefined,
-    switched
-  );
-  if (live == null || plan.systemTail === live.block) return { tools: options.tools, plan };
-  const frozen = withDescription(live.tool, live.prefix + plan.systemTail + live.rest);
-  return { tools: { ...options.tools, agent_skill_read: frozen }, plan };
-}
-
-/**
- * The agent_skill_read tool split at its skill index, only while its description still
- * starts with the section the tools were built with (skillIndexSection).
- */
-function locateSkillIndex(options: AssemblePromptPayloadOptions) {
-  const section = options.skillIndexSection;
-  const tool = options.tools?.agent_skill_read;
-  const description = typeof tool?.description === "string" ? tool.description : "";
-  if (section == null || tool == null) return undefined;
-  const head = section.prefix + section.block;
-  return description.startsWith(head)
-    ? { ...section, tool, rest: description.slice(head.length) }
-    : undefined;
-}
-
-/**
- * `tools` with the `Tool: <name>` instructions frozen inside a segment (Codex
- * PRRT_kwDOPxxmWM6vgBAW): an edited Tool: section becomes a system row, so the cached tool
- * block stays byte-identical. Replay has no tools, so the records alone decide its rows.
- */
-function planToolInstructionsTools(
-  options: AssemblePromptPayloadOptions,
-  tools: Record<string, Tool> | undefined,
-  history: MuxMessage[],
-  rowsSupported: boolean,
-  switched: boolean
-) {
-  if (options.replayedTurn) {
-    const record = options.replayedTurn.toolInstructions;
-    return { tools, plan: planToolInstructions(history, {}, rowsSupported, { record }) };
-  }
-  const live = locateToolInstructions(options);
-  const plan = planToolInstructions(
-    history,
-    live ?? {},
-    live != null && rowsSupported,
-    undefined,
-    switched
-  );
-  // A corrupt frozen record keeps the live descriptions (its rows still name the change).
-  const frozen = parseToolInstructions(plan.systemTail);
-  if (live == null || frozen == null || tools == null) return { tools, plan };
-  const withFrozen = { ...tools };
-  for (const [name, tool] of Object.entries(tools)) {
-    withFrozen[name] = withInstructions(tool, live[name], frozen[name]);
-  }
-  return { tools: withFrozen, plan };
-}
-
-/** `tool` with `frozen` instead of the `live` instructions at the end of its description. */
-function withInstructions(tool: Tool, live: string | undefined, frozen: string | undefined) {
-  if (frozen === live) return tool;
-  // locateToolInstructions checked that the description ends with "\n\n" + live.
-  const description = descriptionOf(tool);
-  const base = live == null ? description : description.slice(0, -live.length - 2);
-  return withDescription(tool, frozen == null ? base : `${base}\n\n${frozen}`);
-}
-
-/**
- * The instructions each tool of `options.tools` carries, only while every one of them still
- * ends its description (getToolsForModel appends them): else the request sends as before.
- */
-function locateToolInstructions(options: AssemblePromptPayloadOptions) {
-  if (options.toolInstructions == null || options.tools == null) return undefined;
-  const live: Record<string, string> = {};
-  for (const [name, tool] of Object.entries(options.tools)) {
-    const instructions = options.toolInstructions[name];
-    if (!instructions) continue;
-    if (!descriptionOf(tool).endsWith(`\n\n${instructions}`)) return undefined;
-    live[name] = instructions;
-  }
-  return live;
-}
-
-function descriptionOf(tool: Tool): string {
-  return typeof tool.description === "string" ? tool.description : "";
-}
-
-/** A copy of `tool` with another description (its other properties and markers kept). */
-function withDescription(tool: Tool, description: string): Tool {
-  const copy = cloneToolPreservingDescriptors(tool);
-  Object.defineProperty(copy, "description", {
-    value: description,
-    enumerable: true,
-    writable: true,
-    configurable: true,
-  });
-  return copy;
-}
-
-/**
- * Whether this request can send system-section rows. A compaction request (it has a budget)
- * sends as before and records nothing: the trim already fitted `history` to its budget, so
- * rows added now could exceed it. Its system prompt is the compact agent's, so no cached
- * prefix is lost, and its summary starts a new segment anyway.
- */
-function acceptsSystemSectionRows(options: AssemblePromptPayloadOptions, liveStable: string) {
-  return (
-    options.compactionInputBudgetTokens == null &&
-    createCachedSystemMessage(
-      liveStable,
-      options.modelString,
-      options.anthropicCacheTtl,
-      options.providersConfig
-    ) != null &&
-    acceptsVolatileSystemTailRow(
-      options.modelString,
-      options.routeProvider,
-      options.providersConfig
-    )
-  );
-}
-
-/**
- * The system prompt split into its cached stable block and the volatile tail, and where the
- * tail goes: a tail change inside a segment becomes a system row instead of a system edit
- * (prompt-cache mechanism 10, volatileSystemTail.ts). The custom-instructions block inside
- * the stable block follows the same rule (planStableSystem).
- */
-function planSystemPrompt(options: AssemblePromptPayloadOptions, history: MuxMessage[]) {
-  const volatileLength = options.volatileSystemSuffixLength ?? 0;
-  assert(
-    Number.isSafeInteger(volatileLength) &&
-      volatileLength >= 0 &&
-      (volatileLength === 0 || volatileLength < options.systemMessage.length),
-    "volatileSystemSuffixLength must leave a non-empty stable system prefix"
-  );
-  const liveStable = options.systemMessage.slice(0, options.systemMessage.length - volatileLength);
-  const rowsSupported = acceptsSystemSectionRows(options, liveStable);
-  const switched = switchesModelOrAgent(options, history);
-  const { stableSystem, plan: instructionsPlan } = planStableSystem(
-    options,
-    liveStable,
-    history,
-    rowsSupported,
-    switched
-  );
-  const cachedSystemMessage = createCachedSystemMessage(
-    stableSystem,
-    options.modelString,
-    options.anthropicCacheTtl,
-    options.providersConfig
-  );
-  const skills = planSkillIndexTool(options, instructionsPlan.messages, rowsSupported, switched);
-  const { tools, plan: toolInstructionsPlan } = planToolInstructionsTools(
-    options,
-    skills.tools,
-    skills.plan.messages,
-    rowsSupported,
-    switched
-  );
-  // Length 0 means no volatile sections, or a tail the caller could not split off (middleware
-  // edited it; turnRequestBuilder passes 0 then). Either way this request sends as before and
-  // records nothing: a row could only claim that sections still in the prompt are gone.
-  const tailPlan = planVolatileSystemTail(
-    toolInstructionsPlan.messages,
-    options.systemMessage.slice(liveStable.length),
-    volatileLength > 0 && rowsSupported,
-    options.replayedTurn,
-    switched
-  );
-  return {
-    stableSystem,
-    cachedSystemMessage,
-    tailPlan,
-    tools,
-    sentVolatileLength: volatileLength === 0 ? 0 : tailPlan.systemTail.length,
-    ...combineSectionPlans([
-      ["customInstructions", instructionsPlan],
-      ["skillIndex", skills.plan],
-      ["toolInstructions", toolInstructionsPlan],
-      ["volatileSystemTail", tailPlan],
-    ]),
-  };
-}
-
-/** The rows and records of the section plans, in the order the plans put their rows back. */
-function combineSectionPlans(plans: Array<[keyof SystemSectionRecords, VolatileSystemTailPlan]>) {
-  const records: SystemSectionRecords = {};
-  for (const [field, plan] of plans) {
-    if (plan.record != null) records[field] = plan.record;
-  }
-  return {
-    // The new rows go last, after the newest user row and its request context.
-    appendedRows: plans.flatMap(([, plan]) => plan.appendedRow ?? []),
-    records,
-    rowsText: plans.map(([, plan]) => plan.rowsText).join(""),
-  };
-}
-
 /** The providerOptions namespace this request's client reads (see messagePipeline). */
 function requestProviderOptionsNamespace(
   options: Pick<
@@ -782,6 +463,66 @@ function requestProviderOptionsNamespace(
     options.modelString,
     options.providersConfig,
     routeProvider != null && isValidProvider(routeProvider) ? routeProvider : undefined
+  );
+}
+
+/**
+ * The provider messages of a request: its history rows (each user row tagged with its
+ * session_history item ID under a token budget, the request context before the newest user row,
+ * the [CONTINUE] sentinel after a partial row), then the system-section rows, through the message
+ * pipeline with the request's options (assemblePromptPayload reports them), and the row that
+ * records the agent switch note they carry: the user row the turn's send wrote, which the note
+ * precedes, else the newest row the request sends, which it follows. `rows` are the rows the
+ * request sends (prepareProviderRequestMessages, after the system-section plan),
+ * `replayReceiptMessages` the rows searched for a thinking-repair receipt.
+ */
+export async function buildRequestMessages(
+  options: AssemblePromptPayloadOptions,
+  rows: MuxMessage[],
+  replayReceiptMessages: MuxMessage[],
+  sectionRows: MuxMessage[],
+  wire: Pick<PrepareMessagesOptions, "deferLoadingToolNames" | "toolCallReplayNamespace">
+): Promise<{ messages: ModelMessage[]; agentTransitionRow?: MuxMessage }> {
+  const historyWithSentinel = addInterruptedSentinel(
+    insertRequestContextMessage(
+      options.tagHistoryItemIds === true ? tagUserRowsWithHistoryItemIds(rows) : rows,
+      options.requestContextMessage
+    )
+  );
+  // Every row from the send's own user row on is new in this request, so a note before it keeps
+  // the last request a prefix of this one. A row the request does not send records nothing.
+  const userRow = rows.some((row) => row.id === options.turnUserRowId)
+    ? options.turnUserRowId
+    : undefined;
+  const pipeline: PrepareMessagesOptions = {
+    ...options,
+    ...wire,
+    messagesWithSentinel: [...historyWithSentinel, ...sectionRows],
+    replayReceiptMessages,
+    agentTransitionRowId: userRow ?? rows.at(-1)?.id,
+    agentTransitionBefore: userRow !== undefined,
+  };
+  const note = requestAgentTransition(pipeline);
+  return {
+    messages: await convertMessagesForProvider(pipeline),
+    agentTransitionRow: note && recordingRow(options.history, note),
+  };
+}
+
+/**
+ * The history row `note` goes next to, with the note added to its record
+ * (MuxMetadata.agentTransition).
+ */
+function recordingRow(history: MuxMessage[], note: RequestAgentTransition): MuxMessage | undefined {
+  const row = history.find((message) => message.id === note.rowId);
+  return (
+    row && {
+      ...row,
+      metadata: {
+        ...row.metadata,
+        agentTransition: [...recordedAgentTransitions(row), note.record],
+      },
+    }
   );
 }
 
@@ -808,81 +549,24 @@ export async function assemblePromptPayload(
     options.modelString,
     options.requestContextMessage
   );
-  const { stableSystem, cachedSystemMessage, tailPlan, appendedRows, tools, ...sent } =
-    planSystemPrompt(options, providerRequestMessages);
-  const historyWithSentinel = addInterruptedSentinel(
-    insertRequestContextMessage(
-      options.tagHistoryItemIds === true
-        ? tagUserRowsWithHistoryItemIds(tailPlan.messages)
-        : tailPlan.messages,
-      options.requestContextMessage
-    )
+  const sections = planSystemSections(options, providerRequestMessages);
+  const { messages, agentTransitionRow } = await buildRequestMessages(
+    options,
+    sections.tailPlan.messages,
+    prepared.activeContextMessages,
+    sections.appendedRows,
+    {
+      deferLoadingToolNames: options.tools
+        ? collectDeferLoadingToolNames(options.tools)
+        : options.deferLoadingToolNames,
+      toolCallReplayNamespace: requestProviderOptionsNamespace(options),
+    }
   );
-  let messages = await prepareMessagesForProvider({
-    messagesWithSentinel: [...historyWithSentinel, ...appendedRows],
-    replayReceiptMessages: prepared.activeContextMessages,
-    effectiveAgentId: options.effectiveAgentId,
-    toolNamesForSentinel: options.toolNamesForSentinel,
-    planContentForTransition: options.planContentForTransition,
-    planFilePath: options.planFilePath,
-    postCompactionAttachments: options.postCompactionAttachments,
-    providerForMessages: options.providerForMessages,
-    effectiveThinkingLevel: options.effectiveThinkingLevel,
-    modelString: options.modelString,
-    providersConfig: options.providersConfig,
-    anthropicCacheTtl: options.anthropicCacheTtl,
-    workspaceId: options.workspaceId,
-    deferLoadingToolNames: options.tools
-      ? collectDeferLoadingToolNames(options.tools)
-      : options.deferLoadingToolNames,
-    toolCallReplayNamespace: requestProviderOptionsNamespace(options),
-    dropToolMedia: options.dropToolMedia,
-  });
-  // Without a cached system row nothing is frozen (rowsSupported), so this is also the sent one.
-  let system: Instructions | undefined = options.systemMessage;
-  // Uncached trailing block: the stable block keeps the cache breakpoint.
-  const volatileRows: SystemModelMessage[] =
-    tailPlan.systemTail.length > 0 ? [{ role: "system", content: tailPlan.systemTail }] : [];
-  if (cachedSystemMessage) {
-    // Anthropic requires the cached system row in messages and no separate system parameter.
-    messages = [cachedSystemMessage, ...volatileRows, ...messages];
-    system = undefined;
-  } else {
-    const openaiCachedSystem = createOpenAICachedSystemMessage(
-      stableSystem,
-      options.modelString,
-      options.routeProvider,
-      options.providersConfig ?? null,
-      { openaiWireFormat: options.openaiWireFormat }
-    );
-    // Providers without explicit breakpoints get the full string; the
-    // volatile tail is still last, which suits automatic prefix caching.
-    system =
-      openaiCachedSystem == null
-        ? options.systemMessage
-        : volatileRows.length > 0
-          ? [openaiCachedSystem, ...volatileRows]
-          : openaiCachedSystem;
-  }
-
+  reportProviderMessages(options.workspaceId, options.providerForMessages, messages);
   return {
     providerRequestMessages,
-    messages,
-    system,
-    ...sent.records,
-    sentSystem: {
-      message: stableSystem + tailPlan.systemTail,
-      volatileSuffixLength: sent.sentVolatileLength,
-      rowsText: sent.rowsText,
-    },
-    tools: tools
-      ? applyCacheControlToTools(
-          tools,
-          options.modelString,
-          options.anthropicCacheTtl,
-          options.providersConfig
-        )
-      : undefined,
+    agentTransitionRow,
+    ...sendSystemSections(options, sections, messages),
   };
 }
 

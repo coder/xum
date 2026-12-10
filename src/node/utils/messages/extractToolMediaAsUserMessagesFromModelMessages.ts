@@ -35,15 +35,17 @@ type ToolResultOutput = ToolResultPart["output"];
  * holdsDeferredProviderToolCall).
  *
  * `dropToolMedia` drops every tool attachment (the user's own uploads stay), for the retry of a
- * request the provider rejected as too large.
+ * request the provider rejected as too large. `droppedToolCallIds` drops the attachments of those
+ * calls' results alone: the ones such a retry dropped, which every later request drops again.
  */
 export async function extractToolMediaAsUserMessagesFromModelMessages(
   input: ModelMessage[],
-  options: { dropToolMedia?: boolean } = {}
+  options: { dropToolMedia?: boolean; droppedToolCallIds?: ReadonlySet<string> } = {}
 ): Promise<ModelMessage[]> {
   const { messages, pools, evictedSyntheticParts, omittedByPart } = await planWithInlineMedia(
     input,
-    options.dropToolMedia === true
+    options.dropToolMedia === true,
+    options.droppedToolCallIds
   );
   const { extractionsByPart } = pools;
   const nothingToRewrite = extractionsByPart.size === 0 && evictedSyntheticParts.size === 0;
@@ -218,11 +220,15 @@ async function createInlineMediaOutput(
 const MAX_INLINE_MEDIA_PREPARE_ROUNDS = 3;
 
 /** Plans the cap and prepares the inline media it keeps (see MAX_INLINE_MEDIA_PREPARE_ROUNDS). */
-async function planWithInlineMedia(input: ModelMessage[], dropToolMedia: boolean) {
+async function planWithInlineMedia(
+  input: ModelMessage[],
+  dropToolMedia: boolean,
+  droppedToolCallIds: ReadonlySet<string> | undefined
+) {
   let messages = input;
   for (let round = 0; ; round++) {
     const pools = collectToolMedia(messages);
-    const plan = planRequestMediaCap(pools, dropToolMedia);
+    const plan = planRequestMediaCap(pools, dropToolMedia, droppedToolCallIds);
     if (round === MAX_INLINE_MEDIA_PREPARE_ROUNDS) {
       const evicted = new Set(plan.evictedSyntheticParts);
       for (const item of unpreparedInlineMedia(messages)) evicted.add(item);
@@ -260,19 +266,32 @@ function unpreparedInlineMedia(messages: ModelMessage[]): object[] {
  * evicted, and new extractions are omitted behind bounded placeholders. One order for both
  * keeps a rebuild (which extracts every step's media again) and an in-turn step (which sees
  * earlier steps' media as synthetic parts) dropping the same items. `dropToolMedia` leaves no
- * allowance, so every item is dropped. The drop count is rounded up to whole eviction blocks
- * (see TOOL_MEDIA_EVICTION_BLOCK); it must stay monotone in the item count, or an evicted
+ * allowance, so every item is dropped. The media of `droppedToolCallIds` is dropped first and
+ * takes no allowance: an in-turn step sees it as the notes the rebuild sent, so both count the
+ * same items against the cap. The drop count of the kept media is rounded up to whole eviction
+ * blocks (see TOOL_MEDIA_EVICTION_BLOCK); it must stay monotone in the item count, or an evicted
  * image would come back and rewrite the cache prefix again.
  */
-function planRequestMediaCap(pools: ToolMediaPools, dropToolMedia: boolean) {
+function planRequestMediaCap(
+  pools: ToolMediaPools,
+  dropToolMedia: boolean,
+  droppedToolCallIds: ReadonlySet<string> | undefined
+) {
   const allowance = dropToolMedia ? 0 : MAX_EXTRACTED_TOOL_MEDIA_PARTS_PER_REQUEST;
   const budget = Math.max(0, allowance - pools.reservedMediaParts);
-  const overBudget = Math.max(
-    0,
-    pools.syntheticMediaParts.length + pools.totalAttachments - budget
-  );
+  const isDropped = (entry: ToolMediaPools["order"][number]) =>
+    entry.callId != null && droppedToolCallIds?.has(entry.callId) === true;
+  const dropped = pools.order.filter(isDropped);
+  const kept = pools.order.filter((entry) => !isDropped(entry));
+  const count = (entries: ToolMediaPools["order"]) =>
+    entries.reduce((sum, entry) => sum + entry.count, 0);
+  const overBudget = Math.max(0, count(kept) - budget);
   const block = budget >= 2 * TOOL_MEDIA_EVICTION_BLOCK ? TOOL_MEDIA_EVICTION_BLOCK : 1;
-  return planMediaCap(pools.order, Math.ceil(overBudget / block) * block);
+  // planMediaCap drops from the front: every dropped item, then the oldest kept over budget.
+  return planMediaCap(
+    [...dropped, ...kept],
+    count(dropped) + Math.ceil(overBudget / block) * block
+  );
 }
 
 /**
@@ -315,8 +334,11 @@ interface ToolMediaPools {
   totalAttachments: number;
   reservedMediaParts: number;
   syntheticMediaParts: unknown[];
-  /** Evictable media and extractions in message order, oldest first (see planMediaCap). */
-  order: Array<{ key: object; count: number; extraction: boolean }>;
+  /**
+   * Evictable media and extractions in message order, oldest first (see planMediaCap), with the
+   * tool call whose result holds them (none for a synthetic part of an earlier step).
+   */
+  order: Array<{ key: object; count: number; extraction: boolean; callId?: string }>;
 }
 
 /** Drops the oldest `dropCount` media items of `order`: evicts existing ones, omits extractions. */
@@ -334,9 +356,9 @@ function planMediaCap(order: ToolMediaPools["order"], dropCount: number) {
   return { evictedSyntheticParts, omittedByPart };
 }
 
-function addEvictableMedia(pools: ToolMediaPools, parts: object[]): void {
+function addEvictableMedia(pools: ToolMediaPools, parts: object[], callId?: string): void {
   pools.syntheticMediaParts.push(...parts);
-  for (const key of parts) pools.order.push({ key, count: 1, extraction: false });
+  for (const key of parts) pools.order.push({ key, count: 1, extraction: false, callId });
 }
 
 function collectMessageMedia(part: unknown, pools: ToolMediaPools): void {
@@ -357,7 +379,7 @@ function collectToolResultMedia(part: ToolResultPart, pools: ToolMediaPools): vo
     // see holdsDeferredProviderToolCall). Both are evictable oldest-first like synthetic tool
     // media, or a screenshot loop could pass the provider's limit, and a rebuild (which
     // extracts that media again) and an in-turn step would drop different items.
-    addEvictableMedia(pools, inlineToolResultMedia(part.output));
+    addEvictableMedia(pools, inlineToolResultMedia(part.output), part.toolCallId);
     return;
   }
   // This part is extracted again, which leaves its inline media in place: it reserves its share.
@@ -366,7 +388,12 @@ function collectToolResultMedia(part: ToolResultPart, pools: ToolMediaPools): vo
   }
   pools.extractionsByPart.set(part, extracted);
   pools.totalAttachments += extracted.attachments.length;
-  pools.order.push({ key: part, count: extracted.attachments.length, extraction: true });
+  pools.order.push({
+    key: part,
+    count: extracted.attachments.length,
+    extraction: true,
+    callId: part.toolCallId,
+  });
 }
 
 /** Media items a tool result carries inline (see collectToolResultMedia). */

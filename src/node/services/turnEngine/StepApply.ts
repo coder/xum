@@ -5,9 +5,13 @@
  * the step's reasoning and step-start intents move the receipt.
  */
 import type { LanguageModelV2Usage } from "@ai-sdk/provider";
+import type { MuxToolPart } from "@/common/types/message";
 import type { ToolCallEndEvent } from "@/common/types/stream";
 import assert from "@/common/utils/assert";
-import { modelOnlyNotificationsField } from "@/common/utils/tools/internalToolResultFields";
+import {
+  TOOL_PAYLOAD_DEPTH_REJECTION,
+  valueExceedsDepth,
+} from "@/common/utils/tools/toolPayloadDepth";
 import { log, type Logger } from "@/node/services/log";
 import type { ToolCallDisplayRegistry } from "@/node/services/toolCallDisplayRegistry";
 import type { FoldIntent, FoldStep, FoldView } from "@/node/services/turnEngine/partFold";
@@ -18,7 +22,11 @@ import {
   type TurnEvents,
 } from "@/node/services/turnEngine/TurnEvents";
 import type { TurnRegistry } from "@/node/services/turnEngine/TurnRegistry";
-import type { StreamManagerTokenTracker, WorkspaceId } from "@/node/services/turnEngine/types";
+import type {
+  StreamManagerTokenTracker,
+  WorkflowRunToolAttachment,
+  WorkspaceId,
+} from "@/node/services/turnEngine/types";
 import type { TurnState, WorkspaceStreamInfo } from "@/node/services/turnEngine/turnState";
 import type { UsageLedger } from "@/node/services/turnEngine/UsageLedger";
 import { nodeClock } from "@/node/utils/hostClock";
@@ -51,6 +59,9 @@ export interface PartLoopState {
  * read-only, so only StepApply, its owner, takes this type and writes it.
  */
 type StepStream = WorkspaceStreamInfo & TurnState;
+
+/** What partFold read from one tool result, for completeToolCall to persist. */
+type ToolCompletion = Omit<Extract<FoldIntent, { _tag: "FinishToolCall" }>, "_tag">;
 
 function recordStepStart(streamInfo: StepStream): void {
   const start = streamInfo.parts.length;
@@ -239,6 +250,67 @@ export function nextPartTimestamp(streamInfo: StepStream): number {
   return timestamp;
 }
 
+type ToolResultFields = Pick<
+  Extract<MuxToolPart, { state: "output-available" }>,
+  "state" | "output" | "mcpServer"
+>;
+
+/** Put a completed call's result on its tool part. */
+function storeToolResult(
+  streamInfo: StepStream,
+  toolCalls: ToolCallMap,
+  completion: ToolCompletion,
+  result: ToolResultFields
+): void {
+  const { toolCallId, modelOnlyNotifications, errorText } = completion;
+  // Set even when undefined: an earlier completion's notes (or error) must not outlive it
+  // (#6665).
+  const fields = { ...result, modelOnlyNotifications, errorText };
+  const index = streamInfo.parts.findIndex(
+    (p) => p.type === "dynamic-tool" && p.toolCallId === toolCallId
+  );
+  if (index === -1) {
+    // Fallback: if the matching tool-call part is missing, still persist output so the UI does
+    // not stay stuck in input-available. Input may be missing for provider-native tools.
+    streamInfo.parts.push({
+      type: "dynamic-tool",
+      toolCallId,
+      toolName: completion.toolName,
+      input: toolCalls.get(toolCallId)?.input ?? null,
+      ...fields,
+      timestamp: nextPartTimestamp(streamInfo),
+    });
+    return;
+  }
+  // findIndex above matched a dynamic-tool part.
+  const existingPart = streamInfo.parts[index] as MuxToolPart;
+  streamInfo.parts[index] = { ...existingPart, ...fields };
+}
+
+/**
+ * The output-available part storeToolResult left for `toolCallId`, with the workflow run that
+ * was attached before the part existed (TurnEvents). Request building strips the run
+ * (applyToolOutputRedaction), so only the UI reads it.
+ */
+function attachWorkflowRun(
+  streamInfo: StepStream,
+  toolCallId: string,
+  pendingAttachment: WorkflowRunToolAttachment | undefined
+): Extract<MuxToolPart, { state: "output-available" }> {
+  const index = streamInfo.parts.findIndex(
+    (p) => p.type === "dynamic-tool" && p.toolCallId === toolCallId
+  );
+  const part = streamInfo.parts[index];
+  assert(
+    part?.type === "dynamic-tool" && part.state === "output-available",
+    "storeToolResult leaves an output-available part"
+  );
+  if (pendingAttachment == null) return part;
+  const attached = { ...part, workflowRun: pendingAttachment };
+  streamInfo.parts[index] = attached;
+  return attached;
+}
+
 export interface StepApplyDeps {
   readonly turnEvents: Pick<
     TurnEvents<WorkspaceStreamInfo>,
@@ -257,6 +329,22 @@ export interface StepApplyDeps {
     workspaceId: WorkspaceId,
     streamInfo: WorkspaceStreamInfo
   ) => Promise<void>;
+}
+
+/**
+ * A tool output as the row keeps it: what the turn sent for it, so the next turn's rebuild
+ * repeats those bytes (prompt-cache prefix, requestPrefixParity.oracle.ts).
+ * - `undefined` went out as JSON null (the AI SDK's toJSONValue). A part without an output is no
+ *   readable row (isReadableHistoryMessage), so the whole assistant row vanished from every later
+ *   request.
+ * - Past MAX_TOOL_PAYLOAD_JSON_DEPTH every read replaces the output with a rejection text
+ *   (boundToolPayloadDepth), and the turn's next step sent that text too
+ *   (sanitizeToolResultOutput), so the row keeps it.
+ * Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-08: normalize both at persistence.
+ */
+export function persistableToolOutput(output: unknown): unknown {
+  if (output === undefined) return null;
+  return valueExceedsDepth(output) ? TOOL_PAYLOAD_DEPTH_REJECTION : output;
 }
 
 export class StepApply {
@@ -384,16 +472,7 @@ export class StepApply {
       }
       case "FinishToolCall":
         // Use shared completion logic (await to ensure partial is flushed before event)
-        return this.finishToolCall(
-          workspaceId,
-          streamInfo,
-          loop.toolCalls,
-          intent.toolCallId,
-          intent.toolName,
-          intent.output,
-          intent.providerExecuted,
-          intent.modelOnlyNotifications
-        );
+        return this.finishToolCall(workspaceId, streamInfo, loop.toolCalls, intent);
       case "EmitToolCallDelta":
         return this.emitToolCallDeltaIfPresent(workspaceId, streamInfo, intent.part);
       case "SchedulePartialWrite":
@@ -524,9 +603,6 @@ export class StepApply {
     const target = streamInfo.parts[intent.index];
     // partFold read the index from this array in the same synchronous turn.
     assert(target?.type === "reasoning", "partFold updates only reasoning parts");
-    if (intent.signature) {
-      target.signature = intent.signature;
-    }
     target.providerOptions = intent.providerOptions;
     if (intent.trackInBlock && streamInfo.currentReasoningBlock) {
       streamInfo.currentReasoningBlock.lastPart = target;
@@ -600,54 +676,15 @@ export class StepApply {
     workspaceId: WorkspaceId,
     streamInfo: StepStream,
     toolCalls: ToolCallMap,
-    toolCallId: string,
-    toolName: string,
-    output: unknown,
-    providerExecuted?: boolean,
-    modelOnlyNotifications?: string[]
+    completion: ToolCompletion
   ): Promise<void> {
-    // Find and update the existing tool part
-    const existingPartIndex = streamInfo.parts.findIndex(
-      (p) => p.type === "dynamic-tool" && p.toolCallId === toolCallId
-    );
+    const { toolCallId, toolName, providerExecuted } = completion;
     const pendingAttachment = this.deps.turnEvents.takePendingWorkflowRunAttachment(
       streamInfo,
       toolCallId
     );
-    const mcpServer = streamInfo.executionScope
-      ? this.deps.toolCallDisplayRegistry.take(streamInfo.executionScope, toolCallId)
-      : undefined;
-
-    if (existingPartIndex !== -1) {
-      const existingPart = streamInfo.parts[existingPartIndex];
-      if (existingPart.type === "dynamic-tool") {
-        streamInfo.parts[existingPartIndex] = {
-          ...existingPart,
-          ...(pendingAttachment != null ? { workflowRun: pendingAttachment } : {}),
-          ...(mcpServer ? { mcpServer } : {}),
-          state: "output-available" as const,
-          output,
-          // Set even when undefined: an earlier completion's notes must not outlive it (#6665).
-          modelOnlyNotifications,
-        };
-      }
-    } else {
-      // Fallback: if the matching tool-call part is missing, still persist output so the UI
-      // does not stay stuck in input-available. Input may be missing for provider-native tools.
-      const toolCall = toolCalls.get(toolCallId);
-      streamInfo.parts.push({
-        type: "dynamic-tool" as const,
-        toolCallId,
-        toolName,
-        state: "output-available" as const,
-        input: toolCall?.input ?? null,
-        output,
-        ...modelOnlyNotificationsField(modelOnlyNotifications),
-        ...(mcpServer ? { mcpServer } : {}),
-        timestamp: nextPartTimestamp(streamInfo),
-        ...(pendingAttachment != null ? { workflowRun: pendingAttachment } : {}),
-      });
-    }
+    this.storeCompletion(streamInfo, toolCalls, completion);
+    const part = attachWorkflowRun(streamInfo, toolCallId, pendingAttachment);
 
     // CRITICAL: Flush partial to disk BEFORE emitting event
     // This ensures listeners (like sendQueuedMessages) see the tool result when they
@@ -673,33 +710,40 @@ export class StepApply {
       messageId: streamInfo.messageId,
       toolCallId,
       toolName,
-      result: output,
-      ...(mcpServer ? { mcpServer } : {}),
+      result: part.output,
+      ...(part.mcpServer ? { mcpServer: part.mcpServer } : {}),
       ...(providerExecuted === true ? { providerExecuted: true } : {}),
       timestamp: completionTimestamp,
     } as ToolCallEndEvent);
+  }
+
+  /**
+   * Put a completed call's result on its tool part as the row keeps it: the output the turn
+   * sent (persistableToolOutput) and the MCP server that ran it (mcpModelOutput replays its
+   * conversion). completeToolCall then attaches its workflow run and announces the part.
+   */
+  private storeCompletion(
+    streamInfo: StepStream,
+    toolCalls: ToolCallMap,
+    completion: ToolCompletion
+  ): void {
+    const mcpServer = streamInfo.executionScope
+      ? this.deps.toolCallDisplayRegistry.take(streamInfo.executionScope, completion.toolCallId)
+      : undefined;
+    storeToolResult(streamInfo, toolCalls, completion, {
+      state: "output-available",
+      output: persistableToolOutput(completion.output),
+      ...(mcpServer ? { mcpServer } : {}),
+    });
   }
 
   private async finishToolCall(
     workspaceId: WorkspaceId,
     streamInfo: WorkspaceStreamInfo,
     toolCalls: ToolCallMap,
-    toolCallId: string,
-    toolName: string,
-    output: unknown,
-    providerExecuted?: boolean,
-    modelOnlyNotifications?: string[]
+    completion: ToolCompletion
   ): Promise<void> {
-    await this.completeToolCall(
-      workspaceId,
-      streamInfo,
-      toolCalls,
-      toolCallId,
-      toolName,
-      output,
-      providerExecuted,
-      modelOnlyNotifications
-    );
+    await this.completeToolCall(workspaceId, streamInfo, toolCalls, completion);
     await this.deps.turnRegistry.checkSoftCancelStream(workspaceId, streamInfo);
   }
 

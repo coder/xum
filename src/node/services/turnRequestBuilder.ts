@@ -55,7 +55,12 @@ import type { DebugLlmRequestSnapshot } from "@/common/types/debugLlmRequest";
 import type { SendMessageError } from "@/common/types/errors";
 import type { GoalSyntheticMessageKind, TaskTurnKind } from "@/constants/goals";
 import type { TurnAcceptanceOrigin } from "./taskWorkspaceSeam";
-import type { MuxMessage, MuxMessageMetadata, SystemSectionRecords } from "@/common/types/message";
+import type {
+  MuxMessage,
+  MuxMessageMetadata,
+  MuxMetadata,
+  SystemSectionRecords,
+} from "@/common/types/message";
 import type { AutoModelRoutingRecord } from "@/common/types/autoModelRouting";
 import { createMuxMessage, SYSTEM_SECTION_RECORD_FIELDS } from "@/common/types/message";
 import type { MuxProviderOptions } from "@/common/types/providerOptions";
@@ -86,7 +91,7 @@ import { type DurableEventJournal } from "@/node/utils/journal/durableEventJourn
 import { formatMcpAppModelContextSection } from "@/node/services/mcpAppResultStore";
 import type { InitStateManager } from "./initStateManager";
 import { runLanguageModelCleanup } from "./languageModelCleanup";
-import { log } from "./log";
+import { log, type Logger } from "./log";
 import {
   type AgentInterfaceStatusPageTurn,
   isStatusPageAgentMode,
@@ -256,6 +261,7 @@ import {
   buildPlanInstructions,
   buildContextWindowSection,
   buildStreamSystemContext,
+  countContextBoundarySlicedRows,
   formatMcpWarningSection,
   measureWholeVolatileSystemSuffix,
   prepareProviderRequestMessages,
@@ -437,6 +443,8 @@ export interface StreamMessageOptions {
   compactionContextRetryAvailable?: boolean;
   /** See AssemblePromptPayloadOptions.dropToolMedia; AgentSession sets it after a 413. */
   dropToolMedia?: boolean;
+  /** See AssemblePromptPayloadOptions.turnUserRowId; AgentSession sets it for a send. */
+  turnUserRowId?: string;
   /**
    * Model floor already resolved by AgentSession (config.json
    * minThinkingLevelByModel → resolveMinimumThinkingLevel). Passed down so
@@ -621,6 +629,8 @@ interface FoldedStreamState<TMessages, TTail> {
   contextBudgetEstimate?: number;
   /** The turn anchor that count used; a rebuild at another level carries its own (#7662). */
   contextBudgetTurnAnchor?: TurnBudgetAnchor;
+  /** The row that records the note `messages` send (PromptPayload.agentTransitionRow). */
+  agentTransitionRow?: MuxMessage;
 }
 
 /**
@@ -648,6 +658,7 @@ async function foldPendingThinkingOverrides<TMessages, TTail>(
       systemMessageTokens: number;
       contextBudgetEstimate?: number;
       contextBudgetTurnAnchor?: TurnBudgetAnchor;
+      agentTransitionRow?: MuxMessage;
     }>;
     currentEffectiveLevelRef: { current: ThinkingLevel };
     /** Leave pending changes for StreamManager's step 0 (after a published stage, #5286). */
@@ -679,6 +690,7 @@ async function foldPendingThinkingOverrides<TMessages, TTail>(
         systemMessageTokens: rebuilt.systemMessageTokens,
         contextBudgetEstimate: rebuilt.contextBudgetEstimate,
         contextBudgetTurnAnchor: rebuilt.contextBudgetTurnAnchor,
+        agentTransitionRow: rebuilt.agentTransitionRow,
       };
     } catch (error) {
       if (error instanceof ContextBudgetExceededError) return { exceeded: error.details };
@@ -719,6 +731,7 @@ interface TurnStartPayload<TMessages, TTail> {
   systemRecords: TTail;
   systemMessageTokens: number;
   requestHistorySequence: number;
+  agentTransitionRow?: MuxMessage;
 }
 
 /**
@@ -738,6 +751,7 @@ async function applyTurnStartStage<TMessages, TTail>(input: {
     systemRecords: TTail;
     systemMessageTokens: number;
     contextBudgetEstimate?: number;
+    agentTransitionRow?: MuxMessage;
   }>;
   abortSignal: AbortSignal;
   current: TurnStartPayload<TMessages, TTail>;
@@ -760,6 +774,7 @@ async function applyTurnStartStage<TMessages, TTail>(input: {
     systemRecords: candidate.systemRecords,
     systemMessageTokens: candidate.systemMessageTokens,
     requestHistorySequence: stage.row.metadata?.historySequence ?? current.requestHistorySequence,
+    agentTransitionRow: candidate.agentTransitionRow,
   };
 }
 
@@ -918,6 +933,35 @@ function rowSystemRecords(
     records[field] = payload[field] ?? continuation?.metadata?.[field];
   }
   return records;
+}
+
+/**
+ * Persists the row that records the request's agent switch note (PromptPayload.agentTransitionRow)
+ * before the request goes out, so every later request, and a reload, sends the note there again,
+ * even when the turn leaves no reply row. Self-healing: a failed write leaves the note unrecorded,
+ * and the next request is written from the history as it is.
+ */
+async function recordAgentTransitionRow(
+  historyService: Pick<HistoryService, "updateHistory">,
+  workspaceId: string,
+  row: MuxMessage | undefined,
+  workspaceLog: Pick<Logger, "warn">
+): Promise<void> {
+  if (row == null) return;
+  const recorded = await historyService.updateHistory(workspaceId, row);
+  if (!recorded.success) {
+    workspaceLog.warn("Failed to record the agent switch note on its row", {
+      error: recorded.error,
+    });
+  }
+}
+
+/**
+ * The record of a turn built with dropToolMedia (MuxMetadata.toolMediaDropped): every later request
+ * sends the tool media of the rows before it as the omission notes this turn sent.
+ */
+function toolMediaDroppedMetadata(dropToolMedia: boolean | undefined): Partial<MuxMetadata> {
+  return dropToolMedia === true ? { toolMediaDropped: true } : {};
 }
 
 /** The assistant row's records (MuxMetadata.volatileSystemTail etc.); absent records nothing. */
@@ -1799,6 +1843,7 @@ export class TurnRequestBuilder {
       compactionInputBudgetScale,
       compactionContextRetryAvailable,
       dropToolMedia,
+      turnUserRowId,
       muxMetadata,
       minThinkingLevel: providedMinThinkingLevel,
     } = opts;
@@ -2150,8 +2195,15 @@ export class TurnRequestBuilder {
     // the config identity: a gateway-scoped coder:<instance>/<model> request
     // sends Anthropic/OpenAI-shaped bytes, so wire-specific transforms must
     // still run for it.
-    const { activeContextMessages, providerRequestMessages, contextBoundarySlicedCount } =
-      prepareProviderRequestMessages(messages, wireProviderName, effectiveThinkingLevel);
+    const { activeContextMessages, providerRequestMessages } = prepareProviderRequestMessages(
+      messages,
+      wireProviderName,
+      effectiveThinkingLevel
+    );
+    const contextBoundarySlicedCount = countContextBoundarySlicedRows(
+      messages,
+      activeContextMessages
+    );
     if (contextBoundarySlicedCount > 0) {
       log.debug("Prepared provider history window", {
         workspaceId,
@@ -3718,6 +3770,7 @@ export class TurnRequestBuilder {
               ...compactionInputBudget,
               dropToolMedia,
               requestContextMessage: mcpAppContextMessage,
+              turnUserRowId,
             },
             {
               enabled: tokenBudgetEnabled,
@@ -3781,6 +3834,7 @@ export class TurnRequestBuilder {
             contextBudgetTurnAnchor: rebuiltPayload.contextBudgetTurnAnchor,
             systemMessageTokens: sent.tokens,
             systemRecords: rowSystemRecords(rebuiltPayload, options.partialContinuationMessage),
+            agentTransitionRow: rebuiltPayload.agentTransitionRow,
           };
         };
         const rebuildFirstStepForThinkingLevel: RebuildFirstStepForThinkingLevel = async (
@@ -3799,6 +3853,7 @@ export class TurnRequestBuilder {
           system: sent.system,
           engineSystem: attemptPayload.system,
           systemRecords: rowSystemRecords(attemptPayload, options.partialContinuationMessage),
+          agentTransitionRow: attemptPayload.agentTransitionRow,
           contextBudgetLimit: attemptPayload.contextBudgetLimit,
           contextBudgetTurnAnchor: attemptPayload.contextBudgetTurnAnchor,
           contextBudgetEstimate: attemptPayload.contextBudgetEstimate,
@@ -3829,6 +3884,7 @@ export class TurnRequestBuilder {
               systemMessageTokens: sent.tokens,
               engineSystem: payload.system,
               systemRecords: rowSystemRecords(payload, options.partialContinuationMessage),
+              agentTransitionRow: payload.agentTransitionRow,
               messages: payload.messages,
               contextBudgetLimit: payload.contextBudgetLimit,
               contextBudgetTurnAnchor: payload.contextBudgetTurnAnchor,
@@ -3954,6 +4010,7 @@ export class TurnRequestBuilder {
         systemMessageTokens,
         contextBudgetEstimate: primaryRequest.contextBudgetEstimate,
         contextBudgetTurnAnchor: primaryRequest.contextBudgetTurnAnchor,
+        agentTransitionRow: primaryRequest.agentTransitionRow,
       });
       if ("exceeded" in streamState) {
         runLanguageModelCleanup(modelResult.data.model);
@@ -3967,6 +4024,7 @@ export class TurnRequestBuilder {
         systemRecords: streamState.systemRecords,
         systemMessageTokens: streamState.systemMessageTokens,
         requestHistorySequence,
+        agentTransitionRow: streamState.agentTransitionRow,
       };
       const staged = await applyTurnStartStage({
         onTurnStartStage: turnStartStage,
@@ -3986,6 +4044,7 @@ export class TurnRequestBuilder {
         messages: staged.messages,
         systemRecords: staged.systemRecords,
         systemMessageTokens: staged.systemMessageTokens,
+        agentTransitionRow: staged.agentTransitionRow,
       };
       ({ systemMessageTokens } = streamState);
       if (combinedAbortSignal.aborted)
@@ -4002,8 +4061,16 @@ export class TurnRequestBuilder {
         model: canonicalModelString,
         systemMessageTokens,
         agentId: effectiveAgentId,
+        // Before the request goes out, so a reload or a later turn drops the same media.
+        ...toolMediaDroppedMetadata(dropToolMedia),
       });
 
+      await recordAgentTransitionRow(
+        this.dependencies.historyService,
+        workspaceId,
+        streamState.agentTransitionRow,
+        workspaceLog
+      );
       const appendResult = await this.dependencies.historyService.appendToHistory(
         workspaceId,
         assistantMessage
@@ -4373,6 +4440,7 @@ export class TurnRequestBuilder {
           agentId: effectiveAgentId,
           // Where this request sent the volatile system tail, so the next rebuild repeats it.
           ...systemRecordsMetadata(streamSystemRecords),
+          ...toolMediaDroppedMetadata(dropToolMedia),
           ...(legacyModeForMetadata != null ? { mode: legacyModeForMetadata } : {}),
           ...(routeProvider != null ? { routeProvider } : {}),
           ...(muxMetadata !== undefined ? { muxMetadata } : {}),

@@ -191,14 +191,18 @@ describe("MCP identity on failed tool calls", () => {
     expect(h.registry.take(failureScope, "call")).toBeUndefined();
   });
 
-  test("without a handshake identity or an open scope a failure publishes nothing", async () => {
+  test("without a handshake identity a failure publishes the connection, without a scope nothing", async () => {
     const unknownServer = failingHarness({ execute: () => Promise.reject(new Error("boom")) });
     expect(
       await rejectionOf(() =>
         unknownServer.execute({}, { toolCallId: "call", messages: [], context: undefined })
       )
     ).toMatchObject({ message: "boom" });
-    expect(unknownServer.registry.take(failureScope, "call")).toBeUndefined();
+    // No badge, but the part is still marked as an MCP call.
+    expect(unknownServer.registry.take(failureScope, "call")).toStrictEqual({
+      connection: failureConnection,
+      source: "connection",
+    });
 
     const closed = failingHarness({ execute: () => Promise.reject(new Error("boom")), identity });
     closed.registry.close(failureScope);

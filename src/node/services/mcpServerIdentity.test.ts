@@ -322,15 +322,16 @@ describe("buildToolCallDisplay", () => {
     websiteUrl: "https://www.notion.so",
   };
 
-  test("returns the validated snapshot and undefined without identity", () => {
+  test("returns the validated snapshot, without an identity too", () => {
     expect(buildToolCallDisplay({ connection, identity, source: "response" })).toStrictEqual({
       connection,
       identity,
       source: "response",
     });
+    // Still a snapshot: it marks the call as MCP for the request replay.
     expect(
       buildToolCallDisplay({ connection, identity: undefined, source: "connection" })
-    ).toBeUndefined();
+    ).toStrictEqual({ connection, source: "connection" });
   });
 
   test("returns undefined when the connection itself is invalid", () => {
@@ -365,11 +366,11 @@ describe("buildToolCallDisplay", () => {
     expect(snapshot).toBeDefined();
     expect(utf8Bytes(snapshot)).toBeLessThanOrEqual(MCP_IDENTITY_LIMITS.displaySnapshotMaxBytes);
     // Required fields, title and website all survive at their maximum length; only the description goes.
-    expect(snapshot!.identity.name).toBe(maxIdentity.name);
-    expect(snapshot!.identity.version).toBe(maxIdentity.version);
-    expect(snapshot!.identity.title).toBe(maxIdentity.title);
-    expect(snapshot!.identity.websiteUrl).toBe(maxIdentity.websiteUrl);
-    expect(snapshot!.identity.description).toBeUndefined();
+    expect(snapshot?.identity?.name).toBe(maxIdentity.name);
+    expect(snapshot?.identity?.version).toBe(maxIdentity.version);
+    expect(snapshot?.identity?.title).toBe(maxIdentity.title);
+    expect(snapshot?.identity?.websiteUrl).toBe(maxIdentity.websiteUrl);
+    expect(snapshot?.identity?.description).toBeUndefined();
     expect(snapshot!.connection).toStrictEqual(maxConnection);
   });
 
@@ -385,8 +386,8 @@ describe("buildToolCallDisplay", () => {
     expect(snapshot).toBeDefined();
     expect(snapshot!.app).toBeUndefined();
     // Without the link the identity keeps what fits (as in the test above).
-    expect(snapshot!.identity.title).toBe(maxIdentity.title);
-    expect(snapshot!.identity.websiteUrl).toBe(maxIdentity.websiteUrl);
+    expect(snapshot?.identity?.title).toBe(maxIdentity.title);
+    expect(snapshot?.identity?.websiteUrl).toBe(maxIdentity.websiteUrl);
     // A link that fits is kept.
     expect(
       buildToolCallDisplay({
@@ -441,9 +442,9 @@ describe("buildToolCallDisplay", () => {
       identity: { ...heavyIdentity, title: "Notion" },
       source: "connection",
     });
-    expect(withoutHeavyTitle!.identity.title).toBe("Notion");
-    expect(withoutHeavyTitle!.identity.websiteUrl).toBeUndefined();
-    expect(withoutHeavyTitle!.identity.description).toBeUndefined();
+    expect(withoutHeavyTitle?.identity?.title).toBe("Notion");
+    expect(withoutHeavyTitle?.identity?.websiteUrl).toBeUndefined();
+    expect(withoutHeavyTitle?.identity?.description).toBeUndefined();
   });
 });
 
@@ -534,9 +535,10 @@ describe("MCP identity schemas", () => {
     const over = { connection: maxConnection, identity: maxIdentity, source: "connection" };
     expect(utf8Bytes(over)).toBeGreaterThan(MCP_IDENTITY_LIMITS.displaySnapshotMaxBytes);
     expect(MCPToolCallDisplaySchema.safeParse(over).success).toBe(false);
+    // No identity is valid: the snapshot still marks the call as MCP.
     expect(
       MCPToolCallDisplaySchema.safeParse({ connection: maxConnection, source: "response" }).success
-    ).toBe(false);
+    ).toBe(true);
   });
 
   test("test results tolerate malformed serverInfo", () => {
