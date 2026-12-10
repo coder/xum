@@ -1098,6 +1098,23 @@ describe("bash tool", () => {
     expect(isForegroundSuccess(result) && result.output).toBe("a\nb\nc\n");
   });
 
+  it("joins a CR and LF split across chunks into one line end", async () => {
+    using testEnv = createTestBashTool();
+    const result = (await testEnv.tool.execute!(
+      {
+        run_in_background: false,
+        // Each sleep ends a chunk: a CR ends the first three, an LF or a letter opens the next.
+        script:
+          "printf 'a\\r'; sleep 0.1; printf '\\nb\\r'; sleep 0.1; printf 'c\\r'; sleep 0.1; printf 'd'",
+        timeout_secs: 5,
+        display_name: "t",
+      },
+      mockToolCallOptions
+    )) as BashToolResult;
+
+    expect(isForegroundSuccess(result) && result.output).toBe("a\nb\nc\nd");
+  });
+
   it("strips ANSI colors and shows control bytes and invalid UTF-8 as escapes", async () => {
     using testEnv = createTestBashTool();
     const result = (await testEnv.tool.execute!(

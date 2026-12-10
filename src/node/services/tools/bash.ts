@@ -886,16 +886,6 @@ function createLineHandler(
   };
 }
 
-/** Hands each ended line of `text` to the handler, and returns the open rest. */
-function takeEndedLines(text: string, handler: LineHandler): string {
-  let start = 0;
-  for (const end of text.matchAll(LINE_END)) {
-    handler.add(text.slice(start, end.index), end[0].length);
-    start = end.index + end[0].length;
-  }
-  return text.slice(start);
-}
-
 /** The reads consumeOutputStream makes of one output stream. */
 interface ChunkReader {
   read: () => Promise<{ done: true; value?: undefined } | { done: false; value: Uint8Array }>;
@@ -913,22 +903,47 @@ async function consumeOutputStream(reader: ChunkReader, handler: LineHandler): P
   handler.stopSignal.addEventListener("abort", () => {
     reader.cancel().catch(() => undefined);
   });
-  // The bytes of the line not ended yet, one Latin-1 character per byte.
-  let open = "";
+  // The line not ended yet, as the parts of it that each chunk brought (its bytes, one Latin-1
+  // character per byte): a long line is joined once, not scanned again with each chunk.
+  const open: string[] = [];
+  let openBytes = 0;
+  // Whether a CR ended the last chunk: the LF that may open the next one makes it a CRLF.
+  let heldCR = false;
+  const endOpenLine = (endBytes: number) => {
+    handler.add(open.join(""), endBytes);
+    open.length = 0;
+    openBytes = 0;
+  };
+  const addOpen = (part: string) => {
+    if (part === "") return;
+    open.push(part);
+    openBytes += part.length;
+  };
   for (;;) {
     const { value, done } = await reader.read();
     if (done) {
       // At the end, a CR that a next chunk could have joined to an LF ends the last line.
-      if (open.endsWith("\r")) handler.add(open.slice(0, -1), 1);
-      else if (open !== "") handler.add(open, 0);
+      if (heldCR) endOpenLine(1);
+      else if (openBytes > 0) endOpenLine(0);
       return;
     }
-    open = takeEndedLines(
-      open + Buffer.from(value.buffer, value.byteOffset, value.byteLength).toString("latin1"),
-      handler
-    );
-    const content = open.endsWith("\r") ? open.slice(0, -1) : open;
-    if (handler.passesHardLimit(content.length)) handler.add(content, 0);
+    let text = Buffer.from(value.buffer, value.byteOffset, value.byteLength).toString("latin1");
+    if (text === "") continue;
+    if (heldCR) {
+      heldCR = false;
+      const crlf = text.startsWith("\n");
+      endOpenLine(crlf ? 2 : 1);
+      if (crlf) text = text.slice(1);
+    }
+    let start = 0;
+    for (const end of text.matchAll(LINE_END)) {
+      addOpen(text.slice(start, end.index));
+      endOpenLine(end[0].length);
+      start = end.index + end[0].length;
+    }
+    heldCR = text.endsWith("\r");
+    addOpen(text.slice(start, heldCR ? -1 : undefined));
+    if (handler.passesHardLimit(openBytes)) handler.add(open.join(""), 0);
   }
 }
 
