@@ -3457,10 +3457,6 @@ export function checkDeepRow(
 }
 
 /**
- * L5: building any turn's request does not throw, nor does the direct build over the rows no
- * writer writes, nor the one over rows that all leave the request (with its records written).
- */
-/**
  * Over the direct build (L5): each tool call of the request it builds has exactly one result, in
  * the message right after the call's own, as L3 and modelMessageTransform.oracle.ts's "tool calls
  * answered in place" say for every history. Reads the driver's "direct: tool blocks": each
@@ -3480,6 +3476,49 @@ function unansweredCall(blocks: unknown): string | undefined {
   return undefined;
 }
 
+/** The text of a built request's last block: its last message's last content part. */
+function lastBlockText(messages: unknown): unknown {
+  const last: unknown = Array.isArray(messages) ? messages.at(-1) : undefined;
+  if (!isRecord(last)) return undefined;
+  if (typeof last.content === "string") return last.content;
+  const block: unknown = Array.isArray(last.content) ? last.content.at(-1) : undefined;
+  return isRecord(block) ? block.text : undefined;
+}
+
+/**
+ * Over the build no history row reaches (L5, decision 10's clause for it): the live MCP Apps
+ * context goes out as the request's last block, and its records rewrite no row of chat.jsonl.
+ * Reads the driver's "leaving: rebuild" (the request's messages) and "leaving: record writes".
+ */
+function unplacedContext(plan: Plan, seenValues: Seen): Verdict | undefined {
+  const law = "a context no row reaches goes last";
+  const context = plan.turns[0].appContext;
+  if (context == null) return undefined;
+  const last = lastBlockText(seenValues.get("leaving: rebuild"));
+  if (last !== context)
+    return violation(
+      "leaving: rebuild",
+      "the live MCP Apps context is not the request's last block",
+      law,
+      { actual: last ?? null, expected: context }
+    );
+  const writes = seenValues.get("leaving: record writes");
+  if (!Array.isArray(writes))
+    return violation("leaving: record writes", "the build recorded no record writes", law);
+  if (writes.length > 0)
+    return violation(
+      "leaving: record writes",
+      `the request's records rewrote ${writes.length} row${writes.length === 1 ? "" : "s"}`,
+      law
+    );
+  return undefined;
+}
+
+/**
+ * L5: building any turn's request does not throw, nor does the direct build over the rows no
+ * writer writes, nor the one over rows that all leave the request (with its records written);
+ * the direct build answers each call once, and the one no row reaches sends the live context last.
+ */
 export function checkNoThrow(plan: Plan, observations: readonly Observation[]): Verdict {
   const law = "no throw";
   const seenValues = byCheckpoint(observations);
@@ -3511,6 +3550,8 @@ export function checkNoThrow(plan: Plan, observations: readonly Observation[]): 
         "the build over rows that all leave gave no request",
         law
       );
+    const unplaced = unplacedContext(plan, seenValues);
+    if (unplaced != null) return unplaced;
   }
   for (const turn of wakes(plan)) {
     const threw = seenValues.get(`turn ${turn.index}: build threw`);

@@ -1044,7 +1044,8 @@ async function buildDirect(
 /**
  * The direct build over rows that all leave the request (Plan.allRowsLeave), with turn 0's MCP
  * Apps context, then its records written as turnRequestBuilder writes them after every build.
- * The rows are not in chat.jsonl, and a request with no row records nothing there.
+ * The rows are not in chat.jsonl. What L5 reads: the request's messages, and each rewrite of
+ * chat.jsonl its records made (recordWriter).
  */
 async function buildLeaving(
   run: ChatRun,
@@ -1052,10 +1053,13 @@ async function buildLeaving(
   tools: Record<string, Tool>
 ): Promise<void> {
   const rows = LEAVING_ROWS.map((row, index) => writtenRow(row, `leaving-${index}`, 1));
+  const writes: RecordWrite[] = [];
   try {
     const payload = await buildPayload(run.plan, turn, rows, tools);
-    await recordRequestRows(run.session.historyService, WORKSPACE_ID, payload);
+    const writer = recordWriter(run.session.historyService, writes, { count: 0 }, false);
+    await recordRequestRows(writer, WORKSPACE_ID, payload);
     run.observe("leaving: rebuild", data(payload.messages));
+    run.observe("leaving: record writes", writes);
   } catch (error) {
     run.observe("leaving: build threw", String(error));
   }
