@@ -182,6 +182,17 @@ extension AppModelNotifyTests {
         #expect(m.serverSettings.chatSaveFailure(in: "w1") == nil, "The newer failure replaces the older chat's notice")
     }
 
+    @Test func aChatSaveFailureTimesOutFromWhenItFailedNotWhenTheChatShowsIt() async {
+        let m = refusingModel()
+
+        await m.setNotifyOnResponse("w1", true)
+        let failure = m.serverSettings.chatSaveFailure(in: "w1")
+        #expect(failure != nil)
+        let later = Date().addingTimeInterval(ChatSaveFailure.shownFor + 1)
+        #expect(m.serverSettings.chatSaveFailure(in: "w1", at: later) == nil,
+                "Returning to the chat after the notice's time shows nothing")
+    }
+
     @Test func aBellWriteCutOffByALostConnectionMayHaveBeenSaved() async {
         let m = refusingModel(dropsWrites: true)
 

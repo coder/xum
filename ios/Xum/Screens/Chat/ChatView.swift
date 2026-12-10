@@ -615,7 +615,7 @@ struct ChatView: View {
                     .onTapGesture { model.serverSettings.dismissChatSaveFailure(failure.id) }
                     .accessibilityHint("Dismisses the error")
                     .task(id: failure.id) {
-                        try? await Task.sleep(for: .seconds(4))
+                        try? await Task.sleep(for: .seconds(max(0, failure.expiresAt.timeIntervalSinceNow)))
                         model.serverSettings.dismissChatSaveFailure(failure.id)
                     }
             }
