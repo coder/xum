@@ -31,6 +31,7 @@ import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 import { anthropic, createAnthropic } from "@ai-sdk/anthropic";
 import { createOpenAI } from "@ai-sdk/openai";
+import { createOpenRouter } from "@openrouter/ai-sdk-provider";
 import { tool, wrapLanguageModel, type LanguageModel, type ModelMessage, type Tool } from "ai";
 import { z } from "zod";
 import {
@@ -109,6 +110,46 @@ const MODELS: Record<Wire, { modelString: string; modelId: string }> = {
 /** The chat's model: a chat that turns thinking off runs on a model whose policy offers off. */
 const modelOf = (plan: Plan) =>
   plan.wire === "anthropic" && turnsThinkingOff(plan) ? THINKING_OFF_MODEL : MODELS[plan.wire];
+
+/**
+ * Where a turn's requests go: the model, the gateway that routes them (routeProvider), the wire
+ * whose transforms the pipeline applies (providerForMessages) and the SDK client that sends them.
+ */
+interface Route {
+  modelString: string;
+  modelId: string;
+  routeProvider: string;
+  providerForMessages: string;
+  client: Wire | "openrouter";
+}
+
+/**
+ * Claude through OpenRouter, as providerModelFactory routes `openrouter:anthropic/<model>`: the
+ * canonical origin is the wire (normalizeToCanonical gives `anthropic:<model>`), OpenRouter is the
+ * route, and the OpenRouter provider sends Chat Completions.
+ */
+const OPENROUTER_ROUTE: Route = {
+  modelString: "openrouter:anthropic/claude-opus-5-5",
+  modelId: "anthropic/claude-opus-5-5",
+  routeProvider: "openrouter",
+  providerForMessages: "anthropic",
+  client: "openrouter",
+};
+
+/** The route of a turn: the plan's wire, or the switched wake's client (Plan.switchedTo). */
+function routeOf(plan: Plan, turn?: PlanTurn): Route {
+  if (turn != null && turn === plan.switched && plan.switchedTo === "openrouter") {
+    return OPENROUTER_ROUTE;
+  }
+  const { modelString, modelId } = modelOf(plan);
+  return {
+    modelString,
+    modelId,
+    routeProvider: plan.wire,
+    providerForMessages: plan.wire,
+    client: plan.wire,
+  };
+}
 const SYSTEM = "You are a test agent.\n".repeat(20);
 
 /** The one recorded Anthropic exchange: a real response stream (its one text block says "done"). */
@@ -331,6 +372,35 @@ function openaiEvents(step: PlanStep, modelId: string, finish: boolean): SseEven
   return events;
 }
 
+/**
+ * An OpenAI Chat Completions stream for one step of text (OpenRouter's API, which the OpenRouter
+ * provider parses with its chunk schema): the text in one delta, then the finish reason and the
+ * usage, then `[DONE]`. Only the switched wake streams it, and its one step answers with text.
+ */
+function chatCompletionSse(step: PlanStep, modelId: string): string {
+  if (step.reasoning !== "none" || step.calls.length > 0 || step.text == null) {
+    throw new Error(`a Chat Completions stream streams one step of text, not ${step.key}`);
+  }
+  const chunk = (choice: Record<string, unknown>, usage?: Record<string, number>) => ({
+    id: `gen_${step.key}`,
+    model: modelId,
+    object: "chat.completion.chunk",
+    created: 1,
+    choices: [{ index: 0, ...choice }],
+    ...(usage != null ? { usage } : {}),
+  });
+  return [
+    chunk({ delta: { role: "assistant", content: step.text }, finish_reason: null }),
+    chunk(
+      { delta: {}, finish_reason: "stop" },
+      { prompt_tokens: 10, completion_tokens: 3, total_tokens: 13 }
+    ),
+  ]
+    .map((event) => `data: ${JSON.stringify(event)}\n\n`)
+    .concat("data: [DONE]\n\n")
+    .join("");
+}
+
 const EVENTS: Record<Wire, typeof anthropicEvents> = {
   anthropic: anthropicEvents,
   openai: openaiEvents,
@@ -366,9 +436,9 @@ interface Scripted {
   hung(): Promise<void>;
 }
 
-function createScripted(plan: Plan): Scripted {
+function createScripted(plan: Plan, route: Route = routeOf(plan)): Scripted {
   const { wire } = plan;
-  const { modelId } = modelOf(plan);
+  const { modelId, client } = route;
   const bodies: unknown[] = [];
   let queue: ScriptEntry[] = [];
   let onHung: () => void = () => undefined;
@@ -406,22 +476,34 @@ function createScripted(plan: Plan): Scripted {
       }
       case "step":
         return Promise.resolve(
-          stream(entry.step.recorded ? RECORDED_SSE : sse(EVENTS[wire](entry.step, modelId, true)))
+          stream(
+            client === "openrouter"
+              ? chatCompletionSse(entry.step, modelId)
+              : entry.step.recorded
+                ? RECORDED_SSE
+                : sse(EVENTS[wire](entry.step, modelId, true))
+          )
         );
     }
   }) as unknown as typeof fetch;
   const provider =
-    wire === "anthropic"
-      ? createAnthropic({
+    client === "openrouter"
+      ? createOpenRouter({
           apiKey: "test-key",
-          baseURL: "http://scripted.invalid/v1",
-          fetch: wrapFetchWithAnthropicCacheControl(baseFetch, "1h"),
-        })(modelId)
-      : createOpenAI({
-          apiKey: "test-key",
-          baseURL: "http://scripted.invalid/v1",
+          baseURL: "http://scripted.invalid/api/v1",
           fetch: baseFetch,
-        }).responses(modelId);
+        }).chat(modelId)
+      : client === "anthropic"
+        ? createAnthropic({
+            apiKey: "test-key",
+            baseURL: "http://scripted.invalid/v1",
+            fetch: wrapFetchWithAnthropicCacheControl(baseFetch, "1h"),
+          })(modelId)
+        : createOpenAI({
+            apiKey: "test-key",
+            baseURL: "http://scripted.invalid/v1",
+            fetch: baseFetch,
+          }).responses(modelId);
   return {
     // As providerModelFactory wraps every model: a tool input nested past the bound is rejected
     // before the SDK parses it.
@@ -1128,7 +1210,7 @@ async function buildPayload(
   tools: Record<string, Tool>,
   turnUserRowId?: string
 ) {
-  const { modelString } = modelOf(plan);
+  const { modelString, routeProvider, providerForMessages } = routeOf(plan, turn);
   const planText = turn.agent === "exec" ? planFile(plan, turn.index) : null;
   return assemblePromptPayload({
     history,
@@ -1136,8 +1218,8 @@ async function buildPayload(
     volatileSystemSuffixLength: 0,
     tools,
     modelString,
-    routeProvider: plan.wire,
-    providerForMessages: plan.wire,
+    routeProvider,
+    providerForMessages,
     effectiveThinkingLevel: turn.thinking ? "high" : "off",
     effectiveAgentId: turn.agent,
     toolNamesForSentinel: NOTE_TOOLS,
@@ -1252,7 +1334,7 @@ export async function driveChat(
       // The user switches the chat's model: its next request goes to OpenAI Responses, with that
       // client's tools (no Anthropic server tool).
       run.plan = { ...plan, wire: "openai" };
-      run.scripted = createScripted(run.plan);
+      run.scripted = createScripted(run.plan, routeOf(run.plan, plan.switched));
       const switchedTools = hangingTools(buildTools("openai", registry), () => run.running);
       await driveTurn(run, plan.switched, switchedTools);
     }
@@ -1328,7 +1410,7 @@ async function runTurn(
 ): Promise<void> {
   const { plan, session, scripted, streamManager, observe } = run;
   const label = `turn ${turn.index}`;
-  const { modelString } = modelOf(plan);
+  const { modelString } = routeOf(plan, turn);
   const requestHistorySequence = Math.max(
     -1,
     ...history.map((row) => row.metadata?.historySequence ?? -1)

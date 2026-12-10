@@ -17,6 +17,13 @@ import { MAX_TOOL_PAYLOAD_JSON_DEPTH } from "@/constants/json";
 // ---------------------------------------------------------------------------------------------
 
 export type Wire = "anthropic" | "openai";
+/**
+ * The client the switched wake (Plan.switched) goes to: OpenAI Responses, or Claude through
+ * OpenRouter, an OpenAI Chat Completions client whose provider is the Anthropic wire and whose
+ * options namespace is `openrouter` (resolveRequestProviderOptionsNamespaceKey), so the provider
+ * and the namespace anthropicServerToolsForClient reads disagree.
+ */
+export type SwitchedClient = "openai" | "openrouter";
 
 /**
  * The tools a step calls, by what their result looks like (`image_like`: a result shaped like the
@@ -275,11 +282,13 @@ export interface ChatHistory {
    */
   untitledSearch: boolean;
   /**
-   * An Anthropic chat whose user switches to OpenAI Responses after the final wake: one more
-   * wake runs on that client (Plan.switched), and its first request is the first one another
+   * An Anthropic chat whose user switches to another client (switchTo) after the final wake: one
+   * more wake runs on that client (Plan.switched), and its first request is the first one another
    * client gets of the chat's native web searches (L7).
    */
   switchClient: boolean;
+  /** The client the switched wake goes to (SwitchedClient). */
+  switchTo: SwitchedClient;
   /**
    * A second direct build before turn 0 (L5): over rows that all leave the request, a /workflow
    * display-only row and a budget-rejected row, which current writers write, with turn 0's MCP
@@ -462,6 +471,7 @@ export const chatArb: fc.Arbitrary<ChatHistory> = fc.record({
     false,
     true
   ),
+  switchTo: fc.constantFrom<SwitchedClient>("openai", "openrouter"),
 });
 
 // ---------------------------------------------------------------------------------------------
@@ -590,10 +600,12 @@ export interface Plan {
   /** The generated turns, then a final wake whose first request is the last rebuild. */
   turns: PlanTurn[];
   /**
-   * After the final wake, a wake on OpenAI Responses (ChatHistory.switchClient), whose index
+   * After the final wake, a wake on another client (ChatHistory.switchClient), whose index
    * follows the final wake's: the laws of one client's requests leave it out (L7 judges it).
    */
   switched: PlanTurn | null;
+  /** The client the switched wake goes to. */
+  switchedTo: SwitchedClient;
   /** The turn an older build wrote with deep tool payloads, after the legacy turn. */
   deepRow: PlanDeepRow | null;
   /** The rows the direct build reads before turn 0's history (CORRUPT_ROWS). */
@@ -1025,6 +1037,7 @@ export function resolveChat(history: ChatHistory): Plan {
     legacy,
     turns,
     switched,
+    switchedTo: history.switchTo,
     deepRow,
     corrupt: history.corrupt,
     allRowsLeave: history.allRowsLeave,
@@ -1477,7 +1490,9 @@ export interface SwitchedSearch {
  * came) owes them as clientResults gives them; a failed one, the output StreamManager stores for
  * the transcript, Xum's tool-failure record whose error is the SDK's error object as JSON (its
  * `errorCode` is the API's `error_code`; observed in the stored part); an open one
- * (openDeferredSearch), the tool error INTERRUPTED_TOOL_RESULT in the OpenAI form (errorResult).
+ * (openDeferredSearch), the tool error INTERRUPTED_TOOL_RESULT in the client's form: OpenAI
+ * Responses sends `{"error": <text>}` (errorResult), OpenRouter's Chat Completions the text itself
+ * as the `tool` message's content (observed).
  */
 export function switchedSearches(plan: Plan): SwitchedSearch[] {
   const failed = STREAMED.searchContent("error") as Json;
@@ -1492,7 +1507,9 @@ export function switchedSearches(plan: Plan): SwitchedSearch[] {
       const id = STREAMED.searchId(step.key);
       const output =
         id === open
-          ? { error: INTERRUPTED_TOOL_RESULT }
+          ? plan.switchedTo === "openrouter"
+            ? INTERRUPTED_TOOL_RESULT
+            : { error: INTERRUPTED_TOOL_RESULT }
           : step.search === "error"
             ? failedOutput
             : clientResults(
@@ -2959,7 +2976,62 @@ export function checkAppendOnly(
 export const wakes = (plan: Plan): PlanTurn[] =>
   plan.switched == null ? plan.turns : [...plan.turns, plan.switched];
 
-/** The wire a turn's requests go out on: the switched wake's is OpenAI Responses. */
+/**
+ * A Chat Completions request body (Claude through OpenRouter) as the OpenAI Responses items the
+ * readers of the switched wake take: a message's text as one content part each, a tool call as a
+ * `function_call`, a tool message as a `function_call_output`. The OpenRouter provider sends a call
+ * as `tool_calls[].function` with its input as JSON text, and a result as a `tool` message whose
+ * content is a JSON output's JSON text or a text output's text (observed in the bodies captured
+ * here; @openrouter/ai-sdk-provider 3.0.0).
+ */
+function responsesItems(body: unknown): Json[] {
+  if (!isRecord(body) || !Array.isArray(body.messages)) return [];
+  return body.messages.flatMap((message: unknown): Json[] => {
+    if (!isRecord(message) || message.role === "system") return [];
+    if (message.role === "tool") {
+      const { tool_call_id: callId, content } = message;
+      return [{ type: "function_call_output", call_id: callId, output: content }];
+    }
+    const parts: unknown[] =
+      typeof message.content === "string"
+        ? [{ text: message.content }]
+        : Array.isArray(message.content)
+          ? message.content
+          : [];
+    const textType = message.role === "assistant" ? "output_text" : "input_text";
+    const text =
+      parts.length === 0
+        ? []
+        : [
+            {
+              role: message.role,
+              content: parts.map((part) => ({
+                type: textType,
+                text: isRecord(part) ? part.text : undefined,
+              })),
+            },
+          ];
+    const calls = (Array.isArray(message.tool_calls) ? message.tool_calls : []).map(
+      (call: unknown) => {
+        const fn = isRecord(call) && isRecord(call.function) ? call.function : {};
+        return {
+          type: "function_call",
+          call_id: isRecord(call) ? call.id : undefined,
+          name: fn.name,
+          arguments: fn.arguments,
+        };
+      }
+    );
+    return [...text, ...calls];
+  });
+}
+
+/** The switched wake's request body in the OpenAI Responses form its readers take. */
+export function switchedBody(plan: Plan, body: unknown): unknown {
+  return plan.switchedTo === "openrouter" && body != null ? { input: responsesItems(body) } : body;
+}
+
+/** The wire a turn's requests are read on: the switched wake's as OpenAI Responses (switchedBody). */
 const wireOf = (plan: Plan, turn: PlanTurn): Wire =>
   turn === plan.switched ? "openai" : plan.wire;
 
@@ -2995,7 +3067,7 @@ export function checkSwitchedSearches(plan: Plan, observations: readonly Observa
     );
   const first = sentOf(seenValues, switched.index)[0];
   if (first == null) return violation(`${label}: sent`, "the switched wake sent no request", law);
-  const entries = entriesOf("openai", first);
+  const entries = entriesOf("openai", switchedBody(plan, first));
   for (const search of switchedSearches(plan)) {
     const at = (type: string) =>
       entries.flatMap((entry, k) =>
@@ -3170,7 +3242,8 @@ export function checkContinueRecord(plan: Plan, observations: readonly Observati
     const records = rows as RowRecord[];
     const ends = seenValues.get(`${label}: request ends after`);
     const newest = records.find((row) => row.id === ends);
-    const first = sentOf(seenValues, turn.index)[0];
+    const sent = sentOf(seenValues, turn.index)[0];
+    const first = turn === plan.switched ? switchedBody(plan, sent) : sent;
     if (
       newest != null &&
       first != null &&

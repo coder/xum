@@ -27,8 +27,9 @@
  * thinking turned off (Sonnet 5.5):  [same bytes without thinking blocks..., user(new message)]
  * thinking back on:        [the last thinking request's bytes..., the off turn, user(new message)]
  * a 413, then retry:       [same bytes, each older tool attachment an omission note, [CONTINUE]]
- * a switch to OpenAI after Anthropic turns: [each native web search as a function_call and its
- *   function_call_output: the call's input, the results without ciphertext, ...]
+ * a switch to OpenAI (or to Claude through OpenRouter) after Anthropic turns: [each native web
+ *   search as a function call and its output: the call's input, the results without
+ *   ciphertext, ...]
  * ```
  *
  * The cache charges a full write for every byte after the first one that differs, so one changed
@@ -108,9 +109,12 @@
  * request to another client sends each search as the client tool call and result Xum sent
  * before #5887: the call's input, its results without `encrypted_content`, a failed search's
  * error output, and an open one answered as interrupted ("another client gets each search as a
- * client call", L7). The oracle generates that switch as one more wake on OpenAI Responses after
- * an Anthropic chat's final wake (the switched wake, Plan.switched). L1-L3 and L6 are laws of one
- * client's requests and leave it out; L4, L5 and the laws of a request's records judge it too.
+ * client call", L7). The oracle generates that switch as one more wake after an Anthropic chat's
+ * final wake (the switched wake, Plan.switched), on OpenAI Responses or on Claude through
+ * OpenRouter, whose provider is the Anthropic wire while its options namespace is `openrouter`
+ * (the Chat Completions body is read as the Responses items, switchedBody). L1-L3 and L6 are
+ * laws of one client's requests and leave it out; L4, L5 and the laws of a request's records
+ * judge it too.
  *
  * The driver (requestPrefixParityDriver.ts) runs each chat as a workspace runs it: the real
  * StreamManager, the real AI SDK providers (Anthropic Messages behind Xum's wire cache wrapper,
@@ -154,7 +158,7 @@
  * persistence: bash parts whose input, output, nested call's payloads or another key nest one
  * container past the bound or exactly at it, in objects or arrays, along a first or a later
  * child, beside shallow parts. An Anthropic chat may end with the switched wake on OpenAI
- * Responses (L7). A constructed history reaches each bug class and each rebuild point. One history replays the real Anthropic response recorded in
+ * Responses or on Claude through OpenRouter (L7). A constructed history reaches each bug class and each rebuild point. One history replays the real Anthropic response recorded in
  * tests/fixtures/anthropic/opus-5-5-fast-mode.json, and every native web search that answers
  * streams the search blocks of a real exchange recorded through the Coder AI gateway
  * (src/node/services/__fixtures__/anthropicNativeWebSearchTurn.json).
@@ -305,7 +309,7 @@ const DECISION_R7 = "Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-10
 const L7_RULE =
   "For every chat whose native web searches ran on Anthropic Messages, the first request to another client sends each search as the client tool call and result Xum sent before #5887: the call's input, its results without `encrypted_content`, a failed search's error output, and an open one answered as interrupted.";
 /** The laws of one client's requests (L1-L3) leave the switched wake to L7. */
-const ONE_CLIENT = `Its domain is one client's requests: the switched wake, a wake on OpenAI Responses after an Anthropic chat's final wake, is outside it, and L7 judges what that request sends of the chat's native web searches (${DECISION_R7}, L7, Option A).`;
+const ONE_CLIENT = `Its domain is one client's requests: the switched wake, a wake on another client (OpenAI Responses, or Claude through OpenRouter) after an Anthropic chat's final wake, is outside it, and L7 judges what that request sends of the chat's native web searches (${DECISION_R7}, L7, Option A).`;
 const DECISIONS = [
   `${DECISION}: the laws L1-L5 are adopted as written (Option B).`,
   `${DECISION}: (1) after a native server tool, persist what the segment's thinking needs to replay as sent; L1 holds.`,
@@ -600,6 +604,13 @@ const STATES = {
   ) => switchedAfter(plan, (step, turn) => step === turn.partial && leftOpen(turn, step)),
   "a switch to another client after an untitled web search result": (plan: Plan) =>
     switchedAfter(plan, (step) => step.search === "untitled"),
+  // Claude through OpenRouter: the wire is Anthropic's, the options namespace is not.
+  "a switch to Claude through OpenRouter after a native web search": (plan: Plan) =>
+    plan.switchedTo === "openrouter" && switchedAfter(plan, (step) => step.search != null),
+  "a switch to Claude through OpenRouter after a deferred native web search left open": (
+    plan: Plan
+  ) =>
+    plan.switchedTo === "openrouter" && switchedAfter(plan, (step, turn) => leftOpen(turn, step)),
   "a tool that throws": (plan: Plan) => calls(plan, "fails") || calls(plan, "string_fails"),
   "an ordinary call of a tool that threw": (plan: Plan) => {
     const all = plan.turns.flatMap((turn) => turn.steps.flatMap((step) => step.calls));
@@ -1085,6 +1096,7 @@ const chat = (generated: ChatHistory, shape: Partial<ChatHistory>): ChatHistory 
   untitledSearch: false,
   switchClient: false,
   allRowsLeave: false,
+  switchTo: "openai",
   ...shape,
 });
 /** A deep-row payload one container past the bound, of objects, along the first child. */
@@ -2305,6 +2317,37 @@ const CONSTRUCTED: readonly Construction[] = [
           }),
         ],
       }),
+  },
+  {
+    // As "every native web search kind, then a switch to another client", on OpenRouter.
+    name: "every native web search kind, then a switch to Claude through OpenRouter",
+    enters: ["a switch to Claude through OpenRouter after a native web search"],
+    build: (generated) =>
+      chat(generated, {
+        wire: "anthropic",
+        thinking: true,
+        switchClient: true,
+        switchTo: "openrouter",
+        turns: [
+          turn({
+            steps: [
+              step({ reasoning: "signed", calls: ["web_search", "bash"] }),
+              step({ reasoning: "signed", calls: ["web_search_error", "bash"] }),
+              step({ reasoning: "signed", calls: ["web_search_deferred", "bash"] }),
+            ],
+            final: { reasoning: "signed", answer: "text" },
+          }),
+        ],
+      }),
+  },
+  {
+    name: "a deferred native web search, then a 500, then a switch to Claude through OpenRouter",
+    enters: ["a switch to Claude through OpenRouter after a deferred native web search left open"],
+    build: (generated) => ({
+      ...deferredThenEnd(generated, "error500"),
+      switchClient: true,
+      switchTo: "openrouter",
+    }),
   },
   {
     // The deferred search's result opens the answer's step.
@@ -4331,8 +4374,14 @@ const switchedOutputSent = (
   editSent(trace, index, 0, (body) =>
     replaceBlocks(
       body,
-      (block) => block.type === "function_call_output" && block.call_id === callId,
-      (block) => ({ ...block, output: JSON.stringify(output(JSON.parse(String(block.output)))) })
+      (block) =>
+        (block.type === "function_call_output" && block.call_id === callId) ||
+        (block.role === "tool" && block.tool_call_id === callId),
+      (block) => {
+        // OpenRouter's Chat Completions carries a result as a `tool` message's content.
+        const field = block.role === "tool" ? "content" : "output";
+        return { ...block, [field]: JSON.stringify(output(JSON.parse(String(block[field])))) };
+      }
     )
   );
 
@@ -4355,7 +4404,7 @@ oracleProperty({
   law: {
     statement: L7_RULE,
     authority: `${DECISION_R7}: (L7, Option A) "${L7_RULE}" anthropicServerToolReplay.ts clientForm: "That provider never saw the native blocks, so it gets the tool call and result Xum sent before #5887." ${DECISIONS}`,
-    limits: `${SCOPE} The other client is OpenAI Responses, the driver's other wire, and the switched wake runs once, after an Anthropic chat's final wake: the rest of that request and the requests after it are no law's (L1-L3 and L6 are one client's; L4, L5 and the laws of a request's records, D1, the record writes and reads laws and the failed-write law's no-warning half, judge it too). A call's input and a result's output are compared as data, since each goes out as JSON text whose key order is the SDK's. A failed search's output is the one StreamManager stores for the transcript (observed: Xum's \`{success: false, error}\` record, its error the SDK's error object as JSON). ${NOT_GENERATED}`,
+    limits: `${SCOPE} The other client is OpenAI Responses, the driver's other wire, or Claude through OpenRouter (OpenAI Chat Completions, read as the same items by switchedBody), the route where the provider anthropicServerToolsForClient reads is the Anthropic wire and the options namespace is \`openrouter\`; the switched wake runs once, after an Anthropic chat's final wake: the rest of that request and the requests after it are no law's (L1-L3 and L6 are one client's; L4, L5 and the laws of a request's records, D1, the record writes and reads laws and the failed-write law's no-warning half, judge it too). A call's input and a result's output are compared as data, since each goes out as JSON text whose key order is the SDK's. A failed search's output is the one StreamManager stores for the transcript (observed: Xum's \`{success: false, error}\` record, its error the SDK's error object as JSON). ${NOT_GENERATED}`,
   },
   histories,
   resolve: resolveChat,
@@ -4386,6 +4435,35 @@ oracleProperty({
       corrupt: (trace) =>
         editSent(trace, 2, 0, (body) =>
           dropBlocks(body, (block) => block.call_id === "srvtoolu_t0s0")
+        ),
+    },
+    {
+      // The Chat Completions reader: a result's ciphertext in its `tool` message's content.
+      name: "the request to OpenRouter keeps the results' ciphertext",
+      law: "another client gets each search as a client call",
+      history: {
+        constructed: "every native web search kind, then a switch to Claude through OpenRouter",
+      },
+      corrupt: (trace) =>
+        switchedOutputSent(trace, 2, "srvtoolu_t0s0", (results) =>
+          (results as Body[]).map((result) => ({ ...result, encryptedContent: "enc-page" }))
+        ),
+    },
+    {
+      // What the native form sends there: the OpenRouter provider sends the call among the
+      // assistant's tool_calls and drops a provider-executed result (read in its converter).
+      name: "the request to OpenRouter sends a search's call without its result",
+      law: "another client gets each search as a client call",
+      difference: "goes out as 1 calls and 0 outputs",
+      history: {
+        constructed: "every native web search kind, then a switch to Claude through OpenRouter",
+      },
+      corrupt: (trace) =>
+        editSent(trace, 2, 0, (body) =>
+          dropBlocks(
+            body,
+            (block) => block.role === "tool" && block.tool_call_id === "srvtoolu_t0s0"
+          )
         ),
     },
   ],
