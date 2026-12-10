@@ -100,8 +100,8 @@ nonisolated enum SlashCommands {
         Builtin(key: "plan", description: "Show or edit the current plan", appendSpace: false, supported: true),
         Builtin(key: "fork", description: "Fork workspace. Optionally include a start message.", supported: true),
         Builtin(key: "new", description: "Create a new workspace from the project's trunk branch. Optionally include a start message.", supported: true),
-        Builtin(key: "side", description: "Open a new side chat next to this chat. Closing it discards it.", appendSpace: false),
-        Builtin(key: "btw", description: "Alias for /side.", appendSpace: false),
+        Builtin(key: "side", description: "Open a new side chat next to this chat. Closing it discards it.", appendSpace: false, supported: true),
+        Builtin(key: "btw", description: "Alias for /side.", appendSpace: false, supported: true),
         Builtin(key: "vim", description: "Toggle Vim mode for the chat input", appendSpace: false),
         Builtin(key: "fast", description: "Toggle Fast mode (faster responses at higher cost)", appendSpace: false),
         Builtin(key: "ultrafast", description: "Toggle Ultrafast mode (faster responses at higher cost)", appendSpace: false),
@@ -210,6 +210,7 @@ nonisolated enum SlashCommands {
         case planShow
         case fork(startMessage: String?)
         case new(startMessage: String?)
+        case side
         /// nil turns it off.
         case idle(hours: Int?)
         case heartbeat(minutes: Int?)
@@ -218,6 +219,19 @@ nonisolated enum SlashCommands {
         case dream
         /// `apply` approves the staged proposal the chat shows.
         case refine(apply: Bool)
+    }
+
+    /// SIDE_CHAT_DISALLOWED_COMMAND_KEYS: a side chat shares its main chat's workspace, so it
+    /// cannot start work there or change its settings.
+    static let sideChatRefusedKeys: Set<String> = ["clear", "compact", "dream", "refine", "fork", "new", "side", "btw", "plan",
+                                                   "heartbeat", "idle", "fast", "ultrafast", "workflow", "goal"]
+    static let sideChatRefusal = "Command not available in side chats. Close the side chat to return to the main chat."
+
+    /// By the typed key, as the web gates invalid parses of these commands too.
+    static func refusedInSideChat(_ text: String) -> Bool {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.hasPrefix("/"), let key = tokenize(String(trimmed.dropFirst())).first else { return false }
+        return sideChatRefusedKeys.contains(key)
     }
 
     static func missingArgs(_ command: String, usage: String) -> Command {
@@ -320,6 +334,10 @@ nonisolated enum SlashCommands {
         case "fork", "new":
             let message = raw.trimmingCharacters(in: .whitespacesAndNewlines)
             return key == "fork" ? .fork(startMessage: message.isEmpty ? nil : message) : .new(startMessage: message.isEmpty ? nil : message)
+        case "side", "btw":
+            // Opening a side chat is separate from asking in it: the question goes in its own composer.
+            let input = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            return input.isEmpty ? .side : invalidArgs(key, input: input, usage: "/\(key)")
         case "idle":
             guard let arg = args.first?.lowercased() else { return missingArgs("idle", usage: idleUsage) }
             if ["off", "disable", "0"].contains(arg) { return .idle(hours: nil) }

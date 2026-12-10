@@ -32,6 +32,9 @@ struct NewChatView: View {
     /// after the sheet opens (the server's catalog is still loading, or the server changed).
     @State private var pickedModel: String?
     @State private var pickedThinking: ThinkingLevel?
+    /// The sheet's own speed pick; a creation scope has no active turn yet, and its first send
+    /// carries the same choice.
+    @State private var pickedServiceTier: String?
     /// The user picked Auto routing in the composer: the concrete pick stays the fallback.
     @State private var pickedAutoModel = false
     /// The selected project's agents, for the bases a custom agent inherits defaults from.
@@ -108,7 +111,10 @@ struct NewChatView: View {
                     autoActive: autoRoutingOn && selection.autoModel,
                     onPickAuto: { pickedAutoModel = true },
                     placeholder: "Describe the task", isStreaming: false, contextFraction: nil,
-                    ready: ready, onSend: { Task { await send() } }, onStop: {}
+                    ready: ready, onSend: { Task { await send() } }, onStop: {},
+                    onPickSpeed: speedRows.provider == nil ? nil : { pickedServiceTier = FastMode.toggledTier(from: speedRows.shownTier, target: $0) },
+                    ultrafast: speedRows.ultrafast,
+                    shownTier: speedRows.shownTier
                 )
                 .task(id: FileCompletionTaskKey(server: model.servers.currentID, scope: fileScope, token: fileToken)) {
                     fileCompletions.setClient(model.servers.currentClient)
@@ -434,11 +440,19 @@ struct NewChatView: View {
                                         bases: AgentDescriptor.bases(agents), saved: nil)
         if pickedModel != nil { s.autoModel = false }
         if pickedThinking != nil { s.autoThinking = false }
+        if let pickedServiceTier { s.serviceTier = pickedServiceTier }
         if pickedAutoModel { s.autoModel = true }
         return s
     }
 
     private var thinking: ThinkingLevel { pickedThinking ?? selection.thinking ?? model.defaultThinking }
+
+    /// The composer's speed wiring (FastMode.SpeedRows): which speed rows the popover shows and
+    /// the tier it marks, from the creation pick with the provider's preference filled in.
+    private var speedRows: FastMode.SpeedRows {
+        FastMode.SpeedRows(providers: model.providersConfig, serverConfig: model.serverConfig,
+                           modelId: modelId, chatTier: pickedServiceTier)
+    }
 
     /// The auto model routing experiment gates the picker's Auto row and the send's Auto flags.
     private var autoRoutingOn: Bool {

@@ -117,7 +117,7 @@ struct WorkspaceInfoView: View {
             if case .artifact(let entry)? = detail {
                 artifactMenu(entry)
             } else if detail == nil {
-                moreMenu
+                if let workspace, !WorkspaceAction.groups(workspace, surface: .info).isEmpty { moreMenu }
             } else {
                 Color.clear.frame(width: 44, height: 44)
             }

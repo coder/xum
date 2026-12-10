@@ -1114,9 +1114,10 @@ final class ChatStore {
     /// does not wait for it.
     @discardableResult
     func send(_ text: String, message: String? = nil, metadata: JSONValue? = nil, attachments: [DraftAttachment] = [],
-              reviews: [JSONValue] = [], model: String, agentId: String, thinking: ThinkingLevel?,
+reviews: [JSONValue] = [], model: String, agentId: String, thinking: ThinkingLevel?,
               dispatch: QueuedMessage.DispatchMode = .toolEnd, oneShot: SlashCommands.OneShot? = nil,
-              selection: [String: JSONValue] = [:], taken: (@MainActor () -> Void)? = nil,
+              selection: [String: JSONValue] = [:], aiSelectionIntent: JSONValue? = nil,
+              taken: (@MainActor () -> Void)? = nil,
               settled: (@MainActor (Bool) async -> Void)? = nil) async throws -> Bool {
         // prepareMessagePayload.ts: a one-shot pins the model and/or level for this turn only.
         let model = oneShot?.model ?? model
@@ -1135,6 +1136,10 @@ final class ChatStore {
             options["skipAiSettingsPersistence"] = true
             if oneShot.model != nil { options["autoModelRouting"] = false }
             if oneShot.thinking != nil { options["autoThinkingLevel"] = false }
+        } else if let aiSelectionIntent {
+            // aiSelectionIntent.ts: deliberate picks ride the send so the backend pins them
+            // on agent-task workspaces; a one-shot does not persist settings, so it skips it.
+            options["aiSelectionIntent"] = aiSelectionIntent
         }
         let authored = StagedAttachmentNotice.append(message ?? oneShot?.message ?? ComposerDraft.messageText(text), attachments)
         if !reviews.isEmpty {
@@ -1713,6 +1718,15 @@ final class ChatStore {
             commandSheet = .llmRequest(snapshot)
         } catch {
             lastError = error.localizedDescription
+        }
+    }
+
+    /// A speed change while a turn runs nudges that turn (setWorkspaceServiceTier's IPC, best
+    /// effort): a failure must not surface and must not discard the next-send pick.
+    func setActiveTurnServiceTier(_ tier: String) {
+        Task { [workspaceId, call] in
+            _ = try? await call("workspace/setActiveTurnServiceTier",
+                                ["workspaceId": .string(workspaceId), "serviceTier": .string(tier)])
         }
     }
 
