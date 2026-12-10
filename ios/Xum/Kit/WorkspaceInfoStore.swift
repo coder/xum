@@ -589,8 +589,13 @@ final class WorkspaceInfoStore {
     static let maxRemoteBranches = 50
 
     /// The web's buildCheckoutCommand: `git checkout <target> --` as argv, so a branch name stays
-    /// an opaque argument, never shell text.
-    static func checkoutArgs(_ target: String) -> [String] { ["checkout", target, "--"] }
+    /// an opaque argument, never shell text. A leading hyphen stays an option to git even after
+    /// `--` (a fetched remote can fabricate a ref like `origin/-f`, which would force-checkout),
+    /// so such a target is refused instead of executed.
+    static func checkoutArgs(_ target: String) -> [String]? {
+        guard !target.hasPrefix("-") else { return nil }
+        return ["checkout", target, "--"]
+    }
 
     /// The web's buildRemoteBranchListCommand: the remote name is a single argv element that git
     /// parses as a ref namespace.
@@ -685,9 +690,10 @@ final class WorkspaceInfoStore {
         if rs?.ok == true {
             remotes = rs!.output.split(separator: "\n").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
         }
-        // Three clean answers that all came back empty: the checkout lives outside git, like the
-        // web's currentBranch false.
-        if c != nil, l != nil, rs != nil, branch == nil, localBranches.isEmpty, remotes.isEmpty {
+        // Three clean answers (all succeeded) that all came back empty: the checkout lives outside git,
+        // like the web's currentBranch false. A failed command says nothing about the repo, so it
+        // keeps the previous state instead.
+        if c?.ok == true, l?.ok == true, rs?.ok == true, branch == nil, localBranches.isEmpty, remotes.isEmpty {
             branchIsGit = false
         }
     }
@@ -713,10 +719,14 @@ final class WorkspaceInfoStore {
     func checkoutBranch(_ target: String, isRemote: Bool = false) async {
         let checkoutTarget = isRemote ? Self.shortRemoteBranch(target) : target
         if checkoutTarget == branch { return }
+        guard let checkoutArgv = Self.checkoutArgs(checkoutTarget) else {
+            checkoutError = "Checkout failed"
+            return
+        }
         isSwitchingBranch = true
         checkoutError = nil
         defer { isSwitchingBranch = false }
-        let r = await bashRaw(argvBody("git", Self.checkoutArgs(checkoutTarget), timeout: 30))
+        let r = await bashRaw(argvBody("git", checkoutArgv, timeout: 30))
         if let r, r.ok {
             branch = checkoutTarget
             async let branches: Void = loadBranches()

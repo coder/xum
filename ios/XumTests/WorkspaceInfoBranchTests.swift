@@ -16,6 +16,8 @@ struct WorkspaceInfoBranchTests {
         var remoteRefs: [String] = ["origin/HEAD", "origin/main", "origin/feature/b"]
         /// A checkout of this branch fails like a dirty tree would.
         var blockedCheckout = "feature/a"
+        /// The listing commands fail after a good probe, like a hung git would.
+        var failListing = false
 
         func reply(_ req: URLRequest) async throws -> (Data, URLResponse) {
             let path = req.url?.path() ?? ""
@@ -36,6 +38,8 @@ struct WorkspaceInfoBranchTests {
             let out: Data
             if script == "git rev-parse --is-inside-work-tree" {
                 out = ok("true\n")
+            } else if failListing, script.contains("branch --show-current") || script.contains("branch --sort=-committerdate") || script.contains("git remote") {
+                out = commandFailed("timed out")
             } else if script.contains("branch --show-current") {
                 out = ok("\(current)\n")
             } else if script.contains("branch --sort=-committerdate") {
@@ -119,6 +123,17 @@ struct WorkspaceInfoBranchTests {
         #expect(s.isSwitchingBranch == false)
     }
 
+    @Test func aCheckoutTargetStartingWithAHyphenIsRefusedWithoutRunningGit() async throws {
+        let server = Server()
+        let s = store(server)
+        await s.loadBranches()
+        let before = server.bodies.count
+        await s.checkoutBranch("-f")
+        #expect(server.bodies.count == before)
+        #expect(s.checkoutError != nil)
+        #expect(s.branch == "main")
+    }
+
     @Test func aWorkspaceOutsideGitIsNotOfferedTheSelector() async throws {
         let server = Server()
         server.current = ""
@@ -128,6 +143,14 @@ struct WorkspaceInfoBranchTests {
         await s.loadBranches()
         #expect(s.branchIsGit == false)
         #expect(s.localBranches.isEmpty)
+    }
+
+    @Test func failedListingCommandsDoNotMarkTheWorkspaceNonGit() async throws {
+        let server = Server()
+        let s = store(server)
+        server.failListing = true
+        await s.loadBranches()
+        #expect(s.branchIsGit != false)
     }
 
     @Test func theLocalListIsCappedLikeTheWeb() async throws {
