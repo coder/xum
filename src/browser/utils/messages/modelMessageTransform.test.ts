@@ -364,53 +364,42 @@ describe("modelMessageTransform", () => {
       expect((result[0].content as Array<{ type: string; text: string }>)[0].text).toBe("Hello");
     });
 
-    it("should merge two consecutive user messages with newline", () => {
+    // An empty reply between two user rows leaves the request: the rows meet. The earlier row's
+    // text stays its own block, so the next request repeats the block the last one ended with.
+    it("keeps each consecutive user message's text: blocks, items, or one joined text per wire", () => {
       const messages: ModelMessage[] = [
-        {
-          role: "user",
-          content: [{ type: "text", text: "Hello" }],
-        },
-        {
-          role: "user",
-          content: [{ type: "text", text: "World" }],
-        },
+        { role: "user", content: [{ type: "text", text: "First" }] },
+        { role: "user", content: [{ type: "text", text: "Second" }] },
+        { role: "user", content: [{ type: "text", text: "Third" }] },
       ];
 
-      const result = transformModelMessages(messages, "anthropic");
-      expect(result).toHaveLength(1);
-      expect(result[0].role).toBe("user");
-      expect((result[0].content as Array<{ type: string; text: string }>)[0].text).toBe(
-        "Hello\nWorld"
-      );
-    });
-
-    it("should merge three consecutive user messages with newlines", () => {
-      const messages: ModelMessage[] = [
-        {
-          role: "user",
-          content: [{ type: "text", text: "First" }],
-        },
-        {
-          role: "user",
-          content: [{ type: "text", text: "Second" }],
-        },
-        {
-          role: "user",
-          content: [{ type: "text", text: "Third" }],
-        },
-      ];
-
-      const result = transformModelMessages(messages, "anthropic");
-      expect(result).toHaveLength(1);
-      expect(result[0].role).toBe("user");
-      expect((result[0].content as Array<{ type: string; text: string }>)[0].text).toBe(
-        "First\nSecond\nThird"
-      );
+      // A wire whose SDK sends a block per part: one message, each text its own block.
+      for (const provider of ["anthropic", "google", "xai", "bedrock"]) {
+        expect(transformModelMessages(messages, provider)).toEqual([
+          {
+            role: "user",
+            content: [
+              { type: "text", text: "First" },
+              { type: "text", text: "Second" },
+              { type: "text", text: "Third" },
+            ],
+          },
+        ]);
+      }
+      // OpenAI: each its own input item.
+      expect(transformModelMessages(messages, "openai")).toEqual(messages);
+      // A wire whose SDK runs text parts together or sends a lone text as a string, and a custom
+      // OpenAI-compatible provider's own name: one message, the texts joined with a newline.
+      for (const provider of ["deepseek", "ollama", "openrouter", "github-copilot", "my-gateway"]) {
+        expect(transformModelMessages(messages, provider)).toEqual([
+          { role: "user", content: [{ type: "text", text: "First\nSecond\nThird" }] },
+        ]);
+      }
     });
 
     // Text, a PNG, then an SVG inlined as text (inlineSvgAsTextForProvider): the model must see
     // the parts in the order the user attached them.
-    it("keeps each merged message's parts in order, joining text only across the boundary", () => {
+    it("keeps each merged message's parts in order", () => {
       const png = { type: "file" as const, mediaType: "image/png", data: "AAAA" };
       const messages: ModelMessage[] = [
         { role: "user", content: [{ type: "text", text: "Context" }] },
@@ -427,7 +416,8 @@ describe("modelMessageTransform", () => {
         {
           role: "user",
           content: [
-            { type: "text", text: "Context\nRequest" },
+            { type: "text", text: "Context" },
+            { type: "text", text: "Request" },
             png,
             { type: "text", text: "<svg/>" },
             png,
@@ -710,6 +700,41 @@ describe("modelMessageTransform", () => {
       expect(result[2].id).toBe("user-2");
       // No synthetic sentinel should exist
       expect(result.every((msg) => !msg.metadata?.synthetic)).toBe(true);
+    });
+
+    it("keeps the sentinel a request already sent after the partial when a user message follows", () => {
+      // A resume sent [CONTINUE] after assistant-1 and its turn left nothing (continueSent);
+      // user-2 came next. The rebuild repeats the block the resume ended with.
+      const messages: MuxMessage[] = [
+        {
+          id: "user-1",
+          role: "user",
+          parts: [{ type: "text", text: "Question" }],
+          metadata: { timestamp: 1000 },
+        },
+        {
+          id: "assistant-1",
+          role: "assistant",
+          parts: [{ type: "text", text: "Starting response..." }],
+          metadata: { timestamp: 2000, partial: true, continueSent: true },
+        },
+        {
+          id: "user-2",
+          role: "user",
+          parts: [{ type: "text", text: "Follow-up question" }],
+          metadata: { timestamp: 3000 },
+        },
+      ];
+
+      const result = addInterruptedSentinel(messages);
+
+      expect(result.map((msg) => msg.id)).toEqual([
+        "user-1",
+        "assistant-1",
+        "interrupted-assistant-1",
+        "user-2",
+      ]);
+      expect(result[2].parts).toEqual([{ type: "text", text: "[CONTINUE]" }]);
     });
   });
 

@@ -861,7 +861,8 @@ function stoppedStep(wire: Wire, turn: TurnHistory, last: PlanStep): PlanStep {
 
 /**
  * Whether the rows a rebuild reads hold the turn's reply row: a row with a call or a block the
- * wire sends, or a row of thinking the wire drops (KEPT_ROW). A turn without one (a provider
+ * wire sends, or a row of thinking the wire drops (filterEmptyAssistantMessages keeps Anthropic
+ * thinking without a signature, preserveReasoningOnly). A turn without one (a provider
  * error before any output deletes the row, a Stop before any content commits none,
  * filterEmptyAssistantMessages drops a reply with nothing to send) leaves the model no reply of
  * its own (switchNoteEntries).
@@ -870,7 +871,7 @@ export function holdsReplyRow(wire: Wire, thinking: boolean, turn: PlanTurn): bo
   return [...turn.steps, ...(turn.partial ? [turn.partial] : [])].some(
     (step) =>
       step.calls.length > 0 ||
-      limitReasoningOnlyReply(wire, stepEntries(wire, step)).length > 0 ||
+      sendableReply(wire, stepEntries(wire, step)).length > 0 ||
       (wire === "anthropic" && thinking && step.reasoning !== "none")
   );
 }
@@ -1216,6 +1217,19 @@ export function stepEntries(wire: Wire, step: PlanStep): Entry[] {
   return mapOwnText(streamedEntries(wire, step), (text) => (isBlank(text) ? null : ownText(text)));
 }
 
+/**
+ * A reply as a request after its turn carries it. On OpenAI a reply whose only content is
+ * reasoning (no text, or whitespace-only text, which stepEntries leaves out) leaves the request
+ * (decision P-DQ4): OpenAI rejects a reasoning item replayed without its following item (400
+ * "Item 'rs_…' of type 'reasoning' was provided without its required following item", reported in
+ * vercel/ai#7099 and OpenAI community threads, not in OpenAI's documentation). Such a reply leaves
+ * nothing on its wire, like an empty one (decision 5b), so the user rows around it meet.
+ */
+export function sendableReply(wire: Wire, entries: readonly Entry[]): readonly Entry[] {
+  const reasoningOnly = entries.length > 0 && entries.every((entry) => entry.type === "reasoning");
+  return wire === "openai" && reasoningOnly ? [] : entries;
+}
+
 /** The result a call's entry starts with: its kind and the call it answers. */
 export function resultHead(wire: Wire, call: PlanCall): Entry {
   return wire === "anthropic"
@@ -1329,14 +1343,20 @@ const USER_IMAGE: Record<Wire, Json> = {
   openai: { type: "input_image", image_url: `data:image/png;base64,${ONE_PIXEL_PNG}` },
 };
 
-/** A user row's entries; MCP Apps context rides on the row it first rode on (decision 10). */
+/**
+ * A user row's entries. MCP Apps context rides on the row it first rode on (decision 10), as a
+ * request-only user row right before it: two user rows that meet, so a block of its own on
+ * Anthropic (decision 5) and an input item of its own on OpenAI (owedRebuildForm).
+ */
 export function userEntries(
   wire: Wire,
   user: { text: string; image: boolean },
   appContext: boolean
 ): Entry[] {
-  const text = appContext ? `${APP_CONTEXT_TEXT}\n${user.text}` : user.text;
-  return userParts(wire, [{ text }, ...(user.image ? [USER_IMAGE[wire]] : [])]);
+  return [
+    ...(appContext ? userParts(wire, [{ text: APP_CONTEXT_TEXT }]) : []),
+    ...userParts(wire, [{ text: user.text }, ...(user.image ? [USER_IMAGE[wire]] : [])]),
+  ];
 }
 
 /** One user row of `parts` (a `{text}` is a text part) as the wire carries it. */
@@ -1439,8 +1459,8 @@ export function continueEntries(wire: Wire): Entry[] {
  * a resume after it adds the [CONTINUE] row. Content is a call (answered or still running), a
  * thinking block or a text that is not blank; a row without any is not committed
  * (hasCommitWorthyParts), and an errored one is deleted. A row the rebuild drops before it adds
- * the sentinel (limitReasoningOnlyReply: filterEmptyAssistantMessages keeps an OpenAI row of
- * reasoning alone out) gets no [CONTINUE] either.
+ * the sentinel (sendableReply: filterEmptyAssistantMessages keeps an OpenAI row of reasoning
+ * alone out) gets no [CONTINUE] either.
  */
 function leftPartialRow(plan: Plan, index: number): boolean {
   const turn = plan.turns[index - 1];
@@ -1452,7 +1472,7 @@ function leftPartialRow(plan: Plan, index: number): boolean {
     partial.calls.length > 0 ||
     partial.reasoning !== "none" ||
     (partial.text != null && !isBlank(partial.text));
-  const sent = limitReasoningOnlyReply(plan.wire, stepEntries(plan.wire, partial));
+  const sent = sendableReply(plan.wire, stepEntries(plan.wire, partial));
   // A request with thinking off drops a row of thinking alone too (Q3 a): nothing of it is left.
   const left = sent.filter((entry) => !thinkingTurnedOff(plan, index, entry));
   return committed && left.length > 0;
@@ -1481,102 +1501,6 @@ export function startEntries(plan: Plan, index: number): Entry[] {
 // ---------------------------------------------------------------------------------------------
 
 /**
- * Class 5 (limit), widened by Thomas Kosiewski (GitHub ThomasK33) on 2026-12-08 (round 3): the
- * class 5 limit covers an OpenAI reasoning-only reply (P-DQ4). On OpenAI a reply whose
- * only content is reasoning (no text, or whitespace-only text, which leaves first) leaves the
- * rebuilt request: filterReasoningOnlyMessages drops a reasoning-only message (decision P-DQ4),
- * because OpenAI rejects a reasoning item replayed without its following item (400 "Item 'rs_…' of
- * type 'reasoning' was provided without its required following item", reported in vercel/ai#7099
- * and OpenAI community threads, not in OpenAI's documentation). Such a reply leaves no sendable
- * content on its wire, like an empty one, so the owed side drops it too and limitEmptyReplyMerge
- * joins the user rows that meet.
- */
-export function limitReasoningOnlyReply(wire: Wire, entries: readonly Entry[]): readonly Entry[] {
-  const reasoningOnly = entries.length > 0 && entries.every((entry) => entry.type === "reasoning");
-  return wire === "openai" && reasoningOnly ? [] : entries;
-}
-
-/**
- * Class 5 (limit). Where a turn left no assistant content (a provider error before any output,
- * an empty reply, a whitespace-only one, whose text leaves the request as an empty reply's
- * does (reading F6 Option A, pending the maintainer), or a reply limitReasoningOnlyReply
- * drops), the rebuild merges the two user
- * rows that meet into one, a text that meets a text joined with "\n" (modelMessageTransform.ts,
- * mergeConsecutiveUserMessages). It merges user rows that meet for any other reason the same way
- * (a warning or another row before a user row, a row written between a request and its reply):
- * the class 5 decision covers them all ("user rows that meet become separate blocks of one
- * message"). The [CONTINUE] row a resume was sent with leaves the request
- * once a user row follows it (addInterruptedSentinel), also where the resume's request had
- * merged it into the row before it. The owed side merges them the same way: this returns the
- * entry that replaces `last` and `entry` where they meet so.
- */
-export function limitEmptyReplyMerge(
-  wire: Wire,
-  last: Entry,
-  entry: Entry,
-  continueStays = false
-): Entry | null {
-  if (last.role !== "user" || entry.role !== "user") return null;
-  const kept = withoutContinue(wire, last, !continueStays);
-  return kept == null ? entry : joinUserRows(wire, kept, entry);
-}
-
-/** Two user rows joined into one as mergeConsecutiveUserMessages joins them; null if it keeps two. */
-function joinUserRows(wire: Wire, kept: Entry, entry: Entry): Entry | null {
-  if (kept.role !== "user" || entry.role !== "user") return null;
-  if (wire === "anthropic") {
-    return kept.type === "text" && entry.type === "text"
-      ? { ...kept, text: `${String(kept.text)}\n${String(entry.text)}` }
-      : null;
-  }
-  const before = Array.isArray(kept.content) ? (kept.content as Json[]) : [];
-  const after = Array.isArray(entry.content) ? (entry.content as Json[]) : [];
-  const end = before.at(-1);
-  const start = after[0];
-  return {
-    ...kept,
-    content:
-      end?.type === "input_text" && start?.type === "input_text"
-        ? [
-            ...before.slice(0, -1),
-            { ...end, text: `${String(end.text)}\n${String(start.text)}` },
-            ...after.slice(1),
-          ]
-        : [...before, ...after],
-  };
-}
-
-/**
- * A text without the [CONTINUE] row merged into its end, or, with `beforeNote`, into the agent
- * switch note after it (injectAgentTransition puts a note after the sentinel, which leaves once a
- * user row follows its partial row); null when nothing else is left.
- */
-function stripContinue(text: string, beforeNote: boolean): string | null {
-  if (text === CONTINUE_SENTINEL) return null;
-  const joined = `\n${CONTINUE_SENTINEL}`;
-  if (text.endsWith(joined)) return text.slice(0, -joined.length);
-  const leading = `${CONTINUE_SENTINEL}\n`;
-  return beforeNote && text.startsWith(`${leading}[Agent switched from `)
-    ? text.slice(leading.length)
-    : text;
-}
-
-/** `last` without a [CONTINUE] row merged into its end; null when nothing else is left. */
-function withoutContinue(wire: Wire, last: Entry, beforeNote: boolean): Entry | null {
-  if (wire === "anthropic") {
-    if (last.type !== "text" || typeof last.text !== "string") return last;
-    const text = stripContinue(last.text, beforeNote);
-    return text == null ? null : { ...last, text };
-  }
-  const content = Array.isArray(last.content) ? (last.content as Json[]) : [];
-  const end = content.at(-1);
-  if (end?.type !== "input_text" || typeof end.text !== "string") return last;
-  const text = stripContinue(end.text, beforeNote);
-  const rest = text == null ? content.slice(0, -1) : [...content.slice(0, -1), { ...end, text }];
-  return rest.length === 0 ? null : { ...last, content: rest };
-}
-
-/**
  * Class 9 (limit). Within a turn, StepPreparation sends a whitespace-only text of a step that
  * called tools as streamed; the rebuild leaves it out. The in-turn side leaves it out too.
  */
@@ -1586,32 +1510,19 @@ export function limitWhitespaceText(entries: readonly Entry[]): Entry[] {
 
 /**
  * Class 10 (limit). turnRequestBuilder inserts the MCP Apps context before the newest user row
- * on every request, so it moves each turn; both sides leave the block out. mergeConsecutiveUserMessages
- * joins it to the row's text with "\n"; before a row of an image alone it joins the text of a late
- * row right before that row, else it stays a text of its own.
+ * on every request, so it moves each turn; both sides leave the block out. It meets the user row
+ * after it (a late row's too, before a row of an image alone), so it is a block of its own
+ * (decision 5).
  */
 export function limitAppContext(entries: readonly Entry[]): Entry[] {
-  // Joined to the text of the row before it too, where the newest user row is an image alone.
-  const strip = (text: string) =>
-    text.replaceAll(`${APP_CONTEXT_TEXT}\n`, "").replaceAll(`\n${APP_CONTEXT_TEXT}`, "");
-  const isContext = (part: Json) => part.text === APP_CONTEXT_TEXT;
+  const isContext = (block: Json) => block.text === APP_CONTEXT_TEXT;
   return entries.flatMap((entry): Entry[] => {
     if (entry.role !== "user") return [entry];
-    if (entry.type === "text" && typeof entry.text === "string")
-      return isContext(entry) ? [] : [{ ...entry, text: strip(entry.text) }];
+    if (isContext(entry)) return [];
     if (!Array.isArray(entry.content)) return [entry];
-    return [
-      {
-        ...entry,
-        content: (entry.content as Json[]).flatMap((part) =>
-          part.type !== "input_text" || typeof part.text !== "string"
-            ? [part]
-            : isContext(part)
-              ? []
-              : [{ ...part, text: strip(part.text) }]
-        ),
-      },
-    ];
+    // On OpenAI the context is an input item of its own, which leaves with it.
+    const content = (entry.content as Json[]).filter((part) => !isContext(part));
+    return content.length === 0 ? [] : [{ ...entry, content }];
   });
 }
 
@@ -1726,6 +1637,31 @@ export function thinkingTurnedOff(plan: Plan, before: number, entry: Entry): boo
 }
 
 /**
+ * The owed entries a request with thinking off keeps (thinkingTurnedOff). Thinking that follows no
+ * step's results starts a row (thinking after them belongs to a later step of the row of the calls
+ * before it, which stays); with a user block right after it, that row held thinking alone, and
+ * filterEmptyAssistantMessages drops it whole. So addInterruptedSentinel adds no [CONTINUE] after
+ * it, and a [CONTINUE] an earlier resume sent there leaves with it; the user rows around it meet,
+ * each keeping its blocks (decision 5). Reading F8c Option A, pending the maintainer: that reply
+ * is empty in that request, so class 5 covers it.
+ */
+function thinkingOffForm(plan: Plan, before: number, owed: readonly Owed[]): Owed[] {
+  const out: Owed[] = [];
+  // Whether the request dropped a row of thinking alone right before this entry.
+  let rowLeft = false;
+  for (const item of owed) {
+    if (thinkingTurnedOff(plan, before, item.entry)) {
+      rowLeft = !endsWithResults(out);
+      continue;
+    }
+    const sentinel = item.entry.role === "user" && item.entry.text === CONTINUE_SENTINEL;
+    if (!(rowLeft && sentinel)) out.push(item);
+    rowLeft = false;
+  }
+  return out;
+}
+
+/**
  * The retry after a 413 drops older tool media: AgentSession builds every request from a 413 until
  * a turn completes with dropToolMedia (toolMediaRetryInput), and
  * extractToolMediaAsUserMessagesFromModelMessages then sends each tool attachment of the history
@@ -1761,7 +1697,8 @@ function withoutResultMedia(wire: Wire, parts: readonly Json[]): Json[] | null {
 
 /**
  * The parts of an OpenAI user message without the images of the tool-media row that starts it:
- * one note after its "[Attached N ...]" text, which a text after them joins with a newline.
+ * one note after its "[Attached N ...]" text, a part of its own (decision 5: the user text after
+ * it keeps its own part).
  */
 function withoutRowMedia(parts: readonly Json[]): Json[] | null {
   const head = parts[0]?.text;
@@ -1769,14 +1706,10 @@ function withoutRowMedia(parts: readonly Json[]): Json[] | null {
   let images = 0;
   while (images < count && parts[1 + images]?.type === "input_image") images++;
   if (parts[0]?.type !== "input_text" || images === 0) return null;
-  const rest = parts.slice(1 + images);
-  const note = omittedMediaText(images);
   return [
     parts[0],
-    rest[0]?.type === "input_text"
-      ? { ...rest[0], text: `${note}\n${String(rest[0].text)}` }
-      : { type: "input_text", text: note },
-    ...(rest[0]?.type === "input_text" ? rest.slice(1) : rest),
+    { type: "input_text", text: omittedMediaText(images) },
+    ...parts.slice(1 + images),
   ];
 }
 
@@ -1784,15 +1717,15 @@ function withoutRowMedia(parts: readonly Json[]): Json[] | null {
  * `items` with the tool attachments of the first `cut` left out as
  * extractToolMediaAsUserMessagesFromModelMessages leaves them out under dropToolMedia: the images
  * of a tool-media row (the N after its "[Attached N attachment(s) ...]" text) become one note
- * after that text, which a user text right after them joins with a newline
- * (mergeConsecutiveUserMessages); a tool result's images leave it and one note ends it. The
+ * after that text, a block of its own that a user text right after them does not join (decision
+ * 5, mergeConsecutiveUserMessages); a tool result's images leave it and one note ends it. The
  * user's own images stay. `make` rewraps a changed entry.
  */
 function omitToolMedia<T extends { entry: Entry }>(
   wire: Wire,
   items: readonly T[],
   cut: number,
-  make: (item: T, entry: Entry, note: boolean) => T
+  make: (item: T, entry: Entry) => T
 ): T[] {
   const out: T[] = [];
   for (let index = 0; index < items.length; index++) {
@@ -1806,13 +1739,13 @@ function omitToolMedia<T extends { entry: Entry }>(
     const output = Array.isArray(entry.output) ? (entry.output as Json[]) : null;
     if (entry.type === "tool_result" && parts != null) {
       const content = withoutResultMedia(wire, parts);
-      out.push(content == null ? item : make(item, { ...entry, content }, false));
+      out.push(content == null ? item : make(item, { ...entry, content }));
     } else if (entry.type === "function_call_output" && output != null) {
       const left = withoutResultMedia(wire, output);
-      out.push(left == null ? item : make(item, { ...entry, output: left }, false));
+      out.push(left == null ? item : make(item, { ...entry, output: left }));
     } else if (wire === "openai" && entry.role === "user" && parts != null) {
       const content = withoutRowMedia(parts);
-      out.push(content == null ? item : make(item, { ...entry, content }, false));
+      out.push(content == null ? item : make(item, { ...entry, content }));
     } else {
       out.push(item);
       const count =
@@ -1824,26 +1757,14 @@ function omitToolMedia<T extends { entry: Entry }>(
       while (images < count && isImage(items[index + 1 + images]?.entry)) images++;
       if (images === 0) continue;
       index += images;
-      const note = omittedMediaText(images);
-      const next = items[index + 1];
-      if (next?.entry.role === "user" && next.entry.type === "text") {
-        out.push(make(next, { ...next.entry, text: `${note}\n${String(next.entry.text)}` }, true));
-        index++;
-      } else {
-        out.push(make(items[index], { role: "user", type: "text", text: note }, true));
-      }
+      out.push(make(items[index], { role: "user", type: "text", text: omittedMediaText(images) }));
     }
   }
   return out;
 }
 
 const omitOwedMedia = (wire: Wire, owed: readonly Owed[], cut: number): Owed[] =>
-  omitToolMedia(wire, owed, cut, (item, entry, note) => ({
-    ...item,
-    entry,
-    observed: false,
-    sameRow: note,
-  }));
+  omitToolMedia(wire, owed, cut, (item, entry) => ({ ...item, entry, observed: false }));
 
 // ---------------------------------------------------------------------------------------------
 // The expected conversation of each turn, from the plan alone.
@@ -2016,8 +1937,6 @@ interface Owed {
   entry: Entry;
   where: string;
   observed: boolean;
-  /** A block of the row the entry before it starts (an omission note): never joined to it. */
-  sameRow?: boolean;
   /** A result the model owes in part (ResultOwed "judged"); `entry` is its head. */
   judged?: { error: boolean; not: Entry | null };
 }
@@ -2202,42 +2121,21 @@ function endsWithResults(out: readonly Owed[]): boolean {
 const rebuildForm = (entries: readonly Entry[]): Entry[] => limitAppContext(entries);
 
 /**
- * Marks a reply row the sentinel pass sees and the wire drops: on Anthropic with thinking on,
- * filterEmptyAssistantMessages keeps a row of unsigned thinking and blank text
- * (preserveReasoningOnly, prepareProviderRequestMessages), and the provider transforms drop it
- * later. addInterruptedSentinel sees that row after the partial row before it, so the [CONTINUE]
- * row it added stays, and class 5 joins it whole to the user row that meets it.
- */
-const KEPT_ROW: Entry = { type: "a row only the sentinel pass sees" };
-
-/**
- * Marks an agent switch note: injectAgentTransition puts it in after addInterruptedSentinel, so a
- * [CONTINUE] row right before it stays, and class 5 joins it whole to the note.
- */
-const AFTER_SENTINEL: Entry = { type: "a row put in after the sentinel pass" };
-
-/**
  * Turn `index`'s start and its agent switch note, as owed. A turn its user row starts sends the
  * note right before that row, after the rows written before it, so the user's text comes last:
  * Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-09 (F5, Option A): "the agent switch
  * note goes before the switch turn's first user row (a fixed row, so L1 holds), restoring main's
- * order: note first, the user's text last." A resume writes no row, so its note follows its
- * start, after its AFTER_SENTINEL mark: after the [CONTINUE] row, else after the newest row.
+ * order: note first, the user's text last." The note and that row meet, so each keeps blocks of
+ * its own (decision 5). A resume writes no row, so its note follows its start: after the
+ * [CONTINUE] row, else after the newest row.
  */
 function startOwed(plan: Plan, expected: Expected, index: number): Owed[] {
   const { start, switchNote } = expected.turns[index];
   const user = plan.turns[index].user;
   const startLabel = `turn ${index}'s start`;
   const noteLabel = `turn ${index}'s agent switch note`;
-  if (switchNote.length === 0) return model(start, startLabel);
-  if (user == null) {
-    return [
-      ...model(start, startLabel),
-      ...model([AFTER_SENTINEL], noteLabel),
-      ...model(switchNote, noteLabel),
-    ];
-  }
-  const rowsBefore = start.length - userRowEntries(plan, index, user).length;
+  const rowsBefore =
+    user == null ? start.length : start.length - userRowEntries(plan, index, user).length;
   return [
     ...model(start.slice(0, rowsBefore), startLabel),
     ...model(switchNote, noteLabel),
@@ -2245,100 +2143,42 @@ function startOwed(plan: Plan, expected: Expected, index: number): Owed[] {
   ];
 }
 
-/** The KEPT_ROW mark after `response`, a reply of `step` the wire dropped, where the sentinel pass sees its row. */
-function keptRow(
-  plan: Plan,
-  step: PlanStep | null | undefined,
-  response: readonly Entry[]
-): Owed[] {
-  if (step == null || response.length > 0 || step.reasoning === "none") return [];
-  return plan.wire === "anthropic" && plan.thinking ? model([KEPT_ROW], `${step.key}'s row`) : [];
-}
-
 /**
- * The owed entries in the form the rebuild before turn `before` owes them; the tool media of the
- * first `mediaCut` go out as omission notes (toolMediaDroppedAt).
+ * The owed side of the rebuild comparison before turn `before`: the owed conversation, then the
+ * limits. The tool media of the first `mediaCut` go out as omission notes (toolMediaDroppedAt),
+ * and thinkingOffForm drops the thinking such a request strips. User rows that meet, because a
+ * reply between them left nothing on its wire, stay as they are owed (a whitespace-only reply
+ * leaves nothing either, its text leaving the request as an empty reply's does:
+ * filterEmptyAssistantMessages, and stepEntries drops blank text; reading F6 Option A, pending
+ * the maintainer): on Anthropic separate blocks of one user message (decision 5; a request is
+ * compared as its (role, block) pairs, and the Messages API combines consecutive turns of one
+ * role), and on OpenAI separate user input items. Decision by Thomas Kosiewski (GitHub
+ * ThomasK33), 2026-12-09: on OpenAI Responses, a user row that meets an earlier one goes out as
+ * its own user input item (the prefix holds; two rows stay two). Anthropic keeps the
+ * separate-block-in-one-message shape.
  */
 function owedRebuildForm(plan: Plan, before: number, given: readonly Owed[], mediaCut = 0): Owed[] {
   const owed = mediaCut > 0 ? omitOwedMedia(plan.wire, given, mediaCut) : given;
-  // The limits drop and rewrite entries and thinkingTurnedOff drops some; each owed entry keeps
+  // The limits drop and rewrite entries and thinkingOffForm drops some; each owed entry keeps
   // its source through them.
-  const out: Owed[] = [];
-  // Whether out's last entry comes from the owed entry right before this one. Class 5 covers
-  // user rows that meet because a turn left no assistant content, not rows that meet because a
-  // limit dropped the entries between them: those stay two.
-  let adjacent = false;
-  // Whether a KEPT_ROW or AFTER_SENTINEL mark came after out's last entry: a [CONTINUE] row there
-  // stays.
-  let keepsContinue = false;
-  // Whether out's last entry joined a row after a KEPT_ROW mark: its [CONTINUE] stays for good.
-  let continueStays = false;
-  // Whether a request with thinking off dropped a row of thinking alone right before this entry
-  // (Q3 a): that reply then leaves no content, so the rows around it meet, though the requests
-  // that sent the thinking sent them apart, and class 5 covers them.
-  let thinkingLeft = false;
-  for (const item of owed) {
-    if (item.entry === KEPT_ROW || item.entry === AFTER_SENTINEL) {
-      // With thinking off, filterEmptyAssistantMessages keeps no row of thinking alone.
-      if (item.entry === KEPT_ROW && !plan.turns[before].thinking) continue;
-      keepsContinue = true;
-      continueStays ||= item.entry === KEPT_ROW;
-      continue;
-    }
-    // Thinking off drops the thinking. It starts a row unless it follows a step's results: then
-    // it belongs to a later step of the row of the calls before it, which stays, and so does the
-    // [CONTINUE] after it.
-    if (thinkingTurnedOff(plan, before, item.entry)) {
-      thinkingLeft = !endsWithResults(out);
-      continue;
-    }
-    let [entry] = rebuildForm([item.entry]);
-    if (entry == null) {
-      adjacent = false;
-      continue;
-    }
-    if (thinkingLeft && entry.role === "user") {
-      // The [CONTINUE] row followed a partial row of thinking alone, which the request drops: no
-      // sentinel follows it (addInterruptedSentinel), and an agent switch note after it stays.
-      const kept = withoutContinue(plan.wire, entry, true);
-      if (kept == null) continue;
-      entry = kept;
-    }
-    const last = out.at(-1);
-    // Two entries an observed request sent apart stay apart: where rows met, the request
-    // already shows them joined.
-    const apart = last?.observed === true && item.observed && !thinkingLeft;
-    thinkingLeft = false;
-    const merged =
-      last == null || !adjacent || apart || item.sameRow === true
-        ? null
-        : keepsContinue
-          ? joinUserRows(plan.wire, last.entry, entry)
-          : limitEmptyReplyMerge(plan.wire, last.entry, entry, continueStays);
-    keepsContinue = false;
-    if (last != null && merged != null) {
-      out[out.length - 1] = { entry: merged, where: last.where, observed: false };
-    } else {
-      out.push({ ...item, entry });
-      continueStays = false;
-    }
-    adjacent = true;
-  }
-  return out;
+  return thinkingOffForm(
+    plan,
+    before,
+    owed.flatMap((item) => rebuildForm([item.entry]).map((entry) => ({ ...item, entry })))
+  );
 }
 
 /** What turn N's rebuild owes after turn N-1's last request: that step's response, then turn N's start. */
 function tailOwed(plan: Plan, expected: Expected, index: number): Owed[] {
   const previous = expected.turns[index - 1];
   const turn = plan.turns[index - 1];
-  const answered = turn.end.kind === "answer";
-  const response = answered ? (previous.steps.at(-1)?.response ?? []) : previous.partial;
+  const response =
+    turn.end.kind === "answer" ? (previous.steps.at(-1)?.response ?? []) : previous.partial;
   return [
     ...model(
-      limitOpenDeferredSearch(turn, limitReasoningOnlyReply(plan.wire, response)),
+      limitOpenDeferredSearch(turn, sendableReply(plan.wire, response)),
       `turn ${index - 1}'s last response`
     ),
-    ...keptRow(plan, answered ? turn.steps.at(-1) : turn.partial, response),
     ...owedResults(previous.stoppedResults, `turn ${index - 1}'s stopped calls`),
     ...model(previous.stoppedAttachments, `turn ${index - 1}'s stopped calls' attachments`),
     ...model(previous.late, `turn ${index - 1}'s late rows`),
@@ -2443,10 +2283,9 @@ export function checkConversation(
       // Only a step without calls can be reasoning only: the turn's answer.
       owed.push(
         ...model(
-          limitOpenDeferredSearch(turn, limitReasoningOnlyReply(plan.wire, step.response)),
+          limitOpenDeferredSearch(turn, sendableReply(plan.wire, step.response)),
           `turn ${turn.index} step ${k}`
-        ),
-        ...keptRow(plan, turn.steps[k], step.response)
+        )
       );
       const results = sentResults(plan, turn, k, sent);
       if (typeof results === "string") return violation(`turn ${turn.index}: sent`, results, law);
@@ -2455,10 +2294,9 @@ export function checkConversation(
     }
     owed.push(
       ...model(
-        limitOpenDeferredSearch(turn, limitReasoningOnlyReply(plan.wire, owes.partial)),
+        limitOpenDeferredSearch(turn, sendableReply(plan.wire, owes.partial)),
         `turn ${turn.index}'s stopped step`
       ),
-      ...keptRow(plan, turn.partial, owes.partial),
       ...owedResults(owes.stoppedResults, `turn ${turn.index}'s stopped calls`),
       ...model(owes.stoppedAttachments, `turn ${turn.index}'s stopped calls' attachments`)
     );
@@ -2607,6 +2445,77 @@ function checkRejectedInputs(plan: Plan, seenValues: Seen, law: string): Verdict
     }
   }
   return undefined;
+}
+
+/** One chat.jsonl row as the driver reads it once a request's records are written (`turn N: rows`). */
+export interface RowRecord {
+  id: string;
+  continueSent: boolean;
+  /** The agent switch notes the row records (MuxMetadata.agentTransition), in order. */
+  notes: string[];
+}
+
+/** A request's blocks in order, each with its role and its text, if any. */
+function wireBlocks(wire: Wire, body: unknown): { role: string; text: unknown }[] {
+  return entriesOf(wire, body).flatMap((entry) =>
+    wire === "openai" && entry.role === "user" && Array.isArray(entry.content)
+      ? (entry.content as Json[]).map((part) => ({ role: "user", text: part.text }))
+      : [{ role: String(entry.role ?? entry.type), text: entry.text }]
+  );
+}
+
+/**
+ * Whether a request ends with [CONTINUE] right after its newest row: once the agent switch
+ * notes that row records are set aside (injectAgentTransition puts them after its sentinel),
+ * the request's last block is a user [CONTINUE] block.
+ */
+function endsWithContinue(wire: Wire, body: unknown, notes: readonly string[]): boolean {
+  const blocks = wireBlocks(wire, body);
+  let end = blocks.length;
+  const isNote = (block: { role: string; text: unknown }) =>
+    block.role === "user" && typeof block.text === "string" && notes.includes(block.text);
+  while (end > 0 && isNote(blocks[end - 1])) end--;
+  const last = blocks.at(end - 1);
+  return end > 0 && last?.role === "user" && last.text === CONTINUE_SENTINEL;
+}
+
+/**
+ * D1: once a request's records are written, each row chat.jsonl holds carries continueSent
+ * exactly when a request so far, this one included, carried the request-only [CONTINUE] right
+ * after it, followed only by request-only context blocks (the agent switch notes it records). The
+ * row a request ends with is the newest row it sends (`request ends after`); only a turn's
+ * first request is built from rows, the later ones append each step's response and results (L2).
+ */
+export function checkContinueRecord(plan: Plan, observations: readonly Observation[]): Verdict {
+  const law = "a row records the [CONTINUE] a request sent after it";
+  const seenValues = byCheckpoint(observations);
+  const sentAfter = new Set<string>();
+  for (const turn of plan.turns) {
+    const label = `turn ${turn.index}`;
+    // A build that throws ends the chat there; L5 judges it.
+    if (seenValues.has(`${label}: build threw`)) return pass;
+    const rows = seenValues.get(`${label}: rows`);
+    if (!Array.isArray(rows)) return violation(`${label}: rows`, "no rows were observed", law);
+    const records = rows as RowRecord[];
+    const ends = seenValues.get(`${label}: request ends after`);
+    const newest = records.find((row) => row.id === ends);
+    const first = sentOf(seenValues, turn.index)[0];
+    if (newest != null && first != null && endsWithContinue(plan.wire, first, newest.notes)) {
+      sentAfter.add(newest.id);
+    }
+    const wrong = records.find((row) => row.continueSent !== sentAfter.has(row.id));
+    if (wrong != null) {
+      return violation(
+        `${label}: rows`,
+        wrong.continueSent
+          ? `row ${wrong.id} records a [CONTINUE] that no request sent right after it`
+          : `a request ended with [CONTINUE] right after row ${wrong.id}, which does not record it`,
+        law,
+        { actual: wrong, expected: { ...wrong, continueSent: !wrong.continueSent } }
+      );
+    }
+  }
+  return pass;
 }
 
 /**

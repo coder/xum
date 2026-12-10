@@ -1,7 +1,7 @@
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 
-import { describe, expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
 
 import { CONTEXT_BOUNDARY_KINDS } from "@/common/constants/contextBoundary";
 import { DEFAULT_RUNTIME_CONFIG } from "@/common/constants/workspace";
@@ -28,6 +28,7 @@ import { RuntimeError, type Runtime } from "@/node/runtime/Runtime";
 import type { PlanFileLocation } from "@/node/utils/runtime/planLocation";
 import { createRemoteProjectId } from "@/node/runtime/remoteProjectLayout";
 import { DisposableTempDir } from "@/node/services/tempDir";
+import { addInterruptedSentinel } from "@/browser/utils/messages/modelMessageTransform";
 import { createTestHistoryService } from "./testHistoryService";
 import { createFileChangeNotificationMessage } from "./utils/fileChangeTracker";
 import { createContextBudgetWarning } from "./contextWindowRollover";
@@ -41,6 +42,7 @@ import {
   buildStreamSystemContext,
   countContextBoundarySlicedRows,
   prepareProviderRequestMessages,
+  recordSentContinue,
   removeMemoryGuidance,
 } from "./turnContextAssembler";
 // The Node layer: these tests read through host runtimes.
@@ -149,6 +151,111 @@ function localPlanLocation(
     planPath: getPlanFilePath(metadata.name, metadata.projectName, runtime.getXumHome()),
     legacyIdPath: getLegacyPlanFilePath(metadata.id, runtime.getXumHome()),
   };
+}
+
+describe("recordSentContinue", () => {
+  const workspaceId = "record-sent-continue";
+  const question = () => createMuxMessage("user-1", "user", "Question", { historySequence: 0 });
+  const partial = () =>
+    createMuxMessage("assistant-1", "assistant", "Starting response...", {
+      historySequence: 1,
+      partial: true,
+    });
+
+  test("a resume's [CONTINUE] stays in the rebuild after a user follow-up", async () => {
+    const { historyService, cleanup } = await createTestHistoryService();
+    try {
+      for (const row of [question(), partial()]) {
+        expect((await historyService.appendToHistory(workspaceId, row)).success).toBe(true);
+      }
+      const resumed = await historyService.getHistoryFromLatestBoundary(workspaceId);
+      if (!resumed.success) throw new Error(resumed.error);
+      await recordSentContinue(historyService, workspaceId, resumed.data);
+      // The resume's turn left nothing; the user follows up.
+      expect((await historyService.appendToHistory(workspaceId, followUpRow())).success).toBe(true);
+
+      const rebuilt = await historyService.getHistoryFromLatestBoundary(workspaceId);
+      if (!rebuilt.success) throw new Error(rebuilt.error);
+      expect(addInterruptedSentinel(rebuilt.data).map((row) => row.id)).toEqual([
+        "user-1",
+        "assistant-1",
+        "interrupted-assistant-1",
+        "user-2",
+      ]);
+    } finally {
+      await cleanup();
+    }
+  });
+
+  test("rewrites chat.jsonl once when a retry sends the [CONTINUE] the resume sent", async () => {
+    const { historyService, cleanup } = await createTestHistoryService();
+    try {
+      for (const row of [question(), partial()]) {
+        expect((await historyService.appendToHistory(workspaceId, row)).success).toBe(true);
+      }
+      const updateHistory = spyOn(historyService, "updateHistory");
+      // The resume, then its retry after a provider error: each rebuilds from chat.jsonl and
+      // ends with [CONTINUE] after the same partial row.
+      for (let request = 0; request < 2; request++) {
+        const rows = await historyService.getHistoryFromLatestBoundary(workspaceId);
+        if (!rows.success) throw new Error(rows.error);
+        await recordSentContinue(historyService, workspaceId, rows.data);
+      }
+      expect(updateHistory).toHaveBeenCalledTimes(1);
+      const newest = await historyService.getLastMessages(workspaceId, 1);
+      if (!newest.success) throw new Error(newest.error);
+      expect(newest.data[0]?.metadata?.continueSent).toBe(true);
+    } finally {
+      await cleanup();
+    }
+  });
+
+  test("marks nothing when the request does not end with the newest partial row", async () => {
+    const { historyService, cleanup } = await createTestHistoryService();
+    try {
+      const rows = [question(), partial()];
+      for (const row of rows) {
+        expect((await historyService.appendToHistory(workspaceId, row)).success).toBe(true);
+      }
+      const updateHistory = spyOn(historyService, "updateHistory");
+      // The request ends with a user row: no sentinel follows the partial.
+      await recordSentContinue(historyService, workspaceId, [...rows, followUpRow()]);
+      // The request's partial is not the newest row (a stale snapshot).
+      await recordSentContinue(historyService, workspaceId, [
+        question(),
+        createMuxMessage("assistant-0", "assistant", "Older", {
+          historySequence: 1,
+          partial: true,
+        }),
+      ]);
+      expect(updateHistory).not.toHaveBeenCalled();
+    } finally {
+      await cleanup();
+    }
+  });
+
+  test("a failed write leaves the row as it was and does not fail the request", async () => {
+    const { historyService, cleanup } = await createTestHistoryService();
+    try {
+      for (const row of [question(), partial()]) {
+        expect((await historyService.appendToHistory(workspaceId, row)).success).toBe(true);
+      }
+      spyOn(historyService, "updateHistory").mockResolvedValueOnce({
+        success: false,
+        error: "disk full",
+      });
+      await recordSentContinue(historyService, workspaceId, [question(), partial()]);
+      const newest = await historyService.getLastMessages(workspaceId, 1);
+      if (!newest.success) throw new Error(newest.error);
+      expect(newest.data[0]?.metadata?.continueSent).toBeUndefined();
+    } finally {
+      await cleanup();
+    }
+  });
+});
+
+function followUpRow(): MuxMessage {
+  return createMuxMessage("user-2", "user", "Follow-up", { historySequence: 2 });
 }
 
 describe("prepareProviderRequestMessages", () => {
@@ -497,14 +604,17 @@ describe("assemblePromptPayload", () => {
       "VIEW-CONTEXT",
       "NEWEST",
     ]);
-    // At the provider the two user rows are one message (mergeConsecutiveUserMessages): the
-    // context block first, then the user's text.
+    // At the provider the two user rows are one message on Google (a wire that sends a block per
+    // part): the context block first, then the user's text as a block of its own.
     const merged = await assemble({
       history: [...turns, createMuxMessage("u2", "user", "NEWEST")],
       requestContextMessage: context,
     });
     expect(merged.messages.map((m) => m.role)).toEqual(["user", "assistant", "user"]);
-    expect(JSON.stringify(merged.messages[2])).toContain("VIEW-CONTEXT\\nNEWEST");
+    expect(merged.messages[2].content).toEqual([
+      expect.objectContaining({ type: "text", text: "VIEW-CONTEXT" }),
+      expect.objectContaining({ type: "text", text: "NEWEST" }),
+    ]);
     expect(await order(turns)).toEqual(["FIRST", "ANSWER", "VIEW-CONTEXT"]);
     const plain = await assemble({ history: turns });
     const withContext = await assemble({ history: turns, requestContextMessage: context });
@@ -1791,9 +1901,9 @@ describe("assemblePromptPayload", () => {
     };
 
     expect(await userText([hooked])).toEqual([`fix the bug\n${block}\n[id: 7]`]);
-    // Merging keeps one text part per message, so the context must live inside it.
+    // Merged rows are one message with a text block per row; each block ends with its own tag.
     expect(await userText([hooked, next])).toEqual([
-      `fix the bug\n${block}\n[id: 7]\nnow lint\n[id: 8]`,
+      `fix the bug\n${block}\n[id: 7]|now lint\n[id: 8]`,
     ]);
   });
 

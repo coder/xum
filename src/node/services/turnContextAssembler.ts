@@ -23,6 +23,7 @@ import type { PostCompactionAttachment } from "@/common/types/attachment";
 import {
   addInterruptedSentinel,
   filterEmptyAssistantMessages,
+  isPartialAssistant,
   recordedAgentTransitions,
   type RequestAgentTransition,
 } from "@/browser/utils/messages/modelMessageTransform";
@@ -97,6 +98,7 @@ import {
 import { getTokenizerForModel } from "@/node/utils/main/tokenizer";
 import { resolveModelForMetadata } from "@/common/utils/providers/modelEntries";
 import { log, type Logger } from "./log";
+import type { HistoryService } from "./historyService";
 import { getErrorMessage } from "@/common/utils/errors";
 import type { AnthropicCacheTtl } from "@/common/utils/ai/cacheStrategy";
 import {
@@ -332,7 +334,9 @@ export interface AssemblePromptPayloadOptions {
    * newest user row (insertRequestContextMessage has the trailing-partial rule), or last when
    * the request ends without one, so the cached prefix (system prompt and earlier turns) is
    * unchanged when it changes. The provider
-   * transform (mergeConsecutiveUserMessages) merges it into the start of that user message.
+   * transform makes it an input item of its own before it on OpenAI, the first block of that user
+   * message on wires that send a block per part, and the start of its text on wires that join user
+   * texts.
    */
   requestContextMessage?: MuxMessage;
   /**
@@ -377,6 +381,42 @@ export function insertRequestContextMessage(
     index = request === -1 ? history.length - 1 : request;
   }
   return [...history.slice(0, index), context, ...history.slice(index)];
+}
+
+/**
+ * Before a request built from `providerRequestMessages` is sent: when it ends with a partial
+ * assistant row, it ends with the [CONTINUE] sentinel after that row too (addInterruptedSentinel,
+ * a resume or a retry), so mark the row in chat.jsonl (MuxMetadata.continueSent). The sentinel is
+ * request-only: when the turn this request starts leaves nothing and a user row then follows the
+ * row, the record makes the next rebuild repeat the block this request ended with. The row is the
+ * newest one (commitPartial ran before the request was built); otherwise, or when the write
+ * fails, the row stays as it was and the rebuild behaves as before the record existed. A row
+ * that already records it (a retry, or the next resume of the same row) is not written again:
+ * updateHistory rewrites the whole of chat.jsonl.
+ */
+export async function recordSentContinue(
+  historyService: Pick<HistoryService, "getLastMessages" | "updateHistory">,
+  workspaceId: string,
+  providerRequestMessages: readonly MuxMessage[]
+): Promise<void> {
+  const last = providerRequestMessages.at(-1);
+  if (!isPartialAssistant(last)) return;
+  const newest = await historyService.getLastMessages(workspaceId, 1);
+  const row = newest.success ? newest.data[0] : undefined;
+  // The newest row is the partial row the request ended with: the guard reads its metadata, which
+  // a partial row always has, and continueSent says whether it records this [CONTINUE] already.
+  if (!isPartialAssistant(row) || row.id !== last.id || row.metadata.continueSent === true) return;
+  // HistoryService returns its failures (it never throws them): the request goes ahead unmarked.
+  const marked = await historyService.updateHistory(workspaceId, {
+    ...row,
+    metadata: { ...row.metadata, continueSent: true },
+  });
+  if (!marked.success) {
+    log.warn("Failed to record the [CONTINUE] a request sent", {
+      workspaceId,
+      error: marked.error,
+    });
+  }
 }
 
 /**

@@ -1204,6 +1204,13 @@ export interface MuxMetadata {
   systemMessageTokens?: number; // Token count for system message sent with this request (calculated by AIService)
   partial?: boolean; // Whether this message was interrupted and is incomplete
   /**
+   * On a partial assistant row: a request ended with the [CONTINUE] sentinel after this row (a
+   * resume or a retry), written before that request was sent (recordSentContinue). The sentinel
+   * is request-only, so without this record a rebuild drops it once a user row follows this row,
+   * and the request no longer starts with the bytes the resume sent (prompt cache).
+   */
+  continueSent?: true;
+  /**
    * partial.json only, never a chat.jsonl row: the provider finished this turn but its final
    * history write failed, so the kept partial is a completed reply, not an interrupted one
    * (#5322). Read it through isStreamFinalizedPartial.

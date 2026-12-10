@@ -795,6 +795,106 @@ describe("AIService side-chat tool ceiling", () => {
   }
 });
 
+describe("AIService [CONTINUE] record", () => {
+  afterEach(() => mock.restore());
+
+  // A resume's request ends with [CONTINUE] after the partial row. The record must be in
+  // chat.jsonl before the turn's own row is appended, while the partial row is still the newest
+  // one; a request that ends with a user row records nothing.
+  it.each([
+    { name: "a resume after a partial row", resume: true },
+    { name: "a new user message", resume: false },
+  ])("$name: the partial row records whether the request ended with [CONTINUE]", async (c) => {
+    const testHistory = await createTestHistoryService();
+    try {
+      const metadata = createLocalWorkspaceMetadata("continue-record", testHistory.tempDir);
+      const harness = createBasicAIService(testHistory.tempDir, {
+        historyService: testHistory.historyService,
+      });
+      const startStreamCalls: TurnExecutionOptions[] = [];
+      stubCommonStreamMessageDependencies({ ...harness, metadata, startStreamCalls });
+      spyOn(harness.historyService, "appendToHistory").mockRestore();
+      spyOn(harness.historyService, "commitPartial").mockRestore();
+      const rows = [
+        createMuxMessage("u1", "user", "first prompt"),
+        createMuxMessage("a1", "assistant", "Starting response...", { partial: true }),
+        ...(c.resume ? [] : [createMuxMessage("u2", "user", "follow-up")]),
+      ];
+      for (const row of rows) {
+        expect((await harness.historyService.appendToHistory(metadata.id, row)).success).toBe(true);
+      }
+      const history = await harness.historyService.getHistoryFromLatestBoundary(metadata.id);
+      if (!history.success) throw new Error(history.error);
+
+      const result = await harness.service.streamMessage({
+        messages: history.data,
+        workspaceId: metadata.id,
+        modelString: "openai:gpt-5.2",
+        thinkingLevel: "off",
+      });
+      expect(result.success).toBe(true);
+
+      // convertMessagesForProvider is stubbed: the request's last message is still a row.
+      const sent = JSON.stringify(startStreamCalls.at(-1)?.messages.at(-1) ?? null);
+      expect(sent.includes("[CONTINUE]")).toBe(c.resume);
+      const after = await harness.historyService.getHistoryFromLatestBoundary(metadata.id);
+      if (!after.success) throw new Error(after.error);
+      const partial = after.data.find((row) => row.id === "a1");
+      expect(partial?.metadata?.continueSent === true).toBe(c.resume);
+    } finally {
+      await testHistory.cleanup();
+    }
+  });
+});
+
+describe("AIService records on one row", () => {
+  afterEach(() => mock.restore());
+
+  // An exec resume after a plan reply's partial row ends with [CONTINUE] and the agent switch
+  // note after it, and that row records both. The note's record is the row as the request read
+  // it, so written after continueSent it would drop that record.
+  it("a resume that switches agents leaves the note and the [CONTINUE] record on the row", async () => {
+    const testHistory = await createTestHistoryService();
+    try {
+      const metadata = createLocalWorkspaceMetadata("both-records", testHistory.tempDir);
+      const harness = createBasicAIService(testHistory.tempDir, {
+        historyService: testHistory.historyService,
+      });
+      // The stubbed agent resolution runs every request under exec.
+      stubCommonStreamMessageDependencies({ ...harness, metadata });
+      spyOn(harness.historyService, "appendToHistory").mockRestore();
+      spyOn(harness.historyService, "commitPartial").mockRestore();
+      const rows = [
+        createMuxMessage("u1", "user", "first prompt"),
+        createMuxMessage("a1", "assistant", "Planning...", { partial: true, agentId: "plan" }),
+      ];
+      for (const row of rows) {
+        expect((await harness.historyService.appendToHistory(metadata.id, row)).success).toBe(true);
+      }
+      const history = await harness.historyService.getHistoryFromLatestBoundary(metadata.id);
+      if (!history.success) throw new Error(history.error);
+
+      const result = await harness.service.streamMessage({
+        messages: history.data,
+        workspaceId: metadata.id,
+        modelString: "openai:gpt-5.2",
+        thinkingLevel: "off",
+      });
+      expect(result.success).toBe(true);
+
+      const after = await harness.historyService.getHistoryFromLatestBoundary(metadata.id);
+      if (!after.success) throw new Error(after.error);
+      const partial = after.data.find((row) => row.id === "a1");
+      expect(partial?.metadata?.continueSent).toBe(true);
+      const notes = partial?.metadata?.agentTransition ?? [];
+      expect(notes.map((note) => note.agentId)).toEqual(["exec"]);
+      expect(notes[0]?.text).toContain("Agent switched from plan to exec");
+    } finally {
+      await testHistory.cleanup();
+    }
+  });
+});
+
 describe("AIService workspace metadata lookup", () => {
   it("reads one workspace without enumerating or probing its archived peers", async () => {
     using root = new DisposableTempDir("ai-service-metadata-lookup");
@@ -3642,11 +3742,11 @@ describe("AIService.streamMessage compaction boundary slicing", () => {
     expect(discarded).toEqual([main.id]);
   });
 
-  it("sends MCP Apps model context at the start of the newest user message, not in the system prompt", async () => {
+  it("sends MCP Apps model context right before the newest user message, not in the system prompt", async () => {
     using xumHome = new DisposableTempDir("ai-mcp-app-context");
     const metadata = createLocalWorkspaceMetadata("mcp-app-context", xumHome.path);
     const harness = createHarness(xumHome.path, metadata);
-    // The real pipeline: the provider shape (after mergeConsecutiveUserMessages) is under test.
+    // The real pipeline: the provider shape (after transformModelMessages) is under test.
     spyOn(messagePipeline, "convertMessagesForProvider").mockRestore();
     const server = { transport: "stdio" as const, command: "dice", disabled: false };
     const view = (toolCallId: string, serverName: string, text: string) => ({
@@ -3700,15 +3800,17 @@ describe("AIService.streamMessage compaction boundary slicing", () => {
     };
     const first = await send();
     expect(first.system).not.toContain("mcp-app-context");
-    // Provider shape: the context row merged into the newest user message, block first.
-    expect(first.messages.map((m) => m.role)).toEqual(["user", "assistant", "user"]);
+    // Provider shape on OpenAI: the context row is an input item of its own, right before the
+    // newest user message (user rows that meet stay two items).
+    expect(first.messages.map((m) => m.role)).toEqual(["user", "assistant", "user", "user"]);
     expect(textOf(first.messages[0])).toBe("first prompt");
     const newest = textOf(first.messages[2]);
+    expect(textOf(first.messages[3])).toBe("newest prompt");
     expect(newest.startsWith("<mcp-app-context>\n")).toBe(true);
     expect(newest).toContain('<view server="dice" tool="roll" tool_call_id="call-1">');
-    // Exactly one block end, written by the host, and only the user's text after it.
+    // Exactly one block end, written by the host, at the end of the block.
     expect(newest.split("</mcp-app-context>")).toHaveLength(2);
-    expect(newest.endsWith("</view>\n</mcp-app-context>\nnewest prompt")).toBe(true);
+    expect(newest.endsWith("</view>\n</mcp-app-context>")).toBe(true);
     expect(newest).not.toContain("disabled server");
     expect(newest).not.toContain("removed server");
 
@@ -3723,7 +3825,7 @@ describe("AIService.streamMessage compaction boundary slicing", () => {
       (await journal.blobs.getText(envelope.data.mcpAppModelContextHash)) ?? "{}"
     ) as { role?: string; parts?: Array<{ text?: string }> };
     expect(logged.role).toBe("user");
-    expect(`${logged.parts?.[0]?.text ?? ""}\nnewest prompt`).toBe(newest);
+    expect(logged.parts?.[0]?.text).toBe(newest);
     expect(events.findIndex((event) => event.kind === "hook-context")).toBeLessThan(
       events.indexOf(envelope)
     );
