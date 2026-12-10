@@ -76,6 +76,7 @@ import {
   WORKSPACE_ID,
   sdkRetries,
   legacyTextParts,
+  turnToolNames,
   turnsThinkingOff,
   type Plan,
   type PlanDeepRow,
@@ -591,6 +592,12 @@ function buildTools(wire: Wire, registry: ToolCallDisplayRegistry): Record<strin
   if (wire === "anthropic")
     tools.web_search = anthropic.tools.webSearch_20250305({ maxUses: 1000 });
   return tools;
+}
+
+/** The tools turnToolNames names for the turn (ChatHistory.toolsChange). */
+function toolsOf(tools: Record<string, Tool>, turn: PlanTurn): Record<string, Tool> {
+  const names = turnToolNames(turn);
+  return Object.fromEntries(Object.entries(tools).filter(([name]) => names.has(name)));
 }
 
 /** Lookalike tags in tool output, built from parts (Xum's tools display reserved tags rewritten). */
@@ -1165,7 +1172,7 @@ export async function driveChat(
     running: null,
     observe,
   };
-  const tools = hangingTools(buildTools(plan.wire, registry), () => run.running);
+  const allTools = hangingTools(buildTools(plan.wire, registry), () => run.running);
   onTurnEngineEvent(streamManager, "stream-delta", (event) =>
     run.waiter?.({ type: "stream-delta", delta: event.delta })
   );
@@ -1184,6 +1191,7 @@ export async function driveChat(
     if (plan.deepRow != null) await appendDeepRow(session, plan, plan.deepRow);
     for (const turn of plan.turns) {
       const label = `turn ${turn.index}`;
+      const tools = plan.toolsChange ? toolsOf(allTools, turn) : allTools;
       for (const row of turn.before) await appendRow(session, row);
       const turnUserRowId = turn.user != null ? await appendUser(session, turn.user) : undefined;
       await session.historyService.commitPartial(WORKSPACE_ID);

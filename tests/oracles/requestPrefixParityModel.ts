@@ -249,6 +249,12 @@ export interface ChatHistory {
    * turn, and the final wake turns it back on (thinkingBackOnFrom).
    */
   thinkingBackOn: boolean;
+  /**
+   * Each turn runs with only the tools it calls and the note's (NOTE_TOOLS), so the tool set
+   * changes between turns, as when MCP servers are turned on and off: earlier turns' calls stay
+   * in the history while their tools leave the request.
+   */
+  toolsChange: boolean;
 }
 
 /**
@@ -393,6 +399,7 @@ export const chatArb: fc.Arbitrary<ChatHistory> = fc.record({
   stopInTools: fc.boolean(),
   callsBeforeStop: fc.constantFrom(0, 0, 1, 2),
   thinkingBackOn: fc.constantFrom(false, false, true),
+  toolsChange: fc.constantFrom(false, false, false, true),
 });
 
 // ---------------------------------------------------------------------------------------------
@@ -523,6 +530,8 @@ export interface Plan {
    * law's histories (FailedWriteHistory) fail one.
    */
   failWrite: number | null;
+  /** Whether each turn runs with only the tools it calls (ChatHistory.toolsChange). */
+  toolsChange: boolean;
 }
 
 /**
@@ -895,6 +904,7 @@ export function resolveChat(history: ChatHistory): Plan {
     deepRow,
     corrupt: history.corrupt,
     failWrite: null,
+    toolsChange: history.toolsChange,
   };
 }
 
@@ -1517,6 +1527,22 @@ function rowEntries(plan: Plan, row: PlanRow): Entry[] {
 
 /** The tools the driver says the workspace has (`toolNamesForSentinel`), and its plan file. */
 export const NOTE_TOOLS = ["bash", "file_read"];
+
+/**
+ * The tools a turn runs with where the tool set changes between turns (ChatHistory.toolsChange):
+ * the note's, the tool of each call its steps make, and the native web search of a step that
+ * runs one.
+ */
+export function turnToolNames(turn: PlanTurn): Set<string> {
+  const steps = [...turn.steps, ...(turn.partial == null ? [] : [turn.partial])];
+  return new Set([
+    ...NOTE_TOOLS,
+    ...steps.flatMap((step) => [
+      ...step.calls.map((call) => call.name),
+      ...(step.search ? ["web_search"] : []),
+    ]),
+  ]);
+}
 export const PLAN_PATH = "/tmp/parity-plan.md";
 
 /**
