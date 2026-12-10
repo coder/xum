@@ -83,8 +83,8 @@
  * between two appends, an oversized boundary, an oversized malformed one and one that is no
  * JSON, an oversized row among the unreadable lines after a garbage floor (the provider scan
  * never parses it), a newline at a scan chunk's first byte, both reset floors, a garbage-only
- * file, a boundary with malformed parts, a BOM-wrapped replay copy and an archive torn at its end
- * into every campaign. The driver runs real HistoryServices on a temporary root, through a
+ * file, a boundary with malformed parts, a BOM-wrapped replay copy, an archive torn at its end
+ * and a load whose rotation seals the newest sequence ahead of an older one into every campaign. The driver runs real HistoryServices on a temporary root, through a
  * SessionFiles that counts open handles and SessionLocks that refuse a lock already held, and
  * records every read, every append's result and each file's lines.
  *
@@ -211,8 +211,9 @@ const NON_JSON_WRAPS = new Set([
 /**
  * Written sequences. "in order" and "out of order" give a safe sequence; the others count for
  * nothing. An "out of order" row in chat.jsonl holds a sequence above every later row's (a hand
- * edit or a stale partial); in the archive it is in order (a limit: the archive's newest sequence
- * is read from its tail, and rotation copies rows in order).
+ * edit or a stale partial); in the archive the grammar writes it is in order (a limit: the
+ * archive's newest sequence is read from its tail). Rotation may still seal an out-of-order row
+ * into the archive ("rotation at load seals an out-of-order sequence").
  */
 const SEQUENCES = [
   "in order",
@@ -2562,6 +2563,28 @@ const withOps = <H extends OpsHistory>(generated: H, ...ops: OpHistory[]): H => 
   ...generated,
   ops,
 });
+/**
+ * chat.jsonl alone, its newest sequence first, then an older one and a boundary: the load's
+ * rotation seals the newest sequence ahead of the older one.
+ */
+const sealsNewestAhead = (
+  generated: OpsHistory,
+  floor: FloorForm,
+  base: number,
+  ...ops: OpHistory[]
+): OpsHistory => ({
+  ...withOps(generated, ...ops),
+  archive: [],
+  noChat: false,
+  chat: [
+    line(MESSAGE, { sequence: SEQUENCES.indexOf("out of order") }),
+    line(MESSAGE, { role: ASSISTANT }),
+    line(COMPACTION_BOUNDARY),
+  ],
+  tornEnd: false,
+  floor: floorNamed(floor),
+  base,
+});
 // ---------------------------------------------------------------------------------------------
 // "append round-trips"
 // ---------------------------------------------------------------------------------------------
@@ -2660,25 +2683,31 @@ oracleProperty({
         // into the archive ahead of an older one, and the archive's tail holds the older one.
         name: "the newest sequence sealed ahead of an older one, then stale appends around a restart",
         enters: ["rotation at load seals an out-of-order sequence"],
-        build: (generated: OpsHistory): OpsHistory => ({
-          ...withOps(
+        build: (generated: OpsHistory): OpsHistory =>
+          sealsNewestAhead(
             generated,
+            "absent",
+            0,
             op("append", 0, "stale"),
             op("restart"),
             op("append", appendNamed("assistant text"), "stale")
           ),
-          archive: [],
-          noChat: false,
-          chat: [
-            line(MESSAGE, { sequence: SEQUENCES.indexOf("out of order") }),
-            line(MESSAGE, { role: ASSISTANT }),
-            line(COMPACTION_BOUNDARY),
-          ],
-          tornEnd: false,
-          floor: floorNamed("absent"),
-          base: 0,
-        }),
       },
+      // The same seal where the floor file cannot simply take the newest sequence: a link at its
+      // path (a write through the link reserves nothing), a directory there, and a newest
+      // sequence of Number.MAX_SAFE_INTEGER (no floor above it counts).
+      ...(
+        [
+          ["past a linked floor file", "a symlink", 0],
+          ["past a floor directory", "a directory", 0],
+          ["at Number.MAX_SAFE_INTEGER", "absent", 2],
+        ] as const
+      ).map(([named, floor, base]) => ({
+        name: `the newest sequence sealed ahead of an older one ${named}, then a stale append`,
+        enters: ["rotation at load seals an out-of-order sequence"],
+        build: (generated: OpsHistory): OpsHistory =>
+          sealsNewestAhead(generated, floor, base, op("append", 0, "stale")),
+      })),
       {
         name: "legacy metadata and a deep payload appended",
         enters: ["normalized append"],

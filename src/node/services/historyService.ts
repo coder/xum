@@ -237,6 +237,15 @@ function lineHistorySequence(line: Buffer): unknown {
   return isPlainObject(metadata) ? metadata.historySequence : undefined;
 }
 
+/**
+ * Whether the newest safe sequence of `sequences` comes before their last safe one. Archived in
+ * this order, the archive's tail (getArchiveTailMaxSequence) would show the last one only.
+ */
+function newestBeforeLast(sequences: readonly unknown[]): boolean {
+  const safe = sequences.filter(isSafeNonNegativeInteger);
+  return safe.some((sequence) => sequence > safe[safe.length - 1]);
+}
+
 /** The lines of `raw`, each with its newline; a torn last line has none. */
 function splitHistoryLines(raw: Buffer): Buffer[] {
   // latin1 decodes one character per byte, so each match's offsets are byte offsets.
@@ -2311,14 +2320,24 @@ export class HistoryService {
       (this.getNewestHistorySequence(removed) ?? -1) + 1,
       floor
     );
+    // A floor of 2^53 reads as none (only safe integers count), so it would reserve nothing.
+    if (!isSafeNonNegativeInteger(next)) {
+      throw new Error(`No history sequence above ${Number.MAX_SAFE_INTEGER} is left to reserve`);
+    }
     if (next > floor) {
       const sessionDir = this.getSessionDir(workspaceId);
       await this.files.ensurePrivateDir(sessionDir);
-      await this.files.writeFileAtomic(
-        path.join(sessionDir, HISTORY_SEQUENCE_FLOOR_FILE_NAME),
-        JSON.stringify({ next }),
-        { mode: 0o600 }
-      );
+      const floorPath = path.join(sessionDir, HISTORY_SEQUENCE_FLOOR_FILE_NAME);
+      // Renamed into place, so a link at the floor path is replaced, never written through:
+      // writeFileAtomic writes a link's target, which readHistorySequenceFloor never reads.
+      const staged = `${floorPath}.${randomUUID()}.tmp`;
+      try {
+        await this.files.writeFileAtomic(staged, JSON.stringify({ next }), { mode: 0o600 });
+        await this.files.promises.rename(staged, floorPath);
+        await this.files.fsyncParentDirectory(floorPath);
+      } finally {
+        await this.files.promises.rm(staged, { force: true });
+      }
     }
     return next;
   }
@@ -2365,7 +2384,8 @@ export class HistoryService {
   /**
    * Newest sequenced row in the sealed archive, or -1 when none. Scans the
    * archive tail until a sequenced row is found instead of parsing the whole
-   * file (archived appends are sequence-ordered).
+   * file: rotation leaves the archive's newest sequence in its last sequenced
+   * row, or reserves it in the floor file (rotateSealedHistoryUnlocked).
    */
   private async getArchiveTailMaxSequence(workspaceId: string): Promise<number> {
     let archiveMax = -1;
@@ -2968,12 +2988,13 @@ export class HistoryService {
     // including whitespace and invalid UTF-8, before discarding a replayed row.
     const fingerprint = (line: Buffer) => createHash("sha256").update(line).digest("hex");
     const prefixRows = splitHistoryLines(sealedPrefix).map(
-      (line): { line: Buffer; fingerprint?: string } => {
+      (line): { line: Buffer; sequence: unknown; fingerprint?: string } => {
         const sequence = lineHistorySequence(line);
-        if (!isNonNegativeInteger(sequence) || sequence > archivedMaxSequence) return { line };
+        if (!isNonNegativeInteger(sequence) || sequence > archivedMaxSequence)
+          return { line, sequence };
         const key = fingerprint(line);
         candidates.add(key);
-        return { line, fingerprint: key };
+        return { line, sequence, fingerprint: key };
       }
     );
     const verifiedCopies = new Set<string>();
@@ -2986,10 +3007,18 @@ export class HistoryService {
         return candidates.size > 0;
       });
     }
-    const linesToArchive = prefixRows
-      .filter((row) => row.fingerprint === undefined || !verifiedCopies.has(row.fingerprint))
-      .map((row) => row.line);
+    const rowsToArchive = prefixRows.filter(
+      (row) => row.fingerprint === undefined || !verifiedCopies.has(row.fingerprint)
+    );
+    const linesToArchive = rowsToArchive.map((row) => row.line);
 
+    // The archive's newest sequence is read from its tail. A sealed row newer than the last one (a
+    // hand edit, a stale partial) stops witnessing its sequence once it leaves chat.jsonl, so
+    // reserve it while chat.jsonl still holds it, before the archive changes. The archive's own
+    // rows need no check: appends allocate above every row both files hold.
+    if (newestBeforeLast(rowsToArchive.map((row) => row.sequence))) {
+      await this.reserveRemovedHistorySequencesUnderWriteLock(workspaceId, []);
+    }
     if (linesToArchive.length > 0) {
       // Append + fsync BEFORE rewriting chat.jsonl: a crash must never lose
       // sealed rows, only (at worst) duplicate them, which the dedupe above heals.
