@@ -259,17 +259,41 @@ const AJV_OPTIONS: Options = {
 let ajvDrafts: Array<Ajv | Ajv2020> | undefined;
 const mcpValidators = new WeakMap<object, ValidateFunction | null>();
 
+/**
+ * The schema without the regexes a server wrote (`pattern`, `patternProperties`): Ajv runs them on
+ * the backend's event loop, where one backtracking pattern stalls every workspace. The server
+ * still checks its own input. A node loses its additionalProperties with its patternProperties,
+ * so the host check stays looser than the server's, never stricter.
+ */
+function withoutRegexKeywords(node: unknown): unknown {
+  if (Array.isArray(node)) return node.map(withoutRegexKeywords);
+  if (!isPlainObject(node)) return node;
+  const dropsPatternProperties = isPlainObject(node.patternProperties);
+  return Object.fromEntries(
+    Object.entries(node)
+      .filter(([key, value]) => {
+        if (key === "pattern") return typeof value !== "string";
+        if (!dropsPatternProperties) return true;
+        return !["patternProperties", "additionalProperties", "unevaluatedProperties"].includes(
+          key
+        );
+      })
+      .map(([key, value]) => [key, withoutRegexKeywords(value)])
+  );
+}
+
 /** Ajv for JSON Schema 2020-12 (the MCP default), then draft-07; null: no host check. */
 function mcpValidator(schema: Record<string, unknown>): ValidateFunction | null {
   const cached = mcpValidators.get(schema);
   if (cached !== undefined) return cached;
   ajvDrafts ??= [new Ajv2020(AJV_OPTIONS), new Ajv(AJV_OPTIONS)];
+  const checked = withoutRegexKeywords(schema) as Record<string, unknown>;
   let validate: ValidateFunction | null = null;
   for (const ajv of ajvDrafts) {
     try {
-      validate = ajv.compile(schema);
+      validate = ajv.compile(checked);
       // The compiled function stays; the instance must not keep every schema a relist replaced.
-      ajv.removeSchema(schema);
+      ajv.removeSchema(checked);
       break;
     } catch {
       // Not this draft's schema (its $schema, or a keyword it rejects): try the next one.

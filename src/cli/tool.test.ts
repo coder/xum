@@ -199,6 +199,7 @@ describe("xum tool", () => {
       "failing",
       "fixture_explode",
       "fixture_labels",
+      "fixture_match",
       "fixture_search",
       "fixture_snapshot",
       "paged",
@@ -267,6 +268,16 @@ describe("xum tool", () => {
     const draft07 = await xum(["fixture_labels", "--labels", '{"team":7}']);
     expect(draft07.code).toBe(2);
     expect(draft07.stderr).toContain("/labels/team: must be string");
+  });
+
+  test("the host check skips a server's regexes and stays no stricter than the server", async () => {
+    // Backtracking: run on the backend's event loop, this input would stall it for minutes.
+    const word = `${"a".repeat(40)}!`;
+    const run = await xum(["fixture_match", "--json", JSON.stringify({ word, x_n: 1 })]);
+    expect(run).toMatchObject({ code: 0, stdout: `match got {"word":"${word}","x_n":1}\n` });
+    const missing = await xum(["fixture_match", "--json", "{}"]);
+    expect(missing.code).toBe(2);
+    expect(missing.stderr).toContain("/word: is required");
   });
 
   test("a zod tool's own schema checks the input, and execute gets the parsed value", async () => {
