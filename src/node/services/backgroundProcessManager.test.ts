@@ -2760,7 +2760,8 @@ describe("BackgroundProcessManager", () => {
       return { handle: migrated.handle, outputDir: migrated.outputDir, pid, stopped };
     }
 
-    it.each([0, 3])(
+    // 200 and 255 (ssh's code for an ordinary failure) are above 128 but no signal ended them.
+    it.each([0, 3, 200, 255])(
       "owes one wake for its own exit with code %i, naming its process group and log",
       async (code) => {
         const events = recordEvents();
@@ -2823,6 +2824,31 @@ describe("BackgroundProcessManager", () => {
         });
       }
     );
+
+    it("owes no wake when the script's own TERM trap exits 0 after a kill of its group", async () => {
+      const result = await manager.spawn(
+        runtime,
+        testWorkspaceId,
+        "trap 'exit 0' TERM; sleep 30 & echo ready; wait",
+        { cwd: process.cwd(), displayName: "exit-wake-own-trap", exitWake: true }
+      );
+      assert(result.success, "spawn failed");
+      const stopped = stoppedEvent(result.processId);
+      const logPath = `${result.outputDir}/output.log`;
+      // The kill must land after the script's trap is set, not during the wrapper's setup.
+      await waitForCondition(
+        async () => (await fs.readFile(logPath, "utf8")).includes("ready"),
+        MONITOR_WAIT
+      );
+      process.kill(-result.pid, "SIGTERM");
+
+      // The recorded code stays the script's own; only the wake is withheld.
+      expect((await stopped).terminal).toMatchObject({
+        status: "exited",
+        exitCode: 0,
+        wakeOnExit: false,
+      });
+    });
 
     it("owes no wake when Xum terminates the process", async () => {
       const timedOut = await manager.spawn(runtime, testWorkspaceId, "sleep 30", {
