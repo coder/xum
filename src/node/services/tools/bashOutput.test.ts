@@ -1,6 +1,7 @@
 import { describe, expect, it } from "bun:test";
 import { execFileSync } from "child_process";
-import * as fs from "fs";
+import * as fs from "fs/promises";
+import { nodeHostFiles } from "@/node/services/hostFiles/nodeHostFiles";
 import * as path from "path";
 import { BASH_MAX_LINE_BYTES, BASH_MAX_TOTAL_BYTES } from "@/common/constants/toolLimits";
 import { bashOutputDir, capBashOutput, saveBashOutputLog } from "./bashOutput";
@@ -91,14 +92,14 @@ describe("saveBashOutputLog", () => {
     const lines = [...numbered(2000), asBytes("ünïcode"), "\xff"];
     const dir = bashOutputDir(tempDir.path);
 
-    const logPath = await saveBashOutputLog(dir, "toolu_01", lines);
+    const logPath = await saveBashOutputLog(nodeHostFiles, dir, "toolu_01", lines);
     const marker = parseMarker(capBashOutput(lines).render(logPath).split("\n"));
 
     expect(logPath).toBe(path.join(tempDir.path, "host", "bash-output", "toolu_01.log"));
-    expect(fs.readFileSync(logPath)).toEqual(
+    expect(await fs.readFile(logPath)).toEqual(
       Buffer.from(lines.map((line) => `${line}\n`).join(""), "latin1")
     );
-    expect(fs.statSync(logPath).mode & 0o777).toBe(0o600);
+    expect((await fs.stat(logPath)).mode & 0o777).toBe(0o600);
     const printed = execFileSync("sh", ["-c", marker.follow!], { encoding: "latin1" });
     expect(printed).toBe(
       lines
@@ -112,19 +113,19 @@ describe("saveBashOutputLog", () => {
     using tempDir = new TestTempDir("bash-output-log-taken");
     const dir = bashOutputDir(tempDir.path);
 
-    const first = await saveBashOutputLog(dir, "call", ["one"]);
-    const second = await saveBashOutputLog(dir, "call", ["two"]);
+    const first = await saveBashOutputLog(nodeHostFiles, dir, "call", ["one"]);
+    const second = await saveBashOutputLog(nodeHostFiles, dir, "call", ["two"]);
 
     expect(path.basename(second)).toBe("call-2.log");
-    expect(fs.readFileSync(first, "utf8")).toBe("one\n");
-    expect(fs.readFileSync(second, "utf8")).toBe("two\n");
+    expect(await fs.readFile(first, "utf8")).toBe("one\n");
+    expect(await fs.readFile(second, "utf8")).toBe("two\n");
   });
 
   it("keeps a call ID's path characters out of the file name", async () => {
     using tempDir = new TestTempDir("bash-output-log-name");
     const dir = bashOutputDir(tempDir.path);
 
-    const logPath = await saveBashOutputLog(dir, "../../escape", ["x"]);
+    const logPath = await saveBashOutputLog(nodeHostFiles, dir, "../../escape", ["x"]);
 
     expect(path.dirname(logPath)).toBe(dir);
   });
@@ -132,34 +133,34 @@ describe("saveBashOutputLog", () => {
   it("refuses a link in place of its folder", async () => {
     using tempDir = new TestTempDir("bash-output-log-link");
     const elsewhere = path.join(tempDir.path, "elsewhere");
-    fs.mkdirSync(path.join(elsewhere, "bash-output"), { recursive: true });
+    await fs.mkdir(path.join(elsewhere, "bash-output"), { recursive: true });
     const sessionDir = path.join(tempDir.path, "session");
-    fs.mkdirSync(sessionDir);
-    fs.symlinkSync(elsewhere, path.join(sessionDir, "host"));
+    await fs.mkdir(sessionDir);
+    await fs.symlink(elsewhere, path.join(sessionDir, "host"));
 
     let error: unknown;
     try {
-      await saveBashOutputLog(bashOutputDir(sessionDir), "call", ["secret"]);
+      await saveBashOutputLog(nodeHostFiles, bashOutputDir(sessionDir), "call", ["secret"]);
     } catch (caught) {
       error = caught;
     }
 
     expect(error).toBeInstanceOf(Error);
-    expect(fs.readdirSync(path.join(elsewhere, "bash-output"))).toEqual([]);
+    expect(await fs.readdir(path.join(elsewhere, "bash-output"))).toEqual([]);
   });
 
   it("refuses a link in place of the log file", async () => {
     using tempDir = new TestTempDir("bash-output-log-file-link");
     const dir = bashOutputDir(tempDir.path);
-    fs.mkdirSync(dir, { recursive: true });
+    await fs.mkdir(dir, { recursive: true });
     const target = path.join(tempDir.path, "target");
-    fs.writeFileSync(target, "kept");
+    await fs.writeFile(target, "kept");
     // Every free name is a link: the save must not write through one.
-    fs.symlinkSync(target, path.join(dir, "call.log"));
+    await fs.symlink(target, path.join(dir, "call.log"));
 
-    const logPath = await saveBashOutputLog(dir, "call", ["new"]);
+    const logPath = await saveBashOutputLog(nodeHostFiles, dir, "call", ["new"]);
 
-    expect(fs.readFileSync(target, "utf8")).toBe("kept");
-    expect(fs.lstatSync(logPath).isFile()).toBe(true);
+    expect(await fs.readFile(target, "utf8")).toBe("kept");
+    expect((await fs.lstat(logPath)).isFile()).toBe(true);
   });
 });

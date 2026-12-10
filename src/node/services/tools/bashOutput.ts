@@ -1,8 +1,8 @@
-import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { BASH_MAX_LINE_BYTES, BASH_MAX_TOTAL_BYTES } from "@/common/constants/toolLimits";
 import { formatBytes } from "@/common/utils/formatBytes";
 import { shellQuote } from "@/common/utils/shell";
+import type { HostFiles } from "@/node/services/hostFiles/hostFiles";
 import { isErrnoWithCode } from "@/node/utils/fs";
 
 /**
@@ -156,35 +156,43 @@ const UNSAFE_FILE_NAME_CHARACTER = /[^A-Za-z0-9_-]/g;
  * already exists. A call ID taken already (a call run again) gets a numbered name.
  */
 export async function saveBashOutputLog(
+  files: HostFiles,
   dir: string,
   callId: string,
   raw: readonly string[]
 ): Promise<string> {
-  await fs.mkdir(dir, { recursive: true, mode: 0o700 });
+  await files.promises.mkdir(dir, { recursive: true, mode: 0o700 });
   for (const folder of [path.dirname(dir), dir]) {
-    if (!(await fs.lstat(folder)).isDirectory()) throw new Error(`${folder} is not a folder`);
+    if (!(await files.promises.lstat(folder)).isDirectory()) {
+      throw new Error(`${folder} is not a folder`);
+    }
   }
-  const data = Buffer.from(raw.map((line) => line + "\n").join(""), "latin1");
   const base = callId.replace(UNSAFE_FILE_NAME_CHARACTER, "_").slice(0, 128) || "call";
-  const flags =
-    fs.constants.O_WRONLY |
-    fs.constants.O_CREAT |
-    fs.constants.O_EXCL |
-    (fs.constants.O_NOFOLLOW ?? 0);
+  const { handle, filePath } = await openNewLog(files, dir, base);
+  try {
+    await handle.writeFile(Buffer.from(raw.map((line) => line + "\n").join(""), "latin1"));
+  } finally {
+    await handle.close();
+  }
+  return filePath;
+}
+
+type FileHandle = Awaited<ReturnType<HostFiles["promises"]["open"]>>;
+
+/** Creates `<base>.log` in `dir`, or `<base>-<n>.log` for the first n not taken. */
+async function openNewLog(
+  files: HostFiles,
+  dir: string,
+  base: string
+): Promise<{ handle: FileHandle; filePath: string }> {
+  const { O_WRONLY, O_CREAT, O_EXCL, O_NOFOLLOW } = files.promises.constants;
+  const flags = O_WRONLY | O_CREAT | O_EXCL | (O_NOFOLLOW ?? 0);
   for (let attempt = 1; ; attempt++) {
     const filePath = path.join(dir, attempt === 1 ? `${base}.log` : `${base}-${attempt}.log`);
-    let handle: fs.FileHandle;
     try {
-      handle = await fs.open(filePath, flags, 0o600);
+      return { handle: await files.promises.open(filePath, flags, 0o600), filePath };
     } catch (error) {
-      if (attempt < 100 && isErrnoWithCode(error, "EEXIST")) continue;
-      throw error;
+      if (attempt >= 100 || !isErrnoWithCode(error, "EEXIST")) throw error;
     }
-    try {
-      await handle.writeFile(data);
-    } finally {
-      await handle.close();
-    }
-    return filePath;
   }
 }

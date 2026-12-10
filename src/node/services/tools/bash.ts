@@ -904,47 +904,68 @@ async function consumeOutputStream(reader: ChunkReader, handler: LineHandler): P
   handler.stopSignal.addEventListener("abort", () => {
     reader.cancel().catch(() => undefined);
   });
-  // The line not ended yet, as the parts of it that each chunk brought (its bytes, one Latin-1
-  // character per byte): a long line is joined once, not scanned again with each chunk.
-  const open: string[] = [];
-  let openBytes = 0;
-  // Whether a CR ended the last chunk: the LF that may open the next one makes it a CRLF.
-  let heldCR = false;
-  const endOpenLine = (endBytes: number) => {
-    handler.add(open.join(""), endBytes);
-    open.length = 0;
-    openBytes = 0;
-  };
-  const addOpen = (part: string) => {
-    if (part === "") return;
-    open.push(part);
-    openBytes += part.length;
-  };
+  const splitter = new LineSplitter(handler);
   for (;;) {
     const { value, done } = await reader.read();
     if (done) {
-      // At the end, a CR that a next chunk could have joined to an LF ends the last line.
-      if (heldCR) endOpenLine(1);
-      else if (openBytes > 0) endOpenLine(0);
+      splitter.finish();
       return;
     }
-    let text = Buffer.from(value.buffer, value.byteOffset, value.byteLength).toString("latin1");
-    if (text === "") continue;
-    if (heldCR) {
-      heldCR = false;
-      const crlf = text.startsWith("\n");
-      endOpenLine(crlf ? 2 : 1);
-      if (crlf) text = text.slice(1);
-    }
+    splitter.take(Buffer.from(value.buffer, value.byteOffset, value.byteLength).toString("latin1"));
+  }
+}
+
+/**
+ * Splits a stream's text (its bytes, one Latin-1 character per byte) into lines for the handler.
+ * The line not ended yet is kept as the parts each chunk brought, so a long line is joined once
+ * and not scanned again with each chunk. An open line that already passes a hard limit goes to
+ * the handler at once, so output that never ends a line cannot grow without bound.
+ */
+class LineSplitter {
+  private readonly open: string[] = [];
+  private openBytes = 0;
+  // Whether a CR ended the last chunk: the LF that may open the next one makes it a CRLF.
+  private heldCR = false;
+
+  constructor(private readonly handler: LineHandler) {}
+
+  take(chunk: string): void {
+    if (chunk === "") return;
+    const text = this.heldCR ? this.takeHeldCR(chunk) : chunk;
     let start = 0;
     for (const end of text.matchAll(LINE_END)) {
-      addOpen(text.slice(start, end.index));
-      endOpenLine(end[0].length);
+      this.addOpen(text.slice(start, end.index));
+      this.endOpenLine(end[0].length);
       start = end.index + end[0].length;
     }
-    heldCR = text.endsWith("\r");
-    addOpen(text.slice(start, heldCR ? -1 : undefined));
-    if (handler.passesHardLimit(openBytes)) handler.add(open.join(""), 0);
+    this.heldCR = text.endsWith("\r");
+    this.addOpen(text.slice(start, this.heldCR ? -1 : undefined));
+    if (this.handler.passesHardLimit(this.openBytes)) this.handler.add(this.open.join(""), 0);
+  }
+
+  /** At the end, a CR that a next chunk could have joined to an LF ends the last line. */
+  finish(): void {
+    if (this.heldCR) this.endOpenLine(1);
+    else if (this.openBytes > 0) this.endOpenLine(0);
+  }
+
+  private takeHeldCR(text: string): string {
+    this.heldCR = false;
+    const crlf = text.startsWith("\n");
+    this.endOpenLine(crlf ? 2 : 1);
+    return crlf ? text.slice(1) : text;
+  }
+
+  private addOpen(part: string): void {
+    if (part === "") return;
+    this.open.push(part);
+    this.openBytes += part.length;
+  }
+
+  private endOpenLine(endBytes: number): void {
+    this.handler.add(this.open.join(""), endBytes);
+    this.open.length = 0;
+    this.openBytes = 0;
   }
 }
 
@@ -1161,15 +1182,19 @@ async function bashOnlyRunResult(
       `Output stopped at line ${run.lines.length + 1} (${run.overflow.stopReason}); the command may have been cut short.`
     );
   }
-  const logDir = bashOnlyLogDir(config);
-  let logPath: string | undefined;
-  if (capped.cut && logDir != null) {
-    try {
-      logPath = await saveBashOutputLog(logDir, toolCallId, run.lines);
-    } catch (err) {
-      notes.push(`The full output could not be saved: ${getErrorMessage(err)}`);
-    }
-  }
+  const logDir = capped.cut ? bashOnlyLogDir(config) : undefined;
+  const logPath =
+    logDir != null
+      ? await saveBashOutputLog(
+          config.hostFiles ?? nodeHostFiles,
+          logDir,
+          toolCallId,
+          run.lines
+        ).catch((err: unknown) => {
+          notes.push(`The full output could not be saved: ${getErrorMessage(err)}`);
+          return undefined;
+        })
+      : undefined;
   return {
     ...result,
     output: capped.render(logPath),
