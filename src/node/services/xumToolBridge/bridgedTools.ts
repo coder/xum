@@ -167,9 +167,7 @@ function withoutHandleText(text: string): string {
       const trimmed = line.replace(ASIDE, (aside) => (HANDLE_TEXT.test(aside) ? "" : aside));
       if (!HANDLE_TEXT.test(trimmed)) return [trimmed];
       if (/^\s*[-*] /.test(trimmed)) return [];
-      const kept = trimmed
-        .split(/(?<=[.!?])\s+/)
-        .filter((sentence) => !HANDLE_TEXT.test(sentence));
+      const kept = trimmed.split(/(?<=[.!?])\s+/).filter((sentence) => !HANDLE_TEXT.test(sentence));
       return kept.length > 0 ? [kept.join(" ")] : [];
     })
     .join("\n");
@@ -420,15 +418,6 @@ function completedReports(output: Record<string, unknown>): string | undefined {
     .join("\n\n");
 }
 
-const TASK_SEND_MESSAGE_FAILURES: ReadonlySet<unknown> = new Set([
-  "not_found",
-  "invalid_scope",
-  "not_active",
-  "refused",
-  "rate_limited",
-  "error",
-]);
-
 /**
  * The text answers of the calls that wait on a child task or a workflow run: the reports or the
  * run's result, and a failure (exit 1) for anything that did not complete.
@@ -443,15 +432,11 @@ const BLOCKING_ANSWERS: Partial<
       ? { text: reports, isError: false }
       : { text: JSON.stringify(output), isError: true };
   },
+  // A send that does not wait answers with its delivery status, as any tool result.
   task_send_message: (output) => {
-    if (!isPlainObject(output)) return undefined;
-    if (output.status === "reported") {
-      return { text: completedReports(output) ?? JSON.stringify(output), isError: false };
-    }
-    return {
-      text: JSON.stringify(output),
-      isError: TASK_SEND_MESSAGE_FAILURES.has(output.status),
-    };
+    const reports =
+      isPlainObject(output) && output.status === "reported" ? completedReports(output) : undefined;
+    return reports !== undefined ? { text: reports, isError: false } : undefined;
   },
   workflow_run: (output) => {
     if (!isPlainObject(output)) return undefined;

@@ -73,8 +73,8 @@ const workflowRun = tool({
   },
 });
 
-const notify = tool({
-  description: "Shows a notification.",
+const remember = tool({
+  description: "Remembers a title.",
   inputSchema: z.object({ title: z.string() }),
   execute: ({ title }) => ({
     success: true,
@@ -105,7 +105,7 @@ beforeAll(async () => {
       for (const listener of [...liveListeners]) listener();
     },
   });
-  const tools: Record<string, Tool> = { task, workflow_run: workflowRun, notify };
+  const tools: Record<string, Tool> = { task, workflow_run: workflowRun, remember };
   turn.publishTools(tools);
   const grant = await turn.bash.openCall("bash-1");
   if (grant === null) throw new Error("expected a bridge grant");
@@ -128,7 +128,11 @@ interface Run {
 }
 
 function sh(script: string, grantEnv?: Readonly<Record<string, string>>): { done: Promise<Run> } {
-  const child = spawn("bash", ["-c", script], { env: { ...env, ...grantEnv }, stdio: "pipe" });
+  const child = spawn("bash", ["-c", script], {
+    cwd: home.path,
+    env: { ...env, ...grantEnv },
+    stdio: "pipe",
+  });
   let stdout = "";
   let stderr = "";
   child.stdout.on("data", (chunk: Buffer) => (stdout += chunk.toString()));
@@ -229,10 +233,10 @@ describe("blocking xum tool calls", () => {
   });
 
   test("a call that does not block gets one row, with its ui_only part apart", async () => {
-    const { code } = await sh("xum tool notify --title hi").done;
+    const { code } = await sh("xum tool remember --title hi").done;
 
     expect(code).toBe(0);
-    const [call] = await callsOf("notify");
+    const [call] = await callsOf("remember");
     expect(call).toMatchObject({
       processId: null,
       work: null,
