@@ -100,23 +100,23 @@ struct Composer: View {
                     agentChip
                     field.padding(.horizontal, 6)
                     // The field gives up width first: the chip keeps the whole model name.
-                    modelChip(full: true, showsLevel: true)
+                    modelChip(full: true)
                     contextRing
                     attachButton
                     actionButtons
                 }
             } else {
                 field
-                // The model name reads in full whenever the row has room for it; a row too narrow
-                // for it truncates the name and keeps the level. The web keeps the thinking label
-                // visible at every width (ThinkingSelector.tsx:245+252, a shrink-0 trigger with
-                // a min-w-[3ch] label) and truncates the model label first
-                // (ModelSelector.tsx:442); the ladder has no level-less rung, so the fallback
-                // render compresses the name instead of dropping the level (issue #8502).
+                // One bar for roomy rows (full model name), one tight fallback: the thinking level
+                // always stays (the web ThinkingSelector keeps the label visible at every width)
+                // while the name truncates first (the web ModelSelector truncates the model label
+                // before the level, #8502). ViewThatFits measures candidates at their ideal
+                // widths, so a truncating-name rung cannot win by measuring smaller; when no rung
+                // fits, the last child renders under the real proposal and its compressible name
+                // truncates while the fixedSize level survives.
                 ViewThatFits(in: .horizontal) {
-                    ForEach(Array(Self.chipLadder.enumerated()), id: \.offset) { _, variant in
-                        controlBar(fullModelName: variant.full, tight: variant.tight, showsLevel: variant.showsLevel)
-                    }
+                    controlBar(fullModelName: true, tight: false)
+                    controlBar(fullModelName: false, tight: true)
                 }
                 // The control bar reaches 8 pt into the composer's leading padding (the package's
                 // `.k-c2-bar { margin-left: -8px }`), which keeps "Opus 5.5" whole at 393 pt.
@@ -223,29 +223,11 @@ struct Composer: View {
         .accessibilityLabel("Agent: \(agents?.first { $0.id == agent }?.name ?? AgentOption.label(agent))")
     }
 
-    /// The control-bar variants ViewThatFits walks, widest first: every rung keeps the thinking
-    /// level and the model name gives up width first (issue #8502; web ThinkingSelector.tsx:245+252
-    /// keeps the thinking label visible at every width, ModelSelector.tsx:442 truncates the model
-    /// label). ViewThatFits measures candidates at their ideal widths, so a truncating-name rung
-    /// cannot win by measuring smaller; instead the ladder has no level-less rung at all, and when
-    /// no rung fits ViewThatFits renders its last child under the real proposal, whose
-    /// compressible name (fixedSize horizontal off) truncates while the fixedSize level survives.
-    struct ChipVariant: Equatable, Hashable {
-        let full: Bool
-        let tight: Bool
-        let showsLevel: Bool
-    }
-
-    static let chipLadder: [ChipVariant] = [
-        .init(full: true, tight: false, showsLevel: true),
-        .init(full: false, tight: true, showsLevel: true),
-    ]
-
     /// `tight` narrows the gaps and chip padding first, so the model name truncates last.
-    private func controlBar(fullModelName: Bool, tight: Bool, showsLevel: Bool) -> some View {
+    private func controlBar(fullModelName: Bool, tight: Bool) -> some View {
         HStack(spacing: tight ? ComposerMetrics.spacing - 2 : ComposerMetrics.spacing) {
             agentChip
-            modelChip(full: fullModelName, showsLevel: showsLevel)
+            modelChip(full: fullModelName)
             Spacer(minLength: 0)
             contextRing
             attachButton
@@ -255,7 +237,7 @@ struct Composer: View {
     }
 
     /// One chip for the model and its thinking level, as in the Coder app.
-    private func modelChip(full: Bool, showsLevel: Bool) -> some View {
+    private func modelChip(full: Bool) -> some View {
         let level = ThinkingPolicy.clamp(thinking, for: modelId)
         let label = autoRouting && autoActive ? "Auto" : ModelName.display(modelId)
         let speed = shownTier == "priority" ? "fast mode" : ultrafast && shownTier == "ultrafast" ? "ultrafast mode" : nil
@@ -264,7 +246,7 @@ struct Composer: View {
                 Text(label).lineLimit(1).truncationMode(.tail)
                     .fixedSize(horizontal: full, vertical: false)
                 EffortBars(fraction: EffortBars.fraction(of: level))
-                if showsLevel { Text(level.shortLabel).fixedSize() }
+                Text(level.shortLabel).fixedSize()
                 if proActive {
                     // The web chip's data-thinking-pro-status badge.
                     Text("PRO")
