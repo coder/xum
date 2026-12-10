@@ -42,6 +42,7 @@ import { ContextBudgetBlockedError } from "@/node/services/contextBudgetError";
 import type { HistoryService } from "@/node/services/historyService";
 import type { ContinuousPrefixSwap } from "@/node/services/continuousCompactionJournal";
 import { log } from "@/node/services/log";
+import { dropWhitespaceOnlyAssistantText } from "@/node/services/messagePipeline";
 import type {
   ActiveTurnThinkingOverride,
   RebuildFirstStepForThinkingLevel,
@@ -65,7 +66,8 @@ export type { StepMessageTracker } from "@/node/services/turnEngine/types";
 /**
  * Same-turn message transforms applied before every provider step: strip workflow run records
  * and redact binary-like strings in same-turn tool results (history-level redaction in
- * applyToolOutputRedaction can't see these), neutralize protocol-envelope lookalikes in same-turn tool inputs/results
+ * applyToolOutputRedaction can't see these), drop whitespace-only assistant text as the rebuild
+ * does (dropWhitespaceOnlyAssistantText), neutralize protocol-envelope lookalikes in same-turn tool inputs/results
  * (messagePipeline's neutralizer only sees persisted history), blank the inputs of calls the
  * SDK rejected as invalid (same-turn and history), then extract supported
  * attachments out of tool-result JSON so providers don't treat them as text. Idempotent on an
@@ -77,7 +79,9 @@ export type { StepMessageTracker } from "@/node/services/turnEngine/types";
 export function transformStepMessages(messages: ModelMessage[]): Promise<ModelMessage[]> {
   return extractToolMediaAsUserMessagesFromModelMessages(
     neutralizeAgentEnvelopeLookalikesInModelToolParts(
-      blankInvalidToolCallInputs(stripWorkflowRunRecordsFromModelMessages(messages))
+      blankInvalidToolCallInputs(
+        dropWhitespaceOnlyAssistantText(stripWorkflowRunRecordsFromModelMessages(messages))
+      )
     )
   );
 }

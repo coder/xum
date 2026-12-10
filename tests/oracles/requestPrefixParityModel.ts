@@ -148,6 +148,12 @@ export interface TurnHistory {
   before: RowKind[];
   /** Rows written after the turn's request read history, before its reply (an answered turn). */
   late: number;
+  /**
+   * The user row's text is whitespace only, beside an image whatever `image` says: sendMessage
+   * accepts that and stores the text as typed (agentSession.ts: only a blank message without
+   * files is refused).
+   */
+  blankText: boolean;
   steps: StepHistory[];
   /** The final step (end answer), or what the stopped step streamed before Stop. */
   final: { reasoning: Reasoning; answer: Answer };
@@ -287,6 +293,7 @@ const turnArb: fc.Arbitrary<TurnHistory> = fc.record({
     }
   ),
   late: fc.constantFrom(0, 0, 0, 0, 1, 2),
+  blankText: fc.constantFrom(false, false, false, false, false, false, false, true),
   steps: fc.array(stepArb, { maxLength: MAX_STEPS }),
   final: fc.record({
     reasoning: reasoningArb,
@@ -759,8 +766,8 @@ export function resolveChat(history: ChatHistory): Plan {
       start === "resume"
         ? null
         : {
-            text: alone ? null : triggerText(index, previous),
-            image: turn.image !== "none",
+            text: turn.blankText ? TEXTS.whitespace : alone ? null : triggerText(index, previous),
+            image: turn.blankText || turn.image !== "none",
             sequence: written++,
           };
     const late = end.kind === "answer" ? Array.from({ length: turn.late }, () => row("late")) : [];
@@ -1501,14 +1508,6 @@ export function startEntries(plan: Plan, index: number): Entry[] {
 // ---------------------------------------------------------------------------------------------
 
 /**
- * Class 9 (limit). Within a turn, StepPreparation sends a whitespace-only text of a step that
- * called tools as streamed; the rebuild leaves it out. The in-turn side leaves it out too.
- */
-export function limitWhitespaceText(entries: readonly Entry[]): Entry[] {
-  return mapOwnText(entries, (text) => (isBlank(text) ? null : text));
-}
-
-/**
  * Class 10 (limit). turnRequestBuilder inserts the MCP Apps context before the newest user row
  * on every request, so it moves each turn; both sides leave the block out. It meets the user row
  * after it (a late row's too, before a row of an image alone), so it is a block of its own
@@ -2082,7 +2081,7 @@ function checkRan(expected: Expected, seenValues: Seen, law: string): Verdict | 
 
 /** Entries a turn appended to its requests, in the form a rebuild owes them. */
 const inTurnForm = (plan: Plan, entries: readonly Entry[]): Entry[] =>
-  limitOwnTextLabels(limitWhitespaceText(limitItemReferences(plan, entries)));
+  limitOwnTextLabels(limitItemReferences(plan, entries));
 
 /** A request's entries: those it was rebuilt with, then those its turn appended. */
 const requestForm = (plan: Plan, entries: readonly Entry[], rebuilt: number): Entry[] => [
