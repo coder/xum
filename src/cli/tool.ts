@@ -36,6 +36,13 @@ const USAGE = `Usage:
 Calls the Xum tools of the bash call this command runs in.
 `;
 
+/** Where the command reads and writes; the process's own streams outside tests. */
+export interface ToolCliIo {
+  stdout: Pick<NodeJS.WritableStream, "write">;
+  stderr: Pick<NodeJS.WritableStream, "write">;
+  stdin: AsyncIterable<Buffer | string>;
+}
+
 /** Exit codes: 0 done, 1 the tool or the bridge failed, 2 a usage or input error. */
 class CliExit extends Error {
   constructor(
@@ -51,21 +58,24 @@ interface Bridge {
   token: string;
 }
 
-interface BridgeAnswer {
-  ok?: boolean;
-  result?: unknown;
-  error?: BridgeErrorBody;
+interface BridgeReply {
+  status: number;
+  answer?: { ok?: boolean; result?: unknown; error?: BridgeErrorBody };
+}
+
+function parseAnswer(body: Buffer): BridgeReply["answer"] {
+  try {
+    return JSON.parse(body.toString("utf8")) as BridgeReply["answer"];
+  } catch {
+    return undefined;
+  }
 }
 
 /**
  * One bridge request. node:http, not fetch: fetch's default headers timeout (5 minutes in Node)
  * would end a call that blocks longer.
  */
-function post(
-  bridge: Bridge,
-  op: string,
-  body: unknown
-): Promise<{ status: number; answer?: BridgeAnswer }> {
+function post(bridge: Bridge, op: string, body: unknown): Promise<BridgeReply> {
   return new Promise((resolve, reject) => {
     const request = http.request(
       `${bridge.url}/${op}`,
@@ -78,12 +88,7 @@ function post(
         response.on("data", (chunk: Buffer) => chunks.push(chunk));
         response.on("error", reject);
         response.on("end", () => {
-          let answer: BridgeAnswer | undefined;
-          try {
-            answer = JSON.parse(Buffer.concat(chunks).toString("utf8")) as BridgeAnswer;
-          } catch {
-            answer = undefined;
-          }
+          const answer = parseAnswer(Buffer.concat(chunks));
           resolve({
             status: response.statusCode ?? 0,
             ...(answer !== undefined ? { answer } : {}),
@@ -96,27 +101,33 @@ function post(
   });
 }
 
-async function callBridge(bridge: Bridge, op: string, body: unknown): Promise<unknown> {
-  let reply: { status: number; answer?: BridgeAnswer };
+/** A refused request as the exit it causes; an invalid input lists each problem. */
+function refusal(reply: BridgeReply, tool: string | undefined): CliExit {
+  const error = reply.answer?.error;
+  const message = error?.message ?? `the bridge answered HTTP ${reply.status}`;
+  if (error?.kind !== "invalid_input") {
+    return new CliExit(error?.kind === "unknown_tool" ? 2 : 1, message);
+  }
+  const issues = (error.issues ?? []).map(
+    (issue) => `  ${issue.pointer === "" ? "(input)" : issue.pointer}: ${issue.message}`
+  );
+  const hint = `Run \`xum tool ${tool ?? "<name>"} --help\` for its input.`;
+  return new CliExit(2, [message, ...issues, hint].join("\n"));
+}
+
+async function callBridge(
+  bridge: Bridge,
+  op: string,
+  body: { name?: string } & Record<string, unknown>
+): Promise<unknown> {
+  let reply: BridgeReply;
   try {
     reply = await post(bridge, op, body);
   } catch (error) {
     throw new CliExit(1, `cannot reach the bridge at ${bridge.url}: ${getErrorMessage(error)}`);
   }
   if (reply.answer?.ok === true) return reply.answer.result;
-  const error = reply.answer?.error;
-  const message = error?.message ?? `the bridge answered HTTP ${reply.status}`;
-  if (error?.kind === "invalid_input") {
-    const name = (body as { name: string }).name;
-    const issues = (error.issues ?? []).map(
-      (issue) => `  ${issue.pointer === "" ? "(input)" : issue.pointer}: ${issue.message}`
-    );
-    throw new CliExit(
-      2,
-      [message, ...issues, `Run \`xum tool ${name} --help\` for its input.`].join("\n")
-    );
-  }
-  throw new CliExit(error?.kind === "unknown_tool" ? 2 : 1, message);
+  throw refusal(reply, body.name);
 }
 
 function listText(rows: readonly BridgedToolSummary[]): string {
@@ -125,21 +136,37 @@ function listText(rows: readonly BridgedToolSummary[]): string {
   return `${lines.join("\n")}\n\nRun \`xum tool <name> --help\` for a tool's flags.\n`;
 }
 
-async function readJsonSource(source: JsonSource): Promise<string> {
-  switch (source.kind) {
-    case "inline":
-      return source.text;
-    case "stdin": {
-      const chunks: Buffer[] = [];
-      for await (const chunk of process.stdin) chunks.push(chunk as Buffer);
-      return Buffer.concat(chunks).toString("utf8");
-    }
-    case "file":
-      try {
-        return await fs.readFile(source.path, "utf8");
-      } catch (error) {
-        throw new ToolArgsError(`--json @${source.path}: ${getErrorMessage(error)}`);
-      }
+async function readJsonSource(source: JsonSource, io: ToolCliIo): Promise<string> {
+  if (source.kind === "inline") return source.text;
+  if (source.kind === "stdin") {
+    const chunks: Buffer[] = [];
+    for await (const chunk of io.stdin) chunks.push(Buffer.from(chunk));
+    return Buffer.concat(chunks).toString("utf8");
+  }
+  try {
+    return await fs.readFile(source.path, "utf8");
+  } catch (error) {
+    throw new ToolArgsError(`--json @${source.path}: ${getErrorMessage(error)}`);
+  }
+}
+
+/** The call's input: the `--json` object with the flags over it. */
+async function readInput(
+  description: BridgedToolDescription,
+  args: readonly string[],
+  io: ToolCliIo
+): Promise<Pick<BridgedToolCallRequest, "input" | "output">> {
+  try {
+    const parsed = parseToolArgs(description, args);
+    const json =
+      parsed.json !== undefined ? parseJsonObject(await readJsonSource(parsed.json, io)) : {};
+    return { input: { ...json, ...parsed.flags }, output: parsed.output };
+  } catch (error) {
+    if (!(error instanceof ToolArgsError)) throw error;
+    throw new CliExit(
+      2,
+      `${error.message}\nRun \`xum tool ${description.name} --help\` for its flags.`
+    );
   }
 }
 
@@ -160,94 +187,108 @@ async function outputText(
   let mediaDir: string | undefined;
   const lines: string[] = [];
   for (const part of parts) {
-    if (part.type === "text") {
-      lines.push(part.text);
-    } else if (part.type === "url") {
-      lines.push(part.url);
-    } else {
-      mediaDir ??= await fs.mkdtemp(path.join(env.XUM_SCRATCH_DIR ?? os.tmpdir(), "xum-tool-"));
-      const file = path.join(mediaDir, `${lines.length + 1}.${mediaExtension(part.mediaType)}`);
-      await fs.writeFile(file, Buffer.from(part.data, "base64"));
-      lines.push(`[${part.mediaType} saved to ${file}]`);
+    if (part.type !== "media") {
+      lines.push(part.type === "text" ? part.text : part.url);
+      continue;
     }
+    mediaDir ??= await fs.mkdtemp(path.join(env.XUM_SCRATCH_DIR ?? os.tmpdir(), "xum-tool-"));
+    const file = path.join(mediaDir, `${lines.length + 1}.${mediaExtension(part.mediaType)}`);
+    await fs.writeFile(file, Buffer.from(part.data, "base64"));
+    lines.push(`[${part.mediaType} saved to ${file}]`);
   }
   const text = lines.join("\n");
-  return text.endsWith("\n") || text === "" ? text : `${text}\n`;
+  return text === "" || text.endsWith("\n") ? text : `${text}\n`;
+}
+
+async function writeAnswer(
+  answer: BridgedToolCallAnswer,
+  io: ToolCliIo,
+  env: NodeJS.ProcessEnv
+): Promise<number> {
+  if (answer.format === "json") {
+    io.stdout.write(`${JSON.stringify(answer.value, null, 2)}\n`);
+  } else {
+    (answer.isError ? io.stderr : io.stdout).write(await outputText(answer.parts, env));
+  }
+  return answer.isError ? 1 : 0;
 }
 
 async function runTool(
   bridge: Bridge,
   name: string,
   args: readonly string[],
-  env: NodeJS.ProcessEnv
+  context: { io: ToolCliIo; env: NodeJS.ProcessEnv }
 ): Promise<number> {
   const description = (await callBridge(bridge, "describe", { name })) as BridgedToolDescription;
   if (args.includes("--help") || args.includes("-h")) {
-    process.stdout.write(toolHelpText(description));
+    context.io.stdout.write(toolHelpText(description));
     return 0;
   }
-  let input: Record<string, unknown>;
-  let output: BridgedToolCallRequest["output"];
-  try {
-    const parsed = parseToolArgs(description, args);
-    const json =
-      parsed.json !== undefined ? parseJsonObject(await readJsonSource(parsed.json)) : {};
-    input = { ...json, ...parsed.flags };
-    output = parsed.output;
-  } catch (error) {
-    if (!(error instanceof ToolArgsError)) throw error;
-    throw new CliExit(2, `${error.message}\nRun \`xum tool ${name} --help\` for its flags.`);
-  }
-  const request: BridgedToolCallRequest = { name, input, output };
+  const request = { name, ...(await readInput(description, args, context.io)) };
   const answer = (await callBridge(bridge, "call", request)) as BridgedToolCallAnswer;
-  if (answer.format === "json") {
-    process.stdout.write(`${JSON.stringify(answer.value, null, 2)}\n`);
-  } else {
-    (answer.isError ? process.stderr : process.stdout).write(await outputText(answer.parts, env));
+  return writeAnswer(answer, context.io, context.env);
+}
+
+/** What is wrong with the command line before any tool is named, if anything. */
+function usageProblem(args: readonly string[]): string | undefined {
+  const [command, ...rest] = args;
+  if (command === undefined) return "no tool given";
+  const bare = command === "list" || command === "whoami";
+  return command.startsWith("-") || (bare && rest.length > 0)
+    ? `unexpected arguments: ${args.join(" ")}`
+    : undefined;
+}
+
+function bridgeOf(env: NodeJS.ProcessEnv): Bridge | undefined {
+  const url = env[XUM_TOOL_URL_ENV];
+  const token = env[XUM_TOOL_TOKEN_ENV];
+  return url && token ? { url, token } : undefined;
+}
+
+async function run(
+  bridge: Bridge,
+  args: readonly string[],
+  context: { io: ToolCliIo; env: NodeJS.ProcessEnv }
+): Promise<number> {
+  const [command, ...rest] = args;
+  if (command === "list") {
+    const rows = (await callBridge(bridge, "list", {})) as BridgedToolSummary[];
+    context.io.stdout.write(listText(rows));
+    return 0;
   }
-  return answer.isError ? 1 : 0;
+  if (command === "whoami") {
+    context.io.stdout.write(`${JSON.stringify(await callBridge(bridge, "whoami", {}))}\n`);
+    return 0;
+  }
+  return runTool(bridge, command, rest, context);
 }
 
 export async function main(
   args: readonly string[] = getArgsAfterSplice(),
-  env: NodeJS.ProcessEnv = process.env
+  env: NodeJS.ProcessEnv = process.env,
+  io: ToolCliIo = process
 ): Promise<number> {
-  const [command, ...rest] = args;
-  if (command === "--help" || command === "-h") {
-    process.stdout.write(USAGE);
+  if (args[0] === "--help" || args[0] === "-h") {
+    io.stdout.write(USAGE);
     return 0;
   }
-  const bare = command === "list" || command === "whoami";
-  if (command === undefined || command.startsWith("-") || (bare && rest.length > 0)) {
-    const problem =
-      command === undefined ? "no tool given" : `unexpected arguments: ${args.join(" ")}`;
-    process.stderr.write(`xum tool: ${problem}\n\n${USAGE}`);
+  const problem = usageProblem(args);
+  if (problem !== undefined) {
+    io.stderr.write(`xum tool: ${problem}\n\n${USAGE}`);
     return 2;
   }
-  const url = env[XUM_TOOL_URL_ENV];
-  const token = env[XUM_TOOL_TOKEN_ENV];
-  if (!url || !token) {
-    process.stderr.write(
+  const bridge = bridgeOf(env);
+  if (bridge === undefined) {
+    io.stderr.write(
       `xum tool: ${XUM_TOOL_URL_ENV} and ${XUM_TOOL_TOKEN_ENV} are not set; run this in a Xum bash call with the tool bridge\n`
     );
     return 1;
   }
-  const bridge = { url, token };
   try {
-    if (command === "list") {
-      process.stdout.write(
-        listText((await callBridge(bridge, "list", {})) as BridgedToolSummary[])
-      );
-      return 0;
-    }
-    if (command === "whoami") {
-      process.stdout.write(`${JSON.stringify(await callBridge(bridge, "whoami", {}))}\n`);
-      return 0;
-    }
-    return await runTool(bridge, command, rest, env);
+    return await run(bridge, args, { io, env });
   } catch (error) {
     if (!(error instanceof CliExit)) throw error;
-    process.stderr.write(`xum tool ${command}: ${error.message}\n`);
+    io.stderr.write(`xum tool ${args[0]}: ${error.message}\n`);
     return error.code;
   }
 }

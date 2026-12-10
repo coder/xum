@@ -30,6 +30,8 @@ export interface ParsedToolArgs {
   output: "text" | "json";
 }
 
+export class ToolArgsError extends Error {}
+
 function isSchema(value: unknown): value is Schema {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
@@ -46,50 +48,53 @@ function withoutNull(schema: Schema): Schema {
     const { anyOf: _anyOf, oneOf: _oneOf, ...rest } = schema;
     return { ...nonNull[0], ...rest };
   }
-  if (Array.isArray(schema.type)) {
-    const types = schema.type.filter((type) => type !== "null");
-    if (types.length === 1) return { ...schema, type: types[0] };
-  }
-  return schema;
+  const types = Array.isArray(schema.type) ? schema.type.filter((type) => type !== "null") : [];
+  return types.length === 1 ? { ...schema, type: types[0] } : schema;
 }
 
-function scalarKind(schema: Schema): ScalarKind | undefined {
-  if (schema.type === "string" || schema.type === "boolean") return schema.type;
-  if (schema.type === "number" || schema.type === "integer") return "number";
+function isStringEnum(schema: Schema): boolean {
   const values = Array.isArray(schema.enum) ? schema.enum : "const" in schema ? [schema.const] : [];
-  return values.length > 0 && values.every((value) => typeof value === "string")
-    ? "string"
-    : undefined;
+  return values.length > 0 && values.every((value) => typeof value === "string");
+}
+
+const SCALAR_TYPES: Readonly<Record<string, ScalarKind>> = {
+  string: "string",
+  boolean: "boolean",
+  number: "number",
+  integer: "number",
+};
+
+function scalarKind(schema: Schema): ScalarKind | undefined {
+  const kind = typeof schema.type === "string" ? SCALAR_TYPES[schema.type] : undefined;
+  return kind ?? (isStringEnum(schema) ? "string" : undefined);
 }
 
 function flagOf(name: string, property: Schema, required: boolean): Flag {
   const schema = withoutNull(property);
   const scalar = scalarKind(schema);
   if (scalar !== undefined) return { name, kind: scalar, required, schema };
-  if (schema.type === "array" && isSchema(schema.items)) {
-    const itemKind = scalarKind(withoutNull(schema.items));
-    if (itemKind !== undefined) return { name, kind: "list", itemKind, required, schema };
+  const itemKind = isSchema(schema.items) ? scalarKind(withoutNull(schema.items)) : undefined;
+  if (schema.type === "array" && itemKind !== undefined) {
+    return { name, kind: "list", itemKind, required, schema };
   }
   return { name, kind: "json", required, schema };
 }
 
+function requiredNames(node: Schema): unknown[] {
+  return Array.isArray(node.required) ? (node.required as unknown[]) : [];
+}
+
 /** Top-level properties, those of root anyOf/oneOf/allOf branches included (zod unions). */
 function flagsOf(schema: ToolInputJsonSchema): Flag[] {
-  const requiredOf = (node: Schema): unknown[] =>
-    Array.isArray(node.required) ? (node.required as unknown[]) : [];
   const required = new Set([
-    ...requiredOf(schema),
-    ...schemaList(schema.allOf).flatMap(requiredOf),
+    ...requiredNames(schema),
+    ...schemaList(schema.allOf).flatMap(requiredNames),
   ]);
+  const branches = [schema.allOf, schema.anyOf, schema.oneOf].flatMap(schemaList);
   const flags = new Map<string, Flag>();
-  for (const node of [
-    schema,
-    ...schemaList(schema.allOf),
-    ...schemaList(schema.anyOf),
-    ...schemaList(schema.oneOf),
-  ]) {
-    if (!isSchema(node.properties)) continue;
-    for (const [name, property] of Object.entries(node.properties)) {
+  for (const node of [schema, ...branches]) {
+    const properties = isSchema(node.properties) ? Object.entries(node.properties) : [];
+    for (const [name, property] of properties) {
       if (!flags.has(name) && isSchema(property)) {
         flags.set(name, flagOf(name, property, required.has(name)));
       }
@@ -110,7 +115,7 @@ function scalarValue(kind: ScalarKind, text: string): unknown {
     const number = Number(text);
     return text.trim() !== "" && Number.isFinite(number) ? number : text;
   }
-  if (kind === "boolean") return text === "true" ? true : text === "false" ? false : text;
+  if (kind === "boolean" && (text === "true" || text === "false")) return text === "true";
   return text;
 }
 
@@ -123,7 +128,115 @@ function acceptsString(schema: Schema): boolean {
   return schemaList(schema.anyOf ?? schema.oneOf).some((branch) => acceptsString(branch));
 }
 
-export class ToolArgsError extends Error {}
+function tryJson(text: string): { ok: true; value: unknown } | { ok: false; error: string } {
+  try {
+    return { ok: true, value: JSON.parse(text) as unknown };
+  } catch (error) {
+    return { ok: false, error: error instanceof Error ? error.message : String(error) };
+  }
+}
+
+function jsonFlagValue(flag: Flag, text: string): unknown {
+  const parsed = tryJson(text);
+  if (parsed.ok) return parsed.value;
+  if (acceptsString(flag.schema)) return text;
+  throw new ToolArgsError(`--${flag.name} takes JSON text: ${parsed.error}`);
+}
+
+/** A list flag's values: one scalar, or several as a JSON array. */
+function listValues(itemKind: ScalarKind, text: string): unknown[] {
+  const parsed = text.trimStart().startsWith("[") ? tryJson(text) : undefined;
+  return parsed?.ok === true && Array.isArray(parsed.value)
+    ? (parsed.value as unknown[])
+    : [scalarValue(itemKind, text)];
+}
+
+/** The arguments after the tool name, one `--key[=value]` at a time. */
+class ArgReader {
+  private index = 0;
+
+  constructor(private readonly args: readonly string[]) {}
+
+  hasNext(): boolean {
+    return this.index < this.args.length;
+  }
+
+  /** The next flag's key, and its `=value` if it has one. */
+  nextFlag(): { key: string; inline?: string } {
+    const arg = this.args[this.index++];
+    if (!arg.startsWith("--") || arg === "--") {
+      throw new ToolArgsError(
+        `unexpected argument ${JSON.stringify(arg)}; every value follows a --flag`
+      );
+    }
+    const equals = arg.indexOf("=");
+    return equals === -1
+      ? { key: arg.slice(2) }
+      : { key: arg.slice(2, equals), inline: arg.slice(equals + 1) };
+  }
+
+  /** The flag's value: its `=value`, else the next argument. */
+  value(key: string, inline: string | undefined): string {
+    if (inline !== undefined) return inline;
+    if (!this.hasNext()) throw new ToolArgsError(`--${key} needs a value`);
+    return this.args[this.index++];
+  }
+
+  /** `--x`, `--x=false`, or `--x false`: a following true/false belongs to the flag. */
+  booleanValue(inline: string | undefined): unknown {
+    if (inline !== undefined) return scalarValue("boolean", inline);
+    const next = this.args[this.index];
+    if (next !== "true" && next !== "false") return true;
+    this.index += 1;
+    return next === "true";
+  }
+}
+
+function jsonSourceOf(text: string): JsonSource {
+  if (text === "-") return { kind: "stdin" };
+  return text.startsWith("@") ? { kind: "file", path: text.slice(1) } : { kind: "inline", text };
+}
+
+function setOnce(values: Record<string, unknown>, flag: Flag, value: unknown): void {
+  if (Object.hasOwn(values, flag.name)) {
+    throw new ToolArgsError(`--${flag.name} given twice; it takes one value`);
+  }
+  values[flag.name] = value;
+}
+
+/** One property flag: `--name value`, `--no-name` for a boolean, repeated for a list. */
+function readFlag(
+  reader: ArgReader,
+  flags: readonly Flag[],
+  values: Record<string, unknown>,
+  arg: { key: string; inline?: string }
+): void {
+  const negated = arg.key.startsWith("no-") ? lookupFlag(flags, arg.key.slice(3)) : undefined;
+  if (negated?.kind === "boolean" && arg.inline === undefined) {
+    setOnce(values, negated, false);
+    return;
+  }
+  const flag = lookupFlag(flags, arg.key);
+  if (flag === undefined) throw new ToolArgsError(`unknown flag --${arg.key}`);
+  if (flag.kind === "boolean") {
+    setOnce(values, flag, reader.booleanValue(arg.inline));
+    return;
+  }
+  const text = reader.value(arg.key, arg.inline);
+  if (flag.kind === "list") {
+    const previous = values[flag.name];
+    values[flag.name] = [
+      ...(Array.isArray(previous) ? previous : []),
+      ...listValues(flag.itemKind, text),
+    ];
+    return;
+  }
+  setOnce(
+    values,
+    flag,
+    flag.kind === "json" ? jsonFlagValue(flag, text) : scalarValue(flag.kind, text)
+  );
+}
 
 /**
  * Reads the arguments after the tool name. Flags override the `--json` object's top-level fields
@@ -134,99 +247,25 @@ export function parseToolArgs(
   args: readonly string[]
 ): ParsedToolArgs {
   const flags = flagsOf(description.inputSchema).filter((flag) => !RESERVED.has(flag.name));
-  const values: Record<string, unknown> = {};
-  let json: JsonSource | undefined;
-  let output: ParsedToolArgs["output"] = "text";
-  for (let index = 0; index < args.length; index += 1) {
-    const arg = args[index];
-    if (!arg.startsWith("--") || arg === "--") {
-      throw new ToolArgsError(
-        `unexpected argument ${JSON.stringify(arg)}; every value follows a --flag`
-      );
+  const parsed: ParsedToolArgs = { flags: {}, output: "text" };
+  const reader = new ArgReader(args);
+  while (reader.hasNext()) {
+    const arg = reader.nextFlag();
+    if (arg.key === "json") {
+      if (parsed.json !== undefined) throw new ToolArgsError("--json given twice");
+      parsed.json = jsonSourceOf(reader.value(arg.key, arg.inline));
+    } else if (arg.key === "output") {
+      parsed.output = outputFormatOf(reader.value(arg.key, arg.inline));
+    } else {
+      readFlag(reader, flags, parsed.flags, arg);
     }
-    const equals = arg.indexOf("=");
-    const key = equals === -1 ? arg.slice(2) : arg.slice(2, equals);
-    const inline = equals === -1 ? undefined : arg.slice(equals + 1);
-    const takeValue = (): string => {
-      if (inline !== undefined) return inline;
-      index += 1;
-      if (index >= args.length) throw new ToolArgsError(`--${key} needs a value`);
-      return args[index];
-    };
-
-    if (key === "json") {
-      if (json !== undefined) throw new ToolArgsError("--json given twice");
-      const text = takeValue();
-      json =
-        text === "-"
-          ? { kind: "stdin" }
-          : text.startsWith("@")
-            ? { kind: "file", path: text.slice(1) }
-            : { kind: "inline", text };
-      continue;
-    }
-    if (key === "output") {
-      const format = takeValue();
-      if (format !== "json" && format !== "text") {
-        throw new ToolArgsError(`--output takes json or text, not ${JSON.stringify(format)}`);
-      }
-      output = format;
-      continue;
-    }
-
-    const negated = key.startsWith("no-") ? lookupFlag(flags, key.slice(3)) : undefined;
-    const flag = negated?.kind === "boolean" ? negated : lookupFlag(flags, key);
-    if (flag === undefined) throw new ToolArgsError(`unknown flag --${key}`);
-    if (flag.kind !== "list" && Object.hasOwn(values, flag.name)) {
-      throw new ToolArgsError(`--${flag.name} given twice; it takes one value`);
-    }
-    if (flag === negated) {
-      if (inline !== undefined) throw new ToolArgsError(`--${key} takes no value`);
-      values[flag.name] = false;
-      continue;
-    }
-    if (flag.kind === "boolean") {
-      const next = inline ?? args[index + 1];
-      if (inline === undefined && (next === "true" || next === "false")) index += 1;
-      values[flag.name] = next === "true" || next === "false" ? next === "true" : (inline ?? true);
-      continue;
-    }
-    const text = takeValue();
-    values[flag.name] = flagValue(flag, text, values[flag.name]);
   }
-  return { flags: values, ...(json !== undefined ? { json } : {}), output };
+  return parsed;
 }
 
-function flagValue(flag: Flag, text: string, previous: unknown): unknown {
-  switch (flag.kind) {
-    case "string":
-    case "number":
-    case "boolean":
-      return scalarValue(flag.kind, text);
-    case "list": {
-      const list: unknown[] = Array.isArray(previous) ? previous : [];
-      // A JSON array is several values at once.
-      const parsed = text.trimStart().startsWith("[") ? tryJson(text).value : undefined;
-      if (Array.isArray(parsed)) return [...list, ...(parsed as unknown[])];
-      return [...list, scalarValue(flag.itemKind, text)];
-    }
-    case "json": {
-      const parsed = tryJson(text);
-      if (parsed.ok) return parsed.value;
-      if (acceptsString(flag.schema)) return text;
-      throw new ToolArgsError(`--${flag.name} takes JSON text: ${parsed.error}`);
-    }
-  }
-}
-
-function tryJson(
-  text: string
-): { ok: true; value: unknown } | { ok: false; error: string; value?: undefined } {
-  try {
-    return { ok: true, value: JSON.parse(text) as unknown };
-  } catch (error) {
-    return { ok: false, error: error instanceof Error ? error.message : String(error) };
-  }
+function outputFormatOf(format: string): ParsedToolArgs["output"] {
+  if (format === "json" || format === "text") return format;
+  throw new ToolArgsError(`--output takes json or text, not ${JSON.stringify(format)}`);
 }
 
 /** The `--json` object, from its text. */
@@ -264,65 +303,90 @@ const LIMIT_KEYWORDS = [
   "maxItems",
 ] as const;
 
-function limitsNote(schema: Schema): string | undefined {
+function limitsNote(schema: Schema): string[] {
   const limits = LIMIT_KEYWORDS.filter((keyword) => schema[keyword] !== undefined).map(
     (keyword) => `${keyword} ${JSON.stringify(schema[keyword])}`
   );
-  return limits.length > 0 ? `Limits: ${limits.join(", ")}.` : undefined;
+  return limits.length > 0 ? [`Limits: ${limits.join(", ")}.`] : [];
+}
+
+/** The description as a sentence, since the notes that follow are sentences. */
+function descriptionNote(description: unknown): string[] {
+  const text = typeof description === "string" ? description.trim() : "";
+  if (text === "") return [];
+  return [/[.!?:]$/.test(text) ? text : `${text}.`];
+}
+
+function enumNote(schema: Schema): string[] {
+  return Array.isArray(schema.enum) ? [`One of: ${schema.enum.map(String).join(", ")}.`] : [];
 }
 
 function flagNotes(flag: Flag): string[] {
   const { description, default: fallback, ...shape } = flag.schema;
-  const text = typeof description === "string" ? description.trim() : "";
-  // The notes that follow are sentences: end the description as one.
-  const notes = text === "" ? [] : [/[.!?:]$/.test(text) ? text : `${text}.`];
-  const values =
-    flag.kind === "list" && isSchema(flag.schema.items)
-      ? withoutNull(flag.schema.items).enum
-      : flag.schema.enum;
-  if (Array.isArray(values)) notes.push(`One of: ${values.map(String).join(", ")}.`);
-  if (flag.kind === "list") notes.push("Repeat the flag for each value.");
-  const limits = flag.kind === "json" ? undefined : limitsNote(flag.schema);
-  if (limits !== undefined) notes.push(limits);
-  if (fallback !== undefined) notes.push(`Default: ${JSON.stringify(fallback)}.`);
-  if (flag.kind === "json") notes.push(`JSON Schema: ${JSON.stringify(shape)}`);
-  return notes;
+  const defaultNote = fallback !== undefined ? [`Default: ${JSON.stringify(fallback)}.`] : [];
+  if (flag.kind === "json") {
+    return [
+      ...descriptionNote(description),
+      ...defaultNote,
+      `JSON Schema: ${JSON.stringify(shape)}`,
+    ];
+  }
+  if (flag.kind === "list") {
+    const items = isSchema(flag.schema.items) ? withoutNull(flag.schema.items) : {};
+    return [
+      ...descriptionNote(description),
+      ...enumNote(items),
+      "Repeat the flag for each value.",
+      ...limitsNote(flag.schema),
+      ...defaultNote,
+    ];
+  }
+  return [
+    ...descriptionNote(description),
+    ...enumNote(flag.schema),
+    ...limitsNote(flag.schema),
+    ...defaultNote,
+  ];
+}
+
+function flagLines(flags: readonly Flag[], inputSchema: ToolInputJsonSchema): string[] {
+  if (flags.length > 0) {
+    return [
+      "Flags:",
+      ...flags.map((flag) => {
+        const usage = `  ${flagUsage(flag)}${flag.required ? " (required)" : ""}`;
+        const notes = flagNotes(flag);
+        return notes.length > 0 ? `${usage}  ${notes.join(" ")}` : usage;
+      }),
+    ];
+  }
+  const exotic = ["anyOf", "oneOf", "allOf", "$ref"].some((key) => key in inputSchema);
+  return [
+    exotic
+      ? `Input (JSON Schema, pass it with --json): ${JSON.stringify(inputSchema)}`
+      : "Flags: none.",
+  ];
 }
 
 /** `xum tool <name> --help`: the flags first, then `--json` and the exit codes. */
 export function toolHelpText(description: BridgedToolDescription): string {
   const all = flagsOf(description.inputSchema);
-  const flags = all.filter((flag) => !RESERVED.has(flag.name));
   const jsonOnly = all.filter((flag) => RESERVED.has(flag.name)).map((flag) => flag.name);
   const lines = [
     `Usage: xum tool ${description.name} [flags] [--json <object|-|@file>] [--output json]`,
     "",
     description.description.trim(),
     "",
-  ];
-  if (flags.length > 0) {
-    lines.push("Flags:");
-    for (const flag of flags) {
-      const usage = `  ${flagUsage(flag)}${flag.required ? " (required)" : ""}`;
-      const notes = flagNotes(flag);
-      lines.push(notes.length > 0 ? `${usage}  ${notes.join(" ")}` : usage);
-    }
-  } else if (["anyOf", "oneOf", "allOf", "$ref"].some((key) => key in description.inputSchema)) {
-    lines.push(
-      `Input (JSON Schema, pass it with --json): ${JSON.stringify(description.inputSchema)}`
-    );
-  } else {
-    lines.push("Flags: none.");
-  }
-  if (jsonOnly.length > 0) {
-    lines.push(`  Set through --json only: ${jsonOnly.join(", ")}.`);
-  }
-  lines.push(
+    ...flagLines(
+      all.filter((flag) => !RESERVED.has(flag.name)),
+      description.inputSchema
+    ),
+    ...(jsonOnly.length > 0 ? [`  Set through --json only: ${jsonOnly.join(", ")}.`] : []),
     "",
     "  --json <object|-|@file>  The whole input as one JSON object: inline text, - for stdin, @path for a file. Flags override its top-level fields.",
     "  --output json  Print the whole result as JSON instead of the text the model sees.",
     "",
-    "Exit status: 0 done; 1 the tool failed (its error is on stderr); 2 the input is wrong (the message names the field)."
-  );
+    "Exit status: 0 done; 1 the tool failed (its error is on stderr); 2 the input is wrong (the message names the field).",
+  ];
   return `${lines.join("\n")}\n`;
 }

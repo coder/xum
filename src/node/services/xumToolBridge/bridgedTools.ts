@@ -355,44 +355,56 @@ function isErrorResult(output: unknown): boolean {
   return isMCPErrorContentOutput(output);
 }
 
+/** The answer's text, or its parts for a content result; error outputs fail the call. */
 function outputParts(output: SdkModelOutput, isError: boolean): BridgedToolCallAnswer {
-  const text = (value: string): BridgedToolOutputPart[] => [{ type: "text", text: value }];
+  if (output.type === "content") {
+    return { format: "text", isError, parts: output.value.map(contentPart) };
+  }
+  const failed = output.type !== "text" && output.type !== "json";
+  return {
+    format: "text",
+    isError: isError || failed,
+    parts: [{ type: "text", text: outputText(output) }],
+  };
+}
+
+function outputText(output: Exclude<SdkModelOutput, { type: "content" }>): string {
   switch (output.type) {
     case "text":
-      return { format: "text", isError, parts: text(output.value) };
-    case "json":
-      return { format: "text", isError, parts: text(JSON.stringify(output.value) ?? "null") };
     case "error-text":
-      return { format: "text", isError: true, parts: text(output.value) };
+      return output.value;
+    case "json":
     case "error-json":
-      return { format: "text", isError: true, parts: text(JSON.stringify(output.value) ?? "null") };
+      return JSON.stringify(output.value) ?? "null";
     case "execution-denied":
-      return {
-        format: "text",
-        isError: true,
-        parts: text(output.reason ?? "The call was denied."),
-      };
-    case "content":
-      return { format: "text", isError, parts: output.value.map(contentPart) };
+      return output.reason ?? "The call was denied.";
   }
 }
 
-/** A text part, media with base64 data (Xum's `media` and the SDK's file parts), or a URL. */
+/** Base64 data of a media part: Xum's `media` part, or the SDK's file part `{ type: "data" }`. */
+function base64Of(data: unknown): string | undefined {
+  if (typeof data === "string") return data;
+  return isPlainObject(data) && data.type === "data" && typeof data.data === "string"
+    ? data.data
+    : undefined;
+}
+
+function urlOf(part: Record<string, unknown>): unknown {
+  return isPlainObject(part.data) && typeof part.data.url === "string" ? part.data.url : part.url;
+}
+
+/** A text part, media with base64 data, a URL, or else the part as JSON text. */
 function contentPart(part: unknown): BridgedToolOutputPart {
   if (!isPlainObject(part)) return { type: "text", text: JSON.stringify(part) ?? "null" };
-  if (part.type === "text" && typeof part.text === "string")
+  if (part.type === "text" && typeof part.text === "string") {
     return { type: "text", text: part.text };
-  const data: unknown = part.data;
-  const base64 =
-    typeof data === "string"
-      ? data
-      : isPlainObject(data) && data.type === "data" && typeof data.data === "string"
-        ? data.data
-        : undefined;
+  }
+  const base64 = base64Of(part.data);
   if (typeof part.mediaType === "string" && base64 !== undefined) {
     return { type: "media", mediaType: part.mediaType, data: base64 };
   }
-  const url = isPlainObject(data) && typeof data.url === "string" ? data.url : part.url;
-  if (typeof url === "string") return { type: "url", url };
-  return { type: "text", text: JSON.stringify(part) };
+  const url = urlOf(part);
+  return typeof url === "string"
+    ? { type: "url", url }
+    : { type: "text", text: JSON.stringify(part) };
 }
