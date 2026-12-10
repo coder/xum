@@ -8,7 +8,7 @@
  * All contextual data is passed via the options object.
  */
 
-import { convertToModelMessages, type ModelMessage } from "ai";
+import { convertToModelMessages, type AssistantModelMessage, type ModelMessage } from "ai";
 import { redactToolOutputsForModel } from "@/browser/utils/messages/applyToolOutputRedaction";
 import { sanitizeToolInputs } from "@/browser/utils/messages/sanitizeToolInput";
 import { inlineSvgAsTextForProvider } from "@/node/utils/messages/inlineSvgAsTextForProvider";
@@ -446,9 +446,30 @@ export function sanitizeAssistantModelMessages(messages: ModelMessage[]): ModelM
     if (typeof msg.content === "string") {
       return msg.content.trim().length > 0 ? msg : { ...msg, content: [] };
     }
-    const content = coalesceAssistantParts(msg.content).filter(
-      (part) => part.type !== "text" || part.text.trim().length > 0
-    );
+    const content = coalesceAssistantParts(msg.content).filter(isSendableAssistantPart);
     return { ...msg, content };
   });
+}
+
+type AssistantPart = Exclude<AssistantModelMessage["content"], string>[number];
+
+/** Every assistant part but a whitespace-only text, which Anthropic rejects. */
+const isSendableAssistantPart = (part: AssistantPart) =>
+  part.type !== "text" || part.text.trim().length > 0;
+
+/**
+ * The in-turn counterpart of sanitizeAssistantModelMessages' text drop: the steps a turn already
+ * ran go back to the provider without their whitespace-only text (the "\n\n" a model streams
+ * before a tool call), as every later rebuild sends them, so the turn's requests and the next
+ * turn's rebuild share one prefix. Nothing is coalesced: the SDK's response parts are one per
+ * block already. Returns the same array when nothing changed, as the other step transforms do:
+ * prepareStep then adds no `messages` to its result.
+ */
+export function dropWhitespaceOnlyAssistantText(messages: ModelMessage[]): ModelMessage[] {
+  const result = messages.map((message) => {
+    if (message.role !== "assistant" || typeof message.content === "string") return message;
+    const content = message.content.filter(isSendableAssistantPart);
+    return content.length === message.content.length ? message : { ...message, content };
+  });
+  return result.some((message, index) => message !== messages[index]) ? result : messages;
 }
