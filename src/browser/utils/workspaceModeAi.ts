@@ -1,3 +1,4 @@
+import type { ServiceTier } from "@/common/config/schemas/providersConfig";
 import type { AgentAiDefaults } from "@/common/types/agentAiDefaults";
 import { isValidModelFormat } from "@/common/utils/ai/models";
 import type { AiSettingSource, ResolveAgentAiSettingsInput } from "@/common/types/agentAiSettings";
@@ -46,6 +47,14 @@ export function resolveInheritedLayerModel(
   return tier === "config" || tier === "definition" ? resolved.selected.model : undefined;
 }
 
+/** The chat speed of the closest agent in a declared chain (the agent first) that sets one. */
+function closestChatServiceTier(
+  chainIds: readonly string[],
+  agentAiDefaults: AgentAiDefaults
+): ServiceTier | undefined {
+  return chainIds.map((id) => agentAiDefaults[id]?.chatServiceTier).find((tier) => tier != null);
+}
+
 /**
  * Field-wise configured defaults for an agent through its declared base chain,
  * delegating precedence to the shared resolver. Values are "configured" only
@@ -66,6 +75,12 @@ export function resolveConfiguredAiDefaults(
   modelString?: string;
   thinkingLevel?: ThinkingLevel;
   reasoningMode?: OpenAIReasoningMode;
+  /**
+   * The chat speed from the agent's (or the closest declared base's) Settings `chatServiceTier`.
+   * Only the composer reads it: the backend resolver ignores it, so a run the composer never
+   * sees (auto-resume, a resumed sub-agent) keeps the speed its workspace saved.
+   */
+  serviceTier?: ServiceTier;
   // Each Auto flag is true only when the nearest config layer deciding that dimension chose Auto.
   autoModelRouting?: true;
   autoThinkingLevel?: true;
@@ -81,8 +96,9 @@ export function resolveConfiguredAiDefaults(
   });
   const fromConfig = (source: AiSettingSource | undefined) => source?.tier === "config";
 
-  // The nearest declared layer setting Auto or a concrete value decides each dimension.
-  // The implicit exec fallback contributes only reasoningMode.
+  // The nearest declared layer setting Auto or a concrete value decides each dimension, and the
+  // nearest that sets a chat speed gives it. The implicit exec fallback contributes only
+  // reasoningMode.
   const chainIds = [normalizedAgentId, ...ancestors.map((ancestor) => ancestor.agentId)];
   const resolveConfiguredAuto = (
     flag: "autoModelRouting" | "autoThinkingLevel",
@@ -103,6 +119,7 @@ export function resolveConfiguredAiDefaults(
     reasoningMode: fromConfig(resolved.sources.reasoningMode)
       ? resolved.selected.reasoningMode
       : undefined,
+    serviceTier: closestChatServiceTier(chainIds, agentAiDefaults),
     autoModelRouting: resolveConfiguredAuto("autoModelRouting", resolved.sources.model),
     autoThinkingLevel: resolveConfiguredAuto("autoThinkingLevel", resolved.sources.thinkingLevel),
   };

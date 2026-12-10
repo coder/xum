@@ -192,6 +192,7 @@ struct NewChatView: View {
             let c = AgentDefaults.configured(model.serverConfig, agentId: agentId, bases: AgentDescriptor.bases(agents))
             if c.model != nil || c.autoModel { pickedModel = nil }
             if c.thinking != nil || c.autoThinking { pickedThinking = nil }
+            if c.serviceTier != nil { pickedServiceTier = nil }
             pickedAutoModel = false
         }
         // Branches and availability belong to the server they came from.
@@ -455,10 +456,11 @@ struct NewChatView: View {
     private var thinking: ThinkingLevel { pickedThinking ?? selection.thinking ?? model.defaultThinking }
 
     /// The composer's speed wiring (FastMode.SpeedRows): which speed rows the popover shows and
-    /// the tier it marks, from the creation pick with the provider's preference filled in.
+    /// the tier it marks, from the creation pick (else the agent's chat speed) with the
+    /// provider's preference filled in.
     private var speedRows: FastMode.SpeedRows {
         FastMode.SpeedRows(providers: model.providersConfig, serverConfig: model.serverConfig,
-                           modelId: modelId, chatTier: pickedServiceTier)
+                           modelId: modelId, chatTier: selection.serviceTier)
     }
 
     /// The composer's Pro row wiring (ReasoningModes.ProRows): the route decides whether the row

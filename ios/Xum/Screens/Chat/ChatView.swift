@@ -538,9 +538,12 @@ struct ChatView: View {
 
     private func applySettings(for agentId: String) {
         // The saved bucket, then the Settings defaults of the agent, the project and the server.
+        // A workspace from before per-agent settings keeps its one legacy bucket (getSavedAiSettings).
         let bases = AgentDescriptor.bases(store?.agents)
+        let byAgent = workspace?.raw["aiSettingsByAgent"]
+        let saved = byAgent == nil || byAgent == .null ? workspace?.raw["aiSettings"] : byAgent?[agentId]
         selection = AgentDefaults.selection(model.serverConfig, agentId: agentId, projectPath: workspace?.raw["projectPath"]?.string,
-                                            bases: bases, saved: workspace?.raw["aiSettingsByAgent"]?[agentId])
+                                            bases: bases, saved: saved)
         agent = agentId
         pickedModel = selection.model
         thinking = selection.thinking ?? model.defaultThinking
