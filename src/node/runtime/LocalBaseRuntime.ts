@@ -223,6 +223,21 @@ export function getLocalProcessEvidence(pid: number | undefined): HolderEvidence
   return { pid, identity: { ...getSelfIdentity(), birth: linuxBirth(pid) } };
 }
 
+/**
+ * The evidence of an exec's child, which records the signal that ended it. Its exit listener is
+ * added before exec's own, so the signal is set when exitCode resolves. A plain field, not a
+ * getter: the evidence outlives the exec, and a closure over the exec would keep it alive.
+ */
+function trackLocalChild(childProcess: ChildProcess): LocalChildProcess | undefined {
+  const evidence: LocalChildProcess | undefined = getLocalProcessEvidence(childProcess.pid);
+  if (evidence != null) {
+    childProcess.once("exit", (_code, signal) => {
+      evidence.exitSignal = signal;
+    });
+  }
+  return evidence;
+}
+
 function throwIfAbortedBeforeExec(signal: AbortSignal | undefined): void {
   if (signal?.aborted) {
     throw new RuntimeErrorClass("Operation aborted before execution", "exec");
@@ -504,7 +519,7 @@ export abstract class LocalBaseRuntime implements Runtime {
         })
     );
 
-    const localProcess: LocalChildProcess | undefined = getLocalProcessEvidence(childProcess.pid);
+    const localProcess = trackLocalChild(childProcess);
 
     // Wrap in DisposableProcess for automatic cleanup
     const disposable = new DisposableProcess(childProcess);
@@ -530,10 +545,7 @@ export abstract class LocalBaseRuntime implements Runtime {
       // The 'close' event waits for ALL child processes (including background ones) to exit,
       // which causes hangs when users spawn background processes like servers.
       // The 'exit' event fires when the main bash process exits, which is what we want.
-      childProcess.on("exit", (code, signal) => {
-        // Before exitCode resolves, so a reader of the exit code sees the signal too. A plain
-        // field, not a getter: the evidence outlives the exec, and a closure would keep it alive.
-        if (localProcess != null) localProcess.exitSignal = signal;
+      childProcess.on("exit", (code) => {
         // Clean up any background processes (process group cleanup)
         // This prevents zombie processes when scripts spawn background tasks
         if (childProcess.pid !== undefined) {

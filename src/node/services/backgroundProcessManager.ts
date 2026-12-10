@@ -1508,30 +1508,10 @@ export class BackgroundProcessManager extends EventEmitter<BackgroundProcessMana
     await sleepMs(this.hostClock, monitor.pollIntervalMs);
     if (monitor.stopped || this.shuttingDown) return;
 
-    // Final monitor scan: matches printed after the last poll (or sitting in the chunk the tail
-    // loop read but deliberately did not process before claiming) accumulate under settlement
-    // mode. Scan failure must not drop the wake.
-    if (watchesOutput(monitor)) {
-      try {
-        const finalChunkStartOffset = monitor.lastReadOffset;
-        const finalRead = await proc.handle.readOutput(finalChunkStartOffset);
-        if (monitor.stopped || this.shuttingDown) return;
-        if (finalRead.newOffset >= finalChunkStartOffset) {
-          monitor.lastReadOffset = finalRead.newOffset;
-          this.processMonitorContent(proc, finalRead.content, {
-            chunkStartOffset: finalChunkStartOffset,
-            includeIncompleteLine: true,
-          });
-        }
-      } catch (error) {
-        log.debug(
-          `BackgroundProcessManager: settlement scan for ${proc.id} failed: ${getErrorMessage(error)}`
-        );
-      }
-    }
-    // A rejected scan read skips the success-path guard above, and the wake_on_exit=false branch
-    // below has no later guard of its own — recheck here so cancellation or a mid-scan
-    // beginShutdown can never leak a pending-match emit past this point.
+    await this.scanSettlementOutput(proc, monitor);
+    // A rejected scan read skips scanSettlementOutput's success-path guard, and the
+    // wake_on_exit=false branch below has no later guard of its own — recheck here so cancellation
+    // or a mid-scan beginShutdown can never leak a pending-match emit past this point.
     if (monitor.stopped || this.shuttingDown) return;
 
     const pendingLines = monitor.pendingLines;
@@ -1589,6 +1569,35 @@ export class BackgroundProcessManager extends EventEmitter<BackgroundProcessMana
     // deleted. emitMonitorMatch no-ops under the settled latch, so flushPending=true cannot
     // produce a second, split emit here.
     this.stopMonitor(proc, true);
+  }
+
+  /**
+   * The settlement's final monitor scan: matches printed after the last poll (or sitting in the
+   * chunk the tail loop read but deliberately did not process before claiming) accumulate under
+   * settlement mode. Scan failure must not drop the wake, so it is logged, not thrown. An exit
+   * wake scans nothing.
+   */
+  private async scanSettlementOutput(
+    proc: BackgroundProcess,
+    monitor: BackgroundProcessMonitorState
+  ): Promise<void> {
+    if (!watchesOutput(monitor)) return;
+    try {
+      const finalChunkStartOffset = monitor.lastReadOffset;
+      const finalRead = await proc.handle.readOutput(finalChunkStartOffset);
+      if (monitor.stopped || this.shuttingDown) return;
+      if (finalRead.newOffset >= finalChunkStartOffset) {
+        monitor.lastReadOffset = finalRead.newOffset;
+        this.processMonitorContent(proc, finalRead.content, {
+          chunkStartOffset: finalChunkStartOffset,
+          includeIncompleteLine: true,
+        });
+      }
+    } catch (error) {
+      log.debug(
+        `BackgroundProcessManager: settlement scan for ${proc.id} failed: ${getErrorMessage(error)}`
+      );
+    }
   }
 
   private scheduleMonitorFlush(
@@ -1899,6 +1908,25 @@ export class BackgroundProcessManager extends EventEmitter<BackgroundProcessMana
     });
   }
 
+  /** The tail of the legacy exit flush: the final scan (none for an exit wake), then retirement. */
+  private async flushUnclaimedExit(
+    proc: BackgroundProcess,
+    monitor: BackgroundProcessMonitorState
+  ): Promise<void> {
+    if (watchesOutput(monitor)) {
+      // stdout/stderr redirection can lag exit-code observation by a tick.
+      await sleepMs(this.hostClock, monitor.pollIntervalMs);
+      const finalChunkStartOffset = monitor.lastReadOffset;
+      const finalRead = await proc.handle.readOutput(finalChunkStartOffset);
+      monitor.lastReadOffset = finalRead.newOffset;
+      this.processMonitorContent(proc, finalRead.content, {
+        chunkStartOffset: finalChunkStartOffset,
+        includeIncompleteLine: true,
+      });
+    }
+    this.stopMonitor(proc, true);
+  }
+
   private async monitorTailLoop(processId: string): Promise<void> {
     while (true) {
       const proc = this.processes.get(processId);
@@ -1959,18 +1987,7 @@ export class BackgroundProcessManager extends EventEmitter<BackgroundProcessMana
           // still persist (mergeable with the restart monitor-lost notice); no terminal payload.
           monitor.lastReadOffset = read.newOffset;
           this.processMonitorContent(proc, read.content, { chunkStartOffset });
-          if (watchesOutput(monitor)) {
-            // stdout/stderr redirection can lag exit-code observation by a tick.
-            await sleepMs(this.hostClock, monitor.pollIntervalMs);
-            const finalChunkStartOffset = monitor.lastReadOffset;
-            const finalRead = await proc.handle.readOutput(finalChunkStartOffset);
-            monitor.lastReadOffset = finalRead.newOffset;
-            this.processMonitorContent(proc, finalRead.content, {
-              chunkStartOffset: finalChunkStartOffset,
-              includeIncompleteLine: true,
-            });
-          }
-          this.stopMonitor(proc, true);
+          await this.flushUnclaimedExit(proc, monitor);
           return;
         }
 
@@ -2276,11 +2293,6 @@ export class BackgroundProcessManager extends EventEmitter<BackgroundProcessMana
     | { success: false; error: string }
   > {
     log.debug(`BackgroundProcessManager.spawn() called for workspace ${workspaceId}`);
-    // Checked before any side effect: a failure later would leave the process running.
-    assert(
-      config.monitor == null || config.exitWake !== true,
-      "a bash call arms a monitor or an exit wake, not both"
-    );
 
     // B2: no spawn may start while the workspace is sealed (cleanup, archive, removal), and an
     // admitted one is pending until this method returns: disposed last (declared first), after
@@ -3337,10 +3349,6 @@ export class BackgroundProcessManager extends EventEmitter<BackgroundProcessMana
     const pollIntervalMs = spawnRecordsAreHostLocal(runtime)
       ? MONITOR_POLL_INTERVAL_MS_LOCAL
       : MONITOR_POLL_INTERVAL_MS_REMOTE;
-    if (config.exitWake === true) {
-      this.armExitWake(proc, pollIntervalMs);
-      return;
-    }
     if (config.monitor) {
       const armMetadata: MonitorArmedPayload = {
         processId: proc.id,
@@ -3359,6 +3367,10 @@ export class BackgroundProcessManager extends EventEmitter<BackgroundProcessMana
       // only exit wakes, which are not persisted), so this single emit keeps the persisted
       // armed-monitor registry complete.
       this.emit("monitor:armed", proc.workspaceId, armMetadata);
+    } else if (config.exitWake === true) {
+      // A bash call passes one or the other; a filter monitor takes precedence because it
+      // already wakes at settlement unless wake_on_exit=false said not to.
+      this.armExitWake(proc, pollIntervalMs);
     }
   }
 
