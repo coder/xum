@@ -402,6 +402,9 @@ nonisolated struct DemoState: Sendable {
     var folders: Set<String>
     var nonGit: Set<String> = [DemoState.sketches]
     var mcp: [String: JSONValue]
+    /// `workspace.mcp.get`, by workspace; the revision counts saves.
+    var mcpOverrides: [String: JSONValue] = [:]
+    var mcpRevisions: [String: Int] = [:]
     /// By project path; "" holds the global ones.
     var secrets: [String: [JSONValue]] = [:]
     var sandbox: JSONValue

@@ -132,16 +132,18 @@ struct WorkspaceListTests {
     @Test func menuGroupsFollowTheWorkspaceKindAndSurface() {
         let plain = ws("w")
         #expect(WorkspaceAction.groups(plain, surface: .list, unread: true) == [
-            [.togglePinned], [.rename, .generateTitle], [.configureHeartbeat], [.markRead, .copyName], [.fork, .archive, .delete],
+            [.togglePinned], [.rename, .generateTitle], [.configureMCP, .configureHeartbeat], [.markRead, .copyName], [.fork, .archive, .delete],
         ])
         #expect(WorkspaceAction.groups(plain, surface: .list, unread: false)[3] == [.markUnread, .copyName])
         // The open chat has no read state, but keeps the list's order.
         #expect(WorkspaceAction.groups(plain, surface: .chat) == [
-            [.togglePinned], [.rename, .generateTitle], [.configureHeartbeat], [.copyName], [.fork, .archive, .delete],
+            [.togglePinned], [.rename, .generateTitle], [.configureMCP, .configureHeartbeat], [.copyName], [.fork, .archive, .delete],
         ])
         #expect(WorkspaceAction.groups(ws("s", kind: "scratch"), surface: .chat).last == [.archive, .delete])
         // A sub-agent cannot be pinned: its menu starts at the title group.
         #expect(WorkspaceAction.groups(ws("c", parent: "w"), surface: .chat).first == [.rename, .generateTitle])
+        // Sub-agents never fire heartbeats but keep their own MCP overrides, as on the web.
+        #expect(WorkspaceAction.groups(ws("c", parent: "w"), surface: .chat)[1] == [.configureMCP])
         #expect(WorkspaceAction.groups(plain, surface: .info) == [[.copyName, .fork], [.archive]])
         #expect(WorkspaceAction.groups(ws("s", kind: "scratch"), surface: .info) == [[.copyName], [.archive]])
     }

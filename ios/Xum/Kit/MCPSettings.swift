@@ -15,9 +15,21 @@ struct MCPServer: Identifiable, Equatable {
     let toolAllowlist: [String]?
     /// Set for servers a plugin provides: they cannot be edited or removed here.
     let pluginName: String?
+    /// The plugin's own server name and where it is installed ("project · .xum/plugins/demo").
+    let pluginServerName: String?
+    let pluginSource: String?
+    /// The config file that holds the server ("global" or "project"); nil makes no claim.
+    let configLayer: String?
 
     var isRemote: Bool { transport != .stdio }
     var editable: Bool { pluginName == nil }
+
+    /// WorkspaceMCPModal's row name: plugin servers keep the instance key as their override key
+    /// but read as plugin/server.
+    var displayName: String {
+        guard let pluginName, let pluginServerName else { return name }
+        return "\(pluginName)/\(pluginServerName)"
+    }
 
     init?(name: String, json: JSONValue) {
         guard json.object != nil else { return nil }
@@ -27,7 +39,13 @@ struct MCPServer: Identifiable, Equatable {
         headers = MCPHeader.parse(json["headers"])
         disabled = json["disabled"]?.bool ?? false
         toolAllowlist = json["toolAllowlist"]?.array?.compactMap(\.string)
-        pluginName = json["plugin"]?["pluginName"]?.string
+        let plugin = json["plugin"]
+        pluginName = plugin?["pluginName"]?.string
+        pluginServerName = plugin?["serverName"]?.string
+        pluginSource = plugin.flatMap { p in
+            p["sourceScope"]?.string.map { "\($0) · \(p["sourceLocation"]?.string ?? "")" }
+        }
+        configLayer = json["configLayer"]?.string
     }
 
     /// The map `mcp.list` returns, by name.
