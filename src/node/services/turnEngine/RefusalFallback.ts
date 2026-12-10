@@ -135,15 +135,20 @@ export function buildFallbackPrepareOptions(
  * Whether the fallback request may keep the continuous-compaction prefix swap.
  * Fallback preparation can combine consecutive tool-only steps from the live
  * Mux row. An internal cut is no longer a provable wire-message boundary.
+ * The prefix holds its rows as the parent's client reads them, so the fallback's
+ * client must read the same providerOptions namespace (a native web search
+ * replays natively only to the Anthropic API).
  */
 export function canReuseFallbackPrefix(
   family: string | undefined,
   consumedSwap: ContinuousPrefixSwap,
   preparedThinkingLevel: string | undefined,
-  nextRequest: Pick<StreamRequestConfig, "tools">
+  nextRequest: Pick<StreamRequestConfig, "tools" | "toolCallReplayNamespace">
 ): boolean {
   return (
     family === consumedSwap.journal.providerFamily &&
+    nextRequest.toolCallReplayNamespace ===
+      consumedSwap.journal.preparation.toolCallReplayNamespace &&
     consumedSwap.journal.liveTailCopySpec.partIndex === 0 &&
     (preparedThinkingLevel ?? "off") === consumedSwap.journal.preparation.effectiveThinkingLevel &&
     // The swapped prefix references only the parent's native deferred tools (#5262).
