@@ -30,6 +30,15 @@ struct CompactionSettingsCard: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
+            // The sheet covers the chat's banner for the same failure.
+            if let failure = settings.chatSaveFailure {
+                Text(failure.text)
+                    .textStyle(.caption)
+                    .foregroundStyle(XumColor.destructive)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 10)
+                Divider().overlay(XumColor.border).padding(.leading, 14)
+            }
             if contextLimit != nil {
                 thresholdRow
                 Divider().overlay(XumColor.border).padding(.leading, 14)
@@ -37,7 +46,7 @@ struct CompactionSettingsCard: View {
             if supports1M, let model {
                 Toggle(isOn: Binding(get: { uses1M }, set: { _ in
                     Task { await settings.setPreference(["ai", "providerOptions", "anthropic"],
-                                                        ModelSettings.toggling1MContext(preferences, model, providers)) }
+                                                        ModelSettings.toggling1MContext(preferences, model, providers), from: .chat) }
                 })) {
                     SettingTitle(title: "1M context (beta)", detail: "For \(ModelName.display(model))")
                 }
@@ -104,7 +113,7 @@ struct CompactionSettingsCard: View {
         let value = CompactionSettings.threshold(atStop: Int(stop.rounded()))
         guard value != threshold else { draftStop = nil; return }
         Task {
-            await settings.setPreference(CompactionSettings.thresholdPath(model), .number(Double(value)))
+            await settings.setPreference(CompactionSettings.thresholdPath(model), .number(Double(value)), from: .chat)
             if draftStop == stop, !dragging { draftStop = nil }
         }
     }

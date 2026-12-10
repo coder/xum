@@ -582,6 +582,15 @@ struct ChatView: View {
                     .onTapGesture { store.dismissError() }
                     .accessibilityHint("Dismisses the error")
             }
+            if let failure = model.serverSettings.chatSaveFailure {
+                banner(failure.text, style: .error, icon: "exclamationmark.triangle")
+                    .onTapGesture { model.serverSettings.dismissChatSaveFailure(failure.id) }
+                    .accessibilityHint("Dismisses the error")
+                    .task(id: failure.id) {
+                        try? await Task.sleep(for: .seconds(4))
+                        model.serverSettings.dismissChatSaveFailure(failure.id)
+                    }
+            }
             if let notice = modelNotice {
                 banner(notice, style: .info, icon: "info.circle")
                     .onTapGesture { modelNotice = nil }
