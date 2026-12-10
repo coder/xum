@@ -1271,7 +1271,7 @@ describe("getToolsForModel", () => {
         const parsed = await asSchema(bash.inputSchema).validate!(modelInput);
         expect(parsed).toEqual({ success: true, value: modelInput });
 
-        const result = await bash.execute!(modelInput, toolCallOptions);
+        const result: unknown = await bash.execute!(modelInput, toolCallOptions);
 
         // A Codex hook sees Bash `command` only where the call carries the internal `script`.
         expect(hookToolInputs).toEqual([{ command: "echo original" }]);

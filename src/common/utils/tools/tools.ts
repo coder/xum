@@ -706,7 +706,7 @@ function wrapBashForBashOnly(
   const internalExecute = internalBash.execute;
   const modelBash: Tool = Object.assign(cloneToolPreservingDescriptors(internalBash), {
     inputSchema: BashOnlyBashArgsSchema,
-    execute: (modelArgs: unknown, options: Parameters<typeof internalExecute>[1]) => {
+    execute: (modelArgs: unknown, options: Parameters<typeof internalExecute>[1]): unknown => {
       const view = bashInput(modelArgs);
       assert(view != null, "the bash-only schema admitted an input bashInput cannot read");
       return internalExecute.call(internalBash, view, options);
