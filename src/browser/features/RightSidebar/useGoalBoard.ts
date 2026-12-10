@@ -14,12 +14,8 @@ import type { GoalBoardSnapshot } from "@/common/types/goal";
  * an empty board so the UI doesn't flash null. `isLoading` flips false
  * after the first resolution.
  *
- * Note: we deliberately don't subscribe to workspace activity events
- * here — board mutations are user-initiated through this hook's
- * callbacks (or transparent auto-promotion after a setGoal/clear, which
- * the existing activity snapshot pipeline already nudges). A future
- * tighter coupling could push board snapshots through the activity
- * channel; today's reads are cheap enough to drive on-demand.
+ * The board also re-reads on each `workspace.onGoalBoardChanged` tick, so a
+ * change another client (or the agent) makes shows up without a reload.
  */
 const EMPTY_BOARD: GoalBoardSnapshot = { entries: [] };
 
@@ -86,6 +82,26 @@ export function useGoalBoard(
       cancelled = true;
     };
   }, [api, workspaceId, refreshKey, activeGoalKey]);
+
+  useEffect(() => {
+    if (!api || !workspaceId) return;
+    const controller = new AbortController();
+    const follow = async () => {
+      const changes = await api.workspace.onGoalBoardChanged(
+        { workspaceId },
+        { signal: controller.signal }
+      );
+      // Read again once the stream is live: a change made before it opened sent no tick.
+      setRefreshKey((k) => k + 1);
+      for await (const _tick of changes) {
+        if (controller.signal.aborted) break;
+        setRefreshKey((k) => k + 1);
+      }
+    };
+    // A lost connection ends the stream; the new client re-runs this effect.
+    follow().catch(() => undefined);
+    return () => controller.abort();
+  }, [api, workspaceId]);
 
   const refresh = useCallback(() => setRefreshKey((k) => k + 1), []);
 
