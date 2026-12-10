@@ -23,6 +23,11 @@ struct ModelPicker: View {
     /// The tier the chat shows: its own pick, else the provider's preference.
     var shownTier: String? = nil
 
+    /// Nil hides the Pro row: this model's route cannot send Pro (Responses-only).
+    var onPickPro: (() -> Void)? = nil
+    /// Whether the chat's reasoning mode is Pro: the row marks it.
+    var proActive = false
+
     @State private var query = ""
     @State private var showAll = false
     // The popover hugs its content up to the 480 pt cap: a fixed 480 pt once pushed the pinned
@@ -54,6 +59,15 @@ struct ModelPicker: View {
         return result
     }
 
+    /// A model row tap: the model pick rides the send (the chat's setter marks model intent), but
+    /// an unchanged thinking clamp must not reach the thinking setter, whose write marks thinking
+    /// intent too (web's setWorkspaceModelWithOrigin marks only model intent).
+    func pickModel(_ id: String) {
+        modelId = id
+        let clamped = ThinkingPolicy.clamp(thinking, for: id)
+        if clamped != thinking { thinking = clamped }
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             searchField
@@ -74,6 +88,9 @@ struct ModelPicker: View {
             }
             VStack(spacing: 0) {
                 ThinkingControl(modelId: modelId, thinking: $thinking)
+                if let onPickPro {
+                    ProControl(active: proActive, onPick: onPickPro)
+                }
                 if let onPickSpeed {
                     SpeedControl(ultrafast: ultrafast, shownTier: shownTier, onPick: onPickSpeed)
                 }
@@ -162,8 +179,7 @@ struct ModelPicker: View {
 
     private func row(_ id: String, selected: Bool, showProvider: Bool) -> some View {
         Button {
-            modelId = id
-            thinking = ThinkingPolicy.clamp(thinking, for: id)
+            pickModel(id)
         } label: {
             HStack(spacing: 10) {
                 Text(ModelName.display(id)).textStyle(.rowTitle).foregroundStyle(XumColor.contentPrimary).lineLimit(1)
@@ -288,6 +304,39 @@ struct SpeedControl: View {
             }
         }
         .overlay(alignment: .top) { Divider() }
+    }
+}
+
+/// The composer's Pro row (ThinkingSelector.tsx's ProModeToggle): the chat's own reasoning mode is
+/// what it marks, and tapping the shown mode again saves standard. A pick keeps the popover open,
+/// like a speed pick does.
+struct ProControl: View {
+    let active: Bool
+    let onPick: () -> Void
+
+    var body: some View {
+        Button {
+            onPick()
+        } label: {
+            HStack(spacing: 10) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Pro mode").textStyle(.rowTitle).foregroundStyle(XumColor.contentPrimary).lineLimit(1)
+                    Text("More reliable on difficult tasks").textStyle(.caption).foregroundStyle(XumColor.contentSecondary).lineLimit(1)
+                }
+                Spacer(minLength: 8)
+                Image(systemName: "checkmark")
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(XumColor.contentPrimary)
+                    .opacity(active ? 1 : 0)
+                    .accessibilityHidden(true)
+            }
+            .padding(.horizontal, 16)
+            .frame(minHeight: 44)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(active ? .isSelected : [])
+        .accessibilityLabel("Pro mode, more reliable on difficult tasks")
     }
 }
 

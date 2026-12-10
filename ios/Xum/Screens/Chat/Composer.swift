@@ -56,6 +56,9 @@ struct Composer: View {
     var onPickSpeed: ((String) -> Void)? = nil
     var ultrafast = false
     var shownTier: String? = nil
+    /// Nil hides the model popover's Pro row (this model's route cannot send Pro).
+    var onPickPro: (() -> Void)? = nil
+    var proActive = false
 
     @Environment(AppModel.self) private var app
     @Environment(\.horizontalSizeClass) private var sizeClass
@@ -239,6 +242,15 @@ struct Composer: View {
                     .fixedSize(horizontal: full, vertical: false)
                 EffortBars(fraction: EffortBars.fraction(of: level))
                 if showsLevel { Text(level.shortLabel).fixedSize() }
+                if proActive {
+                    // The web chip's data-thinking-pro-status badge.
+                    Text("PRO")
+                        .textStyle(.meta)
+                        .foregroundStyle(XumColor.contentSecondary)
+                        .padding(.horizontal, 4)
+                        .overlay(RoundedRectangle(cornerRadius: 3).strokeBorder(XumColor.border, lineWidth: 1))
+                        .accessibilityHidden(true)
+                }
                 SpeedGlyph(shownTier: shownTier, ultrafast: ultrafast)
                 Image(systemName: "chevron.down")
                     .font(.system(size: 9, weight: .bold))
@@ -249,7 +261,7 @@ struct Composer: View {
         }
         .buttonStyle(.plain)
         .frame(minWidth: 64)
-        .accessibilityLabel("Model: \(label), thinking \(level.label)\(speed.map { ", \($0)" } ?? "")")
+        .accessibilityLabel("Model: \(label), thinking \(level.label)\(proActive ? ", pro mode" : "")\(speed.map { ", \($0)" } ?? "")")
         .popover(isPresented: $showModels, arrowEdge: .bottom) {
             ModelPicker(modelId: $modelId, thinking: $thinking, catalog: app.composerModels, hidden: app.composerHiddenModels,
                         defaultModel: app.defaultModel, autoRouting: autoRouting, autoActive: autoActive,
@@ -257,7 +269,8 @@ struct Composer: View {
                             onPickAuto?()
                             showModels = false
                         },
-                        onPickSpeed: onPickSpeed, ultrafast: ultrafast, shownTier: shownTier)
+                        onPickSpeed: onPickSpeed, ultrafast: ultrafast, shownTier: shownTier,
+                        onPickPro: onPickPro, proActive: proActive)
                 .presentationCompactAdaptation(.popover)
         }
     }
