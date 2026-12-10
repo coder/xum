@@ -4033,8 +4033,8 @@ const EVERY_KIND_ROOT = object(
   { extra: EXTRAS.indexOf("false") }
 );
 /**
- * A root whose allOf declares b again (so b's items sit in an allOf) and whose kind holds an anyOf
- * inside an allOf: the host lowers through both.
+ * A root whose allOf declares b again (so b's items sit in an allOf), whose kind holds an anyOf
+ * inside an allOf, and whose c is an array typed only by an allOf: the host lowers through all.
  */
 const ALL_OF_LOWERING_ROOT = object(
   [
@@ -4054,6 +4054,17 @@ const ALL_OF_LOWERING_ROOT = object(
             object([optional("a", leaf("bounded number"))], { minProperties: true }),
             leaf("null"),
           ],
+        },
+      ],
+    }),
+    optional("c", {
+      kind: "union",
+      keyword: UNION_KEYWORDS.indexOf("allOf"),
+      branches: [
+        {
+          kind: "array",
+          items: object([optional("id", leaf("string enum"))]),
+          bound: ARRAY_BOUNDS.indexOf("none"),
         },
       ],
     }),
@@ -4114,6 +4125,7 @@ const HOST_VALUES: readonly {
     values: [
       { b: [{ id: null }], m: "a" },
       { kind: { a: null, x: "s" }, m: "a" },
+      { c: [{ id: null }], m: "a" },
       { b: [{ id: "z" }], m: 3 },
     ],
   },
