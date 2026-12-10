@@ -177,7 +177,17 @@ export function parseDiff(diffOutput: string): FileDiff[] {
  * Flattens the file -> hunks structure into a single array
  */
 export function extractAllHunks(fileDiffs: FileDiff[]): DiffHunk[] {
-  return fileDiffs.flatMap((file) => file.hunks);
+  // `--staged` with uncommitted changes prints a staged-only hunk in both of its diffs; the
+  // hunk ID is the list key and the read mark, so keep one copy (the iOS review parser does too).
+  const seen = new Set<string>();
+  return fileDiffs.flatMap((file) =>
+    file.hunks.filter((hunk) => {
+      const key = `${hunk.id}\n${hunk.content}`;
+      if (seen.has(key)) return false;
+      seen.add(key);
+      return true;
+    })
+  );
 }
 
 /**
