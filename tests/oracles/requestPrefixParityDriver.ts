@@ -202,7 +202,9 @@ function anthropicEvents(step: PlanStep, modelId: string, finish: boolean): SseE
         tool_use_id: id,
         content: STREAMED.searchContent(step.search),
       });
-      if (step.reasoning === "signed") thinking(STREAMED.afterSearch(step.reasoningText), true);
+      if (STREAMED.thinksAfterSearch(step)) {
+        thinking(STREAMED.afterSearch(step.reasoningText), true);
+      }
     }
   }
   for (const call of step.calls) {

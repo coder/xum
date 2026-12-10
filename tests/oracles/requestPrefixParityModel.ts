@@ -65,7 +65,11 @@ export const SEARCH_KINDS = {
   web_search_deferred: "deferred",
 } as const;
 type SearchToolKind = keyof typeof SEARCH_KINDS;
-export type SearchResult = (typeof SEARCH_KINDS)[SearchToolKind];
+/**
+ * What a step's native web search returned: SEARCH_KINDS', or `untitled`, the recorded results
+ * with a result whose title is null (ChatHistory.untitledSearch).
+ */
+export type SearchResult = (typeof SEARCH_KINDS)[SearchToolKind] | "untitled";
 const isSearchKind = (kind: ToolKind): kind is SearchToolKind => kind in SEARCH_KINDS;
 
 /** Assistant texts. Tags are built from parts: Xum's tools display reserved tags rewritten. */
@@ -255,6 +259,13 @@ export interface ChatHistory {
    * in the history while their tools leave the request.
    */
   toolsChange: boolean;
+  /**
+   * The API answers each native web search that returns results (`web_search`) with a result
+   * whose title is null: Anthropic's response schema allows it, and a request that sends it back
+   * is a 400 (D3 widened, F2). Such a search runs beside a client call, so the step after it
+   * fails to build within the turn (PlanEnd `rejected`).
+   */
+  untitledSearch: boolean;
 }
 
 /**
@@ -400,6 +411,7 @@ export const chatArb: fc.Arbitrary<ChatHistory> = fc.record({
   callsBeforeStop: fc.constantFrom(0, 0, 1, 2),
   thinkingBackOn: fc.constantFrom(false, false, true),
   toolsChange: fc.constantFrom(false, false, false, true),
+  untitledSearch: fc.constantFrom(false, false, false, false, true),
 });
 
 // ---------------------------------------------------------------------------------------------
@@ -459,10 +471,16 @@ export interface PlanStep {
   recorded: boolean;
 }
 
+/**
+ * `rejected`: the request after a step whose search returned an untitled result never goes out.
+ * The AI SDK builds the next step from the response as streamed, which drops the null title, and
+ * its replay schema requires the key, so the build throws (AI_TypeValidationError, as on main).
+ */
 export type PlanEnd =
   | { kind: "answer" }
   | { kind: "stop" }
-  | { kind: "error"; status: 400 | 413 | 500 | 529 };
+  | { kind: "error"; status: 400 | 413 | 500 | 529 }
+  | { kind: "rejected" };
 
 /** A row the driver writes, with the historySequence HistoryService gives it. */
 export interface PlanRow {
@@ -688,10 +706,17 @@ export const CONTINUE_SENTINEL = "[CONTINUE]";
 export const INTERRUPTED_TOOL_RESULT =
   "Interrupted before this tool call returned a result; it may have run in part.";
 
-function resolveStep(wire: Wire, thinking: boolean, step: StepHistory, key: string): PlanStep {
+function resolveStep(
+  history: ChatHistory,
+  thinking: boolean,
+  step: StepHistory,
+  key: string
+): PlanStep {
+  const { wire } = history;
   const anthropic = wire === "anthropic";
   const searchKind = anthropic ? step.calls.find(isSearchKind) : undefined;
-  const search = searchKind == null ? null : SEARCH_KINDS[searchKind];
+  const returned = searchKind == null ? null : SEARCH_KINDS[searchKind];
+  const search = returned === "results" && history.untitledSearch ? "untitled" : returned;
   const clientKinds = step.calls.map((kind) => (isSearchKind(kind) ? "bash" : kind));
   // A search alone still ends in a client call: a step without one would end the turn.
   const kinds =
@@ -798,7 +823,7 @@ export function resolveChat(history: ChatHistory): Plan {
     text: ROW_TEXTS[kind],
     sequence: written++,
   });
-  let previous: TurnHistory | undefined;
+  let previous: { turn: TurnHistory; end: PlanEnd } | undefined;
   // A 413 ended a turn, and no turn completed since.
   let dropToolMedia = false;
   // The turn whose requests run with thinking off: the final wake, or with thinkingBackOn the
@@ -811,7 +836,33 @@ export function resolveChat(history: ChatHistory): Plan {
     const on = thinkingOf(index);
     const start = startAfter(previous);
     const appContext = contextFor(history.appContext, turn.view, turns.at(-1)?.appContext ?? null);
-    const end = turn.end === "error400" && history.tooLarge ? TOO_LARGE : END[turn.end];
+    // A deferred search's result opens the next step's response (docs: the API runs the search
+    // in the next request). The recorded exchange opens with no result, so that step streams
+    // its text in a scripted response instead.
+    const linked = [
+      ...turn.steps.map((step, k) => resolveStep(history, on, step, `t${index}s${k}`)),
+      finalStep(wire, on, turn.final, `t${index}s${turn.steps.length}`, `Answer ${index}.`),
+    ].map((step, k, all) =>
+      all[k - 1]?.search === "deferred"
+        ? { ...step, opensWith: all[k - 1].key, recorded: false }
+        : step
+    );
+    const toolSteps = linked.slice(0, -1);
+    const last = linked[linked.length - 1];
+    const planned = turn.end === "error400" && history.tooLarge ? TOO_LARGE : END[turn.end];
+    // The Stop comes while one of the last tool step's calls runs: that step is the partial.
+    const running = planned.kind === "stop" && history.stopInTools ? toolSteps.at(-1) : undefined;
+    const runs = running?.calls.filter((call) => REJECTED_INPUT_KINDS[call.kind] == null) ?? [];
+    const inTools = runs.length > 0 ? (running ?? null) : null;
+    // The request after a step whose search returned an untitled result fails to build, so the
+    // turn ends there, whatever came next, unless the Stop comes while that step's calls run.
+    const untitled = toolSteps.findIndex((step) => step.search === "untitled");
+    const rejected = untitled >= 0 && !(inTools != null && untitled === toolSteps.length - 1);
+    const end: PlanEnd = rejected ? { kind: "rejected" } : planned;
+    const steps = rejected ? toolSteps.slice(0, untitled + 1) : toolSteps;
+    const unanswered = rejected
+      ? []
+      : runs.slice(Math.min(history.callsBeforeStop, runs.length - 1)).map((call) => call.id);
     // A warning comes with Token Budget, and only a new message gets rows before it.
     const before =
       start === "message"
@@ -833,26 +884,6 @@ export function resolveChat(history: ChatHistory): Plan {
     if (start === "resume" && resumed != null && persistsContinue(resumed)) written++;
     const late = end.kind === "answer" ? Array.from({ length: turn.late }, () => row("late")) : [];
     written++;
-    // A deferred search's result opens the next step's response (docs: the API runs the search
-    // in the next request). The recorded exchange opens with no result, so that step streams
-    // its text in a scripted response instead.
-    const linked = [
-      ...turn.steps.map((step, k) => resolveStep(wire, on, step, `t${index}s${k}`)),
-      finalStep(wire, on, turn.final, `t${index}s${turn.steps.length}`, `Answer ${index}.`),
-    ].map((step, k, all) =>
-      all[k - 1]?.search === "deferred"
-        ? { ...step, opensWith: all[k - 1].key, recorded: false }
-        : step
-    );
-    const steps = linked.slice(0, -1);
-    const last = linked[linked.length - 1];
-    // The Stop comes while one of the last tool step's calls runs: that step is the partial.
-    const running = end.kind === "stop" && history.stopInTools ? steps.at(-1) : undefined;
-    const runs = running?.calls.filter((call) => REJECTED_INPUT_KINDS[call.kind] == null) ?? [];
-    const inTools = runs.length > 0 ? (running ?? null) : null;
-    const unanswered = runs
-      .slice(Math.min(history.callsBeforeStop, runs.length - 1))
-      .map((call) => call.id);
     turns.push({
       index,
       agent: turn.agent,
@@ -863,7 +894,12 @@ export function resolveChat(history: ChatHistory): Plan {
       before,
       user,
       late,
-      steps: end.kind === "answer" ? [...steps, last] : inTools ? steps.slice(0, -1) : steps,
+      steps:
+        end.kind === "answer"
+          ? [...steps, last]
+          : end.kind === "stop" && inTools
+            ? steps.slice(0, -1)
+            : steps,
       // A stopped final step streams a thinking block at most, then its text.
       partial: end.kind !== "stop" ? null : (inTools ?? stoppedStep(wire, turn, last)),
       unanswered,
@@ -871,7 +907,7 @@ export function resolveChat(history: ChatHistory): Plan {
     });
     if (end.kind === "answer") dropToolMedia = false;
     else if (end.kind === "error" && end.status === 413) dropToolMedia = true;
-    previous = turn;
+    previous = { turn, end };
   }
   const index = turns.length;
   const start = startAfter(previous);
@@ -1006,13 +1042,16 @@ function partialText(last: PlanStep): string | null {
   return `${last.text} (partial)`;
 }
 
-function startAfter(previous: TurnHistory | undefined): "message" | "resume" {
-  return previous?.next ?? "message";
+/** How the turn after `previous` starts: as the history says, and a message for the first turn. */
+function startAfter(
+  previous: { turn: TurnHistory; end: PlanEnd } | undefined
+): "message" | "resume" {
+  return previous?.turn.next ?? "message";
 }
 
-function triggerText(index: number, previous: TurnHistory | undefined): string {
+function triggerText(index: number, previous: { end: PlanEnd } | undefined): string {
   if (previous == null) return "Start the job.";
-  return previous.end === "answer"
+  return previous.end.kind === "answer"
     ? `[bash monitor] job ${index} finished.`
     : `User follow-up ${index}.`;
 }
@@ -1061,6 +1100,10 @@ const RECORDED_SEARCH = (() => {
     results: limitMalformedSearchResults(results),
   };
 })();
+/** The recorded results with the first one's title null, as the API can return it (untitledSearch). */
+const UNTITLED_RESULTS = RECORDED_SEARCH.results.map((result, index) =>
+  index === 0 ? { ...result, title: null } : result
+);
 
 export const STREAMED = {
   signature: (text: string) => `sig-${text}`,
@@ -1071,11 +1114,24 @@ export const STREAMED = {
   /** The recorded search's input, in the input_json_delta chunks the API streamed. */
   searchInputChunks: RECORDED_SEARCH.inputChunks,
   searchInput: RECORDED_SEARCH.input,
-  /** A search's result content: the recorded results, or the documented error object. */
+  /**
+   * A search's result content: the recorded results, the documented error object, or the
+   * recorded results with an untitled one.
+   */
   searchContent: (search: SearchResult): unknown =>
     search === "error"
       ? { type: "web_search_tool_result_error", error_code: "max_uses_exceeded" }
-      : RECORDED_SEARCH.results,
+      : search === "untitled"
+        ? UNTITLED_RESULTS
+        : RECORDED_SEARCH.results,
+  /**
+   * Whether a step thinks again after its search's result: a step that thought does, after a
+   * result the request replays natively. Not after an untitled one: StreamManager would then write
+   * the #5887 receipt (turnReplayOffAfterServerTool), and every later request would leave out the
+   * thinking of the rows up to that one, which the laws do not state (not generated).
+   */
+  thinksAfterSearch: (step: PlanStep): boolean =>
+    step.reasoning === "signed" && (step.search === "results" || step.search === "error"),
   reasoningItem: (key: string) => `rs_${key}`,
   messageItem: (key: string, suffix: "a" | "b") => `msg_${key}_${suffix}`,
   textAfter: "After the calls.",
@@ -1239,7 +1295,9 @@ export function streamedEntries(wire: Wire, step: PlanStep): Entry[] {
   if (step.reasoning === "redacted")
     add({ type: "redacted_thinking", data: STREAMED.redacted(step.key) });
   if (step.text != null) add({ type: "text", text: step.text });
-  if (step.search != null) {
+  // No request sends an untitled result back as streamed: its client form goes with the step's
+  // client calls (untitledSearchEntries).
+  if (step.search != null && step.search !== "untitled") {
     const id = STREAMED.searchId(step.key);
     add({ type: "server_tool_use", id, name: "web_search", input: STREAMED.searchInput });
     if (step.search !== "deferred") {
@@ -1248,16 +1306,66 @@ export function streamedEntries(wire: Wire, step: PlanStep): Entry[] {
         tool_use_id: id,
         content: STREAMED.searchContent(step.search),
       });
-      if (step.reasoning === "signed") thinking(STREAMED.afterSearch(step.reasoningText));
+      if (STREAMED.thinksAfterSearch(step)) thinking(STREAMED.afterSearch(step.reasoningText));
     }
   }
   // The AI SDK withholds a step's client tool calls until the model call ends (ai
   // runToolsTransformation, withholdToolParts), so a text streamed after them comes first.
   if (step.textAfter != null) add({ type: "text", text: step.textAfter });
+  if (step.search === "untitled") out.push(untitledSearchEntries(step).call);
   for (const call of step.calls) {
     add({ type: "tool_use", id: call.id, name: call.name, input: sentInput(call) });
   }
   return out;
+}
+
+/**
+ * A search that returned an untitled result, as every request after its step carries it: the
+ * search's client form, as main sends every search. The request after the step fails to build
+ * (PlanEnd `rejected`), so no request sends the blocks as streamed, and the rebuild sends the call
+ * with its input, first of the step's tool calls (after its texts, as the AI SDK sends a client
+ * call; observed), and a result that leads the step's results,
+ * whose content is the results as the Anthropic provider streams them (a title only where it is
+ * not null, the page age or null, the ciphertext, the type: observed in @ai-sdk/anthropic 4.0.104)
+ * without the ciphertext (stripEncryptedContent), as JSON text. Decision by Thomas Kosiewski
+ * (GitHub ThomasK33), 2026-12-10 (F2 in-turn, Option A): "an untitled web search result beside a
+ * client tool call fails the in-turn step as on main; the rebuild drops the native block (client
+ * form), so the retry works"; and 2026-12-09 (F2, Option A): such a result "is dropped as main
+ * does".
+ */
+export function untitledSearchEntries(step: PlanStep): { call: Entry; result: Entry } {
+  const id = STREAMED.searchId(step.key);
+  const results = UNTITLED_RESULTS.map((result) => ({
+    url: result.url,
+    ...(result.title != null ? { title: result.title } : {}),
+    pageAge: result.page_age ?? null,
+    type: result.type,
+  }));
+  return {
+    call: {
+      role: "assistant",
+      type: "tool_use",
+      id,
+      name: "web_search",
+      input: STREAMED.searchInput,
+    },
+    result: {
+      role: "user",
+      type: "tool_result",
+      tool_use_id: id,
+      content: JSON.stringify(results),
+    },
+  };
+}
+
+/** A step's results as the requests after it owe them, in the order of its parts. */
+export function stepResults(wire: Wire, step: PlanStep): ResultOwed[] {
+  return [
+    ...(step.search === "untitled"
+      ? [{ kind: "whole" as const, entry: untitledSearchEntries(step).result }]
+      : []),
+    ...step.calls.map((call) => callResult(wire, call)),
+  ];
 }
 
 /**
@@ -1402,12 +1510,14 @@ export function stoppedResults(
   step: PlanStep,
   unanswered: readonly string[]
 ): ResultOwed[] {
-  return step.calls.map((call): ResultOwed => {
+  const answered = step.calls.map((call): ResultOwed => {
     const interrupted = errorResult(wire, call, INTERRUPTED_TOOL_RESULT);
     if (unanswered.includes(call.id)) return { kind: "whole", entry: interrupted };
     const result = callResult(wire, call);
     return result.kind === "whole" ? result : { ...result, not: interrupted };
   });
+  // The search's result came in the step's response, before any of its calls ran.
+  return [...stepResults(wire, { ...step, calls: [] }), ...answered];
 }
 
 /**
@@ -1754,21 +1864,20 @@ function openDeferredSearch(turn: PlanTurn): string | null {
  * (D3 Option A): L1's domain is well-formed provider responses. A web search result without the
  * fields the Anthropic provider's replay schema requires (webSearch_20250305OutputSchema: type,
  * url, encrypted_content, title and page_age, page_age a string or null) is stored as a client
- * tool part (isReplayableWebSearchResult), and no history streams one. The histories' results
- * pass this predicate.
+ * tool part (isReplayableWebSearchResult), and no history streams one. The recorded results pass
+ * this predicate.
  *
  * Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-09 (F2, Option A) widens it: a result
  * whose title is not a string counts as non-replayable, though the schema allows null, because
  * the API answers a null title or none with a 400 (observed live, 2026-12-09), so no request both
- * repeats it and is accepted. The provider streams a null title as no key. The code does with
- * such a result what main does:
- * - Within the turn nothing drops it. Beside a client call, the next step fails to build (the
- *   SDK's replay schema requires the title key), so the turn ends in an error and no request
- *   sends the result.
- * - The rebuild sends the search as a client tool call and result.
- * Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-10 (F2 in-turn, Option A): "an untitled
- * web search result beside a client tool call fails the in-turn step as on main; the rebuild
- * drops the native block (client form), so the retry works."
+ * repeats it and is accepted. The provider streams a null title as no key. Such a result is
+ * generated (ChatHistory.untitledSearch), and the laws judge it as Decision by Thomas Kosiewski
+ * (GitHub ThomasK33), 2026-12-10 (F2 in-turn, Option A) states: "an untitled web search result
+ * beside a client tool call fails the in-turn step as on main; the rebuild drops the native block
+ * (client form), so the retry works." Within the turn nothing drops it: the next step fails to
+ * build (the SDK's replay schema requires the title key), so the turn fails and no request sends
+ * the result (PlanEnd `rejected`); every rebuild sends the search's client form
+ * (untitledSearchEntries).
  */
 export function limitMalformedSearchResults(results: readonly Json[]): readonly Json[] {
   const wellFormed = results.every(
@@ -2102,6 +2211,7 @@ const OUTCOME: Record<PlanEnd["kind"], ExpectedTurn["outcome"]> = {
   answer: "completed",
   stop: "aborted",
   error: "failed",
+  rejected: "failed",
 };
 
 export function expectedOf(plan: Plan): Expected {
@@ -2110,12 +2220,14 @@ export function expectedOf(plan: Plan): Expected {
     turns: plan.turns.map((turn) => {
       const toolSteps = turn.end.kind === "answer" ? turn.steps.length - 1 : turn.steps.length;
       const retries = sdkRetries(turn.end);
+      // A rejected turn sends no request after its last step.
+      const distinct = turn.end.kind === "rejected" ? toolSteps : toolSteps + 1;
       return {
         switchNote: switchNoteEntries(plan, turn.index),
         starts: startOrders(plan, turn.index),
         steps: turn.steps.map((step) => ({
           response: stepEntries(plan.wire, step),
-          results: step.calls.map((call) => callResult(plan.wire, call)),
+          results: stepResults(plan.wire, step),
           attachments: attachmentEntries(plan.wire, step),
         })),
         partial: turn.partial == null ? [] : stepEntries(plan.wire, turn.partial),
@@ -2129,7 +2241,7 @@ export function expectedOf(plan: Plan): Expected {
                 calls: turn.partial.calls.filter((call) => !turn.unanswered.includes(call.id)),
               }),
         late: turn.late.flatMap((row) => rowEntries(plan, row)),
-        requests: { distinct: toolSteps + 1, total: toolSteps + 1 + retries },
+        requests: { distinct, total: distinct + retries },
         outcome: OUTCOME[turn.end.kind],
       };
     }),
@@ -2398,22 +2510,38 @@ function owedRebuildForm(plan: Plan, before: number, given: readonly Owed[], med
 }
 
 /**
- * Turn `k`'s content after its last request, as owed: that request's response (the answer, or what
- * the stopped step left), a result for each call a Stop left running and their media, and its
- * late rows.
+ * Turn `k`'s content after its last request, as owed: that request's response (the answer, what
+ * the stopped step left, or a rejected turn's last step, whose response no request carried), the
+ * results a rejected turn's last step owes, a result for each call a Stop left running and their
+ * media, and its late rows.
  */
 function afterLastRequest(plan: Plan, expected: Expected, k: number): Owed[] {
   const owes = expected.turns[k];
   const turn = plan.turns[k];
-  const response = turn.end.kind === "answer" ? (owes.steps.at(-1)?.response ?? []) : owes.partial;
+  const completed = turn.end.kind === "answer" || turn.end.kind === "rejected";
+  const response = completed ? (owes.steps.at(-1)?.response ?? []) : owes.partial;
   return [
     ...model(
       limitOpenDeferredSearch(turn, sendableReply(plan.wire, response)),
       `turn ${k}'s last response`
     ),
+    ...unsentResults(plan, expected, k),
     ...owedResults(owes.stoppedResults, `turn ${k}'s stopped calls`),
     ...model(owes.stoppedAttachments, `turn ${k}'s stopped calls' attachments`),
     ...model(owes.late, `turn ${k}'s late rows`),
+  ];
+}
+
+/**
+ * The results and the media row of a rejected turn's last step, which no request carried: owed by
+ * the calls they answer (stepResults).
+ */
+function unsentResults(plan: Plan, expected: Expected, index: number): Owed[] {
+  const step = expected.turns[index].steps.at(-1);
+  if (plan.turns[index].end.kind !== "rejected" || step == null) return [];
+  return [
+    ...owedResults(step.results, `turn ${index}'s last step's results`),
+    ...model(step.attachments, `turn ${index}'s last step's attachments`),
   ];
 }
 
@@ -2460,6 +2588,11 @@ function turnOwed(plan: Plan, expected: Expected, k: number, seenValues: Seen): 
         `turn ${k} step ${step}`
       )
     );
+    // A rejected turn's last step: no request carried its results.
+    if (turn.end.kind === "rejected" && step === owes.steps.length - 1) {
+      owed.push(...unsentResults(plan, expected, k));
+      continue;
+    }
     const results = sentResults(plan, turn, step, sent);
     if (typeof results === "string") return results;
     owed.push(...seen(results, `turn ${k} step ${step}'s results`));

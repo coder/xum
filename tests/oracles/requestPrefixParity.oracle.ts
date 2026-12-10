@@ -110,7 +110,7 @@
  * image, link, resource, structured and error results, a call without server identity, a throwing
  * tool, a result of `undefined`, deep JSON, binary and ANSI bytes, lookalike tags, attachments,
  * task_await polls, a result shaped like the removed image tools', a native web search that
- * answers, fails, or is deferred past a parallel client call),
+ * answers, fails, is deferred past a parallel client call, or returns an untitled result),
  * thinking signed, unsigned and redacted, text before and after calls, MCP Apps context that a view
  * opens, updates or closes before any turn (a resume and a retry included), and each way a turn
  * ends: an answer, a Stop (in the answer, or while one of the last tool step's calls runs, after
@@ -199,13 +199,18 @@
  *   server_tool_use, and the rebuild drops it. No request both repeats those bytes and is
  *   accepted: anything after the tool results while the search is open is a 400.
  * - limitMalformedSearchResults: the laws judge well-formed responses; a search result without
- *   the fields the SDK's replay schema requires, or with a title the API rejects (null), is
- *   stored as a client tool part and is never streamed (real reach 0 of 215 stored result lists).
- *   An untitled result follows Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-10: "an
- *   untitled web search result beside a client tool call fails the in-turn step as on main; the
- *   rebuild drops the native block (client form), so the retry works." Beside a client call,
- *   the next step fails to build within the turn, so no request sends the result, and the
- *   rebuild sends the search as a client tool call and result.
+ *   the fields the SDK's replay schema requires is stored as a client tool part and is never
+ *   streamed (real reach 0 of 215 stored result lists). A result with a title the API rejects
+ *   (null) is stored the same way, and it is streamed: an untitled result follows Decision by
+ *   Thomas Kosiewski (GitHub ThomasK33), 2026-12-10: "an untitled web search result beside a
+ *   client tool call fails the in-turn step as on main; the rebuild drops the native block
+ *   (client form), so the retry works." The provider streams the null title as no key and its
+ *   replay schema requires the key, so the request after the search's step fails to build
+ *   (AI_TypeValidationError, observed) and the turn fails with no request sending the result;
+ *   every rebuild sends the search as main sends it, a client tool call and a result of the
+ *   results without their ciphertext. Its step thinks no more after it: StreamManager would then
+ *   write the #5887 receipt (turnReplayOffAfterServerTool), which leaves the thinking of the rows
+ *   up to it out of every later request, and no law states that (not generated).
  */
 
 import { oracleProperty, type Observation } from "@tanstack/oracles";
@@ -293,7 +298,7 @@ const DECISIONS = [
   `${DECISION}: D2 (Option B) a turn that ends while a deferred native web search is open is a stated limit of L1: the rebuild drops the open call.`,
   `${DECISION}: D3 (Option A) L1's domain is well-formed provider responses; a web search result failing the SDK replay schema is a stated limit.`,
   `${DECISION_Q}: D3's limit widens: a web search result the API rejects (title null) counts as non-replayable and is dropped as main does, on in-turn and rebuild paths alike. Reason: no request both repeats the bytes and is accepted (as D2).`,
-  `${DECISION_R7}: (F2 in-turn, round 7) an untitled web search result beside a client tool call fails the in-turn step as on main; the rebuild drops the native block (client form), so the retry works (Option A). In-turn the code does what main does: beside a client call, the next step fails to build (limitMalformedSearchResults).`,
+  `${DECISION_R7}: (F2 in-turn, round 7, Option A) an untitled web search result beside a client tool call fails the in-turn step as on main; the rebuild drops the native block (client form), so the retry works.`,
   `${DECISION_Q}: (F4, Option A) on OpenAI Responses, a user row that meets an earlier one goes out as its own user input item (the prefix holds; two rows stay two). Anthropic keeps the separate-block-in-one-message shape.`,
   `${DECISION_R7}: (Q10a, Option C, allowed set) at a resume, a new MCP Apps context block may go before or after the request-only \`[CONTINUE]\`; the oracle accepts either order. Production keeps its order (after).`,
   `${DECISION_R7}: (Q10b, Option A) a context equal to the newest block already sent adds nothing, after a view closes and reopens too.`,
@@ -308,8 +313,7 @@ const CLASS_LIMITS =
 /** Where a resume's new MCP Apps context block goes beside its [CONTINUE]: an allowed set. */
 const Q10A = `${DECISION_R7} (Q10a, Option C): at a resume, a new MCP Apps context block may go before or after the request-only [CONTINUE] the resume adds (addInterruptedSentinel's sentinel, or AgentSession's row, which no request sent before); the oracle accepts either order (startOrders), and every later request, a retry of that resume included, owes the order the resume sent.`;
 const EXCEPTIONS = `Exceptions, each one applied in requestPrefixParityModel.ts to the owed side alone so a rebuild that keeps what it excepts still fails. A request with thinking off on a model that binds thinking to its prefix replays no thinking of history (thinkingTurnedOff, a predicate over the owed entries: messagePipeline.ts's anthropicThinkingReplay picks "strip" for it, #5086; ${DECISION_Q}, Q3 a), and the request that turns it back on replays that thinking again ("adaptive" keeps every block), so its rebuild repeats the last request that ran with thinking on, not the off one, then owes what each turn added since as L3 owes it (thinkingBackOnFrom; ${DECISION_R7}, Q3a extension, round 8). It is generated as a final wake that turns thinking off after Anthropic turns that thought, or as a last turn with thinking off that the final wake turns back on, on Claude Sonnet 5.5, which binds and offers off; where a reply thinks alone, the request with thinking off drops its row or message, so the rows around it meet as after an empty reply (each keeps its blocks, decision 5) and no [CONTINUE] follows a partial row of thinking alone, neither at a resume with thinking off nor where an earlier resume sent one (thinkingOffForm; ${DECISION_R7}, F8c: a reply of which the thinking-off request sends nothing counts as an empty reply in that request; class 5 covers the rows that meet; no \`[CONTINUE]\` follows (the row is gone)). AgentSession builds every request from a 413 "request too large" until a turn completes with dropToolMedia (toolMediaRetryInput), which sends each tool attachment of the history as an omission note (toolMediaDroppedAt: extractToolMediaAsUserMessagesFromModelMessages; ${DECISION_Q}, Q3 b): the images of a tool-media row become one note after its "[Attached N ...]" text, a block of its own that a user text after them does not join (decision 5), a tool result's images one note at its end, and the user's own images stay. Every later rebuild owes the same notes for the media of the turns before the newest such turn, and the media of that turn and later ones as they went out.`;
-const NOT_GENERATED =
-  "Not generated: a web search result block without the fields the Anthropic provider's replay schema requires, or with a null title, which the API rejects with a 400 (decision D3, widened 2026-12-09; such a result is stored as a client tool part, isReplayableWebSearchResult; real reach 0 of 215). Not generated: a thinking-strip receipt written within a turn (L2's exception), a thinking level that changes other than off at the final wake or for the last turn and back on at the final wake (a change between two levels with thinking on, thinking off on an Anthropic model that does not bind thinking to its prefix), provider-side compaction, an OpenAI request without server-side storage.";
+const NOT_GENERATED = `Not generated: a web search result block without the fields the Anthropic provider's replay schema requires (decision D3; such a result is stored as a client tool part, isReplayableWebSearchResult; real reach 0 of 215). A result with a null title, which the API rejects with a 400 (decision D3, widened 2026-12-09), is generated beside a client call (untitledSearch) and judged as ${DECISION_R7} (F2 in-turn, round 7) states: the in-turn step fails as on main, and the rebuild sends the search's client form; thinking after it in its step is not generated (the #5887 receipt turnReplayOffAfterServerTool writes then leaves the thinking of the rows up to it out of every later request, which no law states). Not generated: a thinking-strip receipt written within a turn (L2's exception), a thinking level that changes other than off at the final wake or for the last turn and back on at the final wake (a change between two levels with thinking on, thinking off on an Anthropic model that does not bind thinking to its prefix), provider-side compaction, an OpenAI request without server-side storage.`;
 /** A view reopened with the newest block's text: it adds none. */
 const Q10B = `${DECISION_R7} (Q10b, Option A): a context equal to the newest block already sent adds nothing, after a view closes and reopens too. So a view that closed and reopened with the text of the newest block the conversation sent adds no block.`;
 
@@ -522,6 +526,17 @@ const STATES = {
     allSteps(plan).some((step) => step.search === "error"),
   "a deferred native web search": (plan: Plan) =>
     allSteps(plan).some((step) => step.search === "deferred"),
+  // D3 widened and F2 in-turn: the request after its step fails to build, and the rebuild sends
+  // the search's client form.
+  "an untitled web search result beside a client call": (plan: Plan) =>
+    plan.turns.some((turn) => turn.end.kind === "rejected"),
+  "a retry after an untitled web search result": (plan: Plan) =>
+    after(plan, (previous, turn) => previous.end.kind === "rejected" && turn.start === "resume"),
+  "a message after an untitled web search result": (plan: Plan) =>
+    after(plan, (previous, turn) => previous.end.kind === "rejected" && turn.start === "message"),
+  // The Stop comes before the request that would fail: the rebuild sends the client form.
+  "a Stop while calls ran after an untitled web search result": (plan: Plan) =>
+    plan.turns.some((turn) => stoppedInTools(turn) && turn.partial?.search === "untitled"),
   "a turn that ends while a deferred native web search is open": (plan: Plan) =>
     plan.turns.some(
       (turn) =>
@@ -1001,6 +1016,7 @@ const chat = (generated: ChatHistory, shape: Partial<ChatHistory>): ChatHistory 
   callsBeforeStop: 0,
   thinkingBackOn: false,
   toolsChange: false,
+  untitledSearch: false,
   ...shape,
 });
 /** A deep-row payload one container past the bound, of objects, along the first child. */
@@ -1209,6 +1225,72 @@ const CONSTRUCTED: readonly Construction[] = [
           turn({
             steps: [step({ reasoning: "signed", calls: ["web_search_error", "bash"] })],
             final: { reasoning: "signed", answer: "text" },
+          }),
+        ],
+      }),
+  },
+  {
+    // The turn's answer never comes: the request after the search's step fails to build.
+    name: "an untitled web search result, then retry",
+    enters: [
+      "an untitled web search result beside a client call",
+      "a retry after an untitled web search result",
+    ],
+    build: (generated) =>
+      chat(generated, {
+        wire: "anthropic",
+        thinking: true,
+        untitledSearch: true,
+        turns: [
+          turn({
+            steps: [step({ reasoning: "signed", calls: ["web_search", "bash"] })],
+            final: { reasoning: "signed", answer: "text" },
+            next: "resume",
+          }),
+        ],
+      }),
+  },
+  {
+    // The search's step is the turn's second, with text after its calls and a file it attached.
+    name: "an untitled web search result after a step, then a message",
+    enters: [
+      "an untitled web search result beside a client call",
+      "a message after an untitled web search result",
+    ],
+    build: (generated) =>
+      chat(generated, {
+        wire: "anthropic",
+        untitledSearch: true,
+        turns: [
+          turn({
+            steps: [
+              step(),
+              step({ textAfter: true, calls: ["web_search", "attach_file", "bash"] }),
+              step(),
+            ],
+            next: "message",
+          }),
+        ],
+      }),
+  },
+  {
+    name: "a Stop while the calls after an untitled web search result run, then resume",
+    enters: [
+      "a Stop while calls ran after an untitled web search result",
+      "a resume after a Stop while calls ran",
+    ],
+    build: (generated) =>
+      chat(generated, {
+        wire: "anthropic",
+        thinking: true,
+        untitledSearch: true,
+        stopInTools: true,
+        callsBeforeStop: 1,
+        turns: [
+          turn({
+            steps: [step({ reasoning: "signed", calls: ["web_search", "bash", "bash"] })],
+            end: "stop",
+            next: "resume",
           }),
         ],
       }),
@@ -3001,6 +3083,28 @@ oracleProperty({
         ),
     },
     {
+      // The client form with the results as streamed: the ciphertext main never sends.
+      name: "the retry after an untitled web search result keeps its ciphertext",
+      law: "the next request repeats the last one",
+      history: { constructed: "an untitled web search result, then retry" },
+      corrupt: (trace) =>
+        editSent(trace, 1, 0, (body) =>
+          replaceBlocks(
+            body,
+            (block) => block.type === "tool_result" && block.tool_use_id === "srvtoolu_t0s0",
+            (block) => ({
+              ...block,
+              content: JSON.stringify(
+                (JSON.parse(String(block.content)) as Body[]).map((result) => ({
+                  ...result,
+                  encryptedContent: "enc-page",
+                }))
+              ),
+            })
+          )
+        ),
+    },
+    {
       name: "the turn after a switch turn that left no reply row drops that turn's note",
       law: "the next request repeats the last one",
       history: { constructed: "exec answers, a plan turn fails before any output, then exec" },
@@ -3193,6 +3297,38 @@ oracleProperty({
               Object.fromEntries(Object.entries(block).filter(([key]) => key !== "is_error"))
           )
         ),
+    },
+    {
+      // What the turn would send if it went on: the next step, with the result as returned.
+      name: "the step after an untitled web search result goes out",
+      law: "a turn's steps only append",
+      difference: "sends a web search result the API rejects",
+      history: { constructed: "an untitled web search result, then retry" },
+      corrupt: (trace) =>
+        trace.map((observation) => {
+          if (observation.checkpoint !== "turn 0: sent" || !Array.isArray(observation.value))
+            return observation;
+          const [first] = observation.value as Body[];
+          const next = {
+            ...first,
+            messages: [
+              ...(first.messages as unknown[]),
+              {
+                role: "assistant",
+                content: [
+                  {
+                    type: "web_search_tool_result",
+                    tool_use_id: "srvtoolu_t0s0",
+                    content: [
+                      { type: "web_search_result", url: "https://example.com", title: null },
+                    ],
+                  },
+                ],
+              },
+            ],
+          };
+          return { ...observation, value: [first, next] };
+        }),
     },
   ],
 });
