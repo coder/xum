@@ -1951,10 +1951,14 @@ describe("AIService.streamMessage compaction boundary slicing", () => {
         ),
       });
       const turns: XumToolBridgeTurn[] = [];
+      const published: Array<Readonly<Record<string, Tool>>> = [];
       harness.service.turnRequestBuilderBindings.xumToolBridge = {
         forTurn: (turn) => {
           turns.push(turn);
-          return { openCall: () => Promise.resolve(null) };
+          return {
+            bash: { openCall: () => Promise.resolve(null) },
+            publishTools: (tools) => published.push(tools),
+          };
         },
       };
 
@@ -1972,7 +1976,7 @@ describe("AIService.streamMessage compaction boundary slicing", () => {
       if (on) {
         expect(turns[0].workspaceId).toBe(metadata.id);
         expect(turns[0].messageId).toBe(toolConfig?.hookTurn?.turnId ?? "");
-        expect(Object.keys(turns[0].turnTools())).toContain("file_read");
+        expect(published.map((tools) => Object.keys(tools))).toEqual([["file_read"]]);
       }
     }
   );

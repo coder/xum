@@ -9,15 +9,23 @@ export interface BridgeCall {
   /** The assistant message holding that bash call. */
   readonly messageId: string;
   /**
-   * The tools as built for the bash call's turn attempt, the set the model was sent. Read at
-   * request time: the attempt fills it in after the bash tool was created.
+   * The tools the workspace's latest turn attempt sent the model; the tools block never changes
+   * within a chat, so they are the set this call's turn got. Read at request time.
    */
   readonly turnTools: () => Readonly<Record<string, Tool>>;
   /** Aborts when the token is revoked, so an open bridge request stops with it. */
   readonly revoked: AbortSignal;
 }
 
-export type BridgeCallInput = Omit<BridgeCall, "revoked">;
+export type BridgeCallInput = Omit<BridgeCall, "turnTools" | "revoked">;
+
+/**
+ * A workspace's bridge from one revocation to the next. Its turns mint into it and publish their
+ * tools to it, so the workspace keeps one tool map alive however many tokens its bash calls hold.
+ */
+export interface BridgeGeneration {
+  tools: Readonly<Record<string, Tool>>;
+}
 
 interface Entry {
   readonly call: BridgeCall;
@@ -40,20 +48,32 @@ function digestOf(token: string): string {
 export class BridgeTokenRegistry {
   private readonly byDigest = new Map<string, Entry>();
   private readonly digestsByWorkspace = new Map<string, Set<string>>();
-  /** Bumped by every workspace revocation; a turn that saw an older value mints nothing. */
-  private readonly epochs = new Map<string, number>();
+  /** Revocation ends a generation: a turn that holds an ended one mints nothing. */
+  private readonly generations = new Map<string, BridgeGeneration>();
 
-  epochOf(workspaceId: string): number {
-    return this.epochs.get(workspaceId) ?? 0;
+  generationOf(workspaceId: string): BridgeGeneration {
+    let generation = this.generations.get(workspaceId);
+    if (generation === undefined) {
+      generation = { tools: {} };
+      this.generations.set(workspaceId, generation);
+    }
+    return generation;
   }
 
-  /** A new token, unless the workspace's tokens were revoked since `epoch` was read. */
-  mint(input: BridgeCallInput, epoch: number): { token: string; call: BridgeCall } | undefined {
-    if (this.epochOf(input.workspaceId) !== epoch) return undefined;
+  /** A new token, unless the workspace's tokens were revoked since `generation` was read. */
+  mint(
+    input: BridgeCallInput,
+    generation: BridgeGeneration
+  ): { token: string; call: BridgeCall } | undefined {
+    if (this.generations.get(input.workspaceId) !== generation) return undefined;
     const token = TOKEN_PREFIX + randomBytes(32).toString("base64url");
     const digest = digestOf(token);
     const revoke = new AbortController();
-    const call: BridgeCall = { ...input, revoked: revoke.signal };
+    const call: BridgeCall = {
+      ...input,
+      turnTools: () => generation.tools,
+      revoked: revoke.signal,
+    };
     this.byDigest.set(digest, { call, revoke, processIds: new Set() });
     let digests = this.digestsByWorkspace.get(input.workspaceId);
     if (digests === undefined) {
@@ -79,7 +99,7 @@ export class BridgeTokenRegistry {
   /** User Stop and workspace stop: every token of the workspace, and every later mint of a turn
    * that started before it. */
   revokeWorkspace(workspaceId: string): void {
-    this.epochs.set(workspaceId, this.epochOf(workspaceId) + 1);
+    this.generations.delete(workspaceId);
     for (const digest of [...(this.digestsByWorkspace.get(workspaceId) ?? [])]) {
       this.revokeDigest(digest);
     }
@@ -94,6 +114,7 @@ export class BridgeTokenRegistry {
 
   /** Shutdown: every token of the process. */
   revokeAll(): void {
+    this.generations.clear();
     for (const digest of [...this.byDigest.keys()]) this.revokeDigest(digest);
   }
 

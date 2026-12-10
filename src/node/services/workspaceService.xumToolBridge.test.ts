@@ -91,9 +91,7 @@ describe("WorkspaceService revokes xum tool bridge tokens", () => {
   });
 
   async function grant(workspaceId: string, toolCallId = "call"): Promise<BashCallBridgeGrant> {
-    const granted = await bridge
-      .forTurn({ workspaceId, messageId: "m", turnTools: () => ({}) })
-      .openCall(toolCallId);
+    const granted = await bridge.forTurn({ workspaceId, messageId: "m" }).bash.openCall(toolCallId);
     if (granted === null) throw new Error("expected a bridge grant");
     return granted;
   }

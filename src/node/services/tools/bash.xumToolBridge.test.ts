@@ -47,11 +47,7 @@ function setup(options: { bridge: boolean }) {
   config.backgroundProcessManager = manager;
   config.trusted = true;
   if (options.bridge) {
-    config.xumToolBridge = bridge.forTurn({
-      workspaceId,
-      messageId: "assistant-1",
-      turnTools: () => ({}),
-    });
+    config.xumToolBridge = bridge.forTurn({ workspaceId, messageId: "assistant-1" }).bash;
   }
   setHostEnv("XUM_SERVER_AUTH_TOKEN", HOST_TOKEN);
   setHostEnv("MUX_SERVER_AUTH_TOKEN", HOST_TOKEN);

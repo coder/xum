@@ -123,6 +123,7 @@ import type { RuntimeFactory } from "@/node/services/runtimeFactory/runtimeFacto
 import type { BashAiProxyService } from "@/node/services/bashAiProxy/bashAiProxyService";
 import type {
   BashCallBridge,
+  TurnBridge,
   XumToolBridgeService,
   XumToolBridgeTurn,
 } from "@/node/services/xumToolBridge/xumToolBridgeService";
@@ -1118,6 +1119,12 @@ export interface TurnRequestBuilderBindings extends OauthServiceBindings {
   xumToolBridge?: Pick<XumToolBridgeService, "forTurn">;
 }
 
+type AttemptXumToolBridge = Omit<TurnBridge, "bash"> & {
+  readonly bash: BashCallBridge | undefined;
+};
+
+const NO_XUM_TOOL_BRIDGE: AttemptXumToolBridge = { bash: undefined, publishTools: () => undefined };
+
 /**
  * The `xum tool` bridge of a turn attempt's bash calls: with the bash-only experiment on a local
  * or worktree runtime only. Other runtimes cannot reach a host loopback listener or run the
@@ -1127,12 +1134,12 @@ function xumToolBridgeOpener(
   bridge: TurnRequestBuilderBindings["xumToolBridge"],
   experimentEnabled: boolean,
   runtimeType: ReturnType<typeof getRuntimeType>
-): (turn: XumToolBridgeTurn) => BashCallBridge | undefined {
+): (turn: XumToolBridgeTurn) => AttemptXumToolBridge {
   const usable =
     experimentEnabled &&
     (runtimeType === "local" || runtimeType === "worktree") &&
     process.platform !== "win32";
-  return usable && bridge !== undefined ? (turn) => bridge.forTurn(turn) : () => undefined;
+  return usable && bridge !== undefined ? (turn) => bridge.forTurn(turn) : () => NO_XUM_TOOL_BRIDGE;
 }
 
 /**
@@ -3463,19 +3470,15 @@ export class TurnRequestBuilder {
             seed.effectiveThinkingLevel
           ).providerRequestMessages;
 
-        // The tools this attempt sends, which its bash calls' bridge requests resolve (set below,
-        // once assembly is final).
-        let bridgedTurnTools: Readonly<Record<string, Tool>> = {};
+        // Bridge requests resolve the tools this attempt sends (published below, once assembly
+        // is final).
+        const turnBridge = openXumToolBridge({ workspaceId, messageId: assistantMessageId });
         const getToolsStartedAt = this.hostClock.nowMs();
         const allTools = await getToolsForModel(
           seed.toolsModelString,
           {
             ...toolsForModelConfig,
-            xumToolBridge: openXumToolBridge({
-              workspaceId,
-              messageId: assistantMessageId,
-              turnTools: () => bridgedTurnTools,
-            }),
+            xumToolBridge: turnBridge.bash,
             hookTurn: { ...hookTurn },
             capabilityModelString: seed.capabilityModelString,
             // Per attempt: a fallback model that calls set_goal must price and
@@ -3670,7 +3673,7 @@ export class TurnRequestBuilder {
           tools: attemptTools,
           ptcEnabled,
         });
-        bridgedTurnTools = attemptTools;
+        turnBridge.publishTools(attemptTools);
 
         // The window section goes last, resolved from the rows being sent, so start() can
         // re-render it without rerunning assembly middleware or tool construction.

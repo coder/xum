@@ -12,6 +12,8 @@
  *   CLI process alive by itself.
  * - An operation gets an AbortSignal that fires when the CLI's connection closes (the CLI
  *   process died) or the token is revoked.
+ * - A token resolves the tools its workspace's latest turn attempt published, so a workspace keeps
+ *   one tool map alive, not one per bash call.
  */
 import * as http from "node:http";
 import type { AddressInfo } from "node:net";
@@ -20,7 +22,12 @@ import { XUM_TOOL_TOKEN_ENV, XUM_TOOL_URL_ENV } from "@/common/constants/xumTool
 import { getErrorMessage } from "@/common/utils/errors";
 import { log } from "@/node/services/log";
 import { ensureXumShim, type XumCliLaunch, type XumShim } from "./shim";
-import { BridgeTokenRegistry, type BridgeCall, type BridgeCallInput } from "./tokenRegistry";
+import {
+  BridgeTokenRegistry,
+  type BridgeCall,
+  type BridgeCallInput,
+  type BridgeGeneration,
+} from "./tokenRegistry";
 
 export type BridgeOp = (request: {
   call: BridgeCall;
@@ -59,7 +66,13 @@ export interface BashCallBridge {
 export interface XumToolBridgeTurn {
   workspaceId: string;
   messageId: string;
-  turnTools: () => Readonly<Record<string, Tool>>;
+}
+
+/** The bridge as one turn attempt sees it. */
+export interface TurnBridge {
+  readonly bash: BashCallBridge;
+  /** The tools the attempt sends the model; every live token of the workspace resolves them. */
+  readonly publishTools: (tools: Readonly<Record<string, Tool>>) => void;
 }
 
 export interface XumToolBridgeServiceOptions {
@@ -138,10 +151,15 @@ export class XumToolBridgeService {
     this.ops = new Map(Object.entries(options.ops ?? BRIDGE_OPS));
   }
 
-  forTurn(turn: XumToolBridgeTurn): BashCallBridge {
+  forTurn(turn: XumToolBridgeTurn): TurnBridge {
     // A Stop or archive revokes while the turn may still run bash calls: they get no token.
-    const epoch = this.tokens.epochOf(turn.workspaceId);
-    return { openCall: (toolCallId) => this.openCall({ ...turn, toolCallId }, epoch) };
+    const generation = this.tokens.generationOf(turn.workspaceId);
+    return {
+      bash: { openCall: (toolCallId) => this.openCall({ ...turn, toolCallId }, generation) },
+      publishTools: (tools) => {
+        generation.tools = tools;
+      },
+    };
   }
 
   revokeWorkspace(workspaceId: string): void {
@@ -166,7 +184,7 @@ export class XumToolBridgeService {
 
   private async openCall(
     input: BridgeCallInput,
-    epoch: number
+    generation: BridgeGeneration
   ): Promise<BashCallBridgeGrant | null> {
     const launch = this.options.cliLaunch;
     if (this.stopped || launch === null) return null;
@@ -182,7 +200,7 @@ export class XumToolBridgeService {
       });
       return null;
     }
-    const minted = this.stopped ? undefined : this.tokens.mint(input, epoch);
+    const minted = this.stopped ? undefined : this.tokens.mint(input, generation);
     if (minted === undefined) return null;
     const { token } = minted;
     return {
