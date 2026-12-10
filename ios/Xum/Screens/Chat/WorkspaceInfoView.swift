@@ -459,7 +459,9 @@ private struct StatsTab: View {
         if let onOpenSideChat, !rows.isEmpty {
             InfoSection(title: "Side chats") {
                 ForEach(Array(rows.enumerated()), id: \.element.id) { i, row in
-                    if i > 0 { Divider().overlay(XumColor.border).padding(.leading, 44) }
+                    // Row dividers sit on the card's raised fill, where the plain border token all but
+                    // vanishes in dark theme; the secondary border keeps them visible.
+                    if i > 0 { Divider().overlay(XumColor.borderSecondary).padding(.leading, 44) }
                     SideChatRow(row: row, onOpen: { onOpenSideChat(row.workspace) }) {
                         Task {
                             do { try await model.closeSideChat(row.workspace) } catch {

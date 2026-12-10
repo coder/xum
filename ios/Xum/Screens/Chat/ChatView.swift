@@ -585,7 +585,8 @@ struct ChatView: View {
                     .accessibilityHint("Dismisses the notice")
             }
             if let notice = store.commandNotice {
-                banner(notice.text, style: .success, icon: "checkmark.circle")
+                banner(notice.text, style: notice.kind == .success ? .success : .info,
+                       icon: notice.kind == .success ? "checkmark.circle" : "info.circle")
                     .onTapGesture { store.dismissNotice(notice.id) }
                     .task(id: notice.id) {
                         try? await Task.sleep(for: .seconds(4))
@@ -1105,7 +1106,9 @@ struct ChatView: View {
                 let fileRows = fileCompletions.suggestions(for: fileScope, token: fileToken, server: model.servers.currentID)
                 let inlineToken = fileToken == nil && pickedInline != text ? caret.flatMap { InlineSkills.token(in: text, cursor: $0) } : nil
                 let inlineRows = inlineToken.map { InlineSkills.suggestions($0.partial, skills: store.skills) } ?? []
-                let slash = fileToken == nil && inlineToken == nil && pickedSlash != text
+                // The Clear alert is modal: while it is up the field is not interactive, and the web's
+                // confirm modal covers its list in the same window, so the suggestions wait.
+                let slash = fileToken == nil && inlineToken == nil && pickedSlash != text && confirmingClear == nil
                     ? SlashCommands.suggestions(text, skills: store.skills, plugins: store.pluginCommands, experiments: experiments) : []
                 Composer(
                     text: Binding(get: { store.draft.text }, set: { store.draft.setText($0) }),
@@ -1638,9 +1641,14 @@ struct ChatView: View {
 
     private func sideChatClosed() {
         guard let opened = sideChat else { return }
+        closeSideChatSheet(opened)
+        Task { await model.discardSideChat(opened.workspace, on: opened.list) }
+    }
+
+    /// The sheet goes away and the chat comes back.
+    private func closeSideChatSheet(_ opened: OpenSideChat) {
         sideChat = nil
         if model.visibleChatId == opened.workspace.id || model.visibleChatId == nil { model.visibleChatId = workspaceId }
-        Task { await model.discardSideChat(opened.workspace, on: opened.list) }
     }
 
     /// Closed elsewhere (the web closed its tab, or the main chat was archived): say so, as the
@@ -1648,8 +1656,16 @@ struct ChatView: View {
     private func sideChatGone() {
         guard let opened = sideChat else { return }
         let closedElsewhere = model.list === opened.list
-        sideChatClosed()
-        if closedElsewhere { store?.notice("The side chat was closed elsewhere.") }
+        closeSideChatSheet(opened)
+        if closedElsewhere {
+            // The server already dropped it: close the local traces and say so, but send no
+            // second forced remove for a side chat that is no longer there.
+            model.sideChatDropped(opened.workspace, on: opened.list)
+            store?.notice("The side chat was closed elsewhere.", kind: .info)
+        } else {
+            // A server switch took the sheet along: the side chat still lives on its own server.
+            Task { await model.discardSideChat(opened.workspace, on: opened.list) }
+        }
     }
 
     // MARK: - Toolbar

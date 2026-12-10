@@ -834,14 +834,21 @@ final class AppModel {
         try? await closeSideChat(w, on: list)
     }
 
-    /// The side chat tab's close on the web: throws the server's refusal, which the caller shows.
-    func closeSideChat(_ w: Workspace, on list: WorkspaceListStore? = nil) async throws {
+    /// The side chat left the list on its own (closed elsewhere): the server already dropped it,
+    /// so only the local traces close and no second forced remove goes out.
+    func sideChatDropped(_ w: Workspace, on list: WorkspaceListStore? = nil) {
         guard let list = list ?? self.list else { return }
         if self.list === list {
             chatOrder.removeAll { $0 == w.id }
             chatStores.removeValue(forKey: w.id)?.close()
         }
         ComposerChoiceMemory.picks[w.id] = nil
+    }
+
+    /// The side chat tab's close on the web: throws the server's refusal, which the caller shows.
+    func closeSideChat(_ w: Workspace, on list: WorkspaceListStore? = nil) async throws {
+        guard let list = list ?? self.list else { return }
+        sideChatDropped(w, on: list)
         let result = try await list.actions.remove(w.id, .init(force: true))
         guard result.success else { throw APIError.rejected(result.error ?? "The server kept the side chat.") }
         await list.refresh()

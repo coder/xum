@@ -165,5 +165,27 @@ struct SlashCommandsTests {
         #expect(server.bodies("workspace/truncateHistory") == [["workspaceId": "ws", "percentage": 1]])
         #expect(store.draft.text == "")
         #expect(store.commandNotice?.text == "Chat history cleared")
+        #expect(store.commandNotice?.kind == .success)
+    }
+
+    /// An informational notice (a side chat closed elsewhere) is not a command result: it renders
+    /// as info and leaves the error a failed command left.
+    @Test func anInfoNoticeKeepsTheErrorASuccessNoticeWouldClear() async throws {
+        let server = FakeServer()
+        let store = ChatStore(workspaceId: "ws", client: APIClient(baseURL: URL(string: "http://127.0.0.1:1")!, token: "t"),
+                              call: { try await server.call($0, $1) })
+        server.failures["workspace/truncateHistory"] = APIError.rejected("busy")
+        store.apply(["type": "caught-up", "workspaceId": "ws"])
+        store.draft.setText("/clear")
+        await store.clear(soft: false, typed: "/clear")
+        #expect(store.lastError != nil)
+
+        store.notice("The side chat was closed elsewhere.", kind: .info)
+        #expect(store.commandNotice?.kind == .info)
+        #expect(store.lastError != nil)
+
+        store.notice("Model changed to sonnet")
+        #expect(store.commandNotice?.kind == .success)
+        #expect(store.lastError == nil)
     }
 }
