@@ -376,12 +376,14 @@ describe("fast mode service tier", () => {
     // Without a pick, the chat inherits the current provider's default.
     expect(resolveChatServiceTier("openai", undefined, providersConfig)).toBe("flex");
     expect(resolveChatServiceTier("xai", undefined, providersConfig)).toBe("default");
-    expect(resolveChatServiceTier("anthropic", undefined, providersConfig)).toBe("priority");
-    expect(resolveChatServiceTier("anthropic", undefined, {})).toBeUndefined();
+    // Anthropic has none: its provider-wide speed reached every endpoint and background call.
+    expect(resolveChatServiceTier("anthropic", undefined, providersConfig)).toBeUndefined();
   });
 
   test("a Settings default picked at launch offers Fast and shows only its own pick", () => {
-    const providersConfig: ProvidersConfigMap = { anthropic: { ...OPENAI_CONFIG, speed: "fast" } };
+    const providersConfig: ProvidersConfigMap = {
+      openai: { ...OPENAI_CONFIG, serviceTier: "priority" },
+    };
     const deferred = { fastModeProvider: null, deferred: true, providersConfig };
     // No provider default leaks in: unset reads as off, so toggling it on stores Fast.
     expect(resolveFastModeToggle({ ...deferred, serviceTier: undefined })).toEqual({
@@ -394,7 +396,7 @@ describe("fast mode service tier", () => {
     // A known model on a Fast route still inherits its provider's default.
     expect(
       resolveFastModeToggle({
-        fastModeProvider: "anthropic",
+        fastModeProvider: "openai",
         deferred: false,
         serviceTier: undefined,
         providersConfig,
@@ -412,8 +414,10 @@ describe("fast mode service tier", () => {
   });
 
   test("turning an inherited Fast default off pins Standard on the chat", () => {
-    const providersConfig: ProvidersConfigMap = { anthropic: { ...OPENAI_CONFIG, speed: "fast" } };
-    const inherited = resolveChatServiceTier("anthropic", undefined, providersConfig);
+    const providersConfig: ProvidersConfigMap = {
+      openai: { ...OPENAI_CONFIG, serviceTier: "priority" },
+    };
+    const inherited = resolveChatServiceTier("openai", undefined, providersConfig);
     expect(toggleServiceTier(inherited, "priority")).toBe("default");
     expect(toggleServiceTier(undefined, "priority")).toBe("priority");
     expect(toggleServiceTier("ultrafast", "priority")).toBe("priority");

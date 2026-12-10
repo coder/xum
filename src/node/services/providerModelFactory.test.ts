@@ -3236,19 +3236,27 @@ describe("ProviderModelFactory Anthropic Fast mode", () => {
     new Headers(call.init.headers).get("anthropic-beta") ?? "";
 
   it("pins speed=fast and the beta header for supported direct models", async () => {
-    const call = await sendOnce({ speed: "fast" }, "anthropic:claude-opus-5-5");
+    const call = await sendOnce({}, "anthropic:claude-opus-5-5", "priority");
     expect(parseSentBody(call)).toMatchObject({ speed: "fast" });
     expect(betaHeader(call)).toContain("fast-mode-2026-02-01");
   });
 
   it.each([
-    ["unsupported model", { speed: "fast" }, "anthropic:claude-opus-4-7"],
+    ["unsupported model", {}, "anthropic:claude-opus-4-7", "priority"],
     // Anthropic removes Fast mode from Opus 4.8 on 2026-11-30 and then rejects it.
-    ["Opus 4.8", { speed: "fast" }, "anthropic:claude-opus-4-8"],
-    ["ZDR beta opt-out", { speed: "fast", disableBetaFeatures: true }, "anthropic:claude-opus-5-5"],
-    ["preference unset", {}, "anthropic:claude-opus-5-5"],
-  ] as const)("omits speed for %s", async (_label, anthropicConfig, modelString) => {
-    const call = await sendOnce(anthropicConfig, modelString);
+    ["Opus 4.8", {}, "anthropic:claude-opus-4-8", "priority"],
+    ["ZDR beta opt-out", { disableBetaFeatures: true }, "anthropic:claude-opus-5-5", "priority"],
+    ["no pick", {}, "anthropic:claude-opus-5-5", undefined],
+    // The provider-wide default reached every endpoint and background call (titles, helpers),
+    // which an endpoint without Fast mode then rejected, so only a pick turns Fast on.
+    [
+      "a provider-wide speed without a pick",
+      { speed: "fast" },
+      "anthropic:claude-opus-5-5",
+      undefined,
+    ],
+  ] as const)("omits speed for %s", async (_label, anthropicConfig, modelString, chatTier) => {
+    const call = await sendOnce(anthropicConfig, modelString, chatTier);
     expect(parseSentBody(call)).not.toHaveProperty("speed");
     expect(betaHeader(call)).not.toContain("fast-mode-2026-02-01");
   });
@@ -3258,8 +3266,9 @@ describe("ProviderModelFactory Anthropic Fast mode", () => {
   // request, and the response's usage.speed bills what actually ran.
   it("sends speed to whatever endpoint the Anthropic base URL names", async () => {
     const call = await sendOnce(
-      { speed: "fast", baseUrl: "https://llm-proxy.example.com/anthropic" },
-      "anthropic:claude-opus-5-5"
+      { baseUrl: "https://llm-proxy.example.com/anthropic" },
+      "anthropic:claude-opus-5-5",
+      "priority"
     );
     expect(call.url).toStartWith("https://llm-proxy.example.com/anthropic");
     expect(parseSentBody(call)).toMatchObject({ speed: "fast" });
@@ -3292,7 +3301,7 @@ describe("ProviderModelFactory Anthropic Fast mode", () => {
   });
 
   // Speed is the chat's choice, like reasoning: it follows the chat across models.
-  it("lets the chat's speed pick override the provider preference", async () => {
+  it("follows the chat's speed pick, whatever the provider config holds", async () => {
     const fast = await sendOnce({}, "anthropic:claude-opus-5-5", "priority");
     expect(parseSentBody(fast)).toMatchObject({ speed: "fast" });
     expect(betaHeader(fast)).toContain("fast-mode-2026-02-01");

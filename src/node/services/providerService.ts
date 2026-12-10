@@ -172,7 +172,8 @@ function anthropicConfigInfo(config: {
   if (config.cacheKeepWarm === false) {
     info.cacheKeepWarm = false;
   }
-  // Fast mode preference: only "fast" changes requests.
+  // The provider-wide Fast mode preference: still shown, but no request reads it any more
+  // (Fast mode is a chat's, task's or sub-agent's pick; see resolveAnthropicFastMode).
   if (config.speed === "fast") {
     info.speed = "fast";
   }

@@ -2902,9 +2902,10 @@ describe("AIService.streamMessage compaction boundary slicing", () => {
 
   // Anthropic limits Fast mode to some models (Opus 5 needs a waitlist) and rejects `speed: "fast"`
   // elsewhere, so a refusal fallback must not inherit the refused model's Fast pick.
+  // Only a pick turns Fast on (the provider-wide speed is no longer read; see
+  // providerModelFactory.test.ts), so the chat's pick is the one case.
   it.each([
     { pick: "the chat's Fast pick", chatTier: "priority" as const, providerSpeed: undefined },
-    { pick: "the provider's Fast preference", chatTier: undefined, providerSpeed: "fast" as const },
   ])("a refusal fallback never sends Anthropic Fast mode ($pick)", async (c) => {
     using xumHome = new DisposableTempDir("ai-service-fallback-no-fast");
     const sourceModel = KNOWN_MODELS.FABLE.id;

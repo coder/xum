@@ -48,7 +48,8 @@ enum FastMode {
     static func shownTier(_ chatTier: String?, provider: Provider, providers: JSONValue?) -> String? {
         if let chatTier { return chatTier }
         let config = providers?[provider.rawValue]
-        if provider == .anthropic { return config?["speed"]?.string == "fast" ? "priority" : nil }
+        // Anthropic has no provider default: its provider-wide `speed` is no longer read.
+        if provider == .anthropic { return nil }
         return config?["serviceTier"]?.string
     }
 

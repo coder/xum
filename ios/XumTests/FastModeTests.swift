@@ -101,9 +101,8 @@ struct FastModeTests {
         // resolveChatServiceTier: the chat's own pick wins; a provider default fills the rest.
         #expect(FastMode.shownTier("ultrafast", provider: .openai, providers: ["openai": ["serviceTier": "priority"]]) == "ultrafast")
         #expect(FastMode.shownTier(nil, provider: .openai, providers: ["openai": ["serviceTier": "ultrafast"]]) == "ultrafast")
-        // Anthropic's speed preference is the provider-agnostic Fast tier.
-        #expect(FastMode.shownTier(nil, provider: .anthropic, providers: ["anthropic": ["speed": "fast"]]) == "priority")
-        #expect(FastMode.shownTier(nil, provider: .anthropic, providers: ["anthropic": ["speed": "standard"]]) == nil)
+        // Anthropic has no provider default: its provider-wide speed is no longer read.
+        #expect(FastMode.shownTier(nil, provider: .anthropic, providers: ["anthropic": ["speed": "fast"]]) == nil)
         // Every other provider inherits its own shared tier preference, xAI's included.
         #expect(FastMode.shownTier(nil, provider: .xai, providers: ["xai": ["serviceTier": "priority"]]) == "priority")
         #expect(FastMode.shownTier("default", provider: .openai, providers: ["openai": ["serviceTier": "ultrafast"]]) == "default")

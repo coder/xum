@@ -450,7 +450,7 @@ const taskToolBaseShape = {
     .enum(TASK_TOOL_SPEEDS)
     .nullish()
     .describe(
-      'Speed override; a model slug ending in "-fast" also asks for fast. Fast costs about 2x and is ignored on models without it; an endpoint that rejects it fails the task, so relaunch with "standard". Only when the user or an invoked skill asks; default inherits Settings, then yours. Stays pinned when reawakened.'
+      'Speed override; a model slug ending in "-fast" also asks for fast. Fast costs about 2x; ignored on models without it. If an endpoint rejects it, relaunch "standard". Only when the user or an invoked skill asks; default inherits Settings, then yours. Stays pinned when reawakened.'
     ),
 };
 

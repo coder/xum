@@ -50,7 +50,8 @@ export function setWorkspaceServiceTier(
 /**
  * Speed belongs to the chat, like its reasoning level: the chat's own pick drives Fast mode
  * for every provider, so switching the chat's model keeps its speed instead of adopting the
- * new provider's setting. Only a chat without a pick inherits that provider's default.
+ * new provider's setting. Only a chat without a pick inherits that provider's default, and
+ * Anthropic has none: its provider-wide `speed` is no longer read (see resolveAnthropicFastMode).
  * "priority" is the provider-agnostic Fast choice; the backend maps it to Anthropic `speed`.
  */
 export function resolveChatServiceTier(
@@ -60,7 +61,7 @@ export function resolveChatServiceTier(
 ): ServiceTier | undefined {
   if (chatServiceTier != null) return chatServiceTier;
   const providerConfig = providersConfig?.[provider];
-  if (provider === "anthropic") return providerConfig?.speed === "fast" ? "priority" : undefined;
+  if (provider === "anthropic") return undefined;
   return providerConfig?.serviceTier;
 }
 

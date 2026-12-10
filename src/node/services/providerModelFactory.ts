@@ -382,19 +382,19 @@ function readChatServiceTier(
 }
 
 /**
- * Anthropic `speed` for a model that supports Fast mode: pinned from the chat's pick (else the
- * provider preference), and like the OpenAI tier, a mid-turn pick applies to the next call.
- * None when the caller opts out (refusal-fallback hops): see CreateModelOptions.
+ * Anthropic `speed` for a model that supports Fast mode: pinned from the pick of the chat, task or
+ * sub-agent, and like the OpenAI tier, a mid-turn pick applies to the next call. Without a pick
+ * there is no Fast: the old provider-wide `anthropic.speed` default reached every route and
+ * background call (titles, helpers), which an endpoint without Fast mode then rejected, so it is
+ * no longer read. None when the caller opts out (refusal-fallback hops): see CreateModelOptions.
  */
 function resolveAnthropicFastMode(
   chatServiceTier: ServiceTier | undefined,
-  providerSpeed: unknown,
   opts: Pick<CreateModelOptions, "getServiceTierOverride" | "withoutAnthropicFastMode"> | undefined
 ): { defaults: { speed?: "fast" }; liveOverrides?: () => { speed?: "fast" } } | undefined {
   if (opts?.withoutAnthropicFastMode === true) return undefined;
   const getServiceTierOverride = opts?.getServiceTierOverride;
-  const pinned =
-    chatServiceTier != null ? chatServiceTier === "priority" : providerSpeed === "fast";
+  const pinned = chatServiceTier === "priority";
   if (getServiceTierOverride == null) return pinned ? { defaults: { speed: "fast" } } : undefined;
   return {
     defaults: pinned ? { speed: "fast" } : {},
@@ -2389,7 +2389,7 @@ export class ProviderModelFactory {
             providersConfig: self.providerService.getConfig(providersConfig),
           });
         anthropicFastMode = anthropicFastModeSupported
-          ? resolveAnthropicFastMode(chatServiceTier, providersConfig.anthropic?.speed, opts)
+          ? resolveAnthropicFastMode(chatServiceTier, opts)
           : undefined;
 
         // OpenAI-specific: merge global store setting into muxProviderOptions.
