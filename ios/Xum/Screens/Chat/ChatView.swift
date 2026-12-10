@@ -1151,7 +1151,7 @@ struct ChatView: View {
                     agent: Binding(get: { agent }, set: { if $0 != agent { applySettings(for: $0); rememberPick() } }),
                     // A concrete pick ends Auto for its dimension, as the web composer's pick does.
                     modelId: Binding(get: { modelId }, set: { pickedModel = $0; selection.autoModel = false; rememberPick(); ComposerChoiceMemory.picks[workspaceId]?.modelPicked = true }),
-                    thinking: Binding(get: { effectiveThinking }, set: { thinking = $0; selection.autoThinking = false; rememberPick(); ComposerChoiceMemory.picks[workspaceId]?.thinkingPicked = true }),
+                    thinking: Binding(get: { effectiveThinking }, set: { thinking = $0; selection.autoThinking = false; rememberPick() }),
                     agents: store.agents,
                     // The Auto row turns Auto back on and keeps the current model as the fallback.
                     autoRouting: autoRoutingOn,
@@ -1183,7 +1183,11 @@ struct ChatView: View {
                     onPickPro: proRows.available ? { pickPro() } : nil,
                     // The web chip's proModeActive also requires the route's availability, so a
                     // retained pro preference on a route that cannot send it shows no badge.
-                    proActive: proRows.available && proRows.shownMode == "pro"
+                    proActive: proRows.available && proRows.shownMode == "pro",
+                    // A deliberate thinking tap marks the pick even when the level stays; the clamp
+                    // a model row applies is not a pick (web setThinkingLevel, ThinkingContext.tsx:90,
+                    // vs setWorkspaceModelWithOrigin, modelChange.ts:96, which marks only model).
+                    onPickThinking: { rememberPick(); ComposerChoiceMemory.picks[workspaceId]?.thinkingPicked = true }
                 )
                 .task(id: FileCompletionTaskKey(server: model.servers.currentID, scope: fileScope, token: fileToken)) {
                     fileCompletions.setClient(model.servers.currentClient)

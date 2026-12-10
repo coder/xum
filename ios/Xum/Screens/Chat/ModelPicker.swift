@@ -1,8 +1,8 @@
 import SwiftUI
 
 /// The composer's model popover (docs/02 §5.2), after the Coder app's picker: search, the server's
-/// models in its order with a checkmark on the current one, and Thinking pinned below. A pick keeps
-/// it open so Thinking can follow the new model.
+/// models in its order with a checkmark on the current one, and Thinking pinned below. A concrete
+/// pick closes it, as the web's picker does (ModelSelector.tsx:340-343).
 struct ModelPicker: View {
     @Binding var modelId: String
     @Binding var thinking: ThinkingLevel
@@ -15,6 +15,9 @@ struct ModelPicker: View {
     /// Auto routing is active for the model dimension: the Auto row is marked selected.
     var autoActive: Bool = false
     var onPickAuto: (() -> Void)? = nil
+    /// Called after a concrete model pick: the composer closes its popover, as the web's
+    /// handleSelectModel does (ModelSelector.tsx:340-343 onChange + handleCancel).
+    var onPickModel: (() -> Void)? = nil
 
     /// Nil hides the speed rows: this model's route cannot send a premium tier.
     var onPickSpeed: ((String) -> Void)? = nil
@@ -27,6 +30,8 @@ struct ModelPicker: View {
     var onPickPro: (() -> Void)? = nil
     /// Whether the chat's reasoning mode is Pro: the row marks it.
     var proActive = false
+    /// A deliberate thinking tap marks the chat's thinking pick (issue #8502 item 4).
+    var onPickThinking: (() -> Void)? = nil
 
     @State private var query = ""
     @State private var showAll = false
@@ -60,12 +65,14 @@ struct ModelPicker: View {
     }
 
     /// A model row tap: the model pick rides the send (the chat's setter marks model intent), but
-    /// an unchanged thinking clamp must not reach the thinking setter, whose write marks thinking
-    /// intent too (web's setWorkspaceModelWithOrigin marks only model intent).
+    /// the clamp is not a deliberate thinking pick (web's setWorkspaceModelWithOrigin,
+    /// modelChange.ts:86-101, marks only model intent) and the popover closes like the web's
+    /// handleSelectModel (ModelSelector.tsx:340-343).
     func pickModel(_ id: String) {
         modelId = id
         let clamped = ThinkingPolicy.clamp(thinking, for: id)
         if clamped != thinking { thinking = clamped }
+        onPickModel?()
     }
 
     var body: some View {
@@ -87,7 +94,7 @@ struct ModelPicker: View {
                 }
             }
             VStack(spacing: 0) {
-                ThinkingControl(modelId: modelId, thinking: $thinking)
+                ThinkingControl(modelId: modelId, thinking: $thinking, onPick: onPickThinking)
                 if let onPickPro {
                     ProControl(active: proActive, onPick: onPickPro)
                 }
@@ -218,9 +225,18 @@ struct ModelPicker: View {
 struct ThinkingControl: View {
     let modelId: String
     @Binding var thinking: ThinkingLevel
+    /// A deliberate tap (slider or segmented picker) marks the thinking pick even when the level
+    /// did not change, as the web's setThinkingLevel does (ThinkingContext.tsx:86-96); the
+    /// automatic clamp a model row applies must not reach this.
+    var onPick: (() -> Void)? = nil
 
     private var allowed: [ThinkingLevel] { ThinkingPolicy.allowedLevels(for: modelId) }
     private var level: ThinkingLevel { ThinkingPolicy.clamp(thinking, for: modelId) }
+
+    func pick(_ next: ThinkingLevel) {
+        onPick?()
+        if next != level { thinking = next }
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -234,8 +250,7 @@ struct ThinkingControl: View {
                     Slider(value: Binding(
                         get: { Double(allowed.firstIndex(of: level) ?? 0) },
                         set: { value in
-                            let next = allowed[min(max(Int(value.rounded()), 0), allowed.count - 1)]
-                            if next != level { thinking = next }
+                            pick(allowed[min(max(Int(value.rounded()), 0), allowed.count - 1)])
                         }
                     ), in: 0...Double(allowed.count - 1), step: 1)
                     .tint(XumColor.contentPrimary)
@@ -245,7 +260,7 @@ struct ThinkingControl: View {
                         .frame(minWidth: 64, alignment: .trailing)
                 }
             } else if allowed.count > 1 {
-                Picker("Thinking", selection: Binding(get: { level }, set: { thinking = $0 })) {
+                Picker("Thinking", selection: Binding(get: { level }, set: { pick($0) })) {
                     ForEach(allowed, id: \.self) { Text($0.shortLabel).tag($0) }
                 }
                 .pickerStyle(.segmented)

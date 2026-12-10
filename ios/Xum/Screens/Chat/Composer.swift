@@ -59,6 +59,9 @@ struct Composer: View {
     /// Nil hides the model popover's Pro row (this model's route cannot send Pro).
     var onPickPro: (() -> Void)? = nil
     var proActive = false
+    /// A deliberate thinking tap (picker slider or segments) marks the chat's thinking pick;
+    /// the clamp a model row applies is not a pick (issue #8502 item 4).
+    var onPickThinking: (() -> Void)? = nil
 
     @Environment(AppModel.self) private var app
     @Environment(\.horizontalSizeClass) private var sizeClass
@@ -105,13 +108,15 @@ struct Composer: View {
             } else {
                 field
                 // The model name reads in full whenever the row has room for it; only a row too
-                // narrow for the whole name truncates it.
-                // The level's word goes before the name truncates.
+                // narrow for the whole name truncates it. The web keeps the thinking label
+                // visible at every width (ThinkingSelector.tsx:245+252, a shrink-0 trigger with
+                // a min-w-[3ch] label) and truncates the model label first
+                // (ModelSelector.tsx:442), so a truncated name with the level shown comes
+                // before any variant that drops the level (issue #8502).
                 ViewThatFits(in: .horizontal) {
-                    controlBar(fullModelName: true, tight: false, showsLevel: true)
-                    controlBar(fullModelName: true, tight: true, showsLevel: true)
-                    controlBar(fullModelName: true, tight: true, showsLevel: false)
-                    controlBar(fullModelName: false, tight: true, showsLevel: false)
+                    ForEach(Array(Self.chipLadder.enumerated()), id: \.offset) { _, variant in
+                        controlBar(fullModelName: variant.full, tight: variant.tight, showsLevel: variant.showsLevel)
+                    }
                 }
                 // The control bar reaches 8 pt into the composer's leading padding (the package's
                 // `.k-c2-bar { margin-left: -8px }`), which keeps "Opus 5.5" whole at 393 pt.
@@ -218,6 +223,22 @@ struct Composer: View {
         .accessibilityLabel("Agent: \(agents?.first { $0.id == agent }?.name ?? AgentOption.label(agent))")
     }
 
+    /// The control-bar variants ViewThatFits walks, widest first: the model name truncates before
+    /// the thinking level is dropped (issue #8502; web ThinkingSelector.tsx:245+252 keeps the
+    /// thinking label visible at every width, ModelSelector.tsx:442 truncates the model label).
+    struct ChipVariant: Equatable, Hashable {
+        let full: Bool
+        let tight: Bool
+        let showsLevel: Bool
+    }
+
+    static let chipLadder: [ChipVariant] = [
+        .init(full: true, tight: false, showsLevel: true),
+        .init(full: true, tight: true, showsLevel: true),
+        .init(full: false, tight: true, showsLevel: true),
+        .init(full: false, tight: true, showsLevel: false),
+    ]
+
     /// `tight` narrows the gaps and chip padding first, so the model name truncates last.
     private func controlBar(fullModelName: Bool, tight: Bool, showsLevel: Bool) -> some View {
         HStack(spacing: tight ? ComposerMetrics.spacing - 2 : ComposerMetrics.spacing) {
@@ -269,8 +290,9 @@ struct Composer: View {
                             onPickAuto?()
                             showModels = false
                         },
+                        onPickModel: { showModels = false },
                         onPickSpeed: onPickSpeed, ultrafast: ultrafast, shownTier: shownTier,
-                        onPickPro: onPickPro, proActive: proActive)
+                        onPickPro: onPickPro, proActive: proActive, onPickThinking: onPickThinking)
                 .presentationCompactAdaptation(.popover)
         }
     }
