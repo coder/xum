@@ -10,16 +10,28 @@ afterEach(() => {
   for (const dir of dirs.splice(0)) dir[Symbol.dispose]();
 });
 
+/** A Xum root: its sessions folder holds the given workspaces. */
+async function xumRoot(name: string, workspaceIds: readonly string[]) {
+  const root = new DisposableTempDir(name);
+  dirs.push(root);
+  const sessionsDir = path.join(root.path, "sessions");
+  for (const ws of workspaceIds) await fs.mkdir(path.join(sessionsDir, ws), { recursive: true });
+  const openCallsDir = path.join(root.path, "bridge-open-calls");
+  return {
+    sessionDir: (ws: string) => path.join(sessionsDir, ws),
+    /** A log writer, as each Xum process makes its own. */
+    sideLog: () => new BridgeCallLog({ sessionsDir, openCallsDir }),
+  };
+}
+
 function key(workspaceId: string, callId: string, toolName: string): BridgeCallKey {
   return { workspaceId, callId, messageId: "msg", parentToolCallId: "bash", toolName };
 }
 
 describe("a restart ends the blocking calls left open", () => {
   test("stops their tasks, interrupts their runs, closes them and wakes each workspace once", async () => {
-    const root = new DisposableTempDir("bridge-restart");
-    dirs.push(root);
-    for (const ws of ["ws-1", "ws-2"]) await fs.mkdir(path.join(root.path, ws));
-    const sideLog = new BridgeCallLog(root.path);
+    const root = await xumRoot("bridge-restart", ["ws-1", "ws-2"]);
+    const sideLog = root.sideLog();
     // ws-1: a task and a workflow run still open, and a task call that ended before the restart.
     await sideLog.start(key("ws-1", "c1", "task"), { title: "Review" }, null);
     await sideLog.spawned(
@@ -64,7 +76,7 @@ describe("a restart ends the blocking calls left open", () => {
     expect(notices.get("ws-1")).toContain("background call `xum tool task Review`");
     expect(notices.get("ws-1")).toContain("was ended by a Xum restart. It stopped task t1.");
     expect(await sideLog.listOpenCalls()).toEqual([]);
-    const ended = await readBridgeCalls(path.join(root.path, "ws-1"));
+    const ended = await readBridgeCalls(root.sessionDir("ws-1"));
     expect(ended.map((call) => [call.callId, call.result?.ok])).toEqual([
       ["c1", false],
       ["c2", false],
@@ -84,10 +96,8 @@ describe("a restart ends the blocking calls left open", () => {
   });
 
   test("a call the shutdown ended is only told: its work stopped and its end row exists", async () => {
-    const root = new DisposableTempDir("bridge-restart-shutdown");
-    dirs.push(root);
-    await fs.mkdir(path.join(root.path, "ws-1"));
-    const sideLog = new BridgeCallLog(root.path);
+    const root = await xumRoot("bridge-restart-shutdown", ["ws-1"]);
+    const sideLog = root.sideLog();
     await sideLog.start(key("ws-1", "c1", "task"), { title: "Review" }, null);
     await sideLog.spawned(
       key("ws-1", "c1", "task"),
@@ -105,7 +115,7 @@ describe("a restart ends the blocking calls left open", () => {
 
     // The next start: a new process with a new log writer.
     const notices = await endBridgeCallsLeftOpen({
-      sideLog: new BridgeCallLog(root.path),
+      sideLog: root.sideLog(),
       stopTask: (_ws, taskId) => {
         stopped.push(taskId);
         return Promise.resolve();
@@ -115,8 +125,8 @@ describe("a restart ends the blocking calls left open", () => {
 
     expect(stopped).toEqual([]);
     expect(notices.get("ws-1")).toContain("`xum tool task Review`");
-    const [call] = await readBridgeCalls(path.join(root.path, "ws-1"));
+    const [call] = await readBridgeCalls(root.sessionDir("ws-1"));
     expect(call?.result?.output).toEqual({ error: "Interrupted" });
-    expect(await new BridgeCallLog(root.path).listOpenCalls()).toEqual([]);
+    expect(await root.sideLog().listOpenCalls()).toEqual([]);
   });
 });

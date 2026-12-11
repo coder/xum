@@ -74,6 +74,7 @@ import {
   type StoreTags,
 } from "@/node/services/di/tags";
 import { makeEvaluationService } from "@/node/services/evaluation/evaluationService";
+import { BRIDGE_OPEN_CALLS_DIR } from "@/node/services/xumToolBridge/bridgeCallLog";
 import { resolveXumCliLaunch } from "@/node/services/xumToolBridge/shim";
 import { XumToolBridgeService } from "@/node/services/xumToolBridge/xumToolBridgeService";
 import { ExtensionMetadataService } from "@/node/services/ExtensionMetadataService";
@@ -265,7 +266,10 @@ export const XumToolBridgeLive = Layer.effect(
     (config) =>
       new XumToolBridgeService({
         xumHome: getXumHome(),
-        sessionsDir: config.sessionsDir,
+        sideLog: {
+          sessionsDir: config.sessionsDir,
+          openCallsDir: path.join(config.rootDir, BRIDGE_OPEN_CALLS_DIR),
+        },
         cliLaunch: resolveXumCliLaunch(),
       })
   )

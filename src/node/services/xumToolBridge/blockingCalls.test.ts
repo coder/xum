@@ -95,7 +95,11 @@ beforeAll(async () => {
   const sessionsDir = path.join(home.path, "sessions");
   sessionDir = path.join(sessionsDir, WORKSPACE);
   await fs.mkdir(sessionDir, { recursive: true });
-  bridge = new XumToolBridgeService({ xumHome: home.path, sessionsDir, cliLaunch: SOURCE_CLI });
+  bridge = new XumToolBridgeService({
+    xumHome: home.path,
+    sideLog: { sessionsDir, openCallsDir: path.join(home.path, "bridge-open-calls") },
+    cliLaunch: SOURCE_CLI,
+  });
   const turn = bridge.forTurn({
     workspaceId: WORKSPACE,
     messageId: "msg-1",

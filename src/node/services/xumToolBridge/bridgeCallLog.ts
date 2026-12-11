@@ -11,9 +11,12 @@
  * a child task or a workflow run) also gets a "start" row before it runs and a "spawned" row once
  * its child or run exists. A malformed row is skipped at read time.
  *
- * A blocking call also keeps an open-call record (`bridge-open-calls/<callId>.json`) until it
- * ends: the bridge's tokens live in memory, so after a Xum restart no CLI can receive the result
- * of a call left open, and startup ends what each record names (endBridgeCallsLeftOpen).
+ * A blocking call also keeps an open-call record until it ends: the bridge's tokens live in
+ * memory, so after a Xum restart no CLI can receive the result of a call left open, and startup
+ * ends what each record names (endBridgeCallsLeftOpen). The records of every workspace share one
+ * folder under the Xum root (BRIDGE_OPEN_CALLS_DIR), one file per call: startup reads it before
+ * the server listens, with the experiment on or off, so its cost must not grow with the number
+ * of workspaces.
  */
 import * as path from "node:path";
 import { z } from "zod";
@@ -26,7 +29,8 @@ import { nodeSessionLocks } from "@/node/services/sessionLocks/nodeSessionLocks"
 import { Journal } from "@/node/utils/journal/journal";
 
 export const BRIDGE_CALL_LOG_FILE = "bridge-calls.jsonl";
-const OPEN_CALLS_DIR = "bridge-open-calls";
+/** The open-call folder's name in the Xum root. */
+export const BRIDGE_OPEN_CALLS_DIR = "bridge-open-calls";
 const REWRITE_LOCK_TIMEOUT_MS = 5_000;
 
 export type StartedWork = BridgeCallStartedWork;
@@ -90,9 +94,6 @@ function logPath(sessionDir: string): string {
   return path.join(sessionDir, BRIDGE_CALL_LOG_FILE);
 }
 
-function openCallPath(sessionDir: string, callId: string): string {
-  return path.join(sessionDir, OPEN_CALLS_DIR, `${encodeURIComponent(callId)}.json`);
-}
 
 function journalOf(sessionDir: string): Journal<BridgeCallRow> {
   return new Journal<BridgeCallRow>({
@@ -108,12 +109,18 @@ type RowBody =
   | { kind: "spawned"; work: StartedWork }
   | { kind: "end"; input: unknown; output: unknown; ui_only: unknown; ok: boolean };
 
+export interface BridgeCallLogDirs {
+  sessionsDir: string;
+  /** BRIDGE_OPEN_CALLS_DIR in the Xum root. */
+  openCallsDir: string;
+}
+
 /** Writes the side log of every workspace in one sessions folder. */
 export class BridgeCallLog {
   private readonly journals = new Map<string, Journal<BridgeCallRow>>();
   private shuttingDown = false;
 
-  constructor(private readonly sessionsDir: string) {}
+  constructor(private readonly dirs: BridgeCallLogDirs) {}
 
   /** From now on a blocking call that fails was ended by the shutdown: its record stays. */
   beginShutdown(): void {
@@ -121,7 +128,11 @@ export class BridgeCallLog {
   }
 
   sessionDir(workspaceId: string): string {
-    return path.join(this.sessionsDir, workspaceId);
+    return path.join(this.dirs.sessionsDir, workspaceId);
+  }
+
+  private openCallPath(callId: string): string {
+    return path.join(this.dirs.openCallsDir, `${encodeURIComponent(callId)}.json`);
   }
 
   async start(key: BridgeCallKey, input: unknown, processId: string | null): Promise<void> {
@@ -139,7 +150,7 @@ export class BridgeCallLog {
     body: { input: unknown; output: unknown; ui_only: unknown; ok: boolean }
   ): Promise<void> {
     await this.append(key, { kind: "end", ...body });
-    const file = openCallPath(this.sessionDir(key.workspaceId), key.callId);
+    const file = this.openCallPath(key.callId);
     const record = this.shuttingDown && !body.ok ? await readOpenCall(file, false) : null;
     if (record !== null) {
       // The next start owes the workspace a notice of what the shutdown ended.
@@ -151,7 +162,7 @@ export class BridgeCallLog {
 
   /** Drops a call's open-call record: nothing is owed for it any more. */
   async forgetOpenCall(key: Pick<BridgeCallKey, "workspaceId" | "callId">): Promise<void> {
-    const file = openCallPath(this.sessionDir(key.workspaceId), key.callId);
+    const file = this.openCallPath(key.callId);
     await nodeSessionFiles.promises.rm(file, { force: true }).catch((error: unknown) => {
       log.warn("[xum-tool-bridge] could not remove an open-call record", {
         workspaceId: key.workspaceId,
@@ -162,14 +173,10 @@ export class BridgeCallLog {
 
   /** The open-call records of every workspace: the calls no end row closed yet. */
   async listOpenCalls(): Promise<OpenBridgeCall[]> {
-    const workspaceIds = await readdirOrEmpty(this.sessionsDir);
     const calls: OpenBridgeCall[] = [];
-    for (const workspaceId of workspaceIds) {
-      const dir = path.join(this.sessionDir(workspaceId), OPEN_CALLS_DIR);
-      for (const file of await readdirOrEmpty(dir)) {
-        const record = await readOpenCall(path.join(dir, file));
-        if (record?.workspaceId === workspaceId) calls.push(record);
-      }
+    for (const file of await readdirOrEmpty(this.dirs.openCallsDir)) {
+      const record = await readOpenCall(path.join(this.dirs.openCallsDir, file));
+      if (record !== null) calls.push(record);
     }
     return calls;
   }
@@ -206,12 +213,9 @@ export class BridgeCallLog {
   }
 
   private async writeOpenCall(record: OpenBridgeCall): Promise<void> {
-    const file = openCallPath(this.sessionDir(record.workspaceId), record.callId);
+    const file = this.openCallPath(record.callId);
     try {
-      // Not recursive: a process that outlives its workspace must not recreate its folder.
-      await nodeSessionFiles.promises.mkdir(path.dirname(file)).catch((error: unknown) => {
-        if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-      });
+      await nodeSessionFiles.promises.mkdir(this.dirs.openCallsDir, { recursive: true });
       await nodeSessionFiles.writeFileAtomic(file, JSON.stringify(record));
     } catch (error) {
       log.warn("[xum-tool-bridge] could not write an open-call record", {

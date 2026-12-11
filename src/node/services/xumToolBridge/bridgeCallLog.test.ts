@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { DisposableTempDir } from "@/node/services/tempDir";
@@ -15,12 +15,14 @@ afterEach(() => {
   for (const dir of dirs.splice(0)) dir[Symbol.dispose]();
 });
 
-async function sessions(): Promise<{ log: BridgeCallLog; sessionDir: string }> {
+async function sessions(): Promise<{ log: BridgeCallLog; root: string; sessionDir: string }> {
   const dir = new DisposableTempDir("bridge-call-log");
   dirs.push(dir);
-  const sessionDir = path.join(dir.path, "ws-1");
-  await fs.mkdir(sessionDir);
-  return { log: new BridgeCallLog(dir.path), sessionDir };
+  const sessionsDir = path.join(dir.path, "sessions");
+  const sessionDir = path.join(sessionsDir, "ws-1");
+  await fs.mkdir(sessionDir, { recursive: true });
+  const openCallsDir = path.join(dir.path, "bridge-open-calls");
+  return { log: new BridgeCallLog({ sessionsDir, openCallsDir }), root: dir.path, sessionDir };
 }
 
 function key(callId: string, messageId = "msg-1"): BridgeCallKey {
@@ -54,6 +56,25 @@ describe("bridge call log", () => {
       ok: true,
     });
     expect(await log.listOpenCalls()).toEqual([]);
+  });
+
+  // Startup reads the open calls before the server listens, experiment on or off.
+  test("finds the open calls with one folder read, however many workspaces exist", async () => {
+    const { log, root } = await sessions();
+    for (let i = 0; i < 50; i++) {
+      await fs.mkdir(path.join(root, "sessions", `ws-other-${i}`, "bridge-open-calls"), {
+        recursive: true,
+      });
+    }
+    await log.start(key("c1"), { prompt: "p" }, null);
+    const readdir = spyOn(fs, "readdir");
+
+    try {
+      expect(await log.listOpenCalls()).toMatchObject([{ workspaceId: "ws-1", callId: "c1" }]);
+      expect(readdir).toHaveBeenCalledTimes(1);
+    } finally {
+      readdir.mockRestore();
+    }
   });
 
   test("skips a malformed row instead of failing the read", async () => {

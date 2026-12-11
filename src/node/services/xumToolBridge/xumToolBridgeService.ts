@@ -33,6 +33,7 @@ import { log } from "@/node/services/log";
 import {
   BridgeCallLog,
   type BridgeCallKey,
+  type BridgeCallLogDirs,
   type BridgeCallRecord,
   type StartedWork,
 } from "./bridgeCallLog";
@@ -222,8 +223,8 @@ export interface TurnBridge {
 export interface XumToolBridgeServiceOptions {
   /** This process's Xum home; the shim goes under it. */
   xumHome: string;
-  /** The sessions folder that holds each workspace's side log; none: no side log (tests). */
-  sessionsDir?: string;
+  /** Where the side log and the open-call records go; none: no side log (tests). */
+  sideLog?: BridgeCallLogDirs;
   /** Null: this process cannot start its own CLI, so bash gets no bridge. */
   cliLaunch: XumCliLaunch | null;
   /** The operations a token may call; BRIDGE_OPS by default. */
@@ -287,8 +288,7 @@ export class XumToolBridgeService {
 
   constructor(private readonly options: XumToolBridgeServiceOptions) {
     this.ops = new Map(Object.entries(options.ops ?? BRIDGE_OPS));
-    this.sideLog =
-      options.sessionsDir !== undefined ? new BridgeCallLog(options.sessionsDir) : null;
+    this.sideLog = options.sideLog !== undefined ? new BridgeCallLog(options.sideLog) : null;
   }
 
   forTurn(turn: XumToolBridgeTurn): TurnBridge {
