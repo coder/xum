@@ -189,6 +189,26 @@ describe("CLI tool formatters", () => {
     expect(plainEnd("file_read", { content: "x" })).toBeNull();
   });
 
+  it("prints a start line for a bash call in every stored input shape", () => {
+    expect(plainStart("bash", { command: "make test", description: "Run tests" })).toBe(
+      "🔧 make test"
+    );
+    // async_after_ms 0 starts a bash-only call in the background.
+    expect(
+      plainStart("bash", { command: "bun run dev", description: "Dev", async_after_ms: 0 })
+    ).toBe("🔧 bun run dev [background]");
+    expect(plainStart("bash", { command: "pwd" })).toBe("🔧 pwd");
+    expect(
+      plainStart("bash", {
+        script: "ls",
+        display_name: "List",
+        run_in_background: true,
+        timeout_secs: 5,
+      })
+    ).toBe("🔧 ls [background] timeout:5s");
+    expect(plainStart("bash", { description: "no command" })).toBeNull();
+  });
+
   it("formats bash results: background spawns, exit codes, duration and output", () => {
     const background = {
       success: true,

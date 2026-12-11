@@ -69,6 +69,7 @@ describe("BashMonitorWakeReconciler", () => {
   let droppedGenerations: Array<string | undefined>;
   let acknowledgeGate: ReturnType<typeof Promise.withResolvers<void>> | undefined;
   let transcript: BashMonitorWakeDisplayRecord[];
+  let canceledExitWakes: Array<{ processId: string; createdAt: string }>;
   let reconciler: BashMonitorWakeReconciler;
 
   beforeEach(async () => {
@@ -85,6 +86,7 @@ describe("BashMonitorWakeReconciler", () => {
     droppedGenerations = [];
     acknowledgeGate = undefined;
     transcript = [];
+    canceledExitWakes = [];
     reconciler = new BashMonitorWakeReconciler({
       sessionsDir: root,
       processManager: {
@@ -104,6 +106,9 @@ describe("BashMonitorWakeReconciler", () => {
             dropped.push(processId);
             live = live.filter((snapshot) => snapshot !== current);
           }
+        },
+        cancelExitWake: (processId, createdAt) => {
+          canceledExitWakes.push({ processId, createdAt });
         },
       },
       registry: {
@@ -260,6 +265,7 @@ describe("BashMonitorWakeReconciler", () => {
           });
         },
         dropRetiredMonitor: () => undefined,
+        cancelExitWake: () => undefined,
       },
       registry: {
         listAll: () => Promise.resolve(rows),
@@ -309,6 +315,7 @@ describe("BashMonitorWakeReconciler", () => {
         getMonitorWakeDeliveryState: () => Promise.resolve(deliveryState),
         acknowledgeMonitorWake: () => undefined,
         dropRetiredMonitor: () => undefined,
+        cancelExitWake: () => undefined,
       },
       registry: {
         listAll: () => Promise.resolve(rows),
@@ -458,6 +465,98 @@ describe("BashMonitorWakeReconciler", () => {
     ]);
   });
 
+  describe("exit wakes", () => {
+    const LOG_PATH = "/tmp/mux-bashes/owner/npm test/output.log";
+
+    function exitWakeSnapshot(
+      overrides: Partial<BashMonitorProcessSnapshot> = {}
+    ): BashMonitorProcessSnapshot {
+      return liveSnapshot({
+        processId: "npm test",
+        taskId: "bash:npm test",
+        displayName: "npm test",
+        filter: "",
+        script: "npm test",
+        exitWake: { pid: 4242, logPath: LOG_PATH },
+        match: undefined,
+        ...overrides,
+      });
+    }
+
+    const exited: BashMonitorTerminalSummary = {
+      status: "exited",
+      exitCode: 3,
+      settledAt: "2026-08-31T12:00:05.000Z",
+      wakeOnExit: true,
+      terminalStatusShown: false,
+    };
+
+    test("names the process group, the code and the log a bash-only model reads itself", async () => {
+      live = [exitWakeSnapshot({ terminal: exited, retired: true })];
+      await reconciler.reconcile(OWNER);
+
+      expect(dispatches).toHaveLength(1);
+      const prompt = dispatches[0].prompt;
+      expect(prompt.startsWith(BASH_MONITOR_WAKE_HEADINGS.processExited)).toBe(true);
+      expect(classifyMachineTurnPromptKind(prompt)).toBe("turn.monitor_wake");
+      expect(prompt).toContain("Process ID: 4242");
+      expect(prompt).toContain("Status: exited (code 3)");
+      // The read is a command the model can run as is: the path is quoted for the shell.
+      expect(prompt).toContain("`tail -n 50 '/tmp/mux-bashes/owner/npm test/output.log'`");
+      // Its only tool is bash: no task_await read, no monitor filter.
+      expect(prompt).not.toContain("task_await");
+      expect(prompt).not.toContain("Monitor:");
+      expect(dispatches[0].muxMetadata.records).toEqual([
+        expect.objectContaining({
+          processId: "npm test",
+          kind: "match",
+          terminal: { status: "exited", exitCode: 3 },
+        }),
+      ]);
+    });
+
+    test("a wake with a monitor match keeps each read with its own tool", async () => {
+      live = [
+        liveSnapshot({ createdAt: "2026-08-31T11:00:00.000Z" }),
+        exitWakeSnapshot({ terminal: exited, retired: true }),
+      ];
+      await reconciler.reconcile(OWNER);
+
+      const prompt = dispatches[0].prompt;
+      expect(prompt).toContain('task_await({ task_ids: ["bash:proc"]');
+      expect(prompt).not.toContain('"bash:npm test"');
+      expect(prompt).toContain(`tail -n 50 '${LOG_PATH}'`);
+    });
+
+    test.each([
+      ["a Stop ends", "stop", [{ processId: "npm test", createdAt: CREATED_AT }]],
+      ["a refused Stop keeps", "refused stop", []],
+      ["a history clear keeps", "clear", []],
+    ] as const)(
+      "%s the exit wake of a process running on entry, not one armed later",
+      async (_case, kind, ended) => {
+        live = [exitWakeSnapshot()];
+        const later = exitWakeSnapshot({
+          processId: "later",
+          taskId: "bash:later",
+          createdAt: "2026-08-31T12:00:05.000Z",
+        });
+        const commit = () => {
+          live = [...live, later];
+          return Promise.resolve(kind !== "refused stop");
+        };
+
+        if (kind === "clear") {
+          await reconciler.consumeCurrent(OWNER, commit);
+        } else {
+          await reconciler.consumeForStop(OWNER, commit);
+        }
+
+        expect(canceledExitWakes).toEqual(ended);
+      }
+    );
+  });
+
   test("keeps dead registry evidence until the queued wake is accepted", async () => {
     rows = [registryRecord()];
 
@@ -548,6 +647,7 @@ describe("BashMonitorWakeReconciler", () => {
         getMonitorWakeDeliveryState: () => Promise.resolve(deliveryState),
         acknowledgeMonitorWake: () => undefined,
         dropRetiredMonitor: () => undefined,
+        cancelExitWake: () => undefined,
       },
       registry: {
         listAll: () => Promise.resolve(rows),
@@ -614,6 +714,7 @@ describe("BashMonitorWakeReconciler", () => {
           });
         },
         dropRetiredMonitor: () => undefined,
+        cancelExitWake: () => undefined,
       },
       registry: {
         listAll: () => Promise.resolve(rows),
@@ -718,6 +819,7 @@ describe("BashMonitorWakeReconciler", () => {
         getMonitorWakeDeliveryState: () => Promise.resolve(undefined),
         acknowledgeMonitorWake: () => undefined,
         dropRetiredMonitor: () => undefined,
+        cancelExitWake: () => undefined,
       },
       registry: {
         listAll: () => Promise.resolve(rows),
@@ -805,6 +907,7 @@ describe("BashMonitorWakeReconciler", () => {
         getMonitorWakeDeliveryState: () => Promise.resolve(deliveryState),
         acknowledgeMonitorWake: () => undefined,
         dropRetiredMonitor: () => undefined,
+        cancelExitWake: () => undefined,
       },
       registry: {
         listAll: () => Promise.resolve(rows),
@@ -948,6 +1051,7 @@ describe("BashMonitorWakeReconciler", () => {
         getMonitorWakeDeliveryState: () => Promise.resolve(undefined),
         acknowledgeMonitorWake: () => undefined,
         dropRetiredMonitor: () => undefined,
+        cancelExitWake: () => undefined,
       },
       registry: {
         listAll: () => Promise.resolve(rows),
@@ -1057,6 +1161,7 @@ describe("BashMonitorWakeReconciler", () => {
         getMonitorWakeDeliveryState: (processId) => Promise.resolve(states[processId]),
         acknowledgeMonitorWake: () => undefined,
         dropRetiredMonitor: () => undefined,
+        cancelExitWake: () => undefined,
       },
       registry: {
         listAll: () => Promise.resolve(rows),
@@ -1227,6 +1332,7 @@ describe("BashMonitorWakeReconciler", () => {
         getMonitorWakeDeliveryState: () => Promise.resolve(deliveryState),
         acknowledgeMonitorWake: () => undefined,
         dropRetiredMonitor: () => undefined,
+        cancelExitWake: () => undefined,
       },
       registry: {
         listAll: () => Promise.resolve([]),

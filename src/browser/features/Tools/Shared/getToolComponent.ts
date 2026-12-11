@@ -17,7 +17,8 @@ import { AnalyticsQueryToolCall } from "../analyticsQuery/AnalyticsQueryToolCall
 import { AttachFileToolCall } from "../AttachFileToolCall";
 import { ArtifactToolCall } from "../ArtifactToolCall";
 import { GenericToolCall } from "../GenericToolCall";
-import { BashToolCall } from "../BashToolCall";
+import { StoredBashToolCall } from "../BashToolCall";
+import { bashInput } from "@/common/utils/tools/bashInput";
 import { DesktopActionToolCall } from "../DesktopActionToolCall";
 import { DesktopScreenshotToolCall } from "../DesktopScreenshotToolCall";
 import { ComputerToolCall } from "../ComputerToolCall";
@@ -75,7 +76,7 @@ type AnyToolComponent = ComponentType<any>;
 
 /** Component bindings stay separate because UI components are browser-only. */
 const TOOL_REGISTRY: Record<string, AnyToolComponent> = {
-  bash: BashToolCall,
+  bash: StoredBashToolCall,
   file_read: FileReadToolCall,
   memory: MemoryToolCall,
   attach_file: AttachFileToolCall,
@@ -148,6 +149,9 @@ const legacyAgentReportFileArgsSchema = z
   .strict();
 
 const TOOL_SCHEMA_OVERRIDES: Record<string, ZodSchema> = {
+  // History keeps the bash input the model sent, in any of bashInput's shapes (bash-only,
+  // flat, Anthropic-native); the card maps each to the internal view.
+  bash: z.custom((args) => bashInput(args) !== null),
   // Legacy file-backed reports remain renderable from persisted transcripts.
   agent_report: z.union([TOOL_DEFINITIONS.agent_report.schema, legacyAgentReportFileArgsSchema]),
   // status_set is a removed dynamic tool that still appears in history.

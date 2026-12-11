@@ -2968,6 +2968,8 @@ export class WorkspaceService
           ),
         dropRetiredMonitor: (processId, createdAt) =>
           monitorManager.dropRetiredMonitor(processId, createdAt),
+        cancelExitWake: (processId, createdAt) =>
+          monitorManager.cancelExitWake(processId, createdAt),
       },
       registry: this.bashMonitorRegistryStore,
       deliveredWakes: (ownerWorkspaceId, sinceMs) =>
@@ -17050,7 +17052,7 @@ export class WorkspaceService
     const withdrawnWakeSend = this.inFlightBashMonitorWakeSendsByOwner.get(workspaceId);
     let recorded = true;
     try {
-      await this.bashMonitorWakeReconciler.consumeCurrent(workspaceId);
+      await this.bashMonitorWakeReconciler.consumeForStop(workspaceId);
     } catch (error: unknown) {
       recorded = false;
       log.warn("Failed to retire a stopped descendant's bash monitor attention", {
@@ -17113,15 +17115,16 @@ export class WorkspaceService
       const session = this.getOrCreateSession(workspaceId);
       // Only a user Stop dismisses owed attention; internal interrupts (goal promotion, archive,
       // ACP disconnect, send-now) must not lose monitor output. Start retiring before the abort:
-      // consumeCurrent withdraws an in-flight dispatch synchronously and reserves the reconciler
+      // consumeForStop withdraws an in-flight dispatch synchronously and reserves the reconciler
       // lock ahead of the reconcile this abort's idle transition triggers, so the abort itself
       // never waits behind acceptance I/O. The durable consumption commits only once the stop
       // succeeded: a failed stop leaves the agent running, so its output stays owed. Monitors stay
-      // armed for new output. Retirement I/O that fails keeps the frontier owed in memory (the
-      // reconciler retries it before any dispatch, as does the next Stop) but fails this Stop
-      // below: that obligation is not durable, so a restart before the retry could wake the agent
-      // on the dismissed output. Never behind the history lock (a wake admission holds it across
-      // stream construction).
+      // armed for new output, but the exit wakes of processes running at the Stop end for good:
+      // they were the attention of the turn the user stopped. Retirement I/O that fails keeps the
+      // frontier owed in memory (the reconciler retries it before any dispatch, as does the next
+      // Stop) but fails this Stop below: that obligation is not durable, so a restart before the
+      // retry could wake the agent on the dismissed output. Never behind the history lock (a wake
+      // admission holds it across stream construction).
       const retiring = this.beginUserStop(workspaceId, options);
       const withdrawnWakeSend = retiring
         ? this.inFlightBashMonitorWakeSendsByOwner.get(workspaceId)
@@ -17135,7 +17138,7 @@ export class WorkspaceService
       if (!retiring) retirementSettled.resolve();
       const retirement = retiring
         ? this.bashMonitorWakeReconciler
-            .consumeCurrent(
+            .consumeForStop(
               workspaceId,
               () => stopSettled,
               () => retirementSettled.resolve()

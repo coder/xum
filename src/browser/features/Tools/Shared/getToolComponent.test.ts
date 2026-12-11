@@ -7,7 +7,7 @@ import { ToolSearchToolCall } from "../ToolSearchToolCall";
 import { WorkspaceLifecycleToolCall } from "../WorkspaceLifecycleToolCall";
 import { WorkflowRunToolCall } from "../WorkflowRunToolCall";
 import { getToolComponent } from "./getToolComponent";
-import { BashToolCall } from "../BashToolCall";
+import { StoredBashToolCall } from "../BashToolCall";
 import { TOOL_PAYLOAD_DEPTH_REJECTION } from "@/common/utils/tools/toolPayloadDepth";
 
 describe("getToolComponent", () => {
@@ -15,7 +15,9 @@ describe("getToolComponent", () => {
     // Tool-specific cards assume object results; the placeholder string would make them throw.
     const args = { script: "cat huge.json", timeout_secs: 60, display_name: "Dump" };
     expect(getToolComponent("bash", args, TOOL_PAYLOAD_DEPTH_REJECTION)).toBe(GenericToolCall);
-    expect(getToolComponent("bash", args, { success: true, output: "ok" })).toBe(BashToolCall);
+    expect(getToolComponent("bash", args, { success: true, output: "ok" })).toBe(
+      StoredBashToolCall
+    );
   });
 
   test("routes bash args that omit timeout_secs to the real card", () => {
@@ -23,8 +25,25 @@ describe("getToolComponent", () => {
     // without it validate and the row keeps its dedicated card. They used to fail the
     // required field and lose the card, which only showed up in the ui lane.
     expect(getToolComponent("bash", { script: "ls" }, { success: true, output: "" })).toBe(
-      BashToolCall
+      StoredBashToolCall
     );
+  });
+
+  test("routes every stored bash input shape to the bash card, and nothing else", () => {
+    const ok = { success: true, output: "" };
+    for (const args of [
+      // bash-only, including a one-word command the flat alias check rejects
+      { command: "ls", description: "List files", async_after_ms: 0 },
+      { command: "make test", description: "Run tests" },
+      // Anthropic-native
+      { command: "pwd" },
+      { restart: true },
+    ]) {
+      expect(getToolComponent("bash", args, ok)).toBe(StoredBashToolCall);
+    }
+    for (const args of [{}, { description: "no command" }, { restart: false }, "ls"]) {
+      expect(getToolComponent("bash", args, ok)).toBe(GenericToolCall);
+    }
   });
 
   test("falls back to generic rendering for removed or unknown tools", () => {

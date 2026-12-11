@@ -400,11 +400,12 @@ describe("spawnProcess", () => {
    * Spawns a script that creates $READY_FILE once its traps and children are in place, and waits
    * for it: a stop that lands while bash is still starting its first child would test startup.
    */
-  async function spawnLive(script: string, tag: string) {
+  async function spawnLive(script: string, tag: string, remote = false) {
     const hostDir = await fs.mkdtemp(path.join(os.tmpdir(), `bg-${tag}-`));
     cleanupDirs.push(hostDir);
     const readyFile = path.join(hostDir, "ready");
-    const runtime = new LocalRuntime(hostDir);
+    const base = new LocalRuntime(hostDir);
+    const runtime = remote ? createRemoteLikeRuntime(base) : base;
     const result = await spawnProcess(runtime, script, {
       cwd: hostDir,
       workspaceId: `${tag}-${RUN_ID}`,
@@ -524,6 +525,55 @@ describe("spawnProcess", () => {
     }
     expect(groupAlive(result.pid)).toBe(false);
   });
+
+  // An exit wake withholds its wake on this evidence alone, whatever code was recorded.
+  it.each([
+    ["local", false],
+    ["remote", true],
+  ] as const)(
+    "a %s handle reports the wrapper's SIGTERM as a signal, and its own exit 200 as none",
+    async (kind, remote) => {
+      const { result: ownExit } = await spawnLive(
+        ': > "$READY_FILE"; exit 200',
+        `own-exit-${kind}`,
+        remote
+      );
+      expect(await waitForExit(ownExit.handle)).toBe(200);
+      expect(await ownExit.handle.exitedBySignal()).toBe(false);
+
+      const { result: killed } = await spawnLive(
+        'sleep 30 & : > "$READY_FILE"; wait',
+        `group-term-${kind}`,
+        remote
+      );
+      process.kill(-killed.pid, "SIGTERM");
+      expect(await waitForExit(killed.handle)).toBe(143);
+      expect(await killed.handle.exitedBySignal()).toBe(true);
+    },
+    15_000
+  );
+
+  it("a new spawn removes an earlier process's exit_signal from a reused record", async () => {
+    const hostDir = await fs.mkdtemp(path.join(os.tmpdir(), "bg-stale-signal-"));
+    cleanupDirs.push(hostDir);
+    const runtime = new LocalRuntime(hostDir);
+    const workspaceId = `stale-signal-${RUN_ID}`;
+    const recordDir = `${await runtime.tempDir()}/mux-bashes/${workspaceId}/reused`;
+    cleanupDirs.push(ownWorkspaceDir(recordDir));
+    await fs.mkdir(recordDir, { recursive: true });
+    await fs.writeFile(path.join(recordDir, "exit_signal"), "");
+
+    const result = await spawnProcess(runtime, "exit 0", {
+      cwd: hostDir,
+      workspaceId,
+      processId: "reused",
+    });
+    expect(result.success).toBe(true);
+    if (!result.success) throw new Error(result.error);
+    handles.push(result.handle);
+    expect(await waitForExit(result.handle)).toBe(0);
+    expect(await result.handle.exitedBySignal()).toBe(false);
+  }, 15_000);
 
   describe("bounded output reads", () => {
     const bom = Buffer.from([0xef, 0xbb, 0xbf]);

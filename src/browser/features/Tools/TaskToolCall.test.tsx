@@ -922,6 +922,37 @@ describe("TaskAwaitToolCall", () => {
     expect(view.getByText(/bash · Watching PR 27330 until it is ready/)).toBeDefined();
   });
 
+  test("shows the description of a bash-only spawn for its completed task", () => {
+    const bashSpawn = createToolMessage({
+      toolName: "bash",
+      args: {
+        command: "./scripts/wait_pr_ready.sh 27330",
+        description: "watching PR 27330 until it is ready",
+        async_after_ms: 0,
+      },
+      result: {
+        success: true,
+        output: "Started",
+        exitCode: 0,
+        wall_duration_ms: 10,
+        taskId: "bash:watch-a1b2",
+        backgroundProcessId: "watch-a1b2",
+      },
+    });
+
+    // The result has no title, so only the linked spawn can name the task.
+    const view = renderTaskAwaitToolCall({
+      status: "completed",
+      args: { task_ids: ["bash:watch-a1b2"] },
+      result: {
+        results: [{ status: "completed", taskId: "bash:watch-a1b2", reportMarkdown: "exit 0" }],
+      },
+      taskReportLinking: computeTaskReportLinking([bashSpawn]),
+    });
+
+    expect(view.getByText(/bash · Watching PR 27330 until it is ready/)).toBeDefined();
+  });
+
   test("falls back to the task title when the spawn intent merely restates the command", () => {
     const bashSpawn = createToolMessage({
       toolName: "bash",

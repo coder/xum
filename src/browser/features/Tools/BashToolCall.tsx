@@ -1,7 +1,7 @@
 import React, { useLayoutEffect, useRef, useState } from "react";
 import { FileText, Info, Layers } from "lucide-react";
 import type { BashToolArgs, BashToolResult } from "@/common/types/tools";
-import { BASH_DEFAULT_TIMEOUT_SECS } from "@/common/constants/toolLimits";
+import { bashForegroundDeadlineSecs, bashInput, bashIntent } from "@/common/utils/tools/bashInput";
 import {
   ToolContainer,
   ToolHeader,
@@ -34,6 +34,7 @@ import { useBashCollapsedSummaryMode } from "./BashCollapsedSummaryModeContext";
 import { BackgroundBashOutputDialog } from "@/browser/components/BackgroundBashOutputDialog/BackgroundBashOutputDialog";
 import { SandboxApprovalCard, SandboxBadge } from "./SandboxApprovalCard";
 import { describeSandboxDenials } from "./sandboxDenialSummary";
+import { GenericToolCall } from "./GenericToolCall";
 
 interface BashToolCallProps {
   workspaceId?: string;
@@ -42,6 +43,11 @@ interface BashToolCallProps {
   result?: BashToolResult;
   status?: ToolStatus;
   startedAt?: number;
+}
+
+interface StoredBashToolCallProps extends Omit<BashToolCallProps, "args"> {
+  /** The input as stored, in any shape bashInput reads. */
+  args: unknown;
 }
 
 type BashLiveOutputView = NonNullable<ReturnType<typeof useBashToolLiveOutput>>;
@@ -79,6 +85,40 @@ function SandboxDenialFooter(props: { summary: string | null }) {
   return (
     <div className="text-warning mt-1 font-sans text-[11px] wrap-anywhere">{props.summary}</div>
   );
+}
+
+/**
+ * Where the call runs and how long it may: a bash-only call starts in the background at
+ * async_after_ms 0 and moves there later otherwise, with no kill deadline; a flat call keeps its
+ * stored run_in_background, also after a send to background.
+ */
+function describeBashRun(args: BashToolArgs, backgroundProcessId: string | null) {
+  const isBackground =
+    args.async_after_ms != null
+      ? args.async_after_ms === 0 || backgroundProcessId !== null
+      : (args.run_in_background ?? Boolean(backgroundProcessId));
+  const deadlineSecs = bashForegroundDeadlineSecs(args);
+  const timeoutLabel = deadlineSecs === undefined ? null : `timeout: ${deadlineSecs}s`;
+  return { isBackground, timeoutLabel, durationSeparator: timeoutLabel === null ? "" : " • " };
+}
+
+/** The bash card for a stored input: maps it once to the internal view the card reads. */
+export function StoredBashToolCall(props: StoredBashToolCallProps) {
+  const args = bashInput(props.args);
+  // The card picker routes an input bashInput cannot read to the generic card already.
+  if (args === null) {
+    return (
+      <GenericToolCall
+        toolName="bash"
+        args={props.args}
+        result={props.result}
+        status={props.status}
+        workspaceId={props.workspaceId}
+        toolCallId={props.toolCallId}
+      />
+    );
+  }
+  return <BashToolCall {...props} args={args} />;
 }
 
 export const BashToolCall: React.FC<BashToolCallProps> = ({
@@ -138,7 +178,11 @@ export const BashToolCall: React.FC<BashToolCallProps> = ({
   const isPending = status === "executing" || status === "pending";
   const backgroundProcessId =
     result && "backgroundProcessId" in result ? result.backgroundProcessId : null;
-  const isBackground = args.run_in_background ?? Boolean(backgroundProcessId);
+  const { isBackground, timeoutLabel, durationSeparator } = describeBashRun(
+    args,
+    backgroundProcessId
+  );
+  const intent = bashIntent(args);
 
   const bashCollapsedSummary = buildBashCollapsedSummary({
     args,
@@ -210,11 +254,12 @@ export const BashToolCall: React.FC<BashToolCallProps> = ({
                     <>for {bashCollapsedSummary.durationLabel}</>
                   ) : (
                     <>
-                      timeout: {args.timeout_secs ?? BASH_DEFAULT_TIMEOUT_SECS}s
+                      {timeoutLabel}
                       <ElapsedTimeDisplay
                         startedAt={startedAt}
                         isActive={isPending}
                         prefix="for "
+                        separator={durationSeparator}
                       />
                     </>
                   )}
@@ -262,13 +307,19 @@ export const BashToolCall: React.FC<BashToolCallProps> = ({
               isPending ? "text-pending" : "text-text-secondary"
             )}
           >
-            timeout: {args.timeout_secs ?? BASH_DEFAULT_TIMEOUT_SECS}s
+            {timeoutLabel}
             {/* Kernel-mode nested reloads reconstruct partial results without
                 wall_duration_ms/exitCode; skip those fields instead of
                 rendering "took —" and an empty exit-code pill. */}
             {typeof result?.wall_duration_ms === "number" &&
-              ` • took ${formatDuration(result.wall_duration_ms)}`}
-            {!result && <ElapsedTimeDisplay startedAt={startedAt} isActive={isPending} />}
+              `${durationSeparator}took ${formatDuration(result.wall_duration_ms)}`}
+            {!result && (
+              <ElapsedTimeDisplay
+                startedAt={startedAt}
+                isActive={isPending}
+                separator={durationSeparator}
+              />
+            )}
           </span>
         )}
         {!isBackground && typeof result?.exitCode === "number" && (
@@ -320,12 +371,10 @@ export const BashToolCall: React.FC<BashToolCallProps> = ({
 
       {expanded && (
         <ToolDetails>
-          {typeof args.model_intent === "string" && args.model_intent.trim().length > 0 && (
+          {intent !== undefined && intent.trim().length > 0 && (
             <DetailSection>
               <DetailLabel>Intent</DetailLabel>
-              <DetailContent className="px-2 py-1.5 whitespace-pre-wrap">
-                {args.model_intent}
-              </DetailContent>
+              <DetailContent className="px-2 py-1.5 whitespace-pre-wrap">{intent}</DetailContent>
             </DetailSection>
           )}
           <DetailSection>

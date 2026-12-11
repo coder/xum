@@ -72,6 +72,7 @@ import {
   getForcedXaiSearchToolNames,
   getToolsForModel,
   supportsAnthropicToolSearch,
+  type BashVariant,
   type MCPPromptRuntime,
   type ToolConfiguration,
 } from "@/common/utils/tools/tools";
@@ -300,6 +301,19 @@ function mcpServerMapsEqual(a: MCPServerMap | undefined, b: MCPServerMap | undef
   return aKeys.every(
     (key, index) => key === bKeys[index] && JSON.stringify(a[key]) === JSON.stringify(b[key])
   );
+}
+
+/**
+ * The bash tool of a turn. Bash-only bash is forced on only for tests, with the bash-only
+ * experiment and XUM_TEST_BASH_ONLY_BASH=1 together, until the bash-only tool mode selects it.
+ */
+export function resolveBashVariant(
+  isExperimentEnabled: (id: ExperimentId) => boolean,
+  env: Readonly<Record<string, string | undefined>>
+): BashVariant {
+  return isExperimentEnabled(EXPERIMENT_IDS.BASH_ONLY) && env.XUM_TEST_BASH_ONLY_BASH === "1"
+    ? "bashOnly"
+    : "flat";
 }
 
 export function resolveMuxProjectRootForHostFs(
@@ -3339,6 +3353,7 @@ export class TurnRequestBuilder {
       memoryAccess,
       memoryScopes: resolveMemoryScopes(tokenBudgetEnabled),
       contextBudgetRolloverAvailable,
+      bashVariant: resolveBashVariant(isExperimentEnabled, process.env),
       // Experiments for inheritance to subagents and workflow tool gating.
       experiments: {
         ...experiments,

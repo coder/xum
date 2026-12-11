@@ -16,6 +16,7 @@ import {
   BG_META_FILENAME,
   BG_EXIT_CODE_FILENAME,
   BG_OUTPUT_SUBDIR,
+  backgroundOutputLogPath,
 } from "./backgroundProcessExecutor";
 import { execBuffered } from "@/node/utils/runtime/helpers";
 import { Ok, Err, type Result } from "@/common/types/result";
@@ -31,7 +32,7 @@ import {
   boundBashMonitorRegistryScript,
   type BashMonitorTerminalSummary,
 } from "./bashMonitorRegistryStore";
-import type { BashMonitorProcessSnapshot } from "./bashMonitorWakeReconciler";
+import type { BashMonitorExitWake, BashMonitorProcessSnapshot } from "./bashMonitorWakeReconciler";
 import { isErrnoWithCode } from "@/node/utils/fs";
 import { acquireProcessFileLock } from "@/node/utils/concurrency/fileLock";
 import { nodeClock, type HostClock } from "@/node/utils/hostClock";
@@ -310,6 +311,12 @@ export interface MonitorArmedPayload {
   filterExclude: boolean;
   script: string;
   createdAt: string;
+  /**
+   * Set on a bash-only exit wake (see BashMonitorExitWake), whose filter is empty. An exit wake
+   * is never armed in the registry: a restart terminates its process, and a Xum termination never
+   * wakes.
+   */
+  exitWake?: BashMonitorExitWake;
 }
 
 /** Matched output that must survive failed monitor retirement. */
@@ -388,6 +395,38 @@ export interface BackgroundProcessMonitorState extends BackgroundProcessMonitorC
 interface MonitorSettlementReservation {
   proc: BackgroundProcess;
   monitor: BackgroundProcessMonitorState;
+}
+
+/** False for an exit wake: it scans no output, so its filter and pattern are never consulted. */
+function watchesOutput(monitor: BackgroundProcessMonitorState): boolean {
+  return monitor.armMetadata.exitWake == null;
+}
+
+/** The line config of an exit wake; nothing reads it (see watchesOutput). */
+const EXIT_WAKE_MONITOR_CONFIG: BackgroundProcessMonitorConfig = {
+  filter: "",
+  pattern: /(?!)/,
+  exclude: false,
+  cooldownMs: 0,
+};
+
+/**
+ * Whether a settlement is an exit of the process's own, the only one an exit wake reports. A
+ * negative code is Xum's abort or timeout of a migrated command, "killed" is a Xum terminate, and
+ * the handle holds the signal evidence. No code range stands in for that evidence: a script can
+ * exit 200 on its own, and ssh exits 255 for an ordinary failure. A missed wake leaves the model
+ * waiting forever, so only evidence of a signal withholds one.
+ */
+async function exitedOnItsOwn(
+  terminal: MonitorTerminalStatus,
+  handle: BackgroundHandle
+): Promise<boolean> {
+  return (
+    terminal.status === "exited" &&
+    terminal.exitCode != null &&
+    terminal.exitCode >= 0 &&
+    !(await handle.exitedBySignal())
+  );
 }
 
 /**
@@ -1122,7 +1161,10 @@ export class BackgroundProcessManager extends EventEmitter<BackgroundProcessMana
     config: BackgroundProcessMonitorConfig,
     options: { pollIntervalMs: number; armMetadata: MonitorArmedPayload }
   ): BackgroundProcessMonitorState {
-    assert(config.filter.length > 0, "BackgroundProcessMonitorConfig requires a filter");
+    assert(
+      config.filter.length > 0 || options.armMetadata.exitWake != null,
+      "BackgroundProcessMonitorConfig requires a filter"
+    );
     assert(config.cooldownMs >= 0, "BackgroundProcessMonitorConfig cooldown must be non-negative");
     assert(options.pollIntervalMs > 0, "monitor poll interval must be positive");
     return {
@@ -1147,7 +1189,8 @@ export class BackgroundProcessManager extends EventEmitter<BackgroundProcessMana
 
   getMonitorSnapshot(proc: BackgroundProcess): BackgroundProcessMonitorSnapshot | undefined {
     const monitor = proc.monitor;
-    if (!monitor) return undefined;
+    // An exit wake has no filter to show; it is not a monitor the agent armed.
+    if (!monitor || monitor.armMetadata.exitWake != null) return undefined;
 
     return {
       filter: monitor.filter,
@@ -1164,7 +1207,8 @@ export class BackgroundProcessManager extends EventEmitter<BackgroundProcessMana
   /**
    * Count running background processes whose wake-on-match monitor is still armed.
    * Surfaced through workspace activity so the sidebar can show that a workspace is
-   * still waiting on a monitor even though no stream is active.
+   * still waiting on a monitor even though no stream is active. Exit wakes do not count: every
+   * background process of a bash-only call has one, so the sidebar would show every one.
    */
   getActiveMonitorCount(workspaceId: string): number {
     assert(workspaceId.length > 0, "getActiveMonitorCount requires a workspaceId");
@@ -1174,6 +1218,7 @@ export class BackgroundProcessManager extends EventEmitter<BackgroundProcessMana
         proc.workspaceId === workspaceId &&
         proc.status === "running" &&
         proc.monitor !== undefined &&
+        proc.monitor.armMetadata.exitWake == null &&
         !proc.monitor.stopped
       ) {
         count++;
@@ -1465,28 +1510,16 @@ export class BackgroundProcessManager extends EventEmitter<BackgroundProcessMana
     await sleepMs(this.hostClock, monitor.pollIntervalMs);
     if (monitor.stopped || this.shuttingDown) return;
 
-    // Final monitor scan: matches printed after the last poll (or sitting in the chunk the tail
-    // loop read but deliberately did not process before claiming) accumulate under settlement
-    // mode. Scan failure must not drop the wake.
-    try {
-      const finalChunkStartOffset = monitor.lastReadOffset;
-      const finalRead = await proc.handle.readOutput(finalChunkStartOffset);
-      if (monitor.stopped || this.shuttingDown) return;
-      if (finalRead.newOffset >= finalChunkStartOffset) {
-        monitor.lastReadOffset = finalRead.newOffset;
-        this.processMonitorContent(proc, finalRead.content, {
-          chunkStartOffset: finalChunkStartOffset,
-          includeIncompleteLine: true,
-        });
-      }
-    } catch (error) {
-      log.debug(
-        `BackgroundProcessManager: settlement scan for ${proc.id} failed: ${getErrorMessage(error)}`
-      );
-    }
-    // A rejected scan read skips the success-path guard above, and the wake_on_exit=false branch
-    // below has no later guard of its own — recheck here so cancellation or a mid-scan
-    // beginShutdown can never leak a pending-match emit past this point.
+    await this.scanSettlementOutput(proc, monitor);
+    // The one decision that differs for an exit wake: it owes a wake only for an exit of the
+    // process's own, so a signal or a Xum termination settles it silently. Its evidence read is
+    // the last await, so the guard below covers it too.
+    const wakeOnExit = watchesOutput(monitor)
+      ? monitor.wakeOnExit
+      : await exitedOnItsOwn(terminal, proc.handle);
+    // A rejected scan read skips scanSettlementOutput's success-path guard, and the
+    // wake_on_exit=false branch below has no later guard of its own — recheck here so cancellation
+    // or a mid-scan beginShutdown can never leak a pending-match emit past this point.
     if (monitor.stopped || this.shuttingDown) return;
 
     const pendingLines = monitor.pendingLines;
@@ -1509,14 +1542,14 @@ export class BackgroundProcessManager extends EventEmitter<BackgroundProcessMana
       ...(terminal.exitCode !== undefined ? { exitCode: terminal.exitCode } : {}),
       // Record time: wall clock until #7282 moves its consumers to HostClock.
       settledAt: new Date(nodeClock.nowMs()).toISOString(),
-      wakeOnExit: monitor.wakeOnExit,
+      wakeOnExit,
       terminalStatusShown: proc.terminalStatusShownToAgent,
       ...(retainedMatchedThroughOffset != null
         ? { matchedThroughOffset: retainedMatchedThroughOffset }
         : {}),
     };
 
-    if (!monitor.wakeOnExit) {
+    if (!wakeOnExit) {
       // wake_on_exit=false degrades to the legacy exit flush: matched lines only, no terminal
       // metadata.
       if (includeMatched) {
@@ -1539,6 +1572,35 @@ export class BackgroundProcessManager extends EventEmitter<BackgroundProcessMana
     // deleted. emitMonitorMatch no-ops under the settled latch, so flushPending=true cannot
     // produce a second, split emit here.
     this.stopMonitor(proc, true);
+  }
+
+  /**
+   * The settlement's final monitor scan: matches printed after the last poll (or sitting in the
+   * chunk the tail loop read but deliberately did not process before claiming) accumulate under
+   * settlement mode. Scan failure must not drop the wake, so it is logged, not thrown. An exit
+   * wake scans nothing.
+   */
+  private async scanSettlementOutput(
+    proc: BackgroundProcess,
+    monitor: BackgroundProcessMonitorState
+  ): Promise<void> {
+    if (!watchesOutput(monitor)) return;
+    try {
+      const finalChunkStartOffset = monitor.lastReadOffset;
+      const finalRead = await proc.handle.readOutput(finalChunkStartOffset);
+      if (monitor.stopped || this.shuttingDown) return;
+      if (finalRead.newOffset >= finalChunkStartOffset) {
+        monitor.lastReadOffset = finalRead.newOffset;
+        this.processMonitorContent(proc, finalRead.content, {
+          chunkStartOffset: finalChunkStartOffset,
+          includeIncompleteLine: true,
+        });
+      }
+    } catch (error) {
+      log.debug(
+        `BackgroundProcessManager: settlement scan for ${proc.id} failed: ${getErrorMessage(error)}`
+      );
+    }
   }
 
   private scheduleMonitorFlush(
@@ -1780,6 +1842,9 @@ export class BackgroundProcessManager extends EventEmitter<BackgroundProcessMana
     monitor: BackgroundProcessMonitorState,
     offset: number
   ): Promise<{ content: string; newOffset: number }> {
+    // An exit wake polls only the exit: reading the output too would copy all of it over a
+    // remote runtime's transport for no match.
+    if (!watchesOutput(monitor)) return Promise.resolve({ content: "", newOffset: offset });
     const probe = proc.handle.readOutputForMonitor?.bind(proc.handle);
     return this.runMonitorProbe(
       monitor,
@@ -1846,6 +1911,25 @@ export class BackgroundProcessManager extends EventEmitter<BackgroundProcessMana
     });
   }
 
+  /** The tail of the legacy exit flush: the final scan (none for an exit wake), then retirement. */
+  private async flushUnclaimedExit(
+    proc: BackgroundProcess,
+    monitor: BackgroundProcessMonitorState
+  ): Promise<void> {
+    if (watchesOutput(monitor)) {
+      // stdout/stderr redirection can lag exit-code observation by a tick.
+      await sleepMs(this.hostClock, monitor.pollIntervalMs);
+      const finalChunkStartOffset = monitor.lastReadOffset;
+      const finalRead = await proc.handle.readOutput(finalChunkStartOffset);
+      monitor.lastReadOffset = finalRead.newOffset;
+      this.processMonitorContent(proc, finalRead.content, {
+        chunkStartOffset: finalChunkStartOffset,
+        includeIncompleteLine: true,
+      });
+    }
+    this.stopMonitor(proc, true);
+  }
+
   private async monitorTailLoop(processId: string): Promise<void> {
     while (true) {
       const proc = this.processes.get(processId);
@@ -1906,16 +1990,7 @@ export class BackgroundProcessManager extends EventEmitter<BackgroundProcessMana
           // still persist (mergeable with the restart monitor-lost notice); no terminal payload.
           monitor.lastReadOffset = read.newOffset;
           this.processMonitorContent(proc, read.content, { chunkStartOffset });
-          // stdout/stderr redirection can lag exit-code observation by a tick.
-          await sleepMs(this.hostClock, monitor.pollIntervalMs);
-          const finalChunkStartOffset = monitor.lastReadOffset;
-          const finalRead = await proc.handle.readOutput(finalChunkStartOffset);
-          monitor.lastReadOffset = finalRead.newOffset;
-          this.processMonitorContent(proc, finalRead.content, {
-            chunkStartOffset: finalChunkStartOffset,
-            includeIncompleteLine: true,
-          });
-          this.stopMonitor(proc, true);
+          await this.flushUnclaimedExit(proc, monitor);
           return;
         }
 
@@ -2207,6 +2282,8 @@ export class BackgroundProcessManager extends EventEmitter<BackgroundProcessMana
       isForeground?: boolean;
       /** Optional write-time monitor for background output. */
       monitor?: BackgroundProcessMonitorConfig;
+      /** Wake the owner when the process exits on its own (bash-only calls). */
+      exitWake?: boolean;
       /** Auto-terminate after this many seconds (background processes only) */
       timeoutSecs?: number;
       /** "off" only for a bash call the user approved to run outside the macOS agent sandbox. */
@@ -2517,7 +2594,9 @@ export class BackgroundProcessManager extends EventEmitter<BackgroundProcessMana
     workspaceId: string,
     script: string,
     outputDir: string,
-    displayName?: string
+    displayName?: string,
+    /** exitWake: wake the owner when the process exits on its own (bash-only calls). */
+    options?: { exitWake?: boolean }
   ): void {
     // Process start time: stored in meta.json, shown and compared with wake origins (#7282).
     const startTime = nodeClock.nowMs();
@@ -2556,6 +2635,10 @@ export class BackgroundProcessManager extends EventEmitter<BackgroundProcessMana
       displayName,
     };
     void handle.writeMeta(JSON.stringify(meta, null, 2));
+
+    // A migrated handle reads host-local files and an in-memory exit code, so it polls at the
+    // local cadence whatever the runtime.
+    if (options?.exitWake === true) this.armExitWake(proc, MONITOR_POLL_INTERVAL_MS_LOCAL);
 
     log.debug(`Migrated process ${processId} registered for workspace ${workspaceId}`);
     this.emitChange(workspaceId);
@@ -2709,6 +2792,7 @@ export class BackgroundProcessManager extends EventEmitter<BackgroundProcessMana
         filterExclude: monitor.exclude,
         script: boundBashMonitorRegistryScript(proc.script),
         createdAt: monitor.armMetadata.createdAt,
+        ...(monitor.armMetadata.exitWake != null ? { exitWake: monitor.armMetadata.exitWake } : {}),
         ...(lastMatch != null ? { match: { throughOffset: lastMatch.matchedThroughOffset } } : {}),
         ...(monitor.settlementDisposition != null
           ? {
@@ -3254,16 +3338,21 @@ export class BackgroundProcessManager extends EventEmitter<BackgroundProcessMana
 
   private armSpawnMonitor(
     proc: BackgroundProcess,
-    config: { displayName: string; monitor?: BackgroundProcessMonitorConfig },
+    config: {
+      displayName: string;
+      monitor?: BackgroundProcessMonitorConfig;
+      exitWake?: boolean;
+    },
     runtime: Runtime
   ): void {
-    if (config.monitor && !proc.isForeground) {
-      // The fast tick is only affordable when the handle probes host-local record files with
-      // fs (see spawnProcess); devcontainer records need a docker exec per probe, so they
-      // poll at the remote cadence like SSH.
-      const pollIntervalMs = spawnRecordsAreHostLocal(runtime)
-        ? MONITOR_POLL_INTERVAL_MS_LOCAL
-        : MONITOR_POLL_INTERVAL_MS_REMOTE;
+    if (proc.isForeground) return;
+    // The fast tick is only affordable when the handle probes host-local record files with
+    // fs (see spawnProcess); devcontainer records need a docker exec per probe, so they
+    // poll at the remote cadence like SSH.
+    const pollIntervalMs = spawnRecordsAreHostLocal(runtime)
+      ? MONITOR_POLL_INTERVAL_MS_LOCAL
+      : MONITOR_POLL_INTERVAL_MS_REMOTE;
+    if (config.monitor) {
       const armMetadata: MonitorArmedPayload = {
         processId: proc.id,
         taskId: `bash:${proc.id}`,
@@ -3277,10 +3366,53 @@ export class BackgroundProcessManager extends EventEmitter<BackgroundProcessMana
       };
       proc.monitor = this.createMonitorState(config.monitor, { pollIntervalMs, armMetadata });
       this.startMonitorTail(proc);
-      // spawn() is the only place monitors are ever armed (registerMigratedProcess never
-      // sets one), so this single emit keeps the persisted armed-monitor registry complete.
+      // spawn() is the only place a filter monitor is ever armed (registerMigratedProcess arms
+      // only exit wakes, which are not persisted), so this single emit keeps the persisted
+      // armed-monitor registry complete.
       this.emit("monitor:armed", proc.workspaceId, armMetadata);
+    } else if (config.exitWake === true) {
+      // A bash call passes one or the other; a filter monitor takes precedence because it
+      // already wakes at settlement unless wake_on_exit=false said not to.
+      this.armExitWake(proc, pollIntervalMs);
     }
+  }
+
+  /** Arms a bash-only exit wake. It stays in memory: no "monitor:armed", no registry record. */
+  private armExitWake(proc: BackgroundProcess, pollIntervalMs: number): void {
+    const armMetadata: MonitorArmedPayload = {
+      processId: proc.id,
+      taskId: `bash:${proc.id}`,
+      workspaceId: proc.workspaceId,
+      ...(proc.displayName !== undefined ? { displayName: proc.displayName } : {}),
+      filter: EXIT_WAKE_MONITOR_CONFIG.filter,
+      filterExclude: EXIT_WAKE_MONITOR_CONFIG.exclude,
+      script: proc.script,
+      // Record time: wall clock until #7282 moves its consumers to HostClock.
+      createdAt: new Date(nodeClock.nowMs()).toISOString(),
+      exitWake: {
+        // A command moved from a remote exec records pid 0: Xum has no process group to name.
+        ...(proc.pid > 0 ? { pid: proc.pid } : {}),
+        logPath: backgroundOutputLogPath(proc.outputDir),
+      },
+    };
+    proc.monitor = this.createMonitorState(EXIT_WAKE_MONITOR_CONFIG, {
+      pollIntervalMs,
+      armMetadata,
+    });
+    this.startMonitorTail(proc);
+  }
+
+  /**
+   * A user Stop ends this exit wake for good: the process keeps running and never wakes its
+   * owner, even if it already exited and its wake is still undelivered. `createdAt` names the
+   * generation the Stop saw, so a newer process under the same ID keeps its wake.
+   */
+  cancelExitWake(processId: string, createdAt: string): void {
+    const proc = this.processes.get(processId);
+    const monitor = proc?.monitor;
+    if (proc == null || monitor == null || watchesOutput(monitor)) return;
+    if (monitor.armMetadata.createdAt !== createdAt) return;
+    this.cancelMonitor(proc);
   }
 
   private async recordRootBlockers(

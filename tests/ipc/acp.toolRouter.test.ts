@@ -137,6 +137,33 @@ describe("ACP ToolRouter", () => {
     );
   });
 
+  it("passes the ACP terminal options of a bash call that spells script as command", async () => {
+    const requests: unknown[] = [];
+    const { router } = createRouter({
+      createTerminal: async (request: unknown) => {
+        requests.push(request);
+        return {
+          id: "term-1",
+          currentOutput: async () => ({ output: "hello\n", truncated: false }),
+          waitForExit: async () => ({ exitCode: 0 }),
+          kill: async () => undefined,
+          release: async () => undefined,
+          [Symbol.asyncDispose]: async () => undefined,
+        };
+      },
+    });
+
+    const result = await router.delegateToEditor("session-1", "bash", {
+      command: "echo hello",
+      cwd: "/tmp",
+      env: { A: "1" },
+      outputByteLimit: 1024,
+    });
+
+    expect(result).toMatchObject({ success: true, output: "hello\n" });
+    expect(requests).toEqual([expect.objectContaining({ cwd: "/tmp", outputByteLimit: 1024 })]);
+  });
+
   it("reads terminal output after delegated command exit", async () => {
     let waitForExitResolved = false;
     const callOrder: string[] = [];
@@ -271,6 +298,101 @@ describe("ACP ToolRouter", () => {
       exitCode: 0,
     });
     expect(armedDelays).not.toContain(BASH_DEFAULT_TIMEOUT_SECS * 1000);
+  });
+
+  it("moves a delegated bash-only call to the background after async_after_ms, never killing it", async () => {
+    let killCalls = 0;
+    let releaseCalls = 0;
+    let resolveExit: (exit: { exitCode?: number | null }) => void = () => undefined;
+    const exit = new Promise<{ exitCode?: number | null }>((resolve) => {
+      resolveExit = resolve;
+    });
+    const { router } = createRouter({
+      createTerminal: async () => ({
+        id: "bash-only-term",
+        currentOutput: async () => ({ output: "", truncated: false }),
+        waitForExit: async () => await exit,
+        kill: async () => {
+          killCalls += 1;
+          return undefined;
+        },
+        release: async () => {
+          releaseCalls += 1;
+        },
+        [Symbol.asyncDispose]: async () => {
+          releaseCalls += 1;
+        },
+      }),
+    });
+
+    const { result, armedDelays } = await withRecordedTimeouts(() =>
+      router.delegateToEditor("session-1", "bash", {
+        command: "tail -f /tmp/log",
+        description: "Follow the log",
+        async_after_ms: 20,
+      })
+    );
+
+    expect(result).toMatchObject({
+      success: true,
+      output: "Background process started with ID: bash-only-term",
+    });
+    expect(armedDelays).toContain(20);
+    expect(armedDelays).not.toContain(BASH_DEFAULT_TIMEOUT_SECS * 1000);
+    // Still running: neither killed nor released until it exits.
+    expect(killCalls).toBe(0);
+    expect(releaseCalls).toBe(0);
+    resolveExit({ exitCode: 0 });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(releaseCalls).toBe(1);
+  });
+
+  it("starts a delegated bash-only call in the background at async_after_ms 0", async () => {
+    let waitForExitCalls = 0;
+    const { router } = createRouter({
+      createTerminal: async () => ({
+        id: "bash-only-bg",
+        currentOutput: async () => ({ output: "", truncated: false }),
+        waitForExit: async () => {
+          waitForExitCalls += 1;
+          return await new Promise(() => undefined);
+        },
+        kill: async () => undefined,
+        release: async () => undefined,
+        [Symbol.asyncDispose]: async () => undefined,
+      }),
+    });
+
+    const { result, armedDelays } = await withRecordedTimeouts(() =>
+      router.delegateToEditor("session-1", "bash", {
+        command: "bun run dev",
+        description: "Dev server",
+        async_after_ms: 0,
+      })
+    );
+
+    expect(result).toMatchObject({ output: "Background process started with ID: bash-only-bg" });
+    expect(waitForExitCalls).toBe(1);
+    // Started in the background with no lifetime bound.
+    expect(armedDelays).toEqual([]);
+  });
+
+  it("returns the output of a delegated bash-only call that exits within async_after_ms", async () => {
+    const { router } = createRouter({
+      createTerminal: async () => ({
+        id: "bash-only-fast",
+        currentOutput: async () => ({ output: "/repo\n", truncated: false }),
+        waitForExit: async () => ({ exitCode: 0 }),
+        kill: async () => undefined,
+        release: async () => undefined,
+        [Symbol.asyncDispose]: async () => undefined,
+      }),
+    });
+
+    for (const params of [{ command: "pwd", description: "Where am I" }, { command: "pwd" }]) {
+      const result = await router.delegateToEditor("session-1", "bash", params);
+      expect(result).toMatchObject({ success: true, output: "/repo\n", exitCode: 0 });
+    }
   });
 
   it("honors timeout_secs for delegated file_read calls", async () => {

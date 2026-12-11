@@ -127,6 +127,15 @@ export type BackgroundMonitorProbeResult<T> =
   | { success: true; value: T }
   | { success: false; error: string };
 
+/** Host-local evidence of a child process, and how it ended once it exited. */
+export interface LocalChildProcess extends HolderEvidence {
+  /**
+   * Set when the child exits: the signal that ended it, else null. A local exec reports a signal
+   * death as exit code 0, so a migrated handle's exitedBySignal reads the signal here.
+   */
+  exitSignal?: NodeJS.Signals | null;
+}
+
 /**
  * Handle to a background process.
  * Abstracts away whether process is local or remote.
@@ -138,7 +147,7 @@ export interface BackgroundHandle {
   /** Output directory containing output.log, meta.json, exit_code */
   readonly outputDir: string;
   /** Host-local process evidence retained after exit. */
-  readonly localProcess?: HolderEvidence;
+  readonly localProcess?: LocalChildProcess;
 
   /**
    * Get the exit code if the process has exited.
@@ -149,6 +158,12 @@ export interface BackgroundHandle {
 
   /** Strict exit-code probe used only by monitor polling. */
   getExitCodeForMonitor?(): Promise<BackgroundMonitorProbeResult<number | null>>;
+
+  /**
+   * After exit: whether the handle has evidence that a signal ended the process, whatever exit
+   * code it recorded. False without evidence, including when the evidence cannot be read.
+   */
+  exitedBySignal(): Promise<boolean>;
 
   /**
    * Terminate the process (SIGTERM → wait → SIGKILL).
@@ -212,7 +227,7 @@ export interface BackgroundOutputRead {
  */
 export interface ExecStream {
   /** Host-local child identity for later migration and liveness checks. */
-  localProcess?: HolderEvidence;
+  localProcess?: LocalChildProcess;
   /** Standard output stream */
   stdout: ReadableStream<Uint8Array>;
   /** Standard error stream */
