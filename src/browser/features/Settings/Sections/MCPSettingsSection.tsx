@@ -7,6 +7,7 @@ import {
   useMcpAppViewDomains,
 } from "./McpAppViewDomains";
 import { getOwn } from "@/common/utils/getOwn";
+import { offeredAllowedTools } from "@/browser/components/WorkspaceMCPModal/toolAllowlist";
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { useAPI, useLiveAPI } from "@/browser/contexts/API";
 import { useGlobalSecretKeys } from "./SecretsSection";
@@ -106,8 +107,9 @@ const ToolAllowlistSection: React.FC<{
     setLocalAllowlist(currentAllowlist ?? [...availableTools]);
   }, [currentAllowlist, availableTools]);
 
-  const allAllowed = localAllowlist.length === availableTools.length;
-  const allDisabled = localAllowlist.length === 0;
+  const offeredAllowed = offeredAllowedTools(localAllowlist, availableTools);
+  const allAllowed = offeredAllowed.length === availableTools.length;
+  const allDisabled = offeredAllowed.length === 0;
 
   const handleToggleTool = useCallback(
     async (toolName: string, allowed: boolean) => {
@@ -192,7 +194,7 @@ const ToolAllowlistSection: React.FC<{
       <ToolsDisclosureButton
         expanded={expanded}
         onToggle={() => setExpanded(!expanded)}
-        summary={`Tools: ${localAllowlist.length}/${availableTools.length}`}
+        summary={`Tools: ${offeredAllowed.length}/${availableTools.length}`}
         testedAt={testedAt}
         saving={saving}
       />
@@ -201,7 +203,7 @@ const ToolAllowlistSection: React.FC<{
         <div className="mt-2">
           <ToolSelector
             availableTools={availableTools}
-            allowedTools={localAllowlist}
+            allowedTools={offeredAllowed}
             onToggle={(tool, allowed) => void handleToggleTool(tool, allowed)}
             onSelectAll={() => void handleAllowAll()}
             onSelectNone={() => void handleSelectNone()}
