@@ -91,20 +91,21 @@ function buildTooLargeMessage(bytes: number): string {
   return `Attachment is too large (${formatBytesAsMegabytes(bytes)}). The maximum supported size is ${formatBytesAsMegabytes(MAX_ATTACH_FILE_SIZE_BYTES)}.`;
 }
 
-function isNotFoundError(error: unknown): boolean {
+/** Why a path opened no file, when it is the path's fault: it names none, or none readable. */
+function missingFileReason(error: unknown): "File not found" | "Permission denied" | null {
   const message = getErrorMessage(error);
-  return message.includes("ENOENT") || message.toLowerCase().includes("not found");
+  if (message.includes("ENOENT") || message.toLowerCase().includes("not found")) {
+    return "File not found";
+  }
+  if (message.includes("EACCES") || message.toLowerCase().includes("permission denied")) {
+    return "Permission denied";
+  }
+  return null;
 }
 
 function buildMissingFileError(resolvedPath: string, error: unknown): Error {
-  const message = getErrorMessage(error);
-  if (isNotFoundError(error)) {
-    return new Error(`File not found: ${resolvedPath}`);
-  }
-  if (message.includes("EACCES") || message.toLowerCase().includes("permission denied")) {
-    return new Error(`Permission denied: ${resolvedPath}`);
-  }
-  return new Error(message);
+  const reason = missingFileReason(error);
+  return new Error(reason == null ? getErrorMessage(error) : `${reason}: ${resolvedPath}`);
 }
 
 // A model writes a file with bash and then attaches it, but a direct tool expands no shell
@@ -123,7 +124,7 @@ const SCRATCH_MATCH_TIMEOUT_SECONDS = 5;
 
 /**
  * Files under the scratch dir with the missing file's name. A failed search finds none: the hint
- * never replaces the not-found error.
+ * never replaces the path's own error.
  */
 async function findScratchFilesNamed(
   args: ReadAttachmentFromPathArgs,
@@ -153,21 +154,17 @@ async function findScratchFilesNamed(
   }
 }
 
-/** The not-found error, with where the workspace's scratch dir really is and what to pass. */
-async function buildMissingScratchFileError(
+/** Where the scratch dir really is, and the file to pass when it holds one by the path's name. */
+async function describeScratchDirFor(
   args: ReadAttachmentFromPathArgs,
   scratchDir: string,
   resolvedPath: string
-): Promise<Error> {
+): Promise<string> {
   const matches = await findScratchFilesNamed(args, scratchDir, path.basename(resolvedPath));
-  const where = `File not found: ${resolvedPath}. $XUM_SCRATCH_DIR is ${scratchDir}`;
-  if (matches.length === 1) {
-    return new Error(`${where}, and it holds a file of that name: pass ${matches[0]}`);
-  }
-  if (matches.length > 1) {
-    return new Error(`${where}, and it holds files of that name: ${matches.join(", ")}`);
-  }
-  return new Error(`${where}; a path may start with $XUM_SCRATCH_DIR.`);
+  const where = `$XUM_SCRATCH_DIR is ${scratchDir}`;
+  if (matches.length === 1) return `${where}, and it holds a file of that name: pass ${matches[0]}`;
+  if (matches.length > 1) return `${where}, and it holds files of that name: ${matches.join(", ")}`;
+  return `${where}; a path may start with $XUM_SCRATCH_DIR.`;
 }
 
 async function statRegularFile(
@@ -178,10 +175,11 @@ async function statRegularFile(
   try {
     fileStat = await args.runtime.stat(resolvedPath, args.abortSignal);
   } catch (error) {
-    if (args.scratchDir != null && isNotFoundError(error)) {
-      throw await buildMissingScratchFileError(args, args.scratchDir, resolvedPath);
-    }
-    throw buildMissingFileError(resolvedPath, error);
+    const failure = buildMissingFileError(resolvedPath, error);
+    // A guessed dir names no file, or (as another user's home) none readable.
+    if (args.scratchDir == null || missingFileReason(error) == null) throw failure;
+    const scratch = await describeScratchDirFor(args, args.scratchDir, resolvedPath);
+    throw new Error(`${failure.message}. ${scratch}`);
   }
 
   if (fileStat.isDirectory) {
