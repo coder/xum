@@ -53,7 +53,7 @@ enum ExperimentSettings {
         Definition(id: "perfFlightRecorder", name: "Performance flight recorder", showInSettings: true,
                    description: "Record event-loop delay, garbage collection, heap and long-frame samples in memory to help diagnose slowness. After a detected stall it also writes a short CPU profile of the activity that follows (not the stall itself) to perf/captures in the Xum home folder (~/.xum by default). Starting a profile pauses the backend for a moment (over a second on a busy machine). Samples and profiles stay on the machine running the Xum backend this window is connected to (this machine for the desktop app); nothing is sent to any other service"),
         Definition(id: "bash-only", name: "Bash-only mode", showInSettings: true,
-                   description: "The model's only tool is bash (plus the provider's web tools); every other Xum tool and MCP server is a `xum tool` command it runs from bash. Applies to local and worktree workspaces with the agent sandbox off; other chats keep the full toolset. Plan agents cannot be picked in a bash-only chat."),
+                   description: "The model's only tool is bash (plus the provider's web tools); every other Xum tool and MCP server is a `xum tool` command it runs from bash. Applies to local and worktree workspaces with the agent sandbox off; other chats keep the full toolset. A Xum server not started as the desktop app or the `xum` command, such as the Docker image, keeps the full toolset in every chat. Plan agents cannot be picked in a bash-only chat."),
     ]
 
     /// SUB_EXPERIMENT_PARENTS in settingsRegistry.tsx: each renders under its parent while the

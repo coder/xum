@@ -81,15 +81,25 @@ const retitle = tool({
 });
 
 /** Answers per target, as task_workspace_lifecycle and task_remove do. */
+const ARCHIVE_STATUSES: Record<string, string> = {
+  missing: "not_found",
+  // Still running, so not archived or removed.
+  running: "active",
+  blocked: "requires_archive",
+};
 const archive = tool({
   description: "Archives tasks.",
   inputSchema: z.object({ task_ids: z.array(z.string()) }),
   execute: ({ task_ids }: { task_ids: string[] }) => ({
-    results: task_ids.map((taskId) => ({
-      taskId,
-      status: taskId === "missing" ? "not_found" : "archived",
-    })),
+    results: task_ids.map((taskId) => ({ taskId, status: ARCHIVE_STATUSES[taskId] ?? "archived" })),
   }),
+});
+
+/** Answers as set_goal does: a top-level `active` status is a success, not a running target. */
+const goal = tool({
+  description: "Sets a goal.",
+  inputSchema: z.object({}),
+  execute: () => ({ success: true, status: "active" }),
 });
 
 const throwing = tool({
@@ -146,6 +156,7 @@ beforeAll(async () => {
     failing,
     retitle,
     archive,
+    goal,
     throwing,
     ...mcpTools,
   };
@@ -216,6 +227,7 @@ describe("xum tool", () => {
       "fixture_match",
       "fixture_search",
       "fixture_snapshot",
+      "goal",
       "paged",
       "retitle",
       "spawnish",
@@ -363,6 +375,14 @@ describe("xum tool", () => {
     expect(partly).toMatchObject({ code: 1, stdout: "" });
     expect(partly.stderr).toContain("not_found");
     expect(await xum(["archive", "--task-ids", "t1"])).toMatchObject({ code: 0, stderr: "" });
+
+    // A target the tool left in place (still running, or blocked on a step first) is not done.
+    for (const notDone of ["running", "blocked"]) {
+      const kept = await xum(["archive", "--task-ids", "t1", "--task-ids", notDone]);
+      expect(kept).toMatchObject({ code: 1, stdout: "" });
+      expect(kept.stderr).toContain(ARCHIVE_STATUSES[notDone]);
+    }
+    expect(await xum(["goal"])).toMatchObject({ code: 0, stderr: "" });
   });
 
   test("media parts are saved to files and their paths printed; --output json prints what the model sees", async () => {

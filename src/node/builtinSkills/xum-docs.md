@@ -33,8 +33,8 @@ agent_skill_read_file({
 If the bundled docs don’t mention something (or you suspect the docs site has newer info), use `web_fetch`:
 
 ```ts
-web_fetch({ url: "https://mux.coder.com/config/models" });
-web_fetch({ url: "https://mux.coder.com/agents" });
+web_fetch({ url: "https://xum.cdr.dev/config/models" });
+web_fetch({ url: "https://xum.cdr.dev/agents" });
 ```
 
 #### Docs tree (auto-generated)
@@ -151,4 +151,4 @@ Notes:
 ## Links
 
 - **GitHub**: https://github.com/coder/mux
-- **Documentation**: https://mux.coder.com
+- **Documentation**: https://xum.cdr.dev

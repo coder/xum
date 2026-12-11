@@ -508,11 +508,25 @@ const FAILURE_STATUSES: ReadonlySet<unknown> = new Set([
   "rate_limited",
 ]);
 
+/**
+ * Per-target statuses where the tool left the target as it was: still running (`active`), or
+ * blocked until another step runs first. Rows only: a top-level `active` (set_goal) is a success.
+ */
+const NOT_DONE_TARGET_STATUSES: ReadonlySet<unknown> = new Set([
+  "active",
+  "requires_archive",
+  "requires_confirmation",
+]);
+
 function isFailureStatus(output: Record<string, unknown>): boolean {
   const rows: unknown[] = Array.isArray(output.results) ? output.results : [];
   return (
     FAILURE_STATUSES.has(output.status) ||
-    rows.some((row) => isPlainObject(row) && FAILURE_STATUSES.has(row.status))
+    rows.some(
+      (row) =>
+        isPlainObject(row) &&
+        (FAILURE_STATUSES.has(row.status) || NOT_DONE_TARGET_STATUSES.has(row.status))
+    )
   );
 }
 

@@ -238,7 +238,7 @@ export const EXPERIMENTS: Record<ExperimentId, ExperimentDefinition> = {
     id: EXPERIMENT_IDS.BASH_ONLY,
     name: "Bash-only mode",
     description:
-      "The model's only tool is bash (plus the provider's web tools); every other Xum tool and MCP server is a `xum tool` command it runs from bash. Applies to local and worktree workspaces with the agent sandbox off; other chats keep the full toolset. Plan agents cannot be picked in a bash-only chat.",
+      "The model's only tool is bash (plus the provider's web tools); every other Xum tool and MCP server is a `xum tool` command it runs from bash. Applies to local and worktree workspaces with the agent sandbox off; other chats keep the full toolset. A Xum server not started as the desktop app or the `xum` command, such as the Docker image, keeps the full toolset in every chat. Plan agents cannot be picked in a bash-only chat.",
     enabledByDefault: false,
     platformRestriction: ["darwin", "linux"],
     showInSettings: true,
