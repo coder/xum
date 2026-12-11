@@ -13767,6 +13767,13 @@ export class AgentSession {
     return this.savedExperimentsAdoption;
   }
 
+  /** A set adopted from a file saved for another window: this window takes the live flags. */
+  private checkAdoptedExperiments(windowKey: string): void {
+    const adoptedKey = this.unverifiedExperimentsWindowKey;
+    this.unverifiedExperimentsWindowKey = undefined;
+    if (adoptedKey !== undefined && adoptedKey !== windowKey) this.windowExperiments = undefined;
+  }
+
   /**
    * Restore the window's saved state once per session (after a server restart). The file must
    * name the same window: its first row id. A file left from an older window (a failed delete,
@@ -13783,10 +13790,7 @@ export class AgentSession {
       // load() returns null when a window boundary ran during the read. A rollover that
       // started meanwhile swapped in its own map: the saved file is not its window.
       if (this.memoryContextByModelString !== map) return;
-      const adoptedKey = this.unverifiedExperimentsWindowKey;
-      this.unverifiedExperimentsWindowKey = undefined;
-      // A set adopted from a file saved for another window: this window takes the live flags.
-      if (adoptedKey !== undefined && adoptedKey !== windowKey) this.windowExperiments = undefined;
+      this.checkAdoptedExperiments(windowKey);
       if (saved?.windowKey !== windowKey) return;
       for (const [modelString, cached] of saved.contexts) {
         if (!map.has(modelString)) map.set(modelString, cached);
