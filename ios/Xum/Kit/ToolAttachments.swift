@@ -1,0 +1,140 @@
+import Foundation
+
+/// One attachment part of a tool result (web: `ToolAttachmentPart`): a model
+/// attachment (`media`) or a user-preview-only file (`display_file`).
+nonisolated struct ToolAttachmentPart: Equatable, Sendable {
+    enum Kind: Equatable, Sendable { case media, displayFile }
+    var kind: Kind
+    var data: String
+    var mediaType: String
+    var filename: String?
+    var sizeBytes: Int?
+}
+
+/// A markdown file preview: the decoded text capped like the web, plus whether it was cut.
+nonisolated struct ToolAttachmentMarkdownPreview: Equatable, Sendable {
+    var content: String
+    var truncated: Bool
+}
+
+/// What the transcript renders for one attachment part (web: ToolResultImages,
+/// MediaAttachmentDownloadCard, DisplayOnlyFile).
+nonisolated enum ToolAttachmentCard: Equatable, Sendable {
+    /// Inline image; the thumbnail opens it full screen.
+    case image(dataUrl: String, filename: String?)
+    /// Model attachment without an inline preview (PDF, SVG, invalid bytes).
+    case downloadOnly(label: String, mediaType: String, filename: String?, data: Data?)
+    /// User-preview-only file: name/type/size row, optional markdown preview, share.
+    case displayFile(label: String, mediaType: String, sizeBytes: Int?, preview: ToolAttachmentMarkdownPreview?, data: Data?)
+
+    var isImage: Bool { if case .image = self { return true }; return false }
+}
+
+nonisolated enum ToolAttachments {
+    /// Placeholder markers the PTC bridge leaves on nested-in-carrier results
+    /// (web: toolAttachmentParts.ts). A stub card would duplicate the parent
+    /// code_execution card's real attachment as a broken preview; budget-
+    /// exceeded stubs are not carried and must stay visible as evidence.
+    static let mediaDataStub = "[base64 omitted: media is delivered to the model as an attachment on this code_execution result]"
+    static let displayDataStub = "[base64 omitted: file is shown to the user on this code_execution result; its bytes are never sent to the model]"
+
+    /// Image types the inline gallery renders (web: ALLOWED_IMAGE_TYPES). SVG is
+    /// excluded on purpose: it can carry scripts.
+    static let imageMediaTypes: Set<String> = ["image/png", "image/jpeg", "image/jpg", "image/gif", "image/webp", "image/avif", "image/bmp"]
+    static let markdownPreviewMediaTypes: Set<String> = ["text/markdown", "text/x-markdown"]
+    static let markdownPreviewCharLimit = 50_000
+
+    private static let maxBase64Chars = 15_000_000
+
+    /// The attachment parts of a tool result: a content result's value array
+    /// (attach_file and friends) or a code_execution carrier's `attachments`.
+    /// Malformed members are dropped, never thrown on: history replays hand
+    /// this unvalidated persisted JSON (self-healing, AGENTS.md).
+    static func parts(_ output: JSONValue?) -> [ToolAttachmentPart] {
+        guard let output, case .object(let o) = output else { return [] }
+        var raw: [JSONValue] = []
+        if o["type"]?.string == "content", case .array(let value) = o["value"] {
+            raw = value
+        } else if case .array(let attachments) = o["attachments"] {
+            raw = attachments
+        }
+        return raw.compactMap(part(from:))
+    }
+
+    private static func part(from value: JSONValue) -> ToolAttachmentPart? {
+        guard let data = value["data"]?.string, let mediaType = value["mediaType"]?.string else { return nil }
+        guard data != mediaDataStub, data != displayDataStub else { return nil }
+        let filename = value["filename"].flatMap { $0.string }.flatMap { $0.isEmpty ? nil : $0 }
+        switch value["type"]?.string {
+        case "media":
+            return ToolAttachmentPart(kind: .media, data: data, mediaType: mediaType, filename: filename, sizeBytes: nil)
+        case "display_file":
+            return ToolAttachmentPart(kind: .displayFile, data: data, mediaType: mediaType, filename: filename, sizeBytes: displayFileSize(value))
+        default:
+            return nil
+        }
+    }
+
+    private static func displayFileSize(_ value: JSONValue) -> Int? {
+        guard value["providerOptions"]?["mux"]?["displayOnly"]?.bool == true else { return nil }
+        return value["providerOptions"]?["mux"]?["size"]?.int
+    }
+
+    /// How each parsed part renders (web: AttachFileToolCall's split, ToolResultImages'
+    /// sanitizeImageData, AttachmentCards' DisplayOnlyFile).
+    static func cards(from parts: [ToolAttachmentPart]) -> [ToolAttachmentCard] {
+        parts.map { part in
+            let normalized = normalizeMediaType(part.mediaType)
+            switch part.kind {
+            case .media:
+                if let dataUrl = imageDataUrl(mediaType: part.mediaType, data: part.data) {
+                    return .image(dataUrl: dataUrl, filename: part.filename)
+                }
+                return .downloadOnly(label: part.filename ?? "Attachment (\(normalized))", mediaType: normalized,
+                                     filename: part.filename, data: base64Data(part.data))
+            case .displayFile:
+                return .displayFile(label: part.filename ?? "Attachment (\(normalized))", mediaType: normalized,
+                                    sizeBytes: part.sizeBytes, preview: markdownPreview(mediaType: part.mediaType, data: part.data),
+                                    data: base64Data(part.data))
+            }
+        }
+    }
+
+    static func cards(_ output: JSONValue?) -> [ToolAttachmentCard] {
+        cards(from: parts(output))
+    }
+
+    /// Web sanitizeImageData: an allowed type and valid base64 make a data URL. Media
+    /// type parameters are not stripped here (parity: `image/png;charset=x` never goes
+    /// inline); only exact allowlist entries render.
+    static func imageDataUrl(mediaType: String, data: String) -> String? {
+        let normalized = mediaType.lowercased().trimmingCharacters(in: .whitespaces)
+        guard imageMediaTypes.contains(normalized), isValidBase64(data) else { return nil }
+        return "data:\(normalized);base64,\(data)"
+    }
+
+    /// Web normalizeAttachmentMediaType: lowercase, trim, drop `;parameters`.
+    static func normalizeMediaType(_ mediaType: String) -> String {
+        mediaType.lowercased().trimmingCharacters(in: .whitespaces).split(separator: ";").first.map(String.init) ?? ""
+    }
+
+    /// Web isValidBase64AttachmentData: strict base64 alphabet, optional padding, size bound.
+    static func isValidBase64(_ data: String) -> Bool {
+        guard data.count <= maxBase64Chars, data.firstMatch(of: /^[A-Za-z0-9+\/]*={0,2}$/) != nil else { return false }
+        return true
+    }
+
+    private static func base64Data(_ data: String) -> Data? {
+        guard isValidBase64(data) else { return nil }
+        return Data(base64Encoded: data)
+    }
+
+    /// Web AttachmentCards' markdown preview: a markdown-typed display file whose bytes
+    /// decode as UTF-8 shows the text, capped at the preview limit.
+    static func markdownPreview(mediaType: String, data: String) -> ToolAttachmentMarkdownPreview? {
+        guard markdownPreviewMediaTypes.contains(normalizeMediaType(mediaType)), let raw = base64Data(data) else { return nil }
+        guard let text = String(data: raw, encoding: .utf8) else { return nil }
+        guard text.count > markdownPreviewCharLimit else { return ToolAttachmentMarkdownPreview(content: text, truncated: false) }
+        return ToolAttachmentMarkdownPreview(content: String(text.prefix(markdownPreviewCharLimit)), truncated: true)
+    }
+}

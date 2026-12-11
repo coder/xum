@@ -1,0 +1,177 @@
+import Foundation
+import Testing
+@testable import Xum
+
+private let pngBase64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
+private let mediaStub = "[base64 omitted: media is delivered to the model as an attachment on this code_execution result]"
+private let displayStub = "[base64 omitted: file is shown to the user on this code_execution result; its bytes are never sent to the model]"
+private let budgetStub = "[media omitted: aggregate attachment budget for this code_execution call was exceeded; attach fewer or smaller files in one call]"
+
+private func media(_ data: JSONValue, _ mediaType: JSONValue, filename: JSONValue? = nil) -> JSONValue {
+    var o: [String: JSONValue] = ["type": "media", "data": data, "mediaType": mediaType]
+    if let filename { o["filename"] = filename }
+    return .object(o)
+}
+
+private func displayFile(_ data: JSONValue, _ mediaType: JSONValue, filename: JSONValue? = nil, size: JSONValue? = nil) -> JSONValue {
+    var o: [String: JSONValue] = ["type": "display_file", "data": data, "mediaType": mediaType]
+    if let filename { o["filename"] = filename }
+    if let size { o["providerOptions"] = ["mux": ["displayOnly": true, "size": size]] }
+    return .object(o)
+}
+
+private func contentResult(_ value: [JSONValue]) -> JSONValue {
+    ["type": "content", "value": .array(value)]
+}
+
+private func markdownBase64(_ text: String) -> String {
+    Data(text.utf8).base64EncodedString()
+}
+
+@Suite("ToolAttachments parsing")
+struct ToolAttachmentTests {
+
+    // MARK: parts(output)
+
+    @Test func contentResultSplitsMediaAndDisplayFileParts() {
+        let output = contentResult([
+            ["type": "text", "text": "[Attachment prepared: report.pdf]"],
+            media(.string(pngBase64), "image/png", filename: "shot.png"),
+            media(.string("JVBERi0="), "application/pdf", filename: "report.pdf"),
+            displayFile(.string(markdownBase64("# Hello")), "text/markdown", filename: "notes.md", size: .number(7)),
+        ])
+        let parts = ToolAttachments.parts(output)
+        #expect(parts == [
+            ToolAttachmentPart(kind: .media, data: pngBase64, mediaType: "image/png", filename: "shot.png", sizeBytes: nil),
+            ToolAttachmentPart(kind: .media, data: "JVBERi0=", mediaType: "application/pdf", filename: "report.pdf", sizeBytes: nil),
+            ToolAttachmentPart(kind: .displayFile, data: markdownBase64("# Hello"), mediaType: "text/markdown", filename: "notes.md", sizeBytes: 7),
+        ])
+    }
+
+    @Test func malformedAndMissingPartsAreDropped() {
+        let output = contentResult([
+            media(.null, "image/png"),
+            media(.string(pngBase64), .number(3)),
+            displayFile(.string(pngBase64), "text/html", filename: .number(7)),
+            .string("not an attachment"),
+            media(.string(pngBase64), "image/png", filename: .number(7)),
+            media(.string(pngBase64), "image/png", filename: ""),
+            media(.string(pngBase64), "image/png"),
+        ])
+        let parts = ToolAttachments.parts(output)
+        // Junk filenames only nil out the name (web r24/r25); they never drop the part.
+        #expect(parts.count == 4)
+        #expect(parts.allSatisfy { $0.filename == nil })
+    }
+
+    @Test func nonContentResultsYieldNothing() {
+        #expect(ToolAttachments.parts(["success": false, "error": "nope"]).isEmpty)
+        #expect(ToolAttachments.parts(nil).isEmpty)
+        #expect(ToolAttachments.parts(["type": "text", "text": "plain"]).isEmpty)
+    }
+
+    @Test func carriedStubsAreFilteredButBudgetStubStays() {
+        let output = contentResult([
+            media(.string(mediaStub), "image/png", filename: "a.png"),
+            displayFile(.string(displayStub), "text/html", filename: "b.html"),
+            media(.string(budgetStub), "image/png", filename: "c.png"),
+        ])
+        let parts = ToolAttachments.parts(output)
+        #expect(parts.map({ $0.filename }) == ["c.png"])
+    }
+
+    @Test func codeExecutionCarrierAttachmentsParse() {
+        let carrier = ["success": true, "result": "ran", "attachments": .array([
+            media(.string(pngBase64), "image/png", filename: "shot.png"),
+            displayFile(.string("<h1>hi</h1>"), "text/html", filename: "index.html", size: .number(11)),
+        ])] as JSONValue
+        let parts = ToolAttachments.parts(carrier)
+        #expect(parts.count == 2)
+        #expect(parts[0].kind == .media)
+        #expect(parts[1].kind == .displayFile)
+        #expect(parts[1].sizeBytes == 11)
+    }
+
+    @Test func nonArrayCarrierAttachmentsYieldNothing() {
+        #expect(ToolAttachments.parts(["success": true, "attachments": "junk"]).isEmpty)
+        #expect(ToolAttachments.parts(["success": true, "attachments": ["media": 1]]).isEmpty)
+    }
+
+    @Test func displayFileSizeNeedsDisplayOnlyTrueAndNumericSize() {
+        let withoutMux = displayFile(.string("aGk="), "text/html") // no providerOptions
+        let plain = ["type": "display_file", "data": "aGk=", "mediaType": "text/html", "providerOptions": ["mux": ["size": .number(5)]]] as JSONValue
+        let stringSize = displayFile(.string("aGk="), "text/html", size: "5")
+        #expect(ToolAttachments.parts(withoutMux).first?.sizeBytes == nil)
+        #expect(ToolAttachments.parts(plain).first?.sizeBytes == nil)
+        #expect(ToolAttachments.parts(stringSize).first?.sizeBytes == nil)
+    }
+
+    // MARK: cards
+
+    @Test func allowedImageBecomesInlineImage() {
+        let cards = ToolAttachments.cards(contentResult([media(.string(pngBase64), "image/png", filename: "shot.png")]))
+        #expect(cards == [.image(dataUrl: "data:image/png;base64,\(pngBase64)", filename: "shot.png")])
+    }
+
+    @Test func rejectedImageTypesFallBackToDownloadOnly() {
+        for mediaType in ["application/pdf", "image/svg+xml"] {
+            let cards = ToolAttachments.cards(contentResult([media(.string("JVBERi0="), .string(mediaType))]))
+            #expect(cards == [.downloadOnly(label: "Attachment (\(mediaType))", mediaType: mediaType, filename: nil, data: Data(base64Encoded: "JVBERi0="))])
+        }
+    }
+
+    @Test func imageMediaTypeWithParametersIsNeverInline() {
+        let cards = ToolAttachments.cards(contentResult([media(.string(pngBase64), "image/png;charset=utf-8")]))
+        #expect(cards.first?.isImage != true)
+    }
+
+    @Test func invalidBase64MediaHasNoShareData() {
+        let cards = ToolAttachments.cards(contentResult([media(.string("not base64!!"), "application/pdf", filename: "x.pdf")]))
+        #expect(cards == [.downloadOnly(label: "x.pdf", mediaType: "application/pdf", filename: "x.pdf", data: nil)])
+    }
+
+    @Test func base64WithWhitespaceIsInvalid() {
+        let cards = ToolAttachments.cards(contentResult([media(.string(pngBase64 + "\n"), "image/png")]))
+        #expect(cards.first?.isImage != true)
+    }
+
+    @Test func displayFileDecodesMarkdownPreviewAndCapsIt() {
+        let long = String(repeating: "x", count: 50_001)
+        let cards = ToolAttachments.cards(contentResult([displayFile(.string(markdownBase64(long)), "text/markdown", filename: "big.md", size: .number(50_001))]))
+        guard cards.count == 1, case .displayFile(_, _, _, let preview, _) = cards[0] else { Issue.record("expected displayFile"); return }
+        #expect(preview?.content.count == 50_000)
+        #expect(preview?.truncated == true)
+    }
+
+    @Test func shortMarkdownPreviewIsNotTruncated() {
+        let cards = ToolAttachments.cards(contentResult([displayFile(.string(markdownBase64("# Title")), "text/x-markdown")]))
+        guard cards.count == 1, case .displayFile(let label, let mediaType, _, let preview, _) = cards[0] else { Issue.record("expected displayFile"); return }
+        #expect(label == "Attachment (text/x-markdown)")
+        #expect(mediaType == "text/x-markdown")
+        #expect(preview?.content == "# Title")
+        #expect(preview?.truncated == false)
+    }
+
+    @Test func nonMarkdownDisplayFileHasNoPreview() {
+        let cards = ToolAttachments.cards(contentResult([displayFile(.string(markdownBase64("<h1>hi</h1>")), "text/html", filename: "index.html", size: .number(11))]))
+        guard cards.count == 1, case .displayFile(let label, let mediaType, let size, let preview, let data) = cards[0] else { Issue.record("expected displayFile"); return }
+        #expect(label == "index.html")
+        #expect(mediaType == "text/html")
+        #expect(size == 11)
+        #expect(preview == nil)
+        #expect(data == Data("<h1>hi</h1>".utf8))
+    }
+
+    @Test func invalidUtf8DisplayFileHasNoPreview() {
+        let bad = Data([0xFF, 0xFE]).base64EncodedString()
+        let cards = ToolAttachments.cards(contentResult([displayFile(.string(bad), "text/markdown")]))
+        guard cards.count == 1, case .displayFile(_, _, _, let preview, _) = cards[0] else { Issue.record("expected displayFile"); return }
+        #expect(preview == nil)
+    }
+
+    // MARK: helpers
+
+    @Test func normalizeMediaTypeLowercasesTrimsAndDropsParameters() {
+        #expect(ToolAttachments.normalizeMediaType(" Image/PNG;charset=utf-8 ") == "image/png")
+    }
+}

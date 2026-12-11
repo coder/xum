@@ -314,6 +314,14 @@ struct ToolRow: View {
             if tool.name == "bash", tool.state == .running, !tool.liveOutput.isEmpty {
                 LiveOutput(text: tool.liveOutput).padding(.bottom, 6)
             }
+            // Attachments ride the result (attach_file, code_execution's carrier, screenshot
+            // and MCP image tools): the web shows their previews inline, not only in the detail.
+            let attachmentCards = ToolAttachments.cards(tool.output)
+            if !attachmentCards.isEmpty {
+                ToolAttachmentCards(cards: attachmentCards)
+                    .padding(.top, 2)
+                    .padding(.bottom, 6)
+            }
         }
     }
 
