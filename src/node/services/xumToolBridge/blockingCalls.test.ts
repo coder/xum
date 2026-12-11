@@ -112,7 +112,7 @@ beforeAll(async () => {
   env = {
     ...process.env,
     ...grant.env,
-    PATH: `${grant.pathDir}${path.delimiter}${process.env.PATH}`,
+    PATH: `${grant.pathDir}${path.delimiter}${process.env.PATH ?? ""}`,
   };
 });
 

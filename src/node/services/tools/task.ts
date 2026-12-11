@@ -588,7 +588,8 @@ async function stopBridgedTasks(
   );
 }
 
-const BRIDGED_CALL_ENDED = "Interrupted: the xum tool process ended, so the tasks it started were stopped";
+const BRIDGED_CALL_ENDED =
+  "Interrupted: the xum tool process ended, so the tasks it started were stopped";
 
 /**
  * A bridged task call (`xum tool task`): waits for every report with no backgrounding, and stops
@@ -601,16 +602,16 @@ async function waitForBridgedAgentReports(params: {
   taskService: ReturnType<typeof requireTaskService>;
   workspaceId: string;
   createdTasks: readonly SpawnedTaskInfo[];
-  failure: unknown;
+  failures: readonly unknown[];
   agentId: string;
   abortSignal: AbortSignal | undefined;
 }): Promise<unknown> {
   const { taskService, workspaceId, createdTasks } = params;
   const taskIds = createdTasks.map((task) => task.taskId);
   if (taskIds.length > 0) await params.bridged.started({ kind: "tasks", taskIds });
-  if (params.failure !== undefined) {
+  if (params.failures.length > 0) {
     await stopBridgedTasks(taskService, workspaceId, taskIds);
-    throw params.failure;
+    throw params.failures[0];
   }
   const waits = Promise.all(
     createdTasks.map(async (task): Promise<CompletedTaskInfo> => {
@@ -981,7 +982,7 @@ export const createTaskTool: ToolFactory = (config: ToolConfiguration) => {
           taskService,
           workspaceId,
           createdTasks,
-          failure: failures[0],
+          failures,
           agentId: requestedAgentId,
           abortSignal,
         });

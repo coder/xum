@@ -93,12 +93,15 @@ async function waitForBridgedAnswer(params: {
   await params.bridged.started({ kind: "tasks", taskIds: [taskId] });
   const turnResult =
     turn != null
-      ? requireWorkspaceTurnManager(config, "task_send_message").waitForWorkspaceTurn(turn.handleId, {
-          requestingWorkspaceId: workspaceId,
-          ownerWorkspaceId: turn.ownerWorkspaceId,
-          backgroundOnMessageQueued: false,
-          timeoutMs: BRIDGED_CALL_MAX_WAIT_MS,
-        })
+      ? requireWorkspaceTurnManager(config, "task_send_message").waitForWorkspaceTurn(
+          turn.handleId,
+          {
+            requestingWorkspaceId: workspaceId,
+            ownerWorkspaceId: turn.ownerWorkspaceId,
+            backgroundOnMessageQueued: false,
+            timeoutMs: BRIDGED_CALL_MAX_WAIT_MS,
+          }
+        )
       : undefined;
   turnResult?.catch(() => undefined);
   const answer = turnResult != null ? Promise.race([hold.report, turnResult]) : hold.report;

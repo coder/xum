@@ -184,17 +184,16 @@ export class BridgeCallLog {
     }
     try {
       await journal.append(
-        (seq) =>
-          ({
-            seq,
-            id: `${key.callId}:${body.kind}`,
-            callId: key.callId,
-            messageId: key.messageId,
-            parentToolCallId: key.parentToolCallId,
-            toolName: key.toolName,
-            ts: Date.now(),
-            ...body,
-          }) as BridgeCallRow,
+        (seq): BridgeCallRow => ({
+          seq,
+          id: `${key.callId}:${body.kind}`,
+          callId: key.callId,
+          messageId: key.messageId,
+          parentToolCallId: key.parentToolCallId,
+          toolName: key.toolName,
+          ts: Date.now(),
+          ...body,
+        }),
         // A process that outlives its workspace must not recreate the removed session folder.
         { createParentDir: false }
       );

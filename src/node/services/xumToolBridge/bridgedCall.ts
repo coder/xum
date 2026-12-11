@@ -25,11 +25,13 @@ export function bridgedCallContext(call: BridgedCall): Record<string, unknown> {
   return { [BRIDGED_CALL_CONTEXT_KEY]: call };
 }
 
+function isBridgedCall(value: unknown): value is BridgedCall {
+  return isPlainObject(value) && typeof value.started === "function";
+}
+
 /** The bridged call the tool options carry; undefined for a call the model made. */
 export function bridgedCallOf(options: unknown): BridgedCall | undefined {
   if (!isPlainObject(options) || !isPlainObject(options.context)) return undefined;
   const call = options.context[BRIDGED_CALL_CONTEXT_KEY];
-  return isPlainObject(call) && typeof call.started === "function"
-    ? (call as unknown as BridgedCall)
-    : undefined;
+  return isBridgedCall(call) ? call : undefined;
 }

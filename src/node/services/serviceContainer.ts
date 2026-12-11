@@ -780,7 +780,7 @@ export class ServiceContainer {
   /** Ends the blocking `xum tool` calls the previous process left open (bridgeRestart.ts). */
   private endBridgeCallsLeftOpen(): Promise<Map<string, string>> {
     const sideLog = this.xumToolBridge.sideLog;
-    if (sideLog === null) return Promise.resolve(new Map());
+    if (sideLog === null) return Promise.resolve(new Map<string, string>());
     return endBridgeCallsLeftOpen({
       sideLog,
       stopTask: async (workspaceId, taskId) => {

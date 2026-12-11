@@ -1,3 +1,4 @@
+/* eslint-disable @typescript-eslint/await-thenable -- bun:test types `rejects` as non-thenable */
 /**
  * `xum tool` calls of task, task_send_message and workflow_run (bash-only experiment): they block
  * until a result, and the CLI process ending stops what they started.
@@ -40,7 +41,9 @@ function bridgedOptions(endsAfterStart = false): {
   };
 }
 
-type ExecutableTool = { execute: (input: unknown, options: unknown) => Promise<unknown> };
+interface ExecutableTool {
+  execute: (input: unknown, options: unknown) => Promise<unknown>;
+}
 
 const tempDir = new TestTempDir("bridged-calls");
 afterAll(() => tempDir[Symbol.dispose]());
@@ -116,7 +119,10 @@ describe("bridged task", () => {
 });
 
 describe("bridged task_send_message", () => {
-  type Answer = { reportMarkdown: string; title?: string };
+  interface Answer {
+    reportMarkdown: string;
+    title?: string;
+  }
   function setup(params: {
     descendant: boolean;
     delivery?: { delivery: "accepted" } | { delivery: "reactivated"; executionTaskId: string };
