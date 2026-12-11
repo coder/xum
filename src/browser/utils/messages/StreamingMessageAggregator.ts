@@ -3153,20 +3153,13 @@ export class StreamingMessageAggregator {
   }
 
   /**
-   * The replayed side-log records, loaded before the rows they belong to: a full replay replaces
-   * the set, a since replay or an older page adds to it. A page with no bash-only row has none.
+   * The replayed side-log records, loaded before the rows they belong to (a replay's, or an older
+   * page's; a page with no bash-only row has none). A record held for a message the replay no
+   * longer shows goes at its caught-up (pruneBridgeCalls). The rows' load that follows rebuilds
+   * the transcript, so no cache is dropped here.
    */
-  loadBridgeCalls(
-    records: readonly BridgeCallRecord[] | undefined,
-    mode: "replace" | "append"
-  ): void {
-    if (records == null) return;
-    // The rows' load that follows rebuilds the transcript, so no cache is dropped here.
-    if (mode === "replace") {
-      this.bridgeCalls.clear();
-      this.bridgeCallsByBash = null;
-    }
-    for (const record of records) this.upsertBridgeCall(record);
+  loadBridgeCalls(records: readonly BridgeCallRecord[] | undefined): void {
+    for (const record of records ?? []) this.upsertBridgeCall(record);
   }
 
   /**
