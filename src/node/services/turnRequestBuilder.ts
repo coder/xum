@@ -1126,6 +1126,7 @@ export interface TurnRequestBuilderBindings extends OauthServiceBindings {
   bashAiProxy?: Pick<BashAiProxyService, "envFor" | "noteBlocked">;
   /** The `xum tool` bridge of this process (bash-only experiment). */
   xumToolBridge?: Pick<XumToolBridgeService, "forTurn" | "available">;
+  watchers?: ToolConfiguration["watchers"];
 }
 
 type AttemptXumToolBridge = Omit<TurnBridge, "bash"> & {
@@ -3379,6 +3380,7 @@ export class TurnRequestBuilder {
       onConfigChanged: () => this.dependencies.providerService.notifyConfigChanged(),
       taskService: this.dependencies.bindings.taskService,
       workspaceTurnManager: this.dependencies.bindings.workspaceTurnManager,
+      watchers: this.dependencies.bindings.watchers,
       // Read live backend state on every call (the tool object outlives config edits). Models are
       // resolved on the Xum host, so this is the source even for SSH workspaces.
       listAvailableModels: () => {

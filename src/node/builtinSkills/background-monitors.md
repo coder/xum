@@ -1,23 +1,25 @@
 ---
 name: background-monitors
-description: Run bounded background monitors that wake the agent only when a condition changes or the monitor finishes. Use before you write any watcher, poll loop or background wait for CI, PR checks, Codex or review verdicts, the merge queue, deployments or logs.
+description: Run background monitors and durable watchers that wake only on changes (0 model tokens while waiting; prefer over heartbeats). Use before any watcher, poll loop or wait for CI, PRs, reviews, queues, deploys or logs.
 ---
 
 # Background monitors
 
-Use this skill when you need a long-running watcher for CI, mergeability, PR review, deployments, queue state, logs, or any condition where the agent can safely end its turn and be woken when the watcher finishes.
+Use this skill when you need a long-running watcher for CI, mergeability, PR review, deployments, queue state, logs, or any condition where the agent can safely end its turn and be woken when the condition changes.
+
+**Prefer watchers over heartbeats for token efficiency.** A watcher checks state in a shell script for zero model tokens and wakes the model only when something changes; every heartbeat runs a full model turn (usually uncached on an idle workspace), even when nothing happened.
 
 ## What wakes the parent
 
 Xum wakes the owning workspace in these cases:
 
 - A background **task** or **workflow** reaches a terminal state (`completed`, `failed`, `interrupted`, or `error`).
-- A raw background `bash` process is launched with a `monitor` block and a complete output line matches the monitor regex.
+- A raw background `bash` process is launched with a `monitor` block and a complete output line matches the monitor regex (with `monitor.durable`, Xum persists the watcher under `display_name` and keeps waking only on matches).
 - A monitored `bash` process **settles** (exits, is killed, or hits its `timeout_secs`), even when no line ever matched — unless the monitor was launched with `wake_on_exit: false`, was already retired by `max_events`, or the task was explicitly cancelled (`task_stop` / terminate without flush / workspace cleanup). The settlement wake carries the exit status, not the output.
 
-Use `bash({ run_in_background: true, monitor: { filter: "FAILED|ERROR", max_events: 1 } })` for line-oriented shell output watchers such as dev servers, watch tests, and log tails. The process keeps running; Xum wakes the parent when a line matches. The wake names the process but carries none of its output, so the parent reads the output with `task_await`.
+Use `bash({ run_in_background: true, monitor: { filter: "FAILED|ERROR", max_events: 1 } })` for line-oriented shell output watchers such as dev servers, watch tests, and log tails, and add `durable: {}` when the watch should persist as a durable watcher (`watch:<name>`). The process keeps running; Xum wakes the parent when a line matches. The wake names the process but carries none of its output, so the parent reads the output with `task_await`.
 
-Use background `task({ run_in_background: true, ... })` or `workflow_run({ run_in_background: true, ... })` for state polling that is not naturally a single process output stream, such as CI checks, mergeability, PR reviews, deployments, and queue state.
+Use a durable watcher (`bash({ run_in_background: true, monitor: { filter: "^CHANGED", durable: {} } })`) for periodic polling of external state (CI checks, mergeability, PR reviews, deployments, queue state) when a shell loop can detect the change, so zero model tokens are spent while waiting. Use background `task({ run_in_background: true, ... })` or `workflow_run({ run_in_background: true, ... })` when the watch needs model judgment, runs in a sub-agent or remote runtime, or composes with multi-phase workflow steps.
 
 ## Monitor contract
 
@@ -56,7 +58,7 @@ Rules for `bash.monitor`:
 - Keep the regex specific enough to avoid wake storms; use `max_events` for noisy logs.
 - The wake carries no output lines. `task_await({ task_ids: ["bash:<id>"], timeout_secs: 0 })` returns, as a tool result, the output after the process's read cursor. Every read of the process moves that cursor, a filtered read or a read from another workspace included, so lines that an earlier read returned or dropped do not come back.
 - A monitored process wakes the owner at settlement (exit, kill, timeout) even if the filter never matched, so a watcher script that dies unexpectedly cannot strand the agent. Pass `wake_on_exit: false` only when the exit itself is genuinely uninteresting. Monitors retired by `max_events` stop watching entirely and do not exit-wake, and explicit cancellation (`task_stop`, terminate without flush, workspace cleanup) deliberately produces no settlement wake — do not stop a task and then wait on its wake.
-- Do not use `bash.monitor` for GitHub checks, mergeability, review state, deploy APIs, or any state that requires polling separate commands. Use a background task/workflow monitor for those.
+- For GitHub checks, mergeability, review state, deploy APIs, or other periodic polling, prefer a durable watcher (`monitor.durable`) with a shell loop that prints only on change (zero model tokens while waiting), or a background task/workflow monitor when model judgment or non-local runtimes are needed.
 
 ### Ad-hoc task monitor
 
@@ -104,29 +106,39 @@ Each monitor should have a distinct title and idempotency key. Do not make the p
 
 Use a workflow when monitoring must be reusable, resumable, or composed with other phases. A workflow can run in the background and own multiple bounded monitor steps. Workflow-owned child agents report through the workflow journal; the parent wakes when the workflow reaches a terminal result.
 
+### Durable watcher
+
+Add `monitor.durable` to a background bash call when a condition should be watched over hours or days (a CI run, a PR, a deploy, a queue). **Use a durable watcher instead of a heartbeat whenever you want to watch or poll something over time**: the shell script runs for zero model tokens while nothing changes, and wakes the model only on matching lines. Xum saves the watcher under its `display_name`, starts the script again when it exits or after a restart, and wakes you only on matching lines. The filter is RE2 syntax (no backreferences or lookarounds) and sees the first 4096 characters of a line; `wake_on_exit` does not apply.
+
+- Print only new events: every matching line is a wake.
+- For a periodic check (a status API, a queue length), loop in the script and print a marker only when the result changes, with filter `^CHANGED`: `last=; while true; do now=$(gh pr view 123 --json state,mergeStateStatus -q '.state+" "+.mergeStateStatus'); if [ "$now" != "$last" ]; then echo "CHANGED $now"; last=$now; fi; sleep 300; done`. The first result wakes too, and so does the first one after the script restarts.
+- Wakes start with a fresh context by default (`context: "reset"`; `"compact"` summarizes first, `"normal"` keeps it). A reset wake knows only the watcher's name and its run's task ID, so name the watcher for what it watches, and use `"normal"` when the wake turn needs the conversation.
+- Watchers run on local and worktree runtimes only, never outside the sandbox, and not in sub-agent workspaces.
+- `task_list` shows each watcher as `watch:<name>`; `task_stop` with that ID ends it. A watcher expires after `expires_in_hours`, in whole hours (default 168, 7 days; at most 8760, 1 year; 0 never expires), and `max_events` ends it (stops its run and removes it) once that match's wake is accepted.
+
 ## Before finishing a response
 
 A monitor is workspace-lifetime, not turn-lifetime: it can wake the agent after the current response is complete. Before sending a final response, review monitored tasks you started:
 
 - Leave a monitor running only when a later wake-up is still useful and intentional.
-- Terminate irrelevant monitors with `task_stop` using their `bash:<processId>` task IDs.
+- Terminate irrelevant monitors with `task_stop` using their `bash:<processId>` or `watch:<name>` task IDs.
 - Explicit termination is cancellation: pending coalesced matches and undelivered synthetic wakes for that monitor are discarded, and no settlement wake fires. Natural process exit and timeout instead settle the monitor: one combined wake reports any pending matches together with the terminal status. Like every wake, it carries none of the output.
 - Do not terminate unrelated long-running background processes merely because the current turn is ending; only clean up work whose future output no longer matters.
 
 ## Heartbeat fallback
 
-Prefer a monitor over a heartbeat for token efficiency. A monitor checks state in a shell script for zero model tokens and wakes you only when something changes or exits; every heartbeat runs a full model turn, usually re-sending the entire conversation uncached on an idle workspace.
+Prefer a watcher (`monitor.durable` or a plain `bash` monitor) over a heartbeat for token efficiency. A watcher polls or watches in a shell script for zero model tokens and wakes you only when something changes; every heartbeat runs a full model turn, usually re-sending the entire conversation uncached on an idle workspace even when nothing happened.
 
 A heartbeat is a rare backstop, never a polling loop or a liveness check:
 
-- Use a monitor to wake promptly when the condition changes, instead of waking the model on a timer to re-check state.
-- Never set a heartbeat to check that a monitor still runs: Xum wakes you when a monitored process exits or is lost.
+- Use a watcher to wake promptly when the condition changes, instead of waking the model on a timer to re-check state.
+- Never set a heartbeat to check that a monitor or watcher still runs: Xum wakes you when one ends or is lost.
 - If you want a backstop, set at most one heartbeat at 24 hours with `contextMode: "reset"`.
-- If a heartbeat polls something, move the poll into a monitored script so the model runs only when the script prints a matching line.
+- If a heartbeat polls something, move the poll into a durable watcher script so the model runs only when the script prints a matching line.
 
 ## Avoid these traps
 
-- Do not create unbounded `while true` monitors. Every monitor needs a deadline.
+- Do not create unbounded plain `while true` monitors without a deadline; for long-lived periodic watches, use a durable watcher (`monitor.durable`) with `expires_in_hours` (default 168 h) or `max_events`.
 - Do not launch a raw background bash process without `monitor` and assume the parent will be woken automatically.
 - Do not have multiple monitors watch the same idempotency key unless you intentionally want duplicate reports.
 - Do not report every polling iteration. Report convergence, state transitions, failures, or timeout.

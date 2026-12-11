@@ -33,6 +33,7 @@ import type { BashMonitorFailedOperation } from "@/common/types/message";
 import {
   boundBashMonitorRegistryScript,
   type BashMonitorTerminalSummary,
+  type DurableWatcherSpec,
 } from "./bashMonitorRegistryStore";
 import type { BashMonitorExitWake, BashMonitorProcessSnapshot } from "./bashMonitorWakeReconciler";
 import { isErrnoWithCode } from "@/node/utils/fs";
@@ -251,7 +252,8 @@ export type SpawnedProcess = Pick<BackgroundProcess, "pid" | "identity" | "start
 
 export interface BackgroundProcessMonitorConfig {
   filter: string;
-  pattern: RegExp;
+  /** A durable watcher's filter is an RE2 matcher (see compileWatcherFilter). */
+  pattern: RegExp | { test(line: string): boolean };
   exclude: boolean;
   maxEvents?: number;
   cooldownMs: number;
@@ -261,6 +263,7 @@ export interface BackgroundProcessMonitorConfig {
    * because after that the condition can never occur". Defaults to true when omitted.
    */
   wakeOnExit?: boolean;
+  durable?: DurableWatcherSpec;
 }
 
 export interface BackgroundProcessMonitorSnapshot {
@@ -359,6 +362,7 @@ export interface MonitorArmedPayload {
    * wakes.
    */
   exitWake?: BashMonitorExitWake;
+  durable?: DurableWatcherSpec;
 }
 
 /** A background process that wakes its workspace when it exits (see listRunningExitWakeProcesses). */
@@ -1900,7 +1904,7 @@ export class BackgroundProcessManager extends EventEmitter<BackgroundProcessMana
   }
 
   private monitorMatchesLine(monitor: BackgroundProcessMonitorState, line: string): boolean {
-    monitor.pattern.lastIndex = 0;
+    if (monitor.pattern instanceof RegExp) monitor.pattern.lastIndex = 0;
     const matched = monitor.pattern.test(line);
     return monitor.exclude ? !matched : matched;
   }
@@ -3549,6 +3553,15 @@ export class BackgroundProcessManager extends EventEmitter<BackgroundProcessMana
         script: proc.script,
         // Record time: wall clock until #7282 moves its consumers to HostClock.
         createdAt: new Date(nodeClock.nowMs()).toISOString(),
+        ...(config.monitor.durable != null
+          ? {
+              durable: {
+                ...config.monitor.durable,
+                outputDir: proc.outputDir,
+                spawned: { pid: proc.pid, identity: proc.identity, startTime: proc.startTime },
+              },
+            }
+          : {}),
       };
       proc.monitor = this.createMonitorState(config.monitor, { pollIntervalMs, armMetadata });
       this.startMonitorTail(proc);

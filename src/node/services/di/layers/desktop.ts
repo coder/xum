@@ -700,6 +700,7 @@ export const DesktopWiringLive: Layer.Layer<
     memoryConsolidationService.setHistoryIndex(historyIndexService);
     const bashAiProxy = yield* BashAiProxy;
     turnRequestBuilderBindings.bashAiProxy = bashAiProxy;
+    turnRequestBuilderBindings.watchers = workspaceService.durableWatchers;
 
     projectService.setWorkspaceService(workspaceService);
     projectService.setWorkspaceMetadataRefresher(workspaceService);
