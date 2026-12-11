@@ -8,6 +8,7 @@ import { afterAll, describe, expect, it, mock } from "bun:test";
 import type { ToolExecutionOptions } from "ai";
 import { Ok } from "@/common/types/result";
 import type { TaskService } from "@/node/services/taskService";
+import type { WorkspaceTurnManager } from "@/node/services/workspaceTurnManager";
 import type { StartedWork } from "@/node/services/xumToolBridge/bridgeCallLog";
 import { bridgedCallContext } from "@/node/services/xumToolBridge/bridgedCall";
 import { createTaskTool } from "./task";
@@ -115,50 +116,74 @@ describe("bridged task", () => {
 });
 
 describe("bridged task_send_message", () => {
-  function setup(params: { descendant: boolean }) {
-    const report = Promise.withResolvers<{ reportMarkdown: string; title?: string }>();
-    const holdNextAgentReport = mock(() => ({
-      report: report.promise,
-      release: (): void => undefined,
-    }));
-    const sendAgentTreeMessage = mock(() =>
-      Promise.resolve(
+  type Answer = { reportMarkdown: string; title?: string };
+  function setup(params: {
+    descendant: boolean;
+    delivery?: { delivery: "accepted" } | { delivery: "reactivated"; executionTaskId: string };
+    liveTurn?: { ownerWorkspaceId: string; handleId: string };
+  }) {
+    const report = Promise.withResolvers<Answer>();
+    const turn = Promise.withResolvers<Answer>();
+    const order: string[] = [];
+    const released: string[] = [];
+    const holdNextAgentReport = mock(() => {
+      order.push("hold");
+      return { report: report.promise, release: () => released.push("hold") };
+    });
+    const sendAgentTreeMessage = mock(() => {
+      order.push("send");
+      return Promise.resolve(
         Ok({
-          delivery: "accepted" as const,
+          ...(params.delivery ?? { delivery: "accepted" as const }),
           relation: params.descendant ? ("target_descendant" as const) : ("peer" as const),
         })
-      )
-    );
+      );
+    });
     const stopDescendantAgentTask = mock(() => {
       report.reject(new Error("Task stopped"));
+      turn.reject(new Error("Workspace turn interrupted"));
       return Promise.resolve(Ok({ stoppedTaskIds: ["child-1"] }));
     });
     const taskService = {
       isDescendantAgentTask: () => Promise.resolve(params.descendant),
       holdNextAgentReport,
+      getDescendantAgentTaskExecutionSnapshot: () => {
+        order.push("snapshot");
+        const live = params.liveTurn;
+        return Promise.resolve(
+          live != null
+            ? {
+                ownerWorkspaceId: live.ownerWorkspaceId,
+                record: { handleId: live.handleId, status: "running" },
+              }
+            : null
+        );
+      },
       sendAgentTreeMessage,
       stopDescendantAgentTask,
     } as unknown as TaskService;
+    const waitForWorkspaceTurn = mock(
+      (_handleId: string, _options: { ownerWorkspaceId?: string }) => turn.promise
+    );
     const tool = createTaskSendMessageTool({
       ...createTestToolConfig(tempDir.path, { workspaceId: "parent" }),
       taskService,
+      workspaceTurnManager: { waitForWorkspaceTurn } as unknown as WorkspaceTurnManager,
     }) as unknown as ExecutableTool;
-    return { tool, report, holdNextAgentReport, sendAgentTreeMessage, stopDescendantAgentTask };
+    return {
+      tool,
+      report,
+      turn,
+      order,
+      released,
+      holdNextAgentReport,
+      waitForWorkspaceTurn,
+      stopDescendantAgentTask,
+    };
   }
 
-  it("to a descendant, takes the hold before the send and returns the child's next report", async () => {
-    const { tool, report, holdNextAgentReport, sendAgentTreeMessage } = setup({ descendant: true });
-    const order: string[] = [];
-    holdNextAgentReport.mockImplementation(() => {
-      order.push("hold");
-      return { report: report.promise, release: () => undefined };
-    });
-    sendAgentTreeMessage.mockImplementation(() => {
-      order.push("send");
-      return Promise.resolve(
-        Ok({ delivery: "accepted" as const, relation: "target_descendant" as const })
-      );
-    });
+  it("to a running descendant, takes the hold before the send and returns the child's next report", async () => {
+    const { tool, report, order, waitForWorkspaceTurn } = setup({ descendant: true });
     const { options, started } = bridgedOptions();
 
     const call = tool.execute({ task_id: "child-1", message: "go on" }, options);
@@ -169,8 +194,47 @@ describe("bridged task_send_message", () => {
       taskId: "child-1",
       reportMarkdown: "next report",
     });
-    expect(order).toEqual(["hold", "send"]);
+    expect(order).toEqual(["hold", "snapshot", "send"]);
     expect(started).toEqual([{ kind: "tasks", taskIds: ["child-1"] }]);
+    expect(waitForWorkspaceTurn).not.toHaveBeenCalled();
+  });
+
+  // A reported child's turn publishes no report: only the turn's result answers the send.
+  it("to a reported descendant, returns the result of the turn the send starts", async () => {
+    const { tool, turn, released, waitForWorkspaceTurn } = setup({
+      descendant: true,
+      delivery: { delivery: "reactivated", executionTaskId: "wst_turn" },
+    });
+    const { options } = bridgedOptions();
+
+    const call = tool.execute({ task_id: "child-1", message: "go on" }, options);
+    turn.resolve({ reportMarkdown: "TWO" });
+
+    expect(await call).toEqual({ status: "reported", taskId: "child-1", reportMarkdown: "TWO" });
+    expect(waitForWorkspaceTurn.mock.calls[0]?.[0]).toBe("wst_turn");
+    expect(waitForWorkspaceTurn.mock.calls[0]?.[1]).toMatchObject({ ownerWorkspaceId: "parent" });
+    expect(released).toEqual(["hold"]);
+  });
+
+  it("into a turn the descendant already runs, returns that turn's result", async () => {
+    const { tool, turn, waitForWorkspaceTurn } = setup({
+      descendant: true,
+      liveTurn: { ownerWorkspaceId: "grandparent", handleId: "wst_live" },
+    });
+    const { options } = bridgedOptions();
+
+    const call = tool.execute({ task_id: "child-1", message: "also this" }, options);
+    turn.resolve({ reportMarkdown: "both done" });
+
+    expect(await call).toEqual({
+      status: "reported",
+      taskId: "child-1",
+      reportMarkdown: "both done",
+    });
+    expect(waitForWorkspaceTurn.mock.calls[0]?.[0]).toBe("wst_live");
+    expect(waitForWorkspaceTurn.mock.calls[0]?.[1]).toMatchObject({
+      ownerWorkspaceId: "grandparent",
+    });
   });
 
   it("to anyone else, answers with the delivery at once", async () => {
@@ -185,8 +249,11 @@ describe("bridged task_send_message", () => {
     expect(holdNextAgentReport).not.toHaveBeenCalled();
   });
 
-  it("stops the child when the CLI process ends before the report", async () => {
-    const { tool, stopDescendantAgentTask } = setup({ descendant: true });
+  it("stops the child when the CLI process ends before the answer", async () => {
+    const { tool, stopDescendantAgentTask } = setup({
+      descendant: true,
+      delivery: { delivery: "reactivated", executionTaskId: "wst_turn" },
+    });
     const { options } = bridgedOptions(true);
 
     const call = tool.execute({ task_id: "child-1", message: "go on" }, options);

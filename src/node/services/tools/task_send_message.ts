@@ -6,6 +6,7 @@ import {
   TOOL_DEFINITIONS,
 } from "@/common/utils/tools/toolDefinitions";
 import type { AgentTreeTargetRelation, TaskService } from "@/node/services/taskService";
+import { isActiveWorkspaceTurnTaskStatus } from "@/node/services/taskHandleStore";
 import { raceWithAbortAndTimeout } from "@/node/utils/concurrency/withTimeout";
 import {
   BRIDGED_CALL_MAX_WAIT_MS,
@@ -13,7 +14,12 @@ import {
   type BridgedCall,
 } from "@/node/services/xumToolBridge/bridgedCall";
 
-import { parseToolResult, requireTaskService, requireWorkspaceId } from "./toolUtils";
+import {
+  parseToolResult,
+  requireTaskService,
+  requireWorkspaceId,
+  requireWorkspaceTurnManager,
+} from "./toolUtils";
 
 const TARGET_RELATION_LABELS: Record<
   AgentTreeTargetRelation,
@@ -36,40 +42,71 @@ function targetRelationLabel(
   return TARGET_RELATION_LABELS[relation];
 }
 
+/** A workspace turn by its owner, the ancestor whose message started it. */
+interface OwnedTurn {
+  ownerWorkspaceId: string;
+  handleId: string;
+}
+
 /**
- * The rest of a bridged send to the caller's own descendant: waits for the child's next report.
- * A reactivated child runs a workspace turn owned by the caller, whose settlement would wake the
- * caller; a wait on it by its owner consumes that wake. When the CLI process ends first, the
- * child is stopped (its workspace stays), as a bridged `task` stops what it started.
+ * What answers a bridged send to the caller's own descendant, taken before the send so an
+ * answer that comes at once is not missed: the child's next report, or the workspace turn the
+ * child runs once reactivated. A reported child's turn publishes no report (its final text is
+ * the turn's result), so a send into a turn that is already running is answered by that turn.
  */
-async function waitForBridgedReport(params: {
+async function holdBridgedAnswer(
+  taskService: TaskService,
+  workspaceId: string,
+  taskId: string
+): Promise<{ hold: ReturnType<TaskService["holdNextAgentReport"]>; liveTurn: OwnedTurn | null }> {
+  const hold = taskService.holdNextAgentReport(taskId, workspaceId);
+  const execution = await taskService
+    .getDescendantAgentTaskExecutionSnapshot(workspaceId, taskId)
+    .catch((error: unknown) => {
+      hold.release();
+      throw error;
+    });
+  const liveTurn =
+    execution != null && isActiveWorkspaceTurnTaskStatus(execution.record.status)
+      ? { ownerWorkspaceId: execution.ownerWorkspaceId, handleId: execution.record.handleId }
+      : null;
+  return { hold, liveTurn };
+}
+
+/**
+ * The rest of a bridged send to the caller's own descendant: waits for the child's answer. A
+ * wait on a turn lasts until the turn settles, which consumes the wake that settlement would
+ * give its owner. When the CLI process ends first, the child is stopped (its workspace stays),
+ * as a bridged `task` stops what it started.
+ */
+async function waitForBridgedAnswer(params: {
   bridged: BridgedCall;
   config: ToolConfiguration;
   workspaceId: string;
   taskId: string;
-  executionTaskId: string | undefined;
+  turn: OwnedTurn | null;
   hold: ReturnType<TaskService["holdNextAgentReport"]>;
   abortSignal: AbortSignal | undefined;
 }): Promise<unknown> {
-  const { config, workspaceId, taskId, hold } = params;
+  const { config, workspaceId, taskId, turn, hold } = params;
   const taskService = requireTaskService(config, "task_send_message");
   await params.bridged.started({ kind: "tasks", taskIds: [taskId] });
-  const turn =
-    params.executionTaskId != null
-      ? config.workspaceTurnManager?.waitForWorkspaceTurn(params.executionTaskId, {
+  const turnResult =
+    turn != null
+      ? requireWorkspaceTurnManager(config, "task_send_message").waitForWorkspaceTurn(turn.handleId, {
           requestingWorkspaceId: workspaceId,
-          ownerWorkspaceId: workspaceId,
+          ownerWorkspaceId: turn.ownerWorkspaceId,
           backgroundOnMessageQueued: false,
           timeoutMs: BRIDGED_CALL_MAX_WAIT_MS,
         })
       : undefined;
-  // The report is the answer. The turn wait, held until the turn settles, only consumes its wake.
-  turn?.catch(() => undefined);
+  turnResult?.catch(() => undefined);
+  const answer = turnResult != null ? Promise.race([hold.report, turnResult]) : hold.report;
   const stop = async () => {
     await taskService.stopDescendantAgentTask(workspaceId, taskId).catch(() => undefined);
     hold.release();
   };
-  const outcome = await raceWithAbortAndTimeout(hold.report, {
+  const outcome = await raceWithAbortAndTimeout(answer, {
     signal: params.abortSignal,
     timeoutMs: BRIDGED_CALL_MAX_WAIT_MS,
   }).catch(async (error: unknown) => {
@@ -80,6 +117,7 @@ async function waitForBridgedReport(params: {
     await stop();
     throw new Error("Interrupted: the xum tool process ended, so the task was stopped");
   }
+  hold.release();
   return parseToolResult(
     TaskSendMessageToolResultSchema,
     {
@@ -102,9 +140,9 @@ export const createTaskSendMessageTool: ToolFactory = (config: ToolConfiguration
       // `xum tool task_send_message` (bash-only) to the caller's own descendant blocks until that
       // child's next report; a send to anyone else answers at once, as here.
       const bridged = bridgedCallOf(options);
-      const hold =
+      const held =
         bridged != null && (await taskService.isDescendantAgentTask(workspaceId, args.task_id))
-          ? taskService.holdNextAgentReport(args.task_id, workspaceId)
+          ? await holdBridgedAnswer(taskService, workspaceId, args.task_id)
           : undefined;
 
       // The default dispatch mode depends on the target's relation (ancestors default to
@@ -116,15 +154,19 @@ export const createTaskSendMessageTool: ToolFactory = (config: ToolConfiguration
         args.queue_dispatch_mode ?? undefined
       );
 
-      if (!result.success || result.data.relation !== "target_descendant") hold?.release();
-      if (result.success && hold != null && bridged != null) {
-        return await waitForBridgedReport({
+      if (!result.success || result.data.relation !== "target_descendant") held?.hold.release();
+      if (result.success && held != null && bridged != null) {
+        const { executionTaskId } = result.data;
+        return await waitForBridgedAnswer({
           bridged,
           config,
           workspaceId,
           taskId: args.task_id,
-          executionTaskId: result.data.executionTaskId,
-          hold,
+          turn:
+            executionTaskId != null
+              ? { ownerWorkspaceId: workspaceId, handleId: executionTaskId }
+              : held.liveTurn,
+          hold: held.hold,
           abortSignal: options.abortSignal,
         });
       }
