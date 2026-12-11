@@ -120,6 +120,68 @@ describe("bridged task", () => {
   });
 });
 
+/**
+ * A workspace turn's stored record, and the wakes recorded as delivered: what a restart reads to
+ * decide whether the turn's owner is still owed a wake.
+ */
+function turnRecordDouble() {
+  const record = { status: "running", updatedAt: "2026-12-11T00:00:00.000Z" };
+  const consumed: unknown[] = [];
+  return {
+    consumed,
+    settle: (status: "completed" | "interrupted") => {
+      record.status = status;
+      record.updatedAt = "2026-12-11T00:00:01.000Z";
+    },
+    methods: {
+      getWorkspaceTurnRecord: () => Promise.resolve({ ...record }),
+      markWorkspaceTurnTerminalAttentionConsumed: (params: unknown) => {
+        consumed.push(params);
+        return Promise.resolve();
+      },
+    },
+  };
+}
+
+describe("bridged task with kind workspace", () => {
+  it("returns the turn's result and records its wake as delivered", async () => {
+    const turnManager = turnRecordDouble();
+    const workspaceTurnManager = {
+      createWorkspaceTurn: () =>
+        Promise.resolve(Ok({ taskId: "wst_ws", workspaceId: "ws-2", status: "running" })),
+      waitForWorkspaceTurn: () => {
+        turnManager.settle("completed");
+        return Promise.resolve({
+          taskId: "wst_ws",
+          workspaceId: "ws-2",
+          updatedAt: "2026-12-11T00:00:01.000Z",
+          reportMarkdown: "done",
+        });
+      },
+      ...turnManager.methods,
+    } as unknown as WorkspaceTurnManager;
+    const tool = createTaskTool({
+      ...createTestToolConfig(tempDir.path, { workspaceId: "parent" }),
+      taskService: {} as unknown as TaskService,
+      workspaceTurnManager,
+    }) as unknown as ExecutableTool;
+    const { options } = bridgedOptions();
+
+    const result = await tool.execute({ kind: "workspace", prompt: "go", title: "W" }, options);
+
+    expect(result).toMatchObject({ status: "completed", taskId: "wst_ws", reportMarkdown: "done" });
+    expect(turnManager.consumed).toEqual([
+      {
+        ownerWorkspaceId: "parent",
+        consumingWorkspaceId: "parent",
+        handleId: "wst_ws",
+        status: "completed",
+        updatedAt: "2026-12-11T00:00:01.000Z",
+      },
+    ]);
+  });
+});
+
 describe("bridged task_send_message", () => {
   interface Answer {
     reportMarkdown: string;
@@ -187,16 +249,25 @@ describe("bridged task_send_message", () => {
     const waitForWorkspaceTurn = mock(
       (_handleId: string, _options: { ownerWorkspaceId?: string }) => turn.promise
     );
+    const turnManager = turnRecordDouble();
     const tool = createTaskSendMessageTool({
       ...createTestToolConfig(tempDir.path, { workspaceId: "parent" }),
       taskService,
-      workspaceTurnManager: { waitForWorkspaceTurn } as unknown as WorkspaceTurnManager,
+      workspaceTurnManager: {
+        waitForWorkspaceTurn,
+        ...turnManager.methods,
+      } as unknown as WorkspaceTurnManager,
     }) as unknown as ExecutableTool;
+    void turn.promise.then(
+      () => turnManager.settle("completed"),
+      () => turnManager.settle("interrupted")
+    );
     return {
       tool,
       report,
       turn,
       order,
+      consumed: turnManager.consumed,
       released,
       holdNextAgentReport,
       waitForWorkspaceTurn,
@@ -236,6 +307,32 @@ describe("bridged task_send_message", () => {
     expect(waitForWorkspaceTurn.mock.calls[0]?.[0]).toBe("wst_turn");
     expect(waitForWorkspaceTurn.mock.calls[0]?.[1]).toMatchObject({ ownerWorkspaceId: "parent" });
     expect(released).toEqual(["hold"]);
+  });
+
+  // The CLI printed the turn's answer: a restart must not wake the parent for that turn again.
+  it.each([
+    ["the turn answers", false, "completed"],
+    ["the CLI process ends first", true, "interrupted"],
+  ] as const)("records the turn's wake as delivered when %s", async (_case, cliDies, status) => {
+    const { tool, turn, consumed } = setup({
+      descendant: true,
+      delivery: { delivery: "reactivated", executionTaskId: "wst_turn" },
+    });
+    const { options } = bridgedOptions(cliDies);
+
+    const call = tool.execute({ task_id: "child-1", message: "go on" }, options);
+    if (!cliDies) turn.resolve({ reportMarkdown: "TWO" });
+    await call.catch(() => undefined);
+
+    expect(consumed).toEqual([
+      {
+        ownerWorkspaceId: "parent",
+        consumingWorkspaceId: "parent",
+        handleId: "wst_turn",
+        status,
+        updatedAt: "2026-12-11T00:00:01.000Z",
+      },
+    ]);
   });
 
   it("into a turn the descendant already runs, returns that turn's result", async () => {

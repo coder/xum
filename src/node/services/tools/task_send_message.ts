@@ -11,6 +11,7 @@ import { raceWithAbortAndTimeout } from "@/node/utils/concurrency/withTimeout";
 import {
   BRIDGED_CALL_MAX_WAIT_MS,
   bridgedCallOf,
+  consumeBridgedTurnWake,
   type BridgedCall,
 } from "@/node/services/xumToolBridge/bridgedCall";
 
@@ -75,9 +76,9 @@ async function holdBridgedAnswer(
 
 /**
  * The rest of a bridged send to the caller's own descendant: waits for the child's answer. A
- * wait on a turn lasts until the turn settles, which consumes the wake that settlement would
- * give its owner. When the CLI process ends first, the child is stopped (its workspace stays),
- * as a bridged `task` stops what it started.
+ * wait on a turn lasts until the turn settles, and the turn's wake is then recorded as
+ * delivered. When the CLI process ends first, the child is stopped (its workspace stays), as a
+ * bridged `task` stops what it started.
  */
 async function waitForBridgedAnswer(params: {
   bridged: BridgedCall;
@@ -91,23 +92,31 @@ async function waitForBridgedAnswer(params: {
   const { config, workspaceId, taskId, turn, hold } = params;
   const taskService = requireTaskService(config, "task_send_message");
   await params.bridged.started({ kind: "tasks", taskIds: [taskId] });
+  const manager = turn != null ? requireWorkspaceTurnManager(config, "task_send_message") : null;
   const turnResult =
-    turn != null
-      ? requireWorkspaceTurnManager(config, "task_send_message").waitForWorkspaceTurn(
-          turn.handleId,
-          {
-            requestingWorkspaceId: workspaceId,
-            ownerWorkspaceId: turn.ownerWorkspaceId,
-            backgroundOnMessageQueued: false,
-            timeoutMs: BRIDGED_CALL_MAX_WAIT_MS,
-          }
-        )
+    turn != null && manager != null
+      ? manager.waitForWorkspaceTurn(turn.handleId, {
+          requestingWorkspaceId: workspaceId,
+          ownerWorkspaceId: turn.ownerWorkspaceId,
+          backgroundOnMessageQueued: false,
+          timeoutMs: BRIDGED_CALL_MAX_WAIT_MS,
+        })
       : undefined;
   turnResult?.catch(() => undefined);
   const answer = turnResult != null ? Promise.race([hold.report, turnResult]) : hold.report;
+  const settle = async () => {
+    if (turn != null && manager != null && turnResult != null) {
+      await consumeBridgedTurnWake(
+        manager,
+        { ...turn, consumingWorkspaceId: workspaceId },
+        turnResult
+      );
+    }
+    hold.release();
+  };
   const stop = async () => {
     await taskService.stopDescendantAgentTask(workspaceId, taskId).catch(() => undefined);
-    hold.release();
+    await settle();
   };
   const outcome = await raceWithAbortAndTimeout(answer, {
     signal: params.abortSignal,
@@ -120,7 +129,7 @@ async function waitForBridgedAnswer(params: {
     await stop();
     throw new Error("Interrupted: the xum tool process ended, so the task was stopped");
   }
-  hold.release();
+  await settle();
   return parseToolResult(
     TaskSendMessageToolResultSchema,
     {

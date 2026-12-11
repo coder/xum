@@ -6,6 +6,10 @@
  * through unchanged, so the tool sees the context the bridge set.
  */
 import { isPlainObject } from "@/common/utils/isPlainObject";
+import { getErrorMessage } from "@/common/utils/errors";
+import { log } from "@/node/services/log";
+import type { WorkspaceTurnManager } from "@/node/services/workspaceTurnManager";
+import { raceWithAbortAndTimeout } from "@/node/utils/concurrency/withTimeout";
 import type { StartedWork } from "./bridgeCallLog";
 
 export interface BridgedCall {
@@ -34,4 +38,46 @@ export function bridgedCallOf(options: unknown): BridgedCall | undefined {
   if (!isPlainObject(options) || !isPlainObject(options.context)) return undefined;
   const call = options.context[BRIDGED_CALL_CONTEXT_KEY];
   return isBridgedCall(call) ? call : undefined;
+}
+
+/**
+ * How long a bridged call waits, once it has its answer or stopped its child, for the workspace
+ * turn to settle: the turn ends with the same stream, so this is only a bound.
+ */
+const TURN_SETTLE_TIMEOUT_MS = 10_000;
+
+/**
+ * Records the wake of a workspace turn a bridged call waited on as delivered: its CLI process
+ * printed the answer. A wait consumes the wake only in memory, so without this record a restart
+ * would wake the turn's owner for it. `settled` is the call's wait on the turn.
+ */
+export async function consumeBridgedTurnWake(
+  manager: Pick<
+    WorkspaceTurnManager,
+    "getWorkspaceTurnRecord" | "markWorkspaceTurnTerminalAttentionConsumed"
+  >,
+  turn: { ownerWorkspaceId: string; consumingWorkspaceId: string; handleId: string },
+  settled: Promise<unknown>
+): Promise<void> {
+  await raceWithAbortAndTimeout(
+    settled.then(
+      () => undefined,
+      () => undefined
+    ),
+    { timeoutMs: TURN_SETTLE_TIMEOUT_MS }
+  );
+  try {
+    const record = await manager.getWorkspaceTurnRecord(turn.ownerWorkspaceId, turn.handleId);
+    if (record == null) return;
+    await manager.markWorkspaceTurnTerminalAttentionConsumed({
+      ...turn,
+      status: record.status,
+      updatedAt: record.updatedAt,
+    });
+  } catch (error) {
+    log.warn("[xum-tool-bridge] could not record a bridged turn's wake as delivered", {
+      handleId: turn.handleId,
+      error: getErrorMessage(error),
+    });
+  }
 }

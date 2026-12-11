@@ -51,6 +51,7 @@ import { coerceNonEmptyString } from "@/node/services/taskUtils";
 import {
   BRIDGED_CALL_MAX_WAIT_MS,
   bridgedCallOf,
+  consumeBridgedTurnWake,
   type BridgedCall,
 } from "@/node/services/xumToolBridge/bridgedCall";
 
@@ -650,7 +651,10 @@ async function waitForBridgedAgentReports(params: {
   );
 }
 
-/** A bridged `task` with kind "workspace": waits for the turn, and interrupts it on an abort. */
+/**
+ * A bridged `task` with kind "workspace": waits for the turn, and interrupts it on an abort.
+ * Either way the turn's wake is then recorded as delivered.
+ */
 async function waitForBridgedWorkspaceTurn(params: {
   bridged: BridgedCall;
   workspaceTurnManager: ReturnType<typeof requireWorkspaceTurnManager>;
@@ -675,16 +679,25 @@ async function waitForBridgedWorkspaceTurn(params: {
       });
     }
   };
+  const consumeWake = () =>
+    consumeBridgedTurnWake(
+      workspaceTurnManager,
+      { ownerWorkspaceId: workspaceId, consumingWorkspaceId: workspaceId, handleId: taskId },
+      wait
+    );
   const outcome = await raceWithAbortAndTimeout(wait, { signal: params.abortSignal }).catch(
     async (error: unknown) => {
       await interrupt();
+      await consumeWake();
       throw error;
     }
   );
   if (outcome.kind !== "ok") {
     await interrupt();
+    await consumeWake();
     throw new Error(BRIDGED_CALL_ENDED);
   }
+  await consumeWake();
   const report = outcome.value;
   return parseToolResult(
     TaskToolResultSchema,
