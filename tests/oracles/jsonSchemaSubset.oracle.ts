@@ -2691,6 +2691,25 @@ const CAMPAIGN_SHAPES: readonly Shape[] = [
       }),
     ]),
   },
+  {
+    // The root's allOf declares toString again as true: the provider merges that into toString's
+    // own anyOf, whose object branch strict mode closes, so the lift writes null for its omitted
+    // b (seed 53 of the sound campaign).
+    name: "an anyOf property that a root allOf branch declares again as true",
+    enters: ["an optional property that rejects null"],
+    paths: ["workflow"],
+    root: object(
+      [
+        optional("toString", {
+          kind: "union",
+          keyword: UNION_KEYWORDS.indexOf("anyOf"),
+          branches: [object([optional("b", leaf("free-form object"))]), leaf("null")],
+        }),
+        required("constructor", leaf("bounded number")),
+      ],
+      { allOf: true, allOfExtra: ALL_OF_EXTRAS.indexOf("the first property again, as true") }
+    ),
+  },
 ];
 
 /** How many seeds after a base's own a constructed history tries to reach its named states. */
