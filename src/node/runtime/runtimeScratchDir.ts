@@ -55,10 +55,13 @@ export async function resolveScratchDirSpec(params: {
   runtime: Pick<Runtime, "getXumHome">;
   /** Multi-project workspaces on remote runtimes span several hosts/containers: none. */
   multiProject?: boolean;
+  /** The sessions dir is the workspace's session files (phase 5). Absent: the Node layer. */
+  files?: SessionFiles;
 }): Promise<ScratchDirSpec> {
   const runtimeType = getRuntimeType(params.runtimeConfig);
   if (runtimeType === "local" || runtimeType === "worktree") {
-    const sessionsDir = await sessionsDirForCommands(params.sessionsDir);
+    const files = params.files ?? nodeSessionFiles;
+    const sessionsDir = await sessionsDirForCommands(params.sessionsDir, files);
     return { kind: "host", dir: getWorkspaceScratchDir(sessionsDir, params.workspaceId) };
   }
   if (params.multiProject === true) return { kind: "none" };
@@ -89,10 +92,10 @@ export async function resolveScratchDirSpec(params: {
  * which names the folder only inside Xum, so a link there is replaced by its real path. Links
  * above it keep their spelling (~/.xum can link to ~/.mux). Unreadable: the path as given.
  */
-async function sessionsDirForCommands(sessionsDir: string): Promise<string> {
+async function sessionsDirForCommands(sessionsDir: string, files: SessionFiles): Promise<string> {
   try {
-    const stat = await nodeHostFiles.promises.lstat(sessionsDir);
-    return stat.isSymbolicLink() ? await nodeHostFiles.promises.realpath(sessionsDir) : sessionsDir;
+    const stat = await files.promises.lstat(sessionsDir);
+    return stat.isSymbolicLink() ? await files.promises.realpath(sessionsDir) : sessionsDir;
   } catch {
     return sessionsDir;
   }

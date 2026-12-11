@@ -87,6 +87,7 @@ const PROMISE_APIS = Object.keys({
   open: 0,
   readdir: 0,
   readFile: 0,
+  realpath: 0,
   rename: 0,
   rm: 0,
   rmdir: 0,
