@@ -658,6 +658,14 @@ const DERIVED_STATE_TOOL_NAMES = new Set([
   "review_pane_update",
 ]);
 
+/** What a derived-state replay carries from row to row (see replayDerivedState). */
+interface DerivedStateReplay {
+  /** A replayed todo_write set the list. */
+  todosSet: boolean;
+  /** Bridged calls that wait for their own time: they replay once a later row starts after them. */
+  heldBridgedCalls: NestedToolCall[];
+}
+
 export class StreamingMessageAggregator {
   private messages = new Map<string, MuxMessage>();
   private activeStreams = new Map<string, StreamingContext>();
@@ -1358,10 +1366,11 @@ export class StreamingMessageAggregator {
     // set the list in order; a list from before them (the window seed, or a live stream's) may
     // also clear when idle, since then every replayed turn came after it. With a stream active,
     // the seed may hold that stream's own writes, which no replayed row precedes.
-    let todosFromReplay = false;
+    const replay: DerivedStateReplay = { todosSet: false, heldBridgedCalls: [] };
     if (!opts?.skipDerivedState) {
       // Replay historical messages in order to reconstruct derived state
       for (const message of chronologicalMessages) {
+        this.replayHeldBridgedCalls(replay, message.metadata?.timestamp);
         this.maybeTrackLoadedSkillFromAgentSkillSnapshot(message.metadata?.agentSkillSnapshot);
 
         if (message.role === "user") {
@@ -1375,7 +1384,7 @@ export class StreamingMessageAggregator {
           }
           if (
             startsUserTurn(message) &&
-            (todosFromReplay || (!hasActiveStream && this.activeStreams.size === 0))
+            (replay.todosSet || (!hasActiveStream && this.activeStreams.size === 0))
           ) {
             this.clearFinishedTodos();
           }
@@ -1384,12 +1393,11 @@ export class StreamingMessageAggregator {
 
         if (message.role === "assistant") {
           for (const part of message.parts) {
-            if (isDynamicToolPart(part) && this.replayToolPart(message.id, part)) {
-              todosFromReplay = true;
-            }
+            if (isDynamicToolPart(part)) this.replayToolPart(replay, message.id, part);
           }
         }
       }
+      this.replayHeldBridgedCalls(replay, undefined);
     }
 
     // If history was compacted away from the last status_set, fall back to persisted status
@@ -1422,27 +1430,40 @@ export class StreamingMessageAggregator {
   }
 
   /**
-   * Replays a tool part's result, then the results of the calls it made through `xum tool`
-   * (bash-only), right after it. True when one of them was a todo_write that set the list.
+   * Replays a tool part's result. The calls it made through `xum tool` (bash-only) wait for their
+   * own time (replayHeldBridgedCalls): a background bash call's calls can land after later turns.
    */
-  private replayToolPart(messageId: string, part: DynamicToolPart): boolean {
-    let setTodos = false;
-    const bridged = this.bridgeCallsOf(messageId, part.toolCallId) ?? [];
-    for (const call of [part, ...bridged]) {
-      if (call.state !== "output-available") continue;
-      // Replay deliberately omits the live context so historical events don't re-fire
-      // user-visible side effects: assisted-review pins don't light up as "new" and notify
-      // results don't re-send browser notifications on every hydration.
-      this.processToolResult(call.toolName, call.input, call.output);
-      if (
-        call.toolName === "todo_write" &&
-        hasSuccessResult(call.output) &&
-        parseTodoWriteInput(call.input)
-      ) {
-        setTodos = true;
-      }
+  private replayToolPart(replay: DerivedStateReplay, messageId: string, part: DynamicToolPart) {
+    this.replayToolResult(replay, part);
+    replay.heldBridgedCalls.push(...(this.bridgeCallsOf(messageId, part.toolCallId) ?? []));
+  }
+
+  /**
+   * Replays the held bridged calls that started before `before` (every one when undefined), in the
+   * order they started, as their results landed live.
+   */
+  private replayHeldBridgedCalls(replay: DerivedStateReplay, before: number | undefined): void {
+    const limit = before ?? Number.POSITIVE_INFINITY;
+    const due = replay.heldBridgedCalls.filter((call) => (call.timestamp ?? 0) < limit);
+    if (due.length === 0) return;
+    replay.heldBridgedCalls = replay.heldBridgedCalls.filter((call) => !due.includes(call));
+    due.sort((a, b) => (a.timestamp ?? 0) - (b.timestamp ?? 0));
+    for (const call of due) this.replayToolResult(replay, call);
+  }
+
+  private replayToolResult(replay: DerivedStateReplay, call: DynamicToolPart | NestedToolCall) {
+    if (call.state !== "output-available") return;
+    // Replay deliberately omits the live context so historical events don't re-fire
+    // user-visible side effects: assisted-review pins don't light up as "new" and notify
+    // results don't re-send browser notifications on every hydration.
+    this.processToolResult(call.toolName, call.input, call.output);
+    if (
+      call.toolName === "todo_write" &&
+      hasSuccessResult(call.output) &&
+      parseTodoWriteInput(call.input)
+    ) {
+      replay.todosSet = true;
     }
-    return setTodos;
   }
 
   private messageContributesDerivedState(message: MuxMessage): boolean {

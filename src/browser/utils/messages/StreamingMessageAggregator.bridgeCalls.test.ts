@@ -228,6 +228,23 @@ describe("bridged calls (bash-only)", () => {
     expect(aggregator.getCurrentTodos()).toEqual(later);
   });
 
+  // A background bash call keeps running after its turn: its `xum tool todo_write` can land after
+  // a later turn's list. Live, the last list to land wins; a reload must agree.
+  test("after a reload, the todo panel shows the list that landed last, not the latest row's", () => {
+    const aggregator = new StreamingMessageAggregator("2024-01-01T00:00:00.000Z");
+    const fromBackground = [{ content: "Watch the build", status: "in_progress" as const }];
+    const later = [{ content: "Ship it", status: "in_progress" as const }];
+    fullReplay(
+      aggregator,
+      [bashRow("a1", 1), bashRow("a2", 2)],
+      [
+        { ...todoCall("a1", "xumtool-1", fromBackground), ts: 10 },
+        { ...todoCall("a2", "xumtool-2", later), ts: 3 },
+      ]
+    );
+    expect(aggregator.getCurrentTodos()).toEqual(fromBackground);
+  });
+
   test("a live todo_write updates the todo panel when its end arrives, not at its start", () => {
     const aggregator = new StreamingMessageAggregator("2024-01-01T00:00:00.000Z");
     fullReplay(aggregator, [bashRow("a1", 1)], []);
