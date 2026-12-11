@@ -3,6 +3,9 @@ import * as fs from "fs/promises";
 import * as path from "path";
 import { randomUUID } from "crypto";
 import type { BashToolResult } from "@/common/types/tools";
+import { bashInput } from "@/common/utils/tools/bashInput";
+import type { ToolConfiguration } from "@/common/utils/tools/tools";
+import type { AgentSandboxPolicy } from "@/node/runtime/sandbox/agentSandboxTargets";
 import { BackgroundProcessManager } from "@/node/services/backgroundProcessManager";
 import { XumToolBridgeService } from "@/node/services/xumToolBridge/xumToolBridgeService";
 import { createBashTool } from "./bash";
@@ -47,7 +50,11 @@ function setup(options: { bridge: boolean }) {
   config.backgroundProcessManager = manager;
   config.trusted = true;
   if (options.bridge) {
-    config.xumToolBridge = bridge.forTurn({ workspaceId, messageId: "assistant-1" }).bash;
+    config.xumToolBridge = bridge.forTurn({
+      workspaceId,
+      messageId: "assistant-1",
+      agentId: "exec",
+    }).bash;
   }
   setHostEnv("XUM_SERVER_AUTH_TOKEN", HOST_TOKEN);
   setHostEnv("MUX_SERVER_AUTH_TOKEN", HOST_TOKEN);
@@ -71,30 +78,61 @@ const PROBE = [
   "xum tool whoami",
 ].join("\n");
 
+/** One foreground call in the config's bash variant, with the input that variant's bash takes. */
+async function runBash(config: ToolConfiguration, script: string): Promise<BashToolResult> {
+  const args =
+    config.bashVariant === "bashOnly"
+      ? bashInput({ command: script, description: "probe", async_after_ms: 30_000 })
+      : { script, timeout_secs: 30, run_in_background: false, display_name: "probe" };
+  return (await createBashTool(config).execute!(args, mockToolCallOptions)) as BashToolResult;
+}
+
 describe("bash with the xum tool bridge", () => {
-  it("gives the call its own token and the xum shim, and no instance API token", async () => {
-    const { workspaceId, config } = setup({ bridge: true });
-    // tool_env runs first and may rewrite PATH; the shim still comes first.
-    await fs.mkdir(path.join(config.cwd, ".xum"));
-    await fs.writeFile(path.join(config.cwd, ".xum", "tool_env"), "export PATH=/usr/bin:/bin\n");
+  for (const variant of ["flat", "bashOnly"] as const) {
+    it(`gives a ${variant} call its own token and the xum shim, and no instance API token`, async () => {
+      const { workspaceId, config } = setup({ bridge: true });
+      config.bashVariant = variant;
+      // tool_env runs first and may rewrite PATH; the shim still comes first.
+      await fs.mkdir(path.join(config.cwd, ".xum"));
+      await fs.writeFile(path.join(config.cwd, ".xum", "tool_env"), "export PATH=/usr/bin:/bin\n");
 
-    const result = (await createBashTool(config).execute!(
-      { script: PROBE, timeout_secs: 30, run_in_background: false, display_name: "probe" },
-      mockToolCallOptions
-    )) as BashToolResult;
+      const result = await runBash(config, PROBE);
 
-    expect(result.success).toBe(true);
-    const [xum, api, whoami] = (result.success ? result.output : "").split("\n");
-    expect(path.relative(config.cwd, xum.replace("xum=", ""))).toMatch(
-      /^home\/runtime\/bin\/.+\/xum$/
-    );
-    expect(api).toBe("api=unset,unset");
-    expect(JSON.parse(whoami)).toEqual({
-      workspaceId,
-      toolCallId: mockToolCallOptions.toolCallId,
-      messageId: "assistant-1",
+      expect(result.success).toBe(true);
+      const [xum, api, whoami] = (result.success ? result.output : "").split("\n");
+      expect(path.relative(config.cwd, xum.replace("xum=", ""))).toMatch(
+        /^home\/runtime\/bin\/.+\/xum$/
+      );
+      expect(api).toBe("api=unset,unset");
+      expect(JSON.parse(whoami)).toEqual({
+        workspaceId,
+        toolCallId: mockToolCallOptions.toolCallId,
+        messageId: "assistant-1",
+      });
     });
-  });
+
+    it(`gives a ${variant} call the agent sandbox confines no token, and no instance API token`, async () => {
+      const { config } = setup({ bridge: true });
+      config.bashVariant = variant;
+      // As on macOS with the sandbox on; exec here runs unsandboxed, so the probe can report.
+      const policy: AgentSandboxPolicy = {
+        writeRoots: [config.cwd],
+        gitCommonDirs: [],
+        denyWrite: [],
+        denyRead: [],
+        allowRead: [],
+        network: "loopback",
+        allowedHosts: [],
+        allowLocalBinding: true,
+      };
+      config.runtime.agentSandboxPolicy = () => policy;
+      const result = await runBash(
+        config,
+        'echo "url=${XUM_TOOL_URL-unset} token=${XUM_TOOL_TOKEN-unset} api=${XUM_SERVER_AUTH_TOKEN-unset}"'
+      );
+      expect(result.success ? result.output : result).toBe("url=unset token=unset api=unset");
+    });
+  }
 
   // A Xum started from a bridged bash call gets that call's bridge in its env; its own bash must
   // not inherit it, whether it hands out a bridge or not.

@@ -13,16 +13,33 @@
  * - An operation gets an AbortSignal that fires when the CLI's connection closes (the CLI
  *   process died) or the token is revoked.
  * - A token resolves the tools its workspace's latest turn attempt published, so a workspace keeps
- *   one tool map alive, not one per bash call.
+ *   one tool map alive, not one per bash call. A turn of another agent ends that: a process an
+ *   explore turn left running must not call the tools of a later exec turn.
  */
 import * as http from "node:http";
 import type { AddressInfo } from "node:net";
 import type { Tool } from "ai";
 import { XUM_TOOL_TOKEN_ENV, XUM_TOOL_URL_ENV } from "@/common/constants/xumToolBridge";
+import type {
+  BridgeErrorBody,
+  BridgedToolCallRequest,
+  BridgedToolSummary,
+} from "@/common/types/xumToolBridge";
 import { getErrorMessage } from "@/common/utils/errors";
+import { isPlainObject } from "@/common/utils/isPlainObject";
 import { log } from "@/node/services/log";
+import {
+  bridgedTool,
+  bridgedToolDescription,
+  bridgedToolNames,
+  callBridgedTool,
+  describeBridgedTool,
+  parseBridgedInput,
+  type BridgedTool,
+} from "./bridgedTools";
 import { ensureXumShim, type XumCliLaunch, type XumShim } from "./shim";
 import {
+  AnotherAgentsTools,
   BridgeTokenRegistry,
   type BridgeCall,
   type BridgeCallInput,
@@ -35,6 +52,28 @@ export type BridgeOp = (request: {
   signal: AbortSignal;
 }) => Promise<unknown>;
 
+export class BridgeRefusal extends Error {
+  constructor(
+    readonly status: number,
+    message: string,
+    readonly details: Omit<BridgeErrorBody, "message"> = {}
+  ) {
+    super(message);
+  }
+}
+
+function requestedTool(call: BridgeCall, input: unknown): { name: string; tool: BridgedTool } {
+  const name = isPlainObject(input) ? input.name : undefined;
+  if (typeof name !== "string") throw new BridgeRefusal(400, "the request names no tool");
+  const tool = bridgedTool(call.turnTools(), name);
+  if (tool === undefined) {
+    throw new BridgeRefusal(404, `no tool named ${name} here; run \`xum tool list\``, {
+      kind: "unknown_tool",
+    });
+  }
+  return { name, tool };
+}
+
 export const BRIDGE_OPS: Readonly<Record<string, BridgeOp>> = {
   whoami: ({ call }) =>
     Promise.resolve({
@@ -42,7 +81,43 @@ export const BRIDGE_OPS: Readonly<Record<string, BridgeOp>> = {
       toolCallId: call.toolCallId,
       messageId: call.messageId,
     }),
+  list: ({ call }) => {
+    const tools = call.turnTools();
+    const rows: BridgedToolSummary[] = bridgedToolNames(tools).map((name) => ({
+      name,
+      summary: summaryOf(bridgedToolDescription(tools[name])),
+    }));
+    return Promise.resolve(rows);
+  },
+  describe: ({ call, input }) => {
+    const { name, tool } = requestedTool(call, input);
+    return describeBridgedTool(name, tool);
+  },
+  call: async ({ call, input, signal }) => {
+    const { name, tool } = requestedTool(call, input);
+    const request = input as Partial<BridgedToolCallRequest>;
+    const format = request.output === "json" ? "json" : "text";
+    const parsed = await parseBridgedInput(tool, request.input);
+    if (!parsed.ok) {
+      throw new BridgeRefusal(422, `invalid input for ${name}`, {
+        kind: "invalid_input",
+        issues: parsed.issues,
+      });
+    }
+    return callBridgedTool({ name, tool, input: parsed.value, format, signal });
+  },
 };
+
+const MAX_SUMMARY_CHARS = 120;
+
+/** The description's first sentence, cut at a word to keep `list` one short line per tool. */
+function summaryOf(text: string): string {
+  const line = text.trim().split("\n")[0] ?? "";
+  const sentence = /^.*?[.!?](?=\s|$)/.exec(line)?.[0] ?? line;
+  if (sentence.length <= MAX_SUMMARY_CHARS) return sentence;
+  const cut = sentence.slice(0, MAX_SUMMARY_CHARS - 3);
+  return `${cut.slice(0, Math.max(cut.lastIndexOf(" "), 1))}...`;
+}
 
 const MAX_REQUEST_BODY_BYTES = 16 * 1024 * 1024;
 const REQUEST_PATH = /^\/workspaces\/([^/?#]+)\/([a-z_]+)$/;
@@ -52,7 +127,6 @@ export interface BashCallBridgeGrant {
   readonly env: Readonly<Record<string, string>>;
   /** Goes first on PATH: it holds the `xum` shim. */
   readonly pathDir: string;
-  readonly sandboxReadPaths: readonly string[];
   /** The call's command now runs as this background process. */
   readonly bindProcess: (processId: string) => void;
 }
@@ -66,6 +140,8 @@ export interface BashCallBridge {
 export interface XumToolBridgeTurn {
   workspaceId: string;
   messageId: string;
+  /** The turn's agent: its tokens resolve only tools that a turn of this agent published. */
+  agentId: string;
 }
 
 /** The bridge as one turn attempt sees it. */
@@ -82,15 +158,6 @@ export interface XumToolBridgeServiceOptions {
   cliLaunch: XumCliLaunch | null;
   /** The operations a token may call; BRIDGE_OPS by default. */
   ops?: Readonly<Record<string, BridgeOp>>;
-}
-
-class BridgeRefusal extends Error {
-  constructor(
-    readonly status: number,
-    message: string
-  ) {
-    super(message);
-  }
 }
 
 function send(res: http.ServerResponse, status: number, body: unknown): void {
@@ -157,7 +224,7 @@ export class XumToolBridgeService {
     return {
       bash: { openCall: (toolCallId) => this.openCall({ ...turn, toolCallId }, generation) },
       publishTools: (tools) => {
-        generation.tools = tools;
+        generation.published = { agentId: turn.agentId, tools };
       },
     };
   }
@@ -209,7 +276,6 @@ export class XumToolBridgeService {
         [XUM_TOOL_TOKEN_ENV]: token,
       },
       pathDir: shim.dir,
-      sandboxReadPaths: shim.readPaths,
       bindProcess: (processId) => this.tokens.bindProcess(token, processId),
     };
   }
@@ -254,10 +320,17 @@ export class XumToolBridgeService {
       send(res, 200, { ok: true, result: await this.dispatch(req, res) });
     } catch (error) {
       if (error instanceof BridgeRefusal) {
-        send(res, error.status, { ok: false, error: { message: error.message } });
+        const body: BridgeErrorBody = { message: error.message, ...error.details };
+        send(res, error.status, { ok: false, error: body });
         return;
       }
-      send(res, 500, { ok: false, error: { message: getErrorMessage(error) } });
+      if (error instanceof AnotherAgentsTools) {
+        send(res, 409, { ok: false, error: { message: error.message } });
+        return;
+      }
+      // A thrown non-Error could carry anything: the CLI gets a fixed message for it.
+      const message = error instanceof Error ? error.message : "the bridge operation failed";
+      send(res, 500, { ok: false, error: { message } });
     }
   }
 
@@ -271,7 +344,9 @@ export class XumToolBridgeService {
       );
     }
     const op = this.ops.get(target.op);
-    if (op === undefined) throw new BridgeRefusal(404, `unknown bridge operation: ${target.op}`);
+    if (typeof op !== "function") {
+      throw new BridgeRefusal(404, `unknown bridge operation: ${target.op}`);
+    }
     // Before the body is read: a CLI that dies while it sends must abort the operation too.
     const disconnected = new AbortController();
     res.once("close", () => {

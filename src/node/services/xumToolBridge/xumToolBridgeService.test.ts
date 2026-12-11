@@ -46,7 +46,11 @@ async function openCall(
   bridge: XumToolBridgeService,
   workspaceId: string,
   toolCallId: string,
-  turn: TurnBridge = bridge.forTurn({ workspaceId, messageId: `msg-${toolCallId}` })
+  turn: TurnBridge = bridge.forTurn({
+    workspaceId,
+    messageId: `msg-${toolCallId}`,
+    agentId: "exec",
+  })
 ): Promise<BashCallBridgeGrant> {
   const grant = await turn.bash.openCall(toolCallId);
   if (grant === null) throw new Error("expected a bridge grant");
@@ -85,6 +89,23 @@ describe("XumToolBridgeService", () => {
         result: { workspaceId: "ws-a", toolCallId: "call-1", messageId: "msg-call-1" },
       },
     });
+  });
+
+  test("an operation that throws answers 500: an Error's message, else a fixed message", async () => {
+    const { bridge } = createBridge({
+      broken: () => Promise.reject(new Error("the disk is gone")),
+      // eslint-disable-next-line @typescript-eslint/prefer-promise-reject-errors -- the case under test
+      odd: () => Promise.reject({ secret: "kept on the host" }),
+    });
+    const grant = await openCall(bridge, "ws-a", "call-1");
+    expect(await post(grant, "broken")).toEqual({
+      status: 500,
+      body: { ok: false, error: { message: "the disk is gone" } },
+    });
+    const odd = await post(grant, "odd");
+    expect(odd.status).toBe(500);
+    expect(JSON.stringify(odd.body)).not.toContain("kept on the host");
+    expect((await post(grant, "toString")).status).toBe(404);
   });
 
   test("a token reaches only its own workspace's bridge", async () => {
@@ -146,7 +167,9 @@ describe("XumToolBridgeService", () => {
       )
     ).toBe("unreachable");
     expect(
-      await bridge.forTurn({ workspaceId: "ws-b", messageId: "m" }).bash.openCall("call-4")
+      await bridge
+        .forTurn({ workspaceId: "ws-b", messageId: "m", agentId: "exec" })
+        .bash.openCall("call-4")
     ).toBeNull();
   });
 
@@ -154,8 +177,12 @@ describe("XumToolBridgeService", () => {
   // stream stops, a call already waiting for the listener): that call gets no token.
   test("a turn that started before its workspace's tokens were revoked gets no new token", async () => {
     const { bridge } = createBridge();
-    const before = bridge.forTurn({ workspaceId: "ws-a", messageId: "m1" });
-    const otherWorkspace = bridge.forTurn({ workspaceId: "ws-b", messageId: "m2" });
+    const before = bridge.forTurn({ workspaceId: "ws-a", messageId: "m1", agentId: "exec" });
+    const otherWorkspace = bridge.forTurn({
+      workspaceId: "ws-b",
+      messageId: "m2",
+      agentId: "exec",
+    });
     const pending = before.bash.openCall("waiting-for-the-listener");
     bridge.revokeWorkspace("ws-a");
     expect(await pending).toBeNull();
@@ -172,7 +199,7 @@ describe("XumToolBridgeService", () => {
     });
     const toolNames = async (grant: BashCallBridgeGrant) =>
       (await post(grant, "tools")).body.result;
-    const first = bridge.forTurn({ workspaceId: "ws-a", messageId: "m1" });
+    const first = bridge.forTurn({ workspaceId: "ws-a", messageId: "m1", agentId: "exec" });
     const early = await openCall(bridge, "ws-a", "call-1", first);
     const other = await openCall(bridge, "ws-b", "call-2");
     // The attempt publishes its final tool map after its bash tool was built.
@@ -180,13 +207,15 @@ describe("XumToolBridgeService", () => {
     expect(await toolNames(early)).toEqual(["file_read", "task"]);
 
     // What the first turn left running resolves the next turn's tools.
-    bridge.forTurn({ workspaceId: "ws-a", messageId: "m2" }).publishTools(toolMap("file_read"));
+    bridge
+      .forTurn({ workspaceId: "ws-a", messageId: "m2", agentId: "exec" })
+      .publishTools(toolMap("file_read"));
     expect(await toolNames(early)).toEqual(["file_read"]);
     expect(await toolNames(other)).toEqual([]);
 
     // A turn from before a Stop no longer publishes to the workspace.
     bridge.revokeWorkspace("ws-a");
-    const next = bridge.forTurn({ workspaceId: "ws-a", messageId: "m3" });
+    const next = bridge.forTurn({ workspaceId: "ws-a", messageId: "m3", agentId: "exec" });
     const late = await openCall(bridge, "ws-a", "call-3", next);
     next.publishTools(toolMap("bash"));
     first.publishTools(toolMap("stale"));
@@ -259,7 +288,9 @@ describe("XumToolBridgeService", () => {
     const bridge = new XumToolBridgeService({ xumHome: home.path, cliLaunch: null });
     services.push(bridge);
     expect(
-      await bridge.forTurn({ workspaceId: "ws", messageId: "m" }).bash.openCall("c")
+      await bridge
+        .forTurn({ workspaceId: "ws", messageId: "m", agentId: "exec" })
+        .bash.openCall("c")
     ).toBeNull();
   });
 });
@@ -275,7 +306,7 @@ async function runTurn(
   turn: number,
   published: Array<WeakRef<object>>
 ): Promise<void> {
-  const turnBridge = bridge.forTurn({ workspaceId: "ws", messageId: `m${turn}` });
+  const turnBridge = bridge.forTurn({ workspaceId: "ws", messageId: `m${turn}`, agentId: "exec" });
   const tools = toolMap(`tool_${turn}`);
   published.push(new WeakRef(tools));
   turnBridge.publishTools(tools);

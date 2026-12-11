@@ -143,6 +143,22 @@ export function getMCPToolUi(tool: Tool): MCPToolUi | undefined {
   return toolUiByTool.get(tool);
 }
 
+// The input schema a server declared, before declaredToolInputSchema's strict-provider fill. Keyed
+// by the tool's jsonSchema() wrapper, which every copy of the tool (wrappers, hook clones) shares.
+const serverInputSchemaByWrapper = new WeakMap<object, Record<string, unknown>>();
+
+/**
+ * The input schema the server declared for a tool built by tools() (the `xum tool` bridge
+ * validates against it). Undefined for other tools and for OpenAI's sanitized copies, whose
+ * wrapper differs: pass the unsanitized tool.
+ */
+export function getMCPServerInputSchema(tool: Tool): Record<string, unknown> | undefined {
+  const wrapper: unknown = tool.inputSchema;
+  return typeof wrapper === "object" && wrapper !== null
+    ? serverInputSchemaByWrapper.get(wrapper)
+    : undefined;
+}
+
 /** A tool of the latest tools/list that declares MCP App entry points (it always has a view). */
 export interface MCPAppEntrypointTool {
   toolName: string;
@@ -642,10 +658,12 @@ export async function createMCPClient(config: MCPClientConfig): Promise<MCPClien
         // MCP Apps: "Host MUST NOT include tools in the agent's tool list" when visibility
         // lacks "model". Such tools stay callable by their views (callToolForApp).
         if (!isModelVisibleTool(ui)) continue;
+        const inputSchema = jsonSchema(declaredToolInputSchema(definition.inputSchema));
+        serverInputSchemaByWrapper.set(inputSchema, definition.inputSchema);
         const tool = dynamicTool({
           description: definition.description,
           title: definition.title ?? definition.annotations?.title,
-          inputSchema: jsonSchema(declaredToolInputSchema(definition.inputSchema)),
+          inputSchema,
           execute: async (args: unknown, options: { abortSignal?: AbortSignal }) => {
             options.abortSignal?.throwIfAborted();
             return await callModelTool(

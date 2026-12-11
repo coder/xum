@@ -20,6 +20,11 @@ export function sandboxExecOptions(approval: SandboxApproval): { sandbox?: "off"
   return approval === "approved" ? { sandbox: "off" } : {};
 }
 
+/** Whether the agent sandbox confines this bash call: it applies, and the user did not lift it. */
+export function confinedBySandbox(config: ToolConfiguration, approval: SandboxApproval): boolean {
+  return approval !== "approved" && agentSandboxApplies(config.runtime, { cwd: config.cwd });
+}
+
 /**
  * Asks the user whether one bash call may run outside the sandbox. "not-asked" when the call
  * did not ask (no reason) or no sandbox applies, so the field changes nothing. A call with no

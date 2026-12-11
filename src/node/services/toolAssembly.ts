@@ -151,6 +151,14 @@ export function persistentSandboxMountsEnabled(): boolean {
   return resolveXumEnvironmentValue("SANDBOX_PERSISTENT_MOUNTS", process.env) === "1";
 }
 
+/** Marks a refusal stub (refuseToolForAgent); enumerable, so clones and spreads keep it. */
+const REFUSED_FOR_TURN = Symbol.for("xum.refusedForTurn");
+
+/** Whether the tool is a stub that refuses every call this turn (the agent or caller denies it). */
+export function isRefusedForTurn(tool: Tool): boolean {
+  return REFUSED_FOR_TURN in tool;
+}
+
 /** Same name, description and schema; execute refuses before any side effect (#5253). */
 function refuseToolForAgent(
   name: string,
@@ -166,6 +174,7 @@ function refuseToolForAgent(
     ? `Tool '${name}' is disabled for this turn.`
     : `Tool '${name}' is not allowed in ${activeAgentId} mode. Switch agents to use it.`;
   refused.execute = () => Promise.resolve({ success: false, error });
+  Object.defineProperty(refused, REFUSED_FOR_TURN, { value: true, enumerable: true });
   return refused;
 }
 

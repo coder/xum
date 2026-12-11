@@ -3487,7 +3487,11 @@ export class TurnRequestBuilder {
 
         // Bridge requests resolve the tools this attempt sends (published below, once assembly
         // is final).
-        const turnBridge = openXumToolBridge({ workspaceId, messageId: assistantMessageId });
+        const turnBridge = openXumToolBridge({
+          workspaceId,
+          messageId: assistantMessageId,
+          agentId: effectiveAgentId,
+        });
         const getToolsStartedAt = this.hostClock.nowMs();
         const allTools = await getToolsForModel(
           seed.toolsModelString,

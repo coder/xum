@@ -13,10 +13,9 @@ export interface XumCliLaunch {
   readonly electron: boolean;
 }
 
-/** The `xum` shim of one CLI launch, and what a sandboxed call must read to run it. */
+/** The `xum` shim of one CLI launch. A call the agent sandbox confines gets no bridge. */
 export interface XumShim {
   readonly dir: string;
-  readonly readPaths: readonly string[];
 }
 
 const CLI_ENTRY = /[\\/]cli[\\/]index\.[cm]?[jt]s$/;
@@ -24,10 +23,11 @@ const CLI_ENTRY = /[\\/]cli[\\/]index\.[cm]?[jt]s$/;
 /**
  * The launch of this process's CLI: its runtime binary and the router script it started from.
  * Null when the process did not start from the router (the Docker server bundle), which has no
- * `xum tool` to run.
+ * `xum tool` to run. Bun sets `require.main` only in the entry module, so a CLI that bun runs from
+ * source falls back to its script argument.
  */
 export function resolveXumCliLaunch(
-  mainFilename: string | undefined = require.main?.filename,
+  mainFilename: string | undefined = require.main?.filename ?? process.argv[1],
   execPath: string = process.execPath,
   versions: NodeJS.ProcessVersions = process.versions
 ): XumCliLaunch | null {
@@ -71,16 +71,5 @@ export async function ensureXumShim(xumHome: string, launch: XumCliLaunch): Prom
       throw error;
     }
   }
-  return { dir, readPaths: [dir, ...installReadPaths(launch)] };
-}
-
-/**
- * What the sandbox must open for the launch to run: the router's package (dist/cli/index.js needs
- * its node_modules) and the runtime, which for the macOS app is its whole bundle (frameworks and
- * app.asar.unpacked sit beside the binary).
- */
-function installReadPaths(launch: XumCliLaunch): string[] {
-  const packageRoot = path.resolve(path.dirname(launch.entry), "..", "..");
-  const appBundle = /^(.*\.app)\/Contents\/MacOS\/[^/]+$/.exec(launch.execPath)?.[1];
-  return [packageRoot, appBundle ?? launch.execPath];
+  return { dir };
 }

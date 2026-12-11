@@ -3780,7 +3780,7 @@ describe.skipIf(process.platform === "win32")("bash-only calls", () => {
       expect(readPaths).toEqual([[path.join(tempDir.path, "host", "bash-output")], undefined]);
     });
 
-    it("keeps the bridge's sandbox read paths next to the saved logs", async () => {
+    it("opens only the saved logs to the sandbox of a bridged bash-only call", async () => {
       using tempDir = new TestTempDir("test-bash-only-bridge-reads");
       const readPaths: Array<string[] | undefined> = [];
       class ReadPathRecordingRuntime extends LocalRuntime {
@@ -3798,14 +3798,14 @@ describe.skipIf(process.platform === "win32")("bash-only calls", () => {
           Promise.resolve({
             env: {},
             pathDir: path.join(tempDir.path, "shim"),
-            sandboxReadPaths: ["/bridge/shim"],
             bindProcess: () => undefined,
           }),
       };
 
       await createBashTool(config).execute!(bashOnlyView("true"), mockToolCallOptions);
 
-      expect(readPaths).toEqual([["/bridge/shim", path.join(tempDir.path, "host", "bash-output")]]);
+      // A sandbox-confined call gets no bridge, so the shim needs no read path of its own.
+      expect(readPaths).toEqual([[path.join(tempDir.path, "host", "bash-output")]]);
     });
 
     it("opens the saved logs to the sandbox of a call that starts in the background", async () => {
