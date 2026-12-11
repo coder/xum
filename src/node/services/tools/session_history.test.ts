@@ -28,6 +28,7 @@ import {
 } from "@/common/constants/contextBudget";
 import { TOOL_DEFINITIONS } from "@/common/utils/tools/toolDefinitions";
 import { createTestHistoryService } from "@/node/services/testHistoryService";
+import { BridgeCallLog } from "@/node/services/xumToolBridge/bridgeCallLog";
 import { createTestToolConfig, mockToolCallOptions } from "./testHelpers";
 import {
   createSessionHistoryTool,
@@ -3593,6 +3594,42 @@ describe("session_history descendant task history", () => {
     }
     expectIntermediate(reset);
     expect(await callAs({ action: "list_items", task_id: childId })).toEqual({
+      success: false,
+      error: "task_not_found",
+    });
+  });
+
+  // Bash-only: a child spawned through `xum tool task` has no row of its own; its receipt is in
+  // the side log, keyed by the bash call that made it.
+  test("a bash call's xum tool task call is a receipt, bounded by the bash call's row", async () => {
+    await appendChild("child-row", "child facts");
+    const bashRow = createMuxMessage("bash-row", "assistant", "", undefined, [
+      taskPart("bash", { success: true, output: "", exitCode: 0, wall_duration_ms: 1 }),
+    ]);
+    expect((await fixture.historyService.appendToHistory(workspaceId, bashRow)).success).toBe(true);
+    const sideLog = new BridgeCallLog(fixture.config.sessionsDir);
+    const bridged = (callId: string, toolName: string, output: unknown) =>
+      sideLog.end(
+        { workspaceId, callId, messageId: "bash-row", parentToolCallId: "bash-call", toolName },
+        { input: {}, output, ui_only: null, ok: true }
+      );
+    // A bridged call that only names the child is no receipt.
+    await bridged("xumtool-1", "task_list", { tasks: [{ taskId: childId }] });
+    expect(await callAs({ action: "list_items", task_id: childId })).toMatchObject({
+      success: false,
+      error: "task_not_found",
+    });
+    await bridged("xumtool-2", "task", {
+      status: "completed",
+      taskId: childId,
+      reportMarkdown: "",
+    });
+    expect(
+      (await callAs({ action: "list_items", task_id: childId })).items?.map((item) => item.text)
+    ).toEqual(["child facts"]);
+    // A caller reset after the bash call's row revokes it, as it does a task row.
+    await append("caller-reset", "", { contextBoundaryKind: "reset", synthetic: true });
+    expect(await callAs({ action: "list_items", task_id: childId })).toMatchObject({
       success: false,
       error: "task_not_found",
     });

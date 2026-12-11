@@ -1,7 +1,9 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import * as fs from "fs/promises";
 import * as path from "path";
 import { createMuxMessage } from "@/common/types/message";
-import { BridgeCallLog, readBridgeCalls } from "./xumToolBridge/bridgeCallLog";
+import { bashCallKey } from "@/common/utils/tools/bridgeCalls";
+import { BRIDGE_CALL_LOG_FILE, BridgeCallLog, readBridgeCalls } from "./xumToolBridge/bridgeCallLog";
 import { createTestHistoryService } from "./testHistoryService";
 
 // The `xum tool` calls of a bash call live in the side log (bash-only experiment); a truncation
@@ -70,5 +72,20 @@ describe("truncation and the bridge call log", () => {
     ).toBe(true);
 
     expect(await callIds()).toEqual([]);
+  });
+
+  test("readBridgedCalls gives each bash call its calls; an unreadable log gives none", async () => {
+    const bridged = await store.historyService.readBridgedCalls(ws);
+    expect(bridged.get(bashCallKey("m1", "bash"))?.map((call) => call.toolCallId)).toEqual([
+      "call-m1",
+    ]);
+    expect(bridged.get(bashCallKey("m3", "bash"))?.map((call) => call.toolName)).toEqual([
+      "todo_write",
+    ]);
+
+    const logFile = path.join(store.config.sessionsDir, ws, BRIDGE_CALL_LOG_FILE);
+    await fs.rm(logFile);
+    await fs.mkdir(logFile);
+    expect((await store.historyService.readBridgedCalls(ws)).size).toBe(0);
   });
 });

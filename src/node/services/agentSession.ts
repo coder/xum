@@ -11065,8 +11065,10 @@ export class AgentSession {
       provenance.startedByUserMessage &&
       (await needsTodoTurnEndNudge({
         sessionDir: path.join(this.config.sessionsDir, this.workspaceId),
+        messageId: payload.messageId,
         parts: payload.parts,
         files: this.historyService.files,
+        readBridgedCalls: () => this.historyService.readBridgedCalls(this.workspaceId),
       }));
     if (todoNudge) nudges.push(TODO_TURN_END_NUDGE);
     const statusPageNudge = await this.aiService.statusPageTurnEndNudge?.(this.workspaceId, {
@@ -13770,7 +13772,10 @@ export class AgentSession {
     const fileDiffs = extractEditedFileDiffs(historyResult.data);
     const loadedSkills = mergeLoadedSkillSnapshots([
       ...(warm?.loadedSkills ?? []),
-      ...extractLoadedSkillSnapshotsFromMessages(historyResult.data),
+      ...extractLoadedSkillSnapshotsFromMessages(
+        historyResult.data,
+        await this.historyService.readBridgedCalls(this.workspaceId)
+      ),
     ]);
     // Mirror loadedSkills: cumulative pre-boundary reads carried in memory,
     // merged with reads from the current epoch (newest-first, capped).

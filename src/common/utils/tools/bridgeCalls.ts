@@ -65,10 +65,25 @@ export function partsWithBridgedCalls(
   });
 }
 
+/** Each bash call's bridged calls as nested calls, keyed by bashCallKey. */
+export type BridgedCallsByBashCall = ReadonlyMap<string, readonly NestedToolCall[]>;
+
+export const NO_BRIDGED_CALLS: BridgedCallsByBashCall = new Map();
+
+/** The bridged calls a message's tool part made: a bash call's, else none. */
+export function bridgedCallsOfPart(
+  bridged: BridgedCallsByBashCall,
+  messageId: string,
+  part: { toolName: string; toolCallId: string }
+): readonly NestedToolCall[] {
+  if (part.toolName !== "bash") return [];
+  return bridged.get(bashCallKey(messageId, part.toolCallId)) ?? [];
+}
+
 /** Each bash call's bridged calls as nested calls, in side-log order. */
 export function bridgeCallsByBashCall(
   records: readonly BridgeCallRecord[]
-): ReadonlyMap<string, readonly NestedToolCall[]> {
+): BridgedCallsByBashCall {
   const byBashCall = new Map<string, NestedToolCall[]>();
   for (const record of records) {
     const key = bashCallKey(record.messageId, record.parentToolCallId);

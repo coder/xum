@@ -19,7 +19,11 @@ import {
   sliceMessagesForProviderFromLatestContextBoundary,
 } from "@/common/utils/messages/compactionBoundary";
 import { isManualHistoryReset } from "@/common/utils/messages/contextWindows";
-import { bashResultRequestsNewContext } from "@/common/utils/tools/bridgeCalls";
+import {
+  bashResultRequestsNewContext,
+  NO_BRIDGED_CALLS,
+  type BridgedCallsByBashCall,
+} from "@/common/utils/tools/bridgeCalls";
 import { extractLoadedSkillSnapshotsFromMessages } from "./agentSkills/loadedSkillSnapshots";
 import {
   createAgentSkillSnapshotMessageId,
@@ -107,13 +111,15 @@ export function retrySkillSnapshots(
  * published. `requestSkills` are the skills the request brings itself. With `carrySkills` on
  * (resolveTokenBudgetCarrySkills), the first request also carries copies of the other skills the
  * user invoked in the sealed window. Off, the lead-in names the other skills that window loaded,
- * the user's and the model's `agent_skill_read` alike, so the model re-reads the ones it needs.
+ * the user's and the model's `agent_skill_read` alike (`bridged`: also through `xum tool`), so the
+ * model re-reads the ones it needs.
  */
 export function openRolloverWindow(
   rollover: ContextWindowRollover,
   windowRows: readonly MuxMessage[],
   requestSkills: ReadonlySet<string>,
-  carrySkills: boolean
+  carrySkills: boolean,
+  bridged: BridgedCallsByBashCall = NO_BRIDGED_CALLS
 ): { prefix: [MuxMessage, MuxMessage]; carriedSkills: MuxMessage[] } {
   const notInRequest = (skillName: string) => !requestSkills.has(skillName);
   if (carrySkills) {
@@ -122,7 +128,7 @@ export function openRolloverWindow(
       carriedSkills: carryInvokedSkillSnapshots(windowRows, notInRequest),
     };
   }
-  const loaded = extractLoadedSkillSnapshotsFromMessages([...windowRows]).map(
+  const loaded = extractLoadedSkillSnapshotsFromMessages([...windowRows], bridged).map(
     (skill) => skill.name
   );
   // Persisted history is untrusted: only valid lookup names reach model-facing text.

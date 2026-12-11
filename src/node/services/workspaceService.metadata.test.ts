@@ -4,6 +4,7 @@ import { EventEmitter } from "events";
 import path from "path";
 import * as fs from "fs";
 import type { Workspace } from "@/common/types/project";
+import type { BridgeCallEvent } from "@/common/types/stream";
 import type { Config } from "@/node/config";
 import type { AIService } from "./aiService";
 import type { FrontendWorkspaceMetadata } from "@/common/types/workspace";
@@ -101,6 +102,57 @@ describe("WorkspaceService metadata listeners", () => {
       );
     } finally {
       readTodosSpy.mockRestore();
+    }
+  });
+});
+
+// Bash-only: a `xum tool todo_write` has no tool-call-end; its live bridge-call event stands in.
+describe("WorkspaceService and bridged todo_write calls", () => {
+  test("an ended xum tool todo_write publishes todo-derived sidebar status; a failed one does not", async () => {
+    const aiEvents = new EventEmitter();
+    const harness = await createWorkspaceServiceHarness({
+      aiService: createMockAIService({
+        on: aiEvents.on.bind(aiEvents) as AIService["on"],
+        off: aiEvents.off.bind(aiEvents) as AIService["off"],
+      }),
+    });
+    const workspaceId = "ws-bridged-todo";
+    const setTodoStatus = spyOn(harness.extensionMetadata, "setTodoStatus");
+    const readTodosSpy = spyOn(todoStorageModule, "readTodosForSessionDir").mockResolvedValue([
+      { content: "Run typecheck", status: "in_progress" },
+    ]);
+    const ended = (ok: boolean): BridgeCallEvent => ({
+      type: "bridge-call",
+      workspaceId,
+      call: {
+        callId: `xumtool-${String(ok)}`,
+        messageId: "msg-1",
+        parentToolCallId: "bash-1",
+        toolName: "todo_write",
+        input: {},
+        ts: 1,
+        processId: null,
+        work: null,
+        result: { output: { success: ok }, ui_only: null, ok, ts: 2 },
+      },
+    });
+
+    try {
+      aiEvents.emit("bridge-call", ended(false));
+      aiEvents.emit("bridge-call", ended(true));
+
+      await waitForCondition(() => setTodoStatus.mock.calls.length > 0);
+      await setTodoStatus.mock.results[0]?.value;
+      // The status queue keeps event order: a refresh for the failed call would have read first.
+      expect(readTodosSpy).toHaveBeenCalledTimes(1);
+      expect(setTodoStatus).toHaveBeenCalledWith(
+        workspaceId,
+        { emoji: "🔄", message: "Run typecheck" },
+        true
+      );
+    } finally {
+      readTodosSpy.mockRestore();
+      await harness.cleanup();
     }
   });
 });

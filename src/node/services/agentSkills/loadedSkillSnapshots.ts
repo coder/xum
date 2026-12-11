@@ -6,6 +6,12 @@ import { MAX_POST_COMPACTION_LOADED_SKILLS } from "@/common/constants/attachment
 import type { LoadedSkillSnapshot } from "@/common/types/attachment";
 import type { AgentSkillFrontmatter, AgentSkillScope } from "@/common/types/agentSkill";
 import type { MuxMessage } from "@/common/types/message";
+import type { NestedToolCall } from "@/common/orpc/schemas/message";
+import {
+  bridgedCallsOfPart,
+  NO_BRIDGED_CALLS,
+  type BridgedCallsByBashCall,
+} from "@/common/utils/tools/bridgeCalls";
 import { AgentSkillPackageSchema, AgentSkillScopeSchema } from "@/common/orpc/schemas/agentSkill";
 import {
   extractAgentSkillBodyFromSnapshotText,
@@ -250,11 +256,35 @@ function extractLoadedSkillSnapshotsFromCodeExecutionOutput(
   return snapshots;
 }
 
-function extractLoadedSkillSnapshotsFromMessage(message: MuxMessage): LoadedSkillSnapshot[] {
+/** Bash-only: the agent_skill_read calls a bash call made through `xum tool` (the side log). */
+function extractLoadedSkillSnapshotsFromBridgedCalls(
+  calls: readonly NestedToolCall[]
+): LoadedSkillSnapshot[] {
+  return calls.flatMap((call) => {
+    if (call.toolName !== "agent_skill_read" || call.state !== "output-available") return [];
+    if (call.failed === true) return [];
+    const snapshot = extractLoadedSkillSnapshotFromToolOutput(call.output, call.input);
+    return snapshot ? [snapshot] : [];
+  });
+}
+
+function extractLoadedSkillSnapshotsFromMessage(
+  message: MuxMessage,
+  bridged: BridgedCallsByBashCall
+): LoadedSkillSnapshot[] {
   const snapshots: LoadedSkillSnapshot[] = [];
 
   for (const part of message.parts) {
     if (part.type !== "dynamic-tool" || part.state !== "output-available") {
+      continue;
+    }
+
+    if (part.toolName === "bash") {
+      snapshots.push(
+        ...extractLoadedSkillSnapshotsFromBridgedCalls(
+          bridgedCallsOfPart(bridged, message.id, part)
+        )
+      );
       continue;
     }
 
@@ -300,14 +330,19 @@ export function mergeLoadedSkillSnapshots(snapshots: LoadedSkillSnapshot[]): Loa
   return deduped.slice(-MAX_POST_COMPACTION_LOADED_SKILLS);
 }
 
+/**
+ * The skills `messages` loaded, newest last. `bridged` adds the agent_skill_read calls that
+ * bash-only bash calls made through `xum tool` (HistoryService.readBridgedCalls).
+ */
 export function extractLoadedSkillSnapshotsFromMessages(
-  messages: MuxMessage[]
+  messages: MuxMessage[],
+  bridged: BridgedCallsByBashCall = NO_BRIDGED_CALLS
 ): LoadedSkillSnapshot[] {
   assert(Array.isArray(messages), "extractLoadedSkillSnapshotsFromMessages requires messages");
 
   const snapshots: LoadedSkillSnapshot[] = [];
   for (const message of messages) {
-    snapshots.push(...extractLoadedSkillSnapshotsFromMessage(message));
+    snapshots.push(...extractLoadedSkillSnapshotsFromMessage(message, bridged));
   }
 
   return mergeLoadedSkillSnapshots(snapshots);

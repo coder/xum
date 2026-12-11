@@ -40,6 +40,7 @@ import { createTestHistoryService } from "./testHistoryService";
 import { nodeClock } from "@/node/utils/hostClock";
 import { registerNoopContinuationBridgeForTest } from "./testDispatchHelpers";
 import { WorkspaceGoalService } from "./workspaceGoalService";
+import { BridgeCallLog } from "./xumToolBridge/bridgeCallLog";
 import { GOAL_CONTINUATION_KIND } from "@/constants/goals";
 
 const workspaceId = "turn-stop-hooks";
@@ -1129,6 +1130,52 @@ describe("todo turn-end nudge", () => {
     await h.session.sendMessage("now lint", options);
     await settle(h);
     expect(streams()).toBe(4);
+  });
+
+  // Bash-only: todo_write runs as `xum tool todo_write` inside a bash call; the side log keys it
+  // by the turn's message and the bash call.
+  test("a bash call's successful xum tool todo_write earns the nudge; a failed one does not", async () => {
+    const bashThenReply = (): CompletedMessagePart[] => [
+      {
+        type: "dynamic-tool",
+        toolCallId: "bash-1",
+        toolName: "bash",
+        input: { command: "xum tool todo_write --json @todos.json", description: "todos" },
+        state: "output-available",
+        output: { success: true, output: "", exitCode: 0, wall_duration_ms: 1 },
+      },
+      { type: "text", text: "Fixed." },
+    ];
+    const { h, streams } = await setup({ parts: bashThenReply });
+    await writeTodos(h, openTodos);
+    const sideLog = new BridgeCallLog(h.config.sessionsDir);
+    const bridgedTodoWrite = (messageId: string, ok: boolean) =>
+      sideLog.end(
+        {
+          workspaceId,
+          callId: `xumtool-${messageId}`,
+          messageId,
+          parentToolCallId: "bash-1",
+          toolName: "todo_write",
+        },
+        {
+          input: { todos: openTodos },
+          output: ok ? { success: true } : { success: false, error: "denied" },
+          ui_only: null,
+          ok,
+        }
+      );
+
+    await bridgedTodoWrite("a1", false);
+    await h.session.sendMessage("fix the bug", options);
+    await settle(h);
+    expect(streams()).toBe(1);
+
+    await bridgedTodoWrite("a2", true);
+    await h.session.sendMessage("now lint", options);
+    await settle(h);
+    expect(streams()).toBe(3);
+    expect(await userTexts(h)).toEqual(["fix the bug", "now lint", TODO_TURN_END_NUDGE]);
   });
 
   test("the nudge reads the list in the session's SessionFiles", async () => {

@@ -22,6 +22,11 @@ import {
 import { getHistoryItemId } from "@/common/utils/messages/contextWindows";
 import { projectHistory } from "@/node/services/historyIndex/projection";
 import { projectOnlyArgsError, runProjectHistory } from "./session_history_project";
+import {
+  bridgedCallsOfPart,
+  NO_BRIDGED_CALLS,
+  type BridgedCallsByBashCall,
+} from "@/common/utils/tools/bridgeCalls";
 import { TOOL_DEFINITIONS } from "@/common/utils/tools/toolDefinitions";
 import type { ToolConfiguration, ToolFactory } from "@/common/utils/tools/tools";
 import type { HistoryScanState } from "@/node/services/historyCursor";
@@ -33,11 +38,16 @@ export type SessionHistoryResult = z.infer<typeof TOOL_DEFINITIONS.session_histo
  * Whether a caller row holds a canonical `task` creation receipt for `taskId`: a top-level
  * `task` tool result, a PTC-nested one (persisted `nestedCalls`, or the legacy
  * `code_execution` output `toolCalls` records that displayedMessageBuilder still reconstructs),
- * naming it in taskId / taskIds / tasks[] / reports[]. IDs that merely appear in other tools'
- * output (task_list, task_await) or free text do not count. Persisted JSON is validated here
- * and traversal depth is bounded so one corrupt row cannot take the feature down.
+ * naming it in taskId / taskIds / tasks[] / reports[], or a bash-only bash call's `xum tool task`
+ * call (`bridged`, the side log). IDs that merely appear in other tools' output (task_list,
+ * task_await) or free text do not count. Persisted JSON is validated here and traversal depth is
+ * bounded so one corrupt row cannot take the feature down.
  */
-function createsTask(message: MuxMessage, taskId: string): boolean {
+function createsTask(
+  message: MuxMessage,
+  taskId: string,
+  bridged: BridgedCallsByBashCall
+): boolean {
   const names = (entry: unknown): boolean => isPlainObject(entry) && entry.taskId === taskId;
   const receiptNames = (output: unknown): boolean =>
     isPlainObject(output) &&
@@ -58,8 +68,18 @@ function createsTask(message: MuxMessage, taskId: string): boolean {
     const nested: unknown[] = [...children(record.nestedCalls), ...children(legacy)];
     return nested.some((entry) => isPlainObject(entry) && spawns(entry, depth + 1));
   };
+  const bridgedSpawns = (part: Record<string, unknown>): boolean =>
+    typeof part.toolName === "string" &&
+    typeof part.toolCallId === "string" &&
+    bridgedCallsOfPart(bridged, message.id, {
+      toolName: part.toolName,
+      toolCallId: part.toolCallId,
+    }).some((call) => spawns(call, 1));
   return message.parts.some(
-    (part: unknown) => isPlainObject(part) && part.type === "dynamic-tool" && spawns(part, 0)
+    (part: unknown) =>
+      isPlainObject(part) &&
+      part.type === "dynamic-tool" &&
+      (spawns(part, 0) || bridgedSpawns(part))
   );
 }
 
@@ -175,6 +195,8 @@ export const createSessionHistoryTool: ToolFactory = (config: ToolConfiguration)
       const target = args.task_id ?? workspaceId;
       const foreign = target !== workspaceId;
       let branchRoot: string | null = null;
+      // Bash-only: a child spawned through `xum tool task` has its receipt in the side log.
+      let bridged: BridgedCallsByBashCall = NO_BRIDGED_CALLS;
       if (foreign) {
         // Fail closed: an ancestry lookup failure denies rather than grants.
         const relation = taskService
@@ -189,6 +211,7 @@ export const createSessionHistoryTool: ToolFactory = (config: ToolConfiguration)
             error: relation.status === "removed" ? "session_unavailable" : "task_not_found",
           };
         branchRoot = relation.branchRootTaskId;
+        bridged = await history.readBridgedCalls(workspaceId);
       }
       const recentFirst = args.recent_first === true;
       const limit = Math.min(
@@ -291,7 +314,9 @@ export const createSessionHistoryTool: ToolFactory = (config: ToolConfiguration)
               deadline: chunkDeadline,
               budget,
               visit: ({ message }) => {
-                if (receiptFoundThisChunk || !createsTask(message, branchRoot)) return true;
+                if (receiptFoundThisChunk || !createsTask(message, branchRoot, bridged)) {
+                  return true;
+                }
                 receiptFoundThisChunk = true;
                 return false;
               },

@@ -358,7 +358,10 @@ export class CompactionHandler {
         loadedSkills: mergeLoadedSkillSnapshots([
           ...(warm?.loadedSkills ?? []),
           ...(pending?.loadedSkills ?? []),
-          ...extractLoadedSkillSnapshotsFromMessages(epoch),
+          ...extractLoadedSkillSnapshotsFromMessages(
+            epoch,
+            await this.historyService.readBridgedCalls(this.workspaceId)
+          ),
         ]),
         readFiles: mergeReadFilePaths(
           mergeReadFilePaths(warm?.readFiles ?? [], pending?.readFiles ?? []),
