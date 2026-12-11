@@ -124,7 +124,7 @@ struct ShareAttachmentButton: View {
             ActionLabel(title: "Share", systemImage: "square.and.arrow.up")
         }
         .outlineActionStyle(minHeight: 28)
-        .sheet(item: $file) { shared in ShareFileView(url: shared.url) }
+        .sheet(item: $file) { shared in ShareFileView(url: shared.url).presentationDetents([.medium, .large]) }
     }
 
     private struct SharedFile: Identifiable {
