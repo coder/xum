@@ -11,38 +11,81 @@
  * writes until their callbacks run, and exit waits for that count to reach zero.
  */
 
+/** The part of a writable stream that write tracking touches. */
+export type TrackedStream = Pick<NodeJS.WritableStream, "write" | "once">;
+
+type WriteCallback = (error?: Error | null) => void;
+type RawWrite = (chunk: unknown, encoding: unknown, callback: WriteCallback) => boolean;
+
 interface WriteTracker {
   pending: number;
   idleWaiters: Array<() => void>;
 }
 
-const trackers = new WeakMap<NodeJS.WriteStream, WriteTracker>();
+const trackers = new WeakMap<TrackedStream, WriteTracker>();
 
-function track(stream: NodeJS.WriteStream): void {
+/** Returns a function that ends one counted write; later calls do nothing. */
+function settlerFor(tracker: WriteTracker): () => void {
+  let settled = false;
+  return () => {
+    if (settled) return;
+    settled = true;
+    tracker.pending -= 1;
+    if (tracker.pending === 0) for (const waiter of tracker.idleWaiters.splice(0)) waiter();
+  };
+}
+
+/** write(chunk, callback) and write(chunk, encoding, callback) are both valid call shapes. */
+function splitWriteArgs(
+  encodingOrCallback: unknown,
+  callback: unknown
+): [encoding: unknown, done: WriteCallback | undefined] {
+  if (typeof encodingOrCallback === "function") {
+    return [undefined, encodingOrCallback as WriteCallback];
+  }
+  return [
+    encodingOrCallback,
+    typeof callback === "function" ? (callback as WriteCallback) : undefined,
+  ];
+}
+
+function countedWrite(tracker: WriteTracker, write: RawWrite) {
+  return (chunk: unknown, encodingOrCallback?: unknown, callback?: unknown): boolean => {
+    const [encoding, done] = splitWriteArgs(encodingOrCallback, callback);
+    tracker.pending += 1;
+    const settle = settlerFor(tracker);
+    // A write that throws never calls back, so it must not stay pending and hold the exit.
+    try {
+      return write(chunk, encoding, (error?: Error | null) => {
+        settle();
+        done?.(error);
+      });
+    } catch (error) {
+      settle();
+      throw error;
+    }
+  };
+}
+
+/** Counts a stream's writes from here on, until their callbacks run. Idempotent per stream. */
+export function trackWrites(stream: TrackedStream): void {
   if (trackers.has(stream)) return;
   const tracker: WriteTracker = { pending: 0, idleWaiters: [] };
   trackers.set(stream, tracker);
-  const write = stream.write.bind(stream) as (...args: unknown[]) => boolean;
-  stream.write = ((chunk: unknown, encodingOrCallback?: unknown, callback?: unknown): boolean => {
-    const done = typeof encodingOrCallback === "function" ? encodingOrCallback : callback;
-    const encoding = typeof encodingOrCallback === "function" ? undefined : encodingOrCallback;
-    tracker.pending += 1;
-    return write(chunk, encoding, (error?: Error | null) => {
-      tracker.pending -= 1;
-      if (tracker.pending === 0) for (const waiter of tracker.idleWaiters.splice(0)) waiter();
-      if (typeof done === "function") (done as (error?: Error | null) => void)(error);
-    });
-  }) as NodeJS.WriteStream["write"];
+  stream.write = countedWrite(
+    tracker,
+    stream.write.bind(stream) as RawWrite
+  ) as TrackedStream["write"];
 }
 
 /** Counts stdout and stderr writes from here on; call it before the command writes output. */
 export function trackStdioWrites(): void {
-  track(process.stdout);
-  track(process.stderr);
+  trackWrites(process.stdout);
+  trackWrites(process.stderr);
 }
 
 /** Resolves once every tracked write has been handed to the OS, or the stream errors or closes. */
-function whenWritten(stream: NodeJS.WriteStream): Promise<void> {
+export function whenWritten(stream: TrackedStream): Promise<void> {
   const tracker = trackers.get(stream);
   if (tracker == null || tracker.pending === 0) return Promise.resolve();
   return new Promise((resolve) => {
