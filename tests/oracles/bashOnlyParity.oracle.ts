@@ -42,8 +42,8 @@
  * (bashOnlyParityDriver.ts) runs each turn through the real request rebuild and StreamManager
  * with MockLanguageModelV3, so the real tools execute: in bash-only through the real bash tool,
  * the `xum` shim and the bridge's listener. It reads every consumer after each turn from the live
- * aggregator (which the driver reads after every event, as the UI renders), after a full replay
- * into it (a reconnect), after a reload from a fresh HistoryService and a replayed aggregator, and
+ * aggregator (which the driver reads after every event, as the UI renders), after a reconnect
+ * (its live events delivered again, then a full replay into it), after a reload from a fresh HistoryService and a replayed aggregator, and
  * on the older page that reload loads after a compaction. Live side-log events travel by their
  * type and workspace, as AIService's do, and a sibling workspace's chat must accept none. The model
  * is the relation: each checkpoint's states of the two runs are equal.
@@ -446,13 +446,14 @@ async function driveBoth(
 }
 
 /**
- * The checkpoints the law compares: after each turn, after a reconnect (a full replay into the
- * live chat), after a reload, and after a compaction the older page the user scrolls back to.
+ * The checkpoints the law compares: after each turn, after a reconnect delivered the live events
+ * again and then a full replay into the live chat, after a reload, and after a compaction the older page the user scrolls back to.
  */
 function model(plan: SessionPlan): { checkpoints: string[] } {
   return {
     checkpoints: [
       ...plan.turns.map((_, index) => `turn ${index}`),
+      "redelivered",
       "reconnect",
       "reload",
       ...(plan.compactBefore === null ? [] : ["older page"]),

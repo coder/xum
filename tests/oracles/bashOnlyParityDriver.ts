@@ -577,6 +577,8 @@ interface Session {
   bus: EventEmitter;
   /** The bridge-call events a sibling workspace's chat accepted: another chat's calls. */
   otherWorkspaceEvents: number;
+  /** The live bridge-call events this chat applied, in order. */
+  liveEvents: BridgeCallEvent[];
   notifications: string[];
   goalActions: string[];
   provider: ModelProvider;
@@ -644,6 +646,7 @@ async function openSession(
     }),
     bus: new EventEmitter(),
     otherWorkspaceEvents: 0,
+    liveEvents: [],
     notifications: [],
     goalActions: [],
     provider,
@@ -663,16 +666,22 @@ async function openSession(
       }
       handler(payload as BridgeCallEvent);
     });
-  forward(workspaceId, (event) =>
-    guarded(session, () => {
-      session.live.handleBridgeCall(event);
-      render(session);
-    })
-  );
+  forward(workspaceId, (event) => {
+    session.liveEvents.push(event);
+    applyLive(session, event);
+  });
   forward(`${workspaceId}-sibling`, () => {
     session.otherWorkspaceEvents += 1;
   });
   return session;
+}
+
+/** WorkspaceStore's "bridge-call" handler, then the render that follows it. */
+function applyLive(session: Session, event: BridgeCallEvent): void {
+  guarded(session, () => {
+    session.live.handleBridgeCall(event);
+    render(session);
+  });
 }
 
 /** As the UI renders after each chat event: its reads fill the aggregator's caches. */
@@ -1200,22 +1209,32 @@ function applyFullReplay(
   aggregator.pruneBridgeCalls();
 }
 
-/** A reconnect: a full replay into the live aggregator, which holds the session's state. */
-async function reconnectCheckpoint(session: Session, plan: SessionPlan): Promise<ConsumerState> {
+/**
+ * A reconnect: the live events delivered again, in order (handleBridgeCall's contract: a
+ * reconnect can deliver one twice, so a call's start comes after its end), then a full replay
+ * into the live aggregator, which holds the session's state.
+ */
+async function reconnectCheckpoints(
+  session: Session,
+  plan: SessionPlan
+): Promise<ModeRun["checkpoints"]> {
   const messages = await readHistory(session.history, session.workspaceId);
   const records = session.mode === "bashOnly" ? await readBridgeCalls(session.sessionDir) : [];
+  const bridged = bridgeCallsByBashCall(records);
+  const ids = callIds(plan, session.mode, records);
+  for (const event of [...session.liveEvents]) applyLive(session, structuredClone(event));
+  const redelivered = await readConsumers(session, plan, session.live, messages, bridged, ids);
   guarded(session, () => {
     applyFullReplay(session.live, messages, records);
     render(session);
   });
-  return readConsumers(
-    session,
-    plan,
-    session.live,
-    messages,
-    bridgeCallsByBashCall(records),
-    callIds(plan, session.mode, records)
-  );
+  return [
+    { checkpoint: "redelivered", state: redelivered },
+    {
+      checkpoint: "reconnect",
+      state: await readConsumers(session, plan, session.live, messages, bridged, ids),
+    },
+  ];
 }
 
 /**
@@ -1248,9 +1267,11 @@ async function reloadCheckpoints(
   if (!read.success) throw new Error(read.error);
   const shown = new Set(messages.map((message) => message.id));
   const older = all.filter((message) => !shown.has(message.id));
-  // As getHistoryLoadMoreWithBridgeCalls: the records of the page's bash-only rows.
+  // As getHistoryLoadMoreWithBridgeCalls: the records of the page's bash-only rows, and no
+  // records field when there are none.
   const bashOnlyRows = older.filter((message) => message.metadata?.toolMode === "bashOnly");
-  aggregator.loadBridgeCalls(recordsOfRows(records, bashOnlyRows), "append");
+  const pageRecords = recordsOfRows(records, bashOnlyRows);
+  aggregator.loadBridgeCalls(pageRecords.length === 0 ? undefined : pageRecords, "append");
   aggregator.loadHistoricalMessages(older, false, { mode: "append", skipDerivedState: true });
   checkpoints.push({
     checkpoint: "older page",
@@ -1304,7 +1325,7 @@ export async function runMode(
         state: await liveCheckpoint(session, plan),
       });
     }
-    checkpoints.push({ checkpoint: "reconnect", state: await reconnectCheckpoint(session, plan) });
+    checkpoints.push(...(await reconnectCheckpoints(session, plan)));
     checkpoints.push(...(await reloadCheckpoints(session, plan)));
   } catch (error) {
     session.errors.push(error instanceof Error ? `${error.name}: ${error.message}` : String(error));
