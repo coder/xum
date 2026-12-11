@@ -2472,7 +2472,13 @@ const BashInternalArgsObjectSchema = BashToolArgsObjectSchema.extend({
 // transform, so the parsed input the AI SDK records is what the model sent.
 export const BashOnlyBashArgsSchema = z.object({
   command: z.string(),
-  description: z.string(),
+  // Sonnet 5.5 sends a chat's first call as `{command}` alone unless both this text and the line in
+  // the bash-only prompt say description is required; either one alone still let it through.
+  description: z
+    .string()
+    .describe(
+      'Required. What the command does, in a few words, for the user, e.g. "List test files"'
+    ),
   async_after_ms: z.number().min(0).nullish(),
 });
 
