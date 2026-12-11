@@ -8,6 +8,7 @@ import assert from "@/common/utils/assert";
 import { BASH_MONITOR_WAKE_HEADINGS } from "@/common/utils/machineTurnPrompts";
 import { shellQuote } from "@/common/utils/shell";
 import type {
+  DurableWatcherSpec,
   BashMonitorLostSummary,
   BashMonitorRegistryRecord,
   BashMonitorTerminalSummary,
@@ -78,6 +79,8 @@ export interface BashMonitorProcessSnapshot {
   terminal?: BashMonitorTerminalSummary;
   lost?: BashMonitorLostSummary;
   retired: boolean;
+  /** A durable watcher's run: DurableWatchers owns its row and restarts it. */
+  durable?: DurableWatcherSpec;
 }
 
 export type BashMonitorWakeDeliveryState =
@@ -131,6 +134,8 @@ export interface BashMonitorWakeDispatch {
   cancelSignal: AbortSignal;
   onAccepted(): Promise<void>;
   onDeferred(): Promise<void>;
+  /** A durable watcher's wake context; absent sends the wake into the full context. */
+  context?: "reset" | "normal" | "compact";
 }
 
 export interface BashMonitorWakeReconcilerSnapshot {
@@ -177,6 +182,7 @@ interface DerivedSignal {
   taskAwaitable: boolean;
   deadRegistryRow: boolean;
   retired: boolean;
+  watcher?: Pick<DurableWatcherSpec, "name" | "context" | "note">;
 }
 
 interface DispatchState {
@@ -300,6 +306,19 @@ function describeReadState(signal: DerivedSignal): string {
   return parts.map((part) => `\n${part}`).join("");
 }
 
+function describeWatcher(signal: DerivedSignal): string {
+  if (signal.watcher == null) return "";
+  const note = signal.watcher.note != null ? `\nNote: ${signal.watcher.note}` : "";
+  return `\nDurable watcher: ${signal.watcher.name}${note}`;
+}
+
+/** A wake of durable watchers only takes their context mode when they agree on it. */
+function wakeContext(signals: readonly DerivedSignal[]): BashMonitorWakeDispatch["context"] {
+  const contexts = new Set(signals.map((signal) => signal.watcher?.context));
+  const [context] = contexts;
+  return contexts.size === 1 ? context : undefined;
+}
+
 function buildPrompt(signals: readonly DerivedSignal[]): string {
   assert(signals.length > 0, "buildPrompt requires at least one signal");
   const matchSignals = signals.filter((signal) => signal.kind !== "monitor-lost");
@@ -339,6 +358,7 @@ function buildPrompt(signals: readonly DerivedSignal[]): string {
     }
     return `Process: ${displayName}\nTask ID: ${signal.taskId}\n${monitorLine}${readState}`;
   });
+  const withWatchers = sections.map((section, index) => section + describeWatcher(signals[index]));
   const terminalOnly = (signal: DerivedSignal): boolean =>
     signal.terminal != null && signal.matchOffset == null;
   const header =
@@ -398,7 +418,7 @@ function buildPrompt(signals: readonly DerivedSignal[]): string {
     BASH_MONITOR_OUTPUT_NOT_COPIED,
     ...(namesRead ? [BASH_MONITOR_READ_RETURNS_OUTPUT] : []),
   ];
-  return `${header}\n\n${sections.join("\n\n---\n\n")}\n\n${[...leadParts, ...closingParts].join(" ")}`;
+  return `${header}\n\n${withWatchers.join("\n\n---\n\n")}\n\n${[...leadParts, ...closingParts].join(" ")}`;
 }
 
 type ExitWakeSignal = DerivedSignal & { exitWake: BashMonitorExitWake };
@@ -691,6 +711,7 @@ export class BashMonitorWakeReconciler {
         ownerWorkspaceId,
         prompt: buildWakePrompt(dispatch.signals),
         muxMetadata: buildMetadata(dispatch.signals),
+        context: wakeContext(dispatch.signals),
         cancelSignal: dispatch.controller.signal,
         onAccepted: async () => this.accept(ownerWorkspaceId, dispatch),
         onDeferred: async () => this.defer(ownerWorkspaceId, dispatch),
@@ -939,6 +960,8 @@ export class BashMonitorWakeReconciler {
           const key = signalKey(record.processId, record.createdAt);
           return !liveKeys.has(key) && !armedSince.has(key);
         })
+        // A durable watcher's row outlives its run: DurableWatchers starts the next one.
+        .filter((record) => record.durable == null)
         .map((record) => ({
           snapshot: this.fromRegistry(record, ownerWorkspaceId),
           deadRegistryRow: true,
@@ -1112,6 +1135,7 @@ export class BashMonitorWakeReconciler {
       taskAwaitable,
       deadRegistryRow,
       retired: snapshot.retired,
+      ...(snapshot.durable != null ? { watcher: snapshot.durable } : {}),
     };
   }
 
@@ -1176,7 +1200,7 @@ export class BashMonitorWakeReconciler {
           signal.terminal?.settledAt
         );
       }
-      if (signal.deadRegistryRow || signal.retired) {
+      if ((signal.deadRegistryRow || signal.retired) && signal.watcher == null) {
         await this.args.registry.remove(
           signal.ownerWorkspaceId,
           signal.processId,

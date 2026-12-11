@@ -306,7 +306,6 @@ function durableSpec(overrides: Partial<DurableWatcherSpec> = {}): DurableWatche
   return {
     name: "ci",
     script: "echo hi",
-    cwd: "/work",
     context: "reset",
     cooldownMs: 1000,
     failures: 0,

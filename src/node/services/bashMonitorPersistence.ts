@@ -175,13 +175,8 @@ export class BashMonitorPersistence {
     payload: MonitorStoppedPayload,
     wasCanceled: () => boolean
   ): Promise<boolean> {
+    if (payload.reason === "canceled") return await this.persistCanceled(workspaceId, payload);
     const createdAt = payload.armMetadata?.createdAt;
-    if (payload.reason === "canceled") {
-      if (createdAt == null) return false;
-      await this.deps.discardProcess(workspaceId, payload.processId, createdAt);
-      await this.deps.registry().remove(workspaceId, payload.processId, createdAt);
-      return true;
-    }
     // An exit wake has no registry record to update (see MonitorArmedPayload.exitWake), and a
     // runtime failure must not create one: its monitor-lost wake offers task_await and a filter,
     // which a bash-only model does not have. The failed exit wake ends without a wake.
@@ -193,6 +188,20 @@ export class BashMonitorPersistence {
       await this.deps
         .registry()
         .recordTerminal(workspaceId, payload.processId, createdAt, payload.terminal);
+    }
+    return true;
+  }
+
+  private async persistCanceled(
+    workspaceId: string,
+    payload: MonitorStoppedPayload
+  ): Promise<boolean> {
+    const createdAt = payload.armMetadata?.createdAt;
+    if (createdAt == null) return false;
+    await this.deps.discardProcess(workspaceId, payload.processId, createdAt);
+    // DurableWatchers owns a watcher's row: a run Xum killed starts again.
+    if (payload.armMetadata?.durable == null) {
+      await this.deps.registry().remove(workspaceId, payload.processId, createdAt);
     }
     return true;
   }

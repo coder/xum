@@ -10,6 +10,7 @@ import {
 import type {
   BashMonitorRegistryRecord,
   BashMonitorTerminalSummary,
+  DurableWatcherSpec,
 } from "@/node/services/bashMonitorRegistryStore";
 import {
   BASH_MONITOR_EARLIER_READ_NOTE,
@@ -136,6 +137,49 @@ describe("BashMonitorWakeReconciler", () => {
     // Accepted wakes schedule another pass; stop it before the next test reuses the fixtures.
     await reconciler.dispose(OWNER);
     await fsPromises.rm(root, { recursive: true, force: true });
+  });
+
+  describe("durable watcher runs", () => {
+    const durable: DurableWatcherSpec = {
+      name: "ci",
+      script: "run-ci",
+      context: "reset",
+      note: "check the CI run",
+      cooldownMs: 0,
+      failures: 0,
+    };
+
+    test("a watcher row left by a previous Xum process gives no lost wake and stays", async () => {
+      rows = [{ ...registryRecord(), durable }];
+
+      await reconciler.reconcile(OWNER);
+
+      expect(dispatches).toEqual([]);
+      expect(rows).toHaveLength(1);
+    });
+
+    test("a watcher's match wakes in its context mode with its note; its settled row stays", async () => {
+      live = [liveSnapshot({ durable, retired: true })];
+      rows = [{ ...registryRecord(), processId: "proc", durable }];
+
+      await reconciler.reconcile(OWNER);
+      await dispatches[0].onAccepted();
+
+      expect(dispatches.map((dispatch) => dispatch.context)).toEqual(["reset"]);
+      expect(dispatches[0].prompt).toContain("check the CI run");
+      expect(rows.map((row) => row.processId)).toEqual(["proc"]);
+    });
+
+    test("a wake that also carries a plain monitor goes into the full context", async () => {
+      live = [
+        liveSnapshot({ durable }),
+        liveSnapshot({ processId: "plain", taskId: "bash:plain", createdAt: CREATED_AT }),
+      ];
+
+      await reconciler.reconcile(OWNER);
+
+      expect(dispatches.map((dispatch) => dispatch.context)).toEqual([undefined]);
+    });
   });
 
   test("re-dispatches unchanged signals after a busy delivery defers", async () => {

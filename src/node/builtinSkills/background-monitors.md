@@ -112,6 +112,7 @@ Add `monitor.durable` to a background bash call when the condition must be watch
 - Wakes start with a fresh context by default (`context: "reset"`; `"compact"` summarizes first, `"normal"` keeps it), so put what the wake turn needs in `note` (at most 500 characters).
 - Watchers run on local and worktree runtimes only, never outside the sandbox, and not in sub-agent workspaces.
 - `task_list` shows each watcher as `watch:<name>`; `task_stop` with that ID ends it. A watcher expires after `expires_in_hours` (default 168, 7 days; 0 never expires).
+- Xum restarts a script that exits after 30 s, then 60 s, 120 s and so on; after 5 exits in a row the watcher ends and wakes you once.
 
 ## Before finishing a response
 

@@ -47,13 +47,12 @@ function refusal(config: ToolConfiguration, input: DurableWatcherInput): string 
   return refusals.find(([refused]) => refused)?.[1] ?? null;
 }
 
-function durableSpec(cwd: string, input: DurableWatcherInput): DurableWatcherSpec {
+function durableSpec(input: DurableWatcherInput): DurableWatcherSpec {
   const { durable } = input.monitor;
   const expiryHours = durable.expires_in_hours ?? DEFAULT_EXPIRY_HOURS;
   return {
     name: input.name,
     script: input.script,
-    cwd,
     context: durable.context ?? "reset",
     ...(durable.note != null ? { note: durable.note } : {}),
     ...(expiryHours > 0
@@ -75,7 +74,7 @@ function armDurableWatcher(
   const monitor = watcherRunMonitor(
     input.monitor.filter,
     input.monitor.filter_exclude ?? false,
-    durableSpec(config.cwd, input)
+    durableSpec(input)
   );
   if ("error" in monitor) {
     return {
