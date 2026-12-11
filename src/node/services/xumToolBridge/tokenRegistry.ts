@@ -23,9 +23,44 @@ export interface BridgeCall {
   readonly processIds: ReadonlySet<string>;
   /** Shows a bridged call in the UI (XumToolBridgeTurn.emitBridgeCall). */
   readonly emitLive: (record: BridgeCallRecord) => void;
+  /** The bridged calls the bash call's tool result takes (BashCallResultTake). */
+  readonly resultTake: BashCallResultTake;
 }
 
-export type BridgeCallInput = Omit<BridgeCall, "turnTools" | "revoked" | "processIds">;
+export type BridgeCallInput = Omit<
+  BridgeCall,
+  "turnTools" | "revoked" | "processIds" | "resultTake"
+>;
+
+/**
+ * The bridged calls a bash call's tool result takes. Bash takes them once, when it gives the model
+ * its result: at the foreground end or the move to the background. Calls that end later are only
+ * in the side log.
+ */
+export class BashCallResultTake {
+  private ended: BridgeCallRecord[] = [];
+  private taken = false;
+
+  /** True once bash gave the model its result. */
+  get closed(): boolean {
+    return this.taken;
+  }
+
+  /** Adds an ended call; false when bash already took its result's calls. */
+  add(record: BridgeCallRecord): boolean {
+    if (this.taken) return false;
+    this.ended.push(record);
+    return true;
+  }
+
+  /** The calls that ended so far, in the order they ended; closes the take. */
+  take(): BridgeCallRecord[] {
+    this.taken = true;
+    const ended = this.ended;
+    this.ended = [];
+    return ended;
+  }
+}
 
 /**
  * A workspace's bridge from one revocation to the next. Its turns mint into it and publish their
@@ -100,6 +135,7 @@ export class BridgeTokenRegistry {
       turnTools: () => toolsFor(generation, input.agentId),
       revoked: revoke.signal,
       processIds,
+      resultTake: new BashCallResultTake(),
     };
     this.byDigest.set(digest, { call, revoke, processIds });
     let digests = this.digestsByWorkspace.get(input.workspaceId);

@@ -126,6 +126,7 @@ export const BRIDGE_OPS: Readonly<Record<string, BridgeOp>> = {
   },
   call: async ({ call, input, signal, sideLog, openWork }) => {
     const { name, tool } = requestedTool(call, input);
+    if (call.resultTake.closed) refuseAfterResult(name);
     const request = input as Partial<BridgedToolCallRequest>;
     const format = request.output === "json" ? "json" : "text";
     const parsed = await parseBridgedInput(tool, request.input);
@@ -166,14 +167,33 @@ export const BRIDGE_OPS: Readonly<Record<string, BridgeOp>> = {
       });
       const ui_only = getToolOutputUiOnly(output) ?? null;
       const ended = { output: stripToolOutputUiOnly(output), ui_only, ok: !answer.isError };
+      const record: BridgeCallRecord = { ...live, result: { ...ended, ts: Date.now() } };
+      // A foreground-only call that ends after bash gave its result had no effect: refused, no row.
+      if (!call.resultTake.add(record)) refuseAfterResult(name);
       await sideLog?.end(key, { input: parsed.value, ...ended });
-      call.emitLive({ ...live, result: { ...ended, ts: Date.now() } });
+      call.emitLive({ ...record });
       return answer;
     } finally {
       release();
     }
   },
 };
+
+/**
+ * Calls that act through their bash call's own tool result (an attachment, a context rollover),
+ * so only while that call runs in the foreground: once bash gave the model its result, nothing
+ * would carry them.
+ */
+const FOREGROUND_ONLY_TOOLS: ReadonlySet<string> = new Set(["attach_file", "new_context"]);
+
+function refuseAfterResult(name: string): void {
+  if (!FOREGROUND_ONLY_TOOLS.has(name)) return;
+  throw new BridgeRefusal(
+    409,
+    `${name} acts only while its bash call runs in the foreground; this bash call already ` +
+      "returned its result (it ended or moved to the background). Run it from a new bash call."
+  );
+}
 
 /** Calls that wait on a child task or a workflow run: they also get a start row and a record. */
 const BLOCKING_TOOLS: ReadonlySet<string> = new Set(["task", "task_send_message", "workflow_run"]);
@@ -217,6 +237,12 @@ export interface BashCallBridgeGrant {
   readonly pathDir: string;
   /** The call's command now runs as this background process. */
   readonly bindProcess: (processId: string) => void;
+  /**
+   * Bash gives the model its result now (it ended or moved to the background): the bridged calls
+   * that ended through this call's token so far, in the order they ended. From then on
+   * attach_file and new_context through the token are refused.
+   */
+  readonly takeResultCalls: () => BridgeCallRecord[];
 }
 
 /** The bridge as one turn attempt's bash tool sees it. */
@@ -374,7 +400,7 @@ export class XumToolBridgeService {
     const emitLive = emitBridgeCall ?? (() => undefined);
     const minted = this.stopped ? undefined : this.tokens.mint({ ...input, emitLive }, generation);
     if (minted === undefined) return null;
-    const { token } = minted;
+    const { token, call } = minted;
     return {
       env: {
         [XUM_TOOL_URL_ENV]: `http://127.0.0.1:${port}/workspaces/${encodeURIComponent(input.workspaceId)}`,
@@ -382,6 +408,7 @@ export class XumToolBridgeService {
       },
       pathDir: shim.dir,
       bindProcess: (processId) => this.tokens.bindProcess(token, processId),
+      takeResultCalls: () => call.resultTake.take(),
     };
   }
 
