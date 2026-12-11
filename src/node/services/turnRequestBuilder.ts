@@ -146,6 +146,7 @@ import {
   extractToolInstructionsFromSources,
   formatMcpContextSection,
   removeStatusPageAgentGuidance,
+  type PromptToolMode,
 } from "./systemMessage";
 import { createAssistantMessageId } from "./utils/messageIds";
 import { createErrorEvent, formatSendMessageError } from "./utils/sendMessageError";
@@ -2531,6 +2532,8 @@ export class TurnRequestBuilder {
       bashAllowed,
       ptcEnabled: experiments.programmaticToolCalling,
     });
+    // The system prompt's variant: every mode but bash-only describes the flat tools.
+    const promptToolMode: PromptToolMode = toolMode === "bashOnly" ? "bashOnly" : "flat";
     const bashOnlyRefusal =
       isBashOnlyWorkspace(bashOnlyWorkspaceInput) && !isSubagentWorkspace
         ? bashOnlyAgentRefusal({
@@ -2756,6 +2759,7 @@ export class TurnRequestBuilder {
         agentDefinitionCache,
         // #6426: from this turn's loaded config (no extra read).
         projectPluginsTrusted: isWorkspaceProjectTrustedIn(cfg.projects, metadata),
+        toolMode: promptToolMode,
       });
     recordStartupPhaseTiming("buildPlanInstructionsMs", buildPlanInstructionsStartedAt);
 
@@ -2902,6 +2906,7 @@ export class TurnRequestBuilder {
         scratchDirSet: scratchDir !== undefined,
         agentInterfaceView: agentInterfaceViewActive,
         statusPageAgent: toolset.statusUpdateToolAvailable,
+        toolMode: promptToolMode,
       });
 
     // Build provisional agent context before tool policy finalizes the toolset.
@@ -3454,7 +3459,7 @@ export class TurnRequestBuilder {
       : undefined;
     // The MCP server list is volatile too (the final inventory, after validation): its
     // change goes through the volatile-tail rows instead of rewriting the cached prompt.
-    const mcpContextSection = formatMcpContextSection(mcpServers);
+    const mcpContextSection = formatMcpContextSection(mcpServers, promptToolMode);
     // join() reads an absent section as "".
     const mcpSections = [mcpContextSection, mcpWarningSection].join("");
     if (mcpWarningSection != null) {

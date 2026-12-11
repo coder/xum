@@ -5,10 +5,13 @@ import {
   buildSystemMessageFromSources,
   extractToolInstructions,
   extractToolInstructionsFromSources,
+  formatMcpContextSection,
   loadWorkspaceInstructionSources,
   removeStatusPageAgentGuidance,
   type BuildSystemMessageFromSourcesOptions,
+  type MemorySetting,
 } from "./systemMessage";
+import type { MCPServerMap } from "@/common/types/mcp";
 import type { WorkspaceMetadata } from "@/common/types/workspace";
 import type { ProjectConfig } from "@/common/types/project";
 import type { Runtime } from "@/node/runtime/Runtime";
@@ -456,6 +459,120 @@ Use clear examples.
     // Exactly the prompt the turn would have had without the tool, plugin additions kept.
     expect(removeStatusPageAgentGuidance((await build(true)) + pluginContext)).toBe(classic);
     expect(removeStatusPageAgentGuidance(classic)).toBe(classic);
+  });
+
+  describe("bash-only tool mode", () => {
+    const metadata = (): WorkspaceMetadata => ({
+      id: "test-workspace",
+      name: "test-workspace",
+      projectName: "test-project",
+      projectPath: projectDir,
+      runtimeConfig: DEFAULT_RUNTIME_CONFIG,
+    });
+    const settings: Array<MemorySetting | undefined> = [undefined, "off", "read", "readwrite"];
+    const memorySection = (text: string) => {
+      const sections = text.split("<memory>").slice(1);
+      expect(sections).toHaveLength(1);
+      return sections[0].split("</memory>")[0];
+    };
+
+    test("flat mode is the prompt the option's absence builds", async () => {
+      await fs.writeFile(path.join(workspaceDir, "AGENTS.md"), "Project guidance.\n");
+      for (const memory of settings) {
+        for (const statusPageAgent of [false, true]) {
+          const options = {
+            memory,
+            scratchDirSet: true,
+            agentInterfaceView: true,
+            statusPageAgent,
+          };
+          const omitted = await buildSystemMessage(
+            metadata(),
+            runtime,
+            workspaceDir,
+            "extra",
+            "",
+            options
+          );
+          const flat = await buildSystemMessage(metadata(), runtime, workspaceDir, "extra", "", {
+            ...options,
+            toolMode: "flat",
+          });
+          expect(flat).toBe(omitted);
+        }
+      }
+    });
+
+    test("tells a bash-only agent its tools are xum tool commands", async () => {
+      await fs.writeFile(path.join(workspaceDir, "AGENTS.md"), "Project guidance.\n");
+      const build = (memory: MemorySetting | undefined, toolMode: "flat" | "bashOnly") =>
+        buildSystemMessage(metadata(), runtime, workspaceDir, undefined, undefined, {
+          memory,
+          toolMode,
+        });
+      const memoryForms = new Set<string>();
+      for (const memory of settings) {
+        const bashOnly = await build(memory, "bashOnly");
+        const flat = await build(memory, "flat");
+        expect(extractTagContent(bashOnly, "bash-only")).not.toBeNull();
+        expect(extractTagContent(flat, "bash-only")).toBeNull();
+        // Flat-only guidance: the checklist, and tools a bash-only agent cannot call by name.
+        expect(extractTagContent(flat, "completion-discipline")).not.toBeNull();
+        expect(extractTagContent(bashOnly, "completion-discipline")).toBeNull();
+        for (const flatTool of ["agent_skill_read", "task_send_message"]) {
+          expect(flat).toContain(flatTool);
+          expect(bashOnly).not.toContain(flatTool);
+        }
+        // Each memory setting has its own bash-only form, unlike flat mode's.
+        const section = memorySection(bashOnly);
+        expect(section).not.toBe(memorySection(flat));
+        expect(section.includes("`xum tool memory`")).toBe(
+          memory === "read" || memory === "readwrite"
+        );
+        memoryForms.add(section);
+        // Environment and instruction files stay as in flat mode.
+        expect(extractTagContent(bashOnly, "environment")).toBe(
+          extractTagContent(flat, "environment")
+        );
+        expect(extractTagContent(bashOnly, "custom-instructions")).toContain("Project guidance.");
+      }
+      expect(memoryForms.size).toBe(3);
+      // Prompt cache: the memory setting changes the memory section and nothing else.
+      const withoutMemorySection = (text: string) =>
+        text.replace(/<memory>[\s\S]*?<\/memory>/, "<memory/>");
+      expect(withoutMemorySection(await build("read", "bashOnly"))).toBe(
+        withoutMemorySection(await build("readwrite", "bashOnly"))
+      );
+    });
+
+    test("names status_update as a xum tool command, and hands the page back without it", async () => {
+      const build = (statusPageAgent: boolean, toolMode: "flat" | "bashOnly") =>
+        buildSystemMessage(metadata(), runtime, workspaceDir, undefined, undefined, {
+          scratchDirSet: true,
+          agentInterfaceView: true,
+          statusPageAgent,
+          toolMode,
+        });
+      const bashOnly = await build(true, "bashOnly");
+      expect(extractTagContent(bashOnly, "agent-interface")).toContain("`xum tool status_update`");
+      expect(extractTagContent(await build(true, "flat"), "agent-interface")).not.toContain(
+        "xum tool"
+      );
+      expect(removeStatusPageAgentGuidance(bashOnly)).toBe(await build(false, "bashOnly"));
+    });
+
+    test("lists the enabled MCP servers on one line", () => {
+      const servers = { Notion: {}, linear: {} } as unknown as MCPServerMap;
+      const section = formatMcpContextSection(servers, "bashOnly") ?? "";
+      const body = section.split("<mcp>\n")[1]?.split("\n</mcp>")[0];
+      expect(body?.split("\n")).toHaveLength(1);
+      expect(body).toContain("Notion, linear");
+      expect(body).toContain("`xum tool`");
+      // A separate volatile section, like flat mode's.
+      expect(section.startsWith("\n\n<mcp>")).toBe(true);
+      expect(formatMcpContextSection({}, "bashOnly")).toBeUndefined();
+      expect(formatMcpContextSection(servers, "flat")).not.toContain("xum tool");
+    });
   });
 
   describe("Claude global instruction compatibility", () => {

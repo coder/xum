@@ -2064,6 +2064,52 @@ describe("AIService.streamMessage compaction boundary slicing", () => {
     expect(Object.keys(harness.startStreamCalls[0]?.tools ?? {}).sort()).toEqual(["bash", "lint"]);
   });
 
+  // The prompt follows the turn's tool mode: a bash-only turn's prompt describes `xum tool`
+  // commands, and a flat turn's is the flat prompt.
+  it.each([true, false])(
+    "builds the bash-only system prompt only with bash-only on (%s)",
+    async (on) => {
+      using xumHome = new DisposableTempDir("ai-service-bash-only-prompt");
+      const metadata = createLocalWorkspaceMetadata("bash-only-prompt", xumHome.path);
+      const harness = createHarness(xumHome.path, metadata, {
+        allTools: {
+          bash: tool({
+            description: "bash",
+            inputSchema: jsonSchema({ type: "object" }),
+            execute: () => Promise.resolve(""),
+          }),
+        },
+        experimentsService: await experimentsServiceWith(
+          xumHome.path,
+          on ? [EXPERIMENT_IDS.BASH_ONLY] : []
+        ),
+      });
+      harness.service.turnRequestBuilderBindings.xumToolBridge = {
+        forTurn: () => ({
+          bash: { openCall: () => Promise.resolve(null) },
+          publishTools: () => undefined,
+        }),
+      };
+      // The real prompt builder: the system prompt the provider receives is under test.
+      spyOn(turnContextAssembler, "buildStreamSystemContext").mockRestore();
+
+      const result = await harness.service.streamMessage({
+        messages: [createMuxMessage("user", "user", "hello")],
+        workspaceId: metadata.id,
+        modelString: KNOWN_MODELS.SONNET.id,
+        thinkingLevel: "off",
+      });
+
+      expect(result.success).toBe(true);
+      // Anthropic requests carry the system prompt as leading system messages.
+      const call = harness.startStreamCalls[0];
+      const system = JSON.stringify([call?.system, call?.messages]);
+      expect(system.includes("<bash-only>")).toBe(on);
+      expect(system.includes("<completion-discipline>")).toBe(!on);
+      expect(system).toContain("<environment>");
+    }
+  );
+
   // A bash-only chat's tools block must not change between turns: an agent that would run flat
   // there is refused, with an error that names it.
   it("refuses a plan agent in a bash-only root chat", async () => {
