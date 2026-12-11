@@ -303,6 +303,7 @@ extension DemoServer {
             guard let id, exists else { return Self.workspaceNotFound }
             return .ok(["overrides": state.mcpOverrides[id] ?? [:], "revision": .string(String(state.mcpRevisions[id] ?? 0))])
         case "workspace/mcp/set": return setMCPOverrides(id, body)
+        case "workspace/watchers/stop": return stopWatcher(id, body)
         case "workspace/setAdditionalSystemContext":
             guard let id, let content = body?["content"]?.string, let enabled = body?["enabled"]?.bool else { return .badRequest }
             let saved: JSONValue = ["content": .string(content), "enabled": .bool(enabled)]
@@ -475,8 +476,20 @@ extension DemoServer {
         state.lifecycles[id] = nil
         state.lastScripts[id] = nil
         state.systemContext[id] = nil
+        state.watchers[id] = nil
         if state.drafts[id] != nil { _ = state.store(id, DemoDraft()) }
         publish(.metadata, ["workspaceId": .string(id), "metadata": .null])
+        return .success()
+    }
+
+    /// workspaceOperations.ts stopWatcher: the list then arrives without it.
+    private func stopWatcher(_ id: String?, _ body: JSONValue?) -> Reply {
+        guard let id, let name = body?["name"]?.string else { return .badRequest }
+        guard let rows = state.watchers[id], rows.contains(where: { $0["name"]?.string == name }) else {
+            return .failure(.string("No watcher named \"\(name)\""))
+        }
+        state.watchers[id] = rows.filter { $0["name"]?.string != name }
+        publish(.watchers(id), state.watcherList(id))
         return .success()
     }
 

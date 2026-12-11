@@ -5,7 +5,7 @@ import Foundation
 
 /// The chips in line order (chatActivityPanels.ts CHAT_ACTIVITY_ORDER); overflow hides from the end.
 enum ActivityChipKind: Int, CaseIterable, Hashable, Identifiable, Sendable {
-    case todo, subAgents, bashes, instructions
+    case todo, subAgents, bashes, watchers, instructions
     var id: Int { rawValue }
 }
 
@@ -346,6 +346,85 @@ struct BashOutputBuffer: Equatable {
         }
         nextOffset = data["nextOffset"]?.double.map(Int.init) ?? nextOffset ?? 0
         status = data["status"]?.string ?? status
+    }
+}
+
+// MARK: - Watchers (WatchersList)
+
+/// One durable watcher (WatcherListItem): a bash monitor Xum keeps running across restarts.
+struct Watcher: Hashable, Identifiable, Sendable {
+    /// What `workspace.watchers.stop` takes.
+    var name: String
+    var running: Bool
+    /// Failed runs in a row; above zero the watcher backs off.
+    var failures: Int
+    var nextRunAt: Date?
+    var expiresAt: Date?
+
+    var id: String { name }
+
+    init?(json: JSONValue) {
+        guard let name = json["name"]?.string else { return nil }
+        self.name = name
+        running = json["running"]?.bool ?? false
+        failures = Int(json["failures"]?.double ?? 0)
+        nextRunAt = Self.date(json["nextRunAt"])
+        expiresAt = Self.date(json["expiresAt"])
+    }
+
+    private static func date(_ v: JSONValue?) -> Date? {
+        v?.string.flatMap { ISO8601DateFormatter.xum.date(from: $0) ?? ISO8601DateFormatter.xumWhole.date(from: $0) }
+    }
+
+    var badge: WatcherBadge {
+        if running { return .running }
+        return failures > 0 ? .backoff : .waiting
+    }
+
+    /// formatWatcherDetail: "next run in 4m · failed 2 times · expires in 6h".
+    func detail(now: Date) -> String {
+        func until(_ date: Date) -> String { Watchers.until(ms: max(0, date.timeIntervalSince(now) * 1000)) }
+        var parts: [String] = []
+        if let nextRunAt, !running {
+            parts.append(nextRunAt <= now ? "next run due now" : "next run in \(until(nextRunAt))")
+        }
+        if failures > 0 { parts.append("failed \(Watchers.plural(failures, "time"))") }
+        parts.append(expiresAt.map { "expires in \(until($0))" } ?? "no expiry")
+        return parts.joined(separator: " · ")
+    }
+}
+
+/// watcherBadge: a live run wins over past failures; Backoff is a watcher waiting to retry.
+enum WatcherBadge: Equatable, Sendable {
+    case backoff, running, waiting
+
+    var label: String {
+        switch self {
+        case .backoff: "Backoff"
+        case .running: "Running"
+        case .waiting: "Waiting"
+        }
+    }
+}
+
+enum Watchers {
+    static let panelMeta = "Xum keeps these running across restarts."
+
+    static func chipLabel(_ count: Int) -> String { plural(count, "watcher") }
+
+    static func plural(_ count: Int, _ noun: String) -> String { "\(count) \(noun)\(count == 1 ? "" : "s")" }
+
+    /// untilFromNow: two days or more in days (7d), else span.
+    static func until(ms: Double) -> String {
+        ms >= 2 * 86_400_000 ? "\(Int((ms / 86_400_000).rounded(.down)))d" : span(ms: ms)
+    }
+
+    /// formatDuration's coarse style: 42ms, 5s, 2m, 1h.
+    static func span(ms: Double) -> String {
+        if ms < 1000 { return "\(Int(ms.rounded()))ms" }
+        if ms < 60_000 { return "\(Int((ms / 1000).rounded()))s" }
+        if ms < 3_600_000 { return "\(Int((ms / 60_000).rounded()))m" }
+        return "\(Int((ms / 3_600_000).rounded()))h"
     }
 }
 
