@@ -78,17 +78,14 @@ export function createsTask(
 
 /**
  * A tool part, then (for a bash part) the `xum tool` calls its bash call made. A corrupt part's
- * names never equal a bash call's, so it gets none.
+ * id never equals a bash call's, so it gets none.
  */
 function withBridgedCalls(
   part: Record<string, unknown>,
   messageId: string,
   bridged: BridgedCallsByBashCall
 ): Array<Record<string, unknown>> {
-  const calls = bridgedCallsOfPart(bridged, messageId, {
-    toolName: String(part.toolName),
-    toolCallId: String(part.toolCallId),
-  });
+  const calls = bridgedCallsOfPart(bridged, messageId, { toolCallId: String(part.toolCallId) });
   return [part, ...calls];
 }
 

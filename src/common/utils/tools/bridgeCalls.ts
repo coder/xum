@@ -79,8 +79,9 @@ export function partsWithBridgedCalls(
   parts: readonly unknown[],
   byBashCall: ReadonlyMap<string, readonly NestedToolCall[]>
 ): unknown[] {
+  // Only a bash call made bridged calls: another part's key finds none.
   return parts.flatMap((part) => {
-    if (!isDynamicToolPart(part) || part.toolName !== "bash") return [part];
+    if (!isDynamicToolPart(part)) return [part];
     const calls = byBashCall.get(bashCallKey(messageId, part.toolCallId)) ?? [];
     return [part, ...calls.map((call) => ({ type: "dynamic-tool", ...call }))];
   });
@@ -98,13 +99,12 @@ export interface TurnBridgedCalls {
   read: () => Promise<BridgedCallsByBashCall>;
 }
 
-/** The bridged calls a message's tool part made: a bash call's, else none. */
+/** The bridged calls a message's tool part made: a bash call's (another part's key finds none). */
 export function bridgedCallsOfPart(
   bridged: BridgedCallsByBashCall,
   messageId: string,
-  part: { toolName: string; toolCallId: string }
+  part: { toolCallId: string }
 ): readonly NestedToolCall[] {
-  if (part.toolName !== "bash") return [];
   return bridged.get(bashCallKey(messageId, part.toolCallId)) ?? [];
 }
 

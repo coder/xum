@@ -3161,15 +3161,12 @@ export class StreamingMessageAggregator {
     mode: "replace" | "append"
   ): void {
     if (records == null) return;
+    // The rows' load that follows rebuilds the transcript, so no cache is dropped here.
     if (mode === "replace") {
-      for (const record of this.bridgeCalls.values()) {
-        this.displayedMessageCache.delete(record.messageId);
-      }
       this.bridgeCalls.clear();
       this.bridgeCallsByBash = null;
     }
     for (const record of records) this.upsertBridgeCall(record);
-    this.dropBridgeCallCaches();
   }
 
   /**
