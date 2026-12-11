@@ -69,10 +69,15 @@ struct ToolAttachmentCards: View {
             if let preview {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 8) {
-                        MarkdownProse(text: preview.content)
-                            .textStyle(.body)
-                            .foregroundStyle(XumColor.contentPrimary)
-                            .frame(maxWidth: .infinity, alignment: .leading)
+                        // The assistant text's block renderer, not MarkdownProse alone:
+                        // fenced code (including pipe tables inside fences) must render
+                        // as a code block, the way AssistantTextView shows it.
+                        ForEach(MarkdownSplitter.split(preview.content)) { block in
+                            MarkdownBlockView(block: block).equatable()
+                        }
+                        .textStyle(.body)
+                        .foregroundStyle(XumColor.contentPrimary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
                         if preview.truncated {
                             VStack(alignment: .leading, spacing: 6) {
                                 Rectangle().fill(XumColor.border).frame(height: 1)

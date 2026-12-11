@@ -133,7 +133,45 @@ nonisolated enum ToolAttachments {
     }
 
     static func cards(_ output: JSONValue?) -> [ToolAttachmentCard] {
-        cards(from: parts(output))
+        guard let output, case .object(let o) = output else { return [] }
+        var raw: [JSONValue] = []
+        if o["type"]?.string == "content", case .array(let value) = o["value"] {
+            raw = value
+        } else if case .array(let attachments) = o["attachments"] {
+            raw = attachments
+        }
+        // Walk capped: an MCP result can carry hundreds of thousands of parts, so only
+        // the budget's worth become ToolAttachmentParts and the rest are counted without
+        // being built (cards(from:) keeps the byte budget for the kept ones).
+        var parts: [ToolAttachmentPart] = []
+        var overflow = 0
+        for value in raw {
+            if parts.count >= maxAttachmentCards {
+                if countsAsAttachment(value) { overflow += 1 }
+                continue
+            }
+            if let part = part(from: value) { parts.append(part) }
+        }
+        var cards = cards(from: parts)
+        if overflow > 0 {
+            if case .omitted(let n) = cards.last {
+                cards[cards.count - 1] = .omitted(count: n + overflow)
+            } else {
+                cards.append(.omitted(count: overflow))
+            }
+        }
+        return cards
+    }
+
+    /// part(from:)'s guards without building the struct, for counting capped-out parts.
+    private static func countsAsAttachment(_ value: JSONValue) -> Bool {
+        guard let data = value["data"]?.string, let mediaType = value["mediaType"]?.string else { return false }
+        guard data != mediaDataStub, data != displayDataStub else { return false }
+        guard mediaType.utf8.count <= maxMediaTypeChars else { return false }
+        switch value["type"]?.string {
+        case "media", "display_file": return true
+        default: return false
+        }
     }
 
     /// Web sanitizeImageData: an allowed type and valid base64 make a data URL. Media

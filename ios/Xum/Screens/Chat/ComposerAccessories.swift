@@ -252,9 +252,12 @@ struct ImageViewer: View {
                 }
                 .accessibilityLabel("Close")
                 // Inline base64 parts (attachment previews) share as a real named file,
-                // like the transcript's file cards; a URL part is shared by the system already.
-                if part.url.hasPrefix("data:"), part.url.contains(";base64,"), let data = part.data {
+                // like the transcript's file cards; a URL part is shared by the system
+                // already. Visibility uses the cheap URL check only: `part.data` decodes
+                // the whole payload, which must not rerun per body evaluation (pinch frames).
+                if part.url.hasPrefix("data:"), part.url.contains(";base64,") {
                     Button {
+                        guard let data = part.data else { return }
                         let type = UTType(mimeType: part.mediaType) ?? .png
                         sharedFile = ShareFile.make(data: data, name: part.filename ?? "image", type: type).map(SharedImageFile.init)
                     } label: {

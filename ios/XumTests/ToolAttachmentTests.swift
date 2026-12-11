@@ -267,4 +267,21 @@ struct ToolAttachmentTests {
         ]))
         #expect(cards == [.downloadOnly(mediaType: maxType, filename: maxName, data: Data("hello".utf8))])
     }
+
+    @Test func tenThousandTinyPartsGiveTheBudgetPlusTheExactOmittedCount() {
+        let parts = (0..<10_000).map { i in media(.string("aGVsbG8="), "image/png", filename: .string("p\(i).png")) }
+        let cards = ToolAttachments.cards(contentResult(parts))
+        #expect(cards.count == ToolAttachments.maxAttachmentCards + 1)
+        guard case .omitted(let count) = cards.last else { Issue.record("expected omitted note"); return }
+        #expect(count == 10_000 - ToolAttachments.maxAttachmentCards)
+        #expect(cards[0] == .image(dataUrl: "data:image/png;base64,aGVsbG8=", mediaType: "image/png", filename: "p0.png"))
+    }
+
+    @Test func nonAttachmentRowsBeyondTheCapAreNotCounted() {
+        var parts = (0..<ToolAttachments.maxAttachmentCards).map { i in media(.string("aGVsbG8="), "image/png", filename: .string("p\(i).png")) }
+        parts.append(["type": "text", "text": "[Attachment prepared: tail.txt]"])
+        let cards = ToolAttachments.cards(contentResult(parts))
+        #expect(cards.count == ToolAttachments.maxAttachmentCards)
+        #expect(cards.last?.isImage == true)
+    }
 }
