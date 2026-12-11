@@ -73,6 +73,13 @@ import {
 import { hasErrorCode } from "@/node/services/tools/skillFileUtils";
 
 import { getBuiltInAgentDefinitions } from "./builtInAgentDefinitions";
+import { EXPERIMENT_IDS } from "@/common/constants/experiments";
+import {
+  bashOnlyAgentRefusal,
+  bashOnlyAgentTraits,
+  bashOnlyWorkspaceInputOf,
+  isBashOnlyWorkspace,
+} from "@/node/services/toolMode";
 import {
   AgentDefinitionParseError,
   parseAgentDefinitionMarkdown,
@@ -1454,9 +1461,9 @@ function deepMergeAgentFrontmatter(
 interface ResolvedAgentDefinitionWithAiChain {
   definition: AgentDefinitionPackage;
   /**
-   * Each hop's own (unmerged) `ai`, target first. The walk skips the scopes that
+   * Each hop's own (unmerged) `ai` and `tools`, target first. The walk skips the scopes that
    * resolveAgentInheritanceChain skips, so collectDefinitionLayers over it gives the layers a
-   * run of the agent resolves.
+   * run of the agent resolves, and resolveToolPolicyForAgent the agent's own tool policy.
    */
   aiChain: AiChainHop[];
 }
@@ -1464,6 +1471,7 @@ interface ResolvedAgentDefinitionWithAiChain {
 interface AiChainHop {
   id: AgentId;
   ai?: AgentDefinitionPackage["frontmatter"]["ai"];
+  tools?: AgentDefinitionPackage["frontmatter"]["tools"];
   scope: AgentDefinitionScope;
 }
 
@@ -1520,7 +1528,12 @@ async function resolveAgentDefinitionWithAiChain(
     }
     visited.add(visitKey);
 
-    const hop = { id: pkg.id, ai: pkg.frontmatter.ai, scope: pkg.scope };
+    const hop = {
+      id: pkg.id,
+      ai: pkg.frontmatter.ai,
+      tools: pkg.frontmatter.tools,
+      scope: pkg.scope,
+    };
     const baseId = pkg.frontmatter.base;
     if (!baseId) {
       return { definition: pkg, aiChain: [hop] };
@@ -1610,6 +1623,8 @@ export async function resolveHeadlessAgentDefinition(
 export type AgentDefinitionsContext = Pick<ORPCContext, "config"> & {
   aiService: Pick<ORPCContext["aiService"], "getWorkspaceMetadata" | "runtimeFactory">;
   initStateManager: Pick<ORPCContext["initStateManager"], "waitForInit">;
+  /** Absent: every experiment reads as off (bash-only marks no agent). */
+  experimentsService?: Pick<ORPCContext["experimentsService"], "isExperimentEnabled">;
 };
 
 export async function resolveAgentDiscoveryContext(
@@ -1684,10 +1699,22 @@ export async function listAgentDefinitions(
   }
 ) {
   if (input.workspaceId) await context.initStateManager.waitForInit(input.workspaceId);
-  const { runtime, discoveryPath, projectPluginsTrusted } = await resolveAgentDiscoveryContext(
-    context,
-    input
-  );
+  const { runtime, discoveryPath, metadata, projectPluginsTrusted } =
+    await resolveAgentDiscoveryContext(context, input);
+  // A root chat of a bash-only workspace cannot run a plan-like agent or one whose own policy
+  // drops bash (design 12): the picker shows why instead of letting a send fail.
+  const bashOnlyRootChat =
+    metadata != null &&
+    metadata.parentWorkspaceId == null &&
+    isBashOnlyWorkspace(
+      bashOnlyWorkspaceInputOf({
+        experimentEnabled:
+          context.experimentsService?.isExperimentEnabled(EXPERIMENT_IDS.BASH_ONLY) === true,
+        metadata,
+        runtime,
+        workspacePath: runtime.getWorkspacePath(metadata.projectPath, metadata.name),
+      })
+    );
   const runtimeFactory = context.aiService.runtimeFactory;
   const descriptors = await discoverAgentDefinitions(runtime, discoveryPath, {
     projectPluginsTrusted,
@@ -1722,6 +1749,12 @@ export async function listAgentDefinitions(
           input.includeDisabled !== true
         )
           return null;
+        const bashOnlyRefusal = bashOnlyRootChat
+          ? bashOnlyAgentRefusal({
+              agentId: descriptor.id,
+              ...bashOnlyAgentTraits(resolvedDefinition.aiChain, false),
+            })
+          : null;
         return {
           descriptor,
           resolvedFrontmatter,
@@ -1730,6 +1763,7 @@ export async function listAgentDefinitions(
             resolvedDefinition.aiChain,
             readAiChain
           ),
+          bashOnlyRefusal,
         };
       } catch {
         return { descriptor };
@@ -1753,6 +1787,7 @@ export async function listAgentDefinitions(
         aiDefaults: frontmatter.ai,
         ...entry.aiSettings,
         tools: frontmatter.tools,
+        ...(entry.bashOnlyRefusal != null ? { bashOnlyRefusal: entry.bashOnlyRefusal } : {}),
       },
     ];
   });

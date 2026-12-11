@@ -8,6 +8,10 @@
  */
 import type { Tool } from "ai";
 import type { RuntimeMode } from "@/common/types/runtime";
+import type { WorkspaceMetadata } from "@/common/types/workspace";
+import { getRuntimeType } from "@/node/runtime/initHook";
+import { agentSandboxApplies } from "@/node/runtime/sandbox/agentSandboxTargets";
+import { isAgentToolsDisabled } from "@/node/utils/agentToolsDisabled";
 import { isPlanLikeInResolvedChain } from "@/common/utils/agentTools";
 import { applyToolPolicyToNames, type ToolPolicy } from "@/common/utils/tools/toolPolicy";
 import {
@@ -26,6 +30,23 @@ export interface BashOnlyWorkspaceInput {
   /** The macOS agent sandbox gives each bash call its own sandbox: one call cannot signal another's process. */
   agentSandboxOn: boolean;
   agentToolsDisabled: boolean;
+}
+
+/** One workspace's bash-only inputs, the same for each of its turns and for its agent list. */
+export function bashOnlyWorkspaceInputOf(input: {
+  experimentEnabled: boolean;
+  metadata: Pick<WorkspaceMetadata, "runtimeConfig" | "sideChatParentWorkspaceId">;
+  runtime: Parameters<typeof agentSandboxApplies>[0];
+  workspacePath: string;
+}): BashOnlyWorkspaceInput {
+  return {
+    experimentEnabled: input.experimentEnabled,
+    platform: process.platform,
+    runtimeType: getRuntimeType(input.metadata.runtimeConfig),
+    sideChat: input.metadata.sideChatParentWorkspaceId != null,
+    agentSandboxOn: agentSandboxApplies(input.runtime, { cwd: input.workspacePath }),
+    agentToolsDisabled: isAgentToolsDisabled(),
+  };
 }
 
 /**

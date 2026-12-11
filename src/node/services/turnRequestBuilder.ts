@@ -288,14 +288,13 @@ import { applyToolPolicyAndExperiments, captureMcpToolTelemetry } from "./toolAs
 
 import { applyCapabilityGrants } from "@/common/utils/tools/capabilityGrants";
 import { isAgentToolsDisabled } from "@/node/utils/agentToolsDisabled";
-import { agentSandboxApplies } from "@/node/runtime/sandbox/agentSandboxTargets";
 import {
   bashOnlyAgentRefusal,
   bashOnlyModelTools,
+  bashOnlyWorkspaceInputOf,
   hasNoInteractiveUser,
   isBashOnlyWorkspace,
   resolveToolMode,
-  type BashOnlyWorkspaceInput,
   type ToolMode,
 } from "./toolMode";
 
@@ -2506,14 +2505,12 @@ export class TurnRequestBuilder {
       effectiveAgentId === "compact" ||
       muxMetadata?.type === "compaction-request" ||
       latestUserMessage?.metadata?.muxMetadata?.type === "compaction-request";
-    const bashOnlyWorkspaceInput: BashOnlyWorkspaceInput = {
+    const bashOnlyWorkspaceInput = bashOnlyWorkspaceInputOf({
       experimentEnabled: isExperimentEnabled(EXPERIMENT_IDS.BASH_ONLY),
-      platform: process.platform,
-      runtimeType: getRuntimeType(metadata.runtimeConfig),
-      sideChat: isSideChat,
-      agentSandboxOn: agentSandboxApplies(runtime, { cwd: workspacePath }),
-      agentToolsDisabled: isAgentToolsDisabled(),
-    };
+      metadata,
+      runtime,
+      workspacePath,
+    });
     const bashAllowed = applyToolPolicyToNames(["bash"], effectiveToolPolicy).length > 0;
     const toolMode = resolveToolMode({
       ...bashOnlyWorkspaceInput,
