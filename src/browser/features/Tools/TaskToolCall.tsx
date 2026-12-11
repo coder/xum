@@ -1783,6 +1783,8 @@ const MESSAGE_DELIVERY: Record<
   error: { status: "failed", label: "Not sent" },
   refused: { status: "failed", label: "Refused" },
   rate_limited: { status: "failed", label: "Rate limited" },
+  // Only `xum tool task_send_message` (bash-only) waits for the report.
+  reported: { status: "completed", label: "Reported" },
 };
 
 // Results persisted before the dispatch mode was recorded have no mode ("unknown").

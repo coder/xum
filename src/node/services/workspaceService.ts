@@ -67,6 +67,7 @@ import { Ok, Err } from "@/common/types/result";
 import { askUserQuestionManager } from "@/node/services/askUserQuestionManager";
 import { delegatedToolCallManager } from "@/node/services/delegatedToolCallManager";
 import { log } from "@/node/services/log";
+import { BRIDGE_CALL_LOG_FILE } from "@/node/services/xumToolBridge/bridgeCallLog";
 import {
   isSessionTapeReplayMode,
   SESSION_TAPE_REPLAY_READ_ONLY_MESSAGE,
@@ -14071,6 +14072,9 @@ export class WorkspaceService
           // Preserve the enabled/disabled toggle when forking so the fork
           // behaves identically to its source from the very first turn.
           ADDITIONAL_SYSTEM_CONTEXT_DISABLED_FILENAME,
+          // The `xum tool` calls of the copied bash calls; a fork at a message then drops the
+          // calls of the messages it cuts (HistoryService.truncateAfterMessage).
+          BRIDGE_CALL_LOG_FILE,
         ] as const;
         for (const fileName of sessionFiles) {
           await copyIfExists(

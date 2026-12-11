@@ -11228,6 +11228,9 @@ export class AgentSession {
     forward("workflow-run-attached", (payload) => {
       this.emitChatEvent(payload);
     });
+    forward("bridge-call", (payload) => {
+      this.emitChatEvent(payload);
+    });
     forward("session-usage-delta", (payload) => {
       this.emitChatEvent(payload);
     });

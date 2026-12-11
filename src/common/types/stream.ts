@@ -24,6 +24,9 @@ import type {
   BashSandboxApprovalEventSchema,
   TaskCreatedEventSchema,
   WorkflowRunAttachedEventSchema,
+  BridgeCallEventSchema,
+  BridgeCallRecordSchema,
+  BridgeCallStartedWorkSchema,
   UsageDeltaEventSchema,
   RuntimeStatusEventSchema,
 } from "../orpc/schemas";
@@ -63,6 +66,9 @@ export type BashOutputEvent = z.infer<typeof BashOutputEventSchema>;
 export type BashSandboxApprovalEvent = z.infer<typeof BashSandboxApprovalEventSchema>;
 export type TaskCreatedEvent = z.infer<typeof TaskCreatedEventSchema>;
 export type WorkflowRunAttachedEvent = z.infer<typeof WorkflowRunAttachedEventSchema>;
+export type BridgeCallEvent = z.infer<typeof BridgeCallEventSchema>;
+export type BridgeCallRecord = z.infer<typeof BridgeCallRecordSchema>;
+export type BridgeCallStartedWork = z.infer<typeof BridgeCallStartedWorkSchema>;
 export type ToolCallStartEvent = z.infer<typeof ToolCallStartEventSchema>;
 export type ToolCallExecutionStartEvent = z.infer<typeof ToolCallExecutionStartEventSchema>;
 export type ToolCallDeltaEvent = z.infer<typeof ToolCallDeltaEventSchema>;

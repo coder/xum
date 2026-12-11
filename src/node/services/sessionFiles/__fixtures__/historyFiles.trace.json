@@ -1508,6 +1508,7 @@
       { "api": "rm", "file": "chat-archive.jsonl.truncate" },
       { "api": "rm", "file": "chat-archive.jsonl.truncate.json", "options": { "force": true } },
       { "api": "readFile", "file": "partial.json" },
+      { "api": "stat", "file": "bridge-calls.jsonl" },
       { "api": "stat", "file": "chat.jsonl", "options": { "bigint": true } },
       { "api": "stat", "file": "chat-archive.jsonl", "options": { "bigint": true } },
       {

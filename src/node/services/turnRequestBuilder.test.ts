@@ -29,6 +29,7 @@ import {
   resolveBashVariant,
   resolveMuxProjectRootForHostFs,
   resolveXumToolScope,
+  isRunningToolCall,
   type PrepareModelAttemptOptions,
 } from "./turnRequestBuilder";
 import { WorkspaceMcpOverridesService } from "./workspaceMcpOverridesService";
@@ -630,6 +631,17 @@ describe("resolveBashVariant", () => {
     expect(
       resolveBashVariant(onlyEnabled(EXPERIMENT_IDS.BASH_ONLY), { XUM_TEST_BASH_ONLY_BASH: "0" })
     ).toBe("flat");
+  });
+});
+
+describe("isRunningToolCall", () => {
+  it("is true only for a tool call that has not ended in the stream of its own message", () => {
+    const stream = { messageId: "m1", toolCompletionTimestamps: new Map([["done", 1]]) };
+    expect(isRunningToolCall(stream, "m1", "running")).toBe(true);
+    // A bash call that went to the background has ended as a tool call.
+    expect(isRunningToolCall(stream, "m1", "done")).toBe(false);
+    expect(isRunningToolCall(stream, "m2", "running")).toBe(false);
+    expect(isRunningToolCall(undefined, "m1", "running")).toBe(false);
   });
 });
 

@@ -16,6 +16,7 @@
  *   one tool map alive, not one per bash call. A turn of another agent ends that: a process an
  *   explore turn left running must not call the tools of a later exec turn.
  */
+import { randomUUID } from "node:crypto";
 import * as http from "node:http";
 import type { AddressInfo } from "node:net";
 import type { Tool } from "ai";
@@ -27,7 +28,17 @@ import type {
 } from "@/common/types/xumToolBridge";
 import { getErrorMessage } from "@/common/utils/errors";
 import { isPlainObject } from "@/common/utils/isPlainObject";
+import { getToolOutputUiOnly, stripToolOutputUiOnly } from "@/common/utils/tools/toolOutputUiOnly";
 import { log } from "@/node/services/log";
+import {
+  BridgeCallLog,
+  type BridgeCallKey,
+  type BridgeCallLogDirs,
+  type BridgeCallRecord,
+  type StartedWork,
+} from "./bridgeCallLog";
+import { bridgedCallContext } from "./bridgedCall";
+import { BRIDGED_OPEN_WORK_MAX, BridgedOpenWork, openWorkOf } from "./bridgedOpenWork";
 import {
   bridgedTool,
   bridgedToolDescription,
@@ -50,6 +61,9 @@ export type BridgeOp = (request: {
   call: BridgeCall;
   input: unknown;
   signal: AbortSignal;
+  /** Null when this process keeps no side log (tests). */
+  sideLog: BridgeCallLog | null;
+  openWork: BridgedOpenWork;
 }) => Promise<unknown>;
 
 export class BridgeRefusal extends Error {
@@ -60,6 +74,22 @@ export class BridgeRefusal extends Error {
   ) {
     super(message);
   }
+}
+
+/** Takes the call's slots of its workspace's open work (bridgedOpenWork.ts), or refuses it. */
+function takeOpenWork(
+  openWork: BridgedOpenWork,
+  workspaceId: string,
+  name: string,
+  input: unknown
+): () => void {
+  const slots = openWorkOf(name, input);
+  const release = openWork.take(workspaceId, slots);
+  if (release !== undefined) return release;
+  throw new BridgeRefusal(
+    429,
+    `bridged calls in this workspace may keep at most ${BRIDGED_OPEN_WORK_MAX} children and workflow runs open; ${openWork.openIn(workspaceId)} are open and this ${name} call starts ${slots}. Wait for reports, then call again.`
+  );
 }
 
 function requestedTool(call: BridgeCall, input: unknown): { name: string; tool: BridgedTool } {
@@ -93,7 +123,7 @@ export const BRIDGE_OPS: Readonly<Record<string, BridgeOp>> = {
     const { name, tool } = requestedTool(call, input);
     return describeBridgedTool(name, tool);
   },
-  call: async ({ call, input, signal }) => {
+  call: async ({ call, input, signal, sideLog, openWork }) => {
     const { name, tool } = requestedTool(call, input);
     const request = input as Partial<BridgedToolCallRequest>;
     const format = request.output === "json" ? "json" : "text";
@@ -104,9 +134,66 @@ export const BRIDGE_OPS: Readonly<Record<string, BridgeOp>> = {
         issues: parsed.issues,
       });
     }
-    return callBridgedTool({ name, tool, input: parsed.value, format, signal });
+    const key: BridgeCallKey = {
+      workspaceId: call.workspaceId,
+      callId: `xumtool-${randomUUID()}`,
+      messageId: call.messageId,
+      parentToolCallId: call.toolCallId,
+      toolName: name,
+    };
+    const live = liveRecord(key, parsed.value, [...call.processIds][0] ?? null);
+    const release = takeOpenWork(openWork, call.workspaceId, name, parsed.value);
+    // The slots stay taken until the tool settles: by then what it started reported or was stopped.
+    try {
+      if (BLOCKING_TOOLS.has(name)) {
+        await sideLog?.start(key, parsed.value, live.processId);
+        call.emitLive({ ...live });
+      }
+      const started = async (work: StartedWork) => {
+        live.work = work;
+        await sideLog?.spawned(key, work);
+        call.emitLive({ ...live });
+      };
+      const { answer, output } = await callBridgedTool({
+        name,
+        tool,
+        input: parsed.value,
+        format,
+        signal,
+        toolCallId: key.callId,
+        context: bridgedCallContext({ started }),
+      });
+      const ui_only = getToolOutputUiOnly(output) ?? null;
+      const ended = { output: stripToolOutputUiOnly(output), ui_only, ok: !answer.isError };
+      await sideLog?.end(key, { input: parsed.value, ...ended });
+      call.emitLive({ ...live, result: { ...ended, ts: Date.now() } });
+      return answer;
+    } finally {
+      release();
+    }
   },
 };
+
+/** Calls that wait on a child task or a workflow run: they also get a start row and a record. */
+const BLOCKING_TOOLS: ReadonlySet<string> = new Set(["task", "task_send_message", "workflow_run"]);
+
+function liveRecord(
+  key: BridgeCallKey,
+  input: unknown,
+  processId: string | null
+): BridgeCallRecord {
+  return {
+    callId: key.callId,
+    messageId: key.messageId,
+    parentToolCallId: key.parentToolCallId,
+    toolName: key.toolName,
+    input,
+    ts: Date.now(),
+    processId,
+    work: null,
+    result: null,
+  };
+}
 
 const MAX_SUMMARY_CHARS = 120;
 
@@ -142,6 +229,12 @@ export interface XumToolBridgeTurn {
   messageId: string;
   /** The turn's agent: its tokens resolve only tools that a turn of this agent published. */
   agentId: string;
+  /**
+   * Shows a bridged call in the UI while its bash call still runs in the turn's stream; the turn
+   * drops a call made later (by a process the bash call left running), which only the side log
+   * keeps.
+   */
+  emitBridgeCall?: (record: BridgeCallRecord) => void;
 }
 
 /** The bridge as one turn attempt sees it. */
@@ -154,6 +247,8 @@ export interface TurnBridge {
 export interface XumToolBridgeServiceOptions {
   /** This process's Xum home; the shim goes under it. */
   xumHome: string;
+  /** Where the side log goes; none: no side log (tests). */
+  sideLog?: BridgeCallLogDirs;
   /** Null: this process cannot start its own CLI, so bash gets no bridge. */
   cliLaunch: XumCliLaunch | null;
   /** The operations a token may call; BRIDGE_OPS by default. */
@@ -213,16 +308,23 @@ export class XumToolBridgeService {
   private shim: Promise<XumShim> | undefined;
   private stopped = false;
   private readonly ops: ReadonlyMap<string, BridgeOp>;
+  readonly sideLog: BridgeCallLog | null;
+  private readonly openWork = new BridgedOpenWork();
 
   constructor(private readonly options: XumToolBridgeServiceOptions) {
     this.ops = new Map(Object.entries(options.ops ?? BRIDGE_OPS));
+    this.sideLog = options.sideLog !== undefined ? new BridgeCallLog(options.sideLog) : null;
   }
 
   forTurn(turn: XumToolBridgeTurn): TurnBridge {
     // A Stop or archive revokes while the turn may still run bash calls: they get no token.
     const generation = this.tokens.generationOf(turn.workspaceId);
+    const { emitBridgeCall, ...callTurn } = turn;
     return {
-      bash: { openCall: (toolCallId) => this.openCall({ ...turn, toolCallId }, generation) },
+      bash: {
+        openCall: (toolCallId) =>
+          this.openCall({ ...callTurn, toolCallId }, generation, emitBridgeCall),
+      },
       publishTools: (tools) => {
         generation.published = { agentId: turn.agentId, tools };
       },
@@ -250,8 +352,9 @@ export class XumToolBridgeService {
   }
 
   private async openCall(
-    input: BridgeCallInput,
-    generation: BridgeGeneration
+    input: Omit<BridgeCallInput, "emitLive">,
+    generation: BridgeGeneration,
+    emitBridgeCall: XumToolBridgeTurn["emitBridgeCall"]
   ): Promise<BashCallBridgeGrant | null> {
     const launch = this.options.cliLaunch;
     if (this.stopped || launch === null) return null;
@@ -267,7 +370,8 @@ export class XumToolBridgeService {
       });
       return null;
     }
-    const minted = this.stopped ? undefined : this.tokens.mint(input, generation);
+    const emitLive = emitBridgeCall ?? (() => undefined);
+    const minted = this.stopped ? undefined : this.tokens.mint({ ...input, emitLive }, generation);
     if (minted === undefined) return null;
     const { token } = minted;
     return {
@@ -357,6 +461,8 @@ export class XumToolBridgeService {
       call,
       input,
       signal: AbortSignal.any([disconnected.signal, call.revoked]),
+      sideLog: this.sideLog,
+      openWork: this.openWork,
     });
     if (call.revoked.aborted) throw new BridgeRefusal(401, "the token was revoked during the call");
     return result;

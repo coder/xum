@@ -258,9 +258,17 @@ export const MemoryLive = Layer.effect(
 // Lazy: the listener and the shim appear on the first bridge token (bash-only experiment). The
 // shim goes in the Xum home, not the config root: `xum run` and `xum workflow` keep theirs under
 // the temp folder, which every sandboxed command may write.
-export const XumToolBridgeLive = Layer.sync(
+export const XumToolBridgeLive = Layer.effect(
   XumToolBridge,
-  () => new XumToolBridgeService({ xumHome: getXumHome(), cliLaunch: resolveXumCliLaunch() })
+  Effect.map(
+    ConfigTag,
+    (config) =>
+      new XumToolBridgeService({
+        xumHome: getXumHome(),
+        sideLog: { sessionsDir: config.sessionsDir },
+        cliLaunch: resolveXumCliLaunch(),
+      })
+  )
 );
 
 export const DesktopInputCoordinatorLive = Layer.effect(

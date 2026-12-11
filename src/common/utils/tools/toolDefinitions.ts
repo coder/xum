@@ -73,6 +73,7 @@ import {
   BASH_MAX_LINE_BYTES,
   BASH_MAX_TOTAL_BYTES,
   MAX_TODOS,
+  TASK_BEST_OF_MAX,
   WEB_FETCH_MAX_OUTPUT_BYTES,
 } from "@/common/constants/toolLimits";
 import { SESSION_MEMORY_VIRTUAL_DIR } from "@/common/constants/memory";
@@ -227,7 +228,7 @@ const TaskAgentIdSchema = z.preprocess(
   AgentIdSchema
 );
 
-const TaskToolBestOfCountSchema = z.number().int().min(1).max(20);
+const TaskToolBestOfCountSchema = z.number().int().min(1).max(TASK_BEST_OF_MAX);
 
 // Model/thinking overrides for the spawned sub-agent. Accepted as free-form strings
 // so they can be parsed with the SAME logic as the UI (alias resolution for model;
@@ -1082,6 +1083,16 @@ const TaskSendMessageToolErrorResultSchema = z
   })
   .strict();
 
+/** A bridged send to the caller's own descendant (`xum tool`) waits for that child's next report. */
+const TaskSendMessageToolReportedResultSchema = z
+  .object({
+    status: z.literal("reported"),
+    taskId: z.string(),
+    reportMarkdown: z.string(),
+    title: z.string().optional(),
+  })
+  .strict();
+
 /** Peer/ancestor sends refused by a guard (workflow/best-of endpoints, duplicates, caps). */
 const TaskSendMessageToolRefusedResultSchema = z
   .object({
@@ -1109,6 +1120,7 @@ export const TaskSendMessageToolResultSchema = z.discriminatedUnion("status", [
   TaskSendMessageToolRefusedResultSchema,
   TaskSendMessageToolRateLimitedResultSchema,
   TaskSendMessageToolErrorResultSchema,
+  TaskSendMessageToolReportedResultSchema,
 ]);
 
 // -----------------------------------------------------------------------------

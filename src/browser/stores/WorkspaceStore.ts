@@ -1697,6 +1697,9 @@ export class WorkspaceStore {
         })
       );
     },
+    // A bridged `xum tool` call (bash-only experiment). Nothing shows it yet; the bash-only mode
+    // reads these calls, live and from the side log.
+    "bridge-call": () => undefined,
   };
 
   // Cache of last known recency per workspace (for change detection)
