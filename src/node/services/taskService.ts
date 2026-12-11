@@ -15814,6 +15814,18 @@ export class TaskService implements AgentTaskIntegration {
     );
   }
 
+  /** Whether a child's progress report must not wake its parent. */
+  private progressReportWakesNoOne(
+    childWorkspaceId: string,
+    child: Pick<WorkspaceConfigEntry, "workflowTask">
+  ): boolean {
+    // Workflow-owned tasks deliver structured output through WorkflowRunner's journal/result
+    // path. Waking the parent here would background a foreground workflow wait and expose the
+    // internal schema handoff as a user-visible sub-agent update. Bash-only (design 14): a
+    // blocking `xum tool` call prints only the final report.
+    return child.workflowTask != null || this.waiters.hasBridgedWaiter(childWorkspaceId);
+  }
+
   async reportAgentProgress(
     childWorkspaceId: string,
     toolCallId: string,
@@ -15862,16 +15874,7 @@ export class TaskService implements AgentTaskIntegration {
         continuationActive && continuationRecord != null ? continuationRecord : null;
       const parentWorkspaceId = activeExecution?.ownerWorkspaceId ?? directParentWorkspaceId;
 
-      if (childEntry.workspace.workflowTask != null) {
-        // Workflow-owned tasks deliver structured output through WorkflowRunner's journal/result
-        // path. Waking the parent here would background a foreground workflow wait and expose the
-        // internal schema handoff as a user-visible sub-agent update.
-        return;
-      }
-      if (this.waiters.hasBridgedWaiter(childWorkspaceId)) {
-        // Bash-only (design 14): the blocking `xum tool` call prints only the final report.
-        return;
-      }
+      if (this.progressReportWakesNoOne(childWorkspaceId, childEntry.workspace)) return;
 
       const parentEntry = findWorkspaceEntry(cfg, parentWorkspaceId);
       if (!parentEntry) {

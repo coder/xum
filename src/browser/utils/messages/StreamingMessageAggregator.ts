@@ -3132,9 +3132,13 @@ export class StreamingMessageAggregator {
 
   /**
    * The replayed side-log records, loaded before the rows they belong to: a full replay replaces
-   * the set, a since replay adds to it.
+   * the set, a since replay or an older page adds to it. A page with no bash-only row has none.
    */
-  loadBridgeCalls(records: readonly BridgeCallRecord[], mode: "replace" | "append"): void {
+  loadBridgeCalls(
+    records: readonly BridgeCallRecord[] | undefined,
+    mode: "replace" | "append"
+  ): void {
+    if (records == null) return;
     if (records.length === 0 && (mode === "append" || this.bridgeCalls.size === 0)) return;
     if (mode === "replace") {
       for (const record of this.bridgeCalls.values()) this.bumpMessageVersion(record.messageId);

@@ -3490,7 +3490,7 @@ export class WorkspaceStore {
 
       requestToolCardsForRows(historicalMessages);
       // Bash-only: the page's side-log records, so its bash cards list the calls they made.
-      aggregator.loadBridgeCalls(result.bridgeCalls ?? [], "append");
+      aggregator.loadBridgeCalls(result.bridgeCalls, "append");
       if (historicalMessages.length > 0) {
         aggregator.loadHistoricalMessages(historicalMessages, false, {
           mode: "append",
