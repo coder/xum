@@ -292,6 +292,7 @@ import { agentSandboxApplies } from "@/node/runtime/sandbox/agentSandboxTargets"
 import {
   bashOnlyAgentRefusal,
   bashOnlyModelTools,
+  hasNoInteractiveUser,
   isBashOnlyWorkspace,
   resolveToolMode,
   type BashOnlyWorkspaceInput,
@@ -366,18 +367,6 @@ import type { WorkspaceGoalService } from "@/node/services/workspaceGoalService"
  */
 function ptcRanForTools(ptcEnabled: boolean, tools: Record<string, Tool>): boolean {
   return ptcEnabled && tools.code_execution !== undefined;
-}
-
-/**
- * Headless callers (`xum run`, ACP) turn off ask_user_question because no user can answer it; no
- * user can answer a sandbox approval card there either. A sub-agent has no user either: its own
- * denial of ask_user_question is in the agent policy, not the caller's `toolPolicy`, so without
- * this its approval card waited forever (Codex review).
- */
-function hasNoInteractiveUser(isSubagentWorkspace: boolean, toolPolicy?: ToolPolicy): boolean {
-  return (
-    isSubagentWorkspace || applyToolPolicyToNames(["ask_user_question"], toolPolicy).length === 0
-  );
 }
 
 /** Options used to prepare and execute a turn. */

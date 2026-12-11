@@ -129,6 +129,7 @@ import {
   type TurnStopContinuation,
 } from "@/node/services/agentNotifications/todoTurnEndNudge";
 import { resolveLegacyTodoNudgeToolPolicy, type ToolPolicy } from "@/common/utils/tools/toolPolicy";
+import { hasNoInteractiveUser } from "@/node/services/toolMode";
 import { readAssistedReviewForSessionDir } from "@/node/services/reviewPane/assistedReviewStorage";
 import { PLAN_REVIEW_SNAPSHOT_CAPTURE_TIMEOUT_MS } from "@/constants/planReview";
 import { MAX_PLUGIN_CONTINUATIONS_PER_USER_TURN } from "@/constants/pluginHooks";
@@ -10761,7 +10762,10 @@ export class AgentSession {
           // mistaken for completion. `requestContinuationAfterStreamEnd`
           // below safely no-ops once the goal flips to `complete`.
           if (activeStreamGoalKind === GOAL_CONTINUATION_KIND) {
-            await this.maybeAutoCompleteGoalFromSilentContinuation(streamEndPayload);
+            await this.maybeAutoCompleteGoalFromSilentContinuation(
+              streamEndPayload,
+              sendOptions.toolPolicy
+            );
             if (
               !this.coordinator.isCurrentTurn(turn) ||
               !this.coordinator.isCurrentOperation(operation)
@@ -12744,7 +12748,8 @@ export class AgentSession {
    * partial assistant text must not prematurely finalize the goal.
    */
   private async maybeAutoCompleteGoalFromSilentContinuation(
-    payload: StreamEndEvent
+    payload: StreamEndEvent,
+    callerToolPolicy: ToolPolicy | undefined
   ): Promise<void> {
     if (!this.workspaceGoalService) {
       return;
@@ -12755,11 +12760,22 @@ export class AgentSession {
     if (payload.parts.some((part) => part.type === "dynamic-tool")) {
       return;
     }
-    const summary = synthesizeSilentContinuationSummary(payload.parts);
     try {
+      // Bash-only (design 13): a user is there to answer, so text alone waits for them. A
+      // headless caller has no one to wait for and keeps the implicit completion.
+      if (
+        payload.metadata.toolMode === "bashOnly" &&
+        !hasNoInteractiveUser(false, callerToolPolicy)
+      ) {
+        await this.workspaceGoalService.pauseGoalFromSilentContinuation({
+          workspaceId: this.workspaceId,
+          reason: "waiting for you: a bash-only continuation ended with text alone",
+        });
+        return;
+      }
       await this.workspaceGoalService.completeGoalFromSilentContinuation({
         workspaceId: this.workspaceId,
-        completionSummary: summary,
+        completionSummary: synthesizeSilentContinuationSummary(payload.parts),
       });
     } catch (error) {
       // Best-effort: never let goal-completion bookkeeping break the

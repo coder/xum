@@ -8,6 +8,7 @@
  */
 import type { Tool } from "ai";
 import type { RuntimeMode } from "@/common/types/runtime";
+import { applyToolPolicyToNames, type ToolPolicy } from "@/common/utils/tools/toolPolicy";
 
 export type ToolMode = "none" | "flat" | "bashOnly" | "ptc";
 
@@ -34,6 +35,21 @@ export function isBashOnlyWorkspace(input: BashOnlyWorkspaceInput): boolean {
     !input.sideChat &&
     !input.agentSandboxOn &&
     !input.agentToolsDisabled
+  );
+}
+
+/**
+ * Headless callers (`xum run`, ACP) turn off ask_user_question because no user can answer it; no
+ * user can answer a sandbox approval card there either. A sub-agent has no user either: its own
+ * denial of ask_user_question is in the agent policy, not the caller's `toolPolicy`, so without
+ * this its approval card waited forever (Codex review).
+ */
+export function hasNoInteractiveUser(
+  isSubagentWorkspace: boolean,
+  toolPolicy?: ToolPolicy
+): boolean {
+  return (
+    isSubagentWorkspace || applyToolPolicyToNames(["ask_user_question"], toolPolicy).length === 0
   );
 }
 
