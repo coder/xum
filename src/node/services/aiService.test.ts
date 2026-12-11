@@ -708,7 +708,7 @@ describe("AIService side-chat tool ceiling", () => {
             { regex_match: "bash", action: "require" },
           ];
           agent.data.switchableAgents = [
-            { id: "exec", toolPolicy: agent.data.effectiveToolPolicy },
+            { id: "exec", toolPolicy: agent.data.effectiveToolPolicy, planLike: false },
           ];
           spyOn(agentResolution, "resolveAgentForStream").mockResolvedValue(agent);
           const beforeHook: string[][] = [];
@@ -2021,6 +2021,48 @@ describe("AIService.streamMessage compaction boundary slicing", () => {
       }
     }
   );
+
+  it("keeps a plan agent's required tool out of a bash-only chat's tools", async () => {
+    using xumHome = new DisposableTempDir("ai-service-bash-only-required");
+    const metadata = createLocalWorkspaceMetadata("bash-only-required", xumHome.path);
+    const localTool = (description: string) =>
+      tool({
+        description,
+        inputSchema: jsonSchema({ type: "object" }),
+        execute: () => Promise.resolve(""),
+      });
+    const harness = createHarness(xumHome.path, metadata, {
+      allTools: { bash: localTool("bash"), propose_plan: localTool("plan"), lint: localTool("l") },
+      experimentsService: await experimentsServiceWith(xumHome.path, [EXPERIMENT_IDS.BASH_ONLY]),
+    });
+    const resolved = resolvedAgentResultFor(metadata);
+    if (!resolved.success) throw new Error("Expected resolved agent");
+    const enableAll = { regex_match: ".*", action: "enable" as const };
+    resolved.data.switchableAgents = [
+      { id: "exec", toolPolicy: [enableAll], planLike: false },
+      {
+        id: "plan",
+        toolPolicy: [enableAll, { regex_match: "propose_plan", action: "require" }],
+        planLike: true,
+      },
+      {
+        id: "linter",
+        toolPolicy: [enableAll, { regex_match: "lint", action: "require" }],
+        planLike: false,
+      },
+    ];
+    spyOn(agentResolution, "resolveAgentForStream").mockResolvedValue(resolved);
+
+    const result = await harness.service.streamMessage({
+      messages: [createMuxMessage("user", "user", "hello")],
+      workspaceId: metadata.id,
+      modelString: KNOWN_MODELS.SONNET.id,
+      thinkingLevel: "off",
+    });
+
+    expect(result.success).toBe(true);
+    expect(Object.keys(harness.startStreamCalls[0]?.tools ?? {}).sort()).toEqual(["bash", "lint"]);
+  });
 
   // A bash-only chat's tools block must not change between turns: an agent that would run flat
   // there is refused, with an error that names it.

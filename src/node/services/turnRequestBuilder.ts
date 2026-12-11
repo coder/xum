@@ -3611,12 +3611,15 @@ export class TurnRequestBuilder {
         // context budgets all see the toolless request that StreamManager sends.
         if (isAgentToolsDisabled()) attemptTools = {};
         // Bash-only: the bridge serves the turn's whole toolset; the model sees what it calls itself.
+        // Required tools follow every agent this chat can switch to (plan-like ones it refuses).
         const bridgeTools = attemptTools;
         if (toolMode === "bashOnly") {
           attemptTools = bashOnlyModelTools(
             attemptTools,
             buildRequiredToolPatterns(
-              switchableAgents?.flatMap((agent) => agent.toolPolicy) ?? effectiveToolPolicy
+              switchableAgents
+                ?.filter((agent) => !agent.planLike)
+                .flatMap((agent) => agent.toolPolicy) ?? effectiveToolPolicy
             )
           );
         }
