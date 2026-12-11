@@ -13,6 +13,9 @@ struct ToolCall: Identifiable, Hashable, Sendable {
     var startedAt: Date?
     var endedAt: Date?
     var liveOutput: String = ""
+    /// The result's attachment cards (web: AttachFileToolCall's previews), computed once when
+    /// the output arrives: the parser scans megabytes of base64, which must not rerun per render.
+    var attachmentCards: [ToolAttachmentCard] = []
 
     /// Nil for a finished call whose end time is unknown (persisted parts carry no end time).
     var duration: TimeInterval? {
@@ -780,6 +783,7 @@ final class ChatStore {
                 guard let tid = ev["toolCallId"]?.string, let i = m.parts.firstIndex(where: { $0.id == tid }),
                       case .tool(var t) = m.parts[i] else { return }
                 t.output = ev["result"]
+                t.attachmentCards = ToolAttachments.cards(ev["result"])
                 t.endedAt = date(ev["timestamp"]) ?? Date()
                 t.state = Self.failed(t.output) ? .failed : .done
                 m.parts[i] = .tool(t)
@@ -1091,10 +1095,11 @@ final class ChatStore {
                 let output = p["output"]
                 // `output-redacted` is terminal too: its output was dropped and `failed` keeps the outcome.
                 let failedCall = state == "output-redacted" ? p["failed"]?.bool == true : failed(output)
-                let t = ToolCall(id: p["toolCallId"]?.string ?? "\(messageId)-x\(i)", name: p["toolName"]?.string ?? "tool",
+                var t = ToolCall(id: p["toolCallId"]?.string ?? "\(messageId)-x\(i)", name: p["toolName"]?.string ?? "tool",
                                  input: p["input"] ?? .null, output: output,
                                  state: state == "output-available" || state == "output-redacted" ? (failedCall ? .failed : .done) : .running,
                                  startedAt: date(p["executionStartedAt"]) ?? date(p["timestamp"]), endedAt: nil)
+                t.attachmentCards = ToolAttachments.cards(output)
                 // A persisted part has no end time; the next call the model emitted came after this result.
                 if let prev = out.lastIndex(where: { if case .tool = $0 { true } else { false } }),
                    case .tool(var pt) = out[prev], pt.state != .running, pt.endedAt == nil,

@@ -42,7 +42,7 @@ nonisolated enum JSONValue: Codable, Hashable, Sendable {
     }
     var string: String? { if case .string(let s) = self { return s }; return nil }
     var double: Double? { if case .number(let n) = self { return n }; return nil }
-    var int: Int? { double.map { Int($0) } }
+    var int: Int? { double.flatMap { $0 >= Double(Int.min) && $0 < Double(Int.max) ? Int($0) : nil } }
     var bool: Bool? { if case .bool(let b) = self { return b }; return nil }
     var array: [JSONValue]? { if case .array(let a) = self { return a }; return nil }
     var object: [String: JSONValue]? { if case .object(let o) = self { return o }; return nil }

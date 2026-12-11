@@ -49,6 +49,33 @@ struct ChatStoreToolTests {
         #expect(t[1].duration == nil)
     }
 
+    private static let attachFileResult: JSONValue = .object([
+        "type": .string("content"),
+        "value": .array([
+            .object(["type": .string("text"), "text": .string("[Attachment prepared: shot.png]")]),
+            .object(["type": .string("media"), "data": .string("aGVsbG8="),
+                     "mediaType": .string("image/png"), "filename": .string("shot.png")]),
+        ]),
+    ])
+
+    @Test func persistedAttachFileResultCarriesAttachmentCards() {
+        let t = tools(ChatStore.parseParts([
+            tool("a", state: "output-available", at: 1000, extra: ["toolName": .string("attach_file"), "output": Self.attachFileResult]),
+        ], messageId: "m"))
+        #expect(t[0].attachmentCards ==
+                [.image(dataUrl: "data:image/png;base64,aGVsbG8=", mediaType: "image/png", filename: "shot.png")])
+    }
+
+    @Test func liveToolEndCarriesAttachmentCards() {
+        let s = store()
+        s.apply(["type": "stream-start", "messageId": "m", "model": "x", "startTime": 0, "historySequence": 1])
+        s.apply(["type": "tool-call-start", "messageId": "m", "toolCallId": "a", "toolName": "attach_file", "args": [:], "timestamp": 1000])
+        #expect(s.messages.first?.tools.first?.attachmentCards.isEmpty == true)
+        s.apply(["type": "tool-call-end", "messageId": "m", "toolCallId": "a", "result": Self.attachFileResult, "timestamp": 2000])
+        #expect(s.messages.first?.tools.first?.attachmentCards ==
+                [.image(dataUrl: "data:image/png;base64,aGVsbG8=", mediaType: "image/png", filename: "shot.png")])
+    }
+
     @Test func liveTimerStartsAtExecution() {
         let s = store()
         s.apply(["type": "stream-start", "messageId": "m", "model": "x", "startTime": 0, "historySequence": 1])

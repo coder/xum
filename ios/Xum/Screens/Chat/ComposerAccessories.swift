@@ -2,6 +2,7 @@ import CryptoKit
 import ImageIO
 import SwiftUI
 import UIKit
+import UniformTypeIdentifiers
 
 // MARK: - Slash menu
 
@@ -223,6 +224,7 @@ struct ImageViewer: View {
     @State private var image: UIImage?
     @State private var zoom: CGFloat = 1
     @GestureState private var pinch: CGFloat = 1
+    @State private var sharedFile: SharedImageFile?
 
     var body: some View {
         ZStack(alignment: .topTrailing) {
@@ -239,17 +241,43 @@ struct ImageViewer: View {
             } else {
                 ProgressView().tint(.white).frame(maxWidth: .infinity, maxHeight: .infinity)
             }
-            Button(action: onClose) {
-                Image(systemName: "xmark")
-                    .font(.system(size: 15, weight: .semibold))
-                    .foregroundStyle(.white)
-                    .frame(width: 40, height: 40)
-                    // Tinted dark so the white mark reads over a light image too.
-                    .glassEffect(.regular.tint(.black.opacity(0.55)), in: Circle())
+            VStack(spacing: 12) {
+                Button(action: onClose) {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .frame(width: 40, height: 40)
+                        // Tinted dark so the white mark reads over a light image too.
+                        .glassEffect(.regular.tint(.black.opacity(0.55)), in: Circle())
+                }
+                .accessibilityLabel("Close")
+                // Inline base64 parts (attachment previews) share as a real named file,
+                // like the transcript's file cards; a URL part is shared by the system
+                // already. Visibility uses the cheap URL check only: `part.data` decodes
+                // the whole payload, which must not rerun per body evaluation (pinch frames).
+                if part.url.hasPrefix("data:"), part.url.contains(";base64,") {
+                    Button {
+                        guard let data = part.data else { return }
+                        let type = UTType(mimeType: part.mediaType) ?? .png
+                        sharedFile = ShareFile.make(data: data, name: part.filename ?? "image", type: type).map(SharedImageFile.init)
+                    } label: {
+                        Image(systemName: "square.and.arrow.up")
+                            .font(.system(size: 15, weight: .semibold))
+                            .foregroundStyle(.white)
+                            .frame(width: 40, height: 40)
+                            .glassEffect(.regular.tint(.black.opacity(0.55)), in: Circle())
+                    }
+                    .accessibilityLabel("Share")
+                }
             }
             .padding(16)
-            .accessibilityLabel("Close")
         }
+        .sheet(item: $sharedFile) { shared in ShareSheet(url: shared.url) }
         .task { image = await DataImageCache.image(part, maxPixel: 4096) }
+    }
+
+    private struct SharedImageFile: Identifiable {
+        let url: URL
+        var id: String { url.absoluteString }
     }
 }

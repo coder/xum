@@ -36,6 +36,15 @@ struct MarkdownSplitterTests {
         #expect(blocks.map(\.id) == Array(0..<7))
     }
 
+    @Test func aFencedTableInsideAPreviewIsOneCodeBlockNotATable() {
+        // The attachment preview renders through the same block splitter as assistant
+        // text: a fenced pipe table must arrive as one code block, never a MarkdownTable.
+        let preview = "# Build notes\n\n```markdown\n| Check | Result |\n| --- | --- |\n| Unit tests | pass |\n```"
+        let blocks = MarkdownSplitter.split(preview)
+        #expect(blocks.map(\.kind) == [.prose, .code(info: "markdown", closed: true)])
+        #expect(blocks[1].text.contains("| Check | Result |"))
+    }
+
     @Test func anOpenFenceIsIncompleteAndHidesItsArrivingCloser() {
         let blocks = MarkdownSplitter.split("intro\n```go\nfmt.Println()\n``")
         #expect(blocks.last == MarkdownBlock(id: 1, kind: .code(info: "go", closed: false), text: "fmt.Println()"))
