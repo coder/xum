@@ -310,12 +310,13 @@ export interface ChatHistory {
 /**
  * The size of a chat's MCP Apps context texts: a map zoom line, or a view's text padded so that
  * the zoom 3 and zoom 4 texts together are exactly the context budget (CONTEXT_BUDGET_BYTES) or
- * one byte more, so a third block meets a run of exactly the budget or just past it. A section
- * holds up to MCP_APP_MODEL_CONTEXT_MAX_VIEWS views of MCP_APP_MODEL_CONTEXT_MAX_BYTES each, so
- * a 32 KB section is two full views. The padding is multi-byte, so its UTF-8 bytes and its
- * UTF-16 length differ.
+ * one byte more, so a third block meets a run of exactly the budget or just past it, or so that
+ * each text alone is one byte past the budget, so the next block meets a run of one block past it.
+ * A section holds up to MCP_APP_MODEL_CONTEXT_MAX_VIEWS views of MCP_APP_MODEL_CONTEXT_MAX_BYTES
+ * each, so a 32 KB section is two full views, and four full views with their tags are a section
+ * past 64 KB. The padding is multi-byte, so its UTF-8 bytes and its UTF-16 length differ.
  */
-export type AppContextSize = "small" | "atBudget" | "overBudget";
+export type AppContextSize = "small" | "atBudget" | "overBudget" | "aloneOverBudget";
 
 /**
  * Rows chat.jsonl can hold that no current writer writes: a hand edit's or an older build's,
@@ -492,7 +493,13 @@ export const chatArb: fc.Arbitrary<ChatHistory> = fc.record({
   ),
   switchTo: fc.constantFrom<SwitchedClient>("openai", "openrouter"),
   // Only chats with MCP Apps views read it.
-  appContextSize: fc.constantFrom<AppContextSize>("small", "small", "atBudget", "overBudget"),
+  appContextSize: fc.constantFrom<AppContextSize>(
+    "small",
+    "small",
+    "atBudget",
+    "overBudget",
+    "aloneOverBudget"
+  ),
 });
 
 // ---------------------------------------------------------------------------------------------
@@ -1280,14 +1287,18 @@ export const ONE_PIXEL_PNG =
   "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==";
 /**
  * MCP Apps model context, as turnRequestBuilder builds the request-only row. A padded text is
- * half the context budget in UTF-8 bytes, and zoom 4's one byte more past the budget
- * (AppContextSize): the padding is 地 (three bytes, one UTF-16 unit), then ASCII to the byte.
+ * half the context budget in UTF-8 bytes, and zoom 4's one byte more past the budget, or each one
+ * byte past the whole budget (AppContextSize): the padding is 地 (three bytes, one UTF-16 unit),
+ * then ASCII to the byte.
  */
 export function appContextText(zoom: number, size: AppContextSize = "small"): string {
   const open = `<mcp-app-context>\n<view server="maps" name="map">zoom ${zoom}`;
   const close = "</view>\n</mcp-app-context>";
   if (size === "small") return `${open}${close}`;
-  const bytes = CONTEXT_BUDGET_BYTES / 2 + (size === "overBudget" && zoom === 4 ? 1 : 0);
+  const bytes =
+    size === "aloneOverBudget"
+      ? CONTEXT_BUDGET_BYTES + 1
+      : CONTEXT_BUDGET_BYTES / 2 + (size === "overBudget" && zoom === 4 ? 1 : 0);
   const pad = bytes - utf8Bytes(open + close);
   return `${open} ${"地".repeat(Math.floor((pad - 1) / 3))}${".".repeat((pad - 1) % 3)}${close}`;
 }

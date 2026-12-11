@@ -425,6 +425,11 @@ function recordTexts(record: McpAppContextRecord): string[] {
   ];
 }
 
+/** Each row's MCP Apps context record by row id, in history order. */
+function recordsOf(rows: MuxMessage[]): Map<string, McpAppContextRecord> {
+  return new Map(rows.map((row) => [row.id, recordedRequestContext(row)]));
+}
+
 /**
  * MCP Apps context blocks (decision 10 of tests/oracles/requestPrefixParity.oracle.ts). A block
  * stays where it was first sent: the row records it (MuxMetadata.mcpAppContext), and every later
@@ -434,25 +439,31 @@ function recordTexts(record: McpAppContextRecord): string[] {
  * retry (`resumesTurn`) sends it after everything the last request sent: after the row it
  * retries, after AgentSession's [CONTINUE] row, or after a partial reply and its [CONTINUE]
  * sentinel (contextAfterRows), and before the agent switch note the request sends there. The
- * blocks before one past the context budget leave the request (withinContextBudget).
+ * blocks before one past the context budget leave the request (withinContextBudget), counted over
+ * `untrimmed`, the rows before a compaction trim dropped the oldest: the trim drops rows, so it
+ * must not move the run's start back onto a block an earlier request already left out.
  */
 export function placeRequestContext(
   history: MuxMessage[],
   context: MuxMessage | undefined,
-  resumesTurn: boolean
+  resumesTurn: boolean,
+  untrimmed: MuxMessage[] = history
 ): PlacedRequestContext {
-  const records = new Map(history.map((row) => [row.id, recordedRequestContext(row)]));
-  if (context === undefined) return { records: withinContextBudget(records) };
+  const records = recordsOf(history);
+  const everyRecord = recordsOf(untrimmed);
+  if (context === undefined) return { records: withinContextBudget(records, everyRecord) };
   const live = context.parts.map((part) => (part.type === "text" ? part.text : "")).join("");
   const sent = [...records.values()].flatMap(recordTexts).at(-1);
-  if (live === sent) return { records: withinContextBudget(records) };
+  if (live === sent) return { records: withinContextBudget(records, everyRecord) };
   const row = history.at(-1);
   // Every row can leave the request (hidden or trimmed rows): then the block rides on none, and
   // no row records a block either.
   if (row === undefined) return { records, alone: context };
   const block = liveBlock(row, live, resumesTurn);
-  records.set(row.id, withLiveBlock(recordedRequestContext(row), block));
-  return { records: withinContextBudget(records), added: block };
+  const recorded = withLiveBlock(recordedRequestContext(row), block);
+  records.set(row.id, recorded);
+  everyRecord.set(row.id, recorded);
+  return { records: withinContextBudget(records, everyRecord), added: block };
 }
 
 /**
@@ -461,30 +472,37 @@ export function placeRequestContext(
  * that started one, totals more than MCP_APP_MODEL_CONTEXT_BUDGET_BYTES starts a run of its own,
  * and the request sends no block before it: one cache miss there, and every later request repeats
  * it. The rule reads only the records, which keep every block, so every later request and a
- * reload send the same blocks. Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-10
- * (context cap, Option A): "For every request that adds an MCP Apps context block while the
- * context blocks it would send before that block total more than 64 KB (the UTF-8 bytes of their
- * texts, MCP_APP_MODEL_CONTEXT_MAX_VIEWS × MCP_APP_MODEL_CONTEXT_MAX_BYTES), the request sends
- * none of those earlier blocks, and every later request starts with its bytes."
+ * reload send the same blocks. The run is counted over `everyRecord`, every row's record before a
+ * compaction trim, and a block of `records` goes out when it is in the run, by its place (its row,
+ * and `before` or its index among the row's `after` blocks). Decision by Thomas Kosiewski (GitHub
+ * ThomasK33), 2026-12-10 (context cap, Option A): "For every request that adds an MCP Apps
+ * context block while the context blocks it would send before that block total more than 64 KB
+ * (the UTF-8 bytes of their texts, MCP_APP_MODEL_CONTEXT_MAX_VIEWS ×
+ * MCP_APP_MODEL_CONTEXT_MAX_BYTES), the request sends none of those earlier blocks, and every
+ * later request starts with its bytes."
  */
 function withinContextBudget(
-  records: Map<string, McpAppContextRecord>
+  records: Map<string, McpAppContextRecord>,
+  everyRecord: Map<string, McpAppContextRecord>
 ): Map<string, McpAppContextRecord> {
+  // The blocks in send order: each row's before block, then its after blocks.
+  const blocks = [...everyRecord].flatMap(([rowId, record]) => [
+    ...(record.before === undefined ? [] : [{ place: `${rowId}\0before`, text: record.before }]),
+    ...(record.after ?? []).map((block, k) => ({ place: `${rowId}\0${k}`, text: block.text })),
+  ]);
   let first = 0;
   let run = 0;
-  for (const [index, text] of [...records.values()].flatMap(recordTexts).entries()) {
+  for (const [index, { text }] of blocks.entries()) {
     if (run > MCP_APP_MODEL_CONTEXT_BUDGET_BYTES) [first, run] = [index, 0];
     run += Buffer.byteLength(text, "utf8");
   }
-  // The blocks in send order: each row's before block, then its after blocks.
-  let index = 0;
-  const sends = () => index++ >= first;
+  const inRun = new Set(blocks.slice(first).map((block) => block.place));
   return new Map(
     [...records].map(([rowId, record]) => [
       rowId,
       {
-        before: record.before !== undefined && sends() ? record.before : undefined,
-        after: (record.after ?? []).filter(sends),
+        before: inRun.has(`${rowId}\0before`) ? record.before : undefined,
+        after: (record.after ?? []).filter((_, k) => inRun.has(`${rowId}\0${k}`)),
       },
     ])
   );
@@ -706,21 +724,24 @@ function requestProviderOptionsNamespace(
  * at the newest row: the note right before it when it is the user row the turn's send wrote,
  * else right after it). `rows` are the rows the request sends
  * (prepareProviderRequestMessages, after the system-section plan), `replayReceiptMessages` the
- * rows searched for a thinking-repair receipt.
+ * rows searched for a thinking-repair receipt, `untrimmedRows` the rows before a compaction trim
+ * (placeRequestContext counts the context budget over them).
  */
 export async function buildRequestMessages(
   options: AssemblePromptPayloadOptions,
   rows: MuxMessage[],
   replayReceiptMessages: MuxMessage[],
   sectionRows: MuxMessage[],
-  wire: Pick<PrepareMessagesOptions, "deferLoadingToolNames" | "toolCallReplayNamespace">
+  wire: Pick<PrepareMessagesOptions, "deferLoadingToolNames" | "toolCallReplayNamespace">,
+  untrimmedRows: MuxMessage[]
 ): Promise<{ messages: ModelMessage[]; recordRow?: MuxMessage }> {
   const taggedRows =
     options.tagHistoryItemIds === true ? tagUserRowsWithHistoryItemIds(rows) : rows;
   const placedContext = placeRequestContext(
     taggedRows,
     options.requestContextMessage,
-    options.resumesTurn === true
+    options.resumesTurn === true,
+    untrimmedRows
   );
   const historyWithSentinel = withContextBeforeBlocks(
     addInterruptedSentinel(taggedRows),
@@ -813,7 +834,8 @@ export async function assemblePromptPayload(
         ? collectDeferLoadingToolNames(options.tools)
         : options.deferLoadingToolNames,
       toolCallReplayNamespace,
-    }
+    },
+    prepared.providerRequestMessages
   );
   reportProviderMessages(options.workspaceId, options.providerForMessages, messages);
   return {

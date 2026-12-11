@@ -127,13 +127,24 @@ function nativeForm(part: MuxToolPart): MuxToolPart {
 /**
  * The client form of a native server-tool part, for a request to another provider: no
  * `providerExecuted`, no ciphertext, no native error. That provider never saw the native
- * blocks, so it gets the tool call and result Xum sent before #5887.
+ * blocks, so it gets the tool call and result Xum sent before #5887. Only a part with a result
+ * has an output and a native error. Any other part (an open call) comes out with an `output` key
+ * of undefined, which the SDK never reads off a part without a result, so the form needs no
+ * branch on the part's state.
  */
 function clientForm(part: MuxToolPart): MuxToolPart {
-  const { providerExecuted: _native, ...clientPart } = part;
-  if (clientPart.state !== "output-available") return clientPart;
-  const { errorText: _nativeError, nativeServerToolError: _failed, ...clientResult } = clientPart;
-  return { ...clientResult, output: stripEncryptedContent(clientResult.output) };
+  const read: MuxToolPart &
+    Partial<Record<"errorText" | "nativeServerToolError" | "output", unknown>> = part;
+  const {
+    providerExecuted: _native,
+    errorText: _nativeError,
+    nativeServerToolError: _failed,
+    ...clientPart
+  } = read;
+  // Bound before the return: an open call's form keeps that undefined `output`, which the
+  // return's excess-property check would reject on the pending member.
+  const client = { ...clientPart, output: stripEncryptedContent(clientPart.output) };
+  return client;
 }
 
 /**

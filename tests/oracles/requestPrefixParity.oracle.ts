@@ -148,7 +148,8 @@
  * answers, fails, is deferred past a parallel client call, or returns an untitled result),
  * thinking signed, unsigned and redacted, text before and after calls, MCP Apps context that a view
  * opens, updates or closes before any turn (a resume and a retry included), a line or half the
- * context budget each (two blocks of exactly 64 KB in all, or one byte more), and each way a turn
+ * context budget each (two blocks of exactly 64 KB in all, or one byte more) or one byte past the
+ * whole budget each, and each way a turn
  * ends: an answer, a Stop (in the answer, or while one of the last tool step's calls runs, after
  * the ones before it returned), a provider 500, 529 or 400; the next turn is a new message or a
  * resume (of an answer too). Thinking goes off at the final wake, or for the last turn and back
@@ -306,6 +307,7 @@ import {
   thinkingBackOnFrom,
   thinksAlone,
   trimsContext,
+  utf8Bytes,
   turnToolNames,
   turnsThinkingOff,
   type ChatHistory,
@@ -381,8 +383,8 @@ const CLASS_LIMITS =
   "Decided limit D2 (limitOpenDeferredSearch, requestPrefixParityModel.ts): a turn that ends while a deferred native web search is open (a provider error on the request after its step, or a Stop before its result) sent the open server_tool_use, which the rebuild drops, because any content after the tool results while it is open is a 400.";
 /** Where a resume's new MCP Apps context block goes beside its [CONTINUE]: an allowed set. */
 const Q10A = `${DECISION_R7} (Q10a, Option C): at a resume, a new MCP Apps context block may go before or after the request-only [CONTINUE] the resume adds (addInterruptedSentinel's sentinel, or AgentSession's row, which no request sent before); the oracle accepts either order (startOrders), and every later request, a retry of that resume included, owes the order the resume sent.`;
-const EXCEPTIONS = `Exceptions, each one applied in requestPrefixParityModel.ts to the owed side alone so a rebuild that keeps what it excepts still fails. A request with thinking off on a model that binds thinking to its prefix replays no thinking of history (thinkingTurnedOff, a predicate over the owed entries: messagePipeline.ts's anthropicThinkingReplay picks "strip" for it, #5086; ${DECISION_Q}, Q3 a), and the request that turns it back on replays that thinking again ("adaptive" keeps every block), so its rebuild repeats the last request that ran with thinking on, not the off one, then owes what each turn added since as L3 owes it (thinkingBackOnFrom; ${DECISION_R7}, Q3a extension, round 8). It is generated as a final wake that turns thinking off after Anthropic turns that thought, or as a last turn with thinking off that the final wake turns back on, on Claude Sonnet 5.5, which binds and offers off; where a reply thinks alone, the request with thinking off drops its row or message, so the rows around it meet as after an empty reply (each keeps its blocks, decision 5) and no [CONTINUE] follows a partial row of thinking alone, neither at a resume with thinking off nor where an earlier resume sent one (thinkingOffForm; ${DECISION_R7}, F8c: a reply of which the thinking-off request sends nothing counts as an empty reply in that request; class 5 covers the rows that meet; no \`[CONTINUE]\` follows (the row is gone)). AgentSession builds every request from a 413 "request too large" until a turn completes with dropToolMedia (toolMediaRetryInput), which sends each tool attachment of the history as an omission note (toolMediaDroppedAt: extractToolMediaAsUserMessagesFromModelMessages; ${DECISION_Q}, Q3 b): the images of a tool-media row become one note after its "[Attached N ...]" text, a block of its own that a user text after them does not join (decision 5), a tool result's images one note at its end, and the user's own images stay. Every later rebuild owes the same notes for the media of the turns before the newest such turn, and the media of that turn and later ones as they went out. A request that adds an MCP Apps context block while the blocks it would send before it total more than 64 KB, counted from the newest block that trimmed, sends none of them (trimsContext, contextTrimmedAt: placeRequestContext's run; ${DECISION_R7}, context cap, Option A: ${CONTEXT_CAP_RULE} That request is a stated exception to L1 and L3; a request that adds no block, or whose earlier blocks total 64 KB or less, drops nothing). Every later rebuild owes the blocks from that one on. It is generated with context texts of half the budget (AppContextSize): two blocks of exactly 64 KB in all, which a third block keeps, or one byte more, which a third block drops.`;
-const NOT_GENERATED = `Not generated: a web search result block without the fields the Anthropic provider's replay schema requires (decision D3; such a result is stored as a client tool part, isReplayableWebSearchResult; real reach 0 of 215). A result with a null title, which the API rejects with a 400 (decision D3, widened 2026-12-09), is generated beside a client call (untitledSearch) and judged as ${DECISION_R7} (F2 in-turn, round 7) states: the in-turn step fails as on main, and the rebuild sends the search's client form; thinking after it in its step is not generated (the #5887 receipt turnReplayOffAfterServerTool writes then leaves the thinking of the rows up to it out of every later request, which no law states). Not generated: a thinking-strip receipt written within a turn (L2's exception), a thinking level that changes other than off at the final wake or for the last turn and back on at the final wake (a change between two levels with thinking on, thinking off on an Anthropic model that does not bind thinking to its prefix), provider-side compaction.`;
+const EXCEPTIONS = `Exceptions, each one applied in requestPrefixParityModel.ts to the owed side alone so a rebuild that keeps what it excepts still fails. A request with thinking off on a model that binds thinking to its prefix replays no thinking of history (thinkingTurnedOff, a predicate over the owed entries: messagePipeline.ts's anthropicThinkingReplay picks "strip" for it, #5086; ${DECISION_Q}, Q3 a), and the request that turns it back on replays that thinking again ("adaptive" keeps every block), so its rebuild repeats the last request that ran with thinking on, not the off one, then owes what each turn added since as L3 owes it (thinkingBackOnFrom; ${DECISION_R7}, Q3a extension, round 8). It is generated as a final wake that turns thinking off after Anthropic turns that thought, or as a last turn with thinking off that the final wake turns back on, on Claude Sonnet 5.5, which binds and offers off; where a reply thinks alone, the request with thinking off drops its row or message, so the rows around it meet as after an empty reply (each keeps its blocks, decision 5) and no [CONTINUE] follows a partial row of thinking alone, neither at a resume with thinking off nor where an earlier resume sent one (thinkingOffForm; ${DECISION_R7}, F8c: a reply of which the thinking-off request sends nothing counts as an empty reply in that request; class 5 covers the rows that meet; no \`[CONTINUE]\` follows (the row is gone)). AgentSession builds every request from a 413 "request too large" until a turn completes with dropToolMedia (toolMediaRetryInput), which sends each tool attachment of the history as an omission note (toolMediaDroppedAt: extractToolMediaAsUserMessagesFromModelMessages; ${DECISION_Q}, Q3 b): the images of a tool-media row become one note after its "[Attached N ...]" text, a block of its own that a user text after them does not join (decision 5), a tool result's images one note at its end, and the user's own images stay. Every later rebuild owes the same notes for the media of the turns before the newest such turn, and the media of that turn and later ones as they went out. A request that adds an MCP Apps context block while the blocks it would send before it total more than 64 KB, counted from the newest block that trimmed, sends none of them (trimsContext, contextTrimmedAt: placeRequestContext's run; ${DECISION_R7}, context cap, Option A: ${CONTEXT_CAP_RULE} That request is a stated exception to L1 and L3; a request that adds no block, or whose earlier blocks total 64 KB or less, drops nothing). Every later rebuild owes the blocks from that one on. It is generated with context texts of half the budget (AppContextSize): two blocks of exactly 64 KB in all, which a third block keeps, or one byte more, which a third block drops; and with texts one byte past the whole budget each, so the block after any one of them drops it.`;
+const NOT_GENERATED = `Not generated: a web search result block without the fields the Anthropic provider's replay schema requires (decision D3; such a result is stored as a client tool part, isReplayableWebSearchResult; real reach 0 of 215). A result with a null title, which the API rejects with a 400 (decision D3, widened 2026-12-09), is generated beside a client call (untitledSearch) and judged as ${DECISION_R7} (F2 in-turn, round 7) states: the in-turn step fails as on main, and the rebuild sends the search's client form; thinking after it in its step is not generated (the #5887 receipt turnReplayOffAfterServerTool writes then leaves the thinking of the rows up to it out of every later request, which no law states). Not generated: a thinking-strip receipt written within a turn (L2's exception), a thinking level that changes other than off at the final wake or for the last turn and back on at the final wake (a change between two levels with thinking on, thinking off on an Anthropic model that does not bind thinking to its prefix), provider-side compaction. Not generated: a request through Codex OAuth, whose store=false providerModelFactory forces into the model's provider options (injectModelOpenAIStore), and whose requests go to the Codex endpoint; the chats without server-side storage get store=false the way Settings' Zero Data Retention option passes it (buildProviderOptions), so the request bodies they judge carry the same \`store: false\`, but no history drives the Codex OAuth route itself.`;
 /** A view reopened with the newest block's text: it adds none. */
 const Q10B = `${DECISION_R7} (Q10b, Option A): a context equal to the newest block already sent adds nothing, after a view closes and reopens too. So a view that closed and reopened with the text of the newest block the conversation sent adds no block.`;
 
@@ -761,6 +763,13 @@ const STATES = {
   // The new block goes after the rows that went out, and the ones before it leave.
   "an MCP Apps context past the budget at a resume": (plan: Plan) =>
     plan.turns.some((turn) => turn.user == null && trimsContext(plan, turn.index)),
+  // One block alone past the budget: the next block sends none before it.
+  "an MCP Apps context past the budget after one block": (plan: Plan) =>
+    plan.turns.some(
+      (turn) =>
+        trimsContext(plan, turn.index) &&
+        contextRunBytes(plan, turn.index) === utf8Bytes(newestSentContext(plan, turn.index) ?? "")
+    ),
   // A block a resume sent after a row (MuxMetadata.mcpAppContext's `after`) leaves too.
   "an MCP Apps context past the budget after a block a resume added": (plan: Plan) =>
     plan.turns.some(
@@ -1732,6 +1741,22 @@ const CONSTRUCTED: readonly Construction[] = [
       chat(generated, {
         appContext: true,
         appContextSize: "overBudget",
+        turns: [turn({ view: "zoom3" }), turn({ view: "zoom4" }), turn({ view: "zoom3" })],
+      }),
+  },
+  {
+    // Each text alone is past the budget: zoom 4 sends no zoom 3 block, and zoom 3 again no zoom 4.
+    name: "an MCP Apps context past the budget after one block",
+    enters: [
+      "MCP Apps context",
+      "a changed MCP Apps context",
+      "an MCP Apps context past the budget",
+      "an MCP Apps context past the budget after one block",
+    ],
+    build: (generated) =>
+      chat(generated, {
+        appContext: true,
+        appContextSize: "aloneOverBudget",
         turns: [turn({ view: "zoom3" }), turn({ view: "zoom4" }), turn({ view: "zoom3" })],
       }),
   },
@@ -3527,6 +3552,16 @@ oracleProperty({
       corrupt: (trace) =>
         editSent(trace, 2, 0, (body) =>
           insertBeforeFirstUser(body, appContextText(3, "overBudget"))
+        ),
+    },
+    {
+      // A cap that waits for two blocks before it trims keeps the one block past the budget.
+      name: "the request after one block past the MCP Apps context budget keeps that block",
+      law: "the next request repeats the last one",
+      history: { constructed: "an MCP Apps context past the budget after one block" },
+      corrupt: (trace) =>
+        editSent(trace, 1, 0, (body) =>
+          insertBeforeFirstUser(body, appContextText(3, "aloneOverBudget"))
         ),
     },
     {
