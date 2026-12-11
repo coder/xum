@@ -266,7 +266,6 @@ export function isTokenBudgetActive(isEnabled: (id: ExperimentId) => boolean): b
   return isEnabled(EXPERIMENT_IDS.TOKEN_BUDGET) && isEnabled(EXPERIMENT_IDS.MEMORY);
 }
 
-/** The experiments `isEnabled` reports on, read once each into one set. */
 export function enabledExperimentSet(
   isEnabled: (id: ExperimentId) => boolean
 ): ReadonlySet<ExperimentId> {

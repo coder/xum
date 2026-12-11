@@ -431,11 +431,7 @@ export interface StreamMessageOptions {
    * nothing could honor is never persisted as a scheduled receipt.
    */
   contextBudgetRolloverAvailable?: boolean;
-  /**
-   * The context window's experiment set (AgentSession.windowExperimentSet): a global toggle
-   * reaches the request only at the next window, so the system prompt and the tool list stay
-   * the same within one. Absent (CLI, tests): the live flags.
-   */
+  /** The context window's experiment set. Absent: the live flags. */
   enabledExperiments?: ReadonlySet<ExperimentId>;
   /** Internal rollover admission contract; never serialized into send options/history. */
   requestAssemblySnapshot?: RequestAssemblySnapshot;
@@ -1835,9 +1831,8 @@ export class TurnRequestBuilder {
   }
 
   /**
-   * The turn's experiment set: the context window's (StreamMessageOptions.enabledExperiments),
-   * else the live flags. One set for the whole turn: a toggle while the turn is prepared must
-   * not split dependent flags, such as token budget and the memory it requires.
+   * One set for the whole turn: a toggle while the turn is prepared must not split dependent
+   * flags, such as token budget and the memory it requires.
    */
   private experimentsFor(opts: StreamMessageOptions): ReadonlySet<ExperimentId> {
     return (

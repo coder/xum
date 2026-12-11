@@ -67,10 +67,6 @@ export interface SessionContextHost {
     readonly systemMessageTokens: number | undefined;
     readonly providersConfig: ProvidersConfigMap | null;
   };
-  /**
-   * The session's experiment reader: its context window's set (AgentSession.windowExperimentSet),
-   * so a global toggle reaches context policy at the next window, as it reaches the request.
-   */
   isExperimentEnabled(id: ExperimentId): boolean;
   /** Full invalidation retains budget-clear → continuous-reset → usage-clear ordering. */
   transitionContextState(transition: "invalidate" | "clear-usage"): void;

@@ -329,8 +329,7 @@ export class AIService extends EventEmitter {
   /**
    * Build the session-segment memory context: the index snapshot advertised
    * in the memory tool description. The caller gates it on the Memory flag of
-   * its context window (AgentSession.windowExperimentSet), not the live flag:
-   * a toggle mid-window must not change the memory tool description.
+   * its context window.
    *
    * Callers (AgentSession) cache the result per model and recompute it only
    * on the first use of a model in a session segment, or at compaction

@@ -20,8 +20,7 @@ import { isErrnoWithCode } from "@/node/utils/fs";
  * meanwhile. The next request then had a different system prompt or tool list. Anthropic
  * rejected every replayed thinking block with a 400 ("The `system` prompt differs from the one
  * this block was created with"), the repair dropped all earlier thinking, and the prompt cache
- * missed. Seen live after each server upgrade: 20 to 30 workspaces per restart. The window's
- * experiment set is frozen and saved here for the same reason (AgentSession.windowExperimentSet).
+ * missed. Seen live after each server upgrade: 20 to 30 workspaces per restart.
  */
 export const MEMORY_CONTEXT_FILE_NAME = "memory-context.json";
 
@@ -51,11 +50,7 @@ const MemoryContextFileSchema = z.object({
   /** Id of the first history row of the window the contexts belong to. */
   windowKey: z.string().min(1),
   contexts: z.record(z.string(), CachedMemoryContextSchema),
-  /**
-   * The window's experiment set (AgentSession.windowExperimentSet). Absent in files written
-   * before it; an older build drops it on its next save, so a downgrade keeps working. A
-   * malformed value is ignored, never the whole file.
-   */
+  /** Absent in files from older builds, which drop it on their next save. */
   experiments: z.array(z.string()).optional().catch(undefined),
 });
 
@@ -63,7 +58,6 @@ type MemoryContextFile = z.infer<typeof MemoryContextFileSchema>;
 
 const KNOWN_EXPERIMENT_IDS: ReadonlySet<string> = new Set(Object.values(EXPERIMENT_IDS));
 
-/** The saved experiment set without ids this build does not know (a newer build's experiment). */
 function knownExperiments(
   ids: readonly string[] | undefined
 ): ReadonlySet<ExperimentId> | undefined {
@@ -135,8 +129,8 @@ export class MemoryContextStore {
   }
 
   /**
-   * The saved window key, contexts by model and experiment set (undefined when the file has
-   * none), or null when none is saved, the file is malformed, or discard() ran during the read.
+   * The saved window key, contexts by model and experiment set, or null when none is saved, the
+   * file is malformed, or discard() ran during the read.
    */
   async load(): Promise<{
     windowKey: string;

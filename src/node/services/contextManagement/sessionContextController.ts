@@ -256,7 +256,6 @@ export class SessionContextController {
     return this.continuous.observeContinuousCompactionAtStreamEnd(input.model, input.options);
   }
 
-  /** `isEnabled`: another window's experiments (a rollover's first request); default this one's. */
   isTokenBudgetActive(
     options?: SendMessageOptions,
     isEnabled: (id: ExperimentId) => boolean = (id) => this.host.isExperimentEnabled(id)

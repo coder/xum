@@ -424,14 +424,9 @@ describe("AgentSession token-budget lifecycle", () => {
     expect(h.requests).toHaveLength(1);
   });
 
-  // A global experiment toggle applies to a chat at its next context window. Anthropic ties each
-  // replayed thinking block to the system prompt and tool list, and Xum sends
-  // prefix_mismatch_behavior "drop_block": a mid-window toggle silently dropped every earlier
-  // block for the rest of the window (live: Token Budget off dropped 46 blocks).
   describe("experiment set per context window", () => {
     const tokenBudgetWindow = [EXPERIMENT_IDS.MEMORY, EXPERIMENT_IDS.TOKEN_BUDGET].sort();
 
-    /** The experiment set the session sent with a request: its context window's set. */
     function experimentsOf(request: Request): ExperimentId[] {
       return [...(request.enabledExperiments ?? [])].sort();
     }
@@ -2717,8 +2712,6 @@ describe("AgentSession token-budget lifecycle", () => {
     expect(h.requests[1].modelString).toBe("openai:gpt-4.1");
   });
 
-  // A Token Budget toggle applies at the next context window: the queued send of this window
-  // keeps the mode, so its pending handoff is the same as without the toggle.
   test.each([false, true])(
     "a pending handoff reaches the queued send of the same window (Token Budget toggled: %p)",
     async (toggled) => {

@@ -146,10 +146,8 @@ describe("MemoryContextStore", () => {
       fs.writeFile(filePath, JSON.stringify({ version: 1, windowKey: "w", contexts, experiments }));
     await fs.mkdir(path.dirname(filePath), { recursive: true });
 
-    // A newer build's experiment id is dropped; the known ones stay.
     await write([EXPERIMENT_IDS.MEMORY, "experiment-from-a-newer-build"]);
     expect((await store.load())?.experiments).toEqual(new Set([EXPERIMENT_IDS.MEMORY]));
-    // A malformed set is ignored, not the window's memory contexts with it.
     await write("not-a-list");
     const malformed = await store.load();
     expect(malformed?.experiments).toBeUndefined();

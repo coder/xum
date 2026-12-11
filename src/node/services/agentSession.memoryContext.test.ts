@@ -49,7 +49,6 @@ async function createSession(args: {
     aiServiceOverrides: {
       getWorkspaceMetadata: mock(() => Promise.resolve(Err("metadata unavailable"))),
       buildMemorySessionContext: args.buildMemorySessionContext,
-      // Memory on: the session builds a context only when its window's Memory flag is on.
       isExperimentEnabled: args.isExperimentEnabled ?? ((id) => id === EXPERIMENT_IDS.MEMORY),
     },
   });
@@ -211,8 +210,6 @@ describe("AgentSession memory context", () => {
     }
   });
 
-  // A Memory toggle mid-window changed the memory tool description, and Anthropic dropped the
-  // window's replayed thinking blocks. The gate change applies at the next window instead.
   test("applies a Memory gate change at the next window without losing model-specific caching", async () => {
     const { historyService, config, cleanup } = await createTestHistoryService();
     historyCleanup = cleanup;
