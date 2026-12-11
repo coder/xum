@@ -1,8 +1,11 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { spawnSync } from "node:child_process";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { Config, ProvidersConfigStore } from "@/node/config";
+import { LocalRuntime } from "@/node/runtime/LocalRuntime";
+import { ensureScratchDirForSpec, resolveScratchDirSpec } from "@/node/runtime/runtimeScratchDir";
 import {
   createRunConfig,
   prepareRunSessionRootOverride,
@@ -83,6 +86,41 @@ describe("prepareRunSessionRootOverride", () => {
       await fs.readFile(path.join(telemetryRoot, "sessions/workspace-1/session-usage.json"), "utf8")
     ).toBe("usage");
   });
+
+  // Terminal-Bench pins every run's session root, and `xum tool attach_file` saves media in
+  // $XUM_SCRATCH_DIR: an agent command is another process, so the exported path must reach the
+  // same folder from there.
+  test.skipIf(process.platform !== "linux")(
+    "agent commands can write into a pinned run's scratch dir",
+    async () => {
+      const telemetryRoot = path.join(tempDir, "telemetry-root");
+      const privateConfigRoot = path.join(tempDir, "private-config");
+      await fs.mkdir(privateConfigRoot);
+      await using preparedRoot = await prepareRunSessionRootOverride(
+        { XUM_RUN_SESSION_ROOT: telemetryRoot },
+        path.join(tempDir, "real-config")
+      );
+      const config = await createRunConfig(privateConfigRoot, preparedRoot);
+      const spec = await resolveScratchDirSpec({
+        runtimeConfig: { type: "local" },
+        workspaceId: "workspace-1",
+        sessionsDir: config.sessionsDir,
+        runtime: { getXumHome: () => config.rootDir },
+      });
+      const scratchDir = await ensureScratchDirForSpec(new LocalRuntime(tempDir), spec);
+
+      const command = spawnSync("sh", ["-c", 'echo hi > "$XUM_SCRATCH_DIR/note.txt"'], {
+        env: { ...process.env, XUM_SCRATCH_DIR: scratchDir },
+        encoding: "utf8",
+      });
+
+      expect(command.stderr).toBe("");
+      expect(command.status).toBe(0);
+      expect(
+        await fs.readFile(path.join(telemetryRoot, "sessions/workspace-1/scratch/note.txt"), "utf8")
+      ).toBe("hi\n");
+    }
+  );
 
   test("rejects symlinked credential files without overwriting their targets", async () => {
     const runRoot = path.join(tempDir, "run-session");

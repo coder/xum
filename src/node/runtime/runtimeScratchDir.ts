@@ -19,7 +19,8 @@ import { getWorkspaceScratchDir } from "./workspaceScratchDir";
 /**
  * Where a workspace's $XUM_SCRATCH_DIR lives, per runtime.
  *
- * - local/worktree: the host session dir (`~/.xum/sessions/<id>/scratch`, workspaceScratchDir.ts).
+ * - local/worktree: the host session dir (`~/.xum/sessions/<id>/scratch`, workspaceScratchDir.ts),
+ *   named so that agent commands reach it (sessionsDirForCommands).
  * - SSH and Coder: on the remote host, `<runtime.getXumHome()>/workspace-scratch/<id>`. Not
  *   `<home>/scratch/<id>`: on the host that dir is the scratch-chat workdir root, which startup
  *   sweeps as orphans, and SSH to the same machine (where ~/.mux can be the host's Xum home)
@@ -54,10 +55,14 @@ export async function resolveScratchDirSpec(params: {
   runtime: Pick<Runtime, "getXumHome">;
   /** Multi-project workspaces on remote runtimes span several hosts/containers: none. */
   multiProject?: boolean;
+  /** The sessions dir is the workspace's session files (phase 5). Absent: the Node layer. */
+  files?: SessionFiles;
 }): Promise<ScratchDirSpec> {
   const runtimeType = getRuntimeType(params.runtimeConfig);
   if (runtimeType === "local" || runtimeType === "worktree") {
-    return { kind: "host", dir: getWorkspaceScratchDir(params.sessionsDir, params.workspaceId) };
+    const files = params.files ?? nodeSessionFiles;
+    const sessionsDir = await sessionsDirForCommands(params.sessionsDir, files);
+    return { kind: "host", dir: getWorkspaceScratchDir(sessionsDir, params.workspaceId) };
   }
   if (params.multiProject === true) return { kind: "none" };
   switch (runtimeType) {
@@ -78,6 +83,21 @@ export async function resolveScratchDirSpec(params: {
     }
     default:
       return { kind: "none" };
+  }
+}
+
+/**
+ * The sessions dir as agent commands, which are other processes, can name it. A pinned `xum run`
+ * session root makes the sessions dir a link to /proc/self/fd/<n>/sessions (runSessionRoot.ts),
+ * which names the folder only inside Xum, so a link there is replaced by its real path. Links
+ * above it keep their spelling (~/.xum can link to ~/.mux). Unreadable: the path as given.
+ */
+async function sessionsDirForCommands(sessionsDir: string, files: SessionFiles): Promise<string> {
+  try {
+    const stat = await files.promises.lstat(sessionsDir);
+    return stat.isSymbolicLink() ? await files.promises.realpath(sessionsDir) : sessionsDir;
+  } catch {
+    return sessionsDir;
   }
 }
 

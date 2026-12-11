@@ -2448,7 +2448,7 @@ const SHAPES: readonly Shape[] = [
   {
     // {} and { a: null } differ in S; sent with every property, both are { a: null }.
     name: "unique items that differ only by an omitted nullable property",
-    enters: ["an optional property that admits null"],
+    enters: ["an optional property that admits null", "a lift that makes two unique items equal"],
     root: object([
       required("a", {
         kind: "array",
@@ -2854,7 +2854,7 @@ const CAMPAIGN_SHAPES: readonly Shape[] = [
     // The host keeps the null the lift writes for an omitted b (its schema accepts null), so
     // [{}, {b: null}] comes back as two equal items (seed 2024 of the round trip's campaign).
     name: "unique items that a kept null makes equal",
-    enters: ["an optional property that admits null"],
+    enters: ["an optional property that admits null", "a lift that makes two unique items equal"],
     paths: ["workflow"],
     root: object(
       (["a", "c"] as const).map((name) =>
@@ -3005,6 +3005,9 @@ const SOUND_STATES = [
   "a mcp schema",
   "a value accepted only through a propertyNames the MCP sanitizer drops",
   "a lift whose null a branch beside the properties rejects",
+  // Since #8563 took liftEqualsItems out of the model's null filter, only histories in this state
+  // show uniqueItems back in the workflow provider schema (the C2 decision undone).
+  "a lift that makes two unique items equal",
   "an optional property that admits null",
   "an optional property that rejects null",
   "an optional const",
