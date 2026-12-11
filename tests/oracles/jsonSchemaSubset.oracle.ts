@@ -1034,6 +1034,27 @@ const liftBreaksBranch = (plan: Pick<SchemaPlan, "path" | "schema">, value: Json
 const liftEqualsItems = (plan: Pick<SchemaPlan, "path" | "schema">, value: Json): boolean =>
   plan.path === "workflow" && nullsEqualItems(plan.schema, value, liftWorkflow);
 
+const NULL_ON_BRANCH_REQUIRED =
+  "a null sent on a name the object requires that only a branch declares";
+/**
+ * Whether a value sends null on a name that a node without properties requires and only its
+ * anyOf/oneOf branch declares, with exactly the keys that branch declares and none its strict
+ * objects drop: strict mode could send it as it is, unless the provider schema rejects the null.
+ */
+const nullOnBranchRequired = (plan: Pick<SchemaPlan, "schema">, value: Json): boolean =>
+  canonical(liftWorkflow(plan.schema, value)) === canonical(value) &&
+  someLiftedNode(plan.schema, value, (node, part) => {
+    if (!isRecord(part) || isRecord(node.properties)) return false;
+    const required = [...requiredNames(node)];
+    return branchesOf(node).some((branch) => {
+      const declared = isRecord(branch) && isRecord(branch.properties) ? branch.properties : {};
+      return (
+        sortedNames(Object.keys(part)) === sortedNames(Object.keys(declared)) &&
+        required.some((name) => part[name] === null && hasOwn(declared, name))
+      );
+    });
+  });
+
 /** What the host makes of v at a node of S: the host's lowering of the node's lift of v. */
 const hostRoundTrip = (node: Json, value: Json): Json =>
   lowerWorkflow(node, liftWorkflow(node, value));
@@ -2029,6 +2050,11 @@ function schemaStates(plan: SchemaPlan): string[] {
     states.add("a lift whose null a branch beside the properties rejects");
   if (plan.values.some((value) => liftEqualsItems(plan, value)))
     states.add("a lift that makes two unique items equal");
+  if (
+    plan.path === "workflow" &&
+    plan.candidates.some((value) => nullOnBranchRequired(plan, value))
+  )
+    states.add(NULL_ON_BRANCH_REQUIRED);
   for (const { schema, depth } of positions(plan.schema)) {
     if (!isRecord(schema)) continue;
     if (depth > 0 && isRecord(schema.properties) && branchesOf(schema).length > 0)
@@ -2054,6 +2080,7 @@ const SCHEMA_STATES = [
   "a value accepted only through a propertyNames the MCP sanitizer drops",
   "a lift whose null a branch beside the properties rejects",
   "a lift that makes two unique items equal",
+  NULL_ON_BRANCH_REQUIRED,
   "a composition beside properties below the root",
   "an optional prototype-named property",
   "an optional const",
@@ -2910,6 +2937,14 @@ const CAMPAIGN_SHAPES: readonly Shape[] = [
       }),
     ]),
   },
+  {
+    // c requires a, which only its anyOf branch declares: a null the model sends on a is no
+    // omission, so the provider schema must not admit it (seeds 7 and 61 of the faithful campaign).
+    name: "a name the object requires that only its anyOf branch declares",
+    enters: [NULL_ON_BRANCH_REQUIRED],
+    paths: ["workflow"],
+    root: object([required("c", leaf("requires a, which only its anyOf branch declares"))]),
+  },
 ];
 
 /** How many seeds after a base's own a constructed history tries to reach its named states. */
@@ -3061,6 +3096,7 @@ const FAITHFUL_STATES = [
   "an optional property that admits null",
   "an optional property that rejects null",
   "an optional prototype-named property",
+  NULL_ON_BRANCH_REQUIRED,
 ];
 
 /** The schema as the host's Ajv reads it: a property named __proto__ is not declared. */
