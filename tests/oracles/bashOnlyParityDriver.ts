@@ -676,8 +676,17 @@ async function openSession(
   return session;
 }
 
+/**
+ * Whether the run feeds the browser consumers: the consumer runs do; the wire run records only
+ * request bytes, which no browser code builds, so a browser fault cannot change its trace.
+ */
+function readsConsumers(session: Session): boolean {
+  return session.provider === "mock";
+}
+
 /** WorkspaceStore's "bridge-call" handler, then the render that follows it. */
 function applyLive(session: Session, event: BridgeCallEvent): void {
+  if (!readsConsumers(session)) return;
   guarded(session, () => {
     session.live.handleBridgeCall(event);
     render(session);
@@ -755,7 +764,9 @@ async function appendRow(session: Session, message: MuxMessage): Promise<void> {
   const result = await session.history.appendToHistory(session.workspaceId, sequenced);
   if (!result.success) throw new Error(result.error);
   session.nextSequence += 1;
-  session.live.handleMessage({ ...sequenced, type: "message" } as unknown as WorkspaceChatMessage);
+  if (readsConsumers(session)) {
+    session.live.handleMessage({ ...sequenced, type: "message" } as unknown as WorkspaceChatMessage);
+  }
 }
 
 async function readHistory(history: HistoryService, workspaceId: string): Promise<MuxMessage[]> {
@@ -926,6 +937,7 @@ async function runTurn(session: Session, plan: SessionPlan, turnIndex: number): 
       ) {
         writeFileSync(queue.moved, "");
       }
+      if (!readsConsumers(session)) return;
       guarded(session, () => {
         applyWorkspaceChatEventToAggregator(session.live, event as unknown as WorkspaceChatMessage);
         render(session);
@@ -1210,8 +1222,8 @@ function applyFullReplay(
 }
 
 /**
- * A reconnect: the live events delivered again, in order (handleBridgeCall's contract: a
- * reconnect can deliver one twice, so a call's start comes after its end), then a full replay
+ * A reconnect: the live events delivered again, newest first (handleBridgeCall's contract: a
+ * reconnect can deliver an event twice, and a call's start after its end), then a full replay
  * into the live aggregator, which holds the session's state.
  */
 async function reconnectCheckpoints(
@@ -1222,7 +1234,7 @@ async function reconnectCheckpoints(
   const records = session.mode === "bashOnly" ? await readBridgeCalls(session.sessionDir) : [];
   const bridged = bridgeCallsByBashCall(records);
   const ids = callIds(plan, session.mode, records);
-  for (const event of [...session.liveEvents]) applyLive(session, structuredClone(event));
+  for (const event of [...session.liveEvents].reverse()) applyLive(session, structuredClone(event));
   const redelivered = await readConsumers(session, plan, session.live, messages, bridged, ids);
   guarded(session, () => {
     applyFullReplay(session.live, messages, records);
