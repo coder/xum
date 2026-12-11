@@ -3,7 +3,11 @@ import * as fs from "fs/promises";
 import * as path from "path";
 import { createMuxMessage } from "@/common/types/message";
 import { bashCallKey } from "@/common/utils/tools/bridgeCalls";
-import { BRIDGE_CALL_LOG_FILE, BridgeCallLog, readBridgeCalls } from "./xumToolBridge/bridgeCallLog";
+import {
+  BRIDGE_CALL_LOG_FILE,
+  BridgeCallLog,
+  readBridgeCalls,
+} from "./xumToolBridge/bridgeCallLog";
 import { createTestHistoryService } from "./testHistoryService";
 
 // The `xum tool` calls of a bash call live in the side log (bash-only experiment); a truncation
