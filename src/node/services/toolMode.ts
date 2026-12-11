@@ -1,0 +1,94 @@
+/**
+ * Which tools a turn's model sees (design 12). Bash-only: bash and the provider's tools, with
+ * every other tool a `xum tool` command; flat: today's toolset; ptc: code_execution; none:
+ * XUM_DISABLE_AGENT_TOOLS sends no tools.
+ *
+ * The bash-only conditions guard bash-only alone: a turn that misses one runs as it would with
+ * the experiment off, so PTC keeps working on every runtime, with the sandbox and in plan agents.
+ */
+import type { Tool } from "ai";
+import type { RuntimeMode } from "@/common/types/runtime";
+
+export type ToolMode = "none" | "flat" | "bashOnly" | "ptc";
+
+/** What decides bash-only for any agent of a workspace. */
+export interface BashOnlyWorkspaceInput {
+  experimentEnabled: boolean;
+  platform: NodeJS.Platform;
+  runtimeType: RuntimeMode;
+  sideChat: boolean;
+  /** The macOS agent sandbox gives each bash call its own sandbox: one call cannot signal another's process. */
+  agentSandboxOn: boolean;
+  agentToolsDisabled: boolean;
+}
+
+/**
+ * Whether the workspace runs bash-only for an agent that can. Windows has no bridge, and other
+ * runtimes cannot reach the host's loopback listener or run its `xum`.
+ */
+export function isBashOnlyWorkspace(input: BashOnlyWorkspaceInput): boolean {
+  return (
+    input.experimentEnabled &&
+    input.platform !== "win32" &&
+    (input.runtimeType === "local" || input.runtimeType === "worktree") &&
+    !input.sideChat &&
+    !input.agentSandboxOn &&
+    !input.agentToolsDisabled
+  );
+}
+
+export interface ToolModeInput extends BashOnlyWorkspaceInput {
+  /** A plan-like agent's turn runs flat: propose_plan cannot be bridged. */
+  planLike: boolean;
+  /** The turn's effective tool policy keeps bash (compaction's disables every tool). */
+  bashAllowed: boolean;
+  ptcEnabled: boolean;
+}
+
+export function resolveToolMode(input: ToolModeInput): ToolMode {
+  if (input.agentToolsDisabled) return "none";
+  if (input.sideChat) return "flat";
+  if (isBashOnlyWorkspace(input) && !input.planLike && input.bashAllowed) return "bashOnly";
+  return input.ptcEnabled ? "ptc" : "flat";
+}
+
+/**
+ * Why a root chat of a bash-only workspace cannot run this agent, or null. Its tools block must
+ * not change between turns, so an agent that would run flat there is refused instead. Children
+ * run flat in their own workspace; a caller policy that removes bash (compaction) is not the
+ * agent's choice and runs flat too.
+ */
+export function bashOnlyAgentRefusal(input: {
+  agentId: string;
+  planLike: boolean;
+  /** The agent's own policy removes bash, which the caller's keeps. */
+  agentDisablesBash: boolean;
+}): string | null {
+  if (input.planLike) {
+    return `Bash-only mode has no plan mode: the ${input.agentId} agent cannot run in this chat. Switch to an agent that runs bash, or turn bash-only mode off in Settings > Experiments.`;
+  }
+  if (input.agentDisablesBash) {
+    return `The ${input.agentId} agent disables bash, the only tool in bash-only mode. Switch agents, or turn bash-only mode off in Settings > Experiments.`;
+  }
+  return null;
+}
+
+/**
+ * The tools a bash-only model calls itself; the bridge serves every other tool of the turn.
+ * Provider tools run at the provider; each computer action must be its own step the user can
+ * stop; a tool the policy requires needs a top-level result to end the turn (as in PTC).
+ */
+export function bashOnlyModelTools(
+  tools: Readonly<Record<string, Tool>>,
+  requiredPatterns: readonly RegExp[]
+): Record<string, Tool> {
+  return Object.fromEntries(
+    Object.entries(tools).filter(
+      ([name, tool]) =>
+        name === "bash" ||
+        name === "computer" ||
+        tool.type === "provider" ||
+        requiredPatterns.some((pattern) => pattern.test(name))
+    )
+  );
+}

@@ -1963,20 +1963,21 @@ describe("AIService.streamMessage compaction boundary slicing", () => {
     expect(xumEnv?.XUM_COSTS_USD).toBe(expected);
   });
 
-  // bash-only experiment: only with it on does bash get the `xum tool` bridge, whose requests
-  // resolve the tools the turn attempt sent and are keyed by the turn's assistant message.
+  // bash-only experiment: with it on, the model gets bash alone and the `xum tool` bridge serves
+  // the turn's whole toolset, keyed by the turn's assistant message.
   it.each([true, false])(
     "gives bash the xum tool bridge only with bash-only on (%s)",
     async (on) => {
       using xumHome = new DisposableTempDir("ai-service-xum-tool-bridge");
       const metadata = createLocalWorkspaceMetadata("xum-tool-bridge", xumHome.path);
-      const readTool = tool({
-        description: "read",
-        inputSchema: jsonSchema({ type: "object" }),
-        execute: () => Promise.resolve(""),
-      });
+      const localTool = (description: string) =>
+        tool({
+          description,
+          inputSchema: jsonSchema({ type: "object" }),
+          execute: () => Promise.resolve(""),
+        });
       const harness = createHarness(xumHome.path, metadata, {
-        allTools: { file_read: readTool },
+        allTools: { bash: localTool("bash"), file_read: localTool("read") },
         experimentsService: await experimentsServiceWith(
           xumHome.path,
           on ? [EXPERIMENT_IDS.BASH_ONLY] : []
@@ -2004,14 +2005,51 @@ describe("AIService.streamMessage compaction boundary slicing", () => {
       expect(result.success).toBe(true);
       const toolConfig = harness.getToolsForModelSpy.mock.calls[0]?.[1];
       expect(toolConfig?.xumToolBridge !== undefined).toBe(on);
+      expect(toolConfig?.bashVariant).toBe(on ? "bashOnly" : "flat");
       expect(turns.length).toBe(on ? 1 : 0);
+      const stream = harness.startStreamCalls[0];
+      expect(Object.keys(stream?.tools ?? {}).sort()).toEqual(
+        on ? ["bash"] : ["bash", "file_read"]
+      );
+      expect(stream?.initialMetadata?.toolMode).toBe(on ? "bashOnly" : undefined);
       if (on) {
         expect(turns[0].workspaceId).toBe(metadata.id);
         expect(turns[0].messageId).toBe(toolConfig?.hookTurn?.turnId ?? "");
-        expect(published.map((tools) => Object.keys(tools))).toEqual([["file_read"]]);
+        expect(published.map((tools) => Object.keys(tools).sort())).toEqual([
+          ["bash", "file_read"],
+        ]);
       }
     }
   );
+
+  // A bash-only chat's tools block must not change between turns: an agent that would run flat
+  // there is refused, with an error that names it.
+  it("refuses a plan agent in a bash-only root chat", async () => {
+    using xumHome = new DisposableTempDir("ai-service-bash-only-plan");
+    const metadata = createLocalWorkspaceMetadata("bash-only-plan", xumHome.path);
+    const harness = createHarness(xumHome.path, metadata, {
+      experimentsService: await experimentsServiceWith(xumHome.path, [EXPERIMENT_IDS.BASH_ONLY]),
+    });
+    const resolved = resolvedAgentResultFor(metadata);
+    if (!resolved.success) throw new Error("Expected resolved agent");
+    resolved.data.effectiveAgentId = "planner";
+    resolved.data.agentIsPlanLike = true;
+    spyOn(agentResolution, "resolveAgentForStream").mockResolvedValue(resolved);
+    const errors: unknown[] = [];
+    harness.service.on("error", (event) => errors.push(event));
+
+    const result = await harness.service.streamMessage({
+      messages: [createMuxMessage("user", "user", "hello")],
+      workspaceId: metadata.id,
+      modelString: KNOWN_MODELS.SONNET.id,
+      thinkingLevel: "off",
+      agentId: "planner",
+    });
+
+    expect(result.success).toBe(false);
+    expect(harness.startStreamCalls).toHaveLength(0);
+    expect(JSON.stringify(errors)).toContain("Bash-only mode has no plan mode: the planner agent");
+  });
 
   describe("startup transport failures (#4438)", () => {
     const transportError = () => new RuntimeError("ssh: Connection refused", "network");

@@ -72,7 +72,6 @@ import {
   getForcedXaiSearchToolNames,
   getToolsForModel,
   supportsAnthropicToolSearch,
-  type BashVariant,
   type MCPPromptRuntime,
   type ToolConfiguration,
 } from "@/common/utils/tools/tools";
@@ -288,6 +287,15 @@ import { applyToolPolicyAndExperiments, captureMcpToolTelemetry } from "./toolAs
 
 import { applyCapabilityGrants } from "@/common/utils/tools/capabilityGrants";
 import { isAgentToolsDisabled } from "@/node/utils/agentToolsDisabled";
+import { agentSandboxApplies } from "@/node/runtime/sandbox/agentSandboxTargets";
+import {
+  bashOnlyAgentRefusal,
+  bashOnlyModelTools,
+  isBashOnlyWorkspace,
+  resolveToolMode,
+  type BashOnlyWorkspaceInput,
+  type ToolMode,
+} from "./toolMode";
 
 const STREAM_STARTUP_DIAGNOSTIC_THRESHOLD_MS = 1_000;
 
@@ -301,19 +309,6 @@ function mcpServerMapsEqual(a: MCPServerMap | undefined, b: MCPServerMap | undef
   return aKeys.every(
     (key, index) => key === bKeys[index] && JSON.stringify(a[key]) === JSON.stringify(b[key])
   );
-}
-
-/**
- * The bash tool of a turn. Bash-only bash is forced on only for tests, with the bash-only
- * experiment and XUM_TEST_BASH_ONLY_BASH=1 together, until the bash-only tool mode selects it.
- */
-export function resolveBashVariant(
-  isExperimentEnabled: (id: ExperimentId) => boolean,
-  env: Readonly<Record<string, string | undefined>>
-): BashVariant {
-  return isExperimentEnabled(EXPERIMENT_IDS.BASH_ONLY) && env.XUM_TEST_BASH_ONLY_BASH === "1"
-    ? "bashOnly"
-    : "flat";
 }
 
 export function resolveMuxProjectRootForHostFs(
@@ -353,7 +348,11 @@ export function resolveXumToolScope(
 import type { PostCompactionAttachment } from "@/common/types/attachment";
 import type { BridgeCallEvent, ErrorEvent } from "@/common/types/stream";
 import type { ActiveStreamInfo } from "@/node/services/turnEngine/types";
-import { applyToolPolicyToNames, type ToolPolicy } from "@/common/utils/tools/toolPolicy";
+import {
+  applyToolPolicyToNames,
+  buildRequiredToolPatterns,
+  type ToolPolicy,
+} from "@/common/utils/tools/toolPolicy";
 import type { FileState } from "@/node/services/agentSession";
 import type { ActiveTurnThinkingOverride } from "@/node/services/thinkingOverride";
 import type { WorkspaceGoalService } from "@/node/services/workspaceGoalService";
@@ -1140,21 +1139,14 @@ type AttemptXumToolBridge = Omit<TurnBridge, "bash"> & {
 
 const NO_XUM_TOOL_BRIDGE: AttemptXumToolBridge = { bash: undefined, publishTools: () => undefined };
 
-/**
- * The `xum tool` bridge of a turn attempt's bash calls: with the bash-only experiment on a local
- * or worktree runtime only. Other runtimes cannot reach a host loopback listener or run the
- * host's `xum`; Windows bash needs PATH translation that the shim does not do yet.
- */
+/** The `xum tool` bridge of a turn attempt's bash calls: bash-only turns only (toolMode.ts). */
 function xumToolBridgeOpener(
   bridge: TurnRequestBuilderBindings["xumToolBridge"],
-  experimentEnabled: boolean,
-  runtimeType: ReturnType<typeof getRuntimeType>
+  toolMode: ToolMode
 ): (turn: XumToolBridgeTurn) => AttemptXumToolBridge {
-  const usable =
-    experimentEnabled &&
-    (runtimeType === "local" || runtimeType === "worktree") &&
-    process.platform !== "win32";
-  return usable && bridge !== undefined ? (turn) => bridge.forTurn(turn) : () => NO_XUM_TOOL_BRIDGE;
+  return toolMode === "bashOnly" && bridge !== undefined
+    ? (turn) => bridge.forTurn(turn)
+    : () => NO_XUM_TOOL_BRIDGE;
 }
 
 /**
@@ -2524,6 +2516,41 @@ export class TurnRequestBuilder {
       effectiveAgentId === "compact" ||
       muxMetadata?.type === "compaction-request" ||
       latestUserMessage?.metadata?.muxMetadata?.type === "compaction-request";
+    const bashOnlyWorkspaceInput: BashOnlyWorkspaceInput = {
+      experimentEnabled: isExperimentEnabled(EXPERIMENT_IDS.BASH_ONLY),
+      platform: process.platform,
+      runtimeType: getRuntimeType(metadata.runtimeConfig),
+      sideChat: isSideChat,
+      agentSandboxOn: agentSandboxApplies(runtime, { cwd: workspacePath }),
+      agentToolsDisabled: isAgentToolsDisabled(),
+    };
+    const bashAllowed = applyToolPolicyToNames(["bash"], effectiveToolPolicy).length > 0;
+    const toolMode = resolveToolMode({
+      ...bashOnlyWorkspaceInput,
+      planLike: agentIsPlanLike,
+      bashAllowed,
+      ptcEnabled: experiments.programmaticToolCalling,
+    });
+    const bashOnlyRefusal =
+      isBashOnlyWorkspace(bashOnlyWorkspaceInput) && !isSubagentWorkspace
+        ? bashOnlyAgentRefusal({
+            agentId: effectiveAgentId,
+            planLike: agentIsPlanLike,
+            agentDisablesBash:
+              !bashAllowed && applyToolPolicyToNames(["bash"], toolPolicy).length > 0,
+          })
+        : null;
+    if (bashOnlyRefusal != null) {
+      const errorEvent = createErrorEvent(workspaceId, {
+        messageId: createAssistantMessageId(),
+        error: bashOnlyRefusal,
+        errorType: "agent_resolution",
+        acpPromptId,
+      });
+      if (!context.admissionOnly) this.dependencies.emit("error", errorEvent);
+      onPreStartError?.(errorEvent);
+      return { type: "finished", result: Err({ type: "unknown", raw: bashOnlyRefusal }) };
+    }
     // Before any request is sent: compaction prompts never extend the chat's prefix, and
     // the baseline must clear even when the compaction model is not on an Anthropic route.
     if (isCompactionRequest) promptCacheScope.markCompaction();
@@ -2768,8 +2795,7 @@ export class TurnRequestBuilder {
     const runtimeType = getRuntimeType(metadata.runtimeConfig);
     const openXumToolBridge = xumToolBridgeOpener(
       this.dependencies.bindings.xumToolBridge,
-      isExperimentEnabled(EXPERIMENT_IDS.BASH_ONLY),
-      runtimeType
+      toolMode
     );
     // The scratch dir lives where commands run: the host session dir for local/worktree, the
     // remote host or container otherwise (runtimeScratchDir.ts). Undefined leaves
@@ -2997,8 +3023,14 @@ export class TurnRequestBuilder {
     // is assigned only after policy filtering builds the deferred catalog
     // (see prepareToolSearch below). Without MCP tools there is nothing to
     // defer, so the feature stays fully inactive.
+    // Bash-only: the bridge serves every MCP tool, and the model's tools block holds no catalog.
     const toolSearchRuntime: ToolSearchRuntime | undefined =
-      !isSideChat && toolSearchEnabled && Object.keys(mcpTools ?? {}).length > 0 ? {} : undefined;
+      !isSideChat &&
+      toolMode !== "bashOnly" &&
+      toolSearchEnabled &&
+      Object.keys(mcpTools ?? {}).length > 0
+        ? {}
+        : undefined;
 
     const createTempDirForStreamStartedAt = this.hostClock.nowMs();
     const runtimeTempDir = await this.dependencies.streamManager.createTempDirForStream(
@@ -3375,7 +3407,7 @@ export class TurnRequestBuilder {
       memoryAccess,
       memoryScopes: resolveMemoryScopes(tokenBudgetEnabled),
       contextBudgetRolloverAvailable,
-      bashVariant: resolveBashVariant(isExperimentEnabled, process.env),
+      bashVariant: toolMode === "bashOnly" ? "bashOnly" : "flat",
       // Experiments for inheritance to subagents and workflow tool gating.
       experiments: {
         ...experiments,
@@ -3416,7 +3448,7 @@ export class TurnRequestBuilder {
       hooks: deriveToolHookConfig(toolsForModelConfig) ?? undefined,
       sandbox: fileToolSandboxContext(toolsForModelConfig),
     });
-    const ptcEnabled = !isSideChat && experiments.programmaticToolCalling;
+    const ptcEnabled = toolMode === "ptc";
     const mcpWarningSection = mcpStats
       ? formatMcpWarningSection(mcpStats.failedServerCount, mcpStats.failedServerNames)
       : undefined;
@@ -3558,10 +3590,11 @@ export class TurnRequestBuilder {
           switchableAgentToolPolicies: switchableAgents?.map((agent) => agent.toolPolicy),
           callerToolPolicy: toolPolicy,
           activeAgentId: effectiveAgentId,
-          // Side chats expose granted reads directly, not an executable PTC/RLM bridge.
-          experiments: isSideChat
-            ? { ...experiments, programmaticToolCalling: false, rlm: false }
-            : experiments,
+          // Side chats expose granted reads directly, not an executable PTC/RLM bridge, and
+          // bash-only reaches its tools through `xum tool`.
+          experiments: ptcEnabled
+            ? experiments
+            : { ...experiments, programmaticToolCalling: false, rlm: false },
           emitNestedToolEvent: emitNestedPtcToolEvent,
           sandbox: {
             workspaceId,
@@ -3577,6 +3610,18 @@ export class TurnRequestBuilder {
         // XUM_DISABLE_AGENT_TOOLS: drop every tool here, so tool search, the system prompt and the
         // context budgets all see the toolless request that StreamManager sends.
         if (isAgentToolsDisabled()) attemptTools = {};
+        // Bash-only: the bridge serves the turn's whole toolset; the model sees what it calls itself.
+        const bridgeTools = attemptTools;
+        if (toolMode === "bashOnly") {
+          attemptTools = bashOnlyModelTools(
+            attemptTools,
+            buildRequiredToolPatterns(
+              switchableAgents?.flatMap((agent) => agent.toolPolicy) ?? effectiveToolPolicy
+            )
+          );
+        }
+        // What the agent can call, which the system prompt and the turn-end checks describe.
+        const callableTools = () => (toolMode === "bashOnly" ? bridgeTools : attemptTools);
         const ptcActive = ptcRanForTools(ptcEnabled, attemptTools);
 
         // Same predicate and model as the tools cache breakpoint
@@ -3632,7 +3677,7 @@ export class TurnRequestBuilder {
           }
         }
 
-        const attemptToolset = systemPromptToolsetOf(attemptTools, effectiveToolPolicy);
+        const attemptToolset = systemPromptToolsetOf(callableTools(), effectiveToolPolicy);
         const canReuseSystemContext =
           options.reusePrePolicySystemContext &&
           sameSystemPromptToolset(attemptToolset, prePolicyToolset);
@@ -3682,7 +3727,7 @@ export class TurnRequestBuilder {
           // describing a removed memory tool.
           assembleCtx.systemMessage = removeMemoryGuidance(
             assembleCtx.systemMessage,
-            attemptTools.memory !== undefined
+            callableTools().memory !== undefined
           );
           assembleCtx.systemMessage = this.followStatusUpdateAfterMiddleware(
             workspaceId,
@@ -3690,7 +3735,7 @@ export class TurnRequestBuilder {
             assembleCtx.systemMessage,
             {
               prompted: attemptToolset.statusUpdateToolAvailable,
-              present: attemptTools.status_update !== undefined,
+              present: callableTools().status_update !== undefined,
             }
           );
           if (assembleCtx.systemMessage !== attemptSystem) {
@@ -3712,10 +3757,10 @@ export class TurnRequestBuilder {
             : applyCapabilityGrants(attemptTools, capabilityGrants);
         }
         this.followArtifactToolAfterAssembly(workspaceId, assistantMessageId, {
-          tools: attemptTools,
+          tools: callableTools(),
           ptcEnabled,
         });
-        turnBridge.publishTools(attemptTools);
+        turnBridge.publishTools(bridgeTools);
 
         // The window section goes last, resolved from the rows being sent, so start() can
         // re-render it without rerunning assembly middleware or tool construction.
@@ -3940,6 +3985,8 @@ export class TurnRequestBuilder {
           systemMessageTokens: sent.tokens,
           tools: attemptTools,
           engineTools: attemptPayload.tools ?? attemptTools,
+          /** Bash-only: what `xum tool` serves (the model's tools are only bash and the unbridged). */
+          bridgedTools: toolMode === "bashOnly" ? bridgeTools : undefined,
           toolNamesForSentinel,
           forcedFirstStepToolNames,
           providerOptions: preparedAttempt.providerOptions,
@@ -4519,6 +4566,7 @@ export class TurnRequestBuilder {
           // Record time: wall clock until #7282 moves its consumers to HostClock.
           timestamp: nodeClock.nowMs(),
           agentId: effectiveAgentId,
+          ...(toolMode === "bashOnly" ? { toolMode } : {}),
           // Where this request sent the volatile system tail, so the next rebuild repeats it.
           ...systemRecordsMetadata(streamSystemRecords),
           ...toolMediaDroppedMetadata(dropToolMedia),
