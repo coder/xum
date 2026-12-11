@@ -19,7 +19,8 @@ import { getWorkspaceScratchDir } from "./workspaceScratchDir";
 /**
  * Where a workspace's $XUM_SCRATCH_DIR lives, per runtime.
  *
- * - local/worktree: the host session dir (`~/.xum/sessions/<id>/scratch`, workspaceScratchDir.ts).
+ * - local/worktree: the host session dir (`~/.xum/sessions/<id>/scratch`, workspaceScratchDir.ts),
+ *   by its real path (realSessionsDir).
  * - SSH and Coder: on the remote host, `<runtime.getXumHome()>/workspace-scratch/<id>`. Not
  *   `<home>/scratch/<id>`: on the host that dir is the scratch-chat workdir root, which startup
  *   sweeps as orphans, and SSH to the same machine (where ~/.mux can be the host's Xum home)
@@ -57,7 +58,8 @@ export async function resolveScratchDirSpec(params: {
 }): Promise<ScratchDirSpec> {
   const runtimeType = getRuntimeType(params.runtimeConfig);
   if (runtimeType === "local" || runtimeType === "worktree") {
-    return { kind: "host", dir: getWorkspaceScratchDir(params.sessionsDir, params.workspaceId) };
+    const sessionsDir = await realSessionsDir(params.sessionsDir);
+    return { kind: "host", dir: getWorkspaceScratchDir(sessionsDir, params.workspaceId) };
   }
   if (params.multiProject === true) return { kind: "none" };
   switch (runtimeType) {
@@ -78,6 +80,20 @@ export async function resolveScratchDirSpec(params: {
     }
     default:
       return { kind: "none" };
+  }
+}
+
+/**
+ * The sessions dir by its real path, because agent commands are other processes: a pinned
+ * `xum run` session root links the sessions dir to /proc/self/fd/<n>/sessions (runSessionRoot.ts),
+ * which names the folder only inside Xum, so commands could not reach $XUM_SCRATCH_DIR. When the
+ * dir cannot be resolved, the path as given, as before.
+ */
+async function realSessionsDir(sessionsDir: string): Promise<string> {
+  try {
+    return await nodeHostFiles.promises.realpath(sessionsDir);
+  } catch {
+    return sessionsDir;
   }
 }
 
