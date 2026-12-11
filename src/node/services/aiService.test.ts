@@ -2177,17 +2177,30 @@ describe("AIService.streamMessage compaction boundary slicing", () => {
   );
 
   // A bash-only chat's tools block must not change between turns: an agent that would run flat
-  // there is refused, with an error that names it.
-  it("refuses a plan agent in a bash-only root chat", async () => {
-    using xumHome = new DisposableTempDir("ai-service-bash-only-plan");
-    const metadata = createLocalWorkspaceMetadata("bash-only-plan", xumHome.path);
+  // there is refused, with an error that names it. The desktop agent adds the desktop tools,
+  // which the bridge does not serve.
+  it.each([
+    { agentId: "planner", planLike: true, adds: [], error: "has no plan mode: the planner agent" },
+    {
+      agentId: "desktop",
+      planLike: false,
+      adds: ["desktop_click"],
+      error: "runs the desktop tools only in a sub-agent: the desktop agent",
+    },
+  ])("refuses the $agentId agent in a bash-only root chat", async (row) => {
+    using xumHome = new DisposableTempDir("ai-service-bash-only-flat-agent");
+    const metadata = createLocalWorkspaceMetadata("bash-only-flat-agent", xumHome.path);
     const harness = createHarness(xumHome.path, metadata, {
       experimentsService: await experimentsServiceWith(xumHome.path, [EXPERIMENT_IDS.BASH_ONLY]),
     });
     const resolved = resolvedAgentResultFor(metadata);
     if (!resolved.success) throw new Error("Expected resolved agent");
-    resolved.data.effectiveAgentId = "planner";
-    resolved.data.agentIsPlanLike = true;
+    resolved.data.effectiveAgentId = row.agentId;
+    resolved.data.agentIsPlanLike = row.planLike;
+    resolved.data.agentInheritanceChain = [
+      { id: row.agentId, scope: "built-in", tools: { add: row.adds } },
+      ...resolved.data.agentInheritanceChain,
+    ];
     spyOn(agentResolution, "resolveAgentForStream").mockResolvedValue(resolved);
     const errors: unknown[] = [];
     harness.service.on("error", (event) => errors.push(event));
@@ -2197,12 +2210,12 @@ describe("AIService.streamMessage compaction boundary slicing", () => {
       workspaceId: metadata.id,
       modelString: KNOWN_MODELS.SONNET.id,
       thinkingLevel: "off",
-      agentId: "planner",
+      agentId: row.agentId,
     });
 
     expect(result.success).toBe(false);
     expect(harness.startStreamCalls).toHaveLength(0);
-    expect(JSON.stringify(errors)).toContain("Bash-only mode has no plan mode: the planner agent");
+    expect(JSON.stringify(errors)).toContain(`Bash-only mode ${row.error}`);
   });
 
   describe("startup transport failures (#4438)", () => {

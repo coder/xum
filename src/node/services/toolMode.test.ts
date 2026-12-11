@@ -4,7 +4,9 @@ import { z } from "zod";
 import type { ToolPolicy } from "@/common/utils/tools/toolPolicy";
 import {
   bashOnlyAgentRefusal,
+  bashOnlyAgentTraits,
   bashOnlyModelTools,
+  bashOnlySpawnRefusal,
   resolveToolMode,
   resolveTurnToolMode,
   splitBashOnlyTools,
@@ -19,6 +21,7 @@ const bashOnlyTurn: ToolModeInput = {
   agentSandboxOn: false,
   agentToolsDisabled: false,
   planLike: false,
+  desktop: false,
   bashAllowed: true,
   ptcEnabled: false,
 };
@@ -43,6 +46,7 @@ describe("resolveToolMode", () => {
       { runtimeType: "devcontainer" },
       { agentSandboxOn: true },
       { planLike: true },
+      { desktop: true },
       { bashAllowed: false },
     ];
     for (const miss of misses) {
@@ -60,16 +64,37 @@ describe("resolveToolMode", () => {
 });
 
 describe("bashOnlyAgentRefusal", () => {
-  it("refuses plan-like agents and agents that disable bash, naming the agent", () => {
+  const traits = { planLike: false, desktop: false, agentDisablesBash: false };
+  it("refuses plan-like and desktop agents and agents that disable bash, naming the agent", () => {
+    expect(bashOnlyAgentRefusal({ ...traits, agentId: "plan", planLike: true })).toContain(
+      "plan agent"
+    );
+    expect(bashOnlyAgentRefusal({ ...traits, agentId: "desktop", desktop: true })).toContain(
+      "desktop agent"
+    );
     expect(
-      bashOnlyAgentRefusal({ agentId: "plan", planLike: true, agentDisablesBash: false })
-    ).toContain("plan agent");
-    expect(
-      bashOnlyAgentRefusal({ agentId: "reviewer", planLike: false, agentDisablesBash: true })
+      bashOnlyAgentRefusal({ ...traits, agentId: "reviewer", agentDisablesBash: true })
     ).toContain("reviewer agent");
-    expect(
-      bashOnlyAgentRefusal({ agentId: "exec", planLike: false, agentDisablesBash: false })
-    ).toBeNull();
+    expect(bashOnlyAgentRefusal({ ...traits, agentId: "exec" })).toBeNull();
+  });
+});
+
+// The built-in chains, child first: desktop names its tools, exec adds them only through `.*`.
+const execAgent = { tools: { add: [".*"], remove: ["propose_plan"] } };
+const desktopAgent = {
+  tools: { add: ["desktop_screenshot", "desktop_click"], remove: ["task"] },
+};
+
+describe("bashOnlyAgentTraits", () => {
+  it("marks an agent that adds a desktop tool by name, through its base too", () => {
+    expect(bashOnlyAgentTraits([desktopAgent, execAgent], true).desktop).toBe(true);
+    expect(bashOnlyAgentTraits([{}, desktopAgent, execAgent], false).desktop).toBe(true);
+    expect(bashOnlyAgentTraits([execAgent], false).desktop).toBe(false);
+  });
+
+  it("lets a bash-only turn spawn a desktop child, which runs flat in its own workspace", () => {
+    expect(bashOnlySpawnRefusal("desktop", [desktopAgent, execAgent])).toBeNull();
+    expect(bashOnlySpawnRefusal("exec", [execAgent])).toBeNull();
   });
 });
 
@@ -105,6 +130,7 @@ describe("resolveTurnToolMode", () => {
       workspace: bashOnlyTurn,
       agentId: "reviewer",
       planLike: false,
+      desktop: false,
       isSubagentWorkspace: false,
       effectiveToolPolicy: undefined,
       callerToolPolicy: undefined,
@@ -143,6 +169,14 @@ describe("resolveTurnToolMode", () => {
     expect(child.toolMode).toBe("flat");
     expect(child.refusal).toBeNull();
     expect(turn({ planLike: true }).refusal).toContain("no plan mode");
+  });
+
+  // Each desktop action stays its own step the user can stop, as with computer.
+  it("lets a desktop child run flat, and refuses it in a root chat", () => {
+    const child = turn({ agentId: "desktop", desktop: true, isSubagentWorkspace: true });
+    expect(child.toolMode).toBe("flat");
+    expect(child.refusal).toBeNull();
+    expect(turn({ agentId: "desktop", desktop: true }).refusal).toContain("desktop agent");
   });
 });
 

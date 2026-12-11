@@ -290,6 +290,7 @@ import { isAgentToolsDisabled } from "@/node/utils/agentToolsDisabled";
 import {
   bashOnlyWorkspaceInputOf,
   hasNoInteractiveUser,
+  isDesktopAgentChain,
   resolveTurnToolMode,
   splitBashOnlyTools,
   type ToolMode,
@@ -2533,6 +2534,7 @@ export class TurnRequestBuilder {
       }),
       agentId: effectiveAgentId,
       planLike: agentIsPlanLike,
+      desktop: isDesktopAgentChain(agentInheritanceChain),
       isSubagentWorkspace,
       effectiveToolPolicy,
       callerToolPolicy: toolPolicy,

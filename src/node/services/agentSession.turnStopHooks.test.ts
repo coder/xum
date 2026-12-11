@@ -1195,10 +1195,11 @@ describe("todo turn-end nudge", () => {
 
   // Bash-only: `xum tool status_update` has no part, so the status page check gets the turn's
   // side-log calls; a flat turn gets none.
-  test.each([
-    { name: "bash-only", toolMode: "bashOnly" as const, seen: [[], ["status_update"]] },
-    { name: "flat", toolMode: undefined, seen: [null, null] },
-  ])("the status page check of a $name turn reads its bridged calls", async (row) => {
+  const seenRows: Array<{ name: string; toolMode?: "bashOnly"; seen: Array<string[] | null> }> = [
+    { name: "bash-only", toolMode: "bashOnly", seen: [[], ["status_update"]] },
+    { name: "flat", seen: [null, null] },
+  ];
+  test.each(seenRows)("the status page check of a $name turn reads its bridged calls", async (row) => {
     const seen: Array<string[] | null> = [];
     const { h } = await setup({
       parts: () => [

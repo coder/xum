@@ -46,6 +46,16 @@ const NOT_BRIDGED: ReadonlySet<string> = new Set([
   // Each real mouse or keyboard action must be its own visible step the user can stop, and the
   // tool refuses a second action planned in the same model response; it stays a model tool.
   "computer",
+  // The desktop tools stay out with it: the desktop agent that adds them runs flat, so each of
+  // its actions is its own step.
+  "desktop_screenshot",
+  "desktop_move_mouse",
+  "desktop_click",
+  "desktop_double_click",
+  "desktop_drag",
+  "desktop_scroll",
+  "desktop_type",
+  "desktop_key_press",
 ]);
 
 /** Fields that background a call or wait on background work: a bridged call blocks instead. */

@@ -12,7 +12,10 @@ import type { WorkspaceMetadata } from "@/common/types/workspace";
 import { getRuntimeType } from "@/node/runtime/initHook";
 import { agentSandboxApplies } from "@/node/runtime/sandbox/agentSandboxTargets";
 import { isAgentToolsDisabled } from "@/node/utils/agentToolsDisabled";
-import { isPlanLikeInResolvedChain } from "@/common/utils/agentTools";
+import {
+  collectToolConfigsFromResolvedChain,
+  isPlanLikeInResolvedChain,
+} from "@/common/utils/agentTools";
 import {
   applyToolPolicyToNames,
   buildRequiredToolPatterns,
@@ -86,6 +89,8 @@ export function hasNoInteractiveUser(
 export interface ToolModeInput extends BashOnlyWorkspaceInput {
   /** A plan-like agent's turn runs flat: propose_plan cannot be bridged. */
   planLike: boolean;
+  /** A desktop agent's turn runs flat: the desktop tools are not bridged (see bashOnlyAgentTraits). */
+  desktop: boolean;
   /** The turn's effective tool policy keeps bash (compaction's disables every tool). */
   bashAllowed: boolean;
   ptcEnabled: boolean;
@@ -94,7 +99,9 @@ export interface ToolModeInput extends BashOnlyWorkspaceInput {
 export function resolveToolMode(input: ToolModeInput): ToolMode {
   if (input.agentToolsDisabled) return "none";
   if (input.sideChat) return "flat";
-  if (isBashOnlyWorkspace(input) && !input.planLike && input.bashAllowed) return "bashOnly";
+  if (isBashOnlyWorkspace(input) && !input.planLike && !input.desktop && input.bashAllowed) {
+    return "bashOnly";
+  }
   return input.ptcEnabled ? "ptc" : "flat";
 }
 
@@ -107,11 +114,15 @@ export function resolveToolMode(input: ToolModeInput): ToolMode {
 export function bashOnlyAgentRefusal(input: {
   agentId: string;
   planLike: boolean;
+  desktop: boolean;
   /** The agent's own policy removes bash, which the caller's keeps. */
   agentDisablesBash: boolean;
 }): string | null {
   if (input.planLike) {
     return `Bash-only mode has no plan mode: the ${input.agentId} agent cannot run in this chat. Switch to an agent that runs bash, or turn bash-only mode off in Settings > Experiments.`;
+  }
+  if (input.desktop) {
+    return `Bash-only mode runs the desktop tools only in a sub-agent: the ${input.agentId} agent cannot run in this chat. Spawn it as a task, switch agents, or turn bash-only mode off in Settings > Experiments.`;
   }
   if (input.agentDisablesBash) {
     return `The ${input.agentId} agent disables bash, the only tool in bash-only mode. Switch agents, or turn bash-only mode off in Settings > Experiments.`;
@@ -120,13 +131,23 @@ export function bashOnlyAgentRefusal(input: {
 }
 
 /**
- * What bash-only asks of an agent, from its inheritance chain: whether it is plan-like, and
- * whether its own policy (no caller's) removes bash.
+ * Whether an agent of the chain adds a desktop tool by name, as the desktop agent does; exec
+ * reaches them only through `.*`. The bridge serves no desktop tool, so such an agent runs flat.
+ */
+export function isDesktopAgentChain(chain: readonly AgentLikeForPolicy[]): boolean {
+  return collectToolConfigsFromResolvedChain(chain).some(
+    (config) => config.add?.some((pattern) => pattern.startsWith("desktop_")) === true
+  );
+}
+
+/**
+ * What bash-only asks of an agent, from its inheritance chain: whether it is plan-like or a
+ * desktop agent, and whether its own policy (no caller's) removes bash.
  */
 export function bashOnlyAgentTraits(
   chain: readonly AgentLikeForPolicy[],
   isSubagent: boolean
-): { planLike: boolean; agentDisablesBash: boolean } {
+): { planLike: boolean; desktop: boolean; agentDisablesBash: boolean } {
   const policy = resolveToolPolicyForAgent({
     agents: chain,
     isSubagent,
@@ -134,32 +155,30 @@ export function bashOnlyAgentTraits(
   });
   return {
     planLike: isPlanLikeInResolvedChain(chain),
+    desktop: isDesktopAgentChain(chain),
     agentDisablesBash: applyToolPolicyToNames(["bash"], policy).length === 0,
   };
 }
 
 /**
- * Why a bash-only turn cannot spawn this agent, or null. A plan-like child is allowed: it runs
- * flat in its own workspace.
+ * Why a bash-only turn cannot spawn this agent, or null. A plan-like or desktop child is
+ * allowed: it runs flat in its own workspace.
  */
 export function bashOnlySpawnRefusal(
   agentId: string,
   chain: readonly AgentLikeForPolicy[]
 ): string | null {
   const traits = bashOnlyAgentTraits(chain, true);
-  return traits.planLike
+  return traits.planLike || traits.desktop
     ? null
-    : bashOnlyAgentRefusal({
-        agentId,
-        planLike: false,
-        agentDisablesBash: traits.agentDisablesBash,
-      });
+    : bashOnlyAgentRefusal({ ...traits, agentId });
 }
 
 /**
  * The tools a bash-only model calls itself; the bridge serves every other tool of the turn.
  * Provider tools run at the provider; each computer action must be its own step the user can
- * stop; a tool the policy requires needs a top-level result to end the turn (as in PTC).
+ * stop (the desktop tools are neither: their agent runs flat); a tool the policy requires needs
+ * a top-level result to end the turn (as in PTC).
  */
 export function bashOnlyModelTools(
   tools: Readonly<Record<string, Tool>>,
@@ -191,6 +210,7 @@ export function resolveTurnToolMode(input: {
   workspace: BashOnlyWorkspaceInput;
   agentId: string;
   planLike: boolean;
+  desktop: boolean;
   isSubagentWorkspace: boolean;
   /** The agent's policy with the caller's applied. */
   effectiveToolPolicy: ToolPolicy | undefined;
@@ -201,6 +221,7 @@ export function resolveTurnToolMode(input: {
   const toolMode = resolveToolMode({
     ...input.workspace,
     planLike: input.planLike,
+    desktop: input.desktop,
     bashAllowed,
     ptcEnabled: input.ptcEnabled,
   });
@@ -209,6 +230,7 @@ export function resolveTurnToolMode(input: {
       ? bashOnlyAgentRefusal({
           agentId: input.agentId,
           planLike: input.planLike,
+          desktop: input.desktop,
           agentDisablesBash:
             !bashAllowed && applyToolPolicyToNames(["bash"], input.callerToolPolicy).length > 0,
         })
