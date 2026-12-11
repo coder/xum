@@ -432,6 +432,32 @@ describe("agent_report tool", () => {
     });
   });
 
+  it("reports a null on a required name that only an allOf branch declares as sent", async () => {
+    using tempDir = new TestTempDir("test-agent-report-tool-allof-required-null");
+    const tool = createAgentReportTool({
+      ...createTestToolConfig(tempDir.path, { workspaceId: "task-workspace" }),
+      taskService: {
+        reportAgentProgress: mock(() => Promise.resolve()),
+      } as unknown as TaskService,
+      workflowAgentOutputSchema: {
+        type: "object",
+        required: ["code", "note"],
+        properties: { code: { type: "string" } },
+        allOf: [{ properties: { note: { type: "string" } } }],
+      },
+    });
+
+    const result: unknown = await Promise.resolve(
+      tool.execute!({ code: "ABC", note: null }, mockToolCallOptions)
+    );
+
+    expect(result).toEqual({
+      success: false,
+      message: "Structured output failed schema validation.",
+      errors: [{ path: "$.note", message: "Expected string, got null" }],
+    });
+  });
+
   it("returns success when structured output satisfies workflow schema", async () => {
     using tempDir = new TestTempDir("test-agent-report-tool-structured-ok");
     const baseConfig = createTestToolConfig(tempDir.path, {

@@ -60,7 +60,11 @@ function normalizeMatchingUnionBranch(
   return undefined;
 }
 
-function normalizeOwnItemsAndProperties(schema: Record<string, unknown>, value: unknown): unknown {
+function normalizeOwnItemsAndProperties(
+  schema: Record<string, unknown>,
+  value: unknown,
+  required: Set<string>
+): unknown {
   if (Array.isArray(value)) {
     const itemSchema = schema.items;
     return value.map((item, index) =>
@@ -76,19 +80,41 @@ function normalizeOwnItemsAndProperties(schema: Record<string, unknown>, value: 
   const properties = isRecord(schema.properties) ? schema.properties : null;
   return properties == null
     ? { ...value }
-    : normalizeProperties({ ...value }, properties, requiredPropertyNames(schema));
+    : normalizeProperties({ ...value }, properties, required);
 }
 
-function normalizeItemsAndProperties(schema: Record<string, unknown>, value: unknown): unknown {
-  let normalized = normalizeOwnItemsAndProperties(schema, value);
+/**
+ * `inherited` names what the object an allOf branch constrains requires: a null sent on such a
+ * name is a value on a required property, kept so validation reports it as sent, not as missing.
+ */
+function normalizeItemsAndProperties(
+  schema: Record<string, unknown>,
+  value: unknown,
+  inherited: ReadonlySet<string>
+): unknown {
+  const required = new Set([...requiredPropertyNames(schema), ...inherited]);
+  let normalized = normalizeOwnItemsAndProperties(schema, value, required);
   // Each allOf branch constrains the same value, an array's items as much as an object's
   // properties: an array typed only by an allOf branch gets its omitted fields dropped too.
   if (Array.isArray(schema.allOf)) {
     for (const subSchema of schema.allOf) {
-      normalized = normalizeWorkflowAgentReportPayloadForHostSchema(subSchema, normalized);
+      normalized = normalizeForHostSchema(subSchema, normalized, required);
     }
   }
   return normalized;
+}
+
+function normalizeForHostSchema(
+  schema: unknown,
+  value: unknown,
+  inherited: ReadonlySet<string>
+): unknown {
+  if (!isRecord(schema)) {
+    return value;
+  }
+  const normalized = normalizeItemsAndProperties(schema, value, inherited);
+  const match = normalizeMatchingUnionBranch(schema, normalized);
+  return match === undefined ? normalized : match.value;
 }
 
 /**
@@ -102,10 +128,5 @@ export function normalizeWorkflowAgentReportPayloadForHostSchema(
   schema: unknown,
   value: unknown
 ): unknown {
-  if (!isRecord(schema)) {
-    return value;
-  }
-  const normalized = normalizeItemsAndProperties(schema, value);
-  const match = normalizeMatchingUnionBranch(schema, normalized);
-  return match === undefined ? normalized : match.value;
+  return normalizeForHostSchema(schema, value, new Set());
 }
