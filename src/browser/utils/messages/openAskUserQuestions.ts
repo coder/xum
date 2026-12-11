@@ -80,24 +80,28 @@ function isToolRow(message: DisplayedMessage): message is AskUserQuestionToolMes
   return message.type === "tool";
 }
 
-/** The bridged ask_user_question calls a bash row made that returned, as question rows. */
+/**
+ * The bridged ask_user_question calls a bash row made that returned, as question rows. Only a
+ * bash row's nested calls hold one: other rows have no nested calls, and code_execution cannot
+ * call the tool (it is ptcExcluded).
+ */
 function bridgedQuestionRows(message: DisplayedMessage): AskUserQuestionToolMessage[] {
-  if (message.type !== "tool" || message.toolName !== "bash") return [];
-  return (message.nestedCalls ?? []).flatMap((call) =>
+  const tool = message as Extract<DisplayedMessage, { type: "tool" }>;
+  return (tool.nestedCalls ?? []).flatMap((call) =>
     call.toolName === "ask_user_question" && call.state === "output-available"
       ? [
           {
             type: "tool",
-            id: `${message.id}/${call.toolCallId}`,
-            historyId: message.historyId,
+            id: `${tool.id}/${call.toolCallId}`,
+            historyId: tool.historyId,
             toolCallId: call.toolCallId,
             toolName: call.toolName,
             args: call.input,
             result: call.output,
             // The rule a flat question row's status follows.
             status: hasFailureResult(call.output) ? "failed" : "completed",
-            isPartial: message.isPartial,
-            historySequence: message.historySequence,
+            isPartial: tool.isPartial,
+            historySequence: tool.historySequence,
             timestamp: call.timestamp,
           },
         ]
@@ -109,18 +113,14 @@ function bridgedQuestionRows(message: DisplayedMessage): AskUserQuestionToolMess
  * Bash-only: the transcript with each bash row's bridged questions (`xum tool ask_user_question`)
  * as question rows right after it. They have no transcript row (the bash card lists each as one
  * line), so only the dock and the selectors that serve it see them; their answers arrive as a
- * later answer row, as a flat question's do. The same array when there is none.
+ * later answer row, as a flat question's do.
  */
 export function withBridgedQuestionRows(
   messages: readonly DisplayedMessage[]
 ): readonly DisplayedMessage[] {
-  let rows: DisplayedMessage[] | undefined;
-  messages.forEach((message, index) => {
-    const questions = bridgedQuestionRows(message);
-    if (questions.length > 0) rows ??= messages.slice(0, index);
-    rows?.push(message, ...questions);
-  });
-  return rows ?? messages;
+  const rows: DisplayedMessage[] = [];
+  for (const message of messages) rows.push(message, ...bridgedQuestionRows(message));
+  return rows;
 }
 
 /**

@@ -8,50 +8,37 @@
  * - `ui_only.new_context`: its new_context call asked for a new window, which starts once the
  *   step settles (StreamManager.settleStepBudget). ui_only never reaches a request.
  */
-import type { BridgeCallRecord } from "@/common/types/stream";
+import type { EndedBridgeCallRecord } from "@/common/types/stream";
 import type {
+  AttachFileToolResult,
   BashToolResult,
   NewContextUiOnlyPayload,
   ToolOutputUiOnly,
 } from "@/common/types/tools";
-import { isPlainObject } from "@/common/utils/isPlainObject";
 
-interface MediaPart {
-  type: "media";
-  data: string;
-  mediaType: string;
-  filename?: string;
+type AttachFileContent = Extract<AttachFileToolResult, { type: "content" }>;
+type MediaPart = Extract<AttachFileContent["value"][1], { type: "media" }>;
+
+/**
+ * The media a successful attach_file call prepared. A call that ended without an error answered
+ * with its content: a label, then the media (or, for a file only the user sees, no media).
+ */
+function attachedMedia(call: EndedBridgeCallRecord): MediaPart[] {
+  if (call.toolName !== "attach_file" || !call.result.ok) return [];
+  const prepared = (call.result.output as AttachFileContent).value[1];
+  return prepared.type === "media" ? [prepared] : [];
 }
 
-function isMediaPart(value: unknown): value is MediaPart {
-  return (
-    isPlainObject(value) &&
-    value.type === "media" &&
-    typeof value.data === "string" &&
-    typeof value.mediaType === "string"
-  );
-}
-
-/** The media a successful attach_file call prepared: its result is a content container. */
-function attachedMedia(call: BridgeCallRecord): MediaPart[] {
-  const output = call.result?.ok === true ? call.result.output : undefined;
-  if (call.toolName !== "attach_file" || !isPlainObject(output) || output.type !== "content") {
-    return [];
-  }
-  return Array.isArray(output.value) ? output.value.filter(isMediaPart) : [];
-}
-
-function requestsNewContext(call: BridgeCallRecord): boolean {
-  const output = call.result?.ok === true ? call.result.output : undefined;
-  return call.toolName === "new_context" && isPlainObject(output) && output.success === true;
+function requestsNewContext(call: EndedBridgeCallRecord): boolean {
+  return call.toolName === "new_context" && call.result.ok;
 }
 
 const NEW_CONTEXT_REQUESTED: NewContextUiOnlyPayload = { requested: true };
 
-/** `result` with what the calls it took carry; unchanged (the same object) when none does. */
+/** `result` with what the calls it took carry. */
 export function withResultCalls(
   result: BashToolResult,
-  calls: readonly BridgeCallRecord[]
+  calls: readonly EndedBridgeCallRecord[]
 ): BashToolResult {
   const attachments = calls.flatMap(attachedMedia);
   const newContext = calls.some(requestsNewContext);

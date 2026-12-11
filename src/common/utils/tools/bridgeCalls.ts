@@ -7,7 +7,6 @@
  */
 import type { NestedToolCall } from "@/common/orpc/schemas/message";
 import type { BridgeCallRecord } from "@/common/types/stream";
-import { isDynamicToolPart } from "@/common/types/toolParts";
 import { isPlainObject } from "@/common/utils/isPlainObject";
 import {
   getToolOutputUiOnly,
@@ -34,20 +33,22 @@ export function isBridgeCallId(toolCallId: string): boolean {
  * could not be saved, ends with an `{ error }` result, which both show as failed.
  */
 export function bridgeCallAsNestedCall(record: BridgeCallRecord): NestedToolCall {
-  const base = {
+  const result = record.result;
+  return {
     toolCallId: record.callId,
     toolName: record.toolName,
     input: record.input,
     timestamp: record.ts,
+    state: result === null ? "input-available" : "output-available",
+    ...(result === null ? {} : { output: rowOutput(result) }),
   };
-  const result = record.result;
-  if (result === null) return { ...base, state: "input-available" };
-  // The side log keeps ui_only apart from the output; a tool row keeps it inside.
-  const output =
-    isPlainObject(result.output) && result.ui_only != null
-      ? { ...result.output, [TOOL_OUTPUT_UI_ONLY_FIELD]: result.ui_only }
-      : result.output;
-  return { ...base, state: "output-available", output };
+}
+
+/** The side log keeps ui_only apart from the output; a tool row keeps it inside. */
+function rowOutput(result: NonNullable<BridgeCallRecord["result"]>): unknown {
+  return isPlainObject(result.output) && result.ui_only != null
+    ? { ...result.output, [TOOL_OUTPUT_UI_ONLY_FIELD]: result.ui_only }
+    : result.output;
 }
 
 /**
@@ -79,12 +80,21 @@ export function partsWithBridgedCalls(
   parts: readonly unknown[],
   byBashCall: ReadonlyMap<string, readonly NestedToolCall[]>
 ): unknown[] {
-  // Only a bash call made bridged calls: another part's key finds none.
-  return parts.flatMap((part) => {
-    if (!isDynamicToolPart(part)) return [part];
-    const calls = byBashCall.get(bashCallKey(messageId, part.toolCallId)) ?? [];
-    return [part, ...calls.map((call) => ({ type: "dynamic-tool", ...call }))];
-  });
+  return parts.flatMap((part) => [part, ...bridgedToolParts(messageId, part, byBashCall)]);
+}
+
+/**
+ * The tool parts of the bridged calls a part made. Only a bash call made any: another part's id
+ * (or a text part's missing one) keys none.
+ */
+function bridgedToolParts(
+  messageId: string,
+  part: unknown,
+  byBashCall: ReadonlyMap<string, readonly NestedToolCall[]>
+): unknown[] {
+  const toolCallId = String((part as { toolCallId?: unknown }).toolCallId);
+  const calls = byBashCall.get(bashCallKey(messageId, toolCallId)) ?? [];
+  return calls.map((call) => ({ type: "dynamic-tool", ...call }));
 }
 
 /** Each bash call's bridged calls as nested calls, keyed by bashCallKey. */

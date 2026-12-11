@@ -1,6 +1,6 @@
 import { createHash, randomBytes } from "node:crypto";
 import type { Tool } from "ai";
-import type { BridgeCallRecord } from "./bridgeCallLog";
+import type { BridgeCallRecord, EndedBridgeCallRecord } from "@/common/types/stream";
 
 /** A bash call's view of the bridge: everything a bridge request may act on. */
 export interface BridgeCall {
@@ -38,7 +38,7 @@ export type BridgeCallInput = Omit<
  * in the side log.
  */
 export class BashCallResultTake {
-  private ended: BridgeCallRecord[] = [];
+  private ended: EndedBridgeCallRecord[] = [];
   private taken = false;
 
   /** True once bash gave the model its result. */
@@ -47,14 +47,14 @@ export class BashCallResultTake {
   }
 
   /** Adds an ended call; false when bash already took its result's calls. */
-  add(record: BridgeCallRecord): boolean {
+  add(record: EndedBridgeCallRecord): boolean {
     if (this.taken) return false;
     this.ended.push(record);
     return true;
   }
 
   /** The calls that ended so far, in the order they ended; closes the take. */
-  take(): BridgeCallRecord[] {
+  take(): EndedBridgeCallRecord[] {
     this.taken = true;
     const ended = this.ended;
     this.ended = [];
