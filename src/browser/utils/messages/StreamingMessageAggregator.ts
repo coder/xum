@@ -3145,6 +3145,21 @@ export class StreamingMessageAggregator {
     this.invalidateCache();
   }
 
+  /**
+   * After a replay's stream events: the derived state (todos, status, loaded skills, review pins)
+   * of the ended records whose message still streams. A history row replays its records with its
+   * bash parts (replayToolPart); a streaming message is no history row, so without this a reload
+   * mid-turn lost what the turn's bridged calls wrote. Replayed: no notification fires.
+   */
+  replayStreamingBridgeCalls(): void {
+    for (const record of this.bridgeCalls.values()) {
+      if (record.result === null || !this.activeStreams.has(record.messageId)) continue;
+      const call = bridgeCallAsNestedCall(record);
+      this.processToolResult(call.toolName, call.input, call.output);
+    }
+    this.invalidateCache();
+  }
+
   /** Drops the records whose message left this chat (a since replay removed or rewrote it). */
   pruneBridgeCalls(): void {
     for (const [callId, record] of this.bridgeCalls) {

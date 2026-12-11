@@ -9841,6 +9841,63 @@ describe("WorkspaceStore", () => {
       expect(store.getAggregator(workspaceId)!.getCurrentTodos()).toEqual(todos("second"));
     });
 
+    // A streaming message is no history row, so its records apply after the replay's stream
+    // events: a reload mid-turn keeps what the turn's bridged calls wrote, as flat mode does.
+    it("a reload during a bash-only turn keeps what its bridged calls wrote, through stream-end", async () => {
+      const bashInput = { command: "xum tool todo_write", description: "Plan" };
+      const bashResult = { success: true, output: "ok", exitCode: 0, wall_duration_ms: 5 };
+      const events = await attempt(1);
+      push(
+        events,
+        streamStartEvent(workspaceId, "s1", { replay: true }),
+        {
+          type: "tool-call-start",
+          workspaceId,
+          messageId: "s1",
+          toolCallId: "s1-bash",
+          toolName: "bash",
+          args: bashInput,
+          tokens: 1,
+          timestamp: 2,
+          replay: true,
+        },
+        todoCall("s1", "bridged plan"),
+        fullCaughtUpEvent(0, "none", { messageId: "s1", lastTimestamp: 3 })
+      );
+      expect(await waitUntil(caughtUp)).toBe(true);
+      expect(bridgedNames("s1")).toEqual([["todo_write", "output-available"]]);
+      expect(store.getAggregator(workspaceId)!.getCurrentTodos()).toEqual(todos("bridged plan"));
+
+      push(
+        events,
+        {
+          type: "tool-call-end",
+          workspaceId,
+          messageId: "s1",
+          toolCallId: "s1-bash",
+          toolName: "bash",
+          result: bashResult,
+          timestamp: 4,
+        },
+        streamEndEvent(workspaceId, "s1", {
+          parts: [
+            {
+              type: "dynamic-tool",
+              toolCallId: "s1-bash",
+              toolName: "bash",
+              state: "output-available",
+              input: bashInput,
+              output: bashResult,
+            },
+          ],
+        })
+      );
+      expect(
+        await waitUntil(() => store.getWorkspaceState(workspaceId).canInterrupt === false)
+      ).toBe(true);
+      expect(store.getAggregator(workspaceId)!.getCurrentTodos()).toEqual(todos("bridged plan"));
+    });
+
     it("a live record after caught-up updates the card and the todo panel", async () => {
       const events = await attempt(1);
       push(events, bashRow("a1", 1), fullCaughtUpEvent(1, "a1"));

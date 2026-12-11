@@ -5688,6 +5688,7 @@ export class WorkspaceStore {
         this.processStreamEvent(workspaceId, aggregator, event);
       }
       pendingEvents.length = 0;
+      aggregator.replayStreamingBridgeCalls();
       aggregator.pruneBridgeCalls();
 
       // Done replaying buffered events.
