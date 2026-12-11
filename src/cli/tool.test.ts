@@ -80,6 +80,18 @@ const retitle = tool({
     task_id === "missing" ? { status: "not_found", taskId: task_id } : { status: "retitled" },
 });
 
+/** Answers per target, as task_workspace_lifecycle and task_remove do. */
+const archive = tool({
+  description: "Archives tasks.",
+  inputSchema: z.object({ task_ids: z.array(z.string()) }),
+  execute: ({ task_ids }: { task_ids: string[] }) => ({
+    results: task_ids.map((taskId) => ({
+      taskId,
+      status: taskId === "missing" ? "not_found" : "archived",
+    })),
+  }),
+});
+
 const throwing = tool({
   description: "Always throws.",
   inputSchema: z.object({}),
@@ -133,6 +145,7 @@ beforeAll(async () => {
     spawnish,
     failing,
     retitle,
+    archive,
     throwing,
     ...mcpTools,
   };
@@ -196,6 +209,7 @@ describe("xum tool", () => {
       .map((line) => line.split(/\s+/)[0])
       .filter((name) => name !== "" && name !== "Run");
     expect(names).toEqual([
+      "archive",
       "failing",
       "fixture_explode",
       "fixture_labels",
@@ -339,6 +353,11 @@ describe("xum tool", () => {
     expect(missing).toMatchObject({ code: 1, stdout: "" });
     expect(missing.stderr).toContain("not_found");
     expect(await xum(["retitle", "--task-id", "t1"])).toMatchObject({ code: 0, stderr: "" });
+
+    const partly = await xum(["archive", "--task-ids", "t1", "--task-ids", "missing"]);
+    expect(partly).toMatchObject({ code: 1, stdout: "" });
+    expect(partly.stderr).toContain("not_found");
+    expect(await xum(["archive", "--task-ids", "t1"])).toMatchObject({ code: 0, stderr: "" });
   });
 
   test("media parts are saved to files and their paths printed; --output json prints what the model sees", async () => {

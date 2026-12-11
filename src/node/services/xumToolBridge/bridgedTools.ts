@@ -399,7 +399,11 @@ function isErrorResult(output: unknown): boolean {
   );
 }
 
-/** The task tools' failure statuses (task_send_message, task_retitle, task_workspace_lifecycle). */
+/**
+ * The task tools' failure statuses: at the top (task_send_message, task_retitle) or per target in
+ * `results` (task_workspace_lifecycle, task_remove), where one failed target fails the call as a
+ * shell command with one bad argument does.
+ */
 const FAILURE_STATUSES: ReadonlySet<unknown> = new Set([
   "error",
   "failed",
@@ -411,7 +415,11 @@ const FAILURE_STATUSES: ReadonlySet<unknown> = new Set([
 ]);
 
 function isFailureStatus(output: Record<string, unknown>): boolean {
-  return FAILURE_STATUSES.has(output.status);
+  const rows: unknown[] = Array.isArray(output.results) ? output.results : [];
+  return (
+    FAILURE_STATUSES.has(output.status) ||
+    rows.some((row) => isPlainObject(row) && FAILURE_STATUSES.has(row.status))
+  );
 }
 
 /** Xum's `{ success: false }` or MCP's `{ isError: true }`. */
