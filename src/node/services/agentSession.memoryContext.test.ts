@@ -210,7 +210,7 @@ describe("AgentSession memory context", () => {
     }
   });
 
-  test("applies a Memory gate change at the next window without losing model-specific caching", async () => {
+  test("turning Memory off applies at once, turning it on at the next window", async () => {
     const { historyService, config, cleanup } = await createTestHistoryService();
     historyCleanup = cleanup;
     let memoryEnabled = true;
@@ -235,9 +235,7 @@ describe("AgentSession memory context", () => {
       );
       expect(buildMemorySessionContext).toHaveBeenCalledTimes(2);
       memoryEnabled = false;
-      expect(nameOf(await priv.resolveMemoryContext("primary"))).toBe(
-        "/memories/global/primary.md"
-      );
+      expect(await priv.resolveMemoryContext("primary")).toBeUndefined();
       await priv.applyContextResetSideEffects();
       expect(await priv.resolveMemoryContext("primary")).toBeUndefined();
       memoryEnabled = true;

@@ -462,6 +462,27 @@ describe("AgentSession token-budget lifecycle", () => {
       expect(experimentsOf(next)).toEqual([EXPERIMENT_IDS.MEMORY]);
     });
 
+    test("turning Memory off mid-window takes it away on the next turn", async () => {
+      const h = await setup();
+      await sendAndSettle(h, "First turn");
+      enabledExperiments.delete(EXPERIMENT_IDS.MEMORY);
+      const revoked = await sendAndSettle(h, "Memory off");
+      expect(experimentsOf(revoked)).toEqual([EXPERIMENT_IDS.TOKEN_BUDGET]);
+      // Token budget needs Memory, so the rollover goes with it.
+      expect(revoked.contextBudgetRolloverAvailable).toBe(false);
+      enabledExperiments.add(EXPERIMENT_IDS.MEMORY);
+      const restored = await sendAndSettle(h, "Memory back on");
+      expect(experimentsOf(restored)).toEqual(tokenBudgetWindow);
+    });
+
+    test("turning an experiment on mid-window waits for the next window", async () => {
+      const h = await setup();
+      await sendAndSettle(h, "First turn");
+      enabledExperiments.add(EXPERIMENT_IDS.ARTIFACTS);
+      const same = await sendAndSettle(h, "Same window");
+      expect(experimentsOf(same)).toEqual(tokenBudgetWindow);
+    });
+
     test("a restart keeps the window's experiment set", async () => {
       const first = await setup();
       await sendAndSettle(first, "Before the restart");

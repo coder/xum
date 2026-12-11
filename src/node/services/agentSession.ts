@@ -365,6 +365,7 @@ import {
 } from "@/node/services/agentSkills/skillDynamicContext";
 import {
   EXPERIMENT_IDS,
+  effectiveWindowExperiments,
   enabledExperimentSet,
   type ExperimentId,
 } from "@/common/constants/experiments";
@@ -13722,9 +13723,18 @@ export class AgentSession {
   /**
    * The maintainer's rule: an experiment toggle applies to a chat at its next context window.
    * A toggle changes the system prompt and the tool list, and Anthropic drops each replayed
-   * thinking block whose prefix changed (we send prefixMismatchBehavior "drop_block").
+   * thinking block whose prefix changed (we send prefixMismatchBehavior "drop_block"). The one
+   * exception: turning off an experiment that grants access applies on the next turn
+   * (EXPERIMENT_WINDOW_POLICY).
    */
   private windowExperimentSet(): ReadonlySet<ExperimentId> {
+    return effectiveWindowExperiments(this.pinnedWindowExperiments(), (id) =>
+      this.aiService.isExperimentEnabled(id)
+    );
+  }
+
+  /** The set the window started with, before revocations (EXPERIMENT_WINDOW_POLICY). Saved. */
+  private pinnedWindowExperiments(): ReadonlySet<ExperimentId> {
     this.windowExperiments ??= this.liveExperimentSet();
     return this.windowExperiments;
   }
@@ -13795,7 +13805,7 @@ export class AgentSession {
     if (!windowKey || cache !== this.memoryContextByModelString) return;
     if (!options.force && this.savedMemoryContextWindowKey === windowKey) return;
     // Record the key only after a confirmed write, so a failed save is retried on the next hit.
-    if (await this.memoryContextStore.save(windowKey, cache, this.windowExperimentSet())) {
+    if (await this.memoryContextStore.save(windowKey, cache, this.pinnedWindowExperiments())) {
       this.savedMemoryContextWindowKey = windowKey;
     }
   }
