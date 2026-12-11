@@ -1,6 +1,6 @@
 /**
- * Which tools a turn's model sees (design 12). Bash-only: bash and the provider's tools, with
- * every other tool a `xum tool` command; flat: today's toolset; ptc: code_execution; none:
+ * Which tools a turn's model sees (design 12). Bash-only: bash, attach_file and the provider's
+ * tools, with every other tool a `xum tool` command; flat: today's toolset; ptc: code_execution; none:
  * XUM_DISABLE_AGENT_TOOLS sends no tools.
  *
  * The bash-only conditions guard bash-only alone: a turn that misses one runs as it would with
@@ -180,9 +180,10 @@ export function bashOnlySpawnRefusal(
 
 /**
  * The tools a bash-only model calls itself; the bridge serves every other tool of the turn.
- * Provider tools run at the provider; each computer action must be its own step the user can
- * stop (the desktop tools are neither: their agent runs flat); a tool the policy requires needs
- * a top-level result to end the turn (as in PTC).
+ * Provider tools run at the provider; attach_file stays direct so the model can look at an image
+ * it rendered (bridged too); each computer action must be its own step the user can stop (the
+ * desktop tools are neither: their agent runs flat); a tool the policy requires needs a
+ * top-level result to end the turn (as in PTC).
  */
 export function bashOnlyModelTools(
   tools: Readonly<Record<string, Tool>>,
@@ -192,6 +193,7 @@ export function bashOnlyModelTools(
     Object.entries(tools).filter(
       ([name, tool]) =>
         name === "bash" ||
+        name === "attach_file" ||
         name === "computer" ||
         tool.type === "provider" ||
         requiredPatterns.some((pattern) => pattern.test(name))
