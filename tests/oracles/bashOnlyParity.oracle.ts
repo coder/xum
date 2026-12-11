@@ -415,12 +415,14 @@ const CONSTRUCTED: readonly {
           trigger: 0,
           steps: [
             step(0, call("set_goal"), call("task"), call("fixture_match")),
-            step(0, call("fixture_explode")),
             step(base.turns[0]?.steps[0]?.move ?? 1, call("agent_report"), call("task", 1)),
           ],
         },
         { trigger: 2, steps: [] },
-        { trigger: 0, steps: [step(0, call("todo_write"), call("complete_goal"))] },
+        {
+          trigger: 0,
+          steps: [step(0, call("todo_write"), call("fixture_explode"), call("complete_goal"))],
+        },
       ],
     }),
   },
