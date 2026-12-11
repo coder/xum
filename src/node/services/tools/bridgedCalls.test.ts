@@ -143,6 +143,40 @@ describe("bridged task", () => {
     expect(started).toEqual([{ kind: "tasks", taskIds: ["child-1", "child-2"] }]);
   });
 
+  it("waits on each child's report as soon as its create settles", async () => {
+    const waited = Promise.withResolvers<string>();
+    const { tool, create } = setup((taskId) => {
+      waited.resolve(taskId);
+      return Promise.resolve({ reportMarkdown: `report of ${taskId}` });
+    });
+    const late = Promise.withResolvers<ReturnType<typeof create>>();
+    create.mockImplementationOnce(() =>
+      Ok({ taskId: "child-1", kind: "agent" as const, status: "running" as const })
+    );
+    create.mockImplementationOnce(() => late.promise as unknown as ReturnType<typeof create>);
+    const { options } = bridgedOptions();
+
+    const call = tool.execute({ agentId: "explore", prompt: "look", title: "Look", n: 2 }, options);
+    // While the second create runs, a report the first child gives must reach a waiter, or it
+    // would go to the parent's chat. A watchdog turns a missing waiter into a failed assertion.
+    let watchdog: ReturnType<typeof setTimeout> | undefined;
+    const first = await Promise.race([
+      waited.promise,
+      new Promise<string>((resolve) => {
+        watchdog = setTimeout(() => resolve("no waiter"), 3_000);
+      }),
+    ]);
+    clearTimeout(watchdog);
+    expect(first).toBe("child-1");
+
+    late.resolve(Ok({ taskId: "child-2", kind: "agent" as const, status: "running" as const }));
+    const result = (await call) as { reports: Array<{ taskId: string; reportMarkdown: string }> };
+    expect(result.reports.map((report) => report.reportMarkdown)).toEqual([
+      "report of child-1",
+      "report of child-2",
+    ]);
+  });
+
   it("fails and stops the child when the child fails", async () => {
     const { tool, stopDescendantAgentTask } = setup(() =>
       Promise.reject(new Error("Task interrupted"))
@@ -369,6 +403,21 @@ describe("bridged task_send_message", () => {
         updatedAt: "2026-12-11T00:00:01.000Z",
       },
     ]);
+  });
+
+  it("answers with the turn the send starts, not a report that landed before the send", async () => {
+    const { tool, report, turn } = setup({
+      descendant: true,
+      delivery: { delivery: "reactivated", executionTaskId: "wst_turn" },
+    });
+    // The child reports its previous task after the hold, then the send reactivates it.
+    report.resolve({ reportMarkdown: "previous report" });
+    const { options } = bridgedOptions();
+
+    const call = tool.execute({ task_id: "child-1", message: "go on" }, options);
+    turn.resolve({ reportMarkdown: "TWO" });
+
+    expect(await call).toEqual({ status: "reported", taskId: "child-1", reportMarkdown: "TWO" });
   });
 
   it("into a turn the descendant already runs, returns that turn's result", async () => {

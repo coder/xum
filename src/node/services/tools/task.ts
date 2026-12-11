@@ -377,15 +377,19 @@ function collectTaskGroupCreates(
       failures.push(new Error(created.error));
       continue;
     }
-    createdTasks.push({
-      taskId: created.data.taskId,
-      status: created.data.status,
-      modelString: created.data.modelString,
-      thinkingLevel: created.data.thinkingLevel,
-      desktopOwnerWorkspaceId: created.data.desktopOwnerWorkspaceId,
-    });
+    createdTasks.push(spawnedTaskOf(created.data));
   }
   return { createdTasks, failures };
+}
+
+function spawnedTaskOf(created: TaskCreateResult): SpawnedTaskInfo {
+  return {
+    taskId: created.taskId,
+    status: created.status,
+    modelString: created.modelString,
+    thinkingLevel: created.thinkingLevel,
+    desktopOwnerWorkspaceId: created.desktopOwnerWorkspaceId,
+  };
 }
 
 function toAggregatePendingStatus(
@@ -617,15 +621,40 @@ function announceCreatedTasks(
   }
 }
 
-type TaskCreateSettlements = Array<PromiseSettledResult<Result<TaskCreateResult, string>>>;
+/** A child's report as a bridged call prints it, waited for with no backgrounding. */
+async function waitForChildReport(
+  taskService: ReturnType<typeof requireTaskService>,
+  workspaceId: string,
+  task: SpawnedTaskInfo,
+  agentId: string
+): Promise<CompletedTaskInfo> {
+  const report = await taskService.waitForAgentReport(task.taskId, {
+    requestingWorkspaceId: workspaceId,
+    backgroundOnMessageQueued: false,
+    timeoutMs: BRIDGED_CALL_MAX_WAIT_MS,
+  });
+  return {
+    taskId: task.taskId,
+    reportMarkdown: report.reportMarkdown,
+    structuredOutput: report.structuredOutput,
+    title: report.title,
+    agentId,
+    agentType: agentId,
+    modelString: report.model ?? task.modelString,
+    thinkingLevel: report.thinkingLevel ?? task.thinkingLevel,
+    desktopOwnerWorkspaceId: task.desktopOwnerWorkspaceId,
+  };
+}
 
 /**
  * A bridged task call (`xum tool task`): waits for every report with no backgrounding, and stops
- * the tasks when the CLI process ends first, a create failed or a task failed. When the CLI ends
- * during creation, the creates still running are awaited too: a CLI's end stops no parent turn,
- * so no Stop cascade follows, and every child they made is stopped here. The waits get no abort
- * signal: each waiter stays registered until the stop settles it, so a report that lands
- * meanwhile is consumed here rather than waking the parent (a held waiter suppresses that wake).
+ * the tasks when the CLI process ends first, a create failed or a task failed. Each child's
+ * report waiter starts as soon as its create settles: a fast child can report while another
+ * create still runs, and only a waiting waiter keeps that report out of the parent's chat. When
+ * the CLI ends during creation, the creates still running are awaited too: a CLI's end stops no
+ * parent turn, so no Stop cascade follows, and every child they made is stopped here. The waits
+ * get no abort signal: each waiter stays registered until the stop settles it, so a report that
+ * lands meanwhile is consumed here rather than waking the parent.
  */
 async function waitForBridgedAgentReports(params: {
   bridged: BridgedCall;
@@ -633,13 +662,29 @@ async function waitForBridgedAgentReports(params: {
   taskService: ReturnType<typeof requireTaskService>;
   workspaceId: string;
   toolCallId: string;
-  creating: Promise<TaskCreateSettlements>;
+  creates: ReadonlyArray<Promise<Result<TaskCreateResult, string>>>;
   agentId: string;
   abortSignal: AbortSignal | undefined;
 }): Promise<unknown> {
   const { taskService, workspaceId } = params;
-  const created = await raceWithAbortAndTimeout(params.creating, { signal: params.abortSignal });
-  const settled = created.kind === "ok" ? created.value : await params.creating;
+  const reports = Promise.all(
+    params.creates.map(async (create) => {
+      const created = await create;
+      return created.success
+        ? await waitForChildReport(
+            taskService,
+            workspaceId,
+            spawnedTaskOf(created.data),
+            params.agentId
+          )
+        : undefined;
+    })
+  );
+  // A failed create or a stop rejects it before the reports are read.
+  reports.catch(() => undefined);
+  const creating = Promise.allSettled(params.creates);
+  const created = await raceWithAbortAndTimeout(creating, { signal: params.abortSignal });
+  const settled = created.kind === "ok" ? created.value : await creating;
   const { createdTasks, failures } = collectTaskGroupCreates(settled);
   if (created.kind !== "ok") failures.unshift(new Error(BRIDGED_CALL_ENDED));
   announceCreatedTasks(params.config, workspaceId, params.toolCallId, createdTasks);
@@ -649,27 +694,7 @@ async function waitForBridgedAgentReports(params: {
     await stopBridgedTasks(taskService, workspaceId, taskIds);
     throw failures[0];
   }
-  const waits = Promise.all(
-    createdTasks.map(async (task): Promise<CompletedTaskInfo> => {
-      const report = await taskService.waitForAgentReport(task.taskId, {
-        requestingWorkspaceId: workspaceId,
-        backgroundOnMessageQueued: false,
-        timeoutMs: BRIDGED_CALL_MAX_WAIT_MS,
-      });
-      return {
-        taskId: task.taskId,
-        reportMarkdown: report.reportMarkdown,
-        structuredOutput: report.structuredOutput,
-        title: report.title,
-        agentId: params.agentId,
-        agentType: params.agentId,
-        modelString: report.model ?? task.modelString,
-        thinkingLevel: report.thinkingLevel ?? task.thinkingLevel,
-        desktopOwnerWorkspaceId: task.desktopOwnerWorkspaceId,
-      };
-    })
-  );
-  const outcome = await raceWithAbortAndTimeout(waits, { signal: params.abortSignal }).catch(
+  const outcome = await raceWithAbortAndTimeout(reports, { signal: params.abortSignal }).catch(
     async (error: unknown) => {
       await stopBridgedTasks(taskService, workspaceId, taskIds);
       throw error;
@@ -679,9 +704,11 @@ async function waitForBridgedAgentReports(params: {
     await stopBridgedTasks(taskService, workspaceId, taskIds);
     throw new Error(BRIDGED_CALL_ENDED);
   }
+  // Every create succeeded, so every child has its report.
+  const completed = outcome.value.filter((report) => report !== undefined);
   return parseToolResult(
     TaskToolResultSchema,
-    buildCompletedTaskResult({ reports: outcome.value, paged: false }),
+    buildCompletedTaskResult({ reports: completed, paged: false }),
     "task"
   );
 }
@@ -968,36 +995,34 @@ export const createTaskTool: ToolFactory = (config: ToolConfiguration) => {
       // and queue order behind it) is launch order. Each create holds its locks only until its
       // child's first turn is admitted, so the children's first sends overlap. The async mapper
       // turns a synchronous throw into a rejection, so no started create is left unobserved.
-      const creating = Promise.allSettled(
-        taskGroupLaunches.map(async (launch) =>
-          taskService.create({
-            parentWorkspaceId: workspaceId,
-            kind: "agent",
-            agentId: requestedAgentId,
-            // Legacy alias (persisted for older clients / on-disk compatibility).
-            agentType: requestedAgentId,
-            prompt: launch.prompt,
-            title,
-            ...(aiOverrides.modelString != null ? { modelString: aiOverrides.modelString } : {}),
-            ...(aiOverrides.thinkingLevel != null
-              ? { thinkingLevel: aiOverrides.thinkingLevel }
-              : {}),
-            serviceTier: aiOverrides.serviceTier,
-            ...(isolation != null ? { isolation } : {}),
-            ...(desktop != null ? { desktop } : {}),
-            ...(parentRuntimeAiSettings != null ? { parentRuntimeAiSettings } : {}),
-            attentionPolicy,
-            abortSignal,
-            bestOf:
-              taskGroupId != null
-                ? {
-                    groupId: taskGroupId,
-                    index: launch.index,
-                    total: launch.total,
-                  }
-                : undefined,
-          })
-        )
+      const creates = taskGroupLaunches.map(async (launch) =>
+        taskService.create({
+          parentWorkspaceId: workspaceId,
+          kind: "agent",
+          agentId: requestedAgentId,
+          // Legacy alias (persisted for older clients / on-disk compatibility).
+          agentType: requestedAgentId,
+          prompt: launch.prompt,
+          title,
+          ...(aiOverrides.modelString != null ? { modelString: aiOverrides.modelString } : {}),
+          ...(aiOverrides.thinkingLevel != null
+            ? { thinkingLevel: aiOverrides.thinkingLevel }
+            : {}),
+          serviceTier: aiOverrides.serviceTier,
+          ...(isolation != null ? { isolation } : {}),
+          ...(desktop != null ? { desktop } : {}),
+          ...(parentRuntimeAiSettings != null ? { parentRuntimeAiSettings } : {}),
+          attentionPolicy,
+          abortSignal,
+          bestOf:
+            taskGroupId != null
+              ? {
+                  groupId: taskGroupId,
+                  index: launch.index,
+                  total: launch.total,
+                }
+              : undefined,
+        })
       );
 
       if (bridged != null) {
@@ -1007,7 +1032,7 @@ export const createTaskTool: ToolFactory = (config: ToolConfiguration) => {
           taskService,
           workspaceId,
           toolCallId,
-          creating,
+          creates,
           agentId: requestedAgentId,
           abortSignal,
         });
@@ -1017,7 +1042,9 @@ export const createTaskTool: ToolFactory = (config: ToolConfiguration) => {
       // cascade runs only once this turn ended, so waiting would let every admitted child reach
       // its provider. Each create still short of its gate refuses on the aborted signal, and each
       // one past it writes its row before the cascade's snapshot (both hold the global mutex).
-      const created = await raceWithAbortAndTimeout(creating, { signal: abortSignal });
+      const created = await raceWithAbortAndTimeout(Promise.allSettled(creates), {
+        signal: abortSignal,
+      });
       if (created.kind !== "ok") {
         throw new Error("Interrupted");
       }

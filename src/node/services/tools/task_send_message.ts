@@ -110,7 +110,9 @@ async function waitForBridgedAnswer(params: {
   const taskService = requireTaskService(config, "task_send_message");
   await params.bridged.started({ kind: "tasks", taskIds: [taskId] });
   const turnWait = turn != null ? waitForOwnedTurn(config, workspaceId, turn) : null;
-  const answer = turnWait != null ? Promise.race([hold.report, turnWait.result]) : hold.report;
+  // A turn answers alone: a report that landed between the hold and the send answers the
+  // previous message, not this one.
+  const answer = turnWait != null ? turnWait.result : hold.report;
   const settle = async () => {
     await turnWait?.consumeWake();
     hold.release();
