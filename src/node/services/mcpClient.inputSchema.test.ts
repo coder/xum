@@ -64,14 +64,15 @@ describe("declaredToolInputSchema", () => {
     expect(accepts(schema, value)).toBe(true);
   });
 
-  it("still forbids undeclared arguments beside a root anyOf of required lists", () => {
-    const schema = declaredToolInputSchema({
-      type: "object",
-      properties: { a: { type: "string" }, b: { type: "string" } },
-      anyOf: [{ required: ["a"] }, { required: ["b"] }],
-    });
+  it.each([
+    ["requires", { anyOf: [{ required: ["b"] }] }, { b: 1 }],
+    ["pins with a const", { anyOf: [{ const: { b: 1 } }] }, { b: 1 }],
+  ])(
+    "accepts a key the root does not declare when a root branch %s it",
+    (_how, composition, value) => {
+      const schema = declaredToolInputSchema({ type: "object", properties: {}, ...composition });
 
-    expect(accepts(schema, { a: "x" })).toBe(true);
-    expect(accepts(schema, { a: "x", c: 1 })).toBe(false);
-  });
+      expect(accepts(schema, value)).toBe(true);
+    }
+  );
 });

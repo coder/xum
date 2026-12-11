@@ -60,7 +60,7 @@ function normalizeMatchingUnionBranch(
   return undefined;
 }
 
-function normalizeItemsAndProperties(schema: Record<string, unknown>, value: unknown): unknown {
+function normalizeOwnItemsAndProperties(schema: Record<string, unknown>, value: unknown): unknown {
   if (Array.isArray(value)) {
     const itemSchema = schema.items;
     return value.map((item, index) =>
@@ -73,17 +73,19 @@ function normalizeItemsAndProperties(schema: Record<string, unknown>, value: unk
   if (!isRecord(value)) {
     return value;
   }
-  let normalized: Record<string, unknown> = { ...value };
   const properties = isRecord(schema.properties) ? schema.properties : null;
-  if (properties != null) {
-    normalized = normalizeProperties(normalized, properties, requiredPropertyNames(schema));
-  }
+  return properties == null
+    ? { ...value }
+    : normalizeProperties({ ...value }, properties, requiredPropertyNames(schema));
+}
+
+function normalizeItemsAndProperties(schema: Record<string, unknown>, value: unknown): unknown {
+  let normalized = normalizeOwnItemsAndProperties(schema, value);
+  // Each allOf branch constrains the same value, an array's items as much as an object's
+  // properties: an array typed only by an allOf branch gets its omitted fields dropped too.
   if (Array.isArray(schema.allOf)) {
     for (const subSchema of schema.allOf) {
-      normalized = normalizeWorkflowAgentReportPayloadForHostSchema(
-        subSchema,
-        normalized
-      ) as Record<string, unknown>;
+      normalized = normalizeWorkflowAgentReportPayloadForHostSchema(subSchema, normalized);
     }
   }
   return normalized;

@@ -268,6 +268,9 @@ const OPENAI_WORKFLOW_REPORT_UNSUPPORTED_SCHEMA_PROPERTIES = new Set([
   "not",
   "readOnly",
   "then",
+  // The host still enforces it. Strict mode sends every declared property and no undeclared
+  // one, so two items that differ only in an omitted field or an undeclared key arrive equal.
+  "uniqueItems",
   "writeOnly",
 ]);
 

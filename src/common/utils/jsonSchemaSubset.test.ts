@@ -272,6 +272,13 @@ describe("validateJsonSchemaSubset", () => {
     // An object that requires a name it does not declare: strict mode forbids that key.
     const items = { allOf: [{ required: ["a"] }, { type: "object" }] };
     expect(verdict({ type: "object", properties: { r: { type: "array", items } } })).toBe(false);
+    // So does a property-less branch, which constrains that same object.
+    const object = {
+      type: "object",
+      properties: {},
+      oneOf: [{ required: ["b"] }, { enum: [null] }],
+    };
+    expect(verdict({ type: "object", properties: { r: object } })).toBe(false);
   });
 
   test("reports a node that holds both anyOf and oneOf, with its path", () => {
