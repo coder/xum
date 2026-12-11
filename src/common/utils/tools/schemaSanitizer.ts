@@ -348,16 +348,22 @@ function mergeAllOfObjectProperties(schema: Record<string, unknown>): void {
  * Sanitize one node in place. `strict: false` leaves the node itself as open as its author wrote
  * it: a composition branch that declares no properties, beside an object that does (or inside
  * such a branch), constrains that same object, and making it strict would forbid the parent's
- * own properties. The gate reports a branch there that declares properties.
+ * own properties. The gate reports a branch there that declares properties. `inherited` names
+ * what the object a branch constrains requires: such a name stays non-nullable in the branch,
+ * since a null there is no omission and the host rejects it.
  */
-function sanitizeWorkflowAgentReportSchemaNode(schema: unknown, strict = true): void {
+function sanitizeWorkflowAgentReportSchemaNode(
+  schema: unknown,
+  strict = true,
+  inherited: ReadonlySet<string> = new Set()
+): void {
   if (typeof schema !== "object" || schema === null) {
     return;
   }
 
   const obj = schema as Record<string, unknown>;
   mergeAllOfObjectProperties(obj);
-  const requiredBeforeSanitizing = requiredPropertyNames(obj);
+  const requiredBeforeSanitizing = new Set([...requiredPropertyNames(obj), ...inherited]);
   for (const prop of OPENAI_WORKFLOW_REPORT_UNSUPPORTED_SCHEMA_PROPERTIES) {
     delete obj[prop];
   }
@@ -394,7 +400,11 @@ function sanitizeWorkflowAgentReportSchemaNode(schema: unknown, strict = true): 
 
   if (Array.isArray(obj.anyOf)) {
     for (const subSchema of obj.anyOf) {
-      sanitizeWorkflowAgentReportSchemaNode(subSchema, strict && properties == null);
+      sanitizeWorkflowAgentReportSchemaNode(
+        subSchema,
+        strict && properties == null,
+        requiredBeforeSanitizing
+      );
     }
   }
 }

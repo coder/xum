@@ -81,8 +81,9 @@
  * can keep a branch of S from matching. A value is outside "sound" and the round trip when a
  * property-less branch beside the properties rejects the null written for an omitted property:
  * the branch stays as written, and its additionalProperties rules the declared properties too.
- * So is a value with two items of a uniqueItems array that differ only by an omitted property
- * and its null: an omission and a null look the same once every property is sent.
+ * A value with two items of a uniqueItems array that differ only by an omitted property and its
+ * null is outside the round trip: an omission and a null look the same once every property is
+ * sent. "sound" judges it, since the workflow provider schema drops uniqueItems.
  */
 
 import fc from "fast-check";
@@ -120,6 +121,7 @@ const DECIDED_0712 =
 const DECIDED_0812 =
   "Decision by the oracle program lead under delegation from Thomas Kosiewski (GitHub ThomasK33), 2026-12-08";
 const DECIDED_1012 = "Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-10";
+const DECIDED_1112 = "Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-11";
 const TOOL_SHAPE_LIMIT = `MCP tools are built as mcpClient.ts builds them: the MCP SDK's ToolSchema requires an inputSchema with type "object", and the single production caller, tools.ts, passes sanitizeMCPToolsForOpenAI only the tools mcpClient built. A tool with no object inputSchema.jsonSchema, a legacy parameters tool, and a declaredToolInputSchema call without an inputSchema are outside the domain (${DECIDED_0712}).`;
 const MCP_SPEC =
   'MCP specification 2025-11-25 (schema.ts): Tool.inputSchema is "A JSON Schema object defining the expected parameters for the tool", with `properties?: { [key: string]: object }`, and CallToolRequestParams.arguments is `{ [key: string]: unknown }`';
@@ -304,6 +306,11 @@ const LEAVES: readonly { name: string; schema: Json }[] = [
   // Branches that only constrain the object their parent describes.
   { name: "requires a", schema: { required: ["a"] } },
   { name: "requires b", schema: { required: ["b"] } },
+  // A node without properties that requires a name only its anyOf branch declares.
+  {
+    name: "requires a, which only its anyOf branch declares",
+    schema: { required: ["a"], anyOf: [{ type: "object", properties: { a: { type: "string" } } }] },
+  },
 ];
 const leafNamed = (name: string): number => LEAVES.findIndex((leaf) => leaf.name === name);
 
@@ -360,6 +367,7 @@ const ALL_OF_EXTRAS = [
   "nothing more",
   "the first property again, as true",
   "an optional property n that is false",
+  "a property p that only the branch declares and the object requires",
 ] as const;
 
 interface PropSpec {
@@ -566,6 +574,10 @@ function objectSchemaOf(spec: ObjectSpec): JsonObject {
     if (extra === "the first property again, as true" && props.length > 0)
       declared[NAMES[props[0].name]] = true;
     if (extra === "an optional property n that is false") declared.n = false;
+    if (extra === "a property p that only the branch declares and the object requires") {
+      declared.p = { type: "string" };
+      schema.required = [...(Array.isArray(schema.required) ? schema.required : []), "p"];
+    }
     schema.allOf = [{ required: ["m"], properties: declared }];
   }
   if (spec.minProperties) schema.minProperties = 1;
@@ -819,13 +831,10 @@ function liftWorkflow(schema: Json, value: Json): Json {
     );
   if (Array.isArray(value) && schema.items !== undefined)
     return mapItems(schema.items, value, liftWorkflow);
-  // A name an allOf branch declares again is merged as allOf (workflowObject): the provider merges
-  // the branch into the node's own schema, so the lift goes through each part's branches too.
-  let lifted = value;
-  if (Array.isArray(schema.allOf))
-    for (const part of schema.allOf) lifted = liftWorkflow(part, lifted);
-  const branch = branchesOf(schema).find((option) => accepts(option, lifted));
-  return branch === undefined ? lifted : liftWorkflow(branch, lifted);
+  // No lift goes through an allOf on a node that is no object: the sanitizer deletes allOf and
+  // merges only an object's type and properties, so the provider sends such a value as written.
+  const branch = branchesOf(schema).find((option) => accepts(option, value));
+  return branch === undefined ? value : liftWorkflow(branch, value);
 }
 
 /** A branch as it is written, for a reader that is not the host's Ajv. */
@@ -833,30 +842,40 @@ const asWritten = (branch: Json): Json => branch;
 
 /**
  * What the workflow host owes for a value the model sent. `view` is how the reader sees a
- * composition's branch: as the host's Ajv does, unless the caller says otherwise.
+ * composition's branch: as the host's Ajv does, unless the caller says otherwise. `inherited`
+ * names what the object a composition's branch constrains requires: a null sent there is kept.
  */
-function lowerWorkflow(schema: Json, value: Json, view: (branch: Json) => Json = hostView): Json {
+function lowerWorkflow(
+  schema: Json,
+  value: Json,
+  view: (branch: Json) => Json = hostView,
+  inherited: ReadonlySet<string> = new Set()
+): Json {
   if (!isRecord(schema)) return value;
   let lowered = value;
   const object = isRecord(value) ? workflowObject(schema) : undefined;
+  const required = new Set([...requiredNames(schema), ...inherited]);
   if (object !== undefined && isRecord(value))
     lowered = objectOf(
       Object.entries(value).flatMap(([name, inner]): [string, Json][] => {
         const propSchema = object.properties.get(name);
         if (propSchema === undefined) return [[name, inner]];
-        if (inner === null && !object.required.has(name) && !acceptsNull(propSchema)) return [];
+        if (inner === null && !required.has(name) && !acceptsNull(propSchema)) return [];
         return [[name, lowerWorkflow(propSchema, inner, view)]];
       })
     );
   else if (Array.isArray(value) && schema.items !== undefined)
     lowered = mapItems(schema.items, value, (items, item) => lowerWorkflow(items, item, view));
-  // Each allOf branch applies to the same value, so its items and compositions lower it too.
+  // Each allOf branch applies to the same value, so its items and compositions lower it too. A
+  // null on a name the object requires is sent on a required property, which the host reports
+  // as sent, not as missing (DECIDED_0812).
   if (Array.isArray(schema.allOf))
-    for (const part of schema.allOf) lowered = lowerWorkflow(part, lowered, view);
+    for (const part of schema.allOf) lowered = lowerWorkflow(part, lowered, view, required);
   // A value inside a composition is matched to the first branch that validates, as the reader
-  // sees the branch: the host, without a property named __proto__.
+  // sees the branch: the host, without a property named __proto__. The branch constrains the
+  // same object, so a null on a name the object requires is kept there too.
   for (const branch of branchesOf(schema)) {
-    const candidate = lowerWorkflow(branch, lowered, view);
+    const candidate = lowerWorkflow(branch, lowered, view, required);
     if (accepts(view(branch), candidate)) return candidate;
   }
   return lowered;
@@ -1008,9 +1027,33 @@ const nullsEqualItems = (schema: Json, value: Json, withNulls: WithNulls): boole
 const liftBreaksBranch = (plan: Pick<SchemaPlan, "path" | "schema">, value: Json): boolean =>
   plan.path === "workflow" && nullBreaksBranch(plan.schema, value, liftWorkflow, degradeWorkflow);
 
-/** Whether the provider schema must reject a workflow value's lift for two items made equal. */
+/**
+ * Whether a workflow value's lift makes two items of a uniqueItems array equal. The provider
+ * schema drops uniqueItems, so "sound" judges such a value; the state shows the law reaches it.
+ */
 const liftEqualsItems = (plan: Pick<SchemaPlan, "path" | "schema">, value: Json): boolean =>
   plan.path === "workflow" && nullsEqualItems(plan.schema, value, liftWorkflow);
+
+const NULL_ON_BRANCH_REQUIRED =
+  "a null sent on a name the object requires that only a branch declares";
+/**
+ * Whether a value sends null on a name that a node without properties requires and only its
+ * anyOf/oneOf branch declares, with exactly the keys that branch declares and none its strict
+ * objects drop: strict mode could send it as it is, unless the provider schema rejects the null.
+ */
+const nullOnBranchRequired = (plan: Pick<SchemaPlan, "schema">, value: Json): boolean =>
+  canonical(liftWorkflow(plan.schema, value)) === canonical(value) &&
+  someLiftedNode(plan.schema, value, (node, part) => {
+    if (!isRecord(part) || isRecord(node.properties)) return false;
+    const required = [...requiredNames(node)];
+    return branchesOf(node).some((branch) => {
+      const declared = isRecord(branch) && isRecord(branch.properties) ? branch.properties : {};
+      return (
+        sortedNames(Object.keys(part)) === sortedNames(Object.keys(declared)) &&
+        required.some((name) => part[name] === null && hasOwn(declared, name))
+      );
+    });
+  });
 
 /** What the host makes of v at a node of S: the host's lowering of the node's lift of v. */
 const hostRoundTrip = (node: Json, value: Json): Json =>
@@ -2007,6 +2050,11 @@ function schemaStates(plan: SchemaPlan): string[] {
     states.add("a lift whose null a branch beside the properties rejects");
   if (plan.values.some((value) => liftEqualsItems(plan, value)))
     states.add("a lift that makes two unique items equal");
+  if (
+    plan.path === "workflow" &&
+    plan.candidates.some((value) => nullOnBranchRequired(plan, value))
+  )
+    states.add(NULL_ON_BRANCH_REQUIRED);
   for (const { schema, depth } of positions(plan.schema)) {
     if (!isRecord(schema)) continue;
     if (depth > 0 && isRecord(schema.properties) && branchesOf(schema).length > 0)
@@ -2032,6 +2080,7 @@ const SCHEMA_STATES = [
   "a value accepted only through a propertyNames the MCP sanitizer drops",
   "a lift whose null a branch beside the properties rejects",
   "a lift that makes two unique items equal",
+  NULL_ON_BRANCH_REQUIRED,
   "a composition beside properties below the root",
   "an optional prototype-named property",
   "an optional const",
@@ -2868,9 +2917,9 @@ const CAMPAIGN_SHAPES: readonly Shape[] = [
     ),
   },
   {
-    // c is an array typed only by an allOf: the provider merges it in, so strict mode closes the
-    // free-form items and the lift drops their keys, and items that differ only by those keys
-    // arrive equal (seed 61 of the round trip's campaign).
+    // c is an array typed only by an allOf: the sanitizer deletes the allOf and merges nothing
+    // into a node that is no object, so the provider sends c as written (an open {}), the free-form
+    // items keep their keys and arrive distinct (seed 61 of the round trip's campaign).
     name: "unique free-form items in an array an allOf types",
     enters: ["a lifted value differs from its original"],
     paths: ["workflow"],
@@ -2887,6 +2936,14 @@ const CAMPAIGN_SHAPES: readonly Shape[] = [
         ],
       }),
     ]),
+  },
+  {
+    // c requires a, which only its anyOf branch declares: a null the model sends on a is no
+    // omission, so the provider schema must not admit it (seeds 7 and 61 of the faithful campaign).
+    name: "a name the object requires that only its anyOf branch declares",
+    enters: [NULL_ON_BRANCH_REQUIRED],
+    paths: ["workflow"],
+    root: object([required("c", leaf("requires a, which only its anyOf branch declares"))]),
   },
 ];
 
@@ -2968,7 +3025,7 @@ oracleProperty({
     statement:
       "For every schema S that the gate accepts (workflow) or that a server sends (MCP), and every value v that S accepts, the provider schema P accepts lift(v): v with null written for each omitted optional property reachable through properties and items, and without the keys a strict object no longer declares. So every optional field can be omitted by sending null.",
     authority: `${SANITIZER_DOCS} ${OPENAI_STRICT} Commit bad3c4f2f (#4206). ${DECISIONS}`,
-    limits: `Properties inside composition branches and in $defs are not widened on the MCP path (schemaSanitizer.ts widenOptionalProperties). lift drops undeclared keys under a strict object: every workflow object, and the MCP root when the server sends no additionalProperties and the root holds no allOf, anyOf or oneOf (mcpClient.ts declaredToolInputSchema; ${DECIDED_1012}). An object-level oneOf or anyOf is not lifted on the MCP path: OpenAI runs such a tool non-strict (${DECIDED_0712}). A value that S accepts only through keys lift drops is outside the domain: S rejects it once they are gone (a const or an enum names them, or a oneOf or uniqueItems tells two values apart by them), and a closed object cannot carry them (coder/xum#8500). On the MCP path a value that S rejects once every propertyNames is gone is outside the domain too: the sanitizer drops propertyNames from every position the SDK reads, and inside a oneOf, a not or an if that can narrow the schema (a second oneOf branch starts to match) (coder/xum#8500; ${DECIDED_1012}). On the workflow path a value is outside the domain when a branch beside the properties accepts its object but rejects the lifted one for a null that lift writes: the branch declares no properties and stays as its author wrote it ("strict shape"), so its additionalProperties rules the declared properties too, and OpenAI runs that tool non-strict (coder/xum#8500; ${DECIDED_1012}). So is a workflow value with two items of a uniqueItems array that differ only by an omitted optional property and its null: lifted they are equal (coder/xum#8500, stated while the provider schema kept uniqueItems, which it drops since ${DECIDED_1012}). Generated MCP schemas hold no $ref or $defs; one constructed history holds an optional $ref into definitions, which the sanitizer wraps as nullable. ${TOOL_SHAPE_LIMIT}`,
+    limits: `Properties inside composition branches and in $defs are not widened on the MCP path (schemaSanitizer.ts widenOptionalProperties). lift drops undeclared keys under a strict object: every workflow object, and the MCP root when the server sends no additionalProperties and the root holds no allOf, anyOf or oneOf (mcpClient.ts declaredToolInputSchema; ${DECIDED_1012}). An object-level oneOf or anyOf is not lifted on the MCP path: OpenAI runs such a tool non-strict (${DECIDED_0712}). A value that S accepts only through keys lift drops is outside the domain: S rejects it once they are gone (a const or an enum names them, or a oneOf or uniqueItems tells two values apart by them), and a closed object cannot carry them (coder/xum#8500). On the MCP path a value that S rejects once every propertyNames is gone is outside the domain too: the sanitizer drops propertyNames from every position the SDK reads, and inside a oneOf, a not or an if that can narrow the schema (a second oneOf branch starts to match) (coder/xum#8500; ${DECIDED_1012}). On the workflow path a value is outside the domain when a branch beside the properties accepts its object but rejects the lifted one for a null that lift writes: the branch declares no properties and stays as its author wrote it ("strict shape"), so its additionalProperties rules the declared properties too, and OpenAI runs that tool non-strict (coder/xum#8500; ${DECIDED_1012}). A workflow value with two items of a uniqueItems array that differ only by an omitted optional property and its null is inside the law: lifted they are equal, and the workflow provider schema drops uniqueItems (${DECIDED_1012}), so the limit coder/xum#8500 stated for it is gone (${DECIDED_1112}). Generated MCP schemas hold no $ref or $defs; one constructed history holds an optional $ref into definitions, which the sanitizer wraps as nullable. ${TOOL_SHAPE_LIMIT}`,
   },
   histories: {
     arbitrary: schemaHistory,
@@ -2984,14 +3041,13 @@ oracleProperty({
   resolve: resolveSchema,
   reached: (plan) => schemaStates(plan),
   // Outside the law (null): a value that S accepts only through keys that lift drops, or only
-  // through a propertyNames that the MCP sanitizer drops, a lift whose null a branch beside the
-  // properties rejects, and a lift that makes two items of a uniqueItems array equal.
+  // through a propertyNames that the MCP sanitizer drops, and a lift whose null a branch beside
+  // the properties rejects.
   model: (plan) =>
     plan.values.map((value, index) =>
       onlyThroughDroppedKeys(plan, value) ||
       onlyThroughPropertyNames(plan, value) ||
-      liftBreaksBranch(plan, value) ||
-      liftEqualsItems(plan, value)
+      liftBreaksBranch(plan, value)
         ? null
         : plan.lifted[index]
     ),
@@ -3040,6 +3096,7 @@ const FAITHFUL_STATES = [
   "an optional property that admits null",
   "an optional property that rejects null",
   "an optional prototype-named property",
+  NULL_ON_BRANCH_REQUIRED,
 ];
 
 /** The schema as the host's Ajv reads it: a property named __proto__ is not declared. */
@@ -3275,13 +3332,8 @@ function roundTrip(schema: Json, value: Json, nulls = true): Json {
     );
   if (Array.isArray(value) && schema.items !== undefined)
     return mapItems(schema.items, value, (items, item) => roundTrip(items, item, nulls));
-  // As the lift does: a value that an allOf part types (an array whose items only the part
-  // declares) goes through that part too.
-  let back = value;
-  if (Array.isArray(schema.allOf))
-    for (const part of schema.allOf) back = roundTrip(part, back, nulls);
-  const branch = branchesOf(schema).find((option) => accepts(option, back));
-  return branch === undefined ? back : roundTrip(branch, back, nulls);
+  const branch = branchesOf(schema).find((option) => accepts(option, value));
+  return branch === undefined ? value : roundTrip(branch, value, nulls);
 }
 
 const workflowHistory: fc.Arbitrary<SchemaHistory> = fc.record({
@@ -4526,6 +4578,30 @@ const HOST_VALUES: readonly {
       { kind: { a: null, x: "s" }, m: "a" },
       { b: [{ id: "z" }], c: [{ id: null }], m: 3 },
     ],
+  },
+  {
+    // Only the allOf branch declares p, and the object requires it: the null sent there is
+    // reported as sent (a type error), not as a missing property.
+    name: "a null on a name the object requires and only its allOf branch declares",
+    enters: [],
+    root: object([optional("a", leaf("string"))], {
+      allOf: true,
+      allOfExtra: ALL_OF_EXTRAS.indexOf(
+        "a property p that only the branch declares and the object requires"
+      ),
+    }),
+    values: [
+      { m: "s", p: null },
+      { a: "s", m: "s", p: null },
+    ],
+  },
+  {
+    // c requires a and only its anyOf branch declares it: the null sent there is reported as
+    // sent (a type error beside the anyOf's), not as a missing property.
+    name: "a null on a name the object requires and only its anyOf branch declares",
+    enters: ["a value rejected with errors of several kinds"],
+    root: object([required("c", leaf("requires a, which only its anyOf branch declares"))]),
+    values: [{ c: { a: null } }, { c: { a: null, b: "s" } }],
   },
 ];
 const hostConstructed = HOST_VALUES.map(({ name, values, enters, root }) => ({

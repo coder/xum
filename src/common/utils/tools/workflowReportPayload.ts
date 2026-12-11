@@ -40,10 +40,14 @@ function branchAccepts(option: unknown, value: unknown): boolean {
   return typeof option === "boolean" ? option : validateJsonSchemaSubset(option, value).success;
 }
 
-/** The value normalized by the first anyOf (then oneOf) branch that accepts it, if any. */
+/**
+ * The value normalized by the first anyOf (then oneOf) branch that accepts it, if any. A branch
+ * constrains the same object, so it keeps the names in `required`, the ones the object requires.
+ */
 function normalizeMatchingUnionBranch(
   schema: Record<string, unknown>,
-  value: unknown
+  value: unknown,
+  required: ReadonlySet<string>
 ): { value: unknown } | undefined {
   for (const keyword of ["anyOf", "oneOf"] as const) {
     const options = schema[keyword];
@@ -51,7 +55,7 @@ function normalizeMatchingUnionBranch(
       continue;
     }
     for (const option of options) {
-      const normalized = normalizeWorkflowAgentReportPayloadForHostSchema(option, value);
+      const normalized = normalizeForHostSchema(option, value, required);
       if (branchAccepts(option, normalized)) {
         return { value: normalized };
       }
@@ -60,7 +64,11 @@ function normalizeMatchingUnionBranch(
   return undefined;
 }
 
-function normalizeOwnItemsAndProperties(schema: Record<string, unknown>, value: unknown): unknown {
+function normalizeOwnItemsAndProperties(
+  schema: Record<string, unknown>,
+  value: unknown,
+  required: Set<string>
+): unknown {
   if (Array.isArray(value)) {
     const itemSchema = schema.items;
     return value.map((item, index) =>
@@ -76,19 +84,42 @@ function normalizeOwnItemsAndProperties(schema: Record<string, unknown>, value: 
   const properties = isRecord(schema.properties) ? schema.properties : null;
   return properties == null
     ? { ...value }
-    : normalizeProperties({ ...value }, properties, requiredPropertyNames(schema));
+    : normalizeProperties({ ...value }, properties, required);
 }
 
-function normalizeItemsAndProperties(schema: Record<string, unknown>, value: unknown): unknown {
-  let normalized = normalizeOwnItemsAndProperties(schema, value);
+function normalizeItemsAndProperties(
+  schema: Record<string, unknown>,
+  value: unknown,
+  required: Set<string>
+): unknown {
+  let normalized = normalizeOwnItemsAndProperties(schema, value, required);
   // Each allOf branch constrains the same value, an array's items as much as an object's
   // properties: an array typed only by an allOf branch gets its omitted fields dropped too.
   if (Array.isArray(schema.allOf)) {
     for (const subSchema of schema.allOf) {
-      normalized = normalizeWorkflowAgentReportPayloadForHostSchema(subSchema, normalized);
+      normalized = normalizeForHostSchema(subSchema, normalized, required);
     }
   }
   return normalized;
+}
+
+/**
+ * `inherited` names what the object a composition's branch constrains requires: a null sent on
+ * such a name is a value on a required property, kept so validation reports it as sent, not as
+ * missing.
+ */
+function normalizeForHostSchema(
+  schema: unknown,
+  value: unknown,
+  inherited: ReadonlySet<string>
+): unknown {
+  if (!isRecord(schema)) {
+    return value;
+  }
+  const required = new Set([...requiredPropertyNames(schema), ...inherited]);
+  const normalized = normalizeItemsAndProperties(schema, value, required);
+  const match = normalizeMatchingUnionBranch(schema, normalized, required);
+  return match === undefined ? normalized : match.value;
 }
 
 /**
@@ -102,10 +133,5 @@ export function normalizeWorkflowAgentReportPayloadForHostSchema(
   schema: unknown,
   value: unknown
 ): unknown {
-  if (!isRecord(schema)) {
-    return value;
-  }
-  const normalized = normalizeItemsAndProperties(schema, value);
-  const match = normalizeMatchingUnionBranch(schema, normalized);
-  return match === undefined ? normalized : match.value;
+  return normalizeForHostSchema(schema, value, new Set());
 }
