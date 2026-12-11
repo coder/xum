@@ -40,10 +40,14 @@ function branchAccepts(option: unknown, value: unknown): boolean {
   return typeof option === "boolean" ? option : validateJsonSchemaSubset(option, value).success;
 }
 
-/** The value normalized by the first anyOf (then oneOf) branch that accepts it, if any. */
+/**
+ * The value normalized by the first anyOf (then oneOf) branch that accepts it, if any. A branch
+ * constrains the same object, so it keeps the names in `required`, the ones the object requires.
+ */
 function normalizeMatchingUnionBranch(
   schema: Record<string, unknown>,
-  value: unknown
+  value: unknown,
+  required: ReadonlySet<string>
 ): { value: unknown } | undefined {
   for (const keyword of ["anyOf", "oneOf"] as const) {
     const options = schema[keyword];
@@ -51,7 +55,7 @@ function normalizeMatchingUnionBranch(
       continue;
     }
     for (const option of options) {
-      const normalized = normalizeWorkflowAgentReportPayloadForHostSchema(option, value);
+      const normalized = normalizeForHostSchema(option, value, required);
       if (branchAccepts(option, normalized)) {
         return { value: normalized };
       }
@@ -83,16 +87,11 @@ function normalizeOwnItemsAndProperties(
     : normalizeProperties({ ...value }, properties, required);
 }
 
-/**
- * `inherited` names what the object an allOf branch constrains requires: a null sent on such a
- * name is a value on a required property, kept so validation reports it as sent, not as missing.
- */
 function normalizeItemsAndProperties(
   schema: Record<string, unknown>,
   value: unknown,
-  inherited: ReadonlySet<string>
+  required: Set<string>
 ): unknown {
-  const required = new Set([...requiredPropertyNames(schema), ...inherited]);
   let normalized = normalizeOwnItemsAndProperties(schema, value, required);
   // Each allOf branch constrains the same value, an array's items as much as an object's
   // properties: an array typed only by an allOf branch gets its omitted fields dropped too.
@@ -104,6 +103,11 @@ function normalizeItemsAndProperties(
   return normalized;
 }
 
+/**
+ * `inherited` names what the object a composition's branch constrains requires: a null sent on
+ * such a name is a value on a required property, kept so validation reports it as sent, not as
+ * missing.
+ */
 function normalizeForHostSchema(
   schema: unknown,
   value: unknown,
@@ -112,8 +116,9 @@ function normalizeForHostSchema(
   if (!isRecord(schema)) {
     return value;
   }
-  const normalized = normalizeItemsAndProperties(schema, value, inherited);
-  const match = normalizeMatchingUnionBranch(schema, normalized);
+  const required = new Set([...requiredPropertyNames(schema), ...inherited]);
+  const normalized = normalizeItemsAndProperties(schema, value, required);
+  const match = normalizeMatchingUnionBranch(schema, normalized, required);
   return match === undefined ? normalized : match.value;
 }
 
