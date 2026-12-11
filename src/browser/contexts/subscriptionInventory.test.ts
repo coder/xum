@@ -37,6 +37,7 @@ const RESTART_RULES: Record<string, RestartRule> = {
   "src/browser/components/TerminalView/TerminalView.tsx": "effect-deps",
   "src/browser/components/TitleBar/TitleBar.tsx": "effect-deps",
   "src/browser/components/UpdateRestartOverlay/UpdateRestartOverlay.tsx": "effect-deps",
+  "src/browser/components/WatchersList/WatchersList.tsx": "effect-deps",
   "src/browser/contexts/ProjectContext.tsx": "effect-deps",
   "src/browser/contexts/WorkspaceContext.tsx": "effect-deps",
   "src/browser/features/About/AboutDialog.tsx": "effect-deps",

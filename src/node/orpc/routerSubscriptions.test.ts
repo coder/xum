@@ -1,8 +1,14 @@
 import { expect, test } from "bun:test";
 import { EventEmitter } from "node:events";
+import * as fsPromises from "node:fs/promises";
+import * as os from "node:os";
+import * as path from "node:path";
 import { TestClock } from "effect/testing";
 import { SUBSCRIPTION_HEARTBEAT_INTERVAL_MS } from "@/constants/orpcSubscriptions";
 import { disposeAppRuntime, makeAppRuntime } from "@/node/services/di/appRuntime";
+import { BashMonitorRegistryStore } from "@/node/services/bashMonitorRegistryStore";
+import { DurableWatchers } from "@/node/services/watchers/durableWatchers";
+import { stopWatcher } from "@/node/services/workspaceOperations";
 import type { ORPCContext } from "./context";
 import {
   attachTerminal,
@@ -10,6 +16,7 @@ import {
   subscribeMetadata,
   subscribeMemoryChanges,
   subscribeWorkspaceChat,
+  subscribeWatchers,
 } from "./routerSubscriptions";
 
 test("subscription handlers forward the oRPC runtime Clock", async () => {
@@ -240,5 +247,77 @@ test("a pop-out attach hides its session from listSessions until the stream ends
     popout.abort();
     await sidebarStream.return(undefined);
     await disposeAppRuntime(app.managed);
+  }
+});
+
+test("the watchers subscription sends the list on connect and after each change, and Stop ends a watcher", async () => {
+  const app = makeAppRuntime(TestClock.layer());
+  const sessionsDir = await fsPromises.mkdtemp(path.join(os.tmpdir(), "watchers-subscription-"));
+  const registry = new BashMonitorRegistryStore({ sessionsDir });
+  const noProcesses = { peekProcess: () => null, list: () => Promise.resolve([]) };
+  const watchers = new DurableWatchers({
+    registry,
+    processes: noProcesses as never,
+    workspaceState: () => "archived",
+  });
+  const arm = (name: string) =>
+    registry.upsert({
+      processId: name,
+      taskId: `bash:${name}`,
+      workspaceId: "ws",
+      filter: "FAIL",
+      filterExclude: false,
+      script: "check",
+      createdAt: "2026-12-01T00:00:00.000Z",
+      durable: {
+        name,
+        script: "check",
+        context: "reset",
+        cooldownMs: 0,
+        failures: 2,
+        nextRunAt: "2026-12-01T00:10:00.000Z",
+      },
+    });
+  await arm("ci");
+  const context = {
+    "effect/context": app.context,
+    config: { findWorkspace: (id: string) => (id === "ws" ? {} : null) },
+    workspaceService: {
+      durableWatchers: watchers,
+      onBackgroundBashChange: () => undefined,
+      offBackgroundBashChange: () => undefined,
+    },
+  } as unknown as ORPCContext;
+  const controller = new AbortController();
+  const iterator = subscribeWatchers(context, "ws", controller.signal);
+  const nextNames = async () => {
+    const event = await iterator.next();
+    return event.done ? null : event.value.watchers.map((watcher) => watcher.name);
+  };
+  try {
+    const first = await iterator.next();
+    expect(first.done ? null : first.value.watchers).toEqual([
+      {
+        name: "ci",
+        taskId: "watch:ci",
+        processId: "ci",
+        createdAt: "2026-12-01T00:00:00.000Z",
+        running: false,
+        failures: 2,
+        nextRunAt: "2026-12-01T00:10:00.000Z",
+      },
+    ]);
+    await arm("dev");
+    await watchers.reconcile("ws");
+    expect(await nextNames()).toEqual(["ci", "dev"]);
+    expect(await stopWatcher(context, "ws", "ci")).toEqual({ success: true, data: undefined });
+    expect(await nextNames()).toEqual(["dev"]);
+    expect((await stopWatcher(context, "ws", "ci")).success).toBe(false);
+    expect((await stopWatcher(context, "../ws", "dev")).success).toBe(false);
+  } finally {
+    controller.abort();
+    await iterator.return(undefined);
+    await disposeAppRuntime(app.managed);
+    await fsPromises.rm(sessionsDir, { recursive: true, force: true });
   }
 });

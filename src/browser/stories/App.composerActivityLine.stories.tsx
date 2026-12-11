@@ -12,6 +12,7 @@ import type { ComponentType } from "react";
 import { expect, screen, userEvent, waitFor, within } from "storybook/test";
 
 import { DEFAULT_MODEL } from "@/common/constants/knownModels";
+import type { WatcherListItem } from "@/common/orpc/schemas/api";
 import type { WorkspaceChatMessage } from "@/common/orpc/types";
 import type { TodoItem } from "@/common/types/tools";
 import { MOBILE_TOUCH_TARGET_PX } from "@/constants/layout";
@@ -67,15 +68,32 @@ const BACKGROUND_BASHES = [
   },
 ];
 
+const WATCHERS: WatcherListItem[] = [
+  {
+    // The longest name a watcher can have: 48 characters with no space to wrap at.
+    name: "testflight-build-4821-processing-status-release1",
+    taskId: "watch:testflight-build-4821-processing-status-release1",
+    processId: "testflight-build-4821-processing-status-release1",
+    createdAt: new Date(STABLE_TIMESTAMP - 600_000).toISOString(),
+    running: false,
+    failures: 2,
+    // Overdue: the next pass starts it.
+    nextRunAt: new Date(STABLE_TIMESTAMP - 5_000).toISOString(),
+    // STABLE_TIMESTAMP is a minute before the story clock, so 168 h would floor to 6d.
+    expiresAt: new Date(STABLE_TIMESTAMP + 169 * 3_600_000).toISOString(),
+  },
+];
+
 // Set by the story setup so the play can end the streaming turn.
 let emitChat: (event: WorkspaceChatMessage) => void = () => {
   throw new Error("ComposerActivityLine story setup has not run");
 };
 
-// "sub-agents-only" drops the TODO list and every other chip, leaving one bordered chip.
+// "sub-agents-only" drops the TODO list and every other chip, leaving one bordered chip;
+// "watchers" adds the watchers chip to that.
 function setupActivityLineStory(
   workspaceId: string,
-  activity: "worst-case" | "sub-agents-only" = "worst-case"
+  activity: "worst-case" | "sub-agents-only" | "watchers" = "worst-case"
 ) {
   const worstCase = activity === "worst-case";
   const parent = createWorkspace({
@@ -168,6 +186,7 @@ function setupActivityLineStory(
       ])
     ),
     backgroundProcesses: new Map(worstCase ? [[workspaceId, BACKGROUND_BASHES]] : []),
+    watchers: new Map(activity === "watchers" ? [[workspaceId, WATCHERS]] : []),
     additionalSystemContexts: new Map(
       worstCase
         ? [[workspaceId, { content: "Merge one PR at a time, bottom first.", enabled: true }]]
@@ -511,6 +530,37 @@ export const WorstCasePhone: AppStory = {
     await assertSheetTabs(line);
     await assertSheetFocusWhenChipHides(line, "ws-activity-line-phone");
     await assertSheetChords(canvasElement);
+  },
+};
+
+// A watcher's long name and detail wrap on a phone instead of running past the sheet's edge.
+export const WatchersPhone: AppStory = {
+  globals: {
+    viewport: { value: "mobile1", isRotated: false },
+  },
+  render: () => (
+    <AppWithMocks setup={() => setupActivityLineStory("ws-activity-line-watchers", "watchers")} />
+  ),
+  parameters: {
+    ...appMeta.parameters,
+    pixel: PIXEL_DISABLED,
+  },
+  play: async ({ canvasElement }) => {
+    const line = await findLine(canvasElement, 2);
+    await openChatActivityPanel(line, "WatchersList");
+    const panel = await findChatActivityPanel();
+    const row = await waitFor(() => {
+      const found = panel.querySelector<HTMLElement>("[data-watcher-row]");
+      if (found == null) throw new Error("No watcher row in the panel");
+      return found;
+    });
+    await expect(within(row).getByText(/next run due now/)).toBeVisible();
+    await expect(within(row).getByText(/expires in 7d/)).toBeVisible();
+    for (const text of row.querySelectorAll<HTMLElement>("div > div")) {
+      await expect(text.scrollWidth).toBeLessThanOrEqual(text.clientWidth);
+    }
+    const stop = within(row).getByRole("button", { name: /Stop watcher/ });
+    await expect(stop.getBoundingClientRect().right).toBeLessThanOrEqual(window.innerWidth);
   },
 };
 
