@@ -7,6 +7,7 @@
  */
 import type { NestedToolCall } from "@/common/orpc/schemas/message";
 import type { BridgeCallRecord } from "@/common/types/stream";
+import { isDynamicToolPart } from "@/common/types/toolParts";
 import { isPlainObject } from "@/common/utils/isPlainObject";
 import { TOOL_OUTPUT_UI_ONLY_FIELD } from "@/common/utils/tools/toolOutputUiOnly";
 
@@ -31,6 +32,22 @@ export function bridgeCallAsNestedCall(record: BridgeCallRecord): NestedToolCall
 /** The key of one bash call: its assistant message and its tool call. */
 export function bashCallKey(messageId: string, bashToolCallId: string): string {
   return `${messageId}\u0000${bashToolCallId}`;
+}
+
+/**
+ * A message's parts with each bash call's bridged calls after it, as the tool parts flat mode
+ * stores, for readers that scan a turn's tool calls in order (a child's agent_report).
+ */
+export function partsWithBridgedCalls(
+  messageId: string,
+  parts: readonly unknown[],
+  byBashCall: ReadonlyMap<string, readonly NestedToolCall[]>
+): unknown[] {
+  return parts.flatMap((part) => {
+    if (!isDynamicToolPart(part) || part.toolName !== "bash") return [part];
+    const calls = byBashCall.get(bashCallKey(messageId, part.toolCallId)) ?? [];
+    return [part, ...calls.map((call) => ({ type: "dynamic-tool", ...call }))];
+  });
 }
 
 /** Each bash call's bridged calls as nested calls, in side-log order. */

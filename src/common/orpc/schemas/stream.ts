@@ -326,6 +326,8 @@ export const StreamEndEventSchema = z.object({
       modelFallback: ModelFallbackRecordSchema.optional(),
       // Present when the composer's Auto entry routed this turn.
       autoModelRouting: AutoModelRoutingRecordSchema.optional(),
+      // The turn ran in bash-only mode (toolMode.ts); absent for every other mode.
+      toolMode: z.literal("bashOnly").optional().catch(undefined),
       // Total usage across all steps (for cost calculation)
       usage: LanguageModelV2UsageSchema.optional(),
       // Last step's usage only (for context window display - inputTokens = current context size)
