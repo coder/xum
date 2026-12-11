@@ -14,7 +14,10 @@ import { isPluginHookNoticeEvent } from "@/common/orpc/types";
 import type { TodoItem } from "@/common/types/tools";
 import { getTodoFilePath } from "@/node/services/todos/todoStorage";
 import { TURN_STOP_PROMPT_MAX_CHARS } from "./agentPlugins/promptHooks";
-import { TODO_TURN_END_NUDGE } from "@/node/services/agentNotifications/todoTurnEndNudge";
+import {
+  BASH_ONLY_TODO_TURN_END_NUDGE,
+  TODO_TURN_END_NUDGE,
+} from "@/node/services/agentNotifications/todoTurnEndNudge";
 import {
   LAYOUT_TURN_END_NUDGE,
   STATUS_PAGE_TURN_END_NUDGE,
@@ -92,6 +95,8 @@ async function setup(
     streamRouting?: (turn: number) => AutoModelRoutingRecord | undefined;
     /** A refusal fallback answered turn N with this model (stream-end metadata). */
     fallbackModel?: (turn: number) => string | undefined;
+    /** Every turn ran bash-only (stream-end metadata). */
+    toolMode?: "bashOnly";
     /** Runs while turn N streams, before it ends. */
     whileStreaming?: (turn: number, h: AgentSessionHarness) => void;
     /** Every turn's status page earns the Agent interface view's turn-end nudge. */
@@ -140,7 +145,10 @@ async function setup(
                 streamEnd: {
                   type: "stream-end",
                   workspaceId,
-                  metadata: endMetadata(input.fallbackModel?.(turns)),
+                  metadata: {
+                    ...endMetadata(input.fallbackModel?.(turns)),
+                    ...(input.toolMode != null ? { toolMode: input.toolMode } : {}),
+                  },
                   parts: input.parts?.(turns) ?? [{ type: "text", text: `reply ${turns}` }],
                 },
               };
@@ -1146,7 +1154,7 @@ describe("todo turn-end nudge", () => {
       },
       { type: "text", text: "Fixed." },
     ];
-    const { h, streams } = await setup({ parts: bashThenReply });
+    const { h, streams } = await setup({ parts: bashThenReply, toolMode: "bashOnly" });
     await writeTodos(h, openTodos);
     const sideLog = new BridgeCallLog(h.config.sessionsDir);
     const bridgedTodoWrite = (messageId: string, ok: boolean) =>
@@ -1175,7 +1183,8 @@ describe("todo turn-end nudge", () => {
     await h.session.sendMessage("now lint", options);
     await settle(h);
     expect(streams()).toBe(3);
-    expect(await userTexts(h)).toEqual(["fix the bug", "now lint", TODO_TURN_END_NUDGE]);
+    // The nudge names todo_write as the `xum tool` command the turn runs it as.
+    expect(await userTexts(h)).toEqual(["fix the bug", "now lint", BASH_ONLY_TODO_TURN_END_NUDGE]);
   });
 
   test("the nudge reads the list in the session's SessionFiles", async () => {

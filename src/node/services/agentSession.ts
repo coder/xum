@@ -125,6 +125,7 @@ import {
   mergeTurnStopContinuation,
   needsTodoTurnEndNudge,
   resumedStreamStartedByUserMessage,
+  BASH_ONLY_TODO_TURN_END_NUDGE,
   TODO_TURN_END_NUDGE,
   streamStartedByUserMessage,
   type TurnStopContinuation,
@@ -1095,7 +1096,12 @@ export interface AgentSessionAIService extends BranchSummaryAiService {
   /** The Agent interface view's status page nudge the turn earns, or null. Absent: never. */
   statusPageTurnEndNudge?(
     workspaceId: string,
-    input: { messageId: string; parts: readonly CompletedMessagePart[] }
+    input: {
+      messageId: string;
+      parts: readonly CompletedMessagePart[];
+      /** The turn ran bash-only: the nudge names `xum tool` commands. */
+      bashOnly?: boolean;
+    }
   ): Promise<string | null>;
   /** The layout nudge for HTML artifacts that are due for an audit, or null. Absent: never. */
   layoutTurnEndNudge?(
@@ -1105,6 +1111,8 @@ export interface AgentSessionAIService extends BranchSummaryAiService {
       messageId: string;
       /** A user Stop (or a shutdown) ends the audit: no nudge is returned. */
       abortSignal: AbortSignal;
+      /** The turn ran bash-only: the nudge names `xum tool` commands. */
+      bashOnly?: boolean;
     }
   ): Promise<string | null>;
   resolveXumToolScopeForWorkspace?(
@@ -11061,6 +11069,9 @@ export class AgentSession {
       return [];
     }
     const nudges: string[] = [];
+    // A bash-only turn calls Xum's tools as `xum tool` commands: the nudges name those, and its
+    // bash calls' bridged calls are in the side log.
+    const bashOnly = payload.metadata.toolMode === "bashOnly";
     const todoNudge =
       provenance.startedByUserMessage &&
       (await needsTodoTurnEndNudge({
@@ -11068,15 +11079,21 @@ export class AgentSession {
         messageId: payload.messageId,
         parts: payload.parts,
         files: this.historyService.files,
-        readBridgedCalls: () => this.historyService.readBridgedCalls(this.workspaceId),
+        ...(bashOnly
+          ? { readBridgedCalls: () => this.historyService.readBridgedCalls(this.workspaceId) }
+          : {}),
       }));
-    if (todoNudge) nudges.push(TODO_TURN_END_NUDGE);
+    if (todoNudge) nudges.push(bashOnly ? BASH_ONLY_TODO_TURN_END_NUDGE : TODO_TURN_END_NUDGE);
     const statusPageNudge = await this.aiService.statusPageTurnEndNudge?.(this.workspaceId, {
       messageId: payload.messageId,
       parts: payload.parts,
+      bashOnly,
     });
     if (statusPageNudge != null) nudges.push(statusPageNudge);
-    const layoutNudge = await this.readLayoutNudge(provenance, payload.messageId, abortSignal);
+    const layoutNudge = await this.readLayoutNudge(provenance, payload.messageId, {
+      abortSignal,
+      bashOnly,
+    });
     if (layoutNudge != null) nudges.push(layoutNudge);
     return nudges;
   }
@@ -11090,12 +11107,12 @@ export class AgentSession {
   private async readLayoutNudge(
     provenance: StopContinuationProvenance,
     messageId: string,
-    abortSignal: AbortSignal
+    turn: { abortSignal: AbortSignal; bashOnly: boolean }
   ): Promise<string | null> {
     if (provenance.externallyOwnedTurn) return null;
     const nudge = await this.aiService.layoutTurnEndNudge?.(this.workspaceId, {
       messageId,
-      abortSignal,
+      ...turn,
     });
     return nudge ?? null;
   }

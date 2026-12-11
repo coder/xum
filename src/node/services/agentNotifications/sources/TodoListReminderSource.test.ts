@@ -5,6 +5,8 @@ import * as path from "path";
 
 import { setTodosForSessionDir } from "@/node/services/tools/todo";
 
+import { toolMention } from "@/common/utils/tools/toolMention";
+
 import { TodoListReminderSource } from "./TodoListReminderSource";
 import { nodeSessionFiles } from "@/node/services/sessionFiles/nodeSessionFiles";
 import { nodeSessionLocks } from "@/node/services/sessionLocks/nodeSessionLocks";
@@ -127,5 +129,23 @@ describe("TodoListReminderSource", () => {
       const notifications = await source.poll({ toolName: "bash", toolSucceeded: true, now: i });
       expect(notifications).toEqual([]);
     }
+  });
+  // Bash-only: the model runs todo_write as a `xum tool` command.
+  test("a bash-only reminder names the xum tool command", async () => {
+    const reminderOf = async (bashOnly: boolean) => {
+      const source = new TodoListReminderSource({
+        sessionFiles: nodeSessionFiles,
+        workspaceSessionDir,
+        bashOnly,
+      });
+      let content = "";
+      for (let i = 0; i < 5; i += 1) {
+        const notifications = await source.poll({ toolName: "bash", toolSucceeded: true, now: i });
+        content = notifications[0]?.content ?? content;
+      }
+      return content;
+    };
+    expect(await reminderOf(true)).toContain(toolMention("todo_write", true));
+    expect(await reminderOf(false)).not.toContain(toolMention("todo_write", true));
   });
 });

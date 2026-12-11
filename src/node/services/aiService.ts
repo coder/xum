@@ -112,6 +112,8 @@ import {
 } from "./layoutAudit/turnEndLayoutAudit";
 import { isStatusPageAgentEnabledInSettings } from "./statusPageAgentService";
 import {
+  BASH_ONLY_LAYOUT_TURN_END_NUDGE,
+  BASH_ONLY_STATUS_PAGE_AGENT_TURN_END_NUDGE,
   LAYOUT_TURN_END_NUDGE,
   STATUS_PAGE_AGENT_TURN_END_NUDGE,
   STATUS_PAGE_TURN_END_NUDGE,
@@ -631,7 +633,7 @@ export class AIService extends EventEmitter {
    */
   async statusPageTurnEndNudge(
     workspaceId: string,
-    input: { messageId: string; parts: readonly CompletedMessagePart[] }
+    input: { messageId: string; parts: readonly CompletedMessagePart[]; bashOnly?: boolean }
   ): Promise<string | null> {
     const taken = this.turnRequestBuilder.takeAgentInterfaceStatusPageTurn(
       workspaceId,
@@ -651,9 +653,10 @@ export class AIService extends EventEmitter {
       parts: input.parts,
     });
     if (!needed) return null;
-    return turn?.statusPageAgent === true
-      ? STATUS_PAGE_AGENT_TURN_END_NUDGE
-      : STATUS_PAGE_TURN_END_NUDGE;
+    if (turn?.statusPageAgent !== true) return STATUS_PAGE_TURN_END_NUDGE;
+    return input.bashOnly === true
+      ? BASH_ONLY_STATUS_PAGE_AGENT_TURN_END_NUDGE
+      : STATUS_PAGE_AGENT_TURN_END_NUDGE;
   }
 
   /**
@@ -665,7 +668,7 @@ export class AIService extends EventEmitter {
    */
   async layoutTurnEndNudge(
     workspaceId: string,
-    input: { messageId: string; abortSignal: AbortSignal }
+    input: { messageId: string; abortSignal: AbortSignal; bashOnly?: boolean }
   ): Promise<string | null> {
     if (!this.isExperimentEnabled(EXPERIMENT_IDS.ARTIFACTS)) return null;
     // The nudge asks for a publish, and its continuation keeps the turn's agent and tools. A
@@ -682,7 +685,8 @@ export class AIService extends EventEmitter {
         ...target,
         abortSignal: input.abortSignal,
       });
-      return found ? LAYOUT_TURN_END_NUDGE : null;
+      if (!found) return null;
+      return input.bashOnly === true ? BASH_ONLY_LAYOUT_TURN_END_NUDGE : LAYOUT_TURN_END_NUDGE;
     } catch (error) {
       log.debug("Turn-end layout audit failed", { workspaceId, error: getErrorMessage(error) });
       return null;

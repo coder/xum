@@ -652,6 +652,7 @@ function wrapToolsWithModelOnlyNotifications(
       workspaceSessionDir: config.workspaceSessionDir,
       // mutation-equivalent: sessionFiles is a SessionFiles object or undefined, so ?? and || agree
       sessionFiles: config.sessionFiles ?? nodeSessionFiles,
+      bashOnly: config.bashVariant === "bashOnly",
     }),
     // Only commands on this host can clutter this host's home dir, so gate on the runtime type
     // (XUM_RUNTIME), not on XUM_SCRATCH_DIR, which SSH/Docker/devcontainer export too. The
