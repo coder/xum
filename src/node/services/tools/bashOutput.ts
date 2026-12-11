@@ -61,10 +61,24 @@ export function bashOutputDir(workspaceSessionDir: string): string {
 
 const HALF_BYTES = BASH_MAX_TOTAL_BYTES / 2;
 
-/** A shown line: its text and its byte count with the line end. */
+/** A recorded line: its first bytes, enough to show it clipped, and its whole byte count. */
+interface KeptLine {
+  start: string;
+  bytes: number;
+}
+
+function keptLine(raw: string): KeptLine {
+  return {
+    start: raw.length > BASH_MAX_LINE_BYTES ? raw.slice(0, BASH_MAX_LINE_BYTES + 1) : raw,
+    bytes: raw.length,
+  };
+}
+
+/** A shown line: its text, its shown byte count and its output byte count, with the line ends. */
 interface ShownLine {
   text: string;
   bytes: number;
+  outputBytes: number;
   clipped: boolean;
 }
 
@@ -79,21 +93,21 @@ function clipLength(line: string, maxBytes: number): number {
   return end > 0 ? end : maxBytes;
 }
 
-function shownLine(raw: string): ShownLine {
-  const clipped = raw.length > BASH_MAX_LINE_BYTES;
-  const kept = clipped ? clipLength(raw, BASH_MAX_LINE_BYTES) : raw.length;
+function shownLine(line: KeptLine): ShownLine {
+  const clipped = line.bytes > BASH_MAX_LINE_BYTES;
+  const kept = clipped ? clipLength(line.start, BASH_MAX_LINE_BYTES) : line.bytes;
   const text = clipped
-    ? `${safeOutputText(raw.slice(0, kept))}[… ${formatBytes(raw.length - kept)} clipped]`
-    : safeOutputText(raw);
-  return { text, bytes: Buffer.byteLength(text, "utf8") + 1, clipped };
+    ? `${safeOutputText(line.start.slice(0, kept))}[… ${formatBytes(line.bytes - kept)} clipped]`
+    : safeOutputText(line.start);
+  return { text, bytes: Buffer.byteLength(text, "utf8") + 1, outputBytes: line.bytes + 1, clipped };
 }
 
 /** The lines from the start (or, with `fromEnd`, from the end) that fit in `maxBytes`. */
-function linesWithin(raw: readonly string[], maxBytes: number, fromEnd: boolean): ShownLine[] {
+function linesWithin(lines: readonly KeptLine[], maxBytes: number, fromEnd: boolean): ShownLine[] {
   const taken: ShownLine[] = [];
   let bytes = 0;
-  for (let i = 0; i < raw.length; i++) {
-    const line = shownLine(raw[fromEnd ? raw.length - 1 - i : i]);
+  for (let i = 0; i < lines.length; i++) {
+    const line = shownLine(lines[fromEnd ? lines.length - 1 - i : i]);
     if (bytes + line.bytes > maxBytes) break;
     taken.push(line);
     bytes += line.bytes;
@@ -101,19 +115,109 @@ function linesWithin(raw: readonly string[], maxBytes: number, fromEnd: boolean)
   return fromEnd ? taken.reverse() : taken;
 }
 
+// The tail never needs more lines than this: a shown line takes at least its line end.
+const TAIL_LINES = HALF_BYTES;
+// The log is kept in parts of about this many bytes, not one string per line.
+const LOG_PART_BYTES = 64 * 1024;
+
+/**
+ * A bash-only call's output as it is read, line by line (each line its bytes, one Latin-1
+ * character per byte). It keeps what the result can show (the first lines while all of them fit
+ * in BASH_MAX_TOTAL_BYTES, and the last lines) and the log text in large parts, so its memory does
+ * not grow with the line count: an output of empty lines holds no entry per line.
+ */
+export class BashOutputRecord {
+  /** The lines recorded. */
+  length = 0;
+  private outputBytes = 0;
+  private readonly head: KeptLine[] = [];
+  private headShownBytes = 0;
+  /** Set once a line no longer fit: the output then does not show whole. */
+  private headFull = false;
+  private tail: KeptLine[] = [];
+  private readonly logParts: string[] = [];
+  // The lines of the log part being filled, joined once it is full: appending each line to one
+  // string would keep a rope node per line.
+  private partLines: string[] = [];
+  private partBytes = 0;
+
+  push(raw: string): void {
+    const line = keptLine(raw);
+    this.length++;
+    this.outputBytes += raw.length + 1;
+    if (!this.headFull) {
+      const shown = shownLine(line).bytes;
+      this.headFull = this.headShownBytes + shown > BASH_MAX_TOTAL_BYTES;
+      if (!this.headFull) {
+        this.head.push(line);
+        this.headShownBytes += shown;
+      }
+    }
+    this.tail.push(line);
+    if (this.tail.length > 2 * TAIL_LINES) this.tail = this.tail.slice(-TAIL_LINES);
+    this.partLines.push(raw);
+    this.partBytes += raw.length + 1;
+    if (this.partBytes >= LOG_PART_BYTES) this.endLogPart();
+  }
+
+  /** The log text: every line, each ended by LF, in parts. */
+  logText(): readonly string[] {
+    this.endLogPart();
+    return this.logParts;
+  }
+
+  private endLogPart(): void {
+    if (this.partLines.length === 0) return;
+    this.logParts.push(this.partLines.join("\n") + "\n");
+    this.partLines = [];
+    this.partBytes = 0;
+  }
+
+  /**
+   * The output as the result shows it: whole when it fits in BASH_MAX_TOTAL_BYTES, else its first
+   * and last HALF_BYTES at whole lines with the omission marker between.
+   */
+  cap(): CappedBashOutput {
+    if (!this.headFull) {
+      const all = this.head.map(shownLine);
+      return {
+        cut: all.some((line) => line.clipped),
+        render: () => all.map((line) => line.text).join("\n"),
+      };
+    }
+    // Over the cap: each half holds at least one line, since a shown line is far under
+    // HALF_BYTES, and the halves cannot meet, since all lines do not fit in two halves.
+    const head = linesWithin(this.head, HALF_BYTES, false);
+    const tail = linesWithin(this.tail, HALF_BYTES, true);
+    const shownOutputBytes = [...head, ...tail].reduce((sum, line) => sum + line.outputBytes, 0);
+    const omitted = {
+      first: head.length + 1,
+      last: this.length - tail.length,
+      total: this.length,
+      bytes: this.outputBytes - shownOutputBytes,
+    };
+    return {
+      cut: true,
+      render: (logPath) =>
+        [
+          ...head.map((line) => line.text),
+          omissionMarker(omitted, logPath),
+          ...tail.map((line) => line.text),
+        ].join("\n"),
+    };
+  }
+}
+
 /** The marker for the omitted lines `first`..`last` (1-based), with the command that prints them. */
 function omissionMarker(
-  raw: readonly string[],
-  first: number,
-  last: number,
+  omitted: { first: number; last: number; total: number; bytes: number },
   logPath: string | undefined
 ): string {
-  let bytes = 0;
-  for (let i = first - 1; i < last; i++) bytes += raw[i].length + 1;
+  const { first, last } = omitted;
   const range = first === last ? `line ${first}` : `lines ${first}-${last}`;
   const print = first === last ? `${first}p` : `${first},${last}p`;
   const follow = logPath != null ? `: sed -n '${print}' ${shellQuote(logPath)}` : "";
-  return `[${range} of ${raw.length} omitted (${formatBytes(bytes)})${follow}]`;
+  return `[${range} of ${omitted.total} omitted (${formatBytes(omitted.bytes)})${follow}]`;
 }
 
 export interface CappedBashOutput {
@@ -123,35 +227,12 @@ export interface CappedBashOutput {
   render: (logPath: string | undefined) => string;
 }
 
-/** Caps `raw`, the output's lines as their bytes (one Latin-1 character per byte). */
-export function capBashOutput(raw: readonly string[]): CappedBashOutput {
-  const all = linesWithin(raw, BASH_MAX_TOTAL_BYTES, false);
-  if (all.length === raw.length) {
-    return {
-      cut: all.some((line) => line.clipped),
-      render: () => all.map((line) => line.text).join("\n"),
-    };
-  }
-  // Over the cap: each half holds at least one line, since a shown line is far under HALF_BYTES.
-  const head = linesWithin(raw, HALF_BYTES, false);
-  const tail = linesWithin(raw, HALF_BYTES, true);
-  return {
-    cut: true,
-    render: (logPath) =>
-      [
-        ...head.map((line) => line.text),
-        omissionMarker(raw, head.length + 1, raw.length - tail.length, logPath),
-        ...tail.map((line) => line.text),
-      ].join("\n"),
-  };
-}
-
 /** Characters a provider's tool call ID may hold that are safe in a file name. */
 const UNSAFE_FILE_NAME_CHARACTER = /[^A-Za-z0-9_-]/g;
 
 /**
- * Saves a call's full output, `raw` lines each ended by LF, to `<callId>.log` in `dir` (see
- * bashOutputDir), and returns its path. The folders are Xum's own: a link in their place is
+ * Saves a call's full output, `logText` (BashOutputRecord.logText), to `<callId>.log` in `dir`
+ * (see bashOutputDir), and returns its path. The folders are Xum's own: a link in their place is
  * refused, and the file is created new (O_EXCL, O_NOFOLLOW), so a write never lands on a file that
  * already exists. A call ID taken already (a call run again) gets a numbered name.
  */
@@ -159,7 +240,7 @@ export async function saveBashOutputLog(
   files: HostFiles,
   dir: string,
   callId: string,
-  raw: readonly string[]
+  logText: readonly string[]
 ): Promise<string> {
   await files.promises.mkdir(dir, { recursive: true, mode: 0o700 });
   for (const folder of [path.dirname(dir), dir]) {
@@ -170,7 +251,8 @@ export async function saveBashOutputLog(
   const base = callId.replace(UNSAFE_FILE_NAME_CHARACTER, "_").slice(0, 128) || "call";
   const { handle, filePath } = await openNewLog(files, dir, base);
   try {
-    await handle.writeFile(Buffer.from(raw.map((line) => line + "\n").join(""), "latin1"));
+    // Each writeFile on a handle goes on from where the last one ended.
+    for (const part of logText) await handle.writeFile(Buffer.from(part, "latin1"));
   } finally {
     await handle.close();
   }

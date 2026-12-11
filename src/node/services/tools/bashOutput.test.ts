@@ -4,13 +4,20 @@ import * as fs from "fs/promises";
 import { nodeHostFiles } from "@/node/services/hostFiles/nodeHostFiles";
 import * as path from "path";
 import { BASH_MAX_LINE_BYTES, BASH_MAX_TOTAL_BYTES } from "@/common/constants/toolLimits";
-import { bashOutputDir, capBashOutput, saveBashOutputLog } from "./bashOutput";
+import { BashOutputRecord, bashOutputDir, saveBashOutputLog } from "./bashOutput";
 import { TestTempDir } from "./testHelpers";
 
 // Lines as the reader hands them over: their bytes, one Latin-1 character per byte.
 const asBytes = (text: string) => Buffer.from(text, "utf8").toString("latin1");
 const numbered = (count: number, width = 60) =>
   Array.from({ length: count }, (_, i) => `line ${i + 1} `.padEnd(width, "x"));
+
+function record(lines: readonly string[]): BashOutputRecord {
+  const output = new BashOutputRecord();
+  for (const line of lines) output.push(line);
+  return output;
+}
+const capBashOutput = (lines: readonly string[]) => record(lines).cap();
 
 const MARKER = /^\[(?:lines (\d+)-(\d+)|line (\d+)) of (\d+) omitted \(([^)]+)\)(?:: (.*))?\]$/;
 
@@ -47,11 +54,36 @@ describe("capBashOutput", () => {
     expect(marker.total).toBe(2000);
     // Each half holds at most half the cap.
     for (const half of [shown.slice(0, marker.index), shown.slice(marker.index + 1)]) {
-      const bytes = half.reduce((sum, line) => sum + Buffer.byteLength(line) + 1, 0);
+      const bytes = half.reduce(
+        (sum: number, line: string) => sum + Buffer.byteLength(line) + 1,
+        0
+      );
       expect(bytes).toBeLessThanOrEqual(BASH_MAX_TOTAL_BYTES / 2);
       expect(bytes).toBeGreaterThan(BASH_MAX_TOTAL_BYTES / 2 - 64);
     }
     expect(marker.follow).toBe(`sed -n '${marker.first},${marker.last}p' '/logs/call.log'`);
+  });
+
+  it("shows the last lines of an output far longer than the tail", () => {
+    const lines = numbered(50_000);
+
+    const shown = capBashOutput(lines).render(undefined).split("\n");
+    const marker = parseMarker(shown);
+
+    expect(shown.slice(marker.index + 1)).toEqual(lines.slice(marker.last));
+    expect(marker.last + shown.length - marker.index - 1).toBe(50_000);
+  });
+
+  it("counts and saves an output of a million empty lines", () => {
+    const lines = [...Array.from({ length: 1_000_000 }, () => ""), "last"];
+    const output = record(lines);
+
+    const shown = output.cap().render(undefined).split("\n");
+    const marker = parseMarker(shown);
+
+    expect(marker.total).toBe(1_000_001);
+    expect(shown.at(-1)).toBe("last");
+    expect(output.logText().join("")).toBe(`${"\n".repeat(1_000_000)}last\n`);
   });
 
   it("names a single omitted line, and no command without a log", () => {
@@ -92,7 +124,12 @@ describe("saveBashOutputLog", () => {
     const lines = [...numbered(2000), asBytes("ünïcode"), "\xff"];
     const dir = bashOutputDir(tempDir.path);
 
-    const logPath = await saveBashOutputLog(nodeHostFiles, dir, "toolu_01", lines);
+    const logPath = await saveBashOutputLog(
+      nodeHostFiles,
+      dir,
+      "toolu_01",
+      record(lines).logText()
+    );
     const marker = parseMarker(capBashOutput(lines).render(logPath).split("\n"));
 
     expect(logPath).toBe(path.join(tempDir.path, "host", "bash-output", "toolu_01.log"));
@@ -113,8 +150,8 @@ describe("saveBashOutputLog", () => {
     using tempDir = new TestTempDir("bash-output-log-taken");
     const dir = bashOutputDir(tempDir.path);
 
-    const first = await saveBashOutputLog(nodeHostFiles, dir, "call", ["one"]);
-    const second = await saveBashOutputLog(nodeHostFiles, dir, "call", ["two"]);
+    const first = await saveBashOutputLog(nodeHostFiles, dir, "call", ["one\n"]);
+    const second = await saveBashOutputLog(nodeHostFiles, dir, "call", ["two\n"]);
 
     expect(path.basename(second)).toBe("call-2.log");
     expect(await fs.readFile(first, "utf8")).toBe("one\n");
@@ -125,7 +162,7 @@ describe("saveBashOutputLog", () => {
     using tempDir = new TestTempDir("bash-output-log-name");
     const dir = bashOutputDir(tempDir.path);
 
-    const logPath = await saveBashOutputLog(nodeHostFiles, dir, "../../escape", ["x"]);
+    const logPath = await saveBashOutputLog(nodeHostFiles, dir, "../../escape", ["x\n"]);
 
     expect(path.dirname(logPath)).toBe(dir);
   });
@@ -140,7 +177,7 @@ describe("saveBashOutputLog", () => {
 
     let error: unknown;
     try {
-      await saveBashOutputLog(nodeHostFiles, bashOutputDir(sessionDir), "call", ["secret"]);
+      await saveBashOutputLog(nodeHostFiles, bashOutputDir(sessionDir), "call", ["secret\n"]);
     } catch (caught) {
       error = caught;
     }
@@ -158,7 +195,7 @@ describe("saveBashOutputLog", () => {
     // Every free name is a link: the save must not write through one.
     await fs.symlink(target, path.join(dir, "call.log"));
 
-    const logPath = await saveBashOutputLog(nodeHostFiles, dir, "call", ["new"]);
+    const logPath = await saveBashOutputLog(nodeHostFiles, dir, "call", ["new\n"]);
 
     expect(await fs.readFile(target, "utf8")).toBe("kept");
     expect((await fs.lstat(logPath)).isFile()).toBe(true);

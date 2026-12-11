@@ -3711,6 +3711,20 @@ describe.skipIf(process.platform === "win32")("bash-only calls", () => {
       expect(fs.readFileSync(result.log_path, "utf8")).toBe(`${"a".repeat(75000)}\n`);
     });
 
+    // Codex security review: one kept entry per line let an output of short lines exhaust memory.
+    it("stops reading at the log's line limit", async () => {
+      await using env = setup("test-bash-only-line-limit");
+
+      const result = await env.run(bashOnlyView("yes | head -n 1000005"));
+
+      if (!isForegroundSuccess(result) || result.log_path == null) {
+        throw new Error(`Expected a foreground result with a log, got ${JSON.stringify(result)}`);
+      }
+      expect(result.note).toStartWith("Output stopped at line 1000001");
+      expect(omission(result.output).total).toBe(1_000_000);
+      expect(fs.readFileSync(result.log_path, "utf8")).toBe("y\n".repeat(1_000_000));
+    }, 15000);
+
     it("saves nothing for an output the result shows whole", async () => {
       await using env = setup("test-bash-only-short-output");
 
