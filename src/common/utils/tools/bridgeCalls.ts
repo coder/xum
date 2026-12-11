@@ -26,7 +26,13 @@ export function isBridgeCallId(toolCallId: string): boolean {
   return toolCallId.startsWith(BRIDGE_CALL_ID_PREFIX);
 }
 
-/** The bridged call as a nested call: the input and result the tool's own row would hold. */
+/**
+ * The bridged call as a nested call: the input and result the tool's own row would hold. It
+ * carries no `failed` flag: its card derives failure from the result, by the rule a flat card
+ * uses (isFailedToolOutput). The record's `ok` is the CLI's exit signal, and it is false for an
+ * MCP error result too, which a flat card shows as completed; a call that threw, or whose result
+ * could not be saved, ends with an `{ error }` result, which both show as failed.
+ */
 export function bridgeCallAsNestedCall(record: BridgeCallRecord): NestedToolCall {
   const base = {
     toolCallId: record.callId,
@@ -41,7 +47,7 @@ export function bridgeCallAsNestedCall(record: BridgeCallRecord): NestedToolCall
     isPlainObject(result.output) && result.ui_only != null
       ? { ...result.output, [TOOL_OUTPUT_UI_ONLY_FIELD]: result.ui_only }
       : result.output;
-  return { ...base, state: "output-available", output, ...(result.ok ? {} : { failed: true }) };
+  return { ...base, state: "output-available", output };
 }
 
 /**

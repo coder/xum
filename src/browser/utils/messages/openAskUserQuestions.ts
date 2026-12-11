@@ -8,6 +8,7 @@ import {
 // Not toolDefinitions.ts: this module is in the main chunk (via the aggregator), and that file
 // would bring every tool schema with it (#7363).
 import { AskUserQuestionToolArgsSchema } from "@/common/utils/tools/askUserQuestionSchemas";
+import { hasFailureResult } from "@/browser/utils/messages/displayedMessageBuilder";
 
 // Which ask_user_question rows still take answers. One selector serves the dock above the chat
 // input, the transcript stubs and transcript truncation (StreamingMessageAggregator keeps these
@@ -93,7 +94,8 @@ function bridgedQuestionRows(message: DisplayedMessage): AskUserQuestionToolMess
             toolName: call.toolName,
             args: call.input,
             result: call.output,
-            status: call.failed === true ? "failed" : "completed",
+            // The rule a flat question row's status follows.
+            status: hasFailureResult(call.output) ? "failed" : "completed",
             isPartial: message.isPartial,
             historySequence: message.historySequence,
             timestamp: call.timestamp,
