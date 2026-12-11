@@ -91,7 +91,9 @@ private final class UpdatesBackend: @unchecked Sendable {
         HTTPTransport(stream: { req in await self.open(req) }, send: { req in await self.answer(req) })
     }
 
-    func recorded() -> [(String, JSONValue?)] { lock.withLock { calls } }/// The onStatus stream opens asynchronously inside the store's follow task; tests wait for
+    func recorded() -> [(String, JSONValue?)] { lock.withLock { calls } }
+
+    /// The onStatus stream opens asynchronously inside the store's follow task; tests wait for
     /// this before pushing so an early push is not dropped.
     private var opened = false
     func awaitOpen() async {
@@ -202,6 +204,55 @@ struct ServerUpdatesStoreTests {
         #expect(s.pendingAction == nil)
         task.cancel()
     }
+
+    /// The web sets the channel only after the call answers, so a failed call leaves the picker on
+    /// the channel the server still has, and clears the in-flight flag.
+    @Test func aFailedSetChannelKeepsThePreviousChannel() async throws {
+        var calls: [String] = []
+        let s = ServerUpdatesStore(
+            call: { p, _ in
+                calls.append(p)
+                if p == "update/setChannel" { throw URLError(.badServerResponse) }
+                return JSONValue.parse(#"{"channel":"stable","supportedChannels":["stable"]}"#.data(using: .utf8)!)!
+            },
+            subscribe: { _, _ in AsyncThrowingStream { $0.finish() } })
+        let task = Task { await s.follow() }
+        await wait { s.channel == .stable }
+
+        await s.setChannel(.nightly)
+        #expect(s.channel == .stable)
+        #expect(!s.channelLoading)
+        #expect(calls.filter { $0 == "update/setChannel" }.count == 1)
+        task.cancel()
+    }
+
+    /// A change in flight blocks another one (the picker is disabled; the store guard backs it).
+    @Test func aChannelChangeInProgressBlocksAnotherOne() async throws {
+        var calls: [String] = []
+        let s = ServerUpdatesStore(
+            call: { p, _ in
+                calls.append(p)
+                if p == "update/setChannel" {
+                    // Keep the change in flight long enough for the blocked second call to land.
+                    try? await Task.sleep(nanoseconds: 300_000_000)
+                }
+                return JSONValue.parse(#"{"channel":"stable","supportedChannels":["stable"]}"#.data(using: .utf8)!)!
+            },
+            subscribe: { _, _ in AsyncThrowingStream { $0.finish() } })
+        let task = Task { await s.follow() }
+        await wait { s.channel == .stable }
+
+        let change = Task { await s.setChannel(.nightly) }
+        await wait { s.channelLoading }
+
+        await s.setChannel(.npm)
+        #expect(calls.filter { $0 == "update/setChannel" }.count == 1)
+
+        _ = await change.value
+        #expect(!s.channelLoading)
+        #expect(s.channel == .nightly)
+        task.cancel()
+    }
 }
 
 /// What each status offers on screen: the store exposes the offered actions so the section shows
@@ -219,6 +270,21 @@ struct ServerUpdateActionOffersTests {
         }
     }
 
+    /// The web keeps the check button in every state but unsupported, so a stuck download or a
+    /// refused channel can always be re-checked.
+    @Test func everyStateButUnsupportedOffersACheck() {
+        let states: [UpdateStatus] = [
+            .idle, .checking, .available(version: "1.0.0"), .upToDate,
+            .downloading(percent: nil), .downloading(percent: 42), .downloaded(version: "1.0.0"),
+            .installBlocked(version: "1.0.0", blockers: []),
+            .restarting(version: "1.0.0"),
+            .error(phase: .check, message: "x"),
+        ]
+        for s in states {
+            #expect(offers(s).checks, "\(s)")
+        }
+    }
+
     @Test func availableOffersDownload() {
         let o = offers(.available(version: "1.0.0"))
         #expect(o.downloads && !o.installs && !o.checksAgain)
@@ -229,21 +295,28 @@ struct ServerUpdateActionOffersTests {
         #expect(o.installs && !o.downloads && !o.forcesInstalls)
     }
 
-    @Test func installBlockedOffersForceRestart() {
+    @Test func installBlockedOffersInstallAndForceRestart() {
         let o = offers(.installBlocked(version: "1.0.0", blockers: [.init(kind: "workflows", count: 2, workspaceNames: [])]))
-        #expect(o.forcesInstalls && o.installs && !o.downloads)
+        #expect(o.installs && o.forcesInstalls && !o.downloads)
     }
 
     @Test func errorPhasesOfferTheirOwnRecovery() {
-        #expect(offers(.error(phase: .check, message: "x")).checksAgain)
+        // Every error phase keeps both the plain check button and its own retry button; only the
+        // retry's label tracks the phase (Try again for a failed check, Check again otherwise).
+        for phase in [UpdatePhase.check, .download, .install] {
+            let o = offers(.error(phase: phase, message: "x"))
+            #expect(o.checks && o.checksAgain)
+        }
         #expect(offers(.error(phase: .download, message: "x")).retriesDownload)
         #expect(offers(.error(phase: .install, message: "x")).retriesInstall)
+        #expect(!offers(.error(phase: .check, message: "x")).retriesDownload)
+        #expect(!offers(.error(phase: .check, message: "x")).retriesInstall)
     }
 
-    @Test func busyStatesOfferNoActions() {
+    @Test func busyStatesOfferOnlyACheck() {
         for s in [UpdateStatus.checking, .restarting(version: "1.0.0")] {
             let o = offers(s)
-            #expect(!o.checks && !o.downloads && !o.installs && !o.retriesDownload && !o.retriesInstall && !o.checksAgain)
+            #expect(o.checks && !o.downloads && !o.installs && !o.retriesDownload && !o.retriesInstall && !o.checksAgain)
         }
     }
 

@@ -260,7 +260,6 @@ struct UpdatesSection: View {
     @Environment(AppModel.self) private var model
     let server: ServerRecord
     @State private var store: ServerUpdatesStore?
-    @State private var following = false
 
     var body: some View {
         Section("Updates") {
@@ -294,7 +293,7 @@ struct UpdatesSection: View {
     }
 
     private func channelRow(_ store: ServerUpdatesStore) -> some View {
-        let busy = store.pendingAction != nil || store.status == .checking || store.isRestarting
+        let busy = store.pendingAction != nil || store.channelLoading || store.status == .checking || store.isRestarting
         return VStack(alignment: .leading, spacing: 4) {
             Picker("Channel", selection: Binding(
                 get: { store.channel },
@@ -315,12 +314,22 @@ struct UpdatesSection: View {
 
     private func actionRow(_ store: ServerUpdatesStore, _ offers: ServerUpdatesStore.Offers, _ busy: Bool) -> some View {
         HStack(spacing: 12) {
-            if offers.checks || offers.checksAgain {
-                Button(offers.checksAgain ? (store.isCheckError ? "Try again" : "Check again") : "Check for Updates") {
+            if offers.checks {
+                // The web keeps this button in every state but unsupported (AboutDialog.tsx); it
+                // only disables it while a check or a restart runs, so a stuck download or a
+                // refused channel can always be re-checked.
+                Button("Check for Updates") {
                     Task { await store.checkForUpdates() }
                 }
                 .buttonStyle(.bordered)
                 .disabled(busy || store.status == .checking || store.isRestarting)
+            }
+            if offers.checksAgain {
+                Button(store.isCheckError ? "Try again" : "Check again") {
+                    Task { await store.checkForUpdates() }
+                }
+                .buttonStyle(.bordered)
+                .disabled(busy)
             }
             if offers.downloads || offers.retriesDownload {
                 Button(offers.retriesDownload ? "Retry download" : "Download") {
@@ -329,7 +338,7 @@ struct UpdatesSection: View {
                 .buttonStyle(.bordered)
                 .disabled(busy)
             }
-            if offers.installs && !offers.forcesInstalls {
+            if offers.installs {
                 Button(store.pendingAction == .install ? "Installing…" : "Install & restart") {
                     Task { await store.install() }
                 }
@@ -406,7 +415,9 @@ struct UpdatesSection: View {
         let formatted = ServerUpdates.formatBlockerWorkspaceNames(names)
         return formatted.isEmpty ? "" : " (\(formatted))"
     }
-}/// Only a plain HTTP address the user has not allowed answers (a server reached over HTTPS before,
+}
+
+/// Only a plain HTTP address the user has not allowed answers (a server reached over HTTPS before,
 /// or one found again nearby on a new port): it stays Offline until the user allows that exact
 /// address (docs/01 §10).
 struct PlainHTTPOnlyRow: View {

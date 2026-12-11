@@ -53,14 +53,6 @@ enum UpdateStatus: Equatable, Sendable {
     case restarting(version: String)
     case error(phase: UpdatePhase, message: String)
 
-    /// The version this state names, for the states that carry one.
-    var infoVersion: String? {
-        switch self {
-        case .available(let v), .installBlocked(let v, _), .downloaded(let v), .restarting(let v): v
-        default: nil
-        }
-    }
-
     static func decode(_ json: JSONValue?) -> UpdateStatus? {
         // Every case returns explicitly: a single statement body makes this a statement switch and
         // the bare expression cases would lose their contextual type.
@@ -147,6 +139,7 @@ final class ServerUpdatesStore {
 
     private(set) var status: UpdateStatus = .idle
     private(set) var channel: UpdateChannel?
+    private(set) var channelLoading = false
     private(set) var supportedChannels: [UpdateChannel] = []
     private(set) var pendingAction: PendingAction?
 
@@ -175,9 +168,10 @@ final class ServerUpdatesStore {
 
     static func offers(for status: UpdateStatus) -> Offers {
         var o = Offers()
+        // The web dialog renders the check button in every state but unsupported; it only disables
+        // it while a check or a restart runs, and on an error it keeps it beside the retry button.
+        o.checks = true
         switch status {
-        case .idle, .upToDate:
-            o.checks = true
         case .available:
             o.downloads = true
         case .downloaded:
@@ -189,9 +183,9 @@ final class ServerUpdatesStore {
             o.retriesDownload = phase == .download
             o.retriesInstall = phase == .install
             o.checksAgain = true
-        case .downloading:
-            break
-        case .checking, .restarting, .unsupported:
+        case .unsupported:
+            o.checks = false
+        case .idle, .checking, .downloading, .restarting, .upToDate:
             break
         }
         return o
@@ -199,7 +193,6 @@ final class ServerUpdatesStore {
 
     var offers: Offers { Self.offers(for: status) }
 
-    /// The version this state names when its screen shows one, for available/downloaded states.
     var isRestarting: Bool { if case .restarting = status { return true }; return false }
     var isCheckError: Bool { if case .error(.check, _) = status { return true }; return false }
 
@@ -233,8 +226,16 @@ final class ServerUpdatesStore {
     }
 
     func setChannel(_ channel: UpdateChannel) async {
-        self.channel = channel
-        do { _ = try await call("update/setChannel", ["channel": .string(channel.rawValue)]) } catch {}
+        // The web (handleChannelChange) sets the channel only after the call answers and blocks
+        // another change while one is in flight, so a failed call cannot leave the picker on a
+        // channel the server refused.
+        guard !channelLoading else { return }
+        channelLoading = true
+        defer { channelLoading = false }
+        do {
+            _ = try await call("update/setChannel", ["channel": .string(channel.rawValue)])
+            self.channel = channel
+        } catch {}
     }
 
     /// Loads the channel and follows the status stream until cancelled, again after a drop with
