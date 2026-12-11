@@ -29,6 +29,7 @@ import type {
 import { getErrorMessage } from "@/common/utils/errors";
 import { isPlainObject } from "@/common/utils/isPlainObject";
 import { newBridgeCallId } from "@/common/utils/tools/bridgeCalls";
+import { stripInternalToolResultFields } from "@/common/utils/tools/internalToolResultFields";
 import { getToolOutputUiOnly, stripToolOutputUiOnly } from "@/common/utils/tools/toolOutputUiOnly";
 import { log } from "@/node/services/log";
 import {
@@ -166,7 +167,12 @@ export const BRIDGE_OPS: Readonly<Record<string, BridgeOp>> = {
         context: bridgedCallContext({ started }),
       });
       const ui_only = getToolOutputUiOnly(output) ?? null;
-      const ended = { output: stripToolOutputUiOnly(output), ui_only, ok: !answer.isError };
+      // The answer carries the model-only notifications; the side log and the card must not.
+      const ended = {
+        output: stripInternalToolResultFields(stripToolOutputUiOnly(output)),
+        ui_only,
+        ok: !answer.isError,
+      };
       const record: BridgeCallRecord = { ...live, result: { ...ended, ts: Date.now() } };
       // A foreground-only call that ends after bash gave its result had no effect: refused, no row.
       if (!call.resultTake.add(record)) refuseAfterResult(name);

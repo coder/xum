@@ -7,6 +7,9 @@ import { jsonSchema, tool, type Tool } from "ai";
 import { z } from "zod";
 import { DisposableTempDir } from "@/node/services/tempDir";
 import { XUM_TOOL_TOKEN_ENV, XUM_TOOL_URL_ENV } from "@/common/constants/xumToolBridge";
+import type { BridgeCallRecord } from "@/common/types/stream";
+import { MODEL_ONLY_TOOL_NOTIFICATIONS_FIELD } from "@/common/utils/tools/internalToolResultFields";
+import { BRIDGE_OPEN_CALLS_DIR, readBridgeCalls } from "./bridgeCallLog";
 import type { XumCliLaunch } from "./shim";
 import {
   BRIDGE_OPS,
@@ -345,6 +348,55 @@ describe("a bash call's result and its bridged calls", () => {
     // A background process of the call keeps the rest of the bridge.
     expect((await shell("xum tool todo_write")).code).toBe(0);
     expect(grant.takeResultCalls()).toEqual([]);
+  });
+
+  // The notifications are for the model alone: it reads them in the CLI's answer, but the side
+  // log, the live bash-card event and the bash result's calls never carry them.
+  test("a call's model-only notifications reach the CLI's answer, not its record", async () => {
+    const home = new DisposableTempDir("xum-tool-bridge-notifications");
+    tempDirs.push(home);
+    const sessionsDir = path.join(home.path, "sessions");
+    // The side log never creates its workspace's session folder.
+    await fs.mkdir(path.join(sessionsDir, "ws-a"), { recursive: true });
+    const bridge = new XumToolBridgeService({
+      xumHome: home.path,
+      cliLaunch: SOURCE_CLI,
+      sideLog: { sessionsDir, openCallsDir: path.join(home.path, BRIDGE_OPEN_CALLS_DIR) },
+    });
+    services.push(bridge);
+    const live: BridgeCallRecord[] = [];
+    const turn = bridge.forTurn({
+      workspaceId: "ws-a",
+      messageId: "m1",
+      agentId: "exec",
+      emitBridgeCall: (record) => live.push(record),
+    });
+    const nudge = "Your todo list has open items.";
+    turn.publishTools({
+      todo_write: tool({
+        inputSchema: z.object({}),
+        execute: () => ({ success: true, [MODEL_ONLY_TOOL_NOTIFICATIONS_FIELD]: [nudge] }),
+      }),
+    });
+    const grant = await openCall(bridge, "ws-a", "bash-1", turn);
+
+    const answer = await fetch(`${grant.env[XUM_TOOL_URL_ENV]}/call`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${grant.env[XUM_TOOL_TOKEN_ENV]}` },
+      body: JSON.stringify({ name: "todo_write", input: {} }),
+    });
+    expect(await answer.text()).toContain(nudge);
+
+    const records = [
+      ...grant.takeResultCalls(),
+      ...live,
+      ...(await readBridgeCalls(path.join(sessionsDir, "ws-a"))),
+    ];
+    expect(records.map((record) => record.result?.output)).toEqual([
+      { success: true },
+      { success: true },
+      { success: true },
+    ]);
   });
 
   test("an attach_file that ends after bash took its result is refused", async () => {
