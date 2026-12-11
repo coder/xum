@@ -267,15 +267,35 @@ const callsOf = (plan: SessionPlan, move?: StepMove): PlannedCall[] =>
 const madeTool = (plan: SessionPlan, tool: SessionTool) =>
   callsOf(plan).some((call) => call.tool === tool);
 
-function bashOnlyFinal(trace: readonly Observation[]): ConsumerState | undefined {
-  const reload = trace.find((observation) => observation.checkpoint === "bashOnly reload");
-  return reload?.value as ConsumerState | undefined;
+/**
+ * The bash-only states of every checkpoint as one: a consumer counts as reached when any
+ * checkpoint shows it (a compaction hides earlier turns from the reload's).
+ */
+function bashOnlySeen(trace: readonly Observation[]): ConsumerState | undefined {
+  const states = trace
+    .filter(
+      (observation) =>
+        observation.checkpoint.startsWith("bashOnly ") &&
+        observation.checkpoint !== "bashOnly errors"
+    )
+    .map((observation) => observation.value as ConsumerState);
+  if (states.length === 0) return undefined;
+  const union = <K extends keyof ConsumerState>(key: K) =>
+    states.flatMap((state) => state[key] as unknown[]);
+  return {
+    ...states[states.length - 1],
+    todos: union("todos"),
+    createdTasks: union("createdTasks") as string[],
+    loadedSkills: union("loadedSkills") as string[],
+    notifications: union("notifications") as string[],
+    requestMedia: union("requestMedia") as string[][],
+  };
 }
 
 function reached(plan: SessionPlan, trace: readonly Observation[]): ParityState[] {
-  const final = bashOnlyFinal(trace);
+  const seen = bashOnlySeen(trace);
   const states: [ParityState, boolean][] = [
-    ["a bridged todo list", (final?.todos.length ?? 0) > 0],
+    ["a bridged todo list", (seen?.todos.length ?? 0) > 0],
     [
       "a call from a background bash call after it returned",
       callsOf(plan, "background").length > 0,
@@ -289,14 +309,14 @@ function reached(plan: SessionPlan, trace: readonly Observation[]): ParityState[
         (turn) => turn.trigger.kind === "goal-continuation" && turn.steps.length === 0
       ),
     ],
-    ["a task created through the bridge", (final?.createdTasks.length ?? 0) > 0],
+    ["a task created through the bridge", (seen?.createdTasks.length ?? 0) > 0],
     [
       "an attachment the next request carries",
-      final?.requestMedia.some((media) => media.length > 0) === true,
+      seen?.requestMedia.some((media) => media.length > 0) === true,
     ],
-    ["a skill read through the bridge", (final?.loadedSkills.length ?? 0) > 0],
+    ["a skill read through the bridge", (seen?.loadedSkills.length ?? 0) > 0],
     ["an agent report through the bridge", madeTool(plan, "agent_report")],
-    ["a notification through the bridge", (final?.notifications.length ?? 0) > 0],
+    ["a notification through the bridge", (seen?.notifications.length ?? 0) > 0],
     ["an MCP call through the bridge", madeTool(plan, "fixture_match")],
     ["a new context requested through the bridge", madeTool(plan, "new_context")],
   ];

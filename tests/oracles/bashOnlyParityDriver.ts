@@ -261,7 +261,6 @@ function fakeGoalService() {
   };
 }
 
-const WORKSPACE_ID = "parity-ws";
 const MCP_FIXTURE = path.join(REPO_ROOT, "tests/fixtures/mcp/bridge-tools-server.ts");
 const MODEL_ID = "claude-opus-5-5";
 const MODEL_STRING = `anthropic:${MODEL_ID}`;
@@ -480,6 +479,7 @@ const HEADLESS_POLICY: ToolPolicy = [{ regex_match: "ask_user_question", action:
 interface Session {
   mode: Mode;
   root: string;
+  workspaceId: string;
   cwd: string;
   sessionDir: string;
   config: Config;
@@ -515,7 +515,9 @@ async function openSession(
   await fs.mkdir(cwd, { recursive: true });
   await writeSkills(path.join(root, "home"));
   await fs.writeFile(path.join(cwd, ATTACHMENT), Buffer.from(ONE_PIXEL_PNG, "base64"));
-  const sessionDir = path.join(config.sessionsDir, WORKSPACE_ID);
+  // Its own id: parallel sessions share /tmp/mux-bashes/<workspaceId>.
+  const workspaceId = `parity-${path.basename(root).slice(-6)}`;
+  const sessionDir = path.join(config.sessionsDir, workspaceId);
   await fs.mkdir(sessionDir, { recursive: true });
   const bridge =
     mode === "bashOnly"
@@ -541,7 +543,8 @@ async function openSession(
     history: openHistory(config),
     bridge,
     backgroundProcesses: new BackgroundProcessManager(path.join(root, "bg")),
-    live: new StreamingMessageAggregator(new Date(0).toISOString(), WORKSPACE_ID),
+    workspaceId,
+    live: new StreamingMessageAggregator(new Date(0).toISOString(), workspaceId),
     nextSequence: 0,
     requestMedia: [],
     errors: [],
@@ -569,6 +572,10 @@ function openHistory(config: Config): HistoryService {
 
 async function closeSession(session: Session): Promise<void> {
   await session.mcp.close();
+  await fs.rm(path.join(os.tmpdir(), "mux-bashes", session.workspaceId), {
+    recursive: true,
+    force: true,
+  });
   await session.backgroundProcesses.terminateAll();
   await session.bridge?.stop();
   await fs.rm(session.root, { recursive: true, force: true });
@@ -581,7 +588,7 @@ function toolConfig(session: Session, tempDir: string, queued: () => boolean): T
     cwd: session.cwd,
     runtime,
     runtimeTempDir: tempDir,
-    workspaceId: WORKSPACE_ID,
+    workspaceId: session.workspaceId,
     workspaceSessionDir: session.sessionDir,
     sessionLocks: nodeSessionLocks,
     backgroundProcessManager: session.backgroundProcesses,
@@ -597,6 +604,8 @@ function toolConfig(session: Session, tempDir: string, queued: () => boolean): T
     goalService: session.goals,
     goalToolContext: { agentId: "exec" },
     historyService: session.history,
+    // The workspace's own scratch dir, where `xum tool` saves media it prints.
+    xumEnv: { XUM_SCRATCH_DIR: path.join(session.root, "scratch") },
   } as unknown as ToolConfiguration;
 }
 
@@ -605,14 +614,14 @@ async function appendRow(session: Session, message: MuxMessage): Promise<void> {
     ...message,
     metadata: { ...message.metadata, historySequence: session.nextSequence },
   };
-  const result = await session.history.appendToHistory(WORKSPACE_ID, sequenced);
+  const result = await session.history.appendToHistory(session.workspaceId, sequenced);
   if (!result.success) throw new Error(result.error);
   session.nextSequence += 1;
   session.live.handleMessage({ ...sequenced, type: "message" } as unknown as WorkspaceChatMessage);
 }
 
-async function readHistory(history: HistoryService): Promise<MuxMessage[]> {
-  const result = await history.getHistoryFromLatestBoundary(WORKSPACE_ID);
+async function readHistory(history: HistoryService, workspaceId: string): Promise<MuxMessage[]> {
+  const result = await history.getHistoryFromLatestBoundary(workspaceId);
   if (!result.success) throw new Error(result.error);
   return result.data;
 }
@@ -624,7 +633,7 @@ async function readHistory(history: HistoryService): Promise<MuxMessage[]> {
 async function backgroundSettled(session: Session): Promise<void> {
   const deadline = Date.now() + 30_000;
   const running = async () =>
-    (await session.backgroundProcesses.list(WORKSPACE_ID)).some(
+    (await session.backgroundProcesses.list(session.workspaceId)).some(
       (process) => process.status === "running"
     );
   while (await running()) {
@@ -705,11 +714,11 @@ async function runTurn(session: Session, plan: SessionPlan, turnIndex: number): 
   await fs.mkdir(tempDir, { recursive: true });
   const config = toolConfig(session, tempDir, () => queued);
   const turnBridge = session.bridge?.forTurn({
-    workspaceId: WORKSPACE_ID,
+    workspaceId: session.workspaceId,
     messageId,
     agentId: "exec",
     // As turnRequestBuilder does: every side-log append goes out live.
-    emitBridgeCall: (call) => session.live.handleBridgeCall(bridgeCallLiveEvent(WORKSPACE_ID, call)),
+    emitBridgeCall: (call) => session.live.handleBridgeCall(bridgeCallLiveEvent(session.workspaceId, call)),
   });
   if (turnBridge) config.xumToolBridge = turnBridge.bash;
   const mcpTools = Object.fromEntries(
@@ -721,7 +730,7 @@ async function runTurn(session: Session, plan: SessionPlan, turnIndex: number): 
   const all = await getToolsForModel(
     MODEL_STRING,
     config,
-    WORKSPACE_ID,
+    session.workspaceId,
     new InitStateManager(session.config),
     undefined,
     mcpTools
@@ -735,7 +744,7 @@ async function runTurn(session: Session, plan: SessionPlan, turnIndex: number): 
   });
   if (split.bridged) turnBridge?.publishTools(split.bridged);
 
-  const history = await readHistory(session.history);
+  const history = await readHistory(session.history, session.workspaceId);
   const payload = await assemblePromptPayload({
     history,
     systemMessage: SYSTEM,
@@ -748,10 +757,10 @@ async function runTurn(session: Session, plan: SessionPlan, turnIndex: number): 
     effectiveAgentId: "exec",
     toolNamesForSentinel: Object.keys(split.modelTools).sort(),
     anthropicCacheTtl: "1h",
-    workspaceId: WORKSPACE_ID,
+    workspaceId: session.workspaceId,
   });
   const historySequence = session.nextSequence;
-  await session.history.appendToHistory(WORKSPACE_ID, {
+  await session.history.appendToHistory(session.workspaceId, {
     id: messageId,
     role: "assistant",
     metadata: { historySequence, partial: true, model: MODEL_STRING },
@@ -794,9 +803,9 @@ async function runTurn(session: Session, plan: SessionPlan, turnIndex: number): 
           },
         });
   const streamToken = streamManager.generateStreamToken();
-  const executionScope = { workspaceId: WORKSPACE_ID, messageId, token: streamToken };
+  const executionScope = { workspaceId: session.workspaceId, messageId, token: streamToken };
   const started = await streamManager.startStream({
-    workspaceId: WORKSPACE_ID,
+    workspaceId: session.workspaceId,
     messageId,
     historySequence,
     model,
@@ -909,7 +918,7 @@ async function readConsumers(
     calls,
     bashCards,
     todos: aggregator.getCurrentTodos(),
-    openQuestions: findOpenAskUserQuestions(WORKSPACE_ID, displayed).map((row) => ({
+    openQuestions: findOpenAskUserQuestions(session.workspaceId, displayed).map((row) => ({
       call: ids.callOf(row.toolCallId),
       questions: ((row.args as { questions?: { question: string }[] }).questions ?? []).map(
         (question) => question.question
@@ -958,7 +967,7 @@ function plannedTaskIds(plan: SessionPlan): string[] {
 }
 
 async function liveCheckpoint(session: Session, plan: SessionPlan): Promise<ConsumerState> {
-  const messages = await readHistory(session.history);
+  const messages = await readHistory(session.history, session.workspaceId);
   const records = session.mode === "bashOnly" ? await readBridgeCalls(session.sessionDir) : [];
   return readConsumers(
     session,
@@ -973,9 +982,9 @@ async function liveCheckpoint(session: Session, plan: SessionPlan): Promise<Cons
 /** A reload: a fresh HistoryService over the same files, and a fresh aggregator from replay. */
 async function reloadCheckpoint(session: Session, plan: SessionPlan): Promise<ConsumerState> {
   const fresh = openHistory(session.config);
-  const messages = await readHistory(fresh);
+  const messages = await readHistory(fresh, session.workspaceId);
   const records = session.mode === "bashOnly" ? await readBridgeCalls(session.sessionDir) : [];
-  const aggregator = new StreamingMessageAggregator(new Date(0).toISOString(), WORKSPACE_ID);
+  const aggregator = new StreamingMessageAggregator(new Date(0).toISOString(), session.workspaceId);
   // As WorkspaceStore applies a full replay at caught-up: the records, then the rows.
   aggregator.loadBridgeCalls(records, "replace");
   aggregator.loadHistoricalMessages(messages, false, { mode: "replace" });
@@ -1067,5 +1076,37 @@ export async function runWire(plan: SessionPlan): Promise<WireRun> {
     restoreBrowser();
     await closeSession(session);
   }
-  return { turns: session.wire, errors: session.errors };
+  return {
+    turns: JSON.parse(canonicalVolatile(JSON.stringify(session.wire), session)) as WireBody[][],
+    errors: session.errors,
+  };
+}
+
+/**
+ * The run's volatile values (the session's temp paths and ids, durations, process ids and pids)
+ * as placeholders numbered by first appearance, so two runs of one plan record the same bytes
+ * while equal values stay equal and different ones stay different within a run.
+ */
+function canonicalVolatile(json: string, session: Session): string {
+  const seen = new Map<string, string>();
+  const placeholder = (kind: string, value: string) => {
+    const key = `${kind}:${value}`;
+    let name = seen.get(key);
+    if (name === undefined) {
+      name = `<${kind}${seen.size}>`;
+      seen.set(key, name);
+    }
+    return name;
+  };
+  return json
+    .replaceAll(session.root, "<root>")
+    .replaceAll(session.workspaceId, "<workspace>")
+    .replace(/xum-tool-[A-Za-z0-9]+/g, (match) => placeholder("scratch", match))
+    // A number stays a number, so the JSON nested in a tool result stays valid.
+    .replace(
+      /(wall_duration_ms|"pid|\\"pid)(\\*"):(\d+)/g,
+      (_match, key: string, quote: string, value: string) =>
+        `${key}${quote}:${placeholder(key, value).replaceAll(/\D/g, "")}`
+    )
+    .replace(/[\w-]+ \((\d+)\)/g, (match) => placeholder("process", match));
 }
