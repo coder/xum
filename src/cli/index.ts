@@ -34,7 +34,7 @@ import {
   isCommandAvailable,
   isElectronLaunchArg,
 } from "./argv";
-import { exitAfterStdoutFlush } from "./processExit";
+import { exitAfterStdoutFlush, trackStdioWrites } from "./processExit";
 import { warnIfUnsupportedNode } from "./nodeVersion";
 
 import { cleanupObsoleteXumBinArtifacts } from "@/common/constants/paths";
@@ -65,6 +65,7 @@ interface CliModule {
 
 /** Runs a subcommand module's main() and exits with its code. */
 function runMain(cli: CliModule): void {
+  trackStdioWrites();
   void cli
     .main()
     .then(exitAfterStdoutFlush)

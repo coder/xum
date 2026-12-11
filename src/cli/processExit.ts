@@ -1,18 +1,112 @@
 /**
- * Flush-aware process exit shared by headless CLI entry points (xum workflow,
+ * Flush-aware process exit shared by headless CLI entry points (xum run, xum workflow,
  * xum trust). Dependency-free so src/cli/index.ts can import it statically
  * without defeating its lazy-loading of heavy subcommand modules.
+ *
+ * Bun reports no backpressure on a piped stdout or stderr: write() returns false, yet
+ * writableNeedDrain stays false and writableLength reads 0. An exit that trusted those
+ * fields ran process.exit() at once and dropped everything past the pipe's first 64 KB,
+ * so a `xum run --json` whose last events carried images lost its tail, run-complete
+ * included, and Terminal-Bench voided the trial. Instead, each tracked stream counts its
+ * writes until their callbacks run, and exit waits for that count to reach zero.
  */
-export function exitAfterStdoutFlush(exitCode: number): void {
-  if (process.stdout.writableNeedDrain) {
-    const exit = () => process.exit(exitCode);
-    process.stdout.once("drain", exit);
-    // process.exit() can drop buffered stdout, but broken pipes or stuck
-    // backpressure should not keep a completed headless command alive.
-    process.stdout.once("error", exit);
-    process.stdout.once("close", exit);
-    setTimeout(exit, 1000).unref();
-    return;
+
+/** The part of a writable stream that write tracking touches. */
+export type TrackedStream = Pick<NodeJS.WritableStream, "write" | "once">;
+
+type WriteCallback = (error?: Error | null) => void;
+type RawWrite = (chunk: unknown, encoding: unknown, callback: WriteCallback) => boolean;
+
+interface WriteTracker {
+  pending: number;
+  idleWaiters: Array<() => void>;
+}
+
+const trackers = new WeakMap<TrackedStream, WriteTracker>();
+
+/** Returns a function that ends one counted write; later calls do nothing. */
+function settlerFor(tracker: WriteTracker): () => void {
+  let settled = false;
+  return () => {
+    if (settled) return;
+    settled = true;
+    tracker.pending -= 1;
+    if (tracker.pending === 0) for (const waiter of tracker.idleWaiters.splice(0)) waiter();
+  };
+}
+
+/** write(chunk, callback) and write(chunk, encoding, callback) are both valid call shapes. */
+function splitWriteArgs(
+  encodingOrCallback: unknown,
+  callback: unknown
+): [encoding: unknown, done: WriteCallback | undefined] {
+  if (typeof encodingOrCallback === "function") {
+    return [undefined, encodingOrCallback as WriteCallback];
   }
-  process.exit(exitCode);
+  return [
+    encodingOrCallback,
+    typeof callback === "function" ? (callback as WriteCallback) : undefined,
+  ];
+}
+
+function countedWrite(tracker: WriteTracker, write: RawWrite) {
+  return (chunk: unknown, encodingOrCallback?: unknown, callback?: unknown): boolean => {
+    const [encoding, done] = splitWriteArgs(encodingOrCallback, callback);
+    tracker.pending += 1;
+    const settle = settlerFor(tracker);
+    // A write that throws never calls back, so it must not stay pending and hold the exit.
+    try {
+      return write(chunk, encoding, (error?: Error | null) => {
+        settle();
+        done?.(error);
+      });
+    } catch (error) {
+      settle();
+      throw error;
+    }
+  };
+}
+
+/** Counts a stream's writes from here on, until their callbacks run. Idempotent per stream. */
+export function trackWrites(stream: TrackedStream): void {
+  if (trackers.has(stream)) return;
+  const tracker: WriteTracker = { pending: 0, idleWaiters: [] };
+  trackers.set(stream, tracker);
+  stream.write = countedWrite(
+    tracker,
+    stream.write.bind(stream) as RawWrite
+  ) as TrackedStream["write"];
+}
+
+/** Counts stdout and stderr writes from here on; call it before the command writes output. */
+export function trackStdioWrites(): void {
+  trackWrites(process.stdout);
+  trackWrites(process.stderr);
+}
+
+/** Resolves once every tracked write has been handed to the OS, or the stream errors or closes. */
+export function whenWritten(stream: TrackedStream): Promise<void> {
+  const tracker = trackers.get(stream);
+  if (tracker == null || tracker.pending === 0) return Promise.resolve();
+  return new Promise((resolve) => {
+    tracker.idleWaiters.push(resolve);
+    stream.once("error", () => resolve());
+    stream.once("close", () => resolve());
+  });
+}
+
+/**
+ * Exits once stdout and stderr hold no unwritten output, or after timeoutMs: a broken pipe or
+ * stuck backpressure must not keep a completed headless command alive.
+ */
+export function exitAfterStdoutFlush(exitCode: number, timeoutMs = 1000): void {
+  let exited = false;
+  const exit = () => {
+    if (exited) return;
+    exited = true;
+    process.exit(exitCode);
+  };
+  // Ref'd on purpose: the pending writes alone may not keep the event loop alive.
+  setTimeout(exit, timeoutMs);
+  void Promise.all([whenWritten(process.stdout), whenWritten(process.stderr)]).then(exit);
 }

@@ -56,7 +56,7 @@ import {
 import { hasAnyConfiguredProvider, buildProvidersFromEnv } from "@/node/utils/providerRequirements";
 import { runBestEffortCleanup } from "./runCleanup";
 import { getParseOptions } from "./argv";
-import { exitAfterStdoutFlush } from "./processExit";
+import { exitAfterStdoutFlush, trackStdioWrites } from "./processExit";
 import { replaceRunConfig, resolveProjectDir, resolveProjectTrusted } from "./trust";
 
 const THINKING_LABELS_LIST = [...new Set(Object.values(THINKING_DISPLAY_LABELS))].join(", ");
@@ -676,6 +676,7 @@ export async function main(): Promise<number> {
 }
 
 if (require.main === module) {
+  trackStdioWrites();
   main()
     .then(exitAfterStdoutFlush)
     .catch((error: unknown) => {

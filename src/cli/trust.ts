@@ -23,7 +23,7 @@ import { Config, type ProjectConfig } from "@/node/config";
 import { resolvesToFilesystemRoot, PROJECT_AT_FILESYSTEM_ROOT_ERROR } from "@/node/utils/pathUtils";
 import { isProjectTrusted } from "@/node/utils/projectTrust";
 import { getParseOptions } from "./argv";
-import { exitAfterStdoutFlush } from "./processExit";
+import { exitAfterStdoutFlush, trackStdioWrites } from "./processExit";
 
 const execFileAsync = promisify(execFile);
 
@@ -330,6 +330,7 @@ export async function main(): Promise<number> {
 }
 
 if (require.main === module) {
+  trackStdioWrites();
   main()
     .then(exitAfterStdoutFlush)
     .catch((error: unknown) => {
