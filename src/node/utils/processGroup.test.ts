@@ -1,6 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import { spawn, type ChildProcessByStdio } from "child_process";
-import * as fs from "fs";
+import * as fs from "fs/promises";
 import type { Readable } from "stream";
 import { checkProcessGroup, listProcessGroupMembers, watchProcessGroupDrain } from "./processGroup";
 
@@ -33,18 +33,18 @@ function stopGroup(pgid: number): void {
 }
 
 /** Linux /proc state of `pid` ("Z" for a zombie), or undefined once it is gone. */
-function procState(pid: number): string | undefined {
+async function procState(pid: number): Promise<string | undefined> {
   try {
-    const stat = fs.readFileSync(`/proc/${pid}/stat`, "utf8");
+    const stat = await fs.readFile(`/proc/${pid}/stat`, "utf8");
     return stat.slice(stat.lastIndexOf(")") + 2).split(" ")[0];
   } catch {
     return undefined;
   }
 }
 
-async function waitUntil(condition: () => boolean): Promise<void> {
+async function waitUntil(condition: () => Promise<boolean>): Promise<void> {
   const deadline = Date.now() + 5000;
-  while (!condition()) {
+  while (!(await condition())) {
     if (Date.now() > deadline) throw new Error("Timed out waiting for the condition");
     await new Promise((resolve) => setTimeout(resolve, 10));
   }
@@ -91,7 +91,7 @@ describe.skipIf(process.platform === "win32")("process groups", () => {
       const { shell, firstLine } = await startGroup(`setsid sh -c 'echo $$' & exec sleep 5`);
       const pgid = Number(firstLine);
       try {
-        await waitUntil(() => procState(pgid) === "Z");
+        await waitUntil(async () => (await procState(pgid)) === "Z");
         // Calibration: the signal probe alone counts the zombie as alive.
         expect(() => process.kill(-pgid, 0)).not.toThrow();
         const check = checkProcessGroup(pgid);

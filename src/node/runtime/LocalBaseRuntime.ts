@@ -8,6 +8,7 @@ import { Writable } from "stream";
 import type {
   Runtime,
   ExecOptions,
+  ExecProcessGroup,
   ExecStream,
   FileStat,
   WorkspaceCreationParams,
@@ -61,6 +62,13 @@ import {
   type HolderEvidence,
 } from "@/node/utils/concurrency/processLiveness";
 import { isErrnoWithCode } from "@/node/utils/fs";
+import {
+  checkProcessGroup,
+  listProcessGroupMembers,
+  watchProcessGroupDrain,
+  type ProcessGroupCheck,
+  type ProcessGroupDrain,
+} from "@/node/utils/processGroup";
 
 /**
  * Acquire a regular file for ReadFileOptions.requireRegularFile.
@@ -276,6 +284,29 @@ function spawnWithSandbox<T extends ChildProcess>(
   if (input.keepNetwork === undefined) proc.once("exit", sandboxed.dispose);
   else input.keepNetwork(sandboxed.dispose);
   return proc;
+}
+
+/**
+ * The group of a shell run with ExecOptions.keepProcessGroup, watched for its drain from the
+ * shell's exit. A shell that failed to start leaves no group to wait for.
+ */
+function keptProcessGroup(check: ProcessGroupCheck, shellExit: Promise<number>): ExecProcessGroup {
+  let drain: ProcessGroupDrain | undefined;
+  let failedToStart = false;
+  return {
+    pgid: check.pgid,
+    drained: shellExit.then(
+      () => {
+        drain = watchProcessGroupDrain(check);
+        return drain.drained;
+      },
+      () => {
+        failedToStart = true;
+      }
+    ),
+    isDrained: () => failedToStart || drain?.isDrained() === true,
+    members: (limit) => listProcessGroupMembers(check.pgid, limit),
+  };
 }
 
 function sandboxDenialsField(
@@ -500,9 +531,16 @@ export abstract class LocalBaseRuntime implements Runtime {
       env: childEnv,
     });
 
+    // A kept process group (ExecOptions.keepProcessGroup) can use the network until it drains.
+    let releaseSandboxNetwork: (() => void) | undefined;
+    const keepNetwork =
+      options.keepSandboxNetwork ??
+      (options.keepProcessGroup === true
+        ? (release: () => void) => (releaseSandboxNetwork = release)
+        : undefined);
     const childProcess = spawnWithSandbox(
       sandboxed,
-      { bashPath, script, env: childEnv, keepNetwork: options.keepSandboxNetwork },
+      { bashPath, script, env: childEnv, keepNetwork },
       (spawnCommand, spawnArgs, env): ChildProcessWithoutNullStreams =>
         spawn(spawnCommand, spawnArgs, {
           cwd,
@@ -520,6 +558,10 @@ export abstract class LocalBaseRuntime implements Runtime {
     );
 
     const localProcess = trackLocalChild(childProcess);
+    const groupCheck =
+      options.keepProcessGroup === true && childProcess.pid !== undefined
+        ? checkProcessGroup(childProcess.pid)
+        : undefined;
 
     // Wrap in DisposableProcess for automatic cleanup
     const disposable = new DisposableProcess(childProcess);
@@ -548,7 +590,8 @@ export abstract class LocalBaseRuntime implements Runtime {
       childProcess.on("exit", (code) => {
         // Clean up any background processes (process group cleanup)
         // This prevents zombie processes when scripts spawn background tasks
-        if (childProcess.pid !== undefined) {
+        // A kept group outlives its shell (ExecOptions.keepProcessGroup).
+        if (childProcess.pid !== undefined && groupCheck === undefined) {
           // Kill the full process tree to prevent hangs when scripts spawn background jobs.
           //
           // On Unix we can kill the whole group via process.kill(-pid).
@@ -576,6 +619,8 @@ export abstract class LocalBaseRuntime implements Runtime {
     });
 
     const duration = exitCode.then(() => performance.now() - startTime);
+    const processGroup = groupCheck && keptProcessGroup(groupCheck, exitCode);
+    void processGroup?.drained.then(() => releaseSandboxNetwork?.());
 
     // Avoid unhandled promise rejections in fire-and-forget exec() callsites.
     // Callers that await these promises will still observe the rejection.
@@ -587,8 +632,18 @@ export abstract class LocalBaseRuntime implements Runtime {
     disposable.addCleanup(() => {
       if (childProcess.pid === undefined) return;
 
-      // Kill the full process tree (see comment in exit handler).
-      killProcessTree(childProcess.pid);
+      // Kill the full process tree (see comment in exit handler). A kept group outlives its
+      // shell, whose PID another process can take after its exit: then only the group is signaled.
+      const shellExited = childProcess.exitCode !== null || childProcess.signalCode !== null;
+      if (groupCheck !== undefined && shellExited) {
+        try {
+          process.kill(-childProcess.pid, "SIGKILL");
+        } catch {
+          // The group drained.
+        }
+      } else {
+        killProcessTree(childProcess.pid);
+      }
 
       forceCloseStdio(childProcess);
     });
@@ -599,11 +654,10 @@ export abstract class LocalBaseRuntime implements Runtime {
       disposable[Symbol.dispose](); // Kill process and run cleanup
     };
     options.abortSignal?.addEventListener("abort", onAbort, { once: true });
-    void exitCode
-      .catch(() => undefined)
-      .finally(() => {
-        options.abortSignal?.removeEventListener("abort", onAbort);
-      });
+    // An abort kills a kept group until it drains, after its shell's exit too.
+    void (processGroup?.drained ?? exitCode.catch(() => undefined)).finally(() => {
+      options.abortSignal?.removeEventListener("abort", onAbort);
+    });
 
     // Handle timeout
     if (options.timeout !== undefined) {
@@ -624,6 +678,7 @@ export abstract class LocalBaseRuntime implements Runtime {
       duration,
       localProcess,
       ...sandboxDenialsField(sandboxed),
+      ...(processGroup !== undefined ? { processGroup } : {}),
     };
   }
 

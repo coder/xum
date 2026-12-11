@@ -60,6 +60,7 @@ import { getErrorMessage } from "@/common/utils/errors";
 import { raceWithAbortAndTimeout } from "@/node/utils/concurrency/withTimeout";
 import assert from "@/common/utils/assert";
 import type { HolderEvidence } from "@/node/utils/concurrency/processLiveness";
+import { checkProcessGroup, type ProcessGroupCheck } from "@/node/utils/processGroup";
 
 /**
  * Quote a path for shell commands.
@@ -244,6 +245,12 @@ export interface SpawnOptions {
   sandboxReadPaths?: string[];
   /** Host variables the process must not inherit (ExecOptions.unsetHostEnv). */
   unsetHostEnv?: readonly string[];
+  /**
+   * The process exits once its group has no live process left, not when the script does: a
+   * process the script starts with `&` runs on in the group (bash-only calls). Host-local Unix
+   * records only; others exit with the script.
+   */
+  waitForProcessGroup?: boolean;
 }
 
 /**
@@ -458,7 +465,9 @@ export async function spawnProcess(
       ? new LocalFsSpawnRecordProbe(
           await realRecordPath(tempDir, outputPath),
           await realRecordPath(tempDir, exitCodePath),
-          await realRecordPath(tempDir, exitSignalPath)
+          await realRecordPath(tempDir, exitSignalPath),
+          // The spawn command runs the wrapper under `set -m`, so its PID is the group ID.
+          options.waitForProcessGroup === true ? checkProcessGroup(pid) : undefined
         )
       : new ShellSpawnRecordProbe(runtime, outputPath, exitCodePath, exitSignalPath, quotePath);
     const handle = new RuntimeBackgroundHandle(
@@ -644,7 +653,9 @@ class LocalFsSpawnRecordProbe implements SpawnRecordProbe {
   constructor(
     private readonly outputPath: string,
     private readonly exitCodePath: string,
-    private readonly exitSignalPath: string
+    private readonly exitSignalPath: string,
+    /** Set when the record exits with its process group (SpawnOptions.waitForProcessGroup). */
+    private readonly group?: ProcessGroupCheck
   ) {}
 
   outputFileSize(): Promise<number> {
@@ -670,6 +681,8 @@ class LocalFsSpawnRecordProbe implements SpawnRecordProbe {
       if (isErrnoWithCode(error, "ENOENT")) return "";
       throw error;
     }
+    // The script ended, but what it started in its group runs on: the record exits after it.
+    if (this.group != null && (await this.group.hasLiveProcess())) return "";
     return readRecordFile(this.exitCodePath);
   }
 

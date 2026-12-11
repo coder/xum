@@ -1,0 +1,194 @@
+/**
+ * Whether a Unix process group still has a live process, and which processes are in it.
+ *
+ * A bash-only call's `&` processes stay in its shell's group (exec spawns the shell detached, so
+ * its PID is the group ID) and outlive the shell, as in a terminal: the call ends when the group
+ * drains. A signal to the group (`kill -0 -<pgid>`) succeeds while any member exists, zombies
+ * included, and the official Docker image runs Xum as PID 1 with no init, so an orphan that exits
+ * there stays a zombie for good. On Linux a /proc scan therefore confirms a group the signal finds;
+ * other platforms (an init reaps orphans) trust the signal.
+ */
+import { execFile } from "node:child_process";
+import * as fs from "node:fs/promises";
+import { promisify } from "node:util";
+import { isErrnoWithCode } from "./fs";
+import { nodeClock, type HostClock } from "./hostClock";
+
+export interface ProcessGroupMember {
+  readonly pid: number;
+  /** The command line, its arguments joined by spaces. */
+  readonly command: string;
+}
+
+/** Up to a limit of a group's live processes, oldest PID first, and how many it has in all. */
+export interface ProcessGroupMembers {
+  readonly listed: readonly ProcessGroupMember[];
+  readonly total: number;
+}
+
+/**
+ * The gap between two /proc scans of one group starts short, so a group that drains to zombies
+ * right after its shell's exit is seen as drained within the bash tool's grace, and doubles up to
+ * a few seconds, so a long-running group costs about one scan per few seconds.
+ */
+const FIRST_SCAN_GAP_MS = 25;
+const MAX_SCAN_GAP_MS = 3_000;
+
+/** A drain watch polls at a tenth of the time it has run, within these bounds. */
+const MIN_DRAIN_POLL_MS = 25;
+const MAX_DRAIN_POLL_MS = 1_000;
+
+/** Whether a signal reaches the group: ESRCH when no process (not even a zombie) is left. */
+function groupSignalable(pgid: number): boolean {
+  try {
+    process.kill(-pgid, 0);
+    return true;
+  } catch (error) {
+    // EPERM: the group exists, owned by another user.
+    return isErrnoWithCode(error, "EPERM");
+  }
+}
+
+/** Fields of a /proc/<pid>/stat line after the command name, which can hold spaces and parens. */
+function statFields(stat: string): string[] {
+  return stat.slice(stat.lastIndexOf(")") + 2).split(" ");
+}
+
+/** The live (non-zombie) processes of group `pgid`, from /proc, oldest PID first. */
+async function procGroupPids(pgid: number): Promise<number[]> {
+  const entries = await fs.readdir("/proc");
+  const pids = entries.filter((entry) => /^\d+$/.test(entry)).map(Number);
+  const members = await Promise.all(
+    pids.map(async (pid) => {
+      try {
+        // After the name: state, ppid, pgrp.
+        const [state, , pgrp] = statFields(await fs.readFile(`/proc/${pid}/stat`, "utf8"));
+        return Number(pgrp) === pgid && state !== "Z" ? pid : undefined;
+      } catch {
+        // The process exited during the scan.
+        return undefined;
+      }
+    })
+  );
+  return members.filter((pid) => pid !== undefined).sort((a, b) => a - b);
+}
+
+async function procCommand(pid: number): Promise<string> {
+  try {
+    const cmdline = await fs.readFile(`/proc/${pid}/cmdline`, "utf8");
+    const command = cmdline.replace(/\0+$/, "").replaceAll("\0", " ");
+    if (command.length > 0) return command;
+    // No arguments: a process that cleared them. Its name is all /proc has.
+    const stat = await fs.readFile(`/proc/${pid}/stat`, "utf8");
+    return `[${stat.slice(stat.indexOf("(") + 1, stat.lastIndexOf(")"))}]`;
+  } catch {
+    return "";
+  }
+}
+
+/** The live processes of group `pgid` from `ps`, for platforms without /proc. */
+async function psGroupMembers(pgid: number): Promise<ProcessGroupMember[]> {
+  const { stdout } = await promisify(execFile)("ps", ["-A", "-o", "pid=,pgid=,stat=,args="]);
+  const members: ProcessGroupMember[] = [];
+  for (const line of stdout.split("\n")) {
+    const match = /^\s*(\d+)\s+(\d+)\s+(\S+)\s?(.*)$/.exec(line);
+    if (match == null || Number(match[2]) !== pgid || match[3].startsWith("Z")) continue;
+    members.push({ pid: Number(match[1]), command: match[4] });
+  }
+  return members.sort((a, b) => a.pid - b.pid);
+}
+
+/** Up to `limit` of the live processes of group `pgid`, and their count. */
+export async function listProcessGroupMembers(
+  pgid: number,
+  limit: number
+): Promise<ProcessGroupMembers> {
+  if (!groupSignalable(pgid)) return { listed: [], total: 0 };
+  try {
+    if (process.platform !== "linux") {
+      const members = await psGroupMembers(pgid);
+      return { listed: members.slice(0, limit), total: members.length };
+    }
+    const pids = await procGroupPids(pgid);
+    const listed = await Promise.all(
+      pids.slice(0, limit).map(async (pid) => ({ pid, command: await procCommand(pid) }))
+    );
+    return { listed, total: pids.length };
+  } catch {
+    // No listing; the group itself is still there.
+    return { listed: [], total: 0 };
+  }
+}
+
+/** Answers whether one process group still has a live process (see the file comment). */
+export class ProcessGroupCheck {
+  private lastScanMs: number | undefined;
+  private scanGapMs = FIRST_SCAN_GAP_MS;
+
+  constructor(
+    readonly pgid: number,
+    private readonly clock: HostClock
+  ) {}
+
+  /**
+   * False once no live process is left in the group: the signal finds none, or on Linux a scan
+   * finds only zombies. Between scans a group the signal finds counts as live. Never rejects.
+   */
+  async hasLiveProcess(): Promise<boolean> {
+    if (!groupSignalable(this.pgid)) return false;
+    if (process.platform !== "linux") return true;
+    const now = this.clock.nowMs();
+    if (this.lastScanMs !== undefined && now - this.lastScanMs < this.scanGapMs) return true;
+    if (this.lastScanMs !== undefined) {
+      this.scanGapMs = Math.min(this.scanGapMs * 2, MAX_SCAN_GAP_MS);
+    }
+    this.lastScanMs = now;
+    try {
+      return (await procGroupPids(this.pgid)).length > 0;
+    } catch {
+      // No /proc to read: trust the signal.
+      return true;
+    }
+  }
+}
+
+/** A check of group `pgid`, or undefined on Windows, which has no process groups to signal. */
+export function checkProcessGroup(
+  pgid: number,
+  clock: HostClock = nodeClock
+): ProcessGroupCheck | undefined {
+  return process.platform === "win32" ? undefined : new ProcessGroupCheck(pgid, clock);
+}
+
+export interface ProcessGroupDrain {
+  /** Resolves once the check finds no live process in the group. Never rejects. */
+  readonly drained: Promise<void>;
+  /** Whether the last check found the group drained. */
+  isDrained(): boolean;
+}
+
+/**
+ * Polls `check` from now until the group drains. The timers do not keep the host process alive,
+ * and the watch ends only with the group: a group that runs on is a process Xum still tracks.
+ */
+export function watchProcessGroupDrain(
+  check: ProcessGroupCheck,
+  clock: HostClock = nodeClock
+): ProcessGroupDrain {
+  let drained = false;
+  const startedMs = clock.nowMs();
+  const promise = new Promise<void>((resolve) => {
+    const poll = async () => {
+      if (await check.hasLiveProcess()) {
+        const ranMs = clock.nowMs() - startedMs;
+        const delayMs = Math.min(Math.max(ranMs / 10, MIN_DRAIN_POLL_MS), MAX_DRAIN_POLL_MS);
+        clock.setTimer(() => void poll(), delayMs, { unref: true });
+        return;
+      }
+      drained = true;
+      resolve();
+    };
+    void poll();
+  });
+  return { drained: promise, isDrained: () => drained };
+}

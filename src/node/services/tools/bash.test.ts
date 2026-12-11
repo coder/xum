@@ -3559,6 +3559,16 @@ describe.skipIf(process.platform === "win32")("bash-only calls", () => {
       expect(processGroupAlive(result.pid)).toBe(false);
     }, 15000);
 
+    it("lists at most five of the processes that keep running", async () => {
+      await using env = setup("test-bash-only-survivor-list");
+
+      const result = expectBackground(
+        await env.run(bashOnlyView("for i in 1 2 3 4 5 6 7; do sleep 30 & done", 60_000))
+      );
+
+      expect(result.output.split("sleep 30").length - 1).toBe(5);
+    }, 15000);
+
     it("writes what it prints later to the record's log", async () => {
       await using env = setup("test-bash-only-survivor-log");
 
