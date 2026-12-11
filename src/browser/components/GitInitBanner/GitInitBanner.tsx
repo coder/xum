@@ -1,10 +1,71 @@
 import { useCallback, useState } from "react";
 import { Check, GitBranch, Loader2 } from "lucide-react";
-import { useAPI } from "@/browser/contexts/API";
+import { useAPI, useLiveAPI } from "@/browser/contexts/API";
+import { useProjectContext } from "@/browser/contexts/ProjectContext";
+import { ConfirmationModal } from "@/browser/components/ConfirmationModal/ConfirmationModal";
+import { publishProjectTrustChanged } from "@/browser/utils/workspaceMcpMutations";
 
 interface GitInitBannerProps {
   projectPath: string;
   onSuccess: () => void | Promise<void>;
+}
+
+/**
+ * Runs git init at once in a trusted project, else asks to trust it first: the server refuses
+ * git init in an untrusted project (the commit runs the hooks of a repository already in the
+ * folder), as it refuses workspace creation, whose trust dialog this mirrors.
+ */
+function useTrustBeforeGitInit(
+  projectPath: string,
+  runGitInit: () => Promise<void>,
+  onTrustFailed: (message: string) => void
+) {
+  const liveApi = useLiveAPI();
+  const { getProjectConfig, refreshProjects } = useProjectContext();
+  const [isConfirming, setIsConfirming] = useState(false);
+
+  // A sub-project inherits its parent's trust, and the server checks the parent.
+  const trustOwnerPath = getProjectConfig(projectPath)?.parentProjectPath ?? projectPath;
+
+  const request = () => {
+    if (getProjectConfig(trustOwnerPath)?.trusted === true) {
+      void runGitInit();
+    } else {
+      setIsConfirming(true);
+    }
+  };
+
+  const trustAndRun = async () => {
+    try {
+      if (!liveApi) throw new Error("API not available");
+      await liveApi.projects.setTrust({ projectPath: trustOwnerPath, trusted: true });
+    } catch {
+      setIsConfirming(false);
+      onTrustFailed("Failed to trust project. Please try again.");
+      return;
+    }
+    publishProjectTrustChanged();
+    setIsConfirming(false);
+    refreshProjects().catch(() => {
+      // best-effort: trust was already persisted
+    });
+    await runGitInit();
+  };
+
+  const dialog = isConfirming ? (
+    <ConfirmationModal
+      isOpen
+      title="Trust this project?"
+      description="Running git init commits in this folder, which runs its git hooks. Only trust projects from sources you trust."
+      warning="Trusting also lets workspaces run .xum/init, .xum/tool_env, .xum/tool_pre, .xum/tool_post, and git hooks."
+      confirmLabel="Trust and run git init"
+      cancelLabel="Cancel"
+      onConfirm={trustAndRun}
+      onCancel={() => setIsConfirming(false)}
+    />
+  ) : null;
+
+  return { request, dialog };
 }
 
 /**
@@ -39,6 +100,8 @@ export function GitInitBanner(props: GitInitBannerProps) {
       setIsLoading(false);
     }
   }, [api, isLoading, isSuccess, props]);
+
+  const trustGate = useTrustBeforeGitInit(props.projectPath, handleGitInit, setError);
 
   // Success state
   if (isSuccess) {
@@ -82,7 +145,7 @@ export function GitInitBanner(props: GitInitBannerProps) {
       </div>
       <button
         type="button"
-        onClick={() => void handleGitInit()}
+        onClick={trustGate.request}
         disabled={isLoading}
         className="bg-accent hover:bg-accent-button-hover text-accent-foreground inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-sm font-medium transition-colors disabled:opacity-50"
         data-testid="git-init-button"
@@ -96,6 +159,7 @@ export function GitInitBanner(props: GitInitBannerProps) {
           "Run git init"
         )}
       </button>
+      {trustGate.dialog}
     </div>
   );
 }

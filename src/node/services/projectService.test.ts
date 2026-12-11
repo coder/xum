@@ -425,6 +425,7 @@ exit 1
     it("serializes concurrent gitInit calls for the same directory", async () => {
       const projectPath = path.join(tempDir, "concurrent-gitinit");
       await fs.mkdir(projectPath);
+      await service.setTrust(projectPath, true);
 
       const [first, second] = await Promise.all([
         service.gitInit(projectPath),
@@ -2313,9 +2314,61 @@ exit 1
   });
 
   describe("gitInit", () => {
+    /** An unborn repository whose pre-commit hook leaves a marker file when it runs. */
+    async function unbornRepoWithPreCommitHook(name: string) {
+      const testDir = path.join(tempDir, name);
+      await fs.mkdir(testDir);
+      execSync("git init -b main", { cwd: testDir, stdio: "ignore" });
+      const markerPath = path.join(tempDir, `${name}-hook-ran`);
+      const hookPath = path.join(testDir, ".git", "hooks", "pre-commit");
+      await fs.writeFile(hookPath, `#!/bin/sh\ntouch '${markerPath}'\n`, "utf-8");
+      await fs.chmod(hookPath, 0o755);
+      const hookRan = () =>
+        fs.stat(markerPath).then(
+          () => true,
+          () => false
+        );
+      return { testDir, hookRan };
+    }
+
+    it("refuses an untrusted project without running its repository hooks", async () => {
+      const { testDir, hookRan } = await unbornRepoWithPreCommitHook("untrusted-unborn");
+      await service.create(testDir);
+
+      const result = await service.gitInit(testDir);
+
+      expect(result.success).toBe(false);
+      expect(await hookRan()).toBe(false);
+      expect((await service.listBranches(testDir)).branches).toEqual([]);
+    });
+
+    it("runs a trusted project's repository hooks", async () => {
+      const { testDir, hookRan } = await unbornRepoWithPreCommitHook("trusted-unborn");
+      await service.setTrust(testDir, true);
+
+      const result = await service.gitInit(testDir);
+
+      expect(result.success).toBe(true);
+      expect(await hookRan()).toBe(true);
+    });
+
+    it("commits without repository hooks under the project-automation kill switch", async () => {
+      const { testDir, hookRan } = await unbornRepoWithPreCommitHook("kill-switch-unborn");
+      await service.setTrust(testDir, true);
+
+      const result = await withEnv({ XUM_DISABLE_PROJECT_AUTOMATION: "1" }, () =>
+        service.gitInit(testDir)
+      );
+
+      expect(result.success).toBe(true);
+      expect(await hookRan()).toBe(false);
+      expect((await service.listBranches(testDir)).branches).toContain("main");
+    });
+
     it("initializes git repo in non-git directory with initial commit", async () => {
       const testDir = path.join(tempDir, "new-project");
       await fs.mkdir(testDir);
+      await service.setTrust(testDir, true);
 
       const result = await service.gitInit(testDir);
 
@@ -2340,6 +2393,7 @@ exit 1
     it("starts no background git maintenance that outlives the initial commit", async () => {
       const testDir = path.join(tempDir, "no-maintenance");
       await fs.mkdir(testDir);
+      await service.setTrust(testDir, true);
       const tracePath = path.join(tempDir, "git-trace2.json");
 
       const result = await withEnv({ GIT_TRACE2_EVENT: tracePath }, () => service.gitInit(testDir));
@@ -2355,6 +2409,7 @@ exit 1
     it("succeeds for unborn git repo (git init but no commits)", async () => {
       const testDir = path.join(tempDir, "unborn-git");
       await fs.mkdir(testDir);
+      await service.setTrust(testDir, true);
 
       // Create an unborn repo (git init without commits)
       execSync("git init -b main", { cwd: testDir, stdio: "ignore" });
@@ -2371,6 +2426,7 @@ exit 1
     it("returns error for git repo with existing commits", async () => {
       const testDir = path.join(tempDir, "existing-git");
       await fs.mkdir(testDir);
+      await service.setTrust(testDir, true);
 
       // Create a repo with a commit
       execSync("git init -b main", { cwd: testDir, stdio: "ignore" });
