@@ -12,6 +12,7 @@
  * (bridge-calls.jsonl) records it. Services the tools call but no consumer reads (the task,
  * goal and notification services) are small in-memory fakes, the same object type in both runs.
  */
+import { existsSync, writeFileSync } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -307,16 +308,23 @@ function stepToolCalls(
   mode: Mode,
   turn: number,
   stepIndex: number,
-  step: PlannedStep
+  step: PlannedStep,
+  queue: QueueMarkers
 ): { toolCallId: string; toolName: string; input: unknown }[] {
   const bashId = bashCallId(turn, stepIndex);
+  // A queued step's script waits, before it prints anything, until its message is queued and its
+  // call moved: the move then always comes at the same point of the script.
+  const waitForMove =
+    step.move === "queued"
+      ? `: > ${shellQuote(queue.queued)}\nuntil [ -e ${shellQuote(queue.moved)} ]; do sleep 0.01; done\n`
+      : "";
   if (mode === "bashOnly") {
     return [
       {
         toolCallId: bashId,
         toolName: "bash",
         input: {
-          command: bashOnlyScript(step),
+          command: waitForMove + bashOnlyScript(step),
           description: step.echo,
           ...(step.move === "background" ? { async_after_ms: 0 } : {}),
         },
@@ -328,7 +336,7 @@ function stepToolCalls(
       toolCallId: bashId,
       toolName: "bash",
       input: {
-        script: `echo ${shellQuote(step.echo)}`,
+        script: `${waitForMove}echo ${shellQuote(step.echo)}`,
         display_name: step.echo,
         run_in_background: step.move === "background",
         timeout_secs: 60,
@@ -340,6 +348,16 @@ function stepToolCalls(
       input: call.input,
     })),
   ];
+}
+
+/**
+ * The files of a queued step: its script creates `queued` (a message is queued now), and waits
+ * for `moved`, which the driver creates once the call's result (the move) reached the stream.
+ */
+interface QueueMarkers {
+  bashId: string;
+  queued: string;
+  moved: string;
 }
 
 function streamOf(chunks: LanguageModelV3StreamPart[]) {
@@ -750,10 +768,14 @@ async function runTurn(session: Session, plan: SessionPlan, turnIndex: number): 
     triggerRow(turnIndex, turn.trigger, callIds(plan, session.mode, records))
   );
 
-  let queued = false;
+  let queue: QueueMarkers | null = null;
   const tempDir = path.join(session.root, `turn-${turnIndex}`);
   await fs.mkdir(tempDir, { recursive: true });
-  const config = toolConfig(session, tempDir, () => queued);
+  const config = toolConfig(
+    session,
+    tempDir,
+    () => queue !== null && existsSync(queue.queued)
+  );
   const turnBridge = session.bridge?.forTurn({
     workspaceId: session.workspaceId,
     messageId,
@@ -813,6 +835,14 @@ async function runTurn(session: Session, plan: SessionPlan, turnIndex: number): 
   const streamManager = createStreamManagerForTests(session.history, {
     eventSink: (event) => {
       if (event.type === "stream-end") streamEnd = event as unknown as StreamEndEvent;
+      // A queued step's call returned (moved): its script may go on.
+      if (
+        event.type === "tool-call-end" &&
+        queue !== null &&
+        (event as { toolCallId?: unknown }).toolCallId === queue.bashId
+      ) {
+        writeFileSync(queue.moved, "");
+      }
       applyWorkspaceChatEventToAggregator(session.live, event as unknown as WorkspaceChatMessage);
     },
   });
@@ -828,8 +858,13 @@ async function runTurn(session: Session, plan: SessionPlan, turnIndex: number): 
     await backgroundSettled(session);
     const step = turn.steps[stepIndex];
     if (step === undefined) return { text: turn.finalText };
-    queued = step.move === "queued";
-    return { calls: stepToolCalls(session.mode, turnIndex, stepIndex, step) };
+    const markers = {
+      bashId: bashCallId(turnIndex, stepIndex),
+      queued: path.join(tempDir, `queued-${stepIndex}`),
+      moved: path.join(tempDir, `moved-${stepIndex}`),
+    };
+    queue = step.move === "queued" ? markers : null;
+    return { calls: stepToolCalls(session.mode, turnIndex, stepIndex, step, markers) };
   };
   const wire: WireBody[] = [];
   session.wire.push(wire);
