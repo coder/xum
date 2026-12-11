@@ -18,6 +18,7 @@ import * as path from "node:path";
 import type { LanguageModelV3Prompt, LanguageModelV3StreamPart } from "@ai-sdk/provider";
 import type { Tool } from "ai";
 import { MockLanguageModelV3, simulateReadableStream } from "ai/test";
+import { createAnthropic } from "@ai-sdk/anthropic";
 import { StdioClientTransport } from "@modelcontextprotocol/client/stdio";
 
 import { applyWorkspaceChatEventToAggregator } from "@/browser/utils/messages/applyWorkspaceChatEventToAggregator";
@@ -56,6 +57,7 @@ import { silentContinuationGoalAction } from "@/node/services/goalSilentContinua
 import { hasNoInteractiveUser, splitBashOnlyTools } from "@/node/services/toolMode";
 import { createsTask } from "@/node/services/tools/session_history";
 import { withExecutionScope } from "@/node/services/tools/withExecutionScope";
+import { wrapFetchWithAnthropicCacheControl } from "@/node/services/providerModelFactory";
 import { assemblePromptPayload } from "@/node/services/turnContextAssembler";
 import { bridgeCallLiveEvent } from "@/node/services/xumToolBridge/bridgeCallLive";
 import { readBridgeCalls } from "@/node/services/xumToolBridge/bridgeCallLog";
@@ -184,6 +186,12 @@ export interface ModeRun {
   errors: string[];
 }
 
+export interface WireRun {
+  /** Each turn's request bodies; the last turn is the probe after the reload. */
+  turns: WireBody[][];
+  errors: string[];
+}
+
 // ---------------------------------------------------------------------------------------------
 // The fixtures every session shares: global skills to read (under the session's Xum home).
 // ---------------------------------------------------------------------------------------------
@@ -255,7 +263,8 @@ function fakeGoalService() {
 
 const WORKSPACE_ID = "parity-ws";
 const MCP_FIXTURE = path.join(REPO_ROOT, "tests/fixtures/mcp/bridge-tools-server.ts");
-const MODEL_STRING = "anthropic:claude-opus-5-5";
+const MODEL_ID = "claude-opus-5-5";
+const MODEL_STRING = `anthropic:${MODEL_ID}`;
 const SYSTEM = "You are a test agent.";
 
 const USAGE = {
@@ -352,6 +361,90 @@ function textStepChunks(text: string): LanguageModelV3StreamPart[] {
   ];
 }
 
+/** One Anthropic Messages request body, as Xum's cache-control wrapper sent it. */
+export interface WireBody {
+  system?: unknown;
+  tools?: unknown;
+  messages: unknown[];
+}
+
+function sse(events: Record<string, unknown>[]): string {
+  return events
+    .map((event) => `event: ${String(event.type)}\ndata: ${JSON.stringify(event)}\n\n`)
+    .join("");
+}
+
+/** The SSE events of one scripted step: tool_use blocks, or a text answer. */
+function anthropicStepEvents(
+  next: { text: string } | { calls: ReturnType<typeof stepToolCalls> }
+): Record<string, unknown>[] {
+  const blocks =
+    "text" in next
+      ? [
+          { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } },
+          { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: next.text } },
+          { type: "content_block_stop", index: 0 },
+        ]
+      : next.calls.flatMap((call, index) => [
+          {
+            type: "content_block_start",
+            index,
+            content_block: { type: "tool_use", id: call.toolCallId, name: call.toolName, input: {} },
+          },
+          {
+            type: "content_block_delta",
+            index,
+            delta: { type: "input_json_delta", partial_json: JSON.stringify(call.input) },
+          },
+          { type: "content_block_stop", index },
+        ]);
+  return [
+    {
+      type: "message_start",
+      message: {
+        id: "msg",
+        type: "message",
+        role: "assistant",
+        model: MODEL_ID,
+        content: [],
+        stop_reason: null,
+        stop_sequence: null,
+        usage: { input_tokens: 10, output_tokens: 1 },
+      },
+    },
+    ...blocks,
+    {
+      type: "message_delta",
+      delta: { stop_reason: "text" in next ? "end_turn" : "tool_use", stop_sequence: null },
+      usage: { output_tokens: 5 },
+    },
+    { type: "message_stop" },
+  ];
+}
+
+/**
+ * The real AI SDK Anthropic provider over a scripted Messages endpoint: each request body, after
+ * Xum's wire cache-control wrapper (the bytes Anthropic hashes for caching), goes to `bodies`.
+ */
+function scriptedAnthropic(
+  bodies: WireBody[],
+  nextStep: () => Promise<{ text: string } | { calls: ReturnType<typeof stepToolCalls> }>
+) {
+  const scripted = (async (_input: unknown, init?: { body?: unknown }) => {
+    bodies.push(JSON.parse(String(init?.body)) as WireBody);
+    const events = anthropicStepEvents(await nextStep());
+    return new Response(sse(events), {
+      status: 200,
+      headers: { "content-type": "text/event-stream" },
+    });
+  }) as unknown as typeof fetch;
+  return createAnthropic({
+    apiKey: "test-key",
+    baseURL: "http://scripted.invalid/v1",
+    fetch: wrapFetchWithAnthropicCacheControl(scripted, "1h"),
+  })(MODEL_ID);
+}
+
 /** The media parts of one request's prompt, as `mediaType:filename:length`. */
 function promptMedia(prompt: LanguageModelV3Prompt): string[] {
   const media: string[] = [];
@@ -403,9 +496,19 @@ interface Session {
   mcp: MCPClientHandle;
   notifications: string[];
   goalActions: string[];
+  provider: ModelProvider;
+  /** Each turn's wire request bodies (the scripted Anthropic provider only). */
+  wire: WireBody[][];
 }
 
-async function openSession(mode: Mode, faults: DriverFaults): Promise<Session> {
+/** "mock": MockLanguageModelV3; "anthropic": the real Anthropic provider over a scripted endpoint. */
+export type ModelProvider = "mock" | "anthropic";
+
+async function openSession(
+  mode: Mode,
+  faults: DriverFaults,
+  provider: ModelProvider
+): Promise<Session> {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "bash-only-parity-"));
   const config = new Config(root);
   const cwd = path.join(root, "project");
@@ -450,6 +553,8 @@ async function openSession(mode: Mode, faults: DriverFaults): Promise<Session> {
     }),
     notifications: [],
     goalActions: [],
+    provider,
+    wire: [],
   };
 }
 
@@ -662,20 +767,32 @@ async function runTurn(session: Session, plan: SessionPlan, turnIndex: number): 
     },
   });
   let request = 0;
-  const model = new MockLanguageModelV3({
-    doStream: async (options) => {
-      const stepIndex = request;
-      request += 1;
-      session.requestMedia.push(promptMedia(options.prompt));
-      // The previous step's background calls end before the model's next step, so both modes
-      // make the session's calls in the same order.
-      await backgroundSettled(session);
-      const step = turn.steps[stepIndex];
-      if (step === undefined) return streamOf(textStepChunks(turn.finalText));
-      queued = step.move === "queued";
-      return streamOf(toolStepChunks(stepToolCalls(session.mode, turnIndex, stepIndex, step)));
-    },
-  });
+  /** The model's next step: its calls, or the turn's final text once the steps ran out. */
+  const nextStep = async (): Promise<
+    { text: string } | { calls: ReturnType<typeof stepToolCalls> }
+  > => {
+    const stepIndex = request;
+    request += 1;
+    // The previous step's background calls end before the model's next step, so both modes
+    // make the session's calls in the same order.
+    await backgroundSettled(session);
+    const step = turn.steps[stepIndex];
+    if (step === undefined) return { text: turn.finalText };
+    queued = step.move === "queued";
+    return { calls: stepToolCalls(session.mode, turnIndex, stepIndex, step) };
+  };
+  const wire: WireBody[] = [];
+  session.wire.push(wire);
+  const model =
+    session.provider === "anthropic"
+      ? scriptedAnthropic(wire, nextStep)
+      : new MockLanguageModelV3({
+          doStream: async (options) => {
+            session.requestMedia.push(promptMedia(options.prompt));
+            const next = await nextStep();
+            return streamOf("text" in next ? textStepChunks(next.text) : toolStepChunks(next.calls));
+          },
+        });
   const streamToken = streamManager.generateStreamToken();
   const executionScope = { workspaceId: WORKSPACE_ID, messageId, token: streamToken };
   const started = await streamManager.startStream({
@@ -906,7 +1023,7 @@ export async function runMode(
   mode: Mode,
   faults: DriverFaults = {}
 ): Promise<ModeRun> {
-  const session = await openSession(mode, faults);
+  const session = await openSession(mode, faults, "mock");
   const checkpoints: ModeRun["checkpoints"] = [];
   const restoreBrowser = installBrowser(session.notifications);
   try {
@@ -926,4 +1043,29 @@ export async function runMode(
     await closeSession(session);
   }
   return { mode, checkpoints, errors: session.errors };
+}
+
+/**
+ * The bash-only run of the plan on the real Anthropic provider, then one more turn on a fresh
+ * HistoryService (a reload), so every turn of the plan, the last one included, is followed by a
+ * request rebuilt from chat.jsonl.
+ */
+export async function runWire(plan: SessionPlan): Promise<WireRun> {
+  const session = await openSession("bashOnly", {}, "anthropic");
+  const probe: PlannedTurn = { trigger: { kind: "user", text: "Carry on." }, steps: [], finalText: "Ok." };
+  const withProbe: SessionPlan = { ...plan, turns: [...plan.turns, probe] };
+  const restoreBrowser = installBrowser(session.notifications);
+  try {
+    for (let turnIndex = 0; turnIndex < withProbe.turns.length; turnIndex += 1) {
+      if (plan.compactBefore === turnIndex) await appendCompactionBoundary(session, 1);
+      if (turnIndex === plan.turns.length) session.history = openHistory(session.config);
+      await runTurn(session, withProbe, turnIndex);
+    }
+  } catch (error) {
+    session.errors.push(error instanceof Error ? `${error.name}: ${error.message}` : String(error));
+  } finally {
+    restoreBrowser();
+    await closeSession(session);
+  }
+  return { turns: session.wire, errors: session.errors };
 }

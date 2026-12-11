@@ -66,6 +66,7 @@ import {
   FOREGROUND_ONLY,
   QUESTION_TEXT,
   runMode,
+  runWire,
   SESSION_TOOLS,
   SKILL_NAMES,
   type ConsumerState,
@@ -78,6 +79,7 @@ import {
   type SessionTool,
   type StepMove,
   type TurnTrigger,
+  type WireBody,
 } from "./bashOnlyParityDriver";
 
 const DECISION =
@@ -512,6 +514,183 @@ oracleProperty({
       law: LAW,
       history: { constructed: "a headless child's work: tasks, MCP, a report, a goal" },
       driver: (plan, observe) => driveBoth(plan, observe, { bashOnlyGoalPolicyInteractive: true }),
+    },
+  ],
+});
+
+// ---------------------------------------------------------------------------------------------
+// "rebuilt bytes": the prompt cache across a turn boundary.
+// ---------------------------------------------------------------------------------------------
+
+/** Drop cache markers: only their position moves between requests, by design. */
+function withoutCacheControl(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(withoutCacheControl);
+  if (value !== null && typeof value === "object") {
+    return Object.fromEntries(
+      Object.entries(value)
+        .filter(([key]) => key !== "cache_control")
+        .map(([key, entry]) => [key, withoutCacheControl(entry)])
+    );
+  }
+  return value;
+}
+
+async function driveWire(
+  plan: SessionPlan,
+  observe: (checkpoint: string, value: unknown) => void
+): Promise<void> {
+  const run = await runWire(plan);
+  observe("wire errors", run.errors);
+  observe("wire", withoutCacheControl(run.turns));
+}
+
+/**
+ * The turn boundaries the law compares: after each turn of the plan (the last one is followed by
+ * the probe turn after a reload), except where a compaction boundary rewrites the conversation.
+ */
+function boundaries(plan: SessionPlan): number[] {
+  return plan.turns.flatMap((_, index) => (plan.compactBefore === index + 1 ? [] : [index]));
+}
+
+const WIRE_LAW = "rebuilt bytes";
+
+function checkWire(
+  plan: SessionPlan,
+  observations: readonly Observation[],
+  expected: number[]
+): Verdict {
+  const valueAt = (checkpoint: string) =>
+    observations.find((observation) => observation.checkpoint === checkpoint)?.value;
+  const errors = valueAt("wire errors") as string[] | undefined;
+  if (errors === undefined || errors.length > 0) {
+    return violation("wire errors", `the run failed: ${JSON.stringify(errors)}`, WIRE_LAW);
+  }
+  const turns = valueAt("wire") as WireBody[][] | undefined;
+  if (turns?.length !== plan.turns.length + 1) {
+    return violation("wire", "the run did not send every turn's requests", WIRE_LAW);
+  }
+  for (const turn of expected) {
+    const live = turns[turn].at(-1);
+    const rebuilt = turns[turn + 1][0];
+    if (live === undefined || rebuilt === undefined) {
+      return violation("wire", `turn ${turn} or the next one sent no request`, WIRE_LAW);
+    }
+    const repeated = {
+      system: rebuilt.system,
+      tools: rebuilt.tools,
+      messages: rebuilt.messages.slice(0, live.messages.length),
+    };
+    const difference = differs(
+      "wire",
+      WIRE_LAW,
+      repeated,
+      { system: live.system, tools: live.tools, messages: live.messages },
+      `the request rebuilt after turn ${turn} does not repeat that turn's last request`
+    );
+    if (difference !== undefined) return difference;
+    if (rebuilt.messages.length <= live.messages.length) {
+      return violation("wire", `the request rebuilt after turn ${turn} adds nothing`, WIRE_LAW);
+    }
+  }
+  return pass;
+}
+
+const WIRE_STATES = [
+  "a rebuild after a turn with bridged calls",
+  "a rebuild after a bridged call from a background bash call",
+  "a rebuild after a bridged attachment",
+  "a rebuild after a bridged new_context",
+] as const;
+type WireState = (typeof WIRE_STATES)[number];
+
+function wireReached(plan: SessionPlan): WireState[] {
+  const compared = boundaries(plan).map((turn) => plan.turns[turn]);
+  const calls = compared.flatMap((turn) => turn.steps.flatMap((step) => step.calls));
+  const states: [WireState, boolean][] = [
+    ["a rebuild after a turn with bridged calls", calls.length > 0],
+    [
+      "a rebuild after a bridged call from a background bash call",
+      compared.some((turn) =>
+        turn.steps.some((step) => step.move !== "foreground" && step.calls.length > 0)
+      ),
+    ],
+    ["a rebuild after a bridged attachment", calls.some((call) => call.tool === "attach_file")],
+    ["a rebuild after a bridged new_context", calls.some((call) => call.tool === "new_context")],
+  ];
+  return states.filter(([, entered]) => entered).map(([state]) => state);
+}
+
+const constructedNamed = (name: string) => {
+  const found = CONSTRUCTED.find((history) => history.name === name);
+  if (found === undefined) throw new Error(`no constructed history ${name}`);
+  return found.build;
+};
+
+oracleProperty({
+  id: "bash-only-parity-rebuilt-bytes",
+  owns: [
+    "src/common/utils/tools/bridgeCalls.ts",
+    "src/node/services/tools/bashResultCalls.ts",
+  ],
+  law: {
+    statement:
+      "For every bash-only turn with bridge calls, the live provider request bytes equal the rebuilt ones.",
+    authority:
+      "Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-11: for every bash-only turn with bridge calls, the live provider request bytes equal the rebuilt ones. Bash-only design 9: the chat message stores only what bash printed, so a turn's provider request is the same bytes live and on replay.",
+    limits:
+      "Compared on Anthropic's Messages wire body (cache_control markers removed) from the AI SDK provider over a scripted endpoint; a turn boundary that a compaction rewrites is not compared. Other providers' wire formats are the request-prefix parity oracle's.",
+  },
+  histories: {
+    arbitrary: historyArb,
+    runs: 4,
+    fixedSeeds: [1],
+    bases: 1,
+    states: [...WIRE_STATES],
+    constructed: [
+      {
+        name: "background calls before the next turn",
+        enters: [
+          "a rebuild after a turn with bridged calls",
+          "a rebuild after a bridged call from a background bash call",
+        ],
+        build: constructedNamed("a background todo_write after its bash call returned"),
+      },
+      {
+        name: "foreground results before the next turn",
+        enters: [
+          "a rebuild after a turn with bridged calls",
+          "a rebuild after a bridged attachment",
+          "a rebuild after a bridged new_context",
+        ],
+        build: constructedNamed("foreground results, then a queued move"),
+      },
+    ],
+  },
+  resolve,
+  reached: (plan) => wireReached(plan),
+  model: (plan) => boundaries(plan),
+  driver: driveWire,
+  check: checkWire,
+  timeout: 600_000,
+  calibrations: [
+    {
+      // A rebuild that sends a bridged call's record with the bash result it belongs to.
+      name: "a rebuilt bash result that carries its bridged calls",
+      law: WIRE_LAW,
+      history: { constructed: "foreground results before the next turn" },
+      corrupt: (trace) =>
+        trace.map((observation) => {
+          if (observation.checkpoint !== "wire") return observation;
+          const turns = structuredClone(observation.value as WireBody[][]);
+          const message = turns[1][0].messages.find((entry) =>
+            JSON.stringify(entry).includes("tool_result")
+          ) as { content: { type: string; content?: unknown }[] } | undefined;
+          const result = message?.content.find((block) => block.type === "tool_result");
+          if (result !== undefined) {
+            result.content = [{ type: "text", text: "xum tool attach_file: ok" }];
+          }
+          return { ...observation, value: turns };
+        }),
     },
   ],
 });
