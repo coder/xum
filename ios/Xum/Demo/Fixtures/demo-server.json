@@ -896,9 +896,9 @@
       "builtIn": true
     },
     {
-      "id": "openai:gpt-6.2-astra",
+      "id": "openai:gpt-6.3-astra",
       "provider": "openai",
-      "providerModelId": "gpt-6.2-astra",
+      "providerModelId": "gpt-6.3-astra",
       "contextWindowTokens": 922000,
       "builtIn": true
     },
@@ -1544,6 +1544,13 @@
       "provider": "openai",
       "providerModelId": "gpt-audio",
       "contextWindowTokens": 128000,
+      "builtIn": false
+    },
+    {
+      "id": "openai:gpt-6.2-astra",
+      "provider": "openai",
+      "providerModelId": "gpt-6.2-astra",
+      "contextWindowTokens": 922000,
       "builtIn": false
     },
     {

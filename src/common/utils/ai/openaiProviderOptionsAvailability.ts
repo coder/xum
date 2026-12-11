@@ -83,8 +83,8 @@ function resolveServiceTierModel(
  * service_tier enum has no "ultrafast" and rejects it with a 400 (see
  * ultrafastWireAccepted). https://developers.openai.com/api/docs/guides/ultrafast-mode
  *
- * Flex is dropped only for a GPT tier that OpenAI does not offer it on (GPT-6.2);
- * other models, custom ids included, keep the route-only gate.
+ * Flex is dropped only for a GPT tier that OpenAI does not offer it on (GPT-6.2,
+ * GPT-6.3 Astra); other models, custom ids included, keep the route-only gate.
  *
  * Callers drop a refused tier (Standard or the project default) instead of
  * switching to another paid tier.

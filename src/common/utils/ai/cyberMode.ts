@@ -21,8 +21,8 @@ import type { ProModeAvailabilityOptions } from "@/common/utils/ai/proMode";
  * https://developers.openai.com/api/docs/guides/daybreak (retrieved 2026-11-17).
  * The value follows the model, not the organization's approval level: OpenAI
  * requires Daybreak Red approval for reduced refusals on these two, yet both
- * reject `daybreak_red`. The guide does not list GPT-6 Luna or GPT-6.2 Astra/Sol,
- * so Cyber is unavailable for them (and for the aliases on GPT-6.2); their
+ * reject `daybreak_red`. The guide does not list GPT-6 Luna, GPT-6.2 Astra/Sol or
+ * GPT-6.3 Astra, so Cyber is unavailable for them (and for the aliases on them); their
  * requests omit the field, which the guide says selects standard safeguards for
  * models released from gpt-6.1-terra on. GPT-6 Sol is listed but no longer a Xum
  * model. Daybreak aliases and gpt-5.6-cyber accept only one program, which the

@@ -1804,6 +1804,7 @@ describe("buildProviderOptions - OpenAI", () => {
       ["openai:gpt-5.6-sol", undefined],
       ["openai:gpt-5.6", undefined],
       // Unsupported models must not fall back to Fast either.
+      ["openai:gpt-6.3-astra", undefined],
       ["openai:gpt-6-luna", undefined],
       ["openai:gpt-6-sol", undefined],
       ["openai:gpt-5.6-terra", undefined],
@@ -1816,6 +1817,15 @@ describe("buildProviderOptions - OpenAI", () => {
       expect(openai?.serviceTier).toBe(expected);
     });
 
+    test("keeps Fast on GPT-6.3 Astra, which has Fast but not Ultrafast", () => {
+      const openai = getOpenAIOptions(
+        buildProviderOptions("openai:gpt-6.3-astra", "medium", undefined, undefined, {
+          openai: { serviceTier: "priority" },
+        })
+      );
+      expect(openai?.serviceTier).toBe("priority");
+    });
+
     test("drops Ultrafast on the Chat Completions wire, which rejects it", () => {
       const openai = getOpenAIOptions(
         buildProviderOptions("openai:gpt-6.1-sol", "medium", undefined, undefined, {
@@ -1825,10 +1835,12 @@ describe("buildProviderOptions - OpenAI", () => {
       expect(openai?.serviceTier).toBeUndefined();
     });
 
-    // GPT-6.2 is missing from the Flex pricing table; custom ids keep the route-only gate.
+    // GPT-6.2 and GPT-6.3 Astra are missing from the Flex pricing table; custom ids keep the
+    // route-only gate.
     test.each([
       ["openai:gpt-6.2-sol", undefined],
       ["openai:gpt-6.2-astra", undefined],
+      ["openai:gpt-6.3-astra", undefined],
       ["openrouter:openai/gpt-6.2-sol", undefined],
       ["openrouter:openai/gpt-6.1-sol", "flex"],
       ["openai:gpt-6.1-sol", "flex"],

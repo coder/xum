@@ -20,7 +20,7 @@ Xum ships with curated models kept up to date with the frontier. Use any custom 
 | Haiku 5.5              | anthropic:claude-haiku-5-5    | `haiku`                                                      |         |
 | GPT-6.2 Sol            | openai:gpt-6.2-sol            | `gpt`, `sol`                                                 |         |
 | GPT-6 Luna             | openai:gpt-6-luna             | `luna`                                                       |         |
-| GPT-6.2 Astra          | openai:gpt-6.2-astra          | `astra`, `gpt-6.2-astra`                                     |         |
+| GPT-6.3 Astra          | openai:gpt-6.3-astra          | `astra`, `gpt-6.3-astra`                                     |         |
 | Gemini 3.1 Pro Preview | google:gemini-3.1-pro-preview | `gemini`, `gemini-pro`                                       |         |
 | Gemini 3.8 Flash       | google:gemini-3.8-flash       | `gemini-flash`                                               |         |
 | Gemini 4 Argon         | google:gemini-4-argon         | `argon`, `gemini-argon`, `gemini-4`                          |         |
@@ -36,13 +36,13 @@ Xum ships with curated models kept up to date with the frontier. Use any custom 
 
 {/* END KNOWN_MODELS_TABLE */}
 
-Xum supports the GPT-6 tiers (GPT-6.2 Sol, GPT-6.2 Astra, and GPT-6 Luna); older OpenAI GPT models are no longer supported. GPT-6.1 Sol and GPT-6 Astra stay usable as the custom model strings `openai:gpt-6.1-sol` and `openai:gpt-6-astra`.
+Xum supports the GPT-6 tiers (GPT-6.2 Sol, GPT-6.3 Astra, and GPT-6 Luna); older OpenAI GPT models are no longer supported. GPT-6.2 Astra, GPT-6.1 Sol, and GPT-6 Astra stay usable as the custom model strings `openai:gpt-6.2-astra`, `openai:gpt-6.1-sol`, and `openai:gpt-6-astra`.
 
 GPT-5.6 models added from **Settings → Models** (`gpt-5.6`, `gpt-5.6-sol`, `gpt-5.6-terra`, and `gpt-5.6-luna`) support thinking from off through max and Pro reasoning mode. Other older GPT models stay unsupported.
 
 GPT-6 Luna supports thinking from off through max on the default Responses API route. On the opt-in Chat Completions route, Xum disables its reasoning because OpenAI only supports function calling there with reasoning off.
 
-GPT-6.2 Sol (the `gpt` and `sol` aliases), GPT-6.2 Astra (the `astra` alias), GPT-6.1 Sol, and GPT-6 Astra support thinking from low through max; OpenAI does not allow turning their reasoning off. Use the default Responses API route with them, because OpenAI does not support tool calling for these models on Chat Completions.
+GPT-6.2 Sol (the `gpt` and `sol` aliases), GPT-6.3 Astra (the `astra` alias), GPT-6.2 Astra, GPT-6.1 Sol, and GPT-6 Astra support thinking from low through max; OpenAI does not allow turning their reasoning off. Use the default Responses API route with them, because OpenAI does not support tool calling for these models on Chat Completions.
 
 ### Codex subscription Fast mode
 
@@ -57,17 +57,17 @@ Turn on **Ultrafast mode** in the **Thinking** selector or type `/ultrafast`. Yo
 
 Fast and Ultrafast are mutually exclusive. Turn either mode off to return to Standard. Xum saves your choice per chat, even when you switch models. Chats without a choice start at their agent's speed in **Settings → Agents**, else the provider's service tier. A sub-agent inherits its calling chat's choice. To pick a speed for sub-agents, use the `task` tool's `speed` argument or a **Sub-agents** card in **Settings → Agents** (see [Run-context AI defaults](/agents#run-context-ai-defaults)).
 
-Ultrafast supports GPT-6.2 Sol, GPT-6.2 Astra, GPT-6.1 Sol, and GPT-6 Astra. It requires the Responses API. Supported routes include direct OpenAI (API key or Codex OAuth), Coder instances of type OpenAI, and custom OpenAI Responses providers. Chat Completions, Coder OpenAI-compatible instances, OpenRouter, and GitHub Copilot do not support Ultrafast. On unsupported models or routes, Xum omits Ultrafast instead of switching to Fast.
+Ultrafast supports GPT-6.2 Sol, GPT-6.2 Astra, GPT-6.1 Sol, and GPT-6 Astra, but not GPT-6.3 Astra (the `astra` alias), which supports only Fast. It requires the Responses API. Supported routes include direct OpenAI (API key or Codex OAuth), Coder instances of type OpenAI, and custom OpenAI Responses providers. Chat Completions, Coder OpenAI-compatible instances, OpenRouter, and GitHub Copilot do not support Ultrafast. On unsupported models or routes, Xum omits Ultrafast instead of switching to Fast.
 
 With Codex OAuth, Ultrafast uses your Codex subscription. [Codex plan, workspace, and residency requirements](https://learn.chatgpt.com/codex/speed#ultrafast-plan-and-workspace-requirements) apply.
 
 For API key requests, Xum estimates Ultrafast costs at 6× the Standard price. OpenAI charges 3× for GPT-6.2 Sol and Astra through February 28, 2027. Until then, Xum estimates twice the actual API cost for these models.
 
-OpenAI does not offer the Flex tier for GPT-6.2 Sol and Astra. If **Settings → Providers → OpenAI** sets the service tier to **flex**, their requests run at Standard instead.
+OpenAI does not offer the Flex tier for GPT-6.2 Sol, GPT-6.2 Astra, and GPT-6.3 Astra. If **Settings → Providers → OpenAI** sets the service tier to **flex**, their requests run at Standard instead.
 
 ### Pro reasoning mode
 
-The GPT-6 tiers (GPT-6.2 Sol, GPT-6.2 Astra, GPT-6.1 Sol, GPT-6 Astra, and GPT-6 Luna) and the GPT-5.6 models added from **Settings → Models** support OpenAI's pro reasoning mode. Open the reasoning selector next to the model picker and enable **Pro mode** (or run "Toggle Pro Reasoning Mode" from the Command Palette) to send `reasoning.mode: "pro"` with each request. The setting is saved per workspace. Pro mode can consume more tokens and responses can take noticeably longer. Pro is available on supported direct OpenAI Responses API routes. Gateway routes, Chat Completions, and Codex OAuth use standard mode.
+The GPT-6 tiers (GPT-6.2 Sol, GPT-6.3 Astra, GPT-6.2 Astra, GPT-6.1 Sol, GPT-6 Astra, and GPT-6 Luna) and the GPT-5.6 models added from **Settings → Models** support OpenAI's pro reasoning mode. Open the reasoning selector next to the model picker and enable **Pro mode** (or run "Toggle Pro Reasoning Mode" from the Command Palette) to send `reasoning.mode: "pro"` with each request. The setting is saved per workspace. Pro mode can consume more tokens and responses can take noticeably longer. Pro is available on supported direct OpenAI Responses API routes. Gateway routes, Chat Completions, and Codex OAuth use standard mode.
 
 ## Model Selection
 

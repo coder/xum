@@ -332,7 +332,7 @@ nonisolated enum ModelName {
     static let builtIn = [
         "anthropic:claude-opus-5-5", "anthropic:claude-sonnet-5-5", "anthropic:claude-haiku-5-5",
         "anthropic:claude-fable-5-2", "anthropic:claude-mythos-5-2",
-        "openai:gpt-6.2-sol", "openai:gpt-6-luna", "openai:gpt-6.2-astra",
+        "openai:gpt-6.2-sol", "openai:gpt-6-luna", "openai:gpt-6.3-astra",
         "google:gemini-3.1-pro-preview", "google:gemini-3.8-flash", "google:gemini-4-argon", "google:gemini-4-carbon",
         "google:gemini-4-neon", "google:gemini-4-hydrogen",
         "xai:grok-4.7", "deepseek:deepseek-v4-pro", "deepseek:deepseek-v4-flash", "moonshotai:kimi-k3",
@@ -361,18 +361,21 @@ nonisolated enum ModelName {
     /// src/common/utils/tokens/models-extra.ts; other models fall back to 200K.
     static func contextWindow(_ id: String?) -> Int { knownContextWindow(id) ?? 200_000 }
 
-    /// The window of a built-in model; nil for one the table does not know.
+    /// The window of a built-in or retired built-in model; nil for one the table does not know.
     static func knownContextWindow(_ id: String?) -> Int? {
         let model = id?.split(separator: ":", maxSplits: 1).last.map(String.init) ?? ""
-        // Every built-in (knownModels.test.ts checks these against models-extra.ts).
+        // Every built-in, plus retired ones (knownModels.test.ts checks these against models-extra.ts).
         let known: [String: Int] = [
             "claude-opus-5-5": 1_000_000, "claude-sonnet-5-5": 1_000_000, "claude-haiku-5-5": 1_000_000,
             "claude-fable-5-2": 1_000_000, "claude-mythos-5-2": 1_000_000,
-            "gpt-6.2-sol": 922_000, "gpt-6-luna": 922_000, "gpt-6.2-astra": 922_000,
+            "gpt-6.2-sol": 922_000, "gpt-6-luna": 922_000, "gpt-6.3-astra": 922_000,
             "gemini-3.1-pro-preview": 1_048_576, "gemini-3.8-flash": 1_048_576, "gemini-4-argon": 1_048_576,
             "gemini-4-carbon": 1_048_576, "gemini-4-neon": 1_048_576, "gemini-4-hydrogen": 1_048_576, "grok-4.7": 500_000, "deepseek-v4-pro": 1_000_000,
             "deepseek-v4-flash": 1_000_000, "kimi-k3": 1_048_576, "muse-wonder-1.0": 1_048_576,
             "glm-5.3-flash": 1_048_576,
+            // Retired from the built-ins but still in models-extra.ts: chats already on it keep
+            // their context ring and compaction threshold instead of falling back to 200K.
+            "gpt-6.2-astra": 922_000,
         ]
         return known[model]
     }

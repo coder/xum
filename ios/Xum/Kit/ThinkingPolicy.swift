@@ -11,10 +11,10 @@ enum ThinkingPolicy {
     private static let defaultPolicy: [ThinkingLevel] = [.off, .low, .medium, .high]
 
     private static let openaiGptTiers: Set<String> = [
-        "gpt-6-astra", "gpt-6-luna", "gpt-6.1-sol", "gpt-6.2-astra", "gpt-6.2-sol",
+        "gpt-6-astra", "gpt-6-luna", "gpt-6.1-sol", "gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.3-astra",
     ]
     private static let openaiRejectsNoneTiers: Set<String> = [
-        "gpt-6-astra", "gpt-6.1-sol", "gpt-6.2-astra", "gpt-6.2-sol",
+        "gpt-6-astra", "gpt-6.1-sol", "gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.3-astra",
     ]
 
     /// Levels the model accepts, ordered off, low, medium, high, xhigh, max. Never empty.

@@ -2350,8 +2350,8 @@ export class ProviderModelFactory {
         if (
           serviceTier.success &&
           serviceTierAvailable &&
-          // Ultrafast (and Flex on GPT-6.2) is model-gated: drop it rather than send a
-          // tier the model rejects.
+          // Ultrafast (and Flex on GPT-6.2 and GPT-6.3 Astra) is model-gated: drop it
+          // rather than send a tier the model rejects.
           openaiModelSupportsServiceTier(modelString, serviceTier.data, serviceTierRouteOptions)
         ) {
           serviceTierDefault = {

@@ -219,7 +219,8 @@ describe("getOpenAIReasoningEffort", () => {
   });
 
   // https://developers.openai.com/api/docs/models/gpt-6.2-sol and gpt-6.2-astra:
-  // "The API rejects requests that set reasoning effort to `none`."
+  // "The API rejects requests that set reasoning effort to `none`." gpt-6.3-astra lists
+  // low through max only.
   test("gives GPT-6.1 Sol and GPT-6.2 Astra's surface: native max, off clamps to low, Pro allowed", () => {
     for (const id of [
       "openai:gpt-6.1-sol",
@@ -227,6 +228,7 @@ describe("getOpenAIReasoningEffort", () => {
       "openai:gpt-6.1-sol-2026-09-29",
       "openai:gpt-6.2-sol",
       "openai:gpt-6.2-astra",
+      "openai:gpt-6.3-astra-2026-12-11",
       "openrouter:openai/gpt-6.2-sol",
     ]) {
       expect(openaiRejectsDisabledReasoning(id)).toBe(true);

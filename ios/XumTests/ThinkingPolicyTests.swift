@@ -53,6 +53,7 @@ struct ThinkingPolicyTests {
             "coder:openai/gpt-6.1-sol",
             "openai:gpt-6.2-sol",
             "openai:gpt-6.2-astra",
+            "openai:gpt-6.3-astra",
             "openrouter:openai/gpt-6.2-sol-2026-11-17",
         ] {
             #expect(ThinkingPolicy.allowedLevels(for: id) == fiveNoOff)

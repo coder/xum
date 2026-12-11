@@ -237,6 +237,7 @@ describe("createDisplayUsage", () => {
     test.each([
       ["openai:gpt-6.2-sol", 2, 0.1, 10],
       ["openai:gpt-6.2-astra", 8, 0.4, 40],
+      ["openai:gpt-6.3-astra", 8, 0.4, 40],
       ["openai:gpt-6.1-sol", 2, 0.1, 10],
       ["openai:gpt-6-luna", 0.1, 0.01, 0.5],
     ] as const)(
@@ -1055,6 +1056,19 @@ describe("OpenAI service-tier pricing (#4352)", () => {
         expect(cost(model, inputTokens, "ultrafast")).toBeCloseTo(6 * standard, 9);
         expect(cost(model, inputTokens, "flex")).toBe(standard);
       }
+    }
+  });
+
+  // https://developers.openai.com/api/docs/models/gpt-6.3-astra: "Fast mode costs twice the
+  // Standard rate for the same context length"; it has no Ultrafast or Flex rate. A reported
+  // Ultrafast response still prices at the 6x fallback, so it is never under-counted.
+  test("prices GPT-6.3 Astra Fast at 2x in both bands, Flex at Standard, Ultrafast at 6x", () => {
+    const model = "openai:gpt-6.3-astra";
+    for (const inputTokens of [100_000, 300_000]) {
+      const standard = cost(model, inputTokens);
+      expect(cost(model, inputTokens, "priority")).toBeCloseTo(2 * standard, 9);
+      expect(cost(model, inputTokens, "flex")).toBe(standard);
+      expect(cost(model, inputTokens, "ultrafast")).toBeCloseTo(6 * standard, 9);
     }
   });
 

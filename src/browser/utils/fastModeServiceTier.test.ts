@@ -135,6 +135,9 @@ describe("fast mode service tier", () => {
     expect(getFastModeProvider("openai:gpt-6.2-astra", { providersConfig })).toBe("openai");
     expect(ultrafastModeAvailable("openai:gpt-6.2-astra", { providersConfig })).toBe(true);
     expect(ultrafastModeAvailable("openai:gpt-6-luna", { providersConfig })).toBe(false);
+    // GPT-6.3 Astra keeps Fast but has no Ultrafast.
+    expect(getFastModeProvider("openai:gpt-6.3-astra", { providersConfig })).toBe("openai");
+    expect(ultrafastModeAvailable("openai:gpt-6.3-astra", { providersConfig })).toBe(false);
     expect(
       ultrafastModeAvailable("openai:gpt-6.2-astra", {
         providersConfig: {

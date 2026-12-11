@@ -18,6 +18,9 @@ struct FastModeTests {
         #expect(FastMode.ultrafastAvailable("openai:gpt-6.1-sol", routing: direct))
         #expect(FastMode.ultrafastAvailable("openai:gpt-6.2-astra-2026-11-17", routing: direct))
         #expect(!FastMode.ultrafastAvailable("openai:gpt-6-luna", routing: direct))
+        // GPT-6.3 Astra has Fast but no Ultrafast (the `astra` alias points at it).
+        #expect(FastMode.provider("openai:gpt-6.3-astra", routing: direct) == .openai)
+        #expect(!FastMode.ultrafastAvailable("openai:gpt-6.3-astra", routing: direct))
         let chat = routing(["openai": Self.configured.mergePatched(with: ["wireFormat": "chatCompletions"])])
         #expect(FastMode.provider("openai:gpt-6.1-sol", routing: chat) == .openai)
         #expect(!FastMode.ultrafastAvailable("openai:gpt-6.1-sol", routing: chat))
