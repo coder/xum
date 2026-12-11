@@ -243,6 +243,11 @@ function lineHistorySequence(line: Buffer): unknown {
   return isPlainObject(metadata) ? metadata.historySequence : undefined;
 }
 
+/** The historySequence `line` holds as a row, the way the archive's tail scan reads it. */
+function rowHistorySequence(line: Buffer): unknown {
+  return parseHistoryRow(line.toString("utf-8"))?.metadata?.historySequence;
+}
+
 /**
  * Rotation fails closed when the rows it would seal hold Number.MAX_SAFE_INTEGER ahead of a row
  * with a lower safe sequence: it throws, and both files stay as they are (Decision by Thomas
@@ -254,8 +259,7 @@ function lineHistorySequence(line: Buffer): unknown {
  * archive's tail scan reads it, only from the first line at the maximum on.
  */
 function refuseToSealHiddenMaximum(lines: readonly Buffer[], sequences: readonly unknown[]): void {
-  const rowHolds = (index: number) =>
-    parseHistoryRow(lines[index].toString("utf-8"))?.metadata?.historySequence === sequences[index];
+  const rowHolds = (index: number) => rowHistorySequence(lines[index]) === sequences[index];
   const maxAt = sequences.findIndex(
     (sequence, index) => sequence === Number.MAX_SAFE_INTEGER && rowHolds(index)
   );
