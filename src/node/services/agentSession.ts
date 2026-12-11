@@ -1728,11 +1728,7 @@ export class AgentSession {
       () => this.runStartupRecoveryStep(() => this.settleFinishedStartupPartial()),
       () =>
         this.runStartupRecoveryStep(() => this.requireGoalAcknowledgmentForCrashRecoveredPartial()),
-      () =>
-        this.runStartupRecoveryStep(async () => {
-          await this.ensureWindowStateRestored();
-          return await this.contextController.recover();
-        }),
+      () => this.runStartupRecoveryStep(() => this.contextController.recover()),
       () => this.runStartupRecoveryStep(() => this.dispatchPendingFollowUp()),
       () =>
         this.runStartupRecoveryStep(() =>
@@ -1845,7 +1841,6 @@ export class AgentSession {
   /** The window key of the last save or restore; undefined when the file holds no window. */
   private savedMemoryContextWindowKey: string | undefined;
   private windowExperiments: ReadonlySet<ExperimentId> | undefined;
-  private windowStateRestore: Promise<void> | undefined;
 
   /**
    * Cache the last-known experiment state so we don't spam metadata refresh
@@ -5255,7 +5250,6 @@ export class AgentSession {
       return Ok(undefined);
     }
     if (leaseRefusal != null) return Err(createUnknownSendMessageError(leaseRefusal));
-    await this.ensureWindowStateRestored();
 
     // Capture before the first automatic gate: a foreign Stop discovered during preparation
     // belongs to a later admission and cannot grant this attempt replacement authority.
@@ -9043,7 +9037,6 @@ export class AgentSession {
         return await fail(createUnknownSendMessageError(commitResult.error));
       }
 
-      await this.ensureWindowStateRestored();
       if (isStreamStartAborted()) {
         return Ok(undefined);
       }
@@ -9148,6 +9141,11 @@ export class AgentSession {
       if (isStreamStartAborted()) {
         return Ok(undefined);
       }
+
+      // The stream's first experiment read comes below: a restarted session takes its window's
+      // saved set here, keyed by the history this stream already read.
+      if (historyResult.success)
+        await this.restoreWindowState(contextWindowKey(historyResult.data));
 
       if (!historyResult.success) {
         return await fail(createUnknownSendMessageError(historyResult.error));
@@ -13745,30 +13743,12 @@ export class AgentSession {
   }
 
   /**
-   * Restore the saved window state once per session. Every path that reads an experiment for a
-   * turn (startup recovery, send, stream start) awaits this first, and the send path reads one
-   * before it reads history, so this reads the window key itself.
-   */
-  private ensureWindowStateRestored(): Promise<void> {
-    this.windowStateRestore ??= (async () => {
-      try {
-        const history = await this.historyService.getHistoryFromLatestBoundary(this.workspaceId);
-        if (history.success) await this.restoreWindowState(contextWindowKey(history.data));
-      } catch (error) {
-        log.warn("Failed to restore the context window state", {
-          workspaceId: this.workspaceId,
-          error: getErrorMessage(error),
-        });
-      }
-    })();
-    return this.windowStateRestore;
-  }
-
-  /**
    * Restore the window's saved state once per session (after a server restart). The file must
    * name the same window: its first row id. A file left from an older window (a failed delete,
    * or an older build that crossed a boundary without deleting it) is ignored. Memory entries
-   * this process already built win: they are what it sent.
+   * this process already built win: they are what it sent. The saved experiment set wins over
+   * one an earlier read pinned: reads before a session's first stream (startup recovery, the
+   * send path's checks) take the live flags, and only the request must match the window.
    */
   private restoreWindowState(windowKey: string | undefined): Promise<void> {
     // A blank id (corrupted history row) is no usable key: skip persistence, never throw.
