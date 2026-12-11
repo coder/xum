@@ -2,7 +2,8 @@ import Foundation
 import Observation
 
 /// What the activity line reads beyond the chat stream and the workspace list: the chat's
-/// background bashes (BackgroundBashStore) and its Chat Instructions (additionalSystemContextStore).
+/// background bashes (BackgroundBashStore), its durable watchers (WatchersList) and its Chat
+/// Instructions (additionalSystemContextStore).
 @MainActor
 @Observable
 final class ActivityLineStore {
@@ -16,6 +17,10 @@ final class ActivityLineStore {
     private(set) var lastError: String?
     /// Nil until the first read answers.
     private(set) var instructions: ChatInstructions?
+    private(set) var watchers: [Watcher] = []
+    /// Watchers whose stop is in flight or not yet reflected in the list.
+    private(set) var stoppingWatchers: Set<String> = []
+    private(set) var watcherError: String?
 
     @ObservationIgnored private let call: Call
     @ObservationIgnored private let subscribe: Subscribe
@@ -34,13 +39,17 @@ final class ActivityLineStore {
 
     private var scope: JSONValue { ["workspaceId": .string(workspaceId)] }
 
-    /// Follows `workspace.backgroundBashes.subscribe` until the task is cancelled, again after a
-    /// drop with the web store's backoff (1 s doubling to 30 s). Each event is the full list.
-    func followBashes() async {
+    func followBashes() async { await follow("workspace/backgroundBashes/subscribe", apply) }
+
+    func followWatchers() async { await follow("workspace/watchers/subscribe", applyWatchers) }
+
+    /// Follows a full-list subscription until the task is cancelled, again after a drop with the
+    /// web store's backoff (1 s doubling to 30 s).
+    private func follow(_ procedure: String, _ apply: (JSONValue) -> Void) async {
         var delay: UInt64 = 1
         while !Task.isCancelled {
             do {
-                for try await ev in subscribe("workspace/backgroundBashes/subscribe", scope) {
+                for try await ev in subscribe(procedure, scope) {
                     delay = 1
                     apply(ev)
                 }
@@ -69,6 +78,26 @@ final class ActivityLineStore {
     }
 
     func dismissError() { lastError = nil }
+
+    func applyWatchers(_ ev: JSONValue) {
+        guard let list = ev["watchers"]?.array else { return }
+        watchers = list.compactMap(Watcher.init(json:))
+        stoppingWatchers.formIntersection(watchers.map(\.name))
+    }
+
+    /// No confirmation, as on the web. The row stays dimmed until the list drops it, so it does
+    /// not flash back between the reply and the next list.
+    func stopWatcher(_ name: String) async {
+        guard watchers.contains(where: { $0.name == name }), stoppingWatchers.insert(name).inserted else { return }
+        do {
+            try await call("workspace/watchers/stop", ["workspaceId": .string(workspaceId), "name": .string(name)])
+        } catch {
+            stoppingWatchers.remove(name)
+            watcherError = "Could not stop the watcher: \(error.localizedDescription)"
+        }
+    }
+
+    func dismissWatcherError() { watcherError = nil }
 
     /// One `getOutput` read after what `buffer` holds.
     func readOutput(_ processId: String, after buffer: BashOutputBuffer) async throws -> JSONValue {
