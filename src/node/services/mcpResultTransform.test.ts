@@ -7,6 +7,9 @@ import {
   omitMCPProtocolMeta,
   transformMCPResult,
   MAX_IMAGE_DATA_BYTES,
+  MAX_MEDIA_DATA_BYTES_PER_RESULT,
+  MAX_MEDIA_PARTS_PER_RESULT,
+  MAX_MEDIA_TYPE_CHARS,
 } from "./mcpResultTransform";
 
 describe("omitMCPProtocolMeta", () => {
@@ -153,6 +156,72 @@ describe("transformMCPResult", () => {
       expect(transformed.value[0].text).toMatch(/Image omitted/);
       expect(transformed.value[0].text).toMatch(/per-image guard/i);
       expect(transformed.value[0].text).toMatch(/MB|KB/);
+    });
+  });
+
+  describe("per-result media caps", () => {
+    interface ContentResult {
+      type: "content";
+      value: Array<{ type: string; text?: string; data?: string; mediaType?: string }>;
+    }
+    const mediaOf = (result: unknown) =>
+      (result as ContentResult).value.filter((part) => part.type === "media");
+    const textsOf = (result: unknown) =>
+      (result as ContentResult).value.flatMap((part) => (part.type === "text" ? [part.text] : []));
+
+    it("keeps the first parts up to the count cap and replaces the rest with one note", () => {
+      const result = transformMCPResult({
+        content: Array.from({ length: MAX_MEDIA_PARTS_PER_RESULT + 5000 }, (_, i) => ({
+          type: "image",
+          data: `img${i}`,
+          mimeType: "image/png",
+        })),
+      });
+
+      const media = mediaOf(result);
+      expect(media).toHaveLength(MAX_MEDIA_PARTS_PER_RESULT);
+      expect(media.at(-1)?.data).toBe(`img${MAX_MEDIA_PARTS_PER_RESULT - 1}`);
+      const texts = textsOf(result);
+      expect(texts).toHaveLength(1);
+      expect(texts[0]).toContain("5000 media part(s) omitted");
+    });
+
+    it("bounds the combined data of parts that each pass the per-image guard", () => {
+      const nearMax = "x".repeat(MAX_IMAGE_DATA_BYTES - 1000);
+      const result = transformMCPResult({
+        content: [
+          ...Array.from({ length: 5 }, () => ({
+            type: "image",
+            data: nearMax,
+            mimeType: "image/png",
+          })),
+          // A later small part still fits the remaining budget.
+          { type: "audio", data: "small", mimeType: "audio/wav" },
+        ],
+      });
+
+      const media = mediaOf(result);
+      const kept = media.reduce((sum, part) => sum + (part.data?.length ?? 0), 0);
+      expect(kept).toBeLessThanOrEqual(MAX_MEDIA_DATA_BYTES_PER_RESULT);
+      expect(media.at(-1)).toEqual({ type: "media", data: "small", mediaType: "audio/wav" });
+      const texts = textsOf(result);
+      expect(texts).toHaveLength(1);
+      expect(texts[0]).toContain("2 media part(s) omitted");
+    });
+
+    it("omits parts whose media type is overlong or not a string", () => {
+      const result = transformMCPResult({
+        content: [
+          { type: "image", data: "a", mimeType: `image/${"x".repeat(MAX_MEDIA_TYPE_CHARS)}` },
+          { type: "resource", resource: { uri: "x://b", blob: "b", mimeType: 42 } },
+          { type: "image", data: "c", mimeType: "image/png" },
+        ],
+      });
+
+      expect(mediaOf(result)).toEqual([{ type: "media", data: "c", mediaType: "image/png" }]);
+      const texts = textsOf(result);
+      expect(texts).toHaveLength(1);
+      expect(texts[0]).toContain("2 media part(s) omitted");
     });
   });
 
