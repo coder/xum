@@ -1749,7 +1749,7 @@ struct ChatView: View {
                 }
                 // A bar that has folded its items keeps them folded when the room grows back;
                 // only a new item makes it measure again (ServerMenu, #8265).
-                .id(topBarRoom)
+                .id(foldRoom)
             }
         }
         if showsTrailing {
@@ -1764,14 +1764,22 @@ struct ChatView: View {
                     // The web's side chat pane has no menu: its settings and lifecycle are the main chat's.
                     if workspace?.isSideChat != true { moreMenu }
                 }
-                .id(topBarRoom)
+                .id(foldRoom)
             }
         }
     }
 
     /// Short of room the bell and the info button collapse into the ⋯ menu (#8568); a side chat's
-    /// bar can end up with the menu alone.
-    private var fold: ChatTopBarFold { ChatTopBarFolding.fold(forRoom: topBarRoom) }
+    /// bar can end up with the menu alone. `XUM_DEBUG_TOP_BAR_ROOM` pins the room for simulator
+    /// shots of the fold's narrow cases (a second Live Activity cannot run on one sim).
+    private var foldRoom: CGFloat? {
+        #if DEBUG
+        if let s = ProcessInfo.processInfo.environment["XUM_DEBUG_TOP_BAR_ROOM"], let v = Double(s) { return v }
+        #endif
+        return topBarRoom
+    }
+
+    private var fold: ChatTopBarFold { ChatTopBarFolding.fold(forRoom: foldRoom) }
 
     private var showsTrailing: Bool {
         (fold.showsBell && workspace?.parentWorkspaceId == nil) || fold.showsInfo || workspace?.isSideChat != true
