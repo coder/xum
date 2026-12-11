@@ -9355,18 +9355,15 @@ export class AgentSession {
       } catch (error) {
         return await fail(createUnknownSendMessageError(getErrorMessage(error)));
       }
+      // Save the window's experiment set before its first request goes out, so a restart keeps
+      // it. A prepared rollover request saves its own window again on start().
+      await this.persistWindowState(
+        this.memoryContextByModelString,
+        contextWindowKey(historyResult.data),
+        { force: false }
+      );
       if (isStreamStartAborted()) return Ok(undefined);
       const stopFence = () => !this.stoppedSince(admissionStopEpoch);
-      // Save the window's experiment set before its first request goes out, so a restart keeps
-      // it. A prepared rollover request saves its own window on start().
-      if (!preparedRequest) {
-        await this.persistWindowState(
-          this.memoryContextByModelString,
-          contextWindowKey(historyResult.data),
-          { force: false }
-        );
-        if (isStreamStartAborted()) return Ok(undefined);
-      }
       const streamResult = await startRequest({
         assertAdmissionCurrent,
         withAdmissionCurrent,

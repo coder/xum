@@ -63,8 +63,12 @@ type MemoryContextFile = z.infer<typeof MemoryContextFileSchema>;
 
 const KNOWN_EXPERIMENT_IDS: ReadonlySet<string> = new Set(Object.values(EXPERIMENT_IDS));
 
-function isExperimentId(id: string): id is ExperimentId {
-  return KNOWN_EXPERIMENT_IDS.has(id);
+/** The saved experiment set without ids this build does not know (a newer build's experiment). */
+function knownExperiments(
+  ids: readonly string[] | undefined
+): ReadonlySet<ExperimentId> | undefined {
+  if (ids == null) return undefined;
+  return new Set(ids.filter((id): id is ExperimentId => KNOWN_EXPERIMENT_IDS.has(id)));
 }
 
 /** The file form: only the fields the prompt uses (runtime entries also carry scope and relPath). */
@@ -169,12 +173,10 @@ export class MemoryContextStore {
         memoryEnabled: saved.memoryEnabled,
       });
     }
-    // An id this build does not know (a newer build's experiment) is dropped.
-    const experiments = parsed.data.experiments?.filter(isExperimentId);
     return {
       windowKey: parsed.data.windowKey,
       contexts,
-      experiments: experiments && new Set(experiments),
+      experiments: knownExperiments(parsed.data.experiments),
     };
   }
 

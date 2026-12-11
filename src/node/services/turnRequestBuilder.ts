@@ -1834,6 +1834,20 @@ export class TurnRequestBuilder {
     }
   }
 
+  /**
+   * The turn's experiment set: the context window's (StreamMessageOptions.enabledExperiments),
+   * else the live flags. One set for the whole turn: a toggle while the turn is prepared must
+   * not split dependent flags, such as token budget and the memory it requires.
+   */
+  private experimentsFor(opts: StreamMessageOptions): ReadonlySet<ExperimentId> {
+    return (
+      opts.enabledExperiments ??
+      enabledExperimentSet(
+        (id) => this.dependencies.experimentsService?.isExperimentEnabled(id) === true
+      )
+    );
+  }
+
   private async prepareOrThrow(
     opts: StreamMessageOptions,
     context: TurnRequestBuildContext
@@ -1899,13 +1913,7 @@ export class TurnRequestBuilder {
     let modelString = opts.modelString;
     let autoModelRouting = opts.autoModelRouting;
     let activeTurnThinkingOverride = opts.activeTurnThinkingOverride;
-    // One set for the whole turn: a toggle while the turn is prepared must not split dependent
-    // flags, such as token budget and the memory it requires.
-    const enabledExperiments =
-      opts.enabledExperiments ??
-      enabledExperimentSet(
-        (id) => this.dependencies.experimentsService?.isExperimentEnabled(id) === true
-      );
+    const enabledExperiments = this.experimentsFor(opts);
     const isExperimentEnabled = (id: ExperimentId) => enabledExperiments.has(id);
     const experiments = {
       programmaticToolCalling: isExperimentEnabled(EXPERIMENT_IDS.PROGRAMMATIC_TOOL_CALLING),
