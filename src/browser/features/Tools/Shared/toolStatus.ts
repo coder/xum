@@ -40,7 +40,7 @@ export function getNestedToolStatus(
   output: unknown,
   parentInterrupted: boolean,
   failed?: boolean
-): Exclude<ToolStatus, "pending" | "backgrounded"> {
+): ToolStatus {
   if (state === "output-available") {
     return (failed ?? isFailedToolOutput(output)) ? "failed" : "completed";
   }

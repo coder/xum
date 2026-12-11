@@ -8,7 +8,6 @@ import {
 // Not toolDefinitions.ts: this module is in the main chunk (via the aggregator), and that file
 // would bring every tool schema with it (#7363).
 import { AskUserQuestionToolArgsSchema } from "@/common/utils/tools/askUserQuestionSchemas";
-import { getNestedToolStatus } from "@/browser/features/Tools/Shared/toolStatus";
 
 // Which ask_user_question rows still take answers. One selector serves the dock above the chat
 // input, the transcript stubs and transcript truncation (StreamingMessageAggregator keeps these
@@ -96,9 +95,9 @@ function bridgedQuestionRows(message: DisplayedMessage): AskUserQuestionToolMess
     toolName: call.toolName,
     args: call.input,
     result: call.output,
-    // The status its line on the bash card shows. A question answers at once (bash-only runs no
-    // plan agent, toolMode.ts), so an interrupted bash call never cuts one off.
-    status: getNestedToolStatus(call.state, call.output, false, call.failed),
+    // A bridged call has a record only once it has ended, and the selectors tell only an
+    // executing row apart (isAskUserQuestionOccurrenceOpen), so every bridged row is completed.
+    status: "completed",
     isPartial: tool.isPartial,
     historySequence: tool.historySequence,
     timestamp: call.timestamp,
