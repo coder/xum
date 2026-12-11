@@ -424,6 +424,64 @@ describe("AgentSession token-budget lifecycle", () => {
     expect(h.requests).toHaveLength(1);
   });
 
+  // A global experiment toggle applies to a chat at its next context window. Anthropic ties each
+  // replayed thinking block to the system prompt and tool list, and Xum sends
+  // prefix_mismatch_behavior "drop_block": a mid-window toggle silently dropped every earlier
+  // block for the rest of the window (live: Token Budget off dropped 46 blocks).
+  describe("experiment set per context window", () => {
+    const tokenBudgetWindow = [EXPERIMENT_IDS.MEMORY, EXPERIMENT_IDS.TOKEN_BUDGET].sort();
+
+    /** The experiment set the session sent with a request: its context window's set. */
+    function experimentsOf(request: Request): ExperimentId[] {
+      const sent = (request as { enabledExperiments?: ReadonlySet<ExperimentId> })
+        .enabledExperiments;
+      return [...(sent ?? [])].sort();
+    }
+
+    async function sendAndSettle(h: Awaited<ReturnType<typeof setup>>, message: string) {
+      expect((await h.session.sendMessage(message, options)).success).toBe(true);
+      h.settleStream(h.requests.length - 1, { finishReason: "stop" });
+      await h.session.waitForIdle();
+      return h.requests.at(-1)!;
+    }
+
+    test("a toggle mid-window keeps the window's experiment set", async () => {
+      const h = await setup();
+      const first = await sendAndSettle(h, "First turn");
+      enabledExperiments.delete(EXPERIMENT_IDS.TOKEN_BUDGET);
+      const second = await sendAndSettle(h, "Same window");
+      expect(first.contextBudgetRolloverAvailable).toBe(true);
+      expect(second.contextBudgetRolloverAvailable).toBe(true);
+      expect(first.onStepSettled).toBeDefined();
+      expect(second.onStepSettled).toBeDefined();
+      expect(experimentsOf(first)).toEqual(tokenBudgetWindow);
+      expect(experimentsOf(second)).toEqual(tokenBudgetWindow);
+    });
+
+    test("the next window takes the live flags", async () => {
+      const h = await setup();
+      await sendAndSettle(h, "First turn");
+      enabledExperiments.delete(EXPERIMENT_IDS.TOKEN_BUDGET);
+      await h.session.applyContextResetSideEffects();
+      const next = await sendAndSettle(h, "New window");
+      expect(next.contextBudgetRolloverAvailable).toBe(false);
+      expect(next.onStepSettled).toBeUndefined();
+      expect(experimentsOf(next)).toEqual([EXPERIMENT_IDS.MEMORY]);
+    });
+
+    test("a restart keeps the window's experiment set", async () => {
+      const first = await setup();
+      await sendAndSettle(first, "Before the restart");
+      await first.session.dispose();
+      const h = await setup({ previous: first });
+      enabledExperiments.delete(EXPERIMENT_IDS.TOKEN_BUDGET);
+      const resumed = await sendAndSettle(h, "After the restart");
+      expect(resumed.contextBudgetRolloverAvailable).toBe(true);
+      expect(resumed.onStepSettled).toBeDefined();
+      expect(experimentsOf(resumed)).toEqual(tokenBudgetWindow);
+    });
+  });
+
   for (const field of [
     "inputTokens",
     "outputTokens",
