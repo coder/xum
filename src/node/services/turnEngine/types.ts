@@ -153,6 +153,7 @@ export interface PreparedModelFallback {
   tools: Record<string, Tool> | undefined;
   providerOptions?: Record<string, unknown>;
   anthropicCacheTtl?: AnthropicCacheTtl;
+  toolCallReplayNamespace?: string;
   headers?: Record<string, string | undefined>;
   callSettingsOverrides?: ResolvedCallSettingsOverrides;
   thinkingLevel?: string;
@@ -279,6 +280,11 @@ export interface StreamRequestConfig {
   providerOptions?: Record<string, unknown>;
   /** The turn's Anthropic cache-marker TTL, so prefix markers built later match its markers. */
   anthropicCacheTtl?: AnthropicCacheTtl;
+  /**
+   * The providerOptions namespace the messages were converted for (PromptPayload), so a prefix
+   * rebuilt later converts its rows the same way.
+   */
+  toolCallReplayNamespace?: string;
   /** Per-request HTTP headers (e.g., anthropic-beta for 1M context). */
   headers?: Record<string, string | undefined>;
   maxOutputTokens?: number;

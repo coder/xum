@@ -676,7 +676,6 @@ describe("AgentSession continuous compaction wiring", () => {
       isStreaming: () => false,
       getStreamInfo: () => undefined,
       getPrefixSwapPreparation: () => ({
-        requestProviderOptions: undefined,
         preparation: {
           modelString: model,
           providerForMessages: "openai",
@@ -684,6 +683,7 @@ describe("AgentSession continuous compaction wiring", () => {
           effectiveThinkingLevel: "off",
           toolNamesForSentinel: [],
           anthropicCacheTtl: undefined,
+          toolCallReplayNamespace: undefined,
         },
         systemPrefix: [],
         cacheEnabled: false,

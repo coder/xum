@@ -47,6 +47,7 @@ enum AgentDefaults {
                 e.removeValue(forKey: "thinkingLevel")
                 e.removeValue(forKey: "reasoningMode")
                 e.removeValue(forKey: "serviceTier")
+                e.removeValue(forKey: "chatServiceTier")
             } else {
                 e["thinkingLevel"] = .string(value)
             }
@@ -75,11 +76,18 @@ enum AgentDefaults {
         }
     }
 
-    /// TasksSection.tsx applySubagentSpeed: a pick equal to what the card inherits (a base's
+    /// TasksSection.tsx agentSpeedField: a UI agent's card sets its chats' speed
+    /// (`chatServiceTier`), which only the composer reads; a sub-agent-only card sets its
+    /// delegated speed (`serviceTier`).
+    static func speedField(_ agent: AgentDescriptor) -> String? {
+        agent.uiSelectable ? "chatServiceTier" : agent.subagentRunnable ? "serviceTier" : nil
+    }
+
+    /// TasksSection.tsx applyAgentSpeed: a pick equal to what the card inherits (a base's
     /// speed, else Standard) clears the field, so turning Fast off under a Fast base saves Standard.
-    static func setServiceTier(_ defaults: JSONValue?, _ agentId: String, _ tier: String, inherited: String?) -> JSONValue {
+    static func setSpeed(_ defaults: JSONValue?, _ agentId: String, field: String, _ tier: String, inherited: String?) -> JSONValue {
         updated(defaults, agentId) { e in
-            if tier == (inherited ?? "default") { e.removeValue(forKey: "serviceTier") } else { e["serviceTier"] = .string(tier) }
+            if tier == (inherited ?? "default") { e.removeValue(forKey: field) } else { e[field] = .string(tier) }
         }
     }
 
@@ -92,13 +100,15 @@ enum AgentDefaults {
         }
     }
 
-    /// TasksSection.tsx inheritedSubagentSpeed: each declared base's delegated profile, then its
-    /// entry. The implicit Exec fallback gives no speed.
-    static func inheritedSubagentSpeed(_ defaults: JSONValue?, _ agentId: String, bases: [String: String]) -> String? {
+    /// TasksSection.tsx inheritedAgentSpeed: each declared base's chat speed for a chat field,
+    /// else its delegated profile, then its entry. The implicit Exec fallback gives no speed.
+    static func inheritedSpeed(_ defaults: JSONValue?, _ agentId: String, field: String, bases: [String: String]) -> String? {
         var visited: Set<String> = [agentId]
         var base = bases[agentId]
         while let b = base, visited.insert(b).inserted {
-            if let tier = defaults?[b]?["subagent"]?["serviceTier"]?.string ?? defaults?[b]?["serviceTier"]?.string { return tier }
+            let tier = field == "chatServiceTier" ? defaults?[b]?["chatServiceTier"]?.string
+                : defaults?[b]?["subagent"]?["serviceTier"]?.string ?? defaults?[b]?["serviceTier"]?.string
+            if let tier { return tier }
             base = bases[b]
         }
         return nil
@@ -162,10 +172,13 @@ enum AgentDefaults {
     private static let reasoningModes: Set<String> = ["standard", "pro", "cyber"]
     private static let serviceTiers: Set<String> = ["auto", "default", "flex", "priority", "ultrafast"]
 
+    /// A stored tier, an invalid one dropped so the field inherits (self-healing).
+    private static func tier(_ v: JSONValue?) -> String? { v?.string.flatMap { serviceTiers.contains($0) ? $0 : nil } }
+
     /// resolveWorkspaceAiSelection and resolveAutoRouting: per field the workspace's saved bucket
     /// for the agent (`saved`, nil for a new chat), the agent's Settings defaults, then the
     /// project's defaults and the global thinking level. A saved bucket owns Auto and the
-    /// reasoning mode outright. `nil` model or thinking leaves the caller's own fallback.
+    /// reasoning mode outright; one without a speed still starts at the agent's chat speed. `nil` model or thinking leaves the caller's own fallback.
     static func selection(_ config: JSONValue?, agentId: String, projectPath: String?,
                           bases: [String: String], saved: JSONValue?) -> Selection {
         let agent = configured(config, agentId: agentId, bases: bases)
@@ -177,9 +190,9 @@ enum AgentDefaults {
             ?? ModelIdentity.normalizeModelInput(project?["model"]?.string)
         s.thinking = level(saved?["thinkingLevel"]) ?? agent.thinking ?? level(project?["thinkingLevel"])
             ?? level(ai?["globalDefaults"]?["thinkingLevel"])
+        s.serviceTier = tier(saved?["serviceTier"]) ?? agent.serviceTier
         if let saved {
             s.reasoningMode = saved["reasoningMode"]?.string.flatMap { reasoningModes.contains($0) ? $0 : nil } ?? "standard"
-            s.serviceTier = saved["serviceTier"]?.string.flatMap { serviceTiers.contains($0) ? $0 : nil }
             s.autoModel = saved["autoModelRouting"]?.bool == true
             s.autoThinking = saved["autoThinkingLevel"]?.bool == true
         } else {
@@ -192,9 +205,10 @@ enum AgentDefaults {
 
     /// resolveConfiguredAiDefaults: an agent's Settings values, from its entry, then each declared
     /// base's, the closest that sets each field; the implicit base (Exec, or Plan for Plan) gives
-    /// the reasoning mode only. The closest layer that sets Auto or a concrete value decides Auto.
+    /// the reasoning mode only, never a chat speed. The closest layer that sets Auto or a concrete
+    /// value decides Auto.
     static func configured(_ config: JSONValue?, agentId: String, bases: [String: String])
-        -> (model: String?, thinking: ThinkingLevel?, reasoningMode: String?, autoModel: Bool, autoThinking: Bool) {
+        -> (model: String?, thinking: ThinkingLevel?, reasoningMode: String?, serviceTier: String?, autoModel: Bool, autoThinking: Bool) {
         var chain = [agentId]
         while let b = bases[chain[chain.count - 1]], !chain.contains(b) { chain.append(b) }
         let entries = chain.compactMap { config?["agentAiDefaults"]?[$0] }
@@ -208,6 +222,7 @@ enum AgentDefaults {
         return (entries.lazy.compactMap(model).first,
                 entries.lazy.compactMap(level).first,
                 reasoningEntries.lazy.compactMap { $0["reasoningMode"]?.string.flatMap { reasoningModes.contains($0) ? $0 : nil } }.first,
+                entries.lazy.compactMap { tier($0["chatServiceTier"]) }.first,
                 auto("autoModelRouting") { model($0) != nil },
                 auto("autoThinkingLevel") { level($0) != nil })
     }

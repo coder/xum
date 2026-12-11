@@ -1,6 +1,11 @@
 import * as path from "node:path";
 import { resolveXumEnvironmentValue } from "@/common/compat/legacyMux";
 import { getXumHome } from "@/common/constants/paths";
+import {
+  SERVER_AUTH_TOKEN_ENV_NAMES,
+  XUM_TOOL_TOKEN_ENV,
+  XUM_TOOL_URL_ENV,
+} from "@/common/constants/xumToolBridge";
 
 const CHILD_ENV_KEYS_TO_STRIP = [
   "AGENT_BROWSER_SESSION",
@@ -18,8 +23,7 @@ const CHILD_ENV_KEYS_TO_STRIP = [
 // A sandboxed command can reach the API on loopback. Without the token it cannot answer a card.
 const SANDBOXED_CHILD_ENV_KEYS_TO_STRIP = [
   ...CHILD_ENV_KEYS_TO_STRIP,
-  "XUM_SERVER_AUTH_TOKEN",
-  "MUX_SERVER_AUTH_TOKEN",
+  ...SERVER_AUTH_TOKEN_ENV_NAMES,
 ] as const;
 
 /** The env of a sandboxed agent command: Xum's child env minus the server auth token. */
@@ -205,26 +209,34 @@ export function mergeChildEnv(
   return { ...Object.fromEntries(kept), ...env };
 }
 
-/** The host environment a child starts from, per ExecOptions.hostEnv (#6509). */
+/**
+ * The host environment a child starts from, per ExecOptions.hostEnv (#6509). Never the `xum tool`
+ * bridge of a bash call that started this Xum: a nested Xum's agents must not act on the outer
+ * workspace (its own bash calls get their own bridge through the caller's env).
+ */
 export function hostChildEnv(mode: "inherit" | "minimal" | undefined): NodeJS.ProcessEnv {
-  return mode === "minimal" ? pickMinimalChildEnv(process.env) : process.env;
+  if (mode === "minimal") return pickMinimalChildEnv(process.env);
+  const { [XUM_TOOL_URL_ENV]: _url, [XUM_TOOL_TOKEN_ENV]: _token, ...env } = process.env;
+  return env;
 }
 
 const DEFAULT_EXEC_PATH = "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin";
 
 /**
  * The env of a local command whose caller passes `callerEnv` (the host env per `hostEnv` under
- * it, sanitized), and the PATH the command starts with. The file tools take the same PATH for
- * their sandbox policy as bash does.
+ * it, sanitized, without the `unsetHostEnv` names), and the PATH the command starts with. The
+ * file tools take the same PATH for their sandbox policy as bash does.
  */
 export function localExecEnv(
   callerEnv: NodeJS.ProcessEnv,
-  hostEnv?: "inherit" | "minimal"
+  hostEnv?: "inherit" | "minimal",
+  unsetHostEnv: readonly string[] = []
 ): { env: NodeJS.ProcessEnv; path: string } {
   const env = sanitizeXumChildEnv(mergeChildEnv(hostChildEnv(hostEnv), callerEnv), {
     ...process.env,
     ...callerEnv,
   });
+  for (const key of unsetHostEnv) delete env[key];
   const callerSetPath = callerEnv.PATH !== undefined && callerEnv.PATH.length > 0;
   const execPath = (callerSetPath ? env.PATH : (env.PATH ?? env.Path)) ?? DEFAULT_EXEC_PATH;
   return { env, path: execPath };

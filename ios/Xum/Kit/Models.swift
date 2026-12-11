@@ -72,9 +72,14 @@ struct Workspace: Identifiable, Hashable, Sendable {
 
     /// The workspace has its own scheduled heartbeat (`heartbeat.enabled` in its metadata).
     var heartbeatEnabled: Bool { raw["heartbeat"]?["enabled"]?.bool == true }
-    /// Heartbeats never fire for sub-agents (WorkspaceMenuBar canConfigureHeartbeat); a side chat
-    /// has no `parentWorkspaceId`, so it keeps the row as on the web.
-    var canConfigureHeartbeat: Bool { raw["parentWorkspaceId"]?.string == nil }
+    /// The workspace is no one's child (the web's RightSidebar: parentWorkspaceId != null is a
+    /// child workspace), so it owns its own settings rows. A side chat has no parentWorkspaceId
+    /// and keeps the heartbeat row as on the web; its workspace menu is empty anyway.
+    var isTopLevelWorkspace: Bool { raw["parentWorkspaceId"]?.string == nil }
+    var canConfigureHeartbeat: Bool { isTopLevelWorkspace }
+    /// A child workspace's Goal tab is the web's read-only "No goal is set" note (GoalTab.tsx),
+    /// so there is nothing to configure: only a top-level workspace gets the goal menu item.
+    var canConfigureGoal: Bool { isTopLevelWorkspace }
 
     /// Epoch ms of an ISO timestamp, 0 when it does not parse (the web's Date.parse fallback).
     static func ms(_ iso: String?) -> Double {

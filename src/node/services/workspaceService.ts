@@ -110,6 +110,7 @@ import { nodeSessionFiles } from "@/node/services/sessionFiles/nodeSessionFiles"
 import { readTodosForSessionDir } from "@/node/services/todos/todoStorage";
 import { normalizeLegacyMuxMetadata } from "@/node/utils/messages/legacy";
 import type { TelemetryService } from "@/node/services/telemetryService";
+import type { XumToolBridgeService } from "@/node/services/xumToolBridge/xumToolBridgeService";
 import type { ExperimentsService } from "@/node/services/experimentsService";
 import { ARTIFACT_INTERACTION_METADATA_RESERVED_MESSAGE } from "@/common/constants/artifactInteractions";
 import {
@@ -2967,6 +2968,8 @@ export class WorkspaceService
           ),
         dropRetiredMonitor: (processId, createdAt) =>
           monitorManager.dropRetiredMonitor(processId, createdAt),
+        cancelExitWake: (processId, createdAt) =>
+          monitorManager.cancelExitWake(processId, createdAt),
       },
       registry: this.bashMonitorRegistryStore,
       deliveredWakes: (ownerWorkspaceId, sinceMs) =>
@@ -3394,6 +3397,15 @@ export class WorkspaceService
   };
   /** Narrow overrides-cleanup surface; wired by ServiceContainer for stale plugin-key sanitization. */
   private workspaceMcpOverridesService?: WorkspaceServiceMcpOverridesPort;
+  /** Revokes `xum tool` bridge tokens on a user Stop, a banner Terminate and a workspace stop. */
+  private xumToolBridge: Pick<XumToolBridgeService, "revokeWorkspace" | "revokeProcess"> = {
+    revokeWorkspace: () => undefined,
+    revokeProcess: () => undefined,
+  };
+
+  setXumToolBridge(bridge: Pick<XumToolBridgeService, "revokeWorkspace" | "revokeProcess">): void {
+    this.xumToolBridge = bridge;
+  }
 
   setTimelineRecorder(recorder: TimelineRecorder): void {
     this.timelineRecorder = recorder;
@@ -7802,6 +7814,9 @@ export class WorkspaceService
         });
       }
 
+      // Every removal path, with or without metadata: a process that outlives the removal
+      // (setsid, tmux) keeps no bridge.
+      this.xumToolBridge.revokeWorkspace(workspaceId);
       const metadataResult = await this.aiService.getWorkspaceMetadata(workspaceId);
       if (metadataResult.success) {
         const metadata = metadataResult.data;
@@ -12398,6 +12413,8 @@ export class WorkspaceService
       // running in a deleted checkout. stopLiveWorkspaceActivityForArchive cleans up again
       // once the stream is stopped.
       backgroundAdmissionSeal = this.backgroundProcessManager.sealAdmissions(workspaceId);
+      // A process that outlives the archive (setsid, tmux) keeps no bridge.
+      this.xumToolBridge.revokeWorkspace(workspaceId);
       await this.backgroundProcessManager.cleanup(workspaceId, {
         failClosedAfterDrainTimeout: true,
       });
@@ -17031,10 +17048,11 @@ export class WorkspaceService
    * when the retirement, or a withdrawn wake's startup abandon marker, is not recorded.
    */
   private async retireStoppedDescendantBashMonitorAttention(workspaceId: string): Promise<boolean> {
+    this.xumToolBridge.revokeWorkspace(workspaceId);
     const withdrawnWakeSend = this.inFlightBashMonitorWakeSendsByOwner.get(workspaceId);
     let recorded = true;
     try {
-      await this.bashMonitorWakeReconciler.consumeCurrent(workspaceId);
+      await this.bashMonitorWakeReconciler.consumeForStop(workspaceId);
     } catch (error: unknown) {
       recorded = false;
       log.warn("Failed to retire a stopped descendant's bash monitor attention", {
@@ -17048,6 +17066,20 @@ export class WorkspaceService
       if (session != null && !(await session.recordPendingAutoRetryState())) recorded = false;
     }
     return recorded;
+  }
+
+  /**
+   * Whether an interrupt is the user's Stop (it carries `retireBashMonitorAttention`). A Stop
+   * also ends the `xum tool` bridge of everything this workspace's bash calls started; the
+   * descendants it stops lose theirs in the cascade. Other interrupts keep the bridge.
+   */
+  private beginUserStop(
+    workspaceId: string,
+    options: { retireBashMonitorAttention?: boolean } | undefined
+  ): boolean {
+    const userStop = options?.retireBashMonitorAttention === true;
+    if (userStop) this.xumToolBridge.revokeWorkspace(workspaceId);
+    return userStop;
   }
 
   async interruptStream(
@@ -17083,16 +17115,17 @@ export class WorkspaceService
       const session = this.getOrCreateSession(workspaceId);
       // Only a user Stop dismisses owed attention; internal interrupts (goal promotion, archive,
       // ACP disconnect, send-now) must not lose monitor output. Start retiring before the abort:
-      // consumeCurrent withdraws an in-flight dispatch synchronously and reserves the reconciler
+      // consumeForStop withdraws an in-flight dispatch synchronously and reserves the reconciler
       // lock ahead of the reconcile this abort's idle transition triggers, so the abort itself
       // never waits behind acceptance I/O. The durable consumption commits only once the stop
       // succeeded: a failed stop leaves the agent running, so its output stays owed. Monitors stay
-      // armed for new output. Retirement I/O that fails keeps the frontier owed in memory (the
-      // reconciler retries it before any dispatch, as does the next Stop) but fails this Stop
-      // below: that obligation is not durable, so a restart before the retry could wake the agent
-      // on the dismissed output. Never behind the history lock (a wake admission holds it across
-      // stream construction).
-      const retiring = options?.retireBashMonitorAttention === true;
+      // armed for new output, but the exit wakes of processes running at the Stop end for good:
+      // they were the attention of the turn the user stopped. Retirement I/O that fails keeps the
+      // frontier owed in memory (the reconciler retries it before any dispatch, as does the next
+      // Stop) but fails this Stop below: that obligation is not durable, so a restart before the
+      // retry could wake the agent on the dismissed output. Never behind the history lock (a wake
+      // admission holds it across stream construction).
+      const retiring = this.beginUserStop(workspaceId, options);
       const withdrawnWakeSend = retiring
         ? this.inFlightBashMonitorWakeSendsByOwner.get(workspaceId)
         : undefined;
@@ -17105,7 +17138,7 @@ export class WorkspaceService
       if (!retiring) retirementSettled.resolve();
       const retirement = retiring
         ? this.bashMonitorWakeReconciler
-            .consumeCurrent(
+            .consumeForStop(
               workspaceId,
               () => stopSettled,
               () => retirementSettled.resolve()
@@ -20710,6 +20743,8 @@ export class WorkspaceService
       return Err(`Process ${processId} does not belong to workspace ${workspaceId}`);
     }
 
+    // The banner's Terminate is the user's per-call stop: it ends that call's bridge token too.
+    this.xumToolBridge.revokeProcess(workspaceId, processId);
     const result = await this.backgroundProcessManager.terminate(processId, {
       monitorDisposition: "discard",
     });

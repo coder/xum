@@ -41,17 +41,19 @@ describe("backgroundCommands", () => {
     it("builds script with trap and cd joined by &&, then runs the script argument in a child bash", () => {
       const result = buildWrapperScript({
         exitCodePath: "/tmp/exit_code",
+        exitSignalPath: "/tmp/exit_signal",
         cwd: "/home/user/project",
       });
 
       expect(result).toBe(
-        `__MUX_EXIT_CODE_PATH='/tmp/exit_code' && set -- "$1" "$0" "$BASH" && trap 'echo $? > "$__MUX_EXIT_CODE_PATH"' EXIT && trap 'exit 143' TERM && cd '/home/user/project' || exit; trap 'exit $?' TERM; "$3" -c "$1" "$2"`
+        `__MUX_EXIT_CODE_PATH='/tmp/exit_code' && __MUX_EXIT_SIGNAL_PATH='/tmp/exit_signal' && set -- "$1" "$0" "$BASH" && trap 'echo $? > "$__MUX_EXIT_CODE_PATH"' EXIT && trap ': > "$__MUX_EXIT_SIGNAL_PATH"; exit 143' TERM && cd '/home/user/project' || exit; trap '__MUX_TERM_STATUS=$?; : > "$__MUX_EXIT_SIGNAL_PATH"; exit $__MUX_TERM_STATUS' TERM; "$3" -c "$1" "$2"`
       );
     });
 
     it("includes env exports", () => {
       const result = buildWrapperScript({
         exitCodePath: "/tmp/exit_code",
+        exitSignalPath: "/tmp/exit_signal",
         cwd: "/home/user",
         env: { FOO: "bar", BAZ: "qux" },
       });
@@ -63,10 +65,12 @@ describe("backgroundCommands", () => {
     it("quotes paths with spaces", () => {
       const result = buildWrapperScript({
         exitCodePath: "/tmp/my dir/exit_code",
+        exitSignalPath: "/tmp/my dir/exit_signal",
         cwd: "/home/user/my project",
       });
 
       expect(result).toContain("'/tmp/my dir/exit_code'");
+      expect(result).toContain("'/tmp/my dir/exit_signal'");
       expect(result).toContain("'/home/user/my project'");
     });
 
@@ -78,6 +82,7 @@ describe("backgroundCommands", () => {
 
       const result = buildWrapperScript({
         exitCodePath,
+        exitSignalPath: `${testDir}/exit_signal`,
         cwd: "/tmp",
       });
 
@@ -102,6 +107,7 @@ describe("backgroundCommands", () => {
     it("escapes single quotes in env values", () => {
       const result = buildWrapperScript({
         exitCodePath: "/tmp/exit_code",
+        exitSignalPath: "/tmp/exit_signal",
         cwd: "/home",
         env: { MSG: "it's a test" },
       });
@@ -127,6 +133,7 @@ describe("backgroundCommands", () => {
         const exitCodePath = path.join(root, "exit_code");
         const wrapper = buildWrapperScript({
           exitCodePath,
+          exitSignalPath: path.join(root, "exit_signal"),
           cwd,
           env: { XUM_TEST_VAR: "set" },
         });
@@ -261,7 +268,12 @@ describe("backgroundCommands", () => {
       const exitCodePath = path.join(root, "exit_code");
       const outputPath = path.join(root, "output.log");
       const spawnCommand = buildSpawnCommand({
-        wrapperScript: buildWrapperScript({ exitCodePath, cwd: root, env }),
+        wrapperScript: buildWrapperScript({
+          exitCodePath,
+          exitSignalPath: path.join(root, "exit_signal"),
+          cwd: root,
+          env,
+        }),
         script,
         outputPath,
       });
@@ -319,6 +331,46 @@ describe("backgroundCommands", () => {
       expect(await recordedExitCode(exitCodePath)).toBe(3);
       expect(await fs.readFile(outputPath, "utf-8")).toBe("ran\n");
     });
+
+    // The exit_signal marker exists only when the wrapper itself got SIGTERM, and the code it
+    // records stays what it was without the marker.
+    const signalCases: ReadonlyArray<{
+      name: string;
+      script: string;
+      exitCode: number;
+      signaled: boolean;
+    }> = [
+      { name: "its own exit above 128", script: "exit 200", exitCode: 200, signaled: false },
+      {
+        name: "a SIGTERM to its group",
+        script: "echo started\nsleep 30",
+        exitCode: 143,
+        signaled: true,
+      },
+      {
+        name: "a SIGTERM the script's own trap turns into exit 0",
+        script: "trap 'exit 0' TERM\nsleep 30 & echo started\nwait",
+        exitCode: 0,
+        signaled: true,
+      },
+    ];
+
+    for (const c of signalCases) {
+      it(`marks a signal only when the wrapper got one: ${c.name}`, async () => {
+        const { pid, exitCodePath, outputPath } = spawnScript(c.script);
+        if (c.signaled) {
+          expect(await waitForFile(outputPath, "started")).not.toBeNull();
+          process.kill(-pid, "SIGTERM");
+        }
+        expect(await recordedExitCode(exitCodePath)).toBe(c.exitCode);
+        // Created before exit_code, so its absence now is final.
+        const marker = await fs.lstat(path.join(root, "exit_signal")).then(
+          () => true,
+          () => false
+        );
+        expect(marker).toBe(c.signaled);
+      });
+    }
 
     it("records 143 when terminated during an exec", async () => {
       const { pid, exitCodePath, outputPath } = spawnScript("echo started\nexec sleep 30");

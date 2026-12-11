@@ -6,6 +6,7 @@ import { BASH_MAX_TOTAL_BYTES } from "@/common/constants/toolLimits";
 import type { BashMonitorWakeDisplayRecord, MuxMessageMetadata } from "@/common/types/message";
 import assert from "@/common/utils/assert";
 import { BASH_MONITOR_WAKE_HEADINGS } from "@/common/utils/machineTurnPrompts";
+import { shellQuote } from "@/common/utils/shell";
 import type {
   BashMonitorLostSummary,
   BashMonitorRegistryRecord,
@@ -28,6 +29,8 @@ const RECONCILE_RETRY_MAX_MS = 2_000;
  */
 const BASH_MONITOR_OUTPUT_NOT_COPIED = "Xum does not copy process output into this message.";
 
+const BASH_MONITOR_WAKE_LEAD = "This is a condition-driven wake-up. Continue from this event.";
+
 /** Only for a wake that names a read: a lost or unreadable task has no output to return. */
 export const BASH_MONITOR_READ_RETURNS_OUTPUT = "A task_await read returns it as a tool result.";
 
@@ -39,10 +42,25 @@ export const BASH_MONITOR_READ_RETURNS_OUTPUT = "A task_await read returns it as
 export const BASH_MONITOR_EARLIER_READ_NOTE =
   "If an earlier read (a filtered read or a read from another workspace) already moved past the matched output, task_await cannot return it.";
 
+/** Lines of the log an exit wake tells the model to read: the end, where a failure usually is. */
+const EXIT_WAKE_TAIL_LINES = 50;
+
 export type BashMonitorPendingWakeKind = "match" | "monitor-lost" | "settled";
 
 interface BashMonitorMatchSnapshot {
   throughOffset: number;
+}
+
+/**
+ * A bash-only exit wake: a monitor that watches no output and wakes its owner once, when the
+ * process exits on its own with a code. A bash-only model has no task_await, so the wake names
+ * where it reads the output itself.
+ */
+export interface BashMonitorExitWake {
+  /** Process group ID; absent when Xum has none (a command moved from a remote exec). */
+  pid?: number;
+  /** The file that receives the process's output. */
+  logPath: string;
 }
 
 export interface BashMonitorProcessSnapshot {
@@ -54,6 +72,8 @@ export interface BashMonitorProcessSnapshot {
   filterExclude: boolean;
   script: string;
   createdAt: string;
+  /** Set for an exit wake, whose filter is empty. */
+  exitWake?: BashMonitorExitWake;
   match?: BashMonitorMatchSnapshot;
   terminal?: BashMonitorTerminalSummary;
   lost?: BashMonitorLostSummary;
@@ -87,6 +107,8 @@ export interface BashMonitorWakeReconcilerProcessManager {
     terminalSettledAt?: string
   ): Promise<void> | void;
   dropRetiredMonitor(processId: string, createdAt: string): Promise<void> | void;
+  /** Ends an exit wake for good (see consumeForStop); other generations and monitors keep theirs. */
+  cancelExitWake(processId: string, createdAt: string): void;
 }
 
 export interface BashMonitorWakeReconcilerRegistry {
@@ -145,6 +167,7 @@ interface DerivedSignal {
   filterExclude: boolean;
   script: string;
   createdAt: string;
+  exitWake?: BashMonitorExitWake;
   kind: BashMonitorPendingWakeKind;
   matchOffset?: number;
   /** Output bytes past the shared read cursor, when the process is still in memory. */
@@ -371,11 +394,54 @@ function buildPrompt(signals: readonly DerivedSignal[]): string {
     );
   }
   const leadParts = [
-    "This is a condition-driven wake-up. Continue from this event.",
+    BASH_MONITOR_WAKE_LEAD,
     BASH_MONITOR_OUTPUT_NOT_COPIED,
     ...(namesRead ? [BASH_MONITOR_READ_RETURNS_OUTPUT] : []),
   ];
   return `${header}\n\n${sections.join("\n\n---\n\n")}\n\n${[...leadParts, ...closingParts].join(" ")}`;
+}
+
+type ExitWakeSignal = DerivedSignal & { exitWake: BashMonitorExitWake };
+
+function isExitWake(signal: DerivedSignal): signal is ExitWakeSignal {
+  return signal.exitWake != null;
+}
+
+/** The command a bash-only model runs to read the end of an exit wake's log. */
+function exitWakeTailCommand(signal: ExitWakeSignal): string {
+  return `tail -n ${EXIT_WAKE_TAIL_LINES} ${shellQuote(signal.exitWake.logPath)}`;
+}
+
+/** An exit wake names no task: a bash-only model has only bash, so it reads the log itself. */
+function describeExitWake(signal: ExitWakeSignal): string {
+  return [
+    `Process: ${signal.displayName ?? signal.processId}`,
+    ...(signal.exitWake.pid != null ? [`Process ID: ${signal.exitWake.pid}`] : []),
+    ...(signal.terminal != null ? [`Status: ${describeTerminal(signal.terminal)}`] : []),
+    `Log: ${signal.exitWake.logPath}`,
+  ].join("\n");
+}
+
+/** Exit wakes in a block of their own; `lead` when no monitor block before it said the lead. */
+function buildExitWakePrompt(signals: readonly ExitWakeSignal[], lead: boolean): string {
+  const reads = signals.map((signal) => `\`${exitWakeTailCommand(signal)}\``);
+  const closing = [
+    ...(lead ? [BASH_MONITOR_WAKE_LEAD, BASH_MONITOR_OUTPUT_NOT_COPIED] : []),
+    `Read the end of the output with ${reads.join(" and ")}.`,
+  ];
+  return `${BASH_MONITOR_WAKE_HEADINGS.processExited}\n\n${signals.map(describeExitWake).join("\n\n---\n\n")}\n\n${closing.join(" ")}`;
+}
+
+/**
+ * The prompt of a wake: monitor signals as buildPrompt renders them, then exit wakes in a block
+ * of their own, which names no monitor and no task_await (a bash-only call has neither).
+ */
+function buildWakePrompt(signals: readonly DerivedSignal[]): string {
+  const exitWakes = signals.filter(isExitWake);
+  const monitorSignals = signals.filter((signal) => !isExitWake(signal));
+  if (exitWakes.length === 0) return buildPrompt(monitorSignals);
+  if (monitorSignals.length === 0) return buildExitWakePrompt(exitWakes, true);
+  return `${buildPrompt(monitorSignals)}\n\n${buildExitWakePrompt(exitWakes, false)}`;
 }
 
 function buildMetadata(
@@ -623,7 +689,7 @@ export class BashMonitorWakeReconciler {
     try {
       const outcome = await this.args.onWake({
         ownerWorkspaceId,
-        prompt: buildPrompt(dispatch.signals),
+        prompt: buildWakePrompt(dispatch.signals),
         muxMetadata: buildMetadata(dispatch.signals),
         cancelSignal: dispatch.controller.signal,
         onAccepted: async () => this.accept(ownerWorkspaceId, dispatch),
@@ -781,6 +847,34 @@ export class BashMonitorWakeReconciler {
       return true;
     });
     if (!committed) this.scheduleReconcile(ownerWorkspaceId);
+  }
+
+  /**
+   * A user Stop: consumeCurrent, and once `commit` resolves true the exit wakes of the processes
+   * running on entry end for good, however those processes end later; the processes keep running.
+   * A process started after the Stop still wakes its owner. The exit wakes end under the lock
+   * (inside the commit), so no dispatch takes the wake of a process that exited while the Stop
+   * settled, and before the retirement I/O, whose failure must not keep them armed.
+   */
+  async consumeForStop(
+    ownerWorkspaceId: string,
+    commit?: () => Promise<boolean>,
+    onSettled?: () => void
+  ): Promise<void> {
+    // The same tick as consumeCurrent's own frontier snapshot.
+    const frontier = this.args.processManager.pullMonitorWakeSignals(ownerWorkspaceId);
+    await this.consumeCurrent(
+      ownerWorkspaceId,
+      async () => {
+        if (commit != null && !(await commit())) return false;
+        for (const snapshot of frontier) {
+          if (snapshot.exitWake == null) continue;
+          this.args.processManager.cancelExitWake(snapshot.processId, snapshot.createdAt);
+        }
+        return true;
+      },
+      onSettled
+    );
   }
 
   private async retireOwed(ownerWorkspaceId: string, state: ReconcileState): Promise<void> {
@@ -998,6 +1092,7 @@ export class BashMonitorWakeReconciler {
       filterExclude: snapshot.filterExclude,
       script: snapshot.script,
       createdAt: snapshot.createdAt,
+      ...(snapshot.exitWake != null ? { exitWake: snapshot.exitWake } : {}),
       kind: "match",
       ...(matchOffset != null ? { matchOffset } : {}),
       ...unreadBytesFact(snapshot, readState),

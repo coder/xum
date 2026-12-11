@@ -1,11 +1,10 @@
-import { tool } from "ai";
+import { tool, type FlexibleSchema } from "ai";
 import { clockOf, nodeClock } from "@/node/utils/hostClock";
 import { nodeHostFiles } from "@/node/services/hostFiles/nodeHostFiles";
 import assert from "node:assert/strict";
 // NOTE: We avoid readline; consume Web Streams directly to prevent race conditions
 import * as path from "path";
 import {
-  BASH_DEFAULT_TIMEOUT_SECS,
   BASH_HARD_MAX_LINES,
   BASH_MAX_LINE_BYTES,
   BASH_MAX_TOTAL_BYTES,
@@ -14,20 +13,32 @@ import {
   BASH_TRUNCATE_MAX_FILE_BYTES,
 } from "@/common/constants/toolLimits";
 import { NON_INTERACTIVE_ENV_VARS } from "@/common/constants/env";
+import { SERVER_AUTH_TOKEN_ENV_NAMES } from "@/common/constants/xumToolBridge";
+import type { BashCallBridge } from "@/node/services/xumToolBridge/xumToolBridgeService";
+import { shellQuote } from "@/common/utils/shell";
+import { MAX_TIMER_DELAY_MS } from "@/constants/timers";
 import { EXIT_CODE_ABORTED, EXIT_CODE_TIMEOUT } from "@/common/constants/exitCodes";
 
 import type { BashOutputEvent } from "@/common/types/stream";
 import type { ProjectRef } from "@/common/types/workspace";
-import type { BashToolResult } from "@/common/types/tools";
+import type { BashToolArgs, BashToolResult } from "@/common/types/tools";
+import { bashForegroundDeadlineSecs, bashStartsInBackground } from "@/common/utils/tools/bashInput";
 import { describeReceivedCommandLine } from "@/common/utils/tools/bashCommandAlias";
 import { resolveBashDisplayName } from "@/common/utils/tools/bashDisplayName";
-import type { ToolConfiguration, ToolFactory } from "@/common/utils/tools/tools";
-import { TOOL_DEFINITIONS } from "@/common/utils/tools/toolDefinitions";
+import type { BashVariant, ToolConfiguration, ToolFactory } from "@/common/utils/tools/tools";
+import {
+  BASH_ONLY_BASH_DESCRIPTION,
+  BashInternalArgsSchema,
+  TOOL_DEFINITIONS,
+} from "@/common/utils/tools/toolDefinitions";
 import { toBashTaskId } from "./taskId";
-import { migrateToBackground } from "@/node/services/backgroundProcessExecutor";
+import {
+  backgroundOutputLogPath,
+  migrateToBackground,
+} from "@/node/services/backgroundProcessExecutor";
 import { raceWithAbortAndTimeout } from "@/node/utils/concurrency/withTimeout";
 import { getToolEnvPath } from "@/node/services/hooks";
-import { isLocalBaseRuntime } from "@/node/runtime/Runtime";
+import { isLocalBaseRuntime, type ExecOptions } from "@/node/runtime/Runtime";
 import { mergeSecretsOverXumEnv } from "@/node/runtime/runtimeScratchDir";
 import {
   combineGitNoRepoAutomationEnvs,
@@ -1019,7 +1030,7 @@ function formatRunResult(
   exitCode: number,
   output: string,
   wall_duration_ms: number,
-  effectiveTimeout: number
+  effectiveTimeout: number | undefined
 ): BashToolForegroundResult {
   if (exitCode === EXIT_CODE_ABORTED) {
     return {
@@ -1029,7 +1040,8 @@ function formatRunResult(
       wall_duration_ms,
     };
   }
-  if (exitCode === EXIT_CODE_TIMEOUT) {
+  // Only a run with a deadline can have hit it.
+  if (exitCode === EXIT_CODE_TIMEOUT && effectiveTimeout !== undefined) {
     return {
       success: false,
       error: `Command exceeded timeout of ${effectiveTimeout} seconds. You can increase the timeout by setting the \`timeout_secs\` parameter on the tool call. Do not use the \`timeout\` bash command to increase the timeout.`,
@@ -1098,7 +1110,7 @@ async function finishedRunResult(
     overflow: OutputOverflow | undefined;
     stoppedAtFileLimit: boolean;
     wall_duration_ms: number;
-    effectiveTimeout: number;
+    effectiveTimeout: number | undefined;
   }
 ): Promise<BashToolResult> {
   if (run.stoppedAtFileLimit) {
@@ -1155,9 +1167,12 @@ unset ${TOOL_ENV_PATH_ENV}
 `;
 }
 
-export function buildBashToolDescription(cwd: string, projects: ProjectRef[]): string {
+export function buildBashToolDescription(
+  cwd: string,
+  projects: ProjectRef[],
+  baseDesc: string = TOOL_DEFINITIONS.bash.description
+): string {
   assert(cwd.length > 0, "buildBashToolDescription: cwd must be non-empty");
-  const baseDesc = TOOL_DEFINITIONS.bash.description;
 
   for (const project of projects) {
     assert(
@@ -1202,19 +1217,129 @@ async function assertLocalRepoDirectoryExists(repoPath: string): Promise<void> {
 }
 
 /**
- * Foreground kill deadline. Providers send null for an omitted optional input, so null and absent
- * both mean the model named no deadline and it gets the shared default.
- */
-function foregroundTimeoutSecs(requested: number | null | undefined): number {
-  return requested ?? BASH_DEFAULT_TIMEOUT_SECS;
-}
-
-/**
  * Background max lifetime, in the shape BackgroundProcessManager wants: absence stays absence, so a
  * dev server started without a timeout outlives the foreground default until it is stopped.
  */
 function backgroundTimeoutSecs(requested: number | null | undefined): number | undefined {
   return requested ?? undefined;
+}
+
+interface BashBridgeExec {
+  env: Readonly<Record<string, string>>;
+  /** Puts the `xum` shim first on PATH. It runs after tool_env, which may rewrite PATH. */
+  pathPrelude: string;
+  execOptions: Pick<ExecOptions, "unsetHostEnv" | "sandboxReadPaths">;
+  /** The call's command now runs as this background process (banner Terminate revokes it). */
+  bindProcess: (processId: string) => void;
+}
+
+const NO_BASH_BRIDGE: BashBridgeExec = {
+  env: {},
+  pathPrelude: "",
+  execOptions: {},
+  bindProcess: () => undefined,
+};
+
+/**
+ * The `xum tool` bridge of one bash call: its own token and the shim. Without a bridge bash runs
+ * as it always did. With one, the call never gets the instance API token, even when no token
+ * could be minted for it.
+ */
+async function openBashBridge(
+  bridge: BashCallBridge | undefined,
+  toolCallId: string | undefined
+): Promise<BashBridgeExec> {
+  if (bridge === undefined) return NO_BASH_BRIDGE;
+  const unset = { unsetHostEnv: SERVER_AUTH_TOKEN_ENV_NAMES };
+  const grant = toolCallId ? await bridge.openCall(toolCallId) : null;
+  if (grant === null) return { ...NO_BASH_BRIDGE, execOptions: unset };
+  return {
+    env: grant.env,
+    pathPrelude: `export PATH=${shellQuote(grant.pathDir)}":$PATH"\n`,
+    execOptions: { ...unset, sandboxReadPaths: [...grant.sandboxReadPaths] },
+    bindProcess: grant.bindProcess,
+  };
+}
+
+/**
+ * The base description and input schema of each bash variant. Bash-only bash takes the internal
+ * view, which getToolsForModel's adapter maps the model's input to, so hooks check and rewrite the
+ * same fields as for flat bash. Flat args are the internal view without async_after_ms.
+ */
+const BASH_TOOL_VARIANTS: Record<
+  BashVariant,
+  { description: string; inputSchema: FlexibleSchema<BashToolArgs> }
+> = {
+  flat: {
+    description: TOOL_DEFINITIONS.bash.description,
+    inputSchema: TOOL_DEFINITIONS.bash.schema,
+  },
+  bashOnly: { description: BASH_ONLY_BASH_DESCRIPTION, inputSchema: BashInternalArgsSchema },
+};
+
+function bashToolShape(config: ToolConfiguration): {
+  description: string;
+  inputSchema: FlexibleSchema<BashToolArgs>;
+} {
+  const variant = BASH_TOOL_VARIANTS[config.bashVariant ?? "flat"];
+  return {
+    description: buildBashToolDescription(config.cwd, config.projects ?? [], variant.description),
+    inputSchema: variant.inputSchema,
+  };
+}
+
+type BashMonitorResult = NonNullable<
+  Extract<BashToolResult, { success: true; taskId: string }>["monitor"]
+>;
+
+/**
+ * A background call's monitor with its defaults filled in: the manager's config and the result's
+ * echo of it, or the error for a filter that is no valid regex.
+ */
+function resolveBashMonitor(
+  monitor: NonNullable<BashToolArgs["monitor"]>
+): { error: string } | { config: BackgroundProcessMonitorConfig; result: BashMonitorResult } {
+  let pattern: RegExp;
+  try {
+    pattern = new RegExp(monitor.filter);
+  } catch (error) {
+    return { error: `Invalid monitor filter regex: ${getErrorMessage(error)}` };
+  }
+
+  const filterExclude = monitor.filter_exclude ?? false;
+  const cooldownMs = monitor.cooldown_ms ?? 1000;
+  const wakeOnExit = monitor.wake_on_exit ?? true;
+  return {
+    config: {
+      filter: monitor.filter,
+      pattern,
+      exclude: filterExclude,
+      cooldownMs,
+      wakeOnExit,
+      ...(monitor.max_events != null ? { maxEvents: monitor.max_events } : {}),
+    },
+    result: {
+      filter: monitor.filter,
+      filter_exclude: filterExclude,
+      cooldown_ms: cooldownMs,
+      wake_on_exit: wakeOnExit,
+      ...(monitor.max_events != null ? { max_events: monitor.max_events } : {}),
+    },
+  };
+}
+
+/**
+ * A bash-only call's background result names its process group (`kill -- -<pid>` stops the whole
+ * command) and the file its output goes to. Neither is given when the process group is unknown.
+ */
+function bashOnlyBackgroundFields(
+  bashOnlyCall: boolean,
+  pgid: number | undefined,
+  outputDir: string
+): { pid?: number; log_path?: string } {
+  return bashOnlyCall && pgid != null
+    ? { pid: pgid, log_path: backgroundOutputLogPath(outputDir) }
+    : {};
 }
 
 /**
@@ -1235,12 +1360,20 @@ export const createBashTool: ToolFactory = (config: ToolConfiguration) => {
   const maxLineBytes = overflowPolicy === "truncate" ? Infinity : BASH_MAX_LINE_BYTES;
 
   return tool({
-    description: buildBashToolDescription(config.cwd, config.projects ?? []),
-    inputSchema: TOOL_DEFINITIONS.bash.schema,
-    execute: async (
-      { script, timeout_secs, run_in_background, display_name, monitor, outside_sandbox_reason },
-      { abortSignal, toolCallId }
-    ): Promise<BashToolResult> => {
+    ...bashToolShape(config),
+    execute: async (args, { abortSignal, toolCallId }): Promise<BashToolResult> => {
+      const {
+        script,
+        timeout_secs,
+        display_name,
+        monitor,
+        outside_sandbox_reason,
+        async_after_ms,
+      } = args;
+      // A bash-only call: no default deadline, moves to the background after async_after_ms, and
+      // wakes its owner when it exits. Read from the view the call runs with, so a hook's rewrite
+      // decides.
+      const bashOnlyCall = async_after_ms != null;
       // Validate script input
 
       // Treat display_name as untrusted input: it ends up in filesystem paths.
@@ -1308,7 +1441,7 @@ export const createBashTool: ToolFactory = (config: ToolConfiguration) => {
       const nulRedirectRewrite = shouldRewriteNullRedirects
         ? rewriteWindowsNullRedirects(script)
         : { script, didRewrite: false };
-      const scriptWithEnv = toolEnvPrelude + nulRedirectRewrite.script;
+      const scriptBody = nulRedirectRewrite.script;
 
       const nulRedirectNote = nulRedirectRewrite.didRewrite
         ? "Rewrote `>nul`/`2>nul` → `/dev/null` (bash tool runs in bash; use `/dev/null` to discard output)."
@@ -1321,7 +1454,7 @@ export const createBashTool: ToolFactory = (config: ToolConfiguration) => {
           fileReadNotice
         );
 
-      if (monitor != null && !run_in_background) {
+      if (monitor != null && !args.run_in_background) {
         return withNotice({
           success: false,
           error: "monitor requires run_in_background=true",
@@ -1348,7 +1481,15 @@ export const createBashTool: ToolFactory = (config: ToolConfiguration) => {
         });
       }
 
-      if (run_in_background) {
+      const bridge = await openBashBridge(config.xumToolBridge, toolCallId);
+      const scriptWithEnv = toolEnvPrelude + bridge.pathPrelude + scriptBody;
+      const callEnv = {
+        ...mergeSecretsOverXumEnv(config.xumEnv, config.secrets),
+        ...hooksEnv,
+        ...bridge.env,
+      };
+
+      if (bashStartsInBackground(args)) {
         if (!config.workspaceId || !config.backgroundProcessManager || !config.runtime) {
           return withNotice({
             success: false,
@@ -1360,40 +1501,19 @@ export const createBashTool: ToolFactory = (config: ToolConfiguration) => {
         }
 
         let monitorConfig: BackgroundProcessMonitorConfig | undefined;
-        let monitorResult:
-          | NonNullable<Extract<BashToolResult, { success: true; taskId: string }>["monitor"]>
-          | undefined;
+        let monitorResult: BashMonitorResult | undefined;
         if (monitor != null) {
-          let pattern: RegExp;
-          try {
-            pattern = new RegExp(monitor.filter);
-          } catch (error) {
+          const resolved = resolveBashMonitor(monitor);
+          if ("error" in resolved) {
             return withNotice({
               success: false,
-              error: `Invalid monitor filter regex: ${getErrorMessage(error)}`,
+              error: resolved.error,
               exitCode: -1,
               wall_duration_ms: 0,
             });
           }
-
-          const filterExclude = monitor.filter_exclude ?? false;
-          const cooldownMs = monitor.cooldown_ms ?? 1000;
-          const wakeOnExit = monitor.wake_on_exit ?? true;
-          monitorConfig = {
-            filter: monitor.filter,
-            pattern,
-            exclude: filterExclude,
-            cooldownMs,
-            wakeOnExit,
-            ...(monitor.max_events != null ? { maxEvents: monitor.max_events } : {}),
-          };
-          monitorResult = {
-            filter: monitor.filter,
-            filter_exclude: filterExclude,
-            cooldown_ms: cooldownMs,
-            wake_on_exit: wakeOnExit,
-            ...(monitor.max_events != null ? { max_events: monitor.max_events } : {}),
-          };
+          monitorConfig = resolved.config;
+          monitorResult = resolved.result;
         }
 
         // B2: a stopped stream (archive, removal) must not start a background process. Checked
@@ -1414,12 +1534,14 @@ export const createBashTool: ToolFactory = (config: ToolConfiguration) => {
           scriptWithEnv,
           {
             cwd: config.cwd,
-            env: { ...mergeSecretsOverXumEnv(config.xumEnv, config.secrets), ...hooksEnv },
+            env: callEnv,
+            ...bridge.execOptions,
             ...sandboxExecOptions(approval),
             pathEnv: toolEnvPath ? { [TOOL_ENV_PATH_ENV]: toolEnvPath } : undefined,
             displayName: safeDisplayName,
             isForeground: false, // Explicit background
             monitor: monitorConfig,
+            exitWake: bashOnlyCall,
             timeoutSecs: backgroundTimeoutSecs(timeout_secs),
           }
         );
@@ -1432,6 +1554,7 @@ export const createBashTool: ToolFactory = (config: ToolConfiguration) => {
             wall_duration_ms: Math.round(performance.now() - startTime),
           });
         }
+        bridge.bindProcess(spawnResult.processId);
 
         return withNotice({
           success: true,
@@ -1443,11 +1566,13 @@ export const createBashTool: ToolFactory = (config: ToolConfiguration) => {
           taskId: toBashTaskId(spawnResult.processId),
           backgroundProcessId: spawnResult.processId,
           ...(monitorResult ? { monitor: monitorResult } : {}),
+          // The spawn wrapper runs the script under `set -m`, so its PID is the process group ID.
+          ...bashOnlyBackgroundFields(bashOnlyCall, spawnResult.pid, spawnResult.outputDir),
         });
       }
 
       // Setup execution parameters
-      const effectiveTimeout = foregroundTimeoutSecs(timeout_secs);
+      const effectiveTimeout = bashForegroundDeadlineSecs(args);
       const startTime = performance.now();
 
       // Track backgrounding state
@@ -1505,16 +1630,21 @@ export const createBashTool: ToolFactory = (config: ToolConfiguration) => {
 ${scriptWithEnv}`;
       const execStream = await config.runtime.exec(scriptWithClosedStdin, {
         cwd: config.cwd,
-        env: {
-          ...mergeSecretsOverXumEnv(config.xumEnv, config.secrets),
-          ...hooksEnv,
-          ...NON_INTERACTIVE_ENV_VARS,
-        },
+        env: { ...callEnv, ...NON_INTERACTIVE_ENV_VARS },
+        ...bridge.execOptions,
         ...sandboxExecOptions(approval),
         pathEnv: toolEnvPath ? { [TOOL_ENV_PATH_ENV]: toolEnvPath } : undefined,
         timeout: effectiveTimeout,
         abortSignal: wrappedAbortController.signal,
       });
+
+      // A bash-only call moves to the background once it has run for async_after_ms. Only with a
+      // foreground registration: without a manager to adopt it, backgrounding kills the command.
+      // Timers fire at once past MAX_TIMER_DELAY_MS, so a longer wait is clamped to it.
+      const cancelAsyncAfterTimer =
+        async_after_ms != null && fgRegistration
+          ? clockOf(config).setTimer(sendToBackground, Math.min(async_after_ms, MAX_TIMER_DELAY_MS))
+          : () => undefined;
 
       let exitCodeResolved = false;
       const exitCodePromise = execStream.exitCode.then((code) => {
@@ -1824,7 +1954,10 @@ ${scriptWithEnv}`;
                   workspaceId: config.workspaceId,
                   processId,
                   script,
-                  existingOutput: lines,
+                  // The migration branch of the tee replays the output from the start, so writing
+                  // the lines read so far first would show them twice in the log a bash-only
+                  // model reads. Flat calls keep today's file (task_await reads it).
+                  ...(bashOnlyCall ? {} : { existingOutput: lines }),
                   // Abort is detached from the tool call once backgrounded, so the wrapped
                   // controller now only fires through the handle's terminate (#4760).
                   kill: abortOnKill(wrappedAbortController),
@@ -1839,10 +1972,14 @@ ${scriptWithEnv}`;
                   config.workspaceId,
                   script,
                   migrateResult.outputDir,
-                  safeDisplayName
+                  safeDisplayName,
+                  // The wake names the host-local log for the model's bash to read, so only a
+                  // command that runs on this host gets one (bash-only runs on local runtimes).
+                  { exitWake: bashOnlyCall && execStream.localProcess != null }
                 );
                 // The processes map now holds the name; the reservation has done its job.
                 claimLock.releaseName();
+                bridge.bindProcess(processId);
 
                 return withNotice({
                   success: true,
@@ -1851,6 +1988,15 @@ ${scriptWithEnv}`;
                   wall_duration_ms,
                   taskId: toBashTaskId(processId),
                   backgroundProcessId: processId,
+                  // The migrated output file is on this host, so pid and log_path are given only
+                  // for a command that runs here (localProcess): exec spawns it detached, so its
+                  // PID is the process group ID. Elsewhere (SSH, containers) neither names
+                  // anything the command's own shell can reach.
+                  ...bashOnlyBackgroundFields(
+                    bashOnlyCall,
+                    execStream.localProcess?.pid,
+                    migrateResult.outputDir
+                  ),
                 });
               }
               // Migration failed, fall through to fail-closed termination below. Keep the
@@ -1920,6 +2066,7 @@ ${scriptWithEnv}`;
           })
         );
       } finally {
+        cancelAsyncAfterTimer();
         stopLiveOutput(true);
       }
 

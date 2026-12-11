@@ -59,6 +59,13 @@ interface WorkspaceAiSelectionInput {
   selectionVersion?: number;
 }
 
+/** The first valid speed, highest precedence first; an invalid persisted one falls through. */
+function firstServiceTier(...candidates: unknown[]): ServiceTier | undefined {
+  return candidates
+    .map((candidate) => ServiceTierSchema.safeParse(candidate).data)
+    .find((tier) => tier != null);
+}
+
 /**
  * Per field: the unsent pick, the workspace's saved settings for the agent, the agent's
  * configured defaults, then project and global defaults.
@@ -95,23 +102,29 @@ function resolveWorkspaceAiSelection(input: WorkspaceAiSelectionInput): Workspac
     model: normalizeModelPreference(model, input.defaultModel),
     thinkingLevel,
     reasoningMode,
-    serviceTier:
-      ServiceTierSchema.safeParse(pick("serviceTier")).data ??
-      ServiceTierSchema.safeParse(saved?.serviceTier).data,
+    // Unlike reasoning, a saved bucket without a speed still inherits: absence there means the
+    // chat never picked one (see WorkspaceAISettingsSchema), as targetWorkspaceBucketToLayer reads it.
+    serviceTier: firstServiceTier(pick("serviceTier"), saved?.serviceTier, configured.serviceTier),
   };
 }
 
 function resolveCreationScopeSelection(
   scopeId: string,
   scoped: { model: string | undefined; thinkingLevel: ThinkingLevel | undefined },
-  defaultModel: string
+  defaultModel: string,
+  agentAiDefaults: AgentAiDefaults,
+  /** The agent the new chat starts with (readScopeAgentId), whose chat speed seeds it. */
+  scopeAgentId: string
 ): WorkspaceAiSelection {
+  const agentId = getWorkspaceAgentId(scopeId);
   return {
     model: normalizeModelPreference(scoped.model, defaultModel),
     thinkingLevel: scoped.thinkingLevel ?? WORKSPACE_DEFAULTS.thinkingLevel,
-    serviceTier: ServiceTierSchema.safeParse(
-      getPendingAiSelection(scopeId, getWorkspaceAgentId(scopeId), "serviceTier")
-    ).data,
+    // The unsent pick, else the chat speed of the agent the new chat starts with.
+    serviceTier:
+      ServiceTierSchema.safeParse(getPendingAiSelection(scopeId, agentId, "serviceTier")).data ??
+      resolveConfiguredAiDefaults(scopeAgentId, agentAiDefaults, getAgentBases(scopeId))
+        .serviceTier,
     // A creation scope's reasoning mode is only an unsent pick.
     reasoningMode:
       coerceOpenAIReasoningMode(
@@ -136,7 +149,9 @@ export function getWorkspaceAiSelection(
         model: readScopedAiDefault(workspaceId, "model"),
         thinkingLevel: readScopedAiDefault(workspaceId, "thinkingLevel"),
       },
-      getDefaultModel()
+      getDefaultModel(),
+      getAppConfigStore().getSnapshot()?.agentAiDefaults ?? {},
+      readScopeAgentId(workspaceId)
     );
   }
   return resolveWorkspaceAiSelection({
@@ -159,6 +174,7 @@ export function useWorkspaceAiSelection(
   // Subscribed for creation scopes, which resolve like getWorkspaceAiSelection.
   const scopedModel = useScopedAiDefault(workspaceId, "model");
   const scopedThinkingLevel = useScopedAiDefault(workspaceId, "thinkingLevel");
+  const scopeAgentId = useScopeAgentId(workspaceId);
   const ai = useUserPreferences((preferences) => preferences.ai);
   const agentAiDefaults = useAgentAiDefaults();
   const defaultModel = normalizeModelPreference(
@@ -169,7 +185,9 @@ export function useWorkspaceAiSelection(
     return resolveCreationScopeSelection(
       workspaceId,
       { model: scopedModel, thinkingLevel: scopedThinkingLevel },
-      defaultModel
+      defaultModel,
+      agentAiDefaults,
+      scopeAgentId
     );
   }
   return resolveWorkspaceAiSelection({

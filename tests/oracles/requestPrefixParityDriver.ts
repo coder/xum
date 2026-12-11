@@ -14,8 +14,16 @@
  * HistoryService over the same files) give (`turn N: rebuild`, `turn N: reload`), and any throw
  * while building (`turn N: build threw`). Turn N's first sent body is the rebuild the provider
  * received, so the boundary laws read it from `sent`. Once the request's records are written,
- * before it goes out: the newest row it sends (`turn N: request ends after`) and each chat.jsonl
- * row's [CONTINUE] record and agent switch notes (`turn N: rows`).
+ * before it goes out: the newest row it sends (`turn N: request ends after`), each chat.jsonl
+ * row's [CONTINUE] record, agent switch notes and partial flag (`turn N: rows`), and each rewrite
+ * of chat.jsonl `recordRequestRows` made (its own or `recordSentContinue`'s) and how often it read
+ * the newest rows, counted through the HistoryService it is given (`turn N: record writes`,
+ * `turn N: record reads`), and the warnings the log feed received while it ran
+ * (`turn N: record warnings`). For the failed-write law, that HistoryService fails
+ * the record write of the turn the plan names (`Plan.failWrite`), and `replayFailedWrite` drives
+ * the same chat again with every write working. After the plan's turns, the switched wake
+ * (Plan.switched) runs as a workspace whose user switched the model: on OpenAI Responses, with
+ * that client's tools, over the rows the Anthropic turns wrote.
  */
 import * as fs from "node:fs";
 import * as os from "node:os";
@@ -23,6 +31,7 @@ import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 import { anthropic, createAnthropic } from "@ai-sdk/anthropic";
 import { createOpenAI } from "@ai-sdk/openai";
+import { createOpenRouter } from "@openrouter/ai-sdk-provider";
 import { tool, wrapLanguageModel, type LanguageModel, type ModelMessage, type Tool } from "ai";
 import { z } from "zod";
 import {
@@ -31,6 +40,7 @@ import {
   type MuxMessage,
   type SystemSectionRecords,
 } from "@/common/types/message";
+import { Err } from "@/common/types/result";
 import { createContextBudgetRejectedMessage } from "@/common/utils/messages/contextBudgetRejection";
 import { WORKFLOW_TRIGGER_DISPLAY_METADATA_TYPE } from "@/common/utils/workflowRunMessages";
 import { buildProviderOptions } from "@/common/utils/ai/providerOptions";
@@ -50,6 +60,7 @@ import {
   createStreamManagerForTests,
   onTurnEngineEvent,
 } from "@/node/services/streamManager.testHarness";
+import { subscribeLogFeed } from "@/node/services/logBuffer";
 import { createTestHistoryService } from "@/node/services/testHistoryService";
 import { createToolInputDepthGuardMiddleware } from "@/node/services/toolInputDepthGuardMiddleware";
 import { ToolCallDisplayRegistry } from "@/node/services/toolCallDisplayRegistry";
@@ -58,6 +69,7 @@ import { assemblePromptPayload, recordRequestRows } from "@/node/services/turnCo
 import {
   DEEP_ROW,
   LEGACY_SENT,
+  LEAVING_ROWS,
   CONTINUE_SENTINEL,
   NOTE_TOOLS,
   ONE_PIXEL_PNG,
@@ -65,8 +77,11 @@ import {
   STREAMED,
   THINKING_OFF_MODEL,
   THROWN_ERRORS,
+  FAILED_WRITE_ERROR,
+  WORKSPACE_ID,
   sdkRetries,
   legacyTextParts,
+  turnToolNames,
   turnsThinkingOff,
   type Plan,
   type PlanDeepRow,
@@ -75,6 +90,7 @@ import {
   type PlanRow,
   type PlanStep,
   type PlanTurn,
+  type RecordWrite,
   type RowRecord,
   type Wire,
   planFile,
@@ -87,7 +103,6 @@ import {
 process.env.XUM_APPROX_TOKENIZER ??= "1";
 process.env.XUM_ROOT ??= fs.mkdtempSync(path.join(os.tmpdir(), "xum-parity-root-"));
 
-const WORKSPACE_ID = "parity-ws";
 const MODELS: Record<Wire, { modelString: string; modelId: string }> = {
   anthropic: { modelString: "anthropic:claude-opus-5-5", modelId: "claude-opus-5-5" },
   openai: { modelString: "openai:gpt-5.6", modelId: "gpt-5.6" },
@@ -95,6 +110,46 @@ const MODELS: Record<Wire, { modelString: string; modelId: string }> = {
 /** The chat's model: a chat that turns thinking off runs on a model whose policy offers off. */
 const modelOf = (plan: Plan) =>
   plan.wire === "anthropic" && turnsThinkingOff(plan) ? THINKING_OFF_MODEL : MODELS[plan.wire];
+
+/**
+ * Where a turn's requests go: the model, the gateway that routes them (routeProvider), the wire
+ * whose transforms the pipeline applies (providerForMessages) and the SDK client that sends them.
+ */
+interface Route {
+  modelString: string;
+  modelId: string;
+  routeProvider: string;
+  providerForMessages: string;
+  client: Wire | "openrouter";
+}
+
+/**
+ * Claude through OpenRouter, as providerModelFactory routes `openrouter:anthropic/<model>`: the
+ * canonical origin is the wire (normalizeToCanonical gives `anthropic:<model>`), OpenRouter is the
+ * route, and the OpenRouter provider sends Chat Completions.
+ */
+const OPENROUTER_ROUTE: Route = {
+  modelString: "openrouter:anthropic/claude-opus-5-5",
+  modelId: "anthropic/claude-opus-5-5",
+  routeProvider: "openrouter",
+  providerForMessages: "anthropic",
+  client: "openrouter",
+};
+
+/** The route of a turn: the plan's wire, or the switched wake's client (Plan.switchedTo). */
+function routeOf(plan: Plan, turn?: PlanTurn): Route {
+  if (turn != null && turn === plan.switched && plan.switchedTo === "openrouter") {
+    return OPENROUTER_ROUTE;
+  }
+  const { modelString, modelId } = modelOf(plan);
+  return {
+    modelString,
+    modelId,
+    routeProvider: plan.wire,
+    providerForMessages: plan.wire,
+    client: plan.wire,
+  };
+}
 const SYSTEM = "You are a test agent.\n".repeat(20);
 
 /** The one recorded Anthropic exchange: a real response stream (its one text block says "done"). */
@@ -192,7 +247,9 @@ function anthropicEvents(step: PlanStep, modelId: string, finish: boolean): SseE
         tool_use_id: id,
         content: STREAMED.searchContent(step.search),
       });
-      if (step.reasoning === "signed") thinking(STREAMED.afterSearch(step.reasoningText), true);
+      if (STREAMED.thinksAfterSearch(step)) {
+        thinking(STREAMED.afterSearch(step.reasoningText), true);
+      }
     }
   }
   for (const call of step.calls) {
@@ -315,6 +372,35 @@ function openaiEvents(step: PlanStep, modelId: string, finish: boolean): SseEven
   return events;
 }
 
+/**
+ * An OpenAI Chat Completions stream for one step of text (OpenRouter's API, which the OpenRouter
+ * provider parses with its chunk schema): the text in one delta, then the finish reason and the
+ * usage, then `[DONE]`. Only the switched wake streams it, and its one step answers with text.
+ */
+function chatCompletionSse(step: PlanStep, modelId: string): string {
+  if (step.reasoning !== "none" || step.calls.length > 0 || step.text == null) {
+    throw new Error(`a Chat Completions stream streams one step of text, not ${step.key}`);
+  }
+  const chunk = (choice: Record<string, unknown>, usage?: Record<string, number>) => ({
+    id: `gen_${step.key}`,
+    model: modelId,
+    object: "chat.completion.chunk",
+    created: 1,
+    choices: [{ index: 0, ...choice }],
+    ...(usage != null ? { usage } : {}),
+  });
+  return [
+    chunk({ delta: { role: "assistant", content: step.text }, finish_reason: null }),
+    chunk(
+      { delta: {}, finish_reason: "stop" },
+      { prompt_tokens: 10, completion_tokens: 3, total_tokens: 13 }
+    ),
+  ]
+    .map((event) => `data: ${JSON.stringify(event)}\n\n`)
+    .concat("data: [DONE]\n\n")
+    .join("");
+}
+
 const EVENTS: Record<Wire, typeof anthropicEvents> = {
   anthropic: anthropicEvents,
   openai: openaiEvents,
@@ -350,9 +436,9 @@ interface Scripted {
   hung(): Promise<void>;
 }
 
-function createScripted(plan: Plan): Scripted {
+function createScripted(plan: Plan, route: Route = routeOf(plan)): Scripted {
   const { wire } = plan;
-  const { modelId } = modelOf(plan);
+  const { modelId, client } = route;
   const bodies: unknown[] = [];
   let queue: ScriptEntry[] = [];
   let onHung: () => void = () => undefined;
@@ -390,22 +476,34 @@ function createScripted(plan: Plan): Scripted {
       }
       case "step":
         return Promise.resolve(
-          stream(entry.step.recorded ? RECORDED_SSE : sse(EVENTS[wire](entry.step, modelId, true)))
+          stream(
+            client === "openrouter"
+              ? chatCompletionSse(entry.step, modelId)
+              : entry.step.recorded
+                ? RECORDED_SSE
+                : sse(EVENTS[wire](entry.step, modelId, true))
+          )
         );
     }
   }) as unknown as typeof fetch;
   const provider =
-    wire === "anthropic"
-      ? createAnthropic({
+    client === "openrouter"
+      ? createOpenRouter({
           apiKey: "test-key",
-          baseURL: "http://scripted.invalid/v1",
-          fetch: wrapFetchWithAnthropicCacheControl(baseFetch, "1h"),
-        })(modelId)
-      : createOpenAI({
-          apiKey: "test-key",
-          baseURL: "http://scripted.invalid/v1",
+          baseURL: "http://scripted.invalid/api/v1",
           fetch: baseFetch,
-        }).responses(modelId);
+        }).chat(modelId)
+      : client === "anthropic"
+        ? createAnthropic({
+            apiKey: "test-key",
+            baseURL: "http://scripted.invalid/v1",
+            fetch: wrapFetchWithAnthropicCacheControl(baseFetch, "1h"),
+          })(modelId)
+        : createOpenAI({
+            apiKey: "test-key",
+            baseURL: "http://scripted.invalid/v1",
+            fetch: baseFetch,
+          }).responses(modelId);
   return {
     // As providerModelFactory wraps every model: a tool input nested past the bound is rejected
     // before the SDK parses it.
@@ -582,6 +680,12 @@ function buildTools(wire: Wire, registry: ToolCallDisplayRegistry): Record<strin
   if (wire === "anthropic")
     tools.web_search = anthropic.tools.webSearch_20250305({ maxUses: 1000 });
   return tools;
+}
+
+/** The tools turnToolNames names for the turn (ChatHistory.toolsChange). */
+function toolsOf(tools: Record<string, Tool>, turn: PlanTurn): Record<string, Tool> {
+  const names = turnToolNames(turn);
+  return Object.fromEntries(Object.entries(tools).filter(([name]) => names.has(name)));
 }
 
 /** Lookalike tags in tool output, built from parts (Xum's tools display reserved tags rewritten). */
@@ -881,6 +985,25 @@ const CORRUPT: Record<CorruptRow, () => Record<string, unknown>> = {
     metadata: { timestamp: 1 },
     parts: [],
   }),
+  "an MCP Apps context record of other shapes": () => ({
+    id: "corrupt-app-context",
+    role: "user",
+    metadata: {
+      timestamp: 1,
+      mcpAppContext: {
+        before: 7,
+        after: [
+          null,
+          "A block as a string.",
+          { text: 3, notes: 0 },
+          { text: "A count of the wrong type.", notes: "0" },
+          { text: "No count." },
+          { notes: 0 },
+        ],
+      },
+    },
+    parts: [{ type: "text", text: "A row whose MCP Apps context record has other shapes." }],
+  }),
 };
 
 /** Each message's tool blocks in order: `call <id>` for a tool call, `result <id>` for a result. */
@@ -918,10 +1041,38 @@ async function buildDirect(
   }
 }
 
+/**
+ * The direct build over rows that all leave the request (Plan.allRowsLeave), with turn 0's MCP
+ * Apps context, then its records written as turnRequestBuilder writes them after every build.
+ * The rows are not in chat.jsonl. What L5 reads: the request's messages, and each rewrite of
+ * chat.jsonl its records made (recordWriter).
+ */
+async function buildLeaving(
+  run: ChatRun,
+  turn: PlanTurn,
+  tools: Record<string, Tool>
+): Promise<void> {
+  const rows = LEAVING_ROWS.map((row, index) => writtenRow(row, `leaving-${index}`, 1));
+  const writes: RecordWrite[] = [];
+  try {
+    const payload = await buildPayload(run.plan, turn, rows, tools);
+    const writer = recordWriter(run.session.historyService, writes, { count: 0 }, false);
+    await recordRequestRows(writer, WORKSPACE_ID, payload);
+    run.observe("leaving: rebuild", data(payload.messages));
+    run.observe("leaving: record writes", writes);
+  } catch (error) {
+    run.observe("leaving: build threw", String(error));
+  }
+}
+
 /** Writes one row as its writer does (ROW_KINDS). */
 async function appendRow(session: Session, row: PlanRow): Promise<void> {
   const id = `row-${session.nextSequence}`;
-  const timestamp = 1_000 + session.nextSequence;
+  await append(session, writtenRow(row, id, 1_000 + session.nextSequence));
+}
+
+/** One row as its writer writes it (ROW_KINDS). */
+function writtenRow(row: PlanRow, id: string, timestamp: number): MuxMessage {
   const rows: Record<PlanRow["kind"], () => MuxMessage> = {
     warning: () =>
       createMuxMessage(id, "user", row.text, {
@@ -949,7 +1100,7 @@ async function appendRow(session: Session, row: PlanRow): Promise<void> {
       createContextBudgetRejectedMessage(createMuxMessage(id, "user", row.text, { timestamp })),
     late: () => createMuxMessage(id, "user", row.text, { timestamp }),
   };
-  await append(session, rows[row.kind]());
+  return rows[row.kind]();
 }
 
 async function readHistory(historyService: HistoryService): Promise<MuxMessage[]> {
@@ -969,7 +1120,64 @@ function continueRecords(rows: readonly MuxMessage[]): RowRecord[] {
       row.parts.length === 1 &&
       row.parts[0].type === "text" &&
       row.parts[0].text === CONTINUE_SENTINEL,
+    partial: row.role === "assistant" && row.metadata?.partial === true,
   }));
+}
+
+/**
+ * The HistoryService a request's records write through (recordRequestRows's own parameter type,
+ * which it hands recordSentContinue): each rewrite of chat.jsonl it makes goes to `writes`, with
+ * whether its row recorded continueSent already and whether the write changes it in more than
+ * that, read from chat.jsonl just before the write, and each read of its newest rows counts in
+ * `reads`. With `fail`, the request's first write fails as HistoryService fails one: it returns
+ * the error and writes nothing.
+ */
+function recordWriter(
+  history: HistoryService,
+  writes: RecordWrite[],
+  reads: { count: number },
+  fail: boolean
+): Pick<HistoryService, "getLastMessages" | "updateHistory"> {
+  return {
+    getLastMessages: (workspaceId, n) => {
+      reads.count++;
+      return history.getLastMessages(workspaceId, n);
+    },
+    updateHistory: async (workspaceId, message) => {
+      const stored = (await readHistory(history)).find((row) => row.id === message.id);
+      writes.push({
+        id: message.id,
+        recorded: stored?.metadata?.continueSent === true,
+        adds: stored == null || recordsOf(stored) !== recordsOf(message),
+      });
+      if (fail && writes.length === 1) return Err(FAILED_WRITE_ERROR);
+      return history.updateHistory(workspaceId, message);
+    },
+  };
+}
+
+/** A row as JSON with sorted keys, without its continueSent: what else a record write changes. */
+function recordsOf(row: MuxMessage): string {
+  const { continueSent: _continueSent, ...metadata } = row.metadata ?? {};
+  return JSON.stringify({ ...row, metadata }, (_key, value: unknown) =>
+    value != null && typeof value === "object" && !Array.isArray(value)
+      ? Object.fromEntries(Object.entries(value).sort(([a], [b]) => a.localeCompare(b)))
+      : value
+  );
+}
+
+/** The warnings the log feed (what the Output tab shows) receives while `run` runs. */
+async function warningsDuring(run: () => Promise<void>): Promise<string[]> {
+  const warnings: string[] = [];
+  const feed = subscribeLogFeed((event) => {
+    if (event.type === "append" && event.entry.level === "warn") warnings.push(event.entry.message);
+  });
+  try {
+    await run();
+  } finally {
+    feed.unsubscribe();
+  }
+  return warnings;
 }
 
 /**
@@ -1006,7 +1214,7 @@ async function buildPayload(
   tools: Record<string, Tool>,
   turnUserRowId?: string
 ) {
-  const { modelString } = modelOf(plan);
+  const { modelString, routeProvider, providerForMessages } = routeOf(plan, turn);
   const planText = turn.agent === "exec" ? planFile(plan, turn.index) : null;
   return assemblePromptPayload({
     history,
@@ -1014,8 +1222,8 @@ async function buildPayload(
     volatileSystemSuffixLength: 0,
     tools,
     modelString,
-    routeProvider: plan.wire,
-    providerForMessages: plan.wire,
+    routeProvider,
+    providerForMessages,
     effectiveThinkingLevel: turn.thinking ? "high" : "off",
     effectiveAgentId: turn.agent,
     toolNamesForSentinel: NOTE_TOOLS,
@@ -1105,7 +1313,7 @@ export async function driveChat(
     running: null,
     observe,
   };
-  const tools = hangingTools(buildTools(plan.wire, registry), () => run.running);
+  const allTools = hangingTools(buildTools(plan.wire, registry), () => run.running);
   onTurnEngineEvent(streamManager, "stream-delta", (event) =>
     run.waiter?.({ type: "stream-delta", delta: event.delta })
   );
@@ -1123,47 +1331,79 @@ export async function driveChat(
     if (plan.legacy != null) await appendLegacy(session, plan, plan.legacy);
     if (plan.deepRow != null) await appendDeepRow(session, plan, plan.deepRow);
     for (const turn of plan.turns) {
-      const label = `turn ${turn.index}`;
-      for (const row of turn.before) await appendRow(session, row);
-      const turnUserRowId = turn.user != null ? await appendUser(session, turn.user) : undefined;
-      await session.historyService.commitPartial(WORKSPACE_ID);
-      let history = await readHistory(session.historyService);
-      if (await appendContinueAfterReply(session, history)) {
-        history = await readHistory(session.historyService);
-      }
-      if (turn.index === 0 && plan.corrupt.length > 0) await buildDirect(run, turn, history, tools);
-      let payload: Awaited<ReturnType<typeof buildPayload>>;
-      try {
-        payload = await buildPayload(plan, turn, history, tools, turnUserRowId);
-        const reloaded = await buildPayload(
-          plan,
-          turn,
-          await readHistory(session.reload()),
-          tools,
-          turnUserRowId
-        );
-        observe(`${label}: rebuild`, data(payload.messages));
-        observe(`${label}: reload`, data(reloaded.messages));
-        // What turnRequestBuilder writes once the request is built, before the turn's empty row:
-        // the newest row the request sends records its agent switch note, its new MCP Apps
-        // context block and a [CONTINUE] this request ends with after it, in one write. It is
-        // part of building the request, so a throw from it is a build that threw.
-        await recordRequestRows(session.historyService, WORKSPACE_ID, payload);
-      } catch (error) {
-        observe(`${label}: build threw`, String(error));
-        return;
-      }
-      // What D1 reads: the newest row the request sends, and chat.jsonl's rows once the
-      // request's records are written, before it goes out.
-      observe(`${label}: request ends after`, payload.providerRequestMessages.at(-1)?.id ?? null);
-      observe(`${label}: rows`, continueRecords(await readHistory(session.historyService)));
-      // Written after the request read history, before its assistant row.
-      for (const row of turn.late) await appendRow(session, row);
-      await runTurn(run, turn, payload, history);
+      const tools = plan.toolsChange ? toolsOf(allTools, turn) : allTools;
+      if (!(await driveTurn(run, turn, tools))) return;
+    }
+    if (plan.switched != null) {
+      // The user switches the chat's model: its next request goes to OpenAI Responses, with that
+      // client's tools (no Anthropic server tool).
+      run.plan = { ...plan, wire: "openai" };
+      run.scripted = createScripted(run.plan, routeOf(run.plan, plan.switched));
+      const switchedTools = hangingTools(buildTools("openai", registry), () => run.running);
+      await driveTurn(run, plan.switched, switchedTools);
     }
   } finally {
     await session.cleanup();
   }
+}
+
+/** Writes a turn's rows, rebuilds its request and runs it; false when the build threw. */
+async function driveTurn(run: ChatRun, turn: PlanTurn, tools: Record<string, Tool>) {
+  const { plan, session, observe } = run;
+  const label = `turn ${turn.index}`;
+  for (const row of turn.before) await appendRow(session, row);
+  const turnUserRowId = turn.user != null ? await appendUser(session, turn.user) : undefined;
+  await session.historyService.commitPartial(WORKSPACE_ID);
+  let history = await readHistory(session.historyService);
+  if (await appendContinueAfterReply(session, history)) {
+    history = await readHistory(session.historyService);
+  }
+  if (turn.index === 0 && plan.corrupt.length > 0) await buildDirect(run, turn, history, tools);
+  if (turn.index === 0 && plan.allRowsLeave) await buildLeaving(run, turn, tools);
+  let payload: Awaited<ReturnType<typeof buildPayload>>;
+  const writes: RecordWrite[] = [];
+  const reads = { count: 0 };
+  let warnings: string[] = [];
+  try {
+    payload = await buildPayload(plan, turn, history, tools, turnUserRowId);
+    const reloaded = await buildPayload(
+      plan,
+      turn,
+      await readHistory(session.reload()),
+      tools,
+      turnUserRowId
+    );
+    observe(`${label}: rebuild`, data(payload.messages));
+    observe(`${label}: reload`, data(reloaded.messages));
+    // What turnRequestBuilder writes once the request is built, before the turn's empty row:
+    // the newest row the request sends records its agent switch note, its new MCP Apps
+    // context block and a [CONTINUE] this request ends with after it, in one write. It is
+    // part of building the request, so a throw from it is a build that threw.
+    warnings = await warningsDuring(() =>
+      recordRequestRows(
+        recordWriter(session.historyService, writes, reads, plan.failWrite === turn.index),
+        WORKSPACE_ID,
+        payload
+      )
+    );
+  } catch (error) {
+    observe(`${label}: build threw`, String(error));
+    return false;
+  }
+  // What D1 reads: the newest row the request sends, and chat.jsonl's rows once the
+  // request's records are written, before it goes out. What the record writes law reads:
+  // each rewrite of chat.jsonl the request's records made; the record reads law, how often
+  // they read its newest rows; the failed-write law, the warnings the log feed received
+  // meanwhile.
+  observe(`${label}: request ends after`, payload.providerRequestMessages.at(-1)?.id ?? null);
+  observe(`${label}: rows`, continueRecords(await readHistory(session.historyService)));
+  observe(`${label}: record writes`, writes);
+  observe(`${label}: record reads`, reads.count);
+  observe(`${label}: record warnings`, warnings);
+  // Written after the request read history, before its assistant row.
+  for (const row of turn.late) await appendRow(session, row);
+  await runTurn(run, turn, payload, history);
+  return true;
 }
 
 async function runTurn(
@@ -1174,7 +1414,7 @@ async function runTurn(
 ): Promise<void> {
   const { plan, session, scripted, streamManager, observe } = run;
   const label = `turn ${turn.index}`;
-  const { modelString } = modelOf(plan);
+  const { modelString } = routeOf(plan, turn);
   const requestHistorySequence = Math.max(
     -1,
     ...history.map((row) => row.metadata?.historySequence ?? -1)
@@ -1278,7 +1518,15 @@ async function runTurn(
       ? turn.thinking
         ? { anthropic: { thinking: { type: "adaptive" as const } } }
         : {}
-      : buildProviderOptions(modelString, thinkingLevel, history, undefined, {}, WORKSPACE_ID);
+      : buildProviderOptions(
+          modelString,
+          thinkingLevel,
+          history,
+          undefined,
+          // As Settings passes the Zero Data Retention setting (providers.jsonc openai.store).
+          plan.store ? {} : { openai: { store: false } },
+          WORKSPACE_ID
+        );
   const started = await streamManager.startStream({
     workspaceId: WORKSPACE_ID,
     messageId,
@@ -1346,4 +1594,18 @@ export async function replayChat(
     drives.set(key, drive);
   }
   for (const observation of await drive) observe(observation.checkpoint, observation.value);
+}
+
+/**
+ * The failed-write law's drive: the chat with the record write its plan fails, then the same chat
+ * with every write working, whose observations carry the prefix `working: `.
+ */
+export async function replayFailedWrite(
+  plan: Plan,
+  observe: (checkpoint: string, value: unknown) => void
+): Promise<void> {
+  await replayChat(plan, observe);
+  await replayChat({ ...plan, failWrite: null }, (checkpoint, value) =>
+    observe(`working: ${checkpoint}`, value)
+  );
 }

@@ -19,7 +19,9 @@ import { CacheTtlSchema, ServiceTierSchema } from "@/common/config/schemas/provi
  * blocks thinking or reasoning from lower tiers. Configured speed (serviceTier;
  * Fast is "priority") counts in tiers 3 and 5 only for delegated runs (profile
  * "subagent"). Interactive runs skip it there, so their speed stays a per-chat
- * choice. Invalid persisted/config
+ * choice: the composer seeds a new chat from the agent's `chatServiceTier`, and
+ * runs the composer never sees (auto-resume, peer sends) keep the speed the
+ * workspace saved. Invalid persisted/config
  * candidates fall through with a diagnostic (self-healing); invalid explicit
  * values throw so callers surface an error instead of silently running a
  * fallback model. No I/O, no logging.
@@ -80,8 +82,8 @@ interface Candidate {
 
 /**
  * What an agent's base Settings entry contributes to a run. Its speed applies to delegated runs
- * only: Settings offers Fast only on sub-agent cards, and an interactive chat's speed stays its
- * own choice.
+ * only: an interactive chat's speed stays its own choice, which the composer seeds from the
+ * entry's `chatServiceTier` (workspaceModeAi.ts resolveConfiguredAiDefaults).
  */
 function configEntryLayerValues(
   entry: AgentAiDefaultsEntry,

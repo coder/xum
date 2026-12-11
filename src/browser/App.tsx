@@ -734,7 +734,7 @@ function AppInner() {
             message:
               getFastModeUnavailableReason(model, providersConfig) === "model"
                 ? `Fast mode is not available for ${model}: this model has no fast mode.`
-                : `Fast mode is not available for ${model} on its current provider route, for example through a gateway or a custom base URL.`,
+                : `Fast mode is not available for ${model} on its current provider route, for example through a gateway or with Anthropic beta features disabled.`,
           })
         );
         return;

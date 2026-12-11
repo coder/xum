@@ -2314,11 +2314,20 @@ export class HistoryService {
     if (next > floor) {
       const sessionDir = this.getSessionDir(workspaceId);
       await this.files.ensurePrivateDir(sessionDir);
-      await this.files.writeFileAtomic(
-        path.join(sessionDir, HISTORY_SEQUENCE_FLOOR_FILE_NAME),
-        JSON.stringify({ next }),
-        { mode: 0o600 }
-      );
+      const floorPath = path.join(sessionDir, HISTORY_SEQUENCE_FLOOR_FILE_NAME);
+      // readHistorySequenceFloor reads only a regular file at the floor path, so the floor is
+      // renamed into place: a link there is replaced instead of written through (writeFileAtomic
+      // writes a link's target), and an empty directory there is removed first. Neither held a
+      // floor, so nothing is lost.
+      const staged = `${floorPath}.${randomUUID()}.tmp`;
+      try {
+        await this.files.writeFileAtomic(staged, JSON.stringify({ next }), { mode: 0o600 });
+        await this.files.promises.rmdir(floorPath).catch(() => undefined);
+        await this.files.promises.rename(staged, floorPath);
+        await this.files.fsyncParentDirectory(floorPath);
+      } finally {
+        await this.files.promises.rm(staged, { force: true });
+      }
     }
     return next;
   }
@@ -2365,7 +2374,8 @@ export class HistoryService {
   /**
    * Newest sequenced row in the sealed archive, or -1 when none. Scans the
    * archive tail until a sequenced row is found instead of parsing the whole
-   * file (archived appends are sequence-ordered).
+   * file: rotation reserves the sequences it seals in the floor file
+   * (rotateSealedHistoryUnlocked), so a row sealed ahead of an older one stays counted.
    */
   private async getArchiveTailMaxSequence(workspaceId: string): Promise<number> {
     let archiveMax = -1;
@@ -2990,6 +3000,11 @@ export class HistoryService {
       .filter((row) => row.fingerprint === undefined || !verifiedCopies.has(row.fingerprint))
       .map((row) => row.line);
 
+    // The archive's newest sequence is read from its tail, so a sealed row newer than the last
+    // one (a hand edit, a stale partial) stops witnessing its sequence once it leaves chat.jsonl.
+    // Reserve the sealed rows' sequences while chat.jsonl still holds them, before the archive
+    // changes, as every path that removes rows does.
+    await this.reserveRemovedHistorySequencesUnderWriteLock(workspaceId, []);
     if (linesToArchive.length > 0) {
       // Append + fsync BEFORE rewriting chat.jsonl: a crash must never lose
       // sealed rows, only (at worst) duplicate them, which the dedupe above heals.

@@ -134,6 +134,26 @@ describe("historySequence floor", () => {
     expect(await nextSequence(restart())).toBe(3);
   });
 
+  // readHistorySequenceFloor opens the floor with O_NOFOLLOW, so a floor written through a link
+  // would reserve nothing, and the write would change a file outside the session.
+  test("a removal replaces a link at the floor path instead of writing through it", async () => {
+    await seed();
+    const target = path.join(store.config.sessionsDir, "elsewhere.json");
+    await fs.writeFile(target, "keep");
+    await fs.symlink(target, floorPath());
+    expect((await restart().truncateHistory(ws, 1.0)).success).toBe(true);
+    expect(await fs.readFile(target, "utf8")).toBe("keep");
+    expect((await fs.lstat(floorPath())).isSymbolicLink()).toBe(false);
+    expect(await nextSequence(restart())).toBe(3);
+  });
+
+  test("a removal replaces an empty directory at the floor path", async () => {
+    await seed();
+    await fs.mkdir(floorPath());
+    expect((await restart().truncateHistory(ws, 1.0)).success).toBe(true);
+    expect(await nextSequence(restart())).toBe(3);
+  });
+
   test("workspace rename carries the floor to the new id", async () => {
     await seed();
     expect((await store.historyService.truncateHistory(ws, 1.0)).success).toBe(true);

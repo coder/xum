@@ -112,6 +112,7 @@ const DECISION = "Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-05";
 const DECISION_2 = "Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-06";
 const DECISION_3 = "Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-08";
 const DECISION_4 = "Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-09";
+const DECISION_5 = "Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-10";
 const MESSAGES_DOC = "https://platform.claude.com/docs/en/api/messages";
 const TOOL_CALLS_DOC =
   "https://platform.claude.com/docs/en/agents-and-tools/tool-use/handle-tool-calls";
@@ -1129,9 +1130,10 @@ const requestRows = (plan: Plan, replay?: Replay): KeptRow[] =>
 
 /**
  * The rows the stage sends, before manual thinking moves a block: on Anthropic user rows that meet
- * are merged, and on OpenAI each stays its own input item. Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-09: on OpenAI Responses, a user row
- * that meets an earlier one goes out as its own user input item (the prefix holds; two rows stay
- * two). Anthropic keeps the separate-block-in-one-message shape.
+ * become separate blocks of one user message (decision 5), and on OpenAI each stays its own input
+ * item. Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-09: on OpenAI Responses, a user
+ * row that meets an earlier one goes out as its own user input item (the prefix holds; two rows
+ * stay two). Anthropic keeps the separate-block-in-one-message shape.
  */
 const sentRows = (plan: Plan): KeptRow[] =>
   isOpenAI(plan.config) ? requestRows(plan) : mergeUserRows(requestRows(plan));
@@ -2870,8 +2872,8 @@ oracleProperty({
   law: {
     statement:
       "For every history, on every wire other than Anthropic Messages and OpenAI Responses, user rows that meet once the stage drops what stood between them go out as one user message, each row's parts in order: on a wire whose SDK sends each part of a user message as its own block (Google), each part stays its own block; on a wire whose SDK runs text parts together or sends a lone text part as a string (DeepSeek, an OpenAI-compatible chat API such as GitHub Copilot's or a custom provider's), where the earlier row ends in text and the next starts with text, the two texts are joined with \"\\n\".",
-    authority: `${DECISION_3}: user rows that meet become separate text blocks of one user message, so the earlier block keeps its bytes. ${DECISION}: every user text stays, whole and in order (L4), and the consecutive-role merges stay (P-DQ6 B), joined with "\\n" where text meets text (the merge before decision 5). Verifier finding F3, from the request bodies the SDKs build (observed): DeepSeek and Ollama send a user message's text parts as one string with nothing between them, and the OpenAI-compatible chat SDKs send a lone text part as a string, so separate blocks would run the rows' texts together there, or turn string content into an array that a server taking only strings rejects; there the joined text keeps the earlier row's text a prefix. Google, xAI and Bedrock send each part as its own block, so the separate blocks keep the earlier row's blocks there.`,
-    limits: `Whitespace-only user text is kept as written (${DECISION}, P-DQ5 A). The stage handles no reasoning on these wires (decision P-DQ4), so every thinking block and reasoning-only message stays there and keeps the user rows around it apart. Only the user messages are judged on these wires; the other laws are judged on the Anthropic and OpenAI configs. Of the wires production lists, only Google (blocks), DeepSeek and GitHub Copilot (joined) are driven here, with one custom OpenAI-compatible provider (joined).`,
+    authority: `${DECISION_3}: user rows that meet become separate text blocks of one user message, so the earlier block keeps its bytes. ${DECISION}: every user text stays, whole and in order (L4), and the consecutive-role merges stay (P-DQ6 B), joined with "\\n" where text meets text (the merge before decision 5). ${DECISION_5} (F3, Option A): user rows that meet join with "\\n" only on wires that flatten user text or send a string (DeepSeek, Ollama, Copilot, custom providers); separate blocks everywhere else (class 5). From the request bodies the SDKs build (observed): DeepSeek and Ollama send a user message's text parts as one string with nothing between them, and the OpenAI-compatible chat SDKs send a lone text part as a string, so separate blocks would run the rows' texts together there, or turn string content into an array that a server taking only strings rejects; there the joined text keeps the earlier row's text a prefix. Google, xAI and Bedrock send each part as its own block, so the separate blocks keep the earlier row's blocks there.`,
+    limits: `Whitespace-only user text is kept as written (${DECISION}, P-DQ5 A). The stage handles no reasoning on these wires (decision P-DQ4), so every thinking block and reasoning-only message stays there and keeps the user rows around it apart. Only the user messages are judged on these wires; the other laws are judged on the Anthropic and OpenAI configs. Of the wires production lists, only Google (blocks), DeepSeek and GitHub Copilot (joined) are driven here, with one custom OpenAI-compatible provider (joined). A custom openai-responses provider and an OpenAI wire on Chat Completions go by the name "openai" and take its separate input items (assumed, not observed: only OpenAI's own Responses API was checked live).`,
   },
   histories: histories([
     "user text rows that meet",

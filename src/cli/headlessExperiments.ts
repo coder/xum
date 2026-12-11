@@ -15,6 +15,7 @@ import { TelemetryService } from "@/node/services/telemetryService";
 const HEADLESS_EXPERIMENT_IDS: readonly ExperimentId[] = [
   EXPERIMENT_IDS.PROGRAMMATIC_TOOL_CALLING,
   EXPERIMENT_IDS.RLM,
+  EXPERIMENT_IDS.BASH_ONLY,
 ];
 
 export function collectHeadlessExperiments(

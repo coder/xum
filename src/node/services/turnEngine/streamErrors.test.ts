@@ -7,6 +7,7 @@ import {
   categorizeStructuredError,
   describeProviderStreamError,
   EmptyStreamOutputError,
+  FAST_MODE_REJECTED_HINT,
   getContextBudgetStreamError,
   getSelfClassifiedStreamError,
   ModelRefusalError,
@@ -407,6 +408,56 @@ describe("describeProviderStreamError", () => {
     });
     expect(accessProgram).toEndWith(" OpenAI: Nope.");
     expect(accessProgram).not.toContain(OPENAI_RESPONSES_BASE_URL_HINT);
+  });
+
+  // Xum sends Fast mode to any Anthropic endpoint and lets it answer (anthropicFastMode.ts), so
+  // a rejection of a Fast request must point at the switch that fixes it.
+  test("points a rejected Fast request at turning Fast mode off", () => {
+    const rejected = (statusCode: number, speed?: string) =>
+      new APICallError({
+        message: "rejected",
+        url: "https://llm-proxy.example.com/anthropic/v1/messages",
+        requestBodyValues: { model: "claude-opus-5-5", ...(speed ? { speed } : {}) },
+        statusCode,
+        responseBody: "{}",
+      });
+    const described = (actualError: unknown, errorType: StreamErrorType = "request_rejected") =>
+      describeProviderStreamError({
+        ...base,
+        errorType,
+        actualError,
+        model: "anthropic:claude-opus-5-5",
+      });
+    expect(described(rejected(400, "fast"))).toBe(`raw\n\n${FAST_MODE_REJECTED_HINT}`);
+    expect(described(rejected(422, "fast"))).toContain(FAST_MODE_REJECTED_HINT);
+    // The AI SDK's own retries wrap the rejection.
+    expect(described(retryError([rejected(400, "fast")]))).toContain(FAST_MODE_REJECTED_HINT);
+    // A standard request, a rate limit (Fast mode has its own limits) and a bad key are
+    // not about the endpoint's Fast support.
+    expect(described(rejected(400))).toBe("raw");
+    expect(described(rejected(429, "fast"))).toBe("raw");
+    expect(described(rejected(401, "fast"))).toBe("raw");
+    // A generic untyped rejection (a proxy's 4xx) may be the endpoint refusing Fast mode.
+    expect(described(rejected(400, "fast"), "api")).toContain(FAST_MODE_REJECTED_HINT);
+    // A rejection already classified by its real cause is not about Fast mode: turning it off
+    // would not help.
+    for (const errorType of ["context_exceeded", "model_not_found", "quota"] as const) {
+      expect(described(rejected(400, "fast"), errorType)).not.toContain(FAST_MODE_REJECTED_HINT);
+    }
+    // The Claude API names Fast mode when it is the cause, so its other rejections (an empty
+    // text block, a bad tool schema) do not point at Fast mode.
+    const firstParty = (message: string) =>
+      new APICallError({
+        message,
+        url: "https://api.anthropic.com/v1/messages",
+        requestBodyValues: { model: "claude-opus-4-7", speed: "fast" },
+        statusCode: 400,
+        responseBody: "{}",
+      });
+    expect(described(firstParty("text content blocks must be non-empty"))).toBe("raw");
+    expect(described(firstParty("Fast mode is not supported for this model"))).toContain(
+      FAST_MODE_REJECTED_HINT
+    );
   });
 
   test("rewrites an overload only on Anthropic models", () => {

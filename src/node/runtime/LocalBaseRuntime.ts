@@ -18,6 +18,7 @@ import type {
   WorkspaceForkResult,
   InitLogger,
   EnsureReadyResult,
+  LocalChildProcess,
   ReadFileOptions,
   RuntimeLocation,
 } from "./Runtime";
@@ -220,6 +221,21 @@ export function localRuntimeTempRoot(): string {
 export function getLocalProcessEvidence(pid: number | undefined): HolderEvidence | undefined {
   if (pid === undefined) return undefined;
   return { pid, identity: { ...getSelfIdentity(), birth: linuxBirth(pid) } };
+}
+
+/**
+ * The evidence of an exec's child, which records the signal that ended it. Its exit listener is
+ * added before exec's own, so the signal is set when exitCode resolves. A plain field, not a
+ * getter: the evidence outlives the exec, and a closure over the exec would keep it alive.
+ */
+function trackLocalChild(childProcess: ChildProcess): LocalChildProcess | undefined {
+  const evidence: LocalChildProcess | undefined = getLocalProcessEvidence(childProcess.pid);
+  if (evidence != null) {
+    childProcess.once("exit", (_code, signal) => {
+      evidence.exitSignal = signal;
+    });
+  }
+  return evidence;
 }
 
 function throwIfAbortedBeforeExec(signal: AbortSignal | undefined): void {
@@ -458,7 +474,11 @@ export abstract class LocalBaseRuntime implements Runtime {
     const script = `${agentCgroupEnrollmentLineForProject(this.agentCgroupProjectPath())}${nonInteractivePrelude}\n${pathEnvPrelude}\n${command}`;
 
     const callerEnv = options.env ?? {};
-    const { env: mergedEnv, path: effectivePath } = localExecEnv(callerEnv, options.hostEnv);
+    const { env: mergedEnv, path: effectivePath } = localExecEnv(
+      callerEnv,
+      options.hostEnv,
+      options.unsetHostEnv
+    );
     const childEnv = optOut.env({
       ...mergedEnv,
       ...NON_INTERACTIVE_ENV_VARS,
@@ -499,7 +519,7 @@ export abstract class LocalBaseRuntime implements Runtime {
         })
     );
 
-    const localProcess = getLocalProcessEvidence(childProcess.pid);
+    const localProcess = trackLocalChild(childProcess);
 
     // Wrap in DisposableProcess for automatic cleanup
     const disposable = new DisposableProcess(childProcess);

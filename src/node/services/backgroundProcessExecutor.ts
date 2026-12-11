@@ -19,6 +19,7 @@ import type {
   BackgroundOutputRead,
   ExecOptions,
   ExecStream,
+  LocalChildProcess,
   OutputReadOptions,
 } from "@/node/runtime/Runtime";
 import { constants } from "fs";
@@ -153,8 +154,16 @@ export const BG_OUTPUT_SUBDIR = "mux-bashes";
 /** Output filename for combined stdout/stderr */
 const OUTPUT_FILENAME = "output.log";
 
+/** The file that receives a background process's combined output, in its output directory. */
+export function backgroundOutputLogPath(outputDir: string): string {
+  return `${outputDir}/${OUTPUT_FILENAME}`;
+}
+
 /** Exit code filename */
 const EXIT_CODE_FILENAME = "exit_code";
+
+/** The empty file the wrapper's TERM traps create (buildWrapperScript): a signal ended it. */
+const EXIT_SIGNAL_FILENAME = "exit_signal";
 
 /** Per-process spawn-record filenames that survive an app crash (see localBgWorkspaceDir). */
 export const BG_META_FILENAME = "meta.json";
@@ -200,12 +209,13 @@ function computeOutputPaths(
   bgOutputDir: string,
   workspaceId: string,
   processId: string
-): { outputDir: string; outputPath: string; exitCodePath: string } {
+): { outputDir: string; outputPath: string; exitCodePath: string; exitSignalPath: string } {
   const outputDir = `${bgOutputDir}/${workspaceId}/${processId}`;
   return {
     outputDir,
-    outputPath: `${outputDir}/${OUTPUT_FILENAME}`,
+    outputPath: backgroundOutputLogPath(outputDir),
     exitCodePath: `${outputDir}/${EXIT_CODE_FILENAME}`,
+    exitSignalPath: `${outputDir}/${EXIT_SIGNAL_FILENAME}`,
   };
 }
 
@@ -230,6 +240,10 @@ export interface SpawnOptions {
   recordDirClaimed?: boolean;
   /** "off" only for a bash call the user approved to run outside the macOS agent sandbox. */
   sandbox?: "off";
+  /** Extra paths the sandbox opens for reads (ExecOptions.sandboxReadPaths). */
+  sandboxReadPaths?: string[];
+  /** Host variables the process must not inherit (ExecOptions.unsetHostEnv). */
+  unsetHostEnv?: readonly string[];
 }
 
 /**
@@ -292,7 +306,7 @@ export async function spawnProcess(
   const quotePath = quotePathForShell;
 
   // Compute output paths (unified output.log instead of separate stdout/stderr)
-  const { outputDir, outputPath, exitCodePath } = computeOutputPaths(
+  const { outputDir, outputPath, exitCodePath, exitSignalPath } = computeOutputPaths(
     bgOutputDir,
     options.workspaceId,
     options.processId
@@ -340,11 +354,11 @@ export async function spawnProcess(
     // restart can reuse a previous session's directory. A stale exit_code from that prior
     // process would be trusted as proof that the NEW process exited — both by getExitCode()
     // and by crash-orphan archive gating — so it must be gone before the wrapper's trap owns
-    // the file again.
+    // the file again. A stale exit_signal would likewise withhold the new process's exit wake.
     // In the sandbox (see recordWriter), so a link a command put in place of a record folder
     // cannot make Xum create a folder where it points.
     const prepared = await writeRecord(
-      `mkdir -p ${quotePath(outputDir)} && rm -f ${quotePath(exitCodePath)}`
+      `mkdir -p ${quotePath(outputDir)} && rm -f ${quotePath(exitCodePath)} ${quotePath(exitSignalPath)}`
     );
     if (prepared.exitCode !== 0) {
       await removeOutputDirBestEffort();
@@ -374,6 +388,7 @@ export async function spawnProcess(
 
   const wrapperScript = buildWrapperScript({
     exitCodePath,
+    exitSignalPath,
     cwd: options.cwd,
     cwdEnvVar: BACKGROUND_CWD_ENV,
     env: wrapperExports(runtime, wrapperEnv),
@@ -398,6 +413,8 @@ export async function spawnProcess(
       pathEnv: { ...options.pathEnv, [BACKGROUND_CWD_ENV]: options.cwd },
       // The command starts in FALLBACK_CWD and cd's into the workspace, which the sandbox opens.
       sandboxRoots: backgroundSandboxRoots(options),
+      sandboxReadPaths: options.sandboxReadPaths,
+      unsetHostEnv: options.unsetHostEnv,
       sandbox: options.sandbox,
       keepSandboxNetwork: (release) => (releaseSandboxNetwork = release),
     });
@@ -440,9 +457,10 @@ export async function spawnProcess(
     const probe: SpawnRecordProbe = spawnRecordsAreHostLocal(runtime)
       ? new LocalFsSpawnRecordProbe(
           await realRecordPath(tempDir, outputPath),
-          await realRecordPath(tempDir, exitCodePath)
+          await realRecordPath(tempDir, exitCodePath),
+          await realRecordPath(tempDir, exitSignalPath)
         )
-      : new ShellSpawnRecordProbe(runtime, outputPath, exitCodePath, quotePath);
+      : new ShellSpawnRecordProbe(runtime, outputPath, exitCodePath, exitSignalPath, quotePath);
     const handle = new RuntimeBackgroundHandle(
       runtime,
       pid,
@@ -497,6 +515,8 @@ interface SpawnRecordProbe {
   ): Promise<BackgroundOutputRead>;
   /** Raw exit marker contents; "" when the marker does not exist yet (process still running). */
   readExitCodeMarker(): Promise<string>;
+  /** Whether exit_signal exists, as any file type: the wrapper got SIGTERM. */
+  hasExitSignalMarker(): Promise<boolean>;
 }
 
 /** Bytes a bounded read loads past its limit, to finish a UTF-8 character cut there. */
@@ -623,7 +643,8 @@ async function readStreamBytes(stream: ReadableStream<Uint8Array>): Promise<Buff
 class LocalFsSpawnRecordProbe implements SpawnRecordProbe {
   constructor(
     private readonly outputPath: string,
-    private readonly exitCodePath: string
+    private readonly exitCodePath: string,
+    private readonly exitSignalPath: string
   ) {}
 
   outputFileSize(): Promise<number> {
@@ -651,6 +672,16 @@ class LocalFsSpawnRecordProbe implements SpawnRecordProbe {
     }
     return readRecordFile(this.exitCodePath);
   }
+
+  async hasExitSignalMarker(): Promise<boolean> {
+    try {
+      await fs.lstat(this.exitSignalPath);
+      return true;
+    } catch (error) {
+      if (isErrnoWithCode(error, "ENOENT")) return false;
+      throw error;
+    }
+  }
 }
 
 /** What the remote read prints on stderr when tail fails (see readOutputFrom). */
@@ -669,6 +700,7 @@ class ShellSpawnRecordProbe implements SpawnRecordProbe {
     private readonly runtime: Runtime,
     private readonly outputPath: string,
     private readonly exitCodePath: string,
+    private readonly exitSignalPath: string,
     private readonly quotePath: (p: string) => string
   ) {}
 
@@ -745,6 +777,20 @@ class ShellSpawnRecordProbe implements SpawnRecordProbe {
     this.assertProbeSucceeded("getExitCode", result.exitCode);
     return result.stdout;
   }
+
+  async hasExitSignalMarker(): Promise<boolean> {
+    const exitSignalPath = this.quotePath(this.exitSignalPath);
+    // Exit 0 when the marker exists (-L: a dangling link too), 1 when it does not; anything else
+    // is a failed probe.
+    const result = await execBuffered(
+      this.runtime,
+      `[ -e ${exitSignalPath} ] || [ -L ${exitSignalPath} ]`,
+      { cwd: FALLBACK_CWD, timeout: 10, ...XUM_INTERNAL }
+    );
+    if (result.exitCode === 1) return false;
+    this.assertProbeSucceeded("exitedBySignal", result.exitCode);
+    return true;
+  }
 }
 
 /**
@@ -809,6 +855,16 @@ class RuntimeBackgroundHandle implements BackgroundHandle {
 
   getExitCodeForMonitor(): Promise<BackgroundMonitorProbeResult<number | null>> {
     return this.probeForMonitor(() => this.getExitCodeStrict());
+  }
+
+  /** Reads the marker the wrapper's TERM traps create; a failed read is no evidence. */
+  async exitedBySignal(): Promise<boolean> {
+    try {
+      return await this.probe.hasExitSignalMarker();
+    } catch (error) {
+      log.debug(`RuntimeBackgroundHandle.exitedBySignal: Error: ${errorMsg(error)}`);
+      return false;
+    }
   }
 
   /**
@@ -921,8 +977,11 @@ export interface MigrateOptions {
   processId: string;
   /** Original script being executed */
   script: string;
-  /** Output already captured while running in foreground */
-  existingOutput: string[];
+  /**
+   * Output already captured while running in foreground, written before the stream. Absent: the
+   * file holds only the stream, which replays the output from its start.
+   */
+  existingOutput?: string[];
   /** Human-readable name for the process */
   displayName?: string;
   /** Kills the running process tree (the foreground exec's abort); see MigratedBackgroundHandle.terminate */
@@ -979,7 +1038,7 @@ export async function migrateToBackground(
     // Write existing output to unified output.log
     await writeRecordFile(
       await realRecordPath(path.dirname(bgOutputDir), outputPath),
-      options.existingOutput.join("\n") + "\n"
+      options.existingOutput == null ? "" : options.existingOutput.join("\n") + "\n"
     );
 
     // Create handle that will continue writing to file
@@ -1031,7 +1090,8 @@ function settleFailedMigration(exitCode: Promise<number>, realOutputDir: string)
  * Both stdout and stderr are written to a unified output.log file.
  */
 class MigratedBackgroundHandle implements BackgroundHandle {
-  readonly localProcess?: HolderEvidence;
+  // The exec's own evidence object: its exitSignal is set when the command exits.
+  readonly localProcess?: LocalChildProcess;
   private exitCodeValue: number | null = null;
   private consuming = false;
   private outputFd: fs.FileHandle | null = null;
@@ -1156,6 +1216,11 @@ class MigratedBackgroundHandle implements BackgroundHandle {
 
   getExitCode(): Promise<number | null> {
     return Promise.resolve(this.exitCodeValue);
+  }
+
+  /** A local exec reports a signal death as exit code 0 and the signal on its evidence. */
+  exitedBySignal(): Promise<boolean> {
+    return Promise.resolve(this.localProcess?.exitSignal != null);
   }
 
   async terminate(): Promise<void> {

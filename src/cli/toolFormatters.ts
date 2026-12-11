@@ -10,8 +10,8 @@ import { formatDuration } from "../common/utils/formatDuration";
 import { formatBytes } from "@/common/utils/formatBytes";
 import chalk from "chalk";
 import type { ToolCallStartEvent, ToolCallEndEvent } from "@/common/types/stream";
+import { bashInput, bashStartsInBackground } from "@/common/utils/tools/bashInput";
 import type {
-  BashToolArgs,
   BashToolResult,
   FileReadToolArgs,
   FileReadToolResult,
@@ -134,10 +134,10 @@ function formatFileReadStart(_toolName: string, args: unknown): string | null {
 }
 
 function formatBashStart(_toolName: string, args: unknown): string | null {
-  const bashArgs = args as BashToolArgs;
+  const bashArgs = bashInput(args);
   if (!bashArgs?.script) return null;
 
-  const bg = bashArgs.run_in_background ? chalk.dim(" [background]") : "";
+  const bg = bashStartsInBackground(bashArgs) ? chalk.dim(" [background]") : "";
   const timeout = bashArgs.timeout_secs ? chalk.dim(` timeout:${bashArgs.timeout_secs}s`) : "";
 
   return `🔧 ${formatCommand(bashArgs.script)}${bg}${timeout}`;

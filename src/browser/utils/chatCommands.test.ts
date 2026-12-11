@@ -635,12 +635,20 @@ describe("processSlashCommand speed toggles", () => {
   );
 
   test("turns an inherited provider Fast default off for this chat only", async () => {
-    const { run, setProviderConfig } = setup("anthropic:claude-opus-5-5");
-    config.anthropic.speed = "fast";
+    const { run, setProviderConfig } = setup("xai:grok-4.7");
+    config.xai.serviceTier = "priority";
     expectDisposition((await run("/fast")).result, "consume");
     expect(getWorkspaceAiSelection("test-ws").serviceTier).toBe("default");
-    expect(config.anthropic.speed).toBe("fast");
+    expect(config.xai.serviceTier).toBe("priority");
     expect(setProviderConfig).not.toHaveBeenCalled();
+  });
+
+  // Anthropic has no provider default any more, so a provider-wide speed is not inherited.
+  test("ignores a provider-wide Anthropic speed: the first /fast turns Fast on", async () => {
+    const { run } = setup("anthropic:claude-opus-5-5");
+    config.anthropic.speed = "fast";
+    expectDisposition((await run("/fast")).result, "consume");
+    expect(getWorkspaceAiSelection("test-ws").serviceTier).toBe("priority");
   });
 
   test.each([

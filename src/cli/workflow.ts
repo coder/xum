@@ -277,7 +277,11 @@ async function disposeWorkflowResources(input: {
       { name: "agentSandbox.dispose", run: () => input.agentSandbox.dispose() },
       // Last: release the Effect runtime that owns the core graph; never rejects.
       ...(services
-        ? [{ name: "appRuntime.dispose", run: () => disposeAppRuntime(services.runtime.managed) }]
+        ? [
+            // After the processes end, so none keeps the bridge into teardown.
+            { name: "xumToolBridge.stop", run: () => services.xumToolBridge.stop() },
+            { name: "appRuntime.dispose", run: () => disposeAppRuntime(services.runtime.managed) },
+          ]
         : []),
     ],
     (stepName, error) => {

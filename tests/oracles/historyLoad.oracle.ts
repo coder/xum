@@ -83,8 +83,8 @@
  * between two appends, an oversized boundary, an oversized malformed one and one that is no
  * JSON, an oversized row among the unreadable lines after a garbage floor (the provider scan
  * never parses it), a newline at a scan chunk's first byte, both reset floors, a garbage-only
- * file, a boundary with malformed parts, a BOM-wrapped replay copy and an archive torn at its end
- * into every campaign. The driver runs real HistoryServices on a temporary root, through a
+ * file, a boundary with malformed parts, a BOM-wrapped replay copy, an archive torn at its end
+ * and a load whose rotation seals the newest sequence ahead of an older one into every campaign. The driver runs real HistoryServices on a temporary root, through a
  * SessionFiles that counts open handles and SessionLocks that refuse a lock already held, and
  * records every read, every append's result and each file's lines.
  *
@@ -211,8 +211,9 @@ const NON_JSON_WRAPS = new Set([
 /**
  * Written sequences. "in order" and "out of order" give a safe sequence; the others count for
  * nothing. An "out of order" row in chat.jsonl holds a sequence above every later row's (a hand
- * edit or a stale partial); in the archive it is in order (a limit: the archive's newest sequence
- * is read from its tail, and rotation copies rows in order).
+ * edit or a stale partial); in the archive the grammar writes it is in order (a limit: the
+ * archive's newest sequence is read from its tail). Rotation may still seal an out-of-order row
+ * into the archive ("rotation at load seals an out-of-order sequence").
  */
 const SEQUENCES = [
   "in order",
@@ -2439,6 +2440,23 @@ const archiveSequenceBehindTail = (plan: FilePlan): boolean => {
 const rotatesAtLoad = (plan: FilePlan): boolean =>
   (plan.chat ?? []).findLastIndex((line) => line.kind === "boundary") > 0;
 
+/**
+ * Rotation at load seals an out-of-order sequence: the newest sequence leaves chat.jsonl for the
+ * archive ahead of an older one, so the archive's tail no longer holds its newest sequence.
+ */
+const sealsOutOfOrder = (plan: FilePlan): boolean => {
+  const chat = plan.chat ?? [];
+  return (
+    rotatesAtLoad(plan) &&
+    outOfOrder(
+      chat.slice(
+        0,
+        chat.findLastIndex((line) => line.kind === "boundary")
+      )
+    )
+  );
+};
+
 const opsReached = (plan: OpsPlan): string[] => {
   const appends = plan.ops.flatMap((op, index) => (op.kind === "append" ? [{ op, index }] : []));
   const consuming = appends.filter(({ op }) => consumes(op.sequence));
@@ -2492,6 +2510,7 @@ const opsReached = (plan: OpsPlan): string[] => {
     ...(appends.some(({ op }) => op.sequence === "stale") ? ["stale explicit sequence"] : []),
     ...(lines.length > 0 && !lines.some((line) => isRow(line.kind)) ? ["garbage-only file"] : []),
     ...(rotatesAtLoad(plan) ? ["rotation at load"] : []),
+    ...(sealsOutOfOrder(plan) ? ["rotation at load seals an out-of-order sequence"] : []),
     ...(removeIndex !== -1 &&
     appends.some(({ index }) => index < removeIndex) &&
     appends.some(({ index }) => index > removeIndex)
@@ -2522,6 +2541,7 @@ const OPS_MEASURED = [
   "stale explicit sequence",
   "garbage-only file",
   "rotation at load",
+  "rotation at load seals an out-of-order sequence",
   "append after an older build removed the newest row",
 ];
 const op = (
@@ -2543,6 +2563,27 @@ const withOps = <H extends OpsHistory>(generated: H, ...ops: OpHistory[]): H => 
   ...generated,
   ops,
 });
+/**
+ * chat.jsonl alone, its newest sequence first, then an older one and a boundary: the load's
+ * rotation seals the newest sequence ahead of the older one.
+ */
+const sealsNewestAhead = (
+  generated: OpsHistory,
+  floor: FloorForm,
+  ...ops: OpHistory[]
+): OpsHistory => ({
+  ...withOps(generated, ...ops),
+  archive: [],
+  noChat: false,
+  chat: [
+    line(MESSAGE, { sequence: SEQUENCES.indexOf("out of order") }),
+    line(MESSAGE, { role: ASSISTANT }),
+    line(COMPACTION_BOUNDARY),
+  ],
+  tornEnd: false,
+  floor: floorNamed(floor),
+  base: 0,
+});
 // ---------------------------------------------------------------------------------------------
 // "append round-trips"
 // ---------------------------------------------------------------------------------------------
@@ -2557,6 +2598,7 @@ const ROUND_TRIP_STATES = [
   "floor above the rows",
   "append past a floor file no build wrote",
   "append past a malformed floor",
+  "rotation at load seals an out-of-order sequence",
 ];
 
 oracleProperty({
@@ -2635,6 +2677,33 @@ oracleProperty({
           tornEnd: true,
         }),
       },
+      {
+        // The random seeds of #8525's second class: the load's rotation moves the newest sequence
+        // into the archive ahead of an older one, and the archive's tail holds the older one.
+        name: "the newest sequence sealed ahead of an older one, then stale appends around a restart",
+        enters: ["rotation at load seals an out-of-order sequence"],
+        build: (generated: OpsHistory): OpsHistory =>
+          sealsNewestAhead(
+            generated,
+            "absent",
+            op("append", 0, "stale"),
+            op("restart"),
+            op("append", appendNamed("assistant text"), "stale")
+          ),
+      },
+      // The same seal where the floor path holds no floor file: a link (a write through it
+      // reserves nothing) or a directory.
+      ...(
+        [
+          ["past a linked floor file", "a symlink"],
+          ["past a floor directory", "a directory"],
+        ] as const
+      ).map(([named, floor]) => ({
+        name: `the newest sequence sealed ahead of an older one ${named}, then a stale append`,
+        enters: ["rotation at load seals an out-of-order sequence"],
+        build: (generated: OpsHistory): OpsHistory =>
+          sealsNewestAhead(generated, floor, op("append", 0, "stale")),
+      })),
       {
         name: "legacy metadata and a deep payload appended",
         enters: ["normalized append"],
@@ -3353,6 +3422,9 @@ const rotationReached = (plan: RotationPlan): string[] => {
       ? ["archive torn at its end"]
       : []),
     ...(boundaryAppend ? ["boundary appended"] : []),
+    ...(boundaryAt > 0 && plan.floorName === "a directory"
+      ? ["rotation at load past a floor directory"]
+      : []),
   ];
 };
 const ROTATION_STATES = [
@@ -3365,6 +3437,7 @@ const ROTATION_STATES = [
   "rotation at a respelled boundary",
   "archive torn at its end",
   "boundary appended",
+  "rotation at load past a floor directory",
 ];
 
 oracleProperty({
@@ -3447,6 +3520,20 @@ oracleProperty({
             line(MESSAGE),
           ],
           tornEnd: false,
+          replay: 0,
+        }),
+      },
+      {
+        // Rotation reserves the sequences it seals in the floor file, which takes the place of an
+        // empty directory at its path rather than leaving the sealed rows in chat.jsonl.
+        name: "rows before a boundary past a floor directory",
+        enters: ["rotation at load", "rotation at load past a floor directory"],
+        build: (generated: RotationHistory): RotationHistory => ({
+          ...withOps(generated, op("append")),
+          noChat: false,
+          chat: [line(MESSAGE), line(MESSAGE, { role: ASSISTANT }), line(COMPACTION_BOUNDARY)],
+          tornEnd: false,
+          floor: floorNamed("a directory"),
           replay: 0,
         }),
       },

@@ -11,6 +11,8 @@ export const BASH_MONITOR_WAKE_HEADINGS = {
   exited: "A monitored background bash process finished.",
   failed: "A background bash monitor failed at runtime.",
   mixedRuntimeFailure: "Background bash monitor updates (including runtime monitor failures).",
+  // A wake of exit wakes only: their bash-only calls armed no monitor, so it names none.
+  processExited: "A background bash process exited.",
 } as const;
 
 export const BACKGROUND_WORK_WAKE_OPENINGS = {

@@ -3236,30 +3236,72 @@ describe("ProviderModelFactory Anthropic Fast mode", () => {
     new Headers(call.init.headers).get("anthropic-beta") ?? "";
 
   it("pins speed=fast and the beta header for supported direct models", async () => {
-    const call = await sendOnce({ speed: "fast" }, "anthropic:claude-opus-5-5");
+    const call = await sendOnce({}, "anthropic:claude-opus-5-5", "priority");
     expect(parseSentBody(call)).toMatchObject({ speed: "fast" });
     expect(betaHeader(call)).toContain("fast-mode-2026-02-01");
   });
 
   it.each([
-    ["unsupported model", { speed: "fast" }, "anthropic:claude-opus-4-7"],
+    ["unsupported model", {}, "anthropic:claude-opus-4-7", "priority"],
     // Anthropic removes Fast mode from Opus 4.8 on 2026-11-30 and then rejects it.
-    ["Opus 4.8", { speed: "fast" }, "anthropic:claude-opus-4-8"],
-    ["ZDR beta opt-out", { speed: "fast", disableBetaFeatures: true }, "anthropic:claude-opus-5-5"],
-    ["preference unset", {}, "anthropic:claude-opus-5-5"],
+    ["Opus 4.8", {}, "anthropic:claude-opus-4-8", "priority"],
+    ["ZDR beta opt-out", { disableBetaFeatures: true }, "anthropic:claude-opus-5-5", "priority"],
+    ["no pick", {}, "anthropic:claude-opus-5-5", undefined],
+    // The provider-wide default reached every endpoint and background call (titles, helpers),
+    // which an endpoint without Fast mode then rejected, so only a pick turns Fast on.
     [
-      "non-first-party base URL",
-      { speed: "fast", baseUrl: "https://llm-proxy.example.com/anthropic" },
+      "a provider-wide speed without a pick",
+      { speed: "fast" },
       "anthropic:claude-opus-5-5",
+      undefined,
     ],
-  ] as const)("omits speed for %s", async (_label, anthropicConfig, modelString) => {
-    const call = await sendOnce(anthropicConfig, modelString);
+  ] as const)("omits speed for %s", async (_label, anthropicConfig, modelString, chatTier) => {
+    const call = await sendOnce(anthropicConfig, modelString, chatTier);
     expect(parseSentBody(call)).not.toHaveProperty("speed");
     expect(betaHeader(call)).not.toContain("fast-mode-2026-02-01");
   });
 
+  // Which endpoints accept Fast mode keeps changing (Google Cloud and Foundry gained it after
+  // Xum first shipped it), so the endpoint answers for itself: an unsupported one rejects the
+  // request, and the response's usage.speed bills what actually ran.
+  it("sends speed to whatever endpoint the Anthropic base URL names", async () => {
+    const call = await sendOnce(
+      { baseUrl: "https://llm-proxy.example.com/anthropic" },
+      "anthropic:claude-opus-5-5",
+      "priority"
+    );
+    expect(call.url).toStartWith("https://llm-proxy.example.com/anthropic");
+    expect(parseSentBody(call)).toMatchObject({ speed: "fast" });
+    expect(betaHeader(call)).toContain("fast-mode-2026-02-01");
+  });
+
+  it("sends the chat's Fast pick through a custom anthropic-messages provider", async () => {
+    await withTempConfig(async (config, factory) => {
+      saveLocalVllmConfig(config, { providerType: "anthropic-messages", apiKey: "test-key" });
+      const { calls, fakeFetch } = createCapturingFetch();
+      const fetchSpy = spyOn(globalThis, "fetch").mockImplementation(fakeFetch);
+      try {
+        const send = async (modelId: string) => {
+          const result = await factory.createModel(`local-vllm:${modelId}`, {
+            openai: { serviceTier: "priority" },
+          });
+          if (!result.success) throw new Error(result.error.type);
+          await generateText({ model: result.data, prompt: "hello", maxRetries: 0 }).catch(
+            () => undefined
+          );
+        };
+        await send("claude-opus-5-5");
+        // A model with no Fast mode on any endpoint still never gets it.
+        await send("claude-haiku-4-5");
+        expect(calls.map((call) => parseSentBody(call).speed)).toEqual(["fast", undefined]);
+      } finally {
+        fetchSpy.mockRestore();
+      }
+    });
+  });
+
   // Speed is the chat's choice, like reasoning: it follows the chat across models.
-  it("lets the chat's speed pick override the provider preference", async () => {
+  it("follows the chat's speed pick, whatever the provider config holds", async () => {
     const fast = await sendOnce({}, "anthropic:claude-opus-5-5", "priority");
     expect(parseSentBody(fast)).toMatchObject({ speed: "fast" });
     expect(betaHeader(fast)).toContain("fast-mode-2026-02-01");
@@ -5148,6 +5190,37 @@ describe("ProviderModelFactory Coder", () => {
       expect(factory.resolveEffectiveModelString("anthropic:claude-opus-5-5")).toBe(
         "anthropic:claude-opus-5-5"
       );
+    });
+  });
+
+  it("sends the chat's Fast pick to every instance that speaks the Anthropic wire", async () => {
+    await withTempConfig(async (config, factory, oauth) => {
+      // The instance's upstream decides whether Fast mode works (a bedrock-typed one may reject
+      // it); Xum sends it wherever the request is Anthropic-shaped and lets the upstream answer.
+      saveCoderConfig(config, {
+        discoveredProviders: [
+          { name: "claude-direct", type: "anthropic" },
+          { name: "claude-aws", type: "bedrock" },
+          { name: "compat", type: "openai-compat" },
+        ],
+      });
+      oauth.coderOauthService = stubCoderOauthService();
+      const { calls, fakeFetch } = createCapturingFetch();
+      const fetchSpy = spyOn(globalThis, "fetch").mockImplementation(fakeFetch);
+      try {
+        for (const instance of ["claude-direct", "claude-aws", "compat"]) {
+          const result = await factory.createModel(`coder:${instance}/claude-opus-5-5`, {
+            openai: { serviceTier: "priority" },
+          });
+          if (!result.success) throw new Error(result.error.type);
+          await generateText({ model: result.data, prompt: "hello", maxRetries: 0 }).catch(
+            () => undefined
+          );
+        }
+        expect(calls.map((call) => parseSentBody(call).speed)).toEqual(["fast", "fast", undefined]);
+      } finally {
+        fetchSpy.mockRestore();
+      }
     });
   });
 

@@ -706,7 +706,9 @@ const joinUserTexts: JoinUserParts = (earlier, later) => {
  * - "joined": one message whose texts join with "\n" (joinUserTexts), for a wire whose SDK runs
  *   a user message's text parts together, or sends a lone text part as a string: separate blocks
  *   would run the texts together there, or turn string content into an array, which a server that
- *   takes only strings rejects (verifier finding F3).
+ *   takes only strings rejects. Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-10 (F3):
+ *   user rows that meet join with "\n" only on wires that flatten user text or send a string
+ *   (DeepSeek, Ollama, Copilot, custom providers); separate blocks everywhere else (class 5).
  */
 type UserMessagesThatMeet = "items" | "blocks" | "joined";
 
@@ -728,6 +730,10 @@ type UserMessagesThatMeet = "items" | "blocks" | "joined";
  */
 const USER_MESSAGES_THAT_MEET: Record<ProviderName, UserMessagesThatMeet> = {
   // The decision above; @ai-sdk/openai Responses sends each user message as its own item.
+  // Assumed, not observed: the other wires named "openai" take it too, a custom openai-responses
+  // provider (customProviderWireOrigin) and an OpenAI or Coder instance on Chat Completions
+  // (openaiWireFormat "chatCompletions"), so they send two user items or messages where main sent
+  // one; only OpenAI's own Responses API was checked live (the prefix read from the cache).
   openai: "items",
   // A text block per part.
   anthropic: "blocks",

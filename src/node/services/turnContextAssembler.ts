@@ -50,6 +50,7 @@ import type { WorkspaceMetadata } from "@/common/types/workspace";
 import type { ProvidersConfigMap } from "@/common/orpc/types";
 import type { OpenAIWireFormat } from "@/common/types/providerOptions";
 import { isValidProvider } from "@/common/constants/providers";
+import { MCP_APP_MODEL_CONTEXT_BUDGET_BYTES } from "@/common/utils/mcpApps";
 import { resolveRequestProviderOptionsNamespaceKey } from "@/common/utils/ai/providerOptions";
 import type { TaskSettings } from "@/common/types/tasks";
 import {
@@ -95,10 +96,12 @@ import {
   type FileToolSandboxGate,
 } from "@/node/services/agentSandbox/fileToolSandbox";
 import {
+  buildMemorySection,
   buildSystemMessageFromSources,
   loadWorkspaceInstructionSources,
   type InstructionHost,
   type BuiltSystemMessage,
+  type MemorySetting,
 } from "./systemMessage";
 import { getTokenizerForModel } from "@/node/utils/main/tokenizer";
 import { resolveModelForMetadata } from "@/common/utils/providers/modelEntries";
@@ -278,6 +281,12 @@ export interface PromptPayload {
    * describe this, not the live system message.
    */
   sentSystem: { message: string; volatileSuffixLength: number; rowsText: string };
+  /**
+   * The providerOptions namespace the messages were converted for
+   * (PrepareMessagesOptions.toolCallReplayNamespace). The stream records it, so a
+   * continuous-compaction prefix rebuilt for this request converts its rows the same way.
+   */
+  toolCallReplayNamespace: string;
 }
 
 export interface AssemblePromptPayloadOptions {
@@ -375,12 +384,15 @@ function requestContextBlock(id: string, text: string): MuxMessage {
   return createMuxMessage(`${id}-mcp-app-context`, "user", text);
 }
 
-/** The MCP Apps context records of a request's rows by row id, and the row whose record changed. */
+/** The MCP Apps context records of a request's rows by row id, and the live block it adds. */
 export interface PlacedRequestContext {
-  /** In history order. */
+  /** In history order, with only the blocks the request sends (withinContextBudget). */
   records: Map<string, McpAppContextRecord>;
-  /** The row whose record this request changes, with the block it adds, for the caller to persist. */
-  changed?: { rowId: string; block: LiveBlock };
+  /**
+   * The block this request adds at its newest row (`history.at(-1)`), whose record it changes,
+   * for the caller to persist on that row.
+   */
+  added?: LiveBlock;
   /** The live block when no history row reaches the request: sent last, recorded nowhere. */
   alone?: MuxMessage;
 }
@@ -402,6 +414,14 @@ function withLiveBlock(record: McpAppContextRecord, block: LiveBlock): McpAppCon
     : { ...record, after: [...(record.after ?? []), block.after] };
 }
 
+/** The texts of a record's blocks, in the order a request sends them. */
+function recordTexts(record: McpAppContextRecord): string[] {
+  return [
+    ...(record.before === undefined ? [] : [record.before]),
+    ...(record.after ?? []).map((block) => block.text),
+  ];
+}
+
 /**
  * MCP Apps context blocks (decision 10 of tests/oracles/requestPrefixParity.oracle.ts). A block
  * stays where it was first sent: the row records it (MuxMetadata.mcpAppContext), and every later
@@ -410,7 +430,8 @@ function withLiveBlock(record: McpAppContextRecord, block: LiveBlock): McpAppCon
  * block an earlier request sent. A new message sends it before its new user row. A resume or a
  * retry (`resumesTurn`) sends it after everything the last request sent: after the row it
  * retries, after AgentSession's [CONTINUE] row, or after a partial reply and its [CONTINUE]
- * sentinel (contextAfterRows), and before the agent switch note the request sends there.
+ * sentinel (contextAfterRows), and before the agent switch note the request sends there. The
+ * blocks before one past the context budget leave the request (withinContextBudget).
  */
 export function placeRequestContext(
   history: MuxMessage[],
@@ -418,18 +439,52 @@ export function placeRequestContext(
   resumesTurn: boolean
 ): PlacedRequestContext {
   const records = new Map(history.map((row) => [row.id, recordedRequestContext(row)]));
-  if (context === undefined) return { records };
+  if (context === undefined) return { records: withinContextBudget(records) };
   const live = context.parts.map((part) => (part.type === "text" ? part.text : "")).join("");
-  const sent = [...records.values()]
-    .map((record) => record.after?.at(-1)?.text ?? record.before)
-    .findLast((text) => text !== undefined);
-  if (live === sent) return { records };
+  const sent = [...records.values()].flatMap(recordTexts).at(-1);
+  if (live === sent) return { records: withinContextBudget(records) };
   const row = history.at(-1);
-  // Every row can leave the request (hidden or trimmed rows): then the block rides on none.
+  // Every row can leave the request (hidden or trimmed rows): then the block rides on none, and
+  // no row records a block either.
   if (row === undefined) return { records, alone: context };
   const block = liveBlock(row, live, resumesTurn);
   records.set(row.id, withLiveBlock(recordedRequestContext(row), block));
-  return { records, changed: { rowId: row.id, block } };
+  return { records: withinContextBudget(records), added: block };
+}
+
+/**
+ * `records` with only the blocks a request sends. A view that keeps changing would grow every
+ * request by a block per change, so a block whose run, the blocks before it since the newest block
+ * that started one, totals more than MCP_APP_MODEL_CONTEXT_BUDGET_BYTES starts a run of its own,
+ * and the request sends no block before it: one cache miss there, and every later request repeats
+ * it. The rule reads only the records, which keep every block, so every later request and a
+ * reload send the same blocks. Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-10
+ * (context cap, Option A): "For every request that adds an MCP Apps context block while the
+ * context blocks it would send before that block total more than 64 KB (the UTF-8 bytes of their
+ * texts, MCP_APP_MODEL_CONTEXT_MAX_VIEWS × MCP_APP_MODEL_CONTEXT_MAX_BYTES), the request sends
+ * none of those earlier blocks, and every later request starts with its bytes."
+ */
+function withinContextBudget(
+  records: Map<string, McpAppContextRecord>
+): Map<string, McpAppContextRecord> {
+  let first = 0;
+  let run = 0;
+  for (const [index, text] of [...records.values()].flatMap(recordTexts).entries()) {
+    if (run > MCP_APP_MODEL_CONTEXT_BUDGET_BYTES) [first, run] = [index, 0];
+    run += Buffer.byteLength(text, "utf8");
+  }
+  // The blocks in send order: each row's before block, then its after blocks.
+  let index = 0;
+  const sends = () => index++ >= first;
+  return new Map(
+    [...records].map(([rowId, record]) => [
+      rowId,
+      {
+        before: record.before !== undefined && sends() ? record.before : undefined,
+        after: (record.after ?? []).filter(sends),
+      },
+    ])
+  );
 }
 
 /**
@@ -474,12 +529,7 @@ function requestContextBlocks(
   // Sizing counts the blocks' texts, wherever they go.
   const { records, alone } = placeRequestContext(history, context, false);
   return [
-    ...[...records.values()]
-      .flatMap((record) => [
-        ...(record.before === undefined ? [] : [record.before]),
-        ...(record.after ?? []).map((block) => block.text),
-      ])
-      .map((text) => requestContextBlock("size", text)),
+    ...[...records.values()].flatMap(recordTexts).map((text) => requestContextBlock("size", text)),
     ...(alone === undefined ? [] : [alone]),
   ];
 }
@@ -676,7 +726,10 @@ export async function buildRequestMessages(
   // The send's own user row, when the request ends with it: it is new in this request, so a note
   // before it keeps the last request a prefix of this one, and the note and a new MCP Apps
   // context block both go at that row, so one write records both. Otherwise (a resume, or a row
-  // written after the send's) the note follows the newest row.
+  // written after the send's) the note follows the newest row. Decision by Thomas Kosiewski
+  // (GitHub ThomasK33), 2026-12-10 (J1): the agent switch note goes before the send's user row
+  // when the request ends with that row; otherwise it follows the newest row (one write records
+  // note and context block).
   const newestRowId = rows.at(-1)?.id;
   const userRow = newestRowId === options.turnUserRowId ? options.turnUserRowId : undefined;
   const pipeline: PrepareMessagesOptions = {
@@ -693,7 +746,7 @@ export async function buildRequestMessages(
     recordRow: recordRow(
       options.history.find((row) => row.id === newestRowId),
       requestAgentTransition(pipeline)?.record,
-      placedContext.changed?.block
+      placedContext.added
     ),
   };
 }
@@ -746,6 +799,7 @@ export async function assemblePromptPayload(
     options.requestContextMessage
   );
   const sections = planSystemSections(options, providerRequestMessages);
+  const toolCallReplayNamespace = requestProviderOptionsNamespace(options);
   const { messages, recordRow } = await buildRequestMessages(
     options,
     sections.tailPlan.messages,
@@ -755,13 +809,14 @@ export async function assemblePromptPayload(
       deferLoadingToolNames: options.tools
         ? collectDeferLoadingToolNames(options.tools)
         : options.deferLoadingToolNames,
-      toolCallReplayNamespace: requestProviderOptionsNamespace(options),
+      toolCallReplayNamespace,
     }
   );
   reportProviderMessages(options.workspaceId, options.providerForMessages, messages);
   return {
     providerRequestMessages,
     recordRow,
+    toolCallReplayNamespace,
     ...sendSystemSections(options, sections, messages),
   };
 }
@@ -1239,36 +1294,6 @@ function mergeAdditionalInstructions(
 }
 
 /**
- * Proactive-memory guidance (memory experiment). Modeled on Anthropic's
- * memory-tool system-prompt protocol and Claude Code's auto-memory
- * selectivity rules: memory should accumulate quietly during normal work and
- * stay high-signal — noise is the classic failure mode of agent memory.
- * Complements the static <memory> prelude section, which routes explicit
- * user "remember this" requests to AGENTS.md / code comments or the memory tool.
- */
-function buildMemoryGuidanceSection(writable = true): string {
-  if (!writable) {
-    return [
-      "<memory-tool-guidance>",
-      "Your access to shared memory scopes is read-only. Read relevant memories as evidence; do not create, update, or delete them.",
-      "When prior context could affect your answer or next action, skim the memory index and view relevant files not already in context.",
-      "</memory-tool-guidance>",
-    ].join("\n");
-  }
-  return [
-    "<memory-tool-guidance>",
-    "Your memory directory (memory tool) is your notebook; use it quietly during normal work, without announcing it or asking permission:",
-    "- When prior context could affect your answer or next action, skim the memory index (in the memory tool description) and `view` relevant files not already in context.",
-    "- Record durable lessons when you learn them: user corrections and confirmed judgment calls, hard-won debugging insights, environment quirks, facts not discoverable from the code. Skip one-off task details, anything obvious from the code or instruction files, and secrets.",
-    "- Update or delete memories that prove wrong or stale, extend an existing file rather than add a near-duplicate, and give new files a one-line frontmatter `description:`.",
-    // Static text (the system prompt is cached): it names the forms, never a concrete row id.
-    '- When a fact comes from a transcript, pass `sources` with the rows it came from (`self:<n>` for an `[id: n]` marker of this chat, `<workspace_id>:<item_id>` for a session_history scope "project" row), so later memory passes can check it against them.',
-    "- Explicit requests to remember something follow <memory>.",
-    "</memory-tool-guidance>",
-  ].join("\n");
-}
-
-/**
  * Token budget follows Codex: a fresh window injects nothing from the old one, so the agent keeps
  * its own checkpoint in the session scope and pulls detail back through session_history. Every
  * agent may write its session scope, so the text needs no read-only variant.
@@ -1294,12 +1319,23 @@ export function buildContextWindowSection(ids: ContextWindowIds): string {
   ].join("\n");
 }
 
-/** Remove only our generated guidance when late middleware filters tools; preserve its context additions. */
+function resolveMemorySetting(
+  memoryToolAvailable: boolean | undefined,
+  writable: boolean | undefined
+): MemorySetting {
+  if (memoryToolAvailable !== true) return "off";
+  return writable === false ? "read" : "readwrite";
+}
+
+/**
+ * Late middleware removed the memory tool: swap our memory section for its memory-off form and
+ * drop the checkpoint guidance, preserving the middleware's own context additions.
+ */
 export function removeMemoryGuidance(systemMessage: string, memoryToolAvailable: boolean): string {
   if (memoryToolAvailable) return systemMessage;
   let result = systemMessage;
-  for (const writable of [true, false]) {
-    result = result.replace(buildMemoryGuidanceSection(writable), "");
+  for (const setting of ["readwrite", "read"] as const) {
+    result = result.replace(buildMemorySection(setting), buildMemorySection("off"));
   }
   // The checkpoint lives in memory, so its guidance leaves with the memory tool.
   return result.replace(buildContextWindowGuidance(), "");
@@ -1462,15 +1498,11 @@ export async function buildStreamSystemContext(
   if (isSubagentWorkspace && subagentAppendPrompt) {
     agentSystemPromptSections.push(subagentAppendPrompt);
   }
-  if (opts.memoryToolAvailable) {
-    // The post-policy system-context rebuild strips this section when tool
-    // policy removes the memory tool.
-    agentSystemPromptSections.push(
-      buildMemoryGuidanceSection(opts.workspaceMemoryWritable ?? true)
-    );
-    if (opts.tokenBudgetEnabled === true) {
-      agentSystemPromptSections.push(buildContextWindowGuidance());
-    }
+  // The post-policy system-context rebuild passes memoryToolAvailable false when tool
+  // policy removes the memory tool.
+  const memory = resolveMemorySetting(opts.memoryToolAvailable, opts.workspaceMemoryWritable);
+  if (memory !== "off" && opts.tokenBudgetEnabled === true) {
+    agentSystemPromptSections.push(buildContextWindowGuidance());
   }
 
   const ancestorPlanContext = resolveAncestorPlanContext({
@@ -1506,6 +1538,7 @@ export async function buildStreamSystemContext(
       scratchDirSet: opts.scratchDirSet,
       agentInterfaceView: opts.agentInterfaceView,
       statusPageAgent: opts.statusPageAgent,
+      memory,
     }
   );
   const systemMessage = built.systemMessage;

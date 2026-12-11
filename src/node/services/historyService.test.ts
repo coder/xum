@@ -4220,14 +4220,15 @@ describe("HistoryService", () => {
       await appendNumberedMessages(service, wsId, 3); // seq 0..2
       await service.appendToHistory(wsId, boundaryMessage("boundary-1", 1)); // seq 3
 
-      // Simulate hand-deletion of the active file; archived sequences must not be reused.
+      // Simulate hand-deletion of the active file; archived sequences must not be reused, nor
+      // boundary-1's 3: the rotation it triggered reserved the next sequence in the floor file.
       await fs.rm(chatPath(wsId));
 
       const restarted = new HistoryService(config);
       const msg = createMuxMessage("new-msg", "user", "fresh");
       const appendResult = await restarted.appendToHistory(wsId, msg);
       expect(appendResult.success).toBe(true);
-      expect(msg.metadata?.historySequence).toBe(3);
+      expect(msg.metadata?.historySequence).toBe(4);
     });
 
     it("deduplicates rows when a crash replays the sealed prefix", async () => {
@@ -4499,7 +4500,8 @@ describe("HistoryService", () => {
 
       const msg = createMuxMessage("new-msg", "user", "fresh");
       await restarted.appendToHistory(newWsId, msg);
-      expect(msg.metadata?.historySequence).toBe(3);
+      // The floor file that boundary-1's rotation wrote moves with the session, so 3 stays retired.
+      expect(msg.metadata?.historySequence).toBe(4);
     });
 
     it("keeps the archive intact on a no-op percentage truncation", async () => {
@@ -4770,7 +4772,8 @@ describe("HistoryService", () => {
       const restarted = new HistoryService(config);
       const message = createMuxMessage("new-msg", "user", "fresh");
       expect((await restarted.appendToHistory(wsId, message)).success).toBe(true);
-      expect(message.metadata?.historySequence).toBe(0);
+      // boundary-1's rotation reserved 0..3 in the floor file, which the truncation leaves alone.
+      expect(message.metadata?.historySequence).toBe(4);
       expect((await collectFullHistory(restarted, wsId)).map((item) => item.id)).toEqual([
         "new-msg",
       ]);

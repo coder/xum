@@ -5,6 +5,7 @@ import {
 } from "@/common/constants/storage";
 import { capitalize } from "@/common/utils/capitalize";
 import { formatDuration } from "@/common/utils/formatDuration";
+import { bashIntent } from "@/common/utils/tools/bashInput";
 
 export type BashCollapsedSummary =
   | { kind: "command"; command: string }
@@ -31,13 +32,13 @@ const MAX_SANITIZE_PASSES = 2;
 export function buildBashCollapsedSummary(
   options: BuildBashCollapsedSummaryOptions
 ): BashCollapsedSummary {
-  const command = typeof options.args.script === "string" ? options.args.script : "";
+  const command = options.args.script;
   const mode = options.mode ?? DEFAULT_BASH_COLLAPSED_SUMMARY_MODE;
   if (mode === "command") {
     return { kind: "command", command };
   }
 
-  const displayIntent = sanitizeDisplayableModelIntent(options.args.model_intent, command);
+  const displayIntent = sanitizeDisplayableModelIntent(bashIntent(options.args), command);
   if (mode === "intent") {
     return {
       kind: "intent",
@@ -101,7 +102,7 @@ export function sanitizeDisplayableModelIntent(
 }
 
 function getIntentOnlyFallback(args: BashToolArgs, command: string): string {
-  const displayName = typeof args.display_name === "string" ? args.display_name.trim() : "";
+  const displayName = args.display_name.trim();
   if (displayName && normalizeForComparison(displayName) !== normalizeForComparison(command)) {
     return capitalize(displayName);
   }

@@ -1008,7 +1008,6 @@ export class StreamManager {
     const tools = info.request.tools ?? {};
     const deferLoadingToolNames = [...collectDeferLoadingToolNames(tools)];
     return {
-      requestProviderOptions: info.request.providerOptions,
       systemPrefix: requestSystemPrefix(info.request.messages),
       cacheEnabled: info.request.cacheEnabled ?? false,
       preparation: {
@@ -1020,6 +1019,7 @@ export class StreamManager {
         modelString: info.model,
         providerForMessages: info.metadataModel.split(":", 1)[0],
         anthropicCacheTtl: info.request.anthropicCacheTtl,
+        toolCallReplayNamespace: info.request.toolCallReplayNamespace,
         ...(deferLoadingToolNames.length > 0 ? { deferLoadingToolNames } : {}),
       },
     };

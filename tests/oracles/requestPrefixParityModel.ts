@@ -17,6 +17,13 @@ import { MAX_TOOL_PAYLOAD_JSON_DEPTH } from "@/constants/json";
 // ---------------------------------------------------------------------------------------------
 
 export type Wire = "anthropic" | "openai";
+/**
+ * The client the switched wake (Plan.switched) goes to: OpenAI Responses, or Claude through
+ * OpenRouter, an OpenAI Chat Completions client whose provider is the Anthropic wire and whose
+ * options namespace is `openrouter` (resolveRequestProviderOptionsNamespaceKey), so the provider
+ * and the namespace anthropicServerToolsForClient reads disagree.
+ */
+export type SwitchedClient = "openai" | "openrouter";
 
 /**
  * The tools a step calls, by what their result looks like (`image_like`: a result shaped like the
@@ -65,7 +72,11 @@ export const SEARCH_KINDS = {
   web_search_deferred: "deferred",
 } as const;
 type SearchToolKind = keyof typeof SEARCH_KINDS;
-export type SearchResult = (typeof SEARCH_KINDS)[SearchToolKind];
+/**
+ * What a step's native web search returned: SEARCH_KINDS', or `untitled`, the recorded results
+ * with a result whose title is null (ChatHistory.untitledSearch).
+ */
+export type SearchResult = (typeof SEARCH_KINDS)[SearchToolKind] | "untitled";
 const isSearchKind = (kind: ToolKind): kind is SearchToolKind => kind in SEARCH_KINDS;
 
 /** Assistant texts. Tags are built from parts: Xum's tools display reserved tags rewritten. */
@@ -99,6 +110,14 @@ export type Reasoning = "none" | "signed" | "unsigned" | "redacted";
  */
 export const ROW_KINDS = ["warning", "synthetic", "hidden", "rejected"] as const;
 export type RowKind = (typeof ROW_KINDS)[number];
+/**
+ * The rows of the direct build over rows that all leave the request (ChatHistory.allRowsLeave):
+ * a /workflow display-only row and a budget-rejected row, which no request sends.
+ */
+export const LEAVING_ROWS: readonly PlanRow[] = [
+  { kind: "hidden", text: "/workflow review", sequence: 0 },
+  { kind: "rejected", text: "A message over the context budget.", sequence: 1 },
+];
 const SENT_ROWS: Record<RowKind, boolean> = {
   warning: true,
   synthetic: true,
@@ -220,9 +239,10 @@ export interface ChatHistory {
   /** Rows no current writer writes, which only a direct build reads (CORRUPT_ROWS). */
   corrupt: CorruptRow[];
   /**
-   * The final wake turns thinking off after turns that thought (Anthropic): the chat runs on
-   * THINKING_OFF_MODEL, and its last rebuild strips every thinking block (thinkingTurnedOff).
-   * A reply of thinking alone then leaves no content (thinksAlone).
+   * The final wake turns thinking off after turns that thought. On Anthropic the chat runs on
+   * THINKING_OFF_MODEL, and its last rebuild strips every thinking block (thinkingTurnedOff); a
+   * reply of thinking alone then leaves no content (thinksAlone). OpenAI's gpt-5.6 offers off
+   * itself (getAvailableThinkingLevels, observed), and its rebuild keeps every reasoning item.
    */
   finalThinkingOff: boolean;
   /**
@@ -243,7 +263,59 @@ export interface ChatHistory {
    * (withSequentialExecution), so the calls after it never start.
    */
   callsBeforeStop: number;
+  /**
+   * With finalThinkingOff: thinking goes off one turn earlier, for the chat's last generated
+   * turn, and the final wake turns it back on (thinkingBackOnFrom).
+   */
+  thinkingBackOn: boolean;
+  /**
+   * OpenAI: the provider keeps no response (`store: false`, the Zero Data Retention setting
+   * muxProviderOptions.openai.store passes through), so the turn's requests send every earlier
+   * item inline, its reasoning with the encrypted content, instead of an `item_reference`.
+   */
+  store: boolean;
+  /**
+   * Each turn runs with only the tools it calls and the note's (NOTE_TOOLS), so the tool set
+   * changes between turns, as when MCP servers are turned on and off: earlier turns' calls stay
+   * in the history while their tools leave the request.
+   */
+  toolsChange: boolean;
+  /**
+   * The API answers each native web search that returns results (`web_search`) with a result
+   * whose title is null: Anthropic's response schema allows it, and a request that sends it back
+   * is a 400 (D3 widened, F2). Such a search runs beside a client call, so the step after it
+   * fails to build within the turn (PlanEnd `rejected`).
+   */
+  untitledSearch: boolean;
+  /**
+   * An Anthropic chat whose user switches to another client (switchTo) after the final wake: one
+   * more wake runs on that client (Plan.switched), and its first request is the first one another
+   * client gets of the chat's native web searches (L7).
+   */
+  switchClient: boolean;
+  /** The client the switched wake goes to (SwitchedClient). */
+  switchTo: SwitchedClient;
+  /**
+   * A second direct build before turn 0 (L5): over rows that all leave the request, a /workflow
+   * display-only row and a budget-rejected row, which current writers write, with turn 0's MCP
+   * Apps context. No history row reaches that request, so placeRequestContext sends the live
+   * block alone (PlacedRequestContext.alone), and recordRequestRows runs over a request with no
+   * row, as turnRequestBuilder runs it after every build.
+   */
+  allRowsLeave: boolean;
+  /** How large the chat's MCP Apps context texts are (appContextText). */
+  appContextSize: AppContextSize;
 }
+
+/**
+ * The size of a chat's MCP Apps context texts: a map zoom line, or a view's text padded so that
+ * the zoom 3 and zoom 4 texts together are exactly the context budget (CONTEXT_BUDGET_BYTES) or
+ * one byte more, so a third block meets a run of exactly the budget or just past it. A section
+ * holds up to MCP_APP_MODEL_CONTEXT_MAX_VIEWS views of MCP_APP_MODEL_CONTEXT_MAX_BYTES each, so
+ * a 32 KB section is two full views. The padding is multi-byte, so its UTF-8 bytes and its
+ * UTF-16 length differ.
+ */
+export type AppContextSize = "small" | "atBudget" | "overBudget";
 
 /**
  * Rows chat.jsonl can hold that no current writer writes: a hand edit's or an older build's,
@@ -253,9 +325,12 @@ export interface ChatHistory {
  * result that is missing or that mcpToModelOutput cannot read, tool inputs that are no object, a
  * removed image tool's result whose images and source are no records, reasoning replay data of
  * the wrong types, step boundaries out of order, a tool part in the `output-redacted` state,
- * which the part schema admits (DynamicToolPartRedactedSchema) and no current writer writes, and
- * an assistant row with nothing to send (no parts), which every writer puts after a user row:
- * placed before every other row, filterEmptyAssistantMessages drops it with no row before it.
+ * which the part schema admits (DynamicToolPartRedactedSchema) and no current writer writes, an
+ * assistant row with nothing to send (no parts), which every writer puts after a user row:
+ * placed before every other row, filterEmptyAssistantMessages drops it with no row before it,
+ * and a user row whose MCP Apps context record (MuxMetadata.mcpAppContext) holds blocks of other
+ * shapes (a null, a string, a text or count of the wrong type, a block without one of them),
+ * which recordedRequestContext reads from every row a request sends.
  */
 export const CORRUPT_ROWS = [
   "a user row without metadata",
@@ -268,6 +343,7 @@ export const CORRUPT_ROWS = [
   "step boundaries out of order",
   "a tool part with its output redacted",
   "an assistant row with nothing to send",
+  "an MCP Apps context record of other shapes",
 ] as const;
 export type CorruptRow = (typeof CORRUPT_ROWS)[number];
 
@@ -386,6 +462,37 @@ export const chatArb: fc.Arbitrary<ChatHistory> = fc.record({
   tooLarge: fc.constantFrom(false, false, false, false, true),
   stopInTools: fc.boolean(),
   callsBeforeStop: fc.constantFrom(0, 0, 1, 2),
+  thinkingBackOn: fc.constantFrom(false, false, true),
+  store: fc.constantFrom(true, true, true, false),
+  toolsChange: fc.constantFrom(false, false, false, true),
+  untitledSearch: fc.constantFrom(false, false, false, false, true),
+  switchClient: fc.constantFrom(
+    false,
+    false,
+    false,
+    false,
+    false,
+    false,
+    false,
+    false,
+    false,
+    true
+  ),
+  allRowsLeave: fc.constantFrom(
+    false,
+    false,
+    false,
+    false,
+    false,
+    false,
+    false,
+    false,
+    false,
+    true
+  ),
+  switchTo: fc.constantFrom<SwitchedClient>("openai", "openrouter"),
+  // Only chats with MCP Apps views read it.
+  appContextSize: fc.constantFrom<AppContextSize>("small", "small", "atBudget", "overBudget"),
 });
 
 // ---------------------------------------------------------------------------------------------
@@ -445,10 +552,16 @@ export interface PlanStep {
   recorded: boolean;
 }
 
+/**
+ * `rejected`: the request after a step whose search returned an untitled result never goes out.
+ * The AI SDK builds the next step from the response as streamed, which drops the null title, and
+ * its replay schema requires the key, so the build throws (AI_TypeValidationError, as on main).
+ */
 export type PlanEnd =
   | { kind: "answer" }
   | { kind: "stop" }
-  | { kind: "error"; status: 400 | 413 | 500 | 529 };
+  | { kind: "error"; status: 400 | 413 | 500 | 529 }
+  | { kind: "rejected" };
 
 /** A row the driver writes, with the historySequence HistoryService gives it. */
 export interface PlanRow {
@@ -460,7 +573,10 @@ export interface PlanRow {
 export interface PlanTurn {
   index: number;
   agent: Agent;
-  /** Whether its requests run with thinking on: the chat's level, or off (finalThinkingOff). */
+  /**
+   * Whether its requests run with thinking on: the chat's level, or off (finalThinkingOff, and
+   * thinkingBackOn for the last generated turn). Its steps stream reasoning only with it on.
+   */
   thinking: boolean;
   /**
    * Its rebuild drops every older tool attachment: AgentSession passes dropToolMedia from a 413
@@ -504,10 +620,28 @@ export interface Plan {
   legacy: PlanLegacy | null;
   /** The generated turns, then a final wake whose first request is the last rebuild. */
   turns: PlanTurn[];
+  /**
+   * After the final wake, a wake on another client (ChatHistory.switchClient), whose index
+   * follows the final wake's: the laws of one client's requests leave it out (L7 judges it).
+   */
+  switched: PlanTurn | null;
+  /** The client the switched wake goes to. */
+  switchedTo: SwitchedClient;
   /** The turn an older build wrote with deep tool payloads, after the legacy turn. */
   deepRow: PlanDeepRow | null;
   /** The rows the direct build reads before turn 0's history (CORRUPT_ROWS). */
   corrupt: CorruptRow[];
+  /** Whether the direct build over rows that all leave the request runs (ChatHistory.allRowsLeave). */
+  allRowsLeave: boolean;
+  /**
+   * The turn whose [CONTINUE] record write the driver fails, or null: only the failed-write
+   * law's histories (FailedWriteHistory) fail one.
+   */
+  failWrite: number | null;
+  /** OpenAI: whether the provider stores responses (ChatHistory.store). */
+  store: boolean;
+  /** Whether each turn runs with only the tools it calls (ChatHistory.toolsChange). */
+  toolsChange: boolean;
 }
 
 /**
@@ -656,6 +790,7 @@ export const DEEP_ROW = {
 /** The text of the recorded exchange's one text block (tests/fixtures/anthropic). */
 export const RECORDED_TEXT = "done";
 export const FINAL_WAKE = "[bash monitor] final wake.";
+export const SWITCHED_WAKE = "[bash monitor] wake on another model.";
 export const CONTINUE_SENTINEL = "[CONTINUE]";
 /**
  * The result text decision Q3 (round 4) names for a call a Stop left running
@@ -664,10 +799,17 @@ export const CONTINUE_SENTINEL = "[CONTINUE]";
 export const INTERRUPTED_TOOL_RESULT =
   "Interrupted before this tool call returned a result; it may have run in part.";
 
-function resolveStep(wire: Wire, thinking: boolean, step: StepHistory, key: string): PlanStep {
+function resolveStep(
+  history: ChatHistory,
+  thinking: boolean,
+  step: StepHistory,
+  key: string
+): PlanStep {
+  const { wire } = history;
   const anthropic = wire === "anthropic";
   const searchKind = anthropic ? step.calls.find(isSearchKind) : undefined;
-  const search = searchKind == null ? null : SEARCH_KINDS[searchKind];
+  const returned = searchKind == null ? null : SEARCH_KINDS[searchKind];
+  const search = returned === "results" && history.untitledSearch ? "untitled" : returned;
   const clientKinds = step.calls.map((kind) => (isSearchKind(kind) ? "bash" : kind));
   // A search alone still ends in a client call: a step without one would end the turn.
   const kinds =
@@ -750,10 +892,10 @@ export const sdkRetries = (end: PlanEnd): number =>
   end.kind === "error" && end.status >= 500 ? 2 : 0;
 
 /** The context a turn is built with: the turn before it's, unless a view changed it. */
-function contextFor(appContext: boolean, view: ViewChange, before: string | null): string | null {
-  if (!appContext || view === "close") return null;
+function contextFor(history: ChatHistory, view: ViewChange, before: string | null): string | null {
+  if (!history.appContext || view === "close") return null;
   if (view === "same") return before;
-  return appContextText(view === "zoom3" ? 3 : 4);
+  return appContextText(view === "zoom3" ? 3 : 4, history.appContextSize);
 }
 
 export function resolveChat(history: ChatHistory): Plan {
@@ -774,13 +916,46 @@ export function resolveChat(history: ChatHistory): Plan {
     text: ROW_TEXTS[kind],
     sequence: written++,
   });
-  let previous: TurnHistory | undefined;
+  let previous: { turn: TurnHistory; end: PlanEnd } | undefined;
   // A 413 ended a turn, and no turn completed since.
   let dropToolMedia = false;
+  // The turn whose requests run with thinking off: the final wake, or with thinkingBackOn the
+  // last generated turn, after which the final wake turns thinking back on.
+  const offTurn = !history.finalThinkingOff
+    ? -1
+    : history.turns.length - (history.thinkingBackOn ? 1 : 0);
+  const thinkingOf = (index: number) => thinking && index !== offTurn;
   for (const [index, turn] of history.turns.entries()) {
+    const on = thinkingOf(index);
     const start = startAfter(previous);
-    const appContext = contextFor(history.appContext, turn.view, turns.at(-1)?.appContext ?? null);
-    const end = turn.end === "error400" && history.tooLarge ? TOO_LARGE : END[turn.end];
+    const appContext = contextFor(history, turn.view, turns.at(-1)?.appContext ?? null);
+    // A deferred search's result opens the next step's response (docs: the API runs the search
+    // in the next request). The recorded exchange opens with no result, so that step streams
+    // its text in a scripted response instead.
+    const linked = [
+      ...turn.steps.map((step, k) => resolveStep(history, on, step, `t${index}s${k}`)),
+      finalStep(wire, on, turn.final, `t${index}s${turn.steps.length}`, `Answer ${index}.`),
+    ].map((step, k, all) =>
+      all[k - 1]?.search === "deferred"
+        ? { ...step, opensWith: all[k - 1].key, recorded: false }
+        : step
+    );
+    const toolSteps = linked.slice(0, -1);
+    const last = linked[linked.length - 1];
+    const planned = turn.end === "error400" && history.tooLarge ? TOO_LARGE : END[turn.end];
+    // The Stop comes while one of the last tool step's calls runs: that step is the partial.
+    const running = planned.kind === "stop" && history.stopInTools ? toolSteps.at(-1) : undefined;
+    const runs = running?.calls.filter((call) => REJECTED_INPUT_KINDS[call.kind] == null) ?? [];
+    const inTools = runs.length > 0 ? (running ?? null) : null;
+    // The request after a step whose search returned an untitled result fails to build, so the
+    // turn ends there, whatever came next, unless the Stop comes while that step's calls run.
+    const untitled = toolSteps.findIndex((step) => step.search === "untitled");
+    const rejected = untitled >= 0 && !(inTools != null && untitled === toolSteps.length - 1);
+    const end: PlanEnd = rejected ? { kind: "rejected" } : planned;
+    const steps = rejected ? toolSteps.slice(0, untitled + 1) : toolSteps;
+    const unanswered = rejected
+      ? []
+      : runs.slice(Math.min(history.callsBeforeStop, runs.length - 1)).map((call) => call.id);
     // A warning comes with Token Budget, and only a new message gets rows before it.
     const before =
       start === "message"
@@ -802,37 +977,22 @@ export function resolveChat(history: ChatHistory): Plan {
     if (start === "resume" && resumed != null && persistsContinue(resumed)) written++;
     const late = end.kind === "answer" ? Array.from({ length: turn.late }, () => row("late")) : [];
     written++;
-    // A deferred search's result opens the next step's response (docs: the API runs the search
-    // in the next request). The recorded exchange opens with no result, so that step streams
-    // its text in a scripted response instead.
-    const linked = [
-      ...turn.steps.map((step, k) => resolveStep(wire, thinking, step, `t${index}s${k}`)),
-      finalStep(wire, thinking, turn.final, `t${index}s${turn.steps.length}`, `Answer ${index}.`),
-    ].map((step, k, all) =>
-      all[k - 1]?.search === "deferred"
-        ? { ...step, opensWith: all[k - 1].key, recorded: false }
-        : step
-    );
-    const steps = linked.slice(0, -1);
-    const last = linked[linked.length - 1];
-    // The Stop comes while one of the last tool step's calls runs: that step is the partial.
-    const running = end.kind === "stop" && history.stopInTools ? steps.at(-1) : undefined;
-    const runs = running?.calls.filter((call) => REJECTED_INPUT_KINDS[call.kind] == null) ?? [];
-    const inTools = runs.length > 0 ? (running ?? null) : null;
-    const unanswered = runs
-      .slice(Math.min(history.callsBeforeStop, runs.length - 1))
-      .map((call) => call.id);
     turns.push({
       index,
       agent: turn.agent,
-      thinking,
+      thinking: on,
       dropToolMedia,
       appContext,
       start,
       before,
       user,
       late,
-      steps: end.kind === "answer" ? [...steps, last] : inTools ? steps.slice(0, -1) : steps,
+      steps:
+        end.kind === "answer"
+          ? [...steps, last]
+          : end.kind === "stop" && inTools
+            ? steps.slice(0, -1)
+            : steps,
       // A stopped final step streams a thinking block at most, then its text.
       partial: end.kind !== "stop" ? null : (inTools ?? stoppedStep(wire, turn, last)),
       unanswered,
@@ -840,18 +1000,17 @@ export function resolveChat(history: ChatHistory): Plan {
     });
     if (end.kind === "answer") dropToolMedia = false;
     else if (end.kind === "error" && end.status === 413) dropToolMedia = true;
-    previous = turn;
+    previous = { turn, end };
   }
   const index = turns.length;
   const start = startAfter(previous);
-  const thinkingOff = history.finalThinkingOff && wire === "anthropic";
   turns.push({
     index,
     // The final wake runs under the last turn's agent, so its rebuild repeats a switch turn's note.
     agent: turns[turns.length - 1].agent,
-    thinking: thinking && !thinkingOff,
+    thinking: thinkingOf(index),
     dropToolMedia,
-    appContext: contextFor(history.appContext, "same", turns.at(-1)?.appContext ?? null),
+    appContext: contextFor(history, "same", turns.at(-1)?.appContext ?? null),
     start,
     before: [],
     user: start === "resume" ? null : { text: FINAL_WAKE, image: false, sequence: written },
@@ -865,16 +1024,73 @@ export function resolveChat(history: ChatHistory): Plan {
     unanswered: [],
     end: { kind: "answer" },
   });
+  const wake = turns[index];
+  // The final wake answers, so the switched wake's user row comes after the wake's rows: its user
+  // row, or the [CONTINUE] row AgentSession writes for a resume (none after a partial row), then
+  // its reply.
+  const resumed = turns.at(-2);
+  const wakeRows = start === "resume" && resumed != null && !persistsContinue(resumed) ? 1 : 2;
+  const switched: PlanTurn | null =
+    history.switchClient && wire === "anthropic"
+      ? {
+          ...wake,
+          index: index + 1,
+          dropToolMedia: false,
+          start: "message",
+          user: {
+            text: SWITCHED_WAKE,
+            image: false,
+            sequence: written + wakeRows,
+          },
+          steps: [
+            finalStep(
+              "openai",
+              false,
+              { reasoning: "none", answer: "text" },
+              `t${index + 1}s0`,
+              "ok"
+            ),
+          ],
+        }
+      : null;
   return {
     wire,
     thinking,
     tagIds: history.tagIds,
     legacy,
     turns,
+    switched,
+    switchedTo: history.switchTo,
     deepRow,
     corrupt: history.corrupt,
+    allRowsLeave: history.allRowsLeave,
+    failWrite: null,
+    store: history.store,
+    toolsChange: history.toolsChange,
   };
 }
+
+/** The workspace every chat runs in. */
+export const WORKSPACE_ID = "parity-ws";
+/** The error the HistoryService double returns for the record write a history fails. */
+export const FAILED_WRITE_ERROR = "chat.jsonl write failed (the parity driver fails it)";
+
+/** A failed-write law's history: a chat, and the turn whose [CONTINUE] record write fails. */
+export interface FailedWriteHistory {
+  chat: ChatHistory;
+  failAt: number;
+}
+
+/** Any generated chat, with the record write of any of its turns failing, the final wake's too. */
+export const failedWriteArb: fc.Arbitrary<FailedWriteHistory> = fc.record({
+  chat: chatArb,
+  failAt: fc.integer({ min: 0, max: MAX_TURNS }),
+});
+
+export const resolveFailedWrite = (history: FailedWriteHistory): Plan => ({
+  ...resolveChat(history.chat),
+  failWrite: history.failAt,
+});
 
 /**
  * What a stopped step streamed before the Stop. On OpenAI an unsigned final reasoning is the
@@ -916,9 +1132,11 @@ export function holdsReplyRow(wire: Wire, thinking: boolean, turn: PlanTurn): bo
 
 /**
  * A step that replies with thinking alone: no call and no text the wire sends. A request with
- * thinking off drops its row (filterEmptyAssistantMessages keeps a row of reasoning alone only
- * for Anthropic with thinking on) or its message (keepSendableParts), so the rows around it meet
- * as after an empty reply (class 5; reading F8c Option A, pending the maintainer).
+ * thinking off drops its row (filterEmptyAssistantMessages keeps a row of reasoning alone only for
+ * Anthropic with thinking on) or its message (keepSendableParts), so the rows around it meet as
+ * after an empty reply (class 5). Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-10
+ * (F8c): a reply of which the thinking-off request sends nothing counts as an empty reply in that
+ * request; class 5 covers the rows that meet; no `[CONTINUE]` follows (the row is gone).
  */
 export function thinksAlone(step: PlanStep): boolean {
   return (
@@ -950,13 +1168,16 @@ function partialText(last: PlanStep): string | null {
   return `${last.text} (partial)`;
 }
 
-function startAfter(previous: TurnHistory | undefined): "message" | "resume" {
-  return previous?.next ?? "message";
+/** How the turn after `previous` starts: as the history says, and a message for the first turn. */
+function startAfter(
+  previous: { turn: TurnHistory; end: PlanEnd } | undefined
+): "message" | "resume" {
+  return previous?.turn.next ?? "message";
 }
 
-function triggerText(index: number, previous: TurnHistory | undefined): string {
+function triggerText(index: number, previous: { end: PlanEnd } | undefined): string {
   if (previous == null) return "Start the job.";
-  return previous.end === "answer"
+  return previous.end.kind === "answer"
     ? `[bash monitor] job ${index} finished.`
     : `User follow-up ${index}.`;
 }
@@ -1005,6 +1226,10 @@ const RECORDED_SEARCH = (() => {
     results: limitMalformedSearchResults(results),
   };
 })();
+/** The recorded results with the first one's title null, as the API can return it (untitledSearch). */
+const UNTITLED_RESULTS = RECORDED_SEARCH.results.map((result, index) =>
+  index === 0 ? { ...result, title: null } : result
+);
 
 export const STREAMED = {
   signature: (text: string) => `sig-${text}`,
@@ -1015,11 +1240,24 @@ export const STREAMED = {
   /** The recorded search's input, in the input_json_delta chunks the API streamed. */
   searchInputChunks: RECORDED_SEARCH.inputChunks,
   searchInput: RECORDED_SEARCH.input,
-  /** A search's result content: the recorded results, or the documented error object. */
+  /**
+   * A search's result content: the recorded results, the documented error object, or the
+   * recorded results with an untitled one.
+   */
   searchContent: (search: SearchResult): unknown =>
     search === "error"
       ? { type: "web_search_tool_result_error", error_code: "max_uses_exceeded" }
-      : RECORDED_SEARCH.results,
+      : search === "untitled"
+        ? UNTITLED_RESULTS
+        : RECORDED_SEARCH.results,
+  /**
+   * Whether a step thinks again after its search's result: a step that thought does, after a
+   * result the request replays natively. Not after an untitled one: StreamManager would then write
+   * the #5887 receipt (turnReplayOffAfterServerTool), and every later request would leave out the
+   * thinking of the rows up to that one, which the laws do not state (not generated).
+   */
+  thinksAfterSearch: (step: PlanStep): boolean =>
+    step.reasoning === "signed" && (step.search === "results" || step.search === "error"),
   reasoningItem: (key: string) => `rs_${key}`,
   messageItem: (key: string, suffix: "a" | "b") => `msg_${key}_${suffix}`,
   textAfter: "After the calls.",
@@ -1040,9 +1278,22 @@ export const STREAMED = {
 /** The one-pixel PNG a user row and the image tools carry. */
 export const ONE_PIXEL_PNG =
   "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==";
-/** MCP Apps model context, as turnRequestBuilder builds the request-only row. */
-export const appContextText = (zoom: number) =>
-  `<mcp-app-context>\n<view server="maps" name="map">zoom ${zoom}</view>\n</mcp-app-context>`;
+/**
+ * MCP Apps model context, as turnRequestBuilder builds the request-only row. A padded text is
+ * half the context budget in UTF-8 bytes, and zoom 4's one byte more past the budget
+ * (AppContextSize): the padding is 地 (three bytes, one UTF-16 unit), then ASCII to the byte.
+ */
+export function appContextText(zoom: number, size: AppContextSize = "small"): string {
+  const open = `<mcp-app-context>\n<view server="maps" name="map">zoom ${zoom}`;
+  const close = "</view>\n</mcp-app-context>";
+  if (size === "small") return `${open}${close}`;
+  const bytes = CONTEXT_BUDGET_BYTES / 2 + (size === "overBudget" && zoom === 4 ? 1 : 0);
+  const pad = bytes - utf8Bytes(open + close);
+  return `${open} ${"地".repeat(Math.floor((pad - 1) / 3))}${".".repeat((pad - 1) % 3)}${close}`;
+}
+
+/** The UTF-8 bytes of a text: how the context budget counts a block. */
+export const utf8Bytes = (text: string): number => Buffer.byteLength(text, "utf8");
 
 // ---------------------------------------------------------------------------------------------
 // Entries: a request's conversation as the laws compare it. An Anthropic entry is one content
@@ -1099,6 +1350,25 @@ export function readItemReferences(plan: Plan, entries: readonly Entry[]): Entry
   return entries.map((entry) =>
     entry.type === "item_reference" ? (items.get(String(entry.id)) ?? entry) : entry
   );
+}
+
+/**
+ * Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-10 (store=false normalization, Option
+ * B): L1 and L3 do not compare an OpenAI reasoning item's id on a request without server-side
+ * storage (store=false, including Codex OAuth's forced store=false), on the owed side and the
+ * rebuild alike. Within a turn the AI SDK sends an earlier step's reasoning item inline with the
+ * id it streamed (sentForm, which L2 judges); the rebuild sends it without. A live check on
+ * 2026-12-10 showed the two render the same tokens: after a two-step gpt-6-luna turn with
+ * store=false, the next turn's request read all but 3 tokens of the turn's last request from the
+ * cache with the ids and without them, whichever went first, and the other form then read the
+ * first one's entry the same way, in each of 8 chats; the API answered all 32 requests with a 200
+ * (tests/fixtures/openai/store-false-reasoning-id-cache.json). Only the id: the item's encrypted
+ * content and summary still count.
+ */
+function readReasoningId(plan: Plan, entry: Entry): Entry {
+  if (plan.wire !== "openai" || plan.store || entry.type !== "reasoning") return entry;
+  const { id: _id, ...rest } = entry;
+  return rest;
 }
 
 /** The entries of one captured request body. */
@@ -1183,7 +1453,9 @@ export function streamedEntries(wire: Wire, step: PlanStep): Entry[] {
   if (step.reasoning === "redacted")
     add({ type: "redacted_thinking", data: STREAMED.redacted(step.key) });
   if (step.text != null) add({ type: "text", text: step.text });
-  if (step.search != null) {
+  // No request sends an untitled result back as streamed: its client form goes with the step's
+  // client calls (untitledSearchEntries).
+  if (step.search != null && step.search !== "untitled") {
     const id = STREAMED.searchId(step.key);
     add({ type: "server_tool_use", id, name: "web_search", input: STREAMED.searchInput });
     if (step.search !== "deferred") {
@@ -1192,16 +1464,137 @@ export function streamedEntries(wire: Wire, step: PlanStep): Entry[] {
         tool_use_id: id,
         content: STREAMED.searchContent(step.search),
       });
-      if (step.reasoning === "signed") thinking(STREAMED.afterSearch(step.reasoningText));
+      if (STREAMED.thinksAfterSearch(step)) thinking(STREAMED.afterSearch(step.reasoningText));
     }
   }
   // The AI SDK withholds a step's client tool calls until the model call ends (ai
   // runToolsTransformation, withholdToolParts), so a text streamed after them comes first.
   if (step.textAfter != null) add({ type: "text", text: step.textAfter });
+  if (step.search === "untitled") out.push(untitledSearchEntries(step).call);
   for (const call of step.calls) {
     add({ type: "tool_use", id: call.id, name: call.name, input: sentInput(call) });
   }
   return out;
+}
+
+/**
+ * A search that returned an untitled result, as every request after its step carries it: the
+ * search's client form, as main sends every search. The request after the step fails to build
+ * (PlanEnd `rejected`), so no request sends the blocks as streamed, and the rebuild sends the call
+ * with its input, first of the step's tool calls (after its texts, as the AI SDK sends a client
+ * call; observed), and a result that leads the step's results,
+ * whose content is the results as the Anthropic provider streams them (a title only where it is
+ * not null, the page age or null, the ciphertext, the type: observed in @ai-sdk/anthropic 4.0.104)
+ * without the ciphertext (stripEncryptedContent), as JSON text. Decision by Thomas Kosiewski
+ * (GitHub ThomasK33), 2026-12-10 (F2 in-turn, Option A): "an untitled web search result beside a
+ * client tool call fails the in-turn step as on main; the rebuild drops the native block (client
+ * form), so the retry works"; and 2026-12-09 (F2, Option A): such a result "is dropped as main
+ * does".
+ */
+export function untitledSearchEntries(step: PlanStep): { call: Entry; result: Entry } {
+  const id = STREAMED.searchId(step.key);
+  const results = clientResults(UNTITLED_RESULTS);
+  return {
+    call: {
+      role: "assistant",
+      type: "tool_use",
+      id,
+      name: "web_search",
+      input: STREAMED.searchInput,
+    },
+    result: {
+      role: "user",
+      type: "tool_result",
+      tool_use_id: id,
+      content: JSON.stringify(results),
+    },
+  };
+}
+
+/**
+ * Search results in a search's client form: as the Anthropic provider streams them (a title only
+ * where it is not null, the page age or null, the ciphertext, the type: observed in
+ * @ai-sdk/anthropic 4.0.104), without the ciphertext (stripEncryptedContent).
+ */
+function clientResults(results: readonly Json[]): Json[] {
+  return results.map((result) => ({
+    url: result.url,
+    ...(result.title != null ? { title: result.title } : {}),
+    pageAge: result.page_age ?? null,
+    type: result.type,
+  }));
+}
+
+/**
+ * A native web search of the chat, as the first request to another client (the switched wake's,
+ * on OpenAI Responses) owes it: a function call with the search's input, then its output, both
+ * as data (the request carries each as JSON text, whose key order is the SDK's).
+ */
+export interface SwitchedSearch {
+  id: string;
+  call: Entry;
+  result: Entry;
+}
+
+/**
+ * L7. Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-10 (L7, Option A): "For every chat
+ * whose native web searches ran on Anthropic Messages, the first request to another client sends
+ * each search as the client tool call and result Xum sent before #5887: the call's input, its
+ * results without `encrypted_content`, a failed search's error output, and an open one answered as
+ * interrupted." Each step of every turn that ran a search (a step a Stop came during included)
+ * owes one: a search that returned results (an untitled one too, and a deferred one whose result
+ * came) owes them as clientResults gives them; a failed one, the output StreamManager stores for
+ * the transcript, Xum's tool-failure record whose error is the SDK's error object as JSON (its
+ * `errorCode` is the API's `error_code`; observed in the stored part); an open one
+ * (openDeferredSearch), the tool error INTERRUPTED_TOOL_RESULT in the client's form: OpenAI
+ * Responses sends `{"error": <text>}` (errorResult), OpenRouter's Chat Completions the text itself
+ * as the `tool` message's content (observed).
+ */
+export function switchedSearches(plan: Plan): SwitchedSearch[] {
+  const failed = STREAMED.searchContent("error") as Json;
+  const failedOutput = {
+    success: false,
+    error: JSON.stringify({ type: failed.type, errorCode: failed.error_code }),
+  };
+  return plan.turns.flatMap((turn) => {
+    const open = openDeferredSearch(turn);
+    return [...turn.steps, ...(turn.partial ? [turn.partial] : [])].flatMap((step) => {
+      if (step.search == null) return [];
+      const id = STREAMED.searchId(step.key);
+      const output =
+        id === open
+          ? plan.switchedTo === "openrouter"
+            ? INTERRUPTED_TOOL_RESULT
+            : { error: INTERRUPTED_TOOL_RESULT }
+          : step.search === "error"
+            ? failedOutput
+            : clientResults(
+                step.search === "untitled" ? UNTITLED_RESULTS : RECORDED_SEARCH.results
+              );
+      return [
+        {
+          id,
+          call: {
+            type: "function_call",
+            call_id: id,
+            name: "web_search",
+            arguments: STREAMED.searchInput,
+          },
+          result: { type: "function_call_output", call_id: id, output },
+        },
+      ];
+    });
+  });
+}
+
+/** A step's results as the requests after it owe them, in the order of its parts. */
+export function stepResults(wire: Wire, step: PlanStep): ResultOwed[] {
+  return [
+    ...(step.search === "untitled"
+      ? [{ kind: "whole" as const, entry: untitledSearchEntries(step).result }]
+      : []),
+    ...step.calls.map((call) => callResult(wire, call)),
+  ];
 }
 
 /**
@@ -1247,6 +1640,19 @@ function openaiItems(step: PlanStep): { id: string; entry: Entry }[] {
   }
   if (step.textAfter != null) message(step.textAfter, "b");
   return items;
+}
+
+/**
+ * A step's entries as requests send them. Without server-side storage (Plan.store false) the AI
+ * SDK sends an earlier step's reasoning item inline with the id it streamed (observed), and every
+ * later request of the turn owes the same bytes (L2); L1 and L3 read it without its id
+ * (readReasoningId).
+ */
+function sentForm(plan: Plan, step: PlanStep, entries: Entry[]): Entry[] {
+  if (plan.wire !== "openai" || plan.store) return entries;
+  return entries.map((entry) =>
+    entry.type === "reasoning" ? { ...entry, id: STREAMED.reasoningItem(step.key) } : entry
+  );
 }
 
 const isAssistantText = (entry: Entry): entry is Entry & { text: string } =>
@@ -1346,12 +1752,14 @@ export function stoppedResults(
   step: PlanStep,
   unanswered: readonly string[]
 ): ResultOwed[] {
-  return step.calls.map((call): ResultOwed => {
+  const answered = step.calls.map((call): ResultOwed => {
     const interrupted = errorResult(wire, call, INTERRUPTED_TOOL_RESULT);
     if (unanswered.includes(call.id)) return { kind: "whole", entry: interrupted };
     const result = callResult(wire, call);
     return result.kind === "whole" ? result : { ...result, not: interrupted };
   });
+  // The search's result came in the step's response, before any of its calls ran.
+  return [...stepResults(wire, { ...step, calls: [] }), ...answered];
 }
 
 /**
@@ -1471,6 +1879,22 @@ function rowEntries(plan: Plan, row: PlanRow): Entry[] {
 
 /** The tools the driver says the workspace has (`toolNamesForSentinel`), and its plan file. */
 export const NOTE_TOOLS = ["bash", "file_read"];
+
+/**
+ * The tools a turn runs with where the tool set changes between turns (ChatHistory.toolsChange):
+ * the note's, the tool of each call its steps make, and the native web search of a step that
+ * runs one.
+ */
+export function turnToolNames(turn: PlanTurn): Set<string> {
+  const steps = [...turn.steps, ...(turn.partial == null ? [] : [turn.partial])];
+  return new Set([
+    ...NOTE_TOOLS,
+    ...steps.flatMap((step) => [
+      ...step.calls.map((call) => call.name),
+      ...(step.search ? ["web_search"] : []),
+    ]),
+  ]);
+}
 export const PLAN_PATH = "/tmp/parity-plan.md";
 
 /**
@@ -1560,10 +1984,11 @@ export function stoppedEmpty(turn: PlanTurn): boolean {
 
 /**
  * The MCP Apps context block turn N adds: one only when it has a context and that context is not
- * the newest block an earlier request sent. Decision 10 keeps a block on the user row it first
- * rode on, so a context the view left unchanged adds none, and a closed view has no context to
- * send. A view reopened with the newest block's text adds none either (Q10b Option A, pending
- * the maintainer).
+ * the newest block an earlier request sent. Decision 10 keeps a block on the user row it first rode
+ * on, so a context the view left unchanged adds none, and a closed view has no context to send. A
+ * view reopened with the newest block's text adds none either. Decision by Thomas Kosiewski (GitHub
+ * ThomasK33), 2026-12-10 (Q10b): a context equal to the newest block already sent adds nothing,
+ * after a view closes and reopens too.
  */
 export function contextBlockOf(plan: Plan, index: number): string | null {
   const context = plan.turns[index].appContext;
@@ -1580,6 +2005,54 @@ export function newestSentContext(plan: Plan, index: number): string | null {
 }
 
 /**
+ * The context budget: 64 KB, MCP_APP_MODEL_CONTEXT_MAX_VIEWS (4) × MCP_APP_MODEL_CONTEXT_MAX_BYTES
+ * (16 KB), the largest section one request can carry. Decision by Thomas Kosiewski (GitHub
+ * ThomasK33), 2026-12-10 (context cap, Option A).
+ */
+export const CONTEXT_BUDGET_BYTES = 64 * 1024;
+
+/**
+ * The run before turn N's new block: the UTF-8 bytes of the blocks the turns before it sent since
+ * the newest block that trimmed, that block included. A block trims when the run before it is
+ * past the budget (trimsContext), and it starts the next run alone.
+ */
+export function contextRunBytes(plan: Plan, index: number): number {
+  let run = 0;
+  for (let earlier = 0; earlier < index; earlier++) {
+    const block = contextBlockOf(plan, earlier);
+    if (block == null) continue;
+    run = (run > CONTEXT_BUDGET_BYTES ? 0 : run) + utf8Bytes(block);
+  }
+  return run;
+}
+
+/**
+ * Whether turn N's new block trims: the blocks the request would send before it total more than
+ * the budget, so it sends none of them. Decision by Thomas Kosiewski (GitHub ThomasK33),
+ * 2026-12-10 (context cap, Option A): "For every request that adds an MCP Apps context block
+ * while the context blocks it would send before that block total more than 64 KB (the UTF-8 bytes
+ * of their texts, MCP_APP_MODEL_CONTEXT_MAX_VIEWS × MCP_APP_MODEL_CONTEXT_MAX_BYTES), the request
+ * sends none of those earlier blocks, and every later request starts with its bytes."
+ */
+export const trimsContext = (plan: Plan, index: number): boolean =>
+  contextBlockOf(plan, index) != null && contextRunBytes(plan, index) > CONTEXT_BUDGET_BYTES;
+
+/** The newest turn at or before turn N whose new block trimmed (trimsContext), or -1. */
+export function contextTrimmedAt(plan: Plan, index: number): number {
+  for (let turn = index; turn >= 0; turn--) if (trimsContext(plan, turn)) return turn;
+  return -1;
+}
+
+/** Whether an entry is the request-only row of one of the chat's MCP Apps context blocks. */
+function isContextEntry(plan: Plan, entry: Entry): boolean {
+  return plan.turns.some(
+    (turn) =>
+      turn.appContext != null &&
+      canonical(contextRowEntries(plan.wire, turn.appContext)) === canonical([entry])
+  );
+}
+
+/**
  * The [CONTINUE] row a resume of turn N sends first: AgentSession's persisted row after a row
  * that is not partial (a complete reply, or the empty row of a Stop that committed nothing),
  * addInterruptedSentinel's after a partial one; a retry of a row that already went out sends
@@ -1592,30 +2065,51 @@ function continueOf(plan: Plan, index: number): "row" | "sentinel" | null {
   return leftPartialRow(plan, index) ? "sentinel" : null;
 }
 
+/**
+ * Whether turn N's request writes a record row (PromptPayload.recordRow): it sends an agent switch
+ * note or a new MCP Apps context block, which the newest row it sends records (recordRequestRows).
+ */
+export const recordsRow = (plan: Plan, index: number): boolean =>
+  switchNoteEntries(plan, index).length > 0 || contextBlockOf(plan, index) != null;
+
+/** Whether turn N resumes after a partial row: its request ends with the sentinel (continueOf). */
+export const resumesAfterPartialRow = (plan: Plan, index: number): boolean =>
+  continueOf(plan, index) === "sentinel";
+
 /** Whether a resume after `turn` persists AgentSession's [CONTINUE] row (continueOf). */
 const persistsContinue = (turn: PlanTurn) => turn.end.kind === "answer" || stoppedEmpty(turn);
 
 /**
- * The rows that start turn N: a new message's rows written before its user row and the user
- * row, with a new block before its text. A resume or retry sends a new block after everything
- * already sent (L1: the bytes sent stay): alone after the row it retries, or after the
- * [CONTINUE] the resume adds (Q10a Option A, pending the maintainer).
+ * The rows that start turn N, as the orders they may go out in (an allowed set). A new message's
+ * rows written before its user row and the user row, with a new block before its text: one
+ * order. A resume or retry sends a new block after everything already sent (L1: the bytes sent
+ * stay): alone after the row it retries, or beside the [CONTINUE] the resume adds, which no
+ * request sent before (addInterruptedSentinel's sentinel, or AgentSession's row), on either side
+ * of it. Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-10 (Q10a, Option C): at a
+ * resume, a new MCP Apps context block may go before or after the request-only `[CONTINUE]`; the
+ * oracle accepts either order. The request after it repeats the order it sent (L1), so the
+ * checks owe each later rebuild the member the resume's request sent (checkConversation).
  */
-export function startEntries(plan: Plan, index: number): Entry[] {
+export function startOrders(plan: Plan, index: number): Entry[][] {
   const turn = plan.turns[index];
   if (turn.user != null) {
     return [
-      ...turn.before.flatMap((row) => rowEntries(plan, row)),
-      ...userRowEntries(plan, index, turn.user),
+      [
+        ...turn.before.flatMap((row) => rowEntries(plan, row)),
+        ...userRowEntries(plan, index, turn.user),
+      ],
     ];
   }
-  const block = contextBlockOf(plan, index);
-  const texts = [continueOf(plan, index) == null ? null : CONTINUE_SENTINEL, block].filter(
-    (text) => text != null
-  );
   // Each is a user row of its own (the [CONTINUE] row, the request-only context row): rows that
   // meet, so an input item each on OpenAI (owedRebuildForm).
-  return texts.flatMap((text) => userParts(plan.wire, [{ text }]));
+  const row = (text: string | null) => (text == null ? [] : userParts(plan.wire, [{ text }]));
+  const sentinel = row(continueOf(plan, index) == null ? null : CONTINUE_SENTINEL);
+  const block = row(contextBlockOf(plan, index));
+  if (sentinel.length === 0 || block.length === 0) return [[...sentinel, ...block]];
+  return [
+    [...sentinel, ...block],
+    [...block, ...sentinel],
+  ];
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1642,7 +2136,8 @@ export function limitOpenDeferredSearch(turn: PlanTurn, entries: readonly Entry[
   return entries.filter((entry) => !(entry.type === "server_tool_use" && entry.id === open));
 }
 
-function openDeferredSearch(turn: PlanTurn): string | null {
+/** The id of the deferred search a turn left open (it ended before the search's result came), if any. */
+export function openDeferredSearch(turn: PlanTurn): string | null {
   if (turn.end.kind === "answer") return null;
   // A Stop while a tool step's calls ran leaves that step as the partial: its own search never
   // got its result.
@@ -1660,17 +2155,20 @@ function openDeferredSearch(turn: PlanTurn): string | null {
  * (D3 Option A): L1's domain is well-formed provider responses. A web search result without the
  * fields the Anthropic provider's replay schema requires (webSearch_20250305OutputSchema: type,
  * url, encrypted_content, title and page_age, page_age a string or null) is stored as a client
- * tool part (isReplayableWebSearchResult), and no history streams one. The histories' results
- * pass this predicate.
+ * tool part (isReplayableWebSearchResult), and no history streams one. The recorded results pass
+ * this predicate.
  *
- * Widened 2026-12-09 (F2 Option A): a result whose title is not a string counts as
- * non-replayable, though the schema allows null, because the API answers a null title or none
- * with a 400 (observed live, 2026-12-09), so no request both repeats it and is accepted. The
- * provider streams a null title as no key. The code does with such a result what main does:
- * - Within the turn nothing drops it. Beside a client call, the next step fails to build (the
- *   SDK's replay schema requires the title key), so the turn ends in an error and no request
- *   sends the result.
- * - The rebuild sends the search as a client tool call and result.
+ * Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-09 (F2, Option A) widens it: a result
+ * whose title is not a string counts as non-replayable, though the schema allows null, because
+ * the API answers a null title or none with a 400 (observed live, 2026-12-09), so no request both
+ * repeats it and is accepted. The provider streams a null title as no key. Such a result is
+ * generated (ChatHistory.untitledSearch), and the laws judge it as Decision by Thomas Kosiewski
+ * (GitHub ThomasK33), 2026-12-10 (F2 in-turn, Option A) states: "an untitled web search result
+ * beside a client tool call fails the in-turn step as on main; the rebuild drops the native block
+ * (client form), so the retry works." Within the turn nothing drops it: the next step fails to
+ * build (the SDK's replay schema requires the title key), so the turn fails and no request sends
+ * the result (PlanEnd `rejected`); every rebuild sends the search's client form
+ * (untitledSearchEntries).
  */
 export function limitMalformedSearchResults(results: readonly Json[]): readonly Json[] {
   const wellFormed = results.every(
@@ -1686,8 +2184,9 @@ export function limitMalformedSearchResults(results: readonly Json[]): readonly 
 }
 
 // ---------------------------------------------------------------------------------------------
-// Exceptions to L1: rebuilt bytes that change on purpose, each one predicate over an owed entry,
-// applied to the owed side alone (owedRebuildForm), so a rebuild that keeps the entry still fails.
+// Exceptions to L1: rebuilt bytes that change on purpose, each one applied to the owed side alone
+// (a predicate over an owed entry in owedRebuildForm, or the request repeatedTurn picks), so a
+// rebuild that keeps the bytes it excepts still fails.
 // ---------------------------------------------------------------------------------------------
 
 /**
@@ -1712,16 +2211,20 @@ export function thinkingTurnedOff(plan: Plan, before: number, entry: Entry): boo
  * step's results starts a row (thinking after them belongs to a later step of the row of the calls
  * before it, which stays); with a user block right after it, that row held thinking alone, and
  * filterEmptyAssistantMessages drops it whole. So addInterruptedSentinel adds no [CONTINUE] after
- * it, and a [CONTINUE] sentinel an earlier resume sent there leaves with it; the user rows around
- * it meet, each keeping its blocks (decision 5). AgentSession's [CONTINUE] row after a complete
- * reply of thinking alone stays: it is a history row. Reading F8c Option A, pending the
- * maintainer: that reply is empty in that request, so class 5 covers it.
+ * it, and a [CONTINUE] sentinel an earlier resume sent there leaves with it, though the resume's
+ * new MCP Apps context block went between them (startOrders); the user rows around it meet, each
+ * keeping its blocks (decision 5). AgentSession's [CONTINUE] row after a complete reply of thinking
+ * alone stays: it is a history row. Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-10
+ * (F8c): a reply of which the thinking-off request sends nothing counts as an empty reply in that
+ * request; class 5 covers the rows that meet; no `[CONTINUE]` follows (the row is gone).
  */
 function thinkingOffForm(plan: Plan, before: number, owed: readonly Owed[]): Owed[] {
   const sentinels = continueSentinels(plan, before);
+  const contexts = new Set(plan.turns.flatMap((turn) => turn.appContext ?? []));
   let continues = 0;
   const out: Owed[] = [];
-  // Whether the request dropped a row of thinking alone right before this entry.
+  // Whether the request dropped a row of thinking alone right before this entry, or before the
+  // MCP Apps context blocks right before it.
   let rowLeft = false;
   for (const item of owed) {
     if (thinkingTurnedOff(plan, before, item.entry)) {
@@ -1731,7 +2234,7 @@ function thinkingOffForm(plan: Plan, before: number, owed: readonly Owed[]): Owe
     const isContinue = item.entry.role === "user" && item.entry.text === CONTINUE_SENTINEL;
     const sentinel = isContinue && sentinels[continues++];
     if (!(rowLeft && sentinel)) out.push(item);
-    rowLeft = false;
+    rowLeft &&= item.entry.role === "user" && contexts.has(String(item.entry.text));
   }
   return out;
 }
@@ -1747,6 +2250,24 @@ function continueSentinels(plan: Plan, before: number): boolean[] {
     .map((turn) => continueOf(plan, turn.index))
     .filter((kind) => kind != null)
     .map((kind) => kind === "sentinel");
+}
+
+/**
+ * Thinking turned back on after a turn with it off, on a model that binds thinking to its prefix:
+ * anthropicThinkingReplay picks "adaptive" again, which keeps every block where the model put it,
+ * so the rebuild before turn `before` sends the thinking of history again that the off turn's
+ * requests left out (thinkingTurnedOff), and repeats the last request that sent it: the newest
+ * turn before `before` whose requests ran with thinking on, or -1 when none did (the rebuild then
+ * owes the conversation from its first row). Null where the rebuild turns no thinking back on. An
+ * OpenAI rebuild keeps every reasoning item at every level (OPENAI_REASONING_REPLAY), so its next
+ * request repeats the off one. Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-10:
+ * "turning thinking back on after a thinking-off turn is a stated exception to L1 next to Q3a
+ * (Anthropic invalidates cached prefixes on thinking-parameter changes anyway)."
+ */
+export function thinkingBackOnFrom(plan: Plan, before: number): number | null {
+  if (plan.wire !== "anthropic" || before < 1) return null;
+  if (!plan.turns[before].thinking || plan.turns[before - 1].thinking) return null;
+  return plan.turns.slice(0, before).findLastIndex((turn) => turn.thinking);
 }
 
 /**
@@ -1870,8 +2391,8 @@ export interface ExpectedStep {
 export interface ExpectedTurn {
   /** Its agent switch note (startOwed puts it in its start); empty without a switch. */
   switchNote: Entry[];
-  /** The rows that start the turn. */
-  start: Entry[];
+  /** The rows that start the turn, in each order they may go out in (startOrders). */
+  starts: Entry[][];
   steps: ExpectedStep[];
   /** What the stopped step left in the row. */
   partial: Entry[];
@@ -1981,6 +2502,7 @@ const OUTCOME: Record<PlanEnd["kind"], ExpectedTurn["outcome"]> = {
   answer: "completed",
   stop: "aborted",
   error: "failed",
+  rejected: "failed",
 };
 
 export function expectedOf(plan: Plan): Expected {
@@ -1989,15 +2511,20 @@ export function expectedOf(plan: Plan): Expected {
     turns: plan.turns.map((turn) => {
       const toolSteps = turn.end.kind === "answer" ? turn.steps.length - 1 : turn.steps.length;
       const retries = sdkRetries(turn.end);
+      // A rejected turn sends no request after its last step.
+      const distinct = turn.end.kind === "rejected" ? toolSteps : toolSteps + 1;
       return {
         switchNote: switchNoteEntries(plan, turn.index),
-        start: startEntries(plan, turn.index),
+        starts: startOrders(plan, turn.index),
         steps: turn.steps.map((step) => ({
-          response: stepEntries(plan.wire, step),
-          results: step.calls.map((call) => callResult(plan.wire, call)),
+          response: sentForm(plan, step, stepEntries(plan.wire, step)),
+          results: stepResults(plan.wire, step),
           attachments: attachmentEntries(plan.wire, step),
         })),
-        partial: turn.partial == null ? [] : stepEntries(plan.wire, turn.partial),
+        partial:
+          turn.partial == null
+            ? []
+            : sentForm(plan, turn.partial, stepEntries(plan.wire, turn.partial)),
         stoppedResults:
           turn.partial == null ? [] : stoppedResults(plan.wire, turn.partial, turn.unanswered),
         stoppedAttachments:
@@ -2008,7 +2535,7 @@ export function expectedOf(plan: Plan): Expected {
                 calls: turn.partial.calls.filter((call) => !turn.unanswered.includes(call.id)),
               }),
         late: turn.late.flatMap((row) => rowEntries(plan, row)),
-        requests: { distinct: toolSteps + 1, total: toolSteps + 1 + retries },
+        requests: { distinct, total: distinct + retries },
         outcome: OUTCOME[turn.end.kind],
       };
     }),
@@ -2206,104 +2733,110 @@ function endsWithResults(out: readonly Owed[]): boolean {
 }
 
 /**
- * Turn `index`'s start and its agent switch note, as owed. A turn its user row starts sends the
- * note right before that row, after the rows written before it and the turn's new MCP Apps context
- * block, so the user's text comes last: Decision by Thomas Kosiewski (GitHub ThomasK33),
- * 2026-12-09 (F5, Option A): "the agent switch note goes before the switch turn's first user row
- * (a fixed row, so L1 holds), restoring main's order: note first, the user's text last." Main put
- * the block before the newest user row first (insertRequestContextMessage), then the note right
- * before that row (injectAgentTransition), so the block came before the note there too. The note
- * and that row meet, so each keeps blocks of its own (decision 5). A resume writes no row, so its
- * note follows its start: after the [CONTINUE] row and the block, else after the newest row.
+ * Turn `index`'s start and its agent switch note, as owed. Decision by Thomas Kosiewski (GitHub
+ * ThomasK33), 2026-12-10 (J1): the agent switch note goes before the send's user row when the
+ * request ends with that row; otherwise it follows the newest row (one write records note and
+ * context block). A turn its user row starts ends its request with that row (the generator writes a
+ * row after it only once the request read history), so it sends the note right before that row,
+ * after the rows written before it and the turn's new MCP Apps context block, and the user's text
+ * comes last: Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-09 (F5, Option A): "the
+ * agent switch note goes before the switch turn's first user row (a fixed row, so L1 holds),
+ * restoring main's order: note first, the user's text last." Main put the block before the newest
+ * user row first (insertRequestContextMessage), then the note right before that row
+ * (injectAgentTransition), so the block came before the note there too. The note and that row meet,
+ * so each keeps blocks of its own (decision 5). A resume writes no row, so its note follows its
+ * start: after the [CONTINUE] row and the block, in either order (startOrders), else after the
+ * newest row. One owed side per order of the start's allowed set.
  */
-function startOwed(plan: Plan, expected: Expected, index: number): Owed[] {
-  const { start, switchNote } = expected.turns[index];
+function startOwed(plan: Plan, expected: Expected, index: number): Owed[][] {
+  const { starts, switchNote } = expected.turns[index];
   const user = plan.turns[index].user;
   const startLabel = `turn ${index}'s start`;
   const noteLabel = `turn ${index}'s agent switch note`;
-  const rowsBefore =
-    user == null
-      ? start.length
-      : start.length -
-        userRowEntries(plan, index, user).length +
-        contextRowEntries(plan.wire, contextBlockOf(plan, index)).length;
-  return [
-    ...model(start.slice(0, rowsBefore), startLabel),
-    ...model(switchNote, noteLabel),
-    ...model(start.slice(rowsBefore), startLabel),
-  ];
+  return starts.map((start) => {
+    const rowsBefore =
+      user == null
+        ? start.length
+        : start.length -
+          userRowEntries(plan, index, user).length +
+          contextRowEntries(plan.wire, contextBlockOf(plan, index)).length;
+    return [
+      ...model(start.slice(0, rowsBefore), startLabel),
+      ...model(switchNote, noteLabel),
+      ...model(start.slice(rowsBefore), startLabel),
+    ];
+  });
+}
+
+/**
+ * Compares `actual` with each owed side of an allowed set, which differ only in the order a
+ * turn's start goes out in (startOrders): the first member it matches, or the first member's
+ * violation when it matches none.
+ */
+function matchAllowed(
+  checkpoint: string,
+  law: string,
+  actual: readonly Entry[],
+  allowed: readonly (readonly Owed[])[]
+): { member: number; verdict?: Verdict } {
+  const verdicts = allowed.map((owed) => compareEntries(checkpoint, law, actual, owed));
+  const member = verdicts.findIndex((verdict) => verdict === undefined);
+  return member >= 0 ? { member } : { member: 0, verdict: verdicts[0] };
 }
 
 /**
  * The owed side of the rebuild comparison before turn `before`: the owed conversation. The tool
- * media of the first `mediaCut` go out as omission notes (toolMediaDroppedAt), and
- * thinkingOffForm drops the thinking such a request strips. User rows that meet, because a
- * reply between them left nothing on its wire, stay as they are owed (a whitespace-only reply
- * leaves nothing either, its text leaving the request as an empty reply's does:
- * filterEmptyAssistantMessages, and stepEntries drops blank text; reading F6 Option A, pending
- * the maintainer): on Anthropic separate blocks of one user message (decision 5; a request is
- * compared as its (role, block) pairs, and the Messages API combines consecutive turns of one
- * role), and on OpenAI separate user input items. Decision by Thomas Kosiewski (GitHub
- * ThomasK33), 2026-12-09: on OpenAI Responses, a user row that meets an earlier one goes out as
- * its own user input item (the prefix holds; two rows stay two). Anthropic keeps the
- * separate-block-in-one-message shape.
+ * media of the first `mediaCut` go out as omission notes (toolMediaDroppedAt), and thinkingOffForm
+ * drops the thinking such a request strips. User rows that meet, because a reply between them left
+ * nothing on its wire, stay as they are owed (a whitespace-only reply leaves nothing either, its
+ * text leaving the request as an empty reply's does: filterEmptyAssistantMessages, and stepEntries
+ * drops blank text. Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-10 (F6): class 5's
+ * "empty reply" includes a whitespace-only reply (no thinking, no calls)): on Anthropic separate
+ * blocks of one user message (decision 5; a request is compared as its (role, block) pairs, and the
+ * Messages API combines consecutive turns of one role), and on OpenAI separate user input items.
+ * Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-09: on OpenAI Responses, a user row that
+ * meets an earlier one goes out as its own user input item (the prefix holds; two rows stay two).
+ * Anthropic keeps the separate-block-in-one-message shape.
  */
 function owedRebuildForm(plan: Plan, before: number, given: readonly Owed[], mediaCut = 0): Owed[] {
   const owed = mediaCut > 0 ? omitOwedMedia(plan.wire, given, mediaCut) : given;
   return thinkingOffForm(plan, before, owed);
 }
 
-/** What turn N's rebuild owes after turn N-1's last request: that step's response, then turn N's start. */
-function tailOwed(plan: Plan, expected: Expected, index: number): Owed[] {
-  const previous = expected.turns[index - 1];
-  const turn = plan.turns[index - 1];
-  const response =
-    turn.end.kind === "answer" ? (previous.steps.at(-1)?.response ?? []) : previous.partial;
+/**
+ * Turn `k`'s content after its last request, as owed: that request's response (the answer, what
+ * the stopped step left, or a rejected turn's last step, whose response no request carried), the
+ * results a rejected turn's last step owes, a result for each call a Stop left running and their
+ * media, and its late rows.
+ */
+function afterLastRequest(plan: Plan, expected: Expected, k: number): Owed[] {
+  const owes = expected.turns[k];
+  const turn = plan.turns[k];
+  const completed = turn.end.kind === "answer" || turn.end.kind === "rejected";
+  const response = completed ? (owes.steps.at(-1)?.response ?? []) : owes.partial;
   return [
     ...model(
       limitOpenDeferredSearch(turn, sendableReply(plan.wire, response)),
-      `turn ${index - 1}'s last response`
+      `turn ${k}'s last response`
     ),
-    ...owedResults(previous.stoppedResults, `turn ${index - 1}'s stopped calls`),
-    ...model(previous.stoppedAttachments, `turn ${index - 1}'s stopped calls' attachments`),
-    ...model(previous.late, `turn ${index - 1}'s late rows`),
-    ...startOwed(plan, expected, index),
+    ...unsentResults(plan, expected, k),
+    ...owedResults(owes.stoppedResults, `turn ${k}'s stopped calls`),
+    ...model(owes.stoppedAttachments, `turn ${k}'s stopped calls' attachments`),
+    ...model(owes.late, `turn ${k}'s late rows`),
   ];
 }
 
-/** L1: each rebuild repeats the last request of the turn before it, then adds only new content. */
-export function checkPrefix(
-  plan: Plan,
-  observations: readonly Observation[],
-  expected: Expected
-): Verdict {
-  const law = "the next request repeats the last one";
-  const seenValues = byCheckpoint(observations);
-  const ran = checkRan(expected, seenValues, law);
-  if (ran) return ran;
-  for (let index = 1; index < plan.turns.length; index++) {
-    const before = sentOf(seenValues, index - 1);
-    const last = before.at(-1);
-    const first = sentOf(seenValues, index)[0];
-    if (last == null || first == null) {
-      return violation(`turn ${index}: sent`, "a turn sent no request", law);
-    }
-    const lastEntries = limitOpenDeferredSearch(
-      plan.turns[index - 1],
-      requestForm(plan, entriesOf(plan.wire, last), entriesOf(plan.wire, before[0]).length)
-    );
-    const owedSent = [
-      ...seen(lastEntries, `turn ${index - 1}'s last request`),
-      ...tailOwed(plan, expected, index),
-    ];
-    // From the turn after the one that dropped them, the last request already sends the notes.
-    const cut = toolMediaDroppedAt(plan, index) === index ? owedSent.length : 0;
-    const owed = owedRebuildForm(plan, index, owedSent, cut);
-    const actual = entriesOf(plan.wire, first);
-    const verdict = compareEntries(`turn ${index}: sent`, law, actual, owed);
-    if (verdict) return verdict;
-  }
-  return pass;
+/**
+ * The results and the media row of a rejected turn's last step, which no request carried: owed by
+ * the calls they answer (stepResults).
+ */
+function unsentResults(plan: Plan, expected: Expected, index: number): Owed[] {
+  const step = expected.turns[index].steps.at(-1);
+  if (plan.turns[index].end.kind !== "rejected" || step == null) return [];
+  return [
+    ...owedResults(step.results, `turn ${index}'s last step's results`),
+    ...model(step.attachments, `turn ${index}'s last step's attachments`),
+  ];
 }
 
 /** A step's results as the turn sent them: in the request after the step, in call order. */
@@ -2332,6 +2865,46 @@ function sentResults(
 }
 
 /**
+ * What turn `k` added after its start, as owed: each step's response, its results as the turn
+ * sent them and their media, then what the stopped step left and its late rows; or why its
+ * requests cannot say.
+ */
+function turnOwed(plan: Plan, expected: Expected, k: number, seenValues: Seen): Owed[] | string {
+  const turn = plan.turns[k];
+  const owes = expected.turns[k];
+  const sent = sentOf(seenValues, k);
+  const owed: Owed[] = [];
+  for (const [step, owedStep] of owes.steps.entries()) {
+    // Only a step without calls can be reasoning only: the turn's answer.
+    owed.push(
+      ...model(
+        limitOpenDeferredSearch(turn, sendableReply(plan.wire, owedStep.response)),
+        `turn ${k} step ${step}`
+      )
+    );
+    // A rejected turn's last step: no request carried its results.
+    if (turn.end.kind === "rejected" && step === owes.steps.length - 1) {
+      owed.push(...unsentResults(plan, expected, k));
+      continue;
+    }
+    const results = sentResults(plan, turn, step, sent);
+    if (typeof results === "string") return results;
+    owed.push(...seen(results, `turn ${k} step ${step}'s results`));
+    owed.push(...model(owedStep.attachments, `turn ${k} step ${step}'s attachments`));
+  }
+  return [
+    ...owed,
+    ...model(
+      limitOpenDeferredSearch(turn, sendableReply(plan.wire, owes.partial)),
+      `turn ${k}'s stopped step`
+    ),
+    ...owedResults(owes.stoppedResults, `turn ${k}'s stopped calls`),
+    ...model(owes.stoppedAttachments, `turn ${k}'s stopped calls' attachments`),
+    ...model(owes.late, `turn ${k}'s late rows`),
+  ];
+}
+
+/**
  * The deep row as turn 0's first request sent it: as many entries as L6 owes, after the legacy
  * turn's.
  */
@@ -2340,6 +2913,126 @@ function deepRowSent(plan: Plan, expected: Expected, seenValues: Seen): Entry[] 
   if (expected.deepRow.length === 0 || first == null) return [];
   const start = owedRebuildForm(plan, 0, model(expected.legacy, "the legacy turn")).length;
   return entriesOf(plan.wire, first).slice(start, start + expected.deepRow.length);
+}
+
+/**
+ * The rebuild before turn `index`, as owed in the form that rebuild owes it, one member for each
+ * order of turn `index`'s start (startOwed): the bytes of turn `from`'s last request and what that
+ * turn added after it (from -1: the legacy turn, and the deep row as turn 0's first request sent
+ * it), then each later turn's start in the order its first request sent it (`sentStarts`) and what
+ * it added, then turn `index`'s start. L1 starts from the request the rebuild repeats, L3 from the
+ * first row. The tool media of the turns before the newest one whose requests dropped them go out
+ * as omission notes (toolMediaDroppedAt); a request of `from` or after it already sent them so.
+ */
+function owedSince(
+  plan: Plan,
+  expected: Expected,
+  seenValues: Seen,
+  from: number,
+  index: number,
+  sentStarts: readonly (readonly Owed[])[]
+): Owed[][] | string {
+  const owed: Owed[] = [];
+  if (from < 0) {
+    owed.push(...model(expected.legacy, "the legacy turn"));
+    // What the deep row's bytes are is L6's: here it is owed as turn 0's request sent it.
+    owed.push(...seen(deepRowSent(plan, expected, seenValues), "the deep row"));
+  } else {
+    const sent = sentOf(seenValues, from);
+    const last = sent.at(-1);
+    if (last == null) return `turn ${from} sent no request`;
+    const lastEntries = limitOpenDeferredSearch(
+      plan.turns[from],
+      requestForm(plan, entriesOf(plan.wire, last), entriesOf(plan.wire, sent[0]).length)
+    );
+    owed.push(...seen(lastEntries, `turn ${from}'s last request`));
+    owed.push(...afterLastRequest(plan, expected, from));
+  }
+  // Where each turn's start begins in `owed`.
+  const starts = new Map<number, number>();
+  for (let k = from + 1; k < index; k++) {
+    starts.set(k, owed.length);
+    owed.push(...sentStarts[k]);
+    const added = turnOwed(plan, expected, k, seenValues);
+    if (typeof added === "string") return added;
+    owed.push(...added);
+  }
+  starts.set(index, owed.length);
+  const dropped = toolMediaDroppedAt(plan, index);
+  const cut = dropped > from ? (starts.get(dropped) ?? 0) : 0;
+  // The context blocks before the newest block that trimmed leave every request from it on
+  // (trimsContext); a request of `from` or after it already left them out.
+  const trimmed = contextTrimmedAt(plan, index);
+  const superseded = new Set(
+    owed
+      .slice(0, trimmed > from ? (starts.get(trimmed) ?? 0) : 0)
+      .filter((item) => isContextEntry(plan, item.entry))
+  );
+  return startOwed(plan, expected, index).map((start) =>
+    owedRebuildForm(plan, index, [...owed, ...start], cut).filter((item) => !superseded.has(item))
+  );
+}
+
+/**
+ * The turn whose last request turn `index`'s rebuild repeats: the turn before it, or where the
+ * rebuild turns thinking back on, the newest one that ran with thinking on (thinkingBackOnFrom).
+ */
+const repeatedTurn = (plan: Plan, index: number): number =>
+  thinkingBackOnFrom(plan, index) ?? index - 1;
+
+/**
+ * Compares each rebuild with the owed side owedSince builds from turn `fromOf(index)`. A turn's
+ * start goes out in any order of its allowed set (startOrders), and every later rebuild owes the
+ * order its first request sent: a retry of a resume repeats that resume's order, not another
+ * member.
+ */
+function checkRebuilds(
+  plan: Plan,
+  expected: Expected,
+  seenValues: Seen,
+  law: string,
+  fromOf: (index: number) => number
+): Verdict {
+  // The order of its allowed set each turn's first request sent its start in (turn 0 starts with
+  // a message, which has one).
+  const sentStarts: Owed[][] = [startOwed(plan, expected, 0)[0]];
+  for (let index = 1; index < plan.turns.length; index++) {
+    const first = sentOf(seenValues, index)[0];
+    if (sentOf(seenValues, index - 1).length === 0 || first == null) {
+      return violation(`turn ${index}: sent`, "a turn sent no request", law);
+    }
+    const allowed = owedSince(plan, expected, seenValues, fromOf(index), index, sentStarts);
+    if (typeof allowed === "string") return violation(`turn ${index}: sent`, allowed, law);
+    // Both sides read a reasoning item without the id store=false leaves uncompared.
+    const read = (entry: Entry) => readReasoningId(plan, entry);
+    const actual = entriesOf(plan.wire, first).map(read);
+    const { member, verdict } = matchAllowed(
+      `turn ${index}: sent`,
+      law,
+      actual,
+      allowed.map((owed) => owed.map((item) => ({ ...item, entry: read(item.entry) })))
+    );
+    if (verdict) return verdict;
+    sentStarts.push(startOwed(plan, expected, index)[member]);
+  }
+  return pass;
+}
+
+/**
+ * L1: each rebuild repeats the last request of the turn before it (or, where it turns thinking
+ * back on, of the newest turn that ran with thinking on), then adds only new content. The last
+ * request is what the turn sent, so a retry of a resume owes the order that resume sent.
+ */
+export function checkPrefix(
+  plan: Plan,
+  observations: readonly Observation[],
+  expected: Expected
+): Verdict {
+  const law = "the next request repeats the last one";
+  const seenValues = byCheckpoint(observations);
+  const ran = checkRan(expected, seenValues, law);
+  if (ran) return ran;
+  return checkRebuilds(plan, expected, seenValues, law, (index) => repeatedTurn(plan, index));
 }
 
 /** L3: the rebuild before turn N is the conversation the turns ran. */
@@ -2352,57 +3045,7 @@ export function checkConversation(
   const seenValues = byCheckpoint(observations);
   const ran = checkRan(expected, seenValues, law);
   if (ran) return ran;
-  const owed: Owed[] = model(expected.legacy, "the legacy turn");
-  // What the deep row's bytes are is L6's: here it is owed as turn 0's request sent it.
-  owed.push(...seen(deepRowSent(plan, expected, seenValues), "the deep row"));
-  // Where each turn's entries start in `owed`: the rebuild sends the tool media of the turns
-  // before the one that dropped them as omission notes (toolMediaDroppedAt).
-  const starts: number[] = [];
-  for (let index = 1; index < plan.turns.length; index++) {
-    const turn = plan.turns[index - 1];
-    const owes = expected.turns[index - 1];
-    const sent = sentOf(seenValues, turn.index);
-    starts.push(owed.length);
-    owed.push(...startOwed(plan, expected, turn.index));
-    for (const [k, step] of owes.steps.entries()) {
-      // Only a step without calls can be reasoning only: the turn's answer.
-      owed.push(
-        ...model(
-          limitOpenDeferredSearch(turn, sendableReply(plan.wire, step.response)),
-          `turn ${turn.index} step ${k}`
-        )
-      );
-      const results = sentResults(plan, turn, k, sent);
-      if (typeof results === "string") return violation(`turn ${turn.index}: sent`, results, law);
-      owed.push(...seen(results, `turn ${turn.index} step ${k}'s results`));
-      owed.push(...model(step.attachments, `turn ${turn.index} step ${k}'s attachments`));
-    }
-    owed.push(
-      ...model(
-        limitOpenDeferredSearch(turn, sendableReply(plan.wire, owes.partial)),
-        `turn ${turn.index}'s stopped step`
-      ),
-      ...owedResults(owes.stoppedResults, `turn ${turn.index}'s stopped calls`),
-      ...model(owes.stoppedAttachments, `turn ${turn.index}'s stopped calls' attachments`)
-    );
-    owed.push(...model(owes.late, `turn ${turn.index}'s late rows`));
-    const first = sentOf(seenValues, index)[0];
-    if (first == null) return violation(`turn ${index}: sent`, "the turn sent no request", law);
-    const dropped = toolMediaDroppedAt(plan, index);
-    const verdict = compareEntries(
-      `turn ${index}: sent`,
-      law,
-      entriesOf(plan.wire, first),
-      owedRebuildForm(
-        plan,
-        index,
-        [...owed, ...startOwed(plan, expected, index)],
-        dropped === index ? owed.length : (starts[dropped] ?? 0)
-      )
-    );
-    if (verdict) return verdict;
-  }
-  return pass;
+  return checkRebuilds(plan, expected, seenValues, law, () => -1);
 }
 
 /** L2: within a turn, each request is the one before it plus that step's response and results. */
@@ -2464,11 +3107,139 @@ export function checkAppendOnly(
   return pass;
 }
 
+/** Every turn the chat runs: the plan's turns, then the switched wake on another client. */
+export const wakes = (plan: Plan): PlanTurn[] =>
+  plan.switched == null ? plan.turns : [...plan.turns, plan.switched];
+
+/**
+ * A Chat Completions request body (Claude through OpenRouter) as the OpenAI Responses items the
+ * readers of the switched wake take: a message's text as one content part each, a tool call as a
+ * `function_call`, a tool message as a `function_call_output`. The OpenRouter provider sends a call
+ * as `tool_calls[].function` with its input as JSON text, and a result as a `tool` message whose
+ * content is a JSON output's JSON text or a text output's text (observed in the bodies captured
+ * here; @openrouter/ai-sdk-provider 3.0.0).
+ */
+function responsesItems(body: unknown): Json[] {
+  if (!isRecord(body) || !Array.isArray(body.messages)) return [];
+  return body.messages.flatMap((message: unknown): Json[] => {
+    if (!isRecord(message) || message.role === "system") return [];
+    if (message.role === "tool") {
+      const { tool_call_id: callId, content } = message;
+      return [{ type: "function_call_output", call_id: callId, output: content }];
+    }
+    const parts: unknown[] =
+      typeof message.content === "string"
+        ? [{ text: message.content }]
+        : Array.isArray(message.content)
+          ? message.content
+          : [];
+    const textType = message.role === "assistant" ? "output_text" : "input_text";
+    const text =
+      parts.length === 0
+        ? []
+        : [
+            {
+              role: message.role,
+              content: parts.map((part) => ({
+                type: textType,
+                text: isRecord(part) ? part.text : undefined,
+              })),
+            },
+          ];
+    const calls = (Array.isArray(message.tool_calls) ? message.tool_calls : []).map(
+      (call: unknown) => {
+        const fn = isRecord(call) && isRecord(call.function) ? call.function : {};
+        return {
+          type: "function_call",
+          call_id: isRecord(call) ? call.id : undefined,
+          name: fn.name,
+          arguments: fn.arguments,
+        };
+      }
+    );
+    return [...text, ...calls];
+  });
+}
+
+/** The switched wake's request body in the OpenAI Responses form its readers take. */
+export function switchedBody(plan: Plan, body: unknown): unknown {
+  return plan.switchedTo === "openrouter" && body != null ? { input: responsesItems(body) } : body;
+}
+
+/** The wire a turn's requests are read on: the switched wake's as OpenAI Responses (switchedBody). */
+const wireOf = (plan: Plan, turn: PlanTurn): Wire =>
+  turn === plan.switched ? "openai" : plan.wire;
+
+/** An entry with its JSON text fields (a call's arguments, a result's output) read as data. */
+function decoded(entry: Entry): Entry {
+  const read = (value: unknown): unknown => {
+    if (typeof value !== "string") return value;
+    try {
+      return JSON.parse(value) as unknown;
+    } catch {
+      return value;
+    }
+  };
+  return { ...entry, arguments: read(entry.arguments), output: read(entry.output) };
+}
+
+/**
+ * L7: the switched wake's first request, the first to another client, sends each native web
+ * search of the chat as one function call before one function output (switchedSearches).
+ */
+export function checkSwitchedSearches(plan: Plan, observations: readonly Observation[]): Verdict {
+  const law = "another client gets each search as a client call";
+  const switched = plan.switched;
+  if (switched == null) return pass;
+  const seenValues = byCheckpoint(observations);
+  const label = `turn ${switched.index}`;
+  const threw = seenValues.get(`${label}: build threw`);
+  if (threw != null)
+    return violation(
+      `${label}: build threw`,
+      `building the request threw: ${JSON.stringify(threw)}`,
+      law
+    );
+  const first = sentOf(seenValues, switched.index)[0];
+  if (first == null) return violation(`${label}: sent`, "the switched wake sent no request", law);
+  const entries = entriesOf("openai", switchedBody(plan, first));
+  for (const search of switchedSearches(plan)) {
+    const at = (type: string) =>
+      entries.flatMap((entry, k) =>
+        entry.type === type && entry.call_id === search.id ? [k] : []
+      );
+    const calls = at("function_call");
+    const results = at("function_call_output");
+    if (calls.length !== 1 || results.length !== 1 || calls[0] > results[0]) {
+      return violation(
+        `${label}: sent`,
+        `search ${search.id} goes out as ${calls.length} calls and ${results.length} outputs (at ${JSON.stringify([...calls, ...results])}); one call, then one output, is owed`,
+        law,
+        { actual: entries.filter((entry) => entry.call_id === search.id), expected: search }
+      );
+    }
+    for (const [k, owed] of [
+      [calls[0], search.call],
+      [results[0], search.result],
+    ] as const) {
+      const actual = decoded(entries[k]);
+      // canonical's JSON leaves out the fields decoded left undefined.
+      if (canonical(actual) !== canonical(owed)) {
+        return violation(`${label}: sent`, `entry ${k} (search ${search.id}) differs`, law, {
+          actual,
+          expected: owed,
+        });
+      }
+    }
+  }
+  return pass;
+}
+
 /** L4: a reload rebuilds the same request. */
 export function checkReload(plan: Plan, observations: readonly Observation[]): Verdict {
   const law = "a reload changes nothing";
   const seenValues = byCheckpoint(observations);
-  for (const turn of plan.turns) {
+  for (const turn of wakes(plan)) {
     const label = `turn ${turn.index}`;
     if (seenValues.has(`${label}: build threw`))
       return violation(`${label}: build threw`, "building the request threw", law);
@@ -2543,6 +3314,8 @@ export interface RowRecord {
    * reply: a request that ends with it ends with the row, not with a [CONTINUE] after it.
    */
   continueRow: boolean;
+  /** Whether the row is a partial assistant row (MuxMetadata.partial), as chat.jsonl stores it. */
+  partial: boolean;
 }
 
 /** A request's blocks in order, each with its role and its text, if any. */
@@ -2555,11 +3328,13 @@ function wireBlocks(wire: Wire, body: unknown): { role: string; text: unknown }[
 }
 
 /**
- * Whether a request ends with [CONTINUE] right after its newest row: once the agent switch
- * notes that row records and the MCP Apps context blocks are set aside (injectAgentTransition
- * and a resume's new block, by Q10a Option A, pending the maintainer, go after its sentinel), the
- * request's last block is a user [CONTINUE] block. AgentSession's persisted [CONTINUE] row is
- * such a block of its own, so a [CONTINUE] after that row makes two.
+ * Whether a request ends with [CONTINUE] after its newest row: once the agent switch notes that
+ * row records and the MCP Apps context blocks are set aside (injectAgentTransition puts the notes
+ * after its sentinel), the request's last block is a user [CONTINUE] block. A resume's new block
+ * goes on either side of that [CONTINUE] (startOrders, decision Q10a): after it, it is set aside;
+ * before it, it sits between the row and the [CONTINUE], which is still last, so both orders read
+ * alike. AgentSession's persisted [CONTINUE] row is such a block of its own, so a [CONTINUE] after
+ * that row makes two.
  */
 function endsWithContinue(
   wire: Wire,
@@ -2582,8 +3357,9 @@ function endsWithContinue(
 
 /**
  * D1: once a request's records are written, each row chat.jsonl holds carries continueSent
- * exactly when a request so far, this one included, carried the request-only [CONTINUE] right
- * after it, followed only by request-only context blocks (the agent switch notes it records). The
+ * exactly when a request so far, this one included, carried a request-only [CONTINUE] after it,
+ * with nothing else between that row and the end of the request but request-only context blocks
+ * (the agent switch notes it records). The
  * row a request ends with is the newest row it sends (`request ends after`); only a turn's
  * first request is built from rows, the later ones append each step's response and results (L2).
  */
@@ -2591,8 +3367,8 @@ export function checkContinueRecord(plan: Plan, observations: readonly Observati
   const law = "a row records the [CONTINUE] a request sent after it";
   const seenValues = byCheckpoint(observations);
   const sentAfter = new Set<string>();
-  const contexts = plan.turns.flatMap((turn) => turn.appContext ?? []);
-  for (const turn of plan.turns) {
+  const contexts = wakes(plan).flatMap((turn) => turn.appContext ?? []);
+  for (const turn of wakes(plan)) {
     const label = `turn ${turn.index}`;
     // A build that throws ends the chat there; L5 judges it.
     if (seenValues.has(`${label}: build threw`)) return pass;
@@ -2601,11 +3377,12 @@ export function checkContinueRecord(plan: Plan, observations: readonly Observati
     const records = rows as RowRecord[];
     const ends = seenValues.get(`${label}: request ends after`);
     const newest = records.find((row) => row.id === ends);
-    const first = sentOf(seenValues, turn.index)[0];
+    const sent = sentOf(seenValues, turn.index)[0];
+    const first = turn === plan.switched ? switchedBody(plan, sent) : sent;
     if (
       newest != null &&
       first != null &&
-      endsWithContinue(plan.wire, first, newest, new Set([...newest.notes, ...contexts]))
+      endsWithContinue(wireOf(plan, turn), first, newest, new Set([...newest.notes, ...contexts]))
     ) {
       sentAfter.add(newest.id);
     }
@@ -2620,6 +3397,162 @@ export function checkContinueRecord(plan: Plan, observations: readonly Observati
         { actual: wrong, expected: { ...wrong, continueSent: !wrong.continueSent } }
       );
     }
+  }
+  return pass;
+}
+
+/** One rewrite of chat.jsonl a request's [CONTINUE] record made (`turn N: record writes`). */
+export interface RecordWrite {
+  /** The row the write replaced. */
+  id: string;
+  /** Whether that row recorded continueSent already when the write came. */
+  recorded: boolean;
+  /**
+   * Whether the write changes the row in more than its continueSent: a record row's agent switch
+   * note or MCP Apps context block (recordRequestRows folds the [CONTINUE] record into it).
+   */
+  adds: boolean;
+}
+
+/**
+ * The record writes law (F9): while a request's records are written, recordRequestRows rewrites
+ * chat.jsonl at most once, the [CONTINUE] record folded into its row write, and never for a row
+ * that records continueSent already unless the write records more there: each write is a whole
+ * rewrite of the file (HistoryService.updateHistory), and that one changes nothing.
+ */
+export function checkRecordWrites(plan: Plan, observations: readonly Observation[]): Verdict {
+  const law = "a request writes its [CONTINUE] record once at most";
+  const seenValues = byCheckpoint(observations);
+  for (const turn of wakes(plan)) {
+    const label = `turn ${turn.index}`;
+    // A build that throws ends the chat there; L5 judges it.
+    if (seenValues.has(`${label}: build threw`)) return pass;
+    const writes = seenValues.get(`${label}: record writes`);
+    if (!Array.isArray(writes)) {
+      return violation(`${label}: record writes`, "no record writes were observed", law);
+    }
+    const records = writes as RecordWrite[];
+    if (records.length > 1) {
+      return violation(
+        `${label}: record writes`,
+        `the request rewrote chat.jsonl ${records.length} times for its record`,
+        law,
+        { actual: records.length, expected: 1 }
+      );
+    }
+    const again = records.find((write) => write.recorded && !write.adds);
+    if (again != null) {
+      return violation(
+        `${label}: record writes`,
+        `the request rewrote chat.jsonl for row ${again.id}, which records its [CONTINUE] already`,
+        law
+      );
+    }
+  }
+  return pass;
+}
+
+/**
+ * The record reads law (R): while the records of a request that does not end with a partial row
+ * are written, nothing reads chat.jsonl for a [CONTINUE] record (`turn N: record reads`, the reads
+ * of the HistoryService recordRequestRows is given). Only after a partial row does a request end
+ * with addInterruptedSentinel's [CONTINUE], the one a record follows; every other request would
+ * read the newest row under the history lock for nothing. Whether the request ends with a partial
+ * row is read from the request's newest row (`turn N: request ends after`) as chat.jsonl stores it.
+ */
+export function checkRecordReads(plan: Plan, observations: readonly Observation[]): Verdict {
+  const law = "a request that ends with no partial row reads no record";
+  const seenValues = byCheckpoint(observations);
+  for (const turn of wakes(plan)) {
+    const label = `turn ${turn.index}`;
+    // A build that throws ends the chat there; L5 judges it.
+    if (seenValues.has(`${label}: build threw`)) return pass;
+    const reads = seenValues.get(`${label}: record reads`);
+    if (typeof reads !== "number") {
+      return violation(`${label}: record reads`, "no record reads were observed", law);
+    }
+    const newest = seenValues.get(`${label}: request ends after`);
+    const rows = (seenValues.get(`${label}: rows`) ?? []) as RowRecord[];
+    const endsPartial = rows.some((row) => row.id === newest && row.partial);
+    if (!endsPartial && reads > 0) {
+      return violation(
+        `${label}: record reads`,
+        `the request, which ends after row ${String(newest)} and not with a partial row, read chat.jsonl ${reads} times for its record`,
+        law,
+        { actual: reads, expected: 0 }
+      );
+    }
+  }
+  return pass;
+}
+
+/** Whether a logged warning reports the record write the driver failed (`turn N: record warnings`). */
+const reportsFailedWrite = (warning: unknown) =>
+  typeof warning === "string" &&
+  warning.includes(WORKSPACE_ID) &&
+  warning.includes(FAILED_WRITE_ERROR);
+
+/**
+ * The failed-write law: the request whose [CONTINUE] record write failed still goes out, with the
+ * bytes the same chat sends when the write works (`working: turn N: sent`), and the warnings
+ * logged while its records were written are one that names the workspace and carries the write's
+ * error. A request whose write worked logs none, in either run: a warning there reports a failure
+ * that did not happen. The requests after the failure are not compared: their rebuild reads the
+ * row without its record.
+ */
+export function checkFailedWrite(plan: Plan, observations: readonly Observation[]): Verdict {
+  const law = "a failed row write still sends and logs";
+  const seenValues = byCheckpoint(observations);
+  const failing = plan.turns.find((turn) => turn.index === plan.failWrite);
+  const writes = seenValues.get(`turn ${plan.failWrite}: record writes`);
+  // The domain: the write the plan fails was made (a request that writes no record fails none).
+  const failed = failing != null && Array.isArray(writes) && writes.length > 0;
+  for (const run of ["", "working: "]) {
+    for (const turn of wakes(plan)) {
+      const warnings = seenValues.get(`${run}turn ${turn.index}: record warnings`);
+      if (!Array.isArray(warnings) || (run === "" && failed && turn === failing)) continue;
+      if (warnings.length > 0) {
+        return violation(
+          `${run}turn ${turn.index}: record warnings`,
+          `a request whose record write worked logged ${warnings.length} warnings`,
+          law,
+          { actual: warnings, expected: [] }
+        );
+      }
+    }
+  }
+  if (failing == null || !failed) return pass;
+  const label = `turn ${failing.index}`;
+  const threw = seenValues.get(`${label}: build threw`);
+  if (threw != null) {
+    return violation(
+      `${label}: build threw`,
+      `the request did not go out: ${JSON.stringify(threw)}`,
+      law
+    );
+  }
+  const sent = seenValues.get(`${label}: sent`);
+  if (!Array.isArray(sent) || sent.length === 0) {
+    return violation(`${label}: sent`, "the request whose record write failed did not go out", law);
+  }
+  const working = seenValues.get(`working: ${label}: sent`);
+  if (canonical(sent) !== canonical(working)) {
+    return violation(
+      `${label}: sent`,
+      "the request differs from the one the chat sends when the write works",
+      law,
+      { actual: sent, expected: working }
+    );
+  }
+  const warnings = seenValues.get(`${label}: record warnings`);
+  const logged = Array.isArray(warnings) ? warnings : [];
+  if (logged.length !== 1 || !reportsFailedWrite(logged[0])) {
+    return violation(
+      `${label}: record warnings`,
+      `the failed write logged ${logged.length} warnings, not one that names the workspace and its error`,
+      law,
+      { actual: logged, expected: [`... ${WORKSPACE_ID} ... ${FAILED_WRITE_ERROR} ...`] }
+    );
   }
   return pass;
 }
@@ -2659,10 +3592,6 @@ export function checkDeepRow(
 }
 
 /**
- * L5: building any turn's request does not throw, nor does the direct build over the rows no
- * writer writes.
- */
-/**
  * Over the direct build (L5): each tool call of the request it builds has exactly one result, in
  * the message right after the call's own, as L3 and modelMessageTransform.oracle.ts's "tool calls
  * answered in place" say for every history. Reads the driver's "direct: tool blocks": each
@@ -2682,6 +3611,49 @@ function unansweredCall(blocks: unknown): string | undefined {
   return undefined;
 }
 
+/** The text of a built request's last block: its last message's last content part. */
+function lastBlockText(messages: unknown): unknown {
+  const last: unknown = Array.isArray(messages) ? messages.at(-1) : undefined;
+  if (!isRecord(last)) return undefined;
+  if (typeof last.content === "string") return last.content;
+  const block: unknown = Array.isArray(last.content) ? last.content.at(-1) : undefined;
+  return isRecord(block) ? block.text : undefined;
+}
+
+/**
+ * Over the build no history row reaches (L5, decision 10's clause for it): the live MCP Apps
+ * context goes out as the request's last block, and its records rewrite no row of chat.jsonl.
+ * Reads the driver's "leaving: rebuild" (the request's messages) and "leaving: record writes".
+ */
+function unplacedContext(plan: Plan, seenValues: Seen): Verdict | undefined {
+  const law = "a context no row reaches goes last";
+  const context = plan.turns[0].appContext;
+  if (context == null) return undefined;
+  const last = lastBlockText(seenValues.get("leaving: rebuild"));
+  if (last !== context)
+    return violation(
+      "leaving: rebuild",
+      "the live MCP Apps context is not the request's last block",
+      law,
+      { actual: last ?? null, expected: context }
+    );
+  const writes = seenValues.get("leaving: record writes");
+  if (!Array.isArray(writes))
+    return violation("leaving: record writes", "the build recorded no record writes", law);
+  if (writes.length > 0)
+    return violation(
+      "leaving: record writes",
+      `the request's records rewrote ${writes.length} row${writes.length === 1 ? "" : "s"}`,
+      law
+    );
+  return undefined;
+}
+
+/**
+ * L5: building any turn's request does not throw, nor does the direct build over the rows no
+ * writer writes, nor the one over rows that all leave the request (with its records written);
+ * the direct build answers each call once, and the one no row reaches sends the live context last.
+ */
 export function checkNoThrow(plan: Plan, observations: readonly Observation[]): Verdict {
   const law = "no throw";
   const seenValues = byCheckpoint(observations);
@@ -2699,7 +3671,24 @@ export function checkNoThrow(plan: Plan, observations: readonly Observation[]): 
     if (unanswered != null)
       return violation("direct: tool blocks", unanswered, "one result per call");
   }
-  for (const turn of plan.turns) {
+  if (plan.allRowsLeave) {
+    const threw = seenValues.get("leaving: build threw");
+    if (threw != null)
+      return violation(
+        "leaving: build threw",
+        `building a request over rows that all leave it threw: ${JSON.stringify(threw)}`,
+        law
+      );
+    if (!seenValues.has("leaving: rebuild"))
+      return violation(
+        "leaving: rebuild",
+        "the build over rows that all leave gave no request",
+        law
+      );
+    const unplaced = unplacedContext(plan, seenValues);
+    if (unplaced != null) return unplaced;
+  }
+  for (const turn of wakes(plan)) {
     const threw = seenValues.get(`turn ${turn.index}: build threw`);
     if (threw != null)
       return violation(

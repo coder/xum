@@ -1,0 +1,130 @@
+import { createHash, randomBytes } from "node:crypto";
+import type { Tool } from "ai";
+
+/** A bash call's view of the bridge: everything a bridge request may act on. */
+export interface BridgeCall {
+  readonly workspaceId: string;
+  /** The bash tool call that minted the token; with messageId it keys the call's side-log rows. */
+  readonly toolCallId: string;
+  /** The assistant message holding that bash call. */
+  readonly messageId: string;
+  /**
+   * The tools the workspace's latest turn attempt sent the model; the tools block never changes
+   * within a chat, so they are the set this call's turn got. Read at request time.
+   */
+  readonly turnTools: () => Readonly<Record<string, Tool>>;
+  /** Aborts when the token is revoked, so an open bridge request stops with it. */
+  readonly revoked: AbortSignal;
+}
+
+export type BridgeCallInput = Omit<BridgeCall, "turnTools" | "revoked">;
+
+/**
+ * A workspace's bridge from one revocation to the next. Its turns mint into it and publish their
+ * tools to it, so the workspace keeps one tool map alive however many tokens its bash calls hold.
+ */
+export interface BridgeGeneration {
+  tools: Readonly<Record<string, Tool>>;
+}
+
+interface Entry {
+  readonly call: BridgeCall;
+  readonly revoke: AbortController;
+  /** Background processes this call became or started (banner Terminate revokes by them). */
+  readonly processIds: Set<string>;
+}
+
+const TOKEN_PREFIX = "xumtool_";
+
+function digestOf(token: string): string {
+  return createHash("sha256").update(token).digest("hex");
+}
+
+/**
+ * In-memory bridge tokens, one per bash call (the contract is in xumToolBridgeService.ts).
+ * Entries are keyed by the token's digest, so a lookup never compares secrets character by
+ * character.
+ */
+export class BridgeTokenRegistry {
+  private readonly byDigest = new Map<string, Entry>();
+  private readonly digestsByWorkspace = new Map<string, Set<string>>();
+  /** Revocation ends a generation: a turn that holds an ended one mints nothing. */
+  private readonly generations = new Map<string, BridgeGeneration>();
+
+  generationOf(workspaceId: string): BridgeGeneration {
+    let generation = this.generations.get(workspaceId);
+    if (generation === undefined) {
+      generation = { tools: {} };
+      this.generations.set(workspaceId, generation);
+    }
+    return generation;
+  }
+
+  /** A new token, unless the workspace's tokens were revoked since `generation` was read. */
+  mint(
+    input: BridgeCallInput,
+    generation: BridgeGeneration
+  ): { token: string; call: BridgeCall } | undefined {
+    if (this.generations.get(input.workspaceId) !== generation) return undefined;
+    const token = TOKEN_PREFIX + randomBytes(32).toString("base64url");
+    const digest = digestOf(token);
+    const revoke = new AbortController();
+    const call: BridgeCall = {
+      ...input,
+      turnTools: () => generation.tools,
+      revoked: revoke.signal,
+    };
+    this.byDigest.set(digest, { call, revoke, processIds: new Set() });
+    let digests = this.digestsByWorkspace.get(input.workspaceId);
+    if (digests === undefined) {
+      digests = new Set();
+      this.digestsByWorkspace.set(input.workspaceId, digests);
+    }
+    digests.add(digest);
+    return { token, call };
+  }
+
+  /** The call a live token belongs to, if it was minted for this workspace. */
+  resolve(token: string | undefined, workspaceId: string): BridgeCall | undefined {
+    if (token === undefined) return undefined;
+    const call = this.byDigest.get(digestOf(token))?.call;
+    return call?.workspaceId === workspaceId ? call : undefined;
+  }
+
+  /** Records that the call's command now runs as background process `processId`. */
+  bindProcess(token: string, processId: string): void {
+    this.byDigest.get(digestOf(token))?.processIds.add(processId);
+  }
+
+  /** User Stop and workspace stop: every token of the workspace, and every later mint of a turn
+   * that started before it. */
+  revokeWorkspace(workspaceId: string): void {
+    this.generations.delete(workspaceId);
+    for (const digest of [...(this.digestsByWorkspace.get(workspaceId) ?? [])]) {
+      this.revokeDigest(digest);
+    }
+  }
+
+  /** Banner Terminate: the token of the bash call that runs as this background process. */
+  revokeProcess(workspaceId: string, processId: string): void {
+    for (const digest of [...(this.digestsByWorkspace.get(workspaceId) ?? [])]) {
+      if (this.byDigest.get(digest)?.processIds.has(processId) === true) this.revokeDigest(digest);
+    }
+  }
+
+  /** Shutdown: every token of the process. */
+  revokeAll(): void {
+    this.generations.clear();
+    for (const digest of [...this.byDigest.keys()]) this.revokeDigest(digest);
+  }
+
+  private revokeDigest(digest: string): void {
+    const entry = this.byDigest.get(digest);
+    if (entry === undefined) return;
+    this.byDigest.delete(digest);
+    const digests = this.digestsByWorkspace.get(entry.call.workspaceId);
+    digests?.delete(digest);
+    if (digests?.size === 0) this.digestsByWorkspace.delete(entry.call.workspaceId);
+    entry.revoke.abort();
+  }
+}

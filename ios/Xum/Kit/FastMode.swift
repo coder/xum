@@ -14,7 +14,7 @@ enum FastMode {
         let providers = routing.providers
         let resolved = resolvedRoute(model, routing: routing)
         if openaiServiceTierAvailable(model, routing: routing, resolvedRoute: resolved) { return .openai }
-        if anthropicAvailable(model, providers: providers, resolvedRoute: resolved) { return .anthropic }
+        if anthropicAvailable(model, routing: routing, resolvedRoute: resolved) { return .anthropic }
         let normalized = ModelIdentity.normalizeToCanonical(model)
         let capability = ModelIdentity.resolveModelForMetadata(normalized, providers: providers)
         guard normalized.split(separator: ":", maxSplits: 1).first == "xai",
@@ -48,7 +48,8 @@ enum FastMode {
     static func shownTier(_ chatTier: String?, provider: Provider, providers: JSONValue?) -> String? {
         if let chatTier { return chatTier }
         let config = providers?[provider.rawValue]
-        if provider == .anthropic { return config?["speed"]?.string == "fast" ? "priority" : nil }
+        // Anthropic has no provider default: its provider-wide `speed` is no longer read.
+        if provider == .anthropic { return nil }
         return config?["serviceTier"]?.string
     }
 
@@ -144,23 +145,43 @@ enum FastMode {
         return (providers?["openai"]?["wireFormat"]?.string ?? "responses") != "chatCompletions"
     }
 
-    /// anthropicFastModeAvailable: the first-party Claude API on a documented model only.
-    static func anthropicAvailable(_ model: String, providers: JSONValue?, resolvedRoute: String) -> Bool {
+    /// anthropicFastModeAvailable: the request is built with the Anthropic SDK (the only one
+    /// that sends `speed`), the model has Fast mode, and beta features are on. The endpoint is
+    /// not judged: a base URL proxy, custom provider or Coder instance answers for its upstream.
+    static func anthropicAvailable(_ model: String, routing: ProviderRouting, resolvedRoute: String) -> Bool {
+        let providers = routing.providers
         let anthropic = providers?["anthropic"]
         if providers != nil, absent(anthropic) { return false }
         // Every Fast request carries a beta header, which ZDR setups disable.
         if anthropic?["disableBetaFeatures"]?.bool == true { return false }
-        if let baseUrl = anthropic?["baseUrlResolved"]?.string ?? anthropic?["baseUrl"]?.string,
-           !baseUrl.trimmingCharacters(in: .whitespaces).isEmpty,
-           URL(string: baseUrl.trimmingCharacters(in: .whitespaces))?.host?.lowercased() != "api.anthropic.com" {
-            return false
-        }
+        guard let target = anthropicWireCapabilityModel(model, routing: routing, resolvedRoute: resolvedRoute) else { return false }
+        return ThinkingPolicy.stripPrefixes(target)
+            .range(of: "^claude-(?:opus-(?:5|5-5)|fable-5-2|mythos-5-2)(?:-\\d{8})?$", options: .regularExpression) != nil
+    }
+
+    /// anthropicWireCapabilityModel: the Claude model an Anthropic-wire route reaches, nil on
+    /// any other wire (OpenRouter, Vercel, Bedrock and Copilot use their own SDKs).
+    private static func anthropicWireCapabilityModel(_ model: String, routing: ProviderRouting, resolvedRoute: String) -> String? {
+        let providers = routing.providers
         let prefix = String(model.split(separator: ":", maxSplits: 1, omittingEmptySubsequences: false).first ?? "")
-        if ModelIdentity.isCustomProvider(providers?[prefix]) { return false }
-        guard ReasoningModes.providerOptionsRoute(model, providers: providers, resolvedRoute: resolvedRoute) == "direct" else { return false }
+        if ModelIdentity.isCustomProvider(providers?[prefix]) {
+            guard providers?[prefix]?["providerType"]?.string == "anthropic-messages" else { return nil }
+            let mapped = ModelIdentity.resolveModelForMetadata(model, providers: providers)
+            return mapped != model ? mapped : "anthropic:\(model.dropFirst(prefix.count + 1))"
+        }
+        let route = ReasoningModes.providerOptionsRoute(model, providers: providers, resolvedRoute: resolvedRoute)
+        if route == "coder" {
+            guard !ModelIdentity.isCustomProvider(providers?["coder"]),
+                  let wire = routing.coderRouteGatewayModelId(model)
+                      .flatMap({ ModelIdentity.coderWireCanonical($0, coder: providers?["coder"]) }),
+                  wire.origin == "anthropic" else { return nil }
+            return model.hasPrefix("coder:")
+                ? (ModelIdentity.coderGatewayMetadataModel(model, providers: providers) ?? "anthropic:\(wire.modelId)")
+                : ModelIdentity.resolveModelForMetadata(ModelIdentity.normalizeToCanonical(model), providers: providers)
+        }
+        guard route == "direct" else { return nil }
         let normalized = ModelIdentity.normalizeToCanonical(model)
-        guard normalized.hasPrefix("anthropic:") else { return false }
-        let target = ThinkingPolicy.stripPrefixes(ModelIdentity.resolveModelForMetadata(normalized, providers: providers))
-        return target.range(of: "^claude-(?:opus-(?:5|5-5)|fable-5-2|mythos-5-2)(?:-\\d{8})?$", options: .regularExpression) != nil
+        guard normalized.hasPrefix("anthropic:") else { return nil }
+        return ModelIdentity.resolveModelForMetadata(normalized, providers: providers)
     }
 }

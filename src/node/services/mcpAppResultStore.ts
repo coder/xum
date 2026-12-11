@@ -6,6 +6,7 @@ import assert from "@/common/utils/assert";
 import {
   isMcpAppResourceUri,
   MCP_APP_MODEL_CONTEXT_MAX_BYTES,
+  MCP_APP_MODEL_CONTEXT_MAX_VIEWS,
   MCP_APP_WIDGET_STATE_MAX_BYTES,
 } from "@/common/utils/mcpApps";
 import { log } from "@/node/services/log";
@@ -75,8 +76,6 @@ export type McpAppResultRecord = z.infer<typeof McpAppResultRecordSchema>;
 
 /** ui/update-model-context per view, in `<sessionDir>/` (outside the pruned results dir). */
 export const MCP_APP_MODEL_CONTEXT_FILE = "mcp-app-model-context.json";
-/** Views whose latest model context is kept per workspace (oldest update dropped first). */
-export const MCP_APP_MODEL_CONTEXT_MAX_VIEWS = 4;
 
 const McpAppModelContextSchema = z.object({
   toolCallId: z.string().min(1),

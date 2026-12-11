@@ -31,6 +31,7 @@ import { RUNTIME_SCRATCH_DIR_NAME } from "@/node/runtime/runtimeScratchDir";
 import { RuntimeError } from "@/node/runtime/Runtime";
 import * as agentDefinitionsService from "@/node/services/agentDefinitions/agentDefinitionsService";
 import { DisposableTempDir } from "@/node/services/tempDir";
+import type { XumToolBridgeTurn } from "@/node/services/xumToolBridge/xumToolBridgeService";
 
 import { createTaskTool } from "./tools/task";
 import { createTestToolConfig } from "./tools/testHelpers";
@@ -1212,7 +1213,9 @@ describe("AIService turn engine events", () => {
   async function createForwardingHarness(
     tempDirName: string,
     request: Partial<Parameters<AIService["streamMessage"]>[0]> = {},
-    modelFallbacks?: Record<string, { models: string[] }>
+    modelFallbacks?: Record<string, { models: string[] }>,
+    /** Resolve each model to itself, so a fallback gets its own provider. */
+    useRequestedModelString?: boolean
   ): Promise<{
     historyService: HistoryService;
     service: AIService;
@@ -1261,6 +1264,7 @@ describe("AIService turn engine events", () => {
       metadata: createLocalWorkspaceMetadata(workspaceId, xumHome.path),
       startStreamCalls,
       model: { specificationVersion: "v4" } as unknown as LanguageModel,
+      useRequestedModelString,
     });
     const result = await service.streamMessage({
       messages: [createMuxMessage("user-message", "user", "hello")],
@@ -1365,6 +1369,21 @@ describe("AIService turn engine events", () => {
       ["stream-token", budgetOf(primary)],
       ["stream-token", budgetOf(fallback)],
     ]);
+  });
+
+  it("a refusal fallback's request records its own provider's namespace", async () => {
+    // After the hop, a continuous-compaction prefix rebuilds for the fallback's client.
+    const primary = "openai:gpt-5.2";
+    const fallback = "anthropic:claude-haiku-4-5";
+    using harness = await createForwardingHarness(
+      "ai-service-fallback-replay-namespace",
+      { modelString: primary },
+      { [primary]: { models: [fallback] } },
+      true
+    );
+    expect(harness.startStreamCalls[0]?.toolCallReplayNamespace).toBe("openai");
+    const prepared = await harness.startStreamCalls[0]?.modelFallback?.prepare(fallback);
+    expect(prepared?.success && prepared.data.toolCallReplayNamespace).toBe("anthropic");
   });
 
   it("a refusal fallback's tool hooks report the fallback model", async () => {
@@ -1703,6 +1722,7 @@ describe("AIService.streamMessage compaction boundary slicing", () => {
     planPayloadMessageIds: string[][];
     preparedPayloadMessageIds: string[][];
     preparedToolNamesForSentinel: string[][];
+    preparedToolCallReplayNamespaces: Array<string | undefined>;
     streamSystemContextMuxScopes: XumToolScope[];
     streamSystemContextMemoryToolFlags: Array<boolean | undefined>;
     streamSystemContextStatusPageFlags: Array<boolean | undefined>;
@@ -1755,6 +1775,7 @@ describe("AIService.streamMessage compaction boundary slicing", () => {
     const planPayloadMessageIds: string[][] = [];
     const preparedPayloadMessageIds: string[][] = [];
     const preparedToolNamesForSentinel: string[][] = [];
+    const preparedToolCallReplayNamespaces: Array<string | undefined> = [];
     const streamSystemContextMuxScopes: XumToolScope[] = [];
     const streamSystemContextMemoryToolFlags: Array<boolean | undefined> = [];
     const streamSystemContextStatusPageFlags: Array<boolean | undefined> = [];
@@ -1796,6 +1817,7 @@ describe("AIService.streamMessage compaction boundary slicing", () => {
           pipelineArgs.messagesWithSentinel.map((message) => message.id)
         );
         preparedToolNamesForSentinel.push(pipelineArgs.toolNamesForSentinel);
+        preparedToolCallReplayNamespaces.push(pipelineArgs.toolCallReplayNamespace);
       },
       onExtractToolInstructions: (sources) => toolInstructionSources.push(sources),
       onResolveAgentForStream: (resolveArgs) =>
@@ -1813,6 +1835,7 @@ describe("AIService.streamMessage compaction boundary slicing", () => {
       planPayloadMessageIds,
       preparedPayloadMessageIds,
       preparedToolNamesForSentinel,
+      preparedToolCallReplayNamespaces,
       streamSystemContextMuxScopes,
       streamSystemContextMemoryToolFlags,
       streamSystemContextStatusPageFlags,
@@ -1929,6 +1952,56 @@ describe("AIService.streamMessage compaction boundary slicing", () => {
     expect(xumEnv?.MUX_COSTS_USD).toBe(expected);
     expect(xumEnv?.XUM_COSTS_USD).toBe(expected);
   });
+
+  // bash-only experiment: only with it on does bash get the `xum tool` bridge, whose requests
+  // resolve the tools the turn attempt sent and are keyed by the turn's assistant message.
+  it.each([true, false])(
+    "gives bash the xum tool bridge only with bash-only on (%s)",
+    async (on) => {
+      using xumHome = new DisposableTempDir("ai-service-xum-tool-bridge");
+      const metadata = createLocalWorkspaceMetadata("xum-tool-bridge", xumHome.path);
+      const readTool = tool({
+        description: "read",
+        inputSchema: jsonSchema({ type: "object" }),
+        execute: () => Promise.resolve(""),
+      });
+      const harness = createHarness(xumHome.path, metadata, {
+        allTools: { file_read: readTool },
+        experimentsService: await experimentsServiceWith(
+          xumHome.path,
+          on ? [EXPERIMENT_IDS.BASH_ONLY] : []
+        ),
+      });
+      const turns: XumToolBridgeTurn[] = [];
+      const published: Array<Readonly<Record<string, Tool>>> = [];
+      harness.service.turnRequestBuilderBindings.xumToolBridge = {
+        forTurn: (turn) => {
+          turns.push(turn);
+          return {
+            bash: { openCall: () => Promise.resolve(null) },
+            publishTools: (tools) => published.push(tools),
+          };
+        },
+      };
+
+      const result = await harness.service.streamMessage({
+        messages: [createMuxMessage("user", "user", "hello")],
+        workspaceId: metadata.id,
+        modelString: KNOWN_MODELS.SONNET.id,
+        thinkingLevel: "off",
+      });
+
+      expect(result.success).toBe(true);
+      const toolConfig = harness.getToolsForModelSpy.mock.calls[0]?.[1];
+      expect(toolConfig?.xumToolBridge !== undefined).toBe(on);
+      expect(turns.length).toBe(on ? 1 : 0);
+      if (on) {
+        expect(turns[0].workspaceId).toBe(metadata.id);
+        expect(turns[0].messageId).toBe(toolConfig?.hookTurn?.turnId ?? "");
+        expect(published.map((tools) => Object.keys(tools))).toEqual([["file_read"]]);
+      }
+    }
+  );
 
   describe("startup transport failures (#4438)", () => {
     const transportError = () => new RuntimeError("ssh: Connection refused", "network");
@@ -2902,9 +2975,10 @@ describe("AIService.streamMessage compaction boundary slicing", () => {
 
   // Anthropic limits Fast mode to some models (Opus 5 needs a waitlist) and rejects `speed: "fast"`
   // elsewhere, so a refusal fallback must not inherit the refused model's Fast pick.
+  // Only a pick turns Fast on (the provider-wide speed is no longer read; see
+  // providerModelFactory.test.ts), so the chat's pick is the one case.
   it.each([
     { pick: "the chat's Fast pick", chatTier: "priority" as const, providerSpeed: undefined },
-    { pick: "the provider's Fast preference", chatTier: undefined, providerSpeed: "fast" as const },
   ])("a refusal fallback never sends Anthropic Fast mode ($pick)", async (c) => {
     using xumHome = new DisposableTempDir("ai-service-fallback-no-fast");
     const sourceModel = KNOWN_MODELS.FABLE.id;
@@ -5472,6 +5546,33 @@ describe("AIService.streamMessage compaction boundary slicing", () => {
     const initialMetadata = initialMetadataFromStartStreamCall(startStreamCall);
     expect(initialMetadata.routeProvider).toBe("openrouter");
   });
+
+  it.each(["openrouter", "bedrock"] as const)(
+    "hands the stream the namespace the request's messages were converted for on %s",
+    async (routeProvider) => {
+      // A continuous-compaction prefix rebuilt for this stream converts its rows for this
+      // namespace (StreamManager.getPrefixSwapPreparation), so it must be the live one.
+      using xumHome = new DisposableTempDir("ai-service-replay-namespace");
+      const projectPath = path.join(xumHome.path, "project");
+      await fs.mkdir(projectPath, { recursive: true });
+      const metadata = createLocalWorkspaceMetadata("workspace-replay-namespace", projectPath);
+      const harness = createHarness(xumHome.path, metadata, {
+        routeProvider,
+        useRequestedModelString: true,
+      });
+
+      const result = await harness.service.streamMessage({
+        messages: [createMuxMessage("latest-user", "user", "continue")],
+        workspaceId: metadata.id,
+        modelString: "anthropic:claude-opus-5-5",
+        thinkingLevel: "off",
+      });
+
+      expect(result.success).toBe(true);
+      expect(harness.preparedToolCallReplayNamespaces).toEqual([routeProvider]);
+      expect(harness.startStreamCalls[0]?.toolCallReplayNamespace).toBe(routeProvider);
+    }
+  );
 
   it.each([
     // An explicit base URL: a host ANTHROPIC_BASE_URL would otherwise decide the route.

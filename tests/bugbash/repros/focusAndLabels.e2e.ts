@@ -6,7 +6,7 @@ import type { Screen } from "e2e";
 import { expect } from "e2e";
 import { KNOWN_MODELS } from "../../../src/common/constants/knownModels";
 import { formatModelDisplayName } from "../../../src/common/utils/ai/modelDisplay";
-import { disableTutorials, openPlayground } from "./helpers";
+import { disableTutorials, openPlayground, setAnthropicBetaFeatures } from "./helpers";
 
 test(
   "Ctrl+I focuses the composer on the new-workspace screen",
@@ -187,12 +187,19 @@ test(
   { tags: ["bugbash", "5693"] },
   async ({ app, screen, browser }) => {
     await browser.setViewport({ width: 1440, height: 900 });
-    // The seeded Anthropic provider uses a loopback base URL, so fast mode is unavailable.
-    await openPlayground(app, screen, browser);
-    await screen.getByRole("textbox", "Message").tap();
+    // Xum sends Fast mode to every Anthropic endpoint (#8528), the seeded loopback one included.
+    // With Anthropic beta features off it cannot: every Fast request carries a beta header.
+    await setAnthropicBetaFeatures(app, false);
+    try {
+      await openPlayground(app, screen, browser);
+      await screen.getByRole("textbox", "Message").tap();
 
-    await browser.keyboard.press("Control+Shift+F");
-    await expect(screen.getByText(/^Fast mode is not available/)).toBeVisible();
+      await browser.keyboard.press("Control+Shift+F");
+      await expect(screen.getByText(/^Fast mode is not available/)).toBeVisible();
+    } finally {
+      // Every repro in a run shares this server: turn them back on, also after a failure.
+      await setAnthropicBetaFeatures(app, true);
+    }
   }
 );
 

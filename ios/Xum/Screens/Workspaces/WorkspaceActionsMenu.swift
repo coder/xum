@@ -4,7 +4,7 @@ import UIKit
 /// Every workspace action, defined once: swipe actions, the row context menu, the chat "..."
 /// menu and workspace info draw their labels, symbols, order and roles from here.
 enum WorkspaceAction: Hashable {
-    case togglePinned, rename, generateTitle, configureMCP, configureHeartbeat, fork, markUnread, markRead, copyName, archive, delete
+    case togglePinned, rename, generateTitle, configureMCP, configureHeartbeat, configureGoal, fork, markUnread, markRead, copyName, archive, delete
 
     /// The web's row labels (WorkspaceActionsMenuContent.tsx ACTION_ROWS, UNPIN_ROW): one noun for
     /// every kind of workspace. Mark read, Copy workspace name and Delete workspace are the phone's
@@ -16,6 +16,9 @@ enum WorkspaceAction: Hashable {
         case .generateTitle: "Generate new title"
         case .configureMCP: "Configure MCP servers"
         case .configureHeartbeat: "Configure heartbeat"
+        // The Goal section lives two levels down on the phone (Workspace info > Stats menu > Goal),
+        // so the menu points at it like the web's always-visible sidebar tab does.
+        case .configureGoal: "Configure goal"
         case .fork: "Fork workspace"
         case .markUnread: "Mark unread"
         // The web marks a chat read only by opening it; a swipe needs the inverse action too.
@@ -33,6 +36,7 @@ enum WorkspaceAction: Hashable {
         case .generateTitle: "sparkles"
         case .configureMCP: "server.rack"
         case .configureHeartbeat: "waveform.path.ecg"
+        case .configureGoal: "target"
         case .fork: "arrow.triangle.branch"
         case .markUnread: "envelope.badge"
         case .markRead: "envelope.open"
@@ -50,12 +54,15 @@ enum WorkspaceAction: Hashable {
     /// title, settings (MCP for every workspace), the row's read state (plus copy), then lifecycle. `unread` is nil where the
     /// read state does not apply (the open chat, the selected sidebar row). Scratch chats have no
     /// repository, so no Fork; sub-agents cannot be pinned and never fire heartbeats. Empty groups
-    /// are dropped.
-    static func groups(_ w: Workspace, unread: Bool?) -> [[WorkspaceAction]] {
+    /// are dropped. `configureGoal` joins the settings group on the chat surface only: Workspace
+    /// info lives in the chat, and a child workspace's Goal section is the web's read-only
+    /// "No goal is set" note, so it has nothing to configure.
+    static func groups(_ w: Workspace, unread: Bool?, configureGoal: Bool = false) -> [[WorkspaceAction]] {
         [
             w.isPinnable ? [.togglePinned] : [],
             [.rename, .generateTitle],
-            [.configureMCP] + (w.canConfigureHeartbeat ? [.configureHeartbeat] : []),
+            [.configureMCP] + (w.canConfigureHeartbeat ? [.configureHeartbeat] : [])
+                + (configureGoal && w.canConfigureGoal ? [.configureGoal] : []),
             (unread.map { $0 ? [.markRead] : [.markUnread] } ?? []) + [.copyName],
             (w.isScratch ? [] : [.fork]) + [.archive, .delete],
         ].filter { !$0.isEmpty }
@@ -67,7 +74,7 @@ enum WorkspaceAction: Hashable {
         if w.isSideChat { return [] }
         return switch surface {
         case .list: groups(w, unread: unread)
-        case .chat: groups(w, unread: nil)
+        case .chat: groups(w, unread: nil, configureGoal: true)
         // Workspace info's More menu (docs/02 §10): copy, Fork, then Archive on its own.
         case .info: [[.copyName] + (w.isScratch ? [] : [.fork]), [.archive]]
         }
@@ -111,6 +118,8 @@ extension AppModel {
         case .rename: workspaceDialog = .rename(w)
         case .configureHeartbeat: workspaceDialog = .heartbeat(w)
         case .configureMCP: workspaceDialog = .mcp(w)
+        // The chat's own store answers with GoalTabRequest; ChatView opens Workspace info on Goal.
+        case .configureGoal: chatStore(w.id)?.openGoalTab()
         case .markUnread: list.markUnread(w.id)
         case .markRead: list.markRead(w.id)
         case .copyName: UIPasteboard.general.string = w.displayName

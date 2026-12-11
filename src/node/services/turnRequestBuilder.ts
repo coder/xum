@@ -72,6 +72,7 @@ import {
   getForcedXaiSearchToolNames,
   getToolsForModel,
   supportsAnthropicToolSearch,
+  type BashVariant,
   type MCPPromptRuntime,
   type ToolConfiguration,
 } from "@/common/utils/tools/tools";
@@ -121,6 +122,12 @@ import type { DesktopNotifications } from "@/node/services/desktopNotifications/
 import type { HostFiles, HostPaths } from "@/node/services/hostFiles/hostFiles";
 import type { RuntimeFactory } from "@/node/services/runtimeFactory/runtimeFactoryService";
 import type { BashAiProxyService } from "@/node/services/bashAiProxy/bashAiProxyService";
+import type {
+  BashCallBridge,
+  TurnBridge,
+  XumToolBridgeService,
+  XumToolBridgeTurn,
+} from "@/node/services/xumToolBridge/xumToolBridgeService";
 import type { ComputerUseService } from "@/node/services/computerUse/computerUseService";
 import type { DevToolsService } from "@/node/services/devToolsService";
 import type { ExperimentsService } from "@/node/services/experimentsService";
@@ -294,6 +301,19 @@ function mcpServerMapsEqual(a: MCPServerMap | undefined, b: MCPServerMap | undef
   return aKeys.every(
     (key, index) => key === bKeys[index] && JSON.stringify(a[key]) === JSON.stringify(b[key])
   );
+}
+
+/**
+ * The bash tool of a turn. Bash-only bash is forced on only for tests, with the bash-only
+ * experiment and XUM_TEST_BASH_ONLY_BASH=1 together, until the bash-only tool mode selects it.
+ */
+export function resolveBashVariant(
+  isExperimentEnabled: (id: ExperimentId) => boolean,
+  env: Readonly<Record<string, string | undefined>>
+): BashVariant {
+  return isExperimentEnabled(EXPERIMENT_IDS.BASH_ONLY) && env.XUM_TEST_BASH_ONLY_BASH === "1"
+    ? "bashOnly"
+    : "flat";
 }
 
 export function resolveMuxProjectRootForHostFs(
@@ -1109,6 +1129,31 @@ export interface TurnRequestBuilderBindings extends OauthServiceBindings {
   computerUseService?: ComputerUseService;
   /** Routes AI calls from bash commands through Xum so their spend is accounted. */
   bashAiProxy?: Pick<BashAiProxyService, "envFor" | "noteBlocked">;
+  /** The `xum tool` bridge of this process (bash-only experiment). */
+  xumToolBridge?: Pick<XumToolBridgeService, "forTurn">;
+}
+
+type AttemptXumToolBridge = Omit<TurnBridge, "bash"> & {
+  readonly bash: BashCallBridge | undefined;
+};
+
+const NO_XUM_TOOL_BRIDGE: AttemptXumToolBridge = { bash: undefined, publishTools: () => undefined };
+
+/**
+ * The `xum tool` bridge of a turn attempt's bash calls: with the bash-only experiment on a local
+ * or worktree runtime only. Other runtimes cannot reach a host loopback listener or run the
+ * host's `xum`; Windows bash needs PATH translation that the shim does not do yet.
+ */
+function xumToolBridgeOpener(
+  bridge: TurnRequestBuilderBindings["xumToolBridge"],
+  experimentEnabled: boolean,
+  runtimeType: ReturnType<typeof getRuntimeType>
+): (turn: XumToolBridgeTurn) => AttemptXumToolBridge {
+  const usable =
+    experimentEnabled &&
+    (runtimeType === "local" || runtimeType === "worktree") &&
+    process.platform !== "win32";
+  return usable && bridge !== undefined ? (turn) => bridge.forTurn(turn) : () => NO_XUM_TOOL_BRIDGE;
 }
 
 /**
@@ -2699,6 +2744,11 @@ export class TurnRequestBuilder {
     const memoryToolEligible =
       memoryExperimentEnabled && this.dependencies.bindings.memoryService !== undefined;
     const runtimeType = getRuntimeType(metadata.runtimeConfig);
+    const openXumToolBridge = xumToolBridgeOpener(
+      this.dependencies.bindings.xumToolBridge,
+      isExperimentEnabled(EXPERIMENT_IDS.BASH_ONLY),
+      runtimeType
+    );
     // The scratch dir lives where commands run: the host session dir for local/worktree, the
     // remote host or container otherwise (runtimeScratchDir.ts). Undefined leaves
     // XUM_SCRATCH_DIR unset, e.g. a devcontainer whose daemon cannot see host paths. Remote
@@ -3303,6 +3353,7 @@ export class TurnRequestBuilder {
       memoryAccess,
       memoryScopes: resolveMemoryScopes(tokenBudgetEnabled),
       contextBudgetRolloverAvailable,
+      bashVariant: resolveBashVariant(isExperimentEnabled, process.env),
       // Experiments for inheritance to subagents and workflow tool gating.
       experiments: {
         ...experiments,
@@ -3368,7 +3419,7 @@ export class TurnRequestBuilder {
     // outrank tool results, and a view update must not change the cached system prefix.
     // chat.jsonl keeps it only as that row's MuxMetadata.mcpAppContext, so later requests send
     // it at the same place and the cached prefix holds; a changed context rides on the newest
-    // row. It never becomes user text. A new block goes in only (1) for servers this turn actually
+    // row, alone once the blocks before it pass the context budget. It never becomes user text. A new block goes in only (1) for servers this turn actually
     // enabled (the validated inventory above; none when the serve failed closed), (2) attributed
     // to the server and view named by the view's result record, inside the block, whose text
     // cannot close a <view> or the block, so nothing after the host's own closing tag can pose
@@ -3434,11 +3485,15 @@ export class TurnRequestBuilder {
             seed.effectiveThinkingLevel
           ).providerRequestMessages;
 
+        // Bridge requests resolve the tools this attempt sends (published below, once assembly
+        // is final).
+        const turnBridge = openXumToolBridge({ workspaceId, messageId: assistantMessageId });
         const getToolsStartedAt = this.hostClock.nowMs();
         const allTools = await getToolsForModel(
           seed.toolsModelString,
           {
             ...toolsForModelConfig,
+            xumToolBridge: turnBridge.bash,
             hookTurn: { ...hookTurn },
             capabilityModelString: seed.capabilityModelString,
             // Per attempt: a fallback model that calls set_goal must price and
@@ -3633,6 +3688,7 @@ export class TurnRequestBuilder {
           tools: attemptTools,
           ptcEnabled,
         });
+        turnBridge.publishTools(attemptTools);
 
         // The window section goes last, resolved from the rows being sent, so start() can
         // re-render it without rerunning assembly middleware or tool construction.
@@ -3861,6 +3917,7 @@ export class TurnRequestBuilder {
           forcedFirstStepToolNames,
           providerOptions: preparedAttempt.providerOptions,
           anthropicCacheTtl: effectiveAnthropicCacheTtl,
+          toolCallReplayNamespace: attemptPayload.toolCallReplayNamespace,
           headers: preparedAttempt.requestHeaders,
           resolvedOverrides: preparedAttempt.resolvedOverrides,
           currentEffectiveLevelRef: preparedAttempt.currentEffectiveLevelRef,
@@ -4388,6 +4445,7 @@ export class TurnRequestBuilder {
                   contextBudgetTurnAnchor: nextRequest.contextBudgetTurnAnchor,
                   providerOptions: nextRequest.providerOptions,
                   anthropicCacheTtl: nextRequest.anthropicCacheTtl,
+                  toolCallReplayNamespace: nextRequest.toolCallReplayNamespace,
                   headers: nextHeaders,
                   callSettingsOverrides: nextRequest.resolvedOverrides.standard,
                   thinkingLevel: nextRequest.effectiveThinkingLevel,
@@ -4451,6 +4509,7 @@ export class TurnRequestBuilder {
         },
         providerOptions: streamProviderOptions,
         anthropicCacheTtl: primaryRequest.anthropicCacheTtl,
+        toolCallReplayNamespace: primaryRequest.toolCallReplayNamespace,
         maxOutputTokens,
         toolPolicy: effectiveToolPolicy,
         providedStreamToken: streamToken,

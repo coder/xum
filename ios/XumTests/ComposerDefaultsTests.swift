@@ -72,6 +72,23 @@ struct ComposerDefaultsTests {
         #expect(savedAuto.autoModel && !savedAuto.autoThinking && savedAuto.reasoningMode == "pro")
     }
 
+    /// A chat without its own speed starts at its agent's chat speed (its own entry, then its
+    /// declared bases, never the implicit Exec base); the delegated speed never reaches a chat.
+    @Test func aChatStartsAtItsAgentsChatSpeed() {
+        let config: JSONValue = ["agentAiDefaults": ["exec": ["chatServiceTier": "priority", "serviceTier": "ultrafast"],
+                                                     "bad": ["chatServiceTier": "warp"]]]
+        func tier(_ agent: String, bases: [String: String] = [:], saved: JSONValue? = nil) -> String? {
+            AgentDefaults.selection(config, agentId: agent, projectPath: nil, bases: bases, saved: saved).serviceTier
+        }
+        #expect(tier("exec") == "priority")
+        #expect(tier("review", bases: ["review": "exec"]) == "priority")
+        #expect(tier("custom") == nil)
+        #expect(tier("bad") == nil)
+        // A saved bucket's speed wins; one without a speed still inherits.
+        #expect(tier("exec", saved: ["serviceTier": "default"]) == "default")
+        #expect(tier("exec", saved: ["model": "openai:gpt-6-luna"]) == "priority")
+    }
+
     /// buildSendMessageOptions: Auto flags only when on, and only while the experiment is on.
     @Test func sendOptions() {
         var s = AgentDefaults.Selection(reasoningMode: "pro", serviceTier: "priority", autoModel: true)

@@ -86,7 +86,9 @@ import {
 import { NotificationEngine } from "@/node/services/agentNotifications/NotificationEngine";
 import { TodoListReminderSource } from "@/node/services/agentNotifications/sources/TodoListReminderSource";
 import { HomeClutterReminderSource } from "@/node/services/agentNotifications/sources/HomeClutterReminderSource";
-import { getAvailableTools } from "@/common/utils/tools/toolDefinitions";
+import { BashOnlyBashArgsSchema, getAvailableTools } from "@/common/utils/tools/toolDefinitions";
+import { bashInput } from "@/common/utils/tools/bashInput";
+import assert from "@/common/utils/assert";
 import { sanitizeMCPToolsForOpenAI } from "@/common/utils/tools/schemaSanitizer";
 import type { ToolSearchRuntime } from "@/common/utils/tools/toolCatalog";
 import type { MCPPromptDescriptor } from "@/common/orpc/schemas/mcp";
@@ -94,6 +96,7 @@ import type { MCPPromptDescriptor } from "@/common/orpc/schemas/mcp";
 import type { Result } from "@/common/types/result";
 import type { Runtime } from "@/node/runtime/Runtime";
 import type { InitStateManager } from "@/node/services/initStateManager";
+import type { BashCallBridge } from "@/node/services/xumToolBridge/xumToolBridgeService";
 import type { BackgroundProcessManager } from "@/node/services/backgroundProcessManager";
 import type { DesktopSessionManager } from "@/node/services/desktop/DesktopSessionManager";
 import type { DesktopNotifications } from "@/node/services/desktopNotifications/desktopNotifications";
@@ -160,6 +163,8 @@ export interface WorkflowResumeServiceInput {
   script?: WorkflowServiceScriptInput;
 }
 
+export type BashVariant = "flat" | "bashOnly";
+
 export interface ToolConfiguration {
   /** Working directory for command execution - actual path in runtime's context (local or remote) */
   cwd: string;
@@ -203,8 +208,19 @@ export interface ToolConfiguration {
   xaiSearchParameters?: NonNullable<NonNullable<MuxProviderOptions["xai"]>["searchParameters"]>;
   /** Overflow policy for bash tool output (optional, not exposed to AI) */
   overflow_policy?: "truncate" | "tmpfile";
+  /**
+   * The bash tool the model gets. "bashOnly": `{command, description, async_after_ms?}`, no default
+   * deadline, moved to the background after async_after_ms. Absent: flat bash.
+   */
+  bashVariant?: BashVariant;
   /** Background process manager for bash tool (optional, AI-only) */
   backgroundProcessManager?: BackgroundProcessManager;
+  /**
+   * The `xum tool` bridge of this turn attempt (bash-only experiment on, local or worktree
+   * runtime). Present: each bash call gets its own bridge token and the `xum` shim, and loses
+   * the instance API token.
+   */
+  xumToolBridge?: BashCallBridge;
   /** Live session queue decision, shared with stream boundaries; never cached by process managers. */
   hasQueuedMessages?: (dispatchMode?: "tool-end" | "turn-end") => boolean;
   /**
@@ -672,6 +688,31 @@ function homeClutterSource(config: ToolConfiguration): HomeClutterReminderSource
     scanner: getSharedClutterScanner(homeDir, config.hostFiles),
     clock: config.clock,
   });
+}
+
+/**
+ * Bash-only bash as the model sees it: `{command, description, async_after_ms?}`. Its execute maps
+ * the model's input to the internal view once (bashInput) and runs the hook-wrapped bash with it,
+ * so hooks see and rewrite the internal view (withHooks reads the schema of the tool it wrapped).
+ * Nothing maps back: the schema has no transform, so history keeps the bytes the model sent.
+ */
+function wrapBashForBashOnly(
+  tools: Record<string, Tool>,
+  config: ToolConfiguration
+): Record<string, Tool> {
+  const internalBash = tools.bash;
+  if (config.bashVariant !== "bashOnly" || internalBash?.execute == null) return tools;
+
+  const internalExecute = internalBash.execute;
+  const modelBash: Tool = Object.assign(cloneToolPreservingDescriptors(internalBash), {
+    inputSchema: BashOnlyBashArgsSchema,
+    execute: (modelArgs: unknown, options: Parameters<typeof internalExecute>[1]): unknown => {
+      const view = bashInput(modelArgs);
+      assert(view != null, "the bash-only schema admitted an input bashInput cannot read");
+      return internalExecute.call(internalBash, view, options);
+    },
+  });
+  return { ...tools, bash: modelBash };
 }
 
 export { deriveToolHookConfig } from "@/node/services/tools/withHooks";
@@ -1313,6 +1354,9 @@ export async function getToolsForModel(
 
   // Apply hook wrapping (hooks wrap each tool execution)
   finalTools = wrapToolsWithHooks(finalTools, config);
+
+  // Outside the hooks, so they see the internal view the model's bash-only input maps to.
+  finalTools = wrapBashForBashOnly(finalTools, config);
 
   // Then apply model-only notifications (adds notifications to results)
   finalTools = wrapToolsWithModelOnlyNotifications(finalTools, config);
