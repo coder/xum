@@ -2793,6 +2793,7 @@ export class TurnRequestBuilder {
         sessionsDir: this.dependencies.config.sessionsDir,
         runtime,
         multiProject: isMultiProject(metadata),
+        files: this.dependencies.historyService.files,
       });
       scratchDir =
         scratchSpec.kind === "host"

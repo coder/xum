@@ -120,6 +120,25 @@ describe("runtimeScratchDir", () => {
       // Local multi-project workspaces keep their host scratch dir.
       expect((await spec({ type: "local" }, { multiProject: true })).kind).toBe("host");
     });
+
+    // Upgraded installs link ~/.xum to ~/.mux; their scratch dir keeps the ~/.xum spelling.
+    test.skipIf(process.platform === "win32")(
+      "keeps the spelling of a linked Xum home",
+      async () => {
+        await fs.mkdir(path.join(tempDir, ".mux", "sessions"), { recursive: true });
+        await fs.symlink(path.join(tempDir, ".mux"), path.join(tempDir, ".xum"));
+        const linkedSessionsDir = path.join(tempDir, ".xum", "sessions");
+
+        expect(
+          await resolveScratchDirSpec({
+            runtimeConfig: { type: "local" },
+            workspaceId: "ws1",
+            sessionsDir: linkedSessionsDir,
+            runtime: remoteHome,
+          })
+        ).toEqual({ kind: "host", dir: path.join(linkedSessionsDir, "ws1", "scratch") });
+      }
+    );
   });
 
   describe("canBindMountHostPathsIntoContainers", () => {

@@ -24,6 +24,8 @@ export interface SessionFiles {
     | "open"
     | "readdir"
     | "readFile"
+    // runtimeScratchDir.ts names a linked sessions dir by its real path for agent commands.
+    | "realpath"
     | "rename"
     | "rm"
     | "rmdir"

@@ -127,6 +127,20 @@ export function describeSessionFilesContract(
       { posixOnly: true }
     );
 
+    it(
+      "realpath follows a directory link to its target and fails with ENOENT on a missing path",
+      async (files, dir) => {
+        const target = path.join(dir, "target");
+        await files.promises.mkdir(target);
+        const link = path.join(dir, "link");
+        await symlink(files, target, link);
+        const realTarget = await files.promises.realpath(target);
+        expect(await files.promises.realpath(link)).toBe(realTarget);
+        expect(await errorCode(() => files.promises.realpath(path.join(dir, "no")))).toBe("ENOENT");
+      },
+      { posixOnly: true }
+    );
+
     it("a FileHandle reads, writes, syncs, stats and closes", async (files, dir) => {
       const file = path.join(dir, "chat.jsonl");
       const handle = await files.promises.open(file, "a+", 0o600);
