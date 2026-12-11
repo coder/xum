@@ -140,7 +140,54 @@ describe("bridged task", () => {
     expect(stopDescendantAgentTask).toHaveBeenCalledTimes(2);
     expect(stopDescendantAgentTask).toHaveBeenCalledWith("parent", "child-1");
     expect(stopDescendantAgentTask).toHaveBeenCalledWith("parent", "child-2");
-    expect(started).toEqual([{ kind: "tasks", taskIds: ["child-1", "child-2"] }]);
+    expect(started.at(-1)).toEqual({ kind: "tasks", taskIds: ["child-1", "child-2"] });
+  });
+
+  it("records each child as its create succeeds, before the other creates settle", async () => {
+    const { tool, create } = setup((taskId) =>
+      Promise.resolve({ reportMarkdown: `report of ${taskId}` })
+    );
+    const late = Promise.withResolvers<ReturnType<typeof create>>();
+    create.mockImplementationOnce(() =>
+      Ok({ taskId: "child-1", kind: "agent" as const, status: "running" as const })
+    );
+    create.mockImplementationOnce(() => late.promise as unknown as ReturnType<typeof create>);
+    const started: StartedWork[] = [];
+    const firstRecord = Promise.withResolvers<string>();
+    const call = tool.execute(
+      { agentId: "explore", prompt: "look", title: "Look", n: 2 },
+      {
+        toolCallId: "xumtool-1",
+        messages: [],
+        abortSignal: new AbortController().signal,
+        context: bridgedCallContext({
+          started: (work) => {
+            started.push(work);
+            firstRecord.resolve("recorded");
+            return Promise.resolve();
+          },
+        }),
+      }
+    );
+    // A crash now must leave restart cleanup the first child. A watchdog turns a missing
+    // record into a failed assertion.
+    let watchdog: ReturnType<typeof setTimeout> | undefined;
+    const first = await Promise.race([
+      firstRecord.promise,
+      new Promise<string>((resolve) => {
+        watchdog = setTimeout(() => resolve("no record"), 3_000);
+      }),
+    ]);
+    clearTimeout(watchdog);
+    expect(first).toBe("recorded");
+    expect(started).toEqual([{ kind: "tasks", taskIds: ["child-1"] }]);
+
+    late.resolve(Ok({ taskId: "child-2", kind: "agent" as const, status: "running" as const }));
+    await call;
+    expect(started).toEqual([
+      { kind: "tasks", taskIds: ["child-1"] },
+      { kind: "tasks", taskIds: ["child-1", "child-2"] },
+    ]);
   });
 
   it("waits on each child's report as soon as its create settles", async () => {

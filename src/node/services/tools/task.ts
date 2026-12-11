@@ -621,6 +621,32 @@ function announceCreatedTasks(
   }
 }
 
+/**
+ * Records a bridged call's children as each create succeeds, so a crash while other creates still
+ * run leaves restart cleanup a record of every child made so far. The writes run one at a time,
+ * each naming the children made by then in launch order. Each returned create settles once its
+ * child is queued for the record.
+ */
+function recordEachCreate(
+  bridged: BridgedCall,
+  creates: ReadonlyArray<Promise<Result<TaskCreateResult, string>>>
+) {
+  const taskIds: Array<string | undefined> = creates.map(() => undefined);
+  let written = Promise.resolve();
+  const recorded = creates.map(async (create, index) => {
+    const created = await create;
+    if (created.success) {
+      taskIds[index] = created.data.taskId;
+      const made = taskIds.filter((taskId) => taskId !== undefined);
+      written = written.then(() => bridged.started({ kind: "tasks", taskIds: made }));
+      // Read once every create settled; until then a failed write must not go unobserved.
+      written.catch(() => undefined);
+    }
+    return created;
+  });
+  return { recorded, written: () => written };
+}
+
 /** A child's report as a bridged call prints it, waited for with no backgrounding. */
 async function waitForChildReport(
   taskService: ReturnType<typeof requireTaskService>,
@@ -667,8 +693,9 @@ async function waitForBridgedAgentReports(params: {
   abortSignal: AbortSignal | undefined;
 }): Promise<unknown> {
   const { taskService, workspaceId } = params;
+  const { recorded, written } = recordEachCreate(params.bridged, params.creates);
   const reports = Promise.all(
-    params.creates.map(async (create) => {
+    recorded.map(async (create) => {
       const created = await create;
       return created.success
         ? await waitForChildReport(
@@ -682,14 +709,14 @@ async function waitForBridgedAgentReports(params: {
   );
   // A failed create or a stop rejects it before the reports are read.
   reports.catch(() => undefined);
-  const creating = Promise.allSettled(params.creates);
+  const creating = Promise.allSettled(recorded);
   const created = await raceWithAbortAndTimeout(creating, { signal: params.abortSignal });
   const settled = created.kind === "ok" ? created.value : await creating;
   const { createdTasks, failures } = collectTaskGroupCreates(settled);
   if (created.kind !== "ok") failures.unshift(new Error(BRIDGED_CALL_ENDED));
   announceCreatedTasks(params.config, workspaceId, params.toolCallId, createdTasks);
   const taskIds = createdTasks.map((task) => task.taskId);
-  if (taskIds.length > 0) await params.bridged.started({ kind: "tasks", taskIds });
+  await written();
   if (failures.length > 0) {
     await stopBridgedTasks(taskService, workspaceId, taskIds);
     throw failures[0];
