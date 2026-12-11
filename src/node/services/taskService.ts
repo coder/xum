@@ -401,6 +401,8 @@ interface AgentReportWaitOptions {
   abortSignal?: AbortSignal;
   requestingWorkspaceId?: string;
   backgroundOnMessageQueued?: boolean;
+  /** A blocking `xum tool task` waits (see PendingTaskWaiter.bridged). */
+  bridged?: boolean;
   onExecutionStarted?: () => void | Promise<void>;
 }
 
@@ -15866,6 +15868,10 @@ export class TaskService implements AgentTaskIntegration {
         // internal schema handoff as a user-visible sub-agent update.
         return;
       }
+      if (this.waiters.hasBridgedWaiter(childWorkspaceId)) {
+        // Bash-only (design 14): the blocking `xum tool` call prints only the final report.
+        return;
+      }
 
       const parentEntry = findWorkspaceEntry(cfg, parentWorkspaceId);
       if (!parentEntry) {
@@ -16410,6 +16416,7 @@ export class TaskService implements AgentTaskIntegration {
       taskId,
       requestingWorkspaceId,
       backgroundOnMessageQueued: false,
+      bridged: true,
       resolve: (report) => {
         waiter.cleanup();
         settle.resolve(report);
@@ -16598,6 +16605,7 @@ export class TaskService implements AgentTaskIntegration {
         taskId: request.taskId,
         requestingWorkspaceId: undefined,
         backgroundOnMessageQueued: false,
+        bridged: request.options?.bridged === true,
         resolve: (report) => {
           session.waiter.cleanup();
           settle.resolve(report);

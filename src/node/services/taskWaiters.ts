@@ -24,6 +24,11 @@ export interface PendingTaskWaiterReport {
 
 export interface PendingTaskWaiter extends BackgroundableForegroundWaiter {
   resolve: (report: PendingTaskWaiterReport) => void;
+  /**
+   * The wait of a blocking `xum tool` call (bash-only), which prints the final report alone: the
+   * task's progress reports wake nothing while it waits (design 14).
+   */
+  bridged?: boolean;
 }
 
 export interface PendingTaskStartWaiter {
@@ -227,6 +232,11 @@ export class TaskWaiters {
 
   hasPendingWaiters(taskId: string): boolean {
     return (this.pendingWaitersByTaskId.get(taskId)?.length ?? 0) > 0;
+  }
+
+  /** Whether a blocking `xum tool` call waits on the task's report (PendingTaskWaiter.bridged). */
+  hasBridgedWaiter(taskId: string): boolean {
+    return this.pendingWaitersByTaskId.get(taskId)?.some((waiter) => waiter.bridged) ?? false;
   }
 
   /** Drains and resolves the task's report waiters. Returns whether any waiter was pending. */
