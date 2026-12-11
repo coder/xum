@@ -43,12 +43,16 @@ struct ChatTopBarFoldingTests {
     /// A side chat has neither the bell nor the ⋯ menu, so the info button is the bar's trailing
     /// anchor: it never collapses, and only the title gives way.
     @Test func aSideChatKeepsItsInfoButtonWhenTheRoomShrinks() {
-        let fold = ChatTopBarFolding.fold(forRoom: 190, hasMenu: false, hasBell: false)
+        let fold = ChatTopBarFolding.fold(forRoom: 213, hasMenu: false, hasBell: false)
         #expect(fold.showsInfo)
         #expect(fold.showsTitle)
-        let narrow = ChatTopBarFolding.fold(forRoom: 120, hasMenu: false, hasBell: false)
+        // The info button is the bar's last control: the title gives way first.
+        let narrow = ChatTopBarFolding.fold(forRoom: 190, hasMenu: false, hasBell: false)
         #expect(narrow.showsInfo)
         #expect(!narrow.showsTitle)
+        let tightest = ChatTopBarFolding.fold(forRoom: 120, hasMenu: false, hasBell: false)
+        #expect(tightest.showsInfo)
+        #expect(!tightest.showsTitle)
     }
 
     /// A sub-agent child chat has the ⋯ menu but no bell: the info collapses first, before the menu.

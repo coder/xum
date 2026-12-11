@@ -1779,7 +1779,9 @@ struct ChatView: View {
         return topBarRoom
     }
 
-    private var fold: ChatTopBarFold { ChatTopBarFolding.fold(forRoom: foldRoom) }
+    private var fold: ChatTopBarFold {
+        ChatTopBarFolding.fold(forRoom: foldRoom, hasMenu: workspace?.isSideChat != true, hasBell: workspace?.parentWorkspaceId == nil)
+    }
 
     private var showsTrailing: Bool {
         (fold.showsBell && workspace?.parentWorkspaceId == nil) || fold.showsInfo || workspace?.isSideChat != true
