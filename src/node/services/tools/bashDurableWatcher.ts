@@ -15,6 +15,7 @@ interface DurableWatcherInput {
   script: string;
   monitor: MonitorArgs & { durable: DurableArgs };
   outsideSandboxReason: string | null | undefined;
+  timeoutSecs: number | null | undefined;
   nowMs: number;
 }
 
@@ -43,8 +44,25 @@ function refusal(config: ToolConfiguration, input: DurableWatcherInput): string 
       Buffer.byteLength(input.script, "utf8") > MAX_DURABLE_SCRIPT_BYTES,
       `A durable watcher script must be at most ${MAX_DURABLE_SCRIPT_BYTES} bytes; put the logic in a script file.`,
     ],
+    [
+      checkOutlivesExpiry(input.monitor.durable),
+      "every_secs is longer than the watcher's expiry (expires_in_hours, default 168), so the check would run only once. Raise expires_in_hours, or set it to 0 so the watcher never expires.",
+    ],
   ];
   return refusals.find(([refused]) => refused)?.[1] ?? null;
+}
+
+/** A check due only after its watcher expires never runs a second time. */
+function checkOutlivesExpiry(durable: DurableArgs): boolean {
+  const hours = durable.expires_in_hours ?? DEFAULT_EXPIRY_HOURS;
+  return hours > 0 && durable.every_secs != null && durable.every_secs > hours * 3600;
+}
+
+/** A check run is bounded by its timeout; max_events ends only a kept-alive watcher. */
+function runLimits(input: DurableWatcherInput): Partial<DurableWatcherSpec> {
+  const everySecs = input.monitor.durable.every_secs;
+  if (everySecs != null) return { everySecs, timeoutSecs: input.timeoutSecs ?? everySecs };
+  return input.monitor.max_events != null ? { maxEvents: input.monitor.max_events } : {};
 }
 
 function durableSpec(input: DurableWatcherInput): DurableWatcherSpec {
@@ -59,7 +77,7 @@ function durableSpec(input: DurableWatcherInput): DurableWatcherSpec {
       ? { expiresAt: new Date(input.nowMs + expiryHours * 3_600_000).toISOString() }
       : {}),
     cooldownMs: input.monitor.cooldown_ms ?? 1000,
-    ...(input.monitor.max_events != null ? { maxEvents: input.monitor.max_events } : {}),
+    ...runLimits(input),
     failures: 0,
   };
 }

@@ -170,6 +170,14 @@ describe("BashMonitorWakeReconciler", () => {
       expect(rows.map((row) => row.processId)).toEqual(["proc"]);
     });
 
+    test("a scheduled check's matches never wake through the monitor path", async () => {
+      live = [liveSnapshot({ durable: { ...durable, everySecs: 60 } })];
+
+      await reconciler.reconcile(OWNER);
+
+      expect(dispatches).toEqual([]);
+    });
+
     test("a wake that also carries a plain monitor goes into the full context", async () => {
       live = [
         liveSnapshot({ durable }),

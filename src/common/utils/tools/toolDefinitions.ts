@@ -119,6 +119,8 @@ import {
 
 /** A durable watcher expires within a year at most (monitor.durable.expires_in_hours). */
 const WATCHER_MAX_EXPIRY_HOURS = 8760;
+/** A scheduled check runs at least every 30 days (monitor.durable.every_secs). */
+const WATCHER_MAX_EVERY_SECS = 2_592_000;
 
 // -----------------------------------------------------------------------------
 // ask_user_question (interactive questions for top-level agents)
@@ -1895,6 +1897,14 @@ const BashMonitorSchema = z
       .describe("Also wake when the process settles, even without a match (default true)."),
     durable: z
       .object({
+        every_secs: z
+          .number()
+          .int()
+          .min(30)
+          .max(WATCHER_MAX_EVERY_SECS, {
+            message: `every_secs is at most ${WATCHER_MAX_EVERY_SECS} (30 days)`,
+          })
+          .nullish(),
         context: z.enum(["reset", "normal", "compact"]).nullish(),
         note: z.string().max(500).nullish(),
         expires_in_hours: z

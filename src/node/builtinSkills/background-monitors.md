@@ -109,9 +109,11 @@ Use a workflow when monitoring must be reusable, resumable, or composed with oth
 Add `monitor.durable` to a background bash call when the condition must be watched across Xum restarts (a CI run, a deploy, a queue). Xum saves the watcher under its `display_name`, starts the script again when it exits or after a restart, and wakes you only on matching lines. The filter is RE2 syntax (no backreferences or lookarounds) and sees the first 4096 characters of a line; `wake_on_exit` does not apply.
 
 - Print only new events: every matching line is a wake.
+- For a periodic check (a status API, a queue length), set `every_secs` (at least 30): Xum runs the script on that schedule and wakes you only when its matching lines differ from the last run's.
 - Wakes start with a fresh context by default (`context: "reset"`; `"compact"` summarizes first, `"normal"` keeps it), so put what the wake turn needs in `note` (at most 500 characters).
 - Watchers run on local and worktree runtimes only, never outside the sandbox, and not in sub-agent workspaces.
 - `task_list` shows each watcher as `watch:<name>`; `task_stop` with that ID ends it. A watcher expires after `expires_in_hours` (default 168, 7 days; 0 never expires).
+- Limits: `every_secs` 30 to 2592000 (30 days) and no longer than the expiry, `expires_in_hours` at most 8760 (1 year); a check run's `timeout_secs` defaults to `every_secs`.
 - Xum restarts a script that exits after 30 s, then 60 s, 120 s and so on; after 5 exits in a row the watcher ends and wakes you once.
 
 ## Before finishing a response

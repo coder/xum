@@ -3,6 +3,7 @@ import * as path from "node:path";
 import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 
 import type { WorkspaceMetadata } from "@/common/types/workspace";
+import { MAX_TIMER_DELAY_MS } from "@/constants/timers";
 import {
   BackgroundProcessManager,
   type MonitorArmedPayload,
@@ -153,12 +154,12 @@ async function savedRow(durable: DurableWatcherSpec, extra: Partial<MonitorArmed
   });
 }
 
-/** Waits until a run has exited and its monitor has drained the run's output. */
+/** Waits until a run has settled and its monitor has drained the run's output. */
 async function drained(manager: BackgroundProcessManager, processId: string): Promise<void> {
   await until(
     async () => {
       const proc = await manager.getProcess(processId);
-      return proc?.status === "exited" && proc.monitor?.stopped !== false;
+      return proc != null && proc.status !== "running" && proc.monitor?.stopped !== false;
     },
     (done) => done
   );
@@ -659,4 +660,232 @@ describe("durable watcher runs", () => {
 
     expect(manager.peekProcess(replaced.processId)?.monitor?.retainedMatches ?? []).toEqual([]);
   });
+
+  test("a scheduled check runs every every_secs and wakes only when its matched lines change", async () => {
+    const results = path.join(tempDir.path, "results");
+    await fs.writeFile(results, "FAIL a\nok\n");
+    await savedRow(spec({ script: `cat ${results}`, everySecs: 60 }));
+    const { manager, watchers } = startXum();
+    const runs: string[] = [];
+    let previous = "ci";
+
+    const checkOnce = async () => {
+      await watchers.reconcile(WS);
+      const { row } = await onlyRun(manager, previous);
+      previous = row.processId;
+      runs.push(row.processId);
+      await drained(manager, row.processId);
+      await watchers.reconcile(WS);
+      const [after] = await durableRows();
+      expect((Date.parse(after.durable!.nextRunAt!) - now) / 1000).toBe(60);
+      now += 60_000;
+    };
+
+    await checkOnce();
+    await checkOnce();
+    await fs.writeFile(results, "FAIL a\nFAIL b\nok again\n");
+    await checkOnce();
+
+    expect(runs).toHaveLength(3);
+    expect(wakes).toHaveLength(2);
+    expect(wakes.map((wake) => wake.muxMetadata.records[0]?.processId)).toEqual([runs[0], runs[2]]);
+    expect(wakes[0].context).toBe("reset");
+  }, 30_000);
+});
+
+/** One scheduled check run: starts it, waits for it to exit, then runs the pass that reads it. */
+async function runCheck(xum: ReturnType<typeof startXum>, previous: string): Promise<string> {
+  await xum.watchers.reconcile(WS);
+  const { row } = await onlyRun(xum.manager, previous);
+  await drained(xum.manager, row.processId);
+  await xum.watchers.reconcile(WS);
+  now += 60_000;
+  return row.processId;
+}
+
+async function savedCheck(output: string, extra: Partial<MonitorArmedPayload> = {}) {
+  const results = path.join(tempDir.path, "results");
+  await fs.writeFile(results, output);
+  await savedRow(spec({ script: `cat ${results}`, everySecs: 60 }), extra);
+  return results;
+}
+
+describe("scheduled check wakes", () => {
+  test("a check its own timeout kills is still read and scheduled, not restarted", async () => {
+    await savedRow(spec({ script: "echo FAIL; sleep 999", everySecs: 60, timeoutSecs: 1 }));
+    const xum = startXum();
+    await xum.watchers.reconcile(WS);
+    const { row } = await onlyRun(xum.manager, "ci");
+    await drained(xum.manager, row.processId);
+
+    await xum.watchers.reconcile(WS);
+
+    expect(wakes).toHaveLength(1);
+    const [after] = await durableRows();
+    expect(after.processId).toBe(row.processId);
+    expect((Date.parse(after.durable!.nextRunAt!) - now) / 1000).toBe(60);
+  }, 15_000);
+
+  test("each checked run deletes the runs before it, output and all, and no run ID is reused", async () => {
+    await savedCheck("ok\n");
+    const xum = startXum();
+    const runs: string[] = [];
+    const dirs: string[] = [];
+    let previous = "ci";
+    for (let run = 0; run < 5; run++) {
+      previous = await runCheck(xum, previous);
+      runs.push(previous);
+      dirs.push(xum.manager.peekProcess(previous)!.outputDir);
+    }
+
+    expect(new Set(runs).size).toBe(5);
+    const exists = (dir: string) =>
+      fs.stat(dir).then(
+        () => true,
+        () => false
+      );
+    expect(await Promise.all(dirs.map(exists))).toEqual([false, false, false, false, true]);
+    // The manager keeps no pruned run, so its process list does not grow with each check.
+    expect((await xum.manager.list(WS)).map((run) => run.id)).toEqual([previous]);
+  });
+
+  test("a wake still owed after an identical check points at the newest run", async () => {
+    await savedCheck("FAIL a\n");
+    const xum = startXum();
+    delivery = "defer";
+    const first = await runCheck(xum, "ci");
+    const second = await runCheck(xum, first);
+
+    delivery = "accept";
+    await xum.watchers.reconcile(WS);
+
+    expect(wakes.map((wake) => wake.muxMetadata.records[0]?.processId)).toEqual([second]);
+    expect(wakes[0].prompt).toContain(`bash:${second}`);
+  });
+
+  test("a wake still owed when the next check matches nothing is withdrawn; a later match wakes", async () => {
+    const results = await savedCheck("FAIL a\n");
+    const xum = startXum();
+    delivery = "defer";
+    const first = await runCheck(xum, "ci");
+    await fs.writeFile(results, "ok\n");
+    const second = await runCheck(xum, first);
+
+    await fs.writeFile(results, "FAIL a\n");
+    delivery = "accept";
+    await xum.watchers.reconcile(WS);
+    expect(wakes).toEqual([]);
+
+    const third = await runCheck(xum, second);
+    expect(wakes.map((wake) => wake.muxMetadata.records[0]?.processId)).toEqual([third]);
+  });
+
+  test("a check whose output.log became a symlink is not read through it", async () => {
+    const secret = path.join(tempDir.path, "secret");
+    await fs.writeFile(secret, "FAIL hidden\n");
+    await savedRow(spec({ script: "true", everySecs: 60 }));
+    const xum = startXum();
+    await xum.watchers.reconcile(WS);
+    const { row, proc } = await onlyRun(xum.manager, "ci");
+    await drained(xum.manager, row.processId);
+    const log = path.join(proc!.outputDir, "output.log");
+    await fs.rm(log);
+    await fs.symlink(secret, log);
+
+    await xum.watchers.reconcile(WS);
+
+    expect(wakes).toEqual([]);
+  });
+
+  test("the next check starts at its due time, not at the next 30 s tick", async () => {
+    await savedCheck("ok\n");
+    const xum = startXum();
+    const first = await runCheck(xum, "ci");
+    const [after] = await durableRows();
+
+    const due = timers.find((timer) => timer.at === Date.parse(after.durable!.nextRunAt!));
+    expect(due).toBeDefined();
+    due!.fn();
+
+    const { row } = await onlyRun(xum.manager, first);
+    expect(row.processId).not.toBe(first);
+  });
+
+  test("a check due after more than the longest timer delay waits in bounded timers", async () => {
+    const everySecs = 30 * 24 * 60 * 60;
+    await savedRow(spec({ script: "true", everySecs }));
+    const xum = startXum();
+    await xum.watchers.reconcile(WS);
+    const { row } = await onlyRun(xum.manager, "ci");
+    await drained(xum.manager, row.processId);
+    await xum.watchers.reconcile(WS);
+    const delays = () => timers.map((timer) => timer.at - now);
+    expect(Math.max(...delays())).toBe(MAX_TIMER_DELAY_MS);
+
+    const early = timers.find((timer) => timer.at - now === MAX_TIMER_DELAY_MS)!;
+    timers = [];
+    now = early.at;
+    early.fn();
+    await xum.watchers.reconcile(WS);
+
+    expect((await durableRows()).map((r) => r.processId)).toEqual([row.processId]);
+    expect(Math.max(...delays())).toBe(everySecs * 1000 - MAX_TIMER_DELAY_MS);
+  });
+
+  test("a change owed at a restart still wakes once", async () => {
+    await savedCheck("FAIL a\n");
+    delivery = "defer";
+    const first = startXum();
+    const run = await runCheck(first, "ci");
+    first.watchers.dispose();
+
+    delivery = "accept";
+    const second = startXum();
+    const next = await runCheck(second, run);
+    await runCheck(second, next);
+
+    expect(wakes).toHaveLength(1);
+    expect(wakes[0].prompt).toContain("matched 1 line(s)");
+  }, 30_000);
+
+  test("stopping a watcher discards the check wake it still owes", async () => {
+    await savedCheck("FAIL a\n");
+    delivery = "defer";
+    const xum = startXum();
+    await runCheck(xum, "ci");
+
+    await xum.watchers.stop(WS, "ci");
+    delivery = "accept";
+    await xum.watchers.reconcile(WS);
+
+    expect(wakes).toEqual([]);
+  });
+
+  test("CRLF and color codes neither hide a match nor fake a change", async () => {
+    const results = await savedCheck("\u001b[31mFAIL\u001b[0m\r\n", { filter: "^FAIL$" });
+    const xum = startXum();
+    const run = await runCheck(xum, "ci");
+    expect(wakes).toHaveLength(1);
+
+    await fs.writeFile(results, "FAIL\n");
+    await runCheck(xum, run);
+    expect(wakes).toHaveLength(1);
+  });
+
+  test("the suggested read keeps an exclusion filter", async () => {
+    await savedCheck("ok\nFAIL\n", { filter: "^ok$", filterExclude: true });
+    await runCheck(startXum(), "ci");
+
+    expect(wakes[0].prompt).toContain("filter_exclude: true");
+  });
+
+  test("output over the read limit wakes once to say so and is never read", async () => {
+    await savedRow(spec({ script: "head -c 3000000 /dev/zero | tr '\\0' x; echo", everySecs: 60 }));
+    const xum = startXum();
+    const run = await runCheck(xum, "ci");
+    await runCheck(xum, run);
+
+    expect(wakes).toHaveLength(1);
+    expect(wakes[0].prompt).toContain("Xum did not read it");
+  }, 30_000);
 });

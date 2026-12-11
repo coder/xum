@@ -8,6 +8,8 @@
  * The interface lives in `src/node/utils` so plain helpers such as
  * `raceWithAbortAndTimeout` can take it without importing the DI graph.
  */
+import { MAX_TIMER_DELAY_MS } from "@/constants/timers";
+
 export interface HostClock {
   /** Wall time in ms since the epoch. `Date.now()` in production. */
   nowMs(): number;
@@ -41,4 +43,28 @@ export const nodeClock: HostClock = {
  */
 export function clockOf(holder: { readonly clock?: HostClock } | undefined): HostClock {
   return holder?.clock ?? nodeClock;
+}
+
+/**
+ * The clock with bounded timers: Node fires a timer longer than MAX_TIMER_DELAY_MS at once, so
+ * a longer one waits in steps of at most that, each measured on the clock's own time.
+ */
+export function boundedTimers(clock: HostClock): HostClock {
+  return {
+    nowMs: () => clock.nowMs(),
+    setTimer: (fn, ms, options) => {
+      if (!(ms > MAX_TIMER_DELAY_MS)) return clock.setTimer(fn, ms, options);
+      const deadline = clock.nowMs() + ms;
+      let cancel: () => void;
+      const step = () => {
+        const remaining = Math.max(0, deadline - clock.nowMs());
+        cancel =
+          remaining > MAX_TIMER_DELAY_MS
+            ? clock.setTimer(step, MAX_TIMER_DELAY_MS, options)
+            : clock.setTimer(fn, remaining, options);
+      };
+      step();
+      return () => cancel();
+    },
+  };
 }

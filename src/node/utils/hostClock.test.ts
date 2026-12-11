@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import { makeTestEffectRunner, TEST_CLOCK_START_MS } from "@/node/services/di/testEffectRunner";
-import { nodeClock, type HostClock } from "./hostClock";
+import { MAX_TIMER_DELAY_MS } from "@/constants/timers";
+import { boundedTimers, nodeClock, type HostClock } from "./hostClock";
 
 /**
  * One contract for both HostClock implementations: production code that moves
@@ -111,5 +112,58 @@ describe("the TestClock HostClock", () => {
     } finally {
       await t.dispose();
     }
+  });
+});
+
+describe("boundedTimers", () => {
+  /** A clock with Node's overflow: a delay over MAX_TIMER_DELAY_MS fires after 1 ms. */
+  function nodeLikeClock() {
+    let now = 0;
+    const timers: Array<{ at: number; fn: () => void; live: boolean }> = [];
+    const clock: HostClock = {
+      nowMs: () => now,
+      setTimer: (fn, ms) => {
+        const timer = { at: now + (ms > MAX_TIMER_DELAY_MS ? 1 : ms), fn, live: true };
+        timers.push(timer);
+        return () => (timer.live = false);
+      },
+    };
+    const advanceTo = (time: number) => {
+      for (;;) {
+        const due = timers
+          .filter((timer) => timer.live && timer.at <= time)
+          .sort((a, b) => a.at - b.at)[0];
+        if (due == null) break;
+        due.live = false;
+        now = due.at;
+        due.fn();
+      }
+      now = time;
+    };
+    return { clock: boundedTimers(clock), advanceTo };
+  }
+
+  const MONTH_MS = 30 * 24 * 3_600_000;
+
+  test("a timer longer than Node keeps fires at its own time", () => {
+    const { clock, advanceTo } = nodeLikeClock();
+    let fired = false;
+    clock.setTimer(() => (fired = true), MONTH_MS);
+
+    advanceTo(MONTH_MS - 1);
+    expect(fired).toBe(false);
+    advanceTo(MONTH_MS);
+    expect(fired).toBe(true);
+  });
+
+  test("its cancel holds after a step", () => {
+    const { clock, advanceTo } = nodeLikeClock();
+    let fired = false;
+    const cancel = clock.setTimer(() => (fired = true), MONTH_MS);
+
+    advanceTo(MAX_TIMER_DELAY_MS + 5);
+    cancel();
+    advanceTo(2 * MONTH_MS);
+    expect(fired).toBe(false);
   });
 });

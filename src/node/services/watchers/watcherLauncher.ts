@@ -148,6 +148,7 @@ async function launch(
       displayName: durable.name,
       isForeground: false,
       monitor,
+      timeoutSecs: durable.timeoutSecs,
     }
   );
   if (!spawned.success) {

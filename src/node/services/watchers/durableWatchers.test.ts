@@ -127,6 +127,30 @@ describe("bash monitor.durable", () => {
     expect(runs.map((run) => run.status === "running")).toEqual([false]);
   }, 10_000);
 
+  test("every_secs saves a scheduled check whose runs are bounded by their timeout", async () => {
+    await arm(
+      durableArgs({ timeout_secs: 20, monitor: { filter: "FAIL", durable: { every_secs: 300 } } })
+    );
+
+    const [row] = await rowsSettled(1);
+    expect(row.durable).toMatchObject({ everySecs: 300, timeoutSecs: 20 });
+  });
+
+  test("a 30-day check with its default timeout runs, and is not killed at once", async () => {
+    const result = await arm(
+      durableArgs({
+        script: "sleep 5",
+        timeout_secs: null,
+        monitor: { filter: "FAIL", durable: { every_secs: 2_592_000, expires_in_hours: 0 } },
+      })
+    );
+    expect(result.success).toBe(true);
+
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    const runs = await manager.list(WS);
+    expect(runs.map((run) => run.status)).toEqual(["running"]);
+  }, 10_000);
+
   test("arming the same name again replaces the watcher and kills its run", async () => {
     await arm(durableArgs());
     const [first] = await rowsSettled(1);
@@ -197,6 +221,11 @@ describe("bash monitor.durable", () => {
       ["backreference", durableArgs({ monitor: { filter: "(a)\\1", durable: {} } }), config],
       ["huge script", durableArgs({ script: `echo ${"x".repeat(70_000)}` }), config],
       ["no watcher service", durableArgs(), { ...config, watchers: undefined }],
+      [
+        "a check due after its watcher expires",
+        durableArgs({ monitor: { filter: "FAIL", durable: { every_secs: 8 * 24 * 3600 } } }),
+        config,
+      ],
     ];
     for (const [label, args, toolConfig] of cases) {
       const result = await arm(args, toolConfig);

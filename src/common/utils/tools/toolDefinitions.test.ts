@@ -261,6 +261,24 @@ describe("TOOL_DEFINITIONS", () => {
     ]);
   });
 
+  it("refuses a scheduled check less often than every 30 days, naming the limit", () => {
+    const parse = (everySecs: number) =>
+      TOOL_DEFINITIONS.bash.schema.safeParse({
+        script: "true",
+        timeout_secs: 60,
+        run_in_background: true,
+        display_name: "ci",
+        monitor: { filter: "FAIL", durable: { every_secs: everySecs } },
+      });
+
+    expect(parse(2_592_000).success).toBe(true);
+    const refused = parse(2_592_001);
+    expect(refused.success).toBe(false);
+    expect(refused.error?.issues.map((issue) => issue.message)).toEqual([
+      "every_secs is at most 2592000 (30 days)",
+    ]);
+  });
+
   it("accepts bash tool calls using command (alias for script)", () => {
     const parsed = TOOL_DEFINITIONS.bash.schema.safeParse({
       command: "ls -la src",

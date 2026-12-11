@@ -312,6 +312,13 @@ function describeWatcher(signal: DerivedSignal): string {
   return `\nDurable watcher: ${signal.watcher.name}${note}`;
 }
 
+/** A scheduled check's matches wake only through DurableWatchers, when they change. */
+function withoutCheckMatches(snapshot: BashMonitorProcessSnapshot): BashMonitorProcessSnapshot {
+  if (snapshot.durable?.everySecs == null) return snapshot;
+  const { match: _match, ...rest } = snapshot;
+  return rest;
+}
+
 /** A wake of durable watchers only takes their context mode when they agree on it. */
 function wakeContext(signals: readonly DerivedSignal[]): BashMonitorWakeDispatch["context"] {
   const contexts = new Set(signals.map((signal) => signal.watcher?.context));
@@ -924,7 +931,9 @@ export class BashMonitorWakeReconciler {
     asOf?: readonly BashMonitorProcessSnapshot[]
   ): Promise<Array<{ snapshot: BashMonitorProcessSnapshot; deadRegistryRow: boolean }>> {
     const registryRows = await this.args.registry.listAll(ownerWorkspaceId);
-    const current = this.args.processManager.pullMonitorWakeSignals(ownerWorkspaceId);
+    const current = this.args.processManager
+      .pullMonitorWakeSignals(ownerWorkspaceId)
+      .map(withoutCheckMatches);
     const live = asOf ?? current;
     const registryByKey = new Map(
       registryRows.map((record) => [signalKey(record.processId, record.createdAt), record] as const)

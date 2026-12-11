@@ -1469,11 +1469,11 @@ async function planDurableMonitor(
     armLock?.[Symbol.dispose]();
     throw error;
   }
-  // A kept-alive watcher runs until it is stopped.
+  // A kept-alive watcher runs until it is stopped; a scheduled check's run has its timeout.
   return {
     config: durable,
     result: bashMonitorResult(durable),
-    timeoutSecs: undefined,
+    timeoutSecs: durable.durable?.timeoutSecs,
     watcher: name,
     armLock,
   };
@@ -1647,6 +1647,7 @@ export const createBashTool: ToolFactory = (config: ToolConfiguration) => {
         script,
         monitor,
         outsideSandboxReason: outside_sandbox_reason,
+        timeoutSecs: timeout_secs,
         nowMs: clockOf(config).nowMs(),
       });
       if ("error" in durable) {

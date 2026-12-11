@@ -68,7 +68,18 @@ export interface DurableWatcherSpec {
   spawned?: { pid: number; identity?: ProcessIdentity; startTime: number };
   /** Set while no run is due before this time. */
   nextRunAt?: string;
+  /** A scheduled check: runs every this many seconds; only a change in its matched lines wakes. */
+  everySecs?: number;
+  timeoutSecs?: number;
+  /** The slot the current check run was due at, so the schedule does not drift. */
+  scheduledAt?: string;
+  /** The run before this one, whose output a check deletes once this run is read. */
+  previousRun?: { processId: string; outputDir: string };
+  /** sha256 of the last check run's matched lines. */
+  lastDigest?: string;
 }
+
+const validDate = z.string().refine((value) => Number.isFinite(Date.parse(value)));
 
 const DurableWatcherSpecSchema = z.object({
   name: z.string().min(1),
@@ -105,11 +116,15 @@ const DurableWatcherSpecSchema = z.object({
     .optional()
     .catch(undefined),
   // A malformed date is dropped, so the run is due now instead of never.
-  nextRunAt: z
-    .string()
-    .refine((value) => Number.isFinite(Date.parse(value)))
+  nextRunAt: validDate.optional().catch(undefined),
+  everySecs: z.number().int().positive().optional(),
+  timeoutSecs: z.number().positive().optional(),
+  scheduledAt: validDate.optional().catch(undefined),
+  previousRun: z
+    .object({ processId: z.string().min(1), outputDir: z.string().min(1) })
     .optional()
     .catch(undefined),
+  lastDigest: z.string().optional(),
 });
 
 export interface BashMonitorRegistryRecord {

@@ -37,7 +37,7 @@ import {
 import type { BashMonitorExitWake, BashMonitorProcessSnapshot } from "./bashMonitorWakeReconciler";
 import { isErrnoWithCode } from "@/node/utils/fs";
 import { acquireProcessFileLock } from "@/node/utils/concurrency/fileLock";
-import { nodeClock, type HostClock } from "@/node/utils/hostClock";
+import { boundedTimers, nodeClock, type HostClock } from "@/node/utils/hostClock";
 import type { WorkspaceBackgroundProcessBlocker } from "@/common/types/workspace";
 import {
   judgeHolder,
@@ -470,6 +470,8 @@ export interface BackgroundProcess {
   isForeground: boolean;
   /** Its monitor reached max_events: a durable watcher ends once the last match's wake is accepted. */
   eventLimitReached?: true;
+  /** Killed by its own timeoutSecs, not by a stop or a cleanup. */
+  timedOut?: true;
   /** Tracks read position for incremental output retrieval */
   outputBytesRead: number;
   /**
@@ -1192,7 +1194,9 @@ export class BackgroundProcessManager extends EventEmitter<BackgroundProcessMana
   // candidate is chosen; released when the spawn registers or fails.
   private readonly reservedProcessIds = new Set<string>();
   /**
-   * Per base name, the lowest suffix a new ID may take (reserveIdsBelow). One entry per name.
+   * Per base name, the lowest suffix a new ID may take (reserveIdsBelow). One entry per name:
+   * a pruned run leaves `processes` (which would grow with every scheduled check) and its ID
+   * stays below the floor.
    */
   private readonly idFloors = new Map<string, number>();
   /**
@@ -1232,11 +1236,12 @@ export class BackgroundProcessManager extends EventEmitter<BackgroundProcessMana
 
   // Agent-loop time (timestamps, polls, cooldowns, deadlines) reads this clock, so tests can
   // drive it with a TestClock. The default is today's Date.now() and setTimeout().
-  constructor(
-    bgOutputDir: string,
-    private readonly hostClock: HostClock = nodeClock
-  ) {
+  // Its timers are bounded: a timeout or cooldown of weeks must not fire at once.
+  private readonly hostClock: HostClock;
+
+  constructor(bgOutputDir: string, hostClock: HostClock = nodeClock) {
     super();
+    this.hostClock = boundedTimers(hostClock);
     // Background bash status can have many concurrent subscribers (e.g. multiple workspaces).
     // Raise the default listener cap to avoid noisy MaxListenersExceededWarning.
     this.setMaxListeners(50);
@@ -1980,6 +1985,21 @@ export class BackgroundProcessManager extends EventEmitter<BackgroundProcessMana
     );
   }
 
+  /** Kills a background process after its timeoutSecs; it is then marked timedOut. */
+  private scheduleTimeout(proc: BackgroundProcess, timeoutSecs: number | undefined): void {
+    if (timeoutSecs === undefined || timeoutSecs <= 0) return;
+    this.hostClock.setTimer(() => {
+      // A settled or pruned run's timeout does nothing.
+      if (proc.status !== "running" || this.processes.get(proc.id) !== proc) return;
+      proc.timedOut = true;
+      void this.terminate(proc.id, { monitorDisposition: "flush" }).then((result) => {
+        if (result.success) {
+          log.debug(`Process ${proc.id} auto-terminated after ${timeoutSecs}s timeout`);
+        }
+      });
+    }, timeoutSecs * 1000);
+  }
+
   private startMonitorTail(proc: BackgroundProcess): void {
     void this.monitorTailLoop(proc.id).catch((error: unknown) => {
       const current = this.processes.get(proc.id);
@@ -2623,16 +2643,7 @@ export class BackgroundProcessManager extends EventEmitter<BackgroundProcessMana
     );
 
     // Schedule auto-termination for background processes with timeout
-    const timeoutSecs = config.timeoutSecs;
-    if (!config.isForeground && timeoutSecs !== undefined && timeoutSecs > 0) {
-      this.hostClock.setTimer(() => {
-        void this.terminate(processId, { monitorDisposition: "flush" }).then((result) => {
-          if (result.success) {
-            log.debug(`Process ${processId} auto-terminated after ${timeoutSecs}s timeout`);
-          }
-        });
-      }, timeoutSecs * 1000);
-    }
+    if (!config.isForeground) this.scheduleTimeout(proc, config.timeoutSecs);
 
     // Emit change event (only if background - foreground processes don't show in list)
     if (!proc.isForeground) {
@@ -3613,6 +3624,25 @@ export class BackgroundProcessManager extends EventEmitter<BackgroundProcessMana
    * Signals only when that identity proves the process still runs; "unknown" means it cannot be
    * proved, and nothing is signaled, or the OS refused a signal.
    */
+  /**
+   * Deletes a settled run's record directory (a durable check's older run). The run stays
+   * known, so its ID is never given to a later run. Only a run this manager tracks: an untracked
+   * directory can hold a crash orphan's output, so it waits for the age-based prune. False when
+   * nothing was deleted.
+   */
+  async removeSettledOutput(processId: string, outputDir: string): Promise<boolean> {
+    const proc = this.processes.get(processId);
+    if (proc?.outputDir !== outputDir || proc.status === "running") return false;
+    await fsPromises.rm(outputDir, { recursive: true, force: true });
+    if (this.processes.get(processId) !== proc) return true;
+    this.processes.delete(processId);
+    const baseId = proc.displayName ?? processId;
+    const suffix = processIdSuffix(processId, baseId);
+    if (Number.isFinite(suffix)) this.reserveIdsBelow(baseId, suffix + 1);
+    else this.reserveIdsBelow(processId, 1);
+    return true;
+  }
+
   async killOrphanRecord(
     processId: string,
     outputDir: string,

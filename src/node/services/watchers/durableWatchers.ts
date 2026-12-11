@@ -1,3 +1,5 @@
+import { createHash } from "node:crypto";
+
 import { isWorkspaceArchived } from "@/common/utils/archive";
 import type { MuxMessageMetadata } from "@/common/types/message";
 import type {
@@ -13,9 +15,14 @@ import type {
   BashMonitorWakeDispatch,
   BashMonitorWakeDispatchOutcome,
 } from "@/node/services/bashMonitorWakeReconciler";
+import { MAX_TIMER_DELAY_MS } from "@/constants/timers";
+import { advanceAnchoredDeadline } from "@/node/services/heartbeatService";
 import { log } from "@/node/services/log";
 import { MutexMap } from "@/node/utils/concurrency/mutexMap";
+import { stripAnsiControlChars } from "@/node/utils/ansi";
 import { nodeClock, type HostClock } from "@/node/utils/hostClock";
+
+import { compileWatcherFilter } from "./watcherFilter";
 
 export const WATCHER_MAX_FAILURES = 5;
 const BACKOFF_BASE_MS = 30_000;
@@ -23,6 +30,8 @@ const BACKOFF_MAX_MS = 30 * 60_000;
 /** A run that stayed up this long was healthy: its exit starts a new failure count. */
 const HEALTHY_RUN_MS = 10 * 60_000;
 const TICK_MS = 30_000;
+/** A check reads its whole output to compare it: past this, it reads nothing (backend memory). */
+const CHECK_OUTPUT_MAX_BYTES = 1_000_000;
 
 export const WATCHER_RESET_BOUNDARY_MESSAGE =
   "Context reset before a durable watcher wake. The conversation before this point is hidden; the message below says which watcher woke you and its note says what to do.";
@@ -33,7 +42,7 @@ export interface DurableWatchersDeps {
   registry: Pick<BashMonitorRegistryStore, "listAll" | "remove" | "upsert" | "updateDurable">;
   processes: Pick<
     BackgroundProcessManager,
-    "peekProcess" | "getProcess" | "list" | "terminate" | "killOrphanRecord"
+    "peekProcess" | "getProcess" | "list" | "terminate" | "killOrphanRecord" | "removeSettledOutput"
   >;
   /**
    * Starts the next run; its monitor row is written before this resolves. `admitted` is checked
@@ -53,12 +62,17 @@ export interface DurableWatchersDeps {
   persisted?(workspaceId: string): Promise<void>;
 }
 
+/** A run that is no longer running, as the next run's start needs it. */
+type FinishedRun = Pick<BackgroundProcess, "status" | "exitCode" | "timedOut" | "handle">;
+
 export type DurableRecord = BashMonitorRegistryRecord & { durable: DurableWatcherSpec };
 
 /** A wake this class owns. What it reports is persisted only once the wake is accepted. */
 interface PendingWake {
   /** The watcher it belongs to: at most one wake per watcher is queued. */
   name: string;
+  /** A check wake's matched lines; absent for an end wake. */
+  digest?: string;
   prompt: string;
   muxMetadata: BashMonitorWakeDispatch["muxMetadata"];
   context: DurableWatcherSpec["context"];
@@ -128,6 +142,45 @@ function endedNextStep(record: DurableRecord): string {
  */
 function runOver(proc: { status: string; monitor?: { stopped: boolean } | null } | null): boolean {
   return proc == null || (proc.status !== "running" && proc.monitor?.stopped !== false);
+}
+
+/**
+ * A run's output.log, read through its record handle: a bounded read of a regular file, never
+ * through a link the sandboxed script put there (that reads as empty). Undefined when the file
+ * is over CHECK_OUTPUT_MAX_BYTES.
+ */
+async function readCheckOutput(run: FinishedRun): Promise<string | undefined> {
+  const read = await run.handle.readOutput(0, CHECK_OUTPUT_MAX_BYTES);
+  return read.fileSize > CHECK_OUTPUT_MAX_BYTES ? undefined : read.content;
+}
+
+/** A check run's output lines that pass its filter, cleaned as the monitor path cleans them. */
+async function matchedLines(
+  record: DurableRecord,
+  run: FinishedRun
+): Promise<string[] | "too-large"> {
+  const compiled = compileWatcherFilter(record.filter);
+  if ("error" in compiled) return [];
+  const output = await readCheckOutput(run);
+  if (output === undefined) return "too-large";
+  return output
+    .split("\n")
+    .map(stripAnsiControlChars)
+    .filter((line) => line.length > 0 && compiled.matcher.test(line) !== record.filterExclude);
+}
+
+function checkWakeText(record: DurableRecord, lines: string[] | "too-large"): string[] {
+  const { name } = record.durable;
+  if (lines === "too-large") {
+    return [
+      `Durable watcher "${name}" check printed over ${CHECK_OUTPUT_MAX_BYTES} bytes, so Xum did not read it. Make the script print only what the filter needs.`,
+    ];
+  }
+  const read = `filter: ${JSON.stringify(record.filter)}${record.filterExclude ? ", filter_exclude: true" : ""}`;
+  return [
+    `Durable watcher "${name}" check matched ${lines.length} line(s) that differ from its last reported check.`,
+    `Read them with \`task_await({ task_ids: ["bash:${record.processId}"], timeout_secs: 0, ${read} })\`.`,
+  ];
 }
 
 function isExpired(durable: DurableWatcherSpec, now: number): boolean {
@@ -368,7 +421,7 @@ export class DurableWatchers {
 
   private async startNextRun(
     record: DurableRecord,
-    proc: { status: string; exitCode?: number } | null,
+    proc: FinishedRun | null,
     now: number
   ): Promise<void> {
     const { durable } = record;
@@ -378,13 +431,23 @@ export class DurableWatchers {
       else this.scheduleDue(record.ownerWorkspaceId, dueAt);
       return;
     }
-    if (proc == null || proc.status === "killed") {
+    if (proc == null || (proc.status === "killed" && proc.timedOut !== true)) {
       // Gone with a Xum restart or stopped by Xum (cleanup, archive): not the script's failure.
+      // A run its own timeout killed settles like an exit: a check is read and scheduled.
       await this.respawnAlone(record, proc);
       return;
     }
-    const healthy = now - Date.parse(record.createdAt) >= HEALTHY_RUN_MS;
-    await this.failed(record, healthy ? 1 : durable.failures + 1, proc.exitCode);
+    await this.settled(record, proc, now);
+  }
+
+  private async settled(record: DurableRecord, proc: FinishedRun, now: number): Promise<void> {
+    const { durable } = record;
+    if (durable.everySecs != null) {
+      await this.checked(record, durable.everySecs, proc, now);
+    } else {
+      const healthy = now - Date.parse(record.createdAt) >= HEALTHY_RUN_MS;
+      await this.failed(record, healthy ? 1 : durable.failures + 1, proc.exitCode);
+    }
   }
 
   /**
@@ -448,18 +511,82 @@ export class DurableWatchers {
             log.warn("[watchers] pass failed", { workspaceId, error });
           });
         },
-        Math.max(0, dueAt - this.clock.nowMs()),
+        // A longer delay fires at once; the pass it runs finds the run not yet due and waits again.
+        Math.min(Math.max(0, dueAt - this.clock.nowMs()), MAX_TIMER_DELAY_MS),
         { unref: true }
       ),
     };
     this.dueTimers.set(workspaceId, timer);
   }
 
+  /**
+   * A check run settled: wake when its matched lines differ from the last reported ones, then
+   * wait. lastDigest moves only when the wake is accepted, so a restart before that finds the
+   * change again at the next run.
+   */
+  private async checked(
+    record: DurableRecord,
+    everySecs: number,
+    proc: FinishedRun,
+    now: number
+  ): Promise<void> {
+    const lines = await matchedLines(record, proc);
+    const digest =
+      lines === "too-large" ? lines : createHash("sha256").update(lines.join("\n")).digest("hex");
+    const matched = lines === "too-large" || lines.length > 0;
+    const changed = matched && digest !== record.durable.lastDigest;
+    if (changed) {
+      this.queueWake(record, proc.exitCode, {
+        text: checkWakeText(record, lines),
+        digest,
+        settle: () => this.recordReported(record.ownerWorkspaceId, record.durable.name, digest),
+      });
+    } else {
+      // The latest result owes nothing: an older one's wake would name output deleted below and
+      // report a digest that is no longer the current one.
+      this.dropQueuedWakes(record.ownerWorkspaceId, record.durable.name);
+    }
+    const anchor = Date.parse(record.durable.scheduledAt ?? record.createdAt);
+    const nextRunAt = advanceAnchoredDeadline(Math.min(anchor, now), everySecs * 1000, now);
+    const { previousRun, ...spec } = record.durable;
+    // Each run is a new output directory; the wake reads this one, so only older ones go.
+    if (previousRun != null) {
+      await this.deps.processes.removeSettledOutput(previousRun.processId, previousRun.outputDir);
+    }
+    await this.deps.registry.updateDurable(
+      record.ownerWorkspaceId,
+      record.processId,
+      record.createdAt,
+      {
+        ...spec,
+        // No match owes no wake: a later return of the same lines is a change again.
+        ...(matched ? {} : { lastDigest: digest }),
+        nextRunAt: new Date(nextRunAt).toISOString(),
+      }
+    );
+    this.scheduleDue(record.ownerWorkspaceId, nextRunAt);
+  }
+
+  /** The accepted check wake's digest goes on the watcher's latest row. */
+  private async recordReported(workspaceId: string, name: string, digest: string): Promise<void> {
+    const record = (await this.latest(workspaceId)).latest.find((row) => row.durable.name === name);
+    if (record == null) return;
+    await this.deps.registry.updateDurable(workspaceId, record.processId, record.createdAt, {
+      ...record.durable,
+      lastDigest: digest,
+    });
+  }
+
   private async respawn(record: DurableRecord, failures: number): Promise<void> {
-    const durable: DurableWatcherSpec = { ...record.durable, failures };
-    delete durable.nextRunAt;
-    delete durable.outputDir;
-    delete durable.spawned;
+    const { nextRunAt, outputDir: _outputDir, spawned: _spawned, ...spec } = record.durable;
+    const durable: DurableWatcherSpec = {
+      ...spec,
+      failures,
+      ...(nextRunAt != null ? { scheduledAt: nextRunAt } : {}),
+      ...(record.durable.outputDir != null
+        ? { previousRun: { processId: record.processId, outputDir: record.durable.outputDir } }
+        : {}),
+    };
     const launched =
       this.deps.launch != null
         ? await this.deps.launch(record, durable, () => !this.disposed)
@@ -477,11 +604,21 @@ export class DurableWatchers {
   private queueEndWake(record: DurableRecord): void {
     const { durable } = record;
     const exitCode = durable.ended?.exitCode;
-    const lines = [
-      endedText(durable),
-      ...(durable.note != null ? [`Note: ${durable.note}`] : []),
-      endedNextStep(record),
-    ];
+    this.queueWake(record, exitCode, {
+      text: [endedText(durable), endedNextStep(record)],
+      settle: () =>
+        this.deps.registry.remove(record.ownerWorkspaceId, record.processId, record.createdAt),
+    });
+  }
+
+  /** A wake this class owns (a check's change, a watcher's end); the run's output is not copied. */
+  private queueWake(
+    record: DurableRecord,
+    exitCode: number | undefined,
+    wake: { text: string[]; digest?: string; settle: () => Promise<void> }
+  ): void {
+    const { durable } = record;
+    const lines = [...wake.text, ...(durable.note != null ? [`Note: ${durable.note}`] : [])];
     const muxMetadata: Extract<MuxMessageMetadata, { type: "bash-monitor-wake" }> = {
       type: "bash-monitor-wake",
       records: [
@@ -496,16 +633,20 @@ export class DurableWatchers {
         },
       ],
     };
-    const pending = this.pendingWakes.get(record.ownerWorkspaceId) ?? [];
-    if (pending.some((wake) => wake.name === durable.name)) return;
+    // One owed wake per watcher; a newer check result replaces one that is not yet sent, even an
+    // identical one, so the wake names the newest run (older runs' output is deleted).
+    const pending = (this.pendingWakes.get(record.ownerWorkspaceId) ?? []).filter(
+      (owed) => owed.name !== durable.name || owed.state !== "queued"
+    );
+    if (pending.some((owed) => owed.name === durable.name && owed.digest === wake.digest)) return;
     pending.push({
       name: durable.name,
+      digest: wake.digest,
       prompt: lines.join("\n\n"),
       muxMetadata,
       context: durable.context,
       state: "queued",
-      settle: () =>
-        this.deps.registry.remove(record.ownerWorkspaceId, record.processId, record.createdAt),
+      settle: wake.settle,
     });
     this.pendingWakes.set(record.ownerWorkspaceId, pending);
   }
