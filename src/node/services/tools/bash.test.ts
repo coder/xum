@@ -3696,6 +3696,21 @@ describe.skipIf(process.platform === "win32")("bash-only calls", () => {
       expect(fs.readFileSync(result.log_path)).toEqual(commandOutput(command));
     });
 
+    // A finding from `xum run`: a flat call's saved file was empty for one long JSON line, since a
+    // flat call stops reading before that line.
+    it("saves an output that is one long line with no line end", async () => {
+      await using env = setup("test-bash-only-one-long-line");
+      const command = "head -c 75000 /dev/zero | tr '\\0' a";
+
+      const result = await env.run(bashOnlyView(command));
+
+      if (!isForegroundSuccess(result) || result.log_path == null) {
+        throw new Error(`Expected a foreground result with a log, got ${JSON.stringify(result)}`);
+      }
+      expect(result.output).toBe(`${"a".repeat(1024)}[… 72.2KB clipped]`);
+      expect(fs.readFileSync(result.log_path, "utf8")).toBe(`${"a".repeat(75000)}\n`);
+    });
+
     it("saves nothing for an output the result shows whole", async () => {
       await using env = setup("test-bash-only-short-output");
 
@@ -3749,6 +3764,34 @@ describe.skipIf(process.platform === "win32")("bash-only calls", () => {
       );
 
       expect(readPaths).toEqual([[path.join(tempDir.path, "host", "bash-output")], undefined]);
+    });
+
+    it("keeps the bridge's sandbox read paths next to the saved logs", async () => {
+      using tempDir = new TestTempDir("test-bash-only-bridge-reads");
+      const readPaths: Array<string[] | undefined> = [];
+      class ReadPathRecordingRuntime extends LocalRuntime {
+        override exec(command: string, options: ExecOptions): Promise<ExecStream> {
+          readPaths.push(options.sandboxReadPaths);
+          return super.exec(command, options);
+        }
+      }
+      const config = createTestToolConfig(tempDir.path, {
+        runtime: new ReadPathRecordingRuntime(tempDir.path),
+      });
+      config.trusted = true;
+      config.xumToolBridge = {
+        openCall: () =>
+          Promise.resolve({
+            env: {},
+            pathDir: path.join(tempDir.path, "shim"),
+            sandboxReadPaths: ["/bridge/shim"],
+            bindProcess: () => undefined,
+          }),
+      };
+
+      await createBashTool(config).execute!(bashOnlyView("true"), mockToolCallOptions);
+
+      expect(readPaths).toEqual([["/bridge/shim", path.join(tempDir.path, "host", "bash-output")]]);
     });
 
     it("opens the saved logs to the sandbox of a call that starts in the background", async () => {
