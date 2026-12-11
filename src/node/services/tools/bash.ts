@@ -11,6 +11,8 @@ import {
   BASH_MAX_FILE_BYTES,
   BASH_TRUNCATE_MAX_TOTAL_BYTES,
   BASH_TRUNCATE_MAX_FILE_BYTES,
+  BASH_ONLY_LOG_MAX_BYTES,
+  BASH_ONLY_LOG_MAX_LINES,
 } from "@/common/constants/toolLimits";
 import { NON_INTERACTIVE_ENV_VARS } from "@/common/constants/env";
 import { SERVER_AUTH_TOKEN_ENV_NAMES } from "@/common/constants/xumToolBridge";
@@ -57,6 +59,7 @@ import {
   withSandboxDenials,
 } from "./bashSandbox";
 import { skillFileBashHint } from "./skillFileHint";
+import { BashOutputRecord, bashOutputDir, safeOutputText, saveBashOutputLog } from "./bashOutput";
 import type { BackgroundProcessMonitorConfig } from "@/node/services/backgroundProcessManager";
 
 const CAT_FILE_READ_NOTICE =
@@ -755,48 +758,6 @@ function rewriteWindowsNullRedirects(script: string): { script: string; didRewri
  */
 const LINE_END = /\r\n|\n|\r(?!$)/g;
 
-/**
- * Unicode Table 3-7, the well-formed UTF-8 byte sequences, over a line's bytes as Latin-1
- * characters, or else one byte that starts none of them (captured).
- */
-const UTF8_SEQUENCE_OR_STRAY_BYTE =
-  /[\xc2-\xdf][\x80-\xbf]|\xe0[\xa0-\xbf][\x80-\xbf]|[\xe1-\xec\xee\xef][\x80-\xbf]{2}|\xed[\x80-\x9f][\x80-\xbf]|\xf0[\x90-\xbf][\x80-\xbf]{2}|[\xf1-\xf3][\x80-\xbf]{3}|\xf4[\x80-\x8f][\x80-\xbf]{2}|([\x80-\xff])/g;
-
-/** An ANSI SGR (color and style) sequence: ESC [ parameters m. */
-// eslint-disable-next-line no-control-regex -- the sequence starts with the ESC control character
-const SGR_SEQUENCE = /\x1b\[[0-9;:]*m/g;
-
-/**
- * What the provider sanitizer counts against a string, but tab: C0 controls, DEL, C1 controls and
- * U+FFFD (a line holds no LF or CR).
- */
-// eslint-disable-next-line no-control-regex -- it matches control characters on purpose
-const UNSAFE_CHARACTER = /[\u0000-\u0008\u000a-\u001f\u007f-\u009f\ufffd]/g;
-
-const escapeBytes = (text: string, encoding: BufferEncoding): string =>
-  Array.from(
-    Buffer.from(text, encoding),
-    (byte) => `\\x${byte.toString(16).padStart(2, "0")}`
-  ).join("");
-
-/**
- * A line's text as the model sees it, from its bytes (one Latin-1 character per byte). Each
- * well-formed UTF-8 sequence becomes its character and every other byte its `\xHH` escape; then
- * ANSI SGR sequences go, and every C0 control but tab, DEL, C1 control and U+FFFD shows as the
- * escapes of its bytes. The provider sanitizer replaces a string that holds too many of those, so it
- * passes the line unchanged instead of dropping the whole output.
- */
-function safeOutputText(line: string): string {
-  return line
-    .replace(UTF8_SEQUENCE_OR_STRAY_BYTE, (sequence: string, stray: string | undefined) =>
-      stray === undefined
-        ? Buffer.from(sequence, "latin1").toString("utf8")
-        : escapeBytes(stray, "latin1")
-    )
-    .replace(SGR_SEQUENCE, "")
-    .replace(UNSAFE_CHARACTER, (char) => escapeBytes(char, "utf8"));
-}
-
 /** A line's bytes (one Latin-1 character per byte) decoded as UTF-8, for the truncate policy. */
 const decodedOutputText = (line: string): string => Buffer.from(line, "latin1").toString("utf8");
 
@@ -805,6 +766,64 @@ interface OutputOverflow {
   reason: string;
   /** When set, the kept lines are only the ones before the line that passed this limit. */
   stopReason: string | undefined;
+}
+
+/** How a call reads its output: the text it keeps of each line, and the limits on the lines. */
+interface OutputReading {
+  lineText: (line: string) => string;
+  limits: {
+    maxLineBytes: number;
+    maxFileBytes: number;
+    maxTotalBytes: number;
+    maxLines: number;
+    /** A hard limit on the lines kept, like maxFileBytes on their bytes. */
+    maxKeptLines: number;
+  };
+}
+
+/**
+ * The reading of each kind of call. A flat model call (tmpfile) keeps the model's text within
+ * conservative limits. The truncate policy serves IPC callers that parse the output, so it keeps
+ * it as decoded within generous limits. A bash-only call keeps the bytes, which its log saves and
+ * BashOutputRecord shows, up to the log's size and line count: it has no display limit.
+ */
+const OUTPUT_READING: Record<"tmpfile" | "truncate" | "bashOnly", OutputReading> = {
+  tmpfile: {
+    lineText: safeOutputText,
+    limits: {
+      maxLineBytes: BASH_MAX_LINE_BYTES,
+      maxFileBytes: BASH_MAX_FILE_BYTES,
+      maxTotalBytes: BASH_MAX_TOTAL_BYTES,
+      maxLines: BASH_HARD_MAX_LINES,
+      maxKeptLines: Infinity,
+    },
+  },
+  truncate: {
+    lineText: decodedOutputText,
+    limits: {
+      maxLineBytes: Infinity,
+      maxFileBytes: BASH_TRUNCATE_MAX_FILE_BYTES,
+      maxTotalBytes: BASH_TRUNCATE_MAX_TOTAL_BYTES,
+      maxLines: Infinity,
+      maxKeptLines: Infinity,
+    },
+  },
+  bashOnly: {
+    lineText: (line) => line,
+    limits: {
+      maxLineBytes: Infinity,
+      maxFileBytes: BASH_ONLY_LOG_MAX_BYTES,
+      maxTotalBytes: Infinity,
+      maxLines: Infinity,
+      maxKeptLines: BASH_ONLY_LOG_MAX_LINES,
+    },
+  },
+};
+
+/** Where the line handler keeps its lines: an array, or a bash-only call's BashOutputRecord. */
+interface LineSink {
+  push(line: string): unknown;
+  readonly length: number;
 }
 
 /** What the stream readers hand their lines to. */
@@ -830,14 +849,8 @@ interface LineHandler {
  * before that line is kept.
  */
 function createLineHandler(
-  lines: string[],
-  lineText: (line: string) => string,
-  limits: {
-    maxLineBytes: number;
-    maxFileBytes: number;
-    maxTotalBytes: number;
-    maxLines: number;
-  },
+  lines: LineSink,
+  { lineText, limits }: OutputReading,
   onHardLimit: () => void
 ): LineHandler {
   let totalBytes = 0;
@@ -850,6 +863,9 @@ function createLineHandler(
     }
     if (bytesAfterLine > limits.maxFileBytes) {
       return `Total output would exceed file preservation limit: ${bytesAfterLine} bytes > ${limits.maxFileBytes} bytes (at line ${lines.length + 1})`;
+    }
+    if (lines.length >= limits.maxKeptLines) {
+      return `Line count would exceed the log limit: ${limits.maxKeptLines} lines`;
     }
     return undefined;
   };
@@ -886,16 +902,6 @@ function createLineHandler(
   };
 }
 
-/** Hands each ended line of `text` to the handler, and returns the open rest. */
-function takeEndedLines(text: string, handler: LineHandler): string {
-  let start = 0;
-  for (const end of text.matchAll(LINE_END)) {
-    handler.add(text.slice(start, end.index), end[0].length);
-    start = end.index + end[0].length;
-  }
-  return text.slice(start);
-}
-
 /** The reads consumeOutputStream makes of one output stream. */
 interface ChunkReader {
   read: () => Promise<{ done: true; value?: undefined } | { done: false; value: Uint8Array }>;
@@ -913,22 +919,68 @@ async function consumeOutputStream(reader: ChunkReader, handler: LineHandler): P
   handler.stopSignal.addEventListener("abort", () => {
     reader.cancel().catch(() => undefined);
   });
-  // The bytes of the line not ended yet, one Latin-1 character per byte.
-  let open = "";
+  const splitter = new LineSplitter(handler);
   for (;;) {
     const { value, done } = await reader.read();
     if (done) {
-      // At the end, a CR that a next chunk could have joined to an LF ends the last line.
-      if (open.endsWith("\r")) handler.add(open.slice(0, -1), 1);
-      else if (open !== "") handler.add(open, 0);
+      splitter.finish();
       return;
     }
-    open = takeEndedLines(
-      open + Buffer.from(value.buffer, value.byteOffset, value.byteLength).toString("latin1"),
-      handler
-    );
-    const content = open.endsWith("\r") ? open.slice(0, -1) : open;
-    if (handler.passesHardLimit(content.length)) handler.add(content, 0);
+    splitter.take(Buffer.from(value.buffer, value.byteOffset, value.byteLength).toString("latin1"));
+  }
+}
+
+/**
+ * Splits a stream's text (its bytes, one Latin-1 character per byte) into lines for the handler.
+ * The line not ended yet is kept as the parts each chunk brought, so a long line is joined once
+ * and not scanned again with each chunk. An open line that already passes a hard limit goes to
+ * the handler at once, so output that never ends a line cannot grow without bound.
+ */
+class LineSplitter {
+  private readonly open: string[] = [];
+  private openBytes = 0;
+  // Whether a CR ended the last chunk: the LF that may open the next one makes it a CRLF.
+  private heldCR = false;
+
+  constructor(private readonly handler: LineHandler) {}
+
+  take(chunk: string): void {
+    if (chunk === "") return;
+    const text = this.heldCR ? this.takeHeldCR(chunk) : chunk;
+    let start = 0;
+    for (const end of text.matchAll(LINE_END)) {
+      this.addOpen(text.slice(start, end.index));
+      this.endOpenLine(end[0].length);
+      start = end.index + end[0].length;
+    }
+    this.heldCR = text.endsWith("\r");
+    this.addOpen(text.slice(start, this.heldCR ? -1 : undefined));
+    if (this.handler.passesHardLimit(this.openBytes)) this.handler.add(this.open.join(""), 0);
+  }
+
+  /** At the end, a CR that a next chunk could have joined to an LF ends the last line. */
+  finish(): void {
+    if (this.heldCR) this.endOpenLine(1);
+    else if (this.openBytes > 0) this.endOpenLine(0);
+  }
+
+  private takeHeldCR(text: string): string {
+    this.heldCR = false;
+    const crlf = text.startsWith("\n");
+    this.endOpenLine(crlf ? 2 : 1);
+    return crlf ? text.slice(1) : text;
+  }
+
+  private addOpen(part: string): void {
+    if (part === "") return;
+    this.open.push(part);
+    this.openBytes += part.length;
+  }
+
+  private endOpenLine(endBytes: number): void {
+    this.handler.add(this.open.join(""), endBytes);
+    this.open.length = 0;
+    this.openBytes = 0;
   }
 }
 
@@ -1096,6 +1148,91 @@ File will be automatically cleaned up when stream ends.`,
 }
 
 /**
+ * The folder a bash-only call saves its full output in, or undefined where the command's shell
+ * cannot read a file on this host (a remote runtime) or the workspace has no session folder.
+ */
+function bashOnlyLogDir(config: ToolConfiguration): string | undefined {
+  return isLocalBaseRuntime(config.runtime) && config.workspaceSessionDir != null
+    ? bashOutputDir(config.workspaceSessionDir)
+    : undefined;
+}
+
+/**
+ * The exec options of a call: the bridge's, and for a bash-only call the saved logs opened to the
+ * sandbox for reads, so a call can print what an earlier one saved (the sandbox cannot write
+ * there).
+ */
+function withBashOnlyReads(
+  execOptions: BashBridgeExec["execOptions"],
+  bashOnlyCall: boolean,
+  config: ToolConfiguration
+): BashBridgeExec["execOptions"] {
+  const logDir = bashOnlyCall ? bashOnlyLogDir(config) : undefined;
+  if (logDir == null) return execOptions;
+  return { ...execOptions, sandboxReadPaths: [...(execOptions.sandboxReadPaths ?? []), logDir] };
+}
+
+/**
+ * Saves a bash-only call's full output where its shell can read it; undefined when there is no
+ * such place, or the save failed (the reason goes in `notes`).
+ */
+async function saveBashOnlyLog(
+  config: ToolConfiguration,
+  toolCallId: string,
+  record: BashOutputRecord,
+  notes: string[]
+): Promise<string | undefined> {
+  const logDir = bashOnlyLogDir(config);
+  if (logDir == null) return undefined;
+  try {
+    return await saveBashOutputLog(
+      config.hostFiles ?? nodeHostFiles,
+      logDir,
+      toolCallId,
+      record.logText()
+    );
+  } catch (err) {
+    notes.push(`The full output could not be saved: ${getErrorMessage(err)}`);
+    return undefined;
+  }
+}
+
+/**
+ * The result of a bash-only run that ended: its output capped (BashOutputRecord.cap), and the full
+ * output saved when the cap left anything out, with the log's path in the result and the marker.
+ */
+async function bashOnlyRunResult(
+  config: ToolConfiguration,
+  toolCallId: string,
+  run: {
+    exitCode: number;
+    record: BashOutputRecord;
+    overflow: OutputOverflow | undefined;
+    wall_duration_ms: number;
+    effectiveTimeout: number | undefined;
+  }
+): Promise<BashToolResult> {
+  const result = formatRunResult(run.exitCode, "", run.wall_duration_ms, run.effectiveTimeout);
+  if (!("output" in result)) return result;
+  const capped = run.record.cap();
+  const notes: string[] = [];
+  if (run.overflow?.stopReason !== undefined) {
+    notes.push(
+      `Output stopped at line ${run.record.length + 1} (${run.overflow.stopReason}); the command may have been cut short.`
+    );
+  }
+  const logPath = capped.cut
+    ? await saveBashOnlyLog(config, toolCallId, run.record, notes)
+    : undefined;
+  return {
+    ...result,
+    output: capped.render(logPath),
+    ...(logPath != null ? { log_path: logPath } : {}),
+    ...(notes.length > 0 ? { note: notes.join("\n") } : {}),
+  };
+}
+
+/**
  * The result of a foreground run that ended. The truncate policy (IPC) returns every line it read,
  * marked truncated past a limit; a stop at its file limit is a success, since that status is ours
  * (#6732). The tmpfile policy moves an output over a limit to a file.
@@ -1105,6 +1242,9 @@ async function finishedRunResult(
   script: string,
   abortSignal: AbortSignal | undefined,
   run: {
+    bashOnlyCall: boolean;
+    toolCallId: string;
+    record: BashOutputRecord;
     exitCode: number;
     lines: string[];
     overflow: OutputOverflow | undefined;
@@ -1116,6 +1256,7 @@ async function finishedRunResult(
   if (run.stoppedAtFileLimit) {
     return stoppedAtFileLimitResult(run.lines, run.overflow, run.wall_duration_ms);
   }
+  if (run.bashOnlyCall) return bashOnlyRunResult(config, run.toolCallId, run);
   const result = formatRunResult(
     run.exitCode,
     run.lines.join("\n"),
@@ -1343,21 +1484,28 @@ function bashOnlyBackgroundFields(
 }
 
 /**
+ * What a call moved to the background shows of the output it printed so far. A bash-only call's
+ * is capped like a finished one's, its marker naming the log the output goes on in; a flat call
+ * shows its last 20 lines.
+ */
+function outputSoFar(
+  output: { bashOnlyCall: boolean; lines: readonly string[]; record: BashOutputRecord },
+  logPath?: string
+): string {
+  if (output.bashOnlyCall) {
+    return `Output so far (${output.record.length} lines):\n${output.record.cap().render(logPath)}`;
+  }
+  const { lines } = output;
+  return `Output so far (${lines.length} lines):\n${lines.slice(-20).join("\n")}${lines.length > 20 ? "\n...(showing last 20 lines)" : ""}`;
+}
+
+/**
  * Bash execution tool factory for AI assistant
  * Creates a bash tool that can execute commands with a configurable timeout
  * @param config Required configuration including working directory
  */
 export const createBashTool: ToolFactory = (config: ToolConfiguration) => {
-  // Select limits based on overflow policy
-  // truncate = IPC calls (generous limits for UI features, no line limit, no per-line limit)
-  // tmpfile = AI agent calls (conservative limits for LLM context)
   const overflowPolicy = config.overflow_policy ?? "tmpfile";
-  const maxTotalBytes =
-    overflowPolicy === "truncate" ? BASH_TRUNCATE_MAX_TOTAL_BYTES : BASH_MAX_TOTAL_BYTES;
-  const maxFileBytes =
-    overflowPolicy === "truncate" ? BASH_TRUNCATE_MAX_FILE_BYTES : BASH_MAX_FILE_BYTES;
-  const maxLines = overflowPolicy === "truncate" ? Infinity : BASH_HARD_MAX_LINES;
-  const maxLineBytes = overflowPolicy === "truncate" ? Infinity : BASH_MAX_LINE_BYTES;
 
   return tool({
     ...bashToolShape(config),
@@ -1384,8 +1532,10 @@ export const createBashTool: ToolFactory = (config: ToolConfiguration) => {
       // Warn when the model appears to be reading files via bash output (cat/rg/grep).
       // Reading files via bash output is fragile (past the limits it shows none of it);
       // file_read supports paging and avoids silent context loss.
+      // A bash-only call reads files with bash and shows past the limits (BashOutputRecord).
       const fileReadNotice =
-        detectCatFileRead(script) || detectRipgrepFileDump(script) || detectGrepFileDump(script)
+        !bashOnlyCall &&
+        (detectCatFileRead(script) || detectRipgrepFileDump(script) || detectGrepFileDump(script))
           ? CAT_FILE_READ_NOTICE
           : undefined;
 
@@ -1535,7 +1685,7 @@ export const createBashTool: ToolFactory = (config: ToolConfiguration) => {
           {
             cwd: config.cwd,
             env: callEnv,
-            ...bridge.execOptions,
+            ...withBashOnlyReads(bridge.execOptions, bashOnlyCall, config),
             ...sandboxExecOptions(approval),
             pathEnv: toolEnvPath ? { [TOOL_ENV_PATH_ENV]: toolEnvPath } : undefined,
             displayName: safeDisplayName,
@@ -1631,7 +1781,7 @@ ${scriptWithEnv}`;
       const execStream = await config.runtime.exec(scriptWithClosedStdin, {
         cwd: config.cwd,
         env: { ...callEnv, ...NON_INTERACTIVE_ENV_VARS },
-        ...bridge.execOptions,
+        ...withBashOnlyReads(bridge.execOptions, bashOnlyCall, config),
         ...sandboxExecOptions(approval),
         pathEnv: toolEnvPath ? { [TOOL_ENV_PATH_ENV]: toolEnvPath } : undefined,
         timeout: effectiveTimeout,
@@ -1667,13 +1817,13 @@ ${scriptWithEnv}`;
 
       // Collect output concurrently from Web Streams to avoid readline race conditions.
       const lines: string[] = [];
+      // A bash-only call records its lines here instead (see BashOutputRecord).
+      const record = new BashOutputRecord();
       // Set when the truncate policy stopped the command at the file limit (#6732).
       let stoppedAtFileLimit = false;
       const lineHandler = createLineHandler(
-        lines,
-        // The truncate policy serves IPC callers that parse the output, so it keeps it as decoded.
-        overflowPolicy === "truncate" ? decodedOutputText : safeOutputText,
-        { maxLineBytes, maxFileBytes, maxTotalBytes, maxLines },
+        bashOnlyCall ? record : lines,
+        OUTPUT_READING[bashOnlyCall ? "bashOnly" : overflowPolicy],
         () => {
           // Runs once: the line handler keeps no line after a hard limit.
           stoppedAtFileLimit = AT_FILE_LIMIT[overflowPolicy](!exitCodeResolved, () =>
@@ -1981,22 +2131,23 @@ ${scriptWithEnv}`;
                 claimLock.releaseName();
                 bridge.bindProcess(processId);
 
+                // The migrated output file is on this host, so pid and log_path are given only
+                // for a command that runs here (localProcess): exec spawns it detached, so its
+                // PID is the process group ID. Elsewhere (SSH, containers) neither names
+                // anything the command's own shell can reach.
+                const backgroundFields = bashOnlyBackgroundFields(
+                  bashOnlyCall,
+                  execStream.localProcess?.pid,
+                  migrateResult.outputDir
+                );
                 return withNotice({
                   success: true,
-                  output: `Process sent to background with ID: ${processId}\n\nOutput so far (${lines.length} lines):\n${lines.slice(-20).join("\n")}${lines.length > 20 ? "\n...(showing last 20 lines)" : ""}`,
+                  output: `Process sent to background with ID: ${processId}\n\n${outputSoFar({ bashOnlyCall, lines, record }, backgroundFields.log_path)}`,
                   exitCode: 0,
                   wall_duration_ms,
                   taskId: toBashTaskId(processId),
                   backgroundProcessId: processId,
-                  // The migrated output file is on this host, so pid and log_path are given only
-                  // for a command that runs here (localProcess): exec spawns it detached, so its
-                  // PID is the process group ID. Elsewhere (SSH, containers) neither names
-                  // anything the command's own shell can reach.
-                  ...bashOnlyBackgroundFields(
-                    bashOnlyCall,
-                    execStream.localProcess?.pid,
-                    migrateResult.outputDir
-                  ),
+                  ...backgroundFields,
                 });
               }
               // Migration failed, fall through to fail-closed termination below. Keep the
@@ -2043,7 +2194,7 @@ ${scriptWithEnv}`;
             }).catch(() => undefined);
             return withNotice({
               success: false,
-              error: `Failed to send process to background (${migrationError}); the process was terminated because it could not be tracked.\n\nOutput so far (${lines.length} lines):\n${lines.slice(-20).join("\n")}${lines.length > 20 ? "\n...(showing last 20 lines)" : ""}`,
+              error: `Failed to send process to background (${migrationError}); the process was terminated because it could not be tracked.\n\n${outputSoFar({ bashOnlyCall, lines, record })}`,
               exitCode: -1,
               wall_duration_ms,
             });
@@ -2090,6 +2241,9 @@ ${scriptWithEnv}`;
       return withNotice(
         await withSandboxDenials(
           await finishedRunResult(config, script, abortSignal, {
+            bashOnlyCall,
+            toolCallId,
+            record,
             exitCode,
             lines,
             overflow: lineHandler.overflow(),

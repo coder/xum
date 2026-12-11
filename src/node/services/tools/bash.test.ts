@@ -1098,6 +1098,23 @@ describe("bash tool", () => {
     expect(isForegroundSuccess(result) && result.output).toBe("a\nb\nc\n");
   });
 
+  it("joins a CR and LF split across chunks into one line end", async () => {
+    using testEnv = createTestBashTool();
+    const result = (await testEnv.tool.execute!(
+      {
+        run_in_background: false,
+        // Each sleep ends a chunk: a CR ends the first three, an LF or a letter opens the next.
+        script:
+          "printf 'a\\r'; sleep 0.1; printf '\\nb\\r'; sleep 0.1; printf 'c\\r'; sleep 0.1; printf 'd'",
+        timeout_secs: 5,
+        display_name: "t",
+      },
+      mockToolCallOptions
+    )) as BashToolResult;
+
+    expect(isForegroundSuccess(result) && result.output).toBe("a\nb\nc\nd");
+  });
+
   it("strips ANSI colors and shows control bytes and invalid UTF-8 as escapes", async () => {
     using testEnv = createTestBashTool();
     const result = (await testEnv.tool.execute!(
@@ -3615,4 +3632,210 @@ describe.skipIf(process.platform === "win32")("bash-only calls", () => {
     expect(spawn.mock.calls.map(([, , , options]) => options.exitWake)).toEqual([false]);
     expect(registerMigrated.mock.calls.map((call) => call[6])).toEqual([{ exitWake: false }]);
   }, 15000);
+
+  describe("output", () => {
+    // About 2.6 MB in 100,000 numbered lines.
+    const LONG_OUTPUT = "seq -f 'line %g of the long output' 1 100000";
+    const OMISSION_MARKER = /^\[lines (\d+)-(\d+) of (\d+) omitted \([^)]+\): (sed -n .*)\]$/;
+
+    const commandOutput = (command: string) =>
+      execFileSync("bash", ["-c", command], { maxBuffer: 64 * 1024 * 1024 });
+    const logDir = (env: { config: { workspaceSessionDir?: string } }) =>
+      path.join(env.config.workspaceSessionDir!, "host", "bash-output");
+
+    function omission(output: string) {
+      const shown = output.split("\n");
+      const index = shown.findIndex((line) => OMISSION_MARKER.test(line));
+      const [, first, last, total, follow] = OMISSION_MARKER.exec(shown[index]) ?? [];
+      if (follow == null) throw new Error(`No omission marker in ${output}`);
+      return {
+        head: shown.slice(0, index),
+        tail: shown.slice(index + 1),
+        follow,
+        first: Number(first),
+        last: Number(last),
+        total: Number(total),
+        omitted: execFileSync("bash", ["-c", follow], {
+          encoding: "utf8",
+          maxBuffer: 64 * 1024 * 1024,
+        }),
+      };
+    }
+
+    it("shows the head and tail of a long output and saves the whole of it", async () => {
+      await using env = setup("test-bash-only-long-output");
+
+      const result = await env.run(bashOnlyView(LONG_OUTPUT));
+
+      if (!isForegroundSuccess(result) || result.log_path == null) {
+        throw new Error(`Expected a foreground result with a log, got ${JSON.stringify(result)}`);
+      }
+      const full = commandOutput(LONG_OUTPUT);
+      expect(result.log_path).toBe(path.join(logDir(env), `${mockToolCallOptions.toolCallId}.log`));
+      expect(fs.readFileSync(result.log_path)).toEqual(full);
+      const lines = full.toString("utf8").trimEnd().split("\n");
+      const cut = omission(result.output);
+      expect(cut.head).toEqual(lines.slice(0, cut.first - 1));
+      expect(cut.tail).toEqual(lines.slice(cut.last));
+      expect(cut.total).toBe(100_000);
+      // The marker's command prints exactly the omitted lines.
+      expect(cut.omitted).toBe(lines.slice(cut.first - 1, cut.last).join("\n") + "\n");
+      expect(Buffer.byteLength(result.output)).toBeLessThan(BASH_MAX_TOTAL_BYTES + 256);
+    }, 15000);
+
+    it("clips a long line and reads on past it", async () => {
+      await using env = setup("test-bash-only-long-line");
+      const command = "head -c 5000 /dev/zero | tr '\\0' a; echo; echo after";
+
+      const result = await env.run(bashOnlyView(command));
+
+      if (!isForegroundSuccess(result) || result.log_path == null) {
+        throw new Error(`Expected a foreground result with a log, got ${JSON.stringify(result)}`);
+      }
+      expect(result.output.split("\n")).toEqual([`${"a".repeat(1024)}[… 3.9KB clipped]`, "after"]);
+      expect(fs.readFileSync(result.log_path)).toEqual(commandOutput(command));
+    });
+
+    // A finding from `xum run`: a flat call's saved file was empty for one long JSON line, since a
+    // flat call stops reading before that line.
+    it("saves an output that is one long line with no line end", async () => {
+      await using env = setup("test-bash-only-one-long-line");
+      const command = "head -c 75000 /dev/zero | tr '\\0' a";
+
+      const result = await env.run(bashOnlyView(command));
+
+      if (!isForegroundSuccess(result) || result.log_path == null) {
+        throw new Error(`Expected a foreground result with a log, got ${JSON.stringify(result)}`);
+      }
+      expect(result.output).toBe(`${"a".repeat(1024)}[… 72.2KB clipped]`);
+      expect(fs.readFileSync(result.log_path, "utf8")).toBe(`${"a".repeat(75000)}\n`);
+    });
+
+    // Codex security review: one kept entry per line let an output of short lines exhaust memory.
+    it("stops reading at the log's line limit", async () => {
+      await using env = setup("test-bash-only-line-limit");
+
+      const result = await env.run(bashOnlyView("yes | head -n 1000005"));
+
+      if (!isForegroundSuccess(result) || result.log_path == null) {
+        throw new Error(`Expected a foreground result with a log, got ${JSON.stringify(result)}`);
+      }
+      expect(result.note).toStartWith("Output stopped at line 1000001");
+      expect(omission(result.output).total).toBe(1_000_000);
+      expect(fs.readFileSync(result.log_path, "utf8")).toBe("y\n".repeat(1_000_000));
+    }, 15000);
+
+    it("saves nothing for an output the result shows whole", async () => {
+      await using env = setup("test-bash-only-short-output");
+
+      const result = await env.run(bashOnlyView("seq 1 100"));
+
+      expect(result).toMatchObject({ success: true, exitCode: 0 });
+      expect(result).not.toHaveProperty("log_path");
+      expect(fs.existsSync(logDir(env))).toBe(false);
+    });
+
+    it("caps the output so far of a call moved to the background, pointing at its log", async () => {
+      await using env = setup("test-bash-only-moved-output");
+
+      const result = expectBackground(
+        await env.run(bashOnlyView(`${LONG_OUTPUT}; sleep 30`, 1000))
+      );
+
+      const logPath = result.log_path;
+      if (logPath == null) throw new Error("Expected a log path");
+      const full = commandOutput(LONG_OUTPUT);
+      // The log fills from the moved stream; the model reads it on a later call.
+      await waitUntil(() => fileSize(logPath) >= full.length);
+      const lines = full.toString("utf8").trimEnd().split("\n");
+      const cut = omission(result.output.slice(result.output.indexOf("line 1 ")));
+      expect(cut.follow).toContain(shellQuote(logPath));
+      expect(cut.head).toEqual(lines.slice(0, cut.first - 1));
+      expect(cut.tail).toEqual(lines.slice(cut.last));
+      expect(cut.omitted).toBe(lines.slice(cut.first - 1, cut.last).join("\n") + "\n");
+      expect(fs.existsSync(logDir(env))).toBe(false);
+    }, 15000);
+
+    it("opens the saved logs to the sandbox for reads in bash-only calls only", async () => {
+      using tempDir = new TestTempDir("test-bash-only-sandbox-reads");
+      const readPaths: Array<string[] | undefined> = [];
+      class ReadPathRecordingRuntime extends LocalRuntime {
+        override exec(command: string, options: ExecOptions): Promise<ExecStream> {
+          readPaths.push(options.sandboxReadPaths);
+          return super.exec(command, options);
+        }
+      }
+      const config = createTestToolConfig(tempDir.path, {
+        runtime: new ReadPathRecordingRuntime(tempDir.path),
+      });
+      config.trusted = true;
+      const tool = createBashTool(config);
+
+      await tool.execute!(bashOnlyView("true"), mockToolCallOptions);
+      await tool.execute!(
+        { script: "true", display_name: "flat", run_in_background: false },
+        mockToolCallOptions
+      );
+
+      expect(readPaths).toEqual([[path.join(tempDir.path, "host", "bash-output")], undefined]);
+    });
+
+    it("keeps the bridge's sandbox read paths next to the saved logs", async () => {
+      using tempDir = new TestTempDir("test-bash-only-bridge-reads");
+      const readPaths: Array<string[] | undefined> = [];
+      class ReadPathRecordingRuntime extends LocalRuntime {
+        override exec(command: string, options: ExecOptions): Promise<ExecStream> {
+          readPaths.push(options.sandboxReadPaths);
+          return super.exec(command, options);
+        }
+      }
+      const config = createTestToolConfig(tempDir.path, {
+        runtime: new ReadPathRecordingRuntime(tempDir.path),
+      });
+      config.trusted = true;
+      config.xumToolBridge = {
+        openCall: () =>
+          Promise.resolve({
+            env: {},
+            pathDir: path.join(tempDir.path, "shim"),
+            sandboxReadPaths: ["/bridge/shim"],
+            bindProcess: () => undefined,
+          }),
+      };
+
+      await createBashTool(config).execute!(bashOnlyView("true"), mockToolCallOptions);
+
+      expect(readPaths).toEqual([["/bridge/shim", path.join(tempDir.path, "host", "bash-output")]]);
+    });
+
+    it("opens the saved logs to the sandbox of a call that starts in the background", async () => {
+      await using env = setup("test-bash-only-spawn-sandbox-reads");
+      const spawn = spyOn(env.manager, "spawn");
+
+      expectBackground(await env.run(bashOnlyView("true", 0)));
+      expectBackground(
+        await env.run({ script: "true", run_in_background: true, display_name: "flat-bg" })
+      );
+
+      expect(spawn.mock.calls.map(([, , , options]) => options.sandboxReadPaths)).toEqual([
+        [logDir(env)],
+        undefined,
+      ]);
+    }, 15000);
+
+    // Calibration: a flat call keeps today's overflow result and saves no log.
+    it("keeps a flat call's overflow result", async () => {
+      await using env = setup("test-bash-flat-long-output");
+
+      const result = await env.run({
+        script: LONG_OUTPUT,
+        display_name: "flat",
+        run_in_background: false,
+      });
+
+      expect(result).toMatchObject({ success: true, output: "" });
+      expect(isForegroundSuccess(result) && result.note).toStartWith("[OUTPUT OVERFLOW");
+      expect(fs.existsSync(logDir(env))).toBe(false);
+    });
+  });
 });
