@@ -8,7 +8,11 @@ import {
   TOOL_DEFINITIONS,
 } from "@/common/utils/tools/toolDefinitions";
 import { WorkflowRunRecordSchema } from "@/common/orpc/schemas";
-import { isActiveWorkflowRunStatus, type WorkflowRunRecord } from "@/common/types/workflow";
+import {
+  isActiveWorkflowRunStatus,
+  isTerminalWorkflowRunStatus,
+  type WorkflowRunRecord,
+} from "@/common/types/workflow";
 import { getErrorMessage } from "@/common/utils/errors";
 import {
   emitWorkflowRunAttachedEvent,
@@ -20,6 +24,7 @@ import type { ResolvedWorkflowScript } from "@/node/services/workflows/workflowS
 import { describeFailedWorkflowRunRecovery } from "@/common/utils/workflowRetryEligibility";
 import { resolveToolWorkflowScript } from "./workflowScriptInput";
 import type { Runtime } from "@/node/runtime/Runtime";
+import { log } from "@/node/services/log";
 import { bridgedCallOf } from "@/node/services/xumToolBridge/bridgedCall";
 
 function requireWorkflowService(config: ToolConfiguration) {
@@ -214,6 +219,32 @@ function workflowRunRecoveryNote(run: WorkflowRunRecord, error: unknown): string
   return `${opening}; ${statusGuidance[run.status]}. Do not start another copy.`;
 }
 
+/**
+ * A bridged run's end went to its CLI process, which printed the result: the end owes the parent
+ * no wake (a notify_on_terminal run's end is otherwise delivered as one).
+ */
+async function settleBridgedRunAttention(
+  config: ToolConfiguration,
+  workspaceId: string,
+  run: WorkflowRunRecord
+): Promise<void> {
+  if (!isTerminalWorkflowRunStatus(run.status)) return;
+  await config.taskService
+    ?.markWorkflowRunTerminalAttentionSettled({
+      ownerWorkspaceId: workspaceId,
+      runId: run.id,
+      status: run.status,
+      runUpdatedAt: run.updatedAt,
+      settledAs: "delivered",
+    })
+    .catch((error: unknown) => {
+      log.warn("[workflow_run] could not settle a bridged run's terminal attention", {
+        runId: run.id,
+        error: getErrorMessage(error),
+      });
+    });
+}
+
 export const createWorkflowRunTool: ToolFactory = (config: ToolConfiguration) => {
   return tool({
     description: TOOL_DEFINITIONS.workflow_run.description,
@@ -290,8 +321,11 @@ export const createWorkflowRunTool: ToolFactory = (config: ToolConfiguration) =>
             : await requireForegroundWorkflowStart(workflowService)({
                 ...startInput,
                 ...(options.abortSignal != null ? { abortSignal: options.abortSignal } : {}),
-                // A bridged run never backgrounds: a queued message must not end the call early.
-                ...(bridged != null ? { backgroundOnMessageQueued: false } : {}),
+                // A bridged run never backgrounds, as a queued message must not end the call
+                // early. Its CLI process waits for it, which a parent's turn end must not hold.
+                ...(bridged != null
+                  ? { backgroundOnMessageQueued: false, attentionPolicy: "notify_on_terminal" }
+                  : {}),
               });
       } catch (error: unknown) {
         const createdRunId = createdRun.id;
@@ -313,6 +347,7 @@ export const createWorkflowRunTool: ToolFactory = (config: ToolConfiguration) =>
         }
 
         const run = parsedRun.data;
+        if (bridged != null) await settleBridgedRunAttention(config, workspaceId, run);
         if (isAwaitableRecoveredWorkflowStatus(run.status)) {
           await recordBackgroundWorkflowRunReference(config, run.id, invocationStartedAtMs);
         }
@@ -341,6 +376,10 @@ export const createWorkflowRunTool: ToolFactory = (config: ToolConfiguration) =>
       }
 
       const run = await workflowService.getRun?.({ workspaceId, runId: result.runId });
+      if (bridged != null && run != null) {
+        const parsed = WorkflowRunRecordSchema.safeParse(run);
+        if (parsed.success) await settleBridgedRunAttention(config, workspaceId, parsed.data);
+      }
 
       return parseToolResult(
         WorkflowRunToolResultSchema,
