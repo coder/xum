@@ -646,8 +646,9 @@ describe("attach_file and the workspace's scratch dir", () => {
     expect(error).not.toContain(path.join(env.scratch, "sheet.jpg"));
   });
 
-  for (const bashOnly of [false, true]) {
-    it(`names file_read as a ${bashOnly ? "bash-only" : "flat"} chat calls it`, async () => {
+  it("names file_read as each chat calls it, and gives both the same display notice", async () => {
+    const notices: string[] = [];
+    for (const bashOnly of [false, true]) {
       const env = await setup([], { bashOnly });
       using _root = env.root;
       await fs.writeFile(path.join(env.workspace, "notes.txt"), "notes");
@@ -656,11 +657,13 @@ describe("attach_file and the workspace's scratch dir", () => {
 
       const description = env.tool.description;
       if (typeof description !== "string") throw new Error("Expected a string description");
-      const fileRead = toolMention("file_read", bashOnly);
-      // The description and the display-only notice each name it once, in the form this chat calls.
-      for (const text of [description, JSON.stringify(result.value[0])]) {
-        expect(text.match(/(`xum tool )?file_read`?/g)).toEqual([fileRead]);
-      }
-    });
-  }
+      expect(description.match(/(`xum tool )?file_read`?/g)).toEqual([
+        toolMention("file_read", bashOnly),
+      ]);
+      notices.push(JSON.stringify(result.value[0]));
+    }
+    // A call's result is the same in both modes (bashOnlyParity), so the notice names no tool.
+    expect(notices[1]).toBe(notices[0]);
+    expect(notices[0]).not.toContain("file_read");
+  });
 });
