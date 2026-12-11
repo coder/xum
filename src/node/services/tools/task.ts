@@ -622,10 +622,10 @@ function announceCreatedTasks(
 }
 
 /**
- * Records a bridged call's children as each create succeeds, so a crash while other creates still
- * run leaves restart cleanup a record of every child made so far. The writes run one at a time,
- * each naming the children made by then in launch order. Each returned create settles once its
- * child is queued for the record.
+ * Records a bridged call's children as each create succeeds, so the side log and its live event
+ * name each child as soon as it exists. The writes run one at a time, each naming the children
+ * made by then in launch order. Each returned create settles once its child is queued for the
+ * record.
  */
 function recordEachCreate(
   bridged: BridgedCall,

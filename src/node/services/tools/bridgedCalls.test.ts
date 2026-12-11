@@ -169,8 +169,8 @@ describe("bridged task", () => {
         }),
       }
     );
-    // A crash now must leave restart cleanup the first child. A watchdog turns a missing
-    // record into a failed assertion.
+    // The side log names the first child while the second create runs. A watchdog turns a
+    // missing record into a failed assertion.
     let watchdog: ReturnType<typeof setTimeout> | undefined;
     const first = await Promise.race([
       firstRecord.promise,

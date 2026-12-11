@@ -1,11 +1,7 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import * as path from "path";
 import { createMuxMessage } from "@/common/types/message";
-import {
-  BRIDGE_OPEN_CALLS_DIR,
-  BridgeCallLog,
-  readBridgeCalls,
-} from "./xumToolBridge/bridgeCallLog";
+import { BridgeCallLog, readBridgeCalls } from "./xumToolBridge/bridgeCallLog";
 import { createTestHistoryService } from "./testHistoryService";
 
 // The `xum tool` calls of a bash call live in the side log (bash-only experiment); a truncation
@@ -27,10 +23,7 @@ describe("truncation and the bridge call log", () => {
         (await store.historyService.appendToHistory(ws, createMuxMessage(id, role, id))).success
       ).toBe(true);
     }
-    const log = new BridgeCallLog({
-      sessionsDir: store.config.sessionsDir,
-      openCallsDir: path.join(store.config.rootDir, BRIDGE_OPEN_CALLS_DIR),
-    });
+    const log = new BridgeCallLog({ sessionsDir: store.config.sessionsDir });
     // "m4" is the message a bash call still streams: no history row holds it yet.
     for (const messageId of ["m1", "m3", "m4"]) {
       await log.end(

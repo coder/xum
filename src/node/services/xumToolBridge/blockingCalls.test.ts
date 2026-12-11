@@ -106,7 +106,7 @@ beforeAll(async () => {
   await fs.mkdir(sessionDir, { recursive: true });
   bridge = new XumToolBridgeService({
     xumHome: home.path,
-    sideLog: { sessionsDir, openCallsDir: path.join(home.path, "bridge-open-calls") },
+    sideLog: { sessionsDir },
     cliLaunch: SOURCE_CLI,
   });
   const turn = bridge.forTurn({

@@ -933,7 +933,6 @@ describe("ServiceContainer", () => {
     "projectService.watchProjectTrust",
     "agentResourceLimits.start",
     "agentSandbox.start",
-    "xumToolBridge.endCallsLeftOpen",
     "taskService.recoverInterruptedTasks",
   ];
 
@@ -1225,7 +1224,7 @@ describe("ServiceContainer", () => {
     expect(recoverTasks).not.toHaveBeenCalled();
   });
 
-  it("initializeCore records each core step and re-runs them when called again", async () => {
+  it("initializeCore records the eight core steps and re-runs them when called again", async () => {
     services = new ServiceContainer(stores);
     const recoverTasks = spyOn(services.taskService, "recoverInterruptedTasks").mockResolvedValue(
       undefined

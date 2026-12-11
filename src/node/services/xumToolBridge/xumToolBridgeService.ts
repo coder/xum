@@ -130,7 +130,7 @@ export const BRIDGE_OPS: Readonly<Record<string, BridgeOp>> = {
     }
     const started = async (work: StartedWork) => {
       live.work = work;
-      await sideLog?.spawned(key, parsed.value, work);
+      await sideLog?.spawned(key, work);
       call.emitLive({ ...live });
     };
     const { answer, output } = await callBridgedTool({
@@ -223,7 +223,7 @@ export interface TurnBridge {
 export interface XumToolBridgeServiceOptions {
   /** This process's Xum home; the shim goes under it. */
   xumHome: string;
-  /** Where the side log and the open-call records go; none: no side log (tests). */
+  /** Where the side log goes; none: no side log (tests). */
   sideLog?: BridgeCallLogDirs;
   /** Null: this process cannot start its own CLI, so bash gets no bridge. */
   cliLaunch: XumCliLaunch | null;
@@ -314,16 +314,7 @@ export class XumToolBridgeService {
     this.tokens.revokeProcess(workspaceId, processId);
   }
 
-  /**
-   * Shutdown began: the blocking calls it ends (their CLI processes die with the streams and
-   * background processes) keep their open-call records, so the next start tells each workspace.
-   */
-  beginShutdown(): void {
-    this.sideLog?.beginShutdown();
-  }
-
   async stop(): Promise<void> {
-    this.beginShutdown();
     this.stopped = true;
     this.tokens.revokeAll();
     const server = this.server;

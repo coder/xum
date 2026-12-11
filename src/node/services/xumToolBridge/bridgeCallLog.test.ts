@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, spyOn, test } from "bun:test";
+import { afterEach, describe, expect, test } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { DisposableTempDir } from "@/node/services/tempDir";
@@ -15,24 +15,13 @@ afterEach(() => {
   for (const dir of dirs.splice(0)) dir[Symbol.dispose]();
 });
 
-async function sessions(): Promise<{
-  log: BridgeCallLog;
-  root: string;
-  sessionDir: string;
-  openCallsDir: string;
-}> {
+async function sessions(): Promise<{ log: BridgeCallLog; sessionDir: string }> {
   const dir = new DisposableTempDir("bridge-call-log");
   dirs.push(dir);
   const sessionsDir = path.join(dir.path, "sessions");
   const sessionDir = path.join(sessionsDir, "ws-1");
   await fs.mkdir(sessionDir, { recursive: true });
-  const openCallsDir = path.join(dir.path, "bridge-open-calls");
-  return {
-    log: new BridgeCallLog({ sessionsDir, openCallsDir }),
-    root: dir.path,
-    sessionDir,
-    openCallsDir,
-  };
+  return { log: new BridgeCallLog({ sessionsDir }), sessionDir };
 }
 
 function key(callId: string, messageId = "msg-1"): BridgeCallKey {
@@ -43,16 +32,13 @@ describe("bridge call log", () => {
   test("folds a blocking call's rows into one record, and keeps it open until its end", async () => {
     const { log, sessionDir } = await sessions();
     await log.start(key("c1"), { prompt: "p" }, "bg-1");
-    await log.spawned(key("c1"), { prompt: "p" }, { kind: "tasks", taskIds: ["t1"] });
+    await log.spawned(key("c1"), { kind: "tasks", taskIds: ["t1"] });
 
     const open = await readBridgeCalls(sessionDir);
     expect(open).toMatchObject([
       { callId: "c1", input: { prompt: "p" }, processId: "bg-1", result: null },
     ]);
     expect(open[0]?.work).toEqual({ kind: "tasks", taskIds: ["t1"] });
-    expect(await log.listOpenCalls()).toMatchObject([
-      { workspaceId: "ws-1", callId: "c1", work: { kind: "tasks", taskIds: ["t1"] } },
-    ]);
 
     await log.end(key("c1"), {
       input: { prompt: "p" },
@@ -65,38 +51,18 @@ describe("bridge call log", () => {
       output: { status: "completed" },
       ok: true,
     });
-    expect(await log.listOpenCalls()).toEqual([]);
   });
 
   test("keeps a call's latest work when its creates record more children one by one", async () => {
     const { log, sessionDir } = await sessions();
     await log.start(key("c1"), { prompt: "p", n: 2 }, null);
-    await log.spawned(key("c1"), { prompt: "p", n: 2 }, { kind: "tasks", taskIds: ["t1"] });
-    await log.spawned(key("c1"), { prompt: "p", n: 2 }, { kind: "tasks", taskIds: ["t1", "t2"] });
+    await log.spawned(key("c1"), { kind: "tasks", taskIds: ["t1"] });
+    await log.spawned(key("c1"), { kind: "tasks", taskIds: ["t1", "t2"] });
 
     expect((await readBridgeCalls(sessionDir))[0]?.work).toEqual({
       kind: "tasks",
       taskIds: ["t1", "t2"],
     });
-  });
-
-  // Startup reads the open calls before the server listens, experiment on or off.
-  test("finds the open calls with one folder read, however many workspaces exist", async () => {
-    const { log, root } = await sessions();
-    for (let i = 0; i < 50; i++) {
-      await fs.mkdir(path.join(root, "sessions", `ws-other-${i}`, "bridge-open-calls"), {
-        recursive: true,
-      });
-    }
-    await log.start(key("c1"), { prompt: "p" }, null);
-    const readdir = spyOn(fs, "readdir");
-
-    try {
-      expect(await log.listOpenCalls()).toMatchObject([{ workspaceId: "ws-1", callId: "c1" }]);
-      expect(readdir).toHaveBeenCalledTimes(1);
-    } finally {
-      readdir.mockRestore();
-    }
   });
 
   // A call with no end row reads as running forever.
@@ -123,16 +89,6 @@ describe("bridge call log", () => {
       output: { truncated: true, bytes: JSON.stringify(report).length },
       ok: true,
     });
-  });
-
-  test("drops a malformed open-call record instead of warning on every start", async () => {
-    const { log, openCallsDir } = await sessions();
-    await fs.mkdir(openCallsDir, { recursive: true });
-    const record = path.join(openCallsDir, "torn.json");
-    await fs.writeFile(record, '{"workspaceId":');
-
-    expect(await log.listOpenCalls()).toEqual([]);
-    expect(await fs.stat(record).catch(() => null)).toBeNull();
   });
 
   test("skips a malformed row instead of failing the read", async () => {
