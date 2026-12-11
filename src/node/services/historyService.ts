@@ -2360,19 +2360,13 @@ export class HistoryService {
       const sessionDir = this.getSessionDir(workspaceId);
       await this.files.ensurePrivateDir(sessionDir);
       const floorPath = path.join(sessionDir, HISTORY_SEQUENCE_FLOOR_FILE_NAME);
-      // readHistorySequenceFloor reads only a regular file at the floor path, so the floor is
-      // renamed into place: a link there is replaced instead of written through (writeFileAtomic
-      // writes a link's target), and an empty directory there is removed first. Neither held a
-      // floor, so nothing is lost.
-      const staged = `${floorPath}.${randomUUID()}.tmp`;
-      try {
-        await this.files.writeFileAtomic(staged, JSON.stringify({ next }), { mode: 0o600 });
-        await this.files.promises.rmdir(floorPath).catch(() => undefined);
-        await this.files.promises.rename(staged, floorPath);
-        await this.files.fsyncParentDirectory(floorPath);
-      } finally {
-        await this.files.promises.rm(staged, { force: true });
-      }
+      // readHistorySequenceFloor reads only a regular file at the floor path, so a link or an
+      // empty directory there holds no floor: remove it, and nothing is lost even if a crash
+      // follows. writeFileAtomic would write a link's target and cannot rename onto a directory.
+      const existing = await this.files.promises.lstat(floorPath).catch(() => undefined);
+      if (existing?.isSymbolicLink()) await this.files.promises.unlink(floorPath);
+      else if (existing?.isDirectory()) await this.files.promises.rmdir(floorPath);
+      await this.files.writeFileAtomic(floorPath, JSON.stringify({ next }), { mode: 0o600 });
     }
     return next;
   }
