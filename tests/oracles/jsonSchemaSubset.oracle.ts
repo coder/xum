@@ -800,8 +800,13 @@ function liftWorkflow(schema: Json, value: Json): Json {
     );
   if (Array.isArray(value) && schema.items !== undefined)
     return mapItems(schema.items, value, liftWorkflow);
-  const branch = branchesOf(schema).find((option) => accepts(option, value));
-  return branch === undefined ? value : liftWorkflow(branch, value);
+  // A name an allOf branch declares again is merged as allOf (workflowObject): the provider merges
+  // the branch into the node's own schema, so the lift goes through each part's branches too.
+  let lifted = value;
+  if (Array.isArray(schema.allOf))
+    for (const part of schema.allOf) lifted = liftWorkflow(part, lifted);
+  const branch = branchesOf(schema).find((option) => accepts(option, lifted));
+  return branch === undefined ? lifted : liftWorkflow(branch, lifted);
 }
 
 /** What the workflow host owes for a value the model sent. */
