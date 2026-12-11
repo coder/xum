@@ -1355,15 +1355,19 @@ export class HistoryService {
       // A foreign partial may arrive after workspace preflight; it must not restore the
       // deleted transcript on downgrade. Full deletion also authorizes malformed bytes.
       this.files.rmSync(this.getPartialPath(workspaceId), { force: true });
+      let committed = false;
       await this.rewriteHistoryFilesUnlocked(workspaceId, null, null, {
         isCurrent,
         assertStillOwned,
         onCommitted: () => {
+          committed = true;
           this.sequenceCounters.set(workspaceId, nextSequence);
           onCommitted(sequences);
           return undefined;
         },
       });
+      // The cleared chat's `xum tool` calls go too, a streaming bash call's included.
+      if (committed) await dropBridgeCallsOfMessages(this.getSessionDir(workspaceId), "all");
       return isCurrent();
     }, assertStillOwned);
   }

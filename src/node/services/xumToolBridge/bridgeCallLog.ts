@@ -338,13 +338,14 @@ export async function readBridgeCalls(sessionDir: string): Promise<BridgeCallRec
 
 /**
  * Keeps only the rows whose bash call's message survives: truncation and forks drop the rows of
- * the messages they removed. Holds the lock appends take, so no row is lost to a racing append.
+ * the messages they removed, and a full Clear drops them all. Holds the lock appends take, so no
+ * row is lost to a racing append.
  */
 export async function dropBridgeCallsOfMessages(
   sessionDir: string,
-  removedMessageIds: ReadonlySet<string>
+  removedMessageIds: ReadonlySet<string> | "all"
 ): Promise<void> {
-  if (removedMessageIds.size === 0) return;
+  if (removedMessageIds !== "all" && removedMessageIds.size === 0) return;
   const file = logPath(sessionDir);
   // Most workspaces never call `xum tool`: no log, no lock file.
   if ((await nodeSessionFiles.promises.stat(file).catch(() => null)) === null) return;
@@ -363,6 +364,7 @@ export async function dropBridgeCallsOfMessages(
     }
     const lines = raw.split("\n").filter((line) => line.trim() !== "");
     const kept = lines.filter((line) => {
+      if (removedMessageIds === "all") return false;
       const row = parseRow(line);
       return row !== undefined && !removedMessageIds.has(row.messageId);
     });
