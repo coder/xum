@@ -1083,7 +1083,8 @@ export async function runWire(plan: SessionPlan): Promise<WireRun> {
 }
 
 /**
- * The run's volatile values (the session's temp paths and ids, durations, process ids and pids)
+ * The run's volatile values (the session's temp paths and ids, bridged call ids, durations,
+ * process ids and pids)
  * as placeholders numbered by first appearance, so two runs of one plan record the same bytes
  * while equal values stay equal and different ones stay different within a run.
  */
@@ -1102,6 +1103,7 @@ function canonicalVolatile(json: string, session: Session): string {
     .replaceAll(session.root, "<root>")
     .replaceAll(session.workspaceId, "<workspace>")
     .replace(/xum-tool-[A-Za-z0-9]+/g, (match) => placeholder("scratch", match))
+    .replace(/xumtool-[0-9a-f-]+/g, (match) => placeholder("call", match))
     // A number stays a number, so the JSON nested in a tool result stays valid.
     .replace(
       /(wall_duration_ms|"pid|\\"pid)(\\*"):(\d+)/g,
