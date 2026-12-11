@@ -9142,14 +9142,12 @@ export class AgentSession {
         return Ok(undefined);
       }
 
-      // The stream's first experiment read comes below: a restarted session takes its window's
-      // saved set here, keyed by the history this stream already read.
-      if (historyResult.success)
-        await this.restoreWindowState(contextWindowKey(historyResult.data));
-
       if (!historyResult.success) {
         return await fail(createUnknownSendMessageError(historyResult.error));
       }
+      // The stream's first experiment read comes below: a restarted session takes its window's
+      // saved set here, keyed by the history this stream already read.
+      await this.restoreWindowState(contextWindowKey(historyResult.data));
 
       const lastUserMessage = findLastRetryUserMessage(historyResult.data);
       if (lastUserMessage?.metadata?.contextBudgetRejected) {
