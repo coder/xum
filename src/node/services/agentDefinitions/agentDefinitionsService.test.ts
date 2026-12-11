@@ -242,6 +242,7 @@ function projectListContext(config: Config): AgentDefinitionsContext {
         throw new Error("Unexpected workspace lookup");
       },
       runtimeFactory,
+      isXumToolBridgeAvailable: () => true,
     },
     initStateManager: {
       waitForInit: () => {
@@ -290,6 +291,14 @@ describe("agentDefinitionsService", () => {
   test.each([
     { chat: "a bash-only root chat", experiment: true, meta: {}, marked: true },
     { chat: "a root chat with bash-only off", experiment: false, meta: {}, marked: false },
+    // The server bundle cannot start its own CLI: its turns run flat, so it refuses no agent.
+    {
+      chat: "a root chat of a process with no xum tool bridge",
+      experiment: true,
+      meta: {},
+      bridge: false,
+      marked: false,
+    },
     {
       chat: "a child workspace",
       experiment: true,
@@ -324,6 +333,7 @@ describe("agentDefinitionsService", () => {
       aiService: {
         getWorkspaceMetadata: () => Promise.resolve({ success: true as const, data: metadata }),
         runtimeFactory,
+        isXumToolBridgeAvailable: () => scenario.bridge !== false,
       },
       initStateManager: { waitForInit: () => Promise.resolve() },
       experimentsService: {

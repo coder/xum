@@ -1122,7 +1122,7 @@ export interface TurnRequestBuilderBindings extends OauthServiceBindings {
   /** Routes AI calls from bash commands through Xum so their spend is accounted. */
   bashAiProxy?: Pick<BashAiProxyService, "envFor" | "noteBlocked">;
   /** The `xum tool` bridge of this process (bash-only experiment). */
-  xumToolBridge?: Pick<XumToolBridgeService, "forTurn">;
+  xumToolBridge?: Pick<XumToolBridgeService, "forTurn" | "available">;
 }
 
 type AttemptXumToolBridge = Omit<TurnBridge, "bash"> & {
@@ -2518,6 +2518,7 @@ export class TurnRequestBuilder {
         metadata,
         runtime,
         workspacePath,
+        bridgeAvailable: this.dependencies.bindings.xumToolBridge?.available === true,
       }),
       agentId: effectiveAgentId,
       planLike: agentIsPlanLike,

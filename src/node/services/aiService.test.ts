@@ -547,6 +547,15 @@ function stubCommonStreamMessageDependencies(args: {
   return { getToolsForModelSpy, resolveAndCreateModelSpy };
 }
 
+/** A bridge that serves bash-only turns and opens no call (bash-only needs one; isBashOnlyWorkspace). */
+const NO_CALL_BRIDGE = {
+  available: true,
+  forTurn: () => ({
+    bash: { openCall: () => Promise.resolve(null) },
+    publishTools: () => undefined,
+  }),
+};
+
 describe("AIService side-chat tool ceiling", () => {
   afterEach(() => mock.restore());
 
@@ -1987,6 +1996,7 @@ describe("AIService.streamMessage compaction boundary slicing", () => {
       const turns: XumToolBridgeTurn[] = [];
       const published: Array<Readonly<Record<string, Tool>>> = [];
       harness.service.turnRequestBuilderBindings.xumToolBridge = {
+        available: true,
         forTurn: (turn) => {
           turns.push(turn);
           return {
@@ -2049,6 +2059,7 @@ describe("AIService.streamMessage compaction boundary slicing", () => {
     });
     const turns: XumToolBridgeTurn[] = [];
     harness.service.turnRequestBuilderBindings.xumToolBridge = {
+      available: true,
       forTurn: (turn) => {
         turns.push(turn);
         return { bash: { openCall: () => Promise.resolve(null) }, publishTools: () => undefined };
@@ -2101,6 +2112,7 @@ describe("AIService.streamMessage compaction boundary slicing", () => {
       allTools: { bash: localTool("bash"), propose_plan: localTool("plan"), lint: localTool("l") },
       experimentsService: await experimentsServiceWith(xumHome.path, [EXPERIMENT_IDS.BASH_ONLY]),
     });
+    harness.service.turnRequestBuilderBindings.xumToolBridge = NO_CALL_BRIDGE;
     const resolved = resolvedAgentResultFor(metadata);
     if (!resolved.success) throw new Error("Expected resolved agent");
     const enableAll = { regex_match: ".*", action: "enable" as const };
@@ -2151,6 +2163,7 @@ describe("AIService.streamMessage compaction boundary slicing", () => {
         ),
       });
       harness.service.turnRequestBuilderBindings.xumToolBridge = {
+        available: true,
         forTurn: () => ({
           bash: { openCall: () => Promise.resolve(null) },
           publishTools: () => undefined,
@@ -2193,6 +2206,7 @@ describe("AIService.streamMessage compaction boundary slicing", () => {
     const harness = createHarness(xumHome.path, metadata, {
       experimentsService: await experimentsServiceWith(xumHome.path, [EXPERIMENT_IDS.BASH_ONLY]),
     });
+    harness.service.turnRequestBuilderBindings.xumToolBridge = NO_CALL_BRIDGE;
     const resolved = resolvedAgentResultFor(metadata);
     if (!resolved.success) throw new Error("Expected resolved agent");
     resolved.data.effectiveAgentId = row.agentId;
@@ -3450,6 +3464,7 @@ describe("AIService.streamMessage compaction boundary slicing", () => {
           ...(options.bashOnly === true ? [EXPERIMENT_IDS.BASH_ONLY] : []),
         ]),
       });
+      harness.service.turnRequestBuilderBindings.xumToolBridge = NO_CALL_BRIDGE;
       // Real history and real provider messages: the dispatched payload is what a provider gets.
       spyOn(harness.historyService, "appendToHistory").mockRestore();
       spyOn(messagePipeline, "convertMessagesForProvider").mockRestore();

@@ -37,6 +37,8 @@ export interface BashOnlyWorkspaceInput {
   /** The macOS agent sandbox gives each bash call its own sandbox: one call cannot signal another's process. */
   agentSandboxOn: boolean;
   agentToolsDisabled: boolean;
+  /** This process can start its own CLI for `xum tool` (XumToolBridgeService.available). */
+  bridgeAvailable: boolean;
 }
 
 /** One workspace's bash-only inputs, the same for each of its turns and for its agent list. */
@@ -45,6 +47,7 @@ export function bashOnlyWorkspaceInputOf(input: {
   metadata: Pick<WorkspaceMetadata, "runtimeConfig" | "sideChatParentWorkspaceId">;
   runtime: Parameters<typeof agentSandboxApplies>[0];
   workspacePath: string;
+  bridgeAvailable: boolean;
 }): BashOnlyWorkspaceInput {
   return {
     experimentEnabled: input.experimentEnabled,
@@ -53,12 +56,14 @@ export function bashOnlyWorkspaceInputOf(input: {
     sideChat: input.metadata.sideChatParentWorkspaceId != null,
     agentSandboxOn: agentSandboxApplies(input.runtime, { cwd: input.workspacePath }),
     agentToolsDisabled: isAgentToolsDisabled(),
+    bridgeAvailable: input.bridgeAvailable,
   };
 }
 
 /**
- * Whether the workspace runs bash-only for an agent that can. Windows has no bridge, and other
- * runtimes cannot reach the host's loopback listener or run its `xum`.
+ * Whether the workspace runs bash-only for an agent that can. Windows has no bridge, other
+ * runtimes cannot reach the host's loopback listener or run its `xum`, and a process that cannot
+ * start its own CLI (the server bundle) gives bash no `xum`.
  */
 export function isBashOnlyWorkspace(input: BashOnlyWorkspaceInput): boolean {
   return (
@@ -67,7 +72,8 @@ export function isBashOnlyWorkspace(input: BashOnlyWorkspaceInput): boolean {
     (input.runtimeType === "local" || input.runtimeType === "worktree") &&
     !input.sideChat &&
     !input.agentSandboxOn &&
-    !input.agentToolsDisabled
+    !input.agentToolsDisabled &&
+    input.bridgeAvailable
   );
 }
 

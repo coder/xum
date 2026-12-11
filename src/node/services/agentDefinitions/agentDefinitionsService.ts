@@ -1621,7 +1621,10 @@ export async function resolveHeadlessAgentDefinition(
 }
 
 export type AgentDefinitionsContext = Pick<ORPCContext, "config"> & {
-  aiService: Pick<ORPCContext["aiService"], "getWorkspaceMetadata" | "runtimeFactory">;
+  aiService: Pick<
+    ORPCContext["aiService"],
+    "getWorkspaceMetadata" | "runtimeFactory" | "isXumToolBridgeAvailable"
+  >;
   initStateManager: Pick<ORPCContext["initStateManager"], "waitForInit">;
   /** Absent: every experiment reads as off (bash-only marks no agent). */
   experimentsService?: Pick<ORPCContext["experimentsService"], "isExperimentEnabled">;
@@ -1709,6 +1712,7 @@ function bashOnlyPickerRefusal(
         metadata,
         runtime,
         workspacePath: runtime.getWorkspacePath(metadata.projectPath, metadata.name),
+        bridgeAvailable: context.aiService.isXumToolBridgeAvailable(),
       })
     );
   if (!bashOnlyRootChat) return () => ({});

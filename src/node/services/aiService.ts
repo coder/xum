@@ -322,6 +322,11 @@ export class AIService extends EventEmitter {
     return this.experimentsService?.isExperimentEnabled(experimentId) === true;
   }
 
+  /** Whether bash calls get the `xum tool` bridge (bash-only mode needs it; see isBashOnlyWorkspace). */
+  isXumToolBridgeAvailable(): boolean {
+    return this.turnRequestBuilderBindings.xumToolBridge?.available === true;
+  }
+
   /**
    * Build the session-segment memory context: the index snapshot advertised
    * in the memory tool description. Returns null when the memory experiment

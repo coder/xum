@@ -24,6 +24,7 @@ function clientFor(projectPath: string, config: Config): ORPCClient {
         throw new Error("Unexpected workspace lookup");
       },
       runtimeFactory: nodeRuntimeFactory,
+      isXumToolBridgeAvailable: () => false,
     },
     initStateManager: {
       waitForInit: () => {

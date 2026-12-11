@@ -20,6 +20,7 @@ const bashOnlyTurn: ToolModeInput = {
   sideChat: false,
   agentSandboxOn: false,
   agentToolsDisabled: false,
+  bridgeAvailable: true,
   planLike: false,
   desktop: false,
   bashAllowed: true,
@@ -45,6 +46,8 @@ describe("resolveToolMode", () => {
       { runtimeType: "docker" },
       { runtimeType: "devcontainer" },
       { agentSandboxOn: true },
+      // A process that cannot start its own CLI (the server bundle) gives bash no `xum tool`.
+      { bridgeAvailable: false },
       { planLike: true },
       { desktop: true },
       { bashAllowed: false },

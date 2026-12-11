@@ -383,6 +383,11 @@ export class XumToolBridgeService {
     });
   }
 
+  /** Whether bash calls get a bridge: this process can start its own CLI (resolveXumCliLaunch). */
+  get available(): boolean {
+    return this.options.cliLaunch !== null;
+  }
+
   private async openCall(
     input: Omit<BridgeCallInput, "emitLive">,
     generation: BridgeGeneration,
