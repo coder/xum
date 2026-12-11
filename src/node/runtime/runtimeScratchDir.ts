@@ -20,7 +20,7 @@ import { getWorkspaceScratchDir } from "./workspaceScratchDir";
  * Where a workspace's $XUM_SCRATCH_DIR lives, per runtime.
  *
  * - local/worktree: the host session dir (`~/.xum/sessions/<id>/scratch`, workspaceScratchDir.ts),
- *   by its real path (realSessionsDir).
+ *   named so that agent commands reach it (sessionsDirForCommands).
  * - SSH and Coder: on the remote host, `<runtime.getXumHome()>/workspace-scratch/<id>`. Not
  *   `<home>/scratch/<id>`: on the host that dir is the scratch-chat workdir root, which startup
  *   sweeps as orphans, and SSH to the same machine (where ~/.mux can be the host's Xum home)
@@ -58,7 +58,7 @@ export async function resolveScratchDirSpec(params: {
 }): Promise<ScratchDirSpec> {
   const runtimeType = getRuntimeType(params.runtimeConfig);
   if (runtimeType === "local" || runtimeType === "worktree") {
-    const sessionsDir = await realSessionsDir(params.sessionsDir);
+    const sessionsDir = await sessionsDirForCommands(params.sessionsDir);
     return { kind: "host", dir: getWorkspaceScratchDir(sessionsDir, params.workspaceId) };
   }
   if (params.multiProject === true) return { kind: "none" };
@@ -84,14 +84,15 @@ export async function resolveScratchDirSpec(params: {
 }
 
 /**
- * The sessions dir by its real path, because agent commands are other processes: a pinned
- * `xum run` session root links the sessions dir to /proc/self/fd/<n>/sessions (runSessionRoot.ts),
- * which names the folder only inside Xum, so commands could not reach $XUM_SCRATCH_DIR. When the
- * dir cannot be resolved, the path as given, as before.
+ * The sessions dir as agent commands, which are other processes, can name it. A pinned `xum run`
+ * session root makes the sessions dir a link to /proc/self/fd/<n>/sessions (runSessionRoot.ts),
+ * which names the folder only inside Xum, so a link there is replaced by its real path. Links
+ * above it keep their spelling (~/.xum can link to ~/.mux). Unreadable: the path as given.
  */
-async function realSessionsDir(sessionsDir: string): Promise<string> {
+async function sessionsDirForCommands(sessionsDir: string): Promise<string> {
   try {
-    return await nodeHostFiles.promises.realpath(sessionsDir);
+    const stat = await nodeHostFiles.promises.lstat(sessionsDir);
+    return stat.isSymbolicLink() ? await nodeHostFiles.promises.realpath(sessionsDir) : sessionsDir;
   } catch {
     return sessionsDir;
   }
