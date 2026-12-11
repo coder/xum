@@ -55,7 +55,7 @@ import { AgentSkillReadToolResultSchema } from "@/common/utils/tools/agentSkillR
 import { getToolOutputUiOnly } from "@/common/utils/tools/toolOutputUiOnly";
 import {
   bashCallKey,
-  bridgeCallAsNestedCall,
+  liveBridgeCallResult,
   bridgeCallsByBashCall,
 } from "@/common/utils/tools/bridgeCalls";
 
@@ -3146,8 +3146,8 @@ export class StreamingMessageAggregator {
     const hadResult = this.bridgeCalls.get(data.call.callId)?.result != null;
     const record = this.upsertBridgeCall(data.call);
     this.invalidateCache();
-    if (data.replay === true || hadResult || record.result === null) return;
-    const call = bridgeCallAsNestedCall(record);
+    const call = liveBridgeCallResult(record, data.replay === true, hadResult);
+    if (call === null) return;
     this.processToolResult(call.toolName, call.input, call.output, { timestamp: Date.now() });
   }
 

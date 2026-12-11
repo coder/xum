@@ -44,6 +44,21 @@ export function bridgeCallAsNestedCall(record: BridgeCallRecord): NestedToolCall
   return { ...base, state: "output-available", output, ...(result.ok ? {} : { failed: true }) };
 }
 
+/**
+ * The call whose result a bridged record applies to the chat's derived state (todos, review pins,
+ * notifications) when it arrives live: the first record of a call's end. A replayed record applies
+ * in transcript order when its rows load instead, a record whose end was seen already would apply
+ * twice, and a start has no result yet.
+ */
+export function liveBridgeCallResult(
+  record: BridgeCallRecord,
+  replayed: boolean,
+  hadResult: boolean
+): NestedToolCall | null {
+  if (replayed || hadResult || record.result === null) return null;
+  return bridgeCallAsNestedCall(record);
+}
+
 /** The key of one bash call: its assistant message and its tool call. */
 export function bashCallKey(messageId: string, bashToolCallId: string): string {
   return `${messageId}\u0000${bashToolCallId}`;

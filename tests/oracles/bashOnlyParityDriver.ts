@@ -26,10 +26,12 @@ import { findOpenAskUserQuestions } from "@/browser/utils/messages/openAskUserQu
 import { StreamingMessageAggregator } from "@/browser/utils/messages/StreamingMessageAggregator";
 import { getToolComponent } from "@/browser/features/Tools/Shared/getToolComponent";
 import { GenericToolCall } from "@/browser/features/Tools/GenericToolCall";
+import { getNestedToolStatus } from "@/browser/features/Tools/Shared/toolStatus";
 import type { WorkspaceChatMessage } from "@/common/orpc/types";
 import { createMuxMessage, type DisplayedMessage, type MuxMessage } from "@/common/types/message";
 import type { BridgeCallRecord, StreamEndEvent } from "@/common/types/stream";
 import { bashInput } from "@/common/utils/tools/bashInput";
+import { getToolOutputUiOnly } from "@/common/utils/tools/toolOutputUiOnly";
 import {
   bridgeCallsByBashCall,
   NO_BRIDGED_CALLS,
@@ -163,7 +165,14 @@ export interface ConsumerState {
   calls: CallView[];
   bashCards: BashCardView[];
   todos: unknown[];
-  openQuestions: { call: string; questions: string[] }[];
+  openQuestions: {
+    call: string;
+    args: unknown;
+    result: unknown;
+    status: string;
+    isPartial: boolean;
+    historySequence: number;
+  }[];
   loadedSkills: string[];
   backendLoadedSkills: string[];
   newContextRequested: boolean;
@@ -171,6 +180,8 @@ export interface ConsumerState {
   requestMedia: string[][];
   /** The report TaskService reads from the session's last assistant message. */
   agentReport: unknown;
+  /** Each task call's line in the live transcript while its child ran, by task id. */
+  whileRunning: Record<string, CallView | null>;
   /** The task ids the session's calls created, as session_history finds their creating row. */
   createdTasks: string[];
   goal: unknown;
@@ -222,15 +233,17 @@ export const taskIdOf = (prompt: string) => `task-${prompt.replaceAll(/[^a-z0-9]
  * TaskService as the task tool calls it: each create reports at once. Both runs get the same
  * fake, so a child's report is the same text in both.
  */
-function fakeTaskService() {
+function fakeTaskService(whileWaiting: (taskId: string) => void) {
   return {
     create: (args: { prompt: string; title?: string }) =>
       Promise.resolve({
         success: true as const,
         data: { taskId: taskIdOf(args.prompt), kind: "agent", status: "running" },
       }),
-    waitForAgentReport: (taskId: string) =>
-      Promise.resolve({ reportMarkdown: `Report of ${taskId}.`, title: `Done ${taskId}` }),
+    waitForAgentReport: (taskId: string) => {
+      whileWaiting(taskId);
+      return Promise.resolve({ reportMarkdown: `Report of ${taskId}.`, title: `Done ${taskId}` });
+    },
     getAgentTaskStatus: () => "reported",
     markBackgroundWorkNotifyOnTerminal: () => undefined,
     // agent_report's progress delivery to the parent: no consumer reads it here.
@@ -463,6 +476,28 @@ function promptMedia(prompt: LanguageModelV3Prompt): string[] {
 // One mode's run.
 // ---------------------------------------------------------------------------------------------
 
+/**
+ * The line a task call has in the live transcript while its child runs: flat, the call's own card;
+ * bash-only, its line on the bash card (a start row the side log wrote before the call ran).
+ */
+function runningTaskCall(session: Session, taskId: string): CallView | null {
+  const made = (toolName: string, input: unknown) =>
+    toolName === "task" &&
+    taskIdOf(String((input as { prompt?: unknown } | null)?.prompt)) === taskId;
+  for (const row of toolRows(session.live.getDisplayedMessages())) {
+    if (made(row.toolName, row.args)) return { call: taskId, tool: "task", status: row.status };
+    const nested = row.nestedCalls?.find((call) => made(call.toolName, call.input));
+    if (nested !== undefined) {
+      return {
+        call: taskId,
+        tool: "task",
+        status: getNestedToolStatus(nested.state, nested.output, false, nested.failed),
+      };
+    }
+  }
+  return null;
+}
+
 /** Faults a calibration injects into the run (a wrong production stand-in). */
 export interface DriverFaults {
   /** Drop the side-log rows of this tool after each turn (a bridge that does not log them). */
@@ -492,6 +527,8 @@ interface Session {
   errors: string[];
   faults: DriverFaults;
   tasks: ReturnType<typeof fakeTaskService>;
+  /** Each task call's line on its card while its child runs, by task id. */
+  whileRunning: Record<string, CallView | null>;
   goals: ReturnType<typeof fakeGoalService>;
   mcp: MCPClientHandle;
   notifications: string[];
@@ -534,7 +571,7 @@ async function openSession(
           },
         })
       : null;
-  return {
+  const session: Session = {
     mode,
     root,
     cwd,
@@ -549,7 +586,10 @@ async function openSession(
     requestMedia: [],
     errors: [],
     faults,
-    tasks: fakeTaskService(),
+    tasks: fakeTaskService((taskId) => {
+      session.whileRunning[taskId] = runningTaskCall(session, taskId);
+    }),
+    whileRunning: {},
     goals: fakeGoalService(),
     mcp: await createMCPClient({
       transport: new StdioClientTransport({ command: "bun", args: [MCP_FIXTURE], stderr: "pipe" }),
@@ -559,6 +599,7 @@ async function openSession(
     provider,
     wire: [],
   };
+  return session;
 }
 
 /** A HistoryService over the session's files; a reload opens a fresh one. */
@@ -905,12 +946,13 @@ async function readConsumers(
       calls.push({
         call: ids.callOf(nested.toolCallId),
         tool: nested.toolName,
-        status:
-          nested.state === "output-available"
-            ? nested.failed
-              ? "failed"
-              : "completed"
-            : nested.state,
+        // The status the bash card's call list shows (BashToolCall's BridgeCallList).
+        status: getNestedToolStatus(
+          nested.state,
+          nested.output,
+          row.status === "interrupted",
+          nested.failed
+        ),
       });
     }
   }
@@ -918,11 +960,15 @@ async function readConsumers(
     calls,
     bashCards,
     todos: aggregator.getCurrentTodos(),
+    // The rows the question dock shows: what it reads of each, with the call named. Of the
+    // result it reads ui_only; the summary is what the model read (bash-only: what bash printed).
     openQuestions: findOpenAskUserQuestions(session.workspaceId, displayed).map((row) => ({
       call: ids.callOf(row.toolCallId),
-      questions: ((row.args as { questions?: { question: string }[] }).questions ?? []).map(
-        (question) => question.question
-      ),
+      args: row.args,
+      result: getToolOutputUiOnly(row.result) ?? null,
+      status: row.status,
+      isPartial: row.isPartial,
+      historySequence: row.historySequence,
     })),
     loadedSkills: aggregator.getLoadedSkills().map((skill) => skill.name),
     backendLoadedSkills: extractLoadedSkillSnapshotsFromMessages(messages, bridged).map(
@@ -931,6 +977,7 @@ async function readConsumers(
     newContextRequested: hasUnconsumedNewContextRequest(messages),
     requestMedia: [...session.requestMedia],
     agentReport: await agentReportOf(messages, bridged),
+    whileRunning: { ...session.whileRunning },
     createdTasks: plannedTaskIds(plan).filter((taskId) =>
       messages.some((message) =>
         createsTask(message, taskId, session.faults.tasksWithoutSideLog ? NO_BRIDGED_CALLS : bridged)

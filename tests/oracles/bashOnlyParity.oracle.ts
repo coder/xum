@@ -474,18 +474,24 @@ const mapBashOnlyStates =
 oracleProperty({
   id: "bash-only-parity-same-state",
   owns: [
-    "src/common/utils/tools/bridgeCalls.ts",
-    "src/node/services/tools/bashResultCalls.ts",
+    "src/common/utils/tools/bridgeCalls.ts#bridgeCallAsNestedCall",
+    "src/common/utils/tools/bridgeCalls.ts#liveBridgeCallResult",
+    "src/common/utils/tools/bridgeCalls.ts#partsWithBridgedCalls",
+    "src/common/utils/tools/bridgeCalls.ts#bridgedCallsOfPart",
+    "src/common/utils/tools/bridgeCalls.ts#bridgeCallsByBashCall",
+    "src/common/utils/tools/bridgeCalls.ts#bashResultRequestsNewContext",
+    "src/node/services/tools/bashResultCalls.ts#withResultCalls",
+    "src/node/services/xumToolBridge/bridgeCallLive.ts#bridgeCallLiveEvent",
     "src/node/services/agentReportParts.ts#reportPartsOf",
-    "src/node/services/goalSilentContinuation.ts",
+    "src/node/services/goalSilentContinuation.ts#silentContinuationGoalAction",
     "src/node/services/tools/session_history.ts#createsTask",
     "src/browser/utils/messages/openAskUserQuestions.ts#withBridgedQuestionRows",
-    "src/browser/utils/messages/StreamingMessageAggregator.ts#StreamingMessageAggregator.handleBridgeCall",
     "src/browser/utils/messages/StreamingMessageAggregator.ts#StreamingMessageAggregator.loadBridgeCalls",
     "src/browser/utils/messages/StreamingMessageAggregator.ts#StreamingMessageAggregator.pruneBridgeCalls",
     "src/browser/utils/messages/StreamingMessageAggregator.ts#StreamingMessageAggregator.upsertBridgeCall",
     "src/browser/utils/messages/StreamingMessageAggregator.ts#StreamingMessageAggregator.bridgeCallsOf",
   ],
+
   law: {
     statement:
       "For every scripted or generated session, each consumer derives the same state from the bash-only run as from the flat-mode run of the same tool calls.",
@@ -648,10 +654,7 @@ const constructedNamed = (name: string) => {
 
 oracleProperty({
   id: "bash-only-parity-rebuilt-bytes",
-  owns: [
-    "src/common/utils/tools/bridgeCalls.ts",
-    "src/node/services/tools/bashResultCalls.ts",
-  ],
+  owns: ["src/node/services/tools/bashResultCalls.ts#withResultCalls"],
   law: {
     statement:
       "For every bash-only turn with bridge calls, the live provider request bytes equal the rebuilt ones.",
