@@ -3197,10 +3197,9 @@ export class StreamingMessageAggregator {
   private upsertBridgeCall(incoming: BridgeCallRecord): BridgeCallRecord {
     const previous = this.bridgeCalls.get(incoming.callId);
     // A copy older than the one held (its start, delivered after its end) never takes back the
-    // result or the work.
+    // result. (No browser view reads a record's work, so the copy's own work stands.)
     const record: BridgeCallRecord = {
       ...incoming,
-      work: incoming.work ?? previous?.work ?? null,
       result: incoming.result ?? previous?.result ?? null,
     };
     this.bridgeCalls.set(record.callId, record);
