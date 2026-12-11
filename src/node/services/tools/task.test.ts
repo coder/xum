@@ -673,6 +673,37 @@ describe("task tool", () => {
     expect(create.mock.calls[0]?.[0]?.isolation).toBe("none");
   });
 
+  it.each([
+    ["bashOnly", true],
+    ["flat", undefined],
+  ] as const)(
+    "a %s turn's task call tells taskService.create whether it ran bash-only",
+    async (bashVariant, expected) => {
+      using tempDir = new TestTempDir("test-task-tool-bash-only-spawn");
+      const baseConfig = createTestToolConfig(tempDir.path, { workspaceId: "parent-workspace" });
+      const create = mock((_: { spawnedFromBashOnly?: boolean }) =>
+        Ok({ taskId: "child-task", kind: "agent" as const, status: "running" as const })
+      );
+      const waitForAgentReport = mock(() => Promise.resolve({ reportMarkdown: "ignored" }));
+      const taskService = { create, waitForAgentReport } as unknown as TaskService;
+      const tool = createTaskTool({ ...baseConfig, bashVariant, taskService });
+
+      await Promise.resolve(
+        tool.execute!(
+          {
+            subagent_type: "explore",
+            prompt: "look",
+            title: "Child task",
+            run_in_background: true,
+          },
+          mockToolCallOptions
+        )
+      );
+
+      expect(create.mock.calls[0]?.[0]?.spawnedFromBashOnly).toBe(expected);
+    }
+  );
+
   it("omits isolation from taskService.create when not provided", async () => {
     using tempDir = new TestTempDir("test-task-tool-isolation-default");
     const baseConfig = createTestToolConfig(tempDir.path, { workspaceId: "parent-workspace" });

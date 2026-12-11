@@ -344,6 +344,7 @@ import { judgeLifecycleMarkerOwner } from "@/node/services/lifecycleMarkerOwners
 import { LegacyTodoNudgePolicyTrace, type ToolPolicy } from "@/common/utils/tools/toolPolicy";
 import { bridgeCallsByBashCall, partsWithBridgedCalls } from "@/common/utils/tools/bridgeCalls";
 import { readBridgeCalls } from "@/node/services/xumToolBridge/bridgeCallLog";
+import { bashOnlySpawnRefusal } from "@/node/services/toolMode";
 import { WorkflowRunStore } from "@/node/services/workflows/WorkflowRunStore";
 import {
   collectReferencedTaskIdsFromTaskToolOutput,
@@ -7245,6 +7246,10 @@ export class TaskService implements AgentTaskIntegration {
         const hint = await this.describeRunnableAgents(reservation);
         return Err(`Task.createMany: agentId is disabled (${agentId}). ${hint}`);
       }
+      const bashOnlyRefusal = await this.bashOnlySpawnRefusal(reservation);
+      if (bashOnlyRefusal != null) {
+        return Err(`Task.createMany: ${bashOnlyRefusal}`);
+      }
       skipInitHook = frontmatter.subagent?.skip_init_hook === true;
       definitionSource = definition.source;
       frontmatterJson = JSON.stringify(frontmatter);
@@ -9565,6 +9570,38 @@ export class TaskService implements AgentTaskIntegration {
     }
   }
 
+  /**
+   * Bash-only (design 12): why the spawning bash-only turn cannot run this agent as a child, or
+   * null. Reads the agent's chain only for a bash-only spawn.
+   */
+  private async bashOnlySpawnRefusal(
+    target: Pick<
+      TaskCreatePlacement,
+      "args" | "agentId" | "runtime" | "parentWorkspacePath" | "projectPluginsTrusted"
+    > & { readonly parentWorkspaceId: string }
+  ): Promise<string | null> {
+    if (target.args.spawnedFromBashOnly !== true) return null;
+    const readOptions = {
+      projectPluginsTrusted: target.projectPluginsTrusted,
+      runtimeFactory: nodeRuntimeFactory,
+    };
+    const agentDefinition = await readAgentDefinition(
+      target.runtime,
+      target.parentWorkspacePath,
+      target.agentId,
+      readOptions
+    );
+    const chain = await resolveAgentInheritanceChain({
+      runtime: target.runtime,
+      workspacePath: target.parentWorkspacePath,
+      agentId: agentDefinition.id,
+      agentDefinition,
+      workspaceId: target.parentWorkspaceId,
+      ...readOptions,
+    });
+    return bashOnlySpawnRefusal(agentDefinition.id, chain);
+  }
+
   /** Refuses an agent that is unknown, disabled or not runnable as a sub-agent. */
   private async checkTaskAgentRunnable(
     placement: TaskCreatePlacement,
@@ -9592,6 +9629,10 @@ export class TaskService implements AgentTaskIntegration {
       ) {
         const hint = await this.describeRunnableTaskAgents(placement);
         return Err(`Task.create: agentId is disabled (${agentId}). ${hint}`);
+      }
+      const bashOnlyRefusal = await this.bashOnlySpawnRefusal(placement);
+      if (bashOnlyRefusal != null) {
+        return Err(`Task.create: ${bashOnlyRefusal}`);
       }
       skipInitHook = frontmatter.subagent?.skip_init_hook === true;
     } catch (error) {

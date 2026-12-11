@@ -8,7 +8,12 @@
  */
 import type { Tool } from "ai";
 import type { RuntimeMode } from "@/common/types/runtime";
+import { isPlanLikeInResolvedChain } from "@/common/utils/agentTools";
 import { applyToolPolicyToNames, type ToolPolicy } from "@/common/utils/tools/toolPolicy";
+import {
+  resolveToolPolicyForAgent,
+  type AgentLikeForPolicy,
+} from "@/node/services/agentDefinitions/resolveToolPolicy";
 
 export type ToolMode = "none" | "flat" | "bashOnly" | "ptc";
 
@@ -87,6 +92,43 @@ export function bashOnlyAgentRefusal(input: {
     return `The ${input.agentId} agent disables bash, the only tool in bash-only mode. Switch agents, or turn bash-only mode off in Settings > Experiments.`;
   }
   return null;
+}
+
+/**
+ * What bash-only asks of an agent, from its inheritance chain: whether it is plan-like, and
+ * whether its own policy (no caller's) removes bash.
+ */
+export function bashOnlyAgentTraits(
+  chain: readonly AgentLikeForPolicy[],
+  isSubagent: boolean
+): { planLike: boolean; agentDisablesBash: boolean } {
+  const policy = resolveToolPolicyForAgent({
+    agents: chain,
+    isSubagent,
+    disableTaskToolsForDepth: false,
+  });
+  return {
+    planLike: isPlanLikeInResolvedChain(chain),
+    agentDisablesBash: applyToolPolicyToNames(["bash"], policy).length === 0,
+  };
+}
+
+/**
+ * Why a bash-only turn cannot spawn this agent, or null. A plan-like child is allowed: it runs
+ * flat in its own workspace.
+ */
+export function bashOnlySpawnRefusal(
+  agentId: string,
+  chain: readonly AgentLikeForPolicy[]
+): string | null {
+  const traits = bashOnlyAgentTraits(chain, true);
+  return traits.planLike
+    ? null
+    : bashOnlyAgentRefusal({
+        agentId,
+        planLike: false,
+        agentDisablesBash: traits.agentDisablesBash,
+      });
 }
 
 /**

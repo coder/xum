@@ -191,6 +191,54 @@ describe("TaskService", () => {
     expect(workflowOwned.success).toBe(true);
   });
 
+  test.each(["single", "batch"] as const)(
+    "a bash-only turn cannot spawn an agent whose policy disables bash (%s)",
+    async (mode) => {
+      const config = await createTestConfig(rootDir);
+      stubStableIds(config, ["bashonly01", "bashonly02", "bashonly03"]);
+      const { parentId, projectPath } = await saveLocalParentWorkspace(config, rootDir);
+      const agentsDir = path.join(projectPath, ".mux", "agents");
+      await fsPromises.mkdir(agentsDir, { recursive: true });
+      const writeAgent = (id: string, base: string, extra: string[]) =>
+        fsPromises.writeFile(
+          path.join(agentsDir, `${id}.md`),
+          [
+            "---",
+            `name: ${id}`,
+            `base: ${base}`,
+            ...extra,
+            "subagent:",
+            "  runnable: true",
+            "---",
+            "",
+          ].join("\n")
+        );
+      await writeAgent("no_bash", "exec", ["tools:", "  remove:", "    - bash"]);
+      await writeAgent("planner", "plan", []);
+      const { taskService } = createTaskServiceHarness(config);
+      const spawn = (agentId: string, spawnedFromBashOnly: boolean) => {
+        const args = {
+          parentWorkspaceId: parentId,
+          kind: "agent" as const,
+          agentId,
+          prompt: `run ${agentId}`,
+          title: agentId,
+          spawnedFromBashOnly,
+        };
+        return mode === "single" ? taskService.create(args) : taskService.createMany([args]);
+      };
+
+      const refused = await spawn("no_bash", true);
+      expect(refused.success).toBe(false);
+      if (!refused.success) {
+        expect(refused.error).toContain("The no_bash agent disables bash");
+      }
+      // A plan-like child runs flat in its own workspace, and a flat parent spawns anything.
+      expect((await spawn("planner", true)).success).toBe(true);
+      expect((await spawn("no_bash", false)).success).toBe(true);
+    }
+  );
+
   test("createMany allows workflow-owned plan tasks but not normal plan tasks", async () => {
     const config = await createTestConfig(rootDir);
     stubStableIds(config, ["planbatcha", "planbatchb"]);

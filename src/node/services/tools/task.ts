@@ -1039,6 +1039,7 @@ export const createTaskTool: ToolFactory = (config: ToolConfiguration) => {
           ...(isolation != null ? { isolation } : {}),
           ...(desktop != null ? { desktop } : {}),
           ...(parentRuntimeAiSettings != null ? { parentRuntimeAiSettings } : {}),
+          ...(config.bashVariant === "bashOnly" ? { spawnedFromBashOnly: true } : {}),
           attentionPolicy,
           abortSignal,
           bestOf:

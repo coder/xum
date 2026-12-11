@@ -133,6 +133,11 @@ export interface TaskCreateArgs {
    */
   attentionPolicy?: BackgroundWorkAttentionPolicy;
   /**
+   * The spawning turn ran bash-only (toolMode.ts): an agent whose own policy disables bash is
+   * refused (design 12). A plan-like agent is not: it runs flat in its own workspace.
+   */
+  spawnedFromBashOnly?: boolean;
+  /**
    * Direct create only (createMany takes its own): once aborted, the create refuses at its gate,
    * before it counts, forks or writes a row. A create past the gate finishes as before.
    */
