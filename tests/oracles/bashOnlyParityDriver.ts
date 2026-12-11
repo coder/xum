@@ -1053,7 +1053,7 @@ async function readConsumers(
         call: ids.callOf(row.toolCallId),
         tool: row.toolName,
         status: row.status,
-        result: row.result ?? null,
+        result: shownResult(session, row.toolName, row.result),
         timed: typeof row.timestamp === "number",
       });
       continue;
@@ -1075,7 +1075,7 @@ async function readConsumers(
           row.status === "interrupted",
           nested.failed
         ),
-        result: nested.output ?? null,
+        result: shownResult(session, nested.toolName, nested.output),
         timed: typeof nested.timestamp === "number",
       });
     }
@@ -1115,6 +1115,29 @@ async function readConsumers(
     goalActions: [...session.goalActions],
     notifications: [...session.notifications],
   };
+}
+
+/** A value with the session's own temp root and workspace named, as each run has its own. */
+function sessionNeutral(session: Session, value: unknown): unknown {
+  return JSON.parse(
+    JSON.stringify(value)
+      .replaceAll(session.root, "<root>")
+      .replaceAll(session.workspaceId, "<workspace>")
+  ) as unknown;
+}
+
+/**
+ * The result a call's card shows, less the text only the model reads: a question's `summary`
+ * is what bash prints in bash-only (an allowed difference), and there it names the bridge's
+ * call id, which the answer message uses.
+ */
+function shownResult(session: Session, toolName: string, result: unknown): unknown {
+  const neutral = sessionNeutral(session, result ?? null);
+  if (toolName !== "ask_user_question" || neutral === null || typeof neutral !== "object") {
+    return neutral;
+  }
+  const { summary: _modelText, ...shown } = neutral as Record<string, unknown>;
+  return shown;
 }
 
 /** The report TaskService takes from the last assistant message's agent_report calls. */
