@@ -266,6 +266,57 @@ export function isTokenBudgetActive(isEnabled: (id: ExperimentId) => boolean): b
   return isEnabled(EXPERIMENT_IDS.TOKEN_BUDGET) && isEnabled(EXPERIMENT_IDS.MEMORY);
 }
 
+export function enabledExperimentSet(
+  isEnabled: (id: ExperimentId) => boolean
+): ReadonlySet<ExperimentId> {
+  return new Set(Object.values(EXPERIMENT_IDS).filter((id) => isEnabled(id)));
+}
+
+/**
+ * How a Settings toggle reaches a chat that is already open. An open chat keeps the experiment
+ * set its context window started with, so the system prompt and tools stay the same and Anthropic
+ * keeps the window's replayed thinking blocks. A "revocable" experiment grants the agent access
+ * (notes, code execution, a browser or desktop, other agents, other models, more files), so
+ * turning it off must take effect on the next turn, which accepts a changed prefix. Turning one on
+ * waits for the next window. A "live" experiment is a mode the user switches to change the tools
+ * on purpose, and the agent picker reads its live flag, so both directions apply on the next turn.
+ */
+export const EXPERIMENT_WINDOW_POLICY: Record<ExperimentId, "frozen" | "revocable" | "live"> = {
+  [EXPERIMENT_IDS.PROGRAMMATIC_TOOL_CALLING]: "revocable",
+  [EXPERIMENT_IDS.RLM]: "revocable",
+  [EXPERIMENT_IDS.CONFIGURABLE_BIND_URL]: "frozen",
+  [EXPERIMENT_IDS.MULTI_PROJECT_WORKSPACES]: "revocable",
+  [EXPERIMENT_IDS.AGENT_BROWSER]: "revocable",
+  [EXPERIMENT_IDS.PORTABLE_DESKTOP]: "revocable",
+  [EXPERIMENT_IDS.MEMORY]: "revocable",
+  [EXPERIMENT_IDS.MEMORY_CONSOLIDATION]: "revocable",
+  [EXPERIMENT_IDS.CLAUDE_SKILLS_COMPAT]: "revocable",
+  [EXPERIMENT_IDS.SKILL_DYNAMIC_CONTEXT]: "revocable",
+  [EXPERIMENT_IDS.ARTIFACTS]: "revocable",
+  [EXPERIMENT_IDS.ARTIFACTS_AGENT_INTERFACE]: "revocable",
+  [EXPERIMENT_IDS.ARTIFACTS_STATUS_PAGE_AGENT]: "revocable",
+  [EXPERIMENT_IDS.MCP_APPS]: "revocable",
+  [EXPERIMENT_IDS.CONTINUOUS_COMPACTION]: "frozen",
+  [EXPERIMENT_IDS.TOKEN_BUDGET]: "frozen",
+  [EXPERIMENT_IDS.AUTO_MODEL_ROUTING]: "revocable",
+  [EXPERIMENT_IDS.SESSION_TAPES]: "frozen",
+  [EXPERIMENT_IDS.PERF_FLIGHT_RECORDER]: "frozen",
+  [EXPERIMENT_IDS.BASH_ONLY]: "live",
+};
+
+/** A chat's experiments: its window's set, with EXPERIMENT_WINDOW_POLICY applied to the live flags. */
+export function effectiveWindowExperiments(
+  windowSet: ReadonlySet<ExperimentId>,
+  isLiveEnabled: (id: ExperimentId) => boolean
+): ReadonlySet<ExperimentId> {
+  const enabled: Record<"frozen" | "revocable" | "live", (id: ExperimentId) => boolean> = {
+    frozen: (id) => windowSet.has(id),
+    revocable: (id) => windowSet.has(id) && isLiveEnabled(id),
+    live: (id) => isLiveEnabled(id),
+  };
+  return enabledExperimentSet((id) => enabled[EXPERIMENT_WINDOW_POLICY[id]](id));
+}
+
 export function isExperimentSupportedOnPlatform(
   experiment: ExperimentDefinition | ExperimentId,
   platform: NodeJS.Platform | null | undefined

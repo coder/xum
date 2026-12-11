@@ -364,7 +364,12 @@ import {
   SKILL_DYNAMIC_OUTPUT_CAP_BYTES,
   substituteSkillBodyForDirectives,
 } from "@/node/services/agentSkills/skillDynamicContext";
-import { EXPERIMENT_IDS, type ExperimentId } from "@/common/constants/experiments";
+import {
+  EXPERIMENT_IDS,
+  effectiveWindowExperiments,
+  enabledExperimentSet,
+  type ExperimentId,
+} from "@/common/constants/experiments";
 import {
   awaitPendingBranchSummary,
   clearPendingBranchSummary,
@@ -1076,7 +1081,6 @@ export interface AgentSessionAIService extends BranchSummaryAiService {
     workspaceId: string,
     modelString: string
   ): Promise<MemorySessionContext | null>;
-  isClaudeSkillsCompatEnabled?(): boolean;
   captureRequestAssemblySnapshot?(
     workspaceId: string
   ): Promise<Result<RequestAssemblySnapshot, SendMessageError>>;
@@ -1725,7 +1729,11 @@ export class AgentSession {
       () => this.runStartupRecoveryStep(() => this.settleFinishedStartupPartial()),
       () =>
         this.runStartupRecoveryStep(() => this.requireGoalAcknowledgmentForCrashRecoveredPartial()),
-      () => this.runStartupRecoveryStep(() => this.contextController.recover()),
+      () =>
+        this.runStartupRecoveryStep(async () => {
+          await this.adoptSavedExperiments();
+          return await this.contextController.recover();
+        }),
       () => this.runStartupRecoveryStep(() => this.dispatchPendingFollowUp()),
       () =>
         this.runStartupRecoveryStep(() =>
@@ -1837,6 +1845,11 @@ export class AgentSession {
   private memoryContextRestore: Promise<void> | undefined;
   /** The window key of the last save or restore; undefined when the file holds no window. */
   private savedMemoryContextWindowKey: string | undefined;
+  private windowExperiments: ReadonlySet<ExperimentId> | undefined;
+  /** See adoptSavedExperiments. */
+  private savedExperimentsAdoption: Promise<void> | undefined;
+  /** The window key of a set adopted before its key was checked (adoptSavedExperiments). */
+  private unverifiedExperimentsWindowKey: string | undefined;
 
   /**
    * Cache the last-known experiment state so we don't spam metadata refresh
@@ -2154,6 +2167,7 @@ export class AgentSession {
       emitChatEvent: (event) => this.emitChatEvent(event),
       onCompactionComplete: (metadata) => onCompactionComplete?.(metadata),
       onIdleCompactionOutcome: (success) => onIdleCompactionOutcome?.(success),
+      isWindowExperimentEnabled: (id) => this.windowExperimentSet().has(id),
     };
     this.contextController = options.contextManagement.openSession(contextHost);
 
@@ -5245,6 +5259,7 @@ export class AgentSession {
       return Ok(undefined);
     }
     if (leaseRefusal != null) return Err(createUnknownSendMessageError(leaseRefusal));
+    await this.adoptSavedExperiments();
 
     // Capture before the first automatic gate: a foreign Stop discovered during preparation
     // belongs to a later admission and cannot grant this attempt replacement authority.
@@ -5760,7 +5775,7 @@ export class AgentSession {
           aiService: this.aiService,
           workspaceId: this.workspaceId,
           abandonedMessages: truncateResult.data.removedMessages,
-          isExperimentEnabled: (experimentId) => this.aiService.isExperimentEnabled(experimentId),
+          isExperimentEnabled: (experimentId) => this.windowExperimentSet().has(experimentId),
           // Side-channel spend must reach session usage / the cost UI.
           ...(this.sessionUsageService ? { sessionUsageService: this.sessionUsageService } : {}),
         });
@@ -7027,7 +7042,7 @@ export class AgentSession {
     this.lastUsageState = undefined;
     this.contextController.reset("settings-changed");
     this.clearFileState();
-    await this.discardMemoryContext();
+    await this.discardWindowState();
     if (!options?.deferCarryoverDiscard) await this.discardContextResetCarryover();
     try {
       await discardDerivedContextState(
@@ -7400,6 +7415,7 @@ export class AgentSession {
     const cache = new Map<string, CachedMemoryContext>();
     // The rows open the new window, so its first row keys the saved context.
     const windowKey = contextWindowKey(messages);
+    const experiments = this.liveExperimentSet();
 
     const providersConfig = this.getProvidersConfigSafe();
     const minThinkingLevel = resolveMinimumThinkingLevel(
@@ -7457,7 +7473,8 @@ export class AgentSession {
         recordFileState: this.fileChangeTracker.record.bind(this.fileChangeTracker),
         recordProposedPlan: this.recordProposedPlan,
         postCompactionAttachments: null,
-        resolveMemoryContext: (model) => this.resolveMemoryContext(model, cache, { windowKey }),
+        resolveMemoryContext: (model) =>
+          this.resolveMemoryContext(model, cache, { windowKey }, experiments),
         workspaceGoalService: this.workspaceGoalService,
         goalTurnKind: goalKind,
         goalTurnGoalId: goalId,
@@ -7467,8 +7484,9 @@ export class AgentSession {
         hasQueuedMessages: this.hasQueuedMessages.bind(this),
         getQueuedInputStopCause: this.getQueuedInputStopCause.bind(this),
         contextBudgetRolloverAvailable:
-          this.contextController.isTokenBudgetActive(options) &&
+          this.contextController.isTokenBudgetActive(options, (id) => experiments.has(id)) &&
           this.contextController.autoCompactionThreshold(modelString) < 1,
+        enabledExperiments: experiments,
         onStepSettled: this.contextController.stepSettlement({ kind: "prepared" }),
         requestAssemblySnapshot: snapshot,
       });
@@ -7490,10 +7508,13 @@ export class AgentSession {
         : prepared;
     return Ok({
       start: async (startOptions) => {
-        // The candidate's snapshot is the new window's frozen memory context. Save it before
-        // the stream: a restart during this turn must not rebuild the window's bytes.
+        // The candidate's snapshot is the new window's frozen memory context and experiment
+        // set. Save them before the stream: a restart during this turn must not rebuild the
+        // window's bytes.
         this.memoryContextByModelString = cache;
-        await this.persistMemoryContext(cache, windowKey, { force: true });
+        this.windowExperiments = experiments;
+        this.unverifiedExperimentsWindowKey = undefined;
+        await this.persistWindowState(cache, windowKey, { force: true });
         return prepared.data.start(startOptions);
       },
       [Symbol.asyncDispose]: () => prepared.data[Symbol.asyncDispose](),
@@ -7792,9 +7813,7 @@ export class AgentSession {
 
   /** True when RLM-mode history behaviors (keep-recent compaction floor) apply. */
   private isRlmCompactionEnabled(): boolean {
-    return isRlmModeEnabled((experimentId: ExperimentId) =>
-      this.aiService.isExperimentEnabled(experimentId)
-    );
+    return isRlmModeEnabled((experimentId) => this.windowExperimentSet().has(experimentId));
   }
 
   /**
@@ -8049,7 +8068,7 @@ export class AgentSession {
     signal: AbortSignal | undefined,
     attempt: PreparationAttempt
   ): Promise<ResolvedSendMessageOptions> {
-    const experimentEnabled = this.aiService.isExperimentEnabled(EXPERIMENT_IDS.AUTO_MODEL_ROUTING);
+    const experimentEnabled = this.windowExperimentSet().has(EXPERIMENT_IDS.AUTO_MODEL_ROUTING);
     if (!experimentEnabled) return options;
 
     const fallback = (
@@ -9137,6 +9156,9 @@ export class AgentSession {
       if (!historyResult.success) {
         return await fail(createUnknownSendMessageError(historyResult.error));
       }
+      // The stream's first experiment read comes below: a restarted session takes its window's
+      // saved set here, keyed by the history this stream already read.
+      await this.restoreWindowState(contextWindowKey(historyResult.data));
 
       const lastUserMessage = findLastRetryUserMessage(historyResult.data);
       if (lastUserMessage?.metadata?.contextBudgetRejected) {
@@ -9335,6 +9357,11 @@ export class AgentSession {
       } catch (error) {
         return await fail(createUnknownSendMessageError(getErrorMessage(error)));
       }
+      await this.persistWindowState(
+        this.memoryContextByModelString,
+        contextWindowKey(historyResult.data),
+        { force: false }
+      );
       if (isStreamStartAborted()) return Ok(undefined);
       const stopFence = () => !this.stoppedSince(admissionStopEpoch);
       const streamResult = await startRequest({
@@ -9383,6 +9410,7 @@ export class AgentSession {
         contextBudgetRolloverAvailable:
           this.contextController.isTokenBudgetActive(options) &&
           this.contextController.autoCompactionThreshold(modelString) < 1,
+        enabledExperiments: this.windowExperimentSet(),
         requestAssemblySnapshot,
         onStepSettled: this.contextController.stepSettlement({
           kind: "starting",
@@ -13646,7 +13674,7 @@ export class AgentSession {
    * post-compaction.json) and the periodic capture of qualified carryover.
    */
   async clearPostCompactionState(): Promise<void> {
-    await this.discardMemoryContext();
+    await this.discardWindowState();
     // In-memory clears stay unconditional: they stop THIS session from
     // injecting carryover even when the durable discard below fails.
     this.compactionOccurred = false;
@@ -13670,37 +13698,87 @@ export class AgentSession {
   private async resolveMemoryContext(
     modelString: string,
     cache = this.memoryContextByModelString,
-    persistence?: { windowKey: string | undefined }
+    persistence?: { windowKey: string | undefined },
+    experiments?: ReadonlySet<ExperimentId>
   ): Promise<MemorySessionContext | undefined> {
     assert(modelString.length > 0, "resolveMemoryContext requires a model string");
-    const memoryEnabled = this.aiService.isExperimentEnabled(EXPERIMENT_IDS.MEMORY);
     const windowKey = persistence?.windowKey;
     // The rollover candidate cache belongs to a window that may never start: only the
     // live map is restored from disk.
-    if (cache === this.memoryContextByModelString) await this.restoreMemoryContext(windowKey);
+    if (cache === this.memoryContextByModelString) await this.restoreWindowState(windowKey);
+    const memoryEnabled = (experiments ?? this.windowExperimentSet()).has(EXPERIMENT_IDS.MEMORY);
     const cached = cache.get(modelString);
     if (canReuseMemoryContext(cached, { memoryEnabled })) {
-      await this.persistMemoryContext(cache, windowKey, { force: false });
+      await this.persistWindowState(cache, windowKey, { force: false });
       return cached.context ?? undefined;
     }
 
     // buildMemorySessionContext is an optional AgentSessionAIService capability.
     const context =
-      typeof this.aiService.buildMemorySessionContext === "function"
+      memoryEnabled && typeof this.aiService.buildMemorySessionContext === "function"
         ? await this.aiService.buildMemorySessionContext(this.workspaceId, modelString)
         : null;
     cache.set(modelString, { context, memoryEnabled });
-    await this.persistMemoryContext(cache, windowKey, { force: true });
+    await this.persistWindowState(cache, windowKey, { force: true });
     return context ?? undefined;
   }
 
   /**
-   * Restore the window's saved memory context once per session (the first resolve after a
-   * server restart). The file must name the same window: its first row id. A file left from
-   * an older window (a failed delete, or an older build that crossed a boundary without
-   * deleting it) is ignored. Entries this process already built win: they are what it sent.
+   * The maintainer's rule: an experiment toggle applies to a chat at its next context window.
+   * A toggle changes the system prompt and the tool list, and Anthropic drops each replayed
+   * thinking block whose prefix changed (we send prefixMismatchBehavior "drop_block"). The one
+   * exception: turning off an experiment that grants access applies on the next turn
+   * (EXPERIMENT_WINDOW_POLICY).
    */
-  private restoreMemoryContext(windowKey: string | undefined): Promise<void> {
+  private windowExperimentSet(): ReadonlySet<ExperimentId> {
+    return effectiveWindowExperiments(this.pinnedWindowExperiments(), (id) =>
+      this.aiService.isExperimentEnabled(id)
+    );
+  }
+
+  /** The set the window started with, before revocations (EXPERIMENT_WINDOW_POLICY). Saved. */
+  private pinnedWindowExperiments(): ReadonlySet<ExperimentId> {
+    this.windowExperiments ??= this.liveExperimentSet();
+    return this.windowExperiments;
+  }
+
+  /** The flags as they are now: what a new context window starts with. */
+  private liveExperimentSet(): ReadonlySet<ExperimentId> {
+    return enabledExperimentSet((id) => this.aiService.isExperimentEnabled(id));
+  }
+
+  /**
+   * Once per session, before the first experiment read of startup recovery or a send: take the
+   * saved window set without checking its key, since those paths have not read history yet. It
+   * reads the small saved file, never chat.jsonl (chat open stays windowed, #4961). The stream's
+   * restoreWindowState checks the key and drops a set saved for another window.
+   */
+  private adoptSavedExperiments(): Promise<void> {
+    this.savedExperimentsAdoption ??= (async () => {
+      const saved = await this.memoryContextStore.load();
+      // A restore or a window boundary that ran meanwhile owns the window state.
+      if (saved?.experiments == null || this.memoryContextRestore !== undefined) return;
+      this.windowExperiments = saved.experiments;
+      this.unverifiedExperimentsWindowKey = saved.windowKey;
+    })();
+    return this.savedExperimentsAdoption;
+  }
+
+  /** A set adopted from a file saved for another window: this window takes the live flags. */
+  private checkAdoptedExperiments(windowKey: string): void {
+    const adoptedKey = this.unverifiedExperimentsWindowKey;
+    this.unverifiedExperimentsWindowKey = undefined;
+    if (adoptedKey !== undefined && adoptedKey !== windowKey) this.windowExperiments = undefined;
+  }
+
+  /**
+   * Restore the window's saved state once per session (after a server restart). The file must
+   * name the same window: its first row id. A file left from an older window (a failed delete,
+   * or an older build that crossed a boundary without deleting it) is ignored. Memory entries
+   * this process already built win: they are what it sent. The saved experiment set wins over
+   * one an earlier read pinned.
+   */
+  private restoreWindowState(windowKey: string | undefined): Promise<void> {
     // A blank id (corrupted history row) is no usable key: skip persistence, never throw.
     if (!windowKey) return Promise.resolve();
     this.memoryContextRestore ??= (async () => {
@@ -13708,20 +13786,27 @@ export class AgentSession {
       const saved = await this.memoryContextStore.load();
       // load() returns null when a window boundary ran during the read. A rollover that
       // started meanwhile swapped in its own map: the saved file is not its window.
-      if (this.memoryContextByModelString !== map || saved?.windowKey !== windowKey) return;
+      if (this.memoryContextByModelString !== map) return;
+      this.checkAdoptedExperiments(windowKey);
+      if (saved?.windowKey !== windowKey) return;
       for (const [modelString, cached] of saved.contexts) {
         if (!map.has(modelString)) map.set(modelString, cached);
       }
-      this.savedMemoryContextWindowKey = windowKey;
+      // A file from an older build has no experiment set. Leaving the saved key unset makes the
+      // next save rewrite the file with this window's set.
+      if (saved.experiments != null) {
+        this.windowExperiments = saved.experiments;
+        this.savedMemoryContextWindowKey = windowKey;
+      }
     })();
     return this.memoryContextRestore;
   }
 
   /**
-   * Save the live map for this window. `force: false` (a cache hit) writes only when the file
-   * names another window, for example after a rollover keyed by its own first row.
+   * Save the live window state. `force: false` writes only when the file names another window,
+   * for example after a rollover keyed by its own first row.
    */
-  private async persistMemoryContext(
+  private async persistWindowState(
     cache: Map<string, CachedMemoryContext>,
     windowKey: string | undefined,
     options: { force: boolean }
@@ -13730,16 +13815,19 @@ export class AgentSession {
     if (!windowKey || cache !== this.memoryContextByModelString) return;
     if (!options.force && this.savedMemoryContextWindowKey === windowKey) return;
     // Record the key only after a confirmed write, so a failed save is retried on the next hit.
-    if (await this.memoryContextStore.save(windowKey, cache)) {
+    if (await this.memoryContextStore.save(windowKey, cache, this.pinnedWindowExperiments())) {
       this.savedMemoryContextWindowKey = windowKey;
     }
   }
 
-  /** A window boundary: drop the cached context in memory and on disk. */
-  private async discardMemoryContext(): Promise<void> {
+  /** A window boundary: drop the cached window state in memory and on disk. */
+  private async discardWindowState(): Promise<void> {
     this.memoryContextByModelString.clear();
-    // The saved file belongs to the window that just ended: never restore it.
+    this.windowExperiments = undefined;
+    this.unverifiedExperimentsWindowKey = undefined;
+    // The saved file belongs to the window that just ended: never restore or adopt it.
     this.memoryContextRestore = Promise.resolve();
+    this.savedExperimentsAdoption = Promise.resolve();
     this.savedMemoryContextWindowKey = undefined;
     await this.memoryContextStore.discard();
   }
@@ -13764,7 +13852,7 @@ export class AgentSession {
       this.turnsSinceLastAttachment = 0;
       // Compaction boundary: invalidate the session-cached memory context so
       // the next stream recomputes the index from current files.
-      await this.discardMemoryContext();
+      await this.discardWindowState();
       // Clear file state cache since history context is gone
       this.clearFileState();
 
@@ -13865,7 +13953,7 @@ export class AgentSession {
     );
     // Artifacts M4: handles of published artifacts (host session dir; empty without records).
     // Off with the Artifacts experiment: records made while it was on stay out of context.
-    const artifactsIndexAttachment = this.aiService.isExperimentEnabled(EXPERIMENT_IDS.ARTIFACTS)
+    const artifactsIndexAttachment = this.windowExperimentSet().has(EXPERIMENT_IDS.ARTIFACTS)
       ? await generateArtifactsIndexAttachment(
           path.join(this.config.sessionsDir, this.workspaceId)
         ).catch((error: unknown) => {
@@ -14157,10 +14245,10 @@ export class AgentSession {
       let lookupContext: SkillLookupContext;
       try {
         // claude-skills-compat experiment: resolve slash-invoked skills with the same
-        // roots as discovery. The gate is an optional AgentSessionAIService capability.
-        const includeClaudeSkills =
-          typeof this.aiService.isClaudeSkillsCompatEnabled === "function" &&
-          this.aiService.isClaudeSkillsCompatEnabled();
+        // roots as discovery.
+        const includeClaudeSkills = this.windowExperimentSet().has(
+          EXPERIMENT_IDS.CLAUDE_SKILLS_COMPAT
+        );
         // Resolve project workspaces through the same storage context as the
         // skill tools so subprojects inherit checkout-level skills and plugins
         // across host-local and runtime-backed workspaces. disableWorkspaceAgents
@@ -14330,6 +14418,8 @@ export class AgentSession {
     /** Skill-directory variables for directive commands (skillDirectoryEnv). */
     env: Record<string, string>;
   }): Promise<string> {
+    // Live flag, not the window's set: this gate runs SKILL.md shell commands, so turning it off
+    // must stop them at once. Its output lands in a new tail row, so the prefix stays the same.
     if (!this.aiService.isExperimentEnabled(EXPERIMENT_IDS.SKILL_DYNAMIC_CONTEXT)) {
       return args.body;
     }

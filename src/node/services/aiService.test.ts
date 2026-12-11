@@ -5002,10 +5002,12 @@ describe("AIService.streamMessage compaction boundary slicing", () => {
   // #5254 regression guard: provider prompt caches key on the tool block, then
   // the system prompt. State that changes between turns of one workspace must
   // change neither, or every later turn re-reads the whole transcript uncached.
-  // User actions that were decided to cost one miss (skill add, MCP connect,
-  // experiment toggles: #5248, #5249) are deliberately not flipped here.
+  // User actions that were decided to cost one miss (skill add, MCP connect:
+  // #5248, #5249) are deliberately not flipped here.
   describe("prompt-cache prefix stability (#5254)", () => {
     interface PrefixState {
+      liveExperiments?: ExperimentId[];
+      windowExperiments?: ExperimentId[];
       goalStatus?: GoalRecordV1["status"];
       rolloverAvailable?: boolean;
       toolSearch?: boolean;
@@ -5040,13 +5042,14 @@ describe("AIService.streamMessage compaction boundary slicing", () => {
       const projectPath = path.join(xumHomePath, "project");
       await fs.mkdir(projectPath, { recursive: true });
       const workspaceId = "workspace-prefix-guard";
+      let state: PrefixState = states[0];
       // Memory on: new_context needs it, and its index is part of the tool block.
       const experimentsService = new ExperimentsService({
         telemetryService: new TelemetryService(xumHomePath),
         xumHome: xumHomePath,
       });
-      spyOn(experimentsService, "isExperimentEnabled").mockImplementation(
-        (id) => id === EXPERIMENT_IDS.MEMORY || id === EXPERIMENT_IDS.TOKEN_BUDGET
+      spyOn(experimentsService, "isExperimentEnabled").mockImplementation((id) =>
+        (state.liveExperiments ?? [EXPERIMENT_IDS.MEMORY, EXPERIMENT_IDS.TOKEN_BUDGET]).includes(id)
       );
       const harness = createHarness(
         xumHomePath,
@@ -5067,7 +5070,6 @@ describe("AIService.streamMessage compaction boundary slicing", () => {
       spyOn(systemMessageModule, "extractToolInstructionsFromSources").mockRestore();
       // Real plan instructions too: additional instructions reach the prompt through them.
       spyOn(turnContextAssembler, "buildPlanInstructions").mockRestore();
-      let state: PrefixState = states[0];
       const mcpServers = {
         alpha: { transport: "stdio", command: "alpha-server" },
         beta: { transport: "stdio", command: "beta-server" },
@@ -5152,6 +5154,7 @@ describe("AIService.streamMessage compaction boundary slicing", () => {
           contextBudgetRolloverAvailable: state.rolloverAvailable === true,
           workspaceGoalService: goalService,
           additionalSystemInstructions: state.additionalSystemInstructions,
+          enabledExperiments: state.windowExperiments && new Set(state.windowExperiments),
         });
         expect(result.success).toBe(true);
         const request = harness.startStreamCalls.at(-1)!;
@@ -5245,6 +5248,22 @@ describe("AIService.streamMessage compaction boundary slicing", () => {
         expect(stableSystemRow(after)).toBe(stableSystemRow(before));
       }
     );
+
+    it("keeps the tool block and the cached system row across an experiment toggle within a window", async () => {
+      using xumHome = new DisposableTempDir("ai-service-prefix-guard");
+      const window = [EXPERIMENT_IDS.MEMORY, EXPERIMENT_IDS.TOKEN_BUDGET];
+      const toggled = [EXPERIMENT_IDS.MEMORY];
+      const {
+        requests: [before, after, nextWindow],
+      } = await streamPair(xumHome.path, [
+        { rolloverAvailable: true, windowExperiments: window },
+        { rolloverAvailable: true, liveExperiments: toggled, windowExperiments: window },
+        { liveExperiments: toggled },
+      ]);
+      expect(toolBlock(nextWindow)).not.toBe(toolBlock(before));
+      expect(toolBlock(after)).toBe(toolBlock(before));
+      expect(stableSystemRow(after)).toBe(stableSystemRow(before));
+    });
 
     it("keeps the tool block across a root agent switch", async () => {
       using xumHome = new DisposableTempDir("ai-service-prefix-guard");

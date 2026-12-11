@@ -51,13 +51,10 @@ describe("turn experiments", () => {
   test("a send carrying experiments, as an old bundle sends them, gets the server's toolset", async () => {
     const env = await createTestEnvironment();
     const repoPath = await createTempGitRepo();
-    let workspaceId = "";
-    let collector: StreamCollector | undefined;
+    const workspaceIds: string[] = [];
+    const collectors: StreamCollector[] = [];
     try {
       await setupProviders(env, { anthropic: { apiKey: "mock-model-key" } });
-      const workspace = await createWorkspace(env, repoPath, generateBranchName("turn-exp"));
-      if (!workspace.success) throw new Error(workspace.error);
-      workspaceId = workspace.metadata.id;
       const model = answeringModel();
       const factory = (
         env.services.aiService as unknown as { providerModelFactory: ProviderModelFactory }
@@ -72,11 +69,17 @@ describe("turn experiments", () => {
           wireProviderName: "anthropic",
         } satisfies ResolveAndCreateModelResult)
       );
-      collector = createStreamCollector(env.orpc, workspaceId);
-      collector.start();
-      await collector.waitForSubscription(5_000);
-      const sendWithPtc = async (programmaticToolCalling: boolean) => {
-        collector!.clear();
+      // Each send opens its own chat: a server toggle reaches a chat at its next context
+      // window, so a second send in the first chat would keep that window's toolset.
+      const sendWithPtcInNewChat = async (programmaticToolCalling: boolean) => {
+        const workspace = await createWorkspace(env, repoPath, generateBranchName("turn-exp"));
+        if (!workspace.success) throw new Error(workspace.error);
+        const workspaceId = workspace.metadata.id;
+        workspaceIds.push(workspaceId);
+        const collector = createStreamCollector(env.orpc, workspaceId);
+        collectors.push(collector);
+        collector.start();
+        await collector.waitForSubscription(5_000);
         // Old bundles still send `experiments`; the field is no longer in the schema.
         const oldBundleOptions = {
           thinkingLevel: "off",
@@ -91,12 +94,12 @@ describe("turn experiments", () => {
           oldBundleOptions
         );
         expect(sent.success).toBe(true);
-        expect(await collector!.waitForEvent("stream-end", 60_000)).not.toBeNull();
-        assertStreamSuccess(collector!);
+        expect(await collector.waitForEvent("stream-end", 60_000)).not.toBeNull();
+        assertStreamSuccess(collector);
         return (model.doStreamCalls.at(-1)?.tools ?? []).map((tool) => tool.name);
       };
 
-      const serverOff = await sendWithPtc(true);
+      const serverOff = await sendWithPtcInNewChat(true);
       expect(serverOff).toContain("file_read");
       expect(serverOff).not.toContain("code_execution");
 
@@ -104,12 +107,12 @@ describe("turn experiments", () => {
         EXPERIMENT_IDS.PROGRAMMATIC_TOOL_CALLING,
         true
       );
-      const serverOn = await sendWithPtc(false);
+      const serverOn = await sendWithPtcInNewChat(false);
       expect(serverOn).toContain("code_execution");
       expect(serverOn).not.toContain("file_read");
     } finally {
-      collector?.stop();
-      if (workspaceId) {
+      for (const collector of collectors) collector.stop();
+      for (const workspaceId of workspaceIds) {
         await env.orpc.workspace.remove({ workspaceId, options: { force: true } });
       }
       await cleanupTestEnvironment(env);

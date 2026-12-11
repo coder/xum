@@ -156,7 +156,7 @@ export class ContinuousStrategy {
     this.lastThreshold = { model, threshold };
     const providersConfig = this.host.state.providersConfig;
     const selection = resolveContextStrategy({
-      isEnabled: (id) => this.deps.aiService.isExperimentEnabled(id),
+      isEnabled: (id) => this.host.isWindowExperimentEnabled(id),
       isCompactionRequest: isCompactionRequestMetadata(options?.muxMetadata),
     });
     return {

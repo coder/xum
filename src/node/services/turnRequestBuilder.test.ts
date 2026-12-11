@@ -79,7 +79,6 @@ async function createPreparationHarness(
     createWorkspaceRuntimeContext: () => {
       throw new Error("not used by request preparation tests");
     },
-    isClaudeSkillsCompatEnabled: () => false,
     wrapToolsForDelegation: (_workspaceId, tools) => tools,
     durableEventJournalFor: () => {
       throw new Error("not used by request preparation tests");

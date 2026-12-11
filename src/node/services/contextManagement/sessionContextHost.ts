@@ -4,6 +4,7 @@ import type {
   SendMessageOptions,
   ProvidersConfigMap,
 } from "@/common/orpc/types";
+import type { ExperimentId } from "@/common/constants/experiments";
 import type { CompactionCompletionMetadata } from "@/common/types/compaction";
 import type { CompactionFollowUpRequest, MuxMessageMetadata } from "@/common/types/message";
 import type { LoadedSkillSnapshot, PostCompactionAttachment } from "@/common/types/attachment";
@@ -66,6 +67,7 @@ export interface SessionContextHost {
     readonly systemMessageTokens: number | undefined;
     readonly providersConfig: ProvidersConfigMap | null;
   };
+  isWindowExperimentEnabled(id: ExperimentId): boolean;
   /** Full invalidation retains budget-clear → continuous-reset → usage-clear ordering. */
   transitionContextState(transition: "invalidate" | "clear-usage"): void;
   /** Called after observation ownership clears and before its waiters resume. */

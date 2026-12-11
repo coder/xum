@@ -2,6 +2,7 @@ import * as path from "node:path";
 import assert from "@/common/utils/assert";
 import { getErrorMessage } from "@/common/utils/errors";
 import { z } from "zod";
+import { EXPERIMENT_IDS, type ExperimentId } from "@/common/constants/experiments";
 import type { Config } from "@/node/config";
 import { log } from "@/node/services/log";
 import { nodeSessionFiles } from "@/node/services/sessionFiles/nodeSessionFiles";
@@ -10,7 +11,8 @@ import type { MemorySessionContext } from "@/node/services/memoryService";
 import { isErrnoWithCode } from "@/node/utils/fs";
 
 /**
- * Session file that holds the memory context of the current context window.
+ * Session file that holds the memory context and the experiment set of the current context
+ * window.
  *
  * Why it exists: AgentSession freezes the memory context (memory index in the memory tool
  * description) per context window. The cache lived
@@ -48,16 +50,33 @@ const MemoryContextFileSchema = z.object({
   /** Id of the first history row of the window the contexts belong to. */
   windowKey: z.string().min(1),
   contexts: z.record(z.string(), CachedMemoryContextSchema),
+  /** Absent in files from older builds, which drop it on their next save. */
+  experiments: z.array(z.string()).optional().catch(undefined),
 });
 
 type MemoryContextFile = z.infer<typeof MemoryContextFileSchema>;
 
+const KNOWN_EXPERIMENT_IDS: ReadonlySet<string> = new Set(Object.values(EXPERIMENT_IDS));
+
+function knownExperiments(
+  ids: readonly string[] | undefined
+): ReadonlySet<ExperimentId> | undefined {
+  if (ids == null) return undefined;
+  return new Set(ids.filter((id): id is ExperimentId => KNOWN_EXPERIMENT_IDS.has(id)));
+}
+
 /** The file form: only the fields the prompt uses (runtime entries also carry scope and relPath). */
 function toFile(
   windowKey: string,
-  entries: Array<[string, CachedMemoryContext]>
+  entries: Array<[string, CachedMemoryContext]>,
+  experiments: readonly ExperimentId[] | undefined
 ): MemoryContextFile {
-  const data: MemoryContextFile = { version: 1, windowKey, contexts: {} };
+  const data: MemoryContextFile = {
+    version: 1,
+    windowKey,
+    contexts: {},
+    ...(experiments ? { experiments: [...experiments] } : {}),
+  };
   for (const [modelString, cached] of entries) {
     data.contexts[modelString] = {
       // Downgrade compatibility: an older build reuses a saved context only when it holds the
@@ -110,12 +129,13 @@ export class MemoryContextStore {
   }
 
   /**
-   * The saved window key and contexts by model, or null when none is saved, the file is
-   * malformed, or discard() ran during the read.
+   * The saved window key, contexts by model and experiment set, or null when none is saved, the
+   * file is malformed, or discard() ran during the read.
    */
   async load(): Promise<{
     windowKey: string;
     contexts: Map<string, CachedMemoryContext>;
+    experiments: ReadonlySet<ExperimentId> | undefined;
   } | null> {
     const generation = this.generation;
     const raw = await this.enqueue("read", async () => {
@@ -147,23 +167,32 @@ export class MemoryContextStore {
         memoryEnabled: saved.memoryEnabled,
       });
     }
-    return { windowKey: parsed.data.windowKey, contexts };
+    return {
+      windowKey: parsed.data.windowKey,
+      contexts,
+      experiments: knownExperiments(parsed.data.experiments),
+    };
   }
 
-  /** Returns true only when the file now holds these contexts. */
+  /** Returns true only when the file now holds these contexts and this experiment set. */
   async save(
     windowKey: string,
-    contexts: ReadonlyMap<string, CachedMemoryContext>
+    contexts: ReadonlyMap<string, CachedMemoryContext>,
+    experiments: ReadonlySet<ExperimentId> | undefined
   ): Promise<boolean> {
     assert(windowKey.length > 0, "MemoryContextStore.save requires a window key");
     const generation = this.generation;
     // Copy now: the caller keeps mutating the map after this returns.
     const entries = [...contexts];
+    const experimentIds = experiments && [...experiments];
     const written = await this.enqueue("write", async () => {
       // A window boundary that ran while this write waited owns the file now.
       if (generation !== this.generation) return false;
       await this.files.promises.mkdir(path.dirname(this.filePath), { recursive: true });
-      await this.files.writeFileAtomic(this.filePath, JSON.stringify(toFile(windowKey, entries)));
+      await this.files.writeFileAtomic(
+        this.filePath,
+        JSON.stringify(toFile(windowKey, entries, experimentIds))
+      );
       return true;
     });
     return written === true;

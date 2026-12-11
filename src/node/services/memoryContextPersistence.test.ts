@@ -3,6 +3,7 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { z } from "zod";
 
+import { EXPERIMENT_IDS } from "@/common/constants/experiments";
 import { Config } from "@/node/config";
 
 import { MEMORY_CONTEXT_FILE_NAME, MemoryContextStore } from "./memoryContextPersistence";
@@ -58,7 +59,8 @@ describe("MemoryContextStore", () => {
         new Map([
           ["with-memory", { context: { indexEntries }, memoryEnabled: true }],
           ["memory-off", { context: null, memoryEnabled: false }],
-        ])
+        ]),
+        new Set([EXPERIMENT_IDS.MEMORY])
       )
     ).toBe(true);
 
@@ -114,7 +116,7 @@ describe("MemoryContextStore", () => {
     const filePath = path.join(config.sessionsDir, WORKSPACE_ID, MEMORY_CONTEXT_FILE_NAME);
     const contexts = new Map([["model", { context: null, memoryEnabled: false }]]);
 
-    expect(await store.save("window-1", contexts)).toBe(true);
+    expect(await store.save("window-1", contexts, undefined)).toBe(true);
     expect(await files.promises.readFile(filePath, "utf-8")).toContain("window-1");
     expect((await store.load())?.windowKey).toBe("window-1");
     expect(
@@ -132,5 +134,23 @@ describe("MemoryContextStore", () => {
       )
     ).toBe(false);
     expect(await store.load()).toBeNull();
+  });
+
+  test("loads the window's experiment set without ids this build does not know", async () => {
+    using tempDir = new DisposableTempDir("memory-context-experiments");
+    const config = new Config(tempDir.path);
+    const store = new MemoryContextStore(config, WORKSPACE_ID);
+    const filePath = path.join(config.sessionsDir, WORKSPACE_ID, MEMORY_CONTEXT_FILE_NAME);
+    const contexts = { model: { context: null, memoryEnabled: true } };
+    const write = (experiments: unknown) =>
+      fs.writeFile(filePath, JSON.stringify({ version: 1, windowKey: "w", contexts, experiments }));
+    await fs.mkdir(path.dirname(filePath), { recursive: true });
+
+    await write([EXPERIMENT_IDS.MEMORY, "experiment-from-a-newer-build"]);
+    expect((await store.load())?.experiments).toEqual(new Set([EXPERIMENT_IDS.MEMORY]));
+    await write("not-a-list");
+    const malformed = await store.load();
+    expect(malformed?.experiments).toBeUndefined();
+    expect(malformed?.contexts.get("model")).toEqual(contexts.model);
   });
 });

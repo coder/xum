@@ -16,6 +16,7 @@ import type { FrontendWorkspaceMetadata } from "@/common/types/workspace";
 import { Err, Ok, type Result } from "@/common/types/result";
 import assert from "@/common/utils/assert";
 import type { SessionContextController } from "./contextManagement/sessionContextController";
+import { MEMORY_CONTEXT_FILE_NAME } from "./memoryContextPersistence";
 import { prepareProviderRequestMessages } from "./turnContextAssembler";
 import { MuxMessageSchema } from "@/common/orpc/schemas/message";
 import { buildHistoryEditPrecondition } from "@/common/utils/history/editTruncation";
@@ -422,6 +423,111 @@ describe("AgentSession token-budget lifecycle", () => {
     expect(history.data[0].metadata?.compacted).toBe("user");
     expect(rolloverRows(await allRows(h))).toHaveLength(0);
     expect(h.requests).toHaveLength(1);
+  });
+
+  describe("experiment set per context window", () => {
+    const tokenBudgetWindow = [EXPERIMENT_IDS.MEMORY, EXPERIMENT_IDS.TOKEN_BUDGET].sort();
+
+    function experimentsOf(request: Request): ExperimentId[] {
+      return [...(request.enabledExperiments ?? [])].sort();
+    }
+
+    async function sendAndSettle(h: Awaited<ReturnType<typeof setup>>, message: string) {
+      expect((await h.session.sendMessage(message, options)).success).toBe(true);
+      h.settleStream(h.requests.length - 1, { finishReason: "stop" });
+      await h.session.waitForIdle();
+      return h.requests.at(-1)!;
+    }
+
+    test("a toggle mid-window keeps the window's experiment set", async () => {
+      const h = await setup();
+      const first = await sendAndSettle(h, "First turn");
+      enabledExperiments.delete(EXPERIMENT_IDS.TOKEN_BUDGET);
+      const second = await sendAndSettle(h, "Same window");
+      expect(first.contextBudgetRolloverAvailable).toBe(true);
+      expect(second.contextBudgetRolloverAvailable).toBe(true);
+      expect(first.onStepSettled).toBeDefined();
+      expect(second.onStepSettled).toBeDefined();
+      expect(experimentsOf(first)).toEqual(tokenBudgetWindow);
+      expect(experimentsOf(second)).toEqual(tokenBudgetWindow);
+    });
+
+    test("the next window takes the live flags", async () => {
+      const h = await setup();
+      await sendAndSettle(h, "First turn");
+      enabledExperiments.delete(EXPERIMENT_IDS.TOKEN_BUDGET);
+      await h.session.applyContextResetSideEffects();
+      const next = await sendAndSettle(h, "New window");
+      expect(next.contextBudgetRolloverAvailable).toBe(false);
+      expect(next.onStepSettled).toBeUndefined();
+      expect(experimentsOf(next)).toEqual([EXPERIMENT_IDS.MEMORY]);
+    });
+
+    test("turning Memory off mid-window takes it away on the next turn", async () => {
+      const h = await setup();
+      await sendAndSettle(h, "First turn");
+      enabledExperiments.delete(EXPERIMENT_IDS.MEMORY);
+      const revoked = await sendAndSettle(h, "Memory off");
+      expect(experimentsOf(revoked)).toEqual([EXPERIMENT_IDS.TOKEN_BUDGET]);
+      // Token budget needs Memory, so the rollover goes with it.
+      expect(revoked.contextBudgetRolloverAvailable).toBe(false);
+      enabledExperiments.add(EXPERIMENT_IDS.MEMORY);
+      const restored = await sendAndSettle(h, "Memory back on");
+      expect(experimentsOf(restored)).toEqual(tokenBudgetWindow);
+    });
+
+    test("turning an experiment on mid-window waits for the next window", async () => {
+      const h = await setup();
+      await sendAndSettle(h, "First turn");
+      enabledExperiments.add(EXPERIMENT_IDS.ARTIFACTS);
+      const same = await sendAndSettle(h, "Same window");
+      expect(experimentsOf(same)).toEqual(tokenBudgetWindow);
+    });
+
+    test("a restart keeps the window's experiment set", async () => {
+      const first = await setup();
+      await sendAndSettle(first, "Before the restart");
+      await first.session.dispose();
+      const h = await setup({ previous: first });
+      enabledExperiments.delete(EXPERIMENT_IDS.TOKEN_BUDGET);
+      // The send path decides on-send compaction against a rollover before the stream reads
+      // history: that decision follows the window's set too.
+      const controller = Reflect.get(h.session, "contextController") as SessionContextController;
+      const budgetChecks: boolean[] = [];
+      const isTokenBudgetActive = controller.isTokenBudgetActive.bind(controller);
+      spyOn(controller, "isTokenBudgetActive").mockImplementation((...args) => {
+        const active = isTokenBudgetActive(...args);
+        budgetChecks.push(active);
+        return active;
+      });
+      const resumed = await sendAndSettle(h, "After the restart");
+      expect(budgetChecks.length).toBeGreaterThan(1);
+      expect(budgetChecks.every(Boolean)).toBe(true);
+      expect(resumed.contextBudgetRolloverAvailable).toBe(true);
+      expect(resumed.onStepSettled).toBeDefined();
+      expect(experimentsOf(resumed)).toEqual(tokenBudgetWindow);
+    });
+
+    test("a restart ignores a set saved for another window", async () => {
+      const first = await setup();
+      await sendAndSettle(first, "Before the restart");
+      await first.session.dispose();
+      const file = path.join(first.config.sessionsDir, workspaceId, MEMORY_CONTEXT_FILE_NAME);
+      const saved = JSON.parse(await fs.readFile(file, "utf8")) as { windowKey: string };
+      await fs.writeFile(file, JSON.stringify({ ...saved, windowKey: "an-older-window" }));
+      const h = await setup({ previous: first });
+      enabledExperiments.delete(EXPERIMENT_IDS.TOKEN_BUDGET);
+      const resumed = await sendAndSettle(h, "After the restart");
+      expect(experimentsOf(resumed)).toEqual([EXPERIMENT_IDS.MEMORY]);
+    });
+
+    test("turning Bash-only on mid-window applies on the next turn", async () => {
+      const h = await setup();
+      await sendAndSettle(h, "First turn");
+      enabledExperiments.add(EXPERIMENT_IDS.BASH_ONLY);
+      const next = await sendAndSettle(h, "Bash-only on");
+      expect(experimentsOf(next)).toEqual([...tokenBudgetWindow, EXPERIMENT_IDS.BASH_ONLY].sort());
+    });
   });
 
   for (const field of [
@@ -2644,29 +2750,37 @@ describe("AgentSession token-budget lifecycle", () => {
     expect(rolloverRows(rows)).toHaveLength(0);
   });
 
-  test.each(["larger-model", "mode-inactive"] as const)(
-    "a pending handoff is omitted when the dispatching send uses a %s",
-    async (change) => {
+  test("a pending handoff is omitted when the dispatching send uses a larger model", async () => {
+    const h = await setup();
+    expect((await h.session.sendMessage("Start work", options)).success).toBe(true);
+    expect(
+      h.session.queueMessage("Next request", { ...options, model: "openai:gpt-4.1" })
+    ).not.toBeNull();
+    expect((await h.requests[0].onStepSettled?.(step(90_000)))?.decision).toBe("warn");
+    h.settleStream(0, { contextUsage: { inputTokens: 90_000 } });
+    await h.waitForRequest(2);
+    const rows = await allRows(h);
+    expect(warningRows(rows)).toHaveLength(0);
+    expect(rolloverRows(rows)).toHaveLength(0);
+    expect(handoffClaimed(h)).toBe(false);
+    expect(text(rows.at(-1)!)).toBe("Next request");
+    expect(h.requests[1].modelString).toBe("openai:gpt-4.1");
+  });
+
+  test.each([false, true])(
+    "a pending handoff reaches the queued send of the same window (Token Budget toggled: %p)",
+    async (toggled) => {
       const h = await setup();
       expect((await h.session.sendMessage("Start work", options)).success).toBe(true);
-      const nextOptions: SendMessageOptions =
-        change === "larger-model" ? { ...options, model: "openai:gpt-4.1" } : options;
-      expect(h.session.queueMessage("Next request", nextOptions)).not.toBeNull();
+      expect(h.session.queueMessage("Next request", options)).not.toBeNull();
       expect((await h.requests[0].onStepSettled?.(step(90_000)))?.decision).toBe("warn");
-      if (change === "mode-inactive") enabledExperiments.delete(EXPERIMENT_IDS.TOKEN_BUDGET);
+      if (toggled) enabledExperiments.delete(EXPERIMENT_IDS.TOKEN_BUDGET);
       h.settleStream(0, { contextUsage: { inputTokens: 90_000 } });
       await h.waitForRequest(2);
       const rows = await allRows(h);
-      expect(warningRows(rows)).toHaveLength(0);
+      expect(warningRows(rows).map(isHandoffRow)).toEqual([true]);
       expect(rolloverRows(rows)).toHaveLength(0);
-      expect(handoffClaimed(h)).toBe(false);
-      if (change === "mode-inactive") {
-        // The ordinary auto-compaction path owns that send; no budget callback is installed.
-        expect(h.requests[1].onStepSettled).toBeUndefined();
-      } else {
-        expect(text(rows.at(-1)!)).toBe("Next request");
-        expect(h.requests[1].modelString).toBe("openai:gpt-4.1");
-      }
+      expect(h.requests[1].onStepSettled).toBeDefined();
     }
   );
 

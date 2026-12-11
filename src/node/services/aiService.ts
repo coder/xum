@@ -293,7 +293,6 @@ export class AIService extends EventEmitter {
       getWorkspaceMetadata: (workspaceId) => this.getWorkspaceMetadata(workspaceId),
       createWorkspaceRuntimeContext: (workspaceId, metadata) =>
         this.createWorkspaceRuntimeContext(workspaceId, metadata),
-      isClaudeSkillsCompatEnabled: () => this.isClaudeSkillsCompatEnabled(),
       wrapToolsForDelegation: (workspaceId, tools, delegatedToolNames) =>
         this.wrapToolsForDelegation(workspaceId, tools, delegatedToolNames),
       durableEventJournalFor: (workspaceId) => this.durableEventJournalFor(workspaceId),
@@ -329,8 +328,8 @@ export class AIService extends EventEmitter {
 
   /**
    * Build the session-segment memory context: the index snapshot advertised
-   * in the memory tool description. Returns null when the memory experiment
-   * is off.
+   * in the memory tool description. The caller gates it on the Memory flag of
+   * its context window.
    *
    * Callers (AgentSession) cache the result per model and recompute it only
    * on the first use of a model in a session segment, or at compaction
@@ -346,9 +345,6 @@ export class AIService extends EventEmitter {
     _modelString: string
   ): Promise<MemorySessionContext | null> {
     if (!this.turnRequestBuilderBindings.memoryService) return null;
-    if (this.experimentsService?.isExperimentEnabled(EXPERIMENT_IDS.MEMORY) !== true) {
-      return null;
-    }
     try {
       const metadataResult = await this.getWorkspaceMetadata(workspaceId);
       if (!metadataResult.success) return null;

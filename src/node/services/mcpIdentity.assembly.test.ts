@@ -224,6 +224,11 @@ describe("MCP identity through real turn assembly", () => {
         EXPERIMENT_IDS.PROGRAMMATIC_TOOL_CALLING,
         true
       );
+      // Turning an experiment on reaches a chat at its next context window. The reset moves
+      // turn 1's rows out of chat.jsonl, so read them first.
+      const turnOneHistory = await readChatHistory(env.tempDir, workspaceId);
+      const reset = await env.orpc.workspace.resetContext({ workspaceId });
+      expect(reset).toMatchObject({ success: true, data: "reset" });
       await runScriptedTurn(scopedCollector, env, workspaceId, "probe it from the sandbox");
       const nestedEnd = await waitForToolCallEnd(
         scopedCollector,
@@ -273,7 +278,7 @@ describe("MCP identity through real turn assembly", () => {
       // nested record (PTC). The nested record matching proves writer and consumer
       // shared one scope and one call id: the MCP wrapper published under
       // options.toolCallId, and the nested-event consumer took event.callId.
-      const history = await readChatHistory(env.tempDir, workspaceId);
+      const history = [...turnOneHistory, ...(await readChatHistory(env.tempDir, workspaceId))];
       // Persisted history holds refs only: no icon URL or PNG anywhere in chat.jsonl.
       expect(JSON.stringify(history)).not.toContain("data:image");
       const toolParts = history

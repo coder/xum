@@ -38,6 +38,7 @@ import { resolveXumEnvironmentValue } from "@/common/compat/legacyMux";
 import type { MemoryScopeAccess } from "@/common/constants/memory";
 import {
   EXPERIMENT_IDS,
+  enabledExperimentSet,
   isTokenBudgetActive,
   type ExperimentId,
 } from "@/common/constants/experiments";
@@ -430,6 +431,8 @@ export interface StreamMessageOptions {
    * nothing could honor is never persisted as a scheduled receipt.
    */
   contextBudgetRolloverAvailable?: boolean;
+  /** The context window's experiment set. Absent: the live flags. */
+  enabledExperiments?: ReadonlySet<ExperimentId>;
   /** Internal rollover admission contract; never serialized into send options/history. */
   requestAssemblySnapshot?: RequestAssemblySnapshot;
   muxMetadata?: MuxMessageMetadata;
@@ -1231,7 +1234,6 @@ interface TurnRequestBuilderDependencies {
     },
     SendMessageError
   >;
-  isClaudeSkillsCompatEnabled: () => boolean;
   wrapToolsForDelegation: (
     workspaceId: string,
     tools: Record<string, Tool>,
@@ -1828,6 +1830,19 @@ export class TurnRequestBuilder {
     }
   }
 
+  /**
+   * One set for the whole turn: a toggle while the turn is prepared must not split dependent
+   * flags, such as token budget and the memory it requires.
+   */
+  private experimentsFor(opts: StreamMessageOptions): ReadonlySet<ExperimentId> {
+    return (
+      opts.enabledExperiments ??
+      enabledExperimentSet(
+        (id) => this.dependencies.experimentsService?.isExperimentEnabled(id) === true
+      )
+    );
+  }
+
   private async prepareOrThrow(
     opts: StreamMessageOptions,
     context: TurnRequestBuildContext
@@ -1893,13 +1908,7 @@ export class TurnRequestBuilder {
     let modelString = opts.modelString;
     let autoModelRouting = opts.autoModelRouting;
     let activeTurnThinkingOverride = opts.activeTurnThinkingOverride;
-    // One read per flag for the whole turn: a toggle while the turn is prepared must not
-    // split dependent flags, such as token budget and the memory it requires.
-    const enabledExperiments = new Set(
-      Object.values(EXPERIMENT_IDS).filter(
-        (id) => this.dependencies.experimentsService?.isExperimentEnabled(id) === true
-      )
-    );
+    const enabledExperiments = this.experimentsFor(opts);
     const isExperimentEnabled = (id: ExperimentId) => enabledExperiments.has(id);
     const experiments = {
       programmaticToolCalling: isExperimentEnabled(EXPERIMENT_IDS.PROGRAMMATIC_TOOL_CALLING),
@@ -2438,7 +2447,9 @@ export class TurnRequestBuilder {
     // runs follow the same config.
     const toolSearchEnabled = cfg.toolSearchEnabled !== false;
     const artifactsExperimentEnabled = isExperimentEnabled(EXPERIMENT_IDS.ARTIFACTS);
-    const claudeSkillsCompatExperimentEnabled = this.dependencies.isClaudeSkillsCompatEnabled();
+    const claudeSkillsCompatExperimentEnabled = isExperimentEnabled(
+      EXPERIMENT_IDS.CLAUDE_SKILLS_COMPAT
+    );
     emitStartupBreadcrumb("loading_workspace_context");
     // One cache per request: resolution, plan handoff, prompt body, and
     // sub-agent discovery share definition reads; the next turn starts fresh.

@@ -16,6 +16,7 @@ import {
 import type { BeforeSendInput, BeforeSendOutcome } from "./types";
 import type { LanguageModelV2Usage } from "@ai-sdk/provider";
 import type { SendMessageOptions } from "@/common/orpc/types";
+import type { ExperimentId } from "@/common/constants/experiments";
 import { isAnthropic1MEffectivelyEnabled } from "@/common/utils/ai/providerOptions";
 import { log } from "../log";
 import { FORCE_COMPACTION_BUFFER_PERCENT } from "@/common/constants/ui";
@@ -255,9 +256,12 @@ export class SessionContextController {
     return this.continuous.observeContinuousCompactionAtStreamEnd(input.model, input.options);
   }
 
-  isTokenBudgetActive(options?: SendMessageOptions): boolean {
+  isTokenBudgetActive(
+    options?: SendMessageOptions,
+    isEnabled: (id: ExperimentId) => boolean = (id) => this.host.isWindowExperimentEnabled(id)
+  ): boolean {
     const selection = resolveContextStrategy({
-      isEnabled: (id) => this.deps.aiService.isExperimentEnabled(id),
+      isEnabled,
       isCompactionRequest: isCompactionRequestMetadata(options?.muxMetadata),
     });
     if (
@@ -520,7 +524,7 @@ export class SessionContextController {
       // RLM keep-recent floor: stamp on-send auto-compaction requests with
       // the durable tail-start sequence. No-op when RLM is off.
       if (autoCompactionRequest.metadata.type === "compaction-request") {
-        const enabled = isRlmModeEnabled((id) => this.deps.aiService.isExperimentEnabled(id));
+        const enabled = isRlmModeEnabled((id) => this.host.isWindowExperimentEnabled(id));
         const stamp = await computeKeepRecentTailStamp(
           this.deps.historyService,
           this.host.workspaceId,

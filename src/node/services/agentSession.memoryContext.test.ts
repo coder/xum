@@ -49,7 +49,7 @@ async function createSession(args: {
     aiServiceOverrides: {
       getWorkspaceMetadata: mock(() => Promise.resolve(Err("metadata unavailable"))),
       buildMemorySessionContext: args.buildMemorySessionContext,
-      isExperimentEnabled: args.isExperimentEnabled ?? (() => false),
+      isExperimentEnabled: args.isExperimentEnabled ?? ((id) => id === EXPERIMENT_IDS.MEMORY),
     },
   });
   return session;
@@ -210,12 +210,12 @@ describe("AgentSession memory context", () => {
     }
   });
 
-  test("invalidates a Memory gate change without losing model-specific caching", async () => {
+  test("turning Memory off applies at once, turning it on at the next window", async () => {
     const { historyService, config, cleanup } = await createTestHistoryService();
     historyCleanup = cleanup;
     let memoryEnabled = true;
     const buildMemorySessionContext = mock<AIService["buildMemorySessionContext"]>(
-      (_workspace, model) => Promise.resolve(memoryEnabled ? contextNamed(model) : null)
+      (_workspace, model) => Promise.resolve(contextNamed(model))
     );
     const session = await createSession({
       historyService,
@@ -236,12 +236,16 @@ describe("AgentSession memory context", () => {
       expect(buildMemorySessionContext).toHaveBeenCalledTimes(2);
       memoryEnabled = false;
       expect(await priv.resolveMemoryContext("primary")).toBeUndefined();
-      expect(buildMemorySessionContext).toHaveBeenCalledTimes(3);
+      await priv.applyContextResetSideEffects();
+      expect(await priv.resolveMemoryContext("primary")).toBeUndefined();
       memoryEnabled = true;
+      expect(await priv.resolveMemoryContext("primary")).toBeUndefined();
+      expect(buildMemorySessionContext).toHaveBeenCalledTimes(2);
+      await priv.applyContextResetSideEffects();
       expect(nameOf(await priv.resolveMemoryContext("primary"))).toBe(
         "/memories/global/primary.md"
       );
-      expect(buildMemorySessionContext).toHaveBeenCalledTimes(4);
+      expect(buildMemorySessionContext).toHaveBeenCalledTimes(3);
     } finally {
       await session.dispose();
     }
