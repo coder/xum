@@ -56,7 +56,7 @@ describe("trackWrites", () => {
   test("whenWritten waits for every write's callback and forwards each caller's callback", async () => {
     const stream = new HeldStream();
     trackWrites(stream as unknown as TrackedStream);
-    const seen: Array<string> = [];
+    const seen: string[] = [];
     stream.write("a", (error?: Error | null) => seen.push(`a:${error?.message ?? "ok"}`));
     stream.write("b", "latin1", (error?: Error | null) => seen.push(`b:${error?.message ?? "ok"}`));
     stream.write("c");
