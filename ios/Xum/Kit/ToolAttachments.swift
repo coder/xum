@@ -54,6 +54,11 @@ nonisolated enum ToolAttachments {
     /// the card count and the combined base64 they hold.
     static let maxAttachmentCards = 20
     static let maxTotalBase64Chars = 32 * 1024 * 1024
+    /// Metadata bounds (RFC 6838 caps type and subtype at 127 each, so 255 is
+    /// generous): a multi-megabyte mediaType or filename would otherwise ride
+    /// the cached cards past the byte budget.
+    static let maxMediaTypeChars = 255
+    static let maxFilenameChars = 255
 
     /// The attachment parts of a tool result: a content result's value array
     /// (attach_file and friends) or a code_execution carrier's `attachments`.
@@ -73,7 +78,10 @@ nonisolated enum ToolAttachments {
     private static func part(from value: JSONValue) -> ToolAttachmentPart? {
         guard let data = value["data"]?.string, let mediaType = value["mediaType"]?.string else { return nil }
         guard data != mediaDataStub, data != displayDataStub else { return nil }
-        let filename = value["filename"].flatMap { $0.string }.flatMap { $0.isEmpty ? nil : $0 }
+        // Length checks on the raw strings, before any lowercasing or trimming.
+        guard mediaType.utf8.count <= maxMediaTypeChars else { return nil }
+        let filename = value["filename"].flatMap { $0.string }
+            .flatMap { !$0.isEmpty && $0.utf8.count <= maxFilenameChars ? $0 : nil }
         switch value["type"]?.string {
         case "media":
             return ToolAttachmentPart(kind: .media, data: data, mediaType: mediaType, filename: filename, sizeBytes: nil)
@@ -96,14 +104,16 @@ nonisolated enum ToolAttachments {
     /// reach the byte scan or decoder.
     static func cards(from parts: [ToolAttachmentPart]) -> [ToolAttachmentCard] {
         var cards: [ToolAttachmentCard] = []
-        var totalBase64Chars = 0
+        var chargedChars = 0
         var omitted = 0
         for part in parts {
-            if cards.count >= maxAttachmentCards || totalBase64Chars + part.data.count > maxTotalBase64Chars {
+            // The payload and its kept metadata both ride the card cache; charge both.
+            let charge = part.data.count + part.mediaType.utf8.count + (part.filename?.utf8.count ?? 0)
+            if cards.count >= maxAttachmentCards || chargedChars + charge > maxTotalBase64Chars {
                 omitted += 1
                 continue
             }
-            totalBase64Chars += part.data.count
+            chargedChars += charge
             let normalized = normalizeMediaType(part.mediaType)
             switch part.kind {
             case .media:

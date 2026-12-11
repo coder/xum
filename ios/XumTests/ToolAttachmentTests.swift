@@ -242,4 +242,29 @@ struct ToolAttachmentTests {
         guard case .omitted(let count) = cards[0] else { Issue.record("expected omitted note"); return }
         #expect(count == 1)
     }
+
+    @Test func anOversizedMediaTypeDropsThePart() {
+        let huge = String(repeating: "a", count: ToolAttachments.maxMediaTypeChars + 1)
+        let cards = ToolAttachments.cards(contentResult([
+            media(.string(pngBase64), .string(huge), filename: .string("ok.png")),
+        ]))
+        #expect(cards.isEmpty)
+    }
+
+    @Test func anOversizedFilenameIsIgnoredButTheCardStays() {
+        let huge = String(repeating: "n", count: ToolAttachments.maxFilenameChars + 1)
+        let cards = ToolAttachments.cards(contentResult([
+            media(.string(pngBase64), "image/png", filename: .string(huge)),
+        ]))
+        #expect(cards == [.image(dataUrl: "data:image/png;base64,\(pngBase64)", mediaType: "image/png", filename: nil)])
+    }
+
+    @Test func metadataAtTheLimitStillRenders() {
+        let maxType = String(repeating: "a", count: ToolAttachments.maxMediaTypeChars)
+        let maxName = String(repeating: "n", count: ToolAttachments.maxFilenameChars)
+        let cards = ToolAttachments.cards(contentResult([
+            media(.string("aGVsbG8="), .string(maxType), filename: .string(maxName)),
+        ]))
+        #expect(cards == [.downloadOnly(mediaType: maxType, filename: maxName, data: Data("hello".utf8))])
+    }
 }
