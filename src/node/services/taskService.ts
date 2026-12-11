@@ -3515,7 +3515,6 @@ function hasWorkflowOwnedAncestorWorkspaceId(
   return Array.isArray(ids) && ids.includes(ancestorWorkspaceId);
 }
 
-
 function formatBackgroundAwaitTargetList(label: string, ids: string[]): string | null {
   if (ids.length === 0) {
     return null;

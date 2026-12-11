@@ -56,7 +56,10 @@ import { buildSessionFiles } from "@/node/services/sessionFiles/buildSessionFile
 import { SessionFilesNode } from "@/node/services/sessionFiles/nodeSessionFiles";
 import { buildSessionLocks } from "@/node/services/sessionLocks/buildSessionLocks.testHarness";
 import { SessionLocksNode } from "@/node/services/sessionLocks/nodeSessionLocks";
-import { findLatestAgentReportOutcomeInParts, reportPartsOf } from "@/node/services/agentReportParts";
+import {
+  findLatestAgentReportOutcomeInParts,
+  reportPartsOf,
+} from "@/node/services/agentReportParts";
 import { silentContinuationGoalAction } from "@/node/services/goalSilentContinuation";
 import { hasNoInteractiveUser, splitBashOnlyTools } from "@/node/services/toolMode";
 import { createsTask } from "@/node/services/tools/session_history";
@@ -443,7 +446,12 @@ function anthropicStepEvents(
           {
             type: "content_block_start",
             index,
-            content_block: { type: "tool_use", id: call.toolCallId, name: call.toolName, input: {} },
+            content_block: {
+              type: "tool_use",
+              id: call.toolCallId,
+              name: call.toolName,
+              input: {},
+            },
           },
           {
             type: "content_block_delta",
@@ -765,7 +773,10 @@ async function appendRow(session: Session, message: MuxMessage): Promise<void> {
   if (!result.success) throw new Error(result.error);
   session.nextSequence += 1;
   if (readsConsumers(session)) {
-    session.live.handleMessage({ ...sequenced, type: "message" } as unknown as WorkspaceChatMessage);
+    session.live.handleMessage({
+      ...sequenced,
+      type: "message",
+    } as unknown as WorkspaceChatMessage);
   }
 }
 
@@ -792,11 +803,7 @@ async function backgroundSettled(session: Session, waiting = 0): Promise<void> {
   }
 }
 
-function triggerRow(
-  turn: number,
-  trigger: TurnTrigger,
-  calls: CallIds
-): MuxMessage {
+function triggerRow(turn: number, trigger: TurnTrigger, calls: CallIds): MuxMessage {
   if (trigger.kind === "user") return createMuxMessage(`user-${turn}`, "user", trigger.text);
   if (trigger.kind === "goal-continuation") {
     return createMuxMessage(`user-${turn}`, "user", "Continue toward the goal.", {
@@ -862,11 +869,7 @@ async function runTurn(session: Session, plan: SessionPlan, turnIndex: number): 
   let queue: QueueMarkers | null = null;
   const tempDir = path.join(session.root, `turn-${turnIndex}`);
   await fs.mkdir(tempDir, { recursive: true });
-  const config = toolConfig(
-    session,
-    tempDir,
-    () => queue !== null && existsSync(queue.queued)
-  );
+  const config = toolConfig(session, tempDir, () => queue !== null && existsSync(queue.queued));
   const turnBridge = session.bridge?.forTurn({
     workspaceId: session.workspaceId,
     messageId,
@@ -977,7 +980,9 @@ async function runTurn(session: Session, plan: SessionPlan, turnIndex: number): 
           doStream: async (options) => {
             session.requestMedia.push(promptMedia(options.prompt));
             const next = await nextStep();
-            return streamOf("text" in next ? textStepChunks(next.text) : toolStepChunks(next.calls));
+            return streamOf(
+              "text" in next ? textStepChunks(next.text) : toolStepChunks(next.calls)
+            );
           },
         });
   const streamToken = streamManager.generateStreamToken();
@@ -1131,7 +1136,11 @@ async function readConsumers(
     whileRunning: { ...session.whileRunning },
     createdTasks: plannedTaskIds(plan).filter((taskId) =>
       messages.some((message) =>
-        createsTask(message, taskId, session.faults.tasksWithoutSideLog ? NO_BRIDGED_CALLS : bridged)
+        createsTask(
+          message,
+          taskId,
+          session.faults.tasksWithoutSideLog ? NO_BRIDGED_CALLS : bridged
+        )
       )
     ),
     goal: session.goals.current(),
@@ -1170,9 +1179,8 @@ async function agentReportOf(
 ): Promise<unknown> {
   const last = messages.findLast((message) => message.role === "assistant");
   if (last === undefined) return null;
-  const parts = await reportPartsOf(
-    { messageId: last.id, parts: last.parts },
-    () => Promise.resolve(bridged)
+  const parts = await reportPartsOf({ messageId: last.id, parts: last.parts }, () =>
+    Promise.resolve(bridged)
   );
   return findLatestAgentReportOutcomeInParts(parts);
 }
@@ -1355,7 +1363,11 @@ export async function runMode(
  */
 export async function runWire(plan: SessionPlan): Promise<WireRun> {
   const session = await openSession("bashOnly", {}, "anthropic");
-  const probe: PlannedTurn = { trigger: { kind: "user", text: "Carry on." }, steps: [], finalText: "Ok." };
+  const probe: PlannedTurn = {
+    trigger: { kind: "user", text: "Carry on." },
+    steps: [],
+    finalText: "Ok.",
+  };
   const withProbe: SessionPlan = { ...plan, turns: [...plan.turns, probe] };
   const restoreBrowser = installBrowser(session.notifications);
   try {
