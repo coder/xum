@@ -1371,7 +1371,7 @@ describe("AIService turn engine events", () => {
     ]);
   });
 
-  it("a refusal fallback's request records its own provider's namespace", async () => {
+  it("a refusal fallback's request records its own provider and namespace", async () => {
     // After the hop, a continuous-compaction prefix rebuilds for the fallback's client.
     const primary = "openai:gpt-5.2";
     const fallback = "anthropic:claude-haiku-4-5";
@@ -1381,9 +1381,15 @@ describe("AIService turn engine events", () => {
       { [primary]: { models: [fallback] } },
       true
     );
-    expect(harness.startStreamCalls[0]?.toolCallReplayNamespace).toBe("openai");
+    expect(harness.startStreamCalls[0]).toMatchObject({
+      providerForMessages: "openai",
+      toolCallReplayNamespace: "openai",
+    });
     const prepared = await harness.startStreamCalls[0]?.modelFallback?.prepare(fallback);
-    expect(prepared?.success && prepared.data.toolCallReplayNamespace).toBe("anthropic");
+    expect(prepared?.success && prepared.data).toMatchObject({
+      providerForMessages: "anthropic",
+      toolCallReplayNamespace: "anthropic",
+    });
   });
 
   it("a refusal fallback's tool hooks report the fallback model", async () => {
@@ -1723,6 +1729,7 @@ describe("AIService.streamMessage compaction boundary slicing", () => {
     preparedPayloadMessageIds: string[][];
     preparedToolNamesForSentinel: string[][];
     preparedToolCallReplayNamespaces: Array<string | undefined>;
+    preparedProvidersForMessages: string[];
     streamSystemContextMuxScopes: XumToolScope[];
     streamSystemContextMemoryToolFlags: Array<boolean | undefined>;
     streamSystemContextStatusPageFlags: Array<boolean | undefined>;
@@ -1776,6 +1783,7 @@ describe("AIService.streamMessage compaction boundary slicing", () => {
     const preparedPayloadMessageIds: string[][] = [];
     const preparedToolNamesForSentinel: string[][] = [];
     const preparedToolCallReplayNamespaces: Array<string | undefined> = [];
+    const preparedProvidersForMessages: string[] = [];
     const streamSystemContextMuxScopes: XumToolScope[] = [];
     const streamSystemContextMemoryToolFlags: Array<boolean | undefined> = [];
     const streamSystemContextStatusPageFlags: Array<boolean | undefined> = [];
@@ -1818,6 +1826,7 @@ describe("AIService.streamMessage compaction boundary slicing", () => {
         );
         preparedToolNamesForSentinel.push(pipelineArgs.toolNamesForSentinel);
         preparedToolCallReplayNamespaces.push(pipelineArgs.toolCallReplayNamespace);
+        preparedProvidersForMessages.push(pipelineArgs.providerForMessages);
       },
       onExtractToolInstructions: (sources) => toolInstructionSources.push(sources),
       onResolveAgentForStream: (resolveArgs) =>
@@ -1836,6 +1845,7 @@ describe("AIService.streamMessage compaction boundary slicing", () => {
       preparedPayloadMessageIds,
       preparedToolNamesForSentinel,
       preparedToolCallReplayNamespaces,
+      preparedProvidersForMessages,
       streamSystemContextMuxScopes,
       streamSystemContextMemoryToolFlags,
       streamSystemContextStatusPageFlags,
@@ -5571,6 +5581,38 @@ describe("AIService.streamMessage compaction boundary slicing", () => {
       expect(result.success).toBe(true);
       expect(harness.preparedToolCallReplayNamespaces).toEqual([routeProvider]);
       expect(harness.startStreamCalls[0]?.toolCallReplayNamespace).toBe(routeProvider);
+    }
+  );
+
+  it.each([
+    { modelString: "openrouter:anthropic/claude-opus-5-5", routeProvider: "openrouter" },
+    { modelString: "bedrock:anthropic.claude-opus-5-5", routeProvider: "bedrock" },
+  ] as const)(
+    "hands the stream the provider the request's messages were prepared for on $modelString",
+    async ({ modelString, routeProvider }) => {
+      // An explicit gateway string speaks its upstream's wire (the factory's wireProviderName). A
+      // continuous-compaction prefix rebuilt for this stream prepares its rows for the provider
+      // the stream records (StreamManager.getPrefixSwapPreparation), so it must be that wire.
+      using xumHome = new DisposableTempDir("ai-service-provider-for-messages");
+      const projectPath = path.join(xumHome.path, "project");
+      await fs.mkdir(projectPath, { recursive: true });
+      const metadata = createLocalWorkspaceMetadata("workspace-provider-for-messages", projectPath);
+      const harness = createHarness(xumHome.path, metadata, {
+        routeProvider,
+        canonicalProviderName: "anthropic",
+        useRequestedModelString: true,
+      });
+
+      const result = await harness.service.streamMessage({
+        messages: [createMuxMessage("latest-user", "user", "continue")],
+        workspaceId: metadata.id,
+        modelString,
+        thinkingLevel: "off",
+      });
+
+      expect(result.success).toBe(true);
+      expect(harness.preparedProvidersForMessages).toEqual(["anthropic"]);
+      expect(harness.startStreamCalls[0]?.providerForMessages).toBe("anthropic");
     }
   );
 
