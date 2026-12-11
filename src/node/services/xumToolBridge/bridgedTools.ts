@@ -440,14 +440,29 @@ const BLOCKING_ANSWERS: Partial<
   },
   workflow_run: (output) => {
     if (!isPlainObject(output)) return undefined;
+    const completed = output.status === "completed";
     const result =
       typeof output.result === "string" ? output.result : JSON.stringify(output.result ?? null);
+    const body = completed ? result : (runError(output) ?? result);
     return {
-      text: `run_id: ${String(output.runId)}\nstatus: ${String(output.status)}\n${result}`,
-      isError: output.status !== "completed",
+      text: `run_id: ${String(output.runId)}\nstatus: ${String(output.status)}\n${body}`,
+      isError: !completed,
     };
   },
 };
+
+/** Why a run that did not complete ended: its last error event, else the tool's note. */
+function runError(output: Record<string, unknown>): string | undefined {
+  const events = isPlainObject(output.run) ? output.run.events : undefined;
+  const lastError = Array.isArray(events)
+    ? events.findLast(
+        (event): event is { message: string } =>
+          isPlainObject(event) && event.type === "error" && typeof event.message === "string"
+      )
+    : undefined;
+  if (lastError !== undefined) return lastError.message;
+  return typeof output.note === "string" ? output.note : undefined;
+}
 
 type SdkModelOutput =
   | { type: "text" | "error-text"; value: string }

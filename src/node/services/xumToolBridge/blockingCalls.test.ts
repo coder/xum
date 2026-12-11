@@ -68,6 +68,15 @@ const workflowRun = tool({
   inputSchema: z.object({ script_path: z.string() }),
   execute: async ({ script_path }, options) => {
     await bridgedCallOf(options)?.started({ kind: "workflow_run", runId: `run-${script_path}` });
+    if (script_path === "throws.js") {
+      // As the real tool returns a run whose script threw: the error is in the run's events.
+      return {
+        status: "failed",
+        runId: `run-${script_path}`,
+        result: null,
+        run: { events: [{ sequence: 1, type: "error", message: "boom: the script threw" }] },
+      };
+    }
     const result = await blockOn(script_path, options.abortSignal);
     return { status: "completed", runId: `run-${script_path}`, result };
   },
@@ -171,6 +180,14 @@ function waitForStarted(toolName: string, count: number): Promise<void> {
 }
 
 describe("blocking xum tool calls", () => {
+  test("a failed workflow_run prints the run's error and exits 1", async () => {
+    const { code, stdout, stderr } = await sh("xum tool workflow_run --script-path throws.js").done;
+
+    expect(code).toBe(1);
+    expect(`${stdout}${stderr}`).toContain("boom: the script threw");
+    expect(`${stdout}${stderr}`).not.toContain("null");
+  });
+
   test("task blocks until the report and prints it under its task ID", async () => {
     const run = sh("xum tool task --prompt one --title One");
     await waitForStarted("task", 1);
