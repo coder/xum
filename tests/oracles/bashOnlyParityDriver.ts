@@ -12,6 +12,7 @@
  * (bridge-calls.jsonl) records it. Services the tools call but no consumer reads (the task,
  * goal and notification services) are small in-memory fakes, the same object type in both runs.
  */
+import { EventEmitter } from "node:events";
 import { existsSync, writeFileSync } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
@@ -30,7 +31,7 @@ import { GenericToolCall } from "@/browser/features/Tools/GenericToolCall";
 import { getNestedToolStatus } from "@/browser/features/Tools/Shared/toolStatus";
 import type { WorkspaceChatMessage } from "@/common/orpc/types";
 import { createMuxMessage, type DisplayedMessage, type MuxMessage } from "@/common/types/message";
-import type { BridgeCallRecord, StreamEndEvent } from "@/common/types/stream";
+import type { BridgeCallEvent, BridgeCallRecord, StreamEndEvent } from "@/common/types/stream";
 import { bashInput } from "@/common/utils/tools/bashInput";
 import { getToolOutputUiOnly } from "@/common/utils/tools/toolOutputUiOnly";
 import {
@@ -68,6 +69,8 @@ import { XumToolBridgeService } from "@/node/services/xumToolBridge/xumToolBridg
 
 /** The MCP fixture server's echo tool (tests/fixtures/mcp/bridge-tools-server.ts). */
 export const MCP_TOOL = "fixture_match";
+/** Its tool that always answers with an MCP error result. */
+export const MCP_FAILING_TOOL = "fixture_explode";
 
 // ---------------------------------------------------------------------------------------------
 // The plan: what the model does, turn by turn. Flat and bash-only read the same plan.
@@ -86,6 +89,7 @@ export const SESSION_TOOLS = [
   "complete_goal",
   "task",
   MCP_TOOL,
+  MCP_FAILING_TOOL,
 ] as const;
 export type SessionTool = (typeof SESSION_TOOLS)[number];
 
@@ -106,9 +110,11 @@ export interface PlannedCall {
 /**
  * How a step's bash call runs. "foreground": to its end; "background": async_after_ms 0 in
  * bash-only (run_in_background in flat), so its calls come after the bash call returned; "queued":
- * a message is queued while it runs, which moves it to the background.
+ * a message is queued while it runs, which moves it to the background; "late" (a turn's last
+ * step): bash-only's background process makes its calls after the turn's stream ended, where flat
+ * makes them in the turn, so no later stream event of the turn shows them.
  */
-export type StepMove = "foreground" | "background" | "queued";
+export type StepMove = "foreground" | "background" | "queued" | "late";
 
 export interface PlannedStep {
   /** The shell command's own text, which the bash call prints. */
@@ -159,6 +165,10 @@ export interface CallView {
   call: string;
   tool: string;
   status: string;
+  /** The result the call's card (flat) or its line (bash-only) shows when opened. */
+  result?: unknown;
+  /** Whether it carries a time; the time itself is an allowed difference. */
+  timed?: boolean;
 }
 
 export interface ConsumerState {
@@ -173,7 +183,14 @@ export interface ConsumerState {
     status: string;
     isPartial: boolean;
     historySequence: number;
+    /** The assistant message the dock answers into. */
+    historyId: string;
+    /** The row has its own id (the dock keys its cards by it), and a time. */
+    hasId: boolean;
+    timed: boolean;
   }[];
+  /** The bridge-call events another workspace's chat accepted (none: they are this chat's). */
+  otherWorkspaceEvents: number;
   loadedSkills: string[];
   backendLoadedSkills: string[];
   newContextRequested: boolean;
@@ -319,14 +336,19 @@ function stepToolCalls(
       ? `: > ${shellQuote(queue.queued)}\nuntil [ -e ${shellQuote(queue.moved)} ]; do sleep 0.01; done\n`
       : "";
   if (mode === "bashOnly") {
+    // A late step's process waits, before its calls, until the driver saw the turn's stream end.
+    const waitForRelease =
+      step.move === "late"
+        ? `until [ -e ${shellQuote(queue.released)} ]; do sleep 0.01; done\n`
+        : "";
     return [
       {
         toolCallId: bashId,
         toolName: "bash",
         input: {
-          command: waitForMove + bashOnlyScript(step),
+          command: waitForMove + waitForRelease + bashOnlyScript(step),
           description: step.echo,
-          ...(step.move === "background" ? { async_after_ms: 0 } : {}),
+          ...(step.move === "background" || step.move === "late" ? { async_after_ms: 0 } : {}),
         },
       },
     ];
@@ -352,12 +374,14 @@ function stepToolCalls(
 
 /**
  * The files of a queued step: its script creates `queued` (a message is queued now), and waits
- * for `moved`, which the driver creates once the call's result (the move) reached the stream.
+ * for `moved`, which the driver creates once the call's result (the move) reached the stream. A
+ * late step's script waits for `released`, which the driver creates after the turn's stream end.
  */
 interface QueueMarkers {
   bashId: string;
   queued: string;
   moved: string;
+  released: string;
 }
 
 function streamOf(chunks: LanguageModelV3StreamPart[]) {
@@ -549,6 +573,10 @@ interface Session {
   whileRunning: Record<string, CallView | null>;
   goals: ReturnType<typeof fakeGoalService>;
   mcp: MCPClientHandle;
+  /** AIService's emitter as the live side-log events travel it (turnRequestBuilder's emit). */
+  bus: EventEmitter;
+  /** The bridge-call events a sibling workspace's chat accepted: another chat's calls. */
+  otherWorkspaceEvents: number;
   notifications: string[];
   goalActions: string[];
   provider: ModelProvider;
@@ -612,12 +640,52 @@ async function openSession(
     mcp: await createMCPClient({
       transport: new StdioClientTransport({ command: "bun", args: [MCP_FIXTURE], stderr: "pipe" }),
     }),
+    bus: new EventEmitter(),
+    otherWorkspaceEvents: 0,
     notifications: [],
     goalActions: [],
     provider,
     wire: [],
   };
+  // Each chat's listener, as AgentSession forwards AIService events: it skips another
+  // workspace's. This chat applies the event as WorkspaceStore's "bridge-call" handler does.
+  const forward = (workspaceId: string, handler: (event: BridgeCallEvent) => void) =>
+    session.bus.on("bridge-call", (payload: unknown) => {
+      if (
+        typeof payload === "object" &&
+        payload !== null &&
+        "workspaceId" in payload &&
+        payload.workspaceId !== workspaceId
+      ) {
+        return;
+      }
+      handler(payload as BridgeCallEvent);
+    });
+  forward(workspaceId, (event) =>
+    guarded(session, () => {
+      session.live.handleBridgeCall(event);
+      render(session);
+    })
+  );
+  forward(`${workspaceId}-sibling`, () => {
+    session.otherWorkspaceEvents += 1;
+  });
   return session;
+}
+
+/** As the UI renders after each chat event: its reads fill the aggregator's caches. */
+function render(session: Session): void {
+  session.live.getDisplayedMessages();
+  session.live.getCurrentTodos();
+}
+
+/** Runs a consumer's handler; a throw is the run's error, as the law reports it. */
+function guarded(session: Session, apply: () => void): void {
+  try {
+    apply();
+  } catch (error) {
+    session.errors.push(error instanceof Error ? `${error.name}: ${error.message}` : String(error));
+  }
 }
 
 /** A HistoryService over the session's files; a reload opens a fresh one. */
@@ -689,12 +757,13 @@ async function readHistory(history: HistoryService, workspaceId: string): Promis
  * Waits until every background bash call of the workspace exited, so its `xum tool` calls ended.
  * The manager notices an exit when it lists its processes, so this lists them until none runs.
  */
-async function backgroundSettled(session: Session): Promise<void> {
+async function backgroundSettled(session: Session, waiting = 0): Promise<void> {
   const deadline = Date.now() + 30_000;
+  // `waiting`: late steps' processes, which wait for the stream's end and so still run.
   const running = async () =>
-    (await session.backgroundProcesses.list(session.workspaceId)).some(
+    (await session.backgroundProcesses.list(session.workspaceId)).filter(
       (process) => process.status === "running"
-    );
+    ).length > waiting;
   while (await running()) {
     if (Date.now() > deadline) throw new Error("a background bash call did not exit");
     await new Promise((resolve) => setTimeout(resolve, 20));
@@ -780,8 +849,11 @@ async function runTurn(session: Session, plan: SessionPlan, turnIndex: number): 
     workspaceId: session.workspaceId,
     messageId,
     agentId: "exec",
-    // As turnRequestBuilder does: every side-log append goes out live.
-    emitBridgeCall: (call) => session.live.handleBridgeCall(bridgeCallLiveEvent(session.workspaceId, call)),
+    // As turnRequestBuilder does: every side-log append goes out live, on the event's channel.
+    emitBridgeCall: (call) => {
+      const event = bridgeCallLiveEvent(session.workspaceId, call);
+      session.bus.emit(event.type, event);
+    },
   });
   if (turnBridge) config.xumToolBridge = turnBridge.bash;
   const mcpTools = Object.fromEntries(
@@ -843,10 +915,15 @@ async function runTurn(session: Session, plan: SessionPlan, turnIndex: number): 
       ) {
         writeFileSync(queue.moved, "");
       }
-      applyWorkspaceChatEventToAggregator(session.live, event as unknown as WorkspaceChatMessage);
+      guarded(session, () => {
+        applyWorkspaceChatEventToAggregator(session.live, event as unknown as WorkspaceChatMessage);
+        render(session);
+      });
     },
   });
   let request = 0;
+  // A holder: the step closure sets it, so its type is not narrowed to its initial null.
+  const late: { markers: QueueMarkers | null } = { markers: null };
   /** The model's next step: its calls, or the turn's final text once the steps ran out. */
   const nextStep = async (): Promise<
     { text: string } | { calls: ReturnType<typeof stepToolCalls> }
@@ -855,15 +932,17 @@ async function runTurn(session: Session, plan: SessionPlan, turnIndex: number): 
     request += 1;
     // The previous step's background calls end before the model's next step, so both modes
     // make the session's calls in the same order.
-    await backgroundSettled(session);
+    await backgroundSettled(session, late.markers === null ? 0 : 1);
     const step = turn.steps[stepIndex];
     if (step === undefined) return { text: turn.finalText };
     const markers = {
       bashId: bashCallId(turnIndex, stepIndex),
       queued: path.join(tempDir, `queued-${stepIndex}`),
       moved: path.join(tempDir, `moved-${stepIndex}`),
+      released: path.join(session.root, `released-${turnIndex}-${stepIndex}`),
     };
     queue = step.move === "queued" ? markers : null;
+    if (step.move === "late" && session.mode === "bashOnly") late.markers = markers;
     return { calls: stepToolCalls(session.mode, turnIndex, stepIndex, step, markers) };
   };
   const wire: WireBody[] = [];
@@ -900,6 +979,8 @@ async function runTurn(session: Session, plan: SessionPlan, turnIndex: number): 
   const completion = await started.data.completion;
   if (completion.status !== "completed")
     session.errors.push(`turn ${turnIndex}: ${completion.status}`);
+  // The stream ended (the UI rendered its end): a late step's process makes its calls now.
+  if (late.markers !== null) writeFileSync(late.markers.released, "");
   await backgroundSettled(session);
   if (turn.trigger.kind === "goal-continuation" && streamEnd !== undefined) {
     // As AgentSession decides at a goal continuation's stream end, with the session's policy.
@@ -968,7 +1049,13 @@ async function readConsumers(
   const bashCards: BashCardView[] = [];
   for (const row of toolRows(displayed)) {
     if (row.toolName !== "bash") {
-      calls.push({ call: ids.callOf(row.toolCallId), tool: row.toolName, status: row.status });
+      calls.push({
+        call: ids.callOf(row.toolCallId),
+        tool: row.toolName,
+        status: row.status,
+        result: row.result ?? null,
+        timed: typeof row.timestamp === "number",
+      });
       continue;
     }
     bashCards.push({
@@ -988,6 +1075,8 @@ async function readConsumers(
           row.status === "interrupted",
           nested.failed
         ),
+        result: nested.output ?? null,
+        timed: typeof nested.timestamp === "number",
       });
     }
   }
@@ -1004,7 +1093,11 @@ async function readConsumers(
       status: row.status,
       isPartial: row.isPartial,
       historySequence: row.historySequence,
+      historyId: row.historyId,
+      hasId: typeof row.id === "string" && row.id.length > 0,
+      timed: typeof row.timestamp === "number",
     })),
+    otherWorkspaceEvents: session.otherWorkspaceEvents,
     loadedSkills: aggregator.getLoadedSkills().map((skill) => skill.name),
     backendLoadedSkills: extractLoadedSkillSnapshotsFromMessages(messages, bridged).map(
       (snapshot) => snapshot.name
@@ -1032,7 +1125,7 @@ async function agentReportOf(
   const last = messages.findLast((message) => message.role === "assistant");
   if (last === undefined) return null;
   const parts = await reportPartsOf(
-    { messageId: last.id, parts: last.parts, toolMode: last.metadata?.toolMode },
+    { messageId: last.id, parts: last.parts },
     () => Promise.resolve(bridged)
   );
   return findLatestAgentReportOutcomeInParts(parts);
@@ -1061,24 +1154,84 @@ async function liveCheckpoint(session: Session, plan: SessionPlan): Promise<Cons
   );
 }
 
-/** A reload: a fresh HistoryService over the same files, and a fresh aggregator from replay. */
-async function reloadCheckpoint(session: Session, plan: SessionPlan): Promise<ConsumerState> {
-  const fresh = openHistory(session.config);
-  const messages = await readHistory(fresh, session.workspaceId);
-  const records = session.mode === "bashOnly" ? await readBridgeCalls(session.sessionDir) : [];
-  const aggregator = new StreamingMessageAggregator(new Date(0).toISOString(), session.workspaceId);
-  // As WorkspaceStore applies a full replay at caught-up: the records, then the rows.
-  aggregator.loadBridgeCalls(records, "replace");
+/** The side-log records a replay sends with its rows (AgentSession.replayBridgeCalls). */
+function recordsOfRows(
+  records: readonly BridgeCallRecord[],
+  rows: readonly MuxMessage[]
+): BridgeCallRecord[] {
+  const ids = new Set(rows.map((row) => row.id));
+  return records.filter((record) => ids.has(record.messageId));
+}
+
+/** A full replay, as WorkspaceStore applies one at caught-up: the records, then the rows. */
+function applyFullReplay(
+  aggregator: StreamingMessageAggregator,
+  messages: MuxMessage[],
+  records: readonly BridgeCallRecord[]
+): void {
+  aggregator.loadBridgeCalls(recordsOfRows(records, messages), "replace");
   aggregator.loadHistoricalMessages(messages, false, { mode: "replace" });
+  aggregator.replayStreamingBridgeCalls();
   aggregator.pruneBridgeCalls();
+}
+
+/** A reconnect: a full replay into the live aggregator, which holds the session's state. */
+async function reconnectCheckpoint(session: Session, plan: SessionPlan): Promise<ConsumerState> {
+  const messages = await readHistory(session.history, session.workspaceId);
+  const records = session.mode === "bashOnly" ? await readBridgeCalls(session.sessionDir) : [];
+  guarded(session, () => {
+    applyFullReplay(session.live, messages, records);
+    render(session);
+  });
   return readConsumers(
     session,
     plan,
-    aggregator,
+    session.live,
     messages,
     bridgeCallsByBashCall(records),
     callIds(plan, session.mode, records)
   );
+}
+
+/**
+ * A reload: a fresh HistoryService over the same files, and a fresh aggregator from replay. After
+ * a compaction, also the older page the user scrolls to (WorkspaceStore's loadMore: the page's
+ * records, then its rows).
+ */
+async function reloadCheckpoints(
+  session: Session,
+  plan: SessionPlan
+): Promise<ModeRun["checkpoints"]> {
+  const fresh = openHistory(session.config);
+  const messages = await readHistory(fresh, session.workspaceId);
+  const records = session.mode === "bashOnly" ? await readBridgeCalls(session.sessionDir) : [];
+  const aggregator = new StreamingMessageAggregator(new Date(0).toISOString(), session.workspaceId);
+  applyFullReplay(aggregator, messages, records);
+  const bridged = bridgeCallsByBashCall(records);
+  const ids = callIds(plan, session.mode, records);
+  const checkpoints: ModeRun["checkpoints"] = [
+    {
+      checkpoint: "reload",
+      state: await readConsumers(session, plan, aggregator, messages, bridged, ids),
+    },
+  ];
+  if (plan.compactBefore === null) return checkpoints;
+  const all: MuxMessage[] = [];
+  const read = await fresh.iterateFullHistory(session.workspaceId, "forward", (chunk) => {
+    all.push(...chunk);
+  });
+  if (!read.success) throw new Error(read.error);
+  const shown = new Set(messages.map((message) => message.id));
+  const older = all.filter((message) => !shown.has(message.id));
+  // As getHistoryLoadMoreWithBridgeCalls: the records of the page's bash-only rows.
+  const bashOnlyRows = older.filter((message) => message.metadata?.toolMode === "bashOnly");
+  aggregator.loadBridgeCalls(recordsOfRows(records, bashOnlyRows), "append");
+  aggregator.loadHistoricalMessages(older, false, { mode: "append", skipDerivedState: true });
+  checkpoints.push({
+    checkpoint: "older page",
+    state: await readConsumers(session, plan, aggregator, messages, bridged, ids),
+  });
+  return checkpoints;
 }
 
 /**
@@ -1126,7 +1279,8 @@ export async function runMode(
         state: await liveCheckpoint(session, plan),
       });
     }
-    checkpoints.push({ checkpoint: "reload", state: await reloadCheckpoint(session, plan) });
+    checkpoints.push({ checkpoint: "reconnect", state: await reconnectCheckpoint(session, plan) });
+    checkpoints.push(...(await reloadCheckpoints(session, plan)));
   } catch (error) {
     session.errors.push(error instanceof Error ? `${error.name}: ${error.message}` : String(error));
   } finally {

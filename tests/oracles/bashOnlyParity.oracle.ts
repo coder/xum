@@ -1,7 +1,7 @@
 /**
  * This oracle owns bash-only mode's promise that moving the tool calls into bash changes nothing a
- * consumer of tool calls shows or decides, checked on each consumer's state after every turn and
- * after a reload. It owns the code that joins a bash call's side-log records to the consumers
+ * consumer of tool calls shows or decides, checked on each consumer's state after every turn, after
+ * a reconnect, after a reload and on the older page a compaction leaves. It owns the code that joins a bash call's side-log records to the consumers
  * (bridgeCalls.ts, bashResultCalls.ts, the aggregator's bridged-call paths, the question dock's
  * bridged rows, the report and task readers, the silent-continuation goal rule).
  *
@@ -11,7 +11,8 @@
  *   // → the same todo panel, open questions, call list and statuses, loaded skills,
  *   //   new-context request, next-request media, sub-agent report, created tasks, goal,
  *   //   notifications, and each bash card's kind, title and status: live and after a reload
- * bash-only, a call from a process its bash call left running // → the same, once it ended
+ * bash-only, a call from a process its bash call left running // → the same, once it ended,
+ *   //   also when it comes after the turn's stream ended
  * headless goal continuation that ends in text // → completes the goal in both modes
  * ```
  *
@@ -41,7 +42,10 @@
  * (bashOnlyParityDriver.ts) runs each turn through the real request rebuild and StreamManager
  * with MockLanguageModelV3, so the real tools execute: in bash-only through the real bash tool,
  * the `xum` shim and the bridge's listener. It reads every consumer after each turn from the live
- * aggregator and after a reload from a fresh HistoryService and a replayed aggregator. The model
+ * aggregator (which the driver reads after every event, as the UI renders), after a full replay
+ * into it (a reconnect), after a reload from a fresh HistoryService and a replayed aggregator, and
+ * on the older page that reload loads after a compaction. Live side-log events travel by their
+ * type and workspace, as AIService's do, and a sibling workspace's chat must accept none. The model
  * is the relation: each checkpoint's states of the two runs are equal.
  *
  * Limits: services whose state no consumer here reads (TaskService, the goal service, desktop
@@ -97,7 +101,7 @@ interface CallHistory {
 }
 
 interface StepHistory {
-  /** 0 foreground, 1 background, 2 queued. */
+  /** 0 foreground, 1 background, 2 queued, 3 late (a turn's last step; else background). */
   move: number;
   calls: CallHistory[];
 }
@@ -119,7 +123,7 @@ const MAX_TURNS = 3;
 const MAX_STEPS = 2;
 const MAX_CALLS = 3;
 const VARIANTS = 3;
-const MOVES: readonly StepMove[] = ["foreground", "background", "queued"];
+const MOVES: readonly StepMove[] = ["foreground", "background", "queued", "late"];
 
 const callArb = fc.record({
   tool: fc.nat({ max: SESSION_TOOLS.length - 1 }),
@@ -192,6 +196,8 @@ function inputOf(tool: SessionTool, ordinal: number, variant: number): Record<st
       return { agentId: "explore", prompt: `Work item ${ordinal}`, title: `Item ${ordinal}` };
     case "fixture_match":
       return { pattern: `p${variant}` };
+    case "fixture_explode":
+      return {};
   }
 }
 
@@ -199,7 +205,9 @@ function inputOf(tool: SessionTool, ordinal: number, variant: number): Record<st
  * The legal plan of a history. A headless session asks nothing (its policy disables
  * ask_user_question) and answers nothing; an interactive one has no goal continuation (it waits for
  * the user on purpose in bash-only). An answer needs an open question of an earlier turn. A step
- * that makes a call acting through its bash call's own result runs in the foreground.
+ * that makes a call acting through its bash call's own result runs in the foreground. Only a turn's
+ * last step is late: a later step's calls would come before its calls in flat mode, after them in
+ * bash-only.
  */
 function resolve(history: SessionHistory): SessionPlan {
   let ordinal = 0;
@@ -216,9 +224,12 @@ function resolve(history: SessionHistory): SessionPlan {
         ordinal += 1;
         return call;
       });
+      const drawn = MOVES[stepHistory.move];
       const move = calls.some((call) => FOREGROUND_ONLY.has(call.tool))
         ? "foreground"
-        : MOVES[stepHistory.move];
+        : drawn === "late" && stepIndex < turnHistory.steps.length - 1
+          ? "background"
+          : drawn;
       return { echo: `step ${stepIndex} of ${ordinal}`, move, calls };
     });
     return { trigger, steps, finalText: `Done after ${ordinal} calls.` };
@@ -246,6 +257,7 @@ const STATES = [
   "a bridged todo list",
   "a call from a background bash call after it returned",
   "a call moved to the background by a queued message",
+  "a call from a background process after its turn's stream ended",
   "an answered bridged question",
   "a compaction boundary",
   "a headless goal continuation that ends in text",
@@ -255,6 +267,7 @@ const STATES = [
   "an agent report through the bridge",
   "a notification through the bridge",
   "an MCP call through the bridge",
+  "a failed MCP call through the bridge",
   "a new context requested through the bridge",
 ] as const;
 type ParityState = (typeof STATES)[number];
@@ -268,15 +281,15 @@ const madeTool = (plan: SessionPlan, tool: SessionTool) =>
   callsOf(plan).some((call) => call.tool === tool);
 
 /**
- * The bash-only states of every checkpoint as one: a consumer counts as reached when any
- * checkpoint shows it (a compaction hides earlier turns from the reload's).
+ * The flat run's states of every checkpoint as one: a consumer counts as reached when any
+ * checkpoint shows it (a compaction hides earlier turns from the reload's). The reference run
+ * decides what a history reached, so a bash-only fault fails the law, not the reach.
  */
-function bashOnlySeen(trace: readonly Observation[]): ConsumerState | undefined {
+function flatSeen(trace: readonly Observation[]): ConsumerState | undefined {
   const states = trace
     .filter(
       (observation) =>
-        observation.checkpoint.startsWith("bashOnly ") &&
-        observation.checkpoint !== "bashOnly errors"
+        observation.checkpoint.startsWith("flat ") && observation.checkpoint !== "flat errors"
     )
     .map((observation) => observation.value as ConsumerState);
   if (states.length === 0) return undefined;
@@ -293,7 +306,7 @@ function bashOnlySeen(trace: readonly Observation[]): ConsumerState | undefined 
 }
 
 function reached(plan: SessionPlan, trace: readonly Observation[]): ParityState[] {
-  const seen = bashOnlySeen(trace);
+  const seen = flatSeen(trace);
   const states: [ParityState, boolean][] = [
     ["a bridged todo list", (seen?.todos.length ?? 0) > 0],
     [
@@ -301,6 +314,10 @@ function reached(plan: SessionPlan, trace: readonly Observation[]): ParityState[
       callsOf(plan, "background").length > 0,
     ],
     ["a call moved to the background by a queued message", callsOf(plan, "queued").length > 0],
+    [
+      "a call from a background process after its turn's stream ended",
+      callsOf(plan, "late").length > 0,
+    ],
     ["an answered bridged question", plan.turns.some((turn) => turn.trigger.kind === "answer")],
     ["a compaction boundary", plan.compactBefore !== null],
     [
@@ -318,6 +335,7 @@ function reached(plan: SessionPlan, trace: readonly Observation[]): ParityState[
     ["an agent report through the bridge", madeTool(plan, "agent_report")],
     ["a notification through the bridge", (seen?.notifications.length ?? 0) > 0],
     ["an MCP call through the bridge", madeTool(plan, "fixture_match")],
+    ["a failed MCP call through the bridge", madeTool(plan, "fixture_explode")],
     ["a new context requested through the bridge", madeTool(plan, "new_context")],
   ];
   return states.filter(([, entered]) => entered).map(([state]) => state);
@@ -366,6 +384,7 @@ const CONSTRUCTED: readonly {
       "a new context requested through the bridge",
       "a notification through the bridge",
       "a call moved to the background by a queued message",
+      "a call from a background process after its turn's stream ended",
       "a bridged todo list",
     ],
     build: (base) => ({
@@ -374,6 +393,7 @@ const CONSTRUCTED: readonly {
       turns: [
         { trigger: 0, steps: [step(0, call("attach_file"), call("new_context"), call("notify"))] },
         { trigger: 0, steps: [step(2, call("todo_write"), call("notify", 1))] },
+        { trigger: 0, steps: [step(3, call("todo_write", 1), call("agent_skill_read", 1))] },
       ],
     }),
   },
@@ -382,6 +402,7 @@ const CONSTRUCTED: readonly {
     enters: [
       "a task created through the bridge",
       "an MCP call through the bridge",
+      "a failed MCP call through the bridge",
       "an agent report through the bridge",
       "a headless goal continuation that ends in text",
       "a compaction boundary",
@@ -394,6 +415,7 @@ const CONSTRUCTED: readonly {
           trigger: 0,
           steps: [
             step(0, call("set_goal"), call("task"), call("fixture_match")),
+            step(0, call("fixture_explode")),
             step(base.turns[0]?.steps[0]?.move ?? 1, call("agent_report"), call("task", 1)),
           ],
         },
@@ -421,9 +443,19 @@ async function driveBoth(
   }
 }
 
-/** The checkpoints the law compares: after each turn, and after a reload. */
+/**
+ * The checkpoints the law compares: after each turn, after a reconnect (a full replay into the
+ * live chat), after a reload, and after a compaction the older page the user scrolls back to.
+ */
 function model(plan: SessionPlan): { checkpoints: string[] } {
-  return { checkpoints: [...plan.turns.map((_, index) => `turn ${index}`), "reload"] };
+  return {
+    checkpoints: [
+      ...plan.turns.map((_, index) => `turn ${index}`),
+      "reconnect",
+      "reload",
+      ...(plan.compactBefore === null ? [] : ["older page"]),
+    ],
+  };
 }
 
 const LAW = "same state";
@@ -483,11 +515,9 @@ oracleProperty({
     "src/node/services/tools/bashResultCalls.ts#withResultCalls",
     "src/node/services/xumToolBridge/bridgeCallLive.ts#bridgeCallLiveEvent",
     "src/node/services/agentReportParts.ts#reportPartsOf",
-    "src/node/services/goalSilentContinuation.ts#silentContinuationGoalAction",
-    "src/node/services/tools/session_history.ts#createsTask",
+    "src/node/services/tools/session_history.ts#withBridgedCalls",
     "src/browser/utils/messages/openAskUserQuestions.ts#withBridgedQuestionRows",
     "src/browser/utils/messages/StreamingMessageAggregator.ts#StreamingMessageAggregator.loadBridgeCalls",
-    "src/browser/utils/messages/StreamingMessageAggregator.ts#StreamingMessageAggregator.pruneBridgeCalls",
     "src/browser/utils/messages/StreamingMessageAggregator.ts#StreamingMessageAggregator.upsertBridgeCall",
     "src/browser/utils/messages/StreamingMessageAggregator.ts#StreamingMessageAggregator.bridgeCallsOf",
   ],
@@ -497,7 +527,7 @@ oracleProperty({
       "For every scripted or generated session, each consumer derives the same state from the bash-only run as from the flat-mode run of the same tool calls.",
     authority: `${DECISION}. ${DESIGN}.`,
     limits:
-      "Compared after each turn (live aggregator) and after a reload. The task, goal and notification services are in-memory fakes; inputs the bridge refuses before a tool runs and interactive goal continuations are not generated; attach_file and new_context run from foreground steps only.",
+      "Compared after each turn (live aggregator), after a reconnect, after a reload, and on the older page after a compaction. The task, goal and notification services are in-memory fakes; inputs the bridge refuses before a tool runs and interactive goal continuations are not generated; attach_file and new_context run from foreground steps only.",
   },
   histories: {
     arbitrary: historyArb,
