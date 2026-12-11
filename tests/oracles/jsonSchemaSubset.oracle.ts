@@ -2722,15 +2722,16 @@ const SEED_TRIES = 64;
 
 /**
  * The constructed histories of `shapes` on each of `paths`, entering the `states` they declare.
- * With `reached`, a base whose drawn values miss a named state moves to the next seed that enters
- * them all: a schema that admits few values can draw none in VALUE_ATTEMPTS tries on a rare seed,
- * and a constructed history must enter its states on every base (#8525's seed sweep).
+ * A base whose drawn values miss a named state (as `reached` reads the plan) moves to the next
+ * seed that enters them all: a schema that admits few values can draw none in VALUE_ATTEMPTS
+ * tries on a rare seed, and a constructed history must enter its states on every base (#8525's
+ * seed sweep).
  */
 function constructedSchemas(
   paths: readonly SchemaPath[],
   states: readonly string[],
-  shapes: readonly Shape[] = SHAPES,
-  reached?: (plan: SchemaPlan) => string[]
+  reached: (plan: SchemaPlan) => string[],
+  shapes: readonly Shape[] = SHAPES
 ) {
   return paths.flatMap((path) =>
     shapes
@@ -2747,14 +2748,13 @@ function constructedSchemas(
           raw: shape.raw ?? null,
         });
         const entersAll = (history: SchemaHistory): boolean => {
-          const entered = reached?.(resolveSchema(history)) ?? [];
+          const entered = reached(resolveSchema(history));
           return enters.every((state) => entered.includes(state));
         };
         return {
           name: `${shape.name} (${path})`,
           enters,
           build: (generated: SchemaHistory): SchemaHistory => {
-            if (reached === undefined) return at(generated.seed);
             for (let k = 0; k < SEED_TRIES; k++) {
               const history = at((generated.seed + k) % 2 ** 31);
               if (entersAll(history)) return history;
@@ -2804,8 +2804,8 @@ oracleProperty({
     states: SOUND_STATES,
     measured: measuredBesides(SOUND_STATES),
     constructed: [
-      ...constructedSchemas(PATHS, SOUND_STATES),
-      ...constructedSchemas(PATHS, SOUND_STATES, CAMPAIGN_SHAPES, schemaStates),
+      ...constructedSchemas(PATHS, SOUND_STATES, schemaStates),
+      ...constructedSchemas(PATHS, SOUND_STATES, schemaStates, CAMPAIGN_SHAPES),
     ],
   },
   resolve: resolveSchema,
@@ -3012,8 +3012,8 @@ oracleProperty({
     states: FAITHFUL_STATES,
     measured: measuredBesides(FAITHFUL_STATES),
     constructed: [
-      ...constructedSchemas(PATHS, FAITHFUL_STATES),
-      ...constructedSchemas(PATHS, FAITHFUL_STATES, CAMPAIGN_SHAPES, schemaStates),
+      ...constructedSchemas(PATHS, FAITHFUL_STATES, schemaStates),
+      ...constructedSchemas(PATHS, FAITHFUL_STATES, schemaStates, CAMPAIGN_SHAPES),
     ],
   },
   resolve: resolveSchema,
@@ -3132,10 +3132,10 @@ oracleProperty({
     states: ROUND_TRIP_STATES,
     measured: measuredBesides(ROUND_TRIP_STATES),
     constructed: [
-      ...constructedSchemas(["workflow"], ROUND_TRIP_STATES).filter(
+      ...constructedSchemas(["workflow"], ROUND_TRIP_STATES, schemaStates).filter(
         (history) => history.enters.length > 1
       ),
-      ...constructedSchemas(["workflow"], ROUND_TRIP_STATES, CAMPAIGN_SHAPES, schemaStates),
+      ...constructedSchemas(["workflow"], ROUND_TRIP_STATES, schemaStates, CAMPAIGN_SHAPES),
     ],
   },
   resolve: resolveSchema,
@@ -3342,7 +3342,7 @@ oracleProperty({
     fixedSeeds: [1],
     states: STRICT_STATES,
     measured: measuredBesides(STRICT_STATES),
-    constructed: constructedSchemas(["workflow"], STRICT_STATES),
+    constructed: constructedSchemas(["workflow"], STRICT_STATES, schemaStates),
   },
   resolve: resolveSchema,
   reached: (plan) => schemaStates(plan),
@@ -3436,8 +3436,8 @@ oracleProperty({
     states: MCP_SHAPE_STATES,
     measured: measuredBesides(MCP_SHAPE_STATES),
     constructed: [
-      ...constructedSchemas(["mcp"], MCP_SHAPE_STATES),
-      ...constructedSchemas(["mcp"], MCP_SHAPE_STATES, CAMPAIGN_SHAPES, mcpShapeStates),
+      ...constructedSchemas(["mcp"], MCP_SHAPE_STATES, mcpShapeStates),
+      ...constructedSchemas(["mcp"], MCP_SHAPE_STATES, mcpShapeStates, CAMPAIGN_SHAPES),
     ],
   },
   resolve: resolveSchema,
@@ -4620,7 +4620,7 @@ oracleProperty({
     fixedSeeds: [1],
     states: IDEMPOTENT_STATES,
     measured: measuredBesides(IDEMPOTENT_STATES),
-    constructed: constructedSchemas(PATHS, IDEMPOTENT_STATES, SHAPES.slice(0, 4)),
+    constructed: constructedSchemas(PATHS, IDEMPOTENT_STATES, schemaStates, SHAPES.slice(0, 4)),
   },
   resolve: resolveSchema,
   reached: (plan) => schemaStates(plan),
@@ -4704,7 +4704,7 @@ oracleProperty({
     fixedSeeds: [1],
     states: ["a mcp schema"],
     measured: measuredBesides(["a mcp schema"]),
-    constructed: constructedSchemas(["mcp"], ["a mcp schema"]).slice(0, 1),
+    constructed: constructedSchemas(["mcp"], ["a mcp schema"], schemaStates).slice(0, 1),
   },
   resolve: resolveSchema,
   reached: (plan) => schemaStates(plan),
@@ -4772,7 +4772,7 @@ oracleProperty({
     ).map(([name, entry, link]) => ({
       name,
       law: "link",
-      history: { constructed: constructedSchemas(["mcp"], ["a mcp schema"])[0].name },
+      history: { constructed: constructedSchemas(["mcp"], ["a mcp schema"], schemaStates)[0].name },
       corrupt: <T extends { checkpoint: string; value: unknown }>(trace: readonly T[]) =>
         trace.map((observation) => {
           const value = observation.value as Outcome<Record<string, string>>;
@@ -4784,7 +4784,7 @@ oracleProperty({
     {
       name: "the link adds a string key to the sanitized copy",
       law: "link",
-      history: { constructed: constructedSchemas(["mcp"], ["a mcp schema"])[0].name },
+      history: { constructed: constructedSchemas(["mcp"], ["a mcp schema"], schemaStates)[0].name },
       corrupt: (trace) =>
         trace.map((observation) => {
           const keys = observation.value as Record<string, string[]>;
