@@ -350,15 +350,19 @@ export async function callBridgedTool(request: {
       : { format, isError: true, parts: [{ type: "text", text: message }] };
   }
   const isError = isErrorResult(output);
-  if (format === "json") {
-    const facing = modelFacingToolOutput(name, { type: "json", value: output }) as {
-      value: unknown;
-    };
-    return { format, isError, value: facing.value };
-  }
+  // JSON too is what the model would see: an MCP App's structuredContent is for its view only.
   const modelOutput = await modelOutputOf(tool, toolCallId, input, output);
   const facing = modelFacingToolOutput(name, modelOutput) as SdkModelOutput;
-  return outputParts(facing, isError);
+  return format === "json" ? jsonAnswer(facing, isError) : outputParts(facing, isError);
+}
+
+function isFailedOutput(output: SdkModelOutput): boolean {
+  return output.type !== "text" && output.type !== "json" && output.type !== "content";
+}
+
+function jsonAnswer(output: SdkModelOutput, isError: boolean): BridgedToolCallAnswer {
+  const value = output.type === "execution-denied" ? { denied: outputText(output) } : output.value;
+  return { format: "json", isError: isError || isFailedOutput(output), value };
 }
 
 type SdkModelOutput =
@@ -422,10 +426,9 @@ function outputParts(output: SdkModelOutput, isError: boolean): BridgedToolCallA
   if (output.type === "content") {
     return { format: "text", isError, parts: output.value.map(contentPart) };
   }
-  const failed = output.type !== "text" && output.type !== "json";
   return {
     format: "text",
-    isError: isError || failed,
+    isError: isError || isFailedOutput(output),
     parts: [{ type: "text", text: outputText(output) }],
   };
 }

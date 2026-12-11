@@ -341,7 +341,7 @@ describe("xum tool", () => {
     expect(await xum(["retitle", "--task-id", "t1"])).toMatchObject({ code: 0, stderr: "" });
   });
 
-  test("media parts are saved to files and their paths printed; --output json prints the whole result", async () => {
+  test("media parts are saved to files and their paths printed; --output json prints what the model sees", async () => {
     const run = await xum(["fixture_snapshot"]);
     expect(run.code).toBe(0);
     const saved = /\[image\/png saved to (.+)\]/.exec(run.stdout)?.[1];
@@ -350,10 +350,9 @@ describe("xum tool", () => {
     const bytes = await fs.readFile(saved ?? "");
     expect(bytes.subarray(1, 4).toString()).toBe("PNG");
 
+    // The model gets the content parts; structuredContent is for an MCP App's view.
     const json = await xum(["fixture_search", "--query", "q", "--output", "json"]);
-    expect(JSON.parse(json.stdout)).toMatchObject({
-      structuredContent: { received: { query: "q" } },
-    });
+    expect(JSON.parse(json.stdout)).toEqual([{ type: "text", text: 'search got {"query":"q"}' }]);
   });
 
   test("usage errors exit 2: an unknown tool, an unknown flag, a bad --json", async () => {

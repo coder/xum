@@ -406,7 +406,7 @@ export function toolHelpText(description: BridgedToolDescription): string {
     ...(jsonOnly.length > 0 ? [`  Set through --json only: ${jsonOnly.join(", ")}.`] : []),
     "",
     "  --json <object|-|@file>  The whole input as one JSON object: inline text, - for stdin, @path for a file. Flags override its top-level fields.",
-    "  --output json  Print the whole result as JSON instead of the text the model sees.",
+    "  --output json  Print the result the model sees as JSON instead of text.",
     "",
     "Exit status: 0 done; 1 the tool failed (its error is on stderr); 2 the input is wrong (the message names the field).",
   ];
