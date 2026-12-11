@@ -159,14 +159,22 @@ const HISTORY_WRITE_LOCK_TIMEOUT_MS = 10_000;
 const HISTORY_SEQUENCE_FLOOR_MAX_BYTES = 256;
 
 /**
- * The floor file's `next`; malformed, negative, fractional and unsafe values read as 0
- * (self-healing): allocation counts only safe sequences (isSafeNonNegativeInteger).
+ * The `next` a removal of the row at Number.MAX_SAFE_INTEGER writes: every safe sequence is taken.
+ * The floor file counts it although it is no safe integer (Decision by Thomas Kosiewski, GitHub
+ * ThomasK33, 2026-12-11, Option B), so a restarted service refuses what the live one refuses.
+ */
+const HISTORY_SEQUENCE_FLOOR_EXHAUSTED = Number.MAX_SAFE_INTEGER + 1;
+
+/**
+ * The floor file's `next`; malformed, negative, fractional and other unsafe values read as 0
+ * (self-healing): allocation counts only safe sequences (isSafeNonNegativeInteger), and the floor
+ * that holds them all (HISTORY_SEQUENCE_FLOOR_EXHAUSTED).
  */
 function parseHistorySequenceFloor(text: string): number {
   try {
     const parsed: unknown = JSON.parse(text);
     const next = isPlainObject(parsed) ? parsed.next : undefined;
-    return isSafeNonNegativeInteger(next) ? next : 0;
+    return isSafeNonNegativeInteger(next) || next === HISTORY_SEQUENCE_FLOOR_EXHAUSTED ? next : 0;
   } catch {
     return 0;
   }
