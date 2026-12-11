@@ -18,6 +18,7 @@ import * as path from "node:path";
 import type { LanguageModelV3Prompt, LanguageModelV3StreamPart } from "@ai-sdk/provider";
 import type { Tool } from "ai";
 import { MockLanguageModelV3, simulateReadableStream } from "ai/test";
+import { StdioClientTransport } from "@modelcontextprotocol/client/stdio";
 
 import { applyWorkspaceChatEventToAggregator } from "@/browser/utils/messages/applyWorkspaceChatEventToAggregator";
 import { findOpenAskUserQuestions } from "@/browser/utils/messages/openAskUserQuestions";
@@ -26,12 +27,14 @@ import { getToolComponent } from "@/browser/features/Tools/Shared/getToolCompone
 import { GenericToolCall } from "@/browser/features/Tools/GenericToolCall";
 import type { WorkspaceChatMessage } from "@/common/orpc/types";
 import { createMuxMessage, type DisplayedMessage, type MuxMessage } from "@/common/types/message";
-import type { BridgeCallRecord } from "@/common/types/stream";
+import type { BridgeCallRecord, StreamEndEvent } from "@/common/types/stream";
 import { bashInput } from "@/common/utils/tools/bashInput";
 import {
   bridgeCallsByBashCall,
+  NO_BRIDGED_CALLS,
   type BridgedCallsByBashCall,
 } from "@/common/utils/tools/bridgeCalls";
+import type { ToolPolicy } from "@/common/utils/tools/toolPolicy";
 import { getToolsForModel, type ToolConfiguration } from "@/common/utils/tools/tools";
 import { LocalRuntime } from "@/node/runtime/LocalRuntime";
 import { extractLoadedSkillSnapshotsFromMessages } from "@/node/services/agentSkills/loadedSkillSnapshots";
@@ -39,6 +42,8 @@ import { BackgroundProcessManager } from "@/node/services/backgroundProcessManag
 import { hasUnconsumedNewContextRequest } from "@/node/services/contextWindowRollover";
 import { HistoryService } from "@/node/services/historyService";
 import { InitStateManager } from "@/node/services/initStateManager";
+import { createMCPClient, type MCPClientHandle } from "@/node/services/mcpClient";
+import { wrapMCPTools } from "@/node/services/mcpServerManager";
 import { nodeSessionLocks } from "@/node/services/sessionLocks/nodeSessionLocks";
 import { createStreamManagerForTests } from "@/node/services/streamManager.testHarness";
 import { Config } from "@/node/config";
@@ -46,19 +51,45 @@ import { buildSessionFiles } from "@/node/services/sessionFiles/buildSessionFile
 import { SessionFilesNode } from "@/node/services/sessionFiles/nodeSessionFiles";
 import { buildSessionLocks } from "@/node/services/sessionLocks/buildSessionLocks.testHarness";
 import { SessionLocksNode } from "@/node/services/sessionLocks/nodeSessionLocks";
-import { splitBashOnlyTools } from "@/node/services/toolMode";
+import { findLatestAgentReportOutcomeInParts, reportPartsOf } from "@/node/services/agentReportParts";
+import { silentContinuationGoalAction } from "@/node/services/goalSilentContinuation";
+import { hasNoInteractiveUser, splitBashOnlyTools } from "@/node/services/toolMode";
+import { createsTask } from "@/node/services/tools/session_history";
 import { withExecutionScope } from "@/node/services/tools/withExecutionScope";
 import { assemblePromptPayload } from "@/node/services/turnContextAssembler";
+import { bridgeCallLiveEvent } from "@/node/services/xumToolBridge/bridgeCallLive";
 import { readBridgeCalls } from "@/node/services/xumToolBridge/bridgeCallLog";
 import { XumToolBridgeService } from "@/node/services/xumToolBridge/xumToolBridgeService";
+
+/** The MCP fixture server's echo tool (tests/fixtures/mcp/bridge-tools-server.ts). */
+export const MCP_TOOL = "fixture_match";
 
 // ---------------------------------------------------------------------------------------------
 // The plan: what the model does, turn by turn. Flat and bash-only read the same plan.
 // ---------------------------------------------------------------------------------------------
 
 /** The tools a session calls; each is reached through `xum tool` in bash-only. */
-export const SESSION_TOOLS = ["todo_write", "ask_user_question", "agent_skill_read"] as const;
+export const SESSION_TOOLS = [
+  "todo_write",
+  "ask_user_question",
+  "agent_skill_read",
+  "attach_file",
+  "new_context",
+  "notify",
+  "agent_report",
+  "set_goal",
+  "complete_goal",
+  "task",
+  MCP_TOOL,
+] as const;
 export type SessionTool = (typeof SESSION_TOOLS)[number];
+
+/**
+ * Calls that act through their bash call's own result (bashResultCalls.ts): the bridge refuses
+ * them once that result went to the model (FOREGROUND_ONLY_TOOLS), so a plan makes them only
+ * from a foreground step.
+ */
+export const FOREGROUND_ONLY: ReadonlySet<SessionTool> = new Set(["attach_file", "new_context"]);
 
 /** One tool call of the session, numbered across the whole session. */
 export interface PlannedCall {
@@ -83,6 +114,8 @@ export interface PlannedStep {
 
 export type TurnTrigger =
   | { kind: "user"; text: string }
+  /** An automatic goal turn: a silent finish decides the goal (silentContinuationGoalAction). */
+  | { kind: "goal-continuation" }
   /** The user answers the session's ask_user_question call `ordinal`. */
   | { kind: "answer"; ordinal: number; answer: string };
 
@@ -93,6 +126,11 @@ export interface PlannedTurn {
 }
 
 export interface SessionPlan {
+  /**
+   * A headless session (`xum run`, `xum workflow`, `xum acp`): its tool policy disables
+   * ask_user_question, so it asks nothing.
+   */
+  headless: boolean;
   turns: PlannedTurn[];
   /** A compaction boundary before this turn, or null. */
   compactBefore: number | null;
@@ -123,17 +161,26 @@ export interface ConsumerState {
   calls: CallView[];
   bashCards: BashCardView[];
   todos: unknown[];
-  openQuestions: Array<{ call: string; questions: string[] }>;
+  openQuestions: { call: string; questions: string[] }[];
   loadedSkills: string[];
   backendLoadedSkills: string[];
   newContextRequested: boolean;
   /** The media parts each model request carried, per request of the session. */
   requestMedia: string[][];
+  /** The report TaskService reads from the session's last assistant message. */
+  agentReport: unknown;
+  /** The task ids the session's calls created, as session_history finds their creating row. */
+  createdTasks: string[];
+  goal: unknown;
+  /** What each goal continuation turn's silent finish did to the goal, in turn order. */
+  goalActions: string[];
+  /** The browser notifications the live aggregator showed. */
+  notifications: string[];
 }
 
 export interface ModeRun {
   mode: Mode;
-  checkpoints: Array<{ checkpoint: string; state: ConsumerState }>;
+  checkpoints: { checkpoint: string; state: ConsumerState }[];
   errors: string[];
 }
 
@@ -155,7 +202,59 @@ async function writeSkills(xumHome: string): Promise<void> {
 }
 
 const REPO_ROOT = path.resolve(new URL("../..", import.meta.url).pathname);
+
+export const ATTACHMENT = "shot.png";
+const ONE_PIXEL_PNG =
+  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==";
+
+/** The task ids a task call creates: one per call, named by the prompt's work item. */
+export const taskIdOf = (prompt: string) => `task-${prompt.replaceAll(/[^a-z0-9]+/gi, "-")}`;
+
+/**
+ * TaskService as the task tool calls it: each create reports at once. Both runs get the same
+ * fake, so a child's report is the same text in both.
+ */
+function fakeTaskService() {
+  return {
+    create: (args: { prompt: string; title?: string }) =>
+      Promise.resolve({
+        success: true as const,
+        data: { taskId: taskIdOf(args.prompt), kind: "agent", status: "running" },
+      }),
+    waitForAgentReport: (taskId: string) =>
+      Promise.resolve({ reportMarkdown: `Report of ${taskId}.`, title: `Done ${taskId}` }),
+    getAgentTaskStatus: () => "reported",
+    markBackgroundWorkNotifyOnTerminal: () => undefined,
+    // agent_report's progress delivery to the parent: no consumer reads it here.
+    reportAgentProgress: () => Promise.resolve(),
+    stopDescendantAgentTask: () => Promise.resolve({ success: true as const, data: undefined }),
+  };
+}
+
+/** WorkspaceGoalService as set_goal and complete_goal call it: one goal, kept in memory. */
+function fakeGoalService() {
+  let goal: Record<string, unknown> | null = null;
+  return {
+    current: () => goal,
+    getGoal: () => Promise.resolve(goal),
+    setGoal: (params: Record<string, unknown>) => {
+      goal =
+        params.status === "complete" && goal !== null
+          ? { ...goal, status: "complete", completionSummary: params.completionSummary }
+          : {
+              goalId: `goal-${String(params.objective)}`,
+              objective: params.objective,
+              status: params.status,
+              budgetCents: params.budgetCents ?? null,
+              turnCap: params.turnCap ?? null,
+            };
+      return Promise.resolve({ success: true as const, data: goal });
+    },
+  };
+}
+
 const WORKSPACE_ID = "parity-ws";
+const MCP_FIXTURE = path.join(REPO_ROOT, "tests/fixtures/mcp/bridge-tools-server.ts");
 const MODEL_STRING = "anthropic:claude-opus-5-5";
 const SYSTEM = "You are a test agent.";
 
@@ -188,7 +287,7 @@ function stepToolCalls(
   turn: number,
   stepIndex: number,
   step: PlannedStep
-): Array<{ toolCallId: string; toolName: string; input: unknown }> {
+): { toolCallId: string; toolName: string; input: unknown }[] {
   const bashId = bashCallId(turn, stepIndex);
   if (mode === "bashOnly") {
     return [
@@ -227,7 +326,7 @@ function streamOf(chunks: LanguageModelV3StreamPart[]) {
 }
 
 function toolStepChunks(
-  calls: Array<{ toolCallId: string; toolName: string; input: unknown }>
+  calls: { toolCallId: string; toolName: string; input: unknown }[]
 ): LanguageModelV3StreamPart[] {
   return [
     { type: "stream-start", warnings: [] },
@@ -276,7 +375,14 @@ function promptMedia(prompt: LanguageModelV3Prompt): string[] {
 export interface DriverFaults {
   /** Drop the side-log rows of this tool after each turn (a bridge that does not log them). */
   dropSideLogTool?: string;
+  /** Find created tasks without the side log (a consumer of `task` rows only). */
+  tasksWithoutSideLog?: boolean;
+  /** Decide bash-only silent goal finishes with an interactive policy despite a headless session. */
+  bashOnlyGoalPolicyInteractive?: boolean;
 }
+
+/** The tool policy of a headless session (src/cli/run.ts, src/node/acp/agent.ts). */
+const HEADLESS_POLICY: ToolPolicy = [{ regex_match: "ask_user_question", action: "disable" }];
 
 interface Session {
   mode: Mode;
@@ -292,6 +398,11 @@ interface Session {
   requestMedia: string[][];
   errors: string[];
   faults: DriverFaults;
+  tasks: ReturnType<typeof fakeTaskService>;
+  goals: ReturnType<typeof fakeGoalService>;
+  mcp: MCPClientHandle;
+  notifications: string[];
+  goalActions: string[];
 }
 
 async function openSession(mode: Mode, faults: DriverFaults): Promise<Session> {
@@ -300,6 +411,7 @@ async function openSession(mode: Mode, faults: DriverFaults): Promise<Session> {
   const cwd = path.join(root, "project");
   await fs.mkdir(cwd, { recursive: true });
   await writeSkills(path.join(root, "home"));
+  await fs.writeFile(path.join(cwd, ATTACHMENT), Buffer.from(ONE_PIXEL_PNG, "base64"));
   const sessionDir = path.join(config.sessionsDir, WORKSPACE_ID);
   await fs.mkdir(sessionDir, { recursive: true });
   const bridge =
@@ -331,6 +443,13 @@ async function openSession(mode: Mode, faults: DriverFaults): Promise<Session> {
     requestMedia: [],
     errors: [],
     faults,
+    tasks: fakeTaskService(),
+    goals: fakeGoalService(),
+    mcp: await createMCPClient({
+      transport: new StdioClientTransport({ command: "bun", args: [MCP_FIXTURE], stderr: "pipe" }),
+    }),
+    notifications: [],
+    goalActions: [],
   };
 }
 
@@ -344,6 +463,7 @@ function openHistory(config: Config): HistoryService {
 }
 
 async function closeSession(session: Session): Promise<void> {
+  await session.mcp.close();
   await session.backgroundProcesses.terminateAll();
   await session.bridge?.stop();
   await fs.rm(session.root, { recursive: true, force: true });
@@ -351,6 +471,7 @@ async function closeSession(session: Session): Promise<void> {
 
 function toolConfig(session: Session, tempDir: string, queued: () => boolean): ToolConfiguration {
   const runtime = new LocalRuntime(session.cwd);
+  // The fakes stand in for services whose state no consumer of this oracle reads.
   return {
     cwd: session.cwd,
     runtime,
@@ -363,7 +484,15 @@ function toolConfig(session: Session, tempDir: string, queued: () => boolean): T
     hasQueuedMessages: queued,
     xumScope: { type: "global", xumHome: path.join(session.root, "home") },
     trusted: true,
-  };
+    experiments: { tokenBudget: true },
+    enableAgentReport: true,
+    desktopNotifications: { show: () => Promise.resolve({ success: false }) },
+    taskService: session.tasks,
+    workspaceTurnManager: {},
+    goalService: session.goals,
+    goalToolContext: { agentId: "exec" },
+    historyService: session.history,
+  } as unknown as ToolConfiguration;
 }
 
 async function appendRow(session: Session, message: MuxMessage): Promise<void> {
@@ -400,12 +529,16 @@ async function backgroundSettled(session: Session): Promise<void> {
 }
 
 function triggerRow(
-  session: Session,
   turn: number,
   trigger: TurnTrigger,
   calls: CallIds
 ): MuxMessage {
   if (trigger.kind === "user") return createMuxMessage(`user-${turn}`, "user", trigger.text);
+  if (trigger.kind === "goal-continuation") {
+    return createMuxMessage(`user-${turn}`, "user", "Continue toward the goal.", {
+      synthetic: true,
+    });
+  }
   const toolCallId = calls.idOf(trigger.ordinal);
   return createMuxMessage(`user-${turn}`, "user", `The user answered: ${trigger.answer}`, {
     muxMetadata: {
@@ -459,7 +592,7 @@ async function runTurn(session: Session, plan: SessionPlan, turnIndex: number): 
   const records = session.mode === "bashOnly" ? await readBridgeCalls(session.sessionDir) : [];
   await appendRow(
     session,
-    triggerRow(session, turnIndex, turn.trigger, callIds(plan, session.mode, records))
+    triggerRow(turnIndex, turn.trigger, callIds(plan, session.mode, records))
   );
 
   let queued = false;
@@ -470,26 +603,27 @@ async function runTurn(session: Session, plan: SessionPlan, turnIndex: number): 
     workspaceId: WORKSPACE_ID,
     messageId,
     agentId: "exec",
-    // As turnRequestBuilder does: live only while the bash call runs in this turn's stream.
-    emitBridgeCall: (call) => {
-      const stream = streamManager.getStreamInfo(WORKSPACE_ID);
-      if (
-        stream?.messageId !== messageId ||
-        stream.toolCompletionTimestamps.has(call.parentToolCallId)
-      )
-        return;
-      session.live.handleBridgeCall({ type: "bridge-call", workspaceId: WORKSPACE_ID, call });
-    },
+    // As turnRequestBuilder does: every side-log append goes out live.
+    emitBridgeCall: (call) => session.live.handleBridgeCall(bridgeCallLiveEvent(WORKSPACE_ID, call)),
   });
   if (turnBridge) config.xumToolBridge = turnBridge.bash;
+  const mcpTools = Object.fromEntries(
+    Object.entries(wrapMCPTools(await session.mcp.tools())).map(([name, tool]) => [
+      `fixture_${name}`,
+      tool,
+    ])
+  );
   const all = await getToolsForModel(
     MODEL_STRING,
     config,
     WORKSPACE_ID,
-    new InitStateManager(session.config)
+    new InitStateManager(session.config),
+    undefined,
+    mcpTools
   );
   const kit: Record<string, Tool> = { bash: all.bash };
   for (const name of SESSION_TOOLS) kit[name] = all[name];
+  if (plan.headless) delete kit.ask_user_question;
   const split = splitBashOnlyTools(session.mode === "bashOnly" ? "bashOnly" : "flat", kit, {
     switchableAgents: undefined,
     effectiveToolPolicy: undefined,
@@ -520,8 +654,10 @@ async function runTurn(session: Session, plan: SessionPlan, turnIndex: number): 
   });
   session.nextSequence += 1;
 
+  let streamEnd: StreamEndEvent | undefined;
   const streamManager = createStreamManagerForTests(session.history, {
     eventSink: (event) => {
+      if (event.type === "stream-end") streamEnd = event as unknown as StreamEndEvent;
       applyWorkspaceChatEventToAggregator(session.live, event as unknown as WorkspaceChatMessage);
     },
   });
@@ -563,6 +699,18 @@ async function runTurn(session: Session, plan: SessionPlan, turnIndex: number): 
   if (completion.status !== "completed")
     session.errors.push(`turn ${turnIndex}: ${completion.status}`);
   await backgroundSettled(session);
+  if (turn.trigger.kind === "goal-continuation" && streamEnd !== undefined) {
+    // As AgentSession decides at a goal continuation's stream end, with the session's policy.
+    const interactive =
+      !plan.headless ||
+      (session.mode === "bashOnly" && session.faults.bashOnlyGoalPolicyInteractive === true);
+    session.goalActions.push(
+      silentContinuationGoalAction(
+        streamEnd,
+        hasNoInteractiveUser(false, interactive ? undefined : HEADLESS_POLICY)
+      )
+    );
+  }
   if (session.faults.dropSideLogTool !== undefined)
     await dropSideLogRows(session, session.faults.dropSideLogTool);
 }
@@ -605,13 +753,14 @@ function cardKind(toolName: string, args: unknown, result: unknown): string {
   return component === GenericToolCall ? "generic" : toolName;
 }
 
-function readConsumers(
+async function readConsumers(
+  session: Session,
+  plan: SessionPlan,
   aggregator: StreamingMessageAggregator,
   messages: MuxMessage[],
   bridged: BridgedCallsByBashCall,
-  ids: CallIds,
-  requestMedia: string[][]
-): ConsumerState {
+  ids: CallIds
+): Promise<ConsumerState> {
   const displayed = aggregator.getDisplayedMessages();
   const calls: CallView[] = [];
   const bashCards: BashCardView[] = [];
@@ -645,7 +794,7 @@ function readConsumers(
     todos: aggregator.getCurrentTodos(),
     openQuestions: findOpenAskUserQuestions(WORKSPACE_ID, displayed).map((row) => ({
       call: ids.callOf(row.toolCallId),
-      questions: ((row.args as { questions?: Array<{ question: string }> }).questions ?? []).map(
+      questions: ((row.args as { questions?: { question: string }[] }).questions ?? []).map(
         (question) => question.question
       ),
     })),
@@ -654,19 +803,53 @@ function readConsumers(
       (snapshot) => snapshot.name
     ),
     newContextRequested: hasUnconsumedNewContextRequest(messages),
-    requestMedia,
+    requestMedia: [...session.requestMedia],
+    agentReport: await agentReportOf(messages, bridged),
+    createdTasks: plannedTaskIds(plan).filter((taskId) =>
+      messages.some((message) =>
+        createsTask(message, taskId, session.faults.tasksWithoutSideLog ? NO_BRIDGED_CALLS : bridged)
+      )
+    ),
+    goal: session.goals.current(),
+    goalActions: [...session.goalActions],
+    notifications: [...session.notifications],
   };
+}
+
+/** The report TaskService takes from the last assistant message's agent_report calls. */
+async function agentReportOf(
+  messages: readonly MuxMessage[],
+  bridged: BridgedCallsByBashCall
+): Promise<unknown> {
+  const last = messages.findLast((message) => message.role === "assistant");
+  if (last === undefined) return null;
+  const parts = await reportPartsOf(
+    { messageId: last.id, parts: last.parts, toolMode: last.metadata?.toolMode },
+    () => Promise.resolve(bridged)
+  );
+  return findLatestAgentReportOutcomeInParts(parts);
+}
+
+function plannedTaskIds(plan: SessionPlan): string[] {
+  return plan.turns.flatMap((turn) =>
+    turn.steps.flatMap((step) =>
+      step.calls.flatMap((call) =>
+        call.tool === "task" ? [taskIdOf(String(call.input.prompt))] : []
+      )
+    )
+  );
 }
 
 async function liveCheckpoint(session: Session, plan: SessionPlan): Promise<ConsumerState> {
   const messages = await readHistory(session.history);
   const records = session.mode === "bashOnly" ? await readBridgeCalls(session.sessionDir) : [];
   return readConsumers(
+    session,
+    plan,
     session.live,
     messages,
     bridgeCallsByBashCall(records),
-    callIds(plan, session.mode, records),
-    [...session.requestMedia]
+    callIds(plan, session.mode, records)
   );
 }
 
@@ -681,12 +864,41 @@ async function reloadCheckpoint(session: Session, plan: SessionPlan): Promise<Co
   aggregator.loadHistoricalMessages(messages, false, { mode: "replace" });
   aggregator.pruneBridgeCalls();
   return readConsumers(
+    session,
+    plan,
     aggregator,
     messages,
     bridgeCallsByBashCall(records),
-    callIds(plan, session.mode, records),
-    [...session.requestMedia]
+    callIds(plan, session.mode, records)
   );
+}
+
+/**
+ * The browser the aggregator notifies through: a Notification that records each title. Both modes
+ * run with it, so the live aggregator's notify results show the same way.
+ */
+function installBrowser(notifications: string[]): () => void {
+  const holder = globalThis as { window?: unknown };
+  const previous = holder.window;
+  class RecordingNotification {
+    static permission = "granted";
+    static requestPermission = () => Promise.resolve("granted");
+    onclick: (() => void) | null = null;
+    constructor(title: string) {
+      notifications.push(title);
+    }
+  }
+  holder.window = {
+    Notification: RecordingNotification,
+    focus: () => undefined,
+    dispatchEvent: () => true,
+    addEventListener: () => undefined,
+    removeEventListener: () => undefined,
+  };
+  return () => {
+    if (previous === undefined) delete holder.window;
+    else holder.window = previous;
+  };
 }
 
 export async function runMode(
@@ -696,6 +908,7 @@ export async function runMode(
 ): Promise<ModeRun> {
   const session = await openSession(mode, faults);
   const checkpoints: ModeRun["checkpoints"] = [];
+  const restoreBrowser = installBrowser(session.notifications);
   try {
     for (let turnIndex = 0; turnIndex < plan.turns.length; turnIndex += 1) {
       if (plan.compactBefore === turnIndex) await appendCompactionBoundary(session, 1);
@@ -709,6 +922,7 @@ export async function runMode(
   } catch (error) {
     session.errors.push(error instanceof Error ? `${error.name}: ${error.message}` : String(error));
   } finally {
+    restoreBrowser();
     await closeSession(session);
   }
   return { mode, checkpoints, errors: session.errors };

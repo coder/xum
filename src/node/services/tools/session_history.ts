@@ -43,7 +43,7 @@ export type SessionHistoryResult = z.infer<typeof TOOL_DEFINITIONS.session_histo
  * task_await) or free text do not count. Persisted JSON is validated here and traversal depth is
  * bounded so one corrupt row cannot take the feature down.
  */
-function createsTask(
+export function createsTask(
   message: MuxMessage,
   taskId: string,
   bridged: BridgedCallsByBashCall
