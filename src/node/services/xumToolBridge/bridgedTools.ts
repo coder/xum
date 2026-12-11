@@ -124,7 +124,7 @@ export function bridgedToolDescription(tool: Tool): string {
 const BLOCKING_NOTES: Partial<Record<string, string>> = {
   task: "Through `xum tool` it blocks until every report: it prints `task_id: <id>` and the report for each task, and exits 1 when a task fails. Killing the command stops its tasks.",
   task_send_message:
-    "Through `xum tool`, a message to your own descendant blocks until that child's next report and prints it as `task_id: <id>` and the report; to anyone else it prints the delivery at once. Killing the command stops the child.",
+    "Through `xum tool`, a message to your own descendant blocks until that child's next report and prints it as `task_id: <id>` and the report; to anyone else it prints the delivery at once. Messages sent while the child runs one turn all join that turn, and each prints that turn's final reply. Killing the command stops the child.",
   workflow_run:
     "Through `xum tool` it blocks until the run ends: it prints `run_id`, `status` and the result, and exits 1 unless the run completed. Killing the command interrupts the run.",
 };

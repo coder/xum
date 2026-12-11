@@ -109,19 +109,19 @@ async function waitForBridgedAnswer(params: {
   workspaceId: string;
   taskId: string;
   turn: OwnedTurn | null;
-  hold: ReturnType<TaskService["holdNextAgentReport"]>;
+  /** The held next report; its caller releases the hold. */
+  report: ReturnType<TaskService["holdNextAgentReport"]>["report"];
   abortSignal: AbortSignal | undefined;
 }): Promise<unknown> {
-  const { config, workspaceId, taskId, turn, hold } = params;
+  const { config, workspaceId, taskId, turn } = params;
   const taskService = requireTaskService(config, "task_send_message");
   await params.bridged.started({ kind: "tasks", taskIds: [taskId] });
   const turnWait = turn != null ? waitForOwnedTurn(config, workspaceId, turn) : null;
   // A turn answers alone: a report that landed between the hold and the send answers the
   // previous message, not this one.
-  const answer = turnWait != null ? turnWait.result : hold.report;
+  const answer = turnWait != null ? turnWait.result : params.report;
   const settle = async () => {
     await turnWait?.consumeWake();
-    hold.release();
   };
   const stop = async () => {
     await taskService.stopDescendantAgentTask(workspaceId, taskId).catch(() => undefined);
@@ -175,27 +175,29 @@ async function sendBridged(params: {
     return { kind: "sent", result: await params.send() };
   }
   const held = await holdBridgedAnswer(taskService, workspaceId, taskId);
-  const result = await params.send().catch((error: unknown) => {
+  // Every exit releases the hold (a second release does nothing): one left in place would take
+  // the child's next report from the parent for good.
+  try {
+    const result = await params.send();
+    if (!result.success || result.data.relation !== "target_descendant") {
+      return { kind: "sent", result };
+    }
+    const value = await waitForBridgedAnswer({
+      bridged: params.bridged,
+      config,
+      workspaceId,
+      taskId,
+      turn: await answeringTurn(taskService, workspaceId, taskId, {
+        executionTaskId: result.data.executionTaskId,
+        before: held.liveTurn,
+      }),
+      report: held.hold.report,
+      abortSignal: params.abortSignal,
+    });
+    return { kind: "answered", value };
+  } finally {
     held.hold.release();
-    throw error;
-  });
-  if (!result.success || result.data.relation !== "target_descendant") {
-    held.hold.release();
-    return { kind: "sent", result };
   }
-  const value = await waitForBridgedAnswer({
-    bridged: params.bridged,
-    config,
-    workspaceId,
-    taskId,
-    turn: await answeringTurn(taskService, workspaceId, taskId, {
-      executionTaskId: result.data.executionTaskId,
-      before: held.liveTurn,
-    }),
-    hold: held.hold,
-    abortSignal: params.abortSignal,
-  });
-  return { kind: "answered", value };
 }
 
 /**

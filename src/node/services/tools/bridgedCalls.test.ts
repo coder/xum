@@ -310,6 +310,8 @@ describe("bridged task_send_message", () => {
     liveTurn?: { ownerWorkspaceId: string; handleId: string };
     /** The turn the child runs once the send went out, when it differs from the one before. */
     liveTurnAfterSend?: { ownerWorkspaceId: string; handleId: string };
+    /** The snapshot after the send fails, e.g. on an unreadable config. */
+    snapshotFailsAfterSend?: boolean;
     /** The relation the send found, when it differs from the one checked before it. */
     relation?: "target_ancestor";
     sendThrows?: boolean;
@@ -353,6 +355,9 @@ describe("bridged task_send_message", () => {
       getDescendantAgentTaskExecutionSnapshot: () => {
         const sent = order.includes("send");
         order.push("snapshot");
+        if (sent && params.snapshotFailsAfterSend === true) {
+          return Promise.reject(new Error("config read failed"));
+        }
         const live = sent ? (params.liveTurnAfterSend ?? params.liveTurn) : params.liveTurn;
         return Promise.resolve(
           live != null
@@ -485,6 +490,17 @@ describe("bridged task_send_message", () => {
 
     expect(await call).toEqual({ status: "reported", taskId: "child-1", reportMarkdown: "THREE" });
     expect(waitForWorkspaceTurn.mock.calls[0]?.[0]).toBe("wst_other");
+  });
+
+  // A hold left in place would take the child's next report from the parent for good.
+  it("releases the hold when the snapshot after the send fails", async () => {
+    const { tool, released } = setup({ descendant: true, snapshotFailsAfterSend: true });
+    const { options } = bridgedOptions();
+
+    await expect(tool.execute({ task_id: "child-1", message: "go on" }, options)).rejects.toThrow(
+      "config read failed"
+    );
+    expect(released).toEqual(["hold"]);
   });
 
   it("into a turn the descendant already runs, returns that turn's result", async () => {
