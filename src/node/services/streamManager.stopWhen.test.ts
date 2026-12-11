@@ -1,5 +1,5 @@
 import { describe, test, expect, afterEach, mock } from "bun:test";
-import type { BridgeCallRecord } from "@/common/types/stream";
+import type { EndedBridgeCallRecord } from "@/common/types/stream";
 import type { StreamStopCause } from "@/common/types/streamStopCause";
 import { MuxMessageSchema } from "@/common/orpc/schemas/message";
 import { StreamEndEventSchema } from "@/common/orpc/schemas/stream";
@@ -405,7 +405,7 @@ describe("StreamManager - stopWhen configuration", () => {
         ],
       });
     const ran = { success: true, output: "", exitCode: 0, wall_duration_ms: 1 } as const;
-    const newContext: BridgeCallRecord = {
+    const newContext: EndedBridgeCallRecord = {
       callId: "xumtool-1",
       messageId: "m",
       parentToolCallId: "bash-1",

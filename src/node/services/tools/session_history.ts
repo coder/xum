@@ -43,7 +43,7 @@ export type SessionHistoryResult = z.infer<typeof TOOL_DEFINITIONS.session_histo
  * task_await) or free text do not count. Persisted JSON is validated here and traversal depth is
  * bounded so one corrupt row cannot take the feature down.
  */
-function createsTask(
+export function createsTask(
   message: MuxMessage,
   taskId: string,
   bridged: BridgedCallsByBashCall
@@ -76,17 +76,16 @@ function createsTask(
   );
 }
 
-/** A tool part, then (for a bash part) the `xum tool` calls its bash call made. */
+/**
+ * A tool part, then (for a bash part) the `xum tool` calls its bash call made. A corrupt part's
+ * id never equals a bash call's, so it gets none.
+ */
 function withBridgedCalls(
   part: Record<string, unknown>,
   messageId: string,
   bridged: BridgedCallsByBashCall
 ): Array<Record<string, unknown>> {
-  if (typeof part.toolName !== "string" || typeof part.toolCallId !== "string") return [part];
-  const calls = bridgedCallsOfPart(bridged, messageId, {
-    toolName: part.toolName,
-    toolCallId: part.toolCallId,
-  });
+  const calls = bridgedCallsOfPart(bridged, messageId, { toolCallId: String(part.toolCallId) });
   return [part, ...calls];
 }
 

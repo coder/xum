@@ -29,7 +29,7 @@ import { tool, type Tool } from "ai";
 import { z } from "zod";
 
 import { createMuxMessage, type MuxMessage } from "@/common/types/message";
-import type { BridgeCallRecord } from "@/common/types/stream";
+import type { EndedBridgeCallRecord } from "@/common/types/stream";
 import type { ToolSearchStreamState } from "@/common/utils/tools/toolCatalog";
 import { attachModelOnlyToolNotifications } from "@/common/utils/tools/internalToolResultFields";
 import { createRuntime } from "@/node/runtime/runtimeFactory";
@@ -726,7 +726,7 @@ describe("prompt-cache prefix: next turn vs the previous turn's last step", () =
   // its attach_file calls, which the step's extraction moves after the result as for attach_file,
   // and its new_context request in ui_only, which no request sends (bashResultCalls.ts).
   test("a bash result carrying its bridged attach_file and new_context keeps the prefix", async () => {
-    const ended = (toolName: string, output: unknown): BridgeCallRecord => ({
+    const ended = (toolName: string, output: unknown): EndedBridgeCallRecord => ({
       callId: `xumtool-${toolName}`,
       messageId: "assistant-1",
       parentToolCallId: "call-1",

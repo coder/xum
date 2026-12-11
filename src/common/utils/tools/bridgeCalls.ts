@@ -7,7 +7,7 @@
  */
 import type { NestedToolCall } from "@/common/orpc/schemas/message";
 import type { BridgeCallRecord } from "@/common/types/stream";
-import { isDynamicToolPart } from "@/common/types/toolParts";
+import type { NewContextUiOnlyPayload } from "@/common/types/tools";
 import { isPlainObject } from "@/common/utils/isPlainObject";
 import {
   getToolOutputUiOnly,
@@ -26,22 +26,45 @@ export function isBridgeCallId(toolCallId: string): boolean {
   return toolCallId.startsWith(BRIDGE_CALL_ID_PREFIX);
 }
 
-/** The bridged call as a nested call: the input and result the tool's own row would hold. */
+/**
+ * The bridged call as a nested call: the input and result the tool's own row would hold. It
+ * carries no `failed` flag: its card derives failure from the result, by the rule a flat card
+ * uses (isFailedToolOutput). The record's `ok` is the CLI's exit signal, and it is false for an
+ * MCP error result too, which a flat card shows as completed; a call that threw, or whose result
+ * could not be saved, ends with an `{ error }` result, which both show as failed.
+ */
 export function bridgeCallAsNestedCall(record: BridgeCallRecord): NestedToolCall {
-  const base = {
+  const result = record.result;
+  return {
     toolCallId: record.callId,
     toolName: record.toolName,
     input: record.input,
     timestamp: record.ts,
+    state: result === null ? "input-available" : "output-available",
+    ...(result === null ? {} : { output: rowOutput(result) }),
   };
-  const result = record.result;
-  if (result === null) return { ...base, state: "input-available" };
-  // The side log keeps ui_only apart from the output; a tool row keeps it inside.
-  const output =
-    isPlainObject(result.output) && result.ui_only != null
-      ? { ...result.output, [TOOL_OUTPUT_UI_ONLY_FIELD]: result.ui_only }
-      : result.output;
-  return { ...base, state: "output-available", output, ...(result.ok ? {} : { failed: true }) };
+}
+
+/** The side log keeps ui_only apart from the output; a tool row keeps it inside. */
+function rowOutput(result: NonNullable<BridgeCallRecord["result"]>): unknown {
+  return isPlainObject(result.output) && result.ui_only != null
+    ? { ...result.output, [TOOL_OUTPUT_UI_ONLY_FIELD]: result.ui_only }
+    : result.output;
+}
+
+/**
+ * The call whose result a bridged record applies to the chat's derived state (todos, review pins,
+ * notifications) when it arrives live: the first record of a call's end. A replayed record applies
+ * in transcript order when its rows load instead, a record whose end was seen already would apply
+ * twice, and a start has no result yet.
+ */
+export function liveBridgeCallResult(
+  record: BridgeCallRecord,
+  replayed: boolean,
+  hadResult: boolean
+): NestedToolCall | null {
+  if (replayed || hadResult || record.result === null) return null;
+  return bridgeCallAsNestedCall(record);
 }
 
 /** The key of one bash call: its assistant message and its tool call. */
@@ -58,11 +81,21 @@ export function partsWithBridgedCalls(
   parts: readonly unknown[],
   byBashCall: ReadonlyMap<string, readonly NestedToolCall[]>
 ): unknown[] {
-  return parts.flatMap((part) => {
-    if (!isDynamicToolPart(part) || part.toolName !== "bash") return [part];
-    const calls = byBashCall.get(bashCallKey(messageId, part.toolCallId)) ?? [];
-    return [part, ...calls.map((call) => ({ type: "dynamic-tool", ...call }))];
-  });
+  return parts.flatMap((part) => [part, ...bridgedToolParts(messageId, part, byBashCall)]);
+}
+
+/**
+ * The tool parts of the bridged calls a part made. Only a bash call made any: another part's id
+ * (or a text part's missing one) keys none.
+ */
+function bridgedToolParts(
+  messageId: string,
+  part: unknown,
+  byBashCall: ReadonlyMap<string, readonly NestedToolCall[]>
+): unknown[] {
+  const toolCallId = String((part as { toolCallId?: unknown }).toolCallId);
+  const calls = byBashCall.get(bashCallKey(messageId, toolCallId)) ?? [];
+  return calls.map((call) => ({ type: "dynamic-tool", ...call }));
 }
 
 /** Each bash call's bridged calls as nested calls, keyed by bashCallKey. */
@@ -77,13 +110,12 @@ export interface TurnBridgedCalls {
   read: () => Promise<BridgedCallsByBashCall>;
 }
 
-/** The bridged calls a message's tool part made: a bash call's, else none. */
+/** The bridged calls a message's tool part made: a bash call's (another part's key finds none). */
 export function bridgedCallsOfPart(
   bridged: BridgedCallsByBashCall,
   messageId: string,
-  part: { toolName: string; toolCallId: string }
+  part: { toolCallId: string }
 ): readonly NestedToolCall[] {
-  if (part.toolName !== "bash") return [];
   return bridged.get(bashCallKey(messageId, part.toolCallId)) ?? [];
 }
 
@@ -110,5 +142,8 @@ export function bridgeCallsByBashCall(
  * request sends.
  */
 export function bashResultRequestsNewContext(output: unknown): boolean {
-  return getToolOutputUiOnly(output)?.new_context?.requested === true;
+  // A persisted row's ui_only without the field asks for nothing.
+  return (getToolOutputUiOnly(output)?.new_context ?? NOT_REQUESTED).requested === true;
 }
+
+const NOT_REQUESTED: Partial<NewContextUiOnlyPayload> = {};

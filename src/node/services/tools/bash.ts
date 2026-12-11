@@ -21,7 +21,7 @@ import { shellQuote } from "@/common/utils/shell";
 import { MAX_TIMER_DELAY_MS } from "@/constants/timers";
 import { EXIT_CODE_ABORTED, EXIT_CODE_TIMEOUT } from "@/common/constants/exitCodes";
 
-import type { BashOutputEvent, BridgeCallRecord } from "@/common/types/stream";
+import type { BashOutputEvent, EndedBridgeCallRecord } from "@/common/types/stream";
 import type { ProjectRef } from "@/common/types/workspace";
 import type { BashToolArgs, BashToolResult } from "@/common/types/tools";
 import { bashForegroundDeadlineSecs, bashStartsInBackground } from "@/common/utils/tools/bashInput";
@@ -1375,7 +1375,7 @@ interface BashBridgeExec {
   /** The call's command now runs as this background process (banner Terminate revokes it). */
   bindProcess: (processId: string) => void;
   /** The bridged calls the call's result takes (BashCallBridgeGrant.takeResultCalls). */
-  takeResultCalls: () => BridgeCallRecord[];
+  takeResultCalls: () => EndedBridgeCallRecord[];
 }
 
 const NO_BASH_BRIDGE: BashBridgeExec = {

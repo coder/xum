@@ -31,6 +31,7 @@ import { isPlainObject } from "@/common/utils/isPlainObject";
 import { newBridgeCallId } from "@/common/utils/tools/bridgeCalls";
 import { stripInternalToolResultFields } from "@/common/utils/tools/internalToolResultFields";
 import { getToolOutputUiOnly, stripToolOutputUiOnly } from "@/common/utils/tools/toolOutputUiOnly";
+import type { EndedBridgeCallRecord } from "@/common/types/stream";
 import { log } from "@/node/services/log";
 import {
   BridgeCallLog,
@@ -176,7 +177,7 @@ export const BRIDGE_OPS: Readonly<Record<string, BridgeOp>> = {
         ui_only,
         ok: !answer.isError,
       };
-      const record: BridgeCallRecord = { ...live, result: { ...ended, ts: Date.now() } };
+      const record: EndedBridgeCallRecord = { ...live, result: { ...ended, ts: Date.now() } };
       // A foreground-only call that ends after bash gave its result had no effect: refused, no row.
       if (!call.resultTake.add(record)) refuseAfterResult(name);
       await sideLog?.end(key, { input: parsed.value, ...ended });
@@ -251,7 +252,7 @@ export interface BashCallBridgeGrant {
    * that ended through this call's token so far, in the order they ended. From then on
    * attach_file and new_context through the token are refused.
    */
-  readonly takeResultCalls: () => BridgeCallRecord[];
+  readonly takeResultCalls: () => EndedBridgeCallRecord[];
 }
 
 /** The bridge as one turn attempt's bash tool sees it. */

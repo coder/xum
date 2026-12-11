@@ -91,15 +91,18 @@ describe("extractLoadedSkillSnapshotsFromMessages", () => {
       processId: null,
       work: null,
       result: {
-        output: {
-          success: true,
-          skill: {
-            scope: "project",
-            directoryName: name,
-            frontmatter: { name, description: `${name} description` },
-            body: `${name} body`,
-          },
-        },
+        // A failed read answers as the tool does: no skill, and an error.
+        output: ok
+          ? {
+              success: true,
+              skill: {
+                scope: "project",
+                directoryName: name,
+                frontmatter: { name, description: `${name} description` },
+                body: `${name} body`,
+              },
+            }
+          : { success: false, error: `Skill not found: ${name}` },
         ui_only: null,
         ok,
         ts: 2,

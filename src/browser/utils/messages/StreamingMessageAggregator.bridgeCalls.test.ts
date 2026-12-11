@@ -71,7 +71,7 @@ function fullReplay(
   rows: MuxMessage[],
   records: BridgeCallRecord[]
 ): void {
-  aggregator.loadBridgeCalls(records, "replace");
+  aggregator.loadBridgeCalls(records);
   aggregator.loadHistoricalMessages(rows, false, { mode: "replace" });
   aggregator.pruneBridgeCalls();
 }
@@ -189,10 +189,16 @@ describe("bridged calls (bash-only)", () => {
     ]);
   });
 
-  test("a bash part without records has no nested calls, and a full replay drops old records", () => {
+  test("a bash part without records has no nested calls, and a full replay drops the records of rows it dropped", () => {
     const aggregator = new StreamingMessageAggregator("2024-01-01T00:00:00.000Z");
     fullReplay(aggregator, [bashRow("a1", 1)], [todoCall("a1", "xumtool-t")]);
-    fullReplay(aggregator, [bashRow("a1", 1)], []);
+    fullReplay(aggregator, [bashRow("a2", 2)], []);
+    expect(bashToolRow(aggregator, "a2").nestedCalls).toBeUndefined();
+    // An older page brings a1 back without its records: none was left over from the first replay.
+    aggregator.loadHistoricalMessages([bashRow("a1", 1)], false, {
+      mode: "append",
+      skipDerivedState: true,
+    });
     expect(bashToolRow(aggregator, "a1").nestedCalls).toBeUndefined();
   });
 

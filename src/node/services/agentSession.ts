@@ -144,6 +144,7 @@ import {
   type TaskTurnKind,
 } from "@/constants/goals";
 import { synthesizeSilentContinuationSummary } from "@/constants/goalPrompts";
+import { silentContinuationGoalAction } from "@/node/services/goalSilentContinuation";
 import type { SendMessageError, StreamErrorType } from "@/common/types/errors";
 import { ChatMuxMessageSchema, SendMessageOptionsSchema } from "@/common/orpc/schemas";
 import { AutoModelRoutingRecordSchema } from "@/common/orpc/schemas/message";
@@ -12838,19 +12839,15 @@ export class AgentSession {
     if (!this.workspaceGoalService) {
       return;
     }
-    if (payload.metadata.finishReason !== "stop") {
-      return;
-    }
-    if (payload.parts.some((part) => part.type === "dynamic-tool")) {
+    const action = silentContinuationGoalAction(
+      payload,
+      hasNoInteractiveUser(false, callerToolPolicy)
+    );
+    if (action === "none") {
       return;
     }
     try {
-      // Bash-only (design 13): a user is there to answer, so text alone waits for them. A
-      // headless caller has no one to wait for and keeps the implicit completion.
-      if (
-        payload.metadata.toolMode === "bashOnly" &&
-        !hasNoInteractiveUser(false, callerToolPolicy)
-      ) {
+      if (action === "pause") {
         await this.workspaceGoalService.pauseGoalFromSilentContinuation({
           workspaceId: this.workspaceId,
           reason: "waiting for you: a bash-only continuation ended with text alone",

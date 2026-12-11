@@ -79,46 +79,43 @@ function isToolRow(message: DisplayedMessage): message is AskUserQuestionToolMes
   return message.type === "tool";
 }
 
-/** The bridged ask_user_question calls a bash row made that returned, as question rows. */
+/**
+ * The bridged calls a bash row made, as tool rows right after it; the question selectors keep the
+ * ask_user_question ones (isAskUserQuestionRow), as they do of the transcript's own rows. Only a
+ * bash row's nested calls hold a question: other rows have no nested calls, and code_execution
+ * cannot call the tool (it is ptcExcluded).
+ */
 function bridgedQuestionRows(message: DisplayedMessage): AskUserQuestionToolMessage[] {
-  if (message.type !== "tool" || message.toolName !== "bash") return [];
-  return (message.nestedCalls ?? []).flatMap((call) =>
-    call.toolName === "ask_user_question" && call.state === "output-available"
-      ? [
-          {
-            type: "tool",
-            id: `${message.id}/${call.toolCallId}`,
-            historyId: message.historyId,
-            toolCallId: call.toolCallId,
-            toolName: call.toolName,
-            args: call.input,
-            result: call.output,
-            status: call.failed === true ? "failed" : "completed",
-            isPartial: message.isPartial,
-            historySequence: message.historySequence,
-            timestamp: call.timestamp,
-          },
-        ]
-      : []
-  );
+  const tool = message as Extract<DisplayedMessage, { type: "tool" }>;
+  return (tool.nestedCalls ?? []).map((call) => ({
+    type: "tool",
+    id: `${tool.id}/${call.toolCallId}`,
+    historyId: tool.historyId,
+    toolCallId: call.toolCallId,
+    toolName: call.toolName,
+    args: call.input,
+    result: call.output,
+    // A bridged call has a record only once it has ended, and the selectors tell only an
+    // executing row apart (isAskUserQuestionOccurrenceOpen), so every bridged row is completed.
+    status: "completed",
+    isPartial: tool.isPartial,
+    historySequence: tool.historySequence,
+    timestamp: call.timestamp,
+  }));
 }
 
 /**
  * Bash-only: the transcript with each bash row's bridged questions (`xum tool ask_user_question`)
  * as question rows right after it. They have no transcript row (the bash card lists each as one
  * line), so only the dock and the selectors that serve it see them; their answers arrive as a
- * later answer row, as a flat question's do. The same array when there is none.
+ * later answer row, as a flat question's do.
  */
 export function withBridgedQuestionRows(
   messages: readonly DisplayedMessage[]
 ): readonly DisplayedMessage[] {
-  let rows: DisplayedMessage[] | undefined;
-  messages.forEach((message, index) => {
-    const questions = bridgedQuestionRows(message);
-    if (questions.length > 0) rows ??= messages.slice(0, index);
-    rows?.push(message, ...questions);
-  });
-  return rows ?? messages;
+  const rows: DisplayedMessage[] = [];
+  for (const message of messages) rows.push(message, ...bridgedQuestionRows(message));
+  return rows;
 }
 
 /**

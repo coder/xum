@@ -10,7 +10,6 @@ import type { MuxMessage, DisplayedMessage, QueuedMessage } from "@/common/types
 import type { FrontendWorkspaceMetadata } from "@/common/types/workspace";
 import { isGoalPendingPersistence, type GoalSnapshot } from "@/common/types/goal";
 import type {
-  CaughtUpMessage,
   ChatMuxMessage,
   HeldInput,
   HistoryEditPrecondition,
@@ -808,13 +807,12 @@ function deleteInactiveToolCalls(liveState: Map<string, unknown>, activeToolCall
 /**
  * Bash-only: loads the side-log records a replay sent before its caught-up
  * (AgentSession.replayBridgeCalls) ahead of the rows, so the rows' derived state (todos, review
- * pins) sees the calls their bash parts made. A full replay replaces the records, a since replay
- * adds to them. Returns the buffered stream events, which the records are not.
+ * pins) sees the calls their bash parts made. The records of rows a full replay dropped go at
+ * the caught-up (pruneBridgeCalls). Returns the buffered stream events, which the records are not.
  */
 function loadReplayedBridgeCalls(
   aggregator: StreamingMessageAggregator,
-  pendingEvents: readonly WorkspaceChatMessage[],
-  replay: CaughtUpMessage["replay"]
+  pendingEvents: readonly WorkspaceChatMessage[]
 ): WorkspaceChatMessage[] {
   const records: BridgeCallRecord[] = [];
   const streamEvents: WorkspaceChatMessage[] = [];
@@ -822,7 +820,7 @@ function loadReplayedBridgeCalls(
     if (isBridgeCallEvent(event) && event.replay === true) records.push(event.call);
     else streamEvents.push(event);
   }
-  aggregator.loadBridgeCalls(records, replay === "full" ? "replace" : "append");
+  aggregator.loadBridgeCalls(records);
   return streamEvents;
 }
 
@@ -3489,7 +3487,7 @@ export class WorkspaceStore {
 
       requestToolCardsForRows(historicalMessages);
       // Bash-only: the page's side-log records, so its bash cards list the calls they made.
-      aggregator.loadBridgeCalls(result.bridgeCalls, "append");
+      aggregator.loadBridgeCalls(result.bridgeCalls);
       if (historicalMessages.length > 0) {
         aggregator.loadHistoricalMessages(historicalMessages, false, {
           mode: "append",
@@ -5640,7 +5638,7 @@ export class WorkspaceStore {
         streamGone: !data.cursor?.stream || streamContextMismatched,
       });
 
-      const streamEvents = loadReplayedBridgeCalls(aggregator, pendingEvents, replay);
+      const streamEvents = loadReplayedBridgeCalls(aggregator, pendingEvents);
 
       if (sinceContext) {
         // Since replay: the replayed rows are the authoritative suffix for

@@ -69,6 +69,10 @@ export type TaskCreatedEvent = z.infer<typeof TaskCreatedEventSchema>;
 export type WorkflowRunAttachedEvent = z.infer<typeof WorkflowRunAttachedEventSchema>;
 export type BridgeCallEvent = z.infer<typeof BridgeCallEventSchema>;
 export type BridgeCallRecord = z.infer<typeof BridgeCallRecordSchema>;
+/** A bridged call that ended: its record has its result. */
+export type EndedBridgeCallRecord = BridgeCallRecord & {
+  result: NonNullable<BridgeCallRecord["result"]>;
+};
 export type BridgeCallStartedWork = z.infer<typeof BridgeCallStartedWorkSchema>;
 export type BridgedBashCall = z.infer<typeof BridgedBashCallSchema>;
 export type ToolCallStartEvent = z.infer<typeof ToolCallStartEventSchema>;

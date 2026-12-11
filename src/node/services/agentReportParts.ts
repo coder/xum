@@ -1,0 +1,107 @@
+/**
+ * How TaskService reads a sub-agent's report from its transcript: the newest agent_report call of
+ * a message decides, and a bash-only child's calls come from the side log (bridge-calls.jsonl).
+ */
+import { STRUCTURED_WORKFLOW_REPORT_PLACEHOLDER_MARKDOWN } from "@/common/constants/workflowReports";
+import { isDynamicToolPart } from "@/common/types/toolParts";
+import {
+  partsWithBridgedCalls,
+  type BridgedCallsByBashCall,
+} from "@/common/utils/tools/bridgeCalls";
+import {
+  AgentReportInlineToolArgsSchema,
+  AgentReportSubmittedReportSchema,
+} from "@/common/utils/tools/toolDefinitions";
+
+export function isSuccessfulToolResult(value: unknown): boolean {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    "success" in value &&
+    (value as { success?: unknown }).success === true
+  );
+}
+
+/**
+ * A message's parts for its agent_report calls. A bash-only child calls agent_report through
+ * `xum tool`: the call has no part, only a side-log record under its bash call, so a message's
+ * bash parts carry their bridged calls. A flat message has none in the side log, so its parts
+ * stay as they are; no mode check is needed, and none can skip a bash-only child's report.
+ */
+export async function reportPartsOf(
+  message: { messageId: string; parts: readonly unknown[] },
+  bridgedCalls: () => Promise<BridgedCallsByBashCall>
+): Promise<readonly unknown[]> {
+  return partsWithBridgedCalls(message.messageId, message.parts, await bridgedCalls());
+}
+
+export function findLatestAgentReportOutcomeInParts(
+  parts: readonly unknown[],
+  options: { acceptSchemaShapedWorkflowReport?: boolean } = {}
+):
+  | {
+      kind: "success";
+      report: { reportMarkdown: string; title?: string; structuredOutput?: unknown };
+    }
+  | { kind: "failure" }
+  | null {
+  for (let index = parts.length - 1; index >= 0; index -= 1) {
+    const part = parts[index];
+    if (!isDynamicToolPart(part) || part.toolName !== "agent_report") {
+      continue;
+    }
+    if (part.state !== "output-available") {
+      continue;
+    }
+    if (!isSuccessfulToolResult(part.output)) {
+      return { kind: "failure" };
+    }
+    const report = findAgentReportArgsInParts([part], options);
+    return report == null ? { kind: "failure" } : { kind: "success", report };
+  }
+  return null;
+}
+
+export function findAgentReportArgsInParts(
+  parts: readonly unknown[],
+  options: { acceptSchemaShapedWorkflowReport?: boolean } = {}
+): { reportMarkdown: string; title?: string; structuredOutput?: unknown } | null {
+  for (let i = parts.length - 1; i >= 0; i--) {
+    const part = parts[i];
+    if (!isDynamicToolPart(part)) continue;
+    if (part.toolName !== "agent_report") continue;
+    if (part.state !== "output-available") continue;
+    if (!isSuccessfulToolResult(part.output)) continue;
+    const outputReport = AgentReportSubmittedReportSchema.safeParse(
+      typeof part.output === "object" && part.output !== null && "report" in part.output
+        ? (part.output as { report?: unknown }).report
+        : undefined
+    );
+    if (outputReport.success) {
+      return outputReport.data;
+    }
+
+    if (
+      options.acceptSchemaShapedWorkflowReport === true &&
+      part.input != null &&
+      typeof part.input === "object" &&
+      !Array.isArray(part.input)
+    ) {
+      return {
+        reportMarkdown: STRUCTURED_WORKFLOW_REPORT_PLACEHOLDER_MARKDOWN,
+        structuredOutput: part.input,
+      };
+    }
+
+    const parsedInlineArgs = AgentReportInlineToolArgsSchema.safeParse(part.input);
+    if (parsedInlineArgs.success) {
+      // Normalize null → undefined at the schema boundary so downstream
+      // code that expects `title?: string` doesn't need to handle null.
+      return {
+        reportMarkdown: parsedInlineArgs.data.reportMarkdown,
+        title: parsedInlineArgs.data.title ?? undefined,
+      };
+    }
+  }
+  return null;
+}
