@@ -257,9 +257,8 @@ export interface XumToolBridgeTurn {
   /** The turn's agent: its tokens resolve only tools that a turn of this agent published. */
   agentId: string;
   /**
-   * Shows a bridged call in the UI while its bash call still runs in the turn's stream; the turn
-   * drops a call made later (by a process the bash call left running), which only the side log
-   * keeps.
+   * Shows each side-log append of a bridged call in the UI (bridgeCallLiveEvent), also one that
+   * a process the bash call left running makes after the call returned.
    */
   emitBridgeCall?: (record: BridgeCallRecord) => void;
 }

@@ -4568,9 +4568,8 @@ export class WorkspaceService
   }
 
   /**
-   * Bash-only: a `xum tool todo_write` call has no tool-call-end of its own. Its live event goes
-   * out only while its bash call runs in the stream: a later call (from a process the bash call
-   * left running) gets no live event, so the sidebar status waits for the next one.
+   * Bash-only: a `xum tool todo_write` call has no tool-call-end of its own, so its live event
+   * (bridgeCallLiveEvent, also for a call made after its bash call returned) refreshes the status.
    */
   private bridgeCallEnded(data: unknown): void {
     if (!isBridgeCallEvent(data)) return;

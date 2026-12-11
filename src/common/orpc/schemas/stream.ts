@@ -541,8 +541,9 @@ export const BridgeCallRecordSchema = z.object({
 });
 
 /**
- * A bridged call started, spawned its work or ended, while its bash call runs in the stream; or,
- * with `replay`, a side-log record of a replayed message, sent before caught-up.
+ * A bridged call started, spawned its work or ended: every side-log append, when it happens, also
+ * after its bash call returned (bridgeCallLiveEvent). With `replay`, a side-log record of a
+ * replayed message, sent before caught-up.
  */
 export const BridgeCallEventSchema = z.object({
   type: z.literal("bridge-call"),

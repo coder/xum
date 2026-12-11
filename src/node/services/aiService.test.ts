@@ -32,6 +32,7 @@ import { RuntimeError } from "@/node/runtime/Runtime";
 import * as agentDefinitionsService from "@/node/services/agentDefinitions/agentDefinitionsService";
 import { DisposableTempDir } from "@/node/services/tempDir";
 import type { XumToolBridgeTurn } from "@/node/services/xumToolBridge/xumToolBridgeService";
+import type { BridgeCallRecord } from "@/common/types/stream";
 
 import { createTaskTool } from "./tools/task";
 import { createTestToolConfig } from "./tools/testHelpers";
@@ -2025,6 +2026,67 @@ describe("AIService.streamMessage compaction boundary slicing", () => {
       }
     }
   );
+
+  // Design 6: every side-log append goes out live, whenever it happens. A call made after its
+  // bash call returned (a background job, a call moved by a queued message, an `&` job) reaches
+  // the todo panel, the bash card and the question card at once, as flat mode's calls do.
+  it.each([
+    ["runs in the stream", "runs"],
+    ["returned its result", "returned"],
+    ["outlived the turn's stream", "ended"],
+  ] as const)("sends a bridged call live when its bash call %s", async (_label, phase) => {
+    using xumHome = new DisposableTempDir("ai-service-bridge-call-live");
+    const metadata = createLocalWorkspaceMetadata("bridge-call-live", xumHome.path);
+    const harness = createHarness(xumHome.path, metadata, {
+      allTools: {
+        bash: tool({
+          description: "bash",
+          inputSchema: jsonSchema({ type: "object" }),
+          execute: () => Promise.resolve(""),
+        }),
+      },
+      experimentsService: await experimentsServiceWith(xumHome.path, [EXPERIMENT_IDS.BASH_ONLY]),
+    });
+    const turns: XumToolBridgeTurn[] = [];
+    harness.service.turnRequestBuilderBindings.xumToolBridge = {
+      forTurn: (turn) => {
+        turns.push(turn);
+        return { bash: { openCall: () => Promise.resolve(null) }, publishTools: () => undefined };
+      },
+    };
+    const result = await harness.service.streamMessage({
+      messages: [createMuxMessage("user", "user", "hello")],
+      workspaceId: metadata.id,
+      modelString: KNOWN_MODELS.SONNET.id,
+      thinkingLevel: "off",
+    });
+    expect(result.success).toBe(true);
+    const turn = turns[0];
+    // "ended": the turn's stream is gone, so the stream manager has none for the workspace.
+    if (phase !== "ended") {
+      spyOn(harness.streamManager, "getStreamInfo").mockReturnValue({
+        messageId: turn.messageId,
+        toolCompletionTimestamps: new Map(phase === "returned" ? [["bash-1", 1]] : []),
+      } as unknown as ReturnType<StreamManager["getStreamInfo"]>);
+    }
+    const call: BridgeCallRecord = {
+      callId: "xumtool-1",
+      messageId: turn.messageId,
+      parentToolCallId: "bash-1",
+      toolName: "todo_write",
+      input: { todos: [] },
+      ts: 1,
+      processId: "bg-1",
+      work: null,
+      result: { output: { success: true }, ui_only: null, ok: true, ts: 2 },
+    };
+    const events: unknown[] = [];
+    harness.service.on("bridge-call", (event) => events.push(event));
+
+    turn.emitBridgeCall?.(call);
+
+    expect(events).toEqual([{ type: "bridge-call", workspaceId: metadata.id, call }]);
+  });
 
   it("keeps a plan agent's required tool out of a bash-only chat's tools", async () => {
     using xumHome = new DisposableTempDir("ai-service-bash-only-required");

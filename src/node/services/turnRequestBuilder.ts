@@ -344,8 +344,8 @@ export function resolveXumToolScope(
 }
 
 import type { PostCompactionAttachment } from "@/common/types/attachment";
-import type { BridgeCallEvent, ErrorEvent } from "@/common/types/stream";
-import type { ActiveStreamInfo } from "@/node/services/turnEngine/types";
+import type { ErrorEvent } from "@/common/types/stream";
+import { bridgeCallLiveEvent } from "./xumToolBridge/bridgeCallLive";
 import { applyToolPolicyToNames, type ToolPolicy } from "@/common/utils/tools/toolPolicy";
 import type { FileState } from "@/node/services/agentSession";
 import type { ActiveTurnThinkingOverride } from "@/node/services/thinkingOverride";
@@ -1364,13 +1364,6 @@ export class TurnRequestBuilder {
   }
 
   /** A bridged call's live event, sent only while the bash call that made it runs in the stream. */
-  private emitBridgeCall(workspaceId: string, messageId: string, call: BridgeCallEvent["call"]) {
-    const stream = this.dependencies.streamManager.getStreamInfo(workspaceId);
-    if (!isRunningToolCall(stream, messageId, call.parentToolCallId)) return;
-    const event: BridgeCallEvent = { type: "bridge-call", workspaceId, call };
-    this.dependencies.emit(event.type, event as never);
-  }
-
   private recordArtifactPublishTurn(
     workspaceId: string,
     messageId: string,
@@ -3534,7 +3527,12 @@ export class TurnRequestBuilder {
           workspaceId,
           messageId: assistantMessageId,
           agentId: effectiveAgentId,
-          emitBridgeCall: (call) => this.emitBridgeCall(workspaceId, assistantMessageId, call),
+          // The token keeps this for as long as it lives: a call made after its bash call
+          // returned goes out live too.
+          emitBridgeCall: (call) => {
+            const event = bridgeCallLiveEvent(workspaceId, call);
+            this.dependencies.emit(event.type, event as never);
+          },
         });
         const getToolsStartedAt = this.hostClock.nowMs();
         const allTools = await getToolsForModel(
