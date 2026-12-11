@@ -1158,6 +1158,26 @@ function withBashOnlyReads(
 }
 
 /**
+ * Saves a bash-only call's full output where its shell can read it; undefined when there is no
+ * such place, or the save failed (the reason goes in `notes`).
+ */
+async function saveBashOnlyLog(
+  config: ToolConfiguration,
+  toolCallId: string,
+  lines: readonly string[],
+  notes: string[]
+): Promise<string | undefined> {
+  const logDir = bashOnlyLogDir(config);
+  if (logDir == null) return undefined;
+  try {
+    return await saveBashOutputLog(config.hostFiles ?? nodeHostFiles, logDir, toolCallId, lines);
+  } catch (err) {
+    notes.push(`The full output could not be saved: ${getErrorMessage(err)}`);
+    return undefined;
+  }
+}
+
+/**
  * The result of a bash-only run that ended: its output capped (see capBashOutput), and the full
  * output saved when the cap left anything out, with the log's path in the result and the marker.
  * Its lines are raw bytes (one Latin-1 character per byte).
@@ -1182,19 +1202,9 @@ async function bashOnlyRunResult(
       `Output stopped at line ${run.lines.length + 1} (${run.overflow.stopReason}); the command may have been cut short.`
     );
   }
-  const logDir = capped.cut ? bashOnlyLogDir(config) : undefined;
-  const logPath =
-    logDir != null
-      ? await saveBashOutputLog(
-          config.hostFiles ?? nodeHostFiles,
-          logDir,
-          toolCallId,
-          run.lines
-        ).catch((err: unknown) => {
-          notes.push(`The full output could not be saved: ${getErrorMessage(err)}`);
-          return undefined;
-        })
-      : undefined;
+  const logPath = capped.cut
+    ? await saveBashOnlyLog(config, toolCallId, run.lines, notes)
+    : undefined;
   return {
     ...result,
     output: capped.render(logPath),
