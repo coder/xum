@@ -538,7 +538,7 @@ function addNoticeToBashToolResult(
  * Validates bash script input for common issues
  * Returns error result if validation fails, null if valid
  */
-function validateScript(script: string, config: ToolConfiguration): BashToolResult | null {
+function validateScript(script: string): BashToolResult | null {
   // Check for empty script
   if (!script || script.trim().length === 0) {
     return {
@@ -547,24 +547,6 @@ function validateScript(script: string, config: ToolConfiguration): BashToolResu
       exitCode: -1,
       wall_duration_ms: 0,
     };
-  }
-
-  // Detect redundant cd to working directory
-  const cdPattern = /^\s*cd\s+['"]?([^'";&|]+)['"]?\s*[;&|]/;
-  const match = cdPattern.exec(script);
-  if (match) {
-    const targetPath = match[1].trim();
-    const normalizedTarget = config.runtime.normalizePath(targetPath, config.cwd);
-    const normalizedCwd = config.runtime.normalizePath(".", config.cwd);
-
-    if (normalizedTarget === normalizedCwd) {
-      return {
-        success: false,
-        error: `Redundant cd to working directory detected. The tool already runs in ${config.cwd} - no cd needed. Remove the 'cd ${targetPath}' prefix.`,
-        exitCode: -1,
-        wall_duration_ms: 0,
-      };
-    }
   }
 
   const interactiveError = rejectInteractiveTui(script);
@@ -1535,7 +1517,7 @@ export const createBashTool: ToolFactory = (config: ToolConfiguration) => {
 
       // Treat display_name as untrusted input: it ends up in filesystem paths.
       const safeDisplayName = resolveBashDisplayName(script, display_name);
-      const validationError = validateScript(script, config);
+      const validationError = validateScript(script);
       if (validationError) return validationError;
 
       // Warn when the model appears to be reading files via bash output (cat/rg/grep).
