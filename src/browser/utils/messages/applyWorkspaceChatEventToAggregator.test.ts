@@ -3,7 +3,6 @@ import { describe, expect, test } from "bun:test";
 import { dismissChatError, peekChatError } from "@/browser/utils/chatErrorToasts";
 import type { DeleteMessage, StreamErrorMessage, WorkspaceChatMessage } from "@/common/orpc/types";
 import type {
-  BridgeCallEvent,
   ReasoningDeltaEvent,
   ReasoningEndEvent,
   RuntimeStatusEvent,
@@ -63,10 +62,6 @@ class StubAggregator implements WorkspaceChatEventAggregator {
 
   handleToolCallEnd(data: ToolCallEndEvent): void {
     this.calls.push(`handleToolCallEnd:${data.toolCallId}`);
-  }
-
-  handleBridgeCall(data: BridgeCallEvent): void {
-    this.calls.push(`handleBridgeCall:${data.call.callId}`);
   }
 
   handleReasoningDelta(data: ReasoningDeltaEvent): void {

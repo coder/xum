@@ -10,6 +10,7 @@ import type { MuxMessage, DisplayedMessage, QueuedMessage } from "@/common/types
 import type { FrontendWorkspaceMetadata } from "@/common/types/workspace";
 import { isGoalPendingPersistence, type GoalSnapshot } from "@/common/types/goal";
 import type {
+  CaughtUpMessage,
   ChatMuxMessage,
   HeldInput,
   HistoryEditPrecondition,
@@ -89,6 +90,7 @@ import {
   type RuntimeStatusEvent,
   type BashSandboxApprovalEvent,
   type BridgeCallEvent,
+  type BridgeCallRecord,
 } from "@/common/types/stream";
 import { isBridgeCallId } from "@/common/utils/tools/bridgeCalls";
 import { MapStore } from "./MapStore";
@@ -801,9 +803,25 @@ function deleteInactiveToolCalls(liveState: Map<string, unknown>, activeToolCall
   }
 }
 
-/** A side-log record a replay sent before its caught-up (AgentSession.replayBridgeCalls). */
-function isReplayedBridgeCall(event: WorkspaceChatMessage): event is BridgeCallEvent {
-  return isBridgeCallEvent(event) && event.replay === true;
+/**
+ * Bash-only: loads the side-log records a replay sent before its caught-up
+ * (AgentSession.replayBridgeCalls) ahead of the rows, so the rows' derived state (todos, review
+ * pins) sees the calls their bash parts made. A full replay replaces the records, a since replay
+ * adds to them. Returns the buffered stream events, which the records are not.
+ */
+function loadReplayedBridgeCalls(
+  aggregator: StreamingMessageAggregator,
+  pendingEvents: readonly WorkspaceChatMessage[],
+  replay: CaughtUpMessage["replay"]
+): WorkspaceChatMessage[] {
+  const records: BridgeCallRecord[] = [];
+  const streamEvents: WorkspaceChatMessage[] = [];
+  for (const event of pendingEvents) {
+    if (isBridgeCallEvent(event) && event.replay === true) records.push(event.call);
+    else streamEvents.push(event);
+  }
+  aggregator.loadBridgeCalls(records, replay === "full" ? "replace" : "append");
+  return streamEvents;
 }
 
 /** Clears the live tool-call UI that a caught-up makes stale. */
@@ -1484,7 +1502,7 @@ export class WorkspaceStore {
     },
     // A bridged `xum tool` call (bash-only): a nested call of the bash card that made it.
     "bridge-call": (workspaceId, aggregator, data) => {
-      applyWorkspaceChatEventToAggregator(aggregator, data);
+      aggregator.handleBridgeCall(data as BridgeCallEvent);
       this.states.bump(workspaceId);
     },
     "bash-sandbox-approval": (workspaceId, _aggregator, data) => {
@@ -5621,13 +5639,7 @@ export class WorkspaceStore {
         streamGone: !data.cursor?.stream || streamContextMismatched,
       });
 
-      // Bash-only: the replayed side-log records (AgentSession.replayBridgeCalls) load before
-      // the rows, so the rows' derived state (todos, review pins) sees the calls their bash parts
-      // made. They are not stream events: the loop below skips them.
-      aggregator.loadBridgeCalls(
-        pendingEvents.flatMap((event) => (isReplayedBridgeCall(event) ? [event.call] : [])),
-        replay === "full" ? "replace" : "append"
-      );
+      const streamEvents = loadReplayedBridgeCalls(aggregator, pendingEvents, replay);
 
       if (sinceContext) {
         // Since replay: the replayed rows are the authoritative suffix for
@@ -5672,8 +5684,7 @@ export class WorkspaceStore {
       transient.replayingHistory = true;
 
       // Process buffered stream events now that history is loaded
-      for (const event of pendingEvents) {
-        if (isReplayedBridgeCall(event)) continue;
+      for (const event of streamEvents) {
         this.processStreamEvent(workspaceId, aggregator, event);
       }
       pendingEvents.length = 0;

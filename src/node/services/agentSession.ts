@@ -4434,6 +4434,7 @@ export class AgentSession {
           this.streamManager.replayStream(this.workspaceId, { afterTimestamp })
         );
         streamReplayed = true;
+        replayedMessageIds.add(streamInfo.messageId);
       }
 
       // Re-read stream state after replay. The stream can end while we are
@@ -4454,7 +4455,6 @@ export class AgentSession {
         // duplicate text/tool output when combined with replayed stream events.
         emitReplayMessage({ ...partial, type: "message" });
       }
-      if (streamInfo) replayedMessageIds.add(streamInfo.messageId);
       await this.replayBridgeCalls(listener, replayedMessageIds);
 
       // Re-emit current init state for all replay modes. Incremental reconnects can

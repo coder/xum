@@ -114,6 +114,49 @@ const notifyCall = (messageId: string, callId: string) =>
     )
   );
 
+const QUESTION_ARGS = {
+  questions: [
+    {
+      question: "Which database?",
+      header: "Database",
+      options: [
+        { label: "Postgres", description: "Relational" },
+        { label: "SQLite", description: "Embedded" },
+      ],
+      multiSelect: false,
+    },
+  ],
+};
+
+const questionCall = (messageId: string) =>
+  record(
+    messageId,
+    "xumtool-q",
+    "ask_user_question",
+    QUESTION_ARGS,
+    ok(
+      { summary: ASK_USER_QUESTION_ASYNC_SUMMARY },
+      {
+        ask_user_question: {
+          questions: QUESTION_ARGS.questions,
+          answers: {},
+          answerDelivery: "message",
+        },
+      }
+    )
+  );
+
+/** The user message the dock's non-blocking flow sends for the bridged question. */
+const answerRow = (historySequence: number) =>
+  createMuxMessage("u-answer", "user", "The user answered", {
+    historySequence,
+    timestamp: historySequence,
+    muxMetadata: {
+      type: "normal",
+      askUserQuestionAnswer: { toolCallId: "xumtool-q", answers: { "Which database?": "SQLite" } },
+    },
+  });
+
 describe("bridged calls (bash-only)", () => {
   test("a replayed record is a nested call of its bash part, with ui_only back in its output", () => {
     const aggregator = new StreamingMessageAggregator("2024-01-01T00:00:00.000Z");
@@ -222,35 +265,11 @@ describe("bridged calls (bash-only)", () => {
 
   test("the dock shows a bridged question until its answer row lands", () => {
     const aggregator = new StreamingMessageAggregator("2024-01-01T00:00:00.000Z");
-    const args = {
-      questions: [
-        {
-          question: "Which database?",
-          header: "Database",
-          options: [
-            { label: "Postgres", description: "Relational" },
-            { label: "SQLite", description: "Embedded" },
-          ],
-          multiSelect: false,
-        },
-      ],
-    };
-    const question = record(
-      "a1",
-      "xumtool-q",
-      "ask_user_question",
-      args,
-      ok(
-        { summary: ASK_USER_QUESTION_ASYNC_SUMMARY },
-        {
-          ask_user_question: { questions: args.questions, answers: {}, answerDelivery: "message" },
-        }
-      )
-    );
+    const question = questionCall("a1");
     fullReplay(aggregator, [bashRow("a1", 1)], [question]);
 
     const open = findOpenAskUserQuestions(WORKSPACE_ID, aggregator.getDisplayedMessages());
-    expect(open.map((row) => [row.toolCallId, row.args])).toEqual([["xumtool-q", args]]);
+    expect(open.map((row) => [row.toolCallId, row.args])).toEqual([["xumtool-q", QUESTION_ARGS]]);
     // The transcript keeps no row of its own for it.
     expect(
       aggregator
@@ -258,18 +277,29 @@ describe("bridged calls (bash-only)", () => {
         .some((message) => message.type === "tool" && message.toolName === "ask_user_question")
     ).toBe(false);
 
-    const answer = createMuxMessage("u2", "user", "The user answered", {
-      historySequence: 2,
-      timestamp: 2,
-      muxMetadata: {
-        type: "normal",
-        askUserQuestionAnswer: {
-          toolCallId: "xumtool-q",
-          answers: { "Which database?": "SQLite" },
-        },
-      },
-    });
-    fullReplay(aggregator, [bashRow("a1", 1), answer], [question]);
+    fullReplay(aggregator, [bashRow("a1", 1), answerRow(2)], [question]);
     expect(findOpenAskUserQuestions(WORKSPACE_ID, aggregator.getDisplayedMessages())).toEqual([]);
+  });
+
+  test("transcript truncation keeps the bash row of an open bridged question, not of an answered one", () => {
+    const shown = (answered: boolean) => {
+      const aggregator = new StreamingMessageAggregator("2024-01-01T00:00:00.000Z");
+      const later = Array.from({ length: 70 }, (_, index) =>
+        createMuxMessage(`later-${index}`, "assistant", `later ${index}`, {
+          historySequence: index + 3,
+          timestamp: index + 3,
+        })
+      );
+      const rows = [bashRow("a1", 1), ...(answered ? [answerRow(2)] : []), ...later];
+      fullReplay(aggregator, rows, [questionCall("a1")]);
+      const displayed = aggregator.getDisplayedMessages();
+      return {
+        truncated: displayed.some((row) => row.type === "history-hidden"),
+        bashRowShown: displayed.some((row) => row.type === "tool" && row.toolCallId === "a1-bash"),
+        docked: findOpenAskUserQuestions(WORKSPACE_ID, displayed).length,
+      };
+    };
+    expect(shown(false)).toEqual({ truncated: true, bashRowShown: true, docked: 1 });
+    expect(shown(true)).toEqual({ truncated: true, bashRowShown: false, docked: 0 });
   });
 });

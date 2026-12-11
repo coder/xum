@@ -49,10 +49,7 @@ import {
   isCompletedSubagentReportEnvelope,
   parseSubagentReportEnvelope,
 } from "@/common/utils/subagentReportEnvelope";
-import {
-  bridgedQuestionRowId,
-  findOpenAskUserQuestions,
-} from "@/browser/utils/messages/openAskUserQuestions";
+import { findOpenQuestionTranscriptRowIds } from "@/browser/utils/messages/openAskUserQuestions";
 import { completeInProgressTodoItems, isTodoListFinished } from "@/common/utils/todoList";
 import { AgentSkillReadToolResultSchema } from "@/common/utils/tools/agentSkillReadToolResult";
 import { getToolOutputUiOnly } from "@/common/utils/tools/toolOutputUiOnly";
@@ -316,20 +313,9 @@ function buildAlwaysKeepMessage(
   messages: readonly DisplayedMessage[],
   revealTarget: TranscriptRevealTarget | null
 ): (message: DisplayedMessage) => boolean {
-  const openQuestionRowIds = new Set(
-    findOpenAskUserQuestions(workspaceId, messages).map((question) => question.id)
-  );
+  const openQuestionRowIds = findOpenQuestionTranscriptRowIds(workspaceId, messages);
   return (message) => {
     if (openQuestionRowIds.has(message.id)) return true;
-    // A bridged question (bash-only) is docked from its bash row.
-    if (
-      message.type === "tool" &&
-      message.nestedCalls?.some((call) =>
-        openQuestionRowIds.has(bridgedQuestionRowId(message.id, call.toolCallId))
-      ) === true
-    ) {
-      return true;
-    }
     if (revealTarget == null) return false;
     const matchesToolCall =
       revealTarget.toolCallId != null &&
@@ -1373,15 +1359,6 @@ export class StreamingMessageAggregator {
     // also clear when idle, since then every replayed turn came after it. With a stream active,
     // the seed may hold that stream's own writes, which no replayed row precedes.
     let todosFromReplay = false;
-    const applyReplayedResult = (toolName: string, input: unknown, output: unknown): void => {
-      // Replay deliberately omits the live context so historical events don't re-fire
-      // user-visible side effects: assisted-review pins don't light up as "new" and notify
-      // results don't re-send browser notifications on every hydration.
-      this.processToolResult(toolName, input, output);
-      if (toolName === "todo_write" && hasSuccessResult(output) && parseTodoWriteInput(input)) {
-        todosFromReplay = true;
-      }
-    };
     if (!opts?.skipDerivedState) {
       // Replay historical messages in order to reconstruct derived state
       for (const message of chronologicalMessages) {
@@ -1407,15 +1384,8 @@ export class StreamingMessageAggregator {
 
         if (message.role === "assistant") {
           for (const part of message.parts) {
-            if (!isDynamicToolPart(part)) continue;
-            if (part.state === "output-available") {
-              applyReplayedResult(part.toolName, part.input, part.output);
-            }
-            // Bash-only: the calls a bash part made through `xum tool`, right after it.
-            for (const call of this.bridgeCallsOf(message.id, part.toolCallId) ?? []) {
-              if (call.state === "output-available") {
-                applyReplayedResult(call.toolName, call.input, call.output);
-              }
+            if (isDynamicToolPart(part) && this.replayToolPart(message.id, part)) {
+              todosFromReplay = true;
             }
           }
         }
@@ -1449,6 +1419,30 @@ export class StreamingMessageAggregator {
         this.clearPendingStreamLifecycleState();
       }
     }
+  }
+
+  /**
+   * Replays a tool part's result, then the results of the calls it made through `xum tool`
+   * (bash-only), right after it. True when one of them was a todo_write that set the list.
+   */
+  private replayToolPart(messageId: string, part: DynamicToolPart): boolean {
+    let setTodos = false;
+    const bridged = this.bridgeCallsOf(messageId, part.toolCallId) ?? [];
+    for (const call of [part, ...bridged]) {
+      if (call.state !== "output-available") continue;
+      // Replay deliberately omits the live context so historical events don't re-fire
+      // user-visible side effects: assisted-review pins don't light up as "new" and notify
+      // results don't re-send browser notifications on every hydration.
+      this.processToolResult(call.toolName, call.input, call.output);
+      if (
+        call.toolName === "todo_write" &&
+        hasSuccessResult(call.output) &&
+        parseTodoWriteInput(call.input)
+      ) {
+        setTodos = true;
+      }
+    }
+    return setTodos;
   }
 
   private messageContributesDerivedState(message: MuxMessage): boolean {

@@ -79,11 +79,6 @@ function isToolRow(message: DisplayedMessage): message is AskUserQuestionToolMes
   return message.type === "tool";
 }
 
-/** The dock's id for a bridged question: its bash row's id and the bridged call's id. */
-export function bridgedQuestionRowId(bashRowId: string, callId: string): string {
-  return `${bashRowId}/${callId}`;
-}
-
 /** The bridged ask_user_question calls a bash row made that returned, as question rows. */
 function bridgedQuestionRows(message: DisplayedMessage): AskUserQuestionToolMessage[] {
   if (message.type !== "tool" || message.toolName !== "bash") return [];
@@ -92,7 +87,7 @@ function bridgedQuestionRows(message: DisplayedMessage): AskUserQuestionToolMess
       ? [
           {
             type: "tool",
-            id: bridgedQuestionRowId(message.id, call.toolCallId),
+            id: `${message.id}/${call.toolCallId}`,
             historyId: message.historyId,
             toolCallId: call.toolCallId,
             toolName: call.toolName,
@@ -124,6 +119,22 @@ export function withBridgedQuestionRows(
     rows?.push(message, ...questions);
   });
   return rows ?? messages;
+}
+
+/**
+ * The transcript rows that hold an open question: its own row, or for a bridged question
+ * (bash-only) the bash row it docks from.
+ */
+export function findOpenQuestionTranscriptRowIds(
+  workspaceId: string | undefined,
+  messages: readonly DisplayedMessage[]
+): Set<string> {
+  const open = new Set(findOpenAskUserQuestions(workspaceId, messages).map((row) => row.id));
+  const rowIds = new Set(open);
+  for (const message of messages) {
+    if (bridgedQuestionRows(message).some((row) => open.has(row.id))) rowIds.add(message.id);
+  }
+  return rowIds;
 }
 
 /**
