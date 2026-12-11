@@ -826,13 +826,10 @@ function liftWorkflow(schema: Json, value: Json): Json {
     );
   if (Array.isArray(value) && schema.items !== undefined)
     return mapItems(schema.items, value, liftWorkflow);
-  // A name an allOf branch declares again is merged as allOf (workflowObject): the provider merges
-  // the branch into the node's own schema, so the lift goes through each part's branches too.
-  let lifted = value;
-  if (Array.isArray(schema.allOf))
-    for (const part of schema.allOf) lifted = liftWorkflow(part, lifted);
-  const branch = branchesOf(schema).find((option) => accepts(option, lifted));
-  return branch === undefined ? lifted : liftWorkflow(branch, lifted);
+  // No lift goes through an allOf on a node that is no object: the sanitizer deletes allOf and
+  // merges only an object's type and properties, so the provider sends such a value as written.
+  const branch = branchesOf(schema).find((option) => accepts(option, value));
+  return branch === undefined ? value : liftWorkflow(branch, value);
 }
 
 /** A branch as it is written, for a reader that is not the host's Ajv. */
@@ -2887,9 +2884,9 @@ const CAMPAIGN_SHAPES: readonly Shape[] = [
     ),
   },
   {
-    // c is an array typed only by an allOf: the provider merges it in, so strict mode closes the
-    // free-form items and the lift drops their keys, and items that differ only by those keys
-    // arrive equal (seed 61 of the round trip's campaign).
+    // c is an array typed only by an allOf: the sanitizer deletes the allOf and merges nothing
+    // into a node that is no object, so the provider sends c as written (an open {}), the free-form
+    // items keep their keys and arrive distinct (seed 61 of the round trip's campaign).
     name: "unique free-form items in an array an allOf types",
     enters: ["a lifted value differs from its original"],
     paths: ["workflow"],
@@ -3293,13 +3290,8 @@ function roundTrip(schema: Json, value: Json, nulls = true): Json {
     );
   if (Array.isArray(value) && schema.items !== undefined)
     return mapItems(schema.items, value, (items, item) => roundTrip(items, item, nulls));
-  // As the lift does: a value that an allOf part types (an array whose items only the part
-  // declares) goes through that part too.
-  let back = value;
-  if (Array.isArray(schema.allOf))
-    for (const part of schema.allOf) back = roundTrip(part, back, nulls);
-  const branch = branchesOf(schema).find((option) => accepts(option, back));
-  return branch === undefined ? back : roundTrip(branch, back, nulls);
+  const branch = branchesOf(schema).find((option) => accepts(option, value));
+  return branch === undefined ? value : roundTrip(branch, value, nulls);
 }
 
 const workflowHistory: fc.Arbitrary<SchemaHistory> = fc.record({
