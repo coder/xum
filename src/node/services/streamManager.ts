@@ -199,6 +199,20 @@ function hasSuccessfulRequiredToolResult(
 }
 
 /**
+ * The tools a swap prefix lists (the same list as the turn's own transition: native deferred
+ * tools stay unlisted until loaded) and the native deferred ones its rows may reference.
+ */
+function prefixSwapToolNames(request: Pick<StreamRequestConfig, "tools" | "toolSearchState">) {
+  const tools = request.tools ?? {};
+  const deferLoadingToolNames = [...collectDeferLoadingToolNames(tools)];
+  return {
+    toolNamesForSentinel:
+      computeLoadedToolNames(request.toolSearchState)?.sort() ?? Object.keys(tools),
+    ...(deferLoadingToolNames.length > 0 ? { deferLoadingToolNames } : {}),
+  };
+}
+
+/**
  * Record a settled step's budget decision as the stop cause and say whether to stop.
  * A blocked decision throws: the settled results do not fit the context budget.
  */
@@ -1009,22 +1023,17 @@ export class StreamManager {
     // cached prefix and can send a form that provider rejects.
     const providerForMessages = info?.request.providerForMessages;
     if (!info || providerForMessages == null) return null;
-    const tools = info.request.tools ?? {};
-    const deferLoadingToolNames = [...collectDeferLoadingToolNames(tools)];
     return {
       systemPrefix: requestSystemPrefix(info.request.messages),
       cacheEnabled: info.request.cacheEnabled ?? false,
       preparation: {
         effectiveAgentId: info.initialMetadata?.agentId ?? "exec",
-        // Same list as the turn's own transition: native deferred tools stay unlisted until loaded.
-        toolNamesForSentinel:
-          computeLoadedToolNames(info.request.toolSearchState)?.sort() ?? Object.keys(tools),
+        ...prefixSwapToolNames(info.request),
         effectiveThinkingLevel: ThinkingLevelSchema.parse(info.thinkingLevel ?? "off"),
         modelString: info.model,
         providerForMessages,
         anthropicCacheTtl: info.request.anthropicCacheTtl,
         toolCallReplayNamespace: info.request.toolCallReplayNamespace,
-        ...(deferLoadingToolNames.length > 0 ? { deferLoadingToolNames } : {}),
       },
     };
   }
