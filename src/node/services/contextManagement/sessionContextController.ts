@@ -258,7 +258,7 @@ export class SessionContextController {
 
   isTokenBudgetActive(
     options?: SendMessageOptions,
-    isEnabled: (id: ExperimentId) => boolean = (id) => this.host.isExperimentEnabled(id)
+    isEnabled: (id: ExperimentId) => boolean = (id) => this.host.isWindowExperimentEnabled(id)
   ): boolean {
     const selection = resolveContextStrategy({
       isEnabled,
@@ -524,7 +524,7 @@ export class SessionContextController {
       // RLM keep-recent floor: stamp on-send auto-compaction requests with
       // the durable tail-start sequence. No-op when RLM is off.
       if (autoCompactionRequest.metadata.type === "compaction-request") {
-        const enabled = isRlmModeEnabled((id) => this.host.isExperimentEnabled(id));
+        const enabled = isRlmModeEnabled((id) => this.host.isWindowExperimentEnabled(id));
         const stamp = await computeKeepRecentTailStamp(
           this.deps.historyService,
           this.host.workspaceId,

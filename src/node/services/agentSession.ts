@@ -2162,7 +2162,7 @@ export class AgentSession {
       emitChatEvent: (event) => this.emitChatEvent(event),
       onCompactionComplete: (metadata) => onCompactionComplete?.(metadata),
       onIdleCompactionOutcome: (success) => onIdleCompactionOutcome?.(success),
-      isExperimentEnabled: (id) => this.windowExperimentSet().has(id),
+      isWindowExperimentEnabled: (id) => this.windowExperimentSet().has(id),
     };
     this.contextController = options.contextManagement.openSession(contextHost);
 
@@ -7410,7 +7410,7 @@ export class AgentSession {
     const cache = new Map<string, CachedMemoryContext>();
     // The rows open the new window, so its first row keys the saved context.
     const windowKey = contextWindowKey(messages);
-    const experiments = enabledExperimentSet((id) => this.aiService.isExperimentEnabled(id));
+    const experiments = this.liveExperimentSet();
 
     const providersConfig = this.getProvidersConfigSafe();
     const minThinkingLevel = resolveMinimumThinkingLevel(
@@ -13725,10 +13725,20 @@ export class AgentSession {
    * thinking block whose prefix changed (we send prefixMismatchBehavior "drop_block").
    */
   private windowExperimentSet(): ReadonlySet<ExperimentId> {
-    this.windowExperiments ??= enabledExperimentSet((id) => this.aiService.isExperimentEnabled(id));
+    this.windowExperiments ??= this.liveExperimentSet();
     return this.windowExperiments;
   }
 
+  /** The flags as they are now: what a new context window starts with. */
+  private liveExperimentSet(): ReadonlySet<ExperimentId> {
+    return enabledExperimentSet((id) => this.aiService.isExperimentEnabled(id));
+  }
+
+  /**
+   * Restore the saved window state once per session. Every path that reads an experiment for a
+   * turn (startup recovery, send, stream start) awaits this first, and the send path reads one
+   * before it reads history, so this reads the window key itself.
+   */
   private ensureWindowStateRestored(): Promise<void> {
     this.windowStateRestore ??= (async () => {
       try {
@@ -13762,9 +13772,12 @@ export class AgentSession {
       for (const [modelString, cached] of saved.contexts) {
         if (!map.has(modelString)) map.set(modelString, cached);
       }
-      if (saved.experiments == null) return;
-      this.windowExperiments = saved.experiments;
-      this.savedMemoryContextWindowKey = windowKey;
+      // A file from an older build has no experiment set. Leaving the saved key unset makes the
+      // next save rewrite the file with this window's set.
+      if (saved.experiments != null) {
+        this.windowExperiments = saved.experiments;
+        this.savedMemoryContextWindowKey = windowKey;
+      }
     })();
     return this.memoryContextRestore;
   }
@@ -14383,6 +14396,8 @@ export class AgentSession {
     /** Skill-directory variables for directive commands (skillDirectoryEnv). */
     env: Record<string, string>;
   }): Promise<string> {
+    // Live flag, not the window's set: this gate runs SKILL.md shell commands, so turning it off
+    // must stop them at once. Its output lands in a new tail row, so the prefix stays the same.
     if (!this.aiService.isExperimentEnabled(EXPERIMENT_IDS.SKILL_DYNAMIC_CONTEXT)) {
       return args.body;
     }

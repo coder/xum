@@ -67,7 +67,7 @@ export interface SessionContextHost {
     readonly systemMessageTokens: number | undefined;
     readonly providersConfig: ProvidersConfigMap | null;
   };
-  isExperimentEnabled(id: ExperimentId): boolean;
+  isWindowExperimentEnabled(id: ExperimentId): boolean;
   /** Full invalidation retains budget-clear → continuous-reset → usage-clear ordering. */
   transitionContextState(transition: "invalidate" | "clear-usage"): void;
   /** Called after observation ownership clears and before its waiters resume. */
