@@ -3569,6 +3569,21 @@ describe.skipIf(process.platform === "win32")("bash-only calls", () => {
       expect(result.output.split("sleep 30").length - 1).toBe(5);
     }, 15000);
 
+    it("names a process started by an absolute path by its file and arguments", async () => {
+      await using env = setup("test-bash-only-survivor-path");
+      const longDir = path.join(env.config.cwd, "a".repeat(120));
+      fs.mkdirSync(longDir);
+      const longSleep = path.join(longDir, "sleep-tool");
+      fs.writeFileSync(longSleep, 'sleep "$1"\n', { mode: 0o755 });
+
+      const result = expectBackground(
+        await env.run(bashOnlyView(`/bin/sh ${shellQuote(longSleep)} 30 --marker-arg &`, 60_000))
+      );
+
+      // The 120-character folder would push the arguments past the line's cut.
+      expect(result.output).toContain("--marker-arg");
+    }, 15000);
+
     it("writes what it prints later to the record's log", async () => {
       await using env = setup("test-bash-only-survivor-log");
 

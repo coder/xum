@@ -1,3 +1,4 @@
+import * as path from "node:path";
 import type { ExecProcessGroup, ExecStream } from "@/node/runtime/Runtime";
 import { raceWithAbortAndTimeout } from "@/node/utils/concurrency/withTimeout";
 import type { HostClock } from "@/node/utils/hostClock";
@@ -97,7 +98,12 @@ export class BashCallWork {
     const { listed, total } = await this.group.members(SURVIVORS_LISTED);
     const lines = listed.map(({ pid, command }) => {
       // One line each: a subshell's command line is its parent's, the call's whole script.
-      const line = command.replace(/\s+/g, " ");
+      // An absolute path names its file only: a `xum tool` child's node binary and CLI bundle
+      // paths would otherwise fill the line before its arguments.
+      const line = command
+        .split(/\s+/)
+        .map((word) => (word.startsWith("/") ? path.posix.basename(word) : word))
+        .join(" ");
       return line.length > SURVIVOR_COMMAND_CHARS
         ? `  ${pid} ${line.slice(0, SURVIVOR_COMMAND_CHARS)}…`
         : `  ${pid} ${line}`;
