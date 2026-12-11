@@ -243,6 +243,37 @@ function lineHistorySequence(line: Buffer): unknown {
   return isPlainObject(metadata) ? metadata.historySequence : undefined;
 }
 
+/**
+ * Rotation fails closed when the rows it would seal hold Number.MAX_SAFE_INTEGER ahead of a row
+ * with a lower safe sequence: it throws, and both files stay as they are (Decision by Thomas
+ * Kosiewski (GitHub ThomasK33), 2026-12-11). The archive's newest sequence is read from its tail,
+ * and no floor holds a sequence past the maximum (only safe integers count), so once those rows
+ * left chat.jsonl nothing would count the maximum and an append could take it again.
+ *
+ * `sequences` holds each line's lineHistorySequence. A line is parsed again, as a row the way the
+ * archive's tail scan reads it, only from the first line at the maximum on.
+ */
+function refuseToSealHiddenMaximum(lines: readonly Buffer[], sequences: readonly unknown[]): void {
+  const rowHolds = (index: number) =>
+    parseHistoryRow(lines[index].toString("utf-8"))?.metadata?.historySequence === sequences[index];
+  const maxAt = sequences.findIndex(
+    (sequence, index) => sequence === Number.MAX_SAFE_INTEGER && rowHolds(index)
+  );
+  if (maxAt === -1) return;
+  const lowerAfter = sequences.some(
+    (sequence, index) =>
+      index > maxAt &&
+      isSafeNonNegativeInteger(sequence) &&
+      sequence < Number.MAX_SAFE_INTEGER &&
+      rowHolds(index)
+  );
+  if (lowerAfter) {
+    throw new Error(
+      `Rotation left chat.jsonl as it is: a row before its latest boundary holds historySequence ${Number.MAX_SAFE_INTEGER} ahead of a lower one, and no floor can hold a sequence past it`
+    );
+  }
+}
+
 /** The lines of `raw`, each with its newline; a torn last line has none. */
 function splitHistoryLines(raw: Buffer): Buffer[] {
   // latin1 decodes one character per byte, so each match's offsets are byte offsets.
@@ -2987,15 +3018,16 @@ export class HistoryService {
     // Parsed equality loses duplicate-key reset markers. Compare exact bytes,
     // including whitespace and invalid UTF-8, before discarding a replayed row.
     const fingerprint = (line: Buffer) => createHash("sha256").update(line).digest("hex");
-    const prefixRows = splitHistoryLines(sealedPrefix).map(
-      (line): { line: Buffer; fingerprint?: string } => {
-        const sequence = lineHistorySequence(line);
-        if (!isNonNegativeInteger(sequence) || sequence > archivedMaxSequence) return { line };
-        const key = fingerprint(line);
-        candidates.add(key);
-        return { line, fingerprint: key };
-      }
-    );
+    const sealedLines = splitHistoryLines(sealedPrefix);
+    const sequences = sealedLines.map(lineHistorySequence);
+    refuseToSealHiddenMaximum(sealedLines, sequences);
+    const prefixRows = sealedLines.map((line, index): { line: Buffer; fingerprint?: string } => {
+      const sequence = sequences[index];
+      if (!isNonNegativeInteger(sequence) || sequence > archivedMaxSequence) return { line };
+      const key = fingerprint(line);
+      candidates.add(key);
+      return { line, fingerprint: key };
+    });
     const verifiedCopies = new Set<string>();
     if (candidates.size > 0) {
       await this.iterateForward(archivePath, (_messages, rawBytes) => {

@@ -3418,6 +3418,21 @@ function checkRotation(
   return pass;
 }
 
+/**
+ * chat.jsonl alone, `sealed` before a boundary that holds no sequence, and one refused append: the
+ * appends take no sequence, so the range of sealed sequences ends at Number.MAX_SAFE_INTEGER.
+ */
+const sealedAtMax = (generated: RotationHistory, ...sealed: LineHistory[]): RotationHistory => ({
+  ...withOps(generated, op("append", 0, "stale")),
+  archive: [],
+  noChat: false,
+  chat: [...sealed, line(COMPACTION_BOUNDARY, { sequence: SEQUENCES.indexOf("missing") })],
+  tornEnd: false,
+  floor: floorNamed("absent"),
+  base: 2,
+  replay: 0,
+});
+
 const rotationReached = (plan: RotationPlan): string[] => {
   const chat = plan.chat ?? [];
   const boundaryAt = chat.findLastIndex((line) => line.kind === "boundary");
@@ -3573,17 +3588,48 @@ oracleProperty({
         }),
       },
       {
-        // Only a refused append, so the out-of-order row takes Number.MAX_SAFE_INTEGER itself.
         name: "Number.MAX_SAFE_INTEGER sealed ahead of a lower sequence",
         enters: [
           "rotation at load",
           "sealed rows hold Number.MAX_SAFE_INTEGER ahead of a lower sequence",
         ],
-        build: (generated: RotationHistory): RotationHistory => ({
-          ...sealsNewestAhead(generated, "absent", op("append", 0, "stale")),
-          base: 2,
-          replay: 0,
-        }),
+        build: (generated: RotationHistory): RotationHistory =>
+          sealedAtMax(
+            generated,
+            line(MESSAGE, { sequence: SEQUENCES.indexOf("out of order") }),
+            line(MESSAGE, { role: ASSISTANT })
+          ),
+      },
+      // Its rivals, which rotate: the maximum sealed last, a line that is no row at the maximum,
+      // and a lower sequence after the maximum in a line that is no row.
+      {
+        name: "Number.MAX_SAFE_INTEGER sealed last",
+        enters: ["rotation at load"],
+        build: (generated: RotationHistory): RotationHistory =>
+          sealedAtMax(generated, line(MESSAGE), line(MESSAGE, { role: ASSISTANT })),
+      },
+      {
+        name: "a line that is no row at Number.MAX_SAFE_INTEGER sealed ahead of a lower row",
+        enters: ["rotation at load", "sealed line that is no row"],
+        build: (generated: RotationHistory): RotationHistory =>
+          sealedAtMax(
+            generated,
+            line(formNamed("boundary with malformed parts"), {
+              sequence: SEQUENCES.indexOf("out of order"),
+            }),
+            line(MESSAGE, { role: ASSISTANT })
+          ),
+      },
+      {
+        name: "Number.MAX_SAFE_INTEGER sealed ahead of a line that is no row with a lower sequence",
+        enters: ["rotation at load", "sealed line that is no row"],
+        build: (generated: RotationHistory): RotationHistory =>
+          sealedAtMax(
+            generated,
+            line(MESSAGE, { sequence: SEQUENCES.indexOf("out of order") }),
+            // The non-message JSON that holds historySequence 1e6.
+            line(formNamed("non-message JSON"), { variant: NON_MESSAGE_COUNT - 1 })
+          ),
       },
       ...(["respelled compaction boundary", "respelled reset boundary"] as const).map((form) => ({
         // The key letter escaped (or the colon spaced): the provider read takes the row for the
