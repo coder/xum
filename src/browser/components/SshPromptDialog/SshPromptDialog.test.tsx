@@ -174,6 +174,34 @@ describe("SshPromptDialog", () => {
     expect(getByRole("button", { name: "Cancel" })).not.toBeNull();
   });
 
+  it("shows a clone's SSH endpoint before the server-written credential prompt", async () => {
+    const { getByText } = renderDialog();
+
+    await waitFor(() => expect(subscribeMock).toHaveBeenCalledTimes(1));
+    await enqueueRequest({
+      ...MOCK_CREDENTIAL_REQUEST,
+      cloneEndpoint: { host: "git.example.com", port: 2222 },
+    });
+
+    const endpoint = getByText("git.example.com:2222");
+    const prompt = getByText(MOCK_CREDENTIAL_REQUEST.prompt);
+    expect(
+      endpoint.compareDocumentPosition(prompt) & Node.DOCUMENT_POSITION_FOLLOWING
+    ).toBeTruthy();
+  });
+
+  it("omits the default SSH port from a clone's endpoint", async () => {
+    const { getByText } = renderDialog();
+
+    await waitFor(() => expect(subscribeMock).toHaveBeenCalledTimes(1));
+    await enqueueRequest({
+      ...MOCK_CREDENTIAL_REQUEST,
+      cloneEndpoint: { host: "github.com", port: 22 },
+    });
+
+    expect(getByText("github.com")).not.toBeNull();
+  });
+
   it("credential submit sends typed response", async () => {
     const { container, getByRole, queryByRole } = renderDialog();
 
