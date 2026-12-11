@@ -194,6 +194,7 @@ describe("continuous prefix prepareStep and journal", () => {
       messageId: "live",
       model,
       modelString: "anthropic:claude-sonnet-4-5",
+      providerForMessages: "anthropic",
       messages: originalMessages,
       historySequence: 1,
       system: "system",
@@ -1265,6 +1266,65 @@ describe("continuous prefix prepareStep and journal", () => {
     }
   );
 
+  it.each([
+    { modelString: "anthropic:claude-opus-5-5", wire: "anthropic" },
+    { modelString: "openrouter:anthropic/claude-opus-5-5", wire: "anthropic" },
+    { modelString: "bedrock:anthropic.claude-opus-5-5", wire: "anthropic" },
+    { modelString: "coder:prod-ai/claude-opus-5-5", wire: "anthropic" },
+    { modelString: "openrouter:openai/gpt-5", wire: "openai" },
+    { modelString: "coder:google/gemini-3-pro", wire: "openai" },
+  ] as const)(
+    "a swap prefix for $modelString prepares its rows for the $wire wire as the live request did",
+    async ({ modelString, wire }) => {
+      // The live request prepares its messages for the wire its model speaks
+      // (wireProviderName), not for the model string's prefix: Claude behind OpenRouter gets
+      // Anthropic's PDF names and one user message per turn, GPT behind OpenRouter one item per row.
+      const journal = journalFixture();
+      journal.prefixSourceRows = [
+        journal.boundary,
+        createMuxMessage("user-1", "user", "first, this"),
+        createMuxMessage("user-2", "user", "read this", undefined, [
+          {
+            type: "file",
+            mediaType: "application/pdf",
+            url: "data:application/pdf;base64,JVBERi0xLjQK",
+            filename: "q3.report_final.pdf",
+          },
+        ]),
+        createMuxMessage("user-3", "user", "current prompt"),
+      ];
+      const live = await assemblePromptPayload({
+        modelString,
+        providerForMessages: wire,
+        effectiveThinkingLevel: "off",
+        effectiveAgentId: "exec",
+        toolNamesForSentinel: [],
+        workspaceId,
+        systemMessage: "",
+        history: journal.prefixSourceRows,
+        postCompactionAttachments: journal.postCompactionAttachments,
+      });
+      const turn = await startLiveTurn({
+        requestOptions: {
+          modelString,
+          messages: live.messages,
+          providerForMessages: wire,
+          toolCallReplayNamespace: live.toolCallReplayNamespace,
+        },
+      });
+      const prepared = turn.manager.getPrefixSwapPreparation(workspaceId);
+      assert(prepared, "Expected a live stream to prepare");
+      // As the journal writer does (ContinuousCompactor.activateSwap).
+      journal.preparation = prepared.preparation;
+      journal.cacheEnabled = prepared.cacheEnabled;
+      const conversation = (messages: ai.ModelMessage[]) =>
+        stripMessageCacheControl(messages.filter((message) => message.role !== "system"));
+      expect(conversation(await rebuildContinuousPrefix(journal, workspaceId))).toEqual(
+        conversation(live.messages)
+      );
+    }
+  );
+
   it("a swapped prefix lists only deferred tools a retained search still loads (#5262)", async () => {
     const journal = journalFixture();
     journal.preparation.deferLoadingToolNames = ["jira_create_issue", "slack_send_message"];
@@ -1525,6 +1585,7 @@ describe("continuous prefix prepareStep and journal", () => {
               data: {
                 model,
                 modelString: nextModel,
+                providerForMessages: "anthropic",
                 messages: payload.messages,
                 system: payload.system,
                 tools: payload.tools,
@@ -1564,7 +1625,8 @@ describe("continuous prefix prepareStep and journal", () => {
   });
 
   it("after a refusal fallback, a swap prefix converts its rows for the fallback's client", async () => {
-    const nextModel = "anthropic:fallback-model";
+    // GPT behind an OpenRouter model string: the OpenAI wire, read through OpenRouter's namespace.
+    const nextModel = "openrouter:openai/fallback-model";
     let fallbackStarted: () => void = () => undefined;
     const started = new Promise<void>((resolve) => {
       fallbackStarted = resolve;
@@ -1584,7 +1646,7 @@ describe("continuous prefix prepareStep and journal", () => {
                 system: "system",
                 tools: undefined,
                 thinkingLevel: "off" as const,
-                // The fallback model runs through OpenRouter.
+                providerForMessages: "openai",
                 toolCallReplayNamespace: "openrouter",
               },
             }),
@@ -1605,9 +1667,10 @@ describe("continuous prefix prepareStep and journal", () => {
       ],
     });
     await started;
-    expect(
-      turn.manager.getPrefixSwapPreparation(workspaceId)?.preparation.toolCallReplayNamespace
-    ).toBe("openrouter");
+    expect(turn.manager.getPrefixSwapPreparation(workspaceId)?.preparation).toMatchObject({
+      providerForMessages: "openai",
+      toolCallReplayNamespace: "openrouter",
+    });
   });
 
   for (const family of ["anthropic", "openai"]) {
@@ -1800,6 +1863,7 @@ describe("continuous prefix prepareStep and journal", () => {
                   data: {
                     model,
                     modelString: nextModel,
+                    providerForMessages: family,
                     messages: preparedMessages,
                     system: payload.system,
                     tools: payload.tools,

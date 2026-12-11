@@ -135,18 +135,21 @@ export function buildFallbackPrepareOptions(
  * Whether the fallback request may keep the continuous-compaction prefix swap.
  * Fallback preparation can combine consecutive tool-only steps from the live
  * Mux row. An internal cut is no longer a provable wire-message boundary.
- * The prefix holds its rows as the parent's client reads them, so the fallback's
- * client must read the same providerOptions namespace (a native web search
- * replays natively only to the Anthropic API).
+ * The prefix holds its rows as they were prepared for the parent's wire and as
+ * its client reads them, so the fallback's messages must be prepared for the
+ * same provider and its client must read the same providerOptions namespace (a
+ * native web search replays natively only to the Anthropic API).
  */
 export function canReuseFallbackPrefix(
-  family: string | undefined,
   consumedSwap: ContinuousPrefixSwap,
   preparedThinkingLevel: string | undefined,
-  nextRequest: Pick<StreamRequestConfig, "tools" | "toolCallReplayNamespace">
+  nextRequest: Pick<
+    StreamRequestConfig,
+    "tools" | "providerForMessages" | "toolCallReplayNamespace"
+  >
 ): boolean {
   return (
-    family === consumedSwap.journal.providerFamily &&
+    nextRequest.providerForMessages === consumedSwap.journal.preparation.providerForMessages &&
     nextRequest.toolCallReplayNamespace ===
       consumedSwap.journal.preparation.toolCallReplayNamespace &&
     consumedSwap.journal.liveTailCopySpec.partIndex === 0 &&
@@ -535,6 +538,7 @@ export class RefusalFallback {
       tools: prepared.tools,
       providerOptions: prepared.providerOptions,
       anthropicCacheTtl: prepared.anthropicCacheTtl,
+      providerForMessages: prepared.providerForMessages,
       toolCallReplayNamespace: prepared.toolCallReplayNamespace,
       maxOutputTokens: fallbackState.original.maxOutputTokens,
       callSettingsOverrides: prepared.callSettingsOverrides,
@@ -573,11 +577,8 @@ export class RefusalFallback {
     nextRequest: StreamRequestConfig,
     prepared: PreparedModelFallback
   ): Promise<void> {
-    const family = this.deps
-      .resolveMetadataModel(prepared.modelString, prepared.providersConfig)
-      .split(":", 1)[0];
     let messages: ModelMessage[] | null = null;
-    if (canReuseFallbackPrefix(family, consumedSwap, prepared.thinkingLevel, nextRequest)) {
+    if (canReuseFallbackPrefix(consumedSwap, prepared.thinkingLevel, nextRequest)) {
       messages = await this.recordFallbackPrefixSwap(
         swap,
         consumedSwap,

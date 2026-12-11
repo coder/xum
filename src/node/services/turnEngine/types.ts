@@ -153,6 +153,7 @@ export interface PreparedModelFallback {
   tools: Record<string, Tool> | undefined;
   providerOptions?: Record<string, unknown>;
   anthropicCacheTtl?: AnthropicCacheTtl;
+  providerForMessages?: string;
   toolCallReplayNamespace?: string;
   headers?: Record<string, string | undefined>;
   callSettingsOverrides?: ResolvedCallSettingsOverrides;
@@ -280,6 +281,12 @@ export interface StreamRequestConfig {
   providerOptions?: Record<string, unknown>;
   /** The turn's Anthropic cache-marker TTL, so prefix markers built later match its markers. */
   anthropicCacheTtl?: AnthropicCacheTtl;
+  /**
+   * The provider the messages were prepared for (the factory's wireProviderName, which an
+   * explicit gateway string such as openrouter:anthropic/<model> resolves to its upstream), so a
+   * prefix rebuilt later prepares its rows the same way.
+   */
+  providerForMessages?: string;
   /**
    * The providerOptions namespace the messages were converted for (PromptPayload), so a prefix
    * rebuilt later converts its rows the same way.
