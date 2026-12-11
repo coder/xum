@@ -2,6 +2,7 @@ import * as path from "node:path";
 import assert from "@/common/utils/assert";
 import { getErrorMessage } from "@/common/utils/errors";
 import { z } from "zod";
+import { EXPERIMENT_IDS, type ExperimentId } from "@/common/constants/experiments";
 import type { Config } from "@/node/config";
 import { log } from "@/node/services/log";
 import { nodeSessionFiles } from "@/node/services/sessionFiles/nodeSessionFiles";
@@ -10,7 +11,8 @@ import type { MemorySessionContext } from "@/node/services/memoryService";
 import { isErrnoWithCode } from "@/node/utils/fs";
 
 /**
- * Session file that holds the memory context of the current context window.
+ * Session file that holds the memory context and the experiment set of the current context
+ * window.
  *
  * Why it exists: AgentSession freezes the memory context (memory index in the memory tool
  * description) per context window. The cache lived
@@ -18,7 +20,8 @@ import { isErrnoWithCode } from "@/node/utils/fs";
  * meanwhile. The next request then had a different system prompt or tool list. Anthropic
  * rejected every replayed thinking block with a 400 ("The `system` prompt differs from the one
  * this block was created with"), the repair dropped all earlier thinking, and the prompt cache
- * missed. Seen live after each server upgrade: 20 to 30 workspaces per restart.
+ * missed. Seen live after each server upgrade: 20 to 30 workspaces per restart. The window's
+ * experiment set is frozen and saved here for the same reason (AgentSession.windowExperimentSet).
  */
 export const MEMORY_CONTEXT_FILE_NAME = "memory-context.json";
 
@@ -48,16 +51,34 @@ const MemoryContextFileSchema = z.object({
   /** Id of the first history row of the window the contexts belong to. */
   windowKey: z.string().min(1),
   contexts: z.record(z.string(), CachedMemoryContextSchema),
+  /**
+   * The window's experiment set (AgentSession.windowExperimentSet). Absent in files written
+   * before it; an older build drops it on its next save, so a downgrade keeps working. A
+   * malformed value is ignored, never the whole file.
+   */
+  experiments: z.array(z.string()).optional().catch(undefined),
 });
 
 type MemoryContextFile = z.infer<typeof MemoryContextFileSchema>;
 
+const KNOWN_EXPERIMENT_IDS: ReadonlySet<string> = new Set(Object.values(EXPERIMENT_IDS));
+
+function isExperimentId(id: string): id is ExperimentId {
+  return KNOWN_EXPERIMENT_IDS.has(id);
+}
+
 /** The file form: only the fields the prompt uses (runtime entries also carry scope and relPath). */
 function toFile(
   windowKey: string,
-  entries: Array<[string, CachedMemoryContext]>
+  entries: Array<[string, CachedMemoryContext]>,
+  experiments: readonly ExperimentId[] | undefined
 ): MemoryContextFile {
-  const data: MemoryContextFile = { version: 1, windowKey, contexts: {} };
+  const data: MemoryContextFile = {
+    version: 1,
+    windowKey,
+    contexts: {},
+    ...(experiments ? { experiments: [...experiments] } : {}),
+  };
   for (const [modelString, cached] of entries) {
     data.contexts[modelString] = {
       // Downgrade compatibility: an older build reuses a saved context only when it holds the
@@ -110,12 +131,13 @@ export class MemoryContextStore {
   }
 
   /**
-   * The saved window key and contexts by model, or null when none is saved, the file is
-   * malformed, or discard() ran during the read.
+   * The saved window key, contexts by model and experiment set (undefined when the file has
+   * none), or null when none is saved, the file is malformed, or discard() ran during the read.
    */
   async load(): Promise<{
     windowKey: string;
     contexts: Map<string, CachedMemoryContext>;
+    experiments: ReadonlySet<ExperimentId> | undefined;
   } | null> {
     const generation = this.generation;
     const raw = await this.enqueue("read", async () => {
@@ -147,23 +169,34 @@ export class MemoryContextStore {
         memoryEnabled: saved.memoryEnabled,
       });
     }
-    return { windowKey: parsed.data.windowKey, contexts };
+    // An id this build does not know (a newer build's experiment) is dropped.
+    const experiments = parsed.data.experiments?.filter(isExperimentId);
+    return {
+      windowKey: parsed.data.windowKey,
+      contexts,
+      experiments: experiments && new Set(experiments),
+    };
   }
 
-  /** Returns true only when the file now holds these contexts. */
+  /** Returns true only when the file now holds these contexts and this experiment set. */
   async save(
     windowKey: string,
-    contexts: ReadonlyMap<string, CachedMemoryContext>
+    contexts: ReadonlyMap<string, CachedMemoryContext>,
+    experiments: ReadonlySet<ExperimentId> | undefined
   ): Promise<boolean> {
     assert(windowKey.length > 0, "MemoryContextStore.save requires a window key");
     const generation = this.generation;
     // Copy now: the caller keeps mutating the map after this returns.
     const entries = [...contexts];
+    const experimentIds = experiments && [...experiments];
     const written = await this.enqueue("write", async () => {
       // A window boundary that ran while this write waited owns the file now.
       if (generation !== this.generation) return false;
       await this.files.promises.mkdir(path.dirname(this.filePath), { recursive: true });
-      await this.files.writeFileAtomic(this.filePath, JSON.stringify(toFile(windowKey, entries)));
+      await this.files.writeFileAtomic(
+        this.filePath,
+        JSON.stringify(toFile(windowKey, entries, experimentIds))
+      );
       return true;
     });
     return written === true;

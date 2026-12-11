@@ -5156,9 +5156,7 @@ describe("AIService.streamMessage compaction boundary slicing", () => {
           contextBudgetRolloverAvailable: state.rolloverAvailable === true,
           workspaceGoalService: goalService,
           additionalSystemInstructions: state.additionalSystemInstructions,
-          ...(state.windowExperiments
-            ? ({ enabledExperiments: new Set(state.windowExperiments) } as object)
-            : {}),
+          enabledExperiments: state.windowExperiments && new Set(state.windowExperiments),
         });
         expect(result.success).toBe(true);
         const request = harness.startStreamCalls.at(-1)!;

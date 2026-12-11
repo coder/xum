@@ -433,9 +433,7 @@ describe("AgentSession token-budget lifecycle", () => {
 
     /** The experiment set the session sent with a request: its context window's set. */
     function experimentsOf(request: Request): ExperimentId[] {
-      const sent = (request as { enabledExperiments?: ReadonlySet<ExperimentId> })
-        .enabledExperiments;
-      return [...(sent ?? [])].sort();
+      return [...(request.enabledExperiments ?? [])].sort();
     }
 
     async function sendAndSettle(h: Awaited<ReturnType<typeof setup>>, message: string) {
@@ -2702,29 +2700,39 @@ describe("AgentSession token-budget lifecycle", () => {
     expect(rolloverRows(rows)).toHaveLength(0);
   });
 
-  test.each(["larger-model", "mode-inactive"] as const)(
-    "a pending handoff is omitted when the dispatching send uses a %s",
-    async (change) => {
+  test("a pending handoff is omitted when the dispatching send uses a larger model", async () => {
+    const h = await setup();
+    expect((await h.session.sendMessage("Start work", options)).success).toBe(true);
+    expect(
+      h.session.queueMessage("Next request", { ...options, model: "openai:gpt-4.1" })
+    ).not.toBeNull();
+    expect((await h.requests[0].onStepSettled?.(step(90_000)))?.decision).toBe("warn");
+    h.settleStream(0, { contextUsage: { inputTokens: 90_000 } });
+    await h.waitForRequest(2);
+    const rows = await allRows(h);
+    expect(warningRows(rows)).toHaveLength(0);
+    expect(rolloverRows(rows)).toHaveLength(0);
+    expect(handoffClaimed(h)).toBe(false);
+    expect(text(rows.at(-1)!)).toBe("Next request");
+    expect(h.requests[1].modelString).toBe("openai:gpt-4.1");
+  });
+
+  // A Token Budget toggle applies at the next context window: the queued send of this window
+  // keeps the mode, so its pending handoff is the same as without the toggle.
+  test.each([false, true])(
+    "a pending handoff reaches the queued send of the same window (Token Budget toggled: %p)",
+    async (toggled) => {
       const h = await setup();
       expect((await h.session.sendMessage("Start work", options)).success).toBe(true);
-      const nextOptions: SendMessageOptions =
-        change === "larger-model" ? { ...options, model: "openai:gpt-4.1" } : options;
-      expect(h.session.queueMessage("Next request", nextOptions)).not.toBeNull();
+      expect(h.session.queueMessage("Next request", options)).not.toBeNull();
       expect((await h.requests[0].onStepSettled?.(step(90_000)))?.decision).toBe("warn");
-      if (change === "mode-inactive") enabledExperiments.delete(EXPERIMENT_IDS.TOKEN_BUDGET);
+      if (toggled) enabledExperiments.delete(EXPERIMENT_IDS.TOKEN_BUDGET);
       h.settleStream(0, { contextUsage: { inputTokens: 90_000 } });
       await h.waitForRequest(2);
       const rows = await allRows(h);
-      expect(warningRows(rows)).toHaveLength(0);
+      expect(warningRows(rows).map(isHandoffRow)).toEqual([true]);
       expect(rolloverRows(rows)).toHaveLength(0);
-      expect(handoffClaimed(h)).toBe(false);
-      if (change === "mode-inactive") {
-        // The ordinary auto-compaction path owns that send; no budget callback is installed.
-        expect(h.requests[1].onStepSettled).toBeUndefined();
-      } else {
-        expect(text(rows.at(-1)!)).toBe("Next request");
-        expect(h.requests[1].modelString).toBe("openai:gpt-4.1");
-      }
+      expect(h.requests[1].onStepSettled).toBeDefined();
     }
   );
 
