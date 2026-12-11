@@ -277,10 +277,11 @@ export function enabledExperimentSet(
  * set its context window started with, so the system prompt and tools stay the same and Anthropic
  * keeps the window's replayed thinking blocks. A "revocable" experiment grants the agent access
  * (notes, code execution, a browser or desktop, other agents, other models, more files), so
- * turning it off must take effect on the next turn, which accepts a changed prefix. Turning any
- * experiment on waits for the next window.
+ * turning it off must take effect on the next turn, which accepts a changed prefix. Turning one on
+ * waits for the next window. A "live" experiment is a mode the user switches to change the tools
+ * on purpose, and the agent picker reads its live flag, so both directions apply on the next turn.
  */
-export const EXPERIMENT_WINDOW_POLICY: Record<ExperimentId, "frozen" | "revocable"> = {
+export const EXPERIMENT_WINDOW_POLICY: Record<ExperimentId, "frozen" | "revocable" | "live"> = {
   [EXPERIMENT_IDS.PROGRAMMATIC_TOOL_CALLING]: "revocable",
   [EXPERIMENT_IDS.RLM]: "revocable",
   [EXPERIMENT_IDS.CONFIGURABLE_BIND_URL]: "frozen",
@@ -300,18 +301,20 @@ export const EXPERIMENT_WINDOW_POLICY: Record<ExperimentId, "frozen" | "revocabl
   [EXPERIMENT_IDS.AUTO_MODEL_ROUTING]: "revocable",
   [EXPERIMENT_IDS.SESSION_TAPES]: "frozen",
   [EXPERIMENT_IDS.PERF_FLIGHT_RECORDER]: "frozen",
-  // On removes tools, so it is the restrictive direction; off waits for the next window.
-  [EXPERIMENT_IDS.BASH_ONLY]: "frozen",
+  [EXPERIMENT_IDS.BASH_ONLY]: "live",
 };
 
-/** The window's set, minus each revocable experiment that is off now. */
+/** A chat's experiments: its window's set, with EXPERIMENT_WINDOW_POLICY applied to the live flags. */
 export function effectiveWindowExperiments(
   windowSet: ReadonlySet<ExperimentId>,
   isLiveEnabled: (id: ExperimentId) => boolean
 ): ReadonlySet<ExperimentId> {
-  return new Set(
-    [...windowSet].filter((id) => EXPERIMENT_WINDOW_POLICY[id] === "frozen" || isLiveEnabled(id))
-  );
+  const enabled: Record<"frozen" | "revocable" | "live", (id: ExperimentId) => boolean> = {
+    frozen: (id) => windowSet.has(id),
+    revocable: (id) => windowSet.has(id) && isLiveEnabled(id),
+    live: (id) => isLiveEnabled(id),
+  };
+  return enabledExperimentSet((id) => enabled[EXPERIMENT_WINDOW_POLICY[id]](id));
 }
 
 export function isExperimentSupportedOnPlatform(

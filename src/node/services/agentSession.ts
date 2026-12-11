@@ -1728,7 +1728,11 @@ export class AgentSession {
       () => this.runStartupRecoveryStep(() => this.settleFinishedStartupPartial()),
       () =>
         this.runStartupRecoveryStep(() => this.requireGoalAcknowledgmentForCrashRecoveredPartial()),
-      () => this.runStartupRecoveryStep(() => this.contextController.recover()),
+      () =>
+        this.runStartupRecoveryStep(async () => {
+          await this.adoptSavedExperiments();
+          return await this.contextController.recover();
+        }),
       () => this.runStartupRecoveryStep(() => this.dispatchPendingFollowUp()),
       () =>
         this.runStartupRecoveryStep(() =>
@@ -1841,6 +1845,10 @@ export class AgentSession {
   /** The window key of the last save or restore; undefined when the file holds no window. */
   private savedMemoryContextWindowKey: string | undefined;
   private windowExperiments: ReadonlySet<ExperimentId> | undefined;
+  /** See adoptSavedExperiments. */
+  private savedExperimentsAdoption: Promise<void> | undefined;
+  /** The window key of a set adopted before its key was checked (adoptSavedExperiments). */
+  private unverifiedExperimentsWindowKey: string | undefined;
 
   /**
    * Cache the last-known experiment state so we don't spam metadata refresh
@@ -5250,6 +5258,7 @@ export class AgentSession {
       return Ok(undefined);
     }
     if (leaseRefusal != null) return Err(createUnknownSendMessageError(leaseRefusal));
+    await this.adoptSavedExperiments();
 
     // Capture before the first automatic gate: a foreign Stop discovered during preparation
     // belongs to a later admission and cannot grant this attempt replacement authority.
@@ -7503,6 +7512,7 @@ export class AgentSession {
         // window's bytes.
         this.memoryContextByModelString = cache;
         this.windowExperiments = experiments;
+        this.unverifiedExperimentsWindowKey = undefined;
         await this.persistWindowState(cache, windowKey, { force: true });
         return prepared.data.start(startOptions);
       },
@@ -13741,12 +13751,28 @@ export class AgentSession {
   }
 
   /**
+   * Once per session, before the first experiment read of startup recovery or a send: take the
+   * saved window set without checking its key, since those paths have not read history yet. It
+   * reads the small saved file, never chat.jsonl (chat open stays windowed, #4961). The stream's
+   * restoreWindowState checks the key and drops a set saved for another window.
+   */
+  private adoptSavedExperiments(): Promise<void> {
+    this.savedExperimentsAdoption ??= (async () => {
+      const saved = await this.memoryContextStore.load();
+      // A restore or a window boundary that ran meanwhile owns the window state.
+      if (saved?.experiments == null || this.memoryContextRestore !== undefined) return;
+      this.windowExperiments = saved.experiments;
+      this.unverifiedExperimentsWindowKey = saved.windowKey;
+    })();
+    return this.savedExperimentsAdoption;
+  }
+
+  /**
    * Restore the window's saved state once per session (after a server restart). The file must
    * name the same window: its first row id. A file left from an older window (a failed delete,
    * or an older build that crossed a boundary without deleting it) is ignored. Memory entries
    * this process already built win: they are what it sent. The saved experiment set wins over
-   * one an earlier read pinned: reads before a session's first stream (startup recovery, the
-   * send path's checks) take the live flags, and only the request must match the window.
+   * one an earlier read pinned.
    */
   private restoreWindowState(windowKey: string | undefined): Promise<void> {
     // A blank id (corrupted history row) is no usable key: skip persistence, never throw.
@@ -13756,7 +13782,12 @@ export class AgentSession {
       const saved = await this.memoryContextStore.load();
       // load() returns null when a window boundary ran during the read. A rollover that
       // started meanwhile swapped in its own map: the saved file is not its window.
-      if (this.memoryContextByModelString !== map || saved?.windowKey !== windowKey) return;
+      if (this.memoryContextByModelString !== map) return;
+      const adoptedKey = this.unverifiedExperimentsWindowKey;
+      this.unverifiedExperimentsWindowKey = undefined;
+      // A set adopted from a file saved for another window: this window takes the live flags.
+      if (adoptedKey !== undefined && adoptedKey !== windowKey) this.windowExperiments = undefined;
+      if (saved?.windowKey !== windowKey) return;
       for (const [modelString, cached] of saved.contexts) {
         if (!map.has(modelString)) map.set(modelString, cached);
       }
@@ -13792,8 +13823,10 @@ export class AgentSession {
   private async discardWindowState(): Promise<void> {
     this.memoryContextByModelString.clear();
     this.windowExperiments = undefined;
-    // The saved file belongs to the window that just ended: never restore it.
+    this.unverifiedExperimentsWindowKey = undefined;
+    // The saved file belongs to the window that just ended: never restore or adopt it.
     this.memoryContextRestore = Promise.resolve();
+    this.savedExperimentsAdoption = Promise.resolve();
     this.savedMemoryContextWindowKey = undefined;
     await this.memoryContextStore.discard();
   }

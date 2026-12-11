@@ -16,6 +16,7 @@ import type { FrontendWorkspaceMetadata } from "@/common/types/workspace";
 import { Err, Ok, type Result } from "@/common/types/result";
 import assert from "@/common/utils/assert";
 import type { SessionContextController } from "./contextManagement/sessionContextController";
+import { MEMORY_CONTEXT_FILE_NAME } from "./memoryContextPersistence";
 import { prepareProviderRequestMessages } from "./turnContextAssembler";
 import { MuxMessageSchema } from "@/common/orpc/schemas/message";
 import { buildHistoryEditPrecondition } from "@/common/utils/history/editTruncation";
@@ -489,10 +490,43 @@ describe("AgentSession token-budget lifecycle", () => {
       await first.session.dispose();
       const h = await setup({ previous: first });
       enabledExperiments.delete(EXPERIMENT_IDS.TOKEN_BUDGET);
+      // The send path decides on-send compaction against a rollover before the stream reads
+      // history: that decision follows the window's set too.
+      const controller = Reflect.get(h.session, "contextController") as SessionContextController;
+      const budgetChecks: boolean[] = [];
+      const isTokenBudgetActive = controller.isTokenBudgetActive.bind(controller);
+      spyOn(controller, "isTokenBudgetActive").mockImplementation((...args) => {
+        const active = isTokenBudgetActive(...args);
+        budgetChecks.push(active);
+        return active;
+      });
       const resumed = await sendAndSettle(h, "After the restart");
+      expect(budgetChecks.length).toBeGreaterThan(1);
+      expect(budgetChecks.every(Boolean)).toBe(true);
       expect(resumed.contextBudgetRolloverAvailable).toBe(true);
       expect(resumed.onStepSettled).toBeDefined();
       expect(experimentsOf(resumed)).toEqual(tokenBudgetWindow);
+    });
+
+    test("a restart ignores a set saved for another window", async () => {
+      const first = await setup();
+      await sendAndSettle(first, "Before the restart");
+      await first.session.dispose();
+      const file = path.join(first.config.sessionsDir, workspaceId, MEMORY_CONTEXT_FILE_NAME);
+      const saved = JSON.parse(await fs.readFile(file, "utf8")) as { windowKey: string };
+      await fs.writeFile(file, JSON.stringify({ ...saved, windowKey: "an-older-window" }));
+      const h = await setup({ previous: first });
+      enabledExperiments.delete(EXPERIMENT_IDS.TOKEN_BUDGET);
+      const resumed = await sendAndSettle(h, "After the restart");
+      expect(experimentsOf(resumed)).toEqual([EXPERIMENT_IDS.MEMORY]);
+    });
+
+    test("turning Bash-only on mid-window applies on the next turn", async () => {
+      const h = await setup();
+      await sendAndSettle(h, "First turn");
+      enabledExperiments.add(EXPERIMENT_IDS.BASH_ONLY);
+      const next = await sendAndSettle(h, "Bash-only on");
+      expect(experimentsOf(next)).toEqual([...tokenBudgetWindow, EXPERIMENT_IDS.BASH_ONLY].sort());
     });
   });
 
