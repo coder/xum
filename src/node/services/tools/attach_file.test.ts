@@ -625,20 +625,20 @@ describe("attach_file and the workspace's scratch dir", () => {
   });
 
   for (const bashOnly of [false, true]) {
-    it(`points a ${bashOnly ? "bash-only" : "flat"} chat at file_read as it calls it`, async () => {
+    it(`names file_read as a ${bashOnly ? "bash-only" : "flat"} chat calls it`, async () => {
       const env = await setup([], { bashOnly });
       using _root = env.root;
       await fs.writeFile(path.join(env.workspace, "notes.txt"), "notes");
-      const fileRead = toolMention("file_read", bashOnly);
 
       const result = expectSuccessfulAttachFileResult(await env.attach("notes.txt"));
 
-      expect(env.tool.description).toContain(`read text with ${fileRead}`);
-      expect(result.value[0]).toMatchObject({ type: "text" });
-      expect(JSON.stringify(result.value[0])).toContain(`Use ${fileRead} `);
-      expect(
-        `${env.tool.description} ${JSON.stringify(result.value[0])}`.includes("xum tool")
-      ).toBe(bashOnly);
+      const description = env.tool.description;
+      if (typeof description !== "string") throw new Error("Expected a string description");
+      const fileRead = toolMention("file_read", bashOnly);
+      // The description and the display-only notice each name it once, in the form this chat calls.
+      for (const text of [description, JSON.stringify(result.value[0])]) {
+        expect(text.match(/(`xum tool )?file_read`?/g)).toEqual([fileRead]);
+      }
     });
   }
 });
