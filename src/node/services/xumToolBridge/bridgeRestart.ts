@@ -74,29 +74,73 @@ function describeCall(call: OpenBridgeCall): string {
   return label !== undefined ? `xum tool ${call.toolName} ${label}` : `xum tool ${call.toolName}`;
 }
 
-function describeWork(work: StartedWork | null): string {
+const RETRIED = "the next Xum start tries again";
+
+/** What the wake says a restart did to a call's work, and what it could not end. */
+function describeWork(work: StartedWork | null, unended: readonly string[]): string {
   if (work === null) return "";
-  return work.kind === "tasks"
-    ? ` It stopped task ${work.taskIds.join(", ")}.`
-    : ` It interrupted workflow run ${work.runId}.`;
+  if (work.kind === "workflow_run") {
+    return unended.length === 0
+      ? ` It interrupted workflow run ${work.runId}.`
+      : ` It could not interrupt workflow run ${work.runId}; ${RETRIED}.`;
+  }
+  const stopped = work.taskIds.filter((taskId) => !unended.includes(taskId));
+  const parts = [
+    stopped.length > 0 ? ` It stopped task ${stopped.join(", ")}.` : "",
+    unended.length > 0 ? ` It could not stop task ${unended.join(", ")}; ${RETRIED}.` : "",
+  ];
+  return parts.join("");
 }
 
-async function endWork(deps: BridgeRestartDeps, call: OpenBridgeCall): Promise<void> {
-  const work = call.work;
-  if (work === null) return;
+/** Runs one step that ends a call's work: false when it failed, which is logged. */
+async function ended(call: OpenBridgeCall, end: () => Promise<void>): Promise<boolean> {
   try {
-    if (work.kind === "tasks") {
-      for (const taskId of work.taskIds) await deps.stopTask(call.workspaceId, taskId);
-    } else {
-      await deps.interruptRun(call.workspaceId, work.runId);
-    }
+    await end();
+    return true;
   } catch (error) {
     log.warn("[xum-tool-bridge] could not end the work of a call left open by a restart", {
       workspaceId: call.workspaceId,
       callId: call.callId,
       error: getErrorMessage(error),
     });
+    return false;
   }
+}
+
+/** Ends what an open call started, each task on its own; returns the IDs it could not end. */
+async function endWork(deps: BridgeRestartDeps, call: OpenBridgeCall): Promise<string[]> {
+  const work = call.work;
+  if (work === null) return [];
+  if (work.kind === "workflow_run") {
+    const interrupted = await ended(call, () => deps.interruptRun(call.workspaceId, work.runId));
+    return interrupted ? [] : [work.runId];
+  }
+  const unended: string[] = [];
+  for (const taskId of work.taskIds) {
+    if (!(await ended(call, () => deps.stopTask(call.workspaceId, taskId)))) unended.push(taskId);
+  }
+  return unended;
+}
+
+/**
+ * Ends one open call; returns the work it could not end. A call whose work did not all end keeps
+ * its record, so the next start tries again and task recovery does not resume what it names.
+ */
+async function endOpenCall(deps: BridgeRestartDeps, call: OpenBridgeCall): Promise<string[]> {
+  if (call.endedByShutdown === true) {
+    // The shutdown already stopped its work and closed it in the log.
+    await deps.sideLog.forgetOpenCall(call);
+    return [];
+  }
+  const unended = await endWork(deps, call);
+  if (unended.length > 0) return unended;
+  await deps.sideLog.end(call, {
+    input: call.input,
+    output: { error: ENDED_BY_RESTART },
+    ui_only: null,
+    ok: false,
+  });
+  return [];
 }
 
 /**
@@ -117,20 +161,9 @@ export async function endBridgeCallsLeftOpen(
     return new Map();
   }
   for (const call of open) {
-    if (call.endedByShutdown === true) {
-      // The shutdown already stopped its work and closed it in the log.
-      await deps.sideLog.forgetOpenCall(call);
-    } else {
-      await endWork(deps, call);
-      await deps.sideLog.end(call, {
-        input: call.input,
-        output: { error: ENDED_BY_RESTART },
-        ui_only: null,
-        ok: false,
-      });
-    }
+    const unended = await endOpenCall(deps, call);
     const logPath = path.join(deps.sideLog.sessionDir(call.workspaceId), BRIDGE_CALL_LOG_FILE);
-    const line = `background call \`${describeCall(call)}\` (log: ${logPath}) was ${ENDED_BY_RESTART}.${describeWork(call.work)}`;
+    const line = `background call \`${describeCall(call)}\` (log: ${logPath}) was ${ENDED_BY_RESTART}.${describeWork(call.work, unended)}`;
     lines.set(call.workspaceId, [...(lines.get(call.workspaceId) ?? []), line]);
   }
   return new Map([...lines].map(([workspaceId, calls]) => [workspaceId, calls.join("\n")]));

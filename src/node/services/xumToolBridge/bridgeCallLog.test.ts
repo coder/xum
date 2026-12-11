@@ -68,6 +68,18 @@ describe("bridge call log", () => {
     expect(await log.listOpenCalls()).toEqual([]);
   });
 
+  test("keeps a call's latest work when its creates record more children one by one", async () => {
+    const { log, sessionDir } = await sessions();
+    await log.start(key("c1"), { prompt: "p", n: 2 }, null);
+    await log.spawned(key("c1"), { prompt: "p", n: 2 }, { kind: "tasks", taskIds: ["t1"] });
+    await log.spawned(key("c1"), { prompt: "p", n: 2 }, { kind: "tasks", taskIds: ["t1", "t2"] });
+
+    expect((await readBridgeCalls(sessionDir))[0]?.work).toEqual({
+      kind: "tasks",
+      taskIds: ["t1", "t2"],
+    });
+  });
+
   // Startup reads the open calls before the server listens, experiment on or off.
   test("finds the open calls with one folder read, however many workspaces exist", async () => {
     const { log, root } = await sessions();

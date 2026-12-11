@@ -29,6 +29,36 @@ function key(workspaceId: string, callId: string, toolName: string): BridgeCallK
 }
 
 describe("a restart ends the blocking calls left open", () => {
+  test("tries every child when one stop fails, and keeps the call open for the next start", async () => {
+    const root = await xumRoot("bridge-restart-stop-fails", ["ws-1"]);
+    const sideLog = root.sideLog();
+    await sideLog.start(key("ws-1", "c1", "task"), { title: "Pair" }, null);
+    await sideLog.spawned(
+      key("ws-1", "c1", "task"),
+      { title: "Pair" },
+      { kind: "tasks", taskIds: ["t1", "t2"] }
+    );
+    const stopped: string[] = [];
+
+    const notices = await endBridgeCallsLeftOpen({
+      sideLog,
+      stopTask: (_ws, taskId) => {
+        if (taskId === "t1") return Promise.reject(new Error("config write failed"));
+        stopped.push(taskId);
+        return Promise.resolve();
+      },
+      interruptRun: () => Promise.resolve(),
+    });
+
+    expect(stopped).toEqual(["t2"]);
+    expect(notices.get("ws-1")).toContain("It stopped task t2.");
+    expect(notices.get("ws-1")).toContain("It could not stop task t1");
+    // Its record stays, so the next start tries again and task recovery does not resume t1.
+    expect((await sideLog.listOpenCalls()).map((call) => call.callId)).toEqual(["c1"]);
+    const [call] = await readBridgeCalls(root.sessionDir("ws-1"));
+    expect(call?.result).toBeNull();
+  });
+
   test("stops their tasks, interrupts their runs, closes them and wakes each workspace once", async () => {
     const root = await xumRoot("bridge-restart", ["ws-1", "ws-2"]);
     const sideLog = root.sideLog();

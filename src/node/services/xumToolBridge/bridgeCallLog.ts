@@ -248,7 +248,7 @@ export class BridgeCallLog {
       await journal.append(
         (seq): BridgeCallRow => ({
           seq,
-          id: `${key.callId}:${body.kind}`,
+          id: rowId(key.callId, body),
           callId: key.callId,
           messageId: key.messageId,
           parentToolCallId: key.parentToolCallId,
@@ -384,6 +384,16 @@ function survivingLines(
     const row = parseRow(line);
     return row !== undefined && !removedMessageIds.has(row.messageId);
   });
+}
+
+/**
+ * A row's journal ID; a read keeps the first row of each ID. A call's successive spawned rows name
+ * more and more children (each create that succeeds adds one), so their count tells them apart.
+ */
+function rowId(callId: string, body: RowBody): string {
+  if (body.kind !== "spawned") return `${callId}:${body.kind}`;
+  const count = body.work.kind === "tasks" ? body.work.taskIds.length : 1;
+  return `${callId}:spawned:${count}`;
 }
 
 function parseRow(line: string): BridgeCallRow | undefined {
