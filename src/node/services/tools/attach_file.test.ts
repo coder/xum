@@ -7,6 +7,8 @@ import { MAX_IMAGE_DIMENSION, MAX_SVG_TEXT_CHARS } from "@/common/constants/imag
 import type { AttachFileToolResult } from "@/common/types/tools";
 import { MAX_ATTACH_FILE_SIZE_BYTES } from "@/node/utils/attachments/readAttachmentFromPath";
 import { toolMention } from "@/common/utils/tools/toolMention";
+import { LocalRuntime } from "@/node/runtime/LocalRuntime";
+import type { Runtime } from "@/node/runtime/Runtime";
 import { createAttachFileTool } from "./attach_file";
 import { TestTempDir, createTestToolConfig } from "./testHelpers";
 
@@ -524,7 +526,10 @@ describe("attach_file and the workspace's scratch dir", () => {
   // Run 3 of the Opus 5.5 benchmark: 11 of 56 attach_file calls failed, most on a path to a file
   // the model had just rendered into $XUM_SCRATCH_DIR. A direct tool expands no shell variable,
   // so the model passed the variable literally or guessed the dir.
-  async function setup(files: string[], options?: { bashOnly?: boolean; noScratch?: boolean }) {
+  async function setup(
+    files: string[],
+    options?: { bashOnly?: boolean; noScratch?: boolean; runtime?: (cwd: string) => Runtime }
+  ) {
     const root = new TestTempDir("attach-file-scratch");
     const workspace = path.join(root.path, "workspace");
     const scratch = path.join(root.path, "sessions", "ws", "scratch");
@@ -535,7 +540,7 @@ describe("attach_file and the workspace's scratch dir", () => {
       await fs.mkdir(path.dirname(target), { recursive: true });
       await fs.writeFile(target, png);
     }
-    const config = createTestToolConfig(workspace);
+    const config = createTestToolConfig(workspace, { runtime: options?.runtime?.(workspace) });
     if (options?.noScratch !== true) config.xumEnv = { XUM_SCRATCH_DIR: scratch };
     if (options?.bashOnly === true) config.bashVariant = "bashOnly";
     const tool = createAttachFileTool(config);
@@ -611,6 +616,23 @@ describe("attach_file and the workspace's scratch dir", () => {
       expect(error).not.toContain(path.join(env.scratch, "other.png"));
     });
   }
+
+  it("names the scratch file to pass for a path in a folder it cannot read", async () => {
+    // Off a container, a guessed /root/.xum/scratch is another user's home: stat fails EACCES.
+    class OtherUsersHomeRuntime extends LocalRuntime {
+      override stat(filePath: string, abortSignal?: AbortSignal) {
+        if (!filePath.startsWith("/root/")) return super.stat(filePath, abortSignal);
+        return Promise.reject(new Error(`EACCES: permission denied, stat '${filePath}'`));
+      }
+    }
+    const env = await setup(["v.png"], { runtime: (cwd) => new OtherUsersHomeRuntime(cwd) });
+    using _root = env.root;
+
+    const error = errorOf(await env.attach("/root/.xum/scratch/v.png"));
+
+    expect(error).toStartWith("Permission denied: /root/.xum/scratch/v.png");
+    expect(error).toContain(path.join(env.scratch, "v.png"));
+  });
 
   it("names the scratch dir when it has no file of the missing name", async () => {
     const env = await setup(["sheet.jpg"]);
