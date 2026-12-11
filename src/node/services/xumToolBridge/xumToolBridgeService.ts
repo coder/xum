@@ -38,6 +38,7 @@ import {
   type StartedWork,
 } from "./bridgeCallLog";
 import { bridgedCallContext } from "./bridgedCall";
+import { BRIDGED_OPEN_WORK_MAX, BridgedOpenWork, openWorkOf } from "./bridgedOpenWork";
 import {
   bridgedTool,
   bridgedToolDescription,
@@ -62,6 +63,7 @@ export type BridgeOp = (request: {
   signal: AbortSignal;
   /** Null when this process keeps no side log (tests). */
   sideLog: BridgeCallLog | null;
+  openWork: BridgedOpenWork;
 }) => Promise<unknown>;
 
 export class BridgeRefusal extends Error {
@@ -72,6 +74,22 @@ export class BridgeRefusal extends Error {
   ) {
     super(message);
   }
+}
+
+/** Takes the call's slots of its workspace's open work (bridgedOpenWork.ts), or refuses it. */
+function takeOpenWork(
+  openWork: BridgedOpenWork,
+  workspaceId: string,
+  name: string,
+  input: unknown
+): () => void {
+  const slots = openWorkOf(name, input);
+  const release = openWork.take(workspaceId, slots);
+  if (release !== undefined) return release;
+  throw new BridgeRefusal(
+    429,
+    `bridged calls in this workspace may keep at most ${BRIDGED_OPEN_WORK_MAX} children and workflow runs open; ${openWork.openIn(workspaceId)} are open and this ${name} call starts ${slots}. Wait for reports, then call again.`
+  );
 }
 
 function requestedTool(call: BridgeCall, input: unknown): { name: string; tool: BridgedTool } {
@@ -105,7 +123,7 @@ export const BRIDGE_OPS: Readonly<Record<string, BridgeOp>> = {
     const { name, tool } = requestedTool(call, input);
     return describeBridgedTool(name, tool);
   },
-  call: async ({ call, input, signal, sideLog }) => {
+  call: async ({ call, input, signal, sideLog, openWork }) => {
     const { name, tool } = requestedTool(call, input);
     const request = input as Partial<BridgedToolCallRequest>;
     const format = request.output === "json" ? "json" : "text";
@@ -124,29 +142,35 @@ export const BRIDGE_OPS: Readonly<Record<string, BridgeOp>> = {
       toolName: name,
     };
     const live = liveRecord(key, parsed.value, [...call.processIds][0] ?? null);
-    if (BLOCKING_TOOLS.has(name)) {
-      await sideLog?.start(key, parsed.value, live.processId);
-      call.emitLive({ ...live });
+    const release = takeOpenWork(openWork, call.workspaceId, name, parsed.value);
+    // The slots stay taken until the tool settles: by then what it started reported or was stopped.
+    try {
+      if (BLOCKING_TOOLS.has(name)) {
+        await sideLog?.start(key, parsed.value, live.processId);
+        call.emitLive({ ...live });
+      }
+      const started = async (work: StartedWork) => {
+        live.work = work;
+        await sideLog?.spawned(key, work);
+        call.emitLive({ ...live });
+      };
+      const { answer, output } = await callBridgedTool({
+        name,
+        tool,
+        input: parsed.value,
+        format,
+        signal,
+        toolCallId: key.callId,
+        context: bridgedCallContext({ started }),
+      });
+      const ui_only = getToolOutputUiOnly(output) ?? null;
+      const ended = { output: stripToolOutputUiOnly(output), ui_only, ok: !answer.isError };
+      await sideLog?.end(key, { input: parsed.value, ...ended });
+      call.emitLive({ ...live, result: { ...ended, ts: Date.now() } });
+      return answer;
+    } finally {
+      release();
     }
-    const started = async (work: StartedWork) => {
-      live.work = work;
-      await sideLog?.spawned(key, work);
-      call.emitLive({ ...live });
-    };
-    const { answer, output } = await callBridgedTool({
-      name,
-      tool,
-      input: parsed.value,
-      format,
-      signal,
-      toolCallId: key.callId,
-      context: bridgedCallContext({ started }),
-    });
-    const ui_only = getToolOutputUiOnly(output) ?? null;
-    const ended = { output: stripToolOutputUiOnly(output), ui_only, ok: !answer.isError };
-    await sideLog?.end(key, { input: parsed.value, ...ended });
-    call.emitLive({ ...live, result: { ...ended, ts: Date.now() } });
-    return answer;
   },
 };
 
@@ -285,6 +309,7 @@ export class XumToolBridgeService {
   private stopped = false;
   private readonly ops: ReadonlyMap<string, BridgeOp>;
   readonly sideLog: BridgeCallLog | null;
+  private readonly openWork = new BridgedOpenWork();
 
   constructor(private readonly options: XumToolBridgeServiceOptions) {
     this.ops = new Map(Object.entries(options.ops ?? BRIDGE_OPS));
@@ -437,6 +462,7 @@ export class XumToolBridgeService {
       input,
       signal: AbortSignal.any([disconnected.signal, call.revoked]),
       sideLog: this.sideLog,
+      openWork: this.openWork,
     });
     if (call.revoked.aborted) throw new BridgeRefusal(401, "the token was revoked during the call");
     return result;
