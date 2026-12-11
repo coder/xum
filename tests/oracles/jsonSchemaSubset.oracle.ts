@@ -2867,6 +2867,27 @@ const CAMPAIGN_SHAPES: readonly Shape[] = [
       { allOf: true, allOfExtra: ALL_OF_EXTRAS.indexOf("the first property again, as true") }
     ),
   },
+  {
+    // c is an array typed only by an allOf: the provider merges it in, so strict mode closes the
+    // free-form items and the lift drops their keys, and items that differ only by those keys
+    // arrive equal (seed 61 of the round trip's campaign).
+    name: "unique free-form items in an array an allOf types",
+    enters: ["a lifted value differs from its original"],
+    paths: ["workflow"],
+    root: object([
+      required("c", {
+        kind: "union",
+        keyword: UNION_KEYWORDS.indexOf("allOf"),
+        branches: [
+          {
+            kind: "array",
+            items: leaf("free-form object"),
+            bound: ARRAY_BOUNDS.indexOf("uniqueItems"),
+          },
+        ],
+      }),
+    ]),
+  },
 ];
 
 /** How many seeds after a base's own a constructed history tries to reach its named states. */
