@@ -143,7 +143,7 @@ oracleProperty({
   owns: [
     "src/node/services/tools/bash.ts#consumeOutputStream",
     "src/node/services/tools/bash.ts#createLineHandler",
-    "src/node/services/tools/bash.ts#safeOutputText",
+    "src/node/services/tools/bashOutput.ts#safeOutputText",
     "src/node/services/tools/bash.ts#formatResult",
   ],
   law: {
@@ -202,7 +202,7 @@ oracleProperty({
   owns: [
     "src/node/services/tools/bash.ts#consumeOutputStream",
     "src/node/services/tools/bash.ts#createLineHandler",
-    "src/node/services/tools/bash.ts#safeOutputText",
+    "src/node/services/tools/bashOutput.ts#safeOutputText",
     "src/node/services/tools/bash.ts#overflowToTempFile",
   ],
   law: {
