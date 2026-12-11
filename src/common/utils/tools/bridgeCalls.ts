@@ -7,6 +7,7 @@
  */
 import type { NestedToolCall } from "@/common/orpc/schemas/message";
 import type { BridgeCallRecord } from "@/common/types/stream";
+import type { NewContextUiOnlyPayload } from "@/common/types/tools";
 import { isPlainObject } from "@/common/utils/isPlainObject";
 import {
   getToolOutputUiOnly,
@@ -141,5 +142,8 @@ export function bridgeCallsByBashCall(
  * request sends.
  */
 export function bashResultRequestsNewContext(output: unknown): boolean {
-  return getToolOutputUiOnly(output)?.new_context?.requested === true;
+  // A persisted row's ui_only without the field asks for nothing.
+  return (getToolOutputUiOnly(output)?.new_context ?? NOT_REQUESTED).requested === true;
 }
+
+const NOT_REQUESTED: Partial<NewContextUiOnlyPayload> = {};

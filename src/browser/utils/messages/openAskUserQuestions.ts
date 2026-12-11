@@ -8,7 +8,7 @@ import {
 // Not toolDefinitions.ts: this module is in the main chunk (via the aggregator), and that file
 // would bring every tool schema with it (#7363).
 import { AskUserQuestionToolArgsSchema } from "@/common/utils/tools/askUserQuestionSchemas";
-import { hasFailureResult } from "@/browser/utils/messages/displayedMessageBuilder";
+import { getNestedToolStatus } from "@/browser/features/Tools/Shared/toolStatus";
 
 // Which ask_user_question rows still take answers. One selector serves the dock above the chat
 // input, the transcript stubs and transcript truncation (StreamingMessageAggregator keeps these
@@ -81,32 +81,28 @@ function isToolRow(message: DisplayedMessage): message is AskUserQuestionToolMes
 }
 
 /**
- * The bridged ask_user_question calls a bash row made that returned, as question rows. Only a
- * bash row's nested calls hold one: other rows have no nested calls, and code_execution cannot
- * call the tool (it is ptcExcluded).
+ * The bridged calls a bash row made, as tool rows right after it; the question selectors keep the
+ * ask_user_question ones (isAskUserQuestionRow), as they do of the transcript's own rows. Only a
+ * bash row's nested calls hold a question: other rows have no nested calls, and code_execution
+ * cannot call the tool (it is ptcExcluded).
  */
 function bridgedQuestionRows(message: DisplayedMessage): AskUserQuestionToolMessage[] {
   const tool = message as Extract<DisplayedMessage, { type: "tool" }>;
-  return (tool.nestedCalls ?? []).flatMap((call) =>
-    call.toolName === "ask_user_question" && call.state === "output-available"
-      ? [
-          {
-            type: "tool",
-            id: `${tool.id}/${call.toolCallId}`,
-            historyId: tool.historyId,
-            toolCallId: call.toolCallId,
-            toolName: call.toolName,
-            args: call.input,
-            result: call.output,
-            // The rule a flat question row's status follows.
-            status: hasFailureResult(call.output) ? "failed" : "completed",
-            isPartial: tool.isPartial,
-            historySequence: tool.historySequence,
-            timestamp: call.timestamp,
-          },
-        ]
-      : []
-  );
+  return (tool.nestedCalls ?? []).map((call) => ({
+    type: "tool",
+    id: `${tool.id}/${call.toolCallId}`,
+    historyId: tool.historyId,
+    toolCallId: call.toolCallId,
+    toolName: call.toolName,
+    args: call.input,
+    result: call.output,
+    // The status its line on the bash card shows. A question answers at once (bash-only runs no
+    // plan agent, toolMode.ts), so an interrupted bash call never cuts one off.
+    status: getNestedToolStatus(call.state, call.output, false, call.failed),
+    isPartial: tool.isPartial,
+    historySequence: tool.historySequence,
+    timestamp: call.timestamp,
+  }));
 }
 
 /**
