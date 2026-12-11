@@ -92,6 +92,7 @@ import {
   type BashSandboxApprovalEvent,
   type BridgeCallEvent,
   type BridgeCallRecord,
+  type TaskCreatedEvent,
 } from "@/common/types/stream";
 import { isBridgeCallId } from "@/common/utils/tools/bridgeCalls";
 import { MapStore } from "./MapStore";
@@ -5870,6 +5871,22 @@ export class WorkspaceStore {
     this.checkAndBumpRecencyIfChanged();
   }
 
+  /** A spawned task, listed under its task call until that call ends. */
+  private addLiveTaskId(workspaceId: string, data: TaskCreatedEvent): void {
+    // A bridged spawn's tasks are in its bridge-call record, and no tool-call-end would ever
+    // clear an entry under its id.
+    if (isBridgeCallId(data.toolCallId)) return;
+    const transient = this.assertChatTransientState(workspaceId);
+
+    const prev = transient.liveTaskIds.get(data.toolCallId) ?? [];
+    if (prev.includes(data.taskId)) return;
+
+    transient.liveTaskIds.set(data.toolCallId, [...prev, data.taskId]);
+
+    // Low-frequency: bump immediately so the user can open the child workspace quickly.
+    this.states.bump(workspaceId);
+  }
+
   private processStreamEvent(
     workspaceId: string,
     aggregator: StreamingMessageAggregator,
@@ -5947,18 +5964,7 @@ export class WorkspaceStore {
     }
 
     if (isTaskCreatedEvent(data)) {
-      // A bridged spawn's tasks are in its bridge-call record, and no tool-call-end would ever
-      // clear an entry under its id.
-      if (isBridgeCallId(data.toolCallId)) return;
-      const transient = this.assertChatTransientState(workspaceId);
-
-      const prev = transient.liveTaskIds.get(data.toolCallId) ?? [];
-      if (prev.includes(data.taskId)) return;
-
-      transient.liveTaskIds.set(data.toolCallId, [...prev, data.taskId]);
-
-      // Low-frequency: bump immediately so the user can open the child workspace quickly.
-      this.states.bump(workspaceId);
+      this.addLiveTaskId(workspaceId, data);
       return;
     }
     // Try buffered event handlers (single source of truth)
