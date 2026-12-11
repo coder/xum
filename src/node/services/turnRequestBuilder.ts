@@ -722,6 +722,8 @@ export type OnTurnStartStage = (budget: {
   model: string;
   /** The turn's history rows: their warning rows are this window's stage claims. */
   messages: readonly MuxMessage[];
+  /** The turn runs bash-only: the stage row names `xum tool` commands. Absent: flat. */
+  bashOnly?: boolean;
 }) => Promise<TurnStartStage | undefined>;
 /**
  * A due, unclaimed stage. `publish` resolves false when the send lost its admission first, or
@@ -755,6 +757,7 @@ async function applyTurnStartStage<TMessages, TTail>(input: {
   limit: number | undefined;
   model: string;
   messages: MuxMessage[];
+  bashOnly: boolean;
   rebuild: () => Promise<{
     messages: TMessages;
     systemRecords: TTail;
@@ -769,7 +772,13 @@ async function applyTurnStartStage<TMessages, TTail>(input: {
 }): Promise<TurnStartPayload<TMessages, TTail>> {
   const { onTurnStartStage, estimate, limit, messages, current } = input;
   if (onTurnStartStage == null || estimate == null || limit == null) return current;
-  const stage = await onTurnStartStage({ estimate, limit, model: input.model, messages });
+  const stage = await onTurnStartStage({
+    estimate,
+    limit,
+    model: input.model,
+    messages,
+    bashOnly: input.bashOnly,
+  });
   if (!stage) return current;
   messages.push(stage.row);
   const candidate = await countAndPublishStage(stage, input.rebuild, input.abortSignal);
@@ -4143,6 +4152,7 @@ export class TurnRequestBuilder {
         limit: primaryRequest.contextBudgetLimit,
         model: modelString,
         messages,
+        bashOnly: toolMode === "bashOnly",
         rebuild: () => primaryRequest.rebuildMessagesForThinkingLevel(foldedLevel),
         abortSignal: combinedAbortSignal,
         current: unstaged,

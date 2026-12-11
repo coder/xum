@@ -108,7 +108,7 @@ function isStageOffered(
 /** The stage's warning row, reporting E, and the reserve E′ must leave below the ceiling. */
 function createTurnStartStageRow(
   stage: "handoff" | "final",
-  budget: Pick<Parameters<OnTurnStartStage>[0], "estimate" | "limit">,
+  budget: Pick<Parameters<OnTurnStartStage>[0], "estimate" | "limit" | "bashOnly">,
   threshold: number,
   permissions: StagePermissions
 ): { row: MuxMessage; reserve: number } {
@@ -123,6 +123,7 @@ function createTurnStartStageRow(
       budgetTokens: getContextBudgetHardCeiling(budget.limit),
       ...stageFields,
       ...permissions,
+      bashOnly: budget.bashOnly,
     }),
     reserve: stage === "handoff" ? WARNING_RESERVE_TOKENS : FLUSH_RESERVE_TOKENS,
   };

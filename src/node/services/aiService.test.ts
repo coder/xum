@@ -3425,6 +3425,8 @@ describe("AIService.streamMessage compaction boundary slicing", () => {
         activeTurnThinkingOverride?: ActiveTurnThinkingOverride;
         /** History rows before the turn's user row. */
         earlier?: MuxMessage[];
+        /** The bash-only experiment is on, so the turn runs bash-only. */
+        bashOnly?: boolean;
       } = {}
     ) {
       const metadata = createLocalWorkspaceMetadata("turn-start-stage", xumHomePath);
@@ -3432,6 +3434,7 @@ describe("AIService.streamMessage compaction boundary slicing", () => {
         experimentsService: await experimentsServiceWith(xumHomePath, [
           EXPERIMENT_IDS.TOKEN_BUDGET,
           EXPERIMENT_IDS.MEMORY,
+          ...(options.bashOnly === true ? [EXPERIMENT_IDS.BASH_ONLY] : []),
         ]),
       });
       // Real history and real provider messages: the dispatched payload is what a provider gets.
@@ -3570,6 +3573,17 @@ describe("AIService.streamMessage compaction boundary slicing", () => {
       expect(JSON.stringify(turn.snapshot?.messages)).toContain(
         JSON.stringify(warningTextOf(row)).slice(1, -1)
       );
+    });
+
+    // Bash-only: memory and new_context run as `xum tool` commands through bash.
+    it.each([
+      { name: "bash-only", bashOnly: true },
+      { name: "flat", bashOnly: false },
+    ])("a $name turn's stage row names new_context as that turn calls it", async ({ bashOnly }) => {
+      using xumHome = new DisposableTempDir("ai-turn-start-stage-bash-only");
+      const turn = await runStageTurn(xumHome.path, { bashOnly });
+      expect(turn.sent?.initialMetadata?.toolMode).toBe(bashOnly ? "bashOnly" : undefined);
+      expect(warningTextOf(turn.offered!).includes("`xum tool new_context`")).toBe(bashOnly);
     });
 
     it("a thinking change written during the placeholder append after a published stage applies after dispatch", async () => {
