@@ -314,13 +314,16 @@ const flatCallId = (ordinal: number) => `call-${ordinal}`;
 const bashCallId = (turn: number, step: number) => `bash-${turn}-${step}`;
 const assistantId = (turn: number) => `assistant-${turn}`;
 
-/** A step's shell command in bash-only: the echo, then each call as `xum tool`. */
+/**
+ * A step's shell command in bash-only: each call as `xum tool`, then the echo. The echo ends the
+ * script, so the bash call's own status is its script's, as the flat step's bash call's is: a call
+ * that fails shows on its line, as on its flat card, and exits nonzero to the script.
+ */
 function bashOnlyScript(step: PlannedStep): string {
-  const lines = [`echo ${shellQuote(step.echo)}`];
-  for (const call of step.calls) {
-    lines.push(`xum tool ${call.tool} --json ${shellQuote(JSON.stringify(call.input))}`);
-  }
-  return lines.join("\n");
+  const lines = step.calls.map(
+    (call) => `xum tool ${call.tool} --json ${shellQuote(JSON.stringify(call.input))}`
+  );
+  return [...lines, `echo ${shellQuote(step.echo)}`].join("\n");
 }
 
 function shellQuote(text: string): string {
@@ -581,7 +584,11 @@ interface Session {
   errors: string[];
   faults: DriverFaults;
   tasks: ReturnType<typeof fakeTaskService>;
-  /** Each task call's line on its card while its child runs, by task id. */
+  /**
+   * Each task call's line on its card while its child runs, by task id: read when the child
+   * starts, or at the first render after it if the line was not shown yet (in flat mode a call
+   * can start before its card's event reached the transcript). Null: never shown.
+   */
   whileRunning: Record<string, CallView | null>;
   goals: ReturnType<typeof fakeGoalService>;
   mcp: MCPClientHandle;
@@ -710,6 +717,9 @@ function applyLive(session: Session, event: BridgeCallEvent): void {
 function render(session: Session): void {
   session.live.getDisplayedMessages();
   session.live.getCurrentTodos();
+  for (const [taskId, line] of Object.entries(session.whileRunning)) {
+    if (line === null) session.whileRunning[taskId] = runningTaskCall(session, taskId);
+  }
 }
 
 /** Runs a consumer's handler; a throw is the run's error, as the law reports it. */
