@@ -23,6 +23,10 @@ struct ToolAttachmentCards: View {
                     fileCard(filename: filename, mediaType: mediaType, sizeBytes: sizeBytes,
                              note: "Shown to the user only; not sent to the model as a file attachment.",
                              preview: preview, data: data, unavailableNote: "File data is unavailable for preview or download.")
+                case .omitted(let count):
+                    Text(count == 1 ? "1 more attachment not shown." : "\(count) more attachments not shown.")
+                        .textStyle(.meta)
+                        .foregroundStyle(XumColor.contentSecondary)
                 }
             }
         }

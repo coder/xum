@@ -202,4 +202,44 @@ struct ToolAttachmentTests {
     @Test func normalizeMediaTypeLowercasesTrimsAndDropsParameters() {
         #expect(ToolAttachments.normalizeMediaType(" Image/PNG;charset=utf-8 ") == "image/png")
     }
+
+    // MARK: per-result budget
+
+    @Test func partsPastTheCardCountBudgetCollapseIntoOneOmittedNote() {
+        let parts = (0..<30).map { i in media(.string("aGVsbG8="), "image/png", filename: .string("p\(i).png")) }
+        let cards = ToolAttachments.cards(contentResult(parts))
+        // The list is bounded: exactly the budget's worth of real cards plus one note.
+        #expect(cards.count == ToolAttachments.maxAttachmentCards + 1)
+        #expect(cards[0] == .image(dataUrl: "data:image/png;base64,aGVsbG8=", mediaType: "image/png", filename: "p0.png"))
+        #expect(cards[ToolAttachments.maxAttachmentCards - 1].isImage)
+        guard case .omitted(let count) = cards.last else { Issue.record("expected omitted note"); return }
+        #expect(count == 30 - ToolAttachments.maxAttachmentCards)
+    }
+
+    @Test func partsPastTheByteBudgetCollapseIntoOneOmittedNote() {
+        // Each payload sits under the per-part limit but two plus a third exceed the
+        // 32 MiB total budget; the third must not be scanned, decoded or copied.
+        let big = String(repeating: "a", count: 15_000_000)
+        let cards = ToolAttachments.cards(contentResult([
+            media(.string(big), "application/octet-stream", filename: .string("first.bin")),
+            media(.string(big), "application/octet-stream", filename: .string("second.bin")),
+            media(.string(big), "application/octet-stream", filename: .string("third.bin")),
+        ]))
+        guard cards.count == 3 else { Issue.record("expected two cards plus the note"); return }
+        for i in 0...1 {
+            guard case .downloadOnly(_, let filename, let data) = cards[i] else { Issue.record("expected downloadOnly"); return }
+            #expect(filename == ["first.bin", "second.bin"][i])
+            #expect(data?.count == 15_000_000 / 4 * 3)
+        }
+        guard case .omitted(let count) = cards[2] else { Issue.record("expected omitted note"); return }
+        #expect(count == 1)
+    }
+
+    @Test func aSinglePartOverTheWholeByteBudgetGetsNoCardWithBytes() {
+        let tooBig = String(repeating: "a", count: ToolAttachments.maxTotalBase64Chars + 1)
+        let cards = ToolAttachments.cards(contentResult([media(.string(tooBig), "application/octet-stream")]))
+        #expect(cards.count == 1)
+        guard case .omitted(let count) = cards[0] else { Issue.record("expected omitted note"); return }
+        #expect(count == 1)
+    }
 }

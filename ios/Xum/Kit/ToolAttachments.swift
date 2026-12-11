@@ -27,6 +27,9 @@ nonisolated enum ToolAttachmentCard: Equatable, Hashable, Sendable {
     case downloadOnly(mediaType: String, filename: String?, data: Data?)
     /// User-preview-only file: name/type/size row, optional markdown preview, share.
     case displayFile(mediaType: String, filename: String?, sizeBytes: Int?, preview: ToolAttachmentMarkdownPreview?, data: Data?)
+    /// Parts past the per-result budget (count or total base64) as one note; their
+    /// bytes are never scanned, decoded or copied (web renders its full list instead).
+    case omitted(count: Int)
 
     var isImage: Bool { if case .image = self { return true }; return false }
 }
@@ -46,6 +49,11 @@ nonisolated enum ToolAttachments {
     static let markdownPreviewCharLimit = 50_000
 
     private static let maxBase64Chars = 15_000_000
+    /// Per-result card budget: an MCP result can carry any number of images and the
+    /// backend caps each at 8 MiB but not their total, so the cached cards cap both
+    /// the card count and the combined base64 they hold.
+    static let maxAttachmentCards = 20
+    static let maxTotalBase64Chars = 32 * 1024 * 1024
 
     /// The attachment parts of a tool result: a content result's value array
     /// (attach_file and friends) or a code_execution carrier's `attachments`.
@@ -84,21 +92,34 @@ nonisolated enum ToolAttachments {
     /// How each parsed part renders (web: AttachFileToolCall's split, ToolResultImages'
     /// sanitizeImageData, AttachmentCards' DisplayOnlyFile). The shown label is the
     /// filename or "Attachment (<mediaType>)"; the real filename rides along for Share.
+    /// Parts past the per-result budget collapse into one `.omitted` note and never
+    /// reach the byte scan or decoder.
     static func cards(from parts: [ToolAttachmentPart]) -> [ToolAttachmentCard] {
-        parts.map { part in
+        var cards: [ToolAttachmentCard] = []
+        var totalBase64Chars = 0
+        var omitted = 0
+        for part in parts {
+            if cards.count >= maxAttachmentCards || totalBase64Chars + part.data.count > maxTotalBase64Chars {
+                omitted += 1
+                continue
+            }
+            totalBase64Chars += part.data.count
             let normalized = normalizeMediaType(part.mediaType)
             switch part.kind {
             case .media:
                 if let dataUrl = imageDataUrl(mediaType: part.mediaType, data: part.data) {
-                    return .image(dataUrl: dataUrl, mediaType: normalized, filename: part.filename)
+                    cards.append(.image(dataUrl: dataUrl, mediaType: normalized, filename: part.filename))
+                    continue
                 }
-                return .downloadOnly(mediaType: normalized, filename: part.filename, data: base64Data(part.data))
+                cards.append(.downloadOnly(mediaType: normalized, filename: part.filename, data: base64Data(part.data)))
             case .displayFile:
-                return .displayFile(mediaType: normalized, filename: part.filename,
-                                    sizeBytes: part.sizeBytes, preview: markdownPreview(mediaType: part.mediaType, data: part.data),
-                                    data: base64Data(part.data))
+                cards.append(.displayFile(mediaType: normalized, filename: part.filename,
+                                          sizeBytes: part.sizeBytes, preview: markdownPreview(mediaType: part.mediaType, data: part.data),
+                                          data: base64Data(part.data)))
             }
         }
+        if omitted > 0 { cards.append(.omitted(count: omitted)) }
+        return cards
     }
 
     static func cards(_ output: JSONValue?) -> [ToolAttachmentCard] {
