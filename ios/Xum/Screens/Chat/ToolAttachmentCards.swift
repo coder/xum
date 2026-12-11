@@ -124,21 +124,11 @@ struct ShareAttachmentButton: View {
             ActionLabel(title: "Share", systemImage: "square.and.arrow.up")
         }
         .outlineActionStyle(minHeight: 28)
-        .sheet(item: $file) { shared in ShareFileView(url: shared.url).presentationDetents([.medium, .large]) }
+        .sheet(item: $file) { shared in ShareSheet(url: shared.url) }
     }
 
     private struct SharedFile: Identifiable {
         let url: URL
         var id: String { url.absoluteString }
     }
-}
-
-private struct ShareFileView: UIViewControllerRepresentable {
-    let url: URL
-
-    func makeUIViewController(context: Context) -> UIActivityViewController {
-        UIActivityViewController(activityItems: [url], applicationActivities: nil)
-    }
-
-    func updateUIViewController(_ controller: UIActivityViewController, context: Context) {}
 }
