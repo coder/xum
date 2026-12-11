@@ -306,6 +306,11 @@ const LEAVES: readonly { name: string; schema: Json }[] = [
   // Branches that only constrain the object their parent describes.
   { name: "requires a", schema: { required: ["a"] } },
   { name: "requires b", schema: { required: ["b"] } },
+  // A node without properties that requires a name only its anyOf branch declares.
+  {
+    name: "requires a, which only its anyOf branch declares",
+    schema: { required: ["a"], anyOf: [{ type: "object", properties: { a: { type: "string" } } }] },
+  },
 ];
 const leafNamed = (name: string): number => LEAVES.findIndex((leaf) => leaf.name === name);
 
@@ -838,7 +843,7 @@ const asWritten = (branch: Json): Json => branch;
 /**
  * What the workflow host owes for a value the model sent. `view` is how the reader sees a
  * composition's branch: as the host's Ajv does, unless the caller says otherwise. `inherited`
- * names what the object an allOf branch constrains requires: a null sent there is kept.
+ * names what the object a composition's branch constrains requires: a null sent there is kept.
  */
 function lowerWorkflow(
   schema: Json,
@@ -867,9 +872,10 @@ function lowerWorkflow(
   if (Array.isArray(schema.allOf))
     for (const part of schema.allOf) lowered = lowerWorkflow(part, lowered, view, required);
   // A value inside a composition is matched to the first branch that validates, as the reader
-  // sees the branch: the host, without a property named __proto__.
+  // sees the branch: the host, without a property named __proto__. The branch constrains the
+  // same object, so a null on a name the object requires is kept there too.
   for (const branch of branchesOf(schema)) {
-    const candidate = lowerWorkflow(branch, lowered, view);
+    const candidate = lowerWorkflow(branch, lowered, view, required);
     if (accepts(view(branch), candidate)) return candidate;
   }
   return lowered;
@@ -4552,6 +4558,14 @@ const HOST_VALUES: readonly {
       { m: "s", p: null },
       { a: "s", m: "s", p: null },
     ],
+  },
+  {
+    // c requires a and only its anyOf branch declares it: the null sent there is reported as
+    // sent (a type error beside the anyOf's), not as a missing property.
+    name: "a null on a name the object requires and only its anyOf branch declares",
+    enters: ["a value rejected with errors of several kinds"],
+    root: object([required("c", leaf("requires a, which only its anyOf branch declares"))]),
+    values: [{ c: { a: null } }, { c: { a: null, b: "s" } }],
   },
 ];
 const hostConstructed = HOST_VALUES.map(({ name, values, enters, root }) => ({
