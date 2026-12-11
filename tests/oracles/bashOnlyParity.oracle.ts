@@ -428,7 +428,8 @@ const CONSTRUCTED: readonly {
         { trigger: 2, steps: [] },
         {
           trigger: 0,
-          steps: [step(0, call("todo_write"), call("fixture_explode"), call("complete_goal"))],
+          // A task after the compaction: the live chat still shows its line at a reconnect.
+          steps: [step(0, call("task", 2), call("fixture_explode"), call("complete_goal"))],
         },
       ],
     }),
@@ -525,7 +526,7 @@ oracleProperty({
     "src/node/services/tools/bashResultCalls.ts#withResultCalls",
     "src/node/services/xumToolBridge/bridgeCallLive.ts#bridgeCallLiveEvent",
     "src/node/services/tools/session_history.ts#withBridgedCalls",
-    "src/browser/utils/messages/openAskUserQuestions.ts#withBridgedQuestionRows",
+    "src/browser/utils/messages/openAskUserQuestions.ts#bridgedQuestionRows",
     "src/browser/utils/messages/StreamingMessageAggregator.ts#StreamingMessageAggregator.loadBridgeCalls",
     "src/browser/utils/messages/StreamingMessageAggregator.ts#StreamingMessageAggregator.upsertBridgeCall",
     "src/browser/utils/messages/StreamingMessageAggregator.ts#StreamingMessageAggregator.bridgeCallsOf",
