@@ -2,6 +2,7 @@ import { tool } from "ai";
 import type { BashBackgroundTerminateResult } from "@/common/types/tools";
 import type { ToolConfiguration, ToolFactory } from "@/common/utils/tools/tools";
 import { TOOL_DEFINITIONS } from "@/common/utils/tools/toolDefinitions";
+import { endWatcherOfRun } from "@/node/services/watchers/durableWatchers";
 
 /**
  * Tool for terminating background processes
@@ -31,6 +32,15 @@ export const createBashBackgroundTerminateTool: ToolFactory = (config: ToolConfi
         return {
           success: false,
           error: `Process not found: ${process_id}`,
+        };
+      }
+
+      const watcher = await endWatcherOfRun(config.watchers, process);
+      if (watcher != null) {
+        return {
+          success: true,
+          message: `Process ${process_id} terminated; durable watcher "${watcher}" ended`,
+          display_name: process.displayName,
         };
       }
 

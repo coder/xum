@@ -14,6 +14,7 @@ import type {
 } from "@/node/services/backgroundProcessManager";
 import { truncateUtf8Prefix } from "@/node/utils/utf8";
 import { log } from "@/node/services/log";
+import { isWatcherName } from "@/node/services/watchers/watcherName";
 import { isErrnoWithCode } from "@/node/utils/fs";
 import { MutexMap } from "@/node/utils/concurrency/mutexMap";
 import type { ProcessIdentity } from "@/node/utils/concurrency/processLiveness";
@@ -49,7 +50,6 @@ export interface DurableWatcherSpec {
   name: string;
   /** The full script; `script` on the row is truncated for wake prompts. */
   script: string;
-  cwd: string;
   context: "reset" | "normal" | "compact";
   /** Absent: never expires. */
   expiresAt?: string;
@@ -57,6 +57,8 @@ export interface DurableWatcherSpec {
   maxEvents?: number;
   /** Consecutive runs that exited on their own. */
   failures: number;
+  /** Set at the last failure: the row stays until the end wake is accepted, so a restart keeps it. */
+  ended?: { exitCode?: number; previousRunUnproven?: true; maxEvents?: true };
   /** The run's spawn record, to kill its crash orphan after a restart. */
   outputDir?: string;
   /**
@@ -71,12 +73,18 @@ export interface DurableWatcherSpec {
 const DurableWatcherSpecSchema = z.object({
   name: z.string().min(1),
   script: z.string().min(1),
-  cwd: z.string().min(1),
   context: z.enum(["reset", "normal", "compact"]),
   expiresAt: z.string().optional(),
   cooldownMs: z.number().int().nonnegative(),
   maxEvents: z.number().int().positive().optional(),
   failures: z.number().int().nonnegative(),
+  ended: z
+    .object({
+      exitCode: z.number().int().optional(),
+      previousRunUnproven: z.literal(true).optional(),
+      maxEvents: z.literal(true).optional(),
+    })
+    .optional(),
   outputDir: z.string().optional(),
   spawned: z
     .object({
@@ -95,7 +103,12 @@ const DurableWatcherSpecSchema = z.object({
     })
     .optional()
     .catch(undefined),
-  nextRunAt: z.string().optional(),
+  // A malformed date is dropped, so the run is due now instead of never.
+  nextRunAt: z
+    .string()
+    .refine((value) => Number.isFinite(Date.parse(value)))
+    .optional()
+    .catch(undefined),
 });
 
 export interface BashMonitorRegistryRecord {
@@ -282,6 +295,26 @@ export class BashMonitorRegistryStore {
     });
   }
 
+  /** Rewrites a durable watcher's spec on its run's row; a missing or newer row is left alone. */
+  async updateDurable(
+    ownerWorkspaceId: string,
+    processId: string,
+    createdAt: string,
+    durable: DurableWatcherSpec
+  ): Promise<void> {
+    return this.locks.withLock(ownerWorkspaceId + ":" + processId, async () => {
+      const raw = await fsPromises
+        .readFile(this.file(ownerWorkspaceId, processId), "utf-8")
+        .catch((error: unknown) => {
+          if (isErrnoWithCode(error, "ENOENT")) return null;
+          throw error;
+        });
+      const record = raw != null ? this.parse(raw) : null;
+      if (record?.createdAt !== createdAt) return;
+      await this.writeRecord({ ...record, ownerWorkspaceId, durable });
+    });
+  }
+
   private async writeRecord(record: BashMonitorRegistryRecord): Promise<void> {
     const file = this.file(record.ownerWorkspaceId, record.processId);
     await fsPromises.mkdir(path.dirname(file), { recursive: true });
@@ -424,6 +457,13 @@ export class BashMonitorRegistryStore {
     const parsed = BashMonitorRegistryRecordSchema.safeParse(json);
     if (!parsed.success) {
       log.debug("Skipping malformed bash monitor registry record", { error: parsed.error });
+      return null;
+    }
+    // An earlier build allowed any watcher name. Such a row is skipped whole: loaded as a plain
+    // monitor row, its lost wake would quote the name (see isWatcherName).
+    const name = (json as { durable?: { name?: unknown } }).durable?.name;
+    if (typeof name === "string" && !isWatcherName(name)) {
+      log.debug("Skipping a durable watcher row whose name is no identifier");
       return null;
     }
     return parsed.data;
