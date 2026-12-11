@@ -72,6 +72,8 @@ interface AgentOption {
   aiDefaults?: { model?: string; thinkingLevel?: string };
   /** Whether this agent can be spawned as a subagent */
   subagentRunnable: boolean;
+  /** Why this bash-only chat cannot run the agent: it shows disabled with this reason. */
+  bashOnlyRefusal?: string;
 }
 
 /** Maps well-known agent IDs to lucide icons for the dropdown */
@@ -278,11 +280,14 @@ export const AgentModePicker: React.FC<AgentModePickerProps> = (props) => {
       if (!normalized) {
         return;
       }
+      if (options.find((opt) => opt.id === normalized)?.bashOnlyRefusal != null) {
+        return;
+      }
 
       setAgentId(normalized);
       closePicker();
     },
-    [closePicker, isAgentLocked, setAgentId]
+    [closePicker, isAgentLocked, options, setAgentId]
   );
 
   // Global Cmd/Ctrl+1-9 shortcuts when dropdown is open.
@@ -463,19 +468,25 @@ export const AgentModePicker: React.FC<AgentModePickerProps> = (props) => {
               options.map((opt, index) => {
                 const isHighlighted = index === highlightedIndex;
                 const isSelected = opt.id === normalizedAgentId;
+                const isRefused = opt.bashOnlyRefusal != null;
                 const Icon = getAgentIcon(opt.id);
                 // Keybind label matches the item's position in the dropdown.
                 const keybindLabel = formatNumberedKeybind(index);
 
-                return (
+                const row = (
                   <div
                     key={opt.id}
                     ref={(el) => (dropdownItemRefs.current[index] = el)}
                     role="button"
                     tabIndex={-1}
+                    aria-disabled={isRefused ? "true" : undefined}
                     data-agent-id={opt.id}
                     data-testid="agent-option"
-                    className={composerPickerOptionClass({ isHighlighted, isSelected }, "py-1.5")}
+                    className={composerPickerOptionClass(
+                      { isHighlighted, isSelected },
+                      "py-1.5",
+                      isRefused && "cursor-not-allowed opacity-50"
+                    )}
                     onMouseEnter={() => setHighlightedIndex(index)}
                     onClick={() => handleSelectAgent(opt.id)}
                   >
@@ -495,6 +506,16 @@ export const AgentModePicker: React.FC<AgentModePickerProps> = (props) => {
                       </span>
                     )}
                   </div>
+                );
+                return isRefused ? (
+                  <Tooltip key={opt.id}>
+                    <TooltipTrigger asChild>{row}</TooltipTrigger>
+                    <TooltipContent side="right" align="start">
+                      {opt.bashOnlyRefusal}
+                    </TooltipContent>
+                  </Tooltip>
+                ) : (
+                  row
                 );
               })
             )}
