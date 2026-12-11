@@ -294,6 +294,21 @@ def test_timeout_kwarg_is_instance_local(
     assert "MUX_TIMEOUT_MS" not in MuxAgent(logs_dir=tmp_path / "other")._env
 
 
+def test_mux_runner_starts_xum_through_the_cli_entry_that_serves_xum_tool(
+    tmp_path: Path,
+) -> None:
+    # Xum writes the `xum` shim that bash-only mode's `xum tool` runs only for a process started
+    # through cli/index; started through cli/run.ts, bash gets "xum: command not found".
+    result = _run_mux_runner_smoke(tmp_path, exit_code=0)
+
+    assert result.completed.returncode == 0, result.completed.stderr
+    assert result.args_file.read_text().split()[:3] == [
+        "src/cli/index.ts",
+        "run",
+        "--dir",
+    ]
+
+
 def test_mux_runner_scores_goal_mode_incomplete_exit(tmp_path: Path) -> None:
     result = _run_mux_runner_smoke(tmp_path, exit_code=3, goal_mode="1")
 
