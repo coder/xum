@@ -95,7 +95,8 @@ describe("bridge call log", () => {
 
     const [call] = await readBridgeCalls(sessionDir);
     expect(call?.result?.ok).toBe(false);
-    expect(call?.result?.output).toMatchObject({ error: expect.any(String) });
+    const output = call?.result?.output as { error?: unknown } | undefined;
+    expect(typeof output?.error).toBe("string");
   });
 
   test("stores a truncation marker in place of a payload past the size limit", async () => {
