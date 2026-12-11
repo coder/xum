@@ -36,8 +36,9 @@
  * integer epoch, or an assistant row with `contextBoundaryKind: "reset"`), or just past the latest
  * reset floor (a user row with that reset kind, or an unreadable line holding the reset marker),
  * across the archive and then chat.jsonl. The sequence: a new row's `historySequence` is a safe
- * integer above every safe non-negative sequence a row or the floor file's `next - 1` held;
- * unsafe, negative, fractional and non-numeric values count for nothing and come back unchanged.
+ * integer above every safe non-negative sequence a row or the floor file's `next - 1` held, where
+ * a floor `next` of exactly 2^53 holds Number.MAX_SAFE_INTEGER; other unsafe, negative,
+ * fractional and non-numeric values count for nothing and come back unchanged.
  *
  * For every chat.jsonl and archive of the grammar, getHistoryFromLatestBoundary returns exactly the
  * rows from the start on in file order, getHistoryWindowFromLatestBoundary the newest of them (the
@@ -46,23 +47,23 @@
  * every row and the last n ("rows"). For every file and valid message m, appendToHistory returns Ok
  * and sets m's sequence, and every later read, on the same service and after a restart, returns the
  * earlier rows then m with the workspace id, never merged with torn bytes before it ("append
- * round-trips"). Each new sequence is a safe integer above every safe sequence held, no two equal;
- * an explicit sequence below the next one, or unsafe, and an append whose next sequence would pass
- * Number.MAX_SAFE_INTEGER are refused with the files unchanged and an Err that names the refused
- * sequence ("sequences are fresh"). No read and no append of a valid message throws or returns Err,
- * but for that refusal ("no brick"). After a service's first getHistoryFromLatestBoundary and after
- * every accepted boundary append, chat.jsonl holds no row before its latest durable boundary, and
- * the archive gains every sealed row it did not already hold, exactly once; it already holds a
- * byte-for-byte copy of one of its lines whose sequence is at most its newest. Rotation leaves both
- * files unchanged when the rows before that boundary hold Number.MAX_SAFE_INTEGER ahead of a lower
- * safe sequence, since no floor can hold it ("rotation"). An accepted append that is no boundary
- * adds exactly one line to chat.jsonl, after a newline that ends a torn last line ("one line"). A
- * live service never issues a sequence it issued before, even after an older build removed its
- * newest rows without raising the floor ("live counter"). No call acquires a lock its caller holds
- * ("no lock re-entry"), and every read and append closes every file handle it opens ("handles
- * close"). A row reads back as written, but for the documented normalizations: `cmuxMetadata`
- * becomes `muxMetadata`, `idleCompacted` becomes `compacted: "idle"`, and a tool payload nested
- * deeper than the bound becomes the rejection text.
+ * round-trips"). Each new sequence is a safe integer above every safe sequence held, no two equal,
+ * also after this build's removals and a restart; an explicit sequence below the next one, or
+ * unsafe, and an append whose next sequence would pass Number.MAX_SAFE_INTEGER are refused with the
+ * files unchanged and an Err that names the refused sequence ("sequences are fresh"). No read and
+ * no append of a valid message throws or returns Err, but for that refusal ("no brick"). After a
+ * service's first getHistoryFromLatestBoundary and after every accepted boundary append, chat.jsonl
+ * holds no row before its latest durable boundary, and the archive gains every sealed row it did
+ * not already hold, exactly once; it already holds a byte-for-byte copy of one of its lines whose
+ * sequence is at most its newest. Rotation leaves both files unchanged when the rows before that
+ * boundary hold Number.MAX_SAFE_INTEGER ahead of a lower safe sequence, since no floor can hold it
+ * ("rotation"). An accepted append that is no boundary adds exactly one line to chat.jsonl, after a
+ * newline that ends a torn last line ("one line"). A live service never issues a sequence it issued
+ * before, even after an older build removed its newest rows without raising the floor ("live
+ * counter"). No call acquires a lock its caller holds ("no lock re-entry"), and every read and
+ * append closes every file handle it opens ("handles close"). A row reads back as written, but for
+ * the documented normalizations: `cmuxMetadata` becomes `muxMetadata`, `idleCompacted` becomes
+ * `compacted: "idle"`, and a tool payload nested deeper than the bound becomes the rejection text.
  *
  * The model is the plan's list of lines, each tagged by the grammar with what a reader must see
  * (row, boundary, reset floor, garbage floor or no row) and, for a row, the value it reads back
@@ -76,22 +77,25 @@
  * oversized file in its place); then appends (with and without an explicit sequence), appends on
  * a second live backend over the same files, and restarts. The rotation law adds crash-replay
  * copies of the archive's last lines before the seal, a repaired row that keeps the archive's
- * newest sequence in other bytes, and an archive whose last line has no newline; the live-counter
- * law adds an older build that removes chat.jsonl's newest row.
+ * newest sequence in other bytes, and an archive whose last line has no newline; the sequences
+ * law adds this build's removals (deleteMessages and truncateAfterMessage of chat.jsonl's newest
+ * row, truncateHistory at 1.0); the live-counter law adds an older build that removes chat.jsonl's
+ * newest row.
  * Constructed histories put the rotated BOM boundary, every non-message JSON value, sequences at
  * 2^53 - 2, 2^53 and 1e300 in a row, the floor file and the input, a floor that leaves just the
- * room the appends need and one at Number.MAX_SAFE_INTEGER, floor files no build wrote, appends
- * with no chat.jsonl or an empty one, a torn tail with two appends, a second backend's append
- * between two appends, an oversized boundary, an oversized malformed one and one that is no
- * JSON, an oversized row among the unreadable lines after a garbage floor (the provider scan
- * never parses it), a newline at a scan chunk's first byte, both reset floors, a garbage-only
- * file, a boundary with malformed parts, a BOM-wrapped replay copy, an archive torn at its end,
- * and a load whose rotation seals the newest sequence ahead of an older one (past a linked floor
- * file, a floor directory, and at Number.MAX_SAFE_INTEGER, with rivals that seal it last, twice,
- * in a line that is no row, or ahead of no lower safe sequence) into every campaign. The driver
- * runs real HistoryServices on a temporary root, through a SessionFiles that counts open handles
- * and SessionLocks that refuse a lock already held, and records every read, every append's result
- * and each file's lines.
+ * room the appends need, one at Number.MAX_SAFE_INTEGER and one of exactly 2^53, each removal of
+ * the row at Number.MAX_SAFE_INTEGER before a restart and a stale append, floor files no build
+ * wrote, appends with no chat.jsonl or an empty one, a torn tail with two appends, a second
+ * backend's append between two appends, an oversized boundary, an oversized malformed one and one
+ * that is no JSON, an oversized row among the unreadable lines after a garbage floor (the provider
+ * scan never parses it), a newline at a scan chunk's first byte, both reset floors, a garbage-only
+ * file, a boundary with malformed parts, a BOM-wrapped replay copy, an archive torn at its end, and
+ * a load whose rotation seals the newest sequence ahead of an older one (past a linked floor file,
+ * a floor directory, and at Number.MAX_SAFE_INTEGER, with rivals that seal it last, twice, in a
+ * line that is no row, or ahead of no lower safe sequence) into every campaign. The driver runs
+ * real HistoryServices on a temporary root, through a SessionFiles that counts open handles and
+ * SessionLocks that refuse a lock already held, and records every read, every append's result and
+ * each file's lines.
  *
  * Limits: reset floors come only from the two shapes above, so no other line holds reset evidence
  * and no reset row is over the line limit. An oversized message right after a garbage floor stays
@@ -157,6 +161,8 @@ const DECISION_LAWS =
   "Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-06 (HL-S A): new laws HL-P1 rotation leaves no rows before the latest boundary, HL-P2 an append adds exactly one line, HL-P3 a live service never reissues a sequence, HL-P4 no call waits on a lock its caller already holds.";
 const DECISION_LEAD =
   "Decision by the oracle program lead under delegation from Thomas Kosiewski (GitHub ThomasK33), 2026-12-06";
+const DECISION_FLOOR_AT_MAX =
+  "Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-11 (#8562 follow-up, Option B): a floor file whose next is exactly 2^53 means every safe sequence is taken (for the floor file only; it narrows H-DQ3 B), so removing the row at Number.MAX_SAFE_INTEGER keeps that sequence taken after a restart.";
 const DECISION_SEAL_AT_MAX =
   "Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-11 (#8543 follow-up D1 A): rotation leaves both files unchanged when the rows before the latest boundary hold Number.MAX_SAFE_INTEGER ahead of a lower safe sequence, since no floor can hold it.";
 
@@ -838,7 +844,10 @@ function newestRowSequence(lines: readonly PlanLine[]): number {
   return newest;
 }
 
-/** The floor file's `next`, when it is a safe non-negative integer (H-DQ3 B), else undefined. */
+/**
+ * The floor file's `next`, when it is a safe non-negative integer (H-DQ3 B) or exactly 2^53, which
+ * holds Number.MAX_SAFE_INTEGER (DECISION_FLOOR_AT_MAX); else undefined.
+ */
 function floorNext(plan: Pick<FilePlan, "floor" | "floorName">): number | undefined {
   const floor = plan.floor;
   if (floor === null || NO_FLOOR_FILE.has(plan.floorName)) return undefined;
@@ -846,7 +855,9 @@ function floorNext(plan: Pick<FilePlan, "floor" | "floorName">): number | undefi
     const parsed: unknown = JSON.parse(floor);
     const next =
       typeof parsed === "object" && parsed !== null && "next" in parsed ? parsed.next : undefined;
-    return Number.isSafeInteger(next) && (next as number) >= 0 ? (next as number) : undefined;
+    return (Number.isSafeInteger(next) && (next as number) >= 0) || next === MAX + 1
+      ? (next as number)
+      : undefined;
   } catch {
     return undefined;
   }
@@ -2027,7 +2038,9 @@ interface OpHistory {
    * 0 to 3: append; 4: restart (a new HistoryService on the same root); 5: append on a second
    * backend (another live HistoryService on the same root, which keeps its own counter); 6 (the
    * live-counter law's grammar only): an older build removes chat.jsonl's newest row and leaves
-   * the floor as it was.
+   * the floor as it was; 7 to 9 (the sequences law's grammar only): this build removes the newest
+   * row with deleteMessages (7) or truncateAfterMessage (8), or every row with truncateHistory at
+   * 1.0 (9), each of which reserves the removed sequences in the floor file.
    */
   kind: number;
   form: number;
@@ -2040,7 +2053,11 @@ const MAX_OPS = 3;
 const RESTART = 4;
 const SECOND_APPEND = 5;
 const REMOVE_NEWEST = 6;
-const isAppend = (kind: number): boolean => kind !== RESTART && kind !== REMOVE_NEWEST;
+/** This build's removals, each a HistoryService method (OpHistory.kind 7 to 9). */
+const REMOVALS = ["deleteMessages", "truncateAfterMessage", "truncateHistory"] as const;
+type Removal = (typeof REMOVALS)[number];
+const FIRST_REMOVAL = REMOVE_NEWEST + 1;
+const isAppend = (kind: number): boolean => kind < RESTART || kind === SECOND_APPEND;
 const opFields = {
   form: fc.nat({ max: APPEND_FORMS.length - 1 }),
   sequence: fc.constantFrom(0, 0, 0, 1, 1, ...APPEND_SEQUENCES.map((_, index) => index)),
@@ -2052,6 +2069,24 @@ const opHistory: fc.Arbitrary<OpHistory> = fc.record({
 const opsHistory: fc.Arbitrary<OpsHistory> = fc.record({
   ...fileFields,
   ops: fc.array(opHistory, { minLength: 1, maxLength: MAX_OPS }),
+});
+/** The sequences law's grammar: appends, restarts and this build's removals, one op in five. */
+const MAX_FRESH_OPS = 4;
+const freshOpsHistory: fc.Arbitrary<OpsHistory> = fc.record({
+  ...fileFields,
+  ops: fc.array(
+    fc.record({
+      kind: fc.oneof(
+        { arbitrary: fc.nat({ max: SECOND_APPEND }), weight: 4 },
+        {
+          arbitrary: fc.constantFrom(...REMOVALS.map((_, index) => FIRST_REMOVAL + index)),
+          weight: 1,
+        }
+      ),
+      ...opFields,
+    }),
+    { minLength: 1, maxLength: MAX_FRESH_OPS }
+  ),
 });
 
 interface AppendOp {
@@ -2068,7 +2103,11 @@ interface AppendOp {
   /** Appends after this one that take a sequence. */
   consumingAfter: number;
 }
-type PlanOp = { kind: "restart" } | { kind: "remove newest" } | AppendOp;
+type PlanOp =
+  | { kind: "restart" }
+  | { kind: "remove newest" }
+  | { kind: "removal"; method: Removal }
+  | AppendOp;
 interface OpsPlan extends FilePlan {
   ops: PlanOp[];
   /** The newest sequence the files held before any append. */
@@ -2084,6 +2123,8 @@ function resolveOps(history: OpsHistory): OpsPlan {
   const ops = history.ops.map((op, index): PlanOp => {
     if (op.kind === RESTART) return { kind: "restart" };
     if (op.kind === REMOVE_NEWEST) return { kind: "remove newest" };
+    if (op.kind >= FIRST_REMOVAL)
+      return { kind: "removal", method: REMOVALS[op.kind - FIRST_REMOVAL] };
     const form = APPEND_FORMS[op.form];
     let sequence = APPEND_SEQUENCES[op.sequence];
     // Nothing held yet: no sequence is below the next one, so a stale append is an unsafe one.
@@ -2174,12 +2215,16 @@ function addedLines(before: Buffer | null, after: Buffer | null, id: string): st
 }
 
 /** An older build's rewrite of chat.jsonl without its newest row; the floor stays as it was. */
+/** The index of the newest of `lines` that holds an id (lineToken names a line without one "#"). */
+const newestWithId = (lines: readonly Buffer[]): number =>
+  lines.findLastIndex((line) => !lineToken(line).startsWith("#"));
+
 async function removeNewestRow(root: Root): Promise<void> {
   const chatPath = path.join(root.dir, CHAT_FILE_NAME);
   const bytes = await fs.readFile(chatPath).catch(() => null);
   if (bytes === null) return;
   const lines = fileLines(bytes);
-  const newest = lines.findLastIndex((line) => !lineToken(line).startsWith("#"));
+  const newest = newestWithId(lines);
   if (newest === -1) return;
   const kept = lines.filter((_, index) => index !== newest);
   const ended = bytes.at(-1) === 10;
@@ -2192,6 +2237,27 @@ async function removeNewestRow(root: Root): Promise<void> {
     )
   );
 }
+
+/** The id of chat.jsonl's newest line that holds one, or an id no line holds. */
+async function newestId(root: Root): Promise<string> {
+  const bytes = await fs.readFile(path.join(root.dir, CHAT_FILE_NAME)).catch(() => null);
+  const lines = bytes === null ? [] : fileLines(bytes);
+  const newest = newestWithId(lines);
+  return newest === -1 ? "no-such-row" : lineToken(lines[newest]);
+}
+
+/** This build's removals of the newest row (deleteMessages, truncateAfterMessage) or every row. */
+const REMOVE: Record<
+  Removal,
+  (
+    service: HistoryService,
+    id: string
+  ) => Promise<{ success: true; data: unknown } | { success: false; error: string }>
+> = {
+  deleteMessages: (service, id) => service.deleteMessages(WS, [id]),
+  truncateAfterMessage: (service, id) => service.truncateAfterMessage(WS, id),
+  truncateHistory: (service) => service.truncateHistory(WS, 1.0),
+};
 
 interface AppendRecord {
   outcome: Outcome<null>;
@@ -2280,7 +2346,18 @@ async function driveOps(
         service = root.restart();
         restarts++;
       } else if (op.kind === "remove newest") await removeNewestRow(root);
-      else {
+      else if (op.kind === "removal") {
+        const checkpoint = `op ${index}: ${op.method}`;
+        const id = await newestId(root);
+        const outcome = await attempt(
+          root,
+          checkpoint,
+          () => REMOVE[op.method](service, id),
+          () => null
+        );
+        observe(checkpoint, outcome);
+        endIfHung(outcome);
+      } else {
         const sent = explicitSequence(op, held);
         const message = messageFor(op, sent);
         const before = await readFiles(root);
@@ -2511,7 +2588,8 @@ const opsReached = (plan: OpsPlan): string[] => {
     ...(lines.some((line) => isRow(line.kind) && line.sequence === MAX - 1)
       ? ["sequence just below the maximum"]
       : []),
-    ...(plan.floorName === "2^53" || plan.floorName === "1e300" ? ["huge floor"] : []),
+    ...(plan.floorName === "1e300" ? ["huge floor"] : []),
+    ...(plan.floorName === "2^53" ? ["floor of exactly 2^53"] : []),
     ...(plan.floorName === "above the rows" || plan.floorName === "near the maximum"
       ? ["floor above the rows"]
       : []),
@@ -2526,8 +2604,34 @@ const opsReached = (plan: OpsPlan): string[] => {
     appends.some(({ index }) => index > removeIndex)
       ? ["append after an older build removed the newest row"]
       : []),
+    ...REMOVALS.flatMap((method) =>
+      removesTheMaximum(plan, method)
+        ? [`${method} removes the row at Number.MAX_SAFE_INTEGER, then an append`]
+        : []
+    ),
   ];
 };
+/**
+ * A `method` removal right after the append that takes Number.MAX_SAFE_INTEGER (near the maximum,
+ * with no append after it that takes a sequence), and an append after the removal.
+ */
+function removesTheMaximum(plan: OpsPlan, method: Removal): boolean {
+  return plan.ops.some((removal, index) => {
+    const before = plan.ops[index - 1];
+    return (
+      removal.kind === "removal" &&
+      removal.method === method &&
+      before?.kind === "append" &&
+      before.sequence === "near the maximum" &&
+      before.consumingAfter === 0 &&
+      plan.held + MAX_FRESH_OPS < MAX &&
+      plan.ops.slice(index + 1).some((later) => later.kind === "append")
+    );
+  });
+}
+const REMOVAL_STATES = REMOVALS.map(
+  (method) => `${method} removes the row at Number.MAX_SAFE_INTEGER, then an append`
+);
 const OPS_MEASURED = [
   "a second backend appended between two appends",
   "floor of exactly 256 bytes",
@@ -2553,9 +2657,11 @@ const OPS_MEASURED = [
   "rotation at load",
   "rotation at load seals an out-of-order sequence",
   "append after an older build removed the newest row",
+  "floor of exactly 2^53",
+  ...REMOVAL_STATES,
 ];
 const op = (
-  kind: "append" | "restart" | "second append" | "remove newest",
+  kind: "append" | "restart" | "second append" | "remove newest" | Removal,
   form = 0,
   sequence: AppendSequence = "no metadata"
 ): OpHistory => ({
@@ -2564,6 +2670,9 @@ const op = (
     restart: RESTART,
     "second append": SECOND_APPEND,
     "remove newest": REMOVE_NEWEST,
+    deleteMessages: FIRST_REMOVAL,
+    truncateAfterMessage: FIRST_REMOVAL + 1,
+    truncateHistory: FIRST_REMOVAL + 2,
   }[kind],
   form,
   sequence: sequenceNamed(sequence),
@@ -2882,10 +2991,12 @@ const FRESH_STATES = [
   "huge sequence in a row",
   "sequence just below the maximum",
   "huge floor",
+  "floor of exactly 2^53",
   "floor above the rows",
   "unsafe explicit sequence",
   "stale explicit sequence",
   "safe sequences run out",
+  ...REMOVAL_STATES,
 ];
 
 /** HL-D1: the floor leaves Number.MAX_SAFE_INTEGER, then appends run past it. */
@@ -2926,13 +3037,13 @@ oracleProperty({
   ],
   law: {
     statement:
-      "For every file of the grammar and every sequence of appends and restarts, each new sequence (an append with none) is a safe integer above every safe non-negative sequence a row or the floor file (next - 1) held and every earlier append took, so no two are equal; an explicit sequence below the next one (at most the newest held), one that is no safe non-negative integer, and any append once Number.MAX_SAFE_INTEGER is held are refused with chat.jsonl and the archive unchanged and an Err that names the refused sequence (and, for one below the next, the next).",
-    authority: `historyService.ts, the doc of reserveRemovedHistorySequencesUnderWriteLock ("Sequences are never reused in a workspace", with the user's rationale: memory citations and [id: N] markers name rows by sequence) and of refreshSequenceCounterUnderWriteLock (a foreign backend's appends); historyService.test.ts "should reject stale provided historySequence after restart" and "should ignore malformed persisted numeric sequences when initializing counters". ${DECISION_SAFE} ${DECISION_EXHAUSTED}`,
+      "For every file of the grammar and every sequence of appends, restarts and this build's removals (deleteMessages and truncateAfterMessage of chat.jsonl's newest row, truncateHistory at 1.0), each new sequence (an append with none) is a safe integer above every safe non-negative sequence a row or the floor file (next - 1, where a next of exactly 2^53 holds Number.MAX_SAFE_INTEGER) held and every earlier append took, so no two are equal; an explicit sequence below the next one (at most the newest held), one that is no safe non-negative integer, and any append once Number.MAX_SAFE_INTEGER is held are refused with chat.jsonl and the archive unchanged and an Err that names the refused sequence (and, for one below the next, the next).",
+    authority: `historyService.ts, the doc of reserveRemovedHistorySequencesUnderWriteLock ("Sequences are never reused in a workspace", with the user's rationale: memory citations and [id: N] markers name rows by sequence) and of refreshSequenceCounterUnderWriteLock (a foreign backend's appends); historyService.test.ts "should reject stale provided historySequence after restart" and "should ignore malformed persisted numeric sequences when initializing counters". ${DECISION_SAFE} ${DECISION_EXHAUSTED} ${DECISION_FLOOR_AT_MAX}`,
     limits:
       "Safe sequences in the archive a history starts with increase in file order and stay below chat.jsonl's (the archive's newest sequence is read from its tail; rotation reserves the sequences it seals in the floor file). No lock contention. No writer removes rows without raising the floor (an older build may: reserveRemovedHistorySequencesUnderWriteLock's doc; the live-counter law judges that case).",
   },
   histories: {
-    arbitrary: opsHistory,
+    arbitrary: freshOpsHistory,
     runs: 30,
     fixedSeeds: [1],
     bases: 1,
@@ -2969,13 +3080,46 @@ oracleProperty({
         }),
       },
       {
-        name: "huge floors, then appends",
+        name: "a huge floor, then appends",
         enters: ["huge floor"],
         build: (generated: OpsHistory): OpsHistory => ({
           ...withOps(generated, op("append"), op("restart"), op("append")),
-          floor: floorNamed(generated.floor % 2 === 0 ? "2^53" : "1e300"),
+          floor: floorNamed("1e300"),
         }),
       },
+      {
+        // A next of exactly 2^53 holds Number.MAX_SAFE_INTEGER (DECISION_FLOOR_AT_MAX).
+        name: "a floor of exactly 2^53, then appends",
+        enters: ["floor of exactly 2^53", "safe sequences run out", "stale explicit sequence"],
+        build: (generated: OpsHistory): OpsHistory => ({
+          ...withOps(generated, op("append"), op("restart"), op("append", 1, "stale")),
+          floor: floorNamed("2^53"),
+        }),
+      },
+      ...REMOVALS.map((method) => ({
+        // The append takes Number.MAX_SAFE_INTEGER; once the removal takes its row out of
+        // chat.jsonl, only the floor the removal wrote holds it.
+        name: `${method} removes the row at Number.MAX_SAFE_INTEGER, then a restart and a stale append`,
+        enters: [
+          `${method} removes the row at Number.MAX_SAFE_INTEGER, then an append`,
+          "stale explicit sequence",
+        ],
+        build: (generated: OpsHistory): OpsHistory => ({
+          ...withOps(
+            generated,
+            op("append", 0, "near the maximum"),
+            op(method),
+            op("restart"),
+            op("append", 1, "stale")
+          ),
+          archive: [],
+          noChat: false,
+          chat: [line(MESSAGE), line(MESSAGE, { role: ASSISTANT })],
+          tornEnd: false,
+          floor: floorNamed("absent"),
+          base: 0,
+        }),
+      })),
       {
         name: "a floor at 2^53 - 2, then two appends",
         enters: ["floor above the rows"],
