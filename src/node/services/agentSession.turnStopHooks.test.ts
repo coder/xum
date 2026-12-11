@@ -14,7 +14,10 @@ import { isPluginHookNoticeEvent } from "@/common/orpc/types";
 import type { TodoItem } from "@/common/types/tools";
 import { getTodoFilePath } from "@/node/services/todos/todoStorage";
 import { TURN_STOP_PROMPT_MAX_CHARS } from "./agentPlugins/promptHooks";
-import { TODO_TURN_END_NUDGE } from "@/node/services/agentNotifications/todoTurnEndNudge";
+import {
+  BASH_ONLY_TODO_TURN_END_NUDGE,
+  TODO_TURN_END_NUDGE,
+} from "@/node/services/agentNotifications/todoTurnEndNudge";
 import {
   LAYOUT_TURN_END_NUDGE,
   STATUS_PAGE_TURN_END_NUDGE,
@@ -40,6 +43,7 @@ import { createTestHistoryService } from "./testHistoryService";
 import { nodeClock } from "@/node/utils/hostClock";
 import { registerNoopContinuationBridgeForTest } from "./testDispatchHelpers";
 import { WorkspaceGoalService } from "./workspaceGoalService";
+import { BridgeCallLog } from "./xumToolBridge/bridgeCallLog";
 import { GOAL_CONTINUATION_KIND } from "@/constants/goals";
 
 const workspaceId = "turn-stop-hooks";
@@ -91,10 +95,14 @@ async function setup(
     streamRouting?: (turn: number) => AutoModelRoutingRecord | undefined;
     /** A refusal fallback answered turn N with this model (stream-end metadata). */
     fallbackModel?: (turn: number) => string | undefined;
+    /** Every turn ran bash-only (stream-end metadata). */
+    toolMode?: "bashOnly";
     /** Runs while turn N streams, before it ends. */
     whileStreaming?: (turn: number, h: AgentSessionHarness) => void;
     /** Every turn's status page earns the Agent interface view's turn-end nudge. */
     statusPageNeedsNudge?: boolean;
+    /** The status page check itself (statusPageNeedsNudge stands in for a fixed answer). */
+    statusPageNudge?: NonNullable<AgentSessionAIService["statusPageTurnEndNudge"]>;
     /** The turn-end layout audit: its answer for each call (the audit itself is not under test). */
     layoutNudge?: NonNullable<AgentSessionAIService["layoutTurnEndNudge"]>;
     session?: Omit<AgentSessionHarnessOptions, "workspaceId" | "aiEmitter" | "aiServiceOverrides">;
@@ -113,6 +121,7 @@ async function setup(
         ? { statusPageTurnEndNudge: () => Promise.resolve(STATUS_PAGE_TURN_END_NUDGE) }
         : {}),
       ...(input.layoutNudge != null ? { layoutTurnEndNudge: input.layoutNudge } : {}),
+      ...(input.statusPageNudge != null ? { statusPageTurnEndNudge: input.statusPageNudge } : {}),
       streamMessage: mock<AgentSessionAIService["streamMessage"]>((request) => {
         requests.push(request);
         const messageId = `a${++turns}`;
@@ -139,7 +148,10 @@ async function setup(
                 streamEnd: {
                   type: "stream-end",
                   workspaceId,
-                  metadata: endMetadata(input.fallbackModel?.(turns)),
+                  metadata: {
+                    ...endMetadata(input.fallbackModel?.(turns)),
+                    ...(input.toolMode != null ? { toolMode: input.toolMode } : {}),
+                  },
                   parts: input.parts?.(turns) ?? [{ type: "text", text: `reply ${turns}` }],
                 },
               };
@@ -1130,6 +1142,101 @@ describe("todo turn-end nudge", () => {
     await settle(h);
     expect(streams()).toBe(4);
   });
+
+  // Bash-only: todo_write runs as `xum tool todo_write` inside a bash call; the side log keys it
+  // by the turn's message and the bash call.
+  test("a bash call's successful xum tool todo_write earns the nudge; a failed one does not", async () => {
+    const bashThenReply = (): CompletedMessagePart[] => [
+      {
+        type: "dynamic-tool",
+        toolCallId: "bash-1",
+        toolName: "bash",
+        input: { command: "xum tool todo_write --json @todos.json", description: "todos" },
+        state: "output-available",
+        output: { success: true, output: "", exitCode: 0, wall_duration_ms: 1 },
+      },
+      { type: "text", text: "Fixed." },
+    ];
+    const { h, streams } = await setup({ parts: bashThenReply, toolMode: "bashOnly" });
+    await writeTodos(h, openTodos);
+    const sideLog = new BridgeCallLog({ sessionsDir: h.config.sessionsDir });
+    const bridgedTodoWrite = (messageId: string, ok: boolean) =>
+      sideLog.end(
+        {
+          workspaceId,
+          callId: `xumtool-${messageId}`,
+          messageId,
+          parentToolCallId: "bash-1",
+          toolName: "todo_write",
+        },
+        {
+          input: { todos: openTodos },
+          output: ok ? { success: true } : { success: false, error: "denied" },
+          ui_only: null,
+          ok,
+        }
+      );
+
+    await bridgedTodoWrite("a1", false);
+    await h.session.sendMessage("fix the bug", options);
+    await settle(h);
+    expect(streams()).toBe(1);
+
+    await bridgedTodoWrite("a2", true);
+    await h.session.sendMessage("now lint", options);
+    await settle(h);
+    expect(streams()).toBe(3);
+    // The nudge names todo_write as the `xum tool` command the turn runs it as.
+    expect(await userTexts(h)).toEqual(["fix the bug", "now lint", BASH_ONLY_TODO_TURN_END_NUDGE]);
+  });
+
+  // Bash-only: `xum tool status_update` has no part, so the status page check gets the turn's
+  // side-log calls; a flat turn gets none.
+  const seenRows: Array<{ name: string; toolMode?: "bashOnly"; seen: Array<string[] | null> }> = [
+    { name: "bash-only", toolMode: "bashOnly", seen: [[], ["status_update"]] },
+    { name: "flat", seen: [null, null] },
+  ];
+  test.each(seenRows)(
+    "the status page check of a $name turn reads its bridged calls",
+    async (row) => {
+      const seen: Array<string[] | null> = [];
+      const { h } = await setup({
+        parts: () => [
+          {
+            type: "dynamic-tool",
+            toolCallId: "bash-1",
+            toolName: "bash",
+            input: { command: "xum tool status_update", description: "status" },
+            state: "output-available",
+            output: { success: true, output: "", exitCode: 0, wall_duration_ms: 1 },
+          },
+        ],
+        toolMode: row.toolMode,
+        statusPageNudge: async (_workspaceId, input) => {
+          const bridged = await input.bridgedCalls?.read();
+          seen.push(bridged == null ? null : [...bridged.values()].flat().map((c) => c.toolName));
+          return null;
+        },
+      });
+      await h.session.sendMessage("fix the bug", options);
+      await settle(h);
+      await new BridgeCallLog({ sessionsDir: h.config.sessionsDir }).end(
+        {
+          workspaceId,
+          callId: "xumtool-status",
+          messageId: "a2",
+          parentToolCallId: "bash-1",
+          toolName: "status_update",
+        },
+        { input: { update: "Fixing" }, output: { success: true }, ui_only: null, ok: true }
+      );
+
+      await h.session.sendMessage("now lint", options);
+      await settle(h);
+
+      expect(seen).toEqual(row.seen);
+    }
+  );
 
   test("the nudge reads the list in the session's SessionFiles", async () => {
     const history = await createTestHistoryService({ files: SessionFilesMemory });

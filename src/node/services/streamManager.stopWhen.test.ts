@@ -1,9 +1,11 @@
 import { describe, test, expect, afterEach, mock } from "bun:test";
+import type { BridgeCallRecord } from "@/common/types/stream";
 import type { StreamStopCause } from "@/common/types/streamStopCause";
 import { MuxMessageSchema } from "@/common/orpc/schemas/message";
 import { StreamEndEventSchema } from "@/common/orpc/schemas/stream";
 import type { ToolPolicy } from "@/common/utils/tools/toolPolicy";
 import type { TurnExecutionOptions } from "./streamManager";
+import { withResultCalls } from "./tools/bashResultCalls";
 import { tool } from "ai";
 import { z } from "zod";
 import {
@@ -373,6 +375,56 @@ describe("StreamManager - stopWhen configuration", () => {
     expect(onStepSettled.mock.calls.at(-1)?.[0].newContextRequested).toBe(true);
     // A failed or error-shaped result is not a request.
     await settle({ success: false, error: "denied" });
+    expect(onStepSettled.mock.calls.at(-1)?.[0].newContextRequested).toBe(false);
+  });
+
+  // Bash-only: the model's only local tool is bash, and new_context runs through `xum tool`.
+  test("bash-only: a bash result carrying its new_context request asks for the rollover", async () => {
+    const onStepSettled = mock<NonNullable<TurnExecutionOptions["onStepSettled"]>>(() =>
+      Promise.resolve({ decision: "rollover" })
+    );
+    const {
+      stopWhen: [, stop],
+    } = await startStopWhenTurnForTests({
+      hasQueuedMessages: () => false,
+      onStepSettled,
+      modelString: "anthropic:claude-sonnet-4-5",
+      tools: { bash: tool({ inputSchema: z.object({}) }) },
+      bridgedTools: {
+        session_history: tool({ inputSchema: z.object({}) }),
+        new_context: tool({ inputSchema: z.object({}) }),
+      },
+    });
+    const settle = (output: unknown) =>
+      stop({
+        steps: [
+          {
+            usage: { inputTokens: 90, outputTokens: 10, totalTokens: 100 },
+            toolResults: [{ toolName: "bash", output }],
+          },
+        ],
+      });
+    const ran = { success: true, output: "", exitCode: 0, wall_duration_ms: 1 } as const;
+    const newContext: BridgeCallRecord = {
+      callId: "xumtool-1",
+      messageId: "m",
+      parentToolCallId: "bash-1",
+      toolName: "new_context",
+      input: {},
+      ts: 1,
+      processId: null,
+      work: null,
+      result: { output: { success: true, status: "scheduled" }, ui_only: null, ok: true, ts: 2 },
+    };
+
+    await settle(withResultCalls(ran, [newContext]));
+    expect(onStepSettled.mock.calls.at(-1)?.[0]).toMatchObject({
+      newContextRequested: true,
+      sessionHistoryAvailable: true,
+      newContextAvailable: true,
+    });
+    // Output that only names the tool is no request.
+    await settle({ ...ran, output: "xum tool new_context" });
     expect(onStepSettled.mock.calls.at(-1)?.[0].newContextRequested).toBe(false);
   });
 

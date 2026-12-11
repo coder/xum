@@ -342,6 +342,9 @@ import { isWorkspaceArchived } from "@/common/utils/archive";
 import type { StartupRecoveryState } from "@/node/services/startupRecovery";
 import { judgeLifecycleMarkerOwner } from "@/node/services/lifecycleMarkerOwners";
 import { LegacyTodoNudgePolicyTrace, type ToolPolicy } from "@/common/utils/tools/toolPolicy";
+import { bridgeCallsByBashCall, partsWithBridgedCalls } from "@/common/utils/tools/bridgeCalls";
+import { readBridgeCalls } from "@/node/services/xumToolBridge/bridgeCallLog";
+import { bashOnlySpawnRefusal } from "@/node/services/toolMode";
 import { WorkflowRunStore } from "@/node/services/workflows/WorkflowRunStore";
 import {
   collectReferencedTaskIdsFromTaskToolOutput,
@@ -389,12 +392,17 @@ export class AgentReportWaitTimeoutError extends Error {
   }
 }
 
+/** A child's bridged calls (bash-only), keyed by bashCallKey. */
+type BridgedCallsByBashCall = ReturnType<typeof bridgeCallsByBashCall>;
+
 /** The options of TaskService.waitForAgentReport. */
 interface AgentReportWaitOptions {
   timeoutMs?: number;
   abortSignal?: AbortSignal;
   requestingWorkspaceId?: string;
   backgroundOnMessageQueued?: boolean;
+  /** A blocking `xum tool task` waits (see PendingTaskWaiter.bridged). */
+  bridged?: boolean;
   onExecutionStarted?: () => void | Promise<void>;
 }
 
@@ -7240,6 +7248,10 @@ export class TaskService implements AgentTaskIntegration {
         const hint = await this.describeRunnableAgents(reservation);
         return Err(`Task.createMany: agentId is disabled (${agentId}). ${hint}`);
       }
+      const bashOnlyRefusal = await this.bashOnlySpawnRefusal(reservation);
+      if (bashOnlyRefusal != null) {
+        return Err(`Task.createMany: ${bashOnlyRefusal}`);
+      }
       skipInitHook = frontmatter.subagent?.skip_init_hook === true;
       definitionSource = definition.source;
       frontmatterJson = JSON.stringify(frontmatter);
@@ -9560,6 +9572,38 @@ export class TaskService implements AgentTaskIntegration {
     }
   }
 
+  /**
+   * Bash-only (design 12): why the spawning bash-only turn cannot run this agent as a child, or
+   * null. Reads the agent's chain only for a bash-only spawn.
+   */
+  private async bashOnlySpawnRefusal(
+    target: Pick<
+      TaskCreatePlacement,
+      "args" | "agentId" | "runtime" | "parentWorkspacePath" | "projectPluginsTrusted"
+    > & { readonly parentWorkspaceId: string }
+  ): Promise<string | null> {
+    if (target.args.spawnedFromBashOnly !== true) return null;
+    const readOptions = {
+      projectPluginsTrusted: target.projectPluginsTrusted,
+      runtimeFactory: nodeRuntimeFactory,
+    };
+    const agentDefinition = await readAgentDefinition(
+      target.runtime,
+      target.parentWorkspacePath,
+      target.agentId,
+      readOptions
+    );
+    const chain = await resolveAgentInheritanceChain({
+      runtime: target.runtime,
+      workspacePath: target.parentWorkspacePath,
+      agentId: agentDefinition.id,
+      agentDefinition,
+      workspaceId: target.parentWorkspaceId,
+      ...readOptions,
+    });
+    return bashOnlySpawnRefusal(agentDefinition.id, chain);
+  }
+
   /** Refuses an agent that is unknown, disabled or not runnable as a sub-agent. */
   private async checkTaskAgentRunnable(
     placement: TaskCreatePlacement,
@@ -9587,6 +9631,10 @@ export class TaskService implements AgentTaskIntegration {
       ) {
         const hint = await this.describeRunnableTaskAgents(placement);
         return Err(`Task.create: agentId is disabled (${agentId}). ${hint}`);
+      }
+      const bashOnlyRefusal = await this.bashOnlySpawnRefusal(placement);
+      if (bashOnlyRefusal != null) {
+        return Err(`Task.create: ${bashOnlyRefusal}`);
       }
       skipInitHook = frontmatter.subagent?.skip_init_hook === true;
     } catch (error) {
@@ -15766,6 +15814,18 @@ export class TaskService implements AgentTaskIntegration {
     );
   }
 
+  /** Whether a child's progress report must not wake its parent. */
+  private progressReportWakesNoOne(
+    childWorkspaceId: string,
+    child: Pick<WorkspaceConfigEntry, "workflowTask">
+  ): boolean {
+    // Workflow-owned tasks deliver structured output through WorkflowRunner's journal/result
+    // path. Waking the parent here would background a foreground workflow wait and expose the
+    // internal schema handoff as a user-visible sub-agent update. Bash-only (design 14): a
+    // blocking `xum tool` call prints only the final report.
+    return child.workflowTask != null || this.waiters.hasBridgedWaiter(childWorkspaceId);
+  }
+
   async reportAgentProgress(
     childWorkspaceId: string,
     toolCallId: string,
@@ -15814,12 +15874,7 @@ export class TaskService implements AgentTaskIntegration {
         continuationActive && continuationRecord != null ? continuationRecord : null;
       const parentWorkspaceId = activeExecution?.ownerWorkspaceId ?? directParentWorkspaceId;
 
-      if (childEntry.workspace.workflowTask != null) {
-        // Workflow-owned tasks deliver structured output through WorkflowRunner's journal/result
-        // path. Waking the parent here would background a foreground workflow wait and expose the
-        // internal schema handoff as a user-visible sub-agent update.
-        return;
-      }
+      if (this.progressReportWakesNoOne(childWorkspaceId, childEntry.workspace)) return;
 
       const parentEntry = findWorkspaceEntry(cfg, parentWorkspaceId);
       if (!parentEntry) {
@@ -16364,6 +16419,7 @@ export class TaskService implements AgentTaskIntegration {
       taskId,
       requestingWorkspaceId,
       backgroundOnMessageQueued: false,
+      bridged: true,
       resolve: (report) => {
         waiter.cleanup();
         settle.resolve(report);
@@ -16552,6 +16608,7 @@ export class TaskService implements AgentTaskIntegration {
         taskId: request.taskId,
         requestingWorkspaceId: undefined,
         backgroundOnMessageQueued: false,
+        bridged: request.options?.bridged === true,
         resolve: (report) => {
           session.waiter.cleanup();
           settle.resolve(report);
@@ -20680,7 +20737,7 @@ export class TaskService implements AgentTaskIntegration {
     // terminal report; otherwise recovery asks the child to finish instead of finalizing an update.
     const finalAgentReportArgs =
       !ctx.isCompaction && event.metadata.finishReason === "stop"
-        ? await this.resolveFinalAgentReportArgs(workspaceId, event.parts, {
+        ? await this.resolveFinalAgentReportArgs(workspaceId, event, {
             acceptSchemaShapedWorkflowReport: acceptsSchemaShapedWorkflowReport,
           })
         : null;
@@ -23777,6 +23834,7 @@ export class TaskService implements AgentTaskIntegration {
 
   private async findLatestAgentReportArgsInHistory(
     workspaceId: string,
+    bridgedCalls: () => Promise<BridgedCallsByBashCall>,
     options: { acceptSchemaShapedWorkflowReport?: boolean } = {}
   ): Promise<{ reportMarkdown: string; title?: string; structuredOutput?: unknown } | null> {
     const historyResult = await this.historyService.getHistoryFromLatestBoundary(workspaceId);
@@ -23795,7 +23853,11 @@ export class TaskService implements AgentTaskIntegration {
       }
       // A failed newer report invalidates all older structured candidates. Recovery must
       // produce a fresh successful report rather than scanning backward to stale metadata.
-      const outcome = this.findLatestAgentReportOutcomeInParts(message.parts, options);
+      const parts = await reportPartsOf(
+        { messageId: message.id, parts: message.parts, toolMode: message.metadata?.toolMode },
+        bridgedCalls
+      );
+      const outcome = this.findLatestAgentReportOutcomeInParts(parts, options);
       if (outcome?.kind === "failure") {
         return null;
       }
@@ -23808,14 +23870,21 @@ export class TaskService implements AgentTaskIntegration {
 
   private async resolveFinalAgentReportArgs(
     workspaceId: string,
-    parts: readonly unknown[],
+    event: Pick<StreamEndEvent, "messageId" | "parts" | "metadata">,
     options: { acceptSchemaShapedWorkflowReport?: boolean } = {}
   ): Promise<{ reportMarkdown: string; title?: string; structuredOutput?: unknown } | null> {
-    const finalResponse = this.findFinalAssistantResponseInParts(parts);
+    const finalResponse = this.findFinalAssistantResponseInParts(event.parts);
     if (finalResponse == null) {
       return null;
     }
 
+    // Read once, and only for a bash-only message.
+    let bridgedCallsRead: Promise<BridgedCallsByBashCall> | undefined;
+    const bridgedCalls = () => (bridgedCallsRead ??= this.readBridgedCallsByBashCall(workspaceId));
+    const parts = await reportPartsOf(
+      { messageId: event.messageId, parts: event.parts, toolMode: event.metadata.toolMode },
+      bridgedCalls
+    );
     // The newest agent_report attempt controls replacement semantics: a newer correction may
     // recover from an earlier failure, while a newer failure invalidates older successes.
     const latestOutcomeInTurn = this.findLatestAgentReportOutcomeInParts(parts, options);
@@ -23824,7 +23893,7 @@ export class TaskService implements AgentTaskIntegration {
         ? latestOutcomeInTurn.report
         : latestOutcomeInTurn?.kind === "failure"
           ? null
-          : await this.findLatestAgentReportArgsInHistory(workspaceId, options);
+          : await this.findLatestAgentReportArgsInHistory(workspaceId, bridgedCalls, options);
     return {
       reportMarkdown: finalResponse.reportMarkdown,
       ...(latestProgress?.title !== undefined ? { title: latestProgress.title } : {}),
@@ -23832,6 +23901,21 @@ export class TaskService implements AgentTaskIntegration {
         ? { structuredOutput: latestProgress.structuredOutput }
         : {}),
     };
+  }
+
+  /** A workspace's bridged calls; an unreadable side log reads as none (no report metadata). */
+  private async readBridgedCallsByBashCall(workspaceId: string): Promise<BridgedCallsByBashCall> {
+    try {
+      return bridgeCallsByBashCall(
+        await readBridgeCalls(path.join(this.config.sessionsDir, workspaceId))
+      );
+    } catch (error) {
+      log.warn("Failed to read the bridged calls of a sub-agent", {
+        workspaceId,
+        error: getErrorMessage(error),
+      });
+      return new Map();
+    }
   }
 
   private findLatestAgentReportOutcomeInParts(
@@ -24725,6 +24809,19 @@ export class TaskService implements AgentTaskIntegration {
  * project-dir runtimes, local or SSH+None (deleteWorkspace is a no-op there), so it cannot lose
  * their files.
  */
+/**
+ * A message's parts for its agent_report calls. A bash-only child calls agent_report through
+ * `xum tool`: the call has no part, only a side-log record under its bash call, so a bash-only
+ * message's bash parts carry their bridged calls.
+ */
+async function reportPartsOf(
+  message: { messageId: string; parts: readonly unknown[]; toolMode?: "bashOnly" },
+  bridgedCalls: () => Promise<BridgedCallsByBashCall>
+): Promise<readonly unknown[]> {
+  if (message.toolMode !== "bashOnly") return message.parts;
+  return partsWithBridgedCalls(message.messageId, message.parts, await bridgedCalls());
+}
+
 function subagentRemovalPreservesCheckout(ws: WorkspaceConfigEntry): boolean {
   const runtimeConfig = ws.runtimeConfig ?? DEFAULT_RUNTIME_CONFIG;
   return (

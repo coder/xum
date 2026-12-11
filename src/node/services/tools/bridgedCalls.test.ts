@@ -19,6 +19,9 @@ import { createTaskSendMessageTool } from "./task_send_message";
 import { createWorkflowRunTool } from "./workflow_run";
 import { createTestToolConfig, TestTempDir } from "./testHelpers";
 
+/** The bash call the bridged calls run under. */
+const BASH_CALL = { messageId: "msg-1", toolCallId: "bash-1" };
+
 /** The options of a bridged call; `endsAfterStart` makes its CLI process die once work started. */
 function bridgedOptions(endsAfterStart = false): {
   options: ToolExecutionOptions<Record<string, unknown>>;
@@ -33,6 +36,7 @@ function bridgedOptions(endsAfterStart = false): {
       messages: [],
       abortSignal: cli.signal,
       context: bridgedCallContext({
+        bashCall: BASH_CALL,
         started: (work) => {
           started.push(work);
           if (endsAfterStart) cli.abort();
@@ -127,6 +131,7 @@ describe("bridged task", () => {
         messages: [],
         abortSignal: cli.signal,
         context: bridgedCallContext({
+          bashCall: BASH_CALL,
           started: (work) => {
             started.push(work);
             return Promise.resolve();
@@ -161,6 +166,7 @@ describe("bridged task", () => {
         messages: [],
         abortSignal: new AbortController().signal,
         context: bridgedCallContext({
+          bashCall: BASH_CALL,
           started: (work) => {
             started.push(work);
             firstRecord.resolve("recorded");

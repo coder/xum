@@ -19,7 +19,7 @@ import {
   type RuntimeMode,
 } from "@/common/types/runtime";
 import type { Result } from "@/common/types/result";
-import type { TaskCreatedEvent } from "@/common/types/stream";
+import type { BridgedBashCall, TaskCreatedEvent } from "@/common/types/stream";
 import { log } from "@/node/services/log";
 import {
   ForegroundWaitBackgroundedError,
@@ -338,6 +338,7 @@ function emitTaskCreatedEvent(params: {
   workspaceId: string;
   toolCallId: string | undefined;
   taskId: string;
+  bashCall: BridgedBashCall | undefined;
 }): void {
   if (!params.config.emitChatEvent || !params.config.workspaceId || !params.toolCallId) {
     return;
@@ -350,6 +351,7 @@ function emitTaskCreatedEvent(params: {
       workspaceId: params.workspaceId,
       toolCallId: params.toolCallId,
       taskId: params.taskId,
+      ...(params.bashCall != null ? { bashCall: params.bashCall } : {}),
       // Record time: wall clock until #7282 moves its consumers to HostClock.
       timestamp: nodeClock.nowMs(),
     } satisfies TaskCreatedEvent,
@@ -609,15 +611,19 @@ function taskAttentionPolicy(
 const BRIDGED_CALL_ENDED =
   "Interrupted: the xum tool process ended, so the tasks it started were stopped";
 
-/** UI-only signal: exposes the spawned task IDs once every create of the call settled. */
+/**
+ * UI-only signal: exposes the spawned task IDs once every create of the call settled. A bridged
+ * call names its bash call, the transcript row the timeline entry links to.
+ */
 function announceCreatedTasks(
   config: ToolConfiguration,
   workspaceId: string,
   toolCallId: string,
-  tasks: readonly SpawnedTaskInfo[]
+  tasks: readonly SpawnedTaskInfo[],
+  bashCall?: BridgedBashCall
 ): void {
   for (const task of tasks) {
-    emitTaskCreatedEvent({ config, workspaceId, toolCallId, taskId: task.taskId });
+    emitTaskCreatedEvent({ config, workspaceId, toolCallId, taskId: task.taskId, bashCall });
   }
 }
 
@@ -657,6 +663,7 @@ async function waitForChildReport(
   const report = await taskService.waitForAgentReport(task.taskId, {
     requestingWorkspaceId: workspaceId,
     backgroundOnMessageQueued: false,
+    bridged: true,
     timeoutMs: BRIDGED_CALL_MAX_WAIT_MS,
   });
   return {
@@ -714,7 +721,13 @@ async function waitForBridgedAgentReports(params: {
   const settled = created.kind === "ok" ? created.value : await creating;
   const { createdTasks, failures } = collectTaskGroupCreates(settled);
   if (created.kind !== "ok") failures.unshift(new Error(BRIDGED_CALL_ENDED));
-  announceCreatedTasks(params.config, workspaceId, params.toolCallId, createdTasks);
+  announceCreatedTasks(
+    params.config,
+    workspaceId,
+    params.toolCallId,
+    createdTasks,
+    params.bridged.bashCall
+  );
   const taskIds = createdTasks.map((task) => task.taskId);
   await written();
   if (failures.length > 0) {
@@ -802,6 +815,11 @@ async function waitForBridgedWorkspaceTurn(params: {
     },
     "task"
   );
+}
+
+/** A bash-only turn's spawn: taskService refuses an agent the child cannot run (design 12). */
+function bashOnlySpawnField(config: ToolConfiguration): { spawnedFromBashOnly?: true } {
+  return config.bashVariant === "bashOnly" ? { spawnedFromBashOnly: true } : {};
 }
 
 export const createTaskTool: ToolFactory = (config: ToolConfiguration) => {
@@ -1039,6 +1057,7 @@ export const createTaskTool: ToolFactory = (config: ToolConfiguration) => {
           ...(isolation != null ? { isolation } : {}),
           ...(desktop != null ? { desktop } : {}),
           ...(parentRuntimeAiSettings != null ? { parentRuntimeAiSettings } : {}),
+          ...bashOnlySpawnField(config),
           attentionPolicy,
           abortSignal,
           bestOf:

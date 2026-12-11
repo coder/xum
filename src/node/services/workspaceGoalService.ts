@@ -2421,6 +2421,41 @@ export class WorkspaceGoalService {
   }
 
   /**
+   * Bash-only interactive root chats (design 13): a goal continuation turn that ended with text
+   * alone pauses the active goal instead of completing it, and the timeline says why. Other
+   * statuses fall through, as in completeGoalFromSilentContinuation.
+   */
+  async pauseGoalFromSilentContinuation(input: {
+    workspaceId: string;
+    reason: string;
+  }): Promise<GoalRecordV1 | null> {
+    const goal = await this.getGoal(input.workspaceId);
+    if (goal?.status !== "active") {
+      return null;
+    }
+    const result = await this.setGoal({
+      workspaceId: input.workspaceId,
+      status: "paused",
+      initiator: "auto",
+      expectedGoalId: goal.goalId,
+    });
+    if (!result.success) {
+      log.info("pauseGoalFromSilentContinuation: skipped", {
+        workspaceId: input.workspaceId,
+        error: result.error.type,
+      });
+      return null;
+    }
+    this.timelineRecorder.record(input.workspaceId, {
+      kind: "goal.continuation_dispatched",
+      source: { system: "goal" },
+      status: "skipped",
+      data: { reason: input.reason, digest: goal.objective },
+    });
+    return result.data;
+  }
+
+  /**
    * Notify the goal service that a new stream actually started. Synchronous on
    * purpose: it must land before any setter admitted during the new stream
    * checks the settled fast-path.

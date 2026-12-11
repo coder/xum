@@ -31,6 +31,13 @@ import type { AgentDefinitionDescriptor } from "@/common/types/agentDefinition";
 import { sortAgentsStable } from "@/browser/utils/agents";
 import { normalizeAgentId, resolveRemovedBuiltinAgentId } from "@/common/utils/agentIds";
 import { WORKSPACE_DEFAULTS } from "@/constants/workspaceDefaults";
+import { useExperimentValue } from "@/browser/hooks/useExperiments";
+import { EXPERIMENT_IDS } from "@/common/constants/experiments";
+
+/** A bash-only chat's picker shows the agents it cannot run disabled; the cycle skips them. */
+function isSelectableHere(agent: AgentDefinitionDescriptor): boolean {
+  return agent.uiSelectable && agent.bashOnlyRefusal == null;
+}
 
 export interface AgentContextValue {
   agentId: string;
@@ -189,6 +196,9 @@ function AgentProviderWithState(props: {
     [api]
   );
 
+  // Bash-only changes which agents a root chat can run (bashOnlyRefusal): a toggle reloads them.
+  const bashOnlyExperiment = useExperimentValue(EXPERIMENT_IDS.BASH_ONLY);
+
   // The scope whose agents are shown. Only a new scope clears them: a new client (reconnect)
   // reloads the same scope behind the shown agents.
   const shownScopeRef = useRef<string | null>(null);
@@ -201,7 +211,7 @@ function AgentProviderWithState(props: {
       setLoadFailed(false);
     }
     void fetchAgents(props.projectPath, props.workspaceId, scopeId);
-  }, [fetchAgents, props.projectPath, props.workspaceId, scopeId]);
+  }, [fetchAgents, props.projectPath, props.workspaceId, scopeId, bashOnlyExperiment]);
 
   const refresh = useCallback(async () => {
     if (!props.projectPath && !props.workspaceId) return;
@@ -260,7 +270,7 @@ function AgentProviderWithState(props: {
   ]);
 
   const selectableAgents = useMemo(
-    () => sortAgentsStable(agents.filter((a) => a.uiSelectable)),
+    () => sortAgentsStable(agents.filter(isSelectableHere)),
     [agents]
   );
 

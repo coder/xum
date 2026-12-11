@@ -554,6 +554,7 @@ export class RefusalFallback {
       // Same state object: aiService's fallback prepare() rebuilt it in place
       // against the fallback toolset, so prepareStep keeps reading live state.
       toolSearchState: streamInfo.request.toolSearchState,
+      bridgedTools: prepared.bridgedTools,
       onToolExecutionStart: (toolCallId) =>
         this.deps.handleToolExecutionStart(workspaceId, streamInfo.messageId, toolCallId),
       // Same holder object (the session's setter keeps working across the

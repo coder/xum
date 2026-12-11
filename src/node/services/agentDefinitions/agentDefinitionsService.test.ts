@@ -242,6 +242,7 @@ function projectListContext(config: Config): AgentDefinitionsContext {
         throw new Error("Unexpected workspace lookup");
       },
       runtimeFactory,
+      isXumToolBridgeAvailable: () => true,
     },
     initStateManager: {
       waitForInit: () => {
@@ -283,6 +284,74 @@ describe("agentDefinitionsService", () => {
         { agentId: "exec" },
       ],
     });
+  });
+
+  // Bash-only (design 12): a root chat of a bash-only workspace cannot run a plan-like agent or
+  // one whose own policy drops bash; its picker marks them with the reason.
+  test.each([
+    { chat: "a bash-only root chat", experiment: true, meta: {}, marked: true },
+    { chat: "a root chat with bash-only off", experiment: false, meta: {}, marked: false },
+    // The server bundle cannot start its own CLI: its turns run flat, so it refuses no agent.
+    {
+      chat: "a root chat of a process with no xum tool bridge",
+      experiment: true,
+      meta: {},
+      bridge: false,
+      marked: false,
+    },
+    {
+      chat: "a child workspace",
+      experiment: true,
+      meta: { parentWorkspaceId: "parent" },
+      marked: false,
+    },
+    {
+      chat: "a side chat",
+      experiment: true,
+      meta: { sideChatParentWorkspaceId: "main" },
+      marked: false,
+    },
+  ])("the agent list of $chat marks bash-only refusals: $marked", async (scenario) => {
+    using project = new DisposableTempDir("agent-list-bash-only");
+    using home = new DisposableTempDir("agent-list-bash-only-home");
+    const projectRoot = path.join(project.path, ".xum", "agents");
+    await fs.mkdir(projectRoot, { recursive: true });
+    await fs.writeFile(
+      path.join(projectRoot, "no_bash.md"),
+      "---\nname: No bash\nbase: exec\ntools:\n  remove:\n    - bash\n---\nBody."
+    );
+    const metadata = {
+      id: "ws-bash-only",
+      name: "ws",
+      projectName: "project",
+      projectPath: project.path,
+      runtimeConfig: { type: "local" as const },
+      ...scenario.meta,
+    };
+    const context: AgentDefinitionsContext = {
+      config: new Config(home.path),
+      aiService: {
+        getWorkspaceMetadata: () => Promise.resolve({ success: true as const, data: metadata }),
+        runtimeFactory,
+        isXumToolBridgeAvailable: () => scenario.bridge !== false,
+      },
+      initStateManager: { waitForInit: () => Promise.resolve() },
+      experimentsService: {
+        isExperimentEnabled: (id) => id === "bash-only" && scenario.experiment,
+      },
+    };
+
+    const agents = await listAgentDefinitions(context, { workspaceId: metadata.id });
+    const refusal = (id: string) => agents.find((agent) => agent.id === id)?.bashOnlyRefusal;
+
+    expect(refusal("exec")).toBeUndefined();
+    if (scenario.marked) {
+      expect(refusal("plan")).toContain("no plan mode");
+      expect(refusal("no_bash")).toContain("The no_bash agent disables bash");
+    } else {
+      expect(refusal("plan")).toBeUndefined();
+      expect(refusal("no_bash")).toBeUndefined();
+    }
   });
 
   test("Settings lists the base layers a run resolves, which listed bases cannot show", async () => {

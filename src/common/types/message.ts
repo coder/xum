@@ -1302,6 +1302,8 @@ export interface MuxMetadata {
   /** Snapshot of send options used for this user turn (for startup retry recovery). */
   retrySendOptions?: StartupRetrySendOptions;
   agentId?: string; // Agent id active when this message was sent (assistant messages only)
+  /** The turn ran in bash-only mode (toolMode.ts); absent for every other mode. Assistant rows only. */
+  toolMode?: "bashOnly";
   cmuxMetadata?: MuxMessageMetadata; // Command metadata persisted for legacy message formats
   muxMetadata?: MuxMessageMetadata; // Command metadata used by both frontend and backend message flows
   /** Persisted discriminator for synthetic user turns created by the active-goal loop. */

@@ -1404,7 +1404,7 @@ describe("AgentSession goal safety hooks", () => {
     workspaceId: string,
     messageId: string,
     parts: StreamEndEvent["parts"],
-    options?: { finishReason?: string }
+    options?: { finishReason?: string; toolMode?: "bashOnly" }
   ): TurnStreamHandle {
     const payload: StreamEndEvent = {
       type: "stream-end",
@@ -1419,6 +1419,7 @@ describe("AgentSession goal safety hooks", () => {
         // auto-complete gate matches; individual tests override to
         // exercise truncated / non-stop paths.
         finishReason: options?.finishReason ?? "stop",
+        ...(options?.toolMode != null ? { toolMode: options.toolMode } : {}),
       },
     };
     aiService.emit("stream-start", {
@@ -1468,6 +1469,87 @@ describe("AgentSession goal safety hooks", () => {
     expect(analytics.recordGoalLifecycleEvent).toHaveBeenCalledWith(
       "goal_completed",
       expect.objectContaining({ initiator: "model" })
+    );
+    await session.dispose();
+  });
+
+  // Bash-only (design 13): an interactive chat's text-only continuation waits for the user; a
+  // headless caller (its policy disables ask_user_question) keeps the implicit completion.
+  async function runTextOnlyContinuation(
+    workspaceId: string,
+    options: { toolMode?: "bashOnly"; sendOptions: SendMessageOptions }
+  ) {
+    const harness = await createSessionHarness(workspaceId);
+    cleanups.push(harness.cleanup);
+    await setGoalOk(harness.goalService, { workspaceId, objective: "Ship the change" });
+    harness.aiService.streamMessage = mock<AgentSessionAIService["streamMessage"]>(() =>
+      Promise.resolve(
+        Ok(
+          emitStreamEnd(
+            harness.aiService,
+            workspaceId,
+            "assistant-text-only",
+            [{ type: "text", text: "Which branch should I push to?" }],
+            { toolMode: options.toolMode }
+          )
+        )
+      )
+    );
+    const result = await harness.session.sendMessage(
+      "Synthetic continuation",
+      options.sendOptions,
+      { synthetic: true, goalContinuation: true }
+    );
+    expect(result.success).toBe(true);
+    return harness;
+  }
+
+  test("a bash-only text-only continuation pauses the goal in an interactive chat", async () => {
+    const workspaceId = "bash-only-interactive-pauses";
+    const { session, goalService } = await runTextOnlyContinuation(workspaceId, {
+      toolMode: "bashOnly",
+      sendOptions: SEND_OPTIONS,
+    });
+
+    await waitForCondition(
+      async () => (await goalService.getGoal(workspaceId))?.status === "paused",
+      { timeoutMs: 5_000 }
+    );
+    // Paused by this turn, not completed: the goal stays the user's to resume.
+    expect((await goalService.getGoal(workspaceId))?.completionSummary).toBeUndefined();
+    await session.dispose();
+  });
+
+  test("a bash-only text-only continuation completes the goal for a headless caller", async () => {
+    const workspaceId = "bash-only-headless-completes";
+    const { session, goalService } = await runTextOnlyContinuation(workspaceId, {
+      toolMode: "bashOnly",
+      sendOptions: {
+        ...SEND_OPTIONS,
+        toolPolicy: [{ regex_match: "ask_user_question", action: "disable" }],
+      },
+    });
+
+    await waitForCondition(
+      async () => (await goalService.getGoal(workspaceId))?.status === "complete",
+      { timeoutMs: 5_000 }
+    );
+    expect(await goalService.getGoal(workspaceId)).toMatchObject({
+      status: "complete",
+      completionSummary: "Which branch should I push to?",
+    });
+    await session.dispose();
+  });
+
+  test("a flat text-only continuation completes the goal in an interactive chat", async () => {
+    const workspaceId = "flat-interactive-completes";
+    const { session, goalService } = await runTextOnlyContinuation(workspaceId, {
+      sendOptions: SEND_OPTIONS,
+    });
+
+    await waitForCondition(
+      async () => (await goalService.getGoal(workspaceId))?.status === "complete",
+      { timeoutMs: 5_000 }
     );
     await session.dispose();
   });

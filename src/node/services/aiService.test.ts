@@ -32,6 +32,7 @@ import { RuntimeError } from "@/node/runtime/Runtime";
 import * as agentDefinitionsService from "@/node/services/agentDefinitions/agentDefinitionsService";
 import { DisposableTempDir } from "@/node/services/tempDir";
 import type { XumToolBridgeTurn } from "@/node/services/xumToolBridge/xumToolBridgeService";
+import type { BridgeCallRecord } from "@/common/types/stream";
 
 import { createTaskTool } from "./tools/task";
 import { createTestToolConfig } from "./tools/testHelpers";
@@ -546,6 +547,15 @@ function stubCommonStreamMessageDependencies(args: {
   return { getToolsForModelSpy, resolveAndCreateModelSpy };
 }
 
+/** A bridge that serves bash-only turns and opens no call (bash-only needs one; isBashOnlyWorkspace). */
+const NO_CALL_BRIDGE = {
+  available: true,
+  forTurn: () => ({
+    bash: { openCall: () => Promise.resolve(null) },
+    publishTools: () => undefined,
+  }),
+};
+
 describe("AIService side-chat tool ceiling", () => {
   afterEach(() => mock.restore());
 
@@ -708,7 +718,7 @@ describe("AIService side-chat tool ceiling", () => {
             { regex_match: "bash", action: "require" },
           ];
           agent.data.switchableAgents = [
-            { id: "exec", toolPolicy: agent.data.effectiveToolPolicy },
+            { id: "exec", toolPolicy: agent.data.effectiveToolPolicy, planLike: false },
           ];
           spyOn(agentResolution, "resolveAgentForStream").mockResolvedValue(agent);
           const beforeHook: string[][] = [];
@@ -1963,20 +1973,21 @@ describe("AIService.streamMessage compaction boundary slicing", () => {
     expect(xumEnv?.XUM_COSTS_USD).toBe(expected);
   });
 
-  // bash-only experiment: only with it on does bash get the `xum tool` bridge, whose requests
-  // resolve the tools the turn attempt sent and are keyed by the turn's assistant message.
+  // bash-only experiment: with it on, the model gets bash alone and the `xum tool` bridge serves
+  // the turn's whole toolset, keyed by the turn's assistant message.
   it.each([true, false])(
     "gives bash the xum tool bridge only with bash-only on (%s)",
     async (on) => {
       using xumHome = new DisposableTempDir("ai-service-xum-tool-bridge");
       const metadata = createLocalWorkspaceMetadata("xum-tool-bridge", xumHome.path);
-      const readTool = tool({
-        description: "read",
-        inputSchema: jsonSchema({ type: "object" }),
-        execute: () => Promise.resolve(""),
-      });
+      const localTool = (description: string) =>
+        tool({
+          description,
+          inputSchema: jsonSchema({ type: "object" }),
+          execute: () => Promise.resolve(""),
+        });
       const harness = createHarness(xumHome.path, metadata, {
-        allTools: { file_read: readTool },
+        allTools: { bash: localTool("bash"), file_read: localTool("read") },
         experimentsService: await experimentsServiceWith(
           xumHome.path,
           on ? [EXPERIMENT_IDS.BASH_ONLY] : []
@@ -1985,6 +1996,7 @@ describe("AIService.streamMessage compaction boundary slicing", () => {
       const turns: XumToolBridgeTurn[] = [];
       const published: Array<Readonly<Record<string, Tool>>> = [];
       harness.service.turnRequestBuilderBindings.xumToolBridge = {
+        available: true,
         forTurn: (turn) => {
           turns.push(turn);
           return {
@@ -2004,14 +2016,221 @@ describe("AIService.streamMessage compaction boundary slicing", () => {
       expect(result.success).toBe(true);
       const toolConfig = harness.getToolsForModelSpy.mock.calls[0]?.[1];
       expect(toolConfig?.xumToolBridge !== undefined).toBe(on);
+      expect(toolConfig?.bashVariant).toBe(on ? "bashOnly" : "flat");
       expect(turns.length).toBe(on ? 1 : 0);
+      const stream = harness.startStreamCalls[0];
+      expect(Object.keys(stream?.tools ?? {}).sort()).toEqual(
+        on ? ["bash"] : ["bash", "file_read"]
+      );
+      expect(stream?.initialMetadata?.toolMode).toBe(on ? "bashOnly" : undefined);
+      // What the turn can call, for its settled-step budget (session_history, new_context).
+      expect(stream?.bridgedTools && Object.keys(stream.bridgedTools).sort()).toEqual(
+        on ? ["bash", "file_read"] : undefined
+      );
       if (on) {
         expect(turns[0].workspaceId).toBe(metadata.id);
         expect(turns[0].messageId).toBe(toolConfig?.hookTurn?.turnId ?? "");
-        expect(published.map((tools) => Object.keys(tools))).toEqual([["file_read"]]);
+        expect(published.map((tools) => Object.keys(tools).sort())).toEqual([
+          ["bash", "file_read"],
+        ]);
       }
     }
   );
+
+  // Design 6: every side-log append goes out live, whenever it happens. A call made after its
+  // bash call returned (a background job, a call moved by a queued message, an `&` job) reaches
+  // the todo panel, the bash card and the question card at once, as flat mode's calls do.
+  it.each([
+    ["runs in the stream", "runs"],
+    ["returned its result", "returned"],
+    ["outlived the turn's stream", "ended"],
+  ] as const)("sends a bridged call live when its bash call %s", async (_label, phase) => {
+    using xumHome = new DisposableTempDir("ai-service-bridge-call-live");
+    const metadata = createLocalWorkspaceMetadata("bridge-call-live", xumHome.path);
+    const harness = createHarness(xumHome.path, metadata, {
+      allTools: {
+        bash: tool({
+          description: "bash",
+          inputSchema: jsonSchema({ type: "object" }),
+          execute: () => Promise.resolve(""),
+        }),
+      },
+      experimentsService: await experimentsServiceWith(xumHome.path, [EXPERIMENT_IDS.BASH_ONLY]),
+    });
+    const turns: XumToolBridgeTurn[] = [];
+    harness.service.turnRequestBuilderBindings.xumToolBridge = {
+      available: true,
+      forTurn: (turn) => {
+        turns.push(turn);
+        return { bash: { openCall: () => Promise.resolve(null) }, publishTools: () => undefined };
+      },
+    };
+    const result = await harness.service.streamMessage({
+      messages: [createMuxMessage("user", "user", "hello")],
+      workspaceId: metadata.id,
+      modelString: KNOWN_MODELS.SONNET.id,
+      thinkingLevel: "off",
+    });
+    expect(result.success).toBe(true);
+    const turn = turns[0];
+    // "ended": the turn's stream is gone, so the stream manager has none for the workspace.
+    if (phase !== "ended") {
+      spyOn(harness.streamManager, "getStreamInfo").mockReturnValue({
+        messageId: turn.messageId,
+        toolCompletionTimestamps: new Map(phase === "returned" ? [["bash-1", 1]] : []),
+      } as unknown as ReturnType<StreamManager["getStreamInfo"]>);
+    }
+    const call: BridgeCallRecord = {
+      callId: "xumtool-1",
+      messageId: turn.messageId,
+      parentToolCallId: "bash-1",
+      toolName: "todo_write",
+      input: { todos: [] },
+      ts: 1,
+      processId: "bg-1",
+      work: null,
+      result: { output: { success: true }, ui_only: null, ok: true, ts: 2 },
+    };
+    const events: unknown[] = [];
+    harness.service.on("bridge-call", (event) => events.push(event));
+
+    turn.emitBridgeCall?.(call);
+
+    expect(events).toEqual([{ type: "bridge-call", workspaceId: metadata.id, call }]);
+  });
+
+  it("keeps a plan agent's required tool out of a bash-only chat's tools", async () => {
+    using xumHome = new DisposableTempDir("ai-service-bash-only-required");
+    const metadata = createLocalWorkspaceMetadata("bash-only-required", xumHome.path);
+    const localTool = (description: string) =>
+      tool({
+        description,
+        inputSchema: jsonSchema({ type: "object" }),
+        execute: () => Promise.resolve(""),
+      });
+    const harness = createHarness(xumHome.path, metadata, {
+      allTools: { bash: localTool("bash"), propose_plan: localTool("plan"), lint: localTool("l") },
+      experimentsService: await experimentsServiceWith(xumHome.path, [EXPERIMENT_IDS.BASH_ONLY]),
+    });
+    harness.service.turnRequestBuilderBindings.xumToolBridge = NO_CALL_BRIDGE;
+    const resolved = resolvedAgentResultFor(metadata);
+    if (!resolved.success) throw new Error("Expected resolved agent");
+    const enableAll = { regex_match: ".*", action: "enable" as const };
+    resolved.data.switchableAgents = [
+      { id: "exec", toolPolicy: [enableAll], planLike: false },
+      {
+        id: "plan",
+        toolPolicy: [enableAll, { regex_match: "propose_plan", action: "require" }],
+        planLike: true,
+      },
+      {
+        id: "linter",
+        toolPolicy: [enableAll, { regex_match: "lint", action: "require" }],
+        planLike: false,
+      },
+    ];
+    spyOn(agentResolution, "resolveAgentForStream").mockResolvedValue(resolved);
+
+    const result = await harness.service.streamMessage({
+      messages: [createMuxMessage("user", "user", "hello")],
+      workspaceId: metadata.id,
+      modelString: KNOWN_MODELS.SONNET.id,
+      thinkingLevel: "off",
+    });
+
+    expect(result.success).toBe(true);
+    expect(Object.keys(harness.startStreamCalls[0]?.tools ?? {}).sort()).toEqual(["bash", "lint"]);
+  });
+
+  // The prompt follows the turn's tool mode: a bash-only turn's prompt describes `xum tool`
+  // commands, and a flat turn's is the flat prompt.
+  it.each([true, false])(
+    "builds the bash-only system prompt only with bash-only on (%s)",
+    async (on) => {
+      using xumHome = new DisposableTempDir("ai-service-bash-only-prompt");
+      const metadata = createLocalWorkspaceMetadata("bash-only-prompt", xumHome.path);
+      const harness = createHarness(xumHome.path, metadata, {
+        allTools: {
+          bash: tool({
+            description: "bash",
+            inputSchema: jsonSchema({ type: "object" }),
+            execute: () => Promise.resolve(""),
+          }),
+        },
+        experimentsService: await experimentsServiceWith(
+          xumHome.path,
+          on ? [EXPERIMENT_IDS.BASH_ONLY] : []
+        ),
+      });
+      harness.service.turnRequestBuilderBindings.xumToolBridge = {
+        available: true,
+        forTurn: () => ({
+          bash: { openCall: () => Promise.resolve(null) },
+          publishTools: () => undefined,
+        }),
+      };
+      // The real prompt builder: the system prompt the provider receives is under test.
+      spyOn(turnContextAssembler, "buildStreamSystemContext").mockRestore();
+
+      const result = await harness.service.streamMessage({
+        messages: [createMuxMessage("user", "user", "hello")],
+        workspaceId: metadata.id,
+        modelString: KNOWN_MODELS.SONNET.id,
+        thinkingLevel: "off",
+      });
+
+      expect(result.success).toBe(true);
+      // Anthropic requests carry the system prompt as leading system messages.
+      const call = harness.startStreamCalls[0];
+      const system = JSON.stringify([call?.system, call?.messages]);
+      expect(system.includes("<bash-only>")).toBe(on);
+      expect(system.includes("<completion-discipline>")).toBe(!on);
+      expect(system).toContain("<environment>");
+    }
+  );
+
+  // A bash-only chat's tools block must not change between turns: an agent that would run flat
+  // there is refused, with an error that names it. The desktop agent adds the desktop tools,
+  // which the bridge does not serve.
+  it.each([
+    { agentId: "planner", planLike: true, adds: [], error: "has no plan mode: the planner agent" },
+    {
+      agentId: "desktop",
+      planLike: false,
+      adds: ["desktop_click"],
+      error: "runs the desktop tools only in a sub-agent: the desktop agent",
+    },
+  ])("refuses the $agentId agent in a bash-only root chat", async (row) => {
+    using xumHome = new DisposableTempDir("ai-service-bash-only-flat-agent");
+    const metadata = createLocalWorkspaceMetadata("bash-only-flat-agent", xumHome.path);
+    const harness = createHarness(xumHome.path, metadata, {
+      experimentsService: await experimentsServiceWith(xumHome.path, [EXPERIMENT_IDS.BASH_ONLY]),
+    });
+    harness.service.turnRequestBuilderBindings.xumToolBridge = NO_CALL_BRIDGE;
+    const resolved = resolvedAgentResultFor(metadata);
+    if (!resolved.success) throw new Error("Expected resolved agent");
+    resolved.data.effectiveAgentId = row.agentId;
+    resolved.data.agentIsPlanLike = row.planLike;
+    resolved.data.agentInheritanceChain = [
+      { id: row.agentId, scope: "built-in", tools: { add: [...row.adds] } },
+      ...resolved.data.agentInheritanceChain,
+    ];
+    spyOn(agentResolution, "resolveAgentForStream").mockResolvedValue(resolved);
+    const errors: unknown[] = [];
+    harness.service.on("error", (event) => errors.push(event));
+
+    const result = await harness.service.streamMessage({
+      messages: [createMuxMessage("user", "user", "hello")],
+      workspaceId: metadata.id,
+      modelString: KNOWN_MODELS.SONNET.id,
+      thinkingLevel: "off",
+      agentId: row.agentId,
+    });
+
+    expect(result.success).toBe(false);
+    expect(harness.startStreamCalls).toHaveLength(0);
+    expect(JSON.stringify(errors)).toContain(`Bash-only mode ${row.error}`);
+  });
 
   describe("startup transport failures (#4438)", () => {
     const transportError = () => new RuntimeError("ssh: Connection refused", "network");
@@ -3233,6 +3452,8 @@ describe("AIService.streamMessage compaction boundary slicing", () => {
         activeTurnThinkingOverride?: ActiveTurnThinkingOverride;
         /** History rows before the turn's user row. */
         earlier?: MuxMessage[];
+        /** The bash-only experiment is on, so the turn runs bash-only. */
+        bashOnly?: boolean;
       } = {}
     ) {
       const metadata = createLocalWorkspaceMetadata("turn-start-stage", xumHomePath);
@@ -3240,8 +3461,10 @@ describe("AIService.streamMessage compaction boundary slicing", () => {
         experimentsService: await experimentsServiceWith(xumHomePath, [
           EXPERIMENT_IDS.TOKEN_BUDGET,
           EXPERIMENT_IDS.MEMORY,
+          ...(options.bashOnly === true ? [EXPERIMENT_IDS.BASH_ONLY] : []),
         ]),
       });
+      harness.service.turnRequestBuilderBindings.xumToolBridge = NO_CALL_BRIDGE;
       // Real history and real provider messages: the dispatched payload is what a provider gets.
       spyOn(harness.historyService, "appendToHistory").mockRestore();
       spyOn(messagePipeline, "convertMessagesForProvider").mockRestore();
@@ -3378,6 +3601,17 @@ describe("AIService.streamMessage compaction boundary slicing", () => {
       expect(JSON.stringify(turn.snapshot?.messages)).toContain(
         JSON.stringify(warningTextOf(row)).slice(1, -1)
       );
+    });
+
+    // Bash-only: memory and new_context run as `xum tool` commands through bash.
+    it.each([
+      { name: "bash-only", bashOnly: true },
+      { name: "flat", bashOnly: false },
+    ])("a $name turn's stage row names new_context as that turn calls it", async ({ bashOnly }) => {
+      using xumHome = new DisposableTempDir("ai-turn-start-stage-bash-only");
+      const turn = await runStageTurn(xumHome.path, { bashOnly });
+      expect(turn.sent?.initialMetadata?.toolMode).toBe(bashOnly ? "bashOnly" : undefined);
+      expect(warningTextOf(turn.offered!).includes("`xum tool new_context`")).toBe(bashOnly);
     });
 
     it("a thinking change written during the placeholder append after a published stage applies after dispatch", async () => {

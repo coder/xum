@@ -10,6 +10,7 @@ import type { MuxMessage, DisplayedMessage, QueuedMessage } from "@/common/types
 import type { FrontendWorkspaceMetadata } from "@/common/types/workspace";
 import { isGoalPendingPersistence, type GoalSnapshot } from "@/common/types/goal";
 import type {
+  CaughtUpMessage,
   ChatMuxMessage,
   HeldInput,
   HistoryEditPrecondition,
@@ -69,6 +70,7 @@ import {
   isBashOutputEvent,
   isBashSandboxApprovalEvent,
   isTaskCreatedEvent,
+  isBridgeCallEvent,
   isWorkflowRunAttachedEvent,
   isMuxMessage,
   isHeldInputsChanged,
@@ -88,7 +90,11 @@ import {
   type StreamStartEvent,
   type RuntimeStatusEvent,
   type BashSandboxApprovalEvent,
+  type BridgeCallEvent,
+  type BridgeCallRecord,
+  type TaskCreatedEvent,
 } from "@/common/types/stream";
+import { isBridgeCallId } from "@/common/utils/tools/bridgeCalls";
 import { MapStore } from "./MapStore";
 import { createDisplayUsage, recomputeUsageCosts } from "@/common/utils/tokens/displayUsage";
 import { getCacheHealth, type TurnCacheHealth } from "@/common/utils/tokens/cacheHealth";
@@ -799,6 +805,27 @@ function deleteInactiveToolCalls(liveState: Map<string, unknown>, activeToolCall
   }
 }
 
+/**
+ * Bash-only: loads the side-log records a replay sent before its caught-up
+ * (AgentSession.replayBridgeCalls) ahead of the rows, so the rows' derived state (todos, review
+ * pins) sees the calls their bash parts made. A full replay replaces the records, a since replay
+ * adds to them. Returns the buffered stream events, which the records are not.
+ */
+function loadReplayedBridgeCalls(
+  aggregator: StreamingMessageAggregator,
+  pendingEvents: readonly WorkspaceChatMessage[],
+  replay: CaughtUpMessage["replay"]
+): WorkspaceChatMessage[] {
+  const records: BridgeCallRecord[] = [];
+  const streamEvents: WorkspaceChatMessage[] = [];
+  for (const event of pendingEvents) {
+    if (isBridgeCallEvent(event) && event.replay === true) records.push(event.call);
+    else streamEvents.push(event);
+  }
+  aggregator.loadBridgeCalls(records, replay === "full" ? "replace" : "append");
+  return streamEvents;
+}
+
 /** Clears the live tool-call UI that a caught-up makes stale. */
 function clearStaleLiveToolState(
   transient: WorkspaceChatTransientState,
@@ -1475,6 +1502,11 @@ export class WorkspaceStore {
     "tool-call-delta": (workspaceId, aggregator, data) => {
       this.applyStreamingDelta(workspaceId, aggregator, data as ToolCallDeltaEvent);
     },
+    // A bridged `xum tool` call (bash-only): a nested call of the bash card that made it.
+    "bridge-call": (workspaceId, aggregator, data) => {
+      aggregator.handleBridgeCall(data as BridgeCallEvent);
+      this.states.bump(workspaceId);
+    },
     "bash-sandbox-approval": (workspaceId, _aggregator, data) => {
       if (isBashSandboxApprovalEvent(data)) this.applySandboxApproval(workspaceId, data);
     },
@@ -1697,9 +1729,6 @@ export class WorkspaceStore {
         })
       );
     },
-    // A bridged `xum tool` call (bash-only experiment). Nothing shows it yet; the bash-only mode
-    // reads these calls, live and from the side log.
-    "bridge-call": () => undefined,
   };
 
   // Cache of last known recency per workspace (for change detection)
@@ -3459,6 +3488,8 @@ export class WorkspaceStore {
       }
 
       requestToolCardsForRows(historicalMessages);
+      // Bash-only: the page's side-log records, so its bash cards list the calls they made.
+      aggregator.loadBridgeCalls(result.bridgeCalls, "append");
       if (historicalMessages.length > 0) {
         aggregator.loadHistoricalMessages(historicalMessages, false, {
           mode: "append",
@@ -5609,6 +5640,8 @@ export class WorkspaceStore {
         streamGone: !data.cursor?.stream || streamContextMismatched,
       });
 
+      const streamEvents = loadReplayedBridgeCalls(aggregator, pendingEvents, replay);
+
       if (sinceContext) {
         // Since replay: the replayed rows are the authoritative suffix for
         // rows at/above the requested anchor. Preserve the richer local assembly of
@@ -5652,10 +5685,12 @@ export class WorkspaceStore {
       transient.replayingHistory = true;
 
       // Process buffered stream events now that history is loaded
-      for (const event of pendingEvents) {
+      for (const event of streamEvents) {
         this.processStreamEvent(workspaceId, aggregator, event);
       }
       pendingEvents.length = 0;
+      aggregator.replayStreamingBridgeCalls();
+      aggregator.pruneBridgeCalls();
 
       // Done replaying buffered events.
       transient.replayingHistory = false;
@@ -5836,6 +5871,22 @@ export class WorkspaceStore {
     this.checkAndBumpRecencyIfChanged();
   }
 
+  /** A spawned task, listed under its task call until that call ends. */
+  private addLiveTaskId(workspaceId: string, data: TaskCreatedEvent): void {
+    // A bridged spawn's tasks are in its bridge-call record, and no tool-call-end would ever
+    // clear an entry under its id.
+    if (isBridgeCallId(data.toolCallId)) return;
+    const transient = this.assertChatTransientState(workspaceId);
+
+    const prev = transient.liveTaskIds.get(data.toolCallId) ?? [];
+    if (prev.includes(data.taskId)) return;
+
+    transient.liveTaskIds.set(data.toolCallId, [...prev, data.taskId]);
+
+    // Low-frequency: bump immediately so the user can open the child workspace quickly.
+    this.states.bump(workspaceId);
+  }
+
   private processStreamEvent(
     workspaceId: string,
     aggregator: StreamingMessageAggregator,
@@ -5913,15 +5964,7 @@ export class WorkspaceStore {
     }
 
     if (isTaskCreatedEvent(data)) {
-      const transient = this.assertChatTransientState(workspaceId);
-
-      const prev = transient.liveTaskIds.get(data.toolCallId) ?? [];
-      if (prev.includes(data.taskId)) return;
-
-      transient.liveTaskIds.set(data.toolCallId, [...prev, data.taskId]);
-
-      // Low-frequency: bump immediately so the user can open the child workspace quickly.
-      this.states.bump(workspaceId);
+      this.addLiveTaskId(workspaceId, data);
       return;
     }
     // Try buffered event handlers (single source of truth)

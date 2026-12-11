@@ -27,6 +27,7 @@ import type {
   BridgeCallEventSchema,
   BridgeCallRecordSchema,
   BridgeCallStartedWorkSchema,
+  BridgedBashCallSchema,
   UsageDeltaEventSchema,
   RuntimeStatusEventSchema,
 } from "../orpc/schemas";
@@ -69,6 +70,7 @@ export type WorkflowRunAttachedEvent = z.infer<typeof WorkflowRunAttachedEventSc
 export type BridgeCallEvent = z.infer<typeof BridgeCallEventSchema>;
 export type BridgeCallRecord = z.infer<typeof BridgeCallRecordSchema>;
 export type BridgeCallStartedWork = z.infer<typeof BridgeCallStartedWorkSchema>;
+export type BridgedBashCall = z.infer<typeof BridgedBashCallSchema>;
 export type ToolCallStartEvent = z.infer<typeof ToolCallStartEventSchema>;
 export type ToolCallExecutionStartEvent = z.infer<typeof ToolCallExecutionStartEventSchema>;
 export type ToolCallDeltaEvent = z.infer<typeof ToolCallDeltaEventSchema>;

@@ -53,23 +53,57 @@ function isCarriedStubData(data: string): boolean {
   return data === MEDIA_DATA_STUB || data === DISPLAY_DATA_STUB;
 }
 
-export const AttachFileToolCall: React.FC<AttachFileToolCallProps> = (props) => {
-  const { expanded, toggleExpanded } = useToolExpansion();
-  const displayFiles = extractDisplayFilesFromToolResult(props.result).filter(
+/** What an attach_file result shows the user: images, download cards and display-only files. */
+function attachedFilesOf(result: unknown) {
+  const displayFiles = extractDisplayFilesFromToolResult(result).filter(
     (file) => !isCarriedStubData(file.data)
   );
-  const hasDisplayFiles = displayFiles.length > 0;
-  const hasDetails = props.args !== undefined || props.result !== undefined;
-  const images = extractImagesFromToolResult(props.result).filter(
+  const images = extractImagesFromToolResult(result).filter(
     (image) => !isCarriedStubData(image.data)
   );
-  const hasImages = images.length > 0;
   // Media attachments the image gallery refuses to render (PDF, SVG) would
   // otherwise be invisible in the tool card; surface them as download cards.
   const downloadOnlyMedia = images.filter(
     (image) => sanitizeImageData(image.mediaType, image.data) === null
   );
-  const shouldShowDetails = expanded || hasImages || hasDisplayFiles;
+  return { displayFiles, hasImages: images.length > 0, downloadOnlyMedia };
+}
+
+/**
+ * The files an attach_file result shows the user. A bash card renders them for the
+ * `xum tool attach_file` calls it made (bash-only), which get no card of their own.
+ */
+export function AttachedFiles(props: { result: unknown }) {
+  const { displayFiles, hasImages, downloadOnlyMedia } = attachedFilesOf(props.result);
+  return (
+    <>
+      {hasImages && <ToolResultImages result={props.result} />}
+      {downloadOnlyMedia.length > 0 && (
+        <div className="space-y-2">
+          {downloadOnlyMedia.map((media, index) => (
+            <MediaAttachmentDownloadCard
+              key={`${media.filename ?? media.mediaType}-${index}`}
+              media={media}
+            />
+          ))}
+        </div>
+      )}
+      {displayFiles.length > 0 && (
+        <div className="space-y-2">
+          {displayFiles.map((file, index) => (
+            <DisplayOnlyFile key={`${file.filename ?? file.mediaType}-${index}`} file={file} />
+          ))}
+        </div>
+      )}
+    </>
+  );
+}
+
+export const AttachFileToolCall: React.FC<AttachFileToolCallProps> = (props) => {
+  const { expanded, toggleExpanded } = useToolExpansion();
+  const { displayFiles, hasImages } = attachedFilesOf(props.result);
+  const hasDetails = props.args !== undefined || props.result !== undefined;
+  const shouldShowDetails = expanded || hasImages || displayFiles.length > 0;
 
   return (
     <ToolContainer expanded={shouldShowDetails}>
@@ -82,24 +116,7 @@ export const AttachFileToolCall: React.FC<AttachFileToolCallProps> = (props) => 
         </StatusIndicator>
       </ToolHeader>
 
-      {hasImages && <ToolResultImages result={props.result} />}
-      {downloadOnlyMedia.length > 0 && (
-        <div className="space-y-2">
-          {downloadOnlyMedia.map((media, index) => (
-            <MediaAttachmentDownloadCard
-              key={`${media.filename ?? media.mediaType}-${index}`}
-              media={media}
-            />
-          ))}
-        </div>
-      )}
-      {hasDisplayFiles && (
-        <div className="space-y-2">
-          {displayFiles.map((file, index) => (
-            <DisplayOnlyFile key={`${file.filename ?? file.mediaType}-${index}`} file={file} />
-          ))}
-        </div>
-      )}
+      <AttachedFiles result={props.result} />
 
       {expanded && hasDetails && (
         <ToolDetails>

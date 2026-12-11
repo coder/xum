@@ -20,6 +20,7 @@ import {
   truncateText,
 } from "@/node/services/desktopNotifications/desktopNotifications";
 import { electronDesktopNotifications } from "@/node/services/desktopNotifications/electronDesktopNotifications";
+import { toolCallTimelineAnchor } from "@/node/services/xumToolBridge/bridgedCall";
 
 /**
  * Notify tool factory for AI assistant
@@ -58,7 +59,7 @@ export const createNotifyTool: ToolFactory = (config) => {
         config.timelineService.record(config.workspaceId, {
           kind: "agent.notified",
           source: { system: "agent", key: `notify:${options.toolCallId}` },
-          anchor: { toolCallId: options.toolCallId },
+          anchor: toolCallTimelineAnchor(options),
           status: "completed",
           data: {
             title: truncatedTitle,

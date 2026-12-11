@@ -221,6 +221,7 @@ describe("xum tool", () => {
       "spawnish",
       "throwing",
       "todo_read",
+      "todo_write",
     ]);
     expect(run.stdout).toContain("Search the fixture notes.");
     expect(run.stdout).not.toContain("Answers with the arguments");
@@ -307,12 +308,13 @@ describe("xum tool", () => {
     });
   });
 
-  test("todo_write is not served until the side log; todo_read reads the list execute wrote", async () => {
-    expect(await xum(["todo_write", "--help"])).toMatchObject({ code: 2, stdout: "" });
-    await todoWrite.execute?.(
-      { todos: [{ content: "Read the code", status: "in_progress" }] },
-      { toolCallId: "model-call", messages: [], context: undefined }
-    );
+  test("todo_read reads the list a bridged todo_write wrote", async () => {
+    const wrote = await xum([
+      "todo_write",
+      "--json",
+      JSON.stringify({ todos: [{ content: "Read the code", status: "in_progress" }] }),
+    ]);
+    expect(wrote.code).toBe(0);
     const read = await xum(["todo_read", "--output", "json"]);
     expect(JSON.parse(read.stdout)).toMatchObject({
       todos: [{ content: "Read the code", status: "in_progress" }],

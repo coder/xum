@@ -1,4 +1,5 @@
 import type { CompletedMessagePart } from "@/common/types/stream";
+import { bridgedCallsOfPart, type BridgedCallsByBashCall } from "@/common/utils/tools/bridgeCalls";
 import {
   joinTurnStopReasons,
   TURN_STOP_PROMPT_MAX_CHARS,
@@ -7,10 +8,14 @@ import type { TurnStopContinueReason } from "@/node/services/events/eventSpine";
 import { isSuccessfulToolResult } from "@/node/services/aiServiceEventGuards";
 import type { SessionFiles } from "@/node/services/sessionFiles/sessionFiles";
 import { readTodosForSessionDir } from "@/node/services/todos/todoStorage";
-import { TODO_TURN_END_NUDGE, TURN_END_NUDGE_SEPARATOR } from "@/common/utils/machineTurnPrompts";
+import {
+  BASH_ONLY_TODO_TURN_END_NUDGE,
+  TODO_TURN_END_NUDGE,
+  TURN_END_NUDGE_SEPARATOR,
+} from "@/common/utils/machineTurnPrompts";
 
 // The prompt text lives in common code so the transcript can render it as a compact row.
-export { TODO_TURN_END_NUDGE };
+export { BASH_ONLY_TODO_TURN_END_NUDGE, TODO_TURN_END_NUDGE };
 
 /** A todo_write call that ran and succeeded; a refused or failed call is not a list write. */
 function isSuccessfulTodoWrite(call: { toolName: string; state: string; output?: unknown }) {
@@ -22,23 +27,49 @@ function isSuccessfulTodoWrite(call: { toolName: string; state: string; output?:
 }
 
 /**
+ * Whether one of the turn's bash calls ran a successful `xum tool todo_write` (bash-only). The
+ * side log is read only for a turn that ran bash.
+ */
+async function wroteTodosThroughBridge(
+  messageId: string,
+  parts: readonly CompletedMessagePart[],
+  readBridgedCalls: () => Promise<BridgedCallsByBashCall>
+): Promise<boolean> {
+  const bashCalls = parts.flatMap((part) =>
+    part.type === "dynamic-tool" && part.toolName === "bash" ? [part] : []
+  );
+  if (bashCalls.length === 0) return false;
+  const bridged = await readBridgedCalls();
+  return bashCalls.some((part) =>
+    bridgedCallsOfPart(bridged, messageId, part).some(isSuccessfulTodoWrite)
+  );
+}
+
+/**
  * Whether the ending stream earns the nudge: a todo_write call succeeded and the list still has a pending
  * or in-progress item. False (no extra model step) for turns that never called todo_write, so
  * they cost no todo read either.
  */
 export async function needsTodoTurnEndNudge(input: {
   sessionDir: string;
+  /** The ending stream's assistant message: its bash calls key their `xum tool` calls. */
+  messageId: string;
   parts: readonly CompletedMessagePart[];
   /** The session files that todo_write writes (the memory volume in the in-memory loop). */
   files: SessionFiles;
+  /** Bash-only turns: the side log of `xum tool` calls (HistoryService.readBridgedCalls). */
+  readBridgedCalls?: () => Promise<BridgedCallsByBashCall>;
 }): Promise<boolean> {
-  const wroteTodos = input.parts.some(
-    (part) =>
-      part.type === "dynamic-tool" &&
-      (isSuccessfulTodoWrite(part) ||
-        // Programmatic tool calling runs todo_write inside code_execution.
-        part.nestedCalls?.some(isSuccessfulTodoWrite) === true)
-  );
+  const wroteTodos =
+    input.parts.some(
+      (part) =>
+        part.type === "dynamic-tool" &&
+        (isSuccessfulTodoWrite(part) ||
+          // Programmatic tool calling runs todo_write inside code_execution.
+          part.nestedCalls?.some(isSuccessfulTodoWrite) === true)
+    ) ||
+    (input.readBridgedCalls != null &&
+      (await wroteTodosThroughBridge(input.messageId, input.parts, input.readBridgedCalls)));
   if (!wroteTodos) return false;
 
   const todos = await readTodosForSessionDir(input.sessionDir, input.files);

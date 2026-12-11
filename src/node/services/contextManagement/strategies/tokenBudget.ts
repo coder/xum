@@ -1,6 +1,7 @@
 import type { CompactionHandler } from "../../compactionHandler";
 import { nodeClock } from "@/node/utils/hostClock";
 import { applyToolPolicyToNames } from "@/common/utils/tools/toolPolicy";
+import { NO_BRIDGED_CALLS } from "@/common/utils/tools/bridgeCalls";
 import { providerVisibleUserText } from "@/common/utils/messages/pluginHookContext";
 import { getRequestPreludeMessageIds } from "@/common/utils/messages/requestPrelude";
 import { isSyntheticSnapshotUserMessage } from "@/common/types/message";
@@ -107,7 +108,7 @@ function isStageOffered(
 /** The stage's warning row, reporting E, and the reserve E′ must leave below the ceiling. */
 function createTurnStartStageRow(
   stage: "handoff" | "final",
-  budget: Pick<Parameters<OnTurnStartStage>[0], "estimate" | "limit">,
+  budget: Pick<Parameters<OnTurnStartStage>[0], "estimate" | "limit" | "bashOnly">,
   threshold: number,
   permissions: StagePermissions
 ): { row: MuxMessage; reserve: number } {
@@ -122,6 +123,7 @@ function createTurnStartStageRow(
       budgetTokens: getContextBudgetHardCeiling(budget.limit),
       ...stageFields,
       ...permissions,
+      bashOnly: budget.bashOnly,
     }),
     reserve: stage === "handoff" ? WARNING_RESERVE_TOKENS : FLUSH_RESERVE_TOKENS,
   };
@@ -150,6 +152,22 @@ export class TokenBudgetStrategy {
     /** Persisted `ai.tokenBudgetCarrySkills`, resolved fresh for each rollover. */
     private readonly carrySkills: () => boolean
   ) {}
+
+  /**
+   * openRolloverWindow with this rollover's carry setting. Off, the lead-in names the skills the
+   * sealed window loaded, bash-only `xum tool` reads included (the side log, read only then).
+   */
+  private async openWindow(
+    rollover: ContextWindowRollover,
+    windowRows: readonly MuxMessage[],
+    requestSkills: ReadonlySet<string>
+  ): Promise<ReturnType<typeof openRolloverWindow>> {
+    const carry = this.carrySkills();
+    const bridged = carry
+      ? NO_BRIDGED_CALLS
+      : await this.deps.historyService.readBridgedCalls(this.host.workspaceId);
+    return openRolloverWindow(rollover, windowRows, requestSkills, carry, bridged);
+  }
 
   discardFailedCarryover(
     pendingState: Parameters<CompactionHandler["discardPendingState"]>[1]
@@ -483,12 +501,7 @@ export class TokenBudgetStrategy {
     }
     // This send loads its own skills fresh (materialization skips the sealed window).
     const opening = rollover
-      ? openRolloverWindow(
-          rollover,
-          history.data,
-          invokedSkillNames(userMessage),
-          this.carrySkills()
-        )
+      ? await this.openWindow(rollover, history.data, invokedSkillNames(userMessage))
       : { prefix: [], carriedSkills: [] };
     const freshBudget = await this.checkFreshContextBudget(
       userMessage,
@@ -784,7 +797,7 @@ export class TokenBudgetStrategy {
       },
     };
     const { dedupedSkills, requestSkills } = retrySkillSnapshots(input.history, user, preludeIds);
-    const opening = openRolloverWindow(rollover, input.history, requestSkills, this.carrySkills());
+    const opening = await this.openWindow(rollover, input.history, requestSkills);
     return Ok({
       prefixRows: opening.prefix,
       dedupedSkills,

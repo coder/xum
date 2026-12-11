@@ -1,4 +1,5 @@
 import type { TimelineEventKind } from "@/common/orpc/schemas/timeline";
+import { toolMention } from "@/common/utils/tools/toolMention";
 import { WORKFLOW_RESULT_MESSAGE_OPENING_SENTENCE } from "@/common/utils/workflowRunMessages";
 
 // Fallback openings used when specific muxMetadata is absent or only a persisted digest remains.
@@ -37,9 +38,12 @@ export const BACKGROUND_WORK_WAKE_OPENINGS = {
  * instructions there), so it must not come back as a user row. The model already sees its own
  * todo_write calls in context.
  */
-export const TODO_TURN_END_NUDGE = `<notification>
-You ended your turn, but your TODO list still has pending or in-progress items. First finish the open items that are still in scope and that you can do now. Do not start an item that you said waits on something. Then update the list with todo_write so it matches what you actually did: mark finished items completed and remove items you dropped. If an item stays open on purpose, for example because it waits for the user, keep it and say why in one sentence.
+const todoTurnEndNudge = (bashOnly: boolean) => `<notification>
+You ended your turn, but your TODO list still has pending or in-progress items. First finish the open items that are still in scope and that you can do now. Do not start an item that you said waits on something. Then update the list with ${toolMention("todo_write", bashOnly)} so it matches what you actually did: mark finished items completed and remove items you dropped. If an item stays open on purpose, for example because it waits for the user, keep it and say why in one sentence.
 </notification>`;
+export const TODO_TURN_END_NUDGE = todoTurnEndNudge(false);
+/** The TODO nudge of a bash-only turn, which runs todo_write as a `xum tool` command. */
+export const BASH_ONLY_TODO_TURN_END_NUDGE = todoTurnEndNudge(true);
 
 /**
  * Earlier texts of the current nudge (the nudged turn kept its tools). Histories still hold them,
@@ -67,7 +71,13 @@ You ended your turn, but your TODO list still has pending or in-progress items. 
  * finishes open items), "legacy" (a todo_write-only list update), or null for any other text.
  */
 export function classifyTodoTurnEndNudgePrompt(text: string): "current" | "legacy" | null {
-  if (text === TODO_TURN_END_NUDGE || EARLIER_TODO_TURN_END_NUDGES.includes(text)) return "current";
+  if (
+    text === TODO_TURN_END_NUDGE ||
+    text === BASH_ONLY_TODO_TURN_END_NUDGE ||
+    EARLIER_TODO_TURN_END_NUDGES.includes(text)
+  ) {
+    return "current";
+  }
   return LEGACY_TODO_TURN_END_NUDGES.includes(text) ? "legacy" : null;
 }
 
@@ -88,11 +98,18 @@ You ended your turn, but the status page the user sees instead of this chat is b
  * only when the turn sent no status_update: the page lags those calls, so an unchanged page alone
  * does not mean the agent skipped its update.
  */
-export const STATUS_PAGE_AGENT_TURN_END_NUDGE = `<notification>
-You ended your turn without a status update, and the status page the user sees instead of this chat is blank, still shows Xum's placeholder, or did not change this turn. Call status_update now with the current status, progress and results, and anything that waits on the user. Do not redo work you already did.
+const statusPageAgentTurnEndNudge = (bashOnly: boolean) => `<notification>
+You ended your turn without a status update, and the status page the user sees instead of this chat is blank, still shows Xum's placeholder, or did not change this turn. Call ${toolMention("status_update", bashOnly)} now with the current status, progress and results, and anything that waits on the user. Do not redo work you already did.
 </notification>`;
+export const STATUS_PAGE_AGENT_TURN_END_NUDGE = statusPageAgentTurnEndNudge(false);
+/** The status page agent nudge of a bash-only turn, where status_update is a `xum tool` command. */
+export const BASH_ONLY_STATUS_PAGE_AGENT_TURN_END_NUDGE = statusPageAgentTurnEndNudge(true);
 
-const STATUS_PAGE_TURN_END_NUDGES = [STATUS_PAGE_TURN_END_NUDGE, STATUS_PAGE_AGENT_TURN_END_NUDGE];
+const STATUS_PAGE_TURN_END_NUDGES = [
+  STATUS_PAGE_TURN_END_NUDGE,
+  STATUS_PAGE_AGENT_TURN_END_NUDGE,
+  BASH_ONLY_STATUS_PAGE_AGENT_TURN_END_NUDGE,
+];
 
 /**
  * The turn-end layout nudge. Once a turn ends, Xum audits every published HTML artifact that
@@ -103,9 +120,12 @@ const STATUS_PAGE_TURN_END_NUDGES = [STATUS_PAGE_TURN_END_NUDGE, STATUS_PAGE_AGE
  * carries the issues, and commits them to the fix-loop memory, so the next turn end stays silent
  * for them.
  */
-export const LAYOUT_TURN_END_NUDGE = `<notification>
-You ended your turn, but Xum checked the layout of a published HTML artifact that changed since you last published it and found an issue that no publish result has shown you. Publish each HTML artifact that changed since you last published it again with the artifact tool: its result lists the layout issues. Fix the ones that matter and publish again to confirm. Do not redo work you already did.
+const layoutTurnEndNudge = (bashOnly: boolean) => `<notification>
+You ended your turn, but Xum checked the layout of a published HTML artifact that changed since you last published it and found an issue that no publish result has shown you. Publish each HTML artifact that changed since you last published it again with ${bashOnly ? toolMention("artifact", true) : "the artifact tool"}: its result lists the layout issues. Fix the ones that matter and publish again to confirm. Do not redo work you already did.
 </notification>`;
+export const LAYOUT_TURN_END_NUDGE = layoutTurnEndNudge(false);
+/** The layout nudge of a bash-only turn, where the artifact tool is a `xum tool` command. */
+export const BASH_ONLY_LAYOUT_TURN_END_NUDGE = layoutTurnEndNudge(true);
 
 /** Joins Xum's turn-end nudges (TODO, status page, then layout) into one continuation. */
 export const TURN_END_NUDGE_SEPARATOR = "\n\n";
@@ -143,9 +163,12 @@ export interface LayoutTurnEndNudgeParts {
  * prompt included, is null: that row keeps its full bubble.
  */
 export function classifyLayoutTurnEndNudgePrompt(text: string): LayoutTurnEndNudgeParts | null {
-  if (text === LAYOUT_TURN_END_NUDGE) return { todo: false, statusPage: false };
-  const suffix = `${TURN_END_NUDGE_SEPARATOR}${LAYOUT_TURN_END_NUDGE}`;
-  if (!text.endsWith(suffix)) return null;
+  const layoutNudges = [LAYOUT_TURN_END_NUDGE, BASH_ONLY_LAYOUT_TURN_END_NUDGE];
+  if (layoutNudges.includes(text)) return { todo: false, statusPage: false };
+  const suffix = layoutNudges
+    .map((nudge) => `${TURN_END_NUDGE_SEPARATOR}${nudge}`)
+    .find((candidate) => text.endsWith(candidate));
+  if (suffix == null) return null;
   const before = text.slice(0, -suffix.length);
   if (classifyTodoTurnEndNudgePrompt(before) === "current") {
     return { todo: true, statusPage: false };

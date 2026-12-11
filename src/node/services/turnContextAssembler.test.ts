@@ -118,6 +118,7 @@ async function buildSystemContextForTest(args: {
   tokenBudgetEnabled?: boolean;
   workspaceMemoryWritable?: boolean;
   instructionSources?: Parameters<typeof buildStreamSystemContext>[0]["instructionSources"];
+  toolMode?: Parameters<typeof buildStreamSystemContext>[0]["toolMode"];
 }) {
   return buildStreamSystemContext({
     runtime: args.runtime,
@@ -139,6 +140,7 @@ async function buildSystemContextForTest(args: {
     workspaceMemoryWritable: args.workspaceMemoryWritable,
     instructionSources: args.instructionSources,
     runtimeFactory,
+    toolMode: args.toolMode,
   });
 }
 
@@ -2271,6 +2273,50 @@ describe("buildPlanInstructions", () => {
     expect(outcome).toMatchObject({ type: "network" });
   });
 
+  test("names the task tools a nested workspace cannot call only in flat mode", async () => {
+    using tempRoot = new DisposableTempDir("turn-context-nesting-depth");
+    const projectPath = path.join(tempRoot.path, "project");
+    const xumHome = path.join(tempRoot.path, "mux-home");
+    await fs.mkdir(projectPath, { recursive: true });
+    const metadata: WorkspaceMetadata = {
+      id: "ws-nested",
+      name: "workspace-nested",
+      projectName: "project-nested",
+      projectPath,
+      runtimeConfig: DEFAULT_RUNTIME_CONFIG,
+    };
+    const runtime = new TestRuntime(projectPath, xumHome);
+    const instructionsFor = async (toolMode: "flat" | "bashOnly" | undefined) =>
+      (
+        await buildPlanInstructions({
+          runtime,
+          metadata,
+          planLocation: localPlanLocation(runtime, metadata),
+          workspaceId: metadata.id,
+          workspacePath: projectPath,
+          effectiveMode: "exec",
+          effectiveAgentId: "exec",
+          agentIsPlanLike: false,
+          agentDiscoveryRuntime: runtime,
+          agentDiscoveryPath: projectPath,
+          additionalSystemInstructions: undefined,
+          shouldDisableTaskToolsForDepth: true,
+          taskDepth: 3,
+          taskSettings: DEFAULT_TASK_SETTINGS,
+          requestPayloadMessages: [createMuxMessage("u1", "user", "go")],
+          runtimeFactory,
+          toolMode,
+        })
+      ).effectiveAdditionalInstructions ?? "";
+
+    const flat = await instructionsFor("flat");
+    expect(await instructionsFor(undefined)).toBe(flat);
+    expect(flat).toContain("task_await");
+    // Bash-only: `xum tool list` leaves the task tools out, so the prompt names none.
+    const bashOnly = await instructionsFor("bashOnly");
+    expect(bashOnly).not.toContain("task_await");
+  });
+
   test("prepends runtime plan file guidance ahead of caller additional instructions", async () => {
     using tempRoot = new DisposableTempDir("turn-context-assembler");
 
@@ -2723,6 +2769,100 @@ describe("buildStreamSystemContext", () => {
       expect(guidanceSection(filtered)).toBeUndefined();
       expect(filtered).toContain(pluginContext);
     }
+  });
+
+  test("bash-only memory guidance names xum tool commands and leaves with the memory tool", async () => {
+    using tempRoot = new DisposableTempDir("stream-system-context-bash-only-memory");
+
+    const projectPath = path.join(tempRoot.path, "project");
+    const xumHome = path.join(tempRoot.path, "mux-home");
+    await fs.mkdir(projectPath, { recursive: true });
+    await fs.mkdir(xumHome, { recursive: true });
+    const metadata = createWorkspaceMetadata({
+      id: "bash-only-memory-ws",
+      name: "bash-only-memory-workspace",
+      projectName: "project",
+      projectPath,
+    });
+    const build = async (setting: { memoryToolAvailable: boolean; writable: boolean }) =>
+      (
+        await buildSystemContextForTest({
+          runtime: new TestRuntime(projectPath, xumHome),
+          metadata,
+          workspacePath: projectPath,
+          cfg: createProjectsConfig({
+            projectPath,
+            workspaces: [{ id: metadata.id, name: metadata.name }],
+          }),
+          isSubagentWorkspace: false,
+          memoryToolAvailable: setting.memoryToolAvailable,
+          workspaceMemoryWritable: setting.writable,
+          tokenBudgetEnabled: true,
+          toolMode: "bashOnly",
+        })
+      ).systemMessage;
+    const memorySection = (text: string) => text.split("<memory>")[1]?.split("</memory>")[0];
+    const guidanceSection = (text: string) =>
+      text.split("<context-window-guidance>")[1]?.split("</context-window-guidance>")[0];
+
+    const writable = await build({ memoryToolAvailable: true, writable: true });
+    const readOnly = await build({ memoryToolAvailable: true, writable: false });
+    const noMemory = await build({ memoryToolAvailable: false, writable: true });
+
+    // The checkpoint guidance names the commands a bash-only agent runs, not flat tools.
+    expect(guidanceSection(writable)).toContain("`xum tool memory`");
+    expect(guidanceSection(writable)).toContain("`xum tool session_history`");
+    expect(guidanceSection(writable)).not.toContain("the memory tool");
+    // Late middleware that removes the memory tool leaves the bash-only memory-off prompt.
+    for (const systemMessage of [writable, readOnly]) {
+      const filtered = removeMemoryGuidance(systemMessage, false);
+      expect(memorySection(filtered)).toBe(memorySection(noMemory));
+      expect(guidanceSection(filtered)).toBeUndefined();
+    }
+  });
+
+  test("a bash-only sub-agent prompt names its tools as xum tool commands", async () => {
+    using tempRoot = new DisposableTempDir("stream-system-context-bash-only-subagent");
+
+    const projectPath = path.join(tempRoot.path, "project");
+    const xumHome = path.join(tempRoot.path, "mux-home");
+    await fs.mkdir(projectPath, { recursive: true });
+    await fs.mkdir(xumHome, { recursive: true });
+    const metadata = createWorkspaceMetadata({
+      id: "child-ws",
+      name: "child-workspace",
+      projectName: "project",
+      projectPath,
+      parentWorkspaceId: "parent-ws",
+    });
+    const build = async (toolMode: "flat" | "bashOnly") =>
+      (
+        await buildSystemContextForTest({
+          runtime: new TestRuntime(projectPath, xumHome),
+          metadata,
+          workspacePath: projectPath,
+          cfg: createProjectsConfig({
+            projectPath,
+            workspaces: [
+              { id: "parent-ws", name: "parent-workspace" },
+              { id: metadata.id, name: metadata.name, parentWorkspaceId: "parent-ws" },
+            ],
+          }),
+          isSubagentWorkspace: true,
+          toolMode,
+        })
+      ).systemMessage;
+
+    // The built-in exec sub-agent prompt (exec.md) lists the task tools and agent_report by
+    // their flat names. Its bash-only form names no task tool: when exec.md's bullet changes,
+    // the bash-only edit stops matching and task_await shows up here.
+    const flat = await build("flat");
+    const bashOnly = await build("bashOnly");
+    expect(flat).toContain("task_await");
+    expect(bashOnly).not.toContain("task_await");
+    expect(flat).toContain("`agent_report`");
+    expect(bashOnly).not.toContain("`agent_report`");
+    expect(bashOnly).toContain("`xum tool agent_report`");
   });
 
   test("uses the resolved agent discovery runtime for parent-only subagent prompts", async () => {

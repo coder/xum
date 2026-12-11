@@ -106,7 +106,12 @@ import {
   type SendIdentity,
 } from "./sendIds";
 import { log } from "./log";
-import { dropBridgeCallsOfMessages } from "./xumToolBridge/bridgeCallLog";
+import {
+  bridgeCallsByBashCall,
+  NO_BRIDGED_CALLS,
+  type BridgedCallsByBashCall,
+} from "@/common/utils/tools/bridgeCalls";
+import { dropBridgeCallsOfMessages, readBridgeCalls } from "./xumToolBridge/bridgeCallLog";
 import { getTokenizerForModel } from "@/node/utils/main/tokenizer";
 import { KNOWN_MODELS } from "@/common/constants/knownModels";
 import { safeStringifyForCounting } from "@/common/utils/tokens/safeStringifyForCounting";
@@ -5970,6 +5975,20 @@ export class HistoryService {
     } catch (error) {
       const message = getErrorMessage(error);
       return Err(`Failed to truncate history: ${message}`);
+    }
+  }
+
+  /**
+   * Each bash call's `xum tool` calls (the bash-only side log), for the readers that join them
+   * with history rows. Read once per operation. An unreadable log reads as no calls: it must
+   * never fail the reader.
+   */
+  async readBridgedCalls(workspaceId: string): Promise<BridgedCallsByBashCall> {
+    try {
+      return bridgeCallsByBashCall(await readBridgeCalls(this.getSessionDir(workspaceId)));
+    } catch (error) {
+      log.warn("Could not read the xum tool side log", { workspaceId, error });
+      return NO_BRIDGED_CALLS;
     }
   }
 

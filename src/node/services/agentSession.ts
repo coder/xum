@@ -1,4 +1,5 @@
 import type { CompactionHistoryDeletion } from "./compactionCancellation";
+import type { BridgedCallsByBashCall, TurnBridgedCalls } from "@/common/utils/tools/bridgeCalls";
 import { getSendProviderOptions } from "@/common/utils/ai/chatServiceTier";
 import { isWorkspaceProjectTrusted } from "@/node/utils/projectTrust";
 import { resolvePlanFileLocation } from "@/node/utils/runtime/planLocation";
@@ -120,15 +121,18 @@ import type {
 import { WORKSPACE_DEFAULTS } from "@/constants/workspaceDefaults";
 import { COMPACTION_RETRY_INPUT_BUDGET_SCALE } from "@/constants/continuousCompaction";
 import { readTodosForSessionDir } from "@/node/services/todos/todoStorage";
+import { readBridgeCalls } from "@/node/services/xumToolBridge/bridgeCallLog";
 import {
   mergeTurnStopContinuation,
   needsTodoTurnEndNudge,
   resumedStreamStartedByUserMessage,
+  BASH_ONLY_TODO_TURN_END_NUDGE,
   TODO_TURN_END_NUDGE,
   streamStartedByUserMessage,
   type TurnStopContinuation,
 } from "@/node/services/agentNotifications/todoTurnEndNudge";
 import { resolveLegacyTodoNudgeToolPolicy, type ToolPolicy } from "@/common/utils/tools/toolPolicy";
+import { hasNoInteractiveUser } from "@/node/services/toolMode";
 import { readAssistedReviewForSessionDir } from "@/node/services/reviewPane/assistedReviewStorage";
 import { PLAN_REVIEW_SNAPSHOT_CAPTURE_TIMEOUT_MS } from "@/constants/planReview";
 import { MAX_PLUGIN_CONTINUATIONS_PER_USER_TURN } from "@/constants/pluginHooks";
@@ -246,6 +250,7 @@ interface HeldInputEntry {
 }
 import {
   copyStreamLifecycleSnapshot,
+  type BridgeCallEvent,
   type CompletedMessagePart,
   type RuntimeStatusEvent,
   type StreamAbortReason,
@@ -1092,7 +1097,14 @@ export interface AgentSessionAIService extends BranchSummaryAiService {
   /** The Agent interface view's status page nudge the turn earns, or null. Absent: never. */
   statusPageTurnEndNudge?(
     workspaceId: string,
-    input: { messageId: string; parts: readonly CompletedMessagePart[] }
+    input: {
+      messageId: string;
+      parts: readonly CompletedMessagePart[];
+      /** The turn ran bash-only: the nudge names `xum tool` commands. */
+      bashOnly?: boolean;
+      /** A bash-only turn's: its `xum tool status_update` call has no part. */
+      bridgedCalls?: TurnBridgedCalls;
+    }
   ): Promise<string | null>;
   /** The layout nudge for HTML artifacts that are due for an audit, or null. Absent: never. */
   layoutTurnEndNudge?(
@@ -1102,6 +1114,8 @@ export interface AgentSessionAIService extends BranchSummaryAiService {
       messageId: string;
       /** A user Stop (or a shutdown) ends the audit: no nudge is returned. */
       abortSignal: AbortSignal;
+      /** The turn ran bash-only: the nudge names `xum tool` commands. */
+      bashOnly?: boolean;
     }
   ): Promise<string | null>;
   resolveXumToolScopeForWorkspace?(
@@ -3903,6 +3917,39 @@ export class AgentSession {
     }
   }
 
+  /**
+   * Bash-only: the side-log records of the replayed messages, as `bridge-call` events marked
+   * `replay`. A bridged call has no transcript row, so without them a reloaded chat would show
+   * its bash cards without the calls they made and lose the todo list those calls wrote. Never
+   * throws: an unreadable side log replays no records.
+   */
+  private async replayBridgeCalls(
+    listener: (event: AgentSessionReplayEvent) => void,
+    messageIds: ReadonlySet<string>
+  ): Promise<void> {
+    if (messageIds.size === 0) return;
+    let records: Awaited<ReturnType<typeof readBridgeCalls>>;
+    try {
+      records = await readBridgeCalls(path.join(this.config.sessionsDir, this.workspaceId));
+    } catch (error) {
+      log.warn("onChat replay: could not read the bridge call log", {
+        workspaceId: this.workspaceId,
+        error: getErrorMessage(error),
+      });
+      return;
+    }
+    for (const call of records) {
+      if (!messageIds.has(call.messageId)) continue;
+      const event: BridgeCallEvent = {
+        type: "bridge-call",
+        workspaceId: this.workspaceId,
+        call,
+        replay: true,
+      };
+      listener({ workspaceId: this.workspaceId, message: event });
+    }
+  }
+
   private async emitHistoricalEvents(
     listener: (event: AgentSessionReplayEvent) => void,
     mode?: OnChatMode,
@@ -3950,6 +3997,8 @@ export class AgentSession {
     // stringify per row. Turned off after the history loop so the partial and every later
     // emission stay single and in order.
     let batchingRows = batchReplay;
+    // The rows this replay sent: their side-log records follow them (replayBridgeCalls).
+    const replayedMessageIds = new Set<string>();
     let pendingBatch: ChatMuxMessage[] = [];
     let pendingBatchTextLength = 0;
     const flushReplayBatch = (): void => {
@@ -3979,6 +4028,7 @@ export class AgentSession {
         return false;
       }
       emittedReplayMessages = true;
+      replayedMessageIds.add(validation.data.id);
       if (batchingRows) {
         const textLength = getBatchableRowTextLength(validation.data);
         if (textLength !== undefined) {
@@ -4395,6 +4445,7 @@ export class AgentSession {
           this.streamManager.replayStream(this.workspaceId, { afterTimestamp })
         );
         streamReplayed = true;
+        replayedMessageIds.add(streamInfo.messageId);
       }
 
       // Re-read stream state after replay. The stream can end while we are
@@ -4415,6 +4466,7 @@ export class AgentSession {
         // duplicate text/tool output when combined with replayed stream events.
         emitReplayMessage({ ...partial, type: "message" });
       }
+      await this.replayBridgeCalls(listener, replayedMessageIds);
 
       // Re-emit current init state for all replay modes. Incremental reconnects can
       // otherwise miss init-end while disconnected and remain stuck in running state.
@@ -10761,7 +10813,10 @@ export class AgentSession {
           // mistaken for completion. `requestContinuationAfterStreamEnd`
           // below safely no-ops once the goal flips to `complete`.
           if (activeStreamGoalKind === GOAL_CONTINUATION_KIND) {
-            await this.maybeAutoCompleteGoalFromSilentContinuation(streamEndPayload);
+            await this.maybeAutoCompleteGoalFromSilentContinuation(
+              streamEndPayload,
+              sendOptions.toolPolicy
+            );
             if (
               !this.coordinator.isCurrentTurn(turn) ||
               !this.coordinator.isCurrentOperation(operation)
@@ -10997,6 +11052,35 @@ export class AgentSession {
     });
   }
 
+  /** A bash-only turn's todo_write calls are in the side log, as its bash calls' bridged calls. */
+  private async readTodoTurnEndNudge(
+    payload: StreamEndEvent,
+    bridgedCalls: TurnBridgedCalls | undefined
+  ): Promise<string | null> {
+    const needed = await needsTodoTurnEndNudge({
+      sessionDir: path.join(this.config.sessionsDir, this.workspaceId),
+      messageId: payload.messageId,
+      parts: payload.parts,
+      files: this.historyService.files,
+      readBridgedCalls: bridgedCalls?.read,
+    });
+    if (!needed) return null;
+    return bridgedCalls == null ? TODO_TURN_END_NUDGE : BASH_ONLY_TODO_TURN_END_NUDGE;
+  }
+
+  /**
+   * A bash-only turn's `xum tool` calls, which only the side log holds: read at most once per
+   * turn end, and only by a check that needs them. Undefined for any other turn.
+   */
+  private turnBridgedCalls(payload: StreamEndEvent): TurnBridgedCalls | undefined {
+    if (payload.metadata.toolMode !== "bashOnly") return undefined;
+    let read: Promise<BridgedCallsByBashCall> | undefined;
+    return {
+      messageId: payload.messageId,
+      read: () => (read ??= this.historyService.readBridgedCalls(this.workspaceId)),
+    };
+  }
+
   /**
    * Xum's turn-end nudges for the continuation: TODO, then the status page, then layout (see
    * readTurnStopContinuation). `abortSignal` is the turn.stop hooks' (a user Stop or a shutdown).
@@ -11017,20 +11101,24 @@ export class AgentSession {
       return [];
     }
     const nudges: string[] = [];
-    const todoNudge =
-      provenance.startedByUserMessage &&
-      (await needsTodoTurnEndNudge({
-        sessionDir: path.join(this.config.sessionsDir, this.workspaceId),
-        parts: payload.parts,
-        files: this.historyService.files,
-      }));
-    if (todoNudge) nudges.push(TODO_TURN_END_NUDGE);
+    // A bash-only turn calls Xum's tools as `xum tool` commands: the nudges name those.
+    const bashOnly = payload.metadata.toolMode === "bashOnly";
+    const bridgedCalls = this.turnBridgedCalls(payload);
+    const todoNudge = provenance.startedByUserMessage
+      ? await this.readTodoTurnEndNudge(payload, bridgedCalls)
+      : null;
+    if (todoNudge != null) nudges.push(todoNudge);
     const statusPageNudge = await this.aiService.statusPageTurnEndNudge?.(this.workspaceId, {
       messageId: payload.messageId,
       parts: payload.parts,
+      bashOnly,
+      bridgedCalls,
     });
     if (statusPageNudge != null) nudges.push(statusPageNudge);
-    const layoutNudge = await this.readLayoutNudge(provenance, payload.messageId, abortSignal);
+    const layoutNudge = await this.readLayoutNudge(provenance, payload.messageId, {
+      abortSignal,
+      bashOnly,
+    });
     if (layoutNudge != null) nudges.push(layoutNudge);
     return nudges;
   }
@@ -11044,12 +11132,12 @@ export class AgentSession {
   private async readLayoutNudge(
     provenance: StopContinuationProvenance,
     messageId: string,
-    abortSignal: AbortSignal
+    turn: { abortSignal: AbortSignal; bashOnly: boolean }
   ): Promise<string | null> {
     if (provenance.externallyOwnedTurn) return null;
     const nudge = await this.aiService.layoutTurnEndNudge?.(this.workspaceId, {
       messageId,
-      abortSignal,
+      ...turn,
     });
     return nudge ?? null;
   }
@@ -12744,7 +12832,8 @@ export class AgentSession {
    * partial assistant text must not prematurely finalize the goal.
    */
   private async maybeAutoCompleteGoalFromSilentContinuation(
-    payload: StreamEndEvent
+    payload: StreamEndEvent,
+    callerToolPolicy: ToolPolicy | undefined
   ): Promise<void> {
     if (!this.workspaceGoalService) {
       return;
@@ -12755,11 +12844,22 @@ export class AgentSession {
     if (payload.parts.some((part) => part.type === "dynamic-tool")) {
       return;
     }
-    const summary = synthesizeSilentContinuationSummary(payload.parts);
     try {
+      // Bash-only (design 13): a user is there to answer, so text alone waits for them. A
+      // headless caller has no one to wait for and keeps the implicit completion.
+      if (
+        payload.metadata.toolMode === "bashOnly" &&
+        !hasNoInteractiveUser(false, callerToolPolicy)
+      ) {
+        await this.workspaceGoalService.pauseGoalFromSilentContinuation({
+          workspaceId: this.workspaceId,
+          reason: "waiting for you: a bash-only continuation ended with text alone",
+        });
+        return;
+      }
       await this.workspaceGoalService.completeGoalFromSilentContinuation({
         workspaceId: this.workspaceId,
-        completionSummary: summary,
+        completionSummary: synthesizeSilentContinuationSummary(payload.parts),
       });
     } catch (error) {
       // Best-effort: never let goal-completion bookkeeping break the
@@ -13714,7 +13814,10 @@ export class AgentSession {
     const fileDiffs = extractEditedFileDiffs(historyResult.data);
     const loadedSkills = mergeLoadedSkillSnapshots([
       ...(warm?.loadedSkills ?? []),
-      ...extractLoadedSkillSnapshotsFromMessages(historyResult.data),
+      ...extractLoadedSkillSnapshotsFromMessages(
+        historyResult.data,
+        await this.historyService.readBridgedCalls(this.workspaceId)
+      ),
     ]);
     // Mirror loadedSkills: cumulative pre-boundary reads carried in memory,
     // merged with reads from the current epoch (newest-first, capped).

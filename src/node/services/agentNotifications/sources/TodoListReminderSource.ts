@@ -1,5 +1,6 @@
 import assert from "@/common/utils/assert";
 import { renderTodoItemsAsMarkdownList } from "@/common/utils/todoList";
+import { toolMention } from "@/common/utils/tools/toolMention";
 import type { SessionFiles } from "@/node/services/sessionFiles/sessionFiles";
 import { readTodosForSessionDir } from "@/node/services/todos/todoStorage";
 
@@ -32,12 +33,19 @@ export class TodoListReminderSource implements NotificationSource {
   private readonly workspaceSessionDir: string;
   /** The session files that todo_write writes. */
   private readonly sessionFiles: SessionFiles;
+  /** Bash-only: the model runs todo_write as a `xum tool` command, and the reminder says so. */
+  private readonly bashOnly: boolean;
   private toolCallsSinceLastTodoWrite = 0;
 
-  constructor(args: { workspaceSessionDir: string; sessionFiles: SessionFiles }) {
+  constructor(args: {
+    workspaceSessionDir: string;
+    sessionFiles: SessionFiles;
+    bashOnly?: boolean;
+  }) {
     assert(typeof args.workspaceSessionDir === "string", "workspaceSessionDir must be a string");
     this.workspaceSessionDir = args.workspaceSessionDir;
     this.sessionFiles = args.sessionFiles;
+    this.bashOnly = args.bashOnly === true;
   }
 
   async poll(ctx: NotificationPollContext): Promise<AgentNotification[]> {
@@ -66,7 +74,7 @@ export class TodoListReminderSource implements NotificationSource {
     }
 
     const renderedTodos = renderTodoItemsAsMarkdownList(todos);
-    const content = `<notification>\nIt's been ${this.toolCallsSinceLastTodoWrite} tool calls since you last updated the TODO list. If your progress changed, update it now using todo_write.\n\nCurrent TODO List:\n${renderedTodos || "- (empty)"}\n</notification>`;
+    const content = `<notification>\nIt's been ${this.toolCallsSinceLastTodoWrite} tool calls since you last updated the TODO list. If your progress changed, update it now using ${toolMention("todo_write", this.bashOnly)}.\n\nCurrent TODO List:\n${renderedTodos || "- (empty)"}\n</notification>`;
 
     return [
       {

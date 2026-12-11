@@ -8,6 +8,7 @@ import type {
   TimelineStatus,
 } from "@/common/orpc/schemas/timeline";
 import type { WorkspaceChatMessage } from "@/common/orpc/types";
+import type { BridgedBashCall } from "@/common/types/stream";
 import { CONTEXT_BOUNDARY_KINDS } from "@/common/constants/contextBoundary";
 import { GOAL_BUDGET_LIMIT_KIND, GOAL_CONTINUATION_KIND } from "@/constants/goals";
 import { classifyMachineTurnPromptKind } from "@/common/utils/machineTurnPrompts";
@@ -69,6 +70,16 @@ function messageAnchor(event: Extract<WorkspaceChatMessage, { type: "message" }>
 // would cost the whole row, so omit it rather than anchoring to nothing.
 function anchorMessageId(messageId: string | undefined): { messageId?: string } {
   return messageId != null && messageId !== "" ? { messageId } : {};
+}
+
+// The tool row an event of a tool call links to. A bridged `xum tool` call has no row of its own,
+// so it links to the bash call that ran it (bash-only experiment).
+function toolCallAnchor(event: {
+  toolCallId: string;
+  messageId?: string;
+  bashCall?: BridgedBashCall;
+}): TimelineAnchor {
+  return event.bashCall ?? { ...anchorMessageId(event.messageId), toolCallId: event.toolCallId };
 }
 
 // An empty message id cannot identify a turn, so it must not become a dedupe key: the service
@@ -490,7 +501,7 @@ export function mapChatEventToTimeline(
             // A task's id is its child workspace id, and the preview card offers "Open child
             // workspace" only when the anchor names one.
             anchor: {
-              toolCallId: event.toolCallId,
+              ...toolCallAnchor(event),
               taskId: event.taskId,
               childWorkspaceId: event.taskId,
             },
@@ -507,10 +518,7 @@ export function mapChatEventToTimeline(
             ts: event.timestamp,
             kind: "workflow.attached",
             source: { system: "chat", key: eventKey("workflow-attached", event.runId) },
-            anchor: {
-              ...anchorMessageId(event.messageId),
-              toolCallId: event.toolCallId,
-            },
+            anchor: toolCallAnchor(event),
             data: { runId: event.runId },
           },
         ],

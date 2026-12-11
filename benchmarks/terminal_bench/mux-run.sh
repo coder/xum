@@ -243,7 +243,9 @@ else
   fatal "failed to trust project ${project_path}"
 fi
 
-cmd=(bun src/cli/run.ts
+# Through the CLI entry: Xum writes the `xum` shim (bash-only mode's `xum tool`) only for a
+# process started there.
+cmd=(bun src/cli/index.ts run
   --dir "${project_path}"
   --model "${MUX_MODEL}"
   --keep-background-processes

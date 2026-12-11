@@ -5,7 +5,7 @@ import type { z } from "zod";
 
 import { getErrorMessage } from "@/common/utils/errors";
 import { WorkflowRunRecordSchema } from "@/common/orpc/schemas";
-import type { WorkflowRunAttachedEvent } from "@/common/types/stream";
+import type { BridgedBashCall, WorkflowRunAttachedEvent } from "@/common/types/stream";
 import type { WorkspaceChatMessage } from "@/common/orpc/types";
 import type { ToolConfiguration } from "@/common/utils/tools/tools";
 import { recordAgentWorkflowRunReference } from "@/node/services/agentWorkflowRunReferences";
@@ -71,6 +71,8 @@ export async function emitWorkflowRunAttachedEvent(input: {
   config: ToolConfiguration;
   workspaceId: string;
   toolCallId?: string;
+  /** A bridged call's bash call: the transcript row the timeline entry links to. */
+  bashCall?: BridgedBashCall;
   runId: string;
   run?: unknown;
 }): Promise<void> {
@@ -83,6 +85,7 @@ export async function emitWorkflowRunAttachedEvent(input: {
     type: "workflow-run-attached",
     workspaceId: input.workspaceId,
     toolCallId: input.toolCallId,
+    ...(input.bashCall != null ? { bashCall: input.bashCall } : {}),
     runId: input.runId,
     ...(parsedRun.success ? { run: parsedRun.data } : {}),
     // Record time: wall clock until #7282 moves its consumers to HostClock.

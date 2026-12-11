@@ -139,6 +139,9 @@ export const AgentDefinitionDescriptorSchema = z
     // inspector reports it as a diagnostic.
     unavailableReason: z.string().min(1).optional(),
     unavailablePath: z.string().min(1).optional(),
+    // Set in a root chat of a bash-only workspace on an agent it cannot run (a plan-like agent,
+    // or one whose own policy disables bash): why. The picker shows the agent disabled.
+    bashOnlyRefusal: z.string().min(1).optional(),
   })
   .strict();
 

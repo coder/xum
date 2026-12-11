@@ -3799,6 +3799,7 @@ describe.skipIf(process.platform === "win32")("bash-only calls", () => {
             env: {},
             pathDir: path.join(tempDir.path, "shim"),
             bindProcess: () => undefined,
+            takeResultCalls: () => [],
           }),
       };
 

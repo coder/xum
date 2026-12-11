@@ -151,6 +151,8 @@ export interface PreparedModelFallback {
    * that OpenAI rejects).
    */
   tools: Record<string, Tool> | undefined;
+  /** Bash-only: what `xum tool` serves the fallback attempt (StreamRequestConfig.bridgedTools). */
+  bridgedTools?: Record<string, Tool>;
   providerOptions?: Record<string, unknown>;
   anthropicCacheTtl?: AnthropicCacheTtl;
   providerForMessages?: string;
@@ -313,6 +315,11 @@ export interface StreamRequestConfig {
    * compute `activeTools`. Absent when the feature is inactive.
    */
   toolSearchState?: ToolSearchStreamState;
+  /**
+   * Bash-only: the tools `xum tool` serves this turn (the model's `tools` are only bash and the
+   * provider's). What the turn can call, for the settled-step budget; absent in other modes.
+   */
+  bridgedTools?: Record<string, Tool>;
   /**
    * Mid-turn thinking override holder — the SESSION'S object, by reference
    * (never created inside StreamManager: a locally-created object would be

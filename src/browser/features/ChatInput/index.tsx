@@ -100,7 +100,7 @@ import {
   useUserPreferences,
 } from "@/browser/stores/AppConfigStore";
 import { getReviewStateStore } from "@/browser/stores/ReviewStateStore";
-import { getPlaceholderTip } from "./placeholderTips";
+import { PLAIN_PLACEHOLDER, getPlaceholderTip } from "./placeholderTips";
 import { useProviderOptions } from "@/browser/hooks/useProviderOptions";
 import { useProvidersConfig } from "@/browser/hooks/useProvidersConfig";
 import { useAutoCompactionSettings } from "@/browser/hooks/useAutoCompactionSettings";
@@ -3289,9 +3289,10 @@ const ChatInputInner: React.FC<ChatInputProps> = (props) => {
     // workspaces mid-bucket doesn't reroll the visible tip. See placeholderTips.ts.
     //
     if (isMobileTouch || props.kind === "scratch") {
-      return "Type a message...";
+      return PLAIN_PLACEHOLDER;
     }
-    return getPlaceholderTip();
+    // Only a bash-only chat refuses agents (bashOnlyRefusal).
+    return getPlaceholderTip({ bashOnly: agents.some((agent) => agent.bashOnlyRefusal != null) });
   })();
 
   const activeToast = toast ?? (variant === "creation" ? creationState.toast : null);

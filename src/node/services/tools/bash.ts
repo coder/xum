@@ -21,7 +21,7 @@ import { shellQuote } from "@/common/utils/shell";
 import { MAX_TIMER_DELAY_MS } from "@/constants/timers";
 import { EXIT_CODE_ABORTED, EXIT_CODE_TIMEOUT } from "@/common/constants/exitCodes";
 
-import type { BashOutputEvent } from "@/common/types/stream";
+import type { BashOutputEvent, BridgeCallRecord } from "@/common/types/stream";
 import type { ProjectRef } from "@/common/types/workspace";
 import type { BashToolArgs, BashToolResult } from "@/common/types/tools";
 import { bashForegroundDeadlineSecs, bashStartsInBackground } from "@/common/utils/tools/bashInput";
@@ -61,6 +61,7 @@ import {
 } from "./bashSandbox";
 import { skillFileBashHint } from "./skillFileHint";
 import { BashOutputRecord, bashOutputDir, safeOutputText, saveBashOutputLog } from "./bashOutput";
+import { withResultCalls } from "./bashResultCalls";
 import type { BackgroundProcessMonitorConfig } from "@/node/services/backgroundProcessManager";
 
 const CAT_FILE_READ_NOTICE =
@@ -1373,6 +1374,8 @@ interface BashBridgeExec {
   execOptions: Pick<ExecOptions, "unsetHostEnv" | "sandboxReadPaths">;
   /** The call's command now runs as this background process (banner Terminate revokes it). */
   bindProcess: (processId: string) => void;
+  /** The bridged calls the call's result takes (BashCallBridgeGrant.takeResultCalls). */
+  takeResultCalls: () => BridgeCallRecord[];
 }
 
 const NO_BASH_BRIDGE: BashBridgeExec = {
@@ -1380,6 +1383,7 @@ const NO_BASH_BRIDGE: BashBridgeExec = {
   pathPrelude: "",
   execOptions: {},
   bindProcess: () => undefined,
+  takeResultCalls: () => [],
 };
 
 /**
@@ -1403,6 +1407,7 @@ async function openBashBridge(
     pathPrelude: `export PATH=${shellQuote(grant.pathDir)}":$PATH"\n`,
     execOptions: unset,
     bindProcess: grant.bindProcess,
+    takeResultCalls: grant.takeResultCalls,
   };
 }
 
@@ -1640,6 +1645,10 @@ export const createBashTool: ToolFactory = (config: ToolConfiguration) => {
         toolCallId,
         confinedBySandbox(config, approval)
       );
+      // Each result from here on is the one the model gets, at the foreground end or the move to
+      // the background: it takes the `xum tool` calls that ended so far (bashResultCalls.ts).
+      const withResult = (result: BashToolResult): BashToolResult =>
+        withResultCalls(withNotice(result), bridge.takeResultCalls());
       const scriptWithEnv = toolEnvPrelude + bridge.pathPrelude + scriptBody;
       const callEnv = {
         ...mergeSecretsOverXumEnv(config.xumEnv, config.secrets),
@@ -1649,7 +1658,7 @@ export const createBashTool: ToolFactory = (config: ToolConfiguration) => {
 
       if (bashStartsInBackground(args)) {
         if (!config.workspaceId || !config.backgroundProcessManager || !config.runtime) {
-          return withNotice({
+          return withResult({
             success: false,
             error:
               "Background execution is only available for AI tool calls, not direct IPC invocation",
@@ -1663,7 +1672,7 @@ export const createBashTool: ToolFactory = (config: ToolConfiguration) => {
         if (monitor != null) {
           const resolved = resolveBashMonitor(monitor);
           if ("error" in resolved) {
-            return withNotice({
+            return withResult({
               success: false,
               error: resolved.error,
               exitCode: -1,
@@ -1678,7 +1687,7 @@ export const createBashTool: ToolFactory = (config: ToolConfiguration) => {
         // right before spawn(), whose admission runs synchronously, so a stop that lands later
         // finds this spawn pending (cleanup waits for it) or the workspace sealed.
         if (abortSignal?.aborted) {
-          return withNotice({
+          return withResult({
             success: false,
             error: "Command execution was aborted",
             exitCode: -1,
@@ -1705,7 +1714,7 @@ export const createBashTool: ToolFactory = (config: ToolConfiguration) => {
         );
 
         if (!spawnResult.success) {
-          return withNotice({
+          return withResult({
             success: false,
             error: spawnResult.error,
             exitCode: -1,
@@ -1714,7 +1723,7 @@ export const createBashTool: ToolFactory = (config: ToolConfiguration) => {
         }
         bridge.bindProcess(spawnResult.processId);
 
-        return withNotice({
+        return withResult({
           success: true,
           output: monitorResult
             ? `Background process started with ID: ${spawnResult.processId}\nMonitor armed. Matching lines will wake this workspace; no polling required.`
@@ -2148,7 +2157,7 @@ ${scriptWithEnv}`;
                   execStream.localProcess?.pid,
                   migrateResult.outputDir
                 );
-                return withNotice({
+                return withResult({
                   success: true,
                   output: `Process sent to background with ID: ${processId}\n\n${outputSoFar({ bashOnlyCall, lines, record }, backgroundFields.log_path)}`,
                   exitCode: 0,
@@ -2200,7 +2209,7 @@ ${scriptWithEnv}`;
               timeoutMs: FAILED_MIGRATION_EXIT_JOIN_MS,
               clock: config.clock,
             }).catch(() => undefined);
-            return withNotice({
+            return withResult({
               success: false,
               error: `Failed to send process to background (${migrationError}); the process was terminated because it could not be tracked.\n\n${outputSoFar({ bashOnlyCall, lines, record })}`,
               exitCode: -1,
@@ -2215,7 +2224,7 @@ ${scriptWithEnv}`;
         // Unregister on error
         fgRegistration?.unregister();
 
-        return withNotice(
+        return withResult(
           failedWaitResult(err, {
             aborted: abortSignal?.aborted === true,
             stoppedAtFileLimit,
@@ -2235,7 +2244,7 @@ ${scriptWithEnv}`;
       // Check if command was aborted (exitCode will be EXIT_CODE_ABORTED = -997)
       // This can happen if abort signal fired after Promise.all resolved but before we check
       if (abortSignal?.aborted) {
-        return withNotice({
+        return withResult({
           success: false,
           error: "Command execution was aborted",
           exitCode: -1,
@@ -2246,7 +2255,7 @@ ${scriptWithEnv}`;
       // Round to integer to preserve tokens
       const wall_duration_ms = Math.round(performance.now() - startTime);
 
-      return withNotice(
+      return withResult(
         await withSandboxDenials(
           await finishedRunResult(config, script, abortSignal, {
             bashOnlyCall,

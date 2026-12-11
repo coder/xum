@@ -46,19 +46,16 @@ const NOT_BRIDGED: ReadonlySet<string> = new Set([
   // Each real mouse or keyboard action must be its own visible step the user can stop, and the
   // tool refuses a second action planned in the same model response; it stays a model tool.
   "computer",
-  // What these do reaches the user or the next request only through the call's transcript row
-  // (the question card, the todo and review panels, a browser notification, a timeline event's
-  // link into the transcript, an attachment, a sub-agent's report, a context rollover). A bridged
-  // call has no row, only its side-log entry, so they stay model tools until those consumers read
-  // the side log.
-  "ask_user_question",
-  "todo_write",
-  "review_pane_update",
-  "notify",
-  "timeline_event",
-  "attach_file",
-  "agent_report",
-  "new_context",
+  // The desktop tools stay out with it: the desktop agent that adds them runs flat, so each of
+  // its actions is its own step.
+  "desktop_screenshot",
+  "desktop_move_mouse",
+  "desktop_click",
+  "desktop_double_click",
+  "desktop_drag",
+  "desktop_scroll",
+  "desktop_type",
+  "desktop_key_press",
 ]);
 
 /** Fields that background a call or wait on background work: a bridged call blocks instead. */

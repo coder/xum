@@ -1,6 +1,8 @@
 import { describe, expect, it } from "bun:test";
 
 import { createMuxMessage, type MuxMessage } from "@/common/types/message";
+import type { BridgeCallRecord } from "@/common/types/stream";
+import { bridgeCallsByBashCall } from "@/common/utils/tools/bridgeCalls";
 import { renderAgentSkillSnapshotText } from "@/common/utils/agentSkills/skillSnapshot";
 
 import { extractLoadedSkillSnapshotsFromMessages } from "./loadedSkillSnapshots";
@@ -77,6 +79,59 @@ function createSyntheticSkillSnapshotMessage(args: {
 }
 
 describe("extractLoadedSkillSnapshotsFromMessages", () => {
+  // Bash-only: a skill read through `xum tool` has no row; the side log keys it by its bash call.
+  it("extracts the agent_skill_read calls a bash call made through xum tool", () => {
+    const skillRead = (name: string, parent: string, ok = true): BridgeCallRecord => ({
+      callId: `xumtool-${name}`,
+      messageId: "m1",
+      parentToolCallId: parent,
+      toolName: "agent_skill_read",
+      input: { name },
+      ts: 1,
+      processId: null,
+      work: null,
+      result: {
+        output: {
+          success: true,
+          skill: {
+            scope: "project",
+            directoryName: name,
+            frontmatter: { name, description: `${name} description` },
+            body: `${name} body`,
+          },
+        },
+        ui_only: null,
+        ok,
+        ts: 2,
+      },
+    });
+    const message: MuxMessage = {
+      id: "m1",
+      role: "assistant",
+      parts: [
+        {
+          type: "dynamic-tool",
+          toolCallId: "bash-1",
+          toolName: "bash",
+          state: "output-available",
+          input: { command: "xum tool agent_skill_read --name bridged", description: "read" },
+          output: { success: true, output: "", exitCode: 0, wall_duration_ms: 1 },
+        },
+      ],
+    };
+    const bridged = bridgeCallsByBashCall([
+      skillRead("bridged", "bash-1"),
+      // A failed call, and a call of a bash call this window does not hold, load nothing.
+      skillRead("failed", "bash-1", false),
+      skillRead("elsewhere", "bash-9"),
+    ]);
+
+    const snapshots = extractLoadedSkillSnapshotsFromMessages([message], bridged);
+    expect(snapshots.map((snapshot) => snapshot.name)).toEqual(["bridged"]);
+    expect(snapshots[0].body).toContain("bridged body");
+    expect(extractLoadedSkillSnapshotsFromMessages([message])).toEqual([]);
+  });
+
   it("extracts snapshots from nested agent_skill_read records inside code_execution", () => {
     // Exclusive PTC: skill reads happen as nested xum.agent_skill_read calls,
     // so the snapshot must be recovered from the code_execution record.

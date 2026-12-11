@@ -102,6 +102,7 @@ import {
   isStreamErrorEvent,
   isStreamStartEvent,
   isSuccessfulToolResult,
+  isBridgeCallEvent,
   isToolCallEndEvent,
   isWorkspaceEvent,
   statusSetResultStatus,
@@ -567,6 +568,8 @@ import {
   upsertSubagentTranscriptArtifactIndexEntry,
 } from "@/node/services/subagentTranscriptArtifacts";
 import { getErrorMessage } from "@/common/utils/errors";
+import { readBridgeCalls } from "@/node/services/xumToolBridge/bridgeCallLog";
+import type { BridgeCallRecord } from "@/common/types/stream";
 import type { PlanReviewError } from "@/common/types/errors";
 import type { PlanReviewState } from "@/common/utils/planReview/planReviewState";
 import {
@@ -1598,6 +1601,8 @@ interface WorkspaceHistoryLoadMoreResult {
   nextCursor: WorkspaceHistoryLoadMoreCursor | null;
   hasOlder: boolean;
   notPageable?: boolean;
+  /** Bash-only: the side-log records of the page's rows. */
+  bridgeCalls?: BridgeCallRecord[];
 }
 
 function isCompactedSummaryMessage(message: MuxMessage): boolean {
@@ -4559,15 +4564,33 @@ export class WorkspaceService
         (data.toolName === "todo_write" || data.toolName === "propose_plan") &&
         isSuccessfulToolResult(data.result)
       ) {
-        // Same shutdown join (#5059); ordering stays with todoStatusUpdateQueue.
-        void this.trackWorkspaceCleanup(() => this.updateTodoStatusFromStorage(data.workspaceId));
-        try {
-          this.onTodosChanged?.(data.workspaceId);
-        } catch (error) {
-          log.debug("Todos-changed listener failed", { workspaceId: data.workspaceId, error });
-        }
+        this.todosWritten(data.workspaceId);
       }
     });
+
+    this.aiService.on("bridge-call", (data: unknown) => this.bridgeCallEnded(data));
+  }
+
+  /**
+   * Bash-only: a `xum tool todo_write` call has no tool-call-end of its own, so its live event
+   * (bridgeCallLiveEvent, also for a call made after its bash call returned) refreshes the status.
+   */
+  private bridgeCallEnded(data: unknown): void {
+    if (!isBridgeCallEvent(data)) return;
+    if (data.call.toolName === "todo_write" && data.call.result?.ok === true) {
+      this.todosWritten(data.workspaceId);
+    }
+  }
+
+  /** A todo_write (or propose_plan) succeeded: refresh the sidebar's todo status. */
+  private todosWritten(workspaceId: string): void {
+    // Same shutdown join (#5059); ordering stays with todoStatusUpdateQueue.
+    void this.trackWorkspaceCleanup(() => this.updateTodoStatusFromStorage(workspaceId));
+    try {
+      this.onTodosChanged?.(workspaceId);
+    } catch (error) {
+      log.debug("Todos-changed listener failed", { workspaceId, error });
+    }
   }
 
   private setupInitMetadataListeners(): void {
@@ -20084,6 +20107,36 @@ export class WorkspaceService
     }
 
     return found;
+  }
+
+  /**
+   * getHistoryLoadMore with the side-log records of the page's bash-only rows, so the bash cards
+   * an older page loads list the `xum tool` calls they made. A page with no bash-only row reads
+   * no side log; an unreadable side log gives the page without records.
+   */
+  async getHistoryLoadMoreWithBridgeCalls(
+    workspaceId: string,
+    cursor: WorkspaceHistoryLoadMoreCursor | null | undefined,
+    options?: { windowed?: boolean }
+  ): Promise<WorkspaceHistoryLoadMoreResult> {
+    const page = await this.getHistoryLoadMore(workspaceId, cursor, options);
+    const bashOnlyRows = new Set(
+      page.messages.flatMap((row) =>
+        row.type === "message" && row.metadata?.toolMode === "bashOnly" ? [row.id] : []
+      )
+    );
+    if (bashOnlyRows.size === 0) return page;
+    const records = await readBridgeCalls(path.join(this.config.sessionsDir, workspaceId)).catch(
+      (error: unknown) => {
+        log.warn("workspace.history.loadMore: could not read the xum tool side log", {
+          workspaceId,
+          error: getErrorMessage(error),
+        });
+        return [];
+      }
+    );
+    const bridgeCalls = records.filter((record) => bashOnlyRows.has(record.messageId));
+    return bridgeCalls.length === 0 ? page : { ...page, bridgeCalls };
   }
 
   async getHistoryLoadMore(

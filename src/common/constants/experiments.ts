@@ -233,15 +233,15 @@ export const EXPERIMENTS: Record<ExperimentId, ExperimentDefinition> = {
     enabledByDefault: false,
     showInSettings: true,
   },
-  // Built in stages: until the mode itself ships, the flag only gives flat-mode bash the
-  // `xum tool` bridge, so it stays out of Settings and is enabled with `xum run -e bash-only`.
+  // Windows has no `xum tool` bridge: its bash needs PATH translation the shim does not do.
   [EXPERIMENT_IDS.BASH_ONLY]: {
     id: EXPERIMENT_IDS.BASH_ONLY,
     name: "Bash-only mode",
     description:
-      "The model's only tool is bash; every other Xum tool and MCP server is reached through the `xum tool` command",
+      "The model's only tool is bash (plus the provider's web tools); every other Xum tool and MCP server is a `xum tool` command it runs from bash. Applies to local and worktree workspaces with the agent sandbox off; other chats keep the full toolset. Plan agents cannot be picked in a bash-only chat.",
     enabledByDefault: false,
-    showInSettings: false,
+    platformRestriction: ["darwin", "linux"],
+    showInSettings: true,
   },
 };
 

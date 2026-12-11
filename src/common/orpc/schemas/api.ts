@@ -101,6 +101,7 @@ import {
   UpdateStatusSchema,
   WorkspaceChatMessageSchema,
   OnChatEventSchema,
+  BridgeCallRecordSchema,
 } from "./stream";
 import {
   TimelineListInputSchema,
@@ -2501,6 +2502,8 @@ export const workspace = {
         hasOlder: z.boolean(),
         // Windowed requests only: the rows before the cursor cannot be paged; do a full replay.
         notPageable: z.boolean().optional(),
+        // Bash-only: the side-log records of the page's rows, so its bash cards list their calls.
+        bridgeCalls: z.array(BridgeCallRecordSchema).optional(),
       }),
     },
     /** The static first view's newest rows (T3 #5971): fixed server caps, null = no view. */

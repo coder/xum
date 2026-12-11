@@ -14,6 +14,9 @@ import {
 } from "@/common/utils/agentMessageEnvelope";
 import {
   BACKGROUND_WORK_WAKE_OPENINGS,
+  BASH_ONLY_LAYOUT_TURN_END_NUDGE,
+  BASH_ONLY_STATUS_PAGE_AGENT_TURN_END_NUDGE,
+  BASH_ONLY_TODO_TURN_END_NUDGE,
   LAYOUT_TURN_END_NUDGE,
   STATUS_PAGE_AGENT_TURN_END_NUDGE,
   STATUS_PAGE_TURN_END_NUDGE,
@@ -880,6 +883,25 @@ describe("MessageRenderer TODO nudge rows", () => {
     for (const ask of ["TODO list", "status page"]) {
       expect(summary.includes(ask)).toBe(named.includes(ask));
     }
+  });
+
+  // A bash-only turn's nudges name `xum tool` commands; the rows collapse the same way.
+  test("collapses a bash-only turn's nudges like the flat ones", () => {
+    const todo = renderNudge(BASH_ONLY_TODO_TURN_END_NUDGE, true);
+    expect(todo.container.querySelector("[data-todo-turn-end-nudge]")).not.toBeNull();
+    cleanup();
+    const statusPage = renderNudge(
+      `${BASH_ONLY_TODO_TURN_END_NUDGE}\n\n${BASH_ONLY_STATUS_PAGE_AGENT_TURN_END_NUDGE}`,
+      true
+    );
+    expect(statusPage.container.querySelector("[data-status-page-turn-end-nudge]")).not.toBeNull();
+    cleanup();
+    const layout = renderNudge(
+      `${BASH_ONLY_TODO_TURN_END_NUDGE}\n\n${BASH_ONLY_LAYOUT_TURN_END_NUDGE}`,
+      true
+    );
+    expect(layout.container.querySelector("[data-layout-turn-end-nudge]")).not.toBeNull();
+    expect(layout.getByText(/^Asked the agent to /).textContent).toContain("TODO list");
   });
 
   test("keeps a full bubble for a typed layout nudge and one joined to a plugin's prompt", () => {

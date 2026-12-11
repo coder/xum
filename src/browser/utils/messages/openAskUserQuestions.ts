@@ -79,6 +79,64 @@ function isToolRow(message: DisplayedMessage): message is AskUserQuestionToolMes
   return message.type === "tool";
 }
 
+/** The bridged ask_user_question calls a bash row made that returned, as question rows. */
+function bridgedQuestionRows(message: DisplayedMessage): AskUserQuestionToolMessage[] {
+  if (message.type !== "tool" || message.toolName !== "bash") return [];
+  return (message.nestedCalls ?? []).flatMap((call) =>
+    call.toolName === "ask_user_question" && call.state === "output-available"
+      ? [
+          {
+            type: "tool",
+            id: `${message.id}/${call.toolCallId}`,
+            historyId: message.historyId,
+            toolCallId: call.toolCallId,
+            toolName: call.toolName,
+            args: call.input,
+            result: call.output,
+            status: call.failed === true ? "failed" : "completed",
+            isPartial: message.isPartial,
+            historySequence: message.historySequence,
+            timestamp: call.timestamp,
+          },
+        ]
+      : []
+  );
+}
+
+/**
+ * Bash-only: the transcript with each bash row's bridged questions (`xum tool ask_user_question`)
+ * as question rows right after it. They have no transcript row (the bash card lists each as one
+ * line), so only the dock and the selectors that serve it see them; their answers arrive as a
+ * later answer row, as a flat question's do. The same array when there is none.
+ */
+export function withBridgedQuestionRows(
+  messages: readonly DisplayedMessage[]
+): readonly DisplayedMessage[] {
+  let rows: DisplayedMessage[] | undefined;
+  messages.forEach((message, index) => {
+    const questions = bridgedQuestionRows(message);
+    if (questions.length > 0) rows ??= messages.slice(0, index);
+    rows?.push(message, ...questions);
+  });
+  return rows ?? messages;
+}
+
+/**
+ * The transcript rows that hold an open question: its own row, or for a bridged question
+ * (bash-only) the bash row it docks from.
+ */
+export function findOpenQuestionTranscriptRowIds(
+  workspaceId: string | undefined,
+  messages: readonly DisplayedMessage[]
+): Set<string> {
+  const open = new Set(findOpenAskUserQuestions(workspaceId, messages).map((row) => row.id));
+  const rowIds = new Set(open);
+  for (const message of messages) {
+    if (bridgedQuestionRows(message).some((row) => open.has(row.id))) rowIds.add(message.id);
+  }
+  return rowIds;
+}
+
 /**
  * The ask_user_question rows that still take answers, in transcript order: a blocking question
  * while its tool call executes, and a non-blocking one until this app accepted its answers, an
@@ -91,7 +149,7 @@ export function findOpenAskUserQuestions(
   workspaceId: string | undefined,
   messages: readonly DisplayedMessage[]
 ): AskUserQuestionToolMessage[] {
-  return getAskUserQuestionOccurrences(messages)
+  return getAskUserQuestionOccurrences(withBridgedQuestionRows(messages))
     .filter(
       ({ row, state }) =>
         isToolRow(row) &&

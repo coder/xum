@@ -5,6 +5,8 @@ import * as os from "os";
 import * as path from "path";
 import { AGENT_INTERFACE_STATUS_ARTIFACT } from "@/common/constants/artifacts";
 import type { CompletedMessagePart } from "@/common/types/stream";
+import type { NestedToolCall } from "@/common/orpc/schemas/message";
+import { bashCallKey } from "@/common/utils/tools/bridgeCalls";
 import {
   AGENT_INTERFACE_STATUS_TEMPLATE,
   needsStatusPageTurnEndNudge,
@@ -231,6 +233,29 @@ describe("needsStatusPageTurnEndNudge", () => {
       })
     ).toBe(false);
   });
+
+  // Bash-only: `xum tool status_update` has no part of its own; the side log holds it under the
+  // bash call that ran it.
+  test.each([
+    { name: "sent status_update", output: { success: true, queued: true }, nudge: false },
+    { name: "refused status_update", output: { success: false, error: "disabled" }, nudge: true },
+  ])(
+    "in status page agent mode, a bash-only turn whose bash call $name: nudge $nudge",
+    async (row) => {
+      const turn = await startTurn();
+      const { type: _type, ...call } = statusUpdate(row.output);
+      const read = () =>
+        Promise.resolve(new Map([[bashCallKey("m1", "bash-1"), [call as NestedToolCall]]]));
+      expect(
+        await needsStatusPageTurnEndNudge({
+          viewEnabled: true,
+          turn: turn == null ? undefined : { ...turn, statusPageAgent: true },
+          parts: ranTools,
+          bridgedCalls: { messageId: "m1", read },
+        })
+      ).toBe(row.nudge);
+    }
+  );
 
   test.each([
     { name: "a refused status_update", agentPage: false, statusPageAgent: true },

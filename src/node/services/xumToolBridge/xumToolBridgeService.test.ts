@@ -3,9 +3,13 @@ import { spawn } from "node:child_process";
 import * as fs from "node:fs/promises";
 import * as http from "node:http";
 import * as path from "node:path";
-import { jsonSchema, type Tool } from "ai";
+import { jsonSchema, tool, type Tool } from "ai";
+import { z } from "zod";
 import { DisposableTempDir } from "@/node/services/tempDir";
 import { XUM_TOOL_TOKEN_ENV, XUM_TOOL_URL_ENV } from "@/common/constants/xumToolBridge";
+import type { BridgeCallRecord } from "@/common/types/stream";
+import { MODEL_ONLY_TOOL_NOTIFICATIONS_FIELD } from "@/common/utils/tools/internalToolResultFields";
+import { readBridgeCalls } from "./bridgeCallLog";
 import type { XumCliLaunch } from "./shim";
 import {
   BRIDGE_OPS,
@@ -294,6 +298,148 @@ describe("XumToolBridgeService", () => {
     ).toBeNull();
   });
 });
+
+describe("a bash call's result and its bridged calls", () => {
+  const attached = { type: "media", data: "iVBORw0KGgo=", mediaType: "image/png" } as const;
+  const attachFile = (whileRunning?: () => Promise<void>) =>
+    tool({
+      inputSchema: z.object({ path: z.string() }),
+      execute: async () => {
+        await whileRunning?.();
+        return {
+          type: "content",
+          value: [{ type: "text", text: "[Attachment prepared]" }, attached],
+        };
+      },
+    });
+  const succeeds = tool({ inputSchema: z.object({}), execute: () => ({ success: true }) });
+
+  async function grantWith(tools: Record<string, Tool>): Promise<BashCallBridgeGrant> {
+    const { bridge } = createBridge();
+    const turn = bridge.forTurn({ workspaceId: "ws-a", messageId: "m1", agentId: "exec" });
+    turn.publishTools(tools);
+    return await openCall(bridge, "ws-a", "bash-1", turn);
+  }
+
+  test("takes the calls that ended; then attach_file and new_context exit 1, others still run", async () => {
+    const grant = await grantWith({
+      attach_file: attachFile(),
+      new_context: succeeds,
+      todo_write: succeeds,
+    });
+    const shell = (script: string) => runCli(script, grant);
+    const ran = await shell(
+      `xum tool attach_file --json '{"path":"a.png"}' && xum tool todo_write`
+    );
+    expect(ran.code).toBe(0);
+
+    const taken = grant.takeResultCalls();
+    expect(taken.map((call) => [call.toolName, call.result?.ok])).toEqual([
+      ["attach_file", true],
+      ["todo_write", true],
+    ]);
+    expect(taken[0]?.result?.output).toMatchObject({ value: [{ type: "text" }, attached] });
+
+    for (const script of ["xum tool new_context", `xum tool attach_file --json '{"path":"a"}'`]) {
+      const refused = await shell(script);
+      expect(refused.code).toBe(1);
+      expect(refused.stderr).toContain("only while its bash call runs in the foreground");
+    }
+    // A background process of the call keeps the rest of the bridge.
+    expect((await shell("xum tool todo_write")).code).toBe(0);
+    expect(grant.takeResultCalls()).toEqual([]);
+  });
+
+  // The notifications are for the model alone: it reads them in the CLI's answer, but the side
+  // log, the live bash-card event and the bash result's calls never carry them.
+  test("a call's model-only notifications reach the CLI's answer, not its record", async () => {
+    const home = new DisposableTempDir("xum-tool-bridge-notifications");
+    tempDirs.push(home);
+    const sessionsDir = path.join(home.path, "sessions");
+    // The side log never creates its workspace's session folder.
+    await fs.mkdir(path.join(sessionsDir, "ws-a"), { recursive: true });
+    const bridge = new XumToolBridgeService({
+      xumHome: home.path,
+      cliLaunch: SOURCE_CLI,
+      sideLog: { sessionsDir },
+    });
+    services.push(bridge);
+    const live: BridgeCallRecord[] = [];
+    const turn = bridge.forTurn({
+      workspaceId: "ws-a",
+      messageId: "m1",
+      agentId: "exec",
+      emitBridgeCall: (record) => live.push(record),
+    });
+    const nudge = "Your todo list has open items.";
+    turn.publishTools({
+      todo_write: tool({
+        inputSchema: z.object({}),
+        execute: () => ({ success: true, [MODEL_ONLY_TOOL_NOTIFICATIONS_FIELD]: [nudge] }),
+      }),
+    });
+    const grant = await openCall(bridge, "ws-a", "bash-1", turn);
+
+    const answer = await fetch(`${grant.env[XUM_TOOL_URL_ENV]}/call`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${grant.env[XUM_TOOL_TOKEN_ENV]}` },
+      body: JSON.stringify({ name: "todo_write", input: {} }),
+    });
+    expect(await answer.text()).toContain(nudge);
+
+    const records = [
+      ...grant.takeResultCalls(),
+      ...live,
+      ...(await readBridgeCalls(path.join(sessionsDir, "ws-a"))),
+    ];
+    expect(records.map((record) => record.result?.output)).toEqual([
+      { success: true },
+      { success: true },
+      { success: true },
+    ]);
+  });
+
+  test("an attach_file that ends after bash took its result is refused", async () => {
+    const running = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const grant = await grantWith({
+      attach_file: attachFile(() => {
+        running.resolve();
+        return release.promise;
+      }),
+    });
+    const call = fetch(`${grant.env[XUM_TOOL_URL_ENV]}/call`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${grant.env[XUM_TOOL_TOKEN_ENV]}` },
+      body: JSON.stringify({ name: "attach_file", input: { path: "a.png" } }),
+    });
+    // Admitted and running when bash takes its result; it ends after that.
+    await running.promise;
+    expect(grant.takeResultCalls()).toEqual([]);
+    release.resolve();
+    expect((await call).status).toBe(409);
+  });
+});
+
+function runCli(
+  script: string,
+  grant: BashCallBridgeGrant
+): Promise<{ code: number | null; stderr: string }> {
+  return new Promise((resolve, reject) => {
+    const child = spawn("bash", ["-c", script], {
+      env: {
+        ...process.env,
+        ...grant.env,
+        PATH: `${grant.pathDir}${path.delimiter}${process.env.PATH ?? ""}`,
+      },
+      stdio: ["ignore", "ignore", "pipe"],
+    });
+    let stderr = "";
+    child.stderr.on("data", (chunk: Buffer) => (stderr += chunk.toString()));
+    child.on("error", reject);
+    child.on("close", (code) => resolve({ code, stderr }));
+  });
+}
 
 function toolMap(...names: string[]): Record<string, Tool> {
   const stub: Tool = { inputSchema: jsonSchema({ type: "object" }) };

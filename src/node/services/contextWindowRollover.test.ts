@@ -121,6 +121,71 @@ describe("context budget warnings", () => {
   });
 });
 
+// Bash-only: the model's only tool is bash, so every tool a budget prompt or lead-in names is the
+// `xum tool` command bash runs; a flat prompt names the flat tools.
+describe("context budget prompts in bash-only", () => {
+  const TOOL_NAMES = /\b(?:memory|new_context|session_history|agent_skill_read)\b/g;
+  /** Each tool name the text uses, and whether it is the `xum tool` command. */
+  const toolNames = (text: string) =>
+    [...text.matchAll(TOOL_NAMES)].map((match) =>
+      text.slice(0, match.index).endsWith("`xum tool ")
+    );
+  const options = {
+    contextTokens: 90_000,
+    maxTokens: 128_000,
+    budgetTokens: 119_808,
+    sessionHistoryAvailable: true,
+  };
+  const textOf = (message: MuxMessage) =>
+    message.parts.flatMap((part) => (part.type === "text" ? [part.text] : [])).join("");
+  const stages = [
+    { final: true },
+    { handoff: true },
+    { handoff: true, newContextAvailable: false },
+  ] as const;
+  const leadIns = (bashOnly: boolean) =>
+    [
+      rollover,
+      { ...rollover, requestedBy: "model" as const },
+      { ...rollover, reason: "on-send" as const, flushOpportunity: true },
+    ].map((each) => createRolloverPrefix(each, ["tests"], bashOnly)[1]);
+
+  test("every tool a bash-only prompt names is its xum tool command", () => {
+    for (const stage of stages) {
+      const names = toolNames(
+        textOf(createContextBudgetWarning({ ...options, ...stage, bashOnly: true }))
+      );
+      expect(names.length).toBeGreaterThan(0);
+      expect(names.every(Boolean)).toBe(true);
+    }
+    for (const leadIn of leadIns(true)) {
+      const names = toolNames(textOf(leadIn));
+      expect(names.length).toBeGreaterThan(0);
+      expect(names.every(Boolean)).toBe(true);
+    }
+  });
+
+  // Calibration: the flat prompts keep naming the flat tools.
+  test("a flat prompt names no xum tool command", () => {
+    for (const stage of stages) {
+      expect(textOf(createContextBudgetWarning({ ...options, ...stage }))).not.toContain(
+        "xum tool"
+      );
+    }
+    for (const leadIn of leadIns(false)) expect(textOf(leadIn)).not.toContain("xum tool");
+  });
+
+  test("a window whose last turn ran bash-only opens with the bash-only lead-in", () => {
+    const ran = (toolMode?: "bashOnly") => [
+      createMuxMessage("a1", "assistant", "ran bash", toolMode == null ? {} : { toolMode }),
+    ];
+    const leadIn = (rows: MuxMessage[]) =>
+      textOf(openRolloverWindow(rollover, rows, new Set(), false).prefix[1]);
+    expect(leadIn(ran("bashOnly"))).toBe(textOf(createRolloverPrefix(rollover, [], true)[1]));
+    expect(leadIn(ran())).toBe(textOf(createRolloverPrefix(rollover, [], false)[1]));
+  });
+});
+
 describe("context window rollover recovery", () => {
   test("internal rows alone cannot make an already-reset window eligible for another rollover", () => {
     const old = createMuxMessage("old", "user", "Previous window work");
@@ -490,5 +555,27 @@ describe("model-requested rollover receipts", () => {
       ])
     ).toBe(false);
     expect(hasUnconsumedNewContextRequest([user])).toBe(false);
+  });
+
+  // Bash-only: the bash call's own `xum tool new_context` call (bashResultCalls.ts).
+  test("a bash result that carries its new_context request is a receipt too", () => {
+    const bash = (output: unknown, metadata?: Record<string, unknown>) =>
+      createMuxMessage("assistant", "assistant", "", metadata, [
+        {
+          type: "dynamic-tool",
+          toolCallId: "bash-1",
+          toolName: "bash",
+          state: "output-available",
+          input: { command: "xum tool new_context", description: "roll over" },
+          output,
+        },
+      ]);
+    const ran = { success: true, output: "", exitCode: 0, wall_duration_ms: 1 };
+    const requested = { ...ran, ui_only: { new_context: { requested: true } } };
+    expect(hasUnconsumedNewContextRequest([user, bash(requested)])).toBe(true);
+    expect(hasUnconsumedNewContextRequest([user, bash(requested, { partial: true })])).toBe(false);
+    expect(hasUnconsumedNewContextRequest([user, bash({ ...ran, output: "new_context" })])).toBe(
+      false
+    );
   });
 });

@@ -1,7 +1,9 @@
+import * as fs from "fs/promises";
 import * as path from "path";
 import { describe, test, expect, mock, beforeEach, afterEach } from "bun:test";
 import { readSubagentReportArtifact } from "@/node/services/subagentReportArtifacts";
 import { WorkflowRunStore } from "@/node/services/workflows/WorkflowRunStore";
+import { BridgeCallLog } from "@/node/services/xumToolBridge/bridgeCallLog";
 import { Ok, type Result } from "@/common/types/result";
 import { createMuxMessage } from "@/common/types/message";
 import {
@@ -329,6 +331,190 @@ describe("TaskService", () => {
       "## Final answer\n\nThis prose is the final workflow summary."
     );
     expect(report?.structuredOutput).toEqual({ claims: ["verified"] });
+  });
+
+  // Bash-only: agent_report runs through `xum tool` from bash, so the turn holds only the bash
+  // part; the call itself is a side-log record under that bash call.
+  async function setUpBashOnlyWorkflowChild(ids: { parentId: string; childId: string }) {
+    const config = await createTestConfig(rootDir);
+    const projectPath = path.join(rootDir, "repo");
+    const workflowRunId = `wfr_${ids.childId}`;
+    await saveWorkspaces(
+      config,
+      projectPath,
+      [
+        projectWorkspace(projectPath, "parent", ids.parentId),
+        projectWorkspace(projectPath, "child", ids.childId, {
+          name: "agent_exec_child",
+          parentWorkspaceId: ids.parentId,
+          agentType: "exec",
+          taskStatus: "running",
+          taskModelString: "openai:gpt-4o-mini",
+          workflowTask: {
+            runId: workflowRunId,
+            stepId: "collect",
+            outputSchema: {
+              type: "object",
+              required: ["claims"],
+              properties: { claims: { type: "array", items: { type: "string" } } },
+              additionalProperties: false,
+            },
+          },
+        }),
+      ],
+      testTaskSettings()
+    );
+    const runStore = new WorkflowRunStore({
+      sessionDir: path.join(config.sessionsDir, ids.parentId),
+    });
+    await runStore.createRun({
+      id: workflowRunId,
+      workspaceId: ids.parentId,
+      workflow: {
+        name: "bash-only-report",
+        description: "Bash-only report",
+        scope: "built-in",
+        executable: true,
+      },
+      source: "export default function workflow() { return {}; }\n",
+      args: {},
+      now: "2026-06-04T00:00:00.000Z",
+    });
+    await runStore.appendStatus(workflowRunId, "running", "2026-06-04T00:00:01.000Z");
+
+    const { aiService } = createAIServiceMocks(config);
+    const { workspaceService, sendMessage } = createWorkspaceServiceMocks();
+    const { historyService, taskService } = createTaskServiceHarness(config, {
+      aiService,
+      workspaceService,
+    });
+    const sideLog = new BridgeCallLog({ sessionsDir: config.sessionsDir });
+    await fs.mkdir(path.join(config.sessionsDir, ids.childId), { recursive: true });
+    const bridgedAgentReport = (
+      messageId: string,
+      bashToolCallId: string,
+      input: unknown,
+      ok = true
+    ) =>
+      sideLog.end(
+        {
+          workspaceId: ids.childId,
+          callId: `xumtool-${messageId}-${bashToolCallId}`,
+          messageId,
+          parentToolCallId: bashToolCallId,
+          toolName: "agent_report",
+        },
+        {
+          input,
+          output: ok
+            ? { success: true, message: "Update sent to the parent workspace." }
+            : {
+                success: false,
+                message: "Structured output failed schema validation.",
+                errors: [],
+              },
+          ui_only: null,
+          ok,
+        }
+      );
+    const readReport = () =>
+      readSubagentReportArtifact(path.join(config.sessionsDir, ids.parentId), ids.childId);
+    return { config, historyService, taskService, sendMessage, bridgedAgentReport, readReport };
+  }
+
+  const bashPart = (toolCallId: string) => ({
+    type: "dynamic-tool" as const,
+    toolCallId,
+    toolName: "bash",
+    input: { script: "xum tool agent_report --json ...", display_name: "Report" },
+    state: "output-available" as const,
+    output: { success: true, output: "", exitCode: 0 },
+  });
+
+  test("bash-only workflow subagent reports the structured output of its bridged agent_report", async () => {
+    const ids = { parentId: "parent-bash-only-report", childId: "child-bash-only-report" };
+    const child = await setUpBashOnlyWorkflowChild(ids);
+    await child.bridgedAgentReport("assistant-child-output", "bash-1", { claims: ["older"] });
+    await child.bridgedAgentReport("assistant-child-output", "bash-2", { claims: ["bridged"] });
+    // A call of another message's bash call with the same id is not this turn's.
+    await child.bridgedAgentReport("assistant-other", "bash-2", { claims: ["other turn"] }, false);
+
+    await streamEnd(child.taskService, {
+      type: "stream-end",
+      workspaceId: ids.childId,
+      messageId: "assistant-child-output",
+      metadata: { model: "openai:gpt-4o-mini", finishReason: "stop", toolMode: "bashOnly" },
+      parts: [
+        bashPart("bash-1"),
+        bashPart("bash-2"),
+        { type: "text", text: "## Final answer\n\nBash-only workflow summary." },
+      ],
+    });
+
+    expect(child.sendMessage).not.toHaveBeenCalled();
+    expect(findWorkspaceInConfig(child.config, ids.childId)?.taskStatus).toBe("reported");
+    const report = await child.readReport();
+    expect(report?.reportMarkdown).toBe("## Final answer\n\nBash-only workflow summary.");
+    expect(report?.structuredOutput).toEqual({ claims: ["bridged"] });
+  });
+
+  test("bash-only workflow subagent reuses a bridged agent_report from an earlier turn", async () => {
+    const ids = { parentId: "parent-bash-only-history", childId: "child-bash-only-history" };
+    const child = await setUpBashOnlyWorkflowChild(ids);
+    const earlier = createMuxMessage(
+      "assistant-earlier",
+      "assistant",
+      "",
+      { timestamp: Date.now(), toolMode: "bashOnly" },
+      [bashPart("bash-earlier")]
+    );
+    expect((await child.historyService.appendToHistory(ids.childId, earlier)).success).toBe(true);
+    await child.bridgedAgentReport("assistant-earlier", "bash-earlier", { claims: ["persisted"] });
+
+    await streamEnd(child.taskService, {
+      type: "stream-end",
+      workspaceId: ids.childId,
+      messageId: "assistant-final",
+      metadata: { model: "openai:gpt-4o-mini", finishReason: "stop", toolMode: "bashOnly" },
+      parts: [{ type: "text", text: "## Final answer\n\nAfter an earlier bridged update." }],
+    });
+
+    expect(child.sendMessage).not.toHaveBeenCalled();
+    const report = await child.readReport();
+    expect(report?.reportMarkdown).toBe("## Final answer\n\nAfter an earlier bridged update.");
+    expect(report?.structuredOutput).toEqual({ claims: ["persisted"] });
+  });
+
+  test("a failed bridged agent_report in the turn does not reuse an earlier structured output", async () => {
+    const ids = { parentId: "parent-bash-only-failed", childId: "child-bash-only-failed" };
+    const child = await setUpBashOnlyWorkflowChild(ids);
+    const earlier = createMuxMessage(
+      "assistant-earlier",
+      "assistant",
+      "",
+      { timestamp: Date.now(), toolMode: "bashOnly" },
+      [bashPart("bash-earlier")]
+    );
+    expect((await child.historyService.appendToHistory(ids.childId, earlier)).success).toBe(true);
+    await child.bridgedAgentReport("assistant-earlier", "bash-earlier", { claims: ["stale"] });
+    await child.bridgedAgentReport("assistant-final", "bash-final", { claims: [1] }, false);
+
+    await streamEnd(child.taskService, {
+      type: "stream-end",
+      workspaceId: ids.childId,
+      messageId: "assistant-final",
+      metadata: { model: "openai:gpt-4o-mini", finishReason: "stop", toolMode: "bashOnly" },
+      parts: [bashPart("bash-final"), { type: "text", text: "## Final answer\n\nDone." }],
+    });
+
+    expect(findWorkspaceInConfig(child.config, ids.childId)?.taskStatus).toBe("awaiting_report");
+    expect(await child.readReport()).toBeNull();
+    expect(child.sendMessage).toHaveBeenCalledWith(
+      ids.childId,
+      expect.stringContaining("First call agent_report"),
+      expect.any(Object),
+      expect.objectContaining({ synthetic: true, agentInitiated: true })
+    );
   });
 
   test("failed final workflow agent_report does not reuse stale structured output", async () => {

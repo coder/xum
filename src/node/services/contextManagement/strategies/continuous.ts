@@ -127,7 +127,10 @@ export class ContinuousStrategy {
       loadedSkills: mergeLoadedSkillSnapshots([
         ...(warm?.loadedSkills ?? []),
         ...(pending?.loadedSkills ?? []),
-        ...extractLoadedSkillSnapshotsFromMessages(head),
+        ...extractLoadedSkillSnapshotsFromMessages(
+          head,
+          await this.deps.historyService.readBridgedCalls(this.host.workspaceId)
+        ),
       ]),
       readFilePaths: mergeReadFilePaths(warm?.readFiles ?? [], [
         ...(pending?.readFiles ?? []),

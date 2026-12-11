@@ -134,6 +134,8 @@ export interface AgentResolutionResult {
 export interface SwitchableAgent {
   id: string;
   toolPolicy: ToolPolicy;
+  /** A bash-only root chat refuses a plan-like agent, so its tools stay out of that chat's block. */
+  planLike: boolean;
 }
 
 /**
@@ -688,7 +690,7 @@ export async function resolveAgentForStream(
           // assembly and abort every send, not just a switch to this agent.
           applyToolPolicyToNames([], toolPolicy);
           buildRequiredToolPatterns(toolPolicy);
-          return { id: descriptor.id, toolPolicy };
+          return { id: descriptor.id, toolPolicy, planLike: isPlanLikeInResolvedChain(chain) };
         } catch (error) {
           // An unreadable agent cannot be switched to either; its tools just stay out.
           workspaceLog.debug("Skipping agent for the stable tool set", {
@@ -700,14 +702,24 @@ export async function resolveAgentForStream(
       })
     );
     switchableAgents = [
-      { id: agentDefinition.id, toolPolicy: composeForUnion(agentToolPolicy) },
+      {
+        id: agentDefinition.id,
+        toolPolicy: composeForUnion(agentToolPolicy),
+        planLike: agentIsPlanLike,
+      },
       ...policies.filter((agent): agent is SwitchableAgent => agent !== undefined),
     ];
   } else if (effectiveToolPolicy !== undefined) {
     // Sub-agents and hidden agents: a union of their own policy only, so a caller policy
     // refuses calls instead of removing tools there too. With no caller policy the union
     // equals the active policy, and the tool block is the same as before.
-    switchableAgents = [{ id: agentDefinition.id, toolPolicy: composeForUnion(agentToolPolicy) }];
+    switchableAgents = [
+      {
+        id: agentDefinition.id,
+        toolPolicy: composeForUnion(agentToolPolicy),
+        planLike: agentIsPlanLike,
+      },
+    ];
   }
 
   return Ok({

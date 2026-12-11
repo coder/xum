@@ -5,6 +5,8 @@
  * and the tool then stops what it started. Hooks and the other tool wrappers pass the options
  * through unchanged, so the tool sees the context the bridge set.
  */
+import type { TimelineAnchor } from "@/common/orpc/schemas/timeline";
+import type { BridgedBashCall } from "@/common/types/stream";
 import { isPlainObject } from "@/common/utils/isPlainObject";
 import { getErrorMessage } from "@/common/utils/errors";
 import { log } from "@/node/services/log";
@@ -15,6 +17,8 @@ import type { StartedWork } from "./bridgeCallLog";
 export interface BridgedCall {
   /** Records the child tasks or the workflow run the call started, before it waits on them. */
   readonly started: (work: StartedWork) => Promise<void>;
+  /** The bash call that runs this call: the transcript row its timeline entries link to. */
+  readonly bashCall: BridgedBashCall;
 }
 
 const BRIDGED_CALL_CONTEXT_KEY = "xumBridgedCall";
@@ -38,6 +42,22 @@ export function bridgedCallOf(options: unknown): BridgedCall | undefined {
   if (!isPlainObject(options) || !isPlainObject(options.context)) return undefined;
   const call = options.context[BRIDGED_CALL_CONTEXT_KEY];
   return isBridgedCall(call) ? call : undefined;
+}
+
+/** The bash call that runs a bridged call; undefined for a call the model made. */
+export function bridgedBashCallOf(options: unknown): BridgedBashCall | undefined {
+  return bridgedCallOf(options)?.bashCall;
+}
+
+/**
+ * Where a timeline entry of a tool call links: the call's own tool row, or for a bridged call,
+ * which has no row, the bash call that ran it (its card lists the call). An entry anchored to a
+ * bridged call's own id would preview nothing and reveal nothing.
+ */
+export function toolCallTimelineAnchor(options: {
+  toolCallId: string;
+}): Pick<TimelineAnchor, "messageId" | "toolCallId"> {
+  return bridgedBashCallOf(options) ?? { toolCallId: options.toolCallId };
 }
 
 /**
