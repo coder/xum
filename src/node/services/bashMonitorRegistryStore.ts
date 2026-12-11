@@ -16,6 +16,7 @@ import { truncateUtf8Prefix } from "@/node/utils/utf8";
 import { log } from "@/node/services/log";
 import { isErrnoWithCode } from "@/node/utils/fs";
 import { MutexMap } from "@/node/utils/concurrency/mutexMap";
+import type { ProcessIdentity } from "@/node/utils/concurrency/processLiveness";
 
 export const BASH_MONITOR_REGISTRY_DIR = "bash-monitor-registry";
 // Bound the persisted script so a huge agent-authored script can't bloat the registry
@@ -39,6 +40,66 @@ export interface BashMonitorLostSummary {
   failedAt: string;
 }
 
+/**
+ * A durable watcher: the run's monitor row also holds what Xum needs to start the next run with
+ * no turn. A respawn writes the new run's row with this spec and retires the old row.
+ */
+export interface DurableWatcherSpec {
+  /** Unique per workspace: the watcher's key (its display name). */
+  name: string;
+  /** The full script; `script` on the row is truncated for wake prompts. */
+  script: string;
+  cwd: string;
+  context: "reset" | "normal" | "compact";
+  note?: string;
+  /** Absent: never expires. */
+  expiresAt?: string;
+  cooldownMs: number;
+  maxEvents?: number;
+  /** Consecutive runs that exited on their own. */
+  failures: number;
+  /** The run's spawn record, to kill its crash orphan after a restart. */
+  outputDir?: string;
+  /**
+   * The run's process as spawned: only this row, which sandboxed commands cannot write, names the
+   * process a crash-orphan kill may signal (the spawn record under outputDir is theirs to rewrite).
+   */
+  spawned?: { pid: number; identity?: ProcessIdentity; startTime: number };
+  /** Set while no run is due before this time. */
+  nextRunAt?: string;
+}
+
+const DurableWatcherSpecSchema = z.object({
+  name: z.string().min(1),
+  script: z.string().min(1),
+  cwd: z.string().min(1),
+  context: z.enum(["reset", "normal", "compact"]),
+  note: z.string().optional(),
+  expiresAt: z.string().optional(),
+  cooldownMs: z.number().int().nonnegative(),
+  maxEvents: z.number().int().positive().optional(),
+  failures: z.number().int().nonnegative(),
+  outputDir: z.string().optional(),
+  spawned: z
+    .object({
+      pid: z.number().int().positive(),
+      identity: z
+        .object({
+          birth: z.string().nullable(),
+          bootId: z.string().nullable(),
+          pidNs: z.string().nullable(),
+          machineId: z.string().nullable(),
+          platform: z.string().nullable(),
+          hostname: z.string().nullable(),
+        })
+        .optional(),
+      startTime: z.number(),
+    })
+    .optional()
+    .catch(undefined),
+  nextRunAt: z.string().optional(),
+});
+
 export interface BashMonitorRegistryRecord {
   processId: string;
   taskId: string;
@@ -50,6 +111,7 @@ export interface BashMonitorRegistryRecord {
   createdAt: string;
   terminal?: BashMonitorTerminalSummary;
   lost?: BashMonitorLostSummary;
+  durable?: DurableWatcherSpec;
 }
 
 const BashMonitorRegistryRecordSchema = z
@@ -88,8 +150,10 @@ const BashMonitorRegistryRecordSchema = z
         failedAt: z.string().min(1),
       })
       .optional(),
+    durable: DurableWatcherSpecSchema.optional().catch(undefined),
   })
-  .strict();
+  // Not strict: a row from a newer build keeps loading. A malformed durable spec drops only the spec.
+  .strip();
 
 export function boundBashMonitorRegistryScript(script: string): string {
   if (Buffer.byteLength(script, "utf8") <= MAX_REGISTRY_SCRIPT_BYTES) return script;
@@ -148,6 +212,7 @@ export class BashMonitorRegistryStore {
         filterExclude: payload.filterExclude,
         script: boundBashMonitorRegistryScript(payload.script),
         createdAt: payload.createdAt,
+        ...(payload.durable != null ? { durable: payload.durable } : {}),
       };
       const dir = this.dir(record.ownerWorkspaceId);
       await fsPromises.mkdir(dir, { recursive: true });
