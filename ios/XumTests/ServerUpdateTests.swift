@@ -91,7 +91,13 @@ private final class UpdatesBackend: @unchecked Sendable {
         HTTPTransport(stream: { req in await self.open(req) }, send: { req in await self.answer(req) })
     }
 
-    func recorded() -> [(String, JSONValue?)] { lock.withLock { calls } }
+    func recorded() -> [(String, JSONValue?)] { lock.withLock { calls } }/// The onStatus stream opens asynchronously inside the store's follow task; tests wait for
+    /// this before pushing so an early push is not dropped.
+    private var opened = false
+    func awaitOpen() async {
+        let end = Date().addingTimeInterval(5)
+        while !lock.withLock({ opened }), Date() < end { try? await Task.sleep(nanoseconds: 10_000_000) }
+    }
     func push(_ status: String) {
         lock.withLock { streams.last?.yield(Data("event: message\ndata: \(status)\n\n".utf8)) }
     }
