@@ -24,8 +24,9 @@
  * sure the command you're surfacing isn't gated. Keybind tips are rendered via
  * `formatKeybind` so they stay platform-correct (⌘ on macOS, Ctrl elsewhere).
  * A tip may mention a gated feature only in a variant selected by the caller's
- * experiment state (see `selfExtensionTip`); both variants must keep the list
- * length and order identical so the wall-clock rotation stays aligned.
+ * experiment state; both variants must keep the list length and order identical
+ * so the wall-clock rotation stays aligned. A bash-only chat has no plan mode,
+ * so its variant shows the plain placeholder in the /plan slot.
  */
 
 import { KEYBINDS, formatKeybind } from "@/browser/utils/ui/keybinds";
@@ -49,6 +50,10 @@ const TIP_ROTATION_INTERVAL_MS = 20 * 60 * 1000; // 20 minutes
  */
 const STORYBOOK_PINNED_TIP_INDEX = 0;
 
+const PLAN_TIP = "Try /plan to view or edit the current plan inline";
+/** The placeholder where no tip shows. */
+export const PLAIN_PLACEHOLDER = "Type a message...";
+
 // Users rarely realize Xum can extend and debug itself: it can author skills
 // (`.xum/skills/<name>/SKILL.md`), author durable workflows (built-in
 // `workflow-authoring` skill), and investigate its own behavior from session logs.
@@ -60,7 +65,7 @@ export const PLACEHOLDER_TIPS: readonly string[] = [
   "Try /+high <msg> to crank up reasoning for this message only",
   "Try /compact to summarize the conversation when context gets tight",
   "Try /fork <start> to branch this chat into a new workspace",
-  "Try /plan to view or edit the current plan inline",
+  PLAN_TIP,
   "Try /clear --soft to reset context while keeping the chat visible",
   "Try /new <start> to start a fresh workspace from the trunk branch",
   "Try /vim to toggle vim keybindings in the chat input",
@@ -96,7 +101,7 @@ function isStorybookRuntime(): boolean {
  * Under Storybook the tip is fixed (`STORYBOOK_PINNED_TIP_INDEX`) so visual
  * baselines are insulated from tip-list reordering.
  */
-export function getPlaceholderTip(): string {
+export function getPlaceholderTip(options?: { bashOnly: boolean }): string {
   if (isStorybookRuntime()) {
     return PLACEHOLDER_TIPS[STORYBOOK_PINNED_TIP_INDEX];
   }
@@ -105,6 +110,6 @@ export function getPlaceholderTip(): string {
     return PLACEHOLDER_TIPS[0];
   }
   const bucket = Math.floor(ts / TIP_ROTATION_INTERVAL_MS);
-  const index = bucket % PLACEHOLDER_TIPS.length;
-  return PLACEHOLDER_TIPS[index];
+  const tip = PLACEHOLDER_TIPS[bucket % PLACEHOLDER_TIPS.length];
+  return tip === PLAN_TIP && options?.bashOnly === true ? PLAIN_PLACEHOLDER : tip;
 }

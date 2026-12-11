@@ -8,10 +8,10 @@ interface StorybookGlobal {
 const TWENTY_MIN_MS = 20 * 60 * 1000;
 
 /** The tip the carousel shows while the wall clock reads `nowMs`. */
-function tipAt(nowMs: number): string {
+function tipAt(nowMs: number, options?: { bashOnly: boolean }): string {
   const now = spyOn(Date, "now").mockReturnValue(nowMs);
   try {
-    return getPlaceholderTip();
+    return getPlaceholderTip(options);
   } finally {
     now.mockRestore();
   }
@@ -75,6 +75,16 @@ describe("getPlaceholderTip", () => {
     expect(tipAt(-1)).toBe(PLACEHOLDER_TIPS[0]);
     expect(tipAt(Number.NaN)).toBe(PLACEHOLDER_TIPS[0]);
     expect(tipAt(Number.POSITIVE_INFINITY)).toBe(PLACEHOLDER_TIPS[0]);
+  });
+
+  // Bash-only refuses the plan agent, so /plan has no plan to show; the rotation stays aligned.
+  test("never suggests /plan in a bash-only chat, and keeps every other slot", () => {
+    const planSlot = PLACEHOLDER_TIPS.findIndex((tip) => tip.includes("/plan"));
+    const planBucket = TWENTY_MIN_MS * (PLACEHOLDER_TIPS.length * 100 + planSlot);
+    expect(tipAt(planBucket)).toContain("/plan");
+    expect(tipAt(planBucket, { bashOnly: true })).not.toContain("/plan");
+    const nextBucket = planBucket + TWENTY_MIN_MS;
+    expect(tipAt(nextBucket, { bashOnly: true })).toBe(tipAt(nextBucket));
   });
 
   test("pins the lead tip when running under Storybook", () => {
