@@ -363,11 +363,7 @@ export async function dropBridgeCallsOfMessages(
       return;
     }
     const lines = raw.split("\n").filter((line) => line.trim() !== "");
-    const kept = lines.filter((line) => {
-      if (removedMessageIds === "all") return false;
-      const row = parseRow(line);
-      return row !== undefined && !removedMessageIds.has(row.messageId);
-    });
+    const kept = survivingLines(lines, removedMessageIds);
     if (kept.length === lines.length) return;
     await nodeSessionFiles.writeFileAtomic(file, kept.map((line) => `${line}\n`).join(""));
   } catch (error) {
@@ -376,6 +372,18 @@ export async function dropBridgeCallsOfMessages(
       error: getErrorMessage(error),
     });
   }
+}
+
+/** The log lines whose bash call's message survives; a malformed line goes too. */
+function survivingLines(
+  lines: readonly string[],
+  removedMessageIds: ReadonlySet<string> | "all"
+): string[] {
+  if (removedMessageIds === "all") return [];
+  return lines.filter((line) => {
+    const row = parseRow(line);
+    return row !== undefined && !removedMessageIds.has(row.messageId);
+  });
 }
 
 function parseRow(line: string): BridgeCallRow | undefined {

@@ -25,7 +25,7 @@ import { describeFailedWorkflowRunRecovery } from "@/common/utils/workflowRetryE
 import { resolveToolWorkflowScript } from "./workflowScriptInput";
 import type { Runtime } from "@/node/runtime/Runtime";
 import { log } from "@/node/services/log";
-import { bridgedCallOf } from "@/node/services/xumToolBridge/bridgedCall";
+import { bridgedCallOf, type BridgedCall } from "@/node/services/xumToolBridge/bridgedCall";
 
 function requireWorkflowService(config: ToolConfiguration) {
   if (!config.workflowService) {
@@ -220,15 +220,63 @@ function workflowRunRecoveryNote(run: WorkflowRunRecord, error: unknown): string
 }
 
 /**
+ * The durable run a launch created before it failed, for the recovery result; the failure itself
+ * when no run was created or the run cannot be read.
+ */
+async function durableRunOfFailedLaunch(
+  workflowService: ReturnType<typeof requireWorkflowService>,
+  workspaceId: string,
+  createdRunId: string | null,
+  error: unknown
+): Promise<WorkflowRunRecord> {
+  if (createdRunId == null) {
+    throw error;
+  }
+  if (workflowService.getRun == null) {
+    throw new Error(
+      `${getErrorMessage(error)} (workflow_run created durable run ${createdRunId} before failing)`
+    );
+  }
+
+  const durableRun = await workflowService.getRun({ workspaceId, runId: createdRunId });
+  const parsedRun = WorkflowRunRecordSchema.safeParse(durableRun);
+  if (!parsedRun.success) {
+    throw new Error(
+      `${getErrorMessage(error)} (workflow_run created durable run ${createdRunId}, but the run could not be fetched or parsed)`
+    );
+  }
+  return parsedRun.data;
+}
+
+/**
+ * What a foreground start adds: the call's abort signal, and for a bridged call no backgrounding,
+ * as a queued message must not end the call early. A bridged run's CLI process waits for it, which
+ * a parent's turn end must not hold.
+ */
+function foregroundStartOptions(
+  abortSignal: AbortSignal | undefined,
+  bridged: BridgedCall | undefined
+) {
+  return {
+    ...(abortSignal != null ? { abortSignal } : {}),
+    ...(bridged != null
+      ? { backgroundOnMessageQueued: false, attentionPolicy: "notify_on_terminal" as const }
+      : {}),
+  };
+}
+
+/**
  * A bridged run's end went to its CLI process, which printed the result: the end owes the parent
  * no wake (a notify_on_terminal run's end is otherwise delivered as one).
  */
 async function settleBridgedRunAttention(
   config: ToolConfiguration,
   workspaceId: string,
-  run: WorkflowRunRecord
+  record: unknown
 ): Promise<void> {
-  if (!isTerminalWorkflowRunStatus(run.status)) return;
+  const parsed = WorkflowRunRecordSchema.safeParse(record);
+  if (!parsed.success || !isTerminalWorkflowRunStatus(parsed.data.status)) return;
+  const run = parsed.data;
   await config.taskService
     ?.markWorkflowRunTerminalAttentionSettled({
       ownerWorkspaceId: workspaceId,
@@ -320,33 +368,15 @@ export const createWorkflowRunTool: ToolFactory = (config: ToolConfiguration) =>
               })
             : await requireForegroundWorkflowStart(workflowService)({
                 ...startInput,
-                ...(options.abortSignal != null ? { abortSignal: options.abortSignal } : {}),
-                // A bridged run never backgrounds, as a queued message must not end the call
-                // early. Its CLI process waits for it, which a parent's turn end must not hold.
-                ...(bridged != null
-                  ? { backgroundOnMessageQueued: false, attentionPolicy: "notify_on_terminal" }
-                  : {}),
+                ...foregroundStartOptions(options.abortSignal, bridged),
               });
       } catch (error: unknown) {
-        const createdRunId = createdRun.id;
-        if (createdRunId == null) {
-          throw error;
-        }
-        if (workflowService.getRun == null) {
-          throw new Error(
-            `${getErrorMessage(error)} (workflow_run created durable run ${createdRunId} before failing)`
-          );
-        }
-
-        const durableRun = await workflowService.getRun({ workspaceId, runId: createdRunId });
-        const parsedRun = WorkflowRunRecordSchema.safeParse(durableRun);
-        if (!parsedRun.success) {
-          throw new Error(
-            `${getErrorMessage(error)} (workflow_run created durable run ${createdRunId}, but the run could not be fetched or parsed)`
-          );
-        }
-
-        const run = parsedRun.data;
+        const run = await durableRunOfFailedLaunch(
+          workflowService,
+          workspaceId,
+          createdRun.id,
+          error
+        );
         if (bridged != null) await settleBridgedRunAttention(config, workspaceId, run);
         if (isAwaitableRecoveredWorkflowStatus(run.status)) {
           await recordBackgroundWorkflowRunReference(config, run.id, invocationStartedAtMs);
@@ -376,10 +406,7 @@ export const createWorkflowRunTool: ToolFactory = (config: ToolConfiguration) =>
       }
 
       const run = await workflowService.getRun?.({ workspaceId, runId: result.runId });
-      if (bridged != null && run != null) {
-        const parsed = WorkflowRunRecordSchema.safeParse(run);
-        if (parsed.success) await settleBridgedRunAttention(config, workspaceId, parsed.data);
-      }
+      if (bridged != null) await settleBridgedRunAttention(config, workspaceId, run);
 
       return parseToolResult(
         WorkflowRunToolResultSchema,

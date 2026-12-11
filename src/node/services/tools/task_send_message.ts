@@ -74,6 +74,23 @@ async function holdBridgedAnswer(
   return { hold, liveTurn };
 }
 
+/** A bridged wait on a child's workspace turn; consumeWake records the turn's wake as delivered. */
+function waitForOwnedTurn(config: ToolConfiguration, workspaceId: string, turn: OwnedTurn) {
+  const manager = requireWorkspaceTurnManager(config, "task_send_message");
+  const result = manager.waitForWorkspaceTurn(turn.handleId, {
+    requestingWorkspaceId: workspaceId,
+    ownerWorkspaceId: turn.ownerWorkspaceId,
+    backgroundOnMessageQueued: false,
+    timeoutMs: BRIDGED_CALL_MAX_WAIT_MS,
+  });
+  result.catch(() => undefined);
+  return {
+    result,
+    consumeWake: () =>
+      consumeBridgedTurnWake(manager, { ...turn, consumingWorkspaceId: workspaceId }, result),
+  };
+}
+
 /**
  * The rest of a bridged send to the caller's own descendant: waits for the child's answer. A
  * wait on a turn lasts until the turn settles, and the turn's wake is then recorded as
@@ -92,26 +109,10 @@ async function waitForBridgedAnswer(params: {
   const { config, workspaceId, taskId, turn, hold } = params;
   const taskService = requireTaskService(config, "task_send_message");
   await params.bridged.started({ kind: "tasks", taskIds: [taskId] });
-  const manager = turn != null ? requireWorkspaceTurnManager(config, "task_send_message") : null;
-  const turnResult =
-    turn != null && manager != null
-      ? manager.waitForWorkspaceTurn(turn.handleId, {
-          requestingWorkspaceId: workspaceId,
-          ownerWorkspaceId: turn.ownerWorkspaceId,
-          backgroundOnMessageQueued: false,
-          timeoutMs: BRIDGED_CALL_MAX_WAIT_MS,
-        })
-      : undefined;
-  turnResult?.catch(() => undefined);
-  const answer = turnResult != null ? Promise.race([hold.report, turnResult]) : hold.report;
+  const turnWait = turn != null ? waitForOwnedTurn(config, workspaceId, turn) : null;
+  const answer = turnWait != null ? Promise.race([hold.report, turnWait.result]) : hold.report;
   const settle = async () => {
-    if (turn != null && manager != null && turnResult != null) {
-      await consumeBridgedTurnWake(
-        manager,
-        { ...turn, consumingWorkspaceId: workspaceId },
-        turnResult
-      );
-    }
+    await turnWait?.consumeWake();
     hold.release();
   };
   const stop = async () => {
@@ -142,6 +143,80 @@ async function waitForBridgedAnswer(params: {
   );
 }
 
+type SendResult = Awaited<ReturnType<TaskService["sendAgentTreeMessage"]>>;
+type SendFailure = Extract<SendResult, { success: false }>["error"];
+
+/** A send's service result, or the answer a bridged send waited for. */
+type BridgedSend = { kind: "sent"; result: SendResult } | { kind: "answered"; value: unknown };
+
+/**
+ * A bridged send: to the caller's own descendant it waits for the child's answer, held before
+ * the send so an answer that comes at once is not missed; to anyone else it answers at once.
+ */
+async function sendBridged(params: {
+  bridged: BridgedCall;
+  config: ToolConfiguration;
+  workspaceId: string;
+  taskId: string;
+  send: () => Promise<SendResult>;
+  abortSignal: AbortSignal | undefined;
+}): Promise<BridgedSend> {
+  const { config, workspaceId, taskId } = params;
+  const taskService = requireTaskService(config, "task_send_message");
+  if (!(await taskService.isDescendantAgentTask(workspaceId, taskId))) {
+    return { kind: "sent", result: await params.send() };
+  }
+  const held = await holdBridgedAnswer(taskService, workspaceId, taskId);
+  const result = await params.send().catch((error: unknown) => {
+    held.hold.release();
+    throw error;
+  });
+  if (!result.success || result.data.relation !== "target_descendant") {
+    held.hold.release();
+    return { kind: "sent", result };
+  }
+  const { executionTaskId } = result.data;
+  const value = await waitForBridgedAnswer({
+    bridged: params.bridged,
+    config,
+    workspaceId,
+    taskId,
+    turn:
+      executionTaskId != null
+        ? { ownerWorkspaceId: workspaceId, handleId: executionTaskId }
+        : held.liveTurn,
+    hold: held.hold,
+    abortSignal: params.abortSignal,
+  });
+  return { kind: "answered", value };
+}
+
+/** The tool result of a send the service refused. */
+function sendFailureResult(error: SendFailure, taskId: string) {
+  return error.code === "not_found"
+    ? { status: "not_found" as const, taskId }
+    : error.code === "invalid_scope"
+      ? { status: "invalid_scope" as const, taskId }
+      : error.code === "not_active"
+        ? {
+            status: "not_active" as const,
+            taskId,
+            taskStatus: error.taskStatus,
+            error: error.message ?? `Task is ${error.taskStatus} and cannot accept messages.`,
+          }
+        : error.code === "refused"
+          ? { status: "refused" as const, taskId, reason: error.reason }
+          : error.code === "rate_limited"
+            ? {
+                status: "rate_limited" as const,
+                taskId,
+                ...(error.retryAfterMs != null
+                  ? { retryAfterMs: Math.ceil(error.retryAfterMs) }
+                  : {}),
+              }
+            : { status: "error" as const, taskId, error: error.message };
+}
+
 export const createTaskSendMessageTool: ToolFactory = (config: ToolConfiguration) => {
   return tool({
     description: TOOL_DEFINITIONS.task_send_message.description,
@@ -149,45 +224,31 @@ export const createTaskSendMessageTool: ToolFactory = (config: ToolConfiguration
     execute: async (args, options): Promise<unknown> => {
       const workspaceId = requireWorkspaceId(config, "task_send_message");
       const taskService = requireTaskService(config, "task_send_message");
-      // `xum tool task_send_message` (bash-only) to the caller's own descendant blocks until that
-      // child's next report; a send to anyone else answers at once, as here.
-      const bridged = bridgedCallOf(options);
-      const held =
-        bridged != null && (await taskService.isDescendantAgentTask(workspaceId, args.task_id))
-          ? await holdBridgedAnswer(taskService, workspaceId, args.task_id)
-          : undefined;
-
       // The default dispatch mode depends on the target's relation (ancestors default to
       // turn-end), which only the service can compute — pass the raw arg through.
-      const result = await taskService
-        .sendAgentTreeMessage(
+      const send = () =>
+        taskService.sendAgentTreeMessage(
           workspaceId,
           args.task_id,
           args.message,
           args.queue_dispatch_mode ?? undefined
-        )
-        .catch((error: unknown) => {
-          held?.hold.release();
-          throw error;
-        });
-
-      const answersAtOnce = !result.success || result.data.relation !== "target_descendant";
-      if (answersAtOnce) held?.hold.release();
-      if (!answersAtOnce && held != null && bridged != null) {
-        const { executionTaskId } = result.data;
-        return await waitForBridgedAnswer({
-          bridged,
-          config,
-          workspaceId,
-          taskId: args.task_id,
-          turn:
-            executionTaskId != null
-              ? { ownerWorkspaceId: workspaceId, handleId: executionTaskId }
-              : held.liveTurn,
-          hold: held.hold,
-          abortSignal: options.abortSignal,
-        });
-      }
+        );
+      // `xum tool task_send_message` (bash-only) to the caller's own descendant blocks until that
+      // child's answer; a send to anyone else answers at once, as here.
+      const bridged = bridgedCallOf(options);
+      const sent: BridgedSend =
+        bridged != null
+          ? await sendBridged({
+              bridged,
+              config,
+              workspaceId,
+              taskId: args.task_id,
+              send,
+              abortSignal: options.abortSignal,
+            })
+          : { kind: "sent", result: await send() };
+      if (sent.kind === "answered") return sent.value;
+      const result = sent.result;
 
       if (result.success) {
         const targetRelation = targetRelationLabel(result.data.relation);
@@ -212,32 +273,11 @@ export const createTaskSendMessageTool: ToolFactory = (config: ToolConfiguration
         );
       }
 
-      const error = result.error;
-      const toolResult =
-        error.code === "not_found"
-          ? { status: "not_found" as const, taskId: args.task_id }
-          : error.code === "invalid_scope"
-            ? { status: "invalid_scope" as const, taskId: args.task_id }
-            : error.code === "not_active"
-              ? {
-                  status: "not_active" as const,
-                  taskId: args.task_id,
-                  taskStatus: error.taskStatus,
-                  error: error.message ?? `Task is ${error.taskStatus} and cannot accept messages.`,
-                }
-              : error.code === "refused"
-                ? { status: "refused" as const, taskId: args.task_id, reason: error.reason }
-                : error.code === "rate_limited"
-                  ? {
-                      status: "rate_limited" as const,
-                      taskId: args.task_id,
-                      ...(error.retryAfterMs != null
-                        ? { retryAfterMs: Math.ceil(error.retryAfterMs) }
-                        : {}),
-                    }
-                  : { status: "error" as const, taskId: args.task_id, error: error.message };
-
-      return parseToolResult(TaskSendMessageToolResultSchema, toolResult, "task_send_message");
+      return parseToolResult(
+        TaskSendMessageToolResultSchema,
+        sendFailureResult(result.error, args.task_id),
+        "task_send_message"
+      );
     },
   });
 };

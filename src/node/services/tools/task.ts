@@ -589,6 +589,19 @@ async function stopBridgedTasks(
   );
 }
 
+/**
+ * Background launches are non-blocking with terminal wake-up; foreground/default block. A bridged
+ * call waits in its CLI process instead, which a parent's stream end must not hold.
+ */
+function taskAttentionPolicy(
+  runInBackground: boolean | null | undefined,
+  bridged: BridgedCall | undefined
+): "notify_on_terminal" | "blocking_until_terminal" {
+  return runInBackground === true || bridged != null
+    ? "notify_on_terminal"
+    : "blocking_until_terminal";
+}
+
 const BRIDGED_CALL_ENDED =
   "Interrupted: the xum tool process ended, so the tasks it started were stopped";
 
@@ -777,12 +790,7 @@ export const createTaskTool: ToolFactory = (config: ToolConfiguration) => {
       const workspaceTurnManager = requireWorkspaceTurnManager(config, "task");
 
       const parentRuntimeAiSettings = buildParentRuntimeAiSettings(config);
-      // Background launches are non-blocking with terminal wake-up; foreground/default block. A
-      // bridged call waits in its CLI process instead, which a parent's stream end must not hold.
-      const attentionPolicy =
-        run_in_background === true || bridged != null
-          ? "notify_on_terminal"
-          : "blocking_until_terminal";
+      const attentionPolicy = taskAttentionPolicy(run_in_background, bridged);
 
       if (config.planFileOnly && kind === "workspace") {
         throw new Error(PLAN_AGENT_EXPLORE_ONLY_ERROR);

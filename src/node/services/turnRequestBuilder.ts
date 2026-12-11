@@ -352,6 +352,7 @@ export function resolveXumToolScope(
 
 import type { PostCompactionAttachment } from "@/common/types/attachment";
 import type { BridgeCallEvent, ErrorEvent } from "@/common/types/stream";
+import type { ActiveStreamInfo } from "@/node/services/turnEngine/types";
 import { applyToolPolicyToNames, type ToolPolicy } from "@/common/utils/tools/toolPolicy";
 import type { FileState } from "@/node/services/agentSession";
 import type { ActiveTurnThinkingOverride } from "@/node/services/thinkingOverride";
@@ -1281,6 +1282,19 @@ interface PreparedModelAttempt {
  */
 const MAX_TOOL_CATALOG_OVERVIEW_MODELS_PER_WORKSPACE = 4;
 
+/**
+ * True while tool call `toolCallId` of message `messageId` still runs in the workspace's stream. A
+ * bash call that went to the background has ended as a tool call, and its later bridged calls
+ * belong to no live row.
+ */
+export function isRunningToolCall(
+  stream: Pick<ActiveStreamInfo, "messageId" | "toolCompletionTimestamps"> | undefined,
+  messageId: string,
+  toolCallId: string
+): boolean {
+  return stream?.messageId === messageId && !stream.toolCompletionTimestamps.has(toolCallId);
+}
+
 export class TurnRequestBuilder {
   /** Remote scratch dirs per workspace and runtime config (see RemoteScratchDirCache). */
   private readonly remoteScratchDirs = new RemoteScratchDirCache();
@@ -1349,6 +1363,14 @@ export class TurnRequestBuilder {
     if (entry?.messageId !== messageId) return undefined;
     this.agentInterfaceTurns.delete(workspaceId);
     return entry.turn;
+  }
+
+  /** A bridged call's live event, sent only while the bash call that made it runs in the stream. */
+  private emitBridgeCall(workspaceId: string, messageId: string, call: BridgeCallEvent["call"]) {
+    const stream = this.dependencies.streamManager.getStreamInfo(workspaceId);
+    if (!isRunningToolCall(stream, messageId, call.parentToolCallId)) return;
+    const event: BridgeCallEvent = { type: "bridge-call", workspaceId, call };
+    this.dependencies.emit(event.type, event as never);
   }
 
   private recordArtifactPublishTurn(
@@ -3491,18 +3513,7 @@ export class TurnRequestBuilder {
           workspaceId,
           messageId: assistantMessageId,
           agentId: effectiveAgentId,
-          emitBridgeCall: (call) => {
-            // Live only while the bash call that made it runs in this turn's stream.
-            const stream = this.dependencies.streamManager.getStreamInfo(workspaceId);
-            if (
-              stream?.messageId !== assistantMessageId ||
-              stream.toolCompletionTimestamps.has(call.parentToolCallId)
-            ) {
-              return;
-            }
-            const event: BridgeCallEvent = { type: "bridge-call", workspaceId, call };
-            this.dependencies.emit(event.type, event as never);
-          },
+          emitBridgeCall: (call) => this.emitBridgeCall(workspaceId, assistantMessageId, call),
         });
         const getToolsStartedAt = this.hostClock.nowMs();
         const allTools = await getToolsForModel(
