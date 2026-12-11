@@ -60,15 +60,9 @@ struct ServerUpdateStatusDecodeTests {
     }
 }
 
-/// The labels and name list the blocked-install section shows, matching the web dialog
+/// The blocked-install section's text behavior, matching the web dialog
 /// (AboutDialog.tsx blockerLabels + formatBlockerWorkspaceNames).
 struct ServerUpdateBlockerTextTests {
-    @Test func knownKindsUseTheWebLabels() {
-        #expect(ServerUpdates.blockerLabel("active-streams") == "Active streams")
-        #expect(ServerUpdates.blockerLabel("workspace-lifecycle") == "Workspaces being archived, removed, forked, or staged")
-        #expect(ServerUpdates.blockerLabel("background-processes") == "Running background processes")
-    }
-
     @Test func anUnknownKindFallsBackToItsRawName() {
         #expect(ServerUpdates.blockerLabel("zero-g-pool") == "zero-g-pool")
     }

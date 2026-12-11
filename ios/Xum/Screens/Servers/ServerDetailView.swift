@@ -315,9 +315,6 @@ struct UpdatesSection: View {
     private func actionRow(_ store: ServerUpdatesStore, _ offers: ServerUpdatesStore.Offers, _ busy: Bool) -> some View {
         HStack(spacing: 12) {
             if offers.checks {
-                // The web keeps this button in every state but unsupported (AboutDialog.tsx); it
-                // only disables it while a check or a restart runs, so a stuck download or a
-                // refused channel can always be re-checked.
                 Button("Check for Updates") {
                     Task { await store.checkForUpdates() }
                 }
