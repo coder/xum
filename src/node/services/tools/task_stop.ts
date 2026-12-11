@@ -9,6 +9,7 @@ import { TASK_TERMINATION_TOOL_TIMEOUT_MS } from "@/constants/terminationTimeout
 import { log } from "@/node/services/log";
 import { raceWithAbortAndTimeout } from "@/node/utils/concurrency/withTimeout";
 import { isWorkspaceTurnTaskId } from "@/node/services/taskHandleStore";
+import { fromWatcherTaskId } from "@/node/services/watchers/durableWatchers";
 import { fromBashTaskId, isWorkflowRunTaskId } from "./taskId";
 import {
   dedupeStrings,
@@ -81,6 +82,46 @@ async function interruptWorkflowRun(
     taskId,
     note: run.status === "failed" ? FAILED_WORKFLOW_AGENTS_STOPPED_NOTE : WORKFLOW_STOPPED_NOTE,
   };
+}
+
+function agentTaskStopStatus(
+  taskId: string,
+  stopResult: Awaited<ReturnType<ReturnType<typeof requireTaskService>["stopDescendantAgentTask"]>>
+) {
+  if (!stopResult.success) {
+    const msg = stopResult.error;
+    // Exact-match the canonical scope errors: aggregated cleanup failures
+    // may mention "descendant" or "not found" and must stay actionable errors.
+    if (msg === "Task not found") {
+      return { status: "not_found" as const, taskId };
+    }
+    if (msg === "Task is not a descendant of this workspace") {
+      return { status: "invalid_scope" as const, taskId };
+    }
+    return { status: "error" as const, taskId, error: msg };
+  }
+
+  return stopResult.data.stoppedTaskIds.length === 0
+    ? { status: "already_inactive" as const, taskId }
+    : {
+        status: "stopped" as const,
+        taskId,
+        stoppedTaskIds: stopResult.data.stoppedTaskIds,
+      };
+}
+
+async function stopWatcherTask(
+  config: ToolConfiguration,
+  workspaceId: string,
+  taskId: string,
+  name: string
+) {
+  if (config.watchers == null) {
+    return { status: "error" as const, taskId, error: "Durable watchers are not available" };
+  }
+  return (await config.watchers.stop(workspaceId, name))
+    ? { status: "stopped" as const, taskId, stoppedTaskIds: [taskId] }
+    : { status: "not_found" as const, taskId };
 }
 
 export const createTaskStopTool: ToolFactory = (config: ToolConfiguration) => {
@@ -172,27 +213,15 @@ export const createTaskStopTool: ToolFactory = (config: ToolConfiguration) => {
                 };
               }
 
-              const stopResult = await taskService.stopDescendantAgentTask(workspaceId, taskId);
-              if (!stopResult.success) {
-                const msg = stopResult.error;
-                // Exact-match the canonical scope errors: aggregated cleanup failures
-                // may mention "descendant" or "not found" and must stay actionable errors.
-                if (msg === "Task not found") {
-                  return { status: "not_found" as const, taskId };
-                }
-                if (msg === "Task is not a descendant of this workspace") {
-                  return { status: "invalid_scope" as const, taskId };
-                }
-                return { status: "error" as const, taskId, error: msg };
+              const watcherName = fromWatcherTaskId(taskId);
+              if (watcherName != null) {
+                return await stopWatcherTask(config, workspaceId, taskId, watcherName);
               }
 
-              return stopResult.data.stoppedTaskIds.length === 0
-                ? { status: "already_inactive" as const, taskId }
-                : {
-                    status: "stopped" as const,
-                    taskId,
-                    stoppedTaskIds: stopResult.data.stoppedTaskIds,
-                  };
+              return agentTaskStopStatus(
+                taskId,
+                await taskService.stopDescendantAgentTask(workspaceId, taskId)
+              );
             } catch (error: unknown) {
               return { status: "error" as const, taskId, error: getErrorMessage(error) };
             }

@@ -1,4 +1,5 @@
 import type { HistoryService } from "@/node/services/historyService";
+import type { DurableWatchers } from "@/node/services/watchers/durableWatchers";
 import type { HistoryIndexService } from "@/node/services/historyIndex/historyIndexService";
 import { nodeClock, type HostClock } from "@/node/utils/hostClock";
 import { createSessionHistoryTool } from "@/node/services/tools/session_history";
@@ -221,6 +222,8 @@ export interface ToolConfiguration {
    * the instance API token.
    */
   xumToolBridge?: BashCallBridge;
+  /** Durable watchers (bash monitor.durable): list and end them by name. */
+  watchers?: Pick<DurableWatchers, "list" | "stop" | "saved" | "arming">;
   /** Live session queue decision, shared with stream boundaries; never cached by process managers. */
   hasQueuedMessages?: (dispatchMode?: "tool-end" | "turn-end") => boolean;
   /**
