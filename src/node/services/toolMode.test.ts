@@ -108,9 +108,10 @@ describe("bashOnlyModelTools", () => {
     args: {},
   } as unknown as Tool;
 
-  it("keeps bash, provider tools, computer and required tools; leaves the rest to the bridge", () => {
+  it("keeps bash, attach_file, provider tools, computer and required tools; leaves the rest to the bridge", () => {
     const tools: Record<string, Tool> = {
       bash: local("bash"),
+      attach_file: local("attach"),
       file_read: local("read"),
       task: local("task"),
       web_search: provider,
@@ -118,6 +119,7 @@ describe("bashOnlyModelTools", () => {
       propose_name: local("name"),
     };
     expect(Object.keys(bashOnlyModelTools(tools, [/^propose_name$/])).sort()).toEqual([
+      "attach_file",
       "bash",
       "computer",
       "propose_name",

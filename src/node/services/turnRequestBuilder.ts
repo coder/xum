@@ -3968,7 +3968,7 @@ export class TurnRequestBuilder {
           systemMessageTokens: sent.tokens,
           tools: attemptTools,
           engineTools: attemptPayload.tools ?? attemptTools,
-          /** Bash-only: what `xum tool` serves (the model's tools are only bash and the unbridged). */
+          /** Bash-only: what `xum tool` serves (the model's tools are bash, attach_file and the unbridged). */
           bridgedTools: bridgeTools,
           toolNamesForSentinel,
           forcedFirstStepToolNames,
