@@ -12,20 +12,21 @@ nonisolated struct ToolAttachmentPart: Equatable, Sendable {
 }
 
 /// A markdown file preview: the decoded text capped like the web, plus whether it was cut.
-nonisolated struct ToolAttachmentMarkdownPreview: Equatable, Sendable {
+nonisolated struct ToolAttachmentMarkdownPreview: Equatable, Hashable, Sendable {
     var content: String
     var truncated: Bool
 }
 
 /// What the transcript renders for one attachment part (web: ToolResultImages,
-/// MediaAttachmentDownloadCard, DisplayOnlyFile).
-nonisolated enum ToolAttachmentCard: Equatable, Sendable {
+/// MediaAttachmentDownloadCard, DisplayOnlyFile). Hashable: cards live on a ToolCall
+/// (Hashable), computed once per result.
+nonisolated enum ToolAttachmentCard: Equatable, Hashable, Sendable {
     /// Inline image; the thumbnail opens it full screen.
-    case image(dataUrl: String, filename: String?)
+    case image(dataUrl: String, mediaType: String, filename: String?)
     /// Model attachment without an inline preview (PDF, SVG, invalid bytes).
-    case downloadOnly(label: String, mediaType: String, filename: String?, data: Data?)
+    case downloadOnly(mediaType: String, filename: String?, data: Data?)
     /// User-preview-only file: name/type/size row, optional markdown preview, share.
-    case displayFile(label: String, mediaType: String, sizeBytes: Int?, preview: ToolAttachmentMarkdownPreview?, data: Data?)
+    case displayFile(mediaType: String, filename: String?, sizeBytes: Int?, preview: ToolAttachmentMarkdownPreview?, data: Data?)
 
     var isImage: Bool { if case .image = self { return true }; return false }
 }
@@ -81,19 +82,19 @@ nonisolated enum ToolAttachments {
     }
 
     /// How each parsed part renders (web: AttachFileToolCall's split, ToolResultImages'
-    /// sanitizeImageData, AttachmentCards' DisplayOnlyFile).
+    /// sanitizeImageData, AttachmentCards' DisplayOnlyFile). The shown label is the
+    /// filename or "Attachment (<mediaType>)"; the real filename rides along for Share.
     static func cards(from parts: [ToolAttachmentPart]) -> [ToolAttachmentCard] {
         parts.map { part in
             let normalized = normalizeMediaType(part.mediaType)
             switch part.kind {
             case .media:
                 if let dataUrl = imageDataUrl(mediaType: part.mediaType, data: part.data) {
-                    return .image(dataUrl: dataUrl, filename: part.filename)
+                    return .image(dataUrl: dataUrl, mediaType: normalized, filename: part.filename)
                 }
-                return .downloadOnly(label: part.filename ?? "Attachment (\(normalized))", mediaType: normalized,
-                                     filename: part.filename, data: base64Data(part.data))
+                return .downloadOnly(mediaType: normalized, filename: part.filename, data: base64Data(part.data))
             case .displayFile:
-                return .displayFile(label: part.filename ?? "Attachment (\(normalized))", mediaType: normalized,
+                return .displayFile(mediaType: normalized, filename: part.filename,
                                     sizeBytes: part.sizeBytes, preview: markdownPreview(mediaType: part.mediaType, data: part.data),
                                     data: base64Data(part.data))
             }
@@ -119,8 +120,23 @@ nonisolated enum ToolAttachments {
     }
 
     /// Web isValidBase64AttachmentData: strict base64 alphabet, optional padding, size bound.
+    /// A byte scan, not a regex: result payloads reach millions of characters and this runs
+    /// once per attachment while the transcript renders.
     static func isValidBase64(_ data: String) -> Bool {
-        guard data.count <= maxBase64Chars, data.firstMatch(of: /^[A-Za-z0-9+\/]*={0,2}$/) != nil else { return false }
+        guard data.count <= maxBase64Chars else { return false }
+        var padding = 0
+        for byte in data.utf8 {
+            switch byte {
+            case UInt8(ascii: "A")...UInt8(ascii: "Z"), UInt8(ascii: "a")...UInt8(ascii: "z"),
+                 UInt8(ascii: "0")...UInt8(ascii: "9"), UInt8(ascii: "+"), UInt8(ascii: "/"):
+                if padding > 0 { return false }
+            case UInt8(ascii: "="):
+                padding += 1
+                if padding > 2 { return false }
+            default:
+                return false
+            }
+        }
         return true
     }
 

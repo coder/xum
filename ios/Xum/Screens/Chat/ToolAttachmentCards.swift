@@ -15,12 +15,12 @@ struct ToolAttachmentCards: View {
             ForEach(Array(cards.enumerated()), id: \.offset) { _, card in
                 switch card {
                 case .image: EmptyView()
-                case .downloadOnly(let label, let mediaType, _, let data):
-                    fileCard(label: label, mediaType: mediaType, sizeBytes: nil,
+                case .downloadOnly(let mediaType, let filename, let data):
+                    fileCard(filename: filename, mediaType: mediaType, sizeBytes: nil,
                              note: "Attached for the model; inline preview is not available for this file type.",
                              preview: nil, data: data, unavailableNote: "File data is unavailable for download.")
-                case .displayFile(let label, let mediaType, let sizeBytes, let preview, let data):
-                    fileCard(label: label, mediaType: mediaType, sizeBytes: sizeBytes,
+                case .displayFile(let mediaType, let filename, let sizeBytes, let preview, let data):
+                    fileCard(filename: filename, mediaType: mediaType, sizeBytes: sizeBytes,
                              note: "Shown to the user only; not sent to the model as a file attachment.",
                              preview: preview, data: data, unavailableNote: "File data is unavailable for preview or download.")
                 }
@@ -30,15 +30,16 @@ struct ToolAttachmentCards: View {
 
     /// Images render through the thumbnail row and never reach the card loop.
     private func imagePart(_ card: ToolAttachmentCard) -> FilePart? {
-        if case .image(let dataUrl, let filename) = card { return FilePart(url: dataUrl, mediaType: "", filename: filename) }
+        if case .image(let dataUrl, let mediaType, let filename) = card { return FilePart(url: dataUrl, mediaType: mediaType, filename: filename) }
         return nil
     }
 
     /// The shared file card: name/type/size header, optional markdown preview, footer note
     /// and Share, which writes a real named temp file so the sheet preserves name and type.
-    @ViewBuilder private func fileCard(label: String, mediaType: String, sizeBytes: Int?, note: String,
+    @ViewBuilder private func fileCard(filename: String?, mediaType: String, sizeBytes: Int?, note: String,
                                        preview: ToolAttachmentMarkdownPreview?, data: Data?,
                                        unavailableNote: String) -> some View {
+        let label = filename ?? "Attachment (\(mediaType))"
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 8) {
                 Image(systemName: "doc.text")
@@ -91,7 +92,7 @@ struct ToolAttachmentCards: View {
                     .foregroundStyle(XumColor.contentSecondary)
                     .frame(maxWidth: .infinity, alignment: .leading)
                 if let data {
-                    ShareAttachmentButton(data: data, mediaType: mediaType, filename: label == "Attachment (\(mediaType))" ? nil : label)
+                    ShareAttachmentButton(data: data, mediaType: mediaType, filename: filename)
                 }
             }
             if data == nil {

@@ -109,8 +109,8 @@ struct ToolAttachmentTests {
             media(.string("JVBERi0"), "application/pdf", filename: "report.pdf"),
         ]))
         #expect(cards == [
-            .image(dataUrl: "data:image/png;base64,\(pngBase64)", filename: "shot.png"),
-            .downloadOnly(label: "report.pdf", mediaType: "application/pdf", filename: "report.pdf",
+            .image(dataUrl: "data:image/png;base64,\(pngBase64)", mediaType: "image/png", filename: "shot.png"),
+            .downloadOnly(mediaType: "application/pdf", filename: "report.pdf",
                           data: Data(base64Encoded: "JVBERi0=")),
         ])
     }
@@ -133,13 +133,13 @@ struct ToolAttachmentTests {
 
     @Test func allowedImageBecomesInlineImage() {
         let cards = ToolAttachments.cards(contentResult([media(.string(pngBase64), "image/png", filename: "shot.png")]))
-        #expect(cards == [.image(dataUrl: "data:image/png;base64,\(pngBase64)", filename: "shot.png")])
+        #expect(cards == [.image(dataUrl: "data:image/png;base64,\(pngBase64)", mediaType: "image/png", filename: "shot.png")])
     }
 
     @Test func rejectedImageTypesFallBackToDownloadOnly() {
         for mediaType in ["application/pdf", "image/svg+xml"] {
             let cards = ToolAttachments.cards(contentResult([media(.string("JVBERi0="), .string(mediaType))]))
-            #expect(cards == [.downloadOnly(label: "Attachment (\(mediaType))", mediaType: mediaType, filename: nil, data: Data(base64Encoded: "JVBERi0="))])
+            #expect(cards == [.downloadOnly(mediaType: mediaType, filename: nil, data: Data(base64Encoded: "JVBERi0="))])
         }
     }
 
@@ -150,11 +150,16 @@ struct ToolAttachmentTests {
 
     @Test func invalidBase64MediaHasNoShareData() {
         let cards = ToolAttachments.cards(contentResult([media(.string("not base64!!"), "application/pdf", filename: "x.pdf")]))
-        #expect(cards == [.downloadOnly(label: "x.pdf", mediaType: "application/pdf", filename: "x.pdf", data: nil)])
+        #expect(cards == [.downloadOnly(mediaType: "application/pdf", filename: "x.pdf", data: nil)])
     }
 
     @Test func base64WithWhitespaceIsInvalid() {
         let cards = ToolAttachments.cards(contentResult([media(.string(pngBase64 + "\n"), "image/png")]))
+        #expect(cards.first?.isImage != true)
+    }
+
+    @Test func base64AlphabetAfterPaddingIsInvalid() {
+        let cards = ToolAttachments.cards(contentResult([media(.string(pngBase64 + "A"), "image/png")]))
         #expect(cards.first?.isImage != true)
     }
 
@@ -168,17 +173,17 @@ struct ToolAttachmentTests {
 
     @Test func shortMarkdownPreviewIsNotTruncated() {
         let cards = ToolAttachments.cards(contentResult([displayFile(.string(markdownBase64("# Title")), "text/x-markdown")]))
-        guard cards.count == 1, case .displayFile(let label, let mediaType, _, let preview, _) = cards[0] else { Issue.record("expected displayFile"); return }
-        #expect(label == "Attachment (text/x-markdown)")
+        guard cards.count == 1, case .displayFile(let mediaType, let filename, _, let preview, _) = cards[0] else { Issue.record("expected displayFile"); return }
         #expect(mediaType == "text/x-markdown")
+        #expect(filename == nil)
         #expect(preview?.content == "# Title")
         #expect(preview?.truncated == false)
     }
 
     @Test func nonMarkdownDisplayFileHasNoPreview() {
         let cards = ToolAttachments.cards(contentResult([displayFile(.string(markdownBase64("<h1>hi</h1>")), "text/html", filename: "index.html", size: .number(11))]))
-        guard cards.count == 1, case .displayFile(let label, let mediaType, let size, let preview, let data) = cards[0] else { Issue.record("expected displayFile"); return }
-        #expect(label == "index.html")
+        guard cards.count == 1, case .displayFile(_, let filename, let size, let preview, let data) = cards[0] else { Issue.record("expected displayFile"); return }
+        #expect(filename == "index.html")
         #expect(mediaType == "text/html")
         #expect(size == 11)
         #expect(preview == nil)
