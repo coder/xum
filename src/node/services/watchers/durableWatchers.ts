@@ -1,4 +1,5 @@
 import { isWorkspaceArchived } from "@/common/utils/archive";
+import type { WatcherListItem } from "@/common/orpc/schemas/api";
 import type { MuxMessageMetadata } from "@/common/types/message";
 import type {
   BackgroundProcess,
@@ -168,6 +169,7 @@ export class DurableWatchers {
   /** Per workspace, how often track() ran: a pass that raced an arm must not drop the workspace. */
   private readonly arms = new Map<string, number>();
   private readonly pendingWakes = new Map<string, PendingWake[]>();
+  private readonly listeners = new Set<(workspaceId: string) => void>();
   private cancelTick: (() => void) | undefined;
   /** Per workspace, the timer of its earliest due run: it starts on time, the tick is a backstop. */
   private readonly dueTimers = new Map<string, { at: number; cancel: () => void }>();
@@ -228,7 +230,7 @@ export class DurableWatchers {
     return { latest: [...byName.values()], stale };
   }
 
-  async list(workspaceId: string) {
+  async list(workspaceId: string): Promise<WatcherListItem[]> {
     const { latest } = await this.latest(workspaceId);
     const watchers = latest.filter((record) => record.durable.ended == null);
     return watchers.map((record) => ({
@@ -237,9 +239,16 @@ export class DurableWatchers {
       processId: record.processId,
       createdAt: record.createdAt,
       running: this.run(record)?.status === "running",
-      ...(record.durable.expiresAt != null ? { expiresAt: record.durable.expiresAt } : {}),
-      ...(record.durable.nextRunAt != null ? { nextRunAt: record.durable.nextRunAt } : {}),
+      failures: record.durable.failures,
+      nextRunAt: record.durable.nextRunAt,
+      expiresAt: record.durable.expiresAt,
     }));
+  }
+
+  /** Called with a workspace ID after each pass and stop there. */
+  onChange(listener: (workspaceId: string) => void): () => void {
+    this.listeners.add(listener);
+    return () => this.listeners.delete(listener);
   }
 
   /** Ends the watcher: its rows go first, so nothing starts it again, then its run is killed. */
@@ -251,6 +260,7 @@ export class DurableWatchers {
     return this.locks.withLock(workspaceId, async () => {
       const records = (await this.records(workspaceId)).filter((row) => row.durable.name === name);
       await this.end(workspaceId, name, records);
+      for (const listener of this.listeners) listener(workspaceId);
       return records.length > 0;
     });
   }
@@ -303,6 +313,7 @@ export class DurableWatchers {
   async reconcile(workspaceId: string): Promise<void> {
     if (this.disposed) return;
     await this.locks.withLock(workspaceId, () => this.pass(workspaceId));
+    for (const listener of this.listeners) listener(workspaceId);
   }
 
   private async pass(workspaceId: string): Promise<void> {

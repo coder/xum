@@ -77,6 +77,17 @@ export async function getWorkspacePlanContent(context: ORPCContext, workspaceId:
     : { success: false as const, error: "Plan file not found at " + result.path };
 }
 
+/** The watchers list's Stop. */
+export async function stopWatcher(context: ORPCContext, workspaceId: string, name: string) {
+  // The ID names a session dir: only a known workspace's.
+  if (context.config.findWorkspace(workspaceId) == null) {
+    return { success: false as const, error: `Unknown workspace "${workspaceId}"` };
+  }
+  return (await context.workspaceService.durableWatchers.stop(workspaceId, name))
+    ? { success: true as const, data: undefined }
+    : { success: false as const, error: `No watcher named "${name}"` };
+}
+
 export async function getBackgroundBashOutput(
   context: ORPCContext,
   input: {

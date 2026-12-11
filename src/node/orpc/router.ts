@@ -108,6 +108,7 @@ import {
   createWorkspace,
   forkWorkspace,
   getBackgroundBashOutput,
+  stopWatcher,
   getWorkspaceGoal,
   getWorkspaceGoalBoard,
   getWorkspacePlanContent,
@@ -145,6 +146,7 @@ import {
   subscribeGoalBoardChanges,
   subscribeLogs,
   subscribeBackgroundBashes,
+  subscribeWatchers,
   subscribeMemoryChanges,
   subscribeMetadata,
   subscribeOpenSettings,
@@ -2463,6 +2465,18 @@ export const router = (authToken?: string) => {
         .input(schemas.workspace.getPlanContent.input)
         .output(schemas.workspace.getPlanContent.output)
         .handler(({ context, input }) => getWorkspacePlanContent(context, input.workspaceId)),
+      watchers: {
+        subscribe: t
+          .input(schemas.workspace.watchers.subscribe.input)
+          .output(schemas.workspace.watchers.subscribe.output)
+          .handler(({ context, input, signal }) =>
+            subscribeWatchers(context, input.workspaceId, signal)
+          ),
+        stop: t
+          .input(schemas.workspace.watchers.stop.input)
+          .output(schemas.workspace.watchers.stop.output)
+          .handler(({ context, input }) => stopWatcher(context, input.workspaceId, input.name)),
+      },
       backgroundBashes: {
         subscribe: t
           .input(schemas.workspace.backgroundBashes.subscribe.input)

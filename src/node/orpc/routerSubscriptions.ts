@@ -34,6 +34,7 @@ import { getSessionTapeReplay } from "@/node/services/sessionTapes/sessionTapeRe
 import { TIMELINE_DEFAULT_PAGE_LIMIT } from "@/node/services/timelineService";
 import type { LogEntry } from "@/node/services/logBuffer";
 import { subscribeLogFeed } from "@/node/services/logBuffer";
+import type { WatcherListItem } from "@/common/orpc/schemas/api";
 import {
   resolveMemoryProjectIdentity,
   toVirtualPath,
@@ -584,6 +585,34 @@ export function subscribeWorkspaceActivity(
         context.workspaceService.off("usage-changed", onUsageChanged);
       };
     },
+  });
+}
+
+/** The workspace's durable watchers, again after each pass and each process change. */
+export function subscribeWatchers(context: ORPCContext, workspaceId: string, signal?: AbortSignal) {
+  const watchers = context.workspaceService.durableWatchers;
+  const service = context.workspaceService;
+  let reader: ReturnType<typeof createCoalescedReader> | undefined;
+  return runtimeSubscription<{ watchers: WatcherListItem[] }>(context, {
+    signal,
+    buffer: "latest",
+    subscribe: (emit) => {
+      reader = createCoalescedReader({
+        read: async () => emit.push({ watchers: await watchers.list(workspaceId) }),
+        retryDelayMs: 1_000,
+      });
+      const onChange = (changedWorkspaceId: string) => {
+        if (changedWorkspaceId === workspaceId) reader?.trigger();
+      };
+      const unsubscribe = watchers.onChange(onChange);
+      service.onBackgroundBashChange(onChange);
+      return () => {
+        reader?.stop();
+        unsubscribe();
+        service.offBackgroundBashChange(onChange);
+      };
+    },
+    initialize: () => reader?.trigger(),
   });
 }
 
