@@ -99,13 +99,13 @@ export async function interruptRunLeftOpen(
   }
 }
 
-/** How a wake names a call: the tool and the task title, target or script it was given. */
+/**
+ * How a wake names a call: by its tool and call ID, both Xum's own. The wake is a user message, so
+ * it carries no text of the input (a title, target or script path a model or a repository wrote);
+ * the side log it points to holds that.
+ */
 function describeCall(call: OpenBridgeCall): string {
-  const input = (call.input ?? {}) as Record<string, unknown>;
-  const label = [input.title, input.task_id, input.script_path].find(
-    (value): value is string => typeof value === "string" && value.length > 0
-  );
-  return label !== undefined ? `xum tool ${call.toolName} ${label}` : `xum tool ${call.toolName}`;
+  return `\`xum tool ${call.toolName}\` ${call.callId}`;
 }
 
 const RETRIED = "the next Xum start tries again";
@@ -197,7 +197,7 @@ export async function endBridgeCallsLeftOpen(
   for (const call of open) {
     const unended = await endOpenCall(deps, call);
     const logPath = path.join(deps.sideLog.sessionDir(call.workspaceId), BRIDGE_CALL_LOG_FILE);
-    const line = `background call \`${describeCall(call)}\` (log: ${logPath}) was ${ENDED_BY_RESTART}.${describeWork(call.work, unended)}`;
+    const line = `background call ${describeCall(call)} (log: ${logPath}) was ${ENDED_BY_RESTART}.${describeWork(call.work, unended)}`;
     lines.set(call.workspaceId, [...(lines.get(call.workspaceId) ?? []), line]);
   }
   return new Map([...lines].map(([workspaceId, calls]) => [workspaceId, calls.join("\n")]));
