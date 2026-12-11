@@ -243,9 +243,15 @@ function lineHistorySequence(line: Buffer): unknown {
   return isPlainObject(metadata) ? metadata.historySequence : undefined;
 }
 
-/** The historySequence `line` holds as a row, the way the archive's tail scan reads it. */
-function rowHistorySequence(line: Buffer): unknown {
-  return parseHistoryRow(line.toString("utf-8"))?.metadata?.historySequence;
+/** A sealed line and its lineHistorySequence. */
+interface SealedLine {
+  line: Buffer;
+  sequence: unknown;
+}
+
+/** Whether `line` is a row, the way the archive's tail scan reads it (parseHistoryRow). */
+function isHistoryRow(line: Buffer): boolean {
+  return parseHistoryRow(line.toString("utf-8")) !== null;
 }
 
 /**
@@ -255,22 +261,22 @@ function rowHistorySequence(line: Buffer): unknown {
  * and no floor holds a sequence past the maximum (only safe integers count), so once those rows
  * left chat.jsonl nothing would count the maximum and an append could take it again.
  *
- * `sequences` holds each line's lineHistorySequence. A line is parsed again, as a row the way the
- * archive's tail scan reads it, only from the first line at the maximum on.
+ * A row's lineHistorySequence is its historySequence (normalization keeps it). A line is parsed
+ * as a row only when its sequence is at the maximum, or safe and after the first row there.
  */
-function refuseToSealHiddenMaximum(lines: readonly Buffer[], sequences: readonly unknown[]): void {
-  const rowHolds = (index: number) => rowHistorySequence(lines[index]) === sequences[index];
-  const maxAt = sequences.findIndex(
-    (sequence, index) => sequence === Number.MAX_SAFE_INTEGER && rowHolds(index)
+function refuseToSealHiddenMaximum(sealed: readonly SealedLine[]): void {
+  const maxAt = sealed.findIndex(
+    ({ line, sequence }) => sequence === Number.MAX_SAFE_INTEGER && isHistoryRow(line)
   );
   if (maxAt === -1) return;
-  const lowerAfter = sequences.some(
-    (sequence, index) =>
-      index > maxAt &&
-      isSafeNonNegativeInteger(sequence) &&
-      sequence < Number.MAX_SAFE_INTEGER &&
-      rowHolds(index)
-  );
+  const lowerAfter = sealed
+    .slice(maxAt + 1)
+    .some(
+      ({ line, sequence }) =>
+        isSafeNonNegativeInteger(sequence) &&
+        sequence < Number.MAX_SAFE_INTEGER &&
+        isHistoryRow(line)
+    );
   if (lowerAfter) {
     throw new Error(
       `Rotation left chat.jsonl as it is: a row before its latest boundary holds historySequence ${Number.MAX_SAFE_INTEGER} ahead of a lower one, and no floor can hold a sequence past it`
@@ -3016,11 +3022,11 @@ export class HistoryService {
     // Parsed equality loses duplicate-key reset markers. Compare exact bytes,
     // including whitespace and invalid UTF-8, before discarding a replayed row.
     const fingerprint = (line: Buffer) => createHash("sha256").update(line).digest("hex");
-    const sealedLines = splitHistoryLines(sealedPrefix);
-    const sequences = sealedLines.map(lineHistorySequence);
-    refuseToSealHiddenMaximum(sealedLines, sequences);
-    const prefixRows = sealedLines.map((line, index): { line: Buffer; fingerprint?: string } => {
-      const sequence = sequences[index];
+    const sealed = splitHistoryLines(sealedPrefix).map(
+      (line): SealedLine => ({ line, sequence: lineHistorySequence(line) })
+    );
+    refuseToSealHiddenMaximum(sealed);
+    const prefixRows = sealed.map(({ line, sequence }): { line: Buffer; fingerprint?: string } => {
       if (!isNonNegativeInteger(sequence) || sequence > archivedMaxSequence) return { line };
       const key = fingerprint(line);
       candidates.add(key);
