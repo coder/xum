@@ -1314,7 +1314,9 @@ describe("continuous prefix prepareStep and journal", () => {
       });
       const prepared = turn.manager.getPrefixSwapPreparation(workspaceId);
       assert(prepared, "Expected a live stream to prepare");
+      // As the journal writer does (ContinuousCompactor.activateSwap).
       journal.preparation = prepared.preparation;
+      journal.cacheEnabled = prepared.cacheEnabled;
       const conversation = (messages: ai.ModelMessage[]) =>
         stripMessageCacheControl(messages.filter((message) => message.role !== "system"));
       expect(conversation(await rebuildContinuousPrefix(journal, workspaceId))).toEqual(
@@ -1583,6 +1585,7 @@ describe("continuous prefix prepareStep and journal", () => {
               data: {
                 model,
                 modelString: nextModel,
+                providerForMessages: "anthropic",
                 messages: payload.messages,
                 system: payload.system,
                 tools: payload.tools,

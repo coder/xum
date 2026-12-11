@@ -192,30 +192,30 @@ function testTool(deferLoading: boolean): Tool {
 }
 
 describe("canReuseFallbackPrefix", () => {
-  test("accepts a fallback that matches the journal's family, cut and thinking", () => {
+  test("accepts a fallback that matches the journal's provider, cut and thinking", () => {
     const swap = swapFixture(journalFixture());
-    expect(canReuseFallbackPrefix("anthropic", swap, undefined, { tools: undefined })).toBe(true);
+    expect(
+      canReuseFallbackPrefix(swap, undefined, {
+        tools: undefined,
+        providerForMessages: "anthropic",
+      })
+    ).toBe(true);
   });
 
-  test("rejects another provider family, an internal cut or another thinking level", () => {
-    const request = { tools: undefined };
-    expect(canReuseFallbackPrefix("openai", swapFixture(journalFixture()), "off", request)).toBe(
-      false
-    );
+  test("rejects another provider, an internal cut or another thinking level", () => {
+    const request = { tools: undefined, providerForMessages: "anthropic" };
     expect(
-      canReuseFallbackPrefix(
-        "anthropic",
-        swapFixture(journalFixture({ partIndex: 2 })),
-        "off",
-        request
-      )
+      canReuseFallbackPrefix(swapFixture(journalFixture()), "off", {
+        ...request,
+        providerForMessages: "openai",
+      })
     ).toBe(false);
     expect(
-      canReuseFallbackPrefix("anthropic", swapFixture(journalFixture()), "high", request)
+      canReuseFallbackPrefix(swapFixture(journalFixture({ partIndex: 2 })), "off", request)
     ).toBe(false);
+    expect(canReuseFallbackPrefix(swapFixture(journalFixture()), "high", request)).toBe(false);
     expect(
       canReuseFallbackPrefix(
-        "anthropic",
         swapFixture(journalFixture({ effectiveThinkingLevel: "high" })),
         "high",
         request
@@ -231,19 +231,21 @@ describe("canReuseFallbackPrefix", () => {
     const swap = swapFixture(journal);
     const request = (toolCallReplayNamespace: string) => ({
       tools: undefined,
+      providerForMessages: "anthropic",
       toolCallReplayNamespace,
     });
-    expect(canReuseFallbackPrefix("anthropic", swap, undefined, request("anthropic"))).toBe(true);
+    expect(canReuseFallbackPrefix(swap, undefined, request("anthropic"))).toBe(true);
     // The same Claude family through OpenRouter.
-    expect(canReuseFallbackPrefix("anthropic", swap, undefined, request("openrouter"))).toBe(false);
+    expect(canReuseFallbackPrefix(swap, undefined, request("openrouter"))).toBe(false);
   });
 
   test("compares the deferred tool names as sets", () => {
     const swap = swapFixture(journalFixture({ deferLoadingToolNames: ["b", "a"] }));
     const tools = { a: testTool(true), b: testTool(true), c: testTool(false) };
-    expect(canReuseFallbackPrefix("anthropic", swap, undefined, { tools })).toBe(true);
+    const providerForMessages = "anthropic";
+    expect(canReuseFallbackPrefix(swap, undefined, { tools, providerForMessages })).toBe(true);
     expect(
-      canReuseFallbackPrefix("anthropic", swap, undefined, { tools: { a: testTool(true) } })
+      canReuseFallbackPrefix(swap, undefined, { tools: { a: testTool(true) }, providerForMessages })
     ).toBe(false);
   });
 });

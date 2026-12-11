@@ -1004,7 +1004,11 @@ export class StreamManager {
 
   getPrefixSwapPreparation(workspaceId: string) {
     const info = this.workspaceStreams.get(workspaceId as WorkspaceId);
-    if (!info) return null;
+    // The prefix is prepared for the provider the live request's messages were prepared for. A
+    // request that did not record it keeps its full context: a guessed provider rewrites the
+    // cached prefix and can send a form that provider rejects.
+    const providerForMessages = info?.request.providerForMessages;
+    if (!info || providerForMessages == null) return null;
     const tools = info.request.tools ?? {};
     const deferLoadingToolNames = [...collectDeferLoadingToolNames(tools)];
     return {
@@ -1017,7 +1021,7 @@ export class StreamManager {
           computeLoadedToolNames(info.request.toolSearchState)?.sort() ?? Object.keys(tools),
         effectiveThinkingLevel: ThinkingLevelSchema.parse(info.thinkingLevel ?? "off"),
         modelString: info.model,
-        providerForMessages: info.metadataModel.split(":", 1)[0],
+        providerForMessages,
         anthropicCacheTtl: info.request.anthropicCacheTtl,
         toolCallReplayNamespace: info.request.toolCallReplayNamespace,
         ...(deferLoadingToolNames.length > 0 ? { deferLoadingToolNames } : {}),

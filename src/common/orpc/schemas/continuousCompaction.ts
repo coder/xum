@@ -115,6 +115,9 @@ export const ContinuousCompactionJournalSchema = z
       toolNamesForSentinel: z.array(z.string()),
       effectiveThinkingLevel: ThinkingLevelSchema,
       modelString: z.string(),
+      // The provider the live request's messages were prepared for (StreamRequestConfig). Older
+      // journals hold the model string's prefix instead (openrouter for Claude behind OpenRouter),
+      // which is harmless for the same reason as toolCallReplayNamespace below.
       providerForMessages: z.string(),
       anthropicCacheTtl: z.enum(["5m", "1h"]).optional(),
       deferLoadingToolNames: z.array(z.string()).optional(),
@@ -123,6 +126,7 @@ export const ContinuousCompactionJournalSchema = z
       // rebuilds its prefix.
       toolCallReplayNamespace: z.string().optional(),
     }),
+    // preparation.providerForMessages again. No reader; older versions require it.
     providerFamily: z.string(),
     parentModel: z.string(),
     summaryModel: z.string(),
