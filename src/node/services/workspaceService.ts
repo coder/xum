@@ -75,6 +75,7 @@ import { eventSpine } from "@/node/services/events/eventSpine";
 import { codexPluginHookService } from "@/node/services/agentPlugins/codexHookService";
 import { agentPluginHookService } from "@/node/services/agentPlugins/hookService";
 import { sandboxHostService } from "@/node/services/sandbox/sandboxHostService";
+import { discardDerivedContextState } from "@/node/services/contextDiscard";
 import { isPathInsideDir } from "@/node/utils/pathUtils";
 import type { ExtensionAgentStatus } from "@/node/utils/extensionMetadata";
 import {
@@ -18283,7 +18284,7 @@ export class WorkspaceService
     // data from the supposedly cleared context through the kernel. Same
     // durable invalidation + partial-failure posture as resetContext.
     try {
-      await sandboxHostService.discardScope(
+      await discardDerivedContextState(
         workspaceId,
         path.join(this.config.sessionsDir, workspaceId)
       );
@@ -18551,7 +18552,7 @@ export class WorkspaceService
           );
         }
         try {
-          await sandboxHostService.discardScope(
+          await discardDerivedContextState(
             workspaceId,
             path.join(this.config.sessionsDir, workspaceId)
           );
@@ -18877,7 +18878,7 @@ export class WorkspaceService
           // durable snapshot) afterwards. Compaction replaces instead KEEP
           // sandbox state — surviving compaction is the kernel's purpose.
           try {
-            await sandboxHostService.discardScope(
+            await discardDerivedContextState(
               workspaceId,
               path.join(this.config.sessionsDir, workspaceId)
             );

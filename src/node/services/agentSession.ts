@@ -40,7 +40,7 @@ import {
 import { isModelHiddenMessage } from "@/common/utils/messages/modelHiddenMessages";
 import { isNonNegativeInteger } from "@/common/utils/numbers";
 import { randomUUID } from "crypto";
-import { sandboxHostService } from "./sandbox/sandboxHostService";
+import { discardDerivedContextState } from "./contextDiscard";
 import { getValidAgentPeerTriggerMeta } from "@/common/utils/agentMessageEnvelope";
 import type { TurnStreamHandle } from "./streamManager";
 import type { StreamManager } from "./streamManager";
@@ -6977,7 +6977,7 @@ export class AgentSession {
     await this.discardMemoryContext();
     if (!options?.deferCarryoverDiscard) await this.discardContextResetCarryover();
     try {
-      await sandboxHostService.discardScope(
+      await discardDerivedContextState(
         this.workspaceId,
         path.join(this.config.sessionsDir, this.workspaceId)
       );

@@ -1586,6 +1586,54 @@ describe("WorkspaceService truncateHistory goal acknowledgment", () => {
     }
   });
 
+  // Codex security review: the agent sandbox opens the saved bash-only logs to later calls, so a
+  // boundary that discards the transcript's derived state discards them too.
+  test("full clear and context reset remove the saved bash-only logs; a partial cut keeps them", async () => {
+    const { config, historyService, workspaceService, cleanup } = await createServices();
+    const workspaceId = "context-discard-bash-logs";
+    const logDir = path.join(config.sessionsDir, workspaceId, "host", "bash-output");
+    const saveLog = async () => {
+      await fsPromises.mkdir(logDir, { recursive: true });
+      await fsPromises.writeFile(path.join(logDir, "call.log"), "secret\n");
+    };
+    const logExists = () =>
+      fsPromises.access(logDir).then(
+        () => true,
+        () => false
+      );
+    const append = async (id: string, text: string) => {
+      await historyService.appendToHistory(workspaceId, createMuxMessage(id, "user", text, {}));
+    };
+    try {
+      await config.addWorkspace("/tmp/context-discard-bash-logs", {
+        id: workspaceId,
+        name: workspaceId,
+        projectName: "context-discard-bash-logs",
+        projectPath: "/tmp/context-discard-bash-logs",
+        runtimeConfig: { type: "local" },
+      });
+      await append("first", LONGER_FIRST_ROW_TEXT);
+      await append("second", "still here");
+      await saveLog();
+
+      expect((await workspaceService.truncateHistory(workspaceId, 0.5)).success).toBe(true);
+      expect(await logExists()).toBe(true);
+
+      expect((await workspaceService.truncateHistory(workspaceId)).success).toBe(true);
+      expect(await logExists()).toBe(false);
+
+      await append("before-reset", "before reset");
+      await saveLog();
+      expect(await workspaceService.resetContext(workspaceId)).toEqual({
+        success: true,
+        data: "reset",
+      });
+      expect(await logExists()).toBe(false);
+    } finally {
+      await cleanup();
+    }
+  });
+
   test("context-discarding mutations drain in-flight refine passes", async () => {
     // A streaming refine pass distills the current transcript; reset and
     // full clear discard it, so both must cancel + drain the pass before
