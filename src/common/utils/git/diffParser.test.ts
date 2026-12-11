@@ -506,6 +506,48 @@ function greet(name) {
     expect(allContent.includes("unstaged")).toBe(true);
   });
 
+  it("lists a staged-only hunk once when diffBase is --staged with uncommitted", () => {
+    execSync("git reset --hard HEAD", { cwd: testRepoPath });
+
+    writeFileSync(join(testRepoPath, "s.txt"), "one\ntwo\nthree\n");
+    execSync("git add s.txt && git commit -m 'Add s.txt'", { cwd: testRepoPath });
+    writeFileSync(join(testRepoPath, "s.txt"), "one\ntwo staged\nthree\n");
+    execSync("git add s.txt", { cwd: testRepoPath });
+
+    const gitCommand = buildGitDiffCommand("--staged", true, "", "diff");
+    // executeBash joins output lines, so the Review pane parses it without the final newline.
+    const diffOutput = execSync(gitCommand, { cwd: testRepoPath, encoding: "utf-8" }).replace(
+      /\n$/,
+      ""
+    );
+
+    const allHunks = extractAllHunks(parseDiff(diffOutput));
+    expect(allHunks).toHaveLength(1);
+    expect(allHunks[0].content).toContain("+two staged");
+
+    execSync("git reset --hard HEAD~1", { cwd: testRepoPath });
+  });
+
+  it("keeps identical edits to two files whose hunk IDs collide", () => {
+    execSync("git reset --hard HEAD", { cwd: testRepoPath });
+
+    // "Aa" and "BB" share a 32-bit string hash, so these hunks get the same ID.
+    writeFileSync(join(testRepoPath, "Aa.txt"), "old\n");
+    writeFileSync(join(testRepoPath, "BB.txt"), "old\n");
+    execSync("git add . && git commit -m 'Add colliding files'", { cwd: testRepoPath });
+    writeFileSync(join(testRepoPath, "Aa.txt"), "new\n");
+    writeFileSync(join(testRepoPath, "BB.txt"), "new\n");
+
+    const diffOutput = execSync("git diff HEAD", { cwd: testRepoPath, encoding: "utf-8" }).replace(
+      /\n$/,
+      ""
+    );
+    const allHunks = extractAllHunks(parseDiff(diffOutput));
+    expect(allHunks.map((hunk) => hunk.filePath)).toEqual(["Aa.txt", "BB.txt"]);
+
+    execSync("git reset --hard HEAD~1", { cwd: testRepoPath });
+  });
+
   it("should not show inverse deltas when branch is behind base ref", () => {
     // Scenario: Branch A is 3 commits behind origin/main
     //
