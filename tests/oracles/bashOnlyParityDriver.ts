@@ -1371,38 +1371,95 @@ export async function runWire(plan: SessionPlan): Promise<WireRun> {
     await closeSession(session);
   }
   return {
-    turns: JSON.parse(canonicalVolatile(JSON.stringify(session.wire), session)) as WireBody[][],
+    turns: canonicalTimings(
+      JSON.parse(canonicalVolatile(JSON.stringify(session.wire), session)) as WireBody[][]
+    ),
     errors: session.errors,
   };
 }
 
 /**
- * The run's volatile values (the session's temp paths and ids, bridged call ids, durations,
- * process ids and pids)
- * as placeholders numbered by first appearance, so two runs of one plan record the same bytes
- * while equal values stay equal and different ones stay different within a run.
+ * The run's volatile values (the session's temp paths and ids, bridged call ids, process ids and
+ * names) as placeholders numbered per kind by first appearance, so two runs of one plan record the
+ * same bytes while equal values stay equal and different ones stay different within a run.
  */
 function canonicalVolatile(json: string, session: Session): string {
-  const seen = new Map<string, string>();
-  const placeholder = (kind: string, value: string) => {
-    const key = `${kind}:${value}`;
-    let name = seen.get(key);
-    if (name === undefined) {
-      name = `<${kind}${seen.size}>`;
-      seen.set(key, name);
-    }
-    return name;
-  };
+  const placeholder = placeholders();
   return json
     .replaceAll(session.root, "<root>")
     .replaceAll(session.workspaceId, "<workspace>")
     .replace(/xum-tool-[A-Za-z0-9]+/g, (match) => placeholder("scratch", match))
     .replace(/xumtool-[0-9a-f-]+/g, (match) => placeholder("call", match))
-    // A number stays a number, so the JSON nested in a tool result stays valid.
-    .replace(
+    .replace(/[\w-]+ \((\d+)\)/g, (match) => placeholder("process", match));
+}
+
+/** Names values `<kind><n>`, n counting the kind's distinct values in order of appearance. */
+function placeholders(): (kind: string, value: string) => string {
+  const seen = new Map<string, string>();
+  const counts = new Map<string, number>();
+  return (kind, value) => {
+    const key = `${kind}:${value}`;
+    let name = seen.get(key);
+    if (name === undefined) {
+      const count = counts.get(kind) ?? 0;
+      counts.set(kind, count + 1);
+      name = `<${kind}${count}>`;
+      seen.set(key, name);
+    }
+    return name;
+  };
+}
+
+/**
+ * A bash result's duration and pid, named per tool result: whether two calls took equally long
+ * depends on timing, so numbering them across calls would not repeat, while within one call's
+ * result a live and a rebuilt copy that differ still differ. A number stays a number, so the JSON
+ * inside a tool result stays valid.
+ */
+function canonicalTimings(turns: WireBody[][]): WireBody[][] {
+  const seen = new Map<string, number>();
+  const counts = new Map<string, number>();
+  const ordinal = (scope: string, value: string) => {
+    let n = seen.get(`${scope}:${value}`);
+    if (n === undefined) {
+      n = counts.get(scope) ?? 0;
+      counts.set(scope, n + 1);
+      seen.set(`${scope}:${value}`, n);
+    }
+    return n;
+  };
+  const named = (toolUseId: string, text: string) =>
+    text.replace(
       /(wall_duration_ms|"pid|\\"pid)(\\*"):(\d+)/g,
       (_match, key: string, quote: string, value: string) =>
-        `${key}${quote}:${placeholder(key, value).replaceAll(/\D/g, "")}`
-    )
-    .replace(/[\w-]+ \((\d+)\)/g, (match) => placeholder("process", match));
+        `${key}${quote}:${ordinal(`${toolUseId}\u0000${key}`, value)}`
+    );
+  const block = (entry: unknown): unknown => {
+    if (entry === null || typeof entry !== "object") return entry;
+    const result = entry as { type?: unknown; tool_use_id?: unknown; content?: unknown };
+    if (result.type !== "tool_result" || typeof result.tool_use_id !== "string") return entry;
+    const id = result.tool_use_id;
+    const content =
+      typeof result.content === "string"
+        ? named(id, result.content)
+        : Array.isArray(result.content)
+          ? result.content.map((part: unknown) =>
+              part !== null && typeof part === "object" && "text" in part
+                ? { ...part, text: named(id, String(part.text)) }
+                : part
+            )
+          : result.content;
+    return { ...result, content };
+  };
+  return turns.map((bodies) =>
+    bodies.map((body) => ({
+      ...body,
+      messages: body.messages.map((message) => {
+        const content = (message as { content?: unknown }).content;
+        return Array.isArray(content)
+          ? { ...(message as object), content: content.map(block) }
+          : message;
+      }),
+    }))
+  );
 }
