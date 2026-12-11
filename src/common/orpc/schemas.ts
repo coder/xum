@@ -156,6 +156,7 @@ export {
   BridgeCallEventSchema,
   BridgeCallRecordSchema,
   BridgeCallStartedWorkSchema,
+  BridgedBashCallSchema,
   RestartBlockerSchema,
   UpdateStatusSchema,
   UsageDeltaEventSchema,

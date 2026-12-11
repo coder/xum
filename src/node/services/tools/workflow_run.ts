@@ -351,6 +351,7 @@ export const createWorkflowRunTool: ToolFactory = (config: ToolConfiguration) =>
             config,
             workspaceId,
             toolCallId,
+            bashCall: bridged?.bashCall,
             runId: event.runId,
             run: event.run,
           });

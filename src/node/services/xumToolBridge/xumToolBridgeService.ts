@@ -164,7 +164,10 @@ export const BRIDGE_OPS: Readonly<Record<string, BridgeOp>> = {
         format,
         signal,
         toolCallId: key.callId,
-        context: bridgedCallContext({ started }),
+        context: bridgedCallContext({
+          started,
+          bashCall: { messageId: key.messageId, toolCallId: key.parentToolCallId },
+        }),
       });
       const ui_only = getToolOutputUiOnly(output) ?? null;
       // The answer carries the model-only notifications; the side log and the card must not.

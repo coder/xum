@@ -488,9 +488,10 @@ export function mapChatEventToTimeline(
             kind: "task.created",
             source: { system: "task", key: eventKey("task-created", event.taskId) },
             // A task's id is its child workspace id, and the preview card offers "Open child
-            // workspace" only when the anchor names one.
+            // workspace" only when the anchor names one. A bridged call has no tool row of its
+            // own, so it links to the bash call that ran it.
             anchor: {
-              toolCallId: event.toolCallId,
+              ...(event.bashCall ?? { toolCallId: event.toolCallId }),
               taskId: event.taskId,
               childWorkspaceId: event.taskId,
             },
@@ -507,7 +508,8 @@ export function mapChatEventToTimeline(
             ts: event.timestamp,
             kind: "workflow.attached",
             source: { system: "chat", key: eventKey("workflow-attached", event.runId) },
-            anchor: {
+            // As task-created: a bridged call links to its bash call.
+            anchor: event.bashCall ?? {
               ...anchorMessageId(event.messageId),
               toolCallId: event.toolCallId,
             },

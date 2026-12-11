@@ -503,6 +503,13 @@ export const BashSandboxApprovalEventSchema = z.object({
 });
 
 /**
+ * The bash call that ran an `xum tool` call (bash-only experiment). The call has no transcript row
+ * of its own, so a timeline entry it causes links to this one: the bash card that lists the call.
+ * Absent for a call the model made.
+ */
+export const BridgedBashCallSchema = z.object({ messageId: z.string(), toolCallId: z.string() });
+
+/**
  * UI-only notification that a task tool call has created a child workspace.
  *
  * This is intentionally NOT part of the tool result returned to the model.
@@ -514,6 +521,7 @@ export const TaskCreatedEventSchema = z.object({
   workspaceId: z.string(),
   toolCallId: z.string(),
   taskId: z.string(),
+  bashCall: BridgedBashCallSchema.optional(),
   timestamp: z.number().meta({ description: "When the task was created (Date.now())" }),
 });
 
@@ -561,6 +569,7 @@ export const WorkflowRunAttachedEventSchema = z.object({
     .optional()
     .meta({ description: "True when this event is emitted during stream replay" }),
   toolCallId: z.string(),
+  bashCall: BridgedBashCallSchema.optional(),
   runId: WorkflowRunIdSchema,
   run: WorkflowRunRecordSchema.optional(),
   timestamp: z.number().meta({ description: "When the workflow run was attached (Date.now())" }),
