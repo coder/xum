@@ -424,6 +424,67 @@ export const HookBlockedPhone: Story = {
   },
 };
 
+/** Bash-only: the `xum tool` calls a bash call made, one line each, at phone width. */
+export const BridgeCallsPhone: Story = {
+  parameters: { pixel: PIXEL_DISABLED },
+  render: () => (
+    <ToolStoryShell>
+      {/* Fixed phone width: the test runner ignores viewport globals (AGENTS.md). */}
+      <div style={{ width: 375, maxWidth: "100%" }} data-testid="phone-frame">
+        <BashToolCall
+          workspaceId={STORYBOOK_WORKSPACE_ID}
+          toolCallId="bridge-calls"
+          args={{
+            script: "xum tool todo_write --input @plan.json && xum tool task --input @review.json",
+            display_name: "Plan and review",
+            run_in_background: null,
+            async_after_ms: 30000,
+          }}
+          status="executing"
+          nestedCalls={[
+            {
+              toolCallId: "xumtool-1",
+              toolName: "todo_write",
+              input: { todos: [] },
+              output: { success: true },
+              state: "output-available",
+            },
+            {
+              toolCallId: "xumtool-2",
+              toolName: "ask_user_question",
+              input: { questions: [] },
+              output: { summary: "Questions shown to the user." },
+              state: "output-available",
+            },
+            {
+              toolCallId: "xumtool-3",
+              toolName: "notify",
+              input: { title: "Done" },
+              output: { success: false, error: "notifications are off" },
+              state: "output-available",
+              failed: true,
+            },
+            {
+              toolCallId: "xumtool-4",
+              toolName: "mcp__github__search_pull_requests_with_a_long_name",
+              input: {},
+              state: "input-available",
+            },
+          ]}
+        />
+      </div>
+    </ToolStoryShell>
+  ),
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement);
+    const list = canvas.getByRole("list", { name: "xum tool calls" });
+    await expect(within(list).getAllByRole("listitem")).toHaveLength(4);
+    await expect(within(list).getByText("xum tool todo_write")).toBeVisible();
+    const frame = canvas.getByTestId("phone-frame");
+    await expect(frame.scrollWidth).toBeLessThanOrEqual(frame.clientWidth + 1);
+  },
+};
+
 /** A command the sandbox blocked: the header badge and the footer name the first denial. */
 export const SandboxDenied: Story = {
   parameters: { pixel: PIXEL_DISABLED },

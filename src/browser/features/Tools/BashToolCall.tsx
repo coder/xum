@@ -17,10 +17,12 @@ import {
 } from "./Shared/ToolPrimitives";
 import {
   useToolExpansion,
+  getNestedToolStatus,
   getStatusDisplay,
   normalizeToolResultForRendering,
   type ToolStatus,
 } from "./Shared/toolUtils";
+import type { NestedToolCall } from "./Shared/codeExecutionTypes";
 import { formatDuration } from "@/common/utils/formatDuration";
 import { cn } from "@/common/lib/utils";
 import { ElapsedTimeDisplay } from "./Shared/ElapsedTimeDisplay";
@@ -43,6 +45,8 @@ interface BashToolCallProps {
   result?: BashToolResult;
   status?: ToolStatus;
   startedAt?: number;
+  /** Bash-only: the `xum tool` calls this bash call made (from the side log). */
+  nestedCalls?: NestedToolCall[];
 }
 
 interface StoredBashToolCallProps extends Omit<BashToolCallProps, "args"> {
@@ -88,6 +92,28 @@ function SandboxDenialFooter(props: { summary: string | null }) {
 }
 
 /**
+ * Bash-only: one plain line per `xum tool` call this bash call made, its tool and status, shown
+ * collapsed too. A bridged call gets no card of its own: a question's form is in the dock above
+ * the chat input.
+ */
+function BridgeCallList(props: { calls: NestedToolCall[] | undefined; interrupted: boolean }) {
+  if (props.calls === undefined || props.calls.length === 0) return null;
+  return (
+    <ul aria-label="xum tool calls" className="mt-1 space-y-0.5 pl-5">
+      {props.calls.map((call) => {
+        const status = getNestedToolStatus(call.state, call.output, props.interrupted, call.failed);
+        return (
+          <li key={call.toolCallId} className="flex min-w-0 items-center gap-2">
+            <span className="text-muted min-w-0 truncate">xum tool {call.toolName}</span>
+            <StatusIndicator status={status}>{getStatusDisplay(status)}</StatusIndicator>
+          </li>
+        );
+      })}
+    </ul>
+  );
+}
+
+/**
  * Where the call runs and how long it may: a bash-only call starts in the background at
  * async_after_ms 0 and moves there later otherwise, with no kill deadline; a flat call keeps its
  * stored run_in_background, also after a send to background.
@@ -128,6 +154,7 @@ export const BashToolCall: React.FC<BashToolCallProps> = ({
   result,
   status = "pending",
   startedAt,
+  nestedCalls,
 }) => {
   // Bash uses the per-workspace sticky auto-expand preference like every other tool
   // (via useToolExpansion), keyed by tool name. It no longer special-cases the latest
@@ -358,6 +385,7 @@ export const BashToolCall: React.FC<BashToolCallProps> = ({
           </Tooltip>
         )}
       </ToolHeader>
+      <BridgeCallList calls={nestedCalls} interrupted={status === "interrupted"} />
       {backgroundProcessId && workspaceId && (
         <BackgroundBashOutputDialog
           open={outputDialogOpen}
