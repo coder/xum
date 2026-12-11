@@ -446,22 +446,40 @@ final class ChatStore {
     /// The question cards' choices by tool call id, kept while a card moves between panel and dock.
     var questionForms: [String: QuestionForm] = [:]
 
-    /// The newest open question. A later user row ends a blocking question's turn, but a
-    /// message-delivered question stays open until a message carries its answer, so answering
-    /// one moves on to the next open one.
-    /// Nil until the replay is caught up: a later row may still show the question answered.
-    var pendingQuestion: PendingQuestion? {
-        guard hasLoaded else { return nil }
+    /// The docked question card's collapse (web `useChainExpansion`): the row ids that were open
+    /// when the user collapsed the card; nil while the card is expanded.
+    var questionCollapsedOver: Set<String>?
+
+    /// The open question rows' ids, for the card's collapse decision.
+    var openQuestionIds: Set<String> { Set(openQuestions.map(\.toolCallId)) }
+
+    var openQuestions: [PendingQuestion] {
+        guard hasLoaded else { return [] }
         var laterUserRow = false
+        var found: [PendingQuestion] = []
         for m in structuralMessages.reversed() {
             if m.role == .user { laterUserRow = true; continue }
             for t in m.tools.reversed() where t.name == "ask_user_question" {
                 guard let q = PendingQuestion(tool: t), !(heldTranscript != nil ? heldAnsweredQuestionIds : answeredQuestionIds).contains(q.toolCallId) else { continue }
                 if laterUserRow && !q.answerByMessage { continue }
-                return q
+                found.append(q)
             }
         }
-        return nil
+        return found
+    }
+
+    /// Collapses the card over the rows open now, or re-expands it (the header's toggle).
+    func toggleQuestionCollapse() {
+        let open = openQuestionIds
+        questionCollapsedOver = QuestionCardExpansion.isExpanded(collapsedOver: questionCollapsedOver, openRowIds: open) ? open : nil
+    }
+
+    /// The newest open question. A later user row ends a blocking question's turn, but a
+    /// message-delivered question stays open until a message carries its answer, so answering
+    /// one moves on to the next open one.
+    /// Nil until the replay is caught up: a later row may still show the question answered.
+    var pendingQuestion: PendingQuestion? {
+        openQuestions.first
     }
 
     /// The last proposed plan, when it is the newest output and no message answered it yet (so

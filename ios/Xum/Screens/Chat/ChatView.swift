@@ -264,7 +264,9 @@ struct ChatView: View {
                     .id(tool.id)
             } else if let question = pendingQuestion, let store {
                 QuestionCard(question: question, panel: true, form: formBinding(store, question.toolCallId),
-                             busy: store.answersInFlight.contains(question.toolCallId)) { answers in
+                             busy: store.answersInFlight.contains(question.toolCallId),
+                             expanded: QuestionCardExpansion.isExpanded(collapsedOver: store.questionCollapsedOver, openRowIds: store.openQuestionIds),
+                             onToggle: { store.toggleQuestionCollapse() }) { answers in
                     guard modelReady(store) else { return }
                     Task { try? await store.answer(question, answers: answers, options: sendOptions) }
                 }
@@ -642,6 +644,10 @@ struct ChatView: View {
             ObservationScope { messages(store) }
         }
         .safeAreaInset(edge: .bottom, spacing: 0) { ObservationScope { bottomArea(store) } }
+        // All questions answered: the collapse resets, so a later question starts expanded.
+        .onChange(of: store.openQuestionIds) { ids in
+            store.questionCollapsedOver = QuestionCardExpansion.pruned(collapsedOver: store.questionCollapsedOver, openRowIds: ids)
+        }
         // Its top is the bars' bottom edge, the ceiling for the slash and skill menus.
         .coordinateSpace(.named(Self.chatSpace))
         .task { await store.loadSlashSources() }
@@ -1135,7 +1141,9 @@ struct ChatView: View {
                     // put the card's header under them.
                     QuestionCard(question: question, form: formBinding(store, question.toolCallId),
                                  busy: store.answersInFlight.contains(question.toolCallId),
-                                 maxHeight: questionCardHeight > 0 ? questionCardHeight + bottomStackTop - 8 : nil) { answers in
+                                 maxHeight: questionCardHeight > 0 ? questionCardHeight + bottomStackTop - 8 : nil,
+                                 expanded: QuestionCardExpansion.isExpanded(collapsedOver: store.questionCollapsedOver, openRowIds: store.openQuestionIds),
+                                 onToggle: { store.toggleQuestionCollapse() }) { answers in
                         guard modelReady(store) else { return }
                         Task { try? await store.answer(question, answers: answers, options: sendOptions) }
                     }

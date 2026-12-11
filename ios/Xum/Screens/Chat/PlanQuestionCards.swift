@@ -231,7 +231,25 @@ struct AnsweredQuestionsLine: View {
     }
 }
 
-/// The open `ask_user_question` call (docs/02 §8, H5): one question per page, nothing chosen at
+/// The question card's collapse decision, web `useChainExpansion` parity: the header collapses the
+/// card to one bar, and a question that arrives after the collapse re-opens it, so new questions
+/// never stay hidden.
+enum QuestionCardExpansion {
+    /// Whether the card shows its form: it does unless the user collapsed it over exactly the
+    /// rows still open; any open row outside that set re-opens it.
+    static func isExpanded(collapsedOver: Set<String>?, openRowIds: Set<String>) -> Bool {
+        guard let collapsedOver else { return true }
+        return openRowIds.contains { !collapsedOver.contains($0) }
+    }
+
+    /// The collapse state after the open rows change: once nothing is open any more the collapse
+    /// resets, so a later question starts expanded.
+    static func pruned(collapsedOver: Set<String>?, openRowIds: Set<String>) -> Set<String>? {
+        openRowIds.isEmpty ? nil : collapsedOver
+    }
+}
+
+/// The open `ask_user_question` call (docs/02 §8, H5): one question per page, nothing chosen at/// The open `ask_user_question` call (docs/02 §8, H5): one question per page, nothing chosen at
 /// first, Back / Skip / Next, Submit on the last page. Docked above the composer on compact
 /// width, where it scrolls inside itself up to 55% of the window; the side panel on regular width.
 struct QuestionCard: View {
@@ -244,6 +262,9 @@ struct QuestionCard: View {
     var busy = false
     /// The docked card's room in the chat, which the keyboard shrinks.
     var maxHeight: CGFloat?
+    /// Whether the card shows its form; collapsed it is one bar above the composer.
+    var expanded = true
+    var onToggle: () -> Void = {}
     var onSubmit: (QuestionAnswers) -> Void = { _ in }
 
     @State private var windowHeight: CGFloat = 0
@@ -258,8 +279,16 @@ struct QuestionCard: View {
     static let maxWindowFraction: CGFloat = 0.55
 
     var body: some View {
+        if expanded {
+            expandedBody
+        } else {
+            collapsedBar
+        }
+    }
+
+    private var expandedBody: some View {
         VStack(alignment: .leading, spacing: 0) {
-            header
+            headerButton
                 .padding(.bottom, 10)
                 .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { chromeHeight = $0 + buttonsHeight }
             ScrollViewReader { proxy in
@@ -330,22 +359,65 @@ struct QuestionCard: View {
 
     private var header: some View {
         HStack(spacing: 8) {
-            if !q.header.isEmpty {
-                Text(q.header)
-                    .textStyle(.label)
-                    .foregroundStyle(XumColor.warning)
-                    .lineLimit(1)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 4)
-                    .background(XumColor.warning.opacity(0.14), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
-            } else {
-                Text("Question").textStyle(.label).foregroundStyle(XumColor.warning)
-            }
+            topicChip(q.header)
             Spacer(minLength: 8)
             Text("\(index + 1) of \(question.questions.count)")
                 .textStyle(.meta)
                 .monospacedDigit()
                 .foregroundStyle(XumColor.contentSecondary)
+            Image(systemName: "chevron.down")
+                .textStyle(.meta)
+                .foregroundStyle(XumColor.contentSecondary)
+        }
+    }
+
+    private var headerButton: some View {
+        Button(action: onToggle) { header }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Question card")
+            .accessibilityValue("Expanded")
+            .accessibilityHint("Collapses the question card")
+    }
+
+    /// The card collapsed to one bar: topic, the first question, "1 of N" and the chevron.
+    private var collapsedBar: some View {
+        Button(action: onToggle) {
+            HStack(spacing: 8) {
+                topicChip(question.questions.first?.header ?? "")
+                Text(question.questions.first?.question ?? "")
+                    .textStyle(.callout, size: 15)
+                    .foregroundStyle(XumColor.contentPrimary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                Spacer(minLength: 8)
+                Text("1 of \(question.questions.count)")
+                    .textStyle(.meta)
+                    .monospacedDigit()
+                    .foregroundStyle(XumColor.contentSecondary)
+                Image(systemName: "chevron.up")
+                    .textStyle(.meta)
+                    .foregroundStyle(XumColor.contentSecondary)
+            }
+        }
+        .buttonStyle(.plain)
+        .padding(.init(top: 16, leading: 16, bottom: 10, trailing: 16))
+        .modifier(QuestionChrome(panel: panel))
+        .accessibilityLabel("Question card")
+        .accessibilityValue("Collapsed")
+        .accessibilityHint("Expands the question card")
+    }
+
+    @ViewBuilder private func topicChip(_ header: String) -> some View {
+        if !header.isEmpty {
+            Text(header)
+                .textStyle(.label)
+                .foregroundStyle(XumColor.warning)
+                .lineLimit(1)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 4)
+                .background(XumColor.warning.opacity(0.14), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+        } else {
+            Text("Question").textStyle(.label).foregroundStyle(XumColor.warning)
         }
     }
 
