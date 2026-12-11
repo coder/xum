@@ -249,7 +249,7 @@ enum QuestionCardExpansion {
     }
 }
 
-/// The open `ask_user_question` call (docs/02 §8, H5): one question per page, nothing chosen at/// The open `ask_user_question` call (docs/02 §8, H5): one question per page, nothing chosen at
+/// The open `ask_user_question` call (docs/02 §8, H5): one question per page, nothing chosen at
 /// first, Back / Skip / Next, Submit on the last page. Docked above the composer on compact
 /// width, where it scrolls inside itself up to 55% of the window; the side panel on regular width.
 struct QuestionCard: View {
@@ -383,14 +383,14 @@ struct QuestionCard: View {
     private var collapsedBar: some View {
         Button(action: onToggle) {
             HStack(spacing: 8) {
-                topicChip(question.questions.first?.header ?? "")
-                Text(question.questions.first?.question ?? "")
+                topicChip(q.header)
+                Text(q.question)
                     .textStyle(.callout, size: 15)
                     .foregroundStyle(XumColor.contentPrimary)
                     .lineLimit(1)
                     .truncationMode(.tail)
                 Spacer(minLength: 8)
-                Text("1 of \(question.questions.count)")
+                Text("\(index + 1) of \(question.questions.count)")
                     .textStyle(.meta)
                     .monospacedDigit()
                     .foregroundStyle(XumColor.contentSecondary)
