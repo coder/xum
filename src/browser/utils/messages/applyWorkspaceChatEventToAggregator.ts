@@ -9,6 +9,7 @@ import type {
 } from "@/common/orpc/types";
 import {
   isBashOutputEvent,
+  isBridgeCallEvent,
   isCaughtUpMessage,
   isDeleteMessage,
   isGoalBudgetLimitedEvent,
@@ -36,6 +37,7 @@ import {
   isUsageDelta,
 } from "@/common/orpc/types";
 import type {
+  BridgeCallEvent,
   ReasoningDeltaEvent,
   ReasoningEndEvent,
   StreamAbortEvent,
@@ -79,6 +81,7 @@ export interface WorkspaceChatEventAggregator {
   handleToolCallExecutionStart(data: ToolCallExecutionStartEvent): void;
   handleToolCallDelta(data: ToolCallDeltaEvent): void;
   handleToolCallEnd(data: ToolCallEndEvent): void;
+  handleBridgeCall(data: BridgeCallEvent): void;
 
   handleReasoningDelta(data: ReasoningDeltaEvent): void;
   handleReasoningEnd(data: ReasoningEndEvent): void;
@@ -210,6 +213,11 @@ export function applyWorkspaceChatEventToAggregator(
       dispatchSkillsRefreshRequested();
     }
 
+    return "immediate";
+  }
+
+  if (isBridgeCallEvent(event)) {
+    aggregator.handleBridgeCall(event);
     return "immediate";
   }
 

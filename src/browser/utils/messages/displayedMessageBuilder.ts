@@ -168,6 +168,8 @@ export interface BuildDisplayedMessagesForMessageOptions {
   hasActiveStream: boolean;
   streamIsReplay?: boolean;
   isContextBoundaryMessage: (message: MuxMessage) => boolean;
+  /** Bash-only: the `xum tool` calls a tool call of this message made (they have no part). */
+  bridgeCallsOf?: (toolCallId: string) => NestedToolCalls | undefined;
 }
 
 type ToolDisplayStatus = Extract<DisplayedMessage, { type: "tool" }>["status"];
@@ -659,11 +661,12 @@ function appendToolRows(
     isPartial: boolean;
     isLastPartOfMessage: boolean;
     baseTimestamp?: number;
+    bridgeCallsOf?: (toolCallId: string) => NestedToolCalls | undefined;
   }
 ): void {
   const { message, part } = options;
   const status = getToolDisplayStatus(part, options.isPartial);
-  const nestedCalls = getNestedCallsForDisplay(part);
+  const nestedCalls = getNestedCallsForDisplay(part) ?? options.bridgeCallsOf?.(part.toolCallId);
   displayedMessages.push({
     type: "tool",
     id: `${message.id}-${options.partIndex}`,
@@ -777,6 +780,7 @@ function buildAssistantDisplayedMessages(options: {
   hasActiveStream: boolean;
   streamIsReplay?: boolean;
   isContextBoundaryMessage: (message: MuxMessage) => boolean;
+  bridgeCallsOf?: (toolCallId: string) => NestedToolCalls | undefined;
 }): DisplayedMessage[] {
   const {
     message,
@@ -839,6 +843,7 @@ function buildAssistantDisplayedMessages(options: {
         isPartial,
         isLastPartOfMessage: isLastPart,
         baseTimestamp,
+        bridgeCallsOf: options.bridgeCallsOf,
       });
     }
   });
@@ -883,6 +888,7 @@ export function buildDisplayedMessagesForMessage(
       hasActiveStream,
       streamIsReplay: options.streamIsReplay,
       isContextBoundaryMessage: options.isContextBoundaryMessage,
+      bridgeCallsOf: options.bridgeCallsOf,
     });
   }
 

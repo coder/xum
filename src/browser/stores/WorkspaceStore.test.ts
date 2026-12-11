@@ -8994,6 +8994,21 @@ describe("WorkspaceStore", () => {
       expect(store.getTaskToolLiveTaskIds(workspaceId, "call-task-2")).toBeNull();
     });
 
+    it("keeps no live taskId for a spawn through `xum tool`, which no tool-call-end clears", async () => {
+      const workspaceId = "task-created-workspace-bridged";
+
+      mockChatScript([
+        caughtUpEvent(),
+        Promise.resolve(),
+        taskCreatedEvent(workspaceId, "xumtool-spawn", "child-workspace-3", 1),
+      ]);
+
+      createAndAddWorkspace(store, workspaceId);
+      await tick(10);
+
+      expect(store.getTaskToolLiveTaskIds(workspaceId, "xumtool-spawn")).toBeNull();
+    });
+
     it("clears stale active stream context when since replay reports a different stream", async () => {
       const workspaceId = "task-created-workspace-5";
       const firstSubscription = createReleaseGate();
@@ -9707,6 +9722,134 @@ describe("WorkspaceStore", () => {
 
       expect(store.getWorkspaceHistoryEpoch(workspaceId)).toBeGreaterThan(epoch);
       expect(store.getWorkspaceLastUserPromptInfo(workspaceId)).toBeNull();
+    });
+  });
+
+  describe("bridged calls (bash-only)", () => {
+    const workspaceId = "bridge-call-replay";
+    type ChatAttempt = ControllableAsyncIterable<WorkspaceChatMessage>;
+    let attempts: ChatAttempt[];
+    const todos = (content: string) => [{ content, status: "in_progress" as const }];
+
+    beforeEach(() => {
+      attempts = [];
+      mockOnChat.mockImplementation(async function* (_input, options) {
+        const events = createControllableAsyncIterable<WorkspaceChatMessage>();
+        attempts.push(events);
+        options?.signal?.addEventListener("abort", () => events.close(), { once: true });
+        yield* events.iterable;
+      });
+    });
+
+    const attempt = async (ordinal: number): Promise<ChatAttempt> => {
+      if (ordinal === 1) createAndAddWorkspace(store, workspaceId);
+      else attempts[ordinal - 2].close();
+      expect(await waitUntil(() => attempts.length >= ordinal)).toBe(true);
+      return attempts[ordinal - 1];
+    };
+    const push = (events: ChatAttempt, ...messages: WorkspaceChatMessage[]) => {
+      for (const message of messages) events.push(message);
+    };
+
+    const bashRow = (id: string, historySequence: number): WorkspaceChatMessage => ({
+      type: "message",
+      id,
+      role: "assistant",
+      parts: [
+        {
+          type: "dynamic-tool",
+          toolCallId: `${id}-bash`,
+          toolName: "bash",
+          state: "output-available",
+          input: { command: "xum tool todo_write", description: "Plan" },
+          output: { success: true, output: "ok", exitCode: 0, wall_duration_ms: 5 },
+        },
+      ],
+      metadata: { historySequence, timestamp: historySequence },
+    });
+
+    const todoCall = (
+      messageId: string,
+      content: string,
+      options: { replay?: boolean; ended?: boolean } = {}
+    ): WorkspaceChatMessage => ({
+      type: "bridge-call",
+      workspaceId,
+      ...(options.replay === false ? {} : { replay: true }),
+      call: {
+        callId: `xumtool-${messageId}`,
+        messageId,
+        parentToolCallId: `${messageId}-bash`,
+        toolName: "todo_write",
+        input: { todos: todos(content) },
+        ts: 1,
+        processId: null,
+        work: null,
+        result:
+          options.ended === false
+            ? null
+            : { output: { success: true, count: 1 }, ui_only: null, ok: true, ts: 2 },
+      },
+    });
+
+    const bridgedNames = (messageId: string) => {
+      const row = store
+        .getWorkspaceState(workspaceId)
+        .messages.find(
+          (message) => message.type === "tool" && message.toolCallId === `${messageId}-bash`
+        );
+      return row?.type === "tool"
+        ? (row.nestedCalls ?? []).map((call) => [call.toolName, call.state])
+        : null;
+    };
+    const caughtUp = () => store.getWorkspaceState(workspaceId).isTranscriptCaughtUp;
+
+    it("applies a replay's side-log records before its rows: the card lists them and the todo panel shows them", async () => {
+      const events = await attempt(1);
+      push(events, bashRow("a1", 1), todoCall("a1", "Write the plan"), fullCaughtUpEvent(1, "a1"));
+      expect(await waitUntil(caughtUp)).toBe(true);
+
+      expect(bridgedNames("a1")).toEqual([["todo_write", "output-available"]]);
+      expect(store.getAggregator(workspaceId)!.getCurrentTodos()).toEqual(todos("Write the plan"));
+    });
+
+    it("a since reconnect keeps the records of older rows and lists a record sent twice once", async () => {
+      const first = await attempt(1);
+      push(
+        first,
+        bashRow("a1", 1),
+        bashRow("a2", 2),
+        todoCall("a1", "first"),
+        todoCall("a2", "second"),
+        fullCaughtUpEvent(2, "a2")
+      );
+      expect(await waitUntil(caughtUp)).toBe(true);
+
+      const since = await attempt(2);
+      // The live start of a2's call, buffered behind the replay, arrives after its replayed end.
+      push(
+        since,
+        bashRow("a2", 2),
+        todoCall("a2", "second"),
+        todoCall("a2", "second", { replay: false, ended: false }),
+        sinceCaughtUpEvent(2, "a2")
+      );
+      expect(await waitUntil(caughtUp)).toBe(true);
+
+      expect(bridgedNames("a1")).toEqual([["todo_write", "output-available"]]);
+      expect(bridgedNames("a2")).toEqual([["todo_write", "output-available"]]);
+      expect(store.getAggregator(workspaceId)!.getCurrentTodos()).toEqual(todos("second"));
+    });
+
+    it("a live record after caught-up updates the card and the todo panel", async () => {
+      const events = await attempt(1);
+      push(events, bashRow("a1", 1), fullCaughtUpEvent(1, "a1"));
+      expect(await waitUntil(caughtUp)).toBe(true);
+      expect(bridgedNames("a1")).toEqual([]);
+
+      push(events, todoCall("a1", "live", { replay: false }));
+      expect(await waitUntil(() => bridgedNames("a1")?.length === 1)).toBe(true);
+      expect(store.getAggregator(workspaceId)!.getCurrentTodos()).toEqual(todos("live"));
     });
   });
 });

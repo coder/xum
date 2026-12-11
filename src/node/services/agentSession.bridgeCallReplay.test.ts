@@ -93,9 +93,9 @@ describe("replayHistory bridge calls", () => {
   it("sends only the records of the rows a since replay sends", async () => {
     const h = await setup();
     // The cursor a full replay hands out anchors at the newest row, a2.
-    const cursor = (await replay(h, { type: "full" })).find(isCaughtUpMessage)?.cursor;
-    if (cursor === undefined) throw new Error("Expected a cursor");
-    const events = await replay(h, { type: "since", cursor });
+    const history = (await replay(h, { type: "full" })).find(isCaughtUpMessage)?.cursor?.history;
+    if (history === undefined) throw new Error("Expected a history cursor");
+    const events = await replay(h, { type: "since", cursor: { history } });
     expect(events.find(isCaughtUpMessage)?.replay).toBe("since");
     expect(events.filter(isMuxMessage).map((row) => row.id)).toEqual(["a2"]);
     expect(events.filter(isBridgeCallEvent).map((event) => event.call.callId)).toEqual(["call-a2"]);

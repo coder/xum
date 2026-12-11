@@ -28,6 +28,7 @@ import type {
 } from "@/common/types/xumToolBridge";
 import { getErrorMessage } from "@/common/utils/errors";
 import { isPlainObject } from "@/common/utils/isPlainObject";
+import { newBridgeCallId } from "@/common/utils/tools/bridgeCalls";
 import { getToolOutputUiOnly, stripToolOutputUiOnly } from "@/common/utils/tools/toolOutputUiOnly";
 import { log } from "@/node/services/log";
 import {
@@ -136,7 +137,7 @@ export const BRIDGE_OPS: Readonly<Record<string, BridgeOp>> = {
     }
     const key: BridgeCallKey = {
       workspaceId: call.workspaceId,
-      callId: `xumtool-${randomUUID()}`,
+      callId: newBridgeCallId(randomUUID()),
       messageId: call.messageId,
       parentToolCallId: call.toolCallId,
       toolName: name,

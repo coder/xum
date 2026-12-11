@@ -88,7 +88,9 @@ import {
   type StreamStartEvent,
   type RuntimeStatusEvent,
   type BashSandboxApprovalEvent,
+  type BridgeCallEvent,
 } from "@/common/types/stream";
+import { isBridgeCallId } from "@/common/utils/tools/bridgeCalls";
 import { MapStore } from "./MapStore";
 import { createDisplayUsage, recomputeUsageCosts } from "@/common/utils/tokens/displayUsage";
 import { getCacheHealth, type TurnCacheHealth } from "@/common/utils/tokens/cacheHealth";
@@ -799,6 +801,11 @@ function deleteInactiveToolCalls(liveState: Map<string, unknown>, activeToolCall
   }
 }
 
+/** A side-log record a replay sent before its caught-up (AgentSession.replayBridgeCalls). */
+function isReplayedBridgeCall(event: WorkspaceChatMessage): event is BridgeCallEvent {
+  return isBridgeCallEvent(event) && event.replay === true;
+}
+
 /** Clears the live tool-call UI that a caught-up makes stale. */
 function clearStaleLiveToolState(
   transient: WorkspaceChatTransientState,
@@ -1474,6 +1481,11 @@ export class WorkspaceStore {
     },
     "tool-call-delta": (workspaceId, aggregator, data) => {
       this.applyStreamingDelta(workspaceId, aggregator, data as ToolCallDeltaEvent);
+    },
+    // A bridged `xum tool` call (bash-only): a nested call of the bash card that made it.
+    "bridge-call": (workspaceId, aggregator, data) => {
+      applyWorkspaceChatEventToAggregator(aggregator, data);
+      this.states.bump(workspaceId);
     },
     "bash-sandbox-approval": (workspaceId, _aggregator, data) => {
       if (isBashSandboxApprovalEvent(data)) this.applySandboxApproval(workspaceId, data);
@@ -5609,6 +5621,14 @@ export class WorkspaceStore {
         streamGone: !data.cursor?.stream || streamContextMismatched,
       });
 
+      // Bash-only: the replayed side-log records (AgentSession.replayBridgeCalls) load before
+      // the rows, so the rows' derived state (todos, review pins) sees the calls their bash parts
+      // made. They are not stream events: the loop below skips them.
+      aggregator.loadBridgeCalls(
+        pendingEvents.flatMap((event) => (isReplayedBridgeCall(event) ? [event.call] : [])),
+        replay === "full" ? "replace" : "append"
+      );
+
       if (sinceContext) {
         // Since replay: the replayed rows are the authoritative suffix for
         // rows at/above the requested anchor. Preserve the richer local assembly of
@@ -5653,9 +5673,11 @@ export class WorkspaceStore {
 
       // Process buffered stream events now that history is loaded
       for (const event of pendingEvents) {
+        if (isReplayedBridgeCall(event)) continue;
         this.processStreamEvent(workspaceId, aggregator, event);
       }
       pendingEvents.length = 0;
+      aggregator.pruneBridgeCalls();
 
       // Done replaying buffered events.
       transient.replayingHistory = false;
@@ -5913,6 +5935,9 @@ export class WorkspaceStore {
     }
 
     if (isTaskCreatedEvent(data)) {
+      // A bridged spawn's tasks are in its bridge-call record, and no tool-call-end would ever
+      // clear an entry under its id.
+      if (isBridgeCallId(data.toolCallId)) return;
       const transient = this.assertChatTransientState(workspaceId);
 
       const prev = transient.liveTaskIds.get(data.toolCallId) ?? [];

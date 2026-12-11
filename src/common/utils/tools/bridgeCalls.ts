@@ -11,6 +11,18 @@ import { isDynamicToolPart } from "@/common/types/toolParts";
 import { isPlainObject } from "@/common/utils/isPlainObject";
 import { TOOL_OUTPUT_UI_ONLY_FIELD } from "@/common/utils/tools/toolOutputUiOnly";
 
+const BRIDGE_CALL_ID_PREFIX = "xumtool-";
+
+/** A new bridged call's id. */
+export function newBridgeCallId(uuid: string): string {
+  return `${BRIDGE_CALL_ID_PREFIX}${uuid}`;
+}
+
+/** True for the id of a bridged call: no transcript row and no tool-call-end carry it. */
+export function isBridgeCallId(toolCallId: string): boolean {
+  return toolCallId.startsWith(BRIDGE_CALL_ID_PREFIX);
+}
+
 /** The bridged call as a nested call: the input and result the tool's own row would hold. */
 export function bridgeCallAsNestedCall(record: BridgeCallRecord): NestedToolCall {
   const base = {
