@@ -49,6 +49,7 @@ describe("openaiCyberAccessProgram", () => {
     "astra",
     "openai:gpt-6.2-sol",
     "openai:gpt-6.2-astra",
+    "openai:gpt-6.3-astra",
     "gpt-6-astra",
     "openai:gpt",
     "openai:gpt-6.1-sol-2026-09-29",

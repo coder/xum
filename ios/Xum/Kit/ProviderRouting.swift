@@ -58,7 +58,7 @@ nonisolated enum ModelIdentity {
         "fable": "anthropic:claude-fable-5-2", "mythos": "anthropic:claude-mythos-5-2", "opus": "anthropic:claude-opus-5-5",
         "sonnet": "anthropic:claude-sonnet-5-5", "haiku": "anthropic:claude-haiku-5-5",
         "gpt": "openai:gpt-6.2-sol", "sol": "openai:gpt-6.2-sol", "luna": "openai:gpt-6-luna",
-        "astra": "openai:gpt-6.2-astra", "gpt-6.2-astra": "openai:gpt-6.2-astra",
+        "astra": "openai:gpt-6.3-astra", "gpt-6.3-astra": "openai:gpt-6.3-astra",
         "gemini": "google:gemini-3.1-pro-preview", "gemini-pro": "google:gemini-3.1-pro-preview",
         "gemini-flash": "google:gemini-3.8-flash",
         "argon": "google:gemini-4-argon", "gemini-argon": "google:gemini-4-argon", "gemini-4": "google:gemini-4-argon",

@@ -293,8 +293,8 @@ interface OpenAIGptTier {
  * The supported OpenAI GPT tiers, keyed by API id. Older GPT models are not built
  * in. Every tier has the native "max" reasoning effort, Pro reasoning mode on the
  * same model id, and explicit prompt-cache breakpoints (GPT-5.6 and later). GPT-6
- * Astra and GPT-6.1 Sol keep their rows after the aliases moved to GPT-6.2: they
- * stay usable as custom model strings.
+ * Astra, GPT-6.1 Sol and GPT-6.2 Astra keep their rows after the aliases moved on:
+ * they stay usable as custom model strings.
  */
 const OPENAI_GPT_TIERS: Readonly<Record<string, OpenAIGptTier>> = {
   // GPT-6 Astra (September 3, 2026). https://developers.openai.com/api/docs/models/gpt-6-astra
@@ -312,6 +312,11 @@ const OPENAI_GPT_TIERS: Readonly<Record<string, OpenAIGptTier>> = {
   // https://developers.openai.com/api/docs/models/gpt-6.2-sol
   "gpt-6.2-astra": { rejectsNoneEffort: true, ultrafast: true, flex: false },
   "gpt-6.2-sol": { rejectsNoneEffort: true, ultrafast: true, flex: false },
+  // GPT-6.3 Astra (December 11, 2026) takes low through max, so it rejects `none`. Its
+  // page says it "supports Fast mode but doesn't support Ultrafast mode", and the
+  // pricing page says it does not "support Flex processing".
+  // https://developers.openai.com/api/docs/models/gpt-6.3-astra
+  "gpt-6.3-astra": { rejectsNoneEffort: true, ultrafast: false, flex: false },
 };
 
 /**
@@ -380,8 +385,8 @@ export function openaiSupportsNativeMaxEffort(modelString: string): boolean {
  * Whether the given OpenAI model rejects `reasoning.effort: "none"`.
  *
  * GPT-6 Astra returns HTTP 400 for `none` and lists no `minimal`; reasoning
- * cannot be turned off. The GPT-6.1 Sol and GPT-6.2 model pages likewise reject
- * `none` (see OPENAI_GPT_TIERS). OpenAI's migration guidance for callers of
+ * cannot be turned off. The GPT-6.1 Sol, GPT-6.2 and GPT-6.3 Astra model pages
+ * likewise reject `none` (see OPENAI_GPT_TIERS). OpenAI's migration guidance for callers of
  * either value is to send `low`, so the thinking policy drops "off" and clamps
  * it to "low".
  */

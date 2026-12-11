@@ -140,16 +140,17 @@ const MODEL_DEFINITIONS = {
     aliases: ["luna"],
     tokenizerOverride: "openai/gpt-5",
   },
-  // GPT-6.2 Astra - released November 17, 2026, successor to GPT-6 Astra at lower
+  // GPT-6.3 Astra - released December 11, 2026, successor to GPT-6.2 Astra at the same
   // Standard pricing ($8/M input, $40/M output). Astra stays a separate frontier-tier
-  // choice rather than taking over `gpt`. The version alias follows the version, as
-  // `grok-4.7` did: GPT-6 Astra stays usable as the custom model string
-  // `openai:gpt-6-astra`. Not warmed: its tokenizer override is already warmed via GPT.
-  // https://developers.openai.com/api/docs/models/gpt-6.2-astra
+  // choice rather than taking over `gpt`, which stays on GPT-6.2 Sol (there is no
+  // GPT-6.3 Sol). The version alias follows the version, as `grok-4.7` did: GPT-6.2
+  // Astra stays usable as the custom model string `openai:gpt-6.2-astra`. Not warmed:
+  // its tokenizer override is already warmed via GPT.
+  // https://developers.openai.com/api/docs/models/gpt-6.3-astra
   GPT_6_ASTRA: {
     provider: "openai",
-    providerModelId: "gpt-6.2-astra",
-    aliases: ["astra", "gpt-6.2-astra"],
+    providerModelId: "gpt-6.3-astra",
+    aliases: ["astra", "gpt-6.3-astra"],
     // GPT-6 tokenizer not published upstream; reuse gpt-5 for approximate counting.
     tokenizerOverride: "openai/gpt-5",
   },
@@ -323,6 +324,7 @@ const LEGACY_TOKENIZER_MODEL_OVERRIDES: Record<string, string> = {
   "anthropic:claude-sonnet-5": "anthropic/claude-sonnet-4.5",
   "anthropic:claude-haiku-4-5": "anthropic/claude-3.5-haiku",
   "anthropic:claude-opus-4-8": "anthropic/claude-opus-4.5",
+  "openai:gpt-6.2-astra": "openai/gpt-5",
   "openai:gpt-6.1-sol": "openai/gpt-5",
   "openai:gpt-6-astra": "openai/gpt-5",
   "openai:daybreak-blue-latest": "openai/gpt-5",

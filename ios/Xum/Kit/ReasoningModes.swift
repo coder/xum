@@ -12,7 +12,9 @@ enum ReasoningModes {
     ]
 
     /// codexOAuth.ts CODEX_OAUTH_ALLOWED_MODELS (pinned by the same test).
-    static let codexOauthAllowedModels: Set<String> = ["gpt-6-astra", "gpt-6-luna", "gpt-6.1-sol", "gpt-6.2-astra", "gpt-6.2-sol"]
+    static let codexOauthAllowedModels: Set<String> = [
+        "gpt-6-astra", "gpt-6-luna", "gpt-6.1-sol", "gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.3-astra",
+    ]
 
     /// proMode.ts openaiProModeAvailable with the caller's effective route.
     static func proAvailable(_ model: String, routing: ProviderRouting) -> Bool {

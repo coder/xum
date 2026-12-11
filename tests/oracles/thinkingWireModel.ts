@@ -73,6 +73,7 @@ export const MODELS: readonly string[] = [
   "anthropic:claude-haiku-5-5",
   "anthropic:claude-haiku-4-5",
   "openai:gpt-6.2-sol",
+  "openai:gpt-6.3-astra",
   "openai:gpt-6.2-astra",
   "openai:gpt-6-luna",
   "openai:gpt-6-luna-2026-09-22",
@@ -802,7 +803,7 @@ const CLAUDE: Record<string, ClaudeRow> = {
   "claude-sonnet-4": EXTENDED_ONLY,
 };
 
-/** OpenAI `reasoning.effort` (Responses) and `reasoning_effort` (Chat Completions), O1a-O1j. */
+/** OpenAI `reasoning.effort` (Responses) and `reasoning_effort` (Chat Completions), O1a-O1k. */
 interface OpenAIRow {
   /** The documented values, or undefined where the page lists none. */
   efforts?: readonly string[];
@@ -815,6 +816,9 @@ const WITH_NONE = ["none", ...ALL_EFFORTS];
 const OPENAI: Record<string, OpenAIRow> = {
   "gpt-6.2-sol": { rejectsNone: true }, // O1b
   "gpt-6.2-astra": { rejectsNone: true }, // O1c
+  // O1k: https://developers.openai.com/api/docs/models/gpt-6.3-astra (2026-12-11) lists low,
+  // medium, high, xhigh and max, and no none.
+  "gpt-6.3-astra": { efforts: ALL_EFFORTS, rejectsNone: true },
   "gpt-6-luna": { efforts: WITH_NONE, rejectsNone: false, defaultEffort: "medium" }, // O1d
   "gpt-6.1-sol": { efforts: ALL_EFFORTS, rejectsNone: true, defaultEffort: "medium" }, // O1e
   "gpt-6-astra": { efforts: ALL_EFFORTS, rejectsNone: true }, // O1f

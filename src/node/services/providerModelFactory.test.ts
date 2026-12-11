@@ -2007,6 +2007,8 @@ describe("ProviderModelFactory native OpenAI tiers", () => {
     // OpenAI rejects (and never fall back to the separately billed Fast tier).
     ["gpt-6-luna", "responses", undefined],
     ["gpt-6-sol", "responses", undefined],
+    // GPT-6.3 Astra supports Fast but not Ultrafast.
+    ["gpt-6.3-astra", "responses", undefined],
     // Chat Completions' service_tier enum has no "ultrafast", so the stored wire drops it.
     ["gpt-6.1-sol", "chatCompletions", undefined],
   ] as const)(
@@ -2038,11 +2040,12 @@ describe("ProviderModelFactory native OpenAI tiers", () => {
     }
   );
 
-  // OpenAI's pricing page has no Flex row for GPT-6.2, so a configured Flex tier is
-  // dropped (Standard) for it; the ids the aliases left keep Flex.
+  // OpenAI's pricing page has no Flex row for GPT-6.2 or GPT-6.3 Astra, so a configured
+  // Flex tier is dropped (Standard) for them; the ids the aliases left keep Flex.
   it.each([
     ["gpt-6.2-sol", undefined],
     ["gpt-6.2-astra", undefined],
+    ["gpt-6.3-astra", undefined],
     ["gpt-6.2-sol-2026-11-17", undefined],
     ["gpt-6.1-sol", "flex"],
     ["gpt-6-astra", "flex"],

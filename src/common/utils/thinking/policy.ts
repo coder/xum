@@ -96,9 +96,9 @@ function geminiNoOffPolicy(modelName: string): ThinkingPolicy {
  * Returns the thinking policy for a given model.
  *
  * Rules:
- * - openai:gpt-6.2-astra / gpt-6.2-sol / gpt-6-astra / gpt-6.1-sol → ["low", "medium",
- *   "high", "xhigh", "max"] (native max; the API rejects "none", so reasoning cannot be
- *   disabled)
+ * - openai:gpt-6.3-astra / gpt-6.2-astra / gpt-6.2-sol / gpt-6-astra / gpt-6.1-sol →
+ *   ["low", "medium", "high", "xhigh", "max"] (native max; the API rejects "none", so
+ *   reasoning cannot be disabled)
  * - openai:gpt-6-luna → ["off", "low", "medium", "high", "xhigh", "max"] (6 levels)
  * - openai:gpt-5.6 / -sol / -terra / -luna → ["off", "low", "medium", "high", "xhigh", "max"]
  * - Gemini 3.8 Flash / Gemini 4 Argon / Carbon → ["low", "medium", "high"] (no minimal, so no "off")

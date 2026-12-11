@@ -156,6 +156,10 @@ const SERVICE_TIER_FACTORS: Readonly<
   // No Flex: the GPT-6.2 tiers are missing from the pricing page's Flex table.
   "gpt-6.2-astra": { fast: DOUBLE_BOTH_BANDS, ultrafast: ULTRAFAST_SIX_BOTH_BANDS },
   "gpt-6.2-sol": { fast: DOUBLE_BOTH_BANDS, ultrafast: ULTRAFAST_SIX_BOTH_BANDS },
+  // No Flex or Ultrafast: the pricing page lists neither for GPT-6.3 Astra, and Xum
+  // never requests Ultrafast for it. A reported Ultrafast response still prices at the
+  // 6x fallback in withServiceTierPricing, so it is never under-counted.
+  "gpt-6.3-astra": { fast: DOUBLE_BOTH_BANDS },
   // Unsupported older models stay here: they remain routable as custom/persisted
   // strings and LiteLLM still prices their Standard rates, so dropping the factor
   // would bill a reported Fast/Flex response at Standard (under-counting budgets).

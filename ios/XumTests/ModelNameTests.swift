@@ -28,7 +28,7 @@ struct ModelNameTests {
             "anthropic:claude-mythos-5-2": "Mythos 5.2",
             "openai:gpt-6.2-sol": "GPT-6.2 Sol",
             "openai:gpt-6-luna": "GPT-6 Luna",
-            "openai:gpt-6.2-astra": "GPT-6.2 Astra",
+            "openai:gpt-6.3-astra": "GPT-6.3 Astra",
             "google:gemini-3.1-pro-preview": "Gemini 3.1 Pro Preview",
             "google:gemini-3.8-flash": "Gemini 3.8 Flash",
             "google:gemini-4-argon": "Gemini 4 Argon",

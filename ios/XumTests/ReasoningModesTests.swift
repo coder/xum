@@ -67,7 +67,7 @@ struct ReasoningModesProRowTests {
         for model in [" openai:gpt-6.1-sol ", "openai:gpt-6.1-sol", "openai:gpt-6-astra"] {
             #expect(ReasoningModes.cyberAccessProgram(model, routing: routing()) == "daybreak_blue")
         }
-        for model in ["gpt", "sol", "astra", "openai:gpt-6.2-sol", "openai:gpt-6.2-astra", "gpt-6-astra", "openai:gpt",
+        for model in ["gpt", "sol", "astra", "openai:gpt-6.2-sol", "openai:gpt-6.2-astra", "openai:gpt-6.3-astra", "gpt-6-astra", "openai:gpt",
                       "openai:gpt-6.1-sol-2026-09-29", "luna", "openai:gpt-6-luna", "openai:gpt-6-sol",
                       "anthropic:claude-opus-5-5", "openrouter:openai/gpt-6.1-sol", "coder:openai/gpt-6.1-sol", "team:gpt-6.1-sol"] {
             #expect(ReasoningModes.cyberAccessProgram(model, routing: routing()) == nil, "\(model)")
