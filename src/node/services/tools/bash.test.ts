@@ -3622,6 +3622,23 @@ describe.skipIf(process.platform === "win32")("bash-only calls", () => {
       await waitUntil(() => !processAlive(child));
     }, 15000);
 
+    it("kills its group when its record fails to register", async () => {
+      await using env = setup("test-bash-only-survivor-register-fails");
+      spyOn(env.manager, "registerMigratedProcess").mockImplementation(() => {
+        throw new Error("register failed");
+      });
+      const pidFile = path.join(env.config.cwd, "survivor.pid");
+
+      const result = await env.run(
+        bashOnlyView(`sleep 30 & echo $! > ${shellQuote(pidFile)}`, 60_000)
+      );
+
+      expect(result.success).toBe(false);
+      const child = Number(fs.readFileSync(pidFile, "utf8").trim());
+      expect(child).toBeGreaterThan(0);
+      await waitUntil(() => !processAlive(child));
+    }, 15000);
+
     // Calibration: a helper that ends right after the shell (or that the shell waits for) is
     // not left running.
     it.each([["(sleep 0.05) &"], ["sleep 0.2 & wait"]])(

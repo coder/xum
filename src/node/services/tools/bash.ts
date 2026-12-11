@@ -2254,6 +2254,9 @@ ${scriptWithEnv}`;
       } catch (err: unknown) {
         // Unregister on error
         fgRegistration?.unregister();
+        // The exec no longer kills a bash-only call's group when its shell exits, and no record
+        // tracks it now: stop what the script left running rather than leave it untracked.
+        if (!work.exited()) wrappedAbortController.abort();
 
         return withResult(
           failedWaitResult(err, {
