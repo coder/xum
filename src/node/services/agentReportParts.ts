@@ -24,14 +24,14 @@ export function isSuccessfulToolResult(value: unknown): boolean {
 
 /**
  * A message's parts for its agent_report calls. A bash-only child calls agent_report through
- * `xum tool`: the call has no part, only a side-log record under its bash call, so a bash-only
- * message's bash parts carry their bridged calls.
+ * `xum tool`: the call has no part, only a side-log record under its bash call, so a message's
+ * bash parts carry their bridged calls. A flat message has none in the side log, so its parts
+ * stay as they are; no mode check is needed, and none can skip a bash-only child's report.
  */
 export async function reportPartsOf(
-  message: { messageId: string; parts: readonly unknown[]; toolMode?: "bashOnly" },
+  message: { messageId: string; parts: readonly unknown[] },
   bridgedCalls: () => Promise<BridgedCallsByBashCall>
 ): Promise<readonly unknown[]> {
-  if (message.toolMode !== "bashOnly") return message.parts;
   return partsWithBridgedCalls(message.messageId, message.parts, await bridgedCalls());
 }
 

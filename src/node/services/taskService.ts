@@ -23848,7 +23848,7 @@ export class TaskService implements AgentTaskIntegration {
       // A failed newer report invalidates all older structured candidates. Recovery must
       // produce a fresh successful report rather than scanning backward to stale metadata.
       const parts = await reportPartsOf(
-        { messageId: message.id, parts: message.parts, toolMode: message.metadata?.toolMode },
+        { messageId: message.id, parts: message.parts },
         bridgedCalls
       );
       const outcome = findLatestAgentReportOutcomeInParts(parts, options);
@@ -23872,11 +23872,11 @@ export class TaskService implements AgentTaskIntegration {
       return null;
     }
 
-    // Read once, and only for a bash-only message.
+    // Read once, when a report lookup first needs it.
     let bridgedCallsRead: Promise<BridgedCallsByBashCall> | undefined;
     const bridgedCalls = () => (bridgedCallsRead ??= this.readBridgedCallsByBashCall(workspaceId));
     const parts = await reportPartsOf(
-      { messageId: event.messageId, parts: event.parts, toolMode: event.metadata.toolMode },
+      { messageId: event.messageId, parts: event.parts },
       bridgedCalls
     );
     // The newest agent_report attempt controls replacement semantics: a newer correction may

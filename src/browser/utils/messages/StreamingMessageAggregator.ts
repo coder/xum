@@ -55,6 +55,7 @@ import { AgentSkillReadToolResultSchema } from "@/common/utils/tools/agentSkillR
 import { getToolOutputUiOnly } from "@/common/utils/tools/toolOutputUiOnly";
 import {
   bashCallKey,
+  bridgeCallAsNestedCall,
   liveBridgeCallResult,
   bridgeCallsByBashCall,
 } from "@/common/utils/tools/bridgeCalls";
@@ -3145,7 +3146,7 @@ export class StreamingMessageAggregator {
   handleBridgeCall(data: BridgeCallEvent): void {
     const hadResult = this.bridgeCalls.get(data.call.callId)?.result != null;
     const record = this.upsertBridgeCall(data.call);
-    this.invalidateCache();
+    this.dropBridgeCallCaches();
     const call = liveBridgeCallResult(record, data.replay === true, hadResult);
     if (call === null) return;
     this.processToolResult(call.toolName, call.input, call.output, { timestamp: Date.now() });
@@ -3160,14 +3161,15 @@ export class StreamingMessageAggregator {
     mode: "replace" | "append"
   ): void {
     if (records == null) return;
-    if (records.length === 0 && (mode === "append" || this.bridgeCalls.size === 0)) return;
     if (mode === "replace") {
-      for (const record of this.bridgeCalls.values()) this.bumpMessageVersion(record.messageId);
+      for (const record of this.bridgeCalls.values()) {
+        this.displayedMessageCache.delete(record.messageId);
+      }
       this.bridgeCalls.clear();
       this.bridgeCallsByBash = null;
     }
     for (const record of records) this.upsertBridgeCall(record);
-    this.invalidateCache();
+    this.dropBridgeCallCaches();
   }
 
   /**
@@ -3182,7 +3184,7 @@ export class StreamingMessageAggregator {
       const call = bridgeCallAsNestedCall(record);
       this.processToolResult(call.toolName, call.input, call.output);
     }
-    this.invalidateCache();
+    this.dropBridgeCallCaches();
   }
 
   /** Drops the records whose message left this chat (a since replay removed or rewrote it). */
@@ -3206,13 +3208,21 @@ export class StreamingMessageAggregator {
     };
     this.bridgeCalls.set(record.callId, record);
     this.bridgeCallsByBash = null;
-    this.bumpMessageVersion(record.messageId);
+    // Its bash card lists the call: the message's rows build again.
+    this.displayedMessageCache.delete(record.messageId);
     return record;
+  }
+
+  /**
+   * After a change to the bridged calls: the transcript's derived views build again. The
+   * messages did not change, so their recency did not either (invalidateCache would recompute it).
+   */
+  private dropBridgeCallCaches(): void {
+    this.cache = {};
   }
 
   /** The bridged calls one tool call (a bash call) made, as its nested calls. */
   private bridgeCallsOf(messageId: string, toolCallId: string): NestedToolCall[] | undefined {
-    if (this.bridgeCalls.size === 0) return undefined;
     this.bridgeCallsByBash ??= bridgeCallsByBashCall([...this.bridgeCalls.values()]);
     const calls = this.bridgeCallsByBash.get(bashCallKey(messageId, toolCallId));
     return calls === undefined ? undefined : [...calls];
