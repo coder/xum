@@ -243,6 +243,47 @@ function lineHistorySequence(line: Buffer): unknown {
   return isPlainObject(metadata) ? metadata.historySequence : undefined;
 }
 
+/** A sealed line and its lineHistorySequence. */
+interface SealedLine {
+  line: Buffer;
+  sequence: unknown;
+}
+
+/** Whether `line` is a row, the way the archive's tail scan reads it (parseHistoryRow). */
+function isHistoryRow(line: Buffer): boolean {
+  return parseHistoryRow(line.toString("utf-8")) !== null;
+}
+
+/**
+ * Rotation fails closed when the rows it would seal hold Number.MAX_SAFE_INTEGER ahead of a row
+ * with a lower safe sequence: it throws, and both files stay as they are (Decision by Thomas
+ * Kosiewski (GitHub ThomasK33), 2026-12-11). The archive's newest sequence is read from its tail,
+ * and no floor holds a sequence past the maximum (only safe integers count), so once those rows
+ * left chat.jsonl nothing would count the maximum and an append could take it again.
+ *
+ * A row's lineHistorySequence is its historySequence (normalization keeps it). A line is parsed
+ * as a row only when its sequence is at the maximum, or safe and after the first row there.
+ */
+function refuseToSealHiddenMaximum(sealed: readonly SealedLine[]): void {
+  const maxAt = sealed.findIndex(
+    ({ line, sequence }) => sequence === Number.MAX_SAFE_INTEGER && isHistoryRow(line)
+  );
+  if (maxAt === -1) return;
+  const lowerAfter = sealed
+    .slice(maxAt + 1)
+    .some(
+      ({ line, sequence }) =>
+        isSafeNonNegativeInteger(sequence) &&
+        sequence < Number.MAX_SAFE_INTEGER &&
+        isHistoryRow(line)
+    );
+  if (lowerAfter) {
+    throw new Error(
+      `Rotation left chat.jsonl as it is: a row before its latest boundary holds historySequence ${Number.MAX_SAFE_INTEGER} ahead of a lower one, and no floor can hold a sequence past it`
+    );
+  }
+}
+
 /** The lines of `raw`, each with its newline; a torn last line has none. */
 function splitHistoryLines(raw: Buffer): Buffer[] {
   // latin1 decodes one character per byte, so each match's offsets are byte offsets.
@@ -2325,19 +2366,13 @@ export class HistoryService {
       const sessionDir = this.getSessionDir(workspaceId);
       await this.files.ensurePrivateDir(sessionDir);
       const floorPath = path.join(sessionDir, HISTORY_SEQUENCE_FLOOR_FILE_NAME);
-      // readHistorySequenceFloor reads only a regular file at the floor path, so the floor is
-      // renamed into place: a link there is replaced instead of written through (writeFileAtomic
-      // writes a link's target), and an empty directory there is removed first. Neither held a
-      // floor, so nothing is lost.
-      const staged = `${floorPath}.${randomUUID()}.tmp`;
-      try {
-        await this.files.writeFileAtomic(staged, JSON.stringify({ next }), { mode: 0o600 });
-        await this.files.promises.rmdir(floorPath).catch(() => undefined);
-        await this.files.promises.rename(staged, floorPath);
-        await this.files.fsyncParentDirectory(floorPath);
-      } finally {
-        await this.files.promises.rm(staged, { force: true });
-      }
+      // readHistorySequenceFloor reads only a regular file at the floor path, so a link or an
+      // empty directory there holds no floor: remove it, and nothing is lost even if a crash
+      // follows. writeFileAtomic would write a link's target and cannot rename onto a directory.
+      const existing = await this.files.promises.lstat(floorPath).catch(() => undefined);
+      if (existing?.isSymbolicLink()) await this.files.promises.unlink(floorPath);
+      else if (existing?.isDirectory()) await this.files.promises.rmdir(floorPath);
+      await this.files.writeFileAtomic(floorPath, JSON.stringify({ next }), { mode: 0o600 });
     }
     return next;
   }
@@ -2987,15 +3022,16 @@ export class HistoryService {
     // Parsed equality loses duplicate-key reset markers. Compare exact bytes,
     // including whitespace and invalid UTF-8, before discarding a replayed row.
     const fingerprint = (line: Buffer) => createHash("sha256").update(line).digest("hex");
-    const prefixRows = splitHistoryLines(sealedPrefix).map(
-      (line): { line: Buffer; fingerprint?: string } => {
-        const sequence = lineHistorySequence(line);
-        if (!isNonNegativeInteger(sequence) || sequence > archivedMaxSequence) return { line };
-        const key = fingerprint(line);
-        candidates.add(key);
-        return { line, fingerprint: key };
-      }
+    const sealed = splitHistoryLines(sealedPrefix).map(
+      (line): SealedLine => ({ line, sequence: lineHistorySequence(line) })
     );
+    refuseToSealHiddenMaximum(sealed);
+    const prefixRows = sealed.map(({ line, sequence }): { line: Buffer; fingerprint?: string } => {
+      if (!isNonNegativeInteger(sequence) || sequence > archivedMaxSequence) return { line };
+      const key = fingerprint(line);
+      candidates.add(key);
+      return { line, fingerprint: key };
+    });
     const verifiedCopies = new Set<string>();
     if (candidates.size > 0) {
       await this.iterateForward(archivePath, (_messages, rawBytes) => {

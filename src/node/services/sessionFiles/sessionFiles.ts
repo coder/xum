@@ -18,6 +18,8 @@ export interface SessionFiles {
     typeof nodeFsPromises,
     | "access"
     | "appendFile"
+    // The floor write removes a link or an empty directory at the floor path (historyService.ts).
+    | "lstat"
     | "mkdir"
     | "open"
     | "readdir"

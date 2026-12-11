@@ -154,6 +154,60 @@ describe("historySequence floor", () => {
     expect(await nextSequence(restart())).toBe(3);
   });
 
+  // Rotation reserves the sequences it seals in the floor, and no floor holds one past
+  // Number.MAX_SAFE_INTEGER. Sealing the maximum ahead of a lower row would leave nothing that
+  // counts it, so rotation leaves both files as they are there (Decision by Thomas Kosiewski,
+  // 2026-12-11), and rotates every other layout at the maximum.
+  describe("rotation at Number.MAX_SAFE_INTEGER", () => {
+    const MAX = Number.MAX_SAFE_INTEGER;
+    const sessionFile = (name: string) => path.join(store.config.sessionsDir, ws, name);
+    const row = (id: string, historySequence: number) =>
+      JSON.stringify({ ...createMuxMessage(id, "user", id, { historySequence }), workspaceId: ws });
+    // A tool row with no parts is no row, whatever sequence its metadata holds.
+    const noRow = (id: string, historySequence: number) =>
+      JSON.stringify({ id, role: "tool", parts: [], metadata: { historySequence } });
+    const boundary = JSON.stringify({
+      ...createMuxMessage("boundary", "assistant", "Compacted context", {
+        compacted: "user",
+        compactionBoundary: true,
+        compactionEpoch: 1,
+      }),
+      workspaceId: ws,
+    });
+    async function load(sealed: string[]): Promise<{ chat: string; archive: string | null }> {
+      await fs.mkdir(sessionFile(""), { recursive: true });
+      await fs.writeFile(sessionFile("chat.jsonl"), [...sealed, boundary].join("\n") + "\n");
+      expect((await restart().getHistoryFromLatestBoundary(ws)).success).toBe(true);
+      return {
+        chat: await fs.readFile(sessionFile("chat.jsonl"), "utf8"),
+        archive: await fs.readFile(sessionFile("chat-archive.jsonl"), "utf8").catch(() => null),
+      };
+    }
+    const appendAtMax = (service: HistoryService) =>
+      service.appendToHistory(
+        ws,
+        createMuxMessage("again", "user", "again", { historySequence: MAX })
+      );
+
+    test("the maximum sealed ahead of a lower row stays in chat.jsonl and stays taken", async () => {
+      const sealed = [row("max", MAX), row("lower", 5)];
+      const files = await load(sealed);
+      expect(files).toEqual({ chat: [...sealed, boundary].join("\n") + "\n", archive: null });
+      expect((await appendAtMax(restart())).success).toBe(false);
+    });
+
+    test.each([
+      ["sealed last", [row("lower", 5), row("max", MAX)]],
+      ["sealed twice", [row("max", MAX), row("max-again", MAX)]],
+      ["ahead of a row with an unsafe sequence", [row("max", MAX), row("unsafe", -1)]],
+      ["ahead of a line that is no row", [row("max", MAX), noRow("tool", 5)]],
+      ["held by a line that is no row", [noRow("tool", MAX), row("lower", 5)]],
+    ])("the maximum %s rotates", async (_name, sealed) => {
+      const files = await load(sealed);
+      expect(files).toEqual({ chat: boundary + "\n", archive: sealed.join("\n") + "\n" });
+    });
+  });
+
   test("workspace rename carries the floor to the new id", async () => {
     await seed();
     expect((await store.historyService.truncateHistory(ws, 1.0)).success).toBe(true);

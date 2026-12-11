@@ -39,29 +39,30 @@
  * integer above every safe non-negative sequence a row or the floor file's `next - 1` held;
  * unsafe, negative, fractional and non-numeric values count for nothing and come back unchanged.
  *
- * For every chat.jsonl and archive of the grammar, getHistoryFromLatestBoundary returns exactly
- * the rows from the start on in file order, getHistoryWindowFromLatestBoundary the newest of them
- * (the whole epoch when its lines fit `maxRows`, else the kept newest lines trimmed to the first
- * user row after an assistant row, or "not-windowable"), and iterateFullHistory and
- * getLastMessages(n) every row and the last n ("rows"). For every file and valid message m,
- * appendToHistory returns Ok and sets m's sequence, and every later read, on the same service and
- * after a restart, returns the earlier rows then m with the workspace id, never merged with torn
- * bytes before it ("append round-trips"). Each new sequence is a safe integer above every safe
- * sequence held, no two equal; an explicit sequence below the next one, or unsafe, and an append
- * whose next sequence would pass Number.MAX_SAFE_INTEGER are refused with the files unchanged and
- * an Err that names the refused sequence ("sequences are fresh"). No read and no append of a
- * valid message throws or returns Err, but for that refusal ("no brick"). After a service's first
- * getHistoryFromLatestBoundary and after every accepted boundary append, chat.jsonl holds no row
- * before its latest durable boundary, and the archive gains every sealed row it did not already
- * hold, exactly once; it already holds a byte-for-byte copy of one of its lines whose sequence is
- * at most its newest ("rotation"). An accepted append that is no boundary adds exactly one line to
- * chat.jsonl, after a newline that ends a torn last line ("one line"). A live service never issues
- * a sequence it issued before, even after an older build removed its newest rows without raising
- * the floor ("live counter"). No call acquires a lock its caller holds ("no lock re-entry"), and
- * every read and append closes every file handle it opens ("handles close"). A row reads back as
- * written, but for the documented normalizations: `cmuxMetadata` becomes `muxMetadata`,
- * `idleCompacted` becomes `compacted: "idle"`, and a tool payload nested deeper than the bound
- * becomes the rejection text.
+ * For every chat.jsonl and archive of the grammar, getHistoryFromLatestBoundary returns exactly the
+ * rows from the start on in file order, getHistoryWindowFromLatestBoundary the newest of them (the
+ * whole epoch when its lines fit `maxRows`, else the kept newest lines trimmed to the first user
+ * row after an assistant row, or "not-windowable"), and iterateFullHistory and getLastMessages(n)
+ * every row and the last n ("rows"). For every file and valid message m, appendToHistory returns Ok
+ * and sets m's sequence, and every later read, on the same service and after a restart, returns the
+ * earlier rows then m with the workspace id, never merged with torn bytes before it ("append
+ * round-trips"). Each new sequence is a safe integer above every safe sequence held, no two equal;
+ * an explicit sequence below the next one, or unsafe, and an append whose next sequence would pass
+ * Number.MAX_SAFE_INTEGER are refused with the files unchanged and an Err that names the refused
+ * sequence ("sequences are fresh"). No read and no append of a valid message throws or returns Err,
+ * but for that refusal ("no brick"). After a service's first getHistoryFromLatestBoundary and after
+ * every accepted boundary append, chat.jsonl holds no row before its latest durable boundary, and
+ * the archive gains every sealed row it did not already hold, exactly once; it already holds a
+ * byte-for-byte copy of one of its lines whose sequence is at most its newest. Rotation leaves both
+ * files unchanged when the rows before that boundary hold Number.MAX_SAFE_INTEGER ahead of a lower
+ * safe sequence, since no floor can hold it ("rotation"). An accepted append that is no boundary
+ * adds exactly one line to chat.jsonl, after a newline that ends a torn last line ("one line"). A
+ * live service never issues a sequence it issued before, even after an older build removed its
+ * newest rows without raising the floor ("live counter"). No call acquires a lock its caller holds
+ * ("no lock re-entry"), and every read and append closes every file handle it opens ("handles
+ * close"). A row reads back as written, but for the documented normalizations: `cmuxMetadata`
+ * becomes `muxMetadata`, `idleCompacted` becomes `compacted: "idle"`, and a tool payload nested
+ * deeper than the bound becomes the rejection text.
  *
  * The model is the plan's list of lines, each tagged by the grammar with what a reader must see
  * (row, boundary, reset floor, garbage floor or no row) and, for a row, the value it reads back
@@ -74,8 +75,9 @@
  * a boundary (with or without chat.jsonl), and a floor file (or a directory, a link or an
  * oversized file in its place); then appends (with and without an explicit sequence), appends on
  * a second live backend over the same files, and restarts. The rotation law adds crash-replay
- * copies of the archive's last lines before the seal and an archive whose last line has no
- * newline; the live-counter law adds an older build that removes chat.jsonl's newest row.
+ * copies of the archive's last lines before the seal, a repaired row that keeps the archive's
+ * newest sequence in other bytes, and an archive whose last line has no newline; the live-counter
+ * law adds an older build that removes chat.jsonl's newest row.
  * Constructed histories put the rotated BOM boundary, every non-message JSON value, sequences at
  * 2^53 - 2, 2^53 and 1e300 in a row, the floor file and the input, a floor that leaves just the
  * room the appends need and one at Number.MAX_SAFE_INTEGER, floor files no build wrote, appends
@@ -83,19 +85,25 @@
  * between two appends, an oversized boundary, an oversized malformed one and one that is no
  * JSON, an oversized row among the unreadable lines after a garbage floor (the provider scan
  * never parses it), a newline at a scan chunk's first byte, both reset floors, a garbage-only
- * file, a boundary with malformed parts, a BOM-wrapped replay copy, an archive torn at its end
- * and a load whose rotation seals the newest sequence ahead of an older one into every campaign. The driver runs real HistoryServices on a temporary root, through a
- * SessionFiles that counts open handles and SessionLocks that refuse a lock already held, and
- * records every read, every append's result and each file's lines.
+ * file, a boundary with malformed parts, a BOM-wrapped replay copy, an archive torn at its end,
+ * and a load whose rotation seals the newest sequence ahead of an older one (past a linked floor
+ * file, a floor directory, and at Number.MAX_SAFE_INTEGER, with rivals that seal it last, twice,
+ * in a line that is no row, or ahead of no lower safe sequence) into every campaign. The driver
+ * runs real HistoryServices on a temporary root, through a SessionFiles that counts open handles
+ * and SessionLocks that refuse a lock already held, and records every read, every append's result
+ * and each file's lines.
  *
  * Limits: reset floors come only from the two shapes above, so no other line holds reset evidence
- * and no reset row is over the line limit. Outside the rotation law no row repeats byte for byte
- * across the archive and chat.jsonl, and the archive ends in a newline, as rotation leaves it.
- * Safe sequences in the archive increase in file order and stay below chat.jsonl's, as rotation
- * copies them (the archive's newest sequence is read from its tail), and outside the live-counter
- * law no writer removes rows without raising the floor. The driver runs one call at a time, so a
- * call that acquires a held lock re-enters it. No file is replaced while a read runs, no lock is
- * contended and no file system call fails.
+ * and no reset row is over the line limit. An oversized message right after a garbage floor stays
+ * excluded with the floor's unreadable run when its own JSON holds a `"reset"` value token or it
+ * lies between a marker's key and its value (fail-closed). Outside the rotation law no row repeats
+ * byte for byte across the archive and chat.jsonl, and the archive ends in a newline, as rotation
+ * leaves it. Safe sequences in the archive a history starts with increase in file order and stay
+ * below chat.jsonl's (the archive's newest sequence is read from its tail; rotation reserves the
+ * sequences it seals in the floor file), and outside the live-counter law no writer removes rows
+ * without raising the floor. The driver runs one call at a time, so a call that acquires a held
+ * lock re-enters it. No file is replaced while a read runs, no lock is contended and no file system
+ * call fails.
  */
 
 import fc from "fast-check";
@@ -149,6 +157,8 @@ const DECISION_LAWS =
   "Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-06 (HL-S A): new laws HL-P1 rotation leaves no rows before the latest boundary, HL-P2 an append adds exactly one line, HL-P3 a live service never reissues a sequence, HL-P4 no call waits on a lock its caller already holds.";
 const DECISION_LEAD =
   "Decision by the oracle program lead under delegation from Thomas Kosiewski (GitHub ThomasK33), 2026-12-06";
+const DECISION_SEAL_AT_MAX =
+  "Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-11 (#8543 follow-up D1 A): rotation leaves both files unchanged when the rows before the latest boundary hold Number.MAX_SAFE_INTEGER ahead of a lower safe sequence, since no floor can hold it.";
 
 // ---------------------------------------------------------------------------------------------
 // What a reader must see of a line. The grammar tags each line it writes with its kind.
@@ -1820,7 +1830,7 @@ oracleProperty({
       "For every chat.jsonl and archive of the grammar, getHistoryFromLatestBoundary returns exactly the rows from the latest durable boundary on (or past the latest reset floor), archive first, in file order; getHistoryWindowFromLatestBoundary the newest of them (the whole epoch when its lines fit maxRows, else the kept newest lines trimmed to the first user row after an assistant row, or not-windowable); iterateFullHistory (forward and backward) every row and getLastMessages(n) the last n. A row is a line that, after trim(), parses as a message (string id, role user, assistant or system, metadata absent or a plain object, parts passing the parts schema), read back with the documented normalizations; the same holds on a new service over the same files.",
     authority: `${AGENTS} historyService.ts, the docs of getHistoryFromLatestBoundary ("Read messages from a compaction boundary onward. Falls back to full history if no boundary exists"), getHistoryWindowFromLatestBoundary (with the readProviderHistoryWindow contract in historyScanner.ts) and iterateFullHistory ("Iterate over ALL messages in history (sealed archive + active chat.jsonl)"); compactionBoundary.ts isDurableCompactionBoundaryMarker ("malformed persisted boundary metadata should be ignored"); historyService.test.ts "should skip malformed JSON lines" and "does not treat malformed compactionBoundary rows as structural boundaries"; historyService.providerPrivacy.test.ts:350; normalizePersistedMessage.ts (legacy migration and tool payload depth bound). ${DECISION_TRIM} ${DECISION_FILTER}`,
     limits:
-      "Reset floors come only from a user row of reset kind or an unreadable line holding the reset marker, and none is over the line limit. No row repeats byte for byte across the archive and chat.jsonl. The archive ends in a newline. No file is replaced during a read (providerPrivacy:385 expects an error there). maxBytes never binds the window.",
+      "Reset floors come only from a user row of reset kind or an unreadable line holding the reset marker, and none is over the line limit. An oversized message after a garbage floor stays excluded with the floor's unreadable run when its own JSON holds a \"reset\" value token or it lies between a marker's key and its value (fail-closed). No row repeats byte for byte across the archive and chat.jsonl. The archive ends in a newline. No file is replaced during a read (providerPrivacy:385 expects an error there). maxBytes never binds the window.",
   },
   histories: {
     arbitrary: fileHistory,
@@ -2567,11 +2577,11 @@ const withOps = <H extends OpsHistory>(generated: H, ...ops: OpHistory[]): H => 
  * chat.jsonl alone, its newest sequence first, then an older one and a boundary: the load's
  * rotation seals the newest sequence ahead of the older one.
  */
-const sealsNewestAhead = (
-  generated: OpsHistory,
+const sealsNewestAhead = <H extends OpsHistory>(
+  generated: H,
   floor: FloorForm,
   ...ops: OpHistory[]
-): OpsHistory => ({
+): H => ({
   ...withOps(generated, ...ops),
   archive: [],
   noChat: false,
@@ -2704,6 +2714,16 @@ oracleProperty({
         build: (generated: OpsHistory): OpsHistory =>
           sealsNewestAhead(generated, floor, op("append", 0, "stale")),
       })),
+      {
+        // The appends take no sequence, so the out-of-order row holds Number.MAX_SAFE_INTEGER: no
+        // floor can hold it, and rotation must leave chat.jsonl as it is (DECISION_SEAL_AT_MAX).
+        name: "the newest sequence sealed ahead of an older one at Number.MAX_SAFE_INTEGER, then a stale append",
+        enters: ["rotation at load seals an out-of-order sequence"],
+        build: (generated: OpsHistory): OpsHistory => ({
+          ...sealsNewestAhead(generated, "absent", op("append", 0, "stale")),
+          base: 2,
+        }),
+      },
       {
         name: "legacy metadata and a deep payload appended",
         enters: ["normalized append"],
@@ -2909,7 +2929,7 @@ oracleProperty({
       "For every file of the grammar and every sequence of appends and restarts, each new sequence (an append with none) is a safe integer above every safe non-negative sequence a row or the floor file (next - 1) held and every earlier append took, so no two are equal; an explicit sequence below the next one (at most the newest held), one that is no safe non-negative integer, and any append once Number.MAX_SAFE_INTEGER is held are refused with chat.jsonl and the archive unchanged and an Err that names the refused sequence (and, for one below the next, the next).",
     authority: `historyService.ts, the doc of reserveRemovedHistorySequencesUnderWriteLock ("Sequences are never reused in a workspace", with the user's rationale: memory citations and [id: N] markers name rows by sequence) and of refreshSequenceCounterUnderWriteLock (a foreign backend's appends); historyService.test.ts "should reject stale provided historySequence after restart" and "should ignore malformed persisted numeric sequences when initializing counters". ${DECISION_SAFE} ${DECISION_EXHAUSTED}`,
     limits:
-      "Safe sequences in the archive increase in file order and stay below chat.jsonl's, as rotation copies them (the archive's newest sequence is read from its tail). No lock contention. No writer removes rows without raising the floor (an older build may: reserveRemovedHistorySequencesUnderWriteLock's doc; the live-counter law judges that case).",
+      "Safe sequences in the archive a history starts with increase in file order and stay below chat.jsonl's (the archive's newest sequence is read from its tail; rotation reserves the sequences it seals in the floor file). No lock contention. No writer removes rows without raising the floor (an older build may: reserveRemovedHistorySequencesUnderWriteLock's doc; the live-counter law judges that case).",
   },
   histories: {
     arbitrary: opsHistory,
@@ -3213,6 +3233,13 @@ interface RotationHistory extends OpsHistory {
    * (rotateSealedHistoryUnlocked's doc), which the archive does not hold.
    */
   replayEdited: boolean;
+  /**
+   * After the copies, a repaired row: the archive's newest line with a safe sequence, with a space
+   * before it, so it keeps an archived sequence in bytes the archive does not hold
+   * (rotateSealedHistoryUnlocked: "A repaired row (especially a reset) may reuse an old sequence
+   * without being archived").
+   */
+  repaired: boolean;
   /** A failed archive write left a torn row, without a newline, at the archive's end. */
   archiveTornEnd: boolean;
 }
@@ -3221,6 +3248,7 @@ const rotationHistory: fc.Arbitrary<RotationHistory> = fc.record({
   ops: fc.array(opHistory, { minLength: 1, maxLength: MAX_OPS }),
   replay: fc.constantFrom(0, 0, 1, 2, 3),
   replayEdited: fc.constantFrom(false, false, true),
+  repaired: fc.constantFrom(false, false, false, true),
   archiveTornEnd: fc.constantFrom(false, false, false, true),
 });
 
@@ -3229,15 +3257,26 @@ interface RotationPlan extends OpsPlan {
   replayed: number;
   /** The replayed lines start with a space the archive's lines do not have. */
   replayEdited: boolean;
+  /** chat.jsonl's line after the replayed ones is a repaired row (RotationHistory.repaired). */
+  repaired: boolean;
 }
+
+/** `line` with a space before its bytes, which JSON.parse and trim() skip. */
+const spaced = (line: PlanLine): PlanLine => ({
+  ...line,
+  bytes: Buffer.concat([Buffer.from(" "), line.bytes]),
+});
 
 function resolveRotation(history: RotationHistory): RotationPlan {
   const plan = resolveOps(history);
-  if (!plan.archive || !plan.chat) return { ...plan, replayed: 0, replayEdited: false };
+  if (!plan.archive || !plan.chat)
+    return { ...plan, replayed: 0, replayEdited: false, repaired: false };
   const replayed = Math.min(history.replay, plan.archive.length);
   const torn = history.archiveTornEnd
     ? [planLine(line(formNamed("torn row"), { variant: 1 }), "torn", undefined, false)]
     : [];
+  const newest = plan.archive.findLast((line) => safeSequence(line.sequence) !== undefined);
+  const repaired = history.repaired && newest ? [spaced(newest)] : [];
   return {
     ...plan,
     archive: [...plan.archive, ...torn],
@@ -3245,15 +3284,13 @@ function resolveRotation(history: RotationHistory): RotationPlan {
     chat: [
       ...plan.archive
         .slice(plan.archive.length - replayed)
-        .map((line) =>
-          history.replayEdited
-            ? { ...line, bytes: Buffer.concat([Buffer.from(" "), line.bytes]) }
-            : line
-        ),
+        .map((line) => (history.replayEdited ? spaced(line) : line)),
+      ...repaired,
       ...plan.chat,
     ],
     replayed,
     replayEdited: history.replayEdited,
+    repaired: repaired.length > 0,
   };
 }
 
@@ -3277,6 +3314,11 @@ interface RotationModel {
 }
 const safeSequence = (sequence: unknown): number | undefined =>
   Number.isSafeInteger(sequence) && (sequence as number) >= 0 ? (sequence as number) : undefined;
+/** The rows' safe sequences (undefined for none) hold Number.MAX_SAFE_INTEGER ahead of a lower one. */
+const maxAheadOfLower = (sequences: readonly (number | undefined)[]): boolean => {
+  const at = sequences.indexOf(MAX);
+  return at !== -1 && sequences.slice(at + 1).some((sequence) => (sequence ?? MAX) < MAX);
+};
 
 function rotationModel(plan: RotationPlan): RotationModel {
   const fileOf = (lines: readonly PlanLine[] | null, tornEnd: boolean): FileLine[] =>
@@ -3302,11 +3344,14 @@ function rotationModel(plan: RotationPlan): RotationModel {
  * Rotation as the law states it: the lines before chat.jsonl's latest durable boundary leave it,
  * and the archive gains each but the rows it already holds (a byte-for-byte copy of one of its
  * ended lines, with a sequence at most its newest), after a newline that ends a torn last line.
+ * Both files stay as they are when the sealed rows hold Number.MAX_SAFE_INTEGER ahead of a lower
+ * safe sequence (DECISION_SEAL_AT_MAX).
  */
 function rotate(model: RotationModel): void {
   const at = model.chat.findLastIndex((line) => line.boundary);
   if (at <= 0) return;
   const sealed = model.chat.slice(0, at);
+  if (maxAheadOfLower(sealed.map((line) => line.sequence))) return;
   model.chat = model.chat.slice(at);
   const newest = Math.max(
     -1,
@@ -3392,6 +3437,21 @@ function checkRotation(
   return pass;
 }
 
+/**
+ * chat.jsonl alone, `sealed` before a boundary that holds no sequence, and one refused append: the
+ * appends take no sequence, so the range of sealed sequences ends at Number.MAX_SAFE_INTEGER.
+ */
+const sealedAtMax = (generated: RotationHistory, ...sealed: LineHistory[]): RotationHistory => ({
+  ...withOps(generated, op("append", 0, "stale")),
+  archive: [],
+  noChat: false,
+  chat: [...sealed, line(COMPACTION_BOUNDARY, { sequence: SEQUENCES.indexOf("missing") })],
+  tornEnd: false,
+  floor: floorNamed("absent"),
+  base: 2,
+  replay: 0,
+});
+
 const rotationReached = (plan: RotationPlan): string[] => {
   const chat = plan.chat ?? [];
   const boundaryAt = chat.findLastIndex((line) => line.kind === "boundary");
@@ -3404,6 +3464,9 @@ const rotationReached = (plan: RotationPlan): string[] => {
   const boundaryAppend = plan.ops.some(
     (op) => op.kind === "append" && op.boundary && consumes(op.sequence)
   );
+  const sealedSequences = chat
+    .slice(0, Math.max(boundaryAt, 0))
+    .map((line) => (isRow(line.kind) ? safeSequence(line.sequence) : undefined));
   return [
     ...(boundaryAt > 0 ? ["rotation at load"] : []),
     ...(boundaryAt > 0 && !plan.archive ? ["rotation creates the archive"] : []),
@@ -3425,6 +3488,13 @@ const rotationReached = (plan: RotationPlan): string[] => {
     ...(boundaryAt > 0 && plan.floorName === "a directory"
       ? ["rotation at load past a floor directory"]
       : []),
+    ...(maxAheadOfLower(sealedSequences)
+      ? ["sealed rows hold Number.MAX_SAFE_INTEGER ahead of a lower sequence"]
+      : []),
+    ...(plan.repaired && boundaryAt > plan.replayed ? ["repaired row archived"] : []),
+    ...(sealedSequences.filter((sequence) => sequence === MAX).length > 1
+      ? ["sealed rows hold Number.MAX_SAFE_INTEGER twice"]
+      : []),
   ];
 };
 const ROTATION_STATES = [
@@ -3438,6 +3508,9 @@ const ROTATION_STATES = [
   "archive torn at its end",
   "boundary appended",
   "rotation at load past a floor directory",
+  "sealed rows hold Number.MAX_SAFE_INTEGER ahead of a lower sequence",
+  "repaired row archived",
+  "sealed rows hold Number.MAX_SAFE_INTEGER twice",
 ];
 
 oracleProperty({
@@ -3452,10 +3525,10 @@ oracleProperty({
   ],
   law: {
     statement:
-      "For every chat.jsonl and archive of the grammar, crash-replay copies of the archive's newest lines before the seal and an archive torn at its end included, and every sequence of appends and restarts: after a service's first getHistoryFromLatestBoundary and after every accepted durable-boundary append, chat.jsonl holds no row before its latest durable boundary and every row from it on, and the archive gains every sealed row it did not already hold, exactly once. The archive already holds a row it has a byte-for-byte copy of (newline included), with a safe sequence at most its newest.",
-    authority: `${DECISION_LAWS} ${DECISION_LEAD} (A2): "rotation leaves no row before the latest boundary in chat.jsonl, and the archive gains every sealed row it did not already hold, exactly once" (covers crash-replay dedupe and torn-tail delimiting). historyService.ts, the docs of rotateSealedHistoryUnlocked ("a crash must never lose sealed rows, only (at worst) duplicate them, which the dedupe above heals"; "Delimit that evidence before replaying those rows") and ensureSealedHistoryRotatedUnlocked ("seals any pre-boundary prefix left in chat.jsonl"). ${DECISION_TRIM}`,
+      "For every chat.jsonl and archive of the grammar, crash-replay copies of the archive's newest lines before the seal and an archive torn at its end included, and every sequence of appends and restarts: after a service's first getHistoryFromLatestBoundary and after every accepted durable-boundary append, chat.jsonl holds no row before its latest durable boundary and every row from it on, and the archive gains every sealed row it did not already hold, exactly once. The archive already holds a row it has a byte-for-byte copy of (newline included), with a safe sequence at most its newest. Rotation leaves both files unchanged when the rows before that boundary hold Number.MAX_SAFE_INTEGER ahead of a lower safe sequence, since no floor can hold it.",
+    authority: `${DECISION_LAWS} ${DECISION_SEAL_AT_MAX} ${DECISION_LEAD} (A2): "rotation leaves no row before the latest boundary in chat.jsonl, and the archive gains every sealed row it did not already hold, exactly once" (covers crash-replay dedupe and torn-tail delimiting). historyService.ts, the docs of rotateSealedHistoryUnlocked ("a crash must never lose sealed rows, only (at worst) duplicate them, which the dedupe above heals"; "Delimit that evidence before replaying those rows") and ensureSealedHistoryRotatedUnlocked ("seals any pre-boundary prefix left in chat.jsonl"). ${DECISION_TRIM}`,
     limits:
-      "Rows only: lines that are no row move byte for byte and are not judged. Rows in the archive are compared as a multiset (the rows law judges their order through the reads). Safe sequences in the archive increase in file order. No file is replaced while a call runs, no lock is contended and no file system call fails.",
+      "Rows only: lines that are no row move byte for byte and are not judged. Rows in the archive are compared as a multiset (the rows law judges their order through the reads). Safe sequences in the archive a history starts with increase in file order. No file is replaced while a call runs, no lock is contended and no file system call fails.",
   },
   histories: {
     arbitrary: rotationHistory,
@@ -3535,6 +3608,87 @@ oracleProperty({
           tornEnd: false,
           floor: floorNamed("a directory"),
           replay: 0,
+        }),
+      },
+      {
+        name: "Number.MAX_SAFE_INTEGER sealed ahead of a lower sequence",
+        enters: [
+          "rotation at load",
+          "sealed rows hold Number.MAX_SAFE_INTEGER ahead of a lower sequence",
+        ],
+        build: (generated: RotationHistory): RotationHistory =>
+          sealedAtMax(
+            generated,
+            line(MESSAGE, { sequence: SEQUENCES.indexOf("out of order") }),
+            line(MESSAGE, { role: ASSISTANT })
+          ),
+      },
+      // Its rivals, which rotate: the maximum sealed last, a line that is no row at the maximum,
+      // a lower sequence after the maximum in a line that is no row, a row after it whose
+      // sequence is no safe integer (-1 compares below the maximum), and the maximum sealed twice.
+      {
+        name: "Number.MAX_SAFE_INTEGER sealed last",
+        enters: ["rotation at load"],
+        build: (generated: RotationHistory): RotationHistory =>
+          sealedAtMax(generated, line(MESSAGE), line(MESSAGE, { role: ASSISTANT })),
+      },
+      {
+        name: "a line that is no row at Number.MAX_SAFE_INTEGER sealed ahead of a lower row",
+        enters: ["rotation at load", "sealed line that is no row"],
+        build: (generated: RotationHistory): RotationHistory =>
+          sealedAtMax(
+            generated,
+            line(formNamed("boundary with malformed parts"), {
+              sequence: SEQUENCES.indexOf("out of order"),
+            }),
+            line(MESSAGE, { role: ASSISTANT })
+          ),
+      },
+      {
+        name: "Number.MAX_SAFE_INTEGER sealed ahead of a line that is no row with a lower sequence",
+        enters: ["rotation at load", "sealed line that is no row"],
+        build: (generated: RotationHistory): RotationHistory =>
+          sealedAtMax(
+            generated,
+            line(MESSAGE, { sequence: SEQUENCES.indexOf("out of order") }),
+            // The non-message JSON that holds historySequence 1e6.
+            line(formNamed("non-message JSON"), { variant: NON_MESSAGE_COUNT - 1 })
+          ),
+      },
+      {
+        name: "Number.MAX_SAFE_INTEGER sealed ahead of a row whose sequence is no safe integer",
+        enters: ["rotation at load"],
+        build: (generated: RotationHistory): RotationHistory =>
+          sealedAtMax(
+            generated,
+            line(MESSAGE, { sequence: SEQUENCES.indexOf("out of order") }),
+            line(MESSAGE, { role: ASSISTANT, sequence: SEQUENCES.indexOf("negative") })
+          ),
+      },
+      {
+        // The archive's row and the seal after it are its only lines, and the seal holds no
+        // sequence, so the row holds Number.MAX_SAFE_INTEGER; its crash-replay copy and a repaired
+        // row hold it too.
+        name: "a replay copy and a repaired row of the archive's row at Number.MAX_SAFE_INTEGER",
+        enters: [
+          "rotation at load",
+          "replay copy dropped",
+          "repaired row archived",
+          "sealed rows hold Number.MAX_SAFE_INTEGER twice",
+        ],
+        build: (generated: RotationHistory): RotationHistory => ({
+          ...withOps(generated, op("append", 0, "stale")),
+          archive: [line(MESSAGE)],
+          seal: line(0, { sequence: SEQUENCES.indexOf("missing") }),
+          noChat: false,
+          chat: [line(COMPACTION_BOUNDARY, { sequence: SEQUENCES.indexOf("missing") })],
+          tornEnd: false,
+          floor: floorNamed("absent"),
+          base: 2,
+          replay: 2,
+          replayEdited: false,
+          repaired: true,
+          archiveTornEnd: false,
         }),
       },
       ...(["respelled compaction boundary", "respelled reset boundary"] as const).map((form) => ({

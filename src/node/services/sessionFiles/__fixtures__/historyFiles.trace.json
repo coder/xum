@@ -657,46 +657,29 @@
       { "api": "stat", "file": "chat-archive.jsonl" },
       { "api": "mkdir", "file": ".", "options": { "recursive": true }, "mode": "0o700" },
       { "api": "chmod", "file": ".", "mode": "0o700" },
-      { "api": "realpath", "file": "history-sequence-floor.json.<uuid>.tmp" },
-      { "api": "stat", "file": "history-sequence-floor.json.<uuid>.tmp" },
+      { "api": "lstat", "file": "history-sequence-floor.json" },
+      { "api": "realpath", "file": "history-sequence-floor.json" },
+      { "api": "stat", "file": "history-sequence-floor.json" },
       {
         "api": "open",
-        "file": "history-sequence-floor.json.<uuid>.tmp.<12 hex>",
+        "file": "history-sequence-floor.json.<12 hex>",
         "flags": "w",
         "mode": "0o600"
       },
-      { "api": "write", "file": "history-sequence-floor.json.<uuid>.tmp.<12 hex>" },
-      { "api": "fsync", "file": "history-sequence-floor.json.<uuid>.tmp.<12 hex>" },
-      { "api": "fstat", "file": "history-sequence-floor.json.<uuid>.tmp.<12 hex>" },
-      { "api": "close", "file": "history-sequence-floor.json.<uuid>.tmp.<12 hex>" },
-      {
-        "api": "chmod",
-        "file": "history-sequence-floor.json.<uuid>.tmp.<12 hex>",
-        "mode": "0o600"
-      },
+      { "api": "write", "file": "history-sequence-floor.json.<12 hex>" },
+      { "api": "fsync", "file": "history-sequence-floor.json.<12 hex>" },
+      { "api": "fstat", "file": "history-sequence-floor.json.<12 hex>" },
+      { "api": "close", "file": "history-sequence-floor.json.<12 hex>" },
+      { "api": "chmod", "file": "history-sequence-floor.json.<12 hex>", "mode": "0o600" },
       {
         "api": "rename",
-        "file": "history-sequence-floor.json.<uuid>.tmp.<12 hex>",
-        "to": "history-sequence-floor.json.<uuid>.tmp"
-      },
-      { "api": "open", "file": ".", "flags": "r" },
-      { "api": "fsync", "file": "." },
-      { "api": "close", "file": "." },
-      { "api": "unlink", "file": "history-sequence-floor.json.<uuid>.tmp.<12 hex>" },
-      { "api": "rmdir", "file": "history-sequence-floor.json" },
-      {
-        "api": "rename",
-        "file": "history-sequence-floor.json.<uuid>.tmp",
+        "file": "history-sequence-floor.json.<12 hex>",
         "to": "history-sequence-floor.json"
       },
       { "api": "open", "file": ".", "flags": "r" },
       { "api": "fsync", "file": "." },
       { "api": "close", "file": "." },
-      {
-        "api": "rm",
-        "file": "history-sequence-floor.json.<uuid>.tmp",
-        "options": { "force": true }
-      },
+      { "api": "unlink", "file": "history-sequence-floor.json.<12 hex>" },
       { "api": "readFile", "file": "<root>/locks/history-91a225936e660b7a8bc1ea7324939dc9.lock" },
       { "api": "open", "file": "chat-archive.jsonl", "flags": "a+" },
       { "api": "handle.stat", "file": "chat-archive.jsonl" },

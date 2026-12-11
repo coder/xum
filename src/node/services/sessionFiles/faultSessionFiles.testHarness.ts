@@ -82,6 +82,7 @@ type FileHandle = Awaited<ReturnType<SessionFiles["promises"]["open"]>>;
 const PROMISE_APIS = Object.keys({
   access: 0,
   appendFile: 0,
+  lstat: 0,
   mkdir: 0,
   open: 0,
   readdir: 0,
