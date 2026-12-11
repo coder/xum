@@ -1199,47 +1199,50 @@ describe("todo turn-end nudge", () => {
     { name: "bash-only", toolMode: "bashOnly", seen: [[], ["status_update"]] },
     { name: "flat", seen: [null, null] },
   ];
-  test.each(seenRows)("the status page check of a $name turn reads its bridged calls", async (row) => {
-    const seen: Array<string[] | null> = [];
-    const { h } = await setup({
-      parts: () => [
-        {
-          type: "dynamic-tool",
-          toolCallId: "bash-1",
-          toolName: "bash",
-          input: { command: "xum tool status_update", description: "status" },
-          state: "output-available",
-          output: { success: true, output: "", exitCode: 0, wall_duration_ms: 1 },
+  test.each(seenRows)(
+    "the status page check of a $name turn reads its bridged calls",
+    async (row) => {
+      const seen: Array<string[] | null> = [];
+      const { h } = await setup({
+        parts: () => [
+          {
+            type: "dynamic-tool",
+            toolCallId: "bash-1",
+            toolName: "bash",
+            input: { command: "xum tool status_update", description: "status" },
+            state: "output-available",
+            output: { success: true, output: "", exitCode: 0, wall_duration_ms: 1 },
+          },
+        ],
+        toolMode: row.toolMode,
+        statusPageNudge: async (_workspaceId, input) => {
+          const bridged = await input.bridgedCalls?.read();
+          seen.push(bridged == null ? null : [...bridged.values()].flat().map((c) => c.toolName));
+          return null;
         },
-      ],
-      toolMode: row.toolMode,
-      statusPageNudge: async (_workspaceId, input) => {
-        const bridged = await input.bridgedCalls?.read();
-        seen.push(bridged == null ? null : [...bridged.values()].flat().map((c) => c.toolName));
-        return null;
-      },
-    });
-    await h.session.sendMessage("fix the bug", options);
-    await settle(h);
-    await new BridgeCallLog({
-      sessionsDir: h.config.sessionsDir,
-      openCallsDir: path.join(h.config.rootDir, BRIDGE_OPEN_CALLS_DIR),
-    }).end(
-      {
-        workspaceId,
-        callId: "xumtool-status",
-        messageId: "a2",
-        parentToolCallId: "bash-1",
-        toolName: "status_update",
-      },
-      { input: { update: "Fixing" }, output: { success: true }, ui_only: null, ok: true }
-    );
+      });
+      await h.session.sendMessage("fix the bug", options);
+      await settle(h);
+      await new BridgeCallLog({
+        sessionsDir: h.config.sessionsDir,
+        openCallsDir: path.join(h.config.rootDir, BRIDGE_OPEN_CALLS_DIR),
+      }).end(
+        {
+          workspaceId,
+          callId: "xumtool-status",
+          messageId: "a2",
+          parentToolCallId: "bash-1",
+          toolName: "status_update",
+        },
+        { input: { update: "Fixing" }, output: { success: true }, ui_only: null, ok: true }
+      );
 
-    await h.session.sendMessage("now lint", options);
-    await settle(h);
+      await h.session.sendMessage("now lint", options);
+      await settle(h);
 
-    expect(seen).toEqual(row.seen);
-  });
+      expect(seen).toEqual(row.seen);
+    }
+  );
 
   test("the nudge reads the list in the session's SessionFiles", async () => {
     const history = await createTestHistoryService({ files: SessionFilesMemory });

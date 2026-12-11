@@ -169,9 +169,7 @@ export function bashOnlySpawnRefusal(
   chain: readonly AgentLikeForPolicy[]
 ): string | null {
   const traits = bashOnlyAgentTraits(chain, true);
-  return traits.planLike || traits.desktop
-    ? null
-    : bashOnlyAgentRefusal({ ...traits, agentId });
+  return traits.planLike || traits.desktop ? null : bashOnlyAgentRefusal({ ...traits, agentId });
 }
 
 /**
