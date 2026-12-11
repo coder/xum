@@ -63,10 +63,10 @@ import {
 } from "@/node/utils/concurrency/processLiveness";
 import { isErrnoWithCode } from "@/node/utils/fs";
 import {
-  checkProcessGroup,
+  hasProcessGroups,
   listProcessGroupMembers,
+  ProcessGroupCheck,
   watchProcessGroupDrain,
-  type ProcessGroupCheck,
   type ProcessGroupDrain,
 } from "@/node/utils/processGroup";
 
@@ -284,6 +284,86 @@ function spawnWithSandbox<T extends ChildProcess>(
   if (input.keepNetwork === undefined) proc.once("exit", sandboxed.dispose);
   else input.keepNetwork(sandboxed.dispose);
   return proc;
+}
+
+/**
+ * How long the process group of an exec lives: until its shell exits, which kills it, or with
+ * ExecOptions.keepProcessGroup (Unix) until its last process exits (ExecStream.processGroup).
+ */
+interface ExecGroupLifetime {
+  /** spawnWithSandbox's keepNetwork: who ends the sandbox's network allow list. */
+  readonly keepNetwork: ((release: () => void) => void) | undefined;
+  /** Runs at the shell's exit. */
+  atShellExit(pid: number): void;
+  /** Kills the group, on an abort or the timeout. */
+  kill(child: ChildProcess, pid: number): void;
+  /**
+   * Starts watching the group of the spawned shell: the ExecStream field that names it, and when
+   * an abort has nothing left to kill.
+   */
+  track(
+    pid: number | undefined,
+    shellExit: Promise<number>
+  ): { field: Pick<ExecStream, "processGroup">; ended: Promise<unknown> };
+}
+
+function execGroupLifetime(options: ExecOptions): ExecGroupLifetime {
+  return options.keepProcessGroup === true && hasProcessGroups()
+    ? new KeptGroupLifetime(options.keepSandboxNetwork)
+    : shellGroupLifetime(options.keepSandboxNetwork);
+}
+
+/** Every exec but a kept one: the shell's exit kills its group. */
+function shellGroupLifetime(keepNetwork: ExecOptions["keepSandboxNetwork"]): ExecGroupLifetime {
+  return {
+    keepNetwork,
+    // Kill the full process tree to prevent hangs when scripts spawn background jobs.
+    //
+    // On Unix we can kill the whole group via process.kill(-pid).
+    // On Windows we must use taskkill to avoid leaking child processes.
+    atShellExit: (pid) => killProcessTree(pid),
+    kill: (_child, pid) => killProcessTree(pid),
+    track: (_pid, shellExit) => ({ field: {}, ended: shellExit.catch(() => undefined) }),
+  };
+}
+
+/** ExecOptions.keepProcessGroup: the group outlives its shell. */
+class KeptGroupLifetime implements ExecGroupLifetime {
+  private releaseNetwork: (() => void) | undefined;
+  readonly keepNetwork: (release: () => void) => void;
+
+  constructor(callerKeepsNetwork: ExecOptions["keepSandboxNetwork"]) {
+    // The network allow list ends with the group, unless the caller ends it.
+    this.keepNetwork = callerKeepsNetwork ?? ((release) => (this.releaseNetwork = release));
+  }
+
+  atShellExit(): void {
+    // The processes the shell started run on.
+  }
+
+  kill(child: ChildProcess, pid: number): void {
+    if (child.exitCode === null && child.signalCode === null) {
+      killProcessTree(pid);
+      return;
+    }
+    // After the shell's exit another process can take its PID: signal only the group.
+    try {
+      process.kill(-pid, "SIGKILL");
+    } catch {
+      // The group drained.
+    }
+  }
+
+  track(
+    pid: number | undefined,
+    shellExit: Promise<number>
+  ): { field: Pick<ExecStream, "processGroup">; ended: Promise<unknown> } {
+    // A shell that failed to spawn has no group.
+    if (pid === undefined) return { field: {}, ended: shellExit.catch(() => undefined) };
+    const processGroup = keptProcessGroup(new ProcessGroupCheck(pid), shellExit);
+    void processGroup.drained.then(() => this.releaseNetwork?.());
+    return { field: { processGroup }, ended: processGroup.drained };
+  }
 }
 
 /**
@@ -531,16 +611,10 @@ export abstract class LocalBaseRuntime implements Runtime {
       env: childEnv,
     });
 
-    // A kept process group (ExecOptions.keepProcessGroup) can use the network until it drains.
-    let releaseSandboxNetwork: (() => void) | undefined;
-    const keepNetwork =
-      options.keepSandboxNetwork ??
-      (options.keepProcessGroup === true
-        ? (release: () => void) => (releaseSandboxNetwork = release)
-        : undefined);
+    const groupLifetime = execGroupLifetime(options);
     const childProcess = spawnWithSandbox(
       sandboxed,
-      { bashPath, script, env: childEnv, keepNetwork },
+      { bashPath, script, env: childEnv, keepNetwork: groupLifetime.keepNetwork },
       (spawnCommand, spawnArgs, env): ChildProcessWithoutNullStreams =>
         spawn(spawnCommand, spawnArgs, {
           cwd,
@@ -558,10 +632,6 @@ export abstract class LocalBaseRuntime implements Runtime {
     );
 
     const localProcess = trackLocalChild(childProcess);
-    const groupCheck =
-      options.keepProcessGroup === true && childProcess.pid !== undefined
-        ? checkProcessGroup(childProcess.pid)
-        : undefined;
 
     // Wrap in DisposableProcess for automatic cleanup
     const disposable = new DisposableProcess(childProcess);
@@ -588,16 +658,10 @@ export abstract class LocalBaseRuntime implements Runtime {
       // which causes hangs when users spawn background processes like servers.
       // The 'exit' event fires when the main bash process exits, which is what we want.
       childProcess.on("exit", (code) => {
-        // Clean up any background processes (process group cleanup)
-        // This prevents zombie processes when scripts spawn background tasks
-        // A kept group outlives its shell (ExecOptions.keepProcessGroup).
-        if (childProcess.pid !== undefined && groupCheck === undefined) {
-          // Kill the full process tree to prevent hangs when scripts spawn background jobs.
-          //
-          // On Unix we can kill the whole group via process.kill(-pid).
-          // On Windows we must use taskkill to avoid leaking child processes.
-          killProcessTree(childProcess.pid);
-        }
+        // Clean up any background processes (process group cleanup), unless the group is kept
+        // (ExecOptions.keepProcessGroup). This prevents zombie processes when scripts spawn
+        // background tasks.
+        if (childProcess.pid !== undefined) groupLifetime.atShellExit(childProcess.pid);
 
         // Check abort first (highest priority)
         if (aborted || options.abortSignal?.aborted) {
@@ -619,8 +683,7 @@ export abstract class LocalBaseRuntime implements Runtime {
     });
 
     const duration = exitCode.then(() => performance.now() - startTime);
-    const processGroup = groupCheck && keptProcessGroup(groupCheck, exitCode);
-    void processGroup?.drained.then(() => releaseSandboxNetwork?.());
+    const group = groupLifetime.track(childProcess.pid, exitCode);
 
     // Avoid unhandled promise rejections in fire-and-forget exec() callsites.
     // Callers that await these promises will still observe the rejection.
@@ -632,18 +695,8 @@ export abstract class LocalBaseRuntime implements Runtime {
     disposable.addCleanup(() => {
       if (childProcess.pid === undefined) return;
 
-      // Kill the full process tree (see comment in exit handler). A kept group outlives its
-      // shell, whose PID another process can take after its exit: then only the group is signaled.
-      const shellExited = childProcess.exitCode !== null || childProcess.signalCode !== null;
-      if (groupCheck !== undefined && shellExited) {
-        try {
-          process.kill(-childProcess.pid, "SIGKILL");
-        } catch {
-          // The group drained.
-        }
-      } else {
-        killProcessTree(childProcess.pid);
-      }
+      // Kill the full process tree (see shellGroupLifetime).
+      groupLifetime.kill(childProcess, childProcess.pid);
 
       forceCloseStdio(childProcess);
     });
@@ -655,7 +708,7 @@ export abstract class LocalBaseRuntime implements Runtime {
     };
     options.abortSignal?.addEventListener("abort", onAbort, { once: true });
     // An abort kills a kept group until it drains, after its shell's exit too.
-    void (processGroup?.drained ?? exitCode.catch(() => undefined)).finally(() => {
+    void group.ended.finally(() => {
       options.abortSignal?.removeEventListener("abort", onAbort);
     });
 
@@ -678,7 +731,7 @@ export abstract class LocalBaseRuntime implements Runtime {
       duration,
       localProcess,
       ...sandboxDenialsField(sandboxed),
-      ...(processGroup !== undefined ? { processGroup } : {}),
+      ...group.field,
     };
   }
 

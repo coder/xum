@@ -41,11 +41,7 @@ import {
 } from "@/node/services/backgroundProcessExecutor";
 import { raceWithAbortAndTimeout } from "@/node/utils/concurrency/withTimeout";
 import { getToolEnvPath } from "@/node/services/hooks";
-import {
-  isLocalBaseRuntime,
-  type ExecOptions,
-  type ExecProcessGroup,
-} from "@/node/runtime/Runtime";
+import { isLocalBaseRuntime, type ExecOptions } from "@/node/runtime/Runtime";
 import { mergeSecretsOverXumEnv } from "@/node/runtime/runtimeScratchDir";
 import {
   combineGitNoRepoAutomationEnvs,
@@ -67,6 +63,7 @@ import {
 import { skillFileBashHint } from "./skillFileHint";
 import { BashOutputRecord, bashOutputDir, safeOutputText, saveBashOutputLog } from "./bashOutput";
 import { withResultCalls } from "./bashResultCalls";
+import { BashCallWork } from "./bashCallWork";
 import type { BackgroundProcessMonitorConfig } from "@/node/services/backgroundProcessManager";
 
 const CAT_FILE_READ_NOTICE =
@@ -520,6 +517,19 @@ function detectGrepFileDump(script: string): boolean {
 }
 
 type BashToolForegroundResult = Exclude<BashToolResult, { backgroundProcessId: string }>;
+
+/**
+ * The notice for a script that appears to read files via bash output (cat/rg/grep). Reading
+ * files via bash output is fragile (past the limits it shows none of it); file_read supports
+ * paging and avoids silent context loss. A bash-only call reads files with bash and shows past
+ * the limits (BashOutputRecord).
+ */
+function fileReadNoticeFor(script: string, bashOnlyCall: boolean): string | undefined {
+  return !bashOnlyCall &&
+    (detectCatFileRead(script) || detectRipgrepFileDump(script) || detectGrepFileDump(script))
+    ? CAT_FILE_READ_NOTICE
+    : undefined;
+}
 
 function isForegroundBashToolResult(result: BashToolResult): result is BashToolForegroundResult {
   return !("backgroundProcessId" in result);
@@ -1493,40 +1503,6 @@ function backgroundResultHead(
 }
 
 /**
- * How long a bash-only call's work gets, after its shell exits, to end and close its pipes before
- * what it left running moves to the background (ExecStream.processGroup). A helper the script
- * starts with `&` that ends at once, or a `setsid` process that leaves the group, needs a few ms.
- */
-const SHELL_EXIT_GRACE_MS = 250;
-/** How many of the processes a call left running its result lists, and the length of each. */
-const SURVIVORS_LISTED = 5;
-const SURVIVOR_COMMAND_CHARS = 100;
-
-/**
- * The first line of the result of a bash-only call whose shell exited while processes it started
- * run on in its group, and those processes.
- */
-async function survivorsHead(
-  group: ExecProcessGroup,
-  exitCode: number,
-  processId: string
-): Promise<string> {
-  const { listed, total } = await group.members(SURVIVORS_LISTED);
-  const lines = listed.map(({ pid, command }) => {
-    // One line each: a subshell's command line is its parent's, the call's whole script.
-    const line = command.replace(/\s+/g, " ");
-    return line.length > SURVIVOR_COMMAND_CHARS
-      ? `  ${pid} ${line.slice(0, SURVIVOR_COMMAND_CHARS)}…`
-      : `  ${pid} ${line}`;
-  });
-  if (total > listed.length) lines.push(`  and ${total - listed.length} more`);
-  return [
-    `Script exited with code ${exitCode}. What it started keeps running, as background process ID: ${processId}`,
-    ...lines,
-  ].join("\n");
-}
-
-/**
  * What a call moved to the background shows of the output it printed so far. A bash-only call's
  * is capped like a finished one's, its marker naming the log the output goes on in; a flat call
  * shows its last 20 lines.
@@ -1572,15 +1548,7 @@ export const createBashTool: ToolFactory = (config: ToolConfiguration) => {
       const validationError = validateScript(script);
       if (validationError) return validationError;
 
-      // Warn when the model appears to be reading files via bash output (cat/rg/grep).
-      // Reading files via bash output is fragile (past the limits it shows none of it);
-      // file_read supports paging and avoids silent context loss.
-      // A bash-only call reads files with bash and shows past the limits (BashOutputRecord).
-      const fileReadNotice =
-        !bashOnlyCall &&
-        (detectCatFileRead(script) || detectRipgrepFileDump(script) || detectGrepFileDump(script))
-          ? CAT_FILE_READ_NOTICE
-          : undefined;
+      const fileReadNotice = fileReadNoticeFor(script, bashOnlyCall);
 
       // Look up .xum/tool_env to source before script (for direnv, nvm, venv, etc.)
       // Skip for untrusted projects — tool_env is repo-controlled code
@@ -1745,7 +1713,7 @@ export const createBashTool: ToolFactory = (config: ToolConfiguration) => {
             exitWake: bashOnlyCall,
             timeoutSecs: backgroundTimeoutSecs(timeout_secs),
             // What the script starts with `&` runs on in its group; the call's work ends with it.
-            ...(bashOnlyCall ? { waitForProcessGroup: true } : {}),
+            waitForProcessGroup: bashOnlyCall,
           }
         );
 
@@ -1844,8 +1812,8 @@ ${scriptWithEnv}`;
         timeout: effectiveTimeout,
         abortSignal: wrappedAbortController.signal,
         // A bash-only call's `&` processes outlive its shell, as in a terminal, when a background
-        // record can track them (fgRegistration): see ExecStream.processGroup below.
-        ...(bashOnlyCall && fgRegistration ? { keepProcessGroup: true } : {}),
+        // record can track them (fgRegistration): see BashCallWork.
+        keepProcessGroup: bashOnlyCall && fgRegistration != null,
       });
 
       // A bash-only call moves to the background once it has run for async_after_ms. Only with a
@@ -1861,18 +1829,7 @@ ${scriptWithEnv}`;
         exitCodeResolved = true;
         return code;
       });
-      // The call's work: its shell, and for a bash-only call what the shell left running in its
-      // group. It ends with the shell's exit code once the group drained.
-      const processGroup = execStream.processGroup;
-      const workExit =
-        processGroup === undefined
-          ? execStream.exitCode
-          : execStream.exitCode.then(async (code) => {
-              await processGroup.drained;
-              return code;
-            });
-      void workExit.catch(() => undefined);
-      const workExited = () => exitCodeResolved && (processGroup?.isDrained() ?? true);
+      const work = new BashCallWork(execStream, config.clock);
 
       // Force-close stdin immediately - we don't need to send any input
       // Use abort() instead of close() for immediate, synchronous closure
@@ -2055,7 +2012,7 @@ ${scriptWithEnv}`;
         exitCodePromise,
         consumeStdout,
         consumeStderr,
-        processGroup?.drained,
+        work.exit,
       ]).then((value) => {
         foregroundCompleted = true;
         return value;
@@ -2064,31 +2021,7 @@ ${scriptWithEnv}`;
       // Attach a no-op rejection handler to prevent Node's unhandled rejection warning.
       void foregroundCompletion.catch(() => undefined);
 
-      // After a bash-only call's shell exits, its group gets SHELL_EXIT_GRACE_MS to drain and its
-      // pipes to close (the foreground completion then wins the race below). Past it the call's
-      // processes run on ("survivors"), or only a process that left the group holds a pipe open
-      // ("held").
-      const completionWithinGrace = () =>
-        raceWithAbortAndTimeout(foregroundCompletion, {
-          timeoutMs: SHELL_EXIT_GRACE_MS,
-          clock: config.clock,
-        });
-      const leftRunning =
-        processGroup === undefined
-          ? undefined
-          : exitCodePromise.then(async () => {
-              const settled = await completionWithinGrace();
-              if (settled.kind === "ok") return settled.value;
-              return processGroup.isDrained() ? ("held" as const) : ("survivors" as const);
-            });
-      // The exit code of a call whose work exited. A bash-only call stops reading its pipes
-      // SHELL_EXIT_GRACE_MS after that, as for "held".
-      const finishedExitCode = async (): Promise<number> => {
-        if (processGroup !== undefined && (await completionWithinGrace()).kind === "timeout") {
-          closeOutput();
-        }
-        return (await foregroundCompletion)[0];
-      };
+      work.closeOutputAfterExit(Promise.all([consumeStdout, consumeStderr]), closeOutput);
 
       // If the user clicks "Background" right as the process is exiting, we can end up
       // racing the background request against stream draining. In that case, prefer the
@@ -2104,13 +2037,11 @@ ${scriptWithEnv}`;
         const result = await Promise.race([
           foregroundCompletion,
           backgroundPromise.then(() => "backgrounded" as const),
-          ...(leftRunning !== undefined ? [leftRunning] : []),
+          ...work.outlivesShell(),
         ]);
 
         const shouldBackground =
-          result === "backgrounded" ||
-          result === "survivors" ||
-          (backgroundedRef.current && !foregroundCompleted);
+          result === "backgrounded" || (backgroundedRef.current && !foregroundCompleted);
 
         // If the process already exited, drain the foreground streams for reliable output
         // instead of backgrounding based on timing.
@@ -2146,9 +2077,9 @@ ${scriptWithEnv}`;
               : null;
           await using claimLock = claim?.success ? claim : null;
           const didExit =
-            workExited() ||
+            work.exited() ||
             (await Promise.race([
-              workExit.then(() => true).catch(() => true),
+              work.exit.then(() => true).catch(() => true),
               new Promise<boolean>((resolve) =>
                 clockOf(config).setTimer(() => resolve(false), BACKGROUND_EXIT_GRACE_MS)
               ),
@@ -2161,7 +2092,8 @@ ${scriptWithEnv}`;
             await claimLock?.[Symbol.asyncDispose]();
             // Nor is the command migrating any more; cleanup() must not wait for the drain.
             migration?.[Symbol.dispose]();
-            exitCode = await finishedExitCode();
+            const completed = await foregroundCompletion;
+            exitCode = completed[0];
           } else {
             // Detach from abort signal as early as possible - process should continue running
             // even when the stream ends and fires abort.
@@ -2194,7 +2126,7 @@ ${scriptWithEnv}`;
                 : claim?.success === false
                   ? claim.error
                   : "background process manager unavailable";
-            let failedMigrationExit = workExit;
+            let failedMigrationExit = work.exit;
             if (config.backgroundProcessManager && config.workspaceId && claimLock) {
               const processId = claimLock.processId;
 
@@ -2206,7 +2138,7 @@ ${scriptWithEnv}`;
                 stdin: execStream.stdin,
                 // The record exits with the call's work (for bash-only, when its group drained),
                 // and its Terminate kills that work and joins its end.
-                exitCode: workExit,
+                exitCode: work.exit,
                 duration: execStream.duration,
                 localProcess: execStream.localProcess,
               };
@@ -2255,11 +2187,7 @@ ${scriptWithEnv}`;
                   execStream.localProcess?.pid,
                   migrateResult.outputDir
                 );
-                // A shell that already exited left processes running in its group.
-                const head =
-                  exitCodeResolved && processGroup !== undefined
-                    ? await survivorsHead(processGroup, await execStream.exitCode, processId)
-                    : `Process sent to background with ID: ${processId}`;
+                const head = await work.backgroundHead(processId);
                 return withResult({
                   success: true,
                   output: `${backgroundResultHead(head, exitWake, config)}\n\n${outputSoFar({ bashOnlyCall, lines, record }, backgroundFields.log_path)}`,
@@ -2319,9 +2247,6 @@ ${scriptWithEnv}`;
               wall_duration_ms,
             });
           }
-        } else if (result === "held") {
-          closeOutput();
-          exitCode = (await foregroundCompletion)[0];
         } else {
           // Normal completion - extract exit code
           exitCode = result[0];

@@ -127,7 +127,7 @@ export class ProcessGroupCheck {
 
   constructor(
     readonly pgid: number,
-    private readonly clock: HostClock
+    private readonly clock: HostClock = nodeClock
   ) {}
 
   /**
@@ -152,12 +152,17 @@ export class ProcessGroupCheck {
   }
 }
 
-/** A check of group `pgid`, or undefined on Windows, which has no process groups to signal. */
+/** Whether this platform has process groups to signal: Windows has none. */
+export function hasProcessGroups(): boolean {
+  return process.platform !== "win32";
+}
+
+/** A check of group `pgid`, or undefined where there are no process groups. */
 export function checkProcessGroup(
   pgid: number,
   clock: HostClock = nodeClock
 ): ProcessGroupCheck | undefined {
-  return process.platform === "win32" ? undefined : new ProcessGroupCheck(pgid, clock);
+  return hasProcessGroups() ? new ProcessGroupCheck(pgid, clock) : undefined;
 }
 
 export interface ProcessGroupDrain {
