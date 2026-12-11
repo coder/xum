@@ -6,6 +6,7 @@ import { TooltipProvider } from "@radix-ui/react-tooltip";
 import { BackgroundBashProvider } from "@/browser/contexts/BackgroundBashContext";
 import { BASH_DEFAULT_TIMEOUT_SECS } from "@/common/constants/toolLimits";
 import type { BashToolResult } from "@/common/types/tools";
+import { createDisplayOnlyFilePart } from "@/common/utils/attachments/displayOnlyFileParts";
 import { BashToolCall, StoredBashToolCall } from "./BashToolCall";
 
 let windowInstance: GlobalWindow | null = null;
@@ -174,4 +175,48 @@ describe("BashToolCall", () => {
     const view = renderExpanded({ type: "json", value: { error: "Blocked by hook: wrapped" } });
     expect(view.getByText("Blocked by hook: wrapped")).toBeDefined();
   });
+});
+
+// Bash-only: `xum tool attach_file` reports the file shown to the user, and the bash card is the
+// only place it can show.
+test("a bash card shows the file its bridged attach_file call showed the user", () => {
+  const markdown = "# Release Notes\n\n- Added a preview.\n";
+  const view = render(
+    <TooltipProvider>
+      <BackgroundBashProvider workspaceId="ws-test">
+        <BashToolCall
+          workspaceId="ws-test"
+          toolCallId="call-attach"
+          args={{
+            script: "xum tool attach_file --path notes.md",
+            run_in_background: false,
+            display_name: "Attach",
+          }}
+          result={{ success: true, output: "", exitCode: 0, wall_duration_ms: 3 }}
+          status="completed"
+          nestedCalls={[
+            {
+              toolCallId: "xumtool-attach",
+              toolName: "attach_file",
+              input: { path: "notes.md" },
+              state: "output-available",
+              output: {
+                type: "content",
+                value: [
+                  { type: "text", text: "[File shown to user: notes.md]" },
+                  createDisplayOnlyFilePart({
+                    data: Buffer.from(markdown).toString("base64"),
+                    mediaType: "text/markdown",
+                    filename: "notes.md",
+                    size: Buffer.byteLength(markdown),
+                  }),
+                ],
+              },
+            },
+          ]}
+        />
+      </BackgroundBashProvider>
+    </TooltipProvider>
+  );
+  expect(view.getByText(/Release Notes/)).toBeTruthy();
 });
