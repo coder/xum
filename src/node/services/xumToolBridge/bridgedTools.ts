@@ -51,12 +51,14 @@ const NOT_BRIDGED: ReadonlySet<string> = new Set([
   "task",
   "workflow_run",
   // What these do reaches the user or the next request only through the call's transcript row
-  // (the question card, the todo and review panels, a browser notification, an attachment, a
-  // sub-agent's report, a context rollover). A bridged call has no row until the side log lands.
+  // (the question card, the todo and review panels, a browser notification, a timeline event's
+  // link into the transcript, an attachment, a sub-agent's report, a context rollover). A bridged
+  // call has no row until the side log lands.
   "ask_user_question",
   "todo_write",
   "review_pane_update",
   "notify",
+  "timeline_event",
   "attach_file",
   "agent_report",
   "new_context",
