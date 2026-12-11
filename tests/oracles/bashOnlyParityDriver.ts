@@ -201,6 +201,8 @@ export interface ConsumerState {
   newContextRequested: boolean;
   /** The media parts each model request carried, per request of the session. */
   requestMedia: string[][];
+  /** The media groups the stored results hold for the next request, per assistant message. */
+  storedMedia: string[][][];
   /** The report TaskService reads from the session's last assistant message. */
   agentReport: unknown;
   /** Each task call's line in the live transcript while its child ran, by task id. */
@@ -1158,6 +1160,7 @@ async function readConsumers(
     ),
     newContextRequested: hasUnconsumedNewContextRequest(messages),
     requestMedia: [...session.requestMedia],
+    storedMedia: storedMediaOf(messages),
     agentReport: await agentReportOf(messages, bridged),
     whileRunning: { ...session.whileRunning },
     createdTasks: plannedTaskIds(plan).filter((taskId) =>
@@ -1173,6 +1176,48 @@ async function readConsumers(
     goalActions: [...session.goalActions],
     notifications: [...session.notifications],
   };
+}
+
+/**
+ * Each assistant message's stored media groups (ConsumerState.storedMedia), as
+ * `mediaType:name:length`: a group per step that stores media for the next request. Flat: the
+ * media of the attach_file results after the step's bash call; bash-only: a bash result's
+ * attachments, a group wherever the result has the field.
+ */
+function storedMediaOf(messages: readonly MuxMessage[]): string[][][] {
+  const describe = (entry: unknown) => {
+    const media = entry as { mediaType?: unknown; filename?: unknown; data?: unknown } | null;
+    return media === null || typeof media !== "object"
+      ? String(media)
+      : `${String(media.mediaType)}:${String(media.filename)}:${String(media.data).length}`;
+  };
+  const groupsOf = (message: MuxMessage): string[][] => {
+    const groups: string[][] = [];
+    let flatGroup: string[] = [];
+    const closeFlatGroup = () => {
+      if (flatGroup.length > 0) groups.push(flatGroup);
+      flatGroup = [];
+    };
+    for (const part of message.parts) {
+      if (part.type !== "dynamic-tool" || part.state !== "output-available") continue;
+      const output = part.output as { value?: unknown; attachments?: unknown } | null;
+      if (part.toolName === "bash") {
+        closeFlatGroup();
+        if (Array.isArray(output?.attachments)) {
+          groups.push((output.attachments as unknown[]).map(describe));
+        }
+      } else if (part.toolName === "attach_file" && Array.isArray(output?.value)) {
+        flatGroup.push(
+          ...(output.value as unknown[])
+            .filter((entry) => (entry as { type?: unknown } | null)?.type === "media")
+            .map(describe)
+        );
+      }
+    }
+    closeFlatGroup();
+    return groups;
+  };
+  return messages.filter((message) => message.role === "assistant").map(groupsOf);
 }
 
 /** A value with the session's own temp root and workspace named, as each run has its own. */
