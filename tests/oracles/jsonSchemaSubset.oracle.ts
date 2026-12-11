@@ -360,6 +360,7 @@ const ALL_OF_EXTRAS = [
   "nothing more",
   "the first property again, as true",
   "an optional property n that is false",
+  "a property p that only the branch declares and the object requires",
 ] as const;
 
 interface PropSpec {
@@ -566,6 +567,10 @@ function objectSchemaOf(spec: ObjectSpec): JsonObject {
     if (extra === "the first property again, as true" && props.length > 0)
       declared[NAMES[props[0].name]] = true;
     if (extra === "an optional property n that is false") declared.n = false;
+    if (extra === "a property p that only the branch declares and the object requires") {
+      declared.p = { type: "string" };
+      schema.required = [...(Array.isArray(schema.required) ? schema.required : []), "p"];
+    }
     schema.allOf = [{ required: ["m"], properties: declared }];
   }
   if (spec.minProperties) schema.minProperties = 1;
@@ -833,26 +838,35 @@ const asWritten = (branch: Json): Json => branch;
 
 /**
  * What the workflow host owes for a value the model sent. `view` is how the reader sees a
- * composition's branch: as the host's Ajv does, unless the caller says otherwise.
+ * composition's branch: as the host's Ajv does, unless the caller says otherwise. `inherited`
+ * names what the object an allOf branch constrains requires: a null sent there is kept.
  */
-function lowerWorkflow(schema: Json, value: Json, view: (branch: Json) => Json = hostView): Json {
+function lowerWorkflow(
+  schema: Json,
+  value: Json,
+  view: (branch: Json) => Json = hostView,
+  inherited: ReadonlySet<string> = new Set()
+): Json {
   if (!isRecord(schema)) return value;
   let lowered = value;
   const object = isRecord(value) ? workflowObject(schema) : undefined;
+  const required = new Set([...requiredNames(schema), ...inherited]);
   if (object !== undefined && isRecord(value))
     lowered = objectOf(
       Object.entries(value).flatMap(([name, inner]): [string, Json][] => {
         const propSchema = object.properties.get(name);
         if (propSchema === undefined) return [[name, inner]];
-        if (inner === null && !object.required.has(name) && !acceptsNull(propSchema)) return [];
+        if (inner === null && !required.has(name) && !acceptsNull(propSchema)) return [];
         return [[name, lowerWorkflow(propSchema, inner, view)]];
       })
     );
   else if (Array.isArray(value) && schema.items !== undefined)
     lowered = mapItems(schema.items, value, (items, item) => lowerWorkflow(items, item, view));
-  // Each allOf branch applies to the same value, so its items and compositions lower it too.
+  // Each allOf branch applies to the same value, so its items and compositions lower it too. A
+  // null on a name the object requires is sent on a required property, which the host reports
+  // as sent, not as missing (DECIDED_0812).
   if (Array.isArray(schema.allOf))
-    for (const part of schema.allOf) lowered = lowerWorkflow(part, lowered, view);
+    for (const part of schema.allOf) lowered = lowerWorkflow(part, lowered, view, required);
   // A value inside a composition is matched to the first branch that validates, as the reader
   // sees the branch: the host, without a property named __proto__.
   for (const branch of branchesOf(schema)) {
@@ -4525,6 +4539,22 @@ const HOST_VALUES: readonly {
       { b: [{ id: null }], m: "a" },
       { kind: { a: null, x: "s" }, m: "a" },
       { b: [{ id: "z" }], c: [{ id: null }], m: 3 },
+    ],
+  },
+  {
+    // Only the allOf branch declares p, and the object requires it: the null sent there is
+    // reported as sent (a type error), not as a missing property.
+    name: "a null on a name the object requires and only its allOf branch declares",
+    enters: [],
+    root: object([optional("a", leaf("string"))], {
+      allOf: true,
+      allOfExtra: ALL_OF_EXTRAS.indexOf(
+        "a property p that only the branch declares and the object requires"
+      ),
+    }),
+    values: [
+      { m: "s", p: null },
+      { a: "s", m: "s", p: null },
     ],
   },
 ];
