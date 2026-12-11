@@ -61,17 +61,23 @@ async function holdBridgedAnswer(
   taskId: string
 ): Promise<{ hold: ReturnType<TaskService["holdNextAgentReport"]>; liveTurn: OwnedTurn | null }> {
   const hold = taskService.holdNextAgentReport(taskId, workspaceId);
-  const execution = await taskService
-    .getDescendantAgentTaskExecutionSnapshot(workspaceId, taskId)
-    .catch((error: unknown) => {
-      hold.release();
-      throw error;
-    });
-  const liveTurn =
-    execution != null && isActiveWorkspaceTurnTaskStatus(execution.record.status)
-      ? { ownerWorkspaceId: execution.ownerWorkspaceId, handleId: execution.record.handleId }
-      : null;
+  const liveTurn = await liveTurnOf(taskService, workspaceId, taskId).catch((error: unknown) => {
+    hold.release();
+    throw error;
+  });
   return { hold, liveTurn };
+}
+
+/** The workspace turn a reactivated child runs now, by its owner; null when it runs none. */
+async function liveTurnOf(
+  taskService: TaskService,
+  workspaceId: string,
+  taskId: string
+): Promise<OwnedTurn | null> {
+  const execution = await taskService.getDescendantAgentTaskExecutionSnapshot(workspaceId, taskId);
+  return execution != null && isActiveWorkspaceTurnTaskStatus(execution.record.status)
+    ? { ownerWorkspaceId: execution.ownerWorkspaceId, handleId: execution.record.handleId }
+    : null;
 }
 
 /** A bridged wait on a child's workspace turn; consumeWake records the turn's wake as delivered. */
@@ -177,20 +183,36 @@ async function sendBridged(params: {
     held.hold.release();
     return { kind: "sent", result };
   }
-  const { executionTaskId } = result.data;
   const value = await waitForBridgedAnswer({
     bridged: params.bridged,
     config,
     workspaceId,
     taskId,
-    turn:
-      executionTaskId != null
-        ? { ownerWorkspaceId: workspaceId, handleId: executionTaskId }
-        : held.liveTurn,
+    turn: await answeringTurn(taskService, workspaceId, taskId, {
+      executionTaskId: result.data.executionTaskId,
+      before: held.liveTurn,
+    }),
     hold: held.hold,
     abortSignal: params.abortSignal,
   });
   return { kind: "answered", value };
+}
+
+/**
+ * The turn that answers a send to a reported child: the one the send started, else the one the
+ * child ran before the send, else the one it runs after it. Another send can reactivate the
+ * child between this send's snapshot and its send, which then joins that turn and names none.
+ */
+async function answeringTurn(
+  taskService: TaskService,
+  workspaceId: string,
+  taskId: string,
+  seen: { executionTaskId: string | undefined; before: OwnedTurn | null }
+): Promise<OwnedTurn | null> {
+  if (seen.executionTaskId != null) {
+    return { ownerWorkspaceId: workspaceId, handleId: seen.executionTaskId };
+  }
+  return seen.before ?? (await liveTurnOf(taskService, workspaceId, taskId));
 }
 
 /** The tool result of a send the service refused. */

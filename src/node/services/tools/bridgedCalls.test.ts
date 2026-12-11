@@ -308,6 +308,8 @@ describe("bridged task_send_message", () => {
     descendant: boolean;
     delivery?: { delivery: "accepted" } | { delivery: "reactivated"; executionTaskId: string };
     liveTurn?: { ownerWorkspaceId: string; handleId: string };
+    /** The turn the child runs once the send went out, when it differs from the one before. */
+    liveTurnAfterSend?: { ownerWorkspaceId: string; handleId: string };
     /** The relation the send found, when it differs from the one checked before it. */
     relation?: "target_ancestor";
     sendThrows?: boolean;
@@ -349,8 +351,9 @@ describe("bridged task_send_message", () => {
       isDescendantAgentTask: () => Promise.resolve(params.descendant),
       holdNextAgentReport,
       getDescendantAgentTaskExecutionSnapshot: () => {
+        const sent = order.includes("send");
         order.push("snapshot");
-        const live = params.liveTurn;
+        const live = sent ? (params.liveTurnAfterSend ?? params.liveTurn) : params.liveTurn;
         return Promise.resolve(
           live != null
             ? {
@@ -404,7 +407,8 @@ describe("bridged task_send_message", () => {
       taskId: "child-1",
       reportMarkdown: "next report",
     });
-    expect(order).toEqual(["hold", "snapshot", "send"]);
+    // The hold comes before the send; a snapshot after it finds no turn to wait on.
+    expect(order).toEqual(["hold", "snapshot", "send", "snapshot"]);
     expect(started).toEqual([{ kind: "tasks", taskIds: ["child-1"] }]);
     expect(waitForWorkspaceTurn).not.toHaveBeenCalled();
   });
@@ -465,6 +469,22 @@ describe("bridged task_send_message", () => {
     turn.resolve({ reportMarkdown: "TWO" });
 
     expect(await call).toEqual({ status: "reported", taskId: "child-1", reportMarkdown: "TWO" });
+  });
+
+  // Another send reactivated the child between this send's snapshot and its send, which then
+  // joined that turn: the turn found after the send answers.
+  it("into a turn another send started meanwhile, returns that turn's result", async () => {
+    const { tool, turn, waitForWorkspaceTurn } = setup({
+      descendant: true,
+      liveTurnAfterSend: { ownerWorkspaceId: "parent", handleId: "wst_other" },
+    });
+    const { options } = bridgedOptions();
+
+    const call = tool.execute({ task_id: "child-1", message: "go on" }, options);
+    turn.resolve({ reportMarkdown: "THREE" });
+
+    expect(await call).toEqual({ status: "reported", taskId: "child-1", reportMarkdown: "THREE" });
+    expect(waitForWorkspaceTurn.mock.calls[0]?.[0]).toBe("wst_other");
   });
 
   it("into a turn the descendant already runs, returns that turn's result", async () => {
