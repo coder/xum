@@ -82,8 +82,9 @@ describe("historySequence floor", () => {
     ["not JSON", "{oops"],
     ["a negative floor", JSON.stringify({ next: -5 })],
     ["a fractional floor", JSON.stringify({ next: 1.5 })],
-    // Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-05: only safe integers count.
-    ["an unsafe floor", JSON.stringify({ next: 2 ** 53 })],
+    // Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-05: only safe integers count, and
+    // (2026-12-11) a next of exactly 2^53, below.
+    ["an unsafe floor past 2^53", JSON.stringify({ next: 2 ** 53 + 2 })],
     ["a huge floor", JSON.stringify({ next: 1e300 })],
     ["a missing field", JSON.stringify({})],
     ["an oversized file", JSON.stringify({ next: 1, pad: "x".repeat(1024) })],
@@ -99,6 +100,59 @@ describe("historySequence floor", () => {
       expect(await nextSequence(restart())).toBe(4);
     }
   );
+
+  // Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-11 (Option B): a floor whose next is
+  // exactly 2^53 means every safe sequence is taken. Removing the row at Number.MAX_SAFE_INTEGER
+  // writes that floor, so a restarted service refuses what the live one refuses.
+  describe("the floor at 2^53", () => {
+    const MAX = Number.MAX_SAFE_INTEGER;
+    const append = (service: HistoryService, historySequence?: number) =>
+      service.appendToHistory(
+        ws,
+        createMuxMessage(`m-${Math.random()}`, "user", "m", {
+          ...(historySequence === undefined ? {} : { historySequence }),
+        })
+      );
+    /** Both appends are refused: one with no sequence, and one at Number.MAX_SAFE_INTEGER. */
+    async function expectEveryAppendRefused(service: HistoryService): Promise<void> {
+      expect((await append(service)).success).toBe(false);
+      expect((await append(service, MAX)).success).toBe(false);
+    }
+
+    test.each([
+      ["deleteMessages", (service: HistoryService) => service.deleteMessages(ws, ["max"])],
+      [
+        "truncateAfterMessage",
+        (service: HistoryService) => service.truncateAfterMessage(ws, "max"),
+      ],
+      ["truncateHistory", (service: HistoryService) => service.truncateHistory(ws, 1.0)],
+    ])(
+      "%s removes the row at Number.MAX_SAFE_INTEGER, and live and restarted services refuse it",
+      async (_, remove) => {
+        await seed();
+        const max = createMuxMessage("max", "assistant", "max", { historySequence: MAX });
+        expect((await store.historyService.appendToHistory(ws, max)).success).toBe(true);
+        expect((await remove(store.historyService)).success).toBe(true);
+        await expectEveryAppendRefused(store.historyService);
+        await expectEveryAppendRefused(restart());
+      }
+    );
+
+    test("a floor file of exactly 2^53 takes every safe sequence, and a removal keeps it", async () => {
+      await seed();
+      await fs.writeFile(floorPath(), JSON.stringify({ next: 2 ** 53 }));
+      await expectEveryAppendRefused(restart());
+      expect((await restart().truncateHistory(ws, 1.0)).success).toBe(true);
+      await expectEveryAppendRefused(restart());
+    });
+
+    test("a floor of Number.MAX_SAFE_INTEGER still leaves that one sequence", async () => {
+      await seed();
+      await fs.writeFile(floorPath(), JSON.stringify({ next: MAX }));
+      expect(await nextSequence(restart())).toBe(MAX);
+      await expectEveryAppendRefused(restart());
+    });
+  });
 
   // Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-05: allocation counts only safe
   // non-negative sequences, so a row holding 1e300 (where n + 1 === n) never repeats one.
