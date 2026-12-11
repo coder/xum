@@ -2198,7 +2198,7 @@ describe("AIService.streamMessage compaction boundary slicing", () => {
     resolved.data.effectiveAgentId = row.agentId;
     resolved.data.agentIsPlanLike = row.planLike;
     resolved.data.agentInheritanceChain = [
-      { id: row.agentId, scope: "built-in", tools: { add: row.adds } },
+      { id: row.agentId, scope: "built-in", tools: { add: [...row.adds] } },
       ...resolved.data.agentInheritanceChain,
     ];
     spyOn(agentResolution, "resolveAgentForStream").mockResolvedValue(resolved);
