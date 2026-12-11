@@ -19,6 +19,7 @@ import {
   sliceMessagesForProviderFromLatestContextBoundary,
 } from "@/common/utils/messages/compactionBoundary";
 import { isManualHistoryReset } from "@/common/utils/messages/contextWindows";
+import { bashResultRequestsNewContext } from "@/common/utils/tools/bridgeCalls";
 import { extractLoadedSkillSnapshotsFromMessages } from "./agentSkills/loadedSkillSnapshots";
 import {
   createAgentSkillSnapshotMessageId,
@@ -157,9 +158,10 @@ export function currentContextWindowId(messages: MuxMessage[]): string {
 
 /**
  * Durable model-requested rollover receipt: the window's last assistant row completed (not an
- * interrupted partial) and carries a successful `new_context` result. Rows behind a boundary
- * are outside `messages`, so a consumed request never matches again; a manual reset likewise
- * supersedes it, and an interrupt (partial) cancels it.
+ * interrupted partial) and carries a successful `new_context` result, or a bash result whose own
+ * `xum tool new_context` call succeeded (bash-only). Rows behind a boundary are outside
+ * `messages`, so a consumed request never matches again; a manual reset likewise supersedes it,
+ * and an interrupt (partial) cancels it.
  */
 export function hasUnconsumedNewContextRequest(messages: MuxMessage[]): boolean {
   const last = messages.findLast((row) => row.role === "assistant");
@@ -167,11 +169,13 @@ export function hasUnconsumedNewContextRequest(messages: MuxMessage[]): boolean 
   return last.parts.some(
     (part) =>
       part.type === "dynamic-tool" &&
-      part.toolName === "new_context" &&
       part.state === "output-available" &&
-      typeof part.output === "object" &&
-      part.output !== null &&
-      (part.output as { success?: unknown }).success === true
+      (part.toolName === "bash"
+        ? bashResultRequestsNewContext(part.output)
+        : part.toolName === "new_context" &&
+          typeof part.output === "object" &&
+          part.output !== null &&
+          (part.output as { success?: unknown }).success === true)
   );
 }
 

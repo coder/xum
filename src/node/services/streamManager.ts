@@ -1,4 +1,5 @@
 import { estimateToolResultSize } from "@/common/utils/compaction/contextBudget";
+import { bashResultRequestsNewContext } from "@/common/utils/tools/bridgeCalls";
 import { ContextBudgetBlockedError } from "./contextBudgetError";
 import {
   createContextBudgetAnchor,
@@ -148,6 +149,7 @@ type StopWhenRequest = Pick<
   | "system"
   | "messages"
   | "toolSearchState"
+  | "bridgedTools"
 >;
 
 type StopConditionOptions = Parameters<ReturnType<typeof stepCountIs>>[0];
@@ -210,6 +212,15 @@ function prefixSwapToolNames(request: Pick<StreamRequestConfig, "tools" | "toolS
       computeLoadedToolNames(request.toolSearchState)?.sort() ?? Object.keys(tools),
     ...(deferLoadingToolNames.length > 0 ? { deferLoadingToolNames } : {}),
   };
+}
+
+/**
+ * A tool result that asks for a new context window: a successful new_context call, or a bash call
+ * whose own `xum tool new_context` call succeeded while it ran in the foreground (bash-only).
+ */
+function requestsNewContext(result: { toolName: string; output: unknown }): boolean {
+  if (result.toolName === "bash") return bashResultRequestsNewContext(result.output);
+  return result.toolName === "new_context" && isSuccessfulToolOutput(result.output);
 }
 
 /**
@@ -1007,11 +1018,10 @@ export class StreamManager {
       ...size,
       toolResultTokens,
       ...(nextRequestTokens != null ? { nextRequestTokens } : {}),
-      sessionHistoryAvailable: request.tools?.session_history != null,
-      newContextAvailable: request.tools?.new_context != null,
-      newContextRequested: step.toolResults.some(
-        (result) => result.toolName === "new_context" && isSuccessfulToolOutput(result.output)
-      ),
+      // Bash-only: the model calls bash alone, and `xum tool` serves the turn's other tools.
+      sessionHistoryAvailable: (request.bridgedTools ?? request.tools)?.session_history != null,
+      newContextAvailable: (request.bridgedTools ?? request.tools)?.new_context != null,
+      newContextRequested: step.toolResults.some(requestsNewContext),
     });
     return applyContextBudgetDecision(request, outcome);
   }

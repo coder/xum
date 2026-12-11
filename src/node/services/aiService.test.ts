@@ -2012,6 +2012,10 @@ describe("AIService.streamMessage compaction boundary slicing", () => {
         on ? ["bash"] : ["bash", "file_read"]
       );
       expect(stream?.initialMetadata?.toolMode).toBe(on ? "bashOnly" : undefined);
+      // What the turn can call, for its settled-step budget (session_history, new_context).
+      expect(stream?.bridgedTools && Object.keys(stream.bridgedTools).sort()).toEqual(
+        on ? ["bash", "file_read"] : undefined
+      );
       if (on) {
         expect(turns[0].workspaceId).toBe(metadata.id);
         expect(turns[0].messageId).toBe(toolConfig?.hookTurn?.turnId ?? "");

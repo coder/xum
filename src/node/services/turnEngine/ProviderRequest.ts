@@ -82,6 +82,7 @@ export interface StreamRequestOptions {
   contextBudgetLimit?: number;
   contextBudgetTurnAnchor?: TurnBudgetAnchor;
   toolSearchState?: ToolSearchStreamState;
+  bridgedTools?: Record<string, Tool>;
   thinkingOverrideState?: ActiveTurnThinkingOverride;
   rebuildProviderOptionsForThinkingLevel?: RebuildProviderOptionsForThinkingLevel;
   forcedFirstStepToolNames?: string[];
@@ -325,6 +326,7 @@ export class ProviderRequest {
       contextBudgetLimit,
       contextBudgetTurnAnchor,
       toolSearchState,
+      bridgedTools,
       onToolExecutionStart,
       thinkingOverrideState,
       rebuildProviderOptionsForThinkingLevel,
@@ -385,6 +387,7 @@ export class ProviderRequest {
       contextBudgetTurnAnchor,
       toolPolicy,
       toolSearchState,
+      bridgedTools,
       thinkingOverrideState,
       forcedFirstStepToolNames,
       rebuildProviderOptionsForThinkingLevel,

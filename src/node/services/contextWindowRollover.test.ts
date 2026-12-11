@@ -491,4 +491,26 @@ describe("model-requested rollover receipts", () => {
     ).toBe(false);
     expect(hasUnconsumedNewContextRequest([user])).toBe(false);
   });
+
+  // Bash-only: the bash call's own `xum tool new_context` call (bashResultCalls.ts).
+  test("a bash result that carries its new_context request is a receipt too", () => {
+    const bash = (output: unknown, metadata?: Record<string, unknown>) =>
+      createMuxMessage("assistant", "assistant", "", metadata, [
+        {
+          type: "dynamic-tool",
+          toolCallId: "bash-1",
+          toolName: "bash",
+          state: "output-available",
+          input: { command: "xum tool new_context", description: "roll over" },
+          output,
+        },
+      ]);
+    const ran = { success: true, output: "", exitCode: 0, wall_duration_ms: 1 };
+    const requested = { ...ran, ui_only: { new_context: { requested: true } } };
+    expect(hasUnconsumedNewContextRequest([user, bash(requested)])).toBe(true);
+    expect(hasUnconsumedNewContextRequest([user, bash(requested, { partial: true })])).toBe(false);
+    expect(hasUnconsumedNewContextRequest([user, bash({ ...ran, output: "new_context" })])).toBe(
+      false
+    );
+  });
 });
