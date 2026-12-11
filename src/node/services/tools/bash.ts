@@ -1370,7 +1370,7 @@ interface BashBridgeExec {
   env: Readonly<Record<string, string>>;
   /** Puts the `xum` shim first on PATH. It runs after tool_env, which may rewrite PATH. */
   pathPrelude: string;
-  execOptions: Pick<ExecOptions, "unsetHostEnv">;
+  execOptions: Pick<ExecOptions, "unsetHostEnv" | "sandboxReadPaths">;
   /** The call's command now runs as this background process (banner Terminate revokes it). */
   bindProcess: (processId: string) => void;
 }
