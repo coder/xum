@@ -1,14 +1,17 @@
 import { useContext, useEffect, useState } from "react";
 
 import { APIContext } from "@/browser/contexts/API";
+import { followConfigValue } from "@/browser/features/Settings/Sections/followConfigValue";
 import { loadGoalDefaults } from "@/browser/utils/goals/resolveGoalSetIntent";
+import { isAbortError } from "@/browser/utils/isAbortError";
 import { DEFAULT_GOAL_DEFAULTS, type GoalDefaults } from "@/constants/goals";
 
 /**
  * React hook for the in-tab "Set goal" / queue forms that need to pre-fill
  * their inputs with the workspace's effective goal defaults (global config
- * + per-workspace override merged). Encapsulates the load + a `reload()`
- * callback so the "Change defaults" modal can prompt the form to re-read.
+ * + per-workspace override merged). Both live in the config, so the hook
+ * re-reads them after every config change, including one another client made.
+ * `reload()` lets the "Change defaults" modal prompt a re-read as well.
  *
  * Always returns a value: while the API call is in flight the hook serves
  * the canonical `DEFAULT_GOAL_DEFAULTS` so callers never have to handle a
@@ -38,25 +41,24 @@ export function useGoalDefaults(workspaceId?: string): UseGoalDefaultsResult {
 
   useEffect(() => {
     if (!api) return;
-    let cancelled = false;
+    const controller = new AbortController();
     setIsLoading(true);
-    void loadGoalDefaults(api, workspaceId)
-      .then((next) => {
-        if (cancelled) return;
+    // `loadGoalDefaults` falls back to the canonical defaults on a failed read, so only the
+    // change stream can fail here (a lost connection, or an API double without it): the last
+    // loaded defaults stay shown.
+    followConfigValue(
+      api,
+      controller.signal,
+      (client) => loadGoalDefaults(client, workspaceId),
+      (next) => {
         setDefaults(next);
         setIsLoading(false);
-      })
-      .catch(() => {
-        if (cancelled) return;
-        // `loadGoalDefaults` already swallows errors and falls back to the
-        // canonical defaults, but be defensive about state cleanup in case
-        // a different rejection path lands here.
-        setDefaults({ ...DEFAULT_GOAL_DEFAULTS });
-        setIsLoading(false);
-      });
-    return () => {
-      cancelled = true;
-    };
+      }
+    ).catch((error: unknown) => {
+      if (controller.signal.aborted || isAbortError(error)) return;
+      setIsLoading(false);
+    });
+    return () => controller.abort();
   }, [api, workspaceId, reloadKey]);
 
   const reload = () => setReloadKey((key) => key + 1);

@@ -134,6 +134,23 @@ export function subscribeMcpAppEntrypointChanges(
   });
 }
 
+/** Ticks when the workspace's goal board or goal history is written. */
+export function subscribeGoalBoardChanges(
+  context: ORPCContext,
+  workspaceId: string,
+  signal?: AbortSignal
+): AsyncGenerator<undefined> {
+  return runtimeSubscription<undefined>(context, {
+    signal,
+    // A tick only asks for a re-read: one pending tick covers any number of changes.
+    buffer: "latest",
+    subscribe: (emit) =>
+      context.workspaceGoalService.onBoardChanged((changed) => {
+        if (changed === workspaceId) emit.push(undefined);
+      }),
+  });
+}
+
 export function subscribeConfigChanges(
   context: ORPCContext,
   signal?: AbortSignal

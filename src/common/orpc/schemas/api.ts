@@ -2793,6 +2793,11 @@ export const workspace = {
     input: GoalBoardGetInputSchema,
     output: GoalBoardSnapshotSchema,
   },
+  /** Ticks after a write to the workspace's goal board or goal history, from any client. */
+  onGoalBoardChanged: {
+    input: GoalBoardGetInputSchema,
+    output: eventIterator(z.void()),
+  },
   addUpcomingGoal: {
     input: GoalBoardAddUpcomingInputSchema,
     output: GoalRecordV1Schema,

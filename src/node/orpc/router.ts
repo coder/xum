@@ -142,6 +142,7 @@ import {
   subscribeDevTools,
   subscribeReviewState,
   subscribeDrafts,
+  subscribeGoalBoardChanges,
   subscribeLogs,
   subscribeBackgroundBashes,
   subscribeMemoryChanges,
@@ -2530,6 +2531,12 @@ export const router = (authToken?: string) => {
         .input(schemas.workspace.getGoalBoard.input)
         .output(schemas.workspace.getGoalBoard.output)
         .handler(({ context, input }) => getWorkspaceGoalBoard(context, input.workspaceId)),
+      onGoalBoardChanged: t
+        .input(schemas.workspace.onGoalBoardChanged.input)
+        .output(schemas.workspace.onGoalBoardChanged.output)
+        .handler(({ context, input, signal }) =>
+          subscribeGoalBoardChanges(context, input.workspaceId, signal)
+        ),
       addUpcomingGoal: t
         .input(schemas.workspace.addUpcomingGoal.input)
         .output(schemas.workspace.addUpcomingGoal.output)

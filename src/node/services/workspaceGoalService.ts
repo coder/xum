@@ -814,6 +814,7 @@ export class WorkspaceGoalService {
   private readonly lastObservedGoalKey = new Map<string, string>();
 
   private onActivityChange?: (workspaceId: string, snapshot: WorkspaceActivitySnapshot) => void;
+  private readonly boardChangedListeners = new Set<(workspaceId: string) => void>();
 
   /**
    * Injected callback that interrupts the active stream for a workspace.
@@ -889,6 +890,21 @@ export class WorkspaceGoalService {
     listener: (workspaceId: string, snapshot: WorkspaceActivitySnapshot) => void
   ): void {
     this.onActivityChange = listener;
+  }
+
+  /**
+   * Called after each write to a workspace's goal board or goal history (the board's Upcoming,
+   * Archived and Completed sections), whichever client made it. Returns the unsubscribe.
+   */
+  onBoardChanged(listener: (workspaceId: string) => void): () => void {
+    this.boardChangedListeners.add(listener);
+    return () => this.boardChangedListeners.delete(listener);
+  }
+
+  private notifyBoardChanged(workspaceId: string): void {
+    for (const listener of this.boardChangedListeners) {
+      listener(workspaceId);
+    }
   }
 
   private childGoalResumeHooks: ChildGoalResumeHooks | undefined;
@@ -1451,6 +1467,7 @@ export class WorkspaceGoalService {
       // first would corrupt readers expecting a trailing newline on the last
       // record, so we always emit `<json>\n`.
       await fs.appendFile(filePath, `${JSON.stringify(entry)}\n`, "utf-8");
+      this.notifyBoardChanged(workspaceId);
     } catch (error) {
       log.warn("Failed to append goal history entry", { workspaceId, endReason, error });
     }
@@ -5716,9 +5733,10 @@ export class WorkspaceGoalService {
     // one (matches the heartbeat / goal-defaults pattern).
     if (board.upcoming.length === 0 && board.archived.length === 0) {
       await fs.rm(filePath, { force: true });
-      return;
+    } else {
+      await writeFileAtomic(filePath, `${JSON.stringify(board, null, 2)}\n`, "utf-8");
     }
-    await writeFileAtomic(filePath, `${JSON.stringify(board, null, 2)}\n`, "utf-8");
+    this.notifyBoardChanged(workspaceId);
   }
 
   /**
