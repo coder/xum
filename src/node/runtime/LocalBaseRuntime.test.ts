@@ -542,6 +542,102 @@ describe("LocalBaseRuntime.exec timeout", () => {
   });
 });
 
+describe.skipIf(process.platform === "win32")("LocalBaseRuntime.exec keepProcessGroup", () => {
+  function groupAlive(pgid: number): boolean {
+    try {
+      process.kill(-pgid, 0);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  it("keeps the shell's group running past its exit, until its last process exits", async () => {
+    const stream = await new TestLocalRuntime().exec("sleep 0.5 &", {
+      cwd: os.tmpdir(),
+      keepProcessGroup: true,
+    });
+    const output = Promise.all([
+      readStreamAsString(stream.stdout),
+      readStreamAsString(stream.stderr),
+    ]);
+
+    expect(await stream.exitCode).toBe(0);
+    const group = stream.processGroup;
+    if (group == null) throw new Error("Expected the shell's process group");
+    expect(group.pgid).toBe(stream.localProcess!.pid);
+    expect(groupAlive(group.pgid)).toBe(true);
+    expect(group.isDrained()).toBe(false);
+    expect((await group.members(5)).listed.map((member) => member.command)).toEqual(["sleep 0.5"]);
+    await group.drained;
+    expect(group.isDrained()).toBe(true);
+    expect(groupAlive(group.pgid)).toBe(false);
+    await output;
+  });
+
+  it("kills the group on an abort after the shell's exit", async () => {
+    const controller = new AbortController();
+    const stream = await new TestLocalRuntime().exec("sleep 30 >/dev/null 2>&1 &", {
+      cwd: os.tmpdir(),
+      keepProcessGroup: true,
+      abortSignal: controller.signal,
+    });
+
+    expect(await stream.exitCode).toBe(0);
+    const group = stream.processGroup;
+    if (group == null) throw new Error("Expected the shell's process group");
+    expect(groupAlive(group.pgid)).toBe(true);
+    controller.abort();
+    await group.drained;
+    expect(groupAlive(group.pgid)).toBe(false);
+  });
+
+  // The sandbox's network allow list lasts as long as the processes it lets out.
+  it("ends the sandbox's network allow list when the group drains, not at the shell's exit", async () => {
+    const dispose = mock(() => undefined);
+    const wrap = spyOn(macosSandbox, "wrapForAgentSandbox").mockImplementation(
+      (_projectPath, _cwd, script, options) =>
+        Promise.resolve({
+          command: options.bashPath,
+          args: ["-c", script],
+          env: {},
+          commandId: "c",
+          dispose,
+        })
+    );
+    try {
+      const stream = await new TestLocalRuntime().exec("sleep 0.5 >/dev/null 2>&1 &", {
+        cwd: os.tmpdir(),
+        keepProcessGroup: true,
+      });
+
+      expect(await stream.exitCode).toBe(0);
+      expect(dispose).not.toHaveBeenCalled();
+      await stream.processGroup?.drained;
+      expect(dispose).toHaveBeenCalledTimes(1);
+    } finally {
+      wrap.mockRestore();
+    }
+  });
+
+  // Calibration: every other exec kills the group when its shell exits.
+  it("without it, kills the group at the shell's exit", async () => {
+    const stream = await new TestLocalRuntime().exec("sleep 30 >/dev/null 2>&1 &", {
+      cwd: os.tmpdir(),
+    });
+
+    expect(await stream.exitCode).toBe(0);
+    expect(stream.processGroup).toBeUndefined();
+    // The killed process may stay a zombie for a moment, and a signal to a zombie succeeds.
+    const pgid = stream.localProcess!.pid;
+    const deadline = Date.now() + 2000;
+    while (groupAlive(pgid) && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    expect(groupAlive(pgid)).toBe(false);
+  });
+});
+
 describe("LocalBaseRuntime.writeFile when the write fails", () => {
   // Longer than a name may be (255 bytes on Linux and macOS).
   const tooLong = "n".repeat(300);
