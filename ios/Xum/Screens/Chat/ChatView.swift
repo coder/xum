@@ -8,6 +8,7 @@ struct ChatView: View {
     @Environment(AppModel.self) private var model
     @Environment(\.horizontalSizeClass) private var sizeClass
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.topBarRoom) private var topBarRoom
     @State private var store: ChatStore?
     @State private var agent = "exec"
     /// The user's pick or the agent's saved model. The composer follows the current server's
@@ -1741,40 +1742,71 @@ struct ChatView: View {
     // MARK: - Toolbar
 
     @ToolbarContentBuilder private var toolbarContent: some ToolbarContent {
-        ToolbarItem(placement: .principal) {
-            VStack(spacing: 1) {
-                HStack(spacing: 6) {
-                    Text(workspace?.displayName ?? workspaceId)
-                        .textStyle(.rowTitle, size: 15)
-                        .fontWeight(.semibold)
-                        .foregroundStyle(XumColor.contentPrimary)
-                        .lineLimit(1)
-                    if model.inDemo { DemoChip() }
+        if fold.showsTitle {
+            ToolbarItem(placement: .principal) {
+                VStack(spacing: 1) {
+                    HStack(spacing: 6) {
+                        Text(workspace?.displayName ?? workspaceId)
+                            .textStyle(.rowTitle, size: 15)
+                            .fontWeight(.semibold)
+                            .foregroundStyle(XumColor.contentPrimary)
+                            .lineLimit(1)
+                        if model.inDemo { DemoChip() }
+                    }
+                    subtitle
                 }
-                subtitle
+                // A bar that has folded its items keeps them folded when the room grows back;
+                // only a new item makes it measure again (ServerMenu, #8265).
+                .id(foldRoom)
             }
         }
-        ToolbarItem(placement: .topBarTrailing) {
-            HStack(spacing: 2) {
-                if let workspace, workspace.parentWorkspaceId == nil {
-                    WorkspaceNotifyMenu(workspace: workspace)
+        if showsTrailing {
+            ToolbarItem(placement: .topBarTrailing) {
+                HStack(spacing: 2) {
+                    if let workspace, workspace.parentWorkspaceId == nil, fold.showsBell {
+                        WorkspaceNotifyMenu(workspace: workspace)
+                    }
+                    if fold.showsInfo {
+                        infoButton
+                    }
+                    // The web's side chat pane has no menu: its settings and lifecycle are the main chat's.
+                    if workspace?.isSideChat != true { moreMenu }
                 }
-                Button {
-                    if showInfo { withAnimation { showInfo = false } } else { openInfo() }
-                } label: {
-                    Image(systemName: "sidebar.right")
-                        .font(.system(size: 14))
-                        .frame(width: 32, height: 32)
-                        .contentShape(Rectangle())
-                }
-                .foregroundStyle(XumColor.contentPrimary)
-                .background(showInfo ? XumColor.surfaceTertiary : .clear, in: Circle())
-                .accessibilityLabel("Workspace info")
-                // The web's side chat pane has no menu: its settings and lifecycle are the main chat's.
-                if workspace?.isSideChat != true { moreMenu }
+                .id(foldRoom)
             }
+        }
+    }
 
+    /// Short of room the bell and the info button collapse into the ⋯ menu (#8568); a side chat's
+    /// bar can end up with the menu alone. `XUM_DEBUG_TOP_BAR_ROOM` pins the room for simulator
+    /// shots of the fold's narrow cases (a second Live Activity cannot run on one sim).
+    private var foldRoom: CGFloat? {
+        #if DEBUG
+        if let s = ProcessInfo.processInfo.environment["XUM_DEBUG_TOP_BAR_ROOM"], let v = Double(s) { return v }
+        #endif
+        return topBarRoom
+    }
+
+    private var fold: ChatTopBarFold {
+        ChatTopBarFolding.fold(forRoom: foldRoom, hasMenu: workspace?.isSideChat != true, hasBell: workspace?.parentWorkspaceId == nil)
+    }
+
+    private var showsTrailing: Bool {
+        (fold.showsBell && workspace?.parentWorkspaceId == nil) || fold.showsInfo || workspace?.isSideChat != true
+    }
+
+    private var infoButton: some View {
+        Button {
+            if showInfo { withAnimation { showInfo = false } } else { openInfo() }
+        } label: {
+            Image(systemName: "sidebar.right")
+                .font(.system(size: 14))
+                .frame(width: 32, height: 32)
+                .contentShape(Rectangle())
         }
+        .foregroundStyle(XumColor.contentPrimary)
+        .background(showInfo ? XumColor.surfaceTertiary : .clear, in: Circle())
+        .accessibilityLabel("Workspace info")
     }
 
     private var moreMenu: some View {
@@ -1782,6 +1814,15 @@ struct ChatView: View {
             if let workspace {
                 WorkspaceActionItems(workspace: workspace, surface: .chat)
                 Divider()
+            }
+            // Collapsed bar controls keep their actions here (issue #8568).
+            if !fold.showsBell, let workspace, workspace.parentWorkspaceId == nil {
+                Section("Notifications") {
+                    NotifyMenuItems(workspace: workspace)
+                }
+            }
+            if !fold.showsInfo {
+                Button { openInfo() } label: { Label("Workspace info", systemImage: "sidebar.right") }
             }
             Button("Chat Instructions") { activityBinding.wrappedValue = .instructions }
             Button("Refresh") {
@@ -1851,6 +1892,27 @@ private struct WorkspaceNotifyMenu: View {
     @Environment(AppModel.self) private var model
     let workspace: Workspace
 
+    var body: some View {
+        let on = model.notifyOnResponse(workspace.id)
+        Menu {
+            NotifyMenuItems(workspace: workspace)
+        } label: {
+            Image(systemName: on ? "bell.fill" : "bell.slash")
+                .font(.system(size: 14, weight: .semibold))
+                .frame(width: 32, height: 32)
+                .contentShape(Rectangle())
+        }
+        .foregroundStyle(on ? XumColor.contentPrimary : XumColor.contentSecondary)
+        .accessibilityLabel("Notifications")
+        .accessibilityValue(on ? "Notify on all responses: on" : "Notify on all responses: off")
+    }
+}
+
+/// The bell menu's toggles, shared with the ⋯ menu when the bar collapses the bell (#8568).
+private struct NotifyMenuItems: View {
+    @Environment(AppModel.self) private var model
+    let workspace: Workspace
+
     private var notify: Binding<Bool> {
         Binding(get: { model.notifyOnResponse(workspace.id) },
                 set: { on in Task { await model.setNotifyOnResponse(workspace.id, on) } })
@@ -1861,19 +1923,8 @@ private struct WorkspaceNotifyMenu: View {
     }
 
     var body: some View {
-        let on = notify.wrappedValue
-        Menu {
-            Toggle("Notify on all responses", isOn: notify)
-            Toggle("Auto-enable for new workspaces in this project", isOn: autoEnable)
-        } label: {
-            Image(systemName: on ? "bell.fill" : "bell.slash")
-                .font(.system(size: 14, weight: .semibold))
-                .frame(width: 32, height: 32)
-                .contentShape(Rectangle())
-        }
-        .foregroundStyle(on ? XumColor.contentPrimary : XumColor.contentSecondary)
-        .accessibilityLabel("Notifications")
-        .accessibilityValue(on ? "Notify on all responses: on" : "Notify on all responses: off")
+        Toggle("Notify on all responses", isOn: notify)
+        Toggle("Auto-enable for new workspaces in this project", isOn: autoEnable)
     }
 }
 
