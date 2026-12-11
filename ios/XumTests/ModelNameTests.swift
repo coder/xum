@@ -19,6 +19,10 @@ struct ModelNameTests {
         #expect(ModelName.formatName("custom-model-name") == "Custom Model Name")
     }
 
+    @Test func retiredAstraKeepsItsContextWindow() {
+        #expect(ModelName.contextWindow("openai:gpt-6.2-astra") == 922_000)
+    }
+
     @Test func everyBuiltInShowsTheWebName() {
         let expected: [String: String] = [
             "anthropic:claude-opus-5-5": "Opus 5.5",

@@ -134,6 +134,16 @@ describe("Known Models Integration", () => {
         return [m.providerModelId, key ? modelsExtra[key].max_input_tokens : undefined];
       })
     );
-    expect(ios).toEqual(expected);
+    // A retired built-in may keep its row so existing chats keep their window; it
+    // must still match models-extra.
+    const retired = Object.fromEntries(
+      Object.keys(ios)
+        .filter((id) => !Object.hasOwn(expected, id))
+        .map((id) => [
+          id,
+          Object.hasOwn(modelsExtra, id) ? modelsExtra[id].max_input_tokens : undefined,
+        ])
+    );
+    expect(ios).toEqual({ ...retired, ...expected });
   });
 });
