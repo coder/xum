@@ -9,12 +9,14 @@ import {
 } from "@/common/utils/attachments/supportedAttachmentMediaTypes";
 import type { FileStat, Runtime } from "@/node/runtime/Runtime";
 import type { FileToolSandboxContext } from "@/node/services/agentSandbox/fileToolSandbox";
+import { shescape } from "@/node/runtime/streamUtils";
 import { resolvePathWithinCwd } from "@/node/services/tools/fileCommon";
 import {
   isRasterAttachmentMediaType,
   resizeRasterImageAttachmentBufferIfNeeded,
 } from "@/node/utils/attachments/resizeRasterImageAttachment";
 import { MAX_ATTACH_FILE_SIZE_BYTES } from "@/node/utils/attachments/attachmentLimits";
+import { execBuffered } from "@/node/utils/runtime/helpers";
 
 export { MAX_ATTACH_FILE_SIZE_BYTES };
 
@@ -27,6 +29,11 @@ export interface ReadAttachmentFromPathArgs {
   abortSignal?: AbortSignal;
   /** The workspace's additions to the agent sandbox policy (attach_file). */
   sandbox?: FileToolSandboxContext;
+  /**
+   * The workspace's $XUM_SCRATCH_DIR, the value its bash exports (attach_file). A path may name
+   * it as `$XUM_SCRATCH_DIR` or `${XUM_SCRATCH_DIR}`, and a missing file's error names it.
+   */
+  scratchDir?: string;
 }
 
 export interface LoadedFileFromPath {
@@ -84,15 +91,80 @@ function buildTooLargeMessage(bytes: number): string {
   return `Attachment is too large (${formatBytesAsMegabytes(bytes)}). The maximum supported size is ${formatBytesAsMegabytes(MAX_ATTACH_FILE_SIZE_BYTES)}.`;
 }
 
-function buildMissingFileError(resolvedPath: string, error: unknown): Error {
+/** Why a path opened no file, when it is the path's fault: it names none, or none readable. */
+function missingFileReason(error: unknown): "File not found" | "Permission denied" | null {
   const message = getErrorMessage(error);
   if (message.includes("ENOENT") || message.toLowerCase().includes("not found")) {
-    return new Error(`File not found: ${resolvedPath}`);
+    return "File not found";
   }
   if (message.includes("EACCES") || message.toLowerCase().includes("permission denied")) {
-    return new Error(`Permission denied: ${resolvedPath}`);
+    return "Permission denied";
   }
-  return new Error(message);
+  return null;
+}
+
+function buildMissingFileError(resolvedPath: string, error: unknown): Error {
+  const reason = missingFileReason(error);
+  return new Error(reason == null ? getErrorMessage(error) : `${reason}: ${resolvedPath}`);
+}
+
+// A model writes a file with bash and then attaches it, but a direct tool expands no shell
+// variable: models passed `$XUM_SCRATCH_DIR/x.png` as written, or guessed the dir. Only this one
+// variable expands, as bash would; a longer name such as `$XUM_SCRATCH_DIR_OLD` stays literal.
+const SCRATCH_DIR_REFERENCE = /\$\{XUM_SCRATCH_DIR\}|\$XUM_SCRATCH_DIR(?![A-Za-z0-9_])/g;
+
+function expandScratchDir(filePath: string, scratchDir: string | undefined): string {
+  return scratchDir == null ? filePath : filePath.replace(SCRATCH_DIR_REFERENCE, () => scratchDir);
+}
+
+// The scratch files a model renders sit at most a few folders deep (`f/sheet0.jpg` in run 3).
+const SCRATCH_MATCH_DEPTH = 4;
+const MAX_SCRATCH_MATCHES = 5;
+const SCRATCH_MATCH_TIMEOUT_SECONDS = 5;
+
+/**
+ * Files under the scratch dir with the missing file's name. A failed search finds none: the hint
+ * never replaces the path's own error.
+ */
+async function findScratchFilesNamed(
+  args: ReadAttachmentFromPathArgs,
+  scratchDir: string,
+  name: string
+): Promise<string[]> {
+  // `-name` reads a glob, so the name's glob characters are escaped to match only themselves.
+  const pattern = name.replace(/[\\*?[]/g, "\\$&");
+  try {
+    const result = await execBuffered(
+      args.runtime,
+      `find -H ${shescape.quote(scratchDir)} -maxdepth ${SCRATCH_MATCH_DEPTH} -type f -name ${shescape.quote(pattern)} 2>/dev/null | head -n ${MAX_SCRATCH_MATCHES}`,
+      {
+        cwd: args.cwd,
+        timeout: SCRATCH_MATCH_TIMEOUT_SECONDS,
+        abortSignal: args.abortSignal,
+        sandbox: "internal",
+      }
+    );
+    // A login shell on an SSH host can print a banner first: keep only paths in the dir.
+    return result.stdout
+      .split("\n")
+      .filter((line) => line.startsWith(`${scratchDir}/`))
+      .sort();
+  } catch {
+    return [];
+  }
+}
+
+/** Where the scratch dir really is, and the file to pass when it holds one by the path's name. */
+async function describeScratchDirFor(
+  args: ReadAttachmentFromPathArgs,
+  scratchDir: string,
+  resolvedPath: string
+): Promise<string> {
+  const matches = await findScratchFilesNamed(args, scratchDir, path.basename(resolvedPath));
+  const where = `$XUM_SCRATCH_DIR is ${scratchDir}`;
+  if (matches.length === 1) return `${where}, and it holds a file of that name: pass ${matches[0]}`;
+  if (matches.length > 1) return `${where}, and it holds files of that name: ${matches.join(", ")}`;
+  return `${where}; a path may start with $XUM_SCRATCH_DIR.`;
 }
 
 async function statRegularFile(
@@ -103,7 +175,11 @@ async function statRegularFile(
   try {
     fileStat = await args.runtime.stat(resolvedPath, args.abortSignal);
   } catch (error) {
-    throw buildMissingFileError(resolvedPath, error);
+    const failure = buildMissingFileError(resolvedPath, error);
+    // A guessed dir names no file, or (as another user's home) none readable.
+    if (args.scratchDir == null || missingFileReason(error) == null) throw failure;
+    const scratch = await describeScratchDirFor(args, args.scratchDir, resolvedPath);
+    throw new Error(`${failure.message}. ${scratch}`);
   }
 
   if (fileStat.isDirectory) {
@@ -223,7 +299,7 @@ export async function readAttachFileFromPath(
   );
 
   const { resolvedPath } = await resolvePathWithinCwd(
-    args.path,
+    expandScratchDir(args.path, args.scratchDir),
     args.cwd,
     args.runtime,
     "read",

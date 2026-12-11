@@ -6,6 +6,9 @@ import sharp from "sharp";
 import { MAX_IMAGE_DIMENSION, MAX_SVG_TEXT_CHARS } from "@/common/constants/imageAttachments";
 import type { AttachFileToolResult } from "@/common/types/tools";
 import { MAX_ATTACH_FILE_SIZE_BYTES } from "@/node/utils/attachments/readAttachmentFromPath";
+import { toolMention } from "@/common/utils/tools/toolMention";
+import { LocalRuntime } from "@/node/runtime/LocalRuntime";
+import type { Runtime } from "@/node/runtime/Runtime";
 import { createAttachFileTool } from "./attach_file";
 import { TestTempDir, createTestToolConfig } from "./testHelpers";
 
@@ -516,5 +519,151 @@ describe("attach_file in the artifacts folder", () => {
     expect(await fs.readdir(path.join(dir.path, "session")).catch(() => [])).not.toContain(
       "artifact-versions"
     );
+  });
+});
+
+describe("attach_file and the workspace's scratch dir", () => {
+  // Run 3 of the Opus 5.5 benchmark: 11 of 56 attach_file calls failed, most on a path to a file
+  // the model had just rendered into $XUM_SCRATCH_DIR. A direct tool expands no shell variable,
+  // so the model passed the variable literally or guessed the dir.
+  async function setup(
+    files: string[],
+    options?: { bashOnly?: boolean; noScratch?: boolean; runtime?: (cwd: string) => Runtime }
+  ) {
+    const root = new TestTempDir("attach-file-scratch");
+    const workspace = path.join(root.path, "workspace");
+    const scratch = path.join(root.path, "sessions", "ws", "scratch");
+    const png = await createTestPngBytes();
+    await fs.mkdir(workspace, { recursive: true });
+    for (const file of files) {
+      const target = path.join(scratch, file);
+      await fs.mkdir(path.dirname(target), { recursive: true });
+      await fs.writeFile(target, png);
+    }
+    const config = createTestToolConfig(workspace, { runtime: options?.runtime?.(workspace) });
+    if (options?.noScratch !== true) config.xumEnv = { XUM_SCRATCH_DIR: scratch };
+    if (options?.bashOnly === true) config.bashVariant = "bashOnly";
+    const tool = createAttachFileTool(config);
+    const attach = async (filePath: string) =>
+      (await tool.execute!({ path: filePath }, mockToolCallOptions)) as AttachFileToolResult;
+    return { root, workspace, scratch, png, tool, attach };
+  }
+
+  function errorOf(result: AttachFileToolResult): string {
+    if (!("success" in result) || result.success !== false) {
+      throw new Error(`Expected an attach_file error, got ${JSON.stringify(result).slice(0, 200)}`);
+    }
+    return result.error;
+  }
+
+  for (const spelling of [
+    "$XUM_SCRATCH_DIR/views.png",
+    "${XUM_SCRATCH_DIR}/views.png",
+    "/tmp/../$XUM_SCRATCH_DIR/views.png",
+    "/tmp/../app/../$XUM_SCRATCH_DIR/views.png",
+  ]) {
+    it(`attaches the scratch file that ${spelling} names`, async () => {
+      const env = await setup(["views.png"]);
+      using _root = env.root;
+
+      const result = expectSuccessfulAttachFileResult(await env.attach(spelling));
+
+      expect(result.value[1]).toMatchObject({ type: "media", data: env.png.toString("base64") });
+    });
+  }
+
+  it("expands no other variable: a longer name is a literal folder", async () => {
+    const env = await setup([]);
+    using _root = env.root;
+    const literal = path.join(env.workspace, "$XUM_SCRATCH_DIR_OLD", "notes.txt");
+    await fs.mkdir(path.dirname(literal), { recursive: true });
+    await fs.writeFile(literal, "literal");
+
+    const result = expectSuccessfulAttachFileResult(
+      await env.attach("$XUM_SCRATCH_DIR_OLD/notes.txt")
+    );
+
+    expect(result.value[1]).toMatchObject({ data: Buffer.from("literal").toString("base64") });
+  });
+
+  it("keeps the variable as written when the workspace has no scratch dir", async () => {
+    const env = await setup([], { noScratch: true });
+    using _root = env.root;
+
+    const error = errorOf(await env.attach("$XUM_SCRATCH_DIR/views.png"));
+
+    expect(error).toBe(
+      `File not found: ${path.join(env.workspace, "$XUM_SCRATCH_DIR", "views.png")}`
+    );
+  });
+
+  for (const testCase of [
+    { asked: "/root/.xum/scratch/v.png", found: ["v.png"] },
+    { asked: "/tmp/xum-scratch/f/sheet0.jpg", found: ["f/sheet0.jpg"] },
+    { asked: "/root/.xum/scratch/grid.jpg", found: ["f/grid.jpg"] },
+    { asked: "/tmp/side.png", found: ["a/side.png", "b/side.png"] },
+  ]) {
+    it(`names the scratch file to pass for a missing ${testCase.asked}, without attaching it`, async () => {
+      const env = await setup([...testCase.found, "other.png"]);
+      using _root = env.root;
+      const asked = path.join(env.root.path, "elsewhere", testCase.asked);
+
+      const error = errorOf(await env.attach(asked));
+
+      expect(error).toStartWith(`File not found: ${asked}`);
+      expect(error).toContain(env.scratch);
+      for (const file of testCase.found) expect(error).toContain(path.join(env.scratch, file));
+      expect(error).not.toContain(path.join(env.scratch, "other.png"));
+    });
+  }
+
+  it("names the scratch file to pass for a path in a folder it cannot read", async () => {
+    // Off a container, a guessed /root/.xum/scratch is another user's home: stat fails EACCES.
+    class OtherUsersHomeRuntime extends LocalRuntime {
+      override stat(filePath: string, abortSignal?: AbortSignal) {
+        if (!filePath.startsWith("/root/")) return super.stat(filePath, abortSignal);
+        return Promise.reject(new Error(`EACCES: permission denied, stat '${filePath}'`));
+      }
+    }
+    const env = await setup(["v.png"], { runtime: (cwd) => new OtherUsersHomeRuntime(cwd) });
+    using _root = env.root;
+
+    const error = errorOf(await env.attach("/root/.xum/scratch/v.png"));
+
+    expect(error).toStartWith("Permission denied: /root/.xum/scratch/v.png");
+    expect(error).toContain(path.join(env.scratch, "v.png"));
+  });
+
+  it("names the scratch dir when it has no file of the missing name", async () => {
+    const env = await setup(["sheet.jpg"]);
+    using _root = env.root;
+    const asked = path.join(env.root.path, "elsewhere", "sheet_placeholder");
+
+    const error = errorOf(await env.attach(asked));
+
+    expect(error).toStartWith(`File not found: ${asked}`);
+    expect(error).toContain(env.scratch);
+    expect(error).not.toContain(path.join(env.scratch, "sheet.jpg"));
+  });
+
+  it("names file_read as each chat calls it, and gives both the same display notice", async () => {
+    const notices: string[] = [];
+    for (const bashOnly of [false, true]) {
+      const env = await setup([], { bashOnly });
+      using _root = env.root;
+      await fs.writeFile(path.join(env.workspace, "notes.txt"), "notes");
+
+      const result = expectSuccessfulAttachFileResult(await env.attach("notes.txt"));
+
+      const description = env.tool.description;
+      if (typeof description !== "string") throw new Error("Expected a string description");
+      expect(description.match(/(`xum tool )?file_read`?/g)).toEqual([
+        toolMention("file_read", bashOnly),
+      ]);
+      notices.push(JSON.stringify(result.value[0]));
+    }
+    // A call's result is the same in both modes (bashOnlyParity), so the notice names no tool.
+    expect(notices[1]).toBe(notices[0]);
+    expect(notices[0]).not.toContain("file_read");
   });
 });

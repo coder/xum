@@ -98,6 +98,7 @@ import type { AvailableModel } from "@/common/utils/ai/selectableModels";
 
 import { zodToJsonSchema } from "zod-to-json-schema";
 import { extractToolFilePath } from "@/common/utils/tools/toolInputFilePath";
+import { toolMention } from "@/common/utils/tools/toolMention";
 import { WorkspaceTurnFinalMessageRefSchema } from "@/common/types/workspaceTurn";
 
 import {
@@ -1792,6 +1793,15 @@ function normalizeFilePath(value: unknown): unknown {
   return { ...rest, path: resolved };
 }
 
+/** attach_file's description, naming file_read as a bash-only chat calls it there. */
+export function attachFileDescription(bashOnly: boolean): string {
+  return (
+    "Attach a file of any type from any path, including outside the workspace, for later model steps. " +
+    `Only raster images, SVG, and PDF reach the model; other types are shown to the user for preview/download and you get a notice, so read text with ${toolMention("file_read", bashOnly)}. ` +
+    "Each attachment is sent again with every later request, so attach only what you need and prefer small or cropped images."
+  );
+}
+
 interface ToolSchema {
   name: string;
   description: string;
@@ -2836,15 +2846,12 @@ export const TOOL_DEFINITIONS = {
   },
   attach_file: {
     resultSchema: AttachFileToolResultSchema,
-    description:
-      "Attach a file of any type from any path, including outside the workspace, for later model steps. " +
-      "Only raster images, SVG, and PDF reach the model; other types are shown to the user for preview/download and you get a notice, so read text with file_read. " +
-      "Each attachment is sent again with every later request, so attach only what you need and prefer small or cropped images.",
+    description: attachFileDescription(false),
     schema: z.preprocess(
       normalizeFilePath,
       z
         .object({
-          path: z.string().describe("File path (absolute or relative)"),
+          path: z.string().describe("File path (absolute or relative); $XUM_SCRATCH_DIR expands"),
           mediaType: z.string().nullish().describe("Media type override for ambiguous extensions"),
           filename: z.string().nullish().describe("Filename override shown to the model"),
         })

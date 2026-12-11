@@ -24,11 +24,6 @@ import {
   mockToolCallOptions,
 } from "./testHelpers";
 
-// A static import, not a require("...?real=1") copy: Bun's LCOV keeps only the last-loaded copy of
-// a file, so a copy would replace runtimeFactory.test.ts's coverage of runtimeFactory.ts.
-import { createRuntime } from "@/node/runtime/runtimeFactory";
-import { sshConnectionPool } from "@/node/runtime/sshConnectionPool";
-
 // Type guard to narrow foreground success result (has note, no backgroundProcessId)
 function isForegroundSuccess(
   result: BashToolResult
@@ -2317,75 +2312,44 @@ describe("xumEnv environment variables", () => {
   });
 });
 
-describe("SSH runtime redundant cd detection", () => {
-  // Helper to create bash tool with SSH runtime configuration
-  // Note: These tests check redundant cd detection logic only - they don't actually execute via SSH
-  function createTestBashToolWithSSH(cwd: string) {
-    const tempDir = new TestTempDir("test-bash-ssh");
-    const sshConfig = {
-      type: "ssh" as const,
-      host: "test-host",
-      srcBaseDir: "/remote/base",
-    };
-    const sshRuntime = createRuntime(sshConfig);
+describe("bash tool - a cd to its own working directory", () => {
+  // Models often start a script with `cd <cwd> &&`. The cd is harmless, so the script runs as
+  // written: refusing it cost the model a request each time.
+  const cases = [
+    {
+      name: "an absolute cd on a local runtime",
+      remote: false,
+      script: (cwd: string) => `cd ${cwd} && echo ran`,
+    },
+    { name: "a `cd .` on a local runtime", remote: false, script: () => "cd .; echo ran" },
+    {
+      name: "an absolute cd on a remote runtime",
+      remote: true,
+      script: (cwd: string) => `cd "${cwd}" && echo ran`,
+    },
+  ];
 
-    // Pre-mark connection as healthy to skip actual SSH probe in tests
-    sshConnectionPool.markHealthy(sshConfig);
+  for (const testCase of cases) {
+    it(`runs ${testCase.name}`, async () => {
+      using tempDir = new TestTempDir("test-bash-cd-cwd");
+      const config = createTestToolConfig(tempDir.path);
+      config.runtimeTempDir = tempDir.path;
+      if (testCase.remote) config.runtime = new ShellRemoteRuntime(tempDir.path);
+      const tool = createBashTool(config);
 
-    const tool = createBashTool({
-      sessionLocks: nodeSessionLocks,
-      ...getTestDeps(),
-      cwd,
-      runtime: sshRuntime,
-      runtimeTempDir: tempDir.path,
+      const result = (await tool.execute!(
+        {
+          script: testCase.script(tempDir.path),
+          timeout_secs: 5,
+          run_in_background: false,
+          display_name: "test",
+        },
+        mockToolCallOptions
+      )) as BashToolResult;
+
+      expect(result).toMatchObject({ success: true, exitCode: 0, output: "ran" });
     });
-
-    return {
-      tool,
-      [Symbol.dispose]() {
-        tempDir[Symbol.dispose]();
-      },
-    };
   }
-
-  it("should reject redundant cd when command cds to working directory", async () => {
-    const remoteCwd = "/remote/workspace/project/branch";
-    using testEnv = createTestBashToolWithSSH(remoteCwd);
-    const tool = testEnv.tool;
-
-    const args: BashToolArgs = {
-      script: "cd /remote/workspace/project/branch && echo test",
-      timeout_secs: 5,
-      run_in_background: false,
-      display_name: "test",
-    };
-
-    const result = (await tool.execute!(args, mockToolCallOptions)) as BashToolResult;
-
-    // Should reject the redundant cd
-    expect(result.success).toBe(false);
-    if (!result.success) {
-      expect(result.error).toContain("Redundant cd to working directory");
-      expect(result.error).toContain("no cd needed");
-      expect(result.exitCode).toBe(-1);
-    }
-  });
-
-  it("should not treat cd to a different directory as redundant", () => {
-    // Only testing normalization here - SSH execution would hang (no real host).
-    const remoteCwd = "/remote/workspace/project/branch";
-
-    const sshRuntime = createRuntime({
-      type: "ssh" as const,
-      host: "test-host",
-      srcBaseDir: "/remote/base",
-    });
-
-    const normalizedTarget = sshRuntime.normalizePath("/tmp", remoteCwd);
-    const normalizedCwd = sshRuntime.normalizePath(".", remoteCwd);
-
-    expect(normalizedTarget).not.toBe(normalizedCwd);
-  });
 });
 
 describe("bash tool - tool_env", () => {
