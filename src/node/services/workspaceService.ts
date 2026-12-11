@@ -479,7 +479,16 @@ import {
   type DeliveredWakeRecord,
 } from "@/node/services/bashMonitorWakeReconciler";
 import type { WorkspaceLifecycleHooks } from "@/node/services/workspaceLifecycleHooks";
-import { DurableWatchers } from "@/node/services/watchers/durableWatchers";
+import {
+  DurableWatchers,
+  endWatcherOfRun,
+  WATCHER_RESET_BOUNDARY_MESSAGE,
+  watcherWorkspaceState,
+} from "@/node/services/watchers/durableWatchers";
+import { launchWatcherRun } from "@/node/services/watchers/watcherLauncher";
+import type { BashAiProxyService } from "@/node/services/bashAiProxy/bashAiProxyService";
+import type { RuntimeMode } from "@/common/types/runtime";
+import { workspaceSecrets } from "@/node/services/utils/multiProjectSecrets";
 import { WorkspaceLifecycleGates } from "@/node/services/workspaceLifecycleGates";
 import { WorkspaceExternalEditors } from "@/node/services/workspaceExternalEditors";
 import { WorkspaceNaming } from "@/node/services/workspaceNaming";
@@ -890,6 +899,18 @@ interface HeartbeatExecutionRequest {
   firingStale: () => boolean;
   /** Records heartbeat.dispatched once, when the heartbeat's send is accepted. */
   onAccepted: () => void;
+}
+
+/** A send that first compacts or resets the context: a heartbeat or a durable watcher wake. */
+interface ContextModeDispatch {
+  /** Names the sender in errors and logs. */
+  label: string;
+  followUp: CompactionFollowUpRequest;
+  resetBoundaryText: string;
+  compactingStatus: { emoji: string; message: string };
+  /** True once the send must not start. */
+  admissionStale?: () => boolean;
+  onAccepted: () => Promise<void> | void;
 }
 
 type WorktreeArchiveSnapshotLifecycleService = Pick<
@@ -2745,6 +2766,7 @@ export class WorkspaceService
     payload: MonitorArmedPayload
   ): void => {
     this.bashMonitorPersistence.onMonitorArmed(payload);
+    if (payload.durable != null) this.durableWatchers.track(payload.workspaceId);
   };
   private readonly bashMonitorStoppedListener = (
     workspaceId: string,
@@ -2763,6 +2785,7 @@ export class WorkspaceService
   });
   private readonly bashProcessChangeListener = (workspaceId: string): void => {
     this.bashMonitorActivity.onProcessChange(workspaceId);
+    this.durableWatchers.poke(workspaceId);
   };
 
   // Debounce post-compaction metadata refreshes (file_edit_* can fire rapidly)
@@ -2965,6 +2988,29 @@ export class WorkspaceService
       processes: this.backgroundProcessManager,
       persisted: (workspaceId) =>
         this.bashMonitorPersistence.drainBashMonitorPersistence(workspaceId),
+      launch: (record, durable, admitted) =>
+        launchWatcherRun(
+          {
+            processes: this.backgroundProcessManager,
+            registry: this.bashMonitorRegistryStore,
+            sessionsDir: config.sessionsDir,
+            getWorkspace: async (workspaceId) => {
+              const metadata = await this.aiService.getWorkspaceMetadata(workspaceId);
+              return metadata.success ? metadata.data : undefined;
+            },
+            getProjectsConfig: () => this.config.loadConfigOrDefault().projects,
+            getSecrets: (metadata) => workspaceSecrets(metadata, this.secretsStore, this.config),
+            aiProxyEnv: (workspaceId, runtimeType, secretKeys) =>
+              this.watcherAiProxyEnv(workspaceId, runtimeType, secretKeys),
+          },
+          record,
+          durable,
+          admitted
+        ),
+      workspaceState: (workspaceId) => this.watcherWorkspaceState(workspaceId),
+      deliverWake: (dispatch) => this.deliverBashMonitorWake(dispatch),
+      deliveredWakes: (workspaceId, sinceMs) =>
+        this.listDeliveredBashMonitorWakes(workspaceId, sinceMs),
     });
     const monitorManager = this.backgroundProcessManager;
     this.bashMonitorWakeReconciler = new BashMonitorWakeReconciler({
@@ -2989,7 +3035,7 @@ export class WorkspaceService
       registry: this.bashMonitorRegistryStore,
       deliveredWakes: (ownerWorkspaceId, sinceMs) =>
         this.listDeliveredBashMonitorWakes(ownerWorkspaceId, sinceMs),
-      onWake: (dispatch) => this.dispatchBashMonitorWake(dispatch),
+      onWake: (dispatch) => this.deliverBashMonitorWake(dispatch),
     });
     this.backgroundProcessManager.on("output:shown", this.bashOutputShownListener);
     this.backgroundProcessManager.on("monitor:match", this.bashMonitorMatchListener);
@@ -3057,6 +3103,17 @@ export class WorkspaceService
     }
   }
 
+  /**
+   * Starts the durable watchers' passes. Security (Codex review): ServiceContainer calls this only
+   * after agentSandbox.start publishes the sandbox policy, since a run started before then would
+   * run unsandboxed; the launcher also refuses one until then.
+   */
+  startDurableWatchers(): void {
+    this.durableWatchers.start().catch((error: unknown) => {
+      log.warn("Durable watchers failed to start", { error: getErrorMessage(error) });
+    });
+  }
+
   private async recoverBashMonitorRegistryPass(): Promise<boolean> {
     let scan: { ownerWorkspaceIds: string[]; scanFailed: boolean };
     try {
@@ -3069,6 +3126,11 @@ export class WorkspaceService
     for (const ownerWorkspaceId of scan.ownerWorkspaceIds) {
       try {
         const records = await this.bashMonitorRegistryStore.listAll(ownerWorkspaceId);
+        // A durable watcher's run did not survive the restart: its next pass starts it again.
+        if (records.some((record) => record.durable != null)) {
+          this.durableWatchers.track(ownerWorkspaceId);
+          this.durableWatchers.poke(ownerWorkspaceId);
+        }
         if (
           records.some((record) => {
             const createdAtMs = Date.parse(record.createdAt);
@@ -3102,6 +3164,7 @@ export class WorkspaceService
     );
     this.notifyBashMonitorWakeStateChanged(ownerWorkspaceId);
     this.bashMonitorWakeReconciler.scheduleReconcile(ownerWorkspaceId);
+    this.durableWatchers.poke(ownerWorkspaceId);
   }
 
   private scheduleBashMonitorWakeReconcileAfterIdle(ownerWorkspaceId: string): void {
@@ -3174,6 +3237,79 @@ export class WorkspaceService
     );
     if (!result.success) throw new Error(result.error);
     return records;
+  }
+
+  /** Whether a durable watcher of this workspace may run and wake it. */
+  private watcherWorkspaceState(workspaceId: string): "active" | "archived" | "missing" {
+    return watcherWorkspaceState(
+      findWorkspaceEntry(this.config.loadConfigOrDefault(), workspaceId)?.workspace,
+      {
+        removing: this.removingWorkspaces.has(workspaceId),
+        archiving: this.archivingWorkspaces.has(workspaceId),
+      }
+    );
+  }
+
+  /** A durable watcher's wake in its context mode: same idle gate as a monitor wake, never queued. */
+  private async dispatchWatcherWakeWithContextMode(
+    dispatch: BashMonitorWakeDispatch,
+    mode: "reset" | "compact"
+  ): Promise<BashMonitorWakeDispatchOutcome> {
+    const workspaceId = dispatch.ownerWorkspaceId;
+    return this.bashMonitorHistoryLocks.withLock(workspaceId, async () => {
+      const gate = await this.gateBashMonitorWake(dispatch);
+      if (typeof gate === "string") return gate;
+      let accepted = false;
+      try {
+        await this.dispatchWithContextMode(workspaceId, mode, {
+          label: "watcher wake",
+          followUp: {
+            text: dispatch.prompt,
+            model: gate.sendOptions.model,
+            agentId: gate.sendOptions.agentId,
+            ...pickPreservedSendOptions(gate.sendOptions),
+            agentInitiated: true,
+            muxMetadata: dispatch.muxMetadata,
+            dispatchOptions: { requireIdle: true },
+          },
+          resetBoundaryText: WATCHER_RESET_BOUNDARY_MESSAGE,
+          compactingStatus: { emoji: "👀", message: "Compacting before a watcher wake..." },
+          // A withdrawn wake (its watcher stopped) must not reset or compact the context.
+          admissionStale: () => dispatch.cancelSignal.aborted,
+          onAccepted: async () => {
+            accepted = true;
+            await dispatch.onAccepted();
+          },
+        });
+      } catch (error: unknown) {
+        if (accepted) throw error;
+        log.info("Watcher wake deferred", { workspaceId, error: getErrorMessage(error) });
+        return "deferred";
+      }
+      return "in-flight";
+    });
+  }
+
+  /** Monitor and watcher wakes; a watcher's reset or compact context changes the send. */
+  private async deliverBashMonitorWake(
+    dispatch: BashMonitorWakeDispatch
+  ): Promise<BashMonitorWakeDispatchOutcome> {
+    const context = dispatch.context;
+    if (context == null) return this.dispatchBashMonitorWake(dispatch);
+    let accepted = false;
+    const watched: BashMonitorWakeDispatch = {
+      ...dispatch,
+      onAccepted: async () => {
+        accepted = true;
+        await dispatch.onAccepted();
+      },
+    };
+    const outcome =
+      context === "normal"
+        ? await this.dispatchBashMonitorWake(watched)
+        : await this.dispatchWatcherWakeWithContextMode(watched, context);
+    // A watcher's send can end without accepting the wake (a disposed session): it stays owed.
+    return accepted ? outcome : "deferred";
   }
 
   private async dispatchBashMonitorWake(
@@ -3399,6 +3535,7 @@ export class WorkspaceService
   /** Narrow DevTools cleanup surface; wired by coreServices when a DevToolsService exists. */
   private devToolsService?: WorkspaceDevToolsCleanup;
   /** Copies the composer draft into a fork (DraftService); wired by the service container. */
+  private bashAiProxy?: Pick<BashAiProxyService, "envFor">;
   private draftForkCopier?: {
     copyWorkspaceDraftForFork(sourceWorkspaceId: string, newWorkspaceId: string): Promise<void>;
   };
@@ -4174,6 +4311,28 @@ export class WorkspaceService
   /** DevTools debug-log cleanup on archive/remove; wired by coreServices. */
   setDevToolsService(service: WorkspaceDevToolsCleanup): void {
     this.devToolsService = service;
+  }
+
+  /** The desktop layer's AI proxy: durable watcher runs get the variables a turn's bash gets. */
+  setBashAiProxy(proxy: Pick<BashAiProxyService, "envFor">): void {
+    this.bashAiProxy = proxy;
+  }
+
+  /** Best effort, as in the bash tool: a proxy problem leaves the run without the pair. */
+  private async watcherAiProxyEnv(
+    workspaceId: string,
+    runtimeType: RuntimeMode,
+    secretKeys: readonly string[]
+  ): Promise<Record<string, string> | undefined> {
+    try {
+      return await this.bashAiProxy?.envFor(workspaceId, runtimeType, secretKeys);
+    } catch (error) {
+      log.warn("[watchers] AI proxy env setup failed", {
+        workspaceId,
+        error: getErrorMessage(error),
+      });
+      return undefined;
+    }
   }
 
   setDraftForkCopier(service: {
@@ -5191,6 +5350,8 @@ export class WorkspaceService
   beginShutdown(): void {
     if (this.shuttingDown) return;
     this.shuttingDown = true;
+    // Shutdown kills the watcher runs; their rows stay for the next start.
+    this.durableWatchers.dispose();
     this.retireRemovalInstanceIfIdle();
     // Capture before disposal can remove transient instances from either registry.
     for (const session of [
@@ -20811,6 +20972,8 @@ export class WorkspaceService
 
     // The banner's Terminate is the user's per-call stop: it ends that call's bridge token too.
     this.xumToolBridge.revokeProcess(workspaceId, processId);
+    // Xum restarts a killed watcher run, so stopping it ends its watcher (which kills the run).
+    if ((await endWatcherOfRun(this.durableWatchers, proc)) != null) return Ok(undefined);
     const result = await this.backgroundProcessManager.terminate(processId, {
       monitorDisposition: "discard",
     });
@@ -21558,40 +21721,64 @@ export class WorkspaceService
       agentId: heartbeatRequest.sendOptions.agentId,
     });
 
-    switch (heartbeatRequest.contextMode) {
-      case "normal":
-        await this.dispatchHeartbeatMessage(workspaceId, heartbeatRequest);
-        return;
+    if (heartbeatRequest.contextMode === "normal") {
+      await this.dispatchHeartbeatMessage(workspaceId, heartbeatRequest);
+      return;
+    }
+    await this.dispatchWithContextMode(workspaceId, heartbeatRequest.contextMode, {
+      label: "heartbeat",
+      followUp: heartbeatRequest.followUp,
+      resetBoundaryText: HEARTBEAT_RESET_BOUNDARY_MESSAGE,
+      compactingStatus: { emoji: "💓", message: "Compacting before heartbeat..." },
+      // The compaction or the reset boundary is the heartbeat's work: refuse it once the
+      // heartbeat is off. A compaction's follow-up turn is re-checked at its own dispatch.
+      admissionStale: heartbeatRequest.firingStale,
+      onAccepted: heartbeatRequest.onAccepted,
+    });
+  }
+
+  /**
+   * Sends a follow-up after shrinking the context: "compact" summarizes the history first,
+   * "reset" appends a boundary the model sees as the start of the context. Shared by
+   * heartbeats and durable watcher wakes; both refuse a busy workspace and never queue.
+   */
+  private async dispatchWithContextMode(
+    workspaceId: string,
+    mode: Exclude<HeartbeatContextMode, "normal">,
+    dispatch: ContextModeDispatch
+  ): Promise<void> {
+    switch (mode) {
       case "compact":
-        await this.dispatchHeartbeatCompactionRequest(workspaceId, heartbeatRequest);
+        await this.dispatchCompactionBeforeFollowUp(workspaceId, dispatch);
         return;
       case "reset": {
+        const session = this.getOrCreateSession(workspaceId);
         const appendResult = await session.appendHeartbeatContextResetBoundary({
-          boundaryText: HEARTBEAT_RESET_BOUNDARY_MESSAGE,
-          pendingFollowUp: heartbeatRequest.followUp,
+          boundaryText: dispatch.resetBoundaryText,
+          pendingFollowUp: dispatch.followUp,
           // Re-checked across the append's awaits, up to the boundary's publication.
-          heartbeatOff: heartbeatRequest.firingStale,
+          heartbeatOff: dispatch.admissionStale,
         });
         if (!appendResult.success) {
-          throw new Error(`Failed to execute heartbeat: ${appendResult.error}`);
+          throw new Error(`Failed to execute ${dispatch.label}: ${appendResult.error}`);
         }
-        // The published boundary is this heartbeat's first effect.
-        heartbeatRequest.onAccepted();
+        // The published boundary is the send's first effect.
+        await dispatch.onAccepted();
 
         const dispatched = await session.dispatchPendingCompactionFollowUpIfNeeded(
           appendResult.data.summaryMessageId
         );
         if (!dispatched) {
-          log.info("Skipped heartbeat follow-up after reset boundary", {
+          log.info(`Skipped ${dispatch.label} follow-up after reset boundary`, {
             workspaceId,
-            contextMode: heartbeatRequest.contextMode,
+            contextMode: mode,
           });
         }
         return;
       }
       default: {
-        const exhaustiveContextMode: never = heartbeatRequest.contextMode;
-        throw new Error(`Unhandled heartbeat context mode: ${String(exhaustiveContextMode)}`);
+        const exhaustiveContextMode: never = mode;
+        throw new Error(`Unhandled context mode: ${String(exhaustiveContextMode)}`);
       }
     }
   }
@@ -21768,9 +21955,9 @@ export class WorkspaceService
     }
   }
 
-  private async dispatchHeartbeatCompactionRequest(
+  private async dispatchCompactionBeforeFollowUp(
     workspaceId: string,
-    heartbeatRequest: HeartbeatExecutionRequest
+    dispatch: ContextModeDispatch
   ): Promise<void> {
     const compactionSendOptions = await this.buildIdleCompactionSendOptions(workspaceId);
     const compactionMuxMetadata: MuxMessageMetadata = {
@@ -21779,16 +21966,16 @@ export class WorkspaceService
       commandPrefix: "/compact",
       parsed: {
         model: compactionSendOptions.model,
-        followUpContent: heartbeatRequest.followUp,
+        followUpContent: dispatch.followUp,
       },
       requestedModel: compactionSendOptions.model,
       source: "idle-compaction",
-      displayStatus: { emoji: "💓", message: "Compacting before heartbeat..." },
+      displayStatus: dispatch.compactingStatus,
     };
 
     const sendResult = await this.sendMessage(
       workspaceId,
-      buildCompactionMessageText({ followUpContent: heartbeatRequest.followUp }),
+      buildCompactionMessageText({ followUpContent: dispatch.followUp }),
       {
         ...compactionSendOptions,
         muxMetadata: compactionMuxMetadata,
@@ -21798,16 +21985,14 @@ export class WorkspaceService
         skipAutoResumeReset: true,
         synthetic: true,
         requireIdle: true,
-        // The compaction itself is the heartbeat's work: refuse it once the heartbeat is off.
-        // Its follow-up heartbeat turn is re-checked at its own dispatch (AgentSession).
-        admissionStale: heartbeatRequest.firingStale,
-        onAccepted: heartbeatRequest.onAccepted,
+        admissionStale: dispatch.admissionStale,
+        onAccepted: dispatch.onAccepted,
       }
     );
 
     if (!sendResult.success) {
       throw new Error(
-        `Failed to execute heartbeat: ${this.formatSendMessageError(sendResult.error)}`
+        `Failed to execute ${dispatch.label}: ${this.formatSendMessageError(sendResult.error)}`
       );
     }
   }

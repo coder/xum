@@ -8,11 +8,13 @@ import assert from "@/common/utils/assert";
 import { BASH_MONITOR_WAKE_HEADINGS } from "@/common/utils/machineTurnPrompts";
 import { shellQuote } from "@/common/utils/shell";
 import type {
+  DurableWatcherSpec,
   BashMonitorLostSummary,
   BashMonitorRegistryRecord,
   BashMonitorTerminalSummary,
 } from "@/node/services/bashMonitorRegistryStore";
 import { log } from "@/node/services/log";
+import { toWatcherTaskId } from "@/node/services/watchers/durableWatchers";
 import { MutexMap } from "@/node/utils/concurrency/mutexMap";
 import { isErrnoWithCode } from "@/node/utils/fs";
 
@@ -78,6 +80,8 @@ export interface BashMonitorProcessSnapshot {
   terminal?: BashMonitorTerminalSummary;
   lost?: BashMonitorLostSummary;
   retired: boolean;
+  /** A durable watcher's run: DurableWatchers owns its row and restarts it. */
+  durable?: DurableWatcherSpec;
 }
 
 export type BashMonitorWakeDeliveryState =
@@ -131,6 +135,8 @@ export interface BashMonitorWakeDispatch {
   cancelSignal: AbortSignal;
   onAccepted(): Promise<void>;
   onDeferred(): Promise<void>;
+  /** A durable watcher's wake context; absent sends the wake into the full context. */
+  context?: "reset" | "normal" | "compact";
 }
 
 export interface BashMonitorWakeReconcilerSnapshot {
@@ -177,6 +183,7 @@ interface DerivedSignal {
   taskAwaitable: boolean;
   deadRegistryRow: boolean;
   retired: boolean;
+  watcher?: Pick<DurableWatcherSpec, "name" | "context">;
 }
 
 interface DispatchState {
@@ -290,14 +297,52 @@ function describeReadState(signal: DerivedSignal): string {
     signal.unreadBytes != null &&
     signal.unreadBytes > BASH_MAX_TOTAL_BYTES
   ) {
+    // A watcher's filter is agent-written, so its wake never quotes it (see sectionParts).
     const filterArgs =
       `, filter: ${JSON.stringify(signal.filter)}` +
       (signal.filterExclude ? ", filter_exclude: true" : "");
     parts.push(
-      `A read returns at most ${BASH_MAX_TOTAL_BYTES} bytes. To read only the lines this monitor matches, use \`${taskAwaitCall([signal.taskId], filterArgs)}\`. A filtered read drops the other lines for good.`
+      signal.watcher != null
+        ? `A read returns at most ${BASH_MAX_TOTAL_BYTES} bytes.`
+        : `A read returns at most ${BASH_MAX_TOTAL_BYTES} bytes. To read only the lines this monitor matches, use \`${taskAwaitCall([signal.taskId], filterArgs)}\`. A filtered read drops the other lines for good.`
     );
   }
   return parts.map((part) => `\n${part}`).join("");
+}
+
+/** A wake of durable watchers only takes their context mode when they agree on it. */
+function wakeContext(signals: readonly DerivedSignal[]): BashMonitorWakeDispatch["context"] {
+  const contexts = new Set(signals.map((signal) => signal.watcher?.context));
+  const [context] = contexts;
+  return contexts.size === 1 ? context : undefined;
+}
+
+/**
+ * A signal section's name, monitor and script lines. Security (Codex review): a reset watcher
+ * wake hides the conversation, so its text carries Xum's or the user's authority, and a watcher's
+ * lines hold only Xum's text and identifiers. Its output and details are tool results to read.
+ */
+function sectionParts(signal: DerivedSignal): {
+  head: string;
+  monitorLine: string;
+  script: string;
+} {
+  if (signal.watcher != null) {
+    return {
+      head: `Durable watcher: \`${toWatcherTaskId(signal.watcher.name)}\` (task_list lists it)`,
+      monitorLine: "",
+      script: "",
+    };
+  }
+  const quoted = signal.script
+    .split("\n")
+    .map((line) => `> ${line}`)
+    .join("\n");
+  return {
+    head: `Process: ${signal.displayName ?? signal.processId}`,
+    monitorLine: `\nMonitor: /${signal.filter}/${signal.filterExclude ? " (inverted)" : ""}`,
+    script: `\nScript:\n${quoted}`,
+  };
 }
 
 function buildPrompt(signals: readonly DerivedSignal[]): string {
@@ -309,14 +354,9 @@ function buildPrompt(signals: readonly DerivedSignal[]): string {
   );
   const restartLostSignals = lostSignals.filter((signal) => signal.lost == null);
   const sections = signals.map((signal) => {
-    const displayName = signal.displayName ?? signal.processId;
-    const monitorLine = `Monitor: /${signal.filter}/${signal.filterExclude ? " (inverted)" : ""}`;
+    const { head, monitorLine, script } = sectionParts(signal);
     const readState = describeReadState(signal);
     if (signal.kind === "monitor-lost") {
-      const script = signal.script
-        .split("\n")
-        .map((line) => `> ${line}`)
-        .join("\n");
       if (signal.lost?.reason === "runtime-failure") {
         const failedOperations =
           signal.lost.failedOperations != null && signal.lost.failedOperations.length > 0
@@ -327,17 +367,17 @@ function buildPrompt(signals: readonly DerivedSignal[]): string {
             ? " (output is not currently readable)"
             : ""
           : " (no longer awaitable; the process exited or this process ID was reused)";
-        return `Process: ${displayName}\nTask ID: ${signal.taskId}${taskIdSuffix}\n${monitorLine}\nStatus: The monitor failed at runtime and will produce no further wakes; the process may still be running.${failedOperations}${readState}\nScript:\n${script}`;
+        return `${head}\nTask ID: ${signal.taskId}${taskIdSuffix}${monitorLine}\nStatus: The monitor failed at runtime and will produce no further wakes; the process may still be running.${failedOperations}${readState}${script}`;
       }
-      return `Process: ${displayName}\nTask ID: ${signal.taskId} (no longer awaitable — process was terminated)\n${monitorLine}\nStatus: Xum restarted. This background process was terminated (or orphaned if Xum crashed) and its monitor is no longer active; it will produce no further wakes.\nScript:\n${script}`;
+      return `${head}\nTask ID: ${signal.taskId} (no longer awaitable — process was terminated)${monitorLine}\nStatus: Xum restarted. This background process was terminated (or orphaned if Xum crashed) and its monitor is no longer active; it will produce no further wakes.${script}`;
     }
     if (signal.terminal != null) {
       const taskIdSuffix = signal.taskAwaitable
         ? ""
         : " (no longer awaitable — Xum restarted since it settled)";
-      return `Process: ${displayName}\nTask ID: ${signal.taskId}${taskIdSuffix}\n${monitorLine}\nStatus: ${describeTerminal(signal.terminal)}${readState}`;
+      return `${head}\nTask ID: ${signal.taskId}${taskIdSuffix}${monitorLine}\nStatus: ${describeTerminal(signal.terminal)}${readState}`;
     }
-    return `Process: ${displayName}\nTask ID: ${signal.taskId}\n${monitorLine}${readState}`;
+    return `${head}\nTask ID: ${signal.taskId}${monitorLine}${readState}`;
   });
   const terminalOnly = (signal: DerivedSignal): boolean =>
     signal.terminal != null && signal.matchOffset == null;
@@ -691,6 +731,7 @@ export class BashMonitorWakeReconciler {
         ownerWorkspaceId,
         prompt: buildWakePrompt(dispatch.signals),
         muxMetadata: buildMetadata(dispatch.signals),
+        context: wakeContext(dispatch.signals),
         cancelSignal: dispatch.controller.signal,
         onAccepted: async () => this.accept(ownerWorkspaceId, dispatch),
         onDeferred: async () => this.defer(ownerWorkspaceId, dispatch),
@@ -939,6 +980,8 @@ export class BashMonitorWakeReconciler {
           const key = signalKey(record.processId, record.createdAt);
           return !liveKeys.has(key) && !armedSince.has(key);
         })
+        // A durable watcher's row outlives its run: DurableWatchers starts the next one.
+        .filter((record) => record.durable == null)
         .map((record) => ({
           snapshot: this.fromRegistry(record, ownerWorkspaceId),
           deadRegistryRow: true,
@@ -1112,6 +1155,7 @@ export class BashMonitorWakeReconciler {
       taskAwaitable,
       deadRegistryRow,
       retired: snapshot.retired,
+      ...(snapshot.durable != null ? { watcher: snapshot.durable } : {}),
     };
   }
 
@@ -1176,7 +1220,7 @@ export class BashMonitorWakeReconciler {
           signal.terminal?.settledAt
         );
       }
-      if (signal.deadRegistryRow || signal.retired) {
+      if ((signal.deadRegistryRow || signal.retired) && signal.watcher == null) {
         await this.args.registry.remove(
           signal.ownerWorkspaceId,
           signal.processId,

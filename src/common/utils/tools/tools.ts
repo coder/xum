@@ -223,7 +223,7 @@ export interface ToolConfiguration {
    */
   xumToolBridge?: BashCallBridge;
   /** Durable watchers (bash monitor.durable): list and end them by name. */
-  watchers?: Pick<DurableWatchers, "list" | "stop" | "saved" | "arming">;
+  watchers?: Pick<DurableWatchers, "list" | "stop" | "stopRun" | "saved" | "arming">;
   /** Live session queue decision, shared with stream boundaries; never cached by process managers. */
   hasQueuedMessages?: (dispatchMode?: "tool-end" | "turn-end") => boolean;
   /**

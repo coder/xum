@@ -106,13 +106,14 @@ Use a workflow when monitoring must be reusable, resumable, or composed with oth
 
 ### Durable watcher
 
-Add `monitor.durable` to a background bash call when the condition must be watched across Xum restarts (a CI run, a deploy, a queue). Xum saves the watcher under its `display_name`, starts the script again when it exits or after a restart, and wakes you only on matching lines. The filter is RE2 syntax (no backreferences or lookarounds) and sees the first 4096 characters of a line; `wake_on_exit` does not apply.
+Add `monitor.durable` to a background bash call when the condition must be watched across Xum restarts (a CI run, a deploy, a queue). Xum saves the watcher under its `display_name`, which must be an identifier (up to 48 letters, digits, `.`, `_` or `-`, no spaces), starts the script again when it exits or after a restart, and wakes you only on matching lines. The filter is RE2 syntax (no backreferences or lookarounds) and sees the first 4096 characters of a line; `wake_on_exit` does not apply.
 
 - Print only new events: every matching line is a wake.
 - For a periodic check (a status API, a queue length), loop in the script and print a marker only when the result changes, with filter `^CHANGED`: `last=; while true; do now=$(gh pr view 123 --json state,mergeStateStatus -q '.state+" "+.mergeStateStatus'); if [ "$now" != "$last" ]; then echo "CHANGED $now"; last=$now; fi; sleep 300; done`. The first result wakes too, and so does the first one after the script restarts.
 - Wakes start with a fresh context by default (`context: "reset"`; `"compact"` summarizes first, `"normal"` keeps it). A reset wake knows only the watcher's name and its run's task ID, so name the watcher for what it watches, and use `"normal"` when the wake turn needs the conversation.
 - Watchers run on local and worktree runtimes only, never outside the sandbox, and not in sub-agent workspaces.
 - `task_list` shows each watcher as `watch:<name>`; `task_stop` with that ID ends it. A watcher expires after `expires_in_hours`, in whole hours (default 168, 7 days; at most 8760, 1 year; 0 never expires).
+- Xum restarts a script that exits after 30 s, then 60 s, 120 s and so on; after 5 exits in a row the watcher ends and wakes you once.
 
 ## Before finishing a response
 

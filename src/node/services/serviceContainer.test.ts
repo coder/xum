@@ -933,6 +933,7 @@ describe("ServiceContainer", () => {
     "projectService.watchProjectTrust",
     "agentResourceLimits.start",
     "agentSandbox.start",
+    "workspaceService.startDurableWatchers",
     "taskService.recoverInterruptedTasks",
   ];
 

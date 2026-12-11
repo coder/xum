@@ -495,6 +495,13 @@ export class ServiceContainer {
       run: () => this.agentSandbox.start(),
       bestEffort: true,
     },
+    // After agentSandbox.start: a durable watcher's run that Xum starts again must start under the
+    // published sandbox policy (Codex security review).
+    {
+      name: "workspaceService.startDurableWatchers",
+      run: () => Promise.resolve(this.workspaceService.startDurableWatchers()),
+      bestEffort: true,
+    },
     // Best-effort: a slow or failing recovery (e.g. a large instance re-launching many tasks)
     // must not keep the server from starting, and a fatal timeout crash-loops under a supervisor
     // that restarts xum, re-driving the same partial recovery each time. The listener still waits
