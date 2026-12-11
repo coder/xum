@@ -53,6 +53,8 @@ struct ShareFileTests {
     private struct Server {
         let replies: [String: String]
 
+        init(_ replies: [String: String]) { self.replies = replies }
+
         func reply(_ req: URLRequest) async throws -> (Data, URLResponse) {
             let procedure = String((req.url?.path() ?? "").split(separator: "/api/").last ?? "")
             let json = replies[procedure] ?? #"{"success":true}"#

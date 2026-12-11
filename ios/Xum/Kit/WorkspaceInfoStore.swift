@@ -1,5 +1,6 @@
 import Foundation
 import Observation
+import UniformTypeIdentifiers
 
 /// Token and cost totals of one model (`workspace.getSessionUsage` byModel entry).
 struct ModelUsage: Identifiable, Hashable, Sendable {
@@ -429,6 +430,15 @@ final class WorkspaceInfoStore {
 
     /// Text of the last artifact read, for the preview's share button.
     private(set) var lastReadText: String?
+
+    /// The artifact as a real named file for the share sheet (#8555): the entry's own name with
+    /// its extension's type, over the text the preview read. nil while there is no text to share.
+    func shareFile(for entry: ArtifactEntry) -> URL? {
+        guard let text = lastReadText else { return nil }
+        let name = (entry.path as NSString).lastPathComponent
+        let type = UTType(filenameExtension: (name as NSString).pathExtension) ?? .plainText
+        return ShareFile.make(data: Data(text.utf8), name: name, type: type)
+    }
 
     func read(_ entry: ArtifactEntry) async throws -> ArtifactContent {
         lastReadText = nil

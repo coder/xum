@@ -30,6 +30,8 @@ struct WorkspaceInfoView: View {
     @State private var shelfError: String?
     /// A bare `/goal complete` opens the Goal tab's completion summary editor.
     @State private var goalCompleteRequested = false
+    /// The artifact file the Share row presents.
+    @State private var shareItem: ShareItem?
 
     enum Tab: String, CaseIterable {
         case stats = "Stats"
@@ -234,10 +236,12 @@ struct WorkspaceInfoView: View {
     }
 
     /// Share, and the web toolbar's shelf actions: pin a workspace artifact, unpin a shelf copy.
+    /// Share cannot be a ShareLink here: a ShareLink inside a Menu presents nothing (iOS 27.2,
+    /// #8555), so the row builds the artifact's file and the sheet below presents it.
     private func artifactMenu(_ entry: ArtifactEntry) -> some View {
         Menu {
-            if let shareText = store.lastReadText {
-                ShareLink(item: shareText) { Label("Share", systemImage: "square.and.arrow.up") }
+            if store.lastReadText != nil {
+                Button { presentShare(entry) } label: { Label("Share", systemImage: "square.and.arrow.up") }
             }
             switch entry.source {
             case .workspace:
@@ -264,6 +268,7 @@ struct WorkspaceInfoView: View {
                 .glassCircle()
         }
         .accessibilityLabel("Artifact actions")
+        .sheet(item: $shareItem) { item in ShareSheet(url: item.url) }
         .alert("Could not update the shelf", isPresented: Binding(get: { shelfError != nil }, set: { if !$0 { shelfError = nil } })) {
             Button("OK", role: .cancel) {}
         } message: {
@@ -271,10 +276,21 @@ struct WorkspaceInfoView: View {
         }
     }
 
+    private func presentShare(_ entry: ArtifactEntry) {
+        guard let url = store.shareFile(for: entry) else { return }
+        shareItem = ShareItem(url: url)
+    }
+
     private func shelfAction(_ action: @escaping () async throws -> Void) {
         Task {
             do { try await action() } catch { shelfError = error.localizedDescription }
         }
+    }
+
+    /// The artifact file a Share tap presents.
+    struct ShareItem: Identifiable {
+        let url: URL
+        var id: String { url.absoluteString }
     }
 
     /// The list's own rows (WorkspaceActionItems), so names, icons and confirmations match.
@@ -330,6 +346,18 @@ struct WorkspaceInfoView: View {
             if consolidationOn { await store.loadConsolidation() }
         }
     }
+}
+
+/// The system share sheet over a file; SwiftUI presents it as a page sheet (and a popover-free
+/// form works on iPad too, so no source-view wiring is needed).
+private struct ShareSheet: UIViewControllerRepresentable {
+    let url: URL
+
+    func makeUIViewController(context: Context) -> UIActivityViewController {
+        UIActivityViewController(activityItems: [url], applicationActivities: nil)
+    }
+
+    func updateUIViewController(_ uiViewController: UIActivityViewController, context: Context) {}
 }
 
 // MARK: - Shared pieces
