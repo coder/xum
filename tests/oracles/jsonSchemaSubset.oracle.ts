@@ -3275,8 +3275,13 @@ function roundTrip(schema: Json, value: Json, nulls = true): Json {
     );
   if (Array.isArray(value) && schema.items !== undefined)
     return mapItems(schema.items, value, (items, item) => roundTrip(items, item, nulls));
-  const branch = branchesOf(schema).find((option) => accepts(option, value));
-  return branch === undefined ? value : roundTrip(branch, value, nulls);
+  // As the lift does: a value that an allOf part types (an array whose items only the part
+  // declares) goes through that part too.
+  let back = value;
+  if (Array.isArray(schema.allOf))
+    for (const part of schema.allOf) back = roundTrip(part, back, nulls);
+  const branch = branchesOf(schema).find((option) => accepts(option, back));
+  return branch === undefined ? back : roundTrip(branch, back, nulls);
 }
 
 const workflowHistory: fc.Arbitrary<SchemaHistory> = fc.record({
