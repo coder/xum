@@ -540,11 +540,15 @@ export const BridgeCallRecordSchema = z.object({
     .nullable(),
 });
 
-/** A bridged call started, spawned its work or ended, while its bash call runs in the stream. */
+/**
+ * A bridged call started, spawned its work or ended, while its bash call runs in the stream; or,
+ * with `replay`, a side-log record of a replayed message, sent before caught-up.
+ */
 export const BridgeCallEventSchema = z.object({
   type: z.literal("bridge-call"),
   workspaceId: z.string(),
   call: BridgeCallRecordSchema,
+  replay: z.boolean().optional(),
 });
 
 export const WorkflowRunAttachedEventSchema = z.object({

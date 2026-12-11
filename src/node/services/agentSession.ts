@@ -120,6 +120,7 @@ import type {
 import { WORKSPACE_DEFAULTS } from "@/constants/workspaceDefaults";
 import { COMPACTION_RETRY_INPUT_BUDGET_SCALE } from "@/constants/continuousCompaction";
 import { readTodosForSessionDir } from "@/node/services/todos/todoStorage";
+import { readBridgeCalls } from "@/node/services/xumToolBridge/bridgeCallLog";
 import {
   mergeTurnStopContinuation,
   needsTodoTurnEndNudge,
@@ -247,6 +248,7 @@ interface HeldInputEntry {
 }
 import {
   copyStreamLifecycleSnapshot,
+  type BridgeCallEvent,
   type CompletedMessagePart,
   type RuntimeStatusEvent,
   type StreamAbortReason,
@@ -3904,6 +3906,39 @@ export class AgentSession {
     }
   }
 
+  /**
+   * Bash-only: the side-log records of the replayed messages, as `bridge-call` events marked
+   * `replay`. A bridged call has no transcript row, so without them a reloaded chat would show
+   * its bash cards without the calls they made and lose the todo list those calls wrote. Never
+   * throws: an unreadable side log replays no records.
+   */
+  private async replayBridgeCalls(
+    listener: (event: AgentSessionReplayEvent) => void,
+    messageIds: ReadonlySet<string>
+  ): Promise<void> {
+    if (messageIds.size === 0) return;
+    let records: Awaited<ReturnType<typeof readBridgeCalls>>;
+    try {
+      records = await readBridgeCalls(path.join(this.config.sessionsDir, this.workspaceId));
+    } catch (error) {
+      log.warn("onChat replay: could not read the bridge call log", {
+        workspaceId: this.workspaceId,
+        error: getErrorMessage(error),
+      });
+      return;
+    }
+    for (const call of records) {
+      if (!messageIds.has(call.messageId)) continue;
+      const event: BridgeCallEvent = {
+        type: "bridge-call",
+        workspaceId: this.workspaceId,
+        call,
+        replay: true,
+      };
+      listener({ workspaceId: this.workspaceId, message: event });
+    }
+  }
+
   private async emitHistoricalEvents(
     listener: (event: AgentSessionReplayEvent) => void,
     mode?: OnChatMode,
@@ -3951,6 +3986,8 @@ export class AgentSession {
     // stringify per row. Turned off after the history loop so the partial and every later
     // emission stay single and in order.
     let batchingRows = batchReplay;
+    // The rows this replay sent: their side-log records follow them (replayBridgeCalls).
+    const replayedMessageIds = new Set<string>();
     let pendingBatch: ChatMuxMessage[] = [];
     let pendingBatchTextLength = 0;
     const flushReplayBatch = (): void => {
@@ -3980,6 +4017,7 @@ export class AgentSession {
         return false;
       }
       emittedReplayMessages = true;
+      replayedMessageIds.add(validation.data.id);
       if (batchingRows) {
         const textLength = getBatchableRowTextLength(validation.data);
         if (textLength !== undefined) {
@@ -4416,6 +4454,8 @@ export class AgentSession {
         // duplicate text/tool output when combined with replayed stream events.
         emitReplayMessage({ ...partial, type: "message" });
       }
+      if (streamInfo) replayedMessageIds.add(streamInfo.messageId);
+      await this.replayBridgeCalls(listener, replayedMessageIds);
 
       // Re-emit current init state for all replay modes. Incremental reconnects can
       // otherwise miss init-end while disconnected and remain stuck in running state.
