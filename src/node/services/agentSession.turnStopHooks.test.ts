@@ -101,6 +101,8 @@ async function setup(
     whileStreaming?: (turn: number, h: AgentSessionHarness) => void;
     /** Every turn's status page earns the Agent interface view's turn-end nudge. */
     statusPageNeedsNudge?: boolean;
+    /** The status page check itself (statusPageNeedsNudge stands in for a fixed answer). */
+    statusPageNudge?: NonNullable<AgentSessionAIService["statusPageTurnEndNudge"]>;
     /** The turn-end layout audit: its answer for each call (the audit itself is not under test). */
     layoutNudge?: NonNullable<AgentSessionAIService["layoutTurnEndNudge"]>;
     session?: Omit<AgentSessionHarnessOptions, "workspaceId" | "aiEmitter" | "aiServiceOverrides">;
@@ -119,6 +121,7 @@ async function setup(
         ? { statusPageTurnEndNudge: () => Promise.resolve(STATUS_PAGE_TURN_END_NUDGE) }
         : {}),
       ...(input.layoutNudge != null ? { layoutTurnEndNudge: input.layoutNudge } : {}),
+      ...(input.statusPageNudge != null ? { statusPageTurnEndNudge: input.statusPageNudge } : {}),
       streamMessage: mock<AgentSessionAIService["streamMessage"]>((request) => {
         requests.push(request);
         const messageId = `a${++turns}`;
@@ -1188,6 +1191,53 @@ describe("todo turn-end nudge", () => {
     expect(streams()).toBe(3);
     // The nudge names todo_write as the `xum tool` command the turn runs it as.
     expect(await userTexts(h)).toEqual(["fix the bug", "now lint", BASH_ONLY_TODO_TURN_END_NUDGE]);
+  });
+
+  // Bash-only: `xum tool status_update` has no part, so the status page check gets the turn's
+  // side-log calls; a flat turn gets none.
+  test.each([
+    { name: "bash-only", toolMode: "bashOnly" as const, seen: [[], ["status_update"]] },
+    { name: "flat", toolMode: undefined, seen: [null, null] },
+  ])("the status page check of a $name turn reads its bridged calls", async (row) => {
+    const seen: Array<string[] | null> = [];
+    const { h } = await setup({
+      parts: () => [
+        {
+          type: "dynamic-tool",
+          toolCallId: "bash-1",
+          toolName: "bash",
+          input: { command: "xum tool status_update", description: "status" },
+          state: "output-available",
+          output: { success: true, output: "", exitCode: 0, wall_duration_ms: 1 },
+        },
+      ],
+      toolMode: row.toolMode,
+      statusPageNudge: async (_workspaceId, input) => {
+        const bridged = await input.bridgedCalls?.read();
+        seen.push(bridged == null ? null : [...bridged.values()].flat().map((c) => c.toolName));
+        return null;
+      },
+    });
+    await h.session.sendMessage("fix the bug", options);
+    await settle(h);
+    await new BridgeCallLog({
+      sessionsDir: h.config.sessionsDir,
+      openCallsDir: path.join(h.config.rootDir, BRIDGE_OPEN_CALLS_DIR),
+    }).end(
+      {
+        workspaceId,
+        callId: "xumtool-status",
+        messageId: "a2",
+        parentToolCallId: "bash-1",
+        toolName: "status_update",
+      },
+      { input: { update: "Fixing" }, output: { success: true }, ui_only: null, ok: true }
+    );
+
+    await h.session.sendMessage("now lint", options);
+    await settle(h);
+
+    expect(seen).toEqual(row.seen);
   });
 
   test("the nudge reads the list in the session's SessionFiles", async () => {

@@ -1,4 +1,5 @@
 import { createAssistantMessageId } from "@/node/services/utils/messageIds";
+import type { TurnBridgedCalls } from "@/common/utils/tools/bridgeCalls";
 import { workspaceSecrets } from "@/node/services/utils/multiProjectSecrets";
 import { secretsToRecord } from "@/common/types/secrets";
 import { eventSpine, type RequestAssemblySnapshot } from "./events/eventSpine";
@@ -633,7 +634,12 @@ export class AIService extends EventEmitter {
    */
   async statusPageTurnEndNudge(
     workspaceId: string,
-    input: { messageId: string; parts: readonly CompletedMessagePart[]; bashOnly?: boolean }
+    input: {
+      messageId: string;
+      parts: readonly CompletedMessagePart[];
+      bashOnly?: boolean;
+      bridgedCalls?: TurnBridgedCalls;
+    }
   ): Promise<string | null> {
     const taken = this.turnRequestBuilder.takeAgentInterfaceStatusPageTurn(
       workspaceId,
@@ -651,6 +657,7 @@ export class AIService extends EventEmitter {
         this.isExperimentEnabled(EXPERIMENT_IDS.ARTIFACTS) &&
         this.isExperimentEnabled(EXPERIMENT_IDS.ARTIFACTS_AGENT_INTERFACE),
       parts: input.parts,
+      bridgedCalls: input.bridgedCalls,
     });
     if (!needed) return null;
     if (turn?.statusPageAgent !== true) return STATUS_PAGE_TURN_END_NUDGE;

@@ -1,4 +1,5 @@
 import type { CompactionHistoryDeletion } from "./compactionCancellation";
+import type { BridgedCallsByBashCall, TurnBridgedCalls } from "@/common/utils/tools/bridgeCalls";
 import { getSendProviderOptions } from "@/common/utils/ai/chatServiceTier";
 import { isWorkspaceProjectTrusted } from "@/node/utils/projectTrust";
 import { resolvePlanFileLocation } from "@/node/utils/runtime/planLocation";
@@ -1101,6 +1102,8 @@ export interface AgentSessionAIService extends BranchSummaryAiService {
       parts: readonly CompletedMessagePart[];
       /** The turn ran bash-only: the nudge names `xum tool` commands. */
       bashOnly?: boolean;
+      /** A bash-only turn's: its `xum tool status_update` call has no part. */
+      bridgedCalls?: TurnBridgedCalls;
     }
   ): Promise<string | null>;
   /** The layout nudge for HTML artifacts that are due for an audit, or null. Absent: never. */
@@ -11052,19 +11055,30 @@ export class AgentSession {
   /** A bash-only turn's todo_write calls are in the side log, as its bash calls' bridged calls. */
   private async readTodoTurnEndNudge(
     payload: StreamEndEvent,
-    bashOnly: boolean
+    bridgedCalls: TurnBridgedCalls | undefined
   ): Promise<string | null> {
     const needed = await needsTodoTurnEndNudge({
       sessionDir: path.join(this.config.sessionsDir, this.workspaceId),
       messageId: payload.messageId,
       parts: payload.parts,
       files: this.historyService.files,
-      ...(bashOnly
-        ? { readBridgedCalls: () => this.historyService.readBridgedCalls(this.workspaceId) }
-        : {}),
+      readBridgedCalls: bridgedCalls?.read,
     });
     if (!needed) return null;
-    return bashOnly ? BASH_ONLY_TODO_TURN_END_NUDGE : TODO_TURN_END_NUDGE;
+    return bridgedCalls == null ? TODO_TURN_END_NUDGE : BASH_ONLY_TODO_TURN_END_NUDGE;
+  }
+
+  /**
+   * A bash-only turn's `xum tool` calls, which only the side log holds: read at most once per
+   * turn end, and only by a check that needs them. Undefined for any other turn.
+   */
+  private turnBridgedCalls(payload: StreamEndEvent): TurnBridgedCalls | undefined {
+    if (payload.metadata.toolMode !== "bashOnly") return undefined;
+    let read: Promise<BridgedCallsByBashCall> | undefined;
+    return {
+      messageId: payload.messageId,
+      read: () => (read ??= this.historyService.readBridgedCalls(this.workspaceId)),
+    };
   }
 
   /**
@@ -11089,14 +11103,16 @@ export class AgentSession {
     const nudges: string[] = [];
     // A bash-only turn calls Xum's tools as `xum tool` commands: the nudges name those.
     const bashOnly = payload.metadata.toolMode === "bashOnly";
+    const bridgedCalls = this.turnBridgedCalls(payload);
     const todoNudge = provenance.startedByUserMessage
-      ? await this.readTodoTurnEndNudge(payload, bashOnly)
+      ? await this.readTodoTurnEndNudge(payload, bridgedCalls)
       : null;
     if (todoNudge != null) nudges.push(todoNudge);
     const statusPageNudge = await this.aiService.statusPageTurnEndNudge?.(this.workspaceId, {
       messageId: payload.messageId,
       parts: payload.parts,
       bashOnly,
+      bridgedCalls,
     });
     if (statusPageNudge != null) nudges.push(statusPageNudge);
     const layoutNudge = await this.readLayoutNudge(provenance, payload.messageId, {

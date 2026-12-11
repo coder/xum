@@ -70,6 +70,13 @@ export type BridgedCallsByBashCall = ReadonlyMap<string, readonly NestedToolCall
 
 export const NO_BRIDGED_CALLS: BridgedCallsByBashCall = new Map();
 
+/** A bash-only turn's `xum tool` calls: the side log, read when a reader needs it. */
+export interface TurnBridgedCalls {
+  /** The turn's assistant message: its bash calls key their bridged calls. */
+  messageId: string;
+  read: () => Promise<BridgedCallsByBashCall>;
+}
+
 /** The bridged calls a message's tool part made: a bash call's, else none. */
 export function bridgedCallsOfPart(
   bridged: BridgedCallsByBashCall,

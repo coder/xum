@@ -3,6 +3,7 @@ import {
   ARTIFACT_THEME_VARIABLES,
 } from "@/common/constants/artifacts";
 import { createHash } from "node:crypto";
+import { partsWithBridgedCalls, type TurnBridgedCalls } from "@/common/utils/tools/bridgeCalls";
 import type { CompletedMessagePart } from "@/common/types/stream";
 import type { ArtifactsLocation, AvailableArtifactsLocation } from "./artifactsOperations";
 import { readArtifactBytesAtLocation, writeArtifactAtLocation } from "./artifactsOperations";
@@ -161,11 +162,14 @@ export async function needsStatusPageTurnEndNudge(input: {
   turn: AgentInterfaceStatusPageTurn | undefined;
   viewEnabled: boolean;
   parts: readonly CompletedMessagePart[];
+  /** A bash-only turn's: its status_update and other `xum tool` calls have no part. */
+  bridgedCalls?: TurnBridgedCalls;
 }): Promise<boolean> {
   if (input.turn == null || !input.viewEnabled) return false;
+  const parts = await partsWithTurnBridgedCalls(input.parts, input.bridgedCalls);
   // The status page agent applies an update after the call returns, maybe after this turn ends,
   // so the page can still look untouched: a sent update is enough.
-  if (input.turn.statusPageAgent === true && sentStatusUpdate(input.parts)) return false;
+  if (input.turn.statusPageAgent === true && sentStatusUpdate(parts)) return false;
   const abortSignal = AbortSignal.timeout(STATUS_PAGE_TURN_END_READ_TIMEOUT_MS);
   const location = await resolveStatusPageLocation(input.turn.resolveLocation, abortSignal);
   if (location == null) return false;
@@ -180,8 +184,19 @@ export async function needsStatusPageTurnEndNudge(input: {
   if (page.kind !== "page") return false;
   return (
     page.unpublished ||
-    (page.fingerprint === input.turn.startFingerprint && madeSuccessfulToolCall(input.parts))
+    (page.fingerprint === input.turn.startFingerprint && madeSuccessfulToolCall(parts))
   );
+}
+
+/** A bash-only turn's parts with each bash call's `xum tool` calls after it (the side log). */
+async function partsWithTurnBridgedCalls(
+  parts: readonly CompletedMessagePart[],
+  bridgedCalls: TurnBridgedCalls | undefined
+): Promise<readonly CompletedMessagePart[]> {
+  if (bridgedCalls == null) return parts;
+  const bridged = await bridgedCalls.read();
+  // Each joined call is a dynamic-tool part in the shape flat mode stores.
+  return partsWithBridgedCalls(bridgedCalls.messageId, parts, bridged) as CompletedMessagePart[];
 }
 
 function isSuccessfulToolCall(call: { state: string; output?: unknown }): boolean {
