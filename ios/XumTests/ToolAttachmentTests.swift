@@ -182,7 +182,7 @@ struct ToolAttachmentTests {
 
     @Test func nonMarkdownDisplayFileHasNoPreview() {
         let cards = ToolAttachments.cards(contentResult([displayFile(.string(markdownBase64("<h1>hi</h1>")), "text/html", filename: "index.html", size: .number(11))]))
-        guard cards.count == 1, case .displayFile(_, let filename, let size, let preview, let data) = cards[0] else { Issue.record("expected displayFile"); return }
+        guard cards.count == 1, case .displayFile(let mediaType, let filename, let size, let preview, let data) = cards[0] else { Issue.record("expected displayFile"); return }
         #expect(filename == "index.html")
         #expect(mediaType == "text/html")
         #expect(size == 11)
