@@ -108,6 +108,7 @@ import {
   GOAL_CONTINUATION_KIND,
   GOAL_CONTINUATION_IDLE_CONSUMER_NAME,
 } from "@/constants/goals";
+import { exitAfterStdoutFlush, trackStdioWrites } from "./processExit";
 import type { GoalRecordV1 } from "@/common/types/goal";
 
 // Display labels for CLI help (OFF, LOW, MED, HIGH, MAX).
@@ -1583,27 +1584,7 @@ function reportFatalError(kind: string, prefix: string, error: unknown): void {
 }
 
 function exitAfterStreamFlush(exitCode: number): void {
-  const pending = [process.stdout, process.stderr].filter((stream) => stream.writableNeedDrain);
-  const exit = () => process.exit(exitCode);
-  if (pending.length === 0) {
-    exit();
-    return;
-  }
-  let remaining = pending.length;
-  for (const stream of pending) {
-    let settled = false;
-    const settleOne = () => {
-      if (settled) return;
-      settled = true;
-      remaining -= 1;
-      if (remaining <= 0) exit();
-    };
-    stream.once("drain", settleOne);
-    stream.once("error", settleOne);
-    stream.once("close", settleOne);
-  }
-  // Ref'd on purpose: keep the event loop alive until the flush window closes.
-  setTimeout(exit, 5000);
+  exitAfterStdoutFlush(exitCode, 5000);
 }
 
 // Last-resort handlers: without them a stray rejection or throw (e.g. from a
@@ -1623,6 +1604,8 @@ process.on("unhandledRejection", (reason) => {
   }
 });
 
+trackStdioWrites();
+
 // Keep process alive - Bun may exit when stdin closes even if async work is pending
 const keepAliveInterval = setInterval(() => {
   // No-op to keep event loop alive
@@ -1631,22 +1614,10 @@ const keepAliveInterval = setInterval(() => {
 main()
   .then((exitCode) => {
     clearInterval(keepAliveInterval);
-    // Flush stdout before exiting — process.exit() kills immediately and may
-    // drop buffered writes (e.g. the run-complete JSON line piped to tee in benchmarks).
-    if (process.stdout.writableNeedDrain) {
-      const exit = () => process.exit(exitCode);
-      process.stdout.once("drain", exit);
-      // Safety: if the downstream consumer closes (broken pipe), exit
-      // immediately. The backpressure timeout must be generous: the final
-      // --json stream-end + run-complete lines can be hundreds of KB, and a
-      // 1s cap was observed truncating them mid-line under pipe backpressure,
-      // silently losing cost telemetry in benchmark runs.
-      process.stdout.once("error", exit);
-      process.stdout.once("close", exit);
-      setTimeout(exit, 30_000).unref();
-    } else {
-      process.exit(exitCode);
-    }
+    // Flush stdout before exiting: process.exit() drops unwritten output, such as the
+    // run-complete line piped to tee in benchmarks. The wait must be generous: the final
+    // --json stream-end + run-complete lines can be megabytes when the run attached images.
+    exitAfterStdoutFlush(exitCode, 30_000);
   })
   .catch((error) => {
     clearInterval(keepAliveInterval);
