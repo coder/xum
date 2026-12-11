@@ -2693,25 +2693,52 @@ const CAMPAIGN_SHAPES: readonly Shape[] = [
   },
 ];
 
-/** The constructed histories of `shapes` on each of `paths`, entering the `states` they declare. */
+/** How many seeds after a base's own a constructed history tries to reach its named states. */
+const SEED_TRIES = 64;
+
+/**
+ * The constructed histories of `shapes` on each of `paths`, entering the `states` they declare.
+ * With `reached`, a base whose drawn values miss a named state moves to the next seed that enters
+ * them all: a schema that admits few values can draw none in VALUE_ATTEMPTS tries on a rare seed,
+ * and a constructed history must enter its states on every base (#8525's seed sweep).
+ */
 function constructedSchemas(
   paths: readonly SchemaPath[],
   states: readonly string[],
-  shapes: readonly Shape[] = SHAPES
+  shapes: readonly Shape[] = SHAPES,
+  reached?: (plan: SchemaPlan) => string[]
 ) {
   return paths.flatMap((path) =>
     shapes
       .filter((shape) => shape.paths?.includes(path) ?? true)
-      .map((shape) => ({
-        name: `${shape.name} (${path})`,
-        enters: [`a ${path} schema`, ...shape.enters.filter((state) => states.includes(state))],
-        build: (generated: SchemaHistory): SchemaHistory => ({
+      .map((shape) => {
+        const enters = [
+          `a ${path} schema`,
+          ...shape.enters.filter((state) => states.includes(state)),
+        ];
+        const at = (seed: number): SchemaHistory => ({
           path,
           root: shape.root,
-          seed: generated.seed,
+          seed,
           raw: shape.raw ?? null,
-        }),
-      }))
+        });
+        const entersAll = (history: SchemaHistory): boolean => {
+          const entered = reached?.(resolveSchema(history)) ?? [];
+          return enters.every((state) => entered.includes(state));
+        };
+        return {
+          name: `${shape.name} (${path})`,
+          enters,
+          build: (generated: SchemaHistory): SchemaHistory => {
+            if (reached === undefined) return at(generated.seed);
+            for (let k = 0; k < SEED_TRIES; k++) {
+              const history = at((generated.seed + k) % 2 ** 31);
+              if (entersAll(history)) return history;
+            }
+            return at(generated.seed);
+          },
+        };
+      })
   );
 }
 
@@ -2754,7 +2781,7 @@ oracleProperty({
     measured: measuredBesides(SOUND_STATES),
     constructed: [
       ...constructedSchemas(PATHS, SOUND_STATES),
-      ...constructedSchemas(PATHS, SOUND_STATES, CAMPAIGN_SHAPES),
+      ...constructedSchemas(PATHS, SOUND_STATES, CAMPAIGN_SHAPES, schemaStates),
     ],
   },
   resolve: resolveSchema,
@@ -2962,7 +2989,7 @@ oracleProperty({
     measured: measuredBesides(FAITHFUL_STATES),
     constructed: [
       ...constructedSchemas(PATHS, FAITHFUL_STATES),
-      ...constructedSchemas(PATHS, FAITHFUL_STATES, CAMPAIGN_SHAPES),
+      ...constructedSchemas(PATHS, FAITHFUL_STATES, CAMPAIGN_SHAPES, schemaStates),
     ],
   },
   resolve: resolveSchema,
@@ -3084,7 +3111,7 @@ oracleProperty({
       ...constructedSchemas(["workflow"], ROUND_TRIP_STATES).filter(
         (history) => history.enters.length > 1
       ),
-      ...constructedSchemas(["workflow"], ROUND_TRIP_STATES, CAMPAIGN_SHAPES),
+      ...constructedSchemas(["workflow"], ROUND_TRIP_STATES, CAMPAIGN_SHAPES, schemaStates),
     ],
   },
   resolve: resolveSchema,
@@ -3386,7 +3413,7 @@ oracleProperty({
     measured: measuredBesides(MCP_SHAPE_STATES),
     constructed: [
       ...constructedSchemas(["mcp"], MCP_SHAPE_STATES),
-      ...constructedSchemas(["mcp"], MCP_SHAPE_STATES, CAMPAIGN_SHAPES),
+      ...constructedSchemas(["mcp"], MCP_SHAPE_STATES, CAMPAIGN_SHAPES, mcpShapeStates),
     ],
   },
   resolve: resolveSchema,
