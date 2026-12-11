@@ -9,10 +9,10 @@ import {
   replayPendingArtifactInteractions,
 } from "@/node/services/artifactInteractions";
 import { log } from "@/node/services/log";
-import { getErrorMessage } from "@/common/utils/errors";
-import { interruptWorkflowRun } from "@/node/services/workflows/WorkflowService";
+import { getWorkflowRun, interruptWorkflowRun } from "@/node/services/workflows/WorkflowService";
 import {
   endBridgeCallsLeftOpen,
+  interruptRunLeftOpen,
   stopTaskLeftOpen,
 } from "@/node/services/xumToolBridge/bridgeRestart";
 import { installBrotliResponseGuard } from "@/node/utils/network/brotliResponseGuard";
@@ -794,15 +794,15 @@ export class ServiceContainer {
           workspaceId,
           taskId
         ),
-      interruptRun: async (workspaceId, runId) => {
-        await interruptWorkflowRun(this.toORPCContext(), { workspaceId, runId }).catch(
-          (error: unknown) => {
-            // A run that already ended cannot be interrupted, and needs not be.
-            log.debug("[startup] bridged workflow run not interrupted", {
-              runId,
-              error: getErrorMessage(error),
-            });
-          }
+      interruptRun: (workspaceId, runId) => {
+        const context = this.toORPCContext();
+        return interruptRunLeftOpen(
+          {
+            interruptRun: (input) => interruptWorkflowRun(context, input),
+            getRun: (input) => getWorkflowRun(context, input),
+          },
+          workspaceId,
+          runId
         );
       },
     });

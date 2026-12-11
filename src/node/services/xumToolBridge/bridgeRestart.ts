@@ -11,6 +11,7 @@ import { log } from "@/node/services/log";
 import type { TaskService } from "@/node/services/taskService";
 import { isWorkspaceTurnTaskId } from "@/node/services/taskHandleStore";
 import type { WorkspaceTurnManager } from "@/node/services/workspaceTurnManager";
+import { isTerminalWorkflowRunStatus, type WorkflowRunStatus } from "@/common/types/workflow";
 import { consumeBridgedTurnWake } from "./bridgedCall";
 import {
   BRIDGE_CALL_LOG_FILE,
@@ -63,6 +64,39 @@ export async function stopTaskLeftOpen(
     { ownerWorkspaceId: workspaceId, consumingWorkspaceId: workspaceId, handleId: taskId },
     Promise.resolve()
   );
+}
+
+/** The workflow calls that end a run a call left open. */
+export interface BridgedRunInterrupter {
+  interruptRun: (input: { workspaceId: string; runId: string }) => Promise<unknown>;
+  getRun: (input: {
+    workspaceId: string;
+    runId: string;
+  }) => Promise<{ status: WorkflowRunStatus } | null>;
+}
+
+/**
+ * BridgeRestartDeps.interruptRun: interrupts a workflow run. A run that already ended, or no longer
+ * exists, needs no interrupt. Any other failure propagates, so the call keeps its record for the
+ * next start; a failed run counts as not ended, as it still holds the children its interrupt stops.
+ */
+export async function interruptRunLeftOpen(
+  workflows: BridgedRunInterrupter,
+  workspaceId: string,
+  runId: string
+): Promise<void> {
+  try {
+    await workflows.interruptRun({ workspaceId, runId });
+  } catch (error) {
+    const run = await workflows.getRun({ workspaceId, runId });
+    if (run != null && (run.status === "failed" || !isTerminalWorkflowRunStatus(run.status))) {
+      throw error;
+    }
+    log.debug("[startup] bridged workflow run already ended", {
+      runId,
+      error: getErrorMessage(error),
+    });
+  }
 }
 
 /** How a wake names a call: the tool and the task title, target or script it was given. */

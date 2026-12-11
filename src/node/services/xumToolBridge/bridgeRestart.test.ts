@@ -3,7 +3,7 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { DisposableTempDir } from "@/node/services/tempDir";
 import { BridgeCallLog, readBridgeCalls, type BridgeCallKey } from "./bridgeCallLog";
-import { endBridgeCallsLeftOpen } from "./bridgeRestart";
+import { endBridgeCallsLeftOpen, interruptRunLeftOpen } from "./bridgeRestart";
 
 const dirs: DisposableTempDir[] = [];
 afterEach(() => {
@@ -29,6 +29,35 @@ function key(workspaceId: string, callId: string, toolName: string): BridgeCallK
 }
 
 describe("a restart ends the blocking calls left open", () => {
+  test("keeps a call whose run's interrupt failed, and closes one whose run had already ended", async () => {
+    const root = await xumRoot("bridge-restart-run-fails", ["ws-1"]);
+    const sideLog = root.sideLog();
+    const runs: Record<string, string> = { live: "running", done: "completed", kept: "failed" };
+    for (const runId of Object.keys(runs)) {
+      const call = key("ws-1", `c-${runId}`, "workflow_run");
+      await sideLog.start(call, { script_path: `${runId}.js` }, null);
+      await sideLog.spawned(call, { script_path: `${runId}.js` }, { kind: "workflow_run", runId });
+    }
+    // Every interrupt fails, as a failed status write or child stop would.
+    const workflows = {
+      interruptRun: () => Promise.reject(new Error("status write failed")),
+      getRun: (input: { runId: string }) =>
+        Promise.resolve({ status: runs[input.runId] as "running" | "completed" | "failed" }),
+    };
+
+    const notices = await endBridgeCallsLeftOpen({
+      sideLog,
+      stopTask: () => Promise.resolve(),
+      interruptRun: (ws, runId) => interruptRunLeftOpen(workflows, ws, runId),
+    });
+
+    // A failed run still holds the children its interrupt stops.
+    const open = (await sideLog.listOpenCalls()).map((call) => call.callId).sort();
+    expect(open).toEqual(["c-kept", "c-live"]);
+    expect(notices.get("ws-1")).toContain("It could not interrupt workflow run live");
+    expect(notices.get("ws-1")).toContain("It interrupted workflow run done.");
+  });
+
   test("tries every child when one stop fails, and keeps the call open for the next start", async () => {
     const root = await xumRoot("bridge-restart-stop-fails", ["ws-1"]);
     const sideLog = root.sideLog();
