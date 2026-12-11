@@ -29,6 +29,7 @@ import { tool, type Tool } from "ai";
 import { z } from "zod";
 
 import { createMuxMessage, type MuxMessage } from "@/common/types/message";
+import type { BridgeCallRecord } from "@/common/types/stream";
 import type { ToolSearchStreamState } from "@/common/utils/tools/toolCatalog";
 import { attachModelOnlyToolNotifications } from "@/common/utils/tools/internalToolResultFields";
 import { createRuntime } from "@/node/runtime/runtimeFactory";
@@ -38,6 +39,7 @@ import { mcpToModelOutput } from "./mcpClient";
 import { wrapMCPTools } from "./mcpServerManager";
 import { createStreamManagerForTests } from "./streamManager.testHarness";
 import { ToolCallDisplayRegistry } from "./toolCallDisplayRegistry";
+import { withResultCalls } from "./tools/bashResultCalls";
 import { withExecutionScope } from "./tools/withExecutionScope";
 import { createTestHistoryService } from "./testHistoryService";
 import { assemblePromptPayload, formatMcpWarningSection } from "./turnContextAssembler";
@@ -375,7 +377,7 @@ function hasConversationBreakpoint(body: WireBody): boolean {
 async function expectNextTurnExtendsLastStep(params: {
   tools: Record<string, Tool>;
   firstTurn: ScriptedStep[];
-}): Promise<void> {
+}): Promise<WireBody> {
   const anthropic = createScriptedAnthropic();
   await appendUser("Start the job and wait for it.");
   const firstTurnBodies = await runTurn(anthropic, params.tools, params.firstTurn);
@@ -387,7 +389,9 @@ async function expectNextTurnExtendsLastStep(params: {
     params.tools,
     toolThenTextTurn("probe", "call-next")
   );
-  expectExtendsLastStep(firstTurnBodies[firstTurnBodies.length - 1], nextFirst, MONITOR_WAKE);
+  const lastStep = firstTurnBodies[firstTurnBodies.length - 1];
+  expectExtendsLastStep(lastStep, nextFirst, MONITOR_WAKE);
+  return lastStep;
 }
 
 /**
@@ -716,6 +720,53 @@ describe("prompt-cache prefix: next turn vs the previous turn's last step", () =
       tools: { attach_file: attachFile, probe: plainTool("probe") },
       firstTurn: toolThenTextTurn("attach_file", "call-1"),
     });
+  });
+
+  // Bash-only: a bash call's own `xum tool` calls have no rows. Its result carries the media of
+  // its attach_file calls, which the step's extraction moves after the result as for attach_file,
+  // and its new_context request in ui_only, which no request sends (bashResultCalls.ts).
+  test("a bash result carrying its bridged attach_file and new_context keeps the prefix", async () => {
+    const ended = (toolName: string, output: unknown): BridgeCallRecord => ({
+      callId: `xumtool-${toolName}`,
+      messageId: "assistant-1",
+      parentToolCallId: "call-1",
+      toolName,
+      input: {},
+      ts: 1,
+      processId: null,
+      work: null,
+      result: { output, ui_only: null, ok: true, ts: 2 },
+    });
+    const calls = [
+      ended("attach_file", {
+        type: "content",
+        value: [
+          { type: "text", text: "[Attachment prepared: a.png]" },
+          { type: "media", data: ONE_PIXEL_PNG, mediaType: "image/png", filename: "a.png" },
+        ],
+      }),
+      ended("new_context", { success: true, status: "scheduled", message: "A new window." }),
+    ];
+    const bash = tool({
+      description: "bash tool",
+      inputSchema: z.object({ script: z.string() }),
+      execute: () =>
+        Promise.resolve(
+          withResultCalls(
+            { success: true, output: "done", exitCode: 0, wall_duration_ms: 1 },
+            calls
+          )
+        ),
+    });
+    const lastStep = await expectNextTurnExtendsLastStep({
+      tools: { bash, probe: plainTool("probe") },
+      firstTurn: toolThenTextTurn("bash", "call-1"),
+    });
+    // The model gets the image once, as an image, and nothing of ui_only.
+    const sent = JSON.stringify(lastStep.messages);
+    expect(sent.split(ONE_PIXEL_PNG).length - 1).toBe(1);
+    expect(sent).toContain('"type":"image"');
+    expect(sent).not.toContain("new_context");
   });
 });
 

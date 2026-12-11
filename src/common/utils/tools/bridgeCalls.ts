@@ -9,7 +9,10 @@ import type { NestedToolCall } from "@/common/orpc/schemas/message";
 import type { BridgeCallRecord } from "@/common/types/stream";
 import { isDynamicToolPart } from "@/common/types/toolParts";
 import { isPlainObject } from "@/common/utils/isPlainObject";
-import { TOOL_OUTPUT_UI_ONLY_FIELD } from "@/common/utils/tools/toolOutputUiOnly";
+import {
+  getToolOutputUiOnly,
+  TOOL_OUTPUT_UI_ONLY_FIELD,
+} from "@/common/utils/tools/toolOutputUiOnly";
 
 const BRIDGE_CALL_ID_PREFIX = "xumtool-";
 
@@ -77,4 +80,13 @@ export function bridgeCallsByBashCall(
     calls.push(bridgeCallAsNestedCall(record));
   }
   return byBashCall;
+}
+
+/**
+ * Whether a bash result asks for a new context window: its own `xum tool new_context` call
+ * succeeded while it ran in the foreground (bash-only). The fact rides in ui_only, which no
+ * request sends.
+ */
+export function bashResultRequestsNewContext(output: unknown): boolean {
+  return getToolOutputUiOnly(output)?.new_context?.requested === true;
 }

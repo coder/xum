@@ -168,10 +168,20 @@ export interface NotifyUiOnlyPayload {
   workspaceId?: string;
 }
 
+/**
+ * Bash-only: the bash call's own `xum tool new_context` call asked for a new context window,
+ * which starts when the bash call ends. Not in the result schemas (PTC types its results from
+ * them), so flat and PTC tool descriptions keep their bytes.
+ */
+export interface NewContextUiOnlyPayload {
+  requested: true;
+}
+
 export interface ToolOutputUiOnly {
   ask_user_question?: AskUserQuestionUiOnlyPayload;
   file_edit?: FileEditUiOnlyPayload;
   notify?: NotifyUiOnlyPayload;
+  new_context?: NewContextUiOnlyPayload;
 }
 
 export interface ToolOutputUiOnlyFields {

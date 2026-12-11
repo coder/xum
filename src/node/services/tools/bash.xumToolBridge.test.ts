@@ -1,10 +1,14 @@
 import { afterEach, describe, expect, it } from "bun:test";
+import { existsSync } from "fs";
 import * as fs from "fs/promises";
 import * as path from "path";
 import { randomUUID } from "crypto";
+import { tool, type Tool } from "ai";
+import { z } from "zod";
 import type { BashToolResult } from "@/common/types/tools";
 import { bashInput } from "@/common/utils/tools/bashInput";
 import type { ToolConfiguration } from "@/common/utils/tools/tools";
+import { bashResultRequestsNewContext } from "@/common/utils/tools/bridgeCalls";
 import type { AgentSandboxPolicy } from "@/node/runtime/sandbox/agentSandboxTargets";
 import { BackgroundProcessManager } from "@/node/services/backgroundProcessManager";
 import { XumToolBridgeService } from "@/node/services/xumToolBridge/xumToolBridgeService";
@@ -28,7 +32,7 @@ function setHostEnv(name: string, value: string): void {
   });
 }
 
-function setup(options: { bridge: boolean }) {
+function setup(options: { bridge: boolean; tools?: Record<string, Tool> }) {
   const dir = new TestTempDir("bash-xum-tool-bridge");
   cleanups.push(() => dir[Symbol.dispose]());
   const workspaceId = `bridge-${randomUUID().slice(0, 8)}`;
@@ -50,11 +54,9 @@ function setup(options: { bridge: boolean }) {
   config.backgroundProcessManager = manager;
   config.trusted = true;
   if (options.bridge) {
-    config.xumToolBridge = bridge.forTurn({
-      workspaceId,
-      messageId: "assistant-1",
-      agentId: "exec",
-    }).bash;
+    const turn = bridge.forTurn({ workspaceId, messageId: "assistant-1", agentId: "exec" });
+    if (options.tools) turn.publishTools(options.tools);
+    config.xumToolBridge = turn.bash;
   }
   setHostEnv("XUM_SERVER_AUTH_TOKEN", HOST_TOKEN);
   setHostEnv("MUX_SERVER_AUTH_TOKEN", HOST_TOKEN);
@@ -188,4 +190,69 @@ describe("bash with the xum tool bridge", () => {
       expect(await waitForLine(path.join(dir, "code"))).toBe("1");
     });
   }
+});
+
+describe("a bash-only result and the xum tool calls it made", () => {
+  const png = { type: "media", data: "iVBORw0KGgo=", mediaType: "image/png", filename: "a.png" };
+  const tools: Record<string, Tool> = {
+    // As attach_file answers: a content container with the prepared media, or a failure.
+    attach_file: tool({
+      inputSchema: z.object({ path: z.string() }),
+      execute: ({ path: file }) =>
+        file === "a.png"
+          ? { type: "content", value: [{ type: "text", text: "[Attachment prepared]" }, png] }
+          : { success: false, error: `no such file: ${file}` },
+    }),
+    new_context: tool({
+      inputSchema: z.object({}),
+      execute: () => ({ success: true, status: "scheduled", message: "A new window starts." }),
+    }),
+  };
+  const bashOnly = (script: string) => ({
+    script,
+    display_name: "bridged",
+    run_in_background: false,
+    async_after_ms: 30_000,
+  });
+
+  it("carries the media of its successful attach_file calls and its new_context request", async () => {
+    const { config } = setup({ bridge: true, tools });
+    const script = [
+      `xum tool attach_file --json '{"path":"a.png"}' > /dev/null`,
+      `xum tool attach_file --json '{"path":"gone.png"}' > /dev/null 2>&1`,
+      "xum tool new_context > /dev/null",
+      "echo done",
+    ].join("\n");
+
+    const result = (await createBashTool(config).execute!(
+      bashOnly(script),
+      mockToolCallOptions
+    )) as BashToolResult & { attachments?: unknown };
+
+    expect(result.success ? result.output : result).toBe("done");
+    expect(result.attachments).toEqual([png]);
+    expect(bashResultRequestsNewContext(result)).toBe(true);
+  });
+
+  it("a call moved to the background keeps what ended before the move; a later attach_file fails", async () => {
+    const { dir, config } = setup({ bridge: true, tools });
+    const attached = path.join(dir, "attached");
+    config.hasQueuedMessages = () => existsSync(attached);
+    const script = [
+      `cd ${dir}`,
+      `xum tool attach_file --json '{"path":"a.png"}' > /dev/null && touch attached`,
+      "while [ ! -f go ]; do sleep 0.05; done",
+      `xum tool attach_file --json '{"path":"a.png"}' > /dev/null 2>&1; echo $? > code`,
+    ].join("\n");
+
+    const result = (await createBashTool(config).execute!(
+      bashOnly(script),
+      mockToolCallOptions
+    )) as BashToolResult & { attachments?: unknown };
+
+    expect(result.success && "backgroundProcessId" in result).toBe(true);
+    expect(result.attachments).toEqual([png]);
+    await fs.writeFile(path.join(dir, "go"), "");
+    expect(await waitForLine(path.join(dir, "code"))).toBe("1");
+  });
 });
