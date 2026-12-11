@@ -9898,6 +9898,38 @@ describe("WorkspaceStore", () => {
       expect(store.getAggregator(workspaceId)!.getCurrentTodos()).toEqual(todos("bridged plan"));
     });
 
+    // An older page brings the records of its rows: its bash cards list their calls too, and
+    // like any older page it changes no derived state.
+    it("an older page's bash cards list their calls; the todo panel keeps the newer list", async () => {
+      const events = await attempt(1);
+      push(
+        events,
+        bashRow("a2", 2),
+        todoCall("a2", "newer"),
+        caughtUpEvent({
+          replay: "full",
+          hasOlderHistory: true,
+          cursor: { history: { messageId: "a2", historySequence: 2 } },
+        })
+      );
+      expect(await waitUntil(caughtUp)).toBe(true);
+      const older = todoCall("a1", "older") as Extract<
+        WorkspaceChatMessage,
+        { type: "bridge-call" }
+      >;
+      mockHistoryLoadMore.mockResolvedValueOnce({
+        messages: [bashRow("a1", 1)],
+        bridgeCalls: [older.call],
+        nextCursor: null,
+        hasOlder: false,
+      } as never);
+
+      expect(await store.loadOlderHistory(workspaceId)).toBe("loaded");
+
+      expect(bridgedNames("a1")).toEqual([["todo_write", "output-available"]]);
+      expect(store.getAggregator(workspaceId)!.getCurrentTodos()).toEqual(todos("newer"));
+    });
+
     it("a live record after caught-up updates the card and the todo panel", async () => {
       const events = await attempt(1);
       push(events, bashRow("a1", 1), fullCaughtUpEvent(1, "a1"));

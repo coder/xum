@@ -2440,9 +2440,11 @@ export const router = (authToken?: string) => {
           .input(schemas.workspace.history.loadMore.input)
           .output(schemas.workspace.history.loadMore.output)
           .handler(async ({ context, input }) =>
-            context.workspaceService.getHistoryLoadMore(input.workspaceId, input.cursor, {
-              windowed: input.windowed === true,
-            })
+            context.workspaceService.getHistoryLoadMoreWithBridgeCalls(
+              input.workspaceId,
+              input.cursor,
+              { windowed: input.windowed === true }
+            )
           ),
         // The static first view's read: bounded and cheap, no replay (see workspaceViewTail.ts).
         tail: t
