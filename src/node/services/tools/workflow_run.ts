@@ -25,7 +25,11 @@ import { describeFailedWorkflowRunRecovery } from "@/common/utils/workflowRetryE
 import { resolveToolWorkflowScript } from "./workflowScriptInput";
 import type { Runtime } from "@/node/runtime/Runtime";
 import { log } from "@/node/services/log";
-import { bridgedCallOf, type BridgedCall } from "@/node/services/xumToolBridge/bridgedCall";
+import {
+  bridgedBashCallOf,
+  bridgedCallOf,
+  type BridgedCall,
+} from "@/node/services/xumToolBridge/bridgedCall";
 
 function requireWorkflowService(config: ToolConfiguration) {
   if (!config.workflowService) {
@@ -351,7 +355,7 @@ export const createWorkflowRunTool: ToolFactory = (config: ToolConfiguration) =>
             config,
             workspaceId,
             toolCallId,
-            bashCall: bridged?.bashCall,
+            bashCall: bridgedBashCallOf(options),
             runId: event.runId,
             run: event.run,
           });

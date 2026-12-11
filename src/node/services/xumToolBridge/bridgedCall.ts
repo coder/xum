@@ -44,6 +44,11 @@ export function bridgedCallOf(options: unknown): BridgedCall | undefined {
   return isBridgedCall(call) ? call : undefined;
 }
 
+/** The bash call that runs a bridged call; undefined for a call the model made. */
+export function bridgedBashCallOf(options: unknown): BridgedBashCall | undefined {
+  return bridgedCallOf(options)?.bashCall;
+}
+
 /**
  * Where a timeline entry of a tool call links: the call's own tool row, or for a bridged call,
  * which has no row, the bash call that ran it (its card lists the call). An entry anchored to a
@@ -52,7 +57,7 @@ export function bridgedCallOf(options: unknown): BridgedCall | undefined {
 export function toolCallTimelineAnchor(options: {
   toolCallId: string;
 }): Pick<TimelineAnchor, "messageId" | "toolCallId"> {
-  return bridgedCallOf(options)?.bashCall ?? { toolCallId: options.toolCallId };
+  return bridgedBashCallOf(options) ?? { toolCallId: options.toolCallId };
 }
 
 /**
