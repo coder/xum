@@ -510,7 +510,8 @@ export const AgentModePicker: React.FC<AgentModePickerProps> = (props) => {
                 return isRefused ? (
                   <Tooltip key={opt.id}>
                     <TooltipTrigger asChild>{row}</TooltipTrigger>
-                    <TooltipContent side="right" align="start">
+                    {/* Above the row: at phone width a side tooltip runs past the screen edge. */}
+                    <TooltipContent side="top" align="start">
                       {opt.bashOnlyRefusal}
                     </TooltipContent>
                   </Tooltip>
