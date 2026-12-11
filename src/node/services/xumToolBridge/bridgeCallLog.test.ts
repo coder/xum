@@ -15,14 +15,24 @@ afterEach(() => {
   for (const dir of dirs.splice(0)) dir[Symbol.dispose]();
 });
 
-async function sessions(): Promise<{ log: BridgeCallLog; root: string; sessionDir: string }> {
+async function sessions(): Promise<{
+  log: BridgeCallLog;
+  root: string;
+  sessionDir: string;
+  openCallsDir: string;
+}> {
   const dir = new DisposableTempDir("bridge-call-log");
   dirs.push(dir);
   const sessionsDir = path.join(dir.path, "sessions");
   const sessionDir = path.join(sessionsDir, "ws-1");
   await fs.mkdir(sessionDir, { recursive: true });
   const openCallsDir = path.join(dir.path, "bridge-open-calls");
-  return { log: new BridgeCallLog({ sessionsDir, openCallsDir }), root: dir.path, sessionDir };
+  return {
+    log: new BridgeCallLog({ sessionsDir, openCallsDir }),
+    root: dir.path,
+    sessionDir,
+    openCallsDir,
+  };
 }
 
 function key(callId: string, messageId = "msg-1"): BridgeCallKey {
@@ -75,6 +85,41 @@ describe("bridge call log", () => {
     } finally {
       readdir.mockRestore();
     }
+  });
+
+  // A call with no end row reads as running forever.
+  test("ends a call whose result cannot be saved, as failed", async () => {
+    const { log, sessionDir } = await sessions();
+
+    await log.end(key("c1"), { input: {}, output: { count: 1n }, ui_only: null, ok: true });
+
+    const [call] = await readBridgeCalls(sessionDir);
+    expect(call?.result?.ok).toBe(false);
+    expect(call?.result?.output).toMatchObject({ error: expect.any(String) });
+  });
+
+  test("stores a truncation marker in place of a payload past the size limit", async () => {
+    const { log, sessionDir } = await sessions();
+    const report = "x".repeat(300_000);
+
+    await log.end(key("c1"), { input: { prompt: "p" }, output: report, ui_only: null, ok: true });
+
+    const [call] = await readBridgeCalls(sessionDir);
+    expect(call?.input).toEqual({ prompt: "p" });
+    expect(call?.result).toMatchObject({
+      output: { truncated: true, bytes: JSON.stringify(report).length },
+      ok: true,
+    });
+  });
+
+  test("drops a malformed open-call record instead of warning on every start", async () => {
+    const { log, openCallsDir } = await sessions();
+    await fs.mkdir(openCallsDir, { recursive: true });
+    const record = path.join(openCallsDir, "torn.json");
+    await fs.writeFile(record, '{"workspaceId":');
+
+    expect(await log.listOpenCalls()).toEqual([]);
+    expect(await fs.stat(record).catch(() => null)).toBeNull();
   });
 
   test("skips a malformed row instead of failing the read", async () => {

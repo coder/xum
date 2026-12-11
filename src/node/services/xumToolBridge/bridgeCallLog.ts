@@ -94,7 +94,6 @@ function logPath(sessionDir: string): string {
   return path.join(sessionDir, BRIDGE_CALL_LOG_FILE);
 }
 
-
 function journalOf(sessionDir: string): Journal<BridgeCallRow> {
   return new Journal<BridgeCallRow>({
     filePath: logPath(sessionDir),
@@ -108,6 +107,49 @@ type RowBody =
   | { kind: "start"; input: unknown; processId: string | null }
   | { kind: "spawned"; work: StartedWork }
   | { kind: "end"; input: unknown; output: unknown; ui_only: unknown; ok: boolean };
+
+/**
+ * The most a row keeps of one payload (an input, an output, a ui_only part) as JSON. Three such
+ * payloads keep a row under the 1 MiB that history readers skip rows past.
+ */
+const MAX_PAYLOAD_BYTES = 256 * 1024;
+
+/** What a row stores in place of a payload past MAX_PAYLOAD_BYTES. */
+export interface TruncatedPayload {
+  truncated: true;
+  /** The payload's size as JSON. */
+  bytes: number;
+}
+
+/** A payload as a row stores it; `saved` is false when it could not be written as JSON. */
+function storedPayload(value: unknown): { value: unknown; saved: boolean } {
+  let json: string | undefined;
+  try {
+    json = JSON.stringify(value);
+  } catch (error) {
+    return { value: { error: `not saved: ${getErrorMessage(error)}` }, saved: false };
+  }
+  const bytes = json === undefined ? 0 : Buffer.byteLength(json, "utf8");
+  if (bytes <= MAX_PAYLOAD_BYTES) return { value, saved: true };
+  const truncated: TruncatedPayload = { truncated: true, bytes };
+  return { value: truncated, saved: true };
+}
+
+/** The row body with each payload bounded; a result that could not be saved ends as failed. */
+function storedBody(body: RowBody): RowBody {
+  if (body.kind === "spawned") return body;
+  const input = storedPayload(body.input);
+  if (body.kind === "start") return { ...body, input: input.value };
+  const output = storedPayload(body.output);
+  const uiOnly = storedPayload(body.ui_only);
+  return {
+    kind: "end",
+    input: input.value,
+    output: output.value,
+    ui_only: uiOnly.value,
+    ok: body.ok && input.saved && output.saved && uiOnly.saved,
+  };
+}
 
 export interface BridgeCallLogDirs {
   sessionsDir: string;
@@ -136,12 +178,12 @@ export class BridgeCallLog {
   }
 
   async start(key: BridgeCallKey, input: unknown, processId: string | null): Promise<void> {
-    await this.writeOpenCall({ ...key, input, work: null });
+    await this.writeOpenCall({ ...key, input: storedPayload(input).value, work: null });
     await this.append(key, { kind: "start", input, processId });
   }
 
   async spawned(key: BridgeCallKey, input: unknown, work: StartedWork): Promise<void> {
-    await this.writeOpenCall({ ...key, input, work });
+    await this.writeOpenCall({ ...key, input: storedPayload(input).value, work });
     await this.append(key, { kind: "spawned", work });
   }
 
@@ -150,9 +192,9 @@ export class BridgeCallLog {
     body: { input: unknown; output: unknown; ui_only: unknown; ok: boolean }
   ): Promise<void> {
     await this.append(key, { kind: "end", ...body });
-    const file = this.openCallPath(key.callId);
-    const record = this.shuttingDown && !body.ok ? await readOpenCall(file, false) : null;
-    if (record !== null) {
+    const record =
+      this.shuttingDown && !body.ok ? await readOpenCall(this.openCallPath(key.callId)) : "missing";
+    if (typeof record === "object") {
       // The next start owes the workspace a notice of what the shutdown ended.
       await this.writeOpenCall({ ...record, endedByShutdown: true });
       return;
@@ -171,12 +213,25 @@ export class BridgeCallLog {
     });
   }
 
-  /** The open-call records of every workspace: the calls no end row closed yet. */
+  /**
+   * The open-call records of every workspace: the calls no end row closed yet. A malformed
+   * record names nothing a start could end, so it is removed after one warning.
+   */
   async listOpenCalls(): Promise<OpenBridgeCall[]> {
     const calls: OpenBridgeCall[] = [];
-    for (const file of await readdirOrEmpty(this.dirs.openCallsDir)) {
-      const record = await readOpenCall(path.join(this.dirs.openCallsDir, file));
-      if (record !== null) calls.push(record);
+    // A record being written has a temporary name that does not end in .json.
+    const files = (await readdirOrEmpty(this.dirs.openCallsDir)).filter((name) =>
+      name.endsWith(".json")
+    );
+    for (const name of files) {
+      const file = path.join(this.dirs.openCallsDir, name);
+      const record = await readOpenCall(file);
+      if (record === "malformed") {
+        log.warn("[xum-tool-bridge] removing a malformed open-call record", { file });
+        await nodeSessionFiles.promises.rm(file, { force: true }).catch(() => undefined);
+      } else if (record !== "missing") {
+        calls.push(record);
+      }
     }
     return calls;
   }
@@ -199,7 +254,7 @@ export class BridgeCallLog {
           parentToolCallId: key.parentToolCallId,
           toolName: key.toolName,
           ts: Date.now(),
-          ...body,
+          ...storedBody(body),
         }),
         // A process that outlives its workspace must not recreate the removed session folder.
         { createParentDir: false }
@@ -234,17 +289,19 @@ async function readdirOrEmpty(dir: string): Promise<string[]> {
   }
 }
 
-async function readOpenCall(file: string, warn = true): Promise<OpenBridgeCall | null> {
+async function readOpenCall(file: string): Promise<OpenBridgeCall | "missing" | "malformed"> {
+  let raw: string;
   try {
-    const parsed = OpenCallSchema.safeParse(
-      JSON.parse(await nodeSessionFiles.promises.readFile(file, "utf8"))
-    );
-    if (parsed.success) return parsed.data;
+    raw = await nodeSessionFiles.promises.readFile(file, "utf8");
   } catch {
-    // Missing or unreadable: no record.
+    return "missing";
   }
-  if (warn) log.warn("[xum-tool-bridge] skipping a malformed open-call record", { file });
-  return null;
+  try {
+    const parsed = OpenCallSchema.safeParse(JSON.parse(raw));
+    return parsed.success ? parsed.data : "malformed";
+  } catch {
+    return "malformed";
+  }
 }
 
 /** The bridged calls of one workspace, in the order they started. Malformed rows are skipped. */
