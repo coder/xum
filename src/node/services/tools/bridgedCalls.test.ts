@@ -107,6 +107,42 @@ describe("bridged task", () => {
     expect(stopDescendantAgentTask).toHaveBeenCalledWith("parent", "child-1");
   });
 
+  it("stops every child its creates made when the CLI process ends during creation", async () => {
+    const { tool, create, stopDescendantAgentTask } = setup(() => new Promise(() => undefined));
+    const cli = new AbortController();
+    const started: StartedWork[] = [];
+    const late = Promise.withResolvers<ReturnType<typeof create>>();
+    create.mockImplementationOnce(() =>
+      Ok({ taskId: "child-1", kind: "agent" as const, status: "running" as const })
+    );
+    // The CLI process ends while the second create is still running; that create then succeeds.
+    create.mockImplementationOnce(() => {
+      cli.abort();
+      return late.promise as unknown as ReturnType<typeof create>;
+    });
+    const call = tool.execute(
+      { agentId: "explore", prompt: "look", title: "Look", n: 2 },
+      {
+        toolCallId: "xumtool-1",
+        messages: [],
+        abortSignal: cli.signal,
+        context: bridgedCallContext({
+          started: (work) => {
+            started.push(work);
+            return Promise.resolve();
+          },
+        }),
+      }
+    );
+    late.resolve(Ok({ taskId: "child-2", kind: "agent" as const, status: "running" as const }));
+
+    await expect(call).rejects.toThrow(/process ended/);
+    expect(stopDescendantAgentTask).toHaveBeenCalledTimes(2);
+    expect(stopDescendantAgentTask).toHaveBeenCalledWith("parent", "child-1");
+    expect(stopDescendantAgentTask).toHaveBeenCalledWith("parent", "child-2");
+    expect(started).toEqual([{ kind: "tasks", taskIds: ["child-1", "child-2"] }]);
+  });
+
   it("fails and stops the child when the child fails", async () => {
     const { tool, stopDescendantAgentTask } = setup(() =>
       Promise.reject(new Error("Task interrupted"))

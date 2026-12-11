@@ -605,27 +605,49 @@ function taskAttentionPolicy(
 const BRIDGED_CALL_ENDED =
   "Interrupted: the xum tool process ended, so the tasks it started were stopped";
 
+/** UI-only signal: exposes the spawned task IDs once every create of the call settled. */
+function announceCreatedTasks(
+  config: ToolConfiguration,
+  workspaceId: string,
+  toolCallId: string,
+  tasks: readonly SpawnedTaskInfo[]
+): void {
+  for (const task of tasks) {
+    emitTaskCreatedEvent({ config, workspaceId, toolCallId, taskId: task.taskId });
+  }
+}
+
+type TaskCreateSettlements = Array<PromiseSettledResult<Result<TaskCreateResult, string>>>;
+
 /**
  * A bridged task call (`xum tool task`): waits for every report with no backgrounding, and stops
- * the tasks when the CLI process ends first, a create failed or a task failed. The waits get no
- * abort signal: each waiter stays registered until the stop settles it, so a report that lands
+ * the tasks when the CLI process ends first, a create failed or a task failed. When the CLI ends
+ * during creation, the creates still running are awaited too: a CLI's end stops no parent turn,
+ * so no Stop cascade follows, and every child they made is stopped here. The waits get no abort
+ * signal: each waiter stays registered until the stop settles it, so a report that lands
  * meanwhile is consumed here rather than waking the parent (a held waiter suppresses that wake).
  */
 async function waitForBridgedAgentReports(params: {
   bridged: BridgedCall;
+  config: ToolConfiguration;
   taskService: ReturnType<typeof requireTaskService>;
   workspaceId: string;
-  createdTasks: readonly SpawnedTaskInfo[];
-  failures: readonly unknown[];
+  toolCallId: string;
+  creating: Promise<TaskCreateSettlements>;
   agentId: string;
   abortSignal: AbortSignal | undefined;
 }): Promise<unknown> {
-  const { taskService, workspaceId, createdTasks } = params;
+  const { taskService, workspaceId } = params;
+  const created = await raceWithAbortAndTimeout(params.creating, { signal: params.abortSignal });
+  const settled = created.kind === "ok" ? created.value : await params.creating;
+  const { createdTasks, failures } = collectTaskGroupCreates(settled);
+  if (created.kind !== "ok") failures.unshift(new Error(BRIDGED_CALL_ENDED));
+  announceCreatedTasks(params.config, workspaceId, params.toolCallId, createdTasks);
   const taskIds = createdTasks.map((task) => task.taskId);
   if (taskIds.length > 0) await params.bridged.started({ kind: "tasks", taskIds });
-  if (params.failures.length > 0) {
+  if (failures.length > 0) {
     await stopBridgedTasks(taskService, workspaceId, taskIds);
-    throw params.failures[0];
+    throw failures[0];
   }
   const waits = Promise.all(
     createdTasks.map(async (task): Promise<CompletedTaskInfo> => {
@@ -978,6 +1000,19 @@ export const createTaskTool: ToolFactory = (config: ToolConfiguration) => {
         )
       );
 
+      if (bridged != null) {
+        return await waitForBridgedAgentReports({
+          bridged,
+          config,
+          taskService,
+          workspaceId,
+          toolCallId,
+          creating,
+          agentId: requestedAgentId,
+          abortSignal,
+        });
+      }
+
       // An abort (the parent's Stop) does not wait for the children's first sends: the Stop's
       // cascade runs only once this turn ended, so waiting would let every admitted child reach
       // its provider. Each create still short of its gate refuses on the aborted signal, and each
@@ -987,27 +1022,7 @@ export const createTaskTool: ToolFactory = (config: ToolConfiguration) => {
         throw new Error("Interrupted");
       }
       const { createdTasks, failures } = collectTaskGroupCreates(created.value);
-      for (const task of createdTasks) {
-        // UI-only signal: expose spawned taskIds once every create of this call settled.
-        emitTaskCreatedEvent({
-          config,
-          workspaceId,
-          toolCallId,
-          taskId: task.taskId,
-        });
-      }
-
-      if (bridged != null) {
-        return await waitForBridgedAgentReports({
-          bridged,
-          taskService,
-          workspaceId,
-          createdTasks,
-          failures,
-          agentId: requestedAgentId,
-          abortSignal,
-        });
-      }
+      announceCreatedTasks(config, workspaceId, toolCallId, createdTasks);
 
       // A stop-latch refusal without an abort (a queued workspace-turn handle's task_stop) is
       // reported like any failed create, so the spawned children are listed.
