@@ -10,9 +10,11 @@ import {
 } from "@/node/services/artifactInteractions";
 import { log } from "@/node/services/log";
 import { getErrorMessage } from "@/common/utils/errors";
-import { isWorkspaceTurnTaskId } from "@/node/services/taskHandleStore";
 import { interruptWorkflowRun } from "@/node/services/workflows/WorkflowService";
-import { endBridgeCallsLeftOpen } from "@/node/services/xumToolBridge/bridgeRestart";
+import {
+  endBridgeCallsLeftOpen,
+  stopTaskLeftOpen,
+} from "@/node/services/xumToolBridge/bridgeRestart";
 import { installBrotliResponseGuard } from "@/node/utils/network/brotliResponseGuard";
 import type { Config, ConfigStores, WorkspaceSessionLocator } from "@/node/config";
 import type { FileLeaseManager, ProvidersConfigStore, SecretsStore } from "@/node/config";
@@ -786,12 +788,12 @@ export class ServiceContainer {
     if (sideLog === null) return Promise.resolve(new Map<string, string>());
     return endBridgeCallsLeftOpen({
       sideLog,
-      stopTask: async (workspaceId, taskId) => {
-        const stopped = isWorkspaceTurnTaskId(taskId)
-          ? await this.workspaceTurnManager.interruptWorkspaceTurn(workspaceId, taskId)
-          : await this.taskService.stopDescendantAgentTask(workspaceId, taskId);
-        if (!stopped.success) log.debug("[startup] bridged task already ended", { taskId });
-      },
+      stopTask: (workspaceId, taskId) =>
+        stopTaskLeftOpen(
+          { taskService: this.taskService, workspaceTurnManager: this.workspaceTurnManager },
+          workspaceId,
+          taskId
+        ),
       interruptRun: async (workspaceId, runId) => {
         await interruptWorkflowRun(this.toORPCContext(), { workspaceId, runId }).catch(
           (error: unknown) => {

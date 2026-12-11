@@ -8,6 +8,10 @@
 import * as path from "node:path";
 import { getErrorMessage } from "@/common/utils/errors";
 import { log } from "@/node/services/log";
+import type { TaskService } from "@/node/services/taskService";
+import { isWorkspaceTurnTaskId } from "@/node/services/taskHandleStore";
+import type { WorkspaceTurnManager } from "@/node/services/workspaceTurnManager";
+import { consumeBridgedTurnWake } from "./bridgedCall";
 import {
   BRIDGE_CALL_LOG_FILE,
   type BridgeCallLog,
@@ -24,6 +28,42 @@ export interface BridgeRestartDeps {
 }
 
 const ENDED_BY_RESTART = "ended by a Xum restart";
+
+/** The services that end a child task or a workspace turn a call left open. */
+export interface BridgedTaskStoppers {
+  taskService: Pick<TaskService, "stopDescendantAgentTask">;
+  workspaceTurnManager: Pick<
+    WorkspaceTurnManager,
+    | "interruptWorkspaceTurn"
+    | "getWorkspaceTurnRecord"
+    | "markWorkspaceTurnTerminalAttentionConsumed"
+  >;
+}
+
+/**
+ * BridgeRestartDeps.stopTask: stops a child task, or interrupts a workspace turn. An interrupted
+ * turn's wake is recorded as delivered, as the call's wait would have recorded it: the restart
+ * notice already tells the workspace what ended, and no wait is left to take the turn's own wake.
+ */
+export async function stopTaskLeftOpen(
+  stoppers: BridgedTaskStoppers,
+  workspaceId: string,
+  taskId: string
+): Promise<void> {
+  if (!isWorkspaceTurnTaskId(taskId)) {
+    const stopped = await stoppers.taskService.stopDescendantAgentTask(workspaceId, taskId);
+    if (!stopped.success) log.debug("[startup] bridged task already ended", { taskId });
+    return;
+  }
+  const manager = stoppers.workspaceTurnManager;
+  const interrupted = await manager.interruptWorkspaceTurn(workspaceId, taskId);
+  if (!interrupted.success) log.debug("[startup] bridged turn already ended", { taskId });
+  await consumeBridgedTurnWake(
+    manager,
+    { ownerWorkspaceId: workspaceId, consumingWorkspaceId: workspaceId, handleId: taskId },
+    Promise.resolve()
+  );
+}
 
 /** How a wake names a call: the tool and the task title, target or script it was given. */
 function describeCall(call: OpenBridgeCall): string {
