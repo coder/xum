@@ -112,7 +112,7 @@ private final class UpdatesBackend: @unchecked Sendable {
 
     private func open(_ req: URLRequest) -> (AsyncThrowingStream<Data, Error>, URLResponse) {
         let (body, c) = AsyncThrowingStream<Data, Error>.makeStream()
-        lock.withLock { streams.append(c) }
+        lock.withLock { streams.append(c); opened = true }
         return (body, HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "text/event-stream"])!)
     }
 }
@@ -134,6 +134,7 @@ struct ServerUpdatesStoreTests {
         let backend = UpdatesBackend()
         let s = store(backend)
         let task = Task { await s.follow() }
+        await backend.awaitOpen()
         await wait { s.channel == .stable }
         #expect(s.supportedChannels == [.stable, .nightly])
         backend.push(#"{"type":"available","info":{"version":"9.9.9"}}"#)
@@ -147,6 +148,7 @@ struct ServerUpdatesStoreTests {
         let backend = UpdatesBackend()
         let s = store(backend)
         let task = Task { await s.follow() }
+        await backend.awaitOpen()
         backend.push(#"{"type":"up-to-date"}"#)
         await wait { s.status == .upToDate }
         backend.push(#"{"type":"wednesday"}"#)
@@ -160,6 +162,7 @@ struct ServerUpdatesStoreTests {
         let backend = UpdatesBackend()
         let s = store(backend)
         let task = Task { await s.follow() }
+        await backend.awaitOpen()
         await wait { s.channel == .stable }
 
         await s.checkForUpdates()
@@ -187,6 +190,7 @@ struct ServerUpdatesStoreTests {
         let backend = UpdatesBackend()
         let s = store(backend)
         let task = Task { await s.follow() }
+        await backend.awaitOpen()
         await wait { s.channel == .stable }
         await s.checkForUpdates()
         #expect(s.pendingAction == nil)
