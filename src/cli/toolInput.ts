@@ -14,7 +14,7 @@ type Flag = {
   nonNullSchema: Schema;
 } & ({ kind: ScalarKind | "json" } | { kind: "list"; itemKind: ScalarKind });
 
-const CLI_OPTION_NAMES = new Set(["json", "output", "help"]);
+const CLI_OPTION_NAMES = new Set(["json", "output", "help", "attach"]);
 
 export type JsonSource =
   | { kind: "inline"; text: string }
@@ -26,6 +26,8 @@ export interface ParsedToolArgs {
   json?: JsonSource;
   output: "text" | "json";
   help: boolean;
+  /** False (`--no-attach`): the media the result carries are saved to files only. */
+  attach: boolean;
 }
 
 export class ToolArgsError extends Error {}
@@ -248,7 +250,7 @@ export function parseToolArgs(
   args: readonly string[]
 ): ParsedToolArgs {
   const flags = flagsOf(description.inputSchema).filter((flag) => !CLI_OPTION_NAMES.has(flag.name));
-  const parsed: ParsedToolArgs = { flags: {}, output: "text", help: false };
+  const parsed: ParsedToolArgs = { flags: {}, output: "text", help: false, attach: true };
   const reader = new ArgReader(args);
   while (reader.hasNext()) {
     // Only in a flag's place: `--message --help` is a message.
@@ -260,6 +262,8 @@ export function parseToolArgs(
       parsed.json = jsonSourceOf(reader.value(arg.key, arg.inline));
     } else if (arg.key === "output") {
       parsed.output = outputFormatOf(reader.value(arg.key, arg.inline));
+    } else if (arg.key === "no-attach" && arg.inline === undefined) {
+      parsed.attach = false;
     } else {
       readFlag(reader, flags, parsed.flags, arg);
     }
@@ -395,7 +399,7 @@ export function toolHelpText(description: BridgedToolDescription): string {
   const all = flagsOf(description.inputSchema);
   const jsonOnly = all.filter((flag) => CLI_OPTION_NAMES.has(flag.name)).map((flag) => flag.name);
   const lines = [
-    `Usage: xum tool ${description.name} [flags] [--json <object|-|@file>] [--output json]`,
+    `Usage: xum tool ${description.name} [flags] [--json <object|-|@file>] [--output json] [--no-attach]`,
     "",
     description.description.trim(),
     "",
@@ -407,6 +411,7 @@ export function toolHelpText(description: BridgedToolDescription): string {
     "",
     "  --json <object|-|@file>  The whole input as one JSON object: inline text, - for stdin, @path for a file. Flags override its top-level fields.",
     "  --output json  Print the result the model sees as JSON instead of text.",
+    "  --no-attach  Only save the images and files the result carries; by default they also go with this bash call's result, so you see them.",
     "",
     "Exit status: 0 done; 1 the tool failed (its error is on stderr); 2 the input is wrong (the message names the field).",
   ];

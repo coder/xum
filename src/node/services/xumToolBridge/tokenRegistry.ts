@@ -1,6 +1,12 @@
 import { createHash, randomBytes } from "node:crypto";
 import type { Tool } from "ai";
+import {
+  MAX_BASH_RESULT_MEDIA_BYTES,
+  MAX_EXTRACTED_TOOL_MEDIA_PARTS_PER_REQUEST,
+} from "@/common/constants/imageAttachments";
 import type { BridgeCallRecord, EndedBridgeCallRecord } from "@/common/types/stream";
+import type { AISDKMediaPart } from "@/common/utils/attachments/toolAttachmentParts";
+import type { BashResultCall } from "@/node/services/tools/bashResultCalls";
 
 /** A bash call's view of the bridge: everything a bridge request may act on. */
 export interface BridgeCall {
@@ -38,23 +44,42 @@ export type BridgeCallInput = Omit<
  * in the side log.
  */
 export class BashCallResultTake {
-  private ended: EndedBridgeCallRecord[] = [];
+  private ended: BashResultCall[] = [];
   private taken = false;
+  /** What the result's media hold so far, against its budget. */
+  private mediaParts = 0;
+  private mediaBytes = 0;
 
   /** True once bash gave the model its result. */
   get closed(): boolean {
     return this.taken;
   }
 
-  /** Adds an ended call; false when bash already took its result's calls. */
-  add(record: EndedBridgeCallRecord): boolean {
-    if (this.taken) return false;
-    this.ended.push(record);
-    return true;
+  /**
+   * Adds an ended call with the media it offers the result, which takes each one that still fits
+   * its budget: a request carries at most MAX_EXTRACTED_TOOL_MEDIA_PARTS_PER_REQUEST parts, and
+   * MAX_BASH_RESULT_MEDIA_BYTES bounds the history row. Returns the media taken; undefined when
+   * bash already took its result's calls.
+   */
+  add(
+    record: EndedBridgeCallRecord,
+    media: readonly AISDKMediaPart[]
+  ): readonly AISDKMediaPart[] | undefined {
+    if (this.taken) return undefined;
+    const fits = (part: AISDKMediaPart) => {
+      if (this.mediaParts >= MAX_EXTRACTED_TOOL_MEDIA_PARTS_PER_REQUEST) return false;
+      if (this.mediaBytes + part.data.length > MAX_BASH_RESULT_MEDIA_BYTES) return false;
+      this.mediaParts += 1;
+      this.mediaBytes += part.data.length;
+      return true;
+    };
+    const kept = media.filter(fits);
+    this.ended.push({ record, media: kept });
+    return kept;
   }
 
   /** The calls that ended so far, in the order they ended; closes the take. */
-  take(): EndedBridgeCallRecord[] {
+  take(): BashResultCall[] {
     this.taken = true;
     const ended = this.ended;
     this.ended = [];

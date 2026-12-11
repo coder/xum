@@ -39,7 +39,7 @@ import { mcpToModelOutput } from "./mcpClient";
 import { wrapMCPTools } from "./mcpServerManager";
 import { createStreamManagerForTests } from "./streamManager.testHarness";
 import { ToolCallDisplayRegistry } from "./toolCallDisplayRegistry";
-import { withResultCalls } from "./tools/bashResultCalls";
+import { bridgedCallMedia, withResultCalls } from "./tools/bashResultCalls";
 import { withExecutionScope } from "./tools/withExecutionScope";
 import { createTestHistoryService } from "./testHistoryService";
 import { assemblePromptPayload, formatMcpWarningSection } from "./turnContextAssembler";
@@ -754,7 +754,7 @@ describe("prompt-cache prefix: next turn vs the previous turn's last step", () =
         Promise.resolve(
           withResultCalls(
             { success: true, output: "done", exitCode: 0, wall_duration_ms: 1 },
-            calls
+            calls.map((record) => ({ record, media: bridgedCallMedia(record) }))
           )
         ),
     });

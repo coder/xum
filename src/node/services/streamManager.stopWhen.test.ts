@@ -417,7 +417,7 @@ describe("StreamManager - stopWhen configuration", () => {
       result: { output: { success: true, status: "scheduled" }, ui_only: null, ok: true, ts: 2 },
     };
 
-    await settle(withResultCalls(ran, [newContext]));
+    await settle(withResultCalls(ran, [{ record: newContext, media: [] }]));
     expect(onStepSettled.mock.calls.at(-1)?.[0]).toMatchObject({
       newContextRequested: true,
       sessionHistoryAvailable: true,
