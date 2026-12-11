@@ -17690,23 +17690,28 @@ export class WorkspaceService
 
   /**
    * One synthetic wake that tells a workspace what a Xum restart ended for it (bash-only `xum
-   * tool` calls left open). Sent once the workspace is idle; logged and dropped when it cannot be
-   * sent (no send settings, archived, or a new turn took the idle slot first).
+   * tool` calls left open). It starts a turn, or queues behind the one that runs; logged and
+   * dropped only when it cannot be sent at all (no send settings, archived).
    */
   async sendRestartNotice(workspaceId: string, text: string): Promise<void> {
     try {
-      await this.waitForIdleAndNoQueuedMessages(workspaceId);
       const options =
         (await this.getDelegatedTurnContinuationSendOptions(workspaceId)) ??
         (await this.getWorkflowContinuationSendOptions(workspaceId));
       if (options == null) throw new Error("no send settings to wake it with");
-      const sent = await this.sendMessage(workspaceId, text, options, {
-        acceptanceOrigin: "automatic",
-        agentInitiated: true,
-        requireIdle: true,
-        skipAutoResumeReset: true,
-        synthetic: true,
-      });
+      // Not idle-only: a turn that startup recovery resumed, or another wake, may hold the
+      // workspace, and the notice must not be dropped for it. It queues for that turn's end.
+      const sent = await this.sendMessage(
+        workspaceId,
+        text,
+        { ...options, queueDispatchMode: "turn-end" },
+        {
+          acceptanceOrigin: "automatic",
+          agentInitiated: true,
+          skipAutoResumeReset: true,
+          synthetic: true,
+        }
+      );
       if (!sent.success) throw new Error(JSON.stringify(sent.error));
     } catch (error) {
       log.warn("[xum-tool-bridge] could not send a restart notice", {

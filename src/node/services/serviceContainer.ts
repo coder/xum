@@ -686,10 +686,13 @@ export class ServiceContainer {
       log.info("[startup] Startup housekeeping cancelled by dispose before periodic services");
       return;
     }
-    // After chat recovery: each notice waits for its workspace to be idle, then wakes it once.
-    void Promise.all(
-      [...this.bridgeRestartNotices].map(([workspaceId, text]) =>
-        this.workspaceService.sendRestartNotice(workspaceId, text)
+    // After chat recovery: each notice wakes its workspace once, or queues behind the turn that
+    // recovery resumed. A send returns once admitted or queued, so this does not wait on turns.
+    await this.recordStartupStep("xumToolBridge.sendRestartNotices", () =>
+      Promise.all(
+        [...this.bridgeRestartNotices].map(([workspaceId, text]) =>
+          this.workspaceService.sendRestartNotice(workspaceId, text)
+        )
       )
     );
 
