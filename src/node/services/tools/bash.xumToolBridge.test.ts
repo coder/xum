@@ -194,6 +194,7 @@ describe("bash with the xum tool bridge", () => {
 
 describe("a bash-only result and the xum tool calls it made", () => {
   const png = { type: "media", data: "iVBORw0KGgo=", mediaType: "image/png", filename: "a.png" };
+  const shot = { type: "media", data: "iVBORw0KGgoAAAA=", mediaType: "image/png" };
   const tools: Record<string, Tool> = {
     // As attach_file answers: a content container with the prepared media, or a failure.
     attach_file: tool({
@@ -206,6 +207,11 @@ describe("a bash-only result and the xum tool calls it made", () => {
     new_context: tool({
       inputSchema: z.object({}),
       execute: () => ({ success: true, status: "scheduled", message: "A new window starts." }),
+    }),
+    // As an MCP tool whose result carries an image answers (mcpResultTransform).
+    viz_snapshot: tool({
+      inputSchema: z.object({}),
+      execute: () => ({ type: "content", value: [{ type: "text", text: "a snapshot" }, shot] }),
     }),
   };
   const bashOnly = (script: string) => ({
@@ -234,6 +240,29 @@ describe("a bash-only result and the xum tool calls it made", () => {
     expect(bashResultRequestsNewContext(result)).toBe(true);
   });
 
+  // Flat mode shows the model an MCP tool's image as soon as the call returns; bash-only sends it
+  // with the result of the bash call that made the call, without a second attach_file call.
+  it("carries the media of every call that ended in the foreground, except a --no-attach call's", async () => {
+    const { dir, config } = setup({ bridge: true, tools });
+    const script = [
+      `cd ${dir}`,
+      "xum tool viz_snapshot > attached.txt",
+      "xum tool viz_snapshot --no-attach > kept.txt",
+      `xum tool attach_file --json '{"path":"a.png"}' > /dev/null`,
+    ].join("\n");
+
+    const result = (await createBashTool(config).execute!(
+      bashOnly(script),
+      mockToolCallOptions
+    )) as BashToolResult & { attachments?: unknown };
+
+    expect(result.success).toBe(true);
+    expect(result.attachments).toEqual([shot, png]);
+    const printed = async (file: string) => fs.readFile(path.join(dir, file), "utf8");
+    expect(await printed("attached.txt")).toContain("attached to this bash call's result");
+    expect(await printed("kept.txt")).toMatch(/^a snapshot\n\[image\/png saved to \S+\]\n$/);
+  });
+
   it("a call moved to the background keeps what ended before the move; a later attach_file fails", async () => {
     const { dir, config } = setup({ bridge: true, tools });
     const attached = path.join(dir, "attached");
@@ -243,6 +272,8 @@ describe("a bash-only result and the xum tool calls it made", () => {
       `xum tool attach_file --json '{"path":"a.png"}' > /dev/null && touch attached`,
       "while [ ! -f go ]; do sleep 0.05; done",
       `xum tool attach_file --json '{"path":"a.png"}' > /dev/null 2>&1; echo $? > code`,
+      // A later call's image stays in the file it saves, whose path it prints as before.
+      "xum tool viz_snapshot > late.txt; echo $? > late-code",
     ].join("\n");
 
     const result = (await createBashTool(config).execute!(
@@ -254,5 +285,9 @@ describe("a bash-only result and the xum tool calls it made", () => {
     expect(result.attachments).toEqual([png]);
     await fs.writeFile(path.join(dir, "go"), "");
     expect(await waitForLine(path.join(dir, "code"))).toBe("1");
+    expect(await waitForLine(path.join(dir, "late-code"))).toBe("0");
+    expect(await fs.readFile(path.join(dir, "late.txt"), "utf8")).toMatch(
+      /^a snapshot\n\[image\/png saved to \S+\]\n$/
+    );
   });
 });

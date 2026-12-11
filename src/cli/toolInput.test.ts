@@ -14,6 +14,7 @@ const SCHEMA: ToolInputJsonSchema = {
     options: { type: "object", properties: { depth: { type: "number" } } },
     value: {},
     output: { type: "string" },
+    attach: { type: "boolean" },
   },
   required: ["task_id"],
 };
@@ -92,16 +93,19 @@ describe("parseToolArgs", () => {
     expect(parse(["--goalId", "g2"], camel).flags).toEqual({ goalId: "g2" });
   });
 
-  test("--json and --output are the CLI's: a property named output is set through --json", () => {
+  test("--json, --output and --no-attach are the CLI's: properties of their names are set through --json", () => {
     expect(parse(["--json", "-", "--output", "json"])).toEqual({
       flags: {},
       json: { kind: "stdin" },
       output: "json",
       help: false,
+      attach: true,
     });
     expect(parse(["--json=@in.json"]).json).toEqual({ kind: "file", path: "in.json" });
+    expect(parse(["--no-attach"])).toMatchObject({ flags: {}, attach: false });
+    expect(parseError(["--attach"])).toBe("unknown flag --attach");
     expect(toolHelpText({ name: "t", description: "", inputSchema: SCHEMA })).toContain(
-      "Set through --json only: output."
+      "Set through --json only: output, attach."
     );
   });
 
