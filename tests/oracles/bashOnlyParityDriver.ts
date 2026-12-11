@@ -145,6 +145,8 @@ export interface SessionPlan {
    * ask_user_question, so it asks nothing.
    */
   headless: boolean;
+  /** Automatic rollover is off (contextBudgetRolloverAvailable false): new_context refuses. */
+  rolloverOff: boolean;
   turns: PlannedTurn[];
   /** A compaction boundary before this turn, or null. */
   compactBefore: number | null;
@@ -244,6 +246,8 @@ async function writeSkills(xumHome: string): Promise<void> {
 const REPO_ROOT = path.resolve(new URL("../..", import.meta.url).pathname);
 
 export const ATTACHMENT = "shot.png";
+/** A file attach_file shows the user only: its content is no media. */
+export const NOTES = "notes.txt";
 const ONE_PIXEL_PNG =
   "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==";
 
@@ -610,6 +614,7 @@ async function openSession(
   // The workspace's scratch dir, which turnRequestBuilder ensures before a turn (ensureScratchDir).
   await fs.mkdir(path.join(root, "scratch"), { recursive: true });
   await fs.writeFile(path.join(cwd, ATTACHMENT), Buffer.from(ONE_PIXEL_PNG, "base64"));
+  await fs.writeFile(path.join(cwd, NOTES), "Release notes.\n");
   // Its own id: parallel sessions share /tmp/mux-bashes/<workspaceId>.
   const workspaceId = `parity-${path.basename(root).slice(-6)}`;
   const sessionDir = path.join(config.sessionsDir, workspaceId);
@@ -736,7 +741,12 @@ async function closeSession(session: Session): Promise<void> {
   await fs.rm(session.root, { recursive: true, force: true });
 }
 
-function toolConfig(session: Session, tempDir: string, queued: () => boolean): ToolConfiguration {
+function toolConfig(
+  session: Session,
+  plan: SessionPlan,
+  tempDir: string,
+  queued: () => boolean
+): ToolConfiguration {
   const runtime = new LocalRuntime(session.cwd);
   // The fakes stand in for services whose state no consumer of this oracle reads.
   return {
@@ -753,6 +763,7 @@ function toolConfig(session: Session, tempDir: string, queued: () => boolean): T
     trusted: true,
     experiments: { tokenBudget: true },
     enableAgentReport: true,
+    contextBudgetRolloverAvailable: !plan.rolloverOff,
     desktopNotifications: { show: () => Promise.resolve({ success: false }) },
     taskService: session.tasks,
     workspaceTurnManager: {},
@@ -869,7 +880,12 @@ async function runTurn(session: Session, plan: SessionPlan, turnIndex: number): 
   let queue: QueueMarkers | null = null;
   const tempDir = path.join(session.root, `turn-${turnIndex}`);
   await fs.mkdir(tempDir, { recursive: true });
-  const config = toolConfig(session, tempDir, () => queue !== null && existsSync(queue.queued));
+  const config = toolConfig(
+    session,
+    plan,
+    tempDir,
+    () => queue !== null && existsSync(queue.queued)
+  );
   const turnBridge = session.bridge?.forTurn({
     workspaceId: session.workspaceId,
     messageId,
@@ -1223,7 +1239,7 @@ function applyFullReplay(
   messages: MuxMessage[],
   records: readonly BridgeCallRecord[]
 ): void {
-  aggregator.loadBridgeCalls(recordsOfRows(records, messages), "replace");
+  aggregator.loadBridgeCalls(recordsOfRows(records, messages));
   aggregator.loadHistoricalMessages(messages, false, { mode: "replace" });
   aggregator.replayStreamingBridgeCalls();
   aggregator.pruneBridgeCalls();
@@ -1291,7 +1307,7 @@ async function reloadCheckpoints(
   // records field when there are none.
   const bashOnlyRows = older.filter((message) => message.metadata?.toolMode === "bashOnly");
   const pageRecords = recordsOfRows(records, bashOnlyRows);
-  aggregator.loadBridgeCalls(pageRecords.length === 0 ? undefined : pageRecords, "append");
+  aggregator.loadBridgeCalls(pageRecords.length === 0 ? undefined : pageRecords);
   aggregator.loadHistoricalMessages(older, false, { mode: "append", skipDerivedState: true });
   checkpoints.push({
     checkpoint: "older page",

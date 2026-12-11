@@ -68,6 +68,7 @@ import {
 
 import {
   FOREGROUND_ONLY,
+  NOTES,
   QUESTION_TEXT,
   runMode,
   runWire,
@@ -114,6 +115,8 @@ interface TurnHistory {
 
 interface SessionHistory {
   headless: boolean;
+  /** Automatic rollover is off (auto-compaction at 100%): new_context refuses. */
+  rolloverOff: boolean;
   turns: TurnHistory[];
   /** 0: none; else a compaction boundary before turn `compactBefore` (when it exists). */
   compactBefore: number;
@@ -139,6 +142,7 @@ const turnArb = fc.record({
 });
 const historyArb: fc.Arbitrary<SessionHistory> = fc.record({
   headless: fc.boolean(),
+  rolloverOff: fc.boolean(),
   turns: fc.array(turnArb, { minLength: 1, maxLength: MAX_TURNS }),
   compactBefore: fc.nat({ max: MAX_TURNS - 1 }),
 });
@@ -181,7 +185,7 @@ function inputOf(tool: SessionTool, ordinal: number, variant: number): Record<st
     case "agent_skill_read":
       return { name: variant < SKILL_NAMES.length ? SKILL_NAMES[variant] : "no-such-skill" };
     case "attach_file":
-      return { path: variant === 2 ? "missing.png" : "shot.png" };
+      return { path: ["shot.png", NOTES, "missing.png"][variant] };
     case "new_context":
       return {};
     case "notify":
@@ -238,7 +242,7 @@ function resolve(history: SessionHistory): SessionPlan {
     history.compactBefore > 0 && history.compactBefore < turns.length
       ? history.compactBefore
       : null;
-  return { headless: history.headless, turns, compactBefore };
+  return { headless: history.headless, rolloverOff: history.rolloverOff, turns, compactBefore };
 }
 
 function triggerOf(kind: number, headless: boolean, openQuestion: number | null): TurnTrigger {
@@ -364,6 +368,7 @@ const CONSTRUCTED: readonly {
     ],
     build: () => ({
       headless: false,
+      rolloverOff: false,
       compactBefore: 0,
       turns: [
         {
@@ -389,6 +394,7 @@ const CONSTRUCTED: readonly {
     ],
     build: (base) => ({
       headless: base.headless,
+      rolloverOff: false,
       compactBefore: 0,
       turns: [
         { trigger: 0, steps: [step(0, call("attach_file"), call("new_context"), call("notify"))] },
@@ -409,6 +415,7 @@ const CONSTRUCTED: readonly {
     ],
     build: (base) => ({
       headless: true,
+      rolloverOff: base.rolloverOff,
       compactBefore: 2,
       turns: [
         {
@@ -511,13 +518,12 @@ oracleProperty({
   owns: [
     "src/common/utils/tools/bridgeCalls.ts#bridgeCallAsNestedCall",
     "src/common/utils/tools/bridgeCalls.ts#liveBridgeCallResult",
-    "src/common/utils/tools/bridgeCalls.ts#partsWithBridgedCalls",
+    "src/common/utils/tools/bridgeCalls.ts#bridgedToolParts",
     "src/common/utils/tools/bridgeCalls.ts#bridgedCallsOfPart",
     "src/common/utils/tools/bridgeCalls.ts#bridgeCallsByBashCall",
     "src/common/utils/tools/bridgeCalls.ts#bashResultRequestsNewContext",
     "src/node/services/tools/bashResultCalls.ts#withResultCalls",
     "src/node/services/xumToolBridge/bridgeCallLive.ts#bridgeCallLiveEvent",
-    "src/node/services/agentReportParts.ts#reportPartsOf",
     "src/node/services/tools/session_history.ts#withBridgedCalls",
     "src/browser/utils/messages/openAskUserQuestions.ts#withBridgedQuestionRows",
     "src/browser/utils/messages/StreamingMessageAggregator.ts#StreamingMessageAggregator.loadBridgeCalls",
