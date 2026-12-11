@@ -92,6 +92,29 @@ struct ToolAttachmentTests {
         #expect(parts[1].sizeBytes == 11)
     }
 
+    @Test func outOfRangeSizeYieldsNoSizeWithoutCrashing() {
+        // 1e30 parses as a JSON number but traps Int(Double); malformed persisted
+        // metadata must drop the size, not brick the transcript.
+        let huge = displayFile(.string("aGk="), "text/html", size: .number(1e30))
+        #expect(ToolAttachments.parts(huge).first?.sizeBytes == nil)
+    }
+
+    @Test func unpaddedBase64DecodesAndRenders() {
+        // MCP results can carry unpadded base64; the web decodes it, so both the
+        // inline image and the share bytes must survive it.
+        let png = pngBase64.trimmingCharacters(in: CharacterSet(charactersIn: "="))
+        #expect(png.count % 4 != 0)
+        let cards = ToolAttachments.cards(contentResult([
+            media(.string(png), "image/png", filename: "shot.png"),
+            media(.string("JVBERi0"), "application/pdf", filename: "report.pdf"),
+        ]))
+        #expect(cards == [
+            .image(dataUrl: "data:image/png;base64,\(pngBase64)", filename: "shot.png"),
+            .downloadOnly(label: "report.pdf", mediaType: "application/pdf", filename: "report.pdf",
+                          data: Data(base64Encoded: "JVBERi0=")),
+        ])
+    }
+
     @Test func nonArrayCarrierAttachmentsYieldNothing() {
         #expect(ToolAttachments.parts(["success": true, "attachments": "junk"]).isEmpty)
         #expect(ToolAttachments.parts(["success": true, "attachments": ["media": 1]]).isEmpty)

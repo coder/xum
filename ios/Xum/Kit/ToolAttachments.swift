@@ -110,7 +110,7 @@ nonisolated enum ToolAttachments {
     static func imageDataUrl(mediaType: String, data: String) -> String? {
         let normalized = mediaType.lowercased().trimmingCharacters(in: .whitespaces)
         guard imageMediaTypes.contains(normalized), isValidBase64(data) else { return nil }
-        return "data:\(normalized);base64,\(data)"
+        return "data:\(normalized);base64,\(paddedBase64(data))"
     }
 
     /// Web normalizeAttachmentMediaType: lowercase, trim, drop `;parameters`.
@@ -124,9 +124,15 @@ nonisolated enum ToolAttachments {
         return true
     }
 
+    /// The backend can carry unpadded base64 (MCP results keep it unchanged, `mcpResultTransform.ts`),
+    /// which Foundation's decoder rejects; restore the padding before decoding or building data URLs.
+    private static func paddedBase64(_ data: String) -> String {
+        data + String(repeating: "=", count: (4 - data.count % 4) % 4)
+    }
+
     private static func base64Data(_ data: String) -> Data? {
         guard isValidBase64(data) else { return nil }
-        return Data(base64Encoded: data)
+        return Data(base64Encoded: paddedBase64(data))
     }
 
     /// Web AttachmentCards' markdown preview: a markdown-typed display file whose bytes
