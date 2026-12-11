@@ -632,10 +632,7 @@ async function openSession(
     mode === "bashOnly"
       ? new XumToolBridgeService({
           xumHome: path.join(root, "home"),
-          sideLog: {
-            sessionsDir: config.sessionsDir,
-            openCallsDir: path.join(root, "open-calls"),
-          },
+          sideLog: { sessionsDir: config.sessionsDir },
           cliLaunch: {
             execPath: "bun",
             entry: path.join(REPO_ROOT, "src/cli/index.ts"),
