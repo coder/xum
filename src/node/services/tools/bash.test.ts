@@ -9,7 +9,7 @@ import type { BashToolArgs, BashToolResult } from "@/common/types/tools";
 import { BASH_MAX_TOTAL_BYTES } from "@/common/constants/toolLimits";
 import { EXIT_CODE_ABORTED } from "@/common/constants/exitCodes";
 import { shellQuote } from "@/common/utils/shell";
-import { TOOL_DEFINITIONS } from "@/common/utils/tools/toolDefinitions";
+import { BASH_ONLY_WAIT_ADVICE, TOOL_DEFINITIONS } from "@/common/utils/tools/toolDefinitions";
 import { bashInput } from "@/common/utils/tools/bashInput";
 import { localBgWorkspaceDir } from "@/node/services/backgroundProcessExecutor";
 import { nodeClock } from "@/node/utils/hostClock";
@@ -3495,6 +3495,7 @@ describe.skipIf(process.platform === "win32")("bash-only calls", () => {
 
     expect(result).not.toHaveProperty("pid");
     expect(result).not.toHaveProperty("log_path");
+    expect(result.output).not.toContain(BASH_ONLY_WAIT_ADVICE);
     expect(registerMigrated.mock.calls.map((call) => call[6])).toEqual([{ exitWake: false }]);
   }, 15000);
 
@@ -3511,6 +3512,46 @@ describe.skipIf(process.platform === "win32")("bash-only calls", () => {
       () => fs.existsSync(logPath) && fs.readFileSync(logPath, "utf8").includes("started")
     );
     expect(spawn.mock.calls.map(([, , , options]) => options.exitWake)).toEqual([true]);
+  }, 15000);
+
+  // Bash-only has no await tool: in a chat the exit wake resumes, ending the turn is the wait.
+  // A sub-agent's turn end is its report and a headless run ends with its turn, so there the
+  // result must not send the model away.
+  describe.each([
+    ["started with async_after_ms 0", 0],
+    ["moved after async_after_ms", 300],
+  ])("a background call %s", (_label, asyncAfterMs) => {
+    it("tells an interactive chat to wait by ending its turn", async () => {
+      await using env = setup("test-bash-only-wait-advice");
+
+      const result = expectBackground(await env.run(bashOnlyView("sleep 30", asyncAfterMs)));
+
+      expect(result.output).toContain(BASH_ONLY_WAIT_ADVICE);
+    }, 15000);
+
+    it("does not where no user waits on the chat (sub-agent, headless run)", async () => {
+      await using env = setup("test-bash-only-wait-advice-headless");
+      env.config.noInteractiveUser = true;
+
+      const result = expectBackground(await env.run(bashOnlyView("sleep 30", asyncAfterMs)));
+
+      expect(result.output).not.toContain(BASH_ONLY_WAIT_ADVICE);
+    }, 15000);
+  });
+
+  it("a flat background call gets no bash-only wait advice", async () => {
+    await using env = setup("test-flat-wait-advice");
+
+    const result = expectBackground(
+      await env.run({
+        script: "sleep 30",
+        timeout_secs: 60,
+        run_in_background: true,
+        display_name: "flat",
+      })
+    );
+
+    expect(result.output).not.toContain(BASH_ONLY_WAIT_ADVICE);
   }, 15000);
 
   it("moves a bash-only call when a message is queued", async () => {

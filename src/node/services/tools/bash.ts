@@ -30,6 +30,7 @@ import { resolveBashDisplayName } from "@/common/utils/tools/bashDisplayName";
 import type { BashVariant, ToolConfiguration, ToolFactory } from "@/common/utils/tools/tools";
 import {
   BASH_ONLY_BASH_DESCRIPTION,
+  BASH_ONLY_WAIT_ADVICE,
   BashInternalArgsSchema,
   TOOL_DEFINITIONS,
 } from "@/common/utils/tools/toolDefinitions";
@@ -1475,6 +1476,19 @@ function bashOnlyBackgroundFields(
 }
 
 /**
+ * A background result's first line, followed by how to wait when the exit wake resumes this chat.
+ * A sub-agent's turn end is its report and a headless run ends with its turn (noInteractiveUser),
+ * so there ending the turn is no way to wait, and the line stays bare.
+ */
+function backgroundResultHead(
+  head: string,
+  exitWake: boolean,
+  config: Pick<ToolConfiguration, "noInteractiveUser">
+): string {
+  return exitWake && config.noInteractiveUser !== true ? `${head}\n${BASH_ONLY_WAIT_ADVICE}` : head;
+}
+
+/**
  * What a call moved to the background shows of the output it printed so far. A bash-only call's
  * is capped like a finished one's, its marker naming the log the output goes on in; a flat call
  * shows its last 20 lines.
@@ -1709,7 +1723,11 @@ export const createBashTool: ToolFactory = (config: ToolConfiguration) => {
           success: true,
           output: monitorResult
             ? `Background process started with ID: ${spawnResult.processId}\nMonitor armed. Matching lines will wake this workspace; no polling required.`
-            : `Background process started with ID: ${spawnResult.processId}`,
+            : backgroundResultHead(
+                `Background process started with ID: ${spawnResult.processId}`,
+                bashOnlyCall,
+                config
+              ),
           exitCode: 0,
           wall_duration_ms: Math.round(performance.now() - startTime),
           taskId: toBashTaskId(spawnResult.processId),
@@ -2115,6 +2133,9 @@ ${scriptWithEnv}`;
               );
 
               if (migrateResult.success) {
+                // The wake names the host-local log for the model's bash to read, so only a
+                // command that runs on this host gets one (bash-only runs on local runtimes).
+                const exitWake = bashOnlyCall && execStream.localProcess != null;
                 config.backgroundProcessManager.registerMigratedProcess(
                   migrateResult.handle,
                   processId,
@@ -2122,9 +2143,7 @@ ${scriptWithEnv}`;
                   script,
                   migrateResult.outputDir,
                   safeDisplayName,
-                  // The wake names the host-local log for the model's bash to read, so only a
-                  // command that runs on this host gets one (bash-only runs on local runtimes).
-                  { exitWake: bashOnlyCall && execStream.localProcess != null }
+                  { exitWake }
                 );
                 // The processes map now holds the name; the reservation has done its job.
                 claimLock.releaseName();
@@ -2141,7 +2160,7 @@ ${scriptWithEnv}`;
                 );
                 return withResult({
                   success: true,
-                  output: `Process sent to background with ID: ${processId}\n\n${outputSoFar({ bashOnlyCall, lines, record }, backgroundFields.log_path)}`,
+                  output: `${backgroundResultHead(`Process sent to background with ID: ${processId}`, exitWake, config)}\n\n${outputSoFar({ bashOnlyCall, lines, record }, backgroundFields.log_path)}`,
                   exitCode: 0,
                   wall_duration_ms,
                   taskId: toBashTaskId(processId),

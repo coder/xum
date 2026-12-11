@@ -4111,7 +4111,7 @@ export const BUILTIN_SKILL_FILES: Record<string, Record<string, string>> = {
       "",
       "<bash-only>",
       "Your tools are bash and attach_file. Every bash call needs a description: a few words that tell the user what the command does. attach_file shows you an image or file, such as one a command rendered. Everything else Xum offers (sub-agents, skills, memory, goals, questions to the user, artifacts, MCP servers) is a \\`xum tool\\` command. \\`xum tool list\\` lists them, and each command describes itself with --help.",
-      "A \\`xum tool\\` call runs until it has its result. A command that moves to the background keeps running, and Xum tells you when it finishes. Processes you start with \\`&\\` or \\`nohup\\` end when the call that started them ends; start one with \\`setsid\\`, or let its call move to the background, to keep it running.",
+      "A \\`xum tool\\` call runs until it has its result. A command that moves to the background keeps running, and Xum tells you when it finishes. Processes you start with \\`&\\` or \\`nohup\\` end when the call that started them ends. To keep one running, let its call move to the background (async_after_ms 0 moves it at once); \\`setsid\\` also keeps it running, but Xum does not tell you when it finishes.",
       "Files are plain files in the workspace.",
       "Questions to the user do not block. Go on with the option you think best, and adjust if the answer differs.",
       "</bash-only>`;",

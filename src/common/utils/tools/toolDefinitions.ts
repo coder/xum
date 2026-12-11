@@ -2498,6 +2498,13 @@ export const BASH_ONLY_BASH_DESCRIPTION =
   `A command still running after async_after_ms (default ${BASH_ONLY_DEFAULT_ASYNC_AFTER_MS / 1000} s; 0 starts it in the background) continues in the background. ` +
   "The result gives its process ID and log path, and Xum wakes you when it exits on its own.";
 
+/**
+ * How a bash-only background result tells the model to wait. Bash-only has no await tool, so the
+ * exit wake is the wait; told only that Xum wakes it, Sonnet 5.5 and Opus 5.5 still slept or polled.
+ */
+export const BASH_ONLY_WAIT_ADVICE =
+  "Xum wakes you when it exits. To wait for it, end your turn or do other work; do not sleep or poll.";
+
 // The keys a bash call may carry: its schema fields plus the aliases the preprocess renames.
 function bashAcceptedKeys(objectSchema: z.ZodObject): ReadonlySet<string> {
   return new Set([...Object.keys(objectSchema.shape), "command", "description"]);
