@@ -19,6 +19,7 @@ import type {
   BashSandboxApprovalEvent,
   TaskCreatedEvent,
   WorkflowRunAttachedEvent,
+  BridgeCallEvent,
   ReasoningDeltaEvent,
   ReasoningEndEvent,
   UsageDeltaEvent,
@@ -132,6 +133,10 @@ export function isBashSandboxApprovalEvent(
 
 export function isTaskCreatedEvent(msg: WorkspaceChatMessage): msg is TaskCreatedEvent {
   return (msg as { type?: string }).type === "task-created";
+}
+
+export function isBridgeCallEvent(msg: WorkspaceChatMessage): msg is BridgeCallEvent {
+  return (msg as { type?: string }).type === "bridge-call";
 }
 
 export function isWorkflowRunAttachedEvent(

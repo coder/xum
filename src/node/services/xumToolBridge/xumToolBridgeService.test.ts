@@ -9,7 +9,7 @@ import { DisposableTempDir } from "@/node/services/tempDir";
 import { XUM_TOOL_TOKEN_ENV, XUM_TOOL_URL_ENV } from "@/common/constants/xumToolBridge";
 import type { BridgeCallRecord } from "@/common/types/stream";
 import { MODEL_ONLY_TOOL_NOTIFICATIONS_FIELD } from "@/common/utils/tools/internalToolResultFields";
-import { BRIDGE_OPEN_CALLS_DIR, readBridgeCalls } from "./bridgeCallLog";
+import { readBridgeCalls } from "./bridgeCallLog";
 import type { XumCliLaunch } from "./shim";
 import {
   BRIDGE_OPS,
@@ -361,7 +361,7 @@ describe("a bash call's result and its bridged calls", () => {
     const bridge = new XumToolBridgeService({
       xumHome: home.path,
       cliLaunch: SOURCE_CLI,
-      sideLog: { sessionsDir, openCallsDir: path.join(home.path, BRIDGE_OPEN_CALLS_DIR) },
+      sideLog: { sessionsDir },
     });
     services.push(bridge);
     const live: BridgeCallRecord[] = [];

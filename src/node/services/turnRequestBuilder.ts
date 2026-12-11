@@ -1290,19 +1290,6 @@ interface PreparedModelAttempt {
  */
 const MAX_TOOL_CATALOG_OVERVIEW_MODELS_PER_WORKSPACE = 4;
 
-/**
- * True while tool call `toolCallId` of message `messageId` still runs in the workspace's stream. A
- * bash call that went to the background has ended as a tool call, and its later bridged calls
- * belong to no live row.
- */
-export function isRunningToolCall(
-  stream: Pick<ActiveStreamInfo, "messageId" | "toolCompletionTimestamps"> | undefined,
-  messageId: string,
-  toolCallId: string
-): boolean {
-  return stream?.messageId === messageId && !stream.toolCompletionTimestamps.has(toolCallId);
-}
-
 export class TurnRequestBuilder {
   /** Remote scratch dirs per workspace and runtime config (see RemoteScratchDirCache). */
   private readonly remoteScratchDirs = new RemoteScratchDirCache();

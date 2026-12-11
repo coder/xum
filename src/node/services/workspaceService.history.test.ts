@@ -4,7 +4,7 @@ import path from "path";
 import { Err, Ok } from "@/common/types/result";
 import type { HistoryService } from "./historyService";
 import { createTestHistoryService } from "./testHistoryService";
-import { BRIDGE_OPEN_CALLS_DIR, BridgeCallLog } from "./xumToolBridge/bridgeCallLog";
+import { BridgeCallLog } from "./xumToolBridge/bridgeCallLog";
 import { InitStateManager } from "./initStateManager";
 import { createMuxMessage } from "@/common/types/message";
 import { buildStagedAttachmentNotice } from "@/browser/features/ChatInput/stagedAttachments";
@@ -55,10 +55,7 @@ describe("WorkspaceService.getHistoryLoadMoreWithBridgeCalls", () => {
         createMuxMessage("a2", "assistant", "ran bash", { timestamp: 4, toolMode: "bashOnly" }),
       ];
       expect((await historyService.appendManyToHistory(workspaceId, rows)).success).toBe(true);
-      const sideLog = new BridgeCallLog({
-        sessionsDir: config.sessionsDir,
-        openCallsDir: path.join(config.rootDir, BRIDGE_OPEN_CALLS_DIR),
-      });
+      const sideLog = new BridgeCallLog({ sessionsDir: config.sessionsDir });
       for (const messageId of ["a1", "a2"]) {
         await sideLog.end(
           {

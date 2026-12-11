@@ -7,7 +7,7 @@ import { describe, expect, test } from "bun:test";
 import { tool, type Tool } from "ai";
 import { z } from "zod";
 import { BRIDGED_OPEN_WORK_MAX, BridgedOpenWork } from "./bridgedOpenWork";
-import type { BridgeCall } from "./tokenRegistry";
+import { BashCallResultTake, type BridgeCall } from "./tokenRegistry";
 import { BRIDGE_OPS, BridgeRefusal } from "./xumToolBridgeService";
 
 const HALF = BRIDGED_OPEN_WORK_MAX / 2;
@@ -73,6 +73,7 @@ function setup() {
       revoked: new AbortController().signal,
       processIds: new Set(),
       emitLive: () => undefined,
+      resultTake: new BashCallResultTake(),
     };
     return BRIDGE_OPS.call({
       call: bridgeCall,
