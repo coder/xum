@@ -41,16 +41,17 @@ struct ChatTopBarFoldingTests {
     }
 
     /// A side chat has neither the bell nor the ⋯ menu, so the info button is the bar's trailing
-    /// anchor: it never collapses, and only the title gives way.
+    /// anchor: it never collapses, and only the title gives way. No menu width is reserved, so
+    /// the side chat's title survives even the narrowest measured room (about 190 pt).
     @Test func aSideChatKeepsItsInfoButtonWhenTheRoomShrinks() {
         let fold = ChatTopBarFolding.fold(forRoom: 213, hasMenu: false, hasBell: false)
         #expect(fold.showsInfo)
         #expect(fold.showsTitle)
-        // The info button is the bar's last control: the title gives way first.
         let narrow = ChatTopBarFolding.fold(forRoom: 190, hasMenu: false, hasBell: false)
         #expect(narrow.showsInfo)
-        #expect(!narrow.showsTitle)
-        let tightest = ChatTopBarFolding.fold(forRoom: 120, hasMenu: false, hasBell: false)
+        #expect(narrow.showsTitle)
+        // Below the info-plus-title bar only the title gives way.
+        let tightest = ChatTopBarFolding.fold(forRoom: 160, hasMenu: false, hasBell: false)
         #expect(tightest.showsInfo)
         #expect(!tightest.showsTitle)
     }

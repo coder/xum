@@ -10,7 +10,7 @@ struct ChatTopBarFold: Equatable {
     var showsBell: Bool
     /// The workspace info button in the bar; collapsed, it is a ⋯ menu row.
     var showsInfo: Bool
-    /// The principal title; hidden entirely once even the bare menu barely fits.
+    /// The principal title; hidden entirely once even the bare trailing cluster barely fits.
     var showsTitle: Bool
 }
 
@@ -26,9 +26,11 @@ enum ChatTopBarFolding {
     /// Slack between the bar's groups.
     private static let gap: CGFloat = 8
 
-    /// The trailing cluster's width for what is still shown (the ⋯ menu is always last).
-    private static func trailing(_ fold: ChatTopBarFold) -> CGFloat {
-        var width = control
+    /// The trailing cluster's width for what is still shown (the ⋯ menu, when the chat has
+    /// one, is last).
+    private static func trailing(_ fold: ChatTopBarFold, hasMenu: Bool) -> CGFloat {
+        var width: CGFloat = 0
+        if hasMenu { width += control }
         if fold.showsInfo { width += spacing + control }
         if fold.showsBell { width += spacing + control }
         return width
@@ -44,12 +46,10 @@ enum ChatTopBarFolding {
         // its info button is the trailing anchor and never folds.
         var fold = ChatTopBarFold(showsBell: hasBell, showsInfo: true, showsTitle: true)
         if hasMenu {
-            if !fits(trailing(fold)) { fold.showsBell = false }
-            if !fits(trailing(fold)) { fold.showsInfo = false }
-            if room < backReserve + gap + trailing(fold) + titleMinimum { fold.showsTitle = false }
-        } else {
-            if room < backReserve + gap + trailing(fold) + titleMinimum { fold.showsTitle = false }
+            if !fits(trailing(fold, hasMenu: true)) { fold.showsBell = false }
+            if !fits(trailing(fold, hasMenu: true)) { fold.showsInfo = false }
         }
+        if !fits(trailing(fold, hasMenu: hasMenu)) { fold.showsTitle = false }
         return fold
     }
 }
