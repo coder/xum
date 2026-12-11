@@ -150,15 +150,21 @@ export const createTaskSendMessageTool: ToolFactory = (config: ToolConfiguration
 
       // The default dispatch mode depends on the target's relation (ancestors default to
       // turn-end), which only the service can compute — pass the raw arg through.
-      const result = await taskService.sendAgentTreeMessage(
-        workspaceId,
-        args.task_id,
-        args.message,
-        args.queue_dispatch_mode ?? undefined
-      );
+      const result = await taskService
+        .sendAgentTreeMessage(
+          workspaceId,
+          args.task_id,
+          args.message,
+          args.queue_dispatch_mode ?? undefined
+        )
+        .catch((error: unknown) => {
+          held?.hold.release();
+          throw error;
+        });
 
-      if (!result.success || result.data.relation !== "target_descendant") held?.hold.release();
-      if (result.success && held != null && bridged != null) {
+      const answersAtOnce = !result.success || result.data.relation !== "target_descendant";
+      if (answersAtOnce) held?.hold.release();
+      if (!answersAtOnce && held != null && bridged != null) {
         const { executionTaskId } = result.data;
         return await waitForBridgedAnswer({
           bridged,

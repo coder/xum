@@ -129,21 +129,35 @@ describe("bridged task_send_message", () => {
     descendant: boolean;
     delivery?: { delivery: "accepted" } | { delivery: "reactivated"; executionTaskId: string };
     liveTurn?: { ownerWorkspaceId: string; handleId: string };
+    /** The relation the send found, when it differs from the one checked before it. */
+    relation?: "target_ancestor";
+    sendThrows?: boolean;
   }) {
     const report = Promise.withResolvers<Answer>();
     const turn = Promise.withResolvers<Answer>();
     const order: string[] = [];
     const released: string[] = [];
+    // As the real hold: a release ends the wait without a report.
     const holdNextAgentReport = mock(() => {
       order.push("hold");
-      return { report: report.promise, release: () => released.push("hold") };
+      return {
+        report: report.promise,
+        release: () => {
+          released.push("hold");
+          report.reject(new Error("The report hold was released"));
+        },
+      };
     });
+    report.promise.catch(() => undefined);
     const sendAgentTreeMessage = mock(() => {
       order.push("send");
+      if (params.sendThrows === true) return Promise.reject(new Error("config write failed"));
       return Promise.resolve(
         Ok({
           ...(params.delivery ?? { delivery: "accepted" as const }),
-          relation: params.descendant ? ("target_descendant" as const) : ("peer" as const),
+          relation:
+            params.relation ??
+            (params.descendant ? ("target_descendant" as const) : ("peer" as const)),
         })
       );
     });
@@ -255,6 +269,33 @@ describe("bridged task_send_message", () => {
       targetRelation: "sibling",
     });
     expect(holdNextAgentReport).not.toHaveBeenCalled();
+  });
+
+  // A hold left registered would swallow the child's next report and keep the parent blocked.
+  it("releases the hold when the send throws", async () => {
+    const { tool, released } = setup({ descendant: true, sendThrows: true });
+    const { options } = bridgedOptions();
+
+    await expect(tool.execute({ task_id: "child-1", message: "go on" }, options)).rejects.toThrow(
+      "config write failed"
+    );
+    expect(released).toEqual(["hold"]);
+  });
+
+  it("answers with the delivery, and stops nothing, when the send finds another relation", async () => {
+    const { tool, released, stopDescendantAgentTask } = setup({
+      descendant: true,
+      relation: "target_ancestor",
+    });
+    const { options } = bridgedOptions();
+
+    expect(await tool.execute({ task_id: "child-1", message: "go on" }, options)).toEqual({
+      status: "accepted",
+      taskId: "child-1",
+      targetRelation: "ancestor",
+    });
+    expect(released).toEqual(["hold"]);
+    expect(stopDescendantAgentTask).not.toHaveBeenCalled();
   });
 
   it("stops the child when the CLI process ends before the answer", async () => {
