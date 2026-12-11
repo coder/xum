@@ -348,18 +348,6 @@ struct WorkspaceInfoView: View {
     }
 }
 
-/// The system share sheet over a file; SwiftUI presents it as a page sheet (and a popover-free
-/// form works on iPad too, so no source-view wiring is needed).
-private struct ShareSheet: UIViewControllerRepresentable {
-    let url: URL
-
-    func makeUIViewController(context: Context) -> UIActivityViewController {
-        UIActivityViewController(activityItems: [url], applicationActivities: nil)
-    }
-
-    func updateUIViewController(_ uiViewController: UIActivityViewController, context: Context) {}
-}
-
 // MARK: - Shared pieces
 
 struct InfoSection<Content: View>: View {
