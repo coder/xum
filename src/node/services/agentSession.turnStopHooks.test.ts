@@ -43,7 +43,7 @@ import { createTestHistoryService } from "./testHistoryService";
 import { nodeClock } from "@/node/utils/hostClock";
 import { registerNoopContinuationBridgeForTest } from "./testDispatchHelpers";
 import { WorkspaceGoalService } from "./workspaceGoalService";
-import { BridgeCallLog } from "./xumToolBridge/bridgeCallLog";
+import { BRIDGE_OPEN_CALLS_DIR, BridgeCallLog } from "./xumToolBridge/bridgeCallLog";
 import { GOAL_CONTINUATION_KIND } from "@/constants/goals";
 
 const workspaceId = "turn-stop-hooks";
@@ -1156,7 +1156,10 @@ describe("todo turn-end nudge", () => {
     ];
     const { h, streams } = await setup({ parts: bashThenReply, toolMode: "bashOnly" });
     await writeTodos(h, openTodos);
-    const sideLog = new BridgeCallLog(h.config.sessionsDir);
+    const sideLog = new BridgeCallLog({
+      sessionsDir: h.config.sessionsDir,
+      openCallsDir: path.join(h.config.rootDir, BRIDGE_OPEN_CALLS_DIR),
+    });
     const bridgedTodoWrite = (messageId: string, ok: boolean) =>
       sideLog.end(
         {

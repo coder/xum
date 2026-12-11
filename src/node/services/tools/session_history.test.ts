@@ -28,7 +28,10 @@ import {
 } from "@/common/constants/contextBudget";
 import { TOOL_DEFINITIONS } from "@/common/utils/tools/toolDefinitions";
 import { createTestHistoryService } from "@/node/services/testHistoryService";
-import { BridgeCallLog } from "@/node/services/xumToolBridge/bridgeCallLog";
+import {
+  BRIDGE_OPEN_CALLS_DIR,
+  BridgeCallLog,
+} from "@/node/services/xumToolBridge/bridgeCallLog";
 import { createTestToolConfig, mockToolCallOptions } from "./testHelpers";
 import {
   createSessionHistoryTool,
@@ -3607,7 +3610,10 @@ describe("session_history descendant task history", () => {
       taskPart("bash", { success: true, output: "", exitCode: 0, wall_duration_ms: 1 }),
     ]);
     expect((await fixture.historyService.appendToHistory(workspaceId, bashRow)).success).toBe(true);
-    const sideLog = new BridgeCallLog(fixture.config.sessionsDir);
+    const sideLog = new BridgeCallLog({
+      sessionsDir: fixture.config.sessionsDir,
+      openCallsDir: path.join(fixture.config.rootDir, BRIDGE_OPEN_CALLS_DIR),
+    });
     const bridged = (callId: string, toolName: string, output: unknown) =>
       sideLog.end(
         { workspaceId, callId, messageId: "bash-row", parentToolCallId: "bash-call", toolName },

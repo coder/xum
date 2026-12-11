@@ -17,6 +17,7 @@ import {
 import { createMuxMessage } from "@/common/types/message";
 import {
   BRIDGE_CALL_LOG_FILE,
+  BRIDGE_OPEN_CALLS_DIR,
   BridgeCallLog,
   type BridgeCallKey,
 } from "@/node/services/xumToolBridge/bridgeCallLog";
@@ -63,7 +64,10 @@ describe("replayHistory bridge calls", () => {
       createMuxMessage("a2", "assistant", "ran bash again"),
     ]);
     expect(appended.success).toBe(true);
-    const log = new BridgeCallLog(h.config.sessionsDir);
+    const log = new BridgeCallLog({
+      sessionsDir: h.config.sessionsDir,
+      openCallsDir: path.join(h.config.rootDir, BRIDGE_OPEN_CALLS_DIR),
+    });
     const body = { input: { todos: [] }, output: { success: true }, ui_only: null, ok: true };
     await log.end(key("call-a1", "a1"), body);
     await log.end(key("call-a2", "a2"), body);
