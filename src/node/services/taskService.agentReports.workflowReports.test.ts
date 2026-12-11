@@ -3,10 +3,7 @@ import * as path from "path";
 import { describe, test, expect, mock, beforeEach, afterEach } from "bun:test";
 import { readSubagentReportArtifact } from "@/node/services/subagentReportArtifacts";
 import { WorkflowRunStore } from "@/node/services/workflows/WorkflowRunStore";
-import {
-  BRIDGE_OPEN_CALLS_DIR,
-  BridgeCallLog,
-} from "@/node/services/xumToolBridge/bridgeCallLog";
+import { BRIDGE_OPEN_CALLS_DIR, BridgeCallLog } from "@/node/services/xumToolBridge/bridgeCallLog";
 import { Ok, type Result } from "@/common/types/result";
 import { createMuxMessage } from "@/common/types/message";
 import {

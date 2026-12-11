@@ -28,10 +28,7 @@ import {
 } from "@/common/constants/contextBudget";
 import { TOOL_DEFINITIONS } from "@/common/utils/tools/toolDefinitions";
 import { createTestHistoryService } from "@/node/services/testHistoryService";
-import {
-  BRIDGE_OPEN_CALLS_DIR,
-  BridgeCallLog,
-} from "@/node/services/xumToolBridge/bridgeCallLog";
+import { BRIDGE_OPEN_CALLS_DIR, BridgeCallLog } from "@/node/services/xumToolBridge/bridgeCallLog";
 import { createTestToolConfig, mockToolCallOptions } from "./testHelpers";
 import {
   createSessionHistoryTool,

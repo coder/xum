@@ -34,6 +34,11 @@ import { WORKSPACE_DEFAULTS } from "@/constants/workspaceDefaults";
 import { useExperimentValue } from "@/browser/hooks/useExperiments";
 import { EXPERIMENT_IDS } from "@/common/constants/experiments";
 
+/** A bash-only chat's picker shows the agents it cannot run disabled; the cycle skips them. */
+function isSelectableHere(agent: AgentDefinitionDescriptor): boolean {
+  return agent.uiSelectable && agent.bashOnlyRefusal == null;
+}
+
 export interface AgentContextValue {
   agentId: string;
   setAgentId: Dispatch<SetStateAction<string>>;
@@ -264,9 +269,8 @@ function AgentProviderWithState(props: {
     scopeId,
   ]);
 
-  // A bash-only chat's picker shows the agents it cannot run disabled; the cycle skips them.
   const selectableAgents = useMemo(
-    () => sortAgentsStable(agents.filter((a) => a.uiSelectable && a.bashOnlyRefusal == null)),
+    () => sortAgentsStable(agents.filter(isSelectableHere)),
     [agents]
   );
 

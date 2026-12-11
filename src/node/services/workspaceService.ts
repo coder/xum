@@ -4564,15 +4564,19 @@ export class WorkspaceService
       }
     });
 
-    // Bash-only: a `xum tool todo_write` call has no tool-call-end of its own. Its live event
-    // goes out only while its bash call runs in the stream: a later call (from a process the
-    // bash call left running) gets no live event, so the sidebar status waits for the next one.
-    this.aiService.on("bridge-call", (data: unknown) => {
-      if (!isBridgeCallEvent(data)) return;
-      if (data.call.toolName === "todo_write" && data.call.result?.ok === true) {
-        this.todosWritten(data.workspaceId);
-      }
-    });
+    this.aiService.on("bridge-call", (data: unknown) => this.bridgeCallEnded(data));
+  }
+
+  /**
+   * Bash-only: a `xum tool todo_write` call has no tool-call-end of its own. Its live event goes
+   * out only while its bash call runs in the stream: a later call (from a process the bash call
+   * left running) gets no live event, so the sidebar status waits for the next one.
+   */
+  private bridgeCallEnded(data: unknown): void {
+    if (!isBridgeCallEvent(data)) return;
+    if (data.call.toolName === "todo_write" && data.call.result?.ok === true) {
+      this.todosWritten(data.workspaceId);
+    }
   }
 
   /** A todo_write (or propose_plan) succeeded: refresh the sidebar's todo status. */

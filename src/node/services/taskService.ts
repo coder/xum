@@ -23842,10 +23842,10 @@ export class TaskService implements AgentTaskIntegration {
       }
       // A failed newer report invalidates all older structured candidates. Recovery must
       // produce a fresh successful report rather than scanning backward to stale metadata.
-      const parts =
-        message.metadata?.toolMode === "bashOnly"
-          ? partsWithBridgedCalls(message.id, message.parts, await bridgedCalls())
-          : message.parts;
+      const parts = await reportPartsOf(
+        { messageId: message.id, parts: message.parts, toolMode: message.metadata?.toolMode },
+        bridgedCalls
+      );
       const outcome = this.findLatestAgentReportOutcomeInParts(parts, options);
       if (outcome?.kind === "failure") {
         return null;
@@ -23867,14 +23867,13 @@ export class TaskService implements AgentTaskIntegration {
       return null;
     }
 
-    // A bash-only child calls agent_report through `xum tool`: the call has no part, only a side
-    // log record under its bash call. Read once, and only for a bash-only message.
+    // Read once, and only for a bash-only message.
     let bridgedCallsRead: Promise<BridgedCallsByBashCall> | undefined;
     const bridgedCalls = () => (bridgedCallsRead ??= this.readBridgedCallsByBashCall(workspaceId));
-    const parts =
-      event.metadata.toolMode === "bashOnly"
-        ? partsWithBridgedCalls(event.messageId, event.parts, await bridgedCalls())
-        : event.parts;
+    const parts = await reportPartsOf(
+      { messageId: event.messageId, parts: event.parts, toolMode: event.metadata.toolMode },
+      bridgedCalls
+    );
     // The newest agent_report attempt controls replacement semantics: a newer correction may
     // recover from an earlier failure, while a newer failure invalidates older successes.
     const latestOutcomeInTurn = this.findLatestAgentReportOutcomeInParts(parts, options);
@@ -24799,6 +24798,19 @@ export class TaskService implements AgentTaskIntegration {
  * project-dir runtimes, local or SSH+None (deleteWorkspace is a no-op there), so it cannot lose
  * their files.
  */
+/**
+ * A message's parts for its agent_report calls. A bash-only child calls agent_report through
+ * `xum tool`: the call has no part, only a side-log record under its bash call, so a bash-only
+ * message's bash parts carry their bridged calls.
+ */
+async function reportPartsOf(
+  message: { messageId: string; parts: readonly unknown[]; toolMode?: "bashOnly" },
+  bridgedCalls: () => Promise<BridgedCallsByBashCall>
+): Promise<readonly unknown[]> {
+  if (message.toolMode !== "bashOnly") return message.parts;
+  return partsWithBridgedCalls(message.messageId, message.parts, await bridgedCalls());
+}
+
 function subagentRemovalPreservesCheckout(ws: WorkspaceConfigEntry): boolean {
   const runtimeConfig = ws.runtimeConfig ?? DEFAULT_RUNTIME_CONFIG;
   return (

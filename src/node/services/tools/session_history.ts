@@ -68,19 +68,26 @@ function createsTask(
     const nested: unknown[] = [...children(record.nestedCalls), ...children(legacy)];
     return nested.some((entry) => isPlainObject(entry) && spawns(entry, depth + 1));
   };
-  const bridgedSpawns = (part: Record<string, unknown>): boolean =>
-    typeof part.toolName === "string" &&
-    typeof part.toolCallId === "string" &&
-    bridgedCallsOfPart(bridged, message.id, {
-      toolName: part.toolName,
-      toolCallId: part.toolCallId,
-    }).some((call) => spawns(call, 1));
   return message.parts.some(
     (part: unknown) =>
       isPlainObject(part) &&
       part.type === "dynamic-tool" &&
-      (spawns(part, 0) || bridgedSpawns(part))
+      withBridgedCalls(part, message.id, bridged).some((record) => spawns(record, 0))
   );
+}
+
+/** A tool part, then (for a bash part) the `xum tool` calls its bash call made. */
+function withBridgedCalls(
+  part: Record<string, unknown>,
+  messageId: string,
+  bridged: BridgedCallsByBashCall
+): Array<Record<string, unknown>> {
+  if (typeof part.toolName !== "string" || typeof part.toolCallId !== "string") return [part];
+  const calls = bridgedCallsOfPart(bridged, messageId, {
+    toolName: part.toolName,
+    toolCallId: part.toolCallId,
+  });
+  return [part, ...calls];
 }
 
 /**

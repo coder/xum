@@ -804,6 +804,11 @@ async function waitForBridgedWorkspaceTurn(params: {
   );
 }
 
+/** A bash-only turn's spawn: taskService refuses an agent the child cannot run (design 12). */
+function bashOnlySpawnField(config: ToolConfiguration): { spawnedFromBashOnly?: true } {
+  return config.bashVariant === "bashOnly" ? { spawnedFromBashOnly: true } : {};
+}
+
 export const createTaskTool: ToolFactory = (config: ToolConfiguration) => {
   // Only advertise the `isolation` parameter where sharing the parent checkout is supported (see
   // supportsSharedIsolation). Elsewhere the field is omitted from the schema entirely, so it never
@@ -1039,7 +1044,7 @@ export const createTaskTool: ToolFactory = (config: ToolConfiguration) => {
           ...(isolation != null ? { isolation } : {}),
           ...(desktop != null ? { desktop } : {}),
           ...(parentRuntimeAiSettings != null ? { parentRuntimeAiSettings } : {}),
-          ...(config.bashVariant === "bashOnly" ? { spawnedFromBashOnly: true } : {}),
+          ...bashOnlySpawnField(config),
           attentionPolicy,
           abortSignal,
           bestOf:

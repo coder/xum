@@ -13,7 +13,11 @@ import { getRuntimeType } from "@/node/runtime/initHook";
 import { agentSandboxApplies } from "@/node/runtime/sandbox/agentSandboxTargets";
 import { isAgentToolsDisabled } from "@/node/utils/agentToolsDisabled";
 import { isPlanLikeInResolvedChain } from "@/common/utils/agentTools";
-import { applyToolPolicyToNames, type ToolPolicy } from "@/common/utils/tools/toolPolicy";
+import {
+  applyToolPolicyToNames,
+  buildRequiredToolPatterns,
+  type ToolPolicy,
+} from "@/common/utils/tools/toolPolicy";
 import {
   resolveToolPolicyForAgent,
   type AgentLikeForPolicy,
@@ -170,4 +174,69 @@ export function bashOnlyModelTools(
         requiredPatterns.some((pattern) => pattern.test(name))
     )
   );
+}
+
+/** A turn's mode, the variant its prompt and bash take, and why its agent cannot run. */
+export interface TurnToolMode {
+  toolMode: ToolMode;
+  /** Every mode but bash-only describes the flat tools and runs flat bash. */
+  variant: "flat" | "bashOnly";
+  /** What the turn's assistant message records: a flat turn records nothing. */
+  messageMetadata: { toolMode?: "bashOnly" };
+  /** Why a bash-only root chat cannot run the agent (bashOnlyAgentRefusal), or null. */
+  refusal: string | null;
+}
+
+export function resolveTurnToolMode(input: {
+  workspace: BashOnlyWorkspaceInput;
+  agentId: string;
+  planLike: boolean;
+  isSubagentWorkspace: boolean;
+  /** The agent's policy with the caller's applied. */
+  effectiveToolPolicy: ToolPolicy | undefined;
+  callerToolPolicy: ToolPolicy | undefined;
+  ptcEnabled: boolean;
+}): TurnToolMode {
+  const bashAllowed = applyToolPolicyToNames(["bash"], input.effectiveToolPolicy).length > 0;
+  const toolMode = resolveToolMode({
+    ...input.workspace,
+    planLike: input.planLike,
+    bashAllowed,
+    ptcEnabled: input.ptcEnabled,
+  });
+  const refusal =
+    isBashOnlyWorkspace(input.workspace) && !input.isSubagentWorkspace
+      ? bashOnlyAgentRefusal({
+          agentId: input.agentId,
+          planLike: input.planLike,
+          agentDisablesBash:
+            !bashAllowed && applyToolPolicyToNames(["bash"], input.callerToolPolicy).length > 0,
+        })
+      : null;
+  if (toolMode !== "bashOnly") return { toolMode, variant: "flat", messageMetadata: {}, refusal };
+  return { toolMode, variant: "bashOnly", messageMetadata: { toolMode }, refusal };
+}
+
+/**
+ * A turn's tools: the model's, and in bash-only the toolset the bridge serves (the turn's whole
+ * toolset). A bash-only model's tools are those of bashOnlyModelTools; the required ones follow
+ * every agent the chat can switch to, except the plan-like ones it refuses.
+ */
+export function splitBashOnlyTools(
+  toolMode: ToolMode,
+  tools: Record<string, Tool>,
+  policies: {
+    switchableAgents: ReadonlyArray<{ toolPolicy: ToolPolicy; planLike: boolean }> | undefined;
+    effectiveToolPolicy: ToolPolicy | undefined;
+  }
+): { modelTools: Record<string, Tool>; bridged: Record<string, Tool> | undefined } {
+  if (toolMode !== "bashOnly") return { modelTools: tools, bridged: undefined };
+  const requiredPolicy =
+    policies.switchableAgents
+      ?.filter((agent) => !agent.planLike)
+      .flatMap((agent) => agent.toolPolicy) ?? policies.effectiveToolPolicy;
+  return {
+    modelTools: bashOnlyModelTools(tools, buildRequiredToolPatterns(requiredPolicy)),
+    bridged: tools,
+  };
 }

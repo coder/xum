@@ -76,6 +76,36 @@ interface AgentOption {
   bashOnlyRefusal?: string;
 }
 
+/** The normalized ID of an agent this chat can run, or null (a bash-only chat refuses some). */
+function selectableAgentId(options: readonly AgentOption[], agentId: string): string | null {
+  const normalized = normalizeAgentId(agentId);
+  if (!normalized) return null;
+  return options.find((opt) => opt.id === normalized)?.bashOnlyRefusal == null ? normalized : null;
+}
+
+/** A bash-only chat shows an agent it cannot run disabled. */
+function refusedRow(option: AgentOption): {
+  ariaDisabled: "true" | undefined;
+  className: string | undefined;
+} {
+  if (option.bashOnlyRefusal == null) return { ariaDisabled: undefined, className: undefined };
+  return { ariaDisabled: "true", className: "cursor-not-allowed opacity-50" };
+}
+
+/** The reason a bash-only chat cannot run an agent, over its row. */
+function RefusalTooltip(props: { refusal: string | undefined; children: React.ReactElement }) {
+  if (props.refusal == null) return props.children;
+  return (
+    <Tooltip>
+      <TooltipTrigger asChild>{props.children}</TooltipTrigger>
+      {/* Above the row: at phone width a side tooltip runs past the screen edge. */}
+      <TooltipContent side="top" align="start">
+        {props.refusal}
+      </TooltipContent>
+    </Tooltip>
+  );
+}
+
 /** Maps well-known agent IDs to lucide icons for the dropdown */
 const AGENT_ICONS: Record<string, LucideIcon> = {
   plan: Route,
@@ -276,11 +306,8 @@ export const AgentModePicker: React.FC<AgentModePickerProps> = (props) => {
         return;
       }
 
-      const normalized = normalizeAgentId(nextAgentId);
+      const normalized = selectableAgentId(options, nextAgentId);
       if (!normalized) {
-        return;
-      }
-      if (options.find((opt) => opt.id === normalized)?.bashOnlyRefusal != null) {
         return;
       }
 
@@ -468,55 +495,45 @@ export const AgentModePicker: React.FC<AgentModePickerProps> = (props) => {
               options.map((opt, index) => {
                 const isHighlighted = index === highlightedIndex;
                 const isSelected = opt.id === normalizedAgentId;
-                const isRefused = opt.bashOnlyRefusal != null;
+                const refused = refusedRow(opt);
                 const Icon = getAgentIcon(opt.id);
                 // Keybind label matches the item's position in the dropdown.
                 const keybindLabel = formatNumberedKeybind(index);
 
-                const row = (
-                  <div
-                    key={opt.id}
-                    ref={(el) => (dropdownItemRefs.current[index] = el)}
-                    role="button"
-                    tabIndex={-1}
-                    aria-disabled={isRefused ? "true" : undefined}
-                    data-agent-id={opt.id}
-                    data-testid="agent-option"
-                    className={composerPickerOptionClass(
-                      { isHighlighted, isSelected },
-                      "py-1.5",
-                      isRefused && "cursor-not-allowed opacity-50"
-                    )}
-                    onMouseEnter={() => setHighlightedIndex(index)}
-                    onClick={() => handleSelectAgent(opt.id)}
-                  >
-                    <Icon
-                      className="h-4 w-4 shrink-0"
-                      style={opt.uiColor ? { color: opt.uiColor } : undefined}
-                    />
-                    <span
-                      data-testid="agent-name"
-                      className={cn("min-w-0 flex-1 truncate", isSelected && "text-accent-text")}
+                return (
+                  <RefusalTooltip key={opt.id} refusal={opt.bashOnlyRefusal}>
+                    <div
+                      ref={(el) => (dropdownItemRefs.current[index] = el)}
+                      role="button"
+                      tabIndex={-1}
+                      aria-disabled={refused.ariaDisabled}
+                      data-agent-id={opt.id}
+                      data-testid="agent-option"
+                      className={composerPickerOptionClass(
+                        { isHighlighted, isSelected },
+                        "py-1.5",
+                        refused.className
+                      )}
+                      onMouseEnter={() => setHighlightedIndex(index)}
+                      onClick={() => handleSelectAgent(opt.id)}
                     >
-                      {opt.name}
-                    </span>
-                    {keybindLabel && (
-                      <span className="text-muted-light mobile-hide-shortcut-hints ml-auto text-[10px] tabular-nums">
-                        {keybindLabel}
+                      <Icon
+                        className="h-4 w-4 shrink-0"
+                        style={opt.uiColor ? { color: opt.uiColor } : undefined}
+                      />
+                      <span
+                        data-testid="agent-name"
+                        className={cn("min-w-0 flex-1 truncate", isSelected && "text-accent-text")}
+                      >
+                        {opt.name}
                       </span>
-                    )}
-                  </div>
-                );
-                return isRefused ? (
-                  <Tooltip key={opt.id}>
-                    <TooltipTrigger asChild>{row}</TooltipTrigger>
-                    {/* Above the row: at phone width a side tooltip runs past the screen edge. */}
-                    <TooltipContent side="top" align="start">
-                      {opt.bashOnlyRefusal}
-                    </TooltipContent>
-                  </Tooltip>
-                ) : (
-                  row
+                      {keybindLabel && (
+                        <span className="text-muted-light mobile-hide-shortcut-hints ml-auto text-[10px] tabular-nums">
+                          {keybindLabel}
+                        </span>
+                      )}
+                    </div>
+                  </RefusalTooltip>
                 );
               })
             )}

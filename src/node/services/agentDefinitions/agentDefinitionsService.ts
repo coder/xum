@@ -1689,20 +1689,16 @@ async function listedAgentAiSettings(
   return { aiLayers };
 }
 
-export async function listAgentDefinitions(
+/**
+ * A root chat of a bash-only workspace cannot run a plan-like agent or one whose own policy drops
+ * bash (design 12): the picker shows why instead of letting a send fail. Elsewhere no agent gets a
+ * reason.
+ */
+function bashOnlyPickerRefusal(
   context: AgentDefinitionsContext,
-  input: {
-    projectPath?: string;
-    workspaceId?: string;
-    disableWorkspaceAgents?: boolean;
-    includeDisabled?: boolean;
-  }
-) {
-  if (input.workspaceId) await context.initStateManager.waitForInit(input.workspaceId);
-  const { runtime, discoveryPath, metadata, projectPluginsTrusted } =
-    await resolveAgentDiscoveryContext(context, input);
-  // A root chat of a bash-only workspace cannot run a plan-like agent or one whose own policy
-  // drops bash (design 12): the picker shows why instead of letting a send fail.
+  runtime: Runtime,
+  metadata: WorkspaceMetadata | undefined
+): (agentId: AgentId, aiChain: AiChainHop[]) => { bashOnlyRefusal?: string } {
   const bashOnlyRootChat =
     metadata != null &&
     metadata.parentWorkspaceId == null &&
@@ -1715,6 +1711,26 @@ export async function listAgentDefinitions(
         workspacePath: runtime.getWorkspacePath(metadata.projectPath, metadata.name),
       })
     );
+  if (!bashOnlyRootChat) return () => ({});
+  return (agentId, aiChain) => {
+    const refusal = bashOnlyAgentRefusal({ agentId, ...bashOnlyAgentTraits(aiChain, false) });
+    return refusal == null ? {} : { bashOnlyRefusal: refusal };
+  };
+}
+
+export async function listAgentDefinitions(
+  context: AgentDefinitionsContext,
+  input: {
+    projectPath?: string;
+    workspaceId?: string;
+    disableWorkspaceAgents?: boolean;
+    includeDisabled?: boolean;
+  }
+) {
+  if (input.workspaceId) await context.initStateManager.waitForInit(input.workspaceId);
+  const { runtime, discoveryPath, metadata, projectPluginsTrusted } =
+    await resolveAgentDiscoveryContext(context, input);
+  const bashOnlyRefusalOf = bashOnlyPickerRefusal(context, runtime, metadata);
   const runtimeFactory = context.aiService.runtimeFactory;
   const descriptors = await discoverAgentDefinitions(runtime, discoveryPath, {
     projectPluginsTrusted,
@@ -1749,12 +1765,6 @@ export async function listAgentDefinitions(
           input.includeDisabled !== true
         )
           return null;
-        const bashOnlyRefusal = bashOnlyRootChat
-          ? bashOnlyAgentRefusal({
-              agentId: descriptor.id,
-              ...bashOnlyAgentTraits(resolvedDefinition.aiChain, false),
-            })
-          : null;
         return {
           descriptor,
           resolvedFrontmatter,
@@ -1763,7 +1773,7 @@ export async function listAgentDefinitions(
             resolvedDefinition.aiChain,
             readAiChain
           ),
-          bashOnlyRefusal,
+          bashOnlyField: bashOnlyRefusalOf(descriptor.id, resolvedDefinition.aiChain),
         };
       } catch {
         return { descriptor };
@@ -1787,7 +1797,7 @@ export async function listAgentDefinitions(
         aiDefaults: frontmatter.ai,
         ...entry.aiSettings,
         tools: frontmatter.tools,
-        ...(entry.bashOnlyRefusal != null ? { bashOnlyRefusal: entry.bashOnlyRefusal } : {}),
+        ...entry.bashOnlyField,
       },
     ];
   });

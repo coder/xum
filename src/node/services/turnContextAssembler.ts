@@ -864,6 +864,17 @@ export interface BuildPlanInstructionsOptions {
   toolMode?: PromptToolMode;
 }
 
+/** A bash-only agent's `xum tool list` leaves out the task tools, so naming them adds nothing. */
+function taskDepthInstruction(
+  taskDepth: number,
+  maxTaskNestingDepth: number,
+  toolMode: PromptToolMode | undefined
+): string {
+  const limit = `Task delegation is disabled in this workspace (taskDepth=${taskDepth}, maxTaskNestingDepth=${maxTaskNestingDepth}).`;
+  if (toolMode === "bashOnly") return limit;
+  return `${limit} Do not call task/task_await/task_list/task_stop/task_remove.`;
+}
+
 /** Result of plan instructions assembly. */
 export interface PlanInstructionsResult {
   /** System instructions with plan-mode/nesting directives merged in. */
@@ -945,13 +956,11 @@ export async function buildPlanInstructions(
   }
 
   if (shouldDisableTaskToolsForDepth) {
-    // A bash-only agent's `xum tool list` leaves out the task tools, so naming them adds nothing.
-    const nestingInstruction =
-      `Task delegation is disabled in this workspace (taskDepth=${taskDepth}, ` +
-      `maxTaskNestingDepth=${taskSettings.maxTaskNestingDepth}).` +
-      (opts.toolMode === "bashOnly"
-        ? ""
-        : " Do not call task/task_await/task_list/task_stop/task_remove.");
+    const nestingInstruction = taskDepthInstruction(
+      taskDepth,
+      taskSettings.maxTaskNestingDepth,
+      opts.toolMode
+    );
     effectiveAdditionalInstructions = effectiveAdditionalInstructions
       ? `${effectiveAdditionalInstructions}\n\n${nestingInstruction}`
       : nestingInstruction;
@@ -1343,6 +1352,32 @@ function bashOnlySubagentPrompt(prompt: string): string {
     .replaceAll("`agent_report`", promptToolName("bashOnly", "agent_report"));
 }
 
+/**
+ * The agent's own prompt sections: its body, a sub-agent's append prompt, and the checkpoint
+ * guidance when memory and the token budget are on.
+ */
+function buildAgentPromptSections(input: {
+  resolvedBody: string;
+  /** Only in a sub-agent workspace. */
+  subagentAppendPrompt: string | undefined;
+  memory: MemorySetting;
+  tokenBudgetEnabled: boolean | undefined;
+  toolMode: PromptToolMode;
+}): string[] {
+  const sections = [input.resolvedBody];
+  if (input.subagentAppendPrompt) {
+    sections.push(
+      input.toolMode === "bashOnly"
+        ? bashOnlySubagentPrompt(input.subagentAppendPrompt)
+        : input.subagentAppendPrompt
+    );
+  }
+  if (input.memory !== "off" && input.tokenBudgetEnabled === true) {
+    sections.push(buildContextWindowGuidance(input.toolMode));
+  }
+  return sections;
+}
+
 function resolveMemorySetting(
   memoryToolAvailable: boolean | undefined,
   writable: boolean | undefined
@@ -1525,18 +1560,16 @@ export async function buildStreamSystemContext(
   ]);
 
   const toolMode = opts.toolMode ?? "flat";
-  const agentSystemPromptSections = [resolvedBody];
-  if (isSubagentWorkspace && subagentAppendPrompt) {
-    agentSystemPromptSections.push(
-      toolMode === "bashOnly" ? bashOnlySubagentPrompt(subagentAppendPrompt) : subagentAppendPrompt
-    );
-  }
   // The post-policy system-context rebuild passes memoryToolAvailable false when tool
   // policy removes the memory tool.
   const memory = resolveMemorySetting(opts.memoryToolAvailable, opts.workspaceMemoryWritable);
-  if (memory !== "off" && opts.tokenBudgetEnabled === true) {
-    agentSystemPromptSections.push(buildContextWindowGuidance(toolMode));
-  }
+  const agentSystemPromptSections = buildAgentPromptSections({
+    resolvedBody,
+    subagentAppendPrompt: isSubagentWorkspace ? subagentAppendPrompt : undefined,
+    memory,
+    tokenBudgetEnabled: opts.tokenBudgetEnabled,
+    toolMode,
+  });
 
   const ancestorPlanContext = resolveAncestorPlanContext({
     metadata,

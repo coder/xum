@@ -11049,6 +11049,24 @@ export class AgentSession {
     });
   }
 
+  /** A bash-only turn's todo_write calls are in the side log, as its bash calls' bridged calls. */
+  private async readTodoTurnEndNudge(
+    payload: StreamEndEvent,
+    bashOnly: boolean
+  ): Promise<string | null> {
+    const needed = await needsTodoTurnEndNudge({
+      sessionDir: path.join(this.config.sessionsDir, this.workspaceId),
+      messageId: payload.messageId,
+      parts: payload.parts,
+      files: this.historyService.files,
+      ...(bashOnly
+        ? { readBridgedCalls: () => this.historyService.readBridgedCalls(this.workspaceId) }
+        : {}),
+    });
+    if (!needed) return null;
+    return bashOnly ? BASH_ONLY_TODO_TURN_END_NUDGE : TODO_TURN_END_NUDGE;
+  }
+
   /**
    * Xum's turn-end nudges for the continuation: TODO, then the status page, then layout (see
    * readTurnStopContinuation). `abortSignal` is the turn.stop hooks' (a user Stop or a shutdown).
@@ -11069,21 +11087,12 @@ export class AgentSession {
       return [];
     }
     const nudges: string[] = [];
-    // A bash-only turn calls Xum's tools as `xum tool` commands: the nudges name those, and its
-    // bash calls' bridged calls are in the side log.
+    // A bash-only turn calls Xum's tools as `xum tool` commands: the nudges name those.
     const bashOnly = payload.metadata.toolMode === "bashOnly";
-    const todoNudge =
-      provenance.startedByUserMessage &&
-      (await needsTodoTurnEndNudge({
-        sessionDir: path.join(this.config.sessionsDir, this.workspaceId),
-        messageId: payload.messageId,
-        parts: payload.parts,
-        files: this.historyService.files,
-        ...(bashOnly
-          ? { readBridgedCalls: () => this.historyService.readBridgedCalls(this.workspaceId) }
-          : {}),
-      }));
-    if (todoNudge) nudges.push(bashOnly ? BASH_ONLY_TODO_TURN_END_NUDGE : TODO_TURN_END_NUDGE);
+    const todoNudge = provenance.startedByUserMessage
+      ? await this.readTodoTurnEndNudge(payload, bashOnly)
+      : null;
+    if (todoNudge != null) nudges.push(todoNudge);
     const statusPageNudge = await this.aiService.statusPageTurnEndNudge?.(this.workspaceId, {
       messageId: payload.messageId,
       parts: payload.parts,
