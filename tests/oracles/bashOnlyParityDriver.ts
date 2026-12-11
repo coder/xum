@@ -597,6 +597,8 @@ async function openSession(
   const cwd = path.join(root, "project");
   await fs.mkdir(cwd, { recursive: true });
   await writeSkills(path.join(root, "home"));
+  // The workspace's scratch dir, which turnRequestBuilder ensures before a turn (ensureScratchDir).
+  await fs.mkdir(path.join(root, "scratch"), { recursive: true });
   await fs.writeFile(path.join(cwd, ATTACHMENT), Buffer.from(ONE_PIXEL_PNG, "base64"));
   // Its own id: parallel sessions share /tmp/mux-bashes/<workspaceId>.
   const workspaceId = `parity-${path.basename(root).slice(-6)}`;
