@@ -55,6 +55,14 @@ export function setAgentSandboxTargets(targets: AgentSandboxTargets | null): voi
 }
 
 /**
+ * Whether AgentSandboxService has published the policy yet. Before that every command runs
+ * unsandboxed, so work Xum starts with no turn (a durable watcher's run) must wait for it.
+ */
+export function agentSandboxPolicyPublished(): boolean {
+  return sandboxTargets !== null;
+}
+
+/**
  * The enabled sandbox settings for a command of the project at `projectPath` (the same key the
  * agent cgroup uses), or null when no sandbox applies. An unknown project gets the global
  * setting. A command of a multi-project workspace can change the checkout of each of

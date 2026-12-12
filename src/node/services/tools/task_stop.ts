@@ -9,7 +9,11 @@ import { TASK_TERMINATION_TOOL_TIMEOUT_MS } from "@/constants/terminationTimeout
 import { log } from "@/node/services/log";
 import { raceWithAbortAndTimeout } from "@/node/utils/concurrency/withTimeout";
 import { isWorkspaceTurnTaskId } from "@/node/services/taskHandleStore";
-import { fromWatcherTaskId } from "@/node/services/watchers/durableWatchers";
+import {
+  endWatcherOfRun,
+  fromWatcherTaskId,
+  toWatcherTaskId,
+} from "@/node/services/watchers/durableWatchers";
 import { fromBashTaskId, isWorkflowRunTaskId } from "./taskId";
 import {
   dedupeStrings,
@@ -82,6 +86,52 @@ async function interruptWorkflowRun(
     taskId,
     note: run.status === "failed" ? FAILED_WORKFLOW_AGENTS_STOPPED_NOTE : WORKFLOW_STOPPED_NOTE,
   };
+}
+
+async function stopBashTask(
+  config: ToolConfiguration,
+  taskService: ReturnType<typeof requireTaskService>,
+  workspaceId: string,
+  taskId: string,
+  processId: string
+) {
+  if (!config.backgroundProcessManager) {
+    return {
+      status: "error" as const,
+      taskId,
+      error: "Background process manager not available",
+    };
+  }
+
+  const proc = await config.backgroundProcessManager.getProcess(processId);
+  if (!proc) {
+    return { status: "not_found" as const, taskId };
+  }
+
+  const inScope =
+    proc.workspaceId === workspaceId ||
+    (await taskService.isDescendantAgentTask(workspaceId, proc.workspaceId));
+  if (!inScope) {
+    return { status: "invalid_scope" as const, taskId };
+  }
+
+  const watcher = await endWatcherOfRun(config.watchers, proc);
+  if (watcher != null) {
+    return {
+      status: "stopped" as const,
+      taskId,
+      stoppedTaskIds: [taskId, toWatcherTaskId(watcher)],
+    };
+  }
+
+  const terminateResult = await config.backgroundProcessManager.terminate(processId, {
+    monitorDisposition: "discard",
+  });
+  if (!terminateResult.success) {
+    return { status: "error" as const, taskId, error: terminateResult.error };
+  }
+
+  return { status: "stopped" as const, taskId, stoppedTaskIds: [taskId] };
 }
 
 function agentTaskStopStatus(
@@ -176,41 +226,7 @@ export const createTaskStopTool: ToolFactory = (config: ToolConfiguration) => {
               }
 
               if (maybeProcessId) {
-                if (!config.backgroundProcessManager) {
-                  return {
-                    status: "error" as const,
-                    taskId,
-                    error: "Background process manager not available",
-                  };
-                }
-
-                const proc = await config.backgroundProcessManager.getProcess(maybeProcessId);
-                if (!proc) {
-                  return { status: "not_found" as const, taskId };
-                }
-
-                const inScope =
-                  proc.workspaceId === workspaceId ||
-                  (await taskService.isDescendantAgentTask(workspaceId, proc.workspaceId));
-                if (!inScope) {
-                  return { status: "invalid_scope" as const, taskId };
-                }
-
-                const terminateResult = await config.backgroundProcessManager.terminate(
-                  maybeProcessId,
-                  {
-                    monitorDisposition: "discard",
-                  }
-                );
-                if (!terminateResult.success) {
-                  return { status: "error" as const, taskId, error: terminateResult.error };
-                }
-
-                return {
-                  status: "stopped" as const,
-                  taskId,
-                  stoppedTaskIds: [taskId],
-                };
+                return await stopBashTask(config, taskService, workspaceId, taskId, maybeProcessId);
               }
 
               const watcherName = fromWatcherTaskId(taskId);

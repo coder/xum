@@ -2343,7 +2343,7 @@ export class AgentSession {
     const backgroundStopped = this.keepBackgroundProcesses
       ? undefined
       : cleanup("background processes", () =>
-          this.backgroundProcessManager.cleanup(this.workspaceId)
+          this.backgroundProcessManager.cleanup(this.workspaceId, { keepWatcherRuns: true })
         );
     Promise.all([stopped, invalidated, compactionStopped, retryStopped, backgroundStopped])
       .then(async () => {

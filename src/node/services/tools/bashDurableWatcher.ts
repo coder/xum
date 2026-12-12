@@ -3,6 +3,7 @@ import type { ToolConfiguration } from "@/common/utils/tools/tools";
 import type { BackgroundProcessMonitorConfig } from "@/node/services/backgroundProcessManager";
 import type { DurableWatcherSpec } from "@/node/services/bashMonitorRegistryStore";
 import { watcherRunMonitor } from "@/node/services/watchers/watcherFilter";
+import { isWatcherName, WATCHER_NAME_RULE } from "@/node/services/watchers/watcherName";
 
 export const MAX_DURABLE_SCRIPT_BYTES = 64 * 1024;
 const DEFAULT_EXPIRY_HOURS = 168;
@@ -22,6 +23,7 @@ interface DurableWatcherInput {
 function refusal(config: ToolConfiguration, input: DurableWatcherInput): string | null {
   const refusals: Array<[boolean, string]> = [
     [config.watchers == null, "Durable watchers are not available here."],
+    [!isWatcherName(input.name), WATCHER_NAME_RULE],
     [
       config.enableAgentReport === true,
       "Durable watchers are not available in sub-agent workspaces. Use a plain monitor, or ask the parent to arm the watcher.",
@@ -47,13 +49,12 @@ function refusal(config: ToolConfiguration, input: DurableWatcherInput): string 
   return refusals.find(([refused]) => refused)?.[1] ?? null;
 }
 
-function durableSpec(cwd: string, input: DurableWatcherInput): DurableWatcherSpec {
+function durableSpec(input: DurableWatcherInput): DurableWatcherSpec {
   const { durable } = input.monitor;
   const expiryHours = durable.expires_in_hours ?? DEFAULT_EXPIRY_HOURS;
   return {
     name: input.name,
     script: input.script,
-    cwd,
     context: durable.context ?? "reset",
     ...(expiryHours > 0
       ? { expiresAt: new Date(input.nowMs + expiryHours * 3_600_000).toISOString() }
@@ -74,7 +75,7 @@ function armDurableWatcher(
   const monitor = watcherRunMonitor(
     input.monitor.filter,
     input.monitor.filter_exclude ?? false,
-    durableSpec(config.cwd, input)
+    durableSpec(input)
   );
   if ("error" in monitor) {
     return {
