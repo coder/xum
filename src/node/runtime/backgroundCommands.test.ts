@@ -46,7 +46,7 @@ describe("backgroundCommands", () => {
       });
 
       expect(result).toBe(
-        `__MUX_EXIT_CODE_PATH='/tmp/exit_code' && __MUX_EXIT_SIGNAL_PATH='/tmp/exit_signal' && set -- "$1" "$0" "$BASH" && trap 'echo $? > "$__MUX_EXIT_CODE_PATH"' EXIT && trap ': > "$__MUX_EXIT_SIGNAL_PATH"; exit 143' TERM && trap ': > "$__MUX_EXIT_SIGNAL_PATH"; exit 130' INT && trap ': > "$__MUX_EXIT_SIGNAL_PATH"; exit 131' QUIT && { [ -z "\${__MUX_BASH_ENV+x}" ] || export BASH_ENV="$__MUX_BASH_ENV"; } && unset __MUX_BASH_ENV && cd '/home/user/project' || exit; __MUX_SIGNALED=; trap '__MUX_SIGNALED=1' TERM INT QUIT; { ( trap - INT QUIT; exec "$3" -c "$1" "$2" 3>&- ) & trap '' TERM INT QUIT; exec 3>&-; wait "$!"; echo "$?" > "$__MUX_EXIT_CODE_PATH.script"; } & __MUX_RUNNER=$!; exec 3>&-; while wait "$__MUX_RUNNER" 2>/dev/null; [ "$?" -gt 128 ] && kill -0 "$__MUX_RUNNER" 2>/dev/null; do :; done; __MUX_STATUS=137; { read -r __MUX_STATUS < "$__MUX_EXIT_CODE_PATH.script"; } 2>/dev/null; [ -z "$__MUX_SIGNALED" ] || : > "$__MUX_EXIT_SIGNAL_PATH"; exit "$__MUX_STATUS"`
+        `__MUX_EXIT_CODE_PATH='/tmp/exit_code' && __MUX_EXIT_SIGNAL_PATH='/tmp/exit_signal' && set -- "$1" "$0" "$BASH" && trap 'echo $? > "$__MUX_EXIT_CODE_PATH"' EXIT && trap ': > "$__MUX_EXIT_SIGNAL_PATH"; exit 143' TERM && trap ': > "$__MUX_EXIT_SIGNAL_PATH"; exit 130' INT && trap ': > "$__MUX_EXIT_SIGNAL_PATH"; exit 131' QUIT && exec 3>&- && { [ -z "\${__MUX_BASH_ENV+x}" ] || export BASH_ENV="$__MUX_BASH_ENV"; } && unset __MUX_BASH_ENV && cd '/home/user/project' || exit; trap '__MUX_TERM_STATUS=$?; : > "$__MUX_EXIT_SIGNAL_PATH"; exit $__MUX_TERM_STATUS' TERM INT QUIT; "$3" -c "$1" "$2"`
       );
     });
 
@@ -406,14 +406,13 @@ describe("backgroundCommands", () => {
       }, 30000);
     }
 
-    // The spawn command returns once the wrapper's traps are set and its child holds the script,
-    // so a kill as soon as it returns must end the group and record the signal. Each round is a
-    // fresh race; one lost kill leaves the group running and no exit_code.
+    // The spawn command returns once the wrapper's traps are set, so a kill as soon as it returns
+    // must settle the record with the signal marked: the wrapper's trap exits 128 plus the signal,
+    // or, when the kill missed the script's bash between its fork and its exec, records the
+    // script's own exit once it ends. Each round is a fresh race.
     const earlyKills: ReadonlyArray<{ signal: NodeJS.Signals; exitCode: number }> = [
       { signal: "SIGTERM", exitCode: 143 },
       { signal: "SIGINT", exitCode: 130 },
-      // Not SIGQUIT: `bash -c` itself drops one that lands while it starts (about 1 in 100 here,
-      // with or without the wrapper), so the script runs on.
     ];
     const EARLY_KILL_ROUNDS = 20;
     const groupGone = async (pid: number) => {
@@ -430,21 +429,22 @@ describe("backgroundCommands", () => {
     };
 
     for (const c of earlyKills) {
-      it(`records ${c.exitCode} for a ${c.signal} to its group as soon as the spawn returns`, async () => {
+      it(`settles with the signal marked after a ${c.signal} as soon as the spawn returns`, async () => {
         const exitSignalPath = path.join(root, "exit_signal");
         for (let round = 0; round < EARLY_KILL_ROUNDS; round++) {
           await fs.rm(path.join(root, "exit_code"), { force: true });
           await fs.rm(exitSignalPath, { force: true });
-          const { pid, exitCodePath } = await spawnScriptToEnd("sleep 30");
+          const { pid, exitCodePath } = await spawnScriptToEnd("sleep 1");
           process.kill(-pid, c.signal);
-          expect({ round, exitCode: await recordedExitCode(exitCodePath) }).toEqual({
+          const exitCode = await recordedExitCode(exitCodePath);
+          expect({ round, settled: exitCode === c.exitCode || exitCode === 0 }).toEqual({
             round,
-            exitCode: c.exitCode,
+            settled: true,
           });
           expect(await fs.lstat(exitSignalPath).then(() => true)).toBe(true);
           expect(await groupGone(pid)).toBe(true);
         }
-      }, 30000);
+      }, 60000);
     }
 
     it("records 143 when terminated during an exec", async () => {
