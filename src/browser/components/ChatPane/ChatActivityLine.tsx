@@ -4,6 +4,7 @@ import { BackgroundProcessesBanner } from "../BackgroundProcessesBanner/Backgrou
 import { PinnedTodoList } from "../PinnedTodoList/PinnedTodoList";
 import { ReviewsBanner } from "../ReviewsBanner/ReviewsBanner";
 import { SubAgentTasksDecoration } from "../SubAgentTasksDecoration/SubAgentTasksDecoration";
+import { WatchersList } from "../WatchersList/WatchersList";
 import { ChatActivityOverflowChip } from "./ChatInputDecoration";
 import { ChatDockSurface } from "./chatDockColumn";
 import { ChatActivityPanelsProvider } from "./chatActivityPanels";
@@ -37,6 +38,7 @@ export function ChatActivityLine(props: ChatActivityLineProps) {
           sidebar rows. */}
       <SubAgentTasksDecoration workspaceId={props.workspaceId} />
       <BackgroundProcessesBanner workspaceId={props.workspaceId} />
+      <WatchersList workspaceId={props.workspaceId} />
       {props.showReviews && <ReviewsBanner workspaceId={props.workspaceId} />}
       {/* Self-gating: renders nothing when the scratchpad is empty or disabled. */}
       <ChatInstructionsChatDecoration workspaceId={props.workspaceId} />

@@ -594,12 +594,16 @@ export const KEYBINDS = {
   OPEN_TODO_PANEL: { key: "o", code: "KeyO", ctrl: true, alt: true },
   OPEN_SUB_AGENTS_PANEL: { key: "a", code: "KeyA", ctrl: true, alt: true },
   OPEN_REVIEWS_PANEL: { key: "r", code: "KeyR", ctrl: true, alt: true },
+  // K for "kept alive": Safari binds Cmd+Option+W to closing the other tabs.
+  OPEN_WATCHERS_PANEL: { key: "k", code: "KeyK", ctrl: true, alt: true },
   // Scoped to a focused row of the background processes strip.
   BACKGROUND_PROCESS_NEXT: { key: "ArrowDown" },
   BACKGROUND_PROCESS_PREV: { key: "ArrowUp" },
   BACKGROUND_PROCESS_VIEW_OUTPUT: { key: "Enter" },
   // Backspace, not Delete: macOS keyboards' delete key reports Backspace.
   BACKGROUND_PROCESS_TERMINATE: { key: "Backspace" },
+  // Scoped to a focused row of the watchers panel.
+  WATCHER_STOP: { key: "Backspace" },
 
   /** Focus chat input from anywhere */
   // Works even when focus is already in an input field

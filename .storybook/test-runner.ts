@@ -1173,6 +1173,7 @@ async function assertNoDiagramInkOutsideItsBox(page: StoryPage) {
 // desktop window, and a fixed overlay needs the real viewport to be its containing block.
 const PINNED_VIEWPORT_STORIES = new Map([
   ["app-composeractivityline--worst-case-phone", { width: 375, height: 667 }],
+  ["app-composeractivityline--watchers-phone", { width: 375, height: 667 }],
   ["app-waitingonyou--phone", { width: 390, height: 844 }],
   ["app-waitingonyou--phone-count-change-keeps-typing", { width: 390, height: 844 }],
   ["app-chat-messages-markdownrenderer--mermaid-state-dialog-phone", { width: 390, height: 844 }],

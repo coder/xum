@@ -53,7 +53,10 @@ import type {
   UpdateStatus,
 } from "@/common/orpc/types";
 import type { UpdateChannel } from "@/common/types/project";
-import type { ProjectGitStatusResult as ApiProjectGitStatusResult } from "@/common/orpc/schemas/api";
+import type {
+  ProjectGitStatusResult as ApiProjectGitStatusResult,
+  WatcherListItem,
+} from "@/common/orpc/schemas/api";
 import type { MuxMessage } from "@/common/types/message";
 import type { ThinkingLevel } from "@/common/types/thinking";
 import type { DebugLlmRequestSnapshot } from "@/common/types/debugLlmRequest";
@@ -311,6 +314,8 @@ export interface MockORPCClientOptions {
   onProjectRemove?: (projectPath: string) => Awaited<ReturnType<APIClient["projects"]["remove"]>>;
   /** Override for nameGeneration.generate result (default: success) */
   nameGenerationResult?: { success: false; error: NameGenerationError };
+  /** Durable watchers per workspace */
+  watchers?: Map<string, WatcherListItem[]>;
   /** Background processes per workspace */
   backgroundProcesses?: Map<
     string,
@@ -530,6 +535,7 @@ export function createMockORPCClient(options: MockORPCClientOptions = {}): APICl
     onProjectRemove,
     nameGenerationResult,
     backgroundProcesses = new Map<string, MockBackgroundProcess[]>(),
+    watchers = new Map<string, WatcherListItem[]>(),
     sessionUsage = new Map<string, MockSessionUsage>(),
     lastLlmRequestSnapshots = new Map<string, DebugLlmRequestSnapshot | null>(),
     subagentTranscripts = new Map<
@@ -2375,6 +2381,13 @@ export function createMockORPCClient(options: MockORPCClientOptions = {}): APICl
           });
         },
         sendToBackground: () => Promise.resolve({ success: true, data: undefined }),
+      },
+      watchers: {
+        subscribe: async function* (input: { workspaceId: string }) {
+          yield { watchers: watchers.get(input.workspaceId) ?? [] };
+          await new Promise<void>(() => undefined);
+        },
+        stop: () => Promise.resolve({ success: true, data: undefined }),
       },
       reviewState: createMockReviewStateApi(),
       stats: {
