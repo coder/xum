@@ -1102,18 +1102,11 @@ describe("TaskService", () => {
     expect(order).toEqual(["remove:reported", "patch"]);
   });
 
-  // Bash-only (design 14): a blocking `xum tool task` or `xum tool task_send_message` prints the
-  // child's final report alone, so a progress report the call holds wakes nothing. A flat
-  // foreground wait still takes it as a wake.
-  test.each([
-    { wait: "a bridged task call", bridged: true, wakes: false },
-    { wait: "a bridged task_send_message hold", bridged: true, wakes: false },
-    { wait: "a flat foreground task call", bridged: false, wakes: true },
-  ])("agent_report from a child that $wait waits on", async (row) => {
+  test("agent_report from a child that a foreground task call waits on wakes the parent", async () => {
     const config = await createTestConfig(rootDir);
     const projectPath = path.join(rootDir, "repo");
-    const parentId = "parent-bridged-progress";
-    const childId = "child-bridged-progress";
+    const parentId = "parent-foreground-progress";
+    const childId = "child-foreground-progress";
     await saveWorkspacesWithCheckouts(
       config,
       projectPath,
@@ -1132,27 +1125,26 @@ describe("TaskService", () => {
     const { workspaceService, sendMessage } = createWorkspaceServiceMocks();
     const { taskService } = createTaskServiceHarness(config, { workspaceService });
     const waitEnded = new AbortController();
-    if (row.wait.includes("task_send_message")) {
-      const hold = taskService.holdNextAgentReport(childId, parentId);
-      waitEnded.signal.addEventListener("abort", hold.release);
-    } else {
-      void taskService
-        .waitForAgentReport(childId, {
-          requestingWorkspaceId: parentId,
-          backgroundOnMessageQueued: !row.bridged,
-          bridged: row.bridged,
-          abortSignal: waitEnded.signal,
-        })
-        .catch(() => undefined);
-      while (!taskService.isForegroundAwaiting(parentId)) await Promise.resolve();
-    }
+    void taskService
+      .waitForAgentReport(childId, {
+        requestingWorkspaceId: parentId,
+        backgroundOnMessageQueued: true,
+        abortSignal: waitEnded.signal,
+      })
+      .catch(() => undefined);
+    while (!taskService.isForegroundAwaiting(parentId)) await Promise.resolve();
 
     await taskService.reportAgentProgress(childId, "progress-1", {
       reportMarkdown: "Found a correctness issue.",
     });
     waitEnded.abort();
 
-    expect(sendMessage.mock.calls.length > 0).toBe(row.wakes);
+    expect(sendMessage).toHaveBeenCalledWith(
+      parentId,
+      expect.stringContaining("Found a correctness issue."),
+      expect.anything(),
+      expect.anything()
+    );
     expect(findWorkspaceInConfig(config, childId)?.taskStatus).toBe("running");
   });
 
