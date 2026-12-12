@@ -486,7 +486,11 @@ import { WorkspaceWorkflowRuns } from "@/node/services/workspaceWorkflowRuns";
 import { WorkspaceOperationAdmission } from "@/node/services/workspaceOperationAdmission";
 import { SendPreflight } from "@/node/services/sendPreflight";
 import { ContextMutationGate } from "@/node/services/contextMutationGate";
-import { BashMonitorActivity } from "@/node/services/bashMonitorActivity";
+import {
+  BashMonitorActivity,
+  hasBashWakes,
+  type BashWakeCounts,
+} from "@/node/services/bashMonitorActivity";
 import { nodeHostFiles } from "@/node/services/hostFiles/nodeHostFiles";
 import { runProjectLifecycleHook } from "@/node/services/projectLifecycleHooks";
 import {
@@ -2401,19 +2405,20 @@ function mergeActiveWorkflowRuns(
   return merged;
 }
 
-// Merge the optional armed-bash-monitor count into an activity snapshot: a positive count sets
-// the field, while zero deletes it so the snapshot stays sparse (absent === none).
-function mergeActiveCount(
+// Merge the live bash wake counts into an activity snapshot: a positive count sets its field,
+// while zero deletes it so the snapshot stays sparse (absent === none).
+function mergeBashWakeCounts(
   snapshot: WorkspaceActivitySnapshot | null,
-  key: "activeBashMonitorCount",
-  count: number
+  counts: BashWakeCounts
 ): WorkspaceActivitySnapshot {
-  assert(count >= 0, `${key} must be non-negative`);
   const merged: WorkspaceActivitySnapshot = { ...(snapshot ?? createDefaultActivitySnapshot()) };
-  if (count > 0) {
-    merged[key] = count;
-  } else {
-    delete merged[key];
+  for (const [key, count] of Object.entries(counts) as Array<[keyof BashWakeCounts, number]>) {
+    assert(count >= 0, `${key} must be non-negative`);
+    if (count > 0) {
+      merged[key] = count;
+    } else {
+      delete merged[key];
+    }
   }
   return merged;
 }
@@ -2754,7 +2759,7 @@ export class WorkspaceService
   // zero-count tombstone). Lives in BashMonitorActivity; the closures read this service's live
   // count, the extension metadata and the activity emitter at call time.
   private readonly bashMonitorActivity = new BashMonitorActivity({
-    getActiveBashMonitorCount: (workspaceId) => this.getActiveBashMonitorCount(workspaceId),
+    getBashWakeCounts: (workspaceId) => this.getBashWakeCounts(workspaceId),
     getSnapshot: (workspaceId, options) => this.extensionMetadata.getSnapshot(workspaceId, options),
     emitWorkspaceActivity: (workspaceId, snapshot) =>
       this.emitWorkspaceActivity(workspaceId, snapshot),
@@ -4618,8 +4623,11 @@ export class WorkspaceService
     return mergeActiveWorkflowRuns(snapshot, activeRunIds);
   }
 
-  private getActiveBashMonitorCount(workspaceId: string): number {
-    return this.backgroundProcessManager.getActiveMonitorCount(workspaceId);
+  private getBashWakeCounts(workspaceId: string): BashWakeCounts {
+    return {
+      activeBashMonitorCount: this.backgroundProcessManager.getActiveMonitorCount(workspaceId),
+      activeBashExitWakeCount: this.backgroundProcessManager.getArmedExitWakeCount(workspaceId),
+    };
   }
 
   private readonly lastGoodPendingWakesByWorkspace = new Map<
@@ -4653,15 +4661,15 @@ export class WorkspaceService
     this.backgroundProcessManager.notifyMonitorWakeStateChanged(workspaceId);
   }
 
-  private mergeCurrentActiveBashMonitorCount(
+  private mergeCurrentBashWakeCounts(
     workspaceId: string,
     snapshot: WorkspaceActivitySnapshot | null
   ): WorkspaceActivitySnapshot | null {
-    const count = this.getActiveBashMonitorCount(workspaceId);
-    if (snapshot == null && count === 0) {
+    const counts = this.getBashWakeCounts(workspaceId);
+    if (snapshot == null && !hasBashWakes(counts)) {
       return snapshot;
     }
-    return mergeActiveCount(snapshot, "activeBashMonitorCount", count);
+    return mergeBashWakeCounts(snapshot, counts);
   }
 
   private async mergeCurrentActiveWorkflowRuns(
@@ -4710,7 +4718,7 @@ export class WorkspaceService
     workspaceId: string,
     snapshot: WorkspaceActivitySnapshot | null
   ): void {
-    const activity = this.mergeCurrentActiveBashMonitorCount(
+    const activity = this.mergeCurrentBashWakeCounts(
       workspaceId,
       this.mergeCachedActiveWorkflowRuns(
         workspaceId,
@@ -19335,8 +19343,8 @@ export class WorkspaceService
             const activeWorkflowRunIds =
               await this.workflowRuns.getActiveWorkflowRunIds(workspaceId);
             const activeWorkflowRunCount = activeWorkflowRunIds.size;
-            const activeBashMonitorCount = this.getActiveBashMonitorCount(workspaceId);
-            if (activeBashMonitorCount > 0) {
+            const bashWakeCounts = this.getBashWakeCounts(workspaceId);
+            if (hasBashWakes(bashWakeCounts)) {
               // A list-delivered non-zero count is a renderer-visible observation too:
               // remember it so the eventual stop always yields a tombstone entry.
               this.bashMonitorActivity.markSeen(workspaceId);
@@ -19347,7 +19355,7 @@ export class WorkspaceService
               snapshot == null &&
               activeWorkflowRunCount === 0 &&
               !hadWorkflowActivity &&
-              activeBashMonitorCount === 0 &&
+              !hasBashWakes(bashWakeCounts) &&
               !hadBashMonitorActivityCache
             ) {
               return null;
@@ -19360,13 +19368,12 @@ export class WorkspaceService
               // still-pre-stream persisted goal. Without this, a reconnect/reload
               // during a mid-stream goal set would seed the UI with the stale
               // goal until the next live emit or goal read.
-              mergeActiveCount(
+              mergeBashWakeCounts(
                 mergeActiveWorkflowRuns(
                   this.overlayPendingGoal(workspaceId, snapshot),
                   activeWorkflowRunIds
                 ),
-                "activeBashMonitorCount",
-                activeBashMonitorCount
+                bashWakeCounts
               ),
             ] as const;
           }
@@ -19993,13 +20000,13 @@ export class WorkspaceService
               // never removal proof, so no cache eviction.
               (lateSnapshot == null &&
                 activeWorkflowRunIds.size === 0 &&
-                this.getActiveBashMonitorCount(workspaceId) === 0) ||
+                !hasBashWakes(this.getBashWakeCounts(workspaceId))) ||
               this.extensionMetadata.isWorkspaceDeleted(workspaceId)
             ) {
               continue;
             }
             // Same overlay path emitWorkspaceActivity uses.
-            const merged = this.mergeCurrentActiveBashMonitorCount(
+            const merged = this.mergeCurrentBashWakeCounts(
               workspaceId,
               mergeActiveWorkflowRuns(
                 this.overlayPendingGoal(workspaceId, lateSnapshot),
@@ -20035,7 +20042,7 @@ export class WorkspaceService
         ) {
           continue;
         }
-        const merged = this.mergeCurrentActiveBashMonitorCount(
+        const merged = this.mergeCurrentBashWakeCounts(
           workspaceId,
           mergeActiveWorkflowRuns(
             this.overlayPendingGoal(workspaceId, snapshots.get(workspaceId) ?? null),

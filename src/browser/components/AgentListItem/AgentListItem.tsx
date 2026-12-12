@@ -414,9 +414,22 @@ function formatWorkflowRunCount(count: number): string {
   return count === 1 ? "Workflow running" : `${count} workflows running`;
 }
 
-function formatBashMonitorCount(count: number): string {
-  assert(count > 0, "formatBashMonitorCount requires a positive count");
-  return count === 1 ? "Watching background bash" : `Watching ${count} background bashes`;
+/**
+ * The caption of a row that a background bash will wake, or null when none will: an armed
+ * monitor, else a bash-only background process whose exit wakes the agent.
+ */
+function formatBashWaitingText(monitorCount: number, exitWakeCount: number): string | null {
+  if (monitorCount > 0) {
+    return monitorCount === 1
+      ? "Watching background bash"
+      : `Watching ${monitorCount} background bashes`;
+  }
+  if (exitWakeCount > 0) {
+    return exitWakeCount === 1
+      ? "Waiting on background bash"
+      : `Waiting on ${exitWakeCount} background bashes`;
+  }
+  return null;
 }
 
 function SidebarActivityIndicator(props: { text: string; testId: string; icon?: LucideIcon }) {
@@ -1145,6 +1158,7 @@ function RegularAgentListItemInner(props: AgentListItemProps) {
     activeWorkflowRunIds,
     activeWorkflowRunCount,
     activeBashMonitorCount,
+    activeBashExitWakeCount,
     terminalActiveCount,
     lastAbortReason,
   } = useWorkspaceSidebarState(workspaceId);
@@ -1160,10 +1174,11 @@ function RegularAgentListItemInner(props: AgentListItemProps) {
   const isWorking = displayStreamingStatusPhase !== null && !awaitingUserQuestion;
   const hasError = lastAbortReason?.reason === "system";
   const hasActiveWorkflowRun = activeWorkflowRunCount > 0;
-  // An armed background bash monitor means the workspace is still waiting to be
-  // woken, so keep the row live (distinct "waiting" dot) instead of letting it
-  // look finished — but don't let it masquerade as active streaming.
-  const hasActiveBashMonitor = activeBashMonitorCount > 0;
+  // An armed background bash monitor, or a bash-only background process whose exit wakes the
+  // agent, means the workspace is still waiting to be woken, so keep the row live (distinct
+  // "waiting" dot) instead of letting it look finished — but don't let it masquerade as active
+  // streaming.
+  const bashWaitingText = formatBashWaitingText(activeBashMonitorCount, activeBashExitWakeCount);
   const hasActiveDelegatedWork = (delegatedActivity?.activeCount ?? 0) > 0;
   const delegatedStatusText = delegatedActivity
     ? formatDelegatedActivityText(delegatedActivity)
@@ -1172,7 +1187,7 @@ function RegularAgentListItemInner(props: AgentListItemProps) {
   const shouldShowWorkflowStatus =
     hasActiveWorkflowRun && !agentStatus && displayStreamingStatusPhase === null;
   const shouldShowBashMonitorStatus =
-    hasActiveBashMonitor &&
+    bashWaitingText != null &&
     !agentStatus &&
     displayStreamingStatusPhase === null &&
     !shouldShowWorkflowStatus;
@@ -1205,7 +1220,7 @@ function RegularAgentListItemInner(props: AgentListItemProps) {
     isWorking,
     isStarting: displayStreamingStatusPhase === "starting",
     hasActiveDelegatedWork: hasActiveDelegatedWork || hasActiveWorkflowRun,
-    isWaitingOnBashMonitor: hasActiveBashMonitor,
+    isWaitingOnBashMonitor: bashWaitingText != null,
     isUnread,
     isSelected,
     hasError,
@@ -1679,7 +1694,7 @@ function RegularAgentListItemInner(props: AgentListItemProps) {
                 />
               ) : shouldShowBashMonitorStatus ? (
                 <SidebarActivityIndicator
-                  text={formatBashMonitorCount(activeBashMonitorCount)}
+                  text={bashWaitingText}
                   testId={`workspace-bash-monitor-activity-${workspaceId}`}
                 />
               ) : (

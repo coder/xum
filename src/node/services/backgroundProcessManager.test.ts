@@ -2894,7 +2894,7 @@ describe("BackgroundProcessManager", () => {
       }
     );
 
-    it("is not an armed monitor: the sidebar count and the process list leave it out", async () => {
+    it("is not an armed monitor: it counts apart, and the process list leaves it out", async () => {
       const result = await manager.spawn(runtime, testWorkspaceId, "sleep 30", {
         cwd: process.cwd(),
         displayName: "exit-wake-listing",
@@ -2905,6 +2905,7 @@ describe("BackgroundProcessManager", () => {
       assert(proc != null, "process is tracked");
 
       expect(manager.getActiveMonitorCount(testWorkspaceId)).toBe(0);
+      expect(manager.getArmedExitWakeCount(testWorkspaceId)).toBe(1);
       expect(manager.getMonitorSnapshot(proc)).toBeUndefined();
       expect(wakeSnapshot(result.processId)?.retired).toBe(false);
     });

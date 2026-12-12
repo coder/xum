@@ -386,7 +386,7 @@ struct WorkspaceRow: View {
         StatusAppearance.listMark(
             streaming: WorkspaceActivity.isRowActive(activity, delegated: delegated),
             attention: attention,
-            watching: (activity?.activeBashMonitorCount ?? 0) > 0,
+            watching: (activity?.activeBashMonitorCount ?? 0) > 0 || (activity?.activeBashExitWakeCount ?? 0) > 0,
             heartbeat: workspace.heartbeatEnabled,
             done: ["\u{2705}", "\u{2713}", "\u{2714}\u{FE0F}"].contains(activity?.statusLine?.emoji ?? ""),
             scratch: workspace.isScratch
@@ -496,12 +496,15 @@ struct WorkspaceRow: View {
     }
 
     /// AgentListItem.tsx: with no status of its own, a row says what keeps it busy: its workflow
-    /// runs, then an armed background bash monitor, then its working sub-agents.
+    /// runs, then an armed background bash monitor, then a background bash whose exit wakes it,
+    /// then its working sub-agents.
     private var activityText: String? {
         let runs = activity?.activeWorkflowRunIds.count ?? 0, monitors = activity?.activeBashMonitorCount ?? 0
+        let exitWakes = activity?.activeBashExitWakeCount ?? 0
         if activity?.streaming != true {
             if runs > 0 { return runs == 1 ? "Workflow running" : "\(runs) workflows running" }
             if monitors > 0 { return monitors == 1 ? "Watching background bash" : "Watching \(monitors) background bashes" }
+            if exitWakes > 0 { return exitWakes == 1 ? "Waiting on background bash" : "Waiting on \(exitWakes) background bashes" }
         }
         return delegated.text
     }

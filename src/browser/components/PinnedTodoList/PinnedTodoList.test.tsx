@@ -53,6 +53,7 @@ function buildWorkspaceState(workspaceId: string, state: MockWorkspaceState): Wo
     agentStatus: undefined,
     activeWorkflowRunCount: 0,
     activeBashMonitorCount: 0,
+    activeBashExitWakeCount: 0,
     lastAbortReason: null,
     pendingStreamStartTime: null,
     pendingStreamModel: null,

@@ -113,6 +113,8 @@ struct WorkspaceActivity: Hashable, Sendable {
     var activeWorkflowRunIds: [String] = []
     /// Background bash processes with an armed wake-on-match monitor.
     var activeBashMonitorCount = 0
+    /// Bash-only background processes whose exit wakes the agent: the waiting mark only.
+    var activeBashExitWakeCount = 0
     /// The workspace's current goal (GoalSnapshotSchema), live while a goal turn runs.
     var goal: GoalSnapshot?
 
@@ -131,6 +133,7 @@ struct WorkspaceActivity: Hashable, Sendable {
         isCompaction = json["isCompaction"]?.bool ?? false
         activeWorkflowRunIds = json["activeWorkflowRunIds"]?.array?.compactMap(\.string) ?? []
         activeBashMonitorCount = Int(json["activeBashMonitorCount"]?.double ?? 0)
+        activeBashExitWakeCount = Int(json["activeBashExitWakeCount"]?.double ?? 0)
         goal = GoalSnapshot(json: json["goal"])
     }
 

@@ -120,6 +120,7 @@ function createWorkspaceSidebarState(
     agentStatus: undefined,
     activeWorkflowRunCount: 0,
     activeBashMonitorCount: 0,
+    activeBashExitWakeCount: 0,
     terminalActiveCount: 0,
     terminalSessionCount: 0,
     ...overrides,
@@ -600,6 +601,34 @@ describe("AgentListItem", () => {
     expect(row.querySelector(".bg-backgrounded")).toBeTruthy();
     expect(rowView.getByText("Watching background bash")).toBeTruthy();
     expect(rowView.queryByTestId(`workspace-status-indicator-${TEST_WORKSPACE_ID}`)).toBeNull();
+  });
+
+  // A bash-only background process has an exit wake, not a monitor: Xum still wakes the agent
+  // when it exits, so the idle row must not look finished.
+  test("shows the waiting dot and caption while a background bash will wake the idle workspace", () => {
+    mockWorkspaceSidebarState = createWorkspaceSidebarState({ activeBashExitWakeCount: 1 });
+
+    const { row } = renderWorkspaceItem();
+    const rowView = within(row);
+
+    expect(row.querySelector(".bg-content-success")).toBeNull();
+    expect(row.querySelector(".bg-backgrounded")).toBeTruthy();
+    expect(rowView.getByText("Waiting on background bash")).toBeTruthy();
+    expect(rowView.queryByTestId(`workspace-status-indicator-${TEST_WORKSPACE_ID}`)).toBeNull();
+  });
+
+  test("agent status text outranks the background bash caption but keeps the waiting dot", () => {
+    mockWorkspaceSidebarState = createWorkspaceSidebarState({
+      activeBashExitWakeCount: 1,
+      agentStatus: { emoji: "⌛", message: "Merging when ready" },
+    });
+
+    const { row } = renderWorkspaceItem();
+    const rowView = within(row);
+
+    expect(row.querySelector(".bg-backgrounded")).toBeTruthy();
+    expect(rowView.getByTestId(`workspace-status-indicator-${TEST_WORKSPACE_ID}`)).toBeTruthy();
+    expect(rowView.queryByText("Waiting on background bash")).toBeNull();
   });
 
   test("armed monitor status outranks delegated activity text", () => {
