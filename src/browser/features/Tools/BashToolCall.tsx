@@ -93,13 +93,14 @@ function SandboxDenialFooter(props: { summary: string | null }) {
 
 /**
  * Bash-only: the files this bash call's `xum tool attach_file` calls showed the user. An
- * attach_file call has no card of its own, so its bash card is the only place they can show.
+ * attach_file call has no card of its own, so its bash card is the only place they can show, and
+ * they show collapsed too: showing the user a file is the call's whole purpose.
  */
 function BashAttachments(props: { calls: NestedToolCall[] | undefined }) {
   const attachCalls = (props.calls ?? []).filter((call) => call.toolName === "attach_file");
   if (attachCalls.length === 0) return null;
   return (
-    <DetailSection>
+    <DetailSection className="pl-5">
       <DetailLabel>Attachments</DetailLabel>
       {attachCalls.map((call) => (
         <AttachedFiles key={call.toolCallId} result={call.output} />
@@ -380,6 +381,7 @@ export const BashToolCall: React.FC<BashToolCallProps> = ({
           </Tooltip>
         )}
       </ToolHeader>
+      <BashAttachments calls={nestedCalls} />
       {backgroundProcessId && workspaceId && (
         <BackgroundBashOutputDialog
           open={outputDialogOpen}
@@ -479,8 +481,6 @@ export const BashToolCall: React.FC<BashToolCallProps> = ({
               </div>
             </DetailSection>
           )}
-
-          <BashAttachments calls={nestedCalls} />
 
           {/* Background process info */}
           {backgroundProcessId && (

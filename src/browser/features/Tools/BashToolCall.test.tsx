@@ -250,11 +250,13 @@ describe("a bash-only bash card that made xum tool calls", () => {
     expect(callRows(view)).toEqual({ named: 0, statuses: 1 });
   });
 
-  test("shows the file its attach_file call showed the user in its expanded body", () => {
+  test("shows the file its attach_file call showed the user, collapsed and expanded", () => {
     const view = renderBashOnly();
-    expect(view.queryByText(/Release Notes/)).toBeNull();
-    fireEvent.click(view.getByText("Plan, attach and notify"));
-    expect(view.getByText("Attachments")).toBeTruthy();
     expect(view.getByText(/Release Notes/)).toBeTruthy();
+    expect(callRows(view)).toEqual({ named: 0, statuses: 1 });
+    fireEvent.click(view.getByText("Plan, attach and notify"));
+    expect(view.getByText("Output")).toBeTruthy();
+    expect(view.getAllByText(/Release Notes/)).toHaveLength(1);
+    expect(callRows(view)).toEqual({ named: 0, statuses: 1 });
   });
 });
