@@ -12,6 +12,7 @@ import * as path from "path";
 import {
   BASH_ONLY_REPORT_HOLD_MS,
   BASH_ONLY_REPORT_HOLD_NUDGES,
+  BASH_ONLY_REPORT_HOLD_TASK_MAX_MS,
 } from "@/common/constants/toolLimits";
 import { Err, Ok } from "@/common/types/result";
 import { BACKGROUND_WORK_WAKE_OPENINGS } from "@/common/utils/machineTurnPrompts";
@@ -357,6 +358,46 @@ describe("TaskService: a sub-agent's own background processes hold its report", 
       await advance(2 * BASH_ONLY_REPORT_HOLD_MS, ctx.settle);
       expect(ctx.nudges()).toHaveLength(BASH_ONLY_REPORT_HOLD_NUDGES);
       expect(await reportsInParent(ctx.historyService)).toHaveLength(1);
+    });
+
+    // Each turn of the child's own that ends while a job runs starts a new hold at nudge 0, so the
+    // nudge count alone cannot bound the parent's wait: the task's held time in all does.
+    test("across holds, the first cap after the task's reports were held 2 hours in all releases the report", async () => {
+      const ctx = await setUp();
+      ctx.running.push(job(Date.now(), "Serve docs"));
+      await endChildTurn(ctx.taskService, "child-waiting", "Docs are up; waiting for the checks.");
+      // Each check's exit wakes the child, which starts the next and ends its turn before the cap.
+      const holdMs = BASH_ONLY_REPORT_HOLD_MS - 1_000;
+      const resets = Math.floor(
+        (BASH_ONLY_REPORT_HOLD_TASK_MAX_MS - BASH_ONLY_REPORT_HOLD_MS) / holdMs
+      );
+      for (let check = 1; check <= resets; check++) {
+        await advance(holdMs, ctx.settle);
+        ctx.running.splice(1, 1, job(Date.now(), `Check ${check}`));
+        await endChildTurn(ctx.taskService, `child-check-${check}`, `Check ${check} passed.`);
+        expect(ctx.status()).toBe("running");
+      }
+      expect(ctx.nudges()).toHaveLength(0);
+      // The next cap comes before 2 hours of holds, so it nudges, the last time.
+      expect(resets * holdMs + BASH_ONLY_REPORT_HOLD_MS).toBeLessThan(
+        BASH_ONLY_REPORT_HOLD_TASK_MAX_MS
+      );
+      await advance(BASH_ONLY_REPORT_HOLD_MS, ctx.settle);
+      expect(ctx.nudges()).toHaveLength(1);
+      expect(ctx.nudges()[0][1]).toContain("This is the last nudge");
+      await endChildTurn(ctx.taskService, "child-still-going", "Still running.");
+      expect(ctx.status()).toBe("running");
+
+      await advance(BASH_ONLY_REPORT_HOLD_MS, ctx.settle);
+      expect(ctx.status()).toBe("reported");
+      expect(ctx.nudges()).toHaveLength(1);
+      const reports = await reportsInParent(ctx.historyService);
+      expect(reports).toHaveLength(1);
+      expect(reports[0]).toStartWith(`Check ${resets} passed.`);
+      expect(reports[0]).toContain("/tmp/Serve docs/output.log");
+      expect(reports[0]).toContain(`/tmp/Check ${resets}/output.log`);
+      await advance(2 * BASH_ONLY_REPORT_HOLD_MS, ctx.settle);
+      expect(ctx.nudges()).toHaveLength(1);
     });
 
     // The hold belongs to the attempt whose turn it holds: a successor another backend admitted

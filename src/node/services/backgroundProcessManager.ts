@@ -1,4 +1,4 @@
-import type { Dirent, Stats } from "node:fs";
+import { existsSync, type Dirent, type Stats } from "node:fs";
 import * as fsPromises from "node:fs/promises";
 import * as nodePath from "node:path";
 import type {
@@ -426,10 +426,12 @@ export interface BackgroundProcessMonitorState extends BackgroundProcessMonitorC
    */
   settled: boolean;
   /**
-   * An exit wake's process group when its PID is the host's (a host-local spawn): the listing
-   * reads it (pendingExitWake). An SSH or devcontainer PID names no host group.
+   * A host-local spawn's record, which its detached wrapper writes: the wrapper's process group
+   * and the exit_code file it writes before it exits. The listing reads both (pendingExitWake).
+   * An SSH or devcontainer PID names no host group, and a command moved from the foreground has
+   * its exit recorded by the exec itself, whatever ended it.
    */
-  hostProcessGroup?: number;
+  hostSpawnRecord?: { readonly processGroup: number; readonly exitCodePath: string };
 }
 
 /** Exclusive right to emit the single combined settlement wake for one monitor. */
@@ -444,18 +446,28 @@ function watchesOutput(monitor: BackgroundProcessMonitorState): boolean {
 }
 
 /**
- * The exit wake of a process that can still wake its owner: it runs, or it exited and the
- * settlement that records whether its exit wakes is still in flight (the monitor stops once it
- * lands). None once canceled or settled. A SIGKILL of a host-local process's whole group also
- * kills the wrapper that records the exit, so the record reads running for good: a host group
- * with no process left does not run.
+ * The exit wake of a process that can still wake its owner: it runs until Xum records its exit,
+ * and after that the settlement that records whether its exit wakes is still in flight (the
+ * monitor stops once it lands). None once canceled or settled.
  */
 function pendingExitWake(proc: BackgroundProcess): BashMonitorExitWake | undefined {
   const monitor = proc.monitor;
   if (monitor == null || monitor.stopped) return undefined;
-  const group = monitor.hostProcessGroup;
-  if (proc.status === "running" && group != null && processGroupGone(group)) return undefined;
+  const record = monitor.hostSpawnRecord;
+  if (proc.status === "running" && record != null && wrapperDiedWithGroup(record)) return undefined;
   return monitor.armMetadata.exitWake;
+}
+
+/**
+ * Whether a SIGKILL of a spawn's whole group also killed the wrapper that writes its exit, so
+ * its record reads running for good. The wrapper writes exit_code before it exits, and it is in
+ * its group, so a drained group left that file if the wrapper exited on its own. The group is read
+ * first: a wrapper that writes and exits between the two reads is then seen to have written.
+ */
+function wrapperDiedWithGroup(
+  record: NonNullable<BackgroundProcessMonitorState["hostSpawnRecord"]>
+) {
+  return processGroupGone(record.processGroup) && !existsSync(record.exitCodePath);
 }
 
 /** The line config of an exit wake; nothing reads it (see watchesOutput). */
@@ -2731,10 +2743,10 @@ export class BackgroundProcessManager extends EventEmitter<BackgroundProcessMana
     void handle.writeMeta(JSON.stringify(meta, null, 2));
 
     // A migrated handle reads host-local files and an in-memory exit code, so it polls at the
-    // local cadence whatever the runtime. Only a command that ran on this host takes an exit
-    // wake (the bash tool), so its PID is the host's.
+    // local cadence whatever the runtime. Its exec records the exit, a SIGKILL of the whole
+    // group included, so it needs no check of the group.
     if (options?.exitWake === true) {
-      this.armExitWake(proc, MONITOR_POLL_INTERVAL_MS_LOCAL, { hostLocal: true });
+      this.armExitWake(proc, MONITOR_POLL_INTERVAL_MS_LOCAL, { hostSpawn: false });
     }
 
     log.debug(`Migrated process ${processId} registered for workspace ${workspaceId}`);
@@ -3472,18 +3484,18 @@ export class BackgroundProcessManager extends EventEmitter<BackgroundProcessMana
     } else if (config.exitWake === true) {
       // A bash call passes one or the other; a filter monitor takes precedence because it
       // already wakes at settlement unless wake_on_exit=false said not to.
-      this.armExitWake(proc, pollIntervalMs, { hostLocal: spawnRecordsAreHostLocal(runtime) });
+      this.armExitWake(proc, pollIntervalMs, { hostSpawn: spawnRecordsAreHostLocal(runtime) });
     }
   }
 
   /**
    * Arms a bash-only exit wake. It stays in memory: no "monitor:armed", no registry record.
-   * `hostLocal`: the process's PID is the host's, so its process group can be checked here.
+   * `hostSpawn`: a spawn whose record is host-local, written by a wrapper Xum can check here.
    */
   private armExitWake(
     proc: BackgroundProcess,
     pollIntervalMs: number,
-    options: { hostLocal: boolean }
+    options: { hostSpawn: boolean }
   ): void {
     const armMetadata: MonitorArmedPayload = {
       processId: proc.id,
@@ -3505,7 +3517,12 @@ export class BackgroundProcessManager extends EventEmitter<BackgroundProcessMana
       pollIntervalMs,
       armMetadata,
     });
-    if (options.hostLocal && proc.pid > 0) proc.monitor.hostProcessGroup = proc.pid;
+    if (options.hostSpawn && proc.pid > 0) {
+      proc.monitor.hostSpawnRecord = {
+        processGroup: proc.pid,
+        exitCodePath: nodePath.join(proc.outputDir, BG_EXIT_CODE_FILENAME),
+      };
+    }
     this.startMonitorTail(proc);
   }
 
