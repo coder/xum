@@ -67,24 +67,22 @@ function judgeSend(send: RecordedSend, jobStartedAtMs: number): SendVerdict {
  * (skipAiSettingsPersistence) saves nothing for the workspace, so without this a job it started
  * would wake on the saved selection: a cheap one-shot turn's job woke on the default model.
  *
- * The turn that started the job is the newest send at or before `jobStartedAtMs`, or the newest
- * send when it is absent. A send after it that saved its selection means the user has since
- * chosen the workspace's selection (the composer's picker saves nothing until a send), so the
- * saved selection applies. Legacy rows carry no one-shot mark and read as saved sends.
+ * The turn that started the job is the newest send at or before `jobStartedAtMs`. A send after
+ * it that saved its selection means the user has since chosen the workspace's selection (the
+ * composer's picker saves nothing until a send), so the saved selection applies. Legacy rows
+ * carry no one-shot mark and read as saved sends.
  */
 export async function findOneShotJobTurnSelection(
   historyService: Pick<HistoryService, "iterateFullHistory">,
   workspaceId: string,
-  jobStartedAtMs: number | undefined
+  jobStartedAtMs: number
 ): Promise<TurnAiSelection | null> {
-  // No start time: the job started now, so the newest send is the turn that started it.
-  const startedAtMs = jobStartedAtMs ?? Infinity;
   let selection: TurnAiSelection | null = null;
-  // The whole history, archive included: on-send compaction can archive the starting row.
+  // The whole history: a compaction after the job started can hide the row that started it.
   const result = await historyService.iterateFullHistory(workspaceId, "backward", (messages) => {
     for (const message of messages) {
       const send = recordedSend(message);
-      const verdict = send == null ? "keep looking" : judgeSend(send, startedAtMs);
+      const verdict = send == null ? "keep looking" : judgeSend(send, jobStartedAtMs);
       if (verdict !== "keep looking") {
         selection = verdict.selection;
         return false;

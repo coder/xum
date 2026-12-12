@@ -240,6 +240,26 @@ describe("the selection a background job's wake turn runs on", () => {
     });
   });
 
+  test("a compaction while the job runs does not move its wake off the one-shot selection", async () => {
+    await withHarness(async (h) => {
+      const oneShotTurn = await h.userTurn("start the job", ONE_SHOT, true);
+      const job = await h.startJob("long-job");
+      await h.complete();
+      // Idle compaction summarized the conversation: the one-shot row is behind the boundary.
+      await h.appendRow(
+        createMuxMessage("summary-1", "assistant", "Summary", {
+          timestamp: Date.now(),
+          compactionBoundary: true,
+          compacted: true,
+          compactionEpoch: 1,
+          muxMetadata: { type: "compaction-summary" },
+        })
+      );
+
+      expect(await h.wakeOn(job)).toEqual(oneShotTurn);
+    });
+  });
+
   test("a job that the wake turn of a one-shot job starts wakes on the one-shot selection too", async () => {
     await withHarness(async (h) => {
       const oneShotTurn = await h.userTurn("start the job", ONE_SHOT, true);

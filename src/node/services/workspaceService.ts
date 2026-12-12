@@ -20934,7 +20934,7 @@ export class WorkspaceService
     jobStartedAtMs: number | undefined
   ): Promise<SendMessageOptions | null> {
     const saved = await this.getWorkflowContinuationSendOptions(workspaceId);
-    if (saved == null) return null;
+    if (saved == null || jobStartedAtMs == null) return saved;
     const oneShot = await findOneShotJobTurnSelection(
       this.historyService,
       workspaceId,
