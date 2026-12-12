@@ -5893,8 +5893,9 @@ export class WorkspaceTurnManager {
       // or user work: on-send compaction can consume a monitor-wake
       // continuation mid-turn, and its uncorrelated stream-end must not
       // supersede the still-running workspace turn (the wake continuation
-      // re-inherits the correlation from the compaction summary afterwards).
-      if (event.metadata.agentId === "compact") {
+      // re-inherits the correlation from the compaction summary afterwards). A sub-agent's
+      // compaction keeps its task agent's agentId, so its mode names it.
+      if (event.metadata.agentId === "compact" || event.metadata.mode === "compact") {
         return false;
       }
       return await this.interruptWorkspaceTurnFromUncorrelatedStreamEnd(event);
