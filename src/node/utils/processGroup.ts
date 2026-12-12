@@ -54,23 +54,39 @@ function statFields(stat: string): string[] {
   return stat.slice(stat.lastIndexOf(")") + 2).split(" ");
 }
 
+/** How many /proc stat files one scan reads at once: each read holds a file descriptor. */
+const SCAN_READS_AT_ONCE = 32;
+
+/** Whether group `pgid` holds `pid`, alive; undefined when the process is gone. */
+async function procGroupMember(pid: number, pgid: number): Promise<boolean | undefined> {
+  try {
+    // After the name: state, ppid, pgrp.
+    const [state, , pgrp] = statFields(await fs.readFile(`/proc/${pid}/stat`, "utf8"));
+    return Number(pgrp) === pgid && state !== "Z";
+  } catch (error) {
+    // The process exited during the scan. Any other failure (EMFILE) proves nothing, so it
+    // fails the scan and the caller trusts the signal.
+    if (isErrnoWithCode(error, "ENOENT") || isErrnoWithCode(error, "ESRCH")) return undefined;
+    throw error;
+  }
+}
+
 /** The live (non-zombie) processes of group `pgid`, from /proc, oldest PID first. */
 async function procGroupPids(pgid: number): Promise<number[]> {
   const entries = await fs.readdir("/proc");
-  const pids = entries.filter((entry) => /^\d+$/.test(entry)).map(Number);
-  const members = await Promise.all(
-    pids.map(async (pid) => {
-      try {
-        // After the name: state, ppid, pgrp.
-        const [state, , pgrp] = statFields(await fs.readFile(`/proc/${pid}/stat`, "utf8"));
-        return Number(pgrp) === pgid && state !== "Z" ? pid : undefined;
-      } catch {
-        // The process exited during the scan.
-        return undefined;
-      }
-    })
-  );
-  return members.filter((pid) => pid !== undefined).sort((a, b) => a - b);
+  const pids = entries
+    .filter((entry) => /^\d+$/.test(entry))
+    .map(Number)
+    .sort((a, b) => a - b);
+  const members: number[] = [];
+  for (let start = 0; start < pids.length; start += SCAN_READS_AT_ONCE) {
+    const batch = pids.slice(start, start + SCAN_READS_AT_ONCE);
+    const inGroup = await Promise.all(batch.map((pid) => procGroupMember(pid, pgid)));
+    batch.forEach((pid, i) => {
+      if (inGroup[i] === true) members.push(pid);
+    });
+  }
+  return members;
 }
 
 async function procCommand(pid: number): Promise<string> {

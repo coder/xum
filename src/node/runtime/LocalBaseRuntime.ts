@@ -719,8 +719,11 @@ export abstract class LocalBaseRuntime implements Runtime {
         disposable[Symbol.dispose](); // Kill process and run cleanup
       }, options.timeout * 1000);
 
-      // Clear timeout if process exits naturally
-      void exitCode.catch(() => undefined).finally(() => clearTimeout(timeoutHandle));
+      // The deadline lasts as long as the command's group: a kept group's (ExecOptions
+      // .keepProcessGroup) processes are still the command after its shell exits. Past the
+      // shell's exit the timer no longer keeps the host process alive.
+      void exitCode.catch(() => undefined).finally(() => timeoutHandle.unref());
+      void group.ended.finally(() => clearTimeout(timeoutHandle));
     }
 
     return {

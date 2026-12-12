@@ -592,6 +592,24 @@ describe.skipIf(process.platform === "win32")("LocalBaseRuntime.exec keepProcess
     expect(groupAlive(group.pgid)).toBe(false);
   });
 
+  it("kills the group at its deadline after the shell's exit", async () => {
+    const stream = await new TestLocalRuntime().exec("sleep 30 >/dev/null 2>&1 &", {
+      cwd: os.tmpdir(),
+      keepProcessGroup: true,
+      timeout: 0.5,
+    });
+
+    expect(await stream.exitCode).toBe(0);
+    const group = stream.processGroup;
+    if (group == null) throw new Error("Expected the shell's process group");
+    expect(groupAlive(group.pgid)).toBe(true);
+    const deadline = Date.now() + 5_000;
+    while (groupAlive(group.pgid) && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+    expect(groupAlive(group.pgid)).toBe(false);
+  }, 10_000);
+
   // The sandbox's network allow list lasts as long as the processes it lets out.
   it("ends the sandbox's network allow list when the group drains, not at the shell's exit", async () => {
     const dispose = mock(() => undefined);

@@ -1,6 +1,7 @@
-import { describe, expect, it } from "bun:test";
+import { describe, expect, it, spyOn } from "bun:test";
 import { spawn, type ChildProcessByStdio } from "child_process";
 import * as fs from "fs/promises";
+import * as fsPromises from "node:fs/promises";
 import type { Readable } from "stream";
 import { checkProcessGroup, listProcessGroupMembers, watchProcessGroupDrain } from "./processGroup";
 
@@ -101,6 +102,31 @@ describe.skipIf(process.platform === "win32")("process groups", () => {
         await watchProcessGroupDrain(check).drained;
         expect(await listProcessGroupMembers(pgid, 10)).toEqual({ listed: [], total: 0 });
       } finally {
+        shell.kill("SIGKILL");
+      }
+    }
+  );
+
+  it.skipIf(process.platform !== "linux")(
+    "a scan that cannot open a process's stat file keeps the group live",
+    async () => {
+      const { shell, firstLine } = await startGroup("echo $$; exec sleep 30");
+      const pgid = Number(firstLine);
+      const readFile = fsPromises.readFile;
+      // Out of file descriptors (EMFILE): the scan proves nothing about the group.
+      const reads = spyOn(fsPromises, "readFile").mockImplementation(((
+        file: Parameters<typeof readFile>[0],
+        options: Parameters<typeof readFile>[1]
+      ) =>
+        typeof file === "string" && file.endsWith("/stat")
+          ? Promise.reject(Object.assign(new Error("EMFILE"), { code: "EMFILE" }))
+          : readFile(file, options)) as typeof readFile);
+      try {
+        expect(await checkProcessGroup(pgid)?.hasLiveProcess()).toBe(true);
+        expect(reads).toHaveBeenCalled();
+      } finally {
+        reads.mockRestore();
+        stopGroup(pgid);
         shell.kill("SIGKILL");
       }
     }
