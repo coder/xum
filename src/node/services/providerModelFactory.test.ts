@@ -4787,6 +4787,51 @@ describe("ProviderModelFactory Coder", () => {
     });
   });
 
+  it("sends native OpenAI models mapped to Bedrock through Mantle Responses", async () => {
+    await withTempConfig(async (config, factory, oauth) => {
+      saveCoderConfig(config, {
+        discoveredProviders: [{ name: "aws-west", type: "bedrock" }],
+        canonicalRoutes: { openai: "aws-west" },
+        discoveredModels: ["aws-west/openai.gpt-6-luna"],
+      });
+      await saveRoutePriority(config, ["coder"]);
+      oauth.coderOauthService = stubCoderOauthService();
+      const { calls, fakeFetch } = createCapturingFetch();
+      const fetchSpy = spyOn(globalThis, "fetch").mockImplementation(fakeFetch);
+      try {
+        const pinned = await factory.createModelWithPinnedOptions("openai:gpt-6-luna", {
+          thinkingLevel: "high",
+        });
+        if (!pinned.success) throw new Error(pinned.error.type);
+        const { data } = pinned;
+        expect(data.metadataModel).toBe("openai:gpt-6-luna");
+        await generateText({
+          model: data.model,
+          prompt: "hello",
+          maxRetries: 0,
+          providerOptions: buildProviderOptions(
+            data.optionsModelString,
+            "high",
+            undefined,
+            undefined,
+            data.optionsMuxProviderOptions,
+            undefined,
+            undefined,
+            data.optionsProvidersConfig,
+            data.optionsRouteProvider
+          ) as SharedV4ProviderOptions,
+        }).catch(() => undefined);
+        expect(calls[0]?.url).toBe(`${CODER_DEPLOYMENT_URL}/api/v2/aibridge/aws-west/v1/responses`);
+        expect(parseSentBody(calls[0])).toMatchObject({
+          model: "openai.gpt-6-luna",
+          reasoning: { effort: "high", summary: "auto" },
+        });
+      } finally {
+        fetchSpy.mockRestore();
+      }
+    });
+  });
+
   it("routes canonical models to the canonicalRoutes-mapped instance with native identity", async () => {
     await withTempConfig(async (config, factory, oauth) => {
       saveCoderConfig(config, {
