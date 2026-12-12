@@ -30,6 +30,8 @@ import { resolveBashDisplayName } from "@/common/utils/tools/bashDisplayName";
 import type { BashVariant, ToolConfiguration, ToolFactory } from "@/common/utils/tools/tools";
 import {
   BASH_ONLY_BASH_DESCRIPTION,
+  BASH_ONLY_NO_WAKE_BASH_DESCRIPTION,
+  BASH_ONLY_SUBAGENT_WAIT_ADVICE,
   BASH_ONLY_WAIT_ADVICE,
   BashInternalArgsSchema,
   TOOL_DEFINITIONS,
@@ -1409,29 +1411,51 @@ async function openBashBridge(
 }
 
 /**
- * The base description and input schema of each bash variant. Bash-only bash takes the internal
- * view, which getToolsForModel's adapter maps the model's input to, so hooks check and rewrite the
- * same fields as for flat bash. Flat args are the internal view without async_after_ms.
+ * The input schema of each bash variant. Bash-only bash takes the internal view, which
+ * getToolsForModel's adapter maps the model's input to, so hooks check and rewrite the same fields
+ * as for flat bash. Flat args are the internal view without async_after_ms.
  */
-const BASH_TOOL_VARIANTS: Record<
-  BashVariant,
-  { description: string; inputSchema: FlexibleSchema<BashToolArgs> }
+const BASH_TOOL_INPUT_SCHEMAS: Record<BashVariant, FlexibleSchema<BashToolArgs>> = {
+  flat: TOOL_DEFINITIONS.bash.schema,
+  bashOnly: BashInternalArgsSchema,
+};
+
+/**
+ * What follows a bash-only agent's turn end, which decides what its description and background
+ * results say about the exit wake: a chat goes idle until the wake ("wake"), a sub-agent's report
+ * also waits for the process ("report", see TaskService.holdForOwnProcesses), and a headless run
+ * ends with the turn ("none").
+ */
+type BashOnlyTurnEnd = "wake" | "report" | "none";
+
+function bashOnlyTurnEnd(
+  config: Pick<ToolConfiguration, "enableAgentReport" | "noInteractiveUser">
+): BashOnlyTurnEnd {
+  if (config.enableAgentReport === true) return "report";
+  return config.noInteractiveUser === true ? "none" : "wake";
+}
+
+const BASH_ONLY_TURN_END_TEXT: Record<
+  BashOnlyTurnEnd,
+  { description: string; waitAdvice: string | null }
 > = {
-  flat: {
-    description: TOOL_DEFINITIONS.bash.description,
-    inputSchema: TOOL_DEFINITIONS.bash.schema,
-  },
-  bashOnly: { description: BASH_ONLY_BASH_DESCRIPTION, inputSchema: BashInternalArgsSchema },
+  wake: { description: BASH_ONLY_BASH_DESCRIPTION, waitAdvice: BASH_ONLY_WAIT_ADVICE },
+  report: { description: BASH_ONLY_BASH_DESCRIPTION, waitAdvice: BASH_ONLY_SUBAGENT_WAIT_ADVICE },
+  none: { description: BASH_ONLY_NO_WAKE_BASH_DESCRIPTION, waitAdvice: null },
 };
 
 function bashToolShape(config: ToolConfiguration): {
   description: string;
   inputSchema: FlexibleSchema<BashToolArgs>;
 } {
-  const variant = BASH_TOOL_VARIANTS[config.bashVariant ?? "flat"];
+  const variant = config.bashVariant ?? "flat";
+  const description =
+    variant === "bashOnly"
+      ? BASH_ONLY_TURN_END_TEXT[bashOnlyTurnEnd(config)].description
+      : TOOL_DEFINITIONS.bash.description;
   return {
-    description: buildBashToolDescription(config.cwd, config.projects ?? [], variant.description),
-    inputSchema: variant.inputSchema,
+    description: buildBashToolDescription(config.cwd, config.projects ?? [], description),
+    inputSchema: BASH_TOOL_INPUT_SCHEMAS[variant],
   };
 }
 
@@ -1490,16 +1514,17 @@ function bashOnlyBackgroundFields(
 }
 
 /**
- * A background result's first line, followed by how to wait when the exit wake resumes this chat.
- * A sub-agent's turn end is its report and a headless run ends with its turn (noInteractiveUser),
- * so there ending the turn is no way to wait, and the line stays bare.
+ * A background result's first line, followed by how to wait when the exit wake resumes this agent.
+ * A headless run ends with its turn, so there ending the turn is no way to wait, and the line
+ * stays bare.
  */
 function backgroundResultHead(
   head: string,
   exitWake: boolean,
-  config: Pick<ToolConfiguration, "noInteractiveUser">
+  config: Pick<ToolConfiguration, "enableAgentReport" | "noInteractiveUser">
 ): string {
-  return exitWake && config.noInteractiveUser !== true ? `${head}\n${BASH_ONLY_WAIT_ADVICE}` : head;
+  const advice = exitWake ? BASH_ONLY_TURN_END_TEXT[bashOnlyTurnEnd(config)].waitAdvice : null;
+  return advice != null ? `${head}\n${advice}` : head;
 }
 
 /**

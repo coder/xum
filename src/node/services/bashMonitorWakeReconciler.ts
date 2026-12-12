@@ -63,6 +63,27 @@ export interface BashMonitorExitWake {
   logPath: string;
 }
 
+/** An exit wake Xum ended undelivered as its owner reported: its process exited on its own. */
+export interface RetiredExitWake {
+  processId: string;
+  logPath: string;
+  exitCode: number;
+}
+
+/** An exit wake that can still wake its owner: its process runs, or exited and the wake waits. */
+function canStillWake(snapshot: BashMonitorProcessSnapshot): boolean {
+  return snapshot.exitWake != null && (snapshot.terminal != null || !snapshot.retired);
+}
+
+/** The undelivered wake of an exit of the process's own, as a RetiredExitWake. */
+function owedExitWake(snapshot: BashMonitorProcessSnapshot): RetiredExitWake[] {
+  const exitCode = snapshot.terminal?.exitCode;
+  if (snapshot.terminal?.wakeOnExit !== true || snapshot.exitWake == null || exitCode == null) {
+    return [];
+  }
+  return [{ processId: snapshot.processId, logPath: snapshot.exitWake.logPath, exitCode }];
+}
+
 export interface BashMonitorProcessSnapshot {
   processId: string;
   taskId: string;
@@ -886,6 +907,26 @@ export class BashMonitorWakeReconciler {
       },
       onSettled
     );
+  }
+
+  /**
+   * Ends every exit wake of this owner's processes: those still running and those that exited
+   * with the wake undelivered, as consumeForStop does (see WorkspaceHost.retireExitWakes), and
+   * withdraws an in-flight wake that may carry one. Monitors keep their wakes. Returns the ended
+   * wakes that were owed: those of an exit of the process's own.
+   */
+  retireExitWakes(ownerWorkspaceId: string): RetiredExitWake[] {
+    const live = this.args.processManager
+      .pullMonitorWakeSignals(ownerWorkspaceId)
+      .filter(canStillWake);
+    if (live.length === 0) return [];
+    this.abortDispatch(ownerWorkspaceId);
+    for (const snapshot of live) {
+      this.args.processManager.cancelExitWake(snapshot.processId, snapshot.createdAt);
+    }
+    // The withdrawn wake may also have carried wakes that stay owed.
+    this.scheduleReconcile(ownerWorkspaceId);
+    return live.flatMap(owedExitWake);
   }
 
   private async retireOwed(ownerWorkspaceId: string, state: ReconcileState): Promise<void> {

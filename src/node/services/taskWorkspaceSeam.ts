@@ -15,6 +15,8 @@ import type {
 } from "@/common/types/message";
 import type { Result } from "@/common/types/result";
 import type { LeftoverProcesses } from "@/node/runtime/leftoverProcesses";
+import type { RunningExitWakeProcess } from "@/node/services/backgroundProcessManager";
+import type { RetiredExitWake } from "@/node/services/bashMonitorWakeReconciler";
 import type { StreamErrorRecoveryOutcome } from "@/node/services/agentSession";
 import type { TurnId } from "@/node/services/turnCoordinator";
 import type { SendIdentity } from "@/node/services/sendIds";
@@ -775,6 +777,15 @@ export interface WorkspaceLifecycleHost {
   getStoppablePreparingWorkspaceTurn(workspaceId: string): WorkspaceTurnTaskCorrelation | undefined;
   waitForIdle(workspaceId: string): Promise<void>;
   hasRunningBackgroundBashProcesses(workspaceId: string): Promise<boolean>;
+  /** Background processes that wake this workspace when they exit (bash-only `&` and moved calls). */
+  listRunningExitWakeProcesses(workspaceId: string): RunningExitWakeProcess[];
+  /**
+   * Ends every exit wake of this workspace's processes, running or exited with the wake
+   * undelivered, as a Stop does. Called as a sub-agent reports: a wake after its report would only
+   * start a stale late report. Returns the ended wakes of the processes that exited on their own,
+   * whose result the report then names.
+   */
+  retireExitWakes(workspaceId: string): RetiredExitWake[];
   hasUntrackableExternalAppOpen(workspaceId: string): Promise<boolean>;
   isSnapshotArchiveEligibilityMutationSensitive(
     workspaceId: string,
@@ -946,6 +957,11 @@ export interface AgentTaskIntegration {
     }
   ): Promise<string[]>;
   noteWorkspaceUnarchived(workspaceId: string): Promise<void>;
+  /**
+   * An exit wake of this workspace's processes ended without waking it (a Terminate, a signal,
+   * a cleanup): a sub-agent that holds its report for that wake must be resumed by Xum.
+   */
+  noteExitWakeEndedWithoutWake(workspaceId: string): void;
   /**
    * Settle a child goal pause owed by a closing write made outside TaskService (the archive of a
    * shared-desktop child, #5411). A no-op when nothing is owed; never throws.
