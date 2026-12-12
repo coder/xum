@@ -1502,6 +1502,37 @@ function newestHistorySequence(rows: readonly MuxMessage[]): number {
   return rows.reduce((newest, row) => Math.max(newest, row.metadata?.historySequence ?? -1), -1);
 }
 
+interface CliWorkspaceIdentity {
+  projectPath: string;
+  workspaceName: string;
+}
+
+/**
+ * The project path and workspace name a directly registered (CLI) workspace is keyed by: the
+ * runtime's own identity when a runtime created it, a worktree under srcBaseDir
+ * (srcBaseDir/project/branch), or else the workspace directory itself as both (in place, e.g.
+ * benchmarks).
+ */
+function cliWorkspaceIdentity(
+  workspacePath: string,
+  srcBaseDir: string,
+  runtimeIdentity: CliWorkspaceIdentity | null | undefined
+): CliWorkspaceIdentity {
+  if (runtimeIdentity) {
+    return {
+      projectPath: runtimeIdentity.projectPath,
+      workspaceName: runtimeIdentity.workspaceName,
+    };
+  }
+  if (workspacePath.startsWith(path.resolve(srcBaseDir) + path.sep)) {
+    return {
+      projectPath: path.dirname(workspacePath),
+      workspaceName: PlatformPaths.basename(workspacePath),
+    };
+  }
+  return { projectPath: workspacePath, workspaceName: workspacePath };
+}
+
 export class AgentSession {
   private readonly replayPublication = new AsyncLocalStorage<{
     listener: (event: AgentSessionReplayEvent) => void;
@@ -4594,7 +4625,7 @@ export class AgentSession {
      * The project path and workspace name a runtime created the workspace under (a Docker
      * container is named after them). Without it, the workspace is a host directory.
      */
-    runtimeIdentity?: { projectPath: string; workspaceName: string };
+    runtimeIdentity?: CliWorkspaceIdentity | null;
   }): Promise<void> {
     this.assertNotDisposed("ensureMetadata");
     assert(args, "ensureMetadata requires arguments");
@@ -4621,41 +4652,15 @@ export class AgentSession {
       return;
     }
 
-    // Detect in-place workspace: if workspacePath is not under srcBaseDir,
-    // it's a direct workspace (e.g., for CLI/benchmarks) rather than a worktree
-    const srcBaseDir = this.config.srcDir;
-    const normalizedSrcBaseDir = path.resolve(srcBaseDir);
-    const isUnderSrcBaseDir = normalizedWorkspacePath.startsWith(normalizedSrcBaseDir + path.sep);
-
-    let derivedProjectPath: string;
-    let workspaceName: string;
-    let derivedProjectName: string;
-
-    if (runtimeIdentity) {
-      derivedProjectPath = runtimeIdentity.projectPath;
-      workspaceName = runtimeIdentity.workspaceName;
-      derivedProjectName =
-        projectName && projectName.trim().length > 0
-          ? projectName.trim()
-          : PlatformPaths.basename(derivedProjectPath) || "unknown";
-    } else if (isUnderSrcBaseDir) {
-      // Standard worktree mode: workspace is under ~/.xum/src/project/branch
-      derivedProjectPath = path.dirname(normalizedWorkspacePath);
-      workspaceName = PlatformPaths.basename(normalizedWorkspacePath);
-      derivedProjectName =
-        projectName && projectName.trim().length > 0
-          ? projectName.trim()
-          : PlatformPaths.basename(derivedProjectPath) || "unknown";
-    } else {
-      // In-place mode: workspace is a standalone directory
-      // Store the workspace path directly by setting projectPath === name
-      derivedProjectPath = normalizedWorkspacePath;
-      workspaceName = normalizedWorkspacePath;
-      derivedProjectName =
-        projectName && projectName.trim().length > 0
-          ? projectName.trim()
-          : PlatformPaths.basename(normalizedWorkspacePath) || "unknown";
-    }
+    const { projectPath: derivedProjectPath, workspaceName } = cliWorkspaceIdentity(
+      normalizedWorkspacePath,
+      this.config.srcDir,
+      runtimeIdentity
+    );
+    const derivedProjectName =
+      projectName && projectName.trim().length > 0
+        ? projectName.trim()
+        : PlatformPaths.basename(derivedProjectPath) || "unknown";
 
     const metadata: FrontendWorkspaceMetadata = {
       id: this.workspaceId,
