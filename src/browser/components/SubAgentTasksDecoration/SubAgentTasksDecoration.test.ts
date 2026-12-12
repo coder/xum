@@ -307,6 +307,40 @@ describe("descendant activity hints", () => {
     expect(steps[1].presentation.iconClassName).not.toContain("animate-spin");
   });
 
+  // A bash-only child's own job wakes it on exit: held (running, no stream) or released
+  // (reported) while it runs, the child waits to be woken and must not read as finished.
+  test("a child whose own background bash job will wake it is active and reads as waiting", () => {
+    const held = workspace("held", { taskStatus: "running" });
+    for (const child of [held, reported, completed]) {
+      const encode = (exitWakes: number) =>
+        encodeDescendantActivity([child.id], () =>
+          sidebarState({ activeBashExitWakeCount: exitWakes })
+        );
+      const hints = decodeDescendantActivity(encode(1)).get(child.id);
+      expect(encode(1)).not.toBe(encode(0));
+      expect(isSubAgentActive(child, hints)).toBe(true);
+      const presentation = getSubAgentStatusPresentation(child, hints);
+      expect(presentation.label).toBe("Waiting");
+      expect(presentation.iconClassName).not.toContain("animate-spin");
+    }
+    // Calibration: once the job ends, the reported child is finished again.
+    const ended = decodeDescendantActivity(
+      encodeDescendantActivity([reported.id], () => sidebarState())
+    ).get(reported.id);
+    expect(isSubAgentActive(reported, ended)).toBe(false);
+    expect(getSubAgentStatusPresentation(reported, ended).label).toBe("Completed");
+  });
+
+  test("a streaming child with an exit-wake job keeps its running presentation", () => {
+    const streaming = workspace("streaming", { taskStatus: "running" });
+    const hints = decodeDescendantActivity(
+      encodeDescendantActivity([streaming.id], () =>
+        sidebarState({ activeBashExitWakeCount: 1, canInterrupt: true })
+      )
+    ).get(streaming.id);
+    expect(getSubAgentStatusPresentation(streaming, hints).label).toBe("Running");
+  });
+
   test("counts monitored children, not monitors, and partial retirement stays active", () => {
     const two = encodeDescendantActivity([reported.id], () => monitors(2));
     const one = encodeDescendantActivity([reported.id], () => monitors(1));
