@@ -49,11 +49,11 @@ function createSubagentMetadata(params: {
 
 describe("getLegacyModeForAgentMetadata", () => {
   test("omits legacy mode metadata for custom or derived agents", () => {
-    expect(getLegacyModeForAgentMetadata("explore", "exec", false)).toBeUndefined();
-    expect(getLegacyModeForAgentMetadata("custom-plan", "plan", false)).toBeUndefined();
-    expect(getLegacyModeForAgentMetadata("exec", "exec", false)).toBe("exec");
-    expect(getLegacyModeForAgentMetadata("plan", "plan", false)).toBe("plan");
-    expect(getLegacyModeForAgentMetadata("compact", "compact", false)).toBe("compact");
+    expect(getLegacyModeForAgentMetadata("explore", "exec", undefined)).toBeUndefined();
+    expect(getLegacyModeForAgentMetadata("custom-plan", "plan", undefined)).toBeUndefined();
+    expect(getLegacyModeForAgentMetadata("exec", "exec", undefined)).toBe("exec");
+    expect(getLegacyModeForAgentMetadata("plan", "plan", undefined)).toBe("plan");
+    expect(getLegacyModeForAgentMetadata("compact", "compact", undefined)).toBe("compact");
   });
 });
 

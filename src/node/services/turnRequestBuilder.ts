@@ -2562,7 +2562,7 @@ export class TurnRequestBuilder {
     const legacyModeForMetadata = getLegacyModeForAgentMetadata(
       effectiveAgentId,
       effectiveMode,
-      isCompactionRequest
+      latestUserMessage
     );
     const memoryAccess: MemoryScopeAccess = resolveMemoryAccessPolicy({
       planLike: agentIsPlanLike,

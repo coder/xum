@@ -46,6 +46,8 @@ import { resolveToolPolicyForAgent } from "@/node/services/agentDefinitions/reso
 import { log } from "./log";
 import { getTaskDepthFromConfig } from "./taskUtils";
 import { createAssistantMessageId } from "./utils/messageIds";
+import { isCompactionRequestMetadata } from "./contextManagement/compactionRequests";
+import type { MuxMessage } from "@/common/types/message";
 import { createErrorEvent } from "./utils/sendMessageError";
 
 /** Options for agent resolution. */
@@ -153,13 +155,14 @@ export interface SwitchableAgent {
 // be labeled as their base mode in persisted/public metadata; `agentId` is the source of truth.
 // A compaction request is the exception: a sub-agent streams it under its task agent, not
 // "compact", so the mode is what names that stream a compaction for TaskService,
-// WorkspaceTurnManager and the chat view.
+// WorkspaceTurnManager and the chat view. The request check is AgentSession's: a
+// compaction-request row without its parsed request starts an ordinary turn there.
 export function getLegacyModeForAgentMetadata(
   effectiveAgentId: string,
   effectiveMode: "plan" | "exec" | "compact",
-  isCompactionRequest: boolean
+  latestUserMessage: MuxMessage | undefined
 ): "plan" | "exec" | "compact" | undefined {
-  if (isCompactionRequest) return "compact";
+  if (isCompactionRequestMetadata(latestUserMessage?.metadata?.muxMetadata)) return "compact";
   return effectiveAgentId === effectiveMode ? effectiveMode : undefined;
 }
 
