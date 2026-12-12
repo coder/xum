@@ -3706,6 +3706,30 @@ describe.skipIf(process.platform === "win32")("bash-only calls", () => {
       expect(processGroupAlive(pgid)).toBe(false);
     }, 15000);
 
+    // Another backend on the same root, or this one restarted after a crash, tracks none of
+    // this backend's records: only the record on disk tells it what still runs.
+    it.each([
+      ["moved after its shell exited", 60_000],
+      ["started with async_after_ms 0", 0],
+    ])("%s, it blocks another backend's orphan check until its group drains", async (_case, ms) => {
+      await using env = setup("test-bash-only-survivor-orphan");
+      const workspaceId = env.config.workspaceId!;
+      const other = new BackgroundProcessManager(env.manager.getBgOutputDir());
+
+      const result = expectBackground(await env.run(bashOnlyView("sleep 30 & exit 0", ms)));
+
+      if (result.pid == null) throw new Error("Expected a pid");
+      const pgid = result.pid;
+      // The group's leader, the call's shell, is gone; its sleep runs on.
+      await waitUntil(() => !processAlive(pgid));
+      expect(await other.getOrphanedBackgroundProcessBlockers(workspaceId)).toMatchObject([
+        { processId: result.backgroundProcessId, state: "running" },
+      ]);
+      process.kill(-pgid, "SIGKILL");
+      await waitUntil(() => !processGroupAlive(pgid));
+      expect(await other.getOrphanedBackgroundProcessBlockers(workspaceId)).toEqual([]);
+    }, 15000);
+
     it.skipIf(process.platform !== "linux")(
       "does not wait for a setsid process that holds its output open",
       async () => {

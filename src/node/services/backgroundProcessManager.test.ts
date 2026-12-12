@@ -2825,6 +2825,62 @@ describe("BackgroundProcessManager", () => {
       }
     );
 
+    it.each([
+      ["SIGINT", 130],
+      ["SIGQUIT", 131],
+    ] as const)("owes no wake for a %s to its process group", async (signal, code) => {
+      const result = await manager.spawn(runtime, testWorkspaceId, "echo ready; sleep 30", {
+        cwd: process.cwd(),
+        displayName: `exit-wake-${signal}`,
+        exitWake: true,
+      });
+      assert(result.success, "spawn failed");
+      const stopped = stoppedEvent(result.processId);
+      const logPath = `${result.outputDir}/output.log`;
+      await waitForCondition(
+        async () => (await fs.readFile(logPath, "utf8")).includes("ready"),
+        MONITOR_WAIT
+      );
+      process.kill(-result.pid, signal);
+
+      expect((await stopped).terminal).toMatchObject({
+        status: "exited",
+        exitCode: code,
+        wakeOnExit: false,
+      });
+    });
+
+    // A shell that sources a slow BASH_ENV stands in for a wrapper that starts slowly under load:
+    // a kill as soon as spawn returns must still find the wrapper's traps.
+    it("owes no wake for a kill of its process group as soon as spawn returns", async () => {
+      const startup = path.join(os.tmpdir(), `slow-bash-env-${randomUUID()}.sh`);
+      await fs.writeFile(startup, "sleep 0.5\n");
+      try {
+        const result = await manager.spawn(runtime, testWorkspaceId, "sleep 30", {
+          cwd: process.cwd(),
+          displayName: "exit-wake-early-kill",
+          env: { BASH_ENV: startup },
+          exitWake: true,
+        });
+        assert(result.success, "spawn failed");
+        const stopped = stoppedEvent(result.processId);
+        process.kill(-result.pid, "SIGTERM");
+
+        const settled = await Promise.race([
+          stopped,
+          new Promise<"unsettled">((resolve) => setTimeout(() => resolve("unsettled"), 5_000)),
+        ]);
+        assert(settled !== "unsettled", "the record never settled");
+        expect(settled.terminal).toMatchObject({
+          status: "exited",
+          exitCode: 143,
+          wakeOnExit: false,
+        });
+      } finally {
+        await fs.rm(startup, { force: true });
+      }
+    });
+
     it("owes no wake when the script's own TERM trap exits 0 after a kill of its group", async () => {
       const result = await manager.spawn(
         runtime,
