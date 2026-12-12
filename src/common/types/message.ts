@@ -119,6 +119,11 @@ export type StartupRetrySendOptions = Pick<
   | "providerOptions"
   | "disableWorkspaceAgents"
   | "strictAgentResolution"
+  /**
+   * Marks a turn that ran on a selection it did not save (a one-shot send): a background job it
+   * started wakes on that selection (findOneShotJobTurnSelection). Startup retry ignores it.
+   */
+  | "skipAiSettingsPersistence"
 > & {
   /**
    * Correlation metadata that must survive restart recovery: delegated
@@ -171,6 +176,7 @@ export function pickStartupRetrySendOptions(
     disableWorkspaceAgents: options.disableWorkspaceAgents,
     // Keep explicit-agent turns loud across restart recovery (see pickPreservedSendOptions).
     strictAgentResolution: options.strictAgentResolution,
+    ...(options.skipAiSettingsPersistence === true ? { skipAiSettingsPersistence: true } : {}),
     ...(workspaceTurnMuxMetadata != null ? { muxMetadata: workspaceTurnMuxMetadata } : {}),
     ...(agentInitiated === true ? { agentInitiated: true } : {}),
     ...(goalKind != null ? { goalKind } : {}),

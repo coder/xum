@@ -89,6 +89,7 @@ import {
 import type { QueueCutCutter } from "@/node/services/messageQueue";
 import { cancelReasonBeforeAcceptance } from "@/node/services/messageQueue";
 import type { HistoryService } from "@/node/services/historyService";
+import { findOneShotJobTurnSelection } from "@/node/services/oneShotJobTurnSelection";
 import type { AIService } from "@/node/services/aiService";
 import type { StreamManager } from "@/node/services/streamManager";
 import type { InitStateManager } from "@/node/services/initStateManager";
@@ -3299,7 +3300,7 @@ export class WorkspaceService
     if (await this.sessions.get(ownerWorkspaceId)?.isAutomaticSendBlocked()) return "deferred";
     const sendOptions =
       (await this.getDelegatedTurnContinuationSendOptions(ownerWorkspaceId)) ??
-      (await this.getWorkflowContinuationSendOptions(ownerWorkspaceId));
+      (await this.getJobContinuationSendOptions(ownerWorkspaceId, dispatch.jobStartedAtMs));
     if (sendOptions == null) {
       log.debug("Bash monitor wake has no send options; leaving pending", { ownerWorkspaceId });
       return "deferred";
@@ -20922,6 +20923,26 @@ export class WorkspaceService
 
   getWorkflowContinuationSendOptions(workspaceId: string): Promise<SendMessageOptions | null> {
     return this.getGoalContinuationKickoffSendOptions(workspaceId);
+  }
+
+  /**
+   * Send options for a turn that continues a background job's work: the saved selection, or the
+   * selection of the one-shot turn that started the job (findOneShotJobTurnSelection).
+   */
+  private async getJobContinuationSendOptions(
+    workspaceId: string,
+    jobStartedAtMs: number | undefined
+  ): Promise<SendMessageOptions | null> {
+    const saved = await this.getWorkflowContinuationSendOptions(workspaceId);
+    if (saved == null) return null;
+    const oneShot = await findOneShotJobTurnSelection(
+      this.historyService,
+      workspaceId,
+      jobStartedAtMs
+    );
+    if (oneShot == null) return saved;
+    // The wake's row keeps the one-shot mark, so a job the wake itself starts continues on it.
+    return { agentId: saved.agentId, ...oneShot, skipAiSettingsPersistence: true };
   }
 
   /**

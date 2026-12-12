@@ -128,6 +128,11 @@ export interface BashMonitorWakeDispatch {
   ownerWorkspaceId: string;
   prompt: string;
   muxMetadata: Extract<MuxMessageMetadata, { type: "bash-monitor-wake" }>;
+  /**
+   * When the newest of the woken jobs was armed: the wake continues the turn that started it.
+   * Absent when no record carries a readable time.
+   */
+  jobStartedAtMs?: number;
   cancelSignal: AbortSignal;
   onAccepted(): Promise<void>;
   onDeferred(): Promise<void>;
@@ -444,6 +449,11 @@ function buildWakePrompt(signals: readonly DerivedSignal[]): string {
   return `${buildPrompt(monitorSignals)}\n\n${buildExitWakePrompt(exitWakes, false)}`;
 }
 
+function newestJobStart(signals: readonly DerivedSignal[]): { jobStartedAtMs?: number } {
+  const times = signals.map((signal) => Date.parse(signal.createdAt)).filter(Number.isFinite);
+  return times.length > 0 ? { jobStartedAtMs: Math.max(...times) } : {};
+}
+
 function buildMetadata(
   signals: readonly DerivedSignal[]
 ): Extract<MuxMessageMetadata, { type: "bash-monitor-wake" }> {
@@ -691,6 +701,7 @@ export class BashMonitorWakeReconciler {
         ownerWorkspaceId,
         prompt: buildWakePrompt(dispatch.signals),
         muxMetadata: buildMetadata(dispatch.signals),
+        ...newestJobStart(dispatch.signals),
         cancelSignal: dispatch.controller.signal,
         onAccepted: async () => this.accept(ownerWorkspaceId, dispatch),
         onDeferred: async () => this.defer(ownerWorkspaceId, dispatch),

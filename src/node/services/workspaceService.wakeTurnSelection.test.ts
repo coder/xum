@@ -236,6 +236,35 @@ describe("the selection a background job's wake turn runs on", () => {
     });
   });
 
+  test("a job that the wake turn of a one-shot job starts wakes on the one-shot selection too", async () => {
+    await withHarness(async (h) => {
+      const oneShotTurn = await h.userTurn("start the job", ONE_SHOT, true);
+      const first = await h.startJob("first-job");
+      await h.complete();
+      expect(await h.wakeOn(first)).toEqual(oneShotTurn);
+      // The wake turn starts the next job.
+      const next = await h.startJob("next-job");
+      await h.complete();
+
+      expect(await h.wakeOn(next)).toEqual(oneShotTurn);
+    });
+  });
+
+  test("an older job's wake on the saved selection does not move a one-shot job's wake", async () => {
+    await withHarness(async (h) => {
+      const normalTurn = await h.userTurn("start the long job", SAVED, false);
+      const older = await h.startJob("older-job");
+      await h.complete();
+      const oneShotTurn = await h.userTurn("start a quick job", ONE_SHOT, true);
+      const quick = await h.startJob("quick-job");
+      await h.complete();
+
+      expect(await h.wakeOn(older)).toEqual(normalTurn);
+      await h.complete();
+      expect(await h.wakeOn(quick)).toEqual(oneShotTurn);
+    });
+  });
+
   test("a normal send after the one-shot turn makes the saved selection win", async () => {
     await withHarness(async (h) => {
       await h.userTurn("start the job", ONE_SHOT, true);
