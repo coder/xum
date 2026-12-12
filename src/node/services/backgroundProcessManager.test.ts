@@ -2761,7 +2761,9 @@ describe("BackgroundProcessManager", () => {
     }
 
     // A sub-agent's report waits while one of these runs (TaskService.holdForOwnProcesses): a
-    // listed process must be one whose exit still wakes its owner.
+    // listed process must be one whose exit still wakes its owner. Six spawns: on a busy host
+    // (load average 25) a full run took 34 s, and a test past its limit has afterEach end its
+    // processes while it still reads them.
     it("lists a process as a running exit wake only while its exit can still wake its owner", async () => {
       // Long enough to outlast a slow run on a busy host: afterEach's cleanup ends them.
       const running = await manager.spawn(runtime, testWorkspaceId, "sleep 300", {
@@ -2824,7 +2826,7 @@ describe("BackgroundProcessManager", () => {
         pid: running.pid,
         logPath: `${running.outputDir}/output.log`,
       });
-    });
+    }, 90_000);
 
     // Between a process's exit and its settlement, whether its exit wakes, and with which code, is
     // not recorded yet: a report decided then would go out without the result or a note of it.
