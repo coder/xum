@@ -206,7 +206,9 @@ import {
   BASH_ONLY_REPORT_HOLD_MS,
   BASH_ONLY_REPORT_HOLD_NUDGES,
   BASH_ONLY_REPORT_HOLD_TASK_MAX_MS,
+  TOOL_TEXT_PAGE_MAX_CHARS,
 } from "@/common/constants/toolLimits";
+import { pageToolText } from "@/common/utils/tools/pageToolText";
 import { SCRATCH_PROJECT_CONFIG_KEY, SCRATCH_PROJECT_NAME } from "@/common/constants/scratch";
 import { DEFAULT_RUNTIME_CONFIG } from "@/common/constants/workspace";
 import {
@@ -909,6 +911,35 @@ function buildBusyOwnerSubagentAttentionPrompt(allFailed: boolean, bashOnly: boo
   );
 }
 
+/** The first page of `text`, and how many characters it left out when it is not the whole. */
+function firstPage(
+  text: string,
+  maxChars: number
+): { text: string; omitted: { omittedChars?: number } } {
+  const page = pageToolText(text, 0, maxChars);
+  return {
+    text: page.text,
+    omitted: page.nextCharOffset == null ? {} : { omittedChars: text.length - page.nextCharOffset },
+  };
+}
+
+/** A terminal workspace turn's output for its bash-only wake: one page of its text or error. */
+function workspaceTurnWakeOutput(
+  record: WorkspaceTurnTaskHandleRecord | null,
+  maxChars: number
+):
+  | { reportMarkdown: string; omittedChars?: number }
+  | { error: string; omittedChars?: number }
+  | Record<string, never> {
+  if (record?.status === "completed") {
+    const page = firstPage(record.reportMarkdown ?? "The turn ended without final text.", maxChars);
+    return { reportMarkdown: page.text, ...page.omitted };
+  }
+  if (record?.error == null) return {};
+  const page = firstPage(record.error, maxChars);
+  return { error: page.text, ...page.omitted };
+}
+
 /**
  * The bash-only form of buildCompletedWorkspaceTurnPrompt: a bash-only turn has no task_await, so
  * the wake carries each turn's terminal output itself, framed as JSON like a task_await result.
@@ -921,14 +952,13 @@ function buildBashOnlyCompletedWorkspaceTurnPrompt(
   }>
 ): string {
   assert(turns.length > 0, "buildBashOnlyCompletedWorkspaceTurnPrompt requires at least one turn");
+  // The wake carries the outputs themselves, and bash-only has no task_await to page them: the
+  // batch shares one page, so an oversized output cannot become an oversized parent turn.
+  const share = Math.max(2, Math.floor(TOOL_TEXT_PAGE_MAX_CHARS / turns.length));
   const results = turns.map(({ publicAwaitId, notification, record }) => ({
     taskId: publicAwaitId,
     status: record?.status ?? notification.terminalOutcome,
-    ...(record?.status === "completed"
-      ? { reportMarkdown: record.reportMarkdown ?? "The turn ended without final text." }
-      : record?.error != null
-        ? { error: record.error }
-        : {}),
+    ...workspaceTurnWakeOutput(record, share),
   }));
   return (
     `${BACKGROUND_WORK_WAKE_OPENINGS.workspaceTurnsTerminal} ` +
