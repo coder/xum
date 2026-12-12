@@ -10,6 +10,8 @@ enum AppSheet: Identifiable, Hashable {
     case signIn(serverID: String)
     case archived
     case projects
+    /// The current server's analytics dashboard.
+    case analytics
 
     var id: String {
         switch self {
@@ -19,6 +21,7 @@ enum AppSheet: Identifiable, Hashable {
         case .signIn(let id): "signin-\(id)"
         case .archived: "archived"
         case .projects: "projects"
+        case .analytics: "analytics"
         }
     }
 }
@@ -810,6 +813,11 @@ final class AppModel {
     func openServers(_ route: ServersRoute? = nil) {
         serversPath = route.map { [$0] } ?? []
         sheet = .servers
+    }
+
+    /// Opens the current server's analytics dashboard (the web's title bar chart button).
+    func openAnalytics() {
+        sheet = .analytics
     }
 
     /// Live chats, most recent last. Each holds an SSE stream and a transcript, so only the

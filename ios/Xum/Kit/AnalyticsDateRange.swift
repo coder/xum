@@ -3,7 +3,7 @@ import Foundation
 /// The dashboard's date-range presets, mirroring src/browser/features/Analytics/dateRange.ts: a
 /// calendar date in the selected zone becomes a UTC-midnight `from`, `to` stays open, and the
 /// month preset always uses UTC calendar bounds (AI Gateway budgets run on the UTC month).
-enum AnalyticsTimeRange: String, Sendable {
+enum AnalyticsTimeRange: String, CaseIterable, Sendable {
     case days7 = "7d"
     case days30 = "30d"
     case days90 = "90d"

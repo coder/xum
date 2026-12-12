@@ -21,6 +21,10 @@ struct ServerMenuButton: View {
                 }
             }
             Section {
+                if !model.inDemo {
+                    // The web's title bar chart button; the demo fixture has no analytics routes.
+                    Button { model.openAnalytics() } label: { Label("Analytics", systemImage: "chart.bar") }
+                }
                 Button { model.openAddServer() } label: { Label("Add Server", systemImage: "plus") }
                 Button { model.openServers() } label: { Label("Manage Servers", systemImage: "server.rack") }
                 if model.inDemo {
