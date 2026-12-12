@@ -3965,8 +3965,8 @@ export class AgentSession {
 
   /**
    * Bash-only: the side-log records of the replayed messages, as `bridge-call` events marked
-   * `replay`. A bridged call has no transcript row, so without them a reloaded chat would show
-   * its bash cards without the calls they made and lose the todo list those calls wrote. Never
+   * `replay`. A bridged call has no transcript row, so without them a reloaded chat would lose
+   * the todo list those calls wrote, the questions they asked and the files they attached. Never
    * throws: an unreadable side log replays no records.
    */
   private async replayBridgeCalls(

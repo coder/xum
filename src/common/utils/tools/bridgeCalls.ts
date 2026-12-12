@@ -27,10 +27,9 @@ export function isBridgeCallId(toolCallId: string): boolean {
 }
 
 /**
- * The bridged call as a nested call: the input and result the tool's own row would hold. It
- * carries no `failed` flag: its card derives failure from the result, by the rule a flat card
- * uses (isFailedToolOutput). The record's `ok` is the CLI's exit signal; a call that threw, or
- * whose result could not be saved, ends with an `{ error }` result, which both show as failed.
+ * The bridged call as a nested call: the input and result the tool's own row would hold. The
+ * record's `ok` is the CLI's exit signal; a call that threw, or whose result could not be saved,
+ * ends with an `{ error }` result.
  */
 export function bridgeCallAsNestedCall(record: BridgeCallRecord): NestedToolCall {
   const result = record.result;

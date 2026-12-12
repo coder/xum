@@ -8,9 +8,10 @@
  * ```ts
  * flat:      model calls todo_write(...), ask_user_question(...), task(...)   // a card each
  * bash-only: model calls bash("xum tool todo_write ...; xum tool ask_user_question ...")
- *   // → the same todo panel, open questions, call list and statuses, loaded skills,
- *   //   new-context request, next-request media, sub-agent report, created tasks, goal,
- *   //   notifications, and each bash card's kind, title and status: live and after a reload
+ *   // → the same todo panel, open questions, bridged call records and their statuses,
+ *   //   loaded skills, new-context request, next-request media, sub-agent report, created
+ *   //   tasks, goal, notifications, and each bash card's kind, title and status: live and
+ *   //   after a reload
  * bash-only, a call from a process its bash call left running // → the same, once it ended,
  *   //   also when it comes after the turn's stream ended
  * headless goal continuation that ends in text // → completes the goal in both modes
@@ -25,8 +26,8 @@
  * Three parts make the behavior. The side log: every `xum tool` call's record, keyed by the
  * assistant message and the bash call that made it. The join: each consumer reads a bash call's
  * bridged calls as the calls flat mode stores as rows, in side-log order, live and on replay. The
- * bash card: a bash-only bash part is a bash card with its description as title, and lists its
- * bridged calls in place of a card each.
+ * bash card: a bash-only bash part is a bash card with its description as title; its bridged call
+ * records are joined to it in place of a card each.
  *
  * The law ("same state"): for every scripted or generated session, each consumer derives the same
  * state from the bash-only run as from the flat-mode run of the same tool calls (Decision by Thomas

@@ -106,8 +106,8 @@ function bridgedQuestionRows(message: DisplayedMessage): AskUserQuestionToolMess
 
 /**
  * Bash-only: the transcript with each bash row's bridged questions (`xum tool ask_user_question`)
- * as question rows right after it. They have no transcript row (the bash card lists each as one
- * line), so only the dock and the selectors that serve it see them; their answers arrive as a
+ * as question rows right after it. They have no transcript row, so only the dock and the selectors
+ * that serve it see them; their answers arrive as a
  * later answer row, as a flat question's do.
  */
 export function withBridgedQuestionRows(

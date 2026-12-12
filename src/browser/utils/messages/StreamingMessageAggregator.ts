@@ -3197,7 +3197,7 @@ export class StreamingMessageAggregator {
     };
     this.bridgeCalls.set(record.callId, record);
     this.bridgeCallsByBash = null;
-    // Its bash card lists the call: the message's rows build again.
+    // The message's rows carry the call (question dock, bash card attachments): rebuild them.
     this.displayedMessageCache.delete(record.messageId);
     return record;
   }

@@ -2502,7 +2502,7 @@ export const workspace = {
         hasOlder: z.boolean(),
         // Windowed requests only: the rows before the cursor cannot be paged; do a full replay.
         notPageable: z.boolean().optional(),
-        // Bash-only: the side-log records of the page's rows, so its bash cards list their calls.
+        // Bash-only: the side-log records of the page's rows, for its bash cards' attachments.
         bridgeCalls: z.array(BridgeCallRecordSchema).optional(),
       }),
     },
