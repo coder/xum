@@ -2,6 +2,7 @@ import * as path from "path";
 import { afterEach, beforeEach, describe, expect, mock, test } from "bun:test";
 import { KNOWN_MODELS } from "@/common/constants/knownModels";
 import type { SendMessageOptions } from "@/common/orpc/types";
+import type { ToolPolicy } from "@/common/utils/tools/toolPolicy";
 import { createMuxMessage, type MuxMessage } from "@/common/types/message";
 import type { Config } from "@/node/config";
 import {
@@ -55,7 +56,7 @@ function sendRow(
   id: string,
   sentAtMs: number,
   selection: typeof SAVED | typeof ONE_SHOT,
-  kind: { automatic?: boolean; oneShot?: boolean; agentId?: string }
+  kind: { automatic?: boolean; oneShot?: boolean; agentId?: string; toolPolicy?: ToolPolicy }
 ): MuxMessage {
   return createMuxMessage(id, "user", id, {
     timestamp: sentAtMs,
@@ -65,6 +66,7 @@ function sendRow(
       agentId: kind.agentId ?? "exec",
       ...(kind.oneShot === true ? { skipAiSettingsPersistence: true } : {}),
       ...(kind.automatic === true ? { agentInitiated: true } : {}),
+      ...(kind.toolPolicy != null ? { toolPolicy: kind.toolPolicy } : {}),
     },
   });
 }
@@ -113,6 +115,8 @@ describe("a parent's resume for sub-agent work a one-shot turn started", () => {
       grandchildCreatedAtMs?: number;
       /** The agent the one-shot turn ran under. */
       oneShotAgentId?: string;
+      /** The caller tool policy the one-shot turn ran under. */
+      oneShotToolPolicy?: ToolPolicy;
       extraChildren?: Array<{ id: string; createdAtMs: number }>;
       workspaceServiceOverrides?: Parameters<typeof createWorkspaceServiceMocks>[0];
     } = {}
@@ -169,7 +173,11 @@ describe("a parent's resume for sub-agent work a one-shot turn started", () => {
     };
     const oneShotAgentId = options.oneShotAgentId ?? "exec";
     await appendRow(
-      sendRow("one-shot turn", SENT_AT, ONE_SHOT, { oneShot: true, agentId: oneShotAgentId })
+      sendRow("one-shot turn", SENT_AT, ONE_SHOT, {
+        oneShot: true,
+        agentId: oneShotAgentId,
+        toolPolicy: options.oneShotToolPolicy,
+      })
     );
     await appendRow(
       createMuxMessage("one-shot reply", "assistant", "Started a sub-agent.", {
@@ -290,6 +298,23 @@ describe("a parent's resume for sub-agent work a one-shot turn started", () => {
       ...SAVED,
       agentId: "exec",
     });
+  });
+
+  test("a wake after a one-shot turn under a caller tool policy runs on the saved selection", async () => {
+    // Security: the progress wake carries no caller restrictions, so the turn's model must not run
+    // without the policy that turn had (here, bash disabled).
+    const parent = await createParent({
+      oneShotToolPolicy: [{ regex_match: "^bash$", action: "disable" }],
+    });
+
+    await parent.taskService.reportAgentProgress(CHILD_ID, "progress-1", {
+      reportMarkdown: "Found an issue.",
+    });
+
+    expect(parent.sendMessage).toHaveBeenCalledTimes(1);
+    const options = parent.sendMessage.mock.calls[0]?.[2] as SendMessageOptions;
+    expect(selectionOf(options)).toEqual(SAVED);
+    expect(options.skipAiSettingsPersistence).toBeUndefined();
   });
 
   test("a progress report wakes the parent on the one-shot selection and keeps its mark", async () => {

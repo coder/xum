@@ -72,10 +72,13 @@ function judgeSend(send: RecordedSend, { jobStartedAtMs, agentId }: JobContinuat
 }
 
 /**
- * The one-shot turn's selection, for a continuation under the agent that turn ran under.
- * Security: under another agent (a restricted agent's one-shot turn, continued after a wake made
- * Exec the conversation's agent) the saved selection applies, so a model picked for one agent's
- * tools never runs another's.
+ * The one-shot turn's selection, for a continuation under the same agent and without caller
+ * restrictions. Security: a model picked for a turn never runs with more tools than that turn
+ * had, so the saved selection applies instead
+ * - under another agent: a restricted agent's one-shot turn, continued after a wake made Exec the
+ *   conversation's agent;
+ * - after a turn that ran under caller restrictions (a tool policy, or workspace agents
+ *   disabled), such as a workflow result continuation: a continuation does not carry them.
  */
 function oneShotTurnSelection(
   options: StartupRetrySendOptions,
@@ -83,6 +86,7 @@ function oneShotTurnSelection(
 ): TurnAiSelection | null {
   const turnAgentId = normalizeAgentId(options.agentId, "");
   if (turnAgentId === "" || turnAgentId !== normalizeAgentId(agentId, "")) return null;
+  if (options.toolPolicy != null || options.disableWorkspaceAgents === true) return null;
   const parsed = TURN_AI_SELECTION_SCHEMA.safeParse(options);
   return parsed.success ? parsed.data : null;
 }
@@ -97,7 +101,8 @@ function oneShotTurnSelection(
  * it that saved its selection means the user has since chosen the workspace's selection (the
  * composer's picker saves nothing until a send), so the saved selection applies. Legacy rows
  * carry no one-shot mark and read as saved sends. The selection applies only when the
- * continuation runs under `agentId`, the agent the one-shot turn ran under.
+ * continuation runs under `agentId`, the agent the one-shot turn ran under, and that turn ran
+ * without caller restrictions (oneShotTurnSelection).
  */
 export async function findOneShotJobTurnSelection(
   historyService: Pick<HistoryService, "iterateFullHistory">,
