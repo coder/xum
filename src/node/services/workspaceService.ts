@@ -89,6 +89,7 @@ import {
 import type { QueueCutCutter } from "@/node/services/messageQueue";
 import { cancelReasonBeforeAcceptance } from "@/node/services/messageQueue";
 import type { HistoryService } from "@/node/services/historyService";
+import { findOneShotJobTurnSelection } from "@/node/services/oneShotJobTurnSelection";
 import type { AIService } from "@/node/services/aiService";
 import type { StreamManager } from "@/node/services/streamManager";
 import type { InitStateManager } from "@/node/services/initStateManager";
@@ -3299,7 +3300,7 @@ export class WorkspaceService
     if (await this.sessions.get(ownerWorkspaceId)?.isAutomaticSendBlocked()) return "deferred";
     const sendOptions =
       (await this.getDelegatedTurnContinuationSendOptions(ownerWorkspaceId)) ??
-      (await this.getWorkflowContinuationSendOptions(ownerWorkspaceId));
+      (await this.getJobContinuationSendOptions(ownerWorkspaceId, dispatch.jobStartedAtMs));
     if (sendOptions == null) {
       log.debug("Bash monitor wake has no send options; leaving pending", { ownerWorkspaceId });
       return "deferred";
@@ -20925,6 +20926,26 @@ export class WorkspaceService
   }
 
   /**
+   * Send options for a turn that continues a background job's work: the saved selection, or the
+   * selection of the one-shot turn that started the job (findOneShotJobTurnSelection).
+   */
+  private async getJobContinuationSendOptions(
+    workspaceId: string,
+    jobStartedAtMs: number | undefined
+  ): Promise<SendMessageOptions | null> {
+    const saved = await this.getWorkflowContinuationSendOptions(workspaceId);
+    if (saved == null || jobStartedAtMs == null) return saved;
+    const oneShot = await findOneShotJobTurnSelection(
+      this.historyService,
+      workspaceId,
+      jobStartedAtMs
+    );
+    if (oneShot == null) return saved;
+    // The wake's row keeps the one-shot mark, so a job the wake itself starts continues on it.
+    return { agentId: saved.agentId, ...oneShot, skipAiSettingsPersistence: true };
+  }
+
+  /**
    * Send options for continuing a STILL-OPEN delegated workspace turn. The delegated
    * prompt's persisted retrySendOptions carry the turn's own settings — including
    * per-turn overrides (agentId, model, strictAgentResolution) that are deliberately NOT
@@ -20934,8 +20955,12 @@ export class WorkspaceService
    * (inheritOpenWorkspaceTurnMetadata): only a correlated assistant cut with
    * finishReason "tool-calls" leaves the turn open. Once a terminal assistant
    * response closed the turn (or any other user send took over the conversation),
-   * a late monitor match is a NEW synthetic turn and resolves from the target's
-   * persisted defaults instead of resurrecting stale per-turn overrides.
+   * this returns null and a late monitor match is a NEW synthetic turn
+   * (getJobContinuationSendOptions): its agent comes from the target's saved
+   * selection, so a closed turn's agent override and strictAgentResolution never come
+   * back, while its model, thinking level, reasoning mode and speed follow the turn
+   * that started the job, this delegated turn included, unless a later send saved a
+   * selection.
    *
    * Carrier rows for the open turn's options, newest first: the correlated
    * workspace-turn user row itself, and this mechanism's own wake continuations
