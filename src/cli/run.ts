@@ -994,6 +994,15 @@ async function main(): Promise<number> {
     toolCallArgs.clear();
   };
 
+  // The stream-end event reaches the chat listener before the session finishes its
+  // stream-end handling, which can complete or pause the goal (a goal turn that ends
+  // with text alone). Wait for the session to go idle too, so the next goal read sees
+  // that outcome instead of requesting a continuation the finished goal never starts.
+  const waitForTurnEnd = async (): Promise<void> => {
+    await streamWaits.waitForCompletion();
+    await session.waitForIdle();
+  };
+
   const sendAndAwait = async (msg: string, options: SendMessageOptions): Promise<void> => {
     streamWaits.arm();
     const sendResult = await session.sendMessage(
@@ -1027,7 +1036,7 @@ async function main(): Promise<number> {
       }
       throw new Error(`Failed to send message: ${formattedError}`);
     }
-    await streamWaits.waitForCompletion();
+    await waitForTurnEnd();
   };
 
   const getGoal = async (): Promise<GoalRecordV1 | null> => {
@@ -1392,7 +1401,7 @@ async function main(): Promise<number> {
               workspaceGoalService.checkGoalContinuationEligibility(workspaceId, nowMs),
             prepareForContinuation: () => streamWaits.prepareForContinuation(),
             waitForStreamStarted: (timeoutMs) => streamWaits.waitForStreamStarted(timeoutMs),
-            waitForCompletion: () => streamWaits.waitForCompletion(),
+            waitForCompletion: waitForTurnEnd,
             streamStartTimeoutMs: CLI_GOAL_STREAM_START_TIMEOUT_MS,
             isSessionBudgetExceeded: () => budgetExceeded,
             nowMs: Date.now,
