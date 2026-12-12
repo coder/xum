@@ -880,6 +880,64 @@ describe("WorkspaceTurnManager", () => {
     });
   });
 
+  // A sub-agent streams its compaction under its task agent, so `mode` is what names that
+  // stream a compaction. Its on-send follow-up (the turn's own prompt) carries the correlation.
+  test("a sub-agent's compaction stream-end leaves the waited turn running", async () => {
+    const { parentId, taskService, historyService, created } =
+      await startWorkspaceTurnForTest(rootDir);
+    const correlation = workspaceTurnMuxMetadata(parentId, created.taskId);
+    const summary = createMuxMessage("compaction-summary", "assistant", "Compacted context", {
+      compacted: "user",
+      compactionBoundary: true,
+      muxMetadata: {
+        type: "compaction-summary",
+        pendingFollowUp: {
+          model: "anthropic:claude-opus-4-6",
+          agentId: "explore",
+          text: "Summarize the repo",
+          muxMetadata: correlation,
+        },
+      },
+    });
+    expect((await historyService.appendToHistory(created.workspaceId, summary)).success).toBe(true);
+
+    await finalizeWorkspaceTurnStreamEndForTest(taskService, {
+      type: "stream-end",
+      workspaceId: created.workspaceId,
+      messageId: summary.id,
+      metadata: {
+        model: "anthropic:claude-opus-4-6",
+        agentId: "explore",
+        mode: "compact",
+        finishReason: "stop",
+      },
+      parts: [{ type: "text", text: "Compacted context" }],
+    });
+    expect(await workspaceTurnSnapshot(taskService, parentId, created.taskId)).toMatchObject({
+      status: "running",
+    });
+
+    expect(
+      await finalizeWorkspaceTurnStreamEndForTest(taskService, {
+        type: "stream-end",
+        workspaceId: created.workspaceId,
+        messageId: "follow-up-final",
+        metadata: {
+          model: "anthropic:claude-opus-4-6",
+          agentId: "explore",
+          finishReason: "stop",
+          muxMetadata: correlation,
+        },
+        parts: [{ type: "text", text: "Real final result" }],
+      })
+    ).toBe(true);
+    expect(await workspaceTurnSnapshot(taskService, parentId, created.taskId)).toMatchObject({
+      status: "completed",
+      messageId: "follow-up-final",
+      reportMarkdown: "Real final result",
+    });
+  });
+
   test("manual user input still supersedes an active workspace turn on uncorrelated end", async () => {
     const { parentId, taskService, historyService, created } =
       await startWorkspaceTurnForTest(rootDir);

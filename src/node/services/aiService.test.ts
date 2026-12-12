@@ -2906,6 +2906,49 @@ describe("AIService.streamMessage compaction boundary slicing", () => {
     }
   );
 
+  // A sub-agent streams under its own agent (agent resolution pins a child to its task agent), so
+  // its compaction's stream keeps that agentId. TaskService, WorkspaceTurnManager and the chat
+  // view tell a compaction stream apart by `agentId` or `mode` "compact".
+  it.each([
+    { kind: "root compaction", parentWorkspaceId: undefined, compaction: true },
+    { kind: "sub-agent compaction", parentWorkspaceId: "parent-workspace", compaction: true },
+    { kind: "sub-agent turn", parentWorkspaceId: "parent-workspace", compaction: false },
+  ])("names only a compaction's stream a compaction ($kind)", async (row) => {
+    using xumHome = new DisposableTempDir("ai-service-compaction-stream-mode");
+    const projectPath = path.join(xumHome.path, "project");
+    await fs.mkdir(projectPath, { recursive: true });
+    const workspaceId = "workspace-compaction-stream-mode";
+    const metadata = createLocalWorkspaceMetadata(workspaceId, projectPath, {
+      ...(row.parentWorkspaceId != null
+        ? { parentWorkspaceId: row.parentWorkspaceId, agentId: "explore", agentType: "explore" }
+        : {}),
+    });
+    const harness = createHarness(xumHome.path, metadata);
+    spyOn(agentResolution, "resolveAgentForStream").mockRestore();
+
+    const result = await harness.service.streamMessage({
+      messages: [
+        row.compaction
+          ? createMuxMessage("compaction-request", "user", "Summarize this conversation", {
+              muxMetadata: { type: "compaction-request", rawCommand: "/compact", parsed: {} },
+            })
+          : createMuxMessage("latest-user", "user", "hello"),
+      ],
+      workspaceId,
+      modelString: "openai:gpt-5.2",
+      thinkingLevel: "off",
+      agentId: row.compaction ? "compact" : "explore",
+    });
+
+    expect(result.success).toBe(true);
+    const sent = harness.startStreamCalls.at(-1);
+    if (sent == null) throw new Error("Expected a started stream");
+    const initialMetadata = initialMetadataFromStartStreamCall(sent);
+    const namedCompaction =
+      initialMetadata.agentId === "compact" || initialMetadata.mode === "compact";
+    expect(namedCompaction).toBe(row.compaction);
+  });
+
   // Sub-agents own goals, but a turn TaskService drove (here: a recovery re-drive) carries its
   // provenance into the goal tool context and must not set one.
   it("keeps set_goal disabled on a child workspace's automatic task turns", async () => {
