@@ -75,7 +75,7 @@ describe.skipIf(process.platform === "win32")("process groups", () => {
         "sleep 5",
       ]);
       // The `ps` listing (platforms without /proc) finds the same processes.
-      expect(await psGroupMembers(pgid)).toEqual(all.listed);
+      expect(await psGroupMembers(pgid)).toEqual([...all.listed]);
 
       const drain = watchProcessGroupDrain(check);
       expect(drain.isDrained()).toBe(false);
