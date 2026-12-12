@@ -20938,7 +20938,8 @@ export class WorkspaceService
     const oneShot = await findOneShotJobTurnSelection(
       this.historyService,
       workspaceId,
-      jobStartedAtMs
+      jobStartedAtMs,
+      saved.agentId
     );
     if (oneShot == null) return saved;
     // The wake's row keeps the one-shot mark, so a job the wake itself starts continues on it.

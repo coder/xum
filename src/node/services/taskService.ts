@@ -5555,7 +5555,8 @@ export class TaskService implements AgentTaskIntegration {
    * A one-shot send saves nothing for the workspace, so a resume for the sub-agent work it
    * started would run on the saved selection: a cheap one-shot turn's report resumed the parent
    * on the default model. The resume keeps the agent resolved from the conversation and runs on
-   * the selection of the turn that started the newest hinted child. A resume sent as a message
+   * the selection of the turn that started the newest hinted child, if that turn ran under the
+   * same agent (see findOneShotJobTurnSelection). A resume sent as a message
    * keeps the one-shot mark on its row, so a job that turn starts continues on it too. A
    * prompt-free report resume writes no row: a job it starts reads as started by the newest send
    * before it, which is still the one-shot turn unless an automatic turn on the saved selection
@@ -5578,7 +5579,8 @@ export class TaskService implements AgentTaskIntegration {
     const oneShot = await findOneShotJobTurnSelection(
       this.historyService,
       parentWorkspaceId,
-      jobStartedAtMs
+      jobStartedAtMs,
+      saved.agentId
     );
     if (oneShot == null) return saved;
     return { agentId: saved.agentId, ...oneShot, skipAiSettingsPersistence: true };

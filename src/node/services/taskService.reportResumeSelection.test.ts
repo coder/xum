@@ -55,14 +55,14 @@ function sendRow(
   id: string,
   sentAtMs: number,
   selection: typeof SAVED | typeof ONE_SHOT,
-  kind: { automatic?: boolean; oneShot?: boolean }
+  kind: { automatic?: boolean; oneShot?: boolean; agentId?: string }
 ): MuxMessage {
   return createMuxMessage(id, "user", id, {
     timestamp: sentAtMs,
     ...(kind.automatic === true ? { synthetic: true } : {}),
     retrySendOptions: {
       ...selection,
-      agentId: "exec",
+      agentId: kind.agentId ?? "exec",
       ...(kind.oneShot === true ? { skipAiSettingsPersistence: true } : {}),
       ...(kind.automatic === true ? { agentInitiated: true } : {}),
     },
@@ -111,6 +111,8 @@ describe("a parent's resume for sub-agent work a one-shot turn started", () => {
       /** "reported": the child's work is over, so only `extraChildren` block the parent. */
       childStatus?: "running" | "reported";
       grandchildCreatedAtMs?: number;
+      /** The agent the one-shot turn ran under. */
+      oneShotAgentId?: string;
       extraChildren?: Array<{ id: string; createdAtMs: number }>;
       workspaceServiceOverrides?: Parameters<typeof createWorkspaceServiceMocks>[0];
     } = {}
@@ -165,11 +167,14 @@ describe("a parent's resume for sub-agent work a one-shot turn started", () => {
     const appendRow = async (row: MuxMessage): Promise<void> => {
       expect((await historyService.appendToHistory(PARENT_ID, row)).success).toBe(true);
     };
-    await appendRow(sendRow("one-shot turn", SENT_AT, ONE_SHOT, { oneShot: true }));
+    const oneShotAgentId = options.oneShotAgentId ?? "exec";
+    await appendRow(
+      sendRow("one-shot turn", SENT_AT, ONE_SHOT, { oneShot: true, agentId: oneShotAgentId })
+    );
     await appendRow(
       createMuxMessage("one-shot reply", "assistant", "Started a sub-agent.", {
         timestamp: SENT_AT + 2_000,
-        agentId: "exec",
+        agentId: oneShotAgentId,
         model: ONE_SHOT.model,
       })
     );
@@ -260,6 +265,31 @@ describe("a parent's resume for sub-agent work a one-shot turn started", () => {
 
     expect(parent.resumeStream).toHaveBeenCalledTimes(1);
     expect(selectionOf(parent.resumeStream.mock.calls[0]?.[1])).toEqual(ONE_SHOT);
+  });
+
+  test("a resume under another agent than the one-shot turn's runs on the saved selection", async () => {
+    // Security: a restricted agent's one-shot turn spawned the child, then an automatic turn made
+    // Exec the conversation's agent. The one-shot model must not run Exec's tools.
+    const parent = await createParent({ oneShotAgentId: "explore" });
+    const automaticAt = CHILD_CREATED_AT + 2_000;
+    await parent.appendRow(sendRow("automatic", automaticAt, SAVED, { automatic: true }));
+    await parent.appendRow(
+      createMuxMessage("automatic reply", "assistant", "Done.", {
+        timestamp: automaticAt + 500,
+        agentId: "exec",
+        model: SAVED.model,
+      })
+    );
+
+    await childReports(parent.taskService);
+    await flushTerminalAttentionDrains(parent.taskService);
+
+    expect(parent.resumeStream).toHaveBeenCalledTimes(1);
+    const options = parent.resumeStream.mock.calls[0]?.[1] as SendMessageOptions;
+    expect({ ...selectionOf(options), agentId: options.agentId }).toEqual({
+      ...SAVED,
+      agentId: "exec",
+    });
   });
 
   test("a progress report wakes the parent on the one-shot selection and keeps its mark", async () => {
