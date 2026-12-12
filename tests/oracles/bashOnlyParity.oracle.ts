@@ -282,6 +282,8 @@ const STATES = [
   "an MCP call through the bridge",
   "a failed MCP call through the bridge",
   "an MCP image the next request carries",
+  "an MCP result with two images",
+  "a failed MCP call that carries an image",
   "a new context requested through the bridge",
 ] as const;
 type ParityState = (typeof STATES)[number];
@@ -356,10 +358,16 @@ function reached(plan: SessionPlan, trace: readonly Observation[]): ParityState[
         seen?.requestMedia.some((media) => media.some((part) => part.startsWith("image/png::"))) ===
           true,
     ],
+    ["an MCP result with two images", snapshotWith(plan, "views")],
+    ["a failed MCP call that carries an image", snapshotWith(plan, "fail")],
     ["a new context requested through the bridge", madeTool(plan, "new_context")],
   ];
   return states.filter(([, entered]) => entered).map(([state]) => state);
 }
+
+/** The plan takes a snapshot with this input field (inputOf: `views` 2, `fail` true). */
+const snapshotWith = (plan: SessionPlan, field: "views" | "fail") =>
+  callsOf(plan).some((call) => call.tool === "fixture_snapshot" && call.input[field] !== undefined);
 
 // Constructed histories: each enters several states, so each costs one session pair.
 const call = (tool: SessionTool, variant = 0): CallHistory => ({
@@ -382,6 +390,8 @@ const CONSTRUCTED: readonly {
       "an answered bridged question",
       "a skill read through the bridge",
       "an MCP image the next request carries",
+      "an MCP result with two images",
+      "a failed MCP call that carries an image",
     ],
     build: () => ({
       headless: false,
@@ -395,8 +405,12 @@ const CONSTRUCTED: readonly {
             step(1, call("todo_write", 1)),
           ],
         },
-        // The answer turn takes a snapshot: its image goes with the foreground bash call's result.
-        { trigger: 1, steps: [step(0, call("fixture_snapshot"))] },
+        // The answer turn takes two snapshots, one with two images and one that fails with an
+        // image: every image goes with the foreground bash call's result.
+        {
+          trigger: 1,
+          steps: [step(0, call("fixture_snapshot", 1), call("fixture_snapshot", 2))],
+        },
       ],
     }),
   },
