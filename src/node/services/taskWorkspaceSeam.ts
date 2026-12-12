@@ -1100,7 +1100,10 @@ export interface WorkspaceTurnTaskHost {
   ): void;
 }
 
-export type WorkspaceTurnManagerHost = Pick<AgentTaskIntegration, "withTaskTreeLifecycleLock"> &
+export type WorkspaceTurnManagerHost = Pick<
+  AgentTaskIntegration,
+  "withTaskTreeLifecycleLock" | "heldWorkspaceTurnCorrelation"
+> &
   WorkspaceTurnTaskHost;
 
 export function normalizeArchiveUntrackedPaths(paths: readonly string[]): string[] {
