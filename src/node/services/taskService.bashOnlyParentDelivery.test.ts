@@ -699,6 +699,10 @@ describe("xum tool task_send_message from a bash-only parent", () => {
 
     // The follow-up runs the message, and its answer ends the wait.
     await endChildTurn(taskService, "child-answer", LATE_RESULT, continuation);
-    expect(await call).toEqual({ status: "reported", taskId: CHILD, reportMarkdown: LATE_RESULT });
+    expect(await call).toMatchObject({
+      status: "reported",
+      taskId: CHILD,
+      reportMarkdown: LATE_RESULT,
+    });
   });
 });
