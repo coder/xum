@@ -403,8 +403,6 @@ interface AgentReportWaitOptions {
   abortSignal?: AbortSignal;
   requestingWorkspaceId?: string;
   backgroundOnMessageQueued?: boolean;
-  /** A blocking `xum tool task` waits (see PendingTaskWaiter.bridged). */
-  bridged?: boolean;
   onExecutionStarted?: () => void | Promise<void>;
 }
 
@@ -15807,18 +15805,6 @@ export class TaskService implements AgentTaskIntegration {
     );
   }
 
-  /** Whether a child's progress report must not wake its parent. */
-  private progressReportWakesNoOne(
-    childWorkspaceId: string,
-    child: Pick<WorkspaceConfigEntry, "workflowTask">
-  ): boolean {
-    // Workflow-owned tasks deliver structured output through WorkflowRunner's journal/result
-    // path. Waking the parent here would background a foreground workflow wait and expose the
-    // internal schema handoff as a user-visible sub-agent update. Bash-only (design 14): a
-    // blocking `xum tool` call prints only the final report.
-    return child.workflowTask != null || this.waiters.hasBridgedWaiter(childWorkspaceId);
-  }
-
   async reportAgentProgress(
     childWorkspaceId: string,
     toolCallId: string,
@@ -15867,7 +15853,12 @@ export class TaskService implements AgentTaskIntegration {
         continuationActive && continuationRecord != null ? continuationRecord : null;
       const parentWorkspaceId = activeExecution?.ownerWorkspaceId ?? directParentWorkspaceId;
 
-      if (this.progressReportWakesNoOne(childWorkspaceId, childEntry.workspace)) return;
+      if (childEntry.workspace.workflowTask != null) {
+        // Workflow-owned tasks deliver structured output through WorkflowRunner's journal/result
+        // path. Waking the parent here would background a foreground workflow wait and expose the
+        // internal schema handoff as a user-visible sub-agent update.
+        return;
+      }
 
       const parentEntry = findWorkspaceEntry(cfg, parentWorkspaceId);
       if (!parentEntry) {
@@ -15893,6 +15884,8 @@ export class TaskService implements AgentTaskIntegration {
       // A progress report is itself the wake-up message. Unlike terminal attention, it must be
       // allowed through while this child is still active so review findings and other incremental
       // results can immediately background a foreground wait or queue behind a busy parent turn.
+      // A parent waiting in a blocking `xum tool` call (bash-only) gets it the same way: the call
+      // prints only the final report.
       // The key is scoped to the active continuation execution (when any) so that execution's
       // terminal settlement drops exactly the updates it superseded.
       const dedupePrefix = agentReportProgressDedupePrefix(
@@ -16412,7 +16405,6 @@ export class TaskService implements AgentTaskIntegration {
       taskId,
       requestingWorkspaceId,
       backgroundOnMessageQueued: false,
-      bridged: true,
       resolve: (report) => {
         waiter.cleanup();
         settle.resolve(report);
@@ -16601,7 +16593,6 @@ export class TaskService implements AgentTaskIntegration {
         taskId: request.taskId,
         requestingWorkspaceId: undefined,
         backgroundOnMessageQueued: false,
-        bridged: request.options?.bridged === true,
         resolve: (report) => {
           session.waiter.cleanup();
           settle.resolve(report);
