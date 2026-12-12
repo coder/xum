@@ -454,7 +454,9 @@ private struct StatsTab: View {
         VStack(alignment: .leading, spacing: 0) {
             summary
             sideChats
-            if let tokens = store.contextTokens ?? chat?.contextTokens {
+            // The last step's context (message contextUsage, the web's lastContextUsage). The usage
+            // file's lastRequest sums every step of the last turn, so it overshoots the window.
+            if let tokens = chat?.contextTokens {
                 InfoSection(title: "Context") {
                     contextCard(ContextUse(tokens: tokens, window: ModelName.knownContextWindow(contextModel)))
                 }
