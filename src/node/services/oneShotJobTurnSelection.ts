@@ -1,6 +1,6 @@
 import { SendMessageOptionsSchema } from "@/common/orpc/schemas";
 import type { SendMessageOptions } from "@/common/orpc/types";
-import type { MuxMessage } from "@/common/types/message";
+import type { MuxMessage, StartupRetrySendOptions } from "@/common/types/message";
 import type { HistoryService } from "@/node/services/historyService";
 
 /** The AI fields a turn ran on. A continuation of its work runs on the same ones. */
@@ -18,31 +18,49 @@ const TURN_AI_SELECTION_SCHEMA = SendMessageOptionsSchema.pick({
   serviceTier: true,
 });
 
-/** What one history row says about the selection a job's continuation runs on. */
-type RowVerdict = "keep looking" | { selection: TurnAiSelection | null };
+/** A send as its history row recorded it. */
+interface RecordedSend {
+  options: StartupRetrySendOptions;
+  type: string | undefined;
+  sentAtMs: number | undefined;
+  /** A wake, a report or another turn Xum started on its own: it saves no selection. */
+  automatic: boolean;
+}
 
-function judgeRow(message: MuxMessage, jobStartedAtMs: number | undefined): RowVerdict {
-  const sendOptions = message.metadata?.retrySendOptions;
-  // Only a send writes retrySendOptions: report rows and tail copies chose no selection.
-  if (message.role !== "user" || sendOptions == null) return "keep looking";
-  const muxMetadata = message.metadata?.muxMetadata;
-  // Compaction runs its own model as bookkeeping, not as a turn of the work.
-  if (muxMetadata?.type === "compaction-request") return "keep looking";
-  const oneShot = sendOptions.skipAiSettingsPersistence === true;
-  const timestamp = message.metadata?.timestamp;
-  if (jobStartedAtMs != null && typeof timestamp === "number" && timestamp > jobStartedAtMs) {
+/**
+ * The send a row records, or null for a row that is none: only a send writes retrySendOptions
+ * (report rows and tail copies chose no selection), and compaction runs its own model as
+ * bookkeeping, not as a turn of the work.
+ */
+function recordedSend(message: MuxMessage): RecordedSend | null {
+  const { role, metadata } = message;
+  if (role !== "user" || metadata?.retrySendOptions == null) return null;
+  const type = metadata.muxMetadata?.type;
+  if (type === "compaction-request") return null;
+  return {
+    options: metadata.retrySendOptions,
+    type,
+    sentAtMs: metadata.timestamp,
+    automatic: metadata.synthetic === true && metadata.retrySendOptions.agentInitiated === true,
+  };
+}
+
+/** What one send says about the selection a job's continuation runs on. */
+type SendVerdict = "keep looking" | { selection: TurnAiSelection | null };
+
+function judgeSend(send: RecordedSend, jobStartedAtMs: number): SendVerdict {
+  const oneShot = send.options.skipAiSettingsPersistence === true;
+  if ((send.sentAtMs ?? -Infinity) > jobStartedAtMs) {
     // Sent after the job started. A send that saved its selection is the user choosing the
     // workspace's selection since, so it wins. A one-shot side question and an automatic turn
-    // (a wake, a report) save nothing. Synthetic sends that are not automatic, such as the
-    // re-sent prompt after on-send compaction, are counted as saved, which can only fall back
-    // to the saved selection.
-    const automatic = message.metadata?.synthetic === true && sendOptions.agentInitiated === true;
-    return oneShot || automatic ? "keep looking" : { selection: null };
+    // save nothing. A synthetic send that is not automatic, such as the prompt re-sent after
+    // on-send compaction, counts as saved, which can only fall back to the saved selection.
+    return oneShot || send.automatic ? "keep looking" : { selection: null };
   }
   // The turn that started the job. A delegated workspace turn keeps its own rule: once closed,
   // its per-turn overrides do not outlive it (getDelegatedTurnContinuationSendOptions).
-  if (!oneShot || muxMetadata?.type === "workspace-turn-task") return { selection: null };
-  const parsed = TURN_AI_SELECTION_SCHEMA.safeParse(sendOptions);
+  if (!oneShot || send.type === "workspace-turn-task") return { selection: null };
+  const parsed = TURN_AI_SELECTION_SCHEMA.safeParse(send.options);
   return { selection: parsed.success ? parsed.data : null };
 }
 
@@ -62,11 +80,14 @@ export async function findOneShotJobTurnSelection(
   workspaceId: string,
   jobStartedAtMs: number | undefined
 ): Promise<TurnAiSelection | null> {
+  // No start time: the job started now, so the newest send is the turn that started it.
+  const startedAtMs = jobStartedAtMs ?? Infinity;
   let selection: TurnAiSelection | null = null;
   // The whole history, archive included: on-send compaction can archive the starting row.
   const result = await historyService.iterateFullHistory(workspaceId, "backward", (messages) => {
     for (const message of messages) {
-      const verdict = judgeRow(message, jobStartedAtMs);
+      const send = recordedSend(message);
+      const verdict = send == null ? "keep looking" : judgeSend(send, startedAtMs);
       if (verdict !== "keep looking") {
         selection = verdict.selection;
         return false;
