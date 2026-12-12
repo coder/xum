@@ -780,12 +780,12 @@ export interface WorkspaceLifecycleHost {
   /** Background processes that wake this workspace when they exit (bash-only `&` and moved calls). */
   listRunningExitWakeProcesses(workspaceId: string): RunningExitWakeProcess[];
   /**
-   * Ends the undelivered exit wakes of this workspace's processes that already exited, as a Stop
-   * does; running processes keep theirs. Called as a sub-agent reports: it reported after those
-   * processes ended, so their wakes would only start a stale late report. Returns the ended wakes
-   * of the processes that exited on their own, whose result the report then names.
+   * Ends every exit wake of this workspace's processes, running or exited with the wake
+   * undelivered, as a Stop does. Called as a sub-agent reports: a wake after its report would only
+   * start a stale late report. Returns the ended wakes of the processes that exited on their own,
+   * whose result the report then names.
    */
-  retireSettledExitWakes(workspaceId: string): RetiredExitWake[];
+  retireExitWakes(workspaceId: string): RetiredExitWake[];
   hasUntrackableExternalAppOpen(workspaceId: string): Promise<boolean>;
   isSnapshotArchiveEligibilityMutationSensitive(
     workspaceId: string,

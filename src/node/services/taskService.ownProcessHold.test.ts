@@ -5,7 +5,7 @@
 // so a server it leaves running cannot keep the parent waiting unasked. A job that ends without
 // its wake (a Terminate, a signal, an archive) sends no wake, so Xum resumes the child instead,
 // and a nudge or resume that cannot run releases the report the child already wrote.
-import { afterEach, beforeEach, describe, expect, jest, mock, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, mock, test, vi } from "bun:test";
 import * as fsPromises from "fs/promises";
 import * as os from "os";
 import * as path from "path";
@@ -45,6 +45,9 @@ import { waitForCondition } from "@/node/services/testDispatchHelpers";
 
 const PARENT = "parent-own-process";
 const CHILD = "child-own-process";
+
+/** `vi` with the fake-timer method bun implements but bun-types does not declare. */
+const fakeTimers = vi as typeof vi & { advanceTimersByTime(ms: number): void };
 
 let rootDir: string;
 beforeEach(async () => {
@@ -103,7 +106,7 @@ async function setUp(
     listRunningExitWakeProcesses: mock(
       options.listing ?? ((workspaceId: string) => (workspaceId === CHILD ? [...running] : []))
     ),
-    retireSettledExitWakes: mock((workspaceId: string) => {
+    retireExitWakes: mock((workspaceId: string) => {
       if (workspaceId !== CHILD) return [];
       statusAtRetire.push(findWorkspaceInConfig(config, CHILD)?.taskStatus);
       return options.retired ?? [];
@@ -127,7 +130,10 @@ async function setUp(
     statusAtRetire,
     taskService,
     /** Waits for what Xum started for the child (a nudge, a resume, a release) to finish. */
-    settle: () => locks.withLock(CHILD, () => Promise.resolve()),
+    settle: async () => {
+      await locks.withLock(CHILD, () => Promise.resolve());
+      await flushTerminalAttentionDrains(taskService);
+    },
     status: () => findWorkspaceInConfig(config, CHILD)?.taskStatus,
     setArchived: async (value: boolean) => {
       archived = value;
@@ -198,14 +204,14 @@ describe("TaskService: a sub-agent's own background processes hold its report", 
 
   describe("the nudge at the cap (fake clock)", () => {
     beforeEach(() => {
-      jest.useFakeTimers();
+      vi.useFakeTimers();
     });
     afterEach(() => {
-      jest.useRealTimers();
+      vi.useRealTimers();
     });
 
     async function advance(ms: number, settle: () => Promise<void>) {
-      jest.advanceTimersByTime(ms);
+      fakeTimers.advanceTimersByTime(ms);
       await settle();
     }
 
@@ -482,6 +488,7 @@ describe("TaskService: a held child whose real job ends without a wake", () => {
       await manager.cleanup(CHILD);
       ctx.taskService.noteExitWakeEndedWithoutWake(CHILD);
       await waitForCondition(() => ctx.status() === "reported", { timeoutMs: 5_000 });
+      await ctx.settle();
 
       expect(await reportsInParent(ctx.historyService)).toEqual([
         "The server is up; waiting on it.",

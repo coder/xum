@@ -2567,7 +2567,7 @@ export const BASH_ONLY_WAIT_ADVICE =
  * The wait advice of a sub-agent, whose report waits for the process (BASH_ONLY_REPORT_HOLD_MS),
  * so one it no longer needs must not run on.
  */
-export const BASH_ONLY_SUBAGENT_WAIT_ADVICE = `Xum wakes you when it exits, and your report waits for it (at most ${BASH_ONLY_REPORT_HOLD_MS / 60_000} minutes). To wait for it, end your turn or do other work; do not sleep or poll. Stop it with kill -- -<pid> once you no longer need it.`;
+export const BASH_ONLY_SUBAGENT_WAIT_ADVICE = `Xum wakes you when it exits, and your report waits for it; every ${BASH_ONLY_REPORT_HOLD_MS / 60_000} minutes it runs, Xum asks you whether to keep waiting. To wait for it, end your turn or do other work; do not sleep or poll. Stop it with kill -- -<pid> once you no longer need it.`;
 
 // The keys a bash call may carry: its schema fields plus the aliases the preprocess renames.
 function bashAcceptedKeys(objectSchema: z.ZodObject): ReadonlySet<string> {

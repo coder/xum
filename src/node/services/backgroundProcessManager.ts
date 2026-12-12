@@ -34,6 +34,7 @@ import {
 } from "./bashMonitorRegistryStore";
 import type { BashMonitorExitWake, BashMonitorProcessSnapshot } from "./bashMonitorWakeReconciler";
 import { isErrnoWithCode } from "@/node/utils/fs";
+import { processGroupGone } from "@/node/utils/processGroup";
 import { acquireProcessFileLock } from "@/node/utils/concurrency/fileLock";
 import { nodeClock, type HostClock } from "@/node/utils/hostClock";
 import type { WorkspaceBackgroundProcessBlocker } from "@/common/types/workspace";
@@ -411,13 +412,18 @@ function watchesOutput(monitor: BackgroundProcessMonitorState): boolean {
   return monitor.armMetadata.exitWake == null;
 }
 
-/** The exit wake of a process that still runs and will wake its owner; none once canceled or settled. */
+/**
+ * The exit wake of a process that still runs and will wake its owner; none once canceled or
+ * settled. A SIGKILL of the whole group also kills the wrapper that records the exit, so the
+ * record reads running for good: a group with no process left does not run.
+ */
 function armedExitWakeOfRunning(proc: BackgroundProcess): BashMonitorExitWake | undefined {
   const monitor = proc.monitor;
   if (proc.status !== "running" || monitor == null || monitor.stopped || monitor.settled) {
     return undefined;
   }
-  return monitor.armMetadata.exitWake;
+  const exitWake = monitor.armMetadata.exitWake;
+  return exitWake?.pid != null && processGroupGone(exitWake.pid) ? undefined : exitWake;
 }
 
 /** The line config of an exit wake; nothing reads it (see watchesOutput). */

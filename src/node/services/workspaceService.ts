@@ -11446,8 +11446,8 @@ export class WorkspaceService
     return this.backgroundProcessManager.listRunningExitWakeProcesses(workspaceId);
   }
 
-  retireSettledExitWakes(workspaceId: string): RetiredExitWake[] {
-    return this.bashMonitorWakeReconciler.retireSettledExitWakes(workspaceId);
+  retireExitWakes(workspaceId: string): RetiredExitWake[] {
+    return this.bashMonitorWakeReconciler.retireExitWakes(workspaceId);
   }
 
   /**

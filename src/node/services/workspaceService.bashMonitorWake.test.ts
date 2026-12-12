@@ -529,14 +529,15 @@ describe("WorkspaceService bash monitor wake reconciler wiring", () => {
       });
     });
 
-    // A sub-agent reports after its processes exited (TaskService.publishChildFinalReport): their
-    // wakes would only reawaken it for a stale late report, while a process still running wakes it.
-    test("retiring settled exit wakes ends the wake of an exited process; a running one still wakes", async () => {
+    // A sub-agent reports (TaskService.publishChildFinalReport), or Xum releases its held report:
+    // any later wake of its processes would only reawaken it for a stale late report. A process
+    // started after the report still wakes it.
+    test("retiring exit wakes ends those of exited and running processes; a later process wakes", async () => {
       await withRealManager(async (h, manager) => {
         const gate = path.join(os.tmpdir(), `exit-wake-retire-gate-${process.pid}-${Date.now()}`);
         // A turn runs, so neither exit can wake the owner yet.
         await h.session.sendMessage("original", { model: h.model, agentId: "exec" });
-        const exited = await spawnWithExitWake(h, manager, "exit 0", "exit-wake-read");
+        const exited = await spawnWithExitWake(h, manager, "exit 3", "exit-wake-read");
         const running = await spawnWithExitWake(
           h,
           manager,
@@ -554,16 +555,26 @@ describe("WorkspaceService bash monitor wake reconciler wiring", () => {
           { timeoutMs: 10_000 }
         );
 
-        h.service.retireSettledExitWakes(h.workspaceId);
+        // Only the exit of its own owed a wake, so only it is named.
+        expect(h.service.retireExitWakes(h.workspaceId)).toEqual([
+          { processId: exited.processId, logPath: `${exited.outputDir}/output.log`, exitCode: 3 },
+        ]);
         await h.complete();
+        await fsPromises.writeFile(gate, "");
+        await waitForCondition(
+          async () => (await manager.getProcess(running.processId))?.status === "exited",
+          { timeoutMs: 10_000 }
+        );
         await h.reconciler.reconcile(h.workspaceId);
         expect(h.requests).toHaveLength(1);
 
-        await fsPromises.writeFile(gate, "");
+        const later = await spawnWithExitWake(h, manager, "exit 0", "exit-wake-after-retire");
+        assert(later.success, "spawn failed");
         await waitForCondition(() => h.requests.length > 1, { timeoutMs: 10_000 });
         const rows = await userRows(h);
         const wake = JSON.stringify(rows[rows.length - 1].parts);
-        expect(wake).toContain(`${running.outputDir}/output.log`);
+        expect(wake).toContain(`${later.outputDir}/output.log`);
+        expect(wake).not.toContain(`${running.outputDir}/output.log`);
         expect(wake).not.toContain(`${exited.outputDir}/output.log`);
         await fsPromises.rm(gate, { force: true });
       });
