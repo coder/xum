@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { getNestedToolStatus } from "@/browser/features/Tools/Shared/toolStatus";
 import { createMuxMessage } from "@/common/types/message";
+// eslint-disable-next-line local/no-cross-boundary-imports -- test-only: the output the real MCP tool stores
 import { transformMCPResult } from "@/node/services/mcpResultTransform";
 import { buildDisplayedMessagesForMessage } from "./displayedMessageBuilder";
 
