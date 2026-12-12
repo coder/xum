@@ -10,14 +10,18 @@
  */
 import { execFile } from "node:child_process";
 import * as fs from "node:fs/promises";
+import * as path from "node:path";
 import { promisify } from "node:util";
 import { isErrnoWithCode } from "./fs";
 import { nodeClock, type HostClock } from "./hostClock";
 
 export interface ProcessGroupMember {
   readonly pid: number;
-  /** The command line, its arguments joined by spaces. */
-  readonly command: string;
+  /**
+   * The program's name, never its arguments: the shell expands a variable such as a project
+   * secret into the arguments, and the name reaches the model.
+   */
+  readonly name: string;
 }
 
 /** Up to a limit of a group's live processes, oldest PID first, and how many it has in all. */
@@ -89,14 +93,11 @@ async function procGroupPids(pgid: number): Promise<number[]> {
   return members;
 }
 
-async function procCommand(pid: number): Promise<string> {
+/** The program name /proc gives `pid` (its stat line's second field), or "" once it is gone. */
+async function procName(pid: number): Promise<string> {
   try {
-    const cmdline = await fs.readFile(`/proc/${pid}/cmdline`, "utf8");
-    const command = cmdline.replace(/\0+$/, "").replaceAll("\0", " ");
-    if (command.length > 0) return command;
-    // No arguments: a process that cleared them. Its name is all /proc has.
     const stat = await fs.readFile(`/proc/${pid}/stat`, "utf8");
-    return `[${stat.slice(stat.indexOf("(") + 1, stat.lastIndexOf(")"))}]`;
+    return stat.slice(stat.indexOf("(") + 1, stat.lastIndexOf(")"));
   } catch {
     return "";
   }
@@ -104,12 +105,13 @@ async function procCommand(pid: number): Promise<string> {
 
 /** The live processes of group `pgid` from `ps`, for platforms without /proc. */
 export async function psGroupMembers(pgid: number): Promise<ProcessGroupMember[]> {
-  const { stdout } = await promisify(execFile)("ps", ["-A", "-o", "pid=,pgid=,stat=,args="]);
+  const { stdout } = await promisify(execFile)("ps", ["-A", "-o", "pid=,pgid=,stat=,comm="]);
   const members: ProcessGroupMember[] = [];
   for (const line of stdout.split("\n")) {
     const match = /^\s*(\d+)\s+(\d+)\s+(\S+)\s*(.*)$/.exec(line);
     if (match == null || Number(match[2]) !== pgid || match[3].startsWith("Z")) continue;
-    members.push({ pid: Number(match[1]), command: match[4] });
+    // macOS ps gives comm as the executable's path.
+    members.push({ pid: Number(match[1]), name: path.basename(match[4]) });
   }
   return members.sort((a, b) => a.pid - b.pid);
 }
@@ -127,7 +129,7 @@ export async function listProcessGroupMembers(
     }
     const pids = await procGroupPids(pgid);
     const listed = await Promise.all(
-      pids.slice(0, limit).map(async (pid) => ({ pid, command: await procCommand(pid) }))
+      pids.slice(0, limit).map(async (pid) => ({ pid, name: await procName(pid) }))
     );
     return { listed, total: pids.length };
   } catch {

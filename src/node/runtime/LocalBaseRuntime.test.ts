@@ -568,7 +568,7 @@ describe.skipIf(process.platform === "win32")("LocalBaseRuntime.exec keepProcess
     expect(group.pgid).toBe(stream.localProcess!.pid);
     expect(groupAlive(group.pgid)).toBe(true);
     expect(group.isDrained()).toBe(false);
-    expect((await group.members(5)).listed.map((member) => member.command)).toEqual(["sleep 0.5"]);
+    expect((await group.members(5)).listed.map((member) => member.name)).toEqual(["sleep"]);
     await group.drained;
     expect(group.isDrained()).toBe(true);
     expect(groupAlive(group.pgid)).toBe(false);

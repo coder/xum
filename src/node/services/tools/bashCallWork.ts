@@ -1,4 +1,3 @@
-import * as path from "node:path";
 import type { ExecProcessGroup, ExecStream } from "@/node/runtime/Runtime";
 import { raceWithAbortAndTimeout } from "@/node/utils/concurrency/withTimeout";
 import type { HostClock } from "@/node/utils/hostClock";
@@ -10,9 +9,8 @@ import type { HostClock } from "@/node/utils/hostClock";
  * group, needs a few ms.
  */
 export const SHELL_EXIT_GRACE_MS = 250;
-/** How many of the processes a call left running its result lists, and the length of each. */
+/** How many of the processes a call left running its result lists, by PID and program name. */
 const SURVIVORS_LISTED = 5;
-const SURVIVOR_COMMAND_CHARS = 100;
 
 /**
  * The work of a foreground bash call: its shell, and for a bash-only call what the shell left
@@ -96,18 +94,7 @@ export class BashCallWork {
     }
     const exitCode = await this.stream.exitCode;
     const { listed, total } = await this.group.members(SURVIVORS_LISTED);
-    const lines = listed.map(({ pid, command }) => {
-      // One line each: a subshell's command line is its parent's, the call's whole script.
-      // An absolute path names its file only: a `xum tool` child's node binary and CLI bundle
-      // paths would otherwise fill the line before its arguments.
-      const line = command
-        .split(/\s+/)
-        .map((word) => (word.startsWith("/") ? path.posix.basename(word) : word))
-        .join(" ");
-      return line.length > SURVIVOR_COMMAND_CHARS
-        ? `  ${pid} ${line.slice(0, SURVIVOR_COMMAND_CHARS)}…`
-        : `  ${pid} ${line}`;
-    });
+    const lines = listed.map(({ pid, name }) => `  ${pid} ${name}`);
     if (total > listed.length) lines.push(`  and ${total - listed.length} more`);
     return [
       `Script exited with code ${exitCode}. What it started keeps running, as background process ID: ${processId}`,

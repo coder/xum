@@ -69,11 +69,7 @@ describe.skipIf(process.platform === "win32")("process groups", () => {
       expect(members.total).toBe(3);
       expect(members.listed).toHaveLength(2);
       const all = await listProcessGroupMembers(pgid, 10);
-      expect(all.listed.map((member) => member.command).sort()).toEqual([
-        "bash -c echo ready; sleep 5 & sleep 5 & wait",
-        "sleep 5",
-        "sleep 5",
-      ]);
+      expect(all.listed.map((member) => member.name).sort()).toEqual(["bash", "sleep", "sleep"]);
       // The `ps` listing (platforms without /proc) finds the same processes.
       expect(await psGroupMembers(pgid)).toEqual([...all.listed]);
 

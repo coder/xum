@@ -3547,7 +3547,7 @@ describe.skipIf(process.platform === "win32")("bash-only calls", () => {
       if (result.pid == null) throw new Error("Expected a pid");
       expect(processGroupAlive(result.pid)).toBe(true);
       // The result names what kept running.
-      expect(result.output).toContain("sleep 1.5");
+      expect(result.output).toMatch(/^ {2}\d+ sleep$/m);
       const processId = result.backgroundProcessId;
       expect((await env.manager.getProcess(processId))?.status).toBe("running");
       await waitUntil(() => exitWakeTerminal(env, processId) != null);
@@ -3566,22 +3566,22 @@ describe.skipIf(process.platform === "win32")("bash-only calls", () => {
         await env.run(bashOnlyView("for i in 1 2 3 4 5 6 7; do sleep 30 & done", 60_000))
       );
 
-      expect(result.output.split("sleep 30").length - 1).toBe(5);
+      expect(result.output.match(/^ {2}\d+ sleep$/gm)).toHaveLength(5);
     }, 15000);
 
-    it("names a process started by an absolute path by its file and arguments", async () => {
-      await using env = setup("test-bash-only-survivor-path");
-      const longDir = path.join(env.config.cwd, "a".repeat(120));
-      fs.mkdirSync(longDir);
-      const longSleep = path.join(longDir, "sleep-tool");
-      fs.writeFileSync(longSleep, 'sleep "$1"\n', { mode: 0o755 });
+    // The shell expands variables, such as a project secret, into a process's arguments.
+    it("names what keeps running by program only, never by its arguments", async () => {
+      await using env = setup("test-bash-only-survivor-args");
+      const tool = path.join(env.config.cwd, "sleep-tool");
+      fs.writeFileSync(tool, 'sleep "$1"\n');
+      const secret = "tok-SECRET-123";
 
       const result = expectBackground(
-        await env.run(bashOnlyView(`/bin/sh ${shellQuote(longSleep)} 30 --marker-arg &`, 60_000))
+        await env.run(bashOnlyView(`TOKEN=${secret}; sh ${shellQuote(tool)} 30 "$TOKEN" &`, 60_000))
       );
 
-      // The 120-character folder would push the arguments past the line's cut.
-      expect(result.output).toContain("--marker-arg");
+      expect(result.output).toMatch(/^ {2}\d+ sh$/m);
+      expect(result.output).not.toContain(secret);
     }, 15000);
 
     it("writes what it prints later to the record's log", async () => {
