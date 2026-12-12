@@ -263,6 +263,30 @@ describe("a bash-only result and the xum tool calls it made", () => {
     expect(await printed("kept.txt")).toMatch(/^a snapshot\n\[image\/png saved to \S+\]\n$/);
   });
 
+  // The call's result went to the model when its shell exited, so the image of a call that a
+  // process left running (`&`) makes later stays in the file the CLI saves. The line naming it
+  // goes to the process's log, which the exit wake tells the model to read.
+  it("a call from a process the script left running keeps its media in the file it saves", async () => {
+    const { dir, config } = setup({ bridge: true, tools });
+    const script = [
+      `cd ${dir}`,
+      "(while [ ! -f go ]; do sleep 0.05; done; xum tool viz_snapshot; echo $? > late-code) &",
+    ].join("\n");
+
+    const result = (await createBashTool(config).execute!(
+      bashOnly(script),
+      mockToolCallOptions
+    )) as BashToolResult & { attachments?: unknown; log_path?: string };
+
+    expect(result.success && "backgroundProcessId" in result).toBe(true);
+    expect(result.attachments).toBeUndefined();
+    await fs.writeFile(path.join(dir, "go"), "");
+    expect(await waitForLine(path.join(dir, "late-code"))).toBe("0");
+    expect(await fs.readFile(result.log_path ?? "", "utf8")).toMatch(
+      /^a snapshot\n\[image\/png saved to \S+\]\n$/m
+    );
+  });
+
   it("a call moved to the background keeps what ended before the move; a later attach_file fails", async () => {
     const { dir, config } = setup({ bridge: true, tools });
     const attached = path.join(dir, "attached");
