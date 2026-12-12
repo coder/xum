@@ -1,0 +1,356 @@
+// A bash-only parent waits for its children inside `xum tool` calls, and each call's exit wake
+// carries what the child said. What else reaches such a parent must be the only way it learns a
+// result (the bridged call is gone, or the child speaks on its own), and its text may name only
+// tools the parent's bash-only turn has.
+import { afterEach, beforeEach, describe, expect, mock, test } from "bun:test";
+import assert from "node:assert";
+import * as path from "path";
+import { BACKGROUND_WORK_WAKE_OPENINGS } from "@/common/utils/machineTurnPrompts";
+import { createMuxMessage } from "@/common/types/message";
+import { Ok, type Result } from "@/common/types/result";
+import { parseSubagentReportEnvelope } from "@/common/utils/subagentReportEnvelope";
+import { toolMention } from "@/common/utils/tools/toolMention";
+import type { HistoryService } from "@/node/services/historyService";
+import type { TaskService } from "@/node/services/taskService";
+import {
+  collectFullHistory,
+  createTaskServiceHarness,
+  createTaskServiceTestRoot,
+  flushTerminalAttentionDrains,
+  removeTaskServiceTestRoot,
+} from "@/node/services/taskService.shared.testHarness";
+import {
+  createAIServiceMocks,
+  createTestConfig,
+  createWorkspaceServiceMocks,
+  findWorkspaceInConfig,
+  makeWorkspaceTurnCreateMock,
+  projectWorkspace,
+  saveLocalParentWorkspace,
+  saveWorkspaces,
+  streamEnd,
+  stubStableIds,
+  testTaskSettings,
+  workspaceTurnManagerFor,
+  workspaceTurnMuxMetadata,
+  workspaceTurnSnapshot,
+  workspaceTurnStreamEndEvent,
+} from "@/node/services/taskService.testHarness";
+import type { WorkspaceHost } from "@/node/services/taskWorkspaceSeam";
+
+const PARENT = "parent-bash-only";
+const CHILD = "child-bash-only";
+const FINAL_REPORT = "Verdict: PASS. Watching the deploy log in the background.";
+const NOTHING_NEW = "The deploy log monitor exited. Nothing changed: my verdict stands.";
+const LATE_RESULT = "The deploy log monitor matched: build 42 failed after all.";
+const MONITOR_WAKE = "A background bash monitor matched output.";
+/** The tools a bash-only turn lacks (the bridge serves none of them). */
+const TOOLS_BASH_ONLY_LACKS = /\b(?:task_await|task_stop|bash_output|workflow_resume)\b/;
+
+let rootDir: string;
+beforeEach(async () => {
+  rootDir = await createTaskServiceTestRoot();
+});
+afterEach(async () => {
+  await removeTaskServiceTestRoot(rootDir);
+});
+
+/** A workspace whose turns run bash-only: its assistant rows say so, as a real turn writes them. */
+async function markRanBashOnly(historyService: HistoryService, workspaceId: string) {
+  const appended = await historyService.appendToHistory(
+    workspaceId,
+    createMuxMessage(`assistant-${workspaceId}-bash-only`, "assistant", "Started the work.", {
+      timestamp: 1_000,
+      toolMode: "bashOnly",
+    })
+  );
+  assert(appended.success, "the bash-only row must persist");
+}
+
+type SendArgs = Parameters<WorkspaceHost["sendMessage"]>;
+
+async function setUp(options: { parentBashOnly: boolean; parentBusy?: boolean }) {
+  const config = await createTestConfig(rootDir);
+  const projectPath = path.join(rootDir, "repo");
+  await saveWorkspaces(
+    config,
+    projectPath,
+    [
+      // Local, so agent_report's parent-checkout check passes without a git repository.
+      projectWorkspace(projectPath, "parent", PARENT, { runtimeConfig: { type: "local" } }),
+      projectWorkspace(projectPath, "child", CHILD, {
+        runtimeConfig: { type: "local" },
+        parentWorkspaceId: PARENT,
+        agentId: "explore",
+        agentType: "explore",
+        taskStatus: "running",
+        title: "Deploy Watcher",
+      }),
+    ],
+    testTaskSettings()
+  );
+  // A busy parent queues what it is sent: nothing is accepted until its turn ends.
+  const sendMessage = mock(async (...args: SendArgs) => {
+    if (options.parentBusy !== true || args[0] !== PARENT) await args[3]?.onAccepted?.();
+    return Ok(undefined);
+  });
+  const removeQueuedMessagesByDedupeKeyPrefix = mock(
+    (_workspaceId: string, _prefix: string): Result<number> => Ok(0)
+  );
+  const { workspaceService, resumeStream } = createWorkspaceServiceMocks({
+    sendMessage,
+    removeQueuedMessagesByDedupeKeyPrefix,
+  });
+  const { historyService, taskService } = createTaskServiceHarness(config, { workspaceService });
+  if (options.parentBashOnly) {
+    await markRanBashOnly(historyService, PARENT);
+    await markRanBashOnly(historyService, CHILD);
+  }
+  return {
+    config,
+    historyService,
+    sendMessage,
+    resumeStream,
+    removeQueuedMessagesByDedupeKeyPrefix,
+    taskService,
+  };
+}
+
+/** A child turn that ends with plain text reports that text (a continuation's turn included). */
+async function endChildTurn(
+  taskService: TaskService,
+  messageId: string,
+  text: string,
+  continuation?: { handleId: string; turnId: string }
+): Promise<void> {
+  await streamEnd(taskService, {
+    type: "stream-end",
+    workspaceId: CHILD,
+    messageId,
+    metadata: {
+      model: "anthropic:claude-sonnet-4-6",
+      finishReason: "stop",
+      ...(continuation != null
+        ? {
+            muxMetadata: workspaceTurnMuxMetadata(
+              PARENT,
+              continuation.handleId,
+              continuation.turnId
+            ),
+          }
+        : {}),
+    },
+    parts: [{ type: "text", text }],
+  });
+  await flushTerminalAttentionDrains(taskService);
+}
+
+/** The child's own monitor fires after its final report and reawakens it; returns its prompt. */
+async function wakeChildFromItsMonitor(
+  config: Awaited<ReturnType<typeof createTestConfig>>,
+  taskService: TaskService
+): Promise<{ handleId: string; turnId: string; prompt: string }> {
+  const wakeSend = mock(async (...args: SendArgs) => {
+    await args[3]?.onAccepted?.();
+    return Ok(undefined);
+  });
+  const woken = await taskService.reactivateInactiveAgentTaskFromBashMonitorWake(
+    CHILD,
+    MONITOR_WAKE,
+    wakeSend
+  );
+  expect(woken).toEqual(Ok(undefined));
+  const handleId = findWorkspaceInConfig(config, CHILD)?.taskExecutionId;
+  assert(handleId != null, "the monitor wake must start a continuation");
+  const record = await workspaceTurnSnapshot(taskService, PARENT, handleId);
+  assert(record != null, "the continuation's handle must exist");
+  const prompt = wakeSend.mock.calls[0]?.[1];
+  assert(typeof prompt === "string", "the wake must reach the child");
+  return { handleId, turnId: record.turnId, prompt };
+}
+
+async function childReportsInParentHistory(historyService: HistoryService) {
+  const history = await collectFullHistory(historyService, PARENT);
+  return history.flatMap((message) => {
+    if (message.role !== "user" || message.metadata?.synthetic !== true) return [];
+    const text = message.parts
+      .flatMap((part) => (part.type === "text" ? [part.text] : []))
+      .join("\n");
+    const report = parseSubagentReportEnvelope(text);
+    return report?.taskId === CHILD ? [report] : [];
+  });
+}
+
+function sendsTo(sendMessage: ReturnType<typeof mock<(...args: SendArgs) => unknown>>) {
+  return sendMessage.mock.calls.filter(([workspaceId]) => workspaceId === PARENT);
+}
+
+describe("TaskService delivery to a bash-only parent", () => {
+  test("a late turn that ends without agent_report does not reach a bash-only parent", async () => {
+    const { config, historyService, sendMessage, resumeStream, taskService } = await setUp({
+      parentBashOnly: true,
+    });
+    await endChildTurn(taskService, "child-final", FINAL_REPORT);
+    const sendsAfterReport = sendsTo(sendMessage).length;
+    const resumesAfterReport = resumeStream.mock.calls.length;
+
+    const late = await wakeChildFromItsMonitor(config, taskService);
+    await endChildTurn(taskService, "child-late", NOTHING_NEW, late);
+
+    const reports = await childReportsInParentHistory(historyService);
+    expect(reports.map((report) => report.reportMarkdown)).toEqual([FINAL_REPORT]);
+    // No wake of any kind: no message, no resume.
+    expect(sendsTo(sendMessage)).toHaveLength(sendsAfterReport);
+    expect(resumeStream.mock.calls).toHaveLength(resumesAfterReport);
+  });
+
+  test("the late turn's prompt tells a bash-only parent's child to send news with agent_report", async () => {
+    const { config, taskService } = await setUp({ parentBashOnly: true });
+    await endChildTurn(taskService, "child-final", FINAL_REPORT);
+
+    const late = await wakeChildFromItsMonitor(config, taskService);
+
+    expect(late.prompt.startsWith(MONITOR_WAKE)).toBe(true);
+    expect(late.prompt).toContain(toolMention("agent_report", true));
+  });
+
+  test("a flat parent's child gets its monitor wake unchanged", async () => {
+    const { config, taskService } = await setUp({ parentBashOnly: false });
+    await endChildTurn(taskService, "child-final", FINAL_REPORT);
+
+    const late = await wakeChildFromItsMonitor(config, taskService);
+
+    expect(late.prompt).toBe(MONITOR_WAKE);
+  });
+
+  test("a late agent_report reaches a busy bash-only parent as one message that outlives the turn", async () => {
+    const { config, sendMessage, removeQueuedMessagesByDedupeKeyPrefix, taskService } =
+      await setUp({ parentBashOnly: true, parentBusy: true });
+    await endChildTurn(taskService, "child-final", FINAL_REPORT);
+    const sendsAfterReport = sendsTo(sendMessage).length;
+
+    const late = await wakeChildFromItsMonitor(config, taskService);
+    await taskService.reportAgentProgress(CHILD, "late-result-call", {
+      reportMarkdown: LATE_RESULT,
+    });
+    await endChildTurn(taskService, "child-late", "Sent the new result with agent_report.", late);
+
+    const lateSends = sendsTo(sendMessage).slice(sendsAfterReport);
+    expect(lateSends).toHaveLength(1);
+    const [, content, , internal] = lateSends[0];
+    expect(parseSubagentReportEnvelope(content)).toMatchObject({
+      taskId: CHILD,
+      reportMarkdown: LATE_RESULT,
+      lateAfter: expect.any(String),
+    });
+    // The parent's queue still holds it once the late turn has ended: the turn's end neither
+    // removes it from the queue nor makes its admission refuse it.
+    const key = internal?.queueDedupeKey;
+    assert(typeof key === "string", "the update must be keyed in the parent's queue");
+    const removedIt = removeQueuedMessagesByDedupeKeyPrefix.mock.calls.some(
+      ([workspaceId, prefix]) => workspaceId === PARENT && key.startsWith(prefix)
+    );
+    expect(removedIt).toBe(false);
+    expect(internal?.admissionStale?.()).toBe(false);
+  });
+
+  test("a bash-only parent's guidance into the late turn gets the turn's reply", async () => {
+    const { config, historyService, taskService } = await setUp({ parentBashOnly: true });
+    await endChildTurn(taskService, "child-final", FINAL_REPORT);
+
+    const late = await wakeChildFromItsMonitor(config, taskService);
+    const sent = await taskService.sendMessageToDescendantAgentTask(
+      PARENT,
+      CHILD,
+      "Which build did you watch?",
+      "tool-end"
+    );
+    assert(sent.success, "the parent's guidance must reach the child");
+    await endChildTurn(taskService, "child-reply", LATE_RESULT, late);
+
+    const reports = await childReportsInParentHistory(historyService);
+    expect(reports.map((report) => report.reportMarkdown)).toEqual([FINAL_REPORT, LATE_RESULT]);
+    expect(reports[1]).not.toHaveProperty("lateAfter");
+  });
+
+  test("a busy bash-only parent's report wake names no tool its turn lacks", async () => {
+    const config = await createTestConfig(rootDir);
+    const projectPath = path.join(rootDir, "repo");
+    await saveWorkspaces(
+      config,
+      projectPath,
+      [
+        projectWorkspace(projectPath, "parent", PARENT),
+        projectWorkspace(projectPath, "child", CHILD, {
+          parentWorkspaceId: PARENT,
+          agentType: "explore",
+          taskStatus: "running",
+        }),
+      ],
+      testTaskSettings()
+    );
+    // No bridged call waits for the child (its call was killed), and the parent is mid-turn.
+    const { aiService } = createAIServiceMocks(config, {
+      isStreaming: mock((workspaceId: string) => workspaceId === PARENT),
+    });
+    const liveTurn = Symbol("parent-turn");
+    const { workspaceService, sendMessage } = createWorkspaceServiceMocks({
+      getActiveTurnGeneration: mock(() => liveTurn),
+    });
+    const { historyService, taskService } = createTaskServiceHarness(config, {
+      aiService,
+      workspaceService,
+    });
+    await markRanBashOnly(historyService, PARENT);
+
+    await endChildTurn(taskService, "child-final", FINAL_REPORT);
+
+    const wakes = sendsTo(sendMessage);
+    expect(wakes).toHaveLength(1);
+    const text = String(wakes[0]?.[1]);
+    expect(text.startsWith(BACKGROUND_WORK_WAKE_OPENINGS.subagentsCompleted)).toBe(true);
+    expect(text).not.toMatch(TOOLS_BASH_ONLY_LACKS);
+  });
+
+  test("a workspace turn's wake to a bash-only owner carries its output and names no tool it lacks", async () => {
+    const config = await createTestConfig(rootDir);
+    stubStableIds(config, ["handle", "turn"]);
+    const { parentId, projectPath } = await saveLocalParentWorkspace(config, rootDir);
+    const sendMessage = mock(async (...args: SendArgs) => {
+      await args[3]?.onAccepted?.();
+      return Ok(undefined);
+    });
+    const { workspaceService } = createWorkspaceServiceMocks({
+      create: makeWorkspaceTurnCreateMock(config, projectPath),
+      sendMessage,
+    });
+    const { historyService, taskService } = createTaskServiceHarness(config, { workspaceService });
+    await markRanBashOnly(historyService, parentId);
+    // No bridged call waits for the turn any more (a restart lost it).
+    const created = await workspaceTurnManagerFor(taskService).createWorkspaceTurn({
+      ownerWorkspaceId: parentId,
+      prompt: "Summarize",
+      title: "Workspace turn",
+      attentionPolicy: "notify_on_terminal",
+      workspace: { mode: "new" },
+    });
+    assert(created.success, "the workspace turn must start");
+
+    await streamEnd(
+      taskService,
+      workspaceTurnStreamEndEvent(parentId, "msg_final", "Final review report")
+    );
+    await flushTerminalAttentionDrains(taskService);
+
+    const wakes = sendMessage.mock.calls.filter(
+      ([workspaceId, content]) =>
+        workspaceId === parentId &&
+        content.startsWith(BACKGROUND_WORK_WAKE_OPENINGS.workspaceTurnsTerminal)
+    );
+    expect(wakes).toHaveLength(1);
+    const text = String(wakes[0]?.[1]);
+    expect(text).toContain(created.data.taskId);
+    expect(text).toContain("Final review report");
+    expect(text).not.toMatch(TOOLS_BASH_ONLY_LACKS);
+  });
+});
