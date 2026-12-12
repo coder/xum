@@ -3590,6 +3590,18 @@ function owesTaskReport(workspace: WorkspaceConfigEntry | undefined): boolean {
   return workspace?.taskStatus === "running" || workspace?.taskStatus === "awaiting_report";
 }
 
+/**
+ * Whether a hold may still act for its child: the row owes a report for the attempt whose turn
+ * it holds. A successor another backend admitted owns the row, so the hold neither nudges it nor
+ * publishes for it.
+ */
+function holdOwesReport(
+  workspace: WorkspaceConfigEntry | undefined,
+  hold: OwnProcessHold
+): boolean {
+  return owesTaskReport(workspace) && !rowSupersedes(workspace, hold.heldTurn.streamAttemptId);
+}
+
 function describeEndedProcesses(processes: readonly RunningExitWakeProcess[]): string {
   return processes
     .map((process) => `Process: ${process.processId}\nLog: ${process.logPath}`)
@@ -21195,7 +21207,10 @@ export class TaskService implements AgentTaskIntegration {
     workspace: WorkspaceConfigEntry | undefined,
     cause: "cap" | "ended"
   ): "wait" | "resume" | "release" | "drop" {
-    if (!owesTaskReport(workspace) || this.getWorkspaceStopEpoch(workspaceId) !== hold.stopEpoch) {
+    if (
+      !holdOwesReport(workspace, hold) ||
+      this.getWorkspaceStopEpoch(workspaceId) !== hold.stopEpoch
+    ) {
       return "drop";
     }
     if (this.isTaskTurnBusy(workspaceId)) return "wait";
@@ -21237,7 +21252,9 @@ export class TaskService implements AgentTaskIntegration {
    * Starts Xum's turn in a waiting held child: the hold's next nudge while its jobs still run,
    * else the resume that names the jobs that ended. The hold is then `resuming`: the turn's end
    * decides again (closeOwnProcessHoldAtStreamEnd), and a send that is refused releases the
-   * report the child already wrote. Called under the child's event lock.
+   * report the child already wrote. The send is bound to the held turn's attempt: left to the
+   * handoff, it would bind to whichever attempt holds the row then. Called under the child's
+   * event lock.
    */
   private async startHeldChildTurn(
     workspaceId: string,
@@ -21249,6 +21266,20 @@ export class TaskService implements AgentTaskIntegration {
       this.workspaceService.listRunningExitWakeProcesses(workspaceId),
       nodeClock.nowMs()
     );
+    const expectedAttemptId = hold.heldTurn.streamAttemptId;
+    const admission = this.admitTaskWorkspaceTurn(workspaceId, {
+      acceptanceOrigin: "automatic",
+      ...(expectedAttemptId != null ? { expectedAttemptId } : {}),
+    });
+    if (admission.kind === "refused") {
+      log.info("Xum's turn in a held child was refused admission; releasing its report", {
+        workspaceId,
+        error: admission.message,
+      });
+      return await this.releaseHeldReport(workspaceId);
+    }
+    // A row from before attempt ids takes no token, as every send into it does.
+    const token = admission.kind === "admitted" ? admission.token : undefined;
     hold.cancelTimer();
     this.ownProcessHolds.set(workspaceId, {
       phase: "resuming",
@@ -21264,6 +21295,9 @@ export class TaskService implements AgentTaskIntegration {
         synthetic: true,
         agentInitiated: true,
         taskTurnKind: "recovery",
+        ...(token != null
+          ? { turnAdmission: token, admissionStale: () => token.admissionStale() }
+          : {}),
       }
     );
     if (sent.success) return;
@@ -21285,7 +21319,7 @@ export class TaskService implements AgentTaskIntegration {
     const hold = this.ownProcessHolds.get(workspaceId);
     this.endOwnProcessHold(workspaceId);
     const workspace = findWorkspaceEntry(this.config.loadConfigOrDefault(), workspaceId)?.workspace;
-    if (hold == null || !owesTaskReport(workspace)) return;
+    if (hold == null || !holdOwesReport(workspace, hold)) return;
     await this.publishOrHandOffChild(
       withStillRunningNote(
         hold.heldTurn,

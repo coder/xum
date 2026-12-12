@@ -74,6 +74,8 @@ async function setUp(
     retired?: RetiredExitWake[];
     /** The child row's attempt; none by default (a row from before attempt ids). */
     attemptId?: string;
+    /** Runs inside each send to the child, before it returns, as WorkspaceService's gates do. */
+    onChildSend?: (internal: Parameters<WorkspaceHost["sendMessage"]>[3]) => Promise<void>;
   } = {}
 ) {
   const config = await createTestConfig(rootDir);
@@ -102,6 +104,7 @@ async function setUp(
     if (archived && args[0] === CHILD) {
       return Err({ type: "unknown" as const, raw: "Workspace is archived." });
     }
+    if (args[0] === CHILD) await options.onChildSend?.(args[3]);
     await args[3]?.onAccepted?.();
     return Ok(undefined);
   });
@@ -367,20 +370,29 @@ describe("TaskService: a sub-agent's own background processes hold its report", 
       await advance(BASH_ONLY_REPORT_HOLD_MS, ctx.settle);
       expect(ctx.nudges()).toHaveLength(0);
       expect(await reportsInParent(ctx.historyService)).toEqual([]);
+      // No release ran either: a publish would first end the wakes of the child's jobs.
+      expect(ctx.statusAtRetire).toEqual([]);
     });
 
     test("a nudge waiting to start goes stale once another backend reactivates the child", async () => {
-      const ctx = await setUp({ attemptId: "att_00000000000000c1" });
+      // WorkspaceService checks this probe at every gate before the turn starts.
+      const staleAtGates: Array<boolean | undefined> = [];
+      const another: { reactivate?: () => Promise<void> } = {};
+      const ctx = await setUp({
+        attemptId: "att_00000000000000c1",
+        onChildSend: async (internal) => {
+          staleAtGates.push(internal?.admissionStale?.());
+          await another.reactivate?.();
+          staleAtGates.push(internal?.admissionStale?.());
+        },
+      });
+      another.reactivate = () => ctx.reactivateElsewhere("att_00000000000000c2");
       ctx.running.push(job(Date.now()));
       await endChildTurn(ctx.taskService, "child-waiting", "Tests are running; waiting for them.");
+
       await advance(BASH_ONLY_REPORT_HOLD_MS, ctx.settle);
       expect(ctx.nudges()).toHaveLength(1);
-      // WorkspaceService checks this probe at every gate before the turn starts.
-      const admissionStale = ctx.nudges()[0][3]?.admissionStale;
-      expect(admissionStale?.()).toBe(false);
-
-      await ctx.reactivateElsewhere("att_00000000000000c2");
-      expect(admissionStale?.()).toBe(true);
+      expect(staleAtGates).toEqual([false, true]);
     });
 
     // A turn of the child's own that ends while a job runs holds a new report, so its nudges
