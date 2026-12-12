@@ -253,6 +253,7 @@ export interface WorkspaceState {
   activeWorkflowRunIds?: string[];
   activeWorkflowRunCount: number;
   activeBashMonitorCount: number;
+  activeBashExitWakeCount: number;
   lastAbortReason: StreamAbortReasonSnapshot | null;
   pendingStreamStartTime: number | null;
   // Model used for the pending send (used during "starting" phase)
@@ -314,6 +315,8 @@ export interface WorkspaceSidebarState {
   activeWorkflowRunIds?: string[];
   activeWorkflowRunCount: number;
   activeBashMonitorCount: number;
+  /** Bash-only background processes whose exit wakes the agent: the waiting dot only. */
+  activeBashExitWakeCount: number;
   terminalActiveCount: number;
   terminalSessionCount: number;
   goal?: GoalSnapshot | null;
@@ -327,6 +330,28 @@ type DerivedState = Record<string, number>;
 
 /** Stable empty held-input list, so an unchanged empty list keeps its identity across renders. */
 const NO_HELD_INPUTS: readonly HeldInput[] = [];
+
+type BashWakeCounts = Pick<
+  WorkspaceSidebarState,
+  "activeBashMonitorCount" | "activeBashExitWakeCount"
+>;
+
+/** The activity's bash wake counts; the backend leaves a zero count out of the snapshot. */
+function getActivityBashWakeCounts(
+  activity: WorkspaceActivitySnapshot | null | undefined
+): BashWakeCounts {
+  return {
+    activeBashMonitorCount: activity?.activeBashMonitorCount ?? 0,
+    activeBashExitWakeCount: activity?.activeBashExitWakeCount ?? 0,
+  };
+}
+
+function sameBashWakeCounts(a: BashWakeCounts, b: BashWakeCounts): boolean {
+  return (
+    a.activeBashMonitorCount === b.activeBashMonitorCount &&
+    a.activeBashExitWakeCount === b.activeBashExitWakeCount
+  );
+}
 
 /**
  * Per-attempt context for an onChat subscription. Carries the since-mode anchor the
@@ -3055,7 +3080,6 @@ export class WorkspaceStore {
       });
       const activeWorkflowRunIds = activity?.activeWorkflowRunIds ?? EMPTY_ACTIVE_WORKFLOW_RUN_IDS;
       const activeWorkflowRunCount = activity?.activeWorkflowRunCount ?? 0;
-      const activeBashMonitorCount = activity?.activeBashMonitorCount ?? 0;
       const goal = activity?.goal ?? null;
 
       return {
@@ -3086,7 +3110,7 @@ export class WorkspaceStore {
         agentStatus,
         activeWorkflowRunIds,
         activeWorkflowRunCount,
-        activeBashMonitorCount,
+        ...getActivityBashWakeCounts(activity),
         pendingStreamStartTime,
         pendingStreamModel: aggregator.getPendingStreamModel(),
         autoRetryStatus: transient.autoRetryStatus,
@@ -3195,7 +3219,7 @@ export class WorkspaceStore {
       cached.agentStatus === fullState.agentStatus &&
       cached.activeWorkflowRunIds === fullState.activeWorkflowRunIds &&
       cached.activeWorkflowRunCount === fullState.activeWorkflowRunCount &&
-      cached.activeBashMonitorCount === fullState.activeBashMonitorCount &&
+      sameBashWakeCounts(cached, fullState) &&
       cached.terminalActiveCount === terminalActiveCount &&
       cached.terminalSessionCount === terminalSessionCount &&
       cached.goal === fullState.goal
@@ -3221,6 +3245,7 @@ export class WorkspaceStore {
       activeWorkflowRunIds: fullState.activeWorkflowRunIds,
       activeWorkflowRunCount: fullState.activeWorkflowRunCount,
       activeBashMonitorCount: fullState.activeBashMonitorCount,
+      activeBashExitWakeCount: fullState.activeBashExitWakeCount,
       terminalActiveCount,
       terminalSessionCount,
       goal: fullState.goal,
@@ -4352,7 +4377,10 @@ export class WorkspaceStore {
       previous?.hasTodos !== snapshot?.hasTodos ||
       !areStringArraysEqual(previous?.activeWorkflowRunIds, snapshot?.activeWorkflowRunIds) ||
       (previous?.activeWorkflowRunCount ?? 0) !== (snapshot?.activeWorkflowRunCount ?? 0) ||
-      (previous?.activeBashMonitorCount ?? 0) !== (snapshot?.activeBashMonitorCount ?? 0) ||
+      !sameBashWakeCounts(
+        getActivityBashWakeCounts(previous),
+        getActivityBashWakeCounts(snapshot)
+      ) ||
       !areAgentStatusesEqual(previous?.displayStatus, snapshot?.displayStatus) ||
       !areAgentStatusesEqual(previous?.todoStatus, snapshot?.todoStatus) ||
       !areActivityGoalsEqual(previous?.goal, snapshot?.goal);

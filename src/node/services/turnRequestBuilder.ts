@@ -2559,7 +2559,11 @@ export class TurnRequestBuilder {
       sessionHistoryEnabled &&
       !experiments.continuousCompaction &&
       !isRlmModeEnabled(isExperimentEnabled);
-    const legacyModeForMetadata = getLegacyModeForAgentMetadata(effectiveAgentId, effectiveMode);
+    const legacyModeForMetadata = getLegacyModeForAgentMetadata(
+      effectiveAgentId,
+      effectiveMode,
+      latestUserMessage
+    );
     const memoryAccess: MemoryScopeAccess = resolveMemoryAccessPolicy({
       planLike: agentIsPlanLike,
       editingCapable: isExecLikeEditingCapableInResolvedChain(agentInheritanceChain),

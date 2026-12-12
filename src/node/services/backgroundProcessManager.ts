@@ -1231,18 +1231,32 @@ export class BackgroundProcessManager extends EventEmitter<BackgroundProcessMana
   /**
    * Count running background processes whose wake-on-match monitor is still armed.
    * Surfaced through workspace activity so the sidebar can show that a workspace is
-   * still waiting on a monitor even though no stream is active. Exit wakes do not count: every
-   * background process of a bash-only call has one, so the sidebar would show every one.
+   * still waiting on a monitor even though no stream is active. Exit wakes do not count (see
+   * getArmedExitWakeCount): every background process of a bash-only call has one, a dev server
+   * included, and this count also drives the chat's waiting barrier, keep-awake and cache
+   * keep-warm.
    */
   getActiveMonitorCount(workspaceId: string): number {
-    assert(workspaceId.length > 0, "getActiveMonitorCount requires a workspaceId");
+    return this.countArmedWakes(workspaceId, false);
+  }
+
+  /**
+   * Count running background processes whose bash-only exit wake is still armed. Only the
+   * sidebar's waiting dot reads it: Xum will wake the workspace when one exits.
+   */
+  getArmedExitWakeCount(workspaceId: string): number {
+    return this.countArmedWakes(workspaceId, true);
+  }
+
+  private countArmedWakes(workspaceId: string, exitWakes: boolean): number {
+    assert(workspaceId.length > 0, "countArmedWakes requires a workspaceId");
     let count = 0;
     for (const proc of this.processes.values()) {
       if (
         proc.workspaceId === workspaceId &&
         proc.status === "running" &&
         proc.monitor !== undefined &&
-        proc.monitor.armMetadata.exitWake == null &&
+        (proc.monitor.armMetadata.exitWake != null) === exitWakes &&
         !proc.monitor.stopped
       ) {
         count++;

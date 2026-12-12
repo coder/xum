@@ -6729,6 +6729,46 @@ describe("WorkspaceStore", () => {
       }
     });
 
+    it("publishes a bash-only exit wake count to the sidebar until activity clears it", () => {
+      const workspaceId = "exit-wake-count";
+      createAndAddWorkspace(store, workspaceId, { createdAt: new Date(0).toISOString() }, false);
+      const storeAccess = store as unknown as {
+        applyWorkspaceActivitySnapshot: (
+          workspaceId: string,
+          snapshot: WorkspaceActivitySnapshot | null
+        ) => void;
+      };
+      const idle: WorkspaceActivitySnapshot = {
+        recency: 1,
+        streaming: false,
+        lastModel: "claude-sonnet-4",
+        lastThinkingLevel: null,
+      };
+      storeAccess.applyWorkspaceActivitySnapshot(workspaceId, idle);
+
+      let updateCount = 0;
+      const unsubscribe = store.subscribeKey(workspaceId, () => {
+        updateCount += 1;
+      });
+      try {
+        storeAccess.applyWorkspaceActivitySnapshot(workspaceId, {
+          ...idle,
+          activeBashExitWakeCount: 1,
+        });
+        expect(updateCount).toBe(1);
+        expect(store.getWorkspaceSidebarState(workspaceId)).toMatchObject({
+          activeBashExitWakeCount: 1,
+          activeBashMonitorCount: 0,
+        });
+
+        storeAccess.applyWorkspaceActivitySnapshot(workspaceId, idle);
+        expect(updateCount).toBe(2);
+        expect(store.getWorkspaceSidebarState(workspaceId).activeBashExitWakeCount).toBe(0);
+      } finally {
+        unsubscribe();
+      }
+    });
+
     it("keeps activity snapshots authoritative for non-active stream state", async () => {
       const workspaceId = "activity-false-over-stale-aggregator";
       const activitySnapshot: WorkspaceActivitySnapshot = {

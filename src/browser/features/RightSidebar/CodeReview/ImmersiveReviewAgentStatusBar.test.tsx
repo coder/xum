@@ -64,6 +64,7 @@ function buildState(workspaceId: string, input: SeedInput): WorkspaceState {
     agentStatus: undefined,
     activeWorkflowRunCount: 0,
     activeBashMonitorCount: 0,
+    activeBashExitWakeCount: 0,
     lastAbortReason: null,
     pendingStreamStartTime: null,
     pendingStreamModel: null,

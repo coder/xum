@@ -55,6 +55,8 @@ Lints, type checks and tests enforce most repo rules: run them and follow their 
 
 {/* END @tanstack/oracles */}
 
+- Scope the gap check to the change. After a change to owned production code alone, run `make test-oracles ORACLE_GAPS_ARGS="--diff-base $(git merge-base origin/main HEAD)"` (it combines with `--only`): it judges only the mutants on lines changed since that commit, though its baseline still runs every oracle. After a change to an oracle file, or one that only deletes owned lines (git reports no changed line for it), run plain `make test-oracles`: a scoped run cannot see a mutant on an unchanged line that the change left unkilled. A PR that ran only the scoped run says so. CI runs no gap check: Test / Unit runs every oracle's laws (`make check-oracles`) only on a PR that changes code or build config.
+
 ## iOS App (ios/)
 
 - `ios/` is a native SwiftUI client of the same server: it calls the OpenAPI REST routes (`POST /api/<ns>/<proc>`, `ios/Xum/Kit/APIClient.swift`) and decodes their JSON by hand. Its settings, workspace and chat actions, composer controls and slash commands mirror the web UI; where the two disagree, the web behavior is the reference.

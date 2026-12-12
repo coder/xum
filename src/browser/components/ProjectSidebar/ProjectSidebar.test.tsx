@@ -631,6 +631,7 @@ function installProjectSidebarTestDoubles() {
     agentStatus: undefined,
     activeWorkflowRunCount: 0,
     activeBashMonitorCount: 0,
+    activeBashExitWakeCount: 0,
     terminalActiveCount: 0,
     terminalSessionCount: 0,
   }));

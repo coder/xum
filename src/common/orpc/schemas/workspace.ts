@@ -480,6 +480,16 @@ export const WorkspaceActivitySnapshotSchema = z.object({
         "Number of running background bash processes with an armed wake-on-match monitor. " +
         "Signals the workspace is still waiting to be woken even though no stream is active.",
     }),
+  activeBashExitWakeCount: z
+    .number()
+    .int()
+    .nonnegative()
+    .optional()
+    .meta({
+      description:
+        "Number of running bash-only background processes whose exit will wake the workspace. " +
+        "Counted apart from activeBashMonitorCount: only the sidebar's waiting dot reads it.",
+    }),
   goal: GoalSnapshotSchema.nullable().optional().meta({
     description: "Current workspace goal snapshot for sidebar indicators and the Goal tab",
   }),

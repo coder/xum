@@ -8,7 +8,9 @@ import type { AttachFileToolResult } from "@/common/types/tools";
 import { MAX_ATTACH_FILE_SIZE_BYTES } from "@/node/utils/attachments/readAttachmentFromPath";
 import { toolMention } from "@/common/utils/tools/toolMention";
 import { LocalRuntime } from "@/node/runtime/LocalRuntime";
-import type { Runtime } from "@/node/runtime/Runtime";
+import { STAT_VIA_EXEC_COMMAND, statViaExec } from "@/node/runtime/execFileIO";
+import type { ExecOptions, Runtime } from "@/node/runtime/Runtime";
+import { shescape } from "@/node/runtime/streamUtils";
 import { createAttachFileTool } from "./attach_file";
 import { TestTempDir, createTestToolConfig } from "./testHelpers";
 
@@ -633,6 +635,50 @@ describe("attach_file and the workspace's scratch dir", () => {
     expect(error).toStartWith("Permission denied: /root/.xum/scratch/v.png");
     expect(error).toContain(path.join(env.scratch, "v.png"));
   });
+
+  // SSH, Docker and Coder runtimes stat with `stat(1)` over exec: the error says "No such file or
+  // directory" and carries ENOENT as its cause, with no "ENOENT" or "not found" in the message.
+  class ExecStatRuntime extends LocalRuntime {
+    override stat(filePath: string, abortSignal?: AbortSignal) {
+      return statViaExec(filePath, () =>
+        this.exec(`${STAT_VIA_EXEC_COMMAND} ${shescape.quote(filePath)}`, {
+          cwd: "/",
+          timeout: 10,
+          abortSignal,
+        })
+      );
+    }
+  }
+
+  it("names the scratch file to pass when an exec-backed runtime finds no file", async () => {
+    const env = await setup(["v.png"], { runtime: (cwd) => new ExecStatRuntime(cwd) });
+    using _root = env.root;
+    const asked = path.join(env.root.path, "elsewhere", "v.png");
+
+    const error = errorOf(await env.attach(asked));
+
+    expect(error).toStartWith(`File not found: ${asked}`);
+    expect(error).toContain(path.join(env.scratch, "v.png"));
+  });
+
+  it("answers a missing file soon when the scratch search hangs", async () => {
+    // A huge scratch tree on a slow remote disk: the search must not hold the call for long.
+    class HangingFindRuntime extends LocalRuntime {
+      override exec(command: string, options: ExecOptions) {
+        return super.exec(command.startsWith("find ") ? "sleep 30" : command, options);
+      }
+    }
+    const env = await setup(["v.png"], { runtime: (cwd) => new HangingFindRuntime(cwd) });
+    using _root = env.root;
+    const asked = path.join(env.root.path, "elsewhere", "v.png");
+
+    const started = Date.now();
+    const error = errorOf(await env.attach(asked));
+
+    expect(Date.now() - started).toBeLessThan(3_000);
+    expect(error).toStartWith(`File not found: ${asked}`);
+    expect(error).toContain(`$XUM_SCRATCH_DIR is ${env.scratch}`);
+  }, 10_000);
 
   it("names the scratch dir when it has no file of the missing name", async () => {
     const env = await setup(["sheet.jpg"]);

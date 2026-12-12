@@ -1,5 +1,8 @@
+import { InvalidArgumentError } from "commander";
 import {
   EXPERIMENT_IDS,
+  getExperimentPlatformRestrictionLabel,
+  isExperimentSupportedOnPlatform,
   PROMOTED_EXPERIMENT_IDS,
   type ExperimentId,
 } from "@/common/constants/experiments";
@@ -20,7 +23,8 @@ const HEADLESS_EXPERIMENT_IDS: readonly ExperimentId[] = [
 
 export function collectHeadlessExperiments(
   value: string,
-  previous: ExperimentId[]
+  previous: ExperimentId[],
+  platform: NodeJS.Platform = process.platform
 ): ExperimentId[] {
   const experimentId = value.trim().toLowerCase();
   if (PROMOTED_EXPERIMENT_IDS.has(experimentId)) {
@@ -28,8 +32,16 @@ export function collectHeadlessExperiments(
   }
   const id = HEADLESS_EXPERIMENT_IDS.find((candidate) => candidate === experimentId);
   if (id === undefined) {
-    throw new Error(
+    throw new InvalidArgumentError(
       `Unknown or unsupported experiment "${value}". Valid experiments: ${HEADLESS_EXPERIMENT_IDS.join(", ")}`
+    );
+  }
+  // ExperimentsService ignores an override the platform cannot run, so the run would go on
+  // without the experiment: refuse it here instead (bash-only on Windows, which has no bridge).
+  if (!isExperimentSupportedOnPlatform(id, platform)) {
+    const where = getExperimentPlatformRestrictionLabel(id);
+    throw new InvalidArgumentError(
+      `Experiment "${id}" is unavailable on this platform.${where != null ? ` ${where}.` : ""}`
     );
   }
   return previous.includes(id) ? previous : [...previous, id];
