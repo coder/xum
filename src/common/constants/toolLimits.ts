@@ -19,6 +19,10 @@ export const BASH_ONLY_REPORT_HOLD_MS = 10 * 60 * 1000;
 // report: it goes to the parent with a note of the jobs, so a job that never exits costs the
 // parent at most this many turns of the child and one more cap (TaskService.releaseHeldReport).
 export const BASH_ONLY_REPORT_HOLD_NUDGES = 6;
+// A child task's report holds in all: once its holds have lasted this long together, the next cap
+// releases the report as after the last nudge. Each turn of the child's own that ends while a job
+// runs starts a new hold at nudge 0, so without it a child could keep its parent waiting for good.
+export const BASH_ONLY_REPORT_HOLD_TASK_MAX_MS = 2 * 60 * 60 * 1000;
 
 // tmpfile policy limits (AI agent - conservative for LLM context)
 export const BASH_HARD_MAX_LINES = 300;

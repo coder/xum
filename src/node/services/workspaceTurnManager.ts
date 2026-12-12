@@ -489,6 +489,24 @@ export interface WorkspaceTurnWaitResult {
 
 type WorkspaceTurnMuxMetadata = Extract<MuxMessageMetadata, { type: "workspace-turn-task" }>;
 
+/** How a target's stream end settles its delegated turn (see finalizeWorkspaceTurnFromStreamEnd). */
+export interface WorkspaceTurnStreamEndOptions {
+  /**
+   * Runs when the stream end would complete the turn (`turn`): true holds the reply, and the turn
+   * stays open. The caller then defers the stream end it passed (markWorkspaceTurnStreamEndDeferred),
+   * so a later stream end of the turn decides again (TaskService holds a sub-agent's reply while
+   * its own background jobs run).
+   */
+  readonly holdCompletion?: (turn: WorkspaceTurnMuxMetadata) => boolean;
+  /**
+   * Runs as the stream end completes the turn, before the settlement: what it returns is appended
+   * to the turn's report (TaskService ends the target's exit wakes here and notes the owed ones).
+   */
+  readonly beforeCompletion?: () => string | undefined;
+  /** Settle a stream end that was deferred: a report hold's release of the reply it kept. */
+  readonly settleDeferred?: true;
+}
+
 interface WorkspaceTurnWaiter extends BackgroundableForegroundWaiter {
   handleId: string;
   resolve: (result: WorkspaceTurnWaitResult) => void;
@@ -5062,6 +5080,13 @@ export class WorkspaceTurnManager {
   private async hasActiveWorkspaceTurnDeferredBlockers(
     record: WorkspaceTurnTaskHandleRecord
   ): Promise<boolean> {
+    // A report hold keeps the reply while the target's own background jobs run (TaskService).
+    if (
+      this.taskHost.heldWorkspaceTurnCorrelation(record.workspaceId)?.taskHandleId ===
+      record.handleId
+    ) {
+      return true;
+    }
     if (
       this.taskHost.hasActiveDescendantAgentTasks(
         this.config.loadConfigOrDefault(),
@@ -5928,9 +5953,70 @@ export class WorkspaceTurnManager {
       : undefined;
   }
 
+  /** A stream end deferred before is skipped, unless the caller settles it now (settleDeferred). */
+  private skipsDeferredStreamEnd(
+    record: WorkspaceTurnTaskHandleRecord,
+    event: StreamEndEvent,
+    options: WorkspaceTurnStreamEndOptions
+  ): boolean {
+    return (
+      options.settleDeferred !== true &&
+      this.isDeferredWorkspaceTurnMessage(record, event.messageId)
+    );
+  }
+
+  /**
+   * A stream end that completes the turn: true when the caller holds the reply
+   * (WorkspaceTurnStreamEndOptions.holdCompletion), else the caller's note joins its report.
+   */
+  private holdsCompletion(
+    next: WorkspaceTurnTaskHandleRecord,
+    turn: WorkspaceTurnTaskCorrelation,
+    options: WorkspaceTurnStreamEndOptions
+  ): boolean {
+    if (next.status !== "completed") return false;
+    if (options.holdCompletion?.({ type: "workspace-turn-task", ...turn }) === true) return true;
+    next.reportMarkdown = `${next.reportMarkdown ?? ""}${options.beforeCompletion?.() ?? ""}`;
+    return false;
+  }
+
+  /**
+   * A same-owner follow-up continues on this workspace after this stream end: transfer
+   * disposable ownership to the successor handle, so the workspace is removed when the successor
+   * itself settles terminally. This covers the quiet supersede (evidence-classified cut) AND a
+   * natural completion with a follow-up queued in any dispatch mode — a turn-end follow-up never
+   * cuts (deliberately not supersede evidence) but still dispatches at this stream end and must
+   * not lose its workspace to this settlement's cleanup. When the transfer fails (successor
+   * missing, different workspace, or already terminal), the old record keeps disposable
+   * ownership and today's settlement cleanup runs rather than leaking the checkout.
+   */
+  private async transferDisposableWorkspaceAtStreamEnd(
+    record: WorkspaceTurnTaskHandleRecord,
+    next: WorkspaceTurnTaskHandleRecord,
+    event: StreamEndEvent,
+    supersedeEvidence: QueueCutSupersedeEvidence,
+    queueCutSnapshot: QueueCutAttributionSnapshot
+  ): Promise<boolean> {
+    if (!record.disposableWorkspace) return false;
+    const disposableSuccessorHandleId =
+      supersedeEvidence?.kind === "same_owner_follow_up"
+        ? supersedeEvidence.successorHandleId
+        : this.findSameOwnerFollowUpForDisposableTransfer(event, record, queueCutSnapshot);
+    if (disposableSuccessorHandleId == null) return false;
+    const transferred = await this.transferDisposableWorkspaceToSuccessor(
+      record,
+      disposableSuccessorHandleId
+    );
+    if (transferred) {
+      next.disposableWorkspace = false;
+    }
+    return transferred;
+  }
+
   async finalizeWorkspaceTurnFromStreamEnd(
     event: StreamEndEvent,
-    queueCutSnapshot: QueueCutAttributionSnapshot
+    queueCutSnapshot: QueueCutAttributionSnapshot,
+    options: WorkspaceTurnStreamEndOptions = {}
   ): Promise<boolean> {
     const metadata = this.getWorkspaceTurnMetadata(event);
     if (metadata == null) {
@@ -5957,7 +6043,7 @@ export class WorkspaceTurnManager {
       });
       return true;
     }
-    if (this.isDeferredWorkspaceTurnMessage(record, event.messageId)) {
+    if (this.skipsDeferredStreamEnd(record, event, options)) {
       return true;
     }
     // Check runtime state before history. A finishing successor commits history before it disappears.
@@ -6009,7 +6095,11 @@ export class WorkspaceTurnManager {
               successor
             );
             if (successorEvent != null) {
-              return this.finalizeWorkspaceTurnFromStreamEnd(successorEvent, queueCutSnapshot);
+              return this.finalizeWorkspaceTurnFromStreamEnd(
+                successorEvent,
+                queueCutSnapshot,
+                options
+              );
             }
             await this.markWorkspaceTurnStreamEndDeferred(event);
             return true;
@@ -6022,33 +6112,16 @@ export class WorkspaceTurnManager {
     const next = this.buildTerminalWorkspaceTurnRecordFromEvent(record, event, {
       supersedeEvidence,
     });
-    // A same-owner follow-up continues on this workspace after this stream
-    // end: transfer disposable ownership to the successor handle, so the
-    // workspace is removed when the successor itself settles terminally. This
-    // covers the quiet supersede (evidence-classified cut) AND a natural
-    // completion with a follow-up queued in any dispatch mode — a turn-end
-    // follow-up never cuts (deliberately not supersede evidence) but still
-    // dispatches at this stream end and must not lose its workspace to this
-    // settlement's cleanup. When the transfer fails (successor missing,
-    // different workspace, or already terminal), the old record keeps
-    // disposable ownership and today's settlement cleanup runs rather than
-    // leaking the checkout.
-    let disposableOwnershipTransferred = false;
-    if (record.disposableWorkspace) {
-      const disposableSuccessorHandleId =
-        supersedeEvidence?.kind === "same_owner_follow_up"
-          ? supersedeEvidence.successorHandleId
-          : this.findSameOwnerFollowUpForDisposableTransfer(event, record, queueCutSnapshot);
-      if (disposableSuccessorHandleId != null) {
-        disposableOwnershipTransferred = await this.transferDisposableWorkspaceToSuccessor(
-          record,
-          disposableSuccessorHandleId
-        );
-      }
-      if (disposableOwnershipTransferred) {
-        next.disposableWorkspace = false;
-      }
+    if (this.holdsCompletion(next, metadata, options)) {
+      return true;
     }
+    const disposableOwnershipTransferred = await this.transferDisposableWorkspaceAtStreamEnd(
+      record,
+      next,
+      event,
+      supersedeEvidence,
+      queueCutSnapshot
+    );
     await this.settleWorkspaceTurn({
       cause: { kind: "correlated-stream-end" },
       record,
@@ -6319,23 +6392,31 @@ export class WorkspaceTurnManager {
       : this.workspaceService.hasPendingQueuedOrPreparingTurn(workspaceId);
   }
 
-  async finalizeWorkspaceTurnFromStreamError(event: ErrorEvent): Promise<boolean> {
-    const record = await this.getActiveWorkspaceTurnRecordForWorkspace(event.workspaceId);
-    if (record == null) {
-      return false;
-    }
+  /**
+   * Whether the workspace's delegated turn goes on past this stream error: a recovery or retry of
+   * it is in flight. Otherwise the error settles the turn as failed.
+   */
+  async streamErrorRecovers(event: ErrorEvent): Promise<boolean> {
     // Explicit in-session recovery cases (aborted, context_exceeded) may
     // continue through queued/preparing turns; auto-retryable errors require a
     // pending auto-retry of the same turn.
     const explicitRecovery =
       event.errorType != null && WORKSPACE_TURN_RECOVERABLE_STREAM_ERRORS.has(event.errorType);
-    if (
+    return (
       event.errorType != null &&
       isWorkspaceTurnRecoverableStreamError(event.errorType) &&
-      (await this.hasRecoverableWorkspaceTurnRetryInFlight(record.workspaceId, event.messageId, {
+      (await this.hasRecoverableWorkspaceTurnRetryInFlight(event.workspaceId, event.messageId, {
         requireAutoRetry: !explicitRecovery,
       }))
-    ) {
+    );
+  }
+
+  async finalizeWorkspaceTurnFromStreamError(event: ErrorEvent): Promise<boolean> {
+    const record = await this.getActiveWorkspaceTurnRecordForWorkspace(event.workspaceId);
+    if (record == null) {
+      return false;
+    }
+    if (await this.streamErrorRecovers(event)) {
       return true;
     }
     const next: WorkspaceTurnTaskHandleRecord = {

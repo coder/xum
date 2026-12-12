@@ -3263,10 +3263,22 @@ export class WorkspaceService
       if (dispatch.cancelSignal.aborted) return "deferred";
       const sent = await this.sendBashMonitorWake(dispatch, dispatch.prompt, {
         ...gate.sendOptions,
-        muxMetadata: dispatch.muxMetadata,
+        muxMetadata: this.plainWakeMuxMetadata(dispatch),
       });
       return sent.outcome;
     });
+  }
+
+  /**
+   * A plain wake's row metadata. A sub-agent's report hold keeps its delegated turn open while its
+   * own jobs run, though history shows that turn closed (it ended with "stop"): the wake of one
+   * continues that turn, so the wake turn's end decides the reply.
+   */
+  private plainWakeMuxMetadata(
+    dispatch: BashMonitorWakeDispatch
+  ): BashMonitorWakeDispatch["muxMetadata"] {
+    const held = this.agentTaskIntegration?.heldWorkspaceTurnCorrelation(dispatch.ownerWorkspaceId);
+    return held != null ? { ...dispatch.muxMetadata, workspaceTurn: held } : dispatch.muxMetadata;
   }
 
   /** Idle/eligibility checks for a wake dispatch; runs under the owner's history lock. */

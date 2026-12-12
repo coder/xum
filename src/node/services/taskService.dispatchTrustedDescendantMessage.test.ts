@@ -505,6 +505,17 @@ describe("TaskService.dispatchTrustedDescendantMessage", () => {
     }
   });
 
+  // A reported child that an ancestor's send reawakens has new work, which gets a fresh report-hold
+  // budget (taskService.ownProcessHold.test.ts); a send to a stopped child continues its work.
+  test.each([
+    { name: "a reported child is new work", taskStatus: "reported", newWork: true },
+    { name: "a stopped child is not", taskStatus: "interrupted", newWork: undefined },
+  ] as const)("an ancestor's send that reawakens $name", async (c) => {
+    const s = await setup({ taskStatus: c.taskStatus });
+    expect(await s.send()).toBe(REACTIVATED);
+    expect(s.reactivations.map((params) => params.newWork)).toEqual([c.newWork]);
+  });
+
   test("live guidance is reserved under the desktop gate and sent under both task locks", async () => {
     // Missing status is a legacy running task: the reservation persists `running`.
     const s = await setup({ taskStatus: undefined });
@@ -554,6 +565,7 @@ describe("TaskService.dispatchTrustedDescendantMessage", () => {
         queueDispatchMode: "turn-end",
         preTurnMessages: [ROW],
         aiRefresh: { prepared },
+        newWork: true,
         stopFence: new Map([
           [CHILD, 1],
           [PARENT, 1],

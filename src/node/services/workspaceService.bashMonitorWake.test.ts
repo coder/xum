@@ -956,6 +956,34 @@ describe("WorkspaceService bash monitor wake reconciler wiring", () => {
     }
   });
 
+  // A sub-agent's report hold keeps its delegated turn open while its own jobs run (the turn ended
+  // with "stop", so history leaves it closed): a job's wake continues that turn, whose end decides.
+  test("a wake continues the delegated turn a report hold keeps open", async () => {
+    const h = await createActiveWakeHarness();
+    const held = { taskHandleId: "wst_held", ownerWorkspaceId: "parent", turnId: "turn" };
+    h.service.setAgentTaskIntegration(
+      makeAgentTaskIntegrationFake({
+        heldWorkspaceTurnCorrelation: (workspaceId) =>
+          workspaceId === h.workspaceId ? held : undefined,
+      })
+    );
+    try {
+      await h.session.sendMessage(
+        "delegated",
+        { model: h.model, agentId: "exec", muxMetadata: { type: "workspace-turn-task", ...held } },
+        { synthetic: true, agentInitiated: true }
+      );
+      await h.addAttention(10);
+      const next = new Promise<void>((resolve) => h.launched.once("start", resolve));
+      await h.complete();
+      await next;
+      expect(h.requests).toHaveLength(2);
+      expect(h.requests[1].muxMetadata).toEqual({ type: "workspace-turn-task", ...held });
+    } finally {
+      await h.finish();
+    }
+  });
+
   test("owed attention on an inactive sub-agent resumes it under the continuation the task integration opens", async () => {
     const h = await createActiveWakeHarness();
     const closed = {
