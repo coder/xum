@@ -247,14 +247,26 @@ function sendFailureResult(error: SendFailure, taskId: string) {
             : { status: "error" as const, taskId, error: error.message };
 }
 
+/** A flat turn waits for a descendant's answer with task_await; a bash-only turn has none. */
+function inputSchemaFor(config: ToolConfiguration) {
+  return config.bashVariant === "bashOnly"
+    ? BashOnlyTaskSendMessageToolArgsSchema
+    : TOOL_DEFINITIONS.task_send_message.schema;
+}
+
+/**
+ * A message is done once it is delivered: the send answers at once and the answer reaches the
+ * parent as its own wake. Only `xum tool task_send_message --wait` (bash-only) to the caller's own
+ * descendant blocks until that child's answer.
+ */
+function waitingBridgedCall(args: BashOnlyTaskSendMessageToolArgs, options: unknown) {
+  return args.wait === true ? bridgedCallOf(options) : undefined;
+}
+
 export const createTaskSendMessageTool: ToolFactory = (config: ToolConfiguration) => {
   return tool({
     description: TOOL_DEFINITIONS.task_send_message.description,
-    // A flat turn waits for a descendant's answer with task_await; a bash-only turn has none.
-    inputSchema:
-      config.bashVariant === "bashOnly"
-        ? BashOnlyTaskSendMessageToolArgsSchema
-        : TOOL_DEFINITIONS.task_send_message.schema,
+    inputSchema: inputSchemaFor(config),
     execute: async (args: BashOnlyTaskSendMessageToolArgs, options): Promise<unknown> => {
       const workspaceId = requireWorkspaceId(config, "task_send_message");
       const taskService = requireTaskService(config, "task_send_message");
@@ -267,10 +279,7 @@ export const createTaskSendMessageTool: ToolFactory = (config: ToolConfiguration
           args.message,
           args.queue_dispatch_mode ?? undefined
         );
-      // A message is done once it is delivered: the send answers at once, as here, and the answer
-      // reaches the parent as its own wake. Only `xum tool task_send_message --wait` (bash-only)
-      // to the caller's own descendant blocks until that child's answer.
-      const bridged = args.wait === true ? bridgedCallOf(options) : undefined;
+      const bridged = waitingBridgedCall(args, options);
       const sent: BridgedSend =
         bridged != null
           ? await sendBridged({
