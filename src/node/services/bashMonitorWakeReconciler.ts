@@ -701,10 +701,10 @@ export class BashMonitorWakeReconciler {
         ownerWorkspaceId,
         prompt: buildWakePrompt(dispatch.signals),
         muxMetadata: buildMetadata(dispatch.signals),
-        ...newestJobStart(dispatch.signals),
         cancelSignal: dispatch.controller.signal,
         onAccepted: async () => this.accept(ownerWorkspaceId, dispatch),
         onDeferred: async () => this.defer(ownerWorkspaceId, dispatch),
+        ...newestJobStart(dispatch.signals),
       });
       if (outcome === "deferred") await this.defer(ownerWorkspaceId, dispatch);
       else await this.settle(ownerWorkspaceId, dispatch);
