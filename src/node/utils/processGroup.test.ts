@@ -139,4 +139,31 @@ describe.skipIf(process.platform === "win32")("process groups", () => {
       }
     }
   );
+
+  it.skipIf(process.platform !== "linux")(
+    "a scan whose listing missed a live process does not drain the group",
+    async () => {
+      const { shell, firstLine } = await startGroup("echo $$; exec sleep 30");
+      const pgid = Number(firstLine);
+      const readdir = fsPromises.readdir;
+      let listings = 0;
+      // The first listing misses the group's process, as one taken just before a member forked
+      // a child and exited would.
+      const lists = spyOn(fsPromises, "readdir").mockImplementation((async (
+        dir: Parameters<typeof readdir>[0]
+      ) => {
+        const entries = await readdir(dir);
+        listings++;
+        return listings === 1 ? entries.filter((entry) => entry !== String(pgid)) : entries;
+      }) as unknown as typeof readdir);
+      try {
+        expect(await checkProcessGroup(pgid)?.hasLiveProcess()).toBe(true);
+        expect(listings).toBe(2);
+      } finally {
+        lists.mockRestore();
+        stopGroup(pgid);
+        shell.kill("SIGKILL");
+      }
+    }
+  );
 });

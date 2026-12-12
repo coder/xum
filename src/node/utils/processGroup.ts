@@ -160,7 +160,11 @@ export class ProcessGroupCheck {
     }
     this.lastScanMs = now;
     try {
-      return (await procGroupPids(this.pgid)).length > 0;
+      if ((await procGroupPids(this.pgid)).length > 0) return true;
+      // A scan is no snapshot: a member that forks and exits between the scan's listing and its
+      // read leaves a child that the listing missed. Only a second scan, listed after the first
+      // ended, that also finds no live process proves the group drained.
+      return groupSignalable(this.pgid) && (await procGroupPids(this.pgid)).length > 0;
     } catch {
       // No /proc to read: trust the signal.
       return true;
