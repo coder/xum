@@ -72,6 +72,8 @@ async function setUp(
   options: {
     listing?: (workspaceId: string) => RunningExitWakeProcess[];
     retired?: RetiredExitWake[];
+    /** The child row's attempt; none by default (a row from before attempt ids). */
+    attemptId?: string;
   } = {}
 ) {
   const config = await createTestConfig(rootDir);
@@ -88,6 +90,7 @@ async function setUp(
         agentType: "exec",
         taskStatus: "running",
         title: "Tester",
+        ...(options.attemptId != null ? { taskAttemptId: options.attemptId } : {}),
       }),
     ],
     testTaskSettings()
@@ -138,6 +141,16 @@ async function setUp(
       await flushTerminalAttentionDrains(taskService);
     },
     status: () => findWorkspaceInConfig(config, CHILD)?.taskStatus,
+    /** As another backend does when it stops the child and reactivates it under a new attempt. */
+    reactivateElsewhere: async (attemptId: string) => {
+      await config.editConfig((cfg) => {
+        for (const project of cfg.projects.values()) {
+          const child = project.workspaces.find((workspace) => workspace.id === CHILD);
+          if (child != null) child.taskAttemptId = attemptId;
+        }
+        return cfg;
+      });
+    },
     setArchived: async (value: boolean) => {
       archived = value;
       await config.editConfig((cfg) => {
@@ -341,6 +354,33 @@ describe("TaskService: a sub-agent's own background processes hold its report", 
       await advance(2 * BASH_ONLY_REPORT_HOLD_MS, ctx.settle);
       expect(ctx.nudges()).toHaveLength(BASH_ONLY_REPORT_HOLD_NUDGES);
       expect(await reportsInParent(ctx.historyService)).toHaveLength(1);
+    });
+
+    // The hold belongs to the attempt whose turn it holds: a successor another backend admitted
+    // owns the row, and an old job's nudge or report must not reach it.
+    test("a hold whose child another backend reactivated under a new attempt neither nudges nor releases", async () => {
+      const ctx = await setUp({ attemptId: "att_00000000000000c1" });
+      ctx.running.push(job(Date.now()));
+      await endChildTurn(ctx.taskService, "child-waiting", "Tests are running; waiting for them.");
+      await ctx.reactivateElsewhere("att_00000000000000c2");
+
+      await advance(BASH_ONLY_REPORT_HOLD_MS, ctx.settle);
+      expect(ctx.nudges()).toHaveLength(0);
+      expect(await reportsInParent(ctx.historyService)).toEqual([]);
+    });
+
+    test("a nudge waiting to start goes stale once another backend reactivates the child", async () => {
+      const ctx = await setUp({ attemptId: "att_00000000000000c1" });
+      ctx.running.push(job(Date.now()));
+      await endChildTurn(ctx.taskService, "child-waiting", "Tests are running; waiting for them.");
+      await advance(BASH_ONLY_REPORT_HOLD_MS, ctx.settle);
+      expect(ctx.nudges()).toHaveLength(1);
+      // WorkspaceService checks this probe at every gate before the turn starts.
+      const admissionStale = ctx.nudges()[0][3]?.admissionStale;
+      expect(admissionStale?.()).toBe(false);
+
+      await ctx.reactivateElsewhere("att_00000000000000c2");
+      expect(admissionStale?.()).toBe(true);
     });
 
     // A turn of the child's own that ends while a job runs holds a new report, so its nudges
