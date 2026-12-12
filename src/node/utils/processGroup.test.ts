@@ -3,7 +3,12 @@ import { spawn, type ChildProcessByStdio } from "child_process";
 import * as fs from "fs/promises";
 import * as fsPromises from "node:fs/promises";
 import type { Readable } from "stream";
-import { checkProcessGroup, listProcessGroupMembers, watchProcessGroupDrain } from "./processGroup";
+import {
+  checkProcessGroup,
+  listProcessGroupMembers,
+  psGroupMembers,
+  watchProcessGroupDrain,
+} from "./processGroup";
 
 type Shell = ChildProcessByStdio<null, Readable, null>;
 
@@ -69,6 +74,8 @@ describe.skipIf(process.platform === "win32")("process groups", () => {
         "sleep 5",
         "sleep 5",
       ]);
+      // The `ps` listing (platforms without /proc) finds the same processes.
+      expect(await psGroupMembers(pgid)).toEqual(all.listed);
 
       const drain = watchProcessGroupDrain(check);
       expect(drain.isDrained()).toBe(false);
@@ -101,6 +108,7 @@ describe.skipIf(process.platform === "win32")("process groups", () => {
         expect(await check.hasLiveProcess()).toBe(false);
         await watchProcessGroupDrain(check).drained;
         expect(await listProcessGroupMembers(pgid, 10)).toEqual({ listed: [], total: 0 });
+        expect(await psGroupMembers(pgid)).toEqual([]);
       } finally {
         shell.kill("SIGKILL");
       }

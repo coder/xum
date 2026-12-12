@@ -103,11 +103,11 @@ async function procCommand(pid: number): Promise<string> {
 }
 
 /** The live processes of group `pgid` from `ps`, for platforms without /proc. */
-async function psGroupMembers(pgid: number): Promise<ProcessGroupMember[]> {
+export async function psGroupMembers(pgid: number): Promise<ProcessGroupMember[]> {
   const { stdout } = await promisify(execFile)("ps", ["-A", "-o", "pid=,pgid=,stat=,args="]);
   const members: ProcessGroupMember[] = [];
   for (const line of stdout.split("\n")) {
-    const match = /^\s*(\d+)\s+(\d+)\s+(\S+)\s?(.*)$/.exec(line);
+    const match = /^\s*(\d+)\s+(\d+)\s+(\S+)\s*(.*)$/.exec(line);
     if (match == null || Number(match[2]) !== pgid || match[3].startsWith("Z")) continue;
     members.push({ pid: Number(match[1]), command: match[4] });
   }
