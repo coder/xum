@@ -31,8 +31,11 @@ describe("make test-oracles seed", () => {
     expect(seedOf()).toBe("1");
   });
 
-  test("a --diff-base or --only run keeps seed 1", () => {
+  test("a --diff-base run keeps seed 1", () => {
     expect(seedOf("--diff-base HEAD")).toBe("1");
+  });
+
+  test("an --only run keeps seed 1", () => {
     expect(seedOf("--only some-mutant-id")).toBe("1");
   });
 
