@@ -29,6 +29,8 @@ export type UiWorkspaceTaskState = Pick<
 /** One workspace's slice of workspace.activity for the dock (#4971, #5109). */
 export interface UiWorkspaceActivity {
   activeBashMonitorCount: number;
+  /** Bash-only background jobs whose exit wakes the workspace (WorkspaceActivitySnapshot). */
+  activeBashExitWakeCount: number;
   streaming: boolean;
   activeWorkflowRunIds: string[];
 }

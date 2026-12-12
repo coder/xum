@@ -271,7 +271,11 @@ describe("descendant activity hints", () => {
     const hints = decodeDescendantActivity(
       encodeDescendantActivity([reported.id], () => sidebarState({ canInterrupt: true }))
     ).get(reported.id);
-    expect(hints).toEqual({ hasActiveBashMonitor: false, isLiveActive: true });
+    expect(hints).toEqual({
+      hasActiveBashMonitor: false,
+      hasArmedExitWake: false,
+      isLiveActive: true,
+    });
     expect(isSubAgentActive(reported, hints)).toBe(false);
     expect(getSubAgentStatusPresentation(reported, hints).label).toBe("Completed");
     expect(isSubAgentActive(completed, hints)).toBe(false);
@@ -406,7 +410,11 @@ describe("descendant activity hints", () => {
       id === reported.id ? monitors(1) : null
     );
     const hints = decodeDescendantActivity(key);
-    expect(hints.get("gone")).toEqual({ hasActiveBashMonitor: false, isLiveActive: false });
+    expect(hints.get("gone")).toEqual({
+      hasActiveBashMonitor: false,
+      hasArmedExitWake: false,
+      isLiveActive: false,
+    });
     expect(hints.get(reported.id)?.hasActiveBashMonitor).toBe(true);
     expect(decodeDescendantActivity(encodeDescendantActivity([], () => null)).size).toBe(0);
     // A descendant absent from the snapshot (undefined hints) falls back to metadata alone.
