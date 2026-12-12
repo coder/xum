@@ -4983,6 +4983,21 @@ describe("BackgroundProcessManager", () => {
         await fs.writeFile(path.join(workspaceDir, name, "process_group"), "");
       }
 
+      // A crash between the spawn and its meta.json leaves the wrapper's exit marker as the only
+      // settlement proof, as for any spawn: the record must not stay unknown after the exit.
+      it("is settled by its exit marker when a crash came before its meta.json", async () => {
+        const result = await spawnProcess(new LocalRuntime(process.cwd()), "exit 0", {
+          cwd: process.cwd(),
+          workspaceId: orphanWorkspaceId,
+          processId: "crash-before-meta",
+          waitForProcessGroup: true,
+        });
+        assert(result.success, "spawn failed");
+        await readExitCodeWhenWritten(result.outputDir);
+
+        expect(await manager.getOrphanedBackgroundProcessBlockers(orphanWorkspaceId)).toEqual([]);
+      });
+
       // The official Docker image runs Xum as PID 1 with no init, so an orphaned leader stays a
       // zombie after its group drained.
       it("is settled when its group drained and its leader is a zombie", async () => {

@@ -372,8 +372,7 @@ export async function spawnProcess(
     // In the sandbox (see recordWriter), so a link a command put in place of a record folder
     // cannot make Xum create a folder where it points.
     const prepared = await writeRecord(
-      `mkdir -p ${quotePath(outputDir)} && rm -f ${quotePath(exitCodePath)} ${quotePath(exitSignalPath)}` +
-        groupMarkerCommand(exitsWithGroup, outputDir, quotePath)
+      `mkdir -p ${quotePath(outputDir)} && rm -f ${quotePath(exitCodePath)} ${quotePath(exitSignalPath)}`
     );
     if (prepared.exitCode !== 0) {
       await removeOutputDirBestEffort();
@@ -482,7 +481,8 @@ export async function spawnProcess(
       quotePath,
       probe,
       releaseSandboxNetwork,
-      writeRecord
+      writeRecord,
+      groupMarkerCommand(exitsWithGroup, outputDir, quotePath)
     );
     return { success: true, handle, pid, outputDir };
   } catch (error) {
@@ -709,7 +709,7 @@ function spawnExitsWithGroup(runtime: Runtime, options: SpawnOptions): boolean {
   );
 }
 
-/** The step of the record's preparation that creates its process_group marker, if it has one. */
+/** The step of writeMeta that creates the record's process_group marker, if it has one. */
 function groupMarkerCommand(
   exitsWithGroup: boolean,
   outputDir: string,
@@ -874,7 +874,9 @@ class RuntimeBackgroundHandle implements BackgroundHandle {
     private readonly probe: SpawnRecordProbe,
     /** Ends the process's sandbox network allow list (ExecOptions.keepSandboxNetwork). */
     private readonly releaseSandboxNetwork: () => void,
-    private readonly writeRecord: RecordWrite
+    private readonly writeRecord: RecordWrite,
+    /** Runs after each meta.json write (groupMarkerCommand). */
+    private readonly afterMetaWrite: string
   ) {
     if (spawnRecordsAreHostLocal(runtime)) {
       this.localProcess = getLocalProcessEvidence(pid);
@@ -975,7 +977,11 @@ class RuntimeBackgroundHandle implements BackgroundHandle {
     // cannot be written); status-update callers wrap this in their own best-effort catch.
     const metaPath = this.quotePath(`${this.outputDir}/${BG_META_FILENAME}`);
     // In the sandbox (see recordWriter), which refuses a write through a symlink out of /tmp.
-    const result = await this.writeRecord(`cat > ${metaPath} << 'METAEOF'\n${metaJson}\nMETAEOF`);
+    // The process_group marker comes after meta.json: until meta.json exists, a crash leaves
+    // the exit marker to settle the record, as for any spawn.
+    const result = await this.writeRecord(
+      `cat > ${metaPath} << 'METAEOF'${this.afterMetaWrite}\n${metaJson}\nMETAEOF`
+    );
     if (result.exitCode !== 0) {
       throw new Error(`writeMeta failed with exit code ${result.exitCode}: ${result.stderr}`);
     }
