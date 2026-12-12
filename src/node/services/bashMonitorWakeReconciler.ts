@@ -412,7 +412,7 @@ function exitWakeTailCommand(signal: ExitWakeSignal): string {
   return `tail -n ${EXIT_WAKE_TAIL_LINES} ${shellQuote(signal.exitWake.logPath)}`;
 }
 
-/** An exit wake names no task: a bash-only model has only bash, so it reads the log itself. */
+/** An exit wake names no task: a bash-only model has no task_await, so it reads the log itself. */
 function describeExitWake(signal: ExitWakeSignal): string {
   return [
     `Process: ${signal.displayName ?? signal.processId}`,

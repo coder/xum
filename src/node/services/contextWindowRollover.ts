@@ -225,7 +225,8 @@ export function resolveContextWindowIds(messages: MuxMessage[]): ContextWindowId
 
 /**
  * How the lead-in and the budget prompts name memory, new_context, session_history and
- * agent_skill_read. A bash-only model calls bash alone, so they name the `xum tool` command.
+ * agent_skill_read. A bash-only model reaches them only through bash, so they name the `xum tool`
+ * command.
  */
 const ROLLOVER_TOOL_TEXT = {
   flat: {

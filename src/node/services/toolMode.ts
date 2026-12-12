@@ -131,7 +131,7 @@ export function bashOnlyAgentRefusal(input: {
     return `Bash-only mode runs the desktop tools only in a sub-agent: the ${input.agentId} agent cannot run in this chat. Spawn it as a task, switch agents, or turn bash-only mode off in Settings > Experiments.`;
   }
   if (input.agentDisablesBash) {
-    return `The ${input.agentId} agent disables bash, the only tool in bash-only mode. Switch agents, or turn bash-only mode off in Settings > Experiments.`;
+    return `The ${input.agentId} agent disables bash, which bash-only mode needs for every tool but attach_file. Switch agents, or turn bash-only mode off in Settings > Experiments.`;
   }
   return null;
 }

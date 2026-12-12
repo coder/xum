@@ -121,8 +121,8 @@ describe("context budget warnings", () => {
   });
 });
 
-// Bash-only: the model's only tool is bash, so every tool a budget prompt or lead-in names is the
-// `xum tool` command bash runs; a flat prompt names the flat tools.
+// Bash-only: the model reaches these tools only through bash, so every tool a budget prompt or
+// lead-in names is the `xum tool` command bash runs; a flat prompt names the flat tools.
 describe("context budget prompts in bash-only", () => {
   const TOOL_NAMES = /\b(?:memory|new_context|session_history|agent_skill_read)\b/g;
   /** Each tool name the text uses, and whether it is the `xum tool` command. */

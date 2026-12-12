@@ -8,7 +8,7 @@ import type { CompletedMessagePart } from "@/common/types/stream";
 import type { ArtifactsLocation, AvailableArtifactsLocation } from "./artifactsOperations";
 import { readArtifactBytesAtLocation, writeArtifactAtLocation } from "./artifactsOperations";
 import { log } from "./log";
-import { isMCPErrorContentOutput } from "./mcpResultTransform";
+import { isMCPErrorContentOutput } from "@/common/utils/tools/mcpErrorResult";
 import { isSuccessfulToolOutput } from "./streamManager";
 
 const THEME_VARIABLE_NAMES = Object.keys(ARTIFACT_THEME_VARIABLES)

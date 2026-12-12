@@ -1018,7 +1018,7 @@ export class StreamManager {
       ...size,
       toolResultTokens,
       ...(nextRequestTokens != null ? { nextRequestTokens } : {}),
-      // Bash-only: the model calls bash alone, and `xum tool` serves the turn's other tools.
+      // Bash-only: the model calls bash and attach_file, and `xum tool` serves the turn's other tools.
       sessionHistoryAvailable: (request.bridgedTools ?? request.tools)?.session_history != null,
       newContextAvailable: (request.bridgedTools ?? request.tools)?.new_context != null,
       newContextRequested: step.toolResults.some(requestsNewContext),

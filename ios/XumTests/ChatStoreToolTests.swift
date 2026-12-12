@@ -39,6 +39,16 @@ struct ChatStoreToolTests {
         #expect(t.map(\.state) == [.done, .failed])
     }
 
+    @Test func mcpErrorResultsAreFailed() {
+        let marker: JSONValue = ["type": "content", "value": [["type": "text", "text": "[Tool reported an error]"]]]
+        let t = tools(ChatStore.parseParts([
+            tool("a", state: "output-available", at: 1000, extra: ["output": ["content": [], "isError": true]]),
+            tool("b", state: "output-available", at: 2000, extra: ["output": marker]),
+            tool("c", state: "output-available", at: 3000, extra: ["output": ["content": [], "isError": false]]),
+        ], messageId: "m"))
+        #expect(t.map(\.state) == [.failed, .failed, .done])
+    }
+
     @Test func persistedToolEndsWhenTheNextCallWasEmitted() {
         let t = tools(ChatStore.parseParts([
             tool("a", state: "output-available", at: 1000, extra: ["executionStartedAt": 4000, "output": ["success": true]]),

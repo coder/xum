@@ -1083,7 +1083,15 @@ final class ChatStore {
         guard let o = output else { return false }
         if o["success"]?.bool == false { return true }
         if let code = o["exitCode"]?.int, code != 0 { return true }
-        return false
+        return isMCPError(o)
+    }
+
+    /// mcpErrorResult.ts isMCPErrorResult: a text-only MCP error keeps `isError`, and one with
+    /// binary parts starts with the marker text instead.
+    static func isMCPError(_ o: JSONValue) -> Bool {
+        if o["isError"]?.bool == true { return true }
+        return o["type"]?.string == "content" && o["value"]?[0]?["type"]?.string == "text"
+            && o["value"]?[0]?["text"]?.string == "[Tool reported an error]"
     }
 
     static func parseParts(_ parts: [JSONValue], messageId: String) -> [ChatPart] {

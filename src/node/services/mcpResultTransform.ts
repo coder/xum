@@ -4,6 +4,7 @@ import {
 } from "@/common/constants/toolLimits";
 import assert from "@/common/utils/assert";
 import { isPlainObject } from "@/common/utils/isPlainObject";
+import { MCP_ERROR_CONTENT_MARKER } from "@/common/utils/tools/mcpErrorResult";
 import { log } from "@/node/services/log";
 
 /**
@@ -335,8 +336,6 @@ export function omitMCPProtocolMeta(result: unknown): unknown {
   return stripped;
 }
 
-const MCP_ERROR_CONTENT_MARKER = "[Tool reported an error]";
-
 /**
  * Transform MCP tool result to AI SDK format.
  * Converts MCP binary content (image, audio, embedded blob resources) to AI
@@ -477,18 +476,6 @@ export function transformMCPResult(result: unknown): unknown {
   }
 
   return { type: "content", value: transformedContent };
-}
-
-/**
- * Whether a tool output is an MCP error result that transformMCPResult rewrote into the content
- * shape (it carried binary parts), where the leading marker text is the only sign of the error.
- */
-export function isMCPErrorContentOutput(output: unknown): boolean {
-  if (!isPlainObject(output) || output.type !== "content" || !Array.isArray(output.value)) {
-    return false;
-  }
-  const first: unknown = output.value[0];
-  return isPlainObject(first) && first.type === "text" && first.text === MCP_ERROR_CONTENT_MARKER;
 }
 
 /**
