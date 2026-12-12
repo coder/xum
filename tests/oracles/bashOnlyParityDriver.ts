@@ -1,7 +1,7 @@
 /**
  * The driver of bashOnlyParity.oracle.ts: it runs one session plan twice through the real turn
  * path, once in flat mode (each tool call is the model's own call) and once in bash-only mode
- * (the model's only tool is bash, whose script makes the same calls as `xum tool <name>`), and
+ * (the model calls bash, whose script makes the same calls as `xum tool <name>`), and
  * reads each consumer of tool calls in both runs.
  *
  * Both runs build the tools the production way (getToolsForModel, and splitBashOnlyTools for
