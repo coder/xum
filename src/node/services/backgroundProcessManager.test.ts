@@ -2763,12 +2763,13 @@ describe("BackgroundProcessManager", () => {
     // A sub-agent's report waits while one of these runs (TaskService.holdForOwnProcesses): a
     // listed process must be one whose exit still wakes its owner.
     it("lists a process as a running exit wake only while its exit can still wake its owner", async () => {
-      const running = await manager.spawn(runtime, testWorkspaceId, "sleep 30", {
+      // Long enough to outlast a slow run on a busy host: afterEach's cleanup ends them.
+      const running = await manager.spawn(runtime, testWorkspaceId, "sleep 300", {
         cwd: process.cwd(),
         displayName: "exit-wake-listed",
         exitWake: true,
       });
-      const canceled = await manager.spawn(runtime, testWorkspaceId, "sleep 30", {
+      const canceled = await manager.spawn(runtime, testWorkspaceId, "sleep 300", {
         cwd: process.cwd(),
         displayName: "exit-wake-canceled",
         exitWake: true,
@@ -2778,17 +2779,17 @@ describe("BackgroundProcessManager", () => {
         displayName: "exit-wake-exited",
         exitWake: true,
       });
-      const flat = await manager.spawn(runtime, testWorkspaceId, "sleep 30", {
+      const flat = await manager.spawn(runtime, testWorkspaceId, "sleep 300", {
         cwd: process.cwd(),
         displayName: "no-exit-wake",
       });
-      const elsewhere = await manager.spawn(runtime, testWorkspaceId2, "sleep 30", {
+      const elsewhere = await manager.spawn(runtime, testWorkspaceId2, "sleep 300", {
         cwd: process.cwd(),
         displayName: "exit-wake-other-workspace",
         exitWake: true,
       });
       // A SIGKILL of the whole group also kills the wrapper that records the exit.
-      const groupKilled = await manager.spawn(runtime, testWorkspaceId, "sleep 30", {
+      const groupKilled = await manager.spawn(runtime, testWorkspaceId, "sleep 300", {
         cwd: process.cwd(),
         displayName: "exit-wake-group-killed",
         exitWake: true,
