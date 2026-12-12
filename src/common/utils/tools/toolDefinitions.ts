@@ -118,6 +118,9 @@ import {
   AskUserQuestionToolArgsSchema,
 } from "./askUserQuestionSchemas";
 
+/** A durable watcher expires within a year at most (monitor.durable.expires_in_hours). */
+const WATCHER_MAX_EXPIRY_HOURS = 8760;
+
 // -----------------------------------------------------------------------------
 // ask_user_question (interactive questions for top-level agents)
 // -----------------------------------------------------------------------------
@@ -1946,6 +1949,22 @@ const BashMonitorSchema = z
       .boolean()
       .nullish()
       .describe("Also wake when the process settles, even without a match (default true)."),
+    durable: z
+      .object({
+        context: z.enum(["reset", "normal", "compact"]).nullish().describe("Default reset."),
+        expires_in_hours: z
+          .number()
+          .int()
+          .min(0)
+          .max(WATCHER_MAX_EXPIRY_HOURS, {
+            message: `expires_in_hours is at most ${WATCHER_MAX_EXPIRY_HOURS} (1 year)`,
+          })
+          .nullish()
+          .describe("0 = never."),
+      })
+      .strict()
+      // Described in the background-monitors skill: the tool block has no room for more.
+      .nullish(),
   })
   .strict();
 
@@ -2480,7 +2499,7 @@ const BashToolArgsObjectSchema = z.object({
     .string()
     .nullish()
     .describe(
-      "User-facing purpose shown in collapsed chat: a present-participle phrase under 100 chars (e.g. 'Running the unit tests'), without the command or duration, which Xum shows."
+      "Purpose shown in collapsed chat: a present-participle phrase under 100 chars (e.g. 'Running the unit tests'), without the command or duration."
     ),
   // The handler applies the default, not zod: a schema-level default would give every
   // background dev server a timed death, and it must live until stopped. Rejecting an
@@ -2494,7 +2513,7 @@ const BashToolArgsObjectSchema = z.object({
         // Scoped to background starts on purpose: a foreground command the user sends to
         // background keeps the deadline it already had, so this must not promise an open
         // lifetime for every background process.
-        `Omitted: foreground gets a ${BASH_DEFAULT_TIMEOUT_SECS}s kill deadline; a command started in the background has no kill deadline. ` +
+        `Omitted: ${BASH_DEFAULT_TIMEOUT_SECS}s in the foreground; none for a command started in the background. ` +
         "Start small; raise on retry."
     ),
   run_in_background: z
@@ -2502,19 +2521,18 @@ const BashToolArgsObjectSchema = z.object({
     .nullish()
     .default(false)
     .describe(
-      "Run without blocking, for commands over ~5s (builds, dev servers, watchers); not for quick, interactive (no stdin), or real-time-output commands. " +
-        "Returns a taskId (bash:<processId>) at once: task_await reads new output, task_stop stops it, task_list lists it. " +
-        "Lives until timeout_secs, termination, or workspace removal. Without a monitor it never wakes you. " +
-        "Do not task_await it in the same parallel batch as this call, and do not poll task_await while it runs; await only when you need the output."
+      "Run without blocking, for commands over ~5s (builds, dev servers, watchers), not quick, interactive (no stdin) or real-time-output ones. " +
+        "Returns a taskId (bash:<processId>) at once for task_await, task_stop and task_list. Without a monitor it never wakes you. " +
+        "Never task_await it in this call's parallel batch or poll it; await only when you need the output."
     ),
   monitor: BashMonitorSchema.nullish().describe(
-    "Background only. Each complete output line matching filter wakes this workspace, even after your response; it also wakes once when the process settles (exit, kill, timeout) unless wake_on_exit is false, max_events retired it, or it was cancelled (task_stop). Terminate monitored tasks you no longer need before finishing."
+    "Background only. Each complete output line matching filter wakes this workspace, even after your response, and so does settlement (exit, kill, timeout) unless wake_on_exit is false, max_events retired it or task_stop cancelled it. Stop monitored tasks you no longer need before finishing."
   ),
   outside_sandbox_reason: z
     .string()
     .nullish()
     .describe(
-      "Only after the sandbox blocked this script: why it must run outside the sandbox. The user must approve it; a denial fails the call."
+      "Only after the sandbox blocked this script: why it must run outside it. The user must approve; a denial fails the call."
     ),
   display_name: z.string().describe("Human-readable process name, e.g. 'Dev Server'"),
 });
@@ -2644,7 +2662,7 @@ export const TOOL_DEFINITIONS = {
     resultSchema: BashToolResultSchema,
     description:
       `Run a bash script. Output over ${BASH_HARD_MAX_LINES} lines, ${BASH_MAX_LINE_BYTES} bytes per line, or ${BASH_MAX_TOTAL_BYTES} bytes total FAILS with no partial output, so filter it first (head, tail, grep). ` +
-      `The result's note then names the limit and the file that holds the output: all of it, or, where reading stopped at a line over ${BASH_MAX_LINE_BYTES} bytes or past ${BASH_MAX_FILE_BYTES} bytes in all, the lines before that one. ` +
+      `The result's note then names the limit and a file with the output, up to any line over ${BASH_MAX_LINE_BYTES} bytes or ${BASH_MAX_FILE_BYTES} bytes in all. ` +
       "On Windows this is Git Bash: discard output with `>/dev/null`, not `>nul`.",
     schema: z.preprocess(
       normalizeBashArgs(bashAcceptedKeys(BashToolArgsObjectSchema)),

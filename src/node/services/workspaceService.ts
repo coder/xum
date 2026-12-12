@@ -479,6 +479,7 @@ import {
   type DeliveredWakeRecord,
 } from "@/node/services/bashMonitorWakeReconciler";
 import type { WorkspaceLifecycleHooks } from "@/node/services/workspaceLifecycleHooks";
+import { DurableWatchers } from "@/node/services/watchers/durableWatchers";
 import { WorkspaceLifecycleGates } from "@/node/services/workspaceLifecycleGates";
 import { WorkspaceExternalEditors } from "@/node/services/workspaceExternalEditors";
 import { WorkspaceNaming } from "@/node/services/workspaceNaming";
@@ -2713,6 +2714,7 @@ export class WorkspaceService
   >();
 
   private readonly bashMonitorRegistryStore: BashMonitorRegistryStore;
+  readonly durableWatchers: DurableWatchers;
   private readonly bashMonitorWakeReconciler: BashMonitorWakeReconciler;
   private readonly constructedAtMs = Date.now();
   private readonly pendingBashMonitorWakeIdleWaitsByOwner = new Map<string, Promise<void>>();
@@ -2963,6 +2965,12 @@ export class WorkspaceService
   ) {
     super();
     this.bashMonitorRegistryStore = new BashMonitorRegistryStore(config);
+    this.durableWatchers = new DurableWatchers({
+      registry: this.bashMonitorRegistryStore,
+      processes: this.backgroundProcessManager,
+      persisted: (workspaceId) =>
+        this.bashMonitorPersistence.drainBashMonitorPersistence(workspaceId),
+    });
     const monitorManager = this.backgroundProcessManager;
     this.bashMonitorWakeReconciler = new BashMonitorWakeReconciler({
       sessionsDir: config.sessionsDir,

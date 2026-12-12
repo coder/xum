@@ -41,6 +41,8 @@ import {
 } from "@/node/services/backgroundProcessExecutor";
 import { raceWithAbortAndTimeout } from "@/node/utils/concurrency/withTimeout";
 import { resolveBashLaunchEnv } from "./bashLaunchEnv";
+import { durableWatcherMonitor } from "./bashDurableWatcher";
+import { toWatcherTaskId } from "@/node/services/watchers/durableWatchers";
 import { isLocalBaseRuntime, type ExecOptions } from "@/node/runtime/Runtime";
 import { mergeSecretsOverXumEnv } from "@/node/runtime/runtimeScratchDir";
 import { getErrorMessage } from "@/common/utils/errors";
@@ -1418,22 +1420,112 @@ function resolveBashMonitor(
   const filterExclude = monitor.filter_exclude ?? false;
   const cooldownMs = monitor.cooldown_ms ?? 1000;
   const wakeOnExit = monitor.wake_on_exit ?? true;
+  const config: BackgroundProcessMonitorConfig = {
+    filter: monitor.filter,
+    pattern,
+    exclude: filterExclude,
+    cooldownMs,
+    wakeOnExit,
+    ...(monitor.max_events != null ? { maxEvents: monitor.max_events } : {}),
+  };
+  return { config, result: bashMonitorResult(config) };
+}
+
+function bashMonitorResult(config: BackgroundProcessMonitorConfig): BashMonitorResult {
   return {
-    config: {
-      filter: monitor.filter,
-      pattern,
-      exclude: filterExclude,
-      cooldownMs,
-      wakeOnExit,
-      ...(monitor.max_events != null ? { maxEvents: monitor.max_events } : {}),
-    },
-    result: {
-      filter: monitor.filter,
-      filter_exclude: filterExclude,
-      cooldown_ms: cooldownMs,
-      wake_on_exit: wakeOnExit,
-      ...(monitor.max_events != null ? { max_events: monitor.max_events } : {}),
-    },
+    filter: config.filter,
+    filter_exclude: config.exclude,
+    cooldown_ms: config.cooldownMs,
+    wake_on_exit: config.wakeOnExit !== false,
+    ...(config.maxEvents != null ? { max_events: config.maxEvents } : {}),
+  };
+}
+
+/** A background spawn's monitor and lifetime: a durable watcher's, a plain monitor's, or none. */
+interface BackgroundMonitorPlan {
+  config?: BackgroundProcessMonitorConfig;
+  result?: BashMonitorResult;
+  timeoutSecs: number | undefined;
+  /** A durable watcher's name, its key. */
+  watcher?: string;
+  /** Holds the watcher's name until its row is written (DurableWatchers.arming). */
+  armLock?: Disposable;
+}
+
+/** A durable watcher's plan; the name is its key, so arming it again replaces the watcher. */
+async function planDurableMonitor(
+  config: ToolConfiguration,
+  workspaceId: string,
+  durable: BackgroundProcessMonitorConfig,
+  name: string
+): Promise<BackgroundMonitorPlan> {
+  const armLock = await config.watchers?.arming(workspaceId, name);
+  try {
+    await config.watchers?.stop(workspaceId, name);
+  } catch (error) {
+    armLock?.[Symbol.dispose]();
+    throw error;
+  }
+  // A kept-alive watcher runs until it is stopped.
+  return {
+    config: durable,
+    result: bashMonitorResult(durable),
+    timeoutSecs: undefined,
+    watcher: name,
+    armLock,
+  };
+}
+
+async function planBackgroundMonitor(
+  config: ToolConfiguration,
+  workspaceId: string,
+  input: {
+    monitor: BashToolArgs["monitor"];
+    durable: BackgroundProcessMonitorConfig | undefined;
+    name: string;
+    timeoutSecs: number | null | undefined;
+  }
+): Promise<BackgroundMonitorPlan | { error: string }> {
+  if (input.durable != null)
+    return planDurableMonitor(config, workspaceId, input.durable, input.name);
+  const timeoutSecs = backgroundTimeoutSecs(input.timeoutSecs);
+  if (input.monitor == null) return { timeoutSecs };
+  const resolved = resolveBashMonitor(input.monitor);
+  if ("error" in resolved) return resolved;
+  return { config: resolved.config, result: resolved.result, timeoutSecs };
+}
+
+/**
+ * The started process's result text; a watcher's row is saved first, so a stop right after finds
+ * it. A watcher whose row was not written is an error, and its run is stopped: it would run with no
+ * timeout, and no stop would find it.
+ */
+async function backgroundStartedOutput(
+  config: ToolConfiguration,
+  workspaceId: string,
+  plan: BackgroundMonitorPlan,
+  processId: string,
+  exitWake: boolean
+): Promise<{ output: string } | { error: string }> {
+  const started = `Background process started with ID: ${processId}`;
+  if (plan.watcher != null) {
+    if ((await config.watchers?.saved(workspaceId, processId)) === false) {
+      await config.backgroundProcessManager?.terminate(processId, {
+        monitorDisposition: "discard",
+      });
+      return {
+        error: `Durable watcher "${plan.watcher}" could not be saved, so its run was stopped. Try again.`,
+      };
+    }
+    return {
+      output: `${started}\nDurable watcher "${plan.watcher}" saved (task ID ${toWatcherTaskId(plan.watcher)}; task_stop ends it). Matching lines will wake this workspace; Xum restarts the script after an exit or a Xum restart.`,
+    };
+  }
+  return {
+    output:
+      plan.result != null
+        ? `${started}\nMonitor armed. Matching lines will wake this workspace; no polling required.`
+        : backgroundResultHead(started, exitWake, config),
   };
 }
 
@@ -1552,6 +1644,23 @@ export const createBashTool: ToolFactory = (config: ToolConfiguration) => {
         });
       }
 
+      // Before the sandbox approval: a durable watcher never asks to run outside the sandbox.
+      const durable = durableWatcherMonitor(config, {
+        name: safeDisplayName,
+        script,
+        monitor,
+        outsideSandboxReason: outside_sandbox_reason,
+        nowMs: clockOf(config).nowMs(),
+      });
+      if ("error" in durable) {
+        return withNotice({
+          success: false,
+          error: durable.error,
+          exitCode: -1,
+          wall_duration_ms: 0,
+        });
+      }
+
       // One wait for both paths. It comes before exec(), so timeout_secs does not count it.
       // Stop denies. With no user to ask (xum run, ACP), the request is denied at once.
       const approval = await requestSandboxApproval(
@@ -1597,21 +1706,21 @@ export const createBashTool: ToolFactory = (config: ToolConfiguration) => {
           });
         }
 
-        let monitorConfig: BackgroundProcessMonitorConfig | undefined;
-        let monitorResult: BashMonitorResult | undefined;
-        if (monitor != null) {
-          const resolved = resolveBashMonitor(monitor);
-          if ("error" in resolved) {
-            return withResult({
-              success: false,
-              error: resolved.error,
-              exitCode: -1,
-              wall_duration_ms: 0,
-            });
-          }
-          monitorConfig = resolved.config;
-          monitorResult = resolved.result;
+        const plan = await planBackgroundMonitor(config, config.workspaceId, {
+          monitor,
+          durable: durable.monitor,
+          name: safeDisplayName,
+          timeoutSecs: timeout_secs,
+        });
+        if ("error" in plan) {
+          return withResult({
+            success: false,
+            error: plan.error,
+            exitCode: -1,
+            wall_duration_ms: 0,
+          });
         }
+        using _armLock = plan.armLock;
 
         // B2: a stopped stream (archive, removal) must not start a background process. Checked
         // right before spawn(), whose admission runs synchronously, so a stop that lands later
@@ -1637,9 +1746,9 @@ export const createBashTool: ToolFactory = (config: ToolConfiguration) => {
             pathEnv: launchEnv.pathEnv,
             displayName: safeDisplayName,
             isForeground: false, // Explicit background
-            monitor: monitorConfig,
+            monitor: plan.config,
             exitWake: bashOnlyCall,
-            timeoutSecs: backgroundTimeoutSecs(timeout_secs),
+            timeoutSecs: plan.timeoutSecs,
             // What the script starts with `&` runs on in its group; the call's work ends with it.
             waitForProcessGroup: bashOnlyCall,
           }
@@ -1655,20 +1764,29 @@ export const createBashTool: ToolFactory = (config: ToolConfiguration) => {
         }
         bridge.bindProcess(spawnResult.processId);
 
+        const started = await backgroundStartedOutput(
+          config,
+          config.workspaceId,
+          plan,
+          spawnResult.processId,
+          bashOnlyCall
+        );
+        if ("error" in started) {
+          return withResult({
+            success: false,
+            error: started.error,
+            exitCode: -1,
+            wall_duration_ms: Math.round(performance.now() - startTime),
+          });
+        }
         return withResult({
           success: true,
-          output: monitorResult
-            ? `Background process started with ID: ${spawnResult.processId}\nMonitor armed. Matching lines will wake this workspace; no polling required.`
-            : backgroundResultHead(
-                `Background process started with ID: ${spawnResult.processId}`,
-                bashOnlyCall,
-                config
-              ),
+          output: started.output,
           exitCode: 0,
           wall_duration_ms: Math.round(performance.now() - startTime),
           taskId: toBashTaskId(spawnResult.processId),
           backgroundProcessId: spawnResult.processId,
-          ...(monitorResult ? { monitor: monitorResult } : {}),
+          ...(plan.result ? { monitor: plan.result } : {}),
           // The spawn wrapper runs the script under `set -m`, so its PID is the process group ID.
           ...bashOnlyBackgroundFields(bashOnlyCall, spawnResult.pid, spawnResult.outputDir),
         });
