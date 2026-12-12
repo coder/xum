@@ -14,6 +14,7 @@ import {
   BASH_ONLY_REPORT_HOLD_NUDGES,
   BASH_ONLY_REPORT_HOLD_TASK_MAX_MS,
 } from "@/common/constants/toolLimits";
+import { createMuxMessage } from "@/common/types/message";
 import { Err, Ok } from "@/common/types/result";
 import { BACKGROUND_WORK_WAKE_OPENINGS } from "@/common/utils/machineTurnPrompts";
 import { parseSubagentReportEnvelope } from "@/common/utils/subagentReportEnvelope";
@@ -529,6 +530,136 @@ describe("TaskService: a sub-agent's own background processes hold its report", 
         const reports = await reportsInParent(ctx.historyService);
         expect(reports).toHaveLength(2);
         expect(reports[1]).toStartWith(HELD_REPLY);
+      });
+
+      // Only a reply waits: a turn cut off before it completed fails the delegated turn at once,
+      // as it would with no job running.
+      test("a turn cut off at the output limit is no reply to hold", async () => {
+        const ctx = await setUp();
+        await endChildTurn(ctx.taskService, "child-final", "Docs are fine.");
+        const turn = await reactivateByParent(ctx);
+        ctx.running.push(job(Date.now(), "Check API reference"));
+
+        await streamEnd(ctx.taskService, {
+          type: "stream-end",
+          workspaceId: CHILD,
+          messageId: "child-cut-off",
+          metadata: {
+            model: "anthropic:claude-sonnet-4-6",
+            finishReason: "length",
+            muxMetadata: turn.muxMetadata,
+          },
+          parts: [{ type: "text", text: "The API check is runn" }],
+        });
+        await ctx.settle();
+        expect(await turn.status()).toBe("error");
+        expect(ctx.taskService.heldWorkspaceTurnCorrelation(CHILD)).toBeUndefined();
+        await advance(BASH_ONLY_REPORT_HOLD_MS, ctx.settle);
+        expect(ctx.nudges()).toHaveLength(0);
+      });
+
+      // As in a first report, the jobs that exited during the turn are named in its reply.
+      test("a reply names the jobs that exited during its turn", async () => {
+        const ctx = await setUp({
+          retired: [{ processId: "build", logPath: "/tmp/build/output.log", exitCode: 2 }],
+        });
+        await endChildTurn(ctx.taskService, "child-final", "Docs are fine.");
+        const turn = await reactivateByParent(ctx);
+
+        await turn.end("child-done", "The API reference is fine.");
+        expect(await turn.status()).toBe("completed");
+        const reports = await reportsInParent(ctx.historyService);
+        expect(reports).toHaveLength(2);
+        expect(reports[1]).toStartWith("The API reference is fine.");
+        expect(reports[1]).toContain("/tmp/build/output.log");
+      });
+
+      // The user's own message to the child takes the delegated turn over, so the reply the hold
+      // kept is owed to no one: a job's wake is the child's own again, and no nudge follows.
+      test("a user's message that takes the held turn over ends the hold", async () => {
+        const ctx = await setUp();
+        await endChildTurn(ctx.taskService, "child-final", "Docs are fine.");
+        const turn = await reactivateByParent(ctx);
+        ctx.running.push(job(Date.now(), "Check API reference"));
+        await turn.end("child-waiting", HELD_REPLY);
+        expect(ctx.taskService.heldWorkspaceTurnCorrelation(CHILD)?.taskHandleId).toBe(
+          turn.muxMetadata.taskHandleId
+        );
+
+        await endChildTurn(ctx.taskService, "child-for-user", "Sure, I will look at the logs.");
+        expect(await turn.status()).toBe("interrupted");
+        expect(ctx.taskService.heldWorkspaceTurnCorrelation(CHILD)).toBeUndefined();
+        await advance(BASH_ONLY_REPORT_HOLD_MS, ctx.settle);
+        expect(ctx.nudges()).toHaveLength(0);
+      });
+
+      // A sibling's message runs a turn outside the delegated turn: the hold keeps that turn's
+      // reply, and its next nudge continues that turn.
+      test("a turn outside the held turn leaves the hold as it was", async () => {
+        const ctx = await setUp();
+        await endChildTurn(ctx.taskService, "child-final", "Docs are fine.");
+        const turn = await reactivateByParent(ctx);
+        ctx.running.push(job(Date.now(), "Check API reference"));
+        await turn.end("child-waiting", HELD_REPLY);
+
+        await streamEnd(ctx.taskService, {
+          type: "stream-end",
+          workspaceId: CHILD,
+          messageId: "child-for-sibling",
+          metadata: {
+            model: "anthropic:claude-sonnet-4-6",
+            finishReason: "stop",
+            muxMetadata: {
+              type: "agent-peer-message",
+              fromWorkspaceId: "sibling",
+              relationship: "sibling",
+            },
+          },
+          parts: [{ type: "text", text: "Answered my sibling." }],
+        });
+        await ctx.settle();
+        expect(await turn.status()).toBe("running");
+        await advance(BASH_ONLY_REPORT_HOLD_MS, ctx.settle);
+        expect(ctx.nudges()).toHaveLength(1);
+        expect(ctx.nudges()[0][2]?.muxMetadata).toEqual(turn.muxMetadata);
+      });
+
+      // A tool step's stream end handled late finds its turn's final reply in history already;
+      // the reply waits, and the final reply's own stream end decides again.
+      test("a late tool step whose final reply already landed holds that reply", async () => {
+        const ctx = await setUp();
+        await endChildTurn(ctx.taskService, "child-final", "Docs are fine.");
+        const turn = await reactivateByParent(ctx);
+        ctx.running.push(job(Date.now(), "Check API reference"));
+        const metadata = { model: "anthropic:claude-sonnet-4-6", muxMetadata: turn.muxMetadata };
+        for (const row of [
+          createMuxMessage("child-step", "assistant", "Starting the check.", {
+            ...metadata,
+            finishReason: "tool-calls",
+          }),
+          createMuxMessage("child-waiting", "assistant", HELD_REPLY, {
+            ...metadata,
+            finishReason: "stop",
+          }),
+        ]) {
+          assert((await ctx.historyService.appendToHistory(CHILD, row)).success, "append");
+        }
+
+        await streamEnd(ctx.taskService, {
+          type: "stream-end",
+          workspaceId: CHILD,
+          messageId: "child-step",
+          metadata: { ...metadata, finishReason: "tool-calls" },
+          parts: [{ type: "text", text: "Starting the check." }],
+        });
+        await ctx.settle();
+        expect(await turn.status()).toBe("running");
+        await turn.end("child-waiting", HELD_REPLY);
+        expect(await turn.status()).toBe("running");
+
+        await advance(BASH_ONLY_REPORT_HOLD_MS, ctx.settle);
+        expect(ctx.nudges()).toHaveLength(1);
+        expect(ctx.nudges()[0][2]?.muxMetadata).toEqual(turn.muxMetadata);
       });
 
       // The 2 hours bound one assignment: new work is the parent's decision.
