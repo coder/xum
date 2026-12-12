@@ -53,10 +53,13 @@
  * runs a tool (a schema error) are outside the domain: bash-only answers them on the bash call's
  * stderr, flat mode as the call's error. attach_file and new_context run only from a foreground
  * step, as the bridge refuses them once their bash call returned. So does an MCP call whose result
- * carries media: its media go with its bash call's result, so a call made after that result went
- * to the model leaves them in the file the CLI saves (Decision by Thomas Kosiewski (GitHub
- * ThomasK33), 2026-12-11). Interactive goal continuations
- * differ on purpose (design 13: a bash-only one waits for the user) and are not generated.
+ * carries media: its media go with its bash call's result, which a call made after that result
+ * went to the model cannot join, so they stay in the file the CLI saves. A request's media are
+ * compared wherever it carries them (flat mode keeps an MCP image inside its own call's result,
+ * bash-only sends it after the bash call's result) by type, name and size; the fixture's image and
+ * attach_file's have the same three, so their order within one request is not observed.
+ * Interactive goal continuations differ on purpose (design 13: a bash-only one waits for the user)
+ * and are not generated.
  */
 
 import fc from "fast-check";

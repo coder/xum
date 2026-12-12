@@ -524,15 +524,25 @@ function scriptedAnthropic(
   })(MODEL_ID);
 }
 
-/** The media parts of one request's prompt, as `mediaType:filename:length`. */
+/**
+ * The media parts of one request's prompt, as `mediaType:filename:length`, wherever the request
+ * carries them: a message's file parts (where the step's media extraction puts attach_file's media
+ * and a bash result's attachments) and the media a tool result keeps inline (flat mode's MCP
+ * image, as mcpToModelOutput converts it, live and on rebuild).
+ */
 function promptMedia(prompt: LanguageModelV3Prompt): string[] {
   const media: string[] = [];
+  const add = (mediaType: string, filename: string | undefined, data: unknown) =>
+    media.push(
+      `${mediaType}:${filename ?? ""}:${(typeof data === "string" ? data : String(data)).length}`
+    );
   for (const message of prompt) {
     if (typeof message.content === "string") continue;
     for (const part of message.content) {
-      if (part.type === "file") {
-        const data = typeof part.data === "string" ? part.data : String(part.data);
-        media.push(`${part.mediaType}:${part.filename ?? ""}:${data.length}`);
+      if (part.type === "file") add(part.mediaType, part.filename, part.data);
+      if (part.type !== "tool-result" || part.output.type !== "content") continue;
+      for (const item of part.output.value) {
+        if (item.type === "file-data") add(item.mediaType, item.filename, item.data);
       }
     }
   }
