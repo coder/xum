@@ -663,7 +663,6 @@ async function waitForChildReport(
   const report = await taskService.waitForAgentReport(task.taskId, {
     requestingWorkspaceId: workspaceId,
     backgroundOnMessageQueued: false,
-    bridged: true,
     timeoutMs: BRIDGED_CALL_MAX_WAIT_MS,
   });
   return {
