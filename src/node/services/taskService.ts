@@ -67,6 +67,7 @@ import {
   isActiveAgentTaskEntry,
   isDescendantAgentTaskUsingParentById,
   listAgentTaskWorkspaces,
+  newestOwnerChildCreatedAtMs,
   resolveWorkspaceAISettings,
   type AgentTaskIndex,
   type AgentTaskWorkspaceEntry,
@@ -75,6 +76,7 @@ import type { SubagentAttemptSettlementSource } from "@/node/services/subagentAt
 import { isTaskAttemptId, newTaskAttemptId } from "@/node/utils/taskAttemptId";
 import type { HistoryService } from "@/node/services/historyService";
 import type { InitStateManager } from "@/node/services/initStateManager";
+import { findOneShotJobTurnSelection } from "@/node/services/oneShotJobTurnSelection";
 import {
   SUBAGENT_FAILURE_ENVELOPE_TAG,
   parseSubagentReportEnvelope,
@@ -2868,7 +2870,16 @@ interface ParentStreamEndState extends ParentStreamEndContext {
   activeWorkspaceTurnIds: string[];
 }
 
-type ParentAutoResumeOptions = Awaited<ReturnType<TaskService["resolveParentAutoResumeOptions"]>>;
+/** The AI selection a resume of the parent runs on; see resolveParentAutoResumeOptions. */
+interface ParentAutoResumeOptions {
+  model: string;
+  agentId: string;
+  thinkingLevel?: ThinkingLevel;
+  reasoningMode?: OpenAIReasoningMode;
+  serviceTier?: ServiceTier;
+  /** Set when the selection is a one-shot turn's: the resume must not save it for the workspace. */
+  skipAiSettingsPersistence?: true;
+}
 
 /** A child (task) stream end's inputs, all snapshots taken before the child branch's awaits. */
 interface ChildStreamEndContext extends StreamEndAdmission {
@@ -3292,6 +3303,12 @@ type InterruptedTaskStatusMutation = "interrupted" | "preserved-completed-report
 
 interface ParentAutoResumeHint {
   agentId?: string;
+  /**
+   * The owner's sub-agent tasks (any depth) whose work this resume continues. The resume runs on
+   * the one-shot selection of the turn that started the newest of that work, unless a send since
+   * saved a selection (findOneShotJobTurnSelection).
+   */
+  jobTaskIds?: readonly string[];
 }
 
 /** Launch identity recorded with a workflow run reference; see AgentWorkflowRunReference. */
@@ -3391,6 +3408,17 @@ interface TerminalWakeDelivery extends TerminalWakeRevalidation {
 }
 
 type TerminalWakeSendResult = Awaited<ReturnType<WorkspaceHost["sendMessage"]>>;
+
+/**
+ * The sub-agents whose reports a terminal wake delivers: none when the non-workflow batch sits out
+ * the drain, and then the wake resumes for workflow runs alone.
+ */
+function deliveredSubagentReportTaskIds(candidates: TerminalDrainCandidates): string[] {
+  if (!candidates.hasNonWorkflowDeliverables) return [];
+  return candidates.agentNotifications
+    .filter((notification) => candidates.deliverableAgentNotificationIds.has(notification.id))
+    .map((notification) => notification.sourceId);
+}
 
 /**
  * Picks the newest launch-identity group among the remaining workflow wakes. The wakes without an
@@ -5430,6 +5458,8 @@ export class TaskService implements AgentTaskIntegration {
    * conversation metadata, so synthetic resumes preserve the parent's active agent.
    *
    * Precedence: stream-end event metadata → last non-compaction assistant message in history → workspace AI settings → defaults.
+   * The model, thinking level, reasoning mode and speed then follow a one-shot turn that started
+   * the hinted sub-agent work (withOneShotJobSelection).
    */
   private async resolveParentAutoResumeOptions(
     parentWorkspaceId: string,
@@ -5441,13 +5471,7 @@ export class TaskService implements AgentTaskIntegration {
     },
     fallbackModel: string,
     hint?: ParentAutoResumeHint
-  ): Promise<{
-    model: string;
-    agentId: string;
-    thinkingLevel?: ThinkingLevel;
-    reasoningMode?: OpenAIReasoningMode;
-    serviceTier?: ServiceTier;
-  }> {
+  ): Promise<ParentAutoResumeOptions> {
     // 1) Try stream-end hint metadata (available in handleStreamEnd path)
     // Compaction is internal bookkeeping, not an identity for resuming user work.
     let agentId = hint?.agentId === "compact" ? undefined : hint?.agentId;
@@ -5490,10 +5514,11 @@ export class TaskService implements AgentTaskIntegration {
     const workspace = parentEntry.workspace;
     const normalizedAgentId = normalizeAgentId(agentId, "");
     const bucket = normalizedAgentId ? workspace.aiSettingsByAgent?.[normalizedAgentId] : undefined;
+    const cfg = this.config.loadConfigOrDefault();
     const resolved = await resolveNodeAgentAiSettings({
       agentId,
       profile: "interactive",
-      cfg: this.config.loadConfigOrDefault(),
+      cfg,
       providersConfig: this.aiService.getProvidersConfig(),
       targetWorkspaceSettings: bucket ? targetWorkspaceBucketToLayer(bucket) : undefined,
       fallbacks: workspace.aiSettings
@@ -5508,17 +5533,52 @@ export class TaskService implements AgentTaskIntegration {
         : undefined,
       defaultModel: fallbackModel,
     });
-    return {
-      model: resolved.selected.model,
-      agentId,
-      thinkingLevel: resolved.selected.thinkingLevel,
-      ...(resolved.selected.serviceTier != null
-        ? { serviceTier: resolved.selected.serviceTier }
-        : {}),
-      ...(resolved.selected.reasoningMode != null
-        ? { reasoningMode: resolved.selected.reasoningMode }
-        : {}),
-    };
+    return this.withOneShotJobSelection(
+      parentWorkspaceId,
+      cfg,
+      {
+        model: resolved.selected.model,
+        agentId,
+        thinkingLevel: resolved.selected.thinkingLevel,
+        ...(resolved.selected.serviceTier != null
+          ? { serviceTier: resolved.selected.serviceTier }
+          : {}),
+        ...(resolved.selected.reasoningMode != null
+          ? { reasoningMode: resolved.selected.reasoningMode }
+          : {}),
+      },
+      hint
+    );
+  }
+
+  /**
+   * A one-shot send saves nothing for the workspace, so a resume for the sub-agent work it
+   * started would run on the saved selection: a cheap one-shot turn's report resumed the parent
+   * on the default model. The resume keeps the agent resolved from the conversation and runs on
+   * the selection of the turn that started the newest hinted child; its send keeps the one-shot
+   * mark, so a job the resume itself starts continues on it too.
+   */
+  private async withOneShotJobSelection(
+    parentWorkspaceId: string,
+    cfg: ProjectsConfig,
+    saved: ParentAutoResumeOptions,
+    hint: ParentAutoResumeHint | undefined
+  ): Promise<ParentAutoResumeOptions> {
+    const jobTaskIds = hint?.jobTaskIds ?? [];
+    if (jobTaskIds.length === 0) return saved;
+    const jobStartedAtMs = newestOwnerChildCreatedAtMs(
+      this.buildAgentTaskIndex(cfg),
+      parentWorkspaceId,
+      jobTaskIds
+    );
+    if (jobStartedAtMs == null) return saved;
+    const oneShot = await findOneShotJobTurnSelection(
+      this.historyService,
+      parentWorkspaceId,
+      jobStartedAtMs
+    );
+    if (oneShot == null) return saved;
+    return { agentId: saved.agentId, ...oneShot, skipAiSettingsPersistence: true };
   }
 
   private async isPlanLikeTaskWorkspace(entry: {
@@ -12034,6 +12094,7 @@ export class TaskService implements AgentTaskIntegration {
           parentWorkspaceId: targetWorkspaceId,
           parentEntry,
           content: prepared.triggerContent,
+          jobTaskIds: [spec.senderWorkspaceId],
           queueDispatchMode: spec.queueDispatchMode,
           resolveRecipientHold: true,
           preTurnMessages: [payloadRow],
@@ -12662,10 +12723,12 @@ export class TaskService implements AgentTaskIntegration {
     attempt: PeerSendAttempt,
     turn: PeerSendTurn
   ): Promise<PeerSendResult> {
+    // A descendant's message continues the sub-agent work the ancestor started.
     const resumeOptions = await this.resolveParentAutoResumeOptions(
       admission.targetId,
       admission.targetEntry,
-      defaultModel
+      defaultModel,
+      { jobTaskIds: [admission.senderWorkspaceId] }
     );
     return this.dispatchPeerSend(admission, attempt, turn, {
       model: resumeOptions.model,
@@ -12673,6 +12736,7 @@ export class TaskService implements AgentTaskIntegration {
       thinkingLevel: resumeOptions.thinkingLevel,
       reasoningMode: resumeOptions.reasoningMode,
       serviceTier: resumeOptions.serviceTier,
+      skipAiSettingsPersistence: resumeOptions.skipAiSettingsPersistence,
       muxMetadata: turn.triggerMuxMetadata,
     });
   }
@@ -15008,6 +15072,7 @@ export class TaskService implements AgentTaskIntegration {
         content: buildBusyOwnerSubagentAttentionPrompt(
           fresh.every((notification) => notification.terminalOutcome !== "completed")
         ),
+        jobTaskIds: fresh.map((notification) => notification.sourceId),
         sendRestrictions: restrictions,
         // Coalesces reports that arrive before the wake dispatches into one queued turn.
         queueDedupeKey: "busy-owner-subagent-attention",
@@ -15384,6 +15449,7 @@ export class TaskService implements AgentTaskIntegration {
     let currentWorkflowPrompts: readonly TerminalWorkflowWakeCandidate[] = [];
     let workflowInitiatingAgent: WorkflowWakeInitiatingAgent | undefined;
     let resumeOptions: ParentAutoResumeOptions | undefined;
+    const jobTaskIds = deliveredSubagentReportTaskIds(revalidation);
     let remainingWorkflowPrompts = revalidation.hasNonWorkflowDeliverables
       ? deliverableWorkflowPrompts.filter((candidate) => candidate.initiatingAgent == null)
       : deliverableWorkflowPrompts;
@@ -15407,7 +15473,7 @@ export class TaskService implements AgentTaskIntegration {
         ownerWorkspaceId,
         entry,
         defaultModel,
-        groupAgent != null ? { agentId: groupAgent.agentId } : undefined
+        { agentId: groupAgent?.agentId, jobTaskIds }
       );
       const groupRevalidation = await Promise.all(
         groupCandidates.map((candidate) =>
@@ -15436,7 +15502,8 @@ export class TaskService implements AgentTaskIntegration {
     resumeOptions ??= await this.resolveParentAutoResumeOptions(
       ownerWorkspaceId,
       entry,
-      defaultModel
+      defaultModel,
+      { jobTaskIds }
     );
     return this.composeTerminalWake(revalidation, {
       currentWorkflowPrompts,
@@ -15587,6 +15654,7 @@ export class TaskService implements AgentTaskIntegration {
       thinkingLevel: resumeOptions.thinkingLevel,
       reasoningMode: resumeOptions.reasoningMode,
       serviceTier: resumeOptions.serviceTier,
+      skipAiSettingsPersistence: resumeOptions.skipAiSettingsPersistence,
       ...(wakeRestrictions.toolPolicy != null ? { toolPolicy: wakeRestrictions.toolPolicy } : {}),
       ...(wakeRestrictions.disableWorkspaceAgents === true ? { disableWorkspaceAgents: true } : {}),
       ...(effectiveStrictPin != null ? { strictAgentResolution: effectiveStrictPin } : {}),
@@ -15928,6 +15996,7 @@ export class TaskService implements AgentTaskIntegration {
         parentWorkspaceId,
         parentEntry,
         content: reportContent,
+        jobTaskIds: [childWorkspaceId],
         queueDedupeKey: `${dedupePrefix}${toolCallId}`,
         // Reports are agent messages too (#4737): a parent that holds agent messages until its
         // turn ends gets this update at turn end instead of being cut at the next step.
@@ -15961,6 +16030,8 @@ export class TaskService implements AgentTaskIntegration {
       };
     };
     content: string;
+    /** The sub-agent tasks whose work the wake continues (see ParentAutoResumeHint.jobTaskIds). */
+    jobTaskIds: readonly string[];
     /** Coalesces repeated wakes for the same source (e.g. one agent_report tool call). */
     queueDedupeKey?: string;
     /** Queue ahead of hidden turn-end predecessors (see SendMessageInternalOptions). */
@@ -16004,7 +16075,8 @@ export class TaskService implements AgentTaskIntegration {
     const resumeOptions = await this.resolveParentAutoResumeOptions(
       parentWorkspaceId,
       params.parentEntry,
-      defaultModel
+      defaultModel,
+      { jobTaskIds: params.jobTaskIds }
     );
     const workspaceTurnMuxMetadata =
       await this.getWorkspaceTurnManager().getActiveWorkspaceTurnMuxMetadataForWorkspace(
@@ -16051,6 +16123,7 @@ export class TaskService implements AgentTaskIntegration {
         thinkingLevel: resumeOptions.thinkingLevel,
         reasoningMode: resumeOptions.reasoningMode,
         serviceTier: resumeOptions.serviceTier,
+        skipAiSettingsPersistence: resumeOptions.skipAiSettingsPersistence,
         ...(queueDispatchMode != null ? { queueDispatchMode } : {}),
         ...(params.sendRestrictions?.toolPolicy != null
           ? { toolPolicy: params.sendRestrictions.toolPolicy }
@@ -20469,11 +20542,12 @@ export class TaskService implements AgentTaskIntegration {
    */
   private async recheckParentBlockersBeforeResume(state: ParentStreamEndState): Promise<void> {
     const { workspaceId } = state;
+    // The resume asks the parent to await its blockers, so it continues their work.
     const resumeOptions = await this.resolveParentAutoResumeOptions(
       workspaceId,
       state.entry,
       defaultModel,
-      state.event.metadata
+      { agentId: state.event.metadata.agentId, jobTaskIds: state.blockingTaskIds }
     );
 
     state.activeWorkspaceTurnIds =
@@ -20569,6 +20643,7 @@ export class TaskService implements AgentTaskIntegration {
       thinkingLevel: resumeOptions.thinkingLevel,
       reasoningMode: resumeOptions.reasoningMode,
       serviceTier: resumeOptions.serviceTier,
+      skipAiSettingsPersistence: resumeOptions.skipAiSettingsPersistence,
       ...(workspaceTurnMuxMetadata != null ? { muxMetadata: workspaceTurnMuxMetadata } : {}),
     };
     // Admission classification: in-owner auto-resume continues the same attempt (no rotation).
