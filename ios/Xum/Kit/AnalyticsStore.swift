@@ -42,9 +42,9 @@ enum Load<T: Equatable>: Equatable {
 /// The analytics dashboard's store: fires every analytics route with the web's exact payloads
 /// (useAnalytics.ts), decodes each answer into its section, and keeps one section's failure from
 /// touching the others. A failed reload shows the error in place of the data (the web's
-/// SummaryCards/SpendChart render `error` instead), except a connection loss, which keeps what is
-/// on screen (useAnalytics isConnectionLostError). The web computes every range in UTC and only
-/// the spend chart follows the selected zone (AnalyticsDashboard.tsx).
+/// SummaryCards/SpendChart render `error` instead), except a lost connection, which keeps what is
+/// on screen. The web computes every range in UTC and only the spend chart follows the selected
+/// zone (AnalyticsDashboard.tsx).
 @MainActor @Observable
 final class AnalyticsStore {
     struct ProjectOption: Equatable, Sendable {
@@ -180,9 +180,12 @@ final class AnalyticsStore {
     }
 
     /// Success replaces the section. A failure shows the error in place of the data (the web renders
-    /// `error` instead of the chart, SummaryCards.tsx), except a connection loss, which keeps what
-    /// is on screen (useAnalytics isConnectionLostError). A stale run or a cancelled reload never
-    /// writes.
+    /// `error` instead of the chart, SummaryCards.tsx), except a lost connection: APIClient wraps
+    /// every URLSession failure as `.transport` and fires `onTransportFailure` (the app's offline
+    /// state), the iOS stand-in for the web's connection-link loss (useAnalytics
+    /// isConnectionLostError). What is on screen then stays until a later refresh; a section with
+    /// nothing shown yet takes the failure copy so it is not stuck loading. A stale run or a
+    /// cancelled reload never writes.
     private func set<T: Equatable>(_ keyPath: ReferenceWritableKeyPath<AnalyticsStore, Load<T>>,
                                    _ answer: Answer, _ decode: (JSONValue?) -> T?, _ prefix: String, _ run: Int) {
         guard run == loadRun, !Task.isCancelled else { return }
@@ -190,31 +193,13 @@ final class AnalyticsStore {
             self[keyPath: keyPath] = .loaded(value)
             return
         }
-        if let error = answer.error, Self.isConnectionLost(error) { return }
-        let reason = answer.error.map(Self.message) ?? "the server sent an unexpected payload."
-        self[keyPath: keyPath] = .failed("\(prefix) \(reason)")
-    }
-
-    /// The web ignores connection-link errors entirely (connectionLink.ts): what is on screen
-    /// stays until a later refresh succeeds, and no error is shown. iOS has no error class for
-    /// this, so a transport error is a connection loss when its text is a known offline marker
-    /// or a raw NSURLErrorDomain code that means the link is down (the system's localized
-    /// strings are not always present: "(NSURLErrorDomain error -1009.)").
-    private static let offlineMarkers = ["appears to be offline", "network connection was lost",
-                                         "request timed out", "could not connect to the server"]
-
-    private static let offlineURLErrorCodes: Set<Int> = [
-        URLError.timedOut.rawValue, URLError.cannotConnectToHost.rawValue,
-        URLError.networkConnectionLost.rawValue, URLError.dnsLookupFailed.rawValue,
-        URLError.notConnectedToInternet.rawValue,
-    ]
-
-    private static func isConnectionLost(_ error: APIError) -> Bool {
-        guard case .transport(let message) = error else { return false }
-        if offlineMarkers.contains(where: message.localizedCaseInsensitiveContains) { return true }
-        guard let marker = message.range(of: "NSURLErrorDomain error -") else { return false }
-        let digits = message[marker.upperBound...].prefix(while: \.isNumber)
-        return Int(digits).map { offlineURLErrorCodes.contains(-$0) } == true
+        if let error = answer.error {
+            if case .transport = error, self[keyPath: keyPath].value != nil { return }
+            let reason = Self.message(error)
+            self[keyPath: keyPath] = .failed("\(prefix) \(reason)")
+            return
+        }
+        self[keyPath: keyPath] = .failed("\(prefix) the server sent an unexpected payload.")
     }
 
     /// The server's or the transport's own words where there are any (APIError.errorDescription:

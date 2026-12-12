@@ -11,6 +11,8 @@ private final class AnalyticsBackend: @unchecked Sendable {
     private var calls: [(String, JSONValue?)] = []
     var answers: [String: String] = [:]
     var failures: Set<String> = []
+    /// Routes answered with an HTTP error status (a `.http` failure, not a lost connection).
+    var httpErrors: [String: (Int, String)] = [:]
     var transportErrors: [String: Error] = [:]
     var delays: [String: UInt64] = [:]
 
@@ -26,6 +28,9 @@ private final class AnalyticsBackend: @unchecked Sendable {
         let p = procedure(req)
         lock.withLock { calls.append((p, req.httpBody.flatMap { JSONValue.parse($0) })) }
         if let error = lock.withLock({ transportErrors[p] }) { throw error }
+        if let (code, body) = lock.withLock({ httpErrors[p] }) {
+            return (Data(body.utf8), HTTPURLResponse(url: req.url!, statusCode: code, httpVersion: nil, headerFields: nil)!)
+        }
         if lock.withLock({ failures.contains(p) }) {
             throw URLError(.badServerResponse)
         }
@@ -183,7 +188,7 @@ struct AnalyticsStoreTests {
         let s = store(backend)
         await s.load()
 
-        backend.failures = ["analytics/getSummary", "analytics/getSpendOverTime"]
+        backend.httpErrors = ["analytics/getSummary": (500, "{}"), "analytics/getSpendOverTime": (500, "{}")]
         await s.load()
         await wait { backend.recorded().count == 20 }
 
@@ -193,20 +198,36 @@ struct AnalyticsStoreTests {
         #expect(s.delegation.value?.totalChildren == 3)
     }
 
-    /// A connection loss keeps what is on screen and shows no error (useAnalytics
-    /// isConnectionLostError): the next refresh recovers it.
+    /// A lost connection (APIClient wraps every URLSession failure as `.transport` and fires
+    /// onTransportFailure, the app's offline state) keeps what is on screen and shows no error;
+    /// the next refresh recovers it.
     @Test func aConnectionLossKeepsTheShownData() async throws {
         let backend = AnalyticsBackend()
         seedAnswers(backend)
         let s = store(backend)
         await s.load()
 
-        backend.transportErrors = ["analytics/getSummary": URLError(.notConnectedToInternet)]
+        backend.transportErrors = ["analytics/getSummary": APIError.transport("anything")]
         await s.load()
         await wait { backend.recorded().count == 20 }
 
         #expect(s.summary.failedMessage == nil)
         #expect(s.summary.value?.totalSpendUsd == 12.5)
+        #expect(s.spend.value?.count == 1)
+    }
+
+    /// A lost connection with nothing on screen yet takes the failure copy instead of hanging
+    /// in loading (the web leaves such a section on its skeleton; the phone has no reconnect
+    /// refetch to rely on).
+    @Test func aConnectionLossWithNothingShownShowsTheFailureCopy() async throws {
+        let backend = AnalyticsBackend()
+        seedAnswers(backend)
+        backend.transportErrors = ["analytics/getSummary": APIError.transport("anything")]
+        let s = store(backend)
+        await s.load()
+        await wait { s.summary.failedMessage != nil }
+
+        #expect(s.summary.failedMessage?.hasPrefix("Failed to load analytics summary:") == true)
         #expect(s.spend.value?.count == 1)
     }
 
