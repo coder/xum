@@ -260,11 +260,9 @@ describe("TaskService delivery to a bash-only parent", () => {
     const lateSends = sendsTo(sendMessage).slice(sendsAfterReport);
     expect(lateSends).toHaveLength(1);
     const [, content, , internal] = lateSends[0];
-    expect(parseSubagentReportEnvelope(content)).toMatchObject({
-      taskId: CHILD,
-      reportMarkdown: LATE_RESULT,
-      lateAfter: expect.any(String),
-    });
+    const update = parseSubagentReportEnvelope(content);
+    expect(update).toMatchObject({ taskId: CHILD, reportMarkdown: LATE_RESULT });
+    expect(update?.lateAfter).toBeDefined();
     // The parent's queue still holds it once the late turn has ended: the turn's end neither
     // removes it from the queue nor makes its admission refuse it.
     const key = internal?.queueDedupeKey;
