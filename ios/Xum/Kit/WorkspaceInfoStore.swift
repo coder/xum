@@ -197,7 +197,6 @@ final class WorkspaceInfoStore {
     private let client: APIClient
 
     private(set) var usage: [ModelUsage] = []
-    private(set) var contextTokens: Int?
     private(set) var contextModel: String?
     private(set) var usageLoaded = false
     private(set) var timing: WorkspaceStats?
@@ -306,10 +305,7 @@ final class WorkspaceInfoStore {
         cacheParts = ledger + Array(subagentByModel.values)
         subagentCost = subagentByModel.values.reduce(0) { $0 + $1.cost }
         subagentCount = subagentByModel.isEmpty ? 0 : count
-        if let u = r["lastRequest"]?["usage"] {
-            contextTokens = ["input", "cached", "cacheCreate"].reduce(0) { $0 + (u[$1]?["tokens"]?.int ?? 0) }
-            contextModel = r["lastRequest"]?["model"]?.string
-        }
+        contextModel = r["lastRequest"]?["model"]?.string ?? contextModel
         usageLoaded = true
     }
 
