@@ -8,6 +8,13 @@ export const BASH_DEFAULT_TIMEOUT_SECS = 60;
 // model at least one more step (the move result, then a wait or the exit wake).
 export const BASH_ONLY_DEFAULT_ASYNC_AFTER_MS = 60_000;
 
+// How long a bash-only sub-agent's own background process (`&`, async_after_ms) holds the
+// sub-agent's report: it waits for one by ending its turn, and the exit wake resumes it. Of 45
+// such jobs in bash-only sub-agents on one host, 37 ended within 10 minutes and the rest ran 25
+// minutes or more. Past this, Xum resumes the sub-agent to wait in the foreground or report, so a
+// server it leaves running delays its report by this much.
+export const BASH_ONLY_REPORT_HOLD_MS = 10 * 60 * 1000;
+
 // tmpfile policy limits (AI agent - conservative for LLM context)
 export const BASH_HARD_MAX_LINES = 300;
 export const BASH_MAX_TOTAL_BYTES = 16 * 1024; // 16KB total output to show agent

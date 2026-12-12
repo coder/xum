@@ -484,6 +484,46 @@ describe("WorkspaceService bash monitor wake reconciler wiring", () => {
         await fsPromises.rm(gate, { force: true });
       });
     });
+
+    // A sub-agent reports after its processes exited (TaskService.publishChildFinalReport): their
+    // wakes would only reawaken it for a stale late report, while a process still running wakes it.
+    test("retiring settled exit wakes ends the wake of an exited process; a running one still wakes", async () => {
+      await withRealManager(async (h, manager) => {
+        const gate = path.join(os.tmpdir(), `exit-wake-retire-gate-${process.pid}-${Date.now()}`);
+        // A turn runs, so neither exit can wake the owner yet.
+        await h.session.sendMessage("original", { model: h.model, agentId: "exec" });
+        const exited = await spawnWithExitWake(h, manager, "exit 0", "exit-wake-read");
+        const running = await spawnWithExitWake(
+          h,
+          manager,
+          `while [ ! -f '${gate}' ]; do sleep 0.05; done; exit 0`,
+          "exit-wake-still-running"
+        );
+        assert(exited.success && running.success, "spawn failed");
+        await waitForCondition(
+          () =>
+            manager
+              .pullMonitorWakeSignals(h.workspaceId)
+              .some(
+                (snapshot) => snapshot.processId === exited.processId && snapshot.terminal != null
+              ),
+          { timeoutMs: 10_000 }
+        );
+
+        h.service.retireSettledExitWakes(h.workspaceId);
+        await h.complete();
+        await h.reconciler.reconcile(h.workspaceId);
+        expect(h.requests).toHaveLength(1);
+
+        await fsPromises.writeFile(gate, "");
+        await waitForCondition(() => h.requests.length > 1, { timeoutMs: 10_000 });
+        const rows = await userRows(h);
+        const wake = JSON.stringify(rows[rows.length - 1].parts);
+        expect(wake).toContain(`${running.outputDir}/output.log`);
+        expect(wake).not.toContain(`${exited.outputDir}/output.log`);
+        await fsPromises.rm(gate, { force: true });
+      });
+    });
   });
 
   test("a wake row already in history is consumed without a dispatch, even behind a compaction boundary", async () => {
