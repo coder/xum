@@ -709,6 +709,9 @@ async function main(): Promise<number> {
   // total + delta-since-last-step, making it easy to see which remote phase
   // (sync / fetch / worktree add / hook) dominates startup latency.
   let workspacePath = projectDir;
+  // A Docker workspace is named by the project and branch it was created under (its container
+  // name derives from them), so the session's metadata must carry them, and teardown removes it.
+  let dockerWorkspace: { runtime: Runtime; branchName: string } | null = null;
   if (runtimeConfig.type === "docker" || runtimeConfig.type === "ssh") {
     // STARTUP-PERF: For SSH runtimes with a tilde-prefixed `srcBaseDir`
     // (e.g. `~/mux`), resolve the tilde to an absolute remote path *once*
@@ -818,6 +821,7 @@ async function main(): Promise<number> {
     // Docker maps to /src in-container; SSH returns the remote checkout path.
     // eslint-disable-next-line @typescript-eslint/no-non-null-assertion -- legacy site from before the ban; remove when touching this line
     workspacePath = createResult.workspacePath!;
+    if (runtimeConfig.type === "docker") dockerWorkspace = { runtime, branchName };
   }
 
   // Initialize workspace metadata (ephemeral - stored in temp dir)
@@ -825,6 +829,9 @@ async function main(): Promise<number> {
     workspacePath,
     projectName: path.basename(projectDir),
     runtimeConfig,
+    runtimeIdentity: dockerWorkspace
+      ? { projectPath: projectDir, workspaceName: dockerWorkspace.branchName }
+      : undefined,
   });
 
   // Note: taskService.initialize() is intentionally NOT called. It resumes tasks from a
@@ -1497,6 +1504,7 @@ async function main(): Promise<number> {
       }
     }
   } finally {
+    const dockerWorkspaceToDelete = keepBackgroundProcesses ? null : dockerWorkspace;
     // Teardown failures must not flip a finished run into exit 1: a rejection
     // here would reach main().catch after run-complete was already emitted,
     // and benchmark harnesses then discard the whole trial as an infra error.
@@ -1531,6 +1539,23 @@ async function main(): Promise<number> {
             ]),
         // After the processes end, so none keeps the bridge into teardown.
         { name: "xumToolBridge.stop", run: () => xumToolBridge.stop() },
+        // The run's container is as ephemeral as its config. Kept with the background
+        // processes it would kill.
+        ...(dockerWorkspaceToDelete == null
+          ? []
+          : [
+              {
+                name: "dockerWorkspace.delete",
+                run: async () => {
+                  const deleted = await dockerWorkspaceToDelete.runtime.deleteWorkspace(
+                    projectDir,
+                    dockerWorkspaceToDelete.branchName,
+                    true
+                  );
+                  if (!deleted.success) throw new Error(deleted.error);
+                },
+              },
+            ]),
         // Hygiene, as in ServiceContainer.dispose: the watches are non-persistent, so they
         // never hold the process open, but no callback reaches torn-down services.
         { name: "config.stopWatchingConfigFile", run: () => config.stopWatchingConfigFile() },

@@ -24,18 +24,30 @@ const MOCK_MODEL = "mock-model";
 
 const describeIntegration = shouldRunIntegrationTests() ? describe : describe.skip;
 
-function writeText(response: http.ServerResponse, text: string): void {
-  const chunk = (delta: Record<string, unknown>, finishReason: string | null) => ({
+// Only the fixture image has /etc/alpine-release, so the marker proves the bash call ran there.
+const CONTAINER_PROBE = "test -f /etc/alpine-release && pwd && echo in-run-container";
+
+function writeSse(
+  response: http.ServerResponse,
+  delta: Record<string, unknown>,
+  finishReason: string
+): void {
+  const chunk = (chunkDelta: Record<string, unknown>, reason: string | null) => ({
     id: "chatcmpl-mock",
     object: "chat.completion.chunk",
     created: 1,
     model: MOCK_MODEL,
-    choices: [{ index: 0, delta, finish_reason: finishReason }],
+    choices: [{ index: 0, delta: chunkDelta, finish_reason: reason }],
   });
   response.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-cache" });
-  response.write(`data: ${JSON.stringify(chunk({ role: "assistant", content: text }, null))}\n\n`);
-  response.write(`data: ${JSON.stringify(chunk({}, "stop"))}\n\n`);
+  response.write(`data: ${JSON.stringify(chunk({ role: "assistant", ...delta }, null))}\n\n`);
+  response.write(`data: ${JSON.stringify(chunk({}, finishReason))}\n\n`);
   response.end("data: [DONE]\n\n");
+}
+
+interface ChatRequest {
+  messages?: Array<{ role?: string; content?: unknown }>;
+  tools?: Array<{ function?: { name?: string } }>;
 }
 
 function runCli(args: string[], env: NodeJS.ProcessEnv) {
@@ -61,6 +73,7 @@ function containersNamedFor(projectName: string): string[] {
 describeIntegration("xum run with the docker runtime", () => {
   let tmp: string;
   let fixture: http.Server;
+  const toolResults: string[] = [];
 
   beforeAll(async () => {
     if (!(await isDockerAvailable())) {
@@ -74,8 +87,38 @@ describeIntegration("xum run with the docker runtime", () => {
     ]);
     tmp = await fs.mkdtemp(path.join(os.tmpdir(), "xum-run-docker-"));
     fixture = http.createServer((request, response) => {
-      request.resume();
-      request.on("end", () => writeText(response, "Done in the container."));
+      const chunks: Buffer[] = [];
+      request.on("data", (data: Buffer) => chunks.push(data));
+      request.on("end", () => {
+        const body = JSON.parse(Buffer.concat(chunks).toString("utf8")) as ChatRequest;
+        const last = body.messages?.at(-1);
+        const isAgentTurn = (body.tools ?? []).some((tool) => tool.function?.name === "bash");
+        if (last?.role === "tool") {
+          toolResults.push(JSON.stringify(last.content));
+          writeSse(response, { content: "Done in the container." }, "stop");
+        } else if (isAgentTurn) {
+          writeSse(
+            response,
+            {
+              tool_calls: [
+                {
+                  index: 0,
+                  id: "call-bash-probe",
+                  type: "function",
+                  function: {
+                    name: "bash",
+                    arguments: JSON.stringify({ script: CONTAINER_PROBE }),
+                  },
+                },
+              ],
+            },
+            "tool_calls"
+          );
+        } else {
+          // Side requests (titles, status) carry no agent tools.
+          writeSse(response, { content: "ok" }, "stop");
+        }
+      });
     });
     await new Promise<void>((resolve) => fixture.listen(0, "127.0.0.1", resolve));
   }, 180_000);
@@ -127,6 +170,9 @@ describeIntegration("xum run with the docker runtime", () => {
       expect(result.stderr).not.toContain("No such container");
       expect(result.stdout).toContain('"type":"run-complete"');
       expect(result.exitCode).toBe(0);
+      expect(toolResults).toHaveLength(1);
+      expect(toolResults[0]).toContain("/src");
+      expect(toolResults[0]).toContain("in-run-container");
       expect(containersNamedFor(projectName)).toEqual([]);
     } finally {
       for (const name of containersNamedFor(projectName)) {

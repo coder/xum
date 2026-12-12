@@ -4590,10 +4590,15 @@ export class AgentSession {
     workspacePath: string;
     projectName?: string;
     runtimeConfig?: RuntimeConfig;
+    /**
+     * The project path and workspace name a runtime created the workspace under (a Docker
+     * container is named after them). Without it, the workspace is a host directory.
+     */
+    runtimeIdentity?: { projectPath: string; workspaceName: string };
   }): Promise<void> {
     this.assertNotDisposed("ensureMetadata");
     assert(args, "ensureMetadata requires arguments");
-    const { workspacePath, projectName, runtimeConfig } = args;
+    const { workspacePath, projectName, runtimeConfig, runtimeIdentity } = args;
 
     assert(typeof workspacePath === "string", "workspacePath must be a string");
     const trimmedWorkspacePath = workspacePath.trim();
@@ -4626,7 +4631,14 @@ export class AgentSession {
     let workspaceName: string;
     let derivedProjectName: string;
 
-    if (isUnderSrcBaseDir) {
+    if (runtimeIdentity) {
+      derivedProjectPath = runtimeIdentity.projectPath;
+      workspaceName = runtimeIdentity.workspaceName;
+      derivedProjectName =
+        projectName && projectName.trim().length > 0
+          ? projectName.trim()
+          : PlatformPaths.basename(derivedProjectPath) || "unknown";
+    } else if (isUnderSrcBaseDir) {
       // Standard worktree mode: workspace is under ~/.xum/src/project/branch
       derivedProjectPath = path.dirname(normalizedWorkspacePath);
       workspaceName = PlatformPaths.basename(normalizedWorkspacePath);
