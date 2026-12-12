@@ -35,6 +35,7 @@ import assert from "@/common/utils/assert";
 import * as os from "os";
 import type { SendMessageOptions } from "@/common/orpc/types";
 import { createMuxMessage, type MuxMessageMetadata } from "@/common/types/message";
+import type { WorkspaceActivitySnapshot } from "@/common/types/workspace";
 import { WorkspaceGoalService } from "./workspaceGoalService";
 import { waitForCondition } from "./testDispatchHelpers";
 import {
@@ -484,6 +485,62 @@ describe("WorkspaceService bash monitor wake reconciler wiring", () => {
         await fsPromises.rm(gate, { force: true });
       });
     });
+
+    // The sidebar's waiting dot reads this count from the workspace's activity: the renderer
+    // gets it from the activity stream and from getActivityList after a reconnect.
+    test.each(["exits on its own", "is terminated", "has its wake canceled"] as const)(
+      "the activity counts a running exit wake apart from armed monitors until the process %s",
+      async (ending) => {
+        await withRealManager(async (h, manager) => {
+          const gate = path.join(os.tmpdir(), `exit-wake-count-${process.pid}-${Date.now()}`);
+          const emitted: Array<WorkspaceActivitySnapshot | null> = [];
+          h.service.on("activity", (event: { workspaceId: string; activity: unknown }) => {
+            if (event.workspaceId === h.workspaceId) {
+              emitted.push(event.activity as WorkspaceActivitySnapshot | null);
+            }
+          });
+          const spawned = await spawnWithExitWake(
+            h,
+            manager,
+            `while [ ! -f '${gate}' ]; do sleep 0.05; done; exit 0`,
+            "exit-wake-count"
+          );
+          assert(spawned.success, "spawn failed");
+          await waitForCondition(() => emitted.at(-1)?.activeBashExitWakeCount === 1, {
+            timeoutMs: 4_000,
+          });
+          const listed = (await h.service.getActivityList())?.[h.workspaceId];
+          expect(listed?.activeBashExitWakeCount).toBe(1);
+          // Calibration: an exit wake is no armed monitor, so the consumers of that count
+          // (the chat barrier, keep-awake, cache keep-warm) never see a dev server.
+          expect(listed?.activeBashMonitorCount).toBeUndefined();
+
+          if (ending === "exits on its own") {
+            await fsPromises.writeFile(gate, "");
+          } else if (ending === "is terminated") {
+            await manager.terminate(spawned.processId, { monitorDisposition: "discard" });
+          } else {
+            const createdAt = manager
+              .pullMonitorWakeSignals(h.workspaceId)
+              .find((snapshot) => snapshot.processId === spawned.processId)?.createdAt;
+            assert(createdAt != null, "the exit wake is armed");
+            manager.cancelExitWake(spawned.processId, createdAt);
+          }
+          await waitForCondition(
+            () => emitted.length > 0 && emitted.at(-1)?.activeBashExitWakeCount == null,
+            { timeoutMs: 4_000 }
+          );
+          if (ending === "exits on its own") {
+            await waitForCondition(() => h.requests.length > 0, { timeoutMs: 4_000 });
+            await h.complete();
+          }
+          expect((await h.service.getActivityList())?.[h.workspaceId]?.activeBashExitWakeCount).toBe(
+            undefined
+          );
+          await fsPromises.rm(gate, { force: true });
+        });
+      }
+    );
   });
 
   test("a wake row already in history is consumed without a dispatch, even behind a compaction boundary", async () => {
