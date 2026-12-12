@@ -298,9 +298,9 @@ describe("a bash-only result and the xum tool calls it made", () => {
       ...(await fs.readFile(path.join(dir, "second.txt"), "utf8")).split("\n"),
     ].filter((line) => line.startsWith("[image/png saved to "));
     expect(lines).toHaveLength(80);
-    expect(lines.filter((line) => line.endsWith("and attached to this bash call's result]"))).toEqual(
-      lines.slice(0, MAX_EXTRACTED_TOOL_MEDIA_PARTS_PER_REQUEST)
-    );
+    expect(
+      lines.filter((line) => line.endsWith("and attached to this bash call's result]"))
+    ).toEqual(lines.slice(0, MAX_EXTRACTED_TOOL_MEDIA_PARTS_PER_REQUEST));
   });
 
   // A request carries audio as an omission note, so the result takes none and keeps the budget
