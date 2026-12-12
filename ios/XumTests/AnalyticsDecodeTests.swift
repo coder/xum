@@ -151,8 +151,11 @@ struct AnalyticsDecodeTests {
         ])
         #expect(stacks.count == 2)
         #expect(stacks[0].bucket == "2026-02-23")
-        #expect(stacks[0].items == [("claude", 3.0), ("gpt", 1.5)])
+        // Tuples are not Equatable-conforming, so the stacks compare via their fields.
+        #expect(stacks[0].items.map(\.model) == ["claude", "gpt"])
+        #expect(stacks[0].items.map(\.costUsd) == [3.0, 1.5])
         #expect(stacks[1].bucket == "2026-02-24")
-        #expect(stacks[1].items == [("gpt", 2.0)])
+        #expect(stacks[1].items.map(\.model) == ["gpt"])
+        #expect(stacks[1].items.map(\.costUsd) == [2.0])
     }
 }

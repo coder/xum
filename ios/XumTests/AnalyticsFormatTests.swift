@@ -18,7 +18,9 @@ struct AnalyticsFormatTests {
     @Test func subDollarAxisTicksKeepPrecisionPastTheFirstNonZero() {
         #expect(AnalyticsFormat.usdAxisTick(1500) == "$1,500.00")
         #expect(AnalyticsFormat.usdAxisTick(0) == "$0.00")
-        #expect(AnalyticsFormat.usdAxisTick(0.005) == "$0.00500")
+        // minimumFractionDigits 2 does not pad to the full digit count (verified against the
+        // web's Intl formatter: $0.005, not $0.00500).
+        #expect(AnalyticsFormat.usdAxisTick(0.005) == "$0.005")
         #expect(AnalyticsFormat.usdAxisTick(0.000001234) == "$0.00000123")
     }
 

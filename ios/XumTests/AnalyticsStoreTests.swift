@@ -35,9 +35,12 @@ private final class AnalyticsBackend: @unchecked Sendable {
 @MainActor
 struct AnalyticsStoreTests {
     private func store(_ backend: AnalyticsBackend) -> AnalyticsStore {
-        AnalyticsStore(client: APIClient(
-            baseURL: URL(string: "https://analytics.test/")!, credential: .token("t"),
-            transport: backend.transport))
+        // Fixed clock (2026-12-12T15:30Z) so the pinned range boundaries stay deterministic.
+        AnalyticsStore(
+            client: APIClient(
+                baseURL: URL(string: "https://analytics.test/")!, credential: .token("t"),
+                transport: backend.transport),
+            now: Date(timeIntervalSince1970: 1_797_094_200))
     }
 
     private func wait(_ until: () -> Bool) async {
@@ -96,7 +99,8 @@ struct AnalyticsStoreTests {
         #expect(names.contains("projects/list"))
         #expect(backend.recorded().count == 10)
 
-        let byName = Dictionary(uniqueKeysWithValues: backend.recorded().map { ($0.0, $0.1) })
+        // Drop the nil-body calls (projects/list is void-input) so the bodies subscript directly.
+        let byName = Dictionary(uniqueKeysWithValues: backend.recorded().compactMap { call in call.1.map { (call.0, $0) } })
         #expect(byName["analytics/getSummary"]?["projectPath"] == .string("/a/duo"))
         #expect(byName["analytics/getSummary"]?["from"] == .string("2026-12-06T00:00:00Z"))
         #expect(byName["analytics/getSummary"]?["to"] == .null)
@@ -159,8 +163,9 @@ struct AnalyticsStoreTests {
 
         await wait { s.summary.failedMessage != nil }
         #expect(s.timing.failedMessage != nil)
-        #expect(s.spend.value.isEmpty == true)
-        #expect(s.delegation.value.totalChildren == 3)
+        // The other sections load (spend keeps its seeded row); only the failed ones fail.
+        #expect(s.spend.value?.count == 1)
+        #expect(s.delegation.value?.totalChildren == 3)
     }
 
     /// Revalidating the same filters keeps what is on screen (the web's stale-while-revalidate);
