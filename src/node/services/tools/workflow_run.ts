@@ -304,13 +304,18 @@ type WorkflowRunToolArgs = z.output<typeof BashOnlyWorkflowRunToolArgsSchema> & 
   run_in_background?: boolean | null;
 };
 
+function workflowRunInputSchema(
+  config: ToolConfiguration
+): typeof BashOnlyWorkflowRunToolArgsSchema | typeof TOOL_DEFINITIONS.workflow_run.schema {
+  return config.bashVariant === "bashOnly"
+    ? BashOnlyWorkflowRunToolArgsSchema
+    : TOOL_DEFINITIONS.workflow_run.schema;
+}
+
 export const createWorkflowRunTool: ToolFactory = (config: ToolConfiguration) => {
   return tool({
     description: TOOL_DEFINITIONS.workflow_run.description,
-    inputSchema:
-      config.bashVariant === "bashOnly"
-        ? BashOnlyWorkflowRunToolArgsSchema
-        : TOOL_DEFINITIONS.workflow_run.schema,
+    inputSchema: workflowRunInputSchema(config),
     execute: async (args: WorkflowRunToolArgs, options): Promise<unknown> => {
       const workspaceId = requireWorkspaceId(config, "workflow_run");
       const workflowService = requireWorkflowService(config);
