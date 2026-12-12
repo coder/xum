@@ -2,6 +2,8 @@
 // getNestedToolStatus through mcpAppViewsStore, so anything imported here lands in every
 // page's first-load JS (#6349). Rendering helpers stay in toolUtils.tsx.
 
+import { isMCPErrorResult } from "@/common/utils/tools/mcpErrorResult";
+
 export type ToolStatus =
   | "pending"
   | "executing"
@@ -13,14 +15,14 @@ export type ToolStatus =
 
 /**
  * Determine if a tool output indicates failure.
- * Handles both `{ success: false }` and `{ error: "..." }` shapes.
+ * Handles `{ success: false }`, `{ error: "..." }` and MCP error results.
  * Note: Use isToolErrorResult() when you need type narrowing.
  */
 export function isFailedToolOutput(output: unknown): boolean {
   if (!output || typeof output !== "object") return false;
   if ("success" in output && (output as { success: unknown }).success === false) return true;
   if ("error" in output) return true;
-  return false;
+  return isMCPErrorResult(output);
 }
 
 /**

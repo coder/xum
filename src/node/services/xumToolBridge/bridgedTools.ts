@@ -19,7 +19,7 @@ import { isToolInputIssueArray } from "@/common/utils/tools/formatToolInputIssue
 import { unsanitizedTool } from "@/common/utils/tools/schemaSanitizer";
 import { isToolContentResult } from "@/common/utils/tools/toolContentResult";
 import { getMCPServerInputSchema } from "@/node/services/mcpClient";
-import { isMCPErrorContentOutput } from "@/node/services/mcpResultTransform";
+import { isMCPErrorContentOutput } from "@/common/utils/tools/mcpErrorResult";
 import { isRefusedForTurn } from "@/node/services/toolAssembly";
 import { compactToolInputSchema } from "@/node/services/toolSchemaCompactionMiddleware";
 import { modelFacingToolOutput } from "@/node/utils/messages/stripWorkflowRunRecordsFromModelMessages";

@@ -33,6 +33,7 @@ import {
   getContextBoundaryKind,
 } from "@/common/utils/messages/compactionBoundary";
 import { isPlainObject } from "@/common/utils/isPlainObject";
+import { isMCPErrorResult } from "@/common/utils/tools/mcpErrorResult";
 import { isRefusalFinishReason } from "@/common/utils/messages/refusalFinishReason";
 import { getAuthenticPlanReviewRecord } from "@/common/utils/planReview/planReviewEnvelope";
 import { isDynamicToolPart, type DynamicToolPart } from "@/common/types/toolParts";
@@ -49,7 +50,8 @@ export function hasSuccessResult(result: unknown): boolean {
 
 /**
  * Check if a tool result indicates failure.
- * Handles both explicit failure ({ success: false }) and implicit failure ({ error: "..." })
+ * Handles explicit failure ({ success: false }), implicit failure ({ error: "..." }) and MCP
+ * error results, which carry no success marker.
  */
 export function hasFailureResult(result: unknown): boolean {
   if (typeof result !== "object" || result === null) return false;
@@ -57,7 +59,7 @@ export function hasFailureResult(result: unknown): boolean {
   if ("success" in result && result.success === false) return true;
   // Implicit failure - error field present
   if ("error" in result && result.error) return true;
-  return false;
+  return isMCPErrorResult(result);
 }
 
 /**
