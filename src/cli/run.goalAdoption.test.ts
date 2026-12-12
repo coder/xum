@@ -183,6 +183,9 @@ async function runScenario(scenario: Scenario): Promise<RunResult> {
       await Bun.$`${BUN_EXECUTABLE} ${INDEX_ENTRY} run --dir ${repo} --model ${`${MOCK_PROVIDER}:${MOCK_MODEL}`} --mode ${scenario === "plan" ? "plan" : "exec"} --json ${goalArgs} ${`Scenario ${scenario}`}`
         .env({
           ...process.env,
+          // The fixture is the only model: no provider key reaches the CLI.
+          ANTHROPIC_API_KEY: undefined,
+          OPENAI_API_KEY: undefined,
           XUM_ROOT: xumRoot,
           MUX_ROOT: xumRoot,
           NO_COLOR: "1",

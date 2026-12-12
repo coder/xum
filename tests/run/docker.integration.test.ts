@@ -65,6 +65,14 @@ function runCli(args: string[], env: NodeJS.ProcessEnv) {
   });
 }
 
+// The run's model is the loopback fixture: no provider key reaches the CLI or its container.
+function envWithoutProviderKeys(): NodeJS.ProcessEnv {
+  const env = { ...process.env };
+  delete env.ANTHROPIC_API_KEY;
+  delete env.OPENAI_API_KEY;
+  return env;
+}
+
 function containersNamedFor(projectName: string): string[] {
   return execFileSync("docker", ["ps", "-a", "--format", "{{.Names}}"], { encoding: "utf8" })
     .split("\n")
@@ -166,7 +174,7 @@ describeIntegration("xum run with the docker runtime", () => {
           "--json",
           "Say done.",
         ],
-        { ...process.env, XUM_ROOT: xumRoot, MUX_ROOT: xumRoot, NO_COLOR: "1" }
+        { ...envWithoutProviderKeys(), XUM_ROOT: xumRoot, MUX_ROOT: xumRoot, NO_COLOR: "1" }
       );
 
       // A failing run must show why: jest prints only the mismatched fields of an object.
