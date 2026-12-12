@@ -2826,6 +2826,64 @@ describe("BackgroundProcessManager", () => {
       });
     });
 
+    // Between a process's exit and its settlement, whether its exit wakes, and with which code, is
+    // not recorded yet: a report decided then would go out without the result or a note of it.
+    it("lists a process that exited until its exit wake settles", async () => {
+      // The listing at each change Xum emits while the process reads exited, the first as it
+      // records the exit, before the settlement it then starts.
+      const listedOnceExited: string[][] = [];
+      let processId: string | undefined;
+      const onChange = (workspaceId: string) => {
+        if (workspaceId !== testWorkspaceId || processId == null) return;
+        if (manager.peekProcess(processId)?.status !== "exited") return;
+        listedOnceExited.push(
+          manager.listRunningExitWakeProcesses(testWorkspaceId).map((listed) => listed.processId)
+        );
+      };
+      manager.on("change", onChange);
+      try {
+        const exiting = await manager.spawn(runtime, testWorkspaceId, "sleep 0.3; exit 0", {
+          cwd: process.cwd(),
+          displayName: "exit-wake-settling",
+          exitWake: true,
+        });
+        assert(exiting.success, "spawn failed");
+        processId = exiting.processId;
+        await stoppedEvent(exiting.processId);
+
+        expect(listedOnceExited[0]).toEqual([exiting.processId]);
+        expect(manager.listRunningExitWakeProcesses(testWorkspaceId)).toEqual([]);
+      } finally {
+        manager.off("change", onChange);
+      }
+    });
+
+    // On SSH or in a devcontainer the PID is the runtime's, not the host's: no host process group
+    // says whether that job still runs.
+    it("lists a running job of a runtime whose PIDs are not the host's, whatever the host's groups read", async () => {
+      const remote = createRemoteLikeRuntime(new LocalRuntime(process.cwd()));
+      const job = await manager.spawn(remote, testWorkspaceId, "sleep 300", {
+        cwd: process.cwd(),
+        displayName: "exit-wake-remote",
+        exitWake: true,
+      });
+      assert(job.success, "spawn failed");
+      // As if no host group had this number: the record still reads running.
+      process.kill(-job.pid, "SIGKILL");
+      await waitForCondition(() => {
+        try {
+          process.kill(-job.pid, 0);
+          return false;
+        } catch {
+          return true;
+        }
+      });
+
+      expect(
+        manager.listRunningExitWakeProcesses(testWorkspaceId).map((listed) => listed.processId)
+      ).toEqual([job.processId]);
+    });
+
     // 200 and 255 (ssh's code for an ordinary failure) are above 128 but no signal ended them.
     it.each([0, 3, 200, 255])(
       "owes one wake for its own exit with code %i, naming its process group and log",
