@@ -22,7 +22,10 @@ const TURN_AI_SELECTION_SCHEMA = SendMessageOptionsSchema.pick({
 interface RecordedSend {
   options: StartupRetrySendOptions;
   sentAtMs: number | undefined;
-  /** A wake, a report or another turn Xum started on its own: it saves no selection. */
+  /**
+   * A turn Xum started on its own (synthetic and agentInitiated): a wake, a report, a goal or
+   * context-budget continuation. It saves no selection.
+   */
   automatic: boolean;
 }
 
@@ -47,9 +50,12 @@ function judgeSend(send: RecordedSend, jobStartedAtMs: number): SendVerdict {
   const oneShot = send.options.skipAiSettingsPersistence === true;
   if ((send.sentAtMs ?? -Infinity) > jobStartedAtMs) {
     // Sent after the job started. A send that saved its selection is the user choosing the
-    // workspace's selection since, so it wins. A one-shot side question and an automatic turn
-    // save nothing. A synthetic send that is not automatic, such as the prompt re-sent after
-    // on-send compaction, counts as saved, which can only fall back to the saved selection.
+    // workspace's selection since, so it wins. A one-shot side question saves nothing, and
+    // neither does an automatic turn or a heartbeat (marked one-shot). A synthetic send that is
+    // not automatic must count: the prompt a user's send re-sends after on-send compaction has
+    // that shape, and the send saved before it compacted. A stop or todo continuation of a
+    // user's normal turn has it too and counts, which changes nothing: it runs right after
+    // that saved turn.
     return oneShot || send.automatic ? "keep looking" : { selection: null };
   }
   // The turn that started the job. A closed delegated turn counts like any other: its job

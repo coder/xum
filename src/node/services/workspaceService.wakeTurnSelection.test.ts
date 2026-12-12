@@ -4,6 +4,7 @@ import * as fsPromises from "fs/promises";
 import * as os from "os";
 import path from "path";
 import { KNOWN_MODELS } from "@/common/constants/knownModels";
+import { HEARTBEAT_MIN_INTERVAL_MS } from "@/constants/heartbeat";
 import type { SendMessageOptions } from "@/common/orpc/types";
 import { createMuxMessage, type MuxMessage } from "@/common/types/message";
 import { Ok } from "@/common/types/result";
@@ -184,8 +185,34 @@ async function createHarness() {
     return selectionOf(wake);
   };
 
+  /** An automatic turn through its real entry point, run to its end. */
+  const automaticTurn = async (start: () => Promise<unknown>) => {
+    const before = requests.length;
+    await start();
+    await waitForCondition(() => requests.length > before, { timeoutMs: 10_000 });
+    await complete();
+  };
+
   return {
     requests,
+    goalContinuation: () =>
+      automaticTurn(() =>
+        service.executeGoalContinuation({
+          workspaceId,
+          message: "Continue the goal.",
+          goalId: "goal-1",
+          options: { ...SAVED, agentId: "exec" },
+        })
+      ),
+    heartbeat: () =>
+      automaticTurn(async () => {
+        const enabled = await service.setHeartbeatSettings(workspaceId, {
+          enabled: true,
+          intervalMs: HEARTBEAT_MIN_INTERVAL_MS,
+        });
+        assert(enabled.success, "heartbeat settings failed");
+        await service.executeHeartbeat(workspaceId);
+      }),
     appendRow: async (message: MuxMessage) => {
       const appended = await historyService.appendToHistory(workspaceId, message);
       assert(appended.success, "append failed");
@@ -259,6 +286,20 @@ describe("the selection a background job's wake turn runs on", () => {
       expect(await h.wakeOn(job)).toEqual(oneShotTurn);
     });
   });
+
+  test.each(["a goal continuation", "a heartbeat turn"] as const)(
+    "%s between the job's start and its wake does not move it",
+    async (automatic) => {
+      await withHarness(async (h) => {
+        const oneShotTurn = await h.userTurn("start the job", ONE_SHOT, true);
+        const job = await h.startJob("one-shot-job");
+        await h.complete();
+        await (automatic === "a goal continuation" ? h.goalContinuation() : h.heartbeat());
+
+        expect(await h.wakeOn(job)).toEqual(oneShotTurn);
+      });
+    }
+  );
 
   test("a job that the wake turn of a one-shot job starts wakes on the one-shot selection too", async () => {
     await withHarness(async (h) => {

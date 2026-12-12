@@ -20955,8 +20955,12 @@ export class WorkspaceService
    * (inheritOpenWorkspaceTurnMetadata): only a correlated assistant cut with
    * finishReason "tool-calls" leaves the turn open. Once a terminal assistant
    * response closed the turn (or any other user send took over the conversation),
-   * a late monitor match is a NEW synthetic turn and resolves from the target's
-   * persisted defaults instead of resurrecting stale per-turn overrides.
+   * this returns null and a late monitor match is a NEW synthetic turn
+   * (getJobContinuationSendOptions): its agent comes from the target's saved
+   * selection, so a closed turn's agent override and strictAgentResolution never come
+   * back, while its model, thinking level, reasoning mode and speed follow the turn
+   * that started the job, this delegated turn included, unless a later send saved a
+   * selection.
    *
    * Carrier rows for the open turn's options, newest first: the correlated
    * workspace-turn user row itself, and this mechanism's own wake continuations
