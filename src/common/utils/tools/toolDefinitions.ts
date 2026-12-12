@@ -280,7 +280,7 @@ function getTaskRuntimeVisibilityGuidance(runtimeMode: RuntimeMode | undefined):
  */
 export function buildTaskToolDescription(
   runtimeMode: RuntimeMode | undefined,
-  options?: { sharedIsolation?: boolean }
+  options?: { sharedIsolation?: boolean; bashOnly?: boolean }
 ): string {
   const sharedIsolation =
     options?.sharedIsolation ?? runtimeModeSupportsSharedTaskWorkspace(runtimeMode);
@@ -293,7 +293,12 @@ export function buildTaskToolDescription(
       "Spawning:",
       '- agentId picks the agent (subagent_type is a deprecated alias); for kind="workspace" it picks the mode (default exec; no internal agents).',
       "- Brief: Task / Background / Scope / Starting points / Acceptance / Deliverables / Constraints. Children share your system instructions (AGENTS.md read from their checkout) but not your plan file or goal: put objectives, criteria and deliverables in the prompt; skip shared instructions.",
-      "- run_in_background=false (preferred for one task) waits for the report (one per child with n); on timeout the task keeps running. true returns at once and wakes you when it settles; use it for parallel tasks.",
+      // Bash-only has no background mode: a bridged call blocks, and the shell's `&` backgrounds it.
+      ...(options?.bashOnly === true
+        ? []
+        : [
+            "- run_in_background=false (preferred for one task) waits for the report (one per child with n); on timeout the task keeps running. true returns at once and wakes you when it settles; use it for parallel tasks.",
+          ]),
       "- Never call task_await in the same parallel tool batch as task; use the IDs task returns.",
     ].join("\n"),
     [
@@ -303,7 +308,7 @@ export function buildTaskToolDescription(
       "- Before ending a turn, reconcile active children: await what your answer needs, task_stop abandoned work, or tell the user another update may follow (the answer is then not final). To keep useful progress, ask the child to finalize instead of stopping it.",
       "- After compaction or restart, rediscover children with task_list before spawning replacements; rediscovery alone is no reason to remove one.",
     ].join("\n"),
-    "Best-of-n (when the user asks): frame shared context, constraints and criteria lightly without pre-solving; use n with non-interfering (e.g. read-only) agents, one candidate each, and do not redo the analysis yourself. Await the whole batch (min_completed = batch size, or a foreground spawn) before choosing; setup-only work may start earlier. Reawaken a candidate only to continue it; remove it once consumed. In a best-of child, complete only your candidate.",
+    `Best-of-n (when the user asks): frame shared context, constraints and criteria lightly without pre-solving; use n with non-interfering (e.g. read-only) agents, one candidate each, and do not redo the analysis yourself. Await the whole batch${options?.bashOnly === true ? "" : " (min_completed = batch size, or a foreground spawn)"} before choosing; setup-only work may start earlier. Reawaken a candidate only to continue it; remove it once consumed. In a best-of child, complete only your candidate.`,
     'Reports: a <mux_subagent_report> with status "in_progress" is an incremental update; a completed report is terminal. Trust findings as tool output for repo facts (as having read the cited files); re-check only ambiguous, incomplete or conflicting ones, and spawn no redundant verification tasks.',
   ].join("\n\n");
 }
@@ -474,6 +479,23 @@ const TaskToolArgsSchemaWithoutIsolation = z
   .strict()
   .superRefine(refineTaskToolAgentArgs);
 
+// Bash-only variants: a bridged call blocks and the shell's `&` backgrounds it, so they have no
+// run_in_background, and `.strict()` refuses it as any other unknown key.
+const BashOnlyTaskToolArgsSchema = z
+  .object({
+    ...taskToolBaseShape,
+    isolation: TaskIsolationSchema.nullish().describe(TASK_ISOLATION_PARAM_DESCRIPTION),
+  })
+  .omit({ run_in_background: true })
+  .strict()
+  .superRefine(refineTaskToolAgentArgs);
+
+const BashOnlyTaskToolArgsSchemaWithoutIsolation = z
+  .object(taskToolBaseShape)
+  .omit({ run_in_background: true })
+  .strict()
+  .superRefine(refineTaskToolAgentArgs);
+
 /**
  * Pick the task tool input schema for a runtime. `isolation` is only advertised on runtimes that
  * support sharing the parent checkout (see {@link runtimeModeSupportsSharedTaskWorkspace}); on
@@ -481,7 +503,17 @@ const TaskToolArgsSchemaWithoutIsolation = z
  */
 export function buildTaskToolAgentArgsSchema(options: {
   includeIsolation: boolean;
-}): typeof TaskToolArgsSchema | typeof TaskToolArgsSchemaWithoutIsolation {
+  bashOnly: boolean;
+}):
+  | typeof TaskToolArgsSchema
+  | typeof TaskToolArgsSchemaWithoutIsolation
+  | typeof BashOnlyTaskToolArgsSchema
+  | typeof BashOnlyTaskToolArgsSchemaWithoutIsolation {
+  if (options.bashOnly) {
+    return options.includeIsolation
+      ? BashOnlyTaskToolArgsSchema
+      : BashOnlyTaskToolArgsSchemaWithoutIsolation;
+  }
   return options.includeIsolation ? TaskToolArgsSchema : TaskToolArgsSchemaWithoutIsolation;
 }
 
@@ -1625,47 +1657,61 @@ export const TaskListToolResultSchema = z
 // workflow_run (durable workflow orchestration)
 // -----------------------------------------------------------------------------
 
+const workflowRunToolArgsShape = {
+  script_path: z
+    .string()
+    .min(1)
+    .nullish()
+    .describe(
+      'Explicit script path, e.g. "./workflows/research.js" or "skill://<skill>/workflow.js".'
+    ),
+  script_source: z
+    .string()
+    .min(1)
+    .nullish()
+    .describe("Inline JavaScript workflow source, snapshotted into the run."),
+  args: z.unknown().nullish(),
+  run_in_background: z
+    .boolean()
+    .nullish()
+    .default(false)
+    .describe(
+      "Default false: wait for the terminal result. Set true only to start other work meanwhile; Xum wakes this workspace with the terminal result, so task_await only when the current request needs it."
+    ),
+  allow_concurrent: z
+    .boolean()
+    .nullish()
+    .describe(
+      "True starts another run although this script already has an active run here; otherwise that run is returned: task_await or workflow_resume it instead of relaunching."
+    ),
+};
+
+function refineWorkflowRunToolArgs(
+  args: { script_path?: string | null; script_source?: string | null },
+  ctx: z.RefinementCtx
+): void {
+  const hasPath = args.script_path != null;
+  const hasSource = args.script_source != null;
+  if (hasPath === hasSource) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      message: "Provide exactly one of script_path or script_source.",
+      path: ["script_path"],
+    });
+  }
+}
+
 export const WorkflowRunToolArgsSchema = z
-  .object({
-    script_path: z
-      .string()
-      .min(1)
-      .nullish()
-      .describe(
-        'Explicit script path, e.g. "./workflows/research.js" or "skill://<skill>/workflow.js".'
-      ),
-    script_source: z
-      .string()
-      .min(1)
-      .nullish()
-      .describe("Inline JavaScript workflow source, snapshotted into the run."),
-    args: z.unknown().nullish(),
-    run_in_background: z
-      .boolean()
-      .nullish()
-      .default(false)
-      .describe(
-        "Default false: wait for the terminal result. Set true only to start other work meanwhile; Xum wakes this workspace with the terminal result, so task_await only when the current request needs it."
-      ),
-    allow_concurrent: z
-      .boolean()
-      .nullish()
-      .describe(
-        "True starts another run although this script already has an active run here; otherwise that run is returned: task_await or workflow_resume it instead of relaunching."
-      ),
-  })
+  .object(workflowRunToolArgsShape)
   .strict()
-  .superRefine((args, ctx) => {
-    const hasPath = args.script_path != null;
-    const hasSource = args.script_source != null;
-    if (hasPath === hasSource) {
-      ctx.addIssue({
-        code: z.ZodIssueCode.custom,
-        message: "Provide exactly one of script_path or script_source.",
-        path: ["script_path"],
-      });
-    }
-  });
+  .superRefine(refineWorkflowRunToolArgs);
+
+/** Bash-only: a bridged run blocks and the shell's `&` backgrounds it, so no run_in_background. */
+export const BashOnlyWorkflowRunToolArgsSchema = z
+  .object(workflowRunToolArgsShape)
+  .omit({ run_in_background: true })
+  .strict()
+  .superRefine(refineWorkflowRunToolArgs);
 
 export const WorkflowRunToolResultSchema = z
   .object({

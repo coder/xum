@@ -54,11 +54,10 @@ const paged = tool({
 
 const spawnish = tool({
   description:
-    "Starts a job and waits for it. With run_in_background=true it returns an ID at once; await it with task_await.\nThe job runs in the workspace.\n- run_in_background=false waits. true returns at once.\n- quick: a short job [meant to run in the background (run_in_background=true)]",
+    "Starts a job and waits for it. Read its log later with bash_output.\nThe job runs in the workspace.\n- task_stop stops it.\n- quick: a short job [poll it with task_await]",
   inputSchema: z.object({
     prompt: z.string().describe("What to do."),
-    run_in_background: z.boolean().nullish().describe("Return at once."),
-    timeout_secs: z.number().nullish(),
+    timeout_secs: z.number().nullish().describe("How long the job may run."),
   }),
   execute: (input: unknown) => {
     (executed.spawnish ??= []).push(input);
@@ -333,20 +332,22 @@ describe("xum tool", () => {
     });
   });
 
-  test("handle fields are not served: --help drops them and their text, and --json refuses them", async () => {
+  // The bridge serves each tool's own schema: a field is a field, whatever its name. It drops
+  // only the text that names a tool it does not serve.
+  test("a tool's fields are served as declared, and text naming an unserved tool is dropped", async () => {
     const help = await xum(["spawnish", "--help"]);
     expect(help.stdout).toContain("Starts a job and waits for it.");
     expect(help.stdout).toContain("The job runs in the workspace.");
-    // A list item that names a handle goes whole; an aside that names one goes alone.
-    expect(help.stdout).not.toContain("true returns at once");
+    // A list item that names an unserved tool goes whole; an aside that names one goes alone.
+    expect(help.stdout).not.toContain("stops it");
     expect(help.stdout).toContain("- quick: a short job\n");
+    expect(help.stdout).not.toMatch(/bash_output|task_stop|task_await/);
     expect(help.stdout).toContain("--prompt <string> (required)");
-    expect(help.stdout).not.toMatch(/run_in_background|timeout_secs|task_await/);
+    expect(help.stdout).toContain("--timeout_secs <number>");
 
-    const refused = await xum(["spawnish", "--json", '{"prompt":"x","run_in_background":true}']);
-    expect(refused.code).toBe(2);
-    expect(refused.stderr).toContain("/run_in_background");
-    expect(executed.spawnish).toBeUndefined();
+    const ran = await xum(["spawnish", "--json", '{"prompt":"x","timeout_secs":5}']);
+    expect(ran.code).toBe(0);
+    expect(executed.spawnish).toEqual([{ prompt: "x", timeout_secs: 5 }]);
   });
 
   test("a failed call prints its error on stderr and exits 1", async () => {

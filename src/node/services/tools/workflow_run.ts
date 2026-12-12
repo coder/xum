@@ -1,8 +1,10 @@
 import { tool } from "ai";
+import type { z } from "zod";
 import { nodeClock } from "@/node/utils/hostClock";
 
 import type { ToolConfiguration, ToolFactory } from "@/common/utils/tools/tools";
 import {
+  BashOnlyWorkflowRunToolArgsSchema,
   COMPLETED_REPORT_REFETCH_NOTE,
   WorkflowRunToolResultSchema,
   TOOL_DEFINITIONS,
@@ -297,11 +299,24 @@ async function settleBridgedRunAttention(
     });
 }
 
+/** Either schema's input: a bash-only call has no run_in_background, so it runs in the foreground. */
+type WorkflowRunToolArgs = z.output<typeof BashOnlyWorkflowRunToolArgsSchema> & {
+  run_in_background?: boolean | null;
+};
+
+function workflowRunInputSchema(
+  config: ToolConfiguration
+): typeof BashOnlyWorkflowRunToolArgsSchema | typeof TOOL_DEFINITIONS.workflow_run.schema {
+  return config.bashVariant === "bashOnly"
+    ? BashOnlyWorkflowRunToolArgsSchema
+    : TOOL_DEFINITIONS.workflow_run.schema;
+}
+
 export const createWorkflowRunTool: ToolFactory = (config: ToolConfiguration) => {
   return tool({
     description: TOOL_DEFINITIONS.workflow_run.description,
-    inputSchema: TOOL_DEFINITIONS.workflow_run.schema,
-    execute: async (args, options): Promise<unknown> => {
+    inputSchema: workflowRunInputSchema(config),
+    execute: async (args: WorkflowRunToolArgs, options): Promise<unknown> => {
       const workspaceId = requireWorkspaceId(config, "workflow_run");
       const workflowService = requireWorkflowService(config);
       const toolCallId = options.toolCallId;
