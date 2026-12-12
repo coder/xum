@@ -3587,7 +3587,8 @@ function buildBackgroundAwaitPrompt(params: {
  * The reply a hold keeps back. A first assignment's report goes out as the task's report
  * (holdForOwnProcesses). A reactivated child's reply settles the delegated turn it answers
  * (holdWorkspaceTurnForOwnProcesses): its stream end is deferred, and every turn of the hold
- * continues that turn (`correlation`), so the end of one settles it.
+ * continues that turn (`correlation`), so the end of one settles it. The hold lasts only while
+ * that turn is the child's live one (endHoldOfReleasedTurn).
  */
 type HeldReply =
   | { readonly kind: "task-report"; readonly turn: ChildStreamEndState }
@@ -3616,6 +3617,8 @@ type OwnProcessHold =
       readonly nudgesSent: number;
       /** When this stretch of the hold began; its end adds it to the task's held time. */
       readonly startedAtMs: number;
+      /** When its cap comes: a turn outside the held turn that ran then takes the step at its end. */
+      readonly capAtMs: number;
       readonly cancelTimer: () => void;
     }
   | {
@@ -3635,8 +3638,8 @@ interface OwnProcessHoldRenewal {
 /**
  * Whether a stream end of the child decides its hold. A reactivated child's hold waits for the
  * turns of its delegated turn: a turn outside it (a peer's message) leaves the hold as it was,
- * and a manual message, which supersedes the delegated turn, leaves it to its next check
- * (TaskService.holdOwesReply).
+ * and a manual message, which supersedes the delegated turn, ends the hold with that turn
+ * (TaskService.endHoldOfReleasedTurn).
  */
 function streamEndDecidesHold(held: HeldReply, event: StreamEndEvent): boolean {
   return (
@@ -4563,11 +4566,13 @@ export class TaskService implements AgentTaskIntegration {
   /** WorkspaceTurnTaskHost: a delegated turn's registration release (#4997). */
   onWorkspaceTurnRegistrationReleased(workspaceId: string): void {
     this.peerSendParking.scheduleParkedPeerSendFlush(workspaceId);
+    this.endHoldOfReleasedTurn(workspaceId);
   }
 
   /** WorkspaceTurnTaskHost: a new delegated turn registered (#5271). */
   onWorkspaceTurnRegistered(workspaceId: string): void {
     this.peerSendParking.onWorkspaceTurnRegistered(workspaceId);
+    this.endHoldOfReleasedTurn(workspaceId);
   }
 
   /** Tests spy on this; PeerSendParking's scheduled flush calls back through it. */
@@ -21341,6 +21346,7 @@ export class TaskService implements AgentTaskIntegration {
       stopEpoch: this.getWorkspaceStopEpoch(workspaceId),
       nudgesSent: from.nudgesSent,
       startedAtMs: nodeClock.nowMs(),
+      capAtMs: capMs,
       cancelTimer: nodeClock.setTimer(
         () => this.resumeHeldChildLogged(workspaceId, "cap"),
         Math.max(0, capMs - nodeClock.nowMs()),
@@ -21363,51 +21369,64 @@ export class TaskService implements AgentTaskIntegration {
   }
 
   /**
-   * A stream end of the child that decides its hold (streamEndDecidesHold) ends it. A turn Xum
-   * started in the hold was answered now, and an answer to a nudge renews the hold if the jobs
-   * still run (holdForOwnProcesses, holdWorkspaceTurnForOwnProcesses).
+   * A stream end of the child that decides its hold (streamEndDecidesHold) ends a first report's
+   * hold. A turn Xum started in the hold was answered now, and an answer to a nudge renews the
+   * hold if the jobs still run (holdForOwnProcesses, holdWorkspaceTurnForOwnProcesses).
    */
   private closeOwnProcessHoldAtStreamEnd(event: StreamEndEvent): OwnProcessHoldRenewal | undefined {
     const { workspaceId } = event;
     const hold = this.ownProcessHolds.get(workspaceId);
-    if (hold == null || !streamEndDecidesHold(hold.held, event)) return undefined;
-    this.endOwnProcessHold(workspaceId);
+    if (hold == null) return undefined;
+    if (!streamEndDecidesHold(hold.held, event)) {
+      // The step the hold skipped while this turn ran (isTaskTurnBusy) comes now.
+      if (hold.phase === "waiting") {
+        this.resumeHeldChildLogged(
+          workspaceId,
+          nodeClock.nowMs() >= hold.capAtMs ? "cap" : "ended"
+        );
+      }
+      return undefined;
+    }
+    // The manager can defer this stream end to the delegated turn's next one, which then answers
+    // in its place: a reactivated child's hold goes on until a stream end holds the turn anew
+    // (holdWorkspaceTurnForOwnProcesses) or the turn settles (endHoldOfReleasedTurn).
+    if (hold.held.kind === "task-report") this.endOwnProcessHold(workspaceId);
     if (hold.phase !== "resuming") return undefined;
     this.ownProcessHoldAnsweredAt.set(workspaceId, nodeClock.nowMs());
     return hold.nudge != null ? { held: hold.held, nudgesSent: hold.nudge } : undefined;
   }
 
-  /** AgentTaskIntegration: the delegated turn a report hold keeps open, while it is still live. */
+  /** AgentTaskIntegration: the delegated turn a report hold keeps open. */
   heldWorkspaceTurnCorrelation(workspaceId: string): WorkspaceTurnTaskCorrelation | undefined {
     const hold = this.ownProcessHolds.get(workspaceId);
-    if (hold?.held.kind !== "workspace-turn" || !this.workspaceTurnStillHeld(hold.held)) {
-      return undefined;
-    }
+    if (hold?.held.kind !== "workspace-turn") return undefined;
     const { taskHandleId, ownerWorkspaceId, turnId } = hold.held.correlation;
     return { taskHandleId, ownerWorkspaceId, turnId };
   }
 
-  /** A reactivated child's held reply is owed while its delegated turn is the child's live one. */
-  private workspaceTurnStillHeld(held: Extract<HeldReply, { kind: "workspace-turn" }>): boolean {
-    return (
-      this.getWorkspaceTurnManager().getLiveWorkspaceTurnRegistration(held.turn.workspaceId)
-        ?.handleId === held.correlation.taskHandleId
-    );
+  /**
+   * The child's live delegated turn was released (it settled: its reply went out, it failed, or a
+   * Stop interrupted it) or another turn took its place: a reactivated child's hold, which only
+   * a stream end of its live turn creates, ends with it. So a held turn is always the live one.
+   */
+  private endHoldOfReleasedTurn(workspaceId: string): void {
+    if (this.ownProcessHolds.get(workspaceId)?.held.kind === "workspace-turn") {
+      this.endOwnProcessHold(workspaceId);
+    }
   }
 
   /**
-   * Whether a hold may still act for its child: its reply is still owed (the row owes a report,
-   * or the delegated turn it answers is live), for the attempt whose turn it holds. A successor
-   * another backend admitted owns the row, so the hold neither nudges it nor publishes for it.
+   * Whether a hold may still act for its child: its reply is still owed (the row owes a report;
+   * a held delegated turn is live, see endHoldOfReleasedTurn), for the attempt whose turn it
+   * holds. A successor another backend admitted owns the row, so the hold neither nudges it nor
+   * publishes for it.
    */
   private holdOwesReply(
     workspace: WorkspaceConfigEntry | undefined,
     hold: OwnProcessHold
   ): boolean {
     if (rowSupersedes(workspace, hold.held.turn.streamAttemptId)) return false;
-    return hold.held.kind === "task-report"
-      ? owesTaskReport(workspace)
-      : workspace != null && this.workspaceTurnStillHeld(hold.held);
+    return hold.held.kind === "task-report" ? owesTaskReport(workspace) : workspace != null;
   }
 
   /** WorkspaceService: an exit wake of this workspace's processes ended without waking it. */
@@ -21606,21 +21625,32 @@ export class TaskService implements AgentTaskIntegration {
    * A stream error of a task, under its event lock (handleTaskStreamError). An error no retry
    * follows ends Xum's turn in a hold, and releases the held report instead. context_exceeded has
    * its own recovery, and a retryable error a retry: when those give up, failOrReleaseHeldTask
-   * releases it.
+   * releases a first report. A reactivated child's reply is released before the delegated turn
+   * would settle as failed (WorkspaceTurnManager.streamErrorRecovers).
    */
   private async handleTaskStreamErrorOrRelease(
     event: ErrorEvent,
     errorAttemptId: string | undefined
   ): Promise<typeof SETTLE_AFTER_RETRY_DECISION | undefined> {
-    const noRetry =
-      event.errorType != null &&
-      event.errorType !== "context_exceeded" &&
-      isNonRetryableStreamError({ type: event.errorType });
-    if (noRetry && this.ownProcessHolds.get(event.workspaceId)?.phase === "resuming") {
+    if (await this.streamErrorEndsHeldTurn(event)) {
       await this.releaseHeldReport(event.workspaceId);
       return;
     }
     return await this.handleTaskStreamError(event, errorAttemptId);
+  }
+
+  /** Whether a stream error ends Xum's turn in a hold with no retry or recovery to follow. */
+  private async streamErrorEndsHeldTurn(event: ErrorEvent): Promise<boolean> {
+    const hold = this.ownProcessHolds.get(event.workspaceId);
+    if (hold?.phase !== "resuming") return false;
+    if (hold.held.kind === "workspace-turn") {
+      return !(await this.getWorkspaceTurnManager().streamErrorRecovers(event));
+    }
+    return (
+      event.errorType != null &&
+      event.errorType !== "context_exceeded" &&
+      isNonRetryableStreamError({ type: event.errorType })
+    );
   }
 
   /** failAgentTaskTerminally, unless the failed turn was Xum's in a hold: then its release. */
@@ -22428,6 +22458,9 @@ export class TaskService implements AgentTaskIntegration {
     } else {
       await this.streamEndLedger.reconcileDeferredTaskStreamEnd(event.workspaceId);
     }
+    // Before the delegated turn settles: an aborted turn of Xum's in a reactivated child's hold
+    // sends the reply the hold kept, which settles that turn.
+    await this.settleOwnProcessHoldAtStreamAbort(event.workspaceId);
     // Settles a continuation handle (execution mirror) first. A reawakened child is ALSO
     // `running` in its stable status (markInterruptedTaskRunning), and the desktop ledger treats
     // either active source as control, so the stable status must be released independently.
@@ -22435,7 +22468,6 @@ export class TaskService implements AgentTaskIntegration {
     if (event.abortReason === "user") {
       await this.releaseSharedDesktopTaskOnUserStop(event.workspaceId, abortOrigin);
     }
-    await this.settleOwnProcessHoldAtStreamAbort(event.workspaceId);
   }
 
   /**

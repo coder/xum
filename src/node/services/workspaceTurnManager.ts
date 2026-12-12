@@ -6357,23 +6357,31 @@ export class WorkspaceTurnManager {
       : this.workspaceService.hasPendingQueuedOrPreparingTurn(workspaceId);
   }
 
-  async finalizeWorkspaceTurnFromStreamError(event: ErrorEvent): Promise<boolean> {
-    const record = await this.getActiveWorkspaceTurnRecordForWorkspace(event.workspaceId);
-    if (record == null) {
-      return false;
-    }
+  /**
+   * Whether the workspace's delegated turn goes on past this stream error: a recovery or retry of
+   * it is in flight. Otherwise the error settles the turn as failed.
+   */
+  async streamErrorRecovers(event: ErrorEvent): Promise<boolean> {
     // Explicit in-session recovery cases (aborted, context_exceeded) may
     // continue through queued/preparing turns; auto-retryable errors require a
     // pending auto-retry of the same turn.
     const explicitRecovery =
       event.errorType != null && WORKSPACE_TURN_RECOVERABLE_STREAM_ERRORS.has(event.errorType);
-    if (
+    return (
       event.errorType != null &&
       isWorkspaceTurnRecoverableStreamError(event.errorType) &&
-      (await this.hasRecoverableWorkspaceTurnRetryInFlight(record.workspaceId, event.messageId, {
+      (await this.hasRecoverableWorkspaceTurnRetryInFlight(event.workspaceId, event.messageId, {
         requireAutoRetry: !explicitRecovery,
       }))
-    ) {
+    );
+  }
+
+  async finalizeWorkspaceTurnFromStreamError(event: ErrorEvent): Promise<boolean> {
+    const record = await this.getActiveWorkspaceTurnRecordForWorkspace(event.workspaceId);
+    if (record == null) {
+      return false;
+    }
+    if (await this.streamErrorRecovers(event)) {
       return true;
     }
     const next: WorkspaceTurnTaskHandleRecord = {

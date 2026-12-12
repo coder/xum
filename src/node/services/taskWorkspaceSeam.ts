@@ -1024,13 +1024,14 @@ export interface WorkspaceTurnTaskHost {
   /**
    * The workspace's live delegated-turn registration was released (the turn settled, or recovery
    * or stale cleanup dropped it). TaskService then delivers peer messages that waited for that
-   * turn to finish (#4997). Called synchronously from the release; implementations only schedule.
+   * turn to finish (#4997), and ends the report hold of that turn. Called synchronously from the
+   * release; implementations only schedule or update memory.
    */
   onWorkspaceTurnRegistrationReleased(workspaceId: string): void;
   /**
    * A new delegated turn registered on the workspace (not an update of the live one). TaskService
-   * counts registrations so a peer message that waited for an earlier turn is dropped (#5271).
-   * Synchronous.
+   * counts registrations so a peer message that waited for an earlier turn is dropped (#5271), and
+   * ends the report hold of the turn it replaced. Synchronous.
    */
   onWorkspaceTurnRegistered(workspaceId: string): void;
   countActiveAgentTasks(config: ReturnType<Config["loadConfigOrDefault"]>): number;
