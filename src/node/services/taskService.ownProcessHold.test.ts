@@ -1,9 +1,11 @@
 // A bash-only sub-agent waits for its own background job (`&`, async_after_ms) by ending its
 // turn: the job's exit wake resumes it. So the turn that ends while the job runs is no report:
-// the parent must get the reply the child writes once the job is done. A job that runs on past
-// the hold no longer holds the report, so a server the child leaves running cannot keep the
-// parent waiting.
-import { afterEach, beforeEach, describe, expect, mock, test } from "bun:test";
+// the parent must get the reply the child writes once the job is done. Every 10 minutes a job
+// still runs, Xum asks the child (the nudge) whether it forgot to stop it or still waits for it,
+// so a server it leaves running cannot keep the parent waiting unasked. A job that ends without
+// its wake (a Terminate, a signal, an archive) sends no wake, so Xum resumes the child instead,
+// and a nudge or resume that cannot run releases the report the child already wrote.
+import { afterEach, beforeEach, describe, expect, jest, mock, test } from "bun:test";
 import * as fsPromises from "fs/promises";
 import * as os from "os";
 import * as path from "path";
@@ -19,6 +21,7 @@ import {
 import type { RetiredExitWake } from "@/node/services/bashMonitorWakeReconciler";
 import type { HistoryService } from "@/node/services/historyService";
 import type { TaskService } from "@/node/services/taskService";
+import type { MutexMap } from "@/node/utils/concurrency/mutexMap";
 import {
   collectFullHistory,
   createTaskServiceHarness,
@@ -32,7 +35,9 @@ import {
   findWorkspaceInConfig,
   projectWorkspace,
   saveWorkspaces,
+  streamAbort,
   streamEnd,
+  streamError,
   testTaskSettings,
 } from "@/node/services/taskService.testHarness";
 import type { WorkspaceHost } from "@/node/services/taskWorkspaceSeam";
@@ -105,21 +110,24 @@ async function setUp(
     }),
   });
   const { historyService, taskService } = createTaskServiceHarness(config, { workspaceService });
-  // The turns Xum starts in the held child once its processes no longer hold its report.
-  const resumes = () =>
+  // The turns Xum starts in the held child: a nudge while its jobs run, a resume once they ended.
+  const turnsOpening = (opening: string) => () =>
     sendMessage.mock.calls.filter(
-      ([workspaceId, content]) =>
-        workspaceId === CHILD &&
-        content.startsWith(BACKGROUND_WORK_WAKE_OPENINGS.ownProcessHoldEnded)
+      ([workspaceId, content]) => workspaceId === CHILD && content.startsWith(opening)
     );
+  const locks = (taskService as unknown as { workspaceEventLocks: MutexMap<string> })
+    .workspaceEventLocks;
   return {
     config,
     historyService,
     running,
     sendMessage,
-    resumes,
+    nudges: turnsOpening(BACKGROUND_WORK_WAKE_OPENINGS.ownProcessHoldNudge),
+    resumes: turnsOpening(BACKGROUND_WORK_WAKE_OPENINGS.ownProcessesEnded),
     statusAtRetire,
     taskService,
+    /** Waits for what Xum started for the child (a nudge, a resume, a release) to finish. */
+    settle: () => locks.withLock(CHILD, () => Promise.resolve()),
     status: () => findWorkspaceInConfig(config, CHILD)?.taskStatus,
     setArchived: async (value: boolean) => {
       archived = value;
@@ -175,36 +183,133 @@ describe("TaskService: a sub-agent's own background processes hold its report", 
     expect(await reportsInParent(historyService)).toEqual(["Tests: 2 failed (cart, coupon)."]);
   });
 
-  test("a job that started longer ago than the hold does not hold the report", async () => {
-    const { config, historyService, running, taskService } = await setUp();
-    running.push(job(Date.now() - BASH_ONLY_REPORT_HOLD_MS - 1_000));
+  // A job left running past the cap: the child is asked at once instead of 10 more minutes.
+  test("a job that started before the cap holds the report, and Xum asks the child at once", async () => {
+    const { historyService, nudges, running, settle, status, taskService } = await setUp();
+    running.push(job(Date.now() - BASH_ONLY_REPORT_HOLD_MS - 60_000));
 
     await endChildTurn(taskService, "child-final", "Served the site; the title is Quokka.");
-
-    expect(findWorkspaceInConfig(config, CHILD)?.taskStatus).toBe("reported");
-    expect(await reportsInParent(historyService)).toEqual([
-      "Served the site; the title is Quokka.",
-    ]);
+    expect(status()).toBe("running");
+    await waitForCondition(() => nudges().length > 0, { timeoutMs: 5_000 });
+    await settle();
+    expect(nudges()).toHaveLength(1);
+    expect(await reportsInParent(historyService)).toEqual([]);
   });
 
-  test("past the hold, Xum resumes the held child naming its job, and that turn reports", async () => {
-    const { config, historyService, running, resumes, taskService } = await setUp();
-    running.push(job(Date.now() - BASH_ONLY_REPORT_HOLD_MS + 300));
+  describe("the nudge at the cap (fake clock)", () => {
+    beforeEach(() => {
+      jest.useFakeTimers();
+    });
+    afterEach(() => {
+      jest.useRealTimers();
+    });
 
-    await endChildTurn(taskService, "child-serving", "The server is up; waiting on it.");
-    expect(findWorkspaceInConfig(config, CHILD)?.taskStatus).toBe("running");
+    async function advance(ms: number, settle: () => Promise<void>) {
+      jest.advanceTimersByTime(ms);
+      await settle();
+    }
 
-    await waitForCondition(() => resumes().length > 0, { timeoutMs: 5_000 });
-    expect(resumes()).toHaveLength(1);
-    expect(resumes()[0][1]).toContain("/tmp/Run tests/output.log");
+    test("at the cap, Xum nudges the held child, naming each running job, its process ID and runtime", async () => {
+      const { nudges, running, settle, status, taskService } = await setUp();
+      running.push(job(Date.now()));
+      await endChildTurn(taskService, "child-waiting", "Tests are running; waiting for them.");
 
-    // The job still runs, and it no longer holds the report.
-    await endChildTurn(taskService, "child-final", "Served the site; the title is Quokka.");
-    expect(findWorkspaceInConfig(config, CHILD)?.taskStatus).toBe("reported");
-    expect(await reportsInParent(historyService)).toEqual([
-      "Served the site; the title is Quokka.",
-    ]);
+      await advance(BASH_ONLY_REPORT_HOLD_MS - 1_000, settle);
+      expect(nudges()).toHaveLength(0);
+      await advance(1_000, settle);
+      expect(nudges()).toHaveLength(1);
+      const nudge = nudges()[0][1];
+      expect(nudge).toContain("Run tests");
+      expect(nudge).toContain("4242");
+      expect(nudge).toContain("/tmp/Run tests/output.log");
+      expect(nudge).toContain(`${BASH_ONLY_REPORT_HOLD_MS / 60_000} minutes`);
+      expect(status()).toBe("running");
+    });
+
+    test("stop and report: a nudged child that stops its jobs and reports delivers one final report", async () => {
+      const { historyService, nudges, running, settle, status, taskService } = await setUp();
+      running.push(job(Date.now()));
+      await endChildTurn(taskService, "child-waiting", "Tests are running; waiting for them.");
+      await advance(BASH_ONLY_REPORT_HOLD_MS, settle);
+      expect(nudges()).toHaveLength(1);
+
+      // The nudged turn stops the job, then reports.
+      running.length = 0;
+      await endChildTurn(
+        taskService,
+        "child-final",
+        "Stopped the stale test run; nothing to report."
+      );
+      expect(status()).toBe("reported");
+      expect(await reportsInParent(historyService)).toEqual([
+        "Stopped the stale test run; nothing to report.",
+      ]);
+      await advance(BASH_ONLY_REPORT_HOLD_MS, settle);
+      expect(nudges()).toHaveLength(1);
+    });
+
+    test("still going: a nudged child that keeps waiting is held for another cap and nudged again", async () => {
+      const { historyService, nudges, running, settle, status, taskService } = await setUp();
+      running.push(job(Date.now()));
+      await endChildTurn(taskService, "child-waiting", "Tests are running; waiting for them.");
+      await advance(BASH_ONLY_REPORT_HOLD_MS, settle);
+      expect(nudges()).toHaveLength(1);
+
+      // The nudged turn answers "still going": its end is no report, and the hold starts over.
+      await endChildTurn(taskService, "child-still-going", "The suite is still running.");
+      expect(status()).toBe("running");
+      expect(await reportsInParent(historyService)).toEqual([]);
+      await advance(BASH_ONLY_REPORT_HOLD_MS - 1_000, settle);
+      expect(nudges()).toHaveLength(1);
+      await advance(1_000, settle);
+      expect(nudges()).toHaveLength(2);
+      expect(nudges()[1][1]).toContain(`${(2 * BASH_ONLY_REPORT_HOLD_MS) / 60_000} minutes`);
+
+      running.length = 0;
+      await endChildTurn(taskService, "child-final", "Tests: all 812 passed.");
+      expect(status()).toBe("reported");
+      expect(await reportsInParent(historyService)).toEqual(["Tests: all 812 passed."]);
+    });
   });
+
+  // The parent always gets an answer: the report the child wrote before the nudge, with the
+  // wakes of its jobs ended so none reawakens it for a late one.
+  test.each(["the send is refused", "the turn is interrupted", "the turn fails"] as const)(
+    "a nudge that fails (%s) releases the held report and ends the jobs' wakes",
+    async (failure) => {
+      const ctx = await setUp();
+      ctx.running.push(job(Date.now() - BASH_ONLY_REPORT_HOLD_MS - 60_000));
+      if (failure === "the send is refused") await ctx.setArchived(true);
+      await endChildTurn(ctx.taskService, "child-waiting", "Tests are running; waiting for them.");
+      await waitForCondition(() => ctx.nudges().length > 0, { timeoutMs: 5_000 });
+      await ctx.settle();
+      if (failure === "the turn is interrupted") {
+        await streamAbort(ctx.taskService, {
+          type: "stream-abort",
+          workspaceId: CHILD,
+          messageId: "child-nudged",
+          abortReason: "user",
+          metadata: {},
+        });
+      } else if (failure === "the turn fails") {
+        await streamError(ctx.taskService, {
+          type: "error",
+          workspaceId: CHILD,
+          messageId: "child-nudged",
+          error: "The model declined to answer.",
+          errorType: "model_refusal",
+        });
+      }
+      await ctx.settle();
+
+      expect(ctx.status()).toBe("reported");
+      expect(await reportsInParent(ctx.historyService)).toEqual([
+        "Tests are running; waiting for them.",
+      ]);
+      expect(ctx.statusAtRetire).toHaveLength(1);
+      expect(ctx.statusAtRetire[0]).not.toBe("reported");
+    }
+  );
 
   // A wake dispatched once the child reads reported reawakens it for a late report.
   test("the wakes of jobs that exited before the report end before the report lands", async () => {
@@ -222,7 +327,7 @@ describe("TaskService: a sub-agent's own background processes hold its report", 
 // end (noteExitWakeEndedWithoutWake), and the hold's timer checks the processes instead of
 // counting on a wake.
 describe("TaskService: a held child resumes however its job ends", () => {
-  test("past the hold, a held child whose job ended without a wake is resumed", async () => {
+  test("past the cap, a held child whose job ended without a wake is resumed", async () => {
     const { historyService, running, resumes, status, taskService } = await setUp();
     running.push(job(Date.now() - BASH_ONLY_REPORT_HOLD_MS + 300));
     await endChildTurn(taskService, "child-waiting", "Tests are running; waiting for them.");
@@ -353,13 +458,15 @@ describe("TaskService: a held child whose real job ends without a wake", () => {
 
   // A SIGKILL of the whole group also kills the wrapper that records the exit, so Xum still
   // lists the job as running: only the hold's own end bounds the wait.
-  test("a SIGKILL of its process group resumes it when the hold ends", async () => {
+  test("a SIGKILL of its process group resumes it at the cap, naming the job as ended", async () => {
     await withRealJob(async (ctx, _manager, spawned) => {
       process.kill(-spawned.pid, "SIGKILL");
 
       await waitForCondition(() => ctx.resumes().length > 0, { timeoutMs: 10_000 });
       expect(ctx.resumes()).toHaveLength(1);
       expect(ctx.resumes()[0][1]).toContain(`${spawned.outputDir}/output.log`);
+      // Named as ended: no process ID to wait on or stop.
+      expect(ctx.resumes()[0][1]).not.toContain(`Process ID: ${spawned.pid}`);
 
       await endChildTurn(ctx.taskService, "child-final", "The server died.");
       expect(ctx.status()).toBe("reported");
@@ -367,27 +474,17 @@ describe("TaskService: a held child whose real job ends without a wake", () => {
     }, BASH_ONLY_REPORT_HOLD_MS - 1_500);
   }, 20_000);
 
-  // Archive stops the child's processes, then refuses every send to it until it is unarchived.
-  test("an archive that ends its job resumes it when it is unarchived, and that turn reports", async () => {
-    await withRealJob(async (ctx, manager, spawned) => {
+  // Archive stops the child's processes, then refuses every send to it: the report it wrote is
+  // released instead.
+  test("an archive that ends its job releases the report the child wrote", async () => {
+    await withRealJob(async (ctx, manager) => {
       await ctx.setArchived(true);
       await manager.cleanup(CHILD);
       ctx.taskService.noteExitWakeEndedWithoutWake(CHILD);
-      await waitForCondition(
-        () => ctx.sendMessage.mock.calls.some(([workspaceId]) => workspaceId === CHILD),
-        { timeoutMs: 5_000 }
-      );
-      expect(ctx.status()).toBe("running");
+      await waitForCondition(() => ctx.status() === "reported", { timeoutMs: 5_000 });
 
-      await ctx.setArchived(false);
-      await ctx.taskService.noteWorkspaceUnarchived(CHILD);
-      await waitForCondition(() => ctx.resumes().length > 1, { timeoutMs: 5_000 });
-      expect(ctx.resumes()[1][1]).toContain(`${spawned.outputDir}/output.log`);
-
-      await endChildTurn(ctx.taskService, "child-final", "The server was stopped by the archive.");
-      expect(ctx.status()).toBe("reported");
       expect(await reportsInParent(ctx.historyService)).toEqual([
-        "The server was stopped by the archive.",
+        "The server is up; waiting on it.",
       ]);
     });
   }, 20_000);

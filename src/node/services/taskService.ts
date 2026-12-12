@@ -3597,7 +3597,7 @@ function buildOwnProcessHoldEndedPrompt(
         "Stop the ones you no longer need with `kill -- -<process ID>`. "
       : "";
   return (
-    `${BACKGROUND_WORK_WAKE_OPENINGS.ownProcessHoldEnded}\n\n${sections.join("\n\n")}\n\n` +
+    `${BACKGROUND_WORK_WAKE_OPENINGS.ownProcessesEnded}\n\n${sections.join("\n\n")}\n\n` +
     "Your parent gets the final message of this turn as your report. " +
     `${wait}Read the logs you need, then write your full report.`
   );
