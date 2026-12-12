@@ -83,7 +83,7 @@ import type { InitLogger, WorkspaceInitResult } from "../node/runtime/Runtime";
 import { DockerRuntime } from "../node/runtime/DockerRuntime";
 import { createRuntime, runFullInit } from "../node/runtime/runtimeFactory";
 import type { Runtime } from "../node/runtime/Runtime";
-import { execSync } from "child_process";
+import { detectRepositoryDefaultBranch, getCurrentBranch, listLocalBranches } from "../node/git";
 import { getParseOptions } from "./argv";
 import type { ExperimentId } from "../common/constants/experiments";
 import {
@@ -743,17 +743,12 @@ async function main(): Promise<number> {
     // Use a sanitized branch name (CLI runs are typically one-off, no real branch needed)
     const branchName = `cli-${workspaceId.replace(/[^a-zA-Z0-9-]/g, "-")}`;
 
-    // Detect trunk branch from repo
-    let trunkBranch = "main";
-    try {
-      const symbolic = execSync("git symbolic-ref refs/remotes/origin/HEAD", {
-        cwd: projectDir,
-        encoding: "utf-8",
-      }).trim();
-      trunkBranch = symbolic.replace("refs/remotes/origin/", "");
-    } catch {
-      // Fallback to main
-    }
+    // The branch the run's checkout starts from: origin's HEAD, else a conventional trunk name,
+    // else the checked-out branch. A fixed "main" broke repositories whose trunk is master.
+    const trunkBranch =
+      (await detectRepositoryDefaultBranch(projectDir, await listLocalBranches(projectDir))) ??
+      (await getCurrentBranch(projectDir)) ??
+      "main";
 
     // Effective trust (including main-repo fallback for linked worktrees) was
     // resolved and materialized into the ephemeral config above.
