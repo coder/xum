@@ -55,9 +55,9 @@ describe("bridgeCallAsNestedCall", () => {
     };
     // A call that threw (or whose result was not saved) ends with an error result.
     expect(status({ output: { error: "boom" }, ok: false })).toBe("failed");
-    // An MCP error result: the CLI exits nonzero (ok false), the flat card shows it completed.
+    // An MCP error result: the CLI exits nonzero (ok false), and the flat card shows it failed.
     const mcpError = { content: [{ type: "text", text: "it blew up" }], isError: true };
-    expect(status({ output: mcpError, ok: false })).toBe("completed");
+    expect(status({ output: mcpError, ok: false })).toBe("failed");
   });
 });
 
