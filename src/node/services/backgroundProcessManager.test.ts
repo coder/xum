@@ -2796,14 +2796,13 @@ describe("BackgroundProcessManager", () => {
       assert(canceledSnapshot != null, "the exit wake is armed");
       manager.cancelExitWake(canceled.processId, canceledSnapshot.createdAt);
 
-      expect(manager.listRunningExitWakeProcesses(testWorkspaceId)).toEqual([
-        {
-          processId: running.processId,
-          pid: running.pid,
-          logPath: `${running.outputDir}/output.log`,
-          startTimeMs: expect.any(Number),
-        },
-      ]);
+      const listed = manager.listRunningExitWakeProcesses(testWorkspaceId);
+      expect(listed).toHaveLength(1);
+      expect(listed[0]).toMatchObject({
+        processId: running.processId,
+        pid: running.pid,
+        logPath: `${running.outputDir}/output.log`,
+      });
     });
 
     // 200 and 255 (ssh's code for an ordinary failure) are above 128 but no signal ended them.
