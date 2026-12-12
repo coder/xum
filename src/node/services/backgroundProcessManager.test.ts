@@ -2850,8 +2850,8 @@ describe("BackgroundProcessManager", () => {
       });
     });
 
-    // A shell that sources a slow BASH_ENV stands in for a wrapper that starts slowly under load:
-    // a kill as soon as spawn returns must still find the wrapper's traps.
+    // A slow BASH_ENV makes every shell of the spawn slow to start: a kill as soon as spawn
+    // returns must still find the wrapper's traps, and the script's shell is still starting.
     it("owes no wake for a kill of its process group as soon as spawn returns", async () => {
       const startup = path.join(os.tmpdir(), `slow-bash-env-${randomUUID()}.sh`);
       await fs.writeFile(startup, "sleep 0.5\n");

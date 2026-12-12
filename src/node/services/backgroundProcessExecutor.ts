@@ -420,8 +420,9 @@ export async function spawnProcess(
   // its network allow list until it ends: the handle releases it then.
   let releaseSandboxNetwork = (): void => undefined;
   try {
-    // No timeout - the spawn command backgrounds the process and returns immediately
-    const result = await execBuffered(runtime, spawnCommand, {
+    // No exec timeout: the spawn command backgrounds the process and returns once the wrapper's
+    // traps are set, and execSpawnCommand stops waiting for that past its deadline.
+    const result = await execSpawnCommand(runtime, spawnCommand, {
       cwd: FALLBACK_CWD,
       env: wrapperEnv,
       pathEnv: { ...options.pathEnv, [BACKGROUND_CWD_ENV]: options.cwd },
@@ -506,6 +507,67 @@ export async function spawnProcess(
       error: `Failed to spawn background process: ${errorMessage}`,
     };
   }
+}
+
+/**
+ * How long a spawn waits, from its start, for the wrapper to set its traps and close fd 3
+ * (buildWrapperScript). That takes milliseconds: only a process that inherited fd 3 holds it
+ * longer, and buildSpawnCommand hides BASH_ENV so that the wrapper's shell starts none.
+ */
+export const SPAWN_HANDSHAKE_TIMEOUT_MS = 10_000;
+
+/**
+ * Runs a spawn command and returns its output and code, like execBuffered. Past `timeoutMs` it
+ * stops waiting for the output to end and returns what the command printed by then, with the
+ * shell's code (0 when the shell has not reported one): the PID it printed names a process that
+ * runs on, as before the handshake, but a kill in its first instant can find no traps.
+ */
+export async function execSpawnCommand(
+  runtime: Runtime,
+  command: string,
+  options: ExecOptions,
+  timeoutMs = SPAWN_HANDSHAKE_TIMEOUT_MS
+): Promise<{ stdout: string; stderr: string; exitCode: number }> {
+  const deadline = new AbortController();
+  const stream = await runtime.exec(command, { ...options, abortSignal: deadline.signal });
+  await stream.stdin.close();
+  const stdout = collectStream(stream.stdout);
+  const stderr = collectStream(stream.stderr);
+  let shellCode: number | undefined;
+  void stream.exitCode.then(
+    (code) => (shellCode = code),
+    () => undefined
+  );
+  const ended = await raceWithAbortAndTimeout(
+    Promise.all([stdout.ended, stderr.ended, stream.exitCode]),
+    { timeoutMs }
+  );
+  if (ended.kind === "ok") {
+    return { stdout: stdout.text(), stderr: stderr.text(), exitCode: ended.value[2] };
+  }
+  log.debug(`execSpawnCommand: the spawn's output was still open after ${timeoutMs} ms`);
+  deadline.abort();
+  await Promise.all([stdout.cancel(), stderr.cancel()]);
+  return { stdout: stdout.text(), stderr: stderr.text(), exitCode: shellCode ?? 0 };
+}
+
+/** Reads a stream to its end, or until `cancel`; `text` is what it read so far. */
+function collectStream(stream: ReadableStream<Uint8Array>) {
+  const reader = stream.getReader();
+  const chunks: Uint8Array[] = [];
+  const ended = (async () => {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) return;
+      chunks.push(value);
+    }
+  })();
+  void ended.catch(() => undefined);
+  return {
+    ended,
+    text: () => Buffer.concat(chunks).toString("utf8"),
+    cancel: () => reader.cancel().catch(() => undefined),
+  };
 }
 
 /**

@@ -10,6 +10,7 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { BackgroundProcessManager } from "./backgroundProcessManager";
+import { execSpawnCommand } from "./backgroundProcessExecutor";
 import { LocalRuntime } from "@/node/runtime/LocalRuntime";
 import { shellQuote } from "@/node/runtime/backgroundCommands";
 import { readExitCodeWhenWritten } from "@/node/services/tools/testHelpers";
@@ -85,6 +86,47 @@ describe.skipIf(process.platform === "win32")("background spawn startup", () => 
     // ssh-agent detaches from the session and points its stdio at /dev/null.
     ["a detached daemon", `setsid sleep 300 </dev/null >/dev/null 2>&1 & echo $! >> PIDS`],
   ] as const;
+
+  // The backstop: past its deadline a spawn returns the PID it printed, whatever holds its output,
+  // and aborting the exec leaves the job that holds it running, as a wrapper in its own group.
+  it(
+    "returns what the spawn command printed once a process holds its output past the deadline",
+    async () => {
+      const ranOn = path.join(root, "ran-on");
+      const job = `echo $$ >> ${shellQuote(pidsFile)}; sleep 1; : > ${shellQuote(ranOn)}; exec sleep 300`;
+      const command = `(set -m; nohup bash -c ${shellQuote(job)} 3>&1 >/dev/null 2>&1 </dev/null & echo 4242)`;
+      const startedAt = performance.now();
+
+      const result = await execSpawnCommand(
+        new LocalRuntime(process.cwd()),
+        command,
+        {
+          cwd: process.cwd(),
+        },
+        300
+      );
+
+      expect(performance.now() - startedAt).toBeLessThan(SPAWN_DEADLINE_MS);
+      expect(result).toMatchObject({ stdout: "4242\n", exitCode: 0 });
+      const ranDeadline = Date.now() + SPAWN_DEADLINE_MS;
+      while (
+        !(await fs.lstat(ranOn).then(
+          () => true,
+          () => false
+        )) &&
+        Date.now() < ranDeadline
+      ) {
+        await new Promise((resolve) => setTimeout(resolve, 50));
+      }
+      expect(
+        await fs.lstat(ranOn).then(
+          () => true,
+          () => false
+        )
+      ).toBe(true);
+    },
+    TEST_TIMEOUT_MS
+  );
 
   for (const waitForProcessGroup of [false, true]) {
     const mode = waitForProcessGroup ? "a group-tracked spawn" : "a spawn";
