@@ -1,6 +1,5 @@
 import { describe, expect, it } from "bun:test";
 import type { BridgeCallRecord } from "@/common/types/stream";
-import { getNestedToolStatus } from "@/browser/features/Tools/Shared/toolStatus";
 import { bashCallKey, bridgeCallAsNestedCall, bridgeCallsByBashCall } from "./bridgeCalls";
 
 function record(overrides: Partial<BridgeCallRecord>): BridgeCallRecord {
@@ -45,19 +44,6 @@ describe("bridgeCallAsNestedCall", () => {
       state: "output-available",
       output: { success: true, ui_only: { ask_user_question: { answerDelivery: "message" } } },
     });
-    expect(ended.failed).toBeUndefined();
-  });
-
-  it("shows a call as failed when its result does, as a flat card does", () => {
-    const status = (result: { output: unknown; ok: boolean }) => {
-      const call = bridgeCallAsNestedCall(record({ result: { ...result, ui_only: null, ts: 12 } }));
-      return getNestedToolStatus(call.state, call.output, false, call.failed);
-    };
-    // A call that threw (or whose result was not saved) ends with an error result.
-    expect(status({ output: { error: "boom" }, ok: false })).toBe("failed");
-    // An MCP error result: the CLI exits nonzero (ok false), and the flat card shows it failed.
-    const mcpError = { content: [{ type: "text", text: "it blew up" }], isError: true };
-    expect(status({ output: mcpError, ok: false })).toBe("failed");
   });
 });
 

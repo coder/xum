@@ -504,7 +504,7 @@ export const BashSandboxApprovalEventSchema = z.object({
 
 /**
  * The bash call that ran an `xum tool` call (bash-only experiment). The call has no transcript row
- * of its own, so a timeline entry it causes links to this one: the bash card that lists the call.
+ * of its own, so a timeline entry it causes links to this one: the bash call that ran it.
  * Absent for a call the model made.
  */
 export const BridgedBashCallSchema = z.object({ messageId: z.string(), toolCallId: z.string() });

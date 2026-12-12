@@ -177,46 +177,86 @@ describe("BashToolCall", () => {
   });
 });
 
-// Bash-only: `xum tool attach_file` reports the file shown to the user, and the bash card is the
-// only place it can show.
-test("a bash card shows the file its bridged attach_file call showed the user", () => {
+// Bash-only: a bash card that ran `xum tool` calls (from the side log). attach_file's file has no
+// card of its own, so the bash card is the only place it can show.
+describe("a bash-only bash card that made xum tool calls", () => {
   const markdown = "# Release Notes\n\n- Added a preview.\n";
-  const view = render(
-    <TooltipProvider>
-      <BackgroundBashProvider workspaceId="ws-test">
-        <BashToolCall
-          workspaceId="ws-test"
-          toolCallId="call-attach"
-          args={{
-            script: "xum tool attach_file --path notes.md",
-            run_in_background: false,
-            display_name: "Attach",
-          }}
-          result={{ success: true, output: "", exitCode: 0, wall_duration_ms: 3 }}
-          status="completed"
-          nestedCalls={[
-            {
-              toolCallId: "xumtool-attach",
-              toolName: "attach_file",
-              input: { path: "notes.md" },
-              state: "output-available",
-              output: {
-                type: "content",
-                value: [
-                  { type: "text", text: "[File shown to user: notes.md]" },
-                  createDisplayOnlyFilePart({
-                    data: Buffer.from(markdown).toString("base64"),
-                    mediaType: "text/markdown",
-                    filename: "notes.md",
-                    size: Buffer.byteLength(markdown),
-                  }),
-                ],
+  const script =
+    "xum tool todo_write --input @plan.json\nxum tool attach_file --path notes.md\nxum tool notify";
+
+  function renderBashOnly() {
+    return render(
+      <TooltipProvider>
+        <BackgroundBashProvider workspaceId="ws-test">
+          <StoredBashToolCall
+            workspaceId="ws-test"
+            toolCallId="call-bridged"
+            args={{ command: script, description: "Plan, attach and notify" }}
+            result={{ success: true, output: "done\n", exitCode: 0, wall_duration_ms: 3 }}
+            status="completed"
+            nestedCalls={[
+              {
+                toolCallId: "xumtool-todo",
+                toolName: "todo_write",
+                input: { todos: [] },
+                state: "output-available",
+                output: { success: true },
               },
-            },
-          ]}
-        />
-      </BackgroundBashProvider>
-    </TooltipProvider>
-  );
-  expect(view.getByText(/Release Notes/)).toBeTruthy();
+              {
+                toolCallId: "xumtool-attach",
+                toolName: "attach_file",
+                input: { path: "notes.md" },
+                state: "output-available",
+                output: {
+                  type: "content",
+                  value: [
+                    { type: "text", text: "[File shown to user: notes.md]" },
+                    createDisplayOnlyFilePart({
+                      data: Buffer.from(markdown).toString("base64"),
+                      mediaType: "text/markdown",
+                      filename: "notes.md",
+                      size: Buffer.byteLength(markdown),
+                    }),
+                  ],
+                },
+              },
+              {
+                toolCallId: "xumtool-notify",
+                toolName: "notify",
+                input: { title: "Done" },
+                state: "input-available",
+              },
+            ]}
+          />
+        </BackgroundBashProvider>
+      </TooltipProvider>
+    );
+  }
+
+  /** What the card lists of its calls: rows that name a call, and status chips. */
+  function callRows(view: ReturnType<typeof render>) {
+    return {
+      named: view.queryAllByText(/^xum tool (todo_write|attach_file|notify)$/).length,
+      statuses: view.queryAllByText(/^(completed|executing|failed)$/).length,
+    };
+  }
+
+  test("lists no row or status per xum tool call, collapsed or expanded", () => {
+    const view = renderBashOnly();
+    // The bash call's own status is the one status the card shows.
+    expect(callRows(view)).toEqual({ named: 0, statuses: 1 });
+    fireEvent.click(view.getByText("Plan, attach and notify"));
+    expect(view.getByText("Output")).toBeTruthy();
+    expect(callRows(view)).toEqual({ named: 0, statuses: 1 });
+  });
+
+  test("shows the file its attach_file call showed the user, collapsed and expanded", () => {
+    const view = renderBashOnly();
+    expect(view.getByText(/Release Notes/)).toBeTruthy();
+    expect(callRows(view)).toEqual({ named: 0, statuses: 1 });
+    fireEvent.click(view.getByText("Plan, attach and notify"));
+    expect(view.getByText("Output")).toBeTruthy();
+    expect(view.getAllByText(/Release Notes/)).toHaveLength(1);
+    expect(callRows(view)).toEqual({ named: 0, statuses: 1 });
+  });
 });

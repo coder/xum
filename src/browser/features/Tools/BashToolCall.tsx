@@ -17,7 +17,6 @@ import {
 } from "./Shared/ToolPrimitives";
 import {
   useToolExpansion,
-  getNestedToolStatus,
   getStatusDisplay,
   normalizeToolResultForRendering,
   type ToolStatus,
@@ -46,7 +45,7 @@ interface BashToolCallProps {
   result?: BashToolResult;
   status?: ToolStatus;
   startedAt?: number;
-  /** Bash-only: the `xum tool` calls this bash call made (from the side log). */
+  /** Bash-only: the `xum tool` calls this bash call made (side log); attach_file's files show. */
   nestedCalls?: NestedToolCall[];
 }
 
@@ -93,27 +92,20 @@ function SandboxDenialFooter(props: { summary: string | null }) {
 }
 
 /**
- * Bash-only: one plain line per `xum tool` call this bash call made, its tool and status, shown
- * collapsed too. A bridged call gets no card of its own: a question's form is in the dock above
- * the chat input, and the files an attach_file call showed the user are under its line.
+ * Bash-only: the files this bash call's `xum tool attach_file` calls showed the user. An
+ * attach_file call has no card of its own, so its bash card is the only place they can show, and
+ * they show collapsed too: showing the user a file is the call's whole purpose.
  */
-function BridgeCallList(props: { calls: NestedToolCall[] | undefined; interrupted: boolean }) {
-  if (props.calls === undefined || props.calls.length === 0) return null;
+function BashAttachments(props: { calls: NestedToolCall[] | undefined }) {
+  const attachCalls = (props.calls ?? []).filter((call) => call.toolName === "attach_file");
+  if (attachCalls.length === 0) return null;
   return (
-    <ul aria-label="xum tool calls" className="mt-1 space-y-0.5 pl-5">
-      {props.calls.map((call) => {
-        const status = getNestedToolStatus(call.state, call.output, props.interrupted, call.failed);
-        return (
-          <li key={call.toolCallId} className="min-w-0">
-            <div className="flex min-w-0 items-center gap-2">
-              <span className="text-muted min-w-0 truncate">xum tool {call.toolName}</span>
-              <StatusIndicator status={status}>{getStatusDisplay(status)}</StatusIndicator>
-            </div>
-            {call.toolName === "attach_file" && <AttachedFiles result={call.output} />}
-          </li>
-        );
-      })}
-    </ul>
+    <DetailSection className="pl-5">
+      <DetailLabel>Attachments</DetailLabel>
+      {attachCalls.map((call) => (
+        <AttachedFiles key={call.toolCallId} result={call.output} />
+      ))}
+    </DetailSection>
   );
 }
 
@@ -389,7 +381,7 @@ export const BashToolCall: React.FC<BashToolCallProps> = ({
           </Tooltip>
         )}
       </ToolHeader>
-      <BridgeCallList calls={nestedCalls} interrupted={status === "interrupted"} />
+      <BashAttachments calls={nestedCalls} />
       {backgroundProcessId && workspaceId && (
         <BackgroundBashOutputDialog
           open={outputDialogOpen}

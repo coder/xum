@@ -51,7 +51,7 @@ export function bridgedBashCallOf(options: unknown): BridgedBashCall | undefined
 
 /**
  * Where a timeline entry of a tool call links: the call's own tool row, or for a bridged call,
- * which has no row, the bash call that ran it (its card lists the call). An entry anchored to a
+ * which has no row, the bash call that ran it. An entry anchored to a
  * bridged call's own id would preview nothing and reveal nothing.
  */
 export function toolCallTimelineAnchor(options: {
