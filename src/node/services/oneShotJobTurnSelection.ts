@@ -29,17 +29,14 @@ interface RecordedSend {
 
 /**
  * The send a row records, or null for a row that is none: only a send writes retrySendOptions
- * (report rows and tail copies chose no selection), and compaction runs its own model as
- * bookkeeping, not as a turn of the work.
+ * (report rows and tail copies chose no selection).
  */
 function recordedSend(message: MuxMessage): RecordedSend | null {
   const { role, metadata } = message;
   if (role !== "user" || metadata?.retrySendOptions == null) return null;
-  const type = metadata.muxMetadata?.type;
-  if (type === "compaction-request") return null;
   return {
     options: metadata.retrySendOptions,
-    type,
+    type: metadata.muxMetadata?.type,
     sentAtMs: metadata.timestamp,
     automatic: metadata.synthetic === true && metadata.retrySendOptions.agentInitiated === true,
   };

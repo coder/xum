@@ -5,7 +5,7 @@ import * as os from "os";
 import path from "path";
 import { KNOWN_MODELS } from "@/common/constants/knownModels";
 import type { SendMessageOptions } from "@/common/orpc/types";
-import { createMuxMessage } from "@/common/types/message";
+import { createMuxMessage, type MuxMessage } from "@/common/types/message";
 import { Ok } from "@/common/types/result";
 import assert from "@/common/utils/assert";
 import { LocalRuntime } from "@/node/runtime/LocalRuntime";
@@ -186,6 +186,10 @@ async function createHarness() {
 
   return {
     requests,
+    appendRow: async (message: MuxMessage) => {
+      const appended = await historyService.appendToHistory(workspaceId, message);
+      assert(appended.success, "append failed");
+    },
     userTurn,
     startJob,
     wakeOn,
@@ -262,6 +266,67 @@ describe("the selection a background job's wake turn runs on", () => {
       expect(await h.wakeOn(older)).toEqual(normalTurn);
       await h.complete();
       expect(await h.wakeOn(quick)).toEqual(oneShotTurn);
+    });
+  });
+
+  test("a job a closed delegated turn started wakes on the saved selection", async () => {
+    await withHarness(async (h) => {
+      // A delegating agent's turn with its own selection, which saved nothing; its final answer
+      // closed it before the job's wake.
+      const correlation = {
+        type: "workspace-turn-task" as const,
+        taskHandleId: "wst_handle",
+        ownerWorkspaceId: "delegating-workspace",
+        turnId: "turn-1",
+      };
+      await h.appendRow(
+        createMuxMessage("delegated", "user", "Run the suite in the background", {
+          timestamp: Date.now(),
+          muxMetadata: correlation,
+          retrySendOptions: {
+            ...ONE_SHOT,
+            agentId: "exec",
+            skipAiSettingsPersistence: true,
+            agentInitiated: true,
+          },
+        })
+      );
+      const job = await h.startJob("delegated-job");
+      await h.appendRow(
+        createMuxMessage("delegated-answer", "assistant", "Started.", {
+          timestamp: Date.now(),
+          finishReason: "stop",
+          muxMetadata: correlation,
+        })
+      );
+
+      expect(await h.wakeOn(job)).toEqual({
+        model: SAVED.model,
+        thinkingLevel: SAVED.thinkingLevel,
+      });
+    });
+  });
+
+  test("a one-shot row whose stored selection is malformed wakes on the saved selection", async () => {
+    await withHarness(async (h) => {
+      // History is untrusted at rest: a damaged row must not reach the wake's request.
+      const damaged: Record<string, unknown> = {
+        model: 42,
+        agentId: "exec",
+        skipAiSettingsPersistence: true,
+      };
+      await h.appendRow(
+        createMuxMessage("damaged", "user", "Start the job", {
+          timestamp: Date.now(),
+          retrySendOptions: damaged as never,
+        })
+      );
+      const job = await h.startJob("damaged-job");
+
+      expect(await h.wakeOn(job)).toEqual({
+        model: SAVED.model,
+        thinkingLevel: SAVED.thinkingLevel,
+      });
     });
   });
 
