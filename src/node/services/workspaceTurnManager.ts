@@ -446,6 +446,12 @@ export interface WorkspaceTurnCreateArgs {
    * final report at this time. The turn's reports reach the parent marked late.
    */
   lateAfter?: string;
+  /**
+   * Internal-only, with lateAfter: the parent runs bash-only, so the late turn's end (its final
+   * text, failure or interruption) reaches the parent as nothing at all. Only the turn's
+   * agent_report calls reach it, and the child's prompt says so.
+   */
+  silentLate?: true;
 }
 
 /**
@@ -876,6 +882,8 @@ export class WorkspaceTurnManager {
    * late turn reads it unmarked. One short entry per late monitor wake, kept for task_await.
    */
   private readonly lateAfterByHandleId = new Map<string, string>();
+  /** The late turns among them whose end the parent never hears of (WorkspaceTurnCreateArgs.silentLate). */
+  private readonly silentLateHandleIds = new Set<string>();
   private readonly workspaceLifecycleLocks = new MutexMap<string>();
   private readonly pendingWorkspaceTurnWaitersByHandleId = new Map<string, WorkspaceTurnWaiter[]>();
   private readonly activeWorkspaceTurnHandleByWorkspaceId = new LiveWorkspaceTurnRegistrations(
@@ -2171,7 +2179,7 @@ export class WorkspaceTurnManager {
         ? { attentionPolicy: args.attentionPolicy }
         : {}),
     };
-    this.rememberLateAfter(handleId, args.lateAfter);
+    this.rememberLateAfter(handleId, args.lateAfter, args.silentLate === true);
     // Serialize handle persistence with owned-workspace lifecycle mutations: archive holds the
     // same per-workspace locks for its active-turn check + archive call, so either this handle
     // is visible to that check (archive refuses/interrupts explicitly) or the archive completed
@@ -2694,10 +2702,22 @@ export class WorkspaceTurnManager {
   /** The owner's own message joined the turn, which now answers it: the turn is not late. */
   clearWorkspaceTurnLateAfter(handleId: string): void {
     this.lateAfterByHandleId.delete(handleId);
+    this.silentLateHandleIds.delete(handleId);
   }
 
-  private rememberLateAfter(handleId: string, lateAfter: string | undefined): void {
-    if (lateAfter != null) this.lateAfterByHandleId.set(handleId, lateAfter);
+  /** Whether the parent hears of this late turn only through its agent_report calls. */
+  isSilentLateWorkspaceTurn(handleId: string): boolean {
+    return this.silentLateHandleIds.has(handleId);
+  }
+
+  private rememberLateAfter(
+    handleId: string,
+    lateAfter: string | undefined,
+    silent: boolean
+  ): void {
+    if (lateAfter == null) return;
+    this.lateAfterByHandleId.set(handleId, lateAfter);
+    if (silent) this.silentLateHandleIds.add(handleId);
   }
 
   private lateAfterFields(handleId: string): { lateAfter?: string } {
@@ -3088,6 +3108,33 @@ export class WorkspaceTurnManager {
     await markDirectParentResultDelivered();
   }
 
+  /**
+   * A settling turn whose result the child's direct parent must get: marks the delivery owed, so
+   * deliverPersistentChildWorkspaceTurnResult (live or at startup recovery) delivers it, and
+   * refreshes the child's patch artifact. A silent late turn owes no delivery.
+   */
+  private async markDirectParentDeliveryOwed(
+    nextRecord: WorkspaceTurnTaskHandleRecord,
+    current: WorkspaceTurnTaskHandleRecord,
+    resettleStaleTerminal: boolean
+  ): Promise<void> {
+    if (!this.workspaceTurnRequiresDirectParentDelivery(nextRecord)) return;
+    if (!this.silentLateHandleIds.has(nextRecord.handleId)) {
+      nextRecord.directParentResultDeliveryRequiredAt = getIsoNow();
+      if (resettleStaleTerminal) {
+        await this.deletePersistentChildWorkspaceTurnAttention(current);
+        delete nextRecord.directParentResultDeliveredAt;
+      }
+    }
+    if (nextRecord.status === "completed") {
+      // Persistent exec children reuse one stable task ID. Refresh their artifact before the
+      // continuation becomes inactive so task_remove cannot race the background format-patch.
+      await this.taskHost.maybeStartPatchGenerationForReportedTask(nextRecord.workspaceId, {
+        refreshForContinuation: true,
+      });
+    }
+  }
+
   private assertWorkspaceTurnSettlementCause(cause: WorkspaceTurnSettlementCause): void {
     assert(
       cause != null &&
@@ -3233,7 +3280,11 @@ export class WorkspaceTurnManager {
         // quietly (a pure function of the settled record, so startup recovery agrees); a later
         // self-heal resettle to completed is non-suppressed and re-arms the corrected wake.
         const policy = resolveBackgroundWorkAttentionPolicy(current.attentionPolicy);
-        const suppressedQuietSettlement = workspaceTurnTerminalAttentionSuppressed(params.next);
+        // A silent late turn settles quietly too: its end tells its owner (the child's parent)
+        // nothing, neither a wake nor a report row. Only its agent_report calls reached the parent.
+        const suppressedQuietSettlement =
+          workspaceTurnTerminalAttentionSuppressed(params.next) ||
+          this.silentLateHandleIds.has(params.record.handleId);
         const shouldNotify =
           policy === "notify_on_terminal" &&
           (current.terminalAttentionNotifiedAt == null || resettleStaleTerminal) &&
@@ -3282,27 +3333,11 @@ export class WorkspaceTurnManager {
           // the wake this flavor suppresses. Nothing was actually delivered —
           // on this build the pure suppression predicate governs the
           // settle/recovery/drain paths, and a self-heal resettle deletes the
-          // marker above to re-arm the corrected wake.
+          // marker above to re-arm the corrected wake. A silent late turn's silence lives only
+          // in memory, so for it this marker is what keeps startup recovery quiet.
           nextRecord.terminalAttentionNotifiedAt ??= getIsoNow();
         }
-        const requiresDirectParentDelivery =
-          this.workspaceTurnRequiresDirectParentDelivery(nextRecord);
-        if (requiresDirectParentDelivery) {
-          nextRecord.directParentResultDeliveryRequiredAt = getIsoNow();
-          if (resettleStaleTerminal) {
-            await this.deletePersistentChildWorkspaceTurnAttention(current);
-          }
-          if (resettleStaleTerminal) {
-            delete nextRecord.directParentResultDeliveredAt;
-          }
-        }
-        if (requiresDirectParentDelivery && nextRecord.status === "completed") {
-          // Persistent exec children reuse one stable task ID. Refresh their artifact before the
-          // continuation becomes inactive so task_remove cannot race the background format-patch.
-          await this.taskHost.maybeStartPatchGenerationForReportedTask(nextRecord.workspaceId, {
-            refreshForContinuation: true,
-          });
-        }
+        await this.markDirectParentDeliveryOwed(nextRecord, current, resettleStaleTerminal);
         await using _publishing = this.deferTurnOwnerLockRelease(nextRecord.handleId);
         await this.taskHandleStore.upsertWorkspaceTurn(nextRecord);
         await this.updateAgentTaskExecutionState(

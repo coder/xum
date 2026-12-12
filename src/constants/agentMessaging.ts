@@ -36,6 +36,13 @@ export const AGENT_PEER_MESSAGE_DEDUPE_PREFIX = "agent-msg:";
  */
 export const AGENT_REPORT_PROGRESS_DEDUPE_PREFIX = "agent-report:";
 
+/**
+ * Queue dedupe-key prefix for an `agent_report` from a silent late turn (a reported child's own
+ * monitor wake, with a bash-only parent): `agent-report-late:<child>:<toolCallId>`. It is the
+ * parent's only news of that turn, so no settlement's removal of the prefix above may match it.
+ */
+export const AGENT_REPORT_LATE_DEDUPE_PREFIX = "agent-report-late:";
+
 /** Prefix matching every queued incremental update from one child (optionally one execution). */
 export function agentReportProgressDedupePrefix(
   childWorkspaceId: string,

@@ -245,8 +245,9 @@ describe("TaskService delivery to a bash-only parent", () => {
   });
 
   test("a late agent_report reaches a busy bash-only parent as one message that outlives the turn", async () => {
-    const { config, sendMessage, removeQueuedMessagesByDedupeKeyPrefix, taskService } =
-      await setUp({ parentBashOnly: true, parentBusy: true });
+    const { config, sendMessage, removeQueuedMessagesByDedupeKeyPrefix, taskService } = await setUp(
+      { parentBashOnly: true, parentBusy: true }
+    );
     await endChildTurn(taskService, "child-final", FINAL_REPORT);
     const sendsAfterReport = sendsTo(sendMessage).length;
 

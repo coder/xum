@@ -88,6 +88,7 @@ import type { AgentPeerMessageMeta } from "@/common/utils/agentMessageEnvelope";
 import type { SendMessageOptions } from "@/common/orpc/types";
 import {
   AGENT_PEER_MESSAGE_DEDUPE_PREFIX,
+  AGENT_REPORT_LATE_DEDUPE_PREFIX,
   AGENT_REPORT_PROGRESS_SUPERSEDED_REASON,
   INSTANCE_DISCOVERY_DEFAULT_LIMIT,
   INSTANCE_DISCOVERY_MAX_LIMIT,
@@ -199,6 +200,7 @@ import {
 } from "@/node/services/utils/messageIds";
 import { defaultModel, normalizeSelectedModel } from "@/common/utils/ai/models";
 import { EXPERIMENT_IDS } from "@/common/constants/experiments";
+import { toolMention } from "@/common/utils/tools/toolMention";
 import {
   BASH_ONLY_REPORT_HOLD_MS,
   BASH_ONLY_REPORT_HOLD_NUDGES,
@@ -891,15 +893,77 @@ function buildCompletedWorkspaceTurnPrompt(handleIds: string[]): string {
  * cutBusyOwnerTurnForSubagentAttention). The reports themselves are already durable rows above
  * this prompt, so it only points at them and explains the backgrounded waits.
  */
-function buildBusyOwnerSubagentAttentionPrompt(allFailed: boolean): string {
+function buildBusyOwnerSubagentAttentionPrompt(allFailed: boolean, bashOnly: boolean): string {
   const opening = allFailed
     ? BACKGROUND_WORK_WAKE_OPENINGS.subagentsFailed
     : BACKGROUND_WORK_WAKE_OPENINGS.subagentsCompleted;
+  const pointer = `${opening} Their ${allFailed ? "failures are" : "reports are"} in the conversation above; review them now.`;
+  // A bash-only turn has no task_await, and its `xum tool` calls are never sent to the background.
+  if (bashOnly) return pointer;
   return (
-    `${opening} Their ${allFailed ? "failures are" : "reports are"} in the conversation above; ` +
-    "review them now. Any task_await you were running was sent to the background and its tasks " +
+    `${pointer} Any task_await you were running was sent to the background and its tasks ` +
     "keep running; call task_await again when you need their results."
   );
+}
+
+/**
+ * The bash-only form of buildCompletedWorkspaceTurnPrompt: a bash-only turn has no task_await, so
+ * the wake carries each turn's terminal output itself, framed as JSON like a task_await result.
+ */
+function buildBashOnlyCompletedWorkspaceTurnPrompt(
+  turns: ReadonlyArray<{
+    publicAwaitId: string;
+    notification: TerminalAttentionNotification;
+    record: WorkspaceTurnTaskHandleRecord | null;
+  }>
+): string {
+  assert(turns.length > 0, "buildBashOnlyCompletedWorkspaceTurnPrompt requires at least one turn");
+  const results = turns.map(({ publicAwaitId, notification, record }) => ({
+    taskId: publicAwaitId,
+    status: record?.status ?? notification.terminalOutcome,
+    ...(record?.status === "completed"
+      ? { reportMarkdown: record.reportMarkdown ?? "The turn ended without final text." }
+      : record?.error != null
+        ? { error: record.error }
+        : {}),
+  }));
+  return (
+    `${BACKGROUND_WORK_WAKE_OPENINGS.workspaceTurnsTerminal} ` +
+    `${turns.map((turn) => turn.publicAwaitId).join(", ")}. ` +
+    "No `xum tool` call waits for them any more, so their terminal output follows; integrate it " +
+    `into your work.\n\n${JSON.stringify({ results }, null, 2)}`
+  );
+}
+
+/**
+ * Appended to a reported child's own monitor wake when its parent runs bash-only. That parent
+ * learns results from its `xum tool` calls, which have all returned, so the late turn's end
+ * reaches it as nothing (WorkspaceTurnCreateArgs.silentLate) and only the child's choice to
+ * report reaches it.
+ */
+function silentLateTurnNote(childBashOnly: boolean): string {
+  return (
+    "You already sent your final report, and your parent does not see how this turn ends. If " +
+    "this wake changes your result or gives your parent something to act on, send that with " +
+    `${toolMention("agent_report", childBashOnly)} before you end your turn.`
+  );
+}
+
+/**
+ * A reactivation's message, and whether its turn is silent late: a bash-only parent learns a
+ * child's result from its `xum tool` calls, so a late turn that the child's own monitor started
+ * tells it nothing unless the child sends news on purpose.
+ */
+function lateTurnMessage(
+  message: string,
+  lateAfter: string | undefined,
+  monitorWake: { parentBashOnly: boolean; childBashOnly: boolean } | undefined
+): { message: string; silentLate?: true } {
+  if (lateAfter == null || monitorWake?.parentBashOnly !== true) return { message };
+  return {
+    message: `${message}\n\n${silentLateTurnNote(monitorWake.childBashOnly)}`,
+    silentLate: true,
+  };
 }
 
 function getTaskCompletionInstruction(params: {
@@ -3395,6 +3459,8 @@ interface TerminalWakeRevalidation extends TerminalDrainCandidates {
   readonly wakeRestrictions: Awaited<
     ReturnType<TaskService["resolveTerminalWakeCallerSendRestrictions"]>
   >;
+  /** The owner's turns run bash-only (TaskService.ranBashOnly): its wake names no task_await. */
+  readonly ownerBashOnly: boolean;
   /** The workspace-turn candidates' records, reread in one batch, by candidate index. */
   readonly candidateRecords: ReadonlyArray<WorkspaceTurnTaskHandleRecord | null>;
 }
@@ -3485,11 +3551,15 @@ function classifyWorkflowGroupRevalidation(
  */
 function partitionWorkspaceTurnWakeCandidates(revalidation: TerminalWakeRevalidation): {
   deliverableWorkspaceTurnNotificationIds: Set<string>;
-  publicAwaitIds: string[];
+  deliveredTurns: Array<
+    TerminalWorkspaceTurnWakeCandidate & { record: WorkspaceTurnTaskHandleRecord | null }
+  >;
   suppressedNotificationIds: string[];
 } {
   const deliverableWorkspaceTurnNotificationIds = new Set<string>();
-  const publicAwaitIds: string[] = [];
+  const deliveredTurns: Array<
+    TerminalWorkspaceTurnWakeCandidate & { record: WorkspaceTurnTaskHandleRecord | null }
+  > = [];
   const suppressedNotificationIds: string[] = [];
   revalidation.workspaceTurnCandidates.forEach((candidate, index) => {
     const record = revalidation.candidateRecords[index];
@@ -3506,9 +3576,9 @@ function partitionWorkspaceTurnWakeCandidates(revalidation: TerminalWakeRevalida
       return;
     }
     deliverableWorkspaceTurnNotificationIds.add(candidate.notification.id);
-    publicAwaitIds.push(candidate.publicAwaitId);
+    deliveredTurns.push({ ...candidate, record: record ?? null });
   });
-  return { deliverableWorkspaceTurnNotificationIds, publicAwaitIds, suppressedNotificationIds };
+  return { deliverableWorkspaceTurnNotificationIds, deliveredTurns, suppressedNotificationIds };
 }
 
 function isTypedWorkspaceEvent(value: unknown, type: string): boolean {
@@ -10954,9 +11024,10 @@ export class TaskService implements AgentTaskIntegration {
     stopFence: ReadonlyMap<string, number> | null;
     /**
      * Bash-monitor wakes only: the identity CAS reads the row it claims (monitorWakeLateAfter),
-     * and a reported row makes the turn's reports reach the parent late.
+     * and a reported row makes the turn's reports reach the parent late. The modes the parent and
+     * the child ran in decide how such a late turn reaches the parent (silentLateTurnNote).
      */
-    monitorWake?: true;
+    monitorWake?: { parentBashOnly: boolean; childBashOnly: boolean };
   }): Promise<Result<SendAgentTaskMessageResult, SendAgentTaskMessageError>> {
     const { taskId } = params;
     assert(
@@ -11203,7 +11274,7 @@ export class TaskService implements AgentTaskIntegration {
     // another backend's report of the fresh attempt. Before the CAS, another backend may still
     // report the claimed attempt (interrupted to reported, same id), so lateness is read here too.
     commit.inheritedReport = readInheritedReport(ws);
-    if (plan.params.monitorWake === true) commit.lateAfter = monitorWakeLateAfter(ws);
+    if (plan.params.monitorWake != null) commit.lateAfter = monitorWakeLateAfter(ws);
     commit.published = true;
   }
 
@@ -11302,9 +11373,14 @@ export class TaskService implements AgentTaskIntegration {
   ): WorkspaceTurnCreateArgs {
     const { params, refreshedEntry, agentTaskAi, keptBrief, briefSendId } = plan;
     const { ancestorWorkspaceId, taskId } = params;
+    const { message, ...silentLate } = lateTurnMessage(
+      params.message,
+      lateAfter,
+      params.monitorWake
+    );
     return {
       ownerWorkspaceId: ancestorWorkspaceId,
-      prompt: keptBrief != null ? `${keptBrief}\n\n${params.message}` : params.message,
+      prompt: keptBrief != null ? `${keptBrief}\n\n${message}` : message,
       title:
         coerceNonEmptyString(refreshedEntry.workspace.title) ??
         coerceNonEmptyString(refreshedEntry.workspace.name) ??
@@ -11318,6 +11394,7 @@ export class TaskService implements AgentTaskIntegration {
       attentionPolicy: "notify_on_terminal",
       ...(params.sendMessage != null ? { sendMessage: params.sendMessage } : {}),
       ...(lateAfter != null ? { lateAfter } : {}),
+      ...silentLate,
       ...(agentTaskAi != null ? { agentTaskAi } : {}),
       ...(keptBrief != null && briefSendId != null
         ? {
@@ -11420,6 +11497,10 @@ export class TaskService implements AgentTaskIntegration {
       if (status !== "reported" && status !== "interrupted") {
         return null;
       }
+      const monitorWake = {
+        parentBashOnly: await this.ranBashOnly(parentWorkspaceId),
+        childBashOnly: await this.ranBashOnly(workspaceId),
+      };
       // A live continuation (any ancestor's) keeps owning the child's turns; the plain wake
       // continues it through history inheritance.
       const currentExecution =
@@ -11446,7 +11527,7 @@ export class TaskService implements AgentTaskIntegration {
         // Stop is the wake-after-Stop order. The wake dispatcher retries a wake refused during
         // a Stop instead of sending it plainly.
         stopFence: null,
-        monitorWake: true,
+        monitorWake,
       });
       if (result.success) {
         return Ok(undefined);
@@ -14634,6 +14715,26 @@ export class TaskService implements AgentTaskIntegration {
    * context. Throws when history is unreadable so the caller can fail closed instead of
    * waking with unrestricted tools.
    */
+  /**
+   * Whether the workspace's turns run bash-only, read from its latest assistant row (a bash-only
+   * turn marks its rows with toolMode). Text Xum sends a workspace names the tools that mode has.
+   * Unreadable or empty history reads as flat, which names more tools but drops nothing.
+   */
+  private async ranBashOnly(workspaceId: string): Promise<boolean> {
+    let bashOnly = false;
+    const result = await this.historyService.iterateFullHistory(
+      workspaceId,
+      "backward",
+      (messages) => {
+        const latest = messages.find((message) => message.role === "assistant");
+        if (latest == null) return true;
+        bashOnly = latest.metadata?.toolMode === "bashOnly";
+        return false;
+      }
+    );
+    return result.success && bashOnly;
+  }
+
   private async resolveTerminalWakeCallerSendRestrictions(ownerWorkspaceId: string): Promise<{
     toolPolicy?: ToolPolicy;
     disableWorkspaceAgents?: boolean;
@@ -15267,7 +15368,8 @@ export class TaskService implements AgentTaskIntegration {
       // must keep the conversation's caller restrictions exactly like the idle drain's wake.
       // Throws on unreadable history, which fails closed (no cut) via the catch below.
       const restrictions = await this.resolveTerminalWakeCallerSendRestrictions(ownerWorkspaceId);
-      // That history read awaited: the turn may have ended or input may have been queued since.
+      const bashOnly = await this.ranBashOnly(ownerWorkspaceId);
+      // Those history reads awaited: the turn may have ended or input may have been queued since.
       if (
         !liveTurnStillCuttable() ||
         this.workspaceService.getActiveTurnGeneration(ownerWorkspaceId) !== liveTurn
@@ -15278,7 +15380,8 @@ export class TaskService implements AgentTaskIntegration {
         parentWorkspaceId: ownerWorkspaceId,
         parentEntry: ownerEntry,
         content: buildBusyOwnerSubagentAttentionPrompt(
-          fresh.every((notification) => notification.terminalOutcome !== "completed")
+          fresh.every((notification) => notification.terminalOutcome !== "completed"),
+          bashOnly
         ),
         jobTaskIds: fresh.map((notification) => notification.sourceId),
         sendRestrictions: restrictions,
@@ -15606,6 +15709,9 @@ export class TaskService implements AgentTaskIntegration {
       });
       return;
     }
+    // Only a workspace-turn wake's text depends on the owner's mode (sub-agent wakes send none).
+    const ownerBashOnly =
+      candidates.workspaceTurnCandidates.length > 0 && (await this.ranBashOnly(ownerWorkspaceId));
 
     // Last-moment suppression revalidation: a quiet owner-follow-up resettle
     // deletes its notification files, but cannot retract this drain's
@@ -15631,6 +15737,7 @@ export class TaskService implements AgentTaskIntegration {
     return this.selectTerminalWorkflowWakeGroup({
       ...candidates,
       wakeRestrictions,
+      ownerBashOnly,
       candidateRecords,
     });
   }
@@ -15745,14 +15852,18 @@ export class TaskService implements AgentTaskIntegration {
       groupPin !== undefined
         ? (groupPin ?? undefined)
         : revalidation.wakeRestrictions.strictAgentResolution;
-    const { deliverableWorkspaceTurnNotificationIds, publicAwaitIds, suppressedNotificationIds } =
+    const { deliverableWorkspaceTurnNotificationIds, deliveredTurns, suppressedNotificationIds } =
       partitionWorkspaceTurnWakeCandidates(revalidation);
 
     // Sub-agent reports and failures are already durable user-context messages. Resume from history
     // directly instead of injecting a second user turn that merely tells the model they exist.
     const promptSections: string[] = [];
-    if (publicAwaitIds.length > 0) {
-      promptSections.push(buildCompletedWorkspaceTurnPrompt(publicAwaitIds));
+    if (deliveredTurns.length > 0) {
+      promptSections.push(
+        revalidation.ownerBashOnly
+          ? buildBashOnlyCompletedWorkspaceTurnPrompt(deliveredTurns)
+          : buildCompletedWorkspaceTurnPrompt(deliveredTurns.map((turn) => turn.publicAwaitId))
+      );
     }
     promptSections.push(...selection.currentWorkflowPrompts.map((candidate) => candidate.prompt));
     const prompt = promptSections.join("\n\n");
@@ -16162,37 +16273,11 @@ export class TaskService implements AgentTaskIntegration {
       // results can immediately background a foreground wait or queue behind a busy parent turn.
       // A parent waiting in a blocking `xum tool` call (bash-only) gets it the same way: the call
       // prints only the final report.
-      // The key is scoped to the active continuation execution (when any) so that execution's
-      // terminal settlement drops exactly the updates it superseded.
-      const dedupePrefix = agentReportProgressDedupePrefix(
+      const { queueDedupeKey, superseded } = this.agentReportProgressQueueing(
         childWorkspaceId,
-        activeExecution?.handleId
+        toolCallId,
+        activeExecution
       );
-      // Superseded once this run is over: the settlement paths persist the child's status mirror
-      // (`reported`/`interrupted`, or a terminal execution status for a continuation) BEFORE they
-      // remove queued updates, so an entry already dequeued into the parent's asynchronous
-      // PREPARING phase — invisible to that removal — is refused at admission instead of starting
-      // a stale "in progress" turn after the terminal outcome. Synchronous reads only: admission
-      // probes run inside the session's turn gates. As with peer sends, a probe-carrying send
-      // never resurrects an interrupted parent.
-      const superseded = (): boolean => {
-        const fresh = findWorkspaceEntry(this.config.loadConfigOrDefault(), childWorkspaceId);
-        if (fresh == null) {
-          return true;
-        }
-        if (activeExecution != null) {
-          // A successor generation claims the mirror only once this execution stopped being the
-          // live registration, and clearing it is part of this execution's own teardown — either
-          // way the update belongs to a finished generation.
-          return (
-            fresh.workspace.taskExecutionId !== activeExecution.handleId ||
-            !isActiveWorkspaceTurnTaskStatus(fresh.workspace.taskExecutionStatus)
-          );
-        }
-        return (
-          hasCompletedAgentReport(fresh.workspace) || fresh.workspace.taskStatus === "interrupted"
-        );
-      };
       // A stop or settlement can land between the status checks above and here (neither shares
       // this child's event lock), and the mirror is written at continuation acceptance, before
       // the child's turn can call agent_report — so a probe that is already true means the run
@@ -16205,7 +16290,7 @@ export class TaskService implements AgentTaskIntegration {
         parentEntry,
         content: reportContent,
         jobTaskIds: [childWorkspaceId],
-        queueDedupeKey: `${dedupePrefix}${toolCallId}`,
+        queueDedupeKey,
         // Reports are agent messages too (#4737): a parent that holds agent messages until its
         // turn ends gets this update at turn end instead of being cut at the next step.
         resolveRecipientHold: true,
@@ -16219,6 +16304,62 @@ export class TaskService implements AgentTaskIntegration {
         throw new Error(`agent_report failed to wake the parent workspace: ${wakeResult.error}`);
       }
     });
+  }
+
+  /**
+   * How an agent_report update waits in its parent's queue: its dedupe key, and the probe that
+   * refuses it once the child's run is over. Synchronous reads only: admission probes run inside
+   * the session's turn gates.
+   */
+  private agentReportProgressQueueing(
+    childWorkspaceId: string,
+    toolCallId: string,
+    activeExecution: WorkspaceTurnTaskHandleRecord | null
+  ): { queueDedupeKey: string; superseded: () => boolean } {
+    // A silent late turn's updates are all its parent ever hears of it (silentLateTurnNote), so
+    // the turn's end supersedes none of them: they keep their own key, which no settlement
+    // removes from the parent's queue.
+    if (
+      activeExecution != null &&
+      this.getWorkspaceTurnManager().isSilentLateWorkspaceTurn(activeExecution.handleId)
+    ) {
+      return {
+        queueDedupeKey: `${AGENT_REPORT_LATE_DEDUPE_PREFIX}${childWorkspaceId}:${toolCallId}`,
+        superseded: () =>
+          findWorkspaceEntry(this.config.loadConfigOrDefault(), childWorkspaceId) == null,
+      };
+    }
+    // The key is scoped to the active continuation execution (when any) so that execution's
+    // terminal settlement drops exactly the updates it superseded.
+    const dedupePrefix = agentReportProgressDedupePrefix(
+      childWorkspaceId,
+      activeExecution?.handleId
+    );
+    // Superseded once this run is over: the settlement paths persist the child's status mirror
+    // (`reported`/`interrupted`, or a terminal execution status for a continuation) BEFORE they
+    // remove queued updates, so an entry already dequeued into the parent's asynchronous
+    // PREPARING phase — invisible to that removal — is refused at admission instead of starting
+    // a stale "in progress" turn after the terminal outcome. As with peer sends, a probe-carrying
+    // send never resurrects an interrupted parent.
+    const superseded = (): boolean => {
+      const fresh = findWorkspaceEntry(this.config.loadConfigOrDefault(), childWorkspaceId);
+      if (fresh == null) {
+        return true;
+      }
+      if (activeExecution != null) {
+        // A successor generation claims the mirror only once this execution stopped being the
+        // live registration, and clearing it is part of this execution's own teardown — either
+        // way the update belongs to a finished generation.
+        return (
+          fresh.workspace.taskExecutionId !== activeExecution.handleId ||
+          !isActiveWorkspaceTurnTaskStatus(fresh.workspace.taskExecutionStatus)
+        );
+      }
+      return (
+        hasCompletedAgentReport(fresh.workspace) || fresh.workspace.taskStatus === "interrupted"
+      );
+    };
+    return { queueDedupeKey: `${dedupePrefix}${toolCallId}`, superseded };
   }
 
   /**
