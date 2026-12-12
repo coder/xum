@@ -331,6 +331,28 @@ type DerivedState = Record<string, number>;
 /** Stable empty held-input list, so an unchanged empty list keeps its identity across renders. */
 const NO_HELD_INPUTS: readonly HeldInput[] = [];
 
+type BashWakeCounts = Pick<
+  WorkspaceSidebarState,
+  "activeBashMonitorCount" | "activeBashExitWakeCount"
+>;
+
+/** The activity's bash wake counts; the backend leaves a zero count out of the snapshot. */
+function getActivityBashWakeCounts(
+  activity: WorkspaceActivitySnapshot | null | undefined
+): BashWakeCounts {
+  return {
+    activeBashMonitorCount: activity?.activeBashMonitorCount ?? 0,
+    activeBashExitWakeCount: activity?.activeBashExitWakeCount ?? 0,
+  };
+}
+
+function sameBashWakeCounts(a: BashWakeCounts, b: BashWakeCounts): boolean {
+  return (
+    a.activeBashMonitorCount === b.activeBashMonitorCount &&
+    a.activeBashExitWakeCount === b.activeBashExitWakeCount
+  );
+}
+
 /**
  * Per-attempt context for an onChat subscription. Carries the since-mode anchor the
  * attempt's cursor requested (so caught-up reconciliation only ever sees its own
@@ -3058,8 +3080,6 @@ export class WorkspaceStore {
       });
       const activeWorkflowRunIds = activity?.activeWorkflowRunIds ?? EMPTY_ACTIVE_WORKFLOW_RUN_IDS;
       const activeWorkflowRunCount = activity?.activeWorkflowRunCount ?? 0;
-      const activeBashMonitorCount = activity?.activeBashMonitorCount ?? 0;
-      const activeBashExitWakeCount = activity?.activeBashExitWakeCount ?? 0;
       const goal = activity?.goal ?? null;
 
       return {
@@ -3090,8 +3110,7 @@ export class WorkspaceStore {
         agentStatus,
         activeWorkflowRunIds,
         activeWorkflowRunCount,
-        activeBashMonitorCount,
-        activeBashExitWakeCount,
+        ...getActivityBashWakeCounts(activity),
         pendingStreamStartTime,
         pendingStreamModel: aggregator.getPendingStreamModel(),
         autoRetryStatus: transient.autoRetryStatus,
@@ -3200,8 +3219,7 @@ export class WorkspaceStore {
       cached.agentStatus === fullState.agentStatus &&
       cached.activeWorkflowRunIds === fullState.activeWorkflowRunIds &&
       cached.activeWorkflowRunCount === fullState.activeWorkflowRunCount &&
-      cached.activeBashMonitorCount === fullState.activeBashMonitorCount &&
-      cached.activeBashExitWakeCount === fullState.activeBashExitWakeCount &&
+      sameBashWakeCounts(cached, fullState) &&
       cached.terminalActiveCount === terminalActiveCount &&
       cached.terminalSessionCount === terminalSessionCount &&
       cached.goal === fullState.goal
@@ -4359,8 +4377,10 @@ export class WorkspaceStore {
       previous?.hasTodos !== snapshot?.hasTodos ||
       !areStringArraysEqual(previous?.activeWorkflowRunIds, snapshot?.activeWorkflowRunIds) ||
       (previous?.activeWorkflowRunCount ?? 0) !== (snapshot?.activeWorkflowRunCount ?? 0) ||
-      (previous?.activeBashMonitorCount ?? 0) !== (snapshot?.activeBashMonitorCount ?? 0) ||
-      (previous?.activeBashExitWakeCount ?? 0) !== (snapshot?.activeBashExitWakeCount ?? 0) ||
+      !sameBashWakeCounts(
+        getActivityBashWakeCounts(previous),
+        getActivityBashWakeCounts(snapshot)
+      ) ||
       !areAgentStatusesEqual(previous?.displayStatus, snapshot?.displayStatus) ||
       !areAgentStatusesEqual(previous?.todoStatus, snapshot?.todoStatus) ||
       !areActivityGoalsEqual(previous?.goal, snapshot?.goal);
