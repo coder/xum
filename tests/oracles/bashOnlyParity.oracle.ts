@@ -207,8 +207,10 @@ function inputOf(tool: SessionTool, ordinal: number, variant: number): Record<st
     case "fixture_match":
       return { pattern: `p${variant}` };
     case "fixture_explode":
-    case "fixture_snapshot":
       return {};
+    case "fixture_snapshot":
+      // One image, two (a result's media past its first part), or an MCP error that carries one.
+      return [{}, { views: 2 }, { fail: true }][variant];
   }
 }
 

@@ -74,7 +74,7 @@ import { XumToolBridgeService } from "@/node/services/xumToolBridge/xumToolBridg
 export const MCP_TOOL = "fixture_match";
 /** Its tool that always answers with an MCP error result. */
 export const MCP_FAILING_TOOL = "fixture_explode";
-/** Its tool whose result carries an image (a 1x1 PNG). */
+/** Its tool whose result carries 1x1 PNGs: one, two (`views`), or in an MCP error (`fail`). */
 export const MCP_MEDIA_TOOL = "fixture_snapshot";
 
 // ---------------------------------------------------------------------------------------------
