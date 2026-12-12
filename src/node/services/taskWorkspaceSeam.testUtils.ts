@@ -66,6 +66,8 @@ export function makeWorkspaceHostFake(overrides: Partial<WorkspaceHost> = {}): W
     getStoppablePreparingWorkspaceTurn: () => undefined,
     waitForIdle: () => Promise.resolve(),
     hasRunningBackgroundBashProcesses: () => Promise.resolve(false),
+    listRunningExitWakeProcesses: () => [],
+    retireSettledExitWakes: () => undefined,
     hasUntrackableExternalAppOpen: () => Promise.resolve(false),
     // Keep-style behavior makes archive eligibility independent of untracked files.
     isSnapshotArchiveEligibilityMutationSensitive: () => false,

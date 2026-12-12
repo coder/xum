@@ -456,6 +456,7 @@ import type {
   MonitorMatchPayload,
   MonitorStoppedPayload,
   OutputShownPayload,
+  RunningExitWakeProcess,
 } from "@/node/services/backgroundProcessManager";
 import {
   BashMonitorRegistryStore,
@@ -11433,6 +11434,14 @@ export class WorkspaceService
       return true;
     }
     return await this.externalEditors.hasExternalEditorOpen(workspaceId);
+  }
+
+  listRunningExitWakeProcesses(workspaceId: string): RunningExitWakeProcess[] {
+    return this.backgroundProcessManager.listRunningExitWakeProcesses(workspaceId);
+  }
+
+  retireSettledExitWakes(workspaceId: string): void {
+    this.bashMonitorWakeReconciler.retireSettledExitWakes(workspaceId);
   }
 
   /**

@@ -105,6 +105,8 @@ import {
   TASK_FAMILY_MESSAGE_MAX_CHARS,
 } from "@/constants/taskMessages";
 import { log } from "@/node/services/log";
+import type { RunningExitWakeProcess } from "@/node/services/backgroundProcessManager";
+import { nodeClock } from "@/node/utils/hostClock";
 import { ATTEMPT_CLOSURE_SETTLE_WAIT_MS, AttemptLedger } from "@/node/services/attemptLedger";
 export { ATTEMPT_CLOSURE_SETTLE_WAIT_MS } from "@/node/services/attemptLedger";
 import { TaskStopLatch } from "@/node/services/taskStopLatch";
@@ -194,6 +196,7 @@ import {
 } from "@/node/services/utils/messageIds";
 import { defaultModel, normalizeSelectedModel } from "@/common/utils/ai/models";
 import { EXPERIMENT_IDS } from "@/common/constants/experiments";
+import { BASH_ONLY_REPORT_HOLD_MS } from "@/common/constants/toolLimits";
 import { SCRATCH_PROJECT_CONFIG_KEY, SCRATCH_PROJECT_NAME } from "@/common/constants/scratch";
 import { DEFAULT_RUNTIME_CONFIG } from "@/common/constants/workspace";
 import {
@@ -3544,6 +3547,27 @@ function buildBackgroundAwaitPrompt(params: {
   );
 }
 
+/**
+ * The turn that tells a child its own processes no longer hold its report (holdForOwnProcesses).
+ * Past the hold, a foreground wait is the only wait: the turn's end is the report.
+ */
+function buildOwnProcessHoldExpiredPrompt(processes: readonly RunningExitWakeProcess[]): string {
+  const listed = processes.map((process) =>
+    [
+      `Process: ${process.processId}`,
+      ...(process.pid != null ? [`Process ID: ${process.pid}`] : []),
+      `Log: ${process.logPath}`,
+    ].join("\n")
+  );
+  return (
+    `${BACKGROUND_WORK_WAKE_OPENINGS.ownProcessHoldExpired}${BASH_ONLY_REPORT_HOLD_MS / 60_000} minutes for these background processes, which still run:\n\n` +
+    `${listed.join("\n\n---\n\n")}\n\n` +
+    "Xum no longer holds your report for them: your parent gets the final message of this turn as your report. " +
+    "If you still need a result, wait for it in the foreground: run `while kill -0 -- -<process ID> 2>/dev/null; do sleep 5; done` with an async_after_ms longer than it runs. " +
+    "Stop the ones you no longer need with `kill -- -<process ID>`. Then write your full report."
+  );
+}
+
 function withToolPolicy(toolPolicy: ToolPolicy | undefined): { toolPolicy?: ToolPolicy } {
   return toolPolicy != null ? { toolPolicy } : {};
 }
@@ -3905,6 +3929,8 @@ export class TaskService implements AgentTaskIntegration {
   // task-tree lifecycle lock. Stream-end finalization and cleanup rechecks hold this lock while
   // remove() takes the tree lock, so any path needing both nests event -> task-tree.
   private readonly workspaceEventLocks = new MutexMap<string>();
+  /** The deadline timer of each child held by its own processes (see holdForOwnProcesses). */
+  private readonly ownProcessHoldTimers = new Map<string, () => void>();
   // Separate parent-scoped lock for deferred best-of fallback/finalization. This path can run
   // concurrently from multiple child stream-end handlers for the same parent, and it must remain
   // safe even when the parent stream-end already holds workspaceEventLocks for the parent itself.
@@ -20902,10 +20928,13 @@ export class TaskService implements AgentTaskIntegration {
   ): Promise<"deferred" | undefined> {
     // Non-blocking background children should not force task_await, but a child task's final
     // agent_report must wait for them so the original parent does not receive an incomplete report.
+    // So must the child's own processes that wake it when they exit: a bash-only child waits for
+    // them by ending its turn.
     if (
       work.activeDescendantTaskIds.length > 0 ||
       work.activeTaskWorkflowRunIds.length > 0 ||
-      work.activeWorkspaceTurnIds.length > 0
+      work.activeWorkspaceTurnIds.length > 0 ||
+      this.holdForOwnProcesses(state.workspaceId)
     ) {
       if (state.status === "awaiting_report") {
         await this.setTaskStatus(state.workspaceId, "running", {
@@ -20915,6 +20944,82 @@ export class TaskService implements AgentTaskIntegration {
       return;
     }
     return this.publishOrHandOffChild(state);
+  }
+
+  /**
+   * Whether the child's own processes hold its report: those that wake it when they exit and
+   * started less than BASH_ONLY_REPORT_HOLD_MS ago. An exit wake resumes the child; when the last
+   * of them passes that deadline still running, a timer resumes it instead.
+   */
+  private holdForOwnProcesses(workspaceId: string): boolean {
+    const nowMs = nodeClock.nowMs();
+    const deadlines = this.workspaceService
+      .listRunningExitWakeProcesses(workspaceId)
+      .map((process) => process.startTimeMs + BASH_ONLY_REPORT_HOLD_MS)
+      .filter((deadlineMs) => deadlineMs > nowMs);
+    if (deadlines.length === 0) return false;
+    this.ownProcessHoldTimers.get(workspaceId)?.();
+    this.ownProcessHoldTimers.set(
+      workspaceId,
+      nodeClock.setTimer(
+        () => {
+          this.ownProcessHoldTimers.delete(workspaceId);
+          this.resumeChildPastOwnProcessHold(workspaceId).catch((error: unknown) => {
+            log.warn("Failed to resume a child past its own process hold", {
+              workspaceId,
+              error: getErrorMessage(error),
+            });
+          });
+        },
+        Math.max(...deadlines) - nowMs,
+        { unref: true }
+      )
+    );
+    return true;
+  }
+
+  /**
+   * The hold deadline passed with the child's processes still running: tells the held child that
+   * its report no longer waits for them, so its next turn end publishes. A child that streams or
+   * has a turn queued decides at that turn's end, and a newer process holds it again.
+   */
+  private async resumeChildPastOwnProcessHold(workspaceId: string): Promise<void> {
+    await this.workspaceEventLocks.withLock(workspaceId, async () => {
+      const workspace = findWorkspaceEntry(
+        this.config.loadConfigOrDefault(),
+        workspaceId
+      )?.workspace;
+      if (
+        workspace?.parentWorkspaceId == null ||
+        (workspace.taskStatus !== "running" && workspace.taskStatus !== "awaiting_report") ||
+        this.aiService.isStreaming(workspaceId) ||
+        this.workspaceService.hasPendingQueuedOrPreparingTurn(workspaceId)
+      ) {
+        return;
+      }
+      // A process started since still holds the child, under its own deadline.
+      if (this.holdForOwnProcesses(workspaceId)) return;
+      const running = this.workspaceService.listRunningExitWakeProcesses(workspaceId);
+      // None left: their exit wakes resume the child.
+      if (running.length === 0) return;
+      const sent = await this.workspaceService.sendMessage(
+        workspaceId,
+        buildOwnProcessHoldExpiredPrompt(running),
+        buildTaskTurnSendOptions(workspace),
+        {
+          acceptanceOrigin: "automatic",
+          synthetic: true,
+          agentInitiated: true,
+          taskTurnKind: "recovery",
+        }
+      );
+      if (!sent.success) {
+        log.warn("Failed to tell a child its own processes no longer hold its report", {
+          workspaceId,
+          error: sent.error,
+        });
+      }
+    });
   }
 
   /**
@@ -20969,6 +21074,10 @@ export class TaskService implements AgentTaskIntegration {
       await this.recoverTaskFromIncompleteStreamEnd(workspaceId, status, streamAttemptId);
       return;
     }
+    // The child reports after these processes exited, so a wake for one would only reawaken it
+    // for a late report the parent never asked for. Retired before the report lands: a wake
+    // dispatched once the task reads reported would already reawaken it.
+    this.workspaceService.retireSettledExitWakes(workspaceId);
     const finalization = await this.finalizeAgentTaskReport(
       workspaceId,
       state.entry,

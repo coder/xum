@@ -15,6 +15,7 @@ import type {
 } from "@/common/types/message";
 import type { Result } from "@/common/types/result";
 import type { LeftoverProcesses } from "@/node/runtime/leftoverProcesses";
+import type { RunningExitWakeProcess } from "@/node/services/backgroundProcessManager";
 import type { StreamErrorRecoveryOutcome } from "@/node/services/agentSession";
 import type { TurnId } from "@/node/services/turnCoordinator";
 import type { SendIdentity } from "@/node/services/sendIds";
@@ -775,6 +776,14 @@ export interface WorkspaceLifecycleHost {
   getStoppablePreparingWorkspaceTurn(workspaceId: string): WorkspaceTurnTaskCorrelation | undefined;
   waitForIdle(workspaceId: string): Promise<void>;
   hasRunningBackgroundBashProcesses(workspaceId: string): Promise<boolean>;
+  /** Background processes that wake this workspace when they exit (bash-only `&` and moved calls). */
+  listRunningExitWakeProcesses(workspaceId: string): RunningExitWakeProcess[];
+  /**
+   * Ends the undelivered exit wakes of this workspace's processes that already exited, as a Stop
+   * does; running processes keep theirs. Called as a sub-agent reports: it reported after those
+   * processes ended, so their wakes would only start a stale late report.
+   */
+  retireSettledExitWakes(workspaceId: string): void;
   hasUntrackableExternalAppOpen(workspaceId: string): Promise<boolean>;
   isSnapshotArchiveEligibilityMutationSensitive(
     workspaceId: string,

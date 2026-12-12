@@ -877,6 +877,24 @@ export class BashMonitorWakeReconciler {
     );
   }
 
+  /**
+   * Ends the undelivered wakes of exit-wake processes that already exited, as consumeForStop
+   * does for every process (see WorkspaceHost.retireSettledExitWakes), and withdraws an
+   * in-flight wake that may carry one. Running processes and monitors keep their wakes.
+   */
+  retireSettledExitWakes(ownerWorkspaceId: string): void {
+    const settled = this.args.processManager
+      .pullMonitorWakeSignals(ownerWorkspaceId)
+      .filter((snapshot) => snapshot.exitWake != null && snapshot.terminal != null);
+    if (settled.length === 0) return;
+    this.abortDispatch(ownerWorkspaceId);
+    for (const snapshot of settled) {
+      this.args.processManager.cancelExitWake(snapshot.processId, snapshot.createdAt);
+    }
+    // The withdrawn wake may also have carried wakes that stay owed.
+    this.scheduleReconcile(ownerWorkspaceId);
+  }
+
   private async retireOwed(ownerWorkspaceId: string, state: ReconcileState): Promise<void> {
     if (state.owedRetirement == null) return;
     const collected = await this.collect(ownerWorkspaceId, false, state.owedRetirement);

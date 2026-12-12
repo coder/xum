@@ -319,6 +319,15 @@ export interface MonitorArmedPayload {
   exitWake?: BashMonitorExitWake;
 }
 
+/** A background process that wakes its workspace when it exits (see listRunningExitWakeProcesses). */
+export interface RunningExitWakeProcess {
+  processId: string;
+  /** Process group ID; absent when Xum has none (see BashMonitorExitWake). */
+  pid?: number;
+  logPath: string;
+  startTimeMs: number;
+}
+
 /** Matched output that must survive failed monitor retirement. */
 export interface MonitorFailedMatchPayload {
   lines: string[];
@@ -1225,6 +1234,33 @@ export class BackgroundProcessManager extends EventEmitter<BackgroundProcessMana
       }
     }
     return count;
+  }
+
+  /**
+   * The workspace's background processes that still run with an armed exit wake: each will wake
+   * the workspace when it exits. A canceled wake (a Stop) or a settled one is not listed.
+   */
+  listRunningExitWakeProcesses(workspaceId: string): RunningExitWakeProcess[] {
+    const running: RunningExitWakeProcess[] = [];
+    for (const proc of this.processes.values()) {
+      const exitWake = proc.monitor?.armMetadata.exitWake;
+      if (
+        proc.workspaceId !== workspaceId ||
+        proc.status !== "running" ||
+        exitWake == null ||
+        proc.monitor?.stopped !== false ||
+        proc.monitor.settled
+      ) {
+        continue;
+      }
+      running.push({
+        processId: proc.id,
+        ...(exitWake.pid != null ? { pid: exitWake.pid } : {}),
+        logPath: exitWake.logPath,
+        startTimeMs: proc.startTime,
+      });
+    }
+    return running;
   }
 
   private emitMonitorMatch(proc: BackgroundProcess, monitor: BackgroundProcessMonitorState): void {
