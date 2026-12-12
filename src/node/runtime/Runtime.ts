@@ -2,6 +2,7 @@ import type { RuntimeConfig, RuntimeMode } from "@/common/types/runtime";
 import type { RuntimeStatusEvent as StreamRuntimeStatusEvent } from "@/common/types/stream";
 import type { Result } from "@/common/types/result";
 import type { HolderEvidence } from "@/node/utils/concurrency/processLiveness";
+import type { ProcessGroupMembers } from "@/node/utils/processGroup";
 import type {
   AgentSandboxPolicy,
   AgentSandboxPolicyInput,
@@ -121,6 +122,25 @@ export interface ExecOptions {
    * that process ends. `release` may run more than once.
    */
   keepSandboxNetwork?: (release: () => void) => void;
+  /**
+   * Leaves the processes the command's shell starts in its process group (`sleep 2 &`) running
+   * after the shell exits, as a terminal does, and returns ExecStream.processGroup to wait for
+   * them. An abort kills the group until it drains, and the sandbox's network allow list lasts
+   * until then. Host-local Unix runtimes only; others ignore it and kill the group at the exit.
+   */
+  keepProcessGroup?: boolean;
+}
+
+/** The process group of a command run with ExecOptions.keepProcessGroup. */
+export interface ExecProcessGroup {
+  /** The group ID: the shell's PID (exec spawns the shell detached). */
+  readonly pgid: number;
+  /** Resolves once the shell exited and no live process is left in its group. Never rejects. */
+  readonly drained: Promise<void>;
+  /** Whether the last check found the group drained. */
+  isDrained(): boolean;
+  /** Up to `limit` of the group's live processes, and their count. */
+  members(limit: number): Promise<ProcessGroupMembers>;
 }
 
 export type BackgroundMonitorProbeResult<T> =
@@ -243,6 +263,8 @@ export interface ExecStream {
    * command exited. `failed` allows a short bounded wait for the system log.
    */
   sandboxDenials?: (failed: boolean) => Promise<string[]>;
+  /** Set for a command run with ExecOptions.keepProcessGroup on a runtime that keeps it. */
+  processGroup?: ExecProcessGroup;
 }
 
 /**

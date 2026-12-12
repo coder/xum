@@ -63,6 +63,7 @@ import {
 import { skillFileBashHint } from "./skillFileHint";
 import { BashOutputRecord, bashOutputDir, safeOutputText, saveBashOutputLog } from "./bashOutput";
 import { withResultCalls } from "./bashResultCalls";
+import { BashCallWork } from "./bashCallWork";
 import type { BackgroundProcessMonitorConfig } from "@/node/services/backgroundProcessManager";
 
 const CAT_FILE_READ_NOTICE =
@@ -516,6 +517,19 @@ function detectGrepFileDump(script: string): boolean {
 }
 
 type BashToolForegroundResult = Exclude<BashToolResult, { backgroundProcessId: string }>;
+
+/**
+ * The notice for a script that appears to read files via bash output (cat/rg/grep). Reading
+ * files via bash output is fragile (past the limits it shows none of it); file_read supports
+ * paging and avoids silent context loss. A bash-only call reads files with bash and shows past
+ * the limits (BashOutputRecord).
+ */
+function fileReadNoticeFor(script: string, bashOnlyCall: boolean): string | undefined {
+  return !bashOnlyCall &&
+    (detectCatFileRead(script) || detectRipgrepFileDump(script) || detectGrepFileDump(script))
+    ? CAT_FILE_READ_NOTICE
+    : undefined;
+}
 
 function isForegroundBashToolResult(result: BashToolResult): result is BashToolForegroundResult {
   return !("backgroundProcessId" in result);
@@ -1534,15 +1548,7 @@ export const createBashTool: ToolFactory = (config: ToolConfiguration) => {
       const validationError = validateScript(script);
       if (validationError) return validationError;
 
-      // Warn when the model appears to be reading files via bash output (cat/rg/grep).
-      // Reading files via bash output is fragile (past the limits it shows none of it);
-      // file_read supports paging and avoids silent context loss.
-      // A bash-only call reads files with bash and shows past the limits (BashOutputRecord).
-      const fileReadNotice =
-        !bashOnlyCall &&
-        (detectCatFileRead(script) || detectRipgrepFileDump(script) || detectGrepFileDump(script))
-          ? CAT_FILE_READ_NOTICE
-          : undefined;
+      const fileReadNotice = fileReadNoticeFor(script, bashOnlyCall);
 
       // Look up .xum/tool_env to source before script (for direnv, nvm, venv, etc.)
       // Skip for untrusted projects — tool_env is repo-controlled code
@@ -1706,6 +1712,8 @@ export const createBashTool: ToolFactory = (config: ToolConfiguration) => {
             monitor: monitorConfig,
             exitWake: bashOnlyCall,
             timeoutSecs: backgroundTimeoutSecs(timeout_secs),
+            // What the script starts with `&` runs on in its group; the call's work ends with it.
+            waitForProcessGroup: bashOnlyCall,
           }
         );
 
@@ -1803,6 +1811,9 @@ ${scriptWithEnv}`;
         pathEnv: toolEnvPath ? { [TOOL_ENV_PATH_ENV]: toolEnvPath } : undefined,
         timeout: effectiveTimeout,
         abortSignal: wrappedAbortController.signal,
+        // A bash-only call's `&` processes outlive its shell, as in a terminal, when a background
+        // record can track them (fgRegistration): see BashCallWork.
+        keepProcessGroup: bashOnlyCall && fgRegistration != null,
       });
 
       // A bash-only call moves to the background once it has run for async_after_ms. Only with a
@@ -1818,6 +1829,7 @@ ${scriptWithEnv}`;
         exitCodeResolved = true;
         return code;
       });
+      const work = new BashCallWork(execStream, config.clock);
 
       // Force-close stdin immediately - we don't need to send any input
       // Use abort() instead of close() for immediate, synchronous closure
@@ -1946,6 +1958,15 @@ ${scriptWithEnv}`;
         }
       };
 
+      // Aborted to stop reading the output pipes, which a process that left the call's group (a
+      // `setsid` one) can hold open after the work exited.
+      const stopReading = new AbortController();
+      const closeOutput = (): void => {
+        stopReading.abort();
+        stdoutForMigration.cancel().catch(() => undefined);
+        stderrForMigration.cancel().catch(() => undefined);
+      };
+
       // Reads one stream into the line handler, and shows each chunk as live UI output, decoded as
       // it streams so a character split across chunks stays whole.
       const consumeStream = async (
@@ -1959,6 +1980,7 @@ ${scriptWithEnv}`;
           reader.cancel().catch(() => undefined);
         };
         abortSignal?.addEventListener("abort", cancel);
+        stopReading.signal.addEventListener("abort", cancel);
         try {
           await consumeOutputStream(
             {
@@ -1976,6 +1998,7 @@ ${scriptWithEnv}`;
           );
         } finally {
           abortSignal?.removeEventListener("abort", cancel);
+          stopReading.signal.removeEventListener("abort", cancel);
         }
       };
 
@@ -1989,6 +2012,7 @@ ${scriptWithEnv}`;
         exitCodePromise,
         consumeStdout,
         consumeStderr,
+        work.exit,
       ]).then((value) => {
         foregroundCompleted = true;
         return value;
@@ -1996,6 +2020,8 @@ ${scriptWithEnv}`;
 
       // Attach a no-op rejection handler to prevent Node's unhandled rejection warning.
       void foregroundCompletion.catch(() => undefined);
+
+      work.closeOutputAfterExit(Promise.all([consumeStdout, consumeStderr]), closeOutput);
 
       // If the user clicks "Background" right as the process is exiting, we can end up
       // racing the background request against stream draining. In that case, prefer the
@@ -2011,6 +2037,7 @@ ${scriptWithEnv}`;
         const result = await Promise.race([
           foregroundCompletion,
           backgroundPromise.then(() => "backgrounded" as const),
+          ...work.outlivesShell(),
         ]);
 
         const shouldBackground =
@@ -2050,9 +2077,9 @@ ${scriptWithEnv}`;
               : null;
           await using claimLock = claim?.success ? claim : null;
           const didExit =
-            exitCodeResolved ||
+            work.exited() ||
             (await Promise.race([
-              execStream.exitCode.then(() => true).catch(() => true),
+              work.exit.then(() => true).catch(() => true),
               new Promise<boolean>((resolve) =>
                 clockOf(config).setTimer(() => resolve(false), BACKGROUND_EXIT_GRACE_MS)
               ),
@@ -2099,7 +2126,7 @@ ${scriptWithEnv}`;
                 : claim?.success === false
                   ? claim.error
                   : "background process manager unavailable";
-            let failedMigrationExit = execStream.exitCode;
+            let failedMigrationExit = work.exit;
             if (config.backgroundProcessManager && config.workspaceId && claimLock) {
               const processId = claimLock.processId;
 
@@ -2109,7 +2136,9 @@ ${scriptWithEnv}`;
                 stdout: stdoutForMigration,
                 stderr: stderrForMigration,
                 stdin: execStream.stdin,
-                exitCode: execStream.exitCode,
+                // The record exits with the call's work (for bash-only, when its group drained),
+                // and its Terminate kills that work and joins its end.
+                exitCode: work.exit,
                 duration: execStream.duration,
                 localProcess: execStream.localProcess,
               };
@@ -2158,9 +2187,10 @@ ${scriptWithEnv}`;
                   execStream.localProcess?.pid,
                   migrateResult.outputDir
                 );
+                const head = await work.backgroundHead(processId);
                 return withResult({
                   success: true,
-                  output: `${backgroundResultHead(`Process sent to background with ID: ${processId}`, exitWake, config)}\n\n${outputSoFar({ bashOnlyCall, lines, record }, backgroundFields.log_path)}`,
+                  output: `${backgroundResultHead(head, exitWake, config)}\n\n${outputSoFar({ bashOnlyCall, lines, record }, backgroundFields.log_path)}`,
                   exitCode: 0,
                   wall_duration_ms,
                   taskId: toBashTaskId(processId),
@@ -2224,6 +2254,9 @@ ${scriptWithEnv}`;
       } catch (err: unknown) {
         // Unregister on error
         fgRegistration?.unregister();
+        // The exec no longer kills a bash-only call's group when its shell exits, and no record
+        // tracks it now: stop what the script left running rather than leave it untracked.
+        if (!work.exited()) wrappedAbortController.abort();
 
         return withResult(
           failedWaitResult(err, {

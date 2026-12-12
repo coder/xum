@@ -11,7 +11,10 @@ import { EXIT_CODE_ABORTED } from "@/common/constants/exitCodes";
 import { shellQuote } from "@/common/utils/shell";
 import { BASH_ONLY_WAIT_ADVICE, TOOL_DEFINITIONS } from "@/common/utils/tools/toolDefinitions";
 import { bashInput } from "@/common/utils/tools/bashInput";
-import { localBgWorkspaceDir } from "@/node/services/backgroundProcessExecutor";
+import {
+  BG_EXIT_CODE_FILENAME,
+  localBgWorkspaceDir,
+} from "@/node/services/backgroundProcessExecutor";
 import { nodeClock } from "@/node/utils/hostClock";
 import * as path from "path";
 import * as fs from "fs";
@@ -3513,6 +3516,233 @@ describe.skipIf(process.platform === "win32")("bash-only calls", () => {
     );
     expect(spawn.mock.calls.map(([, , , options]) => options.exitWake)).toEqual([true]);
   }, 15000);
+
+  // A process the script starts with `&` keeps running after the call's shell exits, as in a
+  // terminal: Xum tracks it as a background record that exits, and wakes, when the last process
+  // of the call's group ends.
+  describe("a process the script leaves running", () => {
+    function exitWakeTerminal(env: ReturnType<typeof setup>, processId: string) {
+      return env.manager
+        .pullMonitorWakeSignals(env.config.workspaceId!)
+        .find((snapshot) => snapshot.processId === processId)?.terminal;
+    }
+
+    // Signal 0 to a positive PID probes that one process, not its group.
+    function processAlive(pid: number): boolean {
+      try {
+        process.kill(pid, 0);
+        return true;
+      } catch {
+        return false;
+      }
+    }
+
+    it("keeps running past the call, as a record that exits with the script's code", async () => {
+      await using env = setup("test-bash-only-survivor");
+      const startedAt = performance.now();
+
+      const result = expectBackground(await env.run(bashOnlyView("sleep 1.5 & exit 3", 60_000)));
+
+      expect(performance.now() - startedAt).toBeLessThan(1000);
+      if (result.pid == null) throw new Error("Expected a pid");
+      expect(processGroupAlive(result.pid)).toBe(true);
+      // The result names what kept running.
+      expect(result.output).toMatch(/^ {2}\d+ sleep$/m);
+      const processId = result.backgroundProcessId;
+      expect((await env.manager.getProcess(processId))?.status).toBe("running");
+      await waitUntil(() => exitWakeTerminal(env, processId) != null);
+      expect(exitWakeTerminal(env, processId)).toMatchObject({
+        status: "exited",
+        exitCode: 3,
+        wakeOnExit: true,
+      });
+      expect(processGroupAlive(result.pid)).toBe(false);
+    }, 15000);
+
+    it("lists at most five of the processes that keep running", async () => {
+      await using env = setup("test-bash-only-survivor-list");
+
+      const result = expectBackground(
+        await env.run(bashOnlyView("for i in 1 2 3 4 5 6 7; do sleep 30 & done", 60_000))
+      );
+
+      expect(result.output.match(/^ {2}\d+ sleep$/gm)).toHaveLength(5);
+    }, 15000);
+
+    // The shell expands variables, such as a project secret, into a process's arguments.
+    it("names what keeps running by program only, never by its arguments", async () => {
+      await using env = setup("test-bash-only-survivor-args");
+      const tool = path.join(env.config.cwd, "sleep-tool");
+      fs.writeFileSync(tool, 'sleep "$1"\n');
+      const secret = "tok-SECRET-123";
+
+      const result = expectBackground(
+        await env.run(bashOnlyView(`TOKEN=${secret}; sh ${shellQuote(tool)} 30 "$TOKEN" &`, 60_000))
+      );
+
+      expect(result.output).toMatch(/^ {2}\d+ sh$/m);
+      expect(result.output).not.toContain(secret);
+    }, 15000);
+
+    it("writes what it prints later to the record's log", async () => {
+      await using env = setup("test-bash-only-survivor-log");
+
+      const result = expectBackground(
+        await env.run(bashOnlyView("echo early; (sleep 0.5; echo late) &", 60_000))
+      );
+
+      if (result.log_path == null) throw new Error("Expected a log_path");
+      const logPath = result.log_path;
+      await waitUntil(
+        () => fs.existsSync(logPath) && fs.readFileSync(logPath, "utf8").includes("late")
+      );
+      expect(fs.readFileSync(logPath, "utf8")).toBe("early\nlate\n");
+    }, 15000);
+
+    it("a Terminate of its record kills its group; the record keeps the bridge", async () => {
+      await using env = setup("test-bash-only-survivor-stop");
+      const bound: string[] = [];
+      env.config.xumToolBridge = {
+        openCall: () =>
+          Promise.resolve({
+            env: {},
+            pathDir: path.join(env.config.cwd, "shim"),
+            bindProcess: (processId: string) => bound.push(processId),
+            takeResultCalls: () => [],
+          }),
+      };
+
+      const result = expectBackground(await env.run(bashOnlyView("sleep 30 &", 60_000)));
+
+      if (result.pid == null) throw new Error("Expected a pid");
+      const pgid = result.pid;
+      expect(bound).toEqual([result.backgroundProcessId]);
+      expect(processGroupAlive(pgid)).toBe(true);
+      await env.manager.terminate(result.backgroundProcessId, { monitorDisposition: "discard" });
+      await waitUntil(() => !processGroupAlive(pgid));
+    }, 15000);
+
+    it("kills its group when its record cannot be made", async () => {
+      await using env = setup("test-bash-only-survivor-untracked");
+      spyOn(env.manager, "claimMigrationProcessId").mockResolvedValue({
+        success: false,
+        error: "no name",
+      });
+
+      const result = await env.run(bashOnlyView("sleep 30 & echo $!", 60_000));
+
+      expect(result.success).toBe(false);
+      const child = Number(/^\d+$/m.exec("error" in result ? result.error : "")?.[0]);
+      expect(child).toBeGreaterThan(0);
+      await waitUntil(() => !processAlive(child));
+    }, 15000);
+
+    it("kills its group when its record fails to register", async () => {
+      await using env = setup("test-bash-only-survivor-register-fails");
+      spyOn(env.manager, "registerMigratedProcess").mockImplementation(() => {
+        throw new Error("register failed");
+      });
+      const pidFile = path.join(env.config.cwd, "survivor.pid");
+
+      const result = await env.run(
+        bashOnlyView(`sleep 30 & echo $! > ${shellQuote(pidFile)}`, 60_000)
+      );
+
+      expect(result.success).toBe(false);
+      const child = Number(fs.readFileSync(pidFile, "utf8").trim());
+      expect(child).toBeGreaterThan(0);
+      await waitUntil(() => !processAlive(child));
+    }, 15000);
+
+    // Calibration: a helper that ends right after the shell (or that the shell waits for) is
+    // not left running.
+    it.each([["(sleep 0.05) &"], ["sleep 0.2 & wait"]])(
+      "%s gives a finished result and no record",
+      async (script) => {
+        await using env = setup("test-bash-only-quick-helper");
+
+        const result = await env.run(bashOnlyView(script, 60_000));
+
+        expect(result).toMatchObject({ success: true, exitCode: 0 });
+        expect(result).not.toHaveProperty("backgroundProcessId");
+        expect(await env.manager.list(env.config.workspaceId)).toEqual([]);
+      },
+      15000
+    );
+
+    it("keeps a call moved after async_after_ms running past its shell's exit", async () => {
+      await using env = setup("test-bash-only-moved-survivor");
+
+      const result = expectBackground(
+        await env.run(bashOnlyView("sleep 0.5; sleep 1.5 & echo spawned", 200))
+      );
+
+      if (result.pid == null) throw new Error("Expected a pid");
+      const shellPid = result.pid;
+      const processId = result.backgroundProcessId;
+      await waitUntil(() => !processAlive(shellPid));
+      expect(processGroupAlive(shellPid)).toBe(true);
+      expect((await env.manager.getProcess(processId))?.status).toBe("running");
+      await waitUntil(() => exitWakeTerminal(env, processId) != null);
+      expect(exitWakeTerminal(env, processId)).toMatchObject({ status: "exited", exitCode: 0 });
+      expect(processGroupAlive(shellPid)).toBe(false);
+    }, 15000);
+
+    it("keeps a call started with async_after_ms 0 running until its & process exits", async () => {
+      await using env = setup("test-bash-only-spawned-survivor");
+
+      const result = expectBackground(await env.run(bashOnlyView("sleep 1.5 & echo started", 0)));
+
+      if (result.pid == null || result.log_path == null) throw new Error("Expected pid, log");
+      const pgid = result.pid;
+      const processId = result.backgroundProcessId;
+      // The wrapper records the script's exit code when the script ends.
+      const exitMarker = path.join(path.dirname(result.log_path), BG_EXIT_CODE_FILENAME);
+      await waitUntil(() => fs.existsSync(exitMarker));
+      expect(processGroupAlive(pgid)).toBe(true);
+      expect((await env.manager.getProcess(processId))?.status).toBe("running");
+      await waitUntil(() => exitWakeTerminal(env, processId) != null);
+      expect(exitWakeTerminal(env, processId)).toMatchObject({ status: "exited", exitCode: 0 });
+      expect(processGroupAlive(pgid)).toBe(false);
+    }, 15000);
+
+    it.skipIf(process.platform !== "linux")(
+      "does not wait for a setsid process that holds its output open",
+      async () => {
+        await using env = setup("test-bash-only-setsid");
+        const startedAt = performance.now();
+
+        const result = await env.run(bashOnlyView("setsid sleep 3 & echo $!", 60_000));
+
+        try {
+          expect(performance.now() - startedAt).toBeLessThan(1500);
+          expect(result).toMatchObject({ success: true, exitCode: 0 });
+          expect(result).not.toHaveProperty("backgroundProcessId");
+        } finally {
+          const child = Number("output" in result ? result.output : "");
+          if (child > 0 && processAlive(child)) process.kill(child, "SIGKILL");
+        }
+      },
+      15000
+    );
+
+    // Calibration: flat bash keeps today's semantics, which kill the group at the shell's exit.
+    it("a flat call's & process ends with its shell", async () => {
+      await using env = setup("test-flat-survivor");
+
+      const result = await env.run({
+        script: "sleep 1.5 & echo $!",
+        timeout_secs: 10,
+        run_in_background: false,
+        display_name: "flat",
+      });
+
+      expect(result).toMatchObject({ success: true, exitCode: 0 });
+      const child = Number("output" in result ? result.output : "");
+      expect(child).toBeGreaterThan(0);
+      await waitUntil(() => !processAlive(child));
+    }, 15000);
+  });
 
   // Bash-only has no await tool: in a chat the exit wake resumes, ending the turn is the wait.
   // A sub-agent's turn end is its report and a headless run ends with its turn, so there the

@@ -2290,6 +2290,8 @@ export class BackgroundProcessManager extends EventEmitter<BackgroundProcessMana
       sandbox?: "off";
       sandboxReadPaths?: string[];
       unsetHostEnv?: readonly string[];
+      /** The process exits with its process group (SpawnOptions.waitForProcessGroup). */
+      waitForProcessGroup?: boolean;
     }
   ): Promise<
     | { success: true; processId: string; outputDir: string; pid: number }
@@ -2434,6 +2436,7 @@ export class BackgroundProcessManager extends EventEmitter<BackgroundProcessMana
       sandbox: config.sandbox,
       sandboxReadPaths: config.sandboxReadPaths,
       unsetHostEnv: config.unsetHostEnv,
+      waitForProcessGroup: config.waitForProcessGroup,
     });
 
     if (!result.success) {

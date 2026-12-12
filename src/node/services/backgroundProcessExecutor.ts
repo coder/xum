@@ -60,6 +60,7 @@ import { getErrorMessage } from "@/common/utils/errors";
 import { raceWithAbortAndTimeout } from "@/node/utils/concurrency/withTimeout";
 import assert from "@/common/utils/assert";
 import type { HolderEvidence } from "@/node/utils/concurrency/processLiveness";
+import { checkProcessGroup, type ProcessGroupCheck } from "@/node/utils/processGroup";
 
 /**
  * Quote a path for shell commands.
@@ -244,6 +245,12 @@ export interface SpawnOptions {
   sandboxReadPaths?: string[];
   /** Host variables the process must not inherit (ExecOptions.unsetHostEnv). */
   unsetHostEnv?: readonly string[];
+  /**
+   * The process exits once its group has no live process left, not when the script does: a
+   * process the script starts with `&` runs on in the group (bash-only calls). Host-local Unix
+   * records only; others exit with the script.
+   */
+  waitForProcessGroup?: boolean;
 }
 
 /**
@@ -454,13 +461,12 @@ export async function spawnProcess(
     // over half its time inside fork(); host-local records are plain files, so read them
     // with fs and keep the local poll path spawn-free. Remote/devcontainer records are only
     // reachable through runtime.exec.
-    const probe: SpawnRecordProbe = spawnRecordsAreHostLocal(runtime)
-      ? new LocalFsSpawnRecordProbe(
-          await realRecordPath(tempDir, outputPath),
-          await realRecordPath(tempDir, exitCodePath),
-          await realRecordPath(tempDir, exitSignalPath)
-        )
-      : new ShellSpawnRecordProbe(runtime, outputPath, exitCodePath, exitSignalPath, quotePath);
+    const probe = await spawnRecordProbe(
+      runtime,
+      tempDir,
+      { outputPath, exitCodePath, exitSignalPath, quotePath },
+      { pid, waitForProcessGroup: options.waitForProcessGroup }
+    );
     const handle = new RuntimeBackgroundHandle(
       runtime,
       pid,
@@ -644,7 +650,9 @@ class LocalFsSpawnRecordProbe implements SpawnRecordProbe {
   constructor(
     private readonly outputPath: string,
     private readonly exitCodePath: string,
-    private readonly exitSignalPath: string
+    private readonly exitSignalPath: string,
+    /** Set when the record exits with its process group (SpawnOptions.waitForProcessGroup). */
+    private readonly group?: ProcessGroupCheck
   ) {}
 
   outputFileSize(): Promise<number> {
@@ -670,6 +678,8 @@ class LocalFsSpawnRecordProbe implements SpawnRecordProbe {
       if (isErrnoWithCode(error, "ENOENT")) return "";
       throw error;
     }
+    // The script ended, but what it started in its group runs on: the record exits after it.
+    if (this.group != null && (await this.group.hasLiveProcess())) return "";
     return readRecordFile(this.exitCodePath);
   }
 
@@ -682,6 +692,34 @@ class LocalFsSpawnRecordProbe implements SpawnRecordProbe {
       throw error;
     }
   }
+}
+
+/**
+ * The reads of a spawned process's record. Host-local records are read with fs, and with
+ * SpawnOptions.waitForProcessGroup exit with the wrapper's group: the spawn command runs the
+ * wrapper under `set -m`, so its PID is the group ID.
+ */
+async function spawnRecordProbe(
+  runtime: Runtime,
+  tempDir: string,
+  record: {
+    outputPath: string;
+    exitCodePath: string;
+    exitSignalPath: string;
+    quotePath: (p: string) => string;
+  },
+  spawned: { pid: number; waitForProcessGroup: boolean | undefined }
+): Promise<SpawnRecordProbe> {
+  if (!spawnRecordsAreHostLocal(runtime)) {
+    const { outputPath, exitCodePath, exitSignalPath, quotePath } = record;
+    return new ShellSpawnRecordProbe(runtime, outputPath, exitCodePath, exitSignalPath, quotePath);
+  }
+  return new LocalFsSpawnRecordProbe(
+    await realRecordPath(tempDir, record.outputPath),
+    await realRecordPath(tempDir, record.exitCodePath),
+    await realRecordPath(tempDir, record.exitSignalPath),
+    spawned.waitForProcessGroup === true ? checkProcessGroup(spawned.pid) : undefined
+  );
 }
 
 /** What the remote read prints on stderr when tail fails (see readOutputFrom). */
