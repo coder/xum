@@ -50,7 +50,7 @@ import { DEFAULT_RUNTIME_CONFIG } from "@/common/constants/workspace";
 import { CODEX_ENDPOINT } from "@/common/constants/codexOAuth";
 
 import { asSchema, generateText, jsonSchema, tool, type LanguageModel, type Tool } from "ai";
-import { createMuxMessage, type MuxMessage } from "@/common/types/message";
+import { createMuxMessage, type MuxMessage, type MuxMessageMetadata } from "@/common/types/message";
 import type { ModelMessage } from "@/common/types/message";
 import { WORKFLOW_RUN_CARD_DISPLAY_METADATA_TYPE } from "@/common/utils/workflowRunMessages";
 import type { InstructionSources } from "@/common/types/instructions";
@@ -2909,18 +2909,32 @@ describe("AIService.streamMessage compaction boundary slicing", () => {
   // A sub-agent streams under its own agent (agent resolution pins a child to its task agent), so
   // its compaction's stream keeps that agentId. TaskService, WorkspaceTurnManager and the chat
   // view tell a compaction stream apart by `agentId` or `mode` "compact".
+  // A compaction-request row without its parsed request (corrupt or older history) does not make
+  // AgentSession run a compaction, so the stream that row starts is an ordinary turn.
   it.each([
-    { kind: "root compaction", parentWorkspaceId: undefined, compaction: true },
-    { kind: "sub-agent compaction", parentWorkspaceId: "parent-workspace", compaction: true },
-    { kind: "sub-agent turn", parentWorkspaceId: "parent-workspace", compaction: false },
-  ])("names only a compaction's stream a compaction ($kind)", async (row) => {
+    { kind: "root compaction", parent: false, request: "compaction", agentId: "compact" },
+    { kind: "sub-agent compaction", parent: true, request: "compaction", agentId: "compact" },
+    { kind: "sub-agent turn", parent: true, request: "turn", agentId: "explore" },
+    {
+      kind: "root turn after a malformed request",
+      parent: false,
+      request: "malformed",
+      agentId: "exec",
+    },
+    {
+      kind: "sub-agent turn after a malformed request",
+      parent: true,
+      request: "malformed",
+      agentId: "explore",
+    },
+  ] as const)("names only a compaction's stream a compaction ($kind)", async (row) => {
     using xumHome = new DisposableTempDir("ai-service-compaction-stream-mode");
     const projectPath = path.join(xumHome.path, "project");
     await fs.mkdir(projectPath, { recursive: true });
     const workspaceId = "workspace-compaction-stream-mode";
     const metadata = createLocalWorkspaceMetadata(workspaceId, projectPath, {
-      ...(row.parentWorkspaceId != null
-        ? { parentWorkspaceId: row.parentWorkspaceId, agentId: "explore", agentType: "explore" }
+      ...(row.parent
+        ? { parentWorkspaceId: "parent-workspace", agentId: "explore", agentType: "explore" }
         : {}),
     });
     const harness = createHarness(xumHome.path, metadata);
@@ -2928,16 +2942,20 @@ describe("AIService.streamMessage compaction boundary slicing", () => {
 
     const result = await harness.service.streamMessage({
       messages: [
-        row.compaction
-          ? createMuxMessage("compaction-request", "user", "Summarize this conversation", {
-              muxMetadata: { type: "compaction-request", rawCommand: "/compact", parsed: {} },
-            })
-          : createMuxMessage("latest-user", "user", "hello"),
+        row.request === "turn"
+          ? createMuxMessage("latest-user", "user", "hello")
+          : createMuxMessage("compaction-request", "user", "Summarize this conversation", {
+              muxMetadata: {
+                type: "compaction-request",
+                rawCommand: "/compact",
+                parsed: row.request === "compaction" ? {} : null,
+              } as unknown as MuxMessageMetadata,
+            }),
       ],
       workspaceId,
       modelString: "openai:gpt-5.2",
       thinkingLevel: "off",
-      agentId: row.compaction ? "compact" : "explore",
+      agentId: row.agentId,
     });
 
     expect(result.success).toBe(true);
@@ -2946,7 +2964,7 @@ describe("AIService.streamMessage compaction boundary slicing", () => {
     const initialMetadata = initialMetadataFromStartStreamCall(sent);
     const namedCompaction =
       initialMetadata.agentId === "compact" || initialMetadata.mode === "compact";
-    expect(namedCompaction).toBe(row.compaction);
+    expect(namedCompaction).toBe(row.request === "compaction");
   });
 
   // Sub-agents own goals, but a turn TaskService drove (here: a recovery re-drive) carries its
