@@ -209,16 +209,50 @@ describe("a parent's resume for sub-agent work a one-shot turn started", () => {
     }
   );
 
-  test("a child started by a resume that ran on the one-shot selection reports on it too", async () => {
+  test("a child started by a wake send on the one-shot selection reports on it too", async () => {
+    const laterChildId = "task-started-by-wake";
+    const wokenAt = CHILD_CREATED_AT + 5_000;
+    const parent = await createParent({
+      childStatus: "reported",
+      extraChildren: [{ id: laterChildId, createdAtMs: wokenAt + 1_000 }],
+    });
+    // An automatic turn on the saved selection ran first, so only the wake's mark keeps the
+    // later child on the one-shot selection.
+    await parent.appendRow(
+      sendRow("automatic", CHILD_CREATED_AT + 2_000, SAVED, { automatic: true })
+    );
+    // The wake's row as sendMessage records it for a progress, message or busy-cut wake: automatic,
+    // with the one-shot selection and mark.
+    await parent.appendRow(sendRow("wake", wokenAt, ONE_SHOT, { automatic: true, oneShot: true }));
+
+    await childReports(parent.taskService, laterChildId);
+    await flushTerminalAttentionDrains(parent.taskService);
+
+    expect(parent.resumeStream).toHaveBeenCalledTimes(1);
+    expect(selectionOf(parent.resumeStream.mock.calls[0]?.[1])).toEqual(ONE_SHOT);
+  });
+
+  test("a child started by a prompt-free report resume reports on the one-shot selection", async () => {
     const laterChildId = "task-started-by-resume";
     const resumedAt = CHILD_CREATED_AT + 5_000;
     const parent = await createParent({
       childStatus: "reported",
       extraChildren: [{ id: laterChildId, createdAtMs: resumedAt + 1_000 }],
     });
-    // The resume's row, as its send records it: automatic, with the one-shot selection and mark.
+    // A prompt-free resume writes no send row: the child's report row, then the resumed reply.
     await parent.appendRow(
-      sendRow("resume", resumedAt, ONE_SHOT, { automatic: true, oneShot: true })
+      createMuxMessage("report", "user", "<mux_subagent_report>Done</mux_subagent_report>", {
+        timestamp: resumedAt - 1_000,
+        synthetic: true,
+        uiVisible: true,
+      })
+    );
+    await parent.appendRow(
+      createMuxMessage("resumed reply", "assistant", "Starting another sub-agent.", {
+        timestamp: resumedAt,
+        agentId: "exec",
+        model: ONE_SHOT.model,
+      })
     );
 
     await childReports(parent.taskService, laterChildId);

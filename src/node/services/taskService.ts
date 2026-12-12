@@ -5555,8 +5555,11 @@ export class TaskService implements AgentTaskIntegration {
    * A one-shot send saves nothing for the workspace, so a resume for the sub-agent work it
    * started would run on the saved selection: a cheap one-shot turn's report resumed the parent
    * on the default model. The resume keeps the agent resolved from the conversation and runs on
-   * the selection of the turn that started the newest hinted child; its send keeps the one-shot
-   * mark, so a job the resume itself starts continues on it too.
+   * the selection of the turn that started the newest hinted child. A resume sent as a message
+   * keeps the one-shot mark on its row, so a job that turn starts continues on it too. A
+   * prompt-free report resume writes no row: a job it starts reads as started by the newest send
+   * before it, which is still the one-shot turn unless an automatic turn on the saved selection
+   * (a workflow, goal or bash wake) ran between them.
    */
   private async withOneShotJobSelection(
     parentWorkspaceId: string,
