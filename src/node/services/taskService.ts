@@ -16986,7 +16986,7 @@ export class TaskService implements AgentTaskIntegration {
   }
 
   /**
-   * The next report of descendant `taskId`, held for a blocking `xum tool task_send_message`
+   * The next report of descendant `taskId`, held for `xum tool task_send_message --wait`
    * (bash-only experiment). Unlike waitForAgentReport it skips any report the task gave before,
    * so the caller takes the hold before the message that starts the report's turn. A waiter held
    * at report time takes the report alone: no report row and no wake reach the requester's chat.
