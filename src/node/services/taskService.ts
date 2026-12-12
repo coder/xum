@@ -200,6 +200,7 @@ import { EXPERIMENT_IDS } from "@/common/constants/experiments";
 import {
   BASH_ONLY_REPORT_HOLD_MS,
   BASH_ONLY_REPORT_HOLD_NUDGES,
+  BASH_ONLY_REPORT_HOLD_TASK_MAX_MS,
 } from "@/common/constants/toolLimits";
 import { SCRATCH_PROJECT_CONFIG_KEY, SCRATCH_PROJECT_NAME } from "@/common/constants/scratch";
 import { DEFAULT_RUNTIME_CONFIG } from "@/common/constants/workspace";
@@ -3570,6 +3571,8 @@ type OwnProcessHold =
       readonly stopEpoch: number;
       /** The nudges this hold sent; after BASH_ONLY_REPORT_HOLD_NUDGES its cap releases it. */
       readonly nudgesSent: number;
+      /** When this stretch of the hold began; its end adds it to the task's held time. */
+      readonly startedAtMs: number;
       readonly cancelTimer: () => void;
     }
   | {
@@ -3577,6 +3580,7 @@ type OwnProcessHold =
       readonly heldTurn: ChildStreamEndState;
       /** The nudge this turn answers, or null for the resume once the jobs ended. */
       readonly nudge: number | null;
+      readonly startedAtMs: number;
     };
 
 /** A child's answer to a nudge: when its turn ends while the jobs run, the same hold goes on. */
@@ -3628,13 +3632,29 @@ function describeRunningProcesses(
     .join("\n\n---\n\n");
 }
 
-/** How many nudges remain before the hold's cap releases the report without the jobs. */
-function describeNudgesLeft(nudge: number): string {
+/**
+ * Why a nudge is the hold's last, the next cap releasing the report: the hold's count of nudges,
+ * or the task's held time in all (`heldMs` now), which that cap will have reached.
+ */
+function lastNudgeReason(nudge: number, heldMs: number): "count" | "time" | null {
+  if (nudge >= BASH_ONLY_REPORT_HOLD_NUDGES) return "count";
+  return heldMs + BASH_ONLY_REPORT_HOLD_MS >= BASH_ONLY_REPORT_HOLD_TASK_MAX_MS ? "time" : null;
+}
+
+/** How many nudges remain before a cap releases the report without the jobs. */
+function describeNudgesLeft(nudge: number, heldMs: number): string {
   const minutes = BASH_ONLY_REPORT_HOLD_MS / 60_000;
+  const maxMinutes = BASH_ONLY_REPORT_HOLD_TASK_MAX_MS / 60_000;
+  const waited = `your reports have waited ${Math.floor(heldMs / 60_000)} of at most ${maxMinutes} minutes in all`;
   const release = "your parent gets the report you wrote while they ran, without their result";
-  return nudge < BASH_ONLY_REPORT_HOLD_NUDGES
-    ? `This is nudge ${nudge} of ${BASH_ONLY_REPORT_HOLD_NUDGES}. If they still run ${minutes} minutes after nudge ${BASH_ONLY_REPORT_HOLD_NUDGES}, ${release}.`
-    : `This is nudge ${nudge} of ${BASH_ONLY_REPORT_HOLD_NUDGES}, the last. If they still run in ${minutes} minutes, ${release}.`;
+  switch (lastNudgeReason(nudge, heldMs)) {
+    case "count":
+      return `This is nudge ${nudge} of ${BASH_ONLY_REPORT_HOLD_NUDGES}, the last. If they still run in ${minutes} minutes, ${release}.`;
+    case "time":
+      return `This is the last nudge: ${waited}. If they still run in ${minutes} minutes, ${release}.`;
+    case null:
+      return `This is nudge ${nudge} of ${BASH_ONLY_REPORT_HOLD_NUDGES}, and ${waited}. At the first check after nudge ${BASH_ONLY_REPORT_HOLD_NUDGES} or after those ${maxMinutes} minutes, if they still run, ${release}.`;
+  }
 }
 
 /**
@@ -3645,24 +3665,26 @@ function describeNudgesLeft(nudge: number): string {
 function buildOwnProcessHoldNudgePrompt(
   running: readonly RunningExitWakeProcess[],
   ended: readonly RunningExitWakeProcess[],
-  nudge: number,
+  nudge: { readonly number: number; readonly heldMs: number },
   nowMs: number
 ): string {
   const endedSection =
     ended.length > 0
       ? `These ended without waking you:\n\n${describeEndedProcesses(ended)}\n\n`
       : "";
-  const askAgain =
-    nudge < BASH_ONLY_REPORT_HOLD_NUDGES
-      ? `, and asks you again in ${BASH_ONLY_REPORT_HOLD_MS / 60_000} minutes`
-      : "";
+  const minutes = BASH_ONLY_REPORT_HOLD_MS / 60_000;
+  // On the last nudge the report waits only until the next cap, so the option says that alone.
+  const wait =
+    lastNudgeReason(nudge.number, nudge.heldMs) == null
+      ? `Your report keeps waiting, Xum wakes you when one exits, and asks you again in ${minutes} minutes.`
+      : `Your report waits at most ${minutes} minutes after this turn, and Xum wakes you if one exits by then.`;
   return (
     `${BACKGROUND_WORK_WAKE_OPENINGS.ownProcessHoldNudge}\n\n` +
     `${describeRunningProcesses(running, nowMs)}\n\n${endedSection}` +
-    `${describeNudgesLeft(nudge)}\n\n` +
+    `${describeNudgesLeft(nudge.number, nudge.heldMs)}\n\n` +
     "Decide now, one of these:\n" +
     "- You forgot to stop them, or no longer need their result: stop each with `kill -- -<process ID>`, then write your final report. Once none of them runs, your parent gets the final message of this turn as your report.\n" +
-    `- Their work is still going and you need its result: say so in one line and end your turn. Your report keeps waiting, Xum wakes you when one exits${askAgain}.`
+    `- Their work is still going and you need its result: say so in one line and end your turn. ${wait}`
   );
 }
 
@@ -3673,7 +3695,7 @@ function buildOwnProcessHoldNudgePrompt(
 function heldChildTurn(
   hold: Extract<OwnProcessHold, { phase: "waiting" }>,
   running: readonly RunningExitWakeProcess[],
-  nowMs: number
+  times: { readonly nowMs: number; readonly heldMs: number }
 ): { readonly prompt: string; readonly nudge: number | null } {
   const ended = hold.processes.filter(
     (job) =>
@@ -3683,7 +3705,15 @@ function heldChildTurn(
   );
   if (running.length === 0) return { prompt: buildOwnProcessesEndedPrompt(ended), nudge: null };
   const nudge = hold.nudgesSent + 1;
-  return { prompt: buildOwnProcessHoldNudgePrompt(running, ended, nudge, nowMs), nudge };
+  return {
+    prompt: buildOwnProcessHoldNudgePrompt(
+      running,
+      ended,
+      { number: nudge, heldMs: times.heldMs },
+      times.nowMs
+    ),
+    nudge,
+  };
 }
 
 /** The resume once the child's jobs ended without waking it: the turn's end is its report. */
@@ -4106,6 +4136,8 @@ export class TaskService implements AgentTaskIntegration {
   private readonly ownProcessHolds = new Map<string, OwnProcessHold>();
   /** When each child last ended a turn Xum started in a hold: the next nudge is a cap after it. */
   private readonly ownProcessHoldAnsweredAt = new Map<string, number>();
+  /** Each child task's held time in all its holds' ended stretches (BASH_ONLY_REPORT_HOLD_TASK_MAX_MS). */
+  private readonly ownProcessHeldMs = new Map<string, number>();
   // Separate parent-scoped lock for deferred best-of fallback/finalization. This path can run
   // concurrently from multiple child stream-end handlers for the same parent, and it must remain
   // safe even when the parent stream-end already holds workspaceEventLocks for the parent itself.
@@ -19642,6 +19674,7 @@ export class TaskService implements AgentTaskIntegration {
     this.workspaceGoalService?.forgetStreamAccountingReceipts(workspaceId);
     this.endOwnProcessHold(workspaceId);
     this.ownProcessHoldAnsweredAt.delete(workspaceId);
+    this.ownProcessHeldMs.delete(workspaceId);
   }
 
   /**
@@ -21151,6 +21184,7 @@ export class TaskService implements AgentTaskIntegration {
       processes: running,
       stopEpoch: this.getWorkspaceStopEpoch(workspaceId),
       nudgesSent: renewal?.nudgesSent ?? 0,
+      startedAtMs: nodeClock.nowMs(),
       cancelTimer: nodeClock.setTimer(
         () => this.resumeHeldChildLogged(workspaceId, "cap"),
         Math.max(0, capMs - nodeClock.nowMs()),
@@ -21162,8 +21196,15 @@ export class TaskService implements AgentTaskIntegration {
 
   private endOwnProcessHold(workspaceId: string): void {
     const hold = this.ownProcessHolds.get(workspaceId);
-    if (hold?.phase === "waiting") hold.cancelTimer();
+    if (hold == null) return;
+    if (hold.phase === "waiting") hold.cancelTimer();
+    this.ownProcessHeldMs.set(workspaceId, this.taskHeldMs(workspaceId, hold));
     this.ownProcessHolds.delete(workspaceId);
+  }
+
+  /** The child task's held time in all its holds, the current one's stretch up to now included. */
+  private taskHeldMs(workspaceId: string, hold: OwnProcessHold): number {
+    return (this.ownProcessHeldMs.get(workspaceId) ?? 0) + nodeClock.nowMs() - hold.startedAtMs;
   }
 
   /**
@@ -21218,7 +21259,10 @@ export class TaskService implements AgentTaskIntegration {
       return "resume";
     }
     if (cause === "ended") return "wait";
-    return hold.nudgesSent < BASH_ONLY_REPORT_HOLD_NUDGES ? "resume" : "release";
+    const spent =
+      hold.nudgesSent >= BASH_ONLY_REPORT_HOLD_NUDGES ||
+      this.taskHeldMs(workspaceId, hold) >= BASH_ONLY_REPORT_HOLD_TASK_MAX_MS;
+    return spent ? "release" : "resume";
   }
 
   private isTaskTurnBusy(workspaceId: string): boolean {
@@ -21264,7 +21308,10 @@ export class TaskService implements AgentTaskIntegration {
     const turn = heldChildTurn(
       hold,
       this.workspaceService.listRunningExitWakeProcesses(workspaceId),
-      nodeClock.nowMs()
+      {
+        nowMs: nodeClock.nowMs(),
+        heldMs: this.taskHeldMs(workspaceId, hold),
+      }
     );
     const expectedAttemptId = hold.heldTurn.streamAttemptId;
     const admission = this.admitTaskWorkspaceTurn(workspaceId, {
@@ -21285,6 +21332,7 @@ export class TaskService implements AgentTaskIntegration {
       phase: "resuming",
       heldTurn: hold.heldTurn,
       nudge: turn.nudge,
+      startedAtMs: hold.startedAtMs,
     });
     const sent = await this.workspaceService.sendMessage(
       workspaceId,
