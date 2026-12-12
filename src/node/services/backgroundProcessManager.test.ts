@@ -2760,6 +2760,52 @@ describe("BackgroundProcessManager", () => {
       return { handle: migrated.handle, outputDir: migrated.outputDir, pid, stopped };
     }
 
+    // A sub-agent's report waits while one of these runs (TaskService.holdForOwnProcesses): a
+    // listed process must be one whose exit still wakes its owner.
+    it("lists a process as a running exit wake only while its exit can still wake its owner", async () => {
+      const running = await manager.spawn(runtime, testWorkspaceId, "sleep 30", {
+        cwd: process.cwd(),
+        displayName: "exit-wake-listed",
+        exitWake: true,
+      });
+      const canceled = await manager.spawn(runtime, testWorkspaceId, "sleep 30", {
+        cwd: process.cwd(),
+        displayName: "exit-wake-canceled",
+        exitWake: true,
+      });
+      const exited = await manager.spawn(runtime, testWorkspaceId, "exit 0", {
+        cwd: process.cwd(),
+        displayName: "exit-wake-exited",
+        exitWake: true,
+      });
+      const flat = await manager.spawn(runtime, testWorkspaceId, "sleep 30", {
+        cwd: process.cwd(),
+        displayName: "no-exit-wake",
+      });
+      const elsewhere = await manager.spawn(runtime, testWorkspaceId2, "sleep 30", {
+        cwd: process.cwd(),
+        displayName: "exit-wake-other-workspace",
+        exitWake: true,
+      });
+      assert(
+        running.success && canceled.success && exited.success && flat.success && elsewhere.success,
+        "spawn failed"
+      );
+      await stoppedEvent(exited.processId);
+      const canceledSnapshot = wakeSnapshot(canceled.processId);
+      assert(canceledSnapshot != null, "the exit wake is armed");
+      manager.cancelExitWake(canceled.processId, canceledSnapshot.createdAt);
+
+      expect(manager.listRunningExitWakeProcesses(testWorkspaceId)).toEqual([
+        {
+          processId: running.processId,
+          pid: running.pid,
+          logPath: `${running.outputDir}/output.log`,
+          startTimeMs: expect.any(Number),
+        },
+      ]);
+    });
+
     // 200 and 255 (ssh's code for an ordinary failure) are above 128 but no signal ended them.
     it.each([0, 3, 200, 255])(
       "owes one wake for its own exit with code %i, naming its process group and log",
