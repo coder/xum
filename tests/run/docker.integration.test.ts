@@ -60,6 +60,7 @@ function runCli(args: string[], env: NodeJS.ProcessEnv) {
     let stderr = "";
     proc.stdout.on("data", (data: Buffer) => (stdout += data.toString()));
     proc.stderr.on("data", (data: Buffer) => (stderr += data.toString()));
+    proc.on("error", (error) => resolve({ exitCode: 1, stdout, stderr: `${stderr}${error}` }));
     proc.on("close", (code) => resolve({ exitCode: code ?? 1, stdout, stderr }));
   });
 }
@@ -167,9 +168,10 @@ describeIntegration("xum run with the docker runtime", () => {
         { ...process.env, XUM_ROOT: xumRoot, MUX_ROOT: xumRoot, NO_COLOR: "1" }
       );
 
+      // stderr rides along so a failing run shows why.
+      expect({ exitCode: result.exitCode, stderr: result.stderr }).toMatchObject({ exitCode: 0 });
       expect(result.stderr).not.toContain("No such container");
       expect(result.stdout).toContain('"type":"run-complete"');
-      expect(result.exitCode).toBe(0);
       expect(toolResults).toHaveLength(1);
       expect(toolResults[0]).toContain("/src");
       expect(toolResults[0]).toContain("in-run-container");
