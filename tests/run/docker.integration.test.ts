@@ -137,7 +137,8 @@ describeIntegration("xum run with the docker runtime", () => {
     await fs.mkdir(repo, { recursive: true });
     await fs.mkdir(xumRoot, { recursive: true });
     const git = (...args: string[]) => execFileSync("git", args, { cwd: repo, stdio: "pipe" });
-    git("init", "-q");
+    // master, with no origin: the run must start its checkout from the trunk the repo has.
+    git("init", "-q", "-b", "master");
     await fs.writeFile(path.join(repo, "README.md"), "# docker run\n");
     git("add", ".");
     git("-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "init");
