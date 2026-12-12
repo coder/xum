@@ -28,6 +28,7 @@ import { registerCodexPluginHooks } from "@/node/services/agentPlugins/codexHook
 import { eventSpine } from "@/node/services/events/eventSpine";
 import {
   BASH_ONLY_BASH_DESCRIPTION,
+  BASH_ONLY_NO_WAKE_BASH_DESCRIPTION,
   BashOnlyBashArgsSchema,
   TOOL_DEFINITIONS,
 } from "./toolDefinitions";
@@ -1207,6 +1208,23 @@ describe("getToolsForModel", () => {
         expect(flat.description).toBe(
           `${TOOL_DEFINITIONS.bash.description}\nRuns in ${process.cwd()} - no cd needed\n\nAgent note for bash.`
         );
+      }
+    });
+
+    // A headless run ends with its turn, so no exit wake reaches the model; a chat and a
+    // sub-agent (whose report waits for its processes) are woken.
+    test("a headless run's description promises no wake", async () => {
+      const headless = await bashFor({ bashVariant: "bashOnly", noInteractiveUser: true });
+      expect(headless.description).toStartWith(BASH_ONLY_NO_WAKE_BASH_DESCRIPTION);
+      for (const woken of [
+        await bashFor({ bashVariant: "bashOnly" }),
+        await bashFor({
+          bashVariant: "bashOnly",
+          noInteractiveUser: true,
+          enableAgentReport: true,
+        }),
+      ]) {
+        expect(woken.description).toStartWith(BASH_ONLY_BASH_DESCRIPTION);
       }
     });
 

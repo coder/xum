@@ -53,6 +53,16 @@ function groupSignalable(pgid: number): boolean {
   }
 }
 
+/** Whether no process is left in group `pgid`, not even a zombie: only ESRCH proves it. */
+export function processGroupGone(pgid: number): boolean {
+  try {
+    process.kill(-pgid, 0);
+    return false;
+  } catch (error) {
+    return isErrnoWithCode(error, "ESRCH");
+  }
+}
+
 /** Fields of a /proc/<pid>/stat line after the command name, which can hold spaces and parens. */
 function statFields(stat: string): string[] {
   return stat.slice(stat.lastIndexOf(")") + 2).split(" ");

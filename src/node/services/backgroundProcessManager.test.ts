@@ -2760,6 +2760,132 @@ describe("BackgroundProcessManager", () => {
       return { handle: migrated.handle, outputDir: migrated.outputDir, pid, stopped };
     }
 
+    // A sub-agent's report waits while one of these runs (TaskService.holdForOwnProcesses): a
+    // listed process must be one whose exit still wakes its owner. Six spawns: on a busy host
+    // (load average 25) a full run took 34 s, and a test past its limit has afterEach end its
+    // processes while it still reads them.
+    it("lists a process as a running exit wake only while its exit can still wake its owner", async () => {
+      // Long enough to outlast a slow run on a busy host: afterEach's cleanup ends them.
+      const running = await manager.spawn(runtime, testWorkspaceId, "sleep 300", {
+        cwd: process.cwd(),
+        displayName: "exit-wake-listed",
+        exitWake: true,
+      });
+      const canceled = await manager.spawn(runtime, testWorkspaceId, "sleep 300", {
+        cwd: process.cwd(),
+        displayName: "exit-wake-canceled",
+        exitWake: true,
+      });
+      const exited = await manager.spawn(runtime, testWorkspaceId, "exit 0", {
+        cwd: process.cwd(),
+        displayName: "exit-wake-exited",
+        exitWake: true,
+      });
+      const flat = await manager.spawn(runtime, testWorkspaceId, "sleep 300", {
+        cwd: process.cwd(),
+        displayName: "no-exit-wake",
+      });
+      const elsewhere = await manager.spawn(runtime, testWorkspaceId2, "sleep 300", {
+        cwd: process.cwd(),
+        displayName: "exit-wake-other-workspace",
+        exitWake: true,
+      });
+      // A SIGKILL of the whole group also kills the wrapper that records the exit.
+      const groupKilled = await manager.spawn(runtime, testWorkspaceId, "sleep 300", {
+        cwd: process.cwd(),
+        displayName: "exit-wake-group-killed",
+        exitWake: true,
+      });
+      assert(
+        running.success &&
+          canceled.success &&
+          exited.success &&
+          flat.success &&
+          elsewhere.success &&
+          groupKilled.success,
+        "spawn failed"
+      );
+      process.kill(-groupKilled.pid, "SIGKILL");
+      await waitForCondition(() => {
+        try {
+          process.kill(-groupKilled.pid, 0);
+          return false;
+        } catch {
+          return true;
+        }
+      });
+      await stoppedEvent(exited.processId);
+      const canceledSnapshot = wakeSnapshot(canceled.processId);
+      assert(canceledSnapshot != null, "the exit wake is armed");
+      manager.cancelExitWake(canceled.processId, canceledSnapshot.createdAt);
+
+      const listed = manager.listRunningExitWakeProcesses(testWorkspaceId);
+      expect(listed).toHaveLength(1);
+      expect(listed[0]).toMatchObject({
+        processId: running.processId,
+        pid: running.pid,
+        logPath: `${running.outputDir}/output.log`,
+      });
+    }, 90_000);
+
+    // Between a process's exit and its settlement, whether its exit wakes, and with which code, is
+    // not recorded yet: a report decided then would go out without the result or a note of it.
+    it("lists a process that exited until its exit wake settles", async () => {
+      // The listing at each change Xum emits while the process reads exited, the first as it
+      // records the exit, before the settlement it then starts.
+      const listedOnceExited: string[][] = [];
+      let processId: string | undefined;
+      const onChange = (workspaceId: string) => {
+        if (workspaceId !== testWorkspaceId || processId == null) return;
+        if (manager.peekProcess(processId)?.status !== "exited") return;
+        listedOnceExited.push(
+          manager.listRunningExitWakeProcesses(testWorkspaceId).map((listed) => listed.processId)
+        );
+      };
+      manager.on("change", onChange);
+      try {
+        const exiting = await manager.spawn(runtime, testWorkspaceId, "sleep 0.3; exit 0", {
+          cwd: process.cwd(),
+          displayName: "exit-wake-settling",
+          exitWake: true,
+        });
+        assert(exiting.success, "spawn failed");
+        processId = exiting.processId;
+        await stoppedEvent(exiting.processId);
+
+        expect(listedOnceExited[0]).toEqual([exiting.processId]);
+        expect(manager.listRunningExitWakeProcesses(testWorkspaceId)).toEqual([]);
+      } finally {
+        manager.off("change", onChange);
+      }
+    });
+
+    // On SSH or in a devcontainer the PID is the runtime's, not the host's: no host process group
+    // says whether that job still runs.
+    it("lists a running job of a runtime whose PIDs are not the host's, whatever the host's groups read", async () => {
+      const remote = createRemoteLikeRuntime(new LocalRuntime(process.cwd()));
+      const job = await manager.spawn(remote, testWorkspaceId, "sleep 300", {
+        cwd: process.cwd(),
+        displayName: "exit-wake-remote",
+        exitWake: true,
+      });
+      assert(job.success, "spawn failed");
+      // As if no host group had this number: the record still reads running.
+      process.kill(-job.pid, "SIGKILL");
+      await waitForCondition(() => {
+        try {
+          process.kill(-job.pid, 0);
+          return false;
+        } catch {
+          return true;
+        }
+      });
+
+      expect(
+        manager.listRunningExitWakeProcesses(testWorkspaceId).map((listed) => listed.processId)
+      ).toEqual([job.processId]);
+    });
+
     // 200 and 255 (ssh's code for an ordinary failure) are above 128 but no signal ended them.
     it.each([0, 3, 200, 255])(
       "owes one wake for its own exit with code %i, naming its process group and log",

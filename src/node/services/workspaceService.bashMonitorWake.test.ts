@@ -435,6 +435,50 @@ describe("WorkspaceService bash monitor wake reconciler wiring", () => {
       }
     );
 
+    // A sub-agent can hold its report for this wake (TaskService.holdForOwnProcesses), so Xum
+    // must hear of every end that sends none.
+    test.each(["a Xum terminate", "a SIGTERM of its process group", "an exit of its own"] as const)(
+      "%s tells the task integration only when no wake follows",
+      async (ending) => {
+        await withRealManager(async (h, manager) => {
+          const noted: string[] = [];
+          h.service.setAgentTaskIntegration(
+            makeAgentTaskIntegrationFake({
+              noteExitWakeEndedWithoutWake: (workspaceId) => noted.push(workspaceId),
+            })
+          );
+          const ownExit = ending === "an exit of its own";
+          const spawned = await spawnWithExitWake(
+            h,
+            manager,
+            ownExit ? "sleep 0.2; exit 0" : "sleep 30",
+            "exit-wake-noted"
+          );
+          assert(spawned.success, "spawn failed");
+          if (ending === "a Xum terminate") {
+            await manager.terminate(spawned.processId, { monitorDisposition: "discard" });
+          } else if (!ownExit) {
+            process.kill(-spawned.pid, "SIGTERM");
+          }
+          await waitForCondition(
+            () =>
+              manager.pullMonitorWakeSignals(h.workspaceId).every((snapshot) => snapshot.retired),
+            { timeoutMs: 10_000 }
+          );
+          await h.reconciler.reconcile(h.workspaceId);
+
+          if (ownExit) {
+            // Its wake comes, so the integration hears nothing.
+            await waitForCondition(() => h.requests.length > 0, { timeoutMs: 10_000 });
+            expect(noted).toEqual([]);
+          } else {
+            expect(h.requests).toHaveLength(0);
+            expect([...new Set(noted)]).toEqual([h.workspaceId]);
+          }
+        });
+      }
+    );
+
     test("Stop ends the exit wake of a running process for good; a process started later wakes", async () => {
       await withRealManager(async (h, manager) => {
         const gate = path.join(os.tmpdir(), `exit-wake-gate-${process.pid}-${Date.now()}`);
@@ -483,6 +527,66 @@ describe("WorkspaceService bash monitor wake reconciler wiring", () => {
         expect(JSON.stringify(rows[rows.length - 1].parts)).toContain(
           `${later.outputDir}/output.log`
         );
+        await fsPromises.rm(gate, { force: true });
+      });
+    });
+
+    // A sub-agent reports (TaskService.publishChildFinalReport), or Xum releases its held report:
+    // any later wake of its processes would only reawaken it for a stale late report. A process
+    // started after the report still wakes it.
+    test("retiring exit wakes ends those of exited and running processes; a later process wakes", async () => {
+      await withRealManager(async (h, manager) => {
+        const gate = path.join(os.tmpdir(), `exit-wake-retire-gate-${process.pid}-${Date.now()}`);
+        // A turn runs, so neither exit can wake the owner yet.
+        await h.session.sendMessage("original", { model: h.model, agentId: "exec" });
+        const exited = await spawnWithExitWake(h, manager, "exit 3", "exit-wake-read");
+        const running = await spawnWithExitWake(
+          h,
+          manager,
+          `while [ ! -f '${gate}' ]; do sleep 0.05; done; exit 0`,
+          "exit-wake-still-running"
+        );
+        assert(exited.success && running.success, "spawn failed");
+        await waitForCondition(
+          () =>
+            manager
+              .pullMonitorWakeSignals(h.workspaceId)
+              .some(
+                (snapshot) => snapshot.processId === exited.processId && snapshot.terminal != null
+              ),
+          { timeoutMs: 10_000 }
+        );
+
+        expect((await h.service.getActivityList())?.[h.workspaceId]?.activeBashExitWakeCount).toBe(
+          1
+        );
+
+        // Only the exit of its own owed a wake, so only it is named.
+        expect(h.service.retireExitWakes(h.workspaceId)).toEqual([
+          { processId: exited.processId, logPath: `${exited.outputDir}/output.log`, exitCode: 3 },
+        ]);
+        // The waiting dot goes with the wake, though the process still runs.
+        expect(manager.listRunningExitWakeProcesses(h.workspaceId)).toEqual([]);
+        expect(
+          (await h.service.getActivityList())?.[h.workspaceId]?.activeBashExitWakeCount
+        ).toBeUndefined();
+        await h.complete();
+        await fsPromises.writeFile(gate, "");
+        await waitForCondition(
+          async () => (await manager.getProcess(running.processId))?.status === "exited",
+          { timeoutMs: 10_000 }
+        );
+        await h.reconciler.reconcile(h.workspaceId);
+        expect(h.requests).toHaveLength(1);
+
+        const later = await spawnWithExitWake(h, manager, "exit 0", "exit-wake-after-retire");
+        assert(later.success, "spawn failed");
+        await waitForCondition(() => h.requests.length > 1, { timeoutMs: 10_000 });
+        const rows = await userRows(h);
+        const wake = JSON.stringify(rows[rows.length - 1].parts);
+        expect(wake).toContain(`${later.outputDir}/output.log`);
+        expect(wake).not.toContain(`${running.outputDir}/output.log`);
+        expect(wake).not.toContain(`${exited.outputDir}/output.log`);
         await fsPromises.rm(gate, { force: true });
       });
     });

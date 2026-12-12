@@ -9,7 +9,11 @@ import type { BashToolArgs, BashToolResult } from "@/common/types/tools";
 import { BASH_MAX_TOTAL_BYTES } from "@/common/constants/toolLimits";
 import { EXIT_CODE_ABORTED } from "@/common/constants/exitCodes";
 import { shellQuote } from "@/common/utils/shell";
-import { BASH_ONLY_WAIT_ADVICE, TOOL_DEFINITIONS } from "@/common/utils/tools/toolDefinitions";
+import {
+  BASH_ONLY_SUBAGENT_WAIT_ADVICE,
+  BASH_ONLY_WAIT_ADVICE,
+  TOOL_DEFINITIONS,
+} from "@/common/utils/tools/toolDefinitions";
 import { bashInput } from "@/common/utils/tools/bashInput";
 import {
   BG_EXIT_CODE_FILENAME,
@@ -3744,9 +3748,9 @@ describe.skipIf(process.platform === "win32")("bash-only calls", () => {
     }, 15000);
   });
 
-  // Bash-only has no await tool: in a chat the exit wake resumes, ending the turn is the wait.
-  // A sub-agent's turn end is its report and a headless run ends with its turn, so there the
-  // result must not send the model away.
+  // Bash-only has no await tool: in a chat the exit wake resumes, ending the turn is the wait. A
+  // sub-agent's report waits for the process and its exit wake resumes it too. A headless run
+  // ends with its turn, so there the result must not send the model away.
   describe.each([
     ["started with async_after_ms 0", 0],
     ["moved after async_after_ms", 300],
@@ -3759,13 +3763,25 @@ describe.skipIf(process.platform === "win32")("bash-only calls", () => {
       expect(result.output).toContain(BASH_ONLY_WAIT_ADVICE);
     }, 15000);
 
-    it("does not where no user waits on the chat (sub-agent, headless run)", async () => {
+    it("tells a sub-agent that its report waits for the process", async () => {
+      await using env = setup("test-bash-only-wait-advice-subagent");
+      env.config.noInteractiveUser = true;
+      env.config.enableAgentReport = true;
+
+      const result = expectBackground(await env.run(bashOnlyView("sleep 30", asyncAfterMs)));
+
+      expect(result.output).toContain(BASH_ONLY_SUBAGENT_WAIT_ADVICE);
+      expect(result.output).not.toContain(BASH_ONLY_WAIT_ADVICE);
+    }, 15000);
+
+    it("gives a headless run no wait advice", async () => {
       await using env = setup("test-bash-only-wait-advice-headless");
       env.config.noInteractiveUser = true;
 
       const result = expectBackground(await env.run(bashOnlyView("sleep 30", asyncAfterMs)));
 
       expect(result.output).not.toContain(BASH_ONLY_WAIT_ADVICE);
+      expect(result.output).not.toContain(BASH_ONLY_SUBAGENT_WAIT_ADVICE);
     }, 15000);
   });
 

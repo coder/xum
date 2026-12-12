@@ -68,6 +68,8 @@ import {
 import {
   BASH_DEFAULT_TIMEOUT_SECS,
   BASH_ONLY_DEFAULT_ASYNC_AFTER_MS,
+  BASH_ONLY_REPORT_HOLD_MS,
+  BASH_ONLY_REPORT_HOLD_NUDGES,
   BASH_HARD_MAX_LINES,
   BASH_MAX_FILE_BYTES,
   BASH_MAX_LINE_BYTES,
@@ -2538,11 +2540,22 @@ export const BashOnlyBashArgsSchema = z.object({
   async_after_ms: z.number().min(0).nullish(),
 });
 
-export const BASH_ONLY_BASH_DESCRIPTION =
+const BASH_ONLY_BASH_DESCRIPTION_HEAD =
   "Runs a command in bash in the workspace. The description is shown to the user.\n" +
   `Output over ${BASH_MAX_TOTAL_BYTES / 1024} KB keeps its first and last ${BASH_MAX_TOTAL_BYTES / 2048} KB; the full output is saved and the result gives its path.\n` +
-  `A command still running after async_after_ms (default ${BASH_ONLY_DEFAULT_ASYNC_AFTER_MS / 1000} s; 0 starts it in the background) continues in the background. ` +
+  `A command still running after async_after_ms (default ${BASH_ONLY_DEFAULT_ASYNC_AFTER_MS / 1000} s; 0 starts it in the background) continues in the background. `;
+
+export const BASH_ONLY_BASH_DESCRIPTION =
+  BASH_ONLY_BASH_DESCRIPTION_HEAD +
   "The result gives its process ID and log path, and Xum wakes you when it exits on its own.";
+
+/**
+ * The bash-only description where no wake reaches the model after its turn: a headless `xum run`
+ * ends with the turn, and an ACP terminal arms no exit wake.
+ */
+export const BASH_ONLY_NO_WAKE_BASH_DESCRIPTION =
+  BASH_ONLY_BASH_DESCRIPTION_HEAD +
+  "The result gives its process ID and log path. No wake follows your turn here, so give a command whose result you need an async_after_ms longer than it runs.";
 
 /**
  * How a bash-only background result tells the model to wait. Bash-only has no await tool, so the
@@ -2550,6 +2563,12 @@ export const BASH_ONLY_BASH_DESCRIPTION =
  */
 export const BASH_ONLY_WAIT_ADVICE =
   "Xum wakes you when it exits. To wait for it, end your turn or do other work; do not sleep or poll.";
+
+/**
+ * The wait advice of a sub-agent, whose report waits for the process (BASH_ONLY_REPORT_HOLD_MS),
+ * so one it no longer needs must not run on.
+ */
+export const BASH_ONLY_SUBAGENT_WAIT_ADVICE = `Xum wakes you when it exits, and your report waits for it; every ${BASH_ONLY_REPORT_HOLD_MS / 60_000} minutes it runs, Xum asks you whether to keep waiting, up to ${BASH_ONLY_REPORT_HOLD_NUDGES} times. To wait for it, end your turn or do other work; do not sleep or poll. Stop it with kill -- -<pid> once you no longer need it.`;
 
 // The keys a bash call may carry: its schema fields plus the aliases the preprocess renames.
 function bashAcceptedKeys(objectSchema: z.ZodObject): ReadonlySet<string> {
