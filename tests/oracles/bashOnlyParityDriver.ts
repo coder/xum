@@ -185,7 +185,7 @@ export interface CallView {
 }
 
 export interface ConsumerState {
-  /** Every tool call's card (flat) or line on its bash card (bash-only), in transcript order. */
+  /** Every tool call's card (flat) or bridged call record on its bash row (bash-only), in order. */
   calls: CallView[];
   bashCards: BashCardView[];
   todos: unknown[];
@@ -555,7 +555,7 @@ function promptMedia(prompt: LanguageModelV3Prompt): string[] {
 
 /**
  * The line a task call has in the live transcript while its child runs: flat, the call's own card;
- * bash-only, its line on the bash card (a start row the side log wrote before the call ran).
+ * bash-only, its bridged call record (a start row the side log wrote before the call ran).
  */
 function runningTaskCall(session: Session, taskId: string): CallView | null {
   const made = (toolName: string, input: unknown) =>
@@ -1139,7 +1139,8 @@ async function readConsumers(
       calls.push({
         call: ids.callOf(nested.toolCallId),
         tool: nested.toolName,
-        // The status the bash card's call list shows (BashToolCall's BridgeCallList).
+        // The joined record's status by the nested-call rule (mcpAppViewsStore reads nested calls
+        // by it); no bash-only card shows it since the bash card stopped listing its calls.
         status: getNestedToolStatus(
           nested.state,
           nested.output,
