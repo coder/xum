@@ -77,8 +77,9 @@ function judgeSend(send: RecordedSend, { jobStartedAtMs, agentId }: JobContinuat
  * had, so the saved selection applies instead
  * - under another agent: a restricted agent's one-shot turn, continued after a wake made Exec the
  *   conversation's agent;
- * - after a turn that ran under caller restrictions (a tool policy, or workspace agents
- *   disabled), such as a workflow result continuation: a continuation does not carry them.
+ * - after a turn that ran under restrictions the send path enforces (a tool policy, workspace
+ *   agents disabled, or a strict agent pin), such as a workflow result continuation or an
+ *   explicit-agent turn: a continuation does not carry them.
  */
 function oneShotTurnSelection(
   options: StartupRetrySendOptions,
@@ -86,9 +87,17 @@ function oneShotTurnSelection(
 ): TurnAiSelection | null {
   const turnAgentId = normalizeAgentId(options.agentId, "");
   if (turnAgentId === "" || turnAgentId !== normalizeAgentId(agentId, "")) return null;
-  if (options.toolPolicy != null || options.disableWorkspaceAgents === true) return null;
+  if (hasCallerRestrictions(options)) return null;
   const parsed = TURN_AI_SELECTION_SCHEMA.safeParse(options);
   return parsed.success ? parsed.data : null;
+}
+
+function hasCallerRestrictions(options: StartupRetrySendOptions): boolean {
+  return (
+    options.toolPolicy != null ||
+    options.disableWorkspaceAgents === true ||
+    (options.strictAgentResolution ?? false) !== false
+  );
 }
 
 /**
