@@ -1,5 +1,6 @@
 /**
- * End-to-end tests for plain `xum run` goal adoption (#5356).
+ * End-to-end tests for `xum run` goal runs: plain-run goal adoption (#5356) and
+ * the exit of a `--goal` run.
  *
  * Each test spawns the real CLI against a loopback OpenAI-compatible fixture
  * that plays a scripted model. A plain run (no `--goal`) whose model calls
@@ -19,7 +20,8 @@ const INDEX_ENTRY = path.join(import.meta.dir, "index.ts");
 const MOCK_PROVIDER = "local-mock";
 const MOCK_MODEL = "mock-model";
 
-type Scenario = "complete" | "no-goal" | "plan" | "turn-cap";
+// "silent-goal" is a `--goal` run whose model answers every turn with text alone.
+type Scenario = "complete" | "no-goal" | "plan" | "turn-cap" | "silent-goal";
 
 interface ChatMessage {
   role?: string;
@@ -122,6 +124,10 @@ async function runScenario(scenario: Scenario): Promise<RunResult> {
           return;
         }
         agentRequests += 1;
+        if (scenario === "silent-goal") {
+          writeText(response, "The fixture goal is done.");
+          return;
+        }
         if (last?.role === "tool") {
           writeText(response, "Done with this step.");
           return;
@@ -169,8 +175,12 @@ async function runScenario(scenario: Scenario): Promise<RunResult> {
       }),
       "utf-8"
     );
+    const goalArgs =
+      scenario === "silent-goal"
+        ? ["--goal", "Finish the scripted fixture goal", "--goal-turns", "3"]
+        : [];
     const run =
-      await Bun.$`${BUN_EXECUTABLE} ${INDEX_ENTRY} run --dir ${repo} --model ${`${MOCK_PROVIDER}:${MOCK_MODEL}`} --mode ${scenario === "plan" ? "plan" : "exec"} --json ${`Scenario ${scenario}`}`
+      await Bun.$`${BUN_EXECUTABLE} ${INDEX_ENTRY} run --dir ${repo} --model ${`${MOCK_PROVIDER}:${MOCK_MODEL}`} --mode ${scenario === "plan" ? "plan" : "exec"} --json ${goalArgs} ${`Scenario ${scenario}`}`
         .env({
           ...process.env,
           XUM_ROOT: xumRoot,
@@ -243,4 +253,19 @@ describe("plain xum run adopts a model-created goal", () => {
     });
     expect(result.exitCode).toBe(3);
   }, 90_000);
+});
+
+describe("xum run --goal", () => {
+  // A goal turn that ends with text alone completes the goal during the session's
+  // stream-end handling, after the stream-end event. The run must read the goal
+  // after that handling, see it complete, and exit; it used to see it still active,
+  // request a continuation the completed goal refuses, and wait out the 5-minute
+  // stream-start timeout.
+  test("exits 0 when a text-only turn completes the goal", async () => {
+    const result = await runScenario("silent-goal");
+    expect(eventTypes(result)).toEqual(["goal-started", "goal-completed"]);
+    expect(runComplete(result)).toMatchObject({ goal: { status: "complete" } });
+    expect(result.agentRequests).toBe(1);
+    expect(result.exitCode).toBe(0);
+  }, 60_000);
 });
