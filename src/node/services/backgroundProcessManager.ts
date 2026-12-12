@@ -159,12 +159,13 @@ async function recordFileExists(recordPath: string, name: string): Promise<boole
 }
 
 /**
- * Whether the process group of a record whose leader exited (its ID is the leader's PID) still
- * has a live process. The ID stays reserved while the group exists, so a process that now holds
- * the leader's PID, or a retired PID domain, proves the group drained.
+ * Whether the process group a record's leader started (its ID is the leader's PID) still has a
+ * live process, given whether judgeHolder found the leader dead. The ID stays reserved while the
+ * group exists, so a dead leader whose PID another process now holds, or whose PID domain retired,
+ * proves the group drained.
  */
-async function leaderlessGroupRuns(leader: HolderEvidence): Promise<boolean> {
-  if (!sharesPidDomain(leader) || !pidGone(leader.pid)) return false;
+async function groupRuns(leader: HolderEvidence, leaderDead: boolean): Promise<boolean> {
+  if (leaderDead && (!sharesPidDomain(leader) || !pidGone(leader.pid))) return false;
   return (await checkProcessGroup(leader.pid)?.hasLiveProcess()) === true;
 }
 
@@ -3525,19 +3526,20 @@ export class BackgroundProcessManager extends EventEmitter<BackgroundProcessMana
     const holder = { pid: meta.pid, identity: meta.identity };
     // Orphan records have no live owner token here, even when a restarted backend reuses their PID.
     const verdict = judgeHolder(holder, false);
-    if (!verdict.dead) {
-      return {
-        state: verdict.running ? "running" : "unknown",
-        reason: `Operating-system process ${meta.pid}: ${verdict.why}.`,
-      };
+    // Only the group shows whether a record that exits with it runs: its leader can exit first,
+    // or stay a zombie that no init reaps (the official Docker image) after the group drained.
+    if (verdict.dead || verdict.running === true) {
+      if (await recordFileExists(recordPath, BG_PROCESS_GROUP_FILENAME)) {
+        return (await groupRuns(holder, verdict.dead))
+          ? { state: "running", reason: `Process group ${meta.pid} still has a running process.` }
+          : undefined;
+      }
     }
-    if (
-      !(await recordFileExists(recordPath, BG_PROCESS_GROUP_FILENAME)) ||
-      !(await leaderlessGroupRuns(holder))
-    ) {
-      return undefined;
-    }
-    return { state: "running", reason: `Process group ${meta.pid} still has a running process.` };
+    if (verdict.dead) return undefined;
+    return {
+      state: verdict.running ? "running" : "unknown",
+      reason: `Operating-system process ${meta.pid}: ${verdict.why}.`,
+    };
   }
 
   /**

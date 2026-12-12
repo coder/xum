@@ -4983,7 +4983,39 @@ describe("BackgroundProcessManager", () => {
         await fs.writeFile(path.join(workspaceDir, name, "process_group"), "");
       }
 
+      // The official Docker image runs Xum as PID 1 with no init, so an orphaned leader stays a
+      // zombie after its group drained.
+      it("is settled when its group drained and its leader is a zombie", async () => {
+        if (process.platform !== "linux") return;
+        const pidFile = path.join(os.tmpdir(), `zombie-leader-${randomUUID()}`);
+        // The leader runs in a group of its own (set -m) under a parent that never reaps it.
+        const parent = spawn(
+          "bash",
+          ["-c", `set -m; sleep 0.3 & echo $! > ${shellQuote(pidFile)}; exec sleep 30`],
+          { detached: true, stdio: "ignore" }
+        );
+        assert(parent.pid != null, "spawn failed");
+        groups.push(parent.pid);
+        try {
+          const written = () => fs.readFile(pidFile, "utf8").catch(() => "");
+          await waitForCondition(async () => (await written()).trim() !== "", { timeoutMs: 5_000 });
+          const leader = Number((await fs.readFile(pidFile, "utf8")).trim());
+          const identity = { ...getSelfIdentity(), birth: linuxBirth(leader) };
+          await waitForCondition(
+            async () =>
+              (await fs.readFile(`/proc/${leader}/stat`, "utf8")).split(") ")[1]?.startsWith("Z"),
+            { timeoutMs: 5_000 }
+          );
+          await writeGroupRecord("zombie-leader", leader, identity);
+
+          expect(await manager.getOrphanedBackgroundProcessBlockers(orphanWorkspaceId)).toEqual([]);
+        } finally {
+          await fs.rm(pidFile, { force: true });
+        }
+      });
+
       it.each([
+        ["blocks while its leader runs", false, {}, "running"],
         ["blocks while its group runs after its leader exited", true, {}, "running"],
         // The group of a retired boot is gone, whatever group now has that ID.
         ["is settled when it names another boot", true, { bootId: "previous-boot" }, undefined],
@@ -4992,7 +5024,8 @@ describe("BackgroundProcessManager", () => {
       ] as const)("%s", async (_case, leaderExits, identityChange, state) => {
         if (process.platform !== "linux") return;
         const pgid = await startGroup(leaderExits);
-        await writeGroupRecord("group-record", pgid, { ...getSelfIdentity(), ...identityChange });
+        const identity = { ...getSelfIdentity(), birth: linuxBirth(pgid), ...identityChange };
+        await writeGroupRecord("group-record", pgid, identity);
 
         const blockers = await manager.getOrphanedBackgroundProcessBlockers(orphanWorkspaceId);
         expect(blockers.map((blocker) => blocker.state)).toEqual(state == null ? [] : [state]);
