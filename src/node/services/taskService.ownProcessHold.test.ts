@@ -44,6 +44,7 @@ import {
   streamEnd,
   streamError,
   testTaskSettings,
+  workspaceTurnManagerInternals,
   workspaceTurnMuxMetadata,
   workspaceTurnSnapshot,
 } from "@/node/services/taskService.testHarness";
@@ -115,8 +116,17 @@ async function setUp(
   });
   // The child's task status each time Xum ends the wakes of its exited processes.
   const statusAtRetire: Array<string | undefined> = [];
+  // Another turn of the child runs or waits to start (a peer's message), and one queued
+  // continues the delegated turn (the parent's guidance).
+  const runtime = { busy: false, continuing: false };
   const { workspaceService } = createWorkspaceServiceMocks({
     sendMessage,
+    hasPendingQueuedOrPreparingTurn: mock((workspaceId: string) =>
+      workspaceId === CHILD ? runtime.busy : false
+    ),
+    hasPendingWorkspaceTurnContinuation: mock((workspaceId: string) =>
+      workspaceId === CHILD ? runtime.continuing : false
+    ),
     listRunningExitWakeProcesses: mock(
       options.listing ?? ((workspaceId: string) => (workspaceId === CHILD ? [...running] : []))
     ),
@@ -138,6 +148,7 @@ async function setUp(
     config,
     historyService,
     running,
+    runtime,
     sendMessage,
     nudges: turnsOpening(BACKGROUND_WORK_WAKE_OPENINGS.ownProcessHoldNudge),
     resumes: turnsOpening(BACKGROUND_WORK_WAKE_OPENINGS.ownProcessesEnded),
@@ -593,6 +604,24 @@ describe("TaskService: a sub-agent's own background processes hold its report", 
         expect(ctx.nudges()).toHaveLength(0);
       });
 
+      // Another delegated turn that takes the child over (registered in its place) leaves the
+      // held reply owed to no one.
+      test("a delegated turn that takes the held turn's place ends the hold", async () => {
+        const ctx = await setUp();
+        await endChildTurn(ctx.taskService, "child-final", "Docs are fine.");
+        const turn = await reactivateByParent(ctx);
+        ctx.running.push(job(Date.now(), "Check API reference"));
+        await turn.end("child-waiting", HELD_REPLY);
+
+        workspaceTurnManagerInternals(ctx.taskService).activeWorkspaceTurnHandleByWorkspaceId.set(
+          CHILD,
+          { handleId: "wst_other", ownerWorkspaceId: PARENT, accepted: true }
+        );
+        expect(ctx.taskService.heldWorkspaceTurnCorrelation(CHILD)).toBeUndefined();
+        await advance(BASH_ONLY_REPORT_HOLD_MS, ctx.settle);
+        expect(ctx.nudges()).toHaveLength(0);
+      });
+
       // A sibling's message runs a turn outside the delegated turn: the hold keeps that turn's
       // reply, and its next nudge continues that turn.
       test("a turn outside the held turn leaves the hold as it was", async () => {
@@ -622,6 +651,128 @@ describe("TaskService: a sub-agent's own background processes hold its report", 
         await advance(BASH_ONLY_REPORT_HOLD_MS, ctx.settle);
         expect(ctx.nudges()).toHaveLength(1);
         expect(ctx.nudges()[0][2]?.muxMetadata).toEqual(turn.muxMetadata);
+      });
+
+      // A peer's message turn that runs across the cap holds the hold's step back; its end
+      // takes that step.
+      test("a turn outside the held turn that runs past the cap: its end nudges", async () => {
+        const ctx = await setUp();
+        await endChildTurn(ctx.taskService, "child-final", "Docs are fine.");
+        const turn = await reactivateByParent(ctx);
+        ctx.running.push(job(Date.now(), "Check API reference"));
+        await turn.end("child-waiting", HELD_REPLY);
+
+        ctx.runtime.busy = true;
+        await advance(BASH_ONLY_REPORT_HOLD_MS, ctx.settle);
+        expect(ctx.nudges()).toHaveLength(0);
+        ctx.runtime.busy = false;
+        await streamEnd(ctx.taskService, {
+          type: "stream-end",
+          workspaceId: CHILD,
+          messageId: "child-for-sibling",
+          metadata: {
+            model: "anthropic:claude-sonnet-4-6",
+            finishReason: "stop",
+            muxMetadata: {
+              type: "agent-peer-message",
+              fromWorkspaceId: "sibling",
+              relationship: "sibling",
+            },
+          },
+          parts: [{ type: "text", text: "Answered my sibling." }],
+        });
+        await ctx.settle();
+        expect(ctx.nudges()).toHaveLength(1);
+        expect(ctx.nudges()[0][2]?.muxMetadata).toEqual(turn.muxMetadata);
+      });
+
+      // The parent's guidance queued behind Xum's nudge continues the delegated turn past the
+      // nudge's end: that guidance still answers the nudge, so the hold keeps its count.
+      test("a nudge whose answer the delegated turn goes on past keeps the nudge count", async () => {
+        const ctx = await setUp();
+        await endChildTurn(ctx.taskService, "child-final", "Docs are fine.");
+        const turn = await reactivateByParent(ctx);
+        ctx.running.push(job(Date.now(), "Check API reference"));
+        await turn.end("child-waiting", HELD_REPLY);
+        await advance(BASH_ONLY_REPORT_HOLD_MS, ctx.settle);
+        expect(ctx.nudges()).toHaveLength(1);
+
+        ctx.runtime.continuing = true;
+        await turn.end("child-nudged", "Still running.");
+        ctx.runtime.continuing = false;
+        await turn.end("child-guided", "Still running; the API reference looks fine so far.");
+        expect(await turn.status()).toBe("running");
+        await advance(BASH_ONLY_REPORT_HOLD_MS, ctx.settle);
+        expect(ctx.nudges()).toHaveLength(2);
+        expect(ctx.nudges()[1][1]).toContain(`2 of ${BASH_ONLY_REPORT_HOLD_NUDGES}`);
+      });
+
+      // As for a first report: Xum's turn that ends in failure sends the reply the child wrote.
+      test.each([
+        { failure: "is interrupted" },
+        { failure: "fails", errorType: "model_refusal" },
+        { failure: "runs out of context", errorType: "context_exceeded" },
+      ] as const)("a nudge that $failure releases the held reply", async (c) => {
+        const ctx = await setUp();
+        await endChildTurn(ctx.taskService, "child-final", "Docs are fine.");
+        const turn = await reactivateByParent(ctx);
+        ctx.running.push(job(Date.now(), "Check API reference"));
+        await turn.end("child-waiting", HELD_REPLY);
+        await advance(BASH_ONLY_REPORT_HOLD_MS, ctx.settle);
+        expect(ctx.nudges()).toHaveLength(1);
+
+        if ("errorType" in c) {
+          await streamError(ctx.taskService, {
+            type: "error",
+            workspaceId: CHILD,
+            messageId: "child-nudged",
+            error: "The turn failed.",
+            errorType: c.errorType,
+          });
+        } else {
+          await streamAbort(ctx.taskService, {
+            type: "stream-abort",
+            workspaceId: CHILD,
+            messageId: "child-nudged",
+            abortReason: "user",
+            metadata: {},
+          });
+        }
+        await ctx.settle();
+        expect(await turn.status()).toBe("completed");
+        const reports = await reportsInParent(ctx.historyService);
+        expect(reports).toHaveLength(2);
+        expect(reports[1]).toStartWith(HELD_REPLY);
+        expect(reports[1]).toContain("/tmp/Check API reference/output.log");
+      });
+
+      // A nudge's turn that its context recovery retries answers through the retry.
+      test("a nudge that recovers from running out of context keeps the hold", async () => {
+        const ctx = await setUp();
+        await endChildTurn(ctx.taskService, "child-final", "Docs are fine.");
+        const turn = await reactivateByParent(ctx);
+        ctx.running.push(job(Date.now(), "Check API reference"));
+        await turn.end("child-waiting", HELD_REPLY);
+        await advance(BASH_ONLY_REPORT_HOLD_MS, ctx.settle);
+        expect(ctx.nudges()).toHaveLength(1);
+
+        // The recovery's retry waits to start.
+        ctx.runtime.busy = true;
+        await streamError(ctx.taskService, {
+          type: "error",
+          workspaceId: CHILD,
+          messageId: "child-nudged",
+          error: "The context window is full.",
+          errorType: "context_exceeded",
+        });
+        await ctx.settle();
+        ctx.runtime.busy = false;
+        expect(await turn.status()).toBe("running");
+        await turn.end("child-retried", "Still running.");
+        expect(await turn.status()).toBe("running");
+        await advance(BASH_ONLY_REPORT_HOLD_MS, ctx.settle);
+        expect(ctx.nudges()).toHaveLength(2);
+        expect(ctx.nudges()[1][1]).toContain(`2 of ${BASH_ONLY_REPORT_HOLD_NUDGES}`);
       });
 
       // A tool step's stream end handled late finds its turn's final reply in history already;
@@ -660,6 +811,30 @@ describe("TaskService: a sub-agent's own background processes hold its report", 
         await advance(BASH_ONLY_REPORT_HOLD_MS, ctx.settle);
         expect(ctx.nudges()).toHaveLength(1);
         expect(ctx.nudges()[0][2]?.muxMetadata).toEqual(turn.muxMetadata);
+      });
+
+      // The 2 hours count the time replies waited: once one went out, the time until the next
+      // hold does not count.
+      test("the time after a held reply went out does not count toward the 2 hours", async () => {
+        const ctx = await setUp();
+        await endChildTurn(ctx.taskService, "child-final", "Docs are fine.");
+        const turn = await reactivateByParent(ctx);
+        ctx.running.push(job(Date.now(), "Check API reference"));
+        await turn.end("child-waiting", HELD_REPLY);
+        await advance(BASH_ONLY_REPORT_HOLD_MS, ctx.settle);
+        expect(ctx.nudges()).toHaveLength(1);
+        // The job ended while the child answered the nudge: that answer is the reply.
+        ctx.running.length = 0;
+        await turn.end("child-nudged", "API reference: 3 broken links.");
+        expect(await turn.status()).toBe("completed");
+
+        await advance(BASH_ONLY_REPORT_HOLD_TASK_MAX_MS, ctx.settle);
+        const next = await reactivateByMonitor(ctx);
+        ctx.running.push(job(Date.now(), "Check API reference again"));
+        await next.end("child-waiting-again", HELD_REPLY);
+        await advance(BASH_ONLY_REPORT_HOLD_MS, ctx.settle);
+        expect(ctx.nudges()).toHaveLength(2);
+        expect(await next.status()).toBe("running");
       });
 
       // The 2 hours bound one assignment: new work is the parent's decision.
