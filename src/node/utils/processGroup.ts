@@ -159,16 +159,21 @@ export class ProcessGroupCheck {
       this.scanGapMs = Math.min(this.scanGapMs * 2, MAX_SCAN_GAP_MS);
     }
     this.lastScanMs = now;
-    try {
-      if ((await procGroupPids(this.pgid)).length > 0) return true;
-      // A scan is no snapshot: a member that forks and exits between the scan's listing and its
-      // read leaves a child that the listing missed. Only a second scan, listed after the first
-      // ended, that also finds no live process proves the group drained.
-      return groupSignalable(this.pgid) && (await procGroupPids(this.pgid)).length > 0;
-    } catch {
-      // No /proc to read: trust the signal.
-      return true;
-    }
+    return scansFindLiveProcess(this.pgid);
+  }
+}
+
+/** Whether /proc shows group `pgid` a live process; true when /proc cannot be read. */
+async function scansFindLiveProcess(pgid: number): Promise<boolean> {
+  try {
+    if ((await procGroupPids(pgid)).length > 0) return true;
+    // A scan is no snapshot: a member that forks and exits between the scan's listing and its
+    // read leaves a child that the listing missed. Only a second scan, listed after the first
+    // ended, that also finds no live process proves the group drained.
+    return groupSignalable(pgid) && (await procGroupPids(pgid)).length > 0;
+  } catch {
+    // No /proc to read: trust the signal.
+    return true;
   }
 }
 
