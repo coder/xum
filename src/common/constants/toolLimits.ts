@@ -15,6 +15,10 @@ export const BASH_ONLY_DEFAULT_ASYNC_AFTER_MS = 60_000;
 // in bash-only sub-agents on one host, 37 ended within 10 minutes and the rest ran 25 minutes or
 // more, so a server it leaves running costs its parent this wait and one turn.
 export const BASH_ONLY_REPORT_HOLD_MS = 10 * 60 * 1000;
+// The nudges of one report hold. A cap after the last, a job that still runs no longer holds the
+// report: it goes to the parent with a note of the jobs, so a job that never exits costs the
+// parent at most this many turns of the child and one more cap (TaskService.releaseHeldReport).
+export const BASH_ONLY_REPORT_HOLD_NUDGES = 6;
 
 // tmpfile policy limits (AI agent - conservative for LLM context)
 export const BASH_HARD_MAX_LINES = 300;

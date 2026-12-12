@@ -9,7 +9,10 @@ import { afterEach, beforeEach, describe, expect, mock, test, vi } from "bun:tes
 import * as fsPromises from "fs/promises";
 import * as os from "os";
 import * as path from "path";
-import { BASH_ONLY_REPORT_HOLD_MS } from "@/common/constants/toolLimits";
+import {
+  BASH_ONLY_REPORT_HOLD_MS,
+  BASH_ONLY_REPORT_HOLD_NUDGES,
+} from "@/common/constants/toolLimits";
 import { Err, Ok } from "@/common/types/result";
 import { BACKGROUND_WORK_WAKE_OPENINGS } from "@/common/utils/machineTurnPrompts";
 import { parseSubagentReportEnvelope } from "@/common/utils/subagentReportEnvelope";
@@ -276,6 +279,94 @@ describe("TaskService: a sub-agent's own background processes hold its report", 
       expect(status()).toBe("reported");
       expect(await reportsInParent(historyService)).toEqual(["Tests: all 812 passed."]);
     });
+
+    /** Each nudge of the hold comes a cap after the last answer, and each is answered "still going". */
+    async function answerEveryNudge(ctx: Awaited<ReturnType<typeof setUp>>, nudgesBefore = 0) {
+      for (let nudge = 1; nudge <= BASH_ONLY_REPORT_HOLD_NUDGES; nudge++) {
+        await advance(BASH_ONLY_REPORT_HOLD_MS, ctx.settle);
+        expect(ctx.nudges()).toHaveLength(nudgesBefore + nudge);
+        expect(ctx.nudges()[nudgesBefore + nudge - 1][1]).toContain(
+          `${nudge} of ${BASH_ONLY_REPORT_HOLD_NUDGES}`
+        );
+        await endChildTurn(ctx.taskService, `child-still-going-${nudge}`, "Still running.");
+        expect(ctx.status()).toBe("running");
+      }
+      expect(await reportsInParent(ctx.historyService)).toEqual([]);
+    }
+
+    // A job that never exits costs the parent a bounded wait: after the last nudge's cap the
+    // report the child wrote goes out, with the jobs it lacks named, and no wake reawakens it.
+    test("after the last nudge's cap, the held report is released with a note of the running jobs, and no nudge follows", async () => {
+      const ctx = await setUp();
+      ctx.running.push(job(Date.now()));
+      await endChildTurn(ctx.taskService, "child-waiting", "Tests are running; waiting for them.");
+      await answerEveryNudge(ctx);
+
+      await advance(BASH_ONLY_REPORT_HOLD_MS - 1_000, ctx.settle);
+      expect(ctx.status()).toBe("running");
+      await advance(1_000, ctx.settle);
+      expect(ctx.status()).toBe("reported");
+      expect(ctx.nudges()).toHaveLength(BASH_ONLY_REPORT_HOLD_NUDGES);
+      const reports = await reportsInParent(ctx.historyService);
+      expect(reports).toHaveLength(1);
+      // The report the child wrote, not its last "still going".
+      expect(reports[0]).toStartWith("Tests are running; waiting for them.");
+      expect(reports[0]).not.toContain("Still running.");
+      expect(reports[0]).toContain("Run tests");
+      expect(reports[0]).toContain("4242");
+      expect(reports[0]).toContain("/tmp/Run tests/output.log");
+      const heldMinutes = ((BASH_ONLY_REPORT_HOLD_NUDGES + 1) * BASH_ONLY_REPORT_HOLD_MS) / 60_000;
+      expect(reports[0]).toContain(`${heldMinutes} minutes`);
+      expect(ctx.statusAtRetire).toHaveLength(1);
+      expect(ctx.statusAtRetire[0]).not.toBe("reported");
+
+      await advance(2 * BASH_ONLY_REPORT_HOLD_MS, ctx.settle);
+      expect(ctx.nudges()).toHaveLength(BASH_ONLY_REPORT_HOLD_NUDGES);
+      expect(await reportsInParent(ctx.historyService)).toHaveLength(1);
+    });
+
+    test("a job that exits after the last nudge, before the release, gives one normal report", async () => {
+      const ctx = await setUp();
+      ctx.running.push(job(Date.now()));
+      await endChildTurn(ctx.taskService, "child-waiting", "Tests are running; waiting for them.");
+      await answerEveryNudge(ctx);
+
+      await advance(BASH_ONLY_REPORT_HOLD_MS - 1_000, ctx.settle);
+      // The job exited, and its wake started the child's next turn.
+      ctx.running.length = 0;
+      await endChildTurn(ctx.taskService, "child-final", "Tests: all 812 passed.");
+      expect(ctx.status()).toBe("reported");
+      expect(await reportsInParent(ctx.historyService)).toEqual(["Tests: all 812 passed."]);
+
+      await advance(2 * BASH_ONLY_REPORT_HOLD_MS, ctx.settle);
+      expect(ctx.nudges()).toHaveLength(BASH_ONLY_REPORT_HOLD_NUDGES);
+      expect(await reportsInParent(ctx.historyService)).toHaveLength(1);
+    });
+
+    // A turn of the child's own that ends while a job runs holds a new report, so its nudges
+    // count from the first again.
+    test("a new hold counts its nudges from the first", async () => {
+      const ctx = await setUp();
+      ctx.running.push(job(Date.now(), "Run tests"), job(Date.now(), "Serve docs"));
+      await endChildTurn(ctx.taskService, "child-waiting", "Tests and docs are running.");
+      await answerEveryNudge(ctx);
+
+      // The tests exited, and their wake started a turn that ends while the docs server runs.
+      await advance(BASH_ONLY_REPORT_HOLD_MS / 2, ctx.settle);
+      ctx.running.splice(0, 1);
+      await endChildTurn(ctx.taskService, "child-tests-done", "Tests passed; docs still serve.");
+      expect(ctx.status()).toBe("running");
+
+      // Its cap counts from the child's last answer: the next nudge is the first of this hold.
+      await advance(BASH_ONLY_REPORT_HOLD_MS / 2, ctx.settle);
+      expect(ctx.status()).toBe("running");
+      expect(await reportsInParent(ctx.historyService)).toEqual([]);
+      expect(ctx.nudges()).toHaveLength(BASH_ONLY_REPORT_HOLD_NUDGES + 1);
+      expect(ctx.nudges()[BASH_ONLY_REPORT_HOLD_NUDGES][1]).toContain(
+        `1 of ${BASH_ONLY_REPORT_HOLD_NUDGES}`
+      );
+      expect(ctx.nudges()[BASH_ONLY_REPORT_HOLD_NUDGES][1]).not.toContain("Run tests");
+    });
   });
 
   // The parent always gets an answer: the report the child wrote before the nudge, with the
@@ -309,9 +400,11 @@ describe("TaskService: a sub-agent's own background processes hold its report", 
       await ctx.settle();
 
       expect(ctx.status()).toBe("reported");
-      expect(await reportsInParent(ctx.historyService)).toEqual([
-        "Tests are running; waiting for them.",
-      ]);
+      const reports = await reportsInParent(ctx.historyService);
+      expect(reports).toHaveLength(1);
+      expect(reports[0]).toStartWith("Tests are running; waiting for them.");
+      // The job still runs, so the parent learns the report lacks its result.
+      expect(reports[0]).toContain("/tmp/Run tests/output.log");
       expect(ctx.statusAtRetire).toHaveLength(1);
       expect(ctx.statusAtRetire[0]).not.toBe("reported");
     }
