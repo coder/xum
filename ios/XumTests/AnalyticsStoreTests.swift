@@ -3,13 +3,16 @@ import Testing
 @testable import Xum
 
 /// Server for the store tests: answers each analytics procedure with a canned JSON payload,
-/// records every call, and can fail chosen procedures.
+/// records every call, and can fail chosen procedures with a transport error, a canned error, or
+/// a delay (a still-running call the store's refresh behavior is asserted against).
 @MainActor
 private final class AnalyticsBackend: @unchecked Sendable {
     private let lock = NSLock()
     private var calls: [(String, JSONValue?)] = []
     var answers: [String: String] = [:]
     var failures: Set<String> = []
+    var transportErrors: [String: Error] = [:]
+    var delays: [String: UInt64] = [:]
 
     var transport: HTTPTransport {
         HTTPTransport { req in try await self.answer(req) }
@@ -19,11 +22,15 @@ private final class AnalyticsBackend: @unchecked Sendable {
 
     private func procedure(_ req: URLRequest) -> String { String(req.url!.path.dropFirst("/api/".count)) }
 
-    private func answer(_ req: URLRequest) throws -> (Data, URLResponse) {
+    private func answer(_ req: URLRequest) async throws -> (Data, URLResponse) {
         let p = procedure(req)
         lock.withLock { calls.append((p, req.httpBody.flatMap { JSONValue.parse($0) })) }
+        if let error = lock.withLock({ transportErrors[p] }) { throw error }
         if lock.withLock({ failures.contains(p) }) {
             throw URLError(.badServerResponse)
+        }
+        if let delay = lock.withLock({ delays[p] }) {
+            try? await Task.sleep(nanoseconds: delay)
         }
         let body = lock.withLock({ answers[p] }) ?? "{}"
         return (Data(body.utf8), HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!)
@@ -168,21 +175,66 @@ struct AnalyticsStoreTests {
         #expect(s.delegation.value?.totalChildren == 3)
     }
 
-    /// Revalidating the same filters keeps what is on screen (the web's stale-while-revalidate);
-    /// a failed refresh must not blank the dashboard.
-    @Test func aFailedReloadOfTheSameFiltersKeepsTheShownData() async throws {
+    /// A failed reload shows the error in place of the data (SummaryCards.tsx renders `error`
+    /// instead of the cards); sections whose routes did not fail keep theirs.
+    @Test func aFailedReloadReplacesTheShownDataWithTheError() async throws {
         let backend = AnalyticsBackend()
         seedAnswers(backend)
         let s = store(backend)
         await s.load()
-        let summaryBefore = s.summary
-        let spendBefore = s.spend
 
         backend.failures = ["analytics/getSummary", "analytics/getSpendOverTime"]
         await s.load()
         await wait { backend.recorded().count == 20 }
 
-        #expect(s.summary == summaryBefore)
-        #expect(s.spend == spendBefore)
+        #expect(s.summary.failedMessage?.hasPrefix("Failed to load analytics summary:") == true)
+        #expect(s.summary.value == nil)
+        #expect(s.spend.failedMessage?.hasPrefix("Failed to load chart data:") == true)
+        #expect(s.delegation.value?.totalChildren == 3)
+    }
+
+    /// A connection loss keeps what is on screen and shows no error (useAnalytics
+    /// isConnectionLostError): the next refresh recovers it.
+    @Test func aConnectionLossKeepsTheShownData() async throws {
+        let backend = AnalyticsBackend()
+        seedAnswers(backend)
+        let s = store(backend)
+        await s.load()
+
+        backend.transportErrors = ["analytics/getSummary": URLError(.notConnectedToInternet)]
+        await s.load()
+        await wait { backend.recorded().count == 20 }
+
+        #expect(s.summary.failedMessage == nil)
+        #expect(s.summary.value?.totalSpendUsd == 12.5)
+        #expect(s.spend.value?.count == 1)
+    }
+
+    /// The error copy carries what the server said in words, under the section's web prefix.
+    @Test func aFailureCarriesTheServerMessage() async throws {
+        let backend = AnalyticsBackend()
+        seedAnswers(backend)
+        backend.transportErrors = ["analytics/getSpendByModel": APIError.rejected("the database is locked")]
+        let s = store(backend)
+        await s.load()
+        await wait { s.spendByModel.failedMessage != nil }
+
+        #expect(s.spendByModel.failedMessage == "Failed to load model spend: the database is locked")
+    }
+
+    /// A same-filter refresh never resets the loaded sections to loading: the data stays on
+    /// screen while the routes run (the web's dataKey staleness, no spinner).
+    @Test func aSameFilterRefreshDoesNotResetTheSectionsToLoading() async throws {
+        let backend = AnalyticsBackend()
+        seedAnswers(backend)
+        let s = store(backend)
+        await s.load()
+
+        backend.delays["analytics/getSummary"] = 400_000_000
+        let refresh = Task { await s.load() }
+        await wait { backend.recorded().count == 20 }
+        #expect(!s.summary.isLoading)
+        #expect(s.summary.value != nil)
+        _ = await refresh.result
     }
 }
