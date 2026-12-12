@@ -583,7 +583,7 @@ function contentPart(part: unknown): BridgedToolOutputPart {
   }
   const base64 = base64Of(part.data);
   if (typeof part.mediaType === "string" && base64 !== undefined) {
-    return { type: "media", mediaType: part.mediaType, data: base64 };
+    return { type: "media", mediaType: part.mediaType, data: base64, attached: false };
   }
   const url = urlOf(part);
   return typeof url === "string"

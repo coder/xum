@@ -30,12 +30,14 @@ export interface BridgedToolCallRequest {
   name: string;
   input: unknown;
   output: BridgedToolOutputFormat;
+  /** False (`--no-attach`): the media the call returns stay out of its bash call's result. */
+  attach: boolean;
 }
 
 export type BridgedToolOutputPart =
   | { type: "text"; text: string }
-  /** Base64 data the CLI saves to a file. */
-  | { type: "media"; mediaType: string; data: string }
+  /** Base64 data the CLI saves to a file; `attached`: it also goes with the bash call's result. */
+  | { type: "media"; mediaType: string; data: string; attached: boolean }
   | { type: "url"; url: string };
 
 export type BridgedToolCallAnswer =

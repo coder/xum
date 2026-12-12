@@ -7,10 +7,15 @@ import { jsonSchema, tool, type Tool } from "ai";
 import { z } from "zod";
 import { DisposableTempDir } from "@/node/services/tempDir";
 import { XUM_TOOL_TOKEN_ENV, XUM_TOOL_URL_ENV } from "@/common/constants/xumToolBridge";
-import type { BridgeCallRecord } from "@/common/types/stream";
+import {
+  MAX_BASH_RESULT_MEDIA_BYTES,
+  MAX_EXTRACTED_TOOL_MEDIA_PARTS_PER_REQUEST,
+} from "@/common/constants/imageAttachments";
+import type { BridgeCallRecord, EndedBridgeCallRecord } from "@/common/types/stream";
 import { MODEL_ONLY_TOOL_NOTIFICATIONS_FIELD } from "@/common/utils/tools/internalToolResultFields";
 import { readBridgeCalls } from "./bridgeCallLog";
 import type { XumCliLaunch } from "./shim";
+import { BashCallResultTake } from "./tokenRegistry";
 import {
   BRIDGE_OPS,
   XumToolBridgeService,
@@ -333,12 +338,12 @@ describe("a bash call's result and its bridged calls", () => {
     );
     expect(ran.code).toBe(0);
 
-    const taken = grant.takeResultCalls();
-    expect(taken.map((call) => [call.toolName, call.result?.ok])).toEqual([
+    const taken = grant.takeResultCalls().map((call) => call.record);
+    expect(taken.map((call) => [call.toolName, call.result.ok])).toEqual([
       ["attach_file", true],
       ["todo_write", true],
     ]);
-    expect(taken[0]?.result?.output).toMatchObject({ value: [{ type: "text" }, attached] });
+    expect(taken[0]?.result.output).toMatchObject({ value: [{ type: "text" }, attached] });
 
     for (const script of ["xum tool new_context", `xum tool attach_file --json '{"path":"a"}'`]) {
       const refused = await shell(script);
@@ -388,7 +393,7 @@ describe("a bash call's result and its bridged calls", () => {
     expect(await answer.text()).toContain(nudge);
 
     const records = [
-      ...grant.takeResultCalls(),
+      ...grant.takeResultCalls().map((call) => call.record),
       ...live,
       ...(await readBridgeCalls(path.join(sessionsDir, "ws-a"))),
     ];
@@ -418,6 +423,38 @@ describe("a bash call's result and its bridged calls", () => {
     expect(grant.takeResultCalls()).toEqual([]);
     release.resolve();
     expect((await call).status).toBe(409);
+  });
+
+  // A loop of image calls must not grow one history row (and every later request) without bound.
+  test("the result takes each call's media while they fit its budget", () => {
+    const record: EndedBridgeCallRecord = {
+      callId: "xumtool-1",
+      messageId: "m1",
+      parentToolCallId: "bash-1",
+      toolName: "fixture_snapshot",
+      input: {},
+      ts: 1,
+      processId: null,
+      work: null,
+      result: { output: null, ui_only: null, ok: true, ts: 2 },
+    };
+    const part = (length: number) => ({
+      type: "media" as const,
+      mediaType: "image/png",
+      data: "A".repeat(length),
+    });
+    const bytes = new BashCallResultTake();
+    const big = part(MAX_BASH_RESULT_MEDIA_BYTES - 10);
+    expect(bytes.add(record, [big, part(11), part(10)])).toEqual([big, part(10)]);
+    expect(bytes.add(record, [part(1)])).toEqual([]);
+    expect(bytes.take().map((call) => call.media.length)).toEqual([2, 0]);
+    expect(bytes.add(record, [part(1)])).toBeUndefined();
+
+    const parts = new BashCallResultTake();
+    const many = Array.from({ length: MAX_EXTRACTED_TOOL_MEDIA_PARTS_PER_REQUEST + 1 }, () =>
+      part(1)
+    );
+    expect(parts.add(record, many)).toHaveLength(MAX_EXTRACTED_TOOL_MEDIA_PARTS_PER_REQUEST);
   });
 });
 

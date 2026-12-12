@@ -58,7 +58,13 @@ const TOOLS = [
   {
     name: "snapshot",
     description: "Returns a 1x1 PNG.",
-    inputSchema: { type: "object", properties: {} },
+    inputSchema: {
+      type: "object",
+      properties: {
+        views: { type: "integer", minimum: 1, maximum: 3, description: "How many PNGs (1)." },
+        fail: { type: "boolean", description: "Answer as an MCP error result with the PNGs." },
+      },
+    },
   },
 ];
 
@@ -66,10 +72,13 @@ function callResult(name: string, args: unknown): Record<string, unknown> {
   if (name === "explode")
     return { isError: true, content: [{ type: "text", text: "explode: it blew up" }] };
   if (name === "snapshot") {
+    const { views = 1, fail = false } = (args ?? {}) as { views?: number; fail?: boolean };
+    const image = { type: "image", data: PNG_1X1, mimeType: "image/png" };
     return {
+      ...(fail ? { isError: true } : {}),
       content: [
-        { type: "text", text: "a snapshot" },
-        { type: "image", data: PNG_1X1, mimeType: "image/png" },
+        { type: "text", text: fail ? "snapshot: the view failed to render" : "a snapshot" },
+        ...Array.from({ length: views }, () => image),
       ],
     };
   }

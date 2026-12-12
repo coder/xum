@@ -23,9 +23,11 @@ import type { Tool } from "ai";
 import { XUM_TOOL_TOKEN_ENV, XUM_TOOL_URL_ENV } from "@/common/constants/xumToolBridge";
 import type {
   BridgeErrorBody,
+  BridgedToolCallAnswer,
   BridgedToolCallRequest,
   BridgedToolSummary,
 } from "@/common/types/xumToolBridge";
+import type { AISDKMediaPart } from "@/common/utils/attachments/toolAttachmentParts";
 import { getErrorMessage } from "@/common/utils/errors";
 import { isPlainObject } from "@/common/utils/isPlainObject";
 import { newBridgeCallId } from "@/common/utils/tools/bridgeCalls";
@@ -33,6 +35,7 @@ import { stripInternalToolResultFields } from "@/common/utils/tools/internalTool
 import { getToolOutputUiOnly, stripToolOutputUiOnly } from "@/common/utils/tools/toolOutputUiOnly";
 import type { EndedBridgeCallRecord } from "@/common/types/stream";
 import { log } from "@/node/services/log";
+import { bridgedCallMedia, type BashResultCall } from "@/node/services/tools/bashResultCalls";
 import {
   BridgeCallLog,
   type BridgeCallKey,
@@ -178,16 +181,37 @@ export const BRIDGE_OPS: Readonly<Record<string, BridgeOp>> = {
         ok: !answer.isError,
       };
       const record: EndedBridgeCallRecord = { ...live, result: { ...ended, ts: Date.now() } };
+      const offered = request.attach === false ? [] : bridgedCallMedia(record);
+      const attached = call.resultTake.add(record, offered);
       // A foreground-only call that ends after bash gave its result had no effect: refused, no row.
-      if (!call.resultTake.add(record)) refuseAfterResult(name);
+      if (attached === undefined) refuseAfterResult(name);
       await sideLog?.end(key, { input: parsed.value, ...ended });
       call.emitLive({ ...record });
-      return answer;
+      return withAttachedMedia(answer, attached ?? []);
     } finally {
       release();
     }
   },
 };
+
+/**
+ * The answer with each media part marked that goes with the bash call's result, so the CLI says so
+ * and the model needs no attach_file call for it. A part the result left out (--no-attach, its
+ * budget, a bash call that already returned) stays a saved file the CLI names.
+ */
+function withAttachedMedia(
+  answer: BridgedToolCallAnswer,
+  attached: readonly AISDKMediaPart[]
+): BridgedToolCallAnswer {
+  if (answer.format === "json" || attached.length === 0) return answer;
+  const data = new Set(attached.map((part) => part.data));
+  return {
+    ...answer,
+    parts: answer.parts.map((part) =>
+      part.type === "media" ? { ...part, attached: data.has(part.data) } : part
+    ),
+  };
+}
 
 /**
  * Calls that act through their bash call's own tool result (an attachment, a context rollover),
@@ -252,7 +276,7 @@ export interface BashCallBridgeGrant {
    * that ended through this call's token so far, in the order they ended. From then on
    * attach_file and new_context through the token are refused.
    */
-  readonly takeResultCalls: () => EndedBridgeCallRecord[];
+  readonly takeResultCalls: () => BashResultCall[];
 }
 
 /** The bridge as one turn attempt's bash tool sees it. */

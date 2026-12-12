@@ -388,11 +388,16 @@ describe("xum tool", () => {
   test("media parts are saved to files and their paths printed; --output json prints what the model sees", async () => {
     const run = await xum(["fixture_snapshot"]);
     expect(run.code).toBe(0);
-    const saved = /\[image\/png saved to (.+)\]/.exec(run.stdout)?.[1];
+    const saved = /\[image\/png saved to (\S+)/.exec(run.stdout)?.[1];
     expect(run.stdout.startsWith("a snapshot\n")).toBe(true);
     expect(saved).toBeDefined();
     const bytes = await fs.readFile(saved ?? "");
     expect(bytes.subarray(1, 4).toString()).toBe("PNG");
+    // This call's bash call is still in the foreground, so the image also goes with its result.
+    expect(run.stdout).toContain("attached to this bash call's result");
+    const kept = await xum(["fixture_snapshot", "--no-attach"]);
+    expect(kept.code).toBe(0);
+    expect(kept.stdout).toMatch(/^a snapshot\n\[image\/png saved to \S+\]\n$/);
 
     // The model gets the content parts; structuredContent is for an MCP App's view.
     const json = await xum(["fixture_search", "--query", "q", "--output", "json"]);

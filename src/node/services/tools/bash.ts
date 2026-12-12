@@ -21,7 +21,7 @@ import { shellQuote } from "@/common/utils/shell";
 import { MAX_TIMER_DELAY_MS } from "@/constants/timers";
 import { EXIT_CODE_ABORTED, EXIT_CODE_TIMEOUT } from "@/common/constants/exitCodes";
 
-import type { BashOutputEvent, EndedBridgeCallRecord } from "@/common/types/stream";
+import type { BashOutputEvent } from "@/common/types/stream";
 import type { ProjectRef } from "@/common/types/workspace";
 import type { BashToolArgs, BashToolResult } from "@/common/types/tools";
 import { bashForegroundDeadlineSecs, bashStartsInBackground } from "@/common/utils/tools/bashInput";
@@ -62,7 +62,7 @@ import {
 } from "./bashSandbox";
 import { skillFileBashHint } from "./skillFileHint";
 import { BashOutputRecord, bashOutputDir, safeOutputText, saveBashOutputLog } from "./bashOutput";
-import { withResultCalls } from "./bashResultCalls";
+import { withResultCalls, type BashResultCall } from "./bashResultCalls";
 import { BashCallWork } from "./bashCallWork";
 import type { BackgroundProcessMonitorConfig } from "@/node/services/backgroundProcessManager";
 
@@ -1372,7 +1372,7 @@ interface BashBridgeExec {
   /** The call's command now runs as this background process (banner Terminate revokes it). */
   bindProcess: (processId: string) => void;
   /** The bridged calls the call's result takes (BashCallBridgeGrant.takeResultCalls). */
-  takeResultCalls: () => EndedBridgeCallRecord[];
+  takeResultCalls: () => BashResultCall[];
 }
 
 const NO_BASH_BRIDGE: BashBridgeExec = {

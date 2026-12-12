@@ -2,31 +2,35 @@
  * What a bash-only bash call's own tool result carries of the `xum tool` calls that ended while it
  * ran in the foreground (bash-only experiment). Everything else about a bridged call stays in the
  * side log, so a turn's provider request is the same bytes live and rebuilt from history:
- * - `attachments`: the media its attach_file calls prepared. The step's media extraction moves
- *   them into a user message after the tool result, live and on rebuild, as for a flat
- *   attach_file; the model sees a placeholder in the result.
+ * - `attachments`: the media its calls returned (an attach_file's prepared file, an MCP tool's
+ *   image), less a `--no-attach` call's and what the result's budget left out (BashResultCall).
+ *   The step's media extraction moves them into a user message after the tool result, live and on
+ *   rebuild, as for a flat call's media; the model sees a placeholder in the result.
  * - `ui_only.new_context`: its new_context call asked for a new window, which starts once the
  *   step settles (StreamManager.settleStepBudget). ui_only never reaches a request.
  */
 import type { EndedBridgeCallRecord } from "@/common/types/stream";
 import type {
-  AttachFileToolResult,
   BashToolResult,
   NewContextUiOnlyPayload,
   ToolOutputUiOnly,
 } from "@/common/types/tools";
+import { isMediaPart, type AISDKMediaPart } from "@/common/utils/attachments/toolAttachmentParts";
+import { isToolContentResult } from "@/common/utils/tools/toolContentResult";
 
-type AttachFileContent = Extract<AttachFileToolResult, { type: "content" }>;
-type MediaPart = Extract<AttachFileContent["value"][1], { type: "media" }>;
+/** A bridged call that its bash call's result takes, with the media that go with that result. */
+export interface BashResultCall {
+  readonly record: EndedBridgeCallRecord;
+  readonly media: readonly AISDKMediaPart[];
+}
 
 /**
- * The media a successful attach_file call prepared. A call that ended without an error answered
- * with its content: a label, then the media (or, for a file only the user sees, no media).
+ * The media a bridged call returned, as flat mode finds them in its tool result: the media parts
+ * of a content result. A file attach_file shows the user only is no media.
  */
-function attachedMedia(call: EndedBridgeCallRecord): MediaPart[] {
-  if (call.toolName !== "attach_file" || !call.result.ok) return [];
-  const prepared = (call.result.output as AttachFileContent).value[1];
-  return prepared.type === "media" ? [prepared] : [];
+export function bridgedCallMedia(call: EndedBridgeCallRecord): AISDKMediaPart[] {
+  const output = call.result.output;
+  return isToolContentResult(output) ? output.value.filter(isMediaPart) : [];
 }
 
 function requestsNewContext(call: EndedBridgeCallRecord): boolean {
@@ -38,10 +42,10 @@ const NEW_CONTEXT_REQUESTED: NewContextUiOnlyPayload = { requested: true };
 /** `result` with what the calls it took carry. */
 export function withResultCalls(
   result: BashToolResult,
-  calls: readonly EndedBridgeCallRecord[]
+  calls: readonly BashResultCall[]
 ): BashToolResult {
-  const attachments = calls.flatMap(attachedMedia);
-  const newContext = calls.some(requestsNewContext);
+  const attachments = calls.flatMap((call) => call.media);
+  const newContext = calls.some((call) => requestsNewContext(call.record));
   // Neither field is in the bash result schema, which PTC turns into the types its code sees.
   const uiOnly: ToolOutputUiOnly = { ...result.ui_only, new_context: NEW_CONTEXT_REQUESTED };
   return {

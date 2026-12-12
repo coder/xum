@@ -20,6 +20,11 @@ export const MAX_IMAGE_DIMENSION = 2000;
 // rejection threshold.
 export const MAX_EXTRACTED_TOOL_MEDIA_PARTS_PER_REQUEST = 64;
 
+// Bytes of media one bash-only bash call's result takes from its `xum tool` calls. The result
+// keeps them in the chat history and every later request repeats them, so a loop of image calls
+// must not grow one history row without bound; Anthropic refuses a request over 32 MB anyway.
+export const MAX_BASH_RESULT_MEDIA_BYTES = 32 * 1024 * 1024;
+
 // Tool media evicted past the request cap goes in whole blocks of this many
 // items, oldest first. Each eviction changes the earliest image in the request
 // and so rewrites the provider's prompt-cache prefix; evicting a block at once

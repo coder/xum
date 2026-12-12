@@ -74,6 +74,8 @@ import { XumToolBridgeService } from "@/node/services/xumToolBridge/xumToolBridg
 export const MCP_TOOL = "fixture_match";
 /** Its tool that always answers with an MCP error result. */
 export const MCP_FAILING_TOOL = "fixture_explode";
+/** Its tool whose result carries 1x1 PNGs: one, two (`views`), or in an MCP error (`fail`). */
+export const MCP_MEDIA_TOOL = "fixture_snapshot";
 
 // ---------------------------------------------------------------------------------------------
 // The plan: what the model does, turn by turn. Flat and bash-only read the same plan.
@@ -93,15 +95,21 @@ export const SESSION_TOOLS = [
   "task",
   MCP_TOOL,
   MCP_FAILING_TOOL,
+  MCP_MEDIA_TOOL,
 ] as const;
 export type SessionTool = (typeof SESSION_TOOLS)[number];
 
 /**
- * Calls that act through their bash call's own result (bashResultCalls.ts): the bridge refuses
- * them once that result went to the model (FOREGROUND_ONLY_TOOLS), so a plan makes them only
- * from a foreground step.
+ * Calls that act through their bash call's own result (bashResultCalls.ts), so a plan makes them
+ * only from a foreground step: the bridge refuses attach_file and new_context once that result
+ * went to the model (FOREGROUND_ONLY_TOOLS), and a later call's media stay in the file the CLI
+ * saves.
  */
-export const FOREGROUND_ONLY: ReadonlySet<SessionTool> = new Set(["attach_file", "new_context"]);
+export const FOREGROUND_ONLY: ReadonlySet<SessionTool> = new Set([
+  "attach_file",
+  "new_context",
+  MCP_MEDIA_TOOL,
+]);
 
 /** One tool call of the session, numbered across the whole session. */
 export interface PlannedCall {
@@ -516,15 +524,25 @@ function scriptedAnthropic(
   })(MODEL_ID);
 }
 
-/** The media parts of one request's prompt, as `mediaType:filename:length`. */
+/**
+ * The media parts of one request's prompt, as `mediaType:filename:length`, wherever the request
+ * carries them: a message's file parts (where the step's media extraction puts attach_file's media
+ * and a bash result's attachments) and the media a tool result keeps inline (flat mode's MCP
+ * image, as mcpToModelOutput converts it, live and on rebuild).
+ */
 function promptMedia(prompt: LanguageModelV3Prompt): string[] {
   const media: string[] = [];
+  const add = (mediaType: string, filename: string | undefined, data: unknown) =>
+    media.push(
+      `${mediaType}:${filename ?? ""}:${(typeof data === "string" ? data : String(data)).length}`
+    );
   for (const message of prompt) {
     if (typeof message.content === "string") continue;
     for (const part of message.content) {
-      if (part.type === "file") {
-        const data = typeof part.data === "string" ? part.data : String(part.data);
-        media.push(`${part.mediaType}:${part.filename ?? ""}:${data.length}`);
+      if (part.type === "file") add(part.mediaType, part.filename, part.data);
+      if (part.type !== "tool-result" || part.output.type !== "content") continue;
+      for (const item of part.output.value) {
+        if (item.type === "file-data") add(item.mediaType, item.filename, item.data);
       }
     }
   }
@@ -1178,8 +1196,8 @@ async function readConsumers(
 /**
  * Each assistant message's stored media groups (ConsumerState.storedMedia), as
  * `mediaType:name:length`: a group per step that stores media for the next request. Flat: the
- * media of the attach_file results after the step's bash call; bash-only: a bash result's
- * attachments, a group wherever the result has the field.
+ * media of the results after the step's bash call (attach_file's and an MCP tool's); bash-only: a
+ * bash result's attachments, a group wherever the result has the field.
  */
 function storedMediaOf(messages: readonly MuxMessage[]): string[][][] {
   const describe = (entry: unknown) => {
@@ -1203,7 +1221,7 @@ function storedMediaOf(messages: readonly MuxMessage[]): string[][][] {
         if (Array.isArray(output?.attachments)) {
           groups.push((output.attachments as unknown[]).map(describe));
         }
-      } else if (part.toolName === "attach_file" && Array.isArray(output?.value)) {
+      } else if (Array.isArray(output?.value)) {
         flatGroup.push(
           ...(output.value as unknown[])
             .filter((entry) => (entry as { type?: unknown } | null)?.type === "media")

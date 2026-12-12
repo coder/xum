@@ -30,7 +30,7 @@ import {
 const USAGE = `Usage:
   xum tool list                List the tools this bash call can call
   xum tool <name> --help       Show a tool's flags
-  xum tool <name> [flags] [--json <object|-|@file>] [--output json]
+  xum tool <name> [flags] [--json <object|-|@file>] [--output json] [--no-attach]
   xum tool whoami              Print the workspace and the bash tool call this command runs for
 
 Calls the Xum tools of the bash call this command runs in.
@@ -161,13 +161,13 @@ async function readInput(
   description: BridgedToolDescription,
   args: readonly string[],
   io: ToolCliIo
-): Promise<{ help: true } | Pick<BridgedToolCallRequest, "input" | "output">> {
+): Promise<{ help: true } | Omit<BridgedToolCallRequest, "name">> {
   try {
     const parsed = parseToolArgs(description, args);
     if (parsed.help) return { help: true };
     const json =
       parsed.json !== undefined ? parseJsonObject(await readJsonSource(parsed.json, io)) : {};
-    return { input: { ...json, ...parsed.flags }, output: parsed.output };
+    return { input: { ...json, ...parsed.flags }, output: parsed.output, attach: parsed.attach };
   } catch (error) {
     if (!(error instanceof ToolArgsError)) throw error;
     throw new CliExit(
@@ -200,7 +200,11 @@ async function outputText(
     mediaDir ??= await fs.mkdtemp(path.join(env.XUM_SCRATCH_DIR ?? os.tmpdir(), "xum-tool-"));
     const file = path.join(mediaDir, `${lines.length + 1}.${mediaExtension(part.mediaType)}`);
     await fs.writeFile(file, Buffer.from(part.data, "base64"));
-    lines.push(`[${part.mediaType} saved to ${file}]`);
+    lines.push(
+      part.attached
+        ? `[${part.mediaType} saved to ${file} and attached to this bash call's result]`
+        : `[${part.mediaType} saved to ${file}]`
+    );
   }
   const text = lines.join("\n");
   return text === "" || text.endsWith("\n") ? text : `${text}\n`;

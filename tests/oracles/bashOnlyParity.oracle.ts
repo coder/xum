@@ -52,8 +52,14 @@
  * notifications) are in-memory fakes, the same in both runs. Inputs the bridge refuses before it
  * runs a tool (a schema error) are outside the domain: bash-only answers them on the bash call's
  * stderr, flat mode as the call's error. attach_file and new_context run only from a foreground
- * step, as the bridge refuses them once their bash call returned. Interactive goal continuations
- * differ on purpose (design 13: a bash-only one waits for the user) and are not generated.
+ * step, as the bridge refuses them once their bash call returned. So does an MCP call whose result
+ * carries media: its media go with its bash call's result, which a call made after that result
+ * went to the model cannot join, so they stay in the file the CLI saves. A request's media are
+ * compared wherever it carries them (flat mode keeps an MCP image inside its own call's result,
+ * bash-only sends it after the bash call's result) by type, name and size; the fixture's image and
+ * attach_file's have the same three, so their order within one request is not observed.
+ * Interactive goal continuations differ on purpose (design 13: a bash-only one waits for the user)
+ * and are not generated.
  */
 
 import fc from "fast-check";
@@ -202,6 +208,9 @@ function inputOf(tool: SessionTool, ordinal: number, variant: number): Record<st
       return { pattern: `p${variant}` };
     case "fixture_explode":
       return {};
+    case "fixture_snapshot":
+      // One image, two (a result's media past its first part), or an MCP error that carries one.
+      return [{}, { views: 2 }, { fail: true }][variant];
   }
 }
 
@@ -272,6 +281,9 @@ const STATES = [
   "a notification through the bridge",
   "an MCP call through the bridge",
   "a failed MCP call through the bridge",
+  "an MCP image the next request carries",
+  "an MCP result with two images",
+  "a failed MCP call that carries an image",
   "a new context requested through the bridge",
 ] as const;
 type ParityState = (typeof STATES)[number];
@@ -340,10 +352,22 @@ function reached(plan: SessionPlan, trace: readonly Observation[]): ParityState[
     ["a notification through the bridge", (seen?.notifications.length ?? 0) > 0],
     ["an MCP call through the bridge", madeTool(plan, "fixture_match")],
     ["a failed MCP call through the bridge", madeTool(plan, "fixture_explode")],
+    [
+      "an MCP image the next request carries",
+      madeTool(plan, "fixture_snapshot") &&
+        seen?.requestMedia.some((media) => media.some((part) => part.startsWith("image/png::"))) ===
+          true,
+    ],
+    ["an MCP result with two images", snapshotWith(plan, "views")],
+    ["a failed MCP call that carries an image", snapshotWith(plan, "fail")],
     ["a new context requested through the bridge", madeTool(plan, "new_context")],
   ];
   return states.filter(([, entered]) => entered).map(([state]) => state);
 }
+
+/** The plan takes a snapshot with this input field (inputOf: `views` 2, `fail` true). */
+const snapshotWith = (plan: SessionPlan, field: "views" | "fail") =>
+  callsOf(plan).some((call) => call.tool === "fixture_snapshot" && call.input[field] !== undefined);
 
 // Constructed histories: each enters several states, so each costs one session pair.
 const call = (tool: SessionTool, variant = 0): CallHistory => ({
@@ -365,6 +389,9 @@ const CONSTRUCTED: readonly {
       "a call from a background bash call after it returned",
       "an answered bridged question",
       "a skill read through the bridge",
+      "an MCP image the next request carries",
+      "an MCP result with two images",
+      "a failed MCP call that carries an image",
     ],
     build: () => ({
       headless: false,
@@ -378,7 +405,12 @@ const CONSTRUCTED: readonly {
             step(1, call("todo_write", 1)),
           ],
         },
-        { trigger: 1, steps: [] },
+        // The answer turn takes two snapshots, one with two images and one that fails with an
+        // image: every image goes with the foreground bash call's result.
+        {
+          trigger: 1,
+          steps: [step(0, call("fixture_snapshot", 1), call("fixture_snapshot", 2))],
+        },
       ],
     }),
   },
@@ -524,6 +556,7 @@ oracleProperty({
     "src/common/utils/tools/bridgeCalls.ts#bridgeCallsByBashCall",
     "src/common/utils/tools/bridgeCalls.ts#bashResultRequestsNewContext",
     "src/node/services/tools/bashResultCalls.ts#withResultCalls",
+    "src/node/services/tools/bashResultCalls.ts#bridgedCallMedia",
     "src/node/services/xumToolBridge/bridgeCallLive.ts#bridgeCallLiveEvent",
     "src/node/services/tools/session_history.ts#withBridgedCalls",
     "src/browser/utils/messages/openAskUserQuestions.ts#bridgedQuestionRows",
@@ -537,7 +570,7 @@ oracleProperty({
       "For every scripted or generated session, each consumer derives the same state from the bash-only run as from the flat-mode run of the same tool calls.",
     authority: `${DECISION}. ${DESIGN}.`,
     limits:
-      "Compared after each turn (live aggregator), after a reconnect, after a reload, and on the older page after a compaction. The task, goal and notification services are in-memory fakes; inputs the bridge refuses before a tool runs and interactive goal continuations are not generated; attach_file and new_context run from foreground steps only.",
+      "Compared after each turn (live aggregator), after a reconnect, after a reload, and on the older page after a compaction. The task, goal and notification services are in-memory fakes; inputs the bridge refuses before a tool runs and interactive goal continuations are not generated; attach_file, new_context and the MCP image tool run from foreground steps only.",
   },
   histories: {
     arbitrary: historyArb,
@@ -665,6 +698,7 @@ const WIRE_STATES = [
   "a rebuild after a turn with bridged calls",
   "a rebuild after a bridged call from a background bash call",
   "a rebuild after a bridged attachment",
+  "a rebuild after a bridged MCP image",
   "a rebuild after a bridged new_context",
 ] as const;
 type WireState = (typeof WIRE_STATES)[number];
@@ -681,6 +715,7 @@ function wireReached(plan: SessionPlan): WireState[] {
       ),
     ],
     ["a rebuild after a bridged attachment", calls.some((call) => call.tool === "attach_file")],
+    ["a rebuild after a bridged MCP image", calls.some((call) => call.tool === "fixture_snapshot")],
     ["a rebuild after a bridged new_context", calls.some((call) => call.tool === "new_context")],
   ];
   return states.filter(([, entered]) => entered).map(([state]) => state);
@@ -694,7 +729,10 @@ const constructedNamed = (name: string) => {
 
 oracleProperty({
   id: "bash-only-parity-rebuilt-bytes",
-  owns: ["src/node/services/tools/bashResultCalls.ts#withResultCalls"],
+  owns: [
+    "src/node/services/tools/bashResultCalls.ts#withResultCalls",
+    "src/node/services/tools/bashResultCalls.ts#bridgedCallMedia",
+  ],
   law: {
     statement:
       "For every bash-only turn with bridge calls, the live provider request bytes equal the rebuilt ones.",
@@ -715,6 +753,7 @@ oracleProperty({
         enters: [
           "a rebuild after a turn with bridged calls",
           "a rebuild after a bridged call from a background bash call",
+          "a rebuild after a bridged MCP image",
         ],
         build: constructedNamed("a background todo_write after its bash call returned"),
       },
