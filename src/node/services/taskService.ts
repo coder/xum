@@ -3560,7 +3560,7 @@ function buildOwnProcessHoldExpiredPrompt(processes: readonly RunningExitWakePro
     ].join("\n")
   );
   return (
-    `${BACKGROUND_WORK_WAKE_OPENINGS.ownProcessHoldExpired}${BASH_ONLY_REPORT_HOLD_MS / 60_000} minutes for these background processes, which still run:\n\n` +
+    `${BACKGROUND_WORK_WAKE_OPENINGS.ownProcessHoldEnded} It waited ${BASH_ONLY_REPORT_HOLD_MS / 60_000} minutes for these, which still run:\n\n` +
     `${listed.join("\n\n---\n\n")}\n\n` +
     "Xum no longer holds your report for them: your parent gets the final message of this turn as your report. " +
     "If you still need a result, wait for it in the foreground: run `while kill -0 -- -<process ID> 2>/dev/null; do sleep 5; done` with an async_after_ms longer than it runs. " +

@@ -63,6 +63,13 @@ export interface BashMonitorExitWake {
   logPath: string;
 }
 
+/** An exit wake Xum ended undelivered as its owner reported: its process exited on its own. */
+export interface RetiredExitWake {
+  processId: string;
+  logPath: string;
+  exitCode: number;
+}
+
 export interface BashMonitorProcessSnapshot {
   processId: string;
   taskId: string;

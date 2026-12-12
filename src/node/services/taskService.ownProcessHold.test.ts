@@ -4,12 +4,19 @@
 // the hold no longer holds the report, so a server the child leaves running cannot keep the
 // parent waiting.
 import { afterEach, beforeEach, describe, expect, mock, test } from "bun:test";
+import * as fsPromises from "fs/promises";
+import * as os from "os";
 import * as path from "path";
 import { BASH_ONLY_REPORT_HOLD_MS } from "@/common/constants/toolLimits";
-import { Ok } from "@/common/types/result";
+import { Err, Ok } from "@/common/types/result";
 import { BACKGROUND_WORK_WAKE_OPENINGS } from "@/common/utils/machineTurnPrompts";
 import { parseSubagentReportEnvelope } from "@/common/utils/subagentReportEnvelope";
-import type { RunningExitWakeProcess } from "@/node/services/backgroundProcessManager";
+import { LocalRuntime } from "@/node/runtime/LocalRuntime";
+import {
+  BackgroundProcessManager,
+  type RunningExitWakeProcess,
+} from "@/node/services/backgroundProcessManager";
+import type { RetiredExitWake } from "@/node/services/bashMonitorWakeReconciler";
 import type { HistoryService } from "@/node/services/historyService";
 import type { TaskService } from "@/node/services/taskService";
 import {
@@ -42,11 +49,20 @@ afterEach(async () => {
   await removeTaskServiceTestRoot(rootDir);
 });
 
-function job(startTimeMs: number): RunningExitWakeProcess {
-  return { processId: "Run tests", pid: 4242, logPath: "/tmp/run-tests/output.log", startTimeMs };
+function job(startTimeMs: number, processId = "Run tests"): RunningExitWakeProcess {
+  return { processId, pid: 4242, logPath: `/tmp/${processId}/output.log`, startTimeMs };
 }
 
-async function setUp() {
+/**
+ * `listing` stands in for the child's running exit-wake processes (default: `running`), and
+ * `retired` for the exit wakes Xum ends as the child reports.
+ */
+async function setUp(
+  options: {
+    listing?: (workspaceId: string) => RunningExitWakeProcess[];
+    retired?: RetiredExitWake[];
+  } = {}
+) {
   const config = await createTestConfig(rootDir);
   const projectPath = path.join(rootDir, "repo");
   await saveWorkspaces(
@@ -66,7 +82,12 @@ async function setUp() {
     testTaskSettings()
   );
   const running: RunningExitWakeProcess[] = [];
+  // WorkspaceService refuses every send to a workspace that is being archived or is archived.
+  let archived = false;
   const sendMessage = mock(async (...args: Parameters<WorkspaceHost["sendMessage"]>) => {
+    if (archived && args[0] === CHILD) {
+      return Err({ type: "unknown" as const, raw: "Workspace is archived." });
+    }
     await args[3]?.onAccepted?.();
     return Ok(undefined);
   });
@@ -74,16 +95,45 @@ async function setUp() {
   const statusAtRetire: Array<string | undefined> = [];
   const { workspaceService } = createWorkspaceServiceMocks({
     sendMessage,
-    listRunningExitWakeProcesses: mock((workspaceId: string) =>
-      workspaceId === CHILD ? [...running] : []
+    listRunningExitWakeProcesses: mock(
+      options.listing ?? ((workspaceId: string) => (workspaceId === CHILD ? [...running] : []))
     ),
     retireSettledExitWakes: mock((workspaceId: string) => {
-      if (workspaceId === CHILD)
-        statusAtRetire.push(findWorkspaceInConfig(config, CHILD)?.taskStatus);
+      if (workspaceId !== CHILD) return [];
+      statusAtRetire.push(findWorkspaceInConfig(config, CHILD)?.taskStatus);
+      return options.retired ?? [];
     }),
   });
   const { historyService, taskService } = createTaskServiceHarness(config, { workspaceService });
-  return { config, historyService, running, sendMessage, statusAtRetire, taskService };
+  // The turns Xum starts in the held child once its processes no longer hold its report.
+  const resumes = () =>
+    sendMessage.mock.calls.filter(
+      ([workspaceId, content]) =>
+        workspaceId === CHILD &&
+        content.startsWith(BACKGROUND_WORK_WAKE_OPENINGS.ownProcessHoldEnded)
+    );
+  return {
+    config,
+    historyService,
+    running,
+    sendMessage,
+    resumes,
+    statusAtRetire,
+    taskService,
+    status: () => findWorkspaceInConfig(config, CHILD)?.taskStatus,
+    setArchived: async (value: boolean) => {
+      archived = value;
+      await config.editConfig((cfg) => {
+        for (const project of cfg.projects.values()) {
+          const child = project.workspaces.find((workspace) => workspace.id === CHILD);
+          if (child == null) continue;
+          if (value) child.archivedAt = new Date().toISOString();
+          else child.unarchivedAt = new Date(Date.now() + 1).toISOString();
+        }
+        return cfg;
+      });
+    },
+  };
 }
 
 async function endChildTurn(taskService: TaskService, messageId: string, text: string) {
@@ -138,21 +188,15 @@ describe("TaskService: a sub-agent's own background processes hold its report", 
   });
 
   test("past the hold, Xum resumes the held child naming its job, and that turn reports", async () => {
-    const { config, historyService, running, sendMessage, taskService } = await setUp();
+    const { config, historyService, running, resumes, taskService } = await setUp();
     running.push(job(Date.now() - BASH_ONLY_REPORT_HOLD_MS + 300));
 
     await endChildTurn(taskService, "child-serving", "The server is up; waiting on it.");
     expect(findWorkspaceInConfig(config, CHILD)?.taskStatus).toBe("running");
 
-    const resumed = () =>
-      sendMessage.mock.calls.filter(
-        ([workspaceId, content]) =>
-          workspaceId === CHILD &&
-          content.startsWith(BACKGROUND_WORK_WAKE_OPENINGS.ownProcessHoldExpired)
-      );
-    await waitForCondition(() => resumed().length > 0, { timeoutMs: 5_000 });
-    expect(resumed()).toHaveLength(1);
-    expect(resumed()[0][1]).toContain("/tmp/run-tests/output.log");
+    await waitForCondition(() => resumes().length > 0, { timeoutMs: 5_000 });
+    expect(resumes()).toHaveLength(1);
+    expect(resumes()[0][1]).toContain("/tmp/Run tests/output.log");
 
     // The job still runs, and it no longer holds the report.
     await endChildTurn(taskService, "child-final", "Served the site; the title is Quokka.");
@@ -172,4 +216,179 @@ describe("TaskService: a sub-agent's own background processes hold its report", 
     expect(statusAtRetire).toHaveLength(1);
     expect(statusAtRetire[0]).not.toBe("reported");
   });
+});
+
+// Only an exit of the job's own sends a wake. WorkspaceService tells TaskService of every other
+// end (noteExitWakeEndedWithoutWake), and the hold's timer checks the processes instead of
+// counting on a wake.
+describe("TaskService: a held child resumes however its job ends", () => {
+  test("past the hold, a held child whose job ended without a wake is resumed", async () => {
+    const { historyService, running, resumes, status, taskService } = await setUp();
+    running.push(job(Date.now() - BASH_ONLY_REPORT_HOLD_MS + 300));
+    await endChildTurn(taskService, "child-waiting", "Tests are running; waiting for them.");
+
+    // Gone, and no wake and no note came: the timer alone must not leave the child waiting.
+    running.length = 0;
+    await waitForCondition(() => resumes().length > 0, { timeoutMs: 5_000 });
+    expect(resumes()).toHaveLength(1);
+    expect(resumes()[0][1]).toContain("/tmp/Run tests/output.log");
+
+    await endChildTurn(taskService, "child-final", "The tests were stopped before they finished.");
+    expect(status()).toBe("reported");
+    expect(await reportsInParent(historyService)).toEqual([
+      "The tests were stopped before they finished.",
+    ]);
+  });
+
+  test("a held child resumes once its last job ends without a wake, naming every job that ended", async () => {
+    const { running, resumes, status, taskService } = await setUp();
+    running.push(job(Date.now(), "lint"), job(Date.now(), "test"));
+    await endChildTurn(taskService, "child-waiting", "Lint and tests are running.");
+
+    // One ended without a wake; the other still holds the report.
+    running.splice(0, 1);
+    taskService.noteExitWakeEndedWithoutWake(CHILD);
+    await flushTerminalAttentionDrains(taskService);
+    expect(resumes()).toHaveLength(0);
+    expect(status()).toBe("running");
+
+    running.length = 0;
+    taskService.noteExitWakeEndedWithoutWake(CHILD);
+    await waitForCondition(() => resumes().length > 0, { timeoutMs: 5_000 });
+    expect(resumes()).toHaveLength(1);
+    expect(resumes()[0][1]).toContain("/tmp/lint/output.log");
+    expect(resumes()[0][1]).toContain("/tmp/test/output.log");
+  });
+
+  // An interrupt pauses a running child; a later end of its job must not start it again.
+  test("a Stop of a held child ends its hold: neither a job end nor the timer resumes it", async () => {
+    const { running, resumes, taskService } = await setUp();
+    running.push(job(Date.now() - BASH_ONLY_REPORT_HOLD_MS + 300));
+    await endChildTurn(taskService, "child-waiting", "Tests are running; waiting for them.");
+
+    // As WorkspaceService.interruptStream does first; the Stop then ends the job's exit wake.
+    taskService.markParentWorkspaceInterrupted(CHILD);
+    running.length = 0;
+    taskService.noteExitWakeEndedWithoutWake(CHILD);
+    await new Promise((resolve) => setTimeout(resolve, 800));
+    expect(resumes()).toHaveLength(0);
+  });
+
+  test("a report names the jobs that exited during its turn, whose wakes Xum ends", async () => {
+    const { historyService, taskService } = await setUp({
+      retired: [{ processId: "build", logPath: "/tmp/build/output.log", exitCode: 2 }],
+    });
+
+    await endChildTurn(taskService, "child-final", "The build is running; waiting for it.");
+
+    const [report] = await reportsInParent(historyService);
+    expect(report.startsWith("The build is running; waiting for it.")).toBe(true);
+    expect(report).toContain("/tmp/build/output.log");
+    expect(report).toContain("code 2");
+  });
+});
+
+// The same ends driven through a real BackgroundProcessManager: the listing is what Xum sees of a
+// real job once it is gone.
+describe("TaskService: a held child whose real job ends without a wake", () => {
+  async function withRealJob(
+    run: (
+      ctx: Awaited<ReturnType<typeof setUp>>,
+      manager: BackgroundProcessManager,
+      spawned: { processId: string; pid: number; outputDir: string }
+    ) => Promise<void>,
+    /** Moves the job's start back by this much, so the hold ends that much sooner. */
+    startedEarlierMs = 0
+  ): Promise<void> {
+    const managerRoot = await fsPromises.mkdtemp(path.join(os.tmpdir(), "own-process-hold-"));
+    const manager = new BackgroundProcessManager(managerRoot);
+    try {
+      const ctx = await setUp({
+        listing: (workspaceId) =>
+          manager
+            .listRunningExitWakeProcesses(workspaceId)
+            .map((listed) => ({ ...listed, startTimeMs: listed.startTimeMs - startedEarlierMs })),
+      });
+      const spawned = await manager.spawn(new LocalRuntime(process.cwd()), CHILD, "sleep 30", {
+        cwd: process.cwd(),
+        displayName: "server",
+        exitWake: true,
+      });
+      if (!spawned.success) throw new Error(spawned.error);
+      await endChildTurn(ctx.taskService, "child-waiting", "The server is up; waiting on it.");
+      expect(ctx.status()).toBe("running");
+      await run(ctx, manager, spawned);
+    } finally {
+      await manager.cleanup(CHILD);
+      await fsPromises.rm(managerRoot, { recursive: true, force: true });
+    }
+  }
+
+  test.each(["a Xum Terminate", "a SIGTERM of its process group"] as const)(
+    "ended by %s, it resumes at once naming the job's log, and that turn reports",
+    async (ending) => {
+      await withRealJob(async (ctx, manager, spawned) => {
+        if (ending === "a Xum Terminate") {
+          await manager.terminate(spawned.processId, { monitorDisposition: "discard" });
+        } else {
+          process.kill(-spawned.pid, "SIGTERM");
+        }
+        await waitForCondition(() => manager.listRunningExitWakeProcesses(CHILD).length === 0, {
+          timeoutMs: 10_000,
+        });
+        // As WorkspaceService does for an exit wake that ends without waking its owner.
+        ctx.taskService.noteExitWakeEndedWithoutWake(CHILD);
+
+        await waitForCondition(() => ctx.resumes().length > 0, { timeoutMs: 5_000 });
+        expect(ctx.resumes()).toHaveLength(1);
+        expect(ctx.resumes()[0][1]).toContain(`${spawned.outputDir}/output.log`);
+
+        await endChildTurn(ctx.taskService, "child-final", "The server was stopped.");
+        expect(ctx.status()).toBe("reported");
+        expect(await reportsInParent(ctx.historyService)).toEqual(["The server was stopped."]);
+      });
+    },
+    20_000
+  );
+
+  // A SIGKILL of the whole group also kills the wrapper that records the exit, so Xum still
+  // lists the job as running: only the hold's own end bounds the wait.
+  test("a SIGKILL of its process group resumes it when the hold ends", async () => {
+    await withRealJob(async (ctx, _manager, spawned) => {
+      process.kill(-spawned.pid, "SIGKILL");
+
+      await waitForCondition(() => ctx.resumes().length > 0, { timeoutMs: 10_000 });
+      expect(ctx.resumes()).toHaveLength(1);
+      expect(ctx.resumes()[0][1]).toContain(`${spawned.outputDir}/output.log`);
+
+      await endChildTurn(ctx.taskService, "child-final", "The server died.");
+      expect(ctx.status()).toBe("reported");
+      expect(await reportsInParent(ctx.historyService)).toEqual(["The server died."]);
+    }, BASH_ONLY_REPORT_HOLD_MS - 1_500);
+  }, 20_000);
+
+  // Archive stops the child's processes, then refuses every send to it until it is unarchived.
+  test("an archive that ends its job resumes it when it is unarchived, and that turn reports", async () => {
+    await withRealJob(async (ctx, manager, spawned) => {
+      await ctx.setArchived(true);
+      await manager.cleanup(CHILD);
+      ctx.taskService.noteExitWakeEndedWithoutWake(CHILD);
+      await waitForCondition(
+        () => ctx.sendMessage.mock.calls.some(([workspaceId]) => workspaceId === CHILD),
+        { timeoutMs: 5_000 }
+      );
+      expect(ctx.status()).toBe("running");
+
+      await ctx.setArchived(false);
+      await ctx.taskService.noteWorkspaceUnarchived(CHILD);
+      await waitForCondition(() => ctx.resumes().length > 1, { timeoutMs: 5_000 });
+      expect(ctx.resumes()[1][1]).toContain(`${spawned.outputDir}/output.log`);
+
+      await endChildTurn(ctx.taskService, "child-final", "The server was stopped by the archive.");
+      expect(ctx.status()).toBe("reported");
+      expect(await reportsInParent(ctx.historyService)).toEqual([
+        "The server was stopped by the archive.",
+      ]);
+    });
+  }, 20_000);
 });

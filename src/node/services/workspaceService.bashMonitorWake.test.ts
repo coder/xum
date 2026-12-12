@@ -433,6 +433,50 @@ describe("WorkspaceService bash monitor wake reconciler wiring", () => {
       }
     );
 
+    // A sub-agent can hold its report for this wake (TaskService.holdForOwnProcesses), so Xum
+    // must hear of every end that sends none.
+    test.each(["a Xum terminate", "a SIGTERM of its process group", "an exit of its own"] as const)(
+      "%s tells the task integration only when no wake follows",
+      async (ending) => {
+        await withRealManager(async (h, manager) => {
+          const noted: string[] = [];
+          h.service.setAgentTaskIntegration(
+            makeAgentTaskIntegrationFake({
+              noteExitWakeEndedWithoutWake: (workspaceId) => noted.push(workspaceId),
+            })
+          );
+          const ownExit = ending === "an exit of its own";
+          const spawned = await spawnWithExitWake(
+            h,
+            manager,
+            ownExit ? "sleep 0.2; exit 0" : "sleep 30",
+            "exit-wake-noted"
+          );
+          assert(spawned.success, "spawn failed");
+          if (ending === "a Xum terminate") {
+            await manager.terminate(spawned.processId, { monitorDisposition: "discard" });
+          } else if (!ownExit) {
+            process.kill(-spawned.pid, "SIGTERM");
+          }
+          await waitForCondition(
+            () =>
+              manager.pullMonitorWakeSignals(h.workspaceId).every((snapshot) => snapshot.retired),
+            { timeoutMs: 10_000 }
+          );
+          await h.reconciler.reconcile(h.workspaceId);
+
+          if (ownExit) {
+            // Its wake comes, so the integration hears nothing.
+            await waitForCondition(() => h.requests.length > 0, { timeoutMs: 10_000 });
+            expect(noted).toEqual([]);
+          } else {
+            expect(h.requests).toHaveLength(0);
+            expect([...new Set(noted)]).toEqual([h.workspaceId]);
+          }
+        });
+      }
+    );
+
     test("Stop ends the exit wake of a running process for good; a process started later wakes", async () => {
       await withRealManager(async (h, manager) => {
         const gate = path.join(os.tmpdir(), `exit-wake-gate-${process.pid}-${Date.now()}`);
