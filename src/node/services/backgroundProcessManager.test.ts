@@ -22,6 +22,7 @@ import {
 } from "./backgroundProcessManager";
 import { shellQuote } from "@/node/runtime/backgroundCommands";
 import {
+  BG_EXIT_CODE_FILENAME,
   localBgWorkspaceDir,
   migrateToBackground,
   spawnProcess,
@@ -33,6 +34,7 @@ import { makeTestEffectRunner } from "./di/testEffectRunner";
 import type { BackgroundHandle, Runtime } from "@/node/runtime/Runtime";
 import { spawn, spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
+import * as fsSync from "fs";
 import * as fs from "fs/promises";
 import * as path from "path";
 import * as os from "os";
@@ -45,6 +47,7 @@ import {
   readExitCodeWhenWritten,
 } from "@/node/services/tools/testHelpers";
 import { waitForCondition } from "@/node/services/testDispatchHelpers";
+import { nodeClock, type HostClock } from "@/node/utils/hostClock";
 import type { BashToolResult, BashOutputToolResult } from "@/common/types/tools";
 
 interface ProbeFailureControl {
@@ -2858,6 +2861,52 @@ describe("BackgroundProcessManager", () => {
       } finally {
         manager.off("change", onChange);
       }
+    });
+
+    // The wrapper writes exit_code, exits, and its group drains; Xum records the exit at the tail
+    // loop's next poll. In between, the drained group is no SIGKILL: the record holds the exit.
+    it("lists a job whose group drained after its exit was written, until Xum records the exit", async () => {
+      // Timers wait until released: after its first poll, the tail loop reads nothing more.
+      let holdTimers = true;
+      const heldTimers: Array<() => void> = [];
+      const clock: HostClock = {
+        nowMs: () => nodeClock.nowMs(),
+        setTimer: (fn, ms, options) => {
+          if (!holdTimers) return nodeClock.setTimer(fn, ms, options);
+          heldTimers.push(fn);
+          return () => undefined;
+        },
+      };
+      manager = new BackgroundProcessManager(bgOutputDir, clock);
+      const job = await manager.spawn(runtime, testWorkspaceId, "sleep 0.3; exit 3", {
+        cwd: process.cwd(),
+        displayName: "exit-wake-unread",
+        exitWake: true,
+        waitForProcessGroup: true,
+      });
+      assert(job.success, "spawn failed");
+      await waitForCondition(
+        () => {
+          try {
+            process.kill(-job.pid, 0);
+            return false;
+          } catch {
+            return fsSync.existsSync(path.join(job.outputDir, BG_EXIT_CODE_FILENAME));
+          }
+        },
+        { timeoutMs: 10_000 }
+      );
+      expect(manager.peekProcess(job.processId)?.status).toBe("running");
+      expect(
+        manager.listRunningExitWakeProcesses(testWorkspaceId).map((listed) => listed.processId)
+      ).toEqual([job.processId]);
+
+      const stopped = stoppedEvent(job.processId);
+      holdTimers = false;
+      for (const fire of heldTimers.splice(0)) fire();
+      await stopped;
+      expect(manager.peekProcess(job.processId)?.exitCode).toBe(3);
+      expect(manager.listRunningExitWakeProcesses(testWorkspaceId)).toEqual([]);
     });
 
     // On SSH or in a devcontainer the PID is the runtime's, not the host's: no host process group
