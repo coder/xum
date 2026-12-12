@@ -204,6 +204,27 @@ describe("TaskService delivery to a bash-only parent", () => {
     expect(resumeStream.mock.calls).toHaveLength(resumesAfterReport);
   });
 
+  test("a late turn that another stream end supersedes does not wake a bash-only parent", async () => {
+    const { config, historyService, sendMessage, resumeStream, taskService } = await setUp({
+      parentBashOnly: true,
+    });
+    await endChildTurn(taskService, "child-final", FINAL_REPORT);
+    const sendsAfterReport = sendsTo(sendMessage).length;
+    const resumesAfterReport = resumeStream.mock.calls.length;
+
+    const late = await wakeChildFromItsMonitor(config, taskService);
+    // An on-send compaction's summary ends the child's stream without the turn's correlation.
+    await endChildTurn(taskService, "child-compaction", "Summary for continuation");
+
+    expect(await workspaceTurnSnapshot(taskService, PARENT, late.handleId)).toMatchObject({
+      status: "interrupted",
+    });
+    const reports = await childReportsInParentHistory(historyService);
+    expect(reports.map((report) => report.reportMarkdown)).toEqual([FINAL_REPORT]);
+    expect(sendsTo(sendMessage)).toHaveLength(sendsAfterReport);
+    expect(resumeStream.mock.calls).toHaveLength(resumesAfterReport);
+  });
+
   test("the late turn's prompt tells a bash-only parent's child to send news with agent_report", async () => {
     const { config, taskService } = await setUp({ parentBashOnly: true });
     await endChildTurn(taskService, "child-final", FINAL_REPORT);
