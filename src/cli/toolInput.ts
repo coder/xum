@@ -410,8 +410,8 @@ export function toolHelpText(description: BridgedToolDescription): string {
     ...(jsonOnly.length > 0 ? [`  Set through --json only: ${jsonOnly.join(", ")}.`] : []),
     "",
     "  --json <object|-|@file>  The whole input as one JSON object: inline text, - for stdin, @path for a file. Flags override its top-level fields.",
-    "  --output json  Print the result the model sees as JSON instead of text.",
-    "  --no-attach  Only save the images and files the result carries; by default they also go with this bash call's result, so you see them.",
+    "  --output json  Print the result the model sees as JSON instead of text. Each media part's `attached` says whether it goes with this bash call's result.",
+    "  --no-attach  Only save the media the result carries to files; by default its images and PDFs also go with this bash call's result, so you see them.",
     "",
     "Exit status: 0 done; 1 the tool failed (its error is on stderr); 2 the input is wrong (the message names the field).",
   ];

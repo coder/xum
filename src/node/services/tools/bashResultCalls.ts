@@ -3,7 +3,8 @@
  * ran in the foreground (bash-only experiment). Everything else about a bridged call stays in the
  * side log, so a turn's provider request is the same bytes live and rebuilt from history:
  * - `attachments`: the media its calls returned (an attach_file's prepared file, an MCP tool's
- *   image), less a `--no-attach` call's and what the result's budget left out (BashResultCall).
+ *   image), less a `--no-attach` call's, types no request attaches and what the result's budget
+ *   left out (BashCallResultTake).
  *   The step's media extraction moves them into a user message after the tool result, live and on
  *   rebuild, as for a flat call's media; the model sees a placeholder in the result.
  * - `ui_only.new_context`: its new_context call asked for a new window, which starts once the

@@ -42,6 +42,7 @@ export type BridgedToolOutputPart =
 
 export type BridgedToolCallAnswer =
   | { format: "text"; isError: boolean; parts: BridgedToolOutputPart[] }
+  /** `value`: the model output's; each media part of a content result has `attached` too. */
   | { format: "json"; isError: boolean; value: unknown };
 
 /** One problem with a call's input: a JSON Pointer into the input ("" is the whole input). */

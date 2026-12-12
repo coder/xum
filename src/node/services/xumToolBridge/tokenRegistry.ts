@@ -5,6 +5,7 @@ import {
   MAX_EXTRACTED_TOOL_MEDIA_PARTS_PER_REQUEST,
 } from "@/common/constants/imageAttachments";
 import type { BridgeCallRecord, EndedBridgeCallRecord } from "@/common/types/stream";
+import { isSupportedAttachmentMediaType } from "@/common/utils/attachments/supportedAttachmentMediaTypes";
 import type { AISDKMediaPart } from "@/common/utils/attachments/toolAttachmentParts";
 import type { BashResultCall } from "@/node/services/tools/bashResultCalls";
 
@@ -56,26 +57,29 @@ export class BashCallResultTake {
   }
 
   /**
-   * Adds an ended call with the media it offers the result, which takes each one that still fits
-   * its budget: a request carries at most MAX_EXTRACTED_TOOL_MEDIA_PARTS_PER_REQUEST parts, and
-   * MAX_BASH_RESULT_MEDIA_BYTES bounds the history row. Returns the media taken; undefined when
-   * bash already took its result's calls.
+   * Adds an ended call with the media it offers the result. The result takes each part a request
+   * sends as an attachment (it sends any other type as an omission note) while the part fits its
+   * budget: a request carries at most MAX_EXTRACTED_TOOL_MEDIA_PARTS_PER_REQUEST parts, and
+   * MAX_BASH_RESULT_MEDIA_BYTES bounds the history row. Returns whether it took each offered part;
+   * undefined when bash already took its result's calls.
    */
   add(
     record: EndedBridgeCallRecord,
     media: readonly AISDKMediaPart[]
-  ): readonly AISDKMediaPart[] | undefined {
+  ): readonly boolean[] | undefined {
     if (this.taken) return undefined;
-    const fits = (part: AISDKMediaPart) => {
-      if (this.mediaParts >= MAX_EXTRACTED_TOOL_MEDIA_PARTS_PER_REQUEST) return false;
-      if (this.mediaBytes + part.data.length > MAX_BASH_RESULT_MEDIA_BYTES) return false;
-      this.mediaParts += 1;
-      this.mediaBytes += part.data.length;
-      return true;
-    };
-    const kept = media.filter(fits);
-    this.ended.push({ record, media: kept });
-    return kept;
+    const takes = media.map((part) => this.takes(part));
+    this.ended.push({ record, media: media.filter((_, index) => takes[index]) });
+    return takes;
+  }
+
+  private takes(part: AISDKMediaPart): boolean {
+    if (!isSupportedAttachmentMediaType(part.mediaType)) return false;
+    if (this.mediaParts >= MAX_EXTRACTED_TOOL_MEDIA_PARTS_PER_REQUEST) return false;
+    if (this.mediaBytes + part.data.length > MAX_BASH_RESULT_MEDIA_BYTES) return false;
+    this.mediaParts += 1;
+    this.mediaBytes += part.data.length;
+    return true;
   }
 
   /** The calls that ended so far, in the order they ended; closes the take. */

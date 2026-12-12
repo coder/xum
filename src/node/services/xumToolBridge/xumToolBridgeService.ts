@@ -27,11 +27,12 @@ import type {
   BridgedToolCallRequest,
   BridgedToolSummary,
 } from "@/common/types/xumToolBridge";
-import type { AISDKMediaPart } from "@/common/utils/attachments/toolAttachmentParts";
+import { isMediaPart } from "@/common/utils/attachments/toolAttachmentParts";
 import { getErrorMessage } from "@/common/utils/errors";
 import { isPlainObject } from "@/common/utils/isPlainObject";
 import { newBridgeCallId } from "@/common/utils/tools/bridgeCalls";
 import { stripInternalToolResultFields } from "@/common/utils/tools/internalToolResultFields";
+import { isToolContentResult } from "@/common/utils/tools/toolContentResult";
 import { getToolOutputUiOnly, stripToolOutputUiOnly } from "@/common/utils/tools/toolOutputUiOnly";
 import type { EndedBridgeCallRecord } from "@/common/types/stream";
 import { log } from "@/node/services/log";
@@ -181,13 +182,15 @@ export const BRIDGE_OPS: Readonly<Record<string, BridgeOp>> = {
         ok: !answer.isError,
       };
       const record: EndedBridgeCallRecord = { ...live, result: { ...ended, ts: Date.now() } };
-      const offered = request.attach === false ? [] : bridgedCallMedia(record);
-      const attached = call.resultTake.add(record, offered);
+      const taken = call.resultTake.add(
+        record,
+        request.attach === false ? [] : bridgedCallMedia(record)
+      );
       // A foreground-only call that ends after bash gave its result had no effect: refused, no row.
-      if (attached === undefined) refuseAfterResult(name);
+      if (taken === undefined) refuseAfterResult(name);
       await sideLog?.end(key, { input: parsed.value, ...ended });
       call.emitLive({ ...record });
-      return withAttachedMedia(answer, attached ?? []);
+      return withAttachedMedia(answer, attachedPlaces(record, taken ?? []));
     } finally {
       release();
     }
@@ -195,20 +198,46 @@ export const BRIDGE_OPS: Readonly<Record<string, BridgeOp>> = {
 };
 
 /**
- * The answer with each media part marked that goes with the bash call's result, so the CLI says so
- * and the model needs no attach_file call for it. A part the result left out (--no-attach, its
- * budget, a bash call that already returned) stays a saved file the CLI names.
+ * Whether each part of the call's content result goes with the bash call's result: the media
+ * parts, in bridgedCallMedia's order, get the take's answers (BashCallResultTake.add).
+ */
+function attachedPlaces(record: EndedBridgeCallRecord, taken: readonly boolean[]): boolean[] {
+  const output = record.result.output;
+  if (!isToolContentResult(output)) return [];
+  let next = 0;
+  return output.value.map((part) => isMediaPart(part) && taken[next++] === true);
+}
+
+/**
+ * The answer with each media part marked by whether it goes with the bash call's result, so the
+ * CLI says so and the model needs no attach_file call for it. A part the result left out
+ * (--no-attach, a type no request attaches, its budget, a bash call that already returned) stays
+ * a saved file the CLI names. The answer has a part for each part of the content result, in its
+ * order (mcpToModelOutput converts them one by one), so `attached` is by place: copies of one
+ * image can differ.
  */
 function withAttachedMedia(
   answer: BridgedToolCallAnswer,
-  attached: readonly AISDKMediaPart[]
+  attached: readonly boolean[]
 ): BridgedToolCallAnswer {
-  if (answer.format === "json" || attached.length === 0) return answer;
-  const data = new Set(attached.map((part) => part.data));
+  // Only a content result has media parts; a JSON tool's own fields stay as they are.
+  if (attached.length === 0) return answer;
+  const at = (index: number) => attached[index] === true;
+  if (answer.format === "text") {
+    return {
+      ...answer,
+      parts: answer.parts.map((part, index) =>
+        part.type === "media" ? { ...part, attached: at(index) } : part
+      ),
+    };
+  }
+  if (!Array.isArray(answer.value)) return answer;
   return {
     ...answer,
-    parts: answer.parts.map((part) =>
-      part.type === "media" ? { ...part, attached: data.has(part.data) } : part
+    value: answer.value.map((part: unknown, index) =>
+      isPlainObject(part) && typeof part.mediaType === "string"
+        ? { ...part, attached: at(index) }
+        : part
     ),
   };
 }

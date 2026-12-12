@@ -5,6 +5,7 @@ import * as path from "path";
 import { randomUUID } from "crypto";
 import { tool, type Tool } from "ai";
 import { z } from "zod";
+import { MAX_EXTRACTED_TOOL_MEDIA_PARTS_PER_REQUEST } from "@/common/constants/imageAttachments";
 import type { BashToolResult } from "@/common/types/tools";
 import { bashInput } from "@/common/utils/tools/bashInput";
 import type { ToolConfiguration } from "@/common/utils/tools/tools";
@@ -195,6 +196,7 @@ describe("bash with the xum tool bridge", () => {
 describe("a bash-only result and the xum tool calls it made", () => {
   const png = { type: "media", data: "iVBORw0KGgo=", mediaType: "image/png", filename: "a.png" };
   const shot = { type: "media", data: "iVBORw0KGgoAAAA=", mediaType: "image/png" };
+  const wav = { type: "media", data: "UklGRiQAAABXQVZF", mediaType: "audio/wav" };
   const tools: Record<string, Tool> = {
     // As attach_file answers: a content container with the prepared media, or a failure.
     attach_file: tool({
@@ -212,6 +214,18 @@ describe("a bash-only result and the xum tool calls it made", () => {
     viz_snapshot: tool({
       inputSchema: z.object({}),
       execute: () => ({ type: "content", value: [{ type: "text", text: "a snapshot" }, shot] }),
+    }),
+    // As an MCP tool that answers with many copies of one image, after an audio clip if asked.
+    viz_views: tool({
+      inputSchema: z.object({ images: z.number(), audio: z.boolean().nullish() }),
+      execute: ({ images, audio }) => ({
+        type: "content",
+        value: [
+          { type: "text", text: "views" },
+          ...(audio === true ? [wav] : []),
+          ...Array.from({ length: images }, () => shot),
+        ],
+      }),
     }),
   };
   const bashOnly = (script: string) => ({
@@ -261,6 +275,79 @@ describe("a bash-only result and the xum tool calls it made", () => {
     const printed = async (file: string) => fs.readFile(path.join(dir, file), "utf8");
     expect(await printed("attached.txt")).toContain("attached to this bash call's result");
     expect(await printed("kept.txt")).toMatch(/^a snapshot\n\[image\/png saved to \S+\]\n$/);
+  });
+
+  // The model reads each line to learn which images it will see, so every line must be true of
+  // its own image: copies of one image that the result's part budget left out are files only.
+  it("says attached only of the images the result took, copies of one image included", async () => {
+    const { dir, config } = setup({ bridge: true, tools });
+    const script = [
+      `cd ${dir}`,
+      "xum tool viz_views --images 40 > first.txt",
+      "xum tool viz_views --images 40 > second.txt",
+    ].join("\n");
+
+    const result = (await createBashTool(config).execute!(
+      bashOnly(script),
+      mockToolCallOptions
+    )) as BashToolResult & { attachments?: unknown[] };
+
+    expect(result.attachments).toHaveLength(MAX_EXTRACTED_TOOL_MEDIA_PARTS_PER_REQUEST);
+    const lines = [
+      ...(await fs.readFile(path.join(dir, "first.txt"), "utf8")).split("\n"),
+      ...(await fs.readFile(path.join(dir, "second.txt"), "utf8")).split("\n"),
+    ].filter((line) => line.startsWith("[image/png saved to "));
+    expect(lines).toHaveLength(80);
+    expect(
+      lines.filter((line) => line.endsWith("and attached to this bash call's result]"))
+    ).toEqual(lines.slice(0, MAX_EXTRACTED_TOOL_MEDIA_PARTS_PER_REQUEST));
+  });
+
+  // A request carries audio as an omission note, so the result takes none and keeps the budget
+  // for the images, and the line says the clip is only a file.
+  it("leaves media no request can carry out of the result and its budget", async () => {
+    const { dir, config } = setup({ bridge: true, tools });
+    const script = [
+      `cd ${dir}`,
+      `xum tool viz_views --audio --images ${MAX_EXTRACTED_TOOL_MEDIA_PARTS_PER_REQUEST} > views.txt`,
+    ].join("\n");
+
+    const result = (await createBashTool(config).execute!(
+      bashOnly(script),
+      mockToolCallOptions
+    )) as BashToolResult & { attachments?: unknown[] };
+
+    expect(result.attachments).toEqual(
+      Array.from({ length: MAX_EXTRACTED_TOOL_MEDIA_PARTS_PER_REQUEST }, () => shot)
+    );
+    const printed = await fs.readFile(path.join(dir, "views.txt"), "utf8");
+    expect(printed).toMatch(/^\[audio\/wav saved to \S+\]$/m);
+    expect(printed.match(/and attached to this bash call's result\]$/gm)).toHaveLength(
+      MAX_EXTRACTED_TOOL_MEDIA_PARTS_PER_REQUEST
+    );
+  });
+
+  // `--output json` prints the parts the model sees; each media part says whether the model also
+  // gets it with this bash call's result, as the text output's line does.
+  it("marks each media part of --output json with whether it goes with the result", async () => {
+    const { dir, config } = setup({ bridge: true, tools });
+    const script = [
+      `cd ${dir}`,
+      "xum tool viz_snapshot --output json > attached.json",
+      "xum tool viz_snapshot --output json --no-attach > kept.json",
+    ].join("\n");
+
+    const result = (await createBashTool(config).execute!(
+      bashOnly(script),
+      mockToolCallOptions
+    )) as BashToolResult & { attachments?: unknown };
+
+    expect(result.attachments).toEqual([shot]);
+    const printed = async (file: string) =>
+      JSON.parse(await fs.readFile(path.join(dir, file), "utf8")) as unknown;
+    const text = { type: "text", text: "a snapshot" };
+    expect(await printed("attached.json")).toEqual([text, { ...shot, attached: true }]);
+    expect(await printed("kept.json")).toEqual([text, { ...shot, attached: false }]);
   });
 
   // The call's result went to the model when its shell exited, so the image of a call that a

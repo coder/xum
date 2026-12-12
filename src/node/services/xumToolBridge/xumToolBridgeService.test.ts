@@ -445,16 +445,18 @@ describe("a bash call's result and its bridged calls", () => {
     });
     const bytes = new BashCallResultTake();
     const big = part(MAX_BASH_RESULT_MEDIA_BYTES - 10);
-    expect(bytes.add(record, [big, part(11), part(10)])).toEqual([big, part(10)]);
-    expect(bytes.add(record, [part(1)])).toEqual([]);
-    expect(bytes.take().map((call) => call.media.length)).toEqual([2, 0]);
+    expect(bytes.add(record, [big, part(11), part(10)])).toEqual([true, false, true]);
+    expect(bytes.add(record, [part(1)])).toEqual([false]);
+    expect(bytes.take().map((call) => call.media)).toEqual([[big, part(10)], []]);
     expect(bytes.add(record, [part(1)])).toBeUndefined();
 
     const parts = new BashCallResultTake();
     const many = Array.from({ length: MAX_EXTRACTED_TOOL_MEDIA_PARTS_PER_REQUEST + 1 }, () =>
       part(1)
     );
-    expect(parts.add(record, many)).toHaveLength(MAX_EXTRACTED_TOOL_MEDIA_PARTS_PER_REQUEST);
+    expect(parts.add(record, many)?.filter(Boolean)).toHaveLength(
+      MAX_EXTRACTED_TOOL_MEDIA_PARTS_PER_REQUEST
+    );
   });
 });
 
