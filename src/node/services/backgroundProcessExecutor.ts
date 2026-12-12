@@ -324,8 +324,7 @@ export async function spawnProcess(
     options.workspaceId,
     options.processId
   );
-  const exitsWithGroup =
-    options.waitForProcessGroup === true && spawnRecordsAreHostLocal(runtime) && hasProcessGroups();
+  const exitsWithGroup = spawnExitsWithGroup(runtime, options);
 
   // A failed spawn must not leave a recordless process directory behind: the crash-orphan
   // probe fails closed on directories without readable metadata or an exit marker.
@@ -372,11 +371,9 @@ export async function spawnProcess(
     // the file again. A stale exit_signal would likewise withhold the new process's exit wake.
     // In the sandbox (see recordWriter), so a link a command put in place of a record folder
     // cannot make Xum create a folder where it points.
-    const groupMarker = exitsWithGroup
-      ? ` && : > ${quotePath(`${outputDir}/${BG_PROCESS_GROUP_FILENAME}`)}`
-      : "";
     const prepared = await writeRecord(
-      `mkdir -p ${quotePath(outputDir)} && rm -f ${quotePath(exitCodePath)} ${quotePath(exitSignalPath)}${groupMarker}`
+      `mkdir -p ${quotePath(outputDir)} && rm -f ${quotePath(exitCodePath)} ${quotePath(exitSignalPath)}` +
+        groupMarkerCommand(exitsWithGroup, outputDir, quotePath)
     );
     if (prepared.exitCode !== 0) {
       await removeOutputDirBestEffort();
@@ -476,7 +473,7 @@ export async function spawnProcess(
       runtime,
       tempDir,
       { outputPath, exitCodePath, exitSignalPath, quotePath },
-      exitsWithGroup ? new ProcessGroupCheck(pid) : undefined
+      { pid, exitsWithGroup }
     );
     const handle = new RuntimeBackgroundHandle(
       runtime,
@@ -705,10 +702,26 @@ class LocalFsSpawnRecordProbe implements SpawnRecordProbe {
   }
 }
 
+/** Whether a spawn's record exits with its group: SpawnOptions.waitForProcessGroup, where it applies. */
+function spawnExitsWithGroup(runtime: Runtime, options: SpawnOptions): boolean {
+  return (
+    options.waitForProcessGroup === true && spawnRecordsAreHostLocal(runtime) && hasProcessGroups()
+  );
+}
+
+/** The step of the record's preparation that creates its process_group marker, if it has one. */
+function groupMarkerCommand(
+  exitsWithGroup: boolean,
+  outputDir: string,
+  quotePath: (p: string) => string
+): string {
+  return exitsWithGroup ? ` && : > ${quotePath(`${outputDir}/${BG_PROCESS_GROUP_FILENAME}`)}` : "";
+}
+
 /**
- * The reads of a spawned process's record. Host-local records are read with fs, and with `group`
- * (SpawnOptions.waitForProcessGroup) exit with the wrapper's group: the spawn command runs the
- * wrapper under `set -m`, so its PID is the group ID.
+ * The reads of a spawned process's record. Host-local records are read with fs, and when they
+ * exit with the wrapper's group (spawnExitsWithGroup) they settle when it drains: the spawn
+ * command runs the wrapper under `set -m`, so its PID is the group ID.
  */
 async function spawnRecordProbe(
   runtime: Runtime,
@@ -719,7 +732,7 @@ async function spawnRecordProbe(
     exitSignalPath: string;
     quotePath: (p: string) => string;
   },
-  group: ProcessGroupCheck | undefined
+  spawned: { pid: number; exitsWithGroup: boolean }
 ): Promise<SpawnRecordProbe> {
   if (!spawnRecordsAreHostLocal(runtime)) {
     const { outputPath, exitCodePath, exitSignalPath, quotePath } = record;
@@ -729,7 +742,7 @@ async function spawnRecordProbe(
     await realRecordPath(tempDir, record.outputPath),
     await realRecordPath(tempDir, record.exitCodePath),
     await realRecordPath(tempDir, record.exitSignalPath),
-    group
+    spawned.exitsWithGroup ? new ProcessGroupCheck(spawned.pid) : undefined
   );
 }
 

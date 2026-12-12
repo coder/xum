@@ -191,28 +191,31 @@ export interface HolderEvidence {
   legacyBirth?: string | null;
 }
 
+const differs = (a: string | null, b: string | null) => a !== null && b !== null && a !== b;
+
 /**
  * judgeHolder's steps 1 and 2 for a recorded identity: DEAD for a positively different PID
  * domain, a refusal for unknown domain evidence, undefined for this process's domain.
  */
 function judgePidDomain(record: ProcessIdentity): Verdict | undefined {
   const self = getSelfIdentity();
-  const differs = (a: string | null, b: string | null) => a !== null && b !== null && a !== b;
   // Positively different PID domain: retired by the deployment contract.
   if (differs(record.platform, self.platform)) {
     return DEAD;
   }
   if (self.bootId !== null && self.pidNs !== null) {
-    if (record.bootId === null || record.pidNs === null) {
-      return refuse("its boot or PID namespace is unknown");
-    }
-    if (record.bootId !== self.bootId || record.pidNs !== self.pidNs) {
-      return DEAD;
-    }
-  } else if (record.bootId !== null || record.pidNs !== null) {
-    return refuse("it names a PID domain this process cannot verify");
+    return judgeLinuxPidDomain(record, self);
   }
-  return undefined;
+  return record.bootId !== null || record.pidNs !== null
+    ? refuse("it names a PID domain this process cannot verify")
+    : undefined;
+}
+
+function judgeLinuxPidDomain(record: ProcessIdentity, self: ProcessIdentity): Verdict | undefined {
+  if (record.bootId === null || record.pidNs === null) {
+    return refuse("its boot or PID namespace is unknown");
+  }
+  return record.bootId !== self.bootId || record.pidNs !== self.pidNs ? DEAD : undefined;
 }
 
 /** Whether a holder's PID names a process of this PID domain (judgeHolder steps 1, 2 and 3a). */
