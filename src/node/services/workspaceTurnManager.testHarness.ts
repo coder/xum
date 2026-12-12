@@ -125,6 +125,7 @@ function createWorkspaceTurnManagerHost(
     },
     hasActiveDescendantAgentTasks: (cfg, workspaceId) =>
       hasActiveDescendantAgentTasksUsingIndex(buildAgentTaskIndex(cfg), workspaceId, isStreaming),
+    heldWorkspaceTurnCorrelation: () => undefined,
     isDescendantAgentTaskInConfig: isDescendant,
     isForegroundAwaiting: (workspaceId) => foregroundAwaitCounts.has(workspaceId),
     latchWorkspaceStopsInProgress: () => () => undefined,

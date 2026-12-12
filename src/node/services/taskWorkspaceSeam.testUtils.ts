@@ -119,6 +119,7 @@ export function makeAgentTaskIntegrationFake(
     terminateAllDescendantAgentTasks: () => Promise.resolve([]),
     noteWorkspaceUnarchived: () => Promise.resolve(),
     noteExitWakeEndedWithoutWake: () => undefined,
+    heldWorkspaceTurnCorrelation: () => undefined,
     settleOwedChildGoalPause: () => Promise.resolve(),
     isWorkspaceStopInProgress: () => false,
     isWorkspaceTurnStopped: () => Promise.resolve(false),
