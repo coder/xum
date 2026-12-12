@@ -1847,7 +1847,7 @@ struct ChatView: View {
                         Button {
                             if let url = URL(string: entry.url) { openURL(url) }
                         } label: {
-                            Label("PR #\(entry.number)", systemImage: "arrow.up.right")
+                            Label(String("PR #\(entry.number)"), systemImage: "arrow.up.right")
                         }
                     }
                     if !fold.showsStackBadge, let stack = prBadge.stack {

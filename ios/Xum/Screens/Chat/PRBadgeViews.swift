@@ -15,7 +15,7 @@ struct PRBadgeView: View {
             HStack(spacing: 4) {
                 Image(systemName: look.glyph)
                     .font(.system(size: 13))
-                Text("PR #\(entry.number)")
+                Text(verbatim: "PR #\(entry.number)")
                     .textStyle(.meta, size: 12)
                     .fontWeight(.medium)
                 Image(systemName: "arrow.up.right")
@@ -52,7 +52,7 @@ struct PRStackBadgeView: View {
             HStack(spacing: 3) {
                 Image(systemName: "square.stack.3d.up")
                     .font(.system(size: 13))
-                Text("\(stack.branches.count)")
+                Text(verbatim: "\(stack.branches.count)")
                     .textStyle(.meta, size: 12)
                     .fontWeight(.medium)
                     .monospacedDigit()
@@ -64,7 +64,7 @@ struct PRStackBadgeView: View {
             .contentShape(Rectangle())
         }
         .foregroundStyle(XumColor.contentSecondary)
-        .accessibilityLabel("View stack with \(stack.branches.count) branches")
+        .accessibilityLabel(String("View stack with \(stack.branches.count) branches"))
     }
 
     @ViewBuilder private func stackRow(_ branch: PRStackBranch, offset: Int) -> some View {
