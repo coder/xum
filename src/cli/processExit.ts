@@ -78,10 +78,28 @@ export function trackWrites(stream: TrackedStream): void {
   ) as TrackedStream["write"];
 }
 
-/** Counts stdout and stderr writes from here on; call it before the command writes output. */
+/**
+ * The status a shell reports for a process that SIGPIPE ended (128 + 13), as `yes | head` does.
+ * Node ignores SIGPIPE, so a write to a pipe whose reader is gone fails with EPIPE instead.
+ */
+const CLOSED_READER_EXIT_CODE = 141;
+
+function isEpipeError(error: unknown): boolean {
+  return typeof error === "object" && error !== null && "code" in error && error.code === "EPIPE";
+}
+
+/**
+ * Counts stdout and stderr writes from here on; call it before the command writes output. Once
+ * stdout's reader is gone (`xum run --json | head`), no output can reach anyone, so the process
+ * ends at once and quietly, as a SIGPIPE would end it, instead of crashing on the EPIPE.
+ */
 export function trackStdioWrites(): void {
   trackWrites(process.stdout);
   trackWrites(process.stderr);
+  process.stdout.on("error", (error) => {
+    if (!isEpipeError(error)) throw error;
+    process.exit(CLOSED_READER_EXIT_CODE);
+  });
 }
 
 /** Resolves once every tracked write has been handed to the OS, or the stream errors or closes. */
