@@ -887,19 +887,26 @@ export class BashMonitorWakeReconciler {
   /**
    * Ends the undelivered wakes of exit-wake processes that already exited, as consumeForStop
    * does for every process (see WorkspaceHost.retireSettledExitWakes), and withdraws an
-   * in-flight wake that may carry one. Running processes and monitors keep their wakes.
+   * in-flight wake that may carry one. Running processes and monitors keep their wakes. Returns
+   * the ended wakes that were owed: those of an exit of the process's own.
    */
-  retireSettledExitWakes(ownerWorkspaceId: string): void {
+  retireSettledExitWakes(ownerWorkspaceId: string): RetiredExitWake[] {
     const settled = this.args.processManager
       .pullMonitorWakeSignals(ownerWorkspaceId)
       .filter((snapshot) => snapshot.exitWake != null && snapshot.terminal != null);
-    if (settled.length === 0) return;
+    if (settled.length === 0) return [];
     this.abortDispatch(ownerWorkspaceId);
+    const owed: RetiredExitWake[] = [];
     for (const snapshot of settled) {
       this.args.processManager.cancelExitWake(snapshot.processId, snapshot.createdAt);
+      const exitCode = snapshot.terminal?.exitCode;
+      if (snapshot.terminal?.wakeOnExit === true && snapshot.exitWake != null && exitCode != null) {
+        owed.push({ processId: snapshot.processId, logPath: snapshot.exitWake.logPath, exitCode });
+      }
     }
     // The withdrawn wake may also have carried wakes that stay owed.
     this.scheduleReconcile(ownerWorkspaceId);
+    return owed;
   }
 
   private async retireOwed(ownerWorkspaceId: string, state: ReconcileState): Promise<void> {

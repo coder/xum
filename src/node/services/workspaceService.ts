@@ -478,6 +478,7 @@ import {
   type BashMonitorWakeDispatchOutcome,
   type BashMonitorWakeReconcilerSnapshot,
   type DeliveredWakeRecord,
+  type RetiredExitWake,
 } from "@/node/services/bashMonitorWakeReconciler";
 import type { WorkspaceLifecycleHooks } from "@/node/services/workspaceLifecycleHooks";
 import { WorkspaceLifecycleGates } from "@/node/services/workspaceLifecycleGates";
@@ -2750,6 +2751,11 @@ export class WorkspaceService
     payload: MonitorStoppedPayload
   ): void => {
     this.bashMonitorPersistence.onMonitorStopped(workspaceId, payload);
+    // Only an exit of the process's own wakes its owner, and a sub-agent may hold its report for
+    // that wake (TaskService.holdForOwnProcesses).
+    if (payload.armMetadata?.exitWake != null && payload.terminal?.wakeOnExit !== true) {
+      this.agentTaskIntegration?.noteExitWakeEndedWithoutWake(workspaceId);
+    }
   };
   // Activity emits for bash monitor counts (the dedupe map and the seen set behind the
   // zero-count tombstone). Lives in BashMonitorActivity; the closures read this service's live
@@ -11440,8 +11446,8 @@ export class WorkspaceService
     return this.backgroundProcessManager.listRunningExitWakeProcesses(workspaceId);
   }
 
-  retireSettledExitWakes(workspaceId: string): void {
-    this.bashMonitorWakeReconciler.retireSettledExitWakes(workspaceId);
+  retireSettledExitWakes(workspaceId: string): RetiredExitWake[] {
+    return this.bashMonitorWakeReconciler.retireSettledExitWakes(workspaceId);
   }
 
   /**

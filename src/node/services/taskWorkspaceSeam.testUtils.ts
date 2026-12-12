@@ -67,7 +67,7 @@ export function makeWorkspaceHostFake(overrides: Partial<WorkspaceHost> = {}): W
     waitForIdle: () => Promise.resolve(),
     hasRunningBackgroundBashProcesses: () => Promise.resolve(false),
     listRunningExitWakeProcesses: () => [],
-    retireSettledExitWakes: () => undefined,
+    retireSettledExitWakes: () => [],
     hasUntrackableExternalAppOpen: () => Promise.resolve(false),
     // Keep-style behavior makes archive eligibility independent of untracked files.
     isSnapshotArchiveEligibilityMutationSensitive: () => false,
@@ -118,6 +118,7 @@ export function makeAgentTaskIntegrationFake(
     latchHardInterruptCascade: () => undefined,
     terminateAllDescendantAgentTasks: () => Promise.resolve([]),
     noteWorkspaceUnarchived: () => Promise.resolve(),
+    noteExitWakeEndedWithoutWake: () => undefined,
     settleOwedChildGoalPause: () => Promise.resolve(),
     isWorkspaceStopInProgress: () => false,
     isWorkspaceTurnStopped: () => Promise.resolve(false),
