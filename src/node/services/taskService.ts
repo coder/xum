@@ -346,6 +346,7 @@ import {
   getConsecutiveAutoRetryLimit,
   isNonRetryableStreamError,
 } from "@/common/utils/messages/retryEligibility";
+import { isDurableCompactedMarker } from "@/common/utils/messages/compactionBoundary";
 import type { SendMessageError, StreamErrorType } from "@/common/types/errors";
 import { hasCompletedAgentReport } from "@/common/utils/agentTaskCompletion";
 import { isWorkspaceArchived } from "@/common/utils/archive";
@@ -14771,6 +14772,30 @@ export class TaskService implements AgentTaskIntegration {
   }
 
   /**
+   * Whether the workspace's turns run bash-only, read from its latest turn's assistant row (a
+   * bash-only turn marks its rows with toolMode). A compaction summary is no turn: it carries no
+   * toolMode, so it is skipped. Text Xum sends a workspace names the tools that mode has.
+   * Unreadable or empty history reads as flat, which names more tools but drops nothing.
+   */
+  private async ranBashOnly(workspaceId: string): Promise<boolean> {
+    let bashOnly = false;
+    const result = await this.historyService.iterateFullHistory(
+      workspaceId,
+      "backward",
+      (messages) => {
+        const latest = messages.find(
+          (message) =>
+            message.role === "assistant" && !isDurableCompactedMarker(message.metadata?.compacted)
+        );
+        if (latest == null) return true;
+        bashOnly = latest.metadata?.toolMode === "bashOnly";
+        return false;
+      }
+    );
+    return result.success && bashOnly;
+  }
+
+  /**
    * Caller send restrictions (tool policy, workspace-agent disable flag, strict-agent pin) to
    * restore on a terminal-attention wake. The newest manual user row carries the
    * conversation's persisted restrictions; synthetic rows without any (earlier wakes,
@@ -14781,26 +14806,6 @@ export class TaskService implements AgentTaskIntegration {
    * context. Throws when history is unreadable so the caller can fail closed instead of
    * waking with unrestricted tools.
    */
-  /**
-   * Whether the workspace's turns run bash-only, read from its latest assistant row (a bash-only
-   * turn marks its rows with toolMode). Text Xum sends a workspace names the tools that mode has.
-   * Unreadable or empty history reads as flat, which names more tools but drops nothing.
-   */
-  private async ranBashOnly(workspaceId: string): Promise<boolean> {
-    let bashOnly = false;
-    const result = await this.historyService.iterateFullHistory(
-      workspaceId,
-      "backward",
-      (messages) => {
-        const latest = messages.find((message) => message.role === "assistant");
-        if (latest == null) return true;
-        bashOnly = latest.metadata?.toolMode === "bashOnly";
-        return false;
-      }
-    );
-    return result.success && bashOnly;
-  }
-
   private async resolveTerminalWakeCallerSendRestrictions(ownerWorkspaceId: string): Promise<{
     toolPolicy?: ToolPolicy;
     disableWorkspaceAgents?: boolean;

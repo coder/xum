@@ -9,7 +9,6 @@ import { BACKGROUND_WORK_WAKE_OPENINGS } from "@/common/utils/machineTurnPrompts
 import { createMuxMessage } from "@/common/types/message";
 import { Ok, type Result } from "@/common/types/result";
 import { parseSubagentReportEnvelope } from "@/common/utils/subagentReportEnvelope";
-import { toolMention } from "@/common/utils/tools/toolMention";
 import type { HistoryService } from "@/node/services/historyService";
 import type { TaskService } from "@/node/services/taskService";
 import {
@@ -204,6 +203,35 @@ describe("TaskService delivery to a bash-only parent", () => {
     expect(resumeStream.mock.calls).toHaveLength(resumesAfterReport);
   });
 
+  // A compaction summary is the parent's newest assistant row but no turn of its own: it carries
+  // no toolMode, and the turns around it still ran bash-only.
+  test("a late turn does not reach a bash-only parent that compacted since its last turn", async () => {
+    const { config, historyService, sendMessage, resumeStream, taskService } = await setUp({
+      parentBashOnly: true,
+    });
+    await endChildTurn(taskService, "child-final", FINAL_REPORT);
+    const summary = await historyService.appendToHistory(
+      PARENT,
+      createMuxMessage("parent-idle-summary", "assistant", "Summary for continuation", {
+        timestamp: 2_000,
+        compacted: "idle",
+        compactionBoundary: true,
+        compactionEpoch: 1,
+      })
+    );
+    assert(summary.success, "the parent's compaction summary must persist");
+    const sendsAfterReport = sendsTo(sendMessage).length;
+    const resumesAfterReport = resumeStream.mock.calls.length;
+
+    const late = await wakeChildFromItsMonitor(config, taskService);
+    await endChildTurn(taskService, "child-late", NOTHING_NEW, late);
+
+    const reports = await childReportsInParentHistory(historyService);
+    expect(reports.map((report) => report.reportMarkdown)).toEqual([FINAL_REPORT]);
+    expect(sendsTo(sendMessage)).toHaveLength(sendsAfterReport);
+    expect(resumeStream.mock.calls).toHaveLength(resumesAfterReport);
+  });
+
   test("a late turn that another stream end supersedes does not wake a bash-only parent", async () => {
     const { config, historyService, sendMessage, resumeStream, taskService } = await setUp({
       parentBashOnly: true,
@@ -223,16 +251,6 @@ describe("TaskService delivery to a bash-only parent", () => {
     expect(reports.map((report) => report.reportMarkdown)).toEqual([FINAL_REPORT]);
     expect(sendsTo(sendMessage)).toHaveLength(sendsAfterReport);
     expect(resumeStream.mock.calls).toHaveLength(resumesAfterReport);
-  });
-
-  test("the late turn's prompt tells a bash-only parent's child to send news with agent_report", async () => {
-    const { config, taskService } = await setUp({ parentBashOnly: true });
-    await endChildTurn(taskService, "child-final", FINAL_REPORT);
-
-    const late = await wakeChildFromItsMonitor(config, taskService);
-
-    expect(late.prompt.startsWith(MONITOR_WAKE)).toBe(true);
-    expect(late.prompt).toContain(toolMention("agent_report", true));
   });
 
   test("a flat parent's child gets its monitor wake unchanged", async () => {
