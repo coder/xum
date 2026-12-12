@@ -419,6 +419,11 @@ function formatBashMonitorCount(count: number): string {
   return count === 1 ? "Watching background bash" : `Watching ${count} background bashes`;
 }
 
+function formatBashExitWakeCount(count: number): string {
+  assert(count > 0, "formatBashExitWakeCount requires a positive count");
+  return count === 1 ? "Waiting on background bash" : `Waiting on ${count} background bashes`;
+}
+
 function SidebarActivityIndicator(props: { text: string; testId: string; icon?: LucideIcon }) {
   const Icon = props.icon;
   return (
@@ -1145,6 +1150,7 @@ function RegularAgentListItemInner(props: AgentListItemProps) {
     activeWorkflowRunIds,
     activeWorkflowRunCount,
     activeBashMonitorCount,
+    activeBashExitWakeCount,
     terminalActiveCount,
     lastAbortReason,
   } = useWorkspaceSidebarState(workspaceId);
@@ -1160,10 +1166,11 @@ function RegularAgentListItemInner(props: AgentListItemProps) {
   const isWorking = displayStreamingStatusPhase !== null && !awaitingUserQuestion;
   const hasError = lastAbortReason?.reason === "system";
   const hasActiveWorkflowRun = activeWorkflowRunCount > 0;
-  // An armed background bash monitor means the workspace is still waiting to be
-  // woken, so keep the row live (distinct "waiting" dot) instead of letting it
-  // look finished — but don't let it masquerade as active streaming.
-  const hasActiveBashMonitor = activeBashMonitorCount > 0;
+  // An armed background bash monitor, or a bash-only background process whose exit wakes the
+  // agent, means the workspace is still waiting to be woken, so keep the row live (distinct
+  // "waiting" dot) instead of letting it look finished — but don't let it masquerade as active
+  // streaming.
+  const hasActiveBashMonitor = activeBashMonitorCount > 0 || activeBashExitWakeCount > 0;
   const hasActiveDelegatedWork = (delegatedActivity?.activeCount ?? 0) > 0;
   const delegatedStatusText = delegatedActivity
     ? formatDelegatedActivityText(delegatedActivity)
@@ -1679,7 +1686,11 @@ function RegularAgentListItemInner(props: AgentListItemProps) {
                 />
               ) : shouldShowBashMonitorStatus ? (
                 <SidebarActivityIndicator
-                  text={formatBashMonitorCount(activeBashMonitorCount)}
+                  text={
+                    activeBashMonitorCount > 0
+                      ? formatBashMonitorCount(activeBashMonitorCount)
+                      : formatBashExitWakeCount(activeBashExitWakeCount)
+                  }
                   testId={`workspace-bash-monitor-activity-${workspaceId}`}
                 />
               ) : (

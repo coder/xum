@@ -83,6 +83,7 @@ describe("WorkspaceService bash monitor wake reconciler wiring", () => {
         cleanup: mock(() => Promise.resolve()),
         notifyMonitorWakeStateChanged: mock(() => undefined),
         getActiveMonitorCount: mock(() => 0),
+        getArmedExitWakeCount: mock(() => 0),
         pullMonitorWakeSignals: mock(() => []),
         getMonitorWakeDeliveryState: mock(() => Promise.resolve(undefined)),
         acknowledgeMonitorWake: mock(() => undefined),
@@ -534,9 +535,9 @@ describe("WorkspaceService bash monitor wake reconciler wiring", () => {
             await waitForCondition(() => h.requests.length > 0, { timeoutMs: 4_000 });
             await h.complete();
           }
-          expect((await h.service.getActivityList())?.[h.workspaceId]?.activeBashExitWakeCount).toBe(
-            undefined
-          );
+          expect(
+            (await h.service.getActivityList())?.[h.workspaceId]?.activeBashExitWakeCount
+          ).toBe(undefined);
           await fsPromises.rm(gate, { force: true });
         });
       }
@@ -2639,6 +2640,7 @@ describe("tree Stop and descendant bash monitor attention", () => {
       cleanup: mock(() => Promise.resolve()),
       notifyMonitorWakeStateChanged: mock(() => undefined),
       getActiveMonitorCount: mock(() => 0),
+      getArmedExitWakeCount: mock(() => 0),
       hasRunningBackgroundProcesses: mock(() => false),
       hasOrphanedRunningBackgroundProcesses: mock(() => Promise.resolve(false)),
       pullMonitorWakeSignals: mock((owner: string) => (owner === CHILD ? [...signals] : [])),

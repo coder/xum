@@ -253,6 +253,7 @@ export interface WorkspaceState {
   activeWorkflowRunIds?: string[];
   activeWorkflowRunCount: number;
   activeBashMonitorCount: number;
+  activeBashExitWakeCount: number;
   lastAbortReason: StreamAbortReasonSnapshot | null;
   pendingStreamStartTime: number | null;
   // Model used for the pending send (used during "starting" phase)
@@ -314,6 +315,8 @@ export interface WorkspaceSidebarState {
   activeWorkflowRunIds?: string[];
   activeWorkflowRunCount: number;
   activeBashMonitorCount: number;
+  /** Bash-only background processes whose exit wakes the agent: the waiting dot only. */
+  activeBashExitWakeCount: number;
   terminalActiveCount: number;
   terminalSessionCount: number;
   goal?: GoalSnapshot | null;
@@ -3056,6 +3059,7 @@ export class WorkspaceStore {
       const activeWorkflowRunIds = activity?.activeWorkflowRunIds ?? EMPTY_ACTIVE_WORKFLOW_RUN_IDS;
       const activeWorkflowRunCount = activity?.activeWorkflowRunCount ?? 0;
       const activeBashMonitorCount = activity?.activeBashMonitorCount ?? 0;
+      const activeBashExitWakeCount = activity?.activeBashExitWakeCount ?? 0;
       const goal = activity?.goal ?? null;
 
       return {
@@ -3087,6 +3091,7 @@ export class WorkspaceStore {
         activeWorkflowRunIds,
         activeWorkflowRunCount,
         activeBashMonitorCount,
+        activeBashExitWakeCount,
         pendingStreamStartTime,
         pendingStreamModel: aggregator.getPendingStreamModel(),
         autoRetryStatus: transient.autoRetryStatus,
@@ -3196,6 +3201,7 @@ export class WorkspaceStore {
       cached.activeWorkflowRunIds === fullState.activeWorkflowRunIds &&
       cached.activeWorkflowRunCount === fullState.activeWorkflowRunCount &&
       cached.activeBashMonitorCount === fullState.activeBashMonitorCount &&
+      cached.activeBashExitWakeCount === fullState.activeBashExitWakeCount &&
       cached.terminalActiveCount === terminalActiveCount &&
       cached.terminalSessionCount === terminalSessionCount &&
       cached.goal === fullState.goal
@@ -3221,6 +3227,7 @@ export class WorkspaceStore {
       activeWorkflowRunIds: fullState.activeWorkflowRunIds,
       activeWorkflowRunCount: fullState.activeWorkflowRunCount,
       activeBashMonitorCount: fullState.activeBashMonitorCount,
+      activeBashExitWakeCount: fullState.activeBashExitWakeCount,
       terminalActiveCount,
       terminalSessionCount,
       goal: fullState.goal,
@@ -4353,6 +4360,7 @@ export class WorkspaceStore {
       !areStringArraysEqual(previous?.activeWorkflowRunIds, snapshot?.activeWorkflowRunIds) ||
       (previous?.activeWorkflowRunCount ?? 0) !== (snapshot?.activeWorkflowRunCount ?? 0) ||
       (previous?.activeBashMonitorCount ?? 0) !== (snapshot?.activeBashMonitorCount ?? 0) ||
+      (previous?.activeBashExitWakeCount ?? 0) !== (snapshot?.activeBashExitWakeCount ?? 0) ||
       !areAgentStatusesEqual(previous?.displayStatus, snapshot?.displayStatus) ||
       !areAgentStatusesEqual(previous?.todoStatus, snapshot?.todoStatus) ||
       !areActivityGoalsEqual(previous?.goal, snapshot?.goal);
