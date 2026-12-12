@@ -46,7 +46,7 @@ describe("backgroundCommands", () => {
       });
 
       expect(result).toBe(
-        `__MUX_EXIT_CODE_PATH='/tmp/exit_code' && __MUX_EXIT_SIGNAL_PATH='/tmp/exit_signal' && set -- "$1" "$0" "$BASH" && trap 'echo $? > "$__MUX_EXIT_CODE_PATH"' EXIT && trap ': > "$__MUX_EXIT_SIGNAL_PATH"; exit 143' TERM && cd '/home/user/project' || exit; trap '__MUX_TERM_STATUS=$?; : > "$__MUX_EXIT_SIGNAL_PATH"; exit $__MUX_TERM_STATUS' TERM; "$3" -c "$1" "$2"`
+        `__MUX_EXIT_CODE_PATH='/tmp/exit_code' && __MUX_EXIT_SIGNAL_PATH='/tmp/exit_signal' && set -- "$1" "$0" "$BASH" && trap 'echo $? > "$__MUX_EXIT_CODE_PATH"' EXIT && trap ': > "$__MUX_EXIT_SIGNAL_PATH"; exit 143' TERM && trap ': > "$__MUX_EXIT_SIGNAL_PATH"; exit 130' INT && trap ': > "$__MUX_EXIT_SIGNAL_PATH"; exit 131' QUIT && exec 3>&- && cd '/home/user/project' || exit; trap '__MUX_TERM_STATUS=$?; : > "$__MUX_EXIT_SIGNAL_PATH"; exit $__MUX_TERM_STATUS' TERM INT QUIT; "$3" -c "$1" "$2"`
       );
     });
 
@@ -209,7 +209,7 @@ describe("backgroundCommands", () => {
       });
 
       expect(result).toContain(
-        "-c 'echo '\"'\"'hello world'\"'\"'' 'bash' 'echo '\"'\"'hi'\"'\"'' >"
+        "-c 'echo '\"'\"'hello world'\"'\"'' 'bash' 'echo '\"'\"'hi'\"'\"'' 3>&1 >"
       );
     });
   });

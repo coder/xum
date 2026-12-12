@@ -60,7 +60,7 @@ import { getErrorMessage } from "@/common/utils/errors";
 import { raceWithAbortAndTimeout } from "@/node/utils/concurrency/withTimeout";
 import assert from "@/common/utils/assert";
 import type { HolderEvidence } from "@/node/utils/concurrency/processLiveness";
-import { checkProcessGroup, type ProcessGroupCheck } from "@/node/utils/processGroup";
+import { hasProcessGroups, ProcessGroupCheck } from "@/node/utils/processGroup";
 
 /**
  * Quote a path for shell commands.
@@ -169,6 +169,12 @@ const EXIT_SIGNAL_FILENAME = "exit_signal";
 /** Per-process spawn-record filenames that survive an app crash (see localBgWorkspaceDir). */
 export const BG_META_FILENAME = "meta.json";
 export const BG_EXIT_CODE_FILENAME = EXIT_CODE_FILENAME;
+/**
+ * The empty file of a record that exits with its process group (SpawnOptions.waitForProcessGroup,
+ * ExecOptions.keepProcessGroup), whose ID is the record's PID. The record settles when that group
+ * drains, not when exit_code appears or its PID exits.
+ */
+export const BG_PROCESS_GROUP_FILENAME = "process_group";
 
 /**
  * Local-filesystem directory holding this workspace's background spawn records (one
@@ -318,6 +324,8 @@ export async function spawnProcess(
     options.workspaceId,
     options.processId
   );
+  const exitsWithGroup =
+    options.waitForProcessGroup === true && spawnRecordsAreHostLocal(runtime) && hasProcessGroups();
 
   // A failed spawn must not leave a recordless process directory behind: the crash-orphan
   // probe fails closed on directories without readable metadata or an exit marker.
@@ -364,8 +372,11 @@ export async function spawnProcess(
     // the file again. A stale exit_signal would likewise withhold the new process's exit wake.
     // In the sandbox (see recordWriter), so a link a command put in place of a record folder
     // cannot make Xum create a folder where it points.
+    const groupMarker = exitsWithGroup
+      ? ` && : > ${quotePath(`${outputDir}/${BG_PROCESS_GROUP_FILENAME}`)}`
+      : "";
     const prepared = await writeRecord(
-      `mkdir -p ${quotePath(outputDir)} && rm -f ${quotePath(exitCodePath)} ${quotePath(exitSignalPath)}`
+      `mkdir -p ${quotePath(outputDir)} && rm -f ${quotePath(exitCodePath)} ${quotePath(exitSignalPath)}${groupMarker}`
     );
     if (prepared.exitCode !== 0) {
       await removeOutputDirBestEffort();
@@ -465,7 +476,7 @@ export async function spawnProcess(
       runtime,
       tempDir,
       { outputPath, exitCodePath, exitSignalPath, quotePath },
-      { pid, waitForProcessGroup: options.waitForProcessGroup }
+      exitsWithGroup ? new ProcessGroupCheck(pid) : undefined
     );
     const handle = new RuntimeBackgroundHandle(
       runtime,
@@ -695,8 +706,8 @@ class LocalFsSpawnRecordProbe implements SpawnRecordProbe {
 }
 
 /**
- * The reads of a spawned process's record. Host-local records are read with fs, and with
- * SpawnOptions.waitForProcessGroup exit with the wrapper's group: the spawn command runs the
+ * The reads of a spawned process's record. Host-local records are read with fs, and with `group`
+ * (SpawnOptions.waitForProcessGroup) exit with the wrapper's group: the spawn command runs the
  * wrapper under `set -m`, so its PID is the group ID.
  */
 async function spawnRecordProbe(
@@ -708,7 +719,7 @@ async function spawnRecordProbe(
     exitSignalPath: string;
     quotePath: (p: string) => string;
   },
-  spawned: { pid: number; waitForProcessGroup: boolean | undefined }
+  group: ProcessGroupCheck | undefined
 ): Promise<SpawnRecordProbe> {
   if (!spawnRecordsAreHostLocal(runtime)) {
     const { outputPath, exitCodePath, exitSignalPath, quotePath } = record;
@@ -718,7 +729,7 @@ async function spawnRecordProbe(
     await realRecordPath(tempDir, record.outputPath),
     await realRecordPath(tempDir, record.exitCodePath),
     await realRecordPath(tempDir, record.exitSignalPath),
-    spawned.waitForProcessGroup === true ? checkProcessGroup(spawned.pid) : undefined
+    group
   );
 }
 
@@ -1078,6 +1089,10 @@ export async function migrateToBackground(
       await realRecordPath(path.dirname(bgOutputDir), outputPath),
       options.existingOutput == null ? "" : options.existingOutput.join("\n") + "\n"
     );
+    // Before meta.json: a crash must not leave a running record whose exited shell hides its group.
+    if (execStream.processGroup != null) {
+      await writeRecordFile(path.join(realOutputDir, BG_PROCESS_GROUP_FILENAME), "");
+    }
 
     // Create handle that will continue writing to file
     const handle = new MigratedBackgroundHandle(execStream, outputDir, realOutputDir, options.kill);

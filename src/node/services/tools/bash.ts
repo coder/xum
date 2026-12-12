@@ -2141,6 +2141,7 @@ ${scriptWithEnv}`;
                 exitCode: work.exit,
                 duration: execStream.duration,
                 localProcess: execStream.localProcess,
+                processGroup: execStream.processGroup,
               };
 
               const migrateResult = await migrateToBackground(

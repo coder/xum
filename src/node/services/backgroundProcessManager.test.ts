@@ -31,7 +31,7 @@ import { getSelfIdentity, linuxBirth } from "@/node/utils/concurrency/processLiv
 import { LocalRuntime } from "@/node/runtime/LocalRuntime";
 import { makeTestEffectRunner } from "./di/testEffectRunner";
 import type { BackgroundHandle, Runtime } from "@/node/runtime/Runtime";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import * as fs from "fs/promises";
 import * as path from "path";
@@ -4950,6 +4950,53 @@ describe("BackgroundProcessManager", () => {
           await fs.chmod(workspaceDir, 0o755);
         }
       }
+    });
+
+    // A record that exits with its process group (process_group marker), its ID the record's
+    // PID: what a crash leaves of a bash-only call whose & processes outlive its shell.
+    describe("a record that exits with its process group", () => {
+      const groups: number[] = [];
+      afterEach(() => {
+        for (const pgid of groups.splice(0)) {
+          try {
+            process.kill(-pgid, "SIGKILL");
+          } catch {
+            // Drained.
+          }
+        }
+      });
+
+      /** A process group whose leader exited while its sleep runs on, or whose leader runs. */
+      async function startGroup(leaderExits: boolean): Promise<number> {
+        const script = leaderExits ? "sleep 30 & exit 0" : "sleep 30";
+        const leader = spawn("bash", ["-c", script], { detached: true, stdio: "ignore" });
+        assert(leader.pid != null, "spawn failed");
+        groups.push(leader.pid);
+        if (leaderExits) await new Promise((resolve) => leader.once("exit", resolve));
+        return leader.pid;
+      }
+
+      async function writeGroupRecord(name: string, pid: number, identity: object) {
+        await writeSpawnRecord(name, JSON.stringify({ pid, status: "running", identity }), {
+          exitCode: "0",
+        });
+        await fs.writeFile(path.join(workspaceDir, name, "process_group"), "");
+      }
+
+      it.each([
+        ["blocks while its group runs after its leader exited", true, {}, "running"],
+        // The group of a retired boot is gone, whatever group now has that ID.
+        ["is settled when it names another boot", true, { bootId: "previous-boot" }, undefined],
+        // The ID of a live group is never a new process's PID: its leader's PID was reused.
+        ["is settled when a new process holds its leader's PID", false, { birth: "x" }, undefined],
+      ] as const)("%s", async (_case, leaderExits, identityChange, state) => {
+        if (process.platform !== "linux") return;
+        const pgid = await startGroup(leaderExits);
+        await writeGroupRecord("group-record", pgid, { ...getSelfIdentity(), ...identityChange });
+
+        const blockers = await manager.getOrphanedBackgroundProcessBlockers(orphanWorkspaceId);
+        expect(blockers.map((blocker) => blocker.state)).toEqual(state == null ? [] : [state]);
+      });
     });
 
     it("treats running records under extra record dirs as live without host PID probes", async () => {
