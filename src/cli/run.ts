@@ -18,6 +18,12 @@ import * as fs from "fs/promises";
 import { createConfigStores } from "../node/config";
 import { materializeResolvedTrust, replaceRunConfig } from "./trust";
 import { runBestEffortCleanup } from "./runCleanup";
+import {
+  detectRunTrunkBranch,
+  removeDockerWorkspaceSteps,
+  runDockerWorkspace,
+  type RunDockerWorkspace,
+} from "./runRemoteWorkspace";
 import { DisposableTempDir } from "../node/services/tempDir";
 import { AgentSession, type AgentSessionChatEvent } from "../node/services/agentSession";
 import { CodexOauthService } from "../node/services/codexOauthService";
@@ -83,7 +89,6 @@ import type { InitLogger, WorkspaceInitResult } from "../node/runtime/Runtime";
 import { DockerRuntime } from "../node/runtime/DockerRuntime";
 import { createRuntime, runFullInit } from "../node/runtime/runtimeFactory";
 import type { Runtime } from "../node/runtime/Runtime";
-import { execSync } from "child_process";
 import { getParseOptions } from "./argv";
 import type { ExperimentId } from "../common/constants/experiments";
 import {
@@ -709,6 +714,7 @@ async function main(): Promise<number> {
   // total + delta-since-last-step, making it easy to see which remote phase
   // (sync / fetch / worktree add / hook) dominates startup latency.
   let workspacePath = projectDir;
+  let dockerWorkspace: RunDockerWorkspace | null = null;
   if (runtimeConfig.type === "docker" || runtimeConfig.type === "ssh") {
     // STARTUP-PERF: For SSH runtimes with a tilde-prefixed `srcBaseDir`
     // (e.g. `~/mux`), resolve the tilde to an absolute remote path *once*
@@ -740,17 +746,7 @@ async function main(): Promise<number> {
     // Use a sanitized branch name (CLI runs are typically one-off, no real branch needed)
     const branchName = `cli-${workspaceId.replace(/[^a-zA-Z0-9-]/g, "-")}`;
 
-    // Detect trunk branch from repo
-    let trunkBranch = "main";
-    try {
-      const symbolic = execSync("git symbolic-ref refs/remotes/origin/HEAD", {
-        cwd: projectDir,
-        encoding: "utf-8",
-      }).trim();
-      trunkBranch = symbolic.replace("refs/remotes/origin/", "");
-    } catch {
-      // Fallback to main
-    }
+    const trunkBranch = await detectRunTrunkBranch(projectDir);
 
     // Effective trust (including main-repo fallback for linked worktrees) was
     // resolved and materialized into the ephemeral config above.
@@ -818,6 +814,7 @@ async function main(): Promise<number> {
     // Docker maps to /src in-container; SSH returns the remote checkout path.
     // eslint-disable-next-line @typescript-eslint/no-non-null-assertion -- legacy site from before the ban; remove when touching this line
     workspacePath = createResult.workspacePath!;
+    dockerWorkspace = runDockerWorkspace(runtimeConfig, runtime, projectDir, branchName);
   }
 
   // Initialize workspace metadata (ephemeral - stored in temp dir)
@@ -825,6 +822,7 @@ async function main(): Promise<number> {
     workspacePath,
     projectName: path.basename(projectDir),
     runtimeConfig,
+    runtimeIdentity: dockerWorkspace,
   });
 
   // Note: taskService.initialize() is intentionally NOT called. It resumes tasks from a
@@ -994,6 +992,15 @@ async function main(): Promise<number> {
     toolCallArgs.clear();
   };
 
+  // The stream-end event reaches the chat listener before the session finishes its
+  // stream-end handling, which can complete or pause the goal (a goal turn that ends
+  // with text alone). Wait for the session to go idle too, so the next goal read sees
+  // that outcome instead of requesting a continuation the finished goal never starts.
+  const waitForTurnEnd = async (): Promise<void> => {
+    await streamWaits.waitForCompletion();
+    await session.waitForIdle();
+  };
+
   const sendAndAwait = async (msg: string, options: SendMessageOptions): Promise<void> => {
     streamWaits.arm();
     const sendResult = await session.sendMessage(
@@ -1027,7 +1034,7 @@ async function main(): Promise<number> {
       }
       throw new Error(`Failed to send message: ${formattedError}`);
     }
-    await streamWaits.waitForCompletion();
+    await waitForTurnEnd();
   };
 
   const getGoal = async (): Promise<GoalRecordV1 | null> => {
@@ -1392,7 +1399,7 @@ async function main(): Promise<number> {
               workspaceGoalService.checkGoalContinuationEligibility(workspaceId, nowMs),
             prepareForContinuation: () => streamWaits.prepareForContinuation(),
             waitForStreamStarted: (timeoutMs) => streamWaits.waitForStreamStarted(timeoutMs),
-            waitForCompletion: () => streamWaits.waitForCompletion(),
+            waitForCompletion: waitForTurnEnd,
             streamStartTimeoutMs: CLI_GOAL_STREAM_START_TIMEOUT_MS,
             isSessionBudgetExceeded: () => budgetExceeded,
             nowMs: Date.now,
@@ -1522,6 +1529,7 @@ async function main(): Promise<number> {
             ]),
         // After the processes end, so none keeps the bridge into teardown.
         { name: "xumToolBridge.stop", run: () => xumToolBridge.stop() },
+        ...removeDockerWorkspaceSteps(dockerWorkspace, keepBackgroundProcesses),
         // Hygiene, as in ServiceContainer.dispose: the watches are non-persistent, so they
         // never hold the process open, but no callback reaches torn-down services.
         { name: "config.stopWatchingConfigFile", run: () => config.stopWatchingConfigFile() },
