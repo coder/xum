@@ -7,7 +7,7 @@ import {
   MARKDOWN_MEDIA_TYPE,
   normalizeAttachmentMediaType,
 } from "@/common/utils/attachments/supportedAttachmentMediaTypes";
-import type { FileStat, Runtime } from "@/node/runtime/Runtime";
+import { isRuntimePathAbsentError, type FileStat, type Runtime } from "@/node/runtime/Runtime";
 import type { FileToolSandboxContext } from "@/node/services/agentSandbox/fileToolSandbox";
 import { shescape } from "@/node/runtime/streamUtils";
 import { resolvePathWithinCwd } from "@/node/services/tools/fileCommon";
@@ -93,6 +93,8 @@ function buildTooLargeMessage(bytes: number): string {
 
 /** Why a path opened no file, when it is the path's fault: it names none, or none readable. */
 function missingFileReason(error: unknown): "File not found" | "Permission denied" | null {
+  // Exec-backed runtimes (SSH, Docker, Coder) carry ENOENT on the error's cause, not its message.
+  if (isRuntimePathAbsentError(error)) return "File not found";
   const message = getErrorMessage(error);
   if (message.includes("ENOENT") || message.toLowerCase().includes("not found")) {
     return "File not found";
@@ -120,7 +122,9 @@ function expandScratchDir(filePath: string, scratchDir: string | undefined): str
 // The scratch files a model renders sit at most a few folders deep (`f/sheet0.jpg` in run 3).
 const SCRATCH_MATCH_DEPTH = 4;
 const MAX_SCRATCH_MATCHES = 5;
-const SCRATCH_MATCH_TIMEOUT_SECONDS = 5;
+// The hint is optional and the call waits for it: a huge scratch tree on a slow remote disk must not
+// hold a missing file's answer for long.
+const SCRATCH_MATCH_TIMEOUT_SECONDS = 1;
 
 /**
  * Files under the scratch dir with the missing file's name. A failed search finds none: the hint
