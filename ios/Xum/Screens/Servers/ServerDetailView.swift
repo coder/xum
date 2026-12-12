@@ -54,6 +54,7 @@ struct ServerDetailView: View {
             Section("Server") {
                 LabeledContent("Version", value: model.servers.status[serverID]?.version ?? server.lastVersion ?? "Unknown")
             }
+            if status.isConnected { UpdatesSection(server: server) }
         }
         .listStyle(.insetGrouped)
         .navigationTitle(server.name)
@@ -249,6 +250,167 @@ struct MovedLine: View {
                 .textStyle(.caption)
                 .foregroundStyle(XumColor.contentLink)
         }
+    }
+}
+
+/// The Updates controls of this server, the web About dialog's section (AboutDialog.tsx): channel,
+/// check, download, install & restart with the blockers, and the recovery buttons per error. Shown
+/// only while the server answers; its store is cancelled when the screen goes away.
+struct UpdatesSection: View {
+    @Environment(AppModel.self) private var model
+    let server: ServerRecord
+    @State private var store: ServerUpdatesStore?
+
+    var body: some View {
+        Section("Updates") {
+            if let store {
+                updatesRows(store)
+            } else {
+                Text("Checking the update service…")
+                    .textStyle(.caption).foregroundStyle(XumColor.contentSecondary)
+            }
+        }
+        .task(id: server.id) {
+            let s = ServerUpdatesStore(client: model.servers.client(for: server))
+            store = s
+            await s.follow()
+        }
+        .onDisappear { store = nil }
+    }
+
+    private func updatesRows(_ store: ServerUpdatesStore) -> some View {
+        let offers = store.offers
+        let busy = store.pendingAction != nil
+        return Group {
+            if case .unsupported(let reason) = store.status {
+                Text(reason).textStyle(.caption).foregroundStyle(XumColor.contentSecondary)
+            } else {
+                if store.channel != nil { channelRow(store) }
+                actionRow(store, offers, busy)
+                statusRow(store, offers, busy)
+            }
+        }
+    }
+
+    private func channelRow(_ store: ServerUpdatesStore) -> some View {
+        let busy = store.pendingAction != nil || store.channelLoading || store.status == .checking || store.isRestarting
+        return VStack(alignment: .leading, spacing: 4) {
+            Picker("Channel", selection: Binding(
+                get: { store.channel },
+                set: { if let next = $0, next != store.channel { Task { await store.setChannel(next) } } }
+            )) {
+                ForEach(store.supportedChannels, id: \.self) { option in
+                    Text(option.label).tag(option)
+                }
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .disabled(busy)
+            if let description = store.channel?.description {
+                Text(description).textStyle(.caption).foregroundStyle(XumColor.contentSecondary)
+            }
+        }
+    }
+
+    private func actionRow(_ store: ServerUpdatesStore, _ offers: ServerUpdatesStore.Offers, _ busy: Bool) -> some View {
+        HStack(spacing: 12) {
+            if offers.checks {
+                Button("Check for Updates") {
+                    Task { await store.checkForUpdates() }
+                }
+                .buttonStyle(.bordered)
+                .disabled(busy || store.status == .checking || store.isRestarting)
+            }
+            if offers.checksAgain {
+                Button(store.isCheckError ? "Try again" : "Check again") {
+                    Task { await store.checkForUpdates() }
+                }
+                .buttonStyle(.bordered)
+                .disabled(busy)
+            }
+            if offers.downloads || offers.retriesDownload {
+                Button(offers.retriesDownload ? "Retry download" : "Download") {
+                    Task { await store.download() }
+                }
+                .buttonStyle(.bordered)
+                .disabled(busy)
+            }
+            if offers.installs {
+                Button(store.pendingAction == .install ? "Installing…" : "Install & restart") {
+                    Task { await store.install() }
+                }
+                .buttonStyle(.bordered)
+                .disabled(busy)
+            }
+        }
+    }
+
+    private func statusRow(_ store: ServerUpdatesStore, _ offers: ServerUpdatesStore.Offers, _ busy: Bool) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            switch store.status {
+            case .checking:
+                Text("Checking for updates…").textStyle(.caption).foregroundStyle(XumColor.contentSecondary)
+            case .available(let version):
+                Text("Update available: \(version)").textStyle(.caption).monospacedDigit()
+            case .downloading(let percent):
+                if let percent {
+                    Text("Downloading update: \(Int(percent))%").textStyle(.caption).monospacedDigit()
+                    ProgressView(value: percent / 100)
+                } else {
+                    Text("Downloading update…").textStyle(.caption).foregroundStyle(XumColor.contentSecondary)
+                }
+            case .downloaded(let version), .installBlocked(let version, _):
+                Text("Ready to install: \(version)").textStyle(.caption).monospacedDigit()
+            case .restarting(let version):
+                Text("Restarting to install \(version)…")
+                    .textStyle(.caption).foregroundStyle(XumColor.contentSecondary)
+            case .upToDate:
+                Text("Xum is up to date.").textStyle(.caption).foregroundStyle(XumColor.contentSecondary)
+            case .idle:
+                Text("Run a manual check to look for updates.")
+                    .textStyle(.caption).foregroundStyle(XumColor.contentSecondary)
+            case .error(let phase, let message):
+                Text(ServerUpdatesStore.errorText(phase, message)).textStyle(.caption).foregroundStyle(XumColor.warning)
+            case .unsupported:
+                EmptyView()
+            }
+            if case .installBlocked(_, let blockers) = store.status {
+                blockerRows(blockers, store)
+            }
+            if offers.retriesInstall {
+                Button("Try install again") {
+                    Task { await store.install() }
+                }
+                .buttonStyle(.bordered)
+                .disabled(busy)
+            }
+            if case .restarting = store.status {
+                Text("The server is restarting; this screen reconnects when it answers again.")
+                    .textStyle(.caption).foregroundStyle(XumColor.contentSecondary)
+            }
+        }
+    }
+
+    private func blockerRows(_ blockers: [RestartBlocker], _ store: ServerUpdatesStore) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text("Finish or stop this work, then retry the restart:").textStyle(.caption)
+            ForEach(Array(blockers.enumerated()), id: \.offset) { _, blocker in
+                Text("\(ServerUpdates.blockerLabel(blocker.kind)): \(blocker.count)\(namesSuffix(blocker.workspaceNames))")
+                    .textStyle(.caption).foregroundStyle(XumColor.contentSecondary).monospacedDigit()
+            }
+            Button(store.pendingAction == .forceInstall ? "Restarting…" : "Restart anyway") {
+                Task { await store.install(force: true) }
+            }
+            .buttonStyle(.bordered)
+            .disabled(store.pendingAction != nil)
+            Text("Interrupts the work listed above.")
+                .textStyle(.caption).foregroundStyle(XumColor.contentSecondary)
+        }
+    }
+
+    private func namesSuffix(_ names: [String]) -> String {
+        let formatted = ServerUpdates.formatBlockerWorkspaceNames(names)
+        return formatted.isEmpty ? "" : " (\(formatted))"
     }
 }
 
