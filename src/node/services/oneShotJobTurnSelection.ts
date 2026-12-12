@@ -21,7 +21,6 @@ const TURN_AI_SELECTION_SCHEMA = SendMessageOptionsSchema.pick({
 /** A send as its history row recorded it. */
 interface RecordedSend {
   options: StartupRetrySendOptions;
-  type: string | undefined;
   sentAtMs: number | undefined;
   /** A wake, a report or another turn Xum started on its own: it saves no selection. */
   automatic: boolean;
@@ -36,7 +35,6 @@ function recordedSend(message: MuxMessage): RecordedSend | null {
   if (role !== "user" || metadata?.retrySendOptions == null) return null;
   return {
     options: metadata.retrySendOptions,
-    type: metadata.muxMetadata?.type,
     sentAtMs: metadata.timestamp,
     automatic: metadata.synthetic === true && metadata.retrySendOptions.agentInitiated === true,
   };
@@ -54,9 +52,9 @@ function judgeSend(send: RecordedSend, jobStartedAtMs: number): SendVerdict {
     // on-send compaction, counts as saved, which can only fall back to the saved selection.
     return oneShot || send.automatic ? "keep looking" : { selection: null };
   }
-  // The turn that started the job. A delegated workspace turn keeps its own rule: once closed,
-  // its per-turn overrides do not outlive it (getDelegatedTurnContinuationSendOptions).
-  if (!oneShot || send.type === "workspace-turn-task") return { selection: null };
+  // The turn that started the job. A closed delegated turn counts like any other: its job
+  // continues on its model, under the workspace's saved agent.
+  if (!oneShot) return { selection: null };
   const parsed = TURN_AI_SELECTION_SCHEMA.safeParse(send.options);
   return { selection: parsed.success ? parsed.data : null };
 }

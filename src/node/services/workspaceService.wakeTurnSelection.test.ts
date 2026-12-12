@@ -289,7 +289,7 @@ describe("the selection a background job's wake turn runs on", () => {
     });
   });
 
-  test("a job a closed delegated turn started wakes on the saved selection", async () => {
+  test("a job a closed delegated turn started wakes on that turn's selection", async () => {
     await withHarness(async (h) => {
       // A delegating agent's turn with its own selection, which saved nothing; its final answer
       // closed it before the job's wake.
@@ -304,7 +304,7 @@ describe("the selection a background job's wake turn runs on", () => {
           timestamp: Date.now(),
           muxMetadata: correlation,
           retrySendOptions: {
-            ...ONE_SHOT,
+            ...OTHER,
             agentId: "exec",
             skipAiSettingsPersistence: true,
             agentInitiated: true,
@@ -321,8 +321,8 @@ describe("the selection a background job's wake turn runs on", () => {
       );
 
       expect(await h.wakeOn(job)).toEqual({
-        model: SAVED.model,
-        thinkingLevel: SAVED.thinkingLevel,
+        model: OTHER.model,
+        thinkingLevel: OTHER.thinkingLevel,
       });
     });
   });
