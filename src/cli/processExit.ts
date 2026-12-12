@@ -84,10 +84,6 @@ export function trackWrites(stream: TrackedStream): void {
  */
 const CLOSED_READER_EXIT_CODE = 141;
 
-function isEpipeError(error: unknown): boolean {
-  return typeof error === "object" && error !== null && "code" in error && error.code === "EPIPE";
-}
-
 /**
  * Counts stdout and stderr writes from here on; call it before the command writes output. Once
  * stdout's reader is gone (`xum run --json | head`), no output can reach anyone, so the process
@@ -96,8 +92,8 @@ function isEpipeError(error: unknown): boolean {
 export function trackStdioWrites(): void {
   trackWrites(process.stdout);
   trackWrites(process.stderr);
-  process.stdout.on("error", (error) => {
-    if (!isEpipeError(error)) throw error;
+  process.stdout.on("error", (error: NodeJS.ErrnoException) => {
+    if (error.code !== "EPIPE") throw error;
     process.exit(CLOSED_READER_EXIT_CODE);
   });
 }
