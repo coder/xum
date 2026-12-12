@@ -67,7 +67,7 @@ export interface WrapperScriptOptions {
  *   trap 'signaled=1' TERM INT QUIT;
  *   { ( trap - INT QUIT; exec "$3" -c "$1" "$2" 3>&- ) & trap '' TERM INT QUIT; exec 3>&-;
  *     wait $!; echo $? > exit_code.script; } & runner=$!; exec 3>&-;
- *   while wait $runner; kill -0 $runner; do :; done; read status < exit_code.script;
+ *   while wait $runner; [ $? -gt 128 ] && kill -0 $runner; do :; done; read status < exit_code.script;
  *   [ -z "$signaled" ] || : > exit_signal; exit $status
  *
  * The user script is not part of the wrapper: buildSpawnCommand passes it as `$1`, and the
@@ -156,7 +156,8 @@ export function buildWrapperScript(options: WrapperScriptOptions): string {
   // and so the `bash: line N:` prefix of its error messages, the same as the wrapper's. The
   // signal note is cleared first, so an env export of the same name cannot fake a signal. With no
   // status file, something killed the runner itself, which only SIGKILL can: the wrapper records
-  // that kill's code.
+  // that kill's code. The loop waits again only after a signal cut the wait short while the runner
+  // lives; a runner that is gone ends it, even when bash lost its status (`wait` then says 127).
   return buildGuardedCommand(
     parts,
     [
@@ -164,7 +165,7 @@ export function buildWrapperScript(options: WrapperScriptOptions): string {
       "trap '__MUX_SIGNALED=1' TERM INT QUIT",
       `{ ( trap - INT QUIT; exec "$3" -c "$1" "$2" 3>&- ) & trap '' TERM INT QUIT; exec 3>&-; wait "$!"; echo "$?" > "${SCRIPT_STATUS_PATH}"; } & __MUX_RUNNER=$!`,
       "exec 3>&-",
-      'while wait "$__MUX_RUNNER" 2>/dev/null; kill -0 "$__MUX_RUNNER" 2>/dev/null; do :; done',
+      'while wait "$__MUX_RUNNER" 2>/dev/null; [ "$?" -gt 128 ] && kill -0 "$__MUX_RUNNER" 2>/dev/null; do :; done',
       `__MUX_STATUS=${EXIT_CODE_SIGKILL}`,
       `{ read -r __MUX_STATUS < "${SCRIPT_STATUS_PATH}"; } 2>/dev/null`,
       '[ -z "$__MUX_SIGNALED" ] || : > "$__MUX_EXIT_SIGNAL_PATH"',
