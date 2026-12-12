@@ -60,7 +60,7 @@ import { getErrorMessage } from "@/common/utils/errors";
 import { raceWithAbortAndTimeout } from "@/node/utils/concurrency/withTimeout";
 import assert from "@/common/utils/assert";
 import type { HolderEvidence } from "@/node/utils/concurrency/processLiveness";
-import { checkProcessGroup, type ProcessGroupCheck } from "@/node/utils/processGroup";
+import { hasProcessGroups, ProcessGroupCheck } from "@/node/utils/processGroup";
 
 /**
  * Quote a path for shell commands.
@@ -169,6 +169,12 @@ const EXIT_SIGNAL_FILENAME = "exit_signal";
 /** Per-process spawn-record filenames that survive an app crash (see localBgWorkspaceDir). */
 export const BG_META_FILENAME = "meta.json";
 export const BG_EXIT_CODE_FILENAME = EXIT_CODE_FILENAME;
+/**
+ * The empty file of a record that exits with its process group (SpawnOptions.waitForProcessGroup,
+ * ExecOptions.keepProcessGroup), whose ID is the record's PID. The record settles when that group
+ * drains, not when exit_code appears or its PID exits.
+ */
+export const BG_PROCESS_GROUP_FILENAME = "process_group";
 
 /**
  * Local-filesystem directory holding this workspace's background spawn records (one
@@ -318,6 +324,7 @@ export async function spawnProcess(
     options.workspaceId,
     options.processId
   );
+  const exitsWithGroup = spawnExitsWithGroup(runtime, options);
 
   // A failed spawn must not leave a recordless process directory behind: the crash-orphan
   // probe fails closed on directories without readable metadata or an exit marker.
@@ -413,8 +420,9 @@ export async function spawnProcess(
   // its network allow list until it ends: the handle releases it then.
   let releaseSandboxNetwork = (): void => undefined;
   try {
-    // No timeout - the spawn command backgrounds the process and returns immediately
-    const result = await execBuffered(runtime, spawnCommand, {
+    // No exec timeout: the spawn command backgrounds the process and returns once the wrapper's
+    // traps are set, and execSpawnCommand stops waiting for that past its deadline.
+    const result = await execSpawnCommand(runtime, spawnCommand, {
       cwd: FALLBACK_CWD,
       env: wrapperEnv,
       pathEnv: { ...options.pathEnv, [BACKGROUND_CWD_ENV]: options.cwd },
@@ -465,7 +473,7 @@ export async function spawnProcess(
       runtime,
       tempDir,
       { outputPath, exitCodePath, exitSignalPath, quotePath },
-      { pid, waitForProcessGroup: options.waitForProcessGroup }
+      { pid, exitsWithGroup }
     );
     const handle = new RuntimeBackgroundHandle(
       runtime,
@@ -474,7 +482,8 @@ export async function spawnProcess(
       quotePath,
       probe,
       releaseSandboxNetwork,
-      writeRecord
+      writeRecord,
+      groupMarkerCommand(exitsWithGroup, outputDir, quotePath)
     );
     return { success: true, handle, pid, outputDir };
   } catch (error) {
@@ -498,6 +507,67 @@ export async function spawnProcess(
       error: `Failed to spawn background process: ${errorMessage}`,
     };
   }
+}
+
+/**
+ * How long a spawn waits, from its start, for the wrapper to set its traps and close fd 3
+ * (buildWrapperScript). That takes milliseconds: only a process that inherited fd 3 holds it
+ * longer, and buildSpawnCommand hides BASH_ENV so that the wrapper's shell starts none.
+ */
+export const SPAWN_HANDSHAKE_TIMEOUT_MS = 10_000;
+
+/**
+ * Runs a spawn command and returns its output and code, like execBuffered. Past `timeoutMs` it
+ * stops waiting for the output to end and returns what the command printed by then, with the
+ * shell's code (0 when the shell has not reported one): the PID it printed names a process that
+ * runs on, as before the handshake, but a kill in its first instant can find no traps.
+ */
+export async function execSpawnCommand(
+  runtime: Runtime,
+  command: string,
+  options: ExecOptions,
+  timeoutMs = SPAWN_HANDSHAKE_TIMEOUT_MS
+): Promise<{ stdout: string; stderr: string; exitCode: number }> {
+  const deadline = new AbortController();
+  const stream = await runtime.exec(command, { ...options, abortSignal: deadline.signal });
+  await stream.stdin.close();
+  const stdout = collectStream(stream.stdout);
+  const stderr = collectStream(stream.stderr);
+  let shellCode: number | undefined;
+  void stream.exitCode.then(
+    (code) => (shellCode = code),
+    () => undefined
+  );
+  const ended = await raceWithAbortAndTimeout(
+    Promise.all([stdout.ended, stderr.ended, stream.exitCode]),
+    { timeoutMs }
+  );
+  if (ended.kind === "ok") {
+    return { stdout: stdout.text(), stderr: stderr.text(), exitCode: ended.value[2] };
+  }
+  log.debug(`execSpawnCommand: the spawn's output was still open after ${timeoutMs} ms`);
+  deadline.abort();
+  await Promise.all([stdout.cancel(), stderr.cancel()]);
+  return { stdout: stdout.text(), stderr: stderr.text(), exitCode: shellCode ?? 0 };
+}
+
+/** Reads a stream to its end, or until `cancel`; `text` is what it read so far. */
+function collectStream(stream: ReadableStream<Uint8Array>) {
+  const reader = stream.getReader();
+  const chunks: Uint8Array[] = [];
+  const ended = (async () => {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) return;
+      chunks.push(value);
+    }
+  })();
+  void ended.catch(() => undefined);
+  return {
+    ended,
+    text: () => Buffer.concat(chunks).toString("utf8"),
+    cancel: () => reader.cancel().catch(() => undefined),
+  };
 }
 
 /**
@@ -694,10 +764,26 @@ class LocalFsSpawnRecordProbe implements SpawnRecordProbe {
   }
 }
 
+/** Whether a spawn's record exits with its group: SpawnOptions.waitForProcessGroup, where it applies. */
+function spawnExitsWithGroup(runtime: Runtime, options: SpawnOptions): boolean {
+  return (
+    options.waitForProcessGroup === true && spawnRecordsAreHostLocal(runtime) && hasProcessGroups()
+  );
+}
+
+/** The step of writeMeta that creates the record's process_group marker, if it has one. */
+function groupMarkerCommand(
+  exitsWithGroup: boolean,
+  outputDir: string,
+  quotePath: (p: string) => string
+): string {
+  return exitsWithGroup ? ` && : > ${quotePath(`${outputDir}/${BG_PROCESS_GROUP_FILENAME}`)}` : "";
+}
+
 /**
- * The reads of a spawned process's record. Host-local records are read with fs, and with
- * SpawnOptions.waitForProcessGroup exit with the wrapper's group: the spawn command runs the
- * wrapper under `set -m`, so its PID is the group ID.
+ * The reads of a spawned process's record. Host-local records are read with fs, and when they
+ * exit with the wrapper's group (spawnExitsWithGroup) they settle when it drains: the spawn
+ * command runs the wrapper under `set -m`, so its PID is the group ID.
  */
 async function spawnRecordProbe(
   runtime: Runtime,
@@ -708,7 +794,7 @@ async function spawnRecordProbe(
     exitSignalPath: string;
     quotePath: (p: string) => string;
   },
-  spawned: { pid: number; waitForProcessGroup: boolean | undefined }
+  spawned: { pid: number; exitsWithGroup: boolean }
 ): Promise<SpawnRecordProbe> {
   if (!spawnRecordsAreHostLocal(runtime)) {
     const { outputPath, exitCodePath, exitSignalPath, quotePath } = record;
@@ -718,7 +804,7 @@ async function spawnRecordProbe(
     await realRecordPath(tempDir, record.outputPath),
     await realRecordPath(tempDir, record.exitCodePath),
     await realRecordPath(tempDir, record.exitSignalPath),
-    spawned.waitForProcessGroup === true ? checkProcessGroup(spawned.pid) : undefined
+    spawned.exitsWithGroup ? new ProcessGroupCheck(spawned.pid) : undefined
   );
 }
 
@@ -850,7 +936,9 @@ class RuntimeBackgroundHandle implements BackgroundHandle {
     private readonly probe: SpawnRecordProbe,
     /** Ends the process's sandbox network allow list (ExecOptions.keepSandboxNetwork). */
     private readonly releaseSandboxNetwork: () => void,
-    private readonly writeRecord: RecordWrite
+    private readonly writeRecord: RecordWrite,
+    /** Runs after each meta.json write (groupMarkerCommand). */
+    private readonly afterMetaWrite: string
   ) {
     if (spawnRecordsAreHostLocal(runtime)) {
       this.localProcess = getLocalProcessEvidence(pid);
@@ -951,7 +1039,11 @@ class RuntimeBackgroundHandle implements BackgroundHandle {
     // cannot be written); status-update callers wrap this in their own best-effort catch.
     const metaPath = this.quotePath(`${this.outputDir}/${BG_META_FILENAME}`);
     // In the sandbox (see recordWriter), which refuses a write through a symlink out of /tmp.
-    const result = await this.writeRecord(`cat > ${metaPath} << 'METAEOF'\n${metaJson}\nMETAEOF`);
+    // The process_group marker comes after meta.json: until meta.json exists, a crash leaves
+    // the exit marker to settle the record, as for any spawn.
+    const result = await this.writeRecord(
+      `cat > ${metaPath} << 'METAEOF'${this.afterMetaWrite}\n${metaJson}\nMETAEOF`
+    );
     if (result.exitCode !== 0) {
       throw new Error(`writeMeta failed with exit code ${result.exitCode}: ${result.stderr}`);
     }
@@ -1078,6 +1170,10 @@ export async function migrateToBackground(
       await realRecordPath(path.dirname(bgOutputDir), outputPath),
       options.existingOutput == null ? "" : options.existingOutput.join("\n") + "\n"
     );
+    // Before meta.json: a crash must not leave a running record whose exited shell hides its group.
+    if (execStream.processGroup != null) {
+      await writeRecordFile(path.join(realOutputDir, BG_PROCESS_GROUP_FILENAME), "");
+    }
 
     // Create handle that will continue writing to file
     const handle = new MigratedBackgroundHandle(execStream, outputDir, realOutputDir, options.kill);

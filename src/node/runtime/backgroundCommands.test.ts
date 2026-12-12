@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, it, expect } from "bun:test";
-import { execFileSync, execSync, spawnSync } from "child_process";
+import { execFileSync, execSync, spawn, spawnSync } from "child_process";
 import * as fs from "fs/promises";
 import * as os from "os";
 import * as path from "path";
@@ -46,7 +46,7 @@ describe("backgroundCommands", () => {
       });
 
       expect(result).toBe(
-        `__MUX_EXIT_CODE_PATH='/tmp/exit_code' && __MUX_EXIT_SIGNAL_PATH='/tmp/exit_signal' && set -- "$1" "$0" "$BASH" && trap 'echo $? > "$__MUX_EXIT_CODE_PATH"' EXIT && trap ': > "$__MUX_EXIT_SIGNAL_PATH"; exit 143' TERM && cd '/home/user/project' || exit; trap '__MUX_TERM_STATUS=$?; : > "$__MUX_EXIT_SIGNAL_PATH"; exit $__MUX_TERM_STATUS' TERM; "$3" -c "$1" "$2"`
+        `__MUX_EXIT_CODE_PATH='/tmp/exit_code' && __MUX_EXIT_SIGNAL_PATH='/tmp/exit_signal' && set -- "$1" "$0" "$BASH" && trap 'echo $? > "$__MUX_EXIT_CODE_PATH"' EXIT && trap ': > "$__MUX_EXIT_SIGNAL_PATH"; exit 143' TERM && trap ': > "$__MUX_EXIT_SIGNAL_PATH"; exit 130' INT && trap ': > "$__MUX_EXIT_SIGNAL_PATH"; exit 131' QUIT && exec 3>&- && { [ -z "\${__MUX_BASH_ENV+x}" ] || export BASH_ENV="$__MUX_BASH_ENV"; } && unset __MUX_BASH_ENV && cd '/home/user/project' || exit; trap '__MUX_TERM_STATUS=$?; : > "$__MUX_EXIT_SIGNAL_PATH"; exit $__MUX_TERM_STATUS' TERM INT QUIT; "$3" -c "$1" "$2"`
       );
     });
 
@@ -184,7 +184,8 @@ describe("backgroundCommands", () => {
         outputPath: "/tmp/output.log",
       });
 
-      expect(result).toMatch(/^\(set -m; nohup 'bash' -c /);
+      expect(result).toMatch(/^\(set -m; /);
+      expect(result).toContain("; nohup 'bash' -c ");
       expect(result).toContain("> '/tmp/output.log' 2>&1");
       expect(result).toContain("< /dev/null");
       expect(result).toContain("& echo $!)");
@@ -209,7 +210,7 @@ describe("backgroundCommands", () => {
       });
 
       expect(result).toContain(
-        "-c 'echo '\"'\"'hello world'\"'\"'' 'bash' 'echo '\"'\"'hi'\"'\"'' >"
+        "-c 'echo '\"'\"'hello world'\"'\"'' 'bash' 'echo '\"'\"'hi'\"'\"'' 3>&1 >"
       );
     });
   });
@@ -264,7 +265,7 @@ describe("backgroundCommands", () => {
       await fs.rm(root, { recursive: true, force: true });
     });
 
-    const spawnScript = (script: string, env?: Record<string, string>) => {
+    const buildScriptSpawn = (script: string, env?: Record<string, string>) => {
       const exitCodePath = path.join(root, "exit_code");
       const outputPath = path.join(root, "output.log");
       const spawnCommand = buildSpawnCommand({
@@ -277,10 +278,31 @@ describe("backgroundCommands", () => {
         script,
         outputPath,
       });
-      const pid = parsePid(execFileSync("bash", ["-c", spawnCommand], { encoding: "utf-8" }));
+      return { spawnCommand, exitCodePath, outputPath };
+    };
+
+    const recordPid = (output: string) => {
+      const pid = parsePid(output);
       if (pid == null) throw new Error("the spawn command printed no PID");
       pids.push(pid);
+      return pid;
+    };
+
+    const spawnScript = (script: string, env?: Record<string, string>) => {
+      const { spawnCommand, exitCodePath, outputPath } = buildScriptSpawn(script, env);
+      const pid = recordPid(execFileSync("bash", ["-c", spawnCommand], { encoding: "utf-8" }));
       return { pid, exitCodePath, outputPath };
+    };
+
+    // Like the executor, reads the spawn command's output to its end, not only to its exit
+    // (Bun's execFileSync returns at exit): the end is the wrapper's signal that its traps are set.
+    const spawnScriptToEnd = async (script: string) => {
+      const { spawnCommand, exitCodePath } = buildScriptSpawn(script);
+      const child = spawn("bash", ["-c", spawnCommand], { stdio: ["ignore", "pipe", "inherit"] });
+      let output = "";
+      child.stdout.on("data", (chunk: Buffer) => (output += chunk.toString()));
+      await new Promise<void>((resolve) => child.stdout.on("end", resolve));
+      return { pid: recordPid(output), exitCodePath };
     };
 
     const waitForFile = async (filePath: string, contains: string): Promise<string | null> => {
@@ -355,21 +377,74 @@ describe("backgroundCommands", () => {
       },
     ];
 
+    // Several rounds: the wrapper and the script each get the signal, and the order in which they
+    // handle it is a fresh race each time.
+    const SIGNAL_ROUNDS = 10;
     for (const c of signalCases) {
       it(`marks a signal only when the wrapper got one: ${c.name}`, async () => {
-        const { pid, exitCodePath, outputPath } = spawnScript(c.script);
-        if (c.signaled) {
-          expect(await waitForFile(outputPath, "started")).not.toBeNull();
-          process.kill(-pid, "SIGTERM");
+        const exitSignalPath = path.join(root, "exit_signal");
+        for (let round = 0; round < SIGNAL_ROUNDS; round++) {
+          for (const file of ["exit_code", "exit_signal", "output.log"]) {
+            await fs.rm(path.join(root, file), { force: true });
+          }
+          const { pid, exitCodePath, outputPath } = spawnScript(c.script);
+          if (c.signaled) {
+            expect(await waitForFile(outputPath, "started")).not.toBeNull();
+            process.kill(-pid, "SIGTERM");
+          }
+          expect({ round, exitCode: await recordedExitCode(exitCodePath) }).toEqual({
+            round,
+            exitCode: c.exitCode,
+          });
+          // Created before exit_code, so its absence now is final.
+          const marker = await fs.lstat(exitSignalPath).then(
+            () => true,
+            () => false
+          );
+          expect(marker).toBe(c.signaled);
         }
-        expect(await recordedExitCode(exitCodePath)).toBe(c.exitCode);
-        // Created before exit_code, so its absence now is final.
-        const marker = await fs.lstat(path.join(root, "exit_signal")).then(
-          () => true,
-          () => false
-        );
-        expect(marker).toBe(c.signaled);
-      });
+      }, 30000);
+    }
+
+    // The spawn command returns once the wrapper's traps are set, so a kill as soon as it returns
+    // must settle the record with the signal marked: the wrapper's trap exits 128 plus the signal,
+    // or, when the kill missed the script's bash between its fork and its exec, records the
+    // script's own exit once it ends. Each round is a fresh race.
+    const earlyKills: ReadonlyArray<{ signal: NodeJS.Signals; exitCode: number }> = [
+      { signal: "SIGTERM", exitCode: 143 },
+      { signal: "SIGINT", exitCode: 130 },
+    ];
+    const EARLY_KILL_ROUNDS = 20;
+    const groupGone = async (pid: number) => {
+      const deadline = Date.now() + 2000;
+      while (Date.now() < deadline) {
+        try {
+          process.kill(-pid, 0);
+        } catch {
+          return true;
+        }
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      }
+      return false;
+    };
+
+    for (const c of earlyKills) {
+      it(`settles with the signal marked after a ${c.signal} as soon as the spawn returns`, async () => {
+        const exitSignalPath = path.join(root, "exit_signal");
+        for (let round = 0; round < EARLY_KILL_ROUNDS; round++) {
+          await fs.rm(path.join(root, "exit_code"), { force: true });
+          await fs.rm(exitSignalPath, { force: true });
+          const { pid, exitCodePath } = await spawnScriptToEnd("sleep 1");
+          process.kill(-pid, c.signal);
+          const exitCode = await recordedExitCode(exitCodePath);
+          expect({ round, settled: exitCode === c.exitCode || exitCode === 0 }).toEqual({
+            round,
+            settled: true,
+          });
+          expect(await fs.lstat(exitSignalPath).then(() => true)).toBe(true);
+          expect(await groupGone(pid)).toBe(true);
+        }
+      }, 60000);
     }
 
     it("records 143 when terminated during an exec", async () => {

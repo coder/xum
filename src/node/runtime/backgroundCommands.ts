@@ -8,6 +8,13 @@ export const EXIT_CODE_SIGKILL = 137;
 /** Exit code for process killed by SIGTERM (128 + 15) */
 export const EXIT_CODE_SIGTERM = 143;
 
+/** Where buildSpawnCommand keeps BASH_ENV while the wrapper starts. */
+const HIDDEN_BASH_ENV = "__MUX_BASH_ENV";
+
+/** Exit codes for a process killed by SIGINT (128 + 2) and SIGQUIT (128 + 3) */
+const EXIT_CODE_SIGINT = 130;
+const EXIT_CODE_SIGQUIT = 131;
+
 /**
  * Parse exit code from file content.
  * Returns null if content is empty or not a valid number.
@@ -48,7 +55,7 @@ export interface WrapperScriptOptions {
 
 /**
  * Build the wrapper script that captures exit code and sets up environment.
- * Pattern: set -- "$1" "$0" "$BASH" && trap 'echo $? > exit_code' EXIT && trap ': > exit_signal; exit 143' TERM && cd /path && export K=V || exit; trap 'S=$?; : > exit_signal; exit $S' TERM; "$3" -c "$1" "$2"
+ * Pattern: set -- "$1" "$0" "$BASH" && trap 'echo $? > exit_code' EXIT && trap ': > exit_signal; exit 143' TERM && (INT 130, QUIT 131) && exec 3>&- && restore BASH_ENV && cd /path && export K=V || exit; trap 'S=$?; : > exit_signal; exit $S' TERM INT QUIT; "$3" -c "$1" "$2"
  *
  * The user script is not part of the wrapper: buildSpawnCommand passes it as `$1`, and the
  * wrapper runs it in a child bash. The wrapper stays alive as the recorded PID (the process group
@@ -62,10 +69,23 @@ export interface WrapperScriptOptions {
  * line, like `bash -c script`. The script is an argument, not quoted text inside the wrapper, so
  * the spawn command is no longer than before.
  *
- * Both TERM traps also create the empty exit_signal file before they exit, so the record shows
- * that a signal, not the script, ended the wrapper whatever code it records (an exit wake reads
- * it). The file exists before exit_code does. Signals the wrapper does not trap (SIGINT, SIGQUIT,
- * SIGKILL) leave none.
+ * The signal traps (TERM, INT, QUIT) also create the empty exit_signal file before they exit, so
+ * the record shows that a signal, not the script, ended the wrapper whatever code it records (an
+ * exit wake reads it). The file exists before exit_code does. SIGKILL leaves neither file, and
+ * nohup makes the wrapper ignore SIGHUP.
+ *
+ * The wrapper closes fd 3, which buildSpawnCommand points at the spawn command's output, once its
+ * traps are set: the spawn command, and so the PID it prints, ends only then. A kill as soon as
+ * the caller has the PID would otherwise land before the traps and leave no exit_code at all.
+ * The wrapper's bash sources no BASH_ENV (buildSpawnCommand), so nothing it starts holds fd 3.
+ *
+ * A kill that lands while the script's bash is between its fork and its exec reaches only the
+ * wrapper, which is where most kills sent as soon as the spawn returns land (measured on Linux):
+ * the script runs on, and the wrapper records its status with the marker when it ends. Bash 3.2
+ * (macOS) can drop the wrapper's trap too (6 of 40), so the record reads as the script's own
+ * exit. A stop escalates to SIGKILL after 2 s and records 137. Running the script in the
+ * background and waiting for it would close that window, but bash 3.2 starts a background job
+ * with SIGINT and SIGQUIT ignored for good, so the script would ignore both at any time.
  *
  * Known differences: `$$` in the script is the child's PID, not the process group ID, and a stop
  * prints `Terminated` with the child command line instead of the script's command. Bash does not
@@ -93,6 +113,15 @@ export function buildWrapperScript(options: WrapperScriptOptions): string {
   // process would record 0. This trap runs only on SIGTERM and makes the EXIT trap record 128+15,
   // which lets buildPublishExitCodeCommand publish a stop's code only when no file exists.
   parts.push(`trap ': > "$__MUX_EXIT_SIGNAL_PATH"; exit ${EXIT_CODE_SIGTERM}' TERM`);
+  // Untrapped, SIGINT ends bash the same way (the EXIT trap records 0) and SIGQUIT records 131
+  // with no marker: both would read as the script's own exit.
+  parts.push(`trap ': > "$__MUX_EXIT_SIGNAL_PATH"; exit ${EXIT_CODE_SIGINT}' INT`);
+  parts.push(`trap ': > "$__MUX_EXIT_SIGNAL_PATH"; exit ${EXIT_CODE_SIGQUIT}' QUIT`);
+  parts.push("exec 3>&-");
+  // buildSpawnCommand hid BASH_ENV from this shell, so it sourced nothing that could inherit fd 3;
+  // the script's own bash gets it back and sources it, as it did before the handshake.
+  parts.push(`{ [ -z "\${${HIDDEN_BASH_ENV}+x}" ] || export BASH_ENV="$${HIDDEN_BASH_ENV}"; }`);
+  parts.push(`unset ${HIDDEN_BASH_ENV}`);
 
   // Change to working directory
   if (options.cwdEnvVar) {
@@ -113,15 +142,16 @@ export function buildWrapperScript(options: WrapperScriptOptions): string {
   // A failed step skips the script (#5192). `"$2"` (the wrapper's `$0`) keeps the child's `$0`,
   // and so the `bash: line N:` prefix of its error messages, the same as the wrapper's.
   //
-  // While the child runs, a SIGTERM reaches the whole group, and bash runs the wrapper's TERM
-  // trap only after the child exits, with `$?` set to the child's status: 143 when SIGTERM
-  // killed it, or the code of the script's own TERM trap, which a stop must keep. During the
-  // setup steps above there is no child status yet, so the TERM trap there exits 143. A SIGTERM
-  // in the instant between this trap and the child's start records 0, like the gap between the
-  // EXIT and TERM traps above. The trap saves `$?` before the marker write replaces it.
+  // While the child runs, a signal to the group reaches the child too, and bash runs the
+  // wrapper's trap only after the child exits, with `$?` set to the child's status: 128 plus the
+  // signal when it killed the child, or the code of the script's own trap, which a stop must
+  // keep. During the setup steps above there is no child status yet, so the traps there exit
+  // 128 plus the signal. A signal in the instant between this trap and the child's fork records
+  // 0, with the marker; one between the fork and the child's exec reaches only the wrapper, whose
+  // trap then waits for the script to end. The trap saves `$?` before the marker write replaces it.
   return buildGuardedCommand(
     parts,
-    `trap '__MUX_TERM_STATUS=$?; : > "$__MUX_EXIT_SIGNAL_PATH"; exit $__MUX_TERM_STATUS' TERM; "$3" -c "$1" "$2"`
+    `trap '__MUX_TERM_STATUS=$?; : > "$__MUX_EXIT_SIGNAL_PATH"; exit $__MUX_TERM_STATUS' TERM INT QUIT; "$3" -c "$1" "$2"`
   );
 }
 
@@ -151,6 +181,10 @@ export interface SpawnCommandOptions {
  * nohup: ignores SIGHUP (survives terminal hangup)
  *
  * stdout and stderr are merged into a single output file with 2>&1 for unified display.
+ * fd 3 keeps the command's own output open until the wrapper's traps are set (buildWrapperScript).
+ * BASH_ENV, the one file a non-interactive bash sources at start, is hidden from the wrapper
+ * until then: a daemon it starts (`eval "$(ssh-agent -s)"`) would inherit fd 3 and hold the
+ * command for as long as it lives.
  *
  * Returns PID via echo. With set -m, PID === PGID (process is its own group leader).
  */
@@ -160,9 +194,10 @@ export function buildSpawnCommand(options: SpawnCommandOptions): string {
   const quotePath = options.quotePath ?? shellQuote;
 
   return (
-    `(set -m; ${nohup} ${shellQuote(bash)} -c ${shellQuote(options.wrapperScript)} ` +
+    `(set -m; [ -z "\${BASH_ENV+x}" ] || { export ${HIDDEN_BASH_ENV}="$BASH_ENV"; unset BASH_ENV; }; ` +
+    `${nohup} ${shellQuote(bash)} -c ${shellQuote(options.wrapperScript)} ` +
     `${shellQuote(bash)} ${shellQuote(options.script)} ` +
-    `> ${quotePath(options.outputPath)} 2>&1 ` +
+    `3>&1 > ${quotePath(options.outputPath)} 2>&1 ` +
     `< /dev/null & echo $!)`
   );
 }

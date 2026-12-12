@@ -31,7 +31,7 @@ import { getSelfIdentity, linuxBirth } from "@/node/utils/concurrency/processLiv
 import { LocalRuntime } from "@/node/runtime/LocalRuntime";
 import { makeTestEffectRunner } from "./di/testEffectRunner";
 import type { BackgroundHandle, Runtime } from "@/node/runtime/Runtime";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import * as fs from "fs/promises";
 import * as path from "path";
@@ -2825,6 +2825,62 @@ describe("BackgroundProcessManager", () => {
       }
     );
 
+    it.each([
+      ["SIGINT", 130],
+      ["SIGQUIT", 131],
+    ] as const)("owes no wake for a %s to its process group", async (signal, code) => {
+      const result = await manager.spawn(runtime, testWorkspaceId, "echo ready; sleep 30", {
+        cwd: process.cwd(),
+        displayName: `exit-wake-${signal}`,
+        exitWake: true,
+      });
+      assert(result.success, "spawn failed");
+      const stopped = stoppedEvent(result.processId);
+      const logPath = `${result.outputDir}/output.log`;
+      await waitForCondition(
+        async () => (await fs.readFile(logPath, "utf8")).includes("ready"),
+        MONITOR_WAIT
+      );
+      process.kill(-result.pid, signal);
+
+      expect((await stopped).terminal).toMatchObject({
+        status: "exited",
+        exitCode: code,
+        wakeOnExit: false,
+      });
+    });
+
+    // A slow BASH_ENV makes every shell of the spawn slow to start: a kill as soon as spawn
+    // returns must still find the wrapper's traps, and the script's shell is still starting.
+    it("owes no wake for a kill of its process group as soon as spawn returns", async () => {
+      const startup = path.join(os.tmpdir(), `slow-bash-env-${randomUUID()}.sh`);
+      await fs.writeFile(startup, "sleep 0.5\n");
+      try {
+        const result = await manager.spawn(runtime, testWorkspaceId, "sleep 30", {
+          cwd: process.cwd(),
+          displayName: "exit-wake-early-kill",
+          env: { BASH_ENV: startup },
+          exitWake: true,
+        });
+        assert(result.success, "spawn failed");
+        const stopped = stoppedEvent(result.processId);
+        process.kill(-result.pid, "SIGTERM");
+
+        const settled = await Promise.race([
+          stopped,
+          new Promise<"unsettled">((resolve) => setTimeout(() => resolve("unsettled"), 5_000)),
+        ]);
+        assert(settled !== "unsettled", "the record never settled");
+        expect(settled.terminal).toMatchObject({
+          status: "exited",
+          exitCode: 143,
+          wakeOnExit: false,
+        });
+      } finally {
+        await fs.rm(startup, { force: true });
+      }
+    });
+
     it("owes no wake when the script's own TERM trap exits 0 after a kill of its group", async () => {
       const result = await manager.spawn(
         runtime,
@@ -4895,6 +4951,101 @@ describe("BackgroundProcessManager", () => {
           await fs.chmod(workspaceDir, 0o755);
         }
       }
+    });
+
+    // A record that exits with its process group (process_group marker), its ID the record's
+    // PID: what a crash leaves of a bash-only call whose & processes outlive its shell.
+    describe("a record that exits with its process group", () => {
+      const groups: number[] = [];
+      afterEach(() => {
+        for (const pgid of groups.splice(0)) {
+          try {
+            process.kill(-pgid, "SIGKILL");
+          } catch {
+            // Drained.
+          }
+        }
+      });
+
+      /** A process group whose leader exited while its sleep runs on, or whose leader runs. */
+      async function startGroup(leaderExits: boolean): Promise<number> {
+        const script = leaderExits ? "sleep 30 & exit 0" : "sleep 30";
+        const leader = spawn("bash", ["-c", script], { detached: true, stdio: "ignore" });
+        assert(leader.pid != null, "spawn failed");
+        groups.push(leader.pid);
+        if (leaderExits) await new Promise((resolve) => leader.once("exit", resolve));
+        return leader.pid;
+      }
+
+      async function writeGroupRecord(name: string, pid: number, identity: object) {
+        await writeSpawnRecord(name, JSON.stringify({ pid, status: "running", identity }), {
+          exitCode: "0",
+        });
+        await fs.writeFile(path.join(workspaceDir, name, "process_group"), "");
+      }
+
+      // A crash between the spawn and its meta.json leaves the wrapper's exit marker as the only
+      // settlement proof, as for any spawn: the record must not stay unknown after the exit.
+      it("is settled by its exit marker when a crash came before its meta.json", async () => {
+        const result = await spawnProcess(new LocalRuntime(process.cwd()), "exit 0", {
+          cwd: process.cwd(),
+          workspaceId: orphanWorkspaceId,
+          processId: "crash-before-meta",
+          waitForProcessGroup: true,
+        });
+        assert(result.success, "spawn failed");
+        await readExitCodeWhenWritten(result.outputDir);
+
+        expect(await manager.getOrphanedBackgroundProcessBlockers(orphanWorkspaceId)).toEqual([]);
+      });
+
+      // The official Docker image runs Xum as PID 1 with no init, so an orphaned leader stays a
+      // zombie after its group drained.
+      it("is settled when its group drained and its leader is a zombie", async () => {
+        if (process.platform !== "linux") return;
+        const pidFile = path.join(os.tmpdir(), `zombie-leader-${randomUUID()}`);
+        // The leader runs in a group of its own (set -m) under a parent that never reaps it.
+        const parent = spawn(
+          "bash",
+          ["-c", `set -m; sleep 0.3 & echo $! > ${shellQuote(pidFile)}; exec sleep 30`],
+          { detached: true, stdio: "ignore" }
+        );
+        assert(parent.pid != null, "spawn failed");
+        groups.push(parent.pid);
+        try {
+          const written = () => fs.readFile(pidFile, "utf8").catch(() => "");
+          await waitForCondition(async () => (await written()).trim() !== "", { timeoutMs: 5_000 });
+          const leader = Number((await fs.readFile(pidFile, "utf8")).trim());
+          const identity = { ...getSelfIdentity(), birth: linuxBirth(leader) };
+          await waitForCondition(
+            async () =>
+              (await fs.readFile(`/proc/${leader}/stat`, "utf8")).split(") ")[1]?.startsWith("Z"),
+            { timeoutMs: 5_000 }
+          );
+          await writeGroupRecord("zombie-leader", leader, identity);
+
+          expect(await manager.getOrphanedBackgroundProcessBlockers(orphanWorkspaceId)).toEqual([]);
+        } finally {
+          await fs.rm(pidFile, { force: true });
+        }
+      });
+
+      it.each([
+        ["blocks while its leader runs", false, {}, "running"],
+        ["blocks while its group runs after its leader exited", true, {}, "running"],
+        // The group of a retired boot is gone, whatever group now has that ID.
+        ["is settled when it names another boot", true, { bootId: "previous-boot" }, undefined],
+        // The ID of a live group is never a new process's PID: its leader's PID was reused.
+        ["is settled when a new process holds its leader's PID", false, { birth: "x" }, undefined],
+      ] as const)("%s", async (_case, leaderExits, identityChange, state) => {
+        if (process.platform !== "linux") return;
+        const pgid = await startGroup(leaderExits);
+        const identity = { ...getSelfIdentity(), birth: linuxBirth(pgid), ...identityChange };
+        await writeGroupRecord("group-record", pgid, identity);
+
+        const blockers = await manager.getOrphanedBackgroundProcessBlockers(orphanWorkspaceId);
+        expect(blockers.map((blocker) => blocker.state)).toEqual(state == null ? [] : [state]);
+      });
     });
 
     it("treats running records under extra record dirs as live without host PID probes", async () => {
