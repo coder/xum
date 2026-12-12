@@ -5,7 +5,7 @@
 # Sharding: CI fans the unit suite out across SHARD_TOTAL runners. A single
 # `bun test --max-concurrency=1` process over every file was the CI critical path
 # (~15 min on the 16-core runner while the rest of the pipeline finished in ~11),
-# so each shard runs a size-balanced slice of the files in its own process.
+# so each shard runs a time-balanced slice of the files in its own process.
 #
 # Usage: SHARD_INDEX=<1..N> SHARD_TOTAL=<N> ./scripts/test-unit-ci.sh [--list | --list-all | --list-no-coverage]
 #        (defaults to 1/1, i.e. the whole suite in one shard)
@@ -82,10 +82,10 @@ isolated_unit_tests=(
   # Its lazy-import test counts calls of a mock.module factory for the heartbeat
   # modal. When an earlier file in the shared process (AgentListItem.test.tsx)
   # already imported that module, Bun runs the factory at registration, so the
-  # count is 1 before the menu opens. The size-balanced shard split decides
-  # whether such a file runs first: a PR that only added Node tests moved
-  # AgentListItem.test.tsx into the same shard and failed the merge queue
-  # (#7029, #7031). Verified on origin/main with a two-file run.
+  # count is 1 before the menu opens. The shard split decides whether such a
+  # file runs first: when it was balanced by size, a PR that only added Node
+  # tests moved AgentListItem.test.tsx into the same shard and failed the
+  # merge queue (#7029, #7031). Verified on origin/main with a two-file run.
   src/browser/components/WorkspaceMenuBar/WorkspaceMenuBar.test.tsx
   # Post-login catalog refreshes can outlive their test and hit a later global fetch mock,
   # making catalog-call assertions order-dependent in the shared process.
@@ -286,29 +286,56 @@ if [[ -z "$mode" ]] && ((SHARD_INDEX == 1 && ${#tooling_files[@]} > 0)); then
   bun_test_retrying_crashes "tooling tests" "$UNIT_COVERAGE_DIR/tooling" "${tooling_files[@]}"
 fi
 
-# Deterministic, size-balanced split: largest files first, each assigned to the
-# currently lightest shard (file size is a cheap proxy for runtime). Every shard
-# computes the same assignment, so the union of shards is exactly the full suite.
-# Kept portable to macOS (Bash 3.2 has no mapfile; BSD find has no -printf) so shards
-# reproduce locally; LC_ALL=C keeps the tie-break order identical across machines.
-unit_files=()
-while IFS= read -r unit_file; do
-  unit_files+=("$unit_file")
-done < <(
-  find src -type f \( -name '*.test.ts' -o -name '*.test.tsx' \) \
-    "${find_excludes[@]}" -exec wc -c {} + \
-    | awk '$2 != "total"' \
-    | LC_ALL=C sort -k1,1nr -k2,2 \
-    | awk -v total="$SHARD_TOTAL" -v shard="$SHARD_INDEX" '
+# Deterministic split, balanced on the slow files. scripts/test-unit-timings.tsv lists
+# the seconds each slow file took in CI. Those that run outside the shared process count
+# first, as load on the shard that runs them (the isolated files and shard 1's tooling
+# tests); then the shared ones, slowest first, each go to the currently lightest shard.
+# Every other file goes to the shard its path hashes to, so a file that is added or
+# removed moves no other file. With one balanced order over all files, each new test
+# file moved hundreds of others to a different shard, and suites that only pass apart
+# met in one process (see the #7029 and #7057 entries above).
+# Every shard computes the same assignment, so the union of shards is exactly the full
+# suite. Kept portable to macOS (Bash 3.2 has no mapfile; BSD find has no -printf) so
+# shards reproduce locally; LC_ALL=C keeps the order and the hash identical across
+# machines.
+# A command substitution, not a process substitution: a step that fails here (an
+# unreadable timings file) must fail the shard, not leave it with no files to run.
+shard_files=$(
+  {
+    for i in "${!isolated_unit_tests[@]}"; do
+      printf '%s\t%s\n' "$((i % SHARD_TOTAL + 1))" "${isolated_unit_tests[$i]}"
+    done
+    ((${#tooling_files[@]} == 0)) || printf '1\t%s\n' "${tooling_files[@]}"
+    find src -type f \( -name '*.test.ts' -o -name '*.test.tsx' \) "${find_excludes[@]}" \
+      | sed $'s/^/0\t/'
+  } \
+    | awk -F '\t' -v OFS='\t' '
+      FILENAME != "-" { if ($0 !~ /^#/) seconds[$2] = $1; next }
       {
+        file = $2
+        sub(/^\.\//, "", file)
+        print $1, seconds[file], $2
+      }' scripts/test-unit-timings.tsv - \
+    | LC_ALL=C sort -t $'\t' -k1,1nr -k2,2nr -k3,3 \
+    | LC_ALL=C awk -F '\t' -v total="$SHARD_TOTAL" -v shard="$SHARD_INDEX" '
+      BEGIN { for (i = 32; i < 127; i++) code[sprintf("%c", i)] = i }
+      $1 > 0 { load[$1] += $2; next }
+      $2 == "" {
+        hash = 0
+        for (i = 1; i <= length($3); i++) hash = (hash * 31 + code[substr($3, i, 1)]) % 1000003
+        best = hash % total + 1
+      }
+      $2 != "" {
         best = 1
         for (s = 2; s <= total; s++) if (load[s] < load[best]) best = s
-        load[best] += $1
-        path = $0
-        sub(/^[ \t]*[0-9]+[ \t]+/, "", path)
-        if (best == shard) print path
-      }'
+        load[best] += $2
+      }
+      best == shard { print $3 }'
 )
+unit_files=()
+while IFS= read -r unit_file; do
+  [[ -z "$unit_file" ]] || unit_files+=("$unit_file")
+done <<<"$shard_files"
 
 # --list prints this shard's shared-process files, e.g. to reproduce a shard locally.
 if [[ "$mode" == "--list" ]]; then

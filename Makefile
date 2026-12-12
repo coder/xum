@@ -155,7 +155,7 @@ include fmt.mk
 .PHONY: crap crap-check test-crap-scripts tree-sitter-grammars dry-check test-dry-scripts mutate-check test-mutate-scripts test-oracles check-oracles
 .PHONY: formal-check
 .PHONY: test-bugbash-repros test-bugbash-known-failures bugbash-sandbox-key bugbash-sandbox-image bugbash-sandbox-publish bug-bash-sandbox-recover bug-bash-sandbox-check test-bugbash-repros-sandbox
-.PHONY: test test-unit test-unit-ci test-host-proof test-integration test-watch test-coverage test-e2e test-e2e-perf perf-tape-replay smoke-test
+.PHONY: test test-unit test-unit-ci update-test-unit-timings test-host-proof test-integration test-watch test-coverage test-e2e test-e2e-perf perf-tape-replay smoke-test
 .PHONY: dist dist-mac dist-win dist-linux install-mac-arm64 ensure-mac-sharp-runtime-deps check-appimage-icons check-mac-attach-file-runtime
 .PHONY: dist-mac-app-x64 dist-mac-app-arm64 package-mac-x64 package-mac-arm64 package-mac check-mac-signature
 .PHONY: vscode-ext vscode-ext-install
@@ -706,13 +706,13 @@ test-mutate-scripts: tree-sitter-grammars ## Test the mutation runner and mutate
 ORACLE_SOURCES := src/node/services/memorySecretRedaction.ts,src/browser/utils/messages/modelMessageTransform.ts,src/node/services/messagePipeline.ts,src/common/utils/agentMessageEnvelope.ts,src/node/utils/messages/neutralizeAgentEnvelopeLookalikesForProvider.ts,src/node/services/agentPeerMessageBroker.ts,src/browser/utils/messages/displayedMessageBuilder.ts,src/common/utils/planReview/planReviewEnvelope.ts,src/node/services/turnEngine/streamErrors.ts,src/common/utils/errors/classify429Capacity.ts,src/node/services/utils/sendMessageError.ts,src/common/utils/messages/retryEligibility.ts,src/node/services/retryManager.ts,src/common/utils/messages/retryState.ts,src/node/services/tools/file_edit_replace_shared.ts,src/node/services/tools/eol.ts,src/node/services/tools/file_edit_insert.ts,src/node/services/tools/editableText.ts,src/common/utils/tools/toolDefinitions.ts,src/common/utils/ai/cacheStrategy.ts,src/node/services/providerModelFactory.ts,src/common/utils/atMentions.ts,src/node/services/fileAtMentions.ts,src/node/services/tools/fileCommon.ts,src/node/runtime/LocalBaseRuntime.ts,src/node/runtime/RemoteRuntime.ts,src/node/runtime/SSHRuntime.ts,src/node/runtime/DockerRuntime.ts,src/node/runtime/tildeExpansion.ts,src/node/utils/paths.main.ts,src/common/compat/legacyMux.ts,src/node/services/artifactStore.ts,src/browser/features/RightSidebar/ArtifactsTab/artifactDownload.ts,src/common/utils/ai/providerOptions.ts,src/common/types/thinking.ts,src/common/utils/thinking/policy.ts,src/node/services/messageQueue.ts,src/node/services/historyService.ts,src/node/services/historyScanner.ts,src/node/services/historyAppendProvenance.ts,src/common/utils/messages/compactionBoundary.ts,src/common/utils/applyMergePatch.ts,src/common/utils/isPlainObject.ts,src/common/utils/stableStringify.ts,src/node/config/userPreferencesPatch.ts,src/browser/stores/AppConfigStore.ts,src/node/services/tools/bash.ts,src/node/services/backgroundProcessManager.ts,src/node/services/tools/bashTaskReport.ts,src/node/services/promptCacheKeepWarm/policy.ts,src/node/services/promptCacheKeepWarm/promptCacheKeepWarm.ts,src/node/utils/concurrency/keyedTurnQueue.ts,src/node/utils/concurrency/mutexMap.ts,src/node/utils/concurrency/asyncMutex.ts,src/node/utils/concurrency/asyncSemaphore.ts,src/node/utils/concurrency/withTimeout.ts,src/common/utils/providerOutputSanitization.ts,src/common/utils/tools/schemaSanitizer.ts,src/common/utils/tools/workflowReportPayload.ts,src/common/utils/jsonSchemaSubset.ts,src/node/services/mcpServerManager.ts,src/node/services/mcpClient.ts,src/node/services/turnContextAssembler.ts,src/node/services/turnEngine/StepPreparation.ts,src/node/services/mcpModelOutput.ts,src/node/utils/messages/reasoningProviderOptions.ts,src/node/utils/messages/anthropicThinkingReplay.ts,src/node/utils/messages/insertStepStartPartsForSdk.ts,src/node/services/turnEngine/StepApply.ts,src/common/utils/tools/toolPayloadDepth.ts,src/node/services/turnEngine/partFold.ts,src/browser/utils/messages/applyToolOutputRedaction.ts,src/node/utils/messages/answerInterruptedToolCalls.ts,src/browser/utils/messages/sanitizeToolInput.ts,src/node/services/toolInputDepthGuardMiddleware.ts,src/browser/components/SkillIndicator/skillPopoverSections.ts,src/common/utils/tools/bridgeCalls.ts,src/node/services/tools/bashResultCalls.ts,src/node/services/tools/session_history.ts,src/browser/utils/messages/openAskUserQuestions.ts,src/browser/utils/messages/StreamingMessageAggregator.ts,src/node/services/xumToolBridge/bridgeCallLive.ts
 ORACLE_GAPS_ARGS ?= --seed 1
 
-test-oracles: node_modules/.installed ## Run the oracles and their gap check [ORACLE_GAPS_ARGS="--only <id>"]
+test-oracles: node_modules/.installed src/version.ts ## Run the oracles and their gap check [ORACLE_GAPS_ARGS="--only <id>"]
 	@node_modules/.bin/oracle-gaps --package . --config vitest.oracle.config.mts \
 		--source $(ORACLE_SOURCES) $(ORACLE_GAPS_ARGS)
 
-# CI's law check (Test / Unit, shard 1): fails when any oracle's law fails on the unchanged code.
+# CI's law check (Test / Oracles): fails when any oracle's law fails on the unchanged code.
 # It judges no gaps, so it is no substitute for test-oracles when you change an oracle.
-check-oracles: node_modules/.installed ## Fail when an oracle law fails (CI; agents use test-oracles)
+check-oracles: node_modules/.installed src/version.ts ## Fail when an oracle law fails (CI; agents use test-oracles)
 	@node_modules/.bin/vitest run --config vitest.oracle.config.mts
 
 formal-check: ## Model-check that a Stop ends the auto-retry loop (TLA+/TLC, Java 11+; see .xum/skills/formal-stop-retry)
@@ -882,6 +882,9 @@ test-host-proof: node_modules/.installed src/version.ts ## Host trap self-tests 
 # CI runs this once per shard; SHARD_INDEX/SHARD_TOTAL (env) pick the slice. See the script header.
 test-unit-ci: node_modules/.installed build-main ## Run the CI unit suite with coverage (sharded via SHARD_INDEX/SHARD_TOTAL)
 	@./scripts/test-unit-ci.sh
+
+update-test-unit-timings: node_modules/.installed ## Refresh the seconds per test file that balance the unit shards [RUN=<CI run id>]
+	@bun scripts/update-test-unit-timings.ts $(RUN)
 
 test: test-unit ## Alias for test-unit
 
