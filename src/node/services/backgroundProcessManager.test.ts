@@ -2787,10 +2787,30 @@ describe("BackgroundProcessManager", () => {
         displayName: "exit-wake-other-workspace",
         exitWake: true,
       });
+      // A SIGKILL of the whole group also kills the wrapper that records the exit.
+      const groupKilled = await manager.spawn(runtime, testWorkspaceId, "sleep 30", {
+        cwd: process.cwd(),
+        displayName: "exit-wake-group-killed",
+        exitWake: true,
+      });
       assert(
-        running.success && canceled.success && exited.success && flat.success && elsewhere.success,
+        running.success &&
+          canceled.success &&
+          exited.success &&
+          flat.success &&
+          elsewhere.success &&
+          groupKilled.success,
         "spawn failed"
       );
+      process.kill(-groupKilled.pid, "SIGKILL");
+      await waitForCondition(() => {
+        try {
+          process.kill(-groupKilled.pid, 0);
+          return false;
+        } catch {
+          return true;
+        }
+      });
       await stoppedEvent(exited.processId);
       const canceledSnapshot = wakeSnapshot(canceled.processId);
       assert(canceledSnapshot != null, "the exit wake is armed");
