@@ -37,6 +37,45 @@ describe("exitAfterStdoutFlush", () => {
   }, 20_000);
 });
 
+// `xum run --json | head -1`: head exits after one line and the CLI's next write fails with EPIPE.
+// Node (the shipped CLI's runtime) raised it as an uncaught exception: a stack trace and exit 1.
+describe("trackStdioWrites", () => {
+  test("a stdout whose reader closed ends the process quietly with the SIGPIPE status", async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), "process-exit-"));
+    const script = path.join(dir, "writer.mts");
+    const stderrPath = path.join(dir, "stderr.txt");
+    await fs.writeFile(
+      script,
+      [
+        `import { trackStdioWrites } from ${JSON.stringify(path.join(import.meta.dir, "processExit.ts"))};`,
+        "trackStdioWrites();",
+        'setInterval(() => process.stdout.write("line\\n"), 1);',
+      ].join("\n")
+    );
+    try {
+      const pipeline = Bun.spawn(
+        [
+          "bash",
+          "-c",
+          'node --no-warnings "$1" 2>"$2" | head -n 1 >/dev/null; echo "${PIPESTATUS[0]}"',
+          "bash",
+          script,
+          stderrPath,
+        ],
+        { stdout: "pipe", stderr: "inherit" }
+      );
+      const status = (await new Response(pipeline.stdout).text()).trim();
+      await pipeline.exited;
+      expect({ status, stderr: await fs.readFile(stderrPath, "utf8") }).toEqual({
+        status: "141",
+        stderr: "",
+      });
+    } finally {
+      await fs.rm(dir, { recursive: true, force: true });
+    }
+  }, 20_000);
+});
+
 // A stream whose write callbacks run only when the test releases them, like a pipe nobody reads.
 class HeldStream extends EventEmitter {
   readonly calls: Array<{ chunk: unknown; encoding: unknown; release: (error?: Error) => void }> =
