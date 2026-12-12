@@ -151,10 +151,15 @@ export interface SwitchableAgent {
  */
 // Derived agents (for example Explore, which uses Exec as its tool-policy base) should not
 // be labeled as their base mode in persisted/public metadata; `agentId` is the source of truth.
+// A compaction request is the exception: a sub-agent streams it under its task agent, not
+// "compact", so the mode is what names that stream a compaction for TaskService,
+// WorkspaceTurnManager and the chat view.
 export function getLegacyModeForAgentMetadata(
   effectiveAgentId: string,
-  effectiveMode: "plan" | "exec" | "compact"
+  effectiveMode: "plan" | "exec" | "compact",
+  isCompactionRequest: boolean
 ): "plan" | "exec" | "compact" | undefined {
+  if (isCompactionRequest) return "compact";
   return effectiveAgentId === effectiveMode ? effectiveMode : undefined;
 }
 

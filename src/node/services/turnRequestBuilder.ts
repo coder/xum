@@ -2559,11 +2559,11 @@ export class TurnRequestBuilder {
       sessionHistoryEnabled &&
       !experiments.continuousCompaction &&
       !isRlmModeEnabled(isExperimentEnabled);
-    // A sub-agent streams its compaction under its task agent, not "compact": the mode is what
-    // names that stream a compaction for TaskService, WorkspaceTurnManager and the chat view.
-    const legacyModeForMetadata = isCompactionRequest
-      ? "compact"
-      : getLegacyModeForAgentMetadata(effectiveAgentId, effectiveMode);
+    const legacyModeForMetadata = getLegacyModeForAgentMetadata(
+      effectiveAgentId,
+      effectiveMode,
+      isCompactionRequest
+    );
     const memoryAccess: MemoryScopeAccess = resolveMemoryAccessPolicy({
       planLike: agentIsPlanLike,
       editingCapable: isExecLikeEditingCapableInResolvedChain(agentInheritanceChain),

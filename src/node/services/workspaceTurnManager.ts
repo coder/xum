@@ -855,6 +855,19 @@ function agentLookupFailure(error: unknown, agentId: string): string {
     : `Task.createWorkspaceTurn: unknown agentId (${agentId})`;
 }
 
+/**
+ * An uncorrelated stream-end that never supersedes the workspace's running turn: one that carries
+ * other mux metadata, or a compaction's. Compaction turns are mechanical context operations, not
+ * new delegated or user work: on-send compaction can consume a monitor-wake continuation mid-turn,
+ * and its stream-end must not supersede the still-running workspace turn (the wake continuation
+ * re-inherits the correlation from the compaction summary afterwards). A sub-agent's compaction
+ * keeps its task agent's agentId, so its mode names it.
+ */
+function isExemptFromUncorrelatedSupersede(event: StreamEndEvent): boolean {
+  if (event.metadata.muxMetadata != null) return true;
+  return event.metadata.agentId === "compact" || event.metadata.mode === "compact";
+}
+
 export class WorkspaceTurnManager {
   private readonly workspaceTurnSettlementLocks = new MutexMap<string>();
   /**
@@ -5886,16 +5899,7 @@ export class WorkspaceTurnManager {
   ): Promise<boolean> {
     const metadata = this.getWorkspaceTurnMetadata(event);
     if (metadata == null) {
-      if (event.metadata.muxMetadata != null) {
-        return false;
-      }
-      // Compaction turns are mechanical context operations, not new delegated
-      // or user work: on-send compaction can consume a monitor-wake
-      // continuation mid-turn, and its uncorrelated stream-end must not
-      // supersede the still-running workspace turn (the wake continuation
-      // re-inherits the correlation from the compaction summary afterwards). A sub-agent's
-      // compaction keeps its task agent's agentId, so its mode names it.
-      if (event.metadata.agentId === "compact" || event.metadata.mode === "compact") {
+      if (isExemptFromUncorrelatedSupersede(event)) {
         return false;
       }
       return await this.interruptWorkspaceTurnFromUncorrelatedStreamEnd(event);
