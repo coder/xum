@@ -27,7 +27,11 @@ import {
   spawnProcess,
 } from "./backgroundProcessExecutor";
 import assert from "@/common/utils/assert";
-import { getSelfIdentity, linuxBirth } from "@/node/utils/concurrency/processLiveness";
+import {
+  getSelfIdentity,
+  linuxBirth,
+  setSelfIdentityForTests,
+} from "@/node/utils/concurrency/processLiveness";
 import { LocalRuntime } from "@/node/runtime/LocalRuntime";
 import { makeTestEffectRunner } from "./di/testEffectRunner";
 import type { BackgroundHandle, Runtime } from "@/node/runtime/Runtime";
@@ -3625,6 +3629,212 @@ describe("BackgroundProcessManager", () => {
       const exitCode = procAfter?.exitCode;
       expect(exitCode).not.toBeNull();
       expect(exitCode).toBeGreaterThanOrEqual(128); // Signal exit code
+    });
+  });
+
+  describe("killOrphanRecord", () => {
+    /** What the watcher row keeps of a spawn, where sandboxed commands cannot write. */
+    async function spawnedOf(processId: string) {
+      const proc = await manager.getProcess(processId);
+      return { pid: proc?.pid ?? -1, identity: proc?.identity, startTime: proc?.startTime ?? 0 };
+    }
+
+    function isAlive(pid: number): boolean {
+      try {
+        process.kill(pid, 0);
+        return true;
+      } catch {
+        return false;
+      }
+    }
+
+    it("kills a crash orphan that a restarted manager does not track, and only that", async () => {
+      const result = await manager.spawn(runtime, testWorkspaceId, "sleep 60", {
+        cwd: process.cwd(),
+        displayName: "orphan",
+      });
+      expect(result.success).toBe(true);
+      if (!result.success) return;
+      const spawned = await spawnedOf(result.processId);
+
+      // A restarted backend: a fresh manager has no handle for the process.
+      const restarted = new BackgroundProcessManager(bgOutputDir);
+      const kill = (target: BackgroundProcessManager) =>
+        target.killOrphanRecord(result.processId, result.outputDir, spawned);
+      expect(await kill(manager)).toBe("tracked");
+      expect(await kill(restarted)).toBe("killed");
+      expect(isAlive(spawned.pid)).toBe(false);
+      expect(await kill(restarted)).toBe("settled");
+    });
+
+    it("kills an orphan by its record when its id now names another tracked run", async () => {
+      const orphan = await manager.spawn(runtime, testWorkspaceId, "sleep 60", {
+        cwd: process.cwd(),
+        displayName: "orphan",
+      });
+      expect(orphan.success).toBe(true);
+      if (!orphan.success) return;
+      const spawned = await spawnedOf(orphan.processId);
+
+      // After a restart ids start over: the new manager's run of another workspace holds the id.
+      const restarted = new BackgroundProcessManager(bgOutputDir);
+      const other = await restarted.spawn(runtime, "other-workspace", "sleep 60", {
+        cwd: process.cwd(),
+        displayName: "other",
+      });
+      expect(other.success).toBe(true);
+      if (!other.success) return;
+      try {
+        expect(await restarted.killOrphanRecord(other.processId, orphan.outputDir, spawned)).toBe(
+          "killed"
+        );
+        expect(isAlive(spawned.pid)).toBe(false);
+        expect((await restarted.getProcess(other.processId))?.status).toBe("running");
+      } finally {
+        await restarted.terminateAll();
+      }
+    });
+
+    it("never signals a process a sandboxed command named by rewriting the spawn record", async () => {
+      const orphan = await manager.spawn(runtime, testWorkspaceId, "sleep 60", {
+        cwd: process.cwd(),
+        displayName: "rewritten-orphan",
+      });
+      const victim = await manager.spawn(runtime, testWorkspaceId, "sleep 60", {
+        cwd: process.cwd(),
+        displayName: "victim",
+      });
+      expect(orphan.success && victim.success).toBe(true);
+      if (!orphan.success || !victim.success) return;
+      const spawned = await spawnedOf(orphan.processId);
+      const victimSpawn = await spawnedOf(victim.processId);
+      // The record is sandbox-writable: it now names the victim, with the victim's identity.
+      const metaPath = path.join(orphan.outputDir, "meta.json");
+      const meta = JSON.parse(await fs.readFile(metaPath, "utf-8")) as Record<string, unknown>;
+      await fs.writeFile(metaPath, JSON.stringify({ ...meta, ...victimSpawn }));
+
+      const restarted = new BackgroundProcessManager(bgOutputDir);
+      expect(await restarted.killOrphanRecord(orphan.processId, orphan.outputDir, spawned)).toBe(
+        "killed"
+      );
+      expect(isAlive(victimSpawn.pid)).toBe(true);
+      expect(isAlive(spawned.pid)).toBe(false);
+    });
+
+    it("calls an orphan it may not signal unknown, never settled", async () => {
+      const result = await manager.spawn(runtime, testWorkspaceId, "sleep 60", {
+        cwd: process.cwd(),
+        displayName: "unsignalable-orphan",
+      });
+      expect(result.success).toBe(true);
+      if (!result.success) return;
+      const spawned = await spawnedOf(result.processId);
+
+      const restarted = new BackgroundProcessManager(bgOutputDir);
+      const realKill = process.kill.bind(process);
+      const kill = spyOn(process, "kill").mockImplementation((target, signal) => {
+        if (target === -spawned.pid) {
+          throw Object.assign(new Error("kill EPERM"), { code: "EPERM" });
+        }
+        return realKill(target, signal);
+      });
+      try {
+        expect(await restarted.killOrphanRecord(result.processId, result.outputDir, spawned)).toBe(
+          "unknown"
+        );
+      } finally {
+        kill.mockRestore();
+      }
+      expect(isAlive(spawned.pid)).toBe(true);
+    });
+
+    it("never signals a pid whose spawn recorded no identity", async () => {
+      const result = await manager.spawn(runtime, testWorkspaceId, "sleep 60", {
+        cwd: process.cwd(),
+        displayName: "legacy-orphan",
+      });
+      expect(result.success).toBe(true);
+      if (!result.success) return;
+      const { identity: _identity, ...legacy } = await spawnedOf(result.processId);
+
+      const restarted = new BackgroundProcessManager(bgOutputDir);
+      expect(await restarted.killOrphanRecord(result.processId, result.outputDir, legacy)).toBe(
+        "unknown"
+      );
+      expect(isAlive(legacy.pid)).toBe(true);
+    });
+
+    it("a gone leader whose group still runs is unknown, never settled", async () => {
+      const result = await manager.spawn(runtime, testWorkspaceId, "sleep 60 & exit 0", {
+        cwd: process.cwd(),
+        displayName: "group-survivor",
+      });
+      expect(result.success).toBe(true);
+      if (!result.success) return;
+      const spawned = await spawnedOf(result.processId);
+      for (let i = 0; i < 200 && isAlive(spawned.pid); i++) {
+        await manager.getProcess(result.processId);
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+      expect(isAlive(spawned.pid)).toBe(false);
+
+      try {
+        const restarted = new BackgroundProcessManager(bgOutputDir);
+        expect(await restarted.killOrphanRecord(result.processId, result.outputDir, spawned)).toBe(
+          "unknown"
+        );
+        // The survivor still holds the group.
+        expect(() => process.kill(-spawned.pid, 0)).not.toThrow();
+      } finally {
+        try {
+          process.kill(-spawned.pid, "SIGKILL");
+        } catch {
+          // Already gone.
+        }
+      }
+    });
+
+    // macOS records no comparable birth: the pid's own start time must match the spawn's.
+    describe("on a host whose identity has no birth", () => {
+      const birthless = {
+        birth: null,
+        bootId: null,
+        pidNs: null,
+        machineId: null,
+        platform: process.platform,
+        hostname: null,
+      };
+
+      beforeEach(() => setSelfIdentityForTests(birthless));
+      afterEach(() => setSelfIdentityForTests(undefined));
+
+      it.each([
+        { label: "its own start time", startedMsAgo: 0, outcome: "killed", alive: false },
+        {
+          label: "an hour earlier (pid reuse)",
+          startedMsAgo: 3_600_000,
+          outcome: "unknown",
+          alive: true,
+        },
+      ])("a spawn started at $label is $outcome", async (row) => {
+        const result = await manager.spawn(runtime, testWorkspaceId, "sleep 60", {
+          cwd: process.cwd(),
+          displayName: "birthless-orphan",
+        });
+        expect(result.success).toBe(true);
+        if (!result.success) return;
+        const spawned = await spawnedOf(result.processId);
+
+        const restarted = new BackgroundProcessManager(bgOutputDir);
+        expect(
+          await restarted.killOrphanRecord(result.processId, result.outputDir, {
+            ...spawned,
+            identity: birthless,
+            startTime: spawned.startTime - row.startedMsAgo,
+          })
+        ).toBe(row.outcome);
+        expect(isAlive(spawned.pid)).toBe(row.alive);
+      });
     });
   });
 
