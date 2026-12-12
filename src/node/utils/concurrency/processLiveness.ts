@@ -172,7 +172,8 @@ const DEAD: Verdict = { dead: true };
 const refuse = (why: string): Verdict => ({ dead: false, why });
 const running = (why: string): Verdict => ({ dead: false, why, running: true });
 
-function pidGone(pid: number): boolean {
+/** Whether no process has `pid`: only ESRCH proves it (EPERM is another user's process). */
+export function pidGone(pid: number): boolean {
   try {
     process.kill(pid, 0);
     return false;
@@ -188,6 +189,38 @@ export interface HolderEvidence {
   identity?: ProcessIdentity;
   /** Legacy records only: a recorded birth (fileLock tokens carried one). */
   legacyBirth?: string | null;
+}
+
+const differs = (a: string | null, b: string | null) => a !== null && b !== null && a !== b;
+
+/**
+ * judgeHolder's steps 1 and 2 for a recorded identity: DEAD for a positively different PID
+ * domain, a refusal for unknown domain evidence, undefined for this process's domain.
+ */
+function judgePidDomain(record: ProcessIdentity): Verdict | undefined {
+  const self = getSelfIdentity();
+  // Positively different PID domain: retired by the deployment contract.
+  if (differs(record.platform, self.platform)) {
+    return DEAD;
+  }
+  if (self.bootId !== null && self.pidNs !== null) {
+    return judgeLinuxPidDomain(record, self);
+  }
+  return record.bootId !== null || record.pidNs !== null
+    ? refuse("it names a PID domain this process cannot verify")
+    : undefined;
+}
+
+function judgeLinuxPidDomain(record: ProcessIdentity, self: ProcessIdentity): Verdict | undefined {
+  if (record.bootId === null || record.pidNs === null) {
+    return refuse("its boot or PID namespace is unknown");
+  }
+  return record.bootId !== self.bootId || record.pidNs !== self.pidNs ? DEAD : undefined;
+}
+
+/** Whether a holder's PID names a process of this PID domain (judgeHolder steps 1, 2 and 3a). */
+export function sharesPidDomain(holder: HolderEvidence): boolean {
+  return holder.identity === undefined || judgePidDomain(holder.identity) === undefined;
 }
 
 /**
@@ -224,23 +257,12 @@ export function judgeHolder(holder: HolderEvidence, ownTokenLive: boolean): Verd
       ? DEAD
       : running("it was written by an older Xum build and that pid is running");
   }
+  const domain = judgePidDomain(record);
+  if (domain !== undefined) {
+    return domain;
+  }
   const self = getSelfIdentity();
-  const differs = (a: string | null, b: string | null) => a !== null && b !== null && a !== b;
-  // Positively different PID domain: retired by the deployment contract.
-  if (differs(record.platform, self.platform)) {
-    return DEAD;
-  }
   const linuxDomain = self.bootId !== null && self.pidNs !== null;
-  if (linuxDomain) {
-    if (record.bootId === null || record.pidNs === null) {
-      return refuse("its boot or PID namespace is unknown");
-    }
-    if (record.bootId !== self.bootId || record.pidNs !== self.pidNs) {
-      return DEAD;
-    }
-  } else if (record.bootId !== null || record.pidNs !== null) {
-    return refuse("it names a PID domain this process cannot verify");
-  }
   if (pid === process.pid) {
     return ownTokenLive ? running("it is held by this process") : DEAD;
   }

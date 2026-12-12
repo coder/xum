@@ -15,6 +15,7 @@ import {
   quotePathForShell,
   BG_META_FILENAME,
   BG_EXIT_CODE_FILENAME,
+  BG_PROCESS_GROUP_FILENAME,
   BG_OUTPUT_SUBDIR,
   backgroundOutputLogPath,
 } from "./backgroundProcessExecutor";
@@ -40,8 +41,12 @@ import type { WorkspaceBackgroundProcessBlocker } from "@/common/types/workspace
 import {
   judgeHolder,
   parseProcessIdentity,
+  pidGone,
+  sharesPidDomain,
+  type HolderEvidence,
   type ProcessIdentity,
 } from "@/node/utils/concurrency/processLiveness";
+import { checkProcessGroup } from "@/node/utils/processGroup";
 
 interface SpawnRecordMeta {
   pid: number;
@@ -60,7 +65,7 @@ const SPAWN_NAME_LOCK_TIMEOUT_MS = 30_000;
 // sessions costs ceil((k + 1) / batch) exec round-trips instead of k + 1.
 const RUNTIME_SPAWN_NAME_CLAIM_BATCH = 8;
 // Empty file whose exclusive create inside a non-host record directory decides the name claim
-// (claimRuntimeSpawnDir). Record readers only look for meta.json and exit_code, so it is inert.
+// (claimRuntimeSpawnDir). Record readers only look for meta.json, exit_code and process_group, so it is inert.
 const RUNTIME_SPAWN_CLAIM_MARKER_FILENAME = ".spawn-claim";
 // Upper bound on a fail-closed cleanup() (archive, removal) waiting for pending spawns and
 // migrations, shared by both of its drains (#5477). Each wait is normally bounded by its own
@@ -141,6 +146,27 @@ async function recordDirIsFree(recordDir: string): Promise<boolean> {
     throw error;
   }
   return stat.isDirectory() && (await pruneOldSettledRecord(recordDir));
+}
+
+/** Whether `name` exists in a record directory, as any file type. */
+async function recordFileExists(recordPath: string, name: string): Promise<boolean> {
+  try {
+    await fsPromises.access(nodePath.join(recordPath, name));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Whether the process group a record's leader started (its ID is the leader's PID) still has a
+ * live process, given whether judgeHolder found the leader dead. The ID stays reserved while the
+ * group exists, so a dead leader whose PID another process now holds, or whose PID domain retired,
+ * proves the group drained.
+ */
+async function groupRuns(leader: HolderEvidence, leaderDead: boolean): Promise<boolean> {
+  if (leaderDead && (!sharesPidDomain(leader) || !pidGone(leader.pid))) return false;
+  return (await checkProcessGroup(leader.pid)?.hasLiveProcess()) === true;
 }
 
 // A settled record is pruned only once its exit marker is at least this old (#4893).
@@ -3281,7 +3307,9 @@ export class BackgroundProcessManager extends EventEmitter<BackgroundProcessMana
    * snapshot archive could remove the checkout while the surviving process still writes to it.
    * The spawn layout persists per-process meta.json plus an exit_code file written by the
    * wrapper's exit trap even when the app is gone, so orphans stay detectable: a record still
-   * marked running with no exit_code file and a live PID fails the gate closed.
+   * marked running with no exit_code file and a live PID fails the gate closed. A record with
+   * the process_group marker (BG_PROCESS_GROUP_FILENAME) also fails it while its group has a
+   * live process, with or without exit_code.
    *
    * Host filesystem only: remote (SSH/Docker) spawn records live on the remote host, and the
    * checkout-deletion hazard this guards is limited to local managed worktrees. Devcontainer
@@ -3476,11 +3504,14 @@ export class BackgroundProcessManager extends EventEmitter<BackgroundProcessMana
     pidsAreHostNamespace: boolean,
     trackedPids: ReadonlySet<number>
   ): Promise<Pick<WorkspaceBackgroundProcessBlocker, "state" | "reason"> | undefined> {
-    try {
-      await fsPromises.access(nodePath.join(recordPath, BG_EXIT_CODE_FILENAME));
+    // Only an exit marker or process death proves settlement after a crash. The wrapper of a
+    // record that exits with its group writes exit_code when the script ends, while what the
+    // script started runs on.
+    if (
+      (await recordFileExists(recordPath, BG_EXIT_CODE_FILENAME)) &&
+      !(await recordFileExists(recordPath, BG_PROCESS_GROUP_FILENAME))
+    ) {
       return undefined;
-    } catch {
-      // Only an exit marker or process death proves settlement after a crash.
     }
     // Empty directories can also belong to a migration that crashes before its first write.
     const meta = await fsPromises
@@ -3499,14 +3530,25 @@ export class BackgroundProcessManager extends EventEmitter<BackgroundProcessMana
     if (meta.pid <= 1)
       return { state: "unknown", reason: "The process has no recorded operating-system PID." };
     if (trackedPids.has(meta.pid)) return undefined;
-    return this.inspectOrphanPid(meta);
+    return this.inspectOrphanPid(meta, recordPath);
   }
 
-  private inspectOrphanPid(
-    meta: SpawnRecordMeta
-  ): Pick<WorkspaceBackgroundProcessBlocker, "state" | "reason"> | undefined {
+  private async inspectOrphanPid(
+    meta: SpawnRecordMeta,
+    recordPath: string
+  ): Promise<Pick<WorkspaceBackgroundProcessBlocker, "state" | "reason"> | undefined> {
+    const holder = { pid: meta.pid, identity: meta.identity };
     // Orphan records have no live owner token here, even when a restarted backend reuses their PID.
-    const verdict = judgeHolder({ pid: meta.pid, identity: meta.identity }, false);
+    const verdict = judgeHolder(holder, false);
+    // Only the group shows whether a record that exits with it runs: its leader can exit first,
+    // or stay a zombie that no init reaps (the official Docker image) after the group drained.
+    if (verdict.dead || verdict.running === true) {
+      if (await recordFileExists(recordPath, BG_PROCESS_GROUP_FILENAME)) {
+        return (await groupRuns(holder, verdict.dead))
+          ? { state: "running", reason: `Process group ${meta.pid} still has a running process.` }
+          : undefined;
+      }
+    }
     if (verdict.dead) return undefined;
     return {
       state: verdict.running ? "running" : "unknown",
