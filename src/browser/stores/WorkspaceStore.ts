@@ -1500,7 +1500,7 @@ export class WorkspaceStore {
     "tool-call-delta": (workspaceId, aggregator, data) => {
       this.applyStreamingDelta(workspaceId, aggregator, data as ToolCallDeltaEvent);
     },
-    // A bridged `xum tool` call (bash-only): a nested call of the bash card that made it.
+    // A bridged `xum tool` call (bash-only): joined to the bash call that made it.
     "bridge-call": (workspaceId, aggregator, data) => {
       aggregator.handleBridgeCall(data as BridgeCallEvent);
       this.states.bump(workspaceId);
@@ -3486,7 +3486,7 @@ export class WorkspaceStore {
       }
 
       requestToolCardsForRows(historicalMessages);
-      // Bash-only: the page's side-log records, so its bash cards list the calls they made.
+      // Bash-only: the page's side-log records, so its bash cards show their attachments.
       aggregator.loadBridgeCalls(result.bridgeCalls);
       if (historicalMessages.length > 0) {
         aggregator.loadHistoricalMessages(historicalMessages, false, {

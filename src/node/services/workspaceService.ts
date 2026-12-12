@@ -20111,7 +20111,8 @@ export class WorkspaceService
 
   /**
    * getHistoryLoadMore with the side-log records of the page's bash-only rows, so the bash cards
-   * an older page loads list the `xum tool` calls they made. A page with no bash-only row reads
+   * an older page loads show the files their `xum tool attach_file` calls attached. A page with no
+   * bash-only row reads
    * no side log; an unreadable side log gives the page without records.
    */
   async getHistoryLoadMoreWithBridgeCalls(
