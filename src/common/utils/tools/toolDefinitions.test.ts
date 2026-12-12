@@ -727,7 +727,7 @@ describe("TOOL_DEFINITIONS", () => {
     const validArgs = { agentId: "explore", prompt: "investigate", title: "Investigate" };
 
     it("rejects unknown isolation modes", () => {
-      const schema = buildTaskToolAgentArgsSchema({ includeIsolation: true });
+      const schema = buildTaskToolAgentArgsSchema({ includeIsolation: true, bashOnly: false });
       expect(schema.safeParse({ ...validArgs, isolation: "fork" }).success).toBe(true);
       expect(schema.safeParse({ ...validArgs, isolation: "sandbox" }).success).toBe(false);
     });

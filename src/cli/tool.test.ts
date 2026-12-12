@@ -343,7 +343,7 @@ describe("xum tool", () => {
     expect(help.stdout).toContain("- quick: a short job\n");
     expect(help.stdout).not.toMatch(/bash_output|task_stop|task_await/);
     expect(help.stdout).toContain("--prompt <string> (required)");
-    expect(help.stdout).toContain("--timeout-secs <number>");
+    expect(help.stdout).toContain("--timeout_secs <number>");
 
     const ran = await xum(["spawnish", "--json", '{"prompt":"x","timeout_secs":5}']);
     expect(ran.code).toBe(0);

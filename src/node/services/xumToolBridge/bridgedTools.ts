@@ -58,16 +58,11 @@ const NOT_BRIDGED: ReadonlySet<string> = new Set([
   "desktop_key_press",
 ]);
 
-/** Fields that background a call or wait on background work: a bridged call blocks instead. */
-const HANDLE_FIELDS: readonly string[] = ["run_in_background", "min_completed", "timeout_secs"];
-
 /**
- * Description text that names a handle field or a handle tool goes too: models call what the text
- * describes, so a dropped field's sentence fails the call (9% of calls in a live prototype).
+ * Description text that names a handle tool goes: models call what the text describes, and the
+ * bridge does not serve these tools.
  */
-const HANDLE_TEXT = new RegExp(
-  `\\b(?:${[...HANDLE_FIELDS, "task_await", "task_stop", "bash_output", "workflow_resume"].join("|")})\\b`
-);
+const HANDLE_TEXT = /\b(?:task_await|task_stop|bash_output|workflow_resume)\b/;
 
 const MAX_INPUT_ISSUES = 10;
 
@@ -142,14 +137,18 @@ export async function describeBridgedTool(
     { name, inputSchema: asSchemaObject(await extractToolJsonSchema(tool)), strict: tool.strict },
     { anthropicWire: true }
   );
-  return { name, description, inputSchema: withoutHandles(inputSchema as ToolInputJsonSchema) };
+  return {
+    name,
+    description,
+    inputSchema: withoutHandleDescriptions(inputSchema) as ToolInputJsonSchema,
+  };
 }
 
 function asSchemaObject(schema: unknown): ToolInputJsonSchema {
   return isPlainObject(schema) ? schema : {};
 }
 
-/** A bracketed or parenthesized aside, such as a sub-agent's "[meant to run in the background]". */
+/** A bracketed or parenthesized aside, such as "(context kept)". */
 const ASIDE = /\s*(?:\[[^\]\n]*\]|\([^)\n]*\))/g;
 
 /**
@@ -168,22 +167,6 @@ function withoutHandleText(text: string): string {
       return kept.length > 0 ? [kept.join(" ")] : [];
     })
     .join("\n");
-}
-
-function withoutHandles(schema: ToolInputJsonSchema): ToolInputJsonSchema {
-  const properties = isPlainObject(schema.properties)
-    ? Object.fromEntries(
-        Object.entries(schema.properties).filter(([key]) => !HANDLE_FIELDS.includes(key))
-      )
-    : schema.properties;
-  const required = Array.isArray(schema.required)
-    ? schema.required.filter((key) => typeof key !== "string" || !HANDLE_FIELDS.includes(key))
-    : schema.required;
-  return withoutHandleDescriptions({
-    ...schema,
-    ...(properties !== undefined ? { properties } : {}),
-    ...(required !== undefined ? { required } : {}),
-  }) as ToolInputJsonSchema;
 }
 
 function withoutHandleDescriptions(node: unknown): unknown {
@@ -211,26 +194,12 @@ export type ParsedToolInput =
 export async function parseBridgedInput(tool: Tool, input: unknown): Promise<ParsedToolInput> {
   const declared = mcpServerInputSchema(tool);
   const checked =
-    declared !== undefined
-      ? checkMcpInput(declared, input)
-      : (checkHandleFields(input) ?? (await checkSdkInput(tool, input)));
+    declared !== undefined ? checkMcpInput(declared, input) : await checkSdkInput(tool, input);
   if (!Array.isArray(checked)) return { ok: true, value: checked.value };
   return { ok: false, issues: checked.slice(0, MAX_INPUT_ISSUES) };
 }
 
 type CheckResult = BridgedToolInputIssue[] | { value: unknown };
-
-function checkHandleFields(input: unknown): BridgedToolInputIssue[] | undefined {
-  if (!isPlainObject(input)) return undefined;
-  const fields = HANDLE_FIELDS.filter((field) => Object.hasOwn(input, field));
-  return fields.length > 0
-    ? fields.map((field) => ({
-        pointer: `/${field}`,
-        message:
-          "xum tool calls block until they end; run background work with the shell (&, wait)",
-      }))
-    : undefined;
-}
 
 async function checkSdkInput(tool: Tool, input: unknown): Promise<CheckResult> {
   const schema = toolInputValidationSchema(tool);

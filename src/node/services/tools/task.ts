@@ -109,6 +109,8 @@ const DESKTOP_DELEGATION_HINT =
   "Delegate repeated screenshot, act and verify loops on a desktop GUI (clicking through application UIs, filling desktop app forms, visually verifying GUI state) to `desktop` instead of automating them inline. This does not apply to the `computer` tool: it controls the user's real computer, which sub-agents cannot use, so use it directly.";
 
 const BACKGROUND_HINT = "[meant to run in the background (run_in_background=true)]";
+// Bash-only has no run_in_background: the shell's `&` backgrounds a call.
+const BASH_ONLY_BACKGROUND_HINT = "[meant to run in the background (&)]";
 
 /**
  * Build dynamic task tool description with runtime-specific workspace visibility
@@ -116,8 +118,10 @@ const BACKGROUND_HINT = "[meant to run in the background (run_in_background=true
  */
 function buildTaskDescription(config: ToolConfiguration): string {
   const runtimeMode = resolveRuntimeMode(config);
+  const bashOnly = config.bashVariant === "bashOnly";
   const baseDescription = buildTaskToolDescription(runtimeMode, {
     sharedIsolation: supportsSharedIsolation(config),
+    bashOnly,
   });
   const subagents = config.availableSubagents?.filter((a) => a.subagentRunnable) ?? [];
 
@@ -128,7 +132,10 @@ function buildTaskDescription(config: ToolConfiguration): string {
   const subagentLines = subagents.map((agent) => {
     const desc = agent.description ? `: ${agent.description}` : "";
     // A hint only (Cursor plugin RFC, D12): run_in_background keeps its default.
-    const hint = agent.backgroundHint === true ? ` ${BACKGROUND_HINT}` : "";
+    const hint =
+      agent.backgroundHint === true
+        ? ` ${bashOnly ? BASH_ONLY_BACKGROUND_HINT : BACKGROUND_HINT}`
+        : "";
     return `- ${agent.id}${desc}${hint}`;
   });
 
@@ -828,6 +835,7 @@ export const createTaskTool: ToolFactory = (config: ToolConfiguration) => {
   // enters LLM context.
   const inputSchema = buildTaskToolAgentArgsSchema({
     includeIsolation: supportsSharedIsolation(config),
+    bashOnly: config.bashVariant === "bashOnly",
   });
   const taskTool = tool({
     description: buildTaskDescription(config),
