@@ -21299,6 +21299,11 @@ export class TaskService implements AgentTaskIntegration {
     return hold.nudge != null ? { heldTurn: hold.heldTurn, nudgesSent: hold.nudge } : undefined;
   }
 
+  /** AgentTaskIntegration: the delegated turn a report hold keeps open (not held yet). */
+  heldWorkspaceTurnCorrelation(_workspaceId: string): WorkspaceTurnTaskCorrelation | undefined {
+    return undefined;
+  }
+
   /** WorkspaceService: an exit wake of this workspace's processes ended without waking it. */
   noteExitWakeEndedWithoutWake(workspaceId: string): void {
     if (this.ownProcessHolds.get(workspaceId)?.phase === "waiting") {

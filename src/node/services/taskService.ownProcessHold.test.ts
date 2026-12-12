@@ -43,9 +43,12 @@ import {
   streamEnd,
   streamError,
   testTaskSettings,
+  workspaceTurnMuxMetadata,
+  workspaceTurnSnapshot,
 } from "@/node/services/taskService.testHarness";
 import type { WorkspaceHost } from "@/node/services/taskWorkspaceSeam";
 import { waitForCondition } from "@/node/services/testDispatchHelpers";
+import assert from "@/common/utils/assert";
 
 const PARENT = "parent-own-process";
 const CHILD = "child-own-process";
@@ -360,10 +363,12 @@ describe("TaskService: a sub-agent's own background processes hold its report", 
       expect(await reportsInParent(ctx.historyService)).toHaveLength(1);
     });
 
-    // Each turn of the child's own that ends while a job runs starts a new hold at nudge 0, so the
-    // nudge count alone cannot bound the parent's wait: the task's held time in all does.
-    test("across holds, the first cap after the task's reports were held 2 hours in all releases the report", async () => {
-      const ctx = await setUp();
+    /**
+     * A first assignment whose turns of its own keep ending while a server runs, each a new hold
+     * at nudge 0, until the task's holds have lasted 2 hours in all and a cap releases the report.
+     * Returns the number of the last check, whose report the release sends.
+     */
+    async function holdUntilTaskLimit(ctx: Awaited<ReturnType<typeof setUp>>): Promise<number> {
       ctx.running.push(job(Date.now(), "Serve docs"));
       await endChildTurn(ctx.taskService, "child-waiting", "Docs are up; waiting for the checks.");
       // Each check's exit wakes the child, which starts the next and ends its turn before the cap.
@@ -390,14 +395,179 @@ describe("TaskService: a sub-agent's own background processes hold its report", 
 
       await advance(BASH_ONLY_REPORT_HOLD_MS, ctx.settle);
       expect(ctx.status()).toBe("reported");
+      return resets;
+    }
+
+    // Each turn of the child's own that ends while a job runs starts a new hold at nudge 0, so the
+    // nudge count alone cannot bound the parent's wait: the task's held time in all does.
+    test("across holds, the first cap after the task's reports were held 2 hours in all releases the report", async () => {
+      const ctx = await setUp();
+      const lastCheck = await holdUntilTaskLimit(ctx);
       expect(ctx.nudges()).toHaveLength(1);
       const reports = await reportsInParent(ctx.historyService);
       expect(reports).toHaveLength(1);
-      expect(reports[0]).toStartWith(`Check ${resets} passed.`);
+      expect(reports[0]).toStartWith(`Check ${lastCheck} passed.`);
       expect(reports[0]).toContain("/tmp/Serve docs/output.log");
-      expect(reports[0]).toContain(`/tmp/Check ${resets}/output.log`);
+      expect(reports[0]).toContain(`/tmp/Check ${lastCheck}/output.log`);
       await advance(2 * BASH_ONLY_REPORT_HOLD_MS, ctx.settle);
       expect(ctx.nudges()).toHaveLength(1);
+    });
+
+    describe("a reactivated child's continuation", () => {
+      const HELD_REPLY = "The API check is running; waiting for it.";
+
+      /** The delegated turn the child runs now (its continuation). */
+      async function currentTurn(ctx: Awaited<ReturnType<typeof setUp>>) {
+        const handleId = findWorkspaceInConfig(ctx.config, CHILD)?.taskExecutionId;
+        assert(handleId != null, "the reactivation must start a continuation");
+        const record = await workspaceTurnSnapshot(ctx.taskService, PARENT, handleId);
+        assert(record != null, "the continuation's handle must exist");
+        return {
+          muxMetadata: workspaceTurnMuxMetadata(PARENT, handleId, record.turnId),
+          status: async () =>
+            (await workspaceTurnSnapshot(ctx.taskService, PARENT, handleId))?.status,
+          /** A turn of the child's in the delegated turn ends: its own, a wake's or Xum's. */
+          end: async (messageId: string, text: string) => {
+            await streamEnd(ctx.taskService, {
+              type: "stream-end",
+              workspaceId: CHILD,
+              messageId,
+              metadata: {
+                model: "anthropic:claude-sonnet-4-6",
+                finishReason: "stop",
+                muxMetadata: workspaceTurnMuxMetadata(PARENT, handleId, record.turnId),
+              },
+              parts: [{ type: "text", text }],
+            });
+            await ctx.settle();
+          },
+        };
+      }
+
+      async function reactivateByParent(ctx: Awaited<ReturnType<typeof setUp>>) {
+        const sent = await ctx.taskService.sendMessageToDescendantAgentTask(
+          PARENT,
+          CHILD,
+          "Check the API reference too.",
+          "tool-end"
+        );
+        assert(sent.success, "the parent's new work must reawaken the child");
+        return await currentTurn(ctx);
+      }
+
+      async function reactivateByMonitor(ctx: Awaited<ReturnType<typeof setUp>>) {
+        const woken = await ctx.taskService.reactivateInactiveAgentTaskFromBashMonitorWake(
+          CHILD,
+          "A background bash monitor matched output.",
+          mock(async (...args: Parameters<WorkspaceHost["sendMessage"]>) => {
+            await args[3]?.onAccepted?.();
+            return Ok(undefined);
+          })
+        );
+        expect(woken).toEqual(Ok(undefined));
+        return await currentTurn(ctx);
+      }
+
+      // Today's first assignment and a reactivated child's later work wait for its jobs alike.
+      test("a reply that ends while the child's job runs waits, and the turn after the job replies", async () => {
+        const ctx = await setUp();
+        await endChildTurn(ctx.taskService, "child-final", "Docs are fine.");
+        const turn = await reactivateByParent(ctx);
+        ctx.running.push(job(Date.now(), "Check API reference"));
+
+        await turn.end("child-waiting", HELD_REPLY);
+        expect(await reportsInParent(ctx.historyService)).toEqual(["Docs are fine."]);
+        expect(await turn.status()).toBe("running");
+
+        // The job exited, and its wake continued the delegated turn.
+        ctx.running.length = 0;
+        await turn.end("child-reply", "API reference: 3 broken links.");
+        expect(await turn.status()).toBe("completed");
+        expect(await reportsInParent(ctx.historyService)).toEqual([
+          "Docs are fine.",
+          "API reference: 3 broken links.",
+        ]);
+      });
+
+      test("its nudges continue the delegated turn, and the cap after the last settles it with the held reply", async () => {
+        const ctx = await setUp();
+        await endChildTurn(ctx.taskService, "child-final", "Docs are fine.");
+        const turn = await reactivateByParent(ctx);
+        ctx.running.push(job(Date.now(), "Check API reference"));
+        await turn.end("child-waiting", HELD_REPLY);
+
+        for (let nudge = 1; nudge <= BASH_ONLY_REPORT_HOLD_NUDGES; nudge++) {
+          await advance(BASH_ONLY_REPORT_HOLD_MS, ctx.settle);
+          expect(ctx.nudges()).toHaveLength(nudge);
+          // The nudge's turn belongs to the delegated turn, so its end decides the reply.
+          expect(ctx.nudges()[nudge - 1][2]?.muxMetadata).toEqual(turn.muxMetadata);
+          await turn.end(`child-still-going-${nudge}`, "Still running.");
+          expect(await turn.status()).toBe("running");
+        }
+        expect(await reportsInParent(ctx.historyService)).toEqual(["Docs are fine."]);
+
+        await advance(BASH_ONLY_REPORT_HOLD_MS, ctx.settle);
+        expect(await turn.status()).toBe("completed");
+        expect(ctx.nudges()).toHaveLength(BASH_ONLY_REPORT_HOLD_NUDGES);
+        const reports = await reportsInParent(ctx.historyService);
+        expect(reports).toHaveLength(2);
+        expect(reports[1]).toStartWith(HELD_REPLY);
+        expect(reports[1]).toContain("/tmp/Check API reference/output.log");
+      });
+
+      test("a nudge that cannot be sent releases the held reply", async () => {
+        const ctx = await setUp();
+        await endChildTurn(ctx.taskService, "child-final", "Docs are fine.");
+        const turn = await reactivateByParent(ctx);
+        ctx.running.push(job(Date.now(), "Check API reference"));
+        await turn.end("child-waiting", HELD_REPLY);
+        expect(await reportsInParent(ctx.historyService)).toEqual(["Docs are fine."]);
+        await ctx.setArchived(true);
+
+        await advance(BASH_ONLY_REPORT_HOLD_MS, ctx.settle);
+        expect(await turn.status()).toBe("completed");
+        const reports = await reportsInParent(ctx.historyService);
+        expect(reports).toHaveLength(2);
+        expect(reports[1]).toStartWith(HELD_REPLY);
+      });
+
+      // The 2 hours bound one assignment: new work is the parent's decision.
+      test("a parent's new work after the child used its 2 hours gets a fresh budget", async () => {
+        const ctx = await setUp();
+        await holdUntilTaskLimit(ctx);
+        // The parent stopped the server the released report named.
+        ctx.running.length = 0;
+        const turn = await reactivateByParent(ctx);
+        ctx.running.push(job(Date.now(), "Check API reference"));
+        await turn.end("child-waiting", HELD_REPLY);
+        const nudgesBefore = ctx.nudges().length;
+
+        await advance(BASH_ONLY_REPORT_HOLD_MS, ctx.settle);
+        expect(ctx.nudges()).toHaveLength(nudgesBefore + 1);
+        expect(ctx.nudges()[nudgesBefore][1]).toContain(`1 of ${BASH_ONLY_REPORT_HOLD_NUDGES}`);
+        expect(await turn.status()).toBe("running");
+        expect(await reportsInParent(ctx.historyService)).toHaveLength(1);
+      });
+
+      // A monitor's wake is the child's own job, not new work: the spent budget stays spent.
+      test("a monitor wake that reactivates the child after it used its 2 hours gets no fresh budget", async () => {
+        const ctx = await setUp();
+        await holdUntilTaskLimit(ctx);
+        ctx.running.length = 0;
+        const turn = await reactivateByMonitor(ctx);
+        ctx.running.push(job(Date.now(), "Check API reference"));
+        await turn.end("child-waiting", HELD_REPLY);
+        expect(await reportsInParent(ctx.historyService)).toHaveLength(1);
+        const nudgesBefore = ctx.nudges().length;
+
+        await advance(BASH_ONLY_REPORT_HOLD_MS, ctx.settle);
+        expect(ctx.nudges()).toHaveLength(nudgesBefore);
+        expect(await turn.status()).toBe("completed");
+        const reports = await reportsInParent(ctx.historyService);
+        expect(reports).toHaveLength(2);
+        expect(reports[1]).toStartWith(HELD_REPLY);
+        expect(reports[1]).toContain("/tmp/Check API reference/output.log");
+      });
     });
 
     // The hold belongs to the attempt whose turn it holds: a successor another backend admitted

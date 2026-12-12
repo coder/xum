@@ -963,6 +963,11 @@ export interface AgentTaskIntegration {
    */
   noteExitWakeEndedWithoutWake(workspaceId: string): void;
   /**
+   * The delegated turn a sub-agent's report hold keeps open: its reply waits for the sub-agent's
+   * own background jobs, so a wake of one continues that turn. Undefined when none is held.
+   */
+  heldWorkspaceTurnCorrelation(workspaceId: string): WorkspaceTurnTaskCorrelation | undefined;
+  /**
    * Settle a child goal pause owed by a closing write made outside TaskService (the archive of a
    * shared-desktop child, #5411). A no-op when nothing is owed; never throws.
    */
