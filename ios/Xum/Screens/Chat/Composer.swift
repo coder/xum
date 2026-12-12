@@ -314,9 +314,8 @@ struct Composer: View {
         if isStreaming {
             Button(action: onStop) {
                 Image(systemName: "stop.fill")
-                    .font(.system(size: hasContent ? 10 : 12, weight: .bold))
+                    .font(.system(size: 12, weight: .bold))
                     .composerRoundButton(prominent: !hasContent)
-                    .scaleEffect(hasContent ? 0.82 : 1)
             }
             .buttonStyle(.plain)
             .accessibilityLabel("Stop the agent")
