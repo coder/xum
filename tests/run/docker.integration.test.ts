@@ -46,8 +46,8 @@ function writeSse(
 }
 
 interface ChatRequest {
-  messages?: Array<{ role?: string; content?: unknown }>;
-  tools?: Array<{ function?: { name?: string } }>;
+  messages?: { role?: string; content?: unknown }[];
+  tools?: { function?: { name?: string } }[];
 }
 
 function runCli(args: string[], env: NodeJS.ProcessEnv) {
