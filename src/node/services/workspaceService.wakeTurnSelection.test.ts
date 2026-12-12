@@ -368,6 +368,25 @@ describe("the selection a background job's wake turn runs on", () => {
     });
   });
 
+  test("a job a one-shot turn under another agent started wakes on the saved selection", async () => {
+    await withHarness(async (h) => {
+      // Security: the wake runs under the saved agent, so a model picked for another agent's
+      // one-shot turn must not run its tools.
+      await h.appendRow(
+        createMuxMessage("one-shot-plan", "user", "Run the suite in the background", {
+          timestamp: Date.now(),
+          retrySendOptions: { ...ONE_SHOT, agentId: "plan", skipAiSettingsPersistence: true },
+        })
+      );
+      const job = await h.startJob("plan-job");
+
+      expect(await h.wakeOn(job)).toEqual({
+        model: SAVED.model,
+        thinkingLevel: SAVED.thinkingLevel,
+      });
+    });
+  });
+
   test("a one-shot row whose stored selection is malformed wakes on the saved selection", async () => {
     await withHarness(async (h) => {
       // History is untrusted at rest: a damaged row must not reach the wake's request.

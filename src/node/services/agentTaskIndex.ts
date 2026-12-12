@@ -97,6 +97,44 @@ export function isDescendantAgentTaskUsingParentById(
   );
 }
 
+/**
+ * When the owner started the sub-agent work that `taskIds` belong to: the newest creation time of
+ * the owner's direct children on their ancestor paths (a grandchild's work belongs to the child
+ * the owner started). Ids outside the owner's subtree, and children without a readable creation
+ * time, count for nothing: undefined when none counts.
+ */
+export function newestOwnerChildCreatedAtMs(
+  index: AgentTaskIndex,
+  ownerWorkspaceId: string,
+  taskIds: Iterable<string>
+): number | undefined {
+  let newest: number | undefined;
+  for (const taskId of taskIds) {
+    const childId = ownerChildOnAncestorPath(index.parentById, ownerWorkspaceId, taskId);
+    const createdAtMs = Date.parse(index.byId.get(childId ?? "")?.createdAt ?? "");
+    if (Number.isFinite(createdAtMs)) newest = Math.max(newest ?? createdAtMs, createdAtMs);
+  }
+  return newest;
+}
+
+/** The owner's direct child that `taskId` is or descends from; undefined outside the subtree. */
+function ownerChildOnAncestorPath(
+  parentById: Map<string, string>,
+  ownerWorkspaceId: string,
+  taskId: string
+): string | undefined {
+  let current = taskId;
+  // Same depth bound as isDescendantAgentTaskUsingParentById, but best effort: a cycle in
+  // damaged config yields no child instead of throwing into a resume.
+  for (let depth = 0; depth < 32; depth++) {
+    const parent = parentById.get(current);
+    if (parent == null) return undefined;
+    if (parent === ownerWorkspaceId) return current;
+    current = parent;
+  }
+  return undefined;
+}
+
 export function isActiveAgentTaskEntry(
   task: WorkspaceConfigEntry,
   isStreaming: (workspaceId: string) => boolean
