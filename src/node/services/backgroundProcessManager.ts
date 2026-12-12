@@ -411,6 +411,15 @@ function watchesOutput(monitor: BackgroundProcessMonitorState): boolean {
   return monitor.armMetadata.exitWake == null;
 }
 
+/** The exit wake of a process that still runs and will wake its owner; none once canceled or settled. */
+function armedExitWakeOfRunning(proc: BackgroundProcess): BashMonitorExitWake | undefined {
+  const monitor = proc.monitor;
+  if (proc.status !== "running" || monitor == null || monitor.stopped || monitor.settled) {
+    return undefined;
+  }
+  return monitor.armMetadata.exitWake;
+}
+
 /** The line config of an exit wake; nothing reads it (see watchesOutput). */
 const EXIT_WAKE_MONITOR_CONFIG: BackgroundProcessMonitorConfig = {
   filter: "",
@@ -1243,16 +1252,8 @@ export class BackgroundProcessManager extends EventEmitter<BackgroundProcessMana
   listRunningExitWakeProcesses(workspaceId: string): RunningExitWakeProcess[] {
     const running: RunningExitWakeProcess[] = [];
     for (const proc of this.processes.values()) {
-      const exitWake = proc.monitor?.armMetadata.exitWake;
-      if (
-        proc.workspaceId !== workspaceId ||
-        proc.status !== "running" ||
-        exitWake == null ||
-        proc.monitor?.stopped !== false ||
-        proc.monitor.settled
-      ) {
-        continue;
-      }
+      const exitWake = proc.workspaceId === workspaceId ? armedExitWakeOfRunning(proc) : undefined;
+      if (exitWake == null) continue;
       running.push({
         processId: proc.id,
         ...(exitWake.pid != null ? { pid: exitWake.pid } : {}),

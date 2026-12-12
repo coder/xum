@@ -20978,6 +20978,18 @@ export class TaskService implements AgentTaskIntegration {
     return true;
   }
 
+  /** A child whose report is still owed, with no turn streaming or queued to decide it. */
+  private isIdleHeldChild(workspaceId: string, workspace: WorkspaceConfigEntry): boolean {
+    const owesReport =
+      workspace.taskStatus === "running" || workspace.taskStatus === "awaiting_report";
+    return (
+      workspace.parentWorkspaceId != null &&
+      owesReport &&
+      !this.aiService.isStreaming(workspaceId) &&
+      !this.workspaceService.hasPendingQueuedOrPreparingTurn(workspaceId)
+    );
+  }
+
   /**
    * The hold deadline passed with the child's processes still running: tells the held child that
    * its report no longer waits for them, so its next turn end publishes. A child that streams or
@@ -20989,14 +21001,7 @@ export class TaskService implements AgentTaskIntegration {
         this.config.loadConfigOrDefault(),
         workspaceId
       )?.workspace;
-      if (
-        workspace?.parentWorkspaceId == null ||
-        (workspace.taskStatus !== "running" && workspace.taskStatus !== "awaiting_report") ||
-        this.aiService.isStreaming(workspaceId) ||
-        this.workspaceService.hasPendingQueuedOrPreparingTurn(workspaceId)
-      ) {
-        return;
-      }
+      if (workspace == null || !this.isIdleHeldChild(workspaceId, workspace)) return;
       // A process started since still holds the child, under its own deadline.
       if (this.holdForOwnProcesses(workspaceId)) return;
       const running = this.workspaceService.listRunningExitWakeProcesses(workspaceId);
