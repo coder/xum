@@ -168,8 +168,10 @@ describeIntegration("xum run with the docker runtime", () => {
         { ...process.env, XUM_ROOT: xumRoot, MUX_ROOT: xumRoot, NO_COLOR: "1" }
       );
 
-      // stderr rides along so a failing run shows why.
-      expect({ exitCode: result.exitCode, stderr: result.stderr }).toMatchObject({ exitCode: 0 });
+      // A failing run must show why: jest prints only the mismatched fields of an object.
+      if (result.exitCode !== 0) {
+        throw new Error(`xum run exited ${result.exitCode}:\n${result.stderr}`);
+      }
       expect(result.stderr).not.toContain("No such container");
       expect(result.stdout).toContain('"type":"run-complete"');
       expect(toolResults).toHaveLength(1);
