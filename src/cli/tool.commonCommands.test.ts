@@ -70,7 +70,7 @@ const called: string[] = [];
 function recording(name: CommonXumTool, real: Tool): Tool {
   return {
     ...real,
-    execute: (input: unknown, options: ToolExecutionOptions) => {
+    execute: (input: unknown, options: ToolExecutionOptions<unknown>) => {
       called.push(name);
       return RECORDED_ONLY.has(name)
         ? Promise.resolve({ status: "completed", taskId: "task-1", reportMarkdown: "Done." })
