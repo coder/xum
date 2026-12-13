@@ -16515,10 +16515,11 @@ export class TaskService implements AgentTaskIntegration {
     }
     const childLatePrefix = `${AGENT_REPORT_LATE_DEDUPE_PREFIX}${childWorkspaceId}:`;
     this.dropQueuedLateReports(parentWorkspaceId, childLatePrefix);
+    const stopEpoch = this.getWorkspaceStopEpoch(childWorkspaceId);
     return {
       queueDedupeKey: `${childLatePrefix}${toolCallId}`,
       superseded: held
-        ? () => this.heldTurnUpdateSuperseded(childWorkspaceId, handleId)
+        ? () => this.heldTurnUpdateSuperseded(childWorkspaceId, handleId, stopEpoch)
         : () => findWorkspaceEntry(this.config.loadConfigOrDefault(), childWorkspaceId) == null,
     };
   }
@@ -16526,12 +16527,18 @@ export class TaskService implements AgentTaskIntegration {
   /**
    * Whether an update the child sent while its jobs held its reply in delegated turn `handleId`
    * is stale (agentReportProgressQueueing). The turn's completion leaves it owed to the parent.
-   * A Stop that interrupts the turn, a failure of the turn, or a newer turn of the child revokes
-   * it, so model-written text never starts a parent turn after the user stopped the child (Codex
-   * security review). It reads the execution mirror, which every settlement writes before it
-   * clears the parent's queue, synchronously: it runs in the parent's admission gates.
+   * A Stop of the child since `stopEpoch`, an interrupted or failed end of the turn, or a newer
+   * turn of the child revokes it, so model-written text never starts a parent turn after the
+   * user stopped the child (Codex security review). The Stop counts on its own: a Stop of Xum's
+   * turn in the hold sends the held reply, so the turn reads as completed. It reads the execution
+   * mirror, which every settlement writes before it clears the parent's queue, synchronously: it
+   * runs in the parent's admission gates.
    */
-  private heldTurnUpdateSuperseded(childWorkspaceId: string, handleId: string): boolean {
+  private heldTurnUpdateSuperseded(
+    childWorkspaceId: string,
+    handleId: string,
+    stopEpoch: number
+  ): boolean {
     const child = findWorkspaceEntry(
       this.config.loadConfigOrDefault(),
       childWorkspaceId
@@ -16539,7 +16546,8 @@ export class TaskService implements AgentTaskIntegration {
     return (
       child?.taskExecutionId !== handleId ||
       child.taskExecutionStatus === "interrupted" ||
-      child.taskExecutionStatus === "error"
+      child.taskExecutionStatus === "error" ||
+      this.getWorkspaceStopEpoch(childWorkspaceId) !== stopEpoch
     );
   }
 

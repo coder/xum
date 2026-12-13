@@ -724,6 +724,36 @@ describe("TaskService: a sub-agent's own background processes hold its report", 
         expect(update?.[3]?.admissionStale?.()).toBe(true);
       });
 
+      // Codex security review on #8622: a Stop of Xum's nudge sends the held reply, so the turn
+      // completes, yet the Stop still revokes what the child sent during the nudge.
+      test("a Stop during Xum's nudge revokes an update the child sent in it", async () => {
+        const ctx = await setUp();
+        await endChildTurn(ctx.taskService, "child-final", "READY");
+        const turn = await reactivateByParent(ctx);
+        ctx.running.push(job(Date.now(), "Check API reference"));
+        await turn.end("child-answer", HELD_REPLY);
+        await advance(BASH_ONLY_REPORT_HOLD_MS, ctx.settle);
+        expect(ctx.nudges()).toHaveLength(1);
+        await ctx.taskService.reportAgentProgress(CHILD, "call-news", {
+          reportMarkdown: "The API check is halfway.",
+        });
+        const update = ctx.sendMessage.mock.calls.find(
+          ([workspaceId, content]) => workspaceId === PARENT && content.includes("halfway.")
+        );
+        expect(update?.[3]?.admissionStale?.()).toBe(false);
+
+        await streamAbort(ctx.taskService, {
+          type: "stream-abort",
+          workspaceId: CHILD,
+          messageId: "child-nudged",
+          abortReason: "user",
+          metadata: {},
+        });
+        await ctx.settle();
+        expect(await turn.status()).toBe("completed");
+        expect(update?.[3]?.admissionStale?.()).toBe(true);
+      });
+
       // Codex security review on #8622: the update outlives the turn's completion, not a Stop.
       test("a Stop of the child revokes an update it sent while its reply was held", async () => {
         const ctx = await setUp();
@@ -846,12 +876,20 @@ describe("TaskService: a sub-agent's own background processes hold its report", 
         expect(ctx.taskService.heldWorkspaceTurnCorrelation(CHILD)?.taskHandleId).toBe(
           turn.muxMetadata.taskHandleId
         );
+        await ctx.taskService.reportAgentProgress(CHILD, "call-news", {
+          reportMarkdown: "The API check is halfway.",
+        });
 
         await endChildTurn(ctx.taskService, "child-for-user", "Sure, I will look at the logs.");
         expect(await turn.status()).toBe("interrupted");
         expect(ctx.taskService.heldWorkspaceTurnCorrelation(CHILD)).toBeUndefined();
         await advance(BASH_ONLY_REPORT_HOLD_MS, ctx.settle);
         expect(ctx.nudges()).toHaveLength(0);
+        // The update the held turn sent dies with it.
+        const update = ctx.sendMessage.mock.calls.find(
+          ([workspaceId, content]) => workspaceId === PARENT && content.includes("halfway.")
+        );
+        expect(update?.[3]?.admissionStale?.()).toBe(true);
       });
 
       // Another delegated turn that takes the child over (registered in its place) leaves the
