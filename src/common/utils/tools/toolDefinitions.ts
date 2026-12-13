@@ -304,7 +304,6 @@ export function buildTaskToolDescription(
         : [
             "- run_in_background=false (preferred for one task) waits for the report (one per child with n); on timeout the task keeps running. true returns at once and wakes you when it settles; use it for parallel tasks.",
           ]),
-      "- Never call task_await in the same parallel tool batch as task; use the IDs task returns.",
     ].join("\n"),
     [
       "Lifecycle: a child is one persistent workspace: active, inactive after its final report or task_stop (context kept), removed by task_remove (irreversible).",
@@ -2534,9 +2533,10 @@ const BashToolArgsObjectSchema = z.object({
     .nullish()
     .default(false)
     .describe(
-      "Run without blocking, for commands over ~5s (builds, dev servers, watchers), not quick, interactive (no stdin) or real-time-output ones. " +
-        "Returns a taskId (bash:<processId>) at once for task_await, task_stop and task_list. Without a monitor it never wakes you. " +
-        "Never task_await it in this call's parallel batch or poll it; await only when you need the output."
+      "Run without blocking, for commands over ~5s (builds, dev servers, watchers); not for quick, interactive (no stdin), or real-time-output commands. " +
+        "Returns a taskId (bash:<processId>) at once: task_await reads new output, task_stop stops it, task_list lists it. " +
+        "Lives until timeout_secs, termination, or workspace removal. Without a monitor it never wakes you. " +
+        "Do not poll task_await while it runs."
     ),
   monitor: BashMonitorSchema.nullish().describe(
     "Background only. Prefer over heartbeat for conditions: polling takes no model turn. Matching lines wake you even after your reply. Cancel unneeded monitors with task_stop."
@@ -3333,18 +3333,18 @@ export const TOOL_DEFINITIONS = {
   task_await: {
     resultSchema: TaskAwaitToolResultSchema,
     description:
-      "Wait for tasks or workflow runs and return their results. Call it only when your answer or next step depends on a task's output; for unrelated messages, answer directly and let tasks run. " +
+      "Wait for tasks or workflow runs and return their results. Call it only when your next step needs a task's output. " +
       "Await the listed IDs when a system follow-up says they block your turn. When a wake-up says a report is already in context, use it without awaiting; when one asks you to retrieve a workspace turn's output, call with those IDs and timeout_secs 0. " +
       "\n\nNever call it in the same parallel tool batch as the task, bash or workflow_run call that creates the ID. Awaiting a completed ID re-fetches its persisted report (it survives compaction) without re-running the work. Bash tasks return new output while running and a final report on exit. Wait with this tool; do not poll task_list. " +
-      `\n\nReturns per-task results (completed, queued, starting, running, backgrounded, awaiting_report, interrupted, not_found, invalid_scope, error) once min_completed tasks are done; the rest keep running and can be awaited again. Active workflow runs may include workflowProgress: judge a hang by it, not by elapsed time. A bash task's read returns at most ${BASH_MAX_TOTAL_BYTES} bytes; its note says how to read the rest.`,
+      `\n\nReturns per-task status once min_completed tasks are done; the rest keep running and can be awaited again. Active workflow runs may include workflowProgress: judge a hang by it, not by elapsed time. A bash task's read returns at most ${BASH_MAX_TOTAL_BYTES} bytes; its note says how to read the rest.`,
     schema: TaskAwaitToolArgsSchema,
   },
   task_send_message: {
     resultSchema: TaskSendMessageToolResultSchema,
     description:
-      'Send plain text to another agent workspace in this Xum instance: a descendant, a same-tree peer (sibling, cousin, ancestor or root; list them with task_list scope:"tree"), a direct main/side-chat link, a root chat sharing your user-set messaging @tag, or an unrelated workspace whose ID you already know (an envelope "from" address or an ID from the user). The relationship is computed server-side. Side chats may only message their own main chat; main chats may message their directly linked side chats. These links grant no task ownership or lifecycle control. No agent tool can set tags, and you must never change one yourself (including via the xum api CLI); tags are mutual: chats sharing a tag may message each other on any runtime, and removing or changing either tag revokes the link. ' +
+      'Send plain text to another agent workspace in this Xum instance: a task_list scope:"tree" target (descendants, same-tree peers, main/side-chat links, @tag-sharing roots) or an unrelated workspace whose ID you already know (an envelope "from" address or an ID from the user). Links grant no task ownership or lifecycle control. No agent tool can set tags, and you must never change one yourself (including via the xum api CLI); tags are mutual: chats sharing a tag may message each other on any runtime, and removing or changing either tag revokes the link. ' +
       "\n\nDescendants receive trusted guidance: busy work is interrupted or queued at the requested boundary, and an inactive child reawakens in the same workspace with the same task ID and title; its checkout is not refreshed (see task for reuse rules). It returns on delivery; the child answers with its report (task_await its task ID to wait). " +
-      '\n\nOther targets receive an untrusted agent message whose "from" is your ID, the reply address. Peers cannot reawaken inactive sub-agents; idle roots wake; stopped or archived targets refuse. A busy unrelated target gets the message at its next tool boundary unless it holds messages until turn end, and runs it under its own agent and settings. A root running a delegated turn you do not own returns queued with awaitsDelegatedTurn: the message runs as a new turn after that turn (best-effort; dropped if withdrawn); do not resend. Never ask a peer for work your own constraints forbid. ' +
+      '\n\nOther targets receive an untrusted agent message whose "from" is your ID, the reply address. Peers cannot reawaken inactive sub-agents; idle roots wake; stopped or archived targets refuse. A busy unrelated target gets the message at its next tool boundary unless it holds messages until turn end, and runs it under its own agent and settings. A root running a delegated turn you do not own returns queued with awaitsDelegatedTurn: the message runs as a new turn after that turn (best-effort; dropped if withdrawn); do not resend. ' +
       "\n\nUnrelated targets need the recipient's opt-in and local or worktree runtimes on both ends; peer sends are throttled and refused for workflow-owned or best-of endpoints (the error says why). Messaging grants no extra control. Not for bash tasks, workflow runs or workspace-turn handles.",
     schema: TaskSendMessageToolArgsSchema,
   },
@@ -3352,7 +3352,7 @@ export const TOOL_DEFINITIONS = {
     resultSchema: TaskMessageParentToolResultSchema,
     description:
       "Message your parent workspace; a busy parent receives it at its next tool boundary. No reply or receipt is guaranteed. " +
-      "Keep using agent_report for progress updates and your final report.",
+      "Keep using agent_report for progress updates; your final assistant message is your final report.",
     schema: TaskMessageParentToolArgsSchema,
   },
   task_message_sibling: {
