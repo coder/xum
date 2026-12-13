@@ -209,7 +209,6 @@ import {
   BASH_ONLY_REPORT_HOLD_TASK_MAX_MS,
   TOOL_TEXT_PAGE_MAX_CHARS,
 } from "@/common/constants/toolLimits";
-import { pageToolText } from "@/common/utils/tools/pageToolText";
 import { SCRATCH_PROJECT_CONFIG_KEY, SCRATCH_PROJECT_NAME } from "@/common/constants/scratch";
 import { DEFAULT_RUNTIME_CONFIG } from "@/common/constants/workspace";
 import {
@@ -912,54 +911,77 @@ function buildBusyOwnerSubagentAttentionPrompt(allFailed: boolean, bashOnly: boo
   );
 }
 
-/** The first page of `text`, and how many characters it left out when it is not the whole. */
+/**
+ * The characters JSON.stringify writes for one UTF-16 unit outside a surrogate pair: `\"`, `\\` and
+ * the short control escapes take 2, other control characters and lone surrogates (`\uXXXX`) 6.
+ */
+function jsonEscapedWidth(code: number): number {
+  if (code === 0x22 || code === 0x5c) return 2;
+  if (code === 0x08 || code === 0x09 || code === 0x0a || code === 0x0c || code === 0x0d) return 2;
+  if (code < 0x20 || (code >= 0xd800 && code <= 0xdfff)) return 6;
+  return 1;
+}
+
+/**
+ * The end of `text`'s longest prefix that JSON.stringify writes in at most `budget` characters
+ * (quotes aside). The cut never splits a surrogate pair, so the prefix stays well formed.
+ */
+function jsonEscapedPrefixEnd(text: string, budget: number): number {
+  let used = 0;
+  let end = 0;
+  while (end < text.length) {
+    const code = text.charCodeAt(end);
+    const next = text.charCodeAt(end + 1);
+    const pair = code >= 0xd800 && code <= 0xdbff && next >= 0xdc00 && next <= 0xdfff;
+    const width = pair ? 2 : jsonEscapedWidth(code);
+    if (used + width > budget) break;
+    used += width;
+    end += pair ? 2 : 1;
+  }
+  return end;
+}
+
+/** The start of `text` that fits `budget` once JSON-escaped, and how many units it left out. */
 function firstPage(
   text: string,
-  maxChars: number
+  budget: number
 ): { text: string; omitted: { omittedChars?: number } } {
-  const page = pageToolText(text, 0, maxChars);
+  const end = jsonEscapedPrefixEnd(text, budget);
   return {
-    text: page.text,
-    omitted: page.nextCharOffset == null ? {} : { omittedChars: text.length - page.nextCharOffset },
+    text: text.slice(0, end),
+    omitted: end < text.length ? { omittedChars: text.length - end } : {},
   };
 }
 
-/** A terminal workspace turn's output for its bash-only wake: one page of its text or error. */
+/** A terminal workspace turn's output for its bash-only wake: the start of its text or error. */
 function workspaceTurnWakeOutput(
   record: WorkspaceTurnTaskHandleRecord | null,
-  maxChars: number
+  budget: number
 ):
   | { reportMarkdown: string; omittedChars?: number }
   | { error: string; omittedChars?: number }
   | Record<string, never> {
   if (record?.status === "completed") {
-    const page = firstPage(record.reportMarkdown ?? "The turn ended without final text.", maxChars);
+    const page = firstPage(record.reportMarkdown ?? "The turn ended without final text.", budget);
     return { reportMarkdown: page.text, ...page.omitted };
   }
   if (record?.error == null) return {};
-  const page = firstPage(record.error, maxChars);
+  const page = firstPage(record.error, budget);
   return { error: page.text, ...page.omitted };
 }
 
-/**
- * The bash-only form of buildCompletedWorkspaceTurnPrompt: a bash-only turn has no task_await, so
- * the wake carries each turn's terminal output itself, framed as JSON like a task_await result.
- */
-function buildBashOnlyCompletedWorkspaceTurnPrompt(
-  turns: ReadonlyArray<{
-    publicAwaitId: string;
-    notification: TerminalAttentionNotification;
-    record: WorkspaceTurnTaskHandleRecord | null;
-  }>
-): string {
-  assert(turns.length > 0, "buildBashOnlyCompletedWorkspaceTurnPrompt requires at least one turn");
-  // The wake carries the outputs themselves, and bash-only has no task_await to page them: the
-  // batch shares one page, so an oversized output cannot become an oversized parent turn.
-  const share = Math.max(2, Math.floor(TOOL_TEXT_PAGE_MAX_CHARS / turns.length));
+interface BashOnlyWakeTurn {
+  publicAwaitId: string;
+  notification: TerminalAttentionNotification;
+  record: WorkspaceTurnTaskHandleRecord | null;
+}
+
+/** The bash-only workspace-turn wake with each turn's output cut to `budget` escaped characters. */
+function bashOnlyWorkspaceTurnWake(turns: readonly BashOnlyWakeTurn[], budget: number): string {
   const results = turns.map(({ publicAwaitId, notification, record }) => ({
     taskId: publicAwaitId,
     status: record?.status ?? notification.terminalOutcome,
-    ...workspaceTurnWakeOutput(record, share),
+    ...workspaceTurnWakeOutput(record, budget),
   }));
   return (
     `${BACKGROUND_WORK_WAKE_OPENINGS.workspaceTurnsTerminal} ` +
@@ -967,6 +989,19 @@ function buildBashOnlyCompletedWorkspaceTurnPrompt(
     "No `xum tool` call waits for them any more, so their terminal output follows; integrate it " +
     `into your work.\n\n${JSON.stringify({ results }, null, 2)}`
   );
+}
+
+/**
+ * The bash-only form of buildCompletedWorkspaceTurnPrompt: a bash-only turn has no task_await, so
+ * the wake carries each turn's terminal output itself, framed as JSON like a task_await result.
+ * Nor can it page them, so the whole prompt as sent fits one page: the framing, measured with
+ * every output cut to nothing (each omittedChars then at its widest), leaves the rest to share.
+ */
+function buildBashOnlyCompletedWorkspaceTurnPrompt(turns: readonly BashOnlyWakeTurn[]): string {
+  assert(turns.length > 0, "buildBashOnlyCompletedWorkspaceTurnPrompt requires at least one turn");
+  const framing = bashOnlyWorkspaceTurnWake(turns, 0).length;
+  const share = Math.floor(Math.max(0, TOOL_TEXT_PAGE_MAX_CHARS - framing) / turns.length);
+  return bashOnlyWorkspaceTurnWake(turns, share);
 }
 
 /**

@@ -538,20 +538,31 @@ describe("TaskService delivery to a bash-only parent", () => {
 
   // The wake carries the output itself, so an oversized output must not become an oversized
   // parent turn: it carries one page and says how much it left out.
-  test("a workspace turn's wake to a bash-only owner carries at most one page of its output", async () => {
-    const output = `${"x".repeat(TOOL_TEXT_PAGE_MAX_CHARS * 2)}END-OF-OUTPUT`;
-    const { text, results } = await workspaceTurnWakeToBashOnlyOwner([output]);
+  // The page bounds the whole prompt as sent, after JSON escaping: a backslash escapes to 2
+  // characters, a control character or a lone surrogate to 6, and a cut never splits a pair.
+  test.each([
+    { kind: "plain text", unit: "x" },
+    { kind: "backslashes", unit: "\\" },
+    { kind: "control characters", unit: "\u0001" },
+    { kind: "lone surrogates", unit: "\ud800" },
+    { kind: "emoji", unit: "\u{1F600}" },
+  ])(
+    "a workspace turn's wake to a bash-only owner carries at most one page of $kind",
+    async ({ unit }) => {
+      const output = `${unit.repeat(TOOL_TEXT_PAGE_MAX_CHARS * 2)}END-OF-OUTPUT`;
+      const { text, results } = await workspaceTurnWakeToBashOnlyOwner([output]);
 
-    expect(text.length).toBeLessThan(TOOL_TEXT_PAGE_MAX_CHARS + 2_000);
-    expect(results).toHaveLength(1);
-    expectPrefixWithOmittedRest(results[0], output);
-  });
+      expect(text.length).toBeLessThanOrEqual(TOOL_TEXT_PAGE_MAX_CHARS);
+      expect(results).toHaveLength(1);
+      expectPrefixWithOmittedRest(results[0], output);
+    }
+  );
 
   test("one wake for several bash-only workspace turns carries one page of output in all", async () => {
     const outputs = ["a", "b", "c"].map((c) => c.repeat(TOOL_TEXT_PAGE_MAX_CHARS));
     const { taskIds, text, results } = await workspaceTurnWakeToBashOnlyOwner(outputs);
 
-    expect(text.length).toBeLessThan(TOOL_TEXT_PAGE_MAX_CHARS + 2_000);
+    expect(text.length).toBeLessThanOrEqual(TOOL_TEXT_PAGE_MAX_CHARS);
     expect(results.map((result) => result.taskId)).toEqual(taskIds);
     for (const [index, result] of results.entries()) {
       expectPrefixWithOmittedRest(result, outputs[index]);
