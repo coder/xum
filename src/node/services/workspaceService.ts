@@ -3006,7 +3006,7 @@ export class WorkspaceService
         launchWatcherRun(
           {
             processes: this.backgroundProcessManager,
-            registry: this.bashMonitorRegistryStore,
+            saved: (workspaceId, processId) => this.durableWatchers.saved(workspaceId, processId),
             sessionsDir: config.sessionsDir,
             getWorkspace: async (workspaceId) => {
               const metadata = await this.aiService.getWorkspaceMetadata(workspaceId);
@@ -3022,6 +3022,8 @@ export class WorkspaceService
           admitted
         ),
       workspaceState: (workspaceId) => this.watcherWorkspaceState(workspaceId),
+      discard: (workspaceId, processId, createdAt) =>
+        this.bashMonitorWakeReconciler.discardProcess(workspaceId, processId, createdAt),
       deliverWake: (dispatch) => this.deliverBashMonitorWake(dispatch),
       deliveredWakes: (workspaceId, sinceMs) =>
         this.listDeliveredBashMonitorWakes(workspaceId, sinceMs),
@@ -3050,10 +3052,15 @@ export class WorkspaceService
       deliveredWakes: (ownerWorkspaceId, sinceMs) =>
         this.listDeliveredBashMonitorWakes(ownerWorkspaceId, sinceMs),
       onWake: (dispatch) => this.deliverBashMonitorWake(dispatch),
+      onWatcherConsumed: (workspaceId) => this.durableWatchers.poke(workspaceId),
     });
     this.backgroundProcessManager.on("output:shown", this.bashOutputShownListener);
     this.backgroundProcessManager.on("monitor:match", this.bashMonitorMatchListener);
     this.backgroundProcessManager.on("monitor:armed", this.bashMonitorArmedListener);
+    this.backgroundProcessManager.on(
+      "monitor:progress",
+      this.bashMonitorPersistence.onWatcherProgress
+    );
     this.backgroundProcessManager.on("monitor:stopped", this.bashMonitorStoppedListener);
     this.backgroundProcessManager.on("change", this.bashProcessChangeListener);
     this.bashMonitorRecoveryPromise = this.recoverBashMonitorStateAfterRestart();

@@ -142,6 +142,23 @@ describe("bash monitor.durable", () => {
     expect((await manager.getProcess(first.processId))?.status).not.toBe("running");
   }, 10_000);
 
+  test("replacement refuses a still-live group even when termination reported success", async () => {
+    await arm(durableArgs());
+    const [first] = await registry.listAll(WS);
+    const terminate = spyOn(manager, "terminate").mockResolvedValue({ success: true });
+    try {
+      const result = await arm(durableArgs({ script: "true" }));
+      expect(result.success).toBe(false);
+      expect(await watchers.list(WS)).toMatchObject([
+        { processId: first.processId, stopping: true },
+      ]);
+    } finally {
+      terminate.mockRestore();
+    }
+    expect(await watchers.stop(WS, "ci")).toBe(true);
+    expect(await watchers.list(WS)).toEqual([]);
+  }, 10_000);
+
   test("two arms of one name at once leave one watcher and one running run", async () => {
     const results = await Promise.all([
       arm(durableArgs({ script: "sleep 30" })),
@@ -159,7 +176,7 @@ describe("bash monitor.durable", () => {
     const flaky = Object.assign(Object.create(watchers) as DurableWatchers, {
       stop: () => Promise.reject(new Error("registry read failed")),
     });
-    await arm(durableArgs(), { ...config, watchers: flaky }).catch(() => undefined);
+    expect((await arm(durableArgs(), { ...config, watchers: flaky })).success).toBe(false);
 
     expect((await arm(durableArgs())).success).toBe(true);
   });

@@ -55,6 +55,10 @@ export interface DurableWatcherSpec {
   expiresAt?: string;
   cooldownMs: number;
   maxEvents?: number;
+  /** Across runs. The pending byte offset, in contrast, belongs to this process only. */
+  matches?: number;
+  pendingOffset?: number;
+  stopping?: true;
   /** Consecutive runs that exited on their own. */
   failures: number;
   /** Set at the last failure: the row stays until the end wake is accepted, so a restart keeps it. */
@@ -77,6 +81,9 @@ const DurableWatcherSpecSchema = z.object({
   expiresAt: z.string().optional(),
   cooldownMs: z.number().int().nonnegative(),
   maxEvents: z.number().int().positive().optional(),
+  matches: z.number().int().nonnegative().optional(),
+  pendingOffset: z.number().int().nonnegative().optional(),
+  stopping: z.literal(true).optional(),
   failures: z.number().int().nonnegative(),
   ended: z
     .object({
@@ -300,7 +307,7 @@ export class BashMonitorRegistryStore {
     ownerWorkspaceId: string,
     processId: string,
     createdAt: string,
-    durable: DurableWatcherSpec
+    update: (current: DurableWatcherSpec) => Partial<DurableWatcherSpec> | undefined
   ): Promise<void> {
     return this.locks.withLock(ownerWorkspaceId + ":" + processId, async () => {
       const raw = await fsPromises
@@ -310,8 +317,14 @@ export class BashMonitorRegistryStore {
           throw error;
         });
       const record = raw != null ? this.parse(raw) : null;
-      if (record?.createdAt !== createdAt) return;
-      await this.writeRecord({ ...record, ownerWorkspaceId, durable });
+      if (record?.createdAt !== createdAt || record.durable == null) return;
+      const change = update(record.durable);
+      if (change == null) return;
+      await this.writeRecord({
+        ...record,
+        ownerWorkspaceId,
+        durable: { ...record.durable, ...change },
+      });
     });
   }
 

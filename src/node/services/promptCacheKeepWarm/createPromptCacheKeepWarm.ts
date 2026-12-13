@@ -192,7 +192,7 @@ export function wirePromptCacheKeepWarm(
       workspaceService.getActiveTurnGeneration(workspaceId) !== undefined,
     hasTaskOwnedWork: (workspaceId) => services.taskService.hasPendingTaskOwnedWork(workspaceId),
     armedMonitorCount: (workspaceId) =>
-      services.backgroundProcessManager.getActiveMonitorCount(workspaceId),
+      services.backgroundProcessManager.getActiveMonitorCount(workspaceId, "keep-warm"),
     msUntilNextHeartbeat: (workspaceId, nowMs) =>
       options.heartbeats?.getMsUntilNextHeartbeat(workspaceId, nowMs) ?? null,
     heartbeatContextMode: (workspaceId) =>

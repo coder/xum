@@ -21,10 +21,7 @@ import {
   SPAWN_REFUSED_WHILE_SEALED_ERROR,
   type BackgroundProcessManager,
 } from "@/node/services/backgroundProcessManager";
-import type {
-  BashMonitorRegistryStore,
-  DurableWatcherSpec,
-} from "@/node/services/bashMonitorRegistryStore";
+import type { DurableWatcherSpec } from "@/node/services/bashMonitorRegistryStore";
 import { resolveBashLaunchEnv } from "@/node/services/tools/bashLaunchEnv";
 import { isWorkspaceTrustedForSharedExecution } from "@/node/services/utils/workspaceTrust";
 import { projectAutomationDisabled } from "@/node/utils/projectAutomation";
@@ -34,11 +31,8 @@ import { watcherRunMonitor } from "./watcherFilter";
 import { SERVER_AUTH_TOKEN_ENV_NAMES } from "@/common/constants/xumToolBridge";
 
 export interface WatcherLauncherDeps {
-  processes: Pick<
-    BackgroundProcessManager,
-    "spawn" | "peekProcess" | "reserveIdsBelow" | "terminate"
-  >;
-  registry: Pick<BashMonitorRegistryStore, "upsert">;
+  processes: Pick<BackgroundProcessManager, "spawn" | "reserveIdsBelow" | "terminate">;
+  saved(workspaceId: string, processId: string): Promise<boolean>;
   sessionsDir: string;
   getWorkspace(workspaceId: string): Promise<WorkspaceMetadata | undefined>;
   getProjectsConfig(): ProjectsConfig["projects"];
@@ -87,7 +81,6 @@ async function runEnv(
     projects: getProjects(metadata),
   });
   return {
-    runtime,
     prelude: launchEnv.prelude,
     env: { ...mergeSecretsOverXumEnv(xumEnv, secrets), ...launchEnv.hooksEnv },
     pathEnv: launchEnv.pathEnv,
@@ -128,11 +121,11 @@ async function launch(
   if ("error" in monitor) return { ok: false, error: monitor.error };
   // The checkout as it is now: a rename moves it, and another worktree may take the old path.
   const runtime = createRuntimeForWorkspace(metadata);
-  const cwd = resolveWorkspaceExecutionPath(metadata, runtime);
-  const run = await runEnv(deps, metadata, runtime, cwd);
-  if (!runsHere(run.runtime, metadata)) {
+  if (!runsHere(runtime, metadata)) {
     return { ok: false, error: "durable watchers run only in local single-project workspaces" };
   }
+  const cwd = resolveWorkspaceExecutionPath(metadata, runtime);
+  const run = await runEnv(deps, metadata, runtime, cwd);
   // Shutdown's terminateAll sweeps only the runs spawned before it: none may start after it.
   if (!admitted()) return { ok: false, error: "watchers disposed", refused: true };
   // Security (Codex review): before startup publishes the sandbox policy, a run would start
@@ -142,7 +135,7 @@ async function launch(
   }
   reserveNextRunId(deps, record, durable);
   const spawned = await deps.processes.spawn(
-    run.runtime,
+    runtime,
     record.ownerWorkspaceId,
     run.prelude + durable.script,
     {
@@ -161,7 +154,9 @@ async function launch(
     return { ok: false, error: spawned.error, refused };
   }
   try {
-    await saveRunRow(deps, spawned.processId);
+    if (!(await deps.saved(record.ownerWorkspaceId, spawned.processId))) {
+      throw new Error("Could not persist the watcher run");
+    }
   } catch (error) {
     // No row names the run, so no stop finds it and the next try would start a second copy.
     await deps.processes.terminate(spawned.processId, { monitorDisposition: "discard" });
@@ -182,10 +177,4 @@ function reserveNextRunId(
 ): void {
   const suffix = processIdSuffix(record.processId, durable.name);
   if (Number.isFinite(suffix)) deps.processes.reserveIdsBelow(durable.name, suffix + 1);
-}
-
-/** The new run's row before the old row goes, so a crash in between keeps the watcher. */
-async function saveRunRow(deps: WatcherLauncherDeps, processId: string): Promise<void> {
-  const armed = deps.processes.peekProcess(processId)?.monitor?.armMetadata;
-  if (armed != null) await deps.registry.upsert(armed);
 }
