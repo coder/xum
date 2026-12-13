@@ -90,6 +90,8 @@ import * as agentResolution from "./agentResolution";
 import * as turnContextAssembler from "./turnContextAssembler";
 import { resolveCompactionInputBudgetTokens } from "./turnRequestBuilder";
 import * as messagePipeline from "./messagePipeline";
+import { nodeSessionLocks } from "@/node/services/sessionLocks/nodeSessionLocks";
+import { upsertSubagentReportArtifact } from "@/node/services/subagentReportArtifacts";
 import { summarizeContinuousCompaction } from "./continuousCompactionSummary";
 import type { OnTurnStartStage } from "./turnRequestBuilder";
 import { TokenBudgetStrategy } from "./contextManagement/strategies/tokenBudget";
@@ -2040,6 +2042,70 @@ describe("AIService.streamMessage compaction boundary slicing", () => {
       }
     }
   );
+
+  // After compaction a turn learns how to re-read each compacted report. A bash-only turn has no
+  // task_await (the bridge does not serve it), so it is told the file that holds the report and
+  // reads it with bash. A flat turn still re-fetches with task_await.
+  it.each([
+    { name: "bash-only", bashOnly: true },
+    { name: "flat", bashOnly: false },
+  ])("tells a $name turn how it can re-read a compacted report", async ({ bashOnly }) => {
+    using xumHome = new DisposableTempDir("ai-service-compacted-report-reader");
+    const metadata = createLocalWorkspaceMetadata("compacted-report-reader", xumHome.path);
+    const localTool = (description: string) =>
+      tool({
+        description,
+        inputSchema: jsonSchema({ type: "object" }),
+        execute: () => Promise.resolve(""),
+      });
+    const harness = createHarness(xumHome.path, metadata, {
+      allTools: { bash: localTool("bash"), attach_file: localTool("attach") },
+      experimentsService: await experimentsServiceWith(
+        xumHome.path,
+        bashOnly ? [EXPERIMENT_IDS.BASH_ONLY] : []
+      ),
+    });
+    harness.service.turnRequestBuilderBindings.xumToolBridge = NO_CALL_BRIDGE;
+    // Real provider messages: the attachment is rendered as the provider gets it.
+    spyOn(messagePipeline, "convertMessagesForProvider").mockRestore();
+    const childId = "child-reported";
+    const reportMarkdown = "Verdict: PASS. Build 42 is green.";
+    await upsertSubagentReportArtifact({
+      locks: nodeSessionLocks,
+      workspaceId: metadata.id,
+      workspaceSessionDir: path.join(harness.config.sessionsDir, metadata.id),
+      childTaskId: childId,
+      parentWorkspaceId: metadata.id,
+      ancestorWorkspaceIds: [metadata.id],
+      reportMarkdown,
+    });
+
+    const result = await harness.service.streamMessage({
+      messages: [createMuxMessage("user", "user", "continue")],
+      workspaceId: metadata.id,
+      modelString: KNOWN_MODELS.SONNET.id,
+      thinkingLevel: "off",
+      postCompactionAttachments: [
+        {
+          type: "completed_reports_index",
+          reports: [{ id: childId, kind: "task", completedAtMs: Date.now() }],
+        },
+      ],
+    });
+
+    expect(result.success).toBe(true);
+    const sent = JSON.stringify(harness.startStreamCalls[0]?.messages);
+    expect(sent).toContain(childId);
+    expect(sent.includes("task_await")).toBe(!bashOnly);
+    const named = /`([^`]*)<id>(\/report\.json)`/.exec(sent);
+    expect(named != null).toBe(bashOnly);
+    if (named != null) {
+      const file = JSON.parse(await fs.readFile(`${named[1]}${childId}${named[2]}`, "utf-8")) as {
+        reportMarkdown?: string;
+      };
+      expect(file.reportMarkdown).toBe(reportMarkdown);
+    }
+  });
 
   // Design 6: every side-log append goes out live, whenever it happens. A call made after its
   // bash call returned (a background job, a call moved by a queued message, an `&` job) reaches
