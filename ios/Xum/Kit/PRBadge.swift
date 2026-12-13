@@ -535,12 +535,19 @@ final class PRBadgeStore {
             await probeMergeQueue(entry)
             return true
         case .malformed:
-            lastError = "Failed to run gh CLI"
+            // The web's detectWorkspacePR catch keeps the cached PR (prLink + status) visible and
+            // marks the error on it with loading cleared; a stale green badge would hide the
+            // failure (the error also overrides the cached color in appearance).
+            lastError = "Failed to parse gh CLI output"
             prErroredAt = t
+            pr = pr.map { PRBadgeEntry(url: $0.url, owner: $0.owner, repo: $0.repo, number: $0.number,
+                                       status: $0.status, loading: false, error: lastError) }
             return false
         case .invalidURL:
+            // The web clears the entry (prLink: null, status dropped) and keeps the retry delay.
             lastError = "Invalid PR URL from gh CLI"
             prErroredAt = t
+            pr = nil
             return false
         }
     }

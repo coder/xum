@@ -127,7 +127,7 @@ struct PRBadgeDetectionTests {
         #expect(PRBadge.parseMergeQueue("not json") == nil)
         // A PR outside the queue answers null: that is no queue, not a default QUEUED entry.
         #expect(PRBadge.parseMergeQueue(
-            #"{\"data\":{\"repository\":{\"pullRequest\":{\"mergeQueueEntry\":null}}}}"#
+            #"{"data":{"repository":{"pullRequest":{"mergeQueueEntry":null}}}}"#
         ) == nil)
     }
 
@@ -595,7 +595,7 @@ struct PRBadgeStoreTests {
 
         // The runtime started (the taskStatus trigger): the deferred round probes everything.
         calls.runtimeStatus = "running"
-        calls.answers = [prJSON, queueJSON, #"{\"no_stack\":true}"#]
+        calls.answers = [prJSON, queueJSON, #"{"no_stack":true}"#]
         await s.runtimeStatusMayHaveChanged()
         #expect(calls.scripts.count == 3)
         #expect(calls.scripts[0] == PRBadge.detectScript)
@@ -606,7 +606,7 @@ struct PRBadgeStoreTests {
         var t = Date(timeIntervalSince1970: 0)
         let calls = Calls()
         calls.runtimeStatus = "running"
-        calls.answers = [prJSON, queueJSON, #"{\"no_stack\":true}"#]
+        calls.answers = [prJSON, queueJSON, #"{"no_stack":true}"#]
         let s = store(calls) { t }
         s.runtimeKind = .devcontainer
 
@@ -626,7 +626,7 @@ struct PRBadgeStoreTests {
     @Test func nonDevcontainerRuntimesProbeWithoutARuntimeCheck() async {
         let calls = Calls()
         calls.runtimeStatus = "stopped"
-        calls.answers = [prJSON, queueJSON, #"{\"no_stack\":true}"#]
+        calls.answers = [prJSON, queueJSON, #"{"no_stack":true}"#]
         let s = store(calls)
 
         await s.refresh()
@@ -635,6 +635,61 @@ struct PRBadgeStoreTests {
         #expect(calls.runtimeProbes == 0)
         #expect(calls.scripts.count == 3)
         #expect(s.pr?.number == 8605)
+    }
+
+    /// A cached PR whose next probe answers noise keeps its status but shows the error (the web's
+    /// detectWorkspacePR catch: error set, loading cleared), so the badge never looks healthy
+    /// while its status could not be refreshed.
+    @Test func aMalformedRefreshErrorLandsOnTheCachedPR() async {
+        var t = Date(timeIntervalSince1970: 0)
+        let cleanPRJSON = """
+        {"url":"https://github.com/coder/xum/pull/8605","state":"OPEN","mergeable":"MERGEABLE",
+         "mergeStateStatus":"CLEAN","title":"Add a badge","isDraft":false,
+         "headRefName":"mike/ios-pr-badge","baseRefName":"main"}
+        """
+        let calls = Calls()
+        calls.answers = [cleanPRJSON, queueJSON, #"{"no_stack":true}"#, "not json"]
+        let s = store(calls) { t }
+
+        await s.refresh()
+        #expect(s.pr?.number == 8605)
+        #expect(s.pr?.status?.mergeStateStatus == "CLEAN")
+        // CLEAN in the merge queue is a warning (color(for:)); the error then overrides it.
+        #expect(PRBadge.appearance(for: s.pr!).color == .warning)
+
+        t = t.addingTimeInterval(6)   // past the PR TTL (5s); the stack TTL still holds
+        await s.refresh()
+        #expect(s.pr?.number == 8605)
+        #expect(s.pr?.status?.mergeStateStatus == "CLEAN")
+        #expect(s.pr?.loading == false)
+        #expect(s.pr?.error == "Failed to parse gh CLI output")
+        #expect(s.lastError == "Failed to parse gh CLI output")
+        let look = PRBadge.appearance(for: s.pr!)
+        #expect(look.color == .danger)
+        #expect(look.glyph == "exclamationmark.circle")
+        #expect(look.description == "Error: Failed to parse gh CLI output")
+    }
+
+    @Test func anInvalidURLClearsTheCachedPRAndReportsTheError() async {
+        var t = Date(timeIntervalSince1970: 0)
+        let cleanPRJSON = """
+        {"url":"https://github.com/coder/xum/pull/8605","state":"OPEN","mergeable":"MERGEABLE",
+         "mergeStateStatus":"CLEAN","title":"Add a badge","isDraft":false,
+         "headRefName":"mike/ios-pr-badge","baseRefName":"main"}
+        """
+        let calls = Calls()
+        calls.answers = [cleanPRJSON, queueJSON, #"{"no_stack":true}"#,
+                         #"{"url":"https://gitlab.com/a/b/-/merge_requests/3"}"#]
+        let s = store(calls) { t }
+
+        await s.refresh()
+        #expect(s.pr?.number == 8605)
+
+        t = t.addingTimeInterval(6)
+        await s.refresh()
+        // The web drops the entry (prLink: null, status with it) and keeps the retry delay.
+        #expect(s.pr == nil)
+        #expect(s.lastError == "Invalid PR URL from gh CLI")
     }
 }
 
