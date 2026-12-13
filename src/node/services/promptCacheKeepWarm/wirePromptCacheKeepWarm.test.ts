@@ -113,6 +113,9 @@ describe("wirePromptCacheKeepWarm in the headless run graph", () => {
   afterEach(async () => {
     setSystemTime();
     if (root) {
+      // Stops the providers.jsonc watcher, as ServiceContainer's shutdown does: a save in a test
+      // would otherwise reach the workspace's sessions after the test ends.
+      root.providerService.dispose();
       await closeScopeBounded(root.appFiberScope);
       await disposeAppRuntime(root.runtime.managed);
       root = undefined;
