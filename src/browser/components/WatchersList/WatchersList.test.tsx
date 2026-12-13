@@ -1,8 +1,8 @@
 import "../../../../tests/ui/dom";
 
-import { afterEach, beforeEach, describe, expect, mock, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, jest, mock, test } from "bun:test";
 import { GlobalWindow } from "happy-dom";
-import { cleanup, fireEvent, render, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, waitFor } from "@testing-library/react";
 
 import { TooltipProvider } from "@/browser/components/Tooltip/Tooltip";
 import { APIProvider } from "@/browser/contexts/API";
@@ -92,6 +92,33 @@ describe("WatchersList", () => {
         ?.textContent;
     expect(badge("CI")).toBe("Running");
     expect(badge("Deploy")).toBe("Backoff");
+  });
+
+  test("retry and expiry count down while the open panel receives no new snapshot", async () => {
+    const now = Date.now();
+    const { view, row } = renderOpenList([
+      {
+        ...watcher("CI"),
+        running: false,
+        failures: 1,
+        nextRunAt: new Date(now + 2000).toISOString(),
+      },
+      { ...watcher("Deploy"), expiresAt: new Date(now + 10000).toISOString() },
+    ]);
+    const chip = await view.findByRole("button", { name: /2 watchers/ });
+    const timers = jest as typeof jest & { advanceTimersByTime: (ms: number) => void };
+    timers.useFakeTimers();
+    try {
+      timers.setSystemTime(now);
+      fireEvent.click(chip);
+      expect(row("CI").textContent).toContain("2s");
+      expect(row("Deploy").textContent).toContain("10s");
+      act(() => timers.advanceTimersByTime(2000));
+      expect(row("CI").textContent).toContain("due now");
+      expect(row("Deploy").textContent).toContain("8s");
+    } finally {
+      timers.useRealTimers();
+    }
   });
 
   test("an overdue run reads due now, and an expiry two days out or more reads in days", () => {

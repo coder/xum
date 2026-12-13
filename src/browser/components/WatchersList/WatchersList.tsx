@@ -57,7 +57,6 @@ export function formatWatcherDetail(watcher: WatcherListItem, nowMs: number): st
 
 type Watcher = WatcherListItem & { stopRequest?: "pending" | { error: string } };
 
-/** The backend sends the full list on connect, after each watcher pass and each process change. */
 function useWatchers(workspaceId: string) {
   const { api } = useAPI();
   const [watchers, setWatchers] = useState<Watcher[]>([]);
@@ -108,7 +107,24 @@ function useWatcherStop(
   };
 }
 
-function WatcherRow(props: { watcher: Watcher; onStop: () => void }) {
+function WatcherRows(props: { watchers: Watcher[]; stop: (watcher: Watcher) => Promise<void> }) {
+  const [nowMs, setNowMs] = useState(Date.now);
+  useEffect(() => {
+    const timer = setInterval(() => setNowMs(Date.now()), 1000);
+    return () => clearInterval(timer);
+  }, []);
+
+  return props.watchers.map((watcher) => (
+    <WatcherRow
+      key={watcher.name}
+      watcher={watcher}
+      detail={formatWatcherDetail(watcher, nowMs)}
+      onStop={() => void props.stop(watcher)}
+    />
+  ));
+}
+
+function WatcherRow(props: { watcher: Watcher; detail: string; onStop: () => void }) {
   const badge = watcherBadge(props.watcher);
   const request = props.watcher.stopRequest;
   const pending = request === "pending";
@@ -131,9 +147,7 @@ function WatcherRow(props: { watcher: Watcher; onStop: () => void }) {
     >
       <div className="min-w-0 flex-1">
         <div className="text-foreground text-xs break-words">{props.watcher.name}</div>
-        <div className="text-muted counter-nums text-[10px] break-words">
-          {formatWatcherDetail(props.watcher, Date.now())}
-        </div>
+        <div className="text-muted counter-nums text-[10px] break-words">{props.detail}</div>
         {request != null && !pending && (
           <div role="alert" className="text-error text-xs break-words">
             Stop failed: {request.error}
@@ -210,11 +224,7 @@ export function WatchersList(props: { workspaceId: string }) {
           </span>
         </>
       }
-      renderExpanded={() =>
-        watchers.map((watcher) => (
-          <WatcherRow key={watcher.name} watcher={watcher} onStop={() => void stop(watcher)} />
-        ))
-      }
+      renderExpanded={() => <WatcherRows watchers={watchers} stop={stop} />}
     />
   );
 }
