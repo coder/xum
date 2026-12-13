@@ -103,8 +103,6 @@ struct ComposerRemoveButton: View {
 struct ComposerAttachmentStrip: View {
     let attachments: [DraftAttachment]
     var processing: Int
-    /// False while a send has taken the content: the chips stay, their remove does not.
-    var removable = true
     var onRemove: (String) -> Void
 
     var body: some View {
@@ -128,9 +126,7 @@ struct ComposerAttachmentStrip: View {
                             .frame(maxWidth: 180, minHeight: 56)
                             .background(XumColor.surfaceTertiary, in: RoundedRectangle(cornerRadius: XumMetrics.tileRadius))
                         }
-ComposerRemoveButton(label: "Remove \(a.filename ?? "attachment")") { onRemove(a.id) }
-                            .disabled(!removable)
-                            .opacity(removable ? 1 : 0.4)
+                        ComposerRemoveButton(label: "Remove \(a.filename ?? "attachment")") { onRemove(a.id) }
                     }
                 }
                 if processing > 0 {

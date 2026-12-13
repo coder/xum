@@ -22,9 +22,7 @@ struct Composer: View {
     var onPickAuto: (() -> Void)?
     var placeholder: String
     var isStreaming: Bool
-    /// A command's request is in flight (the web's sending state): Send waits and shows it, and
-    /// the composer stops taking edits (field, attach, attachment removal), since a submit has
-    /// taken the content it carries.
+    /// A command's request is in flight (the web's sending state): Send waits and shows it.
     var sending = false
     var contextFraction: Double?
     /// False while the chat cannot take a send yet (transcript or models still loading).
@@ -99,7 +97,7 @@ struct Composer: View {
                 ComposerReviewStrip(reviews: reviews, onDetach: onDetachReview, onDelete: onDeleteReview)
             }
             if !attachments.isEmpty || processingAttachments > 0 {
-                ComposerAttachmentStrip(attachments: attachments, processing: processingAttachments, removable: !sending, onRemove: onRemoveAttachment)
+                ComposerAttachmentStrip(attachments: attachments, processing: processingAttachments, onRemove: onRemoveAttachment)
             }
             if oneRow {
                 HStack(alignment: .bottom, spacing: ComposerMetrics.spacing) {
@@ -175,10 +173,8 @@ struct Composer: View {
             .padding(.horizontal, 2)
             .focused(focused)
             .frame(minHeight: oneRow ? ComposerMetrics.roundButton : nil)
-            .modifier(PasteImages(enabled: onPick != nil && !sending, attach: attach))
+            .modifier(PasteImages(enabled: onPick != nil, attach: attach))
             .background(PlainPunctuation(plain: text.hasPrefix("/")))
-            // A send in flight has taken the content: no more edits (the web's typing lock).
-            .disabled(sending)
     }
 
     @ViewBuilder private var textField: some View {
@@ -322,8 +318,8 @@ struct Composer: View {
             Image(systemName: "paperclip")
                 .composerRoundButton()
         }
-        .disabled(onPick == nil || sending)
-        .opacity(onPick == nil || sending ? 0.5 : 1)
+        .disabled(onPick == nil)
+        .opacity(onPick == nil ? 0.5 : 1)
         .accessibilityLabel("Attach")
     }
 
