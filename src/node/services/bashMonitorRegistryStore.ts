@@ -75,7 +75,7 @@ export interface DurableWatcherSpec {
 }
 
 const DurableWatcherSpecSchema = z.object({
-  name: z.string().min(1),
+  name: z.string().refine(isWatcherName),
   script: z.string().min(1),
   context: z.enum(["reset", "normal", "compact"]),
   expiresAt: z.string().optional(),
@@ -140,7 +140,7 @@ const BashMonitorRegistryRecordSchema = z
     displayName: z.string().optional(),
     filter: z.string().min(1),
     filterExclude: z.boolean(),
-    script: z.string(),
+    script: z.string().optional(),
     createdAt: z.string().min(1),
     terminal: z
       .object({
@@ -168,9 +168,8 @@ const BashMonitorRegistryRecordSchema = z
         failedAt: z.string().min(1),
       })
       .optional(),
-    durable: DurableWatcherSpecSchema.optional().catch(undefined),
+    durable: DurableWatcherSpecSchema.optional(),
   })
-  // Not strict: a row from a newer build keeps loading. A malformed durable spec drops only the spec.
   .strip();
 
 export function boundBashMonitorRegistryScript(script: string): string {
@@ -326,7 +325,10 @@ export class BashMonitorRegistryStore {
     const file = this.file(record.ownerWorkspaceId, record.processId);
     await fsPromises.mkdir(path.dirname(file), { recursive: true });
     const temp = file + "." + process.pid + "." + randomUUID() + ".tmp";
-    await fsPromises.writeFile(temp, JSON.stringify(record, null, 2), "utf-8");
+    // Older builds require a top-level script. Omit it so they skip watchers instead of
+    // quoting the script and filter in a user-role lost-monitor wake after a downgrade.
+    const stored = record.durable == null ? record : { ...record, script: undefined };
+    await fsPromises.writeFile(temp, JSON.stringify(stored, null, 2), "utf-8");
     try {
       await fsPromises.rename(temp, file);
     } finally {
@@ -481,13 +483,10 @@ export class BashMonitorRegistryStore {
       log.debug("Skipping malformed bash monitor registry record", { error: parsed.error });
       return null;
     }
-    // An earlier build allowed any watcher name. Such a row is skipped whole: loaded as a plain
-    // monitor row, its lost wake would quote the name (see isWatcherName).
-    const name = (json as { durable?: { name?: unknown } }).durable?.name;
-    if (typeof name === "string" && !isWatcherName(name)) {
-      log.debug("Skipping a durable watcher row whose name is no identifier");
-      return null;
+    const { durable, script } = parsed.data;
+    if (durable != null) {
+      return { ...parsed.data, script: boundBashMonitorRegistryScript(durable.script) };
     }
-    return parsed.data;
+    return script == null ? null : { ...parsed.data, script };
   }
 }
