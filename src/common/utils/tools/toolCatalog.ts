@@ -230,51 +230,70 @@ interface ToolCatalogClassification {
   allToolNames: string[];
 }
 
+/** Where a deferred tool comes from. */
+type DeferredToolSource = "mcp" | "builtIn";
+
+/**
+ * The tools of the record that may defer, with their source: MCP tools, plus
+ * DEFERRED_BUILTIN_TOOL_NAMES with native deferral (`promptCacheActive`).
+ * Never `tool_catalog_search` itself, nor a tool a policy `require` rule
+ * matches (required tools must stay advertised so the model can satisfy the
+ * requirement).
+ */
+function deferralCandidates(
+  inputs: ToolCatalogInputs
+): Array<{ name: string; tool: Tool; source: DeferredToolSource }> {
+  const mcpNameSet = new Set(inputs.mcpToolNames);
+  const requiredPatterns = buildRequiredToolPatterns(inputs.toolPolicy);
+  const sourceOf = (name: string): DeferredToolSource | undefined => {
+    if (name === TOOL_SEARCH_TOOL_NAME || requiredPatterns.some((pattern) => pattern.test(name))) {
+      return undefined;
+    }
+    if (mcpNameSet.has(name)) return "mcp";
+    return inputs.promptCacheActive === true && DEFERRED_BUILTIN_TOOL_NAMES.has(name)
+      ? "builtIn"
+      : undefined;
+  };
+  return Object.entries(inputs.tools).flatMap(([name, tool]) => {
+    const source = sourceOf(name);
+    return source === undefined ? [] : [{ name, tool, source }];
+  });
+}
+
 /**
  * Classify the final post-policy tool record into core vs deferred tools.
  *
- * Deferred = record keys that are MCP tools, plus DEFERRED_BUILTIN_TOOL_NAMES
- * with native deferral (`promptCacheActive`), minus names matched by a policy
- * `require` rule (required tools must stay advertised so the model can satisfy
- * the requirement), minus `tool_catalog_search` itself. Natively, MCP tools
- * defer only when their definitions total `NATIVE_TOOL_SEARCH_MIN_DEFERRED_CHARS`
+ * Deferred = deferralCandidates, except that natively MCP tools defer only
+ * when their definitions total `NATIVE_TOOL_SEARCH_MIN_DEFERRED_CHARS`
  * (#5405). Intersection semantics absorb policy-disable and PTC-exclusive
  * removals: absent tools never enter the catalog. Tools that an agent switch or
  * a caller policy refuses stay in the record as refusal stubs (toolAssembly),
  * so they do enter it.
  */
 export function buildToolCatalog(inputs: ToolCatalogInputs): ToolCatalogClassification {
-  const mcpNameSet = new Set(inputs.mcpToolNames);
-  const requiredPatterns = buildRequiredToolPatterns(inputs.toolPolicy);
-  const native = inputs.promptCacheActive === true;
-  const deferrable = Object.entries(inputs.tools).filter(
-    ([name]) =>
-      name !== TOOL_SEARCH_TOOL_NAME && !requiredPatterns.some((pattern) => pattern.test(name))
-  );
+  const candidates = deferralCandidates(inputs);
   let mcpChars = 0;
-  for (const [name, tool] of deferrable) {
-    if (mcpNameSet.has(name)) mcpChars += toolDefinitionChars(tool);
+  for (const { tool, source } of candidates) {
+    if (source === "mcp") mcpChars += toolDefinitionChars(tool);
   }
-  const defersMcp = !native || mcpChars >= NATIVE_TOOL_SEARCH_MIN_DEFERRED_CHARS;
-
-  const catalog: ToolCatalogEntry[] = [];
-  const deferredToolNames = new Set<string>();
-  for (const [name, tool] of deferrable) {
-    const mcp = mcpNameSet.has(name);
-    if (mcp ? !defersMcp : !(native && DEFERRED_BUILTIN_TOOL_NAMES.has(name))) {
-      continue;
-    }
-    deferredToolNames.add(name);
-    catalog.push({
-      name,
-      description: typeof tool.description === "string" ? tool.description : "",
-      paramText: extractParamText(tool),
-      ...(mcp ? { serverName: inputs.mcpToolServers?.[name] } : { builtIn: true }),
-      definitionChars: toolDefinitionChars(tool),
-    });
-  }
-
-  return { catalog, deferredToolNames, allToolNames: Object.keys(inputs.tools) };
+  const defersMcp =
+    inputs.promptCacheActive !== true || mcpChars >= NATIVE_TOOL_SEARCH_MIN_DEFERRED_CHARS;
+  const catalog = candidates
+    .filter(({ source }) => defersMcp || source !== "mcp")
+    .map(
+      ({ name, tool, source }): ToolCatalogEntry => ({
+        name,
+        description: typeof tool.description === "string" ? tool.description : "",
+        paramText: extractParamText(tool),
+        ...(source === "mcp" ? { serverName: inputs.mcpToolServers?.[name] } : { builtIn: true }),
+        definitionChars: toolDefinitionChars(tool),
+      })
+    );
+  return {
+    catalog,
+    deferredToolNames: new Set(catalog.map((entry) => entry.name)),
+    allToolNames: Object.keys(inputs.tools),
+  };
 }
 
 /** Max tool names listed per server in the catalog overview before eliding. */
