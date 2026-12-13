@@ -59,7 +59,7 @@ struct PluginsSettingsView: View {
                 .surfaceListRow()
                 Button { openAddPanel() } label: { Label("Add plugin", systemImage: "plus") }
                     .surfaceListRow()
-            } header: { SettingsHeader("Installed plugins") }
+            } header: { SettingsHeader("Installed plugins").settingsAnchor(.pluginsInstalled) }
             PluginOpenReviewSections(plugins: plugins, itemID: nil)
             Section {
                 if let items = plugins.items {

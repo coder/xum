@@ -112,6 +112,7 @@ struct BackupSettingsView: View {
         Section {
             note("Back up portable Xum settings to a git repository using credentials already available on this machine.")
             field("Repository URL", "git@github.com:you/dotfiles.git", $draft.repoUrl)
+                .settingsAnchor(.backupRepository)
             field("Branch", "main", $draft.branch)
             field("Subdirectory", "xum/", $draft.path)
         } header: { SettingsHeader("Settings backup") }
@@ -126,7 +127,7 @@ struct BackupSettingsView: View {
                 .padding(.leading, option.parent == nil ? 0 : 24)
                 .surfaceListRow(minHeight: option.detail == nil ? 50 : 64)
             }
-        } header: { SettingsHeader("What to back up and restore") } footer: {
+        } header: { SettingsHeader("What to back up and restore").settingsAnchor(.backupContents) } footer: {
             SettingsFooter("Provider key files and dedicated secret files are never backed up. Anything selected here is copied as written; deselecting it later does not remove earlier copies from the repository's git history. Inside skills and memory, only documentation is published automatically; any other file waits for you to review it.")
         }
         Section {
@@ -152,6 +153,7 @@ struct BackupSettingsView: View {
                 .buttonStyle(.bordered)
                 .disabled(actionsDisabled)
                 .keyboardShortcut("v", modifiers: [.control, .option])
+                .settingsAnchor(.backupAccess)
             }
             if let v = flow.validation {
                 VStack(alignment: .leading, spacing: 4) {
@@ -171,6 +173,7 @@ struct BackupSettingsView: View {
                     .buttonStyle(.bordered)
                     .disabled(actionsDisabled)
                     .keyboardShortcut("e", modifiers: [.control, .option])
+                    .settingsAnchor(.backupPreview)
             }
             if flow.preview == nil {
                 note("Run a preview to compare both directions and see which MCP values stay local.")
