@@ -1,6 +1,6 @@
 import { isWorkspaceArchived } from "@/common/utils/archive";
 import type { MuxMessageMetadata } from "@/common/types/message";
-import { checkProcessGroup, processGroupGone } from "@/node/utils/processGroup";
+import { checkProcessGroup } from "@/node/utils/processGroup";
 import type {
   BackgroundProcess,
   BackgroundProcessManager,
@@ -138,6 +138,10 @@ function readyForNextRun(proc: BackgroundProcess | null): boolean {
     proc == null ||
     (!proc.eventLimitReached && proc.status !== "running" && proc.monitor?.stopped !== false)
   );
+}
+
+async function groupDrained(pid: number): Promise<boolean> {
+  return !(await checkProcessGroup(pid)?.hasLiveProcess());
 }
 
 function isExpired(durable: DurableWatcherSpec, now: number): boolean {
@@ -630,10 +634,10 @@ export class DurableWatchers {
   private async ensureRunGone(record: DurableRecord): Promise<boolean> {
     const { outputDir, spawned } = record.durable;
     const tracked = this.run(record);
-    if (tracked != null) return !(await checkProcessGroup(tracked.pid)?.hasLiveProcess());
+    if (tracked != null) return groupDrained(tracked.pid);
     if (outputDir == null || spawned == null) return outputDir == null && spawned == null;
     const result = await this.deps.processes.killOrphanRecord(record.processId, outputDir, spawned);
-    return result === "settled" || (result === "killed" && processGroupGone(spawned.pid));
+    return result === "settled" || (result === "killed" && (await groupDrained(spawned.pid)));
   }
 
   /** A run may start only while the watchers run and the workspace is active (not archiving). */
@@ -660,13 +664,13 @@ export class DurableWatchers {
       }));
     }
     await this.deps.discard?.(ownerWorkspaceId, processId, createdAt);
-    const tracked = this.run(record);
-    if (tracked != null) {
+    if (this.run(record) != null) {
       const result = await this.deps.processes.terminate(processId, {
         monitorDisposition: "discard",
       });
-      if (!result.success || !processGroupGone(tracked.pid)) return false;
-    } else if (!(await this.ensureRunGone(record))) return false;
+      if (!result.success) return false;
+    }
+    if (!(await this.ensureRunGone(record))) return false;
     await this.deps.registry.remove(ownerWorkspaceId, processId, createdAt);
     return true;
   }
