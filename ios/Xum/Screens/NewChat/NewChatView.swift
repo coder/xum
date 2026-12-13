@@ -50,6 +50,27 @@ struct NewChatView: View {
     @State private var gitInit = GitInit.idle
     @State private var keyboardUp = false
     @State private var homeIndicatorInset: CGFloat = 0
+    /// Files being read or staged for the draft: Send waits for them (Composer.canSend).
+    @State private var processingAttachments = 0
+    /// The draft's prefill ran once for this sheet open, whichever load answered first.
+    @State private var prefillDone = false
+
+    /// The current server's draft: the same record the desktop's new-workspace composer holds.
+    /// The creation draft belongs to Start from Workspace only: a Scratch or Fork creation has
+    /// no draft on the web either.
+    private var draft: CreationDraftStore? { startFrom == .workspace ? model.creationDraftStore() : nil }
+
+    /// The composer's text binding: a user edit (typing, the file menu) persists to the draft,
+    /// while the sheet's own resets (a server switch, a finished send) set `message` directly and
+    /// persist nothing. An observed change cannot tell these apart, and a programmatic reset
+    /// would save an empty text over the server the sheet just switched to (the switch's own
+    /// reset must not erase that server's draft).
+    private var composerText: Binding<String> {
+        Binding(get: { message }, set: {
+            message = $0
+            draft?.setText($0)
+        })
+    }
 
     enum StartFrom: String, CaseIterable, Hashable {
         case workspace, scratch, fork
@@ -83,12 +104,7 @@ struct NewChatView: View {
         NavigationStack {
             Form {
                 Section {
-                    Picker("Start from", selection: $startFrom) {
-                        ForEach(StartFrom.allCases, id: \.self) { Text($0.label).tag($0) }
-                    }
-                    .pickerStyle(.segmented)
-                    .listRowBackground(Color.clear)
-                    .listRowInsets(EdgeInsets())
+                    startFromPicker
                 } footer: {
                     Text("A workspace gets its own branch and checkout. Scratch has no project. Fork copies a chat onto a new branch.")
                 }
@@ -110,45 +126,10 @@ struct NewChatView: View {
             // safeAreaInset (not safeAreaBar) keeps the `.menuAbove` overlay inside the hit-tested
             // subtree, matching ChatView.
             .safeAreaInset(edge: .bottom, spacing: 0) {
-                let fileScope = fileCompletionScope
-                let fileToken = cursorOffset(in: message).flatMap { FileCompletions.token(in: message, cursor: $0) }
-                let fileRows = fileCompletions.suggestions(for: fileScope, token: fileToken, server: model.servers.currentID)
-                Composer(
-                    text: $message, focused: $composerFocused, selection: $composerSelection, agent: $agentId, modelId: modelBinding,
-                    thinking: Binding(get: { thinking }, set: { pickedThinking = $0 }),
-                    agents: agents, autoRouting: autoRoutingOn,
-                    autoActive: autoRoutingOn && selection.autoModel,
-                    onPickAuto: { pickedAutoModel = true },
-                    placeholder: "Describe the task", isStreaming: false, contextFraction: nil,
-                    ready: ready, onSend: { Task { await send() } }, onStop: {},
-                    onPickSpeed: speedRows.provider == nil ? nil : { pickedServiceTier = FastMode.toggledTier(from: speedRows.shownTier, target: $0) },
-                    ultrafast: speedRows.ultrafast,
-                    shownTier: speedRows.shownTier,
-                    onPickPro: proRows.available ? { pickedReasoningMode = ReasoningModes.toggledMode(from: proRows.shownMode, target: "pro") } : nil,
-                    // The web chip's proModeActive also requires the route's availability, so a
-                    // retained pro preference on a route that cannot send it shows no badge.
-                    proActive: proRows.available && proRows.shownMode == "pro"
-                )
-                .task(id: FileCompletionTaskKey(server: model.servers.currentID, scope: fileScope, token: fileToken)) {
-                    fileCompletions.setClient(model.servers.currentClient)
-                    await fileCompletions.fetch(scope: fileScope, token: fileToken, server: model.servers.currentID)
-                }
-                .onGeometryChange(for: CGFloat.self) { $0.frame(in: .named(Self.newChatSpace)).minY } action: { composerTop = $0 }
-                .menuAbove(focused: composerFocused, text: message) {
-                    let room = max(composerTop - ComposerBottomPadding.gap - 8, 56)
-                    if let fileToken, !fileRows.isEmpty {
-                        SlashMenu(suggestions: fileRows, maxHeight: room) { s in
-                            let picked = FileCompletions.apply(s, token: fileToken, to: message)
-                            fileCompletions.clear()
-                            message = picked.text
-                            composerSelection = TextSelection(insertionPoint: picked.text.index(picked.text.startIndex, offsetBy: picked.cursor))
-                        }
-                    }
-                }
-                .padding(.horizontal, 12)
-                .padding(.top, 4)
-                .padding(.bottom, ComposerBottomPadding.value(keyboardUp: keyboardUp, homeIndicatorInset: homeIndicatorInset))
-                .animation(.easeOut(duration: 0.25), value: keyboardUp)
+                composerBar
+                    // A submit in flight owns the draft, so nothing in the composer edits it
+                    // (issue #8656): after menuAbove so the menu itself stays outside the lock.
+                    .disabled(sending)
             }
             .coordinateSpace(.named(Self.newChatSpace))
             // Measured outside the bar: inside it, the List's bottom inset also holds the bar's height.
@@ -195,6 +176,26 @@ struct NewChatView: View {
         }
         .task(id: model.servers.currentID) { await loadCoderInfo() }
         .task(id: [model.servers.currentID, agentPath]) { await loadAgents() }
+        // Load the creation draft (and prefill from it once) with the coder info; a server
+        // switch returns to this task and re-reads the new server's record into its own store.
+        .task(id: startFrom == .workspace ? model.servers.currentID : nil) {
+            guard startFrom == .workspace, let draft, let serverID = model.servers.currentID else { return }
+            await draft.load()
+            guard model.servers.currentID == serverID else { return }
+            // The stored record's project wins while the sheet holds it; a draft without one
+            // (nothing saved yet, or the desktop cleared it) takes the sheet's current pick,
+            // since a create needs a projectPath and this is the one the send will use.
+            if (draft.projectPath ?? "").isEmpty {
+                if let p = selectedPath { draft.setProjectPath(p) }
+            } else if let p = draft.projectPath, projects.contains(where: { $0.path == p }) {
+                select(p)
+            }
+            // The sheet's prefill runs once per open, from the record that first answered; a
+            // switch that landed mid-load starts the new server's load instead.
+            guard !prefillDone else { return }
+            prefillDone = true
+            if !draft.text.isEmpty, message.isEmpty { message = draft.text }
+        }
         // As the web composer's agent switch: the agent's own defaults replace the picks they set.
         .onChange(of: agentId) {
             let c = AgentDefaults.configured(model.serverConfig, agentId: agentId, bases: AgentDescriptor.bases(agents))
@@ -209,13 +210,89 @@ struct NewChatView: View {
             // A trust the user was asked for belongs to the server that asked.
             trustPrompt = nil
             gitInitTrust = nil
+            // What the composer shows belongs to the server it was typed on: its draft keeps
+            // it, and this sheet starts clean so the new server's prefill runs (and no text
+            // leaks from one server's composer into the next one's).
+            message = ""
+            composerSelection = nil
+            prefillDone = false
             select(selectedPath)
         }
+        // The draft mirrors the composer's user edits through composerText (its setter); the
+        // programmatic resets below deliberately do not persist. The stored record is the
+        // authority for the project until its load answered: the sheet's auto-selection is not
+        // the user's pick and must not overwrite it.
+        .onChange(of: selectedPath) { if draft?.loaded == true { draft?.setProjectPath(selectedPath) } }
     }
+
+    private var projects: [Project] { model.list?.creatableProjects ?? [] }
 
     // MARK: Project and fork source
 
-    private var projects: [Project] { model.list?.creatableProjects ?? [] }
+    /// The bottom composer bar: the field and controls, with the file-suggestion menu above.
+    private var composerBar: some View {
+        let fileScope = fileCompletionScope
+        let fileToken = cursorOffset(in: message).flatMap { FileCompletions.token(in: message, cursor: $0) }
+        let fileRows = fileCompletions.suggestions(for: fileScope, token: fileToken, server: model.servers.currentID)
+        return Composer(
+            text: composerText, focused: $composerFocused, selection: $composerSelection, agent: $agentId, modelId: modelBinding,
+            thinking: Binding(get: { thinking }, set: { pickedThinking = $0 }),
+            agents: agents, autoRouting: autoRoutingOn,
+            autoActive: autoRoutingOn && selection.autoModel,
+            onPickAuto: { pickedAutoModel = true },
+            placeholder: "Describe the task", isStreaming: false,
+            // The submit's spinner (issue #8656). New Chat only: ChatView's composer keeps its
+            // own focus and editing behavior while sending.
+            sending: sending,
+            contextFraction: nil,
+            ready: ready,
+            attachments: draft?.attachments ?? [],
+            processingAttachments: processingAttachments,
+            onPick: draft != nil ? { count, load in attachCreationFiles(count: count, load: load) } : nil,
+            onRemoveAttachment: { draft?.removeAttachment($0) },
+            onSend: { Task { await send() } }, onStop: {},
+            onPickSpeed: speedRows.provider == nil ? nil : { pickedServiceTier = FastMode.toggledTier(from: speedRows.shownTier, target: $0) },
+            ultrafast: speedRows.ultrafast,
+            shownTier: speedRows.shownTier,
+            onPickPro: proRows.available ? { pickedReasoningMode = ReasoningModes.toggledMode(from: proRows.shownMode, target: "pro") } : nil,
+            // The web chip's proModeActive also requires the route's availability, so a
+            // retained pro preference on a route that cannot send it shows no badge.
+            proActive: proRows.available && proRows.shownMode == "pro"
+        )
+        .task(id: FileCompletionTaskKey(server: model.servers.currentID, scope: fileScope, token: fileToken)) {
+            fileCompletions.setClient(model.servers.currentClient)
+            await fileCompletions.fetch(scope: fileScope, token: fileToken, server: model.servers.currentID)
+        }
+        .onGeometryChange(for: CGFloat.self) { $0.frame(in: .named(Self.newChatSpace)).minY } action: { composerTop = $0 }
+        .menuAbove(focused: composerFocused, text: message) {
+            let room = max(composerTop - ComposerBottomPadding.gap - 8, 56)
+            if let fileToken, !fileRows.isEmpty {
+                SlashMenu(suggestions: fileRows, maxHeight: room) { s in
+                    let picked = FileCompletions.apply(s, token: fileToken, to: message)
+                    fileCompletions.clear()
+                    composerText.wrappedValue = picked.text
+                    composerSelection = TextSelection(insertionPoint: picked.text.index(picked.text.startIndex, offsetBy: picked.cursor))
+                }
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.top, 4)
+        .padding(.bottom, ComposerBottomPadding.value(keyboardUp: keyboardUp, homeIndicatorInset: homeIndicatorInset))
+        .animation(.easeOut(duration: 0.25), value: keyboardUp)
+    }
+
+    /// The mode picker: a submit in flight owns this draft (the web's creationProjectLocked),
+    /// so switching mode would point the in-flight create at another composer.
+    private var startFromPicker: some View {
+        Picker("Start from", selection: $startFrom) {
+            ForEach(StartFrom.allCases, id: \.self) { Text($0.label).tag($0) }
+        }
+        .pickerStyle(.segmented)
+        .disabled(sending)
+        .listRowBackground(Color.clear)
+        .listRowInsets(EdgeInsets())
+    }
+
     private var selectedProject: Project? { projects.first { $0.path == selectedPath } }
 
     private var fileCompletionScope: FileCompletions.Scope? {
@@ -493,10 +570,9 @@ struct NewChatView: View {
         return nil
     }
 
-    /// Everything but the text: the composer adds that. The previous server's default model, or
-    /// a built-in from the fallback list, may not route here until the catalog loads.
+    /// Everything but the text: the composer adds that (and waits out attachments being read).
     private var ready: Bool {
-        guard !sending, model.modelsLoaded else { return false }
+        guard !sending, model.modelsLoaded, processingAttachments == 0 else { return false }
         switch startFrom {
         case .scratch: return true
         case .fork: return forkSource != nil
@@ -554,6 +630,51 @@ struct NewChatView: View {
         coderInfo = info ?? ["state": "unavailable", "reason": ["kind": "error", "message": "Could not check the Coder CLI"]]
     }
 
+    /// Send waits out the pick's reads: what the load never returned, and the oversized files it
+    /// did (they are never read further), come off when the load answers; each file it returned
+    /// comes off as its read or staging ends.
+    static func processingAfterLoad(_ current: Int, picked count: Int, returned files: Int, oversized: Int) -> Int {
+        max(0, current - ((count - files) + oversized))
+    }
+
+    /// The pick's files join the creation draft as they are read: images and PDFs ride the send
+    /// inline, anything else stays a pending-file attachment until the send stages it into the
+    /// new workspace (FirstSend). A failure does not hide the pick: it is reported here, and the
+    /// file that was read but failed is not added.
+    private func attachCreationFiles(count: Int, load: @escaping @MainActor () async -> [PickedFile]) {
+        guard let draft else { return }
+        processingAttachments += count
+        Task {
+            let files = await load()
+            let added = files.filter { $0.data.count <= AttachmentRules.maxStagedBytes }
+            var error: String?
+            if added.count != files.count {
+                error = AttachmentRules.Failure.tooLargeToStage.localizedDescription
+            }
+            processingAttachments = Self.processingAfterLoad(processingAttachments, picked: count,
+                                                             returned: files.count, oversized: files.count - added.count)
+            let tasks = added.map { f in
+                Task { () -> Result<DraftAttachment, Error> in
+                    defer { processingAttachments = max(0, processingAttachments - 1) }
+                    do {
+                        if let type = AttachmentRules.providerMediaType(mediaType: f.mediaType, filename: f.filename) {
+                            return .success(try await Task.detached { try AttachmentRules.providerAttachment(data: f.data, mediaType: type, filename: f.filename) }.value)
+                        }
+                        return .success(DraftAttachment(kind: .pendingFile(dataBase64: f.data.base64EncodedString(), sizeBytes: f.data.count),
+                                                        mediaType: f.mediaType ?? "application/octet-stream", filename: f.filename))
+                    } catch {
+                        return .failure(error)
+                    }
+                }
+            }
+            var outcomes: [Result<DraftAttachment, Error>] = []
+            for t in tasks { outcomes.append(await t.value) }
+            draft.addAttachments(outcomes.compactMap { try? $0.get() })
+            let failures = outcomes.compactMap { o -> String? in if case .failure(let e) = o { e.localizedDescription } else { nil } }
+            if let f = failures.first ?? error { self.error = f }
+        }
+    }
+
     private var trustBinding: Binding<Bool> {
         Binding(get: { trustPrompt != nil }, set: { if !$0 { trustPrompt = nil } })
     }
@@ -601,7 +722,23 @@ struct NewChatView: View {
         sending = true
         defer { sending = false }
         let serverID = model.servers.currentID
+        // The draft this submit owns, captured before any await: after the flush (or the
+        // create) the sheet may sit on another server, whose store is a different record.
+        let submittedDraft = startFrom == .workspace ? draft : nil
         do {
+            // useCreationWorkspace: a first send goes only from the draft the backend holds; a
+            // save that was refused (or whose record is gone) keeps the draft and stops here.
+            if let submittedDraft {
+                do {
+                    try await submittedDraft.flush()
+                } catch {
+                    self.error = "The draft is not saved: \(error.localizedDescription)"
+                    return
+                }
+            }
+            // The flush awaited server calls: the create must not go to another server than
+            // the one the draft (and the trust check) belong to.
+            guard model.servers.currentID == serverID else { return }
             let id: String
             switch startFrom {
             case .fork:
@@ -613,10 +750,19 @@ struct NewChatView: View {
                 guard let project = selectedProject else { return }
                 // The form stays editable while this runs: remember what was submitted.
                 let (submitted, submittedChoice, devcontainerPath) = (options, choice, devcontainer.path)
+                // The delete after the success removes exactly what this submit wrote; captured
+                // now, an edit a reopened sheet makes while the create runs survives as the
+                // fresh draft.
+                let submission = submittedDraft?.submissionSnapshot()
                 id = try await model.createWorkspace(projectPath: project.path, runtimeConfig: submittedChoice.runtimeConfig(submitted, devcontainerPath: devcontainerPath),
                                                      trunk: trunk.flatMap { branchNames?.contains($0) == true ? $0 : nil },
-                                                     message: message, model: modelId, agentId: agentId, thinking: thinking, selection: selectionOptions)
+                                                     message: message, model: modelId, agentId: agentId, thinking: thinking, selection: selectionOptions,
+                                                     attachments: submittedDraft?.attachments ?? [])
                 remember(submitted, submittedChoice, project.path, devcontainerPath: devcontainerPath, serverID: serverID)
+                // The workspace exists: the submitted draft's job is done (the send keeps
+                // running in it); a failed create leaves it for the user's retry. Deleting the
+                // captured store only: a server switch made the sheet hold another one.
+                if let submittedDraft { Task { await submittedDraft.delete(submission: submission) } }
             }
             message = ""
             // Only this sheet: by now the user may have opened another one.
