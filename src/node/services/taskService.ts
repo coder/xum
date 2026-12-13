@@ -911,7 +911,7 @@ function buildBusyOwnerSubagentAttentionPrompt(allFailed: boolean, bashOnly: boo
   );
 }
 
-/** The units JSON.stringify writes as a two-character escape: `"`, `\\` and \b \t \n \f \r. */
+/** Units JSON.stringify escapes in two characters: quote, backslash, \b, \t, \n, \f and \r. */
 const JSON_SHORT_ESCAPES: ReadonlySet<number> = new Set([0x22, 0x5c, 0x08, 0x09, 0x0a, 0x0c, 0x0d]);
 
 /**
