@@ -369,6 +369,12 @@ struct PRBadgeStoreTests {
         var runtimeFail = false     // throw at the transport layer (status route down)
         var runtimeStatus: String?   // workspace/getRuntimeStatuses answer (nil = unprobed)
         var runtimeProbes = 0
+        var holdNext = false         // park the next executeBash call until `release()`
+        private var held: CheckedContinuation<Void, Never>?
+
+        func hold() async { await withCheckedContinuation { held = $0 } }
+        var isHolding: Bool { held != nil }
+        func release() { held?.resume(); held = nil }
 
         func reply(_ out: String) -> JSONValue {
             ["success": true, "data": ["success": true, "output": .string(out)]]
@@ -386,6 +392,7 @@ struct PRBadgeStoreTests {
             }
             calls.scripts.append(body?["script"]?.string ?? "")
             calls.options.append(body?["options"])
+            if calls.holdNext { calls.holdNext = false; await calls.hold() }
             if calls.fail { throw APIError.rejected("gh: command not found") }
             let out = calls.answers.isEmpty ? "" : calls.answers.removeFirst()
             return out.isEmpty ? calls.refused() : calls.reply(out)
@@ -593,6 +600,27 @@ struct PRBadgeStoreTests {
 
         // No unrelated event retries the probe afterwards (the PR error retry delay holds).
         await s.refresh()
+        #expect(calls.scripts.count == 6)
+    }
+
+    /// #8639: a checkout change (the workspace finishing its init) while the chat's round is in
+    /// flight joins that round; the round settles nothing for the newer change, and the change
+    /// must run its own round instead of spinning the main actor on the finished one.
+    @Test(.timeLimit(.minutes(1))) func aCheckoutChangeDuringARoundRunsItsOwnRound() async {
+        let calls = Calls()
+        calls.answers = [prJSON, queueJSON, #"{"no_stack":true}"#, prJSON, queueJSON, #"{"no_stack":true}"#]
+        calls.holdNext = true
+        let s = store(calls)
+        async let first: Bool = s.refresh()
+        while !calls.isHolding { await Task.yield() }
+        async let change: Void = s.refreshIfNeeded(inputs: inputs)
+        for _ in 0..<10 { await Task.yield() }
+        calls.release()
+        _ = await (first, change)
+        #expect(calls.scripts.filter { $0 == PRBadge.detectScript }.count == 2)
+        #expect(calls.scripts.filter { $0 == PRBadge.stackScript }.count == 2)
+        // The change settled: the same inputs again probe nothing.
+        await s.refreshIfNeeded(inputs: inputs)
         #expect(calls.scripts.count == 6)
     }
 

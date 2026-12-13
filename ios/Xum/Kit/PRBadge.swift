@@ -434,11 +434,16 @@ final class PRBadgeStore {
     @discardableResult
     func refresh() async -> Bool {
         if let inFlight { await inFlight.value; return true }
-        let task = Task { await self.probeAndSettle() }
+        return await startRound()
+    }
+
+    private func startRound() async -> Bool {
+        // The round clears its own mark before it finishes: a caller that waited on it and
+        // resumes first must never find a finished round there, since awaiting a finished task
+        // does not suspend and a loop over it would hold the main actor for good (#8639).
+        let task = Task { defer { self.inFlight = nil }; return await self.probeAndSettle() }
         inFlight = task
-        let ran = await task.value
-        if inFlight != nil { inFlight = nil }
-        return ran
+        return await task.value
     }
 
     /// The web's checkout-change path (PRStatusStore.syncWorkspaces + settleMetadataChangeProbe):
@@ -454,10 +459,16 @@ final class PRBadgeStore {
         checkoutChangeFailures = 0
         checkoutChangeGeneration += 1
         let generation = checkoutChangeGeneration
-        while checkoutChanged, checkoutChangeGeneration == generation, !Task.isCancelled {
+        var rounds = 0
+        while checkoutChanged, checkoutChangeGeneration == generation, !Task.isCancelled,
+              rounds <= Self.maxCheckoutChangeProbes {
+            // A round already running may predate this change and settle nothing for it: wait for
+            // it, then probe in a round of this change's own.
+            if let inFlight { _ = await inFlight.value; continue }
+            rounds += 1
             // A gate-deferred round stays unsettled: the eligibility trigger probes it when the
             // runtime runs, so the loop must not spin on it here.
-            if await refresh() == false { break }
+            if await startRound() == false { break }
         }
     }
 
