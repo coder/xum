@@ -86,5 +86,21 @@ final class SettingsSearchUAT: XCTestCase {
         tap("Terminal Badge Opacity")
         XCTAssertTrue(element(containing: "Terminal Badge").waitForExistence(timeout: 10), "opening the opacity result did not land on the badge row")
         record("04-anchored-row")
+
+        // A provider card only exists after the page's provider list loads, so its landing must
+        // come from the row asking for its own scroll once it appears (the scope's focus task
+        // cannot retry, it ran while the card did not exist yet). A card far down the page proves
+        // the scroll, not just the navigation.
+        app.navigationBars.buttons.firstMatch.tap()
+        let search2 = app.searchFields.firstMatch
+        XCTAssertTrue(search2.waitForExistence(timeout: 10), "the Settings root has no search field after leaving a result page")
+        search2.tap()
+        search2.typeText("acme")
+        XCTAssertTrue(element(containing: "Acme").waitForExistence(timeout: 10), "the Acme provider result did not load")
+        tap("Acme")
+        let card = element(containing: "Acme")
+        XCTAssertTrue(card.waitForExistence(timeout: 10), "opening the Acme result did not land on the provider card")
+        XCTAssertTrue(card.frame.intersection(app.frame).height > 10, "the Acme card did not scroll into view")
+        record("05-provider-card")
     }
 }

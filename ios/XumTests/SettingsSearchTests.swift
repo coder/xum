@@ -158,6 +158,15 @@ struct SettingsSearchTests {
         ])
     }
 
+    @Test func splitHighlightsKeepsSurrogatePairsWholeAroundAMatch() {
+        let segments = splitHighlights("🚀 Gateway", "gateway")
+        #expect(segments.map(\.text).joined() == "🚀 Gateway")
+        #expect(segments == [
+            HighlightSegment(text: "🚀 ", match: false),
+            HighlightSegment(text: "Gateway", match: true),
+        ])
+    }
+
     @Test func anEmptyQueryLeavesTheTextWhole() {
         #expect(splitHighlights("Theme", "") == [HighlightSegment(text: "Theme", match: false)])
     }

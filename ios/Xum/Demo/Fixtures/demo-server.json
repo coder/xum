@@ -470,6 +470,15 @@
       "apiKeySet": false,
       "isEnabled": true,
       "isConfigured": false
+    },
+    "acme": {
+      "apiKeySet": false,
+      "isEnabled": true,
+      "isConfigured": false,
+      "providerType": "openai-compatible",
+      "isCustom": true,
+      "displayName": "Acme",
+      "baseUrl": "https://acme.example.com/v1"
     }
   },
   "agents": [
