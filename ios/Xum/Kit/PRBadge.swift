@@ -490,13 +490,16 @@ final class PRBadgeStore {
         return true
     }
 
-    /// Re-probes the runtime status of a devcontainer (getRuntimeStatuses never wakes anything);
-    /// a failed probe keeps the last known answer, so an unknown status stays gated.
+    /// Re-probes the runtime status of a devcontainer (getRuntimeStatuses never wakes anything).
+    /// A failed probe fails closed: the status becomes unknown (never eligible) for this and
+    /// later rounds, so a stale "running" cannot authorize a command on a container that has
+    /// since stopped; the next successful route call re-opens the gate.
     @discardableResult
     private func refreshRuntimeStatus() async -> String? {
         guard let r = try? await call("workspace/getRuntimeStatuses",
                                       ["workspaceIds": .array([.string(workspaceId)])]) else {
-            return runtimeStatus
+            runtimeStatus = nil
+            return nil
         }
         let map = r["data"]?.object ?? r.object ?? [:]
         if let status = map[workspaceId]?.string { runtimeStatus = status }

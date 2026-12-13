@@ -131,14 +131,14 @@ struct PRBadgeDetectionTests {
         ) == nil)
     }
 
-    @Test func theMergeQueueAndStackScriptsShapeTheirGhCalls() {
-        let q = "query($owner:String!,$repo:String!,$number:Int!){repository(owner:$owner,name:$repo){pullRequest(number:$number){mergeQueueEntry{state position}}}}"
-        #expect(PRBadge.mergeQueueScript(owner: "coder", repo: "xum", number: 8605)
-            == #"gh api graphql -f query='\#(q)' -f owner='coder' -f repo='xum' -F number=8605 2>/dev/null"#)
-        #expect(PRBadge.stackScript == #"gh stack view --json 2>/dev/null || echo '{"no_stack":true}'"#)
+    /// The enrichment query must pass the PR numbers it enriches (and the repository), and an empty
+/// list enriches nothing. The full command strings stay untested: re-asserting a constant would
+/// fail on rewording without a behavior change.
+@Test func theStackEnrichmentPassesItsPRNumbersAndRepository() {
         let enrich = PRBadge.stackEnrichScript(owner: "coder", repo: "xum", numbers: [8605, 8610])
         #expect(enrich?.contains("p8605:pullRequest(number:8605){number title state isDraft}") == true)
         #expect(enrich?.contains("p8610:pullRequest(number:8610){number title state isDraft}") == true)
+        #expect(enrich?.contains("-f owner='coder'") == true)
         #expect(enrich?.contains("-f name='xum'") == true)
         #expect(PRBadge.stackEnrichScript(owner: "coder", repo: "xum", numbers: []) == nil)
     }
@@ -344,6 +344,7 @@ struct PRBadgeStoreTests {
         var options: [JSONValue?] = []
         var answers: [String] = []   // output per call, "" = run failed (success false)
         var fail: Bool = false       // throw at the transport layer (gh missing)
+        var runtimeFail = false     // throw at the transport layer (status route down)
         var runtimeStatus: String?   // workspace/getRuntimeStatuses answer (nil = unprobed)
         var runtimeProbes = 0
 
@@ -357,6 +358,7 @@ struct PRBadgeStoreTests {
         let s = PRBadgeStore(workspaceId: "ws", call: { proc, body in
             if proc == "workspace/getRuntimeStatuses" {
                 calls.runtimeProbes += 1
+                if calls.runtimeFail { throw APIError.rejected("route down") }
                 let status = calls.runtimeStatus.map { JSONValue.string($0) } ?? .null
                 return ["ws": status]
             }
@@ -690,6 +692,37 @@ struct PRBadgeStoreTests {
         // The web drops the entry (prLink: null, status with it) and keeps the retry delay.
         #expect(s.pr == nil)
         #expect(s.lastError == "Invalid PR URL from gh CLI")
+    }
+
+    /// The runtime gate fails closed: when the status route throws, the cached "running" must
+    /// not authorize executeBash on a container that may have stopped meanwhile; the round
+    /// defers exactly as it does for a stopped runtime.
+    @Test func aFailedRuntimeStatusCheckGatesARunningDevcontainer() async {
+        var t = Date(timeIntervalSince1970: 0)
+        let calls = Calls()
+        calls.runtimeStatus = "running"
+        calls.answers = [prJSON, queueJSON, #"{"no_stack":true}"#, prJSON, queueJSON]
+        let s = store(calls) { t }
+        s.runtimeKind = .devcontainer
+
+        await s.refresh()
+        #expect(calls.scripts.count == 3)
+        #expect(s.pr?.number == 8605)
+
+        // The status route goes down while the PR TTL has expired: no command runs.
+        t = t.addingTimeInterval(6)
+        calls.runtimeFail = true
+        await s.refresh()
+        #expect(calls.runtimeProbes == 2)
+        #expect(calls.scripts.count == 3)
+        #expect(s.pr?.number == 8605)   // cached badge stays as it is
+
+        // The route recovers: the next round probes again (no poisoned state).
+        calls.runtimeFail = false
+        await s.refresh()
+        #expect(calls.runtimeProbes == 3)
+        #expect(calls.scripts.count == 5)
+        #expect(s.pr?.number == 8605)
     }
 }
 
