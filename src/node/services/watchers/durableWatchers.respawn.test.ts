@@ -1,3 +1,5 @@
+import { rejects } from "node:assert/strict";
+import { existsSync } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
@@ -12,11 +14,13 @@ import {
   BashMonitorRegistryStore,
   type DurableWatcherSpec,
 } from "@/node/services/bashMonitorRegistryStore";
-import type {
-  BashMonitorWakeDispatch,
-  DeliveredWakeRecord,
+import {
+  BashMonitorWakeReconciler,
+  type BashMonitorWakeDispatch,
+  type DeliveredWakeRecord,
 } from "@/node/services/bashMonitorWakeReconciler";
 import { setAgentSandboxTargets } from "@/node/runtime/sandbox/agentSandboxTargets";
+import { getWorkspaceScratchDir } from "@/node/runtime/workspaceScratchDir";
 import { TestTempDir } from "@/node/services/tools/testHelpers";
 import type { HostClock } from "@/node/utils/hostClock";
 
@@ -91,6 +95,7 @@ const SANDBOX_OFF = {
 function startXum(
   options: {
     trusted?: boolean;
+    projects?: WorkspaceMetadata["projects"];
     store?: BashMonitorRegistryStore;
     /** Holds the launcher's workspace read until `gate` settles; `reached` says it began. */
     workspaceRead?: { reached: () => void; gate: Promise<void> };
@@ -104,6 +109,7 @@ function startXum(
     isRemoving: () => false,
     onPersisted: () => undefined,
   });
+  manager.on("monitor:progress", persistence.onWatcherProgress);
   manager.on("monitor:armed", (_ws, payload) => persistence.onMonitorArmed(payload));
   manager.on("monitor:stopped", (ws, payload) => persistence.onMonitorStopped(ws, payload));
   const metadata = {
@@ -111,18 +117,44 @@ function startXum(
     name: WS,
     projectName: "project",
     projectPath: tempDir.path,
+    projects: options.projects,
     runtimeConfig: { type: "local" as const },
   };
-  const watchers = new DurableWatchers({
+  const onWake = async (dispatch: BashMonitorWakeDispatch) => {
+    if (delivery === "defer") return "deferred" as const;
+    if (delivery === "reject") throw new Error("send failed");
+    if (delivery === "hold") {
+      heldSend.reached.resolve(dispatch);
+      const canceled = new Promise<void>((resolve) =>
+        dispatch.cancelSignal.addEventListener("abort", () => resolve())
+      );
+      await Promise.race([canceled, heldSend.release.promise]);
+      if (dispatch.cancelSignal.aborted) return "deferred" as const;
+    }
+    wakes.push(dispatch);
+    transcript.push(...dispatch.muxMetadata.records);
+    await dispatch.onAccepted();
+    return "in-flight" as const;
+  };
+  const deliveredWakes = () => Promise.resolve(transcript);
+  const matches = new BashMonitorWakeReconciler({
+    sessionsDir: path.join(tempDir.path, "sessions"),
+    processManager: manager,
+    registry,
+    onWake,
+    deliveredWakes,
+  });
+  const watchers: DurableWatchers = new DurableWatchers({
     registry: options.store ?? registry,
     processes: manager,
     clock,
     workspaceState: () => state,
+    discard: (ws, id, created) => matches.discardProcess(ws, id, created),
     launch: (record, durable, admitted) =>
       launchWatcherRun(
         {
           processes: manager,
-          registry,
+          saved: (workspaceId, processId) => watchers.saved(workspaceId, processId),
           sessionsDir: path.join(tempDir.path, "sessions"),
           getWorkspace: async () => {
             options.workspaceRead?.reached();
@@ -143,25 +175,11 @@ function startXum(
         durable,
         admitted
       ),
-    deliverWake: async (dispatch) => {
-      if (delivery === "defer") return "deferred";
-      if (delivery === "reject") throw new Error("send failed");
-      if (delivery === "hold") {
-        heldSend.reached.resolve(dispatch);
-        const canceled = new Promise<void>((resolve) =>
-          dispatch.cancelSignal.addEventListener("abort", () => resolve())
-        );
-        await Promise.race([canceled, heldSend.release.promise]);
-        if (dispatch.cancelSignal.aborted) return "deferred";
-      }
-      wakes.push(dispatch);
-      transcript.push(...dispatch.muxMetadata.records);
-      await dispatch.onAccepted();
-      return "in-flight";
-    },
-    deliveredWakes: () => Promise.resolve(transcript),
+    deliverWake: onWake,
+    deliveredWakes,
+    persisted: (workspaceId) => persistence.drainBashMonitorPersistence(workspaceId),
   });
-  return { manager, watchers };
+  return { manager, watchers, matches };
 }
 
 function spec(overrides: Partial<DurableWatcherSpec> = {}): DurableWatcherSpec {
@@ -202,7 +220,7 @@ async function drained(manager: BackgroundProcessManager, processId: string): Pr
   );
 }
 
-async function until<T>(read: () => Promise<T>, done: (value: T) => boolean): Promise<T> {
+async function until<T>(read: () => T | Promise<T>, done: (value: T) => boolean): Promise<T> {
   for (let i = 0; i < 300; i++) {
     const value = await read();
     if (done(value)) return value;
@@ -257,6 +275,36 @@ describe("durable watcher runs", () => {
     expect((await registry.listAll(WS)).map((r) => r.processId)).toContain("plain");
     // An untrusted workspace's runs never spend through the AI proxy, as in the bash tool.
     expect(proxyCalls).toEqual([]);
+  });
+
+  test("reset watchers count as active but only other monitors keep the prompt cache warm", async () => {
+    const { manager, watchers } = startXum();
+    await savedRow(spec({ context: "reset" }));
+    await watchers.reconcile(WS);
+    expect(manager.getActiveMonitorCount(WS)).toBe(1);
+    expect(manager.getActiveMonitorCount(WS, "keep-warm")).toBe(0);
+
+    await savedRow(spec({ name: "build", context: "compact" }));
+    await savedRow(spec({ name: "review", context: "normal" }));
+    await watchers.reconcile(WS);
+    expect(manager.getActiveMonitorCount(WS)).toBe(3);
+    expect(manager.getActiveMonitorCount(WS, "keep-warm")).toBe(2);
+  });
+
+  test("a workspace that became multi-project rejects a restart before preparing its environment", async () => {
+    await savedRow(spec());
+    const { watchers } = startXum({
+      projects: [
+        { projectPath: tempDir.path, projectName: "project" },
+        { projectPath: path.join(tempDir.path, "other"), projectName: "other" },
+      ],
+    });
+
+    await watchers.reconcile(WS);
+
+    expect((await durableRows()).map((row) => row.durable?.failures)).toEqual([1]);
+    const scratch = getWorkspaceScratchDir(path.join(tempDir.path, "sessions"), WS);
+    expect(existsSync(scratch)).toBe(false);
   });
 
   test("a run Xum starts never inherits the server's auth token", async () => {
@@ -315,6 +363,32 @@ describe("durable watcher runs", () => {
     expect(output).toContain("proxy=http://127.0.0.1:9/openai");
     // A provider that project secrets configure is skipped, so the proxy sees their names.
     expect(proxyCalls).toEqual([["WATCHER_TOKEN"]]);
+  });
+
+  test("Stop before recovery kills the orphan before forgetting it", async () => {
+    const first = startXum();
+    await savedRow(spec());
+    await first.watchers.reconcile(WS);
+    const { proc } = await onlyRun(first.manager, "ci");
+    first.watchers.dispose();
+
+    const second = startXum();
+    expect(await second.watchers.stop(WS, "ci")).toBe(true);
+    expect(isAlive(proc!.pid)).toBe(false);
+    await second.watchers.reconcile(WS);
+    expect(await durableRows()).toEqual([]);
+  });
+
+  test("interrupted Stop cannot relaunch an unverified run or lose its cleanup record", async () => {
+    await savedRow(spec({ outputDir: tempDir.path, spawned: { pid: process.pid, startTime: 0 } }));
+    const first = startXum();
+    await rejects(first.watchers.stop(WS, "ci"));
+    const second = startXum();
+    await second.watchers.reconcile(WS);
+    expect(await second.manager.list(WS)).toEqual([]);
+    expect(await second.watchers.list(WS)).toMatchObject([{ name: "ci", stopping: true }]);
+    await rejects(second.watchers.stop(WS, "ci"));
+    expect((await durableRows())[0].durable?.spawned?.pid).toBe(process.pid);
   });
 
   test("a run that outlived a crash is killed before the watcher starts again", async () => {
@@ -406,13 +480,12 @@ describe("durable watcher runs", () => {
     for (let attempt = 1; attempt <= WATCHER_MAX_FAILURES; attempt++) {
       await watchers.reconcile(WS);
       const [row] = await durableRows();
-      if (row == null) break;
       expect(row.durable?.failures).toBe(attempt);
-      now = Date.parse(row.durable!.nextRunAt!);
+      if (attempt < WATCHER_MAX_FAILURES) now = Date.parse(row.durable!.nextRunAt!);
     }
 
     expect(await manager.list(WS)).toEqual([]);
-    expect(await durableRows()).toEqual([]);
+    expect(await watchers.list(WS)).toMatchObject([{ name: "ci", stopping: true }]);
     expect(wakes).toHaveLength(1);
     expect(wakes[0].prompt).toContain(`process group ${process.pid}`);
     expect(wakes[0].prompt).not.toContain("task_await");
@@ -607,32 +680,28 @@ describe("durable watcher runs", () => {
     expect(await second.manager.list(WS)).toEqual([]);
   });
 
-  test("a capped watcher whose script already exited ends once its last wake is accepted", async () => {
-    await savedRow(spec({ script: "echo FAIL", maxEvents: 1 }));
-    const { manager, watchers } = startXum();
+  test("max_events counts lines across runs even when several matches share a wake", async () => {
+    await savedRow(spec({ script: "printf 'FAIL\\nFAIL\\n'", maxEvents: 3, cooldownMs: 1000 }));
+    const { manager, watchers, matches } = startXum();
     await watchers.reconcile(WS);
     const { row } = await onlyRun(manager, "ci");
-    const unchanged = async () =>
-      expect((await durableRows()).map((r) => [r.processId, r.durable?.failures])).toEqual([
-        [row.processId, 0],
-      ]);
-    await until(
-      async () => (await manager.getProcess(row.processId))?.status,
-      (status) => status === "exited"
-    );
-    // A pass before the monitor has counted the match, and one while the last match's wake is
-    // owed: neither restarts the exited run nor counts a failure.
-    await watchers.reconcile(WS);
-    await unchanged();
     await drained(manager, row.processId);
+    await watchers.persisted(WS);
+    await matches.reconcile(WS);
     await watchers.reconcile(WS);
-    await unchanged();
-
-    manager.dropRetiredMonitor(row.processId, row.createdAt);
+    now += 30_000;
     await watchers.reconcile(WS);
-
+    const { row: next } = await onlyRun(manager, row.processId);
+    await drained(manager, next.processId);
+    await watchers.persisted(WS);
+    await matches.reconcile(WS);
+    await watchers.reconcile(WS);
     expect(await durableRows()).toEqual([]);
-    expect(manager.peekProcess(row.processId)?.status).toBe("exited");
+    expect(transcript.map((r) => r.wakeUpdatedAt)).toEqual([
+      `${row.createdAt}:10`,
+      `${next.createdAt}:5`,
+    ]);
+    await matches.dispose(WS);
   });
 
   test("stopping an exited run whose settled monitor was dropped still ends its watcher", async () => {
@@ -684,57 +753,54 @@ describe("durable watcher runs", () => {
     expect(await durableRows()).toEqual([]);
   });
 
-  test("max_events ends the watcher only once the wake of its last match is delivered", async () => {
-    await savedRow(spec({ script: "echo FAIL; while true; do sleep 1; done", maxEvents: 1 }));
-    const { manager, watchers } = startXum();
-    await watchers.reconcile(WS);
-    const { row } = await onlyRun(manager, "ci");
-    await until(
-      () => Promise.resolve(manager.peekProcess(row.processId)?.monitor?.stopped),
-      (stopped) => stopped === true
-    );
+  test.each([false, true])(
+    "a capped match has one receipt across restart (accepted first: %s)",
+    async (accepted) => {
+      await savedRow(spec({ script: "echo FAIL; sleep 30", maxEvents: 1 }));
+      const first = startXum();
+      await first.watchers.reconcile(WS);
+      const { row, proc } = await onlyRun(first.manager, "ci");
+      await until(() => first.manager.peekProcess(row.processId)?.monitor?.stopped, Boolean);
+      await first.watchers.reconcile(WS);
+      if (accepted) await first.matches.reconcile(WS);
+      await first.matches.dispose(WS);
+      first.watchers.dispose();
+      const second = startXum();
+      await second.watchers.reconcile(WS);
+      await second.matches.reconcile(WS);
+      await second.watchers.reconcile(WS);
+      expect(transcript.map((r) => r.wakeUpdatedAt)).toEqual([`${row.createdAt}:5`]);
+      if (!accepted) expect(wakes[0].prompt).not.toContain("task_await");
+      expect(await durableRows()).toEqual([]);
+      expect(isAlive(proc!.pid)).toBe(false);
+      expect(await second.manager.list(WS)).toEqual([]);
+      await second.matches.dispose(WS);
+    }
+  );
 
-    // The last match's wake is still owed (a busy workspace): the run and its match stay.
-    await watchers.reconcile(WS);
-    expect((await durableRows()).map((r) => r.processId)).toEqual([row.processId]);
-    expect(manager.peekProcess(row.processId)?.monitor?.retainedMatches).not.toEqual([]);
-
-    // The monitor wake path drops a retired monitor once its wake is accepted.
-    manager.dropRetiredMonitor(row.processId, row.createdAt);
-    await watchers.reconcile(WS);
-
-    expect(await durableRows()).toEqual([]);
-    expect((await manager.getProcess(row.processId))?.status).not.toBe("running");
-  });
-
-  test("a watcher capped at max_events before a restart ends with one wake and never runs again", async () => {
-    await savedRow(spec({ script: "echo FAIL; while true; do sleep 1; done", maxEvents: 1 }));
+  test("a pending match survives restart without replaying the event or resetting the limit", async () => {
+    await savedRow(spec({ script: "echo FAIL; sleep 30", maxEvents: 2 }));
     const first = startXum();
     await first.watchers.reconcile(WS);
-    const { row, proc } = await onlyRun(first.manager, "ci");
-    await until(
-      () => Promise.resolve(first.manager.peekProcess(row.processId)?.monitor?.stopped),
-      (stopped) => stopped === true
-    );
+    const { row } = await onlyRun(first.manager, "ci");
+    await until(() => first.manager.pullMonitorWakeSignals(WS)[0]?.match, Boolean);
     await first.watchers.reconcile(WS);
     first.watchers.dispose();
-
     const second = startXum();
     await second.watchers.reconcile(WS);
-    await second.watchers.reconcile(WS);
-
-    expect(await second.manager.list(WS)).toEqual([]);
-    expect(wakes).toHaveLength(1);
-    expect(wakes[0].prompt).toContain("max_events");
-    // Capped on purpose, and its run went with the old Xum process: nothing to arm or read.
-    expect(wakes[0].prompt).not.toContain("Arm the watcher again");
+    await second.matches.reconcile(WS);
+    expect(transcript[0]?.processId).toBe(row.processId);
     expect(wakes[0].prompt).not.toContain("task_await");
+    await second.watchers.reconcile(WS);
+    const { row: next } = await onlyRun(second.manager, row.processId);
+    await until(() => second.manager.pullMonitorWakeSignals(WS)[0]?.match, Boolean);
+    await second.watchers.persisted(WS);
+    await second.matches.reconcile(WS);
+    await second.watchers.reconcile(WS);
+    expect(transcript.map((r) => r.processId)).toEqual([row.processId, next.processId]);
     expect(await durableRows()).toEqual([]);
-    await until(
-      () => Promise.resolve(isAlive(proc!.pid)),
-      (alive) => !alive
-    );
-  });
+    await second.matches.dispose(WS);
+  }, 15_000);
 
   test("a capped watcher whose last wake is still owed still expires on time", async () => {
     await savedRow(
@@ -795,7 +861,7 @@ describe("durable watcher runs", () => {
     expect(await running()).toEqual([row.processId]);
   });
 
-  test("stopping a watcher withdraws the wake its replaced run still owes", async () => {
+  test("an owed match blocks rollover until delivered and Stop withdraws it", async () => {
     await savedRow(spec({ script: "echo FAIL; exit 3" }));
     const { manager, watchers } = startXum();
     await watchers.reconcile(WS);
@@ -804,7 +870,7 @@ describe("durable watcher runs", () => {
     await watchers.reconcile(WS);
     now += 30_000;
     await watchers.reconcile(WS);
-    await onlyRun(manager, replaced.processId);
+    expect((await durableRows()).map((row) => row.processId)).toEqual([replaced.processId]);
     expect(manager.peekProcess(replaced.processId)?.monitor?.retainedMatches).not.toEqual([]);
 
     expect(await watchers.stop(WS, "ci")).toBe(true);

@@ -61,7 +61,7 @@ struct Composer: View {
     var proActive = false
     /// A deliberate thinking tap (picker slider or segments) marks the chat's thinking pick;
     /// the clamp a model row applies is not a pick (issue #8502 item 4).
-    var onPickThinking: (() -> Void)? = nil
+    var onPickThinking: ((ThinkingLevel) -> Void)? = nil
 
     @Environment(AppModel.self) private var app
     @Environment(\.horizontalSizeClass) private var sizeClass

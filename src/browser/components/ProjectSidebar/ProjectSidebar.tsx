@@ -315,7 +315,10 @@ function getWorkspaceAttentionSignal(
     const sidebarState = workspaceStore.getWorkspaceSidebarState(workspaceId);
     return {
       isWorking: isWorkspaceSidebarStateWorking(sidebarState),
-      hasActiveBashMonitor: sidebarState.activeBashMonitorCount > 0,
+      // A bash-only child's own job wakes it on exit as an armed monitor would, so either keeps a
+      // child that reported listed as delegated work.
+      hasActiveBashMonitor:
+        sidebarState.activeBashMonitorCount > 0 || sidebarState.activeBashExitWakeCount > 0,
       awaitingUserQuestion: sidebarState.awaitingUserQuestion,
       activeWorkflowRunIdsKey: (sidebarState.activeWorkflowRunIds ?? []).join("\u0000"),
       hasSystemError: sidebarState.lastAbortReason?.reason === "system",

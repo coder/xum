@@ -223,12 +223,7 @@ struct ActivityPanel: View {
             }
         case .watchers:
             list(meta: Watchers.panelMeta) {
-                WatcherRows(watchers: state.watchers, stopping: lineStore.stoppingWatchers,
-                            onStop: { name in Task { await lineStore.stopWatcher(name) } })
-                if let error = lineStore.watcherError {
-                    Text(error).textStyle(.caption).foregroundStyle(XumColor.destructive)
-                        .onTapGesture { lineStore.dismissWatcherError() }
-                }
+                WatcherRows(lineStore: lineStore)
             }
         case .instructions: InstructionsEditor(lineStore: lineStore)
         }
@@ -321,6 +316,7 @@ private struct StatusIcon: View {
         case .interrupted: glyph("slash.circle", XumColor.contentSecondary)
         case .failed: glyph("xmark.circle", XumColor.destructive)
         case .monitoring: glyph("dot.radiowaves.left.and.right", XumColor.contentPrimary)
+        case .waiting: glyph("hourglass", XumColor.backgrounded)
         }
     }
 
@@ -379,29 +375,33 @@ private struct BashRows: View {
 }
 
 private struct WatcherRows: View {
-    let watchers: [Watcher]
-    let stopping: Set<String>
-    var onStop: (String) -> Void
+    let lineStore: ActivityLineStore
 
     var body: some View {
         TimelineView(.periodic(from: .now, by: 1)) { ctx in
             VStack(alignment: .leading, spacing: 6) {
-                ForEach(watchers) { row($0, now: ctx.date) }
+                ForEach(lineStore.watchers) { row($0, now: ctx.date) }
             }
         }
     }
 
     private func row(_ w: Watcher, now: Date) -> some View {
-        let busy = stopping.contains(w.name)
+        let busy = lineStore.stoppingWatchers.contains(w.name)
+        func stop() { Task { await lineStore.stopWatcher(w.name) } }
         let badge = w.badge
         return HStack(spacing: 10) {
             VStack(alignment: .leading, spacing: 2) {
                 Text(w.name).textStyle(.callout).foregroundStyle(XumColor.contentPrimary).fixedSize(horizontal: false, vertical: true)
                 Text(w.detail(now: now)).textStyle(.meta).monospacedDigit().foregroundStyle(XumColor.contentSecondary).fixedSize(horizontal: false, vertical: true)
+                if let error = lineStore.watcherErrors[w.name] {
+                    Text(error).textStyle(.caption).foregroundStyle(XumColor.destructive)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .onTapGesture { lineStore.dismissWatcherError(w.name) }
+                }
             }
             Spacer(minLength: 4)
             Text(badge.label).textStyle(.meta).foregroundStyle(color(badge))
-            Button { onStop(w.name) } label: {
+            Button(action: stop) {
                 if busy { ProgressView().controlSize(.small) } else { Image(systemName: "xmark") }
             }
             .composerRoundButton()
@@ -415,7 +415,7 @@ private struct WatcherRows: View {
         .focusable()
         .onKeyPress(keys: [.delete, .deleteForward]) { _ in
             guard !busy else { return .ignored }
-            onStop(w.name)
+            stop()
             return .handled
         }
     }
@@ -423,7 +423,7 @@ private struct WatcherRows: View {
     private func color(_ badge: WatcherBadge) -> Color {
         switch badge {
         case .waiting: XumColor.contentSecondary
-        case .backoff: XumColor.warning
+        case .backoff, .stopping: XumColor.warning
         case .running: XumColor.success
         }
     }

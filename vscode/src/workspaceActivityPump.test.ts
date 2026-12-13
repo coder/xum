@@ -131,7 +131,12 @@ describe("pumpWorkspaceActivity", () => {
     const pump = startPump(fake, { workspaceIds: ["ws-1", "ws-child"] });
     await pump.done;
 
-    const idle = { activeBashMonitorCount: 0, streaming: false, activeWorkflowRunIds: [] };
+    const idle = {
+      activeBashMonitorCount: 0,
+      activeBashExitWakeCount: 0,
+      streaming: false,
+      activeWorkflowRunIds: [],
+    };
     const selected = { ...idle, activeBashMonitorCount: 1 };
     expect(pump.maps).toEqual([
       { "ws-1": selected, "ws-child": { ...idle, streaming: true, activeWorkflowRunIds: ["run-1"] } },

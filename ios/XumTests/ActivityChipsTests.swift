@@ -177,6 +177,15 @@ struct WatcherTests {
         #expect(watcher("a").badge == .waiting)
     }
 
+    @Test func pendingCleanupOutranksALiveRunAndItsOldSchedule() {
+        let live = watcher("ci", ["running": true, "stopping": true])
+        let exited = watcher("ci", ["stopping": true, "failures": 1, "nextRunAt": "2026-12-09T10:10:00Z"])
+        #expect(live.badge == .stopping)
+        #expect(exited.badge == .stopping)
+        let now = Date(timeIntervalSince1970: 1_000_000)
+        #expect(exited.detail(now: now) == live.detail(now: now))
+    }
+
     @Test func theDetailShowsTheNextRunOnlyBetweenRuns() {
         let now = Date(timeIntervalSince1970: 1_000_000)
         let iso = { (s: Double) in JSONValue.string(ISO8601DateFormatter.xum.string(from: now.addingTimeInterval(s))) }
@@ -264,11 +273,15 @@ struct ActivityLineStoreTests {
         let calls = Calls()
         calls.fail = ["workspace/watchers/stop"]
         let s = store(calls)
-        s.applyWatchers(["watchers": [["name": "ci"]]])
+        s.applyWatchers(["watchers": [["name": "ci", "running": true, "stopping": true]]])
         await s.stopWatcher("ci")
         #expect(s.stoppingWatchers.isEmpty)
-        #expect(s.watcherError?.contains("nope") == true)
+        #expect(s.watcherErrors["ci"]?.contains("nope") == true)
         #expect(s.lastError == nil)
+        calls.fail = []
+        await s.stopWatcher("ci")
+        #expect(calls.made.count == 2)
+        #expect(s.watcherErrors.isEmpty)
     }
 
     @Test func aRefusedTerminateLetsTheRowTryAgain() async {

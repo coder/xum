@@ -1854,6 +1854,22 @@ reviews: [JSONValue] = [], model: String, agentId: String, thinking: ThinkingLev
         }
     }
 
+    /// A thinking change while a turn runs nudges that turn's next step (web
+    /// requestActiveTurnThinkingLevel, best effort): a failure must not surface and must not
+    /// discard the next-send pick, and accepted:false (idle) is fine — the pick still covers it.
+    /// A slider drag fires one nudge per step; each awaits the previous one so the server sees
+    /// them in pick order (unstructured Tasks would race and an earlier level could win).
+    private var thinkingNudgeTask: Task<Void, Never>?
+
+    func requestActiveTurnThinkingLevel(_ level: ThinkingLevel) {
+        let previous = thinkingNudgeTask
+        thinkingNudgeTask = Task { [workspaceId, call] in
+            await previous?.value
+            _ = try? await call("workspace/setActiveTurnThinkingLevel",
+                                ["workspaceId": .string(workspaceId), "thinkingLevel": .string(level.rawValue)])
+        }
+    }
+
     /// /compact: sent straight to `workspace.sendMessage` (no draft send), as executeCompaction does.
     func compact(maxOutputTokens: Int?, model: String?, continueMessage: String?, typed: String,
                  attachments: [DraftAttachment], options base: [String: JSONValue], dispatch: QueuedMessage.DispatchMode = .toolEnd,

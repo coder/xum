@@ -164,8 +164,6 @@ struct AgentDefaultsDetailView: View {
                         await save(AgentDefaults.setCacheTTL(defaults, agentId, v))
                     }
                 }
-            } footer: {
-                if let error = s.saveError { SettingsFooter(error).foregroundStyle(XumColor.destructive) }
             }
         }
         .listStyle(.insetGrouped)
@@ -173,6 +171,7 @@ struct AgentDefaultsDetailView: View {
         .background(XumColor.surfacePrimary.ignoresSafeArea())
         .navigationTitle(agent?.name ?? agentId)
         .navigationBarTitleDisplayMode(.inline)
+        .saveErrorAlert(s)
     }
 
     /// ThinkingSelector's Fast gate, nil hiding Speed, else whether Ultrafast is offered. A
@@ -251,7 +250,7 @@ struct SubagentDefaultsView: View {
                     await save(AgentDefaults.setSubagent(defaults, "exec", field: "cacheTtl", v))
                 }
             } footer: {
-                SettingsFooter(s.saveError ?? "Inherit follows the calling chat's Exec settings.")
+                SettingsFooter("Inherit follows the calling chat's Exec settings.")
             }
         }
         .listStyle(.insetGrouped)
@@ -259,6 +258,7 @@ struct SubagentDefaultsView: View {
         .background(XumColor.surfacePrimary.ignoresSafeArea())
         .navigationTitle("Exec sub-agents")
         .navigationBarTitleDisplayMode(.inline)
+        .saveErrorAlert(s)
     }
 
     private func save(_ next: JSONValue) async {

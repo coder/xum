@@ -16,6 +16,7 @@ function harness(options: { removing?: boolean } = {}) {
   const registry = {
     upsert: mock((_payload: MonitorArmedPayload) => Promise.resolve()),
     remove: mock(() => Promise.resolve()),
+    updateDurable: mock(() => Promise.resolve()),
     recordTerminal: mock(() => Promise.resolve()),
     recordLost: mock((..._args: unknown[]) => Promise.resolve()),
   };

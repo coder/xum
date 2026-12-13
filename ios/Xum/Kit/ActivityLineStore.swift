@@ -20,7 +20,7 @@ final class ActivityLineStore {
     private(set) var watchers: [Watcher] = []
     /// Watchers whose stop is in flight or not yet reflected in the list.
     private(set) var stoppingWatchers: Set<String> = []
-    private(set) var watcherError: String?
+    private(set) var watcherErrors: [String: String] = [:]
 
     @ObservationIgnored private let call: Call
     @ObservationIgnored private let subscribe: Subscribe
@@ -82,22 +82,25 @@ final class ActivityLineStore {
     func applyWatchers(_ ev: JSONValue) {
         guard let list = ev["watchers"]?.array else { return }
         watchers = list.compactMap(Watcher.init(json:))
-        stoppingWatchers.formIntersection(watchers.map(\.name))
+        let names = Set(watchers.map(\.name))
+        stoppingWatchers.formIntersection(names)
+        watcherErrors = watcherErrors.filter { names.contains($0.key) }
     }
 
     /// No confirmation, as on the web. The row stays dimmed until the list drops it, so it does
     /// not flash back between the reply and the next list.
     func stopWatcher(_ name: String) async {
         guard watchers.contains(where: { $0.name == name }), stoppingWatchers.insert(name).inserted else { return }
+        watcherErrors[name] = nil
         do {
-            try await call("workspace/watchers/stop", ["workspaceId": .string(workspaceId), "name": .string(name)])
+            _ = try await call("workspace/watchers/stop", ["workspaceId": .string(workspaceId), "name": .string(name)])
         } catch {
-            stoppingWatchers.remove(name)
-            watcherError = "Could not stop the watcher: \(error.localizedDescription)"
+            guard stoppingWatchers.remove(name) != nil else { return }
+            watcherErrors[name] = "Stop failed: \(error.localizedDescription)"
         }
     }
 
-    func dismissWatcherError() { watcherError = nil }
+    func dismissWatcherError(_ name: String) { watcherErrors[name] = nil }
 
     /// One `getOutput` read after what `buffer` holds.
     func readOutput(_ processId: String, after buffer: BashOutputBuffer) async throws -> JSONValue {

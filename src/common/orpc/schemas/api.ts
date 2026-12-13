@@ -364,6 +364,7 @@ export const WatcherListItemSchema = z.object({
   processId: z.string(),
   createdAt: z.string(),
   running: z.boolean(),
+  stopping: z.boolean().optional(),
   /** Runs in a row that exited on their own; above zero the watcher backs off. */
   failures: z.number(),
   nextRunAt: z.string().optional(),

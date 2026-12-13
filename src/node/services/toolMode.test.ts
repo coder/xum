@@ -102,19 +102,12 @@ describe("bashOnlyAgentTraits", () => {
 });
 
 describe("bashOnlyModelTools", () => {
-  const provider = {
-    type: "provider",
-    id: "anthropic.web_search_20250305",
-    args: {},
-  } as unknown as Tool;
-
-  it("keeps bash, attach_file, provider tools, computer and required tools; leaves the rest to the bridge", () => {
+  it("keeps bash, attach_file, computer and required tools; leaves the rest to the bridge", () => {
     const tools: Record<string, Tool> = {
       bash: local("bash"),
       attach_file: local("attach"),
       file_read: local("read"),
       task: local("task"),
-      web_search: provider,
       computer: local("computer"),
       propose_name: local("name"),
     };
@@ -123,7 +116,6 @@ describe("bashOnlyModelTools", () => {
       "bash",
       "computer",
       "propose_name",
-      "web_search",
     ]);
   });
 });

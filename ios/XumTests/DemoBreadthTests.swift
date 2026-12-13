@@ -232,7 +232,7 @@ struct DemoBreadthTests {
         let name = try #require(line.watchers.first?.name)
         await line.stopWatcher(name)
         await demoWait { !line.watchers.contains { $0.name == name } }
-        #expect(line.watchers.count == 2 && line.stoppingWatchers.isEmpty && line.watcherError == nil)
+        #expect(line.watchers.count == 2 && line.stoppingWatchers.isEmpty && line.watcherErrors.isEmpty)
         await line.stopWatcher(line.watchers[0].name)
         await demoWait { line.watchers.count == 1 }
         #expect(await refused(client, "workspace/watchers/stop", ["workspaceId": .string(workspaceId), "name": .string(name)]) == "No watcher named \"\(name)\"")
@@ -326,7 +326,7 @@ struct DemoBreadthTests {
         let projects = try await client.call("projects/list")
         let harbor = try #require(projects.array?.first { $0[0]?.string == project }?[1])
         #expect(harbor["customInstructions"]?.string == "Prefer small commits." && harbor["trusted"]?.bool == false)
-        #expect(harbor["workspaces"]?.array?.count == 2)
+        #expect(harbor["workspaces"]?.array?.count == 3)
         #expect(await refused(client, "workspace/create", ["projectPath": .string(project), "runtimeConfig": ["type": "local"]])?.hasPrefix("This project must be trusted") == true)
 
         #expect(try await perform(SandboxCalls.allowedHosts(["example.com"]))["global"]?["allowedHosts"] == ["example.com"])

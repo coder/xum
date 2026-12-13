@@ -2,6 +2,7 @@ import { ORPCError } from "@orpc/server";
 import type { z } from "zod";
 import type * as schemas from "@/common/orpc/schemas";
 import type { ORPCContext } from "@/node/orpc/context";
+import { getErrorMessage } from "@/common/utils/errors";
 import { EXPERIMENT_IDS } from "@/common/constants/experiments";
 import type { RuntimeConfig } from "@/common/types/runtime";
 import type { ProjectRef } from "@/common/types/workspace";
@@ -83,9 +84,13 @@ export async function stopWatcher(context: ORPCContext, workspaceId: string, nam
   if (context.config.findWorkspace(workspaceId) == null) {
     return { success: false as const, error: `Unknown workspace "${workspaceId}"` };
   }
-  return (await context.workspaceService.durableWatchers.stop(workspaceId, name))
-    ? { success: true as const, data: undefined }
-    : { success: false as const, error: `No watcher named "${name}"` };
+  try {
+    return (await context.workspaceService.durableWatchers.stop(workspaceId, name))
+      ? { success: true as const, data: undefined }
+      : { success: false as const, error: `No watcher named "${name}"` };
+  } catch (error) {
+    return { success: false as const, error: getErrorMessage(error) };
+  }
 }
 
 export async function getBackgroundBashOutput(

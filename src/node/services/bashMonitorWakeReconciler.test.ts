@@ -123,6 +123,7 @@ describe("BashMonitorWakeReconciler", () => {
               : row.processId !== processId || row.createdAt !== createdAt
           );
         },
+        updateDurable: () => Promise.resolve(),
         recordTerminal: () => undefined,
       },
       deliveredWakes: () => Promise.resolve(transcript),
@@ -360,6 +361,7 @@ describe("BashMonitorWakeReconciler", () => {
       registry: {
         listAll: () => Promise.resolve(rows),
         remove: () => undefined,
+        updateDurable: () => Promise.resolve(),
         recordTerminal: () => undefined,
       },
       deliveredWakes: () => Promise.resolve(transcript),
@@ -410,6 +412,7 @@ describe("BashMonitorWakeReconciler", () => {
       registry: {
         listAll: () => Promise.resolve(rows),
         remove: () => undefined,
+        updateDurable: () => Promise.resolve(),
         recordTerminal: () => undefined,
       },
       deliveredWakes: () => Promise.resolve(transcript),
@@ -742,6 +745,7 @@ describe("BashMonitorWakeReconciler", () => {
       registry: {
         listAll: () => Promise.resolve(rows),
         remove: () => undefined,
+        updateDurable: () => Promise.resolve(),
         recordTerminal: () => undefined,
       },
       deliveredWakes: () => {
@@ -809,6 +813,7 @@ describe("BashMonitorWakeReconciler", () => {
       registry: {
         listAll: () => Promise.resolve(rows),
         remove: () => undefined,
+        updateDurable: () => Promise.resolve(),
         recordTerminal: () => undefined,
       },
       deliveredWakes: () => {
@@ -916,6 +921,7 @@ describe("BashMonitorWakeReconciler", () => {
         remove: (_ownerWorkspaceId, processId) => {
           rows = rows.filter((row) => row.processId !== processId);
         },
+        updateDurable: () => Promise.resolve(),
         recordTerminal: () => undefined,
       },
       deliveredWakes: () => Promise.resolve(transcript),
@@ -1002,6 +1008,7 @@ describe("BashMonitorWakeReconciler", () => {
       registry: {
         listAll: () => Promise.resolve(rows),
         remove: () => undefined,
+        updateDurable: () => Promise.resolve(),
         recordTerminal: () => undefined,
       },
       deliveredWakes: () => Promise.resolve(transcript),
@@ -1148,6 +1155,7 @@ describe("BashMonitorWakeReconciler", () => {
         remove: (_ownerWorkspaceId, processId) => {
           rows = rows.filter((row) => row.processId !== processId);
         },
+        updateDurable: () => Promise.resolve(),
         recordTerminal: () => undefined,
       },
       deliveredWakes: () => Promise.resolve(transcript),
@@ -1256,6 +1264,7 @@ describe("BashMonitorWakeReconciler", () => {
       registry: {
         listAll: () => Promise.resolve(rows),
         remove: () => undefined,
+        updateDurable: () => Promise.resolve(),
         recordTerminal: () => undefined,
       },
       deliveredWakes: () => Promise.resolve(transcript),
@@ -1427,6 +1436,7 @@ describe("BashMonitorWakeReconciler", () => {
       registry: {
         listAll: () => Promise.resolve([]),
         remove: () => undefined,
+        updateDurable: () => Promise.resolve(),
         recordTerminal: () => undefined,
       },
       deliveredWakes: () => Promise.resolve(transcript),

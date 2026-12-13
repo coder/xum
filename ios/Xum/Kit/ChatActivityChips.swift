@@ -112,7 +112,9 @@ struct SubAgentTray: Equatable {
     }
 
     func status(_ w: Workspace) -> SubAgentStatus {
-        SubAgentStatus(w, monitoring: (activity[w.id]?.activeBashMonitorCount ?? 0) > 0)
+        let a = activity[w.id]
+        return SubAgentStatus(w, monitoring: (a?.activeBashMonitorCount ?? 0) > 0,
+                              waiting: (a?.activeBashExitWakeCount ?? 0) > 0 && a?.isLiveActive != true)
     }
 
     var activeCount: Int { subAgents.filter { isActive($0.workspace) }.count }
@@ -163,9 +165,10 @@ struct SubAgentTray: Equatable {
 
 /// getSubAgentStatusPresentation.
 enum SubAgentStatus: Equatable {
-    case queued, starting, running, finishing, completed, interrupted, failed, inactive, monitoring
+    case queued, starting, running, finishing, completed, interrupted, failed, inactive, monitoring, waiting
 
-    init(_ w: Workspace, monitoring: Bool) {
+    /// `waiting`: no live turn, and a bash-only job of the row's own wakes it when it exits.
+    init(_ w: Workspace, monitoring: Bool, waiting: Bool = false) {
         let settled: SubAgentStatus
         if let exec = w.raw["taskExecutionStatus"]?.string {
             switch exec {
@@ -180,7 +183,14 @@ enum SubAgentStatus: Equatable {
             settled = Self.fromTask(w)
         }
         // A settled row whose monitor is armed agrees with the active count.
-        self = monitoring && (settled == .completed || settled == .inactive) ? .monitoring : settled
+        let isSettled = settled == .completed || settled == .inactive
+        if monitoring && isSettled {
+            self = .monitoring
+        } else if waiting && (isSettled || settled == .running) {
+            self = .waiting
+        } else {
+            self = settled
+        }
     }
 
     private static func fromTask(_ w: Workspace) -> SubAgentStatus {
@@ -206,6 +216,7 @@ enum SubAgentStatus: Equatable {
         case .failed: "Failed"
         case .inactive: "Inactive"
         case .monitoring: "Monitoring"
+        case .waiting: "Waiting"
         }
     }
 
@@ -356,6 +367,7 @@ struct Watcher: Hashable, Identifiable, Sendable {
     /// What `workspace.watchers.stop` takes.
     var name: String
     var running: Bool
+    var stopping: Bool
     /// Failed runs in a row; above zero the watcher backs off.
     var failures: Int
     var nextRunAt: Date?
@@ -367,6 +379,7 @@ struct Watcher: Hashable, Identifiable, Sendable {
         guard let name = json["name"]?.string else { return nil }
         self.name = name
         running = json["running"]?.bool ?? false
+        stopping = json["stopping"]?.bool ?? false
         failures = Int(json["failures"]?.double ?? 0)
         nextRunAt = Self.date(json["nextRunAt"])
         expiresAt = Self.date(json["expiresAt"])
@@ -377,12 +390,14 @@ struct Watcher: Hashable, Identifiable, Sendable {
     }
 
     var badge: WatcherBadge {
+        if stopping { return .stopping }
         if running { return .running }
         return failures > 0 ? .backoff : .waiting
     }
 
     /// formatWatcherDetail: "next run in 4m · failed 2 times · expires in 6h".
     func detail(now: Date) -> String {
+        if stopping { return "Cleanup pending" }
         func until(_ date: Date) -> String { Watchers.until(ms: max(0, date.timeIntervalSince(now) * 1000)) }
         var parts: [String] = []
         if let nextRunAt, !running {
@@ -396,12 +411,13 @@ struct Watcher: Hashable, Identifiable, Sendable {
 
 /// watcherBadge: a live run wins over past failures; Backoff is a watcher waiting to retry.
 enum WatcherBadge: Equatable, Sendable {
-    case backoff, running, waiting
+    case backoff, running, stopping, waiting
 
     var label: String {
         switch self {
         case .backoff: "Backoff"
         case .running: "Running"
+        case .stopping: "Stopping"
         case .waiting: "Waiting"
         }
     }

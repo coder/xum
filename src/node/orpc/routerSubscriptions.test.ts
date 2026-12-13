@@ -314,6 +314,14 @@ test("the watchers subscription sends the list on connect and after each change,
     expect(await nextNames()).toEqual(["dev"]);
     expect((await stopWatcher(context, "ws", "ci")).success).toBe(false);
     expect((await stopWatcher(context, "../ws", "dev")).success).toBe(false);
+    await registry.updateDurable("ws", "dev", "2026-12-01T00:00:00.000Z", () => ({
+      outputDir: sessionsDir,
+    }));
+    expect((await stopWatcher(context, "ws", "dev")).success).toBe(false);
+    const pending = await iterator.next();
+    expect(pending.done ? null : pending.value.watchers).toMatchObject([
+      { name: "dev", stopping: true },
+    ]);
   } finally {
     controller.abort();
     await iterator.return(undefined);

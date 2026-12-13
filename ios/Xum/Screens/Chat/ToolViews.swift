@@ -298,7 +298,8 @@ struct ToolGroupCard: View {
     }
 }
 
-/// One row of a steps card, plus the live output block of a running bash call.
+/// One row of a steps card. A running bash call's live output lives in the step detail
+/// sheet (ToolDetailSheet.outputText), like the web.
 struct ToolRow: View {
     let tool: ToolCall
     var bashSummaryMode: BashSummaryMode = .intentCommand
@@ -311,9 +312,6 @@ struct ToolRow: View {
                 .accessibilityElement(children: .ignore)
                 .accessibilityLabel(ToolMeta.accessibilityLabel(tool, bashSummaryMode: bashSummaryMode))
                 .accessibilityHint("Opens the step")
-            if tool.name == "bash", tool.state == .running, !tool.liveOutput.isEmpty {
-                LiveOutput(text: tool.liveOutput).padding(.bottom, 6)
-            }
             // Attachments ride the result (attach_file, code_execution's carrier, screenshot
             // and MCP image tools): the web shows their previews inline, not only in the detail.
             // Cards are computed once when the output arrives (ToolCall.attachmentCards).
@@ -401,37 +399,6 @@ struct ToolRow: View {
         case .none:
             EmptyView()
         }
-    }
-}
-
-/// Last lines of a running bash call; RUNS lines in warn, PASS lines in ok.
-struct LiveOutput: View {
-    let text: String
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            ForEach(Array(lines.enumerated()), id: \.offset) { _, line in
-                Text(line)
-                    .textStyle(.codeBlock)
-                    .foregroundStyle(color(for: line))
-                    .lineLimit(1)
-                    .frame(height: 18)
-            }
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(9)
-        .background(XumColor.surfacePrimary, in: RoundedRectangle(cornerRadius: XumMetrics.codeRadius, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: XumMetrics.codeRadius, style: .continuous).strokeBorder(XumColor.border))
-    }
-
-    private var lines: [String] {
-        Array(text.split(separator: "\n", omittingEmptySubsequences: true).suffix(6).map(String.init))
-    }
-
-    private func color(for line: String) -> Color {
-        if line.contains("RUNS") { return XumColor.warning }
-        if line.contains("PASS") { return XumColor.success }
-        return XumColor.contentSecondary
     }
 }
 
