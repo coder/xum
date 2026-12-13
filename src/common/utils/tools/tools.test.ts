@@ -26,6 +26,8 @@ import {
 import { nodeSessionLocks } from "@/node/services/sessionLocks/nodeSessionLocks";
 import { registerCodexPluginHooks } from "@/node/services/agentPlugins/codexHookRunner";
 import { eventSpine } from "@/node/services/events/eventSpine";
+import { splitBashOnlyTools } from "@/node/services/toolMode";
+import { bridgedToolNames } from "@/node/services/xumToolBridge/bridgedTools";
 import {
   BASH_ONLY_BASH_DESCRIPTION,
   BASH_ONLY_NO_WAKE_BASH_DESCRIPTION,
@@ -1167,6 +1169,44 @@ describe("getToolsForModel", () => {
           });
         }
       });
+    });
+  });
+
+  // A bash-only model calls bash and attach_file alone. A provider-native web tool would ride every
+  // request's prompt prefix, so bash-only builds none and fetches pages through `xum tool web_fetch`.
+  describe("provider web tools by tool mode", () => {
+    const providerToolNames = (tools: Record<string, Tool>) =>
+      Object.keys(tools).filter((name) => tools[name].type === "provider");
+    const toolsFor = (model: string, bashVariant: "flat" | "bashOnly") =>
+      getToolsForModel(
+        model,
+        {
+          sessionLocks: nodeSessionLocks,
+          cwd: process.cwd(),
+          runtime: new LocalRuntime(process.cwd()),
+          runtimeTempDir: "/tmp",
+          workspaceId: "ws-1",
+          bashVariant,
+        },
+        "ws-1",
+        createInitStateManager()
+      );
+
+    test.each([
+      { model: "anthropic:claude-sonnet-5-5", native: ["web_fetch", "web_search"] },
+      { model: "openai:gpt-5.2", native: ["web_search"] },
+      { model: "xai:grok-4.5", native: ["web_search", "x_search"] },
+    ])("$model: flat keeps $native, bash-only builds none", async ({ model, native }) => {
+      expect(providerToolNames(await toolsFor(model, "flat"))).toEqual(native);
+
+      const bashOnly = await toolsFor(model, "bashOnly");
+      expect(providerToolNames(bashOnly)).toEqual([]);
+      const { modelTools } = splitBashOnlyTools("bashOnly", bashOnly, {
+        switchableAgents: undefined,
+        effectiveToolPolicy: undefined,
+      });
+      expect(Object.keys(modelTools)).toEqual(["attach_file", "bash"]);
+      expect(bridgedToolNames(bashOnly)).toContain("web_fetch");
     });
   });
 
