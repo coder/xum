@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { existsSync, type Dirent, type Stats } from "node:fs";
 import { execFile } from "node:child_process";
 import * as fsPromises from "node:fs/promises";
@@ -1248,17 +1249,6 @@ function formatPollingNote(
   );
 }
 
-function processIdWithSuffix(baseId: string, suffix: number): string {
-  return suffix === 0 ? baseId : `${baseId} (${suffix})`;
-}
-
-/** The suffix generateUniqueProcessId gave `processId` for `baseId`; Infinity when not one of its IDs. */
-export function processIdSuffix(processId: string, baseId: string): number {
-  if (processId === baseId) return 0;
-  const match = /^ \((\d+)\)$/.exec(processId.slice(baseId.length));
-  return processId.startsWith(baseId) && match != null ? Number(match[1]) : Infinity;
-}
-
 export class BackgroundProcessManager extends EventEmitter<BackgroundProcessManagerEvents> {
   // NOTE: This map is in-memory only. Background processes use nohup/setsid so they
   // could survive app restarts, but we kill all tracked processes on shutdown via
@@ -1274,10 +1264,6 @@ export class BackgroundProcessManager extends EventEmitter<BackgroundProcessMana
   // still writes — blinding the crash-orphan archive gates. Reserved synchronously when a
   // candidate is chosen; released when the spawn registers or fails.
   private readonly reservedProcessIds = new Set<string>();
-  /**
-   * Per base name, the lowest suffix a new ID may take (reserveIdsBelow). One entry per name.
-   */
-  private readonly idFloors = new Map<string, number>();
   /**
    * Commands on their way into `processes`, by workspace: foreground commands mid-migration
    * (#4805), which have left foreground tracking but register only once migrateToBackground's
@@ -2418,27 +2404,17 @@ export class BackgroundProcessManager extends EventEmitter<BackgroundProcessMana
       "BackgroundProcessManager.generateUniqueProcessId requires a non-empty baseId"
     );
 
-    let suffix = this.idFloors.get(baseId) ?? 0;
-    while (this.idInUse(processIdWithSuffix(baseId, suffix))) suffix++;
-    return processIdWithSuffix(baseId, suffix);
-  }
-
-  /**
-   * IDs of `baseId` with a lower suffix are never handed out again. A durable watcher's runs
-   * use it: IDs start over with each Xum process, and a wake from before a restart must not
-   * name a newer run.
-   */
-  reserveIdsBelow(baseId: string, floor: number): void {
-    this.idFloors.set(baseId, Math.max(this.idFloors.get(baseId) ?? 0, floor));
-  }
-
-  /** Taken by a tracked or reserved process, or below its name's floor. */
-  private idInUse(processId: string): boolean {
-    if (this.processes.has(processId) || this.reservedProcessIds.has(processId)) return true;
-    for (const [baseId, floor] of this.idFloors) {
-      if (processIdSuffix(processId, baseId) < floor) return true;
+    let processId = baseId;
+    let suffix = 1;
+    while (this.idInUse(processId)) {
+      processId = `${baseId} (${suffix})`;
+      suffix++;
     }
-    return false;
+    return processId;
+  }
+
+  private idInUse(processId: string): boolean {
+    return this.processes.has(processId) || this.reservedProcessIds.has(processId);
   }
 
   /**
@@ -2569,7 +2545,10 @@ export class BackgroundProcessManager extends EventEmitter<BackgroundProcessMana
     using admission = this.admitSpawn(workspaceId);
     if (admission === null) return { success: false, error: SPAWN_REFUSED_WHILE_SEALED_ERROR };
 
-    let processId = this.generateUniqueProcessId(config.displayName);
+    // Watcher wakes put the run ID in a user-role prompt. Never derive it from agent-written text.
+    const watcher = config.monitor?.durable != null;
+    const baseId = watcher ? randomUUID() : config.displayName;
+    let processId = this.generateUniqueProcessId(baseId);
     // Reserved synchronously in the same tick each candidate is chosen (see
     // reservedProcessIds): the awaits below would otherwise let a concurrent same-name spawn
     // allocate the same directory. Released when this spawn registers or returns — the
@@ -2622,7 +2601,7 @@ export class BackgroundProcessManager extends EventEmitter<BackgroundProcessMana
         ) {
           this.reservedProcessIds.delete(processId);
           do {
-            processId = `${config.displayName} (${suffix})`;
+            processId = `${baseId} (${suffix})`;
             suffix++;
           } while (this.idInUse(processId));
           this.reservedProcessIds.add(processId);
@@ -2645,7 +2624,7 @@ export class BackgroundProcessManager extends EventEmitter<BackgroundProcessMana
         while (candidates.length < RUNTIME_SPAWN_NAME_CLAIM_BATCH) {
           let candidate: string;
           do {
-            candidate = `${config.displayName} (${suffix})`;
+            candidate = `${baseId} (${suffix})`;
             suffix++;
           } while (this.idInUse(candidate));
           this.reservedProcessIds.add(candidate);
@@ -2669,7 +2648,7 @@ export class BackgroundProcessManager extends EventEmitter<BackgroundProcessMana
         }
         this.reservedProcessIds.delete(processId);
         do {
-          processId = `${config.displayName} (${suffix})`;
+          processId = `${baseId} (${suffix})`;
           suffix++;
         } while (this.idInUse(processId));
         this.reservedProcessIds.add(processId);
@@ -2700,7 +2679,7 @@ export class BackgroundProcessManager extends EventEmitter<BackgroundProcessMana
       sandbox: config.sandbox,
       sandboxReadPaths: config.sandboxReadPaths,
       unsetHostEnv: config.unsetHostEnv,
-      waitForProcessGroup: config.waitForProcessGroup,
+      waitForProcessGroup: watcher || config.waitForProcessGroup,
     });
 
     if (!result.success) {

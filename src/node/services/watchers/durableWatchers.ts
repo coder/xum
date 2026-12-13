@@ -1,7 +1,7 @@
 import { isWorkspaceArchived } from "@/common/utils/archive";
 import type { WatcherListItem } from "@/common/orpc/schemas/api";
 import type { MuxMessageMetadata } from "@/common/types/message";
-import { processGroupGone } from "@/node/utils/processGroup";
+import { checkProcessGroup, processGroupGone } from "@/node/utils/processGroup";
 import type {
   BackgroundProcess,
   BackgroundProcessManager,
@@ -28,7 +28,7 @@ const HEALTHY_RUN_MS = 10 * 60_000;
 const TICK_MS = 30_000;
 
 export const WATCHER_RESET_BOUNDARY_MESSAGE =
-  "Context reset before a durable watcher wake. The conversation before this point is hidden; the message below says which watcher woke you.";
+  "Context reset before a durable watcher wake. The conversation before this point is hidden.";
 
 export type WatcherLaunchResult = { ok: true } | { ok: false; error: string; refused?: boolean };
 
@@ -110,14 +110,14 @@ export function watcherWorkspaceState(
 
 /** Why an ended watcher ended, for its end wake. */
 function endedText(durable: DurableWatcherSpec): string {
-  const { name, failures, ended, spawned } = durable;
+  const { failures, ended, spawned } = durable;
   if (ended?.previousRunUnproven === true) {
     // The run leads its own process group, so its pid is also the group's ID.
     const group = spawned != null ? ` (process group ${spawned.pid})` : "";
-    return `Durable watcher \`${toWatcherTaskId(name)}\` ended: Xum could not prove its previous run${group} gone ${failures} times in a row, so it started no run beside it and no longer tries. Stop that process group if it still runs.`;
+    return `Durable watcher ended: Xum could not prove its previous run${group} gone ${failures} times in a row, so it started no run beside it and no longer tries. Stop that process group if it still runs.`;
   }
   const exit = ended?.exitCode != null ? ` (last exit code ${ended.exitCode})` : "";
-  return `Durable watcher \`${toWatcherTaskId(name)}\` ended: its script stopped ${failures} times in a row${exit}, so Xum no longer restarts it.`;
+  return `Durable watcher ended: its script stopped ${failures} times in a row${exit}, so Xum no longer restarts it.`;
 }
 
 /** The end wake's ID in the chat history: a row ends once, so its createdAt names its end. */
@@ -386,7 +386,7 @@ export class DurableWatchers {
     const proc = await this.currentRun(record);
     const { durable } = record;
     if (this.waitingForMatch(proc, durable)) {
-      if (proc == null) await this.killCrashOrphan(record);
+      if (proc == null) await this.ensureRunGone(record);
       return;
     }
     if (durable.ended?.maxEvents) {
@@ -404,32 +404,28 @@ export class DurableWatchers {
 
   private async startNextRun(
     record: DurableRecord,
-    proc: { status: string; exitCode?: number } | null,
+    proc: BackgroundProcess | null,
     now: number
   ): Promise<void> {
     const { durable } = record;
     if (durable.nextRunAt != null) {
       const dueAt = Date.parse(durable.nextRunAt);
-      if (dueAt <= now) await this.respawnAlone(record, proc);
+      if (dueAt <= now) await this.respawnAlone(record);
       else this.scheduleDue(record.ownerWorkspaceId, dueAt);
       return;
     }
     if (proc == null || proc.status === "killed") {
       // Gone with a Xum restart or stopped by Xum (cleanup, archive): not the script's failure.
-      await this.respawnAlone(record, proc);
+      await this.respawnAlone(record);
       return;
     }
-    const healthy = now - Date.parse(record.createdAt) >= HEALTHY_RUN_MS;
+    const healthy = proc.exitTime != null && proc.exitTime - proc.startTime >= HEALTHY_RUN_MS;
     await this.failed(record, healthy ? 1 : durable.failures + 1, proc.exitCode);
   }
 
-  /**
-   * Starts the next run unless the last one, gone with a Xum restart, may still live: a run Xum
-   * cannot prove gone counts as a failure, so the next pass tries the kill again after the backoff.
-   */
-  private async respawnAlone(record: DurableRecord, proc: unknown): Promise<void> {
+  private async respawnAlone(record: DurableRecord): Promise<void> {
     const { failures } = record.durable;
-    if (proc == null && !(await this.killCrashOrphan(record))) {
+    if (!(await this.ensureRunGone(record))) {
       await this.failed(record, failures + 1, undefined, true);
       return;
     }
@@ -629,7 +625,7 @@ export class DurableWatchers {
     else this.pendingWakes.delete(workspaceId);
   }
 
-  /** The row's process in this manager; process IDs start over after a restart. */
+  /** Legacy watcher IDs can repeat after restart; match the workspace and output path too. */
   private run(record: DurableRecord) {
     const proc = this.deps.processes.peekProcess(record.processId);
     if (proc?.workspaceId !== record.ownerWorkspaceId) return null;
@@ -642,9 +638,10 @@ export class DurableWatchers {
    * A run can survive a Xum restart; a sent kill signal does not prove its group is gone.
    * Legacy rows may lack both outputDir and spawned, but partial metadata cannot verify an orphan.
    */
-  private async killCrashOrphan(record: DurableRecord): Promise<boolean> {
+  private async ensureRunGone(record: DurableRecord): Promise<boolean> {
     const { outputDir, spawned } = record.durable;
-    if (this.run(record) != null) return true;
+    const tracked = this.run(record);
+    if (tracked != null) return !(await checkProcessGroup(tracked.pid)?.hasLiveProcess());
     if (outputDir == null || spawned == null) return outputDir == null && spawned == null;
     const result = await this.deps.processes.killOrphanRecord(record.processId, outputDir, spawned);
     return result === "settled" || (result === "killed" && processGroupGone(spawned.pid));
@@ -680,7 +677,7 @@ export class DurableWatchers {
         monitorDisposition: "discard",
       });
       if (!result.success || !processGroupGone(tracked.pid)) return false;
-    } else if (!(await this.killCrashOrphan(record))) return false;
+    } else if (!(await this.ensureRunGone(record))) return false;
     await this.deps.registry.remove(ownerWorkspaceId, processId, createdAt);
     return true;
   }
