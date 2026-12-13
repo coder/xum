@@ -103,6 +103,7 @@ import {
   promptToolName,
   type InstructionHost,
   type BuiltSystemMessage,
+  type CommonXumTool,
   type MemorySetting,
   type PromptToolMode,
 } from "./systemMessage";
@@ -1118,6 +1119,8 @@ export interface BuildStreamSystemContextOptions {
   agentDefinitionCache?: AgentDefinitionRequestCache;
   /** Bash-only turns get the bash-only prompt; absent means flat. */
   toolMode?: PromptToolMode;
+  /** Bash-only: the common tools the bridge serves, whose commands the prompt shows. */
+  commonXumTools?: readonly CommonXumTool[];
 }
 
 /** Result of system context assembly. */
@@ -1628,6 +1631,7 @@ export async function buildStreamSystemContext(
       statusPageAgent: opts.statusPageAgent,
       memory,
       toolMode,
+      commonXumTools: opts.commonXumTools,
     }
   );
   const systemMessage = built.systemMessage;

@@ -4,7 +4,7 @@ import UIKit
 /// Every workspace action, defined once: swipe actions, the row context menu, the chat "..."
 /// menu and workspace info draw their labels, symbols, order and roles from here.
 enum WorkspaceAction: Hashable {
-    case togglePinned, rename, generateTitle, configureMCP, configureHeartbeat, configureGoal, fork, markUnread, markRead, copyName, archive, delete
+    case togglePinned, rename, generateTitle, configureMCP, configureHeartbeat, configureGoal, fork, stopRuntime, markUnread, markRead, copyName, archive, delete
 
     /// The web's row labels (WorkspaceActionsMenuContent.tsx ACTION_ROWS, UNPIN_ROW): one noun for
     /// every kind of workspace. Mark read, Copy workspace name and Delete workspace are the phone's
@@ -20,6 +20,8 @@ enum WorkspaceAction: Hashable {
         // so the menu points at it like the web's always-visible sidebar tab does.
         case .configureGoal: "Configure goal"
         case .fork: "Fork workspace"
+        // The web's lifecycle group stops a running devcontainer before archive (workspaceActionItems.ts).
+        case .stopRuntime: "Stop container"
         case .markUnread: "Mark unread"
         // The web marks a chat read only by opening it; a swipe needs the inverse action too.
         case .markRead: "Mark read"
@@ -38,6 +40,8 @@ enum WorkspaceAction: Hashable {
         case .configureHeartbeat: "waveform.path.ecg"
         case .configureGoal: "target"
         case .fork: "arrow.triangle.branch"
+        // The web's Square icon (WorkspaceMenuBar.tsx).
+        case .stopRuntime: "square"
         case .markUnread: "envelope.badge"
         case .markRead: "envelope.open"
         case .copyName: "doc.on.doc"
@@ -56,25 +60,29 @@ enum WorkspaceAction: Hashable {
     /// repository, so no Fork; sub-agents cannot be pinned and never fire heartbeats. Empty groups
     /// are dropped. `configureGoal` joins the settings group on the chat surface only: Workspace
     /// info lives in the chat, and a child workspace's Goal section is the web's read-only
-    /// "No goal is set" note, so it has nothing to configure.
-    static func groups(_ w: Workspace, unread: Bool?, configureGoal: Bool = false) -> [[WorkspaceAction]] {
+    /// "No goal is set" note, so it has nothing to configure. `runtimeStatus` is the workspace's
+    /// last probed `getRuntimeStatuses` answer: a running devcontainer gets the web's Stop
+    /// container row before Archive (WorkspaceMenuBar.tsx isDevcontainerRuntime).
+    static func groups(_ w: Workspace, unread: Bool?, configureGoal: Bool = false, runtimeStatus: String? = nil) -> [[WorkspaceAction]] {
         [
             w.isPinnable ? [.togglePinned] : [],
             [.rename, .generateTitle],
             [.configureMCP] + (w.canConfigureHeartbeat ? [.configureHeartbeat] : [])
                 + (configureGoal && w.canConfigureGoal ? [.configureGoal] : []),
             (unread.map { $0 ? [.markRead] : [.markUnread] } ?? []) + [.copyName],
-            (w.isScratch ? [] : [.fork]) + [.archive, .delete],
+            (w.isScratch ? [] : [.fork])
+                + (w.runtime == .devcontainer && runtimeStatus == "running" ? [.stopRuntime] : [])
+                + [.archive, .delete],
         ].filter { !$0.isEmpty }
     }
 
     /// A side chat has none: the web shows it as a bare chat pane (SideChatPanel), since its
     /// checkout and lifecycle belong to its main chat and Fork would turn it into a workspace.
-    static func groups(_ w: Workspace, surface: Surface, unread: Bool = false) -> [[WorkspaceAction]] {
+    static func groups(_ w: Workspace, surface: Surface, unread: Bool = false, runtimeStatus: String? = nil) -> [[WorkspaceAction]] {
         if w.isSideChat { return [] }
         return switch surface {
-        case .list: groups(w, unread: unread)
-        case .chat: groups(w, unread: nil, configureGoal: true)
+        case .list: groups(w, unread: unread, runtimeStatus: runtimeStatus)
+        case .chat: groups(w, unread: nil, configureGoal: true, runtimeStatus: runtimeStatus)
         // Workspace info's More menu (docs/02 §10): copy, Fork, then Archive on its own.
         case .info: [[.copyName] + (w.isScratch ? [] : [.fork]), [.archive]]
         }
@@ -126,8 +134,24 @@ extension AppModel {
         case .togglePinned: run { try await list.setPinned(w.id, !w.isPinned) }
         case .generateTitle: run { try await list.regenerateTitle(w.id) }
         case .fork: run { try await self.forkAndOpen(w.id) }
+        case .stopRuntime: Task { await stopRuntime(w) }
         case .archive: Task { await requestArchive(w) }
         case .delete: workspaceDialog = .delete(w)
+        }
+    }
+
+    /// WorkspaceMenuBar.handleStopRuntime: no confirmation; the store clears the cached
+    /// "running" as soon as the stop succeeds (before its re-probe), so the menu hides Stop at
+    /// once, and a refusal reports the server's error.
+    func stopRuntime(_ w: Workspace) async {
+        guard let list else { return }
+        do {
+            guard let r = try await list.stopRuntime(w.id) else { return } // a stop is already in flight
+            if !r.success {
+                show(.notice(title: "Couldn't stop container", message: r.error ?? "Failed to stop container"), for: list)
+            }
+        } catch {
+            show(.notice(title: "Couldn't stop container", message: error.localizedDescription), for: list)
         }
     }
 
@@ -228,8 +252,9 @@ struct WorkspaceActionItems: View {
     }
 
     /// The menu for one surface: `.chat` for the open chat, `.list` with the row's unread state.
-    init(workspace: Workspace, surface: WorkspaceAction.Surface, unread: Bool = false) {
-        self.init(workspace: workspace, groups: WorkspaceAction.groups(workspace, surface: surface, unread: unread))
+    /// `runtimeStatus` gates the Stop container row (a running devcontainer only).
+    init(workspace: Workspace, surface: WorkspaceAction.Surface, unread: Bool = false, runtimeStatus: String? = nil) {
+        self.init(workspace: workspace, groups: WorkspaceAction.groups(workspace, surface: surface, unread: unread, runtimeStatus: runtimeStatus))
     }
 
     var body: some View {

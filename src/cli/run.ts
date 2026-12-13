@@ -33,6 +33,7 @@ import { AgentResourceLimitsService } from "../node/services/agentResourceLimits
 import { AgentSandboxService } from "../node/services/agentSandbox/agentSandboxService";
 import { sandboxApprovalManager } from "../node/services/agentSandbox/sandboxApprovalManager";
 import { createCoreServices } from "../node/services/coreServicesRoot";
+import { wirePromptCacheKeepWarm } from "../node/services/promptCacheKeepWarm/createPromptCacheKeepWarm";
 import { closeScopeBounded, disposeAppRuntime } from "../node/services/di/appRuntime";
 import {
   isCaughtUpMessage,
@@ -585,6 +586,8 @@ async function main(): Promise<number> {
     backgroundProcessManager,
     mcpServerManager,
     providerService,
+    sessionUsageService,
+    taskService,
     workspaceService,
     workspaceGoalService,
     idleDispatcher,
@@ -635,6 +638,17 @@ async function main(): Promise<number> {
     realProviderService
   );
   turnRequestBuilderBindings.coderOauthService = coderOauthService;
+  // Prompt-cache keep-warm, as the desktop layer wires it: a foreground command that outlasts
+  // the cache TTL would make the next request write the whole prefix again. A refresh's spend
+  // reaches this run's cost total as a session-usage-delta. A run has no heartbeats.
+  wirePromptCacheKeepWarm({
+    providerService,
+    workspaceService,
+    taskService,
+    backgroundProcessManager,
+    sessionUsageService,
+    turnRequestBuilderBindings,
+  });
 
   // The agent commands of this run start from this process, so it applies the limits that
   // Settings saved in the real config, as the server does.

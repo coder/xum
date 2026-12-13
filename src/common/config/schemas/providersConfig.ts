@@ -158,7 +158,7 @@ export const CoderProviderConfigSchema = BaseProviderConfigSchema.extend({
   additionalProviders: z.array(z.object({ name: z.string(), type: z.string() })).optional(),
   /**
    * User preference mapping a canonical provider (anthropic/openai/google) to
-   * the same-type gateway instance that serves its native models when routing
+   * the compatible gateway instance that serves its native models when routing
    * picks Coder (see resolveCoderCanonicalRouteInstance). Login, refresh, and
    * disconnect never touch it.
    */

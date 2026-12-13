@@ -3,7 +3,7 @@
 // a parent-owned continuation, and that turn's text reaches the parent as another report. The
 // parent did not ask for it, so the parent's copy must say it came late; otherwise the parent acts
 // on it as if it were the reply it was waiting for.
-import { afterEach, beforeEach, describe, expect, mock, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, mock, setSystemTime, test } from "bun:test";
 import assert from "node:assert";
 import * as path from "path";
 import { Ok } from "@/common/types/result";
@@ -45,6 +45,7 @@ beforeEach(async () => {
   rootDir = await createTaskServiceTestRoot();
 });
 afterEach(async () => {
+  setSystemTime();
   await removeTaskServiceTestRoot(rootDir);
 });
 
@@ -189,6 +190,54 @@ describe("TaskService late monitor-wake reports", () => {
     // The monitor's turns started after that reply, and the parent never asked for them.
     expect(reports[1]).toMatchObject({ status: "completed", lateAfter: finalReportedAt });
     expect(reports[2]).toMatchObject({ status: "completed", lateAfter: finalReportedAt });
+  });
+
+  // Each assignment's report stands for that assignment: once the child has answered the
+  // parent's new work, a wake after that answer is late after the answer, not after the first
+  // assignment's report (which can be hours older).
+  test("a monitor wake after the child answered new work is late after that answer", async () => {
+    const { config, historyService, taskService } = await setUp();
+
+    await endChildTurn(taskService, "child-final", FINAL_REPORT);
+    const finalReportedAt = reportedAtOfChild(config);
+    const sent = await taskService.sendMessageToDescendantAgentTask(
+      PARENT,
+      CHILD,
+      "Now watch build 43 too.",
+      "tool-end"
+    );
+    assert(sent.success, "the parent's new work must reawaken the child");
+    const handleId = findWorkspaceInConfig(config, CHILD)?.taskExecutionId;
+    assert(handleId != null, "the new work must start a continuation");
+    const record = await workspaceTurnSnapshot(taskService, PARENT, handleId);
+    assert(record != null, "the continuation's handle must exist");
+    // A clock step, so the answer cannot share the first report's millisecond.
+    setSystemTime(new Date(Date.parse(finalReportedAt) + 60_000));
+    await endChildTurn(taskService, "child-answer", "Watching build 43 as well.", {
+      handleId,
+      turnId: record.turnId,
+    });
+    const answered = await workspaceTurnSnapshot(taskService, PARENT, handleId);
+    expect(answered?.status).toBe("completed");
+    const answeredAt = answered?.updatedAt;
+    expect(answeredAt).not.toBe(finalReportedAt);
+
+    const continuation = await wakeChildFromItsMonitor(config, taskService);
+    await endChildTurn(taskService, "child-late", LATE_REPORT, continuation);
+    // A second wake still follows the same answer, not the first late report.
+    const secondContinuation = await wakeChildFromItsMonitor(config, taskService);
+    await endChildTurn(taskService, "child-later", LATER_REPORT, secondContinuation);
+
+    const reports = await childReportsInParentHistory(historyService);
+    expect(reports.map((report) => report.reportMarkdown)).toEqual([
+      FINAL_REPORT,
+      "Watching build 43 as well.",
+      LATE_REPORT,
+      LATER_REPORT,
+    ]);
+    expect(reports[1]).not.toHaveProperty("lateAfter");
+    expect(reports[2]).toMatchObject({ lateAfter: answeredAt });
+    expect(reports[3]).toMatchObject({ lateAfter: answeredAt });
   });
 
   test("task_await on the child returns the monitor wake's report marked late", async () => {

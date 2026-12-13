@@ -521,6 +521,36 @@
       }
     }
   ],
+  "3f8b1c4e9a": [
+    {
+      "id": "user-1796468300000-a3b7c9d2e1",
+      "role": "user",
+      "parts": [{ "type": "text", "text": "Stop the dev container once the demo runner finishes." }],
+      "metadata": {
+        "historySequence": 0,
+        "timestamp": 1796468300000,
+        "muxMetadata": { "type": "normal", "requestedModel": "anthropic:claude-sonnet-5-5" },
+        "retrySendOptions": { "model": "anthropic:claude-sonnet-5-5", "agentId": "exec", "thinkingLevel": "medium" },
+        "sendIds": ["00000000-0000-4000-8000-00000000000f"]
+      }
+    },
+    {
+      "id": "assistant-1796468300500-b4c8d0e3f2",
+      "role": "assistant",
+      "parts": [{ "type": "text", "text": "The dev container is stopped: the runner finished cleanly, so the container exited and its image stays intact." }],
+      "metadata": {
+        "historySequence": 1,
+        "timestamp": 1796468300500,
+        "model": "anthropic:claude-sonnet-5-5",
+        "thinkingLevel": "medium",
+        "usage": { "inputTokens": 5400, "outputTokens": 90, "totalTokens": 5490 },
+        "contextUsage": { "inputTokens": 5400, "outputTokens": 90, "totalTokens": 5490 },
+        "duration": 8600,
+        "systemMessageTokens": 0,
+        "agentId": "exec"
+      }
+    }
+  ],
   "a91c0e55d7": [
     {
       "id": "user-1795690500000-d2s6k9vma",

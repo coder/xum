@@ -1,7 +1,9 @@
 import { tool } from "ai";
+import type { z } from "zod";
 
 import type { ToolConfiguration, ToolFactory } from "@/common/utils/tools/tools";
 import {
+  BashOnlyTaskSendMessageToolArgsSchema,
   TaskSendMessageToolResultSchema,
   TOOL_DEFINITIONS,
 } from "@/common/utils/tools/toolDefinitions";
@@ -42,6 +44,8 @@ function targetRelationLabel(
 ): "descendant" | "ancestor" | "sibling" | "unrelated" | "main_chat" | "side_chat" | "tagged" {
   return TARGET_RELATION_LABELS[relation];
 }
+
+type BashOnlyTaskSendMessageToolArgs = z.infer<typeof BashOnlyTaskSendMessageToolArgsSchema>;
 
 /** A workspace turn by its owner, the ancestor whose message started it. */
 interface OwnedTurn {
@@ -243,11 +247,27 @@ function sendFailureResult(error: SendFailure, taskId: string) {
             : { status: "error" as const, taskId, error: error.message };
 }
 
+/** A flat turn waits for a descendant's answer with task_await; a bash-only turn has none. */
+function inputSchemaFor(config: ToolConfiguration) {
+  return config.bashVariant === "bashOnly"
+    ? BashOnlyTaskSendMessageToolArgsSchema
+    : TOOL_DEFINITIONS.task_send_message.schema;
+}
+
+/**
+ * A message is done once it is delivered: the send answers at once and the answer reaches the
+ * parent as its own wake. Only `xum tool task_send_message --wait` (bash-only) to the caller's own
+ * descendant blocks until that child's answer.
+ */
+function waitingBridgedCall(args: BashOnlyTaskSendMessageToolArgs, options: unknown) {
+  return args.wait === true ? bridgedCallOf(options) : undefined;
+}
+
 export const createTaskSendMessageTool: ToolFactory = (config: ToolConfiguration) => {
   return tool({
     description: TOOL_DEFINITIONS.task_send_message.description,
-    inputSchema: TOOL_DEFINITIONS.task_send_message.schema,
-    execute: async (args, options): Promise<unknown> => {
+    inputSchema: inputSchemaFor(config),
+    execute: async (args: BashOnlyTaskSendMessageToolArgs, options): Promise<unknown> => {
       const workspaceId = requireWorkspaceId(config, "task_send_message");
       const taskService = requireTaskService(config, "task_send_message");
       // The default dispatch mode depends on the target's relation (ancestors default to
@@ -259,9 +279,7 @@ export const createTaskSendMessageTool: ToolFactory = (config: ToolConfiguration
           args.message,
           args.queue_dispatch_mode ?? undefined
         );
-      // `xum tool task_send_message` (bash-only) to the caller's own descendant blocks until that
-      // child's answer; a send to anyone else answers at once, as here.
-      const bridged = bridgedCallOf(options);
+      const bridged = waitingBridgedCall(args, options);
       const sent: BridgedSend =
         bridged != null
           ? await sendBridged({

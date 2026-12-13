@@ -90,6 +90,9 @@ import * as agentResolution from "./agentResolution";
 import * as turnContextAssembler from "./turnContextAssembler";
 import { resolveCompactionInputBudgetTokens } from "./turnRequestBuilder";
 import * as messagePipeline from "./messagePipeline";
+import { nodeSessionLocks } from "@/node/services/sessionLocks/nodeSessionLocks";
+import { upsertSubagentReportArtifact } from "@/node/services/subagentReportArtifacts";
+import { TaskHandleStore } from "@/node/services/taskHandleStore";
 import { summarizeContinuousCompaction } from "./continuousCompactionSummary";
 import type { OnTurnStartStage } from "./turnRequestBuilder";
 import { TokenBudgetStrategy } from "./contextManagement/strategies/tokenBudget";
@@ -2041,6 +2044,126 @@ describe("AIService.streamMessage compaction boundary slicing", () => {
     }
   );
 
+  // After compaction a turn learns how to re-read each compacted report. A bash-only turn has no
+  // task_await (the bridge does not serve it), so it is told the files that hold the reports and
+  // reads them with bash. A flat turn still re-fetches with task_await.
+  const COMPACTED_CHILD = "child-reported";
+  const FIRST_REPORT = "Verdict: PASS. Build 42 is green.";
+  const LATER_REPORT = "Verdict: FAIL. Build 43 broke the deploy.";
+
+  /** The request text of a turn after compaction whose index lists the child's first report. */
+  async function requestAfterCompaction(
+    xumHomePath: string,
+    bashOnly: boolean,
+    seed: (sessionDir: string, config: Config, workspaceId: string) => Promise<void>
+  ): Promise<string> {
+    const metadata = createLocalWorkspaceMetadata("compacted-report-reader", xumHomePath);
+    const localTool = (description: string) =>
+      tool({
+        description,
+        inputSchema: jsonSchema({ type: "object" }),
+        execute: () => Promise.resolve(""),
+      });
+    const harness = createHarness(xumHomePath, metadata, {
+      allTools: { bash: localTool("bash"), attach_file: localTool("attach") },
+      experimentsService: await experimentsServiceWith(
+        xumHomePath,
+        bashOnly ? [EXPERIMENT_IDS.BASH_ONLY] : []
+      ),
+    });
+    harness.service.turnRequestBuilderBindings.xumToolBridge = NO_CALL_BRIDGE;
+    // Real provider messages: the attachment is rendered as the provider gets it.
+    spyOn(messagePipeline, "convertMessagesForProvider").mockRestore();
+    const sessionDir = path.join(harness.config.sessionsDir, metadata.id);
+    await upsertSubagentReportArtifact({
+      locks: nodeSessionLocks,
+      workspaceId: metadata.id,
+      workspaceSessionDir: sessionDir,
+      childTaskId: COMPACTED_CHILD,
+      parentWorkspaceId: metadata.id,
+      ancestorWorkspaceIds: [metadata.id],
+      reportMarkdown: FIRST_REPORT,
+    });
+    await seed(sessionDir, harness.config, metadata.id);
+
+    const result = await harness.service.streamMessage({
+      messages: [createMuxMessage("user", "user", "continue")],
+      workspaceId: metadata.id,
+      modelString: KNOWN_MODELS.SONNET.id,
+      thinkingLevel: "off",
+      postCompactionAttachments: [
+        {
+          type: "completed_reports_index",
+          reports: [{ id: COMPACTED_CHILD, kind: "task", completedAtMs: Date.now() }],
+        },
+      ],
+    });
+    expect(result.success).toBe(true);
+    return JSON.stringify(harness.startStreamCalls[0]?.messages);
+  }
+
+  it.each([
+    { name: "bash-only", bashOnly: true },
+    { name: "flat", bashOnly: false },
+  ])("tells a $name turn how it can re-read a compacted report", async ({ bashOnly }) => {
+    using xumHome = new DisposableTempDir("ai-service-compacted-report-reader");
+    const sent = await requestAfterCompaction(xumHome.path, bashOnly, () => Promise.resolve());
+
+    expect(sent).toContain(COMPACTED_CHILD);
+    expect(sent.includes("task_await")).toBe(!bashOnly);
+    const named = /`([^`]*)<id>(\/report\.json)`/.exec(sent);
+    expect(named != null).toBe(bashOnly);
+    if (named != null) {
+      const file = JSON.parse(
+        await fs.readFile(`${named[1]}${COMPACTED_CHILD}${named[2]}`, "utf-8")
+      ) as { reportMarkdown?: string };
+      expect(file.reportMarkdown).toBe(FIRST_REPORT);
+    }
+  });
+
+  // task_await on a child that was sent more work returns its latest report, which the cached
+  // report file never holds: a bash-only turn must be able to reach that report as well, also when
+  // a higher ancestor sent the work (its continuation's record is in that ancestor's session).
+  it("tells a bash-only turn where a compacted child's later reports are", async () => {
+    using xumHome = new DisposableTempDir("ai-service-compacted-later-report");
+    const later = (owner: string, handleId: string, reportMarkdown: string) => ({
+      kind: "workspace_turn" as const,
+      handleId,
+      ownerWorkspaceId: owner,
+      workspaceId: COMPACTED_CHILD,
+      turnId: `turn-${handleId}`,
+      status: "completed" as const,
+      createdAt: "2026-12-12T22:38:35.000Z",
+      updatedAt: "2026-12-12T22:38:57.000Z",
+      createdWorkspace: false,
+      disposableWorkspace: false,
+      reportMarkdown,
+    });
+    const GRANDPARENT_REPORT = "Verdict: PASS. The grandparent's follow-up is done.";
+    const sent = await requestAfterCompaction(xumHome.path, true, async (_dir, config, ownerId) => {
+      const store = new TaskHandleStore(config);
+      await store.upsertWorkspaceTurn(later(ownerId, "wst_later", LATER_REPORT));
+      await store.upsertWorkspaceTurn(later("grandparent", "wst_ancestor", GRANDPARENT_REPORT));
+    });
+
+    const named = /`([^`]*)\/\*\/task-handles\/\*\.json`/.exec(sent);
+    nodeAssert(named != null, "the bash-only text must name where later reports are");
+    const reports: string[] = [];
+    for (const session of await fs.readdir(named[1])) {
+      const handles = path.join(named[1], session, "task-handles");
+      for (const name of await fs.readdir(handles).catch(() => [])) {
+        const record = JSON.parse(await fs.readFile(path.join(handles, name), "utf-8")) as {
+          workspaceId?: string;
+          reportMarkdown?: string;
+        };
+        if (record.workspaceId === COMPACTED_CHILD && record.reportMarkdown != null) {
+          reports.push(record.reportMarkdown);
+        }
+      }
+    }
+    expect(reports.sort()).toEqual([GRANDPARENT_REPORT, LATER_REPORT].sort());
+  });
+
   // Design 6: every side-log append goes out live, whenever it happens. A call made after its
   // bash call returned (a background job, a call moved by a queued message, an `&` job) reaches
   // the todo panel, the bash card and the question card at once, as flat mode's calls do.
@@ -2190,6 +2313,65 @@ describe("AIService.streamMessage compaction boundary slicing", () => {
       expect(system.includes("<bash-only>")).toBe(on);
       expect(system.includes("<completion-discipline>")).toBe(!on);
       expect(system).toContain("<environment>");
+    }
+  );
+
+  // The bash-only prompt shows the common `xum tool` commands of the tools the turn's bridge
+  // serves: none for a tool the turn lacks (memory here) or its agent's policy denies (task),
+  // and a flat turn shows none.
+  it.each([true, false])(
+    "shows the common xum tool commands of the tools the bridge serves (bash-only %s)",
+    async (on) => {
+      using xumHome = new DisposableTempDir("ai-service-bash-only-commands");
+      const metadata = createLocalWorkspaceMetadata("bash-only-commands", xumHome.path);
+      const stub = (description: string) =>
+        tool({
+          description,
+          inputSchema: jsonSchema({ type: "object" }),
+          execute: () => Promise.resolve(""),
+        });
+      const harness = createHarness(xumHome.path, metadata, {
+        allTools: {
+          bash: stub("bash"),
+          agent_skill_read: stub("Reads a skill."),
+          task: stub("Starts a sub-agent."),
+          task_list: stub("Lists sub-agents."),
+        },
+        experimentsService: await experimentsServiceWith(
+          xumHome.path,
+          on ? [EXPERIMENT_IDS.BASH_ONLY] : []
+        ),
+      });
+      harness.service.turnRequestBuilderBindings.xumToolBridge = NO_CALL_BRIDGE;
+      const resolved = resolvedAgentResultFor(metadata);
+      nodeAssert(resolved.success);
+      spyOn(agentResolution, "resolveAgentForStream").mockResolvedValue({
+        ...resolved,
+        data: {
+          ...resolved.data,
+          effectiveToolPolicy: [{ regex_match: "task", action: "disable" }],
+        },
+      });
+      // The real prompt builder: the system prompt the provider receives is under test.
+      spyOn(turnContextAssembler, "buildStreamSystemContext").mockRestore();
+
+      const result = await harness.service.streamMessage({
+        messages: [createMuxMessage("user", "user", "hello")],
+        workspaceId: metadata.id,
+        modelString: KNOWN_MODELS.SONNET.id,
+        thinkingLevel: "off",
+      });
+
+      expect(result.success).toBe(true);
+      const call = harness.startStreamCalls[0];
+      const system = JSON.stringify([call?.system, call?.messages]);
+      expect(system.includes("<bash-only>")).toBe(on);
+      const commandTools = [...system.matchAll(/`xum tool ([a-z_]+)[^`]*`/g)]
+        .map((match) => match[1])
+        .filter((name) => name !== "list");
+      expect([...new Set(commandTools)].sort()).toEqual(
+        on ? ["agent_skill_read", "task_list"] : []
+      );
     }
   );
 
@@ -6237,7 +6419,8 @@ describe("AIService.streamMessage compaction boundary slicing", () => {
         label: "root exec",
         agentId: "exec",
         overrides: {},
-        toolChars: 46_000,
+        // The task_send_message return-on-delivery sentence (about 46020 in CI).
+        toolChars: 46_100,
         // The memory guidance asks for transcript sources (measured 6524).
         systemChars: 6_600,
       },
@@ -6253,16 +6436,18 @@ describe("AIService.streamMessage compaction boundary slicing", () => {
         label: "exec sub-agent",
         agentId: "exec",
         overrides: { parentWorkspaceId: "parent-workspace", agentId: "exec" },
-        // The task_await wake-cost sentence plus the memory view page note (about 42065 in CI).
-        toolChars: 42_100,
+        // The task_await wake-cost sentence, the memory view page note and the task_send_message
+        // return-on-delivery sentence (about 42100 in CI).
+        toolChars: 42_200,
         systemChars: 8_300,
       },
       {
         label: "root scratch",
         agentId: "exec",
         overrides: { kind: "scratch" as const },
-        // The task_await and heartbeat wake-cost sentences (about 44020 in CI).
-        toolChars: 44_100,
+        // The task_await and heartbeat wake-cost sentences and the task_send_message
+        // return-on-delivery sentence (about 44160 in CI).
+        toolChars: 44_200,
         // The memory guidance asks for transcript sources (measured 6703).
         systemChars: 6_800,
         // A scratch chat has no repository, and its sub-agents never return patches.

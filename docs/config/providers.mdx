@@ -386,11 +386,13 @@ Gateway provider that should serve its models. The model picker keeps showing na
 as `anthropic:<model>`; when route priority picks Coder for one, Xum sends it to the mapped
 provider instead (`coder:claude-aws-us-east-2/<model>` on the wire).
 
-- Only providers of the same type are offered: an Anthropic mapping must point at an
-  anthropic-type provider, and so on.
+- Choose a provider of the same type, or select a Bedrock provider for OpenAI if it serves
+  OpenAI models through Bedrock Mantle. Xum sends `openai:gpt-6-luna` as `openai.gpt-6-luna`
+  to that provider's Responses endpoint. Coder lists all Bedrock providers under the same type,
+  so check with your administrator if you're unsure which ones support Mantle.
 - **Default** keeps the built-in behavior: Anthropic and OpenAI models use the gateway provider
   named `anthropic` or `openai`; Google models route through Coder only when mapped.
-- A mapping to a provider that is no longer known (or has a different type) shows as "(not
+- A mapping to a provider that is no longer known (or has an incompatible type) shows as "(not
   found)", and that native provider does not route through Coder until you pick another one.
 - Mapping does not change whether Coder is used: route priority and per-model **Route**
   overrides still decide that. Explicit `coder:<provider>/<model>` selections always address the
