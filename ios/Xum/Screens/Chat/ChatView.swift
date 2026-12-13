@@ -1859,7 +1859,7 @@ struct ChatView: View {
     private var moreMenu: some View {
         Menu {
             if let workspace {
-                WorkspaceActionItems(workspace: workspace, surface: .chat)
+                WorkspaceActionItems(workspace: workspace, surface: .chat, runtimeStatus: model.list?.runtimeStatuses[workspace.id])
                 Divider()
             }
             // Collapsed bar controls keep their actions here (issue #8568); the badges fold before them

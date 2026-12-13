@@ -44,8 +44,8 @@ struct DemoModeTests {
         let list = try #require(app.list)
         #expect(list.error == nil)
         #expect(list.projects.map(\.name) == ["harbor-api", "tidepool-web", "lighthouse-docs"])
-        #expect(list.workspaces.count == 5)
-        #expect(list.activity.count == 5)
+        #expect(list.workspaces.count == 6)
+        #expect(list.activity.count == 6)
         #expect(app.defaultModel == model)
         #expect(app.composerModels.contains(model))
 

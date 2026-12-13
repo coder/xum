@@ -439,6 +439,9 @@ nonisolated struct DemoState: Sendable {
     var reads: [String: JSONValue]
     /// `workspace.getAdditionalSystemContext`, by workspace.
     var systemContext: [String: JSONValue] = [:]
+    /// `workspace.getRuntimeStatuses` answers, by workspace: devcontainers run at first and
+    /// `workspace.stopRuntime` stops them; other runtimes answer "unsupported".
+    var runtimeStatuses: [String: String] = [:]
     /// Replies that `workspace.stats.clear` took out of each workspace's timing.
     var statsCleared: [String: Set<String>] = [:]
 /// The branch a checkout switched to, by workspace, overriding the fixture's current branch.
@@ -470,6 +473,9 @@ nonisolated struct DemoState: Sendable {
                                           lastAccessedAt: (Date().timeIntervalSince1970 * 1000).rounded())
         }
         reads = fixtures.reads
+        for w in workspaces where w["runtimeConfig"]?["type"]?.string == "devcontainer" {
+            if let id = w["id"]?.string { runtimeStatuses[id] = "running" }
+        }
     }
 
     func workspace(_ id: String) -> JSONValue? { workspaces.first { $0["id"]?.string == id } }

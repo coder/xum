@@ -143,6 +143,22 @@ struct WorkspaceActions {
         return RemoveResult(json: try await callResult("workspace/remove", .object(body)))
     }
 
+    /// A `Result<void>` body: `{success: true}` or `{success: false, error}`.
+    struct StopResult: Equatable {
+        var success: Bool
+        var error: String?
+
+        init(json r: JSONValue) {
+            success = r["success"]?.bool == true
+            error = r["error"]?.string
+        }
+    }
+
+    /// WorkspaceMenuBar.handleStopRuntime: `workspace.stopRuntime {workspaceId}`.
+    func stopRuntime(_ workspaceId: String) async throws -> StopResult {
+        StopResult(json: try await callResult("workspace/stopRuntime", ["workspaceId": .string(workspaceId)]))
+    }
+
     func unarchive(_ workspaceId: String) async throws {
         _ = try await call("workspace/unarchive", ["workspaceId": .string(workspaceId)])
     }

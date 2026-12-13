@@ -14,6 +14,10 @@ final class WorkspaceListStore {
     /// resuming a task starts a stopped container (the web's RuntimeStatusStore signal), and no
     /// other event tells this store.
     @ObservationIgnored private var taskStatuses: [String: String] = [:]
+    /// Each workspace's last probed `workspace/getRuntimeStatuses` answer ("running", "stopped",
+    /// ...), from the diff-stats probe and again after a stop: the workspace menus show "Stop
+    /// container" only while a devcontainer is running (the web's RuntimeStatusStore).
+    private(set) var runtimeStatuses: [String: String] = [:] { didSet { rowsChanged() } }
     /// The in-flight `retryDiffStats` task, cancelled when a newer metadata change re-probes.
     @ObservationIgnored private var diffStatsRetry: Task<Void, Never>?
     /// The diff badge refresh in flight: a refresh asked for meanwhile joins it.
@@ -69,7 +73,10 @@ final class WorkspaceListStore {
     /// Workspaces whose pin or unpin is in flight: a second tap is ignored.
     private(set) var pinning: Set<String> = []
     /// Workspaces with an archive in flight: a second request is ignored (isArchiving on the web).
-    var archiving: Set<String> = []
+    var archiving: Set<String> = []/// Workspaces whose stop-container is in flight: a second tap is ignored.
+    private(set) var stoppingRuntime: Set<String> = []
+
+    /// Live alert decisions; see AlertTracker.
 
     /// Live alert decisions; see AlertTracker.
     private var tracker = AlertTracker()
@@ -729,6 +736,9 @@ final class WorkspaceListStore {
                 statuses = map.compactMapValues { $0.string }
             }
         }
+        // A devcontainer that left the list drops out of the map with the next probe; a failed
+        // probe keeps the last answers rather than hiding Stop on a network hiccup.
+        runtimeStatuses = statuses
         await withTaskGroup(of: (String, (Int, Int)?).self) { g in
             for w in workspaces where !w.isScratch {
                 // Read the runtime here, not from the ID set captured before the probe: a
@@ -748,7 +758,39 @@ final class WorkspaceListStore {
         }
     }
 
+    /// Re-probes one workspace's runtime status after a stop (getRuntimeStatuses never wakes a
+    /// container). An answer without this workspace's string leaves it nil: a stale "running"
+    /// must not keep offering Stop, and fail-closed beats fail-open.
+    func refreshRuntimeStatus(_ id: String) async {
+        guard let r = try? await client.call("workspace/getRuntimeStatuses", ["workspaceIds": .array([.string(id)])]) else { return }
+        let map = (r["data"]?.object ?? r.object ?? [:]).compactMapValues { $0.string }
+        runtimeStatuses[id] = map[id]
+    }
+
+    /// WorkspaceMenuBar.handleStopRuntime's workspaceService.stopRuntime, nil while a stop of the
+    /// workspace is in flight (a second tap sends nothing). On success the cached "running" is
+    /// dropped at once, before the re-probe: the web invalidates the runtime status as soon as
+    /// the stop answers (workspaceActionHandlers.ts), and a failed probe must not keep offering
+    /// Stop off a stale "running".
+    func stopRuntime(_ id: String) async throws -> WorkspaceActions.StopResult? {
+        guard stoppingRuntime.insert(id).inserted else { return nil }
+        defer { stoppingRuntime.remove(id) }
+        let result = try await actions.stopRuntime(id)
+        if result.success {
+            forgetRuntimeStatus(id)
+            await refreshRuntimeStatus(id)
+        }
+        return result
+    }
+
+    /// The web clears the cached running status the moment a stop succeeds
+    /// (runtimeStatusStore.invalidateWorkspace), before its next probe.
+    func forgetRuntimeStatus(_ id: String) {
+        runtimeStatuses[id] = nil
+    }
+
     /// Opening a workspace shows its failure, so that goes; a question or plan stays until the
+    /// chat resolves it (the next scan decides)./// Opening a workspace shows its failure, so that goes; a question or plan stays until the
     /// chat resolves it (the next scan decides).
     func clearAttention(_ id: String) {
         if case .error? = attention[id] { setAttention(id, nil) }
