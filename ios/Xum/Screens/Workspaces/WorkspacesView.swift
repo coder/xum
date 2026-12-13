@@ -118,26 +118,43 @@ struct WorkspacesView: View {
                         .listRowBackground(Color.clear)
                 }
             }
-            ForEach(sections) { section in
-                Section {
-                    ForEach(list.visibleItems(section)) { w in rootRow(w, list: list) }
-                    ForEach(list.tierHeaders(section)) { header in
-                        AgeTierRow(header: header, sidebar: sidebar) {
-                            list.toggleExpanded(WorkspaceListStore.tierKey(section.id, header.tier.index), showing: header.open)
-                        }
-                        .opacity(offline == nil ? 1 : 0.5)
-                        if header.open {
-                            ForEach(header.tier.items) { w in rootRow(w, list: list) }
+            if filter == .active {
+                // List sections cannot nest: the Active filter's top-level sections are Running,
+                // Watching and Scheduled; inside each, pinned rows first, then the rest in the All
+                // list's order, each row wearing its project like the flat list does.
+                ForEach(ActiveSection.allCases) { kind in
+                    let rows = list.activeRows(kind)
+                    if !rows.isEmpty {
+                        Section {
+                            ForEach(rows) { w in rootRow(w, list: list) }
+                        } header: {
+                            SectionLabel("\(kind.title) · \(rows.count)")
+                                .accessibilityAddTraits(.isHeader)
                         }
                     }
-                } header: {
-                    sectionHeader(section, first: section.id == sections.first?.id, list: list)
                 }
-            }
-            if filter == .all {
-                Section {
-                    footRow("Projects", systemImage: "folder", sheet: .projects)
-                    footRow("Archived", systemImage: "archivebox", sheet: .archived)
+            } else {
+                ForEach(sections) { section in
+                    Section {
+                        ForEach(list.visibleItems(section)) { w in rootRow(w, list: list) }
+                        ForEach(list.tierHeaders(section)) { header in
+                            AgeTierRow(header: header, sidebar: sidebar) {
+                                list.toggleExpanded(WorkspaceListStore.tierKey(section.id, header.tier.index), showing: header.open)
+                            }
+                            .opacity(offline == nil ? 1 : 0.5)
+                            if header.open {
+                                ForEach(header.tier.items) { w in rootRow(w, list: list) }
+                            }
+                        }
+                    } header: {
+                        sectionHeader(section, first: section.id == sections.first?.id, list: list)
+                    }
+                }
+                if filter == .all {
+                    Section {
+                        footRow("Projects", systemImage: "folder", sheet: .projects)
+                        footRow("Archived", systemImage: "archivebox", sheet: .archived)
+                    }
                 }
             }
         }
@@ -150,7 +167,7 @@ struct WorkspacesView: View {
         .overlay {
             if sections.isEmpty, filter != .all {
                 ContentUnavailableView {
-                    Label(filter.emptyText, systemImage: filter == .running ? "circle.dashed" : "checkmark.circle")
+                    Label(filter.emptyText, systemImage: filter == .active ? "circle.dashed" : "checkmark.circle")
                 } actions: {
                     Button("Show All") { filter = .all }
                 }
@@ -180,7 +197,7 @@ struct WorkspacesView: View {
         let expanded = list.isExpanded(w.id)
         WorkspaceListRow(workspace: w, state: list.rowState(w.id), sidebar: sidebar, dimmed: offline != nil,
                          disclosure: expanded.map { e in (e, { list.toggleExpanded(w.id, showing: e) }) },
-                         badge: list.badge(w))
+                         badge: rowBadge(w, list: list))
         if expanded == true {
             let rows = list.treeRows(w.id)
             ForEach(rows) { row in
@@ -237,8 +254,8 @@ struct WorkspacesView: View {
     private func filterPicker(_ list: WorkspaceListStore, short: Bool) -> some View {
         Picker("Filter", selection: $filter) {
             ForEach(WorkspaceFilter.allCases, id: \.self) { f in
-                let full = f.label(running: list.summary.running, waiting: list.summary.waiting)
-                Text(short ? f.shortLabel(running: list.summary.running, waiting: list.summary.waiting) : full)
+                let full = f.label(active: list.summary.active, waiting: list.summary.waiting)
+                Text(short ? f.shortLabel(active: list.summary.active, waiting: list.summary.waiting) : full)
                     .accessibilityLabel(full)
                     .tag(f)
             }
@@ -267,10 +284,15 @@ struct WorkspacesView: View {
         guard filter != .all else { return list.listSections }
         return list.listSections.compactMap { section in
             // A filtered list is short: it shows every match, older ones included, without tiers.
-            let items = section.allItems.filter { filter.matches($0, isActive: list.isActive, attention: list.attention) }
+            let items = section.allItems.filter { filter.matches($0, activeSection: list.activeSection, attention: list.attention) }
             guard !items.isEmpty else { return nil }
             return WorkspaceSection(id: section.id, title: section.title, projectPath: section.projectPath, items: items)
         }
+    }
+
+    /// The Active filter's rows show their project like the flat list does, whatever the grouping.
+    private func rowBadge(_ w: Workspace, list: WorkspaceListStore) -> ProjectBadge? {
+        filter == .active ? list.activeBadge(w) : list.badge(w)
     }
 }
 

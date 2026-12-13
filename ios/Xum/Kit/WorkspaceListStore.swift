@@ -35,7 +35,7 @@ final class WorkspaceListStore {
     private(set) var retention = WorkflowRetention()
     @ObservationIgnored private var delegated: [String: DelegatedActivity] = [:]
     struct ListSummary: Equatable {
-        var running = 0
+        var active = 0
         var waiting = 0
         var badge = 0
     }
@@ -147,6 +147,24 @@ final class WorkspaceListStore {
     var runningCount: Int { visibleWorkspaces.filter { isActive($0.id) }.count }
     /// The row's spinner: its own turn, a workflow run or a working sub-agent.
     func isActive(_ id: String) -> Bool { WorkspaceActivity.isRowActive(activity[id], delegated: delegated[id] ?? DelegatedActivity()) }
+    /// The Active filter's count: each workspace once across Running, Watching and Scheduled.
+    var activeCount: Int { visibleWorkspaces.filter { isActiveWorkspace($0.id) }.count }
+    /// Whether the workspace lands in any Active section.
+    func isActiveWorkspace(_ id: String) -> Bool { activeSection(id) != nil }
+    /// The Active filter's section for the workspace: the first that applies, nil when none does.
+    func activeSection(_ id: String) -> ActiveSection? {
+        guard let w = workspace(id) else { return nil }
+        return ActiveSection.of(w, activity: activity[id], delegated: delegated[id] ?? DelegatedActivity())
+    }
+    /// The Active filter's rows for one section: pinned roots first, then the rest in the All
+    /// list's order, without age tiers (a filtered list shows every match).
+    func activeRows(_ kind: ActiveSection) -> [Workspace] {
+        WorkspaceListLayout.sortRows(visibleWorkspaces.filter { activeSection($0.id) == kind }, activity)
+    }
+    /// The Active filter's rows wear their project whatever the grouping (flat mode's avatar).
+    func activeBadge(_ w: Workspace) -> ProjectBadge? {
+        w.parentWorkspaceId == nil ? ProjectBadge.of(w, configs: projectConfigs) : nil
+    }
     var waitingCount: Int { visibleWorkspaces.filter { attention[$0.id]?.isWaiting == true }.count }
     var stoppedCount: Int { visibleWorkspaces.filter { if case .error? = attention[$0.id] { true } else { false } }.count }
     /// The Inbox badge: Waiting on you plus Stopped.
@@ -887,7 +905,7 @@ final class WorkspaceListStore {
         let sections = sections
         if sections != listSections { listSections = sections }
         delegated = WorkspaceTree.delegatedActivity(workspaces, activity: activity)
-        let s = ListSummary(running: runningCount, waiting: waitingCount, badge: inboxBadgeCount)
+        let s = ListSummary(active: activeCount, waiting: waitingCount, badge: inboxBadgeCount)
         if s != summary { summary = s }
         // ui.sidebarHideSubAgents: no rows under a root; each says what its hidden ones do instead.
         let children = preferences.hideSubAgents ? [:]
