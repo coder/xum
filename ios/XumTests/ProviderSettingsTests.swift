@@ -54,6 +54,18 @@ struct ProviderSettingsTests {
         #expect(ProviderSettings.customProviderBaseURLError(" https://x/v1 ") == nil)
     }
 
+    @Test func openAIRoutesToBedrockUsingTheNamespacedCatalogID() {
+        let routing = ProviderRouting(providers: ["coder": [
+            "isConfigured": true,
+            "discoveredProviders": [["name": "aws-west", "type": "bedrock"]],
+            "canonicalRoutes": ["openai": "aws-west"],
+            "discoveredModels": ["aws-west/openai.gpt-6-luna"],
+        ]], config: ["routePriority": ["coder"]])
+        #expect(routing.resolveEffectiveRoute("openai:gpt-6-luna") == "coder")
+        #expect(routing.coderRouteGatewayModelId("openai:gpt-6-luna") == "aws-west/openai.gpt-6-luna")
+        #expect(routing.coderRouteGatewayModelId("coder:openai/gpt-6-luna") == "openai/gpt-6-luna")
+    }
+
     @Test func routePriorityShowsDirectAndGatewaysAndKeepsHiddenRoutesOnReorder() {
         let all = ["openrouter", "ollama", "direct", "coder"]
         #expect(ProviderSettings.displayedRoutePriority(all) == ["openrouter", "direct", "coder"])

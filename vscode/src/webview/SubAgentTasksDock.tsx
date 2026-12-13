@@ -56,6 +56,7 @@ export function SubAgentTasksDock(props: {
         id,
         {
           hasActiveBashMonitor: monitors > 0,
+          hasArmedExitWake: (activity?.activeBashExitWakeCount ?? 0) > 0,
           // The desktop sidebar's "working" signal, from what activity carries.
           isLiveActive:
             activity != null &&

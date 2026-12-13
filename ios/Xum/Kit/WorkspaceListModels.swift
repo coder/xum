@@ -13,34 +13,59 @@ extension Attention {
 
 /// The Workspaces filter (docs/03 §1). Its counts and the Inbox badge read the same store values.
 enum WorkspaceFilter: CaseIterable, Hashable {
-    case all, running, waitingOnYou
+    case all, active, waitingOnYou
 
-    func label(running: Int, waiting: Int) -> String {
+    func label(active: Int, waiting: Int) -> String {
         switch self {
         case .all: "All"
-        case .running: "Running · \(running)"
+        case .active: "Active · \(active)"
         case .waitingOnYou: "Waiting on you · \(waiting)"
         }
     }
 
-    func shortLabel(running: Int, waiting: Int) -> String {
-        self == .waitingOnYou ? "Waiting · \(waiting)" : label(running: running, waiting: waiting)
+    func shortLabel(active: Int, waiting: Int) -> String {
+        self == .waitingOnYou ? "Waiting · \(waiting)" : label(active: active, waiting: waiting)
     }
 
     var emptyText: String {
         switch self {
         case .all: ""
-        case .running: "Nothing is running."
+        case .active: "Nothing is active."
         case .waitingOnYou: "Nothing is waiting on you."
         }
     }
 
-    func matches(_ w: Workspace, isActive: (String) -> Bool, attention: [String: Attention]) -> Bool {
+    func matches(_ w: Workspace, activeSection: (String) -> ActiveSection?, attention: [String: Attention]) -> Bool {
         switch self {
         case .all: true
-        case .running: isActive(w.id)
+        case .active: activeSection(w.id) != nil
         case .waitingOnYou: attention[w.id]?.isWaiting == true
         }
+    }
+}
+
+/// The Active filter's sections: a workspace lands in the first that applies, so it is counted
+/// and shown exactly once (issue #8625: the old Running filter's rename).
+enum ActiveSection: String, CaseIterable, Identifiable {
+    case running, watching, scheduled
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .running: "Running"
+        case .watching: "Watching"
+        case .scheduled: "Scheduled"
+        }
+    }
+
+    /// Running is the row's spinner (its turn, a workflow run or a working sub-agent), Watching is
+    /// a live background bash (an armed monitor or an exit wake), Scheduled is the workspace's own
+    /// heartbeat alone. nil: none of the three, so the workspace is not active.
+    static func of(_ w: Workspace, activity: WorkspaceActivity?, delegated: DelegatedActivity) -> ActiveSection? {
+        if WorkspaceActivity.isRowActive(activity, delegated: delegated) { return .running }
+        if (activity?.activeBashMonitorCount ?? 0) > 0 || (activity?.activeBashExitWakeCount ?? 0) > 0 { return .watching }
+        return w.heartbeatEnabled ? .scheduled : nil
     }
 }
 

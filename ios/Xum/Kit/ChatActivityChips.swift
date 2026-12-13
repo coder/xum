@@ -112,7 +112,9 @@ struct SubAgentTray: Equatable {
     }
 
     func status(_ w: Workspace) -> SubAgentStatus {
-        SubAgentStatus(w, monitoring: (activity[w.id]?.activeBashMonitorCount ?? 0) > 0)
+        let a = activity[w.id]
+        return SubAgentStatus(w, monitoring: (a?.activeBashMonitorCount ?? 0) > 0,
+                              waiting: (a?.activeBashExitWakeCount ?? 0) > 0 && a?.isLiveActive != true)
     }
 
     var activeCount: Int { subAgents.filter { isActive($0.workspace) }.count }
@@ -163,9 +165,10 @@ struct SubAgentTray: Equatable {
 
 /// getSubAgentStatusPresentation.
 enum SubAgentStatus: Equatable {
-    case queued, starting, running, finishing, completed, interrupted, failed, inactive, monitoring
+    case queued, starting, running, finishing, completed, interrupted, failed, inactive, monitoring, waiting
 
-    init(_ w: Workspace, monitoring: Bool) {
+    /// `waiting`: no live turn, and a bash-only job of the row's own wakes it when it exits.
+    init(_ w: Workspace, monitoring: Bool, waiting: Bool = false) {
         let settled: SubAgentStatus
         if let exec = w.raw["taskExecutionStatus"]?.string {
             switch exec {
@@ -180,7 +183,14 @@ enum SubAgentStatus: Equatable {
             settled = Self.fromTask(w)
         }
         // A settled row whose monitor is armed agrees with the active count.
-        self = monitoring && (settled == .completed || settled == .inactive) ? .monitoring : settled
+        let isSettled = settled == .completed || settled == .inactive
+        if monitoring && isSettled {
+            self = .monitoring
+        } else if waiting && (isSettled || settled == .running) {
+            self = .waiting
+        } else {
+            self = settled
+        }
     }
 
     private static func fromTask(_ w: Workspace) -> SubAgentStatus {
@@ -206,6 +216,7 @@ enum SubAgentStatus: Equatable {
         case .failed: "Failed"
         case .inactive: "Inactive"
         case .monitoring: "Monitoring"
+        case .waiting: "Waiting"
         }
     }
 

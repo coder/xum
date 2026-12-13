@@ -1,7 +1,8 @@
 /**
  * Builds the prompt-cache keep-warm service from Xum's own services: what will wake a
- * workspace, what a refresh reply bills, and where that spend is recorded. The desktop layer
- * passes the host; the provider model factory decides which wires the service sees.
+ * workspace, what a refresh reply bills, and where that spend is recorded. Every root that
+ * streams chat turns wires it (wirePromptCacheKeepWarm); the provider model factory decides
+ * which wires the service sees.
  */
 
 import type { ProvidersConfig } from "@/common/config/schemas/providersConfig";
@@ -9,6 +10,8 @@ import type { AiSdkUsageLike } from "@/common/utils/tokens/usageHelpers";
 import { createDisplayUsage } from "@/common/utils/tokens/displayUsage";
 import { getModelStats } from "@/common/utils/tokens/modelStats";
 import { getTotalCost } from "@/common/utils/tokens/usageAggregator";
+import type { CoreServices } from "@/node/services/coreServices";
+import type { HeartbeatService } from "@/node/services/heartbeatService";
 import { log } from "@/node/services/log";
 import { nodeClock, type HostClock } from "@/node/utils/hostClock";
 import type { HeartbeatContextMode, WakeSignals } from "./policy";
@@ -152,4 +155,67 @@ export function createPromptCacheKeepWarm(host: PromptCacheKeepWarmHost): Prompt
         });
     },
   });
+}
+
+/** The services of a root's graph that the keep-warm reads, records to and binds into. */
+export type PromptCacheKeepWarmServices = Pick<
+  CoreServices,
+  | "providerService"
+  | "workspaceService"
+  | "taskService"
+  | "backgroundProcessManager"
+  | "sessionUsageService"
+  | "turnRequestBuilderBindings"
+>;
+
+/**
+ * Builds the keep-warm over a root's services and binds it: chat wires are captured through
+ * the turn bindings, and the workspace service drops a prefix that compaction, a context
+ * replacement, archive or removal made stale. The desktop layer (desktop app, `xum server`)
+ * passes its heartbeat schedule; `xum run` has none, and its long tool calls are the waits it
+ * keeps warm. A refresh is billed as headless spend and announced as a session-usage-delta,
+ * which the Costs tab and `xum run`'s cost total both add up.
+ */
+export function wirePromptCacheKeepWarm(
+  services: PromptCacheKeepWarmServices,
+  options: {
+    heartbeats?: Pick<HeartbeatService, "getMsUntilNextHeartbeat">;
+    clock?: HostClock;
+  } = {}
+): void {
+  const { workspaceService } = services;
+  const keepWarm = createPromptCacheKeepWarm({
+    clock: options.clock,
+    isEnabled: () =>
+      isPromptCacheKeepWarmOn(services.providerService.providersConfigStore.loadProvidersConfig()),
+    isTurnInProgress: (workspaceId) =>
+      workspaceService.getActiveTurnGeneration(workspaceId) !== undefined,
+    hasTaskOwnedWork: (workspaceId) => services.taskService.hasPendingTaskOwnedWork(workspaceId),
+    armedMonitorCount: (workspaceId) =>
+      services.backgroundProcessManager.getActiveMonitorCount(workspaceId),
+    msUntilNextHeartbeat: (workspaceId, nowMs) =>
+      options.heartbeats?.getMsUntilNextHeartbeat(workspaceId, nowMs) ?? null,
+    heartbeatContextMode: (workspaceId) =>
+      workspaceService.getHeartbeatSettings(workspaceId)?.contextMode ?? undefined,
+    recordUsage: async (workspaceId, modelString, usage, providerMetadata) => {
+      const recorded = await services.sessionUsageService.recordHeadlessUsage(
+        workspaceId,
+        modelString,
+        usage,
+        providerMetadata,
+        { analyticsSource: PROMPT_CACHE_KEEP_WARM_ANALYTICS_SOURCE }
+      );
+      workspaceService.emit("analyticsIngest", { workspaceId });
+      if (recorded === undefined) return;
+      workspaceService.emitChatEvent(workspaceId, {
+        type: "session-usage-delta",
+        workspaceId,
+        sourceWorkspaceId: workspaceId,
+        byModelDelta: { [recorded.model]: recorded.usage },
+        timestamp: Date.now(),
+      });
+    },
+  });
+  services.turnRequestBuilderBindings.promptCacheKeepWarm = keepWarm;
+  workspaceService.setPromptCacheKeepWarm(keepWarm);
 }
