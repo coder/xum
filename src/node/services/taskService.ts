@@ -911,15 +911,16 @@ function buildBusyOwnerSubagentAttentionPrompt(allFailed: boolean, bashOnly: boo
   );
 }
 
+/** The units JSON.stringify writes as a two-character escape: `"`, `\\` and \b \t \n \f \r. */
+const JSON_SHORT_ESCAPES: ReadonlySet<number> = new Set([0x22, 0x5c, 0x08, 0x09, 0x0a, 0x0c, 0x0d]);
+
 /**
- * The characters JSON.stringify writes for one UTF-16 unit outside a surrogate pair: `\"`, `\\` and
- * the short control escapes take 2, other control characters and lone surrogates (`\uXXXX`) 6.
+ * The characters JSON.stringify writes for one UTF-16 unit outside a surrogate pair: 2 for a
+ * short escape, 6 (`\uXXXX`) for another control character or a lone surrogate, else 1.
  */
 function jsonEscapedWidth(code: number): number {
-  if (code === 0x22 || code === 0x5c) return 2;
-  if (code === 0x08 || code === 0x09 || code === 0x0a || code === 0x0c || code === 0x0d) return 2;
-  if (code < 0x20 || (code >= 0xd800 && code <= 0xdfff)) return 6;
-  return 1;
+  if (JSON_SHORT_ESCAPES.has(code)) return 2;
+  return code < 0x20 || (code & 0xf800) === 0xd800 ? 6 : 1;
 }
 
 /**
