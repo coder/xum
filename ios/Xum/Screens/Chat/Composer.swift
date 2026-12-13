@@ -8,6 +8,7 @@ import UniformTypeIdentifiers
 /// on regular width.
 struct Composer: View {
     @Binding var text: String
+    var focused: FocusState<Bool>.Binding
     /// The caret, for the inline `$skill` and `@file` menus.
     var selection: Binding<TextSelection?>?
     @Binding var agent: String
@@ -63,11 +64,13 @@ struct Composer: View {
     var proActive = false
     /// A deliberate thinking tap (picker slider or segments) marks the chat's thinking pick;
     /// the clamp a model row applies is not a pick (issue #8502 item 4).
-    var onPickThinking: (() -> Void)? = nil
+    var onPickThinking: ((ThinkingLevel) -> Void)? = nil
 
     @Environment(AppModel.self) private var app
     @Environment(\.horizontalSizeClass) private var sizeClass
-    @FocusState private var focused: Bool
+    @State private var rowWidth: CGFloat?
+    @ScaledMetric(relativeTo: .subheadline) private var chipSpace: CGFloat = 150
+    private static let minimumFieldWidth: CGFloat = 150
     @State private var showModels = false
     @State private var showPhotos = false
     @State private var showFiles = false
@@ -81,7 +84,13 @@ struct Composer: View {
         !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !attachments.isEmpty || !reviews.isEmpty
     }
 
-    private var regular: Bool { sizeClass == .regular }
+    private var showsSend: Bool { !isStreaming || hasContent || sending }
+
+    // Reserve Stop and Send together so typing during a turn never moves the field to a
+    // different branch of the view tree and drops keyboard focus.
+    private var inlineField: Bool {
+        sizeClass == .regular && (rowWidth ?? .infinity) >= chipSpace + Self.minimumFieldWidth + 4 * XumMetrics.touchTarget
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -97,38 +106,38 @@ struct Composer: View {
                     field
                     actionButtons
                 }
-            } else if regular {
-                HStack(alignment: .center, spacing: ComposerMetrics.spacing) {
+            } else if inlineField {
+                HStack(spacing: 0) {
                     agentChip
-                    field.padding(.horizontal, 6)
-                    // The field gives up width first: the chip keeps the whole model name.
-                    modelChip(full: true)
-                    contextRing
-                    attachButton
-                    actionButtons
+                    field.padding(.horizontal, 10).frame(minWidth: Self.minimumFieldWidth)
+                    modelChip
+                    actions
                 }
             } else {
                 field
-                // One bar for roomy rows (full model name), one tight fallback: the thinking level
-                // always stays (the web ThinkingSelector keeps the label visible at every width)
-                // while the name truncates first (the web ModelSelector truncates the model label
-                // before the level, #8502). ViewThatFits measures candidates at their ideal
-                // widths, so a truncating-name rung cannot win by measuring smaller; when no rung
-                // fits, the last child renders under the real proposal and its compressible name
-                // truncates while the fixedSize level survives.
-                ViewThatFits(in: .horizontal) {
-                    controlBar(fullModelName: true, tight: false)
-                    controlBar(fullModelName: false, tight: true)
+                let buttons: CGFloat = isStreaming && showsSend ? 4 : 3
+                let wrap = (rowWidth ?? .infinity) + 8 < chipSpace + buttons * XumMetrics.touchTarget
+                let layout = wrap ? AnyLayout(VStackLayout(alignment: .trailing, spacing: 0))
+                                  : AnyLayout(HStackLayout(spacing: 0))
+                layout {
+                    HStack(spacing: ComposerMetrics.spacing) {
+                        agentChip
+                        modelChip
+                        Spacer(minLength: 0)
+                    }
+                    actions
                 }
-                // The control bar reaches 8 pt into the composer's leading padding (the package's
-                // `.k-c2-bar { margin-left: -8px }`), which keeps "Opus 5.5" whole at 393 pt.
+                .environment(\.composerChipsTight, true)
                 .padding(.leading, -8)
             }
         }
-        .padding(.init(top: 12, leading: 14, bottom: 8, trailing: 10))
-        .glassRect(26)
+        .frame(minWidth: 0, maxWidth: .infinity)
+        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { rowWidth = $0 }
+        .padding(.init(top: 8, leading: 14, bottom: 4, trailing: 6))
+        // A Menu lifts its glass ancestor along with the paperclip when the field is empty.
+        .background { Color.clear.glassRect(26).allowsHitTesting(false) }
         .onChange(of: focusRequester?.requests ?? ComposerFocusRequests()) { old, new in
-            if let focus = ComposerFocusRequests.resolve(from: old, to: new) { focused = focus }
+            if let focus = ComposerFocusRequests.resolve(from: old, to: new) { focused.wrappedValue = focus }
         }
         .photosPicker(isPresented: $showPhotos, selection: $photoItems, maxSelectionCount: 10, matching: .images)
         .onChange(of: photoItems) { _, items in
@@ -164,7 +173,7 @@ struct Composer: View {
             .foregroundStyle(XumColor.contentPrimary)
             .lineLimit(1...max(1, maxLines))
             .padding(.horizontal, 2)
-            .focused($focused)
+            .focused(focused)
             .frame(minHeight: oneRow ? ComposerMetrics.roundButton : nil)
             .modifier(PasteImages(enabled: onPick != nil && !sending, attach: attach))
             .background(PlainPunctuation(plain: text.hasPrefix("/")))
@@ -216,41 +225,47 @@ struct Composer: View {
     }
 
     private var agentChip: some View {
-        AgentMenu(agent: $agent, agents: agents) {
+        let descriptor = agents?.first { $0.id == agent }
+        let name = descriptor?.name ?? AgentOption.label(agent)
+        return AgentMenu(agent: $agent, agents: agents) {
             HStack(spacing: 6) {
-                StatusDot(color: AgentOption.color(agent, descriptor: agents?.first { $0.id == agent }), size: 8)
-                Text(agents?.first { $0.id == agent }?.name ?? AgentOption.label(agent))
+                StatusDot(color: AgentOption.color(agent, descriptor: descriptor), size: 8)
+                Text(name).truncationMode(.tail)
             }
-            .fixedSize()
             .composerChip()
+            .frame(minWidth: XumMetrics.touchTarget)
         }
-        .accessibilityLabel("Agent: \(agents?.first { $0.id == agent }?.name ?? AgentOption.label(agent))")
+        .accessibilityLabel("Agent: \(name)")
     }
 
-    /// `tight` narrows the gaps and chip padding first, so the model name truncates last.
-    private func controlBar(fullModelName: Bool, tight: Bool) -> some View {
-        HStack(spacing: tight ? ComposerMetrics.spacing - 2 : ComposerMetrics.spacing) {
-            agentChip
-            modelChip(full: fullModelName)
-            Spacer(minLength: 0)
+    private var actions: some View {
+        HStack(spacing: 0) {
             contextRing
             attachButton
             actionButtons
         }
-        .environment(\.composerChipsTight, tight)
+        .fixedSize()
     }
 
-    /// One chip for the model and its thinking level, as in the Coder app.
-    private func modelChip(full: Bool) -> some View {
+    private var modelChip: some View {
         let level = ThinkingPolicy.clamp(thinking, for: modelId)
         let label = autoRouting && autoActive ? "Auto" : ModelName.display(modelId)
         let speed = shownTier == "priority" ? "fast mode" : ultrafast && shownTier == "ultrafast" ? "ultrafast mode" : nil
         return Button { showModels = true } label: {
             HStack(spacing: 5) {
-                Text(label).lineLimit(1).truncationMode(.tail)
-                    .fixedSize(horizontal: full, vertical: false)
-                EffortBars(fraction: EffortBars.fraction(of: level))
-                Text(level.shortLabel).fixedSize()
+                let bars = EffortBars(fraction: EffortBars.fraction(of: level))
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 5) {
+                        Text(label)
+                        bars
+                        Text(level.shortLabel)
+                    }
+                    .fixedSize()
+                    HStack(spacing: 5) {
+                        Text(label).truncationMode(.tail)
+                        bars.fixedSize()
+                    }
+                }
                 if proActive {
                     // The web chip's data-thinking-pro-status badge.
                     Text("PRO")
@@ -288,8 +303,8 @@ struct Composer: View {
     private var contextRing: some View {
         Button { onContext?() } label: {
             ContextRing(fraction: contextFraction ?? 0, color: ContextRing.color(contextFraction ?? 0))
-                .frame(width: ComposerMetrics.ring, height: ComposerMetrics.roundButton)
-                .contentShape(ComposerHitShape(outset: 11))
+                .frame(width: XumMetrics.touchTarget, height: XumMetrics.touchTarget)
+                .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .disabled(onContext == nil)
@@ -324,7 +339,7 @@ struct Composer: View {
             .buttonStyle(.plain)
             .accessibilityLabel("Stop the agent")
         }
-        if !isStreaming || hasContent || sending {
+        if showsSend {
             Button(action: onSend) {
                 Group {
                     if sending { ProgressView().tint(XumColor.contentInvert).controlSize(.small) } else { Image(systemName: "arrow.up") }

@@ -80,6 +80,7 @@ struct ChatView: View {
     /// `@file` completions for the active token in the composer.
     @State private var fileCompletions = FileCompletionLoader()
     @State private var composerSelection: TextSelection?
+    @FocusState private var composerFocused: Bool
     /// The plan card's Revise: the composer asks for plan changes until the next send.
     @State private var revisingPlan = false
     /// A send waiting on the review notes: the draft still holds its text and the notes are still
@@ -1195,7 +1196,7 @@ struct ChatView: View {
                     ? SlashCommands.suggestions(text, skills: store.skills, plugins: store.pluginCommands, experiments: experiments) : []
                 Composer(
                     text: Binding(get: { store.draft.text }, set: { store.draft.setText($0) }),
-                    selection: $composerSelection,
+                    focused: $composerFocused, selection: $composerSelection,
                     // Each agent has its own saved model and thinking, as Implement applies them.
                     agent: Binding(get: { agent }, set: { if $0 != agent { applySettings(for: $0); rememberPick() } }),
                     // A concrete pick ends Auto for its dimension, as the web composer's pick does.
@@ -1236,7 +1237,14 @@ struct ChatView: View {
                     // A deliberate thinking tap marks the pick even when the level stays; the clamp
                     // a model row applies is not a pick (web setThinkingLevel, ThinkingContext.tsx:90,
                     // vs setWorkspaceModelWithOrigin, modelChange.ts:96, which marks only model).
-                    onPickThinking: { rememberPick(); ComposerChoiceMemory.picks[workspaceId]?.thinkingPicked = true }
+                    onPickThinking: { level in
+                        rememberPick()
+                        ComposerChoiceMemory.picks[workspaceId]?.thinkingPicked = true
+                        // Mid-turn nudge with the picked level (not the stale binding value): the
+                        // new level also applies to the running turn's next step (web
+                        // requestActiveTurnThinkingLevel, best effort, silent on errors).
+                        store.requestActiveTurnThinkingLevel(level)
+                    }
                 )
                 .task(id: FileCompletionTaskKey(server: model.servers.currentID, scope: fileScope, token: fileToken)) {
                     fileCompletions.setClient(model.servers.currentClient)
@@ -1245,7 +1253,7 @@ struct ChatView: View {
                 .onGeometryChange(for: CGFloat.self) { $0.frame(in: .named(Self.chatSpace)).minY } action: { composerTop = $0 }
                 // The menu covers the docks and scrolls in the room left above the composer: a
                 // menu in the stack pushed the composer behind the keyboard on the open Duo.
-                .menuAbove {
+                .menuAbove(focused: composerFocused, text: text) {
                     let room = max(composerTop - ComposerBottomPadding.gap - 8, 56)
                     if let fileToken, !fileRows.isEmpty {
                         SlashMenu(suggestions: fileRows, maxHeight: room) { s in

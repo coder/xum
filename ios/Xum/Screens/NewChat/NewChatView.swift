@@ -23,6 +23,7 @@ struct NewChatView: View {
     @State private var forkSourceId: String?
     @State private var message = ""
     @State private var composerSelection: TextSelection?
+    @FocusState private var composerFocused: Bool
     @State private var fileCompletions = FileCompletionLoader()
     @State private var composerTop: CGFloat = 260
     private static let newChatSpace = "newChat"
@@ -39,8 +40,8 @@ struct NewChatView: View {
     @State private var pickedReasoningMode: String?
     /// The user picked Auto routing in the composer: the concrete pick stays the fallback.
     @State private var pickedAutoModel = false
-    /// The selected project's agents, for the bases a custom agent inherits defaults from.
     @State private var agents: [AgentDescriptor]?
+    private var agentPath: String? { startFrom.agentPath(selectedPath) }
     @State private var sending = false
     @State private var error: String?
     @State private var trustPrompt: PendingTrust?
@@ -61,6 +62,11 @@ struct NewChatView: View {
 
     enum StartFrom: String, CaseIterable, Hashable {
         case workspace, scratch, fork
+
+        func agentPath(_ project: String?) -> String? {
+            self == .scratch ? NotifyPreferences.scratchScope : project
+        }
+
         var label: String {
             switch self {
             case .workspace: "Workspace"
@@ -98,6 +104,7 @@ struct NewChatView: View {
                     }
                 }
             }
+            .simultaneousGesture(TapGesture().onEnded { composerFocused = false })
             .listSectionSpacing(16)
             .contentMargins(.top, 4, for: .scrollContent)
             .scrollContentBackground(.hidden)
@@ -108,6 +115,9 @@ struct NewChatView: View {
             // subtree, matching ChatView.
             .safeAreaInset(edge: .bottom, spacing: 0) {
                 composerBar
+                    // A submit in flight owns the draft, so nothing in the composer edits it
+                    // (issue #8656): after menuAbove so the menu itself stays outside the lock.
+                    .disabled(sending)
             }
             .coordinateSpace(.named(Self.newChatSpace))
             // Measured outside the bar: inside it, the List's bottom inset also holds the bar's height.
@@ -153,6 +163,7 @@ struct NewChatView: View {
             }
         }
         .task(id: model.servers.currentID) { await loadCoderInfo() }
+.task(id: [model.servers.currentID, agentPath]) { await loadAgents() }
         // Load the creation draft (and prefill from it once) with the coder info; a server
         // switch returns to this task and re-reads the new server's record into its own store.
         .task(id: startFrom == .workspace ? model.servers.currentID : nil) {
@@ -197,6 +208,8 @@ struct NewChatView: View {
         .onChange(of: selectedPath) { if draft?.loaded == true { draft?.setProjectPath(selectedPath) } }
     }
 
+    private var projects: [Project] { model.list?.creatableProjects ?? [] }
+
     // MARK: Project and fork source
 
     /// The bottom composer bar: the field and controls, with the file-suggestion menu above.
@@ -205,13 +218,14 @@ struct NewChatView: View {
         let fileToken = cursorOffset(in: message).flatMap { FileCompletions.token(in: message, cursor: $0) }
         let fileRows = fileCompletions.suggestions(for: fileScope, token: fileToken, server: model.servers.currentID)
         return Composer(
-            text: $message, selection: $composerSelection, agent: $agentId, modelId: modelBinding,
+            text: $message, focused: $composerFocused, selection: $composerSelection, agent: $agentId, modelId: modelBinding,
             thinking: Binding(get: { thinking }, set: { pickedThinking = $0 }),
-            autoRouting: autoRoutingOn,
+            agents: agents, autoRouting: autoRoutingOn,
             autoActive: autoRoutingOn && selection.autoModel,
             onPickAuto: { pickedAutoModel = true },
             placeholder: "Describe the task", isStreaming: false,
-            // The submit's spinner, and no edits while it runs (issue #8656).
+            // The submit's spinner (issue #8656). New Chat only: ChatView's composer keeps its
+            // own focus and editing behavior while sending.
             sending: sending,
             contextFraction: nil,
             ready: ready,
@@ -233,7 +247,7 @@ struct NewChatView: View {
             await fileCompletions.fetch(scope: fileScope, token: fileToken, server: model.servers.currentID)
         }
         .onGeometryChange(for: CGFloat.self) { $0.frame(in: .named(Self.newChatSpace)).minY } action: { composerTop = $0 }
-        .menuAbove {
+        .menuAbove(focused: composerFocused, text: message) {
             let room = max(composerTop - ComposerBottomPadding.gap - 8, 56)
             if let fileToken, !fileRows.isEmpty {
                 SlashMenu(suggestions: fileRows, maxHeight: room) { s in
@@ -249,8 +263,6 @@ struct NewChatView: View {
         .padding(.bottom, ComposerBottomPadding.value(keyboardUp: keyboardUp, homeIndicatorInset: homeIndicatorInset))
         .animation(.easeOut(duration: 0.25), value: keyboardUp)
     }
-
-    private var projects: [Project] { model.list?.creatableProjects ?? [] }
 
     /// The mode picker: a submit in flight owns this draft (the web's creationProjectLocked),
     /// so switching mode would point the in-flight create at another composer.
@@ -384,16 +396,16 @@ struct NewChatView: View {
         choice = IsolationChoice.projectDefault(model.list?.projectConfigs[path], global: model.serverConfig)
         Task { await loadBranches(path) }
         Task { await loadAvailability(path) }
-        Task { await loadAgents(path) }
     }
 
-    private func loadAgents(_ path: String) async {
-        agents = nil
+    private func loadAgents() async {
         let server = model.servers.currentID
-        guard let client = model.servers.currentClient,
-              let list = await AgentChoices.load(client, discovery: ["projectPath": .string(path)]),
-              selectedPath == path, model.servers.currentID == server else { return }
+        agents = nil
+        guard let path = agentPath, let client = model.servers.currentClient else { return }
+        let list = await AgentChoices.load(client, discovery: ["projectPath": .string(path)])
+        guard !Task.isCancelled, path == agentPath, model.servers.currentID == server else { return }
         agents = list
+        agentId = AgentDescriptor.selection(agentId, preferred: model.defaultAgent, afterDiscovery: list)
     }
 
     // MARK: Where it runs

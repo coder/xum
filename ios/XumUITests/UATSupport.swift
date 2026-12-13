@@ -127,6 +127,20 @@ class UATCase: XCTestCase {
 
     func snap() -> XCUIElementSnapshot? { try? app.snapshot() }
 
+    func texts(containing s: String) -> [String] {
+        guard let root = snap() else { return [] }
+        return root.all { ($0.elementType == .staticText || $0.elementType == .textView || $0.elementType == .other) && $0.label.contains(s) }.map(\.label)
+    }
+
+    func waitText(_ s: String, timeout: TimeInterval) -> Bool {
+        let deadline = Date().addingTimeInterval(timeout)
+        while Date() < deadline {
+            if !texts(containing: s).isEmpty { return true }
+            usleep(400_000)
+        }
+        return false
+    }
+
     @discardableResult
     func sample(_ step: String, _ pick: [String: (XCUIElementSnapshot) -> Bool], labelsIn band: CGRect? = nil) -> UATReport.Sample {
         let t = Date().timeIntervalSince1970
