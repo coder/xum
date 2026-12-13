@@ -79,3 +79,80 @@ extension SendPipelineTests {
         #expect(s.draft.visibleAttachments.map(\.filename) == ["a.txt"])
     }
 }
+
+extension SendPipelineTests {
+    private func pending(_ name: String) -> DraftAttachment {
+        DraftAttachment(kind: .pendingFile(dataBase64: Data("file".utf8).base64EncodedString(), sizeBytes: 4),
+                        mediaType: "text/plain", filename: name)
+    }
+
+    private func chatStore(_ server: FakeServer) -> ChatStore {
+        ChatStore(workspaceId: "ws", client: APIClient(baseURL: URL(string: "http://127.0.0.1:1")!, token: "t"),
+                  call: { try await server.call($0, $1) })
+    }
+
+    /// Waits until the recorded calls include the procedure, bounded so a dead send fails fast.
+    private func waitForCall(_ procedure: String, on server: FakeServer) async throws {
+        for _ in 0..<100 {
+            if !server.bodies(procedure).isEmpty { return }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+    }
+
+    /// Pending files a first send's stage failure handed back stage on the workspace composer's
+    /// send (the web's stageAttachments): the chips swap to staged in place and the message
+    /// carries the `<attached-files>` notice with the staged paths.
+    @Test func aSendStagesThePendingFilesItsDraftHolds() async throws {
+        let server = FakeServer()
+        let s = chatStore(server)
+        s.draft.applyEvent(["type": "snapshot", "drafts": []])
+        s.draft.setText("hi")
+        let file = pending("notes.txt")
+        s.draft.addAttachments([file])
+        server.answers["workspace/stageAttachment"] =
+            ["data": ["stagedPath": "/ws/staged/1-notes.txt", "sizeBytes": 4, "mediaType": "text/plain", "filename": "notes.txt"]]
+        let send = Task { try await s.send("hi", attachments: s.draft.visibleAttachments, model: "m", agentId: "exec", thinking: nil) }
+        try await waitForCall("workspace/sendMessage", on: server)
+        let staged = try #require(server.bodies("workspace/stageAttachment").first)
+        #expect(staged["filename"]?.string == "notes.txt")
+        #expect(staged["dataBase64"]?.string == Data("file".utf8).base64EncodedString())
+        // The chips swapped before the send: the notice carries the staged path, not a promise.
+        let notice = try #require(server.bodies("workspace/sendMessage").first?["message"]?.string)
+        #expect(notice.hasPrefix("hi"))
+        #expect(notice.contains("<attached-files>"))
+        #expect(notice.contains("/ws/staged/1-notes.txt"))
+        server.finishSend()
+        let ok = try await send.value
+        #expect(ok)
+        // The pending chip swapped in place (same id) to the staged file: a retry would not
+        // stage it again, and the in-flight send hides it from the composer meanwhile.
+        #expect(s.draft.attachments.count == 1)
+        #expect(s.draft.attachments.first?.id == file.id)
+        guard case .staged(let path, _)? = s.draft.attachments.first?.kind else {
+            Issue.record("expected a staged chip, got \(String(describing: s.draft.attachments.first?.kind))")
+            return
+        }
+        #expect(path == "/ws/staged/1-notes.txt")
+    }
+
+    /// A staging failure fails closed: nothing sends, and the draft keeps its pending chip and
+    /// text, so a retry stages again (the first send's outcome, on the workspace composer).
+    @Test func aSendWhoseStagingFailsKeepsTheDraftAndSendsNothing() async throws {
+        let server = FakeServer()
+        let s = chatStore(server)
+        s.draft.applyEvent(["type": "snapshot", "drafts": []])
+        s.draft.setText("hi")
+        s.draft.addAttachments([pending("notes.txt")])
+        server.failures["workspace/stageAttachment"] = APIError.http(500, "\"Server error\"")
+        let ok = try await s.send("hi", attachments: s.draft.visibleAttachments, model: "m", agentId: "exec", thinking: nil)
+        #expect(!ok)
+        #expect(server.bodies("workspace/sendMessage").isEmpty)
+        #expect(server.bodies("drafts/beginSend").isEmpty)
+        #expect(s.draft.text == "hi")
+        #expect(s.draft.visibleAttachments.count == 1)
+        if case .pendingFile? = s.draft.visibleAttachments.first?.kind {} else {
+            Issue.record("expected the pending chip to survive")
+        }
+        #expect(s.notSent?.reason == "Failed to save attached file(s) into the workspace. notes.txt: Server error")
+    }
+}

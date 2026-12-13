@@ -1183,6 +1183,22 @@ reviews: [JSONValue] = [], model: String, agentId: String, thinking: ThinkingLev
             // on agent-task workspaces; a one-shot does not persist settings, so it skips it.
             options["aiSelectionIntent"] = aiSelectionIntent
         }
+        // Pending files (a first send's stage failure handed them back) stage here, as the web's
+        // workspace composer does: a send never goes out without the file its composer shows,
+        // and the notice would misrepresent the workspace contents without it. A staging failure
+        // keeps the draft (the chips stay pending, the text is untouched) and reports, so the
+        // retry can stage again once connectivity recovers.
+        var attachments = attachments
+        let pending = attachments.filter { if case .pendingFile = $0.kind { true } else { false } }
+        if !pending.isEmpty {
+            let (staged, failures) = await FirstSend.stage(call, workspaceId: workspaceId, pending)
+            if !failures.isEmpty {
+                reportNotSent(FirstSend.stagingError(failures))
+                return false
+            }
+            for s in staged { draft.replaceAttachment(s) }
+            attachments = attachments.map { a in staged.first { $0.id == a.id } ?? a }
+        }
         let authored = StagedAttachmentNotice.append(message ?? oneShot?.message ?? ComposerDraft.messageText(text), attachments)
         if !reviews.isEmpty {
             meta["reviews"] = .array(reviews)

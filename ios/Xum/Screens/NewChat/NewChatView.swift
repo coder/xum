@@ -60,6 +60,18 @@ struct NewChatView: View {
     /// no draft on the web either.
     private var draft: CreationDraftStore? { startFrom == .workspace ? model.creationDraftStore() : nil }
 
+    /// The composer's text binding: a user edit (typing, the file menu) persists to the draft,
+    /// while the sheet's own resets (a server switch, a finished send) set `message` directly and
+    /// persist nothing. An observed change cannot tell these apart, and a programmatic reset
+    /// would save an empty text over the server the sheet just switched to (the switch's own
+    /// reset must not erase that server's draft).
+    private var composerText: Binding<String> {
+        Binding(get: { message }, set: {
+            message = $0
+            draft?.setText($0)
+        })
+    }
+
     enum StartFrom: String, CaseIterable, Hashable {
         case workspace, scratch, fork
 
@@ -206,11 +218,10 @@ struct NewChatView: View {
             prefillDone = false
             select(selectedPath)
         }
-        // The draft mirrors the composer, and the form's project it holds, so reopening the
-        // sheet (or opening it on the desktop) shows what was typed. Saves are partial. The
-        // stored record is the authority for the project until its load answered: the sheet's
-        // auto-selection is not the user's pick and must not overwrite it.
-        .onChange(of: message) { draft?.setText(message) }
+        // The draft mirrors the composer's user edits through composerText (its setter); the
+        // programmatic resets below deliberately do not persist. The stored record is the
+        // authority for the project until its load answered: the sheet's auto-selection is not
+        // the user's pick and must not overwrite it.
         .onChange(of: selectedPath) { if draft?.loaded == true { draft?.setProjectPath(selectedPath) } }
     }
 
@@ -224,7 +235,7 @@ struct NewChatView: View {
         let fileToken = cursorOffset(in: message).flatMap { FileCompletions.token(in: message, cursor: $0) }
         let fileRows = fileCompletions.suggestions(for: fileScope, token: fileToken, server: model.servers.currentID)
         return Composer(
-            text: $message, focused: $composerFocused, selection: $composerSelection, agent: $agentId, modelId: modelBinding,
+            text: composerText, focused: $composerFocused, selection: $composerSelection, agent: $agentId, modelId: modelBinding,
             thinking: Binding(get: { thinking }, set: { pickedThinking = $0 }),
             agents: agents, autoRouting: autoRoutingOn,
             autoActive: autoRoutingOn && selection.autoModel,
@@ -259,7 +270,7 @@ struct NewChatView: View {
                 SlashMenu(suggestions: fileRows, maxHeight: room) { s in
                     let picked = FileCompletions.apply(s, token: fileToken, to: message)
                     fileCompletions.clear()
-                    message = picked.text
+                    composerText.wrappedValue = picked.text
                     composerSelection = TextSelection(insertionPoint: picked.text.index(picked.text.startIndex, offsetBy: picked.cursor))
                 }
             }
@@ -739,6 +750,10 @@ struct NewChatView: View {
                 guard let project = selectedProject else { return }
                 // The form stays editable while this runs: remember what was submitted.
                 let (submitted, submittedChoice, devcontainerPath) = (options, choice, devcontainer.path)
+                // The delete after the success removes exactly what this submit wrote; captured
+                // now, an edit a reopened sheet makes while the create runs survives as the
+                // fresh draft.
+                let submission = submittedDraft?.submissionSnapshot()
                 id = try await model.createWorkspace(projectPath: project.path, runtimeConfig: submittedChoice.runtimeConfig(submitted, devcontainerPath: devcontainerPath),
                                                      trunk: trunk.flatMap { branchNames?.contains($0) == true ? $0 : nil },
                                                      message: message, model: modelId, agentId: agentId, thinking: thinking, selection: selectionOptions,
@@ -747,7 +762,7 @@ struct NewChatView: View {
                 // The workspace exists: the submitted draft's job is done (the send keeps
                 // running in it); a failed create leaves it for the user's retry. Deleting the
                 // captured store only: a server switch made the sheet hold another one.
-                if let submittedDraft { Task { await submittedDraft.delete() } }
+                if let submittedDraft { Task { await submittedDraft.delete(submission: submission) } }
             }
             message = ""
             // Only this sheet: by now the user may have opened another one.

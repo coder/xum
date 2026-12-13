@@ -15,7 +15,7 @@ final class CreationDraftStore {
     /// record's file name on the backend (`DRAFT_ID_PATTERN`). The draft is independent of the
     /// project: changing the picker is an ordinary update of the same draft.
     let draftId: String
-    private let call: Call
+    private var call: Call
 
     private(set) var text = ""
     private(set) var attachments: [DraftAttachment] = []
@@ -54,6 +54,14 @@ final class CreationDraftStore {
         self.init(draftId: draftId, call: { try await client.call($0, $1) })
     }
 
+    /// Reconnects the store's calls to a fresh client (a re-authenticated credential or a changed
+    /// address hands one out on every reconnect): the next load or save uses it, so persistence
+    /// does not keep an expired token or an obsolete endpoint until the app restarts. Local
+    /// content and pending edits stay.
+    func setClient(_ client: APIClient) {
+        call = { try await client.call($0, $1) }
+    }
+
     private var scope: JSONValue { ["kind": "creation", "draftId": .string(draftId)] }
 
     /// What the user wrote: text or an attachment (the web's hasCreationDraftContent, without a
@@ -89,6 +97,21 @@ final class CreationDraftStore {
         let record = v["data"] ?? v
         guard record != .null, record["id"]?.string == draftId else {
             loaded = true
+            // The record is gone (the desktop deleted or consumed it): what this store still
+            // holds of it is stale (the sheet would restore deleted text), and partial updates
+            // would be refused ("This draft was deleted"), bricking the draft. It becomes an
+            // unpersisted draft again: fields an unsaved edit touched stay (they are newer than
+            // what was deleted), the rest returns to blank, and the next save recreates the
+            // record completely.
+            if persisted || maybeSaved {
+                persisted = false
+                stored = nil
+                createdAt = 0
+                if pendingSave?["text"] == nil { text = "" }
+                if pendingSave?["attachments"] == nil { attachments = [] }
+                if pendingSave?["projectPath"] == nil { projectPath = nil }
+                if pendingSave?["subProjectPath"] == nil { subProjectPath = nil }
+            }
             resumeWrites()
             return
         }
@@ -312,26 +335,51 @@ final class CreationDraftStore {
 
     // MARK: - Delete
 
-    /// Removes the record and drops the local draft. Never throws: the first request deletes
-    /// whatever the record holds; a retry conditions on the record this store last knew, so it
-    /// cannot remove what another client saved after the first try failed.
-    func delete() async {
-        await deleteRecord()
-        // Edits typed while the delete ran: the record is gone (or being retried), so they
-        // make the fresh record the reopened sheet saves to.
+    /// What a submitted create consumed, captured between the send's flush and the create: the
+    /// delete that follows the success removes exactly this, so an edit made while the create
+    /// ran (the sheet dismissed and reopened) survives as the fresh draft.
+    struct Submission {
+        let record: JSONValue?
+        let text: String
+        let attachments: [DraftAttachment]
+        let projectPath: String?
+        let subProjectPath: String?
+    }
+
+    func submissionSnapshot() -> Submission {
+        Submission(record: stored, text: text, attachments: attachments, projectPath: projectPath, subProjectPath: subProjectPath)
+    }
+
+    /// Removes the record the submission wrote and drops its content. A field edited after the
+    /// submission (a reopened sheet's) is newer: it stays, and once the delete settles its
+    /// pending save rebuilds the record (or keeps the one a newer save already rebuilt). Never
+    /// throws: every attempt carries `ifStored` (the record as the submission knew it, the
+    /// first one included), so a save that landed after the submission - a newer generation
+    /// owns the record - keeps it, and a lost reply retries on the same condition: it cannot
+    /// remove content the submission did not write.
+    func delete(submission: Submission?) async {
+        await deleteRecord(submission)
         resumeWrites()
     }
 
-    private func deleteRecord() async {
+    private func deleteRecord(_ submission: Submission?) async {
         deleting = true
         defer { deleting = false }
         saveTask?.cancel()
         saveTask = nil
-        pendingSave = nil
-        text = ""
-        attachments = []
-        projectPath = nil
-        subProjectPath = nil
+        if let s = submission {
+            // A field the submission wrote clears; one edited since stays with its pending save.
+            if text == s.text { text = "" }
+            if attachments == s.attachments { attachments = [] }
+            if projectPath == s.projectPath { projectPath = nil }
+            if subProjectPath == s.subProjectPath { subProjectPath = nil }
+        } else {
+            pendingSave = nil
+            text = ""
+            attachments = []
+            projectPath = nil
+            subProjectPath = nil
+        }
         loaded = false
         if loadFailed {
             // The load failed: nothing was written, so there is no record to remove.
@@ -347,17 +395,15 @@ final class CreationDraftStore {
         guard persisted || maybeSaved else { return }
         maybeSaved = false
         persisted = false
-        let record = stored
+        let condition = submission?.record ?? stored
         stored = nil
-        var sent = false
         for attempt in 0..<Self.deleteLimit {
             do {
                 var body: [String: JSONValue] = ["scope": scope]
-                if sent, let record { body["ifStored"] = record }
+                if let condition { body["ifStored"] = condition }
                 _ = try await call("drafts/deleteCreation", .object(body))
                 return
             } catch {
-                sent = true
                 if attempt + 1 < Self.deleteLimit { try? await Task.sleep(for: Self.retryDelay(attempt)) }
             }
         }

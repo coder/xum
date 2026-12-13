@@ -25,8 +25,10 @@ enum FirstSend {
     /// Stages the files the creation draft held. A creation draft has no worktree, so the files
     /// that are not images or PDFs wait there as pending-file attachments until the workspace
     /// exists; each becomes a staged attachment (the pending id is kept, so a retry's chips swap
-    /// in place). Provider attachments need no staging: they ride the send as file parts.
-    private static func stage(_ call: Call, workspaceId id: String, _ attachments: [DraftAttachment])
+    /// in place). Provider attachments need no staging: they ride the send as file parts. The
+    /// workspace composer reuses this to stage the pending files a first send's failure handed
+    /// back to it.
+    static func stage(_ call: Call, workspaceId id: String, _ attachments: [DraftAttachment])
     async -> (staged: [DraftAttachment], failures: [(filename: String, error: String)]) {
         var staged: [DraftAttachment] = []
         var failures: [(filename: String, error: String)] = []

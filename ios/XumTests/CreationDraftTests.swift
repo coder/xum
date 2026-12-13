@@ -196,7 +196,7 @@ struct CreationDraftTests {
         await settle()
         #expect(server.bodies("drafts/updateCreation").isEmpty)
         #expect(s.saveError == nil)
-        await s.delete()
+        await s.delete(submission: nil)
         #expect(server.bodies("drafts/deleteCreation").isEmpty)
         #expect(s.text == "" && s.attachments.isEmpty)
         // A later load retries: the stored record hydrates into the emptied draft.
@@ -208,20 +208,21 @@ struct CreationDraftTests {
         #expect(s.projectPath == "/p/app")
     }
 
-    /// The first delete removes whatever the record holds; a retry that fails first conditions
-    /// on the record this store last knew, so it cannot delete another client's newer draft.
-    @Test func aDeleteRetriesConditionedOnTheRecordItKnew() async throws {
+    /// Every delete attempt conditions on the record the delete is for (the first one included),
+    /// so a record another client or a newer generation rewrote survives it.
+    @Test func aDeleteCarriesTheRecordItKnewOnEveryAttempt() async throws {
         let server = CreationFakeServer()
         server.record = record()
         let s = store(server)
         await s.load()
         server.failingDeletes = 1
-        let delete = Task { await s.delete() }
+        let delete = Task { await s.delete(submission: nil) }
         while server.bodies("drafts/deleteCreation").count < 2 { try await Task.sleep(for: .milliseconds(10)) }
         let attempts = server.bodies("drafts/deleteCreation")
-        #expect(attempts.first?["ifStored"] == nil)
-        let known = try #require(attempts.last?["ifStored"]?.object)
-        #expect(known["id"]?.string == "ios-1" && known["text"]?.string == "old")
+        for a in attempts {
+            let known = try #require(a["ifStored"]?.object)
+            #expect(known["id"]?.string == "ios-1" && known["text"]?.string == "old")
+        }
         await delete.value
         #expect(server.record == nil)
         #expect(s.text == "" && s.attachments.isEmpty)
@@ -236,7 +237,7 @@ struct CreationDraftTests {
         await s.load()
         server.failingDeletes = 1
         server.recordChangedElsewhere = true
-        let delete = Task { await s.delete() }
+        let delete = Task { await s.delete(submission: nil) }
         while server.bodies("drafts/deleteCreation").count < 2 { try await Task.sleep(for: .milliseconds(10)) }
         await delete.value
         #expect(server.record != nil)
@@ -251,7 +252,7 @@ struct CreationDraftTests {
         let s = store(server)
         await s.load()
         #expect(s.text == "old")
-        let delete = Task { await s.delete() }
+        let delete = Task { await s.delete(submission: nil) }
         while server.bodies("drafts/deleteCreation").isEmpty { try await Task.sleep(for: .milliseconds(10)) }
         // The reopened sheet's load starts empty; its edit and project hold while the delete runs.
         await s.load()
@@ -268,6 +269,98 @@ struct CreationDraftTests {
         #expect(saves.count == 1)
         #expect(saves.first?["text"]?.string == "kept")
         #expect(saves.first?["projectPath"]?.string == "/p/auto")
+    }
+
+    /// An edit a reopened sheet makes while the create runs is newer than the submission: the
+    /// create's delete removes only the submitted record, and the kept edit rebuilds the draft.
+    @Test func anEditTypedWhileACreateRunsSurvivesItsDelete() async throws {
+        let server = CreationFakeServer()
+        server.record = record()
+        let s = store(server)
+        await s.load()
+        s.setText("submitted")
+        s.setProjectPath("/p/app")
+        await waitDebounce()
+        try await s.flush()
+        let submission = s.submissionSnapshot()
+        // The sheet reopens and the user edits while the create still runs.
+        s.setText("newer")
+        await s.delete(submission: submission)
+        #expect(server.record == nil)
+        #expect(s.text == "newer")
+        // The sheet reopens: its load finds no record and keeps the newer edit, which rebuilds
+        // the record as a fresh create once the sheet adopts a project.
+        await s.load()
+        s.setProjectPath("/p/app")
+        await waitDebounce()
+        let saves = server.bodies("drafts/updateCreation")
+        #expect(saves.count == 2)
+        #expect(saves.last?["text"]?.string == "newer")
+        #expect(saves.last?["manualName"]?.string == "")
+        #expect(saves.last?["createdAt"]?.double != nil)
+    }
+
+    /// A newer save that landed between the submission and its delete means the record already
+    /// belongs to the newer generation: the delete (conditioned on the submitted record) keeps it.
+    @Test func aNewerSaveAfterTheSubmissionSurvivesItsDelete() async throws {
+        let server = CreationFakeServer()
+        server.record = record()
+        let s = store(server)
+        await s.load()
+        s.setText("submitted")
+        s.setProjectPath("/p/app")
+        await waitDebounce()
+        try await s.flush()
+        let submission = s.submissionSnapshot()
+        s.setText("newer")
+        await waitDebounce()
+        #expect(server.record?["text"]?.string == "newer")
+        await s.delete(submission: submission)
+        #expect(server.record?["text"]?.string == "newer")
+        #expect(s.text == "newer")
+    }
+
+    /// A reload that finds no record (the desktop deleted or consumed the draft) reconciles the
+    /// store to unpersisted: the stale content goes, and the next save recreates the record
+    /// completely instead of sending partial updates the backend refuses.
+    @Test func aMissingRecordReconcilesToUnpersistedAndRecreates() async throws {
+        let server = CreationFakeServer()
+        server.record = record()
+        let s = store(server)
+        await s.load()
+        #expect(s.text == "old")
+        server.record = nil
+        await s.load()
+        #expect(s.loaded == true && s.text == "")
+        s.setText("hello")
+        s.setProjectPath("/p/app")
+        await waitDebounce()
+        let saves = server.bodies("drafts/updateCreation")
+        #expect(saves.count == 1)
+        #expect(saves.first?["text"]?.string == "hello")
+        #expect(saves.first?["manualName"]?.string == "")
+        #expect(saves.first?["createdAt"]?.double != nil)
+        #expect(s.saveError == nil)
+        #expect(server.record?["text"]?.string == "hello")
+    }
+
+    /// An unsaved edit typed before the load that finds the record missing survives the
+    /// reconcile: it is newer than what was deleted.
+    @Test func aMissingRecordKeepsTheEditsTypedBeforeItsLoad() async throws {
+        let server = CreationFakeServer()
+        server.record = record()
+        let s = store(server)
+        await s.load()
+        server.record = nil
+        s.setText("typed early")
+        await s.load()
+        #expect(s.text == "typed early")
+        s.setProjectPath("/p/app")
+        await waitDebounce()
+        let saves = server.bodies("drafts/updateCreation")
+        #expect(saves.count == 1)
+        #expect(saves.first?["text"]?.string == "typed early")
+        #expect(saves.first?["manualName"]?.string == "")
     }
 
     /// Per-install ids: one per server, kept across calls; a store per server, so a draft typed
@@ -335,7 +428,7 @@ struct CreationDraftTests {
         #expect(server.bodies("drafts/updateCreation").isEmpty)
         let box = DoneBox()
         let flusher = Task { try await s.flush(); box.flushDone = true }
-        let deleter = Task { await s.delete(); box.deleteDone = true }
+        let deleter = Task { await s.delete(submission: nil); box.deleteDone = true }
         let end = Date().addingTimeInterval(2)
         while (!box.flushDone || !box.deleteDone), Date() < end { try await Task.sleep(for: .milliseconds(10)) }
         #expect(box.flushDone && box.deleteDone)
@@ -491,6 +584,55 @@ struct CreationDraftTests {
         #expect(n == 0)
         // Oversized files come off with the load: they are never read further.
         #expect(NewChatView.processingAfterLoad(3, picked: 3, returned: 3, oversized: 2) == 1)
+    }
+
+    /// A reconnect (a re-authenticated credential or a changed address) repoints the cached
+    /// draft's client: its next save goes to the fresh endpoint, and the edit the stale client
+    /// could not save stays in the draft for it.
+    @Test func aReconnectRepointsTheCachedDraftAndItsNextSaveSucceeds() async throws {
+        @MainActor final class Hits {
+            var calls: [(port: Int?, update: Bool, body: JSONValue?)] = []
+            func add(_ req: URLRequest) async {
+                let data = req.httpBody ?? Data()
+                calls.append((req.url?.port, req.url?.path.contains("updateCreation") == true, JSONValue.parse(data)))
+            }
+            func updates() -> [(port: Int?, body: JSONValue?)] { calls.filter { $0.update }.map { ($0.port, $0.body) } }
+        }
+        let hits = Hits()
+        func client(_ port: Int, updateSucceeds: Bool) -> APIClient {
+            APIClient(baseURL: URL(string: "http://127.0.0.1:\(port)")!, credential: ServerCredential.token("t"),
+                      transport: HTTPTransport { req in
+                          await hits.add(req)
+                          if !updateSucceeds, req.url?.path.contains("updateCreation") == true {
+                              return (Data(#"{"error":"Unauthorized"}"#.utf8),
+                                      HTTPURLResponse(url: req.url!, statusCode: 401, httpVersion: nil, headerFields: nil)!)
+                          }
+                          let data: JSONValue = req.url?.path.contains("updateCreation") == true
+                              ? ["success": true, "data": ["record": ["id": .string("ios-1"), "createdAt": .number(1_000)]]]
+                              : ["success": true, "data": ["id": .string("ios-1"), "text": .string("old"), "attachments": [],
+                                                           "projectPath": .string("/p/app"), "subProjectPath": .null, "createdAt": .number(1_000),
+                                                           "manualName": .string(""), "ai": .object([:]), "intent": .object([:]),
+                                                           "auto": .object([:]), "execution": .null]]
+                          return (try JSONEncoder().encode(data),
+                                  HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!)
+                      })
+        }
+        let s = CreationDraftStore(draftId: "ios-1", client: client(1, updateSucceeds: false))
+        await s.load()
+        #expect(hits.calls.first?.port == 1)
+        s.setText("typed")
+        await waitDebounce()
+        // The stale client's credential is expired: the save fails and the edit stays due.
+        #expect(hits.updates().count == 1 && hits.updates().first?.port == 1)
+        #expect(s.text == "typed" && s.saveError != nil)
+        // The reconnect hands out a fresh client: the next edit's retry saves through it.
+        s.setClient(client(2, updateSucceeds: true))
+        s.setText("typed now")
+        await waitDebounce()
+        let updates = hits.updates()
+        #expect(updates.count == 2 && updates.last?.port == 2)
+        #expect(updates.last?.body?["text"]?.string == "typed now")
+        #expect(s.saveError == nil && s.unsaved == false)
     }
 
     private static let serversFixture = """

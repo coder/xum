@@ -411,6 +411,12 @@ final class ComposerDraft {
         scheduleWrite()
     }
 
+    /// Swaps one attachment in place by id (a pending file's staged replacement, which keeps the
+    /// pending id): the chip stays where it is and the draft persists the staged path.
+    func replaceAttachment(_ replacement: DraftAttachment) {
+        updateAttachments { $0.map { $0.id == replacement.id ? replacement : $0 } }
+    }
+
     func addAttachments(_ added: [DraftAttachment]) {
         guard !added.isEmpty else { return }
         updateAttachments { $0 + added }

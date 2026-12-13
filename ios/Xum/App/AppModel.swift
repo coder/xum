@@ -627,6 +627,9 @@ final class AppModel {
         nearby.suspended = inDemo
         guard let c = servers.currentClient else { list = nil; return }
         let serverId = servers.currentID
+        // The cached creation draft reconnects too (a re-authenticated credential or a changed
+        // address): its next load or save uses the fresh client, its unsaved edits stay.
+        if let serverId { creationDrafts[serverId]?.setClient(c) }
         let l = WorkspaceListStore(client: c, serverID: serverId)
         // The demo's scripted turns never notify.
         if !inDemo { l.onAlert = { [weak self] in self?.postAlert($0, serverId) } }
