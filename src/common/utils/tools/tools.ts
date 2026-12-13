@@ -1006,6 +1006,100 @@ export function getForcedXaiSearchToolNames(
 }
 
 /**
+ * The provider-native web tools a model gets; a native web_fetch replaces Xum's. Bash-only mode
+ * gets none: its model calls bash and attach_file alone, a native tool's schema would ride every
+ * request's prompt prefix (Anthropic's web_search is about 2.4k tokens), and the bridge cannot run
+ * one. Xum's web_fetch stays, so bash-only fetches pages with `xum tool web_fetch`. Provider SDKs
+ * load lazily, so startup does not load them all.
+ */
+async function providerWebTools(
+  provider: string,
+  capabilityModelString: string,
+  capabilityModelId: string,
+  config: ToolConfiguration
+): Promise<Record<string, Tool>> {
+  if (config.bashVariant === "bashOnly") return {};
+  switch (provider) {
+    case "anthropic":
+      return anthropicWebTools(capabilityModelId, config);
+    case "openai":
+      return openaiWebTools(capabilityModelId, config);
+    case "xai":
+      return xaiWebTools(capabilityModelString, config);
+    // Gemini (google, google-vertex) gets no built-in tools: google_search broke Gemini's
+    // implicit caching, and agents never called it or url_context.
+    default:
+      return {};
+  }
+}
+
+async function anthropicWebTools(
+  capabilityModelId: string,
+  config: ToolConfiguration
+): Promise<Record<string, Tool>> {
+  const { anthropic } = await import("@ai-sdk/anthropic");
+  // Tool hooks (.xum/tool_pre, .xum/tool_post) can run only here (trusted project). A
+  // provider-native tool runs on the provider, so no hook can gate it. While hooks can run,
+  // fetch goes through Xum's hook-wrapped client web_fetch instead of native fetch
+  // (Anthropic web_fetch_20250910), so every fetch is gated, including
+  // after a hook is added mid-turn: withHooks finds hook files again on each call. User
+  // decision (#5840, Option A): trusted projects lose native fetch even with no hook file.
+  // Native web search has no client version and stays unhooked.
+  const hooksCanRun = deriveToolHookConfig(config) !== null;
+
+  // webFetch_20250910 was introduced with the Claude 4.6 generation.
+  // Sending it to an older model (e.g. claude-sonnet-4-5) causes an API error,
+  // so only override web_fetch when the model is >= 4.6.
+  //
+  // Known limitations when the native override is active:
+  // - Cannot reach private/localhost URLs (Anthropic's servers can't see workspace network).
+  // - Not bridgeable in the PTC sandbox because provider-native tools have no execute().
+  // - Tool hooks are skipped (no execute()), so it is used only where hooks cannot run.
+  // - Only the first-party API runs it: proxies and Vertex/Bedrock reject the whole
+  //   request on the unknown tool type, so those routes keep the client web_fetch.
+  return {
+    // Provider-specific tool types are compatible with Tool at runtime
+    web_search: anthropic.tools.webSearch_20250305({ maxUses: 1000 }) as Tool,
+    ...(offersAnthropicNativeWebFetch(capabilityModelId, hooksCanRun, config) && {
+      web_fetch: anthropic.tools.webFetch_20250910({ maxUses: 1000 }) as Tool,
+    }),
+  };
+}
+
+async function openaiWebTools(
+  capabilityModelId: string,
+  config: ToolConfiguration
+): Promise<Record<string, Tool>> {
+  // Only the Responses API has web search, and only some models support it (not o1, o3, etc.).
+  if (
+    config.openaiWireFormat === "chatCompletions" ||
+    !(capabilityModelId.includes("gpt-5") || capabilityModelId.includes("gpt-4"))
+  ) {
+    return {};
+  }
+  const { openai } = await import("@ai-sdk/openai");
+  return { web_search: openai.tools.webSearch({ searchContextSize: "high" }) as Tool };
+}
+
+function xaiWebTools(
+  capabilityModelString: string,
+  config: ToolConfiguration
+): Record<string, Tool> {
+  if (!isGrokFrontierModel(capabilityModelString) || config.xaiNativeToolsEnabled === false) {
+    return {};
+  }
+  const nativeSearch = getXaiNativeSearchConfiguration(config.xaiSearchParameters);
+  return {
+    ...(nativeSearch.webSearch != null && {
+      web_search: xai.tools.webSearch(nativeSearch.webSearch) as Tool,
+    }),
+    ...(nativeSearch.xSearch != null && {
+      x_search: xai.tools.xSearch(nativeSearch.xSearch) as Tool,
+    }),
+  };
+}
+
+/**
  * session_history reads sealed context windows (token budget) and, with Agent Memory, the
  * transcripts of every workspace in the project (scope "project"). new_context stays
  * token-budget only.
@@ -1219,116 +1313,17 @@ export async function getToolsForModel(
     ...computerUseTools,
   };
 
-  // Tool hooks (.xum/tool_pre, .xum/tool_post) can run only here (trusted project). A
-  // provider-native tool runs on the provider, so no hook can gate it. While hooks can run,
-  // fetch goes through Xum's hook-wrapped client web_fetch instead of native fetch
-  // (Anthropic web_fetch_20250910), so every fetch is gated, including
-  // after a hook is added mid-turn: withHooks finds hook files again on each call. User
-  // decision (#5840, Option A): trusted projects lose native fetch even with no hook file.
-  // Native web search has no client version and stays unhooked.
-  const hooksCanRun = deriveToolHookConfig(config) !== null;
-
-  // Bash-only mode gives the model bash and attach_file alone. A provider-native web tool would ride
-  // every request's prompt prefix (Anthropic's web_search schema is about 2.4k tokens), and the
-  // bridge cannot serve one, so bash-only builds none and keeps the client web_fetch for
-  // `xum tool web_fetch`. Each case gates only its web tools: OpenAI still sanitizes MCP schemas.
-  const nativeWebTools = config.bashVariant !== "bashOnly";
-
-  // Try to add provider-specific web search tools if available
-  // Lazy-load providers to avoid loading all AI SDKs at startup
   let allTools = { ...baseTools, ...(mcpTools ?? {}) };
   try {
-    switch (provider) {
-      case "anthropic": {
-        if (!nativeWebTools) break;
-        const { anthropic } = await import("@ai-sdk/anthropic");
-
-        // webFetch_20250910 was introduced with the Claude 4.6 generation.
-        // Sending it to an older model (e.g. claude-sonnet-4-5) causes an API error,
-        // so only override web_fetch when the model is >= 4.6.
-        //
-        // Known limitations when the native override is active:
-        // - Cannot reach private/localhost URLs (Anthropic's servers can't see workspace network).
-        // - Not bridgeable in the PTC sandbox because provider-native tools have no execute().
-        // - Tool hooks are skipped (no execute()), so it is used only where hooks cannot run.
-        // - Only the first-party API runs it: proxies and Vertex/Bedrock reject the whole
-        //   request on the unknown tool type, so those routes keep the client web_fetch.
-        if (offersAnthropicNativeWebFetch(capabilityModelId, hooksCanRun, config)) {
-          allTools = {
-            ...baseTools,
-            ...(mcpTools ?? {}),
-            // Provider-specific tool types are compatible with Tool at runtime
-            web_search: anthropic.tools.webSearch_20250305({ maxUses: 1000 }) as Tool,
-            web_fetch: anthropic.tools.webFetch_20250910({ maxUses: 1000 }) as Tool,
-          };
-        } else {
-          allTools = {
-            ...baseTools,
-            ...(mcpTools ?? {}),
-            web_search: anthropic.tools.webSearch_20250305({ maxUses: 1000 }) as Tool,
-          };
-        }
-        break;
-      }
-
-      case "openai": {
-        // Sanitize MCP tools for OpenAI's stricter JSON Schema validation.
-        // OpenAI's Responses API doesn't support certain schema properties like
-        // minLength, maximum, default, etc. that are valid JSON Schema but not
-        // accepted by OpenAI's Structured Outputs implementation.
-        const sanitizedMcpTools = mcpTools ? sanitizeMCPToolsForOpenAI(mcpTools) : {};
-
-        const useResponsesTools = config.openaiWireFormat !== "chatCompletions";
-
-        // Only add web search for models that support it
-        if (
-          nativeWebTools &&
-          useResponsesTools &&
-          (capabilityModelId.includes("gpt-5") || capabilityModelId.includes("gpt-4"))
-        ) {
-          const { openai } = await import("@ai-sdk/openai");
-          allTools = {
-            ...baseTools,
-            ...sanitizedMcpTools,
-            // Provider-specific tool types are compatible with Tool at runtime
-            web_search: openai.tools.webSearch({
-              searchContextSize: "high",
-            }) as Tool,
-          };
-        } else {
-          // For other OpenAI models (o1, o3, etc.), still use sanitized MCP tools
-          allTools = {
-            ...baseTools,
-            ...sanitizedMcpTools,
-          };
-        }
-        break;
-      }
-
-      case "xai": {
-        if (
-          nativeWebTools &&
-          isGrokFrontierModel(capabilityModelString) &&
-          config.xaiNativeToolsEnabled !== false
-        ) {
-          const nativeSearch = getXaiNativeSearchConfiguration(config.xaiSearchParameters);
-          allTools = {
-            ...baseTools,
-            ...(mcpTools ?? {}),
-            ...(nativeSearch.webSearch != null && {
-              web_search: xai.tools.webSearch(nativeSearch.webSearch) as Tool,
-            }),
-            ...(nativeSearch.xSearch != null && {
-              x_search: xai.tools.xSearch(nativeSearch.xSearch) as Tool,
-            }),
-          };
-        }
-        break;
-      }
-
-      // Gemini (google, google-vertex) gets no built-in tools: google_search broke Gemini's
-      // implicit caching, and agents never called it or url_context.
-    }
+    // OpenAI's Responses API rejects JSON Schema keywords that MCP servers use (minLength,
+    // maximum, default, ...), so OpenAI gets sanitized MCP schemas on either wire.
+    const providerMcpTools =
+      provider === "openai" && mcpTools ? sanitizeMCPToolsForOpenAI(mcpTools) : mcpTools;
+    allTools = {
+      ...baseTools,
+      ...(providerMcpTools ?? {}),
+      ...(await providerWebTools(provider, capabilityModelString, capabilityModelId, config)),
+    };
   } catch (error) {
     // If tools aren't available, just use base tools
     log.error(`No web search tools available for ${provider}:`, error);
