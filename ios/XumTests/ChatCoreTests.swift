@@ -110,12 +110,21 @@ struct AgentAndModelPickerTests {
         #expect(agents[3].colorHex == nil)
     }
 
-    @Test func scratchOmitsProjectAgentsButKeepsGlobalChoices() {
-        let agents = [AgentDescriptor(id: "custom", name: "Reviewer", scope: .project),
-                      AgentDescriptor(id: "mine", name: "Mine", scope: .global)]
-        #expect(NewChatView.StartFrom.workspace.availableAgents(agents) == agents)
-        #expect(NewChatView.StartFrom.fork.availableAgents(agents) == agents)
-        #expect(NewChatView.StartFrom.scratch.availableAgents(agents)?.map(\.id) == ["mine"])
+    @Test func scratchDiscoversIndependentlyOfTheSelectedProject() {
+        let scratch = NewChatView.StartFrom.scratch
+        #expect(scratch.agentPath("/repo") == scratch.agentPath(nil))
+        #expect(scratch.agentPath(nil) != nil)
+        #expect(NewChatView.StartFrom.workspace.agentPath("/repo") == "/repo")
+        #expect(NewChatView.StartFrom.fork.agentPath("/another") == "/another")
+    }
+
+    @Test func changingProjectsPreservesAnAgentUntilDiscoveryRulesItOut() {
+        let shared = AgentDescriptor(id: "mine", name: "Mine", scope: .global)
+        let agents = AgentDescriptor.fallback + [shared]
+        #expect(AgentDescriptor.selection("mine", preferred: "exec", afterDiscovery: nil) == "mine")
+        #expect(AgentDescriptor.selection("mine", preferred: "exec", afterDiscovery: agents) == "mine")
+        #expect(AgentDescriptor.selection("old", preferred: "mine", afterDiscovery: agents) == "mine")
+        #expect(AgentDescriptor.selection("old", preferred: "mine", afterDiscovery: AgentDescriptor.fallback) == "exec")
     }
 
     @Test func modelSearchKeepsServerOrderAndMatchesIdsAliasesAndNames() {

@@ -40,9 +40,8 @@ struct NewChatView: View {
     @State private var pickedReasoningMode: String?
     /// The user picked Auto routing in the composer: the concrete pick stays the fallback.
     @State private var pickedAutoModel = false
-    /// The selected project's agents, for the bases a custom agent inherits defaults from.
-    @State private var projectAgents: [AgentDescriptor]?
-    private var agents: [AgentDescriptor]? { startFrom.availableAgents(projectAgents) }
+    @State private var agents: [AgentDescriptor]?
+    private var agentPath: String? { startFrom.agentPath(selectedPath) }
     @State private var sending = false
     @State private var error: String?
     @State private var trustPrompt: PendingTrust?
@@ -54,8 +53,9 @@ struct NewChatView: View {
 
     enum StartFrom: String, CaseIterable, Hashable {
         case workspace, scratch, fork
-        func availableAgents(_ discovered: [AgentDescriptor]?) -> [AgentDescriptor]? {
-            self == .scratch ? discovered?.filter { $0.scope != .project } : discovered
+
+        func agentPath(_ project: String?) -> String? {
+            self == .scratch ? NotifyPreferences.scratchScope : project
         }
 
         var label: String {
@@ -194,12 +194,7 @@ struct NewChatView: View {
             }
         }
         .task(id: model.servers.currentID) { await loadCoderInfo() }
-        .onChange(of: agents) { _, available in
-            let menu = AgentDescriptor.menuSections(available)
-            let ids = (menu.builtIn + menu.custom).map(\.id)
-            guard !ids.contains(agentId) else { return }
-            agentId = ids.contains(model.defaultAgent) ? model.defaultAgent : ids.first ?? "exec"
-        }
+        .task(id: [model.servers.currentID, agentPath]) { await loadAgents() }
         // As the web composer's agent switch: the agent's own defaults replace the picks they set.
         .onChange(of: agentId) {
             let c = AgentDefaults.configured(model.serverConfig, agentId: agentId, bases: AgentDescriptor.bases(agents))
@@ -331,7 +326,6 @@ struct NewChatView: View {
 
     private func select(_ path: String?) {
         guard let path, !path.isEmpty else { return }
-        projectAgents = nil
         selectedPath = path
         forkSourceId = nil
         gitInit = .idle
@@ -342,15 +336,16 @@ struct NewChatView: View {
         choice = IsolationChoice.projectDefault(model.list?.projectConfigs[path], global: model.serverConfig)
         Task { await loadBranches(path) }
         Task { await loadAvailability(path) }
-        Task { await loadAgents(path) }
     }
 
-    private func loadAgents(_ path: String) async {
+    private func loadAgents() async {
         let server = model.servers.currentID
-        guard let client = model.servers.currentClient,
-              let list = await AgentChoices.load(client, discovery: ["projectPath": .string(path)]),
-              selectedPath == path, model.servers.currentID == server else { return }
-        projectAgents = list
+        agents = nil
+        guard let path = agentPath, let client = model.servers.currentClient else { return }
+        let list = await AgentChoices.load(client, discovery: ["projectPath": .string(path)])
+        guard !Task.isCancelled, path == agentPath, model.servers.currentID == server else { return }
+        agents = list
+        agentId = AgentDescriptor.selection(agentId, preferred: model.defaultAgent, afterDiscovery: list)
     }
 
     // MARK: Where it runs
