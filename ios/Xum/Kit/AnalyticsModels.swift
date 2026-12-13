@@ -279,4 +279,58 @@ nonisolated struct DelegationAgentChartRow: Equatable, Sendable {
                 label: "\(name) (\(AnalyticsFormat.compact(row.count)))")
         }
     }
+}/// A dashboard saved panel (SavedQuerySchema, src/common/orpc/schemas/analytics.ts).
+nonisolated struct SavedQuery: Equatable, Sendable {
+    var id: String
+    var label: String
+    var sql: String
+    var chartType: String?
+    var order: Double
+    var createdAt: String
+
+    static func decode(_ j: JSONValue?) -> SavedQuery? {
+        guard let j, let id = j["id"]?.string, let label = j["label"]?.string,
+              let sql = j["sql"]?.string, let order = j["order"]?.double,
+              let createdAt = j["createdAt"]?.string else { return nil }
+        let chartType = j["chartType"]
+        let chart: String? = chartType == nil || chartType?.isNull == true ? nil : chartType?.string
+        return SavedQuery(id: id, label: label, sql: sql, chartType: chart,
+                          order: order, createdAt: createdAt)
+    }
+
+    static func decodeList(_ j: JSONValue?) -> [SavedQuery] {
+        (j?["queries"]?.array ?? []).compactMap(decode)
+    }
+}
+
+/// One raw-query column header (RawQueryColumnSchema).
+nonisolated struct RawQueryColumn: Equatable, Sendable {
+    var name: String
+    var type: String
+
+    static func decode(_ j: JSONValue?) -> RawQueryColumn? {
+        guard let j, let name = j["name"]?.string, let type = j["type"]?.string else { return nil }
+        return RawQueryColumn(name: name, type: type)
+    }
+}
+
+/// A raw SQL query's answer (RawQueryResultSchema). A malformed row is dropped, exactly like
+/// the list routes tolerate, so one bad row never blanks a whole result.
+nonisolated struct RawQueryResult: Equatable, Sendable {
+    var columns: [RawQueryColumn]
+    var rows: [[String: JSONValue]]
+    var truncated: Bool
+    var rowCount: Double
+    var rowCountExact: Bool
+    var durationMs: Double
+
+    static func decode(_ j: JSONValue?) -> RawQueryResult? {
+        guard let j, let columns = j["columns"]?.array?.compactMap(RawQueryColumn.decode),
+              let truncated = j["truncated"]?.bool, let rowCount = j["rowCount"]?.double,
+              let rowCountExact = j["rowCountExact"]?.bool,
+              let durationMs = j["durationMs"]?.double else { return nil }
+        let rows = (j["rows"]?.array ?? []).compactMap { row in row.object }
+        return RawQueryResult(columns: columns, rows: rows, truncated: truncated,
+                              rowCount: rowCount, rowCountExact: rowCountExact, durationMs: durationMs)
+    }
 }

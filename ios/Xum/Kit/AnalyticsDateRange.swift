@@ -76,3 +76,44 @@ struct AnalyticsDateRange: Equatable, Sendable {
         return formatter.date(from: key)
     }
 }
+
+/// The SQL time-filter placeholder users embed in saved-panel / SQL-explorer queries so the
+/// dashboard's date-range selection applies to their own SQL (sqlTimeFilter.ts). Before execution
+/// every placeholder is substituted with a predicate on the events `date` column, or `TRUE` for
+/// "All", so a bare `WHERE <placeholder>` clause stays valid for every range selection.
+enum AnalyticsTimeFilter {
+    static let placeholder = "{{time_filter}}"
+
+    private static let pattern = try! NSRegularExpression(pattern: #"\{\{\s*time_filter\s*\}\}"#, options: .caseInsensitive)
+
+    /// The UTC calendar date of the boundary as a DuckDB DATE literal (sqlTimeFilter.ts).
+    private static func literal(_ date: Date) -> String {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = TimeZone(identifier: "UTC")
+        formatter.dateFormat = "yyyy-MM-dd"
+        return "DATE '\(formatter.string(from: date))'"
+    }
+
+    /// Builds the predicate for the dashboard's active date range; no bounds substitutes a
+    /// tautology so `WHERE {{time_filter}}` remains valid SQL. An invalid boundary fails like
+    /// the web's assert (sqlTimeFilter.ts throws on a NaN date).
+    static func predicate(from: Date?, to: Date?) -> String {
+        var conditions: [String] = []
+        if let from {
+            precondition(from.timeIntervalSinceReferenceDate.isFinite, "Time filter boundary must be a valid date")
+            conditions.append("date >= \(literal(from))")
+        }
+        if let to {
+            precondition(to.timeIntervalSinceReferenceDate.isFinite, "Time filter boundary must be a valid date")
+            conditions.append("date <= \(literal(to))")
+        }
+        return conditions.isEmpty ? "TRUE" : "(\(conditions.joined(separator: " AND ")))"
+    }
+
+    /// Replaces every time-filter placeholder in user SQL with the predicate.
+    static func substitute(_ sql: String, _ predicate: String) -> String {
+        let range = NSRange(sql.startIndex..., in: sql)
+        return pattern.stringByReplacingMatches(in: sql, options: [], range: range, withTemplate: predicate)
+    }
+}

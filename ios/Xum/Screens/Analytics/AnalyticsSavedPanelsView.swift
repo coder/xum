@@ -1,0 +1,188 @@
+import SwiftUI
+
+/// One saved panel (SavedQueryPanel.tsx): label renamed in place, SQL edited on its own screen,
+/// refresh, delete with confirmation, a persisted chart type, and the result re-run with the
+/// dashboard's date-range predicate substituted for the panel's time-filter placeholder.
+struct AnalyticsSavedPanelView: View {
+    let store: AnalyticsSqlStore
+    let query: SavedQuery
+
+    @State private var renaming = false
+    @State private var draftLabel = ""
+    @State private var confirmingDelete = false
+    @Environment(\.dismiss) private var dismiss
+
+    /// The panel's effective chart: the persisted override, else the result's inferred one.
+    private var effectiveChartType: AnalyticsChartType {
+        AnalyticsChartHeuristics.normalizeChartType(query.chartType) ?? .table
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            header
+            controls
+            if let failed = store.panelResults[query.id]?.failedMessage {
+                ErrorAlertBox(message: failed)
+            }
+            resultArea
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(14)
+        .card()
+        .task(id: "\(query.id)|\(store.resolvedSql(query))") {
+            await store.runPanel(query, resolvedSql: store.resolvedSql(query))
+        }
+        .confirmationDialog("Delete “\(query.label)”?", isPresented: $confirmingDelete, titleVisibility: .visible) {
+            Button("Delete saved query", role: .destructive) {
+                Task { try? await store.remove(query.id) }
+            }
+            Button("Cancel", role: .cancel) {}
+        }
+    }
+
+    @ViewBuilder
+    private var header: some View {
+        if renaming {
+            HStack(spacing: 8) {
+                TextField("Panel title", text: $draftLabel)
+                    .textFieldStyle(.roundedBorder)
+                    .autocorrectionDisabled()
+                    .textInputAutocapitalization(.never)
+                    .submitLabel(.done)
+                    .onSubmit { Task { await commitRename() } }
+                Button { Task { await commitRename() } } label: { Image(systemName: "checkmark") }
+                Button { renaming = false } label: { Image(systemName: "xmark") }
+            }
+        } else {
+            HStack {
+                Button(query.label) {
+                    draftLabel = query.label
+                    renaming = true
+                }
+                .textStyle(.rowTitle, size: 14)
+                .foregroundStyle(XumColor.contentPrimary)
+                Spacer()
+                Button {
+                    Task { await store.runPanel(query, resolvedSql: store.resolvedSql(query)) }
+                } label: { Image(systemName: "arrow.clockwise") }
+                    .disabled(store.panelResults[query.id]?.isLoading == true)
+                NavigationLink {
+                    AnalyticsSavedQueryEditView(store: store, query: query)
+                } label: { Image(systemName: "chevron.left.forwardslash.chevron.right") }
+                Button(role: .destructive) { confirmingDelete = true } label: { Image(systemName: "trash") }
+                    .foregroundStyle(XumColor.destructive)
+            }
+        }
+    }
+
+    /// The persisted chart type: the web picker writes every choice straight to the query.
+    private var controls: some View {
+        HStack {
+            Menu {
+                ForEach(AnalyticsChartType.allCases, id: \.self) { type in
+                    Button(effectiveChartType == type ? "✓ \(type.label)" : type.label) {
+                        Task { try? await store.update(query.id, chartType: type.rawValue) }
+                    }
+                }
+            } label: {
+                Label(effectiveChartType.label, systemImage: "chart.bar.doc.horizontal")
+                    .textStyle(.label)
+            }
+            Spacer()
+            if case .loaded(let result) = store.panelResults[query.id] {
+                Text(AnalyticsRawResultView.rowLine(result))
+                    .textStyle(.meta)
+                    .monospacedDigit()
+                    .foregroundStyle(XumColor.contentSecondary)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var resultArea: some View {
+        switch store.panelResults[query.id] {
+        case .none, .some(.loading):
+            ProgressView()
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 36)
+        case .some(.loaded(let result)):
+            let axes = AnalyticsChartHeuristics.inferAxes(result.columns)
+            AnalyticsRawResultView(result: result, chartType: effectiveChartType, axes: axes)
+        case .some(.failed):
+            EmptyView()
+        }
+    }
+
+    private func commitRename() async {
+        let trimmed = draftLabel.trimmingCharacters(in: .whitespacesAndNewlines)
+        renaming = false
+        guard !trimmed.isEmpty, trimmed != query.label else { return }
+        try? await store.update(query.id, label: trimmed)
+    }
+}
+
+/// A saved panel's SQL editor (SavedQuerySqlDialog.tsx as a screen): saving writes the edited SQL
+/// and the panel re-runs it with the edited query.
+struct AnalyticsSavedQueryEditView: View {
+    let store: AnalyticsSqlStore
+    let query: SavedQuery
+
+    @State private var sql: String
+    @State private var saving = false
+    @State private var errorMessage: String?
+    @Environment(\.dismiss) private var dismiss
+
+    init(store: AnalyticsSqlStore, query: SavedQuery) {
+        self.store = store
+        self.query = query
+        _sql = State(initialValue: query.sql)
+    }
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 12) {
+                SqlEditor(sql: $sql)
+                    .frame(minHeight: 200)
+                    .padding(8)
+                    .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(XumColor.surfaceSecondary))
+                    .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(XumColor.border))
+                    .accessibilityLabel("Saved query SQL")
+                Text("Use \(AnalyticsTimeFilter.placeholder) in a WHERE clause to filter by the dashboard's selected date range.")
+                    .textStyle(.meta)
+                    .foregroundStyle(XumColor.contentSecondary)
+                if let errorMessage {
+                    ErrorAlertBox(message: errorMessage)
+                }
+                HStack {
+                    Spacer()
+                    Button("Cancel") { dismiss() }
+                        .buttonStyle(.bordered)
+                        .disabled(saving)
+                    Button("Save") { Task { await save() } }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(saving || normalizedSql.isEmpty || normalizedSql == query.sql.trimmingCharacters(in: .whitespacesAndNewlines))
+                }
+            }
+            .padding(16)
+        }
+        .background(XumColor.surfacePrimary.ignoresSafeArea())
+        .navigationTitle("Edit SQL — \(query.label)")
+        .navigationBarTitleDisplayMode(.inline)
+    }
+
+    private var normalizedSql: String {
+        sql.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private func save() async {
+        saving = true
+        errorMessage = nil
+        defer { saving = false }
+        do {
+            try await store.update(query.id, sql: normalizedSql)
+            dismiss()
+        } catch {
+            errorMessage = (error as? APIError)?.errorDescription ?? error.localizedDescription
+        }
+    }
+}
