@@ -32,6 +32,9 @@ struct WorkspaceInfoView: View {
     @State private var goalCompleteRequested = false
     /// The artifact file the Share row presents.
     @State private var shareItem: ShareItem?
+    /// The artifact detail's full-screen cover (the ellipsis menu's Full Screen, the plan
+    /// card's "Show the whole plan").
+    @State private var artifactFullScreen = false
 
     enum Tab: String, CaseIterable {
         case stats = "Stats"
@@ -106,7 +109,7 @@ struct WorkspaceInfoView: View {
             if let detail {
                 Group {
                     switch detail {
-                    case .artifact(let e): ArtifactPreview(store: store, entry: e)
+                    case .artifact(let e): ArtifactPreview(store: store, entry: e, fullScreen: $artifactFullScreen)
                     case .file(let f): FileDiffView(store: store, file: f)
                     case .branches: BranchPickerView(store: store, workspaceName: workspace?.displayName ?? "Workspace",
                                                      onDone: closeDetail)
@@ -240,6 +243,7 @@ struct WorkspaceInfoView: View {
     /// #8555), so the row builds the artifact's file and the sheet below presents it.
     private func artifactMenu(_ entry: ArtifactEntry) -> some View {
         Menu {
+            Button { artifactFullScreen = true } label: { Label("Full Screen", systemImage: "arrow.up.left.and.arrow.down.right") }
             if store.lastReadText != nil {
                 Button { presentShare(entry) } label: { Label("Share", systemImage: "square.and.arrow.up") }
             }
@@ -948,6 +952,9 @@ enum ArtifactKind {
 private struct ArtifactPreview: View {
     let store: WorkspaceInfoStore
     let entry: ArtifactEntry
+    /// The ellipsis menu's Full Screen; the cover is presented from here, where the loaded
+    /// page and its bridge live.
+    @Binding var fullScreen: Bool
 
     @Environment(\.colorScheme) private var colorScheme
     @State private var content: ArtifactContent?
@@ -958,6 +965,12 @@ private struct ArtifactPreview: View {
     @State private var interactions: ArtifactInteractions?
     @State private var initialState: JSONValue?
     @State private var showRawJSON = false
+    /// The page's one WKWebView, shared with the full-screen cover so expanding and
+    /// returning never reload it.
+    @State private var webViewBox = ArtifactWebViewBox()
+    /// False while the cover owns the page's WebView; the inline preview shows a placeholder
+    /// until the cover is gone, then re-adopts the same view.
+    @State private var webVisible = true
 
     private var interactive: Bool { entry.source == .workspace && entry.kind == "html" }
 
@@ -966,7 +979,7 @@ private struct ArtifactPreview: View {
             if let error {
                 EmptyNote(icon: "exclamationmark.triangle", text: error)
             } else if let content {
-                rendered(content)
+                rendered(content, hostsWebView: webVisible)
             } else {
                 ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
             }
@@ -986,6 +999,31 @@ private struct ArtifactPreview: View {
                 content = read
             } catch { self.error = error.localizedDescription }
         }
+        .fullScreenCover(isPresented: $fullScreen, onDismiss: { webVisible = true }) {
+            fullScreenCover
+        }
+        .onChange(of: fullScreen) { _, presented in
+            if presented { webVisible = false }
+        }
+    }
+
+    /// "Show the whole plan" for artifacts: the same content over the whole screen, with a
+    /// Done button; for an HTML page it is the very WebView the inline preview hosted.
+    @ViewBuilder private var fullScreenCover: some View {
+        if let content {
+            NavigationStack {
+                rendered(content, hostsWebView: true)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .background(XumColor.surfacePrimary.ignoresSafeArea())
+                    .navigationTitle((entry.path as NSString).lastPathComponent)
+                    .navigationBarTitleDisplayMode(.inline)
+                    .toolbar {
+                        ToolbarItem(placement: .confirmationAction) { Button("Done") { fullScreen = false } }
+                    }
+            }
+        } else {
+            XumColor.surfacePrimary.ignoresSafeArea()
+        }
     }
 
     private var bridge: ArtifactBridge.Host? {
@@ -998,7 +1036,7 @@ private struct ArtifactPreview: View {
         }
     }
 
-    @ViewBuilder private func rendered(_ c: ArtifactContent) -> some View {
+    @ViewBuilder private func rendered(_ c: ArtifactContent, hostsWebView: Bool) -> some View {
         switch c {
         case .tooLarge(let size):
             EmptyNote(icon: "doc", text: "\(entry.path) is \(InfoFormat.bytes(size)), too large to preview here.")
@@ -1019,10 +1057,13 @@ private struct ArtifactPreview: View {
             case "markdown":
                 ScrollView { AssistantTextView(text: text).padding(16).frame(maxWidth: .infinity, alignment: .leading) }
             case "html", "svg", "canvas":
-                SandboxedWebView(html: entry.kind == "svg" ? svgPage(text) : text, bridge: bridge)
-                    .safeAreaInset(edge: .bottom, spacing: 0) {
-                        if let interactions, interactions.pending != nil { ArtifactSendStrip(interactions: interactions) }
-                    }
+                // The cover hosts the page's WebView; the inline preview holds a placeholder
+                // until the cover is gone, so the page is never mounted twice.
+                if hostsWebView {
+                    webViewPage(text)
+                } else {
+                    Color.clear
+                }
             case "csv":
                 if let table = ArtifactTable.delimited(text, path: entry.path) { DataTableView(table: table) } else { EmptyNote(icon: "tablecells", text: "This file is empty.") }
             case "json":
@@ -1036,6 +1077,14 @@ private struct ArtifactPreview: View {
                 ScrollView { mono(text) }
             }
         }
+    }
+
+    /// The page's WebView with its send strip, in the inline preview and in the cover alike.
+    private func webViewPage(_ text: String) -> some View {
+        SandboxedWebView(html: entry.kind == "svg" ? svgPage(text) : text, bridge: bridge, box: webViewBox)
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                if let interactions, interactions.pending != nil { ArtifactSendStrip(interactions: interactions) }
+            }
     }
 
     /// The web JSON viewer's Table and Raw modes, for a file with the table hint.
@@ -1150,6 +1199,10 @@ struct SandboxedWebView: UIViewRepresentable {
     let html: String
     /// `window.xum` (ArtifactBridge); nil leaves the page without it.
     var bridge: ArtifactBridge.Host?
+    /// Set by the artifact preview's page hosts: the holder's one WKWebView is re-adopted
+    /// instead of loading a fresh page, so moving between the inline preview and the
+    /// full-screen cover keeps the same page running (state, scroll, sandbox and bridge).
+    var box: ArtifactWebViewBox?
 
     private static let blockNetwork = #"[{"trigger":{"url-filter":"^https?://"},"action":{"type":"block"}},{"trigger":{"url-filter":"^wss?://"},"action":{"type":"block"}}]"#
 
@@ -1166,7 +1219,10 @@ struct SandboxedWebView: UIViewRepresentable {
     func makeCoordinator() -> Coordinator { Coordinator() }
 
     func makeUIView(context: Context) -> WKWebView {
-        Self.load(html, delegate: context.coordinator, bridge: bridge)
+        let view = box?.acquire { Self.load(html, delegate: context.coordinator, bridge: bridge) }
+            ?? Self.load(html, delegate: context.coordinator, bridge: bridge)
+        view.navigationDelegate = context.coordinator
+        return view
     }
 
     /// Builds the locked-down view and loads `html` once the network rule is in place.
@@ -1222,6 +1278,26 @@ struct SandboxedWebView: UIViewRepresentable {
         func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction) async -> WKNavigationActionPolicy {
             action.navigationType == .other ? .allow : .cancel
         }
+    }
+}
+
+/// One WKWebView per artifact page, held across the inline preview and the full-screen cover.
+/// Each host is a fresh SwiftUI representable, but the holder's view survives the move: the
+/// next host re-adopts it, so the page never reloads and its state, scroll, sandbox rules and
+/// bridge are exactly what the user left. Only one host owns it at a time.
+@MainActor
+final class ArtifactWebViewBox {
+    private var view: WKWebView?
+
+    /// The held view, re-adopted for the calling host (or built once, through `build`).
+    func acquire(build: () -> WKWebView) -> WKWebView {
+        if let view {
+            view.removeFromSuperview()
+            return view
+        }
+        let view = build()
+        self.view = view
+        return view
     }
 }
 
