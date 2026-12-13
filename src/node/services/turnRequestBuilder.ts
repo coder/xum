@@ -33,7 +33,9 @@ import {
   ensureScratchDirForSpec,
   RemoteScratchDirCache,
   resolveScratchDirSpec,
+  sessionsDirForCommands,
 } from "@/node/runtime/runtimeScratchDir";
+import type { SessionFiles } from "@/node/services/sessionFiles/sessionFiles";
 import { resolveXumEnvironmentValue } from "@/common/compat/legacyMux";
 import type { MemoryScopeAccess } from "@/common/constants/memory";
 import {
@@ -1292,6 +1294,29 @@ interface PreparedModelAttempt {
  */
 const MAX_TOOL_CATALOG_OVERVIEW_MODELS_PER_WORKSPACE = 4;
 
+/**
+ * The post-compaction attachments a turn's request carries. A bash-only turn has no task_await
+ * (the bridge does not serve it), so its index of compacted reports names the report files under
+ * the session dirs instead, as its bash names them.
+ */
+async function postCompactionAttachmentsForToolMode(
+  toolMode: ToolMode,
+  attachments: PostCompactionAttachment[] | null | undefined,
+  session: { sessionsDir: string; files: SessionFiles; workspaceId: string }
+): Promise<PostCompactionAttachment[] | null | undefined> {
+  if (
+    toolMode !== "bashOnly" ||
+    attachments?.some((attachment) => attachment.type === "completed_reports_index") !== true
+  ) {
+    return attachments;
+  }
+  const sessionsDir = await sessionsDirForCommands(session.sessionsDir, session.files);
+  const reportFiles = { sessionDir: path.join(sessionsDir, session.workspaceId), sessionsDir };
+  return attachments.map((attachment) =>
+    attachment.type === "completed_reports_index" ? { ...attachment, reportFiles } : attachment
+  );
+}
+
 export class TurnRequestBuilder {
   /** Remote scratch dirs per workspace and runtime config (see RemoteScratchDirCache). */
   private readonly remoteScratchDirs = new RemoteScratchDirCache();
@@ -2543,6 +2568,15 @@ export class TurnRequestBuilder {
     if (turnToolMode.refusal != null) {
       return this.finishWithPreStartError(opts, context, "agent_resolution", turnToolMode.refusal);
     }
+    const requestPostCompactionAttachments = await postCompactionAttachmentsForToolMode(
+      toolMode,
+      postCompactionAttachments,
+      {
+        sessionsDir: this.dependencies.config.sessionsDir,
+        files: this.dependencies.historyService.files,
+        workspaceId,
+      }
+    );
     // Before any request is sent: compaction prompts never extend the chat's prefix, and
     // the baseline must clear even when the compaction model is not on an Anthropic route.
     if (isCompactionRequest) promptCacheScope.markCompaction();
@@ -3884,7 +3918,7 @@ export class TurnRequestBuilder {
               toolNamesForSentinel: loadedToolNames,
               planContentForTransition,
               planFilePath,
-              postCompactionAttachments,
+              postCompactionAttachments: requestPostCompactionAttachments,
               providersConfig: seed.providersConfig,
               anthropicCacheTtl: effectiveAnthropicCacheTtl,
               workspaceId,
@@ -3942,7 +3976,7 @@ export class TurnRequestBuilder {
             anthropicCacheTtl: effectiveAnthropicCacheTtl,
             planContentForTransition,
             planFilePath,
-            postCompactionAttachments,
+            postCompactionAttachments: requestPostCompactionAttachments,
             partialContinuationMessage: options.partialContinuationMessage,
             mcpAppModelContextMessage: mcpAppContextMessage,
           });

@@ -3072,28 +3072,7 @@ export class WorkspaceTurnManager {
         return parseTerminalSubagentExecutionVersion(content) === deliveryVersion;
       });
 
-    const agentType = coerceNonEmptyString(childEntry.workspace.agentType) ?? "agent";
-    const content =
-      record.status === "completed"
-        ? formatCompletedContinuationReport(
-            record,
-            childEntry.workspace,
-            agentType,
-            deliveryVersion,
-            this.lateAfterByHandleId.get(record.handleId)
-          )
-        : formatSubagentFailureUserMessage({
-            childWorkspaceId: record.workspaceId,
-            agentType,
-            executionVersion: deliveryVersion,
-            executionId: record.handleId,
-            errorType: isSupersededWorkspaceTurnInterrupt(record)
-              ? "workspace_turn_superseded"
-              : record.finalMessage?.metadata?.finishReason === "tool-calls"
-                ? "workspace_turn_incomplete"
-                : "workspace_turn_error",
-            errorMessage: record.error ?? "Workspace turn failed",
-          });
+    const content = this.persistentChildContinuationResultContent(record, childEntry.workspace);
     if (!alreadyDelivered) {
       const message = createMuxMessage(
         record.status === "completed" ? createTaskReportMessageId() : createTaskFailureMessageId(),
@@ -3124,6 +3103,38 @@ export class WorkspaceTurnManager {
       terminalOutcome: terminalAttentionOutcome(record.status),
     });
     await markDirectParentResultDelivered();
+  }
+
+  /**
+   * The direct parent's report row (or failure row) for a terminal continuation of `child`. The
+   * terminal drain posts the same text again when that row is missing from the parent's history.
+   */
+  persistentChildContinuationResultContent(
+    record: WorkspaceTurnTaskHandleRecord,
+    child: WorkspaceConfigEntry
+  ): string {
+    const agentType = coerceNonEmptyString(child.agentType) ?? "agent";
+    const deliveryVersion = this.workspaceTurnTerminalAttentionGenerationId(record);
+    return record.status === "completed"
+      ? formatCompletedContinuationReport(
+          record,
+          child,
+          agentType,
+          deliveryVersion,
+          this.lateAfterByHandleId.get(record.handleId)
+        )
+      : formatSubagentFailureUserMessage({
+          childWorkspaceId: record.workspaceId,
+          agentType,
+          executionVersion: deliveryVersion,
+          executionId: record.handleId,
+          errorType: isSupersededWorkspaceTurnInterrupt(record)
+            ? "workspace_turn_superseded"
+            : record.finalMessage?.metadata?.finishReason === "tool-calls"
+              ? "workspace_turn_incomplete"
+              : "workspace_turn_error",
+          errorMessage: record.error ?? "Workspace turn failed",
+        });
   }
 
   /**
