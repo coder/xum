@@ -13,6 +13,7 @@ import type { SendMessageError } from "@/common/types/errors";
 import { parseSubagentReportEnvelope } from "@/common/utils/subagentReportEnvelope";
 import type { HistoryService } from "@/node/services/historyService";
 import type { TaskService } from "@/node/services/taskService";
+import { TaskHandleStore } from "@/node/services/taskHandleStore";
 import {
   collectFullHistory,
   createTaskServiceHarness,
@@ -354,6 +355,47 @@ describe("TaskService delivery to a bash-only parent", () => {
       expect(resumeStream.mock.calls).toHaveLength(resumesAfterReport);
     }
   );
+
+  // History repair settles a turn a second time, from the child's history: a silent late turn
+  // still owes its parent nothing.
+  test("a silent late turn repaired from history after an error does not reach a bash-only parent", async () => {
+    const { config, historyService, sendMessage, resumeStream, taskService } = await setUp({
+      parentBashOnly: true,
+    });
+    await endChildTurn(taskService, "child-final", FINAL_REPORT);
+    const late = await wakeChildFromItsMonitor(config, taskService);
+    // The late turn first settles as an error, then its final text turns up in the child's history.
+    const store = new TaskHandleStore(config);
+    const running = await store.getWorkspaceTurn(PARENT, late.handleId);
+    assert(running != null, "the late turn's handle must exist");
+    await store.upsertWorkspaceTurn({
+      ...running,
+      status: "error",
+      error: "Stream error: provider overloaded",
+      updatedAt: new Date(Date.parse(running.updatedAt) + 1_000).toISOString(),
+    });
+    const healed = await historyService.appendToHistory(
+      CHILD,
+      createMuxMessage("child-late-healed", "assistant", NOTHING_NEW, {
+        model: "anthropic:claude-sonnet-4-6",
+        finishReason: "stop",
+        muxMetadata: workspaceTurnMuxMetadata(PARENT, late.handleId, late.turnId),
+      })
+    );
+    assert(healed.success, "the child's final text must persist");
+    const sendsAfterReport = sendsTo(sendMessage).length;
+    const resumesAfterReport = resumeStream.mock.calls.length;
+
+    expect(await workspaceTurnSnapshot(taskService, PARENT, late.handleId)).toMatchObject({
+      status: "completed",
+    });
+    await flushTerminalAttentionDrains(taskService);
+
+    const reports = await childReportsInParentHistory(historyService);
+    expect(reports.map((report) => report.reportMarkdown)).toEqual([FINAL_REPORT]);
+    expect(sendsTo(sendMessage)).toHaveLength(sendsAfterReport);
+    expect(resumeStream.mock.calls).toHaveLength(resumesAfterReport);
+  });
 
   test("a late turn that another stream end supersedes does not wake a bash-only parent", async () => {
     const { config, historyService, sendMessage, resumeStream, taskService } = await setUp({

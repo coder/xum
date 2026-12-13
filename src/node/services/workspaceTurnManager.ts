@@ -3127,6 +3127,18 @@ export class WorkspaceTurnManager {
   }
 
   /**
+   * Whether a terminal turn's result is owed to the child's direct parent: every settlement path
+   * (normal settlement and history repair) asks this. A silent late turn owes nothing: its parent
+   * hears of it only through the child's agent_report (WorkspaceTurnCreateArgs.silentLate).
+   */
+  private owesDirectParentDelivery(record: WorkspaceTurnTaskHandleRecord): boolean {
+    return (
+      this.workspaceTurnRequiresDirectParentDelivery(record) &&
+      !this.silentLateHandleIds.has(record.handleId)
+    );
+  }
+
+  /**
    * A settling turn whose result the child's direct parent must get: marks the delivery owed, so
    * deliverPersistentChildWorkspaceTurnResult (live or at startup recovery) delivers it, and
    * refreshes the child's patch artifact. A silent late turn owes no delivery.
@@ -3137,7 +3149,7 @@ export class WorkspaceTurnManager {
     resettleStaleTerminal: boolean
   ): Promise<void> {
     if (!this.workspaceTurnRequiresDirectParentDelivery(nextRecord)) return;
-    if (!this.silentLateHandleIds.has(nextRecord.handleId)) {
+    if (this.owesDirectParentDelivery(nextRecord)) {
       nextRecord.directParentResultDeliveryRequiredAt = getIsoNow();
       if (resettleStaleTerminal) {
         await this.deletePersistentChildWorkspaceTurnAttention(current);
@@ -3919,7 +3931,7 @@ export class WorkspaceTurnManager {
           options.consumingWorkspaceId
         );
       }
-      if (this.workspaceTurnRequiresDirectParentDelivery(recovered)) {
+      if (this.owesDirectParentDelivery(recovered)) {
         await this.deletePersistentChildWorkspaceTurnAttention(current);
         recovered.directParentResultDeliveryRequiredAt = getIsoNow();
         const childEntry = findWorkspaceEntry(
