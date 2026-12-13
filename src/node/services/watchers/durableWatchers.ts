@@ -300,19 +300,17 @@ export class DurableWatchers {
   poke(workspaceId: string): void {
     if (!this.started || !this.workspaces.has(workspaceId) || this.pokes.has(workspaceId)) return;
     this.pokes.add(workspaceId);
-    void this.locks
-      .withLock(workspaceId, async () => {
-        this.pokes.delete(workspaceId);
-        if (!this.disposed) await this.pass(workspaceId);
-      })
-      .catch((error: unknown) => {
-        log.warn("[watchers] pass failed", { workspaceId, error });
-      });
+    void this.reconcile(workspaceId).catch((error: unknown) => {
+      log.warn("[watchers] pass failed", { workspaceId, error });
+    });
   }
 
   async reconcile(workspaceId: string): Promise<void> {
     if (this.disposed) return;
-    await this.locks.withLock(workspaceId, () => this.pass(workspaceId));
+    await this.locks.withLock(workspaceId, async () => {
+      this.pokes.delete(workspaceId);
+      if (!this.disposed) await this.pass(workspaceId);
+    });
   }
 
   private async pass(workspaceId: string): Promise<void> {

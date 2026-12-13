@@ -632,7 +632,8 @@ describe("durable watcher runs", () => {
   test("a run Xum kills starts again without counting a failure, but not while the workspace is archived", async () => {
     await savedRow(spec());
     const { manager, watchers } = startXum();
-    await watchers.reconcile(WS);
+    watchers.track(WS);
+    await watchers.start();
     const { row } = await onlyRun(manager, "ci");
 
     state = "archived";
@@ -641,8 +642,9 @@ describe("durable watcher runs", () => {
     expect((await durableRows()).map((r) => r.processId)).toEqual([row.processId]);
 
     state = "active";
-    await watchers.reconcile(WS);
+    watchers.poke(WS);
     const { row: next, proc } = await onlyRun(manager, row.processId);
+    watchers.dispose();
     expect(proc?.status).toBe("running");
     expect(next.durable?.failures).toBe(0);
   });
