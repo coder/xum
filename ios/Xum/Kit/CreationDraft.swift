@@ -66,6 +66,11 @@ final class CreationDraftStore {
     /// Whether a save is due: edits the backend has not confirmed. Send waits for it.
     var unsaved: Bool { pendingSave != nil || writing != nil }
 
+    /// Whether the store may write at all right now: a load that has not answered (or failed),
+    /// a delete in flight. A write would race the state these settle; an edit waits instead of
+    /// restarting a task (the spin bug this class once had).
+    private var writingDisallowed: Bool { !loaded || loadFailed || deleting }
+
     // MARK: - Load
 
     /// Reads the stored record, null when the backend has none yet. A failure marks the store
@@ -82,22 +87,53 @@ final class CreationDraftStore {
         catch { loadFailed = true; return }
         loadFailed = false
         let record = v["data"] ?? v
-        guard record != .null, record["id"]?.string == draftId else { loaded = true; return }
+        guard record != .null, record["id"]?.string == draftId else {
+            loaded = true
+            resumeWrites()
+            return
+        }
         let remote = record["text"]?.string ?? ""
         loaded = true
         persisted = true
         stored = record
         createdAt = record["createdAt"]?.double ?? nowMs()
-        projectPath = record["projectPath"]?.string
-        subProjectPath = record["subProjectPath"]?.string
-        // Text typed before the record arrived goes after the stored draft, once
-        // (ComposerDraft's first-load rule).
-        if text.isEmpty {
-            text = remote
-        } else if !Self.holdsBlocks(remote, text), !Self.holdsBlocks(text, remote) {
-            text = Self.join(remote, text)
+        // Fields edited while this load ran are newer than the stored record: their local
+        // values stay, and the pending save keeps carrying what the screen shows (the record's
+        // text joins the typed one, once, and the save then writes exactly that). The record
+        // fills only the fields no edit touched.
+        let pending = pendingSave
+        if pending?["text"] == nil {
+            // Text typed before the record arrived goes after the stored draft, once
+            // (ComposerDraft's first-load rule).
+            if text.isEmpty {
+                text = remote
+            } else if !Self.holdsBlocks(remote, text), !Self.holdsBlocks(text, remote) {
+                text = Self.join(remote, text)
+            }
         }
-        attachments = (record["attachments"]?.array ?? []).compactMap(DraftAttachment.init(json:))
+        if pending?["attachments"] == nil {
+            attachments = (record["attachments"]?.array ?? []).compactMap(DraftAttachment.init(json:))
+        }
+        if pending?["projectPath"] == nil {
+            projectPath = record["projectPath"]?.string
+        }
+        if pending?["subProjectPath"] == nil {
+            subProjectPath = record["subProjectPath"]?.string
+        }
+        resumeWrites()
+    }
+
+    /// Edits made while no write was allowed start saving now. The debounced task that
+    /// scheduled them was cancelled by startWrite's no-op, so without this they wait until
+    /// the next edit (or never, on a failed load, which is fine: nothing is written there).
+    private func resumeWrites() {
+        guard pendingSave != nil, saveError == nil else { return }
+        saveTask?.cancel()
+        saveTask = Task { [weak self] in
+            try? await Task.sleep(for: Self.saveDelay)
+            guard !Task.isCancelled else { return }
+            self?.startWrite()
+        }
     }
 
     // MARK: - Edits
@@ -187,8 +223,11 @@ final class CreationDraftStore {
         if loadFailed { return }
         guard loaded else { throw APIError.rejected("The draft could not be loaded") }
         // A delete in flight or a create holding back for its project: the composer's own
-        // content is what the send carries, so there is nothing to wait for.
-        while pendingSave != nil, saveError == nil, !waitingForProject, !deleting {
+        // content is what the send carries, so there is nothing to wait for. A write already
+        // in flight is awaited too: it took pendingSave before this call, and its failure
+        // must reach the send, not land after the create went out.
+        while pendingSave != nil || writing != nil {
+            guard saveError == nil, !waitingForProject, !deleting else { break }
             startWrite()
             while let w = writing {
                 _ = await w.value
@@ -250,16 +289,19 @@ final class CreationDraftStore {
             } catch {
                 // A refused save (bad request) wrote nothing; anything else may have written it.
                 if !Self.isSaveRefusal(error) { maybeSaved = true }
-                pendingSave = (pendingSave ?? [:]).merging(fields) { _, new in new }
+                // The edits that came in while this write ran are newer than `fields`: for a
+                // field both hold, the edit wins and the refused batch only adds its other keys.
+                pendingSave = fields.merging(pendingSave ?? [:]) { _, newer in newer }
                 saveError = APIError.plainMessage(error) ?? error.localizedDescription
             }
         }
         writing = nil
         // An edit whose debounce fired while the last write ran finds startWrite a no-op here;
         // it is due after all (an edit may also correct a refusal, which cleared saveError).
-        // A create holding back for its project restarts only through setProjectPath's schedule,
-        // and a delete in flight holds every edit until it settles.
-        if pendingSave != nil, saveError == nil, !waitingForProject, !deleting { startWrite() }
+        // No restart while writing is disallowed (a failed load, a delete in flight): those
+        // states resume writes explicitly on load or delete completion, so a tail restart here
+        // would spin forever on a store that may never become writable.
+        if pendingSave != nil, saveError == nil, !waitingForProject, !writingDisallowed { startWrite() }
     }
 
     /// The backend refuses every creation draft save with a bad request (`CreationDraftRejectedError`).
@@ -274,6 +316,13 @@ final class CreationDraftStore {
     /// whatever the record holds; a retry conditions on the record this store last knew, so it
     /// cannot remove what another client saved after the first try failed.
     func delete() async {
+        await deleteRecord()
+        // Edits typed while the delete ran: the record is gone (or being retried), so they
+        // make the fresh record the reopened sheet saves to.
+        resumeWrites()
+    }
+
+    private func deleteRecord() async {
         deleting = true
         defer { deleting = false }
         saveTask?.cancel()

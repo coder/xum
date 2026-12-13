@@ -198,6 +198,12 @@ struct NewChatView: View {
             // A trust the user was asked for belongs to the server that asked.
             trustPrompt = nil
             gitInitTrust = nil
+            // What the composer shows belongs to the server it was typed on: its draft keeps
+            // it, and this sheet starts clean so the new server's prefill runs (and no text
+            // leaks from one server's composer into the next one's).
+            message = ""
+            composerSelection = nil
+            prefillDone = false
             select(selectedPath)
         }
         // The draft mirrors the composer, and the form's project it holds, so reopening the
@@ -705,17 +711,23 @@ struct NewChatView: View {
         sending = true
         defer { sending = false }
         let serverID = model.servers.currentID
+        // The draft this submit owns, captured before any await: after the flush (or the
+        // create) the sheet may sit on another server, whose store is a different record.
+        let submittedDraft = startFrom == .workspace ? draft : nil
         do {
             // useCreationWorkspace: a first send goes only from the draft the backend holds; a
             // save that was refused (or whose record is gone) keeps the draft and stops here.
-            if startFrom == .workspace, let draft {
+            if let submittedDraft {
                 do {
-                    try await draft.flush()
+                    try await submittedDraft.flush()
                 } catch {
                     self.error = "The draft is not saved: \(error.localizedDescription)"
                     return
                 }
             }
+            // The flush awaited server calls: the create must not go to another server than
+            // the one the draft (and the trust check) belong to.
+            guard model.servers.currentID == serverID else { return }
             let id: String
             switch startFrom {
             case .fork:
@@ -730,11 +742,12 @@ struct NewChatView: View {
                 id = try await model.createWorkspace(projectPath: project.path, runtimeConfig: submittedChoice.runtimeConfig(submitted, devcontainerPath: devcontainerPath),
                                                      trunk: trunk.flatMap { branchNames?.contains($0) == true ? $0 : nil },
                                                      message: message, model: modelId, agentId: agentId, thinking: thinking, selection: selectionOptions,
-                                                     attachments: draft?.attachments ?? [])
+                                                     attachments: submittedDraft?.attachments ?? [])
                 remember(submitted, submittedChoice, project.path, devcontainerPath: devcontainerPath, serverID: serverID)
-                // The workspace exists: the draft's job is done (the send keeps running in it);
-                // a failed create leaves it for the user's retry.
-                if let draft { Task { await draft.delete() } }
+                // The workspace exists: the submitted draft's job is done (the send keeps
+                // running in it); a failed create leaves it for the user's retry. Deleting the
+                // captured store only: a server switch made the sheet hold another one.
+                if let submittedDraft { Task { await submittedDraft.delete() } }
             }
             message = ""
             // Only this sheet: by now the user may have opened another one.

@@ -15,10 +15,25 @@ final class CreationFakeServer {
     /// Whether the record changed under the store since it last read or saved it (another
     /// client's write), which an `ifStored` delete must respect.
     var recordChangedElsewhere = false
+    /// How long a `drafts/getCreation` answer waits first (a load in flight).
+    var slowGet: Duration?
+    /// How long a `drafts/updateCreation` answer waits first (a write in flight).
+    var slowUpdate: Duration?
+    /// Updates from this call on fail first (a transient refusal that later calls clear).
+    var failingUpdatesFrom: Int?
 
     func call(_ procedure: String, _ body: JSONValue?) async throws -> JSONValue {
         calls.append((procedure, body))
+        switch procedure {
+        case "drafts/getCreation": if let slowGet { try? await Task.sleep(for: slowGet) }
+        case "drafts/updateCreation": if let slowUpdate { try? await Task.sleep(for: slowUpdate) }
+        default: break
+        }
         if let failure = failures[procedure] { throw failure }
+        if procedure == "drafts/updateCreation", let from = failingUpdatesFrom,
+           calls.filter({ $0.procedure == "drafts/updateCreation" }).count >= from {
+            throw APIError.http(400, "\"Input validation failed\"")
+        }
         let scope = body?["scope"]
         guard scope?["kind"]?.string == "creation", let id = scope?["draftId"]?.string else {
             throw APIError.http(400, "\"Input validation failed\"")
@@ -329,7 +344,145 @@ struct CreationDraftTests {
         #expect(server.bodies("drafts/deleteCreation").isEmpty)
     }
 
-    /// Send frees up even when a pick's load returns fewer files than it announced: the
+    /// A flush (Send) waits for a write already in flight instead of returning over it: the write
+    /// consumed the edits before the flush ran, and the create must not go out from a half-saved
+    /// draft (or skip a save that lands after it).
+    @Test func flushWaitsForAWriteAlreadyInFlight() async throws {
+        let server = CreationFakeServer()
+        server.slowUpdate = .seconds(1)
+        let s = store(server)
+        await s.load()
+        s.setText("hello")
+        s.setProjectPath("/p/app")
+        await waitDebounce()
+        #expect(server.bodies("drafts/updateCreation").count == 1)
+        let box = DoneBox()
+        let flusher = Task { try await s.flush(); box.flushDone = true }
+        await settle()
+        #expect(box.flushDone == false)
+        try await flusher.value
+        #expect(box.flushDone == true)
+        // The flush did not start a second save behind the first one's back.
+        #expect(server.bodies("drafts/updateCreation").count == 1)
+        #expect(s.unsaved == false)
+    }
+
+    /// A write already in flight that is refused fails the flush (Send keeps the draft): the
+    /// refusal must reach the send, not land after the create went out.
+    @Test func aFailedInFlightSaveThrowsAndKeepsTheDraftUnsaved() async throws {
+        let server = CreationFakeServer()
+        server.slowUpdate = .seconds(1)
+        server.failures["drafts/updateCreation"] = APIError.http(400, "\"Input validation failed\"")
+        let s = store(server)
+        await s.load()
+        s.setText("hello")
+        s.setProjectPath("/p/app")
+        await waitDebounce()
+        #expect(server.bodies("drafts/updateCreation").count == 1)
+        let flusher = Task { try await s.flush() }
+        await settle()
+        await #expect(throws: APIError.rejected("Input validation failed")) { try await flusher.value }
+        // Nothing was created: the record stays absent, and the edits are still due.
+        #expect(server.record == nil)
+        #expect(s.saveError == "Input validation failed")
+    }
+
+    /// An edit typed while a write was in flight is newer than that write's batch: when the
+    /// write is refused, the retry saves the edit, not the refused batch's older value.
+    @Test func anEditTypedDuringAFailedWriteSurvivesIt() async throws {
+        let server = CreationFakeServer()
+        server.slowUpdate = .seconds(1)
+        server.failingUpdatesFrom = 1
+        let s = store(server)
+        await s.load()
+        s.setText("older")
+        s.setProjectPath("/p/app")
+        await waitDebounce()
+        #expect(server.bodies("drafts/updateCreation").count == 1)
+        // While the first write runs (and will be refused), the user edits the same field.
+        s.setText("newer")
+        try await Task.sleep(for: .milliseconds(2_200))
+        await settle()
+        #expect(s.saveError == "Input validation failed")
+        // The refusal is transient: a further edit corrects it, and the retry saves the
+        // newer text, not the refused batch's older one.
+        server.failingUpdatesFrom = nil
+        server.slowUpdate = nil
+        s.setProjectPath("/p/app2")
+        await waitDebounce()
+        try await Task.sleep(for: .milliseconds(400))
+        await settle()
+        let saves = server.bodies("drafts/updateCreation")
+        #expect(saves.count == 2)
+        #expect(saves.last?["text"]?.string == "newer")
+        #expect(saves.last?["projectPath"]?.string == "/p/app2")
+        #expect(s.unsaved == false)
+    }
+
+    /// A load that failed writes nothing and never restarts its own write task (the spin bug):
+    /// queued edits wait, and a later successful load resumes them explicitly.
+    @Test func aFailedLoadNeitherSpinsNorWritesUntilItRetries() async throws {
+        let server = CreationFakeServer()
+        server.failures["drafts/getCreation"] = APIError.http(500, "\"Server error\"")
+        let s = store(server)
+        await s.load()
+        s.setText("hello")
+        s.setProjectPath("/p/app")
+        await waitDebounce()
+        await settle()
+        try await Task.sleep(for: .milliseconds(400))
+        await settle()
+        #expect(server.bodies("drafts/updateCreation").isEmpty)
+        // Flush still returns promptly instead of hanging on the queue.
+        let box = DoneBox()
+        let flusher = Task { try await s.flush(); box.flushDone = true }
+        let end = Date().addingTimeInterval(2)
+        while !box.flushDone, Date() < end { try await Task.sleep(for: .milliseconds(10)) }
+        #expect(box.flushDone)
+        #expect(server.bodies("drafts/updateCreation").isEmpty)
+        // The load answers on retry: the queued edits go out as the fresh create.
+        server.failures.removeValue(forKey: "drafts/getCreation")
+        await s.load()
+        try await Task.sleep(for: .milliseconds(2_200))
+        await settle()
+        let saves = server.bodies("drafts/updateCreation")
+        #expect(saves.count == 1)
+        #expect(saves.first?["text"]?.string == "hello")
+        #expect(saves.first?["projectPath"]?.string == "/p/app")
+        #expect(s.unsaved == false)
+    }
+
+    /// A load that answers after the user typed (or attached) keeps those edits authoritative:
+    /// the record fills only untouched fields, and what the screen shows is exactly what saves.
+    @Test func aLateLoadKeepsTheEditsTypedWhileItRan() async throws {
+        let server = CreationFakeServer()
+        server.record = record(text: "stored")
+        var storedWithFile = record(text: "stored")
+        if case .object(var o) = storedWithFile {
+            o["attachments"] = .array([.object(["id": .string("remote-1"), "mediaType": .string("image/png"),
+                                                "kind": .string("provider"), "url": .string("data:image/png;base64,REM")])])
+            storedWithFile = .object(o)
+        }
+        server.record = storedWithFile
+        server.slowGet = .milliseconds(500)
+        let s = store(server)
+        let loader = Task { await s.load() }
+        // The edits land while the load runs; both fields go pending.
+        s.setText("typed")
+        s.addAttachments([DraftAttachment(kind: .provider(url: "data:image/png;base64,AAA"),
+                                          mediaType: "image/png", filename: nil)])
+        await loader.value
+        #expect(s.text == "typed")
+        #expect(s.attachments.count == 1 && s.attachments.first?.id != "remote-1")
+        await waitDebounce()
+        let saves = server.bodies("drafts/updateCreation")
+        #expect(saves.count == 1)
+        #expect(saves.first?["text"]?.string == "typed")
+        #expect(saves.first?["attachments"]?.array?.count == 1)
+        #expect(s.unsaved == false)
+    }
+
+    /// Send frees up even when a pick's load returns fewer files than it picked: the
     /// announced count comes off when the load answers, and the returned ones as each read ends.
     @Test func sendFreesUpWhenALoadReturnsFewerFilesThanPicked() {
         var n = NewChatView.processingAfterLoad(3, picked: 3, returned: 1, oversized: 0)
