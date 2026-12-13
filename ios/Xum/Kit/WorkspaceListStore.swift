@@ -14,6 +14,10 @@ final class WorkspaceListStore {
     /// resuming a task starts a stopped container (the web's RuntimeStatusStore signal), and no
     /// other event tells this store.
     @ObservationIgnored private var taskStatuses: [String: String] = [:]
+    /// Each workspace's last probed `workspace/getRuntimeStatuses` answer ("running", "stopped",
+    /// ...), from the diff-stats probe and again after a stop: the workspace menus show "Stop
+    /// container" only while a devcontainer is running (the web's RuntimeStatusStore).
+    private(set) var runtimeStatuses: [String: String] = [:] { didSet { rowsChanged() } }
     /// The in-flight `retryDiffStats` task, cancelled when a newer metadata change re-probes.
     @ObservationIgnored private var diffStatsRetry: Task<Void, Never>?
     /// The diff badge refresh in flight: a refresh asked for meanwhile joins it.
@@ -729,6 +733,9 @@ final class WorkspaceListStore {
                 statuses = map.compactMapValues { $0.string }
             }
         }
+        // A devcontainer that left the list drops out of the map with the next probe; a failed
+        // probe keeps the last answers rather than hiding Stop on a network hiccup.
+        runtimeStatuses = statuses
         await withTaskGroup(of: (String, (Int, Int)?).self) { g in
             for w in workspaces where !w.isScratch {
                 // Read the runtime here, not from the ID set captured before the probe: a
@@ -746,6 +753,15 @@ final class WorkspaceListStore {
             }
             for await (id, v) in g { diffStats[id] = v.map { (added: $0.0, removed: $0.1) } }
         }
+    }
+
+    /// Re-probes one workspace's runtime status after a stop (getRuntimeStatuses never wakes a
+    /// container). An answer without this workspace's string leaves it nil: a stale "running"
+    /// must not keep offering Stop, and fail-closed beats fail-open.
+    func refreshRuntimeStatus(_ id: String) async {
+        guard let r = try? await client.call("workspace/getRuntimeStatuses", ["workspaceIds": .array([.string(id)])]) else { return }
+        let map = (r["data"]?.object ?? r.object ?? [:]).compactMapValues { $0.string }
+        runtimeStatuses[id] = map[id]
     }
 
     /// Opening a workspace shows its failure, so that goes; a question or plan stays until the
