@@ -1235,12 +1235,13 @@ struct ChatView: View {
                     // A deliberate thinking tap marks the pick even when the level stays; the clamp
                     // a model row applies is not a pick (web setThinkingLevel, ThinkingContext.tsx:90,
                     // vs setWorkspaceModelWithOrigin, modelChange.ts:96, which marks only model).
-                    onPickThinking: {
+                    onPickThinking: { level in
                         rememberPick()
                         ComposerChoiceMemory.picks[workspaceId]?.thinkingPicked = true
-                        // Mid-turn nudge: the new level also applies to the running turn's next
-                        // step (web requestActiveTurnThinkingLevel, best effort, silent on errors).
-                        store.requestActiveTurnThinkingLevel(effectiveThinking)
+                        // Mid-turn nudge with the picked level (not the stale binding value): the
+                        // new level also applies to the running turn's next step (web
+                        // requestActiveTurnThinkingLevel, best effort, silent on errors).
+                        store.requestActiveTurnThinkingLevel(level)
                     }
                 )
                 .task(id: FileCompletionTaskKey(server: model.servers.currentID, scope: fileScope, token: fileToken)) {
