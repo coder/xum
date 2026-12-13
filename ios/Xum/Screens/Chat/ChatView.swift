@@ -9,6 +9,7 @@ struct ChatView: View {
     @Environment(\.horizontalSizeClass) private var sizeClass
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.topBarRoom) private var topBarRoom
+    @Environment(\.openURL) private var openURL
     @State private var store: ChatStore?
     @State private var agent = "exec"
     /// The user's pick or the agent's saved model. The composer follows the current server's
@@ -55,6 +56,8 @@ struct ChatView: View {
     @State private var info: WorkspaceInfoStore?
     /// The activity line's background bashes and Chat Instructions.
     @State private var lineStore: ActivityLineStore?
+    /// The workspace PR and stack badges (#8605), probed only while this chat is shown.
+    @State private var prBadge: PRBadgeStore?
     /// The activity chip whose panel is open (one at a time).
     @State private var openActivity: ActivityChipKind?
     /// The plan file's text for the latest plan (keyed by its tool call ID).
@@ -154,6 +157,26 @@ struct ChatView: View {
         .onChange(of: scenePhase) { if scenePhase == .active { model.list?.markRead(workspaceId) } }
         // Reload on return to the app too: the plan file may have been edited elsewhere.
         .task(id: "\(store?.latestPlanToolId ?? "")|\(scenePhase == .active)") { await loadPlanFile() }
+        // PR/stack probes run once per show and again when the app regains focus (the web's
+        // window-focus subscription); the store's TTLs keep repeats cheap.
+        .task(id: "pr-badge|\(scenePhase == .active)") {
+            if let runtime = workspace?.runtime { prBadge?.runtimeKind = runtime }
+            await prBadge?.refresh()
+        }
+        // A checkout-affecting workspace change (name, paths, runtime, lifecycle) refreshes the
+        // badge immediately, bypassing the TTLs; unrelated metadata events probe nothing.
+        .onChange(of: prStatusInputs) { _, inputs in
+            guard let prBadge else { return }
+            if let runtime = workspace?.runtime { prBadge.runtimeKind = runtime }
+            guard let inputs else { return }
+            Task { await prBadge.refreshIfNeeded(inputs: inputs) }
+        }
+        // A devcontainer's task state changed, which may have started its runtime (the web's
+        // RuntimeStatusStore signal): a probe round the passive-runtime gate deferred runs now.
+        .onChange(of: workspace?.raw["taskStatus"]?.string) {
+            guard let prBadge else { return }
+            Task { await prBadge.runtimeStatusMayHaveChanged() }
+        }
         // The server hands back a queued message it did not run (Stop, a refused send): put it
         // back in the composer, then let the server drop its held copy.
         .onChange(of: store?.restoredInput?.seq) { takeRestoredInput() }
@@ -469,6 +492,12 @@ struct ChatView: View {
         info?.projectPath = workspace?.projectPath
         info?.taskTrunkBranch = workspace?.raw["taskTrunkBranch"]?.string
         lineStore = model.servers.currentClient.map { ActivityLineStore(workspaceId: workspaceId, client: $0) }
+        // A side chat runs in its main chat's checkout and shows no badges, so it probes nothing.
+        if workspace?.isSideChat != true {
+            prBadge = model.servers.currentClient.map {
+                PRBadgeStore(workspaceId: workspaceId, runtimeKind: workspace?.runtime ?? .local, client: $0)
+            }
+        }
         seedSettings()
     }
 
@@ -1206,7 +1235,14 @@ struct ChatView: View {
                     // A deliberate thinking tap marks the pick even when the level stays; the clamp
                     // a model row applies is not a pick (web setThinkingLevel, ThinkingContext.tsx:90,
                     // vs setWorkspaceModelWithOrigin, modelChange.ts:96, which marks only model).
-                    onPickThinking: { rememberPick(); ComposerChoiceMemory.picks[workspaceId]?.thinkingPicked = true }
+                    onPickThinking: { level in
+                        rememberPick()
+                        ComposerChoiceMemory.picks[workspaceId]?.thinkingPicked = true
+                        // Mid-turn nudge with the picked level (not the stale binding value): the
+                        // new level also applies to the running turn's next step (web
+                        // requestActiveTurnThinkingLevel, best effort, silent on errors).
+                        store.requestActiveTurnThinkingLevel(level)
+                    }
                 )
                 .task(id: FileCompletionTaskKey(server: model.servers.currentID, scope: fileScope, token: fileToken)) {
                     fileCompletions.setClient(model.servers.currentClient)
@@ -1763,6 +1799,15 @@ struct ChatView: View {
         if showsTrailing {
             ToolbarItem(placement: .topBarTrailing) {
                 HStack(spacing: 2) {
+                    if let prBadge, workspace?.isSideChat != true {
+                        // The badges fold first (#8605): they are status, not controls.
+                        if fold.showsPRBadge, let entry = prBadge.pr {
+                            PRBadgeView(entry: entry)
+                        }
+                        if fold.showsStackBadge, let stack = prBadge.stack {
+                            PRStackBadgeView(stack: stack)
+                        }
+                    }
                     if let workspace, workspace.parentWorkspaceId == nil, fold.showsBell {
                         WorkspaceNotifyMenu(workspace: workspace)
                     }
@@ -1787,8 +1832,17 @@ struct ChatView: View {
         return topBarRoom
     }
 
+    private var prStatusInputs: [JSONValue?]? { workspace?.statusRefreshInputs }
+
     private var fold: ChatTopBarFold {
-        ChatTopBarFolding.fold(forRoom: foldRoom, hasMenu: workspace?.isSideChat != true, hasBell: workspace?.parentWorkspaceId == nil)
+        let mainChat = workspace?.isSideChat != true
+        return ChatTopBarFolding.fold(forRoom: foldRoom,
+                                      hasPRBadge: mainChat && prBadge?.pr != nil,
+                                      hasStackBadge: mainChat && prBadge?.stack != nil,
+                                      prNumberDigits: prBadge?.pr.map { String($0.number).count } ?? 4,
+                                      stackBranchDigits: prBadge?.stack.map { String($0.branches.count).count } ?? 1,
+                                      hasMenu: mainChat,
+                                      hasBell: workspace?.parentWorkspaceId == nil)
     }
 
     private var showsTrailing: Bool {
@@ -1812,10 +1866,25 @@ struct ChatView: View {
     private var moreMenu: some View {
         Menu {
             if let workspace {
-                WorkspaceActionItems(workspace: workspace, surface: .chat)
+                WorkspaceActionItems(workspace: workspace, surface: .chat, runtimeStatus: model.list?.runtimeStatuses[workspace.id])
                 Divider()
             }
-            // Collapsed bar controls keep their actions here (issue #8568).
+            // Collapsed bar controls keep their actions here (issue #8568); the badges fold before them
+            // (issue #8605), so their rows lead.
+            if let prBadge, workspace?.isSideChat != true, !fold.showsPRBadge || !fold.showsStackBadge {
+                Section("Pull request") {
+                    if !fold.showsPRBadge, let entry = prBadge.pr {
+                        Button {
+                            if let url = URL(string: entry.url) { openURL(url) }
+                        } label: {
+                            Label(String("PR #\(entry.number)"), systemImage: "arrow.up.right")
+                        }
+                    }
+                    if !fold.showsStackBadge, let stack = prBadge.stack {
+                        PRStackMenuRows(stack: stack)
+                    }
+                }
+            }
             if !fold.showsBell, let workspace, workspace.parentWorkspaceId == nil {
                 Section("Notifications") {
                     NotifyMenuItems(workspace: workspace)

@@ -24,6 +24,7 @@ struct RootView: View {
                 case .signIn(let id): SignInSheet(serverID: id)
                 case .archived: ArchivedWorkspacesView()
                 case .projects: ProjectsView()
+                case .analytics: AnalyticsView()
                 case .scanner: EmptyView()
                 }
             }

@@ -281,6 +281,8 @@ extension DemoServer {
         case "workspace/getFileCompletions": return fileCompletions(workspaceId: id, body: body)
         case "projects/getFileCompletions": return fileCompletions(projectPath: body?["projectPath"]?.string, body: body)
         case "workspace/executeBash": return executeBash(id, body)
+        case "workspace/getRuntimeStatuses": return runtimeStatuses(body)
+        case "workspace/stopRuntime": return stopRuntime(id)
         case "workspace/stats/clear":
             guard let id, state.workspace(id) != nil else { return Self.workspaceNotFound }
             state.statsCleared[id, default: []].formUnion(state.histories[id]?.compactMap { $0["id"]?.string } ?? [])
@@ -550,6 +552,36 @@ extension DemoServer {
 
     /// The three `git` scripts the app runs (the list's diff badge, the Changes list, one file's
     /// diff), answered from the fixtures. Nothing is executed, and any other script is refused.
+    /// `workspace.getRuntimeStatuses`: devcontainers answer from state, other runtimes
+    /// "unsupported", an unknown workspace "unknown" (workspaceService.getRuntimeStatuses).
+    private func runtimeStatuses(_ body: JSONValue?) -> Reply {
+        let ids = (body?["workspaceIds"]?.array ?? []).compactMap(\.string)
+        var map: [String: JSONValue] = [:]
+        for id in ids {
+            if let status = state.runtimeStatuses[id] {
+                map[id] = .string(status)
+            } else {
+                map[id] = state.workspace(id) != nil ? .string("unsupported") : .string("unknown")
+            }
+        }
+        return .ok(.object(map))
+    }
+
+    /// `workspace.stopRuntime` (workspaceService.stopRuntime): a running devcontainer stops;
+    /// anything else reports the refusal the backend would give.
+    private func stopRuntime(_ id: String?) -> Reply {
+        guard let id, state.workspace(id) != nil else { return Self.workspaceNotFound }
+        let type = state.workspace(id)?["runtimeConfig"]?["type"]?.string
+        guard type == "devcontainer" else {
+            return Reply.failure(.string("Runtime stop is unsupported for \(type ?? "unknown") workspaces"))
+        }
+        guard state.runtimeStatuses[id] == "running" else {
+            return Reply.failure(.string("Failed to stop runtime: the dev container is not running"))
+        }
+        state.runtimeStatuses[id] = "stopped"
+        return .success()
+    }
+
     private func executeBash(_ id: String?, _ body: JSONValue?) -> Reply {
         guard let id, state.workspace(id) != nil else { return Self.workspaceNotFound }
         let script = body?["script"]?.string ?? ""

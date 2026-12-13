@@ -404,6 +404,41 @@ describe("a bash call's result and its bridged calls", () => {
     ]);
   });
 
+  // A send that returns on delivery waits on nothing: its card never shows it running. Only a send
+  // with wait blocks on the answer, so only it is live before it ends.
+  test("only a task_send_message with wait is live before it ends", async () => {
+    const { bridge } = createBridge();
+    const live: BridgeCallRecord[] = [];
+    const turn = bridge.forTurn({
+      workspaceId: "ws-a",
+      messageId: "m1",
+      agentId: "exec",
+      emitBridgeCall: (record) => live.push(record),
+    });
+    turn.publishTools({
+      task_send_message: tool({
+        inputSchema: z
+          .object({ task_id: z.string(), message: z.string(), wait: z.boolean() })
+          .partial(),
+        execute: () => ({ success: true }),
+      }),
+    });
+    const grant = await openCall(bridge, "ws-a", "bash-1", turn);
+    const send = (input: object) =>
+      fetch(`${grant.env[XUM_TOOL_URL_ENV]}/call`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${grant.env[XUM_TOOL_TOKEN_ENV]}` },
+        body: JSON.stringify({ name: "task_send_message", input }),
+      }).then((answer) => answer.text());
+
+    await send({ task_id: "t1", message: "hi" });
+    expect(live.map((record) => record.result !== null)).toEqual([true]);
+
+    live.length = 0;
+    await send({ task_id: "t1", message: "hi", wait: true });
+    expect(live.map((record) => record.result !== null)).toEqual([false, true]);
+  });
+
   test("an attach_file that ends after bash took its result is refused", async () => {
     const running = Promise.withResolvers<void>();
     const release = Promise.withResolvers<void>();

@@ -14,6 +14,10 @@ final class WorkspaceListStore {
     /// resuming a task starts a stopped container (the web's RuntimeStatusStore signal), and no
     /// other event tells this store.
     @ObservationIgnored private var taskStatuses: [String: String] = [:]
+    /// Each workspace's last probed `workspace/getRuntimeStatuses` answer ("running", "stopped",
+    /// ...), from the diff-stats probe and again after a stop: the workspace menus show "Stop
+    /// container" only while a devcontainer is running (the web's RuntimeStatusStore).
+    private(set) var runtimeStatuses: [String: String] = [:] { didSet { rowsChanged() } }
     /// The in-flight `retryDiffStats` task, cancelled when a newer metadata change re-probes.
     @ObservationIgnored private var diffStatsRetry: Task<Void, Never>?
     /// The diff badge refresh in flight: a refresh asked for meanwhile joins it.
@@ -35,7 +39,7 @@ final class WorkspaceListStore {
     private(set) var retention = WorkflowRetention()
     @ObservationIgnored private var delegated: [String: DelegatedActivity] = [:]
     struct ListSummary: Equatable {
-        var running = 0
+        var active = 0
         var waiting = 0
         var badge = 0
     }
@@ -69,7 +73,10 @@ final class WorkspaceListStore {
     /// Workspaces whose pin or unpin is in flight: a second tap is ignored.
     private(set) var pinning: Set<String> = []
     /// Workspaces with an archive in flight: a second request is ignored (isArchiving on the web).
-    var archiving: Set<String> = []
+    var archiving: Set<String> = []/// Workspaces whose stop-container is in flight: a second tap is ignored.
+    private(set) var stoppingRuntime: Set<String> = []
+
+    /// Live alert decisions; see AlertTracker.
 
     /// Live alert decisions; see AlertTracker.
     private var tracker = AlertTracker()
@@ -147,6 +154,25 @@ final class WorkspaceListStore {
     var runningCount: Int { visibleWorkspaces.filter { isActive($0.id) }.count }
     /// The row's spinner: its own turn, a workflow run or a working sub-agent.
     func isActive(_ id: String) -> Bool { WorkspaceActivity.isRowActive(activity[id], delegated: delegated[id] ?? DelegatedActivity()) }
+    /// The Active filter's section per root, missing key: not active. Written only by syncRows,
+    /// so a membership change alone (a sub-agent finishing moves its parent Running to Scheduled)
+    /// re-renders the sections even when the Active total stays the same.
+    private(set) var activeSectionById: [String: ActiveSection] = [:]
+    /// The Active filter's count: each workspace once across Running, Watching and Scheduled.
+    var activeCount: Int { activeSectionById.count }
+    /// Whether the workspace lands in any Active section.
+    func isActiveWorkspace(_ id: String) -> Bool { activeSection(id) != nil }
+    /// The Active filter's section for the workspace: the first that applies, nil when none does.
+    func activeSection(_ id: String) -> ActiveSection? { activeSectionById[id] }
+    /// The Active filter's rows for one section: pinned roots first, then the rest in the All
+    /// list's order, without age tiers (a filtered list shows every match).
+    func activeRows(_ kind: ActiveSection) -> [Workspace] {
+        WorkspaceListLayout.sortRows(visibleWorkspaces.filter { activeSection($0.id) == kind }, activity)
+    }
+    /// The Active filter's rows wear their project whatever the grouping (flat mode's avatar).
+    func activeBadge(_ w: Workspace) -> ProjectBadge? {
+        w.parentWorkspaceId == nil ? ProjectBadge.of(w, configs: projectConfigs) : nil
+    }
     var waitingCount: Int { visibleWorkspaces.filter { attention[$0.id]?.isWaiting == true }.count }
     var stoppedCount: Int { visibleWorkspaces.filter { if case .error? = attention[$0.id] { true } else { false } }.count }
     /// The Inbox badge: Waiting on you plus Stopped.
@@ -729,6 +755,9 @@ final class WorkspaceListStore {
                 statuses = map.compactMapValues { $0.string }
             }
         }
+        // A devcontainer that left the list drops out of the map with the next probe; a failed
+        // probe keeps the last answers rather than hiding Stop on a network hiccup.
+        runtimeStatuses = statuses
         await withTaskGroup(of: (String, (Int, Int)?).self) { g in
             for w in workspaces where !w.isScratch {
                 // Read the runtime here, not from the ID set captured before the probe: a
@@ -748,7 +777,39 @@ final class WorkspaceListStore {
         }
     }
 
+    /// Re-probes one workspace's runtime status after a stop (getRuntimeStatuses never wakes a
+    /// container). An answer without this workspace's string leaves it nil: a stale "running"
+    /// must not keep offering Stop, and fail-closed beats fail-open.
+    func refreshRuntimeStatus(_ id: String) async {
+        guard let r = try? await client.call("workspace/getRuntimeStatuses", ["workspaceIds": .array([.string(id)])]) else { return }
+        let map = (r["data"]?.object ?? r.object ?? [:]).compactMapValues { $0.string }
+        runtimeStatuses[id] = map[id]
+    }
+
+    /// WorkspaceMenuBar.handleStopRuntime's workspaceService.stopRuntime, nil while a stop of the
+    /// workspace is in flight (a second tap sends nothing). On success the cached "running" is
+    /// dropped at once, before the re-probe: the web invalidates the runtime status as soon as
+    /// the stop answers (workspaceActionHandlers.ts), and a failed probe must not keep offering
+    /// Stop off a stale "running".
+    func stopRuntime(_ id: String) async throws -> WorkspaceActions.StopResult? {
+        guard stoppingRuntime.insert(id).inserted else { return nil }
+        defer { stoppingRuntime.remove(id) }
+        let result = try await actions.stopRuntime(id)
+        if result.success {
+            forgetRuntimeStatus(id)
+            await refreshRuntimeStatus(id)
+        }
+        return result
+    }
+
+    /// The web clears the cached running status the moment a stop succeeds
+    /// (runtimeStatusStore.invalidateWorkspace), before its next probe.
+    func forgetRuntimeStatus(_ id: String) {
+        runtimeStatuses[id] = nil
+    }
+
     /// Opening a workspace shows its failure, so that goes; a question or plan stays until the
+    /// chat resolves it (the next scan decides)./// Opening a workspace shows its failure, so that goes; a question or plan stays until the
     /// chat resolves it (the next scan decides).
     func clearAttention(_ id: String) {
         if case .error? = attention[id] { setAttention(id, nil) }
@@ -887,7 +948,11 @@ final class WorkspaceListStore {
         let sections = sections
         if sections != listSections { listSections = sections }
         delegated = WorkspaceTree.delegatedActivity(workspaces, activity: activity)
-        let s = ListSummary(running: runningCount, waiting: waitingCount, badge: inboxBadgeCount)
+        let activeById = Dictionary(uniqueKeysWithValues: visibleWorkspaces.compactMap { w in
+            ActiveSection.of(w, activity: activity[w.id], delegated: delegated[w.id] ?? DelegatedActivity()).map { (w.id, $0) }
+        })
+        if activeById != activeSectionById { activeSectionById = activeById }
+        let s = ListSummary(active: activeById.count, waiting: waitingCount, badge: inboxBadgeCount)
         if s != summary { summary = s }
         // ui.sidebarHideSubAgents: no rows under a root; each says what its hidden ones do instead.
         let children = preferences.hideSubAgents ? [:]

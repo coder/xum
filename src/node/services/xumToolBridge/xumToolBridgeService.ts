@@ -153,7 +153,7 @@ export const BRIDGE_OPS: Readonly<Record<string, BridgeOp>> = {
     const release = takeOpenWork(openWork, call.workspaceId, name, parsed.value);
     // The slots stay taken until the tool settles: by then what it started reported or was stopped.
     try {
-      if (BLOCKING_TOOLS.has(name)) {
+      if (blocks(name, parsed.value)) {
         await sideLog?.start(key, parsed.value, live.processId);
         call.emitLive({ ...live });
       }
@@ -260,6 +260,12 @@ function refuseAfterResult(name: string): void {
 
 /** Calls that wait on a child task or a workflow run: they also get a start row and a record. */
 const BLOCKING_TOOLS: ReadonlySet<string> = new Set(["task", "task_send_message", "workflow_run"]);
+
+/** A task_send_message waits for its answer only with wait; it returns once delivered otherwise. */
+function blocks(name: string, input: unknown): boolean {
+  if (name === "task_send_message") return isPlainObject(input) && input.wait === true;
+  return BLOCKING_TOOLS.has(name);
+}
 
 function liveRecord(
   key: BridgeCallKey,

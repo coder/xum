@@ -252,6 +252,11 @@ describe("TaskService", () => {
           title: "Investigation",
           status: "completed",
           reportMarkdown,
+          // A continuation's row names the terminal generation its wake names, as its delivery
+          // writes it; a bare handle or no generation is an initial assignment's wake.
+          ...(options.generationId?.includes(":") === true
+            ? { executionVersion: options.generationId }
+            : {}),
         }),
         { timestamp: Date.now(), synthetic: true, uiVisible: true }
       );

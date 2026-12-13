@@ -3518,13 +3518,16 @@ export class ProviderModelFactory {
     );
     if (!result.success) return result;
 
-    if (result.data.coderWire?.origin === "openai") {
+    const { coderWire } = result.data;
+    if (coderWire?.origin === "openai") {
       // Coder's SDK protocol comes from the selected instance, not direct
       // OpenAI preferences (or a caller's requested wire format).
       optionsMuxProviderOptions.openai = {
         ...optionsMuxProviderOptions.openai,
         wireFormat:
-          result.data.coderWire.providerType === "openai" ? "responses" : "chatCompletions",
+          coderGatewayWireProtocol(coderWire.providerType, coderWire.modelId) === "openai-responses"
+            ? "responses"
+            : "chatCompletions",
       };
     }
 
