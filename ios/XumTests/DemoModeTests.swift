@@ -120,6 +120,29 @@ struct DemoModeTests {
         #expect(seen.all.isEmpty)
     }
 
+    /// workspace/setActiveTurnThinkingLevel: only a running demo turn accepts the nudge; the next
+    /// send carries the pick either way (the setActiveTurnServiceTier sibling route).
+    @Test func aThinkingNudgeIsAcceptedOnlyWhileATurnRuns() async throws {
+        let (app, seen, _) = try await enter()
+        let chat = try await open(app, "9d03f6a1be")
+        try await chat.send("Ask me a question before you start", model: model, agentId: "exec", thinking: .medium)
+        await demoWait { chat.pendingQuestion != nil }
+        #expect(chat.isStreaming)
+        let client = try #require(app.servers.currentClient)
+        let running = try await client.call("workspace/setActiveTurnThinkingLevel",
+                                            ["workspaceId": .string("9d03f6a1be"), "thinkingLevel": .string("high")])
+        #expect(running["data"]?["accepted"]?.bool == true)
+
+        let question = try #require(chat.pendingQuestion)
+        try await chat.answer(toolCallId: question.toolCallId, answers: [question.questions[0].question: "Shared cache"], options: [:])
+        await demoWait { !chat.isStreaming && chat.pendingQuestion == nil }
+        let idle = try await client.call("workspace/setActiveTurnThinkingLevel",
+                                         ["workspaceId": .string("9d03f6a1be"), "thinkingLevel": .string("low")])
+        #expect(idle["data"]?["accepted"]?.bool == false)
+        app.exitDemo()
+        #expect(seen.all.isEmpty)
+    }
+
     @Test func stopAbortsTheTurnAndKeepsWhatItProduced() async throws {
         let (app, seen, _) = try await enter()
         let chat = try await open(app, "9d03f6a1be")

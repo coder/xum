@@ -110,6 +110,23 @@ struct AgentAndModelPickerTests {
         #expect(agents[3].colorHex == nil)
     }
 
+    @Test func scratchDiscoversIndependentlyOfTheSelectedProject() {
+        let scratch = NewChatView.StartFrom.scratch
+        #expect(scratch.agentPath("/repo") == scratch.agentPath(nil))
+        #expect(scratch.agentPath(nil) != nil)
+        #expect(NewChatView.StartFrom.workspace.agentPath("/repo") == "/repo")
+        #expect(NewChatView.StartFrom.fork.agentPath("/another") == "/another")
+    }
+
+    @Test func changingProjectsPreservesAnAgentUntilDiscoveryRulesItOut() {
+        let shared = AgentDescriptor(id: "mine", name: "Mine", scope: .global)
+        let agents = AgentDescriptor.fallback + [shared]
+        #expect(AgentDescriptor.selection("mine", preferred: "exec", afterDiscovery: nil) == "mine")
+        #expect(AgentDescriptor.selection("mine", preferred: "exec", afterDiscovery: agents) == "mine")
+        #expect(AgentDescriptor.selection("old", preferred: "mine", afterDiscovery: agents) == "mine")
+        #expect(AgentDescriptor.selection("old", preferred: "mine", afterDiscovery: AgentDescriptor.fallback) == "exec")
+    }
+
     @Test func modelSearchKeepsServerOrderAndMatchesIdsAliasesAndNames() {
         let catalog = ["anthropic:claude-opus-5-5", "openai:gpt-6-luna", "anthropic:claude-sonnet-5-5", "google:gemini-3.1-pro-preview"]
         #expect(ModelCatalog.filtered(catalog, query: "") == catalog)

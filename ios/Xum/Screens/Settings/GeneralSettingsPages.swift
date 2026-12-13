@@ -204,8 +204,8 @@ struct TerminalEditorSettingsView: View {
 
     private func setSSHHost(_ s: ServerSettingsStore, _ value: String) async {
         let call = SettingsCalls.setSSHHost(value)
-        await s.send(call)
-        if s.saveError == nil { sshHost = value.isEmpty ? nil : value } else { await loadSSHHost() }
+        let saved = await s.send(call)
+        if saved { sshHost = value.isEmpty ? nil : value } else { await loadSSHHost() }
     }
 }
 

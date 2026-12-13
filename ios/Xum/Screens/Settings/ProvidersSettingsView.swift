@@ -160,7 +160,7 @@ struct RoutePriorityView: View {
                         }
                     }
                 }
-            } footer: { SettingsFooter(s.saveError ?? "Drag to choose gateway order for auto routing.") }
+            } footer: { SettingsFooter("Drag to choose gateway order for auto routing.") }
         }
         .environment(\.editMode, .constant(.active))
         .listStyle(.insetGrouped)
@@ -168,6 +168,7 @@ struct RoutePriorityView: View {
         .background(XumColor.surfacePrimary.ignoresSafeArea())
         .navigationTitle("Route priority")
         .navigationBarTitleDisplayMode(.inline)
+        .saveErrorAlert(s)
     }
 }
 

@@ -49,6 +49,7 @@ struct BackupSettingsView: View {
         } message: {
             Text("This overwrites local files and portable preferences that are present in the backup. Local-only files are kept.\n\nXum will create a safety snapshot first, but restoring can immediately change settings in open windows.")
         }
+        .saveErrorAlertBinding($saveError)
     }
 
     // MARK: Sections
@@ -138,7 +139,6 @@ struct BackupSettingsView: View {
                 Spacer()
                 if dirty { Text("Unsaved changes").textStyle(.caption).foregroundStyle(XumColor.warning) }
             }
-            if let saveError { Text(saveError).textStyle(.caption).foregroundStyle(XumColor.destructive) }
         }
     }
 
