@@ -140,15 +140,14 @@ extension AppModel {
         }
     }
 
-    /// WorkspaceMenuBar.handleStopRuntime: no confirmation; a refusal reports the server's error
-    /// and success re-probes the runtime status so the menu hides Stop again.
+    /// WorkspaceMenuBar.handleStopRuntime: no confirmation; the store clears the cached
+    /// "running" as soon as the stop succeeds (before its re-probe), so the menu hides Stop at
+    /// once, and a refusal reports the server's error.
     func stopRuntime(_ w: Workspace) async {
         guard let list else { return }
         do {
-            let r = try await list.actions.stopRuntime(w.id)
-            if r.success {
-                await list.refreshRuntimeStatus(w.id)
-            } else {
+            guard let r = try await list.stopRuntime(w.id) else { return } // a stop is already in flight
+            if !r.success {
                 show(.notice(title: "Couldn't stop container", message: r.error ?? "Failed to stop container"), for: list)
             }
         } catch {
