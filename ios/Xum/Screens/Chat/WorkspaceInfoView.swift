@@ -952,8 +952,7 @@ enum ArtifactKind {
 private struct ArtifactPreview: View {
     let store: WorkspaceInfoStore
     let entry: ArtifactEntry
-    /// The ellipsis menu's Full Screen; the cover is presented from here, where the loaded
-    /// page and its bridge live.
+    /// The Full Screen cover, presented here where the loaded page and its bridge live.
     @Binding var fullScreen: Bool
 
     @Environment(\.colorScheme) private var colorScheme
@@ -965,40 +964,20 @@ private struct ArtifactPreview: View {
     @State private var interactions: ArtifactInteractions?
     @State private var initialState: JSONValue?
     @State private var showRawJSON = false
-    /// The page's one WKWebView, shared with the full-screen cover so expanding and
-    /// returning never reload it.
+    /// The page's one WKWebView, shared with the full-screen cover.
     @State private var webViewBox = ArtifactWebViewBox()
-    /// False while the cover owns the page's WebView; the inline preview shows a placeholder
-    /// until the cover is gone, then re-adopts the same view.
+    /// False while the cover hosts the page's WebView; the inline preview shows a placeholder
+    /// until it returns.
     @State private var webVisible = true
 
     private var interactive: Bool { entry.source == .workspace && entry.kind == "html" }
 
     var body: some View {
         Group {
-            if let error {
-                EmptyNote(icon: "exclamationmark.triangle", text: error)
-            } else if let content {
-                rendered(content, hostsWebView: webVisible)
-            } else {
-                ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
-            }
+            previewBody(hostsWebView: webVisible)
         }
         .background(XumColor.surfacePrimary)
-        .task {
-            do {
-                // The page gets its persisted state before its first script runs.
-                async let state = interactive ? store.artifactState(entry.path) : nil
-                let read = try await store.read(entry)
-                initialState = await state
-                if interactive {
-                    interactions = ArtifactInteractions { [store, path = entry.path] text, data in
-                        try await store.sendInteraction(path, text: text, data: data)
-                    }
-                }
-                content = read
-            } catch { self.error = error.localizedDescription }
-        }
+        .task { await load() }
         .fullScreenCover(isPresented: $fullScreen, onDismiss: { webVisible = true }) {
             fullScreenCover
         }
@@ -1007,22 +986,52 @@ private struct ArtifactPreview: View {
         }
     }
 
-    /// "Show the whole plan" for artifacts: the same content over the whole screen, with a
-    /// Done button; for an HTML page it is the very WebView the inline preview hosted.
-    @ViewBuilder private var fullScreenCover: some View {
-        if let content {
-            NavigationStack {
-                rendered(content, hostsWebView: true)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .background(XumColor.surfacePrimary.ignoresSafeArea())
-                    .navigationTitle((entry.path as NSString).lastPathComponent)
-                    .navigationBarTitleDisplayMode(.inline)
-                    .toolbar {
-                        ToolbarItem(placement: .confirmationAction) { Button("Done") { fullScreen = false } }
-                    }
-            }
+    /// The inline preview and the cover show the same body in every state: loading, error,
+    /// or content (for an HTML page, the page's WebView when this host owns it).
+    @ViewBuilder private func previewBody(hostsWebView: Bool) -> some View {
+        if let error {
+            EmptyNote(icon: "exclamationmark.triangle", text: error)
+        } else if let content {
+            rendered(content, hostsWebView: hostsWebView)
         } else {
-            XumColor.surfacePrimary.ignoresSafeArea()
+            ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+    }
+
+    /// "Show the whole plan" for artifacts: the same preview over the whole screen, with a
+    /// Done button; for an HTML page it is the very WebView the inline preview hosted.
+    private var fullScreenCover: some View {
+        NavigationStack {
+            previewBody(hostsWebView: true)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(XumColor.surfacePrimary.ignoresSafeArea())
+                .navigationTitle((entry.path as NSString).lastPathComponent)
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .confirmationAction) { Button("Done") { fullScreen = false } }
+                }
+        }
+    }
+
+    private func load() async {
+        // Loading runs once: a re-run while the page's WebView is alive would replace the
+        // interactions its bridge reads, stranding a pending send. A cancelled read (the
+        // cover taking the preview offscreen mid-load) is not an error; reappearing retries.
+        guard content == nil, error == nil else { return }
+        do {
+            // The page gets its persisted state before its first script runs.
+            async let state = interactive ? store.artifactState(entry.path) : nil
+            let read = try await store.read(entry)
+            initialState = await state
+            if interactive {
+                interactions = ArtifactInteractions { [store, path = entry.path] text, data in
+                    try await store.sendInteraction(path, text: text, data: data)
+                }
+            }
+            content = read
+        } catch is CancellationError {
+        } catch {
+            self.error = error.localizedDescription
         }
     }
 
@@ -1199,9 +1208,8 @@ struct SandboxedWebView: UIViewRepresentable {
     let html: String
     /// `window.xum` (ArtifactBridge); nil leaves the page without it.
     var bridge: ArtifactBridge.Host?
-    /// Set by the artifact preview's page hosts: the holder's one WKWebView is re-adopted
-    /// instead of loading a fresh page, so moving between the inline preview and the
-    /// full-screen cover keeps the same page running (state, scroll, sandbox and bridge).
+    /// The artifact preview's holder: re-adopts the same WKWebView instead of loading a fresh
+    /// page, so the inline preview and the full-screen cover keep one page running.
     var box: ArtifactWebViewBox?
 
     private static let blockNetwork = #"[{"trigger":{"url-filter":"^https?://"},"action":{"type":"block"}},{"trigger":{"url-filter":"^wss?://"},"action":{"type":"block"}}]"#
@@ -1281,10 +1289,9 @@ struct SandboxedWebView: UIViewRepresentable {
     }
 }
 
-/// One WKWebView per artifact page, held across the inline preview and the full-screen cover.
-/// Each host is a fresh SwiftUI representable, but the holder's view survives the move: the
-/// next host re-adopts it, so the page never reloads and its state, scroll, sandbox rules and
-/// bridge are exactly what the user left. Only one host owns it at a time.
+/// One WKWebView per artifact page, held across the inline preview and the full-screen cover:
+/// the next host re-adopts the held view, so the page never reloads and keeps its state,
+/// scroll, sandbox rules and bridge. Only one host owns it at a time.
 @MainActor
 final class ArtifactWebViewBox {
     private var view: WKWebView?
