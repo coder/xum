@@ -2316,6 +2316,65 @@ describe("AIService.streamMessage compaction boundary slicing", () => {
     }
   );
 
+  // The bash-only prompt shows the common `xum tool` commands of the tools the turn's bridge
+  // serves: none for a tool the turn lacks (memory here) or its agent's policy denies (task),
+  // and a flat turn shows none.
+  it.each([true, false])(
+    "shows the common xum tool commands of the tools the bridge serves (bash-only %s)",
+    async (on) => {
+      using xumHome = new DisposableTempDir("ai-service-bash-only-commands");
+      const metadata = createLocalWorkspaceMetadata("bash-only-commands", xumHome.path);
+      const stub = (description: string) =>
+        tool({
+          description,
+          inputSchema: jsonSchema({ type: "object" }),
+          execute: () => Promise.resolve(""),
+        });
+      const harness = createHarness(xumHome.path, metadata, {
+        allTools: {
+          bash: stub("bash"),
+          agent_skill_read: stub("Reads a skill."),
+          task: stub("Starts a sub-agent."),
+          task_list: stub("Lists sub-agents."),
+        },
+        experimentsService: await experimentsServiceWith(
+          xumHome.path,
+          on ? [EXPERIMENT_IDS.BASH_ONLY] : []
+        ),
+      });
+      harness.service.turnRequestBuilderBindings.xumToolBridge = NO_CALL_BRIDGE;
+      const resolved = resolvedAgentResultFor(metadata);
+      nodeAssert(resolved.success);
+      spyOn(agentResolution, "resolveAgentForStream").mockResolvedValue({
+        ...resolved,
+        data: {
+          ...resolved.data,
+          effectiveToolPolicy: [{ regex_match: "task", action: "disable" }],
+        },
+      });
+      // The real prompt builder: the system prompt the provider receives is under test.
+      spyOn(turnContextAssembler, "buildStreamSystemContext").mockRestore();
+
+      const result = await harness.service.streamMessage({
+        messages: [createMuxMessage("user", "user", "hello")],
+        workspaceId: metadata.id,
+        modelString: KNOWN_MODELS.SONNET.id,
+        thinkingLevel: "off",
+      });
+
+      expect(result.success).toBe(true);
+      const call = harness.startStreamCalls[0];
+      const system = JSON.stringify([call?.system, call?.messages]);
+      expect(system.includes("<bash-only>")).toBe(on);
+      const commandTools = [...system.matchAll(/`xum tool ([a-z_]+)[^`]*`/g)]
+        .map((match) => match[1])
+        .filter((name) => name !== "list");
+      expect([...new Set(commandTools)].sort()).toEqual(
+        on ? ["agent_skill_read", "task_list"] : []
+      );
+    }
+  );
+
   // A bash-only chat's tools block must not change between turns: an agent that would run flat
   // there is refused, with an error that names it. The desktop agent adds the desktop tools,
   // which the bridge does not serve.

@@ -2,6 +2,7 @@ import * as fs from "fs/promises";
 import * as os from "os";
 import * as path from "path";
 import {
+  COMMON_XUM_TOOLS,
   buildSystemMessageFromSources,
   extractToolInstructions,
   extractToolInstructionsFromSources,
@@ -9,6 +10,7 @@ import {
   loadWorkspaceInstructionSources,
   removeStatusPageAgentGuidance,
   type BuildSystemMessageFromSourcesOptions,
+  type CommonXumTool,
   type MemorySetting,
 } from "./systemMessage";
 import type { MCPServerMap } from "@/common/types/mcp";
@@ -543,6 +545,31 @@ Use clear examples.
       expect(withoutMemorySection(await build("read", "bashOnly"))).toBe(
         withoutMemorySection(await build("readwrite", "bashOnly"))
       );
+    });
+
+    // The tools whose `xum tool <name> ...` commands a prompt shows; `list` is the CLI's own.
+    const commandTools = (text: string) =>
+      [...new Set([...text.matchAll(/`xum tool ([a-z_]+)[^`]*`/g)].map((match) => match[1]))]
+        .filter((name) => name !== "list")
+        .sort();
+
+    test("shows a bash-only agent the commands of the common tools its bridge serves, and a flat one none", async () => {
+      const build = (toolMode: "flat" | "bashOnly", commonXumTools?: readonly CommonXumTool[]) =>
+        buildSystemMessage(metadata(), runtime, workspaceDir, undefined, undefined, {
+          toolMode,
+          commonXumTools,
+        });
+      expect(commandTools(await build("bashOnly", ["task_list", "agent_skill_read"]))).toEqual([
+        "agent_skill_read",
+        "task_list",
+      ]);
+      expect(commandTools(await build("bashOnly", COMMON_XUM_TOOLS))).toEqual(
+        [...COMMON_XUM_TOOLS].sort()
+      );
+      // A bridge that serves none of them: the prompt of a turn that passes none.
+      expect(await build("bashOnly", [])).toBe(await build("bashOnly"));
+      // Flat turns call tools by name: their prompt stays the same whatever the bridge would serve.
+      expect(await build("flat", COMMON_XUM_TOOLS)).toBe(await build("flat"));
     });
 
     test("names status_update as a xum tool command, and hands the page back without it", async () => {
