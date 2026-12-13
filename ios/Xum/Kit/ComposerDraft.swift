@@ -359,6 +359,36 @@ final class ComposerDraft {
         addAttachmentsInFront(fileParts.map { DraftAttachment(filePart: $0) } + parsed.attachments)
     }
 
+    /// The unsent first message of a creation (AppModel.startFirstSend) joins the composer without
+    /// duplicating what the workspace draft already holds: a hand-off can land twice (the chat
+    /// reopened, or the failure arrived after a restore), and a desktop hand-off may have written
+    /// the same text into the workspace's draft.
+    func restoreUnsentFirst(_ restored: String, attachments added: [DraftAttachment]) {
+        let parsed = StagedAttachmentNotice.parse(restored)
+        if !parsed.text.isEmpty, !Self.holdsBlocks(text, parsed.text) { setText(Self.join(parsed.text, text)) }
+        // A hand-off can land twice (the chat reopened, or the failure arrived after a restore),
+        // and a desktop hand-off may have written the same files into the draft already: the
+        // sent ones come back by id, the notice's staged files (which parse without theirs) by
+        // workspace path.
+        var knownIds = Set(attachments.map(\.id))
+        var knownPaths = Set(attachments.compactMap { a -> String? in
+            guard case .staged(let path, _) = a.kind else { return nil }
+            return path
+        })
+        var restore: [DraftAttachment] = []
+        for a in parsed.attachments + added {
+            if case .staged(let path, _) = a.kind {
+                guard !knownPaths.contains(path) else { continue }
+                knownPaths.insert(path)
+            } else {
+                guard !knownIds.contains(a.id) else { continue }
+                knownIds.insert(a.id)
+            }
+            restore.append(a)
+        }
+        addAttachmentsInFront(restore)
+    }
+
     /// Replaces the composer's attachments; the ones pending sends retain stay. A replacement
     /// does not depend on payloads still loading, so it drops the queued updates (as the web's).
     func setAttachments(_ visible: [DraftAttachment]) {

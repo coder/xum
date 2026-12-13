@@ -238,3 +238,74 @@ struct DemoServerTests {
         follow.cancel()
     }
 }
+
+extension DemoServerTests {
+    /// The creation draft's routes, the ones the "new workspace" composer on the phone saves
+    /// through, in their wire shapes.
+    @Test func theCreationDraftRoutesRoundTripThroughTheDemo() async throws {
+        let client = demoClient()
+        let scope: JSONValue = ["kind": "creation", "draftId": "ios-abc123"]
+        // No record yet: null, not a refusal.
+        #expect(try await client.call("drafts/getCreation", ["scope": scope]) == .null)
+        // A create carries every required field and answers the summary and the record with the
+        // content fields left out.
+        let create: JSONValue = ["scope": scope, "projectPath": "/p/app", "createdAt": .number(1_000), "manualName": "",
+                                 "text": .string("hello"), "attachments": [], "ai": .object([:]), "intent": .object([:]),
+                                 "auto": .object([:]), "execution": .null]
+        let created = try #require(try await client.call("drafts/updateCreation", create))
+        #expect(created["summary"]?["draftId"]?.string == "ios-abc123")
+        #expect(created["summary"]?["preview"]?.string == "hello")
+        #expect(created["summary"]?["projectPath"]?.string == "/p/app")
+        #expect(created["summary"]?["manualName"]?.string == "")
+        #expect(created["record"]?["id"]?.string == "ios-abc123")
+        #expect(created["record"]?["text"] == nil && created["record"]?["attachments"] == nil)
+        #expect(created["record"]?["manualName"]?.string == "")
+        // A partial update merges its fields only.
+        _ = try await client.call("drafts/updateCreation", ["scope": scope, "text": .string("hello\n\nmore")])
+        let view = try await client.call("drafts/getCreation", ["scope": scope])
+        #expect(view["text"]?.string == "hello\n\nmore")
+        #expect(view["projectPath"]?.string == "/p/app")
+        // A create for a record the server already holds is refused when a required field is missing.
+        do {
+            _ = try await client.call("drafts/updateCreation", ["scope": ["kind": "creation", "draftId": "ios-new"], "text": .string("x")])
+            Issue.record("a required-field-less create answered")
+        } catch let error as APIError {
+            guard case .http(400, _) = error else { Issue.record("\(error)"); return }
+        }
+        // A first delete removes whatever the record holds; a conditioned retry that no longer
+        // matches is a no-op success, so another client's newer draft survives.
+        _ = try await client.call("drafts/deleteCreation", ["scope": scope])
+        #expect(try await client.call("drafts/getCreation", ["scope": scope]) == .null)
+        _ = try await client.call("drafts/updateCreation", create)
+        let stale = try #require(try await client.call("drafts/getCreation", ["scope": scope]))
+        _ = try await client.call("drafts/updateCreation", ["scope": scope, "text": .string("rewritten elsewhere")])
+        _ = try await client.call("drafts/deleteCreation", ["scope": scope, "ifStored": stale])
+        #expect(try await client.call("drafts/getCreation", ["scope": scope])["text"]?.string == "rewritten elsewhere")
+        // A delete whose record still matches removes it.
+        let current = try #require(try await client.call("drafts/getCreation", ["scope": scope]))
+        _ = try await client.call("drafts/deleteCreation", ["scope": scope, "ifStored": current])
+        #expect(try await client.call("drafts/getCreation", ["scope": scope]) == .null)
+    }
+
+    /// `workspace.stageAttachment` saves a non-image file into the workspace and names it.
+    @Test func stageAttachmentAnswersTheStagedFileFacts() async throws {
+        let client = demoClient()
+        let data = Data("hello".utf8)
+        let out = try #require(try await client.call("workspace/stageAttachment",
+            ["workspaceId": .string(workspaceId), "filename": "notes.txt", "mediaType": .null,
+             "sizeBytes": .number(Double(data.count)), "dataBase64": .string(data.base64EncodedString())])["data"])
+        #expect(out["filename"]?.string == "notes.txt")
+        #expect(out["mediaType"]?.string == "application/octet-stream")
+        #expect(out["sizeBytes"]?.int == 5)
+        #expect(out["stagedPath"]?.string?.contains("staged/") == true)
+        // A byte count that does not match the payload is refused, and so is an unknown workspace.
+        do {
+            _ = try await client.call("workspace/stageAttachment",
+                ["workspaceId": .string(workspaceId), "filename": "notes.txt", "mediaType": .null,
+                 "sizeBytes": .number(3), "dataBase64": .string(data.base64EncodedString())])
+            Issue.record("a mismatched size answered")
+        } catch let error as APIError {
+            guard case .http(400, _) = error else { Issue.record("\(error)"); return }
+        }
+    }
+}

@@ -49,6 +49,15 @@ struct NewChatView: View {
     @State private var gitInit = GitInit.idle
     @State private var keyboardUp = false
     @State private var homeIndicatorInset: CGFloat = 0
+    /// Files being read or staged for the draft: Send waits for them (Composer.canSend).
+    @State private var processingAttachments = 0
+    /// The draft's prefill ran once for this sheet open, whichever load answered first.
+    @State private var prefillDone = false
+
+    /// The current server's draft: the same record the desktop's new-workspace composer holds.
+    /// The creation draft belongs to Start from Workspace only: a Scratch or Fork creation has
+    /// no draft on the web either.
+    private var draft: CreationDraftStore? { startFrom == .workspace ? model.creationDraftStore() : nil }
 
     enum StartFrom: String, CaseIterable, Hashable {
         case workspace, scratch, fork
@@ -113,7 +122,12 @@ struct NewChatView: View {
                     autoActive: autoRoutingOn && selection.autoModel,
                     onPickAuto: { pickedAutoModel = true },
                     placeholder: "Describe the task", isStreaming: false, contextFraction: nil,
-                    ready: ready, onSend: { Task { await send() } }, onStop: {},
+                    ready: ready,
+                    attachments: draft?.attachments ?? [],
+                    processingAttachments: processingAttachments,
+                    onPick: draft != nil ? { count, load in attachCreationFiles(count: count, load: load) } : nil,
+                    onRemoveAttachment: { draft?.removeAttachment($0) },
+                    onSend: { Task { await send() } }, onStop: {},
                     onPickSpeed: speedRows.provider == nil ? nil : { pickedServiceTier = FastMode.toggledTier(from: speedRows.shownTier, target: $0) },
                     ultrafast: speedRows.ultrafast,
                     shownTier: speedRows.shownTier,
@@ -187,6 +201,19 @@ struct NewChatView: View {
             }
         }
         .task(id: model.servers.currentID) { await loadCoderInfo() }
+        // Load the creation draft (and prefill from it once) with the coder info; a server
+        // switch returns to this task and re-reads the new server's record into its own store.
+        .task(id: startFrom == .workspace ? model.servers.currentID : nil) {
+            guard startFrom == .workspace, let draft, let serverID = model.servers.currentID else { return }
+            await draft.load()
+            // The sheet's prefill runs once per open, from the record that first answered; a
+            // switch that landed mid-load starts the new server's load instead.
+            guard !prefillDone else { return }
+            prefillDone = true
+            guard model.servers.currentID == serverID else { return }
+            if !draft.text.isEmpty, message.isEmpty { message = draft.text }
+            if let p = draft.projectPath, projects.contains(where: { $0.path == p }) { select(p) }
+        }
         // As the web composer's agent switch: the agent's own defaults replace the picks they set.
         .onChange(of: agentId) {
             let c = AgentDefaults.configured(model.serverConfig, agentId: agentId, bases: AgentDescriptor.bases(agents))
@@ -203,6 +230,12 @@ struct NewChatView: View {
             gitInitTrust = nil
             select(selectedPath)
         }
+        // The draft mirrors the composer, and the form's project it holds, so reopening the
+        // sheet (or opening it on the desktop) shows what was typed. Saves are partial. The
+        // stored record is the authority for the project until its load answered: the sheet's
+        // auto-selection is not the user's pick and must not overwrite it.
+        .onChange(of: message) { draft?.setText(message) }
+        .onChange(of: selectedPath) { if draft?.loaded == true { draft?.setProjectPath(selectedPath) } }
     }
 
     // MARK: Project and fork source
@@ -485,10 +518,9 @@ struct NewChatView: View {
         return nil
     }
 
-    /// Everything but the text: the composer adds that. The previous server's default model, or
-    /// a built-in from the fallback list, may not route here until the catalog loads.
+    /// Everything but the text: the composer adds that (and waits out attachments being read).
     private var ready: Bool {
-        guard !sending, model.modelsLoaded else { return false }
+        guard !sending, model.modelsLoaded, processingAttachments == 0 else { return false }
         switch startFrom {
         case .scratch: return true
         case .fork: return forkSource != nil
@@ -546,6 +578,43 @@ struct NewChatView: View {
         coderInfo = info ?? ["state": "unavailable", "reason": ["kind": "error", "message": "Could not check the Coder CLI"]]
     }
 
+    /// The pick's files join the creation draft as they are read: images and PDFs ride the send
+    /// inline, anything else stays a pending-file attachment until the send stages it into the
+    /// new workspace (FirstSend). A failure does not hide the pick: it is reported here, and the
+    /// file that was read but failed is not added.
+    private func attachCreationFiles(count: Int, load: @escaping @MainActor () async -> [PickedFile]) {
+        guard let draft else { return }
+        processingAttachments += count
+        Task {
+            let files = await load()
+            let added = files.filter { $0.data.count <= AttachmentRules.maxStagedBytes }
+            var error: String?
+            if added.count != files.count {
+                error = AttachmentRules.Failure.tooLargeToStage.localizedDescription
+            }
+            let tasks = added.map { f in
+                Task { () -> Result<DraftAttachment, Error> in
+                    defer { processingAttachments = max(0, processingAttachments - 1) }
+                    do {
+                        if let type = AttachmentRules.providerMediaType(mediaType: f.mediaType, filename: f.filename) {
+                            return .success(try await Task.detached { try AttachmentRules.providerAttachment(data: f.data, mediaType: type, filename: f.filename) }.value)
+                        }
+                        return .success(DraftAttachment(kind: .pendingFile(dataBase64: f.data.base64EncodedString(), sizeBytes: f.data.count),
+                                                        mediaType: f.mediaType ?? "application/octet-stream", filename: f.filename))
+                    } catch {
+                        return .failure(error)
+                    }
+                }
+            }
+            var outcomes: [Result<DraftAttachment, Error>] = []
+            for t in tasks { outcomes.append(await t.value) }
+            processingAttachments = max(0, processingAttachments - (files.count - added.count))
+            draft.addAttachments(outcomes.compactMap { try? $0.get() })
+            let failures = outcomes.compactMap { o -> String? in if case .failure(let e) = o { e.localizedDescription } else { nil } }
+            if let f = failures.first ?? error { self.error = f }
+        }
+    }
+
     private var trustBinding: Binding<Bool> {
         Binding(get: { trustPrompt != nil }, set: { if !$0 { trustPrompt = nil } })
     }
@@ -594,6 +663,16 @@ struct NewChatView: View {
         defer { sending = false }
         let serverID = model.servers.currentID
         do {
+            // useCreationWorkspace: a first send goes only from the draft the backend holds; a
+            // save that was refused (or whose record is gone) keeps the draft and stops here.
+            if startFrom == .workspace, let draft {
+                do {
+                    try await draft.flush()
+                } catch {
+                    self.error = "The draft is not saved: \(error.localizedDescription)"
+                    return
+                }
+            }
             let id: String
             switch startFrom {
             case .fork:
@@ -607,8 +686,12 @@ struct NewChatView: View {
                 let (submitted, submittedChoice, devcontainerPath) = (options, choice, devcontainer.path)
                 id = try await model.createWorkspace(projectPath: project.path, runtimeConfig: submittedChoice.runtimeConfig(submitted, devcontainerPath: devcontainerPath),
                                                      trunk: trunk.flatMap { branchNames?.contains($0) == true ? $0 : nil },
-                                                     message: message, model: modelId, agentId: agentId, thinking: thinking, selection: selectionOptions)
+                                                     message: message, model: modelId, agentId: agentId, thinking: thinking, selection: selectionOptions,
+                                                     attachments: draft?.attachments ?? [])
                 remember(submitted, submittedChoice, project.path, devcontainerPath: devcontainerPath, serverID: serverID)
+                // The workspace exists: the draft's job is done (the send keeps running in it);
+                // a failed create leaves it for the user's retry.
+                if let draft { Task { await draft.delete() } }
             }
             message = ""
             // Only this sheet: by now the user may have opened another one.

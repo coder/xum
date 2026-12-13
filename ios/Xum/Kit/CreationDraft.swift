@@ -1,0 +1,286 @@
+import Foundation
+import Observation
+
+/// The web creation flow's draft (src/browser/stores/CreationDraftStore.ts): one backend record
+/// per server (`<xumRoot>/creation-drafts/<draftId>.json`), owned by the "new workspace" composer.
+/// One active editor per draft is the contract: there is deliberately no subscription or revision,
+/// so another client's changes show after a reload and concurrent saves of one field are
+/// last-write-wins. Text and attachments can be megabytes, so saves are partial and the save
+/// reply never carries them (`CREATION_DRAFT_CONTENT_FIELDS`).
+@Observable
+final class CreationDraftStore {
+    typealias Call = (String, JSONValue?) async throws -> JSONValue
+
+    /// Per-install id: generated once per server and kept in UserDefaults, since it becomes the
+    /// record's file name on the backend (`DRAFT_ID_PATTERN`). The draft is independent of the
+    /// project: changing the picker is an ordinary update of the same draft.
+    let draftId: String
+    private let call: Call
+
+    private(set) var text = ""
+    private(set) var attachments: [DraftAttachment] = []
+    private(set) var projectPath: String?
+    private(set) var subProjectPath: String?
+    /// Whether the backend answered a load. An edit made before that is kept and joined onto the
+    /// record once it arrives (the web's hydration barrier); nothing is written before it, since
+    /// the write would replace a draft another client already holds.
+    private(set) var loaded = false
+    /// Nil while the store is clean; otherwise what the last save refused or lost with.
+    private(set) var saveError: String?
+
+    /// Generated once per server and kept beside the app's other per-server device state.
+    static func draftId(defaults: UserDefaults, serverID: String) -> String {
+        let key = "xum.creationDraftId.\(serverID)"
+        if let saved = defaults.string(forKey: key) { return saved }
+        let id = "ios-" + UUID().uuidString.lowercased()
+        defaults.set(id, forKey: key)
+        return id
+    }
+
+    init(draftId: String, call: @escaping Call) {
+        self.draftId = draftId
+        self.call = call
+    }
+
+    convenience init(draftId: String, client: APIClient) {
+        self.init(draftId: draftId, call: { try await client.call($0, $1) })
+    }
+
+    private var scope: JSONValue { ["kind": "creation", "draftId": .string(draftId)] }
+
+    /// What the user wrote: text or an attachment (the web's hasCreationDraftContent, without a
+    /// typed name, which iOS does not offer). A blank draft is never saved, so it adds no row to
+    /// the desktop sidebar.
+    var hasContent: Bool {
+        !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !attachments.isEmpty
+    }
+
+    /// Whether a save is due: edits the backend has not confirmed. Send waits for it.
+    var unsaved: Bool { pendingSave != nil || writing != nil }
+
+    // MARK: - Load
+
+    /// Reads the stored record, null when the backend has none yet. A load failure leaves the
+    /// store unloaded: edits are kept but not written, and Send refuses them.
+    func load() async {
+        guard let v = try? await call("drafts/getCreation", ["scope": scope]) else { return }
+        let record = v["data"] ?? v
+        guard record != .null, record["id"]?.string == draftId else { loaded = true; return }
+        let remote = record["text"]?.string ?? ""
+        loaded = true
+        persisted = true
+        stored = record
+        createdAt = record["createdAt"]?.double ?? nowMs()
+        projectPath = record["projectPath"]?.string
+        subProjectPath = record["subProjectPath"]?.string
+        // Text typed before the record arrived goes after the stored draft, once
+        // (ComposerDraft's first-load rule).
+        if text.isEmpty {
+            text = remote
+        } else if !Self.holdsBlocks(remote, text), !Self.holdsBlocks(text, remote) {
+            text = Self.join(remote, text)
+        }
+        attachments = (record["attachments"]?.array ?? []).compactMap(DraftAttachment.init(json:))
+    }
+
+    // MARK: - Edits
+
+    func setText(_ t: String) {
+        guard text != t else { return }
+        text = t
+        scheduleSave(["text": .string(t)])
+    }
+
+    func addAttachments(_ added: [DraftAttachment]) {
+        guard !added.isEmpty else { return }
+        attachments += added
+        scheduleSave(["attachments": .array(attachments.map(\.json))])
+    }
+
+    func removeAttachment(_ id: String) {
+        let before = attachments
+        attachments.removeAll { $0.id == id }
+        guard attachments.count != before.count else { return }
+        scheduleSave(["attachments": .array(attachments.map(\.json))])
+    }
+
+    func setProjectPath(_ path: String?) {
+        guard projectPath != path else { return }
+        projectPath = path
+        scheduleSave(["projectPath": path.map { .string($0) } ?? .null])
+    }
+
+    func setSubProjectPath(_ path: String?) {
+        guard subProjectPath != path else { return }
+        subProjectPath = path
+        scheduleSave(["subProjectPath": path.map { .string($0) } ?? .null])
+    }
+
+    // MARK: - Save
+
+    static let saveDelay: Duration = .milliseconds(300)
+    /// Delete retries give up here. The web keeps retrying forever; a failed delete resurfaces
+    /// the sent text as a desktop row, which is loud enough to notice without a forever task.
+    static let deleteLimit = 5
+    static func retryDelay(_ attempt: Int) -> Duration { .milliseconds(min(250 * (1 << attempt), 5_000)) }
+
+    /// The fields due to be saved: each edit replaces its field, later edits win.
+    private var pendingSave: [String: JSONValue]?
+    /// A save waiting for its debounce.
+    private var saveTask: Task<Void, Never>?
+    /// The save in flight, or nil when none is due. One at a time, and never cancelled: the
+    /// backend may already have it.
+    private var writing: Task<Void, Never>?
+    /// Whether the backend holds a record (a load found one, or a save may have created it).
+    private var persisted = false
+    /// A refused save wrote nothing; a lost reply may have written the record, so a delete still
+    /// goes out even after the draft was emptied again.
+    private var maybeSaved = false
+    /// The stored record's fields as this store last knew them (the save reply's `record`, its
+    /// content fields filled in from this save), so a delete retry removes the record only while
+    /// it still holds this.
+    private var stored: JSONValue?
+    /// When the record was created (sent in a create; the backend keeps it on later saves).
+    private var createdAt: Double = 0
+
+    private func scheduleSave(_ field: [String: JSONValue]) {
+        pendingSave = (pendingSave ?? [:]).merging(field) { _, new in new }
+        // An edit may correct a refused save: try again with it.
+        saveError = nil
+        saveTask?.cancel()
+        saveTask = Task { [weak self] in
+            try? await Task.sleep(for: Self.saveDelay)
+            guard !Task.isCancelled else { return }
+            self?.startWrite()
+        }
+    }
+
+    private func startWrite() {
+        saveTask?.cancel()
+        saveTask = nil
+        guard writing == nil, pendingSave != nil else { return }
+        writing = Task { [weak self] in await self?.runWrite() }
+    }
+
+    /// Saves every local change now and waits until they are confirmed. Throws when the draft
+    /// never loaded or a save was refused, so Send keeps the draft instead of creating from an
+    /// unsaved one.
+    func flush() async throws {
+        guard loaded else { throw APIError.rejected("The draft could not be loaded") }
+        repeat {
+            startWrite()
+            while let w = writing {
+                _ = await w.value
+                if writing == w { writing = nil }
+            }
+        } while pendingSave != nil && saveError == nil
+        if let saveError { throw APIError.rejected(saveError) }
+    }
+
+    /// A blank draft that is not stored has nothing to save; a stored one saves its cleared
+    /// content, so the desktop row does not keep the text after the composer emptied.
+    private func fieldsToSave() -> [String: JSONValue]? {
+        guard var fields = pendingSave, loaded else { return nil }
+        pendingSave = nil
+        guard persisted || maybeSaved || hasContent else { return nil }
+        if !persisted && !maybeSaved {
+            // Create: every field but the id (the schema's required ones included).
+            fields = [
+                "projectPath": .string(projectPath ?? ""), "subProjectPath": subProjectPath.map { .string($0) } ?? .null,
+                "createdAt": .number(createdAt == 0 ? nowMs() : createdAt),
+                "text": .string(text), "attachments": .array(attachments.map(\.json)),
+                "manualName": .string(""), "ai": .object([:]), "intent": .object([:]), "auto": .object([:]),
+                "execution": .null,
+            ]
+        }
+        return fields
+    }
+
+    /// Saves one batch, then the edits that came in while it ran; a refusal stops the run.
+    private func runWrite() async {
+        while saveError == nil, let fields = fieldsToSave() {
+            let savedText = fields["text"] ?? .string(text)
+            let savedAttachments = fields["attachments"] ?? .array(attachments.map(\.json))
+            do {
+                let reply = try await call("drafts/updateCreation", .object(fields.merging(["scope": scope]) { _, new in new }))
+                let record = reply["data"] ?? reply
+                persisted = true
+                // The reply leaves out the content fields: what the backend holds is this save's
+                // content (edits made since wait in pendingSave for the next batch).
+                if var saved = record["record"]?.object {
+                    saved["text"] = savedText
+                    saved["attachments"] = savedAttachments
+                    stored = .object(saved)
+                }
+                createdAt = record["createdAt"]?.double ?? createdAt
+                saveError = nil
+            } catch {
+                // A refused save (bad request) wrote nothing; anything else may have written it.
+                if !Self.isSaveRefusal(error) { maybeSaved = true }
+                pendingSave = (pendingSave ?? [:]).merging(fields) { _, new in new }
+                saveError = APIError.plainMessage(error) ?? error.localizedDescription
+            }
+        }
+        writing = nil
+        // An edit whose debounce fired while the last write ran finds startWrite a no-op here;
+        // it is due after all (an edit may also correct a refusal, which cleared saveError).
+        if pendingSave != nil && saveError == nil { startWrite() }
+    }
+
+    /// The backend refuses every creation draft save with a bad request (`CreationDraftRejectedError`).
+    private nonisolated static func isSaveRefusal(_ error: Error) -> Bool {
+        guard let e = error as? APIError, case .http(let code, _) = e else { return false }
+        return code == 400
+    }
+
+    // MARK: - Delete
+
+    /// Removes the record and drops the local draft. Never throws: the first request deletes
+    /// whatever the record holds; a retry conditions on the record this store last knew, so it
+    /// cannot remove what another client saved after the first try failed.
+    func delete() async {
+        saveTask?.cancel()
+        saveTask = nil
+        pendingSave = nil
+        text = ""
+        attachments = []
+        projectPath = nil
+        subProjectPath = nil
+        loaded = false
+        // Let a save in flight land first, so it cannot recreate the record after the delete.
+        while let w = writing {
+            _ = await w.value
+            if writing == w { writing = nil }
+        }
+        maybeSaved = false
+        persisted = false
+        let record = stored
+        stored = nil
+        var sent = false
+        for attempt in 0..<Self.deleteLimit {
+            do {
+                var body: [String: JSONValue] = ["scope": scope]
+                if sent, let record { body["ifStored"] = record }
+                _ = try await call("drafts/deleteCreation", .object(body))
+                return
+            } catch {
+                sent = true
+                if attempt + 1 < Self.deleteLimit { try? await Task.sleep(for: Self.retryDelay(attempt)) }
+            }
+        }
+    }
+
+    private func nowMs() -> Double { (Date().timeIntervalSince1970 * 1000).rounded() }
+
+    // MARK: - Text helpers (ComposerDraft's)
+
+    nonisolated static func holdsBlocks(_ text: String, _ part: String) -> Bool {
+        let hay = text.components(separatedBy: "\n\n"), needle = part.components(separatedBy: "\n\n")
+        guard !part.isEmpty, needle.count <= hay.count else { return false }
+        return (0...(hay.count - needle.count)).contains { Array(hay[$0..<$0 + needle.count]) == needle }
+    }
+
+    nonisolated static func join(_ a: String, _ b: String) -> String {
+        a.isEmpty ? b : b.isEmpty ? a : a + "\n\n" + b
+    }
+}

@@ -91,6 +91,18 @@ final class AppModel {
     }, currentServerID: { [weak self] in self?.servers.currentID }, onProvidersLoaded: { [weak self] in self?.providersChanged($0) })
     private(set) var list: WorkspaceListStore?
     private var chatStores: [String: ChatStore] = [:]
+    /// The new-chat composer's creation draft, per server: each server holds its own record, and
+    /// a switch shows only the current one's (a draft on server A never shows for server B).
+    private var creationDrafts: [String: CreationDraftStore] = [:]
+    /// The current server's creation draft ("new workspace" composer), made on first use.
+    func creationDraftStore() -> CreationDraftStore? {
+        guard let id = servers.currentID else { return nil }
+        if let s = creationDrafts[id] { return s }
+        guard let client = servers.currentClient else { return nil }
+        let s = CreationDraftStore(draftId: CreationDraftStore.draftId(defaults: servers.defaults, serverID: id), client: client)
+        creationDrafts[id] = s
+        return s
+    }
 
     var sheet: AppSheet? {
         didSet {
@@ -1004,7 +1016,8 @@ final class AppModel {
     /// Creates a workspace and starts sending its first message; returns the new ID.
     /// `runtimeConfig` nil is a worktree under the server's default directory.
     func createWorkspace(projectPath: String, runtimeConfig: JSONValue?, trunk: String?, message: String,
-                         model: String, agentId: String, thinking: ThinkingLevel, selection: [String: JSONValue] = [:]) async throws -> String {
+                         model: String, agentId: String, thinking: ThinkingLevel, selection: [String: JSONValue] = [:],
+                         attachments: [DraftAttachment] = []) async throws -> String {
         guard let c = servers.currentClient else { throw APIError.unauthorized }
         let serverID = servers.currentID
         let tappedAt = Date()
@@ -1032,7 +1045,7 @@ final class AppModel {
         if servers.currentID == serverID, NotifyPreferences.autoEnable(serverConfig, projectPath) {
             await setNotifyOnResponse(id, true)
         }
-        startFirstSend(c, serverID, id, message, model: model, agentId: agentId, thinking: thinking, selection: selection, tappedAt: tappedAt)
+        startFirstSend(c, serverID, id, message, model: model, agentId: agentId, thinking: thinking, selection: selection, tappedAt: tappedAt, attachments: attachments)
         return id
     }
 
@@ -1045,11 +1058,14 @@ final class AppModel {
         return s.isEmpty ? "workspace" : s
     }
 
-    /// A first message that did not send: why, and its text, which the chat puts back in the
-    /// workspace's draft (a retry then sends it there instead of making another workspace).
+    /// A first message that did not send: why, and what goes back into the workspace's draft (a
+    /// retry then sends it there instead of making another workspace). The text is the typed one
+    /// (without the staged-files notice); the attachments keep the draft's ones, staged files
+    /// included (their worktree paths are the new workspace's).
     struct UnsentFirstMessage {
         var reason: String
         var text: String
+        var attachments: [DraftAttachment] = []
         /// The server the workspace lives on: another server can list the same workspace ID.
         var serverID: String?
     }
@@ -1078,17 +1094,17 @@ final class AppModel {
     /// `serverID` is the server `c` belongs to, read before the create call: a switch while it
     /// ran would otherwise tag an unsent message with the other server.
     private func startFirstSend(_ c: APIClient, _ serverID: String?, _ id: String, _ message: String, model: String, agentId: String, thinking: ThinkingLevel,
-                                selection: [String: JSONValue], tappedAt: Date) {
+                                selection: [String: JSONValue], tappedAt: Date, attachments: [DraftAttachment] = []) {
         // `selection`: the reasoning, speed and Auto options (AgentDefaults.Selection.sendOptions).
         let opts = selection.merging(["model": .string(model), "agentId": .string(agentId), "thinkingLevel": .string(thinking.rawValue)]) { _, new in new }
         let sendId = UUID().uuidString.lowercased()
         sendingFirstMessages[id] = SendingFirstMessage(sendId: sendId, text: message, serverID: serverID, tappedAt: tappedAt)
         Task {
-            let unsent = await FirstSend.run({ try await c.call($0, $1) }, workspaceId: id, message: message, options: opts, sendId: sendId)
+            let unsent = await FirstSend.run({ try await c.call($0, $1) }, workspaceId: id, message: message, options: opts, attachments: attachments, sendId: sendId)
             sendingFirstMessages[id] = nil
             if chatsServerID == serverID { chatStores[id]?.endFirstSend(sendId, accepted: unsent == nil) }
             if let unsent {
-                unsentFirstMessages[id] = UnsentFirstMessage(reason: unsent.reason, text: unsent.text, serverID: serverID)
+                unsentFirstMessages[id] = UnsentFirstMessage(reason: unsent.reason, text: unsent.text, attachments: unsent.attachments, serverID: serverID)
             }
         }
         Task { await list?.refresh() }
