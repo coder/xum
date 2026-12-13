@@ -14,6 +14,7 @@ interface DurableWatcherInput {
   name: string;
   script: string;
   monitor: MonitorArgs & { durable: DurableArgs };
+  timeoutSecs: BashToolArgs["timeout_secs"];
   outsideSandboxReason: string | null | undefined;
   nowMs: number;
 }
@@ -21,6 +22,10 @@ interface DurableWatcherInput {
 /** Why this bash call cannot arm a durable watcher; null when it can. */
 function refusal(config: ToolConfiguration, input: DurableWatcherInput): string | null {
   const refusals: Array<[boolean, string]> = [
+    [
+      input.timeoutSecs != null,
+      "A durable watcher restarts after exit. Use monitor.durable.expires_in_hours instead of timeout_secs, or use a plain monitor.",
+    ],
     [config.watchers == null, "Durable watchers are not available here."],
     [
       config.enableAgentReport === true,

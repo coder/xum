@@ -64,7 +64,6 @@ function durableArgs(overrides: Partial<BashToolArgs> = {}): BashToolArgs {
     script: "while true; do sleep 1; done",
     display_name: "ci",
     run_in_background: true,
-    timeout_secs: 1,
     monitor: { filter: "FAIL", durable: {} },
     ...overrides,
   };
@@ -97,10 +96,17 @@ describe("bash monitor.durable", () => {
     });
     const expiresInHours = (Date.parse(row.durable!.expiresAt!) - Date.now()) / 3_600_000;
     expect(Math.round(expiresInHours)).toBe(168);
-    await new Promise((resolve) => setTimeout(resolve, 1_500));
     expect((await watchers.list(WS)).map((watcher) => [watcher.taskId, watcher.running])).toEqual([
       ["watch:ci", true],
     ]);
+  }, 10_000);
+
+  test("a conflicting timeout cannot replace a watcher with a longer-lived run", async () => {
+    expect((await arm(durableArgs())).success).toBe(true);
+    const [original] = await watchers.list(WS);
+    const result = await arm(durableArgs({ timeout_secs: 1, script: "true" }));
+    expect(result.success).toBe(false);
+    expect(await watchers.list(WS)).toEqual([original]);
   }, 10_000);
 
   test("a saved watcher's row exists when the call returns, so a stop right after finds it", async () => {

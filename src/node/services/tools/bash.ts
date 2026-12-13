@@ -1674,6 +1674,7 @@ export const createBashTool: ToolFactory = (config: ToolConfiguration) => {
         name: safeDisplayName,
         script,
         monitor,
+        timeoutSecs: timeout_secs,
         outsideSandboxReason: outside_sandbox_reason,
         nowMs: clockOf(config).nowMs(),
       });
