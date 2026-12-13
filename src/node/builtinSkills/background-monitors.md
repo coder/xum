@@ -1,6 +1,6 @@
 ---
 name: background-monitors
-description: Run bounded background monitors that wake the agent only when a condition changes or the monitor finishes. Use before you write any watcher, poll loop or background wait for CI, PR checks, Codex or review verdicts, the merge queue, deployments or logs.
+description: Prefer shell monitors over heartbeats for conditions. Use before any watcher, poll loop or wait for CI, PRs, reviews, queues, deploys or logs.
 ---
 
 # Background monitors
@@ -29,7 +29,7 @@ Every monitor must be bounded and idempotent. Before launching one, define:
 - **Bound:** max attempts or wall-clock deadline, and what terminal report says on timeout.
 - **Idempotency key:** PR number, deployment id, run id, or another stable identifier so duplicate monitors are recognizable in the report/title.
 - **Output policy:** report only state transitions, convergence, or blockers; do not stream noisy logs into the parent.
-- **Wake cost:** every wake re-sends the whole conversation, and after an idle gap longer than the provider's prompt-cache lifetime (5 minutes by default on Anthropic) it is billed uncached. Let the script decide, print one line only when the agent must act, and filter on that line's prefix.
+- **Wake cost:** A wake can start a model turn with a cold prompt cache. Print a marker only when attention is needed.
 
 ## Preferred patterns
 
@@ -115,11 +115,14 @@ A monitor is workspace-lifetime, not turn-lifetime: it can wake the agent after 
 
 ## Heartbeat fallback
 
-Heartbeat is still useful as a coarse fallback reminder, but it should not replace a condition-driven monitor:
+Prefer a monitor when a script can detect the change. Shell polls take no model turn. A heartbeat calls the model even if nothing changed.
 
-- Use the monitor to wake promptly when the condition changes.
-- Use heartbeat only for periodic reconciliation if a monitor is interrupted, times out, or misses an external event.
-- A heartbeat on an idle workspace is usually such an uncached wake: use the longest interval that still helps.
+A heartbeat is a rare backstop, never a polling loop or a liveness check:
+
+- Use a monitor to wake promptly when the condition changes, instead of waking the model on a timer to re-check state.
+- Never set a heartbeat to check that a monitor still runs: Xum wakes you when a monitored process exits or is lost.
+- If you want a backstop, set at most one heartbeat at 24 hours with `contextMode: "reset"`.
+- If a heartbeat polls something, move the poll into a monitored script so the model runs only when the script prints a matching line.
 
 ## Avoid these traps
 

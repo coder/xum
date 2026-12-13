@@ -2410,6 +2410,7 @@ export const HeartbeatToolResultSchema = z.union([
     configured: z.boolean(),
     settings: WorkspaceHeartbeatSettingsSchema.nullable(),
     summary: z.string(),
+    notice: z.string().optional(),
   }),
   z.object({
     success: z.literal(false),
@@ -3546,9 +3547,8 @@ export const TOOL_DEFINITIONS = {
   heartbeat: {
     resultSchema: HeartbeatToolResultSchema,
     description:
-      "Read (get), configure (set) or remove (unset) this workspace's scheduled heartbeat. " +
-      "set changes only the fields you pass; omitted fields keep their current values (use get first to see them). " +
-      "Each fire usually re-sends the conversation uncached: use the longest useful interval.",
+      "Get, set or unset this workspace's heartbeat. set changes only supplied fields (get first). " +
+      "Each beat calls the model even if nothing changed. Prefer bash monitors for conditions.",
     schema: HeartbeatToolArgsSchema,
   },
   todo_write: {
