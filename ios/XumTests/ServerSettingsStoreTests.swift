@@ -191,6 +191,37 @@ struct SettingsSaveErrorTests {
         #expect(s.saveError == "Input validation failed")
     }
 
+    /// The write result, not the dismissible presentation state, tells a caller the write landed
+    /// (Codex #8643: OK clears `saveError` while the settling write is still in flight).
+    @Test func aFailedWriteReturnsFalseAndASuccessReturnsTrue() async throws {
+        let net = HeldCalls()
+        let s = store(net)
+        let load = Task { await s.load(serverID: "A") }
+        try await net.waitFor(server: "A", "config/getConfig")
+        try await net.answer(server: "A", "config/getConfig", [:])
+        await load.value
+
+        let failed = Task { await s.send(SettingsCall("experiments/set", ["experimentId": "bash-only", "enabled": true])) }
+        try await net.waitFor(server: "A", "experiments/set")
+        try await net.fail(server: "A", "experiments/set", APIError.http(400, "{\"message\":\"Input validation failed\"}"))
+        try await net.waitFor(server: "A", "config/getConfig")
+        try await net.answer(server: "A", "config/getConfig", [:])
+        let failedSaved = await failed.value
+        await settle()
+        #expect(!failedSaved, "A failed write reports false even after the alert is dismissed")
+        s.saveError = nil
+        #expect(!failedSaved, "Dismissing the alert must not turn the settled write into a success")
+
+        let ok = Task { await s.send(SettingsCalls.experiment("memory", true)) }
+        try await net.waitFor(server: "A", "experiments/set")
+        try await net.answer(server: "A", "experiments/set", .null)
+        try await net.waitFor(server: "A", "config/getConfig")
+        try await net.answer(server: "A", "config/getConfig", [:])
+        let okSaved = await ok.value
+        await settle()
+        #expect(okSaved)
+    }
+
     @Test func aSuccessfulWriteClearsAPreviousFailure() async throws {
         let net = HeldCalls()
         let s = store(net)

@@ -299,7 +299,7 @@ final class ServerSettingsStore {
     private let callResult: Call
     /// Writes run one after another so a quick toggle back cannot land before the toggle it
     /// reverses (the web serializes its config writes the same way).
-    private var chain: Task<Void, Never>?
+    private var chain: Task<Bool, Never>?
 
     /// `callResult` returns a `{success: false}` body instead of throwing, for routes whose
     /// failure carries data (an MCP test's OAuth challenge).
@@ -365,25 +365,30 @@ final class ServerSettingsStore {
     /// last server value and keeps the error for the page. A write made from a chat (its bell,
     /// its compaction card) passes `.chat`: its failure is not a Settings page's, so a page
     /// opened later must not show it; the chat shows `chatSaveFailure` instead.
-    func send(_ calls: [SettingsCall], from origin: SettingsWriteOrigin = .settingsPage, optimistic: ((inout JSONValue) -> Void)? = nil) async {
+    /// Returns whether every call succeeded: callers must read this, not `saveError`, because
+    /// the alert's OK dismisses the presentation state while the write is still settling.
+    @discardableResult
+    func send(_ calls: [SettingsCall], from origin: SettingsWriteOrigin = .settingsPage, optimistic: ((inout JSONValue) -> Void)? = nil) async -> Bool {
         if var c = config, let optimistic {
             optimistic(&c)
             config = c
         }
         let previous = chain
         let server = currentServerID()
-        let task = Task { [call] in
+        let task = Task { [call] () -> Bool in
             await previous?.value
             // Writes made for a server must not reach the one picked since.
-            guard self.currentServerID() == server else { return }
+            guard self.currentServerID() == server else { return false }
+            var succeeded = false
             do {
                 for c in calls {
                     _ = try await call(c.procedure, c.body)
-                    guard self.currentServerID() == server else { return }
+                    guard self.currentServerID() == server else { return false }
                 }
                 if origin == .settingsPage { self.saveError = nil }
+                succeeded = true
             } catch {
-                guard self.currentServerID() == server else { return }
+                guard self.currentServerID() == server else { return false }
                 switch origin {
                 case .settingsPage: self.saveError = Self.saveFailureMessage(for: error)
                 case .chat(let workspaceId):
@@ -397,12 +402,14 @@ final class ServerSettingsStore {
             if let fresh = try? await call(SettingsCalls.getConfig.procedure, nil), self.currentServerID() == server {
                 self.config = fresh
             }
+            return succeeded
         }
         chain = task
-        await task.value
+        return await task.value
     }
 
-    func send(_ call: SettingsCall, from origin: SettingsWriteOrigin = .settingsPage, optimistic: ((inout JSONValue) -> Void)? = nil) async {
+    @discardableResult
+    func send(_ call: SettingsCall, from origin: SettingsWriteOrigin = .settingsPage, optimistic: ((inout JSONValue) -> Void)? = nil) async -> Bool {
         await send([call], from: origin, optimistic: optimistic)
     }
 

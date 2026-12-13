@@ -190,8 +190,8 @@ struct ModelDetailView: View {
         let hidden = ModelSettings.hiddenModels(config)
         Button {
             Task {
-                await s.send(ModelCalls.setDefault(fullId)) { c in c = c.mergePatched(with: ["defaultModel": .string(fullId)]) }
-                if s.saveError == nil { model.defaultModel = fullId }
+                let saved = await s.send(ModelCalls.setDefault(fullId)) { c in c = c.mergePatched(with: ["defaultModel": .string(fullId)]) }
+                if saved { model.defaultModel = fullId }
             }
         } label: {
             Label(isDefault ? "Current default model" : "Set as default model", systemImage: isDefault ? "star.fill" : "star")
