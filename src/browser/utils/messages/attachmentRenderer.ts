@@ -43,8 +43,10 @@ const COMPLETED_REPORTS_FOOTER =
 
 /**
  * How the model re-reads a full report. A bash-only turn has no task_await (the `xum tool` bridge
- * does not serve it), so it is told the files instead. The directory is Xum's session dir, not
- * repo bytes (see renderReadFilesReference), and bash-only runs where bash can read it.
+ * does not serve it), so it is told the files instead. task_await returns a task's latest report,
+ * and a task sent more work keeps those later reports in its handle records, not in report.json.
+ * The directory is Xum's session dir, not repo bytes (see renderReadFilesReference), and bash-only
+ * runs where bash can read it.
  */
 function completedReportsFooter(attachment: CompletedReportsIndexAttachment): string {
   const dir = attachment.reportFilesDir;
@@ -52,7 +54,9 @@ function completedReportsFooter(attachment: CompletedReportsIndexAttachment): st
   return (
     "\n\nRead any full report with bash instead of re-running the work: a task's report " +
     `(reportMarkdown + structuredOutput) is the JSON file \`${dir}/subagent-reports/<id>/report.json\`, ` +
-    `and a workflow's is the "result" event in \`${dir}/workflows/<id>/events.jsonl\`.`
+    `and a workflow's is the "result" event in \`${dir}/workflows/<id>/events.jsonl\`. A task sent ` +
+    "more work after that report keeps each later report as reportMarkdown in a file of " +
+    `\`${dir}/task-handles/*.json\` whose workspaceId is the task's ID (the newest updatedAt is its latest).`
   );
 }
 
