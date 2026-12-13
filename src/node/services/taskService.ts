@@ -16493,6 +16493,26 @@ export class TaskService implements AgentTaskIntegration {
     });
   }
 
+  /**
+   * Whether an update the child sent while its jobs held its reply in delegated turn `handleId`
+   * is stale (agentReportProgressQueueing). The turn's completion leaves it owed to the parent.
+   * A Stop that interrupts the turn, a failure of the turn, or a newer turn of the child revokes
+   * it, so model-written text never starts a parent turn after the user stopped the child (Codex
+   * security review). It reads the execution mirror, which every settlement writes before it
+   * clears the parent's queue, synchronously: it runs in the parent's admission gates.
+   */
+  private heldTurnUpdateSuperseded(childWorkspaceId: string, handleId: string): boolean {
+    const child = findWorkspaceEntry(
+      this.config.loadConfigOrDefault(),
+      childWorkspaceId
+    )?.workspace;
+    return (
+      child?.taskExecutionId !== handleId ||
+      child.taskExecutionStatus === "interrupted" ||
+      child.taskExecutionStatus === "error"
+    );
+  }
+
   /** Removes a child's late updates still in its parent's queue: a newer one replaces them. */
   private dropQueuedLateReports(parentWorkspaceId: string, childLatePrefix: string): void {
     const removal = this.workspaceService.removeQueuedMessagesByDedupeKeyPrefix(
@@ -16525,19 +16545,24 @@ export class TaskService implements AgentTaskIntegration {
     // removes from the parent's queue. So that a child that keeps reporting cannot pile up
     // parent turns, the newest replaces the one still queued: one waits per child at most. The
     // same holds while the child's jobs hold its reply: the turn settles with that reply, not
-    // with the end of the turn that sent the update (HELD_REPORT_TURN_NOTE).
+    // with the end of the turn that sent the update (HELD_REPORT_TURN_NOTE). Such an update
+    // still dies with its turn when that turn does not complete (heldTurnUpdateSuperseded).
+    const heldTurn =
+      activeExecution != null &&
+      this.heldWorkspaceTurnCorrelation(childWorkspaceId)?.taskHandleId ===
+        activeExecution.handleId;
     if (
       activeExecution != null &&
-      (this.getWorkspaceTurnManager().isSilentLateWorkspaceTurn(activeExecution.handleId) ||
-        this.heldWorkspaceTurnCorrelation(childWorkspaceId)?.taskHandleId ===
-          activeExecution.handleId)
+      (heldTurn ||
+        this.getWorkspaceTurnManager().isSilentLateWorkspaceTurn(activeExecution.handleId))
     ) {
       const childLatePrefix = `${AGENT_REPORT_LATE_DEDUPE_PREFIX}${childWorkspaceId}:`;
       this.dropQueuedLateReports(parentWorkspaceId, childLatePrefix);
       return {
         queueDedupeKey: `${childLatePrefix}${toolCallId}`,
-        superseded: () =>
-          findWorkspaceEntry(this.config.loadConfigOrDefault(), childWorkspaceId) == null,
+        superseded: heldTurn
+          ? () => this.heldTurnUpdateSuperseded(childWorkspaceId, activeExecution.handleId)
+          : () => findWorkspaceEntry(this.config.loadConfigOrDefault(), childWorkspaceId) == null,
       };
     }
     // The key is scoped to the active continuation execution (when any) so that execution's
