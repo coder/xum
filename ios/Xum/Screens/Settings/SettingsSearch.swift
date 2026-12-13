@@ -62,9 +62,9 @@ extension SettingsPage {
     }
 }
 
-/// The row a search result lands on: the page it opens scrolls the row into view and flashes a
-/// tint over it, so the result never opens onto a hidden control. Cards and experiment rows carry
-/// their id, because one page renders many of them.
+/// The row a search result lands on: the page it opens scrolls the row into view and keeps a
+/// tint over it while that focus target is current (SettingsFocusContext.tsx). Cards and
+/// experiment rows carry their id, because one page renders many of them.
 enum SettingsRowAnchor: Hashable {
     case theme, launchBehavior, flatChatList, sidebarAgeGrouping, hideSubAgents
     case fullWidthTranscript, transcriptDensity, collapsedBashSummary
@@ -95,7 +95,7 @@ struct SettingsSearchEntry: Identifiable {
     let keywords: [String]
     /// Provider whose card the result lands on when it opens Providers.
     let expandProvider: String?
-    /// Row the opened page scrolls to and flashes; nil opens the page at its top.
+    /// Row the opened page scrolls to and highlights; nil opens the page at its top.
     let anchor: SettingsRowAnchor?
 
     init(
@@ -412,7 +412,7 @@ private struct SettingDefinition {
     var experiment: String? = nil
     /// Provider whose card holds the field: search opens Providers at that card.
     var expandProvider: String? = nil
-    /// Row the opened page scrolls to and flashes; nil opens the page at its top.
+    /// Row the opened page scrolls to and highlights; nil opens the page at its top.
     var anchor: SettingsRowAnchor? = nil
 }
 
@@ -781,7 +781,7 @@ private extension SettingDefinition {
 }
 // MARK: Row anchors
 
-/// The anchor currently flashing, read by the tagged rows.
+/// The anchor currently highlighted, read by the tagged rows.
 private struct SettingsActiveAnchorKey: EnvironmentKey {
     static let defaultValue: SettingsRowAnchor? = nil
 }
@@ -794,13 +794,13 @@ extension EnvironmentValues {
 }
 
 extension View {
-    /// Wrap a page's content in a scope that scrolls to and flashes the row a search result asked
-    /// for. Each SettingsPage content case gets one.
+    /// Wrap a page's content in a scope that scrolls to and highlights the row a search result
+    /// asked for. Each SettingsPage content case gets one.
     func settingsAnchorScope(_ page: SettingsPage) -> some View {
         SettingsAnchorScope(page: page) { self }
     }
 
-    /// Tag a row as an anchor's landing point and tint it while that anchor flashes.
+    /// Tag a row as an anchor's landing point and tint it while that anchor is highlighted.
     func settingsAnchor(_ anchor: SettingsRowAnchor) -> some View {
         modifier(SettingsAnchorModifier(anchor: anchor))
     }
@@ -810,7 +810,6 @@ private struct SettingsAnchorScope<Content: View>: View {
     let page: SettingsPage
     let content: Content
     @Environment(AppModel.self) private var model
-    @State private var flashing: SettingsRowAnchor?
 
     init(page: SettingsPage, @ViewBuilder content: () -> Content) {
         self.page = page
@@ -820,16 +819,17 @@ private struct SettingsAnchorScope<Content: View>: View {
     var body: some View {
         ScrollViewReader { proxy in
             content
-                .environment(\.settingsActiveAnchor, flashing)
+                .environment(\.settingsActiveAnchor,
+                             model.settingsRowFocus?.page == page ? model.settingsRowFocus?.anchor : nil)
                 .task(id: model.settingsRowFocus) {
                     guard let focus = model.settingsRowFocus, focus.page == page, let anchor = focus.anchor
                     else { return }
-                    model.settingsRowFocus = nil
-                    withAnimation { proxy.scrollTo(anchor, anchor: .center) }
-                    flashing = anchor
-                    // Keep the tint on long enough to read the row, then clear it quietly.
-                    try? await Task.sleep(for: .seconds(1.2))
-                    withAnimation(.easeInOut(duration: 0.4)) { flashing = nil }
+                    proxy.scrollTo(anchor, anchor: .center)
+                }
+                // Like the web's SettingsFocusContext the highlight stays while this focus target is
+                // current; leaving the page clears it, opening another result replaces it.
+                .onDisappear {
+                    if model.settingsRowFocus?.page == page { model.settingsRowFocus = nil }
                 }
         }
     }
@@ -848,7 +848,6 @@ private struct SettingsAnchorModifier: ViewModifier {
                     .fill(XumColor.surfaceTertiary.opacity(0.5))
                     .allowsHitTesting(false)
                     .opacity(active == anchor ? 1 : 0)
-                    .animation(.easeInOut(duration: 0.25), value: active == anchor)
             }
     }
 }
