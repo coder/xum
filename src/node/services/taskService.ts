@@ -83,7 +83,11 @@ import {
   subagentReportFallbackTitle,
   subagentUpdateFallbackTitle,
 } from "@/common/utils/subagentReportEnvelope";
-import { BACKGROUND_WORK_WAKE_OPENINGS } from "@/common/utils/machineTurnPrompts";
+import {
+  BACKGROUND_WORK_WAKE_OPENINGS,
+  HELD_REPORT_TURN_NOTE,
+  silentLateTurnNote,
+} from "@/common/utils/machineTurnPrompts";
 import type { AgentPeerMessageMeta } from "@/common/utils/agentMessageEnvelope";
 import type { SendMessageOptions } from "@/common/orpc/types";
 import {
@@ -202,7 +206,6 @@ import {
 } from "@/node/services/utils/messageIds";
 import { defaultModel, normalizeSelectedModel } from "@/common/utils/ai/models";
 import { EXPERIMENT_IDS } from "@/common/constants/experiments";
-import { toolMention } from "@/common/utils/tools/toolMention";
 import {
   BASH_ONLY_REPORT_HOLD_MS,
   BASH_ONLY_REPORT_HOLD_NUDGES,
@@ -1003,20 +1006,6 @@ function buildBashOnlyCompletedWorkspaceTurnPrompt(turns: readonly BashOnlyWakeT
   const framing = bashOnlyWorkspaceTurnWake(turns, 0).length;
   const share = Math.floor(Math.max(0, TOOL_TEXT_PAGE_MAX_CHARS - framing) / turns.length);
   return bashOnlyWorkspaceTurnWake(turns, share);
-}
-
-/**
- * Appended to a reported child's own monitor wake when its parent runs bash-only. That parent
- * learns results from its `xum tool` calls, which have all returned, so the late turn's end
- * reaches it as nothing (WorkspaceTurnCreateArgs.silentLate) and only the child's choice to
- * report reaches it.
- */
-function silentLateTurnNote(childBashOnly: boolean): string {
-  return (
-    "You already sent your final report, and your parent does not see how this turn ends. If " +
-    "this wake changes your result or gives your parent something to act on, send that with " +
-    `${toolMention("agent_report", childBashOnly)} before you end your turn.`
-  );
 }
 
 /**
@@ -3730,8 +3719,8 @@ function buildBackgroundAwaitPrompt(params: {
  * The reply a hold keeps back. A first assignment's report goes out as the task's report
  * (holdForOwnProcesses). A reactivated child's reply settles the delegated turn it answers
  * (holdWorkspaceTurnForOwnProcesses): its stream end is deferred, and every turn of the hold
- * continues that turn (`correlation`), so the end of one settles it. The hold lasts only while
- * that turn is the child's live one (endHoldOfReleasedTurn).
+ * continues that turn (`correlation`), so the end of one settles it with this reply. The hold
+ * lasts only while that turn is the child's live one (endHoldOfReleasedTurn).
  */
 type HeldReply =
   | { readonly kind: "task-report"; readonly turn: ChildStreamEndState }
@@ -3747,36 +3736,60 @@ type HeldReply =
  * jobs ended without waking it); that turn's end decides again, and a failure of that turn
  * releases `held` (releaseHeldReport).
  */
-type OwnProcessHold =
-  | {
-      readonly phase: "waiting";
-      /** The turn whose reply the jobs hold: the child's own, which its answers to nudges keep. */
-      readonly held: HeldReply;
-      /** The jobs that held it when the latest turn ended. */
-      readonly processes: readonly RunningExitWakeProcess[];
-      /** The child's stop epoch then: a Stop since pauses the child, so nothing resumes it. */
-      readonly stopEpoch: number;
-      /** The nudges this hold sent; after BASH_ONLY_REPORT_HOLD_NUDGES its cap releases it. */
-      readonly nudgesSent: number;
-      /** When this stretch of the hold began; its end adds it to the task's held time. */
-      readonly startedAtMs: number;
-      /** When its cap comes: a turn outside the held turn that ran then takes the step at its end. */
-      readonly capAtMs: number;
-      readonly cancelTimer: () => void;
-    }
-  | {
-      readonly phase: "resuming";
-      readonly held: HeldReply;
-      /** The nudge this turn answers, or null for the resume once the jobs ended. */
-      readonly nudge: number | null;
-      readonly startedAtMs: number;
-    };
+type OwnProcessHold = OwnProcessHoldRenewal & {
+  /** When this stretch of the hold began; its end adds it to the task's held time. */
+  readonly startedAtMs: number;
+  /**
+   * A message reached the held delegated turn after `held` was written (noteMessageInHeldTurn):
+   * the turn's next reply answers it, so that reply is held in its place (renewedHold).
+   */
+  readonly messageSinceReply: boolean;
+} & (
+    | {
+        readonly phase: "waiting";
+        /** The jobs that held it when the latest turn ended. */
+        readonly processes: readonly RunningExitWakeProcess[];
+        /** The child's stop epoch then: a Stop since pauses the child, so nothing resumes it. */
+        readonly stopEpoch: number;
+        /** When its cap comes: a turn outside the held turn that ran then takes the step at its end. */
+        readonly capAtMs: number;
+        readonly cancelTimer: () => void;
+      }
+    | {
+        readonly phase: "resuming";
+        /** Whether this turn answers a nudge, not the resume once the jobs ended. */
+        readonly nudged: boolean;
+      }
+  );
 
-/** A child's answer to a nudge: when its turn ends while the jobs run, the same hold goes on. */
+/** What a hold keeps when a turn of the child ends while the jobs run (renewedHold). */
 interface OwnProcessHoldRenewal {
+  /** The turn whose reply the jobs hold. */
   readonly held: HeldReply;
+  /** The nudges this hold sent; after BASH_ONLY_REPORT_HOLD_NUDGES its cap releases it. */
   readonly nudgesSent: number;
 }
+
+/**
+ * What a stream end that decides a hold (streamEndDecidesHold) keeps of it, if the jobs still
+ * run. A first report's hold goes on only for the child's answer to a nudge: any other turn's
+ * end is its report. A reactivated child's held reply goes on through the turns of its wakes and
+ * of Xum, whose ends its parent does not see (HELD_REPORT_TURN_NOTE): only a reply to a message
+ * that reached the delegated turn since takes its place, so a send that waits for its answer
+ * gets that answer.
+ */
+function renewedHold(hold: OwnProcessHold): OwnProcessHoldRenewal | undefined {
+  const renewal = { held: hold.held, nudgesSent: hold.nudgesSent };
+  if (hold.held.kind === "workspace-turn") return hold.messageSinceReply ? undefined : renewal;
+  return hold.phase === "resuming" && hold.nudged ? renewal : undefined;
+}
+
+/**
+ * A stream end in a reactivated child's delegated turn (holdWorkspaceTurnForOwnProcesses): the
+ * child's jobs hold its reply ("hold"), its end sends the reply the hold kept ("send"), or it
+ * settles the turn itself ("settle").
+ */
+type HeldTurnStep = "hold" | "send" | "settle";
 
 /**
  * Whether a stream end of the child decides its hold. A reactivated child's hold waits for the
@@ -3856,9 +3869,11 @@ function describeNudgesLeft(nudge: number, heldMs: number): string {
 /**
  * The nudge at the cap: the child's report has waited for jobs that still run, and the child
  * decides. Ending its turn while they run keeps the report waiting, so "still going" needs no
- * tool; stopping them makes the turn's end its report.
+ * tool; stopping them makes the turn's end its report, or for a reactivated child sends the
+ * report it held (HELD_REPORT_TURN_NOTE).
  */
 function buildOwnProcessHoldNudgePrompt(
+  held: HeldReply["kind"],
   running: readonly RunningExitWakeProcess[],
   ended: readonly RunningExitWakeProcess[],
   nudge: { readonly number: number; readonly heldMs: number },
@@ -3874,14 +3889,18 @@ function buildOwnProcessHoldNudgePrompt(
     lastNudgeReason(nudge.number, nudge.heldMs) == null
       ? `Your report keeps waiting, Xum wakes you when one exits, and asks you again in ${minutes} minutes.`
       : `Your report waits at most ${minutes} minutes after this turn, and Xum wakes you if one exits by then.`;
-  return (
+  const stop =
+    held === "task-report"
+      ? "then write your final report. Once none of them runs, your parent gets the final message of this turn as your report."
+      : "then end your turn.";
+  const prompt =
     `${BACKGROUND_WORK_WAKE_OPENINGS.ownProcessHoldNudge}\n\n` +
     `${describeRunningProcesses(running, nowMs)}\n\n${endedSection}` +
     `${describeNudgesLeft(nudge.number, nudge.heldMs)}\n\n` +
     "Decide now, one of these:\n" +
-    "- You forgot to stop them, or no longer need their result: stop each with `kill -- -<process ID>`, then write your final report. Once none of them runs, your parent gets the final message of this turn as your report.\n" +
-    `- Their work is still going and you need its result: say so in one line and end your turn. ${wait}`
-  );
+    `- You forgot to stop them, or no longer need their result: stop each with \`kill -- -<process ID>\`, ${stop}\n` +
+    `- Their work is still going and you need its result: say so in one line and end your turn. ${wait}`;
+  return held === "task-report" ? prompt : `${prompt}\n\n${HELD_REPORT_TURN_NOTE}`;
 }
 
 /**
@@ -3899,10 +3918,13 @@ function heldChildTurn(
         (process) => process.processId === job.processId && process.startTimeMs === job.startTimeMs
       )
   );
-  if (running.length === 0) return { prompt: buildOwnProcessesEndedPrompt(ended), nudge: null };
+  if (running.length === 0) {
+    return { prompt: buildOwnProcessesEndedPrompt(hold.held.kind, ended), nudge: null };
+  }
   const nudge = hold.nudgesSent + 1;
   return {
     prompt: buildOwnProcessHoldNudgePrompt(
+      hold.held.kind,
       running,
       ended,
       { number: nudge, heldMs: times.heldMs },
@@ -3912,13 +3934,20 @@ function heldChildTurn(
   };
 }
 
-/** The resume once the child's jobs ended without waking it: the turn's end is its report. */
-function buildOwnProcessesEndedPrompt(ended: readonly RunningExitWakeProcess[]): string {
-  return (
-    `${BACKGROUND_WORK_WAKE_OPENINGS.ownProcessesEnded}\n\n${describeEndedProcesses(ended)}\n\n` +
-    "Your report no longer waits for them: your parent gets the final message of this turn as your report. " +
-    "Read the logs you need, then write your full report."
-  );
+/**
+ * The resume once the child's jobs ended without waking it: the turn's end is its report, or for
+ * a reactivated child sends the report it held (HELD_REPORT_TURN_NOTE).
+ */
+function buildOwnProcessesEndedPrompt(
+  held: HeldReply["kind"],
+  ended: readonly RunningExitWakeProcess[]
+): string {
+  const next =
+    held === "task-report"
+      ? "Your report no longer waits for them: your parent gets the final message of this turn as your report. " +
+        "Read the logs you need, then write your full report."
+      : `Read the logs you need. ${HELD_REPORT_TURN_NOTE}`;
+  return `${BACKGROUND_WORK_WAKE_OPENINGS.ownProcessesEnded}\n\n${describeEndedProcesses(ended)}\n\n${next}`;
 }
 
 /**
@@ -12108,6 +12137,7 @@ export class TaskService implements AgentTaskIntegration {
           await guidance.onAccepted();
           accepted = true;
           this.endLateTurnOnOwnerGuidance(deferral, workspaceTurnMuxMetadata);
+          this.noteMessageInHeldTurn(taskId);
         },
       }
     );
@@ -16493,10 +16523,14 @@ export class TaskService implements AgentTaskIntegration {
     // A silent late turn's updates are all its parent ever hears of it (silentLateTurnNote), so
     // the turn's end supersedes none of them: they keep their own key, which no settlement
     // removes from the parent's queue. So that a child that keeps reporting cannot pile up
-    // parent turns, the newest replaces the one still queued: one waits per child at most.
+    // parent turns, the newest replaces the one still queued: one waits per child at most. The
+    // same holds while the child's jobs hold its reply: the turn settles with that reply, not
+    // with the end of the turn that sent the update (HELD_REPORT_TURN_NOTE).
     if (
       activeExecution != null &&
-      this.getWorkspaceTurnManager().isSilentLateWorkspaceTurn(activeExecution.handleId)
+      (this.getWorkspaceTurnManager().isSilentLateWorkspaceTurn(activeExecution.handleId) ||
+        this.heldWorkspaceTurnCorrelation(childWorkspaceId)?.taskHandleId ===
+          activeExecution.handleId)
     ) {
       const childLatePrefix = `${AGENT_REPORT_LATE_DEDUPE_PREFIX}${childWorkspaceId}:`;
       this.dropQueuedLateReports(parentWorkspaceId, childLatePrefix);
@@ -21295,19 +21329,20 @@ export class TaskService implements AgentTaskIntegration {
   ): Promise<"deferred" | undefined> {
     const { event, taskOrigin } = ctx;
     const manager = this.getWorkspaceTurnManager();
-    let replyHeld = false;
+    let step = "settle" as HeldTurnStep;
     if (
       await manager.finalizeWorkspaceTurnFromStreamEnd(event, ctx.queueCutSnapshot, {
-        holdCompletion: (turn) => {
-          replyHeld = this.holdWorkspaceTurnForOwnProcesses(ctx, turn);
-          return replyHeld;
+        holdSettlement: (turn, status) => {
+          step = this.holdWorkspaceTurnForOwnProcesses(ctx, turn, status);
+          return step !== "settle";
         },
         beforeCompletion: () => this.retireExitWakesNote(ctx.workspaceId),
       })
     ) {
       // Defers this stream end, not the later one a tool step's end may settle for from history:
       // that one's own handling comes after and decides again.
-      if (replyHeld) await manager.markWorkspaceTurnStreamEndDeferred(event);
+      if (step === "hold") await manager.markWorkspaceTurnStreamEndDeferred(event);
+      if (step === "send") await this.releaseHeldReport(ctx.workspaceId);
       return;
     }
 
@@ -21555,28 +21590,32 @@ export class TaskService implements AgentTaskIntegration {
   }
 
   /**
-   * holdForOwnProcesses for a reactivated child: ctx's stream end would complete the delegated
-   * turn `correlation` while the child's own jobs run. True holds the reply: its stream end is
-   * deferred (finalizeChildStreamEndTurn), and the hold's turns continue the delegated turn, Xum's own
-   * (heldReplySendOptions) and the jobs' wakes (heldWorkspaceTurnCorrelation), so the end of one
-   * decides again.
+   * holdForOwnProcesses for a reactivated child: ctx's stream end would settle the delegated turn
+   * `correlation` as `status`. While the child's own jobs run, the reply waits ("hold"): its stream
+   * end is deferred (finalizeChildStreamEndTurn), and the hold's turns continue the delegated
+   * turn, Xum's own (heldReplySendOptions) and the jobs' wakes (heldWorkspaceTurnCorrelation), so
+   * the end of one decides again. Those turns keep the held reply (renewedHold): once no job
+   * runs, the end of one sends it ("send"), also when that turn failed. A turn that fails with no
+   * reply held settles the turn ("settle").
    */
   private holdWorkspaceTurnForOwnProcesses(
     ctx: ChildStreamEndContext,
-    correlation: Extract<MuxMessageMetadata, { type: "workspace-turn-task" }>
-  ): boolean {
-    const { workspaceId } = ctx;
+    correlation: Extract<MuxMessageMetadata, { type: "workspace-turn-task" }>,
+    status: "completed" | "error"
+  ): HeldTurnStep {
+    const { workspaceId, ownProcessHoldRenewal } = ctx;
     const running = this.workspaceService.listRunningExitWakeProcesses(workspaceId);
-    if (running.length === 0) return false;
-    this.armOwnProcessHold(
-      workspaceId,
-      running,
-      ctx.ownProcessHoldRenewal ?? {
-        held: { kind: "workspace-turn", turn: ctx, correlation },
-        nudgesSent: 0,
-      }
-    );
-    return true;
+    if (ownProcessHoldRenewal != null) {
+      if (running.length === 0) return "send";
+      this.armOwnProcessHold(workspaceId, running, ownProcessHoldRenewal);
+      return "hold";
+    }
+    if (status !== "completed" || running.length === 0) return "settle";
+    this.armOwnProcessHold(workspaceId, running, {
+      held: { kind: "workspace-turn", turn: ctx, correlation },
+      nudgesSent: 0,
+    });
+    return "hold";
   }
 
   /** Holds `from.held` while `running` run, its cap a cap after the latest start or answer. */
@@ -21598,6 +21637,7 @@ export class TaskService implements AgentTaskIntegration {
       stopEpoch: this.getWorkspaceStopEpoch(workspaceId),
       nudgesSent: from.nudgesSent,
       startedAtMs: nodeClock.nowMs(),
+      messageSinceReply: false,
       capAtMs: capMs,
       cancelTimer: nodeClock.setTimer(
         () => this.resumeHeldChildLogged(workspaceId, "cap"),
@@ -21622,8 +21662,10 @@ export class TaskService implements AgentTaskIntegration {
 
   /**
    * A stream end of the child that decides its hold (streamEndDecidesHold) ends a first report's
-   * hold. A turn Xum started in the hold was answered now, and an answer to a nudge renews the
-   * hold if the jobs still run (holdForOwnProcesses, holdWorkspaceTurnForOwnProcesses).
+   * hold. A turn Xum started in the hold was answered now. What the hold keeps comes back
+   * (renewedHold): the hold goes on with it if the jobs still run, and a reactivated child's
+   * turn sends its held reply once they ended (holdForOwnProcesses,
+   * holdWorkspaceTurnForOwnProcesses).
    */
   private closeOwnProcessHoldAtStreamEnd(event: StreamEndEvent): OwnProcessHoldRenewal | undefined {
     const { workspaceId } = event;
@@ -21643,9 +21685,21 @@ export class TaskService implements AgentTaskIntegration {
     // in its place: a reactivated child's hold goes on until a stream end holds the turn anew
     // (holdWorkspaceTurnForOwnProcesses) or the turn settles (endHoldOfReleasedTurn).
     if (hold.held.kind === "task-report") this.endOwnProcessHold(workspaceId);
-    if (hold.phase !== "resuming") return undefined;
-    this.ownProcessHoldAnsweredAt.set(workspaceId, nodeClock.nowMs());
-    return hold.nudge != null ? { held: hold.held, nudgesSent: hold.nudge } : undefined;
+    if (hold.phase === "resuming") {
+      this.ownProcessHoldAnsweredAt.set(workspaceId, nodeClock.nowMs());
+    }
+    return renewedHold(hold);
+  }
+
+  /**
+   * A message reached the child (parent guidance, a sibling's message). A held delegated turn is
+   * the child's live one (endHoldOfReleasedTurn), which the message continues, so the turn's
+   * next reply answers this message and is held in place of the reply it holds (renewedHold).
+   */
+  private noteMessageInHeldTurn(workspaceId: string): void {
+    const hold = this.ownProcessHolds.get(workspaceId);
+    if (hold?.held.kind !== "workspace-turn") return;
+    this.ownProcessHolds.set(workspaceId, { ...hold, messageSinceReply: true });
   }
 
   /** AgentTaskIntegration: the delegated turn a report hold keeps open. */
@@ -21793,8 +21847,10 @@ export class TaskService implements AgentTaskIntegration {
     this.ownProcessHolds.set(workspaceId, {
       phase: "resuming",
       held: hold.held,
-      nudge: turn.nudge,
+      nudgesSent: turn.nudge ?? hold.nudgesSent,
+      nudged: turn.nudge != null,
       startedAtMs: hold.startedAtMs,
+      messageSinceReply: hold.messageSinceReply,
     });
     const sent = await this.workspaceService.sendMessage(
       workspaceId,
@@ -21819,11 +21875,12 @@ export class TaskService implements AgentTaskIntegration {
   }
 
   /**
-   * The hold's jobs still run a cap after its last nudge, or Xum's turn in a held child cannot
-   * run or failed: sends the reply the child wrote in the held turn, as that turn's end would have
-   * without its jobs, with a note of the jobs that still run. Its parent gets an answer, and the
-   * send ends the wakes of every job (retireExitWakes), so none starts a late report. Called under
-   * the child's event lock.
+   * The hold's jobs still run a cap after its last nudge, Xum's turn in a held child cannot run
+   * or failed, or a later turn of a reactivated child's hold ended once its jobs had
+   * (holdWorkspaceTurnForOwnProcesses): sends the reply the child wrote in the held turn, as that
+   * turn's end would have without its jobs, with a note of the jobs that still run. Its parent
+   * gets an answer, and the send ends the wakes of every job (retireExitWakes), so none starts a
+   * late report. Called under the child's event lock.
    */
   private async releaseHeldReport(workspaceId: string): Promise<void> {
     const hold = this.ownProcessHolds.get(workspaceId);
@@ -21877,8 +21934,9 @@ export class TaskService implements AgentTaskIntegration {
    * A stream error of a task, under its event lock (handleTaskStreamError). An error no retry
    * follows ends Xum's turn in a hold, and releases the held report instead. context_exceeded has
    * its own recovery, and a retryable error a retry: when those give up, failOrReleaseHeldTask
-   * releases a first report. A reactivated child's reply is released before the delegated turn
-   * would settle as failed (WorkspaceTurnManager.streamErrorRecovers).
+   * releases a first report. A reactivated child's held reply is released before the delegated
+   * turn would settle as failed (WorkspaceTurnManager.streamErrorRecovers), whichever of the
+   * hold's turns failed: a wake's, or Xum's.
    */
   private async handleTaskStreamErrorOrRelease(
     event: ErrorEvent,
@@ -21891,13 +21949,21 @@ export class TaskService implements AgentTaskIntegration {
     return await this.handleTaskStreamError(event, errorAttemptId);
   }
 
-  /** Whether a stream error ends Xum's turn in a hold with no retry or recovery to follow. */
+  /**
+   * Whether a stream error ends a held turn with no retry or recovery to follow: Xum's turn in a
+   * hold, or any turn of a reactivated child's hold that still keeps its reply (renewedHold). A
+   * reply to a message that reached the turn since takes that one's place, so the failure of the
+   * turn that owes it fails the delegated turn.
+   */
   private async streamErrorEndsHeldTurn(event: ErrorEvent): Promise<boolean> {
     const hold = this.ownProcessHolds.get(event.workspaceId);
-    if (hold?.phase !== "resuming") return false;
-    if (hold.held.kind === "workspace-turn") {
-      return !(await this.getWorkspaceTurnManager().streamErrorRecovers(event));
+    if (hold?.held.kind === "workspace-turn") {
+      return (
+        renewedHold(hold) != null &&
+        !(await this.getWorkspaceTurnManager().streamErrorRecovers(event))
+      );
     }
+    if (hold?.phase !== "resuming") return false;
     return (
       event.errorType != null &&
       event.errorType !== "context_exceeded" &&

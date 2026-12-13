@@ -492,12 +492,16 @@ type WorkspaceTurnMuxMetadata = Extract<MuxMessageMetadata, { type: "workspace-t
 /** How a target's stream end settles its delegated turn (see finalizeWorkspaceTurnFromStreamEnd). */
 export interface WorkspaceTurnStreamEndOptions {
   /**
-   * Runs when the stream end would complete the turn (`turn`): true holds the reply, and the turn
-   * stays open. The caller then defers the stream end it passed (markWorkspaceTurnStreamEndDeferred),
-   * so a later stream end of the turn decides again (TaskService holds a sub-agent's reply while
-   * its own background jobs run).
+   * Runs when the stream end would settle the turn (`turn`) as `status`: true keeps the turn open.
+   * The caller then defers the stream end it passed (markWorkspaceTurnStreamEndDeferred), so a
+   * later stream end of the turn decides again, or settles the turn itself (TaskService holds a
+   * sub-agent's reply while its own background jobs run, and a later turn of the hold sends the
+   * reply it held, even when that turn failed).
    */
-  readonly holdCompletion?: (turn: WorkspaceTurnMuxMetadata) => boolean;
+  readonly holdSettlement?: (
+    turn: WorkspaceTurnMuxMetadata,
+    status: "completed" | "error"
+  ) => boolean;
   /**
    * Runs as the stream end completes the turn, before the settlement: what it returns is appended
    * to the turn's report (TaskService ends the target's exit wakes here and notes the owed ones).
@@ -5978,18 +5982,29 @@ export class WorkspaceTurnManager {
   }
 
   /**
-   * A stream end that completes the turn: true when the caller holds the reply
-   * (WorkspaceTurnStreamEndOptions.holdCompletion), else the caller's note joins its report.
+   * A stream end that completes or fails the turn: true when the caller holds its settlement
+   * (WorkspaceTurnStreamEndOptions.holdSettlement), else a completion's report takes the caller's
+   * note.
    */
-  private holdsCompletion(
+  private holdsSettlement(
     next: WorkspaceTurnTaskHandleRecord,
     turn: WorkspaceTurnTaskCorrelation,
     options: WorkspaceTurnStreamEndOptions
   ): boolean {
-    if (next.status !== "completed") return false;
-    if (options.holdCompletion?.({ type: "workspace-turn-task", ...turn }) === true) return true;
-    next.reportMarkdown = `${next.reportMarkdown ?? ""}${options.beforeCompletion?.() ?? ""}`;
+    if (next.status !== "completed" && next.status !== "error") return false;
+    if (options.holdSettlement?.({ type: "workspace-turn-task", ...turn }, next.status) === true) {
+      return true;
+    }
+    if (next.status === "completed") this.appendCompletionNote(next, options);
     return false;
+  }
+
+  /** The caller's note joins a completed turn's report (see beforeCompletion). */
+  private appendCompletionNote(
+    next: WorkspaceTurnTaskHandleRecord,
+    options: WorkspaceTurnStreamEndOptions
+  ): void {
+    next.reportMarkdown = `${next.reportMarkdown ?? ""}${options.beforeCompletion?.() ?? ""}`;
   }
 
   /**
@@ -6124,7 +6139,7 @@ export class WorkspaceTurnManager {
     const next = this.buildTerminalWorkspaceTurnRecordFromEvent(record, event, {
       supersedeEvidence,
     });
-    if (this.holdsCompletion(next, metadata, options)) {
+    if (this.holdsSettlement(next, metadata, options)) {
       return true;
     }
     const disposableOwnershipTransferred = await this.transferDisposableWorkspaceAtStreamEnd(

@@ -26,6 +26,35 @@ export const BACKGROUND_WORK_WAKE_OPENINGS = {
 } as const;
 
 /**
+ * How a sub-agent's turn whose end its parent does not see reaches that parent: only as what the
+ * sub-agent sends with agent_report. No check of the turn's text decides what is news.
+ */
+function agentReportNewsRule(bashOnly: boolean): string {
+  return (
+    "If this wake changes your result or gives your parent something to act on, send that with " +
+    `${toolMention("agent_report", bashOnly)} before you end your turn.`
+  );
+}
+
+/**
+ * Appended to a reported child's own monitor wake when its parent runs bash-only. That parent
+ * learns results from its `xum tool` calls, which have all returned, so the late turn's end
+ * reaches it as nothing (WorkspaceTurnCreateArgs.silentLate) and only the child's choice to
+ * report reaches it.
+ */
+export function silentLateTurnNote(childBashOnly: boolean): string {
+  return `You already sent your final report, and your parent does not see how this turn ends. ${agentReportNewsRule(childBashOnly)}`;
+}
+
+/**
+ * Appended to the turns of a reactivated sub-agent whose report waits for its own background
+ * processes: their wakes, and Xum's nudge and resume. The delegated turn settles with the report
+ * the sub-agent wrote before them (TaskService's HeldReply), so the end of such a turn does not
+ * reach the parent. Only a bash-only call arms an exit wake, so the sub-agent runs bash-only.
+ */
+export const HELD_REPORT_TURN_NOTE = `Your parent gets the report you already wrote, and does not see how this turn ends. ${agentReportNewsRule(true)}`;
+
+/**
  * The turn-end todo nudge. TodoListReminderSource only speaks inside tool results, from the 5th
  * tool call after a todo_write on, so a model that writes a list, makes a few calls and then
  * ends its turn with text leaves the pinned list stale (pstack dogfood: "1 in progress, 5
