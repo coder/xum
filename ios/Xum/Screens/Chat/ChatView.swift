@@ -159,12 +159,23 @@ struct ChatView: View {
         .task(id: "\(store?.latestPlanToolId ?? "")|\(scenePhase == .active)") { await loadPlanFile() }
         // PR/stack probes run once per show and again when the app regains focus (the web's
         // window-focus subscription); the store's TTLs keep repeats cheap.
-        .task(id: "pr-badge|\(scenePhase == .active)") { await prBadge?.refresh() }
+        .task(id: "pr-badge|\(scenePhase == .active)") {
+            if let runtime = workspace?.runtime { prBadge?.runtimeKind = runtime }
+            await prBadge?.refresh()
+        }
         // A checkout-affecting workspace change (name, paths, runtime, lifecycle) refreshes the
         // badge immediately, bypassing the TTLs; unrelated metadata events probe nothing.
         .onChange(of: prStatusInputs) { _, inputs in
-            guard let prBadge, let inputs else { return }
+            guard let prBadge else { return }
+            if let runtime = workspace?.runtime { prBadge.runtimeKind = runtime }
+            guard let inputs else { return }
             Task { await prBadge.refreshIfNeeded(inputs: inputs) }
+        }
+        // A devcontainer's task state changed, which may have started its runtime (the web's
+        // RuntimeStatusStore signal): a probe round the passive-runtime gate deferred runs now.
+        .onChange(of: workspace?.raw["taskStatus"]?.string) {
+            guard let prBadge else { return }
+            Task { await prBadge.runtimeStatusMayHaveChanged() }
         }
         // The server hands back a queued message it did not run (Stop, a refused send): put it
         // back in the composer, then let the server drop its held copy.
@@ -483,7 +494,9 @@ struct ChatView: View {
         lineStore = model.servers.currentClient.map { ActivityLineStore(workspaceId: workspaceId, client: $0) }
         // A side chat runs in its main chat's checkout and shows no badges, so it probes nothing.
         if workspace?.isSideChat != true {
-            prBadge = model.servers.currentClient.map { PRBadgeStore(workspaceId: workspaceId, client: $0) }
+            prBadge = model.servers.currentClient.map {
+                PRBadgeStore(workspaceId: workspaceId, runtimeKind: workspace?.runtime ?? .local, client: $0)
+            }
         }
         seedSettings()
     }

@@ -119,10 +119,12 @@ nonisolated enum PRBadge {
         return rollup
     }
 
-    /// parseMergeQueueEntry.
+    /// parseMergeQueueEntry. A PR outside the queue answers `"mergeQueueEntry": null`; only a real
+    /// object carries queue state, so null (a missing entry, JSONValue.null) is no queue.
     static func parseMergeQueue(_ output: String) -> PRBadgeStatus.MergeQueue? {
         guard let json = JSONValue.parse(Data(output.utf8)),
-              let entry = json["data"]?["repository"]?["pullRequest"]?["mergeQueueEntry"] else { return nil }
+              let entry = json["data"]?["repository"]?["pullRequest"]?["mergeQueueEntry"],
+              entry.object != nil else { return nil }
         let position = entry["position"]?.double.flatMap { $0.rounded() == $0 && $0 >= 0 ? Int($0) : nil }
         return PRBadgeStatus.MergeQueue(state: entry["state"]?.string ?? "QUEUED", position: position)
     }
@@ -141,7 +143,9 @@ nonisolated enum PRBadge {
                   let isQueued = raw["isQueued"]?.bool,
                   let needsRebase = raw["needsRebase"]?.bool else { return nil }
             var pr: PRStackBranch.PR?
-            if let rawPR = raw["pr"] {
+            // An explicit `"pr": null` marks an unpublished branch (branchRecord.pr != null on the
+            // web): the branch stays in the stack, without a PR row.
+            if let rawPR = raw["pr"], rawPR.object != nil {
                 guard let number = rawPR["number"]?.int, number > 0,
                       let rawState = rawPR["state"]?.string.flatMap(PRStackBranch.PR.State.init(rawValue:)) else { return nil }
                 let state: PRStackBranch.PR.State = isMerged ? .merged : isQueued ? .queued : rawState
@@ -277,10 +281,11 @@ nonisolated enum PRBadge {
         return lines.joined(separator: "\n")
     }
 
-    /// The badge's look for a detected PR: the state color, glyph and description; an errored
-    /// probe keeps the PR chip and shows the alert glyph in danger.
+    /// The badge's look for a detected PR: the state color, glyph and description. A refresh error
+    /// overrides the cached status's color and glyph (PRLinkBadge's getStatusColorClass/StatusIcon):
+    /// an apparently healthy PR whose status could not be refreshed would hide the failure.
     static func appearance(for entry: PRBadgeEntry) -> (color: Color, glyph: String, description: String) {
-        if let error = entry.error, entry.status == nil {
+        if let error = entry.error {
             return (.danger, "exclamationmark.circle", "Error: \(error)")
         }
         guard let status = entry.status else { return (.muted, "arrow.triangle.pull", "PR #\(entry.number)") }
@@ -365,6 +370,13 @@ final class PRBadgeStore {
     static let maxCheckoutChangeProbes = 3
 
     let workspaceId: String
+    /// The workspace's runtime kind (the web's metadata.runtimeConfig, set by the chat that owns
+    /// this store when its metadata arrives or its runtime changes).
+    @ObservationIgnored var runtimeKind: RuntimeKind = .local
+    /// The workspace's `workspace/getRuntimeStatuses` answer for this workspace ("running",
+    /// "stopped", ...), nil while unknown. The route probes Docker labels only and never wakes a
+    /// container, so probing it is always passive.
+    @ObservationIgnored private var runtimeStatus: String?
     /// The detected PR, or nil while unknown / without one / on a first failed probe.
     private(set) var pr: PRBadgeEntry?
     private(set) var stack: PRStackInfo?
@@ -372,7 +384,7 @@ final class PRBadgeStore {
     private(set) var lastError: String?
 
     @ObservationIgnored private let call: Call
-    @ObservationIgnored private var inFlight: Task<Void, Never>?
+    @ObservationIgnored private var inFlight: Task<Bool, Never>?
     @ObservationIgnored private var prFetchedAt: Date?
     @ObservationIgnored private var prErroredAt: Date?
     @ObservationIgnored private var stackFetchedAt: Date?
@@ -385,13 +397,14 @@ final class PRBadgeStore {
     /// Injectable for tests.
     @ObservationIgnored var now: () -> Date = { Date() }
 
-    init(workspaceId: String, call: @escaping Call) {
+    init(workspaceId: String, runtimeKind: RuntimeKind = .local, call: @escaping Call) {
         self.workspaceId = workspaceId
+        self.runtimeKind = runtimeKind
         self.call = call
     }
 
-    convenience init(workspaceId: String, client: APIClient) {
-        self.init(workspaceId: workspaceId, call: { try await client.call($0, $1) })
+    convenience init(workspaceId: String, runtimeKind: RuntimeKind = .local, client: APIClient) {
+        self.init(workspaceId: workspaceId, runtimeKind: runtimeKind, call: { try await client.call($0, $1) })
     }
 
     private var ws: JSONValue { ["workspaceId": .string(workspaceId)] }
@@ -413,13 +426,16 @@ final class PRBadgeStore {
 
     /// One refresh: probes the PR (then its merge queue), then the stack, subject to the TTLs.
     /// Overlapping calls wait for the round in flight instead of starting a second one. While a
-    /// checkout change is unsettled the round bypasses the TTLs and settles the change.
-    func refresh() async {
-        if let inFlight { await inFlight.value; return }
+    /// checkout change is unsettled the round bypasses the TTLs and settles the change. Returns
+    /// false when the runtime gate deferred the round (nothing probed).
+    @discardableResult
+    func refresh() async -> Bool {
+        if let inFlight { await inFlight.value; return true }
         let task = Task { await self.probeAndSettle() }
         inFlight = task
-        await task.value
+        let ran = await task.value
         if inFlight != nil { inFlight = nil }
+        return ran
     }
 
     /// The web's checkout-change path (PRStatusStore.syncWorkspaces + settleMetadataChangeProbe):
@@ -436,20 +452,55 @@ final class PRBadgeStore {
         checkoutChangeGeneration += 1
         let generation = checkoutChangeGeneration
         while checkoutChanged, checkoutChangeGeneration == generation, !Task.isCancelled {
-            await refresh()
+            // A gate-deferred round stays unsettled: the eligibility trigger probes it when the
+            // runtime runs, so the loop must not spin on it here.
+            if await refresh() == false { break }
         }
     }
 
-    private func probeAndSettle() async {
+    /// The web's onPassiveRuntimeEligible trigger, driven by the chat's workspace task-status
+    /// changes (the RuntimeStatusStore signal): a devcontainer's task launching may have started
+    /// its runtime. Rounds the gate deferred probe now, and so do probes whose TTLs have since
+    /// expired; a fresh cache is not re-probed.
+    func runtimeStatusMayHaveChanged() async {
+        guard runtimeKind == .devcontainer else { return }
+        let t = now()
+        if let fetched = prFetchedAt, t.timeIntervalSince(fetched) >= Self.prTTL { prFetchedAt = nil }
+        if let errored = prErroredAt, t.timeIntervalSince(errored) >= Self.errorRetryDelay { prErroredAt = nil }
+        if let fetched = stackFetchedAt, t.timeIntervalSince(fetched) >= Self.stackTTL { stackFetchedAt = nil }
+        await refresh()
+    }
+
+    private func probeAndSettle() async -> Bool {
         let generation = checkoutChangeGeneration
+        // The web's canRunPassiveRuntimeCommand gate (PRStatusStore.refreshAll): executeBash calls
+        // runtime.ensureReady() and would wake a stopped devcontainer, so its probes wait until
+        // the runtime runs. A failed eligibility probe counts as not running (the safe side).
+        if runtimeKind == .devcontainer {
+            guard await refreshRuntimeStatus() == "running" else { return false }
+        }
         let prAnswered = await probePR()
         let stackAnswered = await probeStack()
         // A newer checkout change started its own round; it settles its own mark.
-        guard checkoutChanged, checkoutChangeGeneration == generation else { return }
+        guard checkoutChanged, checkoutChangeGeneration == generation else { return true }
         checkoutChangeFailures = (prAnswered && stackAnswered) ? 0 : checkoutChangeFailures + 1
         if (prAnswered && stackAnswered) || checkoutChangeFailures >= Self.maxCheckoutChangeProbes {
             checkoutChanged = false
         }
+        return true
+    }
+
+    /// Re-probes the runtime status of a devcontainer (getRuntimeStatuses never wakes anything);
+    /// a failed probe keeps the last known answer, so an unknown status stays gated.
+    @discardableResult
+    private func refreshRuntimeStatus() async -> String? {
+        guard let r = try? await call("workspace/getRuntimeStatuses",
+                                      ["workspaceIds": .array([.string(workspaceId)])]) else {
+            return runtimeStatus
+        }
+        let map = r["data"]?.object ?? r.object ?? [:]
+        if let status = map[workspaceId]?.string { runtimeStatus = status }
+        return runtimeStatus
     }
 
     /// Probes the PR; true when the probe answered (a PR, or a definite no_PR), false when the

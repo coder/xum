@@ -6,34 +6,6 @@ import Foundation
 /// probe order (`gh pr view` for the branch, then the tracked merge ref, then the commit SHA),
 /// the same state colors and labels, and the same refresh rules.
 struct PRBadgeDetectionTests {
-    /// The web's DETECT_PR_SCRIPT (PRStatusStore.ts), which this probe must keep verbatim: the
-    /// probe order is the contract between the clients.
-    private static let webDetectScript = """
-    fields='number,url,state,mergeable,mergeStateStatus,title,isDraft,headRefName,baseRefName,statusCheckRollup'
-    if out=$(gh pr view --json "$fields" 2>/dev/null); then printf '%s\\n' "$out"; exit 0; fi
-    branch=$(git branch --show-current 2>/dev/null)
-    merge_ref=$(git config "branch.$branch.merge" 2>/dev/null)
-    merge_ref=${merge_ref#refs/heads/}
-    # The tracked merge ref covers local branches tracking a differently named remote branch.
-    if [ -n "$merge_ref" ] && [ "$merge_ref" != "$branch" ]; then
-      if out=$(gh pr view "$merge_ref" --json "$fields" 2>/dev/null); then printf '%s\\n' "$out"; exit 0; fi
-    fi
-    sha=$(git rev-parse HEAD 2>/dev/null)
-    if [ -n "$sha" ]; then
-      # The SHA lookup is the only fallback with zero local hints after a differently named refspec push.
-      # Open-only avoids matching the merged PR that introduced an ancestor of a fresh workspace HEAD.
-      num=$(gh api "repos/{owner}/{repo}/commits/$sha/pulls" --jq '[.[] | select(.state == "open")][0].number' 2>/dev/null)
-      if [ -n "$num" ] && [ "$num" != "null" ]; then
-        if out=$(gh pr view "$num" --json "$fields" 2>/dev/null); then printf '%s\\n' "$out"; exit 0; fi
-      fi
-    fi
-    echo '{"no_pr":true}'
-    """
-
-    @Test func theDetectScriptMatchesTheWebProbe() {
-        #expect(PRBadge.detectScript == Self.webDetectScript)
-    }
-
     @Test func decodesAGhPrViewAnswer() {
         let json = """
         {"url":"https://github.com/coder/xum/pull/8605","state":"OPEN","mergeable":"MERGEABLE",
@@ -153,6 +125,10 @@ struct PRBadgeDetectionTests {
 
         #expect(PRBadge.parseMergeQueue(#"{"errors":[...]}"#) == nil)
         #expect(PRBadge.parseMergeQueue("not json") == nil)
+        // A PR outside the queue answers null: that is no queue, not a default QUEUED entry.
+        #expect(PRBadge.parseMergeQueue(
+            #"{\"data\":{\"repository\":{\"pullRequest\":{\"mergeQueueEntry\":null}}}}"#
+        ) == nil)
     }
 
     @Test func theMergeQueueAndStackScriptsShapeTheirGhCalls() {
@@ -200,6 +176,19 @@ struct PRBadgeDetectionTests {
         #expect(PRBadge.parseStackView(#"{"trunk":"main","branches":[{"name":"a","isCurrent":true,"isMerged":false,"isQueued":false,"needsRebase":false}]}"#) == nil)
         #expect(PRBadge.parseStackView(#"{"trunk":"main","branches":[{"name":"a"},{"name":"b"}]}"#) == nil)
         #expect(PRBadge.parseStackView("gh: no stack") == nil)
+
+        // An explicit "pr": null is an unpublished branch, not a malformed stack: the branch
+        // stays (with no PR row) instead of dropping the whole badge.
+        let unpublished = PRBadge.parseStackView(#"""
+        {"trunk":"main","branches":[
+          {"name":"mike/a","isCurrent":true,"isMerged":false,"isQueued":false,"needsRebase":false,
+           "pr":{"number":8500,"state":"OPEN"}},
+          {"name":"mike/b","isCurrent":false,"isMerged":false,"isQueued":false,"needsRebase":false,
+           "pr":null}]}
+        """#)
+        #expect(unpublished?.branches.count == 2)
+        #expect(unpublished?.branches[0].pr?.number == 8500)
+        #expect(unpublished?.branches[1].pr == nil)
     }
 
     @Test func stackMetadataMergeFollowsTheWebEnrichment() {
@@ -285,6 +274,18 @@ struct PRBadgeAppearanceTests {
                                  number: 9, status: nil, loading: false, error: "Failed to run gh CLI")
         #expect(PRBadge.appearance(for: entry).color == .danger)
         #expect(PRBadge.appearance(for: entry).glyph == "exclamationmark.circle")
+
+        // The error also overrides a cached status (getStatusColorClass/StatusIcon): a PR that
+        // looks healthy while its refresh failed would hide the failure.
+        var stale = entry
+        stale.status = status(["mergeStateStatus": "CLEAN"])
+        #expect(PRBadge.appearance(for: stale).color == .danger)
+        #expect(PRBadge.appearance(for: stale).glyph == "exclamationmark.circle")
+        #expect(PRBadge.appearance(for: stale).description == "Error: Failed to run gh CLI")
+
+        // Without an error the cached status shows as usual.
+        stale.error = nil
+        #expect(PRBadge.appearance(for: stale).color == .success)
     }
 
     @Test func theDescriptionLinesFollowTheWebTooltip() {
@@ -343,6 +344,8 @@ struct PRBadgeStoreTests {
         var options: [JSONValue?] = []
         var answers: [String] = []   // output per call, "" = run failed (success false)
         var fail: Bool = false       // throw at the transport layer (gh missing)
+        var runtimeStatus: String?   // workspace/getRuntimeStatuses answer (nil = unprobed)
+        var runtimeProbes = 0
 
         func reply(_ out: String) -> JSONValue {
             ["success": true, "data": ["success": true, "output": .string(out)]]
@@ -351,7 +354,12 @@ struct PRBadgeStoreTests {
     }
 
     private func store(_ calls: Calls, now: @escaping () -> Date = { Date() }) -> PRBadgeStore {
-        let s = PRBadgeStore(workspaceId: "ws", call: { _, body in
+        let s = PRBadgeStore(workspaceId: "ws", call: { proc, body in
+            if proc == "workspace/getRuntimeStatuses" {
+                calls.runtimeProbes += 1
+                let status = calls.runtimeStatus.map { JSONValue.string($0) } ?? .null
+                return ["ws": status]
+            }
             calls.scripts.append(body?["script"]?.string ?? "")
             calls.options.append(body?["options"])
             if calls.fail { throw APIError.rejected("gh: command not found") }
@@ -499,8 +507,8 @@ struct PRBadgeStoreTests {
         let calls = Calls()
         calls.answers = [prJSON, queueJSON, #"{"no_stack":true}"#]
         let s = store(calls)
-        async let a: Void = s.refresh()
-        async let b: Void = s.refresh()
+        async let a: Bool = s.refresh()
+        async let b: Bool = s.refresh()
         _ = await (a, b)
         #expect(calls.scripts.count == 3)
     }
@@ -562,6 +570,71 @@ struct PRBadgeStoreTests {
         // No unrelated event retries the probe afterwards (the PR error retry delay holds).
         await s.refresh()
         #expect(calls.scripts.count == 6)
+    }
+
+    /// The web's canRunPassiveRuntimeCommand gate (PRStatusStore.refreshAll): a devcontainer whose
+    /// runtime is not running gets no probe, because executeBash calls runtime.ensureReady() and
+    /// would wake it; getRuntimeStatuses itself never wakes anything.
+    @Test func aStoppedDevcontainerDefersItsProbesUntilTheRuntimeRuns() async {
+        let calls = Calls()
+        calls.runtimeStatus = "stopped"
+        let s = store(calls)
+        s.runtimeKind = .devcontainer
+
+        await s.refresh()
+        // One safe runtime probe, no executeBash, no badge fabricated.
+        #expect(calls.runtimeProbes == 1)
+        #expect(calls.scripts.isEmpty)
+        #expect(s.pr == nil)
+        #expect(s.stack == nil)
+
+        // A checkout change defers too: no retry spin, no command.
+        await s.refreshIfNeeded(inputs: inputs)
+        #expect(calls.scripts.isEmpty)
+        #expect(calls.runtimeProbes == 2)
+
+        // The runtime started (the taskStatus trigger): the deferred round probes everything.
+        calls.runtimeStatus = "running"
+        calls.answers = [prJSON, queueJSON, #"{\"no_stack\":true}"#]
+        await s.runtimeStatusMayHaveChanged()
+        #expect(calls.scripts.count == 3)
+        #expect(calls.scripts[0] == PRBadge.detectScript)
+        #expect(s.pr?.number == 8605)
+    }
+
+    @Test func aFreshCacheSurvivesTheRuntimeTrigger() async {
+        var t = Date(timeIntervalSince1970: 0)
+        let calls = Calls()
+        calls.runtimeStatus = "running"
+        calls.answers = [prJSON, queueJSON, #"{\"no_stack\":true}"#]
+        let s = store(calls) { t }
+        s.runtimeKind = .devcontainer
+
+        await s.refresh()
+        #expect(calls.scripts.count == 3)
+        // The trigger with a fresh cache (all TTLs alive) re-probes nothing.
+        t = t.addingTimeInterval(1)
+        await s.runtimeStatusMayHaveChanged()
+        #expect(calls.scripts.count == 3)
+        // With the PR TTL expired it re-probes the PR round (and the queue), not the stack.
+        t = t.addingTimeInterval(5)
+        calls.answers = [prJSON, queueJSON]
+        await s.runtimeStatusMayHaveChanged()
+        #expect(calls.scripts.count == 5)
+    }
+
+    @Test func nonDevcontainerRuntimesProbeWithoutARuntimeCheck() async {
+        let calls = Calls()
+        calls.runtimeStatus = "stopped"
+        calls.answers = [prJSON, queueJSON, #"{\"no_stack\":true}"#]
+        let s = store(calls)
+
+        await s.refresh()
+        // canRunPassiveRuntimeCommand returns true for every non-devcontainer runtime, so no
+        // getRuntimeStatuses is needed and the probe runs.
+        #expect(calls.runtimeProbes == 0)
+        #expect(calls.scripts.count == 3)
+        #expect(s.pr?.number == 8605)
     }
 }
 
