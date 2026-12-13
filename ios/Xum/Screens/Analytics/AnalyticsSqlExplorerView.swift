@@ -192,6 +192,11 @@ struct AnalyticsSqlExplorerView: View {
         if case .failed(let message) = store.query {
             ErrorAlertBox(message: message)
         }
+        // A lost connection kept the previous result on screen; still tell the user the newer
+        // run failed (the store keeps its SQL aligned with what is shown).
+        if let runError = store.runError, store.query?.value != nil {
+            ErrorAlertBox(message: runError)
+        }
     }
 
     private func resultSection(_ result: RawQueryResult) -> some View {
@@ -429,9 +434,16 @@ struct AnalyticsRawResultView: View {
                 Chart {
                     ForEach(rows.indices, id: \.self) { rowIndex in
                         ForEach(yNames, id: \.self) { yAxis in
-                            BarMark(x: .value(xName, Self.text(rows[rowIndex][xName])),
-                                    y: .value(yAxis, Self.number(rows[rowIndex][yAxis]) ?? 0))
+                            let mark = BarMark(x: .value(xName, Self.text(rows[rowIndex][xName])),
+                                               y: .value(yAxis, Self.number(rows[rowIndex][yAxis]) ?? 0))
                                 .foregroundStyle(by: .value("Series", yAxis))
+                            // The web groups measures side-by-side for "bar" and stacks them only
+                            // for "stacked_bar" (DynamicChart.tsx stackId).
+                            if chartType == .bar {
+                                mark.position(by: .value("Series", yAxis))
+                            } else {
+                                mark
+                            }
                         }
                     }
                 }

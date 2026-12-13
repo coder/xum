@@ -96,16 +96,15 @@ enum AnalyticsTimeFilter {
     }
 
     /// Builds the predicate for the dashboard's active date range; no bounds substitutes a
-    /// tautology so `WHERE {{time_filter}}` remains valid SQL. An invalid boundary fails like
-    /// the web's assert (sqlTimeFilter.ts throws on a NaN date).
+    /// tautology so `WHERE {{time_filter}}` remains valid SQL. An invalid boundary is dropped
+    /// from the predicate (the web asserts on a NaN date; on iOS a bad boundary must never
+    /// crash the app).
     static func predicate(from: Date?, to: Date?) -> String {
         var conditions: [String] = []
-        if let from {
-            precondition(from.timeIntervalSinceReferenceDate.isFinite, "Time filter boundary must be a valid date")
+        if let from, from.timeIntervalSinceReferenceDate.isFinite {
             conditions.append("date >= \(literal(from))")
         }
-        if let to {
-            precondition(to.timeIntervalSinceReferenceDate.isFinite, "Time filter boundary must be a valid date")
+        if let to, to.timeIntervalSinceReferenceDate.isFinite {
             conditions.append("date <= \(literal(to))")
         }
         return conditions.isEmpty ? "TRUE" : "(\(conditions.joined(separator: " AND ")))"

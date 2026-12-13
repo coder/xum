@@ -10,6 +10,9 @@ struct AnalyticsSavedPanelView: View {
     @State private var renaming = false
     @State private var draftLabel = ""
     @State private var confirmingDelete = false
+    /// A failed rename/chart-type/delete (SavedQueryPanel.tsx actionError); cleared at the
+    /// start of every action so a new attempt never shows a stale failure.
+    @State private var actionError: String?
     @Environment(\.dismiss) private var dismiss
 
     /// The panel's effective chart: the persisted override, else the loaded result's inferred one
@@ -29,6 +32,9 @@ struct AnalyticsSavedPanelView: View {
             if let failed = store.panelResults[query.id]?.failedMessage {
                 ErrorAlertBox(message: failed)
             }
+            if let actionError {
+                ErrorAlertBox(message: actionError)
+            }
             resultArea
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -39,7 +45,14 @@ struct AnalyticsSavedPanelView: View {
         }
         .confirmationDialog("Delete “\(query.label)”?", isPresented: $confirmingDelete, titleVisibility: .visible) {
             Button("Delete saved query", role: .destructive) {
-                Task { try? await store.remove(query.id) }
+                Task {
+                    actionError = nil
+                    do {
+                        try await store.remove(query.id)
+                    } catch {
+                        actionError = Self.message(error)
+                    }
+                }
             }
             Button("Cancel", role: .cancel) {}
         }
@@ -88,7 +101,14 @@ struct AnalyticsSavedPanelView: View {
             Menu {
                 ForEach(AnalyticsChartType.allCases, id: \.self) { type in
                     Button(effectiveChartType == type ? "✓ \(type.label)" : type.label) {
-                        Task { try? await store.update(query.id, chartType: type.rawValue) }
+                        Task {
+                            actionError = nil
+                            do {
+                                try await store.update(query.id, chartType: type.rawValue)
+                            } catch {
+                                actionError = Self.message(error)
+                            }
+                        }
                     }
                 }
             } label: {
@@ -125,7 +145,16 @@ struct AnalyticsSavedPanelView: View {
         let trimmed = draftLabel.trimmingCharacters(in: .whitespacesAndNewlines)
         renaming = false
         guard !trimmed.isEmpty, trimmed != query.label else { return }
-        try? await store.update(query.id, label: trimmed)
+        actionError = nil
+        do {
+            try await store.update(query.id, label: trimmed)
+        } catch {
+            actionError = Self.message(error)
+        }
+    }
+
+    private static func message(_ error: Error) -> String {
+        (error as? APIError)?.errorDescription ?? error.localizedDescription
     }
 }
 

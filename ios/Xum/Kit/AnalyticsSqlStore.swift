@@ -23,8 +23,13 @@ final class AnalyticsSqlStore {
     /// The explorer's answer; nil until the first run (the web renders nothing before data).
     private(set) var query: Load<RawQueryResult>?
     /// The raw SQL the latest run used, placeholder kept, so Save-as-Panel stores a query that
-    /// keeps tracking the dashboard's date range (SqlExplorer.tsx lastExecutedSql).
+    /// keeps tracking the dashboard's date range (SqlExplorer.tsx lastExecutedSql). Only updated
+    /// when what is on screen came from that run: a lost connection keeps the previous result,
+    /// so it must keep the SQL it answered for too (the web's data gate on Save-as-Panel).
     private(set) var lastExecutedSql: String?
+    /// The failed run's message shown next to a retained older result; nil once a new run starts
+    /// (the web clears `error` on every attempt).
+    private(set) var runError: String?
     private(set) var saving = false
     private(set) var saveError: String?
 
@@ -33,6 +38,7 @@ final class AnalyticsSqlStore {
 
     private var explorerExecutionID = 0
     private var panelExecutionIDs: [String: Int] = [:]
+    private var savedQueriesGeneration = 0
 
     init(client: APIClient, now: @escaping () -> Date = Date.init) {
         self.client = client
@@ -48,8 +54,12 @@ final class AnalyticsSqlStore {
 
     // MARK: Explorer
 
-    /// Runs the trimmed SQL with the placeholder substituted; lastExecutedSql keeps the raw SQL
-    /// even when the run failed, as the web does. An out-of-order answer never lands.
+    /// Runs the trimmed SQL with the placeholder substituted; a landed run updates
+    /// lastExecutedSql (placeholder kept) so Save-as-Panel stores a query that keeps tracking
+    /// the dashboard's date range, and a lost connection that keeps an older result keeps that
+    /// result's SQL and surfaces the failure inline instead. An out-of-order answer never
+    /// lands, and only the newest run may clear `running`: a superseded run that finishes
+    /// while a newer one is still in flight must not turn the spinner off early.
     func run(_ sql: String) async {
         let normalized = sql.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !normalized.isEmpty else { return }
@@ -57,12 +67,15 @@ final class AnalyticsSqlStore {
         explorerExecutionID += 1
         let id = explorerExecutionID
         running = true
-        defer { running = false }
+        runError = nil
         let resolved = AnalyticsTimeFilter.substitute(normalized, timeFilterPredicate())
         let answer = await fetch("analytics/executeRawQuery", ["sql": .string(resolved)])
         guard id == explorerExecutionID else { return }
-        apply(answer, current: query, into: { self.query = $0 }, prefix: "Failed to run query:")
-        lastExecutedSql = normalized
+        switch apply(answer, current: query, into: { self.query = $0 }, prefix: "Failed to run query:") {
+        case .shown: lastExecutedSql = normalized
+        case .keptShown(let error): runError = Self.message(error)
+        }
+        running = false
     }
 
     // MARK: Saved panels
@@ -87,7 +100,13 @@ final class AnalyticsSqlStore {
     // MARK: Saved-query CRUD (useSavedQueries.ts refreshes the list after every mutation)
 
     func loadSavedQueries() async {
+        // Overlapping loads race the refresh a mutation runs after it; an older response
+        // arriving late must not overwrite the newer list (mirrors runPanel's guard, failure
+        // path included).
+        savedQueriesGeneration += 1
+        let generation = savedQueriesGeneration
         let answer = await fetch("analytics/getSavedQueries", nil)
+        guard generation == savedQueriesGeneration else { return }
         guard let raw = answer.raw else {
             if let error = answer.error {
                 savedQueries = .failed("Failed to load saved queries: \(Self.message(error))")
@@ -158,19 +177,27 @@ final class AnalyticsSqlStore {
 
     /// Success replaces the result; a failure replaces it with the error copy, except a lost
     /// connection, which keeps what is on screen and takes the copy only when nothing is shown
-    /// yet (AnalyticsStore.set).
+    /// yet (AnalyticsStore.set). Reports what landed: `.shown` means the screen now answers to
+    /// this run, `.keptShown(error)` means an older result stayed and the caller must not
+    /// retarget its metadata (e.g. the explorer's Save-as-Panel SQL).
+    private enum ApplyOutcome {
+        case shown
+        case keptShown(APIError)
+    }
+
     private func apply(_ answer: Answer, current: Load<RawQueryResult>?,
-                       into: @escaping (Load<RawQueryResult>) -> Void, prefix: String) {
+                       into: @escaping (Load<RawQueryResult>) -> Void, prefix: String) -> ApplyOutcome {
         if let raw = answer.raw, let value = RawQueryResult.decode(raw) {
             into(.loaded(value))
-            return
+            return .shown
         }
         if let error = answer.error {
-            if case .transport = error, current?.value != nil { return }
+            if case .transport = error, current?.value != nil { return .keptShown(error) }
             into(.failed("\(prefix) \(Self.message(error))"))
-            return
+            return .shown
         }
         into(.failed("\(prefix) the server sent an unexpected payload."))
+        return .shown
     }
 
     private static func message(_ error: APIError) -> String {

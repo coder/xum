@@ -40,6 +40,14 @@ struct AnalyticsTimeFilterTests {
         #expect(AnalyticsTimeFilter.substitute("WHERE {{ TIME_FILTER }}", "TRUE") == "WHERE TRUE")
     }
 
+    @Test func anInvalidBoundaryIsDroppedFromThePredicateNotFatal() {
+        let broken = Date(timeIntervalSinceReferenceDate: Double.infinity)
+        #expect(AnalyticsTimeFilter.predicate(from: nil, to: broken) == "TRUE")
+        #expect(AnalyticsTimeFilter.predicate(from: broken, to: nil) == "TRUE")
+        #expect(AnalyticsTimeFilter.predicate(from: utcDate(2026, 6, 5), to: broken)
+            == "(date >= DATE '2026-06-05')")
+    }
+
     @Test func substitutionLeavesSQLWithoutAPlaceholderUntouched() {
         let sql = "SELECT model FROM events GROUP BY model"
         #expect(AnalyticsTimeFilter.substitute(sql, "TRUE") == sql)

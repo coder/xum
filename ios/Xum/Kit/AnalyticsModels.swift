@@ -279,7 +279,9 @@ nonisolated struct DelegationAgentChartRow: Equatable, Sendable {
                 label: "\(name) (\(AnalyticsFormat.compact(row.count)))")
         }
     }
-}/// A dashboard saved panel (SavedQuerySchema, src/common/orpc/schemas/analytics.ts).
+}
+
+/// A dashboard saved panel (SavedQuerySchema, src/common/orpc/schemas/analytics.ts).
 nonisolated struct SavedQuery: Equatable, Sendable {
     var id: String
     var label: String
