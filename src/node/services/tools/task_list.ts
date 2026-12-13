@@ -432,7 +432,7 @@ async function listWatcherTasks(
       taskId: watcher.taskId,
       status: watcher.running ? ("running" as const) : ("queued" as const),
       parentWorkspaceId: workspaceId,
-      title: watcher.name,
+      title: watcher.stopping ? `${watcher.name} (cleanup pending)` : watcher.name,
       createdAt: watcher.createdAt,
       depth: 1,
     }))

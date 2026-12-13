@@ -1984,16 +1984,20 @@ export class BackgroundProcessManager extends EventEmitter<BackgroundProcessMana
       }
     }
     // One checkpoint per scan, even if a cooldown defers the wake or a read already showed it.
-    if (monitor.armMetadata.durable != null && monitor.matchesCount !== previousMatches) {
-      this.emit(
-        "monitor:progress",
-        monitor.armMetadata,
-        monitor.matchesCount,
-        proc.shownThroughOffset < monitor.matchedThroughOffset
-          ? monitor.matchedThroughOffset
-          : undefined
-      );
-    }
+    if (monitor.matchesCount !== previousMatches) this.checkpointWatcher(proc);
+  }
+
+  checkpointWatcher(proc: BackgroundProcess): void {
+    const monitor = proc.monitor;
+    if (monitor?.armMetadata.durable == null) return;
+    this.emit(
+      "monitor:progress",
+      monitor.armMetadata,
+      monitor.matchesCount,
+      proc.shownThroughOffset < monitor.matchedThroughOffset
+        ? monitor.matchedThroughOffset
+        : undefined
+    );
   }
 
   private recordMonitorProbeSuccess(
@@ -3297,6 +3301,14 @@ export class BackgroundProcessManager extends EventEmitter<BackgroundProcessMana
       const shownThrough =
         proc.outputBytesRead - Buffer.byteLength(proc.incompleteLineBuffer, "utf8");
       proc.shownThroughOffset = Math.max(proc.shownThroughOffset, shownThrough);
+      const matchEnd = proc.monitor?.matchedThroughOffset;
+      if (
+        matchEnd != null &&
+        shownThroughOffsetBeforeRead < matchEnd &&
+        proc.shownThroughOffset >= matchEnd
+      ) {
+        this.checkpointWatcher(proc);
+      }
     }
 
     log.debug(

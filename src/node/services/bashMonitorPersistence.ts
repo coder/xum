@@ -75,7 +75,13 @@ export class BashMonitorPersistence {
       workspaceId,
       async () => {
         await this.deps.registry().updateDurable(workspaceId, processId, createdAt, (current) => {
-          if (current.stopping || matches <= (current.matches ?? 0)) return;
+          if (current.stopping || matches < (current.matches ?? 0)) return;
+          // An inline read during cooldown can settle this offset. A late retry cannot restore it.
+          if (matches === current.matches) {
+            return pendingOffset == null && current.pendingOffset != null
+              ? { pendingOffset: undefined }
+              : undefined;
+          }
           const capped = current.maxEvents != null && matches >= current.maxEvents;
           return { matches, pendingOffset, ...(capped ? { ended: { maxEvents: true } } : {}) };
         });
