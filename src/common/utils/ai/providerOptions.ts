@@ -822,8 +822,8 @@ function coderBedrockOpenAIWire(
   providersConfig: ProvidersConfigMap | null | undefined
 ): boolean {
   const coderWire =
-    routeProvider === "coder" && modelString.startsWith("coder:")
-      ? resolveCoderWireCanonicalModel(modelString.slice("coder:".length), providersConfig?.coder)
+    routeProvider === "coder"
+      ? resolveOptionsCoderWire(modelString, providersConfig, routeProvider)
       : null;
   return (
     coderWire != null &&

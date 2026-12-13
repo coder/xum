@@ -1,4 +1,5 @@
 import Foundation
+import SwiftUI
 import Testing
 @testable import Xum
 
@@ -40,6 +41,19 @@ struct StepCardsTests {
         let run = [call("bash", .running), call("file_read")]
         #expect(StepCardLayout.of(run) == .card)
         #expect(StepCardLayout.of([poll, call("task_await")]) == .card)
+    }
+
+    /// A running bash call's live output lives in the step detail sheet, not the card row: a
+    /// block opening and closing under a row shifted the whole transcript every step (#8602).
+    @MainActor
+    @Test func aRunningBashRowShowsNoLiveOutputBlock() {
+        func rowHeight(_ tool: ToolCall) -> CGFloat {
+            UIHostingController(rootView: ToolRow(tool: tool))
+                .sizeThatFits(in: CGSize(width: 370, height: CGFloat.infinity)).height
+        }
+        var streaming = call("bash", .running, input: ["script": "echo step"])
+        streaming.liveOutput = "RUNS 1\nPASS 1\nmore output\n"
+        #expect(rowHeight(streaming) == rowHeight(call("bash", .running, input: ["script": "echo step"])))
     }
 
     @Test func detailOpensOnTheTabThatHasContent() {

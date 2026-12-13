@@ -31,7 +31,7 @@ struct ModelPicker: View {
     /// Whether the chat's reasoning mode is Pro: the row marks it.
     var proActive = false
     /// A deliberate thinking tap marks the chat's thinking pick (issue #8502 item 4).
-    var onPickThinking: (() -> Void)? = nil
+    var onPickThinking: ((ThinkingLevel) -> Void)? = nil
 
     @State private var query = ""
     @State private var showAll = false
@@ -227,21 +227,23 @@ struct ThinkingControl: View {
     @Binding var thinking: ThinkingLevel
     /// A deliberate tap (slider or segmented picker) marks the thinking pick even when the level
     /// did not change, as the web's setThinkingLevel does (ThinkingContext.tsx:86-96); the
-    /// automatic clamp a model row applies must not reach this.
-    var onPick: (() -> Void)? = nil
+    /// automatic clamp a model row applies must not reach this. The callback carries the picked
+    /// (already allowed) level, so observers see the new value even though the binding write and
+    /// the callback happen in one call.
+    var onPick: ((ThinkingLevel) -> Void)? = nil
 
     private var allowed: [ThinkingLevel] { ThinkingPolicy.allowedLevels(for: modelId) }
     private var level: ThinkingLevel { ThinkingPolicy.clamp(thinking, for: modelId) }
 
     func pick(_ next: ThinkingLevel) {
-        onPick?()
         if next != level { thinking = next }
+        onPick?(next)
     }
 
     /// The slider's touch ended. SwiftUI's Slider calls its setter only when the value changes,
     /// so a tap on the thumb that leaves it in place reaches only this.
     func sliderEditingChanged(_ editing: Bool) {
-        if !editing { onPick?() }
+        if !editing { onPick?(level) }
     }
 
     var body: some View {

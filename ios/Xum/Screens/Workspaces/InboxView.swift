@@ -176,6 +176,6 @@ struct InboxView: View {
         .accessibilityLabel([title, mark?.label ?? "Unread", detail, time].filter { !$0.isEmpty }.joined(separator: ", "))
         .surfaceListRow(minHeight: 62)
         .workspaceSwipeActions(w, unread: list.isUnread(w.id))
-        .contextMenu { WorkspaceActionItems(workspace: w, surface: .list, unread: list.isUnread(w.id)) }
+        .contextMenu { WorkspaceActionItems(workspace: w, surface: .list, unread: list.isUnread(w.id), runtimeStatus: list.runtimeStatuses[w.id]) }
     }
 }

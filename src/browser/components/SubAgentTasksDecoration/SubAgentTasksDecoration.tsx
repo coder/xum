@@ -4,6 +4,7 @@ import {
   CircleSlash2,
   CircleX,
   Clock3,
+  Hourglass,
   LoaderCircle,
   Radar,
   Workflow,
@@ -68,12 +69,15 @@ const RUN_DISCOVERY_RETRY_MAX_MS = 30_000;
  */
 export interface DescendantActivityHints {
   hasActiveBashMonitor: boolean;
+  /** A bash-only background job of the child's own runs, and its exit will wake the child. */
+  hasArmedExitWake: boolean;
   /** The sidebar's "working" signal (`isWorkspaceSidebarStateWorking`). */
   isLiveActive: boolean;
 }
 
 const NO_ACTIVITY_HINTS: DescendantActivityHints = {
   hasActiveBashMonitor: false,
+  hasArmedExitWake: false,
   isLiveActive: false,
 };
 
@@ -93,8 +97,9 @@ export function encodeDescendantActivity(
     .map((workspaceId) => {
       const state = getSidebarState(workspaceId);
       const monitor = state != null && state.activeBashMonitorCount > 0 ? "m" : "-";
+      const exitWake = state != null && state.activeBashExitWakeCount > 0 ? "w" : "-";
       const live = state != null && isWorkspaceSidebarStateWorking(state) ? "l" : "-";
-      return `${workspaceId}${HINT_FLAGS_SEPARATOR}${monitor}${live}`;
+      return `${workspaceId}${HINT_FLAGS_SEPARATOR}${monitor}${exitWake}${live}`;
     })
     .join(HINT_ENTRY_SEPARATOR);
 }
@@ -108,6 +113,7 @@ export function decodeDescendantActivity(key: string): Map<string, DescendantAct
     const [workspaceId, flags] = entry.split(HINT_FLAGS_SEPARATOR);
     hints.set(workspaceId, {
       hasActiveBashMonitor: flags.startsWith("m"),
+      hasArmedExitWake: flags[1] === "w",
       isLiveActive: flags.endsWith("l"),
     });
   }
@@ -127,7 +133,8 @@ export function isSubAgentActive(
     return true;
   }
   return isWorkspaceDelegatedActivityActive(workspace, {
-    hasActiveBashMonitor: () => hints.hasActiveBashMonitor,
+    // An exit wake will wake the child as an armed monitor would, so it is delegated work too.
+    hasActiveBashMonitor: () => hints.hasActiveBashMonitor || hints.hasArmedExitWake,
     isWorkspaceLiveActive: () => hints.isLiveActive,
   });
 }
@@ -327,6 +334,18 @@ const MONITORING_PRESENTATION: SubAgentStatusPresentation = {
   icon: Radar,
   iconClassName: "text-foreground",
 };
+const RUNNING_PRESENTATION: SubAgentStatusPresentation = {
+  label: "Running",
+  icon: LoaderCircle,
+  iconClassName: "text-success-text animate-spin",
+};
+// No turn in progress, and the exit of a bash-only job of the child's own will wake it: held, or
+// reported after its hold ended. The sidebar's waiting dot uses the same color.
+const WAITING_PRESENTATION: SubAgentStatusPresentation = {
+  label: "Waiting",
+  icon: Hourglass,
+  iconClassName: "text-backgrounded",
+};
 
 function getTaskStatusPresentation(workspace: SubAgentTaskWorkspace): SubAgentStatusPresentation {
   // No execution status (never-reawakened sub-agent) falls through to taskStatus.
@@ -336,11 +355,7 @@ function getTaskStatusPresentation(workspace: SubAgentTaskWorkspace): SubAgentSt
         return { label: "Queued", icon: Clock3, iconClassName: "text-muted" };
       case "starting":
       case "running":
-        return {
-          label: "Running",
-          icon: LoaderCircle,
-          iconClassName: "text-success-text animate-spin",
-        };
+        return RUNNING_PRESENTATION;
       case "completed":
         return COMPLETED_PRESENTATION;
       case "interrupted":
@@ -355,11 +370,7 @@ function getTaskStatusPresentation(workspace: SubAgentTaskWorkspace): SubAgentSt
     case "starting":
       return { label: "Starting", icon: LoaderCircle, iconClassName: "text-warning animate-spin" };
     case "running":
-      return {
-        label: "Running",
-        icon: LoaderCircle,
-        iconClassName: "text-success-text animate-spin",
-      };
+      return RUNNING_PRESENTATION;
     case "awaiting_report":
       return { label: "Finishing", icon: LoaderCircle, iconClassName: "text-warning animate-spin" };
     case "reported":
@@ -373,19 +384,25 @@ function getTaskStatusPresentation(workspace: SubAgentTaskWorkspace): SubAgentSt
 
 /**
  * Task-derived status, except that a settled row (Completed/Inactive) whose monitors
- * are still armed presents as Monitoring so the row agrees with the active count.
- * Running/queued/finishing and interrupted/failed outcomes keep their precedence.
+ * are still armed presents as Monitoring so the row agrees with the active count, and a
+ * settled or Running row with no live turn whose own exit-wake job runs presents as Waiting.
+ * Queued/finishing and interrupted/failed outcomes keep their precedence.
  */
 export function getSubAgentStatusPresentation(
   workspace: SubAgentTaskWorkspace,
   hints: DescendantActivityHints = NO_ACTIVITY_HINTS
 ): SubAgentStatusPresentation {
   const presentation = getTaskStatusPresentation(workspace);
-  if (
-    hints.hasActiveBashMonitor &&
-    (presentation === COMPLETED_PRESENTATION || presentation === INACTIVE_PRESENTATION)
-  ) {
+  const settled = presentation === COMPLETED_PRESENTATION || presentation === INACTIVE_PRESENTATION;
+  if (hints.hasActiveBashMonitor && settled) {
     return MONITORING_PRESENTATION;
+  }
+  if (
+    hints.hasArmedExitWake &&
+    !hints.isLiveActive &&
+    (settled || presentation === RUNNING_PRESENTATION)
+  ) {
+    return WAITING_PRESENTATION;
   }
   return presentation;
 }

@@ -300,6 +300,7 @@ private struct StatusIcon: View {
         case .interrupted: glyph("slash.circle", XumColor.contentSecondary)
         case .failed: glyph("xmark.circle", XumColor.destructive)
         case .monitoring: glyph("dot.radiowaves.left.and.right", XumColor.contentPrimary)
+        case .waiting: glyph("hourglass", XumColor.backgrounded)
         }
     }
 

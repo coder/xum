@@ -205,6 +205,7 @@ let archivePopoverShowErrorMock = mock(
 
 let interruptibleWorkspaceIds = new Set<string>();
 let monitoredWorkspaceIds = new Set<string>();
+let exitWakeWorkspaceIds = new Set<string>();
 let workspaceStoreSubscriptions = new Map<string, () => void>();
 let activeWorkflowRunIdsByWorkspaceId = new Map<string, string[]>();
 
@@ -218,6 +219,7 @@ function setupProjectSidebarDom(projectPath = "/projects/demo-project") {
   });
   interruptibleWorkspaceIds = new Set();
   monitoredWorkspaceIds = new Set();
+  exitWakeWorkspaceIds = new Set();
   workspaceStoreSubscriptions = new Map();
   activeWorkflowRunIdsByWorkspaceId = new Map();
   installProjectSidebarTestDoubles();
@@ -642,6 +644,7 @@ function installProjectSidebarTestDoubles() {
         getWorkspaceSidebarState: (workspaceId: string) => ({
           canInterrupt: interruptibleWorkspaceIds.has(workspaceId),
           activeBashMonitorCount: monitoredWorkspaceIds.has(workspaceId) ? 1 : 0,
+          activeBashExitWakeCount: exitWakeWorkspaceIds.has(workspaceId) ? 1 : 0,
           isStarting: false,
           awaitingUserQuestion: false,
           lastAbortReason: null,
@@ -2050,6 +2053,34 @@ describe("ProjectSidebar multi-project completed-subagent toggles", () => {
     });
     expect(view.queryByTestId(agentItemTestId("child"))).toBeNull();
     expect(view.getByTestId(agentItemTestId("parent")).dataset.delegatedActive).toBe("0");
+  });
+
+  // A bash-only child whose report went out (its hold ended) while its own job runs: the job's
+  // exit wakes it, so it is still delegated work, as with an armed monitor.
+  test("shows a reported child while its own background bash job will wake it", () => {
+    const parentWorkspace = createWorkspace("parent");
+    const childWorkspace = {
+      ...createWorkspace("child", { parentWorkspaceId: "parent", taskStatus: "reported" }),
+      taskExecutionStatus: "completed" as const,
+    };
+    exitWakeWorkspaceIds.add("child");
+    const view = render(
+      <ProjectSidebar
+        collapsed={false}
+        onToggleCollapsed={() => undefined}
+        sortedWorkspacesByProject={
+          new Map([["/projects/demo-project", [parentWorkspace, childWorkspace]]])
+        }
+        workspaceRecency={{}}
+      />
+    );
+    expect(view.getByTestId(agentItemTestId("child"))).toBeTruthy();
+    expect(view.getByTestId(agentItemTestId("parent")).dataset.delegatedActive).toBe("1");
+    act(() => {
+      exitWakeWorkspaceIds.delete("child");
+      workspaceStoreSubscriptions.get("child")?.();
+    });
+    expect(view.queryByTestId(agentItemTestId("child"))).toBeNull();
   });
 
   test("keeps inactive persistent children out of the left sidebar", () => {
