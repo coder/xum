@@ -1854,7 +1854,17 @@ reviews: [JSONValue] = [], model: String, agentId: String, thinking: ThinkingLev
         }
     }
 
-    /// /compact: sent straight to `workspace.sendMessage` (no draft send), as executeCompaction does.
+    /// A thinking change while a turn runs nudges that turn's next step (web
+    /// requestActiveTurnThinkingLevel, best effort): a failure must not surface and must not
+    /// discard the next-send pick, and accepted:false (idle) is fine — the pick still covers it.
+    func requestActiveTurnThinkingLevel(_ level: ThinkingLevel) {
+        Task { [workspaceId, call] in
+            _ = try? await call("workspace/setActiveTurnThinkingLevel",
+                                ["workspaceId": .string(workspaceId), "thinkingLevel": .string(level.rawValue)])
+        }
+    }
+
+    /// /compact: sent straight to `workspace.sendMessage` (no draft send), as executeCompaction does./// /compact: sent straight to `workspace.sendMessage` (no draft send), as executeCompaction does.
     func compact(maxOutputTokens: Int?, model: String?, continueMessage: String?, typed: String,
                  attachments: [DraftAttachment], options base: [String: JSONValue], dispatch: QueuedMessage.DispatchMode = .toolEnd,
                  fromComposer: Bool = true, skillRefs: [InlineSkills.Ref] = [],
