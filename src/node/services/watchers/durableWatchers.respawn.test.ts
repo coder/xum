@@ -24,6 +24,7 @@ import { setAgentSandboxTargets } from "@/node/runtime/sandbox/agentSandboxTarge
 import { getWorkspaceScratchDir } from "@/node/runtime/workspaceScratchDir";
 import { WorkspaceBusyError, WorkspaceUseLeases } from "@/node/services/workspaceUseLeases";
 import { TestTempDir } from "@/node/services/tools/testHelpers";
+import { psGroupMembers } from "@/node/utils/processGroup";
 import type { HostClock } from "@/node/utils/hostClock";
 
 import { DurableWatchers, endWatcherOfRun, WATCHER_MAX_FAILURES } from "./durableWatchers";
@@ -245,15 +246,6 @@ async function until<T>(read: () => T | Promise<T>, done: (value: T) => boolean)
   throw new Error("timed out");
 }
 
-function isAlive(pid: number): boolean {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
 const durableRows = async () => (await registry.listAll(WS)).filter((row) => row.durable != null);
 
 async function onlyRun(manager: BackgroundProcessManager, previous?: string) {
@@ -441,7 +433,7 @@ describe("durable watcher runs", () => {
 
     const second = startXum();
     expect(await second.watchers.stop(WS, "ci")).toBe(true);
-    expect(isAlive(proc!.pid)).toBe(false);
+    expect(await psGroupMembers(proc!.pid)).toEqual([]);
     await second.watchers.reconcile(WS);
     expect(await durableRows()).toEqual([]);
   });
@@ -470,7 +462,7 @@ describe("durable watcher runs", () => {
     await second.watchers.reconcile(WS);
 
     const { proc } = await onlyRun(second.manager, orphan!.id);
-    expect(() => process.kill(orphan!.pid, 0)).toThrow();
+    expect(await psGroupMembers(orphan!.pid)).toEqual([]);
     expect(proc?.status).toBe("running");
   });
 
@@ -517,7 +509,7 @@ describe("durable watcher runs", () => {
     expect((await manager.getProcess(proc!.id))?.status).toBe("running");
 
     await manager.cleanup(WS, { failClosedAfterDrainTimeout: true });
-    expect(isAlive(proc!.pid)).toBe(false);
+    expect(await psGroupMembers(proc!.pid)).toEqual([]);
   });
 
   test("a run due after its backoff starts at its due time, not at the next 30 s tick", async () => {
@@ -615,6 +607,8 @@ describe("durable watcher runs", () => {
     await drained(manager, row.processId);
     await watchers.reconcile(WS);
     expect((await durableRows())[0].durable?.failures).toBe(1);
+    expect(await watchers.stop(WS, "ci")).toBe(true);
+    expect(await durableRows()).toEqual([]);
   }, 15_000);
 
   test("a malformed saved nextRunAt counts as due: the run starts, and no timer gets NaN", async () => {
@@ -787,10 +781,7 @@ describe("durable watcher runs", () => {
     await second.watchers.reconcile(WS);
 
     expect(await durableRows()).toEqual([]);
-    await until(
-      () => Promise.resolve(isAlive(orphan!.pid)),
-      (alive) => !alive
-    );
+    expect(await psGroupMembers(orphan!.pid)).toEqual([]);
     expect(await second.manager.list(WS)).toEqual([]);
   });
 
@@ -940,7 +931,7 @@ describe("durable watcher runs", () => {
       expect(transcript.map((r) => r.wakeUpdatedAt)).toEqual([`${row.createdAt}:5`]);
       if (!accepted) expect(wakes[0].prompt).not.toContain("task_await");
       expect(await durableRows()).toEqual([]);
-      expect(isAlive(proc!.pid)).toBe(false);
+      expect(await psGroupMembers(proc!.pid)).toEqual([]);
       expect(await second.manager.list(WS)).toEqual([]);
       await second.matches.dispose(WS);
     }
