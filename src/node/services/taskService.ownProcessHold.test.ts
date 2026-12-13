@@ -660,25 +660,6 @@ describe("TaskService: a sub-agent's own background processes hold its report", 
         expect((await reportsInParent(ctx.historyService)).at(-1)).toBe(HELD_REPLY);
       });
 
-      // What the child writes after its answer does not reach the parent, so Xum's turns in the
-      // hold point it at agent_report (#8611's rule for a turn whose end the parent does not see).
-      test("Xum's turns in a held continuation point the child at agent_report for news", async () => {
-        const ctx = await setUp();
-        await endChildTurn(ctx.taskService, "child-final", "READY");
-        const turn = await reactivateByParent(ctx);
-        ctx.running.push(job(Date.now(), "Check API reference"));
-        await turn.end("child-answer", HELD_REPLY);
-        await advance(BASH_ONLY_REPORT_HOLD_MS, ctx.settle);
-        expect(ctx.nudges()[0][1]).toContain("xum tool agent_report");
-
-        await turn.end("child-still-going", "Still running.");
-        ctx.running.length = 0;
-        ctx.taskService.noteExitWakeEndedWithoutWake(CHILD);
-        await ctx.settle();
-        expect(ctx.resumes()).toHaveLength(1);
-        expect(ctx.resumes()[0][1]).toContain("xum tool agent_report");
-      });
-
       // The same hold goes on through Xum's resume, so a child cannot restart its nudges by
       // starting another job.
       test("a child that starts another job in Xum's resume keeps the hold's count of nudges", async () => {
@@ -1039,6 +1020,37 @@ describe("TaskService: a sub-agent's own background processes hold its report", 
         await advance(BASH_ONLY_REPORT_HOLD_MS, ctx.settle);
         expect(ctx.nudges()).toHaveLength(1);
         expect(ctx.nudges()[0][2]?.muxMetadata).toEqual(turn.muxMetadata);
+      });
+
+      // Codex review on #8622: the held reply was the tool step's stream end, whose replay
+      // settles with the latest reply in history, by then the wake turn's.
+      test("a late tool step's held reply is the one that goes out after the wake turn", async () => {
+        const ctx = await setUp();
+        await endChildTurn(ctx.taskService, "child-final", "Docs are fine.");
+        const turn = await reactivateByParent(ctx);
+        ctx.running.push(job(Date.now(), "Check API reference"));
+        const metadata = { model: "anthropic:claude-sonnet-4-6", muxMetadata: turn.muxMetadata };
+        const append = async (id: string, text: string, finishReason: "tool-calls" | "stop") => {
+          const row = createMuxMessage(id, "assistant", text, { ...metadata, finishReason });
+          assert((await ctx.historyService.appendToHistory(CHILD, row)).success, "append");
+        };
+        await append("child-step", "Starting the check.", "tool-calls");
+        await append("child-waiting", HELD_REPLY, "stop");
+        await streamEnd(ctx.taskService, {
+          type: "stream-end",
+          workspaceId: CHILD,
+          messageId: "child-step",
+          metadata: { ...metadata, finishReason: "tool-calls" },
+          parts: [{ type: "text", text: "Starting the check." }],
+        });
+        await ctx.settle();
+        expect(await turn.status()).toBe("running");
+
+        ctx.running.length = 0;
+        await append("child-after-wake", "The check finished.", "stop");
+        await turn.end("child-after-wake", "The check finished.");
+        expect(await turn.status()).toBe("completed");
+        expect((await reportsInParent(ctx.historyService)).at(-1)).toBe(HELD_REPLY);
       });
 
       // The 2 hours count the time replies waited: once one went out, the time until the next

@@ -21332,8 +21332,8 @@ export class TaskService implements AgentTaskIntegration {
     let step = "settle" as HeldTurnStep;
     if (
       await manager.finalizeWorkspaceTurnFromStreamEnd(event, ctx.queueCutSnapshot, {
-        holdSettlement: (turn, status) => {
-          step = this.holdWorkspaceTurnForOwnProcesses(ctx, turn, status);
+        holdSettlement: (turn, status, settledBy) => {
+          step = this.holdWorkspaceTurnForOwnProcesses(ctx, turn, status, settledBy);
           return step !== "settle";
         },
         beforeCompletion: () => this.retireExitWakesNote(ctx.workspaceId),
@@ -21596,12 +21596,15 @@ export class TaskService implements AgentTaskIntegration {
    * turn, Xum's own (heldReplySendOptions) and the jobs' wakes (heldWorkspaceTurnCorrelation), so
    * the end of one decides again. Those turns keep the held reply (renewedHold): once no job
    * runs, the end of one sends it ("send"), also when that turn failed. A turn that fails with no
-   * reply held settles the turn ("settle").
+   * reply held settles the turn ("settle"). The reply held is `settledBy`, the stream end the turn
+   * would settle with: for a tool step handled after its final reply landed, that reply, which a
+   * replay of the tool step would no longer find once a later turn's reply follows it.
    */
   private holdWorkspaceTurnForOwnProcesses(
     ctx: ChildStreamEndContext,
     correlation: Extract<MuxMessageMetadata, { type: "workspace-turn-task" }>,
-    status: "completed" | "error"
+    status: "completed" | "error",
+    settledBy: StreamEndEvent
   ): HeldTurnStep {
     const { workspaceId, ownProcessHoldRenewal } = ctx;
     const running = this.workspaceService.listRunningExitWakeProcesses(workspaceId);
@@ -21612,7 +21615,7 @@ export class TaskService implements AgentTaskIntegration {
     }
     if (status !== "completed" || running.length === 0) return "settle";
     this.armOwnProcessHold(workspaceId, running, {
-      held: { kind: "workspace-turn", turn: ctx, correlation },
+      held: { kind: "workspace-turn", turn: { ...ctx, event: settledBy }, correlation },
       nudgesSent: 0,
     });
     return "hold";

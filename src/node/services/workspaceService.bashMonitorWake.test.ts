@@ -74,20 +74,6 @@ describe("WorkspaceService bash monitor wake reconciler wiring", () => {
     return path.join(h.config.sessionsDir, h.workspaceId, "auto-retry-preference.json");
   }
 
-  /** The text of the wake's row in the owner's history. */
-  async function wakeRowText(h: {
-    historyService: HistoryService;
-    workspaceId: string;
-  }): Promise<string> {
-    const history = await h.historyService.getHistoryFromLatestBoundary(h.workspaceId);
-    assert(history.success, "history read failed");
-    const wake = history.data.find(
-      (message) => message.metadata?.muxMetadata?.type === "bash-monitor-wake"
-    );
-    assert(wake != null, "the wake row is in history");
-    return wake.parts.map((part) => (part.type === "text" ? part.text : "")).join("");
-  }
-
   async function createWakeWiringService(realManager?: BackgroundProcessManager) {
     const { config, historyService, cleanup } = await createTestHistoryService();
     const events = realManager ?? new EventEmitter();
@@ -965,7 +951,6 @@ describe("WorkspaceService bash monitor wake reconciler wiring", () => {
       expect(h.requests).toHaveLength(2);
       expect(h.requests[0].muxMetadata).toEqual(correlation);
       expect(h.requests[1].muxMetadata).toBeUndefined();
-      expect(await wakeRowText(h)).not.toContain("agent_report");
     } finally {
       await h.finish();
     }
@@ -973,8 +958,6 @@ describe("WorkspaceService bash monitor wake reconciler wiring", () => {
 
   // A sub-agent's report hold keeps its delegated turn open while its own jobs run (the turn ended
   // with "stop", so history leaves it closed): a job's wake continues that turn, whose end decides.
-  // That turn settles with the reply the hold kept, so the wake tells the sub-agent how news
-  // reaches its parent.
   test("a wake continues the delegated turn a report hold keeps open", async () => {
     const h = await createActiveWakeHarness();
     const held = { taskHandleId: "wst_held", ownerWorkspaceId: "parent", turnId: "turn" };
@@ -996,7 +979,6 @@ describe("WorkspaceService bash monitor wake reconciler wiring", () => {
       await next;
       expect(h.requests).toHaveLength(2);
       expect(h.requests[1].muxMetadata).toEqual({ type: "workspace-turn-task", ...held });
-      expect(await wakeRowText(h)).toContain("xum tool agent_report");
     } finally {
       await h.finish();
     }

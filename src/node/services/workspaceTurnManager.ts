@@ -500,7 +500,9 @@ export interface WorkspaceTurnStreamEndOptions {
    */
   readonly holdSettlement?: (
     turn: WorkspaceTurnMuxMetadata,
-    status: "completed" | "error"
+    status: "completed" | "error",
+    /** The stream end it would settle with: a tool step's final reply when history has it. */
+    settledBy: StreamEndEvent
   ) => boolean;
   /**
    * Runs as the stream end completes the turn, before the settlement: what it returns is appended
@@ -5989,12 +5991,12 @@ export class WorkspaceTurnManager {
   private holdsSettlement(
     next: WorkspaceTurnTaskHandleRecord,
     turn: WorkspaceTurnTaskCorrelation,
+    event: StreamEndEvent,
     options: WorkspaceTurnStreamEndOptions
   ): boolean {
     if (next.status !== "completed" && next.status !== "error") return false;
-    if (options.holdSettlement?.({ type: "workspace-turn-task", ...turn }, next.status) === true) {
-      return true;
-    }
+    const correlation = { type: "workspace-turn-task" as const, ...turn };
+    if (options.holdSettlement?.(correlation, next.status, event) === true) return true;
     if (next.status === "completed") this.appendCompletionNote(next, options);
     return false;
   }
@@ -6139,7 +6141,7 @@ export class WorkspaceTurnManager {
     const next = this.buildTerminalWorkspaceTurnRecordFromEvent(record, event, {
       supersedeEvidence,
     });
-    if (this.holdsSettlement(next, metadata, options)) {
+    if (this.holdsSettlement(next, metadata, event, options)) {
       return true;
     }
     const disposableOwnershipTransferred = await this.transferDisposableWorkspaceAtStreamEnd(
