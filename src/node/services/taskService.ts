@@ -89,6 +89,7 @@ import type { SendMessageOptions } from "@/common/orpc/types";
 import {
   AGENT_PEER_MESSAGE_DEDUPE_PREFIX,
   AGENT_REPORT_LATE_DEDUPE_PREFIX,
+  AGENT_REPORT_LATE_REPLACED_REASON,
   AGENT_REPORT_PROGRESS_SUPERSEDED_REASON,
   INSTANCE_DISCOVERY_DEFAULT_LIMIT,
   INSTANCE_DISCOVERY_MAX_LIMIT,
@@ -16375,6 +16376,7 @@ export class TaskService implements AgentTaskIntegration {
       // A parent waiting in a blocking `xum tool` call (bash-only) gets it the same way: the call
       // prints only the final report.
       const { queueDedupeKey, superseded } = this.agentReportProgressQueueing(
+        parentWorkspaceId,
         childWorkspaceId,
         toolCallId,
         activeExecution
@@ -16407,25 +16409,45 @@ export class TaskService implements AgentTaskIntegration {
     });
   }
 
+  /** Removes a child's late updates still in its parent's queue: a newer one replaces them. */
+  private dropQueuedLateReports(parentWorkspaceId: string, childLatePrefix: string): void {
+    const removal = this.workspaceService.removeQueuedMessagesByDedupeKeyPrefix(
+      parentWorkspaceId,
+      childLatePrefix,
+      { cancelReason: AGENT_REPORT_LATE_REPLACED_REASON, skipCancelCallbacks: true }
+    );
+    if (!removal.success) {
+      log.warn("Failed to replace a queued late sub-agent update", {
+        parentWorkspaceId,
+        prefix: childLatePrefix,
+        error: removal.error,
+      });
+    }
+  }
+
   /**
    * How an agent_report update waits in its parent's queue: its dedupe key, and the probe that
-   * refuses it once the child's run is over. Synchronous reads only: admission probes run inside
-   * the session's turn gates.
+   * refuses it once the child's run is over. The probe makes synchronous reads only: admission
+   * probes run inside the session's turn gates.
    */
   private agentReportProgressQueueing(
+    parentWorkspaceId: string,
     childWorkspaceId: string,
     toolCallId: string,
     activeExecution: WorkspaceTurnTaskHandleRecord | null
   ): { queueDedupeKey: string; superseded: () => boolean } {
     // A silent late turn's updates are all its parent ever hears of it (silentLateTurnNote), so
     // the turn's end supersedes none of them: they keep their own key, which no settlement
-    // removes from the parent's queue.
+    // removes from the parent's queue. So that a child that keeps reporting cannot pile up
+    // parent turns, the newest replaces the one still queued: one waits per child at most.
     if (
       activeExecution != null &&
       this.getWorkspaceTurnManager().isSilentLateWorkspaceTurn(activeExecution.handleId)
     ) {
+      const childLatePrefix = `${AGENT_REPORT_LATE_DEDUPE_PREFIX}${childWorkspaceId}:`;
+      this.dropQueuedLateReports(parentWorkspaceId, childLatePrefix);
       return {
-        queueDedupeKey: `${AGENT_REPORT_LATE_DEDUPE_PREFIX}${childWorkspaceId}:${toolCallId}`,
+        queueDedupeKey: `${childLatePrefix}${toolCallId}`,
         superseded: () =>
           findWorkspaceEntry(this.config.loadConfigOrDefault(), childWorkspaceId) == null,
       };
