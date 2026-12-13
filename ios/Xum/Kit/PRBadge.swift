@@ -104,7 +104,9 @@ nonisolated enum PRBadge {
             if let status = item["status"]?.string, status != "COMPLETED" {
                 rollup.pending = true
             }
-            guard let conclusion = item["conclusion"] else {
+            // A null conclusion is a pending check, exactly like a missing one
+            // (the web's `conclusion == null`).
+            guard let conclusion = item["conclusion"], !conclusion.isNull else {
                 rollup.pending = true
                 continue
             }
@@ -129,10 +131,11 @@ nonisolated enum PRBadge {
         return PRBadgeStatus.MergeQueue(state: entry["state"]?.string ?? "QUEUED", position: position)
     }
 
-    /// parseStackViewOutput.
+    /// parseStackViewOutput. The web only answers no_stack on the literal `no_stack === true`;
+    /// anything else (missing, null, false) parses as a stack, gated by trunk/branches.
     static func parseStackView(_ output: String) -> PRStackInfo? {
         guard let json = JSONValue.parse(Data(output.utf8)),
-              json["no_stack"] == nil, json["no_stack"]?.bool != true,
+              json["no_stack"]?.bool != true,
               let trunk = json["trunk"]?.string,
               let rawBranches = json["branches"]?.array, rawBranches.count >= 2 else { return nil }
         var branches: [PRStackBranch] = []
@@ -502,7 +505,13 @@ final class PRBadgeStore {
             return nil
         }
         let map = r["data"]?.object ?? r.object ?? [:]
-        if let status = map[workspaceId]?.string { runtimeStatus = status }
+        if let status = map[workspaceId]?.string {
+            runtimeStatus = status
+        } else if map[workspaceId] != nil {
+            // A null answer for this workspace (the web's `?? "unknown"`) is not-running:
+            // a stale "running" must not re-open the gate.
+            runtimeStatus = nil
+        }
         return runtimeStatus
     }
 

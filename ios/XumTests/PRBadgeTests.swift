@@ -103,6 +103,28 @@ struct PRBadgeDetectionTests {
         #expect(!rollup.failed)
     }
 
+    @Test func aNullConclusionAloneIsAPendingCheck() {
+        // One completed check whose conclusion is null: the web's `conclusion == null` counts
+        // it pending (many check APIs leave the conclusion null while a check runs).
+        let rollup = PRBadge.summarizeCheckRollup([["status": "COMPLETED", "conclusion": .null]])
+        #expect(rollup.pending)
+        #expect(!rollup.failed)
+    }
+
+    @Test func aNullNoStackMarkerIsNotANoStackAnswer() {
+        // The web answers no_stack only on the literal `no_stack === true`; a null marker with
+        // a valid body still parses as a stack.
+        let stack = PRBadge.parseStackView(#"""
+        {"no_stack":null,"trunk":"main","branches":[
+          {"name":"mike/a","isCurrent":true,"isMerged":false,"isQueued":false,"needsRebase":false,
+           "pr":{"number":8500,"state":"OPEN"}},
+          {"name":"mike/b","isCurrent":false,"isMerged":false,"isQueued":false,"needsRebase":false,
+           "pr":{"number":8501,"state":"OPEN"}}]}
+        """#)
+        #expect(stack?.trunk == "main")
+        #expect(stack?.branches.count == 2)
+    }
+
     @Test func mergeQueueParsingKeepsTheWebRules() {
         let ok = PRBadge.parseMergeQueue(
             #"{"data":{"repository":{"pullRequest":{"mergeQueueEntry":{"state":"AWAITING_CHECKS","position":2}}}}}"#
@@ -723,6 +745,34 @@ struct PRBadgeStoreTests {
         #expect(calls.runtimeProbes == 3)
         #expect(calls.scripts.count == 5)
         #expect(s.pr?.number == 8605)
+    }
+
+    @Test func aNullRuntimeStatusClearsARunningGate() async {
+        var t = Date(timeIntervalSince1970: 0)
+        let calls = Calls()
+        calls.runtimeStatus = "running"
+        calls.answers = [prJSON, queueJSON, #"{"no_stack":true}"#]
+        let s = store(calls) { t }
+        s.runtimeKind = .devcontainer
+
+        await s.refresh()
+        #expect(calls.scripts.count == 3)
+
+        // The route answers null for this workspace while the PR TTL has expired: a null entry
+        // (the web's `?? "unknown"`) is not-running, and the cached stale "running" must not
+        // authorize the probes.
+        t = t.addingTimeInterval(6)
+        calls.runtimeStatus = nil
+        calls.answers = [prJSON, queueJSON]
+        await s.refresh()
+        #expect(calls.runtimeProbes == 2)
+        #expect(calls.scripts.count == 3)
+
+        // A real answer re-opens the gate.
+        calls.runtimeStatus = "running"
+        await s.refresh()
+        #expect(calls.runtimeProbes == 3)
+        #expect(calls.scripts.count == 5)
     }
 }
 
