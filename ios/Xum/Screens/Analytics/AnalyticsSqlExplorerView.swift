@@ -436,6 +436,8 @@ struct AnalyticsRawResultView: View {
                     }
                 }
                 .chartForegroundStyleScale(domain: yNames, range: AnalyticsView.palette)
+                // foregroundStyle(by:) renders a default legend that would duplicate the custom one.
+                .chartLegend(.hidden)
                 .frame(height: 260)
                 legend(yNames)
             case .table:

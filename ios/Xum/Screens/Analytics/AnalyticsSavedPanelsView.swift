@@ -12,9 +12,14 @@ struct AnalyticsSavedPanelView: View {
     @State private var confirmingDelete = false
     @Environment(\.dismiss) private var dismiss
 
-    /// The panel's effective chart: the persisted override, else the result's inferred one.
+    /// The panel's effective chart: the persisted override, else the loaded result's inferred one
+    /// (SavedQueryPanel.tsx: explicitChartType ?? inferredChartType).
     private var effectiveChartType: AnalyticsChartType {
-        AnalyticsChartHeuristics.normalizeChartType(query.chartType) ?? .table
+        if let explicit = AnalyticsChartHeuristics.normalizeChartType(query.chartType) { return explicit }
+        if case .loaded(let result) = store.panelResults[query.id] {
+            return AnalyticsChartHeuristics.inferChartType(result.columns, result.rows)
+        }
+        return .table
     }
 
     var body: some View {
@@ -69,8 +74,10 @@ struct AnalyticsSavedPanelView: View {
                 NavigationLink {
                     AnalyticsSavedQueryEditView(store: store, query: query)
                 } label: { Image(systemName: "chevron.left.forwardslash.chevron.right") }
+                    .accessibilityLabel("Edit SQL")
                 Button(role: .destructive) { confirmingDelete = true } label: { Image(systemName: "trash") }
                     .foregroundStyle(XumColor.destructive)
+                    .accessibilityLabel("Delete panel \(query.label)")
             }
         }
     }
@@ -88,6 +95,7 @@ struct AnalyticsSavedPanelView: View {
                 Label(effectiveChartType.label, systemImage: "chart.bar.doc.horizontal")
                     .textStyle(.label)
             }
+            .accessibilityLabel("Chart type \(effectiveChartType.label) for \(query.label)")
             Spacer()
             if case .loaded(let result) = store.panelResults[query.id] {
                 Text(AnalyticsRawResultView.rowLine(result))
