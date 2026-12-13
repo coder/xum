@@ -146,10 +146,14 @@ import { sideChatCapabilityGrants, withSideChatInstructions } from "./sideChat";
 import type { EvaluationService } from "./evaluation/evaluationService";
 import type { InstructionSources } from "@/common/types/instructions";
 import {
+  COMMON_XUM_TOOLS,
+  commonXumToolsOf,
   extractToolInstructionsFromSources,
   formatMcpContextSection,
   removeStatusPageAgentGuidance,
+  type CommonXumTool,
 } from "./systemMessage";
+import { bridgedToolNames } from "./xumToolBridge/bridgedTools";
 import { createAssistantMessageId } from "./utils/messageIds";
 import { createErrorEvent, formatSendMessageError } from "./utils/sendMessageError";
 
@@ -1044,23 +1048,27 @@ type PreparedTurnRequestOutcome =
   | { type: "prepared"; request: PreparedTurnRequest };
 
 /**
- * Toolset facts the system prompt describes (hot memories, the status page guidance). Tool
- * policy may strip a tool after the provisional prompt was built; a different toolset forces a
- * rebuild so the prompt never advertises an absent tool.
+ * Toolset facts the system prompt describes (hot memories, the status page guidance, the common
+ * `xum tool` commands). Tool policy may strip a tool after the provisional prompt was built; a
+ * different toolset forces a rebuild so the prompt never advertises an absent tool.
  */
 interface SystemPromptToolset {
   memoryToolAvailable: boolean;
   statusUpdateToolAvailable: boolean;
+  /** Bash-only: the common tools the bridge serves; flat turns show no `xum tool` command. */
+  commonXumTools: readonly CommonXumTool[];
 }
 
 /**
  * `activeToolPolicy` matters because the advertised union keeps a tool the active agent or the
  * caller denies as a refusal stub (#5253): presence alone does not mean the turn may call it.
- * Memory is never stubbed (toolAssembly canRefuseAtExecution), so its presence is enough.
+ * Memory is never stubbed (toolAssembly canRefuseAtExecution), so its presence is enough. The
+ * common commands follow what `xum tool list` shows, which leaves the stubs out.
  */
 function systemPromptToolsetOf(
   tools: Record<string, Tool>,
-  activeToolPolicy: ToolPolicy | undefined
+  activeToolPolicy: ToolPolicy | undefined,
+  bridged: Readonly<Record<string, Tool>> | undefined
 ): SystemPromptToolset {
   return {
     memoryToolAvailable: tools.memory !== undefined,
@@ -1068,7 +1076,23 @@ function systemPromptToolsetOf(
       tools.status_update !== undefined,
       activeToolPolicy
     ),
+    commonXumTools: bridged === undefined ? [] : commonXumToolsOf(bridgedToolNames(bridged)),
   };
+}
+
+/**
+ * The common tools a bash-only bridge will serve, before the toolset exists: those that register
+ * (memory with its experiment) and that the agent's policy allows, as systemPromptToolsetOf
+ * finds them after policy. A wrong guess costs only the post-policy rebuild.
+ */
+function expectedCommonXumTools(
+  toolMode: ToolMode,
+  activeToolPolicy: ToolPolicy | undefined,
+  memoryToolEligible: boolean
+): readonly CommonXumTool[] {
+  if (toolMode !== "bashOnly") return [];
+  const registered = COMMON_XUM_TOOLS.filter((name) => name !== "memory" || memoryToolEligible);
+  return commonXumToolsOf(applyToolPolicyToNames(registered, activeToolPolicy));
 }
 
 /** Whether a registered status_update survives the active tool policy (see above). */
@@ -1097,7 +1121,8 @@ function discardStatusUpdatesWithoutMode(
 function sameSystemPromptToolset(a: SystemPromptToolset, b: SystemPromptToolset): boolean {
   return (
     a.memoryToolAvailable === b.memoryToolAvailable &&
-    a.statusUpdateToolAvailable === b.statusUpdateToolAvailable
+    a.statusUpdateToolAvailable === b.statusUpdateToolAvailable &&
+    a.commonXumTools.join() === b.commonXumTools.join()
   );
 }
 
@@ -2935,6 +2960,7 @@ export class TurnRequestBuilder {
         agentInterfaceView: agentInterfaceViewActive,
         statusPageAgent: toolset.statusUpdateToolAvailable,
         toolMode: promptToolMode,
+        commonXumTools: toolset.commonXumTools,
       });
 
     // Build provisional agent context before tool policy finalizes the toolset.
@@ -2943,6 +2969,7 @@ export class TurnRequestBuilder {
     const prePolicyToolset: SystemPromptToolset = {
       memoryToolAvailable: memoryToolEligible,
       statusUpdateToolAvailable: statusPageAgentActive,
+      commonXumTools: expectedCommonXumTools(toolMode, effectiveToolPolicy, memoryToolEligible),
     };
     const prePolicyStreamSystemContext = await buildStreamSystemContextForToolset(prePolicyToolset);
     recordStartupPhaseTiming("buildStreamSystemContextMs", buildStreamSystemContextStartedAt);
@@ -3710,7 +3737,11 @@ export class TurnRequestBuilder {
           }
         }
 
-        const attemptToolset = systemPromptToolsetOf(callableTools(), effectiveToolPolicy);
+        const attemptToolset = systemPromptToolsetOf(
+          callableTools(),
+          effectiveToolPolicy,
+          bridgeTools
+        );
         const canReuseSystemContext =
           options.reusePrePolicySystemContext &&
           sameSystemPromptToolset(attemptToolset, prePolicyToolset);
