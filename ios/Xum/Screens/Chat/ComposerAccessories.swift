@@ -69,6 +69,8 @@ extension View {
 struct ComposerAttachmentStrip: View {
     let attachments: [DraftAttachment]
     var processing: Int
+    /// False while a send has taken the content: the chips stay, their remove does not.
+    var removable = true
     var onRemove: (String) -> Void
 
     var body: some View {
@@ -102,6 +104,8 @@ struct ComposerAttachmentStrip: View {
                                 .contentShape(Rectangle().inset(by: -8))
                         }
                         .buttonStyle(.plain)
+                        .disabled(!removable)
+                        .opacity(removable ? 1 : 0.4)
                         .accessibilityLabel("Remove \(a.filename ?? "attachment")")
                     }
                 }

@@ -258,7 +258,11 @@ actor DemoServer {
         let exists = state.creationDrafts[id] != nil
         let creates = !exists
         if creates {
-            for key in ["projectPath", "createdAt", "manualName", "ai", "intent", "auto", "execution"] {
+            // The schema's projectPath is z.string().min(1): a create without one is refused.
+            guard let pp = body?["projectPath"]?.string, !pp.isEmpty else {
+                return .error(status: 400, code: "BAD_REQUEST", message: "Creation draft refused: projectPath is missing")
+            }
+            for key in ["createdAt", "manualName", "ai", "intent", "auto", "execution"] {
                 guard body?[key] != nil else { return .error(status: 400, code: "BAD_REQUEST", message: "Creation draft refused: \(key) is missing") }
             }
         }

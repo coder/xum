@@ -272,6 +272,15 @@ extension DemoServerTests {
         } catch let error as APIError {
             guard case .http(400, _) = error else { Issue.record("\(error)"); return }
         }
+        // So is one whose projectPath is empty (the schema's z.string().min(1)).
+        do {
+            _ = try await client.call("drafts/updateCreation", ["scope": ["kind": "creation", "draftId": "ios-fresh"], "projectPath": "",
+                                                                "createdAt": .number(1_000), "manualName": "", "ai": .object([:]),
+                                                                "intent": .object([:]), "auto": .object([:]), "execution": .null])
+            Issue.record("an empty projectPath answered")
+        } catch let error as APIError {
+            guard case .http(400, _) = error else { Issue.record("\(error)"); return }
+        }
         // A first delete removes whatever the record holds; a conditioned retry that no longer
         // matches is a no-op success, so another client's newer draft survives.
         _ = try await client.call("drafts/deleteCreation", ["scope": scope])

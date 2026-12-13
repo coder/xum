@@ -25,6 +25,14 @@ final class CreationDraftStore {
     /// record once it arrives (the web's hydration barrier); nothing is written before it, since
     /// the write would replace a draft another client already holds.
     private(set) var loaded = false
+    /// The load failed (a network blip, or a server without the route): the draft is an
+    /// enhancement, so nothing is written or deleted and Send goes ahead from the composer's
+    /// in-memory text. A later load retries.
+    private(set) var loadFailed = false
+    /// A delete is removing the record (the create succeeded): a load a reopened sheet makes
+    /// meanwhile starts empty instead of hydrating what is being removed, and edits hold back
+    /// until the delete settles, so they cannot race its retries.
+    private var deleting = false
     /// Nil while the store is clean; otherwise what the last save refused or lost with.
     private(set) var saveError: String?
 
@@ -60,10 +68,19 @@ final class CreationDraftStore {
 
     // MARK: - Load
 
-    /// Reads the stored record, null when the backend has none yet. A load failure leaves the
-    /// store unloaded: edits are kept but not written, and Send refuses them.
+    /// Reads the stored record, null when the backend has none yet. A failure marks the store
+    /// `loadFailed`: edits are kept but never written, and Send goes ahead without the draft.
     func load() async {
-        guard let v = try? await call("drafts/getCreation", ["scope": scope]) else { return }
+        if deleting {
+            // The create succeeded and the record is going: the reopened sheet starts empty,
+            // and its edits make a fresh record once the delete settles.
+            loaded = true
+            return
+        }
+        let v: JSONValue
+        do { v = try await call("drafts/getCreation", ["scope": scope]) }
+        catch { loadFailed = true; return }
+        loadFailed = false
         let record = v["data"] ?? v
         guard record != .null, record["id"]?.string == draftId else { loaded = true; return }
         let remote = record["text"]?.string ?? ""
@@ -162,28 +179,44 @@ final class CreationDraftStore {
         writing = Task { [weak self] in await self?.runWrite() }
     }
 
-    /// Saves every local change now and waits until they are confirmed. Throws when the draft
-    /// never loaded or a save was refused, so Send keeps the draft instead of creating from an
-    /// unsaved one.
+    /// Saves every local change now and waits until they are confirmed. Throws when a save was
+    /// refused, so Send keeps the draft instead of creating from an unsaved one. A load that
+    /// failed saves nothing and returns (the draft is an enhancement), and so does a create
+    /// with no project yet: the send needs a project anyway, so there is nothing to protect.
     func flush() async throws {
+        if loadFailed { return }
         guard loaded else { throw APIError.rejected("The draft could not be loaded") }
-        repeat {
+        // A delete in flight or a create holding back for its project: the composer's own
+        // content is what the send carries, so there is nothing to wait for.
+        while pendingSave != nil, saveError == nil, !waitingForProject, !deleting {
             startWrite()
             while let w = writing {
                 _ = await w.value
                 if writing == w { writing = nil }
             }
-        } while pendingSave != nil && saveError == nil
+        }
         if let saveError { throw APIError.rejected(saveError) }
+    }
+
+    /// Whether a create is holding its fields back until the sheet's project lands (the schema's
+    /// projectPath requires one): nothing is written, so there is nothing to wait for.
+    private var waitingForProject: Bool {
+        pendingSave != nil && !persisted && !maybeSaved && (projectPath ?? "").isEmpty
     }
 
     /// A blank draft that is not stored has nothing to save; a stored one saves its cleared
     /// content, so the desktop row does not keep the text after the composer emptied.
     private func fieldsToSave() -> [String: JSONValue]? {
-        guard var fields = pendingSave, loaded else { return nil }
+        // A delete in flight holds the edits back: a write now would race its conditioned
+        // retries and could lose the record they are about to rebuild.
+        guard var fields = pendingSave, loaded, !loadFailed, !deleting else { return nil }
         pendingSave = nil
         guard persisted || maybeSaved || hasContent else { return nil }
         if !persisted && !maybeSaved {
+            // A create with no project yet holds its fields back: the schema's projectPath
+            // requires one, and the sheet adopts its auto-selection once the load answers.
+            // setProjectPath schedules the save that writes them.
+            guard !(projectPath ?? "").isEmpty else { pendingSave = fields; return nil }
             // Create: every field but the id (the schema's required ones included).
             fields = [
                 "projectPath": .string(projectPath ?? ""), "subProjectPath": subProjectPath.map { .string($0) } ?? .null,
@@ -224,7 +257,9 @@ final class CreationDraftStore {
         writing = nil
         // An edit whose debounce fired while the last write ran finds startWrite a no-op here;
         // it is due after all (an edit may also correct a refusal, which cleared saveError).
-        if pendingSave != nil && saveError == nil { startWrite() }
+        // A create holding back for its project restarts only through setProjectPath's schedule,
+        // and a delete in flight holds every edit until it settles.
+        if pendingSave != nil, saveError == nil, !waitingForProject, !deleting { startWrite() }
     }
 
     /// The backend refuses every creation draft save with a bad request (`CreationDraftRejectedError`).
@@ -239,6 +274,8 @@ final class CreationDraftStore {
     /// whatever the record holds; a retry conditions on the record this store last knew, so it
     /// cannot remove what another client saved after the first try failed.
     func delete() async {
+        deleting = true
+        defer { deleting = false }
         saveTask?.cancel()
         saveTask = nil
         pendingSave = nil
@@ -247,11 +284,18 @@ final class CreationDraftStore {
         projectPath = nil
         subProjectPath = nil
         loaded = false
+        if loadFailed {
+            // The load failed: nothing was written, so there is no record to remove.
+            return
+        }
         // Let a save in flight land first, so it cannot recreate the record after the delete.
         while let w = writing {
             _ = await w.value
             if writing == w { writing = nil }
         }
+        // Nothing this store ever sent could have written a record: a refused save writes
+        // nothing and any other failure marked maybeSaved. The delete would be a backend no-op.
+        guard persisted || maybeSaved else { return }
         maybeSaved = false
         persisted = false
         let record = stored

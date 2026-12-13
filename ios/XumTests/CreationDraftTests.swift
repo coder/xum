@@ -62,6 +62,12 @@ final class CreationFakeServer {
     func bodies(_ procedure: String) -> [JSONValue] { calls.filter { $0.procedure == procedure }.compactMap(\.body) }
 }
 
+/// Which of two awaited tasks finished, checked on a deadline.
+private final class DoneBox: @unchecked Sendable {
+    var flushDone = false
+    var deleteDone = false
+}
+
 @MainActor
 struct CreationDraftTests {
     private func store(_ server: CreationFakeServer, id: String = "ios-1") -> CreationDraftStore {
@@ -146,6 +152,7 @@ struct CreationDraftTests {
         let s = store(server)
         await s.load()
         server.failures["drafts/updateCreation"] = APIError.http(400, "\"Input validation failed\"")
+        s.setProjectPath("/p/app")
         s.setText("hello")
         await waitDebounce()
         #expect(s.saveError == "Input validation failed")
@@ -160,18 +167,30 @@ struct CreationDraftTests {
         #expect(server.record?["text"]?.string == "hello again")
     }
 
-    /// A draft whose load failed refuses Send: nothing was written, so the create could start
-    /// from a draft the backend does not hold.
-    @Test func anUnloadedDraftRefusesSendWithoutWriting() async throws {
+    /// A load that failed never blocks Send: the draft is an enhancement, so Send goes ahead
+    /// from the composer's in-memory text, nothing is written or deleted, and a later load
+    /// retries and hydrates.
+    @Test func aFailedLoadNeverBlocksSend() async throws {
         let server = CreationFakeServer()
-        server.failures["drafts/getCreation"] = APIError.http(500, "\"Server error\"")
+        server.failures["drafts/getCreation"] = APIError.http(404, "\"Not found\"")
         let s = store(server)
         s.setText("hello")
-        do { try await s.flush(); Issue.record("flush answered") } catch { /* expected */ }
-        try await Task.sleep(for: CreationDraftStore.saveDelay * 2)
+        await s.load()
+        #expect(s.loadFailed == true)
+        try await s.flush()
         await settle()
         #expect(server.bodies("drafts/updateCreation").isEmpty)
         #expect(s.saveError == nil)
+        await s.delete()
+        #expect(server.bodies("drafts/deleteCreation").isEmpty)
+        #expect(s.text == "" && s.attachments.isEmpty)
+        // A later load retries: the stored record hydrates into the emptied draft.
+        server.failures.removeValue(forKey: "drafts/getCreation")
+        server.record = record(text: "stored")
+        await s.load()
+        #expect(s.loadFailed == false && s.loaded == true)
+        #expect(s.text == "stored")
+        #expect(s.projectPath == "/p/app")
     }
 
     /// The first delete removes whatever the record holds; a retry that fails first conditions
@@ -208,6 +227,34 @@ struct CreationDraftTests {
         #expect(server.record != nil)
     }
 
+    /// While the post-create delete retries, a reopened sheet neither hydrates the record that
+    /// is being removed nor races it with writes: its edits hold, then go out as a fresh create.
+    @Test func aDeleteHoldsAReopenedSheetsLoadAndEdits() async throws {
+        let server = CreationFakeServer()
+        server.record = record()
+        server.failingDeletes = 2
+        let s = store(server)
+        await s.load()
+        #expect(s.text == "old")
+        let delete = Task { await s.delete() }
+        while server.bodies("drafts/deleteCreation").isEmpty { try await Task.sleep(for: .milliseconds(10)) }
+        // The reopened sheet's load starts empty; its edit and project hold while the delete runs.
+        await s.load()
+        #expect(s.loaded == true && s.text == "" && s.loadFailed == false)
+        s.setText("kept")
+        s.setProjectPath("/p/auto")
+        await waitDebounce()
+        #expect(server.bodies("drafts/updateCreation").isEmpty)
+        await delete.value
+        #expect(server.record == nil)
+        // Once the delete settled, flush writes the held edit as a fresh create.
+        try await s.flush()
+        let saves = server.bodies("drafts/updateCreation")
+        #expect(saves.count == 1)
+        #expect(saves.first?["text"]?.string == "kept")
+        #expect(saves.first?["projectPath"]?.string == "/p/auto")
+    }
+
     /// Per-install ids: one per server, kept across calls; a store per server, so a draft typed
     /// on server A never shows for server B.
     @Test func eachServerKeepsItsOwnDraftIdAndStore() async throws {
@@ -237,6 +284,60 @@ struct CreationDraftTests {
         #expect(storeA !== storeB)
         #expect(storeA?.draftId != storeB?.draftId)
         #expect(app.creationDraftStore() === storeB)
+    }
+
+    /// A create's fields hold back until the sheet's project lands (the schema's projectPath
+    /// requires one): nothing is written, and once the project is adopted the create carries it.
+    @Test func aCreateCarriesTheProjectOnceTheSheetAdoptsOne() async throws {
+        let server = CreationFakeServer()
+        let s = store(server)
+        await s.load()
+        #expect(s.loaded == true && s.projectPath == nil)
+        s.setText("hello")
+        await waitDebounce()
+        #expect(server.bodies("drafts/updateCreation").isEmpty)
+        #expect(s.saveError == nil)
+        // The sheet adopts its auto-selected project: the held-back create goes out with it.
+        s.setProjectPath("/p/auto")
+        await waitDebounce()
+        let saves = server.bodies("drafts/updateCreation")
+        #expect(saves.count == 1)
+        #expect(saves.first?["projectPath"]?.string == "/p/auto")
+        #expect(saves.first?["text"]?.string == "hello")
+        #expect(s.unsaved == false)
+        try await s.flush()
+        #expect(saves.count == 1)
+    }
+
+    /// While a create holds back for its project, flush (Send) and delete return promptly:
+    /// the send needs a project anyway, so the draft has nothing to protect.
+    @Test func aCreateWithoutAProjectHoldsNeitherFlushNorDelete() async throws {
+        let server = CreationFakeServer()
+        let s = store(server)
+        await s.load()
+        s.setText("hello")
+        await waitDebounce()
+        #expect(server.bodies("drafts/updateCreation").isEmpty)
+        let box = DoneBox()
+        let flusher = Task { try await s.flush(); box.flushDone = true }
+        let deleter = Task { await s.delete(); box.deleteDone = true }
+        let end = Date().addingTimeInterval(2)
+        while (!box.flushDone || !box.deleteDone), Date() < end { try await Task.sleep(for: .milliseconds(10)) }
+        #expect(box.flushDone && box.deleteDone)
+        try await flusher.value
+        #expect(server.bodies("drafts/updateCreation").isEmpty)
+        #expect(server.bodies("drafts/deleteCreation").isEmpty)
+    }
+
+    /// Send frees up even when a pick's load returns fewer files than it announced: the
+    /// announced count comes off when the load answers, and the returned ones as each read ends.
+    @Test func sendFreesUpWhenALoadReturnsFewerFilesThanPicked() {
+        var n = NewChatView.processingAfterLoad(3, picked: 3, returned: 1, oversized: 0)
+        #expect(n == 1)
+        n = max(0, n - 1)
+        #expect(n == 0)
+        // Oversized files come off with the load: they are never read further.
+        #expect(NewChatView.processingAfterLoad(3, picked: 3, returned: 3, oversized: 2) == 1)
     }
 
     private static let serversFixture = """
