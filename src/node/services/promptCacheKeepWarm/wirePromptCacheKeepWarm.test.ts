@@ -4,7 +4,7 @@
  * request is refreshed before its cache entry expires, the refresh is billed to the session the
  * run sums its cost from, and once the turn ends or the setting is off nothing more is sent.
  */
-import { afterEach, describe, expect, it, setSystemTime } from "bun:test";
+import { afterEach, describe, expect, it, setSystemTime, spyOn } from "bun:test";
 import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
@@ -23,6 +23,8 @@ const T0 = Date.UTC(2026, 11, 13, 9, 0, 0);
 const OPUS = "anthropic:claude-opus-5-5";
 const WORKSPACE = "run-keep-warm";
 const PREFIX_TOKENS = 2000;
+
+type UsageDelta = Extract<WorkspaceChatMessage, { type: "session-usage-delta" }>;
 
 const STREAM = [
   {
@@ -93,14 +95,13 @@ function manualClock() {
   return {
     clock,
     dueInMs: () => timers.filter((t) => t.live).map((t) => t.at - now),
-    /** Moves to the next live timer and runs it, then lets the refresh and its billing land. */
-    async fireNext() {
+    /** Moves to the next live timer and runs it, with the system clock at the same time. */
+    fireNext() {
       const timer = timers.filter((t) => t.live).sort((a, b) => a.at - b.at)[0];
       timer.live = false;
       now = timer.at;
       setSystemTime(new Date(now));
       timer.fn();
-      for (let i = 0; i < 20; i++) await new Promise((resolve) => setTimeout(resolve, 0));
     },
   };
 }
@@ -136,9 +137,15 @@ describe("wirePromptCacheKeepWarm in the headless run graph", () => {
     wirePromptCacheKeepWarm(root, { clock: timers.clock });
     const turn = { running: true };
     const chatEvents: WorkspaceChatMessage[] = [];
+    let announceUsage: (message: UsageDelta) => void = () => undefined;
+    /** The refresh's billing, announced last: its ledger row is written before it. */
+    const usageDelta = new Promise<UsageDelta>((resolve) => (announceUsage = resolve));
     const session = {
       getActiveTurnGeneration: () => (turn.running ? Symbol("turn") : undefined),
-      emitChatEvent: (message: WorkspaceChatMessage) => void chatEvents.push(message),
+      emitChatEvent: (message: WorkspaceChatMessage) => {
+        chatEvents.push(message);
+        if (message.type === "session-usage-delta") announceUsage(message);
+      },
       onChatEvent: () => () => undefined,
       onMetadataEvent: () => () => undefined,
     };
@@ -174,7 +181,17 @@ describe("wirePromptCacheKeepWarm in the headless run graph", () => {
       maxRetries: 0,
     });
     await result.consumeStream();
-    return { root, timers, turn, chatEvents, sent };
+    const taskWorkReads = spyOn(root.taskService, "hasPendingTaskOwnedWork");
+    /**
+     * Settles once a due refresh has decided: the wake-signal read that does I/O has settled, and
+     * what follows it (the policy and a refresh's dispatch) runs in microtasks, which drain before
+     * the next macrotask.
+     */
+    const refreshDecided = async () => {
+      await Promise.all(taskWorkReads.mock.results.map((read) => read.value as Promise<boolean>));
+      await new Promise((resolve) => setImmediate(resolve));
+    };
+    return { root, timers, turn, chatEvents, usageDelta, refreshDecided, sent };
   }
 
   it("refreshes the run's request while its tool runs, and bills the refresh to the run's session", async () => {
@@ -182,15 +199,17 @@ describe("wirePromptCacheKeepWarm in the headless run graph", () => {
     expect(run.sent).toHaveLength(1);
     expect(run.timers.dueInMs()).toEqual([270_000]);
 
-    await run.timers.fireNext();
+    run.timers.fireNext();
+    // The billing writes the ledger before it announces the delta; the test's timeout bounds it.
+    const delta = await run.usageDelta;
 
     expect(run.sent).toHaveLength(2);
     expect(run.sent[1]).toEqual({ ...run.sent[0], max_tokens: 0, stream: false });
     // `xum run` sums its cost from these events (run.ts's chat listener).
-    const deltas = run.chatEvents.filter((event) => event.type === "session-usage-delta");
-    expect(deltas).toHaveLength(1);
-    const billed = deltas[0].type === "session-usage-delta" ? deltas[0].byModelDelta : {};
-    expect(Object.values(billed).map((usage) => usage.cached.tokens)).toEqual([PREFIX_TOKENS]);
+    expect(run.chatEvents.filter((event) => event.type === "session-usage-delta")).toEqual([delta]);
+    expect(Object.values(delta.byModelDelta).map((usage) => usage.cached.tokens)).toEqual([
+      PREFIX_TOKENS,
+    ]);
     const ledger = await run.root.sessionUsageService.getSessionUsage(WORKSPACE);
     expect(Object.values(ledger?.byModel ?? {}).map((usage) => usage.cached.tokens)).toEqual([
       PREFIX_TOKENS,
@@ -203,7 +222,8 @@ describe("wirePromptCacheKeepWarm in the headless run graph", () => {
     const run = await startRun();
     run.turn.running = false;
 
-    await run.timers.fireNext();
+    run.timers.fireNext();
+    await run.refreshDecided();
 
     expect(run.sent).toHaveLength(1);
     expect(run.chatEvents).toEqual([]);
@@ -213,7 +233,8 @@ describe("wirePromptCacheKeepWarm in the headless run graph", () => {
     const run = await startRun();
     stores.providersConfigStore.saveProvidersConfig({ anthropic: { cacheKeepWarm: false } });
 
-    await run.timers.fireNext();
+    run.timers.fireNext();
+    await run.refreshDecided();
 
     expect(run.sent).toHaveLength(1);
     expect(run.chatEvents).toEqual([]);
