@@ -260,6 +260,31 @@ function wakeUpdatedAt(signal: DerivedSignal): string {
   );
 }
 
+function checkpointReady(
+  snapshot: BashMonitorProcessSnapshot,
+  record?: BashMonitorRegistryRecord
+): boolean {
+  if (snapshot.durable == null) return true;
+  const saved = record?.durable;
+  // A scan may have raced the registry read. Its checkpoint schedules a fresh pass.
+  return !saved?.stopping && (snapshot.matchesCount ?? 0) <= (saved?.matches ?? 0);
+}
+
+function recoverable({ durable }: BashMonitorRegistryRecord): boolean {
+  return durable == null || (durable.pendingOffset != null && !durable.stopping);
+}
+
+function lostOnRestart(snapshot: BashMonitorProcessSnapshot, watermark?: WatermarkEntry): boolean {
+  if (snapshot.durable != null) return false;
+  const terminal = snapshot.terminal;
+  if (terminal == null) return true;
+  return (
+    !terminal.wakeOnExit &&
+    terminal.matchedThroughOffset != null &&
+    terminal.matchedThroughOffset > (watermark?.matchedThroughOffset ?? -1)
+  );
+}
+
 function wakeKey(processId: string, updatedAt: string): string {
   return processId + "\u0000" + updatedAt;
 }
@@ -434,9 +459,9 @@ function buildPrompt(signals: readonly DerivedSignal[]): string {
   const closingParts: string[] = [];
   let namesRead = false;
   // A read call for a live process with nothing unread would return nothing.
-  const liveMatches = matchSignals.filter(
-    (signal) => signal.terminal == null && signal.taskAwaitable && signal.unreadBytes !== 0
-  );
+  const liveMatches = matchSignals
+    .filter(outputReadable)
+    .filter((signal) => signal.terminal == null && signal.unreadBytes !== 0);
   if (liveMatches.length > 0) {
     namesRead = true;
     closingParts.push(
@@ -1026,14 +1051,12 @@ export class BashMonitorWakeReconciler {
     );
     return [
       ...live
-        .filter((snapshot) => {
-          if (snapshot.durable == null) return true;
-          const saved = registryByKey.get(
-            signalKey(snapshot.processId, snapshot.createdAt)
-          )?.durable;
-          // A scan may have raced the registry read. Its checkpoint schedules a fresh pass.
-          return !saved?.stopping && (snapshot.matchesCount ?? 0) <= (saved?.matches ?? 0);
-        })
+        .filter((snapshot) =>
+          checkpointReady(
+            snapshot,
+            registryByKey.get(signalKey(snapshot.processId, snapshot.createdAt))
+          )
+        )
         .map((snapshot) => {
           const record = registryByKey.get(signalKey(snapshot.processId, snapshot.createdAt));
           return {
@@ -1054,9 +1077,7 @@ export class BashMonitorWakeReconciler {
           const key = signalKey(record.processId, record.createdAt);
           return !liveKeys.has(key) && !armedSince.has(key);
         })
-        .filter(
-          ({ durable }) => durable == null || (durable.pendingOffset != null && !durable.stopping)
-        )
+        .filter(recoverable)
         .map((record) => ({
           snapshot: this.fromRegistry(record, ownerWorkspaceId),
           deadRegistryRow: true,
@@ -1133,20 +1154,9 @@ export class BashMonitorWakeReconciler {
       snapshot.match.throughOffset > (watermark?.matchedThroughOffset ?? -1);
     const terminalNew =
       snapshot.terminal != null && snapshot.terminal.settledAt !== watermark?.terminalSettledAt;
-    const optedOutMatchLost =
-      snapshot.durable == null &&
-      deadRegistryRow &&
-      snapshot.terminal?.wakeOnExit === false &&
-      snapshot.terminal.matchedThroughOffset != null &&
-      snapshot.terminal.matchedThroughOffset > (watermark?.matchedThroughOffset ?? -1);
     const lostNew =
       watermark?.lost !== true &&
-      (snapshot.lost != null ||
-        optedOutMatchLost ||
-        (deadRegistryRow &&
-          snapshot.durable == null &&
-          snapshot.terminal == null &&
-          snapshot.lost == null));
+      (snapshot.lost != null || (deadRegistryRow && lostOnRestart(snapshot, watermark)));
     if (!matchNew && !terminalNew && !lostNew) {
       if (deadRegistryRow || snapshot.retired) {
         return {
@@ -1293,25 +1303,29 @@ export class BashMonitorWakeReconciler {
     await this.writeWatermarks(ownerWorkspaceId, watermarks);
   }
 
+  private async acknowledge(signal: DerivedSignal): Promise<void> {
+    if (signal.watcher != null && signal.matchOffset != null) {
+      await this.args.registry.updateDurable(
+        signal.ownerWorkspaceId,
+        signal.processId,
+        signal.createdAt,
+        (durable) =>
+          durable.pendingOffset === signal.matchOffset ? { pendingOffset: undefined } : undefined
+      );
+    }
+    if (!signal.deadRegistryRow) {
+      await this.args.processManager.acknowledgeMonitorWake(
+        signal.processId,
+        Date.parse(signal.createdAt),
+        signal.matchOffset,
+        signal.terminal?.settledAt
+      );
+    }
+  }
+
   private async cleanup(signals: readonly DerivedSignal[]): Promise<void> {
     for (const signal of signals) {
-      if (signal.watcher != null && signal.matchOffset != null) {
-        await this.args.registry.updateDurable(
-          signal.ownerWorkspaceId,
-          signal.processId,
-          signal.createdAt,
-          (durable) =>
-            durable.pendingOffset === signal.matchOffset ? { pendingOffset: undefined } : undefined
-        );
-      }
-      if (!signal.deadRegistryRow) {
-        await this.args.processManager.acknowledgeMonitorWake(
-          signal.processId,
-          Date.parse(signal.createdAt),
-          signal.matchOffset,
-          signal.terminal?.settledAt
-        );
-      }
+      await this.acknowledge(signal);
       if ((signal.deadRegistryRow || signal.retired) && signal.watcher == null) {
         await this.args.registry.remove(
           signal.ownerWorkspaceId,
