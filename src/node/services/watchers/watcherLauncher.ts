@@ -17,7 +17,6 @@ import {
   resolveScratchDirSpec,
 } from "@/node/runtime/runtimeScratchDir";
 import {
-  processIdSuffix,
   SPAWN_REFUSED_WHILE_SEALED_ERROR,
   type BackgroundProcessManager,
 } from "@/node/services/backgroundProcessManager";
@@ -38,7 +37,7 @@ import { SERVER_AUTH_TOKEN_ENV_NAMES } from "@/common/constants/xumToolBridge";
 
 export interface WatcherLauncherDeps {
   leases: Pick<WorkspaceUseLeases, "hold">;
-  processes: Pick<BackgroundProcessManager, "spawn" | "reserveIdsBelow" | "terminate">;
+  processes: Pick<BackgroundProcessManager, "spawn" | "terminate">;
   saved(workspaceId: string, processId: string): Promise<boolean>;
   sessionsDir: string;
   getWorkspace(workspaceId: string): Promise<WorkspaceMetadata | undefined>;
@@ -166,7 +165,6 @@ async function launch(
   if (run.trusted !== isTrusted(deps, metadata)) {
     return { ok: false, error: "workspace trust changed during launch", refused: true };
   }
-  reserveNextRunId(deps, record, durable);
   const spawned = await deps.processes.spawn(
     runtime,
     record.ownerWorkspaceId,
@@ -204,18 +202,4 @@ async function confirmSavedRun(
     throw error;
   }
   return { ok: true };
-}
-
-/**
- * Process IDs start over with each Xum process, so the next run takes a higher suffix than the
- * run the row names (the row is the persisted counter): a wake from before a restart never
- * names a newer run.
- */
-function reserveNextRunId(
-  deps: WatcherLauncherDeps,
-  record: DurableRecord,
-  durable: DurableWatcherSpec
-): void {
-  const suffix = processIdSuffix(record.processId, durable.name);
-  if (Number.isFinite(suffix)) deps.processes.reserveIdsBelow(durable.name, suffix + 1);
 }

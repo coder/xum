@@ -15,7 +15,6 @@ import type {
   BashMonitorTerminalSummary,
 } from "@/node/services/bashMonitorRegistryStore";
 import { log } from "@/node/services/log";
-import { toWatcherTaskId } from "@/node/services/watchers/durableWatchers";
 import { MutexMap } from "@/node/utils/concurrency/mutexMap";
 import { isErrnoWithCode } from "@/node/utils/fs";
 
@@ -214,7 +213,7 @@ interface DerivedSignal {
   taskAwaitable: boolean;
   deadRegistryRow: boolean;
   retired: boolean;
-  watcher?: Pick<DurableWatcherSpec, "name" | "context">;
+  watcher?: Pick<DurableWatcherSpec, "context">;
 }
 
 interface DispatchState {
@@ -389,7 +388,7 @@ function sectionParts(signal: DerivedSignal): {
     // A retired watcher run (max_events or runtime failure) is ending once this wake is accepted.
     const listed = signal.retired ? "" : " (task_list lists it)";
     return {
-      head: `Durable watcher: \`${toWatcherTaskId(signal.watcher.name)}\`${listed}`,
+      head: `Durable watcher${listed}`,
       monitorLine: "",
       script: "",
     };
@@ -1245,7 +1244,7 @@ export class BashMonitorWakeReconciler {
       taskAwaitable,
       deadRegistryRow,
       retired: snapshot.retired,
-      ...(snapshot.durable != null ? { watcher: snapshot.durable } : {}),
+      ...(snapshot.durable != null ? { watcher: { context: snapshot.durable.context } } : {}),
     };
   }
 

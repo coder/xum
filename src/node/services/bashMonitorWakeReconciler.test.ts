@@ -166,7 +166,6 @@ describe("BashMonitorWakeReconciler", () => {
       await dispatches[0].onAccepted();
 
       expect(dispatches.map((dispatch) => dispatch.context)).toEqual(["reset"]);
-      expect(dispatches[0].prompt).toContain("Durable watcher: `watch:ci`");
       expect(dispatches[0].prompt).not.toContain("(task_list lists it)");
       expect(rows.map((row) => row.processId)).toEqual(["proc"]);
     });
@@ -177,7 +176,7 @@ describe("BashMonitorWakeReconciler", () => {
 
       await reconciler.reconcile(OWNER);
 
-      expect(dispatches[0].prompt).toContain("Durable watcher: `watch:ci` (task_list lists it)");
+      expect(dispatches[0].prompt).toContain("task_list");
     });
 
     // Security (Codex review): a reset wake hides the conversation, so whatever the wake turn
@@ -212,7 +211,8 @@ describe("BashMonitorWakeReconciler", () => {
       expect(dispatches).toHaveLength(1);
       // muxMetadata is display data for the transcript: no model input is built from it.
       const { muxMetadata: _display, ...wake } = dispatches[0];
-      expect(wake.prompt).toContain("`watch:ci`");
+      expect(wake.prompt).toContain("bash:proc");
+      expect(wake.prompt).not.toContain(`watch:${durable.name}`);
       const modelInput = JSON.stringify(wake);
       for (const text of Object.values(agentWritten)) expect(modelInput).not.toContain(text);
     });
