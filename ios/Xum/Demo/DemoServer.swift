@@ -527,6 +527,11 @@ nonisolated struct DemoState: Sendable {
 
     // MARK: Review state
 
+    /// Review state counts its own revisions (ReviewStateRevisionSchema): sharing the drafts'
+    /// would make a review write look like a draft change and the other way round.
+    var reviewRevisions: [String: Double] = [:]
+    func reviewRevision(_ id: String) -> Double { reviewRevisions[id] ?? initialRevision }
+
     /// `workspace.reviewState`, by workspace: the sections the backend keeps in memory for the
     /// demo's lifetime (the real server persists them to the session dir).
     var reviewSections: [String: JSONValue] = [:]
@@ -539,12 +544,12 @@ nonisolated struct DemoState: Sendable {
 
     /// ReviewStateEvent: a subscription's initial event, and each change's push.
     func reviewStateEvent(_ id: String) -> JSONValue {
-        ["type": "snapshot", "snapshot": reviewSnapshot(id), "revision": .number(revision(id))]
+        ["type": "snapshot", "snapshot": reviewSnapshot(id), "revision": .number(reviewRevision(id))]
     }
 
     /// ReviewStateUpdateOutput: the snapshot itself with the revision on top, not an event.
     func reviewStateReply(_ id: String) -> JSONValue {
-        ["sections": reviewSections[id] ?? .object([:]), "revision": .number(revision(id))]
+        ["sections": reviewSections[id] ?? .object([:]), "revision": .number(reviewRevision(id))]
     }
 
     /// Applies a ReviewStateDelta's per-entry set/delete per section (applyReviewStateDelta
@@ -559,7 +564,7 @@ nonisolated struct DemoState: Sendable {
             sections[section] = .object(entries)
         }
         reviewSections[id] = .object(sections)
-        revisions[id] = revision(id) + 1
+        reviewRevisions[id] = reviewRevision(id) + 1
     }
 
     private func pendingSends(_ draft: DemoDraft) -> [String: JSONValue] {

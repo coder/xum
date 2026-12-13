@@ -219,6 +219,9 @@ struct DemoServerTests {
         let started = Date()
         #expect(await store.attachedForSend()?.isEmpty == true)
         #expect(Date().timeIntervalSince(started) < 1)
+        // Review state counts its own revisions: a review write must not move the draft's.
+        let draftScope: JSONValue = ["scope": ["kind": "workspace", "workspaceId": .string(workspaceId)]]
+        let draftRevisionBefore = try await client.call("drafts/get", draftScope)["revision"]?.double
 
         let added = await store.add(["filePath": "a.swift", "lineRange": "+2", "selectedCode": "x()", "userNote": "rename"])
         #expect(added)
@@ -231,6 +234,7 @@ struct DemoServerTests {
         await demoWait { store.attached.isEmpty }
         #expect(store.notes(for: "a.swift").count == 1)
         #expect(store.notes(for: "a.swift")[0].status == .checked)
+        #expect(try await client.call("drafts/get", draftScope)["revision"]?.double == draftRevisionBefore)
         follow.cancel()
     }
 }
