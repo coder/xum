@@ -224,7 +224,7 @@ export class BashMonitorPersistence {
     const createdAt = payload.armMetadata?.createdAt;
     if (createdAt == null) return false;
     await this.deps.discardProcess(workspaceId, payload.processId, createdAt);
-    // DurableWatchers owns a watcher's row: a run Xum killed starts again.
+    // Keep the row so DurableWatchers can resume the watcher or finish a pending Stop.
     if (payload.armMetadata?.durable == null) {
       await this.deps.registry().remove(workspaceId, payload.processId, createdAt);
     }

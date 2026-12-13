@@ -149,11 +149,8 @@ function backoffMs(failures: number): number {
 }
 
 /**
- * Durable watchers are bash monitors whose registry row carries a DurableWatcherSpec. The rows
- * stay until this class retires them. The monitor wake path acknowledges matches. A pass starts the
- * next run of a watcher whose run is gone (after its backoff when it exited on its own), ends a
- * watcher that expired, failed too often or reached max_events, and delivers end wakes. Passes run
- * at startup, on process changes and every 30 s. Assumes one Xum process per XUM_ROOT.
+ * Watcher rows outlive their runs; the monitor wake path acknowledges matches without retiring
+ * the rows. Assumes one Xum process per XUM_ROOT.
  */
 export class DurableWatchers {
   private readonly locks = new MutexMap<string>();
@@ -488,7 +485,7 @@ export class DurableWatchers {
     if (launched.refused !== true) await this.failed(record, failures + 1);
   }
 
-  /** The ended watcher's row goes once the wake that says so is accepted. */
+  /** Keep the row until its end wake is accepted and its run is confirmed stopped. */
   private queueEndWake(record: DurableRecord): void {
     const { durable } = record;
     const exitCode = durable.ended?.exitCode;
@@ -618,9 +615,8 @@ export class DurableWatchers {
   }
 
   /**
-   * A run gone with a Xum restart may survive as a crash orphan beside the next run. False when
-   * the kill cannot prove it gone ("unknown"). A row without the spawned process (an older
-   * build's) names nothing to signal or wait for.
+   * A run can survive a Xum restart; a sent kill signal does not prove its group is gone.
+   * Legacy rows may lack both outputDir and spawned, but partial metadata cannot verify an orphan.
    */
   private async killCrashOrphan(record: DurableRecord): Promise<boolean> {
     const { outputDir, spawned } = record.durable;
