@@ -16494,6 +16494,36 @@ export class TaskService implements AgentTaskIntegration {
   }
 
   /**
+   * agentReportProgressQueueing for a turn whose end the parent does not see, or undefined for
+   * any other turn. A silent late turn's updates are all its parent ever hears of it
+   * (silentLateTurnNote), so the turn's end supersedes none of them: they keep their own key,
+   * which no settlement removes from the parent's queue. So that a child that keeps reporting
+   * cannot pile up parent turns, the newest replaces the one still queued: one waits per child at
+   * most. The same holds while the child's jobs hold its reply: the turn settles with that reply,
+   * not with the end of the turn that sent the update (HELD_REPORT_TURN_NOTE). Such an update
+   * still dies with its turn when that turn does not complete (heldTurnUpdateSuperseded).
+   */
+  private unseenTurnReportQueueing(
+    parentWorkspaceId: string,
+    childWorkspaceId: string,
+    toolCallId: string,
+    handleId: string
+  ): { queueDedupeKey: string; superseded: () => boolean } | undefined {
+    const held = this.heldWorkspaceTurnCorrelation(childWorkspaceId)?.taskHandleId === handleId;
+    if (!held && !this.getWorkspaceTurnManager().isSilentLateWorkspaceTurn(handleId)) {
+      return undefined;
+    }
+    const childLatePrefix = `${AGENT_REPORT_LATE_DEDUPE_PREFIX}${childWorkspaceId}:`;
+    this.dropQueuedLateReports(parentWorkspaceId, childLatePrefix);
+    return {
+      queueDedupeKey: `${childLatePrefix}${toolCallId}`,
+      superseded: held
+        ? () => this.heldTurnUpdateSuperseded(childWorkspaceId, handleId)
+        : () => findWorkspaceEntry(this.config.loadConfigOrDefault(), childWorkspaceId) == null,
+    };
+  }
+
+  /**
    * Whether an update the child sent while its jobs held its reply in delegated turn `handleId`
    * is stale (agentReportProgressQueueing). The turn's completion leaves it owed to the parent.
    * A Stop that interrupts the turn, a failure of the turn, or a newer turn of the child revokes
@@ -16540,31 +16570,16 @@ export class TaskService implements AgentTaskIntegration {
     toolCallId: string,
     activeExecution: WorkspaceTurnTaskHandleRecord | null
   ): { queueDedupeKey: string; superseded: () => boolean } {
-    // A silent late turn's updates are all its parent ever hears of it (silentLateTurnNote), so
-    // the turn's end supersedes none of them: they keep their own key, which no settlement
-    // removes from the parent's queue. So that a child that keeps reporting cannot pile up
-    // parent turns, the newest replaces the one still queued: one waits per child at most. The
-    // same holds while the child's jobs hold its reply: the turn settles with that reply, not
-    // with the end of the turn that sent the update (HELD_REPORT_TURN_NOTE). Such an update
-    // still dies with its turn when that turn does not complete (heldTurnUpdateSuperseded).
-    const heldTurn =
-      activeExecution != null &&
-      this.heldWorkspaceTurnCorrelation(childWorkspaceId)?.taskHandleId ===
-        activeExecution.handleId;
-    if (
-      activeExecution != null &&
-      (heldTurn ||
-        this.getWorkspaceTurnManager().isSilentLateWorkspaceTurn(activeExecution.handleId))
-    ) {
-      const childLatePrefix = `${AGENT_REPORT_LATE_DEDUPE_PREFIX}${childWorkspaceId}:`;
-      this.dropQueuedLateReports(parentWorkspaceId, childLatePrefix);
-      return {
-        queueDedupeKey: `${childLatePrefix}${toolCallId}`,
-        superseded: heldTurn
-          ? () => this.heldTurnUpdateSuperseded(childWorkspaceId, activeExecution.handleId)
-          : () => findWorkspaceEntry(this.config.loadConfigOrDefault(), childWorkspaceId) == null,
-      };
-    }
+    const unseenTurn =
+      activeExecution != null
+        ? this.unseenTurnReportQueueing(
+            parentWorkspaceId,
+            childWorkspaceId,
+            toolCallId,
+            activeExecution.handleId
+          )
+        : undefined;
+    if (unseenTurn != null) return unseenTurn;
     // The key is scoped to the active continuation execution (when any) so that execution's
     // terminal settlement drops exactly the updates it superseded.
     const dedupePrefix = agentReportProgressDedupePrefix(
