@@ -111,7 +111,14 @@ nonisolated enum ModelIdentity {
 
     static let coderProviderTypes = ["anthropic", "openai", "azure", "google", "openai-compat", "openrouter", "vercel", "bedrock", "copilot"]
 
-    struct CoderProvider: Equatable { let name: String; let type: String }
+    struct CoderProvider: Equatable {
+        let name: String
+        let type: String
+
+        func canRoute(_ origin: String) -> Bool {
+            type == origin || (origin == "openai" && type == "bedrock")
+        }
+    }
 
     static func coderProviders(_ value: JSONValue?) -> [CoderProvider] {
         (value?.array ?? []).compactMap { e in
@@ -164,14 +171,14 @@ nonisolated enum ModelIdentity {
     }
 
     /// resolveCoderCanonicalRouteInstance.
-    static func coderCanonicalRouteInstance(_ origin: String, coder: JSONValue?) -> String? {
+    static func coderCanonicalRouteInstance(_ origin: String, coder: JSONValue?) -> CoderProvider? {
         guard ["anthropic", "openai", "google"].contains(origin) else { return nil }
         guard let mapped = coder?["canonicalRoutes"]?[origin]?.string, !mapped.isEmpty else {
-            return origin == "google" ? nil : origin
+            return origin == "google" ? nil : CoderProvider(name: origin, type: origin)
         }
         let provider = coderProviders(coder?["additionalProviders"]).first { $0.name == mapped }
             ?? coderProviders(coder?["discoveredProviders"]).first { $0.name == mapped }
-        return provider?.type == origin ? provider?.name : nil
+        return provider?.canRoute(origin) == true ? provider : nil
     }
 
     /// coderGatewayMetadata.ts resolveCoderGatewayMetadataModel.
@@ -278,7 +285,10 @@ nonisolated struct ProviderRouting {
 
     func resolveGatewayModelId(_ gateway: String, _ origin: String, _ originModelId: String) -> String? {
         if gateway == "coder" {
-            return ModelIdentity.coderCanonicalRouteInstance(origin, coder: providers?["coder"]).map { "\($0)/\(originModelId)" }
+            guard let instance = ModelIdentity.coderCanonicalRouteInstance(origin, coder: providers?["coder"]) else { return nil }
+            let needsNamespace = instance.type == "bedrock" && ModelIdentity.bedrockOpenAIModelId(originModelId) == nil
+            let modelId = needsNamespace ? "openai.\(originModelId)" : originModelId
+            return "\(instance.name)/\(modelId)"
         }
         guard let def = ProviderDefinitions.all[gateway], def.kind == .gateway, def.routes.contains(origin) else { return nil }
         return def.toGateway?(origin, originModelId)
@@ -288,7 +298,7 @@ nonisolated struct ProviderRouting {
     func coderRouteGatewayModelId(_ model: String) -> String? {
         if model.hasPrefix("coder:") { return String(model.dropFirst("coder:".count)) }
         guard let (origin, id) = ModelIdentity.splitColon(ModelIdentity.normalizeToCanonical(model)) else { return nil }
-        return ModelIdentity.coderCanonicalRouteInstance(origin, coder: providers?["coder"]).map { "\($0)/\(id)" }
+        return resolveGatewayModelId("coder", origin, id)
     }
 
     // MARK: routing/resolve.ts
