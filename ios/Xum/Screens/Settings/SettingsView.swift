@@ -10,8 +10,25 @@ struct SettingsView: View {
     @AppStorage(AlertKind.finished.settingKey) private var alertFinished = true
     @AppStorage(AlertKind.needsYou.settingKey) private var alertNeedsYou = true
     @AppStorage(AlertKind.failed.settingKey) private var alertFailed = true
+    @State private var query = ""
+
+    private var searching: Bool { !query.trimmingCharacters(in: .whitespaces).isEmpty }
 
     var body: some View {
+        Group {
+            if searching { searchResults } else { settingsList }
+        }
+        // The web's settings search (SettingsSearchResults.tsx): results replace the nav rows
+        // while the query is non-empty.
+        .searchable(text: $query, placement: .navigationBarDrawer(displayMode: .always), prompt: Text("Settings"))
+        .navigationTitle("Settings")
+        .navigationBarTitleDisplayMode(.large)
+        .toolbar { ListToolbar(newChat: sidebar) }
+        // Agent discovery needs a project, which a just-switched server lists a moment later.
+        .task(id: "\(model.servers.currentID ?? "")|\(model.list?.projects.isEmpty ?? true)") { await loadStats() }
+    }
+
+    private var settingsList: some View {
         List {
             serverSection
             deviceSection
@@ -21,11 +38,91 @@ struct SettingsView: View {
         .listSectionSpacing(sidebar ? 12 : 20)
         .scrollContentBackground(.hidden)
         .background(XumColor.surfacePrimary.ignoresSafeArea())
-        .navigationTitle("Settings")
-        .navigationBarTitleDisplayMode(.large)
-        .toolbar { ListToolbar(newChat: sidebar) }
-        // Agent discovery needs a project, which a just-switched server lists a moment later.
-        .task(id: "\(model.servers.currentID ?? "")|\(model.list?.projects.isEmpty ?? true)") { await loadStats() }
+    }
+
+    // MARK: Search results
+
+    private var searchContext: SettingsSearchContext {
+        let experiments = model.serverSettings.config?["experiments"]?.object ?? [:]
+        return SettingsSearchContext(
+            experiments: Set(experiments.filter { $0.value.bool == true }.map(\.key)),
+            providers: SettingsSearchContext.providers(model.providersConfig),
+            customProviderIds: SettingsSearchContext.customProviderIds(model.providersConfig),
+            inDemo: model.inDemo)
+    }
+
+    private var searchGroups: [(section: SettingsSearchSection, results: [SettingsSearchResult])] {
+        groupSettingsSearchResults(searchSettings(buildSettingsSearchIndex(searchContext), query))
+    }
+
+    @ViewBuilder
+    private var searchResults: some View {
+        let groups = searchGroups
+        if groups.isEmpty {
+            ContentUnavailableView.search(text: query)
+                .background(XumColor.surfacePrimary.ignoresSafeArea())
+        } else {
+            List {
+                ForEach(groups, id: \.section) { group in
+                    Section {
+                        ForEach(group.results) { result in resultRow(result) }
+                    } header: {
+                        // The web's group › section caption, uppercased by the List like the web's.
+                        Text("\(group.section.group.label) › \(group.section.label)")
+                    }
+                }
+            }
+            .listStyle(.insetGrouped)
+            .listSectionSpacing(sidebar ? 12 : 20)
+            .scrollContentBackground(.hidden)
+            .background(XumColor.surfacePrimary.ignoresSafeArea())
+        }
+    }
+
+    /// A result row (SearchResultRow.tsx): the marked label, the kind tag or experiment note and
+    /// the marked description. Opening it clears the query and opens the entry's page.
+    private func resultRow(_ result: SettingsSearchResult) -> some View {
+        let entry = result.entry
+        return Button {
+            open(entry)
+        } label: {
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 6) {
+                    Text(highlightedText(entry.label, query: query))
+                        .textStyle(.rowTitle)
+                        .foregroundStyle(XumColor.contentPrimary)
+                    if entry.kind == .section || entry.kind == .provider {
+                        Text(entry.kind == .section ? "Section" : "Provider")
+                            .textStyle(.caption)
+                            .foregroundStyle(XumColor.contentSecondary)
+                    }
+                    if entry.kind == .experiment {
+                        Label("Experiment", systemImage: "flask")
+                            .textStyle(.caption)
+                            .foregroundStyle(XumColor.warning)
+                    }
+                }
+                if let description = entry.description {
+                    Text(highlightedText(description, query: query))
+                        .textStyle(.caption)
+                        .foregroundStyle(XumColor.contentSecondary)
+                        .lineLimit(2)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .surfaceListRow(minHeight: 44)
+    }
+
+    private func open(_ entry: SettingsSearchEntry) {
+        query = ""
+        if sidebar {
+            model.settingsPage = entry.section.page
+        } else {
+            model.settingsPath.append(entry.section.page)
+        }
     }
 
     static var appVersion: String {
