@@ -706,8 +706,14 @@ describe("durable watcher runs", () => {
     await watchers.reconcile(WS);
     const { row } = await onlyRun(manager, "ci");
     await until(() => manager.peekProcess(row.processId)?.monitor?.pendingLines.length, Boolean);
+    await watchers.persisted(WS);
+    expect((await durableRows())[0].durable?.pendingOffset).toBe(5);
+    const outage = spyOn(registry, "updateDurable").mockRejectedValue(new Error("storage offline"));
     const output = await manager.getOutput(row.processId, undefined, false, 1);
     expect(output.success && output.output).toContain("FAIL");
+    await watchers.persisted(WS);
+    outage.mockRestore();
+    expect((await durableRows())[0].durable?.pendingOffset).toBe(5);
     await fs.writeFile(path.join(tempDir.path, "done"), "");
     await drained(manager, row.processId);
     await watchers.persisted(WS);

@@ -373,7 +373,11 @@ export class DurableWatchers {
     const { durable } = record;
     // Never replace a row before its match has been checkpointed and consumed. Recovery uses
     // the same process identity and byte offset as the live monitor, even at max_events.
-    if (proc?.monitor && proc.monitor.matchesCount > (durable.matches ?? 0)) {
+    if (
+      proc?.monitor &&
+      (proc.monitor.matchesCount > (durable.matches ?? 0) ||
+        (durable.pendingOffset != null && proc.shownThroughOffset >= durable.pendingOffset))
+    ) {
       this.deps.processes.checkpointWatcher(proc);
       return;
     }
