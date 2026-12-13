@@ -71,6 +71,14 @@ struct AgentDescriptor: Identifiable, Hashable, Sendable {
         return (selectable.filter { $0.scope == .builtIn }, selectable.filter { $0.scope != .builtIn })
     }
 
+    static func selection(_ current: String, preferred: String, afterDiscovery agents: [AgentDescriptor]?) -> String {
+        guard let agents else { return current }
+        let menu = menuSections(agents)
+        let ids = (menu.builtIn + menu.custom).map(\.id)
+        if ids.contains(current) { return current }
+        return ids.contains(preferred) ? preferred : ids.first ?? "exec"
+    }
+
     /// The tag beside a custom agent, by where its file lives.
     var tag: String? {
         switch scope {
