@@ -680,6 +680,45 @@ describe("durable watcher runs", () => {
     expect(await second.manager.list(WS)).toEqual([]);
   });
 
+  test("a capped watcher recovers when its match checkpoint failed through every write retry", async () => {
+    await savedRow(spec({ script: "echo FAIL; sleep 25", maxEvents: 1 }));
+    const { manager, watchers, matches } = startXum();
+    const outage = spyOn(registry, "updateDurable").mockRejectedValue(new Error("storage offline"));
+    await watchers.reconcile(WS);
+    const { row } = await onlyRun(manager, "ci");
+    await until(() => manager.peekProcess(row.processId)?.monitor?.stopped, Boolean);
+    await watchers.persisted(WS);
+    outage.mockRestore();
+    await watchers.reconcile(WS);
+    await watchers.persisted(WS);
+    await matches.reconcile(WS);
+    await watchers.reconcile(WS);
+    expect(transcript.map((r) => r.processId)).toEqual([row.processId]);
+    expect(await durableRows()).toEqual([]);
+    await matches.dispose(WS);
+  }, 10000);
+
+  test("reading during cooldown settles the pending match without a wake after exit", async () => {
+    await savedRow(
+      spec({ script: "echo FAIL; while ! test -e done; do sleep 0.05; done", cooldownMs: 60000 })
+    );
+    const { manager, watchers, matches } = startXum();
+    await watchers.reconcile(WS);
+    const { row } = await onlyRun(manager, "ci");
+    await until(() => manager.peekProcess(row.processId)?.monitor?.pendingLines.length, Boolean);
+    const output = await manager.getOutput(row.processId, undefined, false, 1);
+    expect(output.success && output.output).toContain("FAIL");
+    await fs.writeFile(path.join(tempDir.path, "done"), "");
+    await drained(manager, row.processId);
+    await watchers.persisted(WS);
+    await matches.reconcile(WS);
+    await matches.reconcile(WS);
+    await watchers.reconcile(WS);
+    expect(transcript).toEqual([]);
+    expect((await durableRows())[0].durable?.nextRunAt).toBeDefined();
+    await matches.dispose(WS);
+  }, 10000);
+
   test("max_events counts lines across runs even when several matches share a wake", async () => {
     await savedRow(spec({ script: "printf 'FAIL\\nFAIL\\n'", maxEvents: 3, cooldownMs: 1000 }));
     const { manager, watchers, matches } = startXum();
@@ -692,8 +731,17 @@ describe("durable watcher runs", () => {
     now += 30_000;
     await watchers.reconcile(WS);
     const { row: next } = await onlyRun(manager, row.processId);
+    await until(
+      async () => (await manager.getProcess(next.processId))?.status,
+      (status) => status === "exited"
+    );
+    await watchers.reconcile(WS);
+    expect((await durableRows()).map((r) => [r.processId, r.durable?.failures])).toEqual([
+      [next.processId, 1],
+    ]);
     await drained(manager, next.processId);
-    await watchers.persisted(WS);
+    await watchers.reconcile(WS);
+    expect(await watchers.list(WS)).toMatchObject([{ processId: next.processId, stopping: true }]);
     await matches.reconcile(WS);
     await watchers.reconcile(WS);
     expect(await durableRows()).toEqual([]);

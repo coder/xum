@@ -310,13 +310,7 @@ export class BashMonitorRegistryStore {
     update: (current: DurableWatcherSpec) => Partial<DurableWatcherSpec> | undefined
   ): Promise<void> {
     return this.locks.withLock(ownerWorkspaceId + ":" + processId, async () => {
-      const raw = await fsPromises
-        .readFile(this.file(ownerWorkspaceId, processId), "utf-8")
-        .catch((error: unknown) => {
-          if (isErrnoWithCode(error, "ENOENT")) return null;
-          throw error;
-        });
-      const record = raw != null ? this.parse(raw) : null;
+      const record = await this.get(ownerWorkspaceId, processId);
       if (record?.createdAt !== createdAt || record.durable == null) return;
       const change = update(record.durable);
       if (change == null) return;
@@ -400,6 +394,21 @@ export class BashMonitorRegistryStore {
       await fsPromises.rm(file, { force: true });
       return current;
     });
+  }
+
+  async get(
+    ownerWorkspaceId: string,
+    processId: string
+  ): Promise<BashMonitorRegistryRecord | null> {
+    try {
+      const record = this.parse(
+        await fsPromises.readFile(this.file(ownerWorkspaceId, processId), "utf-8")
+      );
+      return record?.processId === processId ? { ...record, ownerWorkspaceId } : null;
+    } catch (error) {
+      if (isErrnoWithCode(error, "ENOENT")) return null;
+      throw error;
+    }
   }
 
   async listAll(ownerWorkspaceId: string): Promise<BashMonitorRegistryRecord[]> {

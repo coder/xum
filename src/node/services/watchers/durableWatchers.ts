@@ -32,10 +32,10 @@ export const WATCHER_RESET_BOUNDARY_MESSAGE =
 export type WatcherLaunchResult = { ok: true } | { ok: false; error: string; refused?: boolean };
 
 export interface DurableWatchersDeps {
-  registry: Pick<BashMonitorRegistryStore, "listAll" | "remove" | "updateDurable">;
+  registry: Pick<BashMonitorRegistryStore, "get" | "listAll" | "remove" | "updateDurable">;
   processes: Pick<
     BackgroundProcessManager,
-    "peekProcess" | "getProcess" | "terminate" | "killOrphanRecord"
+    "peekProcess" | "getProcess" | "terminate" | "killOrphanRecord" | "checkpointWatcher"
   >;
   /**
    * Starts the next run; its monitor row is written before this resolves. `admitted` is checked
@@ -196,7 +196,12 @@ export class DurableWatchers {
 
   /** Whether the run's armed row was written: false when that write failed (a full disk). */
   async saved(workspaceId: string, processId: string): Promise<boolean> {
-    return (await this.records(workspaceId)).some((row) => row.processId === processId);
+    await this.persisted(workspaceId);
+    const row = await this.deps.registry.get(workspaceId, processId).catch(() => null);
+    return (
+      row?.durable != null &&
+      row.durable.outputDir === this.deps.processes.peekProcess(processId)?.outputDir
+    );
   }
 
   private async records(workspaceId: string): Promise<DurableRecord[]> {
@@ -359,7 +364,10 @@ export class DurableWatchers {
     const { durable } = record;
     // Never replace a row before its match has been checkpointed and consumed. Recovery uses
     // the same process identity and byte offset as the live monitor, even at max_events.
-    if ((proc?.monitor?.matchesCount ?? 0) > (durable.matches ?? 0)) return;
+    if (proc?.monitor && proc.monitor.matchesCount > (durable.matches ?? 0)) {
+      this.deps.processes.checkpointWatcher(proc);
+      return;
+    }
     if (durable.pendingOffset != null) {
       if (proc == null) await this.killCrashOrphan(record);
       return;
