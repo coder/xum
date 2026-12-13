@@ -1864,7 +1864,7 @@ reviews: [JSONValue] = [], model: String, agentId: String, thinking: ThinkingLev
         }
     }
 
-    /// /compact: sent straight to `workspace.sendMessage` (no draft send), as executeCompaction does./// /compact: sent straight to `workspace.sendMessage` (no draft send), as executeCompaction does.
+    /// /compact: sent straight to `workspace.sendMessage` (no draft send), as executeCompaction does.
     func compact(maxOutputTokens: Int?, model: String?, continueMessage: String?, typed: String,
                  attachments: [DraftAttachment], options base: [String: JSONValue], dispatch: QueuedMessage.DispatchMode = .toolEnd,
                  fromComposer: Bool = true, skillRefs: [InlineSkills.Ref] = [],
