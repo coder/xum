@@ -87,6 +87,28 @@ struct Workspace: Identifiable, Hashable, Sendable {
         let d = ISO8601DateFormatter.xum.date(from: iso) ?? ISO8601DateFormatter.xumWhole.date(from: iso)
         return d.map { $0.timeIntervalSince1970 * 1000 } ?? 0
     }
+
+    /// The metadata fields the PR/stack badge's checkout depends on, the web's
+    /// statusRefreshInputs.ts: the backend resolves the checkout (and its cwd) from name, paths
+    /// and runtime, and the lifecycle states decide whether a probe can run at all. A change to
+    /// any of them re-probes the badge immediately; a title, pin or model change must not.
+    var statusRefreshInputs: [JSONValue?] {
+        [
+            raw["name"],
+            raw["projectPath"],
+            raw["projectName"],
+            raw["namedWorkspacePath"],
+            raw["subProjectPath"],
+            raw["runtimeConfig"],
+            raw["projects"],
+            raw["isInitializing"],
+            raw["isRemoving"],
+            raw["incompatibleRuntime"],
+            raw["transcriptOnly"],
+            raw["archivedAt"],
+            raw["unarchivedAt"],
+        ]
+    }
 }
 
 struct StatusLine: Hashable, Sendable {

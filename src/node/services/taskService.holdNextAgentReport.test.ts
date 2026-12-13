@@ -1,5 +1,5 @@
 /**
- * holdNextAgentReport: the wait of a blocking `xum tool task_send_message` (bash-only experiment)
+ * holdNextAgentReport: the wait of `xum tool task_send_message --wait` (bash-only experiment)
  * on a running child. The report the child gives while held reaches only the hold: the parent's
  * chat gets no report row and no wake, because the CLI process prints the report instead.
  */

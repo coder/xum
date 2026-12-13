@@ -201,8 +201,9 @@ enum WorkspaceTree {
     static func isActive(_ w: Workspace, _ a: WorkspaceActivity?) -> Bool {
         let exec = executionStatus(w), task = taskStatus(w)
         if exec == "starting" || exec == "running" || task == "starting" || task == "running" || task == "awaiting_report" { return true }
-        // A report ends the agent turn, not its armed background monitors.
-        if (a?.activeBashMonitorCount ?? 0) > 0 { return true }
+        // A report ends the agent turn, not its armed background monitors or the bash-only jobs
+        // whose exit wakes it.
+        if (a?.activeBashMonitorCount ?? 0) > 0 || (a?.activeBashExitWakeCount ?? 0) > 0 { return true }
         if hasCompletedReport(w) { return false }
         return a?.isLiveActive == true
     }

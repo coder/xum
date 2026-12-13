@@ -92,7 +92,10 @@ export async function resolveScratchDirSpec(params: {
  * which names the folder only inside Xum, so a link there is replaced by its real path. Links
  * above it keep their spelling (~/.xum can link to ~/.mux). Unreadable: the path as given.
  */
-async function sessionsDirForCommands(sessionsDir: string, files: SessionFiles): Promise<string> {
+export async function sessionsDirForCommands(
+  sessionsDir: string,
+  files: SessionFiles
+): Promise<string> {
   try {
     const stat = await files.promises.lstat(sessionsDir);
     return stat.isSymbolicLink() ? await files.promises.realpath(sessionsDir) : sessionsDir;

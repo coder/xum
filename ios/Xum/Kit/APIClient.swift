@@ -34,6 +34,18 @@ enum APIError: Error, LocalizedError, Equatable {
         guard let t = text?.trimmingCharacters(in: .whitespacesAndNewlines), !t.isEmpty, t.count <= 200, !t.contains("\n"), !t.hasPrefix("{") else { return nil }
         return t
     }
+
+    /// An oRPC validation failure's structured match: the HTTP body's `code` plus the schema
+    /// issue's `path` (data.issues survives serialization to the client, unlike its localized
+    /// `message`, which is always "Input validation failed").
+    static func validationIssue(_ error: Error, path: [String]) -> Bool {
+        guard case .http(_, let body)? = error as? APIError, let json = JSONValue.parse(Data(body.utf8)),
+              json["code"]?.string == "BAD_REQUEST", let issues = json["data"]?["issues"]?.array else { return false }
+        return issues.contains { issue in
+            let p = issue["path"]?.array ?? []
+            return p.count == path.count && zip(p, path).allSatisfy { $0.string == $1 }
+        }
+    }
 }
 
 /// Sends one request. Tests pass a stub; the app uses its URLSessions.

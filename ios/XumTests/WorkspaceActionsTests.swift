@@ -20,13 +20,14 @@ final class CallRecorder {
 }
 
 func workspaceJSON(_ id: String, project: String = "/p/app", pinnedAt: String? = nil, parent: String? = nil,
-                   kind: String? = nil, title: String? = nil, createdAt: String? = nil) -> JSONValue {
+                   kind: String? = nil, title: String? = nil, createdAt: String? = nil, heartbeat: Bool = false) -> JSONValue {
     var o: [String: JSONValue] = ["id": .string(id), "name": .string(id), "projectPath": .string(project), "projectName": "app"]
     if let pinnedAt { o["pinnedAt"] = .string(pinnedAt) }
     if let parent { o["parentWorkspaceId"] = .string(parent) }
     if let kind { o["kind"] = .string(kind) }
     if let title { o["title"] = .string(title) }
     if let createdAt { o["createdAt"] = .string(createdAt) }
+    if heartbeat { o["heartbeat"] = ["enabled": .bool(true)] }
     return .object(o)
 }
 

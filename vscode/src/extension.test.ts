@@ -637,7 +637,14 @@ describe("chat view live workspace list and dock activity (#5109)", () => {
     release();
     await harness.call(); // a round trip after the held read has answered
     expect(activity().map((message) => message.activity)).toEqual([
-      { "ws-1": { activeBashMonitorCount: 0, streaming: false, activeWorkflowRunIds: [] } },
+      {
+        "ws-1": {
+          activeBashMonitorCount: 0,
+          activeBashExitWakeCount: 0,
+          streaming: false,
+          activeWorkflowRunIds: [],
+        },
+      },
     ]);
   });
 });

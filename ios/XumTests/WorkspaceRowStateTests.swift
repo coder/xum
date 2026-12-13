@@ -19,8 +19,8 @@ struct WorkspaceRowStateTests {
         let parent = try #require(s.workspace("p"))
         // The row shows a spinner; the tab count and the filter must agree with it.
         #expect(s.rowState("p").delegated.activeCount == 1)
-        #expect(s.summary.running == 1)
-        #expect(WorkspaceFilter.running.matches(parent, isActive: s.isActive, attention: s.attention))
+        #expect(s.summary.active == 1)
+        #expect(WorkspaceFilter.active.matches(parent, activeSection: s.activeSection, attention: s.attention))
     }
 
     private nonisolated final class Flag: @unchecked Sendable { nonisolated(unsafe) var fired = false }

@@ -44,8 +44,8 @@ struct DemoModeTests {
         let list = try #require(app.list)
         #expect(list.error == nil)
         #expect(list.projects.map(\.name) == ["harbor-api", "tidepool-web", "lighthouse-docs"])
-        #expect(list.workspaces.count == 5)
-        #expect(list.activity.count == 5)
+        #expect(list.workspaces.count == 6)
+        #expect(list.activity.count == 6)
         #expect(app.defaultModel == model)
         #expect(app.composerModels.contains(model))
 
@@ -116,6 +116,29 @@ struct DemoModeTests {
         #expect(reply.tools.first?.output?["ui_only"]?["ask_user_question"]?["answers"]?[question.questions[0].question]?.string == "Shared cache")
         #expect(reply.text.hasPrefix("Thanks."))
         #expect(chat.pendingQuestion == nil && chat.lastError == nil)
+        app.exitDemo()
+        #expect(seen.all.isEmpty)
+    }
+
+    /// workspace/setActiveTurnThinkingLevel: only a running demo turn accepts the nudge; the next
+    /// send carries the pick either way (the setActiveTurnServiceTier sibling route).
+    @Test func aThinkingNudgeIsAcceptedOnlyWhileATurnRuns() async throws {
+        let (app, seen, _) = try await enter()
+        let chat = try await open(app, "9d03f6a1be")
+        try await chat.send("Ask me a question before you start", model: model, agentId: "exec", thinking: .medium)
+        await demoWait { chat.pendingQuestion != nil }
+        #expect(chat.isStreaming)
+        let client = try #require(app.servers.currentClient)
+        let running = try await client.call("workspace/setActiveTurnThinkingLevel",
+                                            ["workspaceId": .string("9d03f6a1be"), "thinkingLevel": .string("high")])
+        #expect(running["data"]?["accepted"]?.bool == true)
+
+        let question = try #require(chat.pendingQuestion)
+        try await chat.answer(toolCallId: question.toolCallId, answers: [question.questions[0].question: "Shared cache"], options: [:])
+        await demoWait { !chat.isStreaming && chat.pendingQuestion == nil }
+        let idle = try await client.call("workspace/setActiveTurnThinkingLevel",
+                                         ["workspaceId": .string("9d03f6a1be"), "thinkingLevel": .string("low")])
+        #expect(idle["data"]?["accepted"]?.bool == false)
         app.exitDemo()
         #expect(seen.all.isEmpty)
     }
