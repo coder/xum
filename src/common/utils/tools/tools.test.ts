@@ -1192,7 +1192,7 @@ describe("getToolsForModel", () => {
         createInitStateManager()
       );
 
-    test.each([
+    test.each<{ model: string; native: string[] }>([
       { model: "anthropic:claude-sonnet-5-5", native: ["web_fetch", "web_search"] },
       { model: "openai:gpt-5.2", native: ["web_search"] },
       { model: "xai:grok-4.5", native: ["web_search", "x_search"] },

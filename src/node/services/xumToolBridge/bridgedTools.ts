@@ -78,7 +78,7 @@ export function bridgedTool(
 ): BridgedTool | undefined {
   if (!Object.hasOwn(tools, name) || NOT_BRIDGED.has(name)) return undefined;
   const tool = tools[name];
-  // Provider tools run at the provider or take provider-defined input: they stay model tools.
+  // Provider tools run at the provider or take provider-defined input: the bridge cannot run them.
   return tool.type !== "provider" && hasExecute(tool) ? tool : undefined;
 }
 

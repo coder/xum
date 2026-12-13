@@ -1228,12 +1228,19 @@ export async function getToolsForModel(
   // Native web search has no client version and stays unhooked.
   const hooksCanRun = deriveToolHookConfig(config) !== null;
 
+  // Bash-only mode gives the model bash and attach_file alone. A provider-native web tool would ride
+  // every request's prompt prefix (Anthropic's web_search schema is about 2.4k tokens), and the
+  // bridge cannot serve one, so bash-only builds none and keeps the client web_fetch for
+  // `xum tool web_fetch`. Each case gates only its web tools: OpenAI still sanitizes MCP schemas.
+  const nativeWebTools = config.bashVariant !== "bashOnly";
+
   // Try to add provider-specific web search tools if available
   // Lazy-load providers to avoid loading all AI SDKs at startup
   let allTools = { ...baseTools, ...(mcpTools ?? {}) };
   try {
     switch (provider) {
       case "anthropic": {
+        if (!nativeWebTools) break;
         const { anthropic } = await import("@ai-sdk/anthropic");
 
         // webFetch_20250910 was introduced with the Claude 4.6 generation.
@@ -1275,6 +1282,7 @@ export async function getToolsForModel(
 
         // Only add web search for models that support it
         if (
+          nativeWebTools &&
           useResponsesTools &&
           (capabilityModelId.includes("gpt-5") || capabilityModelId.includes("gpt-4"))
         ) {
@@ -1298,7 +1306,11 @@ export async function getToolsForModel(
       }
 
       case "xai": {
-        if (isGrokFrontierModel(capabilityModelString) && config.xaiNativeToolsEnabled !== false) {
+        if (
+          nativeWebTools &&
+          isGrokFrontierModel(capabilityModelString) &&
+          config.xaiNativeToolsEnabled !== false
+        ) {
           const nativeSearch = getXaiNativeSearchConfiguration(config.xaiSearchParameters);
           allTools = {
             ...baseTools,
