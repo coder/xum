@@ -22,6 +22,8 @@ actor DemoServer {
     /// What a request the demo does not serve fails with.
     nonisolated static let unavailableMessage = "Not available in the demo."
 
+    nonisolated static func nowMs() -> Double { (Date().timeIntervalSince1970 * 1000).rounded() }
+
     /// The waits between a scripted turn's frames.
     nonisolated struct Pace: Sendable {
         var frame: Duration = .milliseconds(35)
@@ -200,6 +202,9 @@ actor DemoServer {
             return .success(["accepted": .bool(state.turns[id] != nil)])
         case "workspace/resumeStream": return .success(["started": false])
         case "drafts/get": return draftScope(body).map { .ok(state.draftView($0)) } ?? .badRequest
+        case "drafts/getCreation": return creationDraft(body).map { record in record.map { .ok($0) } ?? .ok(.null) } ?? .badRequest
+        case "drafts/updateCreation": return creationDraftUpdate(body)
+        case "drafts/deleteCreation": return creationDraftDelete(body)
         case "drafts/update": return draftUpdate(body)
         case "drafts/beginSend": return draftBeginSend(body)
         case "drafts/setSendReceiver": return draftSetSendReceiver(body)
@@ -240,6 +245,80 @@ actor DemoServer {
     private func draftScope(_ body: JSONValue?) -> String? {
         guard body?["scope"]?["kind"]?.string == "workspace" else { return nil }
         return body?["scope"]?["workspaceId"]?.string
+    }
+
+    /// The creation scope's stored record, nil when the scope is not one.
+    private func creationDraft(_ body: JSONValue?) -> JSONValue?? {
+        guard body?["scope"]?["kind"]?.string == "creation", let id = body?["scope"]?["draftId"]?.string else { return nil }
+        return state.creationDrafts[id].map { .some($0) } ?? .some(nil)
+    }
+
+    /// `drafts.updateCreation`: a record's create (its content fields absent) or a partial
+    /// merge of the fields it carries, answered with the summary and the record without them.
+    /// A refusal covers the schema's required fields, a draftId that does not match the scope,
+    /// and an unknown mediaType, as the server's CreationDraftRejectedError does.
+    private func creationDraftUpdate(_ body: JSONValue?) -> Reply {
+        guard body?["scope"]?["kind"]?.string == "creation", let id = body?["scope"]?["draftId"]?.string else { return .badRequest }
+        let exists = state.creationDrafts[id] != nil
+        let creates = !exists
+        if creates {
+            // The schema's projectPath is z.string().min(1): a create without one is refused.
+            guard let pp = body?["projectPath"]?.string, !pp.isEmpty else {
+                return .error(status: 400, code: "BAD_REQUEST", message: "Creation draft refused: projectPath is missing")
+            }
+            for key in ["createdAt", "manualName", "ai", "intent", "auto", "execution"] {
+                guard body?[key] != nil else { return .error(status: 400, code: "BAD_REQUEST", message: "Creation draft refused: \(key) is missing") }
+            }
+        }
+        for part in body?["attachments"]?.array ?? [] {
+            let kind = part["kind"]?.string
+            let ok = kind == "provider" && part["url"]?.string != nil
+                || kind == "staged" && part["stagedPath"]?.string != nil
+                || kind == "pending-file" && part["dataBase64"]?.string != nil
+            guard ok, part["mediaType"]?.string != nil else {
+                return .error(status: 400, code: "BAD_REQUEST", message: "Creation draft refused: an attachment's shape or mediaType is not one the schema allows")
+            }
+        }
+        var record: [String: JSONValue] = state.creationDrafts[id]?.object ?? [:]
+        for (key, value) in body?.object ?? [:] {
+            guard key != "scope", !(creates && key == "id") else { continue }
+            record[key] = value
+        }
+        if let text = record["text"]?.string, text.isEmpty { record.removeValue(forKey: "text") }
+        else if record["text"]?.string == nil { record["text"] = .string("") }
+        record["id"] = .string(id)
+        if record["createdAt"]?.double == nil { record["createdAt"] = .number(DemoServer.nowMs()) }
+        let stored = JSONValue.object(record)
+        state.creationDrafts[id] = stored
+        return .ok(Self.creationDraftWriteOutput(id, stored))
+    }
+
+    /// `drafts.deleteCreation`: a first request removes whatever the record holds; a retry
+    /// conditioned on `ifStored` is a no-op success unless the record still matches, so it
+    /// cannot remove what another client saved since.
+    private func creationDraftDelete(_ body: JSONValue?) -> Reply {
+        guard body?["scope"]?["kind"]?.string == "creation", let id = body?["scope"]?["draftId"]?.string else { return .badRequest }
+        if let ifStored = body?["ifStored"], let record = state.creationDrafts[id], record != ifStored { return .success() }
+        state.creationDrafts[id] = nil
+        return .success()
+    }
+
+    /// CreationDraftUpdateOutput: the summary fields and the record with the content fields
+    /// (`CREATION_DRAFT_CONTENT_FIELDS`) left out.
+    static func creationDraftWriteOutput(_ id: String, _ record: JSONValue) -> JSONValue {
+        let preview = record["text"]?.string ?? ""
+        var summary: [String: JSONValue] = [
+            "draftId": .string(id),
+            "projectPath": record["projectPath"] ?? .null,
+            "subProjectPath": record["subProjectPath"] ?? .null,
+            "createdAt": record["createdAt"] ?? .number(DemoServer.nowMs()),
+            "manualName": record["manualName"] ?? .string(""),
+            "preview": .string(String(preview.prefix(200)).replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")),
+        ]
+        for key in ["ai", "intent", "auto", "execution"] { summary[key] = record[key] ?? [:] }
+        var stripped = record.object ?? [:]
+        for key in ["text", "attachments"] { stripped[key] = nil }
+        return .object(["summary": .object(summary), "record": .object(stripped)])
     }
 
     private func persist(_ id: String, _ draft: DemoDraft) -> Double {
@@ -406,6 +485,8 @@ nonisolated struct DemoState: Sendable {
     var activity: [String: JSONValue]
     var histories: [String: [JSONValue]]
     var drafts: [String: DemoDraft] = [:]
+    /// Creation-draft records (`drafts/creation-drafts/<id>.json`), by draft id.
+    var creationDrafts: [String: JSONValue] = [:]
     /// The backend process sends go to (`workspace.getSendStatus`).
     let receiverId = UUID().uuidString.lowercased()
     private var revisions: [String: Double] = [:]
