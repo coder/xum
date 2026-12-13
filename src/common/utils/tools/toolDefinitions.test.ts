@@ -243,6 +243,24 @@ describe("TOOL_DEFINITIONS", () => {
     ).toBe(true);
   });
 
+  it("refuses a durable watcher that expires after more than a year, naming the limit", () => {
+    const parse = (hours: number) =>
+      TOOL_DEFINITIONS.bash.schema.safeParse({
+        script: "true",
+        timeout_secs: 60,
+        run_in_background: true,
+        display_name: "ci",
+        monitor: { filter: "FAIL", durable: { expires_in_hours: hours } },
+      });
+
+    expect(parse(8760).success).toBe(true);
+    const refused = parse(8761);
+    expect(refused.success).toBe(false);
+    expect(refused.error?.issues.map((issue) => issue.message)).toEqual([
+      "expires_in_hours is at most 8760 (1 year)",
+    ]);
+  });
+
   it("accepts bash tool calls using command (alias for script)", () => {
     const parsed = TOOL_DEFINITIONS.bash.schema.safeParse({
       command: "ls -la src",

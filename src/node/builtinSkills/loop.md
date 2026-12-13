@@ -16,21 +16,22 @@ Use this skill before acting on requests that ask you to keep doing agent/contro
 
 ## Mechanism chooser
 
-| Need                                                   | Prefer                                            | Notes                                                                                                                                                                                                        |
-| ------------------------------------------------------ | ------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| One-off orchestration in the current conversation      | Ad-hoc agent/tool loop                            | Inspect state, compute missing work, call tools, re-read state, repeat with a bound.                                                                                                                         |
-| Create one or more child workspaces                    | `task` workspace creation mode                    | Re-check existing workspaces first; track returned workspace/task IDs; cap fanout.                                                                                                                           |
-| Competing candidate answers                            | `task` `n`                                        | Use best-of-n only when the user explicitly asks for competing candidates.                                                                                                                                   |
-| Deterministic reconciliation                           | `bash` script, project CLI, or API                | Prefer code over model judgment for pure bookkeeping. Make it idempotent and bounded.                                                                                                                        |
-| Line-oriented output watcher                           | `bash({ run_in_background: true, monitor: ... })` | Use for one long-running command whose stdout/stderr contains the condition (ready, failed, panic, compiler error). Bound with `max_events`; the wake carries no output, so read it with `task_await`.       |
-| Current agent should continue across automatic turns   | `set_goal`                                        | Use only for explicit multi-turn, verifiable work; do not replace an active goal unless asked.                                                                                                               |
-| Recurring reminder/continuation for this workspace     | `heartbeat`                                       | Rare backstop only: each beat calls the model even if nothing changed. Prefer a background monitor for conditions. Use `heartbeat` only for coarse idle check-ins, not wall-clock reconciliation or polling. |
-| Wall-clock recurring reconciliation                    | Workflow schedule or product scheduler/reconciler | Use scheduled/workflow/product mechanisms when cadence must ignore workspace activity.                                                                                                                       |
-| Durable, resumable, reusable multi-agent orchestration | Workflow                                          | Read `workflow-authoring`; reuse an existing workflow before authoring one. Workflow conductors coordinate agents and patches, not arbitrary host operations directly.                                       |
-| Skill/instructions describing a multi-phase process    | One-off `script_source` workflow                  | When prose reads like a workflow (phases, loops, lanes, verification gates) and ships no packaged `workflow.js`, codify it as an inline conductor instead of executing every phase in-context.               |
-| GUI/browser loop                                       | `agent-browser`, `dogfood`, or desktop delegation | Use the screenshot/action/verify loop and attach evidence when visual verification matters.                                                                                                                  |
-| The app itself should keep reconciling over time       | Product scheduler/reconciler service              | Implement persisted desired state, actual-state observation, idempotency keys, tests, and operator-visible status.                                                                                           |
-| Existing PR must be driven to readiness                | Repo PR loop                                      | Follow repo instructions for local gates, push, review comments, CI, and readiness scripts.                                                                                                                  |
+| Need                                                   | Prefer                                            | Notes                                                                                                                                                                                          |
+| ------------------------------------------------------ | ------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| One-off orchestration in the current conversation      | Ad-hoc agent/tool loop                            | Inspect state, compute missing work, call tools, re-read state, repeat with a bound.                                                                                                           |
+| Create one or more child workspaces                    | `task` workspace creation mode                    | Re-check existing workspaces first; track returned workspace/task IDs; cap fanout.                                                                                                             |
+| Competing candidate answers                            | `task` `n`                                        | Use best-of-n only when the user explicitly asks for competing candidates.                                                                                                                     |
+| Deterministic reconciliation                           | `bash` script, project CLI, or API                | Prefer code over model judgment for pure bookkeeping. Make it idempotent and bounded.                                                                                                          |
+| One-off condition (output line or poll)                | Bounded background `bash` with `monitor`          | Read `background-monitors`. Check in the script and match only actionable lines. Polling takes no model turn.                                                                                  |
+| Watch a condition across restarts                      | Add `monitor.durable`                             | Xum retries even successful exits. Set `expires_in_hours` instead of `timeout_secs`.                                                                                                           |
+| Current agent should continue across automatic turns   | `set_goal`                                        | Use only for explicit multi-turn, verifiable work; do not replace an active goal unless asked.                                                                                                 |
+| Coarse idle check-in requiring judgment                | `heartbeat`                                       | Each beat calls the model even if nothing changed. Prefer a watcher for conditions.                                                                                                            |
+| Wall-clock recurring reconciliation                    | Workflow schedule or product scheduler/reconciler | Use scheduled/workflow/product mechanisms when cadence must ignore workspace activity.                                                                                                         |
+| Durable, resumable, reusable multi-agent orchestration | Workflow                                          | Read `workflow-authoring`; reuse an existing workflow before authoring one. Workflow conductors coordinate agents and patches, not arbitrary host operations directly.                         |
+| Skill/instructions describing a multi-phase process    | One-off `script_source` workflow                  | When prose reads like a workflow (phases, loops, lanes, verification gates) and ships no packaged `workflow.js`, codify it as an inline conductor instead of executing every phase in-context. |
+| GUI/browser loop                                       | `agent-browser`, `dogfood`, or desktop delegation | Use the screenshot/action/verify loop and attach evidence when visual verification matters.                                                                                                    |
+| The app itself should keep reconciling over time       | Product scheduler/reconciler service              | Implement persisted desired state, actual-state observation, idempotency keys, tests, and operator-visible status.                                                                             |
+| Existing PR must be driven to readiness                | Repo PR loop                                      | Follow repo instructions for local gates, push, review comments, CI, and readiness scripts.                                                                                                    |
 
 ## Guard every loop
 
@@ -59,12 +60,11 @@ Do not use background dispatch to hide an unbounded polling loop — record the 
 
 ### Condition-driven background monitors
 
-When the loop's purpose is to wake only when a condition changes, read `background-monitors` and choose based on the signal source:
+Prefer a watcher over a heartbeat when a script can detect the condition. Read `background-monitors` first.
 
-- If the condition is a complete line from one long-running shell command (dev server ready, watch-test failure, log panic), use `bash({ run_in_background: true, monitor: ... })`. A monitored process also wakes the owner when it settles (exit, kill, timeout) — unless `wake_on_exit: false`, the monitor was retired by `max_events`, or the task was explicitly cancelled via `task_stop` — so a watcher that dies without matching cannot strand the loop.
-- If the condition requires polling external state with repeated commands/API calls (CI finished, mergeability changed, review arrived, deployment became healthy), use a bounded background task or workflow that performs the polling internally and completes with a report.
-
-Use raw `bash(run_in_background=true)` without `monitor` only when you plan to explicitly retrieve output with `task_await`; it will not wake the parent just because it prints output or exits.
+- For one wait, use `bash` with `run_in_background: true`, `timeout_secs` and `monitor`. A matching line or, by default, process exit wakes you. Without `monitor`, background bash in this mode needs an explicit `task_await`.
+- To survive restarts, add `monitor.durable`, omit `timeout_secs` and use `expires_in_hours`. Set `max_events: 1` for a terminal signal. Exiting alone does not end a durable watcher.
+- In bash-only mode (no `monitor` argument), run one bounded `command` that exits on success, failure or deadline. Follow the tool's exit-wake guidance.
 
 ## Ask when the route changes risk
 
@@ -105,11 +105,10 @@ Choose a workflow when durability/reuse/resume or structured multi-agent phases 
 
 ## Avoid these traps
 
-- Do not use `heartbeat` to poll or watch state: shell polling in a background monitor takes no model turn. Filter for the change that needs attention.
-- Do not use `heartbeat` for wall-clock reconciliation; it is idle-recency gated and may be deferred by activity.
-- Do not set a short heartbeat to check that a monitor still runs: Xum wakes you when a monitored process ends. Use at most one 24 hour heartbeat with `contextMode: "reset"` as a backstop.
+- Do not use `heartbeat` for polling or watcher liveness checks. Reserve it for rare check-ins that need judgment (e.g. a 24-hour backstop with `contextMode: "reset"`).
+- Do not rely on an idle heartbeat for wall-clock reconciliation. Activity can defer it.
 - Do not busy-poll with repeated tool calls. Prefer one blocking wait, a bounded script, or an awaited task/workflow.
-- Do not hold a turn open in one long wait. A wait longer than the provider's prompt-cache lifetime (5 minutes by default on Anthropic) makes the next step re-send the conversation uncached. For waits up to about half an hour, repeat blocking waits of at most 4 minutes; for longer ones end the turn and let a wake-up resume it.
+- Do not hold a turn open in one long wait. A wait longer than the provider's prompt-cache lifetime (5 minutes by default on Anthropic) can leave the next step with a cold cache. For waits up to about half an hour, repeat blocking waits of at most 4 minutes; for longer ones end the turn and let a wake-up resume it.
 - Do not treat `task` `isolation: "none"` as a loop or safety mechanism. Use it only for read-only or no-overlap work when sharing the parent checkout is acceptable.
 - Do not assume workspace names or tags alone make creation idempotent. Re-read actual state and use a stable idempotency key before every create.
 

@@ -6,7 +6,8 @@ export const HEARTBEAT_SHORT_INTERVAL_NOTICE_BELOW_MS = 60 * 60 * 1000;
 // Sent in the heartbeat tool result, not its description, so it costs nothing on other requests.
 export const HEARTBEAT_SHORT_INTERVAL_NOTICE =
   "Each beat calls the model even if nothing changed. Prefer a bash monitor for conditions: polling takes no model turn. " +
-  "Use a bounded monitor for a one-off wait. Never set a heartbeat to check that a monitor still runs. " +
+  "Use a bounded monitor for a one-off wait; add monitor.durable to survive restarts. " +
+  "Never set a heartbeat to check that a watcher still runs. " +
   'If you still want a backstop, use one heartbeat at 24 hours with contextMode "reset".';
 
 export const HEARTBEAT_CONTEXT_MODE_VALUES = ["normal", "compact", "reset"] as const;

@@ -420,6 +420,25 @@ function executeInstanceScope(
   );
 }
 
+/** Durable watchers as `watch:<name>` rows: running, or queued until their next run. */
+async function listWatcherTasks(
+  config: ToolConfiguration,
+  workspaceId: string,
+  statuses: readonly string[]
+) {
+  const watchers = (await config.watchers?.list(workspaceId)) ?? [];
+  return watchers
+    .map((watcher) => ({
+      taskId: watcher.taskId,
+      status: watcher.running ? ("running" as const) : ("queued" as const),
+      parentWorkspaceId: workspaceId,
+      title: watcher.name,
+      createdAt: watcher.createdAt,
+      depth: 1,
+    }))
+    .filter((row) => statuses.includes(row.status));
+}
+
 export const createTaskListTool: ToolFactory = (config: ToolConfiguration) => {
   return tool({
     description: TOOL_DEFINITIONS.task_list.description,
@@ -619,6 +638,8 @@ export const createTaskListTool: ToolFactory = (config: ToolConfiguration) => {
           });
         }
       }
+
+      tasks.push(...(await listWatcherTasks(config, workspaceId, statuses)));
 
       return parseToolResult(
         TaskListToolResultSchema,
