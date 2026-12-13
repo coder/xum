@@ -3512,6 +3512,11 @@ interface TerminalWakeDelivery extends TerminalWakeRevalidation {
   /** The sub-agent and workspace-turn notifications this wake delivers. */
   readonly effectivePending: readonly TerminalAttentionNotification[];
   readonly prompt: string;
+  /**
+   * The prompt carries workspace-turn output itself (buildBashOnlyCompletedWorkspaceTurnPrompt),
+   * not only handle IDs, so it may only be sent idle-only (sendBusyFallbackTerminalWake).
+   */
+  readonly carriesWorkspaceTurnOutput: boolean;
   readonly resumeOptions: ParentAutoResumeOptions;
   readonly effectiveStrictPin: SendMessageOptions["strictAgentResolution"];
 }
@@ -15986,6 +15991,7 @@ export class TaskService implements AgentTaskIntegration {
       suppressedNotificationIds,
       effectivePending,
       prompt,
+      carriesWorkspaceTurnOutput: revalidation.ownerBashOnly && deliveredTurns.length > 0,
       effectiveStrictPin,
     });
   }
@@ -16191,6 +16197,15 @@ export class TaskService implements AgentTaskIntegration {
     sendOptions: SendMessageOptions
   ): Promise<void> {
     const { ownerWorkspaceId, currentWorkflowPrompts } = wake;
+    // Security: a bash-only wake carries workspace-turn output, and no reread here can tell it is
+    // still current. A clear that completed since the wake was composed would let this send
+    // (no requireIdle, so a post-clear epoch) put pre-clear output into the fresh conversation.
+    // Such a wake waits for the owner to go idle, and a new drain composes and sends it idle-only;
+    // its queue entries survive for that drain.
+    if (wake.carriesWorkspaceTurnOutput) {
+      this.terminalAttention.scheduleTerminalAttentionDrainAfterIdle(ownerWorkspaceId);
+      return;
+    }
     // Security: the composed prompt retains the pre-check workflow results, and this
     // fallback send omits requireIdle, so its epoch snapshot postdates any clear or reset
     // that completed during the awaited checks above and the clear guard would accept the

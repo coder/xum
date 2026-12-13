@@ -8,7 +8,8 @@ import * as path from "path";
 import { TOOL_TEXT_PAGE_MAX_CHARS } from "@/common/constants/toolLimits";
 import { BACKGROUND_WORK_WAKE_OPENINGS } from "@/common/utils/machineTurnPrompts";
 import { createMuxMessage } from "@/common/types/message";
-import { Ok, type Result } from "@/common/types/result";
+import { Err, Ok, type Result } from "@/common/types/result";
+import type { SendMessageError } from "@/common/types/errors";
 import { parseSubagentReportEnvelope } from "@/common/utils/subagentReportEnvelope";
 import type { HistoryService } from "@/node/services/historyService";
 import type { TaskService } from "@/node/services/taskService";
@@ -220,7 +221,10 @@ function expectPrefixWithOmittedRest(
  * Workspace turns of a bash-only owner, one per output, that no bridged call waits on (a restart
  * lost it). The owner stays busy until every turn ends, so one wake carries them all.
  */
-async function workspaceTurnWakeToBashOnlyOwner(...outputs: string[]) {
+async function workspaceTurnWakeToBashOnlyOwner(
+  outputs: readonly string[],
+  options: { loseFirstIdleOnlySend?: true } = {}
+) {
   const config = await createTestConfig(rootDir);
   const handles = outputs.map((_, index) => (index === 0 ? "" : String(index + 1)));
   stubStableIds(
@@ -228,7 +232,13 @@ async function workspaceTurnWakeToBashOnlyOwner(...outputs: string[]) {
     handles.flatMap((n) => [`handle${n}`, `turn${n}`])
   );
   const { parentId, projectPath } = await saveLocalParentWorkspace(config, rootDir);
-  const sendMessage = mock(async (...args: SendArgs) => {
+  // The first idle-only wake can lose a busy race (a send in preflight), as the drain allows for.
+  let raceLost = options.loseFirstIdleOnlySend !== true;
+  const sendMessage = mock(async (...args: SendArgs): Promise<Result<void, SendMessageError>> => {
+    if (!raceLost && args[3]?.requireIdle === true && isWorkspaceTurnWake(args)) {
+      raceLost = true;
+      return Err({ type: "unknown", raw: "Workspace is busy; idle-only send was skipped." });
+    }
     await args[3]?.onAccepted?.();
     return Ok(undefined);
   });
@@ -268,16 +278,19 @@ async function workspaceTurnWakeToBashOnlyOwner(...outputs: string[]) {
   await flushTerminalAttentionDrains(taskService);
 
   const wakes = sendMessage.mock.calls.filter(
-    ([workspaceId, content]) =>
-      workspaceId === parentId &&
-      content.startsWith(BACKGROUND_WORK_WAKE_OPENINGS.workspaceTurnsTerminal)
+    (args) => args[0] === parentId && isWorkspaceTurnWake(args)
   );
-  expect(wakes).toHaveLength(1);
-  const text = String(wakes[0]?.[1]);
+  const delivered = wakes.slice(options.loseFirstIdleOnlySend === true ? 1 : 0);
+  expect(delivered).toHaveLength(1);
+  const text = String(delivered[0]?.[1]);
   const { results } = JSON.parse(text.slice(text.indexOf("{"))) as {
     results: Array<{ taskId: string; reportMarkdown: string; omittedChars?: number }>;
   };
-  return { taskIds, text, results };
+  return { taskIds, text, results, wakes };
+}
+
+function isWorkspaceTurnWake(args: SendArgs): boolean {
+  return args[1].startsWith(BACKGROUND_WORK_WAKE_OPENINGS.workspaceTurnsTerminal);
 }
 
 describe("TaskService delivery to a bash-only parent", () => {
@@ -474,7 +487,7 @@ describe("TaskService delivery to a bash-only parent", () => {
   });
 
   test("a workspace turn's wake to a bash-only owner carries its output and names no tool it lacks", async () => {
-    const { taskIds, text } = await workspaceTurnWakeToBashOnlyOwner("Final review report");
+    const { taskIds, text } = await workspaceTurnWakeToBashOnlyOwner(["Final review report"]);
 
     expect(text).toContain(taskIds[0]);
     expect(text).toContain("Final review report");
@@ -485,7 +498,7 @@ describe("TaskService delivery to a bash-only parent", () => {
   // parent turn: it carries one page and says how much it left out.
   test("a workspace turn's wake to a bash-only owner carries at most one page of its output", async () => {
     const output = `${"x".repeat(TOOL_TEXT_PAGE_MAX_CHARS * 2)}END-OF-OUTPUT`;
-    const { text, results } = await workspaceTurnWakeToBashOnlyOwner(output);
+    const { text, results } = await workspaceTurnWakeToBashOnlyOwner([output]);
 
     expect(text.length).toBeLessThan(TOOL_TEXT_PAGE_MAX_CHARS + 2_000);
     expect(results).toHaveLength(1);
@@ -494,12 +507,24 @@ describe("TaskService delivery to a bash-only parent", () => {
 
   test("one wake for several bash-only workspace turns carries one page of output in all", async () => {
     const outputs = ["a", "b", "c"].map((c) => c.repeat(TOOL_TEXT_PAGE_MAX_CHARS));
-    const { taskIds, text, results } = await workspaceTurnWakeToBashOnlyOwner(...outputs);
+    const { taskIds, text, results } = await workspaceTurnWakeToBashOnlyOwner(outputs);
 
     expect(text.length).toBeLessThan(TOOL_TEXT_PAGE_MAX_CHARS + 2_000);
     expect(results.map((result) => result.taskId)).toEqual(taskIds);
     for (const [index, result] of results.entries()) {
       expectPrefixWithOmittedRest(result, outputs[index]);
     }
+  });
+
+  // The wake carries the output, so it must not take the busy fallback (no requireIdle): a clear
+  // that completed since it was composed would let that send put pre-clear output into the fresh
+  // conversation. It waits for the owner to go idle and is composed and sent idle-only again.
+  test("a bash-only workspace-turn wake that loses the busy race is sent idle-only again", async () => {
+    const { text, wakes } = await workspaceTurnWakeToBashOnlyOwner(["Final review report"], {
+      loseFirstIdleOnlySend: true,
+    });
+
+    expect(wakes.map((args) => args[3]?.requireIdle)).toEqual([true, true]);
+    expect(text).toContain("Final review report");
   });
 });
