@@ -3005,6 +3005,7 @@ export class WorkspaceService
       launch: (record, durable, admitted) =>
         launchWatcherRun(
           {
+            leases: workspaceUseLeasesFor(this.config),
             processes: this.backgroundProcessManager,
             saved: (workspaceId, processId) => this.durableWatchers.saved(workspaceId, processId),
             sessionsDir: config.sessionsDir,

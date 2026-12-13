@@ -21,6 +21,7 @@ import {
 } from "@/node/services/bashMonitorWakeReconciler";
 import { setAgentSandboxTargets } from "@/node/runtime/sandbox/agentSandboxTargets";
 import { getWorkspaceScratchDir } from "@/node/runtime/workspaceScratchDir";
+import { WorkspaceBusyError, WorkspaceUseLeases } from "@/node/services/workspaceUseLeases";
 import { TestTempDir } from "@/node/services/tools/testHelpers";
 import type { HostClock } from "@/node/utils/hostClock";
 
@@ -95,12 +96,14 @@ const SANDBOX_OFF = {
 function startXum(
   options: {
     trusted?: boolean;
+    onProxy?: () => Promise<void>;
     projects?: WorkspaceMetadata["projects"];
     store?: BashMonitorRegistryStore;
     /** Holds the launcher's workspace read until `gate` settles; `reached` says it began. */
     workspaceRead?: { reached: () => void; gate: Promise<void> };
   } = {}
 ) {
+  const leases = new WorkspaceUseLeases(tempDir.path);
   const manager = new BackgroundProcessManager(path.join(tempDir.path, "bg"));
   managers.push(manager);
   const persistence = new BashMonitorPersistence({
@@ -153,6 +156,7 @@ function startXum(
     launch: (record, durable, admitted) =>
       launchWatcherRun(
         {
+          leases,
           processes: manager,
           saved: (workspaceId, processId) => watchers.saved(workspaceId, processId),
           sessionsDir: path.join(tempDir.path, "sessions"),
@@ -166,9 +170,10 @@ function startXum(
               options.trusted === true ? [[tempDir.path, { workspaces: [], trusted: true }]] : []
             ),
           getSecrets: () => [{ key: "WATCHER_TOKEN", value: "s3cret" }],
-          aiProxyEnv: (_workspaceId, _runtimeType, secretKeys) => {
+          aiProxyEnv: async (_workspaceId, _runtimeType, secretKeys) => {
             proxyCalls.push(secretKeys);
-            return Promise.resolve({ OPENAI_BASE_URL: "http://127.0.0.1:9/openai" });
+            await options.onProxy?.();
+            return { OPENAI_BASE_URL: "http://127.0.0.1:9/openai" };
           },
         },
         record,
@@ -179,7 +184,17 @@ function startXum(
     deliveredWakes,
     persisted: (workspaceId) => persistence.drainBashMonitorPersistence(workspaceId),
   });
-  return { manager, watchers, matches };
+  const withRename = (move: () => Promise<void>) =>
+    leases.withMutationGate(
+      [WS],
+      {
+        ignoreOwnKinds: new Map([[WS, new Set(["terminal", "editor", "mcp", "exec"])]]),
+        hasRunningBackgroundProcesses: (id) =>
+          Promise.resolve(manager.hasRunningBackgroundProcesses(id)),
+      },
+      move
+    );
+  return { manager, watchers, matches, withRename };
 }
 
 function spec(overrides: Partial<DurableWatcherSpec> = {}): DurableWatcherSpec {
@@ -347,6 +362,57 @@ describe("durable watcher runs", () => {
       (text) => text.length > 0
     );
     expect(output.trim()).toBe(tempDir.path);
+  });
+
+  test("a rename and a watcher preparing its environment exclude each other", async () => {
+    await savedRow(spec());
+    const preparing = Promise.withResolvers<void>();
+    const resume = Promise.withResolvers<void>();
+    const { withRename, watchers, manager } = startXum({
+      trusted: true,
+      onProxy: () => {
+        preparing.resolve();
+        return resume.promise;
+      },
+    });
+    const pass = watchers.reconcile(WS);
+    await preparing.promise;
+    try {
+      await rejects(
+        withRename(() => Promise.resolve()),
+        WorkspaceBusyError
+      );
+    } finally {
+      resume.resolve();
+      await pass;
+    }
+    expect(await manager.list(WS)).toHaveLength(1);
+  });
+
+  test("a restart during a structural mutation waits without charging a failure", async () => {
+    await savedRow(spec());
+    const { withRename, watchers, manager } = startXum();
+    await withRename(() => watchers.reconcile(WS));
+    expect(await manager.list(WS)).toEqual([]);
+    expect((await durableRows())[0].durable?.failures).toBe(0);
+    await watchers.reconcile(WS);
+    expect(await manager.list(WS)).toHaveLength(1);
+  });
+
+  test("revoking trust during proxy setup discards the prepared environment", async () => {
+    await savedRow(spec());
+    const options = {
+      trusted: true,
+      onProxy: () => {
+        options.trusted = false;
+        return Promise.resolve();
+      },
+    };
+    const { watchers, manager, withRename } = startXum(options);
+    await watchers.reconcile(WS);
+    await withRename(() => Promise.resolve());
+    expect(await manager.list(WS)).toEqual([]);
+    expect((await durableRows())[0].durable?.failures).toBe(0);
   });
 
   test("a trusted workspace's run gets the AI proxy variables the bash tool would", async () => {

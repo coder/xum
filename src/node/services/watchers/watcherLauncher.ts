@@ -22,6 +22,12 @@ import {
   type BackgroundProcessManager,
 } from "@/node/services/backgroundProcessManager";
 import type { DurableWatcherSpec } from "@/node/services/bashMonitorRegistryStore";
+import { log } from "@/node/services/log";
+import {
+  WorkspaceMutationInProgressError,
+  type WorkspaceUseLease,
+  type WorkspaceUseLeases,
+} from "@/node/services/workspaceUseLeases";
 import { resolveBashLaunchEnv } from "@/node/services/tools/bashLaunchEnv";
 import { isWorkspaceTrustedForSharedExecution } from "@/node/services/utils/workspaceTrust";
 import { projectAutomationDisabled } from "@/node/utils/projectAutomation";
@@ -31,6 +37,7 @@ import { watcherRunMonitor } from "./watcherFilter";
 import { SERVER_AUTH_TOKEN_ENV_NAMES } from "@/common/constants/xumToolBridge";
 
 export interface WatcherLauncherDeps {
+  leases: Pick<WorkspaceUseLeases, "hold">;
   processes: Pick<BackgroundProcessManager, "spawn" | "reserveIdsBelow" | "terminate">;
   saved(workspaceId: string, processId: string): Promise<boolean>;
   sessionsDir: string;
@@ -43,6 +50,13 @@ export interface WatcherLauncherDeps {
     runtimeType: ReturnType<typeof getRuntimeType>,
     secretKeys: readonly string[]
   ): Promise<Record<string, string> | undefined>;
+}
+
+function isTrusted(deps: WatcherLauncherDeps, metadata: WorkspaceMetadata): boolean {
+  return (
+    isWorkspaceTrustedForSharedExecution(metadata, deps.getProjectsConfig()) &&
+    !projectAutomationDisabled()
+  );
 }
 
 /** The env a bash tool call in this workspace would get, minus the turn's own variables. */
@@ -63,9 +77,7 @@ async function runEnv(
     })
   );
   const secrets = await secretsToRecord(deps.getSecrets(metadata));
-  const trusted =
-    isWorkspaceTrustedForSharedExecution(metadata, deps.getProjectsConfig()) &&
-    !projectAutomationDisabled();
+  const trusted = isTrusted(deps, metadata);
   const xumEnv = {
     ...getXumEnv(metadata.projectPath, runtimeType, metadata.name, {
       workspaceId: metadata.id,
@@ -81,6 +93,7 @@ async function runEnv(
     projects: getProjects(metadata),
   });
   return {
+    trusted,
     prelude: launchEnv.prelude,
     env: { ...mergeSecretsOverXumEnv(xumEnv, secrets), ...launchEnv.hooksEnv },
     pathEnv: launchEnv.pathEnv,
@@ -102,10 +115,21 @@ export async function launchWatcherRun(
   durable: DurableWatcherSpec,
   admitted: () => boolean
 ): Promise<WatcherLaunchResult> {
+  let lease: WorkspaceUseLease | undefined;
   try {
+    // Exclude checkout moves from the metadata read until the registered process blocks rename.
+    lease = await deps.leases.hold(record.ownerWorkspaceId, "launch");
     return await launch(deps, record, durable, admitted);
   } catch (error) {
-    return { ok: false, error: getErrorMessage(error) };
+    return {
+      ok: false,
+      error: getErrorMessage(error),
+      refused: error instanceof WorkspaceMutationInProgressError,
+    };
+  } finally {
+    await lease?.release().catch((error: unknown) => {
+      log.warn("[watchers] failed to release launch lease", { error });
+    });
   }
 }
 
@@ -127,7 +151,7 @@ async function launch(
   admitted: () => boolean
 ): Promise<WatcherLaunchResult> {
   const metadata = await deps.getWorkspace(record.ownerWorkspaceId);
-  if (metadata == null) return { ok: false, error: "workspace not found" };
+  if (metadata?.id !== record.ownerWorkspaceId) return { ok: false, error: "workspace not found" };
   const monitor = watcherRunMonitor(record.filter, record.filterExclude, durable);
   if ("error" in monitor) return { ok: false, error: monitor.error };
   // The checkout as it is now: a rename moves it, and another worktree may take the old path.
@@ -139,6 +163,9 @@ async function launch(
   const run = await runEnv(deps, metadata, runtime, cwd);
   const refusal = launchRefusal(admitted);
   if (refusal != null) return refusal;
+  if (run.trusted !== isTrusted(deps, metadata)) {
+    return { ok: false, error: "workspace trust changed during launch", refused: true };
+  }
   reserveNextRunId(deps, record, durable);
   const spawned = await deps.processes.spawn(
     runtime,
@@ -159,13 +186,21 @@ async function launch(
     const refused = spawned.error === SPAWN_REFUSED_WHILE_SEALED_ERROR;
     return { ok: false, error: spawned.error, refused };
   }
+  return confirmSavedRun(deps, record.ownerWorkspaceId, spawned.processId);
+}
+
+async function confirmSavedRun(
+  deps: WatcherLauncherDeps,
+  workspaceId: string,
+  processId: string
+): Promise<WatcherLaunchResult> {
   try {
-    if (!(await deps.saved(record.ownerWorkspaceId, spawned.processId))) {
+    if (!(await deps.saved(workspaceId, processId))) {
       throw new Error("Could not persist the watcher run");
     }
   } catch (error) {
     // No row names the run, so no stop finds it and the next try would start a second copy.
-    await deps.processes.terminate(spawned.processId, { monitorDisposition: "discard" });
+    await deps.processes.terminate(processId, { monitorDisposition: "discard" });
     throw error;
   }
   return { ok: true };
