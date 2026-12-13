@@ -32,6 +32,11 @@ struct AnalyticsSavedPanelView: View {
             if let failed = store.panelResults[query.id]?.failedMessage {
                 ErrorAlertBox(message: failed)
             }
+            // A rerun that kept the older result still tells the user it failed, above what is
+            // retained (SavedQueryPanel.tsx renders the per-panel run error the same way).
+            if let runError = store.panelRunErrors[query.id], store.panelResults[query.id]?.value != nil {
+                ErrorAlertBox(message: runError)
+            }
             if let actionError {
                 ErrorAlertBox(message: actionError)
             }

@@ -403,12 +403,14 @@ struct AnalyticsRawResultView: View {
                 legend(rows.map { Self.text($0[xName]) })
             case .line:
                 Chart {
-                    // One series per y-axis, colored like the web's seriesLines (per axis, not row).
+                    // One series per y-axis, colored like the web's seriesLines (per axis, not
+                    // row); series: keeps measures from being drawn as one connected line.
                     ForEach(Array(yNames.enumerated()), id: \.offset) { yAxisIndex, yAxis in
                         ForEach(rows.indices, id: \.self) { rowIndex in
                             if let value = Self.number(rows[rowIndex][yAxis]) {
                                 LineMark(x: .value(xName, Self.text(rows[rowIndex][xName])),
-                                         y: .value(yAxis, value))
+                                         y: .value(yAxis, value),
+                                         series: .value("Series", yAxis))
                                     .foregroundStyle(AnalyticsView.palette[yAxisIndex % AnalyticsView.palette.count])
                             }
                         }
@@ -422,7 +424,8 @@ struct AnalyticsRawResultView: View {
                         ForEach(rows.indices, id: \.self) { rowIndex in
                             if let value = Self.number(rows[rowIndex][yAxis]) {
                                 AreaMark(x: .value(xName, Self.text(rows[rowIndex][xName])),
-                                         y: .value(yAxis, value))
+                                         y: .value(yAxis, value),
+                                         series: .value("Series", yAxis))
                                     .foregroundStyle(AnalyticsView.palette[yAxisIndex % AnalyticsView.palette.count].opacity(0.28))
                             }
                         }

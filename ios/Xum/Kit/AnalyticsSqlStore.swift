@@ -35,6 +35,9 @@ final class AnalyticsSqlStore {
 
     /// One result per saved panel, keyed by its id (the web's per-panel useAnalyticsRawQuery).
     private(set) var panelResults: [String: Load<RawQueryResult>] = [:]
+    /// A panel run's failure shown next to a retained older result, keyed by panel id; cleared
+    /// when that panel's next run starts (the explorer's runError, per panel).
+    private(set) var panelRunErrors: [String: String] = [:]
 
     private var explorerExecutionID = 0
     private var panelExecutionIDs: [String: Int] = [:]
@@ -87,14 +90,20 @@ final class AnalyticsSqlStore {
     }
 
     /// Runs one panel's resolved SQL; keyed by the panel's id, so each panel's answer lands
-    /// independently and a stale answer never displaces a newer one.
+    /// independently and a stale answer never displaces a newer one. A lost connection that
+    /// keeps an older result surfaces per panel (panelRunErrors), like the explorer's runError.
     func runPanel(_ query: SavedQuery, resolvedSql: String) async {
         panelExecutionIDs[query.id, default: 0] += 1
         let id = panelExecutionIDs[query.id]!
+        panelRunErrors[query.id] = nil
         let answer = await fetch("analytics/executeRawQuery", ["sql": .string(resolvedSql)])
         guard id == panelExecutionIDs[query.id] else { return }
-        apply(answer, current: panelResults[query.id], into: { self.panelResults[query.id] = $0 },
-              prefix: "Failed to run saved query:")
+        switch apply(answer, current: panelResults[query.id],
+                     into: { self.panelResults[query.id] = $0 },
+                     prefix: "Failed to run saved query:") {
+        case .shown: break
+        case .keptShown(let error): panelRunErrors[query.id] = Self.message(error)
+        }
     }
 
     // MARK: Saved-query CRUD (useSavedQueries.ts refreshes the list after every mutation)

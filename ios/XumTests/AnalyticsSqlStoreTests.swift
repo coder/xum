@@ -397,4 +397,31 @@ struct AnalyticsSqlStoreTests {
         await wait { backend.recorded().count == 3 }
         #expect(s.panelResults["p2"]?.value?.rowCount == 1)
     }
+
+    @Test func aPanelTransportFailureThatKeepsTheShownResultSurfacesTheRunPerPanel() async throws {
+        let backend = SqlBackend()
+        backend.answers["analytics/executeRawQuery"] = rawResultJSON(1)
+        let s = store(backend)
+        let panel = SavedQuery(id: "p1", label: "Daily", sql: "SELECT 1", chartType: nil, order: 0, createdAt: "x")
+        let other = SavedQuery(id: "p2", label: "Models", sql: "SELECT 9", chartType: nil, order: 1, createdAt: "y")
+
+        await s.runPanel(panel, resolvedSql: "SELECT 1")
+        await wait { s.panelResults["p1"]?.value != nil }
+        #expect(s.panelRunErrors["p1"] == nil)
+
+        // A rerun (SQL edit or date-range change) that loses the connection keeps the shown
+        // result but surfaces the failure for that panel only.
+        backend.transportErrors.insert("analytics/executeRawQuery")
+        await s.runPanel(panel, resolvedSql: "SELECT 2")
+        await wait { s.panelRunErrors["p1"] != nil }
+        #expect(s.panelResults["p1"]?.value?.rowCount == 1)
+        #expect(s.panelRunErrors["p1"]?.isEmpty == false)
+        #expect(s.panelRunErrors["p2"] == nil)
+
+        // A later successful run clears the surfaced failure.
+        backend.transportErrors.remove("analytics/executeRawQuery")
+        await s.runPanel(panel, resolvedSql: "SELECT 3")
+        await wait { s.panelRunErrors["p1"] == nil && s.panelResults["p1"]?.value != nil }
+        #expect(s.panelResults["p1"]?.value?.rowCount == 1)
+    }
 }
