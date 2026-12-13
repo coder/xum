@@ -425,7 +425,10 @@ struct AnalyticsRawResultView: View {
                             if let value = Self.number(rows[rowIndex][yAxis]) {
                                 AreaMark(x: .value(xName, Self.text(rows[rowIndex][xName])),
                                          y: .value(yAxis, value),
-                                         series: .value("Series", yAxis))
+                                         series: .value("Series", yAxis),
+                                         // Measures are independent (DynamicChart.tsx's areas have
+                                         // no stackId); Swift Charts stacks areas by default.
+                                         stacking: .unstacked)
                                     .foregroundStyle(AnalyticsView.palette[yAxisIndex % AnalyticsView.palette.count].opacity(0.28))
                             }
                         }
