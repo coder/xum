@@ -53,8 +53,9 @@ final class AnalyticsStore {
     }
 
     private let client: APIClient
-    /// Injected so tests pin the range boundaries; production passes the wall clock.
-    private let now: Date
+    /// Injected clock, called once per load so a dashboard left open recomputes its ranges on
+    /// every refresh instead of keeping the init-time date; production passes the wall clock.
+    private let now: () -> Date
 
     var timeRange: AnalyticsTimeRange = .days30
     var projectPath: String?
@@ -73,11 +74,13 @@ final class AnalyticsStore {
     private(set) var projects: [ProjectOption] = []
 
     /// Only a changed filter resets the sections to loading; a reload of the same filters keeps
-    /// what is on screen (dataKey staleness in useAnalytics.ts).
+    /// what is on screen (dataKey staleness in useAnalytics.ts). The timing metric is tracked
+    /// separately: only the timing hook takes the metric (useAnalyticsTimingDistribution).
     private var lastFilterKey: String?
+    private var lastMetric: AnalyticsTimingMetric?
     private var loadRun = 0
 
-    init(client: APIClient, now: Date = Date()) {
+    init(client: APIClient, now: @escaping () -> Date = Date.init) {
         self.client = client
         self.now = now
     }
@@ -85,9 +88,13 @@ final class AnalyticsStore {
     func load() async {
         loadRun += 1
         let run = loadRun
-        let filterKey = "\(timeRange.rawValue)|\(projectPath ?? "")|\(utcTimeMode)|\(timingMetric.rawValue)"
-        if filterKey != lastFilterKey {
-            lastFilterKey = filterKey
+        let now = now()
+        let filterKey = "\(timeRange.rawValue)|\(projectPath ?? "")|\(utcTimeMode)"
+        let filterChanged = filterKey != lastFilterKey
+        let metricChanged = !filterChanged && timingMetric != lastMetric
+        lastFilterKey = filterKey
+        lastMetric = timingMetric
+        if filterChanged {
             summary = .loading
             spend = .loading
             spendByProject = .loading
@@ -97,6 +104,8 @@ final class AnalyticsStore {
             agentCost = .loading
             cacheHits = .loading
             delegation = .loading
+        } else if metricChanged {
+            timing = .loading
         }
 
         // Every range except the spend chart's is computed in UTC (AnalyticsDashboard.tsx).
@@ -106,6 +115,17 @@ final class AnalyticsStore {
         let from = Self.wire(utcRange.from)
         let to = Self.wire(utcRange.to)
         let project = projectPath.map(JSONValue.string) ?? .null
+
+        if metricChanged {
+            async let timingAnswer = fetch("analytics/getTimingDistribution", [
+                "metric": .string(timingMetric.rawValue),
+                "projectPath": project,
+                "from": from,
+                "to": to,
+            ])
+            set(\.timing, await timingAnswer, TimingDistribution.decode, "Failed to load timing distribution:", run)
+            return
+        }
 
         async let summaryAnswer = fetch("analytics/getSummary",
                                         ["projectPath": project, "from": from, "to": to])

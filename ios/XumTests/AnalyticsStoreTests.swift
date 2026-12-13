@@ -47,12 +47,13 @@ private final class AnalyticsBackend: @unchecked Sendable {
 @MainActor
 struct AnalyticsStoreTests {
     private func store(_ backend: AnalyticsBackend) -> AnalyticsStore {
-        // Fixed clock (2026-12-12T15:30Z) so the pinned range boundaries stay deterministic.
+        // Fixed clock (2026-12-12T15:30Z) called per load so the pinned range boundaries stay
+        // deterministic no matter how many loads run.
         AnalyticsStore(
             client: APIClient(
                 baseURL: URL(string: "https://analytics.test/")!, credential: .token("t"),
                 transport: backend.transport),
-            now: Date(timeIntervalSince1970: 1_797_094_200))
+            now: { Date(timeIntervalSince1970: 1_797_094_200) })
     }
 
     private func wait(_ until: () -> Bool) async {
@@ -257,5 +258,26 @@ struct AnalyticsStoreTests {
         #expect(!s.summary.isLoading)
         #expect(s.summary.value != nil)
         _ = await refresh.result
+    }/// The timing metric feeds only the timing route (useAnalyticsTimingDistribution), so a
+    /// metric toggle refetches just that route and leaves the other eight sections' data alone.
+    @Test func aTimingMetricChangeRefetchesOnlyTheTimingRoute() async throws {
+        let backend = AnalyticsBackend()
+        seedAnswers(backend)
+        let s = store(backend)
+        await s.load()
+
+        s.timingMetric = .ttft
+        await s.load()
+        await wait { backend.recorded().count == 11 }
+
+        let timings = backend.recorded().filter { $0.0 == "analytics/getTimingDistribution" }
+        #expect(timings.count == 2)
+        #expect(timings[1].1?["metric"] == .string("ttft"))
+        #expect(backend.recorded().count == 11)
+        #expect(s.summary.value?.totalSpendUsd == 12.5)
+        #expect(s.summary.failedMessage == nil)
+        #expect(s.spend.value?.count == 1)
+        #expect(s.delegation.value?.totalChildren == 3)
+        #expect(s.timing.value != nil)
     }
 }
