@@ -281,31 +281,43 @@ struct HighlightSegment: Equatable {
 }
 
 /// Split text into plain and matched segments for every query word, so results can render the
-/// matches with a mark style. UTF-16 units, like the web's split(""). Per character: is it inside
-/// a match of any query word? Segments decode contiguous runs together, because a surrogate pair
-/// (emoji, astral characters) is two units that only render when decoded as one.
+/// matches with a mark style. Matching is case-insensitive, but marks apply to the original
+/// text's characters: lowercasing can expand a character (İ lowercases to two UTF-16 units), so
+/// a match found in the lowercased buffer maps back through each character's lowercased length
+/// before segmentation.
 func splitHighlights(_ text: String, _ query: String) -> [HighlightSegment] {
     let tokens = tokenize(query)
-    let lower = Array(text.lowercased().utf16)
-    let units = Array(text.utf16)
-    var marked = [Bool](repeating: false, count: lower.count)
+    var chars: [Character] = []
+    var lowerWidths: [Int] = []
+    var lower: [UInt16] = []
+    for char in text {
+        let run = Array(String(char).lowercased().utf16)
+        chars.append(char)
+        lowerWidths.append(run.count)
+        lower.append(contentsOf: run)
+    }
+    var marked = [Bool](repeating: false, count: chars.count)
     for token in tokens {
         let needle = Array(token.utf16)
         guard !needle.isEmpty, needle.count <= lower.count else { continue }
         var start = 0
         while start + needle.count <= lower.count {
             if Array(lower[start..<start + needle.count]) == needle {
-                for i in start..<start + needle.count { marked[i] = true }
+                var unit = 0
+                for (index, width) in lowerWidths.enumerated() {
+                    if unit + width > start, unit < start + needle.count { marked[index] = true }
+                    unit += width
+                }
             }
             start += 1
         }
     }
     var segments: [HighlightSegment] = []
     var index = 0
-    while index < units.count {
+    while index < chars.count {
         var end = index + 1
-        while end < units.count, marked[end] == marked[index] { end += 1 }
-        segments.append(HighlightSegment(text: String(decoding: units[index..<end], as: UTF16.self), match: marked[index]))
+        while end < chars.count, marked[end] == marked[index] { end += 1 }
+        segments.append(HighlightSegment(text: String(chars[index..<end]), match: marked[index]))
         index = end
     }
     return segments.isEmpty ? [HighlightSegment(text: text, match: false)] : segments

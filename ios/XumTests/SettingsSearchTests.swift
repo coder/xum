@@ -188,6 +188,18 @@ struct SettingsSearchTests {
         ])
     }
 
+    @Test func splitHighlightsMapsLowercaseExpansionBackToTheOriginalCharacters() {
+        // İ lowercases to two UTF-16 units, which shifts every later match offset: the emoji
+        // after it must still be found in the original text and the text must stay whole.
+        let segments = splitHighlights("İ🚀 Gateway", "🚀")
+        #expect(segments.map(\.text).joined() == "İ🚀 Gateway")
+        #expect(segments == [
+            HighlightSegment(text: "İ", match: false),
+            HighlightSegment(text: "🚀", match: true),
+            HighlightSegment(text: " Gateway", match: false),
+        ])
+    }
+
     @Test func anEmptyQueryLeavesTheTextWhole() {
         #expect(splitHighlights("Theme", "") == [HighlightSegment(text: "Theme", match: false)])
     }
