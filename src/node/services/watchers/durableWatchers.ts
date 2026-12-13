@@ -133,12 +133,12 @@ function endedNextStep(record: DurableRecord, readable: boolean): string[] {
   ];
 }
 
-/**
- * Whether a run is gone or settled with its output drained. An exited run's monitor may still
- * count a max_events match; its stop emits a process change, whose pass decides.
- */
-function runOver(proc: { status: string; monitor?: { stopped: boolean } | null } | null): boolean {
-  return proc == null || (proc.status !== "running" && proc.monitor?.stopped !== false);
+// An exited run can still hit max_events while its monitor drains the tail of its output.
+function readyForNextRun(proc: BackgroundProcess | null): boolean {
+  return (
+    proc == null ||
+    (!proc.eventLimitReached && proc.status !== "running" && proc.monitor?.stopped !== false)
+  );
 }
 
 function isExpired(durable: DurableWatcherSpec, now: number): boolean {
@@ -368,9 +368,7 @@ export class DurableWatchers {
     }
   }
 
-  private async reconcileOne(record: DurableRecord, active: boolean): Promise<void> {
-    const proc = await this.currentRun(record);
-    const { durable } = record;
+  private waitingForMatch(proc: BackgroundProcess | null, durable: DurableWatcherSpec): boolean {
     // Never replace a row before its match has been checkpointed and consumed. Recovery uses
     // the same process identity and byte offset as the live monitor, even at max_events.
     if (
@@ -379,9 +377,15 @@ export class DurableWatchers {
         (durable.pendingOffset != null && proc.shownThroughOffset >= durable.pendingOffset))
     ) {
       this.deps.processes.checkpointWatcher(proc);
-      return;
+      return true;
     }
-    if (durable.pendingOffset != null) {
+    return durable.pendingOffset != null;
+  }
+
+  private async reconcileOne(record: DurableRecord, active: boolean): Promise<void> {
+    const proc = await this.currentRun(record);
+    const { durable } = record;
+    if (this.waitingForMatch(proc, durable)) {
       if (proc == null) await this.killCrashOrphan(record);
       return;
     }
@@ -389,8 +393,7 @@ export class DurableWatchers {
       await this.retire(record);
       return;
     }
-    if (proc?.eventLimitReached || !runOver(proc)) return;
-    if (active) await this.startNextRun(record, proc, this.clock.nowMs());
+    if (active && readyForNextRun(proc)) await this.startNextRun(record, proc, this.clock.nowMs());
   }
 
   /** The row's run with its status refreshed (getProcess reads an exit since the last read). */

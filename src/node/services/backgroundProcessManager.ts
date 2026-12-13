@@ -861,6 +861,20 @@ async function recordStillNamesItsProcess(meta: SpawnRecordMeta): Promise<boolea
   return Math.abs(startedAt - meta.startTime) <= ORPHAN_START_TOLERANCE_MS;
 }
 
+function pendingMatchOffset(
+  monitor: BackgroundProcessMonitorState,
+  shownThroughOffset: number
+): number | undefined {
+  const lastMatch = monitor.retainedMatches[monitor.retainedMatches.length - 1];
+  // An inline read can suppress the cooldown flush. Keep its offset visible for consumption
+  // until retirement, even if persisting the read failed and there is no retained batch.
+  const shownMatch =
+    monitor.armMetadata.durable != null &&
+    monitor.matchedThroughOffset > 0 &&
+    shownThroughOffset >= monitor.matchedThroughOffset;
+  return shownMatch ? monitor.matchedThroughOffset : lastMatch?.matchedThroughOffset;
+}
+
 function reachedMaxEvents(
   monitor: Pick<BackgroundProcessMonitorState, "maxEvents" | "matchesCount">
 ): boolean {
@@ -1975,6 +1989,15 @@ export class BackgroundProcessManager extends EventEmitter<BackgroundProcessMana
       );
     }
 
+    this.scanCompleteLines(proc, monitor, completeLines, lineEndOffsets);
+  }
+
+  private scanCompleteLines(
+    proc: BackgroundProcess,
+    monitor: BackgroundProcessMonitorState,
+    completeLines: string[],
+    lineEndOffsets: number[]
+  ): void {
     const previousMatches = monitor.matchesCount;
     for (let i = 0; i < completeLines.length; i++) {
       if (monitor.stopped) break;
@@ -1985,6 +2008,13 @@ export class BackgroundProcessManager extends EventEmitter<BackgroundProcessMana
     }
     // One checkpoint per scan, even if a cooldown defers the wake or a read already showed it.
     if (monitor.matchesCount !== previousMatches) this.checkpointWatcher(proc);
+  }
+
+  private checkpointShownMatch(proc: BackgroundProcess, before: number): void {
+    const matchEnd = proc.monitor?.matchedThroughOffset;
+    if (matchEnd != null && before < matchEnd && proc.shownThroughOffset >= matchEnd) {
+      this.checkpointWatcher(proc);
+    }
   }
 
   checkpointWatcher(proc: BackgroundProcess): void {
@@ -3022,16 +3052,7 @@ export class BackgroundProcessManager extends EventEmitter<BackgroundProcessMana
       const monitor = proc.monitor;
       if (proc.workspaceId !== ownerWorkspaceId || monitor == null) continue;
       // Offsets only: the wake prompt carries no process output (see bashMonitorWakeReconciler).
-      const lastMatch = monitor.retainedMatches[monitor.retainedMatches.length - 1];
-      // An inline read can suppress the cooldown flush. Keep its offset visible for consumption
-      // until retirement, even if persisting the read failed and there is no retained batch.
-      const shownMatch =
-        monitor.armMetadata.durable != null &&
-        monitor.matchedThroughOffset > 0 &&
-        proc.shownThroughOffset >= monitor.matchedThroughOffset;
-      const throughOffset = shownMatch
-        ? monitor.matchedThroughOffset
-        : lastMatch?.matchedThroughOffset;
+      const throughOffset = pendingMatchOffset(monitor, proc.shownThroughOffset);
       snapshots.push({
         processId: proc.id,
         taskId: monitor.armMetadata.taskId,
@@ -3310,14 +3331,7 @@ export class BackgroundProcessManager extends EventEmitter<BackgroundProcessMana
       const shownThrough =
         proc.outputBytesRead - Buffer.byteLength(proc.incompleteLineBuffer, "utf8");
       proc.shownThroughOffset = Math.max(proc.shownThroughOffset, shownThrough);
-      const matchEnd = proc.monitor?.matchedThroughOffset;
-      if (
-        matchEnd != null &&
-        shownThroughOffsetBeforeRead < matchEnd &&
-        proc.shownThroughOffset >= matchEnd
-      ) {
-        this.checkpointWatcher(proc);
-      }
+      this.checkpointShownMatch(proc, shownThroughOffsetBeforeRead);
     }
 
     log.debug(
