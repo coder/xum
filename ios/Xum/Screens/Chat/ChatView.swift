@@ -477,10 +477,11 @@ struct ChatView: View {
     }
 
     /// The first send runs after the chat opens, so its failure can arrive while it is shown. Its
-    /// text comes back here (AppModel.startFirstSend) and goes in front of the draft.
+    /// text comes back here (AppModel.startFirstSend) and goes in front of the draft, its
+    /// attachments with it, and what the workspace's draft already holds is not duplicated.
     private func takeUnsentFirstMessage() {
         guard let store, let unsent = model.takeUnsentFirstMessage(workspaceId) else { return }
-        store.draft.restore(unsent.text)
+        store.draft.restoreUnsentFirst(unsent.text, attachments: unsent.attachments)
         store.report("The first message did not send: \(unsent.reason)")
     }
 
