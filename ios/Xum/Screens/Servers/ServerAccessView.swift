@@ -24,8 +24,19 @@ struct ServerAccessView: View {
         var listening: String?
     }
 
+    /// What the Server Access landing waits for at open, each bit independently: the initial
+    /// session+network load (its rows join the list above the anchors) and the LAN section (it
+    /// exists only once the config load lands with its experiment on). Pull-to-refresh reruns the
+    /// loads without flipping either, so a refresh never re-offers.
+    private struct AccessLanding: Equatable {
+        var loadsLanded = false
+        var lanReady = false
+    }
+
     @State private var sessions: Load<[Session]> = .loading
     @State private var network: Load<Network> = .loading
+    /// The first session+network load finished; it never flips back.
+    @State private var initialLoadsLanded = false
     @State private var revoking: Session?
     @State private var confirmSignOut = false
     @State private var confirmRevokeOthers = false
@@ -55,6 +66,10 @@ struct ServerAccessView: View {
             .navigationBarTitleDisplayMode(.inline)
             .refreshable { await load(server) }
             .task { await load(server) }
+            // Either readiness bit can flip after an offer: the session rows load in above the anchors,
+            // and the LAN section (and its bind row) joins the List only once the config load
+            // lands with its experiment on.
+            .settingsLanding(readiness: AccessLanding(loadsLanded: initialLoadsLanded, lanReady: showsLanAccess))
             .confirmationDialog("Sign out \(revoking?.label ?? "")?", isPresented: Binding(
                 get: { revoking != nil }, set: { if !$0 { revoking = nil } }
             ), titleVisibility: .visible, presenting: revoking) { session in
@@ -192,6 +207,7 @@ struct ServerAccessView: View {
         } catch {
             network = .failed(error.localizedDescription)
         }
+        initialLoadsLanded = true
     }
 
     /// LAN / VPN access is a setting of the server this device is on, while its experiment is on.

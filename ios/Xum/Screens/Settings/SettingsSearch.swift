@@ -114,10 +114,13 @@ struct SettingsSearchEntry: Identifiable {
     }
 }
 
-/// The scroll target a search result hands to the page it opens.
+/// The scroll target a search result hands to the page it opens. A fresh intent per selection:
+/// selecting the same result again must re-offer the landing even though page and anchor compare
+/// equal (the sidebar keeps the page mounted).
 struct SettingsRowFocus: Equatable {
     let page: SettingsPage
     let anchor: SettingsRowAnchor?
+    let intent = UUID()
 }
 
 struct SettingsSearchProvider {
@@ -797,19 +800,20 @@ private extension SettingDefinition {
         }
     }
 }
-// MARK: Row anchors
+// MARK: Row landing
 
-/// The anchor currently highlighted, read by the tagged rows.
-private struct SettingsActiveAnchorKey: EnvironmentKey {
-    static let defaultValue: SettingsRowAnchor? = nil
+/// The scoped search focus of the settings page this view belongs to (nil when this page is not
+/// the focus target): tagged rows tint from its anchor, the page's List re-offers the landing on
+/// its fresh intent.
+private struct SettingsFocusKey: EnvironmentKey {
+    static let defaultValue: SettingsRowFocus? = nil
 }
 
 extension EnvironmentValues {
-    var settingsActiveAnchor: SettingsRowAnchor? {
-        get { self[SettingsActiveAnchorKey.self] }
-        set { self[SettingsActiveAnchorKey.self] = newValue }
+    var settingsFocus: SettingsRowFocus? {
+        get { self[SettingsFocusKey.self] }
+        set { self[SettingsFocusKey.self] = newValue }
     }
-
 }
 
 extension View {
@@ -819,11 +823,42 @@ extension View {
         SettingsAnchorScope(page: page) { self }
     }
 
+    /// Wrap a settings destination List so a search result lands on its anchored row: the landing
+    /// is offered on appear, on a fresh focus intent, and when the List's data readiness changes
+    /// (a row can exist only after the page's loads land). Pull-to-refresh must not re-offer, so
+    /// a readiness value changes only with the initial load, never with a refresh.
+    func settingsLanding<Readiness: Equatable>(readiness: Readiness = true) -> some View {
+        modifier(SettingsLandingModifier(readiness: readiness))
+    }
+
     /// Tag a row as an anchor's landing point and tint it while that anchor is highlighted.
     /// The `.id` sits outside the modifier so it is the row's outermost id: that is the identity
-    /// the page's ScrollViewReader scrolls to, even while the lazy List has not built the row.
+    /// the List's ScrollViewReader scrolls to, even while the lazy List has not built the row.
     func settingsAnchor(_ anchor: SettingsRowAnchor) -> some View {
         modifier(SettingsAnchorModifier(anchor: anchor)).id(anchor)
+    }
+}
+
+/// The landing machinery every settings destination List shares: one ScrollViewReader around the
+/// List, and the offers described on `settingsLanding`.
+private struct SettingsLandingModifier<Readiness: Equatable>: ViewModifier {
+    let readiness: Readiness
+    @Environment(\.settingsFocus) private var focus
+
+    func body(content: Content) -> some View {
+        ScrollViewReader { proxy in
+            content
+                .onAppear { offer(proxy) }
+                .onChange(of: focus) { _, _ in offer(proxy) }
+                .onChange(of: readiness) { _, _ in offer(proxy) }
+        }
+    }
+
+    /// Scroll the List to the row the focus names. ScrollViewReader reaches any row that carries
+    /// the anchor as its outermost List-row id.
+    private func offer(_ proxy: ScrollViewProxy) {
+        guard let anchor = focus?.anchor else { return }
+        proxy.scrollTo(anchor, anchor: .center)
     }
 }
 
@@ -838,9 +873,9 @@ private struct SettingsAnchorScope<Content: View>: View {
     }
 
     var body: some View {
+        let focus = model.settingsRowFocus?.page == page ? model.settingsRowFocus : nil
         content
-            .environment(\.settingsActiveAnchor,
-                         model.settingsRowFocus?.page == page ? model.settingsRowFocus?.anchor : nil)
+            .environment(\.settingsFocus, focus)
             // Like the web's SettingsFocusContext the highlight stays while this focus target is
             // current; leaving the page clears it, opening another result replaces it.
             .onDisappear {
@@ -851,7 +886,7 @@ private struct SettingsAnchorScope<Content: View>: View {
 
 private struct SettingsAnchorModifier: ViewModifier {
     let anchor: SettingsRowAnchor
-    @Environment(\.settingsActiveAnchor) private var active
+    @Environment(\.settingsFocus) private var focus
 
     func body(content: Content) -> some View {
         content
@@ -860,7 +895,7 @@ private struct SettingsAnchorModifier: ViewModifier {
                 Rectangle()
                     .fill(XumColor.surfaceTertiary.opacity(0.5))
                     .allowsHitTesting(false)
-                    .opacity(active == anchor ? 1 : 0)
+                    .opacity(focus?.anchor == anchor ? 1 : 0)
             }
     }
 }
