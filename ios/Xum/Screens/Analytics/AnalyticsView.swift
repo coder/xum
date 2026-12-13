@@ -55,6 +55,10 @@ struct AnalyticsView: View {
                     Button { dismiss() } label: { Label("Close", systemImage: "xmark") }
                 }
             }
+            // On the Group, not the store's content: the empty state still needs the task that
+            // builds the store the first time (and when a server connects).
+            .task(id: filters) { await load() }
+            .refreshable { await load() }
         }
     }
 
@@ -84,8 +88,6 @@ struct AnalyticsView: View {
             .padding(16)
         }
         .safeAreaBar(edge: .top) { filterBar(store) }
-        .task(id: filters) { await load() }
-        .refreshable { await load() }
     }
 
     // MARK: Filters
@@ -355,7 +357,7 @@ struct AnalyticsView: View {
     // MARK: Spend by project
 
     private func projectChart(_ rows: [SpendByProjectRow]) -> some View {
-        let top = SpendByProjectRow.top(rows, 8).reversed()
+        let top = SpendByProjectRow.top(rows, 8)
         return Chart {
             ForEach(Array(top), id: \.projectPath) { row in
                 BarMark(x: .value("Spend", row.costUsd),
@@ -396,7 +398,7 @@ struct AnalyticsView: View {
             ("Reasoning", \.reasoningTokens),
         ]
         return Chart {
-            ForEach(TokensByModelRow.top(rows, 10).reversed(), id: \.model) { row in
+            ForEach(TokensByModelRow.top(rows, 10), id: \.model) { row in
                 ForEach(categories, id: \.0) { category in
                     BarMark(x: .value("Tokens", row[keyPath: category.1]),
                             y: .value("Model", Self.modelTick(row.model)))
@@ -446,6 +448,18 @@ struct AnalyticsView: View {
                     percentileRule(distribution.p99, "p99", XumColor.destructive)
                 }
                 .chartXAxis { Self.valueXAxis { AnalyticsFormat.metricValue($0, metric: metricBinding.wrappedValue) } }
+                // Whole-number counts like the web's default Y axis (locale ticks would show "0,5").
+                .chartYAxis {
+                    AxisMarks { value in
+                        AxisGridLine()
+                        AxisTick()
+                        AxisValueLabel() {
+                            if let count = value.as(Double.self) {
+                                Text("\(Int(count))").monospacedDigit()
+                            }
+                        }
+                    }
+                }
                 .frame(height: 288)
                 percentileFooter(distribution)
             }
@@ -479,7 +493,7 @@ struct AnalyticsView: View {
     // MARK: Cache hit by provider
 
     private func providerChart(_ rows: [ProviderCacheHitRow]) -> some View {
-        let top = ProviderCacheHitRow.top(rows, 10).reversed()
+        let top = ProviderCacheHitRow.top(rows, 10)
         return Chart {
             ForEach(Array(top), id: \.provider) { row in
                 BarMark(x: .value("Ratio", row.cacheHitRatio),
@@ -506,7 +520,7 @@ struct AnalyticsView: View {
     // MARK: Agent cost
 
     private func agentChart(_ rows: [AgentCostRow]) -> some View {
-        let top = AgentCostRow.top(rows, 10).reversed()
+        let top = AgentCostRow.top(rows, 10)
         return Chart {
             ForEach(Array(top), id: \.agentId) { row in
                 BarMark(x: .value("Spend", row.costUsd),
@@ -544,7 +558,7 @@ struct AnalyticsView: View {
             ("Output", \.outputTokens),
             ("Reasoning", \.reasoningTokens),
         ]
-        let ordered = Array(rows.reversed().enumerated())
+        let ordered = Array(rows.enumerated())
         return VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 12) {
                 delegationStat("Total Delegations", compactCount(summary.totalChildren))
