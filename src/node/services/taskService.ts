@@ -520,20 +520,34 @@ interface InactiveTaskRemovalUnderPatchLock extends InactiveTaskRemoval {
   readonly patchArtifact: SubagentGitPatchArtifact | null;
 }
 
-/** A bash-monitor wake's read of the child's newest continuation (monitorWakeLateAfter). */
-interface MonitorWakeLatestContinuation {
-  handleId: string;
-  /** When it answered the parent's assignment; a late one passes on the time its report followed. */
-  answeredAt: string | undefined;
+/** What monitorWakeLateAfter reads of the child's newest continuation (a WorkspaceTurnSnapshot). */
+type MonitorWakeLatestContinuation = Pick<
+  WorkspaceTurnSnapshot,
+  "handleId" | "status" | "updatedAt" | "lateAfter"
+>;
+
+/**
+ * When a continuation answered the parent's assignment: its completion. A late continuation
+ * answered nothing, so it passes on the time of the answer its report followed.
+ */
+function continuationAnsweredAt(continuation: MonitorWakeLatestContinuation): string | undefined {
+  if (continuation.lateAfter != null) return continuation.lateAfter;
+  return continuation.status === "completed" ? continuation.updatedAt : undefined;
+}
+
+/** The later of two ISO times, either of which may be absent. */
+function laterIsoTime(a: string | undefined, b: string | undefined): string | undefined {
+  if (a == null || b == null) return a ?? b;
+  return Date.parse(b) > Date.parse(a) ? b : a;
 }
 
 /**
  * The lateAfter of a bash-monitor wake's turn. A reported child already gave the parent its final
  * report, so the wake's report is one the parent never asked for: late after that report. It is
  * the report of the parent's latest assignment: the first one (reportedAt, which continuations
- * keep), or the newest continuation that answered new work. A late continuation answered nothing,
- * so every wake after one answer is late after that answer. A wake of an interrupted child stays
- * unmarked: its report can be the first the parent gets.
+ * keep), or the newest continuation that answered new work, so every wake after one answer is
+ * late after that answer. A wake of an interrupted child stays unmarked: its report can be the
+ * first the parent gets.
  */
 function monitorWakeLateAfter(
   child: WorkspaceConfigEntry,
@@ -543,10 +557,9 @@ function monitorWakeLateAfter(
   // Read before the CAS: it still describes the row only if the row names that continuation.
   const answeredAt =
     latestContinuation != null && latestContinuation.handleId === child.taskExecutionId
-      ? latestContinuation.answeredAt
+      ? continuationAnsweredAt(latestContinuation)
       : undefined;
-  if (child.reportedAt == null || answeredAt == null) return answeredAt ?? child.reportedAt;
-  return Date.parse(answeredAt) > Date.parse(child.reportedAt) ? answeredAt : child.reportedAt;
+  return laterIsoTime(child.reportedAt, answeredAt);
 }
 
 /** The parent's row for a sub-agent's agent_report progress update (status in_progress). */
@@ -764,25 +777,39 @@ function terminalReportRowKey(taskId: string, executionVersion: string | undefin
   return `${taskId}\n${executionVersion ?? ""}`;
 }
 
-/** A synthetic report or failure row's child and assignment key, or null for any other row. */
-function parseTerminalSubagentRow(message: MuxMessage): { taskId: string; key: string } | null {
+/** A synthetic user row's text, or null for any other row. */
+function syntheticUserRowText(message: MuxMessage): string | null {
   if (message.role !== "user" || message.metadata?.synthetic !== true) return null;
-  const content = message.parts
+  return message.parts
     .filter((part): part is Extract<typeof part, { type: "text" }> => part.type === "text")
     .map((part) => part.text)
     .join("\n");
-  const report = parseSubagentReportEnvelope(content);
-  if (report?.status === "completed") {
-    return {
-      taskId: report.taskId,
-      key: terminalReportRowKey(report.taskId, report.executionVersion),
-    };
-  }
+}
+
+/** A failure row's child and executionVersion (formatSubagentFailureUserMessage), else null. */
+function parseTerminalSubagentFailure(
+  content: string
+): { taskId: string; executionVersion?: string } | null {
   if (!content.startsWith(SUBAGENT_FAILURE_ENVELOPE_TAG)) return null;
   const taskId = /<task_id>([^\n<]+)<\/task_id>/.exec(content)?.[1];
   if (taskId == null) return null;
-  const executionVersion = /<execution_version>([^\n<]+)<\/execution_version>/.exec(content)?.[1];
-  return { taskId, key: terminalReportRowKey(taskId, executionVersion) };
+  return {
+    taskId,
+    executionVersion: /<execution_version>([^\n<]+)<\/execution_version>/.exec(content)?.[1],
+  };
+}
+
+/** A synthetic report or failure row's child and assignment key, or null for any other row. */
+function parseTerminalSubagentRow(message: MuxMessage): { taskId: string; key: string } | null {
+  const content = syntheticUserRowText(message);
+  if (content == null) return null;
+  const report = parseSubagentReportEnvelope(content);
+  const terminal = report?.status === "completed" ? report : parseTerminalSubagentFailure(content);
+  if (terminal == null) return null;
+  return {
+    taskId: terminal.taskId,
+    key: terminalReportRowKey(terminal.taskId, terminal.executionVersion),
+  };
 }
 
 /**
@@ -797,6 +824,12 @@ function continuationGeneration(notification: TerminalAttentionNotification): st
 /** The key of the row a wake announces (terminalReportRowKey). */
 function notificationReportRowKey(notification: TerminalAttentionNotification): string {
   return terminalReportRowKey(notification.sourceId, continuationGeneration(notification));
+}
+
+/** A terminal row the drain posts again for a wake whose row is missing from history. */
+interface TerminalReportRepair {
+  kind: "report" | "failure";
+  content: string;
 }
 
 /**
@@ -11567,18 +11600,7 @@ export class TaskService implements AgentTaskIntegration {
         // a Stop instead of sending it plainly.
         stopFence: null,
         monitorWake: true,
-        ...(currentExecution != null
-          ? {
-              latestContinuation: {
-                handleId: currentExecution.handleId,
-                answeredAt:
-                  currentExecution.lateAfter ??
-                  (currentExecution.status === "completed"
-                    ? currentExecution.updatedAt
-                    : undefined),
-              },
-            }
-          : {}),
+        latestContinuation: currentExecution,
       });
       if (result.success) {
         return Ok(undefined);
@@ -15251,36 +15273,52 @@ export class TaskService implements AgentTaskIntegration {
   private async terminalReportRepairContent(
     ownerWorkspaceId: string,
     notification: TerminalAttentionNotification
-  ): Promise<{ kind: "report" | "failure"; content: string } | null> {
+  ): Promise<TerminalReportRepair | null> {
     const generation = continuationGeneration(notification);
-    if (generation != null) {
-      const [handleId] = generation.split(":");
-      const cfg = this.config.loadConfigOrDefault();
-      const child = findWorkspaceEntry(cfg, notification.sourceId);
-      const record = await this.findWorkspaceTurnRecordInOwnerChain(
-        this.ownerChain(this.buildAgentTaskIndex(cfg), ownerWorkspaceId),
-        handleId
-      );
-      const manager = this.getWorkspaceTurnManager();
-      if (
-        child == null ||
-        record == null ||
-        manager.workspaceTurnTerminalAttentionGenerationId(record) !== generation
-      ) {
-        return null;
-      }
-      return {
-        kind: record.status === "completed" ? "report" : "failure",
-        content: manager.persistentChildContinuationResultContent(record, child.workspace),
-      };
+    return generation != null
+      ? await this.continuationReportRepairContent(ownerWorkspaceId, notification, generation)
+      : await this.initialReportRepairContent(ownerWorkspaceId, notification.sourceId);
+  }
+
+  /** A continuation's row as its delivery wrote it, from the handle record of that generation. */
+  private async continuationReportRepairContent(
+    ownerWorkspaceId: string,
+    notification: TerminalAttentionNotification,
+    generation: string
+  ): Promise<TerminalReportRepair | null> {
+    const [handleId] = generation.split(":");
+    const cfg = this.config.loadConfigOrDefault();
+    const child = findWorkspaceEntry(cfg, notification.sourceId);
+    const record = await this.findWorkspaceTurnRecordInOwnerChain(
+      this.ownerChain(this.buildAgentTaskIndex(cfg), ownerWorkspaceId),
+      handleId
+    );
+    const manager = this.getWorkspaceTurnManager();
+    if (
+      child == null ||
+      record == null ||
+      manager.workspaceTurnTerminalAttentionGenerationId(record) !== generation
+    ) {
+      return null;
     }
+    return {
+      kind: record.status === "completed" ? "report" : "failure",
+      content: manager.persistentChildContinuationResultContent(record, child.workspace),
+    };
+  }
+
+  /** An initial assignment's row, from the report or failure the child cached for its parent. */
+  private async initialReportRepairContent(
+    ownerWorkspaceId: string,
+    taskId: string
+  ): Promise<TerminalReportRepair | null> {
     const sessionDir = path.join(this.config.sessionsDir, ownerWorkspaceId);
-    const report = await readSubagentReportArtifact(sessionDir, notification.sourceId);
+    const report = await readSubagentReportArtifact(sessionDir, taskId);
     if (report != null) {
       return {
         kind: "report",
         content: formatSubagentReportUserMessage({
-          childWorkspaceId: notification.sourceId,
+          childWorkspaceId: taskId,
           agentType: "agent",
           title: report.title ?? "Subagent report",
           reportMarkdown: report.reportMarkdown,
@@ -15293,18 +15331,17 @@ export class TaskService implements AgentTaskIntegration {
         }),
       };
     }
-    const failure = await readSubagentFailureArtifact(sessionDir, notification.sourceId);
-    return failure != null
-      ? {
-          kind: "failure",
-          content: formatSubagentFailureUserMessage({
-            childWorkspaceId: notification.sourceId,
-            agentType: "agent",
-            errorType: failure.errorType,
-            errorMessage: failure.errorMessage,
-          }),
-        }
-      : null;
+    const failure = await readSubagentFailureArtifact(sessionDir, taskId);
+    if (failure == null) return null;
+    return {
+      kind: "failure",
+      content: formatSubagentFailureUserMessage({
+        childWorkspaceId: taskId,
+        agentType: "agent",
+        errorType: failure.errorType,
+        errorMessage: failure.errorMessage,
+      }),
+    };
   }
 
   /** Acknowledge only durably completed answers, before their receipts can be compacted away. */

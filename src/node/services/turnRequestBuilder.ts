@@ -35,6 +35,7 @@ import {
   resolveScratchDirSpec,
   sessionsDirForCommands,
 } from "@/node/runtime/runtimeScratchDir";
+import type { SessionFiles } from "@/node/services/sessionFiles/sessionFiles";
 import { resolveXumEnvironmentValue } from "@/common/compat/legacyMux";
 import type { MemoryScopeAccess } from "@/common/constants/memory";
 import {
@@ -1293,6 +1294,31 @@ interface PreparedModelAttempt {
  */
 const MAX_TOOL_CATALOG_OVERVIEW_MODELS_PER_WORKSPACE = 4;
 
+/**
+ * The post-compaction attachments a turn's request carries. A bash-only turn has no task_await
+ * (the bridge does not serve it), so its index of compacted reports names the report files under
+ * the workspace's session dir instead, as its bash names that dir.
+ */
+async function postCompactionAttachmentsForToolMode(
+  toolMode: ToolMode,
+  attachments: PostCompactionAttachment[] | null | undefined,
+  session: { sessionsDir: string; files: SessionFiles; workspaceId: string }
+): Promise<PostCompactionAttachment[] | null | undefined> {
+  if (
+    toolMode !== "bashOnly" ||
+    attachments?.some((attachment) => attachment.type === "completed_reports_index") !== true
+  ) {
+    return attachments;
+  }
+  const reportFilesDir = path.join(
+    await sessionsDirForCommands(session.sessionsDir, session.files),
+    session.workspaceId
+  );
+  return attachments.map((attachment) =>
+    attachment.type === "completed_reports_index" ? { ...attachment, reportFilesDir } : attachment
+  );
+}
+
 export class TurnRequestBuilder {
   /** Remote scratch dirs per workspace and runtime config (see RemoteScratchDirCache). */
   private readonly remoteScratchDirs = new RemoteScratchDirCache();
@@ -2544,27 +2570,15 @@ export class TurnRequestBuilder {
     if (turnToolMode.refusal != null) {
       return this.finishWithPreStartError(opts, context, "agent_resolution", turnToolMode.refusal);
     }
-    // A bash-only turn has no task_await (the bridge does not serve it): its index of compacted
-    // reports names the report files instead, as its bash names the session dir.
-    const reportFilesDir =
-      toolMode === "bashOnly" &&
-      postCompactionAttachments?.some((attachment) => attachment.type === "completed_reports_index")
-        ? path.join(
-            await sessionsDirForCommands(
-              this.dependencies.config.sessionsDir,
-              this.dependencies.historyService.files
-            ),
-            workspaceId
-          )
-        : undefined;
-    const requestPostCompactionAttachments =
-      reportFilesDir == null
-        ? postCompactionAttachments
-        : postCompactionAttachments?.map((attachment) =>
-            attachment.type === "completed_reports_index"
-              ? { ...attachment, reportFilesDir }
-              : attachment
-          );
+    const requestPostCompactionAttachments = await postCompactionAttachmentsForToolMode(
+      toolMode,
+      postCompactionAttachments,
+      {
+        sessionsDir: this.dependencies.config.sessionsDir,
+        files: this.dependencies.historyService.files,
+        workspaceId,
+      }
+    );
     // Before any request is sent: compaction prompts never extend the chat's prefix, and
     // the baseline must clear even when the compaction model is not on an Anthropic route.
     if (isCompactionRequest) promptCacheScope.markCompaction();
