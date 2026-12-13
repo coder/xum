@@ -3023,6 +3023,15 @@ export class BackgroundProcessManager extends EventEmitter<BackgroundProcessMana
       if (proc.workspaceId !== ownerWorkspaceId || monitor == null) continue;
       // Offsets only: the wake prompt carries no process output (see bashMonitorWakeReconciler).
       const lastMatch = monitor.retainedMatches[monitor.retainedMatches.length - 1];
+      // An inline read can suppress the cooldown flush. Keep its offset visible for consumption
+      // until retirement, even if persisting the read failed and there is no retained batch.
+      const shownMatch =
+        monitor.armMetadata.durable != null &&
+        monitor.matchedThroughOffset > 0 &&
+        proc.shownThroughOffset >= monitor.matchedThroughOffset;
+      const throughOffset = shownMatch
+        ? monitor.matchedThroughOffset
+        : lastMatch?.matchedThroughOffset;
       snapshots.push({
         processId: proc.id,
         taskId: monitor.armMetadata.taskId,
@@ -3033,7 +3042,7 @@ export class BackgroundProcessManager extends EventEmitter<BackgroundProcessMana
         script: boundBashMonitorRegistryScript(proc.script),
         createdAt: monitor.armMetadata.createdAt,
         ...(monitor.armMetadata.exitWake != null ? { exitWake: monitor.armMetadata.exitWake } : {}),
-        ...(lastMatch != null ? { match: { throughOffset: lastMatch.matchedThroughOffset } } : {}),
+        ...(throughOffset != null ? { match: { throughOffset } } : {}),
         ...(monitor.settlementDisposition != null
           ? {
               terminal: {
