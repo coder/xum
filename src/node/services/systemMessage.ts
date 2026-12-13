@@ -114,9 +114,9 @@ export function promptToolName(toolMode: PromptToolMode, name: string): string {
 const COMMON_XUM_TOOL_COMMANDS = {
   agent_skill_read: "`xum tool agent_skill_read --name <skill>` reads a skill",
   memory:
-    "`xum tool memory --command view --path /memories` lists your notes, and `xum tool memory --command create --path /memories/<scope>/<name>.md --file_text <text>` adds one",
+    "`xum tool memory --command view --path /memories` lists your notes, and `xum tool memory --command create --path /memories/<scope>/<name>.md --file_text $'---\\ndescription: <summary>\\n---\\n<text>'` adds one",
   task: "`xum tool task --agentId <id> --title <role> --prompt <text>` runs a sub-agent and prints its report",
-  task_list: "`xum tool task_list` lists your sub-agents",
+  task_list: "`xum tool task_list` lists your unfinished sub-agents",
   task_send_message:
     "`xum tool task_send_message --task_id <id> --message <text>` messages a sub-agent or peer",
   todo_write:
