@@ -194,6 +194,10 @@ actor DemoServer {
             guard let id = body?["workspaceId"]?.string, let tier = body?["serviceTier"]?.string else { return .badRequest }
             // Only a running turn accepts a nudge; the next send carries the pick either way.
             return .success(["accepted": .bool(state.turns[id] != nil)])
+        case "workspace/setActiveTurnThinkingLevel":
+            guard let id = body?["workspaceId"]?.string, body?["thinkingLevel"]?.string != nil else { return .badRequest }
+            // Only a running turn accepts a nudge; the next send carries the pick either way.
+            return .success(["accepted": .bool(state.turns[id] != nil)])
         case "workspace/resumeStream": return .success(["started": false])
         case "drafts/get": return draftScope(body).map { .ok(state.draftView($0)) } ?? .badRequest
         case "drafts/update": return draftUpdate(body)
