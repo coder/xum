@@ -520,14 +520,33 @@ interface InactiveTaskRemovalUnderPatchLock extends InactiveTaskRemoval {
   readonly patchArtifact: SubagentGitPatchArtifact | null;
 }
 
+/** A bash-monitor wake's read of the child's newest continuation (monitorWakeLateAfter). */
+interface MonitorWakeLatestContinuation {
+  handleId: string;
+  /** When it answered the parent's assignment; a late one passes on the time its report followed. */
+  answeredAt: string | undefined;
+}
+
 /**
  * The lateAfter of a bash-monitor wake's turn. A reported child already gave the parent its final
- * report, so the wake's report is one the parent never asked for: late after that report
- * (reportedAt, which later continuations keep). A wake of an interrupted child stays unmarked:
- * its report can be the first the parent gets.
+ * report, so the wake's report is one the parent never asked for: late after that report. It is
+ * the report of the parent's latest assignment: the first one (reportedAt, which continuations
+ * keep), or the newest continuation that answered new work. A late continuation answered nothing,
+ * so every wake after one answer is late after that answer. A wake of an interrupted child stays
+ * unmarked: its report can be the first the parent gets.
  */
-function monitorWakeLateAfter(child: WorkspaceConfigEntry): string | undefined {
-  return child.taskStatus === "reported" ? child.reportedAt : undefined;
+function monitorWakeLateAfter(
+  child: WorkspaceConfigEntry,
+  latestContinuation: MonitorWakeLatestContinuation | undefined
+): string | undefined {
+  if (child.taskStatus !== "reported") return undefined;
+  // Read before the CAS: it still describes the row only if the row names that continuation.
+  const answeredAt =
+    latestContinuation != null && latestContinuation.handleId === child.taskExecutionId
+      ? latestContinuation.answeredAt
+      : undefined;
+  if (child.reportedAt == null || answeredAt == null) return answeredAt ?? child.reportedAt;
+  return Date.parse(answeredAt) > Date.parse(child.reportedAt) ? answeredAt : child.reportedAt;
 }
 
 /** The parent's row for a sub-agent's agent_report progress update (status in_progress). */
@@ -737,20 +756,56 @@ function normalizeRpcTaskThinkingLevel(value: string | undefined): ThinkingLevel
     : undefined;
 }
 
-function parseTerminalSubagentTaskId(content: string): string | null {
+/**
+ * The assignment a terminal sub-agent row answers: its child, plus the executionVersion that a
+ * continuation's row carries. An initial assignment's row carries none.
+ */
+function terminalReportRowKey(taskId: string, executionVersion: string | undefined): string {
+  return `${taskId}\n${executionVersion ?? ""}`;
+}
+
+/** A synthetic report or failure row's child and assignment key, or null for any other row. */
+function parseTerminalSubagentRow(message: MuxMessage): { taskId: string; key: string } | null {
+  if (message.role !== "user" || message.metadata?.synthetic !== true) return null;
+  const content = message.parts
+    .filter((part): part is Extract<typeof part, { type: "text" }> => part.type === "text")
+    .map((part) => part.text)
+    .join("\n");
   const report = parseSubagentReportEnvelope(content);
-  if (report?.status === "completed") return report.taskId;
+  if (report?.status === "completed") {
+    return {
+      taskId: report.taskId,
+      key: terminalReportRowKey(report.taskId, report.executionVersion),
+    };
+  }
   if (!content.startsWith(SUBAGENT_FAILURE_ENVELOPE_TAG)) return null;
-  return /<task_id>([^\n<]+)<\/task_id>/.exec(content)?.[1] ?? null;
+  const taskId = /<task_id>([^\n<]+)<\/task_id>/.exec(content)?.[1];
+  if (taskId == null) return null;
+  const executionVersion = /<execution_version>([^\n<]+)<\/execution_version>/.exec(content)?.[1];
+  return { taskId, key: terminalReportRowKey(taskId, executionVersion) };
 }
 
 /**
- * What acknowledgeAgentReports learns from one pass over the owner's history, for pending children
- * only: the sequence of each child's newest report row, the receipts that completed answers hold,
- * and the highest request sequence such an answer covered.
+ * The terminal generation a continuation's wake names (`<handle>:<status>:<updatedAt>`), which its
+ * row carries as executionVersion. An initial assignment's wake names none, or only the child's
+ * execution handle, which holds no colon.
+ */
+function continuationGeneration(notification: TerminalAttentionNotification): string | undefined {
+  return notification.generationId?.includes(":") === true ? notification.generationId : undefined;
+}
+
+/** The key of the row a wake announces (terminalReportRowKey). */
+function notificationReportRowKey(notification: TerminalAttentionNotification): string {
+  return terminalReportRowKey(notification.sourceId, continuationGeneration(notification));
+}
+
+/**
+ * What acknowledgeAgentReports learns from one pass over the owner's history, for pending wakes
+ * only: the sequence of the newest row each wake announces (by notificationReportRowKey), the
+ * receipts that completed answers hold, and the highest request sequence such an answer covered.
  */
 interface TerminalReportHistoryScan {
-  readonly terminalSequenceByTaskId: Map<string, number>;
+  readonly terminalSequenceByRowKey: Map<string, number>;
   coveredHistorySequence: number;
   readonly toolReportsByTaskId: Map<string, CompletedTaskReportReceipt[]>;
 }
@@ -760,20 +815,16 @@ type AgentReportConsumption =
   | { kind: "decided"; consumed: boolean }
   | { kind: "continuation"; handleId: string; reports: readonly CompletedTaskReportReceipt[] };
 
-/** Records the history sequence of a synthetic report row that names a pending child. */
+/** Records the history sequence of a synthetic report row that a pending wake announces. */
 function recordTerminalSubagentSequence(
   message: MuxMessage,
-  pendingIds: ReadonlySet<string>,
+  pendingKeys: ReadonlySet<string>,
   scan: TerminalReportHistoryScan
 ): void {
-  const text = message.parts
-    .filter((part): part is Extract<typeof part, { type: "text" }> => part.type === "text")
-    .map((part) => part.text)
-    .join("\n");
-  const taskId = parseTerminalSubagentTaskId(text);
+  const row = parseTerminalSubagentRow(message);
   const historySequence = message.metadata?.historySequence;
-  if (taskId != null && pendingIds.has(taskId) && typeof historySequence === "number") {
-    scan.terminalSequenceByTaskId.set(taskId, historySequence);
+  if (row != null && pendingKeys.has(row.key) && typeof historySequence === "number") {
+    scan.terminalSequenceByRowKey.set(row.key, historySequence);
   }
 }
 
@@ -811,19 +862,20 @@ function collectAssistantReportReceipts(
   scan.coveredHistorySequence = Math.max(scan.coveredHistorySequence, requestHistorySequence);
 }
 
-/** Scans the whole history before any wake is decided: receipts can precede their report rows. */
+/** Scans the whole window before any wake is decided: receipts can precede their report rows. */
 function scanTerminalReportHistory(
   messages: readonly MuxMessage[],
-  pendingIds: ReadonlySet<string>
+  pendingIds: ReadonlySet<string>,
+  pendingKeys: ReadonlySet<string>
 ): TerminalReportHistoryScan {
   const scan: TerminalReportHistoryScan = {
-    terminalSequenceByTaskId: new Map<string, number>(),
+    terminalSequenceByRowKey: new Map<string, number>(),
     coveredHistorySequence: -1,
     toolReportsByTaskId: new Map<string, CompletedTaskReportReceipt[]>(),
   };
   for (const message of messages) {
     if (message.role === "user" && message.metadata?.synthetic === true) {
-      recordTerminalSubagentSequence(message, pendingIds, scan);
+      recordTerminalSubagentSequence(message, pendingKeys, scan);
       continue;
     }
 
@@ -842,7 +894,9 @@ function decideAgentReportConsumption(
   notification: TerminalAttentionNotification,
   scan: TerminalReportHistoryScan
 ): AgentReportConsumption {
-  const terminalSequence = scan.terminalSequenceByTaskId.get(notification.sourceId);
+  const terminalSequence = scan.terminalSequenceByRowKey.get(
+    notificationReportRowKey(notification)
+  );
   const consumed = terminalSequence != null && scan.coveredHistorySequence >= terminalSequence;
   const reports = scan.toolReportsByTaskId.get(notification.sourceId) ?? [];
   if (!consumed && notification.terminalOutcome === "completed" && reports.length > 0) {
@@ -11010,6 +11064,8 @@ export class TaskService implements AgentTaskIntegration {
      * and a reported row makes the turn's reports reach the parent late.
      */
     monitorWake?: true;
+    /** Bash-monitor wakes only: the child's newest continuation, if it has one. */
+    latestContinuation?: MonitorWakeLatestContinuation;
     /**
      * An ancestor's send to a reported child: new work, so the child's reports get a fresh
      * task-wide hold budget (BASH_ONLY_REPORT_HOLD_TASK_MAX_MS). A send to a stopped child, a
@@ -11265,7 +11321,9 @@ export class TaskService implements AgentTaskIntegration {
     // another backend's report of the fresh attempt. Before the CAS, another backend may still
     // report the claimed attempt (interrupted to reported, same id), so lateness is read here too.
     commit.inheritedReport = readInheritedReport(ws);
-    if (plan.params.monitorWake === true) commit.lateAfter = monitorWakeLateAfter(ws);
+    if (plan.params.monitorWake === true) {
+      commit.lateAfter = monitorWakeLateAfter(ws, plan.params.latestContinuation);
+    }
     commit.published = true;
   }
 
@@ -11509,6 +11567,18 @@ export class TaskService implements AgentTaskIntegration {
         // a Stop instead of sending it plainly.
         stopFence: null,
         monitorWake: true,
+        ...(currentExecution != null
+          ? {
+              latestContinuation: {
+                handleId: currentExecution.handleId,
+                answeredAt:
+                  currentExecution.lateAfter ??
+                  (currentExecution.status === "completed"
+                    ? currentExecution.updatedAt
+                    : undefined),
+              },
+            }
+          : {}),
       });
       if (result.success) {
         return Ok(undefined);
@@ -15046,19 +15116,7 @@ export class TaskService implements AgentTaskIntegration {
     if (!historyResult.success) {
       return { deliverableNotificationIds, latestMessageTimestampByTaskId };
     }
-    const existingReportMessages = new Map<string, MuxMessage>();
-    const existingTaskIds = new Set<string>();
-    for (const message of historyResult.data) {
-      if (message.role !== "user" || message.metadata?.synthetic !== true) continue;
-      const taskId = parseTerminalSubagentTaskId(
-        message.parts
-          .filter((part): part is Extract<typeof part, { type: "text" }> => part.type === "text")
-          .map((part) => part.text)
-          .join("\n")
-      );
-      if (taskId == null) continue;
-      existingTaskIds.add(taskId);
-      existingReportMessages.set(taskId, message);
+    const noteTimestamp = (taskId: string, message: MuxMessage) => {
       const timestamp = message.metadata?.timestamp;
       if (typeof timestamp === "number" && Number.isFinite(timestamp)) {
         latestMessageTimestampByTaskId.set(
@@ -15066,17 +15124,36 @@ export class TaskService implements AgentTaskIntegration {
           Math.max(latestMessageTimestampByTaskId.get(taskId) ?? 0, timestamp)
         );
       }
+    };
+    // Each wake's own row, by the assignment it answers: another assignment's row of the same
+    // child (an earlier report, or the cached report on disk) is not this wake's report.
+    const windowRows = new Map<string, MuxMessage>();
+    for (const message of historyResult.data) {
+      const row = parseTerminalSubagentRow(message);
+      if (row == null) continue;
+      windowRows.set(row.key, message);
+      noteTimestamp(row.taskId, message);
     }
+    const compactedRows = await this.findTerminalReportRowsBeforeWindow(
+      ownerWorkspaceId,
+      notifications.map(notificationReportRowKey).filter((key) => !windowRows.has(key))
+    );
+    if (compactedRows == null) {
+      return { deliverableNotificationIds, latestMessageTimestampByTaskId };
+    }
+    for (const row of compactedRows.values()) noteTimestamp(row.taskId, row.message);
 
     const workspaceTurnMuxMetadata =
       await this.getWorkspaceTurnManager().getActiveWorkspaceTurnMuxMetadataForWorkspace(
         ownerWorkspaceId
       );
-    const sessionDir = path.join(this.config.sessionsDir, ownerWorkspaceId);
     for (const notification of notifications) {
-      if (existingTaskIds.has(notification.sourceId)) {
-        const existingMessage = existingReportMessages.get(notification.sourceId);
-        if (existingMessage != null && workspaceTurnMuxMetadata != null) {
+      const key = notificationReportRowKey(notification);
+      const windowMessage = windowRows.get(key);
+      // A row before the boundary was delivered before the compaction, which summarized it.
+      const existingMessage = windowMessage ?? compactedRows.get(key)?.message;
+      if (existingMessage != null) {
+        if (workspaceTurnMuxMetadata != null) {
           const existingCorrelation =
             this.getWorkspaceTurnManager().getWorkspaceTurnMetadataFromValue(
               existingMessage.metadata?.muxMetadata
@@ -15091,11 +15168,11 @@ export class TaskService implements AgentTaskIntegration {
               await this.terminalAttentionStore.markSuperseded(ownerWorkspaceId, notification.id);
               continue;
             }
-          } else {
+          } else if (windowMessage != null) {
             const updatedMessage: MuxMessage = {
-              ...existingMessage,
+              ...windowMessage,
               metadata: {
-                ...existingMessage.metadata,
+                ...windowMessage.metadata,
                 muxMetadata: workspaceTurnMuxMetadata,
               },
             };
@@ -15104,7 +15181,7 @@ export class TaskService implements AgentTaskIntegration {
               updatedMessage
             );
             if (updateResult.success) {
-              existingReportMessages.set(notification.sourceId, updatedMessage);
+              windowRows.set(key, updatedMessage);
               this.workspaceService.emitChatEvent(ownerWorkspaceId, {
                 ...updatedMessage,
                 type: "message",
@@ -15126,33 +15203,8 @@ export class TaskService implements AgentTaskIntegration {
         continue;
       }
 
-      const report = await readSubagentReportArtifact(sessionDir, notification.sourceId);
-      const failure =
-        report == null
-          ? await readSubagentFailureArtifact(sessionDir, notification.sourceId)
-          : null;
-      const content = report
-        ? formatSubagentReportUserMessage({
-            childWorkspaceId: notification.sourceId,
-            agentType: "agent",
-            title: report.title ?? "Subagent report",
-            reportMarkdown: report.reportMarkdown,
-            status: "completed",
-            ...(report.model != null ? { model: report.model } : {}),
-            ...(report.thinkingLevel != null ? { thinkingLevel: report.thinkingLevel } : {}),
-            ...(report.structuredOutput !== undefined
-              ? { structuredOutput: report.structuredOutput }
-              : {}),
-          })
-        : failure
-          ? formatSubagentFailureUserMessage({
-              childWorkspaceId: notification.sourceId,
-              agentType: "agent",
-              errorType: failure.errorType,
-              errorMessage: failure.errorMessage,
-            })
-          : null;
-      if (content == null) {
+      const repair = await this.terminalReportRepairContent(ownerWorkspaceId, notification);
+      if (repair == null) {
         log.warn("Superseding terminal sub-agent attention with no durable result", {
           ownerWorkspaceId,
           taskId: notification.sourceId,
@@ -15163,9 +15215,9 @@ export class TaskService implements AgentTaskIntegration {
 
       const timestamp = Date.now();
       const message = createMuxMessage(
-        report != null ? createTaskReportMessageId() : createTaskFailureMessageId(),
+        repair.kind === "report" ? createTaskReportMessageId() : createTaskFailureMessageId(),
         "user",
-        content,
+        repair.content,
         {
           timestamp,
           synthetic: true,
@@ -15183,11 +15235,76 @@ export class TaskService implements AgentTaskIntegration {
         continue;
       }
       this.workspaceService.emitChatEvent(ownerWorkspaceId, { ...message, type: "message" });
-      existingTaskIds.add(notification.sourceId);
+      windowRows.set(key, message);
       latestMessageTimestampByTaskId.set(notification.sourceId, timestamp);
       deliverableNotificationIds.add(notification.id);
     }
     return { deliverableNotificationIds, latestMessageTimestampByTaskId };
+  }
+
+  /**
+   * The row a wake's missing report is posted again as, from that wake's own assignment: a
+   * continuation's handle record (the cached report on disk is the initial assignment's, and a
+   * continuation never writes it), or an initial assignment's cached report or failure. Null when
+   * that assignment left no durable result.
+   */
+  private async terminalReportRepairContent(
+    ownerWorkspaceId: string,
+    notification: TerminalAttentionNotification
+  ): Promise<{ kind: "report" | "failure"; content: string } | null> {
+    const generation = continuationGeneration(notification);
+    if (generation != null) {
+      const [handleId] = generation.split(":");
+      const cfg = this.config.loadConfigOrDefault();
+      const child = findWorkspaceEntry(cfg, notification.sourceId);
+      const record = await this.findWorkspaceTurnRecordInOwnerChain(
+        this.ownerChain(this.buildAgentTaskIndex(cfg), ownerWorkspaceId),
+        handleId
+      );
+      const manager = this.getWorkspaceTurnManager();
+      if (
+        child == null ||
+        record == null ||
+        manager.workspaceTurnTerminalAttentionGenerationId(record) !== generation
+      ) {
+        return null;
+      }
+      return {
+        kind: record.status === "completed" ? "report" : "failure",
+        content: manager.persistentChildContinuationResultContent(record, child.workspace),
+      };
+    }
+    const sessionDir = path.join(this.config.sessionsDir, ownerWorkspaceId);
+    const report = await readSubagentReportArtifact(sessionDir, notification.sourceId);
+    if (report != null) {
+      return {
+        kind: "report",
+        content: formatSubagentReportUserMessage({
+          childWorkspaceId: notification.sourceId,
+          agentType: "agent",
+          title: report.title ?? "Subagent report",
+          reportMarkdown: report.reportMarkdown,
+          status: "completed",
+          ...(report.model != null ? { model: report.model } : {}),
+          ...(report.thinkingLevel != null ? { thinkingLevel: report.thinkingLevel } : {}),
+          ...(report.structuredOutput !== undefined
+            ? { structuredOutput: report.structuredOutput }
+            : {}),
+        }),
+      };
+    }
+    const failure = await readSubagentFailureArtifact(sessionDir, notification.sourceId);
+    return failure != null
+      ? {
+          kind: "failure",
+          content: formatSubagentFailureUserMessage({
+            childWorkspaceId: notification.sourceId,
+            agentType: "agent",
+            errorType: failure.errorType,
+            errorMessage: failure.errorMessage,
+          }),
+        }
+      : null;
   }
 
   /** Acknowledge only durably completed answers, before their receipts can be compacted away. */
@@ -15208,8 +15325,57 @@ export class TaskService implements AgentTaskIntegration {
       return consumedIds;
     }
 
-    const scan = scanTerminalReportHistory(historyResult.data, pendingIds);
+    const pendingKeys = new Set(pending.map(notificationReportRowKey));
+    const scan = scanTerminalReportHistory(historyResult.data, pendingIds, pendingKeys);
+    // A wake whose row is before the window was delivered before a compaction: an answer in the
+    // window covers it like a row in the window.
+    const compacted = await this.findTerminalReportRowsBeforeWindow(
+      ownerWorkspaceId,
+      [...pendingKeys].filter((key) => !scan.terminalSequenceByRowKey.has(key))
+    );
+    for (const [key, row] of compacted ?? []) {
+      const historySequence = row.message.metadata?.historySequence;
+      if (typeof historySequence === "number") {
+        scan.terminalSequenceByRowKey.set(key, historySequence);
+      }
+    }
     return await this.markConsumedAgentReports(ownerWorkspaceId, pending, scan, consumedIds);
+  }
+
+  /**
+   * The newest row each key names, for keys whose row is not after the latest compaction
+   * boundary: a compaction moves a delivered report out of the window, not out of history. Reads
+   * the whole history newest first and stops once every key is found, so it runs only for such
+   * keys (rare: a wake still pending across a compaction). Null when history is unreadable.
+   */
+  private async findTerminalReportRowsBeforeWindow(
+    ownerWorkspaceId: string,
+    keys: readonly string[]
+  ): Promise<Map<string, { taskId: string; message: MuxMessage }> | null> {
+    const found = new Map<string, { taskId: string; message: MuxMessage }>();
+    if (keys.length === 0) return found;
+    const wanted = new Set(keys);
+    const read = await this.historyService.iterateFullHistory(
+      ownerWorkspaceId,
+      "backward",
+      (messages) => {
+        for (const message of messages) {
+          const row = parseTerminalSubagentRow(message);
+          if (row != null && wanted.has(row.key) && !found.has(row.key)) {
+            found.set(row.key, { taskId: row.taskId, message });
+          }
+        }
+        return found.size < wanted.size;
+      }
+    );
+    if (!read.success) {
+      log.warn("Failed to look up compacted terminal sub-agent rows", {
+        ownerWorkspaceId,
+        error: read.error,
+      });
+      return null;
+    }
+    return found;
   }
 
   /**
@@ -15222,25 +15388,17 @@ export class TaskService implements AgentTaskIntegration {
     scan: TerminalReportHistoryScan,
     consumedIds: Set<string>
   ): Promise<ReadonlySet<string>> {
-    const index = this.buildAgentTaskIndex(this.config.loadConfigOrDefault());
-    const owners = [
-      ownerWorkspaceId,
-      ...this.listAncestorWorkspaceIdsUsingParentById(index.parentById, ownerWorkspaceId),
-    ];
+    const owners = this.ownerChain(
+      this.buildAgentTaskIndex(this.config.loadConfigOrDefault()),
+      ownerWorkspaceId
+    );
     for (const notification of pending) {
       const decision = decideAgentReportConsumption(notification, scan);
       let consumed: boolean;
       if (decision.kind === "decided") {
         consumed = decision.consumed;
       } else {
-        let record: WorkspaceTurnTaskHandleRecord | null = null;
-        for (const ownerId of owners) {
-          record = await this.getWorkspaceTurnManager().getWorkspaceTurnRecord(
-            ownerId,
-            decision.handleId
-          );
-          if (record != null) break;
-        }
+        const record = await this.findWorkspaceTurnRecordInOwnerChain(owners, decision.handleId);
         consumed = this.continuationReceiptConsumes(notification, record, decision.reports);
       }
       if (consumed) {
@@ -15249,6 +15407,29 @@ export class TaskService implements AgentTaskIntegration {
       }
     }
     return consumedIds;
+  }
+
+  /** The owner and its ancestors: any of them may own a continuation of the owner's child. */
+  private ownerChain(
+    index: ReturnType<TaskService["buildAgentTaskIndex"]>,
+    ownerWorkspaceId: string
+  ): string[] {
+    return [
+      ownerWorkspaceId,
+      ...this.listAncestorWorkspaceIdsUsingParentById(index.parentById, ownerWorkspaceId),
+    ];
+  }
+
+  /** A handle's record from the first owner in the chain that holds it. */
+  private async findWorkspaceTurnRecordInOwnerChain(
+    owners: readonly string[],
+    handleId: string
+  ): Promise<WorkspaceTurnTaskHandleRecord | null> {
+    for (const ownerId of owners) {
+      const record = await this.getWorkspaceTurnManager().getWorkspaceTurnRecord(ownerId, handleId);
+      if (record != null) return record;
+    }
+    return null;
   }
 
   /** A continuation is consumed when a receipt matches its handle's completed turn record. */
