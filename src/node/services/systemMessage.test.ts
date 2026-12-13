@@ -521,8 +521,9 @@ Use clear examples.
         // Flat-only guidance: the checklist, and tools a bash-only agent cannot call by name.
         expect(extractTagContent(flat, "completion-discipline")).not.toBeNull();
         expect(extractTagContent(bashOnly, "completion-discipline")).toBeNull();
+        expect(flat).toContain("agent_skill_read");
+        // Flat mode no longer names task_send_message in the prelude (its own description covers replies).
         for (const flatTool of ["agent_skill_read", "task_send_message"]) {
-          expect(flat).toContain(flatTool);
           expect(bashOnly).not.toContain(flatTool);
         }
         // Each memory setting has its own bash-only form, unlike flat mode's.
