@@ -281,6 +281,7 @@ extension DemoServer {
         case "workspace/getFileCompletions": return fileCompletions(workspaceId: id, body: body)
         case "projects/getFileCompletions": return fileCompletions(projectPath: body?["projectPath"]?.string, body: body)
         case "workspace/executeBash": return executeBash(id, body)
+        case "workspace/stageAttachment": return stageAttachment(body)
         case "workspace/getRuntimeStatuses": return runtimeStatuses(body)
         case "workspace/stopRuntime": return stopRuntime(id)
         case "workspace/stats/clear":
@@ -372,6 +373,21 @@ extension DemoServer {
         state.histories[id] = history
         publish(.metadata, ["workspaceId": .string(id), "metadata": .object(metadata)])
         return .ok(.object(["success": true, "metadata": .object(metadata)].merging(reply) { a, _ in a }))
+    }
+
+    /// `workspace.stageAttachment`: the bytes land as a file under the workspace's checkout
+    /// (stageAttachmentService), named and stamped like a real one. Media type nil is the
+    /// octet-stream default the server infers.
+    private func stageAttachment(_ body: JSONValue?) -> Reply {
+        guard let id = body?["workspaceId"]?.string, let filename = body?["filename"]?.string,
+              let dataBase64 = body?["dataBase64"]?.string, let size = body?["sizeBytes"]?.int else { return .badRequest }
+        guard let workspace = state.workspace(id) else { return Self.workspaceNotFound }
+        guard Data(base64Encoded: dataBase64)?.count == size else { return .badRequest }
+        let root = workspace["namedWorkspacePath"]?.string ?? "\(Self.home)/.xum/scratch/\(id)"
+        let media = body?["mediaType"].flatMap { $0.isNull ? nil : $0.string } ?? "application/octet-stream"
+        return .success(["filename": .string(filename), "mediaType": .string(media),
+                         "sizeBytes": .number(Double(size)),
+                         "stagedPath": .string("\(root)/staged/\(UUID().uuidString.lowercased())-\(filename)")])
     }
 
     private func create(_ body: JSONValue?) -> Reply {
