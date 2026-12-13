@@ -161,6 +161,24 @@ struct CreationDraftTests {
         #expect(s.saveError == nil)
     }
 
+    /// A reload with no pending text edit replaces the cached text exactly (the web's fetch()
+    /// replaces): an edit another client made since shows as-is instead of joining behind this
+    /// store's stale copy of the record.
+    @Test func aCleanReloadReplacesTheCachedText() async throws {
+        let server = CreationFakeServer()
+        server.record = record(text: "old")
+        let s = store(server)
+        await s.load()
+        #expect(s.text == "old")
+        server.record = record(text: "desktop replacement")
+        await s.load()
+        #expect(s.text == "desktop replacement")
+        // A desktop clear empties the sheet too.
+        server.record = record(text: "")
+        await s.load()
+        #expect(s.text == "")
+    }
+
     /// A refused save stops Send (the create would lose the draft), and an edit retries it.
     @Test func aRefusedSaveStopsSendUntilAnEditCorrectsIt() async throws {
         let server = CreationFakeServer()
