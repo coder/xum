@@ -106,3 +106,115 @@ struct ServerSettingsStoreSwitchTests {
         await #expect(throws: CancellationError.self) { try await read.value }
     }
 }
+
+/// A failed settings write surfaces as an alert on the page that made it, and a write the
+/// server rejects as unknown input (experiments/set on an older server) names the fix.
+@MainActor
+struct SettingsSaveErrorTests {
+    /// The exact body an older server sends for experiments/set with an id its zod enum lacks
+    /// (reproduced through the oRPC OpenAPIHandler chain; coder/xum#8624).
+    private static let experiment400Body = """
+    {"defined":false,"inferable":false,"code":"BAD_REQUEST","message":"Input validation failed",
+     "data":{"issues":[{"code":"invalid_value","values":["memory","bash-only"],
+       "path":["experimentId"],"message":"Invalid option: expected one of \\"memory\\"|\\"bash-only\\""}]}}
+    """
+
+    private func validation400(path: [String]) -> APIError {
+        let jsonPath = path.map { "\"\($0)\"" }.joined(separator: ",")
+        return .http(400, """
+        {"code":"BAD_REQUEST","message":"Input validation failed",
+         "data":{"issues":[{"code":"invalid_type","path":[\(jsonPath)],"message":"Invalid input"}]}}
+        """)
+    }
+
+    @Test func theReproBodyMatchesTheExperimentIdIssue() {
+        let error = APIError.http(400, Self.experiment400Body)
+        #expect(APIError.validationIssue(error, path: ["experimentId"]))
+        #expect(!APIError.validationIssue(error, path: ["enabled"]))
+    }
+
+    @Test func aWrongPathOrCodeDoesNotMatch() {
+        #expect(!APIError.validationIssue(validation400(path: ["experimentId", "nested"]), path: ["experimentId"]))
+        #expect(APIError.validationIssue(validation400(path: ["experimentId"]), path: ["experimentId"]))
+        #expect(!APIError.validationIssue(APIError.http(400, "{\"code\":\"FORBIDDEN\"}"), path: ["experimentId"]))
+        #expect(!APIError.validationIssue(APIError.http(400, "{\"message\":\"Input validation failed\"}"), path: ["experimentId"]),
+                "No structured issues: nothing to match, the localized text stays")
+    }
+
+    private func store(_ net: HeldCalls) -> ServerSettingsStore {
+        ServerSettingsStore(call: net.call, currentServerID: { net.current })
+    }
+
+    private func settle() async {
+        for _ in 0..<50 { await Task.yield() }
+    }
+
+    @Test func anUnknownExperimentNamesTheServerUpdate() async throws {
+        let net = HeldCalls()
+        let s = store(net)
+        let load = Task { await s.load(serverID: "A") }
+        try await net.waitFor(server: "A", "config/getConfig")
+        try await net.answer(server: "A", "config/getConfig", ["experiments": ["memory": true]])
+        await load.value
+
+        let write = Task { await s.send(SettingsCalls.experiment("bash-only", true), optimistic: { c in
+            c = c.mergePatched(with: ["experiments": ["bash-only": true]])
+        }) }
+        try await net.waitFor(server: "A", "experiments/set")
+        try await net.fail(server: "A", "experiments/set", APIError.http(400, Self.experiment400Body))
+        // The failed write re-reads the config before it settles.
+        try await net.waitFor(server: "A", "config/getConfig")
+        try await net.answer(server: "A", "config/getConfig", ["experiments": ["memory": true]])
+        await write.value
+        await settle()
+
+        #expect(s.saveError == ServerSettingsStore.experimentMissingText)
+        #expect(s.experiment("bash-only") == false, "The optimistic toggle reverts to the saved config")
+        #expect(s.experiment("memory") == true)
+    }
+
+    @Test func aGenericValidationFailureKeepsTheServerText() async throws {
+        let net = HeldCalls()
+        let s = store(net)
+        let load = Task { await s.load(serverID: "A") }
+        try await net.waitFor(server: "A", "config/getConfig")
+        try await net.answer(server: "A", "config/getConfig", [:])
+        await load.value
+
+        let write = Task { await s.send(SettingsCall("experiments/set", ["experimentId": "bash-only", "enabled": true])) }
+        try await net.waitFor(server: "A", "experiments/set")
+        try await net.fail(server: "A", "experiments/set", APIError.http(400, "{\"message\":\"Input validation failed\"}"))
+        try await net.waitFor(server: "A", "config/getConfig")
+        try await net.answer(server: "A", "config/getConfig", [:])
+        await write.value
+        await settle()
+        #expect(s.saveError == "Input validation failed")
+    }
+
+    @Test func aSuccessfulWriteClearsAPreviousFailure() async throws {
+        let net = HeldCalls()
+        let s = store(net)
+        let load = Task { await s.load(serverID: "A") }
+        try await net.waitFor(server: "A", "config/getConfig")
+        try await net.answer(server: "A", "config/getConfig", [:])
+        await load.value
+
+        let failed = Task { await s.send(SettingsCall("experiments/set", ["experimentId": "bash-only", "enabled": true])) }
+        try await net.waitFor(server: "A", "experiments/set")
+        try await net.fail(server: "A", "experiments/set", APIError.http(400, "{\"message\":\"Input validation failed\"}"))
+        try await net.waitFor(server: "A", "config/getConfig")
+        try await net.answer(server: "A", "config/getConfig", [:])
+        await failed.value
+        await settle()
+        #expect(s.saveError != nil)
+
+        let ok = Task { await s.send(SettingsCalls.experiment("memory", true)) }
+        try await net.waitFor(server: "A", "experiments/set")
+        try await net.answer(server: "A", "experiments/set", .null)
+        try await net.waitFor(server: "A", "config/getConfig")
+        try await net.answer(server: "A", "config/getConfig", [:])
+        await ok.value
+        await settle()
+        #expect(s.saveError == nil)
+    }
+}

@@ -264,6 +264,8 @@ final class ServerSettingsStore {
     private(set) var loadError: String?
     /// The last failed write, shown by the page that made it.
     var saveError: String?
+    /// AppConfigStore's copy for a chat write the server rejected: Settings shows none.
+    static let experimentMissingText = "This server's Xum version doesn't have this experiment. Update the server in Settings › Server › Updates to use it."
     /// The last failed write made from a chat, shown there for a moment with the web's
     /// AppConfigStore copy.
     private var chatSaveFailure: ChatSaveFailure?
@@ -280,6 +282,13 @@ final class ServerSettingsStore {
     /// AppConfigStore's `isAbortError` test: with no answer from the server, the write may have landed.
     private static func chatSaveFailureMessage(for error: Error) -> String {
         if case .transport? = error as? APIError { chatSaveUnconfirmedText } else { chatSaveFailureText }
+    }
+
+    /// A Settings write the server rejected as unknown input (experiments/set on an older
+    /// server) gets the update-the-server copy; anything else keeps the error's own text.
+    private static func saveFailureMessage(for error: Error) -> String {
+        if APIError.validationIssue(error, path: ["experimentId"]) { experimentMissingText }
+        else { error.localizedDescription }
     }
 
     func dismissChatSaveFailure(_ id: Int) {
@@ -376,7 +385,7 @@ final class ServerSettingsStore {
             } catch {
                 guard self.currentServerID() == server else { return }
                 switch origin {
-                case .settingsPage: self.saveError = error.localizedDescription
+                case .settingsPage: self.saveError = Self.saveFailureMessage(for: error)
                 case .chat(let workspaceId):
                     self.chatSaveFailureSeq += 1
                     self.chatSaveFailure = ChatSaveFailure(id: self.chatSaveFailureSeq, workspaceId: workspaceId,

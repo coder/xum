@@ -1,7 +1,7 @@
 import SwiftUI
 
 /// A server settings page: loads `config.getConfig` for the current server, shows loading and
-/// error states, and reports a failed write above the rows.
+/// error states, and reports a failed write in an alert.
 struct ServerSettingsPage<Content: View>: View {
     @Environment(AppModel.self) private var model
     let title: String
@@ -16,23 +16,12 @@ struct ServerSettingsPage<Content: View>: View {
         Group {
             if store.config != nil, store.loadedServerID == model.servers.currentID {
                 List {
-                    if let error = store.saveError {
-                        Section {
-                            ErrorAlertBox(message: "Couldn't save the setting", detail: error) {
-                                Button("Dismiss") { store.saveError = nil }
-                                    .buttonStyle(.plain)
-                                    .textStyle(.callout)
-                                    .foregroundStyle(XumColor.contentLink)
-                            }
-                            .listRowBackground(Color.clear)
-                            .listRowInsets(EdgeInsets())
-                        }
-                    }
                     content(store)
                 }
                 .listStyle(.insetGrouped)
                 .scrollContentBackground(.hidden)
                 .refreshable { await reload() }
+                .saveErrorAlert(store)
             } else if let error = store.loadError {
                 ContentUnavailableView {
                     Label("Couldn't load \(title)", systemImage: "exclamationmark.triangle")
@@ -56,6 +45,33 @@ struct ServerSettingsPage<Content: View>: View {
     private func reload() async {
         await model.serverSettings.load(serverID: model.servers.currentID)
         await load?()
+    }
+}
+
+/// A failed settings write as an alert on the page that made it: the reason may scroll far
+/// below the row that failed, and the iOS-native display for a failed action is an alert.
+extension View {
+    func saveErrorAlert(_ store: ServerSettingsStore) -> some View {
+        alert("Couldn't Save Setting", isPresented: Binding(
+            get: { store.saveError != nil },
+            set: { if !$0 { store.saveError = nil } }
+        ), actions: {
+            Button("OK") { store.saveError = nil }
+        }, message: {
+            Text(store.saveError ?? "")
+        })
+    }
+
+    /// The same alert for a view whose failed write keeps its own `@State` error.
+    func saveErrorAlertBinding(_ error: Binding<String?>) -> some View {
+        alert("Couldn't Save Setting", isPresented: Binding(
+            get: { error.wrappedValue != nil },
+            set: { if !$0 { error.wrappedValue = nil } }
+        ), actions: {
+            Button("OK") { error.wrappedValue = nil }
+        }, message: {
+            Text(error.wrappedValue ?? "")
+        })
     }
 }
 
