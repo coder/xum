@@ -10,6 +10,8 @@ enum AppSheet: Identifiable, Hashable {
     case signIn(serverID: String)
     case archived
     case projects
+    /// The current server's analytics dashboard.
+    case analytics
 
     var id: String {
         switch self {
@@ -19,6 +21,7 @@ enum AppSheet: Identifiable, Hashable {
         case .signIn(let id): "signin-\(id)"
         case .archived: "archived"
         case .projects: "projects"
+        case .analytics: "analytics"
         }
     }
 }
@@ -190,6 +193,19 @@ final class AppModel {
     /// `workspaceId` is the chat whose bell made the change, where a failure shows.
     func setNotifyAutoEnable(_ scope: String, _ enabled: Bool, from workspaceId: String) async {
         await sendNotifyPatch(NotifyPreferences.setAutoEnablePatch(scope, enabled), from: workspaceId)
+    }
+
+    /// The analytics sheet's `ui.analytics*` filter writes (its range, time-zone mode and timing
+    /// metric), which the web dashboard shares. The snapshot must be loaded for this server first
+    /// — before Settings ever opened, `serverConfig` ignores the patched snapshot — the same rule
+    /// as the bell's writes. The sheet is not a Settings page, so a failure is not its error.
+    func setAnalyticsPreference(_ key: String, _ value: JSONValue) async {
+        let serverID = servers.currentID
+        if serverSettings.loadedServerID != serverID {
+            await serverSettings.load(serverID: serverID)
+        }
+        guard servers.currentID == serverID else { return }
+        await serverSettings.setPreference(["ui", key], value, from: .sheet)
     }
 
     @ObservationIgnored private var configTask: Task<Void, Never>?
@@ -810,6 +826,11 @@ final class AppModel {
     func openServers(_ route: ServersRoute? = nil) {
         serversPath = route.map { [$0] } ?? []
         sheet = .servers
+    }
+
+    /// Opens the current server's analytics dashboard (the web's title bar chart button).
+    func openAnalytics() {
+        sheet = .analytics
     }
 
     /// Live chats, most recent last. Each holds an SSE stream and a transcript, so only the
