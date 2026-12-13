@@ -6,7 +6,8 @@
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { afterAll, describe, expect, it, mock } from "bun:test";
-import type { ToolExecutionOptions } from "ai";
+import assert from "node:assert";
+import type { Tool, ToolExecutionOptions } from "ai";
 import { resolveBackgroundWorkAttentionPolicy } from "@/common/types/backgroundWorkAttention";
 import { Ok } from "@/common/types/result";
 import type { WorkflowRunRecord } from "@/common/types/workflow";
@@ -14,6 +15,7 @@ import type { TaskService } from "@/node/services/taskService";
 import type { WorkspaceTurnManager } from "@/node/services/workspaceTurnManager";
 import type { StartedWork } from "@/node/services/xumToolBridge/bridgeCallLog";
 import { bridgedCallContext } from "@/node/services/xumToolBridge/bridgedCall";
+import { parseBridgedInput } from "@/node/services/xumToolBridge/bridgedTools";
 import { createTaskTool } from "./task";
 import { createTaskSendMessageTool } from "./task_send_message";
 import { createWorkflowRunTool } from "./workflow_run";
@@ -321,6 +323,8 @@ describe("bridged task_send_message", () => {
     /** The relation the send found, when it differs from the one checked before it. */
     relation?: "target_ancestor";
     sendThrows?: boolean;
+    /** The tool of a bash-only turn, whose schema takes wait. */
+    bashOnly?: boolean;
   }) {
     const report = Promise.withResolvers<Answer>();
     const turn = Promise.withResolvers<Answer>();
@@ -383,6 +387,7 @@ describe("bridged task_send_message", () => {
     const turnManager = turnRecordDouble();
     const tool = createTaskSendMessageTool({
       ...createTestToolConfig(tempDir.path, { workspaceId: "parent" }),
+      ...(params.bashOnly === true ? { bashVariant: "bashOnly" as const } : {}),
       taskService,
       workspaceTurnManager: {
         waitForWorkspaceTurn,
@@ -410,7 +415,7 @@ describe("bridged task_send_message", () => {
     const { tool, report, order, waitForWorkspaceTurn } = setup({ descendant: true });
     const { options, started } = bridgedOptions();
 
-    const call = tool.execute({ task_id: "child-1", message: "go on" }, options);
+    const call = tool.execute({ task_id: "child-1", message: "go on", wait: true }, options);
     report.resolve({ reportMarkdown: "next report" });
 
     expect(await call).toEqual({
@@ -432,7 +437,7 @@ describe("bridged task_send_message", () => {
     });
     const { options } = bridgedOptions();
 
-    const call = tool.execute({ task_id: "child-1", message: "go on" }, options);
+    const call = tool.execute({ task_id: "child-1", message: "go on", wait: true }, options);
     turn.resolve({ reportMarkdown: "TWO" });
 
     expect(await call).toEqual({ status: "reported", taskId: "child-1", reportMarkdown: "TWO" });
@@ -452,7 +457,7 @@ describe("bridged task_send_message", () => {
     });
     const { options } = bridgedOptions(cliDies);
 
-    const call = tool.execute({ task_id: "child-1", message: "go on" }, options);
+    const call = tool.execute({ task_id: "child-1", message: "go on", wait: true }, options);
     if (!cliDies) turn.resolve({ reportMarkdown: "TWO" });
     await call.catch(() => undefined);
 
@@ -476,7 +481,7 @@ describe("bridged task_send_message", () => {
     report.resolve({ reportMarkdown: "previous report" });
     const { options } = bridgedOptions();
 
-    const call = tool.execute({ task_id: "child-1", message: "go on" }, options);
+    const call = tool.execute({ task_id: "child-1", message: "go on", wait: true }, options);
     turn.resolve({ reportMarkdown: "TWO" });
 
     expect(await call).toEqual({ status: "reported", taskId: "child-1", reportMarkdown: "TWO" });
@@ -491,7 +496,7 @@ describe("bridged task_send_message", () => {
     });
     const { options } = bridgedOptions();
 
-    const call = tool.execute({ task_id: "child-1", message: "go on" }, options);
+    const call = tool.execute({ task_id: "child-1", message: "go on", wait: true }, options);
     turn.resolve({ reportMarkdown: "THREE" });
 
     expect(await call).toEqual({ status: "reported", taskId: "child-1", reportMarkdown: "THREE" });
@@ -503,9 +508,9 @@ describe("bridged task_send_message", () => {
     const { tool, released } = setup({ descendant: true, snapshotFailsAfterSend: true });
     const { options } = bridgedOptions();
 
-    await expect(tool.execute({ task_id: "child-1", message: "go on" }, options)).rejects.toThrow(
-      "config read failed"
-    );
+    await expect(
+      tool.execute({ task_id: "child-1", message: "go on", wait: true }, options)
+    ).rejects.toThrow("config read failed");
     expect(released).toEqual(["hold"]);
   });
 
@@ -516,7 +521,7 @@ describe("bridged task_send_message", () => {
     });
     const { options } = bridgedOptions();
 
-    const call = tool.execute({ task_id: "child-1", message: "also this" }, options);
+    const call = tool.execute({ task_id: "child-1", message: "also this", wait: true }, options);
     turn.resolve({ reportMarkdown: "both done" });
 
     expect(await call).toEqual({
@@ -547,9 +552,9 @@ describe("bridged task_send_message", () => {
     const { tool, released } = setup({ descendant: true, sendThrows: true });
     const { options } = bridgedOptions();
 
-    await expect(tool.execute({ task_id: "child-1", message: "go on" }, options)).rejects.toThrow(
-      "config write failed"
-    );
+    await expect(
+      tool.execute({ task_id: "child-1", message: "go on", wait: true }, options)
+    ).rejects.toThrow("config write failed");
     expect(released).toEqual(["hold"]);
   });
 
@@ -560,13 +565,78 @@ describe("bridged task_send_message", () => {
     });
     const { options } = bridgedOptions();
 
-    expect(await tool.execute({ task_id: "child-1", message: "go on" }, options)).toEqual({
+    expect(
+      await tool.execute({ task_id: "child-1", message: "go on", wait: true }, options)
+    ).toEqual({
       status: "accepted",
       taskId: "child-1",
       targetRelation: "ancestor",
     });
     expect(released).toEqual(["hold"]);
     expect(stopDescendantAgentTask).not.toHaveBeenCalled();
+  });
+
+  /** Settles to "pending" when the call is still waiting once its send went out. */
+  async function settledAtOnce(call: Promise<unknown>): Promise<unknown> {
+    return await Promise.race([call, Bun.sleep(50).then(() => "pending")]);
+  }
+
+  it.each([
+    [
+      "an idle reported descendant",
+      { delivery: "reactivated" as const, executionTaskId: "wst_turn" },
+    ],
+    ["a running descendant", { delivery: "accepted" as const }],
+  ])(
+    "without wait, returns the delivery to %s at once and stops nothing",
+    async (_case, delivery) => {
+      const { tool, holdNextAgentReport, waitForWorkspaceTurn, stopDescendantAgentTask } = setup({
+        descendant: true,
+        delivery,
+      });
+      const { options } = bridgedOptions(true);
+
+      expect(
+        await settledAtOnce(tool.execute({ task_id: "child-1", message: "go on" }, options))
+      ).toMatchObject({ status: delivery.delivery, taskId: "child-1" });
+      // Nothing waits for the answer, so the CLI process ending stops nothing.
+      expect(holdNextAgentReport).not.toHaveBeenCalled();
+      expect(waitForWorkspaceTurn).not.toHaveBeenCalled();
+      expect(stopDescendantAgentTask).not.toHaveBeenCalled();
+    }
+  );
+
+  it("without wait, a broadcast to several descendants returns every delivery at once", async () => {
+    const { tool } = setup({ descendant: true });
+    const sends = ["child-1", "child-2", "child-3"].map((taskId) =>
+      settledAtOnce(tool.execute({ task_id: taskId, message: "status?" }, bridgedOptions().options))
+    );
+
+    expect(await Promise.all(sends)).toEqual([
+      { status: "accepted", taskId: "child-1", targetRelation: "descendant" },
+      { status: "accepted", taskId: "child-2", targetRelation: "descendant" },
+      { status: "accepted", taskId: "child-3", targetRelation: "descendant" },
+    ]);
+  });
+
+  it("takes wait only in a bash-only turn, where it returns the child's answer", async () => {
+    const { tool: flatTool } = setup({ descendant: true });
+    const { tool, turn } = setup({
+      descendant: true,
+      delivery: { delivery: "reactivated", executionTaskId: "wst_turn" },
+      bashOnly: true,
+    });
+    const input = { task_id: "child-1", message: "go on", wait: true };
+    // A flat turn waits with task_await, so its schema has no wait.
+    expect((await parseBridgedInput(flatTool as unknown as Tool, input)).ok).toBe(false);
+    const parsed = await parseBridgedInput(tool as unknown as Tool, input);
+    assert(parsed.ok, "a bash-only turn's schema must take wait");
+
+    const call = tool.execute(parsed.value, bridgedOptions().options);
+    expect(await settledAtOnce(call)).toBe("pending");
+    turn.resolve({ reportMarkdown: "TWO" });
+
+    expect(await call).toEqual({ status: "reported", taskId: "child-1", reportMarkdown: "TWO" });
   });
 
   it("stops the child when the CLI process ends before the answer", async () => {
@@ -576,7 +646,7 @@ describe("bridged task_send_message", () => {
     });
     const { options } = bridgedOptions(true);
 
-    const call = tool.execute({ task_id: "child-1", message: "go on" }, options);
+    const call = tool.execute({ task_id: "child-1", message: "go on", wait: true }, options);
 
     await expect(call).rejects.toThrow(/stopped/);
     expect(stopDescendantAgentTask).toHaveBeenCalledWith("parent", "child-1");

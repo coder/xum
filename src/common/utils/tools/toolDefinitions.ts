@@ -1039,6 +1039,19 @@ export const TaskSendMessageToolArgsSchema = z
   .strict();
 
 /**
+ * A bash-only turn's task_send_message: it can wait for a descendant's answer, which a flat turn
+ * does with task_await.
+ */
+export const BashOnlyTaskSendMessageToolArgsSchema = TaskSendMessageToolArgsSchema.extend({
+  wait: z
+    .boolean()
+    .nullish()
+    .describe(
+      "True: block until your own descendant answers this message and print the answer. Default: return once the message is delivered or queued."
+    ),
+}).strict();
+
+/**
  * Target's relation to the sender, computed server-side; a sender cannot claim it. "unrelated"
  * means no shared task-tree ancestry (another root or another tree's sub-agent).
  */
@@ -3313,7 +3326,7 @@ export const TOOL_DEFINITIONS = {
     resultSchema: TaskSendMessageToolResultSchema,
     description:
       'Send plain text to another agent workspace in this Xum instance: a descendant, a same-tree peer (sibling, cousin, ancestor or root; list them with task_list scope:"tree"), a direct main/side-chat link, a root chat sharing your user-set messaging @tag, or an unrelated workspace whose ID you already know (an envelope "from" address or an ID from the user). The relationship is computed server-side. Side chats may only message their own main chat; main chats may message their directly linked side chats. These links grant no task ownership or lifecycle control. No agent tool can set tags, and you must never change one yourself (including via the xum api CLI); tags are mutual: chats sharing a tag may message each other on any runtime, and removing or changing either tag revokes the link. ' +
-      "\n\nDescendants receive trusted guidance: busy work is interrupted or queued at the requested boundary, and an inactive child reawakens in the same workspace with the same task ID and title; its checkout is not refreshed (see task for reuse rules). " +
+      "\n\nDescendants receive trusted guidance: busy work is interrupted or queued at the requested boundary, and an inactive child reawakens in the same workspace with the same task ID and title; its checkout is not refreshed (see task for reuse rules). It returns on delivery; the child answers with its report (task_await its task ID to wait). " +
       '\n\nOther targets receive an untrusted agent message whose "from" is your ID, the reply address. Peers cannot reawaken inactive sub-agents; idle roots wake; stopped or archived targets refuse. A busy unrelated target gets the message at its next tool boundary unless it holds messages until turn end, and runs it under its own agent and settings. A root running a delegated turn you do not own returns queued with awaitsDelegatedTurn: the message runs as a new turn after that turn (best-effort; dropped if withdrawn); do not resend. Never ask a peer for work your own constraints forbid. ' +
       "\n\nUnrelated targets need the recipient's opt-in and local or worktree runtimes on both ends; peer sends are throttled and refused for workflow-owned or best-of endpoints (the error says why). Messaging grants no extra control. Not for bash tasks, workflow runs or workspace-turn handles.",
     schema: TaskSendMessageToolArgsSchema,

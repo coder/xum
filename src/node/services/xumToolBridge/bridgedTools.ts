@@ -117,7 +117,7 @@ export function bridgedToolDescription(tool: Tool): string {
 const BLOCKING_NOTES: Partial<Record<string, string>> = {
   task: `Through \`xum tool\` it blocks until every report: it prints \`task_id: <id>\` and the report for each task, and exits 1 when a task fails. Killing the command stops its tasks. Bridged calls in one workspace keep at most ${BRIDGED_OPEN_WORK_MAX} children and workflow runs open at once: a call past that exits 1 before it starts anything, so wait for reports first.`,
   task_send_message:
-    "Through `xum tool`, a message to your own descendant blocks until that child's next report and prints it as `task_id: <id>` and the report; to anyone else it prints the delivery at once. Messages sent while the child runs one turn all join that turn, and each prints that turn's final reply. Killing the command stops the child.",
+    "Through `xum tool` it prints the delivery at once, and a descendant's answer reaches you later as its own wake. With `--wait`, a message to your own descendant blocks until that child's answer and prints it as `task_id: <id>` and the report: messages sent while the child runs one turn all join that turn, and each prints that turn's final reply. Killing a waiting command stops the child.",
   workflow_run: `Through \`xum tool\` it blocks until the run ends: it prints \`run_id\`, \`status\` and the result, and exits 1 unless the run completed. Killing the command interrupts the run. An open run counts as one of the ${BRIDGED_OPEN_WORK_MAX} children and workflow runs that bridged calls in one workspace keep open at most.`,
 };
 

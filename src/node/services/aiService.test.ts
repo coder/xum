@@ -6360,7 +6360,8 @@ describe("AIService.streamMessage compaction boundary slicing", () => {
         label: "root exec",
         agentId: "exec",
         overrides: {},
-        toolChars: 46_000,
+        // The task_send_message return-on-delivery sentence (about 46020 in CI).
+        toolChars: 46_100,
         // The memory guidance asks for transcript sources (measured 6524).
         systemChars: 6_600,
       },
@@ -6376,16 +6377,18 @@ describe("AIService.streamMessage compaction boundary slicing", () => {
         label: "exec sub-agent",
         agentId: "exec",
         overrides: { parentWorkspaceId: "parent-workspace", agentId: "exec" },
-        // The task_await wake-cost sentence plus the memory view page note (about 42065 in CI).
-        toolChars: 42_100,
+        // The task_await wake-cost sentence, the memory view page note and the task_send_message
+        // return-on-delivery sentence (about 42100 in CI).
+        toolChars: 42_200,
         systemChars: 8_300,
       },
       {
         label: "root scratch",
         agentId: "exec",
         overrides: { kind: "scratch" as const },
-        // The task_await and heartbeat wake-cost sentences (about 44020 in CI).
-        toolChars: 44_100,
+        // The task_await and heartbeat wake-cost sentences and the task_send_message
+        // return-on-delivery sentence (about 44160 in CI).
+        toolChars: 44_200,
         // The memory guidance asks for transcript sources (measured 6703).
         systemChars: 6_800,
         // A scratch chat has no repository, and its sub-agents never return patches.

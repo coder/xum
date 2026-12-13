@@ -127,15 +127,19 @@ function textOf(message: MuxMessage): string {
   return message.parts.map((part) => (part.type === "text" ? part.text : "")).join("");
 }
 
-/** `xum tool task_send_message` from the parent's bash: a bridged call that waits for the answer. */
+/**
+ * `xum tool task_send_message --wait` from a bash-only parent's bash: a bridged call that waits for
+ * the answer (without --wait it returns once the message is delivered).
+ */
 function sendLikeXumTool(env: TestEnvironment, parentId: string, taskId: string) {
   const tool = createTaskSendMessageTool({
     workspaceId: parentId,
+    bashVariant: "bashOnly",
     taskService: env.services.taskService,
     workspaceTurnManager: env.services.workspaceTurnManager,
   } as unknown as ToolConfiguration);
   if (tool.execute == null) throw new Error("task_send_message has no execute");
-  return tool.execute({ task_id: taskId, message: NEW_JOB }, {
+  return tool.execute({ task_id: taskId, message: NEW_JOB, wait: true }, {
     toolCallId: "bridged-send",
     messages: [],
     context: bridgedCallContext({
