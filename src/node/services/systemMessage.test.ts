@@ -522,7 +522,6 @@ Use clear examples.
         expect(extractTagContent(flat, "completion-discipline")).not.toBeNull();
         expect(extractTagContent(bashOnly, "completion-discipline")).toBeNull();
         expect(flat).toContain("agent_skill_read");
-        // Flat mode no longer names task_send_message in the prelude (its own description covers replies).
         for (const flatTool of ["agent_skill_read", "task_send_message"]) {
           expect(bashOnly).not.toContain(flatTool);
         }
