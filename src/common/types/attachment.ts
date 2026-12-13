@@ -63,6 +63,11 @@ export interface CompletedReportEntry {
 export interface CompletedReportsIndexAttachment {
   type: "completed_reports_index";
   reports: CompletedReportEntry[];
+  /**
+   * Set only for a bash-only turn, which has no task_await: the session dir, as the turn's bash
+   * names it, whose report files the index points to instead.
+   */
+  reportFilesDir?: string;
 }
 
 /**

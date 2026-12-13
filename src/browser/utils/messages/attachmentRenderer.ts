@@ -41,6 +41,21 @@ const COMPLETED_REPORTS_HEADER =
 const COMPLETED_REPORTS_FOOTER =
   '\n\nRe-fetch any full report (reportMarkdown + structuredOutput) with task_await(task_ids: ["<id>"], timeout_secs: 0) instead of re-running the work.';
 
+/**
+ * How the model re-reads a full report. A bash-only turn has no task_await (the `xum tool` bridge
+ * does not serve it), so it is told the files instead. The directory is Xum's session dir, not
+ * repo bytes (see renderReadFilesReference), and bash-only runs where bash can read it.
+ */
+function completedReportsFooter(attachment: CompletedReportsIndexAttachment): string {
+  const dir = attachment.reportFilesDir;
+  if (dir == null) return COMPLETED_REPORTS_FOOTER;
+  return (
+    "\n\nRead any full report with bash instead of re-running the work: a task's report " +
+    `(reportMarkdown + structuredOutput) is the JSON file \`${dir}/subagent-reports/<id>/report.json\`, ` +
+    `and a workflow's is the "result" event in \`${dir}/workflows/<id>/events.jsonl\`.`
+  );
+}
+
 function formatCompletedReportEntryLine(
   report: CompletedReportsIndexAttachment["reports"][number]
 ): string {
@@ -66,7 +81,8 @@ function renderCompletedReportsIndexWithBudget(
   attachment: CompletedReportsIndexAttachment,
   maxChars: number
 ): { content: string | null; omittedReports: number } {
-  const fixedLength = COMPLETED_REPORTS_HEADER.length + COMPLETED_REPORTS_FOOTER.length;
+  const footer = completedReportsFooter(attachment);
+  const fixedLength = COMPLETED_REPORTS_HEADER.length + footer.length;
   if (maxChars <= fixedLength) {
     return { content: null, omittedReports: attachment.reports.length };
   }
@@ -90,7 +106,7 @@ function renderCompletedReportsIndexWithBudget(
   }
 
   return {
-    content: `${COMPLETED_REPORTS_HEADER}${lines.join("\n")}${COMPLETED_REPORTS_FOOTER}`,
+    content: `${COMPLETED_REPORTS_HEADER}${lines.join("\n")}${footer}`,
     omittedReports: attachment.reports.length - lines.length,
   };
 }

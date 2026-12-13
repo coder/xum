@@ -33,6 +33,7 @@ import {
   ensureScratchDirForSpec,
   RemoteScratchDirCache,
   resolveScratchDirSpec,
+  sessionsDirForCommands,
 } from "@/node/runtime/runtimeScratchDir";
 import { resolveXumEnvironmentValue } from "@/common/compat/legacyMux";
 import type { MemoryScopeAccess } from "@/common/constants/memory";
@@ -2543,6 +2544,27 @@ export class TurnRequestBuilder {
     if (turnToolMode.refusal != null) {
       return this.finishWithPreStartError(opts, context, "agent_resolution", turnToolMode.refusal);
     }
+    // A bash-only turn has no task_await (the bridge does not serve it): its index of compacted
+    // reports names the report files instead, as its bash names the session dir.
+    const reportFilesDir =
+      toolMode === "bashOnly" &&
+      postCompactionAttachments?.some((attachment) => attachment.type === "completed_reports_index")
+        ? path.join(
+            await sessionsDirForCommands(
+              this.dependencies.config.sessionsDir,
+              this.dependencies.historyService.files
+            ),
+            workspaceId
+          )
+        : undefined;
+    const requestPostCompactionAttachments =
+      reportFilesDir == null
+        ? postCompactionAttachments
+        : postCompactionAttachments?.map((attachment) =>
+            attachment.type === "completed_reports_index"
+              ? { ...attachment, reportFilesDir }
+              : attachment
+          );
     // Before any request is sent: compaction prompts never extend the chat's prefix, and
     // the baseline must clear even when the compaction model is not on an Anthropic route.
     if (isCompactionRequest) promptCacheScope.markCompaction();
@@ -3884,7 +3906,7 @@ export class TurnRequestBuilder {
               toolNamesForSentinel: loadedToolNames,
               planContentForTransition,
               planFilePath,
-              postCompactionAttachments,
+              postCompactionAttachments: requestPostCompactionAttachments,
               providersConfig: seed.providersConfig,
               anthropicCacheTtl: effectiveAnthropicCacheTtl,
               workspaceId,
@@ -3942,7 +3964,7 @@ export class TurnRequestBuilder {
             anthropicCacheTtl: effectiveAnthropicCacheTtl,
             planContentForTransition,
             planFilePath,
-            postCompactionAttachments,
+            postCompactionAttachments: requestPostCompactionAttachments,
             partialContinuationMessage: options.partialContinuationMessage,
             mcpAppModelContextMessage: mcpAppContextMessage,
           });
