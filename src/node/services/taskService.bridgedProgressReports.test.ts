@@ -1,8 +1,8 @@
 /**
  * Bash-only: a parent waits on its child in a blocking `xum tool task` or
- * `xum tool task_send_message` call, which prints the child's final report. The child's progress
- * updates (agent_report) reach that parent as wakes, as they reach a parent in flat mode, and the
- * final report still reaches the parent once: through the call alone.
+ * `xum tool task_send_message --wait` call, which prints the child's final report. The child's
+ * progress updates (agent_report) reach that parent as wakes, as they reach a parent in flat mode,
+ * and the final report still reaches the parent once: through the call alone.
  */
 import * as path from "path";
 import { afterEach, beforeEach, describe, expect, mock, spyOn, test } from "bun:test";
@@ -148,7 +148,7 @@ describe("TaskService progress reports to a parent in a blocking xum tool call",
 
   /** The parent's blocking call, started; resolves with the call's output. */
   const blockingCalls: Record<
-    "xum tool task" | "xum tool task_send_message",
+    "xum tool task" | "xum tool task_send_message --wait",
     (ctx: Awaited<ReturnType<typeof setup>>) => Promise<unknown>
   > = {
     "xum tool task": (ctx) => {
@@ -162,9 +162,12 @@ describe("TaskService progress reports to a parent in a blocking xum tool call",
         bridgedOptions()
       );
     },
-    "xum tool task_send_message": (ctx) => {
+    "xum tool task_send_message --wait": (ctx) => {
       const tool = createTaskSendMessageTool(ctx.toolConfig(PARENT)) as unknown as ExecutableTool;
-      return tool.execute({ task_id: CHILD, message: "Also check the tests" }, bridgedOptions());
+      return tool.execute(
+        { task_id: CHILD, message: "Also check the tests", wait: true },
+        bridgedOptions()
+      );
     },
   };
 

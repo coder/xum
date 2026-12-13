@@ -155,7 +155,7 @@ struct RoutePriorityView: View {
                         }
                     }
                 }
-            } footer: { SettingsFooter(s.saveError ?? "Drag to choose gateway order for auto routing.") }
+            } footer: { SettingsFooter("Drag to choose gateway order for auto routing.") }
         }
         .environment(\.editMode, .constant(.active))
         .listStyle(.insetGrouped)
@@ -163,6 +163,7 @@ struct RoutePriorityView: View {
         .background(XumColor.surfacePrimary.ignoresSafeArea())
         .navigationTitle("Route priority")
         .navigationBarTitleDisplayMode(.inline)
+        .saveErrorAlert(s)
     }
 }
 
@@ -533,7 +534,7 @@ struct ProviderDetailView: View {
         Section {
             ForEach(["anthropic", "openai", "google"], id: \.self) { origin in
                 let mapped = routes[origin]
-                let options = instances.filter { $0.type == origin }
+                let options = instances.filter { $0.canRoute(origin) }
                 let stale = mapped != nil && !options.contains { $0.name == mapped }
                 SettingPicker(title: ProviderDefinitions.all[origin]?.displayName ?? origin,
                               detail: stale ? "The selected provider was not found on the deployment." : nil,

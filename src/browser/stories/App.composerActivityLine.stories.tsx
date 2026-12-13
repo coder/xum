@@ -82,6 +82,15 @@ const WATCHERS: WatcherListItem[] = [
     // STABLE_TIMESTAMP is a minute before the story clock, so 168 h would floor to 6d.
     expiresAt: new Date(STABLE_TIMESTAMP + 169 * 3_600_000).toISOString(),
   },
+  {
+    name: "release-ci",
+    taskId: "watch:release-ci",
+    processId: "release-ci",
+    createdAt: new Date(STABLE_TIMESTAMP).toISOString(),
+    running: true,
+    stopping: true,
+    failures: 0,
+  },
 ];
 
 // Set by the story setup so the play can end the streaming turn.
@@ -171,7 +180,7 @@ function setupActivityLineStory(
     streamText: "Checking CI on #30958.",
   });
 
-  return createMockORPCClient({
+  const client = createMockORPCClient({
     projects: groupWorkspacesByProject(workspaces),
     workspaces,
     onChat: createOnChatAdapter(
@@ -193,6 +202,11 @@ function setupActivityLineStory(
         : []
     ),
   });
+  if (activity === "watchers") {
+    client.workspace.watchers.stop = () =>
+      Promise.resolve({ success: false, error: "Could not reach the runtime. Try again." });
+  }
+  return client;
 }
 
 // TODO, sub-agents, background bashes, reviews and Chat Instructions.
@@ -561,6 +575,14 @@ export const WatchersPhone: AppStory = {
     }
     const stop = within(row).getByRole("button", { name: /Stop watcher/ });
     await expect(stop.getBoundingClientRect().right).toBeLessThanOrEqual(window.innerWidth);
+
+    const retry = within(panel).getByRole("button", { name: "Stop watcher release-ci" });
+    await userEvent.click(retry);
+    const alert = await within(panel).findByRole("alert");
+    await expect(alert).toBeVisible();
+    await expect(alert.scrollWidth).toBeLessThanOrEqual(alert.clientWidth);
+    await expect(retry).toBeEnabled();
+    await expect(retry.getBoundingClientRect().right).toBeLessThanOrEqual(window.innerWidth);
   },
 };
 

@@ -5,9 +5,9 @@ export const HEARTBEAT_SHORT_INTERVAL_NOTICE_BELOW_MS = 60 * 60 * 1000;
 
 // Sent in the heartbeat tool result, not its description, so it costs nothing on other requests.
 export const HEARTBEAT_SHORT_INTERVAL_NOTICE =
-  "Each beat runs a full model turn, and on an idle workspace it re-sends the conversation uncached. " +
-  "Prefer a durable watcher (bash run_in_background with monitor.durable: zero model tokens while polling, wakes only on a match, survives restarts) over polling on a heartbeat; " +
-  "Xum already wakes you when a monitor or watcher ends, so never set a heartbeat to check that one still runs. " +
+  "Each beat calls the model even if nothing changed. Prefer a bash monitor for conditions: polling takes no model turn. " +
+  "Use a bounded monitor for a one-off wait; add monitor.durable to survive restarts. " +
+  "Never set a heartbeat to check that a watcher still runs. " +
   'If you still want a backstop, use one heartbeat at 24 hours with contextMode "reset".';
 
 export const HEARTBEAT_CONTEXT_MODE_VALUES = ["normal", "compact", "reset"] as const;

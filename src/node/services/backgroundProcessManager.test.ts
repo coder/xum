@@ -832,6 +832,7 @@ describe("BackgroundProcessManager", () => {
       // Armed monitor on a running process counts as active workspace monitoring.
       expect(manager.getActiveMonitorCount(testWorkspaceId)).toBe(1);
       expect(manager.getActiveMonitorCount(testWorkspaceId2)).toBe(0);
+      expect(manager.getActiveMonitorCount(testWorkspaceId, "keep-warm")).toBe(1);
 
       const eventPromise = waitForMonitorMatch(manager);
       await fs.writeFile(gate, "");

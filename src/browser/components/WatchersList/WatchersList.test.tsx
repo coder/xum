@@ -8,6 +8,7 @@ import { TooltipProvider } from "@/browser/components/Tooltip/Tooltip";
 import { APIProvider } from "@/browser/contexts/API";
 import { createTestApiClient } from "@/browser/testUtils";
 import type { WatcherListItem } from "@/common/orpc/schemas/api";
+import type { Result } from "@/common/types/result";
 import { formatWatcherDetail, WatchersList } from "./WatchersList";
 
 const workspaceId = "ws-watchers";
@@ -24,8 +25,9 @@ function watcher(name: string): WatcherListItem {
 }
 
 function renderOpenList(watchers: WatcherListItem[]) {
-  const stop = mock((_input: { workspaceId: string; name: string }) =>
-    Promise.resolve({ success: true as const, data: undefined })
+  const stop = mock(
+    (_input: { workspaceId: string; name: string }): Promise<Result<void>> =>
+      Promise.resolve({ success: true, data: undefined })
   );
   // eslint-disable-next-line @typescript-eslint/require-await
   async function* snapshots() {
@@ -118,13 +120,48 @@ describe("WatchersList", () => {
     expect(almostWeek).toContain("expires in 6d");
   });
 
-  test("the Stop button stops its row's watcher", async () => {
-    const { view, stop } = renderOpenList([watcher("CI")]);
-    fireEvent.click(await view.findByRole("button", { name: /1 watcher/ }));
+  test("cleanup takes precedence over running and backoff, without advertising a next run", async () => {
+    const { view } = renderOpenList([
+      { ...watcher("CI"), stopping: true },
+      {
+        ...watcher("Deploy"),
+        stopping: true,
+        running: false,
+        failures: 2,
+        nextRunAt: new Date().toISOString(),
+      },
+    ]);
+    fireEvent.click(await view.findByRole("button", { name: /2 watchers/ }));
 
-    fireEvent.click(view.getByRole("button", { name: "Stop watcher CI" }));
-
-    await waitFor(() => expect(stop).toHaveBeenCalledTimes(1));
-    expect(stop.mock.calls[0]?.[0]).toEqual({ workspaceId, name: "CI" });
+    expect(view.getAllByText("Stopping")).toHaveLength(2);
+    expect(view.queryByText(/next run/)).toBeNull();
   });
+
+  test.each(["failure result", "rejected RPC"])(
+    "Stop reports a %s on the affected watcher and allows retry during cleanup",
+    async (failure) => {
+      const { view, stop, row } = renderOpenList([
+        watcher("CI"),
+        { ...watcher("Deploy"), stopping: true },
+      ]);
+      if (failure === "failure result") {
+        stop.mockResolvedValueOnce({ success: false, error: "Process still running" });
+      } else {
+        stop.mockRejectedValueOnce(new Error("Process still running"));
+      }
+      fireEvent.click(await view.findByRole("button", { name: /2 watchers/ }));
+      const button = view.getByRole("button", { name: "Stop watcher Deploy" });
+      fireEvent.click(button);
+
+      const alert = await view.findByRole("alert");
+      expect(row("Deploy").contains(alert)).toBe(true);
+      expect(alert.textContent).toContain("Process still running");
+      fireEvent.click(button);
+      await waitFor(() => expect(view.queryByRole("alert")).toBeNull());
+      expect(stop.mock.calls.map(([input]) => input)).toEqual([
+        { workspaceId, name: "Deploy" },
+        { workspaceId, name: "Deploy" },
+      ]);
+    }
+  );
 });

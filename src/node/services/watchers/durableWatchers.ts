@@ -1,6 +1,7 @@
 import { isWorkspaceArchived } from "@/common/utils/archive";
 import type { WatcherListItem } from "@/common/orpc/schemas/api";
 import type { MuxMessageMetadata } from "@/common/types/message";
+import { processGroupGone } from "@/node/utils/processGroup";
 import type {
   BackgroundProcess,
   BackgroundProcessManager,
@@ -32,10 +33,10 @@ export const WATCHER_RESET_BOUNDARY_MESSAGE =
 export type WatcherLaunchResult = { ok: true } | { ok: false; error: string; refused?: boolean };
 
 export interface DurableWatchersDeps {
-  registry: Pick<BashMonitorRegistryStore, "listAll" | "remove" | "upsert" | "updateDurable">;
+  registry: Pick<BashMonitorRegistryStore, "listAll" | "remove" | "updateDurable">;
   processes: Pick<
     BackgroundProcessManager,
-    "peekProcess" | "getProcess" | "list" | "terminate" | "killOrphanRecord"
+    "peekProcess" | "getProcess" | "terminate" | "killOrphanRecord"
   >;
   /**
    * Starts the next run; its monitor row is written before this resolves. `admitted` is checked
@@ -51,6 +52,7 @@ export interface DurableWatchersDeps {
     dispatch: BashMonitorWakeDispatch
   ): Promise<BashMonitorWakeDispatchOutcome | undefined>;
   clock?: HostClock;
+  discard?(workspaceId: string, processId: string, createdAt: string): Promise<void>;
   /** Resolves once the monitor rows armed so far are written (BashMonitorPersistence). */
   persisted?(workspaceId: string): Promise<void>;
   /** The wakes the workspace's chat history holds since `sinceMs` (as the monitor wake path reads). */
@@ -109,9 +111,6 @@ export function watcherWorkspaceState(
 /** Why an ended watcher ended, for its end wake. */
 function endedText(durable: DurableWatcherSpec): string {
   const { name, failures, ended, spawned } = durable;
-  if (ended?.maxEvents === true) {
-    return `Durable watcher \`${toWatcherTaskId(name)}\` ended after its max_events match.`;
-  }
   if (ended?.previousRunUnproven === true) {
     // The run leads its own process group, so its pid is also the group's ID.
     const group = spawned != null ? ` (process group ${spawned.pid})` : "";
@@ -126,15 +125,9 @@ function endWakeId(record: DurableRecord): string {
   return `${record.createdAt}:ended`;
 }
 
-/**
- * What to do about an ended watcher. A run from before a Xum restart is no task here to read
- * (`readable` false), and a capped watcher ended as asked, so it is not armed again.
- */
 function endedNextStep(record: DurableRecord, readable: boolean): string[] {
-  const { ended } = record.durable;
+  if (!readable) return ["Recheck the source and arm the watcher again if needed."];
   const read = `\`task_await({ task_ids: ["bash:${record.processId}"], timeout_secs: 0 })\``;
-  if (ended?.maxEvents === true) return readable ? [`Read its run's output with ${read}.`] : [];
-  if (ended?.previousRunUnproven === true) return ["Arm the watcher again if it is still needed."];
   return [
     `Read the last run's output with ${read}, fix the script and arm the watcher again if it is still needed.`,
   ];
@@ -157,16 +150,14 @@ function backoffMs(failures: number): number {
 }
 
 /**
- * Durable watchers are bash monitors whose registry row carries a DurableWatcherSpec. The rows
- * belong to this class, never to the monitor wake path: a pass over a workspace's rows starts the
- * next run of a watcher whose run is gone (after its backoff when it exited on its own), ends a
- * watcher that expired, failed too often or reached max_events, and delivers end wakes. Passes run
- * at startup, on process changes and every 30 s. Assumes one Xum process per XUM_ROOT.
+ * Watcher rows outlive their runs; the monitor wake path acknowledges matches without retiring
+ * the rows. Assumes one Xum process per XUM_ROOT.
  */
 export class DurableWatchers {
   private readonly locks = new MutexMap<string>();
   private readonly armLocks = new MutexMap<string>();
   private readonly workspaces = new Set<string>();
+  private readonly pokes = new Set<string>();
   /** Per workspace, how often track() ran: a pass that raced an arm must not drop the workspace. */
   private readonly arms = new Map<string, number>();
   private readonly pendingWakes = new Map<string, PendingWake[]>();
@@ -233,26 +224,28 @@ export class DurableWatchers {
 
   async list(workspaceId: string): Promise<WatcherListItem[]> {
     const { latest } = await this.latest(workspaceId);
-    const watchers = latest.filter((record) => record.durable.ended == null);
+    const watchers = latest.filter(
+      ({ durable }) =>
+        durable.ended == null || durable.ended.maxEvents === true || durable.stopping === true
+    );
     return watchers.map((record) => ({
       name: record.durable.name,
       taskId: toWatcherTaskId(record.durable.name),
       processId: record.processId,
       createdAt: record.createdAt,
       running: this.run(record)?.status === "running",
+      stopping: record.durable.stopping ?? record.durable.ended?.maxEvents,
       failures: record.durable.failures,
       nextRunAt: record.durable.nextRunAt,
       expiresAt: record.durable.expiresAt,
     }));
   }
 
-  /** Called with a workspace ID after each pass and stop there. */
   onChange(listener: (workspaceId: string) => void): () => void {
     this.listeners.add(listener);
     return () => this.listeners.delete(listener);
   }
 
-  /** Ends the watcher: its rows go first, so nothing starts it again, then its run is killed. */
   async stop(workspaceId: string, name: string): Promise<boolean> {
     // A pass delivering this watcher's wake holds the lock until the send is accepted.
     for (const wake of this.pendingWakes.get(workspaceId) ?? []) {
@@ -260,8 +253,13 @@ export class DurableWatchers {
     }
     return this.locks.withLock(workspaceId, async () => {
       const records = (await this.records(workspaceId)).filter((row) => row.durable.name === name);
-      await this.end(workspaceId, name, records);
+      const stopped = await this.end(workspaceId, name, records);
       for (const listener of this.listeners) listener(workspaceId);
+      if (!stopped) {
+        throw new Error(
+          `Cannot confirm that watcher "${name}" stopped. Cleanup is pending; retry Stop.`
+        );
+      }
       return records.length > 0;
     });
   }
@@ -305,7 +303,8 @@ export class DurableWatchers {
 
   /** Runs a pass for a workspace with watchers whose processes or idle state changed. */
   poke(workspaceId: string): void {
-    if (!this.started || !this.workspaces.has(workspaceId)) return;
+    if (!this.started || !this.workspaces.has(workspaceId) || this.pokes.has(workspaceId)) return;
+    this.pokes.add(workspaceId);
     void this.reconcile(workspaceId).catch((error: unknown) => {
       log.warn("[watchers] pass failed", { workspaceId, error });
     });
@@ -313,7 +312,10 @@ export class DurableWatchers {
 
   async reconcile(workspaceId: string): Promise<void> {
     if (this.disposed) return;
-    await this.locks.withLock(workspaceId, () => this.pass(workspaceId));
+    await this.locks.withLock(workspaceId, async () => {
+      this.pokes.delete(workspaceId);
+      if (!this.disposed) await this.pass(workspaceId);
+    });
     for (const listener of this.listeners) listener(workspaceId);
   }
 
@@ -349,58 +351,34 @@ export class DurableWatchers {
 
   private async reconcileRecords(records: DurableRecord[], active: boolean): Promise<void> {
     for (const record of records) {
-      // Before every other check: an owed wake must not keep an expired watcher alive.
-      if (isExpired(record.durable, this.clock.nowMs())) {
-        await this.killCrashOrphan(record);
-        await this.end(record.ownerWorkspaceId, record.durable.name, [record]);
-        continue;
-      }
-      if (await this.capped(record)) continue;
-      if (record.durable.ended != null) {
-        // An ended watcher's wake is owed since its last failure; a restart lost only this copy.
-        // A capped run that outlived a crash may still run, and nothing else stops it.
-        await this.killCrashOrphan(record);
-        if (await this.endWakeDelivered(record)) {
-          await this.deps.registry.remove(
-            record.ownerWorkspaceId,
-            record.processId,
-            record.createdAt
-          );
-        } else {
-          this.queueEndWake(record);
-        }
+      const { durable, ownerWorkspaceId } = record;
+      if (durable.stopping || isExpired(durable, this.clock.nowMs())) {
+        await this.end(ownerWorkspaceId, durable.name, [record]);
+      } else if (durable.ended != null && !durable.ended.maxEvents) {
+        if (await this.endWakeDelivered(record)) await this.retire(record);
+        else this.queueEndWake(record);
       } else {
         await this.reconcileOne(record, active);
       }
     }
   }
 
-  /**
-   * Whether the row's run here reached max_events. The monitor wake path drops its monitor once
-   * the wake of its last match is accepted, whether or not the script still runs; until then that
-   * wake is owed. The row says the watcher ended, so a restart before then never runs it again.
-   */
-  private async capped(record: DurableRecord): Promise<boolean> {
-    const proc = await this.currentRun(record);
-    if (proc?.eventLimitReached !== true) return false;
-    if (proc.monitor == null)
-      await this.end(record.ownerWorkspaceId, record.durable.name, [record]);
-    else if (record.durable.ended == null) {
-      await this.deps.registry.updateDurable(
-        record.ownerWorkspaceId,
-        record.processId,
-        record.createdAt,
-        { ...record.durable, ended: { maxEvents: true } }
-      );
-    }
-    return true;
-  }
-
   private async reconcileOne(record: DurableRecord, active: boolean): Promise<void> {
-    const now = this.clock.nowMs();
     const proc = await this.currentRun(record);
-    if (!runOver(proc)) return;
-    if (active) await this.startNextRun(record, proc, now);
+    const { durable } = record;
+    // Never replace a row before its match has been checkpointed and consumed. Recovery uses
+    // the same process identity and byte offset as the live monitor, even at max_events.
+    if ((proc?.monitor?.matchesCount ?? 0) > (durable.matches ?? 0)) return;
+    if (durable.pendingOffset != null) {
+      if (proc == null) await this.killCrashOrphan(record);
+      return;
+    }
+    if (durable.ended?.maxEvents) {
+      await this.retire(record);
+      return;
+    }
+    if (proc?.eventLimitReached || !runOver(proc)) return;
+    if (active) await this.startNextRun(record, proc, this.clock.nowMs());
   }
 
   /** The row's run with its status refreshed (getProcess reads an exit since the last read). */
@@ -460,7 +438,7 @@ export class DurableWatchers {
         record.ownerWorkspaceId,
         record.processId,
         record.createdAt,
-        durable
+        () => ({ failures, ended })
       );
       this.queueEndWake({ ...record, durable });
       return;
@@ -470,7 +448,7 @@ export class DurableWatchers {
       record.ownerWorkspaceId,
       record.processId,
       record.createdAt,
-      { ...record.durable, failures, nextRunAt: new Date(dueAt).toISOString() }
+      () => ({ failures, nextRunAt: new Date(dueAt).toISOString() })
     );
     this.scheduleDue(record.ownerWorkspaceId, dueAt);
   }
@@ -516,7 +494,7 @@ export class DurableWatchers {
     if (launched.refused !== true) await this.failed(record, failures + 1);
   }
 
-  /** The ended watcher's row goes once the wake that says so is accepted. */
+  /** Keep the row until its end wake is accepted and its run is confirmed stopped. */
   private queueEndWake(record: DurableRecord): void {
     const { durable } = record;
     const exitCode = durable.ended?.exitCode;
@@ -545,8 +523,9 @@ export class DurableWatchers {
       context: durable.context,
       ...(Number.isFinite(startedAtMs) ? { jobStartedAtMs: startedAtMs } : {}),
       state: "queued",
-      settle: () =>
-        this.deps.registry.remove(record.ownerWorkspaceId, record.processId, record.createdAt),
+      settle: async () => {
+        await this.retire(record);
+      },
     });
     this.pendingWakes.set(record.ownerWorkspaceId, pending);
   }
@@ -645,17 +624,15 @@ export class DurableWatchers {
   }
 
   /**
-   * A run gone with a Xum restart may survive as a crash orphan beside the next run. False when
-   * the kill cannot prove it gone ("unknown"). A row without the spawned process (an older
-   * build's) names nothing to signal or wait for.
+   * A run can survive a Xum restart; a sent kill signal does not prove its group is gone.
+   * Legacy rows may lack both outputDir and spawned, but partial metadata cannot verify an orphan.
    */
   private async killCrashOrphan(record: DurableRecord): Promise<boolean> {
     const { outputDir, spawned } = record.durable;
-    if (this.run(record) != null || outputDir == null || spawned == null) return true;
-    return (
-      (await this.deps.processes.killOrphanRecord(record.processId, outputDir, spawned)) !==
-      "unknown"
-    );
+    if (this.run(record) != null) return true;
+    if (outputDir == null || spawned == null) return outputDir == null && spawned == null;
+    const result = await this.deps.processes.killOrphanRecord(record.processId, outputDir, spawned);
+    return result === "settled" || (result === "killed" && processGroupGone(spawned.pid));
   }
 
   /** A run may start only while the watchers run and the workspace is active (not archiving). */
@@ -663,34 +640,33 @@ export class DurableWatchers {
     return !this.disposed && (this.deps.workspaceState?.(workspaceId) ?? "active") === "active";
   }
 
-  /**
-   * How a watcher ends without an end wake (stop, expiry, max_events): its rows and runs go, and
-   * so does every wake it still owes. The failure limit instead keeps the row until its end wake
-   * is accepted, then removes only that row: a watcher armed again under the name meanwhile stays.
-   */
-  private async end(workspaceId: string, name: string, records: DurableRecord[]): Promise<void> {
-    for (const record of records) await this.retire(record);
-    await this.discardReplacedRuns(workspaceId, name);
+  private async end(workspaceId: string, name: string, records: DurableRecord[]): Promise<boolean> {
     this.dropQueuedWakes(workspaceId, name);
+    let stopped = true;
+    for (const record of records) {
+      if (!(await this.retire(record))) stopped = false;
+    }
+    return stopped;
   }
 
-  /**
-   * A replaced run's match may still owe a wake, and no row names that run any more: its
-   * watcher's stop withdraws the wakes of every run of that name.
-   */
-  private async discardReplacedRuns(workspaceId: string, name: string): Promise<void> {
-    for (const proc of await this.deps.processes.list(workspaceId)) {
-      if (proc.monitor?.armMetadata.durable?.name === name) {
-        await this.deps.processes.terminate(proc.id, { monitorDisposition: "discard" });
-      }
+  private async retire(record: DurableRecord): Promise<boolean> {
+    const { ownerWorkspaceId, processId, createdAt } = record;
+    // Record intent before signaling. A crash during cleanup must retry Stop, never the script.
+    if (!record.durable.stopping) {
+      await this.deps.registry.updateDurable(ownerWorkspaceId, processId, createdAt, () => ({
+        stopping: true,
+        pendingOffset: undefined,
+      }));
     }
-  }
-
-  private async retire(record: DurableRecord): Promise<void> {
-    await this.deps.registry.remove(record.ownerWorkspaceId, record.processId, record.createdAt);
-    // An exited run's match may still owe a wake: a discarding terminate withdraws it too.
-    if (this.run(record) != null) {
-      await this.deps.processes.terminate(record.processId, { monitorDisposition: "discard" });
-    }
+    await this.deps.discard?.(ownerWorkspaceId, processId, createdAt);
+    const tracked = this.run(record);
+    if (tracked != null) {
+      const result = await this.deps.processes.terminate(processId, {
+        monitorDisposition: "discard",
+      });
+      if (!result.success || !processGroupGone(tracked.pid)) return false;
+    } else if (!(await this.killCrashOrphan(record))) return false;
+    await this.deps.registry.remove(ownerWorkspaceId, processId, createdAt);
+    return true;
   }
 }

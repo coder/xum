@@ -65,7 +65,6 @@ function durableArgs(overrides: Partial<BashToolArgs> = {}): BashToolArgs {
     script: "while true; do sleep 1; done",
     display_name: "ci",
     run_in_background: true,
-    timeout_secs: 1,
     monitor: { filter: "FAIL", durable: {} },
     ...overrides,
   };
@@ -98,10 +97,17 @@ describe("bash monitor.durable", () => {
     });
     const expiresInHours = (Date.parse(row.durable!.expiresAt!) - Date.now()) / 3_600_000;
     expect(Math.round(expiresInHours)).toBe(168);
-    await new Promise((resolve) => setTimeout(resolve, 1_500));
     expect((await watchers.list(WS)).map((watcher) => [watcher.taskId, watcher.running])).toEqual([
       ["watch:ci", true],
     ]);
+  }, 10_000);
+
+  test("a conflicting timeout cannot replace a watcher with a longer-lived run", async () => {
+    expect((await arm(durableArgs())).success).toBe(true);
+    const [original] = await watchers.list(WS);
+    const result = await arm(durableArgs({ timeout_secs: 1, script: "true" }));
+    expect(result.success).toBe(false);
+    expect(await watchers.list(WS)).toEqual([original]);
   }, 10_000);
 
   test("a saved watcher's row exists when the call returns, so a stop right after finds it", async () => {
@@ -136,6 +142,23 @@ describe("bash monitor.durable", () => {
     expect((await manager.getProcess(first.processId))?.status).not.toBe("running");
   }, 10_000);
 
+  test("replacement refuses a still-live group even when termination reported success", async () => {
+    await arm(durableArgs());
+    const [first] = await registry.listAll(WS);
+    const terminate = spyOn(manager, "terminate").mockResolvedValue({ success: true });
+    try {
+      const result = await arm(durableArgs({ script: "true" }));
+      expect(result.success).toBe(false);
+      expect(await watchers.list(WS)).toMatchObject([
+        { processId: first.processId, stopping: true },
+      ]);
+    } finally {
+      terminate.mockRestore();
+    }
+    expect(await watchers.stop(WS, "ci")).toBe(true);
+    expect(await watchers.list(WS)).toEqual([]);
+  }, 10_000);
+
   test("two arms of one name at once leave one watcher and one running run", async () => {
     const results = await Promise.all([
       arm(durableArgs({ script: "sleep 30" })),
@@ -153,7 +176,7 @@ describe("bash monitor.durable", () => {
     const flaky = Object.assign(Object.create(watchers) as DurableWatchers, {
       stop: () => Promise.reject(new Error("registry read failed")),
     });
-    await arm(durableArgs(), { ...config, watchers: flaky }).catch(() => undefined);
+    expect((await arm(durableArgs(), { ...config, watchers: flaky })).success).toBe(false);
 
     expect((await arm(durableArgs())).success).toBe(true);
   });

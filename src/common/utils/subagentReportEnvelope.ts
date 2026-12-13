@@ -9,9 +9,9 @@ export interface SubagentReportEnvelope {
   title: string;
   reportMarkdown: string;
   /**
-   * ISO time of the child's final report (its first reportedAt), set only on a report from a turn
-   * the child's own background monitor started after that report. The parent never asked for such
-   * a report; its presence is what marks the report late.
+   * ISO time of the child's final report for the parent's latest assignment, set only on a report
+   * from a turn the child's own background monitor started after that report. The parent never
+   * asked for such a report; its presence is what marks the report late.
    */
   lateAfter?: string;
   executionVersion?: string;

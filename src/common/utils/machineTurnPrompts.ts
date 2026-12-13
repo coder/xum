@@ -26,6 +26,35 @@ export const BACKGROUND_WORK_WAKE_OPENINGS = {
 } as const;
 
 /**
+ * Appended to a reported child's own monitor wake when its parent runs bash-only. That parent
+ * learns results from its `xum tool` calls, which have all returned, so the late turn's end
+ * reaches it as nothing (WorkspaceTurnCreateArgs.silentLate) and only the child's choice to
+ * report reaches it.
+ */
+export function silentLateTurnNote(childBashOnly: boolean): string {
+  return (
+    "You already sent your final report, and your parent does not see how this turn ends. If " +
+    "this wake changes your result or gives your parent something to act on, send that with " +
+    `${toolMention("agent_report", childBashOnly)} before you end your turn.`
+  );
+}
+
+/**
+ * Appended to the turns of a reactivated sub-agent whose report waits for its own background
+ * processes: their wakes, and Xum's nudge and resume. The delegated turn settles with the report
+ * the sub-agent wrote before them (TaskService's HeldReply), so the end of such a turn reaches
+ * the parent only as what the sub-agent sends with agent_report, as for a silent late turn
+ * (silentLateTurnNote). Unlike that turn's, its report has not gone out yet: an earlier message
+ * whose answer needed the processes gets that answer only from this turn, so the note names that
+ * case (live, a Haiku 5.5 sub-agent told only of changed results judged such an answer no news).
+ * Only a bash-only call arms an exit wake, so the sub-agent runs bash-only.
+ */
+export const HELD_REPORT_TURN_NOTE =
+  "Your parent gets the report you already wrote, not the final message of this turn. If this " +
+  "turn finishes something your parent asked for, changes your result or gives your parent " +
+  `something to act on, send that with ${toolMention("agent_report", true)} before you end your turn.`;
+
+/**
  * The turn-end todo nudge. TodoListReminderSource only speaks inside tool results, from the 5th
  * tool call after a todo_write on, so a model that writes a list, makes a few calls and then
  * ends its turn with text leaves the pinned list stale (pstack dogfood: "1 in progress, 5

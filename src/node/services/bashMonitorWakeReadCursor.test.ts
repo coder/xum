@@ -42,6 +42,7 @@ describe("bash monitor wake and the shared read cursor", () => {
       registry: {
         listAll: () => Promise.resolve(rows),
         remove: () => undefined,
+        updateDurable: () => Promise.resolve(),
         recordTerminal: () => undefined,
       },
       deliveredWakes: () => Promise.resolve([]),

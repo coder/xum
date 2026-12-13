@@ -627,6 +627,7 @@ export interface BackgroundProcessManagerEvents {
   "output:shown": [workspaceId: string, payload: OutputShownPayload];
   "monitor:match": [workspaceId: string, payload: MonitorMatchPayload];
   "monitor:armed": [workspaceId: string, payload: MonitorArmedPayload];
+  "monitor:progress": [arm: MonitorArmedPayload, matches: number, pendingOffset?: number];
   "monitor:stopped": [workspaceId: string, payload: MonitorStoppedPayload];
 }
 
@@ -860,13 +861,13 @@ async function recordStillNamesItsProcess(meta: SpawnRecordMeta): Promise<boolea
   return Math.abs(startedAt - meta.startTime) <= ORPHAN_START_TOLERANCE_MS;
 }
 
-/** "gone" only on ESRCH: EPERM and other errors leave the group possibly alive. */
 function reachedMaxEvents(
   monitor: Pick<BackgroundProcessMonitorState, "maxEvents" | "matchesCount">
 ): boolean {
   return monitor.maxEvents !== undefined && monitor.matchesCount >= monitor.maxEvents;
 }
 
+/** "gone" only on ESRCH: EPERM and other errors leave the group possibly alive. */
 function signalProcessGroup(pid: number, signal: NodeJS.Signals | 0): "sent" | "gone" | "denied" {
   try {
     process.kill(-pid, signal);
@@ -1341,7 +1342,7 @@ export class BackgroundProcessManager extends EventEmitter<BackgroundProcessMana
       ...config,
       armMetadata: options.armMetadata,
       wakeOnExit: config.wakeOnExit ?? true,
-      matchesCount: 0,
+      matchesCount: config.durable?.matches ?? 0,
       pendingLines: [],
       droppedLines: 0,
       totalDroppedLines: 0,
@@ -1382,8 +1383,11 @@ export class BackgroundProcessManager extends EventEmitter<BackgroundProcessMana
    * included, and this count also drives the chat's waiting barrier, keep-awake and cache
    * keep-warm.
    */
-  getActiveMonitorCount(workspaceId: string): number {
-    return this.countArmedWakes(workspaceId, false);
+  getActiveMonitorCount(
+    workspaceId: string,
+    purpose: "activity" | "keep-warm" = "activity"
+  ): number {
+    return this.countArmedWakes(workspaceId, purpose);
   }
 
   /**
@@ -1391,10 +1395,10 @@ export class BackgroundProcessManager extends EventEmitter<BackgroundProcessMana
    * sidebar's waiting dot reads it: Xum will wake the workspace when one exits.
    */
   getArmedExitWakeCount(workspaceId: string): number {
-    return this.countArmedWakes(workspaceId, true);
+    return this.countArmedWakes(workspaceId, "exit");
   }
 
-  private countArmedWakes(workspaceId: string, exitWakes: boolean): number {
+  private countArmedWakes(workspaceId: string, purpose: "activity" | "keep-warm" | "exit"): number {
     assert(workspaceId.length > 0, "countArmedWakes requires a workspaceId");
     let count = 0;
     for (const proc of this.processes.values()) {
@@ -1402,8 +1406,9 @@ export class BackgroundProcessManager extends EventEmitter<BackgroundProcessMana
         proc.workspaceId === workspaceId &&
         proc.status === "running" &&
         proc.monitor !== undefined &&
-        (proc.monitor.armMetadata.exitWake != null) === exitWakes &&
-        !proc.monitor.stopped
+        !proc.monitor.stopped &&
+        (proc.monitor.armMetadata.exitWake != null) === (purpose === "exit") &&
+        (purpose !== "keep-warm" || proc.monitor.armMetadata.durable?.context !== "reset")
       ) {
         count++;
       }
@@ -1970,12 +1975,24 @@ export class BackgroundProcessManager extends EventEmitter<BackgroundProcessMana
       );
     }
 
+    const previousMatches = monitor.matchesCount;
     for (let i = 0; i < completeLines.length; i++) {
       if (monitor.stopped) break;
       const line = this.sanitizeMonitorLine(completeLines[i]);
       if (this.monitorMatchesLine(monitor, line)) {
         this.recordMonitorMatch(proc, line, lineEndOffsets[i]);
       }
+    }
+    // One checkpoint per scan, even if a cooldown defers the wake or a read already showed it.
+    if (monitor.armMetadata.durable != null && monitor.matchesCount !== previousMatches) {
+      this.emit(
+        "monitor:progress",
+        monitor.armMetadata,
+        monitor.matchesCount,
+        proc.shownThroughOffset < monitor.matchedThroughOffset
+          ? monitor.matchedThroughOffset
+          : undefined
+      );
     }
   }
 
@@ -3031,6 +3048,7 @@ export class BackgroundProcessManager extends EventEmitter<BackgroundProcessMana
           : {}),
         retired: monitor.stopped,
         durable: monitor.armMetadata.durable,
+        matchesCount: monitor.matchesCount,
       });
     }
     return snapshots;
@@ -3764,7 +3782,7 @@ export class BackgroundProcessManager extends EventEmitter<BackgroundProcessMana
     const verdict = judgeHolder({ pid: orphan.pid, identity: orphan.identity }, false);
     // A gone leader can leave group members running. Nothing proves they are the spawn's (the pid,
     // and so the group ID, may have been reused), so they are not signaled.
-    if (verdict.dead) return signalProcessGroup(spawned.pid, 0) === "gone" ? "settled" : "unknown";
+    if (verdict.dead) return processGroupGone(spawned.pid) ? "settled" : "unknown";
     if (verdict.running !== true) return "unknown";
     return (await recordStillNamesItsProcess(orphan)) ? orphan : "unknown";
   }

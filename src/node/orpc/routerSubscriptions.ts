@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from "node:util";
 import type { FlightRecorderStatus } from "@/common/orpc/schemas/perfFlightRecorder";
 import type { ComputerUseStatus } from "@/common/orpc/schemas/computerUse";
 import type {
@@ -588,7 +589,6 @@ export function subscribeWorkspaceActivity(
   });
 }
 
-/** The workspace's durable watchers, again after each pass and each process change. */
 export function subscribeWatchers(context: ORPCContext, workspaceId: string, signal?: AbortSignal) {
   const watchers = context.workspaceService.durableWatchers;
   const service = context.workspaceService;
@@ -597,8 +597,14 @@ export function subscribeWatchers(context: ORPCContext, workspaceId: string, sig
     signal,
     buffer: "latest",
     subscribe: (emit) => {
+      let previous: WatcherListItem[] | undefined;
       reader = createCoalescedReader({
-        read: async () => emit.push({ watchers: await watchers.list(workspaceId) }),
+        read: async () => {
+          const current = await watchers.list(workspaceId);
+          if (isDeepStrictEqual(previous, current)) return;
+          previous = current;
+          emit.push({ watchers: current });
+        },
         retryDelayMs: 1_000,
       });
       const onChange = (changedWorkspaceId: string) => {

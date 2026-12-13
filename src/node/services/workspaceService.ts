@@ -52,6 +52,7 @@ import {
 } from "@/common/utils/pin";
 import { SCRATCH_PROJECT_CONFIG_KEY } from "@/common/constants/scratch";
 import { STOP_UNRECORDED_MESSAGE } from "@/common/constants/workspace";
+import { HELD_REPORT_TURN_NOTE } from "@/common/utils/machineTurnPrompts";
 import { MULTI_PROJECT_CONFIG_KEY } from "@/common/constants/multiProject";
 import type { CompactionCompletionMetadata } from "@/common/types/compaction";
 import {
@@ -3005,7 +3006,7 @@ export class WorkspaceService
         launchWatcherRun(
           {
             processes: this.backgroundProcessManager,
-            registry: this.bashMonitorRegistryStore,
+            saved: (workspaceId, processId) => this.durableWatchers.saved(workspaceId, processId),
             sessionsDir: config.sessionsDir,
             getWorkspace: async (workspaceId) => {
               const metadata = await this.aiService.getWorkspaceMetadata(workspaceId);
@@ -3021,6 +3022,8 @@ export class WorkspaceService
           admitted
         ),
       workspaceState: (workspaceId) => this.watcherWorkspaceState(workspaceId),
+      discard: (workspaceId, processId, createdAt) =>
+        this.bashMonitorWakeReconciler.discardProcess(workspaceId, processId, createdAt),
       deliverWake: (dispatch) => this.deliverBashMonitorWake(dispatch),
       deliveredWakes: (workspaceId, sinceMs) =>
         this.listDeliveredBashMonitorWakes(workspaceId, sinceMs),
@@ -3049,10 +3052,15 @@ export class WorkspaceService
       deliveredWakes: (ownerWorkspaceId, sinceMs) =>
         this.listDeliveredBashMonitorWakes(ownerWorkspaceId, sinceMs),
       onWake: (dispatch) => this.deliverBashMonitorWake(dispatch),
+      onWatcherConsumed: (workspaceId) => this.durableWatchers.poke(workspaceId),
     });
     this.backgroundProcessManager.on("output:shown", this.bashOutputShownListener);
     this.backgroundProcessManager.on("monitor:match", this.bashMonitorMatchListener);
     this.backgroundProcessManager.on("monitor:armed", this.bashMonitorArmedListener);
+    this.backgroundProcessManager.on(
+      "monitor:progress",
+      this.bashMonitorPersistence.onWatcherProgress
+    );
     this.backgroundProcessManager.on("monitor:stopped", this.bashMonitorStoppedListener);
     this.backgroundProcessManager.on("change", this.bashProcessChangeListener);
     this.bashMonitorRecoveryPromise = this.recoverBashMonitorStateAfterRestart();
@@ -3405,24 +3413,32 @@ export class WorkspaceService
     return this.bashMonitorHistoryLocks.withLock(ownerWorkspaceId, async () => {
       // Withdrawal during send-option resolution must not enter preflight or persist settings.
       if (dispatch.cancelSignal.aborted) return "deferred";
-      const sent = await this.sendBashMonitorWake(dispatch, dispatch.prompt, {
+      const wake = this.plainWake(dispatch);
+      const sent = await this.sendBashMonitorWake(dispatch, wake.prompt, {
         ...gate.sendOptions,
-        muxMetadata: this.plainWakeMuxMetadata(dispatch),
+        muxMetadata: wake.muxMetadata,
       });
       return sent.outcome;
     });
   }
 
   /**
-   * A plain wake's row metadata. A sub-agent's report hold keeps its delegated turn open while its
-   * own jobs run, though history shows that turn closed (it ended with "stop"): the wake of one
-   * continues that turn, so the wake turn's end decides the reply.
+   * A plain wake's prompt and row metadata. A sub-agent's report hold keeps its delegated turn
+   * open while its own jobs run, though history shows that turn closed (it ended with "stop"):
+   * the wake of one continues that turn, so the wake turn's end decides the reply. That turn
+   * settles with the reply the hold kept, so the prompt tells the sub-agent how news reaches its
+   * parent.
    */
-  private plainWakeMuxMetadata(
-    dispatch: BashMonitorWakeDispatch
-  ): BashMonitorWakeDispatch["muxMetadata"] {
+  private plainWake(dispatch: BashMonitorWakeDispatch): {
+    prompt: string;
+    muxMetadata: BashMonitorWakeDispatch["muxMetadata"];
+  } {
     const held = this.agentTaskIntegration?.heldWorkspaceTurnCorrelation(dispatch.ownerWorkspaceId);
-    return held != null ? { ...dispatch.muxMetadata, workspaceTurn: held } : dispatch.muxMetadata;
+    if (held == null) return { prompt: dispatch.prompt, muxMetadata: dispatch.muxMetadata };
+    return {
+      prompt: `${dispatch.prompt}\n\n${HELD_REPORT_TURN_NOTE}`,
+      muxMetadata: { ...dispatch.muxMetadata, workspaceTurn: held },
+    };
   }
 
   /** Idle/eligibility checks for a wake dispatch; runs under the owner's history lock. */
