@@ -23,6 +23,7 @@ struct NewChatView: View {
     @State private var forkSourceId: String?
     @State private var message = ""
     @State private var composerSelection: TextSelection?
+    @FocusState private var composerFocused: Bool
     @State private var fileCompletions = FileCompletionLoader()
     @State private var composerTop: CGFloat = 260
     private static let newChatSpace = "newChat"
@@ -40,7 +41,8 @@ struct NewChatView: View {
     /// The user picked Auto routing in the composer: the concrete pick stays the fallback.
     @State private var pickedAutoModel = false
     /// The selected project's agents, for the bases a custom agent inherits defaults from.
-    @State private var agents: [AgentDescriptor]?
+    @State private var projectAgents: [AgentDescriptor]?
+    private var agents: [AgentDescriptor]? { startFrom.availableAgents(projectAgents) }
     @State private var sending = false
     @State private var error: String?
     @State private var trustPrompt: PendingTrust?
@@ -52,6 +54,10 @@ struct NewChatView: View {
 
     enum StartFrom: String, CaseIterable, Hashable {
         case workspace, scratch, fork
+        func availableAgents(_ discovered: [AgentDescriptor]?) -> [AgentDescriptor]? {
+            self == .scratch ? discovered?.filter { $0.scope != .project } : discovered
+        }
+
         var label: String {
             switch self {
             case .workspace: "Workspace"
@@ -94,6 +100,7 @@ struct NewChatView: View {
                     }
                 }
             }
+            .simultaneousGesture(TapGesture().onEnded { composerFocused = false })
             .listSectionSpacing(16)
             .contentMargins(.top, 4, for: .scrollContent)
             .scrollContentBackground(.hidden)
@@ -107,9 +114,9 @@ struct NewChatView: View {
                 let fileToken = cursorOffset(in: message).flatMap { FileCompletions.token(in: message, cursor: $0) }
                 let fileRows = fileCompletions.suggestions(for: fileScope, token: fileToken, server: model.servers.currentID)
                 Composer(
-                    text: $message, selection: $composerSelection, agent: $agentId, modelId: modelBinding,
+                    text: $message, focused: $composerFocused, selection: $composerSelection, agent: $agentId, modelId: modelBinding,
                     thinking: Binding(get: { thinking }, set: { pickedThinking = $0 }),
-                    autoRouting: autoRoutingOn,
+                    agents: agents, autoRouting: autoRoutingOn,
                     autoActive: autoRoutingOn && selection.autoModel,
                     onPickAuto: { pickedAutoModel = true },
                     placeholder: "Describe the task", isStreaming: false, contextFraction: nil,
@@ -127,7 +134,7 @@ struct NewChatView: View {
                     await fileCompletions.fetch(scope: fileScope, token: fileToken, server: model.servers.currentID)
                 }
                 .onGeometryChange(for: CGFloat.self) { $0.frame(in: .named(Self.newChatSpace)).minY } action: { composerTop = $0 }
-                .menuAbove {
+                .menuAbove(focused: composerFocused, text: message) {
                     let room = max(composerTop - ComposerBottomPadding.gap - 8, 56)
                     if let fileToken, !fileRows.isEmpty {
                         SlashMenu(suggestions: fileRows, maxHeight: room) { s in
@@ -187,6 +194,12 @@ struct NewChatView: View {
             }
         }
         .task(id: model.servers.currentID) { await loadCoderInfo() }
+        .onChange(of: agents) { _, available in
+            let menu = AgentDescriptor.menuSections(available)
+            let ids = (menu.builtIn + menu.custom).map(\.id)
+            guard !ids.contains(agentId) else { return }
+            agentId = ids.contains(model.defaultAgent) ? model.defaultAgent : ids.first ?? "exec"
+        }
         // As the web composer's agent switch: the agent's own defaults replace the picks they set.
         .onChange(of: agentId) {
             let c = AgentDefaults.configured(model.serverConfig, agentId: agentId, bases: AgentDescriptor.bases(agents))
@@ -318,6 +331,7 @@ struct NewChatView: View {
 
     private func select(_ path: String?) {
         guard let path, !path.isEmpty else { return }
+        projectAgents = nil
         selectedPath = path
         forkSourceId = nil
         gitInit = .idle
@@ -332,12 +346,11 @@ struct NewChatView: View {
     }
 
     private func loadAgents(_ path: String) async {
-        agents = nil
         let server = model.servers.currentID
         guard let client = model.servers.currentClient,
               let list = await AgentChoices.load(client, discovery: ["projectPath": .string(path)]),
               selectedPath == path, model.servers.currentID == server else { return }
-        agents = list
+        projectAgents = list
     }
 
     // MARK: Where it runs

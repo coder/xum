@@ -110,6 +110,14 @@ struct AgentAndModelPickerTests {
         #expect(agents[3].colorHex == nil)
     }
 
+    @Test func scratchOmitsProjectAgentsButKeepsGlobalChoices() {
+        let agents = [AgentDescriptor(id: "custom", name: "Reviewer", scope: .project),
+                      AgentDescriptor(id: "mine", name: "Mine", scope: .global)]
+        #expect(NewChatView.StartFrom.workspace.availableAgents(agents) == agents)
+        #expect(NewChatView.StartFrom.fork.availableAgents(agents) == agents)
+        #expect(NewChatView.StartFrom.scratch.availableAgents(agents)?.map(\.id) == ["mine"])
+    }
+
     @Test func modelSearchKeepsServerOrderAndMatchesIdsAliasesAndNames() {
         let catalog = ["anthropic:claude-opus-5-5", "openai:gpt-6-luna", "anthropic:claude-sonnet-5-5", "google:gemini-3.1-pro-preview"]
         #expect(ModelCatalog.filtered(catalog, query: "") == catalog)
