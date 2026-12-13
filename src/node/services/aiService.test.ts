@@ -2122,38 +2122,46 @@ describe("AIService.streamMessage compaction boundary slicing", () => {
   });
 
   // task_await on a child that was sent more work returns its latest report, which the cached
-  // report file never holds: a bash-only turn must be able to reach that report as well.
+  // report file never holds: a bash-only turn must be able to reach that report as well, also when
+  // a higher ancestor sent the work (its continuation's record is in that ancestor's session).
   it("tells a bash-only turn where a compacted child's later reports are", async () => {
     using xumHome = new DisposableTempDir("ai-service-compacted-later-report");
+    const later = (owner: string, handleId: string, reportMarkdown: string) => ({
+      kind: "workspace_turn" as const,
+      handleId,
+      ownerWorkspaceId: owner,
+      workspaceId: COMPACTED_CHILD,
+      turnId: `turn-${handleId}`,
+      status: "completed" as const,
+      createdAt: "2026-12-12T22:38:35.000Z",
+      updatedAt: "2026-12-12T22:38:57.000Z",
+      createdWorkspace: false,
+      disposableWorkspace: false,
+      reportMarkdown,
+    });
+    const GRANDPARENT_REPORT = "Verdict: PASS. The grandparent's follow-up is done.";
     const sent = await requestAfterCompaction(xumHome.path, true, async (_dir, config, ownerId) => {
-      await new TaskHandleStore(config).upsertWorkspaceTurn({
-        kind: "workspace_turn",
-        handleId: "wst_later",
-        ownerWorkspaceId: ownerId,
-        workspaceId: COMPACTED_CHILD,
-        turnId: "turn-later",
-        status: "completed",
-        createdAt: "2026-12-12T22:38:35.000Z",
-        updatedAt: "2026-12-12T22:38:57.000Z",
-        createdWorkspace: false,
-        disposableWorkspace: false,
-        reportMarkdown: LATER_REPORT,
-      });
+      const store = new TaskHandleStore(config);
+      await store.upsertWorkspaceTurn(later(ownerId, "wst_later", LATER_REPORT));
+      await store.upsertWorkspaceTurn(later("grandparent", "wst_ancestor", GRANDPARENT_REPORT));
     });
 
-    const named = /`([^`]*)\*\.json`/.exec(sent);
+    const named = /`([^`]*)\/\*\/task-handles\/\*\.json`/.exec(sent);
     nodeAssert(named != null, "the bash-only text must name where later reports are");
-    const later: string[] = [];
-    for (const name of await fs.readdir(named[1])) {
-      const record = JSON.parse(await fs.readFile(path.join(named[1], name), "utf-8")) as {
-        workspaceId?: string;
-        reportMarkdown?: string;
-      };
-      if (record.workspaceId === COMPACTED_CHILD && record.reportMarkdown != null) {
-        later.push(record.reportMarkdown);
+    const reports: string[] = [];
+    for (const session of await fs.readdir(named[1])) {
+      const handles = path.join(named[1], session, "task-handles");
+      for (const name of await fs.readdir(handles).catch(() => [])) {
+        const record = JSON.parse(await fs.readFile(path.join(handles, name), "utf-8")) as {
+          workspaceId?: string;
+          reportMarkdown?: string;
+        };
+        if (record.workspaceId === COMPACTED_CHILD && record.reportMarkdown != null) {
+          reports.push(record.reportMarkdown);
+        }
       }
     }
-    expect(later).toEqual([LATER_REPORT]);
+    expect(reports.sort()).toEqual([GRANDPARENT_REPORT, LATER_REPORT].sort());
   });
 
   // Design 6: every side-log append goes out live, whenever it happens. A call made after its
