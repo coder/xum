@@ -11,6 +11,9 @@ struct AnalyticsView: View {
     @Environment(\.dismiss) private var dismiss
 
     @State private var store: AnalyticsStore?
+    /// The SQL explorer's and saved panels' store; built with the dashboard's client.
+    @State private var sqlStore: AnalyticsSqlStore?
+    @State private var showSqlExplorer = false
     /// Which server the store was built against; a switch rebuilds it so the sheet never shows
     /// one server's numbers under another's filters.
     @State private var builtFor: String?
@@ -46,6 +49,17 @@ struct AnalyticsView: View {
                 ToolbarItem(placement: .cancellationAction) {
                     Button { dismiss() } label: { Label("Close", systemImage: "xmark") }
                 }
+                ToolbarItem(placement: .primaryAction) {
+                    Button { showSqlExplorer = true } label: { Label("SQL Explorer", systemImage: "terminal") }
+                        .disabled(sqlStore == nil)
+                }
+            }
+            .navigationDestination(isPresented: $showSqlExplorer) {
+                if let sqlStore {
+                    AnalyticsSqlExplorerView(store: sqlStore)
+                } else {
+                    EmptyView()
+                }
             }
             // On the Group, not the store's content: the empty state still needs the task that
             // builds the store the first time (and when a server connects).
@@ -76,10 +90,34 @@ struct AnalyticsView: View {
                 chartCard("Delegation insights", subtitle: "Sub-agent delegation volume, compression, and token usage by agent type.") {
                     delegationSection(store.delegation)
                 }
+                if let sqlStore {
+                    savedPanelsSection(sqlStore)
+                }
             }
             .padding(16)
         }
         .safeAreaBar(edge: .top) { filterBar(store) }
+    }
+
+    // MARK: Saved panels (SavedQueryPanel.tsx)
+
+    @ViewBuilder
+    private func savedPanelsSection(_ sqlStore: AnalyticsSqlStore) -> some View {
+        switch sqlStore.savedQueries {
+        case .loading:
+            loadingRow
+        case .failed(let message):
+            ErrorAlertBox(message: message)
+        case .loaded(let queries):
+            if !queries.isEmpty {
+                Text("Saved panels")
+                    .textStyle(.rowTitle, size: 14)
+                    .foregroundStyle(XumColor.contentPrimary)
+                ForEach(queries, id: \.id) { query in
+                    AnalyticsSavedPanelView(store: sqlStore, query: query)
+                }
+            }
+        }
     }
 
     // MARK: Filters
@@ -152,16 +190,22 @@ struct AnalyticsView: View {
         if builtFor != current.serverID {
             guard let client = model.servers.currentClient else {
                 store = nil
+                sqlStore = nil
                 builtFor = nil
                 return
             }
             store = AnalyticsStore(client: client)
+            sqlStore = AnalyticsSqlStore(client: client)
             builtFor = current.serverID
         }
         guard let store else { return }
         store.timeRange = current.range
         store.utcTimeMode = current.utc
         store.timingMetric = current.metric
+        if let sqlStore {
+            sqlStore.timeRange = current.range
+            await sqlStore.loadSavedQueries()
+        }
         await store.load()
     }
 

@@ -69,20 +69,6 @@ final class SmokeUAT: UATCase {
     var sendButton: XCUIElement { app.buttons["Send"] }
     var stopButton: XCUIElement { app.buttons[Chrome.stopLabel] }
 
-    func texts(containing s: String) -> [String] {
-        guard let root = snap() else { return [] }
-        return root.all { ($0.elementType == .staticText || $0.elementType == .textView || $0.elementType == .other) && $0.label.contains(s) }.map(\.label)
-    }
-
-    func waitText(_ s: String, timeout: TimeInterval) -> Bool {
-        let deadline = Date().addingTimeInterval(timeout)
-        while Date() < deadline {
-            if !texts(containing: s).isEmpty { return true }
-            usleep(400_000)
-        }
-        return false
-    }
-
     func back() {
         let b = app.navigationBars.buttons.element(boundBy: 0)
         if b.exists { b.tap() }
