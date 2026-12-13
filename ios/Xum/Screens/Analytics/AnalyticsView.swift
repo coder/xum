@@ -10,12 +10,6 @@ struct AnalyticsView: View {
     @Environment(AppModel.self) private var model
     @Environment(\.dismiss) private var dismiss
 
-    /// The web persists these under `ui.analytics*` user preferences.
-    @AppStorage("xum.analyticsTimeRange") private var timeRangeRaw = AnalyticsTimeRange.days30.rawValue
-    @AppStorage("xum.analyticsTimeZoneUTC") private var utcTimeMode = false
-    @AppStorage("xum.analyticsTimingMetric") private var metricRaw = AnalyticsTimingMetric.duration.rawValue
-    @AppStorage("xum.analyticsProjectPath") private var projectRaw = ""
-
     @State private var store: AnalyticsStore?
     /// Which server the store was built against; a switch rebuilds it so the sheet never shows
     /// one server's numbers under another's filters.
@@ -24,17 +18,15 @@ struct AnalyticsView: View {
     private struct Filters: Equatable {
         var serverID: String?
         var range: AnalyticsTimeRange
-        var project: String?
         var utc: Bool
         var metric: AnalyticsTimingMetric
     }
 
     private var filters: Filters {
         Filters(serverID: model.servers.currentID,
-                range: AnalyticsTimeRange.decodePersisted(timeRangeRaw),
-                project: projectRaw.isEmpty ? nil : projectRaw,
-                utc: utcTimeMode,
-                metric: AnalyticsTimingMetric(rawValue: metricRaw) ?? .duration)
+                range: AnalyticsPreferences.timeRange(model.serverConfig),
+                utc: AnalyticsPreferences.utcTimeMode(model.serverConfig),
+                metric: AnalyticsPreferences.timingMetric(model.serverConfig))
     }
 
     var body: some View {
@@ -95,14 +87,14 @@ struct AnalyticsView: View {
     private func filterBar(_ store: AnalyticsStore) -> some View {
         VStack(spacing: 8) {
             HStack(spacing: 8) {
-                Picker("Project", selection: projectBinding) {
+                Picker("Project", selection: projectBinding(store)) {
                     Text("All projects").tag("")
                     ForEach(store.projects, id: \.path) { project in
                         Text(project.label).tag(project.path)
                     }
                 }
                 .pickerStyle(.menu)
-                Picker("Timezone", selection: $utcTimeMode) {
+                Picker("Timezone", selection: utcBinding) {
                     Text("Local").tag(false)
                     Text("UTC").tag(true)
                 }
@@ -120,21 +112,40 @@ struct AnalyticsView: View {
         .padding(.bottom, 8)
     }
 
-    private var projectBinding: Binding<String> {
-        Binding(get: { projectRaw }, set: { projectRaw = $0 })
+    /// The project filter lives in the store, which is rebuilt per mount and per server, so it
+    /// never outlives either (the web's `useState(null)` per mount, AnalyticsDashboard.tsx).
+    private func projectBinding(_ store: AnalyticsStore) -> Binding<String> {
+        Binding(
+            get: { store.projectPath ?? "" },
+            set: { path in
+                store.projectPath = path.isEmpty ? nil : path
+                Task { await store.load() }
+            })
+    }
+
+    /// A filter change lands in the server's shared preferences first; the optimistic snapshot
+    /// the write patches is what the read side below observes, so the picker moves at once and
+    /// the changed filters re-fire the task into a reload.
+    private func writePreference(_ key: String, _ value: JSONValue) {
+        Task { await model.setAnalyticsPreference(key, value) }
     }
 
     private var rangeBinding: Binding<AnalyticsTimeRange> {
-        Binding(get: { AnalyticsTimeRange.decodePersisted(timeRangeRaw) },
-                set: { timeRangeRaw = $0.rawValue })
+        Binding(get: { AnalyticsPreferences.timeRange(model.serverConfig) },
+                set: { writePreference("analyticsTimeRange", .string($0.rawValue)) })
+    }
+
+    private var utcBinding: Binding<Bool> {
+        Binding(get: { AnalyticsPreferences.utcTimeMode(model.serverConfig) },
+                set: { writePreference("analyticsTimeZoneMode", .string($0 ? "utc" : "local")) })
     }
 
     private var metricBinding: Binding<AnalyticsTimingMetric> {
-        Binding(get: { AnalyticsTimingMetric(rawValue: metricRaw) ?? .duration },
-                set: { metricRaw = $0.rawValue })
+        Binding(get: { AnalyticsPreferences.timingMetric(model.serverConfig) },
+                set: { writePreference("analyticsTimingMetric", .string($0.rawValue)) })
     }
 
-    /// Rebuilds the store on a server switch, then syncs the persisted filters into it and
+    /// Rebuilds the store on a server switch, then syncs the shared preferences into it and
     /// reloads; the store resets only the sections whose filters changed.
     private func load() async {
         let current = filters
@@ -149,7 +160,6 @@ struct AnalyticsView: View {
         }
         guard let store else { return }
         store.timeRange = current.range
-        store.projectPath = current.project
         store.utcTimeMode = current.utc
         store.timingMetric = current.metric
         await store.load()
@@ -305,7 +315,7 @@ struct AnalyticsView: View {
     // MARK: Spend over time
 
     private var timeRange: AnalyticsTimeRange {
-        AnalyticsTimeRange.decodePersisted(timeRangeRaw)
+        AnalyticsPreferences.timeRange(model.serverConfig)
     }
 
     private var spendSubtitle: String {
@@ -318,7 +328,7 @@ struct AnalyticsView: View {
         case .day: "daily"
         case .week: "weekly"
         }
-        return "Model-attributed \(pace) spend." + (utcTimeMode ? " (UTC)" : " (local time)")
+        return "Model-attributed \(pace) spend." + (AnalyticsPreferences.utcTimeMode(model.serverConfig) ? " (UTC)" : " (local time)")
     }
 
     private func spendSection(_ load: Load<[SpendOverTimeRow]>) -> some View {
@@ -442,7 +452,7 @@ struct AnalyticsView: View {
     // MARK: Timing distribution
 
     private var timingSubtitle: String {
-        switch AnalyticsTimingMetric(rawValue: metricRaw) ?? .duration {
+        switch AnalyticsPreferences.timingMetric(model.serverConfig) {
         case .ttft: "Time to first token"
         case .duration: "End-to-end response duration"
         case .tps: "Tokens streamed per second"

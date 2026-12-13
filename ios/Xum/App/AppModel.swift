@@ -195,6 +195,19 @@ final class AppModel {
         await sendNotifyPatch(NotifyPreferences.setAutoEnablePatch(scope, enabled), from: workspaceId)
     }
 
+    /// The analytics sheet's `ui.analytics*` filter writes (its range, time-zone mode and timing
+    /// metric), which the web dashboard shares. The snapshot must be loaded for this server first
+    /// — before Settings ever opened, `serverConfig` ignores the patched snapshot — the same rule
+    /// as the bell's writes. The sheet is not a Settings page, so a failure is not its error.
+    func setAnalyticsPreference(_ key: String, _ value: JSONValue) async {
+        let serverID = servers.currentID
+        if serverSettings.loadedServerID != serverID {
+            await serverSettings.load(serverID: serverID)
+        }
+        guard servers.currentID == serverID else { return }
+        await serverSettings.setPreference(["ui", key], value, from: .sheet)
+    }
+
     @ObservationIgnored private var configTask: Task<Void, Never>?
     @ObservationIgnored private var providersTask: Task<Void, Never>?
 

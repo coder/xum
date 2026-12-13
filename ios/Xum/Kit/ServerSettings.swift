@@ -235,6 +235,8 @@ enum SettingsWriteOrigin: Sendable, Equatable {
     case settingsPage
     /// A chat's own controls (its bell, its compaction card), by workspace id.
     case chat(String)
+    /// A sheet's own controls (the analytics filters): its failure is not a Settings page's.
+    case sheet
 }
 
 /// A failed write made from a chat, shown only in that chat. Each failure gets a new id, so a
@@ -379,6 +381,8 @@ final class ServerSettingsStore {
                     self.chatSaveFailureSeq += 1
                     self.chatSaveFailure = ChatSaveFailure(id: self.chatSaveFailureSeq, workspaceId: workspaceId,
                                                            text: Self.chatSaveFailureMessage(for: error), failedAt: Date())
+                case .sheet:
+                    break
                 }
             }
             if let fresh = try? await call(SettingsCalls.getConfig.procedure, nil), self.currentServerID() == server {

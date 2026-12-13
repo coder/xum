@@ -348,4 +348,30 @@ struct AnalyticsStoreTests {
         #expect(s.delegation.value?.totalChildren == 3)
         #expect(s.timing.value != nil)
     }
+
+    /// The project filter is per-store state (the web's `useState(null)` per mount): a store
+    /// keeps it across a same-filter refresh, but opening the dashboard again (or on another
+    /// server) builds a fresh store whose routes carry no project, so one server's choice can
+    /// never filter another's numbers (Codex finding on #8618).
+    @Test func aProjectFilterStaysWithinItsStoreInstance() async throws {
+        let backend = AnalyticsBackend()
+        seedAnswers(backend)
+        let s = store(backend)
+        s.projectPath = "/a/duo"
+        await s.load()
+
+        // Within one dashboard view, the filter survives a refresh.
+        await s.load()
+        let summaries = backend.recorded().filter { $0.0 == "analytics/getSummary" }
+        #expect(summaries.count == 2)
+        #expect(summaries[1].1?["projectPath"] == .string("/a/duo"))
+
+        // A rebuilt dashboard (a remount, a server switch) starts unfiltered (the web sends
+        // `projectPath: null` for "All projects", not a stale path).
+        let fresh = store(backend)
+        await fresh.load()
+        await wait { backend.recorded().filter { $0.0 == "analytics/getSummary" }.count == 3 }
+        let reopened = backend.recorded().filter { $0.0 == "analytics/getSummary" }.last
+        #expect(reopened?.1?["projectPath"] == .null)
+    }
 }
