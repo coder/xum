@@ -272,7 +272,8 @@ struct CreationDraftTests {
     }
 
     /// An edit a reopened sheet makes while the create runs is newer than the submission: the
-    /// create's delete removes only the submitted record, and the kept edit rebuilds the draft.
+    /// create's delete leaves the reopened sheet ready (its text and project stay), and its
+    /// pending save rebuilds the draft once the delete settles, without another load.
     @Test func anEditTypedWhileACreateRunsSurvivesItsDelete() async throws {
         let server = CreationFakeServer()
         server.record = record()
@@ -288,16 +289,37 @@ struct CreationDraftTests {
         await s.delete(submission: submission)
         #expect(server.record == nil)
         #expect(s.text == "newer")
-        // The sheet reopens: its load finds no record and keeps the newer edit, which rebuilds
-        // the record as a fresh create once the sheet adopts a project.
-        await s.load()
-        s.setProjectPath("/p/app")
-        await waitDebounce()
+        // The sheet is still open and ready: its load already ran, and the delete neither
+        // cleared it nor its project, so flush succeeds without another load.
+        #expect(s.loaded == true)
+        #expect(s.projectPath == "/p/app")
+        try await s.flush()
         let saves = server.bodies("drafts/updateCreation")
         #expect(saves.count == 2)
         #expect(saves.last?["text"]?.string == "newer")
+        #expect(saves.last?["projectPath"]?.string == "/p/app")
         #expect(saves.last?["manualName"]?.string == "")
         #expect(saves.last?["createdAt"]?.double != nil)
+    }
+
+    /// A submission with no newer edit or load is still exactly what the store holds: the
+    /// create consumed its content, so its delete clears the draft fully and a reopened sheet
+    /// starts from a load.
+    @Test func aSubmissionWithNoNewerGenerationStillClearsTheDraft() async throws {
+        let server = CreationFakeServer()
+        server.record = record()
+        let s = store(server)
+        await s.load()
+        s.setText("submitted")
+        s.setProjectPath("/p/app")
+        await waitDebounce()
+        try await s.flush()
+        let submission = s.submissionSnapshot()
+        await s.delete(submission: submission)
+        #expect(server.record == nil)
+        #expect(s.text == "" && s.attachments.isEmpty)
+        #expect(s.projectPath == nil && s.subProjectPath == nil)
+        #expect(s.loaded == false)
     }
 
     /// A newer save that landed between the submission and its delete means the record already
@@ -318,6 +340,10 @@ struct CreationDraftTests {
         await s.delete(submission: submission)
         #expect(server.record?["text"]?.string == "newer")
         #expect(s.text == "newer")
+        // The newer save's generation owns the store: the sheet it belongs to stays ready,
+        // and the project the submission wrote stays with it.
+        #expect(s.loaded == true)
+        #expect(s.projectPath == "/p/app")
     }
 
     /// A reload that finds no record (the desktop deleted or consumed the draft) reconciles the
@@ -342,6 +368,34 @@ struct CreationDraftTests {
         #expect(saves.first?["createdAt"]?.double != nil)
         #expect(s.saveError == nil)
         #expect(server.record?["text"]?.string == "hello")
+    }
+
+    /// A lost save (its reply never came, so the store assumes it may have written) reconciles
+    /// the same way when a reload finds no record: the next save is a full create again, not
+    /// the partial update a deleted record refuses.
+    @Test func aMissingRecordAlsoClearsAMaybeSavedSave() async throws {
+        let server = CreationFakeServer()
+        server.record = record(projectPath: "/p/old")
+        let s = store(server)
+        await s.load()
+        s.setText("hello")
+        s.setProjectPath("/p/app")
+        server.failures["drafts/updateCreation"] = APIError.http(500, "\"Server error\"")
+        await waitDebounce()
+        #expect(s.saveError == "Server error")
+        server.failures.removeValue(forKey: "drafts/updateCreation")
+        server.record = nil
+        await s.load()
+        // The unsaved edit is newer than the deleted record: it stays, with its project, and
+        // saves as a full create instead of the partial update a deleted record refuses.
+        #expect(s.text == "hello")
+        s.setText("hello again")
+        await waitDebounce()
+        let saves = server.bodies("drafts/updateCreation")
+        #expect(saves.count == 2)
+        #expect(saves.last?["text"]?.string == "hello again")
+        #expect(saves.last?["manualName"]?.string == "" && saves.last?["createdAt"]?.double != nil)
+        #expect(server.record?["text"]?.string == "hello again")
     }
 
     /// An unsaved edit typed before the load that finds the record missing survives the

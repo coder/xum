@@ -94,17 +94,20 @@ final class CreationDraftStore {
         do { v = try await call("drafts/getCreation", ["scope": scope]) }
         catch { loadFailed = true; return }
         loadFailed = false
+        generation += 1
         let record = v["data"] ?? v
         guard record != .null, record["id"]?.string == draftId else {
             loaded = true
             // The record is gone (the desktop deleted or consumed it): what this store still
             // holds of it is stale (the sheet would restore deleted text), and partial updates
             // would be refused ("This draft was deleted"), bricking the draft. It becomes an
-            // unpersisted draft again: fields an unsaved edit touched stay (they are newer than
-            // what was deleted), the rest returns to blank, and the next save recreates the
-            // record completely.
+            // unpersisted draft again: the store may not have written anything (a save's reply
+            // was only lost), so `maybeSaved` clears too and the next save is a full create
+            // again. Fields an unsaved edit touched stay (they are newer than what was
+            // deleted), the rest returns to blank.
             if persisted || maybeSaved {
                 persisted = false
+                maybeSaved = false
                 stored = nil
                 createdAt = 0
                 if pendingSave?["text"] == nil { text = "" }
@@ -121,18 +124,13 @@ final class CreationDraftStore {
         stored = record
         createdAt = record["createdAt"]?.double ?? nowMs()
         // Fields edited while this load ran are newer than the stored record: their local
-        // values stay, and the pending save keeps carrying what the screen shows (the record's
-        // text joins the typed one, once, and the save then writes exactly that). The record
-        // fills only the fields no edit touched.
+        // values stay, and the pending save keeps carrying what the screen shows. The record
+        // fills only the fields no edit touched. A clean local text is a previous load's copy
+        // of the record: the fresh record replaces it exactly (the web's fetch() does), so an
+        // edit another client made since shows instead of joining behind stale content.
         let pending = pendingSave
         if pending?["text"] == nil {
-            // Text typed before the record arrived goes after the stored draft, once
-            // (ComposerDraft's first-load rule).
-            if text.isEmpty {
-                text = remote
-            } else if !Self.holdsBlocks(remote, text), !Self.holdsBlocks(text, remote) {
-                text = Self.join(remote, text)
-            }
+            text = remote
         }
         if pending?["attachments"] == nil {
             attachments = (record["attachments"]?.array ?? []).compactMap(DraftAttachment.init(json:))
@@ -202,6 +200,10 @@ final class CreationDraftStore {
 
     /// The fields due to be saved: each edit replaces its field, later edits win.
     private var pendingSave: [String: JSONValue]?
+    /// Bumped on every edit and every answered load: a submission captured before a bump is an
+    /// older generation, and the delete that follows its create leaves what the newer one (a
+    /// reopened sheet's edit or load) now owns in place.
+    private var generation = 0
     /// A save waiting for its debounce.
     private var saveTask: Task<Void, Never>?
     /// The save in flight, or nil when none is due. One at a time, and never cancelled: the
@@ -221,6 +223,7 @@ final class CreationDraftStore {
 
     private func scheduleSave(_ field: [String: JSONValue]) {
         pendingSave = (pendingSave ?? [:]).merging(field) { _, new in new }
+        generation += 1
         // An edit may correct a refused save: try again with it.
         saveError = nil
         saveTask?.cancel()
@@ -344,19 +347,24 @@ final class CreationDraftStore {
         let attachments: [DraftAttachment]
         let projectPath: String?
         let subProjectPath: String?
+        /// The store's generation when this was captured: the delete compares it against the
+        /// store's now, so it clears only content this submission still owns.
+        let generation: Int
     }
 
     func submissionSnapshot() -> Submission {
-        Submission(record: stored, text: text, attachments: attachments, projectPath: projectPath, subProjectPath: subProjectPath)
+        Submission(record: stored, text: text, attachments: attachments, projectPath: projectPath, subProjectPath: subProjectPath, generation: generation)
     }
 
-    /// Removes the record the submission wrote and drops its content. A field edited after the
-    /// submission (a reopened sheet's) is newer: it stays, and once the delete settles its
-    /// pending save rebuilds the record (or keeps the one a newer save already rebuilt). Never
-    /// throws: every attempt carries `ifStored` (the record as the submission knew it, the
-    /// first one included), so a save that landed after the submission - a newer generation
-    /// owns the record - keeps it, and a lost reply retries on the same condition: it cannot
-    /// remove content the submission did not write.
+    /// Removes the record the submission wrote and drops its content. A newer generation (an
+    /// edit or load a reopened sheet made after the submission) keeps the store ready and its
+    /// project: nothing reloads a still-open sheet, so clearing its state would stop autosaves
+    /// and fail every later Send. Its submitted content clears; a field edited since stays,
+    /// and once the delete settles its pending save rebuilds the record (or keeps the one a
+    /// newer save already rebuilt). Never throws: every attempt carries `ifStored` (the record
+    /// as the submission knew it, the first one included), so a save that landed after the
+    /// submission keeps it, and a lost reply retries on the same condition: it cannot remove
+    /// content the submission did not write.
     func delete(submission: Submission?) async {
         await deleteRecord(submission)
         resumeWrites()
@@ -367,20 +375,23 @@ final class CreationDraftStore {
         defer { deleting = false }
         saveTask?.cancel()
         saveTask = nil
-        if let s = submission {
-            // A field the submission wrote clears; one edited since stays with its pending save.
+        if let s = submission, generation != s.generation {
+            // A newer generation owns the store: a reopened sheet edited or loaded since the
+            // submission. It stays ready (loaded, its project) and keeps what it edited; only
+            // content the submission still owns clears.
             if text == s.text { text = "" }
             if attachments == s.attachments { attachments = [] }
-            if projectPath == s.projectPath { projectPath = nil }
-            if subProjectPath == s.subProjectPath { subProjectPath = nil }
         } else {
+            // The store still holds the submitted generation (no edit or load since; nil is
+            // the legacy full clear): the create consumed its content, so everything clears
+            // and a reopened sheet starts from a load.
             pendingSave = nil
             text = ""
             attachments = []
             projectPath = nil
             subProjectPath = nil
+            loaded = false
         }
-        loaded = false
         if loadFailed {
             // The load failed: nothing was written, so there is no record to remove.
             return
@@ -410,16 +421,4 @@ final class CreationDraftStore {
     }
 
     private func nowMs() -> Double { (Date().timeIntervalSince1970 * 1000).rounded() }
-
-    // MARK: - Text helpers (ComposerDraft's)
-
-    nonisolated static func holdsBlocks(_ text: String, _ part: String) -> Bool {
-        let hay = text.components(separatedBy: "\n\n"), needle = part.components(separatedBy: "\n\n")
-        guard !part.isEmpty, needle.count <= hay.count else { return false }
-        return (0...(hay.count - needle.count)).contains { Array(hay[$0..<$0 + needle.count]) == needle }
-    }
-
-    nonisolated static func join(_ a: String, _ b: String) -> String {
-        a.isEmpty ? b : b.isEmpty ? a : a + "\n\n" + b
-    }
 }

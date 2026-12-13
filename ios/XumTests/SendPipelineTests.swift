@@ -154,5 +154,55 @@ extension SendPipelineTests {
             Issue.record("expected the pending chip to survive")
         }
         #expect(s.notSent?.reason == "Failed to save attached file(s) into the workspace. notes.txt: Server error")
+    }/// A file that staged keeps its result even when another one fails: the successful chip
+    /// swaps to staged, the failed one stays pending, and the retry re-stages only the failure
+    /// (a re-staged success would duplicate the file in the workspace).
+    @Test func aPartialStagingFailureKeepsTheStagedFileForItsRetry() async throws {
+        let server = FakeServer()
+        final class FailB: @unchecked Sendable { var on = true }
+        let failB = FailB()
+        let s = ChatStore(workspaceId: "ws", client: APIClient(baseURL: URL(string: "http://127.0.0.1:1")!, token: "t"),
+                          call: { procedure, body in
+                              if procedure == "workspace/stageAttachment", body?["filename"]?.string == "b.txt", failB.on {
+                                  throw APIError.rejected("read-only filesystem")
+                              }
+                              return try await server.call(procedure, body)
+                          })
+        s.draft.applyEvent(["type": "snapshot", "drafts": []])
+        s.draft.setText("hi")
+        let a = pending("a.txt")
+        let b = pending("b.txt")
+        s.draft.addAttachments([a, b])
+        server.answers["workspace/stageAttachment"] =
+            ["data": ["stagedPath": "/ws/staged/1-a.txt", "sizeBytes": 4, "mediaType": "text/plain", "filename": "a.txt"]]
+        let ok = try await s.send("hi", attachments: s.draft.visibleAttachments, model: "m", agentId: "exec", thinking: nil)
+        #expect(!ok)
+        #expect(server.bodies("workspace/sendMessage").isEmpty)
+        #expect(s.notSent?.reason == "Failed to save attached file(s) into the workspace. b.txt: read-only filesystem")
+        // The staged chip swapped in place; only the failed one is still pending.
+        #expect(s.draft.attachments.count == 2)
+        #expect(s.draft.attachments.first?.id == a.id)
+        guard case .staged(let path, _)? = s.draft.attachments.first?.kind else {
+            Issue.record("expected the staged chip, got \(String(describing: s.draft.attachments.first?.kind))")
+            return
+        }
+        #expect(path == "/ws/staged/1-a.txt")
+        guard case .pendingFile? = s.draft.attachments.last?.kind else {
+            Issue.record("expected the failed chip to stay pending")
+            return
+        }
+        // The retry stages only the failure and sends both staged paths.
+        failB.on = false
+        server.answers["workspace/stageAttachment"] =
+            ["data": ["stagedPath": "/ws/staged/2-b.txt", "sizeBytes": 4, "mediaType": "text/plain", "filename": "b.txt"]]
+        let send = Task { try await s.send("hi", attachments: s.draft.visibleAttachments, model: "m", agentId: "exec", thinking: nil) }
+        try await waitForCall("workspace/sendMessage", on: server)
+        server.finishSend()
+        #expect(try await send.value)
+        let stages = server.bodies("workspace/stageAttachment")
+        #expect(stages.count == 2)
+        #expect(stages.last?["filename"]?.string == "b.txt")
+        let notice = try #require(server.bodies("workspace/sendMessage").first?["message"]?.string)
+        #expect(notice.contains("/ws/staged/1-a.txt") && notice.contains("/ws/staged/2-b.txt"))
     }
 }

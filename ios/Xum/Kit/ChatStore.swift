@@ -1192,12 +1192,15 @@ reviews: [JSONValue] = [], model: String, agentId: String, thinking: ThinkingLev
         let pending = attachments.filter { if case .pendingFile = $0.kind { true } else { false } }
         if !pending.isEmpty {
             let (staged, failures) = await FirstSend.stage(call, workspaceId: workspaceId, pending)
+            // A file that staged keeps its result even when another one fails: the successful
+            // chips swap now, so a retry re-stages only the failures instead of duplicating
+            // the staged ones in the workspace.
+            for s in staged { draft.replaceAttachment(s) }
+            attachments = attachments.map { a in staged.first { $0.id == a.id } ?? a }
             if !failures.isEmpty {
                 reportNotSent(FirstSend.stagingError(failures))
                 return false
             }
-            for s in staged { draft.replaceAttachment(s) }
-            attachments = attachments.map { a in staged.first { $0.id == a.id } ?? a }
         }
         let authored = StagedAttachmentNotice.append(message ?? oneShot?.message ?? ComposerDraft.messageText(text), attachments)
         if !reviews.isEmpty {

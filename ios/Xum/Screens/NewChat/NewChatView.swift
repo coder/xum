@@ -175,7 +175,7 @@ struct NewChatView: View {
             }
         }
         .task(id: model.servers.currentID) { await loadCoderInfo() }
-.task(id: [model.servers.currentID, agentPath]) { await loadAgents() }
+        .task(id: [model.servers.currentID, agentPath]) { await loadAgents() }
         // Load the creation draft (and prefill from it once) with the coder info; a server
         // switch returns to this task and re-reads the new server's record into its own store.
         .task(id: startFrom == .workspace ? model.servers.currentID : nil) {
