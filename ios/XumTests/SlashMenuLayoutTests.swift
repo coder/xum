@@ -25,6 +25,6 @@ struct SlashMenuLayoutTests {
 
     @Test func theMenuNeverChangesTheComposersFootprint() {
         let composer = Color.clear.frame(height: 60)
-        #expect(height(composer.menuAbove { SlashMenu(suggestions: rows(40), maxHeight: 300) { _ in } }) == 60)
+        #expect(height(composer.menuAbove(focused: true, text: "/") { SlashMenu(suggestions: rows(40), maxHeight: 300) { _ in } }) == 60)
     }
 }

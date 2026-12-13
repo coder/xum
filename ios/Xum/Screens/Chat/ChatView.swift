@@ -80,6 +80,7 @@ struct ChatView: View {
     /// `@file` completions for the active token in the composer.
     @State private var fileCompletions = FileCompletionLoader()
     @State private var composerSelection: TextSelection?
+    @FocusState private var composerFocused: Bool
     /// The plan card's Revise: the composer asks for plan changes until the next send.
     @State private var revisingPlan = false
     /// A send waiting on the review notes: the draft still holds its text and the notes are still
@@ -1195,7 +1196,7 @@ struct ChatView: View {
                     ? SlashCommands.suggestions(text, skills: store.skills, plugins: store.pluginCommands, experiments: experiments) : []
                 Composer(
                     text: Binding(get: { store.draft.text }, set: { store.draft.setText($0) }),
-                    selection: $composerSelection,
+                    focused: $composerFocused, selection: $composerSelection,
                     // Each agent has its own saved model and thinking, as Implement applies them.
                     agent: Binding(get: { agent }, set: { if $0 != agent { applySettings(for: $0); rememberPick() } }),
                     // A concrete pick ends Auto for its dimension, as the web composer's pick does.
@@ -1252,7 +1253,7 @@ struct ChatView: View {
                 .onGeometryChange(for: CGFloat.self) { $0.frame(in: .named(Self.chatSpace)).minY } action: { composerTop = $0 }
                 // The menu covers the docks and scrolls in the room left above the composer: a
                 // menu in the stack pushed the composer behind the keyboard on the open Duo.
-                .menuAbove {
+                .menuAbove(focused: composerFocused, text: text) {
                     let room = max(composerTop - ComposerBottomPadding.gap - 8, 56)
                     if let fileToken, !fileRows.isEmpty {
                         SlashMenu(suggestions: fileRows, maxHeight: room) { s in
