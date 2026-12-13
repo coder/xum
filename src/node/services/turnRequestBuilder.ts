@@ -1170,19 +1170,49 @@ function preStartSendError(
   return { type: errorType, message };
 }
 
-/** Bash-only: the bridge serves every MCP tool, and the model's tools block holds no catalog. */
+/**
+ * Whether a model's attempt uses native Anthropic deferred loading (#5262)
+ * instead of activeTools scoping. Same predicate and model as the tools cache
+ * breakpoint (applyCacheControlToTools), so "caches the tools block" and "keeps
+ * the tool list stable" cannot disagree (#5250). A request-level beta opt-out
+ * also makes the provider strip cache markers, and must keep
+ * defer_loading/tool_reference off the wire too. Claude models before 4.5
+ * reject both, so they keep scoped search, as do transforming gateways, which
+ * ignore the anthropic providerOptions namespace.
+ */
+function usesNativeToolSearch(
+  seed: {
+    rawModelString: string;
+    providersConfig: Parameters<typeof supportsAnthropicCache>[1];
+    capabilityModelString: string;
+    wireProviderName: string;
+    routeProvider?: ProviderName;
+  },
+  providerOptions: MuxProviderOptions
+): boolean {
+  return (
+    supportsAnthropicCache(seed.rawModelString, seed.providersConfig) &&
+    providerOptions.anthropic?.disableBetaFeatures !== true &&
+    supportsAnthropicToolSearch(seed.capabilityModelString.split(":")[1] ?? "") &&
+    resolveProviderOptionsNamespaceKey(seed.wireProviderName, seed.routeProvider) === "anthropic"
+  );
+}
+
+/**
+ * Bash-only: the bridge serves every MCP tool, and the model's tools block holds no catalog.
+ * Flat turns on a native model also defer rarely used built-ins (toolCatalog.ts), MCP tools or not.
+ */
 function toolSearchRuntimeFor(input: {
   isSideChat: boolean;
   toolMode: ToolMode;
   toolSearchEnabled: boolean;
   mcpTools: Record<string, Tool> | undefined;
+  nativeToolSearch: boolean;
 }): ToolSearchRuntime | undefined {
-  const defers =
-    !input.isSideChat &&
-    input.toolMode !== "bashOnly" &&
-    input.toolSearchEnabled &&
-    Object.keys(input.mcpTools ?? {}).length > 0;
-  return defers ? {} : undefined;
+  if (input.isSideChat || !input.toolSearchEnabled) return undefined;
+  const defersMcp = input.toolMode !== "bashOnly" && Object.keys(input.mcpTools ?? {}).length > 0;
+  const defersBuiltIns = input.toolMode === "flat" && input.nativeToolSearch;
+  return defersMcp || defersBuiltIns ? {} : undefined;
 }
 
 /** The `xum tool` bridge of a turn attempt's bash calls: bash-only turns only (toolMode.ts). */
@@ -3081,13 +3111,14 @@ export class TurnRequestBuilder {
     // Tool search (user setting, default on): assembly-time gate. The runtime
     // holder makes getToolsForModel create the tool_catalog_search tool; its `state`
     // is assigned only after policy filtering builds the deferred catalog
-    // (see prepareToolSearch below). Without MCP tools there is nothing to
-    // defer, so the feature stays fully inactive.
+    // (see prepareToolSearch below). Without MCP tools or a native primary
+    // model there is nothing to defer, so the feature stays fully inactive.
     const toolSearchRuntime = toolSearchRuntimeFor({
       isSideChat,
       toolMode,
       toolSearchEnabled,
       mcpTools,
+      nativeToolSearch: usesNativeToolSearch(modelResult.data, effectiveMuxProviderOptions),
     });
 
     const createTempDirForStreamStartedAt = this.hostClock.nowMs();
@@ -3684,24 +3715,11 @@ export class TurnRequestBuilder {
         const callableTools = () => bridgeTools ?? attemptTools;
         const ptcActive = ptcRanForTools(ptcEnabled, attemptTools);
 
-        // Same predicate and model as the tools cache breakpoint
-        // (applyCacheControlToTools), so "caches the tools block" and "keeps the
-        // tool list stable" cannot disagree (#5250): these attempts use native
-        // Anthropic deferred loading instead of activeTools scoping (#5262).
-        // A request-level beta opt-out also makes the provider strip cache
-        // markers, and must keep defer_loading/tool_reference off the wire too.
-        // Claude models before 4.5 reject both, so they keep scoped search, as do
-        // transforming gateways, which ignore the anthropic providerOptions namespace.
         // #5253: classify by every switchable agent's require rules, like PTC
         // promotion, so a tool required in one mode is not deferred in another.
         const toolSearchPolicy =
           switchableAgents?.flatMap((agent) => agent.toolPolicy) ?? effectiveToolPolicy;
-        const toolSearchPromptCacheActive =
-          supportsAnthropicCache(seed.rawModelString, seed.providersConfig) &&
-          effectiveMuxProviderOptions.anthropic?.disableBetaFeatures !== true &&
-          supportsAnthropicToolSearch(seed.capabilityModelString.split(":")[1] ?? "") &&
-          resolveProviderOptionsNamespaceKey(seed.wireProviderName, seed.routeProvider) ===
-            "anthropic";
+        const toolSearchPromptCacheActive = usesNativeToolSearch(seed, effectiveMuxProviderOptions);
         const toolCatalogOverviewMemo = this.toolCatalogOverviewMemo(
           workspaceId,
           seed.effectiveModelString

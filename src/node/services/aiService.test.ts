@@ -6001,7 +6001,7 @@ describe("AIService.streamMessage compaction boundary slicing", () => {
       );
       // Non-vacuous: the MCP tool is deferred, and only the second request
       // loads it, through a replayed tool_reference.
-      expect([...collectDeferLoadingToolNames(before.tools ?? {})]).toEqual(["alpha_lookup"]);
+      expect(collectDeferLoadingToolNames(before.tools ?? {}).has("alpha_lookup")).toBe(true);
       expect(observations).toEqual(["[]", JSON.stringify(["alpha_lookup"])]);
       expect(breakpointTools(before)).toHaveLength(1);
       expect(breakpointTools(before)).not.toContain("alpha_lookup");

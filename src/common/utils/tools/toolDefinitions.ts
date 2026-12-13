@@ -3722,7 +3722,7 @@ export const TOOL_DEFINITIONS = {
   // #endregion NOTIFY_DOCS
   tool_catalog_search: {
     description:
-      "Load deferred tools (MCP tools whose definitions are not in your tool list) matching task/capability keywords; they become callable on the next step. " +
+      "Load deferred tools (tools whose definitions are not in your tool list) matching task/capability keywords; they become callable on the next step. " +
       "Never call a deferred tool before a search loaded it. A search may miss matches: refine the query. " +
       "A query that is exactly one tool's full name loads that tool, any size; a keyword search hitting an oversized definition loads nothing and lists candidates with token sizes, so re-search by exact name.",
     schema: z
@@ -3824,7 +3824,7 @@ export function getAvailableTools(
     enableArtifacts?: boolean;
     /** Whether status_update is available (status page agent mode active this turn). */
     enableStatusUpdate?: boolean;
-    /** Whether tool_catalog_search is available (tool-search experiment + deferred MCP tools present). */
+    /** Whether tool_catalog_search is available (tool search on + deferred tools present). */
     enableToolSearch?: boolean;
     /** Whether mcp_prompt_get is available (connected MCP servers advertise prompts). */
     enableMcpPromptGet?: boolean;

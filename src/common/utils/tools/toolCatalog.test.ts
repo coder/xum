@@ -838,13 +838,10 @@ describe("built-in deferral (native mode only)", () => {
 
   test("small MCP catalogs stay loaded while built-ins defer; large ones defer too", () => {
     const models_list = fakeTool("List models");
-    const small = prepareToolSearch({
-      tools: { ...baseTools(), models_list },
-      mcpToolNames: MCP_NAMES,
-      promptCacheActive: true,
-    });
+    const tools: Record<string, Tool> = { ...baseTools(), models_list };
+    const small = prepareToolSearch({ tools, mcpToolNames: MCP_NAMES, promptCacheActive: true });
     expect(deferLoadingNames(small.tools)).toEqual(["models_list"]);
-    expect(small.tools.slack_send_message).toBe(baseTools().slack_send_message);
+    expect(small.tools.slack_send_message).toBe(tools.slack_send_message);
 
     const large = prepareToolSearch({
       tools: { ...nativeTools(), models_list },

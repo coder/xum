@@ -202,7 +202,7 @@ export const AppConfigOnDiskSchema = z
     llmDebugLogs: z.boolean().optional(),
     /** Desktop only: hold a display-sleep blocker while any local agent is working. */
     keepScreenAwake: z.boolean().optional(),
-    /** Defer MCP tool definitions behind tool_catalog_search. Absent = on. */
+    /** Defer MCP and rarely used built-in tool definitions behind tool_catalog_search. Absent = on. */
     toolSearchEnabled: z.boolean().optional(),
     /** Route AI calls from bash tool commands through Xum's cost-tracking proxy. Absent = off. */
     bashAiProxyEnabled: z.boolean().optional(),

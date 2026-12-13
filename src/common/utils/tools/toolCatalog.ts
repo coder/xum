@@ -1,9 +1,10 @@
 /**
  * Tool search catalog (Phase 1).
  *
- * Client-side deferred MCP tool loading: MCP tool schemas stay out of the
- * model-visible tool list until the model discovers them via the `tool_catalog_search`
- * tool. All tools remain in the `tools:` record passed to streamText; the AI
+ * Client-side deferred tool loading: MCP tool schemas (and, with native
+ * deferral, a few rarely used built-ins) stay out of the model-visible tool
+ * list until the model discovers them via the `tool_catalog_search` tool. All
+ * tools remain in the `tools:` record passed to streamText; the AI
  * SDK's `prepareStep` → `activeTools` mechanism only scopes what is advertised
  * to the model on each step, so this works with every provider.
  *
@@ -30,6 +31,7 @@ import type { ModelMessage, MuxMessage } from "@/common/types/message";
 import type { ToolSearchToolResult } from "@/common/types/tools";
 import { cloneToolPreservingDescriptors } from "@/common/utils/tools/cloneToolPreservingDescriptors";
 import { buildRequiredToolPatterns, type ToolPolicy } from "@/common/utils/tools/toolPolicy";
+import type { ToolName } from "@/common/utils/tools/toolDefinitions";
 
 export const TOOL_SEARCH_TOOL_NAME = "tool_catalog_search";
 export const LEGACY_TOOL_SEARCH_TOOL_NAME = "tool_search";
@@ -56,6 +58,26 @@ export const TOOL_SEARCH_MAX_LIMIT = 25;
  * stable across turns.
  */
 export const NATIVE_TOOL_SEARCH_MIN_DEFERRED_CHARS = 24_000;
+
+/**
+ * Built-in tools that native deferral also defers, whatever the MCP catalog's
+ * size. Each was called in at most 3% of 8,639 local sessions (2026-12), and
+ * the overview names each one, so a model that needs one knows to search for
+ * it. Deferring them cut Opus 5.5's first flat request by ~2,900 tokens.
+ * Scoped search never defers them: that saving was measured on the native path.
+ */
+const DEFERRED_BUILTIN_TOOL_NAMES: ReadonlySet<string> = new Set([
+  "agent_skill_list",
+  "ask_user_question",
+  "complete_goal",
+  "models_list",
+  "review_pane_get",
+  "set_goal",
+  "task_retitle",
+  "task_workspace_lifecycle",
+  "workflow_resume",
+  "workflow_run",
+] satisfies ToolName[]);
 
 /**
  * Keyword-search auto-load cap on a single deferred tool definition
@@ -93,6 +115,8 @@ export interface ToolCatalogEntry {
   paramText: string;
   /** MCP server that provides this tool, when known (used for the catalog overview + scoring). */
   serverName?: string;
+  /** A deferred built-in (DEFERRED_BUILTIN_TOOL_NAMES), listed on its own overview line. */
+  builtIn?: boolean;
   /**
    * Definition size (description + JSON input schema chars) for the keyword
    * auto-load cap. Optional so hand-built test entries stay small;
@@ -209,26 +233,35 @@ interface ToolCatalogClassification {
 /**
  * Classify the final post-policy tool record into core vs deferred tools.
  *
- * Phase 1 policy: only MCP tools are deferred. Deferred = record keys ∩ MCP
- * names, minus names matched by a policy `require` rule (required tools must
- * stay advertised so the model can satisfy the requirement), minus
- * `tool_catalog_search` itself. Intersection semantics absorb policy-disable and
- * PTC-exclusive removals: absent tools never enter the catalog. Tools that an
- * agent switch or a caller policy refuses stay in the record as refusal stubs
- * (toolAssembly), so they do enter it.
+ * Deferred = record keys that are MCP tools, plus DEFERRED_BUILTIN_TOOL_NAMES
+ * with native deferral (`promptCacheActive`), minus names matched by a policy
+ * `require` rule (required tools must stay advertised so the model can satisfy
+ * the requirement), minus `tool_catalog_search` itself. Natively, MCP tools
+ * defer only when their definitions total `NATIVE_TOOL_SEARCH_MIN_DEFERRED_CHARS`
+ * (#5405). Intersection semantics absorb policy-disable and PTC-exclusive
+ * removals: absent tools never enter the catalog. Tools that an agent switch or
+ * a caller policy refuses stay in the record as refusal stubs (toolAssembly),
+ * so they do enter it.
  */
 export function buildToolCatalog(inputs: ToolCatalogInputs): ToolCatalogClassification {
   const mcpNameSet = new Set(inputs.mcpToolNames);
   const requiredPatterns = buildRequiredToolPatterns(inputs.toolPolicy);
-  const allToolNames = Object.keys(inputs.tools);
+  const native = inputs.promptCacheActive === true;
+  const deferrable = Object.entries(inputs.tools).filter(
+    ([name]) =>
+      name !== TOOL_SEARCH_TOOL_NAME && !requiredPatterns.some((pattern) => pattern.test(name))
+  );
+  let mcpChars = 0;
+  for (const [name, tool] of deferrable) {
+    if (mcpNameSet.has(name)) mcpChars += toolDefinitionChars(tool);
+  }
+  const defersMcp = !native || mcpChars >= NATIVE_TOOL_SEARCH_MIN_DEFERRED_CHARS;
 
   const catalog: ToolCatalogEntry[] = [];
   const deferredToolNames = new Set<string>();
-  for (const [name, tool] of Object.entries(inputs.tools)) {
-    if (!mcpNameSet.has(name) || name === TOOL_SEARCH_TOOL_NAME) {
-      continue;
-    }
-    if (requiredPatterns.some((pattern) => pattern.test(name))) {
+  for (const [name, tool] of deferrable) {
+    const mcp = mcpNameSet.has(name);
+    if (mcp ? !defersMcp : !(native && DEFERRED_BUILTIN_TOOL_NAMES.has(name))) {
       continue;
     }
     deferredToolNames.add(name);
@@ -236,12 +269,12 @@ export function buildToolCatalog(inputs: ToolCatalogInputs): ToolCatalogClassifi
       name,
       description: typeof tool.description === "string" ? tool.description : "",
       paramText: extractParamText(tool),
-      serverName: inputs.mcpToolServers?.[name],
+      ...(mcp ? { serverName: inputs.mcpToolServers?.[name] } : { builtIn: true }),
       definitionChars: toolDefinitionChars(tool),
     });
   }
 
-  return { catalog, deferredToolNames, allToolNames };
+  return { catalog, deferredToolNames, allToolNames: Object.keys(inputs.tools) };
 }
 
 /** Max tool names listed per server in the catalog overview before eliding. */
@@ -372,6 +405,8 @@ interface ToolCatalogOverviewLine {
 /** A built overview plus what decides whether a later catalog may reuse it. */
 export interface ToolCatalogOverview {
   text: string;
+  /** The deferred built-ins, sorted: all listed on one line, so any change rebuilds. */
+  builtIns: readonly string[];
   /** Every server key of the catalog it was built from, in overview order. */
   servers: readonly string[];
   /** The emitted server lines (servers past the budget have none). */
@@ -389,10 +424,21 @@ export interface ToolCatalogOverviewMemo {
   current?: ToolCatalogOverview;
 }
 
-/** Catalog tool names grouped by server key, both sorted. */
+/** Overview label of the deferred built-ins' line. */
+const OVERVIEW_BUILTIN_LABEL = "built-in tools";
+
+function builtInNames(catalog: readonly ToolCatalogEntry[]): string[] {
+  return catalog
+    .filter((entry) => entry.builtIn === true)
+    .map((entry) => entry.name)
+    .sort((a, b) => a.localeCompare(b));
+}
+
+/** MCP catalog tool names grouped by server key, both sorted. */
 function groupCatalogByServer(catalog: readonly ToolCatalogEntry[]): Array<[string, string[]]> {
   const byServer = new Map<string, string[]>();
   for (const entry of catalog) {
+    if (entry.builtIn === true) continue;
     const server = entry.serverName ?? "other tools";
     const names = byServer.get(server) ?? [];
     names.push(entry.name);
@@ -404,16 +450,23 @@ function groupCatalogByServer(catalog: readonly ToolCatalogEntry[]): Array<[stri
 
 /**
  * Build a compact, deterministic index of the deferred catalog grouped by MCP
- * server, e.g. `- github: github_create_issue, …, and more`.
+ * server, e.g. `- github: github_create_issue, …, and more`, after one line
+ * that lists every deferred built-in (a short fixed list, so never elided).
  * Only names are listed — descriptions and parameter schemas stay deferred
  * until activation, so the overview solves the "unknown unknowns" discovery
  * problem without reintroducing schema token bloat.
  */
 function buildOverview(catalog: readonly ToolCatalogEntry[]): ToolCatalogOverview {
+  const builtIns = builtInNames(catalog);
   const servers = groupCatalogByServer(catalog);
   const lines: string[] = [];
   const claims: ToolCatalogOverviewLine[] = [];
   let usedChars = OVERVIEW_HEADER.length + OVERVIEW_END_MARKER.length;
+  if (builtIns.length > 0) {
+    const line = `- ${OVERVIEW_BUILTIN_LABEL}: ${builtIns.join(", ")}`;
+    usedChars += line.length + 1;
+    lines.push(line);
+  }
   let omittedServers = 0;
   for (const [server, names] of servers) {
     // Once over budget, stop emitting lines and just count omitted servers.
@@ -442,6 +495,7 @@ function buildOverview(catalog: readonly ToolCatalogEntry[]): ToolCatalogOvervie
   }
   return {
     text: `${OVERVIEW_HEADER}\n${lines.join("\n")}\n${OVERVIEW_END_MARKER}`,
+    builtIns,
     servers: servers.map(([server]) => server),
     lines: claims,
   };
@@ -449,6 +503,7 @@ function buildOverview(catalog: readonly ToolCatalogEntry[]): ToolCatalogOvervie
 
 /**
  * A previous overview stays valid while none of its claims became false:
+ * - the deferred built-ins are unchanged;
  * - the server set is unchanged, so every line's server still exists, the
  *   lines keep their order and labels, and the "…and N more servers" count
  *   (servers minus emitted lines) is the same;
@@ -464,6 +519,7 @@ function canReuseOverview(
   previous: ToolCatalogOverview,
   catalog: readonly ToolCatalogEntry[]
 ): boolean {
+  if (builtInNames(catalog).join() !== previous.builtIns.join()) return false;
   const grouped = groupCatalogByServer(catalog);
   if (grouped.length !== previous.servers.length) return false;
   if (grouped.some(([server], index) => server !== previous.servers[index])) return false;
@@ -508,9 +564,10 @@ function overviewForCatalog(
  * - Nothing deferred (all MCP tools policy-disabled / PTC-removed) ⇒ drop
  *   `tool_catalog_search` from the record (a search tool with an empty catalog is
  *   noise) and return no state.
- * - Anthropic prompt caching with deferred definitions smaller than
- *   `NATIVE_TOOL_SEARCH_MIN_DEFERRED_CHARS` ⇒ same as nothing deferred: every
- *   tool is advertised, because searching would cost more than it saves (#5405).
+ * - Anthropic prompt caching with MCP definitions smaller than
+ *   `NATIVE_TOOL_SEARCH_MIN_DEFERRED_CHARS` ⇒ the MCP tools are advertised,
+ *   because searching would cost more than it saves (#5405); only built-ins
+ *   are deferred, and with none the result is the same as nothing deferred.
  * - Otherwise ⇒ tools unchanged plus a fresh state with an empty activation
  *   set (callers seed prior-turn activations via
  *   `seedToolSearchActivationsFromMessages`). With Anthropic prompt caching
@@ -560,17 +617,6 @@ function prepareToolSearchRecord(inputs: ToolCatalogInputs): {
   if (classification.deferredToolNames.size === 0) {
     const { [TOOL_SEARCH_TOOL_NAME]: _removed, ...rest } = inputs.tools;
     return { tools: rest };
-  }
-  // Native only: scoped deferral on other routes has different costs (#5405).
-  if (inputs.promptCacheActive === true) {
-    let deferredChars = 0;
-    for (const name of classification.deferredToolNames) {
-      deferredChars += toolDefinitionChars(inputs.tools[name]);
-    }
-    if (deferredChars < NATIVE_TOOL_SEARCH_MIN_DEFERRED_CHARS) {
-      const { [TOOL_SEARCH_TOOL_NAME]: _removed, ...rest } = inputs.tools;
-      return { tools: rest };
-    }
   }
   // Advertise the deferred surface area up front: append a compact per-server
   // index of deferred tool names to tool_catalog_search's description so the
