@@ -413,6 +413,13 @@ private struct SettingDefinition {
     var expandProvider: String? = nil
     /// Row the opened page scrolls to and highlights; nil opens the page at its top.
     var anchor: SettingsRowAnchor? = nil
+
+    /// A provider field without its own row still lands on its provider's card (the web's
+    /// fallbackAnchorOf): the field's page is the Providers page and the card is the visible
+    /// control the result names.
+    var landingAnchor: SettingsRowAnchor? {
+        anchor ?? expandProvider.map(SettingsRowAnchor.providerCard)
+    }
 }
 
 /// A field inside a provider's detail page: it opens Providers at that provider's card.
@@ -686,7 +693,7 @@ func buildSettingsSearchIndex(_ context: SettingsSearchContext) -> [SettingsSear
         index.append(SettingsSearchEntry(
             id: "setting:\(definition.labelID)", kind: .setting, section: section,
             label: definition.label, description: definition.description, keywords: definition.keywords,
-            expandProvider: definition.expandProvider, anchor: definition.anchor))
+            expandProvider: definition.expandProvider, anchor: definition.landingAnchor))
     }
 
     // One result per listed provider; it opens Providers at that provider's card.

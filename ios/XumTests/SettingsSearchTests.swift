@@ -104,6 +104,27 @@ struct SettingsSearchTests {
         #expect(result?.entry.expandProvider == "typesafe")
     }
 
+    @Test func everyProviderFieldLandsOnItsProviderCard() {
+        // Fields that render inside a provider card have no row of their own: they must anchor the
+        // card, never nil (nil would open the page at its top with nothing highlighted).
+        let context = SettingsSearchContext(
+            experiments: [],
+            providers: SettingsSearchContext.providers(nil),
+            customProviderIds: SettingsSearchContext.customProviderIds(nil),
+            inDemo: false)
+        let entries = buildSettingsSearchIndex(context)
+        for entry in entries where entry.kind == .setting {
+            if let expand = entry.expandProvider, entry.id != "setting:evaluation-credential" {
+                #expect(entry.anchor == .providerCard(expand), "\(entry.id) does not land on its card")
+            }
+        }
+        // Spot-check the entries the web's fallbackAnchorOf covers and this PR dropped before.
+        for id in ["setting:coder-login", "setting:coder-model-routing", "setting:bedrock-credentials", "setting:vertex-credentials"] {
+            let entry = entries.first { $0.id == id }
+            #expect(entry?.anchor != nil, "\(id) has no landing anchor")
+        }
+    }
+
     @Test func anAnchoredSubOptionLandsOnItsAlwaysVisibleParentRow() {
         // Terminal badge opacity hides with the badge switch: it anchors the badge row instead.
         let badgeOpacity = search("badge opacity").first { $0.entry.id == "setting:terminal-badge-opacity" }
