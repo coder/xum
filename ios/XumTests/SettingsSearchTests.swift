@@ -104,6 +104,32 @@ struct SettingsSearchTests {
         #expect(result?.entry.expandProvider == "typesafe")
     }
 
+    @Test func anAnchoredSubOptionLandsOnItsAlwaysVisibleParentRow() {
+        // Terminal badge opacity hides with the badge switch: it anchors the badge row instead.
+        let badgeOpacity = search("badge opacity").first { $0.entry.id == "setting:terminal-badge-opacity" }
+        #expect(badgeOpacity?.entry.anchor == .terminalBadge)
+        // Carry skills hides while token budget is off: it anchors the compaction row instead.
+        let carrySkills = search("re-attach skills", experiments: ["tokenBudget"]).first { $0.entry.id == "setting:re-attach-invoked-skills-after-a-rollover" }
+        #expect(carrySkills?.entry.anchor == .compactionStrategy)
+    }
+
+    @Test func aSubExperimentLandsOnItsParentRowAndATopLevelOneOnItself() {
+        let consolidation = search("memory consolidation").first { $0.entry.id == "experiment:memory-consolidation" }
+        #expect(consolidation?.entry.anchor == .experimentRow("memory"))
+        let artifacts = search("status page").first { $0.entry.id == "experiment:artifacts-status-page-agent" }
+        #expect(artifacts?.entry.anchor == .experimentRow("artifacts"))
+        let bashOnly = search("bash only").first { $0.entry.id == "experiment:bash-only" }
+        #expect(bashOnly?.entry.anchor == .experimentRow("bash-only"))
+    }
+
+    @Test func aProviderFieldLandsOnItsProviderCardAndTheTypeSafeRowOnItself() {
+        let tier = search("service tier").first { $0.entry.id == "setting:openai-service-tier" }
+        #expect(tier?.entry.anchor == .providerCard("openai"))
+        let evaluation = search("evaluation api key", experiments: ["auto-model-routing"])
+            .first { $0.entry.id == "setting:evaluation-credential" }
+        #expect(evaluation?.entry.anchor == .evaluationCredential)
+    }
+
     @Test func experimentsAreSearchable() {
         #expect(search("agent memory").contains { $0.entry.kind == .experiment })
     }

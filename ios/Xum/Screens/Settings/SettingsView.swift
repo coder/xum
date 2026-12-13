@@ -118,6 +118,7 @@ struct SettingsView: View {
 
     private func open(_ entry: SettingsSearchEntry) {
         query = ""
+        model.settingsRowFocus = SettingsRowFocus(page: entry.section.page, anchor: entry.anchor)
         if sidebar {
             model.settingsPage = entry.section.page
         } else {
@@ -399,25 +400,25 @@ enum SettingsPage: Hashable {
 
     @ViewBuilder private var content: some View {
         switch self {
-        case .serverAppearance: ServerAppearanceSettingsView()
-        case .terminal: TerminalEditorSettingsView()
-        case .behavior: BehaviorSettingsView()
-        case .heartbeat: HeartbeatSettingsView()
-        case .instructions: InstructionsSettingsView()
-        case .memory: MemorySettingsView()
-        case .agents: AgentsSettingsView()
-        case .runtimes: RuntimesSettingsView()
-        case .sandbox: SandboxSettingsView()
-        case .projectTrust: ProjectTrustSettingsView()
-        case .secrets: SecretsSettingsView()
-        case .experiments: ExperimentsSettingsView()
-        case .backup: BackupSettingsView()
-        case .plugins: PluginsSettingsView()
-        case .providers: ProvidersSettingsView()
-        case .models: ModelsSettingsView()
-        case .mcp: MCPSettingsView()
-        case .serverAccess: CurrentServerAccessView()
-        case .notifications: NotificationSettingsView()
+        case .serverAppearance: ServerAppearanceSettingsView().settingsAnchorScope(.serverAppearance)
+        case .terminal: TerminalEditorSettingsView().settingsAnchorScope(.terminal)
+        case .behavior: BehaviorSettingsView().settingsAnchorScope(.behavior)
+        case .heartbeat: HeartbeatSettingsView().settingsAnchorScope(.heartbeat)
+        case .instructions: InstructionsSettingsView().settingsAnchorScope(.instructions)
+        case .memory: MemorySettingsView().settingsAnchorScope(.memory)
+        case .agents: AgentsSettingsView().settingsAnchorScope(.agents)
+        case .runtimes: RuntimesSettingsView().settingsAnchorScope(.runtimes)
+        case .sandbox: SandboxSettingsView().settingsAnchorScope(.sandbox)
+        case .projectTrust: ProjectTrustSettingsView().settingsAnchorScope(.projectTrust)
+        case .secrets: SecretsSettingsView().settingsAnchorScope(.secrets)
+        case .experiments: ExperimentsSettingsView().settingsAnchorScope(.experiments)
+        case .backup: BackupSettingsView().settingsAnchorScope(.backup)
+        case .plugins: PluginsSettingsView().settingsAnchorScope(.plugins)
+        case .providers: ProvidersSettingsView().settingsAnchorScope(.providers)
+        case .models: ModelsSettingsView().settingsAnchorScope(.models)
+        case .mcp: MCPSettingsView().settingsAnchorScope(.mcp)
+        case .serverAccess: CurrentServerAccessView().settingsAnchorScope(.serverAccess)
+        case .notifications: NotificationSettingsView().settingsAnchorScope(.notifications)
         }
     }
 }

@@ -24,11 +24,13 @@ struct ServerAppearanceSettingsView: View {
                               selection: s.preference(["appearance", "theme"])?.string ?? "auto") {
                     await s.setPreference(["appearance", "theme"], .string($0))
                 }
+                .settingsAnchor(.theme)
                 // GeneralSection.tsx:120
                 SettingPicker(title: "Launch behavior", detail: "What to show when Xum starts", options: Self.launch,
                               selection: s.preference(["navigation", "launchBehavior"])?.string ?? "dashboard") {
                     await s.setPreference(["navigation", "launchBehavior"], .string($0))
                 }
+                .settingsAnchor(.launchBehavior)
             } footer: {
                 SettingsFooter("Applies to Xum on the computer, in browsers and on this iPhone. This iPhone > Appearance can override the theme here.")
             }
@@ -36,18 +38,22 @@ struct ServerAppearanceSettingsView: View {
                 // GeneralSection.tsx:142, :151, :162
                 prefSwitch(s, "Flat chat list", "Show all chats in a single list with project avatars instead of project folders.",
                            ["ui", "sidebarFlatMode"], false)
+                .settingsAnchor(.flatChatList)
                 prefSwitch(s, "Group sidebar workspaces by age",
                            "Collect older workspaces under collapsible \"Older than X days\" sections. When off, all workspaces are listed together.",
                            ["ui", "sidebarAgeGrouping"], true)
+                .settingsAnchor(.sidebarAgeGrouping)
                 prefSwitch(s, "Hide sub-agents in the sidebar",
                            "Show only top-level workspaces. Parents summarize hidden sub-agent and workflow activity in their status line.",
                            ["ui", "sidebarHideSubAgents"], false)
+                .settingsAnchor(.hideSubAgents)
             } header: { SettingsHeader("Sidebar") }
             Section {
                 // GeneralSection.tsx:84
                 SettingSwitch(title: "Full-width chat transcript",
                               detail: "Let messages use the full chat pane instead of the default readable column.",
                               isOn: s.bool(.chatTranscriptFullWidth)) { await s.setToggle(.chatTranscriptFullWidth, $0) }
+                .settingsAnchor(.fullWidthTranscript)
                 // useTranscriptDensity.ts:5
                 SettingPicker(title: "Transcript density",
                               detail: "Control how much detail the transcript shows. Hyper collapses completed work into expandable summaries.",
@@ -55,6 +61,7 @@ struct ServerAppearanceSettingsView: View {
                               selection: s.preference(["appearance", "transcriptDensity"])?.string ?? "normal") {
                     await s.setPreference(["appearance", "transcriptDensity"], .string($0))
                 }
+                .settingsAnchor(.transcriptDensity)
                 // GeneralSection.tsx:196
                 SettingPicker(title: "Collapsed bash summaries",
                               detail: "Choose whether collapsed bash tools show the raw command, the model's intent, or both.",
@@ -62,6 +69,7 @@ struct ServerAppearanceSettingsView: View {
                               selection: s.preference(["appearance", "bashCollapsedSummaryMode"])?.string ?? "intent-command") {
                     await s.setPreference(["appearance", "bashCollapsedSummaryMode"], .string($0))
                 }
+                .settingsAnchor(.collapsedBashSummary)
             } header: { SettingsHeader("Transcript") }
         }
     }
@@ -101,33 +109,40 @@ struct TerminalEditorSettingsView: View {
                     let trimmed = v.trimmingCharacters(in: .whitespaces)
                     await s.setPreference(["appearance", "terminalFontConfig", "fontFamily"], trimmed.isEmpty ? .null : .string(v))
                 }
+                .settingsAnchor(.terminalFont)
                 // :130, positive values only.
                 SettingTextField(title: "Terminal Font Size", detail: "Font size for the integrated terminal", placeholder: "13",
                                  value: font?["fontSize"]?.double.map { Self.number($0) } ?? "13", keyboard: .decimalPad) { v in
                     guard let n = Double(v), n.isFinite, n > 0 else { return }
                     await s.setPreference(["appearance", "terminalFontConfig", "fontSize"], .number(n))
                 }
+                .settingsAnchor(.terminalFontSize)
                 // :209
                 SettingSwitch(title: "Terminal Badge", detail: "Show a scroll-fixed workspace/tab watermark over the terminal",
                               isOn: badge.enabled) { on in await setBadge(s, badge) { $0.enabled = on } }
+                .settingsAnchor(.terminalBadge)
                 if badge.enabled {
                     SettingTextField(title: "Terminal Badge Template", detail: "Tokens: {workspace}, {tab}, {project}, {index}",
                                      value: badge.template) { v in await setBadge(s, badge) { $0.template = v } }
+                                     .settingsAnchor(.terminalBadge)
                     SettingPicker(title: "Terminal Badge Position", detail: "Corner of the terminal to pin the badge to",
                                   options: Self.positions, selection: badge.position) { v in
                         await setBadge(s, badge) { $0.position = v }
                     }
+                    .settingsAnchor(.terminalBadge)
                     // :198, percent 1 to 100 stored as a fraction.
                     SettingTextField(title: "Terminal Badge Opacity", detail: "Percent (1-100)",
                                      value: String(Int((badge.opacity * 100).rounded())), keyboard: .numberPad) { v in
                         guard let p = Double(v), p > 0, p <= 100 else { return }
                         await setBadge(s, badge) { $0.opacity = p / 100 }
                     }
+                    .settingsAnchor(.terminalBadge)
                     SettingTextField(title: "Terminal Badge Font Size", detail: "Font size for the badge text",
                                      value: Self.number(badge.fontSize), keyboard: .decimalPad) { v in
                         guard let n = Double(v), n.isFinite, n > 0 else { return }
                         await setBadge(s, badge) { $0.fontSize = n }
                     }
+                    .settingsAnchor(.terminalBadge)
                 }
             } header: { SettingsHeader("Terminal") }
             Section {
@@ -140,12 +155,14 @@ struct TerminalEditorSettingsView: View {
                         $0 = $0.mergePatched(with: ["userPreferences": ["appearance": ["editorConfig": ["editor": .string(v)]]]])
                     }
                 }
+                .settingsAnchor(.editor)
                 if kind == "custom" {
                     // :344
                     SettingTextField(title: "Custom Command", detail: "Command to run (path will be appended)",
                                      placeholder: "e.g., nvim", value: custom ?? "") { v in
                         await s.send(SettingsCalls.editor(kind, customCommand: v))
                     }
+                    .settingsAnchor(.editor)
                 }
                 if sshLoaded {
                     // :387, empty clears.
@@ -153,12 +170,14 @@ struct TerminalEditorSettingsView: View {
                                      placeholder: model.servers.currentClient?.baseURL.host() ?? "", value: sshHost ?? "") { v in
                         await setSSHHost(s, v)
                     }
+                    .settingsAnchor(.sshHost)
                 }
             } header: { SettingsHeader("Editor") }
             Section {
                 // :443
                 SettingSwitch(title: "API Debug Logs", detail: "Record the full input and output of every AI API call",
                               isOn: s.bool(.llmDebugLogs)) { await s.setToggle(.llmDebugLogs, $0) }
+                .settingsAnchor(.apiDebugLogs)
             } header: { SettingsHeader("Debugging") }
         }
     }
@@ -205,6 +224,7 @@ struct BehaviorSettingsView: View {
                               options: AgentChoices.defaultAgentOptions(agents ?? [], current: current), selection: current) {
                     await s.setPreference(["ai", "globalDefaults", "agentId"], .string($0))
                 }
+                .settingsAnchor(.defaultAgent)
             }
             Section {
                 // TasksSection.tsx:877, :881, :887 then the saveConfig autosave.
@@ -212,13 +232,16 @@ struct BehaviorSettingsView: View {
                                    value: tasks.maxParallelAgentTasks, range: TaskSettings.parallelRange) { n in
                     await saveTasks(s, tasks) { $0.maxParallelAgentTasks = n }
                 }
+                .settingsAnchor(.parallelAgentTasks)
                 SettingNumberField(title: "Max Task Nesting Depth", detail: "How deep agent tasks can spawn their own tasks.",
                                    value: tasks.maxTaskNestingDepth, range: TaskSettings.depthRange) { n in
                     await saveTasks(s, tasks) { $0.maxTaskNestingDepth = n }
                 }
+                .settingsAnchor(.taskNestingDepth)
                 SettingSwitch(title: "Plan: Implement replaces conversation with plan",
                               detail: "When enabled, clicking Implement on a plan proposal clears previous messages and shows the plan before switching to Exec.",
                               isOn: tasks.planImplementReplaces) { on in await saveTasks(s, tasks) { $0.planImplementReplaces = on } }
+                .settingsAnchor(.planImplement)
             } header: { SettingsHeader("Agent tasks") }
             Section {
                 let memory = s.experiment(Experiment.memory)
@@ -232,6 +255,7 @@ struct BehaviorSettingsView: View {
                     guard let next = CompactionStrategy(rawValue: v) else { return }
                     await s.send(SettingsCalls.compactionStrategy(next))
                 }
+                .settingsAnchor(.compactionStrategy)
                 // CompactionStrategySetting.tsx TokenBudgetCarrySkillsSetting; missing means off.
                 if strategy == .tokenBudget {
                     SettingSwitch(title: "Re-attach invoked skills after a rollover",
@@ -239,6 +263,7 @@ struct BehaviorSettingsView: View {
                                   isOn: s.preference(["ai", "tokenBudgetCarrySkills"])?.bool ?? false) {
                         await s.setPreference(["ai", "tokenBudgetCarrySkills"], .bool($0))
                     }
+                    .settingsAnchor(.compactionStrategy)
                 }
             } footer: {
                 if s.experiment(Experiment.tokenBudget), s.experiment(Experiment.memory), !s.experiment(Experiment.continuousCompaction),

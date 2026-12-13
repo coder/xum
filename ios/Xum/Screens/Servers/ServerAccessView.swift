@@ -141,7 +141,7 @@ struct ServerAccessView: View {
                 }
             }
         } header: {
-            Text(others.isEmpty ? "Other sessions" : "Other sessions · \(others.count)")
+            Text(others.isEmpty ? "Other sessions" : "Other sessions · \(others.count)").settingsAnchor(.serverSessions)
         } footer: {
             Text("Sessions come from GitHub sign-in and end after 30 days. Revoke asks first.")
         }

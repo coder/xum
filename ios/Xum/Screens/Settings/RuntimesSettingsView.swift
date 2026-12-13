@@ -40,6 +40,7 @@ struct RuntimesSettingsView: View {
                     ForEach(list, id: \.path) { Text(($0.path as NSString).lastPathComponent).tag($0.path) }
                 } label: { SettingTitle(title: "Scope", detail: "Manage runtimes globally or per project.") }
                     .pickerStyle(.menu).tint(XumColor.contentSecondary).surfaceListRow(minHeight: 64)
+                    .settingsAnchor(.runtimeScope)
                 if let projectPath {
                     SettingSwitch(title: "Override project settings", isOn: overrideOn) { on in
                         await write(RuntimeSettings.overrideToggle(on, projectPath: projectPath, global: global, globalDefault: globalDefault))
@@ -55,8 +56,10 @@ struct RuntimesSettingsView: View {
             if let actionError { Section { SettingsFooter(actionError).foregroundStyle(XumColor.destructive) } }
             defaultIsolationSection(projectPath: projectPath, effective: effective, current: effectiveDefault, disabled: rowsDisabled)
             rowsSection("Project isolation", "Where workspaces run. Local is always available.", RuntimeSettings.projectRows,
+                        anchor: .projectIsolation,
                         projectPath: projectPath, global: global, globalDefault: globalDefault, project: project, effective: effective, disabled: rowsDisabled)
             rowsSection("Workspace isolation", "How each workspace is separated from the others.", RuntimeSettings.workspaceRows,
+                        anchor: .workspaceIsolation,
                         projectPath: projectPath, global: global, globalDefault: globalDefault, project: project, effective: effective, disabled: rowsDisabled)
             if let projectPath, effective["coder"] != false, coderInfo?["state"]?.string == "available" {
                 CoderDefaultsSection(projectPath: projectPath)
@@ -71,6 +74,7 @@ struct RuntimesSettingsView: View {
                     defaultDir = try? await s.perform(RuntimeCalls.getDefaultProjectDir).string
                 }
                 .disabled(defaultDir == nil && !defaultDirFailed)
+                .settingsAnchor(.defaultProjectDir)
             } header: { SettingsHeader("Projects") }
         }
         .task(id: scope) { await loadScope() }
@@ -94,14 +98,15 @@ struct RuntimesSettingsView: View {
                           selection: shown.workspace) { v in
                 await write(RuntimeSettings.defaultIsolationChange(.init(project: shown.project, workspace: v), projectPath: projectPath, effective: effective))
             }
-        } header: { SettingsHeader("Default isolation") } footer: {
+        } header: { SettingsHeader("Default isolation").settingsAnchor(.defaultIsolation) } footer: {
             SettingsFooter(projectPath == nil ? "Where new workspaces run, and how they are isolated."
                 : "Where new workspaces in this project run, and how they are isolated.")
         }
         .disabled(disabled)
     }
 
-    @ViewBuilder private func rowsSection(_ title: String, _ description: String, _ rows: [RuntimeSettings.RowSpec], projectPath: String?,
+    @ViewBuilder private func rowsSection(_ title: String, _ description: String, _ rows: [RuntimeSettings.RowSpec], anchor: SettingsRowAnchor,
+                                          projectPath: String?,
                                           global: [String: Bool], globalDefault: RuntimeSettings.Isolation?, project: RuntimeSettings.ProjectState?,
                                           effective: [String: Bool], disabled: Bool) -> some View {
         let enabledWorkspaces = RuntimeSettings.workspaceIsolations.filter { RuntimeSettings.workspaceEnabled(effective, $0) }.count
@@ -127,7 +132,7 @@ struct RuntimesSettingsView: View {
                     }
                 }
             }
-        } header: { SettingsHeader(title) } footer: { SettingsFooter(description) }
+        } header: { SettingsHeader(title).settingsAnchor(anchor) } footer: { SettingsFooter(description) }
     }
 
     private func detail(_ row: RuntimeSettings.RowSpec, projectPath: String?, lastOn: Bool) -> String {
@@ -156,6 +161,7 @@ struct RuntimesSettingsView: View {
                     c = c.mergePatched(with: ["coderWorkspaceArchiveBehavior": .string(v)])
                 }
             }
+            .settingsAnchor(.coderArchive)
             SettingPicker(title: "Worktree archive behavior",
                           detail: "Control whether archived xum-managed worktrees stay on disk, are deleted, or are snapshotted so they can be restored on unarchive.",
                           options: RuntimeSettings.worktreeArchiveOptions, selection: worktree) { v in
@@ -163,6 +169,7 @@ struct RuntimesSettingsView: View {
                     c = c.mergePatched(with: ["worktreeArchiveBehavior": .string(v)])
                 }
             }
+            .settingsAnchor(.worktreeArchive)
         } header: { SettingsHeader("Archiving") } footer: { SettingsFooter("Applies to every project.") }
     }
 
