@@ -13,7 +13,7 @@ import {
 } from "@/node/services/systemMessage";
 import { DisposableTempDir } from "@/node/services/tempDir";
 import { createAgentSkillReadTool } from "@/node/services/tools/agent_skill_read";
-import { createMemoryTool } from "@/node/services/tools/memory";
+import { createMemoryTool, memoryScopeContextFromToolConfig } from "@/node/services/tools/memory";
 import { createTaskTool } from "@/node/services/tools/task";
 import { createTaskListTool } from "@/node/services/tools/task_list";
 import { createTaskSendMessageTool } from "@/node/services/tools/task_send_message";
@@ -56,6 +56,7 @@ const SAMPLES: Readonly<Record<string, string>> = {
   skill: "sample-skill",
   scope: "workspace",
   name: "notes",
+  summary: "Facts",
   text: "Notes",
   id: "explore",
   role: "Reader",
@@ -65,6 +66,8 @@ let home: DisposableTempDir;
 let work: DisposableTempDir;
 let bridge: XumToolBridgeService;
 let env: NodeJS.ProcessEnv;
+let memoryService: MemoryService;
+let config: ToolConfiguration;
 const called: string[] = [];
 
 function recording(name: CommonXumTool, real: Tool): Tool {
@@ -88,7 +91,8 @@ beforeAll(async () => {
     path.join(skillDir, "SKILL.md"),
     `---\nname: ${SAMPLES.skill}\ndescription: A sample.\n---\nBody\n`
   );
-  const config: ToolConfiguration = {
+  memoryService = new MemoryService(new Config(home.path), new MemoryMetaService(home.path));
+  config = {
     ...createTestToolConfig(work.path, {
       workspaceId: "ws-common",
       xumScope: {
@@ -99,7 +103,7 @@ beforeAll(async () => {
       },
     }),
     bashVariant: "bashOnly",
-    memoryService: new MemoryService(new Config(home.path), new MemoryMetaService(home.path)),
+    memoryService,
     memoryAccess: {
       global: "readwrite",
       project: "readwrite",
@@ -179,5 +183,8 @@ describe("the bash-only prompt's common xum tool commands", () => {
     }
     // Every common tool's command ran.
     expect([...new Set(called)].sort()).toEqual([...COMMON_XUM_TOOLS].sort());
+    // The note the memory example writes shows in the memory index with a description.
+    const index = await memoryService.listIndexEntries(memoryScopeContextFromToolConfig(config));
+    expect(index.map((entry) => entry.description)).toEqual([SAMPLES.summary]);
   });
 });
