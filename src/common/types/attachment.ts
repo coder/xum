@@ -63,6 +63,13 @@ export interface CompletedReportEntry {
 export interface CompletedReportsIndexAttachment {
   type: "completed_reports_index";
   reports: CompletedReportEntry[];
+  /**
+   * Set only for a bash-only turn, which has no task_await: where the report files the index points
+   * to instead are, as the turn's bash names them. The workspace's session dir holds each task's
+   * first report and each workflow's result. A task sent more work keeps its later reports in the
+   * task-handles of the workspace that sent it, which can be any ancestor's session dir.
+   */
+  reportFiles?: { sessionDir: string; sessionsDir: string };
 }
 
 /**

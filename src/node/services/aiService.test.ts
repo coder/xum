@@ -90,6 +90,9 @@ import * as agentResolution from "./agentResolution";
 import * as turnContextAssembler from "./turnContextAssembler";
 import { resolveCompactionInputBudgetTokens } from "./turnRequestBuilder";
 import * as messagePipeline from "./messagePipeline";
+import { nodeSessionLocks } from "@/node/services/sessionLocks/nodeSessionLocks";
+import { upsertSubagentReportArtifact } from "@/node/services/subagentReportArtifacts";
+import { TaskHandleStore } from "@/node/services/taskHandleStore";
 import { summarizeContinuousCompaction } from "./continuousCompactionSummary";
 import type { OnTurnStartStage } from "./turnRequestBuilder";
 import { TokenBudgetStrategy } from "./contextManagement/strategies/tokenBudget";
@@ -2040,6 +2043,126 @@ describe("AIService.streamMessage compaction boundary slicing", () => {
       }
     }
   );
+
+  // After compaction a turn learns how to re-read each compacted report. A bash-only turn has no
+  // task_await (the bridge does not serve it), so it is told the files that hold the reports and
+  // reads them with bash. A flat turn still re-fetches with task_await.
+  const COMPACTED_CHILD = "child-reported";
+  const FIRST_REPORT = "Verdict: PASS. Build 42 is green.";
+  const LATER_REPORT = "Verdict: FAIL. Build 43 broke the deploy.";
+
+  /** The request text of a turn after compaction whose index lists the child's first report. */
+  async function requestAfterCompaction(
+    xumHomePath: string,
+    bashOnly: boolean,
+    seed: (sessionDir: string, config: Config, workspaceId: string) => Promise<void>
+  ): Promise<string> {
+    const metadata = createLocalWorkspaceMetadata("compacted-report-reader", xumHomePath);
+    const localTool = (description: string) =>
+      tool({
+        description,
+        inputSchema: jsonSchema({ type: "object" }),
+        execute: () => Promise.resolve(""),
+      });
+    const harness = createHarness(xumHomePath, metadata, {
+      allTools: { bash: localTool("bash"), attach_file: localTool("attach") },
+      experimentsService: await experimentsServiceWith(
+        xumHomePath,
+        bashOnly ? [EXPERIMENT_IDS.BASH_ONLY] : []
+      ),
+    });
+    harness.service.turnRequestBuilderBindings.xumToolBridge = NO_CALL_BRIDGE;
+    // Real provider messages: the attachment is rendered as the provider gets it.
+    spyOn(messagePipeline, "convertMessagesForProvider").mockRestore();
+    const sessionDir = path.join(harness.config.sessionsDir, metadata.id);
+    await upsertSubagentReportArtifact({
+      locks: nodeSessionLocks,
+      workspaceId: metadata.id,
+      workspaceSessionDir: sessionDir,
+      childTaskId: COMPACTED_CHILD,
+      parentWorkspaceId: metadata.id,
+      ancestorWorkspaceIds: [metadata.id],
+      reportMarkdown: FIRST_REPORT,
+    });
+    await seed(sessionDir, harness.config, metadata.id);
+
+    const result = await harness.service.streamMessage({
+      messages: [createMuxMessage("user", "user", "continue")],
+      workspaceId: metadata.id,
+      modelString: KNOWN_MODELS.SONNET.id,
+      thinkingLevel: "off",
+      postCompactionAttachments: [
+        {
+          type: "completed_reports_index",
+          reports: [{ id: COMPACTED_CHILD, kind: "task", completedAtMs: Date.now() }],
+        },
+      ],
+    });
+    expect(result.success).toBe(true);
+    return JSON.stringify(harness.startStreamCalls[0]?.messages);
+  }
+
+  it.each([
+    { name: "bash-only", bashOnly: true },
+    { name: "flat", bashOnly: false },
+  ])("tells a $name turn how it can re-read a compacted report", async ({ bashOnly }) => {
+    using xumHome = new DisposableTempDir("ai-service-compacted-report-reader");
+    const sent = await requestAfterCompaction(xumHome.path, bashOnly, () => Promise.resolve());
+
+    expect(sent).toContain(COMPACTED_CHILD);
+    expect(sent.includes("task_await")).toBe(!bashOnly);
+    const named = /`([^`]*)<id>(\/report\.json)`/.exec(sent);
+    expect(named != null).toBe(bashOnly);
+    if (named != null) {
+      const file = JSON.parse(
+        await fs.readFile(`${named[1]}${COMPACTED_CHILD}${named[2]}`, "utf-8")
+      ) as { reportMarkdown?: string };
+      expect(file.reportMarkdown).toBe(FIRST_REPORT);
+    }
+  });
+
+  // task_await on a child that was sent more work returns its latest report, which the cached
+  // report file never holds: a bash-only turn must be able to reach that report as well, also when
+  // a higher ancestor sent the work (its continuation's record is in that ancestor's session).
+  it("tells a bash-only turn where a compacted child's later reports are", async () => {
+    using xumHome = new DisposableTempDir("ai-service-compacted-later-report");
+    const later = (owner: string, handleId: string, reportMarkdown: string) => ({
+      kind: "workspace_turn" as const,
+      handleId,
+      ownerWorkspaceId: owner,
+      workspaceId: COMPACTED_CHILD,
+      turnId: `turn-${handleId}`,
+      status: "completed" as const,
+      createdAt: "2026-12-12T22:38:35.000Z",
+      updatedAt: "2026-12-12T22:38:57.000Z",
+      createdWorkspace: false,
+      disposableWorkspace: false,
+      reportMarkdown,
+    });
+    const GRANDPARENT_REPORT = "Verdict: PASS. The grandparent's follow-up is done.";
+    const sent = await requestAfterCompaction(xumHome.path, true, async (_dir, config, ownerId) => {
+      const store = new TaskHandleStore(config);
+      await store.upsertWorkspaceTurn(later(ownerId, "wst_later", LATER_REPORT));
+      await store.upsertWorkspaceTurn(later("grandparent", "wst_ancestor", GRANDPARENT_REPORT));
+    });
+
+    const named = /`([^`]*)\/\*\/task-handles\/\*\.json`/.exec(sent);
+    nodeAssert(named != null, "the bash-only text must name where later reports are");
+    const reports: string[] = [];
+    for (const session of await fs.readdir(named[1])) {
+      const handles = path.join(named[1], session, "task-handles");
+      for (const name of await fs.readdir(handles).catch(() => [])) {
+        const record = JSON.parse(await fs.readFile(path.join(handles, name), "utf-8")) as {
+          workspaceId?: string;
+          reportMarkdown?: string;
+        };
+        if (record.workspaceId === COMPACTED_CHILD && record.reportMarkdown != null) {
+          reports.push(record.reportMarkdown);
+        }
+      }
+    }
+    expect(reports.sort()).toEqual([GRANDPARENT_REPORT, LATER_REPORT].sort());
+  });
 
   // Design 6: every side-log append goes out live, whenever it happens. A call made after its
   // bash call returned (a background job, a call moved by a queued message, an `&` job) reaches
