@@ -44,19 +44,21 @@ const COMPLETED_REPORTS_FOOTER =
 /**
  * How the model re-reads a full report. A bash-only turn has no task_await (the `xum tool` bridge
  * does not serve it), so it is told the files instead. task_await returns a task's latest report,
- * and a task sent more work keeps those later reports in its handle records, not in report.json.
- * The directory is Xum's session dir, not repo bytes (see renderReadFilesReference), and bash-only
- * runs where bash can read it.
+ * and a task sent more work keeps those later reports in the handle records of whichever
+ * workspace sent it, not in report.json. The directories are Xum's own, not repo bytes (see
+ * renderReadFilesReference), and bash-only runs where bash can read them.
  */
 function completedReportsFooter(attachment: CompletedReportsIndexAttachment): string {
-  const dir = attachment.reportFilesDir;
-  if (dir == null) return COMPLETED_REPORTS_FOOTER;
+  const files = attachment.reportFiles;
+  if (files == null) return COMPLETED_REPORTS_FOOTER;
+  const { sessionDir, sessionsDir } = files;
   return (
     "\n\nRead any full report with bash instead of re-running the work: a task's report " +
-    `(reportMarkdown + structuredOutput) is the JSON file \`${dir}/subagent-reports/<id>/report.json\`, ` +
-    `and a workflow's is the "result" event in \`${dir}/workflows/<id>/events.jsonl\`. A task sent ` +
-    "more work after that report keeps each later report as reportMarkdown in a file of " +
-    `\`${dir}/task-handles/*.json\` whose workspaceId is the task's ID (the newest updatedAt is its latest).`
+    `(reportMarkdown + structuredOutput) is the JSON file \`${sessionDir}/subagent-reports/<id>/report.json\`, ` +
+    `and a workflow's is the "result" event in \`${sessionDir}/workflows/<id>/events.jsonl\`. A task ` +
+    "sent more work after that report keeps each later report as reportMarkdown in a file of " +
+    `\`${sessionsDir}/*/task-handles/*.json\` whose workspaceId is the task's ID (the newest ` +
+    "updatedAt is its latest)."
   );
 }
 

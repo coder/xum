@@ -1297,7 +1297,7 @@ const MAX_TOOL_CATALOG_OVERVIEW_MODELS_PER_WORKSPACE = 4;
 /**
  * The post-compaction attachments a turn's request carries. A bash-only turn has no task_await
  * (the bridge does not serve it), so its index of compacted reports names the report files under
- * the workspace's session dir instead, as its bash names that dir.
+ * the session dirs instead, as its bash names them.
  */
 async function postCompactionAttachmentsForToolMode(
   toolMode: ToolMode,
@@ -1310,12 +1310,10 @@ async function postCompactionAttachmentsForToolMode(
   ) {
     return attachments;
   }
-  const reportFilesDir = path.join(
-    await sessionsDirForCommands(session.sessionsDir, session.files),
-    session.workspaceId
-  );
+  const sessionsDir = await sessionsDirForCommands(session.sessionsDir, session.files);
+  const reportFiles = { sessionDir: path.join(sessionsDir, session.workspaceId), sessionsDir };
   return attachments.map((attachment) =>
-    attachment.type === "completed_reports_index" ? { ...attachment, reportFilesDir } : attachment
+    attachment.type === "completed_reports_index" ? { ...attachment, reportFiles } : attachment
   );
 }
 
