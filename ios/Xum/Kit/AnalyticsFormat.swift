@@ -4,7 +4,7 @@ import Foundation
 /// src/browser/features/Analytics/analyticsUtils.ts and TimingChart.tsx. Money and compact
 /// numbers pin en-US exactly like the web's Intl constructors; threshold-based copy branches match
 /// the web's helpers so both surfaces read the same numbers.
-enum AnalyticsFormat {
+nonisolated enum AnalyticsFormat {
     private static let usdFormatter: NumberFormatter = {
         let formatter = NumberFormatter()
         formatter.locale = Locale(identifier: "en_US")

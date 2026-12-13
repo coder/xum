@@ -258,7 +258,47 @@ struct AnalyticsStoreTests {
         #expect(!s.summary.isLoading)
         #expect(s.summary.value != nil)
         _ = await refresh.result
-    }/// The timing metric feeds only the timing route (useAnalyticsTimingDistribution), so a
+    }
+
+    /// A slow route does not hold back the others: each section's answer applies as soon as it
+    /// lands (the web's independent fetch handlers).
+    @Test func aSlowSummaryDoesNotDelayTheOtherSections() async throws {
+        let backend = AnalyticsBackend()
+        seedAnswers(backend)
+        backend.delays["analytics/getSummary"] = 400_000_000
+        let s = store(backend)
+        let loading = Task { await s.load() }
+        await wait { s.spend.value?.count == 1 }
+
+        #expect(s.summary.isLoading)
+        _ = await loading.result
+        #expect(s.summary.value?.totalSpendUsd == 12.5)
+    }
+
+    /// A metric toggle only invalidates the timing section: an agent-cost answer still in
+    /// flight when the metric changes lands (its filters did not change, useAnalytics.ts).
+    @Test func aMetricChangeWhileARouteIsPendingStillLandsIt() async throws {
+        let backend = AnalyticsBackend()
+        seedAnswers(backend)
+        backend.delays["analytics/getAgentCostBreakdown"] = 300_000_000
+        let s = store(backend)
+        let first = Task { await s.load() }
+        await wait { backend.recorded().count == 10 }
+
+        s.timingMetric = .ttft
+        let second = Task { await s.load() }
+        _ = await first.result
+        _ = await second.result
+
+        #expect(s.agentCost.value?.first?.costUsd == 0.4)
+        #expect(s.agentCost.failedMessage == nil)
+        let timings = backend.recorded().filter { $0.0 == "analytics/getTimingDistribution" }
+        #expect(timings.count == 2)
+        #expect(timings[1].1?["metric"] == .string("ttft"))
+        #expect(s.timing.value != nil)
+    }
+
+    /// The timing metric feeds only the timing route (useAnalyticsTimingDistribution), so a
     /// metric toggle refetches just that route and leaves the other eight sections' data alone.
     @Test func aTimingMetricChangeRefetchesOnlyTheTimingRoute() async throws {
         let backend = AnalyticsBackend()

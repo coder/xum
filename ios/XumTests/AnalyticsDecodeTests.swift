@@ -73,6 +73,13 @@ struct AnalyticsDecodeTests {
         #expect(DelegationSummary.decode(j(#"{"totalChildren":1}"#)) == nil)
     }
 
+    @Test func anEmptyTimingHistogramDecodes() {
+        // An empty histogram is a valid answer (no timing samples in the filters,
+        // queryTimingDistribution), decoded so the view reaches its empty state.
+        #expect(TimingDistribution.decode(j(#"{"p50":0,"p90":0,"p99":0,"histogram":[]}"#))
+            == TimingDistribution(p50: 0, p90: 0, p99: 0, histogram: []))
+    }
+
     @Test func aHistogramOrAgentTypeEntryMissingItsFieldsIsDropped() {
         let timing = TimingDistribution.decode(j(
             #"{"p50":1,"p90":2,"p99":3,"histogram":[{"bucket":1,"count":2},{"count":9},{"bucket":"x","count":1}]}"#))

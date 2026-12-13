@@ -3,7 +3,7 @@ import Foundation
 /// Typed analytics payloads, hand-decoded from the oRPC JSON the server answers
 /// (src/common/orpc/schemas/analytics.ts). A malformed object fails its section; a malformed row
 /// inside a list is dropped, exactly like the web charts tolerate.
-struct AnalyticsSummary: Equatable, Sendable {
+nonisolated struct AnalyticsSummary: Equatable, Sendable {
     var totalSpendUsd: Double
     var todaySpendUsd: Double
     var avgDailySpendUsd: Double
@@ -25,7 +25,7 @@ struct AnalyticsSummary: Equatable, Sendable {
     }
 }
 
-struct SpendOverTimeRow: Equatable, Sendable {
+nonisolated struct SpendOverTimeRow: Equatable, Sendable {
     var bucket: String
     var model: String
     var costUsd: Double
@@ -59,7 +59,7 @@ struct SpendOverTimeRow: Equatable, Sendable {
     }
 }
 
-struct SpendByProjectRow: Equatable, Sendable {
+nonisolated struct SpendByProjectRow: Equatable, Sendable {
     var projectName: String
     var projectPath: String
     var costUsd: Double
@@ -88,7 +88,7 @@ struct SpendByProjectRow: Equatable, Sendable {
     }
 }
 
-struct SpendByModelRow: Equatable, Sendable {
+nonisolated struct SpendByModelRow: Equatable, Sendable {
     var model: String
     var costUsd: Double
     var tokenCount: Double
@@ -109,7 +109,7 @@ struct SpendByModelRow: Equatable, Sendable {
     }
 }
 
-struct TokensByModelRow: Equatable, Sendable {
+nonisolated struct TokensByModelRow: Equatable, Sendable {
     var model: String
     var inputTokens: Double
     var cachedTokens: Double
@@ -139,7 +139,7 @@ struct TokensByModelRow: Equatable, Sendable {
     }
 }
 
-struct TimingDistribution: Equatable, Sendable {
+nonisolated struct TimingDistribution: Equatable, Sendable {
     var p50: Double
     var p90: Double
     var p99: Double
@@ -148,14 +148,17 @@ struct TimingDistribution: Equatable, Sendable {
     static func decode(_ j: JSONValue?) -> TimingDistribution? {
         guard let j, let p50 = j["p50"]?.double, let p90 = j["p90"]?.double, let p99 = j["p99"]?.double,
               let histogram = j["histogram"]?.array else { return nil }
-        // Every entry dropped means the backend sent a shape this build cannot chart.
         let buckets = histogram.compactMap(HistogramBucket.decode)
-        guard !buckets.isEmpty else { return nil }
-        return TimingDistribution(p50: p50, p90: p90, p99: p99, histogram: buckets)
+        // An empty histogram is a valid answer (no timing samples in the filters); a nonempty
+        // one whose entries all failed to decode means a shape this build cannot chart.
+        if histogram.isEmpty || !buckets.isEmpty {
+            return TimingDistribution(p50: p50, p90: p90, p99: p99, histogram: buckets)
+        }
+        return nil
     }
 }
 
-struct HistogramBucket: Equatable, Sendable {
+nonisolated struct HistogramBucket: Equatable, Sendable {
     var bucket: Double
     var count: Double
 
@@ -165,7 +168,7 @@ struct HistogramBucket: Equatable, Sendable {
     }
 }
 
-struct AgentCostRow: Equatable, Sendable {
+nonisolated struct AgentCostRow: Equatable, Sendable {
     var agentId: String
     var costUsd: Double
     var tokenCount: Double
@@ -186,7 +189,7 @@ struct AgentCostRow: Equatable, Sendable {
     }
 }
 
-struct ProviderCacheHitRow: Equatable, Sendable {
+nonisolated struct ProviderCacheHitRow: Equatable, Sendable {
     var provider: String
     var cacheHitRatio: Double
     var responseCount: Double
@@ -206,7 +209,7 @@ struct ProviderCacheHitRow: Equatable, Sendable {
     }
 }
 
-struct DelegationSummary: Equatable, Sendable {
+nonisolated struct DelegationSummary: Equatable, Sendable {
     var totalChildren: Double
     var totalTokensConsumed: Double
     var totalReportTokens: Double
@@ -228,7 +231,7 @@ struct DelegationSummary: Equatable, Sendable {
     }
 }
 
-struct AgentTypeTokens: Equatable, Sendable {
+nonisolated struct AgentTypeTokens: Equatable, Sendable {
     var agentType: String
     var count: Double
     var totalTokens: Double
@@ -253,7 +256,7 @@ struct AgentTypeTokens: Equatable, Sendable {
 /// One stacked bar in the delegation chart. Legacy rows aggregate old all-zero-category rows with
 /// new ones, so the categories can sum to less than the row total; the unaccounted remainder folds
 /// into inputTokens exactly as the web chart does (DelegationChart.tsx).
-struct DelegationAgentChartRow: Equatable, Sendable {
+nonisolated struct DelegationAgentChartRow: Equatable, Sendable {
     var agentType: String
     var count: Double
     var inputTokens: Double

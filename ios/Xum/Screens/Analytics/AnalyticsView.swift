@@ -359,13 +359,24 @@ struct AnalyticsView: View {
     private func projectChart(_ rows: [SpendByProjectRow]) -> some View {
         let top = SpendByProjectRow.top(rows, 8)
         return Chart {
+            // The full project path is the categorical value (two projects can share their last
+            // path segment); the rendered axis label alone is the display name.
             ForEach(Array(top), id: \.projectPath) { row in
                 BarMark(x: .value("Spend", row.costUsd),
-                        y: .value("Project", AnalyticsFormat.projectDisplayName(row.projectPath)))
+                        y: .value("Project", row.projectPath))
                     .foregroundStyle(XumColor.agentPlan)
             }
         }
         .chartXAxis { Self.valueXAxis(AnalyticsFormat.usdAxisTick) }
+        .chartYAxis {
+            AxisMarks { value in
+                AxisValueLabel() {
+                    if let path = value.as(String.self) {
+                        Text(AnalyticsFormat.projectDisplayName(path))
+                    }
+                }
+            }
+        }
         .frame(height: 288)
     }
 
@@ -398,16 +409,28 @@ struct AnalyticsView: View {
             ("Reasoning", \.reasoningTokens),
         ]
         return Chart {
+            // The full model ID is the categorical value: two models sharing their first 22
+            // characters must stay separate rows; only the rendered axis label truncates
+            // (TokensByModelChart.tsx's MAX_MODEL_TICK_CHARS).
             ForEach(TokensByModelRow.top(rows, 10), id: \.model) { row in
                 ForEach(categories, id: \.0) { category in
                     BarMark(x: .value("Tokens", row[keyPath: category.1]),
-                            y: .value("Model", Self.modelTick(row.model)))
+                            y: .value("Model", row.model))
                         .foregroundStyle(by: .value("Kind", category.0))
                 }
             }
         }
         .chartForegroundStyleScale(domain: categories.map(\.0), range: Self.tokenPalette)
         .chartXAxis { Self.valueXAxis(AnalyticsFormat.compact) }
+        .chartYAxis {
+            AxisMarks { value in
+                AxisValueLabel() {
+                    if let model = value.as(String.self) {
+                        Text(Self.modelTick(model))
+                    }
+                }
+            }
+        }
         .frame(height: 288)
     }
 
@@ -427,41 +450,45 @@ struct AnalyticsView: View {
     }
 
     private func timingSection(_ load: Load<TimingDistribution>) -> some View {
-        breakdownSection(load, emptyMessage: "No timing data available yet.", isEmpty: { $0.histogram.isEmpty }) { distribution in
-            VStack(alignment: .leading, spacing: 8) {
-                Picker("Metric", selection: metricBinding) {
-                    Text("TTFT").tag(AnalyticsTimingMetric.ttft)
-                    Text("Duration").tag(AnalyticsTimingMetric.duration)
-                    Text("Output TPS").tag(AnalyticsTimingMetric.tps)
-                }
-                .pickerStyle(.segmented)
-                .fixedSize()
-                Chart {
-                    ForEach(distribution.histogram, id: \.bucket) { bar in
-                        BarMark(x: .value("Bucket", bar.bucket),
-                                y: .value("Responses", bar.count),
-                                width: .fixed(14))
-                            .foregroundStyle(XumColor.agentExplore)
+        // The metric picker stays visible through loading, error and empty states (the web's
+        // TimingChart header row), so the metric can be switched at any time.
+        VStack(alignment: .leading, spacing: 8) {
+            Picker("Metric", selection: metricBinding) {
+                Text("TTFT").tag(AnalyticsTimingMetric.ttft)
+                Text("Duration").tag(AnalyticsTimingMetric.duration)
+                Text("Output TPS").tag(AnalyticsTimingMetric.tps)
+            }
+            .pickerStyle(.segmented)
+            .fixedSize()
+            breakdownSection(load, emptyMessage: "No timing data available yet.", isEmpty: { $0.histogram.isEmpty }) { distribution in
+                VStack(alignment: .leading, spacing: 8) {
+                    Chart {
+                        ForEach(distribution.histogram, id: \.bucket) { bar in
+                            BarMark(x: .value("Bucket", bar.bucket),
+                                    y: .value("Responses", bar.count),
+                                    width: .fixed(14))
+                                .foregroundStyle(XumColor.agentExplore)
+                        }
+                        percentileRule(distribution.p50, "p50", XumColor.success)
+                        percentileRule(distribution.p90, "p90", XumColor.warning)
+                        percentileRule(distribution.p99, "p99", XumColor.destructive)
                     }
-                    percentileRule(distribution.p50, "p50", XumColor.success)
-                    percentileRule(distribution.p90, "p90", XumColor.warning)
-                    percentileRule(distribution.p99, "p99", XumColor.destructive)
-                }
-                .chartXAxis { Self.valueXAxis { AnalyticsFormat.metricValue($0, metric: metricBinding.wrappedValue) } }
-                // Whole-number counts like the web's default Y axis (locale ticks would show "0,5").
-                .chartYAxis {
-                    AxisMarks { value in
-                        AxisGridLine()
-                        AxisTick()
-                        AxisValueLabel() {
-                            if let count = value.as(Double.self) {
-                                Text("\(Int(count))").monospacedDigit()
+                    .chartXAxis { Self.valueXAxis { AnalyticsFormat.metricValue($0, metric: metricBinding.wrappedValue) } }
+                    // Whole-number counts like the web's default Y axis (locale ticks would show "0,5").
+                    .chartYAxis {
+                        AxisMarks { value in
+                            AxisGridLine()
+                            AxisTick()
+                            AxisValueLabel() {
+                                if let count = value.as(Double.self) {
+                                    Text("\(Int(count))").monospacedDigit()
+                                }
                             }
                         }
                     }
+                    .frame(height: 288)
+                    percentileFooter(distribution)
                 }
-                .frame(height: 288)
-                percentileFooter(distribution)
             }
         }
     }
@@ -495,14 +522,24 @@ struct AnalyticsView: View {
     private func providerChart(_ rows: [ProviderCacheHitRow]) -> some View {
         let top = ProviderCacheHitRow.top(rows, 10)
         return Chart {
+            // The raw provider id is the categorical value; the display name is only the axis label.
             ForEach(Array(top), id: \.provider) { row in
                 BarMark(x: .value("Ratio", row.cacheHitRatio),
-                        y: .value("Provider", Self.providerLabel(row.provider)))
+                        y: .value("Provider", row.provider))
                     .foregroundStyle(XumColor.success)
             }
         }
         .chartXScale(domain: 0...1)
         .chartXAxis { Self.valueXAxis(AnalyticsFormat.percent) }
+        .chartYAxis {
+            AxisMarks { value in
+                AxisValueLabel() {
+                    if let raw = value.as(String.self) {
+                        Text(Self.providerLabel(raw))
+                    }
+                }
+            }
+        }
         .frame(height: 288)
     }
 
@@ -522,13 +559,23 @@ struct AnalyticsView: View {
     private func agentChart(_ rows: [AgentCostRow]) -> some View {
         let top = AgentCostRow.top(rows, 10)
         return Chart {
+            // The full agent id is the categorical value; the display label is only the axis label.
             ForEach(Array(top), id: \.agentId) { row in
                 BarMark(x: .value("Spend", row.costUsd),
-                        y: .value("Agent", AnalyticsFormat.agentLabel(row.agentId)))
+                        y: .value("Agent", row.agentId))
                     .foregroundStyle(XumColor.agentPlan)
             }
         }
         .chartXAxis { Self.valueXAxis(AnalyticsFormat.usdAxisTick) }
+        .chartYAxis {
+            AxisMarks { value in
+                AxisValueLabel() {
+                    if let agentId = value.as(String.self) {
+                        Text(AnalyticsFormat.agentLabel(agentId))
+                    }
+                }
+            }
+        }
         .frame(height: 288)
     }
 
@@ -566,16 +613,27 @@ struct AnalyticsView: View {
                 delegationStat("Cost Delegated", AnalyticsFormat.usd(summary.totalCostDelegated))
             }
             Chart {
+                // The agent type is the categorical value; the display label is only the axis label.
                 ForEach(ordered, id: \.offset) { _, row in
                     ForEach(categories, id: \.0) { category in
                         BarMark(x: .value("Tokens", row[keyPath: category.1]),
-                                y: .value("Type", row.label))
+                                y: .value("Type", row.agentType))
                             .foregroundStyle(by: .value("Kind", category.0))
                     }
                 }
             }
             .chartForegroundStyleScale(domain: categories.map(\.0), range: Self.tokenPalette)
             .chartXAxis { Self.valueXAxis(AnalyticsFormat.compact) }
+            .chartYAxis {
+                AxisMarks { value in
+                    AxisValueLabel() {
+                        if let agentType = value.as(String.self),
+                           let row = rows.first(where: { $0.agentType == agentType }) {
+                            Text(row.label)
+                        }
+                    }
+                }
+            }
             .frame(height: max(256, CGFloat(rows.count) * 64))
         }
     }
