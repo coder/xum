@@ -174,7 +174,8 @@
         "type": "local"
       },
       "agentId": "exec",
-      "namedWorkspacePath": "/home/demo/src/tidepool-web"
+      "namedWorkspacePath": "/home/demo/src/tidepool-web",
+      "heartbeat": { "enabled": true }
     },
     {
       "id": "2e6fb04d93",
@@ -252,7 +253,8 @@
       "lastModel": "anthropic:claude-sonnet-5-5",
       "lastThinkingLevel": "medium",
       "hasTodos": false,
-      "goal": null
+      "goal": null,
+      "activeWorkflowRunIds": ["run"]
     },
     "c7a2185e0f": {
       "recency": 1796465400000,
@@ -270,7 +272,8 @@
       "lastModel": "anthropic:claude-sonnet-5-5",
       "lastThinkingLevel": "medium",
       "hasTodos": false,
-      "goal": null
+      "goal": null,
+      "activeBashMonitorCount": 1
     },
     "f08c3d7a51": {
       "recency": 1796122800000,
