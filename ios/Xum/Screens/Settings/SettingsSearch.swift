@@ -804,26 +804,12 @@ private struct SettingsActiveAnchorKey: EnvironmentKey {
     static let defaultValue: SettingsRowAnchor? = nil
 }
 
-/// Asks the page's anchor scope to scroll toward the row the current search focus names. Rows call
-/// it with their own anchor when they materialize: the scope's focus task runs once at navigation,
-/// before a page that loads its data (Providers) has its rows, and ScrollViewReader cannot scroll
-/// to a List row the lazy list has not built. A materialized row moves the viewport down to its
-/// own top edge, which builds the rows below it, until the focus row itself appears and lands on
-/// itself. Like the web's useSearchFocus, which runs in the row once it mounts.
-private struct SettingsScrollRequestKey: EnvironmentKey {
-    static let defaultValue: (SettingsRowAnchor) -> Void = { _ in }
-}
-
 extension EnvironmentValues {
     var settingsActiveAnchor: SettingsRowAnchor? {
         get { self[SettingsActiveAnchorKey.self] }
         set { self[SettingsActiveAnchorKey.self] = newValue }
     }
 
-    var settingsScrollRequest: (SettingsRowAnchor) -> Void {
-        get { self[SettingsScrollRequestKey.self] }
-        set { self[SettingsScrollRequestKey.self] = newValue }
-    }
 }
 
 extension View {
@@ -834,8 +820,10 @@ extension View {
     }
 
     /// Tag a row as an anchor's landing point and tint it while that anchor is highlighted.
+    /// The `.id` sits outside the modifier so it is the row's outermost id: that is the identity
+    /// the page's ScrollViewReader scrolls to, even while the lazy List has not built the row.
     func settingsAnchor(_ anchor: SettingsRowAnchor) -> some View {
-        modifier(SettingsAnchorModifier(anchor: anchor))
+        modifier(SettingsAnchorModifier(anchor: anchor)).id(anchor)
     }
 }
 
@@ -843,11 +831,6 @@ private struct SettingsAnchorScope<Content: View>: View {
     let page: SettingsPage
     let content: Content
     @Environment(AppModel.self) private var model
-    /// Rows that already walked for the current focus, so a row that comes and goes while the user
-    /// scrolls cannot move the viewport again.
-    @State private var walked: Set<SettingsRowAnchor> = []
-    /// The focus row appeared and landed; bystanders stop walking so they cannot displace it.
-    @State private var landed = false
 
     init(page: SettingsPage, @ViewBuilder content: () -> Content) {
         self.page = page
@@ -855,65 +838,29 @@ private struct SettingsAnchorScope<Content: View>: View {
     }
 
     var body: some View {
-        ScrollViewReader { proxy in
-            content
-                .environment(\.settingsActiveAnchor,
-                             model.settingsRowFocus?.page == page ? model.settingsRowFocus?.anchor : nil)
-                .environment(\.settingsScrollRequest) { requester in
-                    guard let focus = model.settingsRowFocus, focus.page == page, let target = focus.anchor
-                    else { return }
-                    if requester == target {
-                        guard !landed else { return }
-                        landed = true
-                        proxy.scrollTo(target, anchor: .center)
-                    } else if !landed, !walked.contains(requester) {
-                        walked.insert(requester)
-                        // The row is on screen (it asked), so this scroll works. Putting the row's
-                        // top at the viewport top moves the viewport down and builds the rows below
-                        // it; the focus row appears on a later wave and lands on itself.
-                        proxy.scrollTo(requester, anchor: .top)
-                    }
-                }
-                .task(id: model.settingsRowFocus) {
-                    guard let focus = model.settingsRowFocus, focus.page == page, let anchor = focus.anchor
-                    else { return }
-                    proxy.scrollTo(anchor, anchor: .center)
-                }
-                .onChange(of: model.settingsRowFocus) { _, _ in
-                    walked = []
-                    landed = false
-                }
-                // Like the web's SettingsFocusContext the highlight stays while this focus target is
-                // current; leaving the page clears it, opening another result replaces it.
-                .onDisappear {
-                    if model.settingsRowFocus?.page == page { model.settingsRowFocus = nil }
-                }
-        }
+        content
+            .environment(\.settingsActiveAnchor,
+                         model.settingsRowFocus?.page == page ? model.settingsRowFocus?.anchor : nil)
+            // Like the web's SettingsFocusContext the highlight stays while this focus target is
+            // current; leaving the page clears it, opening another result replaces it.
+            .onDisappear {
+                if model.settingsRowFocus?.page == page { model.settingsRowFocus = nil }
+            }
     }
 }
 
 private struct SettingsAnchorModifier: ViewModifier {
     let anchor: SettingsRowAnchor
     @Environment(\.settingsActiveAnchor) private var active
-    @Environment(\.settingsScrollRequest) private var requestScroll
 
     func body(content: Content) -> some View {
         content
-            .id(anchor)
             .overlay {
                 // surfaceListRow draws the row surface; the tint sits over it and never eats taps.
                 Rectangle()
                     .fill(XumColor.surfaceTertiary.opacity(0.5))
                     .allowsHitTesting(false)
                     .opacity(active == anchor ? 1 : 0)
-            }
-            // The scope's focus task runs before the page's data may have loaded, so a materialized
-            // row asks the scope to walk toward the focus row, or lands on it when it is the row.
-            .onAppear {
-                if active != nil { requestScroll(anchor) }
-            }
-            .onChange(of: active) { _, new in
-                if new != nil { requestScroll(anchor) }
             }
     }
 }

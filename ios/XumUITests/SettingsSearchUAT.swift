@@ -61,6 +61,9 @@ final class SettingsSearchUAT: XCTestCase {
 
     func testSettingsSearchLandsOnTheAnchoredRowOnTheDemo() {
         app = XCUIApplication()
+        // Grow the demo Acme provider's model list (DEBUG-only seed) so the Model Fallbacks row
+        // sits far below the fold: the landing must cross long unanchored stretches.
+        app.launchEnvironment["XUM_UAT_ACME_MODELS"] = "30"
         app.launch()
         // Demo state survives uninstall, so a rerun lands in the demo directly; enter it only on
         // the welcome screen.
@@ -87,20 +90,34 @@ final class SettingsSearchUAT: XCTestCase {
         XCTAssertTrue(element(containing: "Terminal Badge").waitForExistence(timeout: 10), "opening the opacity result did not land on the badge row")
         record("04-anchored-row")
 
-        // A provider card only exists after the page's provider list loads, so its landing must
-        // come from the row asking for its own scroll once it appears (the scope's focus task
-        // cannot retry, it ran while the card did not exist yet). A card far down the page proves
-        // the scroll, not just the navigation.
+        // The Model Fallbacks row sits below many unanchored model rows (the built-in models,
+        // then the demo provider's paged models), so the landing must move the viewport to a row
+        // the lazy list has not built yet, crossing long stretches without any anchor.
         app.navigationBars.buttons.firstMatch.tap()
         let search2 = app.searchFields.firstMatch
         XCTAssertTrue(search2.waitForExistence(timeout: 10), "the Settings root has no search field after leaving a result page")
         search2.tap()
-        search2.typeText("acme")
+        search2.typeText("model fallbacks")
+        XCTAssertTrue(element(containing: "Model fallbacks").waitForExistence(timeout: 10), "the model fallbacks result did not load")
+        tap("Model fallbacks")
+        let fallbacks = element(containing: "Model Fallbacks")
+        XCTAssertTrue(fallbacks.waitForExistence(timeout: 10), "opening the model fallbacks result did not land on the Model Fallbacks row")
+        XCTAssertTrue(fallbacks.frame.intersection(app.frame).height > 10, "the Model Fallbacks row did not scroll into view")
+        record("05-model-fallbacks")
+
+        // A provider card only exists after the page's provider list loads, so its landing must
+        // come from the page re-offering the anchor after its loads landed. A card far down the
+        // page proves the scroll, not just the navigation.
+        app.navigationBars.buttons.firstMatch.tap()
+        let search3 = app.searchFields.firstMatch
+        XCTAssertTrue(search3.waitForExistence(timeout: 10), "the Settings root has no search field after leaving a result page")
+        search3.tap()
+        search3.typeText("acme")
         XCTAssertTrue(element(containing: "Acme").waitForExistence(timeout: 10), "the Acme provider result did not load")
         tap("Acme")
         let card = element(containing: "Acme")
         XCTAssertTrue(card.waitForExistence(timeout: 10), "opening the Acme result did not land on the provider card")
         XCTAssertTrue(card.frame.intersection(app.frame).height > 10, "the Acme card did not scroll into view")
-        record("05-provider-card")
+        record("06-provider-card")
     }
 }

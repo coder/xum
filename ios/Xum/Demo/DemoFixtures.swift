@@ -28,7 +28,8 @@ nonisolated struct DemoFixtures: Sendable {
     /// Answers no demo write changes the shape of, by procedure.
     var reads: [String: JSONValue] = [:]
 
-    static func load(now: Date = Date(), bundle: Bundle = .main) -> DemoFixtures {
+    static func load(now: Date = Date(), bundle: Bundle = .main,
+                     environment: [String: String] = ProcessInfo.processInfo.environment) -> DemoFixtures {
         var f = DemoFixtures()
         let server = json("demo-server", bundle)
         let shift = now.timeIntervalSince1970 * 1000 - (server?["fixtureNow"]?.double ?? 0)
@@ -51,8 +52,25 @@ nonisolated struct DemoFixtures: Sendable {
         f.reads = server?["reads"]?.object ?? [:]
         f.chats = (moved(json("demo-chats", bundle))?.object ?? [:]).mapValues { $0.array ?? [] }
         f.scripts = (json("demo-turns", bundle)?["scripts"]?.array ?? []).compactMap(DemoScript.init(json:))
+        #if DEBUG
+        seedUatModels(into: &f, environment: environment)
+        #endif
         return f
     }
+
+    /// DEBUG only, for the Settings-search UAT (`XumUITests`): grows the custom Acme provider's
+    /// model list so the Models page's Model Fallbacks row sits far below the fold, past long
+    /// unanchored stretches the landing has to cross. The shipped demo fixture stays lean.
+    #if DEBUG
+    private static func seedUatModels(into f: inout DemoFixtures, environment: [String: String]) {
+        guard let count = Int(environment["XUM_UAT_ACME_MODELS"] ?? ""), count > 0,
+              var acme = f.providers.object?["acme"]?.object else { return }
+        acme["models"] = .array((1...count).map { .string(String(format: "acme/demo-%02d", $0)) })
+        var providers = f.providers.object ?? [:]
+        providers["acme"] = .object(acme)
+        f.providers = .object(providers)
+    }
+    #endif
 
     private static func json(_ name: String, _ bundle: Bundle) -> JSONValue? {
         guard let url = bundle.url(forResource: name, withExtension: "json"), let data = try? Data(contentsOf: url) else { return nil }
