@@ -14803,10 +14803,11 @@ export class TaskService implements AgentTaskIntegration {
   }
 
   /**
-   * Whether the workspace's turns run bash-only, read from its latest turn's assistant row (a
-   * bash-only turn marks its rows with toolMode). A compaction summary is no turn: it carries no
-   * toolMode, so it is skipped. Text Xum sends a workspace names the tools that mode has.
-   * Unreadable or empty history reads as flat, which names more tools but drops nothing.
+   * Whether the workspace's turns run bash-only, read from the latest assistant row a turn of its
+   * own wrote (a bash-only turn marks its rows with toolMode). Rows Xum writes (an agent message's
+   * payload, any synthetic row) and compaction summaries are no turn: they carry no toolMode, so
+   * they are skipped. Text Xum sends a workspace names the tools that mode has. Unreadable or
+   * empty history reads as flat, which names more tools but drops nothing.
    */
   private async ranBashOnly(workspaceId: string): Promise<boolean> {
     let bashOnly = false;
@@ -14816,7 +14817,9 @@ export class TaskService implements AgentTaskIntegration {
       (messages) => {
         const latest = messages.find(
           (message) =>
-            message.role === "assistant" && !isDurableCompactedMarker(message.metadata?.compacted)
+            message.role === "assistant" &&
+            message.metadata?.synthetic !== true &&
+            !isDurableCompactedMarker(message.metadata?.compacted)
         );
         if (latest == null) return true;
         bashOnly = latest.metadata?.toolMode === "bashOnly";
