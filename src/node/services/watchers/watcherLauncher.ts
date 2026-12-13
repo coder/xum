@@ -109,6 +109,17 @@ export async function launchWatcherRun(
   }
 }
 
+function launchRefusal(admitted: () => boolean): WatcherLaunchResult | undefined {
+  // Shutdown's terminateAll sweeps only the runs spawned before it: none may start after it.
+  if (!admitted()) return { ok: false, error: "watchers disposed", refused: true };
+  // Security (Codex review): before startup publishes the sandbox policy, a run would start
+  // unsandboxed. Refused, not failed: the next pass tries again.
+  if (!agentSandboxPolicyPublished()) {
+    return { ok: false, error: "the agent sandbox policy is not loaded yet", refused: true };
+  }
+  return undefined;
+}
+
 async function launch(
   deps: WatcherLauncherDeps,
   record: DurableRecord,
@@ -126,13 +137,8 @@ async function launch(
   }
   const cwd = resolveWorkspaceExecutionPath(metadata, runtime);
   const run = await runEnv(deps, metadata, runtime, cwd);
-  // Shutdown's terminateAll sweeps only the runs spawned before it: none may start after it.
-  if (!admitted()) return { ok: false, error: "watchers disposed", refused: true };
-  // Security (Codex review): before startup publishes the sandbox policy, a run would start
-  // unsandboxed. Refused, not failed: the next pass tries again.
-  if (!agentSandboxPolicyPublished()) {
-    return { ok: false, error: "the agent sandbox policy is not loaded yet", refused: true };
-  }
+  const refusal = launchRefusal(admitted);
+  if (refusal != null) return refusal;
   reserveNextRunId(deps, record, durable);
   const spawned = await deps.processes.spawn(
     runtime,
