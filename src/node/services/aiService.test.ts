@@ -4569,6 +4569,130 @@ describe("AIService.streamMessage compaction boundary slicing", () => {
     expect(off.toolNames).not.toContain("tool_catalog_search");
   });
 
+  // Rarely used built-ins defer natively even without MCP tools; every other route keeps them.
+  async function startBuiltInDeferralStream(
+    modelString: string,
+    options: {
+      toolSearch?: boolean;
+      muxProviderOptions?: MuxProviderOptions;
+      routeProvider?: ProviderName;
+      bashOnly?: boolean;
+    } = {}
+  ) {
+    using xumHome = new DisposableTempDir("ai-builtin-deferral");
+    const metadata = createLocalWorkspaceMetadata("builtin-deferral", xumHome.path);
+    const localTool = (description: string) =>
+      tool({
+        description,
+        inputSchema: jsonSchema({ type: "object" }),
+        execute: () => Promise.resolve(""),
+      });
+    const harness = createHarness(xumHome.path, metadata, {
+      useRequestedModelString: true,
+      routeProvider: options.routeProvider,
+      ...(options.bashOnly
+        ? {
+            experimentsService: await experimentsServiceWith(xumHome.path, [
+              EXPERIMENT_IDS.BASH_ONLY,
+            ]),
+          }
+        : {}),
+    });
+    if (options.toolSearch === false) await harness.config.updateToolSearchEnabled(false);
+    const bridged: string[][] = [];
+    if (options.bashOnly) {
+      harness.service.turnRequestBuilderBindings.xumToolBridge = {
+        available: true,
+        forTurn: () => ({
+          bash: { openCall: () => Promise.resolve(null) },
+          publishTools: (tools) => bridged.push(Object.keys(tools).sort()),
+        }),
+      };
+    }
+    harness.getToolsForModelSpy.mockImplementation((_model, config) =>
+      Promise.resolve({
+        ask_user_question: localTool("Ask the user"),
+        attach_file: localTool("Attach a file"),
+        bash: localTool("Run a shell command"),
+        file_read: localTool("Read a file"),
+        models_list: localTool("List models"),
+        ...(config.toolSearchRuntime ? { tool_catalog_search: localTool("Search") } : {}),
+      })
+    );
+    const send = async () => {
+      const result = await harness.service.streamMessage({
+        messages: [createMuxMessage("user", "user", "hello")],
+        workspaceId: metadata.id,
+        modelString,
+        thinkingLevel: "off",
+        muxProviderOptions: options.muxProviderOptions,
+      });
+      expect(result.success).toBe(true);
+      const tools = harness.startStreamCalls.at(-1)?.tools ?? {};
+      // What the cached tools block holds: names, descriptions and deferral markers.
+      return Object.entries(tools).map(([name, entry]) => ({
+        name,
+        description: entry.description,
+        deferLoading: collectDeferLoadingToolNames({ [name]: entry }).size > 0,
+      }));
+    };
+    const first = await send();
+    return {
+      toolNames: first.map((entry) => entry.name).sort(),
+      deferLoadingNames: first.filter((entry) => entry.deferLoading).map((entry) => entry.name),
+      first,
+      second: await send(),
+      bridged,
+    };
+  }
+
+  it("defers rarely used built-ins on Anthropic models without MCP tools", async () => {
+    const sent = await startBuiltInDeferralStream(KNOWN_MODELS.OPUS.id);
+    expect(sent.toolNames).toContain("tool_catalog_search");
+    expect(sent.deferLoadingNames).toEqual(["ask_user_question", "models_list"]);
+    // The deferral holds for the session: the next turn sends the same tools block.
+    expect(sent.second).toEqual(sent.first);
+  });
+
+  it.each([
+    ["a model without Anthropic prompt caching", "openai:gpt-5.2", {}],
+    ["a Claude model older than 4.5", "anthropic:claude-sonnet-4-20250514", {}],
+    [
+      "a request that disables Anthropic beta features",
+      KNOWN_MODELS.OPUS.id,
+      { muxProviderOptions: { anthropic: { disableBetaFeatures: true } } },
+    ],
+    ["tool search turned off", KNOWN_MODELS.OPUS.id, { toolSearch: false }],
+    [
+      "a gateway that transforms the request",
+      KNOWN_MODELS.OPUS.id,
+      { routeProvider: "openrouter" },
+    ],
+  ] as const)("keeps every built-in loaded for %s", async (_case, modelString, options) => {
+    const sent = await startBuiltInDeferralStream(modelString, options);
+    expect(sent.toolNames).toEqual([
+      "ask_user_question",
+      "attach_file",
+      "bash",
+      "file_read",
+      "models_list",
+    ]);
+    expect(sent.deferLoadingNames).toEqual([]);
+  });
+
+  it("keeps a bash-only chat's tools and its xum tool list without tool search", async () => {
+    const sent = await startBuiltInDeferralStream(KNOWN_MODELS.OPUS.id, { bashOnly: true });
+    expect(sent.toolNames).toEqual(["attach_file", "bash"]);
+    expect(sent.deferLoadingNames).toEqual([]);
+    expect(sent.bridged[0]).toEqual([
+      "ask_user_question",
+      "attach_file",
+      "bash",
+      "file_read",
+      "models_list",
+    ]);
+  });
+
   // The overview in tool_catalog_search's description is part of the cached tools prefix: a
   // remote server that lists one more tool on a refetch must not rewrite the cached history.
   function createOverviewHarness(xumHomePath: string) {

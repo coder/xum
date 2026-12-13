@@ -252,6 +252,85 @@ describe("tool catalog search native Anthropic deferred loading (#5262)", () => 
   });
 });
 
+describe("tool catalog search defers built-in tools natively", () => {
+  test("defers rarely used built-ins on the wire and loads a searched one by reference", async () => {
+    const bodies: Array<Record<string, unknown>> = [];
+    const captureFetch = Object.assign(
+      (_input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+        if (typeof init?.body !== "string") throw new Error("Expected a JSON request body");
+        bodies.push(JSON.parse(init.body) as Record<string, unknown>);
+        const content =
+          bodies.length === 1
+            ? [
+                {
+                  type: "tool_use",
+                  id: "toolu_1",
+                  name: TOOL_SEARCH_TOOL_NAME,
+                  input: { query: "models_list" },
+                },
+              ]
+            : [{ type: "text", text: "ok" }];
+        return Promise.resolve(
+          Response.json({
+            id: "m",
+            type: "message",
+            role: "assistant",
+            content,
+            stop_reason: bodies.length === 1 ? "tool_use" : "end_turn",
+            usage: { input_tokens: 1, output_tokens: 1 },
+          })
+        );
+      },
+      { preconnect: fetch.preconnect.bind(fetch) }
+    );
+    const runtime: ToolSearchRuntime = {};
+    const localTool = (description: string) => tool({ description, inputSchema: z.object({}) });
+    // No MCP tools, name-sorted like the production record.
+    const prepared = prepareToolSearch({
+      tools: {
+        ask_user_question: localTool("Ask the user"),
+        bash: localTool("Run a shell command"),
+        models_list: localTool("List models"),
+        todo_write: localTool("Write the todo list"),
+        [TOOL_SEARCH_TOOL_NAME]: createToolSearchTool({
+          ...createTestToolConfig(os.tmpdir()),
+          toolSearchRuntime: runtime,
+        }),
+      },
+      mcpToolNames: [],
+      promptCacheActive: true,
+    });
+    runtime.state = prepared.state;
+    const model = createAnthropic({
+      apiKey: "test",
+      fetch: wrapFetchWithAnthropicCacheControl(captureFetch),
+    })("claude-opus-5-5");
+
+    await generateText({
+      model,
+      prompt: "List the models.",
+      tools: applyCacheControlToTools(prepared.tools, "anthropic:claude-opus-5-5"),
+      stopWhen: stepCountIs(2),
+      maxRetries: 0,
+    });
+
+    expect(bodies).toHaveLength(2);
+    const wireTools = bodies[0].tools as Array<Record<string, unknown>>;
+    expect(
+      wireTools.filter((entry) => entry.defer_loading === true).map((entry) => entry.name)
+    ).toEqual(["ask_user_question", "models_list"]);
+    expect(
+      wireTools.filter((entry) => entry.cache_control != null).map((entry) => entry.name)
+    ).toEqual([TOOL_SEARCH_TOOL_NAME]);
+    // The search loads the tool in the transcript, not by rewriting the cached tools block.
+    expect(JSON.stringify(bodies[1].tools)).toBe(JSON.stringify(bodies[0].tools));
+    const toolResult = (bodies[1].messages as Array<{ content: Array<Record<string, unknown>> }>)
+      .flatMap((message) => message.content)
+      .find((block) => block.type === "tool_result");
+    expect(toolResult?.content).toEqual([{ type: "tool_reference", tool_name: "models_list" }]);
+  });
+});
+
 describe("tool catalog search oversized auto-load guard", () => {
   const bigFiller = "x".repeat(TOOL_SEARCH_MAX_AUTOLOAD_DEFINITION_CHARS + 1);
   // Keeps the aggregate over the native deferral gate (#5405) while this
