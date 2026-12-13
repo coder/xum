@@ -160,6 +160,12 @@ struct ChatView: View {
         // PR/stack probes run once per show and again when the app regains focus (the web's
         // window-focus subscription); the store's TTLs keep repeats cheap.
         .task(id: "pr-badge|\(scenePhase == .active)") { await prBadge?.refresh() }
+        // A checkout-affecting workspace change (name, paths, runtime, lifecycle) refreshes the
+        // badge immediately, bypassing the TTLs; unrelated metadata events probe nothing.
+        .onChange(of: prStatusInputs) { _, inputs in
+            guard let prBadge, let inputs else { return }
+            Task { await prBadge.refreshIfNeeded(inputs: inputs) }
+        }
         // The server hands back a queued message it did not run (Stop, a refused send): put it
         // back in the composer, then let the server drop its held copy.
         .onChange(of: store?.restoredInput?.seq) { takeRestoredInput() }
@@ -1806,11 +1812,15 @@ struct ChatView: View {
         return topBarRoom
     }
 
+    private var prStatusInputs: [JSONValue?]? { workspace?.statusRefreshInputs }
+
     private var fold: ChatTopBarFold {
         let mainChat = workspace?.isSideChat != true
         return ChatTopBarFolding.fold(forRoom: foldRoom,
                                       hasPRBadge: mainChat && prBadge?.pr != nil,
                                       hasStackBadge: mainChat && prBadge?.stack != nil,
+                                      prNumberDigits: prBadge?.pr.map { String($0.number).count } ?? 4,
+                                      stackBranchDigits: prBadge?.stack.map { String($0.branches.count).count } ?? 1,
                                       hasMenu: mainChat,
                                       hasBell: workspace?.parentWorkspaceId == nil)
     }

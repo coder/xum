@@ -352,9 +352,9 @@ struct PRBadgeStoreTests {
 
     private func store(_ calls: Calls, now: @escaping () -> Date = { Date() }) -> PRBadgeStore {
         let s = PRBadgeStore(workspaceId: "ws", call: { _, body in
-            if calls.fail { throw APIError.rejected("gh: command not found") }
             calls.scripts.append(body?["script"]?.string ?? "")
             calls.options.append(body?["options"])
+            if calls.fail { throw APIError.rejected("gh: command not found") }
             let out = calls.answers.isEmpty ? "" : calls.answers.removeFirst()
             return out.isEmpty ? calls.refused() : calls.reply(out)
         })
@@ -504,6 +504,65 @@ struct PRBadgeStoreTests {
         _ = await (a, b)
         #expect(calls.scripts.count == 3)
     }
+
+    /// The workspace record's projected status-refresh inputs (the web's statusRefreshInputs.ts).
+    private let inputs: [JSONValue?] = [
+        .string("mike/a"), .string("/p/mux"), .string("mux"), .string("/p/mux/ws"), .null,
+        ["type": "local"], .null, .null, .null, .null, .null, .null, .null,
+    ]
+
+    @Test func aCheckoutInputChangeReprobesDespiteTheTTL() async {
+        var t = Date(timeIntervalSince1970: 0)
+        let calls = Calls()
+        calls.answers = [prJSON, queueJSON, #"{"no_stack":true}"#, prJSON, queueJSON, #"{"no_stack":true}"#]
+        let s = store(calls) { t }
+
+        await s.refresh()
+        #expect(calls.scripts.count == 3)
+        // Inside every TTL a plain refresh re-probes nothing.
+        t = t.addingTimeInterval(3)
+        await s.refresh()
+        #expect(calls.scripts.count == 3)
+
+        // A checkout change (here the workspace name) bypasses both TTLs in one round.
+        await s.refreshIfNeeded(inputs: inputs)
+        #expect(calls.scripts.count == 6)
+        #expect(calls.scripts[3] == PRBadge.detectScript)
+        #expect(calls.scripts[5] == PRBadge.stackScript)
+        #expect(s.pr?.number == 8605)
+    }
+
+    @Test func anUnrelatedMetadataChangeProbesNothing() async {
+        var t = Date(timeIntervalSince1970: 0)
+        let calls = Calls()
+        calls.answers = [prJSON, queueJSON, #"{"no_stack":true}"#]
+        let s = store(calls) { t }
+
+        // The first sync is a change and probes; it settles on success.
+        await s.refreshIfNeeded(inputs: inputs)
+        #expect(calls.scripts.count == 3)
+
+        // The same projection afterwards — which is what a title, pin or model change produces —
+        // probes nothing even inside every TTL.
+        t = t.addingTimeInterval(1)
+        await s.refreshIfNeeded(inputs: inputs)
+        #expect(calls.scripts.count == 3)
+    }
+
+    @Test func aFailedCheckoutChangeRoundRetriesAtMostThreeTimes() async {
+        let calls = Calls()
+        calls.fail = true
+        let s = store(calls)
+
+        await s.refreshIfNeeded(inputs: inputs)
+        // Three rounds, each probing the PR and the stack, then the mark clears.
+        #expect(calls.scripts.filter { $0 == PRBadge.detectScript }.count == 3)
+        #expect(calls.scripts.filter { $0 == PRBadge.stackScript }.count == 3)
+
+        // No unrelated event retries the probe afterwards (the PR error retry delay holds).
+        await s.refresh()
+        #expect(calls.scripts.count == 6)
+    }
 }
 
 /// Where the badges sit in the chat bar's fold (#8568/#8574): they fold into the ⋯ menu before
@@ -551,5 +610,41 @@ struct PRBadgeFoldTests {
         #expect(fold.showsBell)
         #expect(fold.showsInfo)
         #expect(fold.showsTitle)
+    }
+
+    @Test func aFiveDigitPRNumberNeedsMoreRoomThanAFourDigitOne() {
+        // The 7.5 pt a fifth digit adds is exactly the window where the fold differs.
+        let four = ChatTopBarFolding.fold(forRoom: 310, hasPRBadge: true, prNumberDigits: 4)
+        #expect(four.showsPRBadge)
+        let five = ChatTopBarFolding.fold(forRoom: 310, hasPRBadge: true, prNumberDigits: 5)
+        #expect(!five.showsPRBadge)
+    }
+}
+
+/// Which workspace metadata changes re-probe the badge (the web's statusRefreshInputs.ts): a
+/// checkout-affecting field is an input; a title, pin or model choice must not be.
+struct PRBadgeStatusRefreshInputTests {
+    private func workspace(_ json: String) -> Workspace {
+        let parsed = JSONValue.parse(Data(json.utf8))!
+        return Workspace(json: parsed)!
+    }
+
+    private let base = #"{"id":"ws","name":"mike/a","projectName":"mux","projectPath":"/p/mux","runtimeConfig":{"type":"local"},"namedWorkspacePath":"/p/mux/ws"}"#
+
+    @Test func checkoutFieldChangesAreInputs() {
+        let w = workspace(base)
+        // The name (and any path the checkout resolves from) is an input.
+        #expect(w.statusRefreshInputs != workspace(#"{"id":"ws","name":"mike/b","projectName":"mux","projectPath":"/p/mux","runtimeConfig":{"type":"local"},"namedWorkspacePath":"/p/mux/ws"}"#).statusRefreshInputs)
+        // The runtime record as a whole is an input: a location change re-probes.
+        #expect(w.statusRefreshInputs != workspace(#"{"id":"ws","name":"mike/a","projectName":"mux","projectPath":"/p/mux","runtimeConfig":{"type":"local","url":"https://coder.example"},"namedWorkspacePath":"/p/mux/ws"}"#).statusRefreshInputs)
+        // Lifecycle states gate whether a probe can run at all, so they are inputs.
+        #expect(w.statusRefreshInputs != workspace(#"{"id":"ws","name":"mike/a","projectName":"mux","projectPath":"/p/mux","runtimeConfig":{"type":"local"},"namedWorkspacePath":"/p/mux/ws","isInitializing":true}"#).statusRefreshInputs)
+        #expect(w.statusRefreshInputs != workspace(#"{"id":"ws","name":"mike/a","projectName":"mux","projectPath":"/p/mux","runtimeConfig":{"type":"local"},"namedWorkspacePath":"/p/mux/ws","archivedAt":"2026-01-01T00:00:00Z"}"#).statusRefreshInputs)
+    }
+
+    @Test func unrelatedMetadataIsNotAnInput() {
+        let w = workspace(base)
+        #expect(w.statusRefreshInputs == workspace(#"{"id":"ws","name":"mike/a","title":"A chat","projectName":"mux","projectPath":"/p/mux","runtimeConfig":{"type":"local"},"namedWorkspacePath":"/p/mux/ws"}"#).statusRefreshInputs)
+        #expect(w.statusRefreshInputs == workspace(#"{"id":"ws","name":"mike/a","projectName":"mux","projectPath":"/p/mux","runtimeConfig":{"type":"local"},"namedWorkspacePath":"/p/mux/ws","pinnedAt":"2026-01-01T00:00:00Z","lastModel":"opus"}"#).statusRefreshInputs)
     }
 }

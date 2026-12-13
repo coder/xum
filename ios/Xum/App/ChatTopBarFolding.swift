@@ -30,24 +30,38 @@ enum ChatTopBarFolding {
     private static let titleMinimum: CGFloat = 56
     /// Slack between the bar's groups.
     private static let gap: CGFloat = 8
-    /// The PR badge (glyph, `PR #1234`, external-link mark) and the stack badge (layers, branch
-    /// count, chevron) at the bar's font sizes.
-    private static let prBadge: CGFloat = 76
-    private static let stackBadge: CGFloat = 48
+    /// The PR badge's fixed chrome (glyph, `PR #`, external-link mark, horizontal padding) and
+    /// one digit of the PR number at the 12 pt meta font, so a 5-digit number gets the room it
+    /// needs instead of overflowing the room a 4-digit one fits in (#8605 review).
+    private static let prBadgeChrome: CGFloat = 46
+    private static let prDigit: CGFloat = 7.5
+    /// The stack badge (layers glyph, branch count, chevron) with the same digit rule; a stack's
+    /// branch count is small but not always a single digit.
+    private static let stackBadgeChrome: CGFloat = 40.5
+
+    static func prBadgeWidth(digits: Int) -> CGFloat {
+        prBadgeChrome + prDigit * CGFloat(max(1, digits))
+    }
+
+    static func stackBadgeWidth(digits: Int) -> CGFloat {
+        stackBadgeChrome + prDigit * CGFloat(max(1, digits))
+    }
 
     /// The trailing cluster's width for what is still shown (the ⋯ menu, when the chat has
     /// one, is last).
-    private static func trailing(_ fold: ChatTopBarFold, hasMenu: Bool) -> CGFloat {
+    private static func trailing(_ fold: ChatTopBarFold, hasMenu: Bool,
+                                 prDigits: Int, stackDigits: Int) -> CGFloat {
         var width: CGFloat = 0
         if hasMenu { width += control }
-        if fold.showsStackBadge { width += spacing + stackBadge }
-        if fold.showsPRBadge { width += spacing + prBadge }
+        if fold.showsStackBadge { width += spacing + stackBadgeWidth(digits: stackDigits) }
+        if fold.showsPRBadge { width += spacing + prBadgeWidth(digits: prDigits) }
         if fold.showsBell { width += spacing + control }
         if fold.showsInfo { width += spacing + control }
         return width
     }
 
     static func fold(forRoom room: CGFloat?, hasPRBadge: Bool = false, hasStackBadge: Bool = false,
+                     prNumberDigits: Int = 4, stackBranchDigits: Int = 1,
                      hasMenu: Bool = true, hasBell: Bool = true) -> ChatTopBarFold {
         guard let room else {
             // Not measured yet (no horizontal status bar): lay out as today.
@@ -61,12 +75,22 @@ enum ChatTopBarFolding {
         var fold = ChatTopBarFold(showsPRBadge: hasPRBadge, showsStackBadge: hasStackBadge,
                                   showsBell: hasBell, showsInfo: true, showsTitle: true)
         if hasMenu {
-            if !fits(trailing(fold, hasMenu: true)) { fold.showsStackBadge = false }
-            if !fits(trailing(fold, hasMenu: true)) { fold.showsPRBadge = false }
-            if !fits(trailing(fold, hasMenu: true)) { fold.showsBell = false }
-            if !fits(trailing(fold, hasMenu: true)) { fold.showsInfo = false }
+            if !fits(trailing(fold, hasMenu: true, prDigits: prNumberDigits, stackDigits: stackBranchDigits)) {
+                fold.showsStackBadge = false
+            }
+            if !fits(trailing(fold, hasMenu: true, prDigits: prNumberDigits, stackDigits: stackBranchDigits)) {
+                fold.showsPRBadge = false
+            }
+            if !fits(trailing(fold, hasMenu: true, prDigits: prNumberDigits, stackDigits: stackBranchDigits)) {
+                fold.showsBell = false
+            }
+            if !fits(trailing(fold, hasMenu: true, prDigits: prNumberDigits, stackDigits: stackBranchDigits)) {
+                fold.showsInfo = false
+            }
         }
-        if !fits(trailing(fold, hasMenu: hasMenu)) { fold.showsTitle = false }
+        if !fits(trailing(fold, hasMenu: hasMenu, prDigits: prNumberDigits, stackDigits: stackBranchDigits)) {
+            fold.showsTitle = false
+        }
         return fold
     }
 }

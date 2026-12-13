@@ -360,6 +360,9 @@ final class PRBadgeStore {
     static let prTimeout: Double = 30
     static let stackTimeout: Double = 20
     static let queueTimeout: Double = 10
+    /// A checkout change retries a failed probe round at most this often
+    /// (MAX_METADATA_CHANGE_PROBE_ATTEMPTS); no unrelated metadata event may retry it.
+    static let maxCheckoutChangeProbes = 3
 
     let workspaceId: String
     /// The detected PR, or nil while unknown / without one / on a first failed probe.
@@ -373,6 +376,12 @@ final class PRBadgeStore {
     @ObservationIgnored private var prFetchedAt: Date?
     @ObservationIgnored private var prErroredAt: Date?
     @ObservationIgnored private var stackFetchedAt: Date?
+    /// The workspace's status-refresh inputs last seen (the web's syncWorkspaces); a change to
+    /// them bypasses the cache TTLs for one round (with bounded retries on failure).
+    @ObservationIgnored private var lastInputs: [JSONValue?]?
+    @ObservationIgnored private var checkoutChanged = false
+    @ObservationIgnored private var checkoutChangeFailures = 0
+    @ObservationIgnored private var checkoutChangeGeneration = 0
     /// Injectable for tests.
     @ObservationIgnored var now: () -> Date = { Date() }
 
@@ -403,24 +412,56 @@ final class PRBadgeStore {
     }
 
     /// One refresh: probes the PR (then its merge queue), then the stack, subject to the TTLs.
-    /// Overlapping calls wait for the round in flight instead of starting a second one.
+    /// Overlapping calls wait for the round in flight instead of starting a second one. While a
+    /// checkout change is unsettled the round bypasses the TTLs and settles the change.
     func refresh() async {
         if let inFlight { await inFlight.value; return }
-        let task = Task { await self.probe() }
+        let task = Task { await self.probeAndSettle() }
         inFlight = task
         await task.value
         if inFlight != nil { inFlight = nil }
     }
 
-    private func probe() async {
-        await probePR()
-        await probeStack()
+    /// The web's checkout-change path (PRStatusStore.syncWorkspaces + settleMetadataChangeProbe):
+    /// a change to the workspace's status-refresh inputs (name, paths, runtime, lifecycle) starts
+    /// a round that bypasses the cache TTLs, and a failed round retries up to
+    /// `maxCheckoutChangeProbes` times. An unrelated metadata change (title, pin, model) with the
+    /// same inputs probes nothing. A first sync counts as a change: it is the first metadata the
+    /// chat sees after it opened.
+    func refreshIfNeeded(inputs: [JSONValue?]) async {
+        if let last = lastInputs, last == inputs, !checkoutChanged { return }
+        lastInputs = inputs
+        checkoutChanged = true
+        checkoutChangeFailures = 0
+        checkoutChangeGeneration += 1
+        let generation = checkoutChangeGeneration
+        while checkoutChanged, checkoutChangeGeneration == generation, !Task.isCancelled {
+            await refresh()
+        }
     }
 
-    private func probePR() async {
+    private func probeAndSettle() async {
+        let generation = checkoutChangeGeneration
+        let prAnswered = await probePR()
+        let stackAnswered = await probeStack()
+        // A newer checkout change started its own round; it settles its own mark.
+        guard checkoutChanged, checkoutChangeGeneration == generation else { return }
+        checkoutChangeFailures = (prAnswered && stackAnswered) ? 0 : checkoutChangeFailures + 1
+        if (prAnswered && stackAnswered) || checkoutChangeFailures >= Self.maxCheckoutChangeProbes {
+            checkoutChanged = false
+        }
+    }
+
+    /// Probes the PR; true when the probe answered (a PR, or a definite no_PR), false when the
+    /// probe failed. A fresh cache or an error inside its retry delay answers without probing,
+    /// like the web's shouldFetchWorkspace.
+    @discardableResult
+    private func probePR() async -> Bool {
         let t = now()
-        if let fetched = prFetchedAt, t.timeIntervalSince(fetched) < Self.prTTL { return }
-        if let errored = prErroredAt, t.timeIntervalSince(errored) < Self.errorRetryDelay { return }
+        if !checkoutChanged {
+            if let fetched = prFetchedAt, t.timeIntervalSince(fetched) < Self.prTTL { return true }
+            if let errored = prErroredAt, t.timeIntervalSince(errored) < Self.errorRetryDelay { return true }
+        }
         prErroredAt = nil
         // A refresh with a cached PR keeps it visible and marks it loading (the web's optimistic UI).
         if let cached = pr { pr = PRBadgeEntry(url: cached.url, owner: cached.owner, repo: cached.repo,
@@ -430,22 +471,26 @@ final class PRBadgeStore {
             prErroredAt = t
             pr = pr.map { PRBadgeEntry(url: $0.url, owner: $0.owner, repo: $0.repo, number: $0.number,
                                        status: $0.status, loading: false, error: lastError) }
-            return
+            return false
         }
         prFetchedAt = t
         lastError = nil
         switch PRBadge.parsePRView(output) {
         case .noPR:
             pr = nil
+            return true
         case .pr(let entry):
             pr = entry
             await probeMergeQueue(entry)
+            return true
         case .malformed:
             lastError = "Failed to run gh CLI"
             prErroredAt = t
+            return false
         case .invalidURL:
             lastError = "Invalid PR URL from gh CLI"
             prErroredAt = t
+            return false
         }
     }
 
@@ -462,20 +507,26 @@ final class PRBadgeStore {
                           status: status, loading: cached.loading, error: cached.error)
     }
 
-    private func probeStack() async {
+    /// Probes the stack; true when the probe answered (a stack, or a definite no_stack), false when
+    /// the probe failed. A fresh cache answers without probing, like the web's shouldFetchStack.
+    @discardableResult
+    private func probeStack() async -> Bool {
         let t = now()
-        if let fetched = stackFetchedAt, t.timeIntervalSince(fetched) < Self.stackTTL { return }
+        if !checkoutChanged, let fetched = stackFetchedAt, t.timeIntervalSince(fetched) < Self.stackTTL {
+            return true
+        }
         guard let output = await run(PRBadge.stackScript, timeout: Self.stackTimeout) else {
             stackFetchedAt = t
-            return
+            return false
         }
         stackFetchedAt = t
         guard var stack = PRBadge.parseStackView(output) else {
             self.stack = nil
-            return
+            return true
         }
         stack = await enrichStack(stack)
         self.stack = stack
+        return true
     }
 
     private func enrichStack(_ stack: PRStackInfo) async -> PRStackInfo {
