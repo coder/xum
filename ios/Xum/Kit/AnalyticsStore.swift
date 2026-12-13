@@ -79,6 +79,18 @@ final class AnalyticsStore {
     private var lastFilterKey: String?
     private var lastTimingKey: String?
 
+    /// One unstructured request per section, kept by key: the requests outlive the view's
+    /// .task(id: filters) task, so cancelling that task (a metric toggle, a superseded load)
+    /// cancels only the awaiting load(), never a section's in-flight request (the web hooks run
+    /// on their own effects too). A section's request restarts only when its own key changed or
+    /// a fresh reload was asked for.
+    private struct SectionRun {
+        var key: String
+        var task: Task<Void, Never>
+    }
+
+    private var runs: [String: SectionRun] = [:]
+
     /// The keys the web's hooks re-fetch on: a filter change invalidates every section, while a
     /// metric toggle invalidates only the timing distribution, so another section's answer still
     /// in flight must land (useAnalytics.ts).
@@ -101,6 +113,7 @@ final class AnalyticsStore {
         let timing = timingKey
         let filterChanged = filters != lastFilterKey
         let metricChanged = !filterChanged && timing != lastTimingKey
+        let refresh = !filterChanged && !metricChanged
         lastFilterKey = filters
         lastTimingKey = timing
         if filterChanged {
@@ -125,43 +138,54 @@ final class AnalyticsStore {
         let to = Self.wire(utcRange.to)
         let project = projectPath.map(JSONValue.string) ?? .null
 
-        if metricChanged {
-            await loadTimingSection(project, from, to, captured: timing)
-            return
+        // A metric toggle restarts only the timing section; the shared sections keep their
+        // in-flight requests (their filters did not change, useAnalytics.ts). A filter change
+        // or a same-filter refresh restarts everything.
+        let sharedRestart = filterChanged || refresh
+        run("summary", key: filters, restart: sharedRestart) {
+            await self.loadSummary(project, from, to, captured: filters)
+        }
+        run("spend", key: filters, restart: sharedRestart) {
+            await self.loadSpendOverTime(project, spendRange: spendRange, zone: zone, captured: filters)
+        }
+        run("spendByProject", key: filters, restart: sharedRestart) {
+            await self.loadSpendByProject(from, to, captured: filters)
+        }
+        run("spendByModel", key: filters, restart: sharedRestart) {
+            await self.loadSpendByModel(project, from, to, captured: filters)
+        }
+        run("tokensByModel", key: filters, restart: sharedRestart) {
+            await self.loadTokensByModel(project, from, to, captured: filters)
+        }
+        run("timing", key: timing, restart: true) {
+            await self.loadTimingSection(project, from, to, captured: timing)
+        }
+        run("agentCost", key: filters, restart: sharedRestart) {
+            await self.loadAgentCost(project, from, to, captured: filters)
+        }
+        run("cacheHits", key: filters, restart: sharedRestart) {
+            await self.loadCacheHits(project, from, to, captured: filters)
+        }
+        run("delegation", key: filters, restart: sharedRestart) {
+            await self.loadDelegation(project, from, to, captured: filters)
+        }
+        run("projects", key: filters, restart: sharedRestart) {
+            await self.loadProjects()
         }
 
-        await withTaskGroup(of: Void.self) { group in
-            group.addTask {
-                await self.loadSummary(project, from, to, captured: filters)
-            }
-            group.addTask {
-                await self.loadSpendOverTime(project, spendRange: spendRange, zone: zone, captured: filters)
-            }
-            group.addTask {
-                await self.loadSpendByProject(from, to, captured: filters)
-            }
-            group.addTask {
-                await self.loadSpendByModel(project, from, to, captured: filters)
-            }
-            group.addTask {
-                await self.loadTokensByModel(project, from, to, captured: filters)
-            }
-            group.addTask {
-                await self.loadTimingSection(project, from, to, captured: timing)
-            }
-            group.addTask {
-                await self.loadAgentCost(project, from, to, captured: filters)
-            }
-            group.addTask {
-                await self.loadCacheHits(project, from, to, captured: filters)
-            }
-            group.addTask {
-                await self.loadDelegation(project, from, to, captured: filters)
-            }
-            group.addTask {
-                await self.loadProjects()
-            }
+        // The refreshable pull and the .task(id:) rebuild both wait for the current requests;
+        // cancelling this await never cancels the requests themselves.
+        for section in runs.values.sorted(by: { $0.key < $1.key }) {
+            await section.task.value
         }
+    }
+
+    /// Starts or keeps a section's request. A kept run is one whose key still matches and that
+    /// was not asked to restart; otherwise the old request is cancelled and replaced.
+    private func run(_ route: String, key: String, restart: Bool, _ work: @escaping () async -> Void) {
+        if !restart, let run = runs[route], run.key == key, !run.task.isCancelled { return }
+        runs[route]?.task.cancel()
+        runs[route] = SectionRun(key: key, task: Task { await work() })
     }
 
     // One loader per route: the child tasks below call these, so each answer applies as soon as

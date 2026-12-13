@@ -276,7 +276,8 @@ struct AnalyticsStoreTests {
     }
 
     /// A metric toggle only invalidates the timing section: an agent-cost answer still in
-    /// flight when the metric changes lands (its filters did not change, useAnalytics.ts).
+    /// flight when the metric changes lands (its filters did not change, useAnalytics.ts). The
+    /// first load is cancelled like the view's .task(id: filters) cancels it on the toggle.
     @Test func aMetricChangeWhileARouteIsPendingStillLandsIt() async throws {
         let backend = AnalyticsBackend()
         seedAnswers(backend)
@@ -285,6 +286,7 @@ struct AnalyticsStoreTests {
         let first = Task { await s.load() }
         await wait { backend.recorded().count == 10 }
 
+        first.cancel()
         s.timingMetric = .ttft
         let second = Task { await s.load() }
         _ = await first.result
@@ -296,6 +298,32 @@ struct AnalyticsStoreTests {
         #expect(timings.count == 2)
         #expect(timings[1].1?["metric"] == .string("ttft"))
         #expect(s.timing.value != nil)
+    }
+
+    /// A filter change mid-flight supersedes every pending section: the old requests are
+    /// cancelled and replaced, and the sections end in the new filters' result, never loading.
+    @Test func aFilterChangeSupersedesThePendingSections() async throws {
+        let backend = AnalyticsBackend()
+        seedAnswers(backend)
+        backend.delays["analytics/getAgentCostBreakdown"] = 300_000_000
+        let s = store(backend)
+        s.timeRange = .days7
+        let first = Task { await s.load() }
+        await wait { backend.recorded().count == 10 }
+
+        first.cancel()
+        s.timeRange = .all
+        let second = Task { await s.load() }
+        _ = await first.result
+        _ = await second.result
+
+        let agentCalls = backend.recorded().filter { $0.0 == "analytics/getAgentCostBreakdown" }
+        #expect(agentCalls.count == 2)
+        #expect(agentCalls[1].1?["from"] == .null)
+        #expect(s.agentCost.value != nil)
+        #expect(s.agentCost.failedMessage == nil)
+        #expect(s.summary.value != nil)
+        #expect(s.summary.value?.totalSpendUsd == 12.5)
     }
 
     /// The timing metric feeds only the timing route (useAnalyticsTimingDistribution), so a
