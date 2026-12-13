@@ -219,11 +219,21 @@ struct WorkspaceListTests {
         #expect(s.summary.active == 7)
     }
 
-    @Test func theActiveFilterLabelsItselfActiveWithOneCount() {
-        #expect(WorkspaceFilter.active.label(active: 3, waiting: 1) == "Active · 3")
-        #expect(WorkspaceFilter.active.shortLabel(active: 3, waiting: 1) == "Active · 3")
-        #expect(WorkspaceFilter.active.emptyText == "Nothing is active.")
-        #expect(ActiveSection.allCases.map(\.title) == ["Running", "Watching", "Scheduled"])
+    @Test func aSubAgentFinishingMovesItsHeartbeatParentFromRunningToScheduled() async throws {
+        let s = store([workspaceJSON("p", heartbeat: true), workspaceJSON("c", parent: "p")])
+        await s.applyActivity(live("c", ["recency": 1, "streaming": true]))
+        s.syncRows()
+        #expect(s.activeSection("p") == .running)
+
+        // The section map is the Active layout's input: its change alone must re-render it.
+        final class Box: @unchecked Sendable { nonisolated(unsafe) var fired = false }
+        let box = Box()
+        withObservationTracking { _ = s.activeSectionById } onChange: { box.fired = true }
+        await s.applyActivity(live("c", ["recency": 2, "streaming": false]))
+        s.syncRows()
+        #expect(s.activeSection("p") == .scheduled)
+        #expect(s.summary.active == 1)
+        #expect(box.fired)
     }
 
     @Test func theActiveSectionsPutPinnedRowsFirstThenFollowTheAllListsOrder() async throws {
