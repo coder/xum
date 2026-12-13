@@ -85,7 +85,7 @@ struct DemoServerTests {
         #expect(try await client.call("projects/list").array?.count == 3)
         let listed = try await client.call("workspace/list", [:]).array ?? []
         #expect(listed.compactMap(Workspace.init(json:)).map(\.id).contains(workspaceId))
-        #expect(listed.count == 5)
+        #expect(listed.count == 6)
         let archived = try await client.call("workspace/list", ["archived": true]).array?.compactMap(Workspace.init(json:)) ?? []
         #expect(archived.map(\.id) == ["a91c0e55d7"] && archived.allSatisfy(\.isArchived))
         let activity = try await client.call("workspace/activity/list").object ?? [:]
@@ -155,7 +155,7 @@ struct DemoServerTests {
         for _ in 0..<2 {
             for try await event in client.subscribe("workspace/onMetadata", [:]) {
                 #expect(event["type"]?.string == "snapshot")
-                #expect(event["workspaces"]?.array?.count == 5)
+                #expect(event["workspaces"]?.array?.count == 6)
                 break
             }
             for try await event in client.subscribe("drafts/subscribe") {
@@ -204,5 +204,37 @@ struct DemoServerTests {
         await demoWait { desktop.text.isEmpty }
         #expect(desktop.text.isEmpty)
         desktop.stop()
+    }
+
+    /// The demo must hydrate the review state like the real server does (#8623): the empty
+    /// snapshot opens the stream, a write lands in the state and comes back on the channel.
+    @Test func theDemoReviewStateOpensEmptyAndTakesWrites() async throws {
+        let client = demoClient()
+        let store = ReviewStateStore(workspaceId: workspaceId, client: client)
+        let follow = Task { await store.follow() }
+        await demoWait { store.hydrated }
+        #expect(store.hydrated)
+        #expect(store.attached.isEmpty)
+        // A hydrated state answers a send's read immediately, without the load wait.
+        let started = Date()
+        #expect(await store.attachedForSend()?.isEmpty == true)
+        #expect(Date().timeIntervalSince(started) < 1)
+        // Review state counts its own revisions: a review write must not move the draft's.
+        let draftScope: JSONValue = ["scope": ["kind": "workspace", "workspaceId": .string(workspaceId)]]
+        let draftRevisionBefore = try await client.call("drafts/get", draftScope)["revision"]?.double
+
+        let added = await store.add(["filePath": "a.swift", "lineRange": "+2", "selectedCode": "x()", "userNote": "rename"])
+        #expect(added)
+        await demoWait { !store.attached.isEmpty }
+        #expect(store.attached.count == 1)
+        #expect(store.attached[0].status == .attached)
+
+        let checked = await store.setStatus(store.attached.map(\.id), .checked)
+        #expect(checked)
+        await demoWait { store.attached.isEmpty }
+        #expect(store.notes(for: "a.swift").count == 1)
+        #expect(store.notes(for: "a.swift")[0].status == .checked)
+        #expect(try await client.call("drafts/get", draftScope)["revision"]?.double == draftRevisionBefore)
+        follow.cancel()
     }
 }

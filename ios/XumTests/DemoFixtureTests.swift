@@ -13,9 +13,11 @@ struct DemoFixtureTests {
 
     @Test func everyWorkspaceDecodesWithItsProjectAndActivity() {
         let workspaces = fixtures.workspaces.compactMap(Workspace.init(json:))
-        #expect(workspaces.count == 6)
+        #expect(workspaces.count == 7)
         #expect(workspaces.count == fixtures.workspaces.count)
         #expect(workspaces.filter(\.isArchived).map(\.id) == ["a91c0e55d7"])
+        // The demo's one devcontainer drives the runtime-status routes (workspace menu, PR badge).
+        #expect(workspaces.filter { $0.runtime == .devcontainer }.map(\.id) == ["3f8b1c4e9a"])
         let projectPaths = (fixtures.projects.array ?? []).compactMap { $0[0]?.string }
         #expect(projectPaths.count == 3)
         for w in workspaces {
@@ -87,7 +89,7 @@ struct DemoFixtureTests {
         let newest = moved.activity.values.compactMap { WorkspaceActivity(json: $0).recency }.max()
         #expect(newest.map { later.timeIntervalSince($0) < 3600 } == true)
         let created = moved.workspaces.compactMap { Workspace(json: $0)?.createdAt }
-        #expect(created.count == 6 && created.allSatisfy { $0 > Date() })
+        #expect(created.count == 7 && created.allSatisfy { $0 > Date() })
     }
 
     @Test func everyScriptHasStepsAndKeywordsPickTheirScript() {

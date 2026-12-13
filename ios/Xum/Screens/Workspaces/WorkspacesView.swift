@@ -341,7 +341,7 @@ private struct WorkspaceListRow: View {
             .modifier(TreeSeparator(inTree: tree != nil, hasChildren: tree == nil && disclosure?.expanded == true, endsTree: endsTree))
             .workspaceSwipeActions(w, unread: selected ? nil : unread)
             .contextMenu {
-                WorkspaceActionItems(workspace: w, groups: WorkspaceAction.groups(w, unread: selected ? nil : unread))
+                WorkspaceActionItems(workspace: w, groups: WorkspaceAction.groups(w, unread: selected ? nil : unread, runtimeStatus: model.list?.runtimeStatuses[w.id]))
             }
             .opacity(dimmed ? 0.5 : 1)
     }

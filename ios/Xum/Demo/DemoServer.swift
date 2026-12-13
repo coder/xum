@@ -46,6 +46,7 @@ actor DemoServer {
         case timeline(String)
         case workflows(String)
         case backgroundBashes(String)
+        case reviewState(String)
     }
 
     /// One open event stream.
@@ -142,6 +143,7 @@ actor DemoServer {
         case "workspace/timeline/subscribe": known(body).map(Channel.timeline)
         case "workflows/subscribe": known(body).map(Channel.workflows)
         case "workspace/backgroundBashes/subscribe": known(body).map(Channel.backgroundBashes)
+        case "workspace/reviewState/subscribe": known(body).map(Channel.reviewState)
         default: nil
         }
     }
@@ -162,6 +164,9 @@ actor DemoServer {
         // The demo's chats start no workflows.
         case .workflows: [["type": "snapshot", "runs": []]]
         case .backgroundBashes: [["processes": [], "foregroundToolCallIds": []]]
+        // The real server opens with the snapshot, empty sections included, so a send never
+        // waits for notes that cannot load (#8623).
+        case .reviewState(let id): [state.reviewStateEvent(id)]
         }
     }
 
@@ -195,6 +200,7 @@ actor DemoServer {
         case "drafts/beginSend": return draftBeginSend(body)
         case "drafts/setSendReceiver": return draftSetSendReceiver(body)
         case "drafts/resolveSends": return draftResolveSends(body)
+        case "workspace/reviewState/update": return reviewStateUpdate(body)
         default: return workspaceReply(procedure, body) ?? projectsReply(procedure, body) ?? goalReply(procedure, body) ?? settingsReply(procedure, body) ?? state.reads[procedure].map(Reply.ok) ?? .unavailable
         }
     }
@@ -332,6 +338,19 @@ actor DemoServer {
         return .ok(["receiverId": .string(state.receiverId), "statuses": .array(statuses)])
     }
 
+    // MARK: - Review state
+
+    /// `workspace.reviewState.update` (ReviewStateService.applyDelta): per-entry set/delete per
+    /// section, in memory; the channel emits the change like the backend's event does. The reply
+    /// is ReviewStateUpdateOutput: the snapshot right after the write, with its revision.
+    private func reviewStateUpdate(_ body: JSONValue?) -> Reply {
+        guard let id = body?["workspaceId"]?.string, let delta = body?["delta"] else { return .badRequest }
+        guard state.workspace(id) != nil else { return .ok(state.reviewStateReply(id)) }
+        state.applyReviewDelta(id, delta)
+        publish(.reviewState(id), state.reviewStateEvent(id))
+        return .ok(state.reviewStateReply(id))
+    }
+
     // MARK: - Wire
 
     /// `(procedure, body)` of `POST <base>/api/<namespace>/<procedure>`.
@@ -420,6 +439,9 @@ nonisolated struct DemoState: Sendable {
     var reads: [String: JSONValue]
     /// `workspace.getAdditionalSystemContext`, by workspace.
     var systemContext: [String: JSONValue] = [:]
+    /// `workspace.getRuntimeStatuses` answers, by workspace: devcontainers run at first and
+    /// `workspace.stopRuntime` stops them; other runtimes answer "unsupported".
+    var runtimeStatuses: [String: String] = [:]
     /// Replies that `workspace.stats.clear` took out of each workspace's timing.
     var statsCleared: [String: Set<String>] = [:]
 /// The branch a checkout switched to, by workspace, overriding the fixture's current branch.
@@ -451,6 +473,9 @@ nonisolated struct DemoState: Sendable {
                                           lastAccessedAt: (Date().timeIntervalSince1970 * 1000).rounded())
         }
         reads = fixtures.reads
+        for w in workspaces where w["runtimeConfig"]?["type"]?.string == "devcontainer" {
+            if let id = w["id"]?.string { runtimeStatuses[id] = "running" }
+        }
     }
 
     func workspace(_ id: String) -> JSONValue? { workspaces.first { $0["id"]?.string == id } }
@@ -504,6 +529,48 @@ nonisolated struct DemoState: Sendable {
         let next = revision(id) + 1
         revisions[id] = next
         return next
+    }
+
+    // MARK: Review state
+
+    /// Review state counts its own revisions (ReviewStateRevisionSchema): sharing the drafts'
+    /// would make a review write look like a draft change and the other way round.
+    var reviewRevisions: [String: Double] = [:]
+    func reviewRevision(_ id: String) -> Double { reviewRevisions[id] ?? initialRevision }
+
+    /// `workspace.reviewState`, by workspace: the sections the backend keeps in memory for the
+    /// demo's lifetime (the real server persists them to the session dir).
+    var reviewSections: [String: JSONValue] = [:]
+
+    /// ReviewStateSnapshot: an empty sections object until a write lands, exactly the shape
+    /// createEmptyReviewStateSnapshot makes.
+    func reviewSnapshot(_ id: String) -> JSONValue {
+        ["sections": reviewSections[id] ?? .object([:])]
+    }
+
+    /// ReviewStateEvent: a subscription's initial event, and each change's push.
+    func reviewStateEvent(_ id: String) -> JSONValue {
+        ["type": "snapshot", "snapshot": reviewSnapshot(id), "revision": .number(reviewRevision(id))]
+    }
+
+    /// ReviewStateUpdateOutput: the snapshot itself with the revision on top, not an event.
+    func reviewStateReply(_ id: String) -> JSONValue {
+        ["sections": reviewSections[id] ?? .object([:]), "revision": .number(reviewRevision(id))]
+    }
+
+    /// Applies a ReviewStateDelta's per-entry set/delete per section (applyReviewStateDelta
+    /// without the backend's caps) and bumps the workspace's revision.
+    mutating func applyReviewDelta(_ id: String, _ delta: JSONValue) {
+        var sections = reviewSections[id]?.object ?? [:]
+        for section in ["reviews", "readState", "firstSeen", "hunkExpand", "readMore"] {
+            guard let change = delta[section] else { continue }
+            var entries = sections[section]?.object ?? [:]
+            for key in change["delete"]?.array?.compactMap(\.string) ?? [] { entries.removeValue(forKey: key) }
+            for (key, value) in change["set"]?.object ?? [:] { entries[key] = value }
+            sections[section] = .object(entries)
+        }
+        reviewSections[id] = .object(sections)
+        reviewRevisions[id] = reviewRevision(id) + 1
     }
 
     private func pendingSends(_ draft: DemoDraft) -> [String: JSONValue] {
