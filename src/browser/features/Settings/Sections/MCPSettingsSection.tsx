@@ -883,7 +883,8 @@ function ToolSearchSetting() {
         <>
           Defer MCP tool definitions until the model discovers them with{" "}
           <code className="text-accent-text">tool_catalog_search</code>. With Anthropic prompt
-          caching, uses Anthropic&apos;s native deferred loading, which keeps the cache intact.
+          caching, uses Anthropic&apos;s native deferred loading, which keeps the cache intact, and
+          also defers rarely used built-in tools.
         </>
       }
       ariaLabel="Toggle MCP tool search"

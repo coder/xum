@@ -99,7 +99,7 @@ struct MCPSettingsView: View {
             Section {
                 // MCPSettingsSection.tsx:874
                 SettingSwitch(title: "Tool search",
-                              detail: "Defer MCP tool definitions until the model discovers them.",
+                              detail: "Defer MCP and rarely used built-in tool definitions until the model discovers them.",
                               isOn: s.bool(.toolSearchEnabled)) { await s.setToggle(.toolSearchEnabled, $0) }
             }
             if let error = mcp.actionError ?? mcp.listError {

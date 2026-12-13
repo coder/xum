@@ -425,7 +425,7 @@ export interface ToolConfiguration {
   };
   /**
    * Runtime holder for the tool_catalog_search tool (present only when tool
-   * search is enabled and MCP tools exist for this stream).
+   * search is enabled and this stream may defer MCP or built-in tools).
    * `state` is assigned by aiService after policy filtering builds the catalog.
    */
   toolSearchRuntime?: ToolSearchRuntime;
