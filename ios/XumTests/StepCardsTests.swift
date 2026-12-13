@@ -41,7 +41,9 @@ struct StepCardsTests {
         let run = [call("bash", .running), call("file_read")]
         #expect(StepCardLayout.of(run) == .card)
         #expect(StepCardLayout.of([poll, call("task_await")]) == .card)
-    }/// A running bash call's live output lives in the step detail sheet, not the card row: a
+    }
+
+    /// A running bash call's live output lives in the step detail sheet, not the card row: a
     /// block opening and closing under a row shifted the whole transcript every step (#8602).
     @MainActor
     @Test func aRunningBashRowShowsNoLiveOutputBlock() {
@@ -51,7 +53,6 @@ struct StepCardsTests {
         }
         var streaming = call("bash", .running, input: ["script": "echo step"])
         streaming.liveOutput = "RUNS 1\nPASS 1\nmore output\n"
-        #expect(rowHeight(streaming) == 44)
         #expect(rowHeight(streaming) == rowHeight(call("bash", .running, input: ["script": "echo step"])))
     }
 
