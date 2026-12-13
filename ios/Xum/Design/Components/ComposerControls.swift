@@ -37,7 +37,8 @@ struct ComposerRoundModifier: ViewModifier {
             .foregroundStyle(isProminent ? XumColor.contentInvert : XumColor.contentPrimary)
             .frame(width: diameter, height: diameter)
             .background(isProminent ? XumColor.contentPrimary : XumColor.overlay(0.1), in: Circle())
-            .contentShape(ComposerHitShape(outset: max((XumMetrics.touchTarget - diameter) / 2, 0)))
+            .frame(minWidth: XumMetrics.touchTarget, minHeight: XumMetrics.touchTarget)
+            .contentShape(Rectangle())
     }
 
     private var diameter: CGFloat { min(size, ComposerMetrics.roundButton * ComposerMetrics.maxGlyphScale) }
