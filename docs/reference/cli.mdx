@@ -73,6 +73,7 @@ xum run --json "List all TypeScript files" | jq '.type'
 | `--experiment <id>`   | `-e`  | Enable experiment (repeatable)                                                                                                | None              |
 | `--json`              |       | Output NDJSON for programmatic use                                                                                            | Off               |
 | `--quiet`             | `-q`  | Only output final result                                                                                                      | Off               |
+| `--output-schema <s>` |       | JSON Schema of a structured result, inline JSON or `@<file>`; see [Structured results](#structured-results)                   | Off               |
 
 ### CLI Goal Runs
 
@@ -108,6 +109,28 @@ Exit codes for CLI Goal Runs:
 | `2`   | Session `--budget` exceeded                                |
 | `3`   | Goal stopped incomplete, including goal budget/turn limits |
 | `130` | User interrupt                                             |
+
+### Structured results
+
+`--output-schema` asks the agent for a JSON object instead of prose. Pass the schema inline or as `@<file>` (relative to the current directory). It must be a draft-07 object schema without `$ref`, the subset a workflow step's `schema` takes. The agent gets `agent_report`, whose input schema it is, and is told to call it before its final message.
+
+```bash
+xum run --quiet --output-schema '{"type":"object","properties":{"verdict":{"enum":["pass","fail"]}},"required":["verdict"]}' "Review the diff"
+# {"verdict":"pass"}
+```
+
+The result is the newest successful `agent_report` call, checked against the schema. If the run ends without a valid one, Xum sends one follow-up turn that asks for it with the validator's finding.
+
+- `--json`: the `run-complete` line gets `"result": <object>`.
+- `--quiet`: prints only the JSON object.
+- Default: prints the final text, then the JSON object on its own line.
+
+| Code | Meaning                                                                                          |
+| ---- | ------------------------------------------------------------------------------------------------ |
+| `0`  | A valid result was printed                                                                       |
+| `1`  | No valid result, also after the follow-up turn; or the schema is invalid (before any model call) |
+
+A session `--budget` or goal stop keeps its own exit code (`2` for `--budget`), and the run then sends no follow-up.
 
 ### Runtimes
 

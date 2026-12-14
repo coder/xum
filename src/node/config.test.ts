@@ -83,6 +83,50 @@ describe("Config", () => {
     expect(persisted.defaultProjectDir).toBe("/home/user/code");
   });
 
+  // Downgrade: the root row of `xum run --output-schema` carries taskOutputSchema. Config rows load
+  // as raw objects, so a build that predates the field (this test's parser on that build) loads
+  // the row, ignores the field and keeps it on save, so an upgrade back still has the run's schema.
+  it("loads and keeps a run's root row that carries an output schema", async () => {
+    const projectPath = path.join(tempDir, "repo");
+    const taskOutputSchema = { type: "object", properties: { answer: { type: "string" } } };
+    const configFile = path.join(tempDir, "config.json");
+    fs.writeFileSync(
+      configFile,
+      JSON.stringify({
+        projects: [
+          [
+            projectPath,
+            {
+              workspaces: [
+                {
+                  id: "run-ws",
+                  name: "run",
+                  path: path.join(projectPath, "run"),
+                  createdAt: "2026-12-14T00:00:00.000Z",
+                  taskOutputSchema,
+                },
+              ],
+            },
+          ],
+        ],
+      })
+    );
+
+    const loaded = config.loadConfigOrDefault();
+    expect(config.getConfigLoadError()).toBeNull();
+    const row = loaded.projects.get(projectPath)?.workspaces.find((w) => w.id === "run-ws");
+    expect(row?.name).toBe("run");
+    const metadata = (await config.getAllWorkspaceMetadata()).find((m) => m.id === "run-ws");
+    expect(metadata?.name).toBe("run");
+
+    await flushConfigEdits();
+    const persisted = JSON.parse(fs.readFileSync(configFile, "utf-8")) as {
+      projects: Array<[string, { workspaces: Array<Record<string, unknown>> }]>;
+    };
+    const persistedRow = persisted.projects[0]?.[1].workspaces.find((w) => w.id === "run-ws");
+    expect(persistedRow?.taskOutputSchema).toEqual(taskOutputSchema);
+  });
+
   describe("hidden-model preferences", () => {
     const unrelated = "openrouter:openai/gpt-5";
 
@@ -7301,6 +7345,7 @@ describe("Config", () => {
           agentType: "row-agent-type",
           agentId: "row-agent",
           workflowTask: { runId: "row-run", stepId: "row-step" },
+          taskOutputSchema: { type: "object", title: "row" },
           taskStatus: "reported",
           taskPendingGuidance: [{ id: "row-g", message: "row", queueDispatchMode: "turn-end" }],
           taskLaunchError: "row launch error",
@@ -7322,6 +7367,7 @@ describe("Config", () => {
           agentType: "file-agent-type",
           agentId: "file-agent",
           workflowTask: { runId: "file-run", stepId: "file-step" },
+          taskOutputSchema: { type: "object", title: "file" },
           taskStatus: "running",
           taskPendingGuidance: [{ id: "file-g", message: "file", queueDispatchMode: "tool-end" }],
           taskLaunchError: "file launch error",

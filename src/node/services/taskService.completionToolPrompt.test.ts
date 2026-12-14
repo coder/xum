@@ -8,7 +8,9 @@ import * as path from "node:path";
 import type { Config, Workspace as WorkspaceConfigEntry } from "@/node/config";
 import { Err, Ok } from "@/common/types/result";
 import { taskRecoveryPromptDedupeKey } from "@/constants/agentMessaging";
+import type { ErrorEvent } from "@/common/types/stream";
 import type { TaskService } from "@/node/services/taskService";
+import { buildTaskCompletionRecoveryMessage } from "@/node/services/taskStructuredOutput";
 import type { TurnAdmissionToken, WorkspaceHost } from "@/node/services/taskWorkspaceSeam";
 import { makeWorkspaceHostFake } from "@/node/services/taskWorkspaceSeam.testUtils";
 import {
@@ -54,13 +56,12 @@ const CHECKS: Probe[] = ["inactiveOwner", "ownedWork", "streaming", "planLike"];
 
 interface PromptOptions {
   reason?: "startup" | "stream_end" | "error";
-  error?: { error: string; errorType?: string };
+  error?: Pick<ErrorEvent, "error" | "errorType">;
   fence?: { turnAdmission: TurnAdmissionToken; attemptId: string };
   expectedAttemptId: string | null;
 }
 interface Internals {
   promptTaskForRequiredCompletionTool(id: string, options: PromptOptions): Promise<boolean>;
-  buildTaskCompletionRecoveryMessage(kind: string, structured: boolean, o: PromptOptions): string;
   attemptLedger: { admittedSendsByTaskId: Map<string, Set<{ token: TurnAdmissionToken }>> };
 }
 const internals = (taskService: TaskService) => taskService as unknown as Internals;
@@ -373,7 +374,7 @@ describe("TaskService.promptTaskForRequiredCompletionTool before the split", () 
       task(TASK_ID, atLimit),
       task(PLAN_ID, { ...atLimit, agentId: "plan", agentType: "plan" }),
     ]);
-    const prior = { error: "injected model failure", errorType: "empty_output" };
+    const prior = { error: "injected model failure", errorType: "empty_output" } as const;
     const failed: { value: boolean; probes: Probe[] } = {
       value: false,
       probes: [...CHECKS, "fail"],
@@ -442,8 +443,8 @@ describe("TaskService.promptTaskForRequiredCompletionTool before the split", () 
     // The budget is charged before the send.
     expect(sent.chargedAtSend).toBe(1);
     const kind = agentId === "plan" ? "propose_plan" : "final_response";
+    expect(sent.message).toBe(buildTaskCompletionRecoveryMessage(kind, false, options));
     const internal = internals(t.taskService);
-    expect(sent.message).toBe(internal.buildTaskCompletionRecoveryMessage(kind, false, options));
     expect(sent.options).toStrictEqual({
       model: MODEL,
       agentId,
