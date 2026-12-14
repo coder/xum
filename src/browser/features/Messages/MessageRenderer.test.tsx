@@ -765,6 +765,10 @@ describe("MessageRenderer background work wake rows", () => {
 const NUDGE_TEXT_7027 =
   "<notification>\nYou ended your turn, but your TODO list still has pending or in-progress items. First finish the open items that are still in scope and that you can do now. Then update the list with todo_write so it matches what you actually did: mark finished items completed and remove items you dropped. If an item stays open on purpose, for example because it waits for the user, keep it and say why in one sentence.\n</notification>";
 
+// The text #7503 shipped (flat) and #8554 (bash-only), before items recorded waitingOn.
+const nudgeText7503 = (todoWrite: string) =>
+  `<notification>\nYou ended your turn, but your TODO list still has pending or in-progress items. First finish the open items that are still in scope and that you can do now. Do not start an item that you said waits on something. Then update the list with ${todoWrite} so it matches what you actually did: mark finished items completed and remove items you dropped. If an item stays open on purpose, for example because it waits for the user, keep it and say why in one sentence.\n</notification>`;
+
 describe("MessageRenderer TODO nudge rows", () => {
   beforeEach(() => {
     saveDomGlobals();
@@ -833,6 +837,17 @@ describe("MessageRenderer TODO nudge rows", () => {
     expect(joined.container.querySelector("[data-todo-turn-end-nudge]")).toBeNull();
     expect(joined.getByText(/Run the failing tests again/)).toBeDefined();
   });
+
+  test.each(["todo_write", "`xum tool todo_write`"])(
+    "collapses a nudge stored with the #7503 text naming %s as a current nudge",
+    (todoWrite) => {
+      const view = renderNudge(nudgeText7503(todoWrite), true);
+      expect(view.container.querySelector("[data-todo-turn-end-nudge]")).not.toBeNull();
+      expect(
+        view.getByText("Asked the agent to update its TODO list and finish open items")
+      ).toBeDefined();
+    }
+  );
 
   test("collapses a TODO and status page nudge stored with the #7027 TODO text", () => {
     const both = renderNudge(`${NUDGE_TEXT_7027}\n\n${STATUS_PAGE_TURN_END_NUDGE}`, true);

@@ -23,14 +23,15 @@ type Status = "pending" | "in_progress" | "completed";
 interface Item {
   h: string;
   s: Status;
-  /** The item's text says why it stays open (WAIT_REASON). */
+  /** The item says why it stays open: a non-blank waitingOn, or its text (WAIT_REASON). */
   r: boolean;
 }
 
 /**
  * Words with which an agent says an item waits on something ("waits on CI", "until the user
  * answers", "after #123 merges"). Written from this host's nudged lists; a host whose lists were
- * not read checks it.
+ * not read checks it. The app's copy is TODO_WAIT_REASON in src/common/utils/todoList.ts: this
+ * script imports nothing, so it runs on any host over `coder ssh`.
  */
 const WAIT_REASON =
   /\b(wait|waits|waiting|blocked|until|once|on resume|after (the|your|it|ci|codex|merge|#)|needs? (your|the user)|your (go-ahead|choice|answer|approval)|watcher)\b/i;
@@ -107,7 +108,7 @@ function todosOf(input: unknown): Item[] | null {
     items.push({
       h: hash(content),
       s: status,
-      r: WAIT_REASON.test(content),
+      r: (str(todo.waitingOn)?.trim() ?? "") !== "" || WAIT_REASON.test(content),
     });
   }
   return items;
@@ -338,7 +339,7 @@ const RULES: Record<string, Rule> = {
   "R3 dirty and in_progress": (row) =>
     (row.callsAfterLastWrite ?? 0) >= 1 && row.listEnd.some((item) => item.s === "in_progress"),
   "R4 a write changed the list": (row) => row.changingWrites > 0 && hasOpen(row.listEnd),
-  "R8 an open item's text gives no wait reason": (row) =>
+  "R8 an open item gives no wait reason (text or waitingOn)": (row) =>
     row.writes > 0 && row.listEnd.some((item) => item.s !== "completed" && !item.r),
   "R5 dirty, no mid-turn reminder after the last write": (row) =>
     wroteAndOpen(row) && (row.callsAfterLastWrite ?? 0) >= 1 && !row.reminderAfterLastWrite,

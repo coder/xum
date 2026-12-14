@@ -11,6 +11,28 @@ export interface TodoStatusSummary {
   message: string;
 }
 
+/**
+ * Words with which an agent says an open item waits on something ("waits on CI", "until the user
+ * answers", "after #123 merges"), read from real nudged lists. scripts/todo-nudge-audit.ts keeps
+ * its own copy (rule R8) because it imports nothing.
+ */
+const TODO_WAIT_REASON =
+  /\b(wait|waits|waiting|blocked|until|once|on resume|after (the|your|it|ci|codex|merge|#)|needs? (your|the user)|your (go-ahead|choice|answer|approval)|watcher)\b/i;
+
+/** What an item records in waitingOn, trimmed, or null when it records nothing. */
+export function todoItemWaitingOn(todo: Pick<TodoItem, "waitingOn">): string | null {
+  const reason = todo.waitingOn?.trim() ?? "";
+  return reason === "" ? null : reason;
+}
+
+/**
+ * Whether an open item says what it waits on, in waitingOn or in its text. The turn-end nudge
+ * skips a list whose open items all do (decision 2026-12-14, Option C).
+ */
+export function todoItemGivesWaitReason(todo: TodoItem): boolean {
+  return todoItemWaitingOn(todo) !== null || TODO_WAIT_REASON.test(todo.content);
+}
+
 export function renderTodoItemsAsMarkdownList(todos: TodoItem[]): string {
   return todos
     .map((todo) => {

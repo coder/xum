@@ -1,0 +1,1336 @@
+/**
+ * This oracle owns the turn-end TODO nudge's promise: a stream that wrote the TODO list earns the
+ * nudge only while an open item gives no wait reason. It is checked on what `needsTodoTurnEndNudge`
+ * returns for an ending stream and its saved todos.json, and on the user-turn gate before it. It
+ * owns those functions of `todoTurnEndNudge.ts`, with the list read and the wait-reason predicate
+ * they call.
+ *
+ * ```ts
+ * needsTodoTurnEndNudge(a write, [{ "Add tests", pending }]) // → true
+ * needsTodoTurnEndNudge(a write, [{ "Add tests", pending, waitingOn: "CI" }]) // → false
+ * needsTodoTurnEndNudge(a write, [{ "Merge the PR (waits on CI)", pending }]) // → false
+ * needsTodoTurnEndNudge(a refused todo_write, [{ "Add tests", pending }]) // → false
+ * needsTodoTurnEndNudge(a bash-only reply that ran no bash call) // → false, side log not read
+ * streamStartedByUserMessage({ automatic: true, synthetic: true }) // → false: a machine wake
+ * ```
+ *
+ * Why does an open "Fix the await in fetchUser" still earn the nudge when "Wait for the deploy to
+ * finish" does not? The text gives a wait reason only when it says what the item waits on: a word
+ * that merely contains "wait" names work, and so do "blockedBy" and "Stop the watchers".
+ *
+ * Three parts make the behavior. The write: a todo_write of the ending stream whose result reports
+ * success, as a part of the message, as a call nested in code_execution, or, in a bash-only turn,
+ * as a `xum tool` call that one of this message's bash calls made. The side log holds every turn's
+ * bridged calls, so a bash call of an earlier message with the same id is not this stream's. The
+ * saved list: the entries of todos.json that are todo items (an object with string content and a
+ * known status); any other entry is skipped, and a missing, unparsable or non-list file is no list
+ * (AGENTS.md: invalid persisted state is filtered at load). The wait reason: an open item gives one
+ * when its `waitingOn` is a non-blank string, or when its text says what it waits on. Absent, null,
+ * blank or non-string `waitingOn` records no reason.
+ *
+ * "The nudge rule": for every ending stream and saved list, the nudge is owed exactly when the
+ * stream made a write and the list has an open item that gives no wait reason. "A recorded reason
+ * never nudges": for every list, dropping the open items whose `waitingOn` is non-blank leaves the
+ * answer unchanged. "Wait wording": after a write, a list whose open items' text says what they
+ * wait on gets no nudge, and an open item whose text names only work and records no reason gets
+ * one. "An unsuccessful write is no write": dropping the stream's refused, failed and interrupted
+ * todo_write calls leaves the answer unchanged. "The side log is read only for a bash call": a
+ * bash-only stream's check reads the side log at most once, and not at all when the stream ran no
+ * bash call. "The user-turn gate": only a manual, non-synthetic send starts a user turn, an
+ * automatic resume that is not a retry is a machine wake, and a retry or a manual resume keeps the
+ * turn's origin (#7503). A broken law shows as a nudge that only makes the agent restate a wait, or
+ * a stale list nobody is asked to update.
+ *
+ * The model reads labels, never the text: each fixture phrasing is labeled as waiting or as work,
+ * each `waitingOn` value as a recorded reason or not, each entry shape as an item or not, each file
+ * as a list or not. Histories draw flat or bash-only streams of up to four calls (a write, another
+ * tool, a plain bash call or attach_file; succeeded, refused, failed or interrupted; a call may
+ * share the previous code_execution or bash call), side-log records of an earlier message whose
+ * bash ids collide with this stream's, and a file of up to five entries. The driver writes the
+ * file's bytes to a memory SessionFiles, passes a side-log reader only in a bash-only turn (as
+ * AgentSession does), and records the answer for the stream, the reader's calls, and the answers
+ * for the variants the relations compare.
+ *
+ * Limits. The wording rule is judged on the fixture's phrasings, not on every English sentence. A
+ * flat turn's bash calls are not read for bridged calls: AgentSession passes the side log only in a
+ * bash-only turn. The prompt text and "at most once per user turn" are AgentSession's.
+ */
+
+import * as path from "node:path";
+import fc from "fast-check";
+import {
+  differs,
+  oracleProperty,
+  pass,
+  violation,
+  type GeneratedHistories,
+  type Observation,
+  type Verdict,
+} from "@tanstack/oracles";
+import type { NestedToolCall } from "@/common/orpc/schemas/message";
+import type { BridgeCallRecord, CompletedMessagePart } from "@/common/types/stream";
+import { bridgeCallsByBashCall } from "@/common/utils/tools/bridgeCalls";
+import {
+  needsTodoTurnEndNudge,
+  resumedStreamStartedByUserMessage,
+  streamStartedByUserMessage,
+} from "@/node/services/agentNotifications/todoTurnEndNudge";
+import { buildSessionFiles } from "@/node/services/sessionFiles/buildSessionFiles.testHarness";
+import { SessionFilesMemory } from "@/node/services/sessionFiles/memorySessionFiles.testHarness";
+
+const DECISION =
+  "Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-14 (Option C): do not nudge when every open item gives a wait reason, in its text or in the todo field waitingOn; blank or absent waitingOn records no reason";
+const BACKTEST =
+  "scripts/todo-nudge-audit.ts rule R8: on a held-out host it dropped 16 of 88 nudges and lost no nudge that closed an item";
+const GATES =
+  'todoTurnEndNudge.ts: the nudge needs "a todo_write call succeeded" in the ending stream, directly, nested in code_execution, or bridged through `xum tool` in a bash-only turn';
+const USER_TURNS =
+  "#7503 (send the turn-end TODO nudge only after user turns): only a message the user sent starts a user turn; machine wakes, goal continuations and compaction requests do not";
+
+// ---------------------------------------------------------------------------------------------
+// Fixtures: the phrasings and values the model labels.
+// ---------------------------------------------------------------------------------------------
+
+/** Open-item texts that say what the item waits on, as agents write them in nudged lists. */
+const WAIT_TEXTS = [
+  "Merge the PR (waits on CI)",
+  "Implement the chosen design, waiting for your choice of Option A",
+  "Release 1.4: blocked until #123 merges",
+  "Land the stack after Codex approves",
+  "Wait for the deploy to finish, then verify",
+  "Rebase once main is green",
+  "Rerun the benchmark on resume",
+  "Close the issue after #123 lands",
+  "Clean up the worktree after it lands",
+  "Push the fix after your review",
+  "Publish the advisory: needs your go-ahead",
+  "Rename the flag per your answer",
+  "Report CI when the watcher fires",
+  "Ship after the merge queue clears",
+  "Pick the color scheme (needs the user)",
+] as const;
+
+/** Open-item texts that name work and no wait, some with a wait word inside a longer word. */
+const WORK_TEXTS = [
+  "Add tests",
+  "Report the result",
+  "Fix the lint errors",
+  "Update the docs",
+  "Fix the await in fetchUser",
+  "Drop the unused blockedBy field",
+  "Stop the watchers",
+  "Commit the change",
+] as const;
+
+/** A `waitingOn` value as todos.json holds it, and whether it records a reason. */
+interface WaitingOnValue {
+  /** Absent: the entry has no `waitingOn` key, as every file an older build wrote. */
+  value: { absent: true } | { written: unknown };
+  recorded: boolean;
+}
+const WAITING_ON: readonly WaitingOnValue[] = [
+  { value: { absent: true }, recorded: false },
+  { value: { absent: true }, recorded: false },
+  { value: { written: null }, recorded: false },
+  { value: { written: "" }, recorded: false },
+  { value: { written: "   " }, recorded: false },
+  { value: { written: "CI" }, recorded: true },
+  { value: { written: "your choice of Option A" }, recorded: true },
+  { value: { written: " the merge queue " }, recorded: true },
+  { value: { written: 42 }, recorded: false },
+  { value: { written: { reason: "CI" } }, recorded: false },
+  { value: { written: true }, recorded: false },
+];
+
+/** Entries of todos.json that are not todo items: a hand edit, a partial write, another build. */
+const MALFORMED_ENTRIES: readonly unknown[] = [
+  null,
+  "Add tests",
+  { content: 5, status: "pending" },
+  { content: "Add tests", status: "done" },
+  { content: "Add tests" },
+  { status: "pending", waitingOn: "CI" },
+  ["Add tests", "pending"],
+];
+
+const STATUSES = ["pending", "in_progress", "completed"] as const;
+type Status = (typeof STATUSES)[number];
+
+// ---------------------------------------------------------------------------------------------
+// Histories.
+// ---------------------------------------------------------------------------------------------
+
+const OUTCOMES = ["succeeded", "refused", "failed", "interrupted"] as const;
+type Outcome = (typeof OUTCOMES)[number];
+/**
+ * todo_write; another tool (bridged in a bash-only turn); a bash call that runs no `xum tool`
+ * (another nested tool in code_execution); an attach_file part, which a bash-only turn has too.
+ */
+const TOOLS = ["todo_write", "other", "plain", "attach"] as const;
+type Tool = (typeof TOOLS)[number];
+
+interface CallHistory {
+  tool: number;
+  outcome: number;
+  /** Flat turns: inside a code_execution call rather than a part of its own. */
+  nested: boolean;
+  /** Shares the previous call's code_execution or bash call, when it has one. */
+  joins: boolean;
+}
+
+interface EntryHistory {
+  /** 0 to 5: a todo item; more: MALFORMED_ENTRIES[shape - 6]. */
+  shape: number;
+  status: number;
+  /** The item's text says what it waits on (WAIT_TEXTS), else it names work (WORK_TEXTS). */
+  waits: boolean;
+  text: number;
+  waitingOn: number;
+}
+
+interface NudgeHistory {
+  bashOnly: boolean;
+  calls: CallHistory[];
+  /** Bash ids of an earlier message's successful bridged todo_writes in the side log. */
+  earlier: number[];
+  /** 0 to 2: a list; 3: no file; 4: a truncated write; 5: an object around the list. */
+  file: number;
+  entries: EntryHistory[];
+}
+
+const ITEM_SHAPES = 6;
+const MAX_CALLS = 4;
+const MAX_ENTRIES = 5;
+const FILE_KINDS = ["list", "list", "list", "missing", "truncated", "wrapped"] as const;
+
+const callArb: fc.Arbitrary<CallHistory> = fc.record({
+  tool: fc.nat({ max: TOOLS.length - 1 }),
+  outcome: fc.nat({ max: OUTCOMES.length - 1 }),
+  nested: fc.boolean(),
+  joins: fc.boolean(),
+});
+const entryArb: fc.Arbitrary<EntryHistory> = fc.record({
+  shape: fc.nat({ max: ITEM_SHAPES + MALFORMED_ENTRIES.length - 1 }),
+  status: fc.nat({ max: STATUSES.length - 1 }),
+  waits: fc.boolean(),
+  text: fc.nat({ max: WAIT_TEXTS.length - 1 }),
+  waitingOn: fc.nat({ max: WAITING_ON.length - 1 }),
+});
+const historyArb: fc.Arbitrary<NudgeHistory> = fc.record({
+  bashOnly: fc.boolean(),
+  calls: fc.array(callArb, { maxLength: MAX_CALLS }),
+  earlier: fc.array(fc.nat({ max: 2 }), { maxLength: 2 }),
+  file: fc.nat({ max: FILE_KINDS.length - 1 }),
+  entries: fc.array(entryArb, { maxLength: MAX_ENTRIES }),
+});
+
+// ---------------------------------------------------------------------------------------------
+// The plan: the stream's calls and the saved file, with the labels the model reads.
+// ---------------------------------------------------------------------------------------------
+
+/** Where a call ran: its own part, nested in code_execution, or bridged from a bash call. */
+type Carrier = "direct" | "nested" | "bridged";
+
+interface PlannedCall {
+  tool: Tool;
+  outcome: Outcome;
+  carrier: Carrier;
+  joins: boolean;
+}
+
+type PlannedEntry =
+  | {
+      kind: "item";
+      status: Status;
+      content: string;
+      textWaits: boolean;
+      waitingOn: WaitingOnValue;
+    }
+  | { kind: "malformed"; value: unknown };
+
+interface NudgePlan {
+  bashOnly: boolean;
+  calls: PlannedCall[];
+  earlier: number[];
+  file: (typeof FILE_KINDS)[number];
+  entries: PlannedEntry[];
+}
+
+/**
+ * The legal streams: a bash-only turn has bash and attach_file, so each of its other calls runs
+ * through `xum tool` in a bash call (or is a plain bash call); a flat turn's calls are parts or
+ * nested in code_execution, and its side log is never read, so earlier records do not matter
+ * there.
+ */
+function resolve(history: NudgeHistory): NudgePlan {
+  return {
+    bashOnly: history.bashOnly,
+    calls: history.calls.map((call) => ({
+      tool: TOOLS[call.tool],
+      outcome: OUTCOMES[call.outcome],
+      carrier:
+        TOOLS[call.tool] === "attach"
+          ? "direct"
+          : history.bashOnly
+            ? "bridged"
+            : call.nested
+              ? "nested"
+              : "direct",
+      joins: call.joins,
+    })),
+    earlier: history.earlier,
+    file: FILE_KINDS[history.file],
+    entries: history.entries.map((entry): PlannedEntry => {
+      if (entry.shape >= ITEM_SHAPES) {
+        return { kind: "malformed", value: MALFORMED_ENTRIES[entry.shape - ITEM_SHAPES] };
+      }
+      const texts: readonly string[] = entry.waits ? WAIT_TEXTS : WORK_TEXTS;
+      return {
+        kind: "item",
+        status: STATUSES[entry.status],
+        content: texts[entry.text % texts.length],
+        textWaits: entry.waits,
+        waitingOn: WAITING_ON[entry.waitingOn],
+      };
+    }),
+  };
+}
+
+// ---------------------------------------------------------------------------------------------
+// The model.
+// ---------------------------------------------------------------------------------------------
+
+type OpenItem = Extract<PlannedEntry, { kind: "item" }>;
+
+/** The saved list's items: only a file that holds a list has any (AGENTS.md self-healing). */
+function savedItems(plan: NudgePlan): OpenItem[] {
+  if (plan.file !== "list") return [];
+  return plan.entries.flatMap((entry) => (entry.kind === "item" ? [entry] : []));
+}
+
+const isOpen = (item: OpenItem) => item.status !== "completed";
+/** Option C: an open item gives a wait reason in waitingOn or in its text. */
+const givesWaitReason = (item: OpenItem) => item.waitingOn.recorded || item.textWaits;
+/** A write: the stream's own todo_write whose result reports success, whatever carried it. */
+const wrote = (plan: NudgePlan) =>
+  plan.calls.some((call) => call.tool === "todo_write" && call.outcome === "succeeded");
+
+/** A bash-only stream that ran a bash call: every call but attach_file runs in one. */
+const ranBash = (plan: NudgePlan) =>
+  plan.bashOnly && plan.calls.some((call) => call.carrier === "bridged");
+
+interface Expected {
+  wrote: boolean;
+  nudge: boolean;
+  /** The most side-log reads the stream allows: none without a bash call, else one. */
+  maxSideLogReads: number;
+}
+
+function model(plan: NudgePlan): Expected {
+  const unexplained = savedItems(plan).some((item) => isOpen(item) && !givesWaitReason(item));
+  return {
+    wrote: wrote(plan),
+    nudge: wrote(plan) && unexplained,
+    maxSideLogReads: ranBash(plan) ? 1 : 0,
+  };
+}
+
+// ---------------------------------------------------------------------------------------------
+// The variants the relations compare: the same stream or list with one kind of entry removed.
+// ---------------------------------------------------------------------------------------------
+
+/** The plan with the open items that record a reason in waitingOn dropped. */
+const withoutRecordedReasons = (plan: NudgePlan): NudgePlan => ({
+  ...plan,
+  entries: plan.entries.filter(
+    (entry) => entry.kind !== "item" || !(isOpen(entry) && entry.waitingOn.recorded)
+  ),
+});
+
+/** The plan with the stream's refused, failed and interrupted todo_write calls dropped. */
+const withoutUnsuccessfulWrites = (plan: NudgePlan): NudgePlan => ({
+  ...plan,
+  calls: plan.calls.filter((call) => call.tool !== "todo_write" || call.outcome === "succeeded"),
+});
+
+// ---------------------------------------------------------------------------------------------
+// Reach.
+// ---------------------------------------------------------------------------------------------
+
+const STATES = [
+  "no todo_write",
+  "a direct write",
+  "a nested write",
+  "a bridged write",
+  "two calls share one container",
+  "only unsuccessful writes",
+  "an earlier message's bridged write",
+  "an open item without a reason",
+  "every open item gives a reason",
+  "a recorded reason alone",
+  "wait wording alone",
+  "a blank or non-string waitingOn",
+  "only completed items",
+  "a malformed entry",
+  "no saved list",
+  "a bash-only stream without a bash call",
+] as const;
+type NudgeState = (typeof STATES)[number];
+
+function reached(plan: NudgePlan): NudgeState[] {
+  const items = savedItems(plan);
+  const open = items.filter(isOpen);
+  const writes = plan.calls.filter((call) => call.tool === "todo_write");
+  const succeeded = writes.filter((call) => call.outcome === "succeeded");
+  const states: NudgeState[] = [];
+  if (writes.length === 0) states.push("no todo_write");
+  for (const carrier of ["direct", "nested", "bridged"] as const) {
+    if (succeeded.some((call) => call.carrier === carrier)) states.push(`a ${carrier} write`);
+  }
+  // stream() joins a call to the previous call's code_execution or bash call of the same carrier.
+  const shares = (planned: PlannedCall, index: number) =>
+    index > 0 &&
+    planned.joins &&
+    planned.carrier !== "direct" &&
+    plan.calls[index - 1].carrier === planned.carrier;
+  if (plan.calls.some(shares)) states.push("two calls share one container");
+  if (writes.length > 0 && succeeded.length === 0) states.push("only unsuccessful writes");
+  if (plan.bashOnly && plan.earlier.length > 0) states.push("an earlier message's bridged write");
+  if (open.some((item) => !givesWaitReason(item))) states.push("an open item without a reason");
+  if (open.length > 0 && open.every(givesWaitReason)) states.push("every open item gives a reason");
+  if (open.some((item) => item.waitingOn.recorded && !item.textWaits))
+    states.push("a recorded reason alone");
+  if (open.some((item) => item.textWaits && !item.waitingOn.recorded))
+    states.push("wait wording alone");
+  if (open.some((item) => !item.waitingOn.recorded && "written" in item.waitingOn.value))
+    states.push("a blank or non-string waitingOn");
+  if (items.length > 0 && open.length === 0) states.push("only completed items");
+  if (plan.file === "list" && plan.entries.some((entry) => entry.kind === "malformed"))
+    states.push("a malformed entry");
+  if (plan.file !== "list") states.push("no saved list");
+  if (plan.bashOnly && !ranBash(plan)) states.push("a bash-only stream without a bash call");
+  return states;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Constructed histories. Each puts its own calls and entries first; the base fills the rest.
+// ---------------------------------------------------------------------------------------------
+
+const call = (tool: Tool, outcome: Outcome, nested = false, joins = false): CallHistory => ({
+  tool: TOOLS.indexOf(tool),
+  outcome: OUTCOMES.indexOf(outcome),
+  nested,
+  joins,
+});
+const item = (status: Status, waits: boolean, waitingOn: number, text = 0): EntryHistory => ({
+  shape: 0,
+  status: STATUSES.indexOf(status),
+  waits,
+  text,
+  waitingOn,
+});
+const NO_REASON = 0;
+const BLANK = 4;
+const RECORDED = 5;
+const NON_STRING = 8;
+const LIST = 0;
+
+const first = <T>(fixed: readonly T[], base: readonly T[], max: number): T[] =>
+  [...fixed, ...base].slice(0, max);
+/** The base's other calls, none of them a successful write (so the fixed calls decide). */
+const noWrites = (base: NudgeHistory) =>
+  base.calls.filter((entry) => !(entry.tool === 0 && entry.outcome === 0));
+/** The base's entries that give a reason or are not open items, so the fixed entries decide. */
+const explained = (base: NudgeHistory) =>
+  base.entries.filter(
+    (entry) =>
+      entry.shape >= ITEM_SHAPES ||
+      entry.status === 2 ||
+      entry.waits ||
+      WAITING_ON[entry.waitingOn].recorded
+  );
+
+const CONSTRUCTED: readonly {
+  name: string;
+  enters: readonly NudgeState[];
+  build: (base: NudgeHistory) => NudgeHistory;
+}[] = [
+  {
+    name: "a direct write leaves work open",
+    enters: ["a direct write", "an open item without a reason"],
+    build: (base) => ({
+      ...base,
+      bashOnly: false,
+      calls: first([call("todo_write", "succeeded")], base.calls, MAX_CALLS),
+      file: LIST,
+      entries: first([item("in_progress", false, NO_REASON)], base.entries, MAX_ENTRIES),
+    }),
+  },
+  {
+    name: "a nested write beside another nested call",
+    enters: ["a nested write", "two calls share one container", "an open item without a reason"],
+    build: (base) => ({
+      ...base,
+      bashOnly: false,
+      calls: first(
+        [call("other", "succeeded", true), call("todo_write", "succeeded", true, true)],
+        base.calls,
+        MAX_CALLS
+      ),
+      file: LIST,
+      entries: first([item("pending", false, NO_REASON, 1)], base.entries, MAX_ENTRIES),
+    }),
+  },
+  {
+    name: "a bridged write after a plain bash call",
+    enters: ["a bridged write", "two calls share one container", "an open item without a reason"],
+    build: (base) => ({
+      ...base,
+      bashOnly: true,
+      calls: first(
+        [call("plain", "succeeded"), call("todo_write", "succeeded", false, true)],
+        base.calls,
+        MAX_CALLS
+      ),
+      file: LIST,
+      entries: first([item("pending", false, NO_REASON, 2)], base.entries, MAX_ENTRIES),
+    }),
+  },
+  {
+    // The side log's successful todo_write of an earlier message, on a bash id this stream uses.
+    name: "an earlier message's write on a shared bash id",
+    enters: [
+      "an earlier message's bridged write",
+      "no todo_write",
+      "an open item without a reason",
+    ],
+    build: (base) => ({
+      ...base,
+      bashOnly: true,
+      calls: [call("plain", "succeeded"), call("other", "succeeded")],
+      earlier: [0, 1],
+      file: LIST,
+      entries: first([item("pending", false, NO_REASON)], base.entries, MAX_ENTRIES),
+    }),
+  },
+  {
+    // A reply that attached a screenshot and ran no bash call: no `xum tool` call can be its.
+    name: "a bash-only reply without a bash call",
+    enters: [
+      "a bash-only stream without a bash call",
+      "no todo_write",
+      "an earlier message's bridged write",
+      "an open item without a reason",
+    ],
+    build: (base) => ({
+      ...base,
+      bashOnly: true,
+      calls: [call("attach", "succeeded"), call("attach", "failed")],
+      earlier: [0],
+      file: LIST,
+      entries: first([item("pending", false, NO_REASON)], base.entries, MAX_ENTRIES),
+    }),
+  },
+  {
+    name: "every open item gives a reason",
+    enters: [
+      "a direct write",
+      "every open item gives a reason",
+      "a recorded reason alone",
+      "wait wording alone",
+    ],
+    build: (base) => ({
+      ...base,
+      bashOnly: false,
+      calls: first([call("todo_write", "succeeded")], base.calls, MAX_CALLS),
+      file: LIST,
+      entries: first(
+        [item("in_progress", false, RECORDED, 3), item("pending", true, NO_REASON, 0)],
+        explained(base),
+        MAX_ENTRIES
+      ),
+    }),
+  },
+  {
+    name: "a recorded reason is the only one",
+    enters: ["a bridged write", "a recorded reason alone", "every open item gives a reason"],
+    build: (base) => ({
+      ...base,
+      bashOnly: true,
+      calls: first([call("todo_write", "succeeded")], base.calls, MAX_CALLS),
+      file: LIST,
+      entries: first([item("pending", false, RECORDED + 1)], explained(base), MAX_ENTRIES),
+    }),
+  },
+  {
+    name: "wait wording is the only reason",
+    enters: ["a direct write", "wait wording alone", "every open item gives a reason"],
+    build: (base) => ({
+      ...base,
+      bashOnly: false,
+      calls: first([call("todo_write", "succeeded")], base.calls, MAX_CALLS),
+      file: LIST,
+      entries: first([item("pending", true, BLANK, 2)], explained(base), MAX_ENTRIES),
+    }),
+  },
+  {
+    name: "a blank waitingOn records no reason",
+    enters: ["a nested write", "a blank or non-string waitingOn", "an open item without a reason"],
+    build: (base) => ({
+      ...base,
+      bashOnly: false,
+      calls: first([call("todo_write", "succeeded", true)], base.calls, MAX_CALLS),
+      file: LIST,
+      entries: first([item("pending", false, BLANK, 4)], explained(base), MAX_ENTRIES),
+    }),
+  },
+  {
+    name: "a non-string waitingOn records no reason",
+    enters: ["a direct write", "a blank or non-string waitingOn", "an open item without a reason"],
+    build: (base) => ({
+      ...base,
+      bashOnly: false,
+      calls: first([call("todo_write", "succeeded")], base.calls, MAX_CALLS),
+      file: LIST,
+      entries: first([item("in_progress", false, NON_STRING, 5)], explained(base), MAX_ENTRIES),
+    }),
+  },
+  {
+    name: "only unsuccessful writes",
+    enters: ["only unsuccessful writes", "an open item without a reason"],
+    build: (base) => ({
+      ...base,
+      calls: first(
+        [
+          call("todo_write", "refused"),
+          call("todo_write", "failed"),
+          call("todo_write", "interrupted"),
+        ],
+        noWrites(base),
+        MAX_CALLS
+      ),
+      file: LIST,
+      entries: first([item("pending", false, NO_REASON)], base.entries, MAX_ENTRIES),
+    }),
+  },
+  {
+    name: "a stream with no todo_write",
+    enters: ["no todo_write", "an open item without a reason"],
+    build: (base) => ({
+      ...base,
+      calls: base.calls.filter((entry) => entry.tool !== 0),
+      file: LIST,
+      entries: first([item("pending", false, NO_REASON)], base.entries, MAX_ENTRIES),
+    }),
+  },
+  {
+    name: "a list with only completed items",
+    enters: ["a direct write", "only completed items"],
+    build: (base) => ({
+      ...base,
+      bashOnly: false,
+      calls: first([call("todo_write", "succeeded")], base.calls, MAX_CALLS),
+      file: LIST,
+      entries: [item("completed", false, NO_REASON), item("completed", true, RECORDED)],
+    }),
+  },
+  {
+    name: "malformed entries around an open item",
+    enters: ["a malformed entry", "an open item without a reason"],
+    build: (base) => ({
+      ...base,
+      bashOnly: false,
+      calls: first([call("todo_write", "succeeded")], base.calls, MAX_CALLS),
+      file: LIST,
+      entries: [
+        { ...item("pending", false, NO_REASON), shape: ITEM_SHAPES + 3 },
+        { ...item("pending", false, NO_REASON), shape: ITEM_SHAPES + 5 },
+        item("pending", false, NO_REASON, 6),
+      ],
+    }),
+  },
+  {
+    name: "malformed entries only",
+    enters: ["a malformed entry"],
+    build: (base) => ({
+      ...base,
+      bashOnly: false,
+      calls: first([call("todo_write", "succeeded")], base.calls, MAX_CALLS),
+      file: LIST,
+      entries: MALFORMED_ENTRIES.map((_, index) => ({
+        ...item("pending", false, NO_REASON),
+        shape: ITEM_SHAPES + index,
+      })).slice(0, MAX_ENTRIES),
+    }),
+  },
+  ...([3, 4, 5] as const).map((file) => ({
+    name: `no saved list (${FILE_KINDS[file]})`,
+    enters: ["no saved list"] as const,
+    build: (base: NudgeHistory): NudgeHistory => ({
+      ...base,
+      calls: first([call("todo_write", "succeeded")], base.calls, MAX_CALLS),
+      file,
+      entries: first([item("pending", false, NO_REASON)], base.entries, MAX_ENTRIES),
+    }),
+  })),
+];
+
+function nudgeHistories(): GeneratedHistories<NudgeHistory> {
+  return {
+    arbitrary: historyArb,
+    runs: 100,
+    fixedSeeds: [1],
+    states: STATES,
+    constructed: CONSTRUCTED,
+  };
+}
+
+// ---------------------------------------------------------------------------------------------
+// The driver: the file's bytes in a memory SessionFiles, the stream's parts, and the side log.
+// ---------------------------------------------------------------------------------------------
+
+const MESSAGE_ID = "msg-ending";
+const EARLIER_MESSAGE_ID = "msg-earlier";
+const SUCCESS = { success: true, count: 2 };
+const REFUSAL = { success: false, error: "todo_write is disabled for this agent" };
+const FAILURE = "Invalid todo order at index 1: completed tasks must appear before pending tasks";
+
+const toolName = (tool: Tool, carrier: Carrier): string =>
+  tool === "todo_write"
+    ? "todo_write"
+    : tool === "attach"
+      ? "attach_file"
+      : carrier === "bridged"
+        ? "agent_skill_read"
+        : carrier === "direct" && tool === "plain"
+          ? "bash"
+          : "file_read";
+
+/** A call's state and output as a part or a nested call records it (bridged: see records). */
+function result(outcome: Outcome): {
+  state: NestedToolCall["state"];
+  output?: unknown;
+  failed?: boolean;
+} {
+  switch (outcome) {
+    case "succeeded":
+      return { state: "output-available", output: SUCCESS };
+    case "refused":
+      return { state: "output-available", output: REFUSAL };
+    case "failed":
+      return {
+        state: "output-available",
+        output: { success: false, error: FAILURE },
+        failed: true,
+      };
+    case "interrupted":
+      return { state: "input-available" };
+  }
+}
+
+/** A bridged call's side-log result: the CLI's exit signal and what the tool returned. */
+function bridgedResult(outcome: Outcome): BridgeCallRecord["result"] {
+  switch (outcome) {
+    case "succeeded":
+      return { output: SUCCESS, ui_only: null, ok: true, ts: 2 };
+    case "refused":
+      return { output: REFUSAL, ui_only: null, ok: false, ts: 2 };
+    case "failed":
+      return { output: { error: FAILURE }, ui_only: null, ok: false, ts: 2 };
+    case "interrupted":
+      return null;
+  }
+}
+
+const TODO_INPUT = { todos: [{ content: "Add tests", status: "pending" }] };
+
+interface Stream {
+  parts: CompletedMessagePart[];
+  records: BridgeCallRecord[];
+}
+
+function record(
+  messageId: string,
+  bashId: string,
+  callId: string,
+  name: string,
+  outcome: Outcome
+): BridgeCallRecord {
+  return {
+    callId,
+    messageId,
+    parentToolCallId: bashId,
+    toolName: name,
+    input: TODO_INPUT,
+    ts: 1,
+    processId: null,
+    work: null,
+    result: bridgedResult(outcome),
+  };
+}
+
+/** The ending message's parts and the side log's records, built fresh from the plan. */
+function stream(plan: NudgePlan): Stream {
+  const parts: CompletedMessagePart[] = [];
+  const records: BridgeCallRecord[] = plan.earlier.map((bash, index) =>
+    record(
+      EARLIER_MESSAGE_ID,
+      `bash-${bash}`,
+      `xumtool-earlier-${index}`,
+      "todo_write",
+      "succeeded"
+    )
+  );
+  let bashCalls = 0;
+  let container: { carrier: Carrier; part: CompletedMessagePart } | undefined;
+  plan.calls.forEach((planned, index) => {
+    const name = toolName(planned.tool, planned.carrier);
+    const joined =
+      planned.joins && container?.carrier === planned.carrier ? container.part : undefined;
+    if (planned.carrier === "direct") {
+      const outcome = planned.tool === "plain" ? "succeeded" : planned.outcome;
+      const shown = result(outcome);
+      parts.push({
+        type: "dynamic-tool",
+        toolCallId: `call-${index}`,
+        toolName: name,
+        input: name === "bash" ? { command: "make test", description: "test" } : TODO_INPUT,
+        ...(shown.state === "output-available"
+          ? {
+              state: "output-available",
+              output: name === "bash" ? { success: true, output: "", exitCode: 0 } : shown.output,
+              ...(shown.failed === true ? { errorText: FAILURE } : {}),
+            }
+          : { state: "input-available" }),
+      } as CompletedMessagePart);
+      container = undefined;
+      return;
+    }
+    if (planned.carrier === "nested") {
+      const nestedCall: NestedToolCall = {
+        toolCallId: `nested-${index}`,
+        toolName: name,
+        input: TODO_INPUT,
+        ...result(planned.outcome),
+      };
+      if (joined?.type === "dynamic-tool") {
+        (joined.nestedCalls ??= []).push(nestedCall);
+        return;
+      }
+      const part: CompletedMessagePart = {
+        type: "dynamic-tool",
+        toolCallId: `code-${index}`,
+        toolName: "code_execution",
+        input: { code: "" },
+        state: "output-available",
+        output: { success: true },
+        nestedCalls: [nestedCall],
+      };
+      parts.push(part);
+      container = { carrier: "nested", part };
+      return;
+    }
+    let bash = joined;
+    if (bash === undefined) {
+      bash = {
+        type: "dynamic-tool",
+        toolCallId: `bash-${bashCalls++}`,
+        toolName: "bash",
+        input: { command: "xum tool todo_write --json @todos.json", description: "todos" },
+        state: "output-available",
+        output: { success: true, output: "", exitCode: 0 },
+      };
+      parts.push(bash);
+      container = { carrier: "bridged", part: bash };
+    }
+    if (planned.tool !== "plain" && bash.type === "dynamic-tool") {
+      records.push(record(MESSAGE_ID, bash.toolCallId, `xumtool-${index}`, name, planned.outcome));
+    }
+  });
+  parts.push({ type: "text", text: "Done." });
+  return { parts, records };
+}
+
+/** The bytes todos.json holds for the plan's file, or null for no file. */
+function fileText(plan: NudgePlan): string | null {
+  const values = plan.entries.map((entry) => {
+    if (entry.kind === "malformed") return entry.value;
+    const waitingOn = entry.waitingOn.value;
+    return {
+      content: entry.content,
+      status: entry.status,
+      ...("written" in waitingOn ? { waitingOn: waitingOn.written } : {}),
+    };
+  });
+  switch (plan.file) {
+    case "list":
+      return JSON.stringify(values, null, 2);
+    case "missing":
+      return null;
+    case "truncated":
+      return JSON.stringify(values).slice(0, -1);
+    case "wrapped":
+      return JSON.stringify({ todos: values });
+  }
+}
+
+type Answer = { returned: boolean } | { threw: string };
+
+const SESSIONS_DIR = "/sessions";
+
+/**
+ * needsTodoTurnEndNudge for one plan, in its own session directory of `files`. `reads` counts the
+ * calls of the side-log reader.
+ */
+async function answer(
+  plan: NudgePlan,
+  files: ReturnType<typeof buildSessionFiles>,
+  name: string,
+  reads = { count: 0 }
+): Promise<Answer> {
+  const sessionDir = path.join(SESSIONS_DIR, name);
+  try {
+    await files.promises.mkdir(sessionDir, { recursive: true });
+    const text = fileText(plan);
+    // todos.json is the file name todo_write saves and every build reads (persisted state).
+    if (text !== null) await files.promises.writeFile(path.join(sessionDir, "todos.json"), text);
+    const built = stream(plan);
+    const returned = await needsTodoTurnEndNudge({
+      sessionDir,
+      messageId: MESSAGE_ID,
+      parts: built.parts,
+      files,
+      // AgentSession passes the side log only in a bash-only turn.
+      ...(plan.bashOnly
+        ? {
+            readBridgedCalls: () => {
+              reads.count += 1;
+              return Promise.resolve(bridgeCallsByBashCall(built.records));
+            },
+          }
+        : {}),
+    });
+    return { returned };
+  } catch (error) {
+    return { threw: error instanceof Error ? `${error.name}: ${error.message}` : String(error) };
+  }
+}
+
+const CHECKPOINTS = {
+  nudge: "nudge",
+  withoutRecordedReasons: "nudge without recorded reasons",
+  withoutUnsuccessfulWrites: "nudge without unsuccessful writes",
+  sideLogReads: "side log reads",
+} as const;
+
+async function drive(
+  plan: NudgePlan,
+  observe: (checkpoint: string, value: unknown) => void
+): Promise<void> {
+  const files = buildSessionFiles(SessionFilesMemory);
+  const reads = { count: 0 };
+  observe(CHECKPOINTS.nudge, await answer(plan, files, "stream", reads));
+  observe(CHECKPOINTS.sideLogReads, reads.count);
+  observe(
+    CHECKPOINTS.withoutRecordedReasons,
+    await answer(withoutRecordedReasons(plan), files, "without-recorded-reasons")
+  );
+  observe(
+    CHECKPOINTS.withoutUnsuccessfulWrites,
+    await answer(withoutUnsuccessfulWrites(plan), files, "without-unsuccessful-writes")
+  );
+}
+
+function observed(
+  observations: readonly Observation[],
+  checkpoint: string,
+  law: string
+): { value: boolean } | { failed: Verdict } {
+  const outcome = observations.find((entry) => entry.checkpoint === checkpoint)?.value as
+    | Answer
+    | undefined;
+  if (outcome === undefined)
+    return { failed: violation(checkpoint, `the driver recorded no ${checkpoint}`, law) };
+  if ("threw" in outcome)
+    return { failed: violation(checkpoint, `production threw ${outcome.threw}`, law) };
+  return { value: outcome.returned };
+}
+
+/** The trace with `checkpoint`'s answer replaced. */
+const answering =
+  (checkpoint: string, value: (plan: NudgePlan) => boolean) =>
+  (trace: readonly Observation[], plan: NudgePlan): Observation[] =>
+    trace.map((entry) =>
+      entry.checkpoint === checkpoint ? { checkpoint, value: { returned: value(plan) } } : entry
+    );
+
+// ---------------------------------------------------------------------------------------------
+// "the nudge rule"
+// ---------------------------------------------------------------------------------------------
+
+oracleProperty({
+  id: "todo-turn-end-nudge-rule",
+  owns: [
+    "src/node/services/agentNotifications/todoTurnEndNudge.ts#needsTodoTurnEndNudge",
+    "src/node/services/todos/todoStorage.ts#readTodosForSessionDir",
+    "src/common/utils/todoList.ts#todoItemGivesWaitReason",
+  ],
+  law: {
+    statement:
+      "For every ending stream and saved todos.json, needsTodoTurnEndNudge is true exactly when the stream made a successful todo_write (a part, a call nested in code_execution, or in a bash-only turn a `xum tool` call of one of this message's bash calls) and the saved list has an open item that gives no wait reason (no non-blank waitingOn string, and no text that says what it waits on).",
+    authority: `${DECISION}. ${BACKTEST}. ${GATES}. AGENTS.md: invalid persisted state is sanitized or filtered at load time.`,
+    limits:
+      "Text is judged on the fixture phrasings only. A flat turn's bash calls are never read for bridged calls. Entries and files outside the generated shapes (other JSON values, other malformed entries) are not generated.",
+  },
+  histories: nudgeHistories(),
+  resolve,
+  reached,
+  model,
+  driver: drive,
+  check: (_plan, observations, expected) => {
+    const law = "the nudge rule";
+    const nudge = observed(observations, CHECKPOINTS.nudge, law);
+    if ("failed" in nudge) return nudge.failed;
+    return (
+      differs(CHECKPOINTS.nudge, law, nudge.value, expected.nudge, "the nudge decision is wrong") ??
+      pass
+    );
+  },
+  calibrations: [
+    {
+      // The rule before Option C: any open item after a write earns the nudge.
+      name: "every open item nudges",
+      law: "the nudge rule",
+      history: { constructed: "every open item gives a reason" },
+      corrupt: answering(CHECKPOINTS.nudge, () => true),
+    },
+    {
+      name: "a bridged write missed",
+      law: "the nudge rule",
+      history: { constructed: "a bridged write after a plain bash call" },
+      corrupt: answering(CHECKPOINTS.nudge, () => false),
+    },
+    {
+      // Keying the side log by bash id alone counts an earlier message's write.
+      name: "an earlier message's write counted",
+      law: "the nudge rule",
+      history: { constructed: "an earlier message's write on a shared bash id" },
+      corrupt: answering(CHECKPOINTS.nudge, () => true),
+    },
+  ],
+});
+
+// ---------------------------------------------------------------------------------------------
+// "a recorded reason never nudges"
+// ---------------------------------------------------------------------------------------------
+
+/** Equal answers for the stream and a variant of it: the relation laws' check. */
+function sameAnswer(observations: readonly Observation[], variant: string, law: string): Verdict {
+  const nudge = observed(observations, CHECKPOINTS.nudge, law);
+  if ("failed" in nudge) return nudge.failed;
+  const other = observed(observations, variant, law);
+  if ("failed" in other) return other.failed;
+  return (
+    differs(
+      CHECKPOINTS.nudge,
+      law,
+      nudge.value,
+      other.value,
+      `the answer differs from the ${variant}`
+    ) ?? pass
+  );
+}
+
+oracleProperty({
+  id: "todo-turn-end-nudge-recorded-reason",
+  owns: [
+    "src/node/services/agentNotifications/todoTurnEndNudge.ts#needsTodoTurnEndNudge",
+    "src/node/services/todos/todoStorage.ts#readTodosForSessionDir",
+    "src/common/utils/todoList.ts#todoItemGivesWaitReason",
+  ],
+  law: {
+    statement:
+      "For every ending stream and saved list, dropping the open items whose waitingOn is a non-blank string leaves needsTodoTurnEndNudge's answer unchanged: such an item never triggers the nudge.",
+    authority: `${DECISION}: waitingOn says what the open item waits on (the user, CI, a review, a merge queue, a background job).`,
+    limits:
+      "A relation between two calls: a production that never nudges keeps it, and the nudge rule judges that. Blank and non-string waitingOn are the nudge rule's.",
+  },
+  histories: nudgeHistories(),
+  resolve,
+  reached,
+  model,
+  driver: drive,
+  check: (_plan, observations) =>
+    sameAnswer(observations, CHECKPOINTS.withoutRecordedReasons, "a recorded reason never nudges"),
+  calibrations: [
+    {
+      // The rule before waitingOn: an item whose text names only work nudges whatever it records.
+      name: "waitingOn ignored",
+      law: "a recorded reason never nudges",
+      history: { constructed: "a recorded reason is the only one" },
+      corrupt: answering(CHECKPOINTS.nudge, () => true),
+    },
+  ],
+});
+
+// ---------------------------------------------------------------------------------------------
+// "wait wording"
+// ---------------------------------------------------------------------------------------------
+
+oracleProperty({
+  id: "todo-turn-end-nudge-wait-wording",
+  owns: [
+    "src/node/services/agentNotifications/todoTurnEndNudge.ts#needsTodoTurnEndNudge",
+    "src/node/services/todos/todoStorage.ts#readTodosForSessionDir",
+    "src/common/utils/todoList.ts#todoItemGivesWaitReason",
+  ],
+  law: {
+    statement:
+      'For every ending stream with a successful todo_write, a saved list whose open items\' text says what they wait on ("waits on CI", "waiting for your choice of Option A", "blocked until #123 merges", "after Codex approves") gets no nudge, and an open item whose text names only work ("Add tests", "Report the result", "Fix the await in fetchUser") and records no reason gets one.',
+    authority: `${DECISION}. ${BACKTEST}: its WAIT_REASON wording was read from real nudged lists.`,
+    limits:
+      "Judged on the fixture phrasings, which cover the wording the backtest read; other sentences are not judged. Lists with an item of each kind are the nudge rule's.",
+  },
+  histories: nudgeHistories(),
+  resolve,
+  reached,
+  model,
+  driver: drive,
+  check: (plan, observations, expected) => {
+    const law = "wait wording";
+    if (!expected.wrote) return pass;
+    const open = savedItems(plan).filter(isOpen);
+    const owed = open.some((entry) => !entry.textWaits && !entry.waitingOn.recorded)
+      ? true
+      : open.every((entry) => entry.textWaits)
+        ? false
+        : undefined;
+    if (owed === undefined) return pass;
+    const nudge = observed(observations, CHECKPOINTS.nudge, law);
+    if ("failed" in nudge) return nudge.failed;
+    return (
+      differs(
+        CHECKPOINTS.nudge,
+        law,
+        nudge.value,
+        owed,
+        owed
+          ? "an open item that names only work got no nudge"
+          : "items that say what they wait on got a nudge"
+      ) ?? pass
+    );
+  },
+  calibrations: [
+    {
+      name: "the wording ignored",
+      law: "wait wording",
+      history: { constructed: "wait wording is the only reason" },
+      corrupt: answering(CHECKPOINTS.nudge, () => true),
+    },
+    {
+      // A substring match reads "Fix the await in fetchUser" as a wait.
+      name: "a wait word inside another word counted",
+      law: "wait wording",
+      history: { constructed: "a blank waitingOn records no reason" },
+      corrupt: answering(CHECKPOINTS.nudge, () => false),
+    },
+  ],
+});
+
+// ---------------------------------------------------------------------------------------------
+// "an unsuccessful write is no write"
+// ---------------------------------------------------------------------------------------------
+
+oracleProperty({
+  id: "todo-turn-end-nudge-unsuccessful-write",
+  owns: [
+    "src/node/services/agentNotifications/todoTurnEndNudge.ts#needsTodoTurnEndNudge",
+    "src/node/services/todos/todoStorage.ts#readTodosForSessionDir",
+    "src/common/utils/todoList.ts#todoItemGivesWaitReason",
+  ],
+  law: {
+    statement:
+      "For every ending stream and saved list, dropping the stream's refused, failed and interrupted todo_write calls leaves needsTodoTurnEndNudge's answer unchanged: only a todo_write whose result reports success is a write.",
+    authority: `${GATES}; todoTurnEndNudge.ts isSuccessfulTodoWrite: "a refused or failed call is not a list write".`,
+    limits:
+      "A relation between two calls: a production that never nudges keeps it, and the nudge rule judges that. Refusals and failures take the shapes the transcript and the side log store.",
+  },
+  histories: nudgeHistories(),
+  resolve,
+  reached,
+  model,
+  driver: drive,
+  check: (_plan, observations) =>
+    sameAnswer(
+      observations,
+      CHECKPOINTS.withoutUnsuccessfulWrites,
+      "an unsuccessful write is no write"
+    ),
+  calibrations: [
+    {
+      name: "a refused write counted",
+      law: "an unsuccessful write is no write",
+      history: { constructed: "only unsuccessful writes" },
+      corrupt: answering(CHECKPOINTS.nudge, () => true),
+    },
+  ],
+});
+
+// ---------------------------------------------------------------------------------------------
+// "the user-turn gate"
+// ---------------------------------------------------------------------------------------------
+
+/**
+ * One stream start: a sent message (manual or automatic, synthetic or visible) or a resume of
+ * the current turn (manual or automatic, a retry or not, of a user turn or not).
+ */
+type StreamStart =
+  | { kind: "send"; automatic: boolean; synthetic: boolean }
+  | { kind: "resume"; automatic: boolean; retry: boolean; previous: boolean };
+
+const BOOLS = [false, true] as const;
+const STARTS: readonly StreamStart[] = [
+  ...BOOLS.flatMap((automatic) =>
+    BOOLS.map((synthetic): StreamStart => ({ kind: "send", automatic, synthetic }))
+  ),
+  ...BOOLS.flatMap((automatic) =>
+    BOOLS.flatMap((retry) =>
+      BOOLS.map((previous): StreamStart => ({ kind: "resume", automatic, retry, previous }))
+    )
+  ),
+];
+
+/**
+ * #7503's rule in its own terms: a send is the user's when the user typed it (manual) and it is
+ * shown (not synthetic); a resume that Xum started on its own (automatic) and that retries
+ * nothing is a machine wake, such as the resume after a sub-agent report; any other resume (a
+ * retry, Retry, an answered question) continues the turn and keeps its origin.
+ */
+function userTurn(start: StreamStart): boolean {
+  if (start.kind === "send") return !start.automatic && !start.synthetic;
+  const machineWake = start.automatic && !start.retry;
+  return machineWake ? false : start.previous;
+}
+
+oracleProperty({
+  id: "todo-turn-end-nudge-user-turn-gate",
+  owns: [
+    "src/node/services/agentNotifications/todoTurnEndNudge.ts#streamStartedByUserMessage",
+    "src/node/services/agentNotifications/todoTurnEndNudge.ts#resumedStreamStartedByUserMessage",
+  ],
+  law: {
+    statement:
+      "For every stream start, the nudge's user-turn gate admits it exactly when a message the user sent started its turn: a send that is manual and not synthetic, or a resume that is not an automatic non-retry (a machine wake) of a turn the gate admitted.",
+    authority: `${USER_TURNS}. todoTurnEndNudge.ts: "An automatic retry and a manual resume (Retry, an answered question) continue the current turn."`,
+    limits:
+      "Judged on the gate's two functions; which flags AgentSession passes for a compaction, a goal continuation or a wake is AgentSession's (agentSession.turnStopHooks tests).",
+  },
+  histories: STARTS,
+  label: (start) =>
+    start.kind === "send"
+      ? `send automatic=${start.automatic} synthetic=${start.synthetic}`
+      : `resume automatic=${start.automatic} retry=${start.retry} previous=${start.previous}`,
+  model: (start) => userTurn(start),
+  driver: (start, observe) => {
+    try {
+      observe(
+        "user turn",
+        start.kind === "send"
+          ? streamStartedByUserMessage({ automatic: start.automatic, synthetic: start.synthetic })
+          : resumedStreamStartedByUserMessage({
+              previous: start.previous,
+              automatic: start.automatic,
+              retry: start.retry,
+            })
+      );
+    } catch (error) {
+      observe("user turn", { threw: String(error) });
+    }
+  },
+  check: (_start, observations, expected) =>
+    differs(
+      "user turn",
+      "the user-turn gate",
+      observations.find((entry) => entry.checkpoint === "user turn")?.value,
+      expected,
+      "the gate misreads who started the turn"
+    ) ?? pass,
+  calibrations: [
+    {
+      name: "a machine wake admitted",
+      law: "the user-turn gate",
+      history: { enumerated: "send automatic=true synthetic=true" },
+      corrupt: (trace) => trace.map((entry) => ({ ...entry, value: true })),
+    },
+    {
+      name: "an automatic retry treated as a wake",
+      law: "the user-turn gate",
+      history: { enumerated: "resume automatic=true retry=true previous=true" },
+      corrupt: (trace) => trace.map((entry) => ({ ...entry, value: false })),
+    },
+  ],
+});
+
+// ---------------------------------------------------------------------------------------------
+// "the side log is read only for a bash call"
+// ---------------------------------------------------------------------------------------------
+
+oracleProperty({
+  id: "todo-turn-end-nudge-side-log-reads",
+  owns: [
+    "src/node/services/agentNotifications/todoTurnEndNudge.ts#needsTodoTurnEndNudge",
+    "src/node/services/todos/todoStorage.ts#readTodosForSessionDir",
+    "src/common/utils/todoList.ts#todoItemGivesWaitReason",
+  ],
+  law: {
+    statement:
+      "For every ending stream of a bash-only turn, needsTodoTurnEndNudge reads the side log at most once, and not at all when the stream ran no bash call.",
+    authority:
+      'todoTurnEndNudge.ts wroteTodosThroughBridge (#8554): "The side log is read only for a turn that ran bash"; AgentSession.turnBridgedCalls: the side log is "read at most once per turn end, and only by a check that needs them".',
+    limits:
+      "Counts the reader's calls, not the bytes it reads. Whether a stream that ran bash must read it is the nudge rule's: a bridged write is found only there.",
+  },
+  histories: nudgeHistories(),
+  resolve,
+  reached,
+  model,
+  driver: drive,
+  check: (_plan, observations, expected) => {
+    const law = "the side log is read only for a bash call";
+    const reads = observations.find((entry) => entry.checkpoint === CHECKPOINTS.sideLogReads)
+      ?.value as number | undefined;
+    if (reads === undefined) {
+      return violation(CHECKPOINTS.sideLogReads, "the driver recorded no read count", law);
+    }
+    return reads <= expected.maxSideLogReads
+      ? pass
+      : violation(
+          CHECKPOINTS.sideLogReads,
+          expected.maxSideLogReads === 0
+            ? "the side log was read for a stream that ran no bash call"
+            : "the side log was read more than once",
+          law,
+          { actual: reads, expected: expected.maxSideLogReads }
+        );
+  },
+  calibrations: [
+    {
+      name: "the side log read for a reply without bash",
+      law: "the side log is read only for a bash call",
+      history: { constructed: "a bash-only reply without a bash call" },
+      corrupt: (trace) =>
+        trace.map((entry) =>
+          entry.checkpoint === CHECKPOINTS.sideLogReads ? { ...entry, value: 1 } : entry
+        ),
+    },
+    {
+      name: "the side log read once per bash call",
+      law: "the side log is read only for a bash call",
+      history: { constructed: "a bridged write after a plain bash call" },
+      corrupt: (trace) =>
+        trace.map((entry) =>
+          entry.checkpoint === CHECKPOINTS.sideLogReads ? { ...entry, value: 2 } : entry
+        ),
+    },
+  ],
+});
