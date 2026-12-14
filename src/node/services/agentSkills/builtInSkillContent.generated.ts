@@ -4319,7 +4319,7 @@ export const BUILTIN_SKILL_FILES: Record<string, Record<string, string>> = {
       "  metadata: WorkspaceMetadata,",
       "  options: BuildSystemMessageFromSourcesOptions | undefined",
       "): string {",
-      "  const creatorId = metadata.parentWorkspaceId;",
+      "  const creatorId = metadata.creatorWorkspaceId;",
       '  if (creatorId == null || options?.creatorReachable !== true) return "";',
       '  const send = CREATOR_SEND[options.toolMode ?? "flat"](creatorId);',
       "  return `\\n<creator>\\nYour creator workspace: ${creatorId}. Send it interim status, findings and questions with ${send}.\\n</creator>\\n`;",
