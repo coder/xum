@@ -427,9 +427,13 @@ function taskTitleOf(workspace: WorkspaceConfigEntry): string {
   return coerceNonEmptyString(workspace.title) ?? "Sub-agent";
 }
 
-/** What one workspace is told after a restart cut its children's holders (lostHolders.ts). */
+/**
+ * What one workspace is told after a restart cut its children's holders (lostHolders.ts), and the
+ * calls that end once it was told.
+ */
 interface LostHolderNotice {
   readonly workspaceId: string;
+  readonly lost: readonly LostHolder[];
   readonly children: readonly LostHolderChild[];
 }
 
@@ -7172,7 +7176,7 @@ export class TaskService implements AgentTaskIntegration {
   /**
    * Bash-only (lostHolders.ts): the `xum tool` calls the previous process left open held children
    * whose output nothing prints any more. Stops those children, as a call stops what it started
-   * when its CLI dies, ends the calls in their side log, and returns what each workspace is told.
+   * when its CLI dies, and returns what each workspace is told (sendLostHolderNotices).
    * Never throws: startup goes on without it.
    */
   private async stopChildrenOfLostBridgedHolders(
@@ -7181,19 +7185,12 @@ export class TaskService implements AgentTaskIntegration {
   ): Promise<LostHolderNotice[]> {
     const notices: LostHolderNotice[] = [];
     try {
-      const sideLog = new BridgeCallLog({ sessionsDir: this.config.sessionsDir });
       for (const workspaceId of this.parentsOfUnsettledTasks(inUseElsewhere)) {
         const records = await readBridgeCalls(path.join(this.config.sessionsDir, workspaceId));
         const lost = lostHoldersOf(records, startedAt);
         if (lost.length === 0) continue;
         const children = await this.stopLostHolderChildren(workspaceId, lost, inUseElsewhere);
-        for (const { record } of lost) {
-          await sideLog.end(
-            { workspaceId, ...record },
-            { input: record.input, output: LOST_HOLDER_OUTPUT, ui_only: null, ok: false }
-          );
-        }
-        if (children.length > 0) notices.push({ workspaceId, children });
+        notices.push({ workspaceId, lost, children });
       }
     } catch (error) {
       log.warn("[startup] could not settle the bridged calls a restart cut", {
@@ -7273,23 +7270,41 @@ export class TaskService implements AgentTaskIntegration {
     return script != null ? holderCommandOf(script, record.toolName) : null;
   }
 
-  /** Each workspace's one notice: which children lost their holder, and how to re-attach them. */
+  /**
+   * Each workspace's one notice: which children lost their holder, and how to re-attach them.
+   * Then the calls end in their side log, so no later start tells it again; a start that stops
+   * before this leaves them open, and the next one tells it.
+   */
   private async sendLostHolderNotices(notices: readonly LostHolderNotice[]): Promise<void> {
-    for (const { workspaceId, children } of notices) {
-      const parentEntry = findWorkspaceEntry(this.config.loadConfigOrDefault(), workspaceId);
-      if (parentEntry == null) continue;
-      const sent = await this.wakeParentWorkspaceWithSyntheticMessage({
-        parentWorkspaceId: workspaceId,
-        parentEntry,
-        content: lostHoldersNotice(children),
-        jobTaskIds: [],
-      }).catch((error: unknown) => Err(getErrorMessage(error)));
-      if (!sent.success) {
-        log.warn("[startup] could not tell a workspace its sub-agents lost their holder", {
-          workspaceId,
-          error: sent.error,
-        });
+    const sideLog = new BridgeCallLog({ sessionsDir: this.config.sessionsDir });
+    for (const { workspaceId, lost, children } of notices) {
+      if (children.length > 0) await this.sendLostHolderNotice(workspaceId, children);
+      for (const { record } of lost) {
+        await sideLog.end(
+          { workspaceId, ...record },
+          { input: record.input, output: LOST_HOLDER_OUTPUT, ui_only: null, ok: false }
+        );
       }
+    }
+  }
+
+  private async sendLostHolderNotice(
+    workspaceId: string,
+    children: readonly LostHolderChild[]
+  ): Promise<void> {
+    const parentEntry = findWorkspaceEntry(this.config.loadConfigOrDefault(), workspaceId);
+    if (parentEntry == null) return;
+    const sent = await this.wakeParentWorkspaceWithSyntheticMessage({
+      parentWorkspaceId: workspaceId,
+      parentEntry,
+      content: lostHoldersNotice(children),
+      jobTaskIds: [],
+    }).catch((error: unknown) => Err(getErrorMessage(error)));
+    if (!sent.success) {
+      log.warn("[startup] could not tell a workspace its sub-agents lost their holder", {
+        workspaceId,
+        error: sent.error,
+      });
     }
   }
 
