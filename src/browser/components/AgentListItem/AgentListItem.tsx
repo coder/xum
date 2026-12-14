@@ -1544,7 +1544,6 @@ function RegularAgentListItemInner(props: AgentListItemProps) {
                 state={{
                   surface: "sidebar",
                   workspace: metadata,
-                  showsSubAgent: isSubAgentRow,
                   isRuntimeRunning,
                   canMarkUnread: !isSelected && !isUnread,
                   canToggleSubAgents: canToggleCompletedChildren,

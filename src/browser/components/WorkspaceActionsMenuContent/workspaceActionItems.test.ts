@@ -20,7 +20,6 @@ function sidebar(overrides: Partial<Omit<SidebarState, "surface">>): SidebarStat
   return {
     surface: "sidebar",
     workspace: root,
-    showsSubAgent: false,
     isRuntimeRunning: false,
     canMarkUnread: false,
     canToggleSubAgents: false,
@@ -32,7 +31,6 @@ function topBar(overrides: Partial<Omit<TopBarState, "surface">>): TopBarState {
   return {
     surface: "topbar",
     workspace: root,
-    showsSubAgent: false,
     isRuntimeRunning: false,
     isTouchMobileScreen: false,
     isPhoneHeader: false,
@@ -64,12 +62,7 @@ const cases: Array<{ name: string; state: WorkspaceActionsState; groups: Workspa
       ],
     },
     {
-      name: "sidebar, sub-agent nested under its parent",
-      state: sidebar({ workspace: subAgent, showsSubAgent: true }),
-      groups: [TITLE, SUB_AGENT_SETTINGS, ["fork"]],
-    },
-    {
-      name: "sidebar, sub-agent shown as a root row (parent hidden)",
+      name: "sidebar, sub-agent",
       state: sidebar({ workspace: subAgent }),
       groups: [TITLE, SUB_AGENT_SETTINGS, ["fork", "archive"]],
     },
@@ -116,8 +109,8 @@ const cases: Array<{ name: string; state: WorkspaceActionsState; groups: Workspa
     },
     {
       name: "top bar, sub-agent",
-      state: topBar({ workspace: subAgent, showsSubAgent: true }),
-      groups: [TITLE, SUB_AGENT_SETTINGS, ["immersiveReview"], ["fork"]],
+      state: topBar({ workspace: subAgent }),
+      groups: [TITLE, SUB_AGENT_SETTINGS, ["immersiveReview"], ["fork", "archive"]],
     },
     {
       name: "top bar, root with a running devcontainer",
@@ -169,12 +162,12 @@ describe("getWorkspaceActionGroups", () => {
   };
 
   test.each([
-    { name: "root", workspace: root, showsSubAgent: false },
-    { name: "sub-agent", workspace: subAgent, showsSubAgent: true },
-    { name: "scratch", workspace: scratch, showsSubAgent: false },
-    { name: "archived", workspace: archived, showsSubAgent: false },
+    { name: "root", workspace: root },
+    { name: "sub-agent", workspace: subAgent },
+    { name: "scratch", workspace: scratch },
+    { name: "archived", workspace: archived },
   ])("both menus share their core actions: $name workspace", (kind) => {
-    const common = { workspace: kind.workspace, showsSubAgent: kind.showsSubAgent };
+    const common = { workspace: kind.workspace };
     const sidebarIds = shared(
       sidebar({ ...common, isRuntimeRunning: true, canMarkUnread: true, canToggleSubAgents: true })
     );

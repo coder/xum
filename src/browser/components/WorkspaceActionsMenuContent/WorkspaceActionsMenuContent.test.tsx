@@ -31,7 +31,6 @@ describe("WorkspaceActionsMenuContent keyboard navigation (#6103)", () => {
         state={{
           surface: "topbar",
           workspace: {},
-          showsSubAgent: false,
           isRuntimeRunning: false,
           isTouchMobileScreen: false,
           isPhoneHeader: false,
@@ -114,7 +113,6 @@ describe("WorkspaceActionsMenuContent row shortcut keys (#6328)", () => {
   const sidebarState: WorkspaceActionsState = {
     surface: "sidebar",
     workspace: {},
-    showsSubAgent: false,
     isRuntimeRunning: true,
     canMarkUnread: true,
     canToggleSubAgents: true,
@@ -176,16 +174,30 @@ describe("WorkspaceActionsMenuContent row shortcut keys (#6328)", () => {
 
   test("a row key whose row this menu hides reaches neither the row nor the global handlers", () => {
     const actions = allActions();
-    // A nested sub-agent row: no Archive or Pin row.
+    // A nested sub-agent row: no Heartbeat or Pin row.
     renderSidebarMenu(actions, {
       ...sidebarState,
       workspace: { parentWorkspaceId: "parent" },
-      showsSubAgent: true,
+    });
+    pressKey(toKeyEvent(KEYBINDS.CONFIGURE_HEARTBEAT));
+    pressKey(toKeyEvent(KEYBINDS.PIN_WORKSPACE));
+    expect(actions.configureHeartbeat).not.toHaveBeenCalled();
+    expect(actions.togglePinned).not.toHaveBeenCalled();
+    expect(windowKeys).toEqual([]);
+  });
+
+  // A sub-agent can ask the user questions, so the user archives it like any workspace.
+  test("a nested sub-agent row's archive key archives that sub-agent", () => {
+    const actions = allActions();
+    const { view } = renderSidebarMenu(actions, {
+      ...sidebarState,
+      workspace: { parentWorkspaceId: "parent" },
     });
     pressKey(toKeyEvent(KEYBINDS.ARCHIVE_WORKSPACE));
-    pressKey(toKeyEvent(KEYBINDS.PIN_WORKSPACE));
-    expect(actions.archive).not.toHaveBeenCalled();
-    expect(actions.togglePinned).not.toHaveBeenCalled();
+    expect(actions.archive).toHaveBeenCalledTimes(1);
+    expect(actions.archive.mock.calls[0]?.[0]).toBe(
+      view.getByRole("button", { name: /Archive workspace/ })
+    );
     expect(windowKeys).toEqual([]);
   });
 
