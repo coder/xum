@@ -54,8 +54,8 @@ const HOOK_REGISTRY_GLOBAL = "__muxPluginHooks";
  * names); the request is honored because hook plugins only load from trusted
  * sources (project containers are Project-Trust-gated at discovery, global
  * containers are user-authored). Grants bound which tools the plugin's
- * tool.execute hooks may observe/mutate; they never enable bridge invocation,
- * vars, or host events in v1.
+ * tool.execute hooks may observe/mutate; they never enable bridge invocation
+ * in v1.
  */
 export function resolvePluginHookGrants(manifest: AgentPluginManifest): CapabilityGrants {
   const requested = readRequestedHookTools(manifest.extensions);
@@ -65,8 +65,6 @@ export function resolvePluginHookGrants(manifest: AgentPluginManifest): Capabili
   return {
     version: 1,
     bridgeTools: { allow: requested },
-    vars: false,
-    hostEvents: false,
   };
 }
 

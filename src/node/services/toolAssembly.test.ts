@@ -30,8 +30,6 @@ describe("applyToolPolicyAndGrants", () => {
       capabilityGrants: {
         version: 1,
         bridgeTools: { allow: ["file_read"] },
-        vars: false,
-        hostEvents: false,
       },
     });
     expect(Object.keys(result)).toEqual(["file_read"]);
