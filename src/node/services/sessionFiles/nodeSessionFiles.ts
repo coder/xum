@@ -49,17 +49,18 @@ function withoutSync(handle: FileHandle): FileHandle {
 const openWithoutSync: typeof nodeFsPromises.open = async (...args) =>
   withoutSync(await nodeFsPromises.open(...args));
 
-// A member access reads the current namespace binding (see the module doc), so spies still apply.
-const sessionFilePromises: SessionFiles["promises"] = new Proxy(nodeFsPromises, {
-  get(target, property) {
-    if (property === "open" && relaxedDurability) return openWithoutSync;
-    const value: unknown = Reflect.get(target, property, target);
-    return value;
-  },
-});
+// Inherits every other member, so a lookup reads the current namespace binding and spies on the
+// namespace still apply. A Proxy would not do: bun's spyOn on a Proxy never reaches the target.
+// Defined, not assigned: the inherited namespace member is read-only.
+const relaxedPromises = Object.create(nodeFsPromises, {
+  open: { value: openWithoutSync, enumerable: true },
+}) as typeof nodeFsPromises;
 
 export const nodeSessionFiles: SessionFiles = {
-  promises: sessionFilePromises,
+  // Durable: the namespace itself, so `spyOn(files.promises, ...)` in tests patches it.
+  get promises() {
+    return relaxedDurability ? relaxedPromises : nodeFsPromises;
+  },
   constants: nodeFs.constants,
   get fsyncSync() {
     return relaxedDurability ? skipFsyncSync : nodeFs.fsyncSync;
