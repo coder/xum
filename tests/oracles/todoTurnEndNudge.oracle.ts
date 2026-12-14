@@ -296,6 +296,26 @@ function resolve(history: NudgeHistory): NudgePlan {
   };
 }
 
+/**
+ * For each call, the call that opened its code_execution or bash call: itself when it opens one,
+ * the previous call's opener when it shares that container (it asks to, and both have the same
+ * carrier), or null for a part of its own. stream() builds the containers from it.
+ */
+function openers(plan: NudgePlan): (number | null)[] {
+  const opened: (number | null)[] = [];
+  plan.calls.forEach((planned, index) => {
+    const shares = planned.joins && index > 0 && plan.calls[index - 1].carrier === planned.carrier;
+    opened.push(planned.carrier === "direct" ? null : shares ? opened[index - 1] : index);
+  });
+  return opened;
+}
+
+/** How many bash calls the stream makes: stream() names them bash-0, bash-1, ... in order. */
+const bashCallCount = (plan: NudgePlan) =>
+  openers(plan).filter(
+    (opener, index) => opener === index && plan.calls[index].carrier === "bridged"
+  ).length;
+
 // ---------------------------------------------------------------------------------------------
 // The model.
 // ---------------------------------------------------------------------------------------------
@@ -387,15 +407,12 @@ function reached(plan: NudgePlan): NudgeState[] {
   for (const carrier of ["direct", "nested", "bridged"] as const) {
     if (succeeded.some((call) => call.carrier === carrier)) states.push(`a ${carrier} write`);
   }
-  // stream() joins a call to the previous call's code_execution or bash call of the same carrier.
-  const shares = (planned: PlannedCall, index: number) =>
-    index > 0 &&
-    planned.joins &&
-    planned.carrier !== "direct" &&
-    plan.calls[index - 1].carrier === planned.carrier;
-  if (plan.calls.some(shares)) states.push("two calls share one container");
+  if (openers(plan).some((opener, index) => opener !== null && opener !== index))
+    states.push("two calls share one container");
   if (writes.length > 0 && succeeded.length === 0) states.push("only unsuccessful writes");
-  if (plan.bashOnly && plan.earlier.length > 0) states.push("an earlier message's bridged write");
+  // The side log keys a bridged call by message and bash id, so only a shared bash id tests it.
+  if (plan.bashOnly && plan.earlier.some((bash) => bash < bashCallCount(plan)))
+    states.push("an earlier message's bridged write");
   if (open.some((item) => !givesWaitReason(item))) states.push("an open item without a reason");
   if (open.length > 0 && open.every(givesWaitReason)) states.push("every open item gives a reason");
   if (open.some((item) => item.waitingOn.recorded && !item.textWaits))
@@ -519,7 +536,6 @@ const CONSTRUCTED: readonly {
     enters: [
       "a bash-only stream without a bash call",
       "no todo_write",
-      "an earlier message's bridged write",
       "an open item without a reason",
     ],
     build: (base) => ({
@@ -769,6 +785,34 @@ function record(
   };
 }
 
+type ToolPart = Extract<CompletedMessagePart, { type: "dynamic-tool" }>;
+type Shown = ReturnType<typeof result>;
+
+const BASH_INPUT = { command: "make test", description: "test" };
+/** A bash-only turn's bash call: its `xum tool` calls are in the side log, not in its result. */
+const BRIDGING_BASH_INPUT = {
+  command: "xum tool todo_write --json @todos.json && make test",
+  description: "todos, then test",
+};
+const BASH_SUCCESS: Shown = {
+  state: "output-available",
+  output: { success: true, output: "", exitCode: 0 },
+};
+const CODE_SUCCESS: Shown = { state: "output-available", output: { success: true } };
+
+/** A tool part as `shown` leaves it: with its result (and the error text a failure sent), or none. */
+function toolPart(toolCallId: string, toolName: string, input: unknown, shown: Shown): ToolPart {
+  const part = { type: "dynamic-tool" as const, toolCallId, toolName, input };
+  return shown.state === "output-available"
+    ? {
+        ...part,
+        state: "output-available",
+        output: shown.output,
+        ...(shown.failed === true ? { errorText: FAILURE } : {}),
+      }
+    : { ...part, state: "input-available" };
+}
+
 /** The ending message's parts and the side log's records, built fresh from the plan. */
 function stream(plan: NudgePlan): Stream {
   const parts: CompletedMessagePart[] = [];
@@ -781,30 +825,28 @@ function stream(plan: NudgePlan): Stream {
       "succeeded"
     )
   );
+  const containers = new Map<number, ToolPart>();
   let bashCalls = 0;
-  let container: { carrier: Carrier; part: CompletedMessagePart } | undefined;
+  const opened = openers(plan);
   plan.calls.forEach((planned, index) => {
     const name = toolName(planned.tool, planned.carrier);
-    const joined =
-      planned.joins && container?.carrier === planned.carrier ? container.part : undefined;
-    if (planned.carrier === "direct") {
-      const outcome = planned.tool === "plain" ? "succeeded" : planned.outcome;
-      const shown = result(outcome);
-      parts.push({
-        type: "dynamic-tool",
-        toolCallId: `call-${index}`,
-        toolName: name,
-        input: name === "bash" ? { command: "make test", description: "test" } : TODO_INPUT,
-        ...(shown.state === "output-available"
-          ? {
-              state: "output-available",
-              output: name === "bash" ? { success: true, output: "", exitCode: 0 } : shown.output,
-              ...(shown.failed === true ? { errorText: FAILURE } : {}),
-            }
-          : { state: "input-available" }),
-      } as CompletedMessagePart);
-      container = undefined;
+    const opener = opened[index];
+    if (opener === null) {
+      parts.push(
+        name === "bash"
+          ? toolPart(`call-${index}`, name, BASH_INPUT, BASH_SUCCESS)
+          : toolPart(`call-${index}`, name, TODO_INPUT, result(planned.outcome))
+      );
       return;
+    }
+    let container = containers.get(opener);
+    if (container === undefined) {
+      container =
+        planned.carrier === "nested"
+          ? toolPart(`code-${index}`, "code_execution", { code: "" }, CODE_SUCCESS)
+          : toolPart(`bash-${bashCalls++}`, "bash", BRIDGING_BASH_INPUT, BASH_SUCCESS);
+      containers.set(opener, container);
+      parts.push(container);
     }
     if (planned.carrier === "nested") {
       const nestedCall: NestedToolCall = {
@@ -813,38 +855,11 @@ function stream(plan: NudgePlan): Stream {
         input: TODO_INPUT,
         ...result(planned.outcome),
       };
-      if (joined?.type === "dynamic-tool") {
-        (joined.nestedCalls ??= []).push(nestedCall);
-        return;
-      }
-      const part: CompletedMessagePart = {
-        type: "dynamic-tool",
-        toolCallId: `code-${index}`,
-        toolName: "code_execution",
-        input: { code: "" },
-        state: "output-available",
-        output: { success: true },
-        nestedCalls: [nestedCall],
-      };
-      parts.push(part);
-      container = { carrier: "nested", part };
-      return;
-    }
-    let bash = joined;
-    if (bash === undefined) {
-      bash = {
-        type: "dynamic-tool",
-        toolCallId: `bash-${bashCalls++}`,
-        toolName: "bash",
-        input: { command: "xum tool todo_write --json @todos.json", description: "todos" },
-        state: "output-available",
-        output: { success: true, output: "", exitCode: 0 },
-      };
-      parts.push(bash);
-      container = { carrier: "bridged", part: bash };
-    }
-    if (planned.tool !== "plain" && bash.type === "dynamic-tool") {
-      records.push(record(MESSAGE_ID, bash.toolCallId, `xumtool-${index}`, name, planned.outcome));
+      (container.nestedCalls ??= []).push(nestedCall);
+    } else if (planned.tool !== "plain") {
+      records.push(
+        record(MESSAGE_ID, container.toolCallId, `xumtool-${index}`, name, planned.outcome)
+      );
     }
   });
   parts.push({ type: "text", text: "Done." });
