@@ -13,6 +13,7 @@
  * sanitize(sanitize(S)) // → sanitize(S)
  * validateJsonSchemaSubsetSchema(S, { requireObjectSchema: true }) // → a result, never a throw
  * validateJsonSchemaSubset(T, w, { taskOutputSchema: true }) // → at most 64 validators kept alive
+ * validateJsonSchemaSubset(T, w, { taskOutputSchema: true }).errors.length // → at most 1
  * ```
  *
  * OpenAI's strict mode makes every property required, so an optional field is written as a type
@@ -5400,7 +5401,7 @@ oracleProperty({
 
 /** The bound: an instance restarts after this many distinct task schemas. */
 const TASK_SCHEMA_BOUND = 64;
-const DECIDED_1412 = `Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-14: model-supplied task output schemas compile on their own bounded Ajv instance, which restarts after ${TASK_SCHEMA_BOUND} distinct schemas; workflow schemas keep the compile-once cache`;
+const DECIDED_1412 = `Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-14: model-supplied task output schemas compile on their own bounded Ajv instance, which restarts after ${TASK_SCHEMA_BOUND} distinct schemas; workflow schemas keep the compile-once cache. The restart costs no check (approved with the same decision)`;
 
 /** The leaf property schemas the task tool admits (its keyword allowlist, no composition). */
 const TASK_LEAVES: readonly JsonObject[] = [
@@ -5673,6 +5674,181 @@ oracleProperty({
                   check: "agent_report",
                   detail: "Error: Invalid workflow agent output schema for agent_report.",
                 } satisfies TaskSchemaRefusal,
+              }
+            : observation
+        ),
+    },
+  ],
+});
+
+// ---------------------------------------------------------------------------------------------
+// Task errors bounded: a check of a model-supplied schema stops at its first error.
+// ---------------------------------------------------------------------------------------------
+
+const DECIDED_ERRORS = `Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-14: the model-schema Ajv pool runs with allErrors false; workflow and xum run schemas keep allErrors true`;
+
+/** For each TASK_LEAVES entry, a value it rejects. */
+const TASK_LEAF_MISSES: readonly Json[] = [1, "x", 1.5, "x", "c", 2, "x", 1];
+
+const TASK_ERROR_VALUES = ["empty", "wrong types", "undeclared", "items"] as const;
+interface TaskErrorsHistory {
+  /** The leaf of each property, `p0`, `p1`, …. */
+  leaves: number[];
+  required: boolean;
+  value: number;
+  /** How many array items the "items" value holds. */
+  items: number;
+}
+interface TaskErrorsPlan {
+  schema: JsonObject;
+  value: Json;
+}
+const taskErrorsHistory: fc.Arbitrary<TaskErrorsHistory> = fc.record({
+  leaves: fc.array(fc.nat({ max: TASK_LEAVES.length - 1 }), { minLength: 1, maxLength: 8 }),
+  required: fc.boolean(),
+  value: fc.nat({ max: TASK_ERROR_VALUES.length - 1 }),
+  items: fc.integer({ min: 1, max: 6 }),
+});
+function resolveTaskErrors(history: TaskErrorsHistory): TaskErrorsPlan {
+  const names = history.leaves.map((_, index) => `p${index}`);
+  const item: JsonObject = {
+    type: "object",
+    properties: objectOf(
+      names.map((name, index) => [name, copy(TASK_LEAVES[history.leaves[index]])])
+    ),
+    ...(history.required ? { required: names } : {}),
+    additionalProperties: false,
+  };
+  const kind = TASK_ERROR_VALUES[history.value];
+  const undeclared = objectOf(names.map((name) => [`${name}_undeclared`, 1]));
+  switch (kind) {
+    case "empty":
+      return { schema: item, value: {} };
+    case "wrong types":
+      return {
+        schema: item,
+        value: objectOf(
+          names.map((name, index) => [name, TASK_LEAF_MISSES[history.leaves[index]]])
+        ),
+      };
+    case "undeclared":
+      return { schema: item, value: undeclared };
+    case "items":
+      // The Codex case: array items that each miss every required property.
+      return {
+        schema: {
+          type: "object",
+          properties: { list: { type: "array", items: item } },
+          required: ["list"],
+          additionalProperties: false,
+        },
+        value: { list: Array.from({ length: history.items }, () => copy(undeclared)) },
+      };
+  }
+}
+
+const TASK_ERROR_STATES = ["a value that fails two or more times", "array items that each fail"];
+function taskErrorStates(plan: TaskErrorsPlan): string[] {
+  const states: string[] = [];
+  if (referenceErrors(plan.schema, plan.value).length >= 2) states.push(TASK_ERROR_STATES[0]);
+  const list = isRecord(plan.value) ? plan.value.list : undefined;
+  if (Array.isArray(list) && list.length >= 2) states.push(TASK_ERROR_STATES[1]);
+  return states;
+}
+
+/** The errors a check reported, or what it threw. */
+type ErrorCount = { errors: number } | { threw: string };
+const countOf = (result: unknown): ErrorCount =>
+  isRecord(result) && Array.isArray(result.errors)
+    ? { errors: result.errors.length }
+    : { errors: 0 };
+
+oracleProperty({
+  id: "json-schema-subset-task-errors-bounded",
+  owns: [
+    "src/common/utils/jsonSchemaSubset.ts#validateJsonSchemaSubset",
+    "src/common/utils/jsonSchemaSubset.ts#validateJsonSchemaSubsetSchema",
+  ],
+  law: {
+    statement:
+      'For every task schema the task tool admits and every value, the check with taskOutputSchema reports at most one validation error, so its work does not grow with the number of failures in the value ("task errors bounded").',
+    authority: `${DECIDED_ERRORS}. Codex security review of coder/xum#8673 (PRRT_kwDOPxxmWM7D7gT-): with allErrors, an admitted 8,185-byte schema and a 3,008-byte result built 621,000 errors, blocked the event loop for 2.9 s and reached 393 MiB RSS.`,
+    limits:
+      "Judged on validateJsonSchemaSubset with taskOutputSchema and on agent_report for a task's schema; the report check formats the same errors. Which single error a check reports is not judged. Workflow and xum run schemas report every error, and the host check's laws judge them.",
+  },
+  histories: {
+    arbitrary: taskErrorsHistory,
+    runs: 40,
+    fixedSeeds: [1],
+    states: TASK_ERROR_STATES,
+    constructed: [
+      {
+        name: "array items that each miss every required property",
+        enters: TASK_ERROR_STATES,
+        build: (generated: TaskErrorsHistory): TaskErrorsHistory => ({
+          leaves: [0, 1, 2, 3, 4, 5, 6, 7],
+          required: true,
+          value: TASK_ERROR_VALUES.indexOf("items"),
+          items: Math.max(generated.items, 3),
+        }),
+      },
+    ],
+  },
+  resolve: resolveTaskErrors,
+  reached: taskErrorStates,
+  model: () => ({ most: 1 }),
+  driver: async (plan, observe) => {
+    const direct = attempt(() =>
+      validateJsonSchemaSubset(copy(plan.schema), copy(plan.value), { taskOutputSchema: true })
+    );
+    const report = await attemptAsync(async () => {
+      const tool = createAgentReportTool({
+        workflowAgentOutputSchema: copy(plan.schema),
+        workflowAgentOutputSchemaFromTask: true,
+        workspaceId: "oracle-workspace",
+      } as unknown as ToolConfiguration);
+      return (await tool.execute?.(copy(plan.value), {
+        toolCallId: "oracle-call",
+        messages: [],
+        context: undefined,
+      })) as unknown;
+    });
+    observe("task check errors", {
+      check: "threw" in direct ? { threw: direct.threw } : countOf(direct.returned),
+      agentReport: "threw" in report ? { threw: report.threw } : countOf(report.returned),
+    } satisfies Record<string, ErrorCount>);
+  },
+  check: (_plan, observations, expected) => {
+    const counts = observed<Record<string, ErrorCount>>(observations, "task check errors");
+    if (counts === undefined)
+      return violation("task check errors", "the driver recorded no check", "task errors bounded");
+    for (const [check, count] of Object.entries(counts)) {
+      if ("threw" in count)
+        return violation(
+          "task check errors",
+          `${check} threw: ${count.threw}`,
+          "task errors bounded"
+        );
+      if (count.errors > expected.most)
+        return violation(
+          "task check errors",
+          `${check} reported ${count.errors} errors, more than ${expected.most}`,
+          "task errors bounded"
+        );
+    }
+    return pass;
+  },
+  calibrations: [
+    {
+      name: "a check that reports every error",
+      law: "task errors bounded",
+      history: { constructed: "array items that each miss every required property" },
+      corrupt: (trace) =>
+        trace.map((observation) =>
+          observation.checkpoint === "task check errors"
+            ? {
+                ...observation,
+                value: { check: { errors: 2 }, agentReport: { errors: 2 } },
               }
             : observation
         ),
