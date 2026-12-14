@@ -17353,6 +17353,14 @@ export class TaskService implements AgentTaskIntegration {
     return Ok(undefined);
   }
 
+  /**
+   * Whether a workflow timeout soft-stops the task's live turn. A turn that waits for its user's
+   * answer is not slow: it keeps streaming, and the finalization prompt waits for its end (queued).
+   */
+  private cutsTimedOutTurn(taskId: string): boolean {
+    return this.aiService.isStreaming(taskId) && !waitsForUserAnswer(taskId);
+  }
+
   async requestAgentFinalReportForTimeout(
     taskId: string,
     options: {
@@ -17402,9 +17410,7 @@ export class TaskService implements AgentTaskIntegration {
     if (reservation.alreadyPrompted) {
       return "prompted";
     }
-    // A turn that waits for its user's answer is not slow: it keeps streaming, and the prompt
-    // below waits for its end (queued).
-    if (this.aiService.isStreaming(taskId) && !waitsForUserAnswer(taskId)) {
+    if (this.cutsTimedOutTurn(taskId)) {
       await this.aiService.stopStream(taskId, {
         soft: true,
         abandonPartial: false,
