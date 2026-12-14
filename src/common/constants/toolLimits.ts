@@ -11,8 +11,9 @@ export const BASH_ONLY_DEFAULT_ASYNC_AFTER_MS = 60_000;
 // The cap of a bash-only sub-agent's report hold. Its own background processes (`&`,
 // async_after_ms) hold its report: it waits for one by ending its turn, and the exit wake resumes
 // it. A cap after the latest of them started, or after the sub-agent last answered, Xum checks
-// them and nudges it about those that showed no progress since (no CPU time, no file growth), to
-// stop the ones it forgot or keep waiting (TaskService.holdForOwnProcesses). Of 45 such jobs in
+// them and nudges it about those that showed no progress since
+// (BASH_ONLY_REPORT_HOLD_BUSY_CPU_SHARE), to stop the ones it forgot or keep waiting
+// (TaskService.holdForOwnProcesses). Of 45 such jobs in
 // bash-only sub-agents on one host, 37 ended within 10 minutes and the rest ran 25 minutes or
 // more, so a server it leaves running costs its parent this wait and one turn.
 export const BASH_ONLY_REPORT_HOLD_MS = 10 * 60 * 1000;
@@ -32,6 +33,14 @@ export const BASH_ONLY_REPORT_HOLD_NUDGES = 6;
 // runs starts a new hold at nudge 0, so without it a child could keep its parent waiting for good.
 // Time while its own sub-agents are active does not count: their holds have their own caps.
 export const BASH_ONLY_REPORT_HOLD_TASK_MAX_MS = 2 * 60 * 60 * 1000;
+// The share of the time between two checks that a held job's CPU time must grow by to count as
+// progress, unless a file it writes grew. Measured over 60 s on Linux (2026-12-14): a build or
+// test run used 106% to 502%; a shell loop polling with `sleep 0.1` used 3.5% (`sleep 0.2` 1.8%),
+// an idle vite server 0.25%, `sleep` 0%. A job between the two is asked, as a job with no signal
+// is: an answer defers the next check by up to an hour, while a forgotten poll loop counted as
+// work would hold the report two hours. The nudge and the wait advice name it, so a child does
+// not stop a job that works below it (a download piped to a hash used 4.8%).
+export const BASH_ONLY_REPORT_HOLD_BUSY_CPU_SHARE = 0.1;
 
 // tmpfile policy limits (AI agent - conservative for LLM context)
 export const BASH_HARD_MAX_LINES = 300;
