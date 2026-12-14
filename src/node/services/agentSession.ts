@@ -123,7 +123,7 @@ import type {
 } from "@/common/orpc/types";
 import { WORKSPACE_DEFAULTS } from "@/constants/workspaceDefaults";
 import { COMPACTION_RETRY_INPUT_BUDGET_SCALE } from "@/constants/continuousCompaction";
-import { readTodosForSessionDir } from "@/node/services/todos/todoStorage";
+import { coerceTodoItems, readTodosForSessionDir } from "@/node/services/todos/todoStorage";
 import { readBridgeCalls } from "@/node/services/xumToolBridge/bridgeCallLog";
 import {
   mergeTurnStopContinuation,
@@ -301,7 +301,6 @@ import type { BackgroundProcessManager } from "./backgroundProcessManager";
 
 import { AttachmentService } from "./attachmentService";
 import { generateArtifactsIndexAttachment } from "./artifactPublishOperations";
-import type { TodoItem } from "@/common/types/tools";
 import type {
   LoadedSkillSnapshot,
   PostCompactionAttachment,
@@ -14449,27 +14448,6 @@ export class AgentSession {
     }
   }
 
-  private coerceTodoItems(value: unknown): TodoItem[] {
-    if (!Array.isArray(value)) {
-      return [];
-    }
-
-    const result: TodoItem[] = [];
-    for (const item of value) {
-      if (!item || typeof item !== "object") continue;
-
-      const content = (item as { content?: unknown }).content;
-      const status = (item as { status?: unknown }).status;
-
-      if (typeof content !== "string") continue;
-      if (status !== "pending" && status !== "in_progress" && status !== "completed") continue;
-
-      result.push({ content, status });
-    }
-
-    return result;
-  }
-
   private async loadTodoListAttachment(
     excludedItems: Set<string>
   ): Promise<PostCompactionAttachment | null> {
@@ -14482,7 +14460,7 @@ export class AgentSession {
     try {
       const data = await this.historyService.files.promises.readFile(todoPath, "utf-8");
       const parsed: unknown = JSON.parse(data);
-      const todos = this.coerceTodoItems(parsed);
+      const todos = coerceTodoItems(parsed);
       if (todos.length === 0) {
         return null;
       }

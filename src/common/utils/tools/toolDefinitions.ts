@@ -3509,12 +3509,19 @@ export const TOOL_DEFINITIONS = {
       "Order: completed, then in_progress (several allowed for parallel work), then pending. " +
       "Tense: past for completed ('Added tests'), progressive for in_progress ('Adding tests'), imperative for pending ('Add tests'). " +
       "At the limit, merge older completed items into one line. " +
-      "Keep it current as work progresses, fails, or changes approach; mark items completed only when they actually succeeded.",
+      "Keep it current as work progresses, fails, or changes approach; mark items completed only when they actually succeeded. " +
+      "An item that stays open on purpose says what it waits on in waitingOn.",
     schema: z.object({
       todos: z.array(
         z.object({
           content: z.string().describe("Task text"),
           status: z.enum(["pending", "in_progress", "completed"]).describe("Task status"),
+          waitingOn: z
+            .string()
+            .nullish()
+            .describe(
+              "What this open item waits on (the user, CI, a review, a merge queue, a background job); omit when nothing blocks it"
+            ),
         })
       ),
     }),

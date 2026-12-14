@@ -203,6 +203,7 @@ const TodoWriteInputSchema = z.object({
     z.object({
       content: z.string(),
       status: z.enum(["pending", "in_progress", "completed"]),
+      waitingOn: z.string().nullish(),
     })
   ),
 });
