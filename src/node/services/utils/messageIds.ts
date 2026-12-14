@@ -41,7 +41,6 @@ export const createCompactionSummaryMessageId = (): string =>
 export const createPreservedTailCopyMessageId = (): string =>
   `rlm-tail-${Date.now()}-${randomSuffix(9)}`;
 
-
 /** Agent message payload row IDs (task_send_message peer sends): family-message-{timestamp}-{random} */
 export const createFamilyMessageId = (): string =>
   `family-message-${Date.now()}-${randomSuffix(9)}`;

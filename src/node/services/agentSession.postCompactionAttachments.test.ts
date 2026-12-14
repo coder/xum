@@ -199,7 +199,9 @@ describe("AgentSession post-compaction attachments", () => {
     // A compaction persisted pre-boundary edits...
     await writePendingPostCompactionState({
       sessionDir: sessionDir,
-      diffs: [{ path: "/tmp/pre-boundary-edit.ts", diff: "@@ -1 +1 @@\n-a\n+b\n", truncated: false }],
+      diffs: [
+        { path: "/tmp/pre-boundary-edit.ts", diff: "@@ -1 +1 @@\n-a\n+b\n", truncated: false },
+      ],
       loadedSkills: [],
     });
 

@@ -1110,9 +1110,7 @@ function isSessionHistoryEnabled(config: ToolConfiguration): boolean {
  */
 function isNewContextOffered(config: ToolConfiguration): boolean {
   const experiments = config.experiments;
-  return (
-    experiments?.tokenBudget === true && experiments.continuousCompaction !== true
-  );
+  return experiments?.tokenBudget === true && experiments.continuousCompaction !== true;
 }
 
 function toolAllowlistOptions(

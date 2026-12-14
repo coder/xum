@@ -2642,9 +2642,7 @@ export class TurnRequestBuilder {
     // The context the request is built from: a cleared or replaced history starts a new baseline.
     promptCacheScope.setContextEpoch(providerRequestMessages[0]?.id);
     const tokenBudgetEnabled =
-      !isCompactionRequest &&
-      sessionHistoryEnabled &&
-      !experiments.continuousCompaction;
+      !isCompactionRequest && sessionHistoryEnabled && !experiments.continuousCompaction;
     const legacyModeForMetadata = getLegacyModeForAgentMetadata(
       effectiveAgentId,
       effectiveMode,
@@ -3679,7 +3677,9 @@ export class TurnRequestBuilder {
           activeAgentId: effectiveAgentId,
           // Side chats expose granted reads directly, not an executable PTC bridge, and
           // bash-only reaches its tools through `xum tool`.
-          experiments: ptcEnabled ? experiments : { ...experiments, programmaticToolCalling: false },
+          experiments: ptcEnabled
+            ? experiments
+            : { ...experiments, programmaticToolCalling: false },
           emitNestedToolEvent: emitNestedPtcToolEvent,
           sandbox: {
             workspaceId,

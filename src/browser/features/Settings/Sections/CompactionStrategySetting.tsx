@@ -139,10 +139,7 @@ export function CompactionStrategySetting() {
           open={reselect.open}
           onOpenChange={reselect.onOpenChange}
         >
-          <SelectTrigger
-            aria-label="Compaction strategy"
-            className={SETTING_SELECT_TRIGGER_CLASS}
-          >
+          <SelectTrigger aria-label="Compaction strategy" className={SETTING_SELECT_TRIGGER_CLASS}>
             <SelectValue />
           </SelectTrigger>
           <SelectContent>

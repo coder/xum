@@ -486,14 +486,15 @@ describe("prepareProviderRequestMessages", () => {
     const tailReply = createMuxMessage("tail-assistant", "assistant", "recent reply", {
       historySequence: 4,
     });
+    const legacyStampedRequest: Record<string, unknown> = {
+      type: "compaction-request",
+      rawCommand: "/compact",
+      parsed: {},
+      keepRecentTail: { startHistorySequence: 3 },
+    };
     const stampedRequest = createMuxMessage("compact-req", "user", "/compact", {
       historySequence: 5,
-      muxMetadata: {
-        type: "compaction-request",
-        rawCommand: "/compact",
-        parsed: {},
-        keepRecentTail: { startHistorySequence: 3 },
-      } as MuxMessageMetadata,
+      muxMetadata: legacyStampedRequest as unknown as MuxMessageMetadata,
     });
 
     const prepared = prepareProviderRequestMessages(

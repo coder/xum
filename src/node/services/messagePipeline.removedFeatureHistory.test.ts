@@ -160,7 +160,11 @@ describe("histories with removed RLM and family messaging rows", () => {
       const calls = toolParts(messages, "tool-call");
       const results = new Set(toolParts(messages, "tool-result").map((part) => part.toolCallId));
       expect(calls.map((call) => call.toolName)).toEqual(
-        expect.arrayContaining(["task_message_parent", "task_message_sibling", "refinement_rollback"])
+        expect.arrayContaining([
+          "task_message_parent",
+          "task_message_sibling",
+          "refinement_rollback",
+        ])
       );
       for (const call of calls) expect(results.has(call.toolCallId)).toBe(true);
       if (provider === "anthropic") expect(validateAnthropicCompliance(messages).valid).toBe(true);
