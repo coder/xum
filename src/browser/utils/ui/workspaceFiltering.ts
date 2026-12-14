@@ -424,13 +424,41 @@ export function excludeSubAgentRows(
     return result;
   };
 
-  return workspaces.filter((workspace) => {
+  const kept = workspaces.filter((workspace) => {
     const parentId = workspace.parentWorkspaceId;
     if (parentId == null || !byId.has(parentId)) {
       return true;
     }
     return !reachesRoot(workspace, new Set());
   });
+  const keptIds = new Set(kept.map((workspace) => workspace.id));
+  // A workspace that a hidden sub-agent created keeps its place in the tree: it names the nearest
+  // creator up the chain that stays (as a row hangs off its nearest visible creator), or none.
+  // Only this sidebar view's copy changes.
+  return kept.map((workspace) => {
+    const creatorId = getCreatorWorkspaceId(workspace);
+    if (creatorId == null || keptIds.has(creatorId) || !byId.has(creatorId)) return workspace;
+    return {
+      ...workspace,
+      creatorWorkspaceId: nearestKeptCreatorId(workspace, byId, keptIds),
+    };
+  });
+}
+
+/** The first creator up `workspace`'s chain that is in `keptIds`; none past a cycle or the list. */
+function nearestKeptCreatorId(
+  workspace: FrontendWorkspaceMetadata,
+  byId: ReadonlyMap<string, FrontendWorkspaceMetadata>,
+  keptIds: ReadonlySet<string>
+): string | undefined {
+  const seen = new Set([workspace.id]);
+  let current = byId.get(getCreatorWorkspaceId(workspace) ?? "");
+  while (current != null && !seen.has(current.id)) {
+    if (keptIds.has(current.id)) return current.id;
+    seen.add(current.id);
+    current = byId.get(getCreatorWorkspaceId(current) ?? "");
+  }
+  return undefined;
 }
 
 /**
