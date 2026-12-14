@@ -327,9 +327,9 @@ function buildCreatorSection(
 }
 
 /**
- * The structured result the task owes: only for a turn that can call agent_report, which exists
- * only where one was asked for (a task's output_schema, or `xum run --output-schema`). Next to
- * <creator>, after <environment>, for the same reason.
+ * The structured result the workspace owes: only for a turn that can call agent_report, which
+ * exists only where one was asked for (a workflow step's schema, or `xum run --output-schema`).
+ * Next to <creator>, after <environment>, for the same reason.
  */
 function buildStructuredResultSection(
   options: BuildSystemMessageFromSourcesOptions | undefined

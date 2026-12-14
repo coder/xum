@@ -4,7 +4,6 @@ import type { JSONSchema7 } from "@ai-sdk/provider";
 import {
   validateJsonSchemaSubset,
   validateJsonSchemaSubsetSchema,
-  type JsonSchemaSourceOptions,
   type JsonSchemaValidationError,
 } from "@/common/utils/jsonSchemaSubset";
 import { normalizeWorkflowAgentReportPayloadForHostSchema } from "@/common/utils/tools/workflowReportPayload";
@@ -22,12 +21,7 @@ function requireOutputSchema(config: ToolConfiguration): Record<string, unknown>
   if (outputSchema == null) {
     throw new Error("agent_report needs the task's structured-output schema.");
   }
-  if (
-    !validateJsonSchemaSubsetSchema(outputSchema, {
-      requireObjectSchema: true,
-      taskOutputSchema: config.workflowAgentOutputSchemaFromTask,
-    }).success
-  ) {
+  if (!validateJsonSchemaSubsetSchema(outputSchema, { requireObjectSchema: true }).success) {
     throw new Error("Invalid workflow agent output schema for agent_report.");
   }
   return outputSchema as Record<string, unknown>;
@@ -36,13 +30,11 @@ function requireOutputSchema(config: ToolConfiguration): Record<string, unknown>
 /** The validation failure of `value` against the output schema, or null when it conforms. */
 function validationFailure(
   outputSchema: Record<string, unknown>,
-  value: unknown,
-  source: JsonSchemaSourceOptions
+  value: unknown
 ): Extract<AgentReportResult, { success: false }> | null {
   const validation = validateJsonSchemaSubset(
     outputSchema,
-    normalizeWorkflowAgentReportPayloadForHostSchema(outputSchema, value),
-    source
+    normalizeWorkflowAgentReportPayloadForHostSchema(outputSchema, value)
   );
   return validation.success
     ? null
@@ -55,12 +47,11 @@ function validationFailure(
 
 /**
  * Submits the task's structured output. The reader takes it from the call in history when the
- * task's final report is taken (TaskService for a sub-agent, `xum run` for its run), so the
+ * task's final report is taken (TaskService for a workflow step, `xum run` for its run), so the
  * call wakes no one.
  */
 export const createAgentReportTool: ToolFactory = (config: ToolConfiguration) => {
   const outputSchema = requireOutputSchema(config);
-  const source = { taskOutputSchema: config.workflowAgentOutputSchemaFromTask };
   // Providers get an OpenAI-compatible schema; the host validates against the full one.
   const providerFacingSchema = sanitizeWorkflowAgentReportSchemaForOpenAI(
     outputSchema
@@ -73,7 +64,7 @@ export const createAgentReportTool: ToolFactory = (config: ToolConfiguration) =>
           outputSchema,
           value
         );
-        const failure = validationFailure(outputSchema, normalizedValue, source);
+        const failure = validationFailure(outputSchema, normalizedValue);
         return failure
           ? { success: false, error: new Error(failure.message) }
           : { success: true, value: normalizedValue };
@@ -81,7 +72,7 @@ export const createAgentReportTool: ToolFactory = (config: ToolConfiguration) =>
     }),
     execute: (args: unknown): Promise<AgentReportResult> =>
       Promise.resolve(
-        validationFailure(outputSchema, args, source) ?? {
+        validationFailure(outputSchema, args) ?? {
           success: true,
           message: "Structured output recorded.",
         }

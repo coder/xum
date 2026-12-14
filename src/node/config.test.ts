@@ -83,11 +83,10 @@ describe("Config", () => {
     expect(persisted.defaultProjectDir).toBe("/home/user/code");
   });
 
-  // Downgrade: a task row from a build with the task tool's output_schema carries taskOutputSchema.
-  // Config rows load as raw objects, so a build that predates the field (this test's parser on
-  // that build) loads the row, ignores the field and keeps it on save, so an upgrade back still
-  // has the task's schema.
-  it("loads and keeps a task row that carries an output schema", async () => {
+  // Downgrade: the root row of `xum run --output-schema` carries taskOutputSchema. Config rows load
+  // as raw objects, so a build that predates the field (this test's parser on that build) loads
+  // the row, ignores the field and keeps it on save, so an upgrade back still has the run's schema.
+  it("loads and keeps a run's root row that carries an output schema", async () => {
     const projectPath = path.join(tempDir, "repo");
     const taskOutputSchema = { type: "object", properties: { answer: { type: "string" } } };
     const configFile = path.join(tempDir, "config.json");
@@ -100,19 +99,10 @@ describe("Config", () => {
             {
               workspaces: [
                 {
-                  id: "parent-ws",
-                  name: "parent",
-                  path: path.join(projectPath, "parent"),
+                  id: "run-ws",
+                  name: "run",
+                  path: path.join(projectPath, "run"),
                   createdAt: "2026-12-14T00:00:00.000Z",
-                },
-                {
-                  id: "child-ws",
-                  name: "child",
-                  path: path.join(projectPath, "child"),
-                  createdAt: "2026-12-14T00:00:01.000Z",
-                  parentWorkspaceId: "parent-ws",
-                  agentId: "exec",
-                  taskStatus: "running",
                   taskOutputSchema,
                 },
               ],
@@ -124,16 +114,16 @@ describe("Config", () => {
 
     const loaded = config.loadConfigOrDefault();
     expect(config.getConfigLoadError()).toBeNull();
-    const row = loaded.projects.get(projectPath)?.workspaces.find((w) => w.id === "child-ws");
-    expect(row?.taskStatus).toBe("running");
-    const metadata = (await config.getAllWorkspaceMetadata()).find((m) => m.id === "child-ws");
-    expect(metadata?.parentWorkspaceId).toBe("parent-ws");
+    const row = loaded.projects.get(projectPath)?.workspaces.find((w) => w.id === "run-ws");
+    expect(row?.name).toBe("run");
+    const metadata = (await config.getAllWorkspaceMetadata()).find((m) => m.id === "run-ws");
+    expect(metadata?.name).toBe("run");
 
     await flushConfigEdits();
     const persisted = JSON.parse(fs.readFileSync(configFile, "utf-8")) as {
       projects: Array<[string, { workspaces: Array<Record<string, unknown>> }]>;
     };
-    const persistedRow = persisted.projects[0]?.[1].workspaces.find((w) => w.id === "child-ws");
+    const persistedRow = persisted.projects[0]?.[1].workspaces.find((w) => w.id === "run-ws");
     expect(persistedRow?.taskOutputSchema).toEqual(taskOutputSchema);
   });
 

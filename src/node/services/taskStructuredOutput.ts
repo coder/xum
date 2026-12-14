@@ -1,38 +1,41 @@
 /**
- * A task's structured output: the schema its creator asked for, the check of what the task
- * submitted with agent_report, and the prompt that asks a task for its completion. TaskService
- * applies them to sub-agents and `xum run --output-schema` to its run.
+ * A task's structured output: the schema of the result it owes, the check of what it submitted
+ * with agent_report, and the prompt that asks a task for its completion. TaskService applies them
+ * to workflow steps and `xum run --output-schema` to its run.
  */
 import type { ErrorEvent } from "@/common/types/stream";
 import {
   formatJsonSchemaValidationErrors,
   validateJsonSchemaSubset,
   validateJsonSchemaSubsetSchema,
-  type JsonSchemaSourceOptions,
   type JsonSchemaValidationError,
 } from "@/common/utils/jsonSchemaSubset";
 import { normalizeWorkflowAgentReportPayloadForHostSchema } from "@/common/utils/tools/workflowReportPayload";
 import { TASK_RECOVERY_DIAGNOSTIC_MAX_CHARS } from "@/constants/agentMessaging";
 
-/** The fields of a workspace row (config entry or metadata) that hold a task's schema. */
+/** The fields of a workspace row (config entry or metadata) that decide the schema it owes. */
 interface TaskOutputSchemaSource {
   workflowTask?: { outputSchema?: unknown } | null;
   taskOutputSchema?: unknown;
+  parentWorkspaceId?: string | null;
 }
 
 /**
- * The schema of the structured result a task owes, or undefined for a task that reports prose.
+ * The schema of the structured result a workspace owes, or undefined for one that reports prose.
  * A workflow step's is its spec's (a legacy run may hold one strict validation now rejects; the
- * callers' legacy checks decide that case). Any other task's is its creator's task
- * output_schema, validated at spawn: one this build rejects (a hand edit, or a newer build's
- * wider subset) reads as none, so the task still finishes instead of failing every turn.
+ * callers' legacy checks decide that case). The only other one is `xum run --output-schema`'s,
+ * on its run's root row: a sub-agent's row may still carry the field, which an earlier build's
+ * task output_schema wrote, and owes nothing for it, so no model-written schema reaches the
+ * host's validator (Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-14, Option C). A
+ * run's schema this build rejects (a hand edit, or a newer build's wider subset) reads as none,
+ * so the run still finishes instead of failing every turn.
  */
 export function resolveTaskOutputSchema(workspace: TaskOutputSchemaSource): unknown {
   if (workspace.workflowTask != null) return workspace.workflowTask.outputSchema;
   const schema = workspace.taskOutputSchema;
-  return schema !== undefined &&
-    validateJsonSchemaSubsetSchema(schema, { requireObjectSchema: true, taskOutputSchema: true })
-      .success
+  return workspace.parentWorkspaceId == null &&
+    schema !== undefined &&
+    validateJsonSchemaSubsetSchema(schema, { requireObjectSchema: true }).success
     ? schema
     : undefined;
 }
@@ -54,21 +57,19 @@ export function normalizeReportStructuredOutput<T extends { structuredOutput?: u
 
 /**
  * Why a report's structured output fails `schema`, or null when it conforms. A missing one
- * fails: a task with a schema owes it. `stepId` names a workflow step in the diagnostic;
- * `taskOutputSchema` marks a task output schema (see JsonSchemaSourceOptions).
+ * fails: a task with a schema owes it. `stepId` names a workflow step in the diagnostic.
  */
 export function structuredOutputDiagnostic(
   schema: unknown,
   reportArgs: { structuredOutput?: unknown },
-  options: { stepId?: string } & JsonSchemaSourceOptions = {}
+  options: { stepId?: string } = {}
 ): string | null {
   const errors: readonly JsonSchemaValidationError[] =
     reportArgs.structuredOutput === undefined
       ? [{ path: "$.structuredOutput", message: "Required property is missing" }]
       : schemaErrors(
           schema,
-          normalizeWorkflowAgentReportPayloadForHostSchema(schema, reportArgs.structuredOutput),
-          options
+          normalizeWorkflowAgentReportPayloadForHostSchema(schema, reportArgs.structuredOutput)
         );
   if (errors.length === 0) return null;
   const stepLabel = options.stepId ? ` for workflow step ${options.stepId}` : "";
@@ -76,12 +77,8 @@ export function structuredOutputDiagnostic(
   return `agent_report structuredOutput failed schema validation${stepLabel}: ${errorSummary}`;
 }
 
-function schemaErrors(
-  schema: unknown,
-  value: unknown,
-  options: JsonSchemaSourceOptions
-): readonly JsonSchemaValidationError[] {
-  const validation = validateJsonSchemaSubset(schema, value, options);
+function schemaErrors(schema: unknown, value: unknown): readonly JsonSchemaValidationError[] {
+  const validation = validateJsonSchemaSubset(schema, value);
   return validation.success ? [] : validation.errors;
 }
 
@@ -178,9 +175,6 @@ export function checkReportStructuredOutput<T extends { structuredOutput?: unkno
   const validationMessage =
     schema === undefined || allowLegacyInvalidOutputSchema
       ? null
-      : structuredOutputDiagnostic(schema, reportArgs, {
-          stepId: workspace?.workflowTask?.stepId,
-          taskOutputSchema: workspace?.workflowTask == null,
-        });
+      : structuredOutputDiagnostic(schema, reportArgs, { stepId: workspace?.workflowTask?.stepId });
   return { reportArgs, validationMessage };
 }

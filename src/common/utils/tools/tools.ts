@@ -360,17 +360,11 @@ export interface ToolConfiguration {
    */
   goalToolContext?: GoalToolContext;
   /**
-   * The JSON Schema subset of this task's structured output (resolveTaskOutputSchema: a
-   * workflow step's, or its creator's task output_schema; the name predates the second). Only
-   * a task with one gets agent_report, whose input schema it is.
+   * The JSON Schema subset of this workspace's structured result (resolveTaskOutputSchema: a
+   * workflow step's, or `xum run --output-schema`'s on its run's root; the name predates the
+   * second). Only a workspace with one gets agent_report, whose input schema it is.
    */
   workflowAgentOutputSchema?: unknown;
-  /**
-   * workflowAgentOutputSchema is a sub-agent's task output_schema, which a model wrote, not a
-   * workflow step's or `xum run --output-schema`'s: it compiles on the bounded task-schema
-   * validators, which stop at the first error.
-   */
-  workflowAgentOutputSchemaFromTask?: boolean;
   /** A sub-agent (child task) workspace. */
   isSubagent?: boolean;
   /** A scratch chat (no repository). */

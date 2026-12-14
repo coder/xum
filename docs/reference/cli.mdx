@@ -112,7 +112,7 @@ Exit codes for CLI Goal Runs:
 
 ### Structured results
 
-`--output-schema` asks the agent for a JSON object instead of prose. Pass the schema inline or as `@<file>` (relative to the current directory). It must be a draft-07 object schema without `$ref`, the subset the `task` tool's `output_schema` and workflow `schema` take. The agent gets `agent_report`, whose input schema it is, and is told to call it before its final message.
+`--output-schema` asks the agent for a JSON object instead of prose. Pass the schema inline or as `@<file>` (relative to the current directory). It must be a draft-07 object schema without `$ref`, the subset a workflow step's `schema` takes. The agent gets `agent_report`, whose input schema it is, and is told to call it before its final message.
 
 ```bash
 xum run --quiet --output-schema '{"type":"object","properties":{"verdict":{"enum":["pass","fail"]}},"required":["verdict"]}' "Review the diff"

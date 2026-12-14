@@ -862,7 +862,7 @@ async function main(): Promise<number> {
     runtimeConfig,
     runtimeIdentity: dockerWorkspace,
     // In the run workspace's metadata, not a runtime extra tool: extras reach every workspace
-    // of the run, so a sub-agent would get the run's schema instead of its own output_schema.
+    // of the run, so a sub-agent would owe the run's result too.
     // The result is read back from history after the run (readStructuredResult).
     taskOutputSchema: outputSchema,
   });

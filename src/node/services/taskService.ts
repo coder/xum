@@ -1570,8 +1570,6 @@ interface TaskLaunchPlan {
   skipInitHook: boolean;
   preferredTrunkBranch?: string;
   workflowTask?: TaskCreateArgs["workflowTask"];
-  /** The task output schema for the row (a new reservation's) to persist. */
-  taskOutputSchema?: unknown;
   bestOf?: TaskCreateArgs["bestOf"];
   onRefusal?: TaskCreateArgs["onRefusal"];
   attentionPolicy?: TaskCreateArgs["attentionPolicy"];
@@ -8267,7 +8265,6 @@ export class TaskService implements AgentTaskIntegration {
       taskAiPins: plan.taskAiPins,
       skipInitHook: plan.skipInitHook,
       workflowTask: plan.args.workflowTask,
-      taskOutputSchema: plan.args.taskOutputSchema,
       bestOf: plan.normalizedBestOf,
       onRefusal: plan.args.onRefusal,
       attentionPolicy: plan.args.attentionPolicy,
@@ -8599,7 +8596,6 @@ export class TaskService implements AgentTaskIntegration {
           agentId: plan.agentId,
           agentType: plan.agentType,
           workflowTask: plan.workflowTask,
-          taskOutputSchema: plan.taskOutputSchema,
           bestOf: plan.bestOf,
           taskStatus: canceledInsideCommit ? "interrupted" : plan.status,
           taskLaunchError: canceledInsideCommit ? TASK_RESERVATION_CANCELED_MESSAGE : undefined,
@@ -10651,7 +10647,6 @@ export class TaskService implements AgentTaskIntegration {
       parentWorkspaceId,
       agentType: plan.agentType,
       workflowTask: plan.args.workflowTask,
-      taskOutputSchema: plan.args.taskOutputSchema,
       bestOf: plan.normalizedBestOf,
       taskStatus: "running",
       // Direct (unqueued) launch: this write is the admission, so it stamps the attempt id the
@@ -11240,7 +11235,6 @@ export class TaskService implements AgentTaskIntegration {
       agentId: plan.agentId,
       agentType: plan.agentType,
       workflowTask: plan.args.workflowTask,
-      taskOutputSchema: plan.args.taskOutputSchema,
       bestOf: plan.normalizedBestOf,
       taskStatus: "queued",
       // Never admitted: the queue drain's launch CAS rotates it and takes ownership.
@@ -19889,7 +19883,6 @@ export class TaskService implements AgentTaskIntegration {
       skipInitHook: request.skipInitHook,
       preferredTrunkBranch: task.taskTrunkBranch,
       workflowTask: task.workflowTask,
-      taskOutputSchema: task.taskOutputSchema,
       bestOf: this.getEffectiveTaskGroup(taskId, task),
       attemptId,
       launchLease,
@@ -21234,10 +21227,7 @@ export class TaskService implements AgentTaskIntegration {
     const outputSchema = resolveTaskOutputSchema(entry.workspace);
     const acceptsSchemaShapedWorkflowReport =
       outputSchema !== undefined &&
-      validateJsonSchemaSubsetSchema(outputSchema, {
-        requireObjectSchema: true,
-        taskOutputSchema: entry.workspace.workflowTask == null,
-      }).success;
+      validateJsonSchemaSubsetSchema(outputSchema, { requireObjectSchema: true }).success;
     // Missing finish reasons are not proof of a clean stop: providers may omit them and metadata
     // collection may time out. Only explicit `stop` can promote the final assistant response to the
     // terminal report; otherwise recovery asks the child to finish instead of finalizing an update.

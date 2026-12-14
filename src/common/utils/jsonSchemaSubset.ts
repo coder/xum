@@ -1,5 +1,4 @@
 import Ajv, { type AnySchema, type ErrorObject, type ValidateFunction } from "ajv";
-import { MAX_TASK_SCHEMAS_PER_AJV_INSTANCE } from "@/common/constants/jsonSchema";
 import { isObjectType, listOf, requiredPropertyNames } from "@/common/utils/tools/schemaSanitizer";
 
 export interface JsonSchemaValidationError {
@@ -22,61 +21,17 @@ export function formatJsonSchemaValidationErrors(
 
 // `addUsedSchema: false` keeps a schema's `$id` out of the shared instance, so a verdict never
 // depends on an earlier call; `ownProperties` makes an omitted `constructor` field absent instead
-// of Object's own function. `allErrors` collects every failure, which a model-supplied schema can
-// multiply (items × required properties) into hundreds of thousands of errors, so its pool stops
-// at the first one.
-const createAjv = (allErrors: boolean) =>
-  new Ajv({
-    allErrors,
-    strict: false,
-    addUsedSchema: false,
-    ownProperties: true,
-    // checkSchema runs the one meta-schema check and reports each error it finds; compiling a
-    // schema that passed it does not check it again.
-    validateSchema: false,
-  });
-
-/**
- * Validators compiled on one Ajv instance, by schema text. Ajv keeps every validator it compiled
- * until the instance itself is dropped, so a pool bounds its memory by starting a new instance
- * and cache once `maxSchemas` distinct schemas are compiled.
- */
-interface ValidatorPool {
-  ajv: Ajv;
-  readonly validators: Map<string, ValidateFunction>;
-  readonly maxSchemas: number;
-  readonly allErrors: boolean;
-}
-
-/**
- * Workflow and `xum run` schemas: the user writes them. Compiled once per process (the host check
- * runs on every agent_report call), and a failed check reports every error.
- */
-const workflowValidators: ValidatorPool = {
-  ajv: createAjv(true),
-  validators: new Map(),
-  maxSchemas: Number.POSITIVE_INFINITY,
+// of Object's own function.
+const ajv = new Ajv({
   allErrors: true,
-};
-/** Task output schemas: a model writes them, so their validators and their errors stay bounded. */
-const taskSchemaValidators: ValidatorPool = {
-  ajv: createAjv(false),
-  validators: new Map(),
-  maxSchemas: MAX_TASK_SCHEMAS_PER_AJV_INSTANCE,
-  allErrors: false,
-};
-
-/**
- * `taskOutputSchema`: the schema is a task output schema a model wrote (the task tool's
- * output_schema), not a workflow step's or `xum run --output-schema`'s.
- */
-export interface JsonSchemaSourceOptions {
-  taskOutputSchema?: boolean;
-}
-
-function poolFor(options: JsonSchemaSourceOptions | undefined): ValidatorPool {
-  return options?.taskOutputSchema === true ? taskSchemaValidators : workflowValidators;
-}
+  strict: false,
+  addUsedSchema: false,
+  ownProperties: true,
+  // checkSchema runs the one meta-schema check and reports each error it finds; compiling a
+  // schema that passed it does not check it again.
+  validateSchema: false,
+});
+const validatorCache = new Map<string, ValidateFunction>();
 
 const DRAFT_07_SCHEMA_URIS = new Set([
   "http://json-schema.org/draft-07/schema#",
@@ -133,18 +88,17 @@ function rootRuleError(
  */
 export function validateJsonSchemaSubsetSchema(
   schema: unknown,
-  options: { requireObjectSchema?: boolean } & JsonSchemaSourceOptions
+  options: { requireObjectSchema?: boolean }
 ): JsonSchemaSubsetValidationResult {
-  const checked = checkSchema(schema, options.requireObjectSchema === true, poolFor(options));
+  const checked = checkSchema(schema, options.requireObjectSchema === true);
   return "validate" in checked ? { success: true } : checked;
 }
 
 export function validateJsonSchemaSubset(
   schema: unknown,
-  value: unknown,
-  options?: JsonSchemaSourceOptions
+  value: unknown
 ): JsonSchemaSubsetValidationResult {
-  const checked = checkSchema(schema, false, poolFor(options));
+  const checked = checkSchema(schema, false);
   if (!("validate" in checked)) {
     return checked;
   }
@@ -159,8 +113,7 @@ export function validateJsonSchemaSubset(
 /** The subset check of validateJsonSchemaSubsetSchema; a schema it accepts comes back compiled. */
 function checkSchema(
   schema: unknown,
-  workflow: boolean,
-  pool: ValidatorPool
+  workflow: boolean
 ): { validate: ValidateFunction } | SchemaFailure {
   if (!isPlainRecord(schema)) {
     return schemaError("$", "Schema must be an object");
@@ -172,31 +125,24 @@ function checkSchema(
   }
 
   try {
-    // The workflow instance checks every schema against the meta-schema: it is never replaced, so
-    // the meta-schema compiles once.
-    const meta = workflowValidators.ajv;
-    if (!meta.validateSchema(schema)) {
+    if (!ajv.validateSchema(schema)) {
       // The meta-schema validated the schema itself, so the schema is the value its errors read.
-      return { success: false, errors: normalizeAjvErrors(meta.errors ?? [], schema) };
+      return { success: false, errors: normalizeAjvErrors(ajv.errors ?? [], schema) };
     }
-    return { validate: compileSchema(pool, schema) };
+    return { validate: compileSchema(schema) };
   } catch (error) {
     return schemaError("$", error instanceof Error ? error.message : "Invalid schema");
   }
 }
 
-function compileSchema(pool: ValidatorPool, schema: unknown): ValidateFunction {
+function compileSchema(schema: unknown): ValidateFunction {
   const key = JSON.stringify(schema);
-  const cached = pool.validators.get(key);
+  const cached = validatorCache.get(key);
   if (cached != null) {
     return cached;
   }
-  if (pool.validators.size >= pool.maxSchemas) {
-    pool.ajv = createAjv(pool.allErrors);
-    pool.validators.clear();
-  }
-  const validate = pool.ajv.compile(schema as AnySchema);
-  pool.validators.set(key, validate);
+  const validate = ajv.compile(schema as AnySchema);
+  validatorCache.set(key, validate);
   return validate;
 }
 

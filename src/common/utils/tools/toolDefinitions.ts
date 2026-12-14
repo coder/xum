@@ -115,7 +115,6 @@ import { TASK_FAMILY_MESSAGE_MAX_CHARS } from "@/constants/taskMessages";
 import {
   INSTANCE_DISCOVERY_DEFAULT_LIMIT,
   INSTANCE_DISCOVERY_MAX_LIMIT,
-  TASK_OUTPUT_SCHEMA_MAX_BYTES,
 } from "@/constants/agentMessaging";
 import {
   AskUserQuestionQuestionSchema,
@@ -338,13 +337,6 @@ const WorkspaceTaskTargetSchema = z
   .strict();
 
 /** Shared validation across both task-arg schema variants (with/without `isolation`). */
-/** The sub-agent-only task arguments a workspace task refuses, and why. */
-const WORKSPACE_TASK_REFUSED_ARGS = [
-  { field: "desktop", message: "Workspace tasks do not accept desktop targeting" },
-  { field: "n", message: "Workspace tasks do not support n yet" },
-  { field: "output_schema", message: "Workspace tasks do not accept output_schema" },
-] as const;
-
 function refineTaskToolAgentArgs(
   args: {
     kind?: "subagent" | "workspace" | null;
@@ -354,7 +346,6 @@ function refineTaskToolAgentArgs(
     n?: number | null;
     desktop?: "shared" | "isolated" | null;
     workspace?: { mode?: "new" | "fork" | "existing" | null; workspaceId?: string | null } | null;
-    output_schema?: Record<string, unknown> | null;
   },
   ctx: z.RefinementCtx
 ): void {
@@ -363,18 +354,27 @@ function refineTaskToolAgentArgs(
   const hasSubagentType = typeof args.subagent_type === "string" && args.subagent_type.length > 0;
 
   if (kind === "workspace") {
-    for (const { field, message } of WORKSPACE_TASK_REFUSED_ARGS) {
-      if (args[field] != null) {
-        ctx.addIssue({ code: z.ZodIssueCode.custom, message, path: [field] });
-      }
-    }
     // Workspace tasks accept agentId (agent mode for the launched turn, e.g. "plan") but keep
     // rejecting the deprecated sub-agent alias subagent_type.
+    if (args.desktop != null) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: "Workspace tasks do not accept desktop targeting",
+        path: ["desktop"],
+      });
+    }
     if (hasSubagentType) {
       ctx.addIssue({
         code: z.ZodIssueCode.custom,
         message: "Workspace tasks do not accept subagent_type",
         path: ["subagent_type"],
+      });
+    }
+    if (args.n != null) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: "Workspace tasks do not support n yet",
+        path: ["n"],
       });
     }
     if ((args.workspace?.mode ?? "new") === "fork") {
@@ -464,12 +464,6 @@ const taskToolBaseShape = {
     .nullish()
     .describe(
       'Speed override; a model slug ending in "-fast" also asks for fast. Fast costs about 2x; ignored on models without it. If an endpoint rejects it, relaunch "standard". Only when the user or an invoked skill asks; default inherits Settings, then yours. Stays pinned when reawakened.'
-    ),
-  output_schema: z
-    .record(z.string(), z.unknown())
-    .nullish()
-    .describe(
-      `JSON Schema (draft-07, object root, at most ${TASK_OUTPUT_SCHEMA_MAX_BYTES / 1024} KiB; only type, properties, required, additionalProperties, one items schema, enum, const, min/max bounds) of a structured result you need: the child must submit a matching object with agent_report, and its report carries it as structuredOutput. Omit for a prose report.`
     ),
 };
 

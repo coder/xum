@@ -903,38 +903,6 @@ describe("TaskService", () => {
     expect(tasks.map((task) => task.taskSticky)).toEqual([undefined, undefined]);
   });
 
-  // The task tool's output_schema: the child's structured-output contract, read on every turn
-  // (agent_report, the prompt) and at finalization, so its row keeps it whether it launched at
-  // once or waited in the queue, and its metadata carries it to the turn builder.
-  test("create persists the task's output schema for admitted and queued tasks", async () => {
-    const config = await createTestConfig(rootDir);
-    stubStableIds(config, ["aaaaaaaaaa", "bbbbbbbbbb"], "cccccccccc");
-    const { parentId } = await saveLocalParentWorkspace(config, rootDir);
-    await config.editConfig((cfg) => {
-      cfg.taskSettings = { maxParallelAgentTasks: 1, maxTaskNestingDepth: 3 };
-      return cfg;
-    });
-    const { workspaceService } = createWorkspaceServiceMocks();
-    const { taskService } = createTaskServiceHarness(config, { workspaceService });
-    const taskOutputSchema = {
-      type: "object",
-      properties: { answer: { type: "string" } },
-      required: ["answer"],
-      additionalProperties: false,
-    };
-
-    const admitted = await createAgentTask(taskService, parentId, "one", { taskOutputSchema });
-    const queued = await createAgentTask(taskService, parentId, "two", { taskOutputSchema });
-
-    assert(admitted.success && queued.success);
-    expect(queued.data.status).toBe("queued");
-    for (const taskId of [admitted.data.taskId, queued.data.taskId]) {
-      expect(findWorkspaceInConfig(config, taskId)?.taskOutputSchema).toEqual(taskOutputSchema);
-      const metadata = (await config.getAllWorkspaceMetadata()).find((m) => m.id === taskId);
-      expect(metadata?.taskOutputSchema).toEqual(taskOutputSchema);
-    }
-  });
-
   test("resolveWorkspaceModelFallbackChain honors taskOnRefusal opt-out", async () => {
     const config = await createTestConfig(rootDir);
 

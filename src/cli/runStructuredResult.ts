@@ -23,8 +23,8 @@ import { readBridgeCalls } from "@/node/services/xumToolBridge/bridgeCallLog";
 
 /**
  * The --output-schema value: inline JSON, or `@<path>` (relative to `cwd`) of a JSON file, or
- * undefined without the flag. The schema must be one agent_report takes, so it is checked as
- * the task tool checks output_schema.
+ * undefined without the flag. The schema must be one agent_report takes, so it is checked as a
+ * workflow step's is.
  */
 export async function readOutputSchemaOption(
   value: string | undefined,

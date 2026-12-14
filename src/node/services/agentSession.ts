@@ -4640,7 +4640,7 @@ export class AgentSession {
     runtimeIdentity?: CliWorkspaceIdentity | null;
     /**
      * `xum run --output-schema`: the run's workspace owes this structured result, so it gets
-     * agent_report the way a task with an output_schema does, and its sub-agents do not.
+     * agent_report the way a workflow step does, and its sub-agents do not.
      */
     taskOutputSchema?: Record<string, unknown>;
   }): Promise<void> {

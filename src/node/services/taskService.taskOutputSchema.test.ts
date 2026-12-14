@@ -110,6 +110,6 @@ describe("TaskService: a sub-agent row that carries a task output schema", () =>
 
     const report = await child.readReport();
     expect(report?.reportMarkdown).toBe("Found it.");
-    expect(report).not.toHaveProperty("structuredOutput");
+    expect(report?.structuredOutput).toBeUndefined();
   });
 });

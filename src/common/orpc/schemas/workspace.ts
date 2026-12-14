@@ -133,7 +133,7 @@ export const WorkflowTaskMetadataSchema = z.object({
 // Loose (unknown) for the same self-healing reason: resolveTaskOutputSchema checks it at use.
 export const TaskOutputSchemaFieldSchema = z.unknown().optional().meta({
   description:
-    "JSON Schema subset of the structured result this workspace owes: its creator's task output_schema, or the run's `xum run --output-schema`. agent_report submits it and the final report carries it. A workflow step's schema lives in workflowTask.outputSchema instead. Builds before this field ignore it.",
+    "JSON Schema subset of the structured result this workspace owes: the run's `xum run --output-schema`, on the run's root workspace only (a sub-agent's is ignored). agent_report submits it and the final report carries it. A workflow step's schema lives in workflowTask.outputSchema instead. Builds before this field ignore it.",
 });
 
 /**

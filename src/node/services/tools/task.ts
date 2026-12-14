@@ -26,13 +26,8 @@ import {
   type TaskCreateResult,
 } from "@/node/services/taskService";
 import { raceWithAbortAndTimeout } from "@/node/utils/concurrency/withTimeout";
-import { TASK_OUTPUT_SCHEMA_MAX_BYTES } from "@/constants/agentMessaging";
 
 import { buildTaskGroupLaunches } from "@/common/utils/tools/taskGroups";
-import {
-  formatJsonSchemaValidationErrors,
-  validateJsonSchemaSubsetSchema,
-} from "@/common/utils/jsonSchemaSubset";
 import { pageTaskReportForResult } from "@/common/utils/tools/pageToolText";
 import {
   emitChatEventBestEffort,
@@ -833,108 +828,6 @@ function bashOnlySpawnField(config: ToolConfiguration): { spawnedFromBashOnly?: 
   return config.bashVariant === "bashOnly" ? { spawnedFromBashOnly: true } : {};
 }
 
-/**
- * The keywords a model-supplied output_schema may use. Under them each value of the child's
- * result meets one schema node, so the host's synchronous check of it is linear in its size.
- * Regexes (pattern), uniqueItems' pairwise compare, formats and composition (anyOf, allOf, if)
- * are outside it: a crafted schema and result can block the event loop for seconds (Codex
- * security review).
- */
-const MODEL_SCHEMA_KEYWORDS = new Set([
-  "type",
-  "properties",
-  "required",
-  "additionalProperties",
-  "items",
-  "enum",
-  "const",
-  "minimum",
-  "maximum",
-  "exclusiveMinimum",
-  "exclusiveMaximum",
-  "multipleOf",
-  "minLength",
-  "maxLength",
-  "minItems",
-  "maxItems",
-  "minProperties",
-  "maxProperties",
-  "title",
-  "description",
-  "default",
-  "examples",
-  "$schema",
-  "$comment",
-]);
-
-/**
- * The path of the first keyword outside MODEL_SCHEMA_KEYWORDS in a schema, or of an items list
- * (a tuple, one schema per position, whose compile cost grows with the list), if any.
- */
-function unsupportedKeywordPath(schema: unknown, path: string): string | undefined {
-  if (schema == null || typeof schema !== "object") return undefined;
-  const unsupported = Object.keys(schema).find((key) => !MODEL_SCHEMA_KEYWORDS.has(key));
-  if (unsupported != null) return `${path}.${unsupported}`;
-  if (Array.isArray((schema as { items?: unknown }).items)) return `${path}.items`;
-  return firstFound(
-    Object.entries(schema).flatMap(([key, value]) => subschemasOf(key, value, `${path}.${key}`))
-  );
-}
-
-/** The subschemas a keyword holds: each property's, items' and additionalProperties'. */
-function subschemasOf(key: string, value: unknown, path: string): Array<[unknown, string]> {
-  if (key === "properties" && value != null && typeof value === "object") {
-    return Object.entries(value).map(([name, schema]): [unknown, string] => [
-      schema,
-      `${path}.${name}`,
-    ]);
-  }
-  return key === "items" || key === "additionalProperties" ? [[value, path]] : [];
-}
-
-function firstFound(entries: Array<[unknown, string]>): string | undefined {
-  for (const [item, path] of entries) {
-    const found = unsupportedKeywordPath(item, path);
-    if (found != null) return found;
-  }
-  return undefined;
-}
-
-/**
- * The create field for a task's output_schema. A model picks it, and the host compiles it and
- * checks the child's result against it in the event loop, so it is capped in size and may use
- * only MODEL_SCHEMA_KEYWORDS: both checks run before the schema ever reaches Ajv. agent_report
- * then takes it as its input schema, which providers and the host validator must both accept,
- * so one they reject fails the call too.
- */
-function taskOutputSchemaField(outputSchema: Record<string, unknown> | null | undefined): {
-  taskOutputSchema?: Record<string, unknown>;
-} {
-  if (outputSchema == null) return {};
-  const bytes = Buffer.byteLength(JSON.stringify(outputSchema), "utf8");
-  if (bytes > TASK_OUTPUT_SCHEMA_MAX_BYTES) {
-    throw new Error(
-      `task: output_schema is ${bytes} bytes of JSON; a model-supplied schema may have at most ${TASK_OUTPUT_SCHEMA_MAX_BYTES}`
-    );
-  }
-  const unsupportedPath = unsupportedKeywordPath(outputSchema, "$");
-  if (unsupportedPath != null) {
-    throw new Error(
-      `task: output_schema may use only type, properties, required, additionalProperties, items (one schema, not a list), enum, const, min/max bounds and annotations: ${unsupportedPath}`
-    );
-  }
-  const schemaCheck = validateJsonSchemaSubsetSchema(outputSchema, {
-    requireObjectSchema: true,
-    taskOutputSchema: true,
-  });
-  if (!schemaCheck.success) {
-    throw new Error(
-      `task: output_schema is not a supported JSON Schema: ${formatJsonSchemaValidationErrors(schemaCheck.errors)}`
-    );
-  }
-  return { taskOutputSchema: outputSchema };
-}
-
 export const createTaskTool: ToolFactory = (config: ToolConfiguration) => {
   // Only advertise the `isolation` parameter where sharing the parent checkout is supported (see
   // supportsSharedIsolation). Elsewhere the field is omitted from the schema entirely, so it never
@@ -984,7 +877,6 @@ export const createTaskTool: ToolFactory = (config: ToolConfiguration) => {
         isolation,
         desktop,
         workspace,
-        output_schema,
       } = validatedArgs;
 
       // Explicit per-launch model/thinking/speed overrides. Omitted by default so delegated work
@@ -1135,9 +1027,6 @@ export const createTaskTool: ToolFactory = (config: ToolConfiguration) => {
         throw new Error("task tool input validation failed: expected agent task args");
       }
 
-      // Before any child exists.
-      const outputSchemaField = taskOutputSchemaField(output_schema);
-
       const taskGroupLaunches = buildTaskGroupLaunches({ prompt, n });
       const taskGroupCount = taskGroupLaunches.length;
       const taskGroupId =
@@ -1174,7 +1063,6 @@ export const createTaskTool: ToolFactory = (config: ToolConfiguration) => {
           serviceTier: aiOverrides.serviceTier,
           ...(isolation != null ? { isolation } : {}),
           ...(desktop != null ? { desktop } : {}),
-          ...outputSchemaField,
           ...(parentRuntimeAiSettings != null ? { parentRuntimeAiSettings } : {}),
           ...bashOnlySpawnField(config),
           attentionPolicy,
