@@ -48,6 +48,7 @@ export function makeWorkspaceHostFake(overrides: Partial<WorkspaceHost> = {}): W
     disposeQueueCut: () => false,
     onQueuedMessageChanged: () => () => undefined,
     getActiveTurnGeneration: () => undefined,
+    getContextMutationEpoch: () => 0,
     onWorkspaceTurnSettled: () => () => undefined,
     onWorkspaceTurnSuperseded: () => () => undefined,
     archive: () => Promise.resolve(Ok({ kind: "archived" })),

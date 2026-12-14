@@ -18049,6 +18049,10 @@ export class WorkspaceService
     return this.sessions.get(workspaceId.trim())?.getActiveTurnGeneration();
   }
 
+  getContextMutationEpoch(workspaceId: string): number {
+    return this.contextMutationGate.epoch(workspaceId);
+  }
+
   onWorkspaceTurnSettled(
     listener: (workspaceId: string, turnGeneration: symbol) => void
   ): () => void {

@@ -1050,7 +1050,7 @@ export const BashOnlyTaskSendMessageToolArgsSchema = TaskSendMessageToolArgsSche
     .boolean()
     .nullish()
     .describe(
-      "True: block until your own descendant answers this message and print the answer. Default: return once the message is delivered or queued."
+      "True: wake your own descendant if it is idle, block until it answers this message and print the answer. Default: return once the message is delivered or queued; to your own descendant only while another xum tool call holds its output, else the send is refused."
     ),
 }).strict();
 
