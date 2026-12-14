@@ -15,19 +15,22 @@ import { bridgeCallsByBashCall } from "@/common/utils/tools/bridgeCalls";
 import { findLatestAgentReportInHistory } from "@/node/services/agentReportParts";
 import type { HistoryService } from "@/node/services/historyService";
 import {
+  buildTaskCompletionRecoveryMessage,
   normalizeReportStructuredOutput,
   structuredOutputDiagnostic,
 } from "@/node/services/taskStructuredOutput";
 import { readBridgeCalls } from "@/node/services/xumToolBridge/bridgeCallLog";
 
 /**
- * The --output-schema value: inline JSON, or `@<path>` (relative to `cwd`) of a JSON file. The
- * schema must be one agent_report takes, so it is checked as the task tool checks output_schema.
+ * The --output-schema value: inline JSON, or `@<path>` (relative to `cwd`) of a JSON file, or
+ * undefined without the flag. The schema must be one agent_report takes, so it is checked as
+ * the task tool checks output_schema.
  */
 export async function readOutputSchemaOption(
-  value: string,
+  value: string | undefined,
   cwd: string
-): Promise<Result<Record<string, unknown>, string>> {
+): Promise<Result<Record<string, unknown> | undefined, string>> {
+  if (value === undefined) return Ok(undefined);
   let text = value;
   if (value.startsWith("@")) {
     const file = path.resolve(cwd, value.slice(1));
@@ -82,4 +85,38 @@ export async function readStructuredResult(params: {
   return diagnostic == null
     ? { ok: true, result: submitted.structuredOutput }
     : { ok: false, diagnostic };
+}
+
+type StructuredResultRead = Awaited<ReturnType<typeof readStructuredResult>>;
+
+/**
+ * The run's structured result, or undefined when it asked for none or `stopped` (a budget or
+ * goal stop, which keeps its exit code). A run whose turns ended without a valid result gets one
+ * follow-up that asks for it with the validator's diagnostic, as a sub-agent's recovery prompt
+ * does; still none fails the run.
+ */
+export async function collectStructuredResult(params: {
+  schema: Record<string, unknown> | undefined;
+  stopped: () => boolean;
+  read: (schema: Record<string, unknown>) => Promise<StructuredResultRead>;
+  askAgain: (prompt: string) => Promise<void>;
+}): Promise<unknown> {
+  const { schema } = params;
+  if (schema === undefined || params.stopped()) return undefined;
+  let read = await params.read(schema);
+  if (!read.ok) {
+    await params.askAgain(
+      buildTaskCompletionRecoveryMessage("final_response", true, {
+        reason: "error",
+        structuredOutputDiagnostic: read.diagnostic,
+      })
+    );
+    read = await params.read(schema);
+  }
+  if (read.ok) return read.result;
+  // The follow-up can spend the rest of the budget: that stop keeps its exit code.
+  if (params.stopped()) return undefined;
+  throw new Error(
+    `The agent submitted no valid structured result with agent_report, also after a follow-up: ${read.diagnostic}`
+  );
 }

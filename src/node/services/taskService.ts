@@ -401,10 +401,9 @@ import type { AgentWorkflowRunStrictPin } from "@/node/services/agentWorkflowRun
 import { validateJsonSchemaSubsetSchema } from "@/common/utils/jsonSchemaSubset";
 import {
   buildTaskCompletionRecoveryMessage,
+  checkReportStructuredOutput,
   getTaskCompletionInstruction,
-  normalizeReportStructuredOutput,
   resolveTaskOutputSchema,
-  structuredOutputDiagnostic,
 } from "@/node/services/taskStructuredOutput";
 
 export class AgentReportWaitTimeoutError extends Error {
@@ -24258,19 +24257,11 @@ export class TaskService implements AgentTaskIntegration {
       childWorkspaceId,
       latestEntryBeforeReport
     );
-    const outputSchema =
-      latestEntryBeforeReport != null
-        ? resolveTaskOutputSchema(latestEntryBeforeReport.workspace)
-        : undefined;
-    const reportArgs = normalizeReportStructuredOutput(outputSchema, rawReportArgs);
-    const validationMessage =
-      outputSchema === undefined || allowLegacyInvalidOutputSchema
-        ? null
-        : structuredOutputDiagnostic(
-            outputSchema,
-            reportArgs,
-            latestEntryBeforeReport?.workspace.workflowTask?.stepId
-          );
+    const { reportArgs, validationMessage } = checkReportStructuredOutput(
+      latestEntryBeforeReport?.workspace,
+      rawReportArgs,
+      allowLegacyInvalidOutputSchema
+    );
     if (validationMessage != null) {
       log.warn("Rejecting invalid agent_report structured output", {
         childWorkspaceId,

@@ -337,6 +337,13 @@ const WorkspaceTaskTargetSchema = z
   .strict();
 
 /** Shared validation across both task-arg schema variants (with/without `isolation`). */
+/** The sub-agent-only task arguments a workspace task refuses, and why. */
+const WORKSPACE_TASK_REFUSED_ARGS = [
+  { field: "desktop", message: "Workspace tasks do not accept desktop targeting" },
+  { field: "n", message: "Workspace tasks do not support n yet" },
+  { field: "output_schema", message: "Workspace tasks do not accept output_schema" },
+] as const;
+
 function refineTaskToolAgentArgs(
   args: {
     kind?: "subagent" | "workspace" | null;
@@ -355,34 +362,18 @@ function refineTaskToolAgentArgs(
   const hasSubagentType = typeof args.subagent_type === "string" && args.subagent_type.length > 0;
 
   if (kind === "workspace") {
+    for (const { field, message } of WORKSPACE_TASK_REFUSED_ARGS) {
+      if (args[field] != null) {
+        ctx.addIssue({ code: z.ZodIssueCode.custom, message, path: [field] });
+      }
+    }
     // Workspace tasks accept agentId (agent mode for the launched turn, e.g. "plan") but keep
     // rejecting the deprecated sub-agent alias subagent_type.
-    if (args.desktop != null) {
-      ctx.addIssue({
-        code: z.ZodIssueCode.custom,
-        message: "Workspace tasks do not accept desktop targeting",
-        path: ["desktop"],
-      });
-    }
     if (hasSubagentType) {
       ctx.addIssue({
         code: z.ZodIssueCode.custom,
         message: "Workspace tasks do not accept subagent_type",
         path: ["subagent_type"],
-      });
-    }
-    if (args.n != null) {
-      ctx.addIssue({
-        code: z.ZodIssueCode.custom,
-        message: "Workspace tasks do not support n yet",
-        path: ["n"],
-      });
-    }
-    if (args.output_schema != null) {
-      ctx.addIssue({
-        code: z.ZodIssueCode.custom,
-        message: "Workspace tasks do not accept output_schema",
-        path: ["output_schema"],
       });
     }
     if ((args.workspace?.mode ?? "new") === "fork") {

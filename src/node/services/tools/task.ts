@@ -832,6 +832,24 @@ function bashOnlySpawnField(config: ToolConfiguration): { spawnedFromBashOnly?: 
   return config.bashVariant === "bashOnly" ? { spawnedFromBashOnly: true } : {};
 }
 
+/**
+ * The create field for a task's output_schema. agent_report takes the schema as its input
+ * schema, which providers and the host validator must both accept, so one they reject fails
+ * the call.
+ */
+function taskOutputSchemaField(outputSchema: Record<string, unknown> | null | undefined): {
+  taskOutputSchema?: Record<string, unknown>;
+} {
+  if (outputSchema == null) return {};
+  const schemaCheck = validateJsonSchemaSubsetSchema(outputSchema, { requireObjectSchema: true });
+  if (!schemaCheck.success) {
+    throw new Error(
+      `task: output_schema is not a supported JSON Schema: ${formatJsonSchemaValidationErrors(schemaCheck.errors)}`
+    );
+  }
+  return { taskOutputSchema: outputSchema };
+}
+
 export const createTaskTool: ToolFactory = (config: ToolConfiguration) => {
   // Only advertise the `isolation` parameter where sharing the parent checkout is supported (see
   // supportsSharedIsolation). Elsewhere the field is omitted from the schema entirely, so it never
@@ -1032,18 +1050,8 @@ export const createTaskTool: ToolFactory = (config: ToolConfiguration) => {
         throw new Error("task tool input validation failed: expected agent task args");
       }
 
-      // Before any child exists: agent_report takes this schema as its input schema, which
-      // providers and the host validator must both accept.
-      if (output_schema != null) {
-        const schemaCheck = validateJsonSchemaSubsetSchema(output_schema, {
-          requireObjectSchema: true,
-        });
-        if (!schemaCheck.success) {
-          throw new Error(
-            `task: output_schema is not a supported JSON Schema: ${formatJsonSchemaValidationErrors(schemaCheck.errors)}`
-          );
-        }
-      }
+      // Before any child exists.
+      const outputSchemaField = taskOutputSchemaField(output_schema);
 
       const taskGroupLaunches = buildTaskGroupLaunches({ prompt, n });
       const taskGroupCount = taskGroupLaunches.length;
@@ -1081,7 +1089,7 @@ export const createTaskTool: ToolFactory = (config: ToolConfiguration) => {
           serviceTier: aiOverrides.serviceTier,
           ...(isolation != null ? { isolation } : {}),
           ...(desktop != null ? { desktop } : {}),
-          ...(output_schema != null ? { taskOutputSchema: output_schema } : {}),
+          ...outputSchemaField,
           ...(parentRuntimeAiSettings != null ? { parentRuntimeAiSettings } : {}),
           ...bashOnlySpawnField(config),
           attentionPolicy,

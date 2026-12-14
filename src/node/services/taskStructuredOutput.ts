@@ -96,9 +96,42 @@ function truncateSingleLine(text: string, maxChars: number): string {
   return singleLine.length <= maxChars ? singleLine : `${singleLine.slice(0, maxChars - 1)}…`;
 }
 
+const COMPLETION_LABEL: Record<CompletionKind, string> = {
+  final_response: "final assistant response",
+  propose_plan: "propose_plan",
+};
+
+type CompletionKind = "final_response" | "propose_plan";
+
+/** What the recovery turn must not do besides completing. */
+function noExtraWorkInstruction(
+  completionKind: CompletionKind,
+  requiresStructuredOutput: boolean
+): string {
+  if (completionKind === "propose_plan") return "Do not continue planning or call other tools.";
+  return requiresStructuredOutput
+    ? "Do not continue investigating or call tools other than agent_report."
+    : "Do not continue investigating or call other tools.";
+}
+
+/** The failed attempt's error type and, bounded to one line, the schema validator's finding. */
+function failureDetail(options: {
+  error?: Pick<ErrorEvent, "error" | "errorType">;
+  structuredOutputDiagnostic?: string;
+}): string {
+  const errorType = options.error?.errorType ? ` (last error: ${options.error.errorType})` : "";
+  // Only the schema validator's own diagnostic is echoed to the model; arbitrary provider error
+  // text never enters the prompt.
+  const diagnostic =
+    options.structuredOutputDiagnostic != null
+      ? ` ${truncateSingleLine(options.structuredOutputDiagnostic, TASK_RECOVERY_DIAGNOSTIC_MAX_CHARS)}`
+      : "";
+  return `${errorType}.${diagnostic}`;
+}
+
 /** The prompt that asks a task, whose turn ended without its completion, for that completion. */
 export function buildTaskCompletionRecoveryMessage(
-  completionKind: "final_response" | "propose_plan",
+  completionKind: CompletionKind,
   requiresStructuredOutput: boolean,
   options?: {
     reason?: "startup" | "stream_end" | "error";
@@ -106,34 +139,37 @@ export function buildTaskCompletionRecoveryMessage(
     structuredOutputDiagnostic?: string;
   }
 ): string {
-  const completionLabel =
-    completionKind === "propose_plan" ? "propose_plan" : "final assistant response";
-  const completionInstruction = getTaskCompletionInstruction({
-    completionKind,
-    requiresStructuredOutput,
-  });
-  const noExtraWorkInstruction =
-    completionKind === "propose_plan"
-      ? "Do not continue planning or call other tools."
-      : requiresStructuredOutput
-        ? "Do not continue investigating or call tools other than agent_report."
-        : "Do not continue investigating or call other tools.";
-
+  const completionLabel = COMPLETION_LABEL[completionKind];
+  const instructions = `${noExtraWorkInstruction(completionKind, requiresStructuredOutput)} ${getTaskCompletionInstruction({ completionKind, requiresStructuredOutput })}`;
   switch (options?.reason) {
     case "startup":
-      return `This task is awaiting its ${completionLabel}. ${noExtraWorkInstruction} ${completionInstruction}`;
-    case "error": {
-      const errorType = options.error?.errorType ? ` (last error: ${options.error.errorType})` : "";
-      // Only the schema validator's own diagnostic is echoed to the model, bounded to one
-      // line; arbitrary provider error text never enters the prompt.
-      const diagnostic =
-        options.structuredOutputDiagnostic != null
-          ? ` ${truncateSingleLine(options.structuredOutputDiagnostic, TASK_RECOVERY_DIAGNOSTIC_MAX_CHARS)}`
-          : "";
-      return `The previous ${completionLabel} attempt failed${errorType}.${diagnostic} ${noExtraWorkInstruction} ${completionInstruction}`;
-    }
-    case "stream_end":
+      return `This task is awaiting its ${completionLabel}. ${instructions}`;
+    case "error":
+      return `The previous ${completionLabel} attempt failed${failureDetail(options)} ${instructions}`;
     default:
-      return `Your stream ended without a ${completionLabel}. ${noExtraWorkInstruction} ${completionInstruction}`;
+      return `Your stream ended without a ${completionLabel}. ${instructions}`;
   }
+}
+
+/**
+ * A final report checked against the schema of the task it finalizes (`workspace`, the task's
+ * row before the report): the report with its structured output normalized for that check, and
+ * why it fails, or null when it conforms, the task owes none, or a legacy run may skip it.
+ */
+export function checkReportStructuredOutput<T extends { structuredOutput?: unknown }>(
+  workspace:
+    | (TaskOutputSchemaSource & {
+        workflowTask?: { outputSchema?: unknown; stepId?: string } | null;
+      })
+    | undefined,
+  rawReportArgs: T,
+  allowLegacyInvalidOutputSchema: boolean
+): { reportArgs: T; validationMessage: string | null } {
+  const schema = workspace != null ? resolveTaskOutputSchema(workspace) : undefined;
+  const reportArgs = normalizeReportStructuredOutput(schema, rawReportArgs);
+  const validationMessage =
+    schema === undefined || allowLegacyInvalidOutputSchema
+      ? null
+      : structuredOutputDiagnostic(schema, reportArgs, workspace?.workflowTask?.stepId);
+  return { reportArgs, validationMessage };
 }
