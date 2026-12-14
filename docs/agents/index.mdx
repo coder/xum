@@ -269,7 +269,7 @@ These rules are applied last and cannot be overridden by frontmatter:
 | Subagent workspace                  | `ask_user_question` is disabled.                                                         |
 | Subagent + plan-like chain          | `propose_plan` is required, `agent_report` is disabled.                                  |
 | Subagent + non-plan chain           | `propose_plan` is disabled. A task with a structured-output schema keeps `agent_report`. |
-| Task depth ≥ Max Task Nesting Depth | `task` and `task_.*` are disabled.                                                       |
+| Task depth ≥ Max Task Nesting Depth | `task` and `task_.*` are disabled, except `task_send_message`.                           |
 | Plan agent calling `task`           | Only `agentId: "explore"` may be spawned.                                                |
 | Plan agent editing files            | `file_edit_*` is restricted to the plan file path.                                       |
 

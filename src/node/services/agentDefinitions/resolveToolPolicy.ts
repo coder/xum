@@ -33,9 +33,11 @@ const SUBAGENT_HARD_DENY: ToolPolicy = SUBAGENT_HARD_DENIED_TOOLS.map((tool) => 
   action: "disable" as const,
 }));
 
+// The depth limit caps delegation, not messaging: a sub-agent at the limit still reaches its
+// creator with task_send_message, which carries its interim status.
 const DEPTH_HARD_DENY: ToolPolicy = [
   { regex_match: "task", action: "disable" },
-  { regex_match: "task_.*", action: "disable" },
+  { regex_match: "task_(?!send_message$).*", action: "disable" },
 ];
 
 function matchesToolPattern(pattern: string, toolName: string): boolean {

@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 
 import type { AgentLikeForPolicy } from "./resolveToolPolicy";
 import { resolveToolPolicyForAgent } from "./resolveToolPolicy";
+import { applyToolPolicyToNames } from "@/common/utils/tools/toolPolicy";
 
 // Test helper: agents array is ordered child → base (as returned by resolveAgentInheritanceChain)
 describe("resolveToolPolicyForAgent", () => {
@@ -160,40 +161,35 @@ describe("resolveToolPolicyForAgent", () => {
     ]);
   });
 
-  test("depth limit hard-denies task tools", () => {
-    const agents: AgentLikeForPolicy[] = [{ tools: { add: ["task", "file_read"] } }];
-    const policy = resolveToolPolicyForAgent({
-      agents,
-      isSubagent: false,
-      disableTaskToolsForDepth: true,
-    });
+  // The depth limit caps delegation; messaging stays, so a capped sub-agent can still send its
+  // creator interim status.
+  test.each([false, true])(
+    "depth limit denies the task tools but task_send_message (sub-agent %s)",
+    (isSubagent) => {
+      const policy = resolveToolPolicyForAgent({
+        agents: [{ tools: { add: [".*"] } }],
+        isSubagent,
+        disableTaskToolsForDepth: true,
+      });
 
-    expect(policy).toEqual([
-      { regex_match: ".*", action: "disable" },
-      { regex_match: "task", action: "enable" },
-      { regex_match: "file_read", action: "enable" },
-      { regex_match: "task", action: "disable" },
-      { regex_match: "task_.*", action: "disable" },
-    ]);
-  });
+      expect(
+        applyToolPolicyToNames(
+          ["task", "task_await", "task_list", "task_stop", "task_send_message", "file_read"],
+          policy
+        )
+      ).toEqual(["task_send_message", "file_read"]);
+    }
+  );
 
-  test("depth limit hard-denies task tools for subagents", () => {
-    const agents: AgentLikeForPolicy[] = [{ tools: { add: ["task", "file_read"] } }];
+  test("depth limit keeps an agent's own removal of task_send_message", () => {
     const policy = resolveToolPolicyForAgent({
-      agents,
+      agents: [{ tools: { add: [".*"], remove: ["task_send_message"] } }],
       isSubagent: true,
       disableTaskToolsForDepth: true,
     });
 
-    expect(policy).toEqual([
-      { regex_match: ".*", action: "disable" },
-      { regex_match: "task", action: "enable" },
-      { regex_match: "file_read", action: "enable" },
-      { regex_match: "task", action: "disable" },
-      { regex_match: "task_.*", action: "disable" },
-      { regex_match: "ask_user_question", action: "disable" },
-      { regex_match: "propose_plan", action: "disable" },
-      { regex_match: "agent_report", action: "enable" },
+    expect(applyToolPolicyToNames(["task_send_message", "file_read"], policy)).toEqual([
+      "file_read",
     ]);
   });
 
