@@ -155,6 +155,20 @@ enum WorkspaceTree {
         return out
     }
 
+    /// A filtered list's rows: a created workspace that a matching row's tree already draws is left
+    /// out, so it shows once, under that row.
+    static func withoutDrawnMatches(_ matches: [Workspace], children: [String: [WorkspaceTreeNode]]) -> [Workspace] {
+        let drawn = Set(matches.flatMap { workspaceIds(children[$0.id] ?? []) })
+        return matches.filter { !drawn.contains($0.id) }
+    }
+
+    private static func workspaceIds(_ nodes: [WorkspaceTreeNode]) -> [String] {
+        nodes.flatMap { node -> [String] in
+            guard case .workspace(let w, let kids) = node else { return [] }
+            return [w.id] + workspaceIds(kids)
+        }
+    }
+
     /// Where each created workspace (a creator and no `parentWorkspaceId`) is drawn: the id of the
     /// top-level row whose tree holds it. It nests under the first created or user-made workspace up
     /// its creator chain, through hidden sub-agents. It is top level, with no entry, when that chain
