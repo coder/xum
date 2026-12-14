@@ -22,6 +22,7 @@ import {
 import { fromBashTaskId, isWorkflowRunTaskId, toBashTaskId } from "./taskId";
 import { pageTaskReportForResult } from "@/common/utils/tools/pageToolText";
 import { formatBashOutputReport } from "./bashTaskReport";
+import { waitsForUserAnswer } from "@/node/services/pendingUserAnswer";
 import {
   dedupeStrings,
   parseToolResult,
@@ -150,6 +151,27 @@ function pageCompletedReport<T extends { status: string; taskId: string }>(
   // an empty report reads back the same empty text at any offset.
   if (!firstPage) Reflect.deleteProperty(page, "structuredOutput");
   return page;
+}
+
+const WAITING_FOR_USER_NOTE =
+  "It waits for the user's answer to a question or an approval in its own workspace, and goes on once they answer.";
+
+/**
+ * An active agent or workspace-turn result whose workspace waits for its user's answer gets a
+ * note saying so: the wait is not a stall. A bash process or workflow run ID names no workspace.
+ */
+function withUserWaitNote<T extends { status: string; taskId: string }>(result: T): T {
+  if (result.status !== "running" && result.status !== "awaiting_report") return result;
+  const workspaceId =
+    "workspaceId" in result && typeof result.workspaceId === "string"
+      ? result.workspaceId
+      : result.taskId;
+  if (!waitsForUserAnswer(workspaceId)) return result;
+  const note = "note" in result && typeof result.note === "string" ? result.note : undefined;
+  return {
+    ...result,
+    note: note == null ? WAITING_FOR_USER_NOTE : `${note} ${WAITING_FOR_USER_NOTE}`,
+  };
 }
 
 /** A completed, non-bash result with a string report: the results report paging applies to. */
@@ -1045,7 +1067,7 @@ export const createTaskAwaitTool: ToolFactory = (config: ToolConfiguration) => {
       const results = uniqueTaskIds.map((taskId) => {
         const result = resultsByTaskId.get(taskId);
         assert(result != null, "every awaited task has a result once all promises settled");
-        return pageCompletedReport(result, args.offset_chars);
+        return pageCompletedReport(withUserWaitNote(result), args.offset_chars);
       });
 
       return parseToolResult(TaskAwaitToolResultSchema, { results }, "task_await");

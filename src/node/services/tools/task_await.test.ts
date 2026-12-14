@@ -12,6 +12,7 @@ import {
 } from "@/common/utils/tools/toolDefinitions";
 import type { WorkflowRunRecord, WorkflowRunStatus } from "@/common/types/workflow";
 import { createTaskAwaitTool } from "./task_await";
+import { sandboxApprovalManager } from "@/node/services/agentSandbox/sandboxApprovalManager";
 import { TestTempDir, createFakeWorkspaceTurnManager, createTestToolConfig } from "./testHelpers";
 import type { BackgroundProcessManager } from "@/node/services/backgroundProcessManager";
 import { getSubagentGitPatchArtifactsFilePath } from "@/node/services/subagentGitPatchArtifacts";
@@ -2019,6 +2020,45 @@ describe("task_await tool", () => {
         { status: "error", taskId: "boom", error: "Boom" },
       ],
     });
+  });
+
+  // A child that waits for its user's answer is live, not stalled: its creator learns that the
+  // answer is pending in the child's workspace, and the await still waits its full time.
+  it("notes an awaited child that waits for its user's answer, after the full wait", async () => {
+    using tempDir = new TestTempDir("test-task-await-waiting-for-user");
+    const baseConfig = createTestToolConfig(tempDir.path, { workspaceId: "parent-workspace" });
+    const waitForAgentReport = mock(() =>
+      Promise.reject(new Error("Timed out waiting for agent_report"))
+    );
+    const taskServices = createFakeTaskServices({
+      isDescendantAgentTask: mock(() => Promise.resolve(true)),
+      getAgentTaskStatus: mock(() => "running" as const),
+      waitForAgentReport,
+    });
+    const tool = createTaskAwaitTool({ ...baseConfig, ...taskServices });
+    const answered = sandboxApprovalManager.request("child-waiting", "bash-1");
+    try {
+      const result = (await Promise.resolve(
+        tool.execute!(
+          { task_ids: ["child-waiting", "child-busy"], timeout_secs: 30, min_completed: 2 },
+          mockToolCallOptions
+        )
+      )) as { results: Array<{ status: string; taskId: string; note?: string }> };
+
+      expect(waitForAgentReport).toHaveBeenCalledWith(
+        "child-waiting",
+        expect.objectContaining({ timeoutMs: 30_000 })
+      );
+      expect(result.results.map(({ status, taskId }) => ({ status, taskId }))).toEqual([
+        { status: "running", taskId: "child-waiting" },
+        { status: "running", taskId: "child-busy" },
+      ]);
+      expect(result.results[0]?.note).toEqual(expect.any(String));
+      expect(result.results[1]?.note).toBeUndefined();
+    } finally {
+      sandboxApprovalManager.answer("child-waiting", "bash-1", false);
+      await answered;
+    }
   });
 
   it("treats timeout_secs=0 as non-blocking for agent tasks", async () => {
