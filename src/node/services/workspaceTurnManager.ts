@@ -119,6 +119,7 @@ import {
   type AgentTaskTurnAi,
 } from "@/node/services/agentTaskReawakenAi";
 import { formatReawakenChangedMessage } from "@/constants/taskMessages";
+import type { AgentPeerMessageMeta } from "@/common/utils/agentMessageEnvelope";
 import type { ErrorEvent, StreamAbortEvent, StreamEndEvent } from "@/common/types/stream";
 import { formatSendMessageError } from "@/node/services/utils/sendMessageError";
 import { getErrorMessage } from "@/common/utils/errors";
@@ -445,6 +446,12 @@ export interface WorkspaceTurnCreateArgs {
    * still guards the context limit.
    */
   followsPayloadRows?: true;
+  /**
+   * Internal-only: the prompt is that agent message's trigger. Its attribution rides on the
+   * turn's correlation, as a live send's does, so the transcript folds the trigger into the
+   * payload card it names instead of showing it as a user message.
+   */
+  agentPeerMessageTrigger?: AgentPeerMessageMeta;
   /**
    * Internal-only: a reported sub-agent's own background monitor started this turn, after the
    * final report at this time. The turn's reports reach the parent marked late.
@@ -2474,7 +2481,12 @@ export class WorkspaceTurnManager {
         ...(thinkingLevel != null ? { thinkingLevel } : {}),
         ...(reasoningMode != null ? { reasoningMode } : {}),
         ...(serviceTier != null ? { serviceTier } : {}),
-        muxMetadata: this.buildWorkspaceTurnMuxMetadata(record),
+        muxMetadata: {
+          ...this.buildWorkspaceTurnMuxMetadata(record),
+          ...(args.agentPeerMessageTrigger != null
+            ? { agentPeerMessageTrigger: args.agentPeerMessageTrigger }
+            : {}),
+        },
         ...(mode === "existing" ? { queueDispatchMode } : {}),
         // A per-turn agent override on an existing workspace must not overwrite the target's
         // saved agent/settings (maybePersistAISettingsFromOptions persists them on every

@@ -11411,6 +11411,8 @@ export class TaskService implements AgentTaskIntegration {
     queueDispatchMode: TaskMessageQueueDispatchMode;
     /** An agent message's payload rows, appended before the turn its trigger starts. */
     preTurnMessages?: MuxMessage[];
+    /** That agent message's attribution, which its trigger carries (see sendTrustedGuidance). */
+    agentMessageTrigger?: AgentPeerMessageMeta;
     sendMessage?: WorkspaceTurnHost["sendMessage"];
     /**
      * Ancestor-triggered reawakening only: re-resolve AI settings from current defaults
@@ -11813,6 +11815,10 @@ export class TaskService implements AgentTaskIntegration {
       attentionPolicy: "notify_on_terminal",
       ...(params.sendMessage != null ? { sendMessage: params.sendMessage } : {}),
       ...followsPayloadRowsField(params.preTurnMessages),
+      // A kept brief makes the prompt more than the trigger: it stays a visible prompt.
+      ...(params.agentMessageTrigger != null && keptBrief == null
+        ? { agentPeerMessageTrigger: params.agentMessageTrigger }
+        : {}),
       ...(lateAfter != null ? { lateAfter } : {}),
       ...silentLate,
       ...(agentTaskAi != null ? { agentTaskAi } : {}),
@@ -12219,6 +12225,7 @@ export class TaskService implements AgentTaskIntegration {
         prependKeptBrief: true,
         queueDispatchMode,
         preTurnMessages: options?.preTurnMessages,
+        agentMessageTrigger: options?.agentMessage?.trigger,
         aiRefresh: { prepared: preparedReawakenAi },
         // Read in the inactive decision's tick, as reactivateInactiveAgentTask's statusAtDecision.
         ...(target.entry.workspace.taskStatus === "reported" ? { newWork: true as const } : {}),
