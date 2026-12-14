@@ -33,9 +33,9 @@ export const BACKGROUND_WORK_WAKE_OPENINGS = {
  */
 export function silentLateTurnNote(childBashOnly: boolean): string {
   return (
-    "You already sent your final report, and your parent does not see how this turn ends. If " +
-    "this wake changes your result or gives your parent something to act on, send that with " +
-    `${toolMention("agent_report", childBashOnly)} before you end your turn.`
+    "You already sent your final report, and your creator does not see how this turn ends. If " +
+    "this wake changes your result or gives your creator something to act on, send that to it with " +
+    `${toolMention("task_send_message", childBashOnly)} before you end your turn.`
   );
 }
 
@@ -43,16 +43,16 @@ export function silentLateTurnNote(childBashOnly: boolean): string {
  * Appended to the turns of a reactivated sub-agent whose report waits for its own background
  * processes: their wakes, and Xum's nudge and resume. The delegated turn settles with the report
  * the sub-agent wrote before them (TaskService's HeldReply), so the end of such a turn reaches
- * the parent only as what the sub-agent sends with agent_report, as for a silent late turn
+ * the parent only as what the sub-agent sends it with task_send_message, as for a silent late turn
  * (silentLateTurnNote). Unlike that turn's, its report has not gone out yet: an earlier message
  * whose answer needed the processes gets that answer only from this turn, so the note names that
  * case (live, a Haiku 5.5 sub-agent told only of changed results judged such an answer no news).
  * Only a bash-only call arms an exit wake, so the sub-agent runs bash-only.
  */
 export const HELD_REPORT_TURN_NOTE =
-  "Your parent gets the report you already wrote, not the final message of this turn. If this " +
-  "turn finishes something your parent asked for, changes your result or gives your parent " +
-  `something to act on, send that with ${toolMention("agent_report", true)} before you end your turn.`;
+  "Your creator gets the report you already wrote, not the final message of this turn. If this " +
+  "turn finishes something your creator asked for, changes your result or gives your creator " +
+  `something to act on, send that to it with ${toolMention("task_send_message", true)} before you end your turn.`;
 
 /**
  * The turn-end todo nudge. TodoListReminderSource only speaks inside tool results, from the 5th

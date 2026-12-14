@@ -1,6 +1,5 @@
 // Characterization tests for TaskService.dispatchTrustedDescendantMessage, written before the method
-// is split into steps. They drive it through sendMessageToDescendantAgentTask (and the sibling route)
-// and pin: the result and the row of each path, which refusal wins when several apply, the lock
+// is split into steps. They drive it directly, with the pre-turn rows its caller passes, and pin: the result and the row of each path, which refusal wins when several apply, the lock
 // scopes (a trace of the mutex, the event lock, the task-tree lock, the desktop gate and every config
 // edit), that an inactive target goes to reactivateInactiveAgentTask in the tick of the inactive
 // decision, and the exact send options and hooks of the live path. The reactivation itself is a stub
@@ -9,6 +8,7 @@ import { afterEach, beforeEach, describe, expect, mock, spyOn, test } from "bun:
 import * as fsPromises from "node:fs/promises";
 import * as path from "node:path";
 import type { SendMessageError } from "@/common/types/errors";
+import { createMuxMessage, type MuxMessage } from "@/common/types/message";
 import { Err, Ok, type Result } from "@/common/types/result";
 import { defaultModel } from "@/common/utils/ai/models";
 import type { Config, Workspace as WorkspaceConfigEntry } from "@/node/config";
@@ -47,15 +47,10 @@ const CHILD = "child";
 const OTHER = "other-root";
 const ATTEMPT = "att_00000000000000a1";
 const MESSAGE = "Fix the parser.";
-/**
- * MESSAGE as the child sees it, "<label>:\n\n<message>" (renderLabeledTaskMessage). The label is
- * prose, so only its shape is matched.
- */
-const LABELED_SOURCE = String.raw`\S[^\n]*:\n\nFix the parser\.`;
-const LABELED = expect.stringMatching(new RegExp(`^${LABELED_SOURCE}$`)) as string;
 const ARCHIVED_AT = "2026-08-01T00:00:00.000Z";
 /** Matches any message: the tests never assert prose. */
 const PROSE = expect.any(String) as string;
+const ROW = createMuxMessage("payload-1", "assistant", "Payload.", { synthetic: true });
 
 type DispatchResult = Result<SendAgentTaskMessageResult, SendAgentTaskMessageError>;
 /** What the reactivation stub returns: the dispatch must hand back this exact object. */
@@ -70,6 +65,13 @@ interface DispatchInternals {
   prepareReawakenAi(taskId: string): Promise<PreparedReawakenAi | undefined>;
   dropKeptTaskPromptAlreadyInHistory(taskId: string): Promise<void>;
   reactivateInactiveAgentTask(params: Record<string, unknown>): Promise<DispatchResult>;
+  dispatchTrustedDescendantMessage(
+    ancestorWorkspaceId: string,
+    taskId: string,
+    message: string,
+    queueDispatchMode: "tool-end" | "turn-end",
+    options?: { preTurnMessages?: MuxMessage[] }
+  ): Promise<DispatchResult>;
 }
 
 /** Runs operation between `${label}+` and `${label}-` trace entries. */
@@ -239,10 +241,12 @@ describe("TaskService.dispatchTrustedDescendantMessage", () => {
       return editConfig(fn, editOptions);
     });
     const append = historyService.appendToHistory.bind(historyService);
-    spyOn(historyService, "appendToHistory").mockImplementation((workspaceId, message) => {
-      trace.push("append");
-      return append(workspaceId, message);
-    });
+    const appendToHistory = spyOn(historyService, "appendToHistory").mockImplementation(
+      (workspaceId, message) => {
+        trace.push("append");
+        return append(workspaceId, message);
+      }
+    );
     const prepareReawakenAi = internals.prepareReawakenAi.bind(taskService);
     const prepare = spyOn(internals, "prepareReawakenAi").mockImplementation((taskId) => {
       trace.push("prepare");
@@ -272,11 +276,11 @@ describe("TaskService.dispatchTrustedDescendantMessage", () => {
       trace.push("reactivate-");
       return REACTIVATED;
     });
-    const send = (mode: "tool-end" | "turn-end" = "tool-end") =>
-      taskService.sendMessageToDescendantAgentTask(PARENT, CHILD, MESSAGE, mode);
+    const send = (mode: "tool-end" | "turn-end" = "tool-end", sendOptions = {}) =>
+      internals.dispatchTrustedDescendantMessage(PARENT, CHILD, MESSAGE, mode, sendOptions);
     return {
       ...{ config, taskService, historyService, trace, lockKeys, flags, isStreaming, sendMessage },
-      ...{ prepare, reactivations, passedAtReactivation, send, waitForIdle },
+      ...{ appendToHistory, prepare, reactivations, passedAtReactivation, send, waitForIdle },
       row: () => findWorkspaceInConfig(config, CHILD),
       history: async () => (await collectFullHistory(historyService, CHILD)).map((m) => m.id),
     };
@@ -289,18 +293,18 @@ describe("TaskService.dispatchTrustedDescendantMessage", () => {
   const REAWAKENED = [...LOCKED, ...REAWAKEN_TAIL];
 
   describe("queued target", () => {
-    test("splices the prompt under the mutex alone", async () => {
+    test("splices the prompt under the mutex alone, after the pre-turn rows", async () => {
       const s = await setup({
         taskStatus: "queued",
         taskPrompt: "Brief",
         taskPromptSendId: "send-1",
       });
-      const result = await s.send("turn-end");
+      const result = await s.send("turn-end", { preTurnMessages: [ROW] });
       expect(result).toStrictEqual(Ok({ delivery: "queued" }));
-      expect(s.trace).toEqual(["mutex+", "edit", "mutex-"]);
-      expect(s.row()?.taskPrompt).toMatch(new RegExp(`^Brief\n\n${LABELED_SOURCE}$`));
+      expect(s.trace).toEqual(["mutex+", "append", "edit", "mutex-"]);
+      expect(s.row()?.taskPrompt).toBe(`Brief\n\n${MESSAGE}`);
       expect(s.row()?.taskPromptSendId).toBe(undefined);
-      expect(await s.history()).toEqual([]);
+      expect(await s.history()).toEqual([ROW.id]);
       expect(s.sendMessage).not.toHaveBeenCalled();
     });
 
@@ -316,10 +320,23 @@ describe("TaskService.dispatchTrustedDescendantMessage", () => {
     test("a queued target without a durable prompt is refused before any row is written", async () => {
       const s = await setup({ taskStatus: "queued", taskPrompt: "  " });
       const before = s.row();
-      const result = await s.send("tool-end");
+      const result = await s.send("tool-end", { preTurnMessages: [ROW] });
       expect(result).toStrictEqual(Err({ code: "send_failed", message: PROSE }));
       expect(s.trace).toEqual(["mutex+", "mutex-"]);
       expect(s.row()).toEqual(before);
+      expect(await s.history()).toEqual([]);
+    });
+
+    test("a failed pre-turn append leaves the prompt as it was", async () => {
+      const s = await setup({ taskStatus: "queued", taskPrompt: "Brief" });
+      s.appendToHistory.mockImplementationOnce(() => {
+        s.trace.push("append");
+        return Promise.resolve(Err("disk full"));
+      });
+      const result = await s.send("tool-end", { preTurnMessages: [ROW] });
+      expect(result).toStrictEqual(Err({ code: "send_failed", message: "disk full" }));
+      expect(s.trace).toEqual(["mutex+", "append", "mutex-"]);
+      expect(s.row()?.taskPrompt).toBe("Brief");
       expect(await s.history()).toEqual([]);
     });
   });
@@ -532,7 +549,7 @@ describe("TaskService.dispatchTrustedDescendantMessage", () => {
     });
     let epoch = 1;
     spyOn(s.taskService, "getWorkspaceStopEpoch").mockImplementation(() => epoch);
-    const sending = s.send("turn-end");
+    const sending = s.send("turn-end", { preTurnMessages: [ROW] });
     // A Stop after the send started, while it waits for its first lock: the fence predates it.
     epoch = 2;
     expect(await sending).toBe(REACTIVATED);
@@ -540,9 +557,10 @@ describe("TaskService.dispatchTrustedDescendantMessage", () => {
       {
         ancestorWorkspaceId: PARENT,
         taskId: CHILD,
-        message: LABELED,
+        message: MESSAGE,
         prependKeptBrief: true,
         queueDispatchMode: "turn-end",
+        preTurnMessages: [ROW],
         aiRefresh: { prepared },
         newWork: true,
         stopFence: new Map([
@@ -559,7 +577,7 @@ describe("TaskService.dispatchTrustedDescendantMessage", () => {
   });
 
   // The five model fields that the shared-helper PR moves (buildActiveTaskAiSendOptions), and the
-  // hooks object of the send. The durable guidance keeps the bare message.
+  // hooks object of the send. The durable guidance keeps the message as sent.
   test.each([
     {
       name: "the agent's settings win over the legacy settings and the task fields",
@@ -614,7 +632,7 @@ describe("TaskService.dispatchTrustedDescendantMessage", () => {
       unknown,
       Record<string, unknown>,
     ];
-    expect({ workspaceId, message }).toEqual({ workspaceId: CHILD, message: LABELED });
+    expect({ workspaceId, message }).toEqual({ workspaceId: CHILD, message: MESSAGE });
     expect(options).toStrictEqual({
       reasoningMode: undefined,
       serviceTier: undefined,
@@ -638,7 +656,18 @@ describe("TaskService.dispatchTrustedDescendantMessage", () => {
       startStreamInBackground: true,
       queueDedupeKey: guidance?.[0]?.id,
       workspaceTurnContinuation: false,
+      // Every sender's message honors the recipient's hold-until-turn-end setting.
+      honorRecipientHold: true,
+      preTurnMessages: undefined,
     });
+  });
+
+  test("an empty pre-turn list appends nothing to a queued target", async () => {
+    const s = await setup({ taskStatus: "queued", taskPrompt: "Brief" });
+    expect(await s.send("tool-end", { preTurnMessages: [] })).toStrictEqual(
+      Ok({ delivery: "queued" })
+    );
+    expect(s.trace).toEqual(["mutex+", "edit", "mutex-"]);
   });
 
   test("a child removed during the definition read is not found", async () => {

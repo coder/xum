@@ -1393,9 +1393,9 @@ const BASH_TOOL_INPUT_SCHEMAS: Record<BashVariant, FlexibleSchema<BashToolArgs>>
 type BashOnlyTurnEnd = "wake" | "report" | "none";
 
 function bashOnlyTurnEnd(
-  config: Pick<ToolConfiguration, "enableAgentReport" | "noInteractiveUser">
+  config: Pick<ToolConfiguration, "isSubagent" | "noInteractiveUser">
 ): BashOnlyTurnEnd {
-  if (config.enableAgentReport === true) return "report";
+  if (config.isSubagent === true) return "report";
   return config.noInteractiveUser === true ? "none" : "wake";
 }
 
@@ -1575,7 +1575,7 @@ function bashOnlyBackgroundFields(
 function backgroundResultHead(
   head: string,
   exitWake: boolean,
-  config: Pick<ToolConfiguration, "enableAgentReport" | "noInteractiveUser">
+  config: Pick<ToolConfiguration, "isSubagent" | "noInteractiveUser">
 ): string {
   const advice = exitWake ? BASH_ONLY_TURN_END_TEXT[bashOnlyTurnEnd(config)].waitAdvice : null;
   return advice != null ? `${head}\n${advice}` : head;

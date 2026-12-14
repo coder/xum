@@ -547,7 +547,7 @@ describe("TokenizerService", () => {
       persistSpy.mockRestore();
     });
 
-    test("passes enableAgentReport true when parentWorkspaceId is provided", async () => {
+    test("withholds the Review pane when parentWorkspaceId is provided", async () => {
       const messages = [createMuxMessage("msg1", "user", "Hello")];
       const mockResult = {
         consumers: [{ name: "User", tokens: 1, percentage: 100 }],
@@ -562,7 +562,7 @@ describe("TokenizerService", () => {
       await service.calculateStats("child-workspace", messages, "gpt-4", null, "parent-workspace");
 
       expect(statsSpy).toHaveBeenCalledWith(messages, "gpt-4", null, {
-        enableAgentReport: true,
+        enableAgentReport: false,
         enableReviewPane: false,
         enableGitPatches: true,
       });

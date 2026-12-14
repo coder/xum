@@ -1,9 +1,9 @@
-import { describe, it, expect, mock } from "bun:test";
+import { describe, it, expect } from "bun:test";
+import { safeValidateTypes } from "@ai-sdk/provider-utils";
 import type { ToolExecutionOptions } from "ai";
 
 import { createAgentReportTool } from "./agent_report";
-import { TestTempDir, createTestToolConfig, zodInputSchemaOf } from "./testHelpers";
-import type { TaskService } from "@/node/services/taskService";
+import { TestTempDir, createTestToolConfig } from "./testHelpers";
 
 const mockToolCallOptions: ToolExecutionOptions<unknown> = {
   toolCallId: "test-call-id",
@@ -12,92 +12,6 @@ const mockToolCallOptions: ToolExecutionOptions<unknown> = {
 };
 
 describe("agent_report tool", () => {
-  it("sends multiple incremental updates without completing the task", async () => {
-    using tempDir = new TestTempDir("test-agent-report-tool");
-    const baseConfig = createTestToolConfig(tempDir.path, { workspaceId: "task-workspace" });
-    const reportAgentProgress = mock(() => Promise.resolve());
-    const taskService = { reportAgentProgress } as unknown as TaskService;
-    const tool = createAgentReportTool({ ...baseConfig, taskService });
-
-    const first: unknown = await Promise.resolve(
-      tool.execute!({ reportMarkdown: "first finding", title: "Finding" }, mockToolCallOptions)
-    );
-    const second: unknown = await Promise.resolve(
-      tool.execute!({ reportMarkdown: "second finding", title: null }, mockToolCallOptions)
-    );
-
-    expect(first).toEqual({ success: true, message: "Update sent to the parent workspace." });
-    expect(second).toEqual({ success: true, message: "Update sent to the parent workspace." });
-    expect(reportAgentProgress).toHaveBeenNthCalledWith(1, "task-workspace", "test-call-id", {
-      reportMarkdown: "first finding",
-      title: "Finding",
-    });
-    expect(reportAgentProgress).toHaveBeenNthCalledWith(2, "task-workspace", "test-call-id", {
-      reportMarkdown: "second finding",
-      title: undefined,
-    });
-  });
-
-  it("omits structuredOutput from non-workflow agent_report input", async () => {
-    using tempDir = new TestTempDir("test-agent-report-tool-no-structured-schema");
-    const taskService = {
-      reportAgentProgress: mock(() => Promise.resolve()),
-    } as unknown as TaskService;
-    const tool = createAgentReportTool({
-      ...createTestToolConfig(tempDir.path, { workspaceId: "task-workspace" }),
-      taskService,
-    });
-
-    const inputSchema = zodInputSchemaOf(tool);
-    expect(inputSchema.safeParse({ reportMarkdown: "done", title: null }).success).toBe(true);
-    expect(
-      inputSchema.safeParse({
-        reportMarkdown: "done",
-        structuredOutput: { claims: [] },
-        title: null,
-      }).success
-    ).toBe(false);
-
-    const result: unknown = await Promise.resolve(
-      tool.execute!(
-        { reportMarkdown: "done", structuredOutput: { claims: [] }, title: null },
-        mockToolCallOptions
-      )
-    );
-    expect(result).toEqual({
-      success: false,
-      message: "Report arguments failed validation.",
-      errors: [{ path: "$", message: 'Unrecognized key: "structuredOutput"' }],
-    });
-  });
-
-  it("treats legacy invalid workflow output schemas as markdown-only", async () => {
-    using tempDir = new TestTempDir("test-agent-report-tool-legacy-invalid-schema");
-    const taskService = {
-      reportAgentProgress: mock(() => Promise.resolve()),
-    } as unknown as TaskService;
-    const tool = createAgentReportTool({
-      ...createTestToolConfig(tempDir.path, { workspaceId: "task-workspace" }),
-      taskService,
-      workflowAgentOutputSchema: { $ref: "#/defs/legacy" },
-      allowLegacyInvalidWorkflowAgentOutputSchema: true,
-    });
-
-    const inputSchema = zodInputSchemaOf(tool);
-    expect(inputSchema.safeParse({ reportMarkdown: "done", title: null }).success).toBe(true);
-    expect(
-      inputSchema.safeParse({ reportMarkdown: "done", structuredOutput: {}, title: null }).success
-    ).toBe(false);
-
-    const result: unknown = await Promise.resolve(
-      tool.execute!({ reportMarkdown: "done", title: null }, mockToolCallOptions)
-    );
-    expect(result).toEqual({
-      success: true,
-      message: "Update sent to the parent workspace.",
-    });
-  });
-
   it("exposes workflow output schema directly in inline agent_report input", () => {
     using tempDir = new TestTempDir("test-agent-report-tool-schema");
     const outputSchema = {
@@ -108,9 +22,6 @@ describe("agent_report tool", () => {
     };
     const tool = createAgentReportTool({
       ...createTestToolConfig(tempDir.path, { workspaceId: "task-workspace" }),
-      taskService: {
-        reportAgentProgress: mock(() => Promise.resolve()),
-      } as unknown as TaskService,
       workflowAgentOutputSchema: outputSchema,
     });
 
@@ -133,9 +44,6 @@ describe("agent_report tool", () => {
     };
     const tool = createAgentReportTool({
       ...createTestToolConfig(tempDir.path, { workspaceId: "task-workspace" }),
-      taskService: {
-        reportAgentProgress: mock(() => Promise.resolve()),
-      } as unknown as TaskService,
       workflowAgentOutputSchema: outputSchema,
     });
 
@@ -167,9 +75,6 @@ describe("agent_report tool", () => {
     using tempDir = new TestTempDir("test-agent-report-tool-optional-null-fields");
     const tool = createAgentReportTool({
       ...createTestToolConfig(tempDir.path, { workspaceId: "task-workspace" }),
-      taskService: {
-        reportAgentProgress: mock(() => Promise.resolve()),
-      } as unknown as TaskService,
       workflowAgentOutputSchema: {
         type: "object",
         required: ["code", "nested"],
@@ -203,19 +108,13 @@ describe("agent_report tool", () => {
       )
     );
 
-    expect(result).toEqual({
-      success: true,
-      message: "Update sent to the parent workspace.",
-    });
+    expect(result).toMatchObject({ success: true });
   });
 
   it("treats the strict null of an optional enum as omitted when the enum rejects null", async () => {
     using tempDir = new TestTempDir("test-agent-report-tool-optional-enum-null");
     const tool = createAgentReportTool({
       ...createTestToolConfig(tempDir.path, { workspaceId: "task-workspace" }),
-      taskService: {
-        reportAgentProgress: mock(() => Promise.resolve()),
-      } as unknown as TaskService,
       workflowAgentOutputSchema: {
         type: "object",
         required: ["code"],
@@ -232,16 +131,13 @@ describe("agent_report tool", () => {
       tool.execute!({ code: "ABC", status: null }, mockToolCallOptions)
     );
 
-    expect(result).toEqual({ success: true, message: "Update sent to the parent workspace." });
+    expect(result).toMatchObject({ success: true });
   });
 
   it("keeps an omitted field named after an Object.prototype member absent", async () => {
     using tempDir = new TestTempDir("test-agent-report-tool-prototype-named-field");
     const tool = createAgentReportTool({
       ...createTestToolConfig(tempDir.path, { workspaceId: "task-workspace" }),
-      taskService: {
-        reportAgentProgress: mock(() => Promise.resolve()),
-      } as unknown as TaskService,
       workflowAgentOutputSchema: {
         type: "object",
         required: ["code"],
@@ -253,16 +149,13 @@ describe("agent_report tool", () => {
       tool.execute!({ code: "ABC" }, mockToolCallOptions)
     );
 
-    expect(result).toEqual({ success: true, message: "Update sent to the parent workspace." });
+    expect(result).toMatchObject({ success: true });
   });
 
   it("treats strict-provider nulls inside union branch fields as omitted", async () => {
     using tempDir = new TestTempDir("test-agent-report-tool-union-optional-null-fields");
     const tool = createAgentReportTool({
       ...createTestToolConfig(tempDir.path, { workspaceId: "task-workspace" }),
-      taskService: {
-        reportAgentProgress: mock(() => Promise.resolve()),
-      } as unknown as TaskService,
       workflowAgentOutputSchema: {
         type: "object",
         required: ["payload"],
@@ -289,19 +182,13 @@ describe("agent_report tool", () => {
       tool.execute!({ payload: { id: "payload-1", note: null } }, mockToolCallOptions)
     );
 
-    expect(result).toEqual({
-      success: true,
-      message: "Update sent to the parent workspace.",
-    });
+    expect(result).toMatchObject({ success: true });
   });
 
   it("preserves nullable values required by a matching union branch", async () => {
     using tempDir = new TestTempDir("test-agent-report-tool-union-required-null-field");
     const tool = createAgentReportTool({
       ...createTestToolConfig(tempDir.path, { workspaceId: "task-workspace" }),
-      taskService: {
-        reportAgentProgress: mock(() => Promise.resolve()),
-      } as unknown as TaskService,
       workflowAgentOutputSchema: {
         type: "object",
         required: ["payload"],
@@ -340,25 +227,14 @@ describe("agent_report tool", () => {
       tool.execute!({ payload: { kind: "optional", value: null } }, mockToolCallOptions)
     );
 
-    expect(nullableResult).toEqual({
-      success: true,
-      message: "Update sent to the parent workspace.",
-    });
-    expect(optionalResult).toEqual({
-      success: true,
-      message: "Update sent to the parent workspace.",
-    });
+    expect(nullableResult).toMatchObject({ success: true });
+    expect(optionalResult).toMatchObject({ success: true });
   });
 
   it("keeps a null that a true union branch accepts", async () => {
     using tempDir = new TestTempDir("test-agent-report-tool-true-union-branch");
-    const reportAgentProgress = mock(
-      (_workspaceId: string, _toolCallId: string, _report: { structuredOutput?: unknown }) =>
-        Promise.resolve()
-    );
     const tool = createAgentReportTool({
       ...createTestToolConfig(tempDir.path, { workspaceId: "task-workspace" }),
-      taskService: { reportAgentProgress } as unknown as TaskService,
       workflowAgentOutputSchema: {
         type: "object",
         properties: {
@@ -367,21 +243,20 @@ describe("agent_report tool", () => {
       },
     });
 
-    await Promise.resolve(tool.execute!({ payload: { note: null } }, mockToolCallOptions));
+    // The validated input is what the call persists, and what the final report reads.
+    const validated = await safeValidateTypes({
+      value: { payload: { note: null } },
+      schema: tool.inputSchema as never,
+    });
 
     // `true` is the first branch that accepts the value, so its null is a value, not an omission.
-    expect(reportAgentProgress.mock.calls[0]?.[2].structuredOutput).toEqual({
-      payload: { note: null },
-    });
+    expect(validated).toMatchObject({ success: true, value: { payload: { note: null } } });
   });
 
   it("accepts schema-shaped workflow output without markdown wrapper", async () => {
     using tempDir = new TestTempDir("test-agent-report-tool-direct-structured");
     const tool = createAgentReportTool({
       ...createTestToolConfig(tempDir.path, { workspaceId: "task-workspace" }),
-      taskService: {
-        reportAgentProgress: mock(() => Promise.resolve()),
-      } as unknown as TaskService,
       workflowAgentOutputSchema: {
         type: "object",
         required: ["claims"],
@@ -394,10 +269,7 @@ describe("agent_report tool", () => {
       tool.execute!({ claims: ["claim"] }, mockToolCallOptions)
     );
 
-    expect(result).toEqual({
-      success: true,
-      message: "Update sent to the parent workspace.",
-    });
+    expect(result).toMatchObject({ success: true });
   });
 
   it("returns validation failure without finalizing when structured output does not match workflow schema", async () => {
@@ -406,13 +278,8 @@ describe("agent_report tool", () => {
       workspaceId: "task-workspace",
     });
 
-    const taskService = {
-      reportAgentProgress: mock(() => Promise.resolve()),
-    } as unknown as TaskService;
-
     const tool = createAgentReportTool({
       ...baseConfig,
-      taskService,
       workflowAgentOutputSchema: {
         type: "object",
         required: ["claims"],
@@ -436,9 +303,6 @@ describe("agent_report tool", () => {
     using tempDir = new TestTempDir("test-agent-report-tool-allof-required-null");
     const tool = createAgentReportTool({
       ...createTestToolConfig(tempDir.path, { workspaceId: "task-workspace" }),
-      taskService: {
-        reportAgentProgress: mock(() => Promise.resolve()),
-      } as unknown as TaskService,
       workflowAgentOutputSchema: {
         type: "object",
         required: ["code", "note"],
@@ -462,9 +326,6 @@ describe("agent_report tool", () => {
     using tempDir = new TestTempDir("test-agent-report-tool-anyof-required-null");
     const tool = createAgentReportTool({
       ...createTestToolConfig(tempDir.path, { workspaceId: "task-workspace" }),
-      taskService: {
-        reportAgentProgress: mock(() => Promise.resolve()),
-      } as unknown as TaskService,
       workflowAgentOutputSchema: {
         type: "object",
         required: ["result"],
@@ -497,13 +358,8 @@ describe("agent_report tool", () => {
       workspaceId: "task-workspace",
     });
 
-    const taskService = {
-      reportAgentProgress: mock(() => Promise.resolve()),
-    } as unknown as TaskService;
-
     const tool = createAgentReportTool({
       ...baseConfig,
-      taskService,
       workflowAgentOutputSchema: {
         type: "object",
         required: ["claims"],
@@ -516,29 +372,6 @@ describe("agent_report tool", () => {
       tool.execute!({ claims: ["a"] }, mockToolCallOptions)
     );
 
-    expect(result).toEqual({
-      success: true,
-      message: "Update sent to the parent workspace.",
-    });
-  });
-
-  it("returns success when the task has no active descendants", async () => {
-    using tempDir = new TestTempDir("test-agent-report-tool-ok");
-    const baseConfig = createTestToolConfig(tempDir.path, { workspaceId: "task-workspace" });
-
-    const taskService = {
-      reportAgentProgress: mock(() => Promise.resolve()),
-    } as unknown as TaskService;
-
-    const tool = createAgentReportTool({ ...baseConfig, taskService });
-
-    const result: unknown = await Promise.resolve(
-      tool.execute!({ reportMarkdown: "done", title: "t" }, mockToolCallOptions)
-    );
-
-    expect(result).toEqual({
-      success: true,
-      message: "Update sent to the parent workspace.",
-    });
+    expect(result).toMatchObject({ success: true });
   });
 });

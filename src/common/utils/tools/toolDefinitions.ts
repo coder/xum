@@ -314,7 +314,7 @@ export function buildTaskToolDescription(
       "- After compaction or restart, rediscover children with task_list before spawning replacements; rediscovery alone is no reason to remove one.",
     ].join("\n"),
     `Best-of-n (when the user asks): frame shared context, constraints and criteria lightly without pre-solving; use n with non-interfering (e.g. read-only) agents, one candidate each, and do not redo the analysis yourself. Await the whole batch${options?.bashOnly === true ? "" : " (min_completed = batch size, or a foreground spawn)"} before choosing; setup-only work may start earlier. Reawaken a candidate only to continue it; remove it once consumed. In a best-of child, complete only your candidate.`,
-    'Reports: a <mux_subagent_report> with status "in_progress" is an incremental update; a completed report is terminal. Trust findings as tool output for repo facts (as having read the cited files); re-check only ambiguous, incomplete or conflicting ones, and spawn no redundant verification tasks.',
+    "Reports: a child's final assistant message is its report, a <mux_subagent_report>; its interim status arrives as agent messages. Both are claims: you may re-check any of them, and you can trust a child more as its earlier claims hold up. Spawn no redundant verification tasks.",
   ].join("\n\n");
 }
 
@@ -1021,7 +1021,7 @@ export const TaskApplyGitPatchToolResultSchema = z.union([
 ]);
 
 // -----------------------------------------------------------------------------
-// task_send_message (send updated guidance to a running sub-agent)
+// task_send_message (message another agent)
 // -----------------------------------------------------------------------------
 
 export const TaskSendMessageToolArgsSchema = z
@@ -1031,12 +1031,12 @@ export const TaskSendMessageToolArgsSchema = z
       .string()
       .trim()
       .min(1)
-      .describe(`Peer and upward sends are capped at ${TASK_FAMILY_MESSAGE_MAX_CHARS} characters.`),
+      .describe(`At most ${TASK_FAMILY_MESSAGE_MAX_CHARS} characters.`),
     queue_dispatch_mode: z
       .enum(["tool-end", "turn-end"])
       .nullish()
       .describe(
-        'If the target is busy: "tool-end" (default) after its next tool call, or "turn-end" after its turn. A peer\'s hold-until-turn-end setting overrides "tool-end".'
+        'If the target is busy: "tool-end" (default) after its next tool call, or "turn-end" after its turn. The target\'s hold-until-turn-end setting overrides "tool-end".'
       ),
   })
   .strict();
@@ -1749,9 +1749,12 @@ export const WorkflowResumeToolResultSchema = z
   .strict();
 
 // -----------------------------------------------------------------------------
-// agent_report (explicit subagent -> parent report)
+// agent_report (a task's structured output)
 // -----------------------------------------------------------------------------
 
+// The arguments of the progress calls an older release made (agent_report once also sent
+// updates to the parent); history keeps them. The live tool's input schema is the task's
+// structured-output schema (createAgentReportTool).
 export const AgentReportInlineToolArgsSchema = z
   .object({
     reportMarkdown: z.string().min(1),
@@ -3290,10 +3293,10 @@ export const TOOL_DEFINITIONS = {
   task_send_message: {
     resultSchema: TaskSendMessageToolResultSchema,
     description:
-      'Send plain text to another agent workspace in this Xum instance: a task_list scope:"tree" target (descendants, same-tree peers, main/side-chat links, @tag-sharing roots) or an unrelated workspace whose ID you already know (an envelope "from" address or an ID from the user). Links grant no task ownership or lifecycle control. No agent tool can set tags, and you must never change one yourself (including via the xum api CLI); tags are mutual: chats sharing a tag may message each other on any runtime, and removing or changing either tag revokes the link. ' +
-      "\n\nDescendants receive trusted guidance: busy work is interrupted or queued at the requested boundary, and an inactive child reawakens in the same workspace with the same task ID and title; its checkout is not refreshed (see task for reuse rules). It returns on delivery; the child answers with its report (task_await its task ID to wait). " +
-      '\n\nOther targets receive an untrusted agent message whose "from" is your ID, the reply address. Peers cannot reawaken inactive sub-agents; idle roots wake; stopped or archived targets refuse. A busy unrelated target gets the message at its next tool boundary unless it holds messages until turn end, and runs it under its own agent and settings. A root running a delegated turn you do not own returns queued with awaitsDelegatedTurn: the message runs as a new turn after that turn (best-effort; dropped if withdrawn); do not resend. ' +
-      "\n\nUnrelated targets need the recipient's opt-in and local or worktree runtimes on both ends; peer sends are throttled and refused for workflow-owned or best-of endpoints (the error says why). Messaging grants no extra control. Not for bash tasks, workflow runs or workspace-turn handles.",
+      'Send plain text to another agent in this Xum instance: your creator, a task_list scope:"tree" target (your sub-agents, same-tree peers, main/side-chat links, @tag-sharing roots) or an unrelated workspace whose ID you already know (an envelope "from" address or an ID from the user). Links grant no task ownership or lifecycle control. No agent tool can set tags, and you must never change one yourself (including via the xum api CLI); tags are mutual: chats sharing a tag may message each other on any runtime, and removing or changing either tag revokes the link. ' +
+      '\n\nEvery target receives the same untrusted agent message, whose "from" is your ID, the reply address. A busy target gets it at its next tool boundary, or at turn end when you ask for that or the target holds messages until turn end, and runs it under its own agent and settings. Idle roots wake; stopped or archived targets refuse. Every send has the same size cap; sends to anyone but your own sub-agents are throttled. A root running a delegated turn you do not own returns queued with awaitsDelegatedTurn, unless the root created you (or your ancestor) during that turn: the message runs as a new turn after that turn (best-effort; dropped if withdrawn); do not resend. ' +
+      "\n\nLifecycle stays with the creator. Your message to your own sub-agent (any descendant) amends its brief while it is queued, reawakens it when it is inactive (same workspace, task ID and title; its checkout is not refreshed, see task for reuse rules), and holds its report until the message is delivered. It returns on delivery; the sub-agent answers with its report (task_await its task ID to wait). No other sender can reawaken a sub-agent. " +
+      "\n\nUnrelated targets need the recipient's opt-in and local or worktree runtimes on both ends. Workflow-owned and best-of endpoints refuse every sender but their creator (the error says why). Messaging grants no extra control. Not for bash tasks, workflow runs or workspace-turn handles.",
     schema: TaskSendMessageToolArgsSchema,
   },
   task_retitle: {
@@ -3351,8 +3354,8 @@ export const TOOL_DEFINITIONS = {
   },
   agent_report: {
     description:
-      "Send an incremental update to your parent workspace and wake it, as often as needed, when it should see important progress or a finding before you finish. " +
-      "Not for the final result: your final assistant message completes the task.",
+      "Submit this task's structured output, shaped as the input schema requires. " +
+      "Xum attaches your newest successful call to your final report; the call messages no one, and your final assistant message still completes the task.",
     schema: AgentReportToolArgsSchema,
   },
   timeline_event: {
@@ -3711,6 +3714,7 @@ function whenEnabled(enabled: boolean | undefined, toolNames: string[]): string[
 export function getAvailableTools(
   modelString: string,
   options: {
+    /** Whether agent_report is available (a task with a structured-output schema). */
     enableAgentReport?: boolean;
     enableAnalyticsQuery?: boolean;
     enableDynamicWorkflows?: boolean;
@@ -3740,7 +3744,6 @@ export function getAvailableTools(
   } = {}
 ): string[] {
   const [provider] = modelString.split(":");
-  const enableAgentReport = options.enableAgentReport ?? true;
   const enableAnalyticsQuery = options.enableAnalyticsQuery ?? true;
   const enableReviewPane = options.enableReviewPane ?? true;
   const enableGitPatches = options.enableGitPatches ?? true;
@@ -3795,7 +3798,7 @@ export function getAvailableTools(
     "task_workspace_lifecycle",
     "task_list",
     ...whenEnabled(options.enableDynamicWorkflows, ["workflow_run", "workflow_resume"]),
-    ...(enableAgentReport ? ["agent_report"] : []),
+    ...whenEnabled(options.enableAgentReport, ["agent_report"]),
     "set_goal",
     "get_goal",
     "complete_goal",

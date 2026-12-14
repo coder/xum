@@ -33,7 +33,7 @@ const NEW_JOB = "Second job: count the files";
 const SUMMARY = "Summary: the child surveyed the TODOs.";
 const ANSWER = "There are 3 files.";
 // Above the default 70% on-send compaction threshold of the child's 1M-token model, below the
-// mid-stream one: the brief ends normally, and the next message compacts on receipt.
+// mid-stream one: the brief ends normally, and the next message arrives past the threshold.
 const NEAR_THRESHOLD_INPUT_TOKENS = 720_000;
 
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
@@ -73,8 +73,8 @@ function lastUserText(options: LanguageModelV3CallOptions): string {
 }
 
 /**
- * The child's brief leaves its context near full, the tool-less request is its compaction, and
- * the request that ends with the parent's message answers it. The parent's own turns say "ok".
+ * The child's brief leaves its context near full, a tool-less request is a compaction, and a
+ * request that carries the parent's message answers it. The parent's own turns say "ok".
  */
 function childModel(): MockLanguageModelV3 {
   return new MockLanguageModelV3({
@@ -83,7 +83,8 @@ function childModel(): MockLanguageModelV3 {
       const stream =
         options.tools == null || options.tools.length === 0
           ? answer(SUMMARY, 1_000)
-          : lastUser.includes(NEW_JOB)
+          : // The message's text rides its receive_agent_message payload, not the trigger.
+            JSON.stringify(options.prompt).includes(NEW_JOB)
             ? answer(ANSWER, 1_000)
             : lastUser.includes(BRIEF)
               ? answer("done", NEAR_THRESHOLD_INPUT_TOKENS)
@@ -151,8 +152,8 @@ function sendLikeXumTool(env: TestEnvironment, parentId: string, taskId: string)
   } as unknown as Parameters<typeof tool.execute>[1]) as Promise<unknown>;
 }
 
-describe("a message that compacts its target on receipt", () => {
-  test("runs once as the first turn after the summary, and its blocking send returns the answer", async () => {
+describe("a message to a sub-agent past its on-send compaction threshold", () => {
+  test("reaches the turn that answers it, runs once, and its blocking send returns the answer", async () => {
     const env = await createTestEnvironment();
     const repoPath = await createTempGitRepo();
     try {
@@ -177,13 +178,17 @@ describe("a message that compacts its target on receipt", () => {
       const sent = await sendLikeXumTool(env, parentId, childId);
 
       expect(sent).toMatchObject({ status: "reported", reportMarkdown: ANSWER });
+      // The message stays in the context its answer was written in: a compaction on receipt that
+      // summarized its payload away would leave the trigger naming a result that is gone.
       const epoch = await historyOf(env).getHistoryFromLatestBoundary(childId);
       if (!epoch.success) throw new Error(epoch.error);
       const rows = epoch.data.map((message) => ({ role: message.role, text: textOf(message) }));
-      expect(rows.map((row) => row.role)).toEqual(["assistant", "user", "assistant"]);
-      expect(rows[0].text).toBe(SUMMARY);
-      expect(rows[1].text).toContain(NEW_JOB);
-      expect(rows[2].text).toBe(ANSWER);
+      const carriers = rows.filter((row) => row.text.includes(NEW_JOB));
+      const answers = rows.filter((row) => row.role === "assistant" && row.text === ANSWER);
+      expect(carriers).toHaveLength(1);
+      expect(answers).toHaveLength(1);
+      expect(rows.at(-1)?.text).toBe(ANSWER);
+      expect(rows.findIndex((row) => row.text.includes(NEW_JOB))).toBeLessThan(rows.length - 1);
     } finally {
       await cleanupTestEnvironment(env);
       await cleanupTempGitRepo(repoPath);

@@ -281,8 +281,6 @@ function fakeTaskService(whileWaiting: (taskId: string) => void) {
     },
     getAgentTaskStatus: () => "reported",
     markBackgroundWorkNotifyOnTerminal: () => undefined,
-    // agent_report's progress delivery to the parent: no consumer reads it here.
-    reportAgentProgress: () => Promise.resolve(),
     stopDescendantAgentTask: () => Promise.resolve({ success: true as const, data: undefined }),
   };
 }
@@ -768,6 +766,13 @@ async function closeSession(session: Session): Promise<void> {
   await fs.rm(session.root, { recursive: true, force: true });
 }
 
+const AGENT_REPORT_SCHEMA = {
+  type: "object",
+  properties: { reportMarkdown: { type: "string" }, title: { type: "string" } },
+  required: ["reportMarkdown", "title"],
+  additionalProperties: false,
+};
+
 function toolConfig(
   session: Session,
   plan: SessionPlan,
@@ -789,7 +794,10 @@ function toolConfig(
     xumScope: { type: "global", xumHome: path.join(session.root, "home") },
     trusted: true,
     experiments: { tokenBudget: true },
-    enableAgentReport: true,
+    isSubagent: true,
+    // agent_report exists only for a task with an output schema: this one takes the report the
+    // plan's agent_report calls send.
+    workflowAgentOutputSchema: AGENT_REPORT_SCHEMA,
     contextBudgetRolloverAvailable: !plan.rolloverOff,
     desktopNotifications: { show: () => Promise.resolve({ success: false }) },
     taskService: session.tasks,

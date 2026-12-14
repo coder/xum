@@ -7,7 +7,11 @@ import {
   TaskSendMessageToolResultSchema,
   TOOL_DEFINITIONS,
 } from "@/common/utils/tools/toolDefinitions";
-import type { AgentTreeTargetRelation, TaskService } from "@/node/services/taskService";
+import type {
+  AgentTaskReport,
+  AgentTreeTargetRelation,
+  TaskService,
+} from "@/node/services/taskService";
 import { isActiveWorkspaceTurnTaskStatus } from "@/node/services/taskHandleStore";
 import { raceWithAbortAndTimeout } from "@/node/utils/concurrency/withTimeout";
 import {
@@ -121,8 +125,10 @@ async function waitForBridgedAnswer(params: {
   const taskService = requireTaskService(config, "task_send_message");
   const turnWait = turn != null ? waitForOwnedTurn(config, workspaceId, turn) : null;
   // A turn answers alone: a report that landed between the hold and the send answers the
-  // previous message, not this one.
-  const answer = turnWait != null ? turnWait.result : params.report;
+  // previous message, not this one. Either answer carries the report the tool returns; the
+  // annotation keeps the race's type from depending on the order tsc unions the two.
+  const answer: Promise<Pick<AgentTaskReport, "reportMarkdown" | "title">> =
+    turnWait != null ? turnWait.result : params.report;
   const settle = async () => {
     await turnWait?.consumeWake();
   };
@@ -304,8 +310,8 @@ export const createTaskSendMessageTool: ToolFactory = (config: ToolConfiguration
       if (refusal != null) {
         return parseToolResult(TaskSendMessageToolResultSchema, refusal, "task_send_message");
       }
-      // The default dispatch mode depends on the target's relation (ancestors default to
-      // turn-end), which only the service can compute — pass the raw arg through.
+      // The recipient's hold-until-turn-end setting can override the requested mode, which only
+      // the service reads; pass the raw arg through.
       const send = () =>
         taskService.sendAgentTreeMessage(
           workspaceId,

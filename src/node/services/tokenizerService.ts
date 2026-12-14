@@ -31,9 +31,12 @@ export type WorkspaceTokenStats = Omit<ChatStats, "usageHistory">;
 function toolAvailabilityWorkspace(
   metadata: Awaited<ReturnType<AIService["getWorkspaceMetadata"]>>
 ): Required<Omit<ToolAvailabilityContext, "workspaceId">> {
-  if (!metadata.success) return { parentWorkspaceId: null, scratchWorkspace: false };
+  if (!metadata.success) {
+    return { parentWorkspaceId: null, hasOutputSchema: false, scratchWorkspace: false };
+  }
   return {
     parentWorkspaceId: metadata.data.parentWorkspaceId ?? null,
+    hasOutputSchema: metadata.data.workflowTask?.outputSchema != null,
     scratchWorkspace: metadata.data.kind === "scratch",
   };
 }

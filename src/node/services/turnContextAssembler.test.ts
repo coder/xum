@@ -2809,16 +2809,16 @@ describe("buildStreamSystemContext", () => {
         })
       ).systemMessage;
 
-    // The built-in exec sub-agent prompt (exec.md) lists the task tools and agent_report by
+    // The built-in exec sub-agent prompt (exec.md) lists the task tools and task_send_message by
     // their flat names. Its bash-only form names no task tool: when exec.md's bullet changes,
     // the bash-only edit stops matching and task_await shows up here.
     const flat = await build("flat");
     const bashOnly = await build("bashOnly");
     expect(flat).toContain("task_await");
     expect(bashOnly).not.toContain("task_await");
-    expect(flat).toContain("`agent_report`");
-    expect(bashOnly).not.toContain("`agent_report`");
-    expect(bashOnly).toContain("`xum tool agent_report`");
+    expect(flat).toContain("`task_send_message`");
+    expect(bashOnly).not.toContain("`task_send_message`");
+    expect(bashOnly).toContain("`xum tool task_send_message`");
   });
 
   test("uses the resolved agent discovery runtime for parent-only subagent prompts", async () => {
