@@ -26,6 +26,11 @@ beforeEach(async () => {
     let body = "";
     req.on("data", (chunk: Buffer) => (body += chunk.toString()));
     req.on("end", () => {
+      // As a real server does: only the stored bearer is served.
+      if (req.headers.authorization !== "Bearer at") {
+        res.writeHead(401).end();
+        return;
+      }
       const message = JSON.parse(body || "{}") as { id?: number; method?: string };
       if (message.id === undefined) {
         res.writeHead(202).end();
