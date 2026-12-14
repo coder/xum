@@ -3796,7 +3796,7 @@ export class BackgroundProcessManager extends EventEmitter<BackgroundProcessMana
     const verdict = judgeHolder({ pid: orphan.pid, identity: orphan.identity }, false);
     // A gone leader can leave group members running. Nothing proves they are the spawn's (the pid,
     // and so the group ID, may have been reused), so they are not signaled.
-    if (verdict.dead) return processGroupGone(spawned.pid) ? "settled" : "unknown";
+    if (verdict.dead) return (await groupRuns(orphan, verdict.dead)) ? "unknown" : "settled";
     if (verdict.running !== true) return "unknown";
     return (await recordStillNamesItsProcess(orphan)) ? orphan : "unknown";
   }
