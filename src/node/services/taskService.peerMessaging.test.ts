@@ -2090,6 +2090,42 @@ describe("TaskService", () => {
     );
   });
 
+  // A report is the normal end of a sender's work, not a withdrawal: the target's queue still
+  // dispatches what the sender sent before it reported, and the sender cannot resend it.
+  test("a queued message stays deliverable after its sender reports", async () => {
+    const config = await createTestConfig(rootDir);
+    const projectPath = path.join(rootDir, "repo");
+    const workspaces = (senderStatus: "running" | "reported") => [
+      projectWorkspace(projectPath, "root", "tree-root"),
+      projectWorkspace(projectPath, "sib-a", "sib-a", {
+        parentWorkspaceId: "tree-root",
+        taskStatus: senderStatus,
+      }),
+      projectWorkspace(projectPath, "sib-b", "sib-b", {
+        parentWorkspaceId: "tree-root",
+        taskStatus: "running",
+      }),
+    ];
+    await saveWorkspaces(config, projectPath, workspaces("running"), testTaskSettings());
+    const { workspaceService, sendMessage } = createWorkspaceServiceMocks();
+    const { taskService } = createTaskServiceHarness(config, { workspaceService });
+
+    expect(await taskService.sendAgentTreeMessage("sib-a", "sib-b", "status")).toMatchObject(
+      Ok({ delivery: "queued" })
+    );
+    const internal = (
+      sendMessage.mock.calls[0] as unknown as [
+        string,
+        string,
+        unknown,
+        { admissionStale?: () => boolean },
+      ]
+    )[3];
+    expect(internal.admissionStale?.()).toBe(false);
+    await saveWorkspaces(config, projectPath, workspaces("reported"), testTaskSettings());
+    expect(internal.admissionStale?.()).toBe(false);
+  });
+
   test("sendAgentTreeMessage refuses when a sender ancestor is stopped mid-send", async () => {
     const config = await createTestConfig(rootDir);
     const projectPath = path.join(rootDir, "repo");
