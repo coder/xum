@@ -411,6 +411,33 @@ describe("TaskService delegated-turn peer delivery (#4997)", () => {
     expect(texts.at(-1)).toBe("later");
   }
 
+  // The sender was told the message waits and not to resend it, so its report (the normal end of
+  // its work) withdraws nothing. A stop, an archive or a removal still does (see above).
+  test("a waiting message from a sub-agent that reports before the turn ends is delivered once", async () => {
+    const s = await setUp();
+    expect(await s.taskService.sendAgentTreeMessage("sub", TARGET_ID, "first")).toMatchObject(
+      Ok({ delivery: "queued", relation: "target_ancestor", awaitsDelegatedTurn: true })
+    );
+    await s.edit("sub", (sub) => {
+      sub.taskStatus = "reported";
+      sub.reportedAt = new Date().toISOString();
+    });
+    const flushes = spyOn(s.taskService as unknown as TaskServiceInternals, "flushParkedPeerSends");
+    await settle.completed(s);
+    await Promise.all(flushes.mock.results.map((result) => result.value as Promise<void>));
+    flushes.mockRestore();
+    expect(s.peerSends).toHaveLength(1);
+    const [, , options, internal] = s.peerSends[0];
+    // Its own turn under the recipient's saved agent, after the delegated turn.
+    expect(options?.agentId).toBe("exec");
+    expect(options?.muxMetadata).toMatchObject({
+      type: "agent-peer-message",
+      fromWorkspaceId: "sub",
+    });
+    expect(internal?.workspaceTurnContinuation).toBe(false);
+    await expectOnlyLaterMessageDelivered(s, 1);
+  });
+
   test.each(["reserved", "accepted"] as const)(
     "a retry that meets a new %s delegated turn of its own sender is dropped, not correlated",
     async (source) => {
