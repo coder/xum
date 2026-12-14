@@ -2,7 +2,7 @@
 // child answers, and the shell sends it to the file. Xum's stop or crash ends that call, so the
 // child's next output would reach no file. The next start stops such a child (as the call stops
 // what it started when its CLI dies) and tells the parent once how to re-attach it.
-import { afterEach, beforeEach, describe, expect, mock, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, mock, spyOn, test } from "bun:test";
 import assert from "node:assert";
 import * as path from "path";
 import { createMuxMessage } from "@/common/types/message";
@@ -163,7 +163,7 @@ async function restartOver(
   const sendsTo = (id: string) => sendMessage.mock.calls.filter(([to]) => to === id);
   const callOf = async (holder: string) =>
     (await readBridgeCalls(path.join(config.sessionsDir, holder)))[0];
-  return { config, taskService, sendsTo, callOf, promptsAtSends };
+  return { config, taskService, historyService, sendsTo, callOf, promptsAtSends };
 }
 
 describe("the next start after a restart cut a bash-only child's holder", () => {
@@ -321,6 +321,36 @@ describe("the next start after a restart cut a bash-only child's holder", () => 
 
     expect((await callOf(PARENT))?.result).toBeNull();
     expect(findWorkspaceInConfig(config, GRANDCHILD)?.taskStatus).toBe("running");
+  });
+
+  // The notice starts a fresh turn: the tools the user's last message disabled stay disabled.
+  test("the notice keeps the parent's caller restrictions, and is not sent when history can't tell them", async () => {
+    const policy = [{ regex_match: "^bash$", action: "disable" as const }];
+    const { taskService, historyService, sendsTo, callOf } = await restartOver(
+      [child(CHILD, PARENT, { taskStatus: "interrupted" })],
+      [{ holder: PARENT, taskId: CHILD }]
+    );
+    await historyService.appendToHistory(
+      PARENT,
+      createMuxMessage("manual-restricted", "user", "run the probe", {
+        timestamp: 2_000,
+        toolPolicy: policy,
+      })
+    );
+    const iterate = historyService.iterateFullHistory.bind(historyService);
+    const unreadable = spyOn(historyService, "iterateFullHistory").mockImplementation(() =>
+      Promise.resolve(Err("history is unreadable"))
+    );
+
+    await taskService.recoverInterruptedTasks();
+    expect(sendsTo(PARENT)).toHaveLength(0);
+    expect((await callOf(PARENT))?.result).toBeNull();
+
+    unreadable.mockImplementation(iterate);
+    await taskService.recoverInterruptedTasks();
+    const notices = sendsTo(PARENT);
+    expect(notices).toHaveLength(1);
+    expect(notices[0]?.[2]).toMatchObject({ toolPolicy: policy });
   });
 
   // A woken parent re-attaches its child at once, and that send takes the child's kept prompt

@@ -7369,12 +7369,20 @@ export class TaskService implements AgentTaskIntegration {
   private async sendLostHolderNotice(workspaceId: string, notice: string): Promise<boolean> {
     const parentEntry = findWorkspaceEntry(this.config.loadConfigOrDefault(), workspaceId);
     if (parentEntry == null) return true;
-    const sent = await this.wakeParentWorkspaceWithSyntheticMessage({
-      parentWorkspaceId: workspaceId,
-      parentEntry,
-      content: notice,
-      jobTaskIds: [],
-    }).catch((error: unknown) => Err(getErrorMessage(error)));
+    // Security: the notice starts a fresh turn, which keeps the conversation's caller
+    // restrictions as every terminal wake does. Unreadable history throws: no wake (fail
+    // closed), so the calls stay open and the next start tries again.
+    const sent = await this.resolveTerminalWakeCallerSendRestrictions(workspaceId)
+      .then((sendRestrictions) =>
+        this.wakeParentWorkspaceWithSyntheticMessage({
+          parentWorkspaceId: workspaceId,
+          parentEntry,
+          content: notice,
+          jobTaskIds: [],
+          sendRestrictions,
+        })
+      )
+      .catch((error: unknown) => Err(getErrorMessage(error)));
     if (!sent.success) {
       log.warn("[startup] could not tell a workspace its sub-agents lost their holder", {
         workspaceId,
