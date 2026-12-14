@@ -16,6 +16,7 @@ import type {
 import type { Result } from "@/common/types/result";
 import type { LeftoverProcesses } from "@/node/runtime/leftoverProcesses";
 import type { RunningExitWakeProcess } from "@/node/services/backgroundProcessManager";
+import type { JobActivity } from "@/node/utils/processGroupActivity";
 import type { RetiredExitWake } from "@/node/services/bashMonitorWakeReconciler";
 import type { StreamErrorRecoveryOutcome } from "@/node/services/agentSession";
 import type { TurnId } from "@/node/services/turnCoordinator";
@@ -779,6 +780,11 @@ export interface WorkspaceLifecycleHost {
   hasRunningBackgroundBashProcesses(workspaceId: string): Promise<boolean>;
   /** Background processes that wake this workspace when they exit (bash-only `&` and moved calls). */
   listRunningExitWakeProcesses(workspaceId: string): RunningExitWakeProcess[];
+  /** What each of these processes shows now: CPU time and written files (processGroupActivity.ts). */
+  readProcessActivity(
+    workspaceId: string,
+    processes: readonly RunningExitWakeProcess[]
+  ): Promise<JobActivity[]>;
   /**
    * Ends every exit wake of this workspace's processes, running or exited with the wake
    * undelivered, as a Stop does. Called as a sub-agent reports: a wake after its report would only
