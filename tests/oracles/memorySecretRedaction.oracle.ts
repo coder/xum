@@ -311,6 +311,14 @@ const SHAPES: readonly Shape[] = [
     render: (s) => `{"cookie": "theme=\\"dark\\"; sid=${s}", "host": "h"}`,
     kept: { before: '{"cookie": ', after: ', "host": "h"}' },
   },
+  // Behind a quoted key, a quoted part that no syntax follows is not the whole value
+  // (memorySecretRedaction.ts, settleValue): the value goes on behind its close to the end of the
+  // line, and so does the marker.
+  {
+    name: "json cookie key whose value goes on behind its quoted part",
+    render: (s) => `{"cookie": "theme=dark" sid=${s}, "host": "h"}`,
+    kept: { before: '{"cookie": ', after: "" },
+  },
   // A header in a shell argument (its quote opens after a blank behind a word, `-H "..."`): what the
   // shell joins onto it, a word or a quoted segment glued behind its closing quote, is more value,
   // up to the end of the shell word.
