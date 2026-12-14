@@ -79,9 +79,9 @@ describe("creatorWorkspaceId backfill on load", () => {
     };
     expect(await creatorsAfterLoad()).toEqual(expected);
     const firstRows = diskRows();
-    expect(
-      Object.fromEntries(diskRows().map((row) => [row.id, row.creatorWorkspaceId]))
-    ).toEqual(expected);
+    expect(Object.fromEntries(diskRows().map((row) => [row.id, row.creatorWorkspaceId]))).toEqual(
+      expected
+    );
 
     expect(await creatorsAfterLoad()).toEqual(expected);
     expect(diskRows()).toEqual(firstRows);
@@ -156,6 +156,8 @@ describe("creatorWorkspaceId backfill on load", () => {
       child00001: "root000001",
       loose00001: undefined,
     });
-    expect(Object.hasOwn(diskRows().find((row) => row.id === "loose00001") ?? {}, "creatorWorkspaceId")).toBe(false);
+    expect(
+      Object.hasOwn(diskRows().find((row) => row.id === "loose00001") ?? {}, "creatorWorkspaceId")
+    ).toBe(false);
   });
 });
