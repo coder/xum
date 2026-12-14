@@ -373,14 +373,15 @@ function buildCreatorSection(
 
 /**
  * The structured result the task owes: only for a turn that can call agent_report, which exists
- * only where one was asked for. Next to <creator>, after <environment>, for the same reason.
+ * only where one was asked for (a task's output_schema, or `xum run --output-schema`). Next to
+ * <creator>, after <environment>, for the same reason.
  */
 function buildStructuredResultSection(
   options: BuildSystemMessageFromSourcesOptions | undefined
 ): string {
   if (options?.structuredResultRequired !== true) return "";
   const agentReport = promptToolName(options.toolMode ?? "flat", "agent_report");
-  return `\n<structured-result>\nYour creator asked for a structured result: call ${agentReport} with it, as its input schema requires, before your final message.\n</structured-result>\n`;
+  return `\n<structured-result>\nYou owe a structured result: call ${agentReport} with it, as its input schema requires, before your final message.\n</structured-result>\n`;
 }
 
 /**

@@ -1046,8 +1046,9 @@ interface SystemPromptToolset {
   /** A sub-agent that can call task_send_message: its prompt names its creator. */
   creatorReachable: boolean;
   /**
-   * The turn can call agent_report, which exists only where a result schema was asked for (a
-   * task's resolveTaskOutputSchema, or `xum run --output-schema`): its prompt says to call it.
+   * The turn can call agent_report, which exists only where a result schema was asked for
+   * (resolveTaskOutputSchema; `xum run --output-schema` stores its run's): its prompt says to
+   * call it.
    */
   structuredResultRequired: boolean;
 }
@@ -3072,12 +3073,10 @@ export class TurnRequestBuilder {
         effectiveToolPolicy,
         prePolicyCommonXumTools
       ),
-      // agent_report registers for a resolved schema, or comes as a runtime extra (xum run;
-      // side chats get no extras). A legacy-invalid workflow schema registers none: a wrong guess
-      // costs only the post-policy rebuild.
+      // agent_report registers for a resolved schema. A legacy-invalid workflow schema registers
+      // none: a wrong guess costs only the post-policy rebuild.
       structuredResultRequired:
-        (resolveTaskOutputSchema(metadata) !== undefined ||
-          (!isSideChat && this.dependencies.bindings.extraTools?.agent_report !== undefined)) &&
+        resolveTaskOutputSchema(metadata) !== undefined &&
         toolUsable("agent_report", true, effectiveToolPolicy),
     };
     const prePolicyStreamSystemContext = await buildStreamSystemContextForToolset(prePolicyToolset);

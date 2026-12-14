@@ -116,7 +116,6 @@ import {
 } from "@/constants/goals";
 import { exitAfterStdoutFlush, trackStdioWrites } from "./processExit";
 import { readOutputSchemaOption, readStructuredResult } from "./runStructuredResult";
-import { agentReportToolFor } from "@/node/services/tools/agent_report";
 import { buildTaskCompletionRecoveryMessage } from "@/node/services/taskStructuredOutput";
 import type { GoalRecordV1 } from "@/common/types/goal";
 
@@ -702,11 +701,7 @@ async function main(): Promise<number> {
       return { success: true, exit_code };
     },
   });
-  turnRequestBuilderBindings.extraTools = {
-    set_exit_code: setExitCodeTool,
-    // CLI-only too: the run's result, read back from history after the run (readStructuredResult).
-    ...(outputSchema !== undefined ? { agent_report: agentReportToolFor(outputSchema) } : {}),
-  };
+  turnRequestBuilderBindings.extraTools = { set_exit_code: setExitCodeTool };
 
   const session = new AgentSession({
     contextManagement,
@@ -864,6 +859,10 @@ async function main(): Promise<number> {
     projectName: path.basename(projectDir),
     runtimeConfig,
     runtimeIdentity: dockerWorkspace,
+    // In the run workspace's metadata, not a runtime extra tool: extras reach every workspace
+    // of the run, so a sub-agent would get the run's schema instead of its own output_schema.
+    // The result is read back from history after the run (readStructuredResult).
+    ...(outputSchema !== undefined ? { taskOutputSchema: outputSchema } : {}),
   });
 
   // Note: taskService.initialize() is intentionally NOT called. It resumes tasks from a

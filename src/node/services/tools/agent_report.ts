@@ -16,12 +16,13 @@ type AgentReportResult =
   | { success: false; message: string; errors: JsonSchemaValidationError[] };
 
 /** The task's output schema: agent_report exists only for a task that has a valid one. */
-function requireOutputSchema(outputSchema: unknown): Record<string, unknown> {
+function requireOutputSchema(config: ToolConfiguration): Record<string, unknown> {
+  const outputSchema = config.workflowAgentOutputSchema;
   if (outputSchema == null) {
     throw new Error("agent_report needs the task's structured-output schema.");
   }
   if (!validateJsonSchemaSubsetSchema(outputSchema, { requireObjectSchema: true }).success) {
-    throw new Error("Invalid task output schema for agent_report.");
+    throw new Error("Invalid workflow agent output schema for agent_report.");
   }
   return outputSchema as Record<string, unknown>;
 }
@@ -44,16 +45,13 @@ function validationFailure(
       };
 }
 
-export const createAgentReportTool: ToolFactory = (config: ToolConfiguration) =>
-  agentReportToolFor(config.workflowAgentOutputSchema);
-
 /**
- * Submits the task's structured output, shaped by `schema`. The reader takes it from the call
- * in history when the task's final report is taken (TaskService for a sub-agent, `xum run` for
- * its run), so the call wakes no one.
+ * Submits the task's structured output. The reader takes it from the call in history when the
+ * task's final report is taken (TaskService for a sub-agent, `xum run` for its run), so the
+ * call wakes no one.
  */
-export function agentReportToolFor(schema: unknown) {
-  const outputSchema = requireOutputSchema(schema);
+export const createAgentReportTool: ToolFactory = (config: ToolConfiguration) => {
+  const outputSchema = requireOutputSchema(config);
   // Providers get an OpenAI-compatible schema; the host validates against the full one.
   const providerFacingSchema = sanitizeWorkflowAgentReportSchemaForOpenAI(
     outputSchema
@@ -80,4 +78,4 @@ export function agentReportToolFor(schema: unknown) {
         }
       ),
   });
-}
+};
