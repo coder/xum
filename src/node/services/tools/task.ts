@@ -832,10 +832,51 @@ function bashOnlySpawnField(config: ToolConfiguration): { spawnedFromBashOnly?: 
   return config.bashVariant === "bashOnly" ? { spawnedFromBashOnly: true } : {};
 }
 
+/** Regex keywords: Ajv runs them on the validated value. */
+const SCHEMA_REGEX_KEYWORDS = new Set(["pattern", "patternProperties"]);
+/** Schema keywords that hold data, not subschemas: a key in them is never a keyword. */
+const SCHEMA_DATA_KEYWORDS = new Set(["enum", "const", "default", "examples"]);
+/** Schema keywords whose keys are names (of properties or definitions), each over a subschema. */
+const SCHEMA_NAME_MAPS = new Set(["properties", "definitions", "$defs", "dependencies"]);
+
+/** The path of the first regex keyword in a schema, if any. */
+function regexKeywordPath(node: unknown, path: string): string | undefined {
+  if (Array.isArray(node)) {
+    return firstFound(node.map((item, index): [unknown, string] => [item, `${path}[${index}]`]));
+  }
+  if (node == null || typeof node !== "object") return undefined;
+  const regexKeyword = Object.keys(node).find((key) => SCHEMA_REGEX_KEYWORDS.has(key));
+  if (regexKeyword != null) return `${path}.${regexKeyword}`;
+  return firstFound(
+    Object.entries(node).flatMap(([key, value]) => childSchemas(key, value, `${path}.${key}`))
+  );
+}
+
+/** What a keyword holds that the walk reads as schemas: a name map's entries, never its names. */
+function childSchemas(key: string, value: unknown, path: string): Array<[unknown, string]> {
+  if (SCHEMA_DATA_KEYWORDS.has(key)) return [];
+  if (SCHEMA_NAME_MAPS.has(key) && value != null && typeof value === "object") {
+    return Object.entries(value).map(([name, schema]): [unknown, string] => [
+      schema,
+      `${path}.${name}`,
+    ]);
+  }
+  return [[value, path]];
+}
+
+function firstFound(entries: Array<[unknown, string]>): string | undefined {
+  for (const [item, path] of entries) {
+    const found = regexKeywordPath(item, path);
+    if (found != null) return found;
+  }
+  return undefined;
+}
+
 /**
  * The create field for a task's output_schema. agent_report takes the schema as its input
  * schema, which providers and the host validator must both accept, so one they reject fails
- * the call.
+ * the call. A model picks it, and the host runs its regexes on the child's output in the event
+ * loop, where a catastrophic one would stall every workspace: regex keywords fail the call too.
  */
 function taskOutputSchemaField(outputSchema: Record<string, unknown> | null | undefined): {
   taskOutputSchema?: Record<string, unknown>;
@@ -845,6 +886,12 @@ function taskOutputSchemaField(outputSchema: Record<string, unknown> | null | un
   if (!schemaCheck.success) {
     throw new Error(
       `task: output_schema is not a supported JSON Schema: ${formatJsonSchemaValidationErrors(schemaCheck.errors)}`
+    );
+  }
+  const regexPath = regexKeywordPath(outputSchema, "$");
+  if (regexPath != null) {
+    throw new Error(
+      `task: output_schema must not use regex keywords (pattern, patternProperties): ${regexPath}`
     );
   }
   return { taskOutputSchema: outputSchema };
