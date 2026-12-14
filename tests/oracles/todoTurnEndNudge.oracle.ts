@@ -20,7 +20,8 @@
  *
  * Three parts make the behavior. The write: a todo_write of the ending stream whose result reports
  * success, as a part of the message, as a call nested in code_execution, or, in a bash-only turn,
- * as a `xum tool` call that one of this message's bash calls made. The side log holds every turn's
+ * as a `xum tool` call that one of this message's bash calls made; how that code_execution or bash
+ * call itself ended does not matter, since the list was written. The side log holds every turn's
  * bridged calls, so a bash call of an earlier message with the same id is not this stream's. The
  * saved list: the entries of todos.json that are todo items (an object with string content and a
  * known status); any other entry is skipped, and a missing, unparsable or non-list file is no list
@@ -45,11 +46,11 @@
  * each `waitingOn` value as a recorded reason or not, each entry shape as an item or not, each file
  * as a list or not. Histories draw flat or bash-only streams of up to four calls (a write, another
  * tool, a plain bash call or attach_file; succeeded, refused, failed or interrupted; a call may
- * share the previous code_execution or bash call), side-log records of an earlier message whose
- * bash ids collide with this stream's, and a file of up to five entries. The driver writes the
- * file's bytes to a memory SessionFiles, passes a side-log reader only in a bash-only turn (as
- * AgentSession does), and records the answer for the stream, the reader's calls, and the answers
- * for the variants the relations compare.
+ * share the previous code_execution or bash call, which succeeded, failed or was interrupted),
+ * side-log records of an earlier message whose bash ids collide with this stream's, and a file of
+ * up to five entries. The driver writes the file's bytes to a memory SessionFiles, passes a
+ * side-log reader only in a bash-only turn (as AgentSession does), and records the answer for the
+ * stream, the reader's calls, and the answers for the variants the relations compare.
  *
  * Limits. The wording rule is judged on the fixture's phrasings, not on every English sentence. A
  * flat turn's bash calls are not read for bridged calls: AgentSession passes the side log only in a
@@ -168,6 +169,9 @@ type Outcome = (typeof OUTCOMES)[number];
  */
 const TOOLS = ["todo_write", "other", "plain", "attach"] as const;
 type Tool = (typeof TOOLS)[number];
+/** How a code_execution or bash call ended: its nested and bridged calls keep their own results. */
+const CONTAINER_OUTCOMES = ["succeeded", "failed", "interrupted"] as const;
+type ContainerOutcome = (typeof CONTAINER_OUTCOMES)[number];
 
 interface CallHistory {
   tool: number;
@@ -176,6 +180,8 @@ interface CallHistory {
   nested: boolean;
   /** Shares the previous call's code_execution or bash call, when it has one. */
   joins: boolean;
+  /** How the code_execution or bash call this call opens ends (a flat bash call: how it ends). */
+  container: number;
 }
 
 interface EntryHistory {
@@ -208,6 +214,7 @@ const callArb: fc.Arbitrary<CallHistory> = fc.record({
   outcome: fc.nat({ max: OUTCOMES.length - 1 }),
   nested: fc.boolean(),
   joins: fc.boolean(),
+  container: fc.nat({ max: CONTAINER_OUTCOMES.length - 1 }),
 });
 const entryArb: fc.Arbitrary<EntryHistory> = fc.record({
   shape: fc.nat({ max: ITEM_SHAPES + MALFORMED_ENTRIES.length - 1 }),
@@ -236,6 +243,7 @@ interface PlannedCall {
   outcome: Outcome;
   carrier: Carrier;
   joins: boolean;
+  container: ContainerOutcome;
 }
 
 type PlannedEntry =
@@ -277,6 +285,7 @@ function resolve(history: NudgeHistory): NudgePlan {
               ? "nested"
               : "direct",
       joins: call.joins,
+      container: CONTAINER_OUTCOMES[call.container],
     })),
     earlier: history.earlier,
     file: FILE_KINDS[history.file],
@@ -394,8 +403,27 @@ const STATES = [
   "a malformed entry",
   "no saved list",
   "a bash-only stream without a bash call",
+  "a bridged write in a failed bash call",
+  "a bridged write in an interrupted bash call",
+  "a nested write in a failed code_execution",
+  "a nested write in an interrupted code_execution",
 ] as const;
 type NudgeState = (typeof STATES)[number];
+
+/** The state of a successful write whose code_execution or bash call did not succeed. */
+const UNSUCCESSFUL_CONTAINER = {
+  bridged: {
+    failed: "a bridged write in a failed bash call",
+    interrupted: "a bridged write in an interrupted bash call",
+  },
+  nested: {
+    failed: "a nested write in a failed code_execution",
+    interrupted: "a nested write in an interrupted code_execution",
+  },
+} as const satisfies Record<
+  Exclude<Carrier, "direct">,
+  Record<Exclude<ContainerOutcome, "succeeded">, NudgeState>
+>;
 
 function reached(plan: NudgePlan): NudgeState[] {
   const items = savedItems(plan);
@@ -426,6 +454,15 @@ function reached(plan: NudgePlan): NudgeState[] {
     states.push("a malformed entry");
   if (plan.file !== "list") states.push("no saved list");
   if (plan.bashOnly && !ranBash(plan)) states.push("a bash-only stream without a bash call");
+  const opened = openers(plan);
+  plan.calls.forEach((planned, index) => {
+    const opener = opened[index];
+    if (planned.tool !== "todo_write" || planned.outcome !== "succeeded" || opener === null) return;
+    const outcome = plan.calls[opener].container;
+    if (planned.carrier === "direct" || outcome === "succeeded") return;
+    const state = UNSUCCESSFUL_CONTAINER[planned.carrier][outcome];
+    if (!states.includes(state)) states.push(state);
+  });
   return states;
 }
 
@@ -433,11 +470,18 @@ function reached(plan: NudgePlan): NudgeState[] {
 // Constructed histories. Each puts its own calls and entries first; the base fills the rest.
 // ---------------------------------------------------------------------------------------------
 
-const call = (tool: Tool, outcome: Outcome, nested = false, joins = false): CallHistory => ({
+const call = (
+  tool: Tool,
+  outcome: Outcome,
+  nested = false,
+  joins = false,
+  container: ContainerOutcome = "succeeded"
+): CallHistory => ({
   tool: TOOLS.indexOf(tool),
   outcome: OUTCOMES.indexOf(outcome),
   nested,
   joins,
+  container: CONTAINER_OUTCOMES.indexOf(container),
 });
 const item = (status: Status, waits: boolean, waitingOn: number, text = 0): EntryHistory => ({
   shape: 0,
@@ -689,6 +733,48 @@ const CONSTRUCTED: readonly {
       entries: first([item("pending", false, NO_REASON)], base.entries, MAX_ENTRIES),
     }),
   })),
+  // A write whose code_execution or bash call failed or was interrupted after it: the list was
+  // still written. Each history's write is the stream's only successful one.
+  ...(["failed", "interrupted"] as const).flatMap((outcome) => [
+    {
+      name: UNSUCCESSFUL_CONTAINER.bridged[outcome],
+      enters: [
+        "a bridged write",
+        UNSUCCESSFUL_CONTAINER.bridged[outcome],
+        "an open item without a reason",
+      ],
+      build: (base: NudgeHistory): NudgeHistory => ({
+        ...base,
+        bashOnly: true,
+        calls: first(
+          [call("todo_write", "succeeded", false, false, outcome)],
+          noWrites(base),
+          MAX_CALLS
+        ),
+        file: LIST,
+        entries: first([item("pending", false, NO_REASON)], base.entries, MAX_ENTRIES),
+      }),
+    },
+    {
+      name: UNSUCCESSFUL_CONTAINER.nested[outcome],
+      enters: [
+        "a nested write",
+        UNSUCCESSFUL_CONTAINER.nested[outcome],
+        "an open item without a reason",
+      ],
+      build: (base: NudgeHistory): NudgeHistory => ({
+        ...base,
+        bashOnly: false,
+        calls: first(
+          [call("todo_write", "succeeded", true, false, outcome)],
+          noWrites(base),
+          MAX_CALLS
+        ),
+        file: LIST,
+        entries: first([item("pending", false, NO_REASON)], base.entries, MAX_ENTRIES),
+      }),
+    },
+  ]),
 ];
 
 function nudgeHistories(): GeneratedHistories<NudgeHistory> {
@@ -794,11 +880,27 @@ const BRIDGING_BASH_INPUT = {
   command: "xum tool todo_write --json @todos.json && make test",
   description: "todos, then test",
 };
-const BASH_SUCCESS: Shown = {
-  state: "output-available",
-  output: { success: true, output: "", exitCode: 0 },
+/** A bash call's result as it ended: exit 0, a non-zero exit, or none after a Stop. */
+const BASH_RESULTS: Record<ContainerOutcome, Shown> = {
+  succeeded: { state: "output-available", output: { success: true, output: "", exitCode: 0 } },
+  failed: {
+    state: "output-available",
+    output: {
+      success: false,
+      output: "",
+      exitCode: 1,
+      error: "Command exited with code 1",
+      wall_duration_ms: 1,
+    },
+  },
+  interrupted: { state: "input-available" },
 };
-const CODE_SUCCESS: Shown = { state: "output-available", output: { success: true } };
+/** A code_execution result as it ended: its script returned, threw, or was stopped. */
+const CODE_RESULTS: Record<ContainerOutcome, Shown> = {
+  succeeded: { state: "output-available", output: { success: true } },
+  failed: { state: "output-available", output: { success: false, error: "TypeError: boom" } },
+  interrupted: { state: "input-available" },
+};
 
 /** A tool part as `shown` leaves it: with its result (and the error text a failure sent), or none. */
 function toolPart(toolCallId: string, toolName: string, input: unknown, shown: Shown): ToolPart {
@@ -834,7 +936,7 @@ function stream(plan: NudgePlan): Stream {
     if (opener === null) {
       parts.push(
         name === "bash"
-          ? toolPart(`call-${index}`, name, BASH_INPUT, BASH_SUCCESS)
+          ? toolPart(`call-${index}`, name, BASH_INPUT, BASH_RESULTS[planned.container])
           : toolPart(`call-${index}`, name, TODO_INPUT, result(planned.outcome))
       );
       return;
@@ -843,8 +945,18 @@ function stream(plan: NudgePlan): Stream {
     if (container === undefined) {
       container =
         planned.carrier === "nested"
-          ? toolPart(`code-${index}`, "code_execution", { code: "" }, CODE_SUCCESS)
-          : toolPart(`bash-${bashCalls++}`, "bash", BRIDGING_BASH_INPUT, BASH_SUCCESS);
+          ? toolPart(
+              `code-${index}`,
+              "code_execution",
+              { code: "" },
+              CODE_RESULTS[planned.container]
+            )
+          : toolPart(
+              `bash-${bashCalls++}`,
+              "bash",
+              BRIDGING_BASH_INPUT,
+              BASH_RESULTS[planned.container]
+            );
       containers.set(opener, container);
       parts.push(container);
     }
@@ -992,7 +1104,7 @@ oracleProperty({
   ],
   law: {
     statement:
-      "For every ending stream and saved todos.json, needsTodoTurnEndNudge is true exactly when the stream made a successful todo_write (a part, a call nested in code_execution, or in a bash-only turn a `xum tool` call of one of this message's bash calls) and the saved list has an open item that gives no wait reason (no non-blank waitingOn string, and no text that says what it waits on).",
+      "For every ending stream and saved todos.json, needsTodoTurnEndNudge is true exactly when the stream made a successful todo_write (a part, a call nested in code_execution, or in a bash-only turn a `xum tool` call of one of this message's bash calls, however that code_execution or bash call ended) and the saved list has an open item that gives no wait reason (no non-blank waitingOn string, and no text that says what it waits on).",
     authority: `${DECISION}. ${BACKTEST}. ${GATES}. AGENTS.md: invalid persisted state is sanitized or filtered at load time.`,
     limits:
       "Text is judged on the fixture phrasings only. A flat turn's bash calls are never read for bridged calls. Entries and files outside the generated shapes (other JSON values, other malformed entries) are not generated.",
@@ -1023,6 +1135,13 @@ oracleProperty({
       name: "a bridged write missed",
       law: "the nudge rule",
       history: { constructed: "a bridged write after a plain bash call" },
+      corrupt: answering(CHECKPOINTS.nudge, () => false),
+    },
+    {
+      // Reading only the bridged calls of a bash call that succeeded misses this write.
+      name: "a failed bash call's write missed",
+      law: "the nudge rule",
+      history: { constructed: "a bridged write in a failed bash call" },
       corrupt: answering(CHECKPOINTS.nudge, () => false),
     },
     {
