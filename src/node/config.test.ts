@@ -83,6 +83,60 @@ describe("Config", () => {
     expect(persisted.defaultProjectDir).toBe("/home/user/code");
   });
 
+  // Downgrade: a task row from a build with the task tool's output_schema carries taskOutputSchema.
+  // Config rows load as raw objects, so a build that predates the field (this test's parser on
+  // that build) loads the row, ignores the field and keeps it on save, so an upgrade back still
+  // has the task's schema.
+  it("loads and keeps a task row that carries an output schema", async () => {
+    const projectPath = path.join(tempDir, "repo");
+    const taskOutputSchema = { type: "object", properties: { answer: { type: "string" } } };
+    const configFile = path.join(tempDir, "config.json");
+    fs.writeFileSync(
+      configFile,
+      JSON.stringify({
+        projects: [
+          [
+            projectPath,
+            {
+              workspaces: [
+                {
+                  id: "parent-ws",
+                  name: "parent",
+                  path: path.join(projectPath, "parent"),
+                  createdAt: "2026-12-14T00:00:00.000Z",
+                },
+                {
+                  id: "child-ws",
+                  name: "child",
+                  path: path.join(projectPath, "child"),
+                  createdAt: "2026-12-14T00:00:01.000Z",
+                  parentWorkspaceId: "parent-ws",
+                  agentId: "exec",
+                  taskStatus: "running",
+                  taskOutputSchema,
+                },
+              ],
+            },
+          ],
+        ],
+      })
+    );
+
+    const loaded = config.loadConfigOrDefault();
+    expect(config.getConfigLoadError()).toBeNull();
+    const row = loaded.projects.get(projectPath)?.workspaces.find((w) => w.id === "child-ws");
+    expect(row?.taskStatus).toBe("running");
+    const metadata = (await config.getAllWorkspaceMetadata()).find((m) => m.id === "child-ws");
+    expect(metadata?.parentWorkspaceId).toBe("parent-ws");
+
+    await flushConfigEdits();
+    const persisted = JSON.parse(fs.readFileSync(configFile, "utf-8")) as {
+      projects: Array<[string, { workspaces: Array<Record<string, unknown>> }]>;
+    };
+    const persistedRow = persisted.projects[0]?.[1].workspaces.find((w) => w.id === "child-ws");
+    expect(persistedRow?.taskOutputSchema).toEqual(taskOutputSchema);
+  });
+
   describe("hidden-model preferences", () => {
     const unrelated = "openrouter:openai/gpt-5";
 

@@ -1188,6 +1188,118 @@ describe("task tool", () => {
     expect(bestOfGroups[1]?.groupId).toBe(bestOfGroups[2]?.groupId);
   });
 
+  // output_schema asks the child for a structured result: every candidate of a best-of batch gets
+  // the same schema, persisted on its row by TaskService.create.
+  it("passes output_schema to every candidate's create", async () => {
+    using tempDir = new TestTempDir("test-task-tool-output-schema");
+    const outputSchema = {
+      type: "object",
+      properties: { verdict: { type: "string", enum: ["pass", "fail"] } },
+      required: ["verdict"],
+      additionalProperties: false,
+    };
+    const createArgs: unknown[] = [];
+    const create = mock((args: unknown) => {
+      createArgs.push(args);
+      return spawnedChild(createArgs.length - 1);
+    });
+    const tool = createTaskTool({
+      ...createTestToolConfig(tempDir.path, { workspaceId: "parent-workspace" }),
+      taskService: { create } as unknown as TaskService,
+    });
+
+    await Promise.resolve(
+      tool.execute!(
+        {
+          subagent_type: "explore",
+          prompt: "judge the change",
+          title: "Judge",
+          run_in_background: true,
+          n: 2,
+          output_schema: outputSchema,
+        },
+        mockToolCallOptions
+      )
+    );
+
+    expect(createArgs).toHaveLength(2);
+    for (const args of createArgs) {
+      expect(args).toMatchObject({ taskOutputSchema: outputSchema });
+    }
+  });
+
+  it("omits the output schema from create without output_schema", async () => {
+    using tempDir = new TestTempDir("test-task-tool-no-output-schema");
+    const createArgs: Array<Record<string, unknown>> = [];
+    const create = mock((args: Record<string, unknown>) => {
+      createArgs.push(args);
+      return spawnedChild(0);
+    });
+    const tool = createTaskTool({
+      ...createTestToolConfig(tempDir.path, { workspaceId: "parent-workspace" }),
+      taskService: { create } as unknown as TaskService,
+    });
+
+    await Promise.resolve(
+      tool.execute!(
+        { subagent_type: "explore", prompt: "look", title: "Scout", run_in_background: true },
+        mockToolCallOptions
+      )
+    );
+
+    expect(createArgs).toHaveLength(1);
+    expect(createArgs[0]?.taskOutputSchema).toBeUndefined();
+  });
+
+  // The schema must be one agent_report can take (an object root in the supported subset). An
+  // unsupported one fails the call with the validator's finding, before any child exists.
+  it.each([
+    { kind: "a scalar root", schema: { type: "string" }, path: "$.type" },
+    {
+      kind: "a $ref",
+      schema: { type: "object", properties: { a: { $ref: "#/definitions/a" } } },
+      path: "$.properties.a",
+    },
+  ])("refuses an output_schema with $kind before spawning", async (row) => {
+    using tempDir = new TestTempDir("test-task-tool-invalid-output-schema");
+    const create = mock(() => spawnedChild(0));
+    const tool = createTaskTool({
+      ...createTestToolConfig(tempDir.path, { workspaceId: "parent-workspace" }),
+      taskService: { create } as unknown as TaskService,
+    });
+
+    const error = await rejectionOf(
+      tool.execute!(
+        {
+          subagent_type: "explore",
+          prompt: "judge the change",
+          title: "Judge",
+          run_in_background: true,
+          output_schema: row.schema,
+        },
+        mockToolCallOptions
+      )
+    );
+
+    expect(error).toBeInstanceOf(Error);
+    expect((error as Error).message).toContain(row.path);
+    expect(create).not.toHaveBeenCalled();
+  });
+
+  it("rejects output_schema for a workspace task in the schema", () => {
+    using tempDir = new TestTempDir("test-task-tool-workspace-output-schema");
+    const tool = createTaskTool(createTestToolConfig(tempDir.path));
+
+    const parsed = zodInputSchemaOf(tool).safeParse({
+      kind: "workspace",
+      prompt: "summarize",
+      title: "Workspace",
+      output_schema: { type: "object", properties: {} },
+    });
+
+    expect(parsed.success).toBe(false);
+  });
+
   it("keeps grouped metadata when best-of task creation fails after only one candidate", async () => {
     using tempDir = new TestTempDir("test-task-tool-best-of-single-partial-failure");
     const baseConfig = createTestToolConfig(tempDir.path, { workspaceId: "parent-workspace" });

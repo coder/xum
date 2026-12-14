@@ -2443,33 +2443,33 @@ describe("AIService.streamMessage compaction boundary slicing", () => {
     }
   });
 
-  // agent_report submits a task's structured output, so only a task with an output schema (a
-  // workflow step) gets it; a plain sub-agent reports with its final message and messages its
-  // creator for anything earlier.
+  // agent_report submits a task's structured output, so only a task with an output schema gets
+  // it: a workflow step's, or one its creator passed as the task tool's output_schema. A plain
+  // sub-agent reports with its final message and messages its creator for anything earlier.
+  const ANSWER_SCHEMA = {
+    type: "object",
+    properties: { answer: { type: "string" } },
+    required: ["answer"],
+    additionalProperties: false,
+  };
+  const outputSchemaOverrides = (schema: "none" | "workflow" | "task"): Partial<WorkspaceMetadata> =>
+    schema === "workflow"
+      ? { workflowTask: { runId: "run-1", stepId: "step-1", outputSchema: ANSWER_SCHEMA } }
+      : schema === "task"
+        ? { taskOutputSchema: ANSWER_SCHEMA }
+        : {};
   it.each([
-    { kind: "root chat", parent: false, schema: false },
-    { kind: "sub-agent", parent: true, schema: false },
-    { kind: "workflow step with an output schema", parent: true, schema: true },
+    { kind: "root chat", parent: false, schema: "none" as const },
+    { kind: "sub-agent", parent: true, schema: "none" as const },
+    { kind: "workflow step with an output schema", parent: true, schema: "workflow" as const },
+    { kind: "sub-agent spawned with output_schema", parent: true, schema: "task" as const },
   ])("registers agent_report only for a task with an output schema ($kind)", async (row) => {
     using xumHome = new DisposableTempDir("ai-service-agent-report-gate");
     const projectPath = path.join(xumHome.path, "project");
     await fs.mkdir(projectPath, { recursive: true });
     const metadata = createLocalWorkspaceMetadata("agent-report-gate", projectPath, {
       ...(row.parent ? { parentWorkspaceId: "parent-workspace" } : {}),
-      ...(row.schema
-        ? {
-            workflowTask: {
-              runId: "run-1",
-              stepId: "step-1",
-              outputSchema: {
-                type: "object",
-                properties: { answer: { type: "string" } },
-                required: ["answer"],
-                additionalProperties: false,
-              },
-            },
-          }
-        : {}),
+      ...outputSchemaOverrides(row.schema),
     });
     const harness = createHarness(xumHome.path, metadata);
 
@@ -2478,11 +2478,57 @@ describe("AIService.streamMessage compaction boundary slicing", () => {
     const callArgs = harness.getToolsForModelSpy.mock.calls.at(-1);
     if (!callArgs) throw new Error("Expected getToolsForModel to be called");
     const tools = await realGetToolsForModel(...callArgs);
-    expect(tools.agent_report !== undefined).toBe(row.schema);
-    if (row.schema) {
+    expect(tools.agent_report !== undefined).toBe(row.schema !== "none");
+    if (row.schema !== "none") {
       expect(asSchema(tools.agent_report.inputSchema).jsonSchema).toMatchObject({
         properties: { answer: { type: "string" } },
       });
+    }
+  });
+
+  // A task whose creator asked for a structured result is told so in its system prompt, with the
+  // call that submits it (flat: the tool name; bash-only: the `xum tool` command). A task without
+  // a schema has no agent_report, so its prompt does not mention one.
+  it.each([
+    { kind: "flat sub-agent with output_schema", schema: "task" as const, bashOnly: false },
+    { kind: "bash-only sub-agent with output_schema", schema: "task" as const, bashOnly: true },
+    { kind: "workflow step with an output schema", schema: "workflow" as const, bashOnly: false },
+    { kind: "sub-agent without a schema", schema: "none" as const, bashOnly: false },
+    { kind: "bash-only sub-agent without a schema", schema: "none" as const, bashOnly: true },
+  ])("tells a task with an output schema to submit it with agent_report ($kind)", async (row) => {
+    using xumHome = new DisposableTempDir("ai-service-structured-result-line");
+    const projectPath = path.join(xumHome.path, "project");
+    await fs.mkdir(projectPath, { recursive: true });
+    const metadata = createLocalWorkspaceMetadata("structured-result-child", projectPath, {
+      parentWorkspaceId: "creator-ws",
+      ...outputSchemaOverrides(row.schema),
+    });
+    const harness = createHarness(xumHome.path, metadata, {
+      experimentsService: await experimentsServiceWith(
+        xumHome.path,
+        row.bashOnly ? [EXPERIMENT_IDS.BASH_ONLY] : []
+      ),
+    });
+    harness.service.turnRequestBuilderBindings.xumToolBridge = NO_CALL_BRIDGE;
+    // The real toolset and prompt builder: whether agent_report exists decides the line.
+    harness.getToolsForModelSpy.mockImplementation(realGetToolsForModel);
+    spyOn(turnContextAssembler, "buildStreamSystemContext").mockRestore();
+
+    await startTestStream(harness, metadata.id);
+
+    const call = harness.startStreamCalls[0];
+    const system = JSON.stringify([call?.system, call?.messages]);
+    expect(system.includes("<bash-only>")).toBe(row.bashOnly);
+    const line = /<structured-result>(.*?)<\/structured-result>/.exec(system)?.[1];
+    if (row.schema === "none") {
+      expect(line).toBeUndefined();
+      return;
+    }
+    if (row.bashOnly) {
+      expect(line).toContain("`xum tool agent_report`");
+    } else {
+      expect(line).toContain("agent_report");
+      expect(line).not.toContain("xum tool");
     }
   });
 
