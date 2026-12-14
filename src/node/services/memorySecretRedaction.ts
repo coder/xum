@@ -344,21 +344,28 @@ function keyValueSpans(text: string, pattern: RegExp): Span[] {
 }
 
 /**
- * Where the marker goes over each key pair's value in `text`; the key stays. `whole` is the key
- * pattern's read, as main's key pass read it. Where one of its quoted values crosses a raw line
- * break, `toKeyLines` is the read that ends such a value before a line that holds a key
- * (KEY_VALUE_TO_KEY_LINE_PATTERN), and `added` its values that `whole` does not read: the marker
- * goes over both reads. Elsewhere the two reads agree, and `toKeyLines` is null.
+ * Where the marker goes over each key pair's value in `text` (`edits`; the key stays), and the key
+ * pass's outputs that the reader reads behind (`outputs`, see `readsBehindKeys`). `onRemoved` hears
+ * each value once. The key pattern reads a quoted value whole, as main's key pass read it. Where
+ * one of its values crosses a raw line break, KEY_VALUE_TO_KEY_LINE_PATTERN ends such a value
+ * before a line that holds a key: the marker goes over what either read takes, and the reader reads
+ * behind the markers of both. Elsewhere the two reads agree, and the second is not run.
  */
-function keyValueEdits(text: string): { whole: Span[]; toKeyLines: Span[] | null; added: Span[] } {
+function keyValueEdits(
+  text: string,
+  onRemoved: (removed: string) => void
+): { edits: Span[]; outputs: Span[][] } {
   const whole = keyValueSpans(text, SECRET_KEY_VALUE_PATTERN);
   const crossesLine = (span: Span): boolean =>
     ANY_LINE_BREAK.test(text.slice(span.at, span.at + span.removed));
-  if (!whole.some(crossesLine)) return { whole, toKeyLines: null, added: [] };
-  const toKeyLines = keyValueSpans(text, KEY_VALUE_TO_KEY_LINE_PATTERN);
+  const toKeyLines = whole.some(crossesLine)
+    ? keyValueSpans(text, KEY_VALUE_TO_KEY_LINE_PATTERN)
+    : [];
   const read = new Set(whole.map((span) => `${span.at}:${span.removed}`));
   const added = toKeyLines.filter((span) => !read.has(`${span.at}:${span.removed}`));
-  return { whole, toKeyLines: added.length === 0 ? null : toKeyLines, added };
+  const edits = [...whole, ...added];
+  for (const edit of edits) onRemoved(text.slice(edit.at, edit.at + edit.removed));
+  return { edits, outputs: added.length === 0 ? [whole] : [whole, toKeyLines] };
 }
 
 // Main's key read, as main wrote it (and its `Bearer` read below): one word, one quoted run, or one run behind an auth scheme
@@ -1284,22 +1291,19 @@ function runRedactionPasses(
   // key pass's output, as main's reader did, for the headers whose frame the key's value changes
   // (see `readsBehindKeys`): in a JSON string, the value of `password=:'Cookie:\n<value>` stops at
   // the escaped line break in this text, and reads through it behind `password=[redacted]'`. Where
-  // the key pass reads a value two ways (see `keyValueEdits`), the reader reads the output of each.
-  const keys = keyValueEdits(redacted);
-  const keyEdits = [...keys.whole, ...keys.added];
-  for (const edit of keyEdits) fromRegex(redacted.slice(edit.at, edit.at + edit.removed));
+  // the key pass reads a value two ways (see `keyValueEdits`), the reader reads behind each.
+  const keys = keyValueEdits(redacted, fromRegex);
   const shared = readCookieHeaders(redacted, (value, header) =>
     readThroughKeys(redacted, keysFrom(redacted, value.start), value.end, header.frame)
   );
-  const keyOutputs = keys.toKeyLines === null ? [keys.whole] : [keys.whole, keys.toKeyLines];
   const reads = [
     ...shared,
-    ...keyOutputs.flatMap((edits) => readsBehindKeys(shared, writeMarkers(redacted, edits, []))),
+    ...keys.outputs.flatMap((edits) => readsBehindKeys(shared, writeMarkers(redacted, edits, []))),
   ];
   for (const read of reads) for (const removed of read.removed) onRemoved(removed, "reader");
   const marked = writeMarkers(
     redacted,
-    keyEdits,
+    keys.edits,
     reads.flatMap((read) => read.edits)
   );
   return { text: marked.text, artifacts: followPositions(artifacts, marked.edits) };
