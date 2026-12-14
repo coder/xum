@@ -115,6 +115,12 @@ import {
   GOAL_CONTINUATION_IDLE_CONSUMER_NAME,
 } from "@/constants/goals";
 import { exitAfterStdoutFlush, trackStdioWrites } from "./processExit";
+import {
+  collectStructuredResult,
+  readOutputSchemaOption,
+  readStructuredResult,
+} from "./runStructuredResult";
+import { goalStoppedIncomplete, runCompleteEvent } from "./runOutcome";
 import type { GoalRecordV1 } from "@/common/types/goal";
 
 // Display labels for CLI help (OFF, LOW, MED, HIGH, MAX).
@@ -354,6 +360,10 @@ program
     "--keep-background-processes",
     "do not terminate background processes on exit (for CI/bench)"
   )
+  .option(
+    "--output-schema <schema>",
+    "JSON Schema (inline JSON or @file) of a structured result: the agent submits it with agent_report and the run prints it"
+  )
   .addHelpText(
     "after",
     `
@@ -367,6 +377,7 @@ Examples:
   $ xum run --budget 1.50 "Quick code review"
   $ echo "Add logging" | xum run
   $ xum run --json "List all files" | jq '.type'
+  $ xum run --quiet --output-schema @verdict.schema.json "Review the diff"
   $ xum run --mcp "memory=npx -y @modelcontextprotocol/server-memory" "Remember this"
   $ xum run --mcp "chrome=npx chrome-devtools-mcp" --mcp "fs=npx @anthropic/mcp-fs" "Take a screenshot"
 
@@ -397,6 +408,7 @@ interface CLIOptions {
   serviceTier?: ServiceTier;
   use1m?: boolean;
   keepBackgroundProcesses?: boolean;
+  outputSchema?: string;
 }
 
 const opts = program.opts<CLIOptions>();
@@ -419,6 +431,15 @@ async function main(): Promise<number> {
     log.setLevel("info");
   }
   // Default is already "warn" for CLI mode (set in log.ts)
+
+  // Checked before anything starts, so a bad schema costs no model call.
+  const outputSchemaFlag = await readOutputSchemaOption(opts.outputSchema, process.cwd());
+  if (!outputSchemaFlag.success) {
+    // 1 like every other bad flag of xum run: 2 means the session --budget was exceeded.
+    console.error(`Error: --output-schema: ${outputSchemaFlag.error}`);
+    return 1;
+  }
+  const outputSchema = outputSchemaFlag.data;
 
   // Get message from arg or stdin
   const stdinMessage = await gatherMessageFromStdin();
@@ -840,6 +861,10 @@ async function main(): Promise<number> {
     projectName: path.basename(projectDir),
     runtimeConfig,
     runtimeIdentity: dockerWorkspace,
+    // In the run workspace's metadata, not a runtime extra tool: extras reach every workspace
+    // of the run, so a sub-agent would owe the run's result too.
+    // The result is read back from history after the run (readStructuredResult).
+    taskOutputSchema: outputSchema,
   });
 
   // Note: taskService.initialize() is intentionally NOT called. It resumes tasks from a
@@ -1018,12 +1043,16 @@ async function main(): Promise<number> {
     await session.waitForIdle();
   };
 
-  const sendAndAwait = async (msg: string, options: SendMessageOptions): Promise<void> => {
+  const sendAndAwait = async (
+    msg: string,
+    options: SendMessageOptions,
+    asGoalContinuation = drivesGoal
+  ): Promise<void> => {
     streamWaits.arm();
     const sendResult = await session.sendMessage(
       msg,
       options,
-      drivesGoal
+      asGoalContinuation
         ? {
             // CLI goal runs suppress the desktop kickoff dispatcher and drive
             // their own user turns, so mark them as the durable goal
@@ -1445,9 +1474,26 @@ async function main(): Promise<number> {
       goalStopReason = "session budget exceeded";
     }
 
+    const structuredResult = await collectStructuredResult({
+      schema: outputSchema,
+      // A budget or goal stop keeps its exit code, and asks for no result.
+      stopped: () =>
+        budgetExceeded || goalStoppedIncomplete(drivesGoal, goalDriverError, finalGoalRecord),
+      read: (schema) =>
+        readStructuredResult({
+          historyService,
+          workspaceId,
+          sessionDir: path.join(config.sessionsDir, workspaceId),
+          schema,
+        }),
+      askAgain: (prompt) => sendAndAwait(prompt, buildSendOptions("exec"), false),
+    });
+
     // Output final result for --quiet mode
     if (quiet) {
-      if (finalGoalRecord?.status === "complete" && finalGoalRecord.completionSummary) {
+      if (structuredResult !== undefined) {
+        console.log(JSON.stringify(structuredResult));
+      } else if (finalGoalRecord?.status === "complete" && finalGoalRecord.completionSummary) {
         console.log(finalGoalRecord.completionSummary);
       } else {
         let finalEvent: WorkspaceChatMessage | undefined;
@@ -1470,6 +1516,12 @@ async function main(): Promise<number> {
       }
     }
 
+    // Default output: the streamed final text, then the result on its own line.
+    if (structuredResult !== undefined) {
+      closeHumanLine();
+      writeHumanLineClosed(JSON.stringify(structuredResult));
+    }
+
     // Compute final usage/cost summary. usageHistory includes both parent stream usage
     // (from stream-end events) and rolled-up sub-agent costs (from session-usage-delta events).
     const totalUsage = sumUsageHistory(usageHistory);
@@ -1477,29 +1529,15 @@ async function main(): Promise<number> {
 
     // Emit run-complete event in JSON mode with usage and cost
     if (emitJson) {
-      emitJsonLine({
-        type: "run-complete",
-        usage: totalUsage
-          ? {
-              inputTokens: totalUsage.input.tokens,
-              outputTokens: totalUsage.output.tokens,
-              cachedTokens: totalUsage.cached.tokens,
-              cacheCreateTokens: totalUsage.cacheCreate.tokens,
-              reasoningTokens: totalUsage.reasoning.tokens,
-            }
-          : null,
-        cost_usd: totalCost ?? null,
-        goal: finalGoalRecord
-          ? {
-              status: finalGoalRecord.status,
-              goalId: finalGoalRecord.goalId,
-              completionSummary: finalGoalRecord.completionSummary ?? null,
-              stopReason: goalStopReason,
-              costCents: finalGoalRecord.costCents,
-              turnsUsed: finalGoalRecord.turnsUsed,
-            }
-          : null,
-      });
+      emitJsonLine(
+        runCompleteEvent({
+          totalUsage,
+          totalCost,
+          finalGoalRecord,
+          goalStopReason,
+          structuredResult,
+        })
+      );
     }
 
     // Print cost summary at end of run (unless --hide-costs or --json)

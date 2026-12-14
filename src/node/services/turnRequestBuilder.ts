@@ -2,6 +2,7 @@ import { lazyFileToolSandboxGate } from "@/node/services/agentSandbox/fileToolSa
 import { nodeClock, type HostClock } from "@/node/utils/hostClock";
 import { buildAgentTaskIndex, isMessagingIsolatedUsingIndex } from "@/node/services/agentTaskIndex";
 import { withExecutionScope } from "./tools/withExecutionScope";
+import { resolveTaskOutputSchema } from "@/node/services/taskStructuredOutput";
 import { getArtifactShelfRoot } from "@/node/services/artifactShelf";
 import { usesInstallationScopedPlans } from "@/common/utils/planStorage";
 import { resolvePlanFileLocation, withInstallationId } from "@/node/utils/runtime/planLocation";
@@ -1044,6 +1045,12 @@ interface SystemPromptToolset {
   commonXumTools: readonly CommonXumTool[];
   /** A sub-agent that can call task_send_message: its prompt names its creator. */
   creatorReachable: boolean;
+  /**
+   * The turn can call agent_report, which exists only where a result schema was asked for
+   * (resolveTaskOutputSchema; `xum run --output-schema` stores its run's): its prompt says to
+   * call it.
+   */
+  structuredResultRequired: boolean;
 }
 
 /**
@@ -1071,6 +1078,10 @@ function systemPromptToolsetOf(
       (bridged === undefined
         ? toolUsable("task_send_message", tools.task_send_message !== undefined, activeToolPolicy)
         : commonXumTools.includes("task_send_message")),
+    structuredResultRequired:
+      bridged === undefined
+        ? toolUsable("agent_report", tools.agent_report !== undefined, activeToolPolicy)
+        : bridgedToolNames(bridged).includes("agent_report"),
   };
 }
 
@@ -1094,7 +1105,7 @@ function expectedCommonXumTools(
  * validation now rejects gets none: its final report needs no structured output.
  */
 function agentReportOutputSchema(metadata: WorkspaceMetadata, legacyInvalid: boolean): unknown {
-  return legacyInvalid ? undefined : metadata.workflowTask?.outputSchema;
+  return legacyInvalid ? undefined : resolveTaskOutputSchema(metadata);
 }
 
 /**
@@ -1115,6 +1126,21 @@ function isCreatorMessagingAllowed(
     !isMessagingIsolatedUsingIndex(buildAgentTaskIndex(cfg), metadata.parentWorkspaceId, (id) =>
       config.getLegacyTaskVariantGroup(id)
     )
+  );
+}
+
+/**
+ * Whether the turn will have agent_report, before the toolset exists, as systemPromptToolsetOf
+ * finds it after policy: it registers for a resolved schema. A legacy-invalid workflow schema
+ * registers none; a wrong guess costs only the post-policy rebuild.
+ */
+function expectedStructuredResultRequired(
+  metadata: WorkspaceMetadata,
+  activeToolPolicy: ToolPolicy | undefined
+): boolean {
+  return (
+    resolveTaskOutputSchema(metadata) !== undefined &&
+    toolUsable("agent_report", true, activeToolPolicy)
   );
 }
 
@@ -1171,7 +1197,8 @@ function sameSystemPromptToolset(a: SystemPromptToolset, b: SystemPromptToolset)
     a.memoryToolAvailable === b.memoryToolAvailable &&
     a.statusUpdateToolAvailable === b.statusUpdateToolAvailable &&
     a.commonXumTools.join() === b.commonXumTools.join() &&
-    a.creatorReachable === b.creatorReachable
+    a.creatorReachable === b.creatorReachable &&
+    a.structuredResultRequired === b.structuredResultRequired
   );
 }
 
@@ -3034,6 +3061,7 @@ export class TurnRequestBuilder {
         toolMode: promptToolMode,
         commonXumTools: toolset.commonXumTools,
         creatorReachable: toolset.creatorReachable,
+        structuredResultRequired: toolset.structuredResultRequired,
       });
 
     // Build provisional agent context before tool policy finalizes the toolset.
@@ -3060,6 +3088,7 @@ export class TurnRequestBuilder {
         effectiveToolPolicy,
         prePolicyCommonXumTools
       ),
+      structuredResultRequired: expectedStructuredResultRequired(metadata, effectiveToolPolicy),
     };
     const prePolicyStreamSystemContext = await buildStreamSystemContextForToolset(prePolicyToolset);
     recordStartupPhaseTiming("buildStreamSystemContextMs", buildStreamSystemContextStartedAt);
