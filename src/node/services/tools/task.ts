@@ -923,7 +923,10 @@ function taskOutputSchemaField(outputSchema: Record<string, unknown> | null | un
       `task: output_schema may use only type, properties, required, additionalProperties, items (one schema, not a list), enum, const, min/max bounds and annotations: ${unsupportedPath}`
     );
   }
-  const schemaCheck = validateJsonSchemaSubsetSchema(outputSchema, { requireObjectSchema: true });
+  const schemaCheck = validateJsonSchemaSubsetSchema(outputSchema, {
+    requireObjectSchema: true,
+    taskOutputSchema: true,
+  });
   if (!schemaCheck.success) {
     throw new Error(
       `task: output_schema is not a supported JSON Schema: ${formatJsonSchemaValidationErrors(schemaCheck.errors)}`

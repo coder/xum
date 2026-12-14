@@ -8,6 +8,7 @@ import {
   formatJsonSchemaValidationErrors,
   validateJsonSchemaSubset,
   validateJsonSchemaSubsetSchema,
+  type JsonSchemaSourceOptions,
   type JsonSchemaValidationError,
 } from "@/common/utils/jsonSchemaSubset";
 import { normalizeWorkflowAgentReportPayloadForHostSchema } from "@/common/utils/tools/workflowReportPayload";
@@ -30,7 +31,8 @@ export function resolveTaskOutputSchema(workspace: TaskOutputSchemaSource): unkn
   if (workspace.workflowTask != null) return workspace.workflowTask.outputSchema;
   const schema = workspace.taskOutputSchema;
   return schema !== undefined &&
-    validateJsonSchemaSubsetSchema(schema, { requireObjectSchema: true }).success
+    validateJsonSchemaSubsetSchema(schema, { requireObjectSchema: true, taskOutputSchema: true })
+      .success
     ? schema
     : undefined;
 }
@@ -52,28 +54,34 @@ export function normalizeReportStructuredOutput<T extends { structuredOutput?: u
 
 /**
  * Why a report's structured output fails `schema`, or null when it conforms. A missing one
- * fails: a task with a schema owes it. `stepId` names a workflow step in the diagnostic.
+ * fails: a task with a schema owes it. `stepId` names a workflow step in the diagnostic;
+ * `taskOutputSchema` marks a task output schema (see JsonSchemaSourceOptions).
  */
 export function structuredOutputDiagnostic(
   schema: unknown,
   reportArgs: { structuredOutput?: unknown },
-  stepId?: string
+  options: { stepId?: string } & JsonSchemaSourceOptions = {}
 ): string | null {
   const errors: readonly JsonSchemaValidationError[] =
     reportArgs.structuredOutput === undefined
       ? [{ path: "$.structuredOutput", message: "Required property is missing" }]
       : schemaErrors(
           schema,
-          normalizeWorkflowAgentReportPayloadForHostSchema(schema, reportArgs.structuredOutput)
+          normalizeWorkflowAgentReportPayloadForHostSchema(schema, reportArgs.structuredOutput),
+          options
         );
   if (errors.length === 0) return null;
-  const stepLabel = stepId ? ` for workflow step ${stepId}` : "";
+  const stepLabel = options.stepId ? ` for workflow step ${options.stepId}` : "";
   const errorSummary = formatJsonSchemaValidationErrors(errors, { maxErrors: 5 });
   return `agent_report structuredOutput failed schema validation${stepLabel}: ${errorSummary}`;
 }
 
-function schemaErrors(schema: unknown, value: unknown): readonly JsonSchemaValidationError[] {
-  const validation = validateJsonSchemaSubset(schema, value);
+function schemaErrors(
+  schema: unknown,
+  value: unknown,
+  options: JsonSchemaSourceOptions
+): readonly JsonSchemaValidationError[] {
+  const validation = validateJsonSchemaSubset(schema, value, options);
   return validation.success ? [] : validation.errors;
 }
 
@@ -170,6 +178,9 @@ export function checkReportStructuredOutput<T extends { structuredOutput?: unkno
   const validationMessage =
     schema === undefined || allowLegacyInvalidOutputSchema
       ? null
-      : structuredOutputDiagnostic(schema, reportArgs, workspace?.workflowTask?.stepId);
+      : structuredOutputDiagnostic(schema, reportArgs, {
+          stepId: workspace?.workflowTask?.stepId,
+          taskOutputSchema: workspace?.workflowTask == null,
+        });
   return { reportArgs, validationMessage };
 }

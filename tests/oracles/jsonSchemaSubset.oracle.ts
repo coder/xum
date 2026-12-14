@@ -12,6 +12,7 @@
  * host(w).success // → accepts(S, lower(w)) for every w that P accepts, lower(w) within degrade(S)
  * sanitize(sanitize(S)) // → sanitize(S)
  * validateJsonSchemaSubsetSchema(S, { requireObjectSchema: true }) // → a result, never a throw
+ * validateJsonSchemaSubset(T, w, { taskOutputSchema: true }) // → at most 64 validators kept alive
  * ```
  *
  * OpenAI's strict mode makes every property required, so an optional field is written as a type
@@ -45,7 +46,10 @@
  * or through a property-less branch), a draft other than draft-07, the 2019 keywords and OpenAI's
  * size limits ("reported"). The host check compiles each schema text once per process, validates
  * the value's lowering, returns a result, and lists a rejection's errors by kind: missing required
- * property, enum, type, any other kind, additional property ("host check"). Both sanitizers are
+ * property, enum, type, any other kind, additional property ("host check"). A model writes task
+ * output schemas, so for every sequence of distinct ones the validators kept alive stay at most
+ * 64: no Ajv instance compiles more of them, and the cache serves no more afterwards ("bounded
+ * validators"); an Ajv instance keeps what it compiled for its life. Both sanitizers are
  * idempotent and deterministic ("idempotent"). No owned
  * function throws on a JSON value, the installed OpenAI SDK builds a request from every MCP
  * provider schema, and an MCP tool takes any JSON value as arguments ("no throw").
@@ -56,7 +60,8 @@
  * subsets and every kind of additionalProperties, arrays, compositions, not, if/then, allOf
  * merges, minProperties, prototype-named properties) with values drawn from the schema and kept
  * when the reference accepts them, and gate inputs that put `$ref`, `$schema`, the 2019 keywords
- * and the size limits at their boundaries. The drivers build the real `agent_report` tool and the
+ * and the size limits at their boundaries, and sequences of distinct task schemas past the bound.
+ * The drivers build the real `agent_report` tool and the
  * MCP pipeline as `mcpClient` wires it, and record the provider schema, each host verdict and
  * value, and what the MCP server receives.
  *
@@ -106,6 +111,7 @@ import { normalizeWorkflowAgentReportPayloadForHostSchema } from "@/common/utils
 import type { ToolConfiguration } from "@/common/utils/tools/tools";
 import { createAgentReportTool } from "@/node/services/tools/agent_report";
 import { findAgentReportArgsInParts } from "@/node/services/agentReportParts";
+import { checkReportStructuredOutput } from "@/node/services/taskStructuredOutput";
 import { declaredToolInputSchema } from "@/node/services/mcpClient";
 import { wrapMCPTools } from "@/node/services/mcpServerManager";
 
@@ -5378,6 +5384,218 @@ oracleProperty({
                     : result
                 ),
               }
+            : observation
+        ),
+    },
+  ],
+});
+
+// ---------------------------------------------------------------------------------------------
+// "bounded validators": a model writes task output schemas, so their compiled validators stay
+// bounded. An Ajv instance holds every validator it compiled for the instance's life
+// (removeSchema frees no generated code), and the checker reaches an instance through its cache.
+// So the validators kept alive are at least the most any one instance compiled, and at least the
+// schemas the cache still serves.
+// ---------------------------------------------------------------------------------------------
+
+/** The bound: an instance restarts after this many distinct task schemas. */
+const TASK_SCHEMA_BOUND = 64;
+const DECIDED_1412 = `Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-14: model-supplied task output schemas compile on their own bounded Ajv instance, which restarts after ${TASK_SCHEMA_BOUND} distinct schemas; workflow schemas keep the compile-once cache`;
+
+/** The leaf property schemas the task tool admits (its keyword allowlist, no composition). */
+const TASK_LEAVES: readonly JsonObject[] = [
+  { type: "string", maxLength: 40 },
+  { type: "number", minimum: 0 },
+  { type: "integer", maximum: 9 },
+  { type: "boolean" },
+  { enum: ["a", "b"] },
+  { const: 1 },
+  { type: "array", items: { type: "string" }, maxItems: 3 },
+  { type: "object", properties: { id: { type: "string" } }, required: ["id"] },
+];
+
+interface TaskSchemaHistory {
+  /** How many distinct schemas the sequence holds. */
+  length: number;
+  /** The leaf each schema's property uses, in turn. */
+  leaves: number[];
+  /** Whether each schema requires its property. */
+  required: boolean;
+}
+interface TaskSchemaPlan {
+  /** The sequence's schemas, each with its own property name `${prefix}${index}`. */
+  leaves: JsonObject[];
+  required: boolean;
+}
+/** Each driver run names its properties anew, so no schema of a sequence is cached before it. */
+let taskSchemaRun = 0;
+
+const taskSchemaHistory: fc.Arbitrary<TaskSchemaHistory> = fc.record({
+  length: fc.integer({ min: 1, max: 2 * TASK_SCHEMA_BOUND + 8 }),
+  leaves: fc.array(fc.nat({ max: TASK_LEAVES.length - 1 }), { minLength: 1, maxLength: 4 }),
+  required: fc.boolean(),
+});
+const resolveTaskSchemas = (history: TaskSchemaHistory): TaskSchemaPlan => ({
+  leaves: Array.from(
+    { length: history.length },
+    (_, index) => TASK_LEAVES[history.leaves[index % history.leaves.length]]
+  ),
+  required: history.required,
+});
+const taskSchemaOf = (plan: TaskSchemaPlan, name: string, index: number): JsonObject => ({
+  type: "object",
+  properties: { [name]: copy(plan.leaves[index]) },
+  ...(plan.required ? { required: [name] } : {}),
+  additionalProperties: false,
+});
+
+const TASK_SCHEMA_STATES = [
+  "a sequence longer than the bound",
+  "a sequence that fills a fresh instance past the bound",
+];
+function taskSchemaStates(plan: TaskSchemaPlan): string[] {
+  const states: string[] = [];
+  if (plan.leaves.length > TASK_SCHEMA_BOUND) states.push(TASK_SCHEMA_STATES[0]);
+  // Whatever the cache held before, an instance starts within the first bound's worth of
+  // schemas, and the next bound + 1 fill it past the bound unless it restarts.
+  if (plan.leaves.length > 2 * TASK_SCHEMA_BOUND) states.push(TASK_SCHEMA_STATES[1]);
+  return states;
+}
+
+/** How far the sequence's live validators went past the bound; null where they stayed within it. */
+interface TaskSchemaUse {
+  /** The most schemas of the sequence one Ajv instance compiled. */
+  instance: number | null;
+  /** The schemas of the sequence the cache still served afterwards, newest first. */
+  cached: number | null;
+}
+
+oracleProperty({
+  id: "json-schema-subset-task-schemas-bounded",
+  owns: [
+    "src/common/utils/jsonSchemaSubset.ts#validateJsonSchemaSubset",
+    "src/common/utils/jsonSchemaSubset.ts#validateJsonSchemaSubsetSchema",
+  ],
+  law: {
+    statement: `For every sequence of distinct task schemas the task tool admits, checked with taskOutputSchema as the task tool, agent_report and the task's report check do, the compiled validators kept alive stay at most ${TASK_SCHEMA_BOUND}: no Ajv instance compiles more than ${TASK_SCHEMA_BOUND} of them, and the cache serves at most ${TASK_SCHEMA_BOUND} of them afterwards ("bounded validators").`,
+    authority: `${DECIDED_1412}. Codex security review of coder/xum#8673 (PRRT_kwDOPxxmWM7D1bFf): an unbounded cache grew RSS by 199 MB for 200 accepted schemas. Ajv keeps every validator an instance compiled for the instance's life; removeSchema frees no generated code.`,
+    limits: `Live validators are read through Ajv's compile calls and the cache, not the heap: an instance holds what it compiled, and the checker reaches it through its cache. A validator a caller still holds keeps its instance alive; the checks hold none past their return. The schemas use the task tool's keywords, so the host lowering compiles no branch. Workflow schemas are the host check's law ("compiled once").`,
+  },
+  histories: {
+    arbitrary: taskSchemaHistory,
+    runs: 10,
+    fixedSeeds: [1],
+    states: TASK_SCHEMA_STATES,
+    constructed: [
+      {
+        name: "a sequence one past the bound",
+        enters: [TASK_SCHEMA_STATES[0]],
+        build: (generated: TaskSchemaHistory): TaskSchemaHistory => ({
+          ...generated,
+          length: TASK_SCHEMA_BOUND + 1,
+        }),
+      },
+      {
+        name: "a sequence twice the bound and more",
+        enters: TASK_SCHEMA_STATES,
+        build: (generated: TaskSchemaHistory): TaskSchemaHistory => ({
+          ...generated,
+          length: 2 * TASK_SCHEMA_BOUND + 2,
+        }),
+      },
+    ],
+  },
+  resolve: resolveTaskSchemas,
+  reached: taskSchemaStates,
+  // Within the bound, nothing goes past it.
+  model: (): TaskSchemaUse => ({ instance: null, cached: null }),
+  driver: async (plan, observe) => {
+    const prefix = `task_schema_${(taskSchemaRun += 1)}_`;
+    const schemas = plan.leaves.map((_, index) => taskSchemaOf(plan, `${prefix}${index}`, index));
+    const texts = new Set(schemas.map((schema) => encode(schema)));
+    let compiled = 0;
+    const byInstance = new Map<object, number>();
+    const prototype = Ajv.prototype as unknown as {
+      compile: (this: Ajv, ...args: unknown[]) => unknown;
+    };
+    const compile = prototype.compile;
+    prototype.compile = function (this: Ajv, ...args: unknown[]) {
+      if (texts.has(encode(args[0]))) {
+        compiled += 1;
+        byInstance.set(this, (byInstance.get(this) ?? 0) + 1);
+      }
+      return compile.apply(this, args);
+    };
+    try {
+      for (const schema of schemas) {
+        // The task tool's check at spawn, the child's agent_report call, the report check.
+        validateJsonSchemaSubsetSchema(copy(schema), {
+          requireObjectSchema: true,
+          taskOutputSchema: true,
+        });
+        const tool = createAgentReportTool({
+          workflowAgentOutputSchema: copy(schema),
+          workflowAgentOutputSchemaFromTask: true,
+          workspaceId: "oracle-workspace",
+        } as unknown as ToolConfiguration);
+        await tool.execute?.({}, { toolCallId: "oracle-call", messages: [], context: undefined });
+        checkReportStructuredOutput(
+          { taskOutputSchema: copy(schema) },
+          { structuredOutput: {} },
+          false
+        );
+      }
+      const most = Math.max(0, ...byInstance.values());
+      // Newest first, until a schema compiles again: the ones before it were still cached.
+      let cached = 0;
+      for (const schema of [...schemas].reverse()) {
+        const before = compiled;
+        validateJsonSchemaSubset(copy(schema), {}, { taskOutputSchema: true });
+        if (compiled !== before) break;
+        cached += 1;
+      }
+      observe("task schema use", {
+        instance: most > TASK_SCHEMA_BOUND ? most : null,
+        cached: cached > TASK_SCHEMA_BOUND ? cached : null,
+      } satisfies TaskSchemaUse);
+    } finally {
+      prototype.compile = compile;
+    }
+  },
+  check: (_plan, observations, expected) => {
+    const use = observed<TaskSchemaUse>(observations, "task schema use");
+    if (use === undefined)
+      return violation("task schema use", "the driver recorded no use", "bounded validators");
+    return (
+      differs(
+        "task schema use",
+        "bounded validators",
+        use,
+        expected,
+        `the sequence's live validators went past ${TASK_SCHEMA_BOUND}`
+      ) ?? pass
+    );
+  },
+  calibrations: [
+    {
+      name: "an unbounded cache serves every schema of the sequence again",
+      law: "bounded validators",
+      history: { constructed: "a sequence twice the bound and more" },
+      corrupt: (trace, plan) =>
+        trace.map((observation) =>
+          observation.checkpoint === "task schema use"
+            ? { ...observation, value: { instance: null, cached: plan.leaves.length } }
+            : observation
+        ),
+    },
+    {
+      name: "one instance compiles the whole sequence",
+      law: "bounded validators",
+      history: { constructed: "a sequence one past the bound" },
+      corrupt: (trace, plan) =>
+        trace.map((observation) =>
+          observation.checkpoint === "task schema use"
+            ? { ...observation, value: { instance: plan.leaves.length, cached: null } }
             : observation
         ),
     },

@@ -3548,6 +3548,7 @@ export class TurnRequestBuilder {
         metadata,
         allowLegacyInvalidWorkflowAgentOutputSchema
       ),
+      workflowAgentOutputSchemaFromTask: metadata.workflowTask == null,
       recordFileState,
       recordProposedPlan,
       onConfigChanged: () => this.dependencies.providerService.notifyConfigChanged(),

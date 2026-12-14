@@ -46,7 +46,10 @@ export async function readOutputSchemaOption(
   } catch (error) {
     return Err(`not valid JSON: ${getErrorMessage(error)}`);
   }
-  const check = validateJsonSchemaSubsetSchema(schema, { requireObjectSchema: true });
+  const check = validateJsonSchemaSubsetSchema(schema, {
+    requireObjectSchema: true,
+    taskOutputSchema: true,
+  });
   if (!check.success) {
     return Err(`not a supported JSON Schema: ${formatJsonSchemaValidationErrors(check.errors)}`);
   }
@@ -81,7 +84,9 @@ export async function readStructuredResult(params: {
   const submitted = normalizeReportStructuredOutput(params.schema, {
     structuredOutput: report?.structuredOutput,
   });
-  const diagnostic = structuredOutputDiagnostic(params.schema, submitted);
+  const diagnostic = structuredOutputDiagnostic(params.schema, submitted, {
+    taskOutputSchema: true,
+  });
   return diagnostic == null
     ? { ok: true, result: submitted.structuredOutput }
     : { ok: false, diagnostic };

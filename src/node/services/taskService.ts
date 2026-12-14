@@ -21211,7 +21211,10 @@ export class TaskService implements AgentTaskIntegration {
     const outputSchema = resolveTaskOutputSchema(entry.workspace);
     const acceptsSchemaShapedWorkflowReport =
       outputSchema !== undefined &&
-      validateJsonSchemaSubsetSchema(outputSchema, { requireObjectSchema: true }).success;
+      validateJsonSchemaSubsetSchema(outputSchema, {
+        requireObjectSchema: true,
+        taskOutputSchema: entry.workspace.workflowTask == null,
+      }).success;
     // Missing finish reasons are not proof of a clean stop: providers may omit them and metadata
     // collection may time out. Only explicit `stop` can promote the final assistant response to the
     // terminal report; otherwise recovery asks the child to finish instead of finalizing an update.

@@ -365,6 +365,11 @@ export interface ToolConfiguration {
    * a task with one gets agent_report, whose input schema it is.
    */
   workflowAgentOutputSchema?: unknown;
+  /**
+   * workflowAgentOutputSchema is a task output schema (a task output_schema or `xum run
+   * --output-schema`), not a workflow step's: it compiles on the bounded task-schema validators.
+   */
+  workflowAgentOutputSchemaFromTask?: boolean;
   /** A sub-agent (child task) workspace. */
   isSubagent?: boolean;
   /** A scratch chat (no repository). */
