@@ -12,35 +12,44 @@ export class BridgedHolders {
     return this.held.has(taskId);
   }
 
-  /**
-   * One call's holds: `add` as the call records each child it holds, `drop` once the call has a
-   * child's answer (a grouped `task` still waits on the others), `release` once when the call
-   * settles. A child added twice by one call counts once.
-   */
-  open(): {
-    add: (taskIds: readonly string[]) => void;
-    drop: (taskId: string) => void;
-    release: () => void;
-  } {
-    const mine = new Set<string>();
-    const drop = (taskId: string) => {
-      if (!mine.delete(taskId)) return;
-      const left = (this.held.get(taskId) ?? 0) - 1;
-      if (left > 0) this.held.set(taskId, left);
-      else this.held.delete(taskId);
-    };
-    return {
-      add: (taskIds) => {
-        for (const taskId of taskIds) {
-          if (mine.has(taskId)) continue;
-          mine.add(taskId);
-          this.held.set(taskId, (this.held.get(taskId) ?? 0) + 1);
-        }
-      },
-      drop,
-      release: () => {
-        for (const taskId of [...mine]) drop(taskId);
-      },
-    };
+  open(): CallHolds {
+    return new CallHolds(this.held);
+  }
+}
+
+/**
+ * One call's holds: `add` as the call records each child it holds, `drop` once the call has a
+ * child's answer (a grouped `task` still waits on the others), `release` once when the call
+ * settles. A child added twice by one call counts once, and one it has the answer of stays
+ * dropped: a grouped call records all its children again as each create settles.
+ */
+export class CallHolds {
+  private readonly mine = new Set<string>();
+  private readonly answered = new Set<string>();
+
+  constructor(private readonly held: Map<string, number>) {}
+
+  add(taskIds: readonly string[]): void {
+    for (const taskId of taskIds) {
+      if (this.mine.has(taskId) || this.answered.has(taskId)) continue;
+      this.mine.add(taskId);
+      this.held.set(taskId, (this.held.get(taskId) ?? 0) + 1);
+    }
+  }
+
+  readonly drop = (taskId: string): void => {
+    this.answered.add(taskId);
+    this.forget(taskId);
+  };
+
+  release(): void {
+    for (const taskId of [...this.mine]) this.forget(taskId);
+  }
+
+  private forget(taskId: string): void {
+    if (!this.mine.delete(taskId)) return;
+    const left = (this.held.get(taskId) ?? 0) - 1;
+    if (left > 0) this.held.set(taskId, left);
+    else this.held.delete(taskId);
   }
 }

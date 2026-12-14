@@ -255,6 +255,23 @@ describe("the next start after a restart cut a bash-only child's holder", () => 
     expect(findWorkspaceInConfig(config, CHILD)?.taskStatus).toBe("running");
   });
 
+  // Stopping the held child would stop its descendant, which the other backend runs.
+  test("a call whose child's descendant another live backend runs stays open", async () => {
+    const { config, taskService, callOf } = await restartOver(
+      [
+        child(CHILD, PARENT, { taskStatus: "awaiting_report" }),
+        child(GRANDCHILD, CHILD, { taskStatus: "running" }),
+      ],
+      [{ holder: PARENT, taskId: CHILD }]
+    );
+    await workspaceUseLeasesFor(await createTestConfig(rootDir)).hold(GRANDCHILD, "turn");
+
+    await taskService.recoverInterruptedTasks();
+
+    expect((await callOf(PARENT))?.result).toBeNull();
+    expect(findWorkspaceInConfig(config, GRANDCHILD)?.taskStatus).toBe("running");
+  });
+
   // The child would answer its notice before its own parent re-attached it, past every file.
   test("a child that held a child of its own gets its notice with its re-attach, not as a wake", async () => {
     const { config, taskService, sendsTo } = await restartOver(

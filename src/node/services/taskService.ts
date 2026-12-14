@@ -7205,9 +7205,10 @@ export class TaskService implements AgentTaskIntegration {
     try {
       for (const workspaceId of this.parentsOfHoldableTasks(inUseElsewhere)) {
         const records = await readBridgeCalls(path.join(this.config.sessionsDir, workspaceId));
-        // A call whose child another live backend runs may still be open there: leave it be.
+        // A call whose children another live backend runs may still be open there, and a stop
+        // would end that backend's work: leave it be.
         const lost = lostHoldersOf(records, startedAt).filter(
-          ({ taskIds }) => !taskIds.some((taskId) => inUseElsewhere.has(taskId))
+          ({ taskIds }) => !this.reachesForeignWork(taskIds, inUseElsewhere)
         );
         if (lost.length === 0) continue;
         const children = await this.stopLostHolderChildren(workspaceId, lost);
@@ -7219,6 +7220,22 @@ export class TaskService implements AgentTaskIntegration {
       });
     }
     return notices;
+  }
+
+  /** Whether a stop of these tasks would reach one another live backend runs: one or a descendant. */
+  private reachesForeignWork(
+    taskIds: readonly string[],
+    inUseElsewhere: ReadonlySet<string>
+  ): boolean {
+    if (inUseElsewhere.size === 0) return false;
+    const { parentById } = this.buildAgentTaskIndex(this.config.loadConfigOrDefault());
+    return taskIds.some((taskId) =>
+      [...inUseElsewhere].some(
+        (foreign) =>
+          foreign === taskId ||
+          this.isDescendantAgentTaskUsingParentById(parentById, taskId, foreign)
+      )
+    );
   }
 
   /** The parents of the tasks a call the restart cut can have held (holdableAtCut). */

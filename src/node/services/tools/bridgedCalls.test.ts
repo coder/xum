@@ -240,6 +240,7 @@ describe("bridged task", () => {
   });
 
   // A message to a child whose report the call already has would get an answer no call prints.
+  // The call records all its children again as each create settles: an answered one stays out.
   it("stops holding each child once it has that child's report", async () => {
     const reports = {
       "child-1": Promise.withResolvers<{ reportMarkdown: string }>(),
@@ -248,11 +249,11 @@ describe("bridged task", () => {
     const { tool, create } = setup((taskId) =>
       taskId === "child-1" ? reports["child-1"].promise : reports["child-2"].promise
     );
-    for (const taskId of ["child-1", "child-2"]) {
-      create.mockImplementationOnce(() =>
-        Ok({ taskId, kind: "agent" as const, status: "running" as const })
-      );
-    }
+    const late = Promise.withResolvers<ReturnType<typeof create>>();
+    create.mockImplementationOnce(() =>
+      Ok({ taskId: "child-1", kind: "agent" as const, status: "running" as const })
+    );
+    create.mockImplementationOnce(() => late.promise as unknown as ReturnType<typeof create>);
     // As the bridge wires a call: the children it records are held until it has their answers.
     const holders = new BridgedHolders();
     const holds = holders.open();
@@ -274,9 +275,11 @@ describe("bridged task", () => {
     };
 
     const call = tool.execute({ agentId: "explore", prompt: "look", title: "Look", n: 2 }, options);
-    await until(() => holders.isHeld("child-1") && holders.isHeld("child-2"));
+    await until(() => holders.isHeld("child-1"));
     reports["child-1"].resolve({ reportMarkdown: "one" });
     await until(() => !holders.isHeld("child-1"));
+    late.resolve(Ok({ taskId: "child-2", kind: "agent" as const, status: "running" as const }));
+    await until(() => holders.isHeld("child-2"));
 
     expect([holders.isHeld("child-1"), holders.isHeld("child-2")]).toEqual([false, true]);
     reports["child-2"].resolve({ reportMarkdown: "two" });
