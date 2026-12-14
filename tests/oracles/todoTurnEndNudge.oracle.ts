@@ -10,7 +10,7 @@
  * needsTodoTurnEndNudge(a write, [{ "Add tests", pending, waitingOn: "CI" }]) // → false
  * needsTodoTurnEndNudge(a write, [{ "Merge the PR (waits on CI)", pending }]) // → false
  * needsTodoTurnEndNudge(a refused todo_write, [{ "Add tests", pending }]) // → false
- * needsTodoTurnEndNudge(a bash-only reply that ran no bash call) // → false, side log not read
+ * needsTodoTurnEndNudge(a bash-only reply that ran no bash call) // → false, no side-log read (open)
  * streamStartedByUserMessage({ automatic: true, synthetic: true }) // → false: a machine wake
  * ```
  *
@@ -34,12 +34,12 @@
  * answer unchanged. "Wait wording": after a write, a list whose open items' text says what they
  * wait on gets no nudge, and an open item whose text names only work and records no reason gets
  * one. "An unsuccessful write is no write": dropping the stream's refused, failed and interrupted
- * todo_write calls leaves the answer unchanged. "The side log is read only for a bash call": a
- * bash-only stream's check reads the side log at most once, and not at all when the stream ran no
- * bash call. "The user-turn gate": only a manual, non-synthetic send starts a user turn, an
- * automatic resume that is not a retry is a machine wake, and a retry or a manual resume keeps the
- * turn's origin (#7503). A broken law shows as a nudge that only makes the agent restate a wait, or
- * a stale list nobody is asked to update.
+ * todo_write calls leaves the answer unchanged. Proposed, pending the maintainer's approval: "a
+ * stream without a bash call reads no side log", because such a stream has no `xum tool` call of
+ * its own and the side log is the workspace's whole journal. "The user-turn gate": only a manual,
+ * non-synthetic send starts a user turn, an automatic resume that is not a retry is a machine wake,
+ * and a retry or a manual resume keeps the turn's origin (#7503). A broken law shows as a nudge
+ * that only makes the agent restate a wait, or a stale list nobody is asked to update.
  *
  * The model reads labels, never the text: each fixture phrasing is labeled as waiting or as work,
  * each `waitingOn` value as a recorded reason or not, each entry shape as an item or not, each file
@@ -322,8 +322,8 @@ const ranBash = (plan: NudgePlan) =>
 interface Expected {
   wrote: boolean;
   nudge: boolean;
-  /** The most side-log reads the stream allows: none without a bash call, else one. */
-  maxSideLogReads: number;
+  /** Whether the check may read the side log: only a bash-only stream that ran a bash call. */
+  mayReadSideLog: boolean;
 }
 
 function model(plan: NudgePlan): Expected {
@@ -331,7 +331,7 @@ function model(plan: NudgePlan): Expected {
   return {
     wrote: wrote(plan),
     nudge: wrote(plan) && unexplained,
-    maxSideLogReads: ranBash(plan) ? 1 : 0,
+    mayReadSideLog: ranBash(plan),
   };
 }
 
@@ -1272,7 +1272,7 @@ oracleProperty({
 });
 
 // ---------------------------------------------------------------------------------------------
-// "the side log is read only for a bash call"
+// "a stream without a bash call reads no side log" (proposed, pending the maintainer's approval)
 // ---------------------------------------------------------------------------------------------
 
 oracleProperty({
@@ -1284,11 +1284,11 @@ oracleProperty({
   ],
   law: {
     statement:
-      "For every ending stream of a bash-only turn, needsTodoTurnEndNudge reads the side log at most once, and not at all when the stream ran no bash call.",
+      "For every ending stream of a bash-only turn that ran no bash call, needsTodoTurnEndNudge does not read the side log.",
     authority:
-      'todoTurnEndNudge.ts wroteTodosThroughBridge (#8554): "The side log is read only for a turn that ran bash"; AgentSession.turnBridgedCalls: the side log is "read at most once per turn end, and only by a check that needs them".',
+      "Proposed, pending a decision by Thomas Kosiewski (GitHub ThomasK33): such a stream has no `xum tool` call of its own (#8554, bd85a3b51b9: a bash-only turn reaches every other tool through `xum tool`, which runs in a bash call), and reading the side log parses the workspace's whole bridge-call journal.",
     limits:
-      "Counts the reader's calls, not the bytes it reads. Whether a stream that ran bash must read it is the nudge rule's: a bridged write is found only there.",
+      "Proposed, not adopted: if the maintainer rejects it, this law and the guard it protects go. Counts the reader's calls, not the bytes it reads. How often a stream that ran bash reads the side log is AgentSession's (it reads it at most once per turn end); whether it must is the nudge rule's, since a bridged write is found only there.",
   },
   histories: nudgeHistories(),
   resolve,
@@ -1296,40 +1296,29 @@ oracleProperty({
   model,
   driver: drive,
   check: (_plan, observations, expected) => {
-    const law = "the side log is read only for a bash call";
+    const law = "a stream without a bash call reads no side log";
     const reads = observations.find((entry) => entry.checkpoint === CHECKPOINTS.sideLogReads)
       ?.value as number | undefined;
     if (reads === undefined) {
       return violation(CHECKPOINTS.sideLogReads, "the driver recorded no read count", law);
     }
-    return reads <= expected.maxSideLogReads
+    return expected.mayReadSideLog || reads === 0
       ? pass
       : violation(
           CHECKPOINTS.sideLogReads,
-          expected.maxSideLogReads === 0
-            ? "the side log was read for a stream that ran no bash call"
-            : "the side log was read more than once",
+          "the side log was read for a stream that ran no bash call",
           law,
-          { actual: reads, expected: expected.maxSideLogReads }
+          { actual: reads, expected: 0 }
         );
   },
   calibrations: [
     {
       name: "the side log read for a reply without bash",
-      law: "the side log is read only for a bash call",
+      law: "a stream without a bash call reads no side log",
       history: { constructed: "a bash-only reply without a bash call" },
       corrupt: (trace) =>
         trace.map((entry) =>
           entry.checkpoint === CHECKPOINTS.sideLogReads ? { ...entry, value: 1 } : entry
-        ),
-    },
-    {
-      name: "the side log read once per bash call",
-      law: "the side log is read only for a bash call",
-      history: { constructed: "a bridged write after a plain bash call" },
-      corrupt: (trace) =>
-        trace.map((entry) =>
-          entry.checkpoint === CHECKPOINTS.sideLogReads ? { ...entry, value: 2 } : entry
         ),
     },
   ],
