@@ -11521,8 +11521,8 @@ export class AgentSession {
    * During that window the session looks idle (turnPhase IDLE, no stream,
    * the original send's preflight already settled), but interruptForCompaction
    * will imminently call sendMessage directly — bypassing WorkspaceService
-   * entry accounting — so context-discarding mutations and refine publication
-   * must treat it as turn work and refuse.
+   * entry accounting — so context-discarding mutations must treat it as turn
+   * work and refuse.
    */
   hasActiveOrPendingTurnWork(): boolean {
     return this.isBusy() || this.midStreamCompactionPending;
@@ -11575,8 +11575,8 @@ export class AgentSession {
    * Block new turn admission while a context-discarding history mutation
    * (reset, full clear, destructive replace) runs (r40). Unlike
    * edit reservations this does NOT claim busy-ness — the holder requires an
-   * idle session — it refuses turn starts during the mutation's awaits
-   * (refine drain + cross-process lock, up to seconds) that would otherwise
+   * idle session — it refuses turn starts during the mutation's awaits (up
+   * to seconds) that would otherwise
    * snapshot the about-to-be-discarded transcript and stream across the
    * mutation, repopulating the cleared context with derived output.
    *
