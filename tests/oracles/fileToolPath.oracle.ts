@@ -3101,6 +3101,9 @@ const MEMBER_STATES = {
   ) => /^~[^/]/.test(text),
   "a relative path above the base folder": (_m: MemberOp, _kind: RemoteKind, text: string) =>
     isRelative(text) && path.posix.normalize(text).startsWith(".."),
+  // `./~` and `a/~/b`: a `~` name that is not the first is an ordinary name under the base folder.
+  "a relative path with a later name of ~": (_m: MemberOp, _kind: RemoteKind, text: string) =>
+    isRelative(text) && text.split("/").slice(1).includes("~"),
   "a relative member call on SSH": (_m: MemberOp, kind: RemoteKind, text: string) =>
     kind === "ssh" && isRelative(text),
   "a relative member call on Docker": (_m: MemberOp, kind: RemoteKind, text: string) =>
@@ -3203,6 +3206,59 @@ oracleProperty({
           ops: [
             memberOp("writeFile", req("", ["x.txt"], { extras: [{ at: 0, extra: "~u" }] })),
             memberOp("readFile", req("../", ["outside", "x.txt"])),
+          ],
+        }),
+      },
+      {
+        // The law judges no `~` path, but every later op runs in the world it left: CI's
+        // counterexample (run 49398272206) wrote `~` and then read `./~`.
+        name: "a write to ~, then ./~ and n1/~/n2/n.txt on SSH",
+        enters: [
+          "a relative path reaching the members",
+          "a relative path with a later name of ~",
+          "a relative member call on SSH",
+        ],
+        build: (): MemberHistory => ({
+          runtime: "ssh",
+          ops: [
+            memberOp("writeFile", req("", [], { extras: [{ at: 0, extra: "~" }] })),
+            memberOp(
+              "readFile",
+              req("", [], {
+                extras: [
+                  { at: 0, extra: "." },
+                  { at: 1, extra: "~" },
+                ],
+              })
+            ),
+            memberOp("writeFile", req("./", [], { extras: [{ at: 0, extra: "~" }] })),
+            memberOp(
+              "ensureDir",
+              req("", ["n1", "n2", "n.txt"], { extras: [{ at: 1, extra: "~" }] })
+            ),
+          ],
+        }),
+      },
+      {
+        name: "an ensureDir in ~, then ./~/n1/n2/n.txt and src/~/new.txt on Docker",
+        enters: [
+          "a relative path reaching the members",
+          "a relative path with a later name of ~",
+          "a relative member call on Docker",
+        ],
+        build: (): MemberHistory => ({
+          runtime: "docker",
+          ops: [
+            memberOp(
+              "ensureDir",
+              req("", ["n1", "n2", "n.txt"], { extras: [{ at: 0, extra: "~" }] })
+            ),
+            memberOp("stat", req("./", ["n1", "n2", "n.txt"], { extras: [{ at: 0, extra: "~" }] })),
+            memberOp("writeFile", req("", ["src", "new.txt"], { extras: [{ at: 1, extra: "~" }] })),
+            memberOp(
+              "readFile",
+              req("./", ["src", "new.txt"], { extras: [{ at: 1, extra: "~" }] })
+            ),
           ],
         }),
       },
