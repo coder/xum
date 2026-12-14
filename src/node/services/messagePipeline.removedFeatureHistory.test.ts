@@ -31,7 +31,7 @@ function finishedToolCall(toolCallId: string, toolName: string, input: unknown, 
 
 /** Rows as an RLM build wrote them; the metadata types no longer exist in MuxMessageMetadata. */
 function legacyHistory(): MuxMessage[] {
-  const legacyMetadata = (value: Record<string, unknown>) => value as MuxMessageMetadata;
+  const legacyMetadata = (value: Record<string, unknown>) => value as unknown as MuxMessageMetadata;
   const toolTurn: MuxMessage = {
     id: "assistant-tools",
     role: "assistant",
