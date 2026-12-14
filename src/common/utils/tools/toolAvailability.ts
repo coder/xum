@@ -9,6 +9,8 @@ import type { AgentId } from "@/common/types/agentDefinition";
 export interface ToolAvailabilityContext {
   workspaceId: string;
   parentWorkspaceId?: string | null;
+  /** The task has a structured-output schema (a workflow step's), so it gets agent_report. */
+  hasOutputSchema?: boolean;
   /** A scratch chat (no repository). */
   scratchWorkspace?: boolean;
 }
@@ -137,7 +139,7 @@ export function getGoalToolAvailability(
  */
 export function getToolAvailabilityOptions(context: ToolAvailabilityContext) {
   return {
-    enableAgentReport: Boolean(context.parentWorkspaceId),
+    enableAgentReport: context.hasOutputSchema === true,
     // The Review pane is a user-facing parent-workspace concept. Sub-agents
     // (child task workspaces, identified by a parentWorkspaceId) shouldn't pin
     // code to it, so withhold the review_pane_* tools from them. Scratch chats

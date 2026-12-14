@@ -2029,7 +2029,12 @@ describe("TaskService", () => {
         "getLiveWorkspaceTurnRegistration"
       ).mockImplementation((workspaceId) =>
         delegated && workspaceId === parentWorkspaceId
-          ? { handleId: "wst_parent", ownerWorkspaceId: "grandparent", accepted: true }
+          ? {
+              handleId: "wst_parent",
+              ownerWorkspaceId: "grandparent",
+              accepted: true,
+              createdAt: "2026-01-01T00:00:00.000Z",
+            }
           : undefined
       );
 

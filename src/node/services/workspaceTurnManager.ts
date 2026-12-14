@@ -37,10 +37,6 @@ import {
   parseSubagentReportEnvelope,
 } from "@/common/utils/subagentReportEnvelope";
 import { WORKSPACE_TURN_TASK_TAGS } from "@/constants/workspaceTags";
-import {
-  AGENT_REPORT_PROGRESS_SUPERSEDED_REASON,
-  agentReportProgressDedupePrefix,
-} from "@/constants/agentMessaging";
 import { log } from "@/node/services/log";
 // Outside the agent loop: WorkspaceTurnManager passes the host's runtimes (nodeRuntimeFactory) to agent and skill reads.
 import { nodeRuntimeFactory } from "@/node/services/runtimeFactory/nodeRuntimeFactory";
@@ -123,6 +119,7 @@ import {
   type AgentTaskTurnAi,
 } from "@/node/services/agentTaskReawakenAi";
 import { formatReawakenChangedMessage } from "@/constants/taskMessages";
+import type { AgentPeerMessageMeta } from "@/common/utils/agentMessageEnvelope";
 import type { ErrorEvent, StreamAbortEvent, StreamEndEvent } from "@/common/types/stream";
 import { formatSendMessageError } from "@/node/services/utils/sendMessageError";
 import { getErrorMessage } from "@/common/utils/errors";
@@ -442,16 +439,46 @@ export interface WorkspaceTurnCreateArgs {
    */
   sendIdentities?: SendIdentity[];
   /**
+   * Internal-only: the prompt triggers agent-message payload rows already appended to the
+   * target's history (an agent message that reawakens an inactive sub-agent). The send skips
+   * on-send compaction, as AgentSession does for pre-turn rows: the summary would replace the
+   * payload, and the turn would answer a trigger whose message is gone. Mid-stream forcing
+   * still guards the context limit.
+   */
+  followsPayloadRows?: true;
+  /**
+   * Internal-only: the prompt is that agent message's trigger. Its attribution rides on the
+   * turn's correlation, as a live send's does, so the transcript folds the trigger into the
+   * payload card it names instead of showing it as a user message.
+   */
+  agentPeerMessageTrigger?: AgentPeerMessageMeta;
+  /**
    * Internal-only: a reported sub-agent's own background monitor started this turn, after the
    * final report at this time. The turn's reports reach the parent marked late.
    */
   lateAfter?: string;
   /**
    * Internal-only, with lateAfter: the parent runs bash-only, so the late turn's end (its final
-   * text, failure or interruption) reaches the parent as nothing at all. Only the turn's
-   * agent_report calls reach it, and the child's prompt says so.
+   * text, failure or interruption) reaches the parent as nothing at all. Only the messages the
+   * child sends its creator with task_send_message reach it, and the child's prompt says so.
    */
   silentLate?: true;
+}
+
+/**
+ * The send ids of a workspace turn's prompt, and whether its send skips on-send compaction:
+ * the compaction follow-up would carry the prompt without those ids, and it would summarize
+ * away payload rows the prompt triggers (see sendIdentities and followsPayloadRows).
+ */
+function workspaceTurnSendFields(
+  args: Pick<WorkspaceTurnCreateArgs, "sendIdentities" | "followsPayloadRows">
+): { sendIdentities?: SendIdentity[]; skipOnSendCompaction?: true } {
+  return {
+    ...(args.sendIdentities != null ? { sendIdentities: args.sendIdentities } : {}),
+    ...(args.sendIdentities != null || args.followsPayloadRows === true
+      ? { skipOnSendCompaction: true as const }
+      : {}),
+  };
 }
 
 /**
@@ -829,6 +856,11 @@ interface LiveWorkspaceTurnRegistration {
   handleId: string;
   ownerWorkspaceId: string;
   accepted: boolean;
+  /**
+   * The turn record's createdAt: a sub-agent the target created at or after it is the turn's
+   * work, so its messages continue the turn (TaskService continuesDelegatedTurn).
+   */
+  createdAt: string;
 }
 
 /**
@@ -2260,6 +2292,7 @@ export class WorkspaceTurnManager {
             this.activeWorkspaceTurnHandleByWorkspaceId.set(targetWorkspaceId, {
               handleId,
               ownerWorkspaceId,
+              createdAt: record.createdAt,
               // Reservation only: the sendMessage below may still fail requireIdle or be canceled
               // pre-admission. Peer-send admission must not treat this entry as live until
               // markWorkspaceTurnAccepted flips it.
@@ -2406,6 +2439,7 @@ export class WorkspaceTurnManager {
           handleId,
           ownerWorkspaceId,
           accepted: true,
+          createdAt: record.createdAt,
         });
         if (agentTaskAi != null) {
           // The claim write skipped its own publication (see persistAgentTaskExecutionState).
@@ -2447,7 +2481,12 @@ export class WorkspaceTurnManager {
         ...(thinkingLevel != null ? { thinkingLevel } : {}),
         ...(reasoningMode != null ? { reasoningMode } : {}),
         ...(serviceTier != null ? { serviceTier } : {}),
-        muxMetadata: this.buildWorkspaceTurnMuxMetadata(record),
+        muxMetadata: {
+          ...this.buildWorkspaceTurnMuxMetadata(record),
+          ...(args.agentPeerMessageTrigger != null
+            ? { agentPeerMessageTrigger: args.agentPeerMessageTrigger }
+            : {}),
+        },
         ...(mode === "existing" ? { queueDispatchMode } : {}),
         // A per-turn agent override on an existing workspace must not overwrite the target's
         // saved agent/settings (maybePersistAISettingsFromOptions persists them on every
@@ -2480,9 +2519,7 @@ export class WorkspaceTurnManager {
         acceptanceOrigin: "automatic",
         startStreamInBackground: true,
         requireIdle: !queuedForExistingWorkspace,
-        ...(args.sendIdentities != null
-          ? { sendIdentities: args.sendIdentities, skipOnSendCompaction: true }
-          : {}),
+        ...workspaceTurnSendFields(args),
         onCanceled: async (reason) => {
           const current = await this.taskHandleStore.getWorkspaceTurn(ownerWorkspaceId, handleId);
           if (
@@ -2718,20 +2755,10 @@ export class WorkspaceTurnManager {
     };
   }
 
-  /** The turn's lateAfter (WorkspaceTurnCreateArgs.lateAfter), or undefined when it is not late. */
-  getWorkspaceTurnLateAfter(handleId: string): string | undefined {
-    return this.lateAfterByHandleId.get(handleId);
-  }
-
   /** The owner's own message joined the turn, which now answers it: the turn is not late. */
   clearWorkspaceTurnLateAfter(handleId: string): void {
     this.lateAfterByHandleId.delete(handleId);
     this.silentLateHandleIds.delete(handleId);
-  }
-
-  /** Whether the parent hears of this late turn only through its agent_report calls. */
-  isSilentLateWorkspaceTurn(handleId: string): boolean {
-    return this.silentLateHandleIds.has(handleId);
   }
 
   private rememberLateAfter(
@@ -3146,7 +3173,8 @@ export class WorkspaceTurnManager {
   /**
    * Whether a terminal turn's result is owed to the child's direct parent: every settlement path
    * (normal settlement and history repair) asks this. A silent late turn owes nothing: its parent
-   * hears of it only through the child's agent_report (WorkspaceTurnCreateArgs.silentLate).
+   * hears of it only through the messages the child sends it with task_send_message
+   * (WorkspaceTurnCreateArgs.silentLate).
    */
   private owesDirectParentDelivery(record: WorkspaceTurnTaskHandleRecord): boolean {
     return (
@@ -3328,7 +3356,8 @@ export class WorkspaceTurnManager {
         // self-heal resettle to completed is non-suppressed and re-arms the corrected wake.
         const policy = resolveBackgroundWorkAttentionPolicy(current.attentionPolicy);
         // A silent late turn settles quietly too: its end tells its owner (the child's parent)
-        // nothing, neither a wake nor a report row. Only its agent_report calls reached the parent.
+        // nothing, neither a wake nor a report row. Only the messages the child sent its creator
+        // with task_send_message reached the parent.
         const suppressedQuietSettlement =
           workspaceTurnTerminalAttentionSuppressed(params.next) ||
           this.silentLateHandleIds.has(params.record.handleId);
@@ -3398,26 +3427,6 @@ export class WorkspaceTurnManager {
           active.ownerWorkspaceId === params.record.ownerWorkspaceId
         ) {
           this.activeWorkspaceTurnHandleByWorkspaceId.delete(params.record.workspaceId);
-        }
-        // Incremental agent_report updates from this execution were queued behind the owner's
-        // busy turn (reportAgentProgress routes them to the continuation owner). This terminal
-        // outcome supersedes them; left queued, each would later dispatch as a stale "in
-        // progress" turn. Drop them before waiters resolve so an owner whose task_await just
-        // returned cannot be cut at its next step boundary by an update it already outran.
-        // skipCancelCallbacks: when the owner itself runs as a delegated turn, each queued report
-        // carries continuation callbacks that would settle that live turn as interrupted.
-        const queuedProgressRemoval = this.workspaceService.removeQueuedMessagesByDedupeKeyPrefix(
-          params.record.ownerWorkspaceId,
-          agentReportProgressDedupePrefix(params.record.workspaceId, params.record.handleId),
-          { cancelReason: AGENT_REPORT_PROGRESS_SUPERSEDED_REASON, skipCancelCallbacks: true }
-        );
-        if (!queuedProgressRemoval.success) {
-          log.warn("Failed to remove queued incremental sub-agent reports at settlement", {
-            ownerWorkspaceId: params.record.ownerWorkspaceId,
-            childWorkspaceId: params.record.workspaceId,
-            handleId: params.record.handleId,
-            error: queuedProgressRemoval.error,
-          });
         }
         await params.releaseRecoveryLock?.();
         const foregroundWaiterWorkspaceIds = this.settleWorkspaceTurnWaiters(
@@ -4096,6 +4105,7 @@ export class WorkspaceTurnManager {
         handleId: record.handleId,
         ownerWorkspaceId: record.ownerWorkspaceId,
         accepted: true,
+        createdAt: record.createdAt,
       });
       log.debug("Workspace turn revived: child is retrying the same turn", {
         handleId: record.handleId,
@@ -6641,6 +6651,7 @@ export class WorkspaceTurnManager {
       handleId: record.handleId,
       ownerWorkspaceId: record.ownerWorkspaceId,
       accepted: acceptedInThisProcess,
+      createdAt: record.createdAt,
     });
   }
 

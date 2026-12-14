@@ -105,6 +105,7 @@ import {
 import { normalizeWorkflowAgentReportPayloadForHostSchema } from "@/common/utils/tools/workflowReportPayload";
 import type { ToolConfiguration } from "@/common/utils/tools/tools";
 import { createAgentReportTool } from "@/node/services/tools/agent_report";
+import { findAgentReportArgsInParts } from "@/node/services/agentReportParts";
 import { declaredToolInputSchema } from "@/node/services/mcpClient";
 import { wrapMCPTools } from "@/node/services/mcpServerManager";
 
@@ -1787,23 +1788,28 @@ interface WorkflowTool {
   host: (value: Json) => Promise<HostRecord>;
 }
 
+/**
+ * The structured output TaskService takes from an agent_report call in history: the call's input
+ * and result as the stream persists them, read by the final report's parser.
+ */
+function storedOutputOf(input: unknown, output: unknown): unknown {
+  const part = {
+    type: "dynamic-tool",
+    toolCallId: "oracle-call",
+    toolName: "agent_report",
+    state: "output-available",
+    input,
+    output,
+  };
+  const report = findAgentReportArgsInParts([part], { acceptSchemaShapedWorkflowReport: true });
+  return report?.structuredOutput === undefined ? NOTHING : report.structuredOutput;
+}
+
 /** createAgentReportTool for an output schema: its provider schema and its host check. */
 async function workflowTool(schema: JsonObject): Promise<Outcome<WorkflowTool>> {
-  let stored: unknown = NOTHING;
-  const taskService = {
-    reportAgentProgress: (
-      _workspaceId: string,
-      _toolCallId: string,
-      report: { structuredOutput?: unknown }
-    ) => {
-      stored = report.structuredOutput;
-      return Promise.resolve();
-    },
-  };
   const config = {
     workflowAgentOutputSchema: copy(schema),
     workspaceId: "oracle-workspace",
-    taskService,
   } as unknown as ToolConfiguration;
   const built = attempt(() => createAgentReportTool(config));
   if ("threw" in built) return built;
@@ -1823,12 +1829,12 @@ async function workflowTool(schema: JsonObject): Promise<Outcome<WorkflowTool>> 
           schema: tool.inputSchema as never,
         });
         if (!result.success) return { accepted: false };
-        stored = NOTHING;
-        await execute(result.value, {
+        const output: unknown = await execute(result.value, {
           toolCallId: "oracle-call",
           messages: [],
           context: undefined,
         });
+        const stored = storedOutputOf(result.value, output);
         return {
           accepted: true,
           value: encode(result.value),

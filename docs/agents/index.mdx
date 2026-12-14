@@ -122,7 +122,7 @@ A name outside the core tools grants nothing, because its Xum tools do more than
 
 The rules follow Claude Code:
 
-- With `tools`, the agent gets only the granted Xum tools (within its base, Exec or Explore), and no MCP tools. Xum always keeps `agent_report`, because every sub-agent reports through it.
+- With `tools`, the agent gets only the granted Xum tools (within its base, Exec or Explore), and no MCP tools. A task with a structured-output schema (a workflow step's) always keeps `agent_report`, because it submits that output through it.
 - With `disallowedTools`, the agent gets every tool of its base except the removed ones. If both are set, a tool in both lists is removed.
 - The lists restrict this agent only. If it keeps `Agent` (the task tools), it can spawn sub-agents, which get their own tools, as in Claude Code. To restrict the whole tree, also deny `Agent`, or leave it out of `tools`.
 - If no `tools` entry grants a Xum tool, Xum skips the agent with a warning. Claude Code also refuses to launch such an agent.
@@ -264,14 +264,14 @@ Later rules win, so a child's `remove` can drop something the base enabled, and 
 
 These rules are applied last and cannot be overridden by frontmatter:
 
-| Condition                           | Effect                                                                           |
-| ----------------------------------- | -------------------------------------------------------------------------------- |
-| Subagent workspace                  | `ask_user_question` is disabled.                                                 |
-| Subagent + plan-like chain          | `propose_plan` is required, `agent_report` is disabled.                          |
-| Subagent + non-plan chain           | `agent_report` is available for incremental updates, `propose_plan` is disabled. |
-| Task depth ≥ Max Task Nesting Depth | `task` and `task_.*` are disabled.                                               |
-| Plan agent calling `task`           | Only `agentId: "explore"` may be spawned.                                        |
-| Plan agent editing files            | `file_edit_*` is restricted to the plan file path.                               |
+| Condition                           | Effect                                                                                   |
+| ----------------------------------- | ---------------------------------------------------------------------------------------- |
+| Subagent workspace                  | `ask_user_question` is disabled.                                                         |
+| Subagent + plan-like chain          | `propose_plan` is required, `agent_report` is disabled.                                  |
+| Subagent + non-plan chain           | `propose_plan` is disabled. A task with a structured-output schema keeps `agent_report`. |
+| Task depth ≥ Max Task Nesting Depth | `task` and `task_.*` are disabled, except `task_send_message`.                           |
+| Plan agent calling `task`           | Only `agentId: "explore"` may be spawned.                                                |
+| Plan agent editing files            | `file_edit_*` is restricted to the plan file path.                                       |
 
 A chain is "plan-like" when the resolved tool policy enables `propose_plan`.
 
@@ -334,7 +334,7 @@ task({
 });
 ```
 
-For the normal `task` tool, the agent must have `subagent.runnable: true`. Workflow-owned agent steps may also use agents with `subagent.workflow_runnable: true`, such as the built-in Plan agent. Subagents see the body **plus** `subagent.append_prompt`. Non-plan subagents complete with their final assistant message and may call `agent_report` multiple times for incremental parent wake-ups; plan-like chains still complete via `propose_plan`.
+For the normal `task` tool, the agent must have `subagent.runnable: true`. Workflow-owned agent steps may also use agents with `subagent.workflow_runnable: true`, such as the built-in Plan agent. Subagents see the body **plus** `subagent.append_prompt`. Non-plan subagents complete with their final assistant message and send interim updates to their creator with `task_send_message`; plan-like chains still complete via `propose_plan`.
 
 ### Run-context AI defaults
 
@@ -439,10 +439,10 @@ subagent:
       Do not spawn `explore` tasks or write a "mini-plan" unless you are concretely blocked by a missing fact (e.g., a file path that doesn't exist, an unknown symbol name, or an error that contradicts the brief).
     - When you do need repo context you don't have, prefer 1–3 narrow `explore` tasks (possibly in parallel) over broad manual file-reading.
     - If the task brief is missing critical information (scope, acceptance, or starting points) and you cannot infer it safely after a quick `explore`, do not guess.
-      Call `agent_report` with 1–3 concrete questions/unknowns to wake the parent, do not create commits, and repeat the blocker in your final assistant message.
+      Do not create commits, and end with 1–3 concrete questions/unknowns in your final assistant message.
     - Run targeted verification and create one or more git commits.
     - Never amend existing commits — always create new commits on top.
-    - Use `agent_report` whenever the parent should see an important incremental finding or status update before you finish; you may call it multiple times.
+    - When your creator should see an important finding or status update before you finish, send it with `task_send_message`.
     - Complete the task with a final assistant message that summarizes:
       - What changed (paths / key details)
       - What you ran (tests, typecheck, lint)
@@ -552,8 +552,9 @@ Before proposing a plan, figure out what you need to verify and gather that evid
 - When delegation is available, use Explore sub-agents for repo investigation. In Plan Mode, only
   spawn `agentId: "explore"` tasks.
 - Give each Explore task specific deliverables, and parallelize them when that helps.
-- Trust completed Explore reports for repo facts. Do not re-investigate just to second-guess them.
-  If something is missing, ambiguous, or conflicting, spawn another focused Explore task.
+- Explore reports are claims about repo facts. You may re-check one your plan depends on, and you
+  can trust an Explore child more as its earlier reports hold up. If something is missing,
+  ambiguous, or conflicting, spawn another focused Explore task.
 - If task delegation is unavailable, do the narrowest read-only investigation yourself.
 - Reserve `file_read` for the plan file itself, user-provided text already in this conversation,
   and that narrow fallback. When reading the plan file, prefer `file_read` over `bash cat` so long
@@ -671,7 +672,7 @@ subagent:
     - After completing the task, summarize the outcome in your final assistant message with only
       the result plus selected evidence (e.g., a final screenshot path).
     - Do not expand scope beyond the delegated desktop task.
-    - Call `agent_report` when an important intermediate result should wake the parent; you may call it multiple times.
+    - When an important intermediate result should reach your creator, send it with `task_send_message`.
 prompt:
   append: false
 ai:
@@ -687,11 +688,11 @@ tools:
     - desktop_type
     - desktop_key_press
   remove:
-    # Desktop agent should not recursively orchestrate child agents
+    # Desktop agent should not recursively orchestrate child agents. task_send_message stays so
+    # the agent can message its creator.
     - task
     - task_await
     - task_list
-    - task_send_message
     - task_retitle
     - task_stop
     - task_apply_git_patch
@@ -800,17 +801,17 @@ subagent:
 
     - Explore the repository to answer the prompt using read-only investigation.
     - Return concise, actionable findings (paths, symbols, callsites, and facts) in your final assistant message.
-    - Call `agent_report` whenever an important finding should wake the parent before your investigation is complete; you may call it multiple times.
+    - When an important finding should reach your creator before your investigation is complete, send it with `task_send_message`.
 tools:
   # Remove editing and task mutation/discovery tools from exec base. task_await remains
-  # available so the task service can safely recover read-only agents with background work.
+  # available so the task service can safely recover read-only agents with background work,
+  # and task_send_message so the agent can message its creator.
   remove:
     - image_.*
     - file_edit_.*
     - task
     - task_apply_git_patch
     - task_list
-    - task_send_message
     - task_retitle
     - task_stop
     - task_remove

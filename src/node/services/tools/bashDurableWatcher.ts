@@ -30,7 +30,7 @@ function refusal(config: ToolConfiguration, input: DurableWatcherInput): string 
     [config.watchers == null, "Durable watchers are not available here."],
     [!isWatcherName(input.name), WATCHER_NAME_RULE],
     [
-      config.enableAgentReport === true,
+      config.isSubagent === true,
       "Durable watchers are not available in sub-agent workspaces. Use a plain monitor, or ask the parent to arm the watcher.",
     ],
     [

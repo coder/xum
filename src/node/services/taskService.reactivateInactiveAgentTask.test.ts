@@ -1,14 +1,16 @@
 // Characterization tests for TaskService.reactivateInactiveAgentTask, written before the method is
 // split into steps. A reactivation reawakens an inactive sub-agent under a fresh attempt: it refuses
-// a removal marker, unarchives the ancestry, plans the AI settings, commits the new attempt id with
-// a CAS under the TaskService mutex, owns that attempt, and starts the turn once the mutex is free.
-// Each test pins one exit, the order of the checks where several apply, the lock nesting (event
-// lock, tree lock, mutex, the CAS edit, the turn) or a value that the CAS callback sets.
-// taskService.lifecycleRepro.test.ts covers the races with a Stop and a manual resume.
+// a removal marker, unarchives the ancestry, plans the AI settings, appends the pre-turn rows,
+// commits the new attempt id with a CAS under the TaskService mutex, owns that attempt, and starts
+// the turn once the mutex is free. Each test pins one exit, the order of the checks where several
+// apply, the lock nesting (event lock, tree lock, mutex, the CAS edit, the turn) or a value that
+// the CAS callback sets. taskService.lifecycleRepro.test.ts covers the races with a Stop and a
+// manual resume.
 /* eslint-disable @typescript-eslint/await-thenable -- bun:test async matchers return thenables the rule cannot see */
 import * as path from "node:path";
 import { afterEach, beforeEach, describe, expect, mock, spyOn, test } from "bun:test";
 import { MINTED_SEND_ID_PREFIX } from "@/common/orpc/schemas/stream";
+import { createMuxMessage, type MuxMessage } from "@/common/types/message";
 import { Err, Ok, type Result } from "@/common/types/result";
 import {
   pendingRemovalAdmissionMessage,
@@ -23,6 +25,7 @@ import type { AttemptLedger } from "@/node/services/attemptLedger";
 import { computeSendDigest } from "@/node/services/sendIds";
 import type { TaskService } from "@/node/services/taskService";
 import {
+  collectFullHistory,
   createTaskServiceHarness,
   createTaskServiceTestRoot,
   flushTerminalAttentionDrains,
@@ -227,7 +230,7 @@ describe("TaskService.reactivateInactiveAgentTask", () => {
       return Ok(undefined);
     });
     const host = createWorkspaceServiceMocks({ unarchiveWhileTaskTreeLocked: unarchive });
-    const { taskService } = createTaskServiceHarness(config, {
+    const { taskService, historyService } = createTaskServiceHarness(config, {
       workspaceService: host.workspaceService,
     });
     settles.push(() => settle(taskService, config));
@@ -331,6 +334,7 @@ describe("TaskService.reactivateInactiveAgentTask", () => {
         return override?.() === true || original(...args);
       };
     };
+    tap(svc, "appendAgentMessagePayloadRows", "append");
     tap(svc, "settleChildGoalPause", "goal-pause");
     tap(svc, "reawakeningOvertakenByStop", "overtaken", () => hooks.overtaken === true);
     tap(ledger, "hasLiveReawakening", "live?", () => hooks.live === true);
@@ -362,6 +366,7 @@ describe("TaskService.reactivateInactiveAgentTask", () => {
       config,
       host,
       taskService,
+      historyService,
       ledger,
       hooks,
       trace,
@@ -370,12 +375,23 @@ describe("TaskService.reactivateInactiveAgentTask", () => {
       unarchive,
       row: () => findWorkspaceInConfig(config, CHILD),
       firstRead: () => firstRead,
-      send: () => taskService.sendMessageToDescendantAgentTask(PARENT, CHILD, MESSAGE, "turn-end"),
+      // The lifecycle path itself, with the pre-turn rows its callers pass.
+      send: (options?: { preTurnMessages?: MuxMessage[] }) =>
+        (
+          taskService as unknown as {
+            dispatchTrustedDescendantMessage(
+              ...args: [string, string, string, "turn-end", typeof options]
+            ): ReturnType<TaskService["sendMessageToDescendantAgentTask"]>;
+          }
+        ).dispatchTrustedDescendantMessage(PARENT, CHILD, MESSAGE, "turn-end", options),
       wakeSend,
       wake: () =>
         taskService.reactivateInactiveAgentTaskFromBashMonitorWake(CHILD, MESSAGE, wakeSend),
     };
   }
+
+  const preTurnRow = () =>
+    createMuxMessage("pre-turn-row", "assistant", "Agent message", { synthetic: true });
 
   test("a removal marker read at the decision refuses before the unarchive", async () => {
     const h = await setup({ pendingRemoval: MARKER });
@@ -416,6 +432,19 @@ describe("TaskService.reactivateInactiveAgentTask", () => {
     expect(h.trace).toEqual([...OPEN, "unarchive", ...CLOSE]);
   });
 
+  test("a failed pre-turn append refuses before the attempt changes", async () => {
+    const h = await setup();
+    const append = h.historyService.appendToHistory.bind(h.historyService);
+    spyOn(h.historyService, "appendToHistory").mockImplementation((id, message) =>
+      id === CHILD ? Promise.resolve(Err("disk full")) : append(id, message)
+    );
+    expect(await h.send({ preTurnMessages: [preTurnRow()] })).toStrictEqual(
+      Err({ code: "send_failed", message: "disk full" })
+    );
+    expect(h.trace).toEqual([...OPEN, "unarchive", "append", ...CLOSE]);
+    expect(h.row()?.taskAttemptId).toBe(PRIOR);
+  });
+
   test("a removal marker that lands during the unarchive refuses before the goal pause", async () => {
     const h = await setup();
     h.hooks.afterUnarchive = () => editRow(h.config, (row) => void (row.pendingRemoval = MARKER));
@@ -426,17 +455,20 @@ describe("TaskService.reactivateInactiveAgentTask", () => {
     expect(h.row()?.taskAttemptId).toBe(PRIOR);
   });
 
-  test("a retirement found after the unarchive wins over a removal", async () => {
+  test("the pre-turn rows land before a retirement found after the unarchive, which wins over a removal", async () => {
     const h = await setup();
     h.hooks.afterUnarchive = () =>
       editRow(h.config, (row) => {
         row.taskAttemptRetiredBy = CLAIM;
         row.pendingRemoval = MARKER;
       });
-    expect(await h.send()).toStrictEqual(
+    const preTurn = preTurnRow();
+    expect(await h.send({ preTurnMessages: [preTurn] })).toStrictEqual(
       Err({ code: "send_failed", message: retiredAttemptMessage(CLAIM) })
     );
-    expect(h.trace).toEqual([...OPEN, "unarchive", ...CLOSE]);
+    expect(h.trace).toEqual([...OPEN, "unarchive", "append", ...CLOSE]);
+    const history = await collectFullHistory(h.historyService, CHILD);
+    expect(history.map((message) => message.id)).toEqual([preTurn.id]);
     expect(h.row()?.taskAttemptId).toBe(PRIOR);
   });
 
@@ -483,6 +515,13 @@ describe("TaskService.reactivateInactiveAgentTask", () => {
     expect(h.ledger.ownedAttempt(CHILD)).toBe(undefined);
     expect(h.ledger.currentAttemptIdByTaskId.get(CHILD)).toBe(undefined);
     expect(h.turns).toEqual([]);
+  });
+
+  test("an empty pre-turn list appends no rows and reactivates", async () => {
+    const h = await setup();
+    expect(await h.send({ preTurnMessages: [] })).toMatchObject(Ok({ delivery: "reactivated" }));
+    expect(h.trace).toEqual([...OPEN, "unarchive", ...COMMIT, ...OWN_AND_TURN, ...CLOSE]);
+    expect(await collectFullHistory(h.historyService, CHILD)).toEqual([]);
   });
 
   test("nothing after the goal pause runs until the pause settles", async () => {
@@ -545,13 +584,13 @@ describe("TaskService.reactivateInactiveAgentTask", () => {
   });
   test("a task_send_message reactivation runs its steps in order inside the caller's locks", async () => {
     const h = await setup({ taskPrompt: BRIEF });
-    const result = await h.send();
+    const result = await h.send({ preTurnMessages: [preTurnRow()] });
     const [turn] = h.turns;
     const executionTaskId = turn.result?.success === true ? turn.result.data.taskId : undefined;
     expect(typeof executionTaskId).toBe("string");
     expect(result).toStrictEqual(Ok({ delivery: "reactivated", executionTaskId }));
     // The CAS, the ownership and the live marker run under the mutex; the turn starts after it.
-    expect(h.trace).toEqual([...OPEN, "unarchive", ...COMMIT, ...OWN_AND_TURN, ...CLOSE]);
+    expect(h.trace).toEqual([...OPEN, "unarchive", "append", ...COMMIT, ...OWN_AND_TURN, ...CLOSE]);
     expect(h.firstRead()).toBe("caller tick");
     const attemptId = h.row()?.taskAttemptId;
     expect(isTaskAttemptId(attemptId) && attemptId !== PRIOR).toBe(true);
@@ -565,6 +604,8 @@ describe("TaskService.reactivateInactiveAgentTask", () => {
       workspace: { mode: "existing", workspaceId: CHILD, queueDispatchMode: "turn-end" },
       allowAgentWorkspace: true,
       attentionPolicy: "notify_on_terminal",
+      // The pre-turn row is already in history: the turn must not compact it away on receipt.
+      followsPayloadRows: true,
       sendIdentities: [
         { id: sendId ?? "none", digest: computeSendDigest({ message: BRIEF }), unpublished: true },
       ],

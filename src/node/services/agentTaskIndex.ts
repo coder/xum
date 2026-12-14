@@ -79,6 +79,33 @@ export function buildAgentTaskIndex(config: ProjectsConfig): AgentTaskIndex {
   return { byId, childrenByParent, parentById };
 }
 
+/**
+ * Whether the workspace or one of its agent-task ancestors is workflow-owned or a best-of
+ * candidate. task_send_message refuses such a sender and such a target whoever the other end is
+ * (TaskService.refusePeerSendByIsolation): workflow tasks hand results to the workflow journal,
+ * and candidates stay independent of the parent that picks among them. So the prompt of such a
+ * task names no creator to message.
+ */
+export function isMessagingIsolatedUsingIndex(
+  index: AgentTaskIndex,
+  workspaceId: string,
+  legacyBestOfGroup: (workspaceId: string) => unknown
+): boolean {
+  let current = workspaceId;
+  // Same depth bound as isDescendantAgentTaskUsingParentById; a cycle in damaged config ends it.
+  for (let depth = 0; depth < 32; depth++) {
+    const entry = index.byId.get(current);
+    if (entry == null) return false;
+    if (entry.workflowTask != null || (entry.bestOf ?? legacyBestOfGroup(current)) != null) {
+      return true;
+    }
+    const parent = index.parentById.get(current);
+    if (parent == null) return false;
+    current = parent;
+  }
+  return false;
+}
+
 export function isDescendantAgentTaskUsingParentById(
   parentById: Map<string, string>,
   ancestorWorkspaceId: string,

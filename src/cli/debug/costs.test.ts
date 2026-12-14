@@ -35,7 +35,7 @@ describe("costsCommand", () => {
     mock.restore();
   });
 
-  it("passes enableAgentReport true for child workspaces", async () => {
+  it("counts no agent_report or review-pane tools for child workspaces", async () => {
     spyOn(defaultConfig, "findWorkspace").mockReturnValue({
       workspacePath: "/tmp/ws",
       projectPath: "/tmp/proj",
@@ -48,11 +48,11 @@ describe("costsCommand", () => {
       expect.any(Array),
       expect.any(String),
       null,
-      expect.objectContaining({ enableAgentReport: true })
+      expect.objectContaining({ enableAgentReport: false, enableReviewPane: false })
     );
   });
 
-  it("passes enableAgentReport false for top-level workspaces", async () => {
+  it("counts review-pane tools for top-level workspaces", async () => {
     spyOn(defaultConfig, "findWorkspace").mockReturnValue({
       workspacePath: "/tmp/ws",
       projectPath: "/tmp/proj",
@@ -64,7 +64,7 @@ describe("costsCommand", () => {
       expect.any(Array),
       expect.any(String),
       null,
-      expect.objectContaining({ enableAgentReport: false })
+      expect.objectContaining({ enableReviewPane: true })
     );
   });
 

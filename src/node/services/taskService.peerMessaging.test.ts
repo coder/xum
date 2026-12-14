@@ -18,7 +18,10 @@ import {
 } from "@/constants/agentMessaging";
 import type { TaskService } from "@/node/services/taskService";
 import { Ok, Err, type Result } from "@/common/types/result";
-import { parseAgentMessageEnvelope } from "@/common/utils/agentMessageEnvelope";
+import {
+  getAuthenticAgentPeerPayload,
+  parseAgentMessageEnvelope,
+} from "@/common/utils/agentMessageEnvelope";
 import { defaultModel } from "@/common/utils/ai/models";
 import type { SendMessageError } from "@/common/types/errors";
 import { createMuxMessage, type MuxMessage } from "@/common/types/message";
@@ -203,13 +206,15 @@ describe("TaskService", () => {
     expect(result).toEqual(Ok({ delivery: "accepted" }));
     expect(sendMessage).toHaveBeenCalledWith(
       childTaskId,
-      "Updated guidance from parent:\n\nInspect the generated schema instead.",
+      expect.any(String),
       {
         model: "openai:gpt-5.2",
         agentId: "explore",
         thinkingLevel: "medium",
         reasoningMode: undefined,
+        serviceTier: undefined,
         queueDispatchMode: "turn-end",
+        muxMetadata: expect.objectContaining({ type: "agent-peer-message" }) as unknown,
       },
       expect.objectContaining({
         synthetic: true,
@@ -417,7 +422,9 @@ describe("TaskService", () => {
     );
 
     const { workspaceService, sendMessage } = createWorkspaceServiceMocks();
-    const { taskService } = createTaskServiceHarness(config, { workspaceService });
+    const { taskService, historyService } = createTaskServiceHarness(config, {
+      workspaceService,
+    });
 
     const result = await taskService.sendMessageToDescendantAgentTask(
       parentWorkspaceId,
@@ -428,9 +435,24 @@ describe("TaskService", () => {
 
     expect(result).toEqual(Ok({ delivery: "queued" }));
     expect(sendMessage).not.toHaveBeenCalled();
-    expect(findWorkspaceInConfig(config, childTaskId)?.taskPrompt).toBe(
-      "Original brief\n\nUpdated guidance from parent:\n\nDo not edit generated files."
-    );
+    // The brief gains only the trigger that names the payload row; the creator's text is an
+    // agent message in the child's history, read before the brief.
+    const brief = findWorkspaceInConfig(config, childTaskId)?.taskPrompt ?? "";
+    expect(brief).toStartWith("Original brief\n\n");
+    expect(brief).not.toContain("Do not edit generated files.");
+    const payloads = (await collectFullHistory(historyService, childTaskId)).flatMap((row) => {
+      const authentic = getAuthenticAgentPeerPayload(row);
+      return authentic == null ? [] : [{ id: row.id, envelope: authentic.envelope }];
+    });
+    expect(payloads.map((payload) => payload.envelope)).toEqual([
+      {
+        from: parentWorkspaceId,
+        fromTitle: "parent",
+        relationship: "ancestor",
+        message: "Do not edit generated files.",
+      },
+    ]);
+    expect(brief).toContain(payloads[0].id);
   });
 
   test("sendAgentTreeMessage delivers sibling messages with the target's settings and an untrusted envelope", async () => {
@@ -585,50 +607,6 @@ describe("TaskService", () => {
     expect(options.queueDispatchMode).toBe("tool-end");
     expect(options.muxMetadata?.relationship).toBe("descendant");
     expect(internal.skipAutoResumeReset).toBe(true);
-  });
-
-  test("sendAgentTreeMessage routes descendant targets to the unchanged trusted guidance path", async () => {
-    const config = await createTestConfig(rootDir);
-    const projectPath = path.join(rootDir, "repo");
-
-    await saveWorkspaces(
-      config,
-      projectPath,
-      [
-        projectWorkspace(projectPath, "root", "tree-root"),
-        projectWorkspace(projectPath, "child", "child-a", {
-          parentWorkspaceId: "tree-root",
-          taskStatus: "running",
-        }),
-      ],
-      testTaskSettings()
-    );
-
-    const { workspaceService, sendMessage } = createWorkspaceServiceMocks({
-      sendMessage: mock(
-        async (
-          _workspaceId: string,
-          _message: string,
-          _options: unknown,
-          internal?: { onAccepted?: () => Promise<void> | void }
-        ): Promise<Result<void>> => {
-          await internal?.onAccepted?.();
-          return Ok(undefined);
-        }
-      ),
-    });
-    const { taskService } = createTaskServiceHarness(config, { workspaceService });
-
-    const result = await taskService.sendAgentTreeMessage(
-      "tree-root",
-      "child-a",
-      "Focus on the parser."
-    );
-
-    expect(result).toEqual(Ok({ delivery: "accepted", relation: "target_descendant" }));
-    const [, message] = sendMessage.mock.calls[0] as [string, string];
-    // Guidance framing, not the peer envelope.
-    expect(message).toBe("Updated guidance from parent:\n\nFocus on the parser.");
   });
 
   test.each([false, true])(

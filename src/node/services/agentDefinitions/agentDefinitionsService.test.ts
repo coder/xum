@@ -1816,7 +1816,7 @@ base: a
         "memory",
         "github_create_issue",
       ];
-      // agent_report stays: every non-plan sub-agent reports through it.
+      // agent_report stays: a workflow step with an output schema submits it through it.
       expect(await toolsOf("reviewer")).toEqual([
         "agent_report",
         "bash",
