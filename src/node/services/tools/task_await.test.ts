@@ -2053,7 +2053,7 @@ describe("task_await tool", () => {
         { status: "running", taskId: "child-waiting" },
         { status: "running", taskId: "child-busy" },
       ]);
-      expect(result.results[0]?.note).toEqual(expect.any(String));
+      expect(typeof result.results[0]?.note).toBe("string");
       expect(result.results[1]?.note).toBeUndefined();
     } finally {
       sandboxApprovalManager.answer("child-waiting", "bash-1", false);
