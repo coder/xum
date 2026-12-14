@@ -2112,8 +2112,8 @@ const HISTORY_CONSTRUCTED = [
     enters: ["a delivered peer message", "a creator's peer send"],
     build: (base: History): History =>
       withRows(base, [
-        peerRow("none", pieces("Check the fixtures first."), pieces("lead"), true),
-        peerRow("none", pieces("Check the fixtures first."), pieces("lead")),
+        peerRow("none", pieces("ok"), pieces("ok"), true),
+        peerRow("none", pieces("ok"), pieces("ok")),
       ]),
   },
   {

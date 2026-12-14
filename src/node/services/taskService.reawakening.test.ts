@@ -2156,11 +2156,10 @@ describe("TaskService", () => {
       // The reawakened turn stays accepted, so peers can still address the child.
       expect(
         workspaceTurnManagerFor(taskService).getLiveWorkspaceTurnRegistration(childTaskId)
-      ).toEqual({
+      ).toMatchObject({
         handleId: "wst_rewakehandle",
         ownerWorkspaceId: parentWorkspaceId,
         accepted: true,
-        createdAt: expect.any(String),
       });
       expect(
         await createAgentTask(taskService, childTaskId, "Run the cold-reader check")

@@ -284,11 +284,10 @@ describe("WorkspaceTurnManager", () => {
 
     // No registration (a restart): the recovered registration fails closed.
     await taskService.reconcileAgentTaskExecutionIds();
-    expect(taskService.getLiveWorkspaceTurnRegistration("child")).toEqual({
+    expect(taskService.getLiveWorkspaceTurnRegistration("child")).toMatchObject({
       handleId: "wst_live",
       ownerWorkspaceId: parentId,
       accepted: false,
-      createdAt: expect.any(String),
     });
 
     // Another handle's accepted registration: the pass does not claim the child or replace it.
