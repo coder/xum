@@ -1,6 +1,6 @@
-import { describe, expect, spyOn, test } from "bun:test";
-import Ajv from "ajv";
-import { MAX_CACHED_SCHEMA_VALIDATORS } from "@/common/constants/jsonSchema";
+import { describe, expect, test } from "bun:test";
+import { heapStats } from "bun:jsc";
+import { MAX_SCHEMAS_PER_AJV_INSTANCE } from "@/common/constants/jsonSchema";
 import { validateJsonSchemaSubset, validateJsonSchemaSubsetSchema } from "./jsonSchemaSubset";
 
 describe("validateJsonSchemaSubset", () => {
@@ -349,37 +349,27 @@ describe("validateJsonSchemaSubset", () => {
   });
 });
 
-describe("compiled validator cache", () => {
-  // A model supplies task output schemas, so the validators compiled for distinct schemas must
-  // not pile up: past the cap, the least recently used one is dropped from Ajv too.
-  test("keeps the newest distinct schemas up to the cap and drops older ones from Ajv", () => {
-    const compile = spyOn(Ajv.prototype, "compile");
-    const removeSchema = spyOn(Ajv.prototype, "removeSchema");
-    try {
-      const marker = `cache-${Date.now()}`;
-      const schemaFor = (index: number) => ({
-        type: "object",
-        properties: { [`${marker}-${index}`]: { type: "string" } },
-      });
-      const first = schemaFor(0);
-      expect(validateJsonSchemaSubset(first, {}).success).toBe(true);
-      for (let index = 1; index <= MAX_CACHED_SCHEMA_VALIDATORS; index++) {
-        expect(validateJsonSchemaSubset(schemaFor(index), {}).success).toBe(true);
-      }
-      expect(removeSchema.mock.calls.at(-1)?.[0]).toBe(first);
-
-      // The newest cap of schemas are still compiled; the dropped one compiles again and keeps
-      // its verdict.
-      const compiledBefore = compile.mock.calls.length;
-      for (const index of [1, MAX_CACHED_SCHEMA_VALIDATORS]) {
-        expect(validateJsonSchemaSubset(schemaFor(index), {}).success).toBe(true);
-      }
-      expect(compile.mock.calls.length).toBe(compiledBefore);
-      expect(validateJsonSchemaSubset(schemaFor(0), { [`${marker}-0`]: 1 }).success).toBe(false);
-      expect(compile.mock.calls.length).toBe(compiledBefore + 1);
-    } finally {
-      compile.mockRestore();
-      removeSchema.mockRestore();
+describe("compiled validators", () => {
+  // A model supplies task output schemas, so the code Ajv generates for distinct schemas must not
+  // pile up for the life of the process (Codex measured 199 MB for 200 accepted schemas).
+  test("distinct schemas keep a bounded number of compiled functions alive", () => {
+    const marker = `bound-${Date.now()}`;
+    const schemaFor = (index: number) => ({
+      type: "object",
+      properties: { [`${marker}-${index}`]: { type: "string", maxLength: 40 } },
+    });
+    const liveFunctions = () => {
+      Bun.gc(true);
+      return heapStats().objectTypeCounts.Function ?? 0;
+    };
+    const before = liveFunctions();
+    const count = 4 * MAX_SCHEMAS_PER_AJV_INSTANCE;
+    for (let index = 0; index < count; index++) {
+      expect(validateJsonSchemaSubset(schemaFor(index), {}).success).toBe(true);
     }
+    // One validator function per compiled schema: unbounded, this grows by `count`.
+    expect(liveFunctions() - before).toBeLessThan(2 * MAX_SCHEMAS_PER_AJV_INSTANCE);
+    // A schema compiled again on a later instance keeps its verdict.
+    expect(validateJsonSchemaSubset(schemaFor(0), { [`${marker}-0`]: 1 }).success).toBe(false);
   });
 });

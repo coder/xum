@@ -1,6 +1,6 @@
 /**
- * How many compiled JSON Schema validators the subset checker keeps (least recently used out).
- * A model can supply schemas (the task tool's output_schema), and each compiled validator of an
- * 8 KiB schema can hold about a megabyte.
+ * How many distinct schemas the JSON Schema subset checker compiles on one Ajv instance before
+ * it starts a new one. Ajv keeps every validator it compiled for its instance's life (removeSchema
+ * frees no generated code), and a model can supply schemas (the task tool's output_schema).
  */
-export const MAX_CACHED_SCHEMA_VALIDATORS = 64;
+export const MAX_SCHEMAS_PER_AJV_INSTANCE = 64;
