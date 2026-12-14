@@ -6,8 +6,9 @@
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 
-import { afterEach, describe, expect, mock, test } from "bun:test";
+import { afterEach, describe, expect, mock, spyOn, test } from "bun:test";
 import { createMuxMessage } from "@/common/types/message";
+import * as bridgeCallLog from "@/node/services/xumToolBridge/bridgeCallLog";
 import { createTestHistoryService } from "@/node/services/testHistoryService";
 import {
   collectStructuredResult,
@@ -153,16 +154,16 @@ describe("readStructuredResult", () => {
       : { success: false, message: "Structured output failed schema validation." },
   });
 
-  async function readFrom(calls: Array<ReturnType<typeof reportCall>>) {
+  async function readFrom(calls: Array<ReturnType<typeof reportCall> | null>) {
     const history = await createTestHistoryService();
     cleanups.push(history.cleanup);
     for (const [index, call] of calls.entries()) {
       const message = createMuxMessage(
         `assistant-${index}`,
         "assistant",
-        "",
+        call == null ? `step ${index}` : "",
         { timestamp: index },
-        [call]
+        call == null ? [] : [call]
       );
       expect((await history.historyService.appendToHistory("run-ws", message)).success).toBe(true);
     }
@@ -186,6 +187,15 @@ describe("readStructuredResult", () => {
       reportCall("b", { answer: 1 }, false),
     ]);
     expect(read.ok).toBe(false);
+  });
+
+  test("reads the bridge-call log once, however many turns it searches", async () => {
+    // A long bash-only run without a result: each read of the log parses all of it.
+    const reads = spyOn(bridgeCallLog, "readBridgeCalls");
+    cleanups.push(() => Promise.resolve(reads.mockRestore()));
+    const read = await readFrom(Array.from({ length: 20 }, () => null));
+    expect(read.ok).toBe(false);
+    expect(reads).toHaveBeenCalledTimes(1);
   });
 
   test("a run without any call reports the missing result", async () => {
