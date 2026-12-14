@@ -209,13 +209,15 @@ describe("the next start after a restart cut a bash-only child's holder", () => 
     expect((await callOf(PARENT))?.result?.ok).toBe(false);
   });
 
-  // A send that waits on a reported child holds its follow-up turn; the child stays reported.
+  // A call prints what its children said only when it ends. A send that waits on a reported child
+  // holds its follow-up turn (the child stays reported), and the child's first report can land
+  // after that send began; a grouped call keeps a report it got until its last child reports.
   test.each([
-    { reportedAt: "2000-01-01T00:00:00.000Z", told: 1 },
-    { reportedAt: "2999-01-01T00:00:00.000Z", told: 0 },
+    { reportedAt: "2000-01-01T00:00:00.000Z", order: "before" },
+    { reportedAt: "2999-01-01T00:00:00.000Z", order: "after" },
   ])(
-    "a reported child that reported at $reportedAt, before or after its call began, is named $told time(s)",
-    async ({ reportedAt, told }) => {
+    "a reported child is named, though it reported $order its call began",
+    async ({ reportedAt }) => {
       const { taskService, sendsTo, callOf } = await restartOver(
         [child(CHILD, PARENT, { taskStatus: "reported", reportedAt })],
         [{ holder: PARENT, taskId: CHILD }]
@@ -223,13 +225,32 @@ describe("the next start after a restart cut a bash-only child's holder", () => 
 
       await taskService.recoverInterruptedTasks();
 
-      expect(sendsTo(PARENT)).toHaveLength(told);
+      const notices = sendsTo(PARENT);
+      expect(notices).toHaveLength(1);
+      expect(notices[0]?.[1]).toContain(`--task_id ${CHILD} --wait`);
       expect((await callOf(PARENT))?.result?.ok).toBe(false);
     }
   );
 
+  test("a grouped call's child that reported is named with its sibling that still ran", async () => {
+    const sibling = "child-sibling";
+    const { taskService, sendsTo } = await restartOver(
+      [
+        child(CHILD, PARENT, { taskStatus: "reported", reportedAt: "2999-01-01T00:00:00.000Z" }),
+        child(sibling, PARENT, { taskStatus: "running" }),
+      ],
+      [{ holder: PARENT, taskId: CHILD, alsoHeld: [sibling] }]
+    );
+
+    await taskService.recoverInterruptedTasks();
+
+    const notice = sendsTo(PARENT)[0]?.[1];
+    expect(notice).toContain(`--task_id ${CHILD} --wait`);
+    expect(notice).toContain(`--task_id ${sibling} --wait`);
+  });
+
   // A grouped call had A's report and waited on another child; a later waiting send held A's
-  // follow-up. A owes that send its answer, so the notice names A with the send's file.
+  // follow-up. A owes both; the notice names it once, with the file of the call that asked last.
   test("a child that owes a later call its answer is named with that call's file", async () => {
     const { taskService, sendsTo } = await restartOver(
       [child(CHILD, PARENT, { taskStatus: "reported" })],

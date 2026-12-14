@@ -436,13 +436,12 @@ function holdableAtCut(task: WorkspaceConfigEntry, inUseElsewhere: ReadonlySet<s
 }
 
 /**
- * Whether a held child still owed its call an answer when the call was cut: it stopped, or it had
- * reported before the call began, so the call waited on a follow-up.
+ * Whether a held child still owed its call an answer when the call was cut: it stopped, or it
+ * reported. A call prints what its children said only when it ends, so a report it got, or a
+ * follow-up it waited on, never reached the call's file.
  */
-function owedAnswerAtCut(workspace: WorkspaceConfigEntry, callTs: number): boolean {
-  if (workspace.taskStatus === "interrupted") return true;
-  if (workspace.taskStatus !== "reported" || workspace.reportedAt == null) return false;
-  return Date.parse(workspace.reportedAt) < callTs;
+function owedAnswerAtCut(workspace: WorkspaceConfigEntry): boolean {
+  return workspace.taskStatus === "interrupted" || workspace.taskStatus === "reported";
 }
 
 /**
@@ -7249,33 +7248,34 @@ export class TaskService implements AgentTaskIntegration {
   }
 
   /**
-   * Stops each held child that still runs; the ones that owed a call their answer are the
-   * notice's, each once, with the command of the first call it owed.
+   * Stops each held child that still runs; the ones that owed their answer are the notice's, each
+   * once. A child two cut calls held is re-attached to the later one, the call that asked it last.
    */
   private async stopLostHolderChildren(
     workspaceId: string,
     lost: readonly LostHolder[]
   ): Promise<LostHolderChild[]> {
-    const children: LostHolderChild[] = [];
-    const named = new Set<string>();
+    const latestCall = new Map<string, BridgeCallRecord>();
     for (const { record, taskIds } of lost) {
-      const command = await this.bridgedCallCommand(workspaceId, record);
-      for (const taskId of taskIds) {
-        if (named.has(taskId)) continue;
-        const child = await this.stopLostHolderChild(workspaceId, taskId, record.ts);
-        if (child == null) continue;
-        named.add(taskId);
-        children.push({ ...child, command });
+      for (const taskId of taskIds) latestCall.set(taskId, record);
+    }
+    const commands = new Map<string, LostHolderChild["command"]>();
+    const children: LostHolderChild[] = [];
+    for (const [taskId, record] of latestCall) {
+      const child = await this.stopLostHolderChild(workspaceId, taskId);
+      if (child == null) continue;
+      if (!commands.has(record.callId)) {
+        commands.set(record.callId, await this.bridgedCallCommand(workspaceId, record));
       }
+      children.push({ ...child, command: commands.get(record.callId) ?? null });
     }
     return children;
   }
 
-  /** Stops a held child that still runs; returns it when it still owed the call its answer. */
+  /** Stops a held child that still runs; returns it when it still owed its call an answer. */
   private async stopLostHolderChild(
     workspaceId: string,
-    taskId: string,
-    callTs: number
+    taskId: string
   ): Promise<Omit<LostHolderChild, "command"> | null> {
     const status = this.taskRowOf(taskId)?.taskStatus;
     if (status != null && ACTIVE_AGENT_TASK_STATUSES.has(status)) {
@@ -7287,9 +7287,7 @@ export class TaskService implements AgentTaskIntegration {
       if (!stopped.success) log.warn("[startup] could not stop a task", { taskId });
     }
     const after = this.taskRowOf(taskId);
-    return after != null && owedAnswerAtCut(after, callTs)
-      ? { taskId, title: taskTitleOf(after) }
-      : null;
+    return after != null && owedAnswerAtCut(after) ? { taskId, title: taskTitleOf(after) } : null;
   }
 
   private taskRowOf(taskId: string): WorkspaceConfigEntry | undefined {
