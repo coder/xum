@@ -1114,6 +1114,27 @@ function agentReportOutputSchema(metadata: WorkspaceMetadata, legacyInvalid: boo
 }
 
 /**
+ * Whether a sub-agent may message its creator. A workflow-owned or best-of task's sends are
+ * refused, and so are those of a task under one, so its prompt names no creator.
+ */
+function isCreatorMessagingAllowed(
+  metadata: WorkspaceMetadata,
+  isSubagentWorkspace: boolean,
+  cfg: ReturnType<Config["loadConfigOrDefault"]>,
+  config: Pick<Config, "getLegacyTaskVariantGroup">
+): boolean {
+  if (!isSubagentWorkspace || metadata.workflowTask != null || metadata.bestOf != null) {
+    return false;
+  }
+  return (
+    metadata.parentWorkspaceId == null ||
+    !isMessagingIsolatedUsingIndex(buildAgentTaskIndex(cfg), metadata.parentWorkspaceId, (id) =>
+      config.getLegacyTaskVariantGroup(id)
+    )
+  );
+}
+
+/**
  * Whether a sub-agent will have task_send_message, before the toolset exists, as
  * systemPromptToolsetOf finds it after policy. A wrong guess costs only the post-policy rebuild.
  */
@@ -3042,16 +3063,12 @@ export class TurnRequestBuilder {
     // Build provisional agent context before tool policy finalizes the toolset.
     // Rebuild after policy application so guidance only describes available tools.
     const buildStreamSystemContextStartedAt = this.hostClock.nowMs();
-    // A workflow-owned or best-of task's sends are refused, and so are those of a task under one,
-    // so its prompt names no creator.
-    const creatorMessagingAllowed =
-      isSubagentWorkspace &&
-      metadata.workflowTask == null &&
-      metadata.bestOf == null &&
-      (metadata.parentWorkspaceId == null ||
-        !isMessagingIsolatedUsingIndex(buildAgentTaskIndex(cfg), metadata.parentWorkspaceId, (id) =>
-          this.dependencies.config.getLegacyTaskVariantGroup(id)
-        ));
+    const creatorMessagingAllowed = isCreatorMessagingAllowed(
+      metadata,
+      isSubagentWorkspace,
+      cfg,
+      this.dependencies.config
+    );
     const prePolicyCommonXumTools = expectedCommonXumTools(
       toolMode,
       effectiveToolPolicy,
