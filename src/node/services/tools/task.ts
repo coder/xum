@@ -832,41 +832,67 @@ function bashOnlySpawnField(config: ToolConfiguration): { spawnedFromBashOnly?: 
   return config.bashVariant === "bashOnly" ? { spawnedFromBashOnly: true } : {};
 }
 
-/** Regex keywords: Ajv runs them on the validated value. */
-const SCHEMA_REGEX_KEYWORDS = new Set(["pattern", "patternProperties"]);
-/** Schema keywords that hold data, not subschemas: a key in them is never a keyword. */
-const SCHEMA_DATA_KEYWORDS = new Set(["enum", "const", "default", "examples"]);
-/** Schema keywords whose keys are names (of properties or definitions), each over a subschema. */
-const SCHEMA_NAME_MAPS = new Set(["properties", "definitions", "$defs", "dependencies"]);
+/**
+ * The keywords a model-supplied output_schema may use. Under them each value of the child's
+ * result meets one schema node, so the host's synchronous check of it is linear in its size.
+ * Regexes (pattern), uniqueItems' pairwise compare, formats and composition (anyOf, allOf, if)
+ * are outside it: a crafted schema and result can block the event loop for seconds (Codex
+ * security review).
+ */
+const MODEL_SCHEMA_KEYWORDS = new Set([
+  "type",
+  "properties",
+  "required",
+  "additionalProperties",
+  "items",
+  "enum",
+  "const",
+  "minimum",
+  "maximum",
+  "exclusiveMinimum",
+  "exclusiveMaximum",
+  "multipleOf",
+  "minLength",
+  "maxLength",
+  "minItems",
+  "maxItems",
+  "minProperties",
+  "maxProperties",
+  "title",
+  "description",
+  "default",
+  "examples",
+  "$schema",
+  "$comment",
+]);
 
-/** The path of the first regex keyword in a schema, if any. */
-function regexKeywordPath(node: unknown, path: string): string | undefined {
-  if (Array.isArray(node)) {
-    return firstFound(node.map((item, index): [unknown, string] => [item, `${path}[${index}]`]));
+/** The path of the first keyword outside MODEL_SCHEMA_KEYWORDS in a schema, if any. */
+function unsupportedKeywordPath(schema: unknown, path: string): string | undefined {
+  if (Array.isArray(schema)) {
+    return firstFound(schema.map((item, index): [unknown, string] => [item, `${path}[${index}]`]));
   }
-  if (node == null || typeof node !== "object") return undefined;
-  const regexKeyword = Object.keys(node).find((key) => SCHEMA_REGEX_KEYWORDS.has(key));
-  if (regexKeyword != null) return `${path}.${regexKeyword}`;
+  if (schema == null || typeof schema !== "object") return undefined;
+  const unsupported = Object.keys(schema).find((key) => !MODEL_SCHEMA_KEYWORDS.has(key));
+  if (unsupported != null) return `${path}.${unsupported}`;
   return firstFound(
-    Object.entries(node).flatMap(([key, value]) => childSchemas(key, value, `${path}.${key}`))
+    Object.entries(schema).flatMap(([key, value]) => subschemasOf(key, value, `${path}.${key}`))
   );
 }
 
-/** What a keyword holds that the walk reads as schemas: a name map's entries, never its names. */
-function childSchemas(key: string, value: unknown, path: string): Array<[unknown, string]> {
-  if (SCHEMA_DATA_KEYWORDS.has(key)) return [];
-  if (SCHEMA_NAME_MAPS.has(key) && value != null && typeof value === "object") {
+/** The subschemas a keyword holds: each property's, items' and additionalProperties'. */
+function subschemasOf(key: string, value: unknown, path: string): Array<[unknown, string]> {
+  if (key === "properties" && value != null && typeof value === "object") {
     return Object.entries(value).map(([name, schema]): [unknown, string] => [
       schema,
       `${path}.${name}`,
     ]);
   }
-  return [[value, path]];
+  return key === "items" || key === "additionalProperties" ? [[value, path]] : [];
 }
 
 function firstFound(entries: Array<[unknown, string]>): string | undefined {
   for (const [item, path] of entries) {
-    const found = regexKeywordPath(item, path);
+    const found = unsupportedKeywordPath(item, path);
     if (found != null) return found;
   }
   return undefined;
@@ -875,8 +901,8 @@ function firstFound(entries: Array<[unknown, string]>): string | undefined {
 /**
  * The create field for a task's output_schema. agent_report takes the schema as its input
  * schema, which providers and the host validator must both accept, so one they reject fails
- * the call. A model picks it, and the host runs its regexes on the child's output in the event
- * loop, where a catastrophic one would stall every workspace: regex keywords fail the call too.
+ * the call. A model picks it, so it may use only MODEL_SCHEMA_KEYWORDS: the host checks the
+ * child's result against it in the event loop.
  */
 function taskOutputSchemaField(outputSchema: Record<string, unknown> | null | undefined): {
   taskOutputSchema?: Record<string, unknown>;
@@ -888,10 +914,10 @@ function taskOutputSchemaField(outputSchema: Record<string, unknown> | null | un
       `task: output_schema is not a supported JSON Schema: ${formatJsonSchemaValidationErrors(schemaCheck.errors)}`
     );
   }
-  const regexPath = regexKeywordPath(outputSchema, "$");
-  if (regexPath != null) {
+  const unsupportedPath = unsupportedKeywordPath(outputSchema, "$");
+  if (unsupportedPath != null) {
     throw new Error(
-      `task: output_schema must not use regex keywords (pattern, patternProperties): ${regexPath}`
+      `task: output_schema may use only type, properties, required, additionalProperties, items, enum, const, min/max bounds and annotations: ${unsupportedPath}`
     );
   }
   return { taskOutputSchema: outputSchema };

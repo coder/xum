@@ -468,7 +468,7 @@ const taskToolBaseShape = {
     .record(z.string(), z.unknown())
     .nullish()
     .describe(
-      "JSON Schema (draft-07, object root, no $ref or pattern) of a structured result you need: the child must submit a matching object with agent_report, and its report carries it as structuredOutput. Omit for a prose report."
+      "JSON Schema (draft-07, object root; only type, properties, required, additionalProperties, items, enum, const, min/max bounds) of a structured result you need: the child must submit a matching object with agent_report, and its report carries it as structuredOutput. Omit for a prose report."
     ),
 };
 
