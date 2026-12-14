@@ -849,6 +849,11 @@ interface LiveWorkspaceTurnRegistration {
   handleId: string;
   ownerWorkspaceId: string;
   accepted: boolean;
+  /**
+   * The turn record's createdAt: a sub-agent the target created at or after it is the turn's
+   * work, so its messages continue the turn (TaskService continuesDelegatedTurn).
+   */
+  createdAt: string;
 }
 
 /**
@@ -2280,6 +2285,7 @@ export class WorkspaceTurnManager {
             this.activeWorkspaceTurnHandleByWorkspaceId.set(targetWorkspaceId, {
               handleId,
               ownerWorkspaceId,
+              createdAt: record.createdAt,
               // Reservation only: the sendMessage below may still fail requireIdle or be canceled
               // pre-admission. Peer-send admission must not treat this entry as live until
               // markWorkspaceTurnAccepted flips it.
@@ -2426,6 +2432,7 @@ export class WorkspaceTurnManager {
           handleId,
           ownerWorkspaceId,
           accepted: true,
+          createdAt: record.createdAt,
         });
         if (agentTaskAi != null) {
           // The claim write skipped its own publication (see persistAgentTaskExecutionState).
@@ -4086,6 +4093,7 @@ export class WorkspaceTurnManager {
         handleId: record.handleId,
         ownerWorkspaceId: record.ownerWorkspaceId,
         accepted: true,
+        createdAt: record.createdAt,
       });
       log.debug("Workspace turn revived: child is retrying the same turn", {
         handleId: record.handleId,
@@ -6631,6 +6639,7 @@ export class WorkspaceTurnManager {
       handleId: record.handleId,
       ownerWorkspaceId: record.ownerWorkspaceId,
       accepted: acceptedInThisProcess,
+      createdAt: record.createdAt,
     });
   }
 

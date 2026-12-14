@@ -2664,6 +2664,28 @@ interface PeerSendRoute extends PeerSendRequest {
   readonly refusals: PeerSendRefusals;
 }
 
+/**
+ * Whether a peer send continues the root target's live delegated turn instead of waiting for it
+ * (#4997): the turn's owner does, and so does the turn's own work, a sub-agent the target created
+ * during the turn or one of that sub-agent's sub-agents (decision by Thomas Kosiewski (GitHub
+ * ThomasK33), 2026-12-14, which narrows #5263 for them). Every other sender waits: siblings,
+ * unrelated and tagged senders, and sub-agents the target created before the turn together with
+ * the sub-agents those create.
+ */
+function continuesDelegatedTurn(
+  route: Pick<PeerSendRoute, "senderWorkspaceId" | "targetId" | "relation" | "index">,
+  live: { ownerWorkspaceId: string; createdAt: string }
+): boolean {
+  if (live.ownerWorkspaceId === route.senderWorkspaceId) return true;
+  if (route.relation !== "target_ancestor") return false;
+  // The creation time of the target's child the sender is or descends from: the work started
+  // there, as for a resume's turn selection.
+  const workStartedAtMs = newestOwnerChildCreatedAtMs(route.index, route.targetId, [
+    route.senderWorkspaceId,
+  ]);
+  return workStartedAtMs != null && workStartedAtMs >= Date.parse(live.createdAt);
+}
+
 /** Both endpoints of a peer send with their ancestors, each endpoint first. */
 interface PeerSendChains {
   readonly targetChainIds: string[];
@@ -13186,20 +13208,24 @@ export class TaskService implements AgentTaskIntegration {
     attempt: PeerSendAttempt,
     prepared: PeerSendEnvelope
   ): Promise<PeerSendResult> {
-    const { senderWorkspaceId, targetId, awaitedDelegatedTurn, targetIsAgentTask } = admission;
+    const { targetId, awaitedDelegatedTurn, targetIsAgentTask } = admission;
+    const turnManager = this.getWorkspaceTurnManager();
     const resolvedTurnMuxMetadata =
       awaitedDelegatedTurn == null
-        ? await this.getWorkspaceTurnManager().getActiveWorkspaceTurnMuxMetadataForWorkspace(
-            targetId,
-            { requireAcceptedRegistration: true }
-          )
+        ? await turnManager.getActiveWorkspaceTurnMuxMetadataForWorkspace(targetId, {
+            requireAcceptedRegistration: true,
+          })
         : undefined;
-    // Only its owner continues a root's delegated turn (#4997): a non-owner's message waits for
-    // it, so it never needs the correlation, and must not carry it if the turn settles before
-    // the admission gates look again. Reawakened agent-task children are continued
-    // by any peer.
+    // Only its owner and its own work continue a root's delegated turn (continuesDelegatedTurn):
+    // any other sender's message waits for it, so it never needs the correlation, and must not
+    // carry it if the turn settles before the admission gates look again. Reawakened agent-task
+    // children are continued by any peer.
+    const live = turnManager.getLiveWorkspaceTurnRegistration(targetId);
     const workspaceTurnMuxMetadata =
-      targetIsAgentTask || resolvedTurnMuxMetadata?.ownerWorkspaceId === senderWorkspaceId
+      targetIsAgentTask ||
+      (resolvedTurnMuxMetadata != null &&
+        live?.handleId === resolvedTurnMuxMetadata.taskHandleId &&
+        continuesDelegatedTurn(admission, live))
         ? resolvedTurnMuxMetadata
         : undefined;
     attempt.delegatedTurnCorrelation = workspaceTurnMuxMetadata;
@@ -13757,11 +13783,11 @@ export class TaskService implements AgentTaskIntegration {
   ): PeerSendRefusal | null {
     const { refusals } = route;
     // A retry never joins a delegated turn, not even one its own sender started meanwhile.
-    if (live.ownerWorkspaceId !== route.senderWorkspaceId || route.awaitedDelegatedTurn != null) {
+    if (!continuesDelegatedTurn(route, live) || route.awaitedDelegatedTurn != null) {
       return refusals.awaitDelegatedTurn;
     }
     if (!live.accepted) return refusals.delegatedRootStarting;
-    // Before the correlation lookup, the owner's accepted turn is a continuation candidate.
+    // Before the correlation lookup, an accepted turn the sender continues is a candidate.
     if (attempt.delegatedTurnCorrelation === "unresolved") return null;
     return live.handleId !== attempt.delegatedTurnCorrelation?.taskHandleId ||
       live.ownerWorkspaceId !== attempt.delegatedTurnCorrelation.ownerWorkspaceId

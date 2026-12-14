@@ -288,10 +288,16 @@ describe("WorkspaceTurnManager", () => {
       handleId: "wst_live",
       ownerWorkspaceId: parentId,
       accepted: false,
+      createdAt: expect.any(String),
     });
 
     // Another handle's accepted registration: the pass does not claim the child or replace it.
-    const other = { handleId: "wst_other", ownerWorkspaceId: parentId, accepted: true };
+    const other = {
+      handleId: "wst_other",
+      ownerWorkspaceId: parentId,
+      accepted: true,
+      createdAt: "2026-01-01T00:00:00.000Z",
+    };
     internals.activeWorkspaceTurnHandleByWorkspaceId.set("child", other);
     await taskService.reconcileAgentTaskExecutionIds();
     expect(taskService.getLiveWorkspaceTurnRegistration("child")).toEqual(other);

@@ -2160,6 +2160,7 @@ describe("TaskService", () => {
         handleId: "wst_rewakehandle",
         ownerWorkspaceId: parentWorkspaceId,
         accepted: true,
+        createdAt: expect.any(String),
       });
       expect(
         await createAgentTask(taskService, childTaskId, "Run the cold-reader check")
