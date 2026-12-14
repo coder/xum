@@ -307,9 +307,22 @@ const NOT_ONLY_MARKUP = String.raw`(?![*_~\x60>|.-]+${MARKUP_END})`;
 // An unquoted value is a shell word: quoted runs glued to it on its line are part of it
 // (`ab"<value>"`, `_'<value>'`). Each piece starts with a quote, so the scan stays linear.
 const UNQUOTED_VALUE = String.raw`[^${UNQUOTED_VALUE_END}]+(?:(?:"[^"\r\n]*"|'[^'\r\n]*')[^${UNQUOTED_VALUE_END}]*)*`;
+// A key's quoted value ends at a raw line break (or the backslash before one) when the next line
+// holds a key pair. Read on, it would take that key's name, the key pass would never read that
+// key, and its value would stay readable (#8356): `password="` over `{"password": ", <value>"}`
+// takes `{"password`, and `password='` over `{"output": "password=:'Cookie:\n<value>"}` takes the
+// cookie header's name. A value whose later lines hold no key reads on (`Cookie:
+// a"password="foo\nbar" <value>`). Main's read (MAIN_KEY_VALUE_PATTERN) reads on everywhere, so
+// the guards still refuse what main's read takes. The body checks the next line only at a line
+// break (the `\n` of a `\r\n` is part of the break) and stops only where its end matches, so it
+// never backtracks. It reads a run of plain characters in one step.
+const LINE_BREAK_CHARS = String.raw`\r\n\u2028\u2029`;
+const BREAK_IN_VALUE = String.raw`[${LINE_BREAK_CHARS}](?!\n?[^${LINE_BREAK_CHARS}]*?${KEY_VALUE_PREFIX})`;
+const KEY_QUOTED_VALUE = String.raw`(?<valueQuote>["'])(?:[^\\${LINE_BREAK_CHARS}"']+|(?!\k<valueQuote>)["']|\\[^${LINE_BREAK_CHARS}]|\\$|\\?${BREAK_IN_VALUE})*(?:\k<valueQuote>|$|(?=\\?[${LINE_BREAK_CHARS}]))`;
+const KEY_ESCAPED_QUOTED_VALUE = String.raw`(?<run>\\{1,${ESCAPE_RUN_MAX}})(?<quote>["'])(?:[^\\${LINE_BREAK_CHARS}]+|${BREAK_IN_VALUE}|(?!${ESCAPED_CLOSE})\\+)*(?:${ESCAPED_CLOSE}|$|(?=[${LINE_BREAK_CHARS}]))`;
 const SECRET_KEY_VALUE_PATTERN = new RegExp(
   `(${KEY_VALUE_PREFIX})` +
-    String.raw`(?![=])${NOT_A_MARKER}${NOT_THE_KEYS_CLOSING_QUOTE}${NOT_A_KEY}(?:(?:${QUOTED_VALUE}|${ESCAPED_QUOTED_VALUE})${QUOTE_GLUE}|(?:${AUTH_SCHEME}${NOT_A_KEY})?${NOT_ONLY_MARKUP}${UNQUOTED_VALUE})`,
+    String.raw`(?![=])${NOT_A_MARKER}${NOT_THE_KEYS_CLOSING_QUOTE}${NOT_A_KEY}(?:(?:${KEY_QUOTED_VALUE}|${KEY_ESCAPED_QUOTED_VALUE})${QUOTE_GLUE}|(?:${AUTH_SCHEME}${NOT_A_KEY})?${NOT_ONLY_MARKUP}${UNQUOTED_VALUE})`,
   "gi"
 );
 
