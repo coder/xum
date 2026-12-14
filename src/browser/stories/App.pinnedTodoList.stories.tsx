@@ -146,3 +146,92 @@ export const LongListPhone: AppStory = {
     await assertCurrentTodoVisible(canvasElement);
   },
 };
+
+/**
+ * Open items that record what they wait on (todo_write's waitingOn) show it as a muted line under
+ * the item; a completed item hides it. The play checks both at a 375px phone width, where a long
+ * reason must truncate instead of widening the panel.
+ */
+const WAITING_TODOS: TodoItem[] = [
+  { content: "Fixed the flaky retry test", status: "completed", waitingOn: "CI" },
+  {
+    content: "Babysitting CI until green",
+    status: "in_progress",
+    waitingOn: "the CI run on #8701",
+  },
+  { content: "Merge the stack", status: "pending", waitingOn: "your choice of Option A or B" },
+  {
+    content: "Publish the release notes",
+    status: "pending",
+    waitingOn: "the merge queue, which holds three PRs ahead of this one and runs the full suite",
+  },
+  { content: "Report the result", status: "pending" },
+];
+
+function NarrowPhoneDecorator(Story: ComponentType) {
+  return (
+    <div style={{ width: 375, height: 812, overflow: "hidden" }}>
+      <Story />
+    </div>
+  );
+}
+
+export const WaitingOnPhone: AppStory = {
+  globals: {
+    viewport: { value: "mobile1", isRotated: false },
+  },
+  render: () => (
+    <AppWithMocks
+      setup={() =>
+        setupSimpleChatStory({
+          workspaceId: "ws-pinned-todo-waiting-on",
+          workspaceName: "todo-waiting-on",
+          projectName: "xum",
+          messages: [
+            createUserMessage("msg-1", "Land the retry fix.", {
+              historySequence: 1,
+              timestamp: STABLE_TIMESTAMP - 120_000,
+            }),
+            createAssistantMessage("msg-2", "The fix is in; the rest waits on CI and on you.", {
+              historySequence: 2,
+              timestamp: STABLE_TIMESTAMP - 110_000,
+              toolCalls: [createTodoWriteTool("call-todo-waiting", WAITING_TODOS)],
+            }),
+          ],
+        })
+      }
+    />
+  ),
+  decorators: [NarrowPhoneDecorator],
+  parameters: {
+    ...appMeta.parameters,
+    pixel: PIXEL_DISABLED,
+  },
+  play: async ({ canvasElement }) => {
+    const storyRoot = document.getElementById("storybook-root") ?? canvasElement;
+    await waitForScrollStabilization(storyRoot);
+    await openChatActivityPanel(storyRoot, "PinnedTodoList");
+    blurActiveElement();
+    await waitFor(
+      () => {
+        const panel = document.querySelector<HTMLElement>("[data-activity-panel]");
+        if (panel === null) throw new Error("Pinned TODO panel not found");
+        const reasons = [...panel.querySelectorAll<HTMLElement>("[data-todo-waiting-on]")].map(
+          (row) => row.textContent
+        );
+        const expected = WAITING_TODOS.flatMap((todo) =>
+          todo.status !== "completed" && todo.waitingOn ? [`Waiting on ${todo.waitingOn}`] : []
+        );
+        if (JSON.stringify(reasons) !== JSON.stringify(expected)) {
+          throw new Error(
+            `Expected reasons ${JSON.stringify(expected)}, found ${JSON.stringify(reasons)}`
+          );
+        }
+        if (panel.scrollWidth > panel.clientWidth) {
+          throw new Error("Pinned TODO panel overflows horizontally");
+        }
+      },
+      { timeout: 10_000 }
+    );
+  },
+};

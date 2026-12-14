@@ -2,6 +2,7 @@ import React from "react";
 import { Check, Circle, Loader2 } from "lucide-react";
 import { cn } from "@/common/lib/utils";
 import type { TodoItem } from "@/common/types/tools";
+import { todoItemWaitingOn } from "@/common/utils/todoList";
 
 const statusBgColors: Record<TodoItem["status"], string> = {
   completed: "color-mix(in srgb, var(--color-success), transparent 92%)",
@@ -123,6 +124,9 @@ export const TodoList: React.FC<TodoListProps> = ({ todos, layout = "vertical" }
         const currentCompletedIndex = todo.status === "completed" ? completedIndex++ : undefined;
         const currentPendingIndex = todo.status === "pending" ? pendingIndex++ : undefined;
 
+        // A completed item waits on nothing. The horizontal chips stay one line tall.
+        const waitingOn =
+          todo.status === "completed" || isHorizontal ? null : todoItemWaitingOn(todo);
         const textOpacity = calculateTextOpacity(
           todo.status,
           currentCompletedIndex,
@@ -164,6 +168,15 @@ export const TodoList: React.FC<TodoListProps> = ({ todos, layout = "vertical" }
               >
                 {todo.content}
               </div>
+              {waitingOn && (
+                <div
+                  data-todo-waiting-on
+                  className="text-muted truncate"
+                  style={{ opacity: textOpacity }}
+                >
+                  Waiting on {waitingOn}
+                </div>
+              )}
             </div>
           </div>
         );

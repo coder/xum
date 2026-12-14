@@ -171,6 +171,8 @@ struct QueuedMessage: Equatable, Sendable {
 struct TodoItem: Hashable, Sendable {
     var content: String
     var status: String
+    /// What an open item waits on (todo_write's `waitingOn`), trimmed; nil when it records none.
+    var waitingOn: String? = nil
 }
 
 /// Open `ask_user_question` call: the question card replaces the composer.
@@ -402,7 +404,9 @@ final class ChatStore {
             for t in m.tools.reversed() where t.name == "todo_write" {
                 return (t.input["todos"]?.array ?? []).compactMap {
                     guard let c = $0["content"]?.string else { return nil }
-                    return TodoItem(content: c, status: $0["status"]?.string ?? "pending")
+                    let reason = $0["waitingOn"]?.string?.trimmingCharacters(in: .whitespacesAndNewlines)
+                    return TodoItem(content: c, status: $0["status"]?.string ?? "pending",
+                                    waitingOn: reason?.isEmpty == false ? reason : nil)
                 }
             }
         }

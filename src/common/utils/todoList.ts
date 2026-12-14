@@ -38,7 +38,8 @@ export function renderTodoItemsAsMarkdownList(todos: TodoItem[]): string {
     .map((todo) => {
       const statusMarker =
         todo.status === "completed" ? "[x]" : todo.status === "in_progress" ? "[>]" : "[ ]";
-      return `- ${statusMarker} ${todo.content}`;
+      const waitingOn = todo.status === "completed" ? null : todoItemWaitingOn(todo);
+      return `- ${statusMarker} ${todo.content}${waitingOn ? ` (waiting on ${waitingOn})` : ""}`;
     })
     .join("\n");
 }

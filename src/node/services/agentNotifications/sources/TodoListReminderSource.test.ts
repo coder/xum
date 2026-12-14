@@ -64,6 +64,32 @@ describe("TodoListReminderSource", () => {
     expect(fifteenth[0].content).toContain("15 tool calls");
   });
 
+  test("shows what an open item waits on, and nothing for a completed one", async () => {
+    await setTodosForSessionDir(
+      workspaceId,
+      workspaceSessionDir,
+      [
+        { content: "Fixed the test", status: "completed", waitingOn: "CI" },
+        { content: "Merge the PR", status: "pending", waitingOn: "  the merge queue " },
+        { content: "Report the result", status: "pending", waitingOn: "  " },
+      ],
+      nodeSessionLocks,
+      nodeSessionFiles
+    );
+    const source = new TodoListReminderSource({
+      sessionFiles: nodeSessionFiles,
+      workspaceSessionDir,
+    });
+    for (let i = 0; i < 4; i += 1) {
+      await source.poll({ toolName: "bash", toolSucceeded: true, now: i });
+    }
+
+    const [reminder] = await source.poll({ toolName: "bash", toolSucceeded: true, now: 4 });
+    expect(reminder.content).toContain(
+      "- [x] Fixed the test\n- [ ] Merge the PR (waiting on the merge queue)\n- [ ] Report the result\n"
+    );
+  });
+
   test("resets after successful todo_write", async () => {
     const source = new TodoListReminderSource({
       sessionFiles: nodeSessionFiles,

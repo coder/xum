@@ -260,10 +260,16 @@ private struct TodoRows: View {
         ForEach(Array(todos.enumerated()), id: \.offset) { _, todo in
             HStack(alignment: .top, spacing: 10) {
                 icon(todo.status).frame(width: 16, height: 18)
-                Text(todo.content)
-                    .textStyle(.callout)
-                    .strikethrough(todo.status == "completed")
-                    .foregroundStyle(todo.status == "completed" ? XumColor.contentSecondary : XumColor.contentPrimary)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(todo.content)
+                        .textStyle(.callout)
+                        .strikethrough(todo.status == "completed")
+                        .foregroundStyle(todo.status == "completed" ? XumColor.contentSecondary : XumColor.contentPrimary)
+                    // The reason an open item stays open; a completed item waits on nothing.
+                    if let reason = todo.waitingOn, todo.status != "completed" {
+                        Text("Waiting on \(reason)").textStyle(.meta).foregroundStyle(XumColor.contentSecondary)
+                    }
+                }
             }
             .padding(.vertical, 6)
             .padding(.horizontal, 4)
