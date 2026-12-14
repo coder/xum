@@ -13,13 +13,20 @@
 //   select, and can leave a mutant on an unchanged line unkilled, so the owners of the code around
 //   the deletion are rewritten oracles too.
 // - Changed lines of an owned source: the mutants on those lines, as --diff-base selects them.
+// - Named: ORACLES=<name,...> (--oracles) rewrites those oracles whatever the diff says.
 // - Laws only: an oracle that reads a changed file (imports it, transitively) but judges nothing
 //   in either run runs its laws once, as `make check-oracles` does, without a gap check.
 //
-// A run's oracle files are closed over ownership: every owner of every mutant the run judges is
-// in it, so no verdict loses an owner that would have killed the mutant. A change the static
-// view cannot place (the oracle config, tsconfig, the gap check's recipe or dependencies, a
-// deleted oracle) runs the full check.
+// The selected mutants run as one `--only` check when their ids fit in one argument, else as two
+// checks scoped by source (every line of the rewritten oracles' sources, then --diff-base for the
+// rest). Each check's oracle files are closed over ownership: every owner of every mutant it
+// judges is in it, so no verdict loses an owner that would have killed the mutant. Each check
+// starts 4 workers (CONTEXTS). The plan is computed in a child process, whose analysis memory is
+// gone before the first check starts.
+//
+// A change the static view cannot place (the oracle config, tsconfig, the gap check's recipe or
+// dependencies, a deleted oracle) needs the full check, which takes hours: the script names the
+// reason and exits 3 instead of starting it, unless --oracles names what to check.
 //
 // Usage: node scripts/oracles/affected.mjs --base <rev> --sources <a.ts,b.ts> [--oracles <names>]
 //          [--dry-run] [-- <extra oracle-gaps args>]
@@ -46,6 +53,11 @@ const GAP_CHECK_PACKAGES = [
   "fast-check",
   "typescript-for-tanstack-oracles",
 ];
+// The longest --only argument a run passes: Linux refuses one argument of 128 KiB (131,072 bytes) or more.
+const ONLY_LIMIT = 120_000;
+// Workers per gap check: oracle-gaps' default (cores - 2, up to 16) starts 16 in every workspace
+// at once on a host whose agents share one CPU quota. Last value wins, so ORACLE_GAPS_ARGS can raise it.
+const CONTEXTS = "4";
 const CODE_FILE = /\.(?:[cm]?[jt]sx?)$/;
 
 const log = (line) => console.log(`oracle-affected: ${line}`);
@@ -67,6 +79,7 @@ const base = (file) => path.posix.basename(file);
  *   names through `new URL(..., import.meta.url)`, transitively, itself included.
  * @param {string[]} input.globalReasons Why the full check must run, if it must.
  * @param {string[]} [input.named] Oracle files named on the command line: rewritten.
+ * @param {number} [input.onlyLimit] The longest --only argument (tests force the fallback).
  */
 export function planRuns(input) {
   if (input.globalReasons.length > 0) return { full: input.globalReasons };
@@ -95,20 +108,42 @@ export function planRuns(input) {
       if (!rewritten.has(oracle))
         rewritten.set(oracle, `owns code at a deletion in ${deletion.source}:${deletion.line}`);
 
-  /** @type {{kind: "every-line" | "changed-lines", oracles: string[], sources: string[], mutants: number}[]} */
+  /** @type {{kind: "only" | "every-line" | "changed-lines", oracles: string[], sources: string[], mutants: number, ids?: string[]}[]} */
   const runs = [];
   /** @type {(mutants: {owners: string[]}[]) => string[]} */
   const closeOver = (mutants) => [...new Set(mutants.flatMap((m) => m.owners))].sort();
+  /** @type {(m: {source: string, line: number, endLine: number}) => boolean} */
+  const onLines = (m) => {
+    const lines = input.changedLines.get(m.source);
+    if (!lines) return false;
+    for (let at = m.line; at <= m.endLine; at += 1) if (lines.has(at)) return true;
+    return false;
+  };
   /** @type {(set: Set<string>) => string[]} */
   const inOrder = (set) => input.sources.filter((source) => set.has(source));
 
-  // Run 1: every mutant of the rewritten oracles, in the sources that hold them, with every
-  // owner of every owned mutant in those sources.
+  const allOnChangedLines = input.mutants.filter(onLines);
+  /** @type {(m: {owners: string[]}) => boolean} */
+  const rewrittenOwns = (m) => m.owners.some((o) => rewritten.has(o));
+
+  // One --only run when the ids fit in one argument (Linux caps one at 128 KiB): every mutant
+  // of the rewritten oracles and every owned mutant on a changed line, with their owners.
+  const selected = owned.filter((m) => rewrittenOwns(m) || onLines(m));
+  const idsLength = selected.reduce((sum, m) => sum + m.id.length + 1, 0);
+  if (selected.length > 0 && idsLength <= (input.onlyLimit ?? ONLY_LIMIT))
+    runs.push({
+      kind: "only",
+      oracles: closeOver(selected),
+      sources: inOrder(new Set(selected.map((m) => m.source))),
+      mutants: selected.length,
+      ids: selected.map((m) => m.id),
+    });
+
+  // Otherwise two runs scoped by source. Run 1: every mutant of the sources that hold the
+  // rewritten oracles' mutants, with every owner of every owned mutant in them.
   let fullSources = new Set();
-  if (rewritten.size > 0) {
-    fullSources = new Set(
-      owned.filter((m) => m.owners.some((o) => rewritten.has(o))).map((m) => m.source)
-    );
+  if (runs.length === 0 && rewritten.size > 0) {
+    fullSources = new Set(owned.filter(rewrittenOwns).map((m) => m.source));
     const judged = owned.filter((m) => fullSources.has(m.source));
     if (judged.length > 0)
       runs.push({
@@ -118,19 +153,18 @@ export function planRuns(input) {
         mutants: judged.length,
       });
   }
+  // Run 2: the mutants on changed lines of the other sources (--diff-base).
+  const lineJudged = owned.filter((m) => !fullSources.has(m.source) && onLines(m));
+  if (!runs.some((run) => run.kind === "only") && lineJudged.length > 0)
+    runs.push({
+      kind: "changed-lines",
+      oracles: closeOver(lineJudged),
+      sources: inOrder(new Set(lineJudged.map((m) => m.source))),
+      mutants: lineJudged.length,
+    });
 
-  // Run 2: the mutants on changed lines of the other sources (--diff-base), plus the laws of
-  // oracles that read a changed file and judge nothing in either run.
-  const onChangedLines = input.mutants.filter((m) => {
-    if (fullSources.has(m.source)) return false;
-    const lines = input.changedLines.get(m.source);
-    if (!lines) return false;
-    for (let at = m.line; at <= m.endLine; at += 1) if (lines.has(at)) return true;
-    return false;
-  });
-  const lineJudged = onChangedLines.filter((m) => m.owners.length > 0);
-  const lineOracles = new Set(closeOver(lineJudged));
-  const covered = new Set([...(runs[0]?.oracles ?? []), ...lineOracles]);
+  // Laws only: an oracle that reads a changed file, or was rewritten, but judges in no run.
+  const covered = new Set(runs.flatMap((run) => run.oracles));
   /** @type {Map<string, string>} oracle file -> why its laws must run */
   const lawsOnly = new Map();
   for (const oracle of input.oracles) {
@@ -140,18 +174,10 @@ export function planRuns(input) {
       lawsOnly.set(oracle, `${rewritten.get(oracle)}, and it owns no mutant`);
     else if (read.length > 0) lawsOnly.set(oracle, `reads ${read.sort().join(", ")}`);
   }
-  if (lineOracles.size > 0)
-    runs.push({
-      kind: "changed-lines",
-      oracles: [...lineOracles],
-      sources: inOrder(new Set(lineJudged.map((m) => m.source))),
-      mutants: lineJudged.length,
-    });
-
   return {
     rewritten,
     lawsOnly: [...lawsOnly].sort(([a], [b]) => a.localeCompare(b)),
-    unownedOnChangedLines: onChangedLines.length - lineJudged.length,
+    unownedOnChangedLines: allOnChangedLines.filter((m) => m.owners.length === 0).length,
     changedSources: input.sources.filter((s) => input.changedLines.has(s) && sourceSet.has(s)),
     runs,
   };
@@ -421,14 +447,23 @@ function oracleReads(ts, oracles) {
   return reads;
 }
 
-function parseCli(argv) {
+/**
+ * The planner child's arguments: the caller's, with --plan-json ahead of any `--`, since
+ * everything after `--` goes to oracle-gaps (and a planner that misses it would plan again).
+ */
+export function plannerArgv(argv) {
+  return ["--plan-json", ...argv];
+}
+
+export function parseCli(argv) {
   const split = argv.indexOf("--");
   const own = split < 0 ? argv : argv.slice(0, split);
   const extra = split < 0 ? [] : argv.slice(split + 1);
-  const args = { extra, dryRun: false };
+  const args = { extra, dryRun: false, planJson: false };
   for (let i = 0; i < own.length; i += 1) {
     const key = own[i];
     if (key === "--dry-run") args.dryRun = true;
+    else if (key === "--plan-json") args.planJson = true;
     else if (key === "--base" || key === "--sources" || key === "--oracles")
       args[key.slice(2)] = own[++i];
     else throw new Error(`unknown option ${key}`);
@@ -458,12 +493,12 @@ function gapCheck(args, sources, extra, oracles) {
     sources.join(","),
     "--seed",
     "1",
+    "--contexts",
+    CONTEXTS,
     ...args,
     ...extra,
   ];
-  const env = { ...process.env };
-  if (oracles) env[ORACLE_FILES_ENV] = oracles.join(",");
-  else delete env[ORACLE_FILES_ENV];
+  const env = { ...process.env, [ORACLE_FILES_ENV]: oracles.join(",") };
   const child = spawnSync(path.join(ROOT, "node_modules/.bin/oracle-gaps"), argv, {
     cwd: ROOT,
     env,
@@ -485,6 +520,38 @@ function laws(oracles) {
   return child.status ?? 1;
 }
 
+/** The plan for the diff since `commit`, as plain JSON. Loads oracle-gaps' analysis. */
+async function computePlan(args, commit, sources, oracles, changedFiles) {
+  const reasons = globalReasons(commit, changedFiles);
+  if (reasons.length > 0 && !args.oracles) return { full: reasons };
+  if (changedFiles.length === 0 && !args.oracles)
+    return { rewritten: [], changedSources: [], lawsOnly: [], unownedOnChangedLines: 0, runs: [] };
+  const { ts, mutants, ownersAt } = await ownership(sources, oracles);
+  const { changedLines, deletionLines } = sourceChanges(commit, sources, changedFiles);
+  const plan = planRuns({
+    sources,
+    oracles,
+    mutants,
+    changedFiles,
+    changedLines,
+    deletions: deletionLines.map(({ source, line, text }) => ({
+      source,
+      line,
+      // The code on both sides of the deletion.
+      owners: [
+        ...new Set([
+          ...ownersAt(source, positionOfLine(text, line)),
+          ...ownersAt(source, positionOfLine(text, line + 1)),
+        ]),
+      ].sort(),
+    })),
+    reads: oracleReads(ts, oracles),
+    globalReasons: [],
+    named: resolveNamed(args.oracles ? args.oracles.split(",").filter(Boolean) : [], oracles),
+  });
+  return "full" in plan ? plan : { ...plan, rewritten: [...plan.rewritten], overridden: reasons };
+}
+
 async function main() {
   const args = parseCli(process.argv.slice(2));
   const commit = git(["rev-parse", "--verify", `${args.base}^{commit}`]).trim();
@@ -495,50 +562,38 @@ async function main() {
     .map((f) => `${ORACLE_DIR}/${f}`)
     .sort();
   const changedFiles = changedFilesSince(commit);
-  log(`base ${commit.slice(0, 12)} (${args.base}), ${changedFiles.length} changed files`);
-
-  const reasons = globalReasons(commit, changedFiles);
-  let plan;
-  if (reasons.length > 0) plan = { full: reasons };
-  else if (changedFiles.length === 0 && !args.oracles)
-    plan = {
-      rewritten: new Map(),
-      changedSources: [],
-      lawsOnly: [],
-      unownedOnChangedLines: 0,
-      runs: [],
-    };
-  else {
-    const { ts, mutants, ownersAt } = await ownership(sources, oracles);
-    const { changedLines, deletionLines } = sourceChanges(commit, sources, changedFiles);
-    plan = planRuns({
-      sources,
-      oracles,
-      mutants,
-      changedFiles,
-      changedLines,
-      deletions: deletionLines.map(({ source, line, text }) => ({
-        source,
-        line,
-        // The code on both sides of the deletion.
-        owners: [
-          ...new Set([
-            ...ownersAt(source, positionOfLine(text, line)),
-            ...ownersAt(source, positionOfLine(text, line + 1)),
-          ]),
-        ].sort(),
-      })),
-      reads: oracleReads(ts, oracles),
-      globalReasons: [],
-      named: resolveNamed(args.oracles ? args.oracles.split(",").filter(Boolean) : [], oracles),
-    });
+  if (args.planJson) {
+    process.stdout.write(
+      JSON.stringify(await computePlan(args, commit, sources, oracles, changedFiles))
+    );
+    return 0;
   }
+  log(`base ${commit.slice(0, 12)} (${args.base}), ${changedFiles.length} changed files`);
+  // The analysis keeps its TypeScript program and instrumented sources (about 600 MB for every
+  // oracle) for the life of its process, so a child plans and exits before any gap check starts.
+  const planner = spawnSync(
+    process.execPath,
+    [fileURLToPath(import.meta.url), ...plannerArgv(process.argv.slice(2))],
+    {
+      cwd: ROOT,
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "inherit"],
+      maxBuffer: 64 * 1024 * 1024,
+    }
+  );
+  if (planner.status !== 0) return planner.status ?? 2;
+  const plan = JSON.parse(planner.stdout);
 
   if (plan.full) {
-    for (const reason of plan.full) log(`full check: ${reason}`);
-    if (args.dryRun) return 0;
-    return gapCheck([], sources, args.extra, undefined);
+    // A full check takes hours, so it never starts on its own.
+    for (const reason of plan.full) log(`full check needed: ${reason}`);
+    log(
+      "no scoped check can judge this change; run make test-oracles (hours) or name oracles with ORACLES=<name,...>"
+    );
+    return 3;
   }
+  for (const reason of plan.overridden ?? [])
+    log(`full check skipped for the named oracles: ${reason}`);
   for (const [oracle, why] of plan.rewritten) log(`rewritten ${base(oracle)}: ${why}`);
   for (const source of plan.changedSources) log(`changed lines in ${source}`);
   for (const [oracle, why] of plan.lawsOnly) log(`laws only ${base(oracle)}: ${why}`);
@@ -561,8 +616,13 @@ async function main() {
   if (args.dryRun) return 0;
   let status = 0;
   for (const run of plan.runs) {
-    const extra = run.kind === "changed-lines" ? ["--diff-base", commit] : [];
-    status = Math.max(status, gapCheck(extra, run.sources, args.extra, run.oracles));
+    const scope =
+      run.kind === "only"
+        ? ["--only", run.ids.join(",")]
+        : run.kind === "changed-lines"
+          ? ["--diff-base", commit]
+          : [];
+    status = Math.max(status, gapCheck(scope, run.sources, args.extra, run.oracles));
   }
   if (plan.lawsOnly.length > 0) status = Math.max(status, laws(plan.lawsOnly.map(([o]) => o)));
   return status;

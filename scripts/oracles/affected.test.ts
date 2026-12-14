@@ -2,7 +2,14 @@
 import { expect, test } from "bun:test";
 import { createRequire } from "node:module";
 import * as path from "node:path";
-import { makefileOracleParts, parseHunks, planRuns, runtimeImports } from "./affected.mjs";
+import {
+  makefileOracleParts,
+  parseCli,
+  parseHunks,
+  plannerArgv,
+  planRuns,
+  runtimeImports,
+} from "./affected.mjs";
 
 const A = "tests/oracles/a.oracle.ts";
 const B = "tests/oracles/b.oracle.ts";
@@ -50,6 +57,7 @@ function plan(change: {
   reads?: [string, string[]][];
   globalReasons?: string[];
   named?: string[];
+  onlyLimit?: number;
 }) {
   return planRuns({
     sources: [X, Y, Z],
@@ -61,6 +69,8 @@ function plan(change: {
     reads: new Map((change.reads ?? []).map(([o, files]) => [o, new Set([o, ...files])])),
     globalReasons: change.globalReasons ?? [],
     named: change.named,
+    // Most cases check the source-scoped fallback; the --only cases raise the limit.
+    onlyLimit: change.onlyLimit ?? 0,
   });
 }
 
@@ -144,6 +154,32 @@ test("a deletion-only hunk rewrites the owners of the code around it", () => {
   expect(result.runs).toEqual([{ kind: "every-line", oracles: [C], sources: [Z], mutants: 1 }]);
 });
 
+test("with room for --only, one run judges exactly the rewritten oracle's mutants and the changed lines", () => {
+  // A owns x.ts:10, x.ts:11 and (with B) y.ts:20; z.ts:50 is on a changed line. B's own y.ts:30
+  // cannot change verdict: no rewritten oracle owns it and its line did not change.
+  const result = scoped(
+    plan({ changedFiles: [A, Z], changedLines: [[Z, [50]]], onlyLimit: 10_000 })
+  );
+  expect(result.runs).toEqual([
+    {
+      kind: "only",
+      oracles: [A, B, C],
+      sources: [X, Y, Z],
+      mutants: 4,
+      ids: [`${X}:L10`, `${X}:L11`, `${Y}:L20`, `${Z}:L50`],
+    },
+  ]);
+});
+
+test("ids longer than one argument fall back to runs scoped by source", () => {
+  const ids = [`${X}:L10`, `${X}:L11`, `${Y}:L20`].join(",");
+  // The limit counts each id and its comma; one byte short of the three ids forces the fallback.
+  const fits = scoped(plan({ changedFiles: [A], onlyLimit: ids.length + 1 }));
+  const over = scoped(plan({ changedFiles: [A], onlyLimit: ids.length }));
+  expect(fits.runs.map((run) => run.kind)).toEqual(["only"]);
+  expect(over.runs.map((run) => run.kind)).toEqual(["every-line"]);
+});
+
 test("a rewritten oracle that owns no mutant still runs its laws", () => {
   const D = "tests/oracles/d.oracle.ts";
   const result = scoped(
@@ -222,4 +258,11 @@ test("runtime imports leave out type-only imports and re-exports", () => {
     "./dynamic",
     "./required",
   ]);
+});
+
+test("the planner child plans instead of spawning another planner, and oracle-gaps keeps its arguments", () => {
+  const caller = ["--base", "HEAD", "--sources", X, "--", "--contexts", "8"];
+  const child = parseCli(plannerArgv(caller)) as { planJson: boolean; extra: string[] };
+  expect(child.planJson).toBe(true);
+  expect(child.extra).toEqual(["--contexts", "8"]);
 });

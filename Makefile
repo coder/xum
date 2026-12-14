@@ -692,8 +692,9 @@ test-oracles: node_modules/.installed src/version.ts ## Run the oracles and thei
 # The gap checks a change needs, from the diff since ORACLE_BASE (scripts/oracles/affected.mjs):
 # every mutant of each oracle whose file or test-side input changed, the mutants on changed lines
 # of owned sources, and the laws of oracles that read a changed file, each with only the oracles
-# that own what it judges. It runs the full check when the change moves every run (the oracle
-# config, tsconfig, this recipe's dependencies). ORACLES=<name,...> adds oracles by name;
+# that own what it judges, 4 workers each. A change that moves every run (the oracle config,
+# tsconfig, the gap check's recipe or packages) exits 3 with the reason instead of starting the
+# full check, which takes hours. ORACLES=<name,...> adds oracles by name;
 # ORACLE_AFFECTED_ARGS=--dry-run prints the plan without running it.
 ORACLE_BASE ?= $(shell git merge-base origin/main HEAD)
 test-oracles-affected: node_modules/.installed src/version.ts ## Run the gap checks the diff since ORACLE_BASE needs [ORACLES=<name,...>, ORACLE_AFFECTED_ARGS=--dry-run]
