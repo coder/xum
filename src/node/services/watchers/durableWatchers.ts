@@ -1,4 +1,5 @@
 import { isWorkspaceArchived } from "@/common/utils/archive";
+import type { WatcherListItem } from "@/common/orpc/schemas/api";
 import type { MuxMessageMetadata } from "@/common/types/message";
 import { checkProcessGroup } from "@/node/utils/processGroup";
 import type {
@@ -164,6 +165,7 @@ export class DurableWatchers {
   /** Per workspace, how often track() ran: a pass that raced an arm must not drop the workspace. */
   private readonly arms = new Map<string, number>();
   private readonly pendingWakes = new Map<string, PendingWake[]>();
+  private readonly listeners = new Set<(workspaceId: string) => void>();
   private cancelTick: (() => void) | undefined;
   /** Per workspace, the timer of its earliest due run: it starts on time, the tick is a backstop. */
   private readonly dueTimers = new Map<string, { at: number; cancel: () => void }>();
@@ -229,7 +231,7 @@ export class DurableWatchers {
     return { latest: [...byName.values()], stale };
   }
 
-  async list(workspaceId: string) {
+  async list(workspaceId: string): Promise<WatcherListItem[]> {
     const { latest } = await this.latest(workspaceId);
     const watchers = latest.filter(
       ({ durable }) =>
@@ -242,9 +244,15 @@ export class DurableWatchers {
       createdAt: record.createdAt,
       running: this.run(record)?.status === "running",
       stopping: record.durable.stopping ?? record.durable.ended?.maxEvents,
-      ...(record.durable.expiresAt != null ? { expiresAt: record.durable.expiresAt } : {}),
-      ...(record.durable.nextRunAt != null ? { nextRunAt: record.durable.nextRunAt } : {}),
+      failures: record.durable.failures,
+      nextRunAt: record.durable.nextRunAt,
+      expiresAt: record.durable.expiresAt,
     }));
+  }
+
+  onChange(listener: (workspaceId: string) => void): () => void {
+    this.listeners.add(listener);
+    return () => this.listeners.delete(listener);
   }
 
   async stop(workspaceId: string, name: string): Promise<boolean> {
@@ -254,7 +262,9 @@ export class DurableWatchers {
     }
     return this.locks.withLock(workspaceId, async () => {
       const records = (await this.records(workspaceId)).filter((row) => row.durable.name === name);
-      if (!(await this.end(workspaceId, name, records))) {
+      const stopped = await this.end(workspaceId, name, records);
+      for (const listener of this.listeners) listener(workspaceId);
+      if (!stopped) {
         throw new Error(
           `Cannot confirm that watcher "${name}" stopped. Cleanup is pending; retry Stop.`
         );
@@ -315,6 +325,7 @@ export class DurableWatchers {
       this.pokes.delete(workspaceId);
       if (!this.disposed) await this.pass(workspaceId);
     });
+    for (const listener of this.listeners) listener(workspaceId);
   }
 
   private async pass(workspaceId: string): Promise<void> {
