@@ -12547,48 +12547,34 @@ export class TaskService implements AgentTaskIntegration {
   }
 
   /**
-   * An agent message to the sender's own sub-agent: the envelope, size cap and throttles every
-   * agent message gets, delivered through the creator's lifecycle path, which amends a queued
-   * sub-agent's brief, reawakens an inactive one, or holds a running one's report until the
-   * message is delivered. It runs under the target's delivery lock, as every agent message to
-   * that target does, so concurrent sends see each other's rate slot and duplicate entry.
+   * An agent message to the sender's own sub-agent: the envelope and size cap every agent message
+   * gets, delivered through the creator's lifecycle path, which amends a queued sub-agent's brief,
+   * reawakens an inactive one, or holds a running one's report until the message is delivered.
+   * The peer throttles (rate limits, duplicate suppression, queue cap) do not apply: they bound
+   * loops between agents that do not own each other, and a creator that corrects or nudges its
+   * own sub-agent often must not be refused, nor locked out by the budget peers spent on it.
    */
   private sendAgentMessageToDescendant(
     spec: Extract<TreeMessageSpec, { relation: "descendant" }>,
     message: string
   ): Promise<Result<SendAgentTaskMessageResult, SendAgentTreeMessageError>> {
     const { senderWorkspaceId, targetId } = spec;
-    return this.agentPeerMessageBroker.withDeliveryLock(targetId, async () => {
-      const throttle = this.agentPeerMessageBroker.checkPeerAdmission(
-        senderWorkspaceId,
-        targetId,
-        message
-      );
-      if (throttle != null) return Err(throttle);
-      // Charged before dispatch, as for peer sends: a delivery can persist its rows and still
-      // report failure, and charging only successes would let a loop retry at full speed.
-      this.agentPeerMessageBroker.recordPeerAttempt(senderWorkspaceId, targetId);
-      const prepared = this.prepareAgentMessageEnvelope({
-        senderWorkspaceId,
-        senderEntry: findWorkspaceEntry(this.config.loadConfigOrDefault(), senderWorkspaceId),
-        relation: "target_descendant",
-        message,
-      });
-      const result = await this.dispatchTrustedDescendantMessage(
-        senderWorkspaceId,
-        targetId,
-        prepared.trigger,
-        this.resolveRecipientDispatchMode(targetId, spec.queueDispatchMode),
-        {
-          preTurnMessages: [agentMessagePayloadRow(prepared)],
-          agentMessage: { text: message, trigger: prepared.peerTriggerMeta },
-        }
-      );
-      if (result.success) {
-        this.agentPeerMessageBroker.recordPeerDelivery(senderWorkspaceId, targetId, message);
-      }
-      return result;
+    const prepared = this.prepareAgentMessageEnvelope({
+      senderWorkspaceId,
+      senderEntry: findWorkspaceEntry(this.config.loadConfigOrDefault(), senderWorkspaceId),
+      relation: "target_descendant",
+      message,
     });
+    return this.dispatchTrustedDescendantMessage(
+      senderWorkspaceId,
+      targetId,
+      prepared.trigger,
+      this.resolveRecipientDispatchMode(targetId, spec.queueDispatchMode),
+      {
+        preTurnMessages: [agentMessagePayloadRow(prepared)],
+        agentMessage: { text: message, trigger: prepared.peerTriggerMeta },
+      }
+    );
   }
 
   /**
@@ -12596,10 +12582,7 @@ export class TaskService implements AgentTaskIntegration {
    * later send to the target sees the earlier one's rate slot, duplicate entry and queue position.
    */
   private withPeerAdmissionLock<T>(targetId: string, fn: () => Promise<T>): Promise<T> {
-    // The broker's delivery lock first: a creator's send to its sub-agent holds it too.
-    return this.agentPeerMessageBroker.withDeliveryLock(targetId, () =>
-      this.workspaceEventLocks.withLock(targetId, fn)
-    );
+    return this.workspaceEventLocks.withLock(targetId, fn);
   }
 
   private sendTreeMessage(

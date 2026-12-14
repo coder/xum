@@ -11,7 +11,6 @@ import {
   PEER_MESSAGE_TARGET_RATE_LIMIT_MAX,
 } from "@/constants/agentMessaging";
 import { TASK_FAMILY_MESSAGE_MAX_TITLE_CHARS } from "@/constants/taskMessages";
-import { MutexMap } from "@/node/utils/concurrency/mutexMap";
 import { createFamilyMessageId } from "@/node/services/utils/messageIds";
 
 interface AgentPeerMessageBrokerHost {
@@ -73,8 +72,6 @@ export function parseFamilyMessageSender(
 }
 
 export class AgentPeerMessageBroker {
-  // Serialize multi-step delivery per target so concurrent senders cannot interleave admission.
-  private readonly deliveryLocks = new MutexMap<string>();
   private readonly peerMessageSendTimesByPair = new Map<string, number[]>();
   private readonly peerMessageSendTimesByTarget = new Map<string, number[]>();
   private readonly peerMessageDedupeTimes = new Map<string, number>();
@@ -83,16 +80,6 @@ export class AgentPeerMessageBroker {
     private readonly host: AgentPeerMessageBrokerHost,
     private readonly now: () => number = Date.now
   ) {}
-
-  /**
-   * One agent message's admission through dispatch to `targetId`, so a later send to it sees the
-   * earlier one's rate slot, duplicate entry and queue position. A peer send takes the target's
-   * event lock inside it; a creator's send to its sub-agent holds it around a dispatch that takes
-   * that event lock itself, so the two routes share one order without nesting the event lock.
-   */
-  withDeliveryLock<T>(targetId: string, fn: () => Promise<T>): Promise<T> {
-    return this.deliveryLocks.withLock(targetId, fn);
-  }
 
   checkPeerAdmission(
     senderWorkspaceId: string,
