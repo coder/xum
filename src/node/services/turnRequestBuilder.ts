@@ -1095,6 +1095,14 @@ function expectedCommonXumTools(
   return commonXumToolsOf(applyToolPolicyToNames(registered, activeToolPolicy));
 }
 
+/**
+ * The output schema agent_report takes, if any. A pre-upgrade workflow task whose schema strict
+ * validation now rejects gets none: its final report needs no structured output.
+ */
+function agentReportOutputSchema(metadata: WorkspaceMetadata, legacyInvalid: boolean): unknown {
+  return legacyInvalid ? undefined : metadata.workflowTask?.outputSchema;
+}
+
 /** Whether a registered status_update survives the active tool policy (see above). */
 function statusUpdateUsable(
   registered: boolean,
@@ -3464,11 +3472,10 @@ export class TurnRequestBuilder {
         Boolean(metadata.parentWorkspaceId) &&
         metadata.workflowTask == null &&
         isRlmModeEnabled(isExperimentEnabled),
-      // A pre-upgrade workflow task whose schema strict validation now rejects gets no
-      // agent_report: its final report needs no structured output.
-      workflowAgentOutputSchema: allowLegacyInvalidWorkflowAgentOutputSchema
-        ? undefined
-        : metadata.workflowTask?.outputSchema,
+      workflowAgentOutputSchema: agentReportOutputSchema(
+        metadata,
+        allowLegacyInvalidWorkflowAgentOutputSchema
+      ),
       recordFileState,
       recordProposedPlan,
       onConfigChanged: () => this.dependencies.providerService.notifyConfigChanged(),
