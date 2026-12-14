@@ -13,17 +13,12 @@ import { createMuxMessage } from "@/common/types/message";
 import { Err } from "@/common/types/result";
 import { Config } from "@/node/config";
 import { ExtensionMetadataService } from "@/node/services/ExtensionMetadataService";
-import { acquireProcessFileLock } from "@/node/utils/concurrency/fileLock";
 import { workspaceFileLocks } from "@/node/utils/concurrency/workspaceFileLocks";
 import { DurableEventJournal } from "@/node/utils/journal/durableEventJournal";
 import { markRemotePlanMigratedForDeletion } from "@/node/utils/runtime/planLocation";
 import type { AgentSessionAIService } from "../agentSession";
 import { createAgentSessionHarness } from "../agentSession.testHarness";
 import { recordArtifactPublish } from "../artifactRecordStore";
-import {
-  awaitPendingBranchSummary,
-  startAbandonedBranchSummaryInBackground,
-} from "../branchSummary";
 import { InitStateManager } from "../initStateManager";
 import { nodeSessionLocks } from "./nodeSessionLocks";
 import { addPinnedPath } from "../pinnedArtifactFiles";
@@ -207,54 +202,6 @@ export async function oneRemoval(names: LockNames): Promise<void> {
       attemptId: "record-attempt",
     });
   });
-}
-
-/**
- * One fork (branchSummary.test.ts): the writer takes the pending marker, and
- * a send of another backend waits on it while it exists.
- */
-export async function oneFork(
-  names: LockNames,
-  /** Resolves at the next lock call on lockPath after this call. */
-  nextLockCall: (lockPath: string) => Promise<void>
-): Promise<void> {
-  const { historyService, config, cleanup } = await createTestHistoryService();
-  names.root(config.rootDir, "fork");
-  try {
-    const workspaceId = "ws-record-fork";
-    names.id(workspaceId);
-    names.id("ws-record-fork-foreign");
-    const sessionDir = path.join(config.sessionsDir, workspaceId);
-    await fs.mkdir(sessionDir, { recursive: true });
-    await startAbandonedBranchSummaryInBackground({
-      historyService,
-      aiService: {
-        createModelWithPinnedOptions: () => Promise.reject(new Error("not reached: RLM is off")),
-        getWorkspaceMetadata: () => Promise.resolve(Err("no metadata in this scenario")),
-      },
-      workspaceId,
-      marker: { sessionDir, locks: historyService.locks },
-      abandonedMessages: [],
-      guardTailMessageId: "none",
-    });
-    await awaitPendingBranchSummary(workspaceId);
-    // The scenario holds the marker as the foreign writer, so the wait path runs.
-    const marker = await acquireProcessFileLock({
-      lockPath: path.join(sessionDir, "branch-summary.lock"),
-      timeoutMs: 1_000,
-      label: "scenario branch summary marker",
-    });
-    const waitCall = nextLockCall(path.join(sessionDir, "branch-summary.lock"));
-    const waiting = awaitPendingBranchSummary("ws-record-fork-foreign", {
-      sessionDir,
-      locks: historyService.locks,
-    });
-    await waitCall;
-    await marker[Symbol.asyncDispose]();
-    await waiting;
-  } finally {
-    await cleanup();
-  }
 }
 
 /**

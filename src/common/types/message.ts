@@ -727,15 +727,6 @@ export type MuxMessageMetadata = MuxMessageMetadataBase &
          * - auto-compaction: threshold-triggered compaction (on-send / mid-stream)
          */
         source?: "idle-compaction" | "auto-compaction";
-        /**
-         * RLM keep-recent floor (rlm-mode experiment): history rows at or after
-         * this historySequence are excluded from the summarization request and
-         * preserved verbatim (re-appended after the boundary) instead of being
-         * summarized. Stamped at request-persist time so live assembly,
-         * compaction completion, and replay all derive the same tail from
-         * durable rows. Absent when RLM is off — behavior is then unchanged.
-         */
-        keepRecentTail?: { startHistorySequence: number };
         /** Transient status to display in sidebar during this operation */
         displayStatus?: DisplayStatus;
       }
@@ -797,14 +788,6 @@ export type MuxMessageMetadata = MuxMessageMetadataBase &
          * old any-goal semantics.
          */
         goalId?: string;
-      }
-    | {
-        // Durable, provider-visible summary of an abandoned history branch
-        // (rlm-mode experiment): appended after a fork-from-message or an
-        // edit-resend truncation so the new branch retains context from the
-        // discarded tail. The labeled summary stays in the message text for
-        // the model; this marker identifies the row for UI/tests.
-        type: "branch-summary";
       }
     | {
         // Payload row of the removed task_message_parent/task_message_sibling
@@ -1337,8 +1320,8 @@ export interface MuxMetadata {
   acpPromptId?: string;
 
   /**
-   * RLM keep-recent floor: marks a sanitized copy of a pre-compaction message
-   * re-appended after its compaction boundary so the model keeps the recent
+   * Marks a sanitized copy of a pre-compaction message re-appended after its
+   * compaction boundary (continuous compaction) so the model keeps the recent
    * tail verbatim. Copies are synthetic (UI-hidden — the originals remain
    * visible above the boundary) and carry no usage/cost metadata so session
    * usage rebuilds never double-count them.

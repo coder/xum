@@ -271,25 +271,6 @@ describe("PortableDesktopExperimentWarning", () => {
     expect(openSetting).toHaveBeenCalledWith("lan-bind");
   });
 
-  test("shows RLM Mode nested under Programmatic Tool Calling only when PTC is enabled", () => {
-    experimentEnabled = false;
-    experimentValues = {
-      [EXPERIMENT_IDS.PROGRAMMATIC_TOOL_CALLING]: false,
-    };
-
-    const view = render(<ExperimentsSection />, { wrapper: ApiWrapper });
-
-    // Hidden from the flat list and no nested panel while the parent is off.
-    expect(view.queryByLabelText("Toggle RLM Mode")).toBeNull();
-
-    experimentValues = {
-      [EXPERIMENT_IDS.PROGRAMMATIC_TOOL_CALLING]: true,
-    };
-    view.rerender(<ExperimentsSection />);
-
-    expect(view.getByLabelText("Toggle RLM Mode")).toBeTruthy();
-  });
-
   test("shows Agent interface view nested under Artifacts only when Artifacts is enabled", () => {
     experimentEnabled = false;
     experimentValues = { [EXPERIMENT_IDS.ARTIFACTS]: false };

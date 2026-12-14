@@ -5252,11 +5252,11 @@ export class HistoryService {
 
   /**
    * Atomically persist a compaction boundary together with its preserved
-   * keep-recent tail copies (RLM keep-recent floor) in ONE file commit.
+   * preserved tail copies (continuous compaction) in ONE file commit.
    *
    * Why one commit: the boundary write seals the previous epoch — request
-   * assembly starts at the new boundary and the summarizer already excluded
-   * the stamped tail rows from the summary. If the boundary became durable
+   * assembly starts at the new boundary and the summary already folded away
+   * the rows before the tail. If the boundary became durable
    * while the copies were appended row-by-row, a crash or failure between
    * the two would leave the tail suffix permanently absent from provider
    * context with no recovery marker. A single writeFileAtomic (temp+rename,

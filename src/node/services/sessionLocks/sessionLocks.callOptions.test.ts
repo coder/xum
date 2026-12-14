@@ -37,7 +37,6 @@ import {
   type LockNames,
   oneArtifactAndRun,
   oneChildReport,
-  oneFork,
   oneInitAndPlan,
   oneRefusal,
   oneRemoval,
@@ -346,7 +345,6 @@ test("moved lock calls keep their options", async () => {
       // One target lock per memory target: keep the kind once.
       .filter((kind, index, kinds) => kind !== kinds[index - 1]);
     expect(removalLocks).toEqual(["target", "history"]);
-    await oneFork(record.names, record.nextLockCall); // the branch summary marker and its wait
     await oneUsageAndGoal(record.names); // usage (with the headless target lock), timing and goal files
     await oneChildReport(record.names); // the subagent artifact indexes, the turn publication lock
     await oneInitAndPlan(record.names); // the init record lock seen by two backends, plan migration

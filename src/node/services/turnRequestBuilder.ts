@@ -1992,7 +1992,6 @@ export class TurnRequestBuilder {
     const isExperimentEnabled = (id: ExperimentId) => enabledExperiments.has(id);
     const experiments = {
       programmaticToolCalling: isExperimentEnabled(EXPERIMENT_IDS.PROGRAMMATIC_TOOL_CALLING),
-      rlm: isExperimentEnabled(EXPERIMENT_IDS.RLM),
       tokenBudget: isTokenBudgetActive(isExperimentEnabled),
       continuousCompaction: isExperimentEnabled(EXPERIMENT_IDS.CONTINUOUS_COMPACTION),
     };
@@ -2646,8 +2645,7 @@ export class TurnRequestBuilder {
     const tokenBudgetEnabled =
       !isCompactionRequest &&
       sessionHistoryEnabled &&
-      !experiments.continuousCompaction &&
-      !isRlmModeEnabled(isExperimentEnabled);
+      !experiments.continuousCompaction;
     const legacyModeForMetadata = getLegacyModeForAgentMetadata(
       effectiveAgentId,
       effectiveMode,
@@ -3680,11 +3678,9 @@ export class TurnRequestBuilder {
           switchableAgentToolPolicies: switchableAgents?.map((agent) => agent.toolPolicy),
           callerToolPolicy: toolPolicy,
           activeAgentId: effectiveAgentId,
-          // Side chats expose granted reads directly, not an executable PTC/RLM bridge, and
+          // Side chats expose granted reads directly, not an executable PTC bridge, and
           // bash-only reaches its tools through `xum tool`.
-          experiments: ptcEnabled
-            ? experiments
-            : { ...experiments, programmaticToolCalling: false, rlm: false },
+          experiments: ptcEnabled ? experiments : { ...experiments, programmaticToolCalling: false },
           emitNestedToolEvent: emitNestedPtcToolEvent,
           sandbox: {
             workspaceId,

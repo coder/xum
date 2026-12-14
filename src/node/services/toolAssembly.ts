@@ -107,18 +107,12 @@ export interface ApplyToolPolicyAndExperimentsOptions {
   experiments?: {
     tokenBudget?: boolean;
     programmaticToolCalling?: boolean;
-    /**
-     * RLM mode: graduate code_execution onto the persistent per-workspace
-     * kernel mount (shared `vars`, snapshot/restore). Gated on the PTC parent
-     * by construction — this flag is only read inside the PTC branch below.
-     */
-    rlm?: boolean;
   };
   /** Callback to forward nested PTC tool events to the stream. */
   emitNestedToolEvent: (event: PTCEventWithParent) => void;
   /**
    * Sandbox host context for code_execution. When set AND persistent mounts
-   * are enabled (RLM mode experiment or MUX_SANDBOX_PERSISTENT_MOUNTS=1),
+   * are enabled (MUX_SANDBOX_PERSISTENT_MOUNTS=1),
    * code_execution reuses a per-workspace persistent mount (shared `vars`,
    * snapshot/restore) instead of an ephemeral per-call runtime.
    * kernelFileLoader backs mux.load (r12 bulk ingestion) — built by the
@@ -336,9 +330,6 @@ export async function applyToolPolicyAndExperiments(
 
   // Handle PTC experiment — replace bridgeable tools with code_execution.
   let toolsForModel = policyFilteredTools;
-  // RLM rides the PTC parent flag: this flag is only read inside the PTC
-  // branch below, so RLM alone (PTC off) is inert by construction.
-  const rlmActive = experiments?.rlm === true;
   // Policy decides whether PTC runs (see policyAllowsPtc): a policy that
   // disables every tool (e.g. auto-compaction's `.*` disable rule, inherited
   // alongside the original send's experiment flags) or denies the
@@ -407,10 +398,9 @@ export async function applyToolPolicyAndExperiments(
       // The lease runner (withPersistentMount) holds the scope lock from
       // acquisition through execution.
       const bridgeKey = toolBridge.getBridgeableToolNames().sort().join(",");
-      // RLM mode is the user-facing opt-in; the env var stays as a dev/test
-      // override so persistent mounts can be dogfooded without the experiment.
+      // Persistent mounts are a dev/test override (env var).
       const withMount =
-        sandbox && (experiments?.rlm === true || persistentSandboxMountsEnabled())
+        sandbox && persistentSandboxMountsEnabled()
           ? (fn: (mount: SandboxMount) => Promise<PTCExecutionResult>) =>
               sandboxHostService.withPersistentMount(
                 {
@@ -430,14 +420,7 @@ export async function applyToolPolicyAndExperiments(
         toolBridge,
         emitNestedToolEvent,
         withMount,
-        // Kernel-first description preamble rides RLM; PTC alone (or the
-        // env-var mount override) keeps the non-kernel exclusive descriptions.
-        // createCodeExecutionTool additionally requires a live persistent
-        // mount before honoring it.
-        {
-          kernelFirst: rlmActive,
-          loadFile: kernelFileLoaderAllowedBy(effectiveToolPolicy, sandbox?.kernelFileLoader),
-        }
+        { loadFile: kernelFileLoaderAllowedBy(effectiveToolPolicy, sandbox?.kernelFileLoader) }
       );
 
       // code_execution is the only way to use bridged tools, so it exists
@@ -458,8 +441,7 @@ export async function applyToolPolicyAndExperiments(
       // PTC fails CLOSED (r49): the experiment is exclusive-only, so silently
       // degrading to the complete flat toolset would change user-visible
       // semantics while the run is still recorded as PTC (corrupting
-      // experiment results) — and for RLM would additionally drop the
-      // persistent kernel's nested-result context isolation. Surfacing the
+      // experiment results). Surfacing the
       // failure lets the send fail visibly and the user retry once the cause
       // (e.g. QuickJS WASM load) clears.
       throw new Error(

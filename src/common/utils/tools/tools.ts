@@ -371,8 +371,6 @@ export interface ToolConfiguration {
   /** Experiments inherited from parent (for subagent spawning) */
   experiments?: {
     programmaticToolCalling?: boolean;
-    /** RLM mode: inherited to subagent spawns so children are stamped at spawn time. */
-    rlm?: boolean;
     tokenBudget?: boolean;
     /** Continuous compaction takes precedence over token-budget rollover (new_context). */
     continuousCompaction?: boolean;
@@ -1104,7 +1102,7 @@ function isSessionHistoryEnabled(config: ToolConfiguration): boolean {
 }
 
 /**
- * Continuous compaction and PTC+RLM take precedence over token-budget rollover
+ * Continuous compaction takes precedence over token-budget rollover
  * (AgentSession.isTokenBudgetActive), so new_context is not offered with them. A 100% threshold
  * also disables sealing, but that is a settings edit during the workspace's life: the tool stays
  * registered (stable tool block for prompt caching, #5249) and refuses at execution, so no stale
@@ -1113,9 +1111,7 @@ function isSessionHistoryEnabled(config: ToolConfiguration): boolean {
 function isNewContextOffered(config: ToolConfiguration): boolean {
   const experiments = config.experiments;
   return (
-    experiments?.tokenBudget === true &&
-    experiments.continuousCompaction !== true &&
-    !(experiments.programmaticToolCalling === true && experiments.rlm === true)
+    experiments?.tokenBudget === true && experiments.continuousCompaction !== true
   );
 }
 

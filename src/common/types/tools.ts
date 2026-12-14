@@ -265,7 +265,7 @@ export const FILE_EDIT_TOOL_NAMES = [
 
 /**
  * Read-flavored tools whose successful results mark a workspace file as
- * "already seen" for RLM post-compaction read tracking (paths only, never
+ * "already seen" for post-compaction read tracking (paths only, never
  * contents).
  */
 export const FILE_READ_TOOL_NAMES = ["file_read"] as const;

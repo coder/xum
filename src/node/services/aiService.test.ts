@@ -641,7 +641,6 @@ describe("AIService side-chat tool ceiling", () => {
           });
           const experimentsService = await experimentsServiceWith(testHistory.tempDir, [
             EXPERIMENT_IDS.PROGRAMMATIC_TOOL_CALLING,
-            EXPERIMENT_IDS.RLM,
           ]);
           const harness = createBasicAIService(testHistory.tempDir, {
             historyService: testHistory.historyService,

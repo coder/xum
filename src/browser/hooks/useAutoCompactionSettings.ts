@@ -6,7 +6,7 @@ import { DEFAULT_AUTO_COMPACTION_THRESHOLD_PERCENT } from "@/common/constants/ui
 export interface AutoCompactionSettings {
   /** Current threshold percentage (50-100). 100 means disabled. */
   threshold: number;
-  /** Automatic rollover yields to continuous compaction and effective RLM. */
+  /** Automatic rollover yields to continuous compaction. */
   rolloverEnabled: boolean;
   /** Update threshold percentage */
   setThreshold: (value: number) => void;
@@ -35,11 +35,9 @@ export function useAutoCompactionSettings(
 
   const tokenBudget = useExperimentValue(EXPERIMENT_IDS.TOKEN_BUDGET);
   const continuousCompaction = useExperimentValue(EXPERIMENT_IDS.CONTINUOUS_COMPACTION);
-  const ptc = useExperimentValue(EXPERIMENT_IDS.PROGRAMMATIC_TOOL_CALLING);
-  const rlm = useExperimentValue(EXPERIMENT_IDS.RLM);
   // Mirrors isTokenBudgetActive: token budget hard-depends on Agent Memory.
   const memory = useExperimentValue(EXPERIMENT_IDS.MEMORY);
-  const rolloverEnabled = tokenBudget && memory && !continuousCompaction && !(ptc && rlm);
+  const rolloverEnabled = tokenBudget && memory && !continuousCompaction;
 
   return { threshold, setThreshold, rolloverEnabled };
 }

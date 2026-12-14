@@ -9,6 +9,7 @@ import { sliceMessagesFromLatestCompactionBoundary } from "@/common/utils/messag
 import {
   createMuxMessage,
   type MuxMessage,
+  type MuxMessageMetadata,
   type VolatileSystemTailRecord,
 } from "@/common/types/message";
 import type { WorkspaceMetadata } from "@/common/types/workspace";
@@ -473,7 +474,10 @@ describe("prepareProviderRequestMessages", () => {
     expect(countContextBoundarySlicedRows(rows, prepared.activeContextMessages)).toBe(0);
   });
 
-  test("excludes the stamped keep-recent tail from RLM compaction summarization requests", () => {
+  test("a compaction request stamped by the removed RLM keep-recent floor summarizes the whole epoch", () => {
+    // Old builds stamped keepRecentTail on compaction requests in RLM mode. The stamp is now
+    // ignored, so an in-flight request from such a build compacts like any other: whole epoch,
+    // no preserved tail.
     const head = createMuxMessage("head-user", "user", "old context", { historySequence: 1 });
     const headReply = createMuxMessage("head-assistant", "assistant", "old reply", {
       historySequence: 2,
@@ -489,7 +493,7 @@ describe("prepareProviderRequestMessages", () => {
         rawCommand: "/compact",
         parsed: {},
         keepRecentTail: { startHistorySequence: 3 },
-      },
+      } as MuxMessageMetadata,
     });
 
     const prepared = prepareProviderRequestMessages(
@@ -501,57 +505,8 @@ describe("prepareProviderRequestMessages", () => {
     expect(prepared.providerRequestMessages.map((message) => message.id)).toEqual([
       "head-user",
       "head-assistant",
-      "compact-req",
-    ]);
-  });
-
-  test("preserves keep-recent selection and excludes content filters from the sliced count", () => {
-    const rows = [
-      createMuxMessage("old", "user", "Before reset", { historySequence: 0 }),
-      createMuxMessage("reset", "assistant", "", {
-        historySequence: 1,
-        contextBoundaryKind: CONTEXT_BOUNDARY_KINDS.RESET,
-        contextBudgetRejected: true,
-      }),
-      createMuxMessage("head", "user", "Summarize this", { historySequence: 2 }),
-      createMuxMessage("display", "assistant", "Workflow card", {
-        historySequence: 3,
-        muxMetadata: { type: "workflow-run-card-display", runId: "wfr_1" },
-      }),
-      createMuxMessage("tail", "user", "Preserve this", { historySequence: 4 }),
-      createMuxMessage("tail-answer", "assistant", "Recent answer", { historySequence: 5 }),
-      createMuxMessage("compact", "user", "/compact", {
-        historySequence: 6,
-        muxMetadata: {
-          type: "compaction-request",
-          rawCommand: "/compact",
-          parsed: {},
-          keepRecentTail: { startHistorySequence: 4 },
-        },
-      }),
-      createMuxMessage("rejected", "user", "Not part of the request", {
-        historySequence: 7,
-        contextBudgetRejected: true,
-      }),
-    ];
-    const prepared = prepareProviderRequestMessages(rows, "openai", "off");
-    expect(prepared.providerRequestMessages.map((row) => row.id)).toEqual(["head", "compact"]);
-    expect(countContextBoundarySlicedRows(rows, prepared.activeContextMessages)).toBe(3);
-  });
-
-  test("keeps whole-epoch summarization for unstamped compaction requests (RLM off)", () => {
-    const head = createMuxMessage("head-user", "user", "old context", { historySequence: 1 });
-    const tail = createMuxMessage("tail-user", "user", "recent context", { historySequence: 2 });
-    const request = createMuxMessage("compact-req", "user", "/compact", {
-      historySequence: 3,
-      muxMetadata: { type: "compaction-request", rawCommand: "/compact", parsed: {} },
-    });
-
-    const prepared = prepareProviderRequestMessages([head, tail, request], "openai", "off");
-
-    expect(prepared.providerRequestMessages.map((message) => message.id)).toEqual([
-      "head-user",
       "tail-user",
+      "tail-assistant",
       "compact-req",
     ]);
   });

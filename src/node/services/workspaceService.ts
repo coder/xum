@@ -210,10 +210,9 @@ import {
 } from "@/node/services/utils/messageIds";
 import { fileExists } from "@/node/utils/runtime/fileExists";
 import {
-  clearPendingBranchSummary,
   deriveSideChannelModelCandidates,
-  startAbandonedBranchSummaryInBackground,
-} from "@/node/services/branchSummary";
+  drainPendingUsageWrites,
+} from "@/node/services/sideChannel";
 import {
   pinDescendantWorkspaceMemoryOwners,
   resolveWorkspaceMemoryOwnerId,
@@ -8060,11 +8059,11 @@ export class WorkspaceService
         // Dream/harvest consolidation is another producer (r60): its runs
         // ride only a hard timeout, so removal must abort them explicitly or
         // a detached run could mutate memory and journal into the deleted
-        // session directory. Cancel BEFORE clearPendingBranchSummary so
+        // session directory. Cancel BEFORE drainPendingUsageWrites so
         // residual wedged runs it hands to the usage-write registry get that
         // drain's bounded second chance.
         await this.memoryConsolidationService?.cancelInFlightConsolidation(workspaceId);
-        await clearPendingBranchSummary(workspaceId);
+        await drainPendingUsageWrites(workspaceId);
         await this.statusPageAgentCanceller.cancelInFlightPass(workspaceId);
 
         // Shared workspace memory, BEFORE any destructive step — so a failure
@@ -8494,13 +8493,12 @@ export class WorkspaceService
       // already cancelled before the usage rollup above).
       await this.memoryConsolidationService?.cancelInFlightConsolidation(workspaceId);
 
-      // Cancel and drain any background branch-summary writer BEFORE deleting
-      // the session directory: a mid-flight append could otherwise recreate
-      // the directory after removal, leaving an orphaned session. This also
-      // drops the retained registration a fork that never sent would leak.
-      // Normally already drained before the usage rollup above (idempotent);
-      // this covers the phantom-metadata path, which skips that block.
-      await clearPendingBranchSummary(workspaceId);
+      // Drain side-channel usage writes BEFORE deleting the session directory:
+      // a late write could otherwise recreate the directory after removal,
+      // leaving an orphaned session. Normally already drained before the usage
+      // rollup above (idempotent); this covers the phantom-metadata path,
+      // which skips that block.
+      await drainPendingUsageWrites(workspaceId);
       // A status page agent pass writes status.html and session usage; abort it too.
       await this.statusPageAgentCanceller.cancelInFlightPass(workspaceId);
 
@@ -14235,7 +14233,6 @@ export class WorkspaceService
 
       // Removed tail captured inside the try, summarized only after setup
       // survives the rollback window (see the comment at the capture site).
-      let abandonedBranchMessages: MuxMessage[] | null = null;
       // The plan file this fork created, which its registration rollback deletes (#4775).
       let copiedPlanPath: string | undefined;
       try {
@@ -14293,16 +14290,6 @@ export class WorkspaceService
           } else {
             await fsPromises.rm(path.join(newSessionDir, "session-timing.json"), { force: true });
           }
-
-          // The abandoned tail is summarized in the background — but only
-          // AFTER the failure-prone fork setup below completes (see the
-          // startAbandonedBranchSummaryInBackground call past the catch).
-          // Starting the writer here let a setup failure delete newSessionDir
-          // without cancelling the registration: a racing append could
-          // recreate the failed fork's session dir, and an early-settling
-          // summary left its map entry permanently unconsumed because the
-          // fork never returned.
-          abandonedBranchMessages = truncateResult.data.removedMessages;
         }
 
         await materializeForkedPartialSnapshot({
@@ -14721,53 +14708,14 @@ export class WorkspaceService
       }
       await this.workspaceGoalService?.inheritFromFork(sourceWorkspaceId, newWorkspaceId);
 
-      if (sourceMessageId && abandonedBranchMessages !== null) {
-        // RLM mode: summarize the abandoned tail into a durable labeled row on
-        // the fork. Runs in the BACKGROUND so the user-facing fork returns
-        // immediately (a synchronous wait stalled forks for the full deadline
-        // when generation missed it). Ordering stays safe: the fork's first
-        // send awaits the pending summary before building its request, and
-        // the tail guard drops the row if anything else landed first.
-        // Deliberately started only AFTER every failure-prone setup step and
-        // config registration: a rollback can no longer race the writer, and
-        // once the workspace is in config, removal can always cancel + drain
-        // the registration. Also keeps the summary's recorded usage from
-        // being wiped by resetForkedSessionUsage above. Best-effort — never
-        // fails the fork (the promise never rejects). Awaited so the cross-process pending marker is
-        // stat-visible before the fork IPC returns (r55): an immediate first
-        // send handled by another backend must find it; generation itself
-        // still runs in the background.
-        await startAbandonedBranchSummaryInBackground({
-          historyService: this.historyService,
-          aiService: this.aiService,
-          workspaceId: newWorkspaceId,
-          // Cross-process pending marker home (r48): lets a first send served
-          // by another backend wait for the in-flight summary.
-          marker: {
-            sessionDir: path.join(this.config.sessionsDir, newWorkspaceId),
-            locks: this.historyService.locks,
-          },
-          abandonedMessages: abandonedBranchMessages,
-          isExperimentEnabled: (experimentId) => this.isExperimentEnabled(experimentId),
-          guardTailMessageId: sourceMessageId,
-          // The fork target's metadata carries no model settings yet (its
-          // first send would populate them, but that send awaits this very
-          // summary), so candidates must be snapshotted from the SOURCE
-          // workspace or generation silently no-ops on an empty list.
-          modelCandidates: deriveSideChannelModelCandidates(sourceMetadata),
-          // Side-channel spend must reach session usage / the cost UI.
-          ...(this.sessionUsageService ? { sessionUsageService: this.sessionUsageService } : {}),
-        });
-      }
-      // The background summary writes into this fork's session from here, so a rollback would
-      // race it; the remaining steps do not throw (the grant fails closed, code-workspace sync
-      // never throws).
+      // The fork is committed from here: the remaining steps do not throw (the grant fails
+      // closed, code-workspace sync never throws).
       rollBackForkRegistration = undefined;
 
       // A fork is a new root workspace: opted in with its OWN generation (the metadata above
       // never copies the source's, so revoking one cannot be bypassed through the other). Granted
-      // last, once sanitization, goal inheritance and the pending branch-summary marker are all in
-      // place, so an unrelated agent's first send cannot race any of that setup.
+      // last, once sanitization and goal inheritance are in place, so an unrelated agent's first
+      // send cannot race any of that setup.
       metadata.unrelatedWorkspaceConsent = await this.grantCreationUnrelatedWorkspaceConsent(
         foundProjectPath,
         newWorkspaceId,
@@ -18594,21 +18542,6 @@ export class WorkspaceService
       this.contextMutationGate.advanceContextMutationEpoch(workspaceId);
       this.emit("history-reset", { workspaceId });
     }
-    // r43: a fork's settled branch-summary registration stays consumable
-    // until the first send; its row was just deleted, so drop the
-    // registration too or the next send would re-emit the discarded summary
-    // into the live transcript (resurfacing pre-clear content that is absent
-    // from history after reload). Only AFTER the truncation commits (r44): a
-    // failed clear keeps the row in history, and dropping the registration
-    // first would leave that never-emitted row with nothing to emit it —
-    // hidden assistant context the user cannot see until a reload. Late
-    // in-flight writer appends stay safe either way via the compare-and-
-    // append tail guard, and the admission guard blocks consuming sends for
-    // this whole window.
-    if (isFullClear) {
-      await clearPendingBranchSummary(workspaceId);
-    }
-
     // The first rows of the prompt changed (or all of it went): the old prefix is stale.
     this.forgetPromptCachePrefix(workspaceId);
     const deletedSequences = truncateResult.data;
@@ -18723,17 +18656,6 @@ export class WorkspaceService
       // context).
       this.contextMutationGate.advanceContextMutationEpoch(workspaceId);
       this.forgetPromptCachePrefix(workspaceId);
-      // r43: drop any settled-but-unconsumed branch-summary registration —
-      // its row now sits behind the new boundary, and the next send would
-      // otherwise re-emit that pre-reset summary into the live transcript.
-      // Only AFTER the boundary append commits (r44): a reset failing before
-      // the boundary lands keeps the row in the active context, and dropping
-      // the registration first would leave that never-emitted row invisible
-      // to the user until a reload while the provider still sees it. The
-      // later cleanup steps may still Err, but the discard itself is durable
-      // by this point, so the registration goes regardless.
-      await clearPendingBranchSummary(workspaceId);
-
       session?.clearUsageState();
 
       const typedBoundaryMessage = { ...boundaryMessage, type: "message" as const };
@@ -18960,10 +18882,6 @@ export class WorkspaceService
           // entered before it (see ContextMutationGate.contextMutationEpochs).
           this.contextMutationGate.advanceContextMutationEpoch(workspaceId);
           this.emit("history-reset", { workspaceId });
-          // r43: same branch-summary hygiene as full clear, and same r44
-          // ordering — drop the registration only after the clear commits
-          // (see truncateHistory).
-          await clearPendingBranchSummary(workspaceId);
           // A destructive non-compaction replace (e.g. "start here") begins a
           // new context segment: discard pre-boundary post-compaction
           // carryover like resetContext does, durable-or-fail for the same

@@ -13,13 +13,6 @@ import path from "path";
 import { Err, Ok } from "@/common/types/result";
 import { HistoryService } from "./historyService";
 import type { AIService } from "./aiService";
-import { MockLanguageModelV3, simulateReadableStream } from "ai/test";
-import type { LanguageModelV3StreamPart } from "@ai-sdk/provider";
-import {
-  awaitPendingBranchSummary,
-  startAbandonedBranchSummaryInBackground,
-  type BranchSummaryAiService,
-} from "./branchSummary";
 import type { WorkspaceActivitySnapshot } from "@/common/types/workspace";
 import { createMuxMessage } from "@/common/types/message";
 import { WorkspaceGoalService } from "./workspaceGoalService";
@@ -1039,7 +1032,7 @@ describe("WorkspaceService truncateHistory goal acknowledgment", () => {
   });
 
   test("context reset discards persisted post-compaction carryover", async () => {
-    // An RLM compaction persists cumulative read-file paths / loaded skills
+    // A compaction persists cumulative read-file paths / loaded skills
     // (post-compaction.json). A reset starts a NEW context segment: without
     // discarding that state, a later turn would inject PRE-reset read paths
     // (even in a fresh session after a restart), resurrecting context the
@@ -1970,167 +1963,6 @@ describe("WorkspaceService truncateHistory goal acknowledgment", () => {
         success: true,
         data: "noop",
       });
-    } finally {
-      await cleanup();
-    }
-  });
-
-  /**
-   * Seed a fork-shaped history and drive a background abandoned-branch
-   * summary until its row is durably appended, leaving the registration
-   * settled but unconsumed (the r43/r44 scenario: settled before the fork's
-   * first send). History ends up with 3 rows: m1, m2, summary.
-   */
-  async function seedSettledBranchSummaryRegistration(
-    historyService: HistoryService,
-    workspaceId: string
-  ): Promise<void> {
-    // Fork shape: kept rows end at the guard tail; the abandoned branch is
-    // meaty enough to clear the summarization threshold.
-    await historyService.appendToHistory(
-      workspaceId,
-      createMuxMessage("m1", "user", "original question", { timestamp: 1 })
-    );
-    await historyService.appendToHistory(
-      workspaceId,
-      createMuxMessage("m2", "assistant", "branch point answer", { timestamp: 2 })
-    );
-    const filler = "investigated the flaky test and traced the race ".repeat(200);
-    const abandonedMessages = [
-      createMuxMessage("abandoned-user", "user", `Please fix this: ${filler}`, { timestamp: 3 }),
-      createMuxMessage("abandoned-assistant", "assistant", `Findings: ${filler}`, {
-        timestamp: 4,
-      }),
-    ];
-    const summaryAiService: BranchSummaryAiService = {
-      createModelWithPinnedOptions: (modelString: string) =>
-        Promise.resolve(
-          Ok({
-            model: new MockLanguageModelV3({
-              doStream: () =>
-                Promise.resolve({
-                  stream: simulateReadableStream({
-                    chunks: [
-                      { type: "text-start", id: "t1" },
-                      { type: "text-delta", id: "t1", delta: "Abandoned: explored a race." },
-                      { type: "text-end", id: "t1" },
-                      {
-                        type: "finish",
-                        finishReason: { unified: "stop", raw: "stop" },
-                        usage: {
-                          inputTokens: { total: 10, noCache: 10, cacheRead: 0, cacheWrite: 0 },
-                          outputTokens: { total: 5, text: 5, reasoning: 0 },
-                        },
-                      } satisfies LanguageModelV3StreamPart,
-                    ] satisfies LanguageModelV3StreamPart[],
-                  }),
-                }),
-            }),
-            metadataModel: modelString,
-            effectiveModelString: modelString,
-            wireProviderName: "anthropic",
-            optionsModelString: modelString,
-            optionsProvidersConfig: {},
-            optionsMuxProviderOptions: {},
-          })
-        ) as ReturnType<BranchSummaryAiService["createModelWithPinnedOptions"]>,
-      getWorkspaceMetadata: () =>
-        Promise.resolve(Ok({ aiSettings: { model: "anthropic:claude-haiku-4-5" } })) as ReturnType<
-          BranchSummaryAiService["getWorkspaceMetadata"]
-        >,
-    };
-    await startAbandonedBranchSummaryInBackground({
-      historyService,
-      aiService: summaryAiService,
-      workspaceId,
-      abandonedMessages,
-      isExperimentEnabled: () => true,
-      guardTailMessageId: "m2",
-    });
-    // Wait for the background generation to append + settle WITHOUT
-    // consuming the registration.
-    const deadline = Date.now() + 10_000;
-    for (;;) {
-      const history = await historyService.getHistoryFromLatestBoundary(workspaceId);
-      if (history.success && history.data.length === 3) return;
-      if (Date.now() > deadline) {
-        throw new Error("branch summary row never appended");
-      }
-      await new Promise((resolve) => setTimeout(resolve, 20));
-    }
-  }
-
-  test("a full clear drops a settled-but-unconsumed branch-summary registration (r43)", async () => {
-    // A fork's summary can append and settle before the fork's first send;
-    // the registration stays consumable so that send can emit the row. A
-    // full clear deletes the row — the registration must be dropped with it,
-    // or the next send re-emits the discarded summary into the live
-    // transcript (absent from history after reload).
-    const { config, historyService, workspaceService, cleanup } = await createServices();
-    const workspaceId = "clear-drops-summary-registration";
-    try {
-      await config.addWorkspace("/tmp/clear-drops-summary-project", {
-        id: workspaceId,
-        name: workspaceId,
-        projectName: "clear-drops-summary-project",
-        projectPath: "/tmp/clear-drops-summary-project",
-        runtimeConfig: { type: "local" },
-      });
-      await seedSettledBranchSummaryRegistration(historyService, workspaceId);
-
-      expect(await workspaceService.truncateHistory(workspaceId)).toEqual({
-        success: true,
-        data: undefined,
-      });
-
-      // The registration went with the row: nothing left to re-emit.
-      expect(await awaitPendingBranchSummary(workspaceId)).toBeNull();
-      const cleared = await historyService.getHistoryFromLatestBoundary(workspaceId);
-      expect(cleared.success ? cleared.data : ["unexpected"]).toHaveLength(0);
-    } finally {
-      await cleanup();
-    }
-  });
-
-  test("a failed full clear retains the settled branch-summary registration (r44)", async () => {
-    // The registration is dropped only AFTER the truncation commits: dropping
-    // it first and then failing the write would leave the durable summary row
-    // in history with nothing left to emit it — the provider would see
-    // assistant context the user cannot see until a reload.
-    const { config, historyService, workspaceService, cleanup } = await createServices();
-    const workspaceId = "failed-clear-retains-registration";
-    try {
-      await config.addWorkspace("/tmp/failed-clear-retains-project", {
-        id: workspaceId,
-        name: workspaceId,
-        projectName: "failed-clear-retains-project",
-        projectPath: "/tmp/failed-clear-retains-project",
-        runtimeConfig: { type: "local" },
-      });
-      await seedSettledBranchSummaryRegistration(historyService, workspaceId);
-
-      const truncateSpy = spyOn(
-        historyService,
-        "clearCompactionHistoryUnderHistoryLock"
-      ).mockRejectedValueOnce(new Error("disk full"));
-      try {
-        expect(await workspaceService.truncateHistory(workspaceId)).toEqual({
-          success: false,
-          error: "disk full",
-        });
-      } finally {
-        truncateSpy.mockRestore();
-      }
-
-      // The registration survived the failed clear: the next send still
-      // consumes and emits the row, which remains in history.
-      const summary = await awaitPendingBranchSummary(workspaceId);
-      expect(summary).not.toBeNull();
-      const history = await historyService.getHistoryFromLatestBoundary(workspaceId);
-      expect(history.success).toBe(true);
-      if (history.success) {
-        expect(history.data.some((row) => row.id === summary?.id)).toBe(true);
-      }
     } finally {
       await cleanup();
     }

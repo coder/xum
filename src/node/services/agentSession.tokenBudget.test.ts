@@ -4606,7 +4606,6 @@ describe("AgentSession token-budget lifecycle", () => {
   test.each([
     { off: [EXPERIMENT_IDS.TOKEN_BUDGET], on: [] },
     { off: [], on: [EXPERIMENT_IDS.CONTINUOUS_COMPACTION] },
-    { off: [], on: [EXPERIMENT_IDS.RLM, EXPERIMENT_IDS.PROGRAMMATIC_TOOL_CALLING] },
   ] satisfies Array<{ off: ExperimentId[]; on: ExperimentId[] }>)(
     "off or competing experiment %j does not install a settled budget callback",
     async ({ off, on }) => {
