@@ -7601,7 +7601,13 @@ export class TaskService implements AgentTaskIntegration {
   ): Promise<LostHolderNoticeOutcome> {
     if (children.length === 0) return "sent";
     if (!itselfCut) return await this.sendLostHolderNotice(workspaceId, children);
-    const notice = await this.lostHoldersNoticeNow(workspaceId, children);
+    // Security: the kept prompt outlives a context reset of this workspace, and the re-attach
+    // prepends it to whatever context the workspace has then. So it quotes nothing from this
+    // workspace's history: each holding command stays in the row that holds it, which a reset
+    // discards with it, and the workspace reads it there.
+    const notice = lostHoldersNotice(
+      children.map(({ taskId, title }) => ({ taskId, title, command: null }))
+    );
     await this.editWorkspaceEntry(
       workspaceId,
       (workspace) => {

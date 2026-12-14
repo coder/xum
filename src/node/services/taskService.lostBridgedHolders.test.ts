@@ -317,7 +317,7 @@ async function restartOver(
     (await readBridgeCalls(path.join(config.sessionsDir, holder))).find(
       (record) => record.callId === `xumtool-${holder}-${tag}`
     );
-  return { config, taskService, historyService, sendsTo, callOf, promptsAtSends };
+  return { config, taskService, historyService, sendsTo, callOf, promptsAtSends, resetContext };
 }
 
 describe("the next start after a restart cut a bash-only child's holder", () => {
@@ -718,6 +718,33 @@ describe("the next start after a restart cut a bash-only child's holder", () => 
 
     const parentWake = promptsAtSends.find(({ to }) => to === PARENT);
     expect(parentWake?.prompt).toContain(`--task_id ${GRANDCHILD} --wait`);
+  });
+
+  // The kept prompt outlives a reset of the child's context: the re-attach prepends it to the
+  // context the child has then, so it must not bring back a command only discarded rows held.
+  test("a child reset before its re-attach is sent no command from before the reset", async () => {
+    const inner = path.join(rootDir, "inner.md");
+    const { taskService, historyService, sendsTo, resetContext } = await restartOver(
+      [
+        child(CHILD, PARENT, { taskStatus: "running" }),
+        child(GRANDCHILD, CHILD, { taskStatus: "running" }),
+      ],
+      [
+        { holder: PARENT, taskId: CHILD },
+        { holder: CHILD, taskId: GRANDCHILD, out: inner },
+      ]
+    );
+    await taskService.recoverInterruptedTasks();
+    await resetContext(CHILD, historyService);
+
+    const reattached = await taskService.sendAgentTreeMessage(PARENT, CHILD, "Continue your task.");
+
+    expect(reattached.success).toBe(true);
+    const prompts = sendsTo(CHILD).map(([, prompt]) => prompt);
+    expect(prompts).toHaveLength(1);
+    expect(prompts[0]).toContain(`--task_id ${GRANDCHILD} --wait`);
+    expect(prompts[0]).not.toContain(inner);
+    expect(prompts[0]).not.toContain("compare a > b");
   });
 
   // The child would answer its notice before its own parent re-attached it, past every file.
