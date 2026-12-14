@@ -6994,7 +6994,7 @@ export class TaskService implements AgentTaskIntegration {
         sendResult = Err({ type: "unknown", raw: SEND_ADMISSION_STALE_MESSAGE });
         break;
       }
-      const replay = this.pendingGuidanceReplay(guidance);
+      const replay = this.pendingGuidanceReplay(guidance, task.parentWorkspaceId);
       sendResult = await this.workspaceService.sendMessage(
         taskId,
         replay.text,
@@ -7030,7 +7030,8 @@ export class TaskService implements AgentTaskIntegration {
    * family message), the labeled text the earlier build replayed.
    */
   private pendingGuidanceReplay(
-    guidance: NonNullable<AgentTaskWorkspaceEntry["taskPendingGuidance"]>[number]
+    guidance: NonNullable<AgentTaskWorkspaceEntry["taskPendingGuidance"]>[number],
+    taskParentWorkspaceId: string | undefined
   ): { text: string; muxMetadata?: MuxMessageMetadata; preTurnMessages?: MuxMessage[] } {
     if (guidance.fromWorkspaceId == null) {
       return { text: `Updated guidance from parent:\n\n${guidance.message}` };
@@ -7039,6 +7040,7 @@ export class TaskService implements AgentTaskIntegration {
       senderWorkspaceId: guidance.fromWorkspaceId,
       senderEntry: findWorkspaceEntry(this.config.loadConfigOrDefault(), guidance.fromWorkspaceId),
       relation: "target_descendant",
+      senderIsCreator: taskParentWorkspaceId === guidance.fromWorkspaceId,
       message: guidance.message,
     });
     return {
@@ -12702,10 +12704,13 @@ export class TaskService implements AgentTaskIntegration {
     message: string
   ): Promise<Result<SendAgentTaskMessageResult, SendAgentTreeMessageError>> {
     const { senderWorkspaceId, targetId } = spec;
+    const cfg = this.config.loadConfigOrDefault();
     const prepared = this.prepareAgentMessageEnvelope({
       senderWorkspaceId,
-      senderEntry: findWorkspaceEntry(this.config.loadConfigOrDefault(), senderWorkspaceId),
+      senderEntry: findWorkspaceEntry(cfg, senderWorkspaceId),
       relation: "target_descendant",
+      senderIsCreator:
+        findWorkspaceEntry(cfg, targetId)?.workspace.parentWorkspaceId === senderWorkspaceId,
       message,
     });
     return this.dispatchTrustedDescendantMessage(
@@ -13148,9 +13153,10 @@ export class TaskService implements AgentTaskIntegration {
     senderWorkspaceId: string;
     senderEntry: { workspace: Pick<WorkspaceConfigEntry, "title" | "name"> } | null | undefined;
     relation: AgentMessageRouteRelation;
+    senderIsCreator?: boolean;
     message: string;
   }): PeerSendEnvelope {
-    const { senderWorkspaceId, senderEntry, relation, message } = params;
+    const { senderWorkspaceId, senderEntry, relation, senderIsCreator, message } = params;
     const rawSenderTitle =
       coerceNonEmptyString(senderEntry?.workspace.title) ??
       coerceNonEmptyString(senderEntry?.workspace.name);
@@ -13164,6 +13170,7 @@ export class TaskService implements AgentTaskIntegration {
       senderWorkspaceId,
       senderTitle: rawSenderTitle,
       relation,
+      senderIsCreator,
       message,
     });
     const muxMetadata: MuxMessageMetadata = {
