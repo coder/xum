@@ -49,7 +49,7 @@ describe("WorkspaceOperationAdmission", () => {
   test("labels every in-flight operation in a fixed order", () => {
     const { admission } = createAdmission();
     // Acquired in reverse order: the labels must still come out in the gates' fixed order.
-    using _refine = admission.refine.acquire("ws");
+    using _exclusion = admission.idleTurnExclusion.acquire("ws");
     using _discovery = admission.acquireMcpPromptDiscoveryAdmission("ws");
     using _fork = admission.fork.acquire("ws");
     using _completion = admission.fileCompletion.acquire("ws");
@@ -63,7 +63,7 @@ describe("WorkspaceOperationAdmission", () => {
       "a file completion refresh in progress",
       "a fork of this workspace in progress",
       "an MCP prompt discovery in progress",
-      "a refine apply or publication in progress",
+      "a stale turn recovery in progress",
     ]);
     expect(admission.inFlightOperationLabels("ws-idle")).toEqual([]);
   });
@@ -75,7 +75,7 @@ describe("WorkspaceOperationAdmission", () => {
       [admission.staging, "an attachment transfer in progress"],
       [admission.fileCompletion, "a file completion refresh in progress"],
       [admission.fork, "a fork of this workspace in progress"],
-      [admission.refine, "a refine apply or publication in progress"],
+      [admission.idleTurnExclusion, "a stale turn recovery in progress"],
     ] as const;
     for (const [counter, label] of counters) {
       using _held = counter.acquire("ws");

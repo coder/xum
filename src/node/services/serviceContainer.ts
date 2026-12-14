@@ -74,7 +74,6 @@ import type { IdleDispatcher } from "@/node/services/idleDispatcher";
 import type { CoderService } from "@/node/services/coderService";
 import type { SshPromptService } from "@/node/services/sshPromptService";
 import type { QuickJSRuntimeFactory } from "@/node/services/ptc/quickjsRuntime";
-import type { RefineService } from "@/node/services/refinement/refineService";
 import type { ServerAuthService } from "@/node/services/serverAuthService";
 import type { DesktopBridgeServer } from "@/node/services/desktop/DesktopBridgeServer";
 import type { DesktopSessionManager } from "@/node/services/desktop/DesktopSessionManager";
@@ -147,7 +146,6 @@ import {
   Provider,
   ProvidersConfigStoreTag,
   QuickJSRuntimeFactoryTag,
-  Refine,
   SecretsStoreTag,
   Server,
   ServerAuth,
@@ -246,7 +244,6 @@ export class ServiceContainer {
   public readonly memoryService: CoreServices["memoryService"];
   public readonly memoryMetaService: CoreServices["memoryMetaService"];
   public readonly memoryConsolidationService: CoreServices["memoryConsolidationService"];
-  public readonly refineService: RefineService;
   private readonly extensionMetadata: CoreServices["extensionMetadata"];
   public readonly backgroundProcessManager: CoreServices["backgroundProcessManager"];
   // Desktop-only services (`di/layers/desktop.ts`)
@@ -378,7 +375,6 @@ export class ServiceContainer {
     this.memoryService = get(Memory);
     this.memoryMetaService = get(MemoryMeta);
     this.memoryConsolidationService = get(MemoryConsolidation);
-    this.refineService = get(Refine);
     this.extensionMetadata = get(ExtensionMetadata);
     this.backgroundProcessManager = get(BackgroundProcessManagerTag);
     this.projectService = get(Project);
@@ -825,7 +821,6 @@ export class ServiceContainer {
       memoryService: this.memoryService,
       memoryMetaService: this.memoryMetaService,
       memoryConsolidationService: this.memoryConsolidationService,
-      refineService: this.refineService,
       devToolsService: this.devToolsService,
       reviewStateService: this.reviewStateService,
       draftService: this.draftService,

@@ -265,12 +265,6 @@ struct BehaviorSettingsView: View {
                     }
                     .settingsAnchor(.compactionStrategy)
                 }
-            } footer: {
-                if s.experiment(Experiment.tokenBudget), s.experiment(Experiment.memory), !s.experiment(Experiment.continuousCompaction),
-                   s.experiment(Experiment.programmaticToolCalling), s.experiment(Experiment.rlm) {
-                    SettingsFooter("Token Budget is saved but inactive while Programmatic Tool Calling and RLM Mode are both enabled. Disable either in Experiments to use it.")
-                        .foregroundStyle(XumColor.warning)
-                }
             }
         }
     }

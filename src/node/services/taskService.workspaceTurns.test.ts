@@ -51,6 +51,27 @@ import {
 } from "@/node/services/taskService.shared.testHarness";
 import { nodeSessionLocks } from "@/node/services/sessionLocks/nodeSessionLocks";
 
+interface WakeHooks {
+  onAccepted?: () => Promise<void> | void;
+  onCanceled?: (reason: string) => Promise<void> | void;
+  onAcceptedPreStreamFailure?: (error: SendMessageError) => Promise<void> | void;
+}
+
+/**
+ * A session that accepts the delegated turn's prompt, as a running turn's is, and hands each
+ * later send's hooks to `later`.
+ */
+function acceptingSendMessage(later?: (hooks: WakeHooks) => Promise<void> | void) {
+  let sendCount = 0;
+  return mock(async (...args: unknown[]): Promise<Result<void, SendMessageError>> => {
+    sendCount += 1;
+    const hooks = (args[3] ?? {}) as WakeHooks;
+    if (sendCount === 1) await hooks.onAccepted?.();
+    else await later?.(hooks);
+    return Ok(undefined);
+  });
+}
+
 describe("TaskService", () => {
   let rootDir: string;
   beforeEach(async () => {
@@ -1301,6 +1322,7 @@ describe("TaskService", () => {
       rootDir,
       {
         hasPendingWorkspaceTurnContinuation,
+        sendMessage: acceptingSendMessage(),
       }
     );
     const correlation = workspaceTurnMuxMetadata(parentId);
@@ -1323,12 +1345,14 @@ describe("TaskService", () => {
     });
 
     expect(
-      await taskService.sendMessageToParentFromAgentTask(
+      await taskService.sendAgentTreeMessage(
         "nested-agent",
-        "The nested agent found the issue.",
-        "tool-end"
+        "childworkspace",
+        "The nested agent found the issue."
       )
-    ).toEqual(Ok({ parentWorkspaceId: "childworkspace" }));
+    ).toEqual(
+      Ok({ delivery: "queued", queueDispatchMode: "tool-end", relation: "target_ancestor" })
+    );
     expect(workspaceMocks.sendMessage).toHaveBeenCalledTimes(2);
     expect(workspaceMocks.sendMessage.mock.calls[1]?.[2]).toMatchObject({
       muxMetadata: correlation,
@@ -1381,100 +1405,82 @@ describe("TaskService", () => {
     });
   });
 
-  test("a nested agent's message whose wake fails settles the correlated workspace turn", async () => {
-    let sendCount = 0;
-    const sendMessage = mock(
-      async (...args: unknown[]): Promise<Result<void, SendMessageError>> => {
-        sendCount += 1;
-        if (sendCount === 2) {
-          const internal = args[3] as
-            | { onAcceptedPreStreamFailure?: (error: SendMessageError) => Promise<void> | void }
-            | undefined;
-          await internal?.onAcceptedPreStreamFailure?.({
-            type: "unknown",
-            raw: "Message wake failed",
-          });
-        }
-        return Ok(undefined);
-      }
-    );
-    const { config, parentId, taskService } = await startWorkspaceTurnForTest(rootDir, {
-      sendMessage,
-    });
-
-    await config.editConfig((cfg) => {
-      const project = cfg.projects.get(path.join(rootDir, "repo"));
-      assert(project, "test project must exist");
-      project.workspaces.push({
-        path: path.join(rootDir, "repo", "nested-message-failure"),
-        id: "nested-message-failure",
-        name: "nested-message-failure",
-        createdAt: "2026-06-19T00:00:00.000Z",
-        runtimeConfig: { type: "local" },
-        parentWorkspaceId: "childworkspace",
-        taskStatus: "running",
-        agentType: "explore",
+  test.each<[string, (hooks: WakeHooks) => Promise<void> | void]>([
+    [
+      "fails",
+      (hooks) =>
+        hooks.onAcceptedPreStreamFailure?.({ type: "unknown", raw: "Message wake failed" }),
+    ],
+    ["is canceled", (hooks) => hooks.onCanceled?.("Message wake was canceled")],
+  ])(
+    "a nested agent's message whose wake %s leaves the turn it continued to the turn's own end",
+    async (_name, withdraw) => {
+      // As any withdrawn continuation of a delegated turn (#5261): the withdrawal reconciles a
+      // stream end that deferred to it, and does not end a turn whose stream still runs.
+      const sendMessage = acceptingSendMessage(withdraw);
+      const { config, parentId, taskService } = await startWorkspaceTurnForTest(rootDir, {
+        sendMessage,
       });
-      return cfg;
-    });
+      const reconcile = spyOn(
+        workspaceTurnManagerFor(taskService),
+        "reconcileWithdrawnWorkspaceTurnContinuation"
+      );
 
-    await taskService.sendMessageToParentFromAgentTask(
-      "nested-message-failure",
-      "The message wake cannot start.",
-      "tool-end"
-    );
-
-    expect(await workspaceTurnSnapshot(taskService, parentId)).toMatchObject({
-      status: "error",
-      error: "Message wake failed",
-    });
-  });
-
-  test("a nested agent's message whose wake is canceled interrupts the correlated workspace turn", async () => {
-    let sendCount = 0;
-    const sendMessage = mock(
-      async (...args: unknown[]): Promise<Result<void, SendMessageError>> => {
-        sendCount += 1;
-        if (sendCount === 2) {
-          const internal = args[3] as
-            | { onCanceled?: (reason: string) => Promise<void> | void }
-            | undefined;
-          await internal?.onCanceled?.("Message wake was canceled");
-        }
-        return Ok(undefined);
-      }
-    );
-    const { config, parentId, taskService } = await startWorkspaceTurnForTest(rootDir, {
-      sendMessage,
-    });
-
-    await config.editConfig((cfg) => {
-      const project = cfg.projects.get(path.join(rootDir, "repo"));
-      assert(project, "test project must exist");
-      project.workspaces.push({
-        path: path.join(rootDir, "repo", "nested-message-canceled"),
-        id: "nested-message-canceled",
-        name: "nested-message-canceled",
-        createdAt: "2026-06-19T00:00:00.000Z",
-        runtimeConfig: { type: "local" },
-        parentWorkspaceId: "childworkspace",
-        taskStatus: "running",
-        agentType: "explore",
+      await config.editConfig((cfg) => {
+        const project = cfg.projects.get(path.join(rootDir, "repo"));
+        assert(project, "test project must exist");
+        project.workspaces.push({
+          path: path.join(rootDir, "repo", "nested-agent"),
+          id: "nested-agent",
+          name: "nested-agent",
+          createdAt: "2026-06-19T00:00:00.000Z",
+          runtimeConfig: { type: "local" },
+          parentWorkspaceId: "childworkspace",
+          taskStatus: "running",
+          agentType: "explore",
+        });
+        return cfg;
       });
-      return cfg;
-    });
 
-    await taskService.sendMessageToParentFromAgentTask(
-      "nested-message-canceled",
-      "The message wake was canceled.",
-      "tool-end"
-    );
+      await taskService.sendAgentTreeMessage("nested-agent", "childworkspace", "Found it.");
+      await flushTerminalAttentionDrains(taskService);
 
-    expect(await workspaceTurnSnapshot(taskService, parentId)).toMatchObject({
-      status: "interrupted",
-      error: "Message wake was canceled",
-    });
-  });
+      expect(sendMessage).toHaveBeenCalledTimes(2);
+      const correlation = workspaceTurnMuxMetadata(parentId);
+      expect(reconcile.mock.calls).toEqual([["childworkspace", correlation]]);
+      expect(await workspaceTurnSnapshot(taskService, parentId)).toMatchObject({
+        status: "running",
+      });
+
+      // The running nested agent holds the turn open; once it reported, the turn's end settles it.
+      await config.editConfig((cfg) => {
+        const nestedAgent = cfg.projects
+          .get(path.join(rootDir, "repo"))
+          ?.workspaces.find((workspace) => workspace.id === "nested-agent");
+        assert(nestedAgent, "nested agent must exist");
+        nestedAgent.taskStatus = "reported";
+        nestedAgent.reportedAt = "2026-06-19T00:00:01.000Z";
+        return cfg;
+      });
+      await streamEnd(taskService, {
+        type: "stream-end",
+        workspaceId: "childworkspace",
+        messageId: "msg_turn_final",
+        metadata: {
+          model: "anthropic:claude-opus-4-6",
+          agentId: "exec",
+          finishReason: "stop",
+          muxMetadata: correlation,
+        },
+        parts: [{ type: "text", text: "Turn completed" }],
+      });
+
+      expect(await workspaceTurnSnapshot(taskService, parentId)).toMatchObject({
+        status: "completed",
+        reportMarkdown: "Turn completed",
+      });
+    }
+  );
 
   test("workspace-turn tool-calls stream-end with superseding queued input settles interrupted", async () => {
     // Ordinary queued input (manual message, bare /compact) also cuts the

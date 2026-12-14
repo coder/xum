@@ -310,14 +310,14 @@ describe("a parent's resume for sub-agent work a one-shot turn started", () => {
   ])(
     "a wake after a one-shot turn under %s runs on the saved selection",
     async (_name, restrictions) => {
-      // Security: a family message's wake carries no caller restrictions, so the turn's model must
+      // Security: an agent message's wake carries no caller restrictions, so the turn's model must
       // not run without the ones that turn had.
       const parent = await createParent({ oneShotRestrictions: restrictions });
 
-      const result = await parent.taskService.sendMessageToParentFromAgentTask(
+      const result = await parent.taskService.sendAgentTreeMessage(
         CHILD_ID,
-        "Found an issue.",
-        "tool-end"
+        PARENT_ID,
+        "Found an issue."
       );
 
       expect(result.success).toBe(true);
@@ -367,22 +367,6 @@ describe("a parent's resume for sub-agent work a one-shot turn started", () => {
 
     expect(result.success).toBe(true);
     expect(selectionOf(parent.sendMessage.mock.calls[0]?.[2])).toEqual(ONE_SHOT);
-  });
-
-  test("the child's family message wakes the parent on the one-shot selection and keeps its mark", async () => {
-    const parent = await createParent();
-
-    const result = await parent.taskService.sendMessageToParentFromAgentTask(
-      CHILD_ID,
-      "Found a schema drift.",
-      "tool-end"
-    );
-
-    expect(result.success).toBe(true);
-    const options = parent.sendMessage.mock.calls[0]?.[2] as SendMessageOptions;
-    expect(selectionOf(options)).toEqual(ONE_SHOT);
-    // The wake's row records the mark, so a job that turn starts continues on the selection.
-    expect(options.skipAiSettingsPersistence).toBe(true);
   });
 
   test("a report that cuts the parent's busy turn queues its wake on the one-shot selection", async () => {

@@ -789,7 +789,6 @@ describe("built-in deferral (native mode only)", () => {
     const names = getAvailableTools("anthropic:claude-opus-5-5", {
       enableAgentReport: true,
       enableDynamicWorkflows: true,
-      enableFamilyMessaging: true,
       enableToolSearch: true,
     });
     return Object.fromEntries(names.map((name) => [name, fakeTool(`The ${name} tool`)]));

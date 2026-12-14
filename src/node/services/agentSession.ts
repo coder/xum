@@ -230,7 +230,6 @@ import {
   type WorkspaceTurnTaskCorrelation,
 } from "@/common/types/message";
 import { toValidGoalId } from "@/common/types/goal";
-import { extractReadFilePaths, mergeReadFilePaths } from "@/common/utils/messages/extractReadFiles";
 import type { RuntimeFactory } from "@/node/services/runtimeFactory/runtimeFactoryService";
 import {
   carriedPlanReviewFeedback,
@@ -285,7 +284,6 @@ import {
 } from "./retryUserMessage";
 import {
   inheritOpenWorkspaceTurnMetadata,
-  computeKeepRecentTailStamp,
   isCompactionRequestMetadata,
   type CompactionRequestMetadata,
 } from "./contextManagement/compactionRequests";
@@ -373,13 +371,6 @@ import {
   enabledExperimentSet,
   type ExperimentId,
 } from "@/common/constants/experiments";
-import {
-  awaitPendingBranchSummary,
-  clearPendingBranchSummary,
-  isRlmModeEnabled,
-  runInlineAbandonedBranchSummary,
-  type BranchSummaryAiService,
-} from "@/node/services/branchSummary";
 import { isRuntimeReadFailure, type Runtime } from "@/node/runtime/Runtime";
 import type { XumToolScope } from "@/common/types/toolScope";
 import { execBuffered } from "@/node/utils/runtime/helpers";
@@ -1066,7 +1057,8 @@ export interface AgentSessionStreamManager {
 }
 
 /** Keeps AgentSession coupled only to the AI operations and events it consumes. */
-export interface AgentSessionAIService extends BranchSummaryAiService {
+export interface AgentSessionAIService {
+  getWorkspaceMetadata: AIService["getWorkspaceMetadata"];
   /** Builds the session's runtimes. Test doubles of AIService pass one too (nodeRuntimeFactory). */
   readonly runtimeFactory: RuntimeFactory;
   createModelWithPinnedOptions: AIService["createModelWithPinnedOptions"];
@@ -1297,7 +1289,7 @@ interface SendMessageInternalOptions {
   onTurnAdmissionCommitted?: () => void;
   /**
    * Synthetic assistant rows persisted immediately before this turn's user
-   * row (family-message payloads). Persisting them inside turn admission —
+   * row (agent message payloads). Persisting them inside turn admission —
    * instead of a direct history append from the sender — keeps them out of
    * another turn's PREPARING window, where they could land between that
    * turn's user row and its assistant response (consecutive assistant
@@ -2055,10 +2047,10 @@ export class AgentSession {
   };
 
   /**
-   * RLM keep-recent floor: summary ID of the just-completed compaction whose
-   * preserved-tail copies were appended after the boundary. With copies, the
+   * Summary ID of the just-completed compaction whose preserved-tail copies
+   * (continuous compaction) were appended after the boundary. With copies, the
    * summary is no longer the last history row, so the stream-end follow-up
-   * dispatch must target it by ID; null for default (RLM-off) compactions so
+   * dispatch must target it by ID; null for compactions without copies so
    * their "last message is the summary" staleness guard stays byte-identical.
    */
   private get pendingCompactionFollowUpSummaryId(): string | null {
@@ -5582,35 +5574,6 @@ export class AgentSession {
             })
           : undefined;
 
-    // A fork starts its abandoned-branch summary in the background so the fork
-    // itself returns fast; the first send must then await that pending row so
-    // it keeps its position BEFORE this turn's user message and request build
-    // (the "summary lands before the next request" contract). Bounded by the
-    // generation deadline; resolves immediately when nothing is pending.
-    const pendingBranchSummary = await awaitPendingBranchSummary(
-      this.workspaceId,
-      // Session dir enables the cross-process pending-marker wait (r48): a
-      // fork registered in another backend has no entry in this process.
-      {
-        sessionDir: path.join(this.config.sessionsDir, this.workspaceId),
-        locks: this.historyService.locks,
-      }
-    );
-    // Workspace removal disposes the session and cancels the summary writer
-    // while this send is parked on the await above; every append between here
-    // and the late pre-stream disposed check would recreate the session
-    // directory removal is about to delete. Bail exactly like that check
-    // (nothing durable has been persisted for this turn yet, so a plain Ok is
-    // safe — no monitor wake can be past its point of no return here).
-    if (this.coordinator.disposed) {
-      return Ok(undefined);
-    }
-    if (pendingBranchSummary) {
-      // The renderer loaded history before the background row landed; surface
-      // it without requiring a reload.
-      this.emitChatEvent({ ...pendingBranchSummary, type: "message" });
-    }
-
     // The shared completion owns the edit reservation: a reentrant PREPARING observer
     // may retire admission back to idle, but queued work must still wait for failure cleanup.
     if (editMessageId) {
@@ -5800,28 +5763,6 @@ export class AgentSession {
       if (truncateResult.success) {
         editTailTruncated = true;
         editTailDelete.sequences = historySequencesOf(truncateResult.data.removedMessages);
-        // RLM mode: summarize the truncated tail into a durable labeled row
-        // BEFORE the edited user message is appended and this turn's request is
-        // built (log purity by construction). Best-effort with a hard deadline —
-        // never blocks or fails the edit beyond that bound. Registered (r57
-        // P1): workspace removal racing this await must find a cancellation
-        // handle in clearPendingBranchSummary, or the writer's late append
-        // could recreate the just-deleted session directory.
-        const branchSummaryMessage = await runInlineAbandonedBranchSummary({
-          historyService: this.historyService,
-          aiService: this.aiService,
-          workspaceId: this.workspaceId,
-          abandonedMessages: truncateResult.data.removedMessages,
-          isExperimentEnabled: (experimentId) => this.windowExperimentSet().has(experimentId),
-          // Side-channel spend must reach session usage / the cost UI.
-          ...(this.sessionUsageService ? { sessionUsageService: this.sessionUsageService } : {}),
-        });
-        if (branchSummaryMessage) {
-          // The renderer just truncated its visible chat; surface the durable
-          // summary row without requiring a history reload.
-          this.flushEditTailDelete(editTailDelete);
-          this.emitChatEvent({ ...branchSummaryMessage, type: "message" });
-        }
       }
     }
 
@@ -5891,30 +5832,23 @@ export class AgentSession {
     }
     let modelForStream = optionsForStream.model;
 
-    // RLM keep-recent floor: stamp compaction requests (manual /compact,
-    // mid-stream forced, idle) with the durable tail-start sequence before the
-    // row is persisted. No-op when RLM is off.
-    const stampedMuxMetadata =
-      isCompactionRequest && typedMuxMetadata?.type === "compaction-request"
-        ? await this.withKeepRecentTailStamp(
-            classifyUserTurn
-              ? await this.withAutoRoutedFollowUp(
-                  typedMuxMetadata,
-                  optionsForStream,
-                  routingDimensions,
-                  cancelSignal,
-                  attempt
-                )
-              : typedMuxMetadata
+    const routedMuxMetadata =
+      isCompactionRequest && typedMuxMetadata?.type === "compaction-request" && classifyUserTurn
+        ? await this.withAutoRoutedFollowUp(
+            typedMuxMetadata,
+            optionsForStream,
+            routingDimensions,
+            cancelSignal,
+            attempt
           )
         : typedMuxMetadata;
     // A manual /compact whose follow-up the hooks checked: that run's context belongs to the
     // follow-up (the message the model acts on), so it travels there instead of onto this
     // summarization request. Context from texts batched behind the request stays on this row.
     const persistedMuxMetadata =
-      pluginSend.followUpHook != null && stampedMuxMetadata?.type === "compaction-request"
-        ? withHookedCompactionFollowUp(stampedMuxMetadata, pluginSend.followUpHook.context)
-        : stampedMuxMetadata;
+      pluginSend.followUpHook != null && routedMuxMetadata?.type === "compaction-request"
+        ? withHookedCompactionFollowUp(routedMuxMetadata, pluginSend.followUpHook.context)
+        : routedMuxMetadata;
 
     const userMessage = createMuxMessage(
       messageId,
@@ -6037,7 +5971,7 @@ export class AgentSession {
       contextBudgetPrefix[0]?.metadata?.muxMetadata?.type === "context-window-rollover";
     // Pre-turn rows cannot ride the on-send compaction follow-up (its durable
     // metadata carries only text + send options), and compacting a payload row
-    // away would dangle the trigger's message-ID reference. Family sends are
+    // away would dangle the trigger's message-ID reference. Agent messages are
     // small and bounded, so skip on-send compaction for them; mid-stream
     // forcing still protects the context limit.
     const hasPreTurnMessages = (internal?.preTurnMessages?.length ?? 0) > 0;
@@ -6148,7 +6082,7 @@ export class AgentSession {
 
     // r41: reject before persisting the turn's rows when a context-discarding
     // mutation is in flight or completed after this send entered — otherwise
-    // rows composed against the discarded context (snapshots, family
+    // rows composed against the discarded context (snapshots, agent message
     // payloads, the user row) land in the fresh transcript even though the
     // PREPARING gate below refuses the turn. Still pre-acceptance here, so a
     // plain Err keeps cancellation/rollback contracts clean. Mutations also
@@ -6258,8 +6192,8 @@ export class AgentSession {
     // exit. They still join the rollback set for in-process failures.
     // hasPreTurnMessages implies autoCompactionMessage === null (exempted above).
     for (const preTurnMessage of internal?.preTurnMessages ?? []) {
-      // Family payloads are the only producer today: synthetic assistant rows
-      // only, so a future caller cannot smuggle user-role content past the
+      // Agent message payloads are the only producer today: synthetic assistant
+      // rows only, so a future caller cannot smuggle user-role content past the
       // provenance rules or non-synthetic rows past queue/restore projections.
       assert(
         preTurnMessage.role === "assistant" && preTurnMessage.metadata?.synthetic === true,
@@ -6438,11 +6372,8 @@ export class AgentSession {
     }
 
     if (contextRollover) {
-      // Branch summaries must remain discoverable if the append/rollback failed. Only
-      // discard their registration once the new window has crossed the rollback horizon.
       this.contextController.clearBudgetState();
       (internal?.onContextWindowRollover ?? this.onContextWindowRollover)?.();
-      await clearPendingBranchSummary(this.workspaceId);
     } else if (tokenBudgetActive) {
       this.contextController.onSendAccepted(userMessage, contextBudgetPrefix);
     }
@@ -7422,7 +7353,6 @@ export class AgentSession {
       this.acceptedFileSnapshotBaseline = copiedFileBaseline;
       this.contextController.clearBudgetState();
       this.onContextWindowRollover?.();
-      await clearPendingBranchSummary(this.workspaceId);
       if (!this.coordinator.isCurrentTurn(turn) || !this.coordinator.isCurrentOperation(operation))
         return Ok(undefined);
       for (const row of rows) this.emitChatEvent({ ...row, type: "message" });
@@ -7849,28 +7779,6 @@ export class AgentSession {
     };
   }
 
-  /** True when RLM-mode history behaviors (keep-recent compaction floor) apply. */
-  private isRlmCompactionEnabled(): boolean {
-    return isRlmModeEnabled((experimentId) => this.windowExperimentSet().has(experimentId));
-  }
-
-  /**
-   * Compute the durable keep-recent stamp for a compaction request (RLM mode).
-   *
-   * The stamp records the historySequence where the preserved tail starts so
-   * live request assembly, compaction completion, and replay all derive the
-   * exact same tail from durable rows. Returns undefined when RLM is off,
-   * when history cannot be read (self-healing: compaction proceeds without a
-   * tail), or when the tail clamps away entirely.
-   */
-  private computeKeepRecentTailStamp(): Promise<{ startHistorySequence: number } | undefined> {
-    return computeKeepRecentTailStamp(
-      this.historyService,
-      this.workspaceId,
-      this.isRlmCompactionEnabled()
-    );
-  }
-
   /**
    * A user-built compaction request (`/compact` plus a follow-up, or compact-and-retry after
    * a context overflow) is never routed itself, but the follow-up it carries is the user's
@@ -7917,14 +7825,6 @@ export class AgentSession {
         },
       },
     };
-  }
-
-  /** Stamp a compaction-request metadata payload with the keep-recent tail (no-op when RLM is off). */
-  private async withKeepRecentTailStamp(
-    metadata: Extract<MuxMessageMetadata, { type: "compaction-request" }>
-  ): Promise<MuxMessageMetadata> {
-    const stamp = await this.computeKeepRecentTailStamp();
-    return stamp === undefined ? metadata : { ...metadata, keepRecentTail: stamp };
   }
 
   // Request construction stays session-owned: it resolves live workspace compact settings
@@ -9295,7 +9195,7 @@ export class AgentSession {
       const postCompactionAttachments =
         disablePostCompactionAttachments === true || preparedRequest != null || leaseRefusal != null
           ? null
-          : await this.getPostCompactionAttachmentsIfNeeded(this.isRlmCompactionEnabled());
+          : await this.getPostCompactionAttachmentsIfNeeded();
       if (isStreamStartAborted()) {
         return Ok(undefined);
       }
@@ -10798,11 +10698,13 @@ export class AgentSession {
       if (handled) {
         // Dispatch follow-up AFTER reset so it can set its own stream state. Child lifecycle
         // settlement defers only when this durable continuation was actually accepted.
-        // RLM keep-recent floor: when tail copies were appended the summary is
-        // not the last row, so target it by ID (stashed in onCompactionComplete).
-        const rlmSummaryId = this.pendingCompactionFollowUpSummaryId;
+        // When tail copies were appended the summary is not the last row, so
+        // target it by ID (stashed in onCompactionComplete).
+        const tailCopySummaryId = this.pendingCompactionFollowUpSummaryId;
         this.coordinator.recordCompactionSummary(null);
-        continuedAfterCompaction = await this.dispatchPendingFollowUp(rlmSummaryId ?? undefined);
+        continuedAfterCompaction = await this.dispatchPendingFollowUp(
+          tailCopySummaryId ?? undefined
+        );
         if (
           !this.coordinator.isCurrentTurn(turn) ||
           !this.coordinator.isCurrentOperation(operation)
@@ -11631,8 +11533,8 @@ export class AgentSession {
    * During that window the session looks idle (turnPhase IDLE, no stream,
    * the original send's preflight already settled), but interruptForCompaction
    * will imminently call sendMessage directly — bypassing WorkspaceService
-   * entry accounting — so context-discarding mutations and refine publication
-   * must treat it as turn work and refuse.
+   * entry accounting — so context-discarding mutations must treat it as turn
+   * work and refuse.
    */
   hasActiveOrPendingTurnWork(): boolean {
     return this.isBusy() || this.midStreamCompactionPending;
@@ -11685,8 +11587,8 @@ export class AgentSession {
    * Block new turn admission while a context-discarding history mutation
    * (reset, full clear, destructive replace) runs (r40). Unlike
    * edit reservations this does NOT claim busy-ness — the holder requires an
-   * idle session — it refuses turn starts during the mutation's awaits
-   * (refine drain + cross-process lock, up to seconds) that would otherwise
+   * idle session — it refuses turn starts during the mutation's awaits (up
+   * to seconds) that would otherwise
    * snapshot the about-to-be-discarded transcript and stream across the
    * mutation, repopulating the cleared context with derived output.
    *
@@ -13117,7 +13019,7 @@ export class AgentSession {
         return false;
       }
       // Same staleness rule as the startup-recovery branch below: background
-      // writers (family-message and refine-summary rows) can append between
+      // writers (such as agent peer messages) can append between
       // the compaction boundary committing and this stream-end dispatch. Any
       // non-copy row after the targeted summary means the follow-up would
       // continue after unrelated content — do not fire. Model-hidden records
@@ -13184,7 +13086,7 @@ export class AgentSession {
         summaryMessage = newestVisible;
       }
 
-      // RLM keep-recent floor: preserved-tail copies sit after the boundary,
+      // Preserved-tail copies (continuous compaction) sit after the boundary,
       // so "compaction just completed" means the epoch is exactly
       // [summary, ...tail copies]. Any non-copy row after the summary means
       // something else happened and the follow-up must not fire (same
@@ -13905,9 +13807,7 @@ export class AgentSession {
    *
    * @returns Attachments to inject, or null if none needed
    */
-  private async getPostCompactionAttachmentsIfNeeded(
-    includeReadFiles: boolean
-  ): Promise<PostCompactionAttachment[] | null> {
+  private async getPostCompactionAttachmentsIfNeeded(): Promise<PostCompactionAttachment[] | null> {
     // Check if compaction just occurred (immediate injection with cached post-compaction state)
     const pendingState = await this.contextController.compaction.peekPendingState();
     if (pendingState !== null) {
@@ -13923,9 +13823,9 @@ export class AgentSession {
       return this.buildAttachmentsFromContext({
         diffs: pendingState.diffs,
         loadedSkills: pendingState.loadedSkills,
-        // Read tracking is internal bookkeeping in both modes but only ever
-        // model-visible in RLM mode, keeping RLM-off prompts byte-identical.
-        readFilePaths: includeReadFiles ? pendingState.readFiles : [],
+        // Read tracking feeds continuous compaction's attachments; full compaction never
+        // surfaces it.
+        readFilePaths: [],
         // Compaction just completed, so every already-completed report predates the boundary.
         // Wall clock: TaskService and WorkflowService stamp report completion with Date.now() (#7282).
         reportsCompletedBeforeMs: nodeClock.nowMs(),
@@ -13940,7 +13840,7 @@ export class AgentSession {
       const warm = await this.contextController.compaction.peekCarryoverState();
       this.pendingPostCompactionStateToAcknowledge = warm;
       this.turnsSinceLastAttachment = 0;
-      return this.generatePostCompactionAttachments(includeReadFiles, warm);
+      return this.generatePostCompactionAttachments(warm);
     }
 
     return null;
@@ -13950,7 +13850,6 @@ export class AgentSession {
    * Generate post-compaction attachments by extracting diffs and loaded skills from message history.
    */
   private async generatePostCompactionAttachments(
-    includeReadFiles: boolean,
     warm: Awaited<ReturnType<CompactionHandler["peekCarryoverState"]>>
   ): Promise<PostCompactionAttachment[]> {
     // getHistoryFromLatestBoundary already returns only the active compaction epoch,
@@ -13968,11 +13867,6 @@ export class AgentSession {
         await this.historyService.readBridgedCalls(this.workspaceId)
       ),
     ]);
-    // Mirror loadedSkills: cumulative pre-boundary reads carried in memory,
-    // merged with reads from the current epoch (newest-first, capped).
-    const readFilePaths = includeReadFiles
-      ? mergeReadFilePaths(warm?.readFiles ?? [], extractReadFilePaths(historyResult.data))
-      : [];
 
     // Reports completed before the latest boundary had their tool results summarized away;
     // anything newer is still visible in the active epoch and would be redundant.
@@ -13983,7 +13877,7 @@ export class AgentSession {
     return this.buildAttachmentsFromContext({
       diffs: fileDiffs,
       loadedSkills,
-      readFilePaths,
+      readFilePaths: [],
       // Wall clock, like the boundary timestamp: report times come from Date.now() (#7282).
       reportsCompletedBeforeMs: boundaryTimestampMs ?? nodeClock.nowMs(),
     });
@@ -13997,7 +13891,7 @@ export class AgentSession {
   private async buildAttachmentsFromContext(context: {
     diffs: FileEditDiff[];
     loadedSkills: LoadedSkillSnapshot[];
-    /** RLM read tracking (already gated by the caller); empty means "do not surface". */
+    /** Read tracking (continuous compaction only); empty means "do not surface". */
     readFilePaths: string[];
     /** Cutoff for the completed-reports index: reports completed before this were summarized away. */
     reportsCompletedBeforeMs: number;

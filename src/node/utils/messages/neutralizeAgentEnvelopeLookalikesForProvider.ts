@@ -222,8 +222,8 @@ export function replayAgentMessagePayloadsAsToolResults(messages: MuxMessage[]):
 function readAgentMessageDelivery(msg: MuxMessage): AgentMessageEnvelope | null {
   const peer = getAuthenticAgentPeerPayload(msg);
   if (peer != null) return peer.envelope;
-  // Family-message rows (task_message_parent, task_message_sibling) have no envelope: the
-  // sender comes from the header the server writes before the sender's bytes. A row whose
+  // Family-message rows (old histories; the tools that wrote them are removed) have no envelope:
+  // the sender comes from the header the server wrote before the sender's bytes. A row whose
   // header does not parse stays an assistant row.
   const [part] = msg.parts;
   const text =

@@ -60,6 +60,18 @@ describe("getToolComponent", () => {
     }
   });
 
+  test("renders saved calls of the removed RLM and family messaging tools generically", () => {
+    // Old transcripts keep these calls; their tools and schemas are gone.
+    const saved = [
+      ["task_message_parent", { message: "Found it" }, { status: "sent" }],
+      ["task_message_sibling", { task_id: "ws-sibling", message: "Take the parser" }, undefined],
+      ["refinement_rollback", { refinementId: "ref-1" }, { success: true }],
+    ] as const;
+    for (const [toolName, args, result] of saved) {
+      expect(getToolComponent(toolName, args, result)).toBe(GenericToolCall);
+    }
+  });
+
   test("renders legacy file-backed agent_report transcripts", () => {
     expect(
       getToolComponent(

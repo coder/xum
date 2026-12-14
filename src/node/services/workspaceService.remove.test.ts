@@ -6,13 +6,12 @@ import * as fsPromises from "fs/promises";
 import { tmpdir } from "os";
 import path from "path";
 import { Err, Ok, type Result } from "@/common/types/result";
-import { SCRATCH_PROJECT_CONFIG_KEY } from "@/common/constants/scratch";
 import { configFilePath, type Config } from "@/node/config";
 import { createTestProject, projectWorkspace, saveWorkspaces } from "./taskService.testHarness";
 import type { SessionTimingService } from "./sessionTimingService";
 import type { SessionUsageService } from "./sessionUsageService";
 import type { AIService } from "./aiService";
-import type { FrontendWorkspaceMetadata, WorkspaceMetadata } from "@/common/types/workspace";
+import type { FrontendWorkspaceMetadata } from "@/common/types/workspace";
 import { makeAgentTaskIntegrationFake } from "./taskWorkspaceSeam.testUtils";
 import { resolveWorkspaceMemoryOwnerId } from "./memoryWorkspaceOwner";
 import { isWorkspaceRemovalTombstoned } from "./workspaceRemoval";
@@ -1401,17 +1400,17 @@ describe("WorkspaceService deleteWorktree", () => {
 describe("WorkspaceService.remove usage-rollup ordering", () => {
   test("usage recorded while draining background producers reaches the parent rollup", async () => {
     // Codex round 13: the child's usage snapshot was read BEFORE the
-    // cancel-and-drain calls for the pending branch summary and in-flight
-    // /refine pass. A draining producer records headless usage as it
-    // settles, so that spend landed after the snapshot and was permanently
-    // lost from parent accounting (the child is deleted with no second
-    // rollup). Drains must complete before the snapshot is read.
+    // cancel-and-drain calls for the background producers (pending branch
+    // summary, status page agent pass). A draining producer records headless
+    // usage as it settles, so that spend landed after the snapshot and was
+    // permanently lost from parent accounting (the child is deleted with no
+    // second rollup). Drains must complete before the snapshot is read.
     const projectDir = await fsPromises.mkdtemp(path.join(tmpdir(), "mux-rollup-"));
     const parentId = "rollup-parent-ws";
     const childId = "rollup-child-ws";
     try {
-      // Fake usage ledger: the draining refine pass records the child's
-      // spend only when cancelInFlightRefinePass runs (modelling a settle-
+      // Fake usage ledger: the draining status page agent pass records the
+      // child's spend only when cancelInFlightPass runs (modelling a settle-
       // time recordHeadlessUsage write).
       const usageByWorkspace = new Map<string, Record<string, unknown>>();
       const rollupCalls: Array<{ parent: string; child: string; byModel: object }> = [];
@@ -1424,15 +1423,6 @@ describe("WorkspaceService.remove usage-rollup ordering", () => {
           return Promise.resolve({ didRollUp: true });
         },
       } as unknown as SessionUsageService;
-      const cancelInFlightRefinePass = mock((workspaceId: string) => {
-        // The drained pass settles and records its spend against the child.
-        usageByWorkspace.set(workspaceId, {
-          ...usageByWorkspace.get(workspaceId),
-          "anthropic:claude-sonnet-4-5": { input: { tokens: 42, cost_usd: 0.01 } },
-        });
-        return Promise.resolve();
-      });
-      // A status page agent pass records its usage as it settles too.
       const cancelInFlightPass = mock((workspaceId: string) => {
         usageByWorkspace.set(workspaceId, {
           ...usageByWorkspace.get(workspaceId),
@@ -1447,21 +1437,17 @@ describe("WorkspaceService.remove usage-rollup ordering", () => {
         { path: projectDir, id: parentId, name: parentId },
         { path: projectDir, id: childId, name: childId, parentWorkspaceId: parentId },
       ]);
-      service.setRefinePassCanceller({ cancelInFlightRefinePass });
       service.setStatusPageAgentCanceller({ cancelInFlightPass });
 
       const result = await service.remove(childId);
       expect(result.success).toBe(true);
-      expect(cancelInFlightRefinePass).toHaveBeenCalled();
+      expect(cancelInFlightPass).toHaveBeenCalled();
 
       // The drain-recorded spend made it into the parent rollup snapshot.
       expect(rollupCalls).toHaveLength(1);
       expect(rollupCalls[0].parent).toBe(parentId);
       expect(rollupCalls[0].child).toBe(childId);
-      expect(Object.keys(rollupCalls[0].byModel).sort()).toEqual([
-        "anthropic:claude-haiku-5-5",
-        "anthropic:claude-sonnet-4-5",
-      ]);
+      expect(Object.keys(rollupCalls[0].byModel)).toEqual(["anthropic:claude-haiku-5-5"]);
     } finally {
       await fsPromises.rm(projectDir, { recursive: true, force: true });
     }
@@ -1546,69 +1532,6 @@ describe("WorkspaceService.remove usage-rollup ordering", () => {
     } finally {
       createRuntimeSpy.mockRestore();
       await fsPromises.rm(projectDir, { recursive: true, force: true });
-    }
-  });
-});
-
-describe("WorkspaceService.remove checkout-deletion ordering", () => {
-  test("an admitted apply's checkout write completes before removal deletes the workdir", async () => {
-    // Codex round 15: the refine drain ran AFTER runtime/workdir deletion, so
-    // an admitted /refine apply's agent_skill_write could race checkout
-    // deletion — recreating .mux/skills inside the deleted tree (orphaned
-    // state) or failing midway with the failure swallowed. The drain must
-    // complete before any disk mutation.
-    await using harness = await createWorkspaceServiceHarness();
-    const { config, service, aiService } = harness;
-    const scratchId = "scratch-apply-race";
-    const scratchDir = path.join(config.rootDir, "scratch", scratchId);
-    try {
-      await fsPromises.mkdir(scratchDir, { recursive: true });
-      await config.editConfig((cfg) => {
-        cfg.projects.set(SCRATCH_PROJECT_CONFIG_KEY, {
-          workspaces: [{ path: scratchDir, id: scratchId, name: scratchId, kind: "scratch" }],
-        });
-        return cfg;
-      });
-      const scratchMetadata: WorkspaceMetadata = {
-        id: scratchId,
-        name: scratchId,
-        projectName: "scratch",
-        projectPath: scratchDir,
-        runtimeConfig: { type: "local" },
-        kind: "scratch",
-      };
-      // Models the admitted apply completing during the drain: it writes a
-      // project skill into the CHECKOUT as it settles. Only the FIRST drain
-      // has an in-flight pass (matching the real idempotent canceller — later
-      // calls find nothing to drain and no-op).
-      let drained = false;
-      const cancelInFlightRefinePass = mock(async () => {
-        if (drained) return;
-        drained = true;
-        await fsPromises.mkdir(path.join(scratchDir, ".mux", "skills", "lesson"), {
-          recursive: true,
-        });
-        await fsPromises.writeFile(
-          path.join(scratchDir, ".mux", "skills", "lesson", "SKILL.md"),
-          "distilled\n"
-        );
-      });
-      spyOn(aiService, "getWorkspaceMetadata").mockResolvedValue(Ok(scratchMetadata));
-      service.setRefinePassCanceller({ cancelInFlightRefinePass });
-
-      const result = await service.remove(scratchId);
-      expect(result.success).toBe(true);
-      expect(cancelInFlightRefinePass).toHaveBeenCalled();
-
-      // The drain's checkout write happened BEFORE workdir deletion, so the
-      // removal deleted everything — no recreated .mux/skills orphan.
-      const workdirExists = await fsPromises.access(scratchDir).then(
-        () => true,
-        () => false
-      );
-      expect(workdirExists).toBe(false);
-    } finally {
-      await fsPromises.rm(scratchDir, { recursive: true, force: true });
     }
   });
 });

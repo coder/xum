@@ -108,24 +108,6 @@ export function workspaceRemovalTombstonePath(rootDir: string, workspaceId: stri
 }
 
 /**
- * Cross-process refine serialization lock path (r66) — OUTSIDE the session
- * directory, for the same reason as historyWriteLockPath (r63): the lock
- * used to live at `<sessionDir>/refine-apply.lock`, and acquireProcessFileLock
- * mkdirs the lock's parent — so a foreign backend's /refine (or a
- * context-discard serialization) landing after removal would RECREATE the
- * deleted session directory just by acquiring the lock. External placement
- * lets removal hold this same lock across its tombstone+delete critical
- * section, serializing with a foreign apply's staged-set/progress writes.
- * (Same mixed-version rolling-upgrade caveat as the history lock; the
- * multi-instance mode this protects is an experimental env flag.)
- */
-export function refineApplyLockPath(rootDir: string, workspaceId: string): string {
-  assert(workspaceId.length > 0, "refineApplyLockPath requires a workspace id");
-  const digest = crypto.createHash("sha256").update(workspaceId).digest("hex").slice(0, 32);
-  return path.join(rootDir, "locks", `refine-apply-${digest}.lock`);
-}
-
-/**
  * True when a durable removal tombstone exists for this workspace. This is
  * the authoritative pre-commit gate for memory/usage writers, so it FAILS
  * CLOSED (r62): only a provable ENOENT means "not removed" — any other
@@ -194,7 +176,7 @@ export async function removeSessionDirUnderMemoryLocks(args: {
    * (see SharedMemoryRemovalAbortedError).
    */
   beforeTombstone?: () => Promise<void>;
-  /** The refine and history locks (phase 4: SessionLocks). Absent: the Node layer. */
+  /** The target and history locks (phase 4: SessionLocks). Absent: the Node layer. */
   locks?: SessionLocks;
   /** Writes the tombstone and deletes the session dir (phase 5: HostFiles). Absent: the Node layer. */
   files?: HostFiles;
@@ -277,7 +259,7 @@ export async function sealSubAgentForRemovalUnderMemoryLocks(args: {
   attemptId: string;
   sharedWorkspaceMemorySessionDir: string;
   beforeTombstone: () => Promise<void>;
-  /** The refine and history locks (phase 4: SessionLocks). Absent: the Node layer. */
+  /** The target and history locks (phase 4: SessionLocks). Absent: the Node layer. */
   locks?: SessionLocks;
   /** Writes the tombstone (phase 5: HostFiles). Absent: the Node layer. */
   files?: HostFiles;
@@ -352,47 +334,24 @@ async function withRemovalLocks(
   // sidecar writers (headless usage) serialize their tombstone check +
   // commit against this same key, closing their check→write window.
   const sessionDirKey = path.resolve(args.sessionDir);
-  {
-    // Refine serialization (r66) — acquired FIRST (r67): a /refine apply in
-    // ANOTHER backend is untouched by the remover's process-local
-    // cancellation and holds this same (session-dir-external) lock across
-    // its staged-set loads, per-edit progress rewrites, and skill/journal
-    // commits. An admitted apply acquires the refine lock and THEN needs the
-    // memory-target and history locks (per-edit mutations + the audit-row
-    // append); if removal took those inner locks before contending on the
-    // refine lock, the two paths would wait in opposite order until timeout,
-    // and an apply that already mutated memory could lose its audit/rollback
-    // record when removal then deletes the retained staged state and session
-    // journal. Refine lock first means admitted applies deterministically
-    // drain before teardown takes the inner locks; an apply starting after
-    // this acquisition refuses on the in-lock tombstone gate in
-    // RefineService. Fail-closed like the other locks: a long apply blocks
-    // removal into the orphan path rather than having the directory deleted
-    // out from under its writes.
-    await using _refineLock = await locks.acquireProcessFileLock({
-      lockPath: refineApplyLockPath(args.rootDir, args.workspaceId),
-      timeoutMs: 10_000,
-      label: "refine serialization lock (removal)",
-    });
-    await withTargetMutationLocks(
-      args.rootDir,
-      [sessionDirKey, workspaceMemoryKey, sessionMemoryKey, sharedMemoryKey, ...ownerMemoryKeys],
-      async () => {
-        // History append serialization (r63): a foreign backend's in-flight
-        // stream can be mid-append under the history write lock; acquiring
-        // that same (session-dir-external) lock here means the append either
-        // commits before the deletion below or starts afterwards and hits
-        // HistoryService's in-lock tombstone gate.
-        await using _historyLock = await locks.acquireProcessFileLock({
-          lockPath: historyWriteLockPath(args.rootDir, args.workspaceId),
-          timeoutMs: 10_000,
-          label: "history write lock (removal)",
-        });
-        await body();
-      },
-      locks
-    );
-  }
+  await withTargetMutationLocks(
+    args.rootDir,
+    [sessionDirKey, workspaceMemoryKey, sessionMemoryKey, sharedMemoryKey, ...ownerMemoryKeys],
+    async () => {
+      // History append serialization (r63): a foreign backend's in-flight
+      // stream can be mid-append under the history write lock; acquiring
+      // that same (session-dir-external) lock here means the append either
+      // commits before the deletion below or starts afterwards and hits
+      // HistoryService's in-lock tombstone gate.
+      await using _historyLock = await locks.acquireProcessFileLock({
+        lockPath: historyWriteLockPath(args.rootDir, args.workspaceId),
+        timeoutMs: 10_000,
+        label: "history write lock (removal)",
+      });
+      await body();
+    },
+    locks
+  );
 }
 
 /**

@@ -259,26 +259,12 @@ describe("xum CLI", () => {
       expect(result.output).toContain('Unknown or unsupported experiment "constructor"');
     });
 
-    test("rlm-mode experiment is accepted", async () => {
-      // Use a nonexistent dir so the run fails AFTER experiment parsing
-      // without starting a session.
-      const result = await runRunDirect([
-        "-e",
-        "rlm-mode",
-        "-e",
-        "programmatic-tool-calling",
-        "--dir",
-        "/nonexistent/path/that/does/not/exist",
-        "test message",
-      ]);
-      expect(result.exitCode).toBe(1);
-      expect(result.output).not.toContain("Unknown or unsupported experiment");
-    });
-
     test("promoted and retired experiment IDs are accepted as no-ops", async () => {
       const result = await runRunDirect([
         "-e",
         "advisor-tool",
+        "-e",
+        "rlm-mode",
         "-e",
         "tool-search",
         "-e",

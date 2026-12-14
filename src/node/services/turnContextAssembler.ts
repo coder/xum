@@ -34,7 +34,6 @@ import {
 } from "@/browser/utils/messages/modelMessageTransform";
 import type { Instructions, ModelMessage, Tool } from "ai";
 import { sliceMessagesForProviderFromLatestContextBoundary } from "@/common/utils/messages/compactionBoundary";
-import { excludeKeepRecentTailForCompactionRequest } from "@/common/utils/messages/keepRecentTail";
 import type { CountCompactionRowTokens } from "@/common/utils/messages/compactionRowSizing";
 import { trimCompactionInput } from "@/common/utils/messages/trimCompactionInput";
 import { createCompactionRowCounter, projectCompactionInput } from "./compactionInputSizing";
@@ -170,8 +169,7 @@ export function selectActiveContextMessages(messages: MuxMessage[]): MuxMessage[
   const boundarySlicedMessages = sliceMessagesForProviderFromLatestContextBoundary(
     placeRowsAfterTheTurnThatMissedThem(messages)
   );
-  // RLM keep-recent floor: a stamped compaction request summarizes only the older head.
-  return excludeKeepRecentTailForCompactionRequest(boundarySlicedMessages.filter(keepContextRow));
+  return boundarySlicedMessages.filter(keepContextRow);
 }
 
 export function prepareProviderRequestMessages(

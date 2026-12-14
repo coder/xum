@@ -17,8 +17,6 @@ const context = {
   experiments: {
     memory: false,
     memoryConsolidation: false,
-    rlm: false,
-    programmaticToolCalling: false,
   },
 };
 const suggestion = (replacement: string): SlashSuggestion => ({

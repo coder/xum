@@ -13,8 +13,6 @@ import { applyToolPolicyAndExperiments } from "./toolAssembly";
 import { buildToolsetManifest } from "./turnEnvelope";
 import { sandboxHostService } from "@/node/services/sandbox/sandboxHostService";
 import { DisposableTempDir } from "@/node/services/tempDir";
-import { appendRefinementEvent } from "@/node/services/refinement/refinementJournal";
-import { listRefinements } from "@/node/services/refinement/refinementRollback";
 import { createFileEditInsertTool } from "./tools/file_edit_insert";
 import { createFileEditReplaceStringTool } from "./tools/file_edit_replace_string";
 import { getTestDeps } from "./tools/testHelpers";
@@ -567,7 +565,7 @@ describe("a policy that denies code_execution stops PTC (#7028)", () => {
   );
 });
 
-describe("persistent kernel graduation (RLM mode)", () => {
+describe("persistent kernel mount (env override)", () => {
   const originalEnv = process.env.MUX_SANDBOX_PERSISTENT_MOUNTS;
 
   beforeEach(() => {
@@ -584,13 +582,12 @@ describe("persistent kernel graduation (RLM mode)", () => {
   });
 
   async function assembleCodeExecution(opts: {
-    rlm?: boolean;
     sandbox?: { workspaceId: string; sessionDir: string };
   }): Promise<Tool> {
     const tools = await applyToolPolicyAndExperiments({
       allTools: { file_read: executableTool("Read a file") },
       effectiveToolPolicy: undefined,
-      experiments: { programmaticToolCalling: true, rlm: opts.rlm },
+      experiments: { programmaticToolCalling: true },
       emitNestedToolEvent: () => undefined,
       sandbox: opts.sandbox,
     });
@@ -605,30 +602,9 @@ describe("persistent kernel graduation (RLM mode)", () => {
     )) as { success: boolean; result?: unknown };
   }
 
-  test("rlm on: persistent mount is used — vars survive across two invocations in one session", async () => {
-    using tmp = new DisposableTempDir("tool-assembly-rlm-on");
-    const scopeKey = "ws-tool-assembly-rlm-on";
-    try {
-      const codeExecution = await assembleCodeExecution({
-        rlm: true,
-        sandbox: { workspaceId: scopeKey, sessionDir: tmp.path },
-      });
-      expect(codeExecution.description).toContain("Persistent kernel");
-
-      const first = await run(codeExecution, "vars.total = 40; return vars.total;");
-      expect(first.success).toBe(true);
-      expect(first.result).toBe(40);
-
-      const second = await run(codeExecution, "vars.total += 2; return vars.total;");
-      expect(second.success).toBe(true);
-      expect(second.result).toBe(42);
-    } finally {
-      await sandboxHostService.disposeScope(scopeKey);
-    }
-  });
-
   test("a refused file_read leaves no mux.load", async () => {
-    using tmp = new DisposableTempDir("tool-assembly-rlm-load-refused");
+    using tmp = new DisposableTempDir("tool-assembly-load-refused");
+    process.env.MUX_SANDBOX_PERSISTENT_MOUNTS = "1";
     const loaded: string[] = [];
     const kernelFileLoader = (args: { path: string }) => {
       loaded.push(args.path);
@@ -643,14 +619,14 @@ describe("persistent kernel graduation (RLM mode)", () => {
         switchableAgentToolPolicies: [[]],
         callerToolPolicy,
         activeAgentId: "exec",
-        experiments: { programmaticToolCalling: true, rlm: true },
+        experiments: { programmaticToolCalling: true },
         emitNestedToolEvent: () => undefined,
         sandbox: { workspaceId: scopeKey, sessionDir: tmp.path, kernelFileLoader },
       });
       return tools.code_execution;
     };
-    const allowedKey = "ws-tool-assembly-rlm-load-allowed";
-    const refusedKey = "ws-tool-assembly-rlm-load-refused";
+    const allowedKey = "ws-tool-assembly-load-allowed";
+    const refusedKey = "ws-tool-assembly-load-refused";
     try {
       const allowed = await assembleLoad(allowedKey);
       expect((await run(allowed, "return typeof mux.load;")).result).toBe("function");
@@ -664,14 +640,14 @@ describe("persistent kernel graduation (RLM mode)", () => {
     }
   });
 
-  test("rlm off: ephemeral per-call runtime and unchanged description", async () => {
-    using tmp = new DisposableTempDir("tool-assembly-rlm-off");
+  test("without the override: ephemeral per-call runtime and unchanged description", async () => {
+    using tmp = new DisposableTempDir("tool-assembly-ephemeral");
     const withSandbox = await assembleCodeExecution({
-      sandbox: { workspaceId: "ws-tool-assembly-rlm-off", sessionDir: tmp.path },
+      sandbox: { workspaceId: "ws-tool-assembly-ephemeral", sessionDir: tmp.path },
     });
     const withoutSandbox = await assembleCodeExecution({});
 
-    // With the experiment off, sandbox context alone must not change the
+    // Without the override, sandbox context alone must not change the
     // model-visible description (byte-identical to today's ephemeral tool).
     expect(withSandbox.description).toBe(withoutSandbox.description);
     expect(withSandbox.description).not.toContain("Persistent kernel");
@@ -690,66 +666,7 @@ describe("persistent kernel graduation (RLM mode)", () => {
     expect(third.result).toBe("undefined");
   });
 
-  test("refinement_rollback is exposed only with rlm on (and works end-to-end)", async () => {
-    using tmp = new DisposableTempDir("tool-assembly-rlm-rollback");
-    const scopeKey = "ws-tool-assembly-rlm-rollback";
-    const sessionDir = path.join(tmp.path, "sessions", scopeKey);
-    const assemble = (experiments: {
-      programmaticToolCalling?: boolean;
-      rlm?: boolean;
-    }): Promise<Record<string, Tool>> =>
-      applyToolPolicyAndExperiments({
-        allTools: { file_read: executableTool("Read a file") },
-        effectiveToolPolicy: undefined,
-        experiments,
-        emitNestedToolEvent: () => undefined,
-        sandbox: { workspaceId: scopeKey, sessionDir },
-      });
-    try {
-      // RLM off (PTC on): no rollback surface, byte-identical to today.
-      const rlmOff = await assemble({ programmaticToolCalling: true });
-      expect(rlmOff.refinement_rollback).toBeUndefined();
-
-      // rlm flag without the PTC parent: no PTC branch, so no surface either.
-      const ptcOff = await assemble({ rlm: true });
-      expect(ptcOff.refinement_rollback).toBeUndefined();
-      expect(ptcOff.code_execution).toBeUndefined();
-
-      const rlmOn = await assemble({ programmaticToolCalling: true, rlm: true });
-      expect(rlmOn.refinement_rollback).toBeDefined();
-
-      // The wired tool rolls back a seeded skill-write row in the sandbox's
-      // session dir and reports what changed.
-      const skillFile = path.join(tmp.path, "checkout", ".mux", "skills", "s", "SKILL.md");
-      await fsPromises.mkdir(path.dirname(skillFile), { recursive: true });
-      await fsPromises.writeFile(skillFile, "body", "utf-8");
-      await appendRefinementEvent({
-        sessionDir,
-        workspaceId: scopeKey,
-        kind: "skill",
-        action: { op: "write", skillName: "s", filePath: "SKILL.md" },
-        inverse: { op: "delete-files", paths: [skillFile] },
-        evidence: { toolName: "agent_skill_write" },
-      });
-      const rows = await listRefinements(sessionDir);
-      const result = (await rlmOn.refinement_rollback.execute!(
-        { id: rows[0].id, reason: "test rollback" },
-        { toolCallId: "test-call-id", messages: [], context: undefined }
-      )) as { success: boolean; rollbackOf?: string; deleted?: string[] };
-      expect(result.success).toBe(true);
-      expect(result.rollbackOf).toBe(rows[0].id);
-      expect(result.deleted).toEqual([skillFile]);
-      const stillExists = await fsPromises.access(skillFile).then(
-        () => true,
-        () => false
-      );
-      expect(stillExists).toBe(false);
-    } finally {
-      await sandboxHostService.disposeScope(scopeKey);
-    }
-  });
-
-  test("MUX_SANDBOX_PERSISTENT_MOUNTS=1 still opts in without the rlm experiment", async () => {
+  test("MUX_SANDBOX_PERSISTENT_MOUNTS=1 opts in to the persistent mount", async () => {
     using tmp = new DisposableTempDir("tool-assembly-env-mounts");
     const scopeKey = "ws-tool-assembly-env-mounts";
     process.env.MUX_SANDBOX_PERSISTENT_MOUNTS = "1";
@@ -772,11 +689,11 @@ describe("persistent kernel graduation (RLM mode)", () => {
   });
 });
 
-describe("toolset composition (PTC × RLM)", () => {
+describe("toolset composition (PTC)", () => {
   const originalEnv = process.env.MUX_SANDBOX_PERSISTENT_MOUNTS;
 
   beforeEach(() => {
-    // Pin the env override off so RLM gating is exercised via the flag alone.
+    // Pin the env override off so no persistent mount is used.
     delete process.env.MUX_SANDBOX_PERSISTENT_MOUNTS;
   });
 
@@ -802,10 +719,7 @@ describe("toolset composition (PTC × RLM)", () => {
   const assemble = (
     scopeKey: string,
     sessionDir: string,
-    experiments: {
-      programmaticToolCalling?: boolean;
-      rlm?: boolean;
-    },
+    experiments: { programmaticToolCalling?: boolean },
     capabilityGrants?: Parameters<typeof applyToolPolicyAndExperiments>[0]["capabilityGrants"]
   ): Promise<Record<string, Tool>> =>
     applyToolPolicyAndExperiments({
@@ -832,34 +746,15 @@ describe("toolset composition (PTC × RLM)", () => {
     const tools = await assemble("ws-compose-ptc", tmp.path, { programmaticToolCalling: true });
     expect(Object.keys(tools).sort()).toEqual(EXCLUSIVE_NAMES);
     expect(tools.code_execution.description).not.toContain("Persistent kernel");
-    expect(tools.code_execution.description).not.toContain("Kernel-first");
   });
 
-  test("PTC + RLM: kernel-first narrowed set + rollback + kernel-first preamble", async () => {
-    using tmp = new DisposableTempDir("compose-ptc-rlm");
-    try {
-      const tools = await assemble("ws-compose-ptc-rlm", tmp.path, {
-        programmaticToolCalling: true,
-        rlm: true,
-      });
-      expect(Object.keys(tools).sort()).toEqual([...EXCLUSIVE_NAMES, "refinement_rollback"].sort());
-      // agent_report must stay top-level: taskService reads its args from history.
-      expect(tools.agent_report).toBeDefined();
-      const desc = (tools.code_execution as { description?: string }).description ?? "";
-      expect(desc.startsWith("**Kernel-first workflow:**")).toBe(true);
-      expect(desc).toContain("Persistent kernel");
-    } finally {
-      await sandboxHostService.disposeScope("ws-compose-ptc-rlm");
-    }
-  });
-
-  test("PTC + RLM re-applies the grants ceiling to non-bridgeable tools and refinement_rollback", async () => {
-    using tmp = new DisposableTempDir("compose-excl-rlm-grants");
+  test("PTC re-applies the grants ceiling to non-bridgeable tools", async () => {
+    using tmp = new DisposableTempDir("compose-excl-grants");
     try {
       const tools = await assemble(
-        "ws-compose-excl-rlm-grants",
+        "ws-compose-excl-grants",
         tmp.path,
-        { programmaticToolCalling: true, rlm: true },
+        { programmaticToolCalling: true },
         {
           version: 1,
           bridgeTools: { allow: ["file_read"] },
@@ -868,69 +763,25 @@ describe("toolset composition (PTC × RLM)", () => {
         }
       );
       // Grants are a ceiling over the WHOLE model-visible set: non-granted
-      // interaction tools, mcp_prompt_get, and the synthesized
-      // refinement_rollback are all hidden; code_execution stays (exclusive
-      // mode's mandatory entry point — the bridge enforces grants inside).
+      // interaction tools and mcp_prompt_get are hidden; code_execution
+      // stays (exclusive mode's mandatory entry point — the bridge enforces
+      // grants inside).
       expect(Object.keys(tools).sort()).toEqual(["code_execution"]);
     } finally {
-      await sandboxHostService.disposeScope("ws-compose-excl-rlm-grants");
+      await sandboxHostService.disposeScope("ws-compose-excl-grants");
     }
   });
 
-  test("tool policy disables the synthesized refinement_rollback (exact and broad rules)", async () => {
-    // refinement_rollback is synthesized AFTER the assembly-wide policy pass,
-    // so the policy ceiling must be re-applied to it — otherwise even a
-    // disable-everything policy would leave a model-facing tool that can
-    // delete/restore memory and skill files.
-    const assembleWithPolicy = (
-      scopeKey: string,
-      sessionDir: string,
-      policy: Parameters<typeof applyToolPolicyAndExperiments>[0]["effectiveToolPolicy"]
-    ) =>
-      applyToolPolicyAndExperiments({
-        allTools: compositionTools(),
-        effectiveToolPolicy: policy,
-        experiments: { programmaticToolCalling: true, rlm: true },
-        emitNestedToolEvent: () => undefined,
-        sandbox: { workspaceId: scopeKey, sessionDir },
-      });
-
-    using tmp = new DisposableTempDir("compose-rollback-policy");
-    try {
-      const exact = await assembleWithPolicy("ws-rollback-policy", tmp.path, [
-        { regex_match: "refinement_rollback", action: "disable" },
-      ]);
-      expect(exact.refinement_rollback).toBeUndefined();
-      // Only the targeted tool is removed.
-      expect(exact.code_execution).toBeDefined();
-
-      const broad = await assembleWithPolicy("ws-rollback-policy", tmp.path, [
-        { regex_match: ".*", action: "disable" },
-      ]);
-      expect(broad.refinement_rollback).toBeUndefined();
-
-      // Sanity: without a policy the tool is present (guards a silently
-      // over-broad filter that would make the disable assertions vacuous).
-      const none = await assembleWithPolicy("ws-rollback-policy", tmp.path, undefined);
-      expect(none.refinement_rollback).toBeDefined();
-    } finally {
-      await sandboxHostService.disposeScope("ws-rollback-policy");
-    }
-  });
-
-  test("turn-envelope manifest fingerprints the narrowed PTC + RLM toolset", async () => {
+  test("turn-envelope manifest fingerprints the narrowed PTC toolset", async () => {
     using tmp = new DisposableTempDir("compose-envelope");
     try {
       const tools = await assemble("ws-compose-envelope", tmp.path, {
         programmaticToolCalling: true,
-        rlm: true,
       });
       const manifest = buildToolsetManifest(tools);
       // The manifest must describe the actually-narrowed set: bridged-away
       // tools (bash/file_read) never appear, and entries come back sorted.
-      expect(manifest.map((entry) => entry.name)).toEqual(
-        [...EXCLUSIVE_NAMES, "refinement_rollback"].sort()
-      );
+      expect(manifest.map((entry) => entry.name)).toEqual(EXCLUSIVE_NAMES);
       for (const entry of manifest) {
         expect(entry.schemaHash).toMatch(/^[0-9a-f]{64}$/);
       }

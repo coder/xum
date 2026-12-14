@@ -41,10 +41,6 @@ const PORTABLE_DESKTOP_INSTALL_URL = "https://github.com/coder/portabledesktop";
 // nested panel under the parent toggle, since they are no-ops while memory is off.
 const MEMORY_SUB_EXPERIMENT_IDS = subExperimentsOf(EXPERIMENT_IDS.MEMORY);
 
-// Sub-experiments of Programmatic Tool Calling: same nesting treatment — RLM
-// mode is a no-op while PTC is off (code_execution is never assembled).
-const PTC_SUB_EXPERIMENT_IDS = subExperimentsOf(EXPERIMENT_IDS.PROGRAMMATIC_TOOL_CALLING);
-
 // Sub-experiments of Artifacts: the Agent interface view shows an artifact, so it is a no-op
 // while Artifacts is off.
 const ARTIFACTS_SUB_EXPERIMENT_IDS = subExperimentsOf(EXPERIMENT_IDS.ARTIFACTS);
@@ -52,7 +48,6 @@ const ARTIFACTS_SUB_EXPERIMENT_IDS = subExperimentsOf(EXPERIMENT_IDS.ARTIFACTS);
 // Every sub-experiment: hidden from the flat list, since each renders under its parent row.
 const NESTED_SUB_EXPERIMENT_IDS: readonly ExperimentId[] = [
   ...MEMORY_SUB_EXPERIMENT_IDS,
-  ...PTC_SUB_EXPERIMENT_IDS,
   ...ARTIFACTS_SUB_EXPERIMENT_IDS,
 ];
 
@@ -799,7 +794,6 @@ export function ExperimentsSection() {
   const allExperiments = getExperimentList();
   const { api } = useAPI();
   const memoryEnabled = useExperimentValue(EXPERIMENT_IDS.MEMORY);
-  const ptcEnabled = useExperimentValue(EXPERIMENT_IDS.PROGRAMMATIC_TOOL_CALLING);
   const artifactsEnabled = useExperimentValue(EXPERIMENT_IDS.ARTIFACTS);
   const artifactsSubExperimentIds = visibleArtifactsSubExperimentIds(
     useExperimentValue(EXPERIMENT_IDS.ARTIFACTS_AGENT_INTERFACE)
@@ -860,11 +854,6 @@ export function ExperimentsSection() {
               {exp.id === EXPERIMENT_IDS.MEMORY && memoryEnabled && (
                 <ExperimentSettingsPanel>
                   <SubExperimentRows experimentIds={MEMORY_SUB_EXPERIMENT_IDS} />
-                </ExperimentSettingsPanel>
-              )}
-              {exp.id === EXPERIMENT_IDS.PROGRAMMATIC_TOOL_CALLING && ptcEnabled && (
-                <ExperimentSettingsPanel>
-                  <SubExperimentRows experimentIds={PTC_SUB_EXPERIMENT_IDS} />
                 </ExperimentSettingsPanel>
               )}
               {exp.id === EXPERIMENT_IDS.ARTIFACTS && artifactsEnabled && (

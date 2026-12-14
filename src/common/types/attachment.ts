@@ -74,7 +74,7 @@ export interface CompletedReportsIndexAttachment {
 
 /**
  * Compact list of file paths the agent already read in summarized epochs
- * (RLM mode only). Paths only — contents can be re-read on demand — so the
+ * (continuous compaction). Paths only — contents can be re-read on demand — so the
  * model knows what it has already seen without re-reading everything.
  */
 export interface ReadFilesReferenceAttachment {

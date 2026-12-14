@@ -35,15 +35,13 @@ struct CompactionSettingsTests {
         #expect(CompactionSettings.threshold(atStop: CompactionSettings.stop(for: 95)) == 90)
     }
 
-    @Test func rolloverNeedsTokenBudgetAndMemoryAndYieldsToContinuousAndRLM() {
+    @Test func rolloverNeedsTokenBudgetAndMemoryAndYieldsToContinuous() {
         func rollover(_ on: [String]) -> Bool {
             CompactionSettings.rolloverEnabled(.object(Dictionary(uniqueKeysWithValues: on.map { ($0, JSONValue.bool(true)) })))
         }
         #expect(rollover([Experiment.tokenBudget, Experiment.memory]))
         #expect(!rollover([Experiment.tokenBudget]))
         #expect(!rollover([Experiment.tokenBudget, Experiment.memory, Experiment.continuousCompaction]))
-        #expect(!rollover([Experiment.tokenBudget, Experiment.memory, Experiment.programmaticToolCalling, Experiment.rlm]))
-        #expect(rollover([Experiment.tokenBudget, Experiment.memory, Experiment.rlm]))
         #expect(!CompactionSettings.rolloverEnabled(nil))
     }
 

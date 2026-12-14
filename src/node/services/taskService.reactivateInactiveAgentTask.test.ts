@@ -334,7 +334,7 @@ describe("TaskService.reactivateInactiveAgentTask", () => {
         return override?.() === true || original(...args);
       };
     };
-    tap(svc, "appendFamilyPayloadRows", "append");
+    tap(svc, "appendAgentMessagePayloadRows", "append");
     tap(svc, "settleChildGoalPause", "goal-pause");
     tap(svc, "reawakeningOvertakenByStop", "overtaken", () => hooks.overtaken === true);
     tap(ledger, "hasLiveReawakening", "live?", () => hooks.live === true);
@@ -380,10 +380,10 @@ describe("TaskService.reactivateInactiveAgentTask", () => {
         (
           taskService as unknown as {
             dispatchTrustedDescendantMessage(
-              ...args: [string, string, string, "turn-end", "ancestor", typeof options]
+              ...args: [string, string, string, "turn-end", typeof options]
             ): ReturnType<TaskService["sendMessageToDescendantAgentTask"]>;
           }
-        ).dispatchTrustedDescendantMessage(PARENT, CHILD, MESSAGE, "turn-end", "ancestor", options),
+        ).dispatchTrustedDescendantMessage(PARENT, CHILD, MESSAGE, "turn-end", options),
       wakeSend,
       wake: () =>
         taskService.reactivateInactiveAgentTaskFromBashMonitorWake(CHILD, MESSAGE, wakeSend),
@@ -391,7 +391,7 @@ describe("TaskService.reactivateInactiveAgentTask", () => {
   }
 
   const preTurnRow = () =>
-    createMuxMessage("pre-turn-row", "assistant", "Sibling note", { synthetic: true });
+    createMuxMessage("pre-turn-row", "assistant", "Agent message", { synthetic: true });
 
   test("a removal marker read at the decision refuses before the unarchive", async () => {
     const h = await setup({ pendingRemoval: MARKER });

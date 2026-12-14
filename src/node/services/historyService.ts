@@ -3820,7 +3820,7 @@ export class HistoryService {
    * in-process history mutex cannot exclude a second backend
    * (XUM_ALLOW_MULTIPLE_INSTANCES=1) writing the same chat.jsonl: plain
    * appends are O_APPEND and never delete foreign rows, but every
-   * read-modify-write that atomically replaces the file — the family-message
+   * read-modify-write that atomically replaces the file — the agent-message
    * batch, updateHistory's row finalization, deletes, truncations, boundary
    * persistence — would silently revert or delete a foreign row landing
    * between its read and its replace. ALL mutation paths therefore hold this
@@ -4032,7 +4032,7 @@ export class HistoryService {
 
   /**
    * Append several messages as ONE durable write (a single JSONL append).
-   * Family-message delivery persists its payload row(s) and the trigger's
+   * Agent message delivery persists its payload row(s) and the trigger's
    * user row atomically so a crash between separate appends cannot strand a
    * payload without the turn that delivers it (r32) — in-process rollback
    * cannot repair that window. Sequences are assigned in array order under
@@ -5252,11 +5252,11 @@ export class HistoryService {
 
   /**
    * Atomically persist a compaction boundary together with its preserved
-   * keep-recent tail copies (RLM keep-recent floor) in ONE file commit.
+   * preserved tail copies (continuous compaction) in ONE file commit.
    *
    * Why one commit: the boundary write seals the previous epoch — request
-   * assembly starts at the new boundary and the summarizer already excluded
-   * the stamped tail rows from the summary. If the boundary became durable
+   * assembly starts at the new boundary and the summary already folded away
+   * the rows before the tail. If the boundary became durable
    * while the copies were appended row-by-row, a crash or failure between
    * the two would leave the tail suffix permanently absent from provider
    * context with no recovery marker. A single writeFileAtomic (temp+rename,
