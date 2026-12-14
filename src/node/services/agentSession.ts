@@ -1289,7 +1289,7 @@ interface SendMessageInternalOptions {
   onTurnAdmissionCommitted?: () => void;
   /**
    * Synthetic assistant rows persisted immediately before this turn's user
-   * row (family-message payloads). Persisting them inside turn admission —
+   * row (agent message payloads). Persisting them inside turn admission —
    * instead of a direct history append from the sender — keeps them out of
    * another turn's PREPARING window, where they could land between that
    * turn's user row and its assistant response (consecutive assistant
@@ -6017,7 +6017,7 @@ export class AgentSession {
       contextBudgetPrefix[0]?.metadata?.muxMetadata?.type === "context-window-rollover";
     // Pre-turn rows cannot ride the on-send compaction follow-up (its durable
     // metadata carries only text + send options), and compacting a payload row
-    // away would dangle the trigger's message-ID reference. Family sends are
+    // away would dangle the trigger's message-ID reference. Agent messages are
     // small and bounded, so skip on-send compaction for them; mid-stream
     // forcing still protects the context limit.
     const hasPreTurnMessages = (internal?.preTurnMessages?.length ?? 0) > 0;
@@ -6128,7 +6128,7 @@ export class AgentSession {
 
     // r41: reject before persisting the turn's rows when a context-discarding
     // mutation is in flight or completed after this send entered — otherwise
-    // rows composed against the discarded context (snapshots, family
+    // rows composed against the discarded context (snapshots, agent message
     // payloads, the user row) land in the fresh transcript even though the
     // PREPARING gate below refuses the turn. Still pre-acceptance here, so a
     // plain Err keeps cancellation/rollback contracts clean. Mutations also
@@ -6238,8 +6238,8 @@ export class AgentSession {
     // exit. They still join the rollback set for in-process failures.
     // hasPreTurnMessages implies autoCompactionMessage === null (exempted above).
     for (const preTurnMessage of internal?.preTurnMessages ?? []) {
-      // Family payloads are the only producer today: synthetic assistant rows
-      // only, so a future caller cannot smuggle user-role content past the
+      // Agent message payloads are the only producer today: synthetic assistant
+      // rows only, so a future caller cannot smuggle user-role content past the
       // provenance rules or non-synthetic rows past queue/restore projections.
       assert(
         preTurnMessage.role === "assistant" && preTurnMessage.metadata?.synthetic === true,
@@ -13070,7 +13070,7 @@ export class AgentSession {
         return false;
       }
       // Same staleness rule as the startup-recovery branch below: background
-      // writers (family-message and refine-summary rows) can append between
+      // writers (refine-summary rows) can append between
       // the compaction boundary committing and this stream-end dispatch. Any
       // non-copy row after the targeted summary means the follow-up would
       // continue after unrelated content — do not fire. Model-hidden records

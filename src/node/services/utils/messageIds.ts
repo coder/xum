@@ -49,7 +49,7 @@ export const createBranchSummaryMessageId = (): string =>
 export const createRefineSummaryMessageId = (): string =>
   `refine-summary-${Date.now()}-${randomSuffix(9)}`;
 
-/** Family-message payload row IDs (task_message_parent): family-message-{timestamp}-{random} */
+/** Agent message payload row IDs (task_send_message peer sends): family-message-{timestamp}-{random} */
 export const createFamilyMessageId = (): string =>
   `family-message-${Date.now()}-${randomSuffix(9)}`;
 

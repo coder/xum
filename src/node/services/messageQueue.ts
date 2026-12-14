@@ -224,7 +224,7 @@ interface QueuedMessageInternalOptions {
   cancelSignal?: AbortSignal;
   /**
    * Synthetic rows persisted by AgentSession.sendMessage immediately before the
-   * turn's user row (family-message payloads). Deferring them with the trigger
+   * turn's user row (agent message payloads). Deferring them with the trigger
    * keeps them out of another turn's PREPARING window, where a direct history
    * append could land between that turn's user row and its assistant response.
    */
@@ -486,16 +486,10 @@ export class MessageQueue {
   countAgentPeerMessageEntries(): number {
     // The dedupe-key prefix also matches triggers whose muxMetadata was replaced by a
     // workspace-turn correlation (upward sends into a delegated turn keep the peer count).
-    // Family-message entries (task_message_parent/sibling) are recognized by their payload row:
-    // their triggers carry neither marker, and they share the same queue cap.
     return this.entries.filter(
       (entry) =>
         isAgentPeerMessageMetadata(entry.muxMetadata) ||
-        entry.dedupeKey?.startsWith(AGENT_PEER_MESSAGE_DEDUPE_PREFIX) === true ||
-        (entry.preTurnMessages?.some(
-          (row) => row.metadata?.muxMetadata?.type === "family-message"
-        ) ??
-          false)
+        entry.dedupeKey?.startsWith(AGENT_PEER_MESSAGE_DEDUPE_PREFIX) === true
     ).length;
   }
 
@@ -828,7 +822,7 @@ export class MessageQueue {
       isPlanReviewMetadata(options?.muxMetadata) ||
       hasSnapshotRefs(options?.muxMetadata) ||
       // Pre-turn rows must stay 1:1 with their triggering text: batching two
-      // family sends would join their triggers while both payload rows pile
+      // agent messages would join their triggers while both payload rows pile
       // onto one entry, and the payloads would then persist adjacently.
       (internal?.preTurnMessages?.length ?? 0) > 0 ||
       // A staleness probe gates exactly one dispatch; batching would let one

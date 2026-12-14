@@ -48,8 +48,9 @@ const isHighSurrogate = (unit: number): boolean => unit >= 0xd800 && unit <= 0xd
 const isLowSurrogate = (unit: number): boolean => unit >= 0xdc00 && unit <= 0xdfff;
 
 /**
- * The sender of a family-message payload, read from the header that prepareFamilyMessage writes
- * before the sender's own bytes (so they cannot change it); null for any other text.
+ * The sender of a family-message payload row, which old histories still hold (the tools that
+ * wrote them are removed). Read from the header the server wrote before the sender's own bytes
+ * (so they cannot change it); null for any other text.
  */
 export function parseFamilyMessageSender(
   payload: string
@@ -170,6 +171,10 @@ export class AgentPeerMessageBroker {
     };
   }
 
+  /**
+   * The family-message rows old histories hold, in the format the removed tools wrote. No send
+   * path calls it: agentMessageEnvelope.oracle.ts builds those rows with it.
+   */
   prepareFamilyMessage(params: {
     kind: "child" | "sibling";
     senderWorkspaceId: string;

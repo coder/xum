@@ -821,10 +821,10 @@ export type MuxMessageMetadata = MuxMessageMetadataBase &
         stagedSetHash?: string;
       }
     | {
-        // Child-controlled family-message payload (task_message_parent),
-        // stored as an ASSISTANT-role synthetic row so prompt-injected child
-        // output never gains user-priority trust; a separate fixed-content
-        // user trigger row (no child bytes) wakes the parent turn.
+        // Payload row of the removed task_message_parent/task_message_sibling
+        // tools; old histories still hold it. Another agent's bytes, stored as
+        // an ASSISTANT-role synthetic row so prompt-injected output never gains
+        // user-priority trust.
         type: "family-message";
       }
     | {

@@ -3820,7 +3820,7 @@ export class HistoryService {
    * in-process history mutex cannot exclude a second backend
    * (XUM_ALLOW_MULTIPLE_INSTANCES=1) writing the same chat.jsonl: plain
    * appends are O_APPEND and never delete foreign rows, but every
-   * read-modify-write that atomically replaces the file — the family-message
+   * read-modify-write that atomically replaces the file — the agent-message
    * batch, updateHistory's row finalization, deletes, truncations, boundary
    * persistence — would silently revert or delete a foreign row landing
    * between its read and its replace. ALL mutation paths therefore hold this
@@ -4032,7 +4032,7 @@ export class HistoryService {
 
   /**
    * Append several messages as ONE durable write (a single JSONL append).
-   * Family-message delivery persists its payload row(s) and the trigger's
+   * Agent message delivery persists its payload row(s) and the trigger's
    * user row atomically so a crash between separate appends cannot strand a
    * payload without the turn that delivers it (r32) — in-process rollback
    * cannot repair that window. Sequences are assigned in array order under

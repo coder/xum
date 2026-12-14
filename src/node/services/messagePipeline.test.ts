@@ -1837,8 +1837,8 @@ describe("agent message payload rows in built provider requests", () => {
     expect(validateAnthropicCompliance(messages)).toEqual({ valid: true });
   });
 
-  // Family messages (task_message_parent, task_message_sibling) are the same kind of delivery:
-  // another agent's text in a synthetic assistant row, announced by a fixed user trigger.
+  // Family messages, which old histories still hold, are the same kind of delivery: another
+  // agent's text in a synthetic assistant row, announced by a fixed user trigger.
   const broker = new AgentPeerMessageBroker({ countQueuedAgentPeerMessages: () => 0 });
 
   function familyDelivery(kind: "child" | "sibling", payloadText?: string) {
