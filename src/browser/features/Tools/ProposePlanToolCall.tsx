@@ -213,7 +213,9 @@ export const ProposePlanToolCall: React.FC<ProposePlanToolCallProps> = (props) =
   // also implicitly scopes lookups away from neighbouring tool calls/transcripts.
   const planContentRef = useRef<HTMLDivElement>(null);
   const { api } = useAPI();
-  const { agentId: currentAgentId } = useAgent();
+  // A sub-agent keeps the agent its task pinned (AgentContext locks the pick), so switching it to
+  // Exec or Auto cannot happen there: the plan is its report to the workspace that created it.
+  const { agentId: currentAgentId, isAgentSelectionLocked } = useAgent();
   const isAutoMode = currentAgentId === "auto";
   const openInEditor = useOpenInEditor();
   const workspaceContext = useOptionalWorkspaceContext();
@@ -697,7 +699,12 @@ export const ProposePlanToolCall: React.FC<ProposePlanToolCallProps> = (props) =
     : null;
 
   const shouldShowPrimaryActions = Boolean(
-    status === "completed" && !errorMessage && isLatest && !isEphemeralPreview && workspaceId
+    status === "completed" &&
+    !errorMessage &&
+    isLatest &&
+    !isEphemeralPreview &&
+    workspaceId &&
+    isAgentSelectionLocked !== true
   );
 
   const implementButton: ButtonConfig | null =
@@ -922,13 +929,16 @@ export const ProposePlanToolCall: React.FC<ProposePlanToolCallProps> = (props) =
       {planQuoteContent}
 
       {/* Completion guidance: only for completed tool calls without errors, not ephemeral previews */}
-      {!isEphemeralPreview && status === "completed" && !errorMessage && (
-        <ToolChrome className="plan-divider text-muted mt-3 border-t pt-3 text-[11px] leading-normal italic">
-          Respond with revisions or switch to the Exec agent (
-          <span className="font-primary not-italic">{formatKeybind(KEYBINDS.CYCLE_AGENT)}</span> to
-          cycle) and ask to implement.
-        </ToolChrome>
-      )}
+      {!isEphemeralPreview &&
+        status === "completed" &&
+        !errorMessage &&
+        isAgentSelectionLocked !== true && (
+          <ToolChrome className="plan-divider text-muted mt-3 border-t pt-3 text-[11px] leading-normal italic">
+            Respond with revisions or switch to the Exec agent (
+            <span className="font-primary not-italic">{formatKeybind(KEYBINDS.CYCLE_AGENT)}</span>{" "}
+            to cycle) and ask to implement.
+          </ToolChrome>
+        )}
 
       {/* Actions row at the bottom (matching MessageWindow style) */}
       <ToolChrome className="mt-3 flex items-center gap-0.5">

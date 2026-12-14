@@ -220,10 +220,11 @@ const noop = () => {
   // intentional noop for tests
 };
 
-function wrapToolCall(content: JSX.Element, agentId = "plan") {
+function wrapToolCall(content: JSX.Element, agentId = "plan", agentSelectionLocked = false) {
   return (
     <AgentProvider
       value={{
+        isAgentSelectionLocked: agentSelectionLocked,
         agentId,
         setAgentId: noop,
         currentAgent: TEST_AGENTS.find((entry) => entry.id === agentId),
@@ -566,6 +567,27 @@ describe("ProposePlanToolCall", () => {
 
     expect(view.queryByRole("button", { name: "Exit Annotate" })).toBeNull();
     expect(view.getAllByRole("button", { name: "Annotate" }).length).toBe(2);
+  });
+
+  test("a sub-agent's plan offers no Implement, since its agent stays pinned", () => {
+    mockApi = createMockApi();
+    const view = render(
+      wrapToolCall(
+        <ProposePlanToolCall
+          args={{}}
+          workspaceId={WORKSPACE_ID}
+          status="completed"
+          result={{ success: true, planPath: PLAN_PATH, planContent: PLAN_CONTENT }}
+          isLatest={true}
+        />,
+        "plan",
+        true
+      ),
+      { wrapper: ApiWrapper }
+    );
+
+    expect(view.queryByRole("button", { name: "Implement" })).toBeNull();
+    expect(view.queryByRole("button", { name: "Continue in Auto" })).toBeNull();
   });
 
   test("switches to exec and sends a message when clicking Implement", async () => {
