@@ -3252,13 +3252,14 @@ export class WorkspaceService
   }
 
   /**
-   * A settled step of the owner's turn (AgentSession.queueSettledStepInput). A wake that waited
-   * for that turn queues now as the turn's successor, so the model reads it right after this
-   * step's tool results instead of after the turn. The reconcile runs after the step's tools
-   * ended, so attention they consumed is withdrawn first: what queues is still owed, and the
-   * queued-input stop that follows always has its successor (#4114).
+   * A settled step of the owner's turn (AgentSession's onSettledStep: createSession, and
+   * `xum run` for its own session). A wake that waited for that turn queues now as the turn's
+   * successor, so the model reads it right after this step's tool results instead of after the
+   * turn. The reconcile runs after the step's tools ended, so attention they consumed is
+   * withdrawn first: what queues is still owed, and the queued-input stop that follows always
+   * has its successor (#4114).
    */
-  private async queueBashMonitorWakeAtSettledStep(ownerWorkspaceId: string): Promise<void> {
+  async queueBashMonitorWakeAtSettledStep(ownerWorkspaceId: string): Promise<void> {
     if (!this.bashMonitorWakesAwaitingSettledStep.delete(ownerWorkspaceId)) return;
     this.bashMonitorOwnersAtSettledStep.add(ownerWorkspaceId);
     try {

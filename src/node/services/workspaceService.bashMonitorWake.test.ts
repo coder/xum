@@ -149,12 +149,7 @@ describe("WorkspaceService bash monitor wake reconciler wiring", () => {
       aiEmitter,
       workspaceGoalService,
       // As WorkspaceService.createSession wires its own sessions.
-      onSettledStep: () =>
-        (
-          service as unknown as {
-            queueBashMonitorWakeAtSettledStep(workspaceId: string): Promise<void>;
-          }
-        ).queueBashMonitorWakeAtSettledStep(workspaceId),
+      onSettledStep: () => service.queueBashMonitorWakeAtSettledStep(workspaceId),
       onTurnSettled: () => turnEnds.push("settled"),
       onTurnSuperseded: () => turnEnds.push("superseded"),
       aiServiceOverrides: {
