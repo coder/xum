@@ -9,7 +9,6 @@ struct ChatView: View {
     @Environment(\.horizontalSizeClass) private var sizeClass
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.topBarRoom) private var topBarRoom
-    @Environment(\.openURL) private var openURL
     @State private var store: ChatStore?
     @State private var agent = "exec"
     /// The user's pick or the agent's saved model. The composer follows the current server's
@@ -160,9 +159,10 @@ struct ChatView: View {
         .task(id: "\(store?.latestPlanToolId ?? "")|\(scenePhase == .active)") { await loadPlanFile() }
         // PR/stack probes run once per show and again when the app regains focus (the web's
         // window-focus subscription); the store's TTLs keep repeats cheap.
-        .task(id: "pr-badge|\(scenePhase == .active)") {
-            if let runtime = workspace?.runtime { prBadge?.runtimeKind = runtime }
-            await prBadge?.refresh()
+        .task(id: scenePhase == .active && prBadge != nil) {
+            guard scenePhase == .active, let prBadge else { return }
+            if let runtime = workspace?.runtime { prBadge.runtimeKind = runtime }
+            await prBadge.refresh()
         }
         // A checkout-affecting workspace change (name, paths, runtime, lifecycle) refreshes the
         // badge immediately, bypassing the TTLs; unrelated metadata events probe nothing.
@@ -449,6 +449,11 @@ struct ChatView: View {
             .onChange(of: model.modelsLoaded, initial: true) { noteMissingModel() }
             .onChange(of: pickedModel) { noteMissingModel() }
             .onChange(of: deferredSendKey) { sendDeferred() }
+            // A turn can open a PR without changing the checkout or leaving the chat.
+            .onChange(of: store?.isStreaming) { wasStreaming, streaming in
+                guard wasStreaming == true, streaming == false, scenePhase == .active, let prBadge else { return }
+                Task { await prBadge.refresh() }
+            }
             // The info panel takes the request once it shows.
             .onChange(of: store?.goalTabRequest?.id) { if store?.goalTabRequest != nil { openInfo() } }
             .onChange(of: ChatPanelContent(toolId: selectedToolId, activity: openActivity, info: showInfo, sheet: sizeClass != .regular)) { old, new in
@@ -1148,7 +1153,9 @@ struct ChatView: View {
         VStack(spacing: ComposerBottomPadding.gap) {
             // Shown with the transcript, not before: chips mounting after it would move it.
             if store.hasLoaded {
-                ObservationScope { ActivityLine(state: activityState(store), open: activityBinding) }
+                ObservationScope {
+                    ActivityLine(state: activityState(store), open: activityBinding, pr: workspacePR)
+                }
             }
             if !docks.shown.isEmpty {
                 VStack(spacing: 10) {
@@ -1803,14 +1810,8 @@ struct ChatView: View {
         if showsTrailing {
             ToolbarItem(placement: .topBarTrailing) {
                 HStack(spacing: 2) {
-                    if let prBadge, workspace?.isSideChat != true {
-                        // The badges fold first (#8605): they are status, not controls.
-                        if fold.showsPRBadge, let entry = prBadge.pr {
-                            PRBadgeView(entry: entry)
-                        }
-                        if fold.showsStackBadge, let stack = prBadge.stack {
-                            PRStackBadgeView(stack: stack)
-                        }
+                    if fold.showsStackBadge, let stack = prBadge?.stack {
+                        PRStackBadgeView(stack: stack)
                     }
                     if let workspace, workspace.parentWorkspaceId == nil, fold.showsBell {
                         WorkspaceNotifyMenu(workspace: workspace)
@@ -1838,12 +1839,14 @@ struct ChatView: View {
 
     private var prStatusInputs: [JSONValue?]? { workspace?.statusRefreshInputs }
 
+    private var workspacePR: PRBadgeEntry? {
+        workspace?.isSideChat == true ? nil : prBadge?.pr
+    }
+
     private var fold: ChatTopBarFold {
         let mainChat = workspace?.isSideChat != true
         return ChatTopBarFolding.fold(forRoom: foldRoom,
-                                      hasPRBadge: mainChat && prBadge?.pr != nil,
                                       hasStackBadge: mainChat && prBadge?.stack != nil,
-                                      prNumberDigits: prBadge?.pr.map { String($0.number).count } ?? 4,
                                       stackBranchDigits: prBadge?.stack.map { String($0.branches.count).count } ?? 1,
                                       hasMenu: mainChat,
                                       hasBell: workspace?.parentWorkspaceId == nil)
@@ -1869,25 +1872,17 @@ struct ChatView: View {
 
     private var moreMenu: some View {
         Menu {
+            if let entry = workspacePR, let url = URL(string: entry.url) {
+                Link(destination: url) {
+                    Label(String("PR #\(entry.number)"), systemImage: "arrow.up.right")
+                }
+            }
+            if workspace?.isSideChat != true, !fold.showsStackBadge, let stack = prBadge?.stack {
+                Section("Pull request stack") { PRStackMenuRows(stack: stack) }
+            }
             if let workspace {
                 WorkspaceActionItems(workspace: workspace, surface: .chat, runtimeStatus: model.list?.runtimeStatuses[workspace.id])
                 Divider()
-            }
-            // Collapsed bar controls keep their actions here (issue #8568); the badges fold before them
-            // (issue #8605), so their rows lead.
-            if let prBadge, workspace?.isSideChat != true, !fold.showsPRBadge || !fold.showsStackBadge {
-                Section("Pull request") {
-                    if !fold.showsPRBadge, let entry = prBadge.pr {
-                        Button {
-                            if let url = URL(string: entry.url) { openURL(url) }
-                        } label: {
-                            Label(String("PR #\(entry.number)"), systemImage: "arrow.up.right")
-                        }
-                    }
-                    if !fold.showsStackBadge, let stack = prBadge.stack {
-                        PRStackMenuRows(stack: stack)
-                    }
-                }
             }
             if !fold.showsBell, let workspace, workspace.parentWorkspaceId == nil {
                 Section("Notifications") {
@@ -1899,6 +1894,7 @@ struct ChatView: View {
             }
             Button("Chat Instructions") { activityBinding.wrappedValue = .instructions }
             Button("Refresh") {
+                Task { await prBadge?.refresh() }
                 store?.stop()
                 store?.start()
             }
