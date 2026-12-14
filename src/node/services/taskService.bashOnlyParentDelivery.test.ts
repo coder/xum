@@ -586,8 +586,11 @@ describe("TaskService delivery to a bash-only parent", () => {
   });
 });
 
-/** `xum tool task_send_message` in a bash call of the parent's bash-only turn. */
-function bridgedSend(taskService: TaskService) {
+/**
+ * `xum tool task_send_message` in a bash call of the parent's bash-only turn. `holds` stands for
+ * the other open `xum tool` calls: the children whose output one of them holds.
+ */
+function bridgedSend(taskService: TaskService, holds: readonly string[] = []) {
   const tool = createTaskSendMessageTool({
     ...createTestToolConfig(rootDir, { workspaceId: PARENT }),
     bashVariant: "bashOnly",
@@ -604,6 +607,7 @@ function bridgedSend(taskService: TaskService) {
         context: bridgedCallContext({
           bashCall: { messageId: "assistant-parent", toolCallId: "bash-send" },
           started: () => Promise.resolve(),
+          isHeld: (taskId) => holds.includes(taskId),
         }),
       })
     );
@@ -628,18 +632,57 @@ async function continuationOf(
 }
 
 describe("xum tool task_send_message from a bash-only parent", () => {
-  test("returns on delivery, and the child's answer arrives as one wake carrying its text", async () => {
+  // After a Xum restart no call holds the child: its answer would reach no file, so the parent
+  // re-attaches first with --wait.
+  test("without wait, a message to a child no call holds is refused and wakes nothing", async () => {
     const { config, historyService, sendMessage, resumeStream, taskService } = await setUp({
       parentBashOnly: true,
     });
     await endChildTurn(taskService, "child-final", FINAL_REPORT);
-    const sendsBefore = sendsTo(sendMessage).length;
+    const sendsBefore = sendMessage.mock.calls.length;
     const resumesBefore = resumeStream.mock.calls.length;
 
-    const sent = await settledAtOnce(
-      bridgedSend(taskService)({ task_id: CHILD, message: "Which build did you watch?" })
-    );
-    expect(sent).toEqual({ status: "reactivated", taskId: CHILD });
+    const sent = await bridgedSend(taskService)({
+      task_id: CHILD,
+      message: "Which build did you watch?",
+    });
+
+    expect(sent).toMatchObject({ status: "refused", taskId: CHILD });
+    expect(findWorkspaceInConfig(config, CHILD)?.taskExecutionId).toBeUndefined();
+    expect(sendMessage.mock.calls.length).toBe(sendsBefore);
+    expect(resumeStream.mock.calls.length).toBe(resumesBefore);
+    const reports = await childReportsInParentHistory(historyService);
+    expect(reports.map((report) => report.reportMarkdown)).toEqual([FINAL_REPORT]);
+  });
+
+  test("without wait, a message to a running child a call holds is delivered to its turn", async () => {
+    const { sendMessage, taskService } = await setUp({ parentBashOnly: true });
+
+    const sent = await bridgedSend(taskService, [CHILD])({
+      task_id: CHILD,
+      message: "Also check build 43.",
+    });
+
+    expect(sent).toMatchObject({ status: "accepted", taskId: CHILD });
+    const toChild = sendMessage.mock.calls.filter(([workspaceId]) => workspaceId === CHILD);
+    expect(toChild).toHaveLength(1);
+    expect(toChild[0]?.[1]).toContain("Also check build 43.");
+  });
+
+  test("with wait, a message to a child no call holds wakes it and the answer comes back on the call alone", async () => {
+    const { config, historyService, sendMessage, resumeStream, taskService } = await setUp({
+      parentBashOnly: true,
+    });
+    await endChildTurn(taskService, "child-final", FINAL_REPORT);
+    const parentSendsBefore = sendsTo(sendMessage).length;
+    const resumesBefore = resumeStream.mock.calls.length;
+
+    const call = bridgedSend(taskService)({
+      task_id: CHILD,
+      message: "Which build did you watch?",
+      wait: true,
+    });
+    expect(await settledAtOnce(call)).toBe("pending");
     await endChildTurn(
       taskService,
       "child-answer",
@@ -647,13 +690,12 @@ describe("xum tool task_send_message from a bash-only parent", () => {
       await continuationOf(config, taskService)
     );
 
+    expect(await call).toMatchObject({ status: "reported", reportMarkdown: LATE_RESULT });
+    await flushTerminalAttentionDrains(taskService);
     const reports = await childReportsInParentHistory(historyService);
-    expect(reports.map((report) => report.reportMarkdown)).toEqual([FINAL_REPORT, LATE_RESULT]);
-    // It answers the parent's message, so it is not late.
-    expect(reports[1]).not.toHaveProperty("lateAfter");
-    // One wake: the idle parent resumes on the report row, and no prompt rides along.
-    expect(resumeStream.mock.calls.length - resumesBefore).toBe(1);
-    expect(sendsTo(sendMessage)).toHaveLength(sendsBefore);
+    expect(reports.map((report) => report.reportMarkdown)).toEqual([FINAL_REPORT]);
+    expect(resumeStream.mock.calls.length).toBe(resumesBefore);
+    expect(sendsTo(sendMessage)).toHaveLength(parentSendsBefore);
   });
 
   test("with wait, a compaction on receipt neither ends the wait nor loses the message", async () => {
