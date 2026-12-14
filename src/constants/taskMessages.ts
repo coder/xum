@@ -1,5 +1,5 @@
 /**
- * Cap on a task_send_message peer or upward send (everything except parent→child guidance).
+ * Cap on every task_send_message send, a creator's send to its own sub-agent included.
  *
  * A kernel guest can synthesize a multi-megabyte string in code_execution
  * without spending equivalent output tokens; without a cap the whole value
@@ -10,8 +10,8 @@
  * There is no per-session aggregate budget: a lifetime cap refused
  * long-running conversations until restart. The peer throttles in
  * agentMessaging.ts (rate limits, duplicate suppression, queue cap) bound how
- * fast a code_execution loop can push max-size messages into another
- * workspace.
+ * fast a code_execution loop can push max-size messages into a workspace the
+ * sender did not create.
  */
 export const TASK_FAMILY_MESSAGE_MAX_CHARS = 16 * 1024;
 

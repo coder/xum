@@ -1,6 +1,8 @@
 /**
- * Loop protection for instance-wide agent messaging: every task_send_message send, whatever the
- * target's relation to the sender (its creator's messages to its own sub-agent included).
+ * Loop protection for instance-wide agent messaging: every task_send_message send except a
+ * creator's send to its own sub-agent. These bound loops between agents that do not own each
+ * other; a creator correcting its own sub-agent must not be refused (TaskService
+ * sendAgentMessageToDescendant).
  *
  * All counters live in-memory on TaskService (mirroring consecutiveAutoResumes): a restart clears
  * them, which is an accepted tradeoff — peer messages have no durable crash replay either.
