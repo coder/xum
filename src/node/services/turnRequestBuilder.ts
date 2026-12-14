@@ -1216,6 +1216,19 @@ type AttemptXumToolBridge = Omit<TurnBridge, "bash"> & {
 
 const NO_XUM_TOOL_BRIDGE: AttemptXumToolBridge = { bash: undefined, publishTools: () => undefined };
 
+/**
+ * The turn's caller policy. No client of a headless process can answer a question or an approval
+ * card, in any of its workspaces: the rule rides the caller policy, so agent resolution composes
+ * it into every agent's tools and hasNoInteractiveUser reads it too.
+ */
+function turnCallerToolPolicy(
+  requested: ToolPolicy | undefined,
+  noInteractiveUser: boolean | undefined
+): ToolPolicy | undefined {
+  if (noInteractiveUser !== true) return requested;
+  return [...(requested ?? []), { regex_match: "ask_user_question", action: "disable" }];
+}
+
 /** An agent a bash-only chat refuses has no send error of its own, as in resolveAgentForStream. */
 function preStartSendError(
   errorType: "runtime_not_ready" | "runtime_start_failed" | "agent_resolution",
@@ -2036,12 +2049,10 @@ export class TurnRequestBuilder {
       muxMetadata,
       minThinkingLevel: providedMinThinkingLevel,
     } = opts;
-    // No client of a headless process can answer a question or an approval card, in any of its
-    // workspaces: the rule rides the caller policy, so hasNoInteractiveUser reads it too.
-    const toolPolicy: ToolPolicy | undefined =
-      this.dependencies.bindings.noInteractiveUser === true
-        ? [...(requestToolPolicy ?? []), { regex_match: "ask_user_question", action: "disable" }]
-        : requestToolPolicy;
+    const toolPolicy = turnCallerToolPolicy(
+      requestToolPolicy,
+      this.dependencies.bindings.noInteractiveUser
+    );
     // Both can move once, below: an Auto-routed tier model that cannot be built falls back
     // to the composer's model, and every later use of the pair follows that swap.
     let modelString = opts.modelString;
