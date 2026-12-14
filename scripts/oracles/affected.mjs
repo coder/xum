@@ -490,8 +490,8 @@ function resolveNamed(names, oracles) {
 
 /** One gap check of `run.ids`, judged by `run.oracles` alone. */
 function gapCheck(run, extra) {
-  // oracle-gaps type-checks every file its --tsconfig covers (3.2 GB for all of tsconfig.json),
-  // so the check gets a config of its own oracle files (350 MB for one).
+  // oracle-gaps type-checks every file its --tsconfig covers, and tsconfig.json covers all of src/,
+  // so the check gets a config of its own oracle files (a few GB less for one oracle).
   const tsconfig = path.join(ROOT, TSCONFIG_DIR, `tsconfig-${process.pid}.json`);
   fs.mkdirSync(path.dirname(tsconfig), { recursive: true });
   fs.writeFileSync(
