@@ -7205,9 +7205,12 @@ export class TaskService implements AgentTaskIntegration {
     try {
       for (const workspaceId of this.parentsOfHoldableTasks(inUseElsewhere)) {
         const records = await readBridgeCalls(path.join(this.config.sessionsDir, workspaceId));
-        const lost = lostHoldersOf(records, startedAt);
+        // A call whose child another live backend runs may still be open there: leave it be.
+        const lost = lostHoldersOf(records, startedAt).filter(
+          ({ taskIds }) => !taskIds.some((taskId) => inUseElsewhere.has(taskId))
+        );
         if (lost.length === 0) continue;
-        const children = await this.stopLostHolderChildren(workspaceId, lost, inUseElsewhere);
+        const children = await this.stopLostHolderChildren(workspaceId, lost);
         notices.push({ workspaceId, lost, children });
       }
     } catch (error) {
@@ -7228,21 +7231,24 @@ export class TaskService implements AgentTaskIntegration {
     return parents;
   }
 
-  /** Stops each held child that still runs; the stopped ones are the notice's. */
+  /**
+   * Stops each held child that still runs; the ones that owed a call their answer are the
+   * notice's, each once, with the command of the first call it owed.
+   */
   private async stopLostHolderChildren(
     workspaceId: string,
-    lost: readonly LostHolder[],
-    inUseElsewhere: ReadonlySet<string>
+    lost: readonly LostHolder[]
   ): Promise<LostHolderChild[]> {
     const children: LostHolderChild[] = [];
-    const seen = new Set<string>();
+    const named = new Set<string>();
     for (const { record, taskIds } of lost) {
       const command = await this.bridgedCallCommand(workspaceId, record);
       for (const taskId of taskIds) {
-        if (seen.has(taskId) || inUseElsewhere.has(taskId)) continue;
-        seen.add(taskId);
+        if (named.has(taskId)) continue;
         const child = await this.stopLostHolderChild(workspaceId, taskId, record.ts);
-        if (child != null) children.push({ ...child, command });
+        if (child == null) continue;
+        named.add(taskId);
+        children.push({ ...child, command });
       }
     }
     return children;

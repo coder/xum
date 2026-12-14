@@ -24,6 +24,7 @@ import {
   testTaskSettings,
 } from "@/node/services/taskService.testHarness";
 import type { WorkspaceHost } from "@/node/services/taskWorkspaceSeam";
+import { workspaceUseLeasesFor } from "@/node/services/workspaceUseLeases";
 import { BridgeCallLog, readBridgeCalls } from "@/node/services/xumToolBridge/bridgeCallLog";
 
 const PARENT = "parent-bash-only";
@@ -50,24 +51,22 @@ function child(id: string, parent: string, row: Partial<Workspace>) {
  * `holder` ran `xum tool task … > OUT &` in a bash call, and Xum stopped while that call held
  * `taskId`: the call's side log has its start and its child, and no end.
  */
-async function cutHolderCall(
-  historyService: HistoryService,
-  sessionsDir: string,
-  holder: string,
-  taskId: string
-) {
-  const messageId = `assistant-${holder}`;
+async function cutHolderCall(historyService: HistoryService, sessionsDir: string, cut: CutCall) {
+  const { holder, taskId } = cut;
+  const tag = `${holder}-${cut.tag ?? "1"}`;
+  const out = cut.out ?? OUT;
+  const messageId = `assistant-${tag}`;
   const bashCall = createMuxMessage(messageId, "assistant", "Started it.", {
     timestamp: 1_000,
     toolMode: "bashOnly",
   });
   bashCall.parts.push({
     type: "dynamic-tool",
-    toolCallId: `bash-${holder}`,
+    toolCallId: `bash-${tag}`,
     toolName: "bash",
     state: "output-available",
     input: {
-      command: `xum tool task --json '{"prompt":"compare a > b"}' > ${OUT} 2>&1 &`,
+      command: `xum tool task --json '{"prompt":"compare a > b"}' > ${out} 2>&1 &`,
       description: "Start the probe",
       async_after_ms: 0,
     },
@@ -76,9 +75,9 @@ async function cutHolderCall(
   assert((await historyService.appendToHistory(holder, bashCall)).success);
   const key = {
     workspaceId: holder,
-    callId: `xumtool-${holder}`,
+    callId: `xumtool-${tag}`,
     messageId,
-    parentToolCallId: `bash-${holder}`,
+    parentToolCallId: `bash-${tag}`,
     toolName: "task",
   };
   const sideLog = new BridgeCallLog({ sessionsDir });
@@ -86,11 +85,23 @@ async function cutHolderCall(
   await sideLog.spawned(key, { kind: "tasks", taskIds: [taskId] });
 }
 
+/** A call the restart cut: `holder` held `taskId`, its bash command wrote stdout to `out`. */
+interface CutCall {
+  holder: string;
+  taskId: string;
+  tag?: string;
+  out?: string;
+}
+
 /** The previous process's state, and a TaskService that starts over it. */
 async function restartOver(
   children: ReadonlyArray<ReturnType<typeof child>>,
-  cut: ReadonlyArray<{ holder: string; taskId: string }>,
-  options: { refuseFirstSendTo?: string } = {}
+  cut: readonly CutCall[],
+  options: {
+    refuseFirstSendTo?: string;
+    /** This child reports after the first cut call began and before the next one. */
+    reportsBetweenCalls?: string;
+  } = {}
 ) {
   const config = await createTestConfig(rootDir);
   const projectPath = path.join(rootDir, "repo");
@@ -123,8 +134,21 @@ async function restartOver(
   });
   const { workspaceService } = createWorkspaceServiceMocks({ sendMessage });
   const { historyService, taskService } = createTaskServiceHarness(config, { workspaceService });
-  for (const { holder, taskId } of cut) {
-    await cutHolderCall(historyService, config.sessionsDir, holder, taskId);
+  for (const [index, call] of cut.entries()) {
+    if (index === 1 && options.reportsBetweenCalls != null) {
+      await Bun.sleep(5);
+      const reportedAt = new Date().toISOString();
+      await config.editConfig((cfg) => {
+        for (const project of cfg.projects.values()) {
+          for (const workspace of project.workspaces) {
+            if (workspace.id === options.reportsBetweenCalls) workspace.reportedAt = reportedAt;
+          }
+        }
+        return cfg;
+      });
+      await Bun.sleep(5);
+    }
+    await cutHolderCall(historyService, config.sessionsDir, call);
   }
   await Bun.sleep(5);
   const sendsTo = (id: string) => sendMessage.mock.calls.filter(([to]) => to === id);
@@ -181,7 +205,7 @@ describe("the next start after a restart cut a bash-only child's holder", () => 
     { reportedAt: "2000-01-01T00:00:00.000Z", told: 1 },
     { reportedAt: "2999-01-01T00:00:00.000Z", told: 0 },
   ])(
-    "a reported child whose call began after its report ($reportedAt) is named $told time(s)",
+    "a reported child that reported at $reportedAt, before or after its call began, is named $told time(s)",
     async ({ reportedAt, told }) => {
       const { taskService, sendsTo, callOf } = await restartOver(
         [child(CHILD, PARENT, { taskStatus: "reported", reportedAt })],
@@ -194,6 +218,42 @@ describe("the next start after a restart cut a bash-only child's holder", () => 
       expect((await callOf(PARENT))?.result?.ok).toBe(false);
     }
   );
+
+  // A grouped call had A's report and waited on another child; a later waiting send held A's
+  // follow-up. A owes that send its answer, so the notice names A with the send's file.
+  test("a child that owes a later call its answer is named with that call's file", async () => {
+    const { taskService, sendsTo } = await restartOver(
+      [child(CHILD, PARENT, { taskStatus: "reported" })],
+      [
+        { holder: PARENT, taskId: CHILD, tag: "group", out: "/tmp/probe/group.md" },
+        { holder: PARENT, taskId: CHILD, tag: "follow-up", out: "/tmp/probe/follow-up.md" },
+      ],
+      { reportsBetweenCalls: CHILD }
+    );
+
+    await taskService.recoverInterruptedTasks();
+
+    const notices = sendsTo(PARENT);
+    expect(notices).toHaveLength(1);
+    expect(notices[0]?.[1]).toContain(">> /tmp/probe/follow-up.md 2>&1");
+  });
+
+  // Another live backend runs the child, and its call there may still hold it.
+  test("a call whose child another live backend runs stays open", async () => {
+    const { config, taskService, callOf } = await restartOver(
+      [
+        child(CHILD, PARENT, { taskStatus: "running" }),
+        child("child-other", PARENT, { taskStatus: "interrupted" }),
+      ],
+      [{ holder: PARENT, taskId: CHILD }]
+    );
+    await workspaceUseLeasesFor(await createTestConfig(rootDir)).hold(CHILD, "turn");
+
+    await taskService.recoverInterruptedTasks();
+
+    expect((await callOf(PARENT))?.result).toBeNull();
+    expect(findWorkspaceInConfig(config, CHILD)?.taskStatus).toBe("running");
+  });
 
   // The child would answer its notice before its own parent re-attached it, past every file.
   test("a child that held a child of its own gets its notice with its re-attach, not as a wake", async () => {

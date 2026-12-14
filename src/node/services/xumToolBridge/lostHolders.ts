@@ -37,6 +37,8 @@ export const LOST_HOLDER_OUTPUT = {
 const QUOTED = /'[^']*'|"(?:[^"\\]|\\.)*"/g;
 /** A stdout redirection (`>`, `>>`, `&>`), not one of another descriptor (`2>`, `>&1`). */
 const STDOUT_REDIRECT = /(?:^|[^0-9>&])(?:&>>?|>>?)[ \t]*([^\s;&|<>()]+)/;
+/** Where a shell command ends: a pipe (its stdout goes on), `;`, `&&`, `||`, or a lone `&`. */
+const COMMAND_END = /[|;]|&&|(?<![>&])&(?![>&])/;
 
 /** The text with each quoted span's inside masked, so a `>` in an argument is not a redirection. */
 function maskQuotes(text: string): string {
@@ -47,9 +49,22 @@ function maskQuotes(text: string): string {
 }
 
 /**
+ * The file the command at `at` sends its stdout to, as the script writes it, or null. Only that
+ * command's own redirections count: a later command's file is not the child's.
+ */
+function stdoutTargetAt(script: string, masked: string, at: number, end: number): string | null {
+  const command = masked.slice(at, end);
+  const commandEnd = COMMAND_END.exec(command)?.index ?? command.length;
+  const match = STDOUT_REDIRECT.exec(command.slice(0, commandEnd));
+  if (match == null) return null;
+  const targetStart = at + match.index + match[0].length - match[1].length;
+  return script.slice(targetStart, targetStart + match[1].length);
+}
+
+/**
  * The `xum tool <toolName>` command line of a bash script and the file its stdout went to, as
- * written (the next shell expands it again); target null when the line redirects no stdout, or
- * when the script runs that tool more than once, so the call's own line is unknown.
+ * written (the next shell expands it again); target null when the command redirects no stdout,
+ * or when the script runs that tool more than once, so the call's own line is unknown.
  */
 export function holderCommandOf(
   script: string,
@@ -58,16 +73,15 @@ export function holderCommandOf(
   const masked = maskQuotes(script);
   const commands = [...masked.matchAll(new RegExp(`xum tool ${toolName}(?![\\w-])`, "g"))];
   if (commands.length > 1) return { line: script.trim(), target: null };
-  const at = commands[0]?.index ?? -1;
-  if (at < 0) return null;
+  const at = commands[0]?.index;
+  if (at == null) return null;
   const lineStart = masked.lastIndexOf("\n", at) + 1;
   const lineEnd = masked.indexOf("\n", at);
   const end = lineEnd < 0 ? masked.length : lineEnd;
-  const match = STDOUT_REDIRECT.exec(masked.slice(at, end));
-  const line = script.slice(lineStart, end).trim();
-  if (match == null) return { line, target: null };
-  const targetStart = at + match.index + match[0].length - match[1].length;
-  return { line, target: script.slice(targetStart, targetStart + match[1].length) };
+  return {
+    line: script.slice(lineStart, end).trim(),
+    target: stdoutTargetAt(script, masked, at, end),
+  };
 }
 
 /** A child that lost its holder, as the notice names it. */

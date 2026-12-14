@@ -13,8 +13,11 @@ describe("holderCommandOf", () => {
       "answer.md",
     ],
     ["echo start\nxum tool task --prompt x >out.md\necho done > other.md", "task", "out.md"],
-    // stderr only, or a pipe: no file holds its stdout.
+    ["xum tool task --prompt hi > out.md; echo done > status.txt", "task", "out.md"],
+    // stderr only, or a pipe: no file holds its stdout; a later command's file is not its own.
     ["xum tool task --prompt hi 2> err.log | tee log.md", "task", null],
+    ["xum tool task --prompt hi | tee out.md; echo done > status.txt", "task", null],
+    ["xum tool task --prompt hi && echo done > status.txt", "task", null],
   ])("%j sent %s's stdout to %j", (script, toolName, target) => {
     expect(holderCommandOf(script, toolName)?.target).toEqual(target);
   });
