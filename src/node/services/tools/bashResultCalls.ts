@@ -47,7 +47,7 @@ export function withResultCalls(
 ): BashToolResult {
   const attachments = calls.flatMap((call) => call.media);
   const newContext = calls.some((call) => requestsNewContext(call.record));
-  // Neither field is in the bash result schema, which PTC turns into the types its code sees.
+  // Neither field is in the bash result schema.
   const uiOnly: ToolOutputUiOnly = { ...result.ui_only, new_context: NEW_CONTEXT_REQUESTED };
   return {
     ...result,

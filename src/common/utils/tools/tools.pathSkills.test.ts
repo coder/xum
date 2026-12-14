@@ -2,23 +2,17 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import * as fs from "fs/promises";
 import * as os from "os";
 import * as path from "path";
-import { z } from "zod";
 
 import type { AgentSkillDescriptor } from "@/common/types/agentSkill";
 import { createMuxMessage, type MuxMessage } from "@/common/types/message";
 import { PATH_SKILLS_RESULT_FIELD } from "@/common/types/tools";
 import { LocalRuntime } from "@/node/runtime/LocalRuntime";
 import { eventSpine } from "@/node/services/events/eventSpine";
-import type { IJSRuntime } from "@/node/services/ptc/runtime";
-import { ToolBridge } from "@/node/services/ptc/toolBridge";
-import type { ExecutionScope } from "@/node/services/toolCallDisplayRegistry";
-import { withExecutionScope } from "@/node/services/tools/withExecutionScope";
 import {
   createPathSkillActivation,
   MAX_PATH_SCOPED_SKILLS,
 } from "@/node/services/agentSkills/pathSkillActivation";
 import type { InitStateManager } from "@/node/services/initStateManager";
-import type { Tool } from "ai";
 
 import { getToolsForModel, type ToolConfiguration } from "./tools";
 import { nodeSessionLocks } from "@/node/services/sessionLocks/nodeSessionLocks";
@@ -83,37 +77,6 @@ async function buildTools(
   );
 }
 
-/**
- * The guest-facing `xum` object a real ToolBridge registers over the given tools.
- * The runtime hands out hex nested-record call IDs, like QuickJS does.
- */
-function bridgeGuestTools(
-  tools: Record<string, ToolExecuteFn>,
-  scope: ExecutionScope
-): Record<string, ToolExecuteFn> {
-  const directTools: Record<string, Tool> = {
-    file_read: {
-      description: "file_read",
-      inputSchema: z.object({ path: z.string() }),
-      execute: tools.file_read,
-    },
-  };
-  let guest: Record<string, ToolExecuteFn> = {};
-  const runtime = new Proxy({} as IJSRuntime, {
-    get: (_target, prop) => {
-      if (prop === "registerObject") {
-        return (name: string, obj: Record<string, ToolExecuteFn>) => {
-          if (name === "xum") guest = obj;
-        };
-      }
-      if (prop === "takeActiveHostCallId") return () => "a1b2c3d4e5";
-      return () => undefined;
-    },
-  });
-  new ToolBridge(withExecutionScope(directTools, scope)).register(runtime);
-  return guest;
-}
-
 let callCounter = 0;
 async function call(
   execute: ToolExecuteFn,
@@ -147,24 +110,6 @@ describe("getToolsForModel - path-scoped skill activation", () => {
 
     const bar = await call(tools.file_read, { path: "src/bar.ts" });
     expect(surfacedNames(bar)).toBeUndefined();
-  });
-
-  test("a code_execution-bridged read reaches the guest, not the model: no pointer", async () => {
-    // The stream binds its execution scope into every tool, which copies the execute
-    // options object: the bridged marker must survive that copy.
-    const tools = await buildTools();
-    const guest = bridgeGuestTools(tools, { workspaceId: "ws-1", messageId: "m1", token: "t1" });
-
-    const bridged = (await guest.file_read({ path: "src/foo.ts" }, undefined)) as Record<
-      string,
-      unknown
-    >;
-    expect(bridged.success).toBe(true);
-    expect(surfacedNames(bridged)).toBeUndefined();
-    // The bridged read consumed nothing: a direct read still surfaces the skill.
-    expect(surfacedNames(await call(tools.file_read, { path: "src/foo.ts" }))).toEqual([
-      "ts-rules",
-    ]);
   });
 
   test("matching sees the path a tool.execute hook rewrote", async () => {

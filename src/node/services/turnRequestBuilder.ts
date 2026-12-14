@@ -1,7 +1,4 @@
-import {
-  fileToolSandboxContext,
-  lazyFileToolSandboxGate,
-} from "@/node/services/agentSandbox/fileToolSandbox";
+import { lazyFileToolSandboxGate } from "@/node/services/agentSandbox/fileToolSandbox";
 import { nodeClock, type HostClock } from "@/node/utils/hostClock";
 import { withExecutionScope } from "./tools/withExecutionScope";
 import { getArtifactShelfRoot } from "@/node/services/artifactShelf";
@@ -70,7 +67,6 @@ import { secretsToRecord } from "@/common/types/secrets";
 import type { XumToolScope } from "@/common/types/toolScope";
 import type { GoalToolContext } from "@/common/utils/tools/toolAvailability";
 import {
-  deriveToolHookConfig,
   getForcedXaiSearchToolNames,
   getToolsForModel,
   supportsAnthropicToolSearch,
@@ -240,8 +236,6 @@ import {
 } from "@/node/services/agentSkills/pathSkillActivation";
 import { eventSpine, type RequestAssembleContext } from "@/node/services/events/eventSpine";
 import { QuickJSRuntimeFactory } from "@/node/services/ptc/quickjsRuntime";
-import type { PTCEventWithParent } from "@/node/services/tools/code_execution";
-import { createKernelFileLoader } from "@/node/services/tools/kernelFileLoad";
 import { WorkflowRunStore } from "@/node/services/workflows/WorkflowRunStore";
 import type { WorkflowArchiveAdmissionGuard } from "@/node/services/workflows/workflowArchiveAdmission";
 import {
@@ -288,7 +282,7 @@ import {
   simulateToolPolicyNoop,
   type SimulationContext,
 } from "./streamSimulation";
-import { applyToolPolicyAndExperiments, captureMcpToolTelemetry } from "./toolAssembly";
+import { applyToolPolicyAndGrants, captureMcpToolTelemetry } from "./toolAssembly";
 
 import { applyCapabilityGrants } from "@/common/utils/tools/capabilityGrants";
 import { isAgentToolsDisabled } from "@/node/utils/agentToolsDisabled";
@@ -356,16 +350,6 @@ import { applyToolPolicyToNames, type ToolPolicy } from "@/common/utils/tools/to
 import type { FileState } from "@/node/services/agentSession";
 import type { ActiveTurnThinkingOverride } from "@/node/services/thinkingOverride";
 import type { WorkspaceGoalService } from "@/node/services/workspaceGoalService";
-
-/**
- * Whether PTC actually ran for this assembly. Policy can stop it (#7028), and
- * then the MCP tools are flat again, so tool search must treat the request as
- * non-PTC. code_execution is only ever synthesized by the PTC branch, so its
- * presence says PTC ran.
- */
-function ptcRanForTools(ptcEnabled: boolean, tools: Record<string, Tool>): boolean {
-  return ptcEnabled && tools.code_execution !== undefined;
-}
 
 /** Options used to prepare and execute a turn. */
 export interface StreamMessageOptions {
@@ -1460,19 +1444,16 @@ export class TurnRequestBuilder {
   /**
    * The policy allows the tool, but request.assemble middleware, XUM_DISABLE_AGENT_TOOLS or
    * capability grants can still remove it from the request. Each attempt (a model fallback reruns
-   * assembly) sets the record from the tools it sends. With Programmatic Tool Calling the tool is
-   * bridged into code_execution (`xum.artifact`), built from the same policy-filtered tools that
-   * request hooks never see, so code_execution carries it.
+   * assembly) sets the record from the tools it sends.
    */
   private followArtifactToolAfterAssembly(
     workspaceId: string,
     messageId: string,
-    attempt: { tools: Record<string, Tool>; ptcEnabled: boolean }
+    tools: Record<string, Tool>
   ): void {
     const entry = this.artifactPublishTurns.get(workspaceId);
     if (entry?.messageId !== messageId) return;
-    entry.toolSent =
-      attempt.tools.artifact !== undefined || ptcRanForTools(attempt.ptcEnabled, attempt.tools);
+    entry.toolSent = tools.artifact !== undefined;
   }
 
   private recordAgentInterfaceTurn(
@@ -1990,7 +1971,6 @@ export class TurnRequestBuilder {
     const enabledExperiments = this.experimentsFor(opts);
     const isExperimentEnabled = (id: ExperimentId) => enabledExperiments.has(id);
     const experiments = {
-      programmaticToolCalling: isExperimentEnabled(EXPERIMENT_IDS.PROGRAMMATIC_TOOL_CALLING),
       tokenBudget: isTokenBudgetActive(isExperimentEnabled),
       continuousCompaction: isExperimentEnabled(EXPERIMENT_IDS.CONTINUOUS_COMPACTION),
     };
@@ -2615,7 +2595,6 @@ export class TurnRequestBuilder {
       isSubagentWorkspace,
       effectiveToolPolicy,
       callerToolPolicy: toolPolicy,
-      ptcEnabled: experiments.programmaticToolCalling,
     });
     const { toolMode, variant: promptToolMode } = turnToolMode;
     if (turnToolMode.refusal != null) {
@@ -3371,15 +3350,13 @@ export class TurnRequestBuilder {
       planLike: agentIsPlanLike,
       toolPolicy: effectiveToolPolicy,
     });
-    // Bind ownership before cached MCP tools are captured by the PTC bridge.
     // A queued invocation must keep this turn's identity after a replacement starts.
     const executionScope = { workspaceId, messageId: assistantMessageId, token: streamToken };
     const allowLegacyInvalidWorkflowAgentOutputSchema =
       await this.dependencies.shouldAllowLegacyInvalidWorkflowAgentOutputSchema(metadata);
     // Codex hook fields: one turn ID for every tool call of this turn (its assistant message).
     // One object for every attempt: each attempt sets the model it streams with, so a refusal
-    // fallback's tool calls, and the host-side hook config built once below (kernel file loads),
-    // report the fallback model (Codex PRRT_kwDOPxxmWM6sXvVm).
+    // fallback's tool calls report the fallback model (Codex PRRT_kwDOPxxmWM6sXvVm).
     const hookTurn = { turnId: assistantMessageId, model: modelString };
     // Hoisted so refusal fallback can rebuild tools without changing their context.
     const toolsForModelConfig: ToolConfiguration = {
@@ -3516,18 +3493,6 @@ export class TurnRequestBuilder {
       // Ordinary chats retain the existing shared-runtime trust gate.
       trusted: !isSideChat && sharedExecutionTrusted,
     };
-    const emitNestedPtcToolEvent = (event: PTCEventWithParent) => {
-      if (event.type === "tool-call-start" || event.type === "tool-call-end") {
-        this.dependencies.streamManager.emitNestedToolEvent(executionScope, event);
-      }
-    };
-    const kernelFileLoader = createKernelFileLoader({
-      cwd: toolsForModelConfig.cwd,
-      runtime: toolsForModelConfig.runtime,
-      hooks: deriveToolHookConfig(toolsForModelConfig) ?? undefined,
-      sandbox: fileToolSandboxContext(toolsForModelConfig),
-    });
-    const ptcEnabled = toolMode === "ptc";
     const mcpWarningSection = mcpStats
       ? formatMcpWarningSection(mcpStats.failedServerCount, mcpStats.failedServerNames)
       : undefined;
@@ -3662,7 +3627,7 @@ export class TurnRequestBuilder {
         }
 
         const applyPolicyStartedAt = this.hostClock.nowMs();
-        let attemptTools = await applyToolPolicyAndExperiments({
+        let attemptTools = applyToolPolicyAndGrants({
           capabilityGrants,
           allTools: this.dependencies.wrapToolsForDelegation(
             workspaceId,
@@ -3675,17 +3640,6 @@ export class TurnRequestBuilder {
           switchableAgentToolPolicies: switchableAgents?.map((agent) => agent.toolPolicy),
           callerToolPolicy: toolPolicy,
           activeAgentId: effectiveAgentId,
-          // Side chats expose granted reads directly, not an executable PTC bridge, and
-          // bash-only reaches its tools through `xum tool`.
-          experiments: ptcEnabled
-            ? experiments
-            : { ...experiments, programmaticToolCalling: false },
-          emitNestedToolEvent: emitNestedPtcToolEvent,
-          sandbox: {
-            workspaceId,
-            sessionDir: path.join(this.dependencies.config.sessionsDir, workspaceId),
-            kernelFileLoader,
-          },
         });
         if (options.recordTimings) {
           recordStartupPhaseTiming("applyToolPolicyAndExperimentsMs", applyPolicyStartedAt);
@@ -3701,10 +3655,9 @@ export class TurnRequestBuilder {
         const bridgeTools = turnTools.bridged;
         // What the agent can call, which the system prompt and the turn-end checks describe.
         const callableTools = () => bridgeTools ?? attemptTools;
-        const ptcActive = ptcRanForTools(ptcEnabled, attemptTools);
 
-        // #5253: classify by every switchable agent's require rules, like PTC
-        // promotion, so a tool required in one mode is not deferred in another.
+        // #5253: classify by every switchable agent's require rules, so a tool
+        // required in one mode is not deferred in another.
         const toolSearchPolicy =
           switchableAgents?.flatMap((agent) => agent.toolPolicy) ?? effectiveToolPolicy;
         const toolSearchPromptCacheActive = usesNativeToolSearch(seed, effectiveMuxProviderOptions);
@@ -3719,7 +3672,6 @@ export class TurnRequestBuilder {
               mcpToolNames: Object.keys(mcpTools ?? {}),
               mcpToolServers: mcpToolServerNames,
               toolPolicy: toolSearchPolicy,
-              ptcEnabled: ptcActive,
               promptCacheActive: toolSearchPromptCacheActive,
               overviewMemo: toolCatalogOverviewMemo,
             });
@@ -3733,7 +3685,6 @@ export class TurnRequestBuilder {
               mcpToolNames: Object.keys(mcpTools ?? {}),
               mcpToolServers: mcpToolServerNames,
               toolPolicy: toolSearchPolicy,
-              ptcEnabled: ptcActive,
               promptCacheActive: toolSearchPromptCacheActive,
               overviewMemo: toolCatalogOverviewMemo,
             }).tools;
@@ -3788,7 +3739,6 @@ export class TurnRequestBuilder {
               mcpToolNames: Object.keys(mcpTools ?? {}),
               mcpToolServers: mcpToolServerNames,
               toolPolicy: toolSearchPolicy,
-              ptcEnabled: ptcActive,
               promptCacheActive: toolSearchPromptCacheActive,
               overviewMemo: toolCatalogOverviewMemo,
             }).tools;
@@ -3820,16 +3770,13 @@ export class TurnRequestBuilder {
 
         // Assembly hooks (live or replayed) can replace the tool map. Reapply the metadata
         // ceiling after every attempt's hooks, including fallbacks; never trust an injected
-        // code_execution, provider-native tool or mutator just because policy allowed it.
+        // provider-native tool or mutator just because policy allowed it.
         if (capabilityGrants) {
           attemptTools = isAgentToolsDisabled()
             ? {}
             : applyCapabilityGrants(attemptTools, capabilityGrants);
         }
-        this.followArtifactToolAfterAssembly(workspaceId, assistantMessageId, {
-          tools: callableTools(),
-          ptcEnabled,
-        });
+        this.followArtifactToolAfterAssembly(workspaceId, assistantMessageId, callableTools());
         turnBridge.publishTools(callableTools());
 
         // The window section goes last, resolved from the rows being sent, so start() can

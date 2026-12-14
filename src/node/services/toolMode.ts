@@ -1,10 +1,10 @@
 /**
  * Which tools a turn's model sees (design 12). Bash-only: bash and attach_file, with every other
  * tool a `xum tool` command and no provider-native tool (getToolsForModel builds none); flat:
- * today's toolset; ptc: code_execution; none: XUM_DISABLE_AGENT_TOOLS sends no tools.
+ * today's toolset; none: XUM_DISABLE_AGENT_TOOLS sends no tools.
  *
  * The bash-only conditions guard bash-only alone: a turn that misses one runs as it would with
- * the experiment off, so PTC keeps working on every runtime, with the sandbox and in plan agents.
+ * the experiment off.
  */
 import type { Tool } from "ai";
 import type { RuntimeMode } from "@/common/types/runtime";
@@ -26,7 +26,7 @@ import {
   type AgentLikeForPolicy,
 } from "@/node/services/agentDefinitions/resolveToolPolicy";
 
-export type ToolMode = "none" | "flat" | "bashOnly" | "ptc";
+export type ToolMode = "none" | "flat" | "bashOnly";
 
 /** What decides bash-only for any agent of a workspace. */
 export interface BashOnlyWorkspaceInput {
@@ -99,7 +99,6 @@ export interface ToolModeInput extends BashOnlyWorkspaceInput {
   desktop: boolean;
   /** The turn's effective tool policy keeps bash (compaction's disables every tool). */
   bashAllowed: boolean;
-  ptcEnabled: boolean;
 }
 
 export function resolveToolMode(input: ToolModeInput): ToolMode {
@@ -108,7 +107,7 @@ export function resolveToolMode(input: ToolModeInput): ToolMode {
   if (isBashOnlyWorkspace(input) && !input.planLike && !input.desktop && input.bashAllowed) {
     return "bashOnly";
   }
-  return input.ptcEnabled ? "ptc" : "flat";
+  return "flat";
 }
 
 /**
@@ -182,8 +181,7 @@ export function bashOnlySpawnRefusal(
  * The tools a bash-only model calls itself; the bridge serves every other tool of the turn.
  * attach_file stays direct so the model can look at an image it rendered (bridged too); each
  * computer action must be its own step the user can stop (the desktop tools are neither: their
- * agent runs flat); a tool the policy requires needs a top-level result to end the turn (as in
- * PTC).
+ * agent runs flat); a tool the policy requires needs a top-level result to end the turn.
  */
 export function bashOnlyModelTools(
   tools: Readonly<Record<string, Tool>>,
@@ -220,7 +218,6 @@ export function resolveTurnToolMode(input: {
   /** The agent's policy with the caller's applied. */
   effectiveToolPolicy: ToolPolicy | undefined;
   callerToolPolicy: ToolPolicy | undefined;
-  ptcEnabled: boolean;
 }): TurnToolMode {
   const bashAllowed = applyToolPolicyToNames(["bash"], input.effectiveToolPolicy).length > 0;
   const toolMode = resolveToolMode({
@@ -228,7 +225,6 @@ export function resolveTurnToolMode(input: {
     planLike: input.planLike,
     desktop: input.desktop,
     bashAllowed,
-    ptcEnabled: input.ptcEnabled,
   });
   const refusal =
     isBashOnlyWorkspace(input.workspace) && !input.isSubagentWorkspace

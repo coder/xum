@@ -2,7 +2,6 @@ import { describe, expect, spyOn, test } from "bun:test";
 import * as path from "node:path";
 import type { LanguageModelV3StreamPart } from "@ai-sdk/provider";
 import { MockLanguageModelV3, simulateReadableStream } from "ai/test";
-import { EXPERIMENT_IDS } from "@/common/constants/experiments";
 import { Ok } from "@/common/types/result";
 import { isPngDataUrl } from "@/common/utils/mcp/pngDataUrl";
 import { shellQuote } from "@/common/utils/shell";
@@ -29,8 +28,7 @@ import {
 } from "../../../tests/ipc/helpers";
 import { assertStreamSuccess, type StreamCollector } from "../../../tests/ipc/streamCollector";
 
-// Runs under `bun test` (not Jest): the PTC sandbox's type generator loads prettier, whose CJS
-// bundle uses dynamic import(), which Jest's VM rejects without --experimental-vm-modules.
+// Runs under `bun test` (not Jest).
 // Branded: the handshake identity carries an SVG icon, every tool result a
 // different identity with its own PNG icon.
 const FIXTURE_SERVER = path.resolve(
@@ -50,8 +48,8 @@ const FINISH_USAGE = {
 
 /**
  * A provider that first emits the scripted tool call, then answers. Only the
- * language model is substituted: turn assembly, tool wrapping, the PTC
- * sandbox, the MCP process, and stream persistence are all real.
+ * language model is substituted: turn assembly, tool wrapping, the MCP
+ * process, and stream persistence are all real.
  */
 function scriptedModel(toolCall: {
   toolName: string;
@@ -135,7 +133,7 @@ async function runScriptedTurn(
 }
 
 describe("MCP identity through real turn assembly", () => {
-  test("top-level and PTC-nested MCP calls carry the originating execution's identity snapshot live and persisted", async () => {
+  test("MCP calls carry the originating execution's identity snapshot live and persisted", async () => {
     const env = await createTestEnvironment();
     const repoPath = await createTempGitRepo();
     let workspaceId = "";
@@ -214,56 +212,11 @@ describe("MCP identity through real turn assembly", () => {
       // eslint-disable-next-line @typescript-eslint/await-thenable -- bun-types type `rejects` matchers as void
       await expect(client.mcp.icon({ iconRef: "data:image/png;base64,AAAA" })).rejects.toThrow();
 
-      // Turn 2: PTC exclusive posture, the model reaches the same MCP tool from the sandbox.
-      nextModel = () =>
-        scriptedModel({
-          toolName: "code_execution",
-          input: { code: `return xum.${MCP_TOOL_NAME}({});` },
-        });
-      await env.services.experimentsService.setOverride(
-        EXPERIMENT_IDS.PROGRAMMATIC_TOOL_CALLING,
-        true
-      );
-      // Turning an experiment on reaches a chat at its next context window. The reset moves
-      // turn 1's rows out of chat.jsonl, so read them first.
-      const turnOneHistory = await readChatHistory(env.tempDir, workspaceId);
-      const reset = await env.orpc.workspace.resetContext({ workspaceId });
-      expect(reset).toMatchObject({ success: true, data: "reset" });
-      await runScriptedTurn(scopedCollector, env, workspaceId, "probe it from the sandbox");
-      const nestedEnd = await waitForToolCallEnd(
-        scopedCollector,
-        (e) => e.toolName === MCP_TOOL_NAME && e.parentToolCallId !== undefined
-      );
-      expect(nestedEnd.parentToolCallId).toBe("scripted-code_execution");
-      expect(nestedEnd.mcpServer).toMatchObject({
-        connection: { key: MCP_SERVER_KEY, transport: "stdio" },
-        identity: { name: "Response identity" },
-        source: "response",
-        // Same connected generation, same artwork: the ref is reused, not re-minted.
-        iconRef,
-      });
-      const parentEnd = await waitForToolCallEnd(
-        scopedCollector,
-        (e) => e.toolCallId === "scripted-code_execution"
-      );
-      // The sandbox result itself is not an MCP result: no snapshot on the parent.
-      expect(parentEnd.mcpServer).toBeUndefined();
-      // Neither the nested event nor the script's view of the result carries protocol _meta.
-      for (const result of [nestedEnd.result, parentEnd.result]) {
-        expect(JSON.stringify(result)).not.toContain(MCP_SERVER_INFO_META_KEY);
-        expect(JSON.stringify(result)).not.toContain("preserved");
-        expect(JSON.stringify(result)).toContain("fixture answer");
-      }
-
-      // Turn 3: the server rejects the call. There is no result metadata to
+      // Turn 2: the server rejects the call. There is no result metadata to
       // replace the handshake identity, so the failed part keeps the
       // connection-derived snapshot the wrapper published before rethrowing.
       nextModel = () =>
         scriptedModel({ toolName: MCP_TOOL_NAME, input: { fail: true }, toolCallId: "failed" });
-      await env.services.experimentsService.setOverride(
-        EXPERIMENT_IDS.PROGRAMMATIC_TOOL_CALLING,
-        false
-      );
       await runScriptedTurn(scopedCollector, env, workspaceId, "make the probe fail");
       const failedEnd = await waitForToolCallEnd(scopedCollector, (e) => e.toolCallId === "failed");
       expect(failedEnd.result).toMatchObject({ success: false });
@@ -274,11 +227,8 @@ describe("MCP identity through real turn assembly", () => {
         source: "connection",
       });
 
-      // Persisted history: the snapshot is frozen on the part (top-level) and the
-      // nested record (PTC). The nested record matching proves writer and consumer
-      // shared one scope and one call id: the MCP wrapper published under
-      // options.toolCallId, and the nested-event consumer took event.callId.
-      const history = [...turnOneHistory, ...(await readChatHistory(env.tempDir, workspaceId))];
+      // Persisted history: the snapshot is frozen on the part.
+      const history = await readChatHistory(env.tempDir, workspaceId);
       // Persisted history holds refs only: no icon URL or PNG anywhere in chat.jsonl.
       expect(JSON.stringify(history)).not.toContain("data:image");
       const toolParts = history
@@ -288,18 +238,6 @@ describe("MCP identity through real turn assembly", () => {
       expect(persistedTop?.mcpServer).toEqual(topLevelEnd.mcpServer);
       expect(JSON.stringify(persistedTop?.output)).not.toContain(MCP_SERVER_INFO_META_KEY);
       expect(JSON.stringify(persistedTop?.output)).not.toContain("preserved");
-      const persistedParent = toolParts.find(
-        (part) => part.toolCallId === "scripted-code_execution"
-      );
-      expect(persistedParent?.mcpServer).toBeUndefined();
-      const nestedCalls = persistedParent?.nestedCalls as
-        | Array<Record<string, unknown>>
-        | undefined;
-      expect(nestedCalls).toHaveLength(1);
-      expect(nestedCalls?.[0]?.toolCallId).toBe(nestedEnd.toolCallId);
-      expect(nestedCalls?.[0]?.mcpServer).toEqual(nestedEnd.mcpServer);
-      expect(JSON.stringify(nestedCalls?.[0]?.output)).not.toContain(MCP_SERVER_INFO_META_KEY);
-      expect(JSON.stringify(nestedCalls?.[0]?.output)).not.toContain("preserved");
       const persistedFailed = toolParts.find((part) => part.toolCallId === "failed");
       expect(persistedFailed?.state).toBe("output-available");
       expect(persistedFailed?.output).toMatchObject({ success: false });

@@ -5,13 +5,10 @@
 import { describe, expect, spyOn, test } from "bun:test";
 import { existsSync, mkdirSync, readdirSync, rmSync, statSync, writeFileSync } from "fs";
 import { join } from "path";
-import { tool } from "ai";
-import { z } from "zod";
 import type { BlobRef } from "@/common/types/durableEvent";
 import { DisposableTempDir } from "@/node/services/tempDir";
 import { QuickJSRuntimeFactory } from "@/node/services/ptc/quickjsRuntime";
-import { ToolBridge } from "@/node/services/ptc/toolBridge";
-import { FULL_GRANTS, LEAST_PRIVILEGE_GRANTS } from "@/common/types/capabilityGrants";
+import { LEAST_PRIVILEGE_GRANTS } from "@/common/types/capabilityGrants";
 import {
   DurableEventJournal,
   sharedDurableEventJournal,
@@ -707,50 +704,6 @@ describe("SandboxHostService", () => {
     expect(mount.isDisposed).toBe(true);
   });
 
-  test("denied bridge capability produces a clear catchable guest error, not a crash", async () => {
-    const host = new SandboxHostService();
-    const mount = await host.acquireMount({ lifetime: "ephemeral", runtimeFactory });
-
-    const tools = {
-      file_read: tool({
-        description: "read",
-        inputSchema: z.object({}),
-        execute: () => Promise.resolve({ content: "granted!" }),
-      }),
-      bash: tool({
-        description: "run",
-        inputSchema: z.object({}),
-        execute: () => Promise.resolve({ output: "should never run" }),
-      }),
-    };
-    const bridge = new ToolBridge(tools, {
-      version: 1,
-      bridgeTools: { allow: ["file_read"] },
-      vars: false,
-      hostEvents: false,
-    });
-    bridge.register(mount.runtime);
-
-    const result = await mount.runtime.eval(`
-      const granted = mux.file_read({});
-      let denied;
-      try {
-        mux.bash({});
-        denied = "no error";
-      } catch (e) {
-        denied = e.message;
-      }
-      return { granted, denied, sandboxStillWorks: 1 + 1 };
-    `);
-    expect(result.success).toBe(true);
-    expect(result.result).toEqual({
-      granted: { content: "granted!" },
-      denied: "Capability denied: xum.bash is not granted for this sandbox",
-      sandboxStillWorks: 2,
-    });
-    mount.release();
-  });
-
   test("concurrent first acquisitions share one mount (no double runtime creation)", async () => {
     using tmp = new DisposableTempDir("sandbox-host-test");
     const host = new SandboxHostService();
@@ -1313,100 +1266,6 @@ describe("SandboxHostService", () => {
     const drainProbe = await narrowed.runtime.eval("return typeof globalThis.drainHostEvents;");
     expect(drainProbe.result).toBe("undefined");
     await host.disposeScope("ws-grant-change");
-  });
-
-  test("bridge narrowing rebuilds the mount, revoking guest-saved bridge references", async () => {
-    using tmp = new DisposableTempDir("sandbox-host-test");
-    const host = new SandboxHostService();
-    const tools = {
-      bash: tool({
-        description: "run",
-        inputSchema: z.object({}),
-        execute: () => Promise.resolve({ output: "ran" }),
-      }),
-    };
-
-    const broadMount = await host.acquireMount({
-      lifetime: "persistent",
-      runtimeFactory,
-      scopeKey: "ws-saved-ref",
-      sessionDir: tmp.path,
-      bridgeKey: "bash",
-    });
-    new ToolBridge(tools, FULL_GRANTS).register(broadMount.runtime);
-    // Guest saves a bridge reference in a global — re-registering `mux` can
-    // never revoke this closure; only destroying the runtime can.
-    const saved = await broadMount.runtime.eval(
-      "globalThis.savedBash = mux.bash; vars.keep = 1; return typeof savedBash;"
-    );
-    expect(saved.result).toBe("function");
-
-    // Policy narrowed: the effective bridge no longer includes bash.
-    const narrowedMount = await host.acquireMount({
-      lifetime: "persistent",
-      runtimeFactory,
-      scopeKey: "ws-saved-ref",
-      sessionDir: tmp.path,
-      bridgeKey: "",
-    });
-    expect(narrowedMount).not.toBe(broadMount);
-    expect(broadMount.isDisposed).toBe(true);
-    // Saved closure is gone with the old runtime; vars survived the rebuild.
-    const probe = await narrowedMount.runtime.eval(
-      "return { saved: typeof globalThis.savedBash, kept: vars.keep };"
-    );
-    expect(probe.result).toEqual({ saved: "undefined", kept: 1 });
-    await host.disposeScope("ws-saved-ref");
-  });
-
-  test("re-registering a narrower bridge on a reused runtime revokes previously exposed tools", async () => {
-    using tmp = new DisposableTempDir("sandbox-host-test");
-    const host = new SandboxHostService();
-    const mount = await host.acquireMount({
-      lifetime: "persistent",
-      runtimeFactory,
-      scopeKey: "ws-rebridge",
-      sessionDir: tmp.path,
-    });
-    const tools = {
-      bash: tool({
-        description: "run",
-        inputSchema: z.object({}),
-        execute: () => Promise.resolve({ output: "ran" }),
-      }),
-    };
-
-    const broad = new ToolBridge(tools, {
-      version: 1,
-      bridgeTools: { allow: "all" },
-      vars: true,
-      hostEvents: true,
-    });
-    broad.register(mount.runtime);
-    const allowed = await mount.runtime.eval("return mux.bash({});");
-    expect(allowed.success).toBe(true);
-    expect(allowed.result).toEqual({ output: "ran" });
-
-    // Next request narrowed the policy: code_execution re-registers its fresh
-    // bridge on the reused runtime, which must fully replace the old one.
-    const narrow = new ToolBridge(tools, {
-      version: 1,
-      bridgeTools: { allow: [] },
-      vars: true,
-      hostEvents: true,
-    });
-    narrow.register(mount.runtime);
-    const denied = await mount.runtime.eval(`
-      try {
-        mux.bash({});
-        return "no error";
-      } catch (e) {
-        return e.message;
-      }
-    `);
-    expect(denied.success).toBe(true);
-    expect(denied.result).toBe("Capability denied: xum.bash is not granted for this sandbox");
-    await host.disposeScope("ws-rebridge");
   });
 
   test("corrupt snapshot blob self-heals to empty vars", async () => {

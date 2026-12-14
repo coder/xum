@@ -22,8 +22,7 @@ import {
 } from "../../../tests/ipc/helpers";
 import { assertStreamSuccess, type StreamCollector } from "../../../tests/ipc/streamCollector";
 
-// Runs under `bun test` (not Jest) for the same reason as mcpIdentity.assembly.test.ts:
-// enabling PTC loads prettier through dynamic import().
+// Runs under `bun test` (not Jest), like mcpIdentity.assembly.test.ts.
 function answeringModel(): MockLanguageModelV3 {
   const usage = {
     inputTokens: { total: 1, noCache: 1, cacheRead: 0, cacheWrite: 0 },
@@ -71,7 +70,7 @@ describe("turn experiments", () => {
       );
       // Each send opens its own chat: a server toggle reaches a chat at its next context
       // window, so a second send in the first chat would keep that window's toolset.
-      const sendWithPtcInNewChat = async (programmaticToolCalling: boolean) => {
+      const sendInNewChat = async (memory: boolean) => {
         const workspace = await createWorkspace(env, repoPath, generateBranchName("turn-exp"));
         if (!workspace.success) throw new Error(workspace.error);
         const workspaceId = workspace.metadata.id;
@@ -84,7 +83,7 @@ describe("turn experiments", () => {
         const oldBundleOptions = {
           thinkingLevel: "off",
           agentId: "exec",
-          experiments: { programmaticToolCalling },
+          experiments: { memory },
         } as const;
         const sent = await sendMessageWithModel(
           env,
@@ -99,17 +98,13 @@ describe("turn experiments", () => {
         return (model.doStreamCalls.at(-1)?.tools ?? []).map((tool) => tool.name);
       };
 
-      const serverOff = await sendWithPtcInNewChat(true);
+      const serverOff = await sendInNewChat(true);
       expect(serverOff).toContain("file_read");
-      expect(serverOff).not.toContain("code_execution");
+      expect(serverOff).not.toContain("memory");
 
-      await env.services.experimentsService.setOverride(
-        EXPERIMENT_IDS.PROGRAMMATIC_TOOL_CALLING,
-        true
-      );
-      const serverOn = await sendWithPtcInNewChat(false);
-      expect(serverOn).toContain("code_execution");
-      expect(serverOn).not.toContain("file_read");
+      await env.services.experimentsService.setOverride(EXPERIMENT_IDS.MEMORY, true);
+      const serverOn = await sendInNewChat(false);
+      expect(serverOn).toContain("memory");
     } finally {
       for (const collector of collectors) collector.stop();
       for (const workspaceId of workspaceIds) {

@@ -30,7 +30,26 @@ interface ConsoleCaptureBudget {
    * updated in place as later drops accumulate. Null while under budget. */
   marker: PTCConsoleRecord | null;
 }
-import { UNAVAILABLE_IDENTIFIERS } from "./staticAnalysis";
+
+/**
+ * Identifiers that don't exist in QuickJS and will cause ReferenceError.
+ * Used for friendly runtime error messages.
+ */
+const UNAVAILABLE_IDENTIFIERS = new Set([
+  // Node.js globals
+  "process",
+  "require",
+  "module",
+  "exports",
+  "__dirname",
+  "__filename",
+  // Browser globals
+  "window",
+  "document",
+  "navigator",
+  "fetch",
+  "XMLHttpRequest",
+]);
 
 // Default limits
 const DEFAULT_MEMORY_BYTES = 64 * 1024 * 1024; // 64MB
