@@ -22343,37 +22343,46 @@ export class TaskService implements AgentTaskIntegration {
     await this.workspaceEventLocks.withLock(workspaceId, async () => {
       const hold = this.ownProcessHolds.get(workspaceId);
       if (hold?.phase !== "waiting") return;
-      const reads =
-        cause === "cap"
-          ? {
-              before: await hold.sample,
-              now: await this.sampleHold(
-                workspaceId,
-                this.workspaceService.listRunningExitWakeProcesses(workspaceId)
-              ),
-            }
-          : undefined;
+      const reads = cause === "cap" ? await this.readHeldJobs(workspaceId, hold) : undefined;
       // A turn of the child that ended meanwhile armed the hold anew.
       if (this.ownProcessHolds.get(workspaceId) !== hold) return;
-      const workspace = findWorkspaceEntry(
-        this.config.loadConfigOrDefault(),
-        workspaceId
-      )?.workspace;
-      const step = this.ownProcessHoldStep(workspaceId, hold, workspace, cause);
-      if (step === "drop") {
-        this.endOwnProcessHold(workspaceId);
-      } else if (step === "release") {
-        await this.releaseHeldReport(workspaceId);
-      } else if (step === "check" && workspace != null && reads != null) {
-        await this.checkHeldJobs(workspaceId, hold, workspace, reads);
-      } else if (step === "resume" && workspace != null) {
-        await this.startHeldChildTurn(workspaceId, hold, workspace, {
-          asked: [],
-          time: this.heldTime(workspaceId, hold),
-          quietMinutes: null,
-        });
-      }
+      await this.takeOwnProcessHoldStep(workspaceId, hold, cause, reads);
     });
+  }
+
+  /** What the hold's jobs showed as its interval began, and now. */
+  private async readHeldJobs(
+    workspaceId: string,
+    hold: Extract<OwnProcessHold, { phase: "waiting" }>
+  ): Promise<{ readonly before: HoldSample; readonly now: HoldSample }> {
+    const before = await hold.sample;
+    const running = this.workspaceService.listRunningExitWakeProcesses(workspaceId);
+    return { before, now: await this.sampleHold(workspaceId, running) };
+  }
+
+  private async takeOwnProcessHoldStep(
+    workspaceId: string,
+    hold: Extract<OwnProcessHold, { phase: "waiting" }>,
+    cause: "cap" | "ended",
+    reads: { readonly before: HoldSample; readonly now: HoldSample } | undefined
+  ): Promise<void> {
+    const workspace = findWorkspaceEntry(this.config.loadConfigOrDefault(), workspaceId)?.workspace;
+    const step = this.ownProcessHoldStep(workspaceId, hold, workspace, cause);
+    if (step === "drop") {
+      this.endOwnProcessHold(workspaceId);
+      return;
+    }
+    if (step === "release") return await this.releaseHeldReport(workspaceId);
+    if (workspace == null) return;
+    if (step === "check" && reads != null) {
+      await this.checkHeldJobs(workspaceId, hold, workspace, reads);
+    } else if (step === "resume") {
+      await this.startHeldChildTurn(workspaceId, hold, workspace, {
+        asked: [],
+        time: this.heldTime(workspaceId, hold),
+        quietMinutes: null,
+      });
+    }
   }
 
   /**
