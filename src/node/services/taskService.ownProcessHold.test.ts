@@ -155,8 +155,9 @@ async function setUp(
     listRunningExitWakeProcesses: mock(
       options.listing ?? ((workspaceId: string) => (workspaceId === CHILD ? [...running] : []))
     ),
-    readProcessActivity: mock((processes: readonly RunningExitWakeProcess[]) =>
-      Promise.resolve(processes.map((process) => activityOf(process.processId)))
+    readProcessActivity: mock(
+      (_workspaceId: string, processes: readonly RunningExitWakeProcess[]) =>
+        Promise.resolve(processes.map((process) => activityOf(process.processId)))
     ),
     retireExitWakes: mock((workspaceId: string) => {
       if (workspaceId !== CHILD) return [];
@@ -524,6 +525,26 @@ describe("TaskService: a sub-agent's own background processes hold its report", 
       }
       expect(await reportsInParent(ctx.historyService)).toEqual([]);
     }
+
+    // The cap after the last nudge releases the report without any job's result, so that nudge
+    // names a job that showed progress too; the nudges before it ask only about the quiet one.
+    test("the last nudge by count names every job, the ones before it only the quiet one", async () => {
+      const ctx = await setUp();
+      ctx.running.push(job(Date.now()), job(Date.now(), "Build docs"));
+      await endChildTurn(ctx.taskService, "child-waiting", "Tests are running; waiting for them.");
+      for (let nudge = 1; nudge <= BASH_ONLY_REPORT_HOLD_NUDGES; nudge++) {
+        ctx.burnCpu("Build docs", 60_000);
+        await advance(BASH_ONLY_REPORT_HOLD_MS, ctx.settle);
+        expect(ctx.nudges()).toHaveLength(nudge);
+        await endChildTurn(ctx.taskService, `child-still-going-${nudge}`, "Still running.");
+      }
+      const [first, last] = [ctx.nudges()[0][1], ctx.nudges()[BASH_ONLY_REPORT_HOLD_NUDGES - 1][1]];
+      expect(first).toContain("/tmp/Run tests/output.log");
+      expect(first).not.toContain("/tmp/Build docs/output.log");
+      expect(last).toContain(`${BASH_ONLY_REPORT_HOLD_NUDGES} of ${BASH_ONLY_REPORT_HOLD_NUDGES}`);
+      expect(last).toContain("/tmp/Run tests/output.log");
+      expect(last).toContain("/tmp/Build docs/output.log");
+    });
 
     // A job that never exits costs the parent a bounded wait: after the last nudge's cap the
     // report the child wrote goes out, with the jobs it lacks named, and no wake reawakens it.

@@ -1,5 +1,6 @@
 import { Err, Ok } from "@/common/types/result";
 import type { AgentTaskIntegration, WorkspaceHost } from "@/node/services/taskWorkspaceSeam";
+import { NO_JOB_ACTIVITY } from "@/node/utils/processGroupActivity";
 
 export function makeWorkspaceHostFake(overrides: Partial<WorkspaceHost> = {}): WorkspaceHost {
   return {
@@ -68,14 +69,8 @@ export function makeWorkspaceHostFake(overrides: Partial<WorkspaceHost> = {}): W
     hasRunningBackgroundBashProcesses: () => Promise.resolve(false),
     listRunningExitWakeProcesses: () => [],
     // No signal of activity: every check of a report hold finds its jobs quiet.
-    readProcessActivity: (processes) =>
-      Promise.resolve(
-        processes.map(() => ({
-          cpuMsByPid: new Map(),
-          cpuIncludesReaped: false,
-          fileBytes: new Map(),
-        }))
-      ),
+    readProcessActivity: (_workspaceId, processes) =>
+      Promise.resolve(processes.map(() => NO_JOB_ACTIVITY)),
     retireExitWakes: () => [],
     hasUntrackableExternalAppOpen: () => Promise.resolve(false),
     // Keep-style behavior makes archive eligibility independent of untracked files.

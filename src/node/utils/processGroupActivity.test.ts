@@ -34,6 +34,21 @@ async function startJob(script: string): Promise<{ pgid: number; logPath: string
   return { pgid, logPath };
 }
 
+/**
+ * Waits until the job's CPU time stops growing, its shell done starting what it runs: on a busy
+ * host that start can outlast a fixed wait and read as work.
+ */
+async function untilIdle(job: { pgid: number; logPath: string }) {
+  let [was] = await readJobActivity([job]);
+  for (let tries = 0; tries < 50; tries++) {
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    const [now] = await readJobActivity([job]);
+    if (now.cpuMsByPid.size > 0 && !showsWork(was, now, 0)) return;
+    was = now;
+  }
+  throw new Error("the job never went idle");
+}
+
 /** Whether the job worked between two reads `windowMs` apart. */
 async function worked(
   job: { pgid: number; logPath: string },
@@ -57,13 +72,13 @@ describe.skipIf(process.platform === "win32")("background job activity", () => {
 
   it("a job whose output goes to a file and that only sleeps does not work", async () => {
     const job = await startJob("sleep 30 > sleep.log 2>&1");
-    await new Promise((resolve) => setTimeout(resolve, 200));
+    await untilIdle(job);
     expect(await worked(job, 500)).toBe(false);
   });
 
   it("a job whose own log grows works", async () => {
     const job = await startJob("sleep 30");
-    await new Promise((resolve) => setTimeout(resolve, 200));
+    await untilIdle(job);
     expect(await worked(job, 300, () => fs.appendFile(job.logPath, "test 3 of 28 passed\n"))).toBe(
       true
     );
@@ -73,7 +88,7 @@ describe.skipIf(process.platform === "win32")("background job activity", () => {
     "on Linux, a file the job holds open for writing that grows counts, with no CPU time",
     async () => {
       const job = await startJob("sleep 30 > mutants.log 2>&1");
-      await new Promise((resolve) => setTimeout(resolve, 200));
+      await untilIdle(job);
       // Another writer grows the file the sleep holds open: the job's own CPU time stays flat.
       const grow = () => fs.appendFile(path.join(dir, "mutants.log"), "mutant 7 of 28: killed\n");
       expect(await worked(job, 300, grow)).toBe(true);
@@ -91,11 +106,15 @@ describe.skipIf(process.platform === "win32")("background job activity", () => {
   // The source macOS reads; Linux has the same `ps` fields.
   it("ps lists a busy group's members with the CPU time they used", async () => {
     const job = await startJob("while :; do :; done");
-    await new Promise((resolve) => setTimeout(resolve, 1_200));
-    const members = await psMembers(new Set([job.pgid]));
+    // Linux `ps` counts whole seconds, which a busy host can take a while to give the loop.
+    let members = await psMembers(new Set([job.pgid]));
+    for (let tries = 0; tries < 100 && (members[0]?.cpuMs ?? 0) === 0; tries++) {
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      members = await psMembers(new Set([job.pgid]));
+    }
     expect(members.map((member) => member.pid)).toEqual([job.pgid]);
     expect(members[0].cpuMs).toBeGreaterThan(0);
-  });
+  }, 15_000);
 });
 
 describe("CPU time between two reads", () => {

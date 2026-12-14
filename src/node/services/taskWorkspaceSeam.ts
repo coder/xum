@@ -781,7 +781,10 @@ export interface WorkspaceLifecycleHost {
   /** Background processes that wake this workspace when they exit (bash-only `&` and moved calls). */
   listRunningExitWakeProcesses(workspaceId: string): RunningExitWakeProcess[];
   /** What each of these processes shows now: CPU time and written files (processGroupActivity.ts). */
-  readProcessActivity(processes: readonly RunningExitWakeProcess[]): Promise<JobActivity[]>;
+  readProcessActivity(
+    workspaceId: string,
+    processes: readonly RunningExitWakeProcess[]
+  ): Promise<JobActivity[]>;
   /**
    * Ends every exit wake of this workspace's processes, running or exited with the wake
    * undelivered, as a Stop does. Called as a sub-agent reports: a wake after its report would only

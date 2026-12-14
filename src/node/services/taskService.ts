@@ -214,7 +214,7 @@ import {
   BASH_ONLY_REPORT_HOLD_TASK_MAX_MS,
   TOOL_TEXT_PAGE_MAX_CHARS,
 } from "@/common/constants/toolLimits";
-import { showsWork, type JobActivity } from "@/node/utils/processGroupActivity";
+import { NO_JOB_ACTIVITY, showsWork, type JobActivity } from "@/node/utils/processGroupActivity";
 import { SCRATCH_PROJECT_CONFIG_KEY, SCRATCH_PROJECT_NAME } from "@/common/constants/scratch";
 import { DEFAULT_RUNTIME_CONFIG } from "@/common/constants/workspace";
 import {
@@ -4132,12 +4132,6 @@ type OwnProcessHoldStep =
       readonly reads: HeldJobReads;
     };
 
-const NO_ACTIVITY: JobActivity = {
-  cpuMsByPid: new Map(),
-  cpuIncludesReaped: false,
-  fileBytes: new Map(),
-};
-
 function jobKey(job: RunningExitWakeProcess): string {
   return `${job.processId}@${job.startTimeMs}`;
 }
@@ -4150,7 +4144,7 @@ function jobKey(job: RunningExitWakeProcess): string {
 function jobWorked(before: HoldSample, now: HoldSample, job: RunningExitWakeProcess): boolean {
   const was = before.jobs.get(jobKey(job));
   if (was == null) return true;
-  return showsWork(was, now.jobs.get(jobKey(job)) ?? NO_ACTIVITY, now.atMs - before.atMs);
+  return showsWork(was, now.jobs.get(jobKey(job)) ?? NO_JOB_ACTIVITY, now.atMs - before.atMs);
 }
 
 /**
@@ -22106,9 +22100,10 @@ export class TaskService implements AgentTaskIntegration {
     const atMs = nodeClock.nowMs();
     const sampleOf = (reads: readonly JobActivity[]): HoldSample => ({
       atMs,
-      jobs: new Map(running.map((job, index) => [jobKey(job), reads[index] ?? NO_ACTIVITY])),
+      jobs: new Map(running.map((job, index) => [jobKey(job), reads[index] ?? NO_JOB_ACTIVITY])),
     });
-    return this.workspaceService.readProcessActivity(running).then(sampleOf, (error: unknown) => {
+    const read = this.workspaceService.readProcessActivity(workspaceId, running);
+    return read.then(sampleOf, (error: unknown) => {
       log.warn("Could not read a held child's background processes", {
         workspaceId,
         error: getErrorMessage(error),
@@ -22304,22 +22299,26 @@ export class TaskService implements AgentTaskIntegration {
     const { before, now } = reads;
     const running = this.workspaceService.listRunningExitWakeProcesses(workspaceId);
     const time = this.heldTime(workspaceId, hold);
-    const last = lastNudgeReason(hold.nudgesSent + 1, time) === "time";
+    const lastBy = lastNudgeReason(hold.nudgesSent + 1, time);
+    // Time runs out whatever the jobs show; the count is spent only by nudges about quiet jobs.
+    const due = lastBy === "time";
     const quiet = running.filter((job) => !jobWorked(before, now, job));
     const windowEndMs = before.atMs + BASH_ONLY_REPORT_HOLD_SAMPLE_MS;
-    if (!last && quiet.length > 0 && now.atMs < windowEndMs) {
+    if (!due && quiet.length > 0 && now.atMs < windowEndMs) {
       this.rearmHold(workspaceId, hold, {
         capMs: windowEndMs,
         sample: before,
         countsTime: true,
       });
-    } else if (!last && quiet.length === 0) {
+    } else if (!due && quiet.length === 0) {
       this.rearmHold(workspaceId, hold, {
         capMs: now.atMs + BASH_ONLY_REPORT_HOLD_MS,
         sample: now,
         countsTime: true,
       });
     } else {
+      // The next cap releases the report without every job's result, so the last nudge names all.
+      const last = lastBy != null;
       await this.startHeldChildTurn(workspaceId, hold, workspace, {
         asked: last ? running : quiet,
         time,

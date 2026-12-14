@@ -27,6 +27,13 @@ export interface JobActivity {
   readonly fileBytes: ReadonlyMap<string, number>;
 }
 
+/** A read that saw nothing: a job Xum cannot read, or a read that failed. */
+export const NO_JOB_ACTIVITY: JobActivity = {
+  cpuMsByPid: new Map(),
+  cpuIncludesReaped: false,
+  fileBytes: new Map(),
+};
+
 /** A job to read: its process group (absent when Xum has none) and its log. */
 export interface ActivityTarget {
   readonly pgid?: number;

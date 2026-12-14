@@ -116,7 +116,11 @@ import { readTodosForSessionDir } from "@/node/services/todos/todoStorage";
 import { normalizeLegacyMuxMetadata } from "@/node/utils/messages/legacy";
 import type { TelemetryService } from "@/node/services/telemetryService";
 import type { XumToolBridgeService } from "@/node/services/xumToolBridge/xumToolBridgeService";
-import { readJobActivity, type JobActivity } from "@/node/utils/processGroupActivity";
+import {
+  NO_JOB_ACTIVITY,
+  readJobActivity,
+  type JobActivity,
+} from "@/node/utils/processGroupActivity";
 import type { ExperimentsService } from "@/node/services/experimentsService";
 import { ARTIFACT_INTERACTION_METADATA_RESERVED_MESSAGE } from "@/common/constants/artifactInteractions";
 import {
@@ -374,7 +378,10 @@ import {
   isDockerRuntime,
   isDevcontainerRuntime,
 } from "@/common/types/runtime";
-import { BG_OUTPUT_SUBDIR } from "@/node/services/backgroundProcessExecutor";
+import {
+  BG_OUTPUT_SUBDIR,
+  spawnRecordsAreHostLocal,
+} from "@/node/services/backgroundProcessExecutor";
 // Backend maintenance sends (goal continuations, idle compaction, heartbeats)
 // normalize persisted models with gateway-preserving normalizeSelectedModel:
 // normalizeToCanonical would rewrite cross-typed Coder selections
@@ -11734,8 +11741,20 @@ export class WorkspaceService
     return this.backgroundProcessManager.listRunningExitWakeProcesses(workspaceId);
   }
 
-  readProcessActivity(processes: readonly RunningExitWakeProcess[]): Promise<JobActivity[]> {
-    return readJobActivity(
+  /**
+   * What the workspace's background processes show now (readJobActivity). Their PIDs and log
+   * paths name the runtime's namespace (spawnRecordsAreHostLocal): an SSH, Docker or
+   * devcontainer job's are not this host's, so Xum reads nothing for them.
+   */
+  async readProcessActivity(
+    workspaceId: string,
+    processes: readonly RunningExitWakeProcess[]
+  ): Promise<JobActivity[]> {
+    const metadata = await this.getInfo(workspaceId);
+    if (metadata == null || !spawnRecordsAreHostLocal(createRuntimeForWorkspace(metadata))) {
+      return processes.map(() => NO_JOB_ACTIVITY);
+    }
+    return await readJobActivity(
       processes.map((process) => ({ pgid: process.pid, logPath: process.logPath }))
     );
   }
