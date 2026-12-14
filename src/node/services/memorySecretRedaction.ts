@@ -325,7 +325,8 @@ const SECRET_KEY_VALUE_PATTERN = new RegExp(
 // part of the break) and stops only where its end matches, so it never backtracks. It reads a run
 // of plain characters in one step.
 const LINE_BREAK_CHARS = String.raw`\r\n\u2028\u2029`;
-const BREAK_IN_VALUE = String.raw`[${LINE_BREAK_CHARS}](?!\n?[^${LINE_BREAK_CHARS}]*?${KEY_VALUE_PREFIX})`;
+const NEXT_LINE_HOLDS_NO_KEY = String.raw`(?!\n?[^${LINE_BREAK_CHARS}]*?${KEY_VALUE_PREFIX})`;
+const BREAK_IN_VALUE = String.raw`[${LINE_BREAK_CHARS}]${NEXT_LINE_HOLDS_NO_KEY}`;
 const QUOTED_VALUE_TO_KEY_LINE = String.raw`(?<valueQuote>["'])(?:[^\\${LINE_BREAK_CHARS}"']+|(?!\k<valueQuote>)["']|\\[^${LINE_BREAK_CHARS}]|\\$|\\?${BREAK_IN_VALUE})*(?:\k<valueQuote>|$|(?=\\?[${LINE_BREAK_CHARS}]))`;
 const ESCAPED_QUOTED_VALUE_TO_KEY_LINE = String.raw`(?<run>\\{1,${ESCAPE_RUN_MAX}})(?<quote>["'])(?:[^\\${LINE_BREAK_CHARS}]+|${BREAK_IN_VALUE}|(?!${ESCAPED_CLOSE})\\+)*(?:${ESCAPED_CLOSE}|$|(?=[${LINE_BREAK_CHARS}]))`;
 const KEY_VALUE_TO_KEY_LINE_PATTERN = new RegExp(
@@ -333,7 +334,34 @@ const KEY_VALUE_TO_KEY_LINE_PATTERN = new RegExp(
     String.raw`${KEY_VALUE_START}(?:(?:${QUOTED_VALUE_TO_KEY_LINE}|${ESCAPED_QUOTED_VALUE_TO_KEY_LINE})${QUOTE_GLUE}|(?:${AUTH_SCHEME}${NOT_A_KEY})?${NOT_ONLY_MARKUP}${UNQUOTED_VALUE})`,
   "gi"
 );
-const ANY_LINE_BREAK = new RegExp(`[${LINE_BREAK_CHARS}]`);
+
+// The key pattern again, for a note that a JSON string holds, where a line break is escaped (`\n`,
+// `\r`): the same value reads over `\n{\"password\": ...` and takes the key's name. It reads the
+// text with each escaped break's letter as a U+2028 (`withEscapedBreaksAsSeparators`), so its
+// quoted values end as KEY_VALUE_TO_KEY_LINE_PATTERN's do, at a break whose next line holds a key
+// pair. A quoted segment glued to an unquoted value never crosses a raw `\r` or `\n`, as in
+// UNQUOTED_VALUE, and crosses a U+2028 or U+2029 (an escaped break among them) only where the next
+// line holds no key (`password=:'` over U+2028 and `curl -H 'Cookie:''token='\\n'' <value>`), so
+// in raw text it never reads over more lines than UNQUOTED_VALUE does. A segment's characters and
+// its breaks never overlap, so a failed segment backtracks over each character once. Where this
+// read ends a value before the break's letter, the key pattern's read takes the rest (see
+// `keyValueEdits`). KEY_VALUE_TO_KEY_LINE_PATTERN still reads the text as it is: where its value
+// reads on over an escaped break, it can take a value that this read leaves to a key of its own.
+const SEPARATOR_IN_VALUE = String.raw`[\u2028\u2029]${NEXT_LINE_HOLDS_NO_KEY}`;
+const SEGMENT_TO_KEY_LINE = (quote: string): string =>
+  String.raw`${quote}(?:[^${quote}${LINE_BREAK_CHARS}]|${SEPARATOR_IN_VALUE})*${quote}`;
+const UNQUOTED_VALUE_TO_KEY_LINE = String.raw`[^${UNQUOTED_VALUE_END}]+(?:(?:${SEGMENT_TO_KEY_LINE('"')}|${SEGMENT_TO_KEY_LINE("'")})[^${UNQUOTED_VALUE_END}]*)*`;
+const KEY_VALUE_TO_ANY_KEY_LINE_PATTERN = new RegExp(
+  `(${KEY_VALUE_PREFIX})` +
+    String.raw`${KEY_VALUE_START}(?:(?:${QUOTED_VALUE_TO_KEY_LINE}|${ESCAPED_QUOTED_VALUE_TO_KEY_LINE})${QUOTE_GLUE}|(?:${AUTH_SCHEME}${NOT_A_KEY})?${NOT_ONLY_MARKUP}${UNQUOTED_VALUE_TO_KEY_LINE})`,
+  "gi"
+);
+// The letter of each escaped line break, `n` or `r` behind a backslash, as a U+2028: the text keeps
+// its length, so a span of it is a span of the text.
+const ESCAPED_BREAK_LETTER = /(?<=\\)[nr]/g;
+const withEscapedBreaksAsSeparators = (text: string): string =>
+  text.replace(ESCAPED_BREAK_LETTER, "\u2028");
+const ANY_LINE_BREAK = new RegExp(String.raw`[${LINE_BREAK_CHARS}]|\\[nr]`);
 
 /** Where `pattern` (a key pattern) puts the marker over each key pair's value in `text`, in order. */
 function keyValueSpans(text: string, pattern: RegExp): Span[] {
@@ -347,9 +375,10 @@ function keyValueSpans(text: string, pattern: RegExp): Span[] {
  * Where the marker goes over each key pair's value in `text` (`edits`; the key stays), and the key
  * pass's outputs that the reader reads behind (`outputs`, see `readsBehindKeys`). `onRemoved` hears
  * each value once. The key pattern reads a quoted value whole, as main's key pass read it. Where
- * one of its values crosses a raw line break, KEY_VALUE_TO_KEY_LINE_PATTERN ends such a value
- * before a line that holds a key: the marker goes over what either read takes, and the reader reads
- * behind the markers of both. Elsewhere the two reads agree, and the second is not run.
+ * one of its values crosses a line break, raw or escaped, KEY_VALUE_TO_KEY_LINE_PATTERN and
+ * KEY_VALUE_TO_ANY_KEY_LINE_PATTERN end such a value before a line that holds a key: the marker goes
+ * over what any read takes, and the reader reads behind the markers of each read that adds a value.
+ * Elsewhere the reads agree, and the others are not run.
  */
 function keyValueEdits(
   text: string,
@@ -358,14 +387,24 @@ function keyValueEdits(
   const whole = keyValueSpans(text, SECRET_KEY_VALUE_PATTERN);
   const crossesLine = (span: Span): boolean =>
     ANY_LINE_BREAK.test(text.slice(span.at, span.at + span.removed));
-  const toKeyLines = whole.some(crossesLine)
-    ? keyValueSpans(text, KEY_VALUE_TO_KEY_LINE_PATTERN)
+  const reads = whole.some(crossesLine)
+    ? [
+        keyValueSpans(text, KEY_VALUE_TO_KEY_LINE_PATTERN),
+        keyValueSpans(withEscapedBreaksAsSeparators(text), KEY_VALUE_TO_ANY_KEY_LINE_PATTERN),
+      ]
     : [];
   const read = new Set(whole.map((span) => `${span.at}:${span.removed}`));
-  const added = toKeyLines.filter((span) => !read.has(`${span.at}:${span.removed}`));
-  const edits = [...whole, ...added];
+  const edits = [...whole];
+  const outputs = [whole];
+  for (const spans of reads) {
+    const added = spans.filter((span) => !read.has(`${span.at}:${span.removed}`));
+    if (added.length === 0) continue;
+    for (const span of added) read.add(`${span.at}:${span.removed}`);
+    edits.push(...added);
+    outputs.push(spans);
+  }
   for (const edit of edits) onRemoved(text.slice(edit.at, edit.at + edit.removed));
-  return { edits, outputs: added.length === 0 ? [whole] : [whole, toKeyLines] };
+  return { edits, outputs };
 }
 
 // Main's key read, as main wrote it (and its `Bearer` read below): one word, one quoted run, or one run behind an auth scheme

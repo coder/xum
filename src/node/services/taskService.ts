@@ -12806,8 +12806,14 @@ export class TaskService implements AgentTaskIntegration {
 
     // Terminal and archived senders cannot wake peers. A reawakened child may send only while
     // its mirrored workspace-turn execution is running and backed by an accepted live handle;
-    // queued/starting reservations still belong to the previous terminal execution.
-    if (this.isInactivePeerMessagingEndpoint(senderEntry.workspace, senderWorkspaceId)) {
+    // queued/starting reservations still belong to the previous terminal execution. A retry
+    // after a delegated turn was sent while the sender was active, so only a withdrawal
+    // refuses it.
+    if (
+      route.awaitedDelegatedTurn == null
+        ? this.isInactivePeerMessagingEndpoint(senderEntry.workspace, senderWorkspaceId)
+        : this.isPeerSenderWithdrawn(senderEntry.workspace, senderWorkspaceId)
+    ) {
       return refusals.senderInactive;
     }
     return null;
@@ -13557,12 +13563,13 @@ export class TaskService implements AgentTaskIntegration {
     // workspace turn) must not wake an idle peer from its winding-down tool call. The
     // execution mirror is marked terminal with the handle transition, so this re-read
     // observes the stop before stopStream completes. The chain check covers a user stop on
-    // a sender ancestor whose cascade has not reached the sender yet.
+    // a sender ancestor whose cascade has not reached the sender yet. A sender that reported
+    // since, or whose reawakened turn ended, withdrew nothing (see isPeerSenderWithdrawn).
     const freshSender = findWorkspaceEntry(freshCfg, senderWorkspaceId);
     if (
       freshSender == null ||
       this.isPeerChainInterrupted(senderChainIds) ||
-      this.isInactivePeerMessagingEndpoint(freshSender.workspace, senderWorkspaceId)
+      this.isPeerSenderWithdrawn(freshSender.workspace, senderWorkspaceId)
     ) {
       attempt.admissionRefusal = refusals.senderInactive;
       return true;
@@ -18969,6 +18976,22 @@ export class TaskService implements AgentTaskIntegration {
       status !== "running" &&
       status !== "awaiting_report"
     );
+  }
+
+  /**
+   * Whether the sender withdrew a message it sent while active: it was removed, archived or
+   * stopped. Its report, or the normal end of its reawakened turn, ends its work but withdraws
+   * nothing: it was told the message is on its way and cannot resend it. Stops are latched by
+   * the stop epochs too; this re-read sees one before the epoch bump.
+   */
+  private isPeerSenderWithdrawn(workspace: WorkspaceConfigEntry, workspaceId: string): boolean {
+    if (!this.isInactivePeerMessagingEndpoint(workspace, workspaceId)) return false;
+    const endedNormally =
+      workspace.pendingRemoval == null &&
+      !isWorkspaceArchived(workspace.archivedAt, workspace.unarchivedAt) &&
+      workspace.taskStatus === "reported" &&
+      workspace.taskExecutionStatus !== "interrupted";
+    return !endedNormally;
   }
 
   private isPeerMessagingRestricted(index: AgentTaskIndex, workspaceId: string): boolean {

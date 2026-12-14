@@ -398,6 +398,52 @@ describe("TaskService", () => {
     );
   });
 
+  // The other side of the test above: a turn that ends normally withdraws nothing it sent.
+  test("a queued message stays deliverable after the reawakened sender's turn ends", async () => {
+    const config = await createTestConfig(rootDir);
+    const projectPath = path.join(rootDir, "repo");
+    const workspaces = (senderExecution: "running" | "completed") => [
+      projectWorkspace(projectPath, "root", "tree-root"),
+      projectWorkspace(projectPath, "sib-a", "sib-a", {
+        parentWorkspaceId: "tree-root",
+        taskStatus: "reported" as const,
+        taskExecutionId: "wst_a",
+        taskExecutionStatus: senderExecution,
+      }),
+      projectWorkspace(projectPath, "sib-b", "sib-b", {
+        parentWorkspaceId: "tree-root",
+        taskStatus: "running" as const,
+      }),
+    ];
+    await saveWorkspaces(config, projectPath, workspaces("running"), testTaskSettings());
+    const { workspaceService, sendMessage } = createWorkspaceServiceMocks();
+    const { taskService } = createTaskServiceHarness(config, { workspaceService });
+    await startLiveWorkspaceTurn(taskService, config, {
+      ownerWorkspaceId: "tree-root",
+      workspaceId: "sib-a",
+      handleId: "wst_a",
+    });
+
+    expect(await taskService.sendAgentTreeMessage("sib-a", "sib-b", "done soon")).toMatchObject(
+      Ok({ delivery: "queued" })
+    );
+    const internal = (
+      sendMessage.mock.calls[0] as unknown as [
+        string,
+        string,
+        unknown,
+        { admissionStale?: () => boolean },
+      ]
+    )[3];
+    expect(internal.admissionStale?.()).toBe(false);
+    // The sender's turn ends: its execution mirror completes and its registration is released.
+    await saveWorkspaces(config, projectPath, workspaces("completed"), testTaskSettings());
+    workspaceTurnManagerInternals(taskService).activeWorkspaceTurnHandleByWorkspaceId.delete(
+      "sib-a"
+    );
+    expect(internal.admissionStale?.()).toBe(false);
+  });
+
   test("unconfirmed stream stop retains the latch for a completed descendant whose live execution the cascade could not settle", async () => {
     const config = await createTestConfig(rootDir);
     const projectPath = path.join(rootDir, "repo");

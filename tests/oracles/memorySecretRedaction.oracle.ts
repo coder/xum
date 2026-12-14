@@ -3141,6 +3141,43 @@ function resolveCap(history: CapHistory): CapPlan {
   return { text: base, cap, cut: history.cut, secret: null, canary: false };
 }
 
+// #8356: a key's quote that its line leaves open, over a line that holds a key. Read whole, the
+// key's value takes that key's name or a cookie header's, and the value behind it stayed readable.
+// The cap falls ten characters into the secret.
+interface OpenQuoteOverAKey {
+  name: string;
+  head: readonly string[];
+  shape: string;
+  cap: number;
+}
+const OPEN_QUOTES_OVER_A_KEY: readonly OpenQuoteOverAKey[] = [
+  {
+    name: "a key's open quote over a JSON value that starts with a delimiter that the cap cuts",
+    head: ["password=", '"'],
+    shape: "quoted value that starts with a JSON delimiter",
+    cap: 25,
+  },
+  {
+    name: "a key's open quote over a JSON key that ends in a separator that the cap cuts",
+    head: ["api_key: ", '"'],
+    shape: "json key that ends in a separator",
+    cap: 24,
+  },
+  {
+    name: "a key's open quote over a cookie header behind a key's value of punctuation that the cap cuts",
+    head: ["password=", "'"],
+    shape: "cookie header behind a key's value of punctuation in a JSON string",
+    cap: 41,
+  },
+  {
+    name: "a key's open quote over a curl cookie whose argument opens before its name that the cap cuts",
+    head: ["token=", "'"],
+    shape:
+      "single-quoted curl cookie holding a key whose quoted value opens at the close of a segment glued behind its argument's close",
+    cap: 42,
+  },
+];
+
 oracleProperty({
   id: "memory-redaction-cap-shows-only-its-own-text",
   owns: ["src/node/services/memorySecretRedaction.ts#redactWithinCap"],
@@ -3242,6 +3279,17 @@ oracleProperty({
           cut: generated.cut,
         }),
       },
+      ...OPEN_QUOTES_OVER_A_KEY.map(({ name, head, shape, cap }) => ({
+        name,
+        enters: ["secret crossing the cap"],
+        build: (generated: CapHistory): CapHistory => ({
+          head: head.map((piece) => PIECES.indexOf(piece)),
+          credential: { shape: shapeNamed(shape), body: "BBBBBBBBBBBBBBBBBBBBBBBB", lead: 0 },
+          tail: [],
+          cap,
+          cut: generated.cut,
+        }),
+      })),
       {
         name: "a canary right past the cap",
         enters: ["character past the cap"],

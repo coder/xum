@@ -152,7 +152,7 @@ include fmt.mk
 .PHONY: all build dev start clean help
 .PHONY: build-renderer version build-icons build-static build-docker-runtime verify-docker-runtime-artifacts
 .PHONY: lint lint-eslint lint-full lint-fix check-oxlint-config check-no-css-zoom typecheck static-check static-check-full
-.PHONY: crap crap-check test-crap-scripts tree-sitter-grammars dry-check test-dry-scripts mutate-check test-mutate-scripts test-oracles check-oracles
+.PHONY: crap crap-check test-crap-scripts tree-sitter-grammars dry-check test-dry-scripts mutate-check test-mutate-scripts test-oracles test-oracles-affected check-oracles
 .PHONY: formal-check
 .PHONY: test-bugbash-repros test-bugbash-known-failures bugbash-sandbox-key bugbash-sandbox-image bugbash-sandbox-publish bug-bash-sandbox-recover bug-bash-sandbox-check test-bugbash-repros-sandbox
 .PHONY: test test-unit test-unit-ci update-test-unit-timings test-host-proof test-integration test-watch test-coverage test-e2e test-e2e-perf perf-tape-replay smoke-test
@@ -688,6 +688,18 @@ ORACLE_SOURCES := src/node/services/memorySecretRedaction.ts,src/browser/utils/m
 test-oracles: node_modules/.installed src/version.ts ## Run the oracles and their gap check [ORACLE_GAPS_ARGS="--diff-base <rev>" or "--only <id>"]
 	@node_modules/.bin/oracle-gaps --package . --config vitest.oracle.config.mts \
 		--source $(ORACLE_SOURCES) --seed 1 $(ORACLE_GAPS_ARGS)
+
+# The gap checks a change needs, from the diff since ORACLE_BASE (scripts/oracles/affected.mjs):
+# every mutant of each oracle whose file or test-side input changed, the mutants on changed lines
+# of owned sources, and the laws of oracles that read a changed file, each with only the oracles
+# that own what it judges, 4 workers each. A change that moves every run (the oracle config,
+# tsconfig, the gap check's recipe or packages) stops with the reason instead of starting the
+# full check, which takes hours. ORACLES=<name,...> adds oracles by name;
+# ORACLE_AFFECTED_ARGS=--dry-run prints the plan without running it.
+ORACLE_BASE ?= $(shell git merge-base origin/main HEAD)
+test-oracles-affected: node_modules/.installed src/version.ts ## Run the gap checks the diff since ORACLE_BASE needs [ORACLES=<name,...>, ORACLE_AFFECTED_ARGS=--dry-run]
+	@node scripts/oracles/affected.mjs --base "$(ORACLE_BASE)" --sources $(ORACLE_SOURCES) \
+		$(if $(ORACLES),--oracles $(ORACLES)) $(ORACLE_AFFECTED_ARGS) -- $(ORACLE_GAPS_ARGS)
 
 # CI's law check (Test / Oracles): fails when any oracle's law fails on the unchanged code.
 # It judges no gaps, so it is no substitute for test-oracles when you change an oracle.
