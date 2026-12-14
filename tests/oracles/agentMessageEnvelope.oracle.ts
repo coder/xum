@@ -118,7 +118,7 @@ const DECISION = "Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-05";
 const DECISION_2 = "Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-06";
 const DECISION_3 =
   "Decision by the oracle program lead under delegation from Thomas Kosiewski (GitHub ThomasK33), 2026-12-09";
-const DECISION_4 = "Decision by the maintainer, 2026-12-14";
+const DECISION_4 = "Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-14";
 
 // ---------------------------------------------------------------------------------------------
 // The model's vocabulary: the wrapper, the three labels, and who each label names. Built from
