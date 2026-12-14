@@ -6,7 +6,10 @@ import { afterEach, beforeEach, describe, expect, mock, test } from "bun:test";
 import assert from "node:assert";
 import * as path from "path";
 import { createMuxMessage } from "@/common/types/message";
-import { Ok } from "@/common/types/result";
+import { Err, Ok, type Result } from "@/common/types/result";
+import type { SendMessageError } from "@/common/types/errors";
+import type { Workspace } from "@/common/types/project";
+import type { HistoryService } from "@/node/services/historyService";
 import {
   createTaskServiceHarness,
   createTaskServiceTestRoot,
@@ -25,8 +28,8 @@ import { BridgeCallLog, readBridgeCalls } from "@/node/services/xumToolBridge/br
 
 const PARENT = "parent-bash-only";
 const CHILD = "child-held";
+const GRANDCHILD = "grandchild-held";
 const OUT = "/tmp/probe/out.md";
-const BASH_CALL = { messageId: "assistant-parent-1", parentToolCallId: "bash-1" };
 
 let rootDir: string;
 beforeEach(async () => {
@@ -38,39 +41,29 @@ afterEach(async () => {
 
 type SendArgs = Parameters<WorkspaceHost["sendMessage"]>;
 
-/** The parent ran `xum tool task … > OUT &`, and Xum stopped while that call held the child. */
-async function cutHolder(childStatus: "running" | "interrupted") {
-  const config = await createTestConfig(rootDir);
-  const projectPath = path.join(rootDir, "repo");
-  await saveWorkspaces(
-    config,
-    projectPath,
-    [
-      projectWorkspace(projectPath, "parent", PARENT, { runtimeConfig: { type: "local" } }),
-      projectWorkspace(projectPath, "child", CHILD, {
-        runtimeConfig: { type: "local" },
-        parentWorkspaceId: PARENT,
-        agentId: "explore",
-        agentType: "explore",
-        taskStatus: childStatus,
-        title: "Probe",
-      }),
-    ],
-    testTaskSettings()
-  );
-  const sendMessage = mock(async (...args: SendArgs) => {
-    await args[3]?.onAccepted?.();
-    return Ok(undefined);
-  });
-  const { workspaceService } = createWorkspaceServiceMocks({ sendMessage });
-  const { historyService, taskService } = createTaskServiceHarness(config, { workspaceService });
-  const bashCall = createMuxMessage(BASH_CALL.messageId, "assistant", "Started it.", {
+/** A sub-agent row under `parent`, in the given state. */
+function child(id: string, parent: string, row: Partial<Workspace>) {
+  return { id, parent, row };
+}
+
+/**
+ * `holder` ran `xum tool task … > OUT &` in a bash call, and Xum stopped while that call held
+ * `taskId`: the call's side log has its start and its child, and no end.
+ */
+async function cutHolderCall(
+  historyService: HistoryService,
+  sessionsDir: string,
+  holder: string,
+  taskId: string
+) {
+  const messageId = `assistant-${holder}`;
+  const bashCall = createMuxMessage(messageId, "assistant", "Started it.", {
     timestamp: 1_000,
     toolMode: "bashOnly",
   });
   bashCall.parts.push({
     type: "dynamic-tool",
-    toolCallId: BASH_CALL.parentToolCallId,
+    toolCallId: `bash-${holder}`,
     toolName: "bash",
     state: "output-available",
     input: {
@@ -80,48 +73,150 @@ async function cutHolder(childStatus: "running" | "interrupted") {
     },
     output: { success: true, output: "" },
   });
-  assert((await historyService.appendToHistory(PARENT, bashCall)).success);
-  // The side log of the cut call: started and recorded its child, never ended.
+  assert((await historyService.appendToHistory(holder, bashCall)).success);
   const key = {
-    workspaceId: PARENT,
-    callId: "xumtool-cut",
+    workspaceId: holder,
+    callId: `xumtool-${holder}`,
+    messageId,
+    parentToolCallId: `bash-${holder}`,
     toolName: "task",
-    ...BASH_CALL,
   };
-  const sideLog = new BridgeCallLog({ sessionsDir: config.sessionsDir });
+  const sideLog = new BridgeCallLog({ sessionsDir });
   await sideLog.start(key, { prompt: "compare a > b" }, "bash:Start the probe");
-  await sideLog.spawned(key, { kind: "tasks", taskIds: [CHILD] });
-  await Bun.sleep(5);
-  return { config, sendMessage, taskService };
+  await sideLog.spawned(key, { kind: "tasks", taskIds: [taskId] });
 }
 
-function sendsTo(sendMessage: ReturnType<typeof mock<(...args: SendArgs) => unknown>>, id: string) {
-  return sendMessage.mock.calls.filter(([workspaceId]) => workspaceId === id);
+/** The previous process's state, and a TaskService that starts over it. */
+async function restartOver(
+  children: ReadonlyArray<ReturnType<typeof child>>,
+  cut: ReadonlyArray<{ holder: string; taskId: string }>,
+  options: { refuseFirstSendTo?: string } = {}
+) {
+  const config = await createTestConfig(rootDir);
+  const projectPath = path.join(rootDir, "repo");
+  await saveWorkspaces(
+    config,
+    projectPath,
+    [
+      projectWorkspace(projectPath, "parent", PARENT, { runtimeConfig: { type: "local" } }),
+      ...children.map(({ id, parent, row }) =>
+        projectWorkspace(projectPath, id, id, {
+          runtimeConfig: { type: "local" },
+          parentWorkspaceId: parent,
+          agentId: "explore",
+          agentType: "explore",
+          title: "Probe",
+          ...row,
+        })
+      ),
+    ],
+    testTaskSettings()
+  );
+  let refuse = options.refuseFirstSendTo;
+  const sendMessage = mock(async (...args: SendArgs): Promise<Result<void, SendMessageError>> => {
+    if (args[0] === refuse) {
+      refuse = undefined;
+      return Err({ type: "unknown", raw: "The workspace is busy." });
+    }
+    await args[3]?.onAccepted?.();
+    return Ok(undefined);
+  });
+  const { workspaceService } = createWorkspaceServiceMocks({ sendMessage });
+  const { historyService, taskService } = createTaskServiceHarness(config, { workspaceService });
+  for (const { holder, taskId } of cut) {
+    await cutHolderCall(historyService, config.sessionsDir, holder, taskId);
+  }
+  await Bun.sleep(5);
+  const sendsTo = (id: string) => sendMessage.mock.calls.filter(([to]) => to === id);
+  const callOf = async (holder: string) =>
+    (await readBridgeCalls(path.join(config.sessionsDir, holder)))[0];
+  return { config, taskService, sendsTo, callOf };
 }
 
 describe("the next start after a restart cut a bash-only child's holder", () => {
   test.each(["running", "interrupted"] as const)(
     "a %s child stays stopped, and the parent is told once how to re-attach it to its file",
-    async (childStatus) => {
-      const { config, sendMessage, taskService } = await cutHolder(childStatus);
+    async (taskStatus) => {
+      const { config, taskService, sendsTo, callOf } = await restartOver(
+        [child(CHILD, PARENT, { taskStatus })],
+        [{ holder: PARENT, taskId: CHILD }]
+      );
 
       await taskService.recoverInterruptedTasks();
 
       // No restart nudge runs the child: its answer would reach no file.
-      expect(sendsTo(sendMessage, CHILD)).toHaveLength(0);
+      expect(sendsTo(CHILD)).toHaveLength(0);
       expect(findWorkspaceInConfig(config, CHILD)?.taskStatus).toBe("interrupted");
-      const notices = sendsTo(sendMessage, PARENT).map((args) => args[1]);
+      const notices = sendsTo(PARENT).map((args) => args[1]);
       expect(notices).toHaveLength(1);
       expect(notices[0]).toContain(
         `xum tool task_send_message --task_id ${CHILD} --wait --message `
       );
       expect(notices[0]).toContain(`>> ${OUT} 2>&1`);
-      const [call] = await readBridgeCalls(path.join(config.sessionsDir, PARENT));
-      expect(call?.result?.ok).toBe(false);
+      expect((await callOf(PARENT))?.result?.ok).toBe(false);
 
       // The call ended in its side log, so a later start tells the parent nothing again.
       await taskService.recoverInterruptedTasks();
-      expect(sendsTo(sendMessage, PARENT)).toHaveLength(1);
+      expect(sendsTo(PARENT)).toHaveLength(1);
     }
   );
+
+  test("a notice the parent does not take leaves the call open, and the next start sends it", async () => {
+    const { taskService, sendsTo, callOf } = await restartOver(
+      [child(CHILD, PARENT, { taskStatus: "interrupted" })],
+      [{ holder: PARENT, taskId: CHILD }],
+      { refuseFirstSendTo: PARENT }
+    );
+
+    await taskService.recoverInterruptedTasks();
+    expect((await callOf(PARENT))?.result).toBeNull();
+
+    await taskService.recoverInterruptedTasks();
+    expect(sendsTo(PARENT)).toHaveLength(2);
+    expect((await callOf(PARENT))?.result?.ok).toBe(false);
+  });
+
+  // A send that waits on a reported child holds its follow-up turn; the child stays reported.
+  test.each([
+    { reportedAt: "2000-01-01T00:00:00.000Z", told: 1 },
+    { reportedAt: "2999-01-01T00:00:00.000Z", told: 0 },
+  ])(
+    "a reported child whose call began after its report ($reportedAt) is named $told time(s)",
+    async ({ reportedAt, told }) => {
+      const { taskService, sendsTo, callOf } = await restartOver(
+        [child(CHILD, PARENT, { taskStatus: "reported", reportedAt })],
+        [{ holder: PARENT, taskId: CHILD }]
+      );
+
+      await taskService.recoverInterruptedTasks();
+
+      expect(sendsTo(PARENT)).toHaveLength(told);
+      expect((await callOf(PARENT))?.result?.ok).toBe(false);
+    }
+  );
+
+  // The child would answer its notice before its own parent re-attached it, past every file.
+  test("a child that held a child of its own gets its notice with its re-attach, not as a wake", async () => {
+    const { config, taskService, sendsTo } = await restartOver(
+      [
+        child(CHILD, PARENT, { taskStatus: "running" }),
+        child(GRANDCHILD, CHILD, { taskStatus: "running" }),
+      ],
+      [
+        { holder: PARENT, taskId: CHILD },
+        { holder: CHILD, taskId: GRANDCHILD },
+      ]
+    );
+
+    await taskService.recoverInterruptedTasks();
+
+    const notices = sendsTo(PARENT);
+    expect(notices).toHaveLength(1);
+    expect(notices[0]?.[1]).toContain(`--task_id ${CHILD} --wait`);
+    expect(sendsTo(CHILD)).toHaveLength(0);
+    expect(sendsTo(GRANDCHILD)).toHaveLength(0);
+    expect(findWorkspaceInConfig(config, CHILD)?.taskPrompt).toContain(
+      `--task_id ${GRANDCHILD} --wait`
+    );
+  });
 });

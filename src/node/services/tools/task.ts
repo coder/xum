@@ -710,14 +710,13 @@ async function waitForBridgedAgentReports(params: {
   const reports = Promise.all(
     recorded.map(async (create) => {
       const created = await create;
-      return created.success
-        ? await waitForChildReport(
-            taskService,
-            workspaceId,
-            spawnedTaskOf(created.data),
-            params.agentId
-          )
-        : undefined;
+      if (!created.success) return undefined;
+      const task = spawnedTaskOf(created.data);
+      const report = await waitForChildReport(taskService, workspaceId, task, params.agentId);
+      // The call prints this report with the others: a message to the child now gets an answer
+      // no call prints, so the child is no longer held.
+      params.bridged.answered(task.taskId);
+      return report;
     })
   );
   // A failed create or a stop rejects it before the reports are read.

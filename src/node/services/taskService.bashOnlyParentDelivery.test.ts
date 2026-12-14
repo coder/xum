@@ -608,6 +608,7 @@ function bridgedSend(taskService: TaskService, holds: readonly string[] = []) {
           bashCall: { messageId: "assistant-parent", toolCallId: "bash-send" },
           started: () => Promise.resolve(),
           isHeld: (taskId) => holds.includes(taskId),
+          answered: () => undefined,
         }),
       })
     );

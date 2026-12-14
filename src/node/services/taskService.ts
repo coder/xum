@@ -428,6 +428,24 @@ function taskTitleOf(workspace: WorkspaceConfigEntry): string {
 }
 
 /**
+ * Whether a call the restart cut can have held this task. A reported one counts too: a follow-up
+ * turn that a waiting send holds leaves its status reported.
+ */
+function holdableAtCut(task: WorkspaceConfigEntry, inUseElsewhere: ReadonlySet<string>): boolean {
+  return task.id != null && !inUseElsewhere.has(task.id) && task.workflowTask == null;
+}
+
+/**
+ * Whether a held child still owed its call an answer when the call was cut: it stopped, or it had
+ * reported before the call began, so the call waited on a follow-up.
+ */
+function owedAnswerAtCut(workspace: WorkspaceConfigEntry, callTs: number): boolean {
+  if (workspace.taskStatus === "interrupted") return true;
+  if (workspace.taskStatus !== "reported" || workspace.reportedAt == null) return false;
+  return Date.parse(workspace.reportedAt) < callTs;
+}
+
+/**
  * What one workspace is told after a restart cut its children's holders (lostHolders.ts), and the
  * calls that end once it was told.
  */
@@ -7185,7 +7203,7 @@ export class TaskService implements AgentTaskIntegration {
   ): Promise<LostHolderNotice[]> {
     const notices: LostHolderNotice[] = [];
     try {
-      for (const workspaceId of this.parentsOfUnsettledTasks(inUseElsewhere)) {
+      for (const workspaceId of this.parentsOfHoldableTasks(inUseElsewhere)) {
         const records = await readBridgeCalls(path.join(this.config.sessionsDir, workspaceId));
         const lost = lostHoldersOf(records, startedAt);
         if (lost.length === 0) continue;
@@ -7200,14 +7218,12 @@ export class TaskService implements AgentTaskIntegration {
     return notices;
   }
 
-  /** The parents of tasks a restart can have cut from their holder: unfinished or stopped ones. */
-  private parentsOfUnsettledTasks(inUseElsewhere: ReadonlySet<string>): Set<string> {
+  /** The parents of the tasks a call the restart cut can have held (holdableAtCut). */
+  private parentsOfHoldableTasks(inUseElsewhere: ReadonlySet<string>): Set<string> {
     const parents = new Set<string>();
     for (const task of this.listAgentTaskWorkspaces(this.config.loadConfigOrDefault())) {
       const parent = task.parentWorkspaceId;
-      if (task.id == null || parent == null || inUseElsewhere.has(task.id)) continue;
-      if (task.workflowTask != null || task.taskStatus === "reported") continue;
-      parents.add(parent);
+      if (parent != null && holdableAtCut(task, inUseElsewhere)) parents.add(parent);
     }
     return parents;
   }
@@ -7225,17 +7241,18 @@ export class TaskService implements AgentTaskIntegration {
       for (const taskId of taskIds) {
         if (seen.has(taskId) || inUseElsewhere.has(taskId)) continue;
         seen.add(taskId);
-        const child = await this.stopLostHolderChild(workspaceId, taskId);
+        const child = await this.stopLostHolderChild(workspaceId, taskId, record.ts);
         if (child != null) children.push({ ...child, command });
       }
     }
     return children;
   }
 
-  /** Stops a held child that still runs; returns it when it ends stopped, the notice's case. */
+  /** Stops a held child that still runs; returns it when it still owed the call its answer. */
   private async stopLostHolderChild(
     workspaceId: string,
-    taskId: string
+    taskId: string,
+    callTs: number
   ): Promise<Omit<LostHolderChild, "command"> | null> {
     const status = this.taskRowOf(taskId)?.taskStatus;
     if (status != null && ACTIVE_AGENT_TASK_STATUSES.has(status)) {
@@ -7243,7 +7260,9 @@ export class TaskService implements AgentTaskIntegration {
       if (!stopped.success) log.warn("[startup] could not stop a task", { taskId });
     }
     const after = this.taskRowOf(taskId);
-    return after?.taskStatus === "interrupted" ? { taskId, title: taskTitleOf(after) } : null;
+    return after != null && owedAnswerAtCut(after, callTs)
+      ? { taskId, title: taskTitleOf(after) }
+      : null;
   }
 
   private taskRowOf(taskId: string): WorkspaceConfigEntry | undefined {
@@ -7272,13 +7291,14 @@ export class TaskService implements AgentTaskIntegration {
 
   /**
    * Each workspace's one notice: which children lost their holder, and how to re-attach them.
-   * Then the calls end in their side log, so no later start tells it again; a start that stops
-   * before this leaves them open, and the next one tells it.
+   * Once it is told, the calls end in their side log, so no later start tells it again; a notice
+   * not delivered leaves them open for the next start.
    */
   private async sendLostHolderNotices(notices: readonly LostHolderNotice[]): Promise<void> {
     const sideLog = new BridgeCallLog({ sessionsDir: this.config.sessionsDir });
+    const cut = new Set(notices.flatMap(({ children }) => children.map((child) => child.taskId)));
     for (const { workspaceId, lost, children } of notices) {
-      if (children.length > 0) await this.sendLostHolderNotice(workspaceId, children);
+      if (!(await this.tellLostHolders(workspaceId, children, cut.has(workspaceId)))) continue;
       for (const { record } of lost) {
         await sideLog.end(
           { workspaceId, ...record },
@@ -7288,16 +7308,40 @@ export class TaskService implements AgentTaskIntegration {
     }
   }
 
-  private async sendLostHolderNotice(
+  /**
+   * Tells a workspace its children lost their holder; false when the notice was not delivered.
+   * A workspace that lost its own holder must not wake for it: its answer would reach no file. Its
+   * notice waits in its kept prompt (taskPrompt), which the re-attaching send prepends.
+   */
+  private async tellLostHolders(
     workspaceId: string,
-    children: readonly LostHolderChild[]
-  ): Promise<void> {
+    children: readonly LostHolderChild[],
+    itselfCut: boolean
+  ): Promise<boolean> {
+    if (children.length === 0) return true;
+    const notice = lostHoldersNotice(children);
+    if (itselfCut) {
+      await this.editWorkspaceEntry(
+        workspaceId,
+        (workspace) => {
+          const kept = coerceNonEmptyString(workspace.taskPrompt);
+          workspace.taskPrompt = kept != null ? `${kept}\n\n${notice}` : notice;
+          workspace.taskPromptSendId = undefined;
+        },
+        { allowMissing: true }
+      );
+      return true;
+    }
+    return await this.sendLostHolderNotice(workspaceId, notice);
+  }
+
+  private async sendLostHolderNotice(workspaceId: string, notice: string): Promise<boolean> {
     const parentEntry = findWorkspaceEntry(this.config.loadConfigOrDefault(), workspaceId);
-    if (parentEntry == null) return;
+    if (parentEntry == null) return true;
     const sent = await this.wakeParentWorkspaceWithSyntheticMessage({
       parentWorkspaceId: workspaceId,
       parentEntry,
-      content: lostHoldersNotice(children),
+      content: notice,
       jobTaskIds: [],
     }).catch((error: unknown) => Err(getErrorMessage(error)));
     if (!sent.success) {
@@ -7306,6 +7350,7 @@ export class TaskService implements AgentTaskIntegration {
         error: sent.error,
       });
     }
+    return sent.success;
   }
 
   /**

@@ -19,6 +19,7 @@ import { parseBridgedInput } from "@/node/services/xumToolBridge/bridgedTools";
 import { createTaskTool } from "./task";
 import { createTaskSendMessageTool } from "./task_send_message";
 import { createWorkflowRunTool } from "./workflow_run";
+import { BridgedHolders } from "@/node/services/xumToolBridge/bridgedHolders";
 import { createTestToolConfig, TestTempDir } from "./testHelpers";
 
 /** The bash call the bridged calls run under. */
@@ -39,6 +40,7 @@ function bridgedOptions(endsAfterStart = false): {
       abortSignal: cli.signal,
       context: bridgedCallContext({
         isHeld: () => false,
+        answered: () => undefined,
         bashCall: BASH_CALL,
         started: (work) => {
           started.push(work);
@@ -135,6 +137,7 @@ describe("bridged task", () => {
         abortSignal: cli.signal,
         context: bridgedCallContext({
           isHeld: () => false,
+          answered: () => undefined,
           bashCall: BASH_CALL,
           started: (work) => {
             started.push(work);
@@ -171,6 +174,7 @@ describe("bridged task", () => {
         abortSignal: new AbortController().signal,
         context: bridgedCallContext({
           isHeld: () => false,
+          answered: () => undefined,
           bashCall: BASH_CALL,
           started: (work) => {
             started.push(work);
@@ -233,6 +237,51 @@ describe("bridged task", () => {
       "report of child-1",
       "report of child-2",
     ]);
+  });
+
+  // A message to a child whose report the call already has would get an answer no call prints.
+  it("stops holding each child once it has that child's report", async () => {
+    const reports = {
+      "child-1": Promise.withResolvers<{ reportMarkdown: string }>(),
+      "child-2": Promise.withResolvers<{ reportMarkdown: string }>(),
+    };
+    const { tool, create } = setup((taskId) =>
+      taskId === "child-1" ? reports["child-1"].promise : reports["child-2"].promise
+    );
+    for (const taskId of ["child-1", "child-2"]) {
+      create.mockImplementationOnce(() =>
+        Ok({ taskId, kind: "agent" as const, status: "running" as const })
+      );
+    }
+    // As the bridge wires a call: the children it records are held until it has their answers.
+    const holders = new BridgedHolders();
+    const holds = holders.open();
+    const options = {
+      toolCallId: "xumtool-1",
+      messages: [],
+      context: bridgedCallContext({
+        bashCall: BASH_CALL,
+        isHeld: (taskId) => holders.isHeld(taskId),
+        answered: holds.drop,
+        started: (work) => {
+          if (work.kind === "tasks") holds.add(work.taskIds);
+          return Promise.resolve();
+        },
+      }),
+    };
+    const until = async (done: () => boolean) => {
+      for (let tries = 0; tries < 100 && !done(); tries++) await Bun.sleep(10);
+    };
+
+    const call = tool.execute({ agentId: "explore", prompt: "look", title: "Look", n: 2 }, options);
+    await until(() => holders.isHeld("child-1") && holders.isHeld("child-2"));
+    reports["child-1"].resolve({ reportMarkdown: "one" });
+    await until(() => !holders.isHeld("child-1"));
+
+    expect([holders.isHeld("child-1"), holders.isHeld("child-2")]).toEqual([false, true]);
+    reports["child-2"].resolve({ reportMarkdown: "two" });
+    await call;
+    expect(holders.isHeld("child-2")).toBe(false);
   });
 
   it("fails and stops the child when the child fails", async () => {

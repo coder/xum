@@ -1,6 +1,5 @@
 import { describe, expect, test } from "bun:test";
 import type { BridgeCallRecord } from "@/common/types/stream";
-import { BRIDGED_CALL_MAX_WAIT_MS } from "./bridgedCall";
 import { holderCommandOf, lostHoldersNotice, lostHoldersOf } from "./lostHolders";
 
 describe("holderCommandOf", () => {
@@ -23,6 +22,12 @@ describe("holderCommandOf", () => {
   test("finds no command for another tool's name prefix", () => {
     expect(holderCommandOf("xum tool task_send_message --task_id c > a.md", "task")).toBeNull();
   });
+
+  // Every call of one bash call names the same script: which line was this call's is unknown.
+  test("names no file when the script runs the tool more than once", () => {
+    const script = "xum tool task --prompt a > first.md &\nxum tool task --prompt b > second.md &";
+    expect(holderCommandOf(script, "task")).toEqual({ line: script, target: null });
+  });
 });
 
 describe("lostHoldersOf", () => {
@@ -38,16 +43,18 @@ describe("lostHoldersOf", () => {
     result: ended ? { output: {}, ui_only: null, ok: true, ts } : null,
   });
 
-  test("keeps the open calls that could still wait when this process started", () => {
-    const startedAt = 10 * BRIDGED_CALL_MAX_WAIT_MS;
+  // A wait does not run out while Xum is down, so an old open call still held its child.
+  test("keeps the calls a previous process left open, however old", () => {
+    const startedAt = 1_000_000_000;
     const records = [
       call(startedAt - 1_000, false),
       call(startedAt - 2_000, true),
-      call(startedAt - BRIDGED_CALL_MAX_WAIT_MS - 1, false),
+      call(1, false),
       call(startedAt + 1, false),
     ];
     expect(lostHoldersOf(records, startedAt).flatMap((lost) => lost.taskIds)).toEqual([
       `child-${startedAt - 1_000}`,
+      "child-1",
     ]);
   });
 });

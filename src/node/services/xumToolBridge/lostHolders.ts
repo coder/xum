@@ -7,7 +7,6 @@
  * re-attach each, so that its output goes where it went before.
  */
 import type { BridgeCallRecord } from "@/common/types/stream";
-import { BRIDGED_CALL_MAX_WAIT_MS } from "./bridgedCall";
 
 /** An open call of a previous process that held children. */
 export interface LostHolder {
@@ -15,21 +14,16 @@ export interface LostHolder {
   readonly taskIds: readonly string[];
 }
 
-/** Whether a call that started at `ts` could still wait when a process that started at `startedAt` began. */
-function couldHoldAt(ts: number, startedAt: number): boolean {
-  return ts < startedAt && startedAt - ts <= BRIDGED_CALL_MAX_WAIT_MS;
-}
-
 /**
  * The calls in one workspace's side log that a previous process left open while they held
- * children. A call older than the longest bridged wait had timed out before that process ended.
+ * children. Age proves nothing: a call's wait does not run out while Xum is down.
  */
 export function lostHoldersOf(
   records: readonly BridgeCallRecord[],
   startedAt: number
 ): LostHolder[] {
   return records.flatMap((record) =>
-    record.result == null && record.work?.kind === "tasks" && couldHoldAt(record.ts, startedAt)
+    record.result == null && record.work?.kind === "tasks" && record.ts < startedAt
       ? [{ record, taskIds: record.work.taskIds }]
       : []
   );
@@ -54,14 +48,17 @@ function maskQuotes(text: string): string {
 
 /**
  * The `xum tool <toolName>` command line of a bash script and the file its stdout went to, as
- * written (the next shell expands it again); target null when the line redirects no stdout.
+ * written (the next shell expands it again); target null when the line redirects no stdout, or
+ * when the script runs that tool more than once, so the call's own line is unknown.
  */
 export function holderCommandOf(
   script: string,
   toolName: string
 ): { line: string; target: string | null } | null {
   const masked = maskQuotes(script);
-  const at = masked.search(new RegExp(`xum tool ${toolName}(?![\\w-])`));
+  const commands = [...masked.matchAll(new RegExp(`xum tool ${toolName}(?![\\w-])`, "g"))];
+  if (commands.length > 1) return { line: script.trim(), target: null };
+  const at = commands[0]?.index ?? -1;
   if (at < 0) return null;
   const lineStart = masked.lastIndexOf("\n", at) + 1;
   const lineEnd = masked.indexOf("\n", at);

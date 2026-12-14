@@ -22,6 +22,8 @@ export interface BridgedCall {
    * what the child answers (bridgedHolders.ts).
    */
   readonly isHeld: (taskId: string) => boolean;
+  /** The call has this child's answer: it no longer holds the child, though it may still run. */
+  readonly answered: (taskId: string) => void;
   /** The bash call that runs this call: the transcript row its timeline entries link to. */
   readonly bashCall: BridgedBashCall;
 }
@@ -42,7 +44,8 @@ function isBridgedCall(value: unknown): value is BridgedCall {
   return (
     isPlainObject(value) &&
     typeof value.started === "function" &&
-    typeof value.isHeld === "function"
+    typeof value.isHeld === "function" &&
+    typeof value.answered === "function"
   );
 }
 

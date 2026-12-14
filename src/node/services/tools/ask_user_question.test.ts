@@ -57,6 +57,7 @@ describe("ask_user_question tool", () => {
         context: bridgedCallContext({
           started: () => Promise.resolve(),
           isHeld: () => false,
+          answered: () => undefined,
           bashCall: BASH_CALL,
         }),
       })

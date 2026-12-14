@@ -178,6 +178,7 @@ export const BRIDGE_OPS: Readonly<Record<string, BridgeOp>> = {
         context: bridgedCallContext({
           started,
           isHeld: (taskId) => holders.isHeld(taskId),
+          answered: holds.drop,
           bashCall: { messageId: key.messageId, toolCallId: key.parentToolCallId },
         }),
       });
