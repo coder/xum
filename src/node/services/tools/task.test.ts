@@ -1228,6 +1228,38 @@ describe("task tool", () => {
     }
   });
 
+  it("accepts an output_schema whose property names and data say pattern", async () => {
+    using tempDir = new TestTempDir("test-task-tool-pattern-named-output-schema");
+    const outputSchema = {
+      type: "object",
+      properties: {
+        pattern: { type: "string", enum: ["pattern"] },
+        patternProperties: { type: "object", default: { pattern: "x" } },
+      },
+      required: ["pattern"],
+    };
+    const create = mock(() => spawnedChild(0));
+    const tool = createTaskTool({
+      ...createTestToolConfig(tempDir.path, { workspaceId: "parent-workspace" }),
+      taskService: { create } as unknown as TaskService,
+    });
+
+    await Promise.resolve(
+      tool.execute!(
+        {
+          subagent_type: "explore",
+          prompt: "judge the change",
+          title: "Judge",
+          run_in_background: true,
+          output_schema: outputSchema,
+        },
+        mockToolCallOptions
+      )
+    );
+
+    expect(create).toHaveBeenCalledTimes(1);
+  });
+
   it("omits the output schema from create without output_schema", async () => {
     using tempDir = new TestTempDir("test-task-tool-no-output-schema");
     const createArgs: Array<Record<string, unknown>> = [];
@@ -1259,6 +1291,34 @@ describe("task tool", () => {
       kind: "a $ref",
       schema: { type: "object", properties: { a: { $ref: "#/definitions/a" } } },
       path: "$.properties.a",
+    },
+    // A model picks this schema, and the backend runs its regexes on the child's output in the
+    // event loop: a catastrophic one (Codex security review) would stall every workspace.
+    {
+      kind: "a regex pattern",
+      schema: { type: "object", properties: { a: { type: "string", pattern: "^(a+)+$" } } },
+      path: "$.properties.a.pattern",
+    },
+    {
+      kind: "patternProperties",
+      schema: {
+        type: "object",
+        properties: { m: { type: "object", patternProperties: { "^x": { type: "string" } } } },
+      },
+      path: "$.properties.m.patternProperties",
+    },
+    {
+      kind: "a regex under anyOf items",
+      schema: {
+        type: "object",
+        properties: {
+          a: {
+            type: "array",
+            items: { anyOf: [{ type: "string", pattern: "x" }, { type: "number" }] },
+          },
+        },
+      },
+      path: "$.properties.a.items.anyOf[0].pattern",
     },
   ])("refuses an output_schema with $kind before spawning", async (row) => {
     using tempDir = new TestTempDir("test-task-tool-invalid-output-schema");
