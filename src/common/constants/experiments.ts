@@ -8,7 +8,6 @@ export const EXPERIMENTS_WRITE_TIMEOUT_MS = 10_000;
  */
 
 export const EXPERIMENT_IDS = {
-  PROGRAMMATIC_TOOL_CALLING: "programmatic-tool-calling",
   CONFIGURABLE_BIND_URL: "configurable-bind-url",
   MULTI_PROJECT_WORKSPACES: "multi-project-workspaces",
   AGENT_BROWSER: "agent-browser",
@@ -42,6 +41,7 @@ export const PROMOTED_EXPERIMENT_IDS: ReadonlySet<string> = new Set([
   "dynamic-workflows",
   "memory-hot-set", // Retired; accepted only for CLI compatibility.
   "memory-intuition", // Retired; accepted only for CLI compatibility.
+  "programmatic-tool-calling", // Retired; accepted only for CLI compatibility.
   "rlm-mode", // Retired; accepted only for CLI compatibility.
   "timeline",
   "tool-search",
@@ -86,14 +86,6 @@ export const EXPERIMENTS: Record<ExperimentId, ExperimentDefinition> = {
     description: "Compact older context between turns while preserving recent messages verbatim",
     enabledByDefault: false,
     showInSettings: false,
-  },
-  [EXPERIMENT_IDS.PROGRAMMATIC_TOOL_CALLING]: {
-    id: EXPERIMENT_IDS.PROGRAMMATIC_TOOL_CALLING,
-    name: "Programmatic Tool Calling",
-    description:
-      "Replace the standard toolset with a sandboxed code_execution tool; bridged tools are called as xum.<tool>(...) from JS",
-    enabledByDefault: false,
-    showInSettings: true,
   },
   [EXPERIMENT_IDS.CONFIGURABLE_BIND_URL]: {
     id: EXPERIMENT_IDS.CONFIGURABLE_BIND_URL,
@@ -271,7 +263,6 @@ export function enabledExperimentSet(
  * on purpose, and the agent picker reads its live flag, so both directions apply on the next turn.
  */
 export const EXPERIMENT_WINDOW_POLICY: Record<ExperimentId, "frozen" | "revocable" | "live"> = {
-  [EXPERIMENT_IDS.PROGRAMMATIC_TOOL_CALLING]: "revocable",
   [EXPERIMENT_IDS.CONFIGURABLE_BIND_URL]: "frozen",
   [EXPERIMENT_IDS.MULTI_PROJECT_WORKSPACES]: "revocable",
   [EXPERIMENT_IDS.AGENT_BROWSER]: "revocable",
