@@ -428,6 +428,8 @@ export interface StreamMessageOptions {
   disableWorkspaceAgents?: boolean;
   hasQueuedMessages?: (dispatchMode?: "tool-end" | "turn-end") => boolean;
   getQueuedInputStopCause?: () => QueuedInputStopCause | undefined;
+  /** See StreamRequestConfig.queueSettledStepInput. */
+  queueSettledStepInput?: () => Promise<void>;
   onStepSettled?: OnStepSettled;
   /** Token Budget stage decision on the built request (#5286); see prepareTurnStartStage. */
   onTurnStartStage?: OnTurnStartStage;
@@ -1973,6 +1975,7 @@ export class TurnRequestBuilder {
       disableWorkspaceAgents,
       hasQueuedMessages,
       getQueuedInputStopCause,
+      queueSettledStepInput,
       onStepSettled,
       contextBudgetRolloverAvailable,
       requestAssemblySnapshot,
@@ -4680,6 +4683,7 @@ export class TurnRequestBuilder {
         executionScope,
         hasQueuedMessages,
         getQueuedInputStopCause,
+        queueSettledStepInput,
         onStepSettled,
         workspaceName: metadata.name,
         thinkingLevel: streamThinkingLevel,

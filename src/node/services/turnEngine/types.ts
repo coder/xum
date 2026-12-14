@@ -300,6 +300,11 @@ export interface StreamRequestConfig {
   streamCallSettings?: Omit<ResolvedCallSettingsOverrides, "maxOutputTokens">;
   hasQueuedMessages?: (dispatchMode?: "tool-end" | "turn-end") => boolean;
   getQueuedInputStopCause?: () => QueuedInputStopCause | undefined;
+  /**
+   * Runs at each settled step before the queued-input stop check, so input that waits for the
+   * step boundary instead of cutting running tools can queue as the turn's successor.
+   */
+  queueSettledStepInput?: () => Promise<void>;
   /** Optional hook for callers that need chunk-level visibility during streaming. */
   onChunk?: StreamTextOnChunk;
   /** Optional hook for callers that need the live prepared step transcript. */
