@@ -1,7 +1,7 @@
 /**
- * Histories written by builds that had RLM mode and the family messaging tools still build a
- * valid provider request: the removed tools' saved calls replay as finished tool calls, and the
- * summary rows those features wrote replay as ordinary assistant text.
+ * Histories written by builds that had RLM mode, the family messaging tools and programmatic tool
+ * calling still build a valid provider request: the removed tools' saved calls replay as finished
+ * tool calls, and the summary rows those features wrote replay as ordinary assistant text.
  */
 import { describe, expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
@@ -26,6 +26,48 @@ function finishedToolCall(toolCallId: string, toolName: string, input: unknown, 
     state: "output-available" as const,
     input,
     output,
+  };
+}
+
+/** A 1x1 PNG, as a bridged screenshot tool returned it inside a code_execution call. */
+const SCREENSHOT_BASE64 =
+  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==";
+
+/**
+ * A code_execution call as a programmatic-tool-calling build saved it: the bridged call's record
+ * in output.toolCalls and its display copy in nestedCalls, both holding the media result.
+ */
+function legacyCodeExecutionCall() {
+  const screenshot = {
+    type: "content",
+    value: [
+      { type: "text", text: "Screenshot taken" },
+      { type: "media", data: SCREENSHOT_BASE64, mediaType: "image/png" },
+    ],
+  };
+  return {
+    ...finishedToolCall(
+      "call-code",
+      "code_execution",
+      { code: "return xum.screenshot({});" },
+      {
+        success: true,
+        result: "done",
+        toolCalls: [{ toolName: "screenshot", args: {}, result: screenshot, duration_ms: 5 }],
+        consoleOutput: [],
+        duration_ms: 9,
+      }
+    ),
+    nestedCalls: [
+      {
+        toolCallId: "call-code-nested-0",
+        toolName: "screenshot",
+        input: {},
+        output: screenshot,
+        state: "output-available" as const,
+        timestamp: 1001,
+      },
+    ],
   };
 }
 
@@ -54,6 +96,7 @@ function legacyHistory(): MuxMessage[] {
         { refinementId: "ref-1" },
         { success: true, refinementId: "ref-1", rolledBackPaths: ["/memories/project/a.md"] }
       ),
+      legacyCodeExecutionCall(),
       { type: "text", text: "Messages sent." },
     ],
     metadata: { timestamp: 1002, model: "anthropic:claude-opus-5-5" },
@@ -148,11 +191,19 @@ function toolParts(messages: ModelMessage[], type: "tool-call" | "tool-result") 
   );
 }
 
+function imageData(messages: ModelMessage[]): unknown[] {
+  return messages.flatMap((message) =>
+    message.role === "user" && Array.isArray(message.content)
+      ? message.content.flatMap((part) => (part.type === "image" ? [part.image] : []))
+      : []
+  );
+}
+
 function allText(messages: ModelMessage[]): string {
   return JSON.stringify(messages);
 }
 
-describe("histories with removed RLM and family messaging rows", () => {
+describe("histories with removed RLM, family messaging and code_execution rows", () => {
   for (const provider of ["anthropic", "openai"] as const) {
     it(`builds a valid ${provider} request in which every removed tool call has its result`, async () => {
       const messages = await build(provider);
@@ -164,6 +215,7 @@ describe("histories with removed RLM and family messaging rows", () => {
         "task_message_parent",
         "task_message_sibling",
         "refinement_rollback",
+        "code_execution",
       ]) {
         expect(names).toContain(removed);
       }
@@ -177,6 +229,13 @@ describe("histories with removed RLM and family messaging rows", () => {
       // An old family payload still replays as a quoted delivery, never as the model's own text.
       expect(calls.some((call) => call.toolName === AGENT_MESSAGE_DELIVERY_TOOL_NAME)).toBe(true);
       expect(text).toContain("Continue.");
+
+      // The nested screenshot reaches the model as an image, never as base64 in the tool result,
+      // and its display-only nested call is not replayed as a call of its own.
+      expect(names).not.toContain("screenshot");
+      const resultText = JSON.stringify(toolParts(messages, "tool-result"));
+      expect(resultText).not.toContain(SCREENSHOT_BASE64);
+      expect(imageData(messages)).toEqual([SCREENSHOT_BASE64]);
     });
   }
 });
