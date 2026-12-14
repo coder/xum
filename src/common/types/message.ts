@@ -807,20 +807,6 @@ export type MuxMessageMetadata = MuxMessageMetadataBase &
         type: "branch-summary";
       }
     | {
-        // Durable summary of a completed /refine pass (rlm-mode experiment):
-        // lists each applied self-modification with its refinement journal id
-        // so users can audit and roll edits back (r6). The labeled summary
-        // stays in the message text; this marker identifies the row for
-        // UI/tests.
-        type: "refine-summary";
-        /**
-         * Staged-mode proposals only: sha256 over the canonical staged-edit
-         * set rendered in this row. /refine apply verifies refine-staged.json
-         * still hashes to this value, binding approval to the displayed bytes.
-         */
-        stagedSetHash?: string;
-      }
-    | {
         // Payload row of the removed task_message_parent/task_message_sibling
         // tools; old histories still hold it. Another agent's bytes, stored as
         // an ASSISTANT-role synthetic row so prompt-injected output never gains

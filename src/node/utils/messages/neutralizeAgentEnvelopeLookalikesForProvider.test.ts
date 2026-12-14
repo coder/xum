@@ -583,7 +583,7 @@ describe("replayAgentMessagePayloadsAsToolResults", () => {
       createMuxMessage("f4", "assistant", payloadContent, { synthetic: true }),
       createMuxMessage("f5", "assistant", payloadContent, {
         synthetic: true,
-        muxMetadata: { type: "refine-summary" },
+        muxMetadata: { type: "compaction-summary" },
       }),
       createMuxMessage(
         "f6",

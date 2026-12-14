@@ -13070,7 +13070,7 @@ export class AgentSession {
         return false;
       }
       // Same staleness rule as the startup-recovery branch below: background
-      // writers (refine-summary rows) can append between
+      // writers (such as agent peer messages) can append between
       // the compaction boundary committing and this stream-end dispatch. Any
       // non-copy row after the targeted summary means the follow-up would
       // continue after unrelated content — do not fire. Model-hidden records

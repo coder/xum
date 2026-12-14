@@ -229,7 +229,6 @@ import {
   removeSessionDirUnderMemoryLocks,
   sealSubAgentForRemovalUnderMemoryLocks,
   SharedMemoryRemovalAbortedError,
-  refineApplyLockPath,
   rollbackRemovalTombstoneIfOwned,
   startRemovalTombstoneLease,
   TombstoneNotDurableError,
@@ -473,7 +472,6 @@ import {
   registerLifecycleMarkerOwner,
   retireLifecycleMarkerOwner,
 } from "@/node/services/lifecycleMarkerOwners";
-import { REFINE_APPLY_CROSS_PROCESS_LOCK_TIMEOUT_MS } from "@/constants/refine";
 import {
   BashMonitorWakeReconciler,
   type BashMonitorWakeDispatch,
@@ -3581,8 +3579,6 @@ export class WorkspaceService
   private draftForkCopier?: {
     copyWorkspaceDraftForFork(sourceWorkspaceId: string, newWorkspaceId: string): Promise<void>;
   };
-  /** Cancels running /refine passes before removal deletes the session dir; wired post-construction (RefineService is built later). */
-  private refinePassCanceller?: { cancelInFlightRefinePass(workspaceId: string): Promise<void> };
   /** Prompt-cache keep-warm: a history change that replaces the prompt drops its prefix. */
   private promptCacheKeepWarm?: { forget(workspaceId: string): void };
   /** Aborts a running status page agent pass before removal deletes the session dir; wired post-construction. */
@@ -4383,13 +4379,6 @@ export class WorkspaceService
     this.draftForkCopier = service;
   }
 
-  /** Refine-pass cancellation on remove; wired by the service container. */
-  setRefinePassCanceller(service: {
-    cancelInFlightRefinePass(workspaceId: string): Promise<void>;
-  }): void {
-    this.refinePassCanceller = service;
-  }
-
   /** Status page agent pass cancellation on remove; wired by the service container. */
   setStatusPageAgentCanceller(service: {
     cancelInFlightPass(workspaceId: string): Promise<void>;
@@ -4411,74 +4400,37 @@ export class WorkspaceService
   }
 
   /**
-   * Serialize a context-discarding history mutation (reset, full clear,
-   * destructive replace) with refine staging/apply, which hold the same
-   * per-workspace lockfile across their recheck-and-publish write sections.
-   * Without it, a refine pass could recheck before the mutation and publish
-   * after it, landing a proposal distilled from the discarded rows where the
-   * approval-hash scan accepts it. Callers must cancel+drain in-flight
-   * passes BEFORE acquiring (a drained pass may be waiting on this lock).
-   */
-  private async acquireRefineSerializationLock(
-    workspaceId: string,
-    operation: string
-  ): Promise<Result<AsyncDisposable>> {
-    try {
-      return Ok(
-        await this.historyService.locks.acquireProcessFileLock({
-          // r66: session-dir-external (see refineApplyLockPath) — acquiring
-          // the old in-session lockfile after removal recreated the deleted
-          // directory via the lock's own mkdir.
-          lockPath: refineApplyLockPath(this.config.rootDir, workspaceId),
-          timeoutMs: REFINE_APPLY_CROSS_PROCESS_LOCK_TIMEOUT_MS,
-          label: `refine serialization lock (${operation})`,
-        })
-      );
-    } catch (error) {
-      return Err(
-        `Cannot ${operation} while a refine operation is in progress: ${getErrorMessage(error)}`
-      );
-    }
-  }
-
-  /**
-   * Block turn admission while a background service (/refine) publishes rows
-   * into an idle workspace's history or applies refinements (r40). Fails
-   * when a turn is active: foreign rows must not land inside a PREPARING
-   * snapshot window or between a streaming turn's user row and its response.
-   * Same Dekker pairing as acquireContextMutationAdmissionGuard, without the
-   * send entry-set — sends admitted after release see the completed append.
+   * Block turn admission while a background service (stale workspace-turn
+   * recovery) settles state of an idle workspace (r40). Fails when a turn is
+   * active: it must not act inside a PREPARING snapshot window or between a
+   * streaming turn's user row and its response. Same Dekker pairing as
+   * acquireContextMutationAdmissionGuard, without the send entry-set.
    */
   acquireIdleTurnExclusion(workspaceId: string): Result<Disposable> {
-    // #4965: /refine apply writes approved skills into the checkout under this exclusion.
-    // Model-driven archive and task_remove hold archivingWorkspaces through their lossy-work
-    // checks and the destructive step, and removal holds removingWorkspaces, so refuse here;
-    // an exclusion taken first is counted below and refuses their hold instead. Both run in one
-    // synchronous block, like the other preflight admissions.
+    // #4965: model-driven archive and task_remove hold archivingWorkspaces through their
+    // lossy-work checks and the destructive step, and removal holds removingWorkspaces, so
+    // refuse here; an exclusion taken first is counted below and refuses their hold instead.
+    // Both run in one synchronous block, like the other preflight admissions.
     if (this.archivingWorkspaces.has(workspaceId) || this.removingWorkspaces.has(workspaceId)) {
       return Err("the workspace is being archived or removed");
     }
     const session = this.getOrCreateSession(workspaceId);
     const hold = session.holdTurnAdmission();
     // Pending mid-stream compaction counts as turn work (r43): its direct
-    // session send bypasses this service's entry accounting, so publishing
-    // between the stopped stream and the compaction request would interleave
-    // exactly like publishing mid-turn.
+    // session send bypasses this service's entry accounting.
     if (session.hasActiveOrPendingTurnWork() || this.aiService.isStreaming(workspaceId)) {
       hold[Symbol.dispose]();
       return Err("a turn is preparing or streaming");
     }
     // r41: a send between its entry check and admission looks idle here, but
-    // may have already persisted its user row — publishing and releasing
-    // before it resumes would slip the published row into its request as a
-    // trailing foreign assistant row. Refuse instead; the caller reports a
-    // retryable failure. Counted synchronously at the send's entry, so on a
-    // single thread one side always observes the other.
+    // may have already persisted its user row. Refuse instead; the caller
+    // reports a retryable failure. Counted synchronously at the send's entry,
+    // so on a single thread one side always observes the other.
     if (this.sendPreflight.hasSendInPreflight(workspaceId)) {
       hold[Symbol.dispose]();
       return Err("a send is being admitted");
     }
-    const counted = this.operationAdmission.refine.acquire(workspaceId);
+    const counted = this.operationAdmission.idleTurnExclusion.acquire(workspaceId);
     return Ok({
       [Symbol.dispose]: () => {
         counted[Symbol.dispose]();
@@ -8096,23 +8048,16 @@ export class WorkspaceService
         childTaskModelString = metadata.taskModelString;
         childTaskThinkingLevel = coerceThinkingLevel(metadata.taskThinkingLevel);
 
-        // Cancel and drain BOTH background producers BEFORE any disk
-        // mutation below. Two invariants depend on this ordering:
-        // (1) an admitted /refine apply runs to completion and can write
-        //     project skills into the CHECKOUT — draining after
-        //     runtime.deleteWorkspace() let that write race checkout
-        //     deletion (recreating .mux/skills in a deleted tree, or failing
-        //     midway with the failure swallowed);
-        // (2) a draining producer records headless usage as it settles, so
-        //     the usage rollup below must read its snapshot only after both
-        //     drains (spend landing later is lost — the child is deleted
-        //     with no second rollup).
+        // Cancel and drain the background producers BEFORE any disk
+        // mutation below: a draining producer records headless usage as it
+        // settles, so the usage rollup below must read its snapshot only
+        // after the drains (spend landing later is lost — the child is
+        // deleted with no second rollup).
         // Trade-off: a force=false deletion failure below keeps the
         // workspace but its producers were already drained. That loss is
-        // recoverable (rerun /refine, refork); a checkout write racing
-        // deletion is not. Both calls are idempotent; they run again later
-        // for the phantom-metadata path.
-        // Dream/harvest consolidation is a third producer (r60): its runs
+        // recoverable (refork). The calls are idempotent; they run again
+        // later for the phantom-metadata path.
+        // Dream/harvest consolidation is another producer (r60): its runs
         // ride only a hard timeout, so removal must abort them explicitly or
         // a detached run could mutate memory and journal into the deleted
         // session directory. Cancel BEFORE clearPendingBranchSummary so
@@ -8120,7 +8065,6 @@ export class WorkspaceService
         // drain's bounded second chance.
         await this.memoryConsolidationService?.cancelInFlightConsolidation(workspaceId);
         await clearPendingBranchSummary(workspaceId);
-        await this.refinePassCanceller?.cancelInFlightRefinePass(workspaceId);
         await this.statusPageAgentCanceller.cancelInFlightPass(workspaceId);
 
         // Shared workspace memory, BEFORE any destructive step — so a failure
@@ -8557,11 +8501,6 @@ export class WorkspaceService
       // Normally already drained before the usage rollup above (idempotent);
       // this covers the phantom-metadata path, which skips that block.
       await clearPendingBranchSummary(workspaceId);
-
-      // Same posture for a running /refine pass: abort + drain so its
-      // tool-driven memory/skill writes and summary-row append cannot land
-      // after the session directory is deleted.
-      await this.refinePassCanceller?.cancelInFlightRefinePass(workspaceId);
       // A status page agent pass writes status.html and session usage; abort it too.
       await this.statusPageAgentCanceller.cancelInFlightPass(workspaceId);
 
@@ -16194,11 +16133,11 @@ export class WorkspaceService
       const admissionEpochStale = () =>
         compactionAdmissionStale() ||
         this.contextMutationGate.epoch(workspaceId) !== admissionEpoch;
-      // r41: count this send as in-preflight until it settles so refine
-      // publication refuses to interleave with its pre-admission window
-      // (context mutations instead refuse the send itself via the epoch
-      // probe above). Released on every exit path; admitted sends have set
-      // PREPARING (busy) by the time sendMessage returns.
+      // r41: count this send as in-preflight until it settles: a context
+      // mutation refuses while it is counted (r42), and the epoch probe
+      // above refuses the send when a mutation lands first. Released on
+      // every exit path; admitted sends have set PREPARING (busy) by the
+      // time sendMessage returns.
       using _preflightSend = this.sendPreflight.sends.acquire(workspaceId);
       // Maintenance sends that yield to user input: requireIdle skips and queue-mode
       // heartbeats. Both must yield to a manual send in preflight rather than race it.
@@ -18471,17 +18410,17 @@ export class WorkspaceService
   }
 
   /**
-   * Full-clear precondition, run under the admission guard and refine lock: refuse while a
+   * Full-clear precondition, run under the admission guard: refuse while a
    * turn is active, and discard any pending auto-retry so it cannot replay the cleared context.
    */
   private async settleTurnWorkBeforeFullClear(
     workspaceId: string,
     session: AgentSession | undefined
   ): Promise<Result<void>> {
-    // Recheck under the guard + lock: the admission block refuses ordinary
-    // turn starts during truncateHistory's earlier awaits (scope preflight,
-    // refine drain and lock), but in-turn compaction retries bypass admission
-    // gating when they cross a transient idle gap.
+    // Recheck under the guard: the admission block refuses ordinary turn
+    // starts during truncateHistory's earlier awaits (scope preflight), but
+    // in-turn compaction retries bypass admission gating when they cross a
+    // transient idle gap.
     if (session?.hasActiveOrPendingTurnWork() || this.aiService.isStreaming(workspaceId)) {
       return Err(
         "Cannot truncate history while a turn is active. Press Esc to stop the stream first."
@@ -18575,25 +18514,6 @@ export class WorkspaceService
     const isFullClear = truncationScope === "all";
     const session = this.sessions.get(workspaceId);
 
-    // A full clear discards the transcript a streaming refine pass may be
-    // distilling — and unlike a reset it appends NO boundary marker, so the
-    // pass's boundary identity stays null-to-null; only its segment-anchor
-    // recheck (first-row identity) catches the mutation. Drain the pass and
-    // hold the shared refine lock across the truncation so the recheck and
-    // this mutation cannot interleave (see acquireRefineSerializationLock).
-    let refineLock: AsyncDisposable | null = null;
-    if (isFullClear) {
-      await this.refinePassCanceller?.cancelInFlightRefinePass(workspaceId);
-      const refineLockResult = await this.acquireRefineSerializationLock(
-        workspaceId,
-        "clear history"
-      );
-      if (!refineLockResult.success) {
-        return Err(refineLockResult.error);
-      }
-      refineLock = refineLockResult.data;
-    }
-    await using _refineLock = refineLock;
     if (isFullClear) {
       const ready = await this.settleTurnWorkBeforeFullClear(workspaceId, session);
       if (!ready.success) {
@@ -18719,9 +18639,8 @@ export class WorkspaceService
     }
     // Admission guard (r40): rejects duplicate mutations and new sends at the
     // door, blocks turn admission inside the session, and verifies idleness —
-    // held across the refine drain/lock awaits below so a send admitted
-    // mid-reset cannot snapshot the pre-reset transcript and stream across
-    // the boundary.
+    // held across the awaits below so a send admitted mid-reset cannot
+    // snapshot the pre-reset transcript and stream across the boundary.
     const guardResult = this.contextMutationGate.acquireContextMutationAdmissionGuard(
       workspaceId,
       "reset context"
@@ -18739,37 +18658,6 @@ export class WorkspaceService
         );
       }
 
-      // A refine pass distills the PRE-reset transcript. Letting it stream on
-      // and publish AFTER the boundary lands would make its proposal the
-      // newest hashed row of the post-reset segment — approvable edits
-      // derived from the very context this reset discards. Cancel and drain
-      // it first (never rejects): a pass already in its write section
-      // finishes before the boundary is appended, leaving its proposal
-      // pre-boundary where the approval-hash scan refuses it.
-      await this.refinePassCanceller?.cancelInFlightRefinePass(workspaceId);
-      // The one-shot drain cannot exclude a pass admitted right after it, so
-      // the rest of the reset runs under the SAME per-workspace lockfile the
-      // refine staging/apply write sections hold. That forces an ordering: a
-      // pass that wins the lock publishes BEFORE the boundary lands (its
-      // proposal stays pre-boundary, refused by the approval-hash scan), and
-      // a pass that loses rechecks the boundary/anchor identity after
-      // release and fails closed. The drain stays BEFORE acquisition —
-      // draining while holding the lock would deadlock against a pass
-      // waiting for it.
-      const refineLockResult = await this.acquireRefineSerializationLock(workspaceId, "reset");
-      if (!refineLockResult.success) {
-        return Err(refineLockResult.error);
-      }
-      await using _refineLock = refineLockResult.data;
-
-      // Recheck under the guard + lock: the admission block refuses ordinary
-      // turn starts during the awaits above, but in-turn compaction retries
-      // bypass admission gating when they cross a transient idle gap.
-      if (session?.hasActiveOrPendingTurnWork() || this.aiService.isStreaming(workspaceId)) {
-        return Err(
-          "Cannot reset context while a turn is active. Press Esc to stop the stream first."
-        );
-      }
       // r41: a retry scheduled before this reset would commit the pre-reset
       // partial past the boundary and replay the discarded context after the
       // guard releases — cancel it and drop the partial durably first.
@@ -18929,9 +18817,9 @@ export class WorkspaceService
     // Support both new enum ("user"|"idle") and legacy boolean (true)
     const isCompaction = !!summaryMessage.metadata?.compacted;
     // Non-compaction replaces hold the admission guard (r40): the destructive
-    // path awaits the refine drain/lock below, and a send admitted during
-    // those awaits could snapshot the pre-replace transcript and stream
-    // across the mutation. Compaction replaces preserve context and run
+    // path awaits before it commits, and a send admitted during those awaits
+    // could snapshot the pre-replace transcript and stream across the
+    // mutation. Compaction replaces preserve context and run
     // inside an active turn, so they stay unguarded.
     let admissionGuard: Disposable | null = null;
     if (!isCompaction) {
@@ -19021,36 +18909,6 @@ export class WorkspaceService
           `replaceHistory received unsupported replace mode: ${String(replaceMode)}`
         );
 
-        // Same context-discard boundary as a full clear: drain + serialize
-        // with refine so a mid-pass proposal cannot publish into the
-        // replaced history (compaction replaces are exempt — they preserve
-        // context and the compaction boundary flips the recheck identity).
-        let refineLock: AsyncDisposable | null = null;
-        if (!isCompaction) {
-          await this.refinePassCanceller?.cancelInFlightRefinePass(workspaceId);
-          const refineLockResult = await this.acquireRefineSerializationLock(
-            workspaceId,
-            "replace history"
-          );
-          if (!refineLockResult.success) {
-            return Err(refineLockResult.error);
-          }
-          refineLock = refineLockResult.data;
-        }
-        await using _refineLock = refineLock;
-        // Recheck under the guard + lock: the admission block refuses
-        // ordinary turn starts during the awaits above, but in-turn
-        // compaction retries bypass admission gating when they cross a
-        // transient idle gap.
-        if (
-          !isCompaction &&
-          (this.sessions.get(workspaceId)?.hasActiveOrPendingTurnWork() ||
-            this.aiService.isStreaming(workspaceId))
-        ) {
-          return Err(
-            "Cannot replace history while a turn is active. Press Esc to stop the stream first."
-          );
-        }
         // r41: same retry hygiene as full clear — a pending retry would
         // replay the replaced context after the guard releases.
         const replaceSession = this.sessions.get(workspaceId);

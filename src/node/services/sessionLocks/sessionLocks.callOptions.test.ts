@@ -26,7 +26,7 @@ import * as fileLock from "@/node/utils/concurrency/fileLock";
 import { workspaceFileLocks } from "@/node/utils/concurrency/workspaceFileLocks";
 import * as crossProcessLock from "@/node/utils/main/crossProcessLock";
 import { targetMutationLockFilePath } from "@/node/services/refinement/targetMutationLocks";
-import { historyWriteLockPath, refineApplyLockPath } from "@/node/services/workspaceRemoval";
+import { historyWriteLockPath } from "@/node/services/workspaceRemoval";
 import {
   WorkspaceUseLeases,
   workspaceMutationLockPath,
@@ -39,12 +39,11 @@ import {
   oneChildReport,
   oneFork,
   oneInitAndPlan,
-  oneRefineApply,
   oneRefusal,
   oneRemoval,
   oneTurn,
   oneUsageAndGoal,
-  oneWorkspaceRefine,
+  oneFullClear,
 } from "./sessionLocks.callOptions.scenarios.testHarness";
 
 const FIXTURE = path.join(import.meta.dir, "__fixtures__", "callOptions.json");
@@ -123,11 +122,6 @@ const PINNED_DIGESTS = new Map<string, Record<"history" | "workspace-use", strin
         "fde9eb8bba2930086f41a844327a03a56bc119336e1afe3edd88c44be187cadf",
       ],
       [
-        "ws-record-refine",
-        "8c8acc3fef553b38854937869d5c5043",
-        "f222ae7e5636cef40763608329abfdd2103d826ccdf35acec8890107b13f309c",
-      ],
-      [
         "ws-record-refusal",
         "85274c7a087e3335b159788aeb4f4dd2",
         "c9c4def9b292ba13028ef2023709591e922e754242e92befbc030db97d5473d7",
@@ -173,10 +167,9 @@ function createNames() {
     hashes.set(digest, name);
   };
   // The digest schemes of the lock paths: sha256 of UTF-8 cut to 32 characters keys the history
-  // and refine-apply locks, and the full sha256 of UTF-16LE keys the mutation gate and the use
-  // leases. Each scheme has its own name, so a lock built with the other scheme shows it.
+  // lock, and the full sha256 of UTF-16LE keys the mutation gate and the use leases. Each scheme has its own name, so a lock built with the other scheme shows it.
   const schemes = {
-    history: [historyWriteLockPath, refineApplyLockPath],
+    history: [historyWriteLockPath],
     "workspace-use": [workspaceMutationLockPath, workspaceUseLockDir],
   };
   assert(
@@ -344,22 +337,20 @@ test("moved lock calls keep their options", async () => {
     expect(leaseOrder).toEqual(["workspace-use", "workspace-mutation"]);
     await oneRefusal(record.names); // a live gate: hold() refuses. A live turn owner: inspect says held.
     const removalFrom = record.callCount();
-    await oneRemoval(record.names); // removeSessionDirUnderMemoryLocks: refine, target, history lock
-    // Removal takes refine, then target, then history: another order can deadlock against an
-    // apply that holds refine and waits for history. The sorted rows cannot show the order.
+    await oneRemoval(record.names); // removeSessionDirUnderMemoryLocks: target, history lock
+    // Removal takes the target locks, then the history lock. The sorted rows cannot show the order.
     const removalLocks = record
       .callsFrom(removalFrom)
       .filter((call) => call.fn === "acquireProcessFileLock")
       .map((call) => /\/locks\/([a-z-]+?)-<hash:/.exec(JSON.stringify(call.args))?.[1])
       // One target lock per memory target: keep the kind once.
       .filter((kind, index, kinds) => kind !== kinds[index - 1]);
-    expect(removalLocks).toEqual(["refine-apply", "target", "history"]);
-    await oneRefineApply(record.names); // the staging lock of a pass, the apply lock
+    expect(removalLocks).toEqual(["target", "history"]);
     await oneFork(record.names, record.nextLockCall); // the branch summary marker and its wait
     await oneUsageAndGoal(record.names); // usage (with the headless target lock), timing and goal files
     await oneChildReport(record.names); // the subagent artifact indexes, the turn publication lock
     await oneInitAndPlan(record.names); // the init record lock seen by two backends, plan migration
-    await oneWorkspaceRefine(record.names); // a full clear under the refine serialization lock
+    await oneFullClear(record.names); // a full clear
     await oneArtifactAndRun(record.names); // pins, artifact records, workflow run locks, rollback, journal
   });
 

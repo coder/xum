@@ -22,17 +22,6 @@
     ]
   },
   {
-    "site": "node/config/projectRegistrationLock.ts",
-    "fn": "acquireProcessFileLock",
-    "args": [
-      {
-        "lockPath": "<root:refine>/locks/project-registration.lock",
-        "timeoutMs": 1,
-        "label": "project registration lock"
-      }
-    ]
-  },
-  {
     "site": "node/services/agentSession.ts",
     "fn": "WorkspaceUseLeases.hold",
     "args": ["ws-record-refusal", "turn"]
@@ -98,17 +87,6 @@
     "fn": "acquireProcessFileLock",
     "args": [
       {
-        "lockPath": "<root:refine>/locks/history-<hash:history:ws-record-refine>.lock",
-        "timeoutMs": 10000,
-        "label": "history write lock"
-      }
-    ]
-  },
-  {
-    "site": "node/services/historyService.ts",
-    "fn": "acquireProcessFileLock",
-    "args": [
-      {
         "lockPath": "<root:refusal>/locks/history-<hash:history:ws-record-refusal>.lock",
         "timeoutMs": 10000,
         "label": "history write lock"
@@ -130,11 +108,6 @@
     "site": "node/services/historyService.ts",
     "fn": "workspaceFiles.withLock",
     "args": ["ws-record-clear", "<function>"]
-  },
-  {
-    "site": "node/services/historyService.ts",
-    "fn": "workspaceFiles.withLock",
-    "args": ["ws-record-refine", "<function>"]
   },
   {
     "site": "node/services/historyService.ts",
@@ -193,28 +166,6 @@
         "lockPath": "<root:artifact>/sessions/ws-record-artifact/refinement-rollback.lock",
         "timeoutMs": 2000,
         "label": "rollback lock"
-      }
-    ]
-  },
-  {
-    "site": "node/services/refinement/refineService.ts",
-    "fn": "acquireProcessFileLock",
-    "args": [
-      {
-        "lockPath": "<root:refine>/locks/refine-apply-<hash:history:ws-record-refine>.lock",
-        "timeoutMs": 10000,
-        "label": "refine apply lock"
-      }
-    ]
-  },
-  {
-    "site": "node/services/refinement/refineService.ts",
-    "fn": "acquireProcessFileLock",
-    "args": [
-      {
-        "lockPath": "<root:refine>/locks/refine-apply-<hash:history:ws-record-refine>.lock",
-        "timeoutMs": 10000,
-        "label": "refine staging lock"
       }
     ]
   },
@@ -383,28 +334,6 @@
         "lockPath": "<root:removal>/xum-home/locks/history-<hash:history:ws-record-removal>.lock",
         "timeoutMs": 10000,
         "label": "history write lock (removal)"
-      }
-    ]
-  },
-  {
-    "site": "node/services/workspaceRemoval.ts",
-    "fn": "acquireProcessFileLock",
-    "args": [
-      {
-        "lockPath": "<root:removal>/xum-home/locks/refine-apply-<hash:history:ws-record-removal>.lock",
-        "timeoutMs": 10000,
-        "label": "refine serialization lock (removal)"
-      }
-    ]
-  },
-  {
-    "site": "node/services/workspaceService.ts",
-    "fn": "acquireProcessFileLock",
-    "args": [
-      {
-        "lockPath": "<root:clear>/locks/refine-apply-<hash:history:ws-record-clear>.lock",
-        "timeoutMs": 10000,
-        "label": "refine serialization lock (clear history)"
       }
     ]
   },

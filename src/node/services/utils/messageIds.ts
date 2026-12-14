@@ -45,10 +45,6 @@ export const createPreservedTailCopyMessageId = (): string =>
 export const createBranchSummaryMessageId = (): string =>
   `branch-summary-${Date.now()}-${randomSuffix(9)}`;
 
-/** Refine pass summary IDs (rlm-mode /refine): refine-summary-{timestamp}-{random} */
-export const createRefineSummaryMessageId = (): string =>
-  `refine-summary-${Date.now()}-${randomSuffix(9)}`;
-
 /** Agent message payload row IDs (task_send_message peer sends): family-message-{timestamp}-{random} */
 export const createFamilyMessageId = (): string =>
   `family-message-${Date.now()}-${randomSuffix(9)}`;

@@ -67,19 +67,17 @@ export class ContextMutationGate {
    * inside the session, and only then verify idleness — all in one
    * synchronous block, so no turn can slip between the check and the guard
    * (see AgentSession.holdTurnAdmission for the pairing argument). Callers
-   * hold the guard across the whole mutation — including the refine
-   * drain/lock awaits — and must recheck busy-ness after those awaits for
-   * the turn starts that bypass admission gating (in-turn compaction
-   * retries observing a transient idle gap).
+   * hold the guard across the whole mutation and must recheck busy-ness
+   * after its awaits for the turn starts that bypass admission gating
+   * (in-turn compaction retries observing a transient idle gap).
    *
    * Scope: process-local, like every send/rename/remove/busy guard in this
    * service. Under XUM_ALLOW_MULTIPLE_INSTANCES=1 a second backend sharing
    * the workspace can admit a send this guard never sees; sends do not
-   * participate in a cross-process admission protocol (only refine's
-   * durable staging/apply state does, via refine-apply.lock). Multi-instance
-   * mode is a development escape hatch — concurrent turn traffic against one
-   * workspace from two backends is unsupported beyond those durable-state
-   * locks. See CONCURRENT BACKENDS in processLiveness.ts.
+   * participate in a cross-process admission protocol. Multi-instance mode
+   * is a development escape hatch — concurrent turn traffic against one
+   * workspace from two backends is unsupported. See CONCURRENT BACKENDS in
+   * processLiveness.ts.
    */
   acquireContextMutationAdmissionGuard(
     workspaceId: string,

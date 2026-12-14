@@ -20,11 +20,10 @@ export interface SendPreflightDeps {
 export class SendPreflight {
   // r41: sends currently between the entry check and their settled outcome
   // (queued, refused, or admitted — PREPARING is set before any early
-  // background-start return). Refine publication must not interleave with a
-  // send's pre-admission window: a proposal row published and RELEASED while
-  // a send with an already-persisted user row awaits admission would land
-  // after that user row and enter the send's request as a trailing foreign
-  // assistant row (see acquireIdleTurnExclusion).
+  // background-start return). Context mutations and idle-turn exclusions
+  // refuse while a send is in this pre-admission window, where its user row
+  // may already be persisted (see acquireContextMutationAdmissionGuard and
+  // acquireIdleTurnExclusion).
   readonly sends = new PreflightCounter();
   /**
    * Idempotent sends: this process's identity as a send receiver (getSendStatus). A process

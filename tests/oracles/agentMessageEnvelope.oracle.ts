@@ -962,12 +962,19 @@ function persist(plan: Plan): Persisted {
         return;
       case "summary":
         // The model's own summary, written as a synthetic row; older rows carry no muxMetadata.
+        // The marker is the removed /refine pass's, which old chat.jsonl files still hold.
         rows.push(
           createMuxMessage(id, "assistant", row.text, {
             timestamp,
             synthetic: true,
             uiVisible: true,
-            ...(row.legacy ? {} : { muxMetadata: { type: "refine-summary" as const } }),
+            ...(row.legacy
+              ? {}
+              : {
+                  muxMetadata: { type: "refine-summary" } as unknown as NonNullable<
+                    MuxMessage["metadata"]
+                  >["muxMetadata"],
+                }),
           })
         );
         return;
