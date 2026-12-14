@@ -97,6 +97,10 @@ export function inheritsOpenWorkspaceTurn(muxMetadata: unknown): boolean {
   return type === "bash-monitor-wake" || type === "task-guidance";
 }
 
+/** Refusal for "task-guidance" metadata on a send TaskService.sendTrustedGuidance did not make. */
+export const TASK_GUIDANCE_METADATA_RESERVED_MESSAGE =
+  "Task guidance metadata is reserved for messages from a parent or sibling agent.";
+
 export function inheritOpenWorkspaceTurnMetadata(
   messages: readonly MuxMessage[]
 ): Extract<MuxMessageMetadata, { type: "workspace-turn-task" }> | undefined {
@@ -128,7 +132,12 @@ export function inheritOpenWorkspaceTurnMetadata(
       return undefined;
     }
     if (message.role === "user") {
-      if (inheritsOpenWorkspaceTurn(muxMetadata)) {
+      // Guidance rows are synthetic (TaskService sends them as such, and generic sends cannot
+      // carry the type): a non-synthetic one is a forged row and supersedes like a prompt.
+      if (
+        inheritsOpenWorkspaceTurn(muxMetadata) &&
+        (muxMetadata?.type !== "task-guidance" || message.metadata?.synthetic === true)
+      ) {
         continue;
       }
       return undefined;

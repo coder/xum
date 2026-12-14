@@ -1,4 +1,5 @@
 import { ServiceTierSchema, type ServiceTier } from "@/common/config/schemas/providersConfig";
+import { inheritOpenWorkspaceTurnMetadata } from "@/node/services/contextManagement/compactionRequests";
 import { DesktopInputCoordinator } from "@/node/services/desktop/DesktopInputCoordinator";
 import { randomUUID } from "node:crypto";
 import {
@@ -12207,6 +12208,7 @@ export class TaskService implements AgentTaskIntegration {
       },
       {
         ...guidance,
+        taskGuidance: true,
         workspaceTurnContinuation: workspaceTurnMuxMetadata != null,
         // Sibling messages are agent messages; parent guidance is not (#4804).
         ...(sender === "sibling" ? { honorRecipientHold: true } : {}),
@@ -12214,7 +12216,7 @@ export class TaskService implements AgentTaskIntegration {
           this.settleGuidanceSendFailure(
             taskId,
             guidance,
-            workspaceTurnMuxMetadata,
+            () => this.resolveGuidanceContinuation(taskId, workspaceTurnMuxMetadata, "failure"),
             "interrupted",
             reason
           ),
@@ -12227,14 +12229,17 @@ export class TaskService implements AgentTaskIntegration {
           this.settleGuidanceSendFailure(
             taskId,
             guidance,
-            workspaceTurnMuxMetadata,
+            () => this.resolveGuidanceContinuation(taskId, workspaceTurnMuxMetadata, "failure"),
             "error",
             formatSendMessageError(error).message
           ),
         onAccepted: async () => {
           await guidance.onAccepted();
           accepted = true;
-          this.endLateTurnOnOwnerGuidance(deferral, workspaceTurnMuxMetadata);
+          this.endLateTurnOnOwnerGuidance(
+            deferral,
+            await this.resolveGuidanceContinuation(taskId, workspaceTurnMuxMetadata, "accepted")
+          );
           this.noteMessageInHeldTurn(taskId);
         },
       }
@@ -12271,17 +12276,37 @@ export class TaskService implements AgentTaskIntegration {
     }
   }
 
+  /**
+   * The delegated turn a guidance send continues: the correlation it was sent with, else (a
+   * "task-guidance" send) the turn it inherits by the dispatch rule, a turn still open in history
+   * (inheritOpenWorkspaceTurnMetadata). That turn's stream-end was deferred to this continuation,
+   * so a failure must settle it, and an owner's accepted guidance ends its late marker. A failure
+   * while the workspace streams is left alone: the stream is another continuation of the turn
+   * (whose row history does not show yet), not one waiting for this guidance.
+   */
+  private async resolveGuidanceContinuation(
+    taskId: string,
+    sentWith: Extract<MuxMessageMetadata, { type: "workspace-turn-task" }> | undefined,
+    moment: "accepted" | "failure"
+  ): Promise<Extract<MuxMessageMetadata, { type: "workspace-turn-task" }> | undefined> {
+    if (sentWith != null) return sentWith;
+    if (moment === "failure" && this.aiService.isStreaming(taskId)) return undefined;
+    const history = await this.historyService.getHistoryFromLatestBoundary(taskId);
+    return history.success ? inheritOpenWorkspaceTurnMetadata(history.data) : undefined;
+  }
+
   /** A failed guidance send: drop the reservation, then settle the continuation it rode, if any. */
   private async settleGuidanceSendFailure(
     taskId: string,
     guidance: { onCanceled(): Promise<void> },
-    workspaceTurnMuxMetadata: Awaited<
-      ReturnType<WorkspaceTurnManager["getActiveWorkspaceTurnMuxMetadataForWorkspace"]>
+    resolveContinuation: () => Promise<
+      Extract<MuxMessageMetadata, { type: "workspace-turn-task" }> | undefined
     >,
     status: "interrupted" | "error",
     reason: string
   ): Promise<void> {
     await guidance.onCanceled();
+    const workspaceTurnMuxMetadata = await resolveContinuation();
     if (workspaceTurnMuxMetadata != null) {
       await this.getWorkspaceTurnManager().settleWorkspaceTurnContinuationFailure(
         taskId,

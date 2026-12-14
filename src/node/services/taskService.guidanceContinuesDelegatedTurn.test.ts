@@ -1,7 +1,8 @@
 import * as fsPromises from "fs/promises";
 import * as path from "path";
 import { afterEach, beforeEach, describe, expect, mock, spyOn, test } from "bun:test";
-import { Ok } from "@/common/types/result";
+import assert from "node:assert";
+import { Err, Ok } from "@/common/types/result";
 import { createMuxMessage, type MuxMessageMetadata } from "@/common/types/message";
 import type { StreamEndEvent } from "@/common/types/stream";
 import type { WorkspaceMetadata } from "@/common/types/workspace";
@@ -10,6 +11,7 @@ import type { AgentSessionAIService } from "@/node/services/agentSession";
 import { createTurnCompletionController } from "@/node/services/streamManager";
 import type { WorkspaceHost } from "@/node/services/taskWorkspaceSeam";
 import { createAgentSessionHarness } from "./agentSession.testHarness";
+import { waitForCondition } from "./testDispatchHelpers";
 import {
   createTestConfig,
   createWorkspaceServiceMocks,
@@ -51,7 +53,7 @@ describe("trusted guidance queued while a delegated turn streams", () => {
     await removeTaskServiceTestRoot(rootDir);
   });
 
-  test("an uncorrelated guidance cut continues the parent's delegated turn instead of superseding it", async () => {
+  async function setUp() {
     const config = await createTestConfig(rootDir);
     stubStableIds(config, ["handle", "turn"]);
     const projectPath = path.join(rootDir, "repo");
@@ -88,6 +90,8 @@ describe("trusted guidance queued while a delegated turn streams", () => {
       }
       return waiter.promise;
     };
+    // Set to make the next provider start fail before its stream starts.
+    const failNextStream = { value: false };
     const historyService = new HistoryService(config);
     const sessionHarness = await createAgentSessionHarness({
       workspaceId: CHILD_ID,
@@ -96,6 +100,11 @@ describe("trusted guidance queued while a delegated turn streams", () => {
       aiServiceOverrides: {
         streamMessage: mock<AgentSessionAIService["streamMessage"]>((request) => {
           requests.push(request);
+          if (failNextStream.value) {
+            failNextStream.value = false;
+            requestWaiters.get(requests.length)?.resolve(request);
+            return Promise.resolve(Err({ type: "unknown" as const, raw: "Provider unavailable" }));
+          }
           const messageId = `assistant-${requests.length}`;
           sessionHarness.aiEmitter.emit("stream-start", {
             type: "stream-start",
@@ -140,6 +149,13 @@ describe("trusted guidance queued while a delegated turn streams", () => {
       async (
         ...[, message, options, internal]: Parameters<WorkspaceHost["sendMessage"]>
       ): ReturnType<WorkspaceHost["sendMessage"]> => {
+        // ...and refuses reserved guidance metadata without TaskService's capability flag.
+        if (
+          (options?.muxMetadata as { type?: unknown } | undefined)?.type === "task-guidance" &&
+          internal?.taskGuidance !== true
+        ) {
+          return Err({ type: "unknown", raw: "task-guidance is reserved" });
+        }
         if (!session.isBusy()) return await session.sendMessage(message, options, internal);
         session.queueMessage(message, options, {
           acceptanceOrigin: internal?.acceptanceOrigin ?? "manual",
@@ -186,85 +202,185 @@ describe("trusted guidance queued while a delegated turn streams", () => {
     });
     const turns = workspaceTurnManagerFor(taskService);
 
+    return {
+      config,
+      historyService,
+      session,
+      sessionHarness,
+      taskService,
+      turns,
+      requests,
+      completions,
+      waitForRequest,
+      failNextStream,
+    };
+  }
+
+  type Context = Awaited<ReturnType<typeof setUp>>;
+
+  /**
+   * Starts the parent-owned delegated turn, races the parent's guidance into it (sent while the
+   * turn was not resolvable) and cuts the turn's stream at the guidance's tool boundary.
+   */
+  async function raceGuidanceIntoDelegatedTurn(
+    ctx: Context,
+    createArgs: { lateAfter?: string; silentLate?: true } = {}
+  ) {
+    const created = await ctx.turns.createWorkspaceTurn({
+      ownerWorkspaceId: PARENT_ID,
+      prompt: "Handle the new board post.",
+      title: "Board follow-up",
+      allowAgentWorkspace: true,
+      workspace: { mode: "existing", workspaceId: CHILD_ID },
+      ...createArgs,
+    });
+    assert(created.success, "delegated turn must start");
+    const handleId = created.data.taskId;
+    const delegated = await ctx.waitForRequest(1);
+    const correlation = delegated.muxMetadata;
+    expect(correlation).toMatchObject({ type: "workspace-turn-task", taskHandleId: handleId });
+
+    // The race: the parent's guidance looks up the child's delegated turn before it resolves.
+    spyOn(ctx.turns, "getActiveWorkspaceTurnMuxMetadataForWorkspace").mockResolvedValueOnce(
+      undefined
+    );
+    const sent = await ctx.taskService.sendMessageToDescendantAgentTask(
+      PARENT_ID,
+      CHILD_ID,
+      "Also check the reply thread.",
+      "tool-end"
+    );
+    expect(sent).toEqual(Ok({ delivery: "queued", queueDispatchMode: "tool-end" }));
+
+    // The queued guidance cuts the delegated stream at its next tool boundary.
+    const stopCause = delegated.getQueuedInputStopCause?.();
+    expect(stopCause?.kind).toBe("queued-input");
+    const cutMetadata = {
+      model: MODEL,
+      agentId: "exec",
+      finishReason: "tool-calls" as const,
+      muxMetadata: correlation,
+    };
+    expect(
+      (
+        await ctx.historyService.appendToHistory(
+          CHILD_ID,
+          createMuxMessage("assistant-1", "assistant", "Looking at the post", cutMetadata)
+        )
+      ).success
+    ).toBe(true);
+    const cut: StreamEndEvent = {
+      type: "stream-end",
+      workspaceId: CHILD_ID,
+      messageId: "assistant-1",
+      metadata: { ...cutMetadata, stopCause },
+      parts: [{ type: "text", text: "Looking at the post" }],
+    };
+    await streamEnd(ctx.taskService, cut);
+    return {
+      handleId,
+      correlation,
+      /** Ends the cut stream, which lets the queued guidance dispatch. */
+      endCutStream: () => ctx.completions[0].settle({ status: "completed", streamEnd: cut }),
+    };
+  }
+
+  async function withContext(run: (ctx: Context) => Promise<void>): Promise<void> {
+    const ctx = await setUp();
     try {
-      // The parent-owned delegated turn starts streaming in the child.
-      const created = await turns.createWorkspaceTurn({
-        ownerWorkspaceId: PARENT_ID,
-        prompt: "Handle the new board post.",
-        title: "Board follow-up",
-        allowAgentWorkspace: true,
-        workspace: { mode: "existing", workspaceId: CHILD_ID },
-      });
-      expect(created.success).toBe(true);
-      if (!created.success) return;
-      const handleId = created.data.taskId;
-      const delegated = await waitForRequest(1);
-      const correlation = delegated.muxMetadata;
-      expect(correlation).toMatchObject({ type: "workspace-turn-task", taskHandleId: handleId });
-
-      // The race: the parent's guidance looks up the child's delegated turn before it resolves.
-      spyOn(turns, "getActiveWorkspaceTurnMuxMetadataForWorkspace").mockResolvedValueOnce(
-        undefined
-      );
-      const sent = await taskService.sendMessageToDescendantAgentTask(
-        PARENT_ID,
-        CHILD_ID,
-        "Also check the reply thread.",
-        "tool-end"
-      );
-      expect(sent).toEqual(Ok({ delivery: "queued", queueDispatchMode: "tool-end" }));
-
-      // The queued guidance cuts the delegated stream at its next tool boundary.
-      const stopCause = delegated.getQueuedInputStopCause?.();
-      expect(stopCause?.kind).toBe("queued-input");
-      const cutMetadata = {
-        model: MODEL,
-        agentId: "exec",
-        finishReason: "tool-calls" as const,
-        muxMetadata: correlation,
-      };
-      expect(
-        (
-          await historyService.appendToHistory(
-            CHILD_ID,
-            createMuxMessage("assistant-1", "assistant", "Looking at the post", cutMetadata)
-          )
-        ).success
-      ).toBe(true);
-      const cut: StreamEndEvent = {
-        type: "stream-end",
-        workspaceId: CHILD_ID,
-        messageId: "assistant-1",
-        metadata: { ...cutMetadata, stopCause },
-        parts: [{ type: "text", text: "Looking at the post" }],
-      };
-      await streamEnd(taskService, cut);
-      completions[0].settle({ status: "completed", streamEnd: cut });
-
-      // The parent's turn is still running: the guidance continues it.
-      const afterCut = await workspaceTurnSnapshot(taskService, PARENT_ID);
-      expect(afterCut?.error).toBeUndefined();
-      expect(afterCut?.status).toBe("running");
-
-      // The guidance turn streams under the same delegated turn, and its answer is the report.
-      const guidanceTurn = await waitForRequest(2);
-      expect(guidanceTurn.muxMetadata).toEqual(correlation);
-      const final: StreamEndEvent = {
-        type: "stream-end",
-        workspaceId: CHILD_ID,
-        messageId: "assistant-2",
-        metadata: { model: MODEL, agentId: "exec", finishReason: "stop", muxMetadata: correlation },
-        parts: [{ type: "text", text: "Post handled; reply thread checked." }],
-      };
-      await streamEnd(taskService, final);
-      completions[1].settle({ status: "completed", streamEnd: final });
-      expect(await workspaceTurnSnapshot(taskService, PARENT_ID)).toMatchObject({
-        status: "completed",
-        reportMarkdown: "Post handled; reply thread checked.",
-      });
+      await run(ctx);
     } finally {
-      await session.dispose();
-      await sessionHarness.cleanup();
+      await ctx.session.dispose();
+      await ctx.sessionHarness.cleanup();
     }
-  }, 30_000);
+  }
+
+  test(
+    "an uncorrelated guidance cut continues the parent's delegated turn instead of superseding it",
+    () =>
+      withContext(async (ctx) => {
+        const race = await raceGuidanceIntoDelegatedTurn(ctx);
+        race.endCutStream();
+
+        // The parent's turn is still running: the guidance continues it.
+        const afterCut = await workspaceTurnSnapshot(ctx.taskService, PARENT_ID);
+        expect(afterCut?.error).toBeUndefined();
+        expect(afterCut?.status).toBe("running");
+
+        // The guidance turn streams under the same delegated turn, and its answer is the report.
+        const guidanceTurn = await ctx.waitForRequest(2);
+        expect(guidanceTurn.muxMetadata).toEqual(race.correlation);
+        const final: StreamEndEvent = {
+          type: "stream-end",
+          workspaceId: CHILD_ID,
+          messageId: "assistant-2",
+          metadata: {
+            model: MODEL,
+            agentId: "exec",
+            finishReason: "stop",
+            muxMetadata: race.correlation,
+          },
+          parts: [{ type: "text", text: "Post handled; reply thread checked." }],
+        };
+        await streamEnd(ctx.taskService, final);
+        ctx.completions[1].settle({ status: "completed", streamEnd: final });
+        expect(await workspaceTurnSnapshot(ctx.taskService, PARENT_ID)).toMatchObject({
+          status: "completed",
+          reportMarkdown: "Post handled; reply thread checked.",
+        });
+      }),
+    30_000
+  );
+
+  // The cut deferred the turn's completion to the guidance: if the guidance then never runs,
+  // the turn must settle instead of leaving its owner waiting for stale-turn reconciliation.
+  test(
+    "guidance cleared after its cut settles the turn it was to continue",
+    () =>
+      withContext(async (ctx) => {
+        const race = await raceGuidanceIntoDelegatedTurn(ctx);
+        expect((await workspaceTurnSnapshot(ctx.taskService, PARENT_ID))?.status).toBe("running");
+        ctx.session.clearQueue();
+        await waitForCondition(
+          async () =>
+            (await workspaceTurnSnapshot(ctx.taskService, PARENT_ID))?.status === "interrupted"
+        );
+        race.endCutStream();
+      }),
+    30_000
+  );
+
+  test(
+    "guidance that fails before its stream starts settles the turn it continued",
+    () =>
+      withContext(async (ctx) => {
+        const race = await raceGuidanceIntoDelegatedTurn(ctx);
+        ctx.failNextStream.value = true;
+        race.endCutStream();
+        await ctx.waitForRequest(2);
+        await waitForCondition(
+          async () => (await workspaceTurnSnapshot(ctx.taskService, PARENT_ID))?.status === "error"
+        );
+      }),
+    30_000
+  );
+
+  // A monitor wake reactivating a reported child under a bash-only parent starts a silent late
+  // turn; the parent's own guidance joining it makes the turn answer the parent again.
+  test(
+    "the owner's inherited guidance ends the turn's late marker",
+    () =>
+      withContext(async (ctx) => {
+        const race = await raceGuidanceIntoDelegatedTurn(ctx, {
+          lateAfter: "2026-12-14T00:00:00.000Z",
+          silentLate: true,
+        });
+        expect(ctx.turns.getWorkspaceTurnLateAfter(race.handleId)).toBeDefined();
+        race.endCutStream();
+        await ctx.waitForRequest(2);
+        await waitForCondition(() => ctx.turns.getWorkspaceTurnLateAfter(race.handleId) == null);
+        expect(ctx.turns.isSilentLateWorkspaceTurn(race.handleId)).toBe(false);
+      }),
+    30_000
+  );
 });

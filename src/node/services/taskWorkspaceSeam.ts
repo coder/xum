@@ -462,6 +462,12 @@ export interface SendMessageInternalOptions {
    * onto these options, so external callers cannot set it.
    */
   planReviewFeedback?: true;
+  /**
+   * Set only by TaskService.sendTrustedGuidance, the one send allowed to carry "task-guidance"
+   * muxMetadata, which continues another owner's open delegated turn. Internal-only like
+   * planReviewFeedback: generic sends carrying that type are refused.
+   */
+  taskGuidance?: true;
   /** Preserve workspace-turn correlation only when this send is the next continuation. */
   workspaceTurnContinuation?: boolean;
   /**

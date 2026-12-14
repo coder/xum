@@ -9327,6 +9327,18 @@ export class AgentSession {
       if (this.activeStreamContext != null) {
         this.activeStreamContext.workspaceTurnMetadata = streamMuxMetadata;
       }
+      // An inherited correlation is read from history, and a retryable failure leaves this
+      // stream's own partial assistant row, which closes that chain: pin the correlation into the
+      // auto-retry options so the retry resumes the same delegated turn.
+      const retryRequest = this.lastAutoRetryResumeRequest;
+      if (
+        streamMuxMetadata != null &&
+        retryRequest != null &&
+        inheritsOpenWorkspaceTurn(retryRequest.options.muxMetadata) &&
+        parseWorkspaceTurnTaskCorrelation(retryRequest.options.muxMetadata) == null
+      ) {
+        retryRequest.options = { ...retryRequest.options, muxMetadata: streamMuxMetadata };
+      }
       const acpPromptId =
         normalizeAcpPromptId(options?.acpPromptId) ?? extractAcpPromptId(optionsMuxMetadata);
       const delegatedToolNames =

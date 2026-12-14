@@ -670,6 +670,7 @@ describe("TaskService.dispatchTrustedDescendantMessage", () => {
       agentInitiated: true,
       startStreamInBackground: true,
       queueDedupeKey: guidance?.[0]?.id,
+      taskGuidance: true,
       workspaceTurnContinuation: false,
       preTurnMessages: undefined,
     });
