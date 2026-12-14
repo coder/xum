@@ -113,8 +113,9 @@ describe("TokenizerService", () => {
       }
     });
 
-    test("counts no definition for a tool the scratch chat no longer gets", async () => {
-      // A scratch chat from an older version can hold calls to tools it no longer gets.
+    test("counts a review_pane definition wherever the workspace gets the tool", async () => {
+      // A scratch chat from an older version can hold calls to tools it no longer gets. A created
+      // workspace (a sub-agent) has its own Review pane, so its agent gets the tools.
       await seedHistory({
         id: "msg1",
         role: "assistant",
@@ -141,6 +142,7 @@ describe("TokenizerService", () => {
       };
 
       expect(await definitionTokens({})).toBeGreaterThan(0);
+      expect(await definitionTokens({ parentWorkspaceId: "parent" })).toBeGreaterThan(0);
       expect(await definitionTokens({ kind: "scratch" })).toBeUndefined();
     });
 
