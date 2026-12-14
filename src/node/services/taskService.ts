@@ -804,7 +804,7 @@ export interface AgentTaskTimestamps {
   reportedAt?: string;
 }
 
-type RpcTaskCreateArgs = Omit<TaskCreateArgs, "thinkingLevel" | "abortSignal"> & {
+type RpcTaskCreateArgs = Omit<TaskCreateArgs, "thinkingLevel" | "abortSignal" | "onPersisted"> & {
   thinkingLevel?: string;
 };
 
@@ -10667,6 +10667,7 @@ export class TaskService implements AgentTaskIntegration {
       receiptEligible: true,
       inheritedReport: null,
     });
+    await this.announcePersistedTask(plan);
     if (checkout.sourceRuntimeConfigUpdate != null) {
       // Ensure UI gets the updated runtimeConfig for the parent workspace.
       await this.emitWorkspaceMetadata(parentWorkspaceId);
@@ -11338,6 +11339,7 @@ export class TaskService implements AgentTaskIntegration {
     } catch (error) {
       return Err(getErrorMessage(error));
     }
+    await this.announcePersistedTask(plan);
 
     // Emit metadata update so the UI sees the workspace immediately.
     await this.emitWorkspaceMetadata(taskId);
@@ -11361,6 +11363,18 @@ export class TaskService implements AgentTaskIntegration {
       thinkingLevel: plan.childAiSettings.thinkingLevel,
       desktopOwnerWorkspaceId: plan.taskDesktopOwnerWorkspaceId ?? taskId,
     });
+  }
+
+  /** TaskCreateArgs.onPersisted, once the task's row is durable. Never throws. */
+  private async announcePersistedTask(plan: TaskCreatePlan): Promise<void> {
+    try {
+      await plan.args.onPersisted?.(plan.taskId);
+    } catch (error) {
+      log.warn("[task] the create's onPersisted failed", {
+        taskId: plan.taskId,
+        error: getErrorMessage(error),
+      });
+    }
   }
 
   /** The queued branch's config edit: appends the queued task's row under its parent's project. */

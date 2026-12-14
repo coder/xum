@@ -144,6 +144,13 @@ export interface TaskCreateArgs {
    * before it counts, forks or writes a row. A create past the gate finishes as before.
    */
   abortSignal?: AbortSignal;
+  /**
+   * Runs once the task's row is durable, before its first turn can run, and is awaited (a
+   * rejection is logged). A bridged call records the child it holds here (bash-only,
+   * lostHolders.ts): the first send's preparation takes seconds after the row is written, and a
+   * stop or crash in them must find the child in the call's side log.
+   */
+  onPersisted?: (taskId: string) => Promise<void>;
 }
 
 export function formatSubagentReportUserMessage(params: {
