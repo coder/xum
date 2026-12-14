@@ -57,14 +57,21 @@ struct LocalAlertTests {
         #expect(t.observe("w1", obs(.question("Which DB?")), turnEnded: false, workspace: root, onScreen: false, enabled: all) == nil)
     }
 
-    @Test func turnedOffKindsSideChatsAndSubAgentsStayQuiet() {
+    @Test func turnedOffKindsAndSideChatsStayQuiet() {
         var t = AlertTracker()
         #expect(t.observe("w1", obs(nil), turnEnded: true, workspace: root, onScreen: false, enabled: [.needsYou, .failed]) == nil)
         let side = Workspace(json: ["id": "s", "sideChatParentWorkspaceId": "w1"])
         #expect(t.observe("s", obs(nil), turnEnded: true, workspace: side, onScreen: false, enabled: all) == nil)
-        let sub = Workspace(json: workspaceJSON("sub", parent: "w1"))
-        #expect(t.observe("sub", obs(nil), turnEnded: true, workspace: sub, onScreen: false, enabled: all) == nil)
+        #expect(t.observe("s", obs(.question("Which DB?")), turnEnded: false, workspace: side, onScreen: false, enabled: all) == nil)
         #expect(t.observe("gone", obs(nil), turnEnded: true, workspace: nil, onScreen: false, enabled: all) == nil)
+    }
+
+    /// A sub-agent can ask the user a question, so it alerts like any workspace.
+    @Test func aSubAgentAlertsLikeAnyWorkspace() {
+        var t = AlertTracker()
+        let sub = Workspace(json: workspaceJSON("sub", parent: "w1"))
+        #expect(t.observe("sub", obs(nil), turnEnded: true, workspace: sub, onScreen: false, enabled: all)?.kind == .finished)
+        #expect(t.observe("sub", obs(.question("Which DB?")), turnEnded: false, workspace: sub, onScreen: false, enabled: all)?.kind == .needsYou)
     }
 
     @Test func theAlertNamesTheWorkspaceAndSaysWhy() {
