@@ -7,6 +7,7 @@ import {
   buildSortedWorkspacesFlat,
   computeAgentRowRenderMeta,
   computeWorkspaceDepthMap,
+  excludeSubAgentRows,
   filterVisibleAgentRows,
   partitionWorkspacesByAge,
   partitionWorkspacesBySection,
@@ -110,6 +111,26 @@ describe("the sidebar tree follows the creator", () => {
     const meta = renderMeta(rows);
     expect(meta.has("finished")).toBe(false);
     expect(meta.get("target")).toMatchObject({ depth: 1, visibleParentWorkspaceId: "root" });
+  });
+
+  it("keeps a workspace created by a sub-agent under its root while sub-agents are hidden", () => {
+    const section = `${PROJECT}/frontend`;
+    const rows = [
+      workspace("root", { subProjectPath: section }),
+      subAgent("worker", "root"),
+      created("target", "worker"),
+    ];
+
+    // The opt-in "hide sub-agents" setting lists the rows without the sub-agent.
+    const shown = excludeSubAgentRows(rows);
+    expect(shown.map((row) => row.id)).toEqual(["root", "target"]);
+    expect(renderMeta(shown).get("target")).toMatchObject({
+      depth: 1,
+      visibleParentWorkspaceId: "root",
+    });
+    const { unsectioned, bySectionId } = partitionWorkspacesBySection(shown, [{ id: section }]);
+    expect(unsectioned).toEqual([]);
+    expect(bySectionId.get(section)?.map((row) => row.id)).toEqual(["root", "target"]);
   });
 
   it("drops an orphaned sub-agent but keeps a created workspace without a listed creator", () => {
