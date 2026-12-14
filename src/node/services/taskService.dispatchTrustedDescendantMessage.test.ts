@@ -1,6 +1,6 @@
 // Characterization tests for TaskService.dispatchTrustedDescendantMessage, written before the method
-// is split into steps. They drive it through sendMessageToDescendantAgentTask (and the sibling route)
-// and pin: the result and the row of each path, which refusal wins when several apply, the lock
+// is split into steps. They drive it directly (and through the sibling route), with the label and
+// pre-turn rows its callers pass, and pin: the result and the row of each path, which refusal wins when several apply, the lock
 // scopes (a trace of the mutex, the event lock, the task-tree lock, the desktop gate and every config
 // edit), that an inactive target goes to reactivateInactiveAgentTask in the tick of the inactive
 // decision, and the exact send options and hooks of the live path. The reactivation itself is a stub
@@ -71,6 +71,14 @@ interface DispatchInternals {
   prepareReawakenAi(taskId: string): Promise<PreparedReawakenAi | undefined>;
   dropKeptTaskPromptAlreadyInHistory(taskId: string): Promise<void>;
   reactivateInactiveAgentTask(params: Record<string, unknown>): Promise<DispatchResult>;
+  dispatchTrustedDescendantMessage(
+    ancestorWorkspaceId: string,
+    taskId: string,
+    message: string,
+    queueDispatchMode: "tool-end" | "turn-end",
+    sender: "ancestor" | "sibling",
+    options?: { messageLabel?: string; preTurnMessages?: MuxMessage[] }
+  ): Promise<DispatchResult>;
 }
 
 /** Runs operation between `${label}+` and `${label}-` trace entries. */
@@ -280,7 +288,14 @@ describe("TaskService.dispatchTrustedDescendantMessage", () => {
       return REACTIVATED;
     });
     const send = (mode: "tool-end" | "turn-end" = "tool-end", sendOptions = {}) =>
-      taskService.sendMessageToDescendantAgentTask(PARENT, CHILD, MESSAGE, mode, sendOptions);
+      internals.dispatchTrustedDescendantMessage(
+        PARENT,
+        CHILD,
+        MESSAGE,
+        mode,
+        "ancestor",
+        sendOptions
+      );
     return {
       ...{ config, taskService, historyService, trace, lockKeys, flags, isStreaming, sendMessage },
       ...{ appendToHistory, prepare, reactivations, passedAtReactivation, send, waitForIdle },
@@ -636,13 +651,10 @@ describe("TaskService.dispatchTrustedDescendantMessage", () => {
       unknown,
       Record<string, unknown>,
     ];
-    // The sent message is "<label>:\n\n<message>". Unlabeled, the label is the default (prose), so
-    // the test checks that it is one non-blank line, not its words.
-    const body = `:\n\n${MESSAGE}`;
-    const label = message.endsWith(body) ? message.slice(0, -body.length) : null;
-    expect({ workspaceId, label }).toEqual({
+    // The sent message is "<label>:\n\n<message>", or the message as is without a label.
+    expect({ workspaceId, message }).toEqual({
       workspaceId: CHILD,
-      label: c.label ?? (expect.stringMatching(/^\S[^\n]*$/) as string),
+      message: c.label != null ? `${c.label}:\n\n${MESSAGE}` : MESSAGE,
     });
     expect(options).toStrictEqual({
       reasoningMode: undefined,
@@ -669,6 +681,8 @@ describe("TaskService.dispatchTrustedDescendantMessage", () => {
       startStreamInBackground: true,
       queueDedupeKey: guidance?.[0]?.id,
       workspaceTurnContinuation: false,
+      // Every sender's message honors the recipient's hold-until-turn-end setting.
+      honorRecipientHold: true,
       preTurnMessages: undefined,
     });
   });

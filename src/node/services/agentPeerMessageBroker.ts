@@ -22,7 +22,10 @@ export type AgentPeerMessageAdmissionError =
   | { code: "refused"; reason: string }
   | { code: "rate_limited"; retryAfterMs?: number };
 
-/** Routing relations that take the untrusted envelope path (everything except parent→child). */
+/**
+ * Routing relations whose sends take the peer admission path: every relation except a send to
+ * the sender's own sub-agent, which goes through the creator's lifecycle path (reawakening).
+ */
 export type PeerPathRelation =
   | "target_ancestor"
   | "peer"
@@ -31,12 +34,16 @@ export type PeerPathRelation =
   | "target_side_chat"
   | "target_tagged";
 
+/** Every routing relation of an agent message; each one gets the same envelope. */
+export type AgentMessageRouteRelation = PeerPathRelation | "target_descendant";
+
 /**
  * Routing relation (sender-centric) → envelope relationship (what the recipient reads about the
  * sender). Exhaustive by construction so a future relation cannot silently fall through to
  * "sibling" and overstate the sender's closeness.
  */
-const PEER_PATH_RELATIONSHIPS: Record<PeerPathRelation, AgentMessageRelationship> = {
+const PEER_PATH_RELATIONSHIPS: Record<AgentMessageRouteRelation, AgentMessageRelationship> = {
+  target_descendant: "ancestor",
   target_ancestor: "descendant",
   peer: "sibling",
   target_unrelated: "unrelated",
@@ -149,7 +156,7 @@ export class AgentPeerMessageBroker {
   preparePeerMessage(params: {
     senderWorkspaceId: string;
     senderTitle?: string;
-    relation: PeerPathRelation;
+    relation: AgentMessageRouteRelation;
     message: string;
   }) {
     const relationship = PEER_PATH_RELATIONSHIPS[params.relation];

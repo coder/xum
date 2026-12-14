@@ -10,6 +10,7 @@ import { isWorkspaceArchived } from "@/common/utils/archive";
 import { formatSubagentReportEnvelope } from "@/common/utils/subagentReportEnvelope";
 import type { SendMessageError } from "@/common/types/errors";
 import { createMuxMessage, type MuxMessage, type MuxMessageMetadata } from "@/common/types/message";
+import { getAuthenticAgentPeerPayload } from "@/common/utils/agentMessageEnvelope";
 import type { WorkspaceHost } from "@/node/services/taskWorkspaceSeam";
 import assert from "node:assert";
 import * as agentDefinitionsService from "@/node/services/agentDefinitions/agentDefinitionsService";
@@ -1069,7 +1070,10 @@ describe("TaskService", () => {
     const { aiService } = createAIServiceMocks(config, {
       isStreaming: mock((workspaceId: string) => streaming && workspaceId === childTaskId),
     });
-    const { taskService } = createTaskServiceHarness(config, { workspaceService, aiService });
+    const { taskService, historyService } = createTaskServiceHarness(config, {
+      workspaceService,
+      aiService,
+    });
 
     // Two sends while the tail streams: both must arrive as task-owned turns, in send order.
     for (const message of ["First decision", "Second decision"]) {
@@ -1087,13 +1091,24 @@ describe("TaskService", () => {
     await flushTerminalAttentionDrains(taskService);
 
     expect(findWorkspaceInConfig(config, childTaskId)?.taskExecutionId).toMatch(/^wst_/);
-    const deliveries = sendMessage.mock.calls.map((call) => ({
-      text: String(call[1]),
-      type: (call[2] as { muxMetadata?: MuxMessageMetadata }).muxMetadata?.type,
-    }));
+    // Each delivery's trigger names its payload row: the reawakening appended it to history, the
+    // live send carries it with the trigger.
+    const payloadRows = [
+      ...(await collectFullHistory(historyService, childTaskId)),
+      ...sendMessage.mock.calls.flatMap(
+        (call) => (call[3] as { preTurnMessages?: MuxMessage[] } | undefined)?.preTurnMessages ?? []
+      ),
+    ];
+    const deliveries = sendMessage.mock.calls.map((call) => {
+      const payload = payloadRows.find((row) => String(call[1]).includes(row.id));
+      return {
+        text: payload == null ? undefined : getAuthenticAgentPeerPayload(payload)?.envelope.message,
+        type: (call[2] as { muxMetadata?: MuxMessageMetadata }).muxMetadata?.type,
+      };
+    });
     expect(deliveries).toHaveLength(2);
-    expect(deliveries[0].text).toContain("First decision");
-    expect(deliveries[1].text).toContain("Second decision");
+    expect(deliveries[0].text).toBe("First decision");
+    expect(deliveries[1].text).toBe("Second decision");
     expect(deliveries.map((delivery) => delivery.type)).toEqual([
       "workspace-turn-task",
       "workspace-turn-task",
@@ -1250,7 +1265,7 @@ describe("TaskService", () => {
     expect(reactivated.data.executionTaskId).toMatch(/^wst_/);
     expect(sendMessage).toHaveBeenCalledWith(
       childTaskId,
-      expect.stringContaining("Follow-up pass"),
+      expect.any(String),
       expect.any(Object),
       expect.any(Object)
     );
@@ -1475,7 +1490,9 @@ describe("TaskService", () => {
       return Ok(undefined);
     });
     const { workspaceService } = createWorkspaceServiceMocks({ sendMessage });
-    const { taskService } = createTaskServiceHarness(config, { workspaceService });
+    const { taskService, historyService } = createTaskServiceHarness(config, {
+      workspaceService,
+    });
 
     const result = await taskService.sendMessageToDescendantAgentTask(
       parentWorkspaceId,
@@ -1488,9 +1505,14 @@ describe("TaskService", () => {
       success: true,
       data: { delivery: "reactivated", executionTaskId: "wst_queuedreplayhandle" },
     });
-    expect(sendMessage.mock.calls[0]?.[1]).toBe(
-      "Inspect the original queued assignment.\n\nUpdated guidance from parent:\n\nAlso verify the regression tests."
+    // The kept brief comes first; the creator's text is an agent message in history.
+    const prompt = String(sendMessage.mock.calls[0]?.[1]);
+    expect(prompt).toStartWith("Inspect the original queued assignment.\n\n");
+    expect(prompt).not.toContain("Also verify the regression tests.");
+    const messages = (await collectFullHistory(historyService, childTaskId)).flatMap(
+      (row) => getAuthenticAgentPeerPayload(row)?.envelope.message ?? []
     );
+    expect(messages).toEqual(["Also verify the regression tests."]);
     expect(findWorkspaceInConfig(config, childTaskId)?.taskPrompt).toBeUndefined();
   });
 
@@ -1664,11 +1686,18 @@ describe("TaskService", () => {
       const { workspaceService } = createWorkspaceServiceMocks({
         sendMessage,
         hasPendingQueuedOrPreparingTurn: mock(() => pendingGuidance != null),
-        hasPendingWorkspaceTurnContinuation: mock(
-          (_workspaceId: string, metadata: unknown) =>
-            pendingGuidance != null &&
-            JSON.stringify(pendingGuidance[2]?.muxMetadata) === JSON.stringify(metadata)
-        ),
+        // Matches the correlation fields, as AgentSession does: an agent message's trigger
+        // carries its attribution on the correlation too.
+        hasPendingWorkspaceTurnContinuation: mock((_workspaceId: string, metadata: unknown) => {
+          const pending = pendingGuidance?.[2]?.muxMetadata as Record<string, unknown> | undefined;
+          const wanted = metadata as Record<string, unknown>;
+          return (
+            pending != null &&
+            ["type", "taskHandleId", "ownerWorkspaceId", "turnId"].every(
+              (key) => pending[key] === wanted[key]
+            )
+          );
+        }),
       });
       const { taskService, historyService } = createTaskServiceHarness(config, {
         workspaceService,

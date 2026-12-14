@@ -1,17 +1,16 @@
 /**
- * Loop protection for instance-wide agent peer messaging: task_send_message sends whose target is
- * NOT the sender's descendant (siblings/cousins, ancestors, or unrelated workspaces).
- * Parent→descendant guidance is unthrottled and unaffected by these constants.
+ * Loop protection for instance-wide agent messaging: every task_send_message send, whatever the
+ * target's relation to the sender (its creator's messages to its own sub-agent included).
  *
  * All counters live in-memory on TaskService (mirroring consecutiveAutoResumes): a restart clears
  * them, which is an accepted tradeoff — peer messages have no durable crash replay either.
  */
 
-/** Max peer/ancestor sends per sender→target pair within PEER_MESSAGE_RATE_WINDOW_MS. */
+/** Max sends per sender→target pair within PEER_MESSAGE_RATE_WINDOW_MS. */
 export const PEER_MESSAGE_RATE_LIMIT_MAX = 5;
 export const PEER_MESSAGE_RATE_WINDOW_MS = 60_000;
 
-/** Max peer/ancestor sends per target across all senders (catches many-sender flooding). */
+/** Max sends per target across all senders (catches many-sender flooding). */
 export const PEER_MESSAGE_TARGET_RATE_LIMIT_MAX = 10;
 
 /** Identical (sender, target, trimmed text) within this window is refused as a duplicate. */

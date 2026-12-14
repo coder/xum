@@ -475,11 +475,15 @@ describe("TaskService: a sub-agent's own background processes hold its report", 
         };
       }
 
+      // Each send is new work with its own text: an identical message within the duplicate
+      // window is refused, from the creator as from any agent.
+      let reactivations = 0;
       async function reactivateByParent(ctx: Awaited<ReturnType<typeof setUp>>) {
+        reactivations += 1;
         const sent = await ctx.taskService.sendMessageToDescendantAgentTask(
           PARENT,
           CHILD,
-          "Check the API reference too.",
+          `Check the API reference too (${reactivations}).`,
           "tool-end"
         );
         assert(sent.success, "the parent's new work must reawaken the child");

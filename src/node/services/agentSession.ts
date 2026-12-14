@@ -42,7 +42,10 @@ import { isModelHiddenMessage } from "@/common/utils/messages/modelHiddenMessage
 import { isNonNegativeInteger } from "@/common/utils/numbers";
 import { randomUUID } from "crypto";
 import { discardDerivedContextState } from "./contextDiscard";
-import { getValidAgentPeerTriggerMeta } from "@/common/utils/agentMessageEnvelope";
+import {
+  getValidAgentPeerTriggerMeta,
+  type AgentMessageRelationship,
+} from "@/common/utils/agentMessageEnvelope";
 import type { TurnStreamHandle } from "./streamManager";
 import type { StreamManager } from "./streamManager";
 import * as path from "path";
@@ -1532,6 +1535,16 @@ function cliWorkspaceIdentity(
   }
   return { projectPath: workspacePath, workspaceName: workspacePath };
 }
+
+/**
+ * Senders in the recipient's own task tree (its creator, a sub-agent of it, a sibling): their
+ * messages need no user consent, so a startup retry may replay one.
+ */
+const SAME_TREE_RELATIONSHIPS: ReadonlySet<AgentMessageRelationship> = new Set([
+  "sibling",
+  "descendant",
+  "ancestor",
+]);
 
 export class AgentSession {
   private readonly replayPublication = new AsyncLocalStorage<{
@@ -3707,8 +3720,7 @@ export class AgentSession {
     );
     if (
       isPeerTrigger &&
-      peerMetadata?.relationship !== "sibling" &&
-      peerMetadata?.relationship !== "descendant"
+      (peerMetadata == null || !SAME_TREE_RELATIONSHIPS.has(peerMetadata.relationship))
     ) {
       this.emitRetryEvent({
         type: "auto-retry-abandoned",

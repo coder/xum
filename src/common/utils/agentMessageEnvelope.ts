@@ -1,21 +1,23 @@
 /**
- * Envelope for agent peer messages (sibling/cousin, descendant→ancestor, and cross-tree sends via
- * task_send_message). Unlike parent→descendant guidance, these messages cross a trust boundary:
- * the recipient must be able to attribute the text to a specific sender without letting the
- * sender's raw text forge or terminate the envelope structure.
+ * Envelope for every agent-to-agent message (task_send_message), whoever sends it: the creator
+ * of a sub-agent, its children, its peers, linked chats and cross-tree senders. The message
+ * crosses a trust boundary: the recipient must be able to attribute the text to a specific
+ * sender without letting the sender's raw text forge or terminate the envelope structure.
  */
 
 import type { MuxMessage } from "@/common/types/message";
 
 /**
- * The sender's relationship to the recipient (what the receiving model reads). "unrelated" means
- * the sender shares no task-tree ancestry with the recipient (another root, or a sub-agent under
- * another root); it describes ancestry only and grants no authority beyond a sibling's.
+ * The sender's relationship to the recipient (what the receiving model reads). It is attribution
+ * only: every relationship gets the same untrusted envelope. "ancestor" is the recipient's
+ * creator or one of its ancestors. "unrelated" means the sender shares no task-tree ancestry with
+ * the recipient (another root, or a sub-agent under another root).
  */
 // Main/side labels describe a direct conversation link, not task ownership or user authority.
 const AGENT_MESSAGE_RELATIONSHIPS = [
   "sibling",
   "descendant",
+  "ancestor",
   "unrelated",
   "main_chat",
   "side_chat",

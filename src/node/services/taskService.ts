@@ -318,6 +318,7 @@ import { isPlanLikeInResolvedChain } from "@/common/utils/agentTools";
 import { formatSendMessageError } from "@/node/services/utils/sendMessageError";
 import {
   AgentPeerMessageBroker,
+  type AgentMessageRouteRelation,
   type AgentPeerMessageAdmissionError,
   type PeerPathRelation,
 } from "@/node/services/agentPeerMessageBroker";
@@ -1154,6 +1155,48 @@ function addressableWorkspaceId(entry: { id?: unknown }): string | undefined {
 
 function renderLabeledTaskMessage(label: string, message: string): string {
   return `${label}:\n\n${message}`;
+}
+
+/**
+ * An agent message's payload row: the envelope as a synthetic assistant row, which the provider
+ * request replays as a receive_agent_message result and the transcript shows as the sender's card.
+ */
+function agentMessagePayloadRow(prepared: {
+  payloadMessageId: string;
+  envelope: string;
+  muxMetadata: MuxMessageMetadata;
+}): MuxMessage {
+  return createMuxMessage(prepared.payloadMessageId, "assistant", prepared.envelope, {
+    timestamp: Date.now(),
+    synthetic: true,
+    uiVisible: true,
+    muxMetadata: prepared.muxMetadata,
+  });
+}
+
+type WorkspaceTurnTriggerCorrelation = Extract<MuxMessageMetadata, { type: "workspace-turn-task" }>;
+
+/**
+ * An agent message trigger's metadata: its attribution, carried on the target's workspace-turn
+ * correlation when it runs one, so the trigger continues that turn and the transcript folds the
+ * trigger into its payload card. A send that is no agent message keeps the correlation alone.
+ */
+function agentMessageTriggerMuxMetadata(
+  workspaceTurn: WorkspaceTurnTriggerCorrelation | undefined,
+  trigger: AgentPeerMessageMeta
+): MuxMessageMetadata;
+function agentMessageTriggerMuxMetadata(
+  workspaceTurn: WorkspaceTurnTriggerCorrelation | undefined,
+  trigger: AgentPeerMessageMeta | undefined
+): MuxMessageMetadata | undefined;
+function agentMessageTriggerMuxMetadata(
+  workspaceTurn: WorkspaceTurnTriggerCorrelation | undefined,
+  trigger: AgentPeerMessageMeta | undefined
+): MuxMessageMetadata | undefined {
+  if (trigger == null) return workspaceTurn;
+  return workspaceTurn != null
+    ? { ...workspaceTurn, agentPeerMessageTrigger: trigger }
+    : { type: "agent-peer-message", ...trigger };
 }
 
 function formatStructuredOutputValidationMessage(params: {
@@ -2423,9 +2466,10 @@ export type SendParentAgentMessageError =
   | { code: "send_failed"; message: string };
 
 /**
- * Ancestry, not ownership: only descendants receive trusted parent→child guidance.
- * Siblings/cousins, ancestors and unrelated workspaces receive untrusted envelopes.
- * Workspace-turn ownership is a separate graph and grants no message authority.
+ * The target's place relative to the sender. Every relation gets the same untrusted agent
+ * envelope; the relation decides only lifecycle (a sender may reawaken its own sub-agent) and
+ * consent (unrelated and @tag links). Workspace-turn ownership is a separate graph and grants no
+ * message authority.
  */
 export type AgentTreeTargetRelation =
   | "target_descendant"
@@ -2439,8 +2483,15 @@ export type AgentTreeTargetRelation =
 export type SendAgentTreeMessageError = SendAgentTaskMessageError | AgentPeerMessageAdmissionError;
 
 interface TrustedDescendantMessageOptions {
+  /** Transcript label rendered before the message; absent sends the message as is. */
   messageLabel?: string;
   preTurnMessages?: MuxMessage[];
+  /**
+   * Set on an agent message (task_send_message): the sender's own text, which its payload row
+   * carries, and the attribution its trigger carries so the transcript folds the two into one
+   * card. A durable reservation keeps the text and sender so a restart rebuilds the envelope.
+   */
+  agentMessage?: { text: string; trigger: AgentPeerMessageMeta };
   /** Internal (F54): set only by scheduleDeferredDescendantMessage's redelivery. */
   redelivery?: DeferredDescendantRedelivery;
 }
@@ -2527,7 +2578,6 @@ export type TreeMessageSpec =
       targetId: string;
       message: string;
       queueDispatchMode: TaskMessageQueueDispatchMode;
-      options?: TrustedDescendantMessageOptions;
     }
   | {
       relation: "peer";
@@ -6860,15 +6910,21 @@ export class TaskService implements AgentTaskIntegration {
         sendResult = Err({ type: "unknown", raw: SEND_ADMISSION_STALE_MESSAGE });
         break;
       }
+      const replay = this.pendingGuidanceReplay(guidance);
       sendResult = await this.workspaceService.sendMessage(
         taskId,
-        `Updated guidance from parent:\n\n${guidance.message}`,
-        { ...sendOptions, queueDispatchMode: guidance.queueDispatchMode },
+        replay.text,
+        {
+          ...sendOptions,
+          queueDispatchMode: guidance.queueDispatchMode,
+          ...(replay.muxMetadata != null ? { muxMetadata: replay.muxMetadata } : {}),
+        },
         {
           ...this.taskGuidanceSendOptions(taskId, guidance.id, task.taskStatus ?? "running"),
           restoreQueued: queueOnly,
           turnAdmission: token,
           admissionStale: () => token.admissionStale(),
+          ...(replay.preTurnMessages != null ? { preTurnMessages: replay.preTurnMessages } : {}),
         }
       );
       if (!sendResult.success) break;
@@ -6882,6 +6938,30 @@ export class TaskService implements AgentTaskIntegration {
       return;
     }
     tally.resumedRunningCount += 1;
+  }
+
+  /**
+   * What a restart sends for a pending guidance record: an agent message's envelope rebuilt from
+   * its text and sender, or, for a record without a sender (written by an earlier build, or a
+   * family message), the labeled text the earlier build replayed.
+   */
+  private pendingGuidanceReplay(
+    guidance: NonNullable<AgentTaskWorkspaceEntry["taskPendingGuidance"]>[number]
+  ): { text: string; muxMetadata?: MuxMessageMetadata; preTurnMessages?: MuxMessage[] } {
+    if (guidance.fromWorkspaceId == null) {
+      return { text: `Updated guidance from parent:\n\n${guidance.message}` };
+    }
+    const prepared = this.prepareAgentMessageEnvelope({
+      senderWorkspaceId: guidance.fromWorkspaceId,
+      senderEntry: findWorkspaceEntry(this.config.loadConfigOrDefault(), guidance.fromWorkspaceId),
+      relation: "target_descendant",
+      message: guidance.message,
+    });
+    return {
+      text: prepared.trigger,
+      muxMetadata: agentMessageTriggerMuxMetadata(undefined, prepared.peerTriggerMeta),
+      preTurnMessages: [agentMessagePayloadRow(prepared)],
+    };
   }
 
   /** Sends the restart nudge of a running task's re-drive. */
@@ -11207,21 +11287,13 @@ export class TaskService implements AgentTaskIntegration {
     });
   }
 
+  /** task_send_message to the sender's own sub-agent, without the relation lookup. */
   async sendMessageToDescendantAgentTask(
     ancestorWorkspaceId: string,
     taskId: string,
     message: string,
-    queueDispatchMode: TaskMessageQueueDispatchMode,
-    options?: {
-      /** Transcript label prefixed to the delivered message. */
-      messageLabel?: string;
-      /**
-       * Synthetic assistant rows delivered atomically with the message through queued prompt
-       * updates, reactivation, or live turn admission.
-       */
-      preTurnMessages?: MuxMessage[];
-    }
-  ): Promise<Result<SendAgentTaskMessageResult, SendAgentTaskMessageError>> {
+    queueDispatchMode: TaskMessageQueueDispatchMode
+  ): Promise<Result<SendAgentTaskMessageResult, SendAgentTreeMessageError>> {
     assert(
       ancestorWorkspaceId.length > 0,
       "sendMessageToDescendantAgentTask: ancestorWorkspaceId must be non-empty"
@@ -11233,7 +11305,6 @@ export class TaskService implements AgentTaskIntegration {
       targetId: taskId,
       message,
       queueDispatchMode,
-      options,
     });
   }
 
@@ -11830,10 +11901,12 @@ export class TaskService implements AgentTaskIntegration {
       options,
       stopFence,
     };
-    const messageLabel = options?.messageLabel ?? "Updated guidance from parent";
-    // Keep the labeled message explicit in the child transcript so it cannot be confused
-    // with the original brief, whoever the sender is.
-    const labeledMessage = renderLabeledTaskMessage(messageLabel, trimmedMessage);
+    // An agent message is its fixed trigger sentence, which names its payload row; a family
+    // message keeps its label so it cannot be confused with the original brief.
+    const labeledMessage =
+      options?.messageLabel != null
+        ? renderLabeledTaskMessage(options.messageLabel, trimmedMessage)
+        : trimmedMessage;
 
     const queuedUpdateResult = await this.updateQueuedTaskPrompt(deferral, labeledMessage);
     if (!queuedUpdateResult.success) {
@@ -12128,7 +12201,7 @@ export class TaskService implements AgentTaskIntegration {
     entry: { projectPath: string; workspace: WorkspaceConfigEntry },
     previousStatus: AgentTaskStatus
   ): Promise<Result<SendAgentTaskMessageResult, SendAgentTaskMessageError>> {
-    const { taskId, trimmedMessage, queueDispatchMode, options } = deferral;
+    const { taskId, queueDispatchMode, options } = deferral;
     // An active target whose checkout is missing could never run the delivered turn (#4824):
     // refuse before the durable guidance or any payload row is written, instead of failing
     // later with runtime_not_ready. Inactive targets are probed by reactivateInactiveAgentTask
@@ -12147,10 +12220,14 @@ export class TaskService implements AgentTaskIntegration {
       (workspace) => {
         (workspace.taskPendingGuidance ??= []).push({
           id: guidanceId,
-          // Startup-recovery replay presents reservations as parent guidance, so
-          // non-default labels (sibling messages) must keep their attribution in
-          // the durable record.
-          message: options?.messageLabel != null ? labeledMessage : trimmedMessage,
+          // Startup recovery rebuilds an agent message's envelope from its text and sender.
+          // A record without a sender replays as the labeled text it stores.
+          ...(options?.agentMessage != null
+            ? {
+                message: options.agentMessage.text,
+                fromWorkspaceId: options.agentMessage.trigger.fromWorkspaceId,
+              }
+            : { message: labeledMessage }),
           queueDispatchMode,
         });
         if (workspace.taskStatus == null || previousStatus === "awaiting_report") {
@@ -12181,31 +12258,35 @@ export class TaskService implements AgentTaskIntegration {
     guidanceId: string,
     previousStatus: AgentTaskStatus
   ): Promise<Result<SendAgentTaskMessageResult, SendAgentTaskMessageError>> {
-    const { taskId, queueDispatchMode, sender, options } = deferral;
+    const { taskId, queueDispatchMode, options } = deferral;
     const activeAgentId = resolveTaskAgentIdForResume(entry.workspace);
     const activeAiSettings = this.resolveWorkspaceAISettings(entry.workspace, activeAgentId);
     // Parent guidance continues the delegated execution, rather than superseding it and
     // stranding its report. Use the normal continuation guards for earlier manual input.
     const workspaceTurnMuxMetadata =
       await this.getWorkspaceTurnManager().getActiveWorkspaceTurnMuxMetadataForWorkspace(taskId);
+    const muxMetadata = agentMessageTriggerMuxMetadata(
+      workspaceTurnMuxMetadata,
+      options?.agentMessage?.trigger
+    );
     const guidance = this.taskGuidanceSendOptions(taskId, guidanceId, previousStatus);
     let accepted = false;
     // Admission classification: guidance into a live child continues its attempt (no rotation).
     const sendResult = await this.workspaceService.sendMessage(
       taskId,
-      // Synthetic metadata avoids treating parent/sibling orchestration as a direct human
-      // intervention in child-only features such as goals and interactive questions.
+      // Synthetic metadata avoids treating agent messages as a direct human intervention in
+      // child-only features such as goals and interactive questions.
       labeledMessage,
       {
         ...buildActiveTaskAiSendOptions(entry.workspace, activeAgentId, activeAiSettings),
         queueDispatchMode,
-        ...(workspaceTurnMuxMetadata != null ? { muxMetadata: workspaceTurnMuxMetadata } : {}),
+        ...(muxMetadata != null ? { muxMetadata } : {}),
       },
       {
         ...guidance,
         workspaceTurnContinuation: workspaceTurnMuxMetadata != null,
-        // Sibling messages are agent messages; parent guidance is not (#4804).
-        ...(sender === "sibling" ? { honorRecipientHold: true } : {}),
+        // Every sender's message is an agent message, the creator's included (#4804).
+        honorRecipientHold: true,
         onCanceled: (reason) =>
           this.settleGuidanceSendFailure(
             taskId,
@@ -12458,11 +12539,11 @@ export class TaskService implements AgentTaskIntegration {
   }
 
   /**
-   * Routes a task_send_message send by ancestry, without widening lifecycle ownership.
-   * Descendant targets take the unchanged trusted guidance path (framing, reactivation, durable
-   * pending guidance); siblings/cousins, ancestors and unrelated workspaces receive an
-   * untrusted <mux_agent_message> envelope. The relation is computed server-side so a sender can
-   * never claim parent authority it does not have.
+   * Routes a task_send_message send by ancestry, without widening lifecycle ownership. Every
+   * target receives the same untrusted agent envelope. A send to the sender's own sub-agent takes
+   * the creator's lifecycle path (queued brief, reawakening, durable pending delivery); every
+   * other send takes the peer admission path (consent, @tag links, isolation refusals). The
+   * relation is computed server-side so a sender can never claim lifecycle control it lacks.
    */
   async sendAgentTreeMessage(
     senderWorkspaceId: string,
@@ -12704,6 +12785,52 @@ export class TaskService implements AgentTaskIntegration {
   }
 
   /**
+   * An agent message to the sender's own sub-agent: the envelope, size cap and throttles every
+   * agent message gets, delivered through the creator's lifecycle path, which amends a queued
+   * sub-agent's brief, reawakens an inactive one, or holds a running one's report until the
+   * message is delivered. It runs under the target's delivery lock, as every agent message to
+   * that target does, so concurrent sends see each other's rate slot and duplicate entry.
+   */
+  private sendAgentMessageToDescendant(
+    spec: Extract<TreeMessageSpec, { relation: "descendant" }>,
+    message: string
+  ): Promise<Result<SendAgentTaskMessageResult, SendAgentTreeMessageError>> {
+    const { senderWorkspaceId, targetId } = spec;
+    return this.agentPeerMessageBroker.withDeliveryLock(targetId, async () => {
+      const throttle = this.agentPeerMessageBroker.checkPeerAdmission(
+        senderWorkspaceId,
+        targetId,
+        message
+      );
+      if (throttle != null) return Err(throttle);
+      // Charged before dispatch, as for peer sends: a delivery can persist its rows and still
+      // report failure, and charging only successes would let a loop retry at full speed.
+      this.agentPeerMessageBroker.recordPeerAttempt(senderWorkspaceId, targetId);
+      const prepared = this.prepareAgentMessageEnvelope({
+        senderWorkspaceId,
+        senderEntry: findWorkspaceEntry(this.config.loadConfigOrDefault(), senderWorkspaceId),
+        relation: "target_descendant",
+        message,
+      });
+      const result = await this.dispatchTrustedDescendantMessage(
+        senderWorkspaceId,
+        targetId,
+        prepared.trigger,
+        this.resolveRecipientDispatchMode(targetId, spec.queueDispatchMode),
+        "ancestor",
+        {
+          preTurnMessages: [agentMessagePayloadRow(prepared)],
+          agentMessage: { text: message, trigger: prepared.peerTriggerMeta },
+        }
+      );
+      if (result.success) {
+        this.agentPeerMessageBroker.recordPeerDelivery(senderWorkspaceId, targetId, message);
+      }
+      return result;
+    });
+  }
+
+  /**
    * task_send_message's per-target admission lock. task_message_parent/sibling share its peer
    * throttles, so both routes must also hold one lock from admission through dispatch: with
    * separate locks a family
@@ -12727,7 +12854,7 @@ export class TaskService implements AgentTaskIntegration {
 
   private sendTreeMessage(
     spec: Extract<TreeMessageSpec, { relation: "descendant" }>
-  ): Promise<Result<SendAgentTaskMessageResult, SendAgentTaskMessageError>>;
+  ): Promise<Result<SendAgentTaskMessageResult, SendAgentTreeMessageError>>;
   private sendTreeMessage(
     spec: Extract<TreeMessageSpec, { relation: "peer" }>
   ): Promise<
@@ -12749,19 +12876,8 @@ export class TaskService implements AgentTaskIntegration {
     const assertionName = treeMessageAssertionName(spec);
     assert(message.length > 0, `${assertionName}: message must be non-empty`);
 
-    if (spec.relation === "descendant") {
-      return this.dispatchTrustedDescendantMessage(
-        spec.senderWorkspaceId,
-        spec.targetId,
-        message,
-        spec.queueDispatchMode,
-        "ancestor",
-        spec.options
-      );
-    }
-
     if (message.length > TASK_FAMILY_MESSAGE_MAX_CHARS) {
-      return spec.relation === "peer"
+      return spec.relation === "peer" || spec.relation === "descendant"
         ? Err({
             code: "refused" as const,
             reason: `Message exceeds the ${TASK_FAMILY_MESSAGE_MAX_CHARS}-character peer-message limit; send a shorter summary.`,
@@ -12770,6 +12886,10 @@ export class TaskService implements AgentTaskIntegration {
             code: "send_failed" as const,
             message: `Message exceeds the ${TASK_FAMILY_MESSAGE_MAX_CHARS}-character family-message limit; send a summary instead.`,
           });
+    }
+
+    if (spec.relation === "descendant") {
+      return this.sendAgentMessageToDescendant(spec, message);
     }
 
     if (spec.relation === "parent-family" || spec.relation === "sibling-family") {
@@ -13159,10 +13279,20 @@ export class TaskService implements AgentTaskIntegration {
 
   /** Builds the peer envelope, its payload row metadata and the trigger's attribution. */
   private preparePeerSendEnvelope(admission: PeerSendAdmission): PeerSendEnvelope {
-    const { senderWorkspaceId, senderEntry, relation, message } = admission;
+    return this.prepareAgentMessageEnvelope(admission);
+  }
+
+  /** An agent message's envelope, payload metadata and fixed trigger, for any relation. */
+  private prepareAgentMessageEnvelope(params: {
+    senderWorkspaceId: string;
+    senderEntry: { workspace: Pick<WorkspaceConfigEntry, "title" | "name"> } | null | undefined;
+    relation: AgentMessageRouteRelation;
+    message: string;
+  }): PeerSendEnvelope {
+    const { senderWorkspaceId, senderEntry, relation, message } = params;
     const rawSenderTitle =
-      coerceNonEmptyString(senderEntry.workspace.title) ??
-      coerceNonEmptyString(senderEntry.workspace.name);
+      coerceNonEmptyString(senderEntry?.workspace.title) ??
+      coerceNonEmptyString(senderEntry?.workspace.name);
     const {
       envelope,
       fromTitle: senderTitle,
@@ -13238,10 +13368,10 @@ export class TaskService implements AgentTaskIntegration {
     // Keep the explicit trigger marker alongside the correlation: displayedMessageBuilder
     // renders machine notifications from metadata, so a bare workspace-turn replacement would
     // present the backend trigger as a human prompt (and re-enter prompt navigation).
-    const triggerMuxMetadata: MuxMessageMetadata =
-      workspaceTurnMuxMetadata != null
-        ? { ...workspaceTurnMuxMetadata, agentPeerMessageTrigger: prepared.peerTriggerMeta }
-        : { type: "agent-peer-message", ...prepared.peerTriggerMeta };
+    const triggerMuxMetadata = agentMessageTriggerMuxMetadata(
+      workspaceTurnMuxMetadata,
+      prepared.peerTriggerMeta
+    );
     return this.resolvePeerSendOptions(admission, attempt, {
       ...prepared,
       workspaceTurnMuxMetadata,
@@ -13350,12 +13480,7 @@ export class TaskService implements AgentTaskIntegration {
     // The envelope rides as an assistant-role pre-turn row (never a user turn), persisted
     // atomically with the trigger through the target's own turn admission — a direct history
     // append could land inside another turn's PREPARING window.
-    const payloadRow = createMuxMessage(turn.payloadMessageId, "assistant", turn.envelope, {
-      timestamp: Date.now(),
-      synthetic: true,
-      uiVisible: true,
-      muxMetadata: turn.muxMetadata,
-    });
+    const payloadRow = agentMessagePayloadRow(turn);
     const refusedBeforeDispatch =
       this.refuseStalePeerSendBeforeDispatch(admission, attempt) ??
       this.queuePeerSendBehindParked(admission, attempt);

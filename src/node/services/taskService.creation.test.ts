@@ -2348,12 +2348,7 @@ describe("TaskService", () => {
         parentId,
         childTaskId,
         "Follow up",
-        "tool-end",
-        {
-          preTurnMessages: [
-            createMuxMessage("pre-turn-row", "assistant", "Family note", { timestamp: Date.now() }),
-          ],
-        }
+        "tool-end"
       );
 
       expect(result.success).toBe(false);

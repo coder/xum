@@ -10,7 +10,7 @@
 import * as path from "node:path";
 import { afterEach, beforeEach, describe, expect, mock, spyOn, test } from "bun:test";
 import { MINTED_SEND_ID_PREFIX } from "@/common/orpc/schemas/stream";
-import { createMuxMessage } from "@/common/types/message";
+import { createMuxMessage, type MuxMessage } from "@/common/types/message";
 import { Err, Ok, type Result } from "@/common/types/result";
 import {
   pendingRemovalAdmissionMessage,
@@ -375,8 +375,15 @@ describe("TaskService.reactivateInactiveAgentTask", () => {
       unarchive,
       row: () => findWorkspaceInConfig(config, CHILD),
       firstRead: () => firstRead,
-      send: (options?: Parameters<TaskService["sendMessageToDescendantAgentTask"]>[4]) =>
-        taskService.sendMessageToDescendantAgentTask(PARENT, CHILD, MESSAGE, "turn-end", options),
+      // The lifecycle path itself, with the pre-turn rows its callers pass.
+      send: (options?: { preTurnMessages?: MuxMessage[] }) =>
+        (
+          taskService as unknown as {
+            dispatchTrustedDescendantMessage(
+              ...args: [string, string, string, "turn-end", "ancestor", typeof options]
+            ): ReturnType<TaskService["sendMessageToDescendantAgentTask"]>;
+          }
+        ).dispatchTrustedDescendantMessage(PARENT, CHILD, MESSAGE, "turn-end", "ancestor", options),
       wakeSend,
       wake: () =>
         taskService.reactivateInactiveAgentTaskFromBashMonitorWake(CHILD, MESSAGE, wakeSend),

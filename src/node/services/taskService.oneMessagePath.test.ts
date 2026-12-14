@@ -3,9 +3,7 @@ import { describe, test, expect, mock, beforeEach, afterEach } from "bun:test";
 import { Ok, type Result } from "@/common/types/result";
 import { getAuthenticAgentPeerPayload } from "@/common/utils/agentMessageEnvelope";
 import type { MuxMessage } from "@/common/types/message";
-import {
-  PEER_MESSAGE_RATE_LIMIT_MAX,
-} from "@/constants/agentMessaging";
+import { PEER_MESSAGE_RATE_LIMIT_MAX } from "@/constants/agentMessaging";
 import { TASK_FAMILY_MESSAGE_MAX_CHARS } from "@/constants/taskMessages";
 import {
   createTestConfig,

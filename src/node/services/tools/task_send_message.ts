@@ -270,8 +270,8 @@ export const createTaskSendMessageTool: ToolFactory = (config: ToolConfiguration
     execute: async (args: BashOnlyTaskSendMessageToolArgs, options): Promise<unknown> => {
       const workspaceId = requireWorkspaceId(config, "task_send_message");
       const taskService = requireTaskService(config, "task_send_message");
-      // The default dispatch mode depends on the target's relation (ancestors default to
-      // turn-end), which only the service can compute — pass the raw arg through.
+      // The recipient's hold-until-turn-end setting can override the requested mode, which only
+      // the service reads; pass the raw arg through.
       const send = () =>
         taskService.sendAgentTreeMessage(
           workspaceId,

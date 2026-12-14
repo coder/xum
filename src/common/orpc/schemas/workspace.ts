@@ -322,12 +322,14 @@ export const WorkspaceMetadataSchema = z.object({
         id: z.string().min(1),
         message: z.string().min(1),
         queueDispatchMode: z.enum(["tool-end", "turn-end"]),
+        /** The sender of an agent message; a restart rebuilds its envelope from it. */
+        fromWorkspaceId: z.string().min(1).optional(),
       })
     )
     .optional()
     .meta({
       description:
-        "Parent guidance queued for replacement task turns but not yet accepted into chat history.",
+        "Agent messages from a sub-agent's creator queued for replacement task turns but not yet accepted into chat history.",
     }),
   taskLaunchError: z.string().optional().meta({
     description: "Startup failure recorded before an agent task could begin streaming.",

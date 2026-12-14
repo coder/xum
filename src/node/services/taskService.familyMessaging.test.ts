@@ -1241,6 +1241,12 @@ describe("TaskService", () => {
         code: "refused",
         message: "peer-message limit",
       },
+      // The creator's message to its own sub-agent has every agent message's cap.
+      {
+        send: () => taskService.sendAgentTreeMessage(parentWorkspaceId, childB, oversized),
+        code: "refused",
+        message: "peer-message limit",
+      },
       {
         send: () => taskService.sendMessageToParentFromAgentTask(childA, oversized, "tool-end"),
         code: "send_failed",
@@ -1269,10 +1275,6 @@ describe("TaskService", () => {
     }
     expect(sendMessage).not.toHaveBeenCalled();
 
-    expect(
-      (await taskService.sendAgentTreeMessage(parentWorkspaceId, childB, oversized, "tool-end"))
-        .success
-    ).toBe(true);
     expect(
       (
         await taskService.sendMessageToParentFromAgentTask(
