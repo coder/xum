@@ -104,6 +104,8 @@ export const TASK_GUIDANCE_METADATA_RESERVED_MESSAGE =
 export function inheritOpenWorkspaceTurnMetadata(
   messages: readonly MuxMessage[]
 ): Extract<MuxMessageMetadata, { type: "workspace-turn-task" }> | undefined {
+  // Set while walking past a guidance trigger's own pre-turn payload rows (see below).
+  let inGuidancePayload = false;
   for (let i = messages.length - 1; i >= 0; i--) {
     const message = messages[i];
     // Model-hidden records (plan-review snapshot/resolve/reopen, workflow display rows) are
@@ -111,6 +113,17 @@ export function inheritOpenWorkspaceTurnMetadata(
     if (isModelHiddenMessage(message)) continue;
     const muxMetadata = message.metadata?.muxMetadata;
     if (message.role === "assistant") {
+      // A sibling's guidance dispatches with its child-controlled payload as synthetic
+      // assistant rows persisted right before its trigger (TaskService.dispatchFamilyMessage,
+      // preTurnMessages). They belong to that trigger, so they are part of its continuation; a
+      // payload no guidance trigger directly follows is not.
+      if (
+        inGuidancePayload &&
+        muxMetadata?.type === "family-message" &&
+        message.metadata?.synthetic === true
+      ) {
+        continue;
+      }
       if (
         muxMetadata?.type === "workspace-turn-task" &&
         message.metadata?.partial !== true &&
@@ -138,6 +151,7 @@ export function inheritOpenWorkspaceTurnMetadata(
         inheritsOpenWorkspaceTurn(muxMetadata) &&
         (muxMetadata?.type !== "task-guidance" || message.metadata?.synthetic === true)
       ) {
+        inGuidancePayload = muxMetadata?.type === "task-guidance";
         continue;
       }
       return undefined;

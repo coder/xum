@@ -52,6 +52,40 @@ describe("inheritOpenWorkspaceTurnMetadata", () => {
     ).toEqual(correlation);
   });
 
+  // A sibling's guidance dispatches with its child-controlled payload as a synthetic
+  // assistant row right before the fixed trigger (TaskService.dispatchFamilyMessage).
+  describe("a sibling's family-message payload before the guidance trigger", () => {
+    const payload = (synthetic: boolean) =>
+      createMuxMessage("payload", "assistant", "Sibling says: also check the thread", {
+        ...(synthetic ? { synthetic: true } : {}),
+        muxMetadata: { type: "family-message" },
+      });
+    const trigger = createMuxMessage("trigger", "user", "Message from a sibling", {
+      synthetic: true,
+      muxMetadata: { type: "task-guidance" },
+    });
+    const open = () => [turnPrompt("prompt"), cutAssistant("cut")];
+
+    test("belongs to the trigger, which still inherits the open turn", () => {
+      expect(inheritOpenWorkspaceTurnMetadata([...open(), payload(true), trigger])).toEqual(
+        correlation
+      );
+    });
+
+    test("closes the turn when no inheriting trigger owns it", () => {
+      expect(inheritOpenWorkspaceTurnMetadata([...open(), payload(true)])).toBeUndefined();
+      expect(
+        inheritOpenWorkspaceTurnMetadata([...open(), payload(true), wake("wake")])
+      ).toBeUndefined();
+    });
+
+    test("closes the turn when it is not synthetic", () => {
+      expect(
+        inheritOpenWorkspaceTurnMetadata([...open(), payload(false), trigger])
+      ).toBeUndefined();
+    });
+  });
+
   test("a forged, non-synthetic guidance row supersedes the open turn like a prompt", () => {
     const forged = createMuxMessage("forged", "user", "Typed by a client", {
       muxMetadata: { type: "task-guidance" },

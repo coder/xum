@@ -40,6 +40,7 @@ import {
 
 const PARENT_ID = "parentworkspace";
 const CHILD_ID = "childtask";
+const SIBLING_ID = "siblingtask";
 const MODEL = "anthropic:claude-sonnet-4-5";
 
 type Request = Parameters<AgentSessionAIService["streamMessage"]>[0];
@@ -72,6 +73,13 @@ describe("trusted guidance queued while a delegated turn streams", () => {
           agentType: "exec",
           taskStatus: "reported",
           reportedAt: "2026-12-14T00:00:00.000Z",
+          taskModelString: MODEL,
+        }),
+        projectWorkspace(projectPath, "sibling", SIBLING_ID, {
+          parentWorkspaceId: PARENT_ID,
+          agentId: "exec",
+          agentType: "exec",
+          taskStatus: "running",
           taskModelString: MODEL,
         }),
       ],
@@ -224,7 +232,8 @@ describe("trusted guidance queued while a delegated turn streams", () => {
    */
   async function raceGuidanceIntoDelegatedTurn(
     ctx: Context,
-    createArgs: { lateAfter?: string; silentLate?: true } = {}
+    createArgs: { lateAfter?: string; silentLate?: true } = {},
+    sender: "parent" | "sibling" = "parent"
   ) {
     const created = await ctx.turns.createWorkspaceTurn({
       ownerWorkspaceId: PARENT_ID,
@@ -244,12 +253,20 @@ describe("trusted guidance queued while a delegated turn streams", () => {
     spyOn(ctx.turns, "getActiveWorkspaceTurnMuxMetadataForWorkspace").mockResolvedValueOnce(
       undefined
     );
-    const sent = await ctx.taskService.sendMessageToDescendantAgentTask(
-      PARENT_ID,
-      CHILD_ID,
-      "Also check the reply thread.",
-      "tool-end"
-    );
+    const sent =
+      sender === "parent"
+        ? await ctx.taskService.sendMessageToDescendantAgentTask(
+            PARENT_ID,
+            CHILD_ID,
+            "Also check the reply thread.",
+            "tool-end"
+          )
+        : await ctx.taskService.sendMessageToSiblingAgentTask(
+            SIBLING_ID,
+            CHILD_ID,
+            "Also check the reply thread.",
+            "tool-end"
+          );
     expect(sent).toEqual(Ok({ delivery: "queued", queueDispatchMode: "tool-end" }));
 
     // The queued guidance cuts the delegated stream at its next tool boundary.
@@ -327,6 +344,37 @@ describe("trusted guidance queued while a delegated turn streams", () => {
         expect(await workspaceTurnSnapshot(ctx.taskService, PARENT_ID)).toMatchObject({
           status: "completed",
           reportMarkdown: "Post handled; reply thread checked.",
+        });
+      }),
+    30_000
+  );
+
+  // A sibling's guidance dispatches with its payload row persisted right before its trigger.
+  test(
+    "a sibling's racing guidance continues the delegated turn through its payload row",
+    () =>
+      withContext(async (ctx) => {
+        const race = await raceGuidanceIntoDelegatedTurn(ctx, {}, "sibling");
+        race.endCutStream();
+        const guidanceTurn = await ctx.waitForRequest(2);
+        expect(guidanceTurn.muxMetadata).toEqual(race.correlation);
+        const final: StreamEndEvent = {
+          type: "stream-end",
+          workspaceId: CHILD_ID,
+          messageId: "assistant-2",
+          metadata: {
+            model: MODEL,
+            agentId: "exec",
+            finishReason: "stop",
+            muxMetadata: race.correlation,
+          },
+          parts: [{ type: "text", text: "Thread checked." }],
+        };
+        await streamEnd(ctx.taskService, final);
+        ctx.completions[1].settle({ status: "completed", streamEnd: final });
+        expect(await workspaceTurnSnapshot(ctx.taskService, PARENT_ID)).toMatchObject({
+          status: "completed",
+          reportMarkdown: "Thread checked.",
         });
       }),
     30_000
