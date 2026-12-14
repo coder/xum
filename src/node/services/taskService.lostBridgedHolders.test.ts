@@ -9,6 +9,7 @@ import { createMuxMessage } from "@/common/types/message";
 import { Err, Ok, type Result } from "@/common/types/result";
 import type { SendMessageError } from "@/common/types/errors";
 import type { Workspace } from "@/common/types/project";
+import type { ToolPolicy } from "@/common/utils/tools/toolPolicy";
 import type { HistoryService } from "@/node/services/historyService";
 import {
   createTaskServiceHarness,
@@ -112,6 +113,11 @@ async function restartOver(
      */
     busyUntilIdle?: string;
     onIdleWait?: (historyService: HistoryService) => Promise<void>;
+    /**
+     * The user's turn in this workspace starts and settles while the first notice to it is on
+     * its way, after its restrictions were read, and it disables this policy.
+     */
+    turnDuringFirstNotice?: { to: string; toolPolicy: ToolPolicy };
   } = {}
 ) {
   const config = await createTestConfig(rootDir);
@@ -137,10 +143,33 @@ async function restartOver(
   let refuse = options.refuseFirstSendTo;
   const promptsAtSends: Array<{ to: string; prompt: string | undefined }> = [];
   let busy = options.busyUntilIdle;
+  let turnDuringFirstNotice = options.turnDuringFirstNotice;
+  const settledListeners: Array<(workspaceId: string, turnGeneration: symbol) => void> = [];
+  const late: { historyService?: HistoryService } = {};
+  const turnDuringNotice = async (turn: { to: string; toolPolicy: ToolPolicy }) => {
+    assert(late.historyService != null);
+    await late.historyService.appendToHistory(
+      turn.to,
+      createMuxMessage("manual-during-notice", "user", "stop using bash", {
+        timestamp: 3_000,
+        toolPolicy: turn.toolPolicy,
+      })
+    );
+    for (const listener of settledListeners) listener(turn.to, Symbol("manual turn"));
+  };
   const sendMessage = mock(async (...args: SendArgs): Promise<Result<void, SendMessageError>> => {
     if (options.watchPromptOf != null) {
       const prompt = findWorkspaceInConfig(config, options.watchPromptOf)?.taskPrompt;
       promptsAtSends.push({ to: args[0], prompt });
+    }
+    const turn = turnDuringFirstNotice;
+    if (turn != null && args[0] === turn.to) {
+      turnDuringFirstNotice = undefined;
+      await turnDuringNotice(turn);
+      // The session's admission gates refuse a send whose probe went stale.
+      if (args[3]?.admissionStale?.() === true) {
+        return Err({ type: "unknown", raw: "The send's admission went stale." });
+      }
     }
     if (args[0] === busy && args[3]?.requireIdle === true) {
       // WorkspaceService's refusal of an idle-only send to a busy workspace.
@@ -158,11 +187,21 @@ async function restartOver(
     await idle.wait();
     busy = undefined;
   });
+  const onWorkspaceTurnSettled = mock(
+    (listener: (workspaceId: string, turnGeneration: symbol) => void) => {
+      settledListeners.push(listener);
+      return () => {
+        settledListeners.splice(settledListeners.indexOf(listener), 1);
+      };
+    }
+  );
   const { workspaceService } = createWorkspaceServiceMocks({
     sendMessage,
     waitForIdleAndNoQueuedMessages,
+    onWorkspaceTurnSettled,
   });
   const { historyService, taskService } = createTaskServiceHarness(config, { workspaceService });
+  late.historyService = historyService;
   const onIdleWait = options.onIdleWait;
   if (onIdleWait != null) idle.wait = () => onIdleWait(historyService);
   for (const [index, call] of cut.entries()) {
@@ -403,6 +442,25 @@ describe("the next start after a restart cut a bash-only child's holder", () => 
     const delivered = sendsTo(PARENT).at(-1);
     expect(delivered?.[1]).toContain(`--task_id ${CHILD} --wait`);
     expect(delivered?.[2]).toMatchObject({ toolPolicy: policy });
+    expect((await callOf(PARENT))?.result?.ok).toBe(false);
+  });
+
+  // The restrictions are read before the wake's own awaits; a user turn that starts and settles
+  // in them is gone by the idle check, and only the probe tells the send it read old grants.
+  test("a parent's turn that settles while the notice is on its way makes it read the restrictions again", async () => {
+    const policy = [{ regex_match: "^bash$", action: "disable" as const }];
+    const { taskService, sendsTo, callOf } = await restartOver(
+      [child(CHILD, PARENT, { taskStatus: "interrupted" })],
+      [{ holder: PARENT, taskId: CHILD }],
+      { turnDuringFirstNotice: { to: PARENT, toolPolicy: policy } }
+    );
+
+    await taskService.recoverInterruptedTasks();
+    await flushTerminalAttentionDrains(taskService);
+
+    const notices = sendsTo(PARENT);
+    expect(notices).toHaveLength(2);
+    expect(notices[1]?.[2]).toMatchObject({ toolPolicy: policy });
     expect((await callOf(PARENT))?.result?.ok).toBe(false);
   });
 

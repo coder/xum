@@ -7517,7 +7517,8 @@ export class TaskService implements AgentTaskIntegration {
   /**
    * Sends the notice idle-only: a notice queued behind a manual turn would run after it with the
    * restrictions read before it. "busy" when the workspace had a turn, a queued message or a
-   * send in preflight.
+   * send in preflight, or when a turn settled after the restrictions were read: that turn may
+   * have changed them, so the send is stale and the notice tries again once idle.
    */
   private async sendLostHolderNotice(
     workspaceId: string,
@@ -7525,9 +7526,15 @@ export class TaskService implements AgentTaskIntegration {
   ): Promise<LostHolderNoticeOutcome> {
     const parentEntry = findWorkspaceEntry(this.config.loadConfigOrDefault(), workspaceId);
     if (parentEntry == null) return "sent";
+    let turnSettled = false;
+    const unsubscribe = this.workspaceService.onWorkspaceTurnSettled((settledWorkspaceId) => {
+      if (settledWorkspaceId === workspaceId) turnSettled = true;
+    });
     // Security: the notice starts a fresh turn, which keeps the conversation's caller
-    // restrictions as every terminal wake does. Unreadable history throws: no wake (fail
-    // closed), so the calls stay open and the next start tries again.
+    // restrictions as every terminal wake does, and they are bound to the turns seen so far:
+    // the session's admission gates refuse the send once another turn settled. Unreadable
+    // history throws: no wake (fail closed), so the calls stay open and the next start tries
+    // again.
     const sent = await this.resolveTerminalWakeCallerSendRestrictions(workspaceId)
       .then((sendRestrictions) =>
         this.wakeParentWorkspaceWithSyntheticMessage({
@@ -7537,16 +7544,15 @@ export class TaskService implements AgentTaskIntegration {
           jobTaskIds: [],
           sendRestrictions,
           requireIdle: true,
+          admissionStale: () => turnSettled,
           // A refused notice must not fail the workspace's own delegated turn.
           settleContinuationOnSendRefusal: false,
         })
       )
-      .catch((error: unknown) => Err(getErrorMessage(error)));
+      .catch((error: unknown) => Err(getErrorMessage(error)))
+      .finally(unsubscribe);
     if (sent.success) return "sent";
-    if (
-      sent.error.includes(WORKSPACE_BUSY_IDLE_ONLY_SEND_MESSAGE) ||
-      this.workspaceService.isBusyForMessage(workspaceId)
-    ) {
+    if (turnSettled || this.lostHolderNoticeMetBusyWorkspace(workspaceId, sent.error)) {
       return "busy";
     }
     log.warn("[startup] could not tell a workspace its sub-agents lost their holder", {
@@ -7554,6 +7560,14 @@ export class TaskService implements AgentTaskIntegration {
       error: sent.error,
     });
     return "failed";
+  }
+
+  /** Whether an idle-only notice was refused because the workspace was busy. */
+  private lostHolderNoticeMetBusyWorkspace(workspaceId: string, error: string): boolean {
+    return (
+      error.includes(WORKSPACE_BUSY_IDLE_ONLY_SEND_MESSAGE) ||
+      this.workspaceService.isBusyForMessage(workspaceId)
+    );
   }
 
   /**
