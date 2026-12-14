@@ -103,6 +103,8 @@ async function restartOver(
     refuseFirstSendTo?: string;
     /** This child reports after the first cut call began and before the next one. */
     reportsBetweenCalls?: string;
+    /** Records this workspace's kept prompt at each send. */
+    watchPromptOf?: string;
   } = {}
 ) {
   const config = await createTestConfig(rootDir);
@@ -126,7 +128,12 @@ async function restartOver(
     testTaskSettings()
   );
   let refuse = options.refuseFirstSendTo;
+  const promptsAtSends: Array<{ to: string; prompt: string | undefined }> = [];
   const sendMessage = mock(async (...args: SendArgs): Promise<Result<void, SendMessageError>> => {
+    if (options.watchPromptOf != null) {
+      const prompt = findWorkspaceInConfig(config, options.watchPromptOf)?.taskPrompt;
+      promptsAtSends.push({ to: args[0], prompt });
+    }
     if (args[0] === refuse) {
       refuse = undefined;
       return Err({ type: "unknown", raw: "The workspace is busy." });
@@ -156,7 +163,7 @@ async function restartOver(
   const sendsTo = (id: string) => sendMessage.mock.calls.filter(([to]) => to === id);
   const callOf = async (holder: string) =>
     (await readBridgeCalls(path.join(config.sessionsDir, holder)))[0];
-  return { config, taskService, sendsTo, callOf };
+  return { config, taskService, sendsTo, callOf, promptsAtSends };
 }
 
 describe("the next start after a restart cut a bash-only child's holder", () => {
@@ -293,6 +300,27 @@ describe("the next start after a restart cut a bash-only child's holder", () => 
 
     expect((await callOf(PARENT))?.result).toBeNull();
     expect(findWorkspaceInConfig(config, GRANDCHILD)?.taskStatus).toBe("running");
+  });
+
+  // A woken parent re-attaches its child at once, and that send takes the child's kept prompt
+  // as it is then: the child's own notice must already be in it.
+  test("a child that held a child of its own has its notice kept before its parent is woken", async () => {
+    const { taskService, promptsAtSends } = await restartOver(
+      [
+        child(CHILD, PARENT, { taskStatus: "running" }),
+        child(GRANDCHILD, CHILD, { taskStatus: "running" }),
+      ],
+      [
+        { holder: PARENT, taskId: CHILD },
+        { holder: CHILD, taskId: GRANDCHILD },
+      ],
+      { watchPromptOf: CHILD }
+    );
+
+    await taskService.recoverInterruptedTasks();
+
+    const parentWake = promptsAtSends.find(({ to }) => to === PARENT);
+    expect(parentWake?.prompt).toContain(`--task_id ${GRANDCHILD} --wait`);
   });
 
   // The child would answer its notice before its own parent re-attached it, past every file.

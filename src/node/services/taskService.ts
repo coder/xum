@@ -7324,7 +7324,13 @@ export class TaskService implements AgentTaskIntegration {
   private async sendLostHolderNotices(notices: readonly LostHolderNotice[]): Promise<void> {
     const sideLog = new BridgeCallLog({ sessionsDir: this.config.sessionsDir });
     const cut = new Set(notices.flatMap(({ children }) => children.map((child) => child.taskId)));
-    for (const { workspaceId, lost, children } of notices) {
+    // A cut workspace's notice waits in its kept prompt, and a woken ancestor's re-attach takes
+    // that prompt as it is then: keep every such notice before the first wake.
+    const ordered = [
+      ...notices.filter(({ workspaceId }) => cut.has(workspaceId)),
+      ...notices.filter(({ workspaceId }) => !cut.has(workspaceId)),
+    ];
+    for (const { workspaceId, lost, children } of ordered) {
       if (!(await this.tellLostHolders(workspaceId, children, cut.has(workspaceId)))) continue;
       for (const { record } of lost) {
         await sideLog.end(
