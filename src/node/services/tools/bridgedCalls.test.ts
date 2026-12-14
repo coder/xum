@@ -38,6 +38,7 @@ function bridgedOptions(endsAfterStart = false): {
       messages: [],
       abortSignal: cli.signal,
       context: bridgedCallContext({
+        isHeld: () => false,
         bashCall: BASH_CALL,
         started: (work) => {
           started.push(work);
@@ -133,6 +134,7 @@ describe("bridged task", () => {
         messages: [],
         abortSignal: cli.signal,
         context: bridgedCallContext({
+          isHeld: () => false,
           bashCall: BASH_CALL,
           started: (work) => {
             started.push(work);
@@ -168,6 +170,7 @@ describe("bridged task", () => {
         messages: [],
         abortSignal: new AbortController().signal,
         context: bridgedCallContext({
+          isHeld: () => false,
           bashCall: BASH_CALL,
           started: (work) => {
             started.push(work);

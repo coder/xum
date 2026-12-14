@@ -845,6 +845,8 @@ export class ServiceContainer {
    * Shutdown services that need cleanup
    */
   async shutdown(): Promise<void> {
+    // See disposeOnce: calls cut by the stop stay open in their side log.
+    this.xumToolBridge.beginShutdown();
     // Releases the global stop shortcut and cancels any in-flight host input.
     this.computerUseService.disable();
     // Viewers must release held input before their VNC bridge is revoked.
@@ -959,6 +961,9 @@ export class ServiceContainer {
     shutdownStep("backgroundProcessManager.beginShutdown", () =>
       this.backgroundProcessManager.beginShutdown()
     );
+    // Before any stream or process is cut: the `xum tool` calls cut from here on stay open in
+    // their side log, so the next start tells their workspaces which children lost their holder.
+    shutdownStep("xumToolBridge.beginShutdown", () => this.xumToolBridge.beginShutdown());
     // Background startup housekeeping (server mode) must not start periodic services or keep
     // issuing work against the services torn down below. Its steps only observe the abort at
     // their boundaries, so give the one in flight a bounded chance to settle first.

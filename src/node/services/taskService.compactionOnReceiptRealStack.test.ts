@@ -143,6 +143,7 @@ function sendLikeXumTool(env: TestEnvironment, parentId: string, taskId: string)
     toolCallId: "bridged-send",
     messages: [],
     context: bridgedCallContext({
+      isHeld: () => false,
       started: () => Promise.resolve(),
       bashCall: { messageId: "parent-bash-message", toolCallId: "parent-bash-call" },
     }),

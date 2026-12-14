@@ -17,6 +17,11 @@ import type { StartedWork } from "./bridgeCallLog";
 export interface BridgedCall {
   /** Records the child tasks or the workflow run the call started, before it waits on them. */
   readonly started: (work: StartedWork) => Promise<void>;
+  /**
+   * Whether an open bridged call (this one or another) holds the sub-agent's output: it prints
+   * what the child answers (bridgedHolders.ts).
+   */
+  readonly isHeld: (taskId: string) => boolean;
   /** The bash call that runs this call: the transcript row its timeline entries link to. */
   readonly bashCall: BridgedBashCall;
 }
@@ -34,7 +39,11 @@ export function bridgedCallContext(call: BridgedCall): Record<string, unknown> {
 }
 
 function isBridgedCall(value: unknown): value is BridgedCall {
-  return isPlainObject(value) && typeof value.started === "function";
+  return (
+    isPlainObject(value) &&
+    typeof value.started === "function" &&
+    typeof value.isHeld === "function"
+  );
 }
 
 /** The bridged call the tool options carry; undefined for a call the model made. */
