@@ -264,7 +264,9 @@ describe("IdleCleanupService", () => {
         lastModel: null,
         lastThinkingLevel: null,
       });
-      runCleanupMock.mockImplementation(() => Promise.resolve({ success: false, error: "refused" }));
+      runCleanupMock.mockImplementation(() =>
+        Promise.resolve({ success: false, error: "refused" })
+      );
 
       await service.checkAllWorkspaces();
 
