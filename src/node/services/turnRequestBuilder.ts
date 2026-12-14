@@ -1057,6 +1057,8 @@ interface SystemPromptToolset {
   statusUpdateToolAvailable: boolean;
   /** Bash-only: the common tools the bridge serves; flat turns show no `xum tool` command. */
   commonXumTools: readonly CommonXumTool[];
+  /** The agent can call task_send_message, so a sub-agent's prompt names its creator. */
+  taskSendMessageAvailable: boolean;
 }
 
 /**
@@ -1070,13 +1072,18 @@ function systemPromptToolsetOf(
   activeToolPolicy: ToolPolicy | undefined,
   bridged: Readonly<Record<string, Tool>> | undefined
 ): SystemPromptToolset {
+  const commonXumTools = bridged === undefined ? [] : commonXumToolsOf(bridgedToolNames(bridged));
   return {
     memoryToolAvailable: tools.memory !== undefined,
     statusUpdateToolAvailable: statusUpdateUsable(
       tools.status_update !== undefined,
       activeToolPolicy
     ),
-    commonXumTools: bridged === undefined ? [] : commonXumToolsOf(bridgedToolNames(bridged)),
+    commonXumTools,
+    taskSendMessageAvailable:
+      bridged === undefined
+        ? toolUsable("task_send_message", tools.task_send_message !== undefined, activeToolPolicy)
+        : commonXumTools.includes("task_send_message"),
   };
 }
 
@@ -1103,12 +1110,35 @@ function agentReportOutputSchema(metadata: WorkspaceMetadata, legacyInvalid: boo
   return legacyInvalid ? undefined : metadata.workflowTask?.outputSchema;
 }
 
+/**
+ * Whether the turn will have task_send_message, before the toolset exists, as
+ * systemPromptToolsetOf finds it after policy. A wrong guess costs only the post-policy rebuild.
+ */
+function expectedTaskSendMessage(
+  toolMode: ToolMode,
+  activeToolPolicy: ToolPolicy | undefined,
+  commonXumTools: readonly CommonXumTool[]
+): boolean {
+  return toolMode === "bashOnly"
+    ? commonXumTools.includes("task_send_message")
+    : toolUsable("task_send_message", true, activeToolPolicy);
+}
+
 /** Whether a registered status_update survives the active tool policy (see above). */
 function statusUpdateUsable(
   registered: boolean,
   activeToolPolicy: ToolPolicy | undefined
 ): boolean {
-  return registered && applyToolPolicyToNames(["status_update"], activeToolPolicy).length > 0;
+  return toolUsable("status_update", registered, activeToolPolicy);
+}
+
+/** Whether a registered tool survives the active tool policy (see systemPromptToolsetOf). */
+function toolUsable(
+  name: string,
+  registered: boolean,
+  activeToolPolicy: ToolPolicy | undefined
+): boolean {
+  return registered && applyToolPolicyToNames([name], activeToolPolicy).length > 0;
 }
 
 /**
@@ -1130,7 +1160,8 @@ function sameSystemPromptToolset(a: SystemPromptToolset, b: SystemPromptToolset)
   return (
     a.memoryToolAvailable === b.memoryToolAvailable &&
     a.statusUpdateToolAvailable === b.statusUpdateToolAvailable &&
-    a.commonXumTools.join() === b.commonXumTools.join()
+    a.commonXumTools.join() === b.commonXumTools.join() &&
+    a.taskSendMessageAvailable === b.taskSendMessageAvailable
   );
 }
 
@@ -3000,15 +3031,26 @@ export class TurnRequestBuilder {
         statusPageAgent: toolset.statusUpdateToolAvailable,
         toolMode: promptToolMode,
         commonXumTools: toolset.commonXumTools,
+        taskSendMessageAvailable: toolset.taskSendMessageAvailable,
       });
 
     // Build provisional agent context before tool policy finalizes the toolset.
     // Rebuild after policy application so guidance only describes available tools.
     const buildStreamSystemContextStartedAt = this.hostClock.nowMs();
+    const prePolicyCommonXumTools = expectedCommonXumTools(
+      toolMode,
+      effectiveToolPolicy,
+      memoryToolEligible
+    );
     const prePolicyToolset: SystemPromptToolset = {
       memoryToolAvailable: memoryToolEligible,
       statusUpdateToolAvailable: statusPageAgentActive,
-      commonXumTools: expectedCommonXumTools(toolMode, effectiveToolPolicy, memoryToolEligible),
+      commonXumTools: prePolicyCommonXumTools,
+      taskSendMessageAvailable: expectedTaskSendMessage(
+        toolMode,
+        effectiveToolPolicy,
+        prePolicyCommonXumTools
+      ),
     };
     const prePolicyStreamSystemContext = await buildStreamSystemContextForToolset(prePolicyToolset);
     recordStartupPhaseTiming("buildStreamSystemContextMs", buildStreamSystemContextStartedAt);

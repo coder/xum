@@ -1121,6 +1121,8 @@ export interface BuildStreamSystemContextOptions {
   toolMode?: PromptToolMode;
   /** Bash-only: the common tools the bridge serves, whose commands the prompt shows. */
   commonXumTools?: readonly CommonXumTool[];
+  /** The agent can call task_send_message: a sub-agent's prompt then names its creator. */
+  taskSendMessageAvailable?: boolean;
 }
 
 /** Result of system context assembly. */
@@ -1374,7 +1376,7 @@ const EXEC_TASK_TOOLS_BULLET =
 function bashOnlySubagentPrompt(prompt: string): string {
   return prompt
     .replace(EXEC_TASK_TOOLS_BULLET, "- You can delegate to sub-agents.")
-    .replaceAll("`agent_report`", promptToolName("bashOnly", "agent_report"));
+    .replaceAll("`task_send_message`", promptToolName("bashOnly", "task_send_message"));
 }
 
 /**
@@ -1632,6 +1634,7 @@ export async function buildStreamSystemContext(
       memory,
       toolMode,
       commonXumTools: opts.commonXumTools,
+      taskSendMessageAvailable: opts.taskSendMessageAvailable,
     }
   );
   const systemMessage = built.systemMessage;

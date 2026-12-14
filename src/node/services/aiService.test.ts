@@ -2377,8 +2377,9 @@ describe("AIService.streamMessage compaction boundary slicing", () => {
 
   // A sub-agent reaches its creator with the standard task_send_message, so its prompt names the
   // creator's workspace ID and the send that reaches it: in the tool's flat name, or as the
-  // `xum tool` command a bash-only agent runs. Roots and side chats have no creator, and an agent
-  // that cannot call task_send_message is not told to.
+  // `xum tool` command a bash-only agent runs. Roots and side chats have no creator, an agent
+  // that cannot call task_send_message is not told to, and a workflow-owned task reports through
+  // the workflow journal (task_send_message refuses it).
   it.each([
     { kind: "flat sub-agent", parent: true, bashOnly: false, denied: false, creator: true },
     { kind: "bash-only sub-agent", parent: true, bashOnly: true, denied: false, creator: true },
@@ -2399,6 +2400,14 @@ describe("AIService.streamMessage compaction boundary slicing", () => {
     { kind: "root chat", parent: false, bashOnly: false, denied: false, creator: false },
     { kind: "bash-only root chat", parent: false, bashOnly: true, denied: false, creator: false },
     {
+      kind: "workflow-owned sub-agent",
+      parent: true,
+      workflow: true,
+      bashOnly: false,
+      denied: false,
+      creator: false,
+    },
+    {
       kind: "side chat",
       parent: false,
       sideChat: true,
@@ -2411,6 +2420,7 @@ describe("AIService.streamMessage compaction boundary slicing", () => {
     const metadata = createLocalWorkspaceMetadata("creator-line-child", xumHome.path, {
       ...(row.parent ? { parentWorkspaceId: "creator-ws" } : {}),
       ...(row.sideChat === true ? { sideChatParentWorkspaceId: "creator-ws" } : {}),
+      ...(row.workflow === true ? { workflowTask: { runId: "run-1", stepId: "step-1" } } : {}),
     });
     const stub = (description: string) =>
       tool({
