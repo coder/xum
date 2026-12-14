@@ -26,7 +26,7 @@
 //
 // A change the static view cannot place (the oracle config, tsconfig, the gap check's recipe or
 // dependencies, a deleted oracle) needs the full check, which takes hours: the script names the
-// reason and exits 3 instead of starting it, unless --oracles names what to check.
+// reason and exits FULL_CHECK_NEEDED instead of starting it, unless --oracles names what to check.
 //
 // Usage: node scripts/oracles/affected.mjs --base <rev> --sources <a.ts,b.ts> [--oracles <names>]
 //          [--dry-run] [-- <extra oracle-gaps args>]
@@ -36,6 +36,7 @@ import fs from "node:fs";
 import { createRequire } from "node:module";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { isTestSupportPath } from "../lib/testSupportPaths.mjs";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
 const SELF = "scripts/oracles/affected.mjs";
@@ -58,6 +59,12 @@ const ONLY_LIMIT = 120_000;
 // Workers per gap check: oracle-gaps' default (cores - 2, up to 16) starts 16 in every workspace
 // at once on a host whose agents share one CPU quota. Last value wins, so ORACLE_GAPS_ARGS can raise it.
 const CONTEXTS = "4";
+// The exit status when only a full check can judge the change. oracle-gaps' own statuses (0, 2, 3,
+// 130, 143) pass through, so this one must differ from them.
+const FULL_CHECK_NEEDED = 4;
+// oracle-gaps options this script sets per run: from ORACLE_GAPS_ARGS they would silently replace
+// the planned scope, since oracle-gaps keeps an option's last value.
+const PLANNED_OPTIONS = ["--package", "--source", "--config", "--only", "--diff-base", "--sample"];
 const CODE_FILE = /\.(?:[cm]?[jt]sx?)$/;
 
 const log = (line) => console.log(`oracle-affected: ${line}`);
@@ -96,10 +103,11 @@ export function planRuns(input) {
       rewritten.set(oracle, "its file changed");
       continue;
     }
-    // Test-side inputs: anything it reads outside src/. A changed src/ file is either an owned
-    // source (judged by line) or code its laws run through (laws only).
+    // Test-side inputs: anything it reads outside src/, and the test support inside it (harnesses,
+    // fixtures). Any other src/ file is an owned source (judged by line) or code its laws run
+    // through (laws only).
     const testSide = [...(input.reads.get(oracle) ?? [])].filter(
-      (file) => changed.has(file) && !file.startsWith("src/")
+      (file) => changed.has(file) && (!file.startsWith("src/") || isTestSupportPath(file))
     );
     if (testSide.length > 0) rewritten.set(oracle, `reads ${testSide.sort().join(", ")}`);
   }
@@ -468,6 +476,11 @@ export function parseCli(argv) {
       args[key.slice(2)] = own[++i];
     else throw new Error(`unknown option ${key}`);
   }
+  const planned = extra.find((arg) => PLANNED_OPTIONS.includes(arg.split("=")[0]));
+  if (planned)
+    throw new Error(
+      `${planned.split("=")[0]} sets the scope this script plans; leave it out of ORACLE_GAPS_ARGS`
+    );
   if (!args.base) throw new Error("--base <rev> is required");
   if (!args.sources) throw new Error("--sources <a.ts,b.ts> is required");
   return args;
@@ -590,7 +603,7 @@ async function main() {
     log(
       "no scoped check can judge this change; run make test-oracles (hours) or name oracles with ORACLES=<name,...>"
     );
-    return 3;
+    return FULL_CHECK_NEEDED;
   }
   for (const reason of plan.overridden ?? [])
     log(`full check skipped for the named oracles: ${reason}`);

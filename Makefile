@@ -693,7 +693,7 @@ test-oracles: node_modules/.installed src/version.ts ## Run the oracles and thei
 # every mutant of each oracle whose file or test-side input changed, the mutants on changed lines
 # of owned sources, and the laws of oracles that read a changed file, each with only the oracles
 # that own what it judges, 4 workers each. A change that moves every run (the oracle config,
-# tsconfig, the gap check's recipe or packages) exits 3 with the reason instead of starting the
+# tsconfig, the gap check's recipe or packages) stops with the reason instead of starting the
 # full check, which takes hours. ORACLES=<name,...> adds oracles by name;
 # ORACLE_AFFECTED_ARGS=--dry-run prints the plan without running it.
 ORACLE_BASE ?= $(shell git merge-base origin/main HEAD)

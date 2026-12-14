@@ -266,3 +266,28 @@ test("the planner child plans instead of spawning another planner, and oracle-ga
   expect(child.planJson).toBe(true);
   expect(child.extra).toEqual(["--contexts", "8"]);
 });
+
+test("test support under src/ is a test-side input, like a driver outside it", () => {
+  const fixture = "src/node/services/__fixtures__/turn.json";
+  const harness = "src/node/services/streamManager.testHarness.ts";
+  const production = "src/node/services/streamManager.ts";
+  const result = scoped(
+    plan({
+      changedFiles: [fixture, harness, production],
+      reads: [
+        [C, [fixture]],
+        [B, [harness]],
+        [A, [production]],
+      ],
+    })
+  );
+  // A reads production code it does not own: it is not rewritten.
+  expect([...result.rewritten.keys()].sort()).toEqual([B, C]);
+});
+
+test("an oracle-gaps option that sets the planned scope is refused", () => {
+  const caller = ["--base", "HEAD", "--sources", X, "--"];
+  expect(() => parseCli([...caller, "--only", "x.ts:M1"])).toThrow("--only");
+  expect(() => parseCli([...caller, "--diff-base=HEAD"])).toThrow("--diff-base");
+  expect(() => parseCli([...caller, "--contexts", "8"])).not.toThrow();
+});
