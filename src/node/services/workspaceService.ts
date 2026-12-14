@@ -116,6 +116,7 @@ import { readTodosForSessionDir } from "@/node/services/todos/todoStorage";
 import { normalizeLegacyMuxMetadata } from "@/node/utils/messages/legacy";
 import type { TelemetryService } from "@/node/services/telemetryService";
 import type { XumToolBridgeService } from "@/node/services/xumToolBridge/xumToolBridgeService";
+import { readJobActivity, type JobActivity } from "@/node/utils/processGroupActivity";
 import type { ExperimentsService } from "@/node/services/experimentsService";
 import { ARTIFACT_INTERACTION_METADATA_RESERVED_MESSAGE } from "@/common/constants/artifactInteractions";
 import {
@@ -2722,6 +2723,12 @@ function bashMonitorWakeAdmission(owner: {
   return owner.streaming ? "wait" : "idle";
 }
 
+/** What WorkspaceService uses of the `xum tool` bridge (wired after construction). */
+type XumToolBridgePort = Pick<
+  XumToolBridgeService,
+  "revokeWorkspace" | "revokeProcess" | "tasksHeldBy"
+>;
+
 // eslint-disable-next-line @typescript-eslint/no-unsafe-declaration-merging
 export class WorkspaceService
   extends EventEmitter
@@ -3670,13 +3677,17 @@ export class WorkspaceService
   };
   /** Narrow overrides-cleanup surface; wired by ServiceContainer for stale plugin-key sanitization. */
   private workspaceMcpOverridesService?: WorkspaceServiceMcpOverridesPort;
-  /** Revokes `xum tool` bridge tokens on a user Stop, a banner Terminate and a workspace stop. */
-  private xumToolBridge: Pick<XumToolBridgeService, "revokeWorkspace" | "revokeProcess"> = {
+  /**
+   * Revokes `xum tool` bridge tokens on a user Stop, a banner Terminate and a workspace stop, and
+   * names the children a background job's bridged calls hold.
+   */
+  private xumToolBridge: XumToolBridgePort = {
     revokeWorkspace: () => undefined,
     revokeProcess: () => undefined,
+    tasksHeldBy: () => [],
   };
 
-  setXumToolBridge(bridge: Pick<XumToolBridgeService, "revokeWorkspace" | "revokeProcess">): void {
+  setXumToolBridge(bridge: XumToolBridgePort): void {
     this.xumToolBridge = bridge;
   }
 
@@ -11731,6 +11742,16 @@ export class WorkspaceService
 
   listRunningExitWakeProcesses(workspaceId: string): RunningExitWakeProcess[] {
     return this.backgroundProcessManager.listRunningExitWakeProcesses(workspaceId);
+  }
+
+  readProcessActivity(processes: readonly RunningExitWakeProcess[]): Promise<JobActivity[]> {
+    return readJobActivity(
+      processes.map((process) => ({ pgid: process.pid, logPath: process.logPath }))
+    );
+  }
+
+  tasksHeldByProcess(workspaceId: string, processId: string): string[] {
+    return this.xumToolBridge.tasksHeldBy(workspaceId, processId);
   }
 
   retireExitWakes(workspaceId: string): RetiredExitWake[] {

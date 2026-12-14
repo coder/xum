@@ -10,18 +10,28 @@ export const BASH_ONLY_DEFAULT_ASYNC_AFTER_MS = 60_000;
 
 // The cap of a bash-only sub-agent's report hold. Its own background processes (`&`,
 // async_after_ms) hold its report: it waits for one by ending its turn, and the exit wake resumes
-// it. A cap after the latest of them started, or after the sub-agent last answered, Xum nudges it
-// to stop the ones it forgot or keep waiting (TaskService.holdForOwnProcesses). Of 45 such jobs
-// in bash-only sub-agents on one host, 37 ended within 10 minutes and the rest ran 25 minutes or
-// more, so a server it leaves running costs its parent this wait and one turn.
+// it. A cap after the latest of them started, or after the sub-agent last answered, Xum checks
+// them, and nudges it about those that showed no progress since (no CPU time, no file growth, no
+// sub-agent at work) to stop the ones it forgot or keep waiting (TaskService.holdForOwnProcesses).
+// Of 45 such jobs in bash-only sub-agents on one host, 37 ended within 10 minutes and the rest ran
+// 25 minutes or more, so a server it leaves running costs its parent this wait and one turn.
 export const BASH_ONLY_REPORT_HOLD_MS = 10 * 60 * 1000;
+// The longest a sub-agent's answer to a nudge defers the next check: it names the minutes its
+// jobs still need (TaskService's STILL_GOING_REPLY), and Xum checks them then.
+export const BASH_ONLY_REPORT_HOLD_MAX_WAIT_MS = 60 * 60 * 1000;
+// The shortest time a check watches the jobs before it may nudge: a hold that starts past its cap
+// (a job the sub-agent started long before its turn ended) checks after this, not at once.
+export const BASH_ONLY_REPORT_HOLD_SAMPLE_MS = 60 * 1000;
 // The nudges of one report hold. A cap after the last, a job that still runs no longer holds the
-// report: it goes to the parent with a note of the jobs, so a job that never exits costs the
-// parent at most this many turns of the child and one more cap (TaskService.releaseHeldReport).
+// report: it goes to the parent with a note of the jobs, so a quiet job that never exits costs
+// the parent at most this many turns of the child and one more cap (TaskService.releaseHeldReport).
+// A cap that finds every job at work sends no nudge, so only quiet jobs spend these.
 export const BASH_ONLY_REPORT_HOLD_NUDGES = 6;
 // A child task's report holds in all: once its holds have lasted this long together, the next cap
 // releases the report as after the last nudge. Each turn of the child's own that ends while a job
 // runs starts a new hold at nudge 0, so without it a child could keep its parent waiting for good.
+// Only time that a job of its own held it counts: a job that holds a sub-agent through
+// `xum tool` ends with that sub-agent's report, and the sub-agent's holds have their own caps.
 export const BASH_ONLY_REPORT_HOLD_TASK_MAX_MS = 2 * 60 * 60 * 1000;
 
 // tmpfile policy limits (AI agent - conservative for LLM context)
