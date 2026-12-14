@@ -163,6 +163,10 @@ export function getValidUnrelatedWorkspaceConsent(value: unknown): string | unde
 export const MESSAGING_TAG_DESCRIPTION =
   "Messaging tag (without the leading @) linking this root chat to other root chats that share the same tag so their agents can message each other. No agent tool can set or clear it; it changes only through the local workspace.setMessagingTag API, which acts with the user's authority. Absent means untagged, and removing it revokes the link.";
 
+/** Shared description for the creator link on persisted config and published metadata. */
+export const CREATOR_WORKSPACE_ID_DESCRIPTION =
+  "The workspace that created this one (a sub-agent's parent, or the owner of a task(kind: workspace) target). Written by the backend once, when the workspace is created; the public create API cannot set it. Legacy rows get it from their recorded creator at load. Absent means the user made the workspace. The sidebar nests a workspace under its creator; a creator that no longer exists reads as top level.";
+
 const MESSAGING_TAG_PATTERN = /^[a-z0-9][a-z0-9_-]{0,31}$/;
 
 /**
@@ -283,6 +287,9 @@ export const WorkspaceMetadataSchema = z.object({
   parentWorkspaceId: z.string().optional().meta({
     description:
       "If set, this workspace is a child workspace spawned from the parent workspaceId (enables nesting in UI and backend orchestration).",
+  }),
+  creatorWorkspaceId: z.string().optional().meta({
+    description: CREATOR_WORKSPACE_ID_DESCRIPTION,
   }),
   sideChatParentWorkspaceId: z.string().optional().meta({
     description:

@@ -1165,6 +1165,63 @@ export class WorkspaceTurnManager {
   }
 
   /**
+   * Startup backfill of `creatorWorkspaceId` for task(kind: workspace) targets that an older build
+   * created: their creation mark is gone, so config load (backfillCreatorWorkspaceIds) cannot name
+   * the creator. Tags are caller-editable, so only the tagged owner's record of the tagged handle
+   * counts, and only when it created this target. A creator whose row no longer exists is never
+   * named, and a row that has the field keeps it, so a second run changes nothing. Never throws:
+   * startup must not fail.
+   */
+  async backfillDelegatedTargetCreators(): Promise<void> {
+    try {
+      const rows = [...this.config.loadConfigOrDefault().projects.values()].flatMap(
+        (project) => project.workspaces
+      );
+      const workspaceIds = new Set(rows.flatMap((row) => (row.id != null ? [row.id] : [])));
+      const creatorById = new Map<string, string>();
+      for (const row of rows) {
+        if (row.id == null || row.creatorWorkspaceId != null || row.parentWorkspaceId != null) {
+          continue;
+        }
+        // Config loading keeps tag values as written, so a hand-edited tag can be a non-string.
+        const handleId: unknown = row.tags?.[WORKSPACE_TURN_TASK_TAGS.handle];
+        const ownerId: unknown = row.tags?.[WORKSPACE_TURN_TASK_TAGS.ownerWorkspaceId];
+        if (typeof handleId !== "string" || !isWorkspaceTurnTaskId(handleId)) continue;
+        if (typeof ownerId !== "string" || ownerId === row.id || !workspaceIds.has(ownerId)) {
+          continue;
+        }
+        const record = await this.taskHandleStore
+          .getWorkspaceTurn(ownerId, handleId)
+          .catch(() => null);
+        if (record?.createdWorkspace === true && record.workspaceId === row.id) {
+          creatorById.set(row.id, ownerId);
+        }
+      }
+      if (creatorById.size === 0) return;
+      const filledIds: string[] = [];
+      await this.config.editConfig((config) => {
+        filledIds.length = 0;
+        const liveRows = [...config.projects.values()].flatMap((project) => project.workspaces);
+        const liveIds = new Set(liveRows.flatMap((row) => (row.id != null ? [row.id] : [])));
+        for (const row of liveRows) {
+          const creatorId = row.id != null ? creatorById.get(row.id) : undefined;
+          if (row.id == null || creatorId == null || !liveIds.has(creatorId)) continue;
+          if (row.creatorWorkspaceId != null || row.parentWorkspaceId != null) continue;
+          row.creatorWorkspaceId = creatorId;
+          filledIds.push(row.id);
+        }
+        return config;
+      });
+      // Clients that already listed these rows learn their new creator now, not at the next load.
+      for (const workspaceId of filledIds) await this.taskHost.emitWorkspaceMetadata(workspaceId);
+    } catch (error: unknown) {
+      log.warn("Failed to backfill the creators of delegated targets", {
+        error: getErrorMessage(error),
+      });
+    }
+  }
+
+  /**
    * #4983: flag a delegated target whose creator died before its handle record persisted. The
    * caller holds the handle's live-owner lock, so no live backend is creating or settling it.
    * Reads only config and file metadata, never the target's runtime: an unreachable SSH host or a
