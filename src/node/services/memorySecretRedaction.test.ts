@@ -391,6 +391,42 @@ describe("redactSecretLike", () => {
         expect(runsShown(redacted, secret)).toEqual([]);
       expect(redacted).toBe("password=[redacted] tail");
     });
+
+    // A note that a JSON string holds writes its line breaks as `\n` escapes, and the same value
+    // reads over them; U+2028 and U+2029 end a line as a raw break does. A quoted segment glued to
+    // an unquoted value (`password=:'`) reads over U+2028 too.
+    const asToolResult = (note: string): string => JSON.stringify({ output: note });
+    const RAW_NOTES = [
+      `password="\n{"password": ", ${SECRET}"}`,
+      `api_key: "\n{"password=": "${SECRET}"}`,
+      `token='\ncurl -H 'Cookie:''password='\\n'' ${SECRET}`,
+      `password=:'\ncurl -H 'Cookie:''auth_token='\\n'' ${SECRET}`,
+    ];
+    it.each([
+      ...RAW_NOTES.flatMap((note): [string, string][] => [
+        [`${note.split("\n")[0]} in a JSON string`, asToolResult(note)],
+        [`${note.split("\n")[0]} in a JSON string escaped twice`, asToolResult(asToolResult(note))],
+      ]),
+      ["an escaped quote in a JSON string", `{"output":"api_key:\\"\\n{\\"secret\\": \\"${SECRET}\\"}"}`],
+      [
+        "a glued quote over U+2028 and a curl cookie",
+        `password=:'\u2028curl -H 'Cookie:''auth_token='\\n'' ${SECRET}`,
+      ],
+      ["a glued quote over U+2028 and a JSON value", `auth_token=:"\u2028{"secret": ", ${SECRET}"}`],
+      [
+        "a glued quote over U+2029 and a cookie header behind a key",
+        `password=:'\u2029{"output": "apiKey=:'Cookie:\\n${SECRET}"}`,
+      ],
+    ])("redacts the inner value under %s", (_label, text) => {
+      expect(runsShown(redactSecretLike(text), SECRET)).toEqual([]);
+    });
+
+    // A read that ends a value at every break must not drop what the read that ends it at raw breaks
+    // takes: here only the latter reads `api_key`'s value on to the end of the string.
+    it("keeps redacting a value that only a read up to raw breaks takes", () => {
+      const text = asToolResult(`auth_token: "\nx\u2028api_key: "\nauth_token=:'${SECRET}`);
+      expect(runsShown(redactSecretLike(text), SECRET)).toEqual([]);
+    });
   });
 
   // A placeholder of dots is no value to redact, but main's key read takes it, so the guard
