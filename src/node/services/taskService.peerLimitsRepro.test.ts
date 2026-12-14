@@ -6,15 +6,7 @@
  * Run: bun test ./src/node/services/taskService.peerLimitsRepro.test.ts
  */
 import * as path from "path";
-import {
-  afterEach,
-  beforeEach,
-  describe,
-  expect,
-  mock,
-  setSystemTime,
-  test,
-} from "bun:test";
+import { afterEach, beforeEach, describe, expect, mock, setSystemTime, test } from "bun:test";
 import {
   MAX_QUEUED_PEER_MESSAGES_PER_TARGET,
   PEER_MESSAGE_RATE_LIMIT_MAX,

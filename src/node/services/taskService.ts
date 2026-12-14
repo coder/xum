@@ -2605,7 +2605,9 @@ function createPeerSendRefusals(): PeerSendRefusals {
 
 /** The entry point named in sendTreeMessage's assertion message. */
 function treeMessageAssertionName(spec: TreeMessageSpec): string {
-  return spec.relation === "descendant" ? "sendMessageToDescendantAgentTask" : "sendAgentTreeMessage";
+  return spec.relation === "descendant"
+    ? "sendMessageToDescendantAgentTask"
+    : "sendAgentTreeMessage";
 }
 
 /** A peer send's request, read before the target's admission lock is taken. */
@@ -12166,10 +12168,7 @@ export class TaskService implements AgentTaskIntegration {
       ReturnType<WorkspaceTurnManager["getActiveWorkspaceTurnMuxMetadataForWorkspace"]>
     >
   ): void {
-    if (
-      continuation != null &&
-      deferral.ancestorWorkspaceId === continuation.ownerWorkspaceId
-    ) {
+    if (continuation != null && deferral.ancestorWorkspaceId === continuation.ownerWorkspaceId) {
       this.getWorkspaceTurnManager().clearWorkspaceTurnLateAfter(continuation.taskHandleId);
     }
   }
@@ -12218,10 +12217,7 @@ export class TaskService implements AgentTaskIntegration {
     }
     const params = { ...deferral, archivedAtSend: archive.archivedAtSend };
     const queued = Ok({ delivery: "queued" as const, queueDispatchMode: params.queueDispatchMode });
-    if (
-      params.redelivery == null &&
-      this.deferredDescendantMessagesByTask.has(params.taskId)
-    ) {
+    if (params.redelivery == null && this.deferredDescendantMessagesByTask.has(params.taskId)) {
       this.scheduleDeferredDescendantMessage(params);
       return queued;
     }

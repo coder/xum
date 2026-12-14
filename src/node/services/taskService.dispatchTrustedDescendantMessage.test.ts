@@ -239,12 +239,10 @@ describe("TaskService.dispatchTrustedDescendantMessage", () => {
       return editConfig(fn, editOptions);
     });
     const append = historyService.appendToHistory.bind(historyService);
-    spyOn(historyService, "appendToHistory").mockImplementation(
-      (workspaceId, message) => {
-        trace.push("append");
-        return append(workspaceId, message);
-      }
-    );
+    spyOn(historyService, "appendToHistory").mockImplementation((workspaceId, message) => {
+      trace.push("append");
+      return append(workspaceId, message);
+    });
     const prepareReawakenAi = internals.prepareReawakenAi.bind(taskService);
     const prepare = spyOn(internals, "prepareReawakenAi").mockImplementation((taskId) => {
       trace.push("prepare");
@@ -624,9 +622,7 @@ describe("TaskService.dispatchTrustedDescendantMessage", () => {
       queueDispatchMode: mode,
     });
     const guidance = s.row()?.taskPendingGuidance;
-    expect(guidance).toEqual([
-      { id: PROSE, message: MESSAGE, queueDispatchMode: mode },
-    ]);
+    expect(guidance).toEqual([{ id: PROSE, message: MESSAGE, queueDispatchMode: mode }]);
     const isHook = ([, value]: [string, unknown]) => typeof value === "function";
     const entries = Object.entries(internal);
     expect(
