@@ -48,6 +48,7 @@ actor DemoServer {
         case timeline(String)
         case workflows(String)
         case backgroundBashes(String)
+        case watchers(String)
         case reviewState(String)
     }
 
@@ -145,6 +146,7 @@ actor DemoServer {
         case "workspace/timeline/subscribe": known(body).map(Channel.timeline)
         case "workflows/subscribe": known(body).map(Channel.workflows)
         case "workspace/backgroundBashes/subscribe": known(body).map(Channel.backgroundBashes)
+        case "workspace/watchers/subscribe": known(body).map(Channel.watchers)
         case "workspace/reviewState/subscribe": known(body).map(Channel.reviewState)
         default: nil
         }
@@ -166,6 +168,7 @@ actor DemoServer {
         // The demo's chats start no workflows.
         case .workflows: [["type": "snapshot", "runs": []]]
         case .backgroundBashes: [["processes": [], "foregroundToolCallIds": []]]
+        case .watchers(let id): [state.watcherList(id)]
         // The real server opens with the snapshot, empty sections included, so a send never
         // waits for notes that cannot load (#8623).
         case .reviewState(let id): [state.reviewStateEvent(id)]
@@ -537,6 +540,8 @@ nonisolated struct DemoState: Sendable {
     var goals: [String: JSONValue] = [:]
     var goalBoards: [String: [JSONValue]] = [:]
     var goalOverrides: [String: JSONValue] = [:]
+    /// `workspace.watchers.subscribe`'s rows, by workspace.
+    var watchers: [String: [JSONValue]]
 
     init(fixtures: DemoFixtures) {
         self.fixtures = fixtures
@@ -561,6 +566,25 @@ nonisolated struct DemoState: Sendable {
         for w in workspaces where w["runtimeConfig"]?["type"]?.string == "devcontainer" {
             if let id = w["id"]?.string { runtimeStatuses[id] = "running" }
         }
+        watchers = Self.demoWatchers(now: Date())
+    }
+
+    func watcherList(_ id: String) -> JSONValue { ["watchers": .array(watchers[id] ?? [])] }
+
+    /// The rate-limit chat's watchers, one per badge, timed from now so the rows read the same
+    /// whenever the demo opens.
+    static func demoWatchers(now: Date) -> [String: [JSONValue]] {
+        func iso(_ secondsFromNow: Double) -> JSONValue { .string(ISO8601DateFormatter.xum.string(from: now.addingTimeInterval(secondsFromNow))) }
+        func row(_ name: String, running: Bool, failures: Double, nextRun: Double?, expires: Double?) -> JSONValue {
+            ["name": .string(name), "taskId": .string("watch:\(name)"), "processId": .string(name), "createdAt": iso(-3600),
+             "running": .bool(running), "failures": .number(failures),
+             "nextRunAt": nextRun.map(iso) ?? .null, "expiresAt": expires.map(iso) ?? .null]
+        }
+        return ["4b1e9a70c2": [
+            row("ci-checks", running: false, failures: 0, nextRun: nil, expires: nil),
+            row("staging-errors", running: true, failures: 0, nextRun: nil, expires: 86400),
+            row("load-test", running: false, failures: 2, nextRun: 60, expires: 21600),
+        ]]
     }
 
     func workspace(_ id: String) -> JSONValue? { workspaces.first { $0["id"]?.string == id } }
