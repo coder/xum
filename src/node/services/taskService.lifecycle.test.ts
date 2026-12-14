@@ -48,6 +48,8 @@ import {
 } from "@/node/services/taskService.shared.testHarness";
 import { nodeSessionLocks } from "@/node/services/sessionLocks/nodeSessionLocks";
 import type { LossyWorkPolicy } from "@/node/services/taskService";
+import { askUserQuestionManager } from "@/node/services/askUserQuestionManager";
+import { sandboxApprovalManager } from "@/node/services/agentSandbox/sandboxApprovalManager";
 
 // The real-git removal tests run several git commands each, which at bun's 5 s default times out
 // on a loaded host. A timed-out test keeps running while afterEach deletes its root, and that
@@ -1294,6 +1296,89 @@ describe("TaskService", () => {
       ?.workspaces.find((workspace) => workspace.id === childTaskId);
     expect(childWorkspace?.taskTimeoutFinalizationTokens).toEqual(["token-1", "token-queued"]);
   });
+
+  // A child that waits for its user's answer is not slow: the timeout must not cut its turn. The
+  // finalization prompt waits for the turn's end instead, and the runner reads that as queued.
+  test.each([
+    {
+      waitsOn: "a question",
+      wait: (taskId: string) => {
+        const answered = askUserQuestionManager.registerPending(taskId, "ask-1", [
+          {
+            question: "Which one?",
+            header: "Pick",
+            options: [
+              { label: "A", description: "First" },
+              { label: "B", description: "Second" },
+            ],
+            multiSelect: false,
+          },
+        ]);
+        return () => {
+          askUserQuestionManager.cancel(taskId, "ask-1", "test done");
+          return answered.catch(() => undefined);
+        };
+      },
+    },
+    {
+      waitsOn: "a sandbox approval",
+      wait: (taskId: string) => {
+        const answered = sandboxApprovalManager.request(taskId, "bash-1");
+        return () => {
+          sandboxApprovalManager.answer(taskId, "bash-1", false);
+          return answered;
+        };
+      },
+    },
+  ])(
+    "requestAgentFinalReportForTimeout keeps the turn of a child waiting on $waitsOn",
+    async ({ wait }) => {
+      const config = await createTestConfig(rootDir);
+      const projectPath = path.join(rootDir, "repo");
+      const parentWorkspaceId = "parent-111";
+      const childTaskId = "task-timeout-waiting-child";
+      await saveWorkspaces(
+        config,
+        projectPath,
+        [
+          projectWorkspace(projectPath, "parent", parentWorkspaceId),
+          projectWorkspace(projectPath, "child-task", childTaskId, {
+            name: "agent_plan_child",
+            parentWorkspaceId,
+            agentId: "plan",
+            agentType: "plan",
+            taskStatus: "running",
+            taskModelString: "openai:gpt-5.2",
+          }),
+        ],
+        testTaskSettings()
+      );
+      // The live turn owns the session: a send waits in the queue for the turn's end.
+      const { aiService, stopStream } = createAIServiceMocks(config, {
+        isStreaming: mock(() => true),
+      });
+      const { workspaceService, sendMessage } = createWorkspaceServiceMocks({
+        sendMessage: mock(() => Promise.resolve(Ok(undefined))),
+      });
+      const { taskService } = createTaskServiceHarness(config, { aiService, workspaceService });
+      const stopWaiting = wait(childTaskId);
+      try {
+        const result = await taskService.requestAgentFinalReportForTimeout(childTaskId, {
+          workflowRunId: "wfr_timeout",
+          stepId: "slow-step",
+          inputHash: "hash",
+          finalizationToken: "token-waiting",
+        });
+
+        expect(result).toBe("queued");
+        expect(stopStream).not.toHaveBeenCalled();
+        expect(sendMessage).toHaveBeenCalledTimes(1);
+        expect(sendMessage.mock.calls[0]?.[2]).toMatchObject({ queueDispatchMode: "turn-end" });
+      } finally {
+        await stopWaiting();
+      }
+    }
+  );
 
   test("requestAgentFinalReportForTimeout requires propose_plan for timed-out plan agents", async () => {
     const config = await createTestConfig(rootDir);

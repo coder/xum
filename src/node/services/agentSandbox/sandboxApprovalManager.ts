@@ -79,6 +79,11 @@ export class SandboxApprovalManager {
     return [...pending.values()].flatMap((entry) => (entry.event ? [entry.event] : []));
   }
 
+  /** Whether a bash call of the workspace waits for the user's answer. */
+  hasPending(workspaceId: string): boolean {
+    return (this.pendingByWorkspace.get(workspaceId)?.size ?? 0) > 0;
+  }
+
   /** Answers a pending request; false when none is pending (already answered, or gone). */
   answer(workspaceId: string, toolCallId: string, approved: boolean): boolean {
     const entry = this.pendingByWorkspace.get(workspaceId)?.get(toolCallId);

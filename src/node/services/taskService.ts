@@ -197,6 +197,7 @@ import {
   type MuxMessageMetadata,
   type WorkspaceTurnTaskCorrelation,
 } from "@/common/types/message";
+import { waitsForUserAnswer } from "@/node/services/pendingUserAnswer";
 import {
   createTaskFailureMessageId,
   createTaskReportMessageId,
@@ -17401,7 +17402,9 @@ export class TaskService implements AgentTaskIntegration {
     if (reservation.alreadyPrompted) {
       return "prompted";
     }
-    if (this.aiService.isStreaming(taskId)) {
+    // A turn that waits for its user's answer is not slow: it keeps streaming, and the prompt
+    // below waits for its end (queued).
+    if (this.aiService.isStreaming(taskId) && !waitsForUserAnswer(taskId)) {
       await this.aiService.stopStream(taskId, {
         soft: true,
         abandonPartial: false,
