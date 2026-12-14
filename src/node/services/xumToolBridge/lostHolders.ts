@@ -132,13 +132,28 @@ const LINE_PREVIEW_CHARS = 200;
 const RESUME_MESSAGE =
   "Xum restarted and stopped you. Continue your task and finish with your report.";
 
+/**
+ * The text as one Markdown code span: its fence is longer than any run of backticks in it, so
+ * no character of the text can end the span (CommonMark), and line breaks become spaces.
+ */
+function codeSpan(text: string): string {
+  const flat = text.replace(/\s*\n\s*/g, " ");
+  const longestRun = Math.max(0, ...(flat.match(/`+/g) ?? []).map((run) => run.length));
+  if (longestRun === 0) return `\`${flat}\``;
+  const fence = "`".repeat(longestRun + 1);
+  return `${fence} ${flat} ${fence}`;
+}
+
 function reattachLine(child: LostHolderChild): string {
   const send = `xum tool task_send_message --task_id ${child.taskId} --wait --message '${RESUME_MESSAGE}'`;
+  const name = `- ${child.taskId} (${child.title.replace(/\s+/g, " ")})`;
   const target = child.command?.target;
-  if (target != null) return `- ${child.taskId} (${child.title}): \`${send} >> ${target} 2>&1\``;
+  if (target != null) return `${name}: ${codeSpan(`${send} >> ${target} 2>&1`)}`;
   const ran =
-    child.command != null ? `; it ran \`${child.command.line.slice(0, LINE_PREVIEW_CHARS)}\`` : "";
-  return `- ${child.taskId} (${child.title}): \`${send}\`${ran}`;
+    child.command != null
+      ? `; it ran ${codeSpan(child.command.line.slice(0, LINE_PREVIEW_CHARS))}`
+      : "";
+  return `${name}: ${codeSpan(send)}${ran}`;
 }
 
 /** What the workspace reads once after the restart: which children lost their holder, and how to re-attach each. */

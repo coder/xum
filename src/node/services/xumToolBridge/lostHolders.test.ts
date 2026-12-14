@@ -94,6 +94,22 @@ describe("lostHoldersOf", () => {
 });
 
 describe("lostHoldersNotice", () => {
+  // The command text comes from the bash call: a backtick in it must not end the code span the
+  // notice shows it in, which would leave the rest as the notice's own prose.
+  test.each([
+    { line: "xum tool task --prompt 'use `rm` now' | tee log.md", target: null },
+    { line: "xum tool task --prompt hi > 'out`1.md' 2>&1", target: "'out`1.md'" },
+  ])("keeps a command with backticks in one code span: $line", ({ line, target }) => {
+    const notice = lostHoldersNotice([{ taskId: "c1", title: "Probe", command: { line, target } }]);
+    const reattach = notice.split("\n").find((row) => row.includes("--task_id c1")) ?? "";
+    const shown = target != null ? `>> ${target} 2>&1` : line;
+    const at = reattach.indexOf(shown);
+    expect(at).toBeGreaterThan(0);
+    // The span's fence is longer than any backtick run inside it.
+    const fenceAfter = /^ (`+)/.exec(reattach.slice(at + shown.length))?.[1] ?? "";
+    expect(fenceAfter.length).toBeGreaterThan(1);
+  });
+
   test("re-attaches a child whose output went to no file in the foreground, and names what it ran", () => {
     const line = "xum tool task --prompt hi | tee log.md";
     const notice = lostHoldersNotice([

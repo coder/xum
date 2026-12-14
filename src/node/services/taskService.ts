@@ -455,6 +455,15 @@ function owedAnswerAtCut(workspace: WorkspaceConfigEntry, workTs: number): boole
   return Date.parse(workspace.reportedAt) < workTs;
 }
 
+/** The command of the bash tool call `toolCallId` in `message`, or null. */
+function bashCommandOf(message: MuxMessage, toolCallId: string): string | null {
+  const part = message.parts.find(
+    (candidate) => candidate.type === "dynamic-tool" && candidate.toolCallId === toolCallId
+  );
+  const input = part?.type === "dynamic-tool" ? part.input : undefined;
+  return isPlainObject(input) && typeof input.command === "string" ? input.command : null;
+}
+
 /**
  * What one workspace is told after a restart cut its children's holders (lostHolders.ts), and the
  * calls that end once it was told.
@@ -7449,15 +7458,15 @@ export class TaskService implements AgentTaskIntegration {
   ): Promise<LostHolderChild["command"]> {
     let script: string | null = null;
     await this.historyService.iterateFullHistory(workspaceId, "backward", (messages) => {
-      const message = messages.find((candidate) => candidate.id === record.messageId);
-      if (message == null) return undefined;
-      const part = message.parts.find(
-        (candidate) =>
-          candidate.type === "dynamic-tool" && candidate.toolCallId === record.parentToolCallId
-      );
-      const input = part?.type === "dynamic-tool" ? part.input : undefined;
-      script = isPlainObject(input) && typeof input.command === "string" ? input.command : null;
-      return false;
+      for (const message of messages) {
+        // Security: a context reset drops the rows before it from every later request, so a
+        // command that only such a row holds must not come back in a notice.
+        if (isResetBoundaryMessage(message)) return false;
+        if (message.id !== record.messageId) continue;
+        script = bashCommandOf(message, record.parentToolCallId);
+        return false;
+      }
+      return undefined;
     });
     return script != null ? holderCommandOf(script, record.toolName) : null;
   }

@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, mock, spyOn, test } from "bun:
 import assert from "node:assert";
 import * as fs from "node:fs/promises";
 import * as path from "path";
+import { CONTEXT_BOUNDARY_KINDS } from "@/common/constants/contextBoundary";
 import { createMuxMessage } from "@/common/types/message";
 import { Err, Ok, type Result } from "@/common/types/result";
 import type { SendMessageError } from "@/common/types/errors";
@@ -28,6 +29,7 @@ import {
 } from "@/node/services/taskService.testHarness";
 import type { WorkspaceHost } from "@/node/services/taskWorkspaceSeam";
 import { workspaceUseLeasesFor } from "@/node/services/workspaceUseLeases";
+import { createContextResetBoundaryMessageId } from "@/node/services/utils/messageIds";
 import {
   BRIDGE_CALL_LOG_FILE,
   BridgeCallLog,
@@ -573,6 +575,29 @@ describe("the next start after a restart cut a bash-only child's holder", () => 
     expect(notices).toHaveLength(2);
     expect(notices[1]?.[2]).toMatchObject({ toolPolicy: policy });
     expect((await callOf(PARENT))?.result?.ok).toBe(false);
+  });
+
+  // A context reset drops the rows before it from every later request: the notice must not bring
+  // back the command (or its file) that only such a row holds.
+  test("a holding command from before a context reset is not quoted in the notice", async () => {
+    const { taskService, historyService, sendsTo } = await restartOver(
+      [child(CHILD, PARENT, { taskStatus: "interrupted" })],
+      [{ holder: PARENT, taskId: CHILD }]
+    );
+    await historyService.appendToHistory(
+      PARENT,
+      createMuxMessage(createContextResetBoundaryMessageId(), "assistant", "", {
+        timestamp: 2_000,
+        contextBoundaryKind: CONTEXT_BOUNDARY_KINDS.RESET,
+      })
+    );
+
+    await taskService.recoverInterruptedTasks();
+
+    const notice = sendsTo(PARENT)[0]?.[1] ?? "";
+    expect(notice).toContain(`--task_id ${CHILD} --wait`);
+    expect(notice).not.toContain(OUT);
+    expect(notice).not.toContain("compare a > b");
   });
 
   // A woken parent re-attaches its child at once, and that send takes the child's kept prompt
