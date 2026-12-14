@@ -206,6 +206,7 @@ import {
 import { defaultModel, normalizeSelectedModel } from "@/common/utils/ai/models";
 import { EXPERIMENT_IDS } from "@/common/constants/experiments";
 import {
+  BASH_ONLY_REPORT_HOLD_BUSY_CPU_SHARE,
   BASH_ONLY_REPORT_HOLD_MAX_WAIT_MS,
   BASH_ONLY_REPORT_HOLD_MS,
   BASH_ONLY_REPORT_HOLD_NUDGES,
@@ -4024,6 +4025,8 @@ interface NudgeAsk {
  * minutes (expectedMinutesLeft) and checks again after them. Any other answer waits a cap.
  */
 const STILL_GOING_REPLY = "Still going: <N> minutes left.";
+/** The CPU share below which a held job showed no progress, as the nudge names it. */
+const BUSY_CPU_PERCENT = Math.round(BASH_ONLY_REPORT_HOLD_BUSY_CPU_SHARE * 100);
 // The asked line only: other prose about minutes ("the build has 40 minutes left in its budget")
 // is no answer.
 const MINUTES_LEFT = /\bStill going:\s*(?:about\s+|~\s*)?(\d{1,4})\s*min(?:ute)?s?\s+left\b/gi;
@@ -4078,7 +4081,7 @@ function buildOwnProcessHoldNudgePrompt(
   const progress = [
     ...(nudge.quietMinutes != null
       ? [
-          `They showed no progress in the last ${nudge.quietMinutes} ${nudge.quietMinutes === 1 ? "minute" : "minutes"} (no CPU time, no file growth).`,
+          `They showed no progress in the last ${nudge.quietMinutes} ${nudge.quietMinutes === 1 ? "minute" : "minutes"}: under ${BUSY_CPU_PERCENT}% CPU and no file growth.`,
         ]
       : []),
     ...(nudge.others > 0

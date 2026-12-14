@@ -12,6 +12,7 @@
 import { execFile } from "node:child_process";
 import * as fs from "node:fs/promises";
 import { promisify } from "node:util";
+import { BASH_ONLY_REPORT_HOLD_BUSY_CPU_SHARE } from "@/common/constants/toolLimits";
 import { SCAN_READS_AT_ONCE, statFields } from "./processGroup";
 
 /** What a job showed at one read (readJobActivity). */
@@ -187,15 +188,6 @@ export async function readJobActivity(jobs: readonly ActivityTarget[]): Promise<
 }
 
 /**
- * The share of the time between two reads that a job's CPU time must grow by to count as work.
- * Measured over 60 s on Linux (2026-12-14): a build or test run used 106% to 502%; a shell loop
- * polling with `sleep 0.1` used 3.5% (`sleep 0.2` 1.8%), an idle vite server 0.25%, `sleep` 0%.
- * A job between the two is asked, as a job with no signal is: an answer defers the next check by
- * up to an hour, while a forgotten poll loop counted as work would hold the report two hours.
- */
-export const BUSY_CPU_SHARE = 0.1;
-
-/**
  * The CPU time a job's group used between two reads: what its processes added, a process that
  * started since counted whole. Where a reaped child's time moves to its parent (Linux), the
  * time a process that has exited since showed is taken off again, since its parent counts it
@@ -213,11 +205,11 @@ function cpuMsBetween(before: JobActivity, now: JobActivity): number {
 
 /**
  * Whether a job worked between two reads `elapsedMs` apart: its group used more CPU time than
- * BUSY_CPU_SHARE of it (cpuMsBetween), or a file it writes grew. Only a file both reads saw
- * counts, so a read that failed shows no growth.
+ * BASH_ONLY_REPORT_HOLD_BUSY_CPU_SHARE of it (cpuMsBetween), or a file it writes grew. Only a
+ * file both reads saw counts, so a read that failed shows no growth.
  */
 export function showsWork(before: JobActivity, now: JobActivity, elapsedMs: number): boolean {
-  if (cpuMsBetween(before, now) > elapsedMs * BUSY_CPU_SHARE) return true;
+  if (cpuMsBetween(before, now) > elapsedMs * BASH_ONLY_REPORT_HOLD_BUSY_CPU_SHARE) return true;
   for (const [path, bytes] of now.fileBytes) {
     const was = before.fileBytes.get(path);
     if (was != null && bytes > was) return true;
