@@ -144,6 +144,7 @@ describe("TaskService", () => {
     expect(child?.path).toBe(scratchPath);
     expect(child?.taskIsolation).toBe("none");
     expect(child?.parentWorkspaceId).toBe(parentId);
+    expect(child?.creatorWorkspaceId).toBe(parentId);
     expect(config.loadConfigOrDefault().projects.has(scratchPath)).toBe(false);
     expect(workspaceMocks.sendMessage).toHaveBeenCalledWith(
       childId,
