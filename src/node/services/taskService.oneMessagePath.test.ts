@@ -12,6 +12,7 @@ import {
   saveWorkspacesWithCheckouts as saveWorkspaces,
   testTaskSettings,
 } from "@/node/services/taskService.testHarness";
+import { buildAgentTaskIndex, isMessagingIsolatedUsingIndex } from "@/node/services/agentTaskIndex";
 import {
   collectFullHistory,
   createTaskServiceHarness,
@@ -228,5 +229,78 @@ describe("TaskService one message path", () => {
       fromWorkspaceId: "creator-ws",
       payloadMessageId: payloadRow!.id,
     });
+  });
+
+  // The prompt names a creator only where a message to it gets through: the isolation rule the
+  // prompt reads (isMessagingIsolatedUsingIndex) agrees with the send's own refusal.
+  test.each([
+    { name: "a plain sub-agent", sender: "plain-child", creator: "creator-ws", isolated: false },
+    { name: "a best-of candidate", sender: "candidate", creator: "creator-ws", isolated: true },
+    {
+      name: "a sub-agent of a candidate",
+      sender: "under-candidate",
+      creator: "candidate",
+      isolated: true,
+    },
+    {
+      name: "a sub-agent of a workflow task",
+      sender: "under-workflow",
+      creator: "workflow-child",
+      isolated: true,
+    },
+  ])("$name reaches its creator exactly when the isolation rule allows it", async (row) => {
+    const config = await createTestConfig(rootDir);
+    const projectPath = path.join(rootDir, "repo");
+    const running = { runtimeConfig: { type: "local" as const }, taskStatus: "running" as const };
+    await saveWorkspaces(
+      config,
+      projectPath,
+      [
+        projectWorkspace(projectPath, "root", "creator-ws"),
+        projectWorkspace(projectPath, "plain-child", "plain-child", {
+          parentWorkspaceId: "creator-ws",
+          ...running,
+        }),
+        projectWorkspace(projectPath, "candidate", "candidate", {
+          parentWorkspaceId: "creator-ws",
+          bestOf: { groupId: "group-1", index: 0, total: 2 },
+          ...running,
+        }),
+        projectWorkspace(projectPath, "under-candidate", "under-candidate", {
+          parentWorkspaceId: "candidate",
+          ...running,
+        }),
+        projectWorkspace(projectPath, "workflow-child", "workflow-child", {
+          parentWorkspaceId: "creator-ws",
+          workflowTask: { runId: "run-1", stepId: "step-1" },
+          ...running,
+        }),
+        projectWorkspace(projectPath, "under-workflow", "under-workflow", {
+          parentWorkspaceId: "workflow-child",
+          ...running,
+        }),
+      ],
+      testTaskSettings()
+    );
+    const { workspaceService } = createWorkspaceServiceMocks({
+      sendMessage: acceptingSendMessage(),
+    });
+    const { taskService } = createTaskServiceHarness(config, { workspaceService });
+
+    const sent = await taskService.sendAgentTreeMessage(
+      row.sender,
+      row.creator,
+      "Status: halfway."
+    );
+
+    expect(
+      isMessagingIsolatedUsingIndex(
+        buildAgentTaskIndex(config.loadConfigOrDefault()),
+        row.sender,
+        () => undefined
+      )
+    ).toBe(row.isolated);
+    expect(sent.success).toBe(!row.isolated);
+    if (!sent.success) expect(sent.error.code).toBe("refused");
   });
 });

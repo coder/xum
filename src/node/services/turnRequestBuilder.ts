@@ -4,6 +4,7 @@ import {
   lazyFileToolSandboxGate,
 } from "@/node/services/agentSandbox/fileToolSandbox";
 import { nodeClock, type HostClock } from "@/node/utils/hostClock";
+import { buildAgentTaskIndex, isMessagingIsolatedUsingIndex } from "@/node/services/agentTaskIndex";
 import { withExecutionScope } from "./tools/withExecutionScope";
 import { getArtifactShelfRoot } from "@/node/services/artifactShelf";
 import { usesInstallationScopedPlans } from "@/common/utils/planStorage";
@@ -1071,7 +1072,7 @@ function systemPromptToolsetOf(
   tools: Record<string, Tool>,
   activeToolPolicy: ToolPolicy | undefined,
   bridged: Readonly<Record<string, Tool>> | undefined,
-  isSubagent: boolean
+  creatorMessagingAllowed: boolean
 ): SystemPromptToolset {
   const commonXumTools = bridged === undefined ? [] : commonXumToolsOf(bridgedToolNames(bridged));
   return {
@@ -1082,7 +1083,7 @@ function systemPromptToolsetOf(
     ),
     commonXumTools,
     creatorReachable:
-      isSubagent &&
+      creatorMessagingAllowed &&
       (bridged === undefined
         ? toolUsable("task_send_message", tools.task_send_message !== undefined, activeToolPolicy)
         : commonXumTools.includes("task_send_message")),
@@ -1117,12 +1118,12 @@ function agentReportOutputSchema(metadata: WorkspaceMetadata, legacyInvalid: boo
  * systemPromptToolsetOf finds it after policy. A wrong guess costs only the post-policy rebuild.
  */
 function expectedCreatorReachable(
-  isSubagent: boolean,
+  creatorMessagingAllowed: boolean,
   toolMode: ToolMode,
   activeToolPolicy: ToolPolicy | undefined,
   commonXumTools: readonly CommonXumTool[]
 ): boolean {
-  if (!isSubagent) return false;
+  if (!creatorMessagingAllowed) return false;
   return toolMode === "bashOnly"
     ? commonXumTools.includes("task_send_message")
     : toolUsable("task_send_message", true, activeToolPolicy);
@@ -3041,6 +3042,16 @@ export class TurnRequestBuilder {
     // Build provisional agent context before tool policy finalizes the toolset.
     // Rebuild after policy application so guidance only describes available tools.
     const buildStreamSystemContextStartedAt = this.hostClock.nowMs();
+    // A workflow-owned or best-of task's sends are refused, and so are those of a task under one,
+    // so its prompt names no creator.
+    const creatorMessagingAllowed =
+      isSubagentWorkspace &&
+      metadata.workflowTask == null &&
+      metadata.bestOf == null &&
+      (metadata.parentWorkspaceId == null ||
+        !isMessagingIsolatedUsingIndex(buildAgentTaskIndex(cfg), metadata.parentWorkspaceId, (id) =>
+          this.dependencies.config.getLegacyTaskVariantGroup(id)
+        ));
     const prePolicyCommonXumTools = expectedCommonXumTools(
       toolMode,
       effectiveToolPolicy,
@@ -3051,7 +3062,7 @@ export class TurnRequestBuilder {
       statusUpdateToolAvailable: statusPageAgentActive,
       commonXumTools: prePolicyCommonXumTools,
       creatorReachable: expectedCreatorReachable(
-        isSubagentWorkspace,
+        creatorMessagingAllowed,
         toolMode,
         effectiveToolPolicy,
         prePolicyCommonXumTools
@@ -3817,7 +3828,7 @@ export class TurnRequestBuilder {
           callableTools(),
           effectiveToolPolicy,
           bridgeTools,
-          isSubagentWorkspace
+          creatorMessagingAllowed
         );
         const canReuseSystemContext =
           options.reusePrePolicySystemContext &&
