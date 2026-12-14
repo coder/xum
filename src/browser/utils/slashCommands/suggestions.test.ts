@@ -20,22 +20,6 @@ describe("resolveSlashCommandExperimentValue", () => {
       })
     ).toBe(true);
   });
-
-  it("requires the PTC parent flag for rlm-mode", () => {
-    // The backend refuses /refine unless RLM AND PTC are on, so the
-    // sub-flag alone must not surface the command.
-    expect(
-      resolveSlashCommandExperimentValue(EXPERIMENT_IDS.RLM, {
-        rlm: true,
-      })
-    ).toBe(false);
-    expect(
-      resolveSlashCommandExperimentValue(EXPERIMENT_IDS.RLM, {
-        rlm: true,
-        programmaticToolCalling: true,
-      })
-    ).toBe(true);
-  });
 });
 
 describe("getSlashCommandSuggestions", () => {
@@ -84,16 +68,12 @@ describe("getSlashCommandSuggestions", () => {
 
     expect(labels).toContain("/heartbeat");
     expect(labels).not.toContain("/dream");
-    expect(labels).not.toContain("/refine");
     // `/goal` graduated to GA — it must surface regardless of experiment state.
     expect(labels).toContain("/goal");
   });
 
   it("shows experiment-gated commands when their experiments are enabled", () => {
-    const enabledExperiments = new Set<ExperimentId>([
-      EXPERIMENT_IDS.MEMORY_CONSOLIDATION,
-      EXPERIMENT_IDS.RLM,
-    ]);
+    const enabledExperiments = new Set<ExperimentId>([EXPERIMENT_IDS.MEMORY_CONSOLIDATION]);
     const suggestions = getSlashCommandSuggestions("/", {
       isExperimentEnabled: (experimentId) => enabledExperiments.has(experimentId),
     });
@@ -101,7 +81,6 @@ describe("getSlashCommandSuggestions", () => {
 
     expect(labels).toContain("/heartbeat");
     expect(labels).toContain("/dream");
-    expect(labels).toContain("/refine");
     // `/goal` is always available post-GA.
     expect(labels).toContain("/goal");
   });
