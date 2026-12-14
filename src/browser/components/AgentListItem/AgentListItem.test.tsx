@@ -92,6 +92,7 @@ type MockWorkspaceSidebarState = ReturnType<typeof WorkspaceStoreModule.useWorks
 let latestUseDragSpec: (() => { item?: () => Record<string, unknown> }) | null = null;
 let mockWorkspaceUnreadState: MockWorkspaceUnreadState;
 let mockWorkspaceSidebarState: MockWorkspaceSidebarState;
+let mockRowMenuOpen = false;
 
 function createWorkspaceUnreadState(
   overrides: Partial<MockWorkspaceUnreadState> = {}
@@ -253,7 +254,7 @@ function installAgentListItemTestDoubles() {
     ...actualContextMenuPosition,
     useContextMenuPosition: () => ({
       position: null,
-      isOpen: false,
+      isOpen: mockRowMenuOpen,
       onContextMenu: () => undefined,
       onOpenChange: () => undefined,
       touchHandlers: {
@@ -324,6 +325,7 @@ function renderWorkspaceItem(
     completedChildrenExpanded?: boolean;
     onToggleCompletedChildren?: (workspaceId: string) => void;
     onSelectWorkspace?: (selection: WorkspaceSelection) => void;
+    onArchiveWorkspace?: (workspaceId: string) => Promise<void>;
     projectBadgeName?: string;
     projectBadgeIcon?: string;
   } = {}
@@ -350,7 +352,7 @@ function renderWorkspaceItem(
       onToggleCompletedChildren={options.onToggleCompletedChildren}
       onSelectWorkspace={options.onSelectWorkspace ?? (() => undefined)}
       onForkWorkspace={() => Promise.resolve()}
-      onArchiveWorkspace={() => Promise.resolve()}
+      onArchiveWorkspace={options.onArchiveWorkspace ?? (() => Promise.resolve())}
       onCancelCreation={() => Promise.resolve()}
     />,
     { wrapper: RowProvidersWrapper }
@@ -376,6 +378,7 @@ describe("AgentListItem", () => {
     cleanupDom = installDom();
     mockWorkspaceUnreadState = createWorkspaceUnreadState();
     mockWorkspaceSidebarState = createWorkspaceSidebarState();
+    mockRowMenuOpen = false;
     installAgentListItemTestDoubles();
     /* eslint-disable @typescript-eslint/no-require-imports */
     ({ AgentListItem } = require("./AgentListItem?agent-list-item-test=1") as {
@@ -1154,6 +1157,31 @@ describe("AgentListItem", () => {
     expect(topSegment.getAttribute("style")).toContain(`left: ${left}`);
     expect(elbow.getAttribute("style")).toContain(`left: ${left}`);
     expect(elbow.getAttribute("style")).toContain(`width: ${width}`);
+  });
+
+  test.each([
+    { kind: "a created workspace keeps", link: { creatorWorkspaceId: "creator" }, keeps: true },
+    {
+      kind: "a sub-agent lacks",
+      link: { parentWorkspaceId: "creator", creatorWorkspaceId: "creator" },
+      keeps: false,
+    },
+  ])("nested under its creator, $kind Archive and the heartbeat icon", ({ link, keeps }) => {
+    mockRowMenuOpen = true;
+    const onArchiveWorkspace = mock(() => Promise.resolve());
+    const { row } = renderWorkspaceItem({
+      metadata: { ...createHeartbeatMetadata(), ...link },
+      rowRenderMeta: SUBAGENT_ROW_META,
+      onArchiveWorkspace,
+    });
+
+    expect(within(row).queryByTestId("heartbeat-icon") != null).toBe(keeps);
+    const archiveItem = Array.from(document.body.querySelectorAll("button")).find((button) =>
+      button.textContent?.includes("Archive workspace")
+    );
+    expect(archiveItem != null).toBe(keeps);
+    archiveItem?.click();
+    expect(onArchiveWorkspace).toHaveBeenCalledTimes(keeps ? 1 : 0);
   });
 
   test("keeps the sub-agent elbow active during live interrupted-state fallback", () => {
