@@ -4686,7 +4686,8 @@ export class AgentSession {
       projectPath: derivedProjectPath,
       namedWorkspacePath: normalizedWorkspacePath,
       runtimeConfig: runtimeConfig ?? DEFAULT_RUNTIME_CONFIG,
-      ...(taskOutputSchema !== undefined ? { taskOutputSchema } : {}),
+      // Undefined without --output-schema: the config entry then has no such field.
+      taskOutputSchema,
     };
 
     // Write metadata directly to config.json (single source of truth)

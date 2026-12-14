@@ -1130,6 +1130,21 @@ function isCreatorMessagingAllowed(
 }
 
 /**
+ * Whether the turn will have agent_report, before the toolset exists, as systemPromptToolsetOf
+ * finds it after policy: it registers for a resolved schema. A legacy-invalid workflow schema
+ * registers none; a wrong guess costs only the post-policy rebuild.
+ */
+function expectedStructuredResultRequired(
+  metadata: WorkspaceMetadata,
+  activeToolPolicy: ToolPolicy | undefined
+): boolean {
+  return (
+    resolveTaskOutputSchema(metadata) !== undefined &&
+    toolUsable("agent_report", true, activeToolPolicy)
+  );
+}
+
+/**
  * Whether a sub-agent will have task_send_message, before the toolset exists, as
  * systemPromptToolsetOf finds it after policy. A wrong guess costs only the post-policy rebuild.
  */
@@ -3073,11 +3088,7 @@ export class TurnRequestBuilder {
         effectiveToolPolicy,
         prePolicyCommonXumTools
       ),
-      // agent_report registers for a resolved schema. A legacy-invalid workflow schema registers
-      // none: a wrong guess costs only the post-policy rebuild.
-      structuredResultRequired:
-        resolveTaskOutputSchema(metadata) !== undefined &&
-        toolUsable("agent_report", true, effectiveToolPolicy),
+      structuredResultRequired: expectedStructuredResultRequired(metadata, effectiveToolPolicy),
     };
     const prePolicyStreamSystemContext = await buildStreamSystemContextForToolset(prePolicyToolset);
     recordStartupPhaseTiming("buildStreamSystemContextMs", buildStreamSystemContextStartedAt);
