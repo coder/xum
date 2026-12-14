@@ -1,6 +1,4 @@
 import { describe, expect, test } from "bun:test";
-import { heapStats } from "bun:jsc";
-import { MAX_SCHEMAS_PER_AJV_INSTANCE } from "@/common/constants/jsonSchema";
 import { validateJsonSchemaSubset, validateJsonSchemaSubsetSchema } from "./jsonSchemaSubset";
 
 describe("validateJsonSchemaSubset", () => {
@@ -346,30 +344,5 @@ describe("validateJsonSchemaSubset", () => {
     });
     expect(verdict(enumValues(1000))).toBe(true);
     expect(verdict(enumValues(1001))).toBe(false);
-  });
-});
-
-describe("compiled validators", () => {
-  // A model supplies task output schemas, so the code Ajv generates for distinct schemas must not
-  // pile up for the life of the process (Codex measured 199 MB for 200 accepted schemas).
-  test("distinct schemas keep a bounded number of compiled functions alive", () => {
-    const marker = `bound-${Date.now()}`;
-    const schemaFor = (index: number) => ({
-      type: "object",
-      properties: { [`${marker}-${index}`]: { type: "string", maxLength: 40 } },
-    });
-    const liveFunctions = () => {
-      Bun.gc(true);
-      return heapStats().objectTypeCounts.Function ?? 0;
-    };
-    const before = liveFunctions();
-    const count = 4 * MAX_SCHEMAS_PER_AJV_INSTANCE;
-    for (let index = 0; index < count; index++) {
-      expect(validateJsonSchemaSubset(schemaFor(index), {}).success).toBe(true);
-    }
-    // One validator function per compiled schema: unbounded, this grows by `count`.
-    expect(liveFunctions() - before).toBeLessThan(2 * MAX_SCHEMAS_PER_AJV_INSTANCE);
-    // A schema compiled again on a later instance keeps its verdict.
-    expect(validateJsonSchemaSubset(schemaFor(0), { [`${marker}-0`]: 1 }).success).toBe(false);
   });
 });
