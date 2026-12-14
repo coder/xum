@@ -113,7 +113,10 @@ function injectSkillNameIntoFrontmatter(content: string, skillName: string): str
 
 /** Create or update files in the contextual skills directory. */
 export const createAgentSkillWriteTool: ToolFactory = (config: ToolConfiguration) =>
-  tool({
+  makeAgentSkillWriteTool(config);
+
+function makeAgentSkillWriteTool(config: ToolConfiguration): ReturnType<ToolFactory> {
+  return tool({
     description: TOOL_DEFINITIONS.agent_skill_write.description,
     inputSchema: TOOL_DEFINITIONS.agent_skill_write.schema,
     execute: async (
@@ -476,3 +479,4 @@ export const createAgentSkillWriteTool: ToolFactory = (config: ToolConfiguration
       }
     },
   });
+}
