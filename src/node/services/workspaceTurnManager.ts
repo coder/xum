@@ -438,6 +438,14 @@ export interface WorkspaceTurnCreateArgs {
    */
   sendIdentities?: SendIdentity[];
   /**
+   * Internal-only: the prompt triggers agent-message payload rows already appended to the
+   * target's history (an agent message that reawakens an inactive sub-agent). The send skips
+   * on-send compaction, as AgentSession does for pre-turn rows: the summary would replace the
+   * payload, and the turn would answer a trigger whose message is gone. Mid-stream forcing
+   * still guards the context limit.
+   */
+  followsPayloadRows?: true;
+  /**
    * Internal-only: a reported sub-agent's own background monitor started this turn, after the
    * final report at this time. The turn's reports reach the parent marked late.
    */
@@ -448,6 +456,22 @@ export interface WorkspaceTurnCreateArgs {
    * child sends its creator with task_send_message reach it, and the child's prompt says so.
    */
   silentLate?: true;
+}
+
+/**
+ * The send ids of a workspace turn's prompt, and whether its send skips on-send compaction:
+ * the compaction follow-up would carry the prompt without those ids, and it would summarize
+ * away payload rows the prompt triggers (see sendIdentities and followsPayloadRows).
+ */
+function workspaceTurnSendFields(
+  args: Pick<WorkspaceTurnCreateArgs, "sendIdentities" | "followsPayloadRows">
+): { sendIdentities?: SendIdentity[]; skipOnSendCompaction?: true } {
+  return {
+    ...(args.sendIdentities != null ? { sendIdentities: args.sendIdentities } : {}),
+    ...(args.sendIdentities != null || args.followsPayloadRows === true
+      ? { skipOnSendCompaction: true as const }
+      : {}),
+  };
 }
 
 /**
@@ -2476,9 +2500,7 @@ export class WorkspaceTurnManager {
         acceptanceOrigin: "automatic",
         startStreamInBackground: true,
         requireIdle: !queuedForExistingWorkspace,
-        ...(args.sendIdentities != null
-          ? { sendIdentities: args.sendIdentities, skipOnSendCompaction: true }
-          : {}),
+        ...workspaceTurnSendFields(args),
         onCanceled: async (reason) => {
           const current = await this.taskHandleStore.getWorkspaceTurn(ownerWorkspaceId, handleId);
           if (

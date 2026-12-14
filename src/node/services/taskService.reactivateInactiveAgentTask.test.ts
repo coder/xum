@@ -604,6 +604,8 @@ describe("TaskService.reactivateInactiveAgentTask", () => {
       workspace: { mode: "existing", workspaceId: CHILD, queueDispatchMode: "turn-end" },
       allowAgentWorkspace: true,
       attentionPolicy: "notify_on_terminal",
+      // The pre-turn row is already in history: the turn must not compact it away on receipt.
+      followsPayloadRows: true,
       sendIdentities: [
         { id: sendId ?? "none", digest: computeSendDigest({ message: BRIEF }), unpublished: true },
       ],

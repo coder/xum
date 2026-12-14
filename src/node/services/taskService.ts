@@ -1149,6 +1149,16 @@ function agentMessagePayloadRow(prepared: {
 type WorkspaceTurnTriggerCorrelation = Extract<MuxMessageMetadata, { type: "workspace-turn-task" }>;
 
 /**
+ * A reactivation turn's flag for the payload rows stageReactivation appended before it: compacting
+ * on receipt would summarize them away (WorkspaceTurnCreateArgs.followsPayloadRows).
+ */
+function followsPayloadRowsField(
+  preTurnMessages: readonly MuxMessage[] | undefined
+): { followsPayloadRows?: true } {
+  return (preTurnMessages?.length ?? 0) > 0 ? { followsPayloadRows: true } : {};
+}
+
+/**
  * An agent message trigger's metadata: its attribution, carried on the target's workspace-turn
  * correlation when it runs one, so the trigger continues that turn and the transcript folds the
  * trigger into its payload card. A send that is no agent message keeps the correlation alone.
@@ -11678,6 +11688,7 @@ export class TaskService implements AgentTaskIntegration {
       allowAgentWorkspace: true,
       attentionPolicy: "notify_on_terminal",
       ...(params.sendMessage != null ? { sendMessage: params.sendMessage } : {}),
+      ...followsPayloadRowsField(params.preTurnMessages),
       ...(lateAfter != null ? { lateAfter } : {}),
       ...silentLate,
       ...(agentTaskAi != null ? { agentTaskAi } : {}),
