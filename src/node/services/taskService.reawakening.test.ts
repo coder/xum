@@ -844,7 +844,7 @@ describe("TaskService", () => {
     expect(sendMessage).toHaveBeenCalledTimes(1);
   });
 
-  test("sendAgentTreeMessage never correlates a descendant with another workspace's delegated turn", async () => {
+  test("sendAgentTreeMessage never correlates a sub-agent created before another workspace's delegated turn with it", async () => {
     const config = await createTestConfig(rootDir);
     const projectPath = path.join(rootDir, "repo");
 
@@ -857,6 +857,10 @@ describe("TaskService", () => {
         projectWorkspace(projectPath, "child-a", "child-a", {
           parentWorkspaceId: "tree-root",
           taskStatus: "running",
+          // Created by the root before owner-ws delegated its turn: its work is not that turn's
+          // (#5263). A sub-agent created during the turn continues it instead
+          // (taskService.delegatedTurnPeerDelivery.test.ts).
+          createdAt: "2026-01-01T00:00:00.000Z",
         }),
       ],
       testTaskSettings()
@@ -867,7 +871,7 @@ describe("TaskService", () => {
     // Creation-time reservation on the ROOT: the record is persisted as running BEFORE the
     // owner's requireIdle send passes admission. Correlating a peer trigger with it would let
     // that trigger's stream-end settle the owner's unaccepted handle as the delegated result.
-    // Once accepted, the turn stays owner-only (#4997): the descendant waits for it either way.
+    // Once accepted, the turn stays owner-only for this older sub-agent (#4997): it waits either way.
     // owner-ws created the root; its delegated turn there is still a reservation.
     const delegated = await startLiveWorkspaceTurn(taskService, config, {
       ownerWorkspaceId: "owner-ws",
