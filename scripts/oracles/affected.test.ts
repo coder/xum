@@ -1,9 +1,11 @@
 // Cases for scripts/oracles/affected.mjs, which picks the oracle gap checks a diff needs.
 import { expect, test } from "bun:test";
-import { createRequire } from "node:module";
+import { spawnSync } from "node:child_process";
 import * as path from "node:path";
 import {
+  loadAnalysis,
   makefileOracleParts,
+  onlyArgs,
   parseCli,
   parseHunks,
   plannerArgv,
@@ -57,7 +59,6 @@ function plan(change: {
   reads?: [string, string[]][];
   globalReasons?: string[];
   named?: string[];
-  onlyLimit?: number;
 }) {
   return planRuns({
     sources: [X, Y, Z],
@@ -69,18 +70,8 @@ function plan(change: {
     reads: new Map((change.reads ?? []).map(([o, files]) => [o, new Set([o, ...files])])),
     globalReasons: change.globalReasons ?? [],
     named: change.named,
-    // Most cases check the source-scoped fallback; the --only cases raise the limit.
-    onlyLimit: change.onlyLimit ?? 0,
   });
 }
-
-test("a changed oracle judges every mutant of its sources, with every owner of those mutants", () => {
-  const result = scoped(plan({ changedFiles: [A] }));
-  // y.ts:20 is A's and B's, so B judges with A, and B's other y.ts mutant comes with the source.
-  expect(result.runs).toEqual([
-    { kind: "every-line", oracles: [A, B], sources: [X, Y], mutants: 4 },
-  ]);
-});
 
 test("changed lines judge only the mutants on them, with only their owners", () => {
   // Line 41 is inside the unowned y.ts:40-42 mutant; line 51 is inside C's z.ts:50-52 mutant.
@@ -93,26 +84,8 @@ test("changed lines judge only the mutants on them, with only their owners", () 
       ],
     })
   );
-  expect(result.runs).toEqual([
-    { kind: "changed-lines", oracles: [B, C], sources: [Y, Z], mutants: 2 },
-  ]);
+  expect(result.run).toEqual({ oracles: [B, C], sources: [Y, Z], ids: [`${Y}:L30`, `${Z}:L50`] });
   expect(result.unownedOnChangedLines).toBe(1);
-});
-
-test("a source judged on every line is not judged again by its changed lines", () => {
-  const result = scoped(
-    plan({
-      changedFiles: [A, Y, Z],
-      changedLines: [
-        [Y, [30]],
-        [Z, [50]],
-      ],
-    })
-  );
-  expect(result.runs.map((run) => [run.kind, run.sources])).toEqual([
-    ["every-line", [X, Y]],
-    ["changed-lines", [Z]],
-  ]);
 });
 
 test("a changed test-side file rewrites the oracles that read it; a changed src file only runs laws", () => {
@@ -128,7 +101,7 @@ test("a changed test-side file rewrites the oracles that read it; a changed src 
     })
   );
   expect([...result.rewritten.keys()]).toEqual([C]);
-  expect(result.runs).toEqual([{ kind: "every-line", oracles: [C], sources: [Z], mutants: 1 }]);
+  expect(result.run).toEqual({ oracles: [C], sources: [Z], ids: [`${Z}:L50`] });
   expect(result.lawsOnly.map(([oracle]) => oracle)).toEqual([B]);
 });
 
@@ -143,7 +116,7 @@ test("an oracle that judges in a run is not listed again for its laws", () => {
       ],
     })
   );
-  expect(result.runs).toEqual([{ kind: "changed-lines", oracles: [B], sources: [Y], mutants: 1 }]);
+  expect(result.run).toEqual({ oracles: [B], sources: [Y], ids: [`${Y}:L30`] });
   expect(result.lawsOnly.map(([oracle]) => oracle)).toEqual([C]);
 });
 
@@ -151,33 +124,31 @@ test("a deletion-only hunk rewrites the owners of the code around it", () => {
   const result = scoped(
     plan({ changedFiles: [Z], deletions: [{ source: Z, line: 51, owners: [C] }] })
   );
-  expect(result.runs).toEqual([{ kind: "every-line", oracles: [C], sources: [Z], mutants: 1 }]);
+  expect(result.run).toEqual({ oracles: [C], sources: [Z], ids: [`${Z}:L50`] });
 });
 
-test("with room for --only, one run judges exactly the rewritten oracle's mutants and the changed lines", () => {
-  // A owns x.ts:10, x.ts:11 and (with B) y.ts:20; z.ts:50 is on a changed line. B's own y.ts:30
-  // cannot change verdict: no rewritten oracle owns it and its line did not change.
-  const result = scoped(
-    plan({ changedFiles: [A, Z], changedLines: [[Z, [50]]], onlyLimit: 10_000 })
-  );
-  expect(result.runs).toEqual([
-    {
-      kind: "only",
-      oracles: [A, B, C],
-      sources: [X, Y, Z],
-      mutants: 4,
-      ids: [`${X}:L10`, `${X}:L11`, `${Y}:L20`, `${Z}:L50`],
-    },
+test("one run judges exactly the rewritten oracle's mutants and the changed lines, with every owner of them", () => {
+  // A owns x.ts:10, x.ts:11 and (with B) y.ts:20, so B judges with A; z.ts:50 is on a changed
+  // line. B's own y.ts:30 cannot change verdict: no rewritten oracle owns it and its line did not change.
+  const result = scoped(plan({ changedFiles: [A, Z], changedLines: [[Z, [50]]] }));
+  expect(result.run).toEqual({
+    oracles: [A, B, C],
+    sources: [X, Y, Z],
+    ids: [`${X}:L10`, `${X}:L11`, `${Y}:L20`, `${Z}:L50`],
+  });
+});
+
+test("--only values hold at most 120,000 bytes each, and every id once", () => {
+  // "é" is 2 bytes: 60,000 bytes, a comma and 59,999 bytes fill one value exactly.
+  const wide = "é".repeat(30_000);
+  expect(onlyArgs([wide, "y".repeat(59_999)])).toEqual(["--only", `${wide},${"y".repeat(59_999)}`]);
+  // One byte more starts a second value.
+  expect(onlyArgs([wide, "y".repeat(60_000), "z"])).toEqual([
+    "--only",
+    wide,
+    "--only",
+    `${"y".repeat(60_000)},z`,
   ]);
-});
-
-test("ids longer than one argument fall back to runs scoped by source", () => {
-  const ids = [`${X}:L10`, `${X}:L11`, `${Y}:L20`].join(",");
-  // The limit counts each id and its comma; one byte short of the three ids forces the fallback.
-  const fits = scoped(plan({ changedFiles: [A], onlyLimit: ids.length + 1 }));
-  const over = scoped(plan({ changedFiles: [A], onlyLimit: ids.length }));
-  expect(fits.runs.map((run) => run.kind)).toEqual(["only"]);
-  expect(over.runs.map((run) => run.kind)).toEqual(["every-line"]);
 });
 
 test("a rewritten oracle that owns no mutant still runs its laws", () => {
@@ -194,7 +165,7 @@ test("a rewritten oracle that owns no mutant still runs its laws", () => {
       globalReasons: [],
     })
   );
-  expect(result.runs).toEqual([]);
+  expect(result.run).toBeNull();
   expect(result.lawsOnly.map(([oracle]) => oracle)).toEqual([D]);
 });
 
@@ -206,7 +177,7 @@ test("a change every run sees runs the full check", () => {
 
 test("an unrelated change runs nothing", () => {
   const result = scoped(plan({ changedFiles: ["docs/readme.md"], reads: [[A, ["src/other.ts"]]] }));
-  expect(result.runs).toEqual([]);
+  expect(result.run).toBeNull();
   expect(result.lawsOnly).toEqual([]);
 });
 
@@ -233,11 +204,9 @@ test("Makefile parts: the source list and the test-oracles recipe", () => {
   });
 });
 
-test("runtime imports leave out type-only imports and re-exports", () => {
-  const require = createRequire(
-    path.join(import.meta.dir, "../../node_modules/@tanstack/oracles/oracle-gaps/check.mjs")
-  );
-  const ts = require("typescript-for-tanstack-oracles") as unknown;
+test("runtime imports leave out type-only imports and re-exports", async () => {
+  // The TypeScript the planner loads from oracle-gaps.
+  const { ts } = (await loadAnalysis()) as { ts: unknown };
   const text = [
     'import type { T } from "./typeOnly";',
     'import { type U, type V } from "./allTypes";',
@@ -290,4 +259,27 @@ test("an oracle-gaps option that sets the planned scope is refused", () => {
   expect(() => parseCli([...caller, "--only", "x.ts:M1"])).toThrow("--only");
   expect(() => parseCli([...caller, "--diff-base=HEAD"])).toThrow("--diff-base");
   expect(() => parseCli([...caller, "--contexts", "8"])).not.toThrow();
+});
+
+test("a run ends with its done line even when it fails, and a dry run prints none", () => {
+  // A base that does not resolve fails before any planning, so this spawns no planner.
+  const cli = (...extra: string[]) =>
+    spawnSync(
+      "node",
+      [
+        path.join(import.meta.dir, "affected.mjs"),
+        "--base",
+        "no-such-rev",
+        "--sources",
+        X,
+        ...extra,
+      ],
+      { encoding: "utf8" }
+    );
+  const run = cli();
+  expect(run.status).toBe(2);
+  expect(run.stdout.trimEnd().split("\n").at(-1)).toBe("oracle-affected: done 2");
+  const dry = cli("--dry-run");
+  expect(dry.status).toBe(2);
+  expect(dry.stdout).not.toContain("oracle-affected: done");
 });
