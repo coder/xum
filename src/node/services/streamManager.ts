@@ -135,6 +135,18 @@ export interface StreamManagerOptions {
   hostClock?: HostClock;
 }
 
+/**
+ * Input that waits for a settled step (an owed bash-monitor wake) queues before the queued-input
+ * check reads the queue. An abort ends the wait: the code that aborted can hold what it needs.
+ */
+async function queueSettledStepInput(
+  request: Pick<StreamRequestConfig, "queueSettledStepInput">,
+  abortSignal: AbortSignal | undefined
+): Promise<void> {
+  const queued = request.queueSettledStepInput?.();
+  if (queued != null) await raceWithAbortAndTimeout(queued, { signal: abortSignal });
+}
+
 /** The request fields the stop conditions read, and the stop cause they record. */
 type StopWhenRequest = Pick<
   StreamRequestConfig,
@@ -990,11 +1002,7 @@ export class StreamManager {
         return true;
     }
     if (hasSuccessfulRequiredToolResult(options, requiredPatterns)) return false;
-    // Input that waits for a settled step (an owed bash-monitor wake) queues here, so the check
-    // below sees it. An abort ends the wait: the code that aborted can hold what the hook needs.
-    const boundaryInput = request.queueSettledStepInput?.();
-    if (boundaryInput != null)
-      await raceWithAbortAndTimeout(boundaryInput, { signal: abortSignal });
+    await queueSettledStepInput(request, abortSignal);
     const queuedInput = request.getQueuedInputStopCause?.();
     if (queuedInput != null) {
       request.stopCause ??= queuedInput;

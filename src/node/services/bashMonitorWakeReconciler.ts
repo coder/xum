@@ -236,6 +236,25 @@ interface DispatchState {
   queued?: true;
 }
 
+/**
+ * Whether the dispatch in flight stands for these outstanding signals: the same facts, or a queued
+ * wake whose signals are all still owed. A queued wake already ended its turn's step: withdrawn
+ * for newer facts, it would leave that turn without a successor (#4065). Newer facts wake after
+ * its acceptance; only the consumption of what it names, a Stop or a discard withdraws it.
+ */
+function dispatchStands(
+  dispatch: DispatchState | undefined,
+  signature: string,
+  signals: readonly DerivedSignal[]
+): boolean {
+  if (dispatch == null || dispatch.controller.signal.aborted) return false;
+  if (dispatch.signature === signature) return true;
+  const outstanding = new Set(signals.map((signal) => signal.key));
+  return (
+    dispatch.queued === true && dispatch.signals.every((signal) => outstanding.has(signal.key))
+  );
+}
+
 /** Identity a persisted wake row carries per process, see buildMetadata. */
 export type DeliveredWakeRecord = Pick<BashMonitorWakeDisplayRecord, "processId" | "wakeUpdatedAt">;
 
@@ -786,20 +805,7 @@ export class BashMonitorWakeReconciler {
           signal.unreadBytes,
         ])
       );
-      if (state.dispatch?.signature === signature && !state.dispatch.controller.signal.aborted) {
-        return undefined;
-      }
-      // A queued wake already ended its turn's step: withdrawn for newer facts, it would leave
-      // that turn without a successor (#4065). Newer facts wake after its acceptance; only the
-      // consumption of what it names, a Stop or a discard withdraws it.
-      const outstanding = new Set(signals.map((signal) => signal.key));
-      if (
-        state.dispatch?.queued === true &&
-        !state.dispatch.controller.signal.aborted &&
-        state.dispatch.signals.every((signal) => outstanding.has(signal.key))
-      ) {
-        return undefined;
-      }
+      if (dispatchStands(state.dispatch, signature, signals)) return undefined;
       state.dispatch?.controller.abort();
       const next: DispatchState = {
         id: randomUUID(),
