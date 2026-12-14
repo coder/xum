@@ -16,6 +16,7 @@ function harness(options: { removing?: boolean } = {}) {
   const registry = {
     upsert: mock((_payload: MonitorArmedPayload) => Promise.resolve()),
     remove: mock(() => Promise.resolve()),
+    updateDurable: mock(() => Promise.resolve()),
     recordTerminal: mock(() => Promise.resolve()),
     recordLost: mock((..._args: unknown[]) => Promise.resolve()),
   };
@@ -51,6 +52,30 @@ describe("BashMonitorPersistence", () => {
     release();
     await drain;
     expect(persisted).toEqual(["ws"]);
+  });
+
+  test("a canceled watcher run keeps its row, a canceled plain monitor loses it", async () => {
+    const { persistence, registry } = harness();
+    const durable = {
+      name: "ci",
+      script: "make test",
+      cwd: "/work",
+      context: "reset" as const,
+      cooldownMs: 0,
+      failures: 0,
+    };
+    persistence.onMonitorStopped("ws", {
+      processId: "proc-2",
+      reason: "canceled",
+      armMetadata: { ...armed, processId: "proc-2", durable },
+    });
+    persistence.onMonitorStopped("ws", {
+      processId: "proc-1",
+      reason: "canceled",
+      armMetadata: armed,
+    });
+    await persistence.drainBashMonitorPersistence("ws");
+    expect(registry.remove.mock.calls).toEqual([["ws", "proc-1", armed.createdAt]] as never);
   });
 
   test("a removing workspace persists nothing", async () => {

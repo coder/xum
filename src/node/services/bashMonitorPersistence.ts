@@ -15,7 +15,10 @@ interface FailurePersist {
 
 export interface BashMonitorPersistenceDeps {
   /** Read at call time: WorkspaceService owns the store (its tests swap it). */
-  registry(): Pick<BashMonitorRegistryStore, "upsert" | "remove" | "recordTerminal" | "recordLost">;
+  registry(): Pick<
+    BashMonitorRegistryStore,
+    "upsert" | "remove" | "recordTerminal" | "recordLost" | "updateDurable"
+  >;
   /** BashMonitorWakeReconciler.discardProcess, read at call time for the same reason. */
   discardProcess(workspaceId: string, processId: string, createdAt: string): Promise<void>;
   /** True while WorkspaceService removes the workspace: nothing more is persisted then. */
@@ -61,6 +64,34 @@ export class BashMonitorPersistence {
       }
     );
   }
+
+  readonly onWatcherProgress = (
+    arm: MonitorArmedPayload,
+    matches: number,
+    pendingOffset?: number
+  ): void => {
+    const { workspaceId, processId, createdAt } = arm;
+    const write = this.persistWithRetries(
+      workspaceId,
+      async () => {
+        await this.deps.registry().updateDurable(workspaceId, processId, createdAt, (current) => {
+          if (current.stopping || matches < (current.matches ?? 0)) return;
+          // An inline read during cooldown can settle this offset. A late retry cannot restore it.
+          if (matches === current.matches) {
+            return pendingOffset == null && current.pendingOffset != null
+              ? { pendingOffset: undefined }
+              : undefined;
+          }
+          const capped = current.maxEvents != null && matches >= current.maxEvents;
+          return { matches, pendingOffset, ...(capped ? { ended: { maxEvents: true } } : {}) };
+        });
+        return true;
+      },
+      () => false,
+      () => undefined
+    );
+    void this.trackBashMonitorPersistence(workspaceId, write);
+  };
 
   onMonitorStopped(workspaceId: string, payload: MonitorStoppedPayload): void {
     const processKey = workspaceId + "\u0000" + payload.processId;
@@ -175,13 +206,8 @@ export class BashMonitorPersistence {
     payload: MonitorStoppedPayload,
     wasCanceled: () => boolean
   ): Promise<boolean> {
+    if (payload.reason === "canceled") return await this.persistCanceled(workspaceId, payload);
     const createdAt = payload.armMetadata?.createdAt;
-    if (payload.reason === "canceled") {
-      if (createdAt == null) return false;
-      await this.deps.discardProcess(workspaceId, payload.processId, createdAt);
-      await this.deps.registry().remove(workspaceId, payload.processId, createdAt);
-      return true;
-    }
     // An exit wake has no registry record to update (see MonitorArmedPayload.exitWake), and a
     // runtime failure must not create one: its monitor-lost wake offers task_await and a filter,
     // which a bash-only model does not have. The failed exit wake ends without a wake.
@@ -197,6 +223,20 @@ export class BashMonitorPersistence {
     return true;
   }
 
+  private async persistCanceled(
+    workspaceId: string,
+    payload: MonitorStoppedPayload
+  ): Promise<boolean> {
+    const createdAt = payload.armMetadata?.createdAt;
+    if (createdAt == null) return false;
+    await this.deps.discardProcess(workspaceId, payload.processId, createdAt);
+    // Keep the row so DurableWatchers can resume the watcher or finish a pending Stop.
+    if (payload.armMetadata?.durable == null) {
+      await this.deps.registry().remove(workspaceId, payload.processId, createdAt);
+    }
+    return true;
+  }
+
   private async persistFailed(
     workspaceId: string,
     payload: MonitorStoppedPayload,
@@ -204,7 +244,8 @@ export class BashMonitorPersistence {
   ): Promise<boolean> {
     const createdAt = payload.armMetadata?.createdAt;
     if (wasCanceled()) return false;
-    if (payload.armMetadata != null) {
+    // Replaying a durable arm would reset its match allowance and undo a concurrent Stop.
+    if (payload.armMetadata != null && payload.armMetadata.durable == null) {
       await this.deps.registry().upsert(payload.armMetadata);
     }
     if (wasCanceled()) return false;

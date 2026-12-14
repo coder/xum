@@ -1482,13 +1482,13 @@ async function planDurableMonitor(
   workspaceId: string,
   durable: BackgroundProcessMonitorConfig,
   name: string
-): Promise<BackgroundMonitorPlan> {
+): Promise<BackgroundMonitorPlan | { error: string }> {
   const armLock = await config.watchers?.arming(workspaceId, name);
   try {
     await config.watchers?.stop(workspaceId, name);
   } catch (error) {
     armLock?.[Symbol.dispose]();
-    throw error;
+    return { error: getErrorMessage(error) };
   }
   // A kept-alive watcher runs until it is stopped.
   return {

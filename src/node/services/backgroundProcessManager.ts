@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { existsSync, type Dirent, type Stats } from "node:fs";
 import { execFile } from "node:child_process";
 import * as fsPromises from "node:fs/promises";
@@ -81,7 +82,7 @@ const RUNTIME_SPAWN_CLAIM_MARKER_FILENAME = ".spawn-claim";
 // is not; archive and removal must then fail closed and keep the checkout instead of waiting as
 // long as that call hangs.
 const PENDING_ADMISSION_DRAIN_TIMEOUT_MS = 60_000;
-const SPAWN_REFUSED_WHILE_SEALED_ERROR =
+export const SPAWN_REFUSED_WHILE_SEALED_ERROR =
   "This workspace's background processes are being stopped (archive, removal or session cleanup); the process was not started.";
 const MONITOR_POLL_INTERVAL_MS_LOCAL = 100;
 const MONITOR_POLL_INTERVAL_MS_REMOTE = 1_000;
@@ -536,6 +537,8 @@ export interface BackgroundProcess {
   displayName?: string; // Human-readable name (e.g., "Dev Server")
   /** True if this process is being waited on (foreground mode) */
   isForeground: boolean;
+  /** Its monitor reached max_events: a durable watcher ends once the last match's wake is accepted. */
+  eventLimitReached?: true;
   /** Tracks read position for incremental output retrieval */
   outputBytesRead: number;
   /**
@@ -625,6 +628,7 @@ export interface BackgroundProcessManagerEvents {
   "output:shown": [workspaceId: string, payload: OutputShownPayload];
   "monitor:match": [workspaceId: string, payload: MonitorMatchPayload];
   "monitor:armed": [workspaceId: string, payload: MonitorArmedPayload];
+  "monitor:progress": [arm: MonitorArmedPayload, matches: number, pendingOffset?: number];
   "monitor:stopped": [workspaceId: string, payload: MonitorStoppedPayload];
 }
 
@@ -856,6 +860,26 @@ async function recordStillNamesItsProcess(meta: SpawnRecordMeta): Promise<boolea
   if (elapsedSecs == null) return false;
   const startedAt = nodeClock.nowMs() - elapsedSecs * 1000;
   return Math.abs(startedAt - meta.startTime) <= ORPHAN_START_TOLERANCE_MS;
+}
+
+function pendingMatchOffset(
+  monitor: BackgroundProcessMonitorState,
+  shownThroughOffset: number
+): number | undefined {
+  const lastMatch = monitor.retainedMatches[monitor.retainedMatches.length - 1];
+  // An inline read can suppress the cooldown flush. Keep its offset visible for consumption
+  // until retirement, even if persisting the read failed and there is no retained batch.
+  const shownMatch =
+    monitor.armMetadata.durable != null &&
+    monitor.matchedThroughOffset > 0 &&
+    shownThroughOffset >= monitor.matchedThroughOffset;
+  return shownMatch ? monitor.matchedThroughOffset : lastMatch?.matchedThroughOffset;
+}
+
+function reachedMaxEvents(
+  monitor: Pick<BackgroundProcessMonitorState, "maxEvents" | "matchesCount">
+): boolean {
+  return monitor.maxEvents !== undefined && monitor.matchesCount >= monitor.maxEvents;
 }
 
 /** "gone" only on ESRCH: EPERM and other errors leave the group possibly alive. */
@@ -1318,7 +1342,7 @@ export class BackgroundProcessManager extends EventEmitter<BackgroundProcessMana
       ...config,
       armMetadata: options.armMetadata,
       wakeOnExit: config.wakeOnExit ?? true,
-      matchesCount: 0,
+      matchesCount: config.durable?.matches ?? 0,
       pendingLines: [],
       droppedLines: 0,
       totalDroppedLines: 0,
@@ -1359,8 +1383,11 @@ export class BackgroundProcessManager extends EventEmitter<BackgroundProcessMana
    * included, and this count also drives the chat's waiting barrier, keep-awake and cache
    * keep-warm.
    */
-  getActiveMonitorCount(workspaceId: string): number {
-    return this.countArmedWakes(workspaceId, false);
+  getActiveMonitorCount(
+    workspaceId: string,
+    purpose: "activity" | "keep-warm" = "activity"
+  ): number {
+    return this.countArmedWakes(workspaceId, purpose);
   }
 
   /**
@@ -1368,10 +1395,10 @@ export class BackgroundProcessManager extends EventEmitter<BackgroundProcessMana
    * sidebar's waiting dot reads it: Xum will wake the workspace when one exits.
    */
   getArmedExitWakeCount(workspaceId: string): number {
-    return this.countArmedWakes(workspaceId, true);
+    return this.countArmedWakes(workspaceId, "exit");
   }
 
-  private countArmedWakes(workspaceId: string, exitWakes: boolean): number {
+  private countArmedWakes(workspaceId: string, purpose: "activity" | "keep-warm" | "exit"): number {
     assert(workspaceId.length > 0, "countArmedWakes requires a workspaceId");
     let count = 0;
     for (const proc of this.processes.values()) {
@@ -1379,8 +1406,9 @@ export class BackgroundProcessManager extends EventEmitter<BackgroundProcessMana
         proc.workspaceId === workspaceId &&
         proc.status === "running" &&
         proc.monitor !== undefined &&
-        (proc.monitor.armMetadata.exitWake != null) === exitWakes &&
-        !proc.monitor.stopped
+        !proc.monitor.stopped &&
+        (proc.monitor.armMetadata.exitWake != null) === (purpose === "exit") &&
+        (purpose !== "keep-warm" || proc.monitor.armMetadata.durable?.context !== "reset")
       ) {
         count++;
       }
@@ -1862,16 +1890,11 @@ export class BackgroundProcessManager extends EventEmitter<BackgroundProcessMana
     // so final-chunk matches beyond it must not swell the combined settlement payload or report
     // totalMatches above the configured limit (the non-settled path can never exceed the cap
     // because retirement below fires exactly at it).
-    if (
-      monitor.settled &&
-      monitor.maxEvents !== undefined &&
-      monitor.matchesCount >= monitor.maxEvents
-    ) {
-      return;
-    }
+    if (monitor.settled && reachedMaxEvents(monitor)) return;
 
     const boundedLine = this.truncateMonitorLine(line);
     monitor.matchesCount++;
+    if (reachedMaxEvents(monitor)) proc.eventLimitReached = true;
     monitor.pendingLines.push(boundedLine);
     monitor.lastLines.push(boundedLine);
     // Offsets only grow, so this advances to the end of the latest matched line. Set before any
@@ -1896,7 +1919,7 @@ export class BackgroundProcessManager extends EventEmitter<BackgroundProcessMana
 
     this.scheduleMonitorFlush(proc, monitor);
 
-    if (monitor.maxEvents !== undefined && monitor.matchesCount >= monitor.maxEvents) {
+    if (reachedMaxEvents(monitor)) {
       // The monitor is intentionally a wake-up mechanism, not process lifecycle control.
       // max_events silences future wakes while leaving the underlying background command alive.
       this.stopMonitor(proc, true);
@@ -1952,6 +1975,16 @@ export class BackgroundProcessManager extends EventEmitter<BackgroundProcessMana
       );
     }
 
+    this.scanCompleteLines(proc, monitor, completeLines, lineEndOffsets);
+  }
+
+  private scanCompleteLines(
+    proc: BackgroundProcess,
+    monitor: BackgroundProcessMonitorState,
+    completeLines: string[],
+    lineEndOffsets: number[]
+  ): void {
+    const previousMatches = monitor.matchesCount;
     for (let i = 0; i < completeLines.length; i++) {
       if (monitor.stopped) break;
       const line = this.sanitizeMonitorLine(completeLines[i]);
@@ -1959,6 +1992,28 @@ export class BackgroundProcessManager extends EventEmitter<BackgroundProcessMana
         this.recordMonitorMatch(proc, line, lineEndOffsets[i]);
       }
     }
+    // One checkpoint per scan, even if a cooldown defers the wake or a read already showed it.
+    if (monitor.matchesCount !== previousMatches) this.checkpointWatcher(proc);
+  }
+
+  private checkpointShownMatch(proc: BackgroundProcess, before: number): void {
+    const matchEnd = proc.monitor?.matchedThroughOffset;
+    if (matchEnd != null && before < matchEnd && proc.shownThroughOffset >= matchEnd) {
+      this.checkpointWatcher(proc);
+    }
+  }
+
+  checkpointWatcher(proc: BackgroundProcess): void {
+    const monitor = proc.monitor;
+    if (monitor?.armMetadata.durable == null) return;
+    this.emit(
+      "monitor:progress",
+      monitor.armMetadata,
+      monitor.matchesCount,
+      proc.shownThroughOffset < monitor.matchedThroughOffset
+        ? monitor.matchedThroughOffset
+        : undefined
+    );
   }
 
   private recordMonitorProbeSuccess(
@@ -2351,12 +2406,15 @@ export class BackgroundProcessManager extends EventEmitter<BackgroundProcessMana
 
     let processId = baseId;
     let suffix = 1;
-    while (this.processes.has(processId) || this.reservedProcessIds.has(processId)) {
+    while (this.idInUse(processId)) {
       processId = `${baseId} (${suffix})`;
       suffix++;
     }
-
     return processId;
+  }
+
+  private idInUse(processId: string): boolean {
+    return this.processes.has(processId) || this.reservedProcessIds.has(processId);
   }
 
   /**
@@ -2409,7 +2467,7 @@ export class BackgroundProcessManager extends EventEmitter<BackgroundProcessMana
         do {
           processId = `${displayName} (${suffix})`;
           suffix++;
-        } while (this.processes.has(processId) || this.reservedProcessIds.has(processId));
+        } while (this.idInUse(processId));
         this.reservedProcessIds.add(processId);
       }
     } catch (error) {
@@ -2487,7 +2545,10 @@ export class BackgroundProcessManager extends EventEmitter<BackgroundProcessMana
     using admission = this.admitSpawn(workspaceId);
     if (admission === null) return { success: false, error: SPAWN_REFUSED_WHILE_SEALED_ERROR };
 
-    let processId = this.generateUniqueProcessId(config.displayName);
+    // Watcher wakes put the run ID in a user-role prompt. Never derive it from agent-written text.
+    const watcher = config.monitor?.durable != null;
+    const baseId = watcher ? randomUUID() : config.displayName;
+    let processId = this.generateUniqueProcessId(baseId);
     // Reserved synchronously in the same tick each candidate is chosen (see
     // reservedProcessIds): the awaits below would otherwise let a concurrent same-name spawn
     // allocate the same directory. Released when this spawn registers or returns — the
@@ -2540,9 +2601,9 @@ export class BackgroundProcessManager extends EventEmitter<BackgroundProcessMana
         ) {
           this.reservedProcessIds.delete(processId);
           do {
-            processId = `${config.displayName} (${suffix})`;
+            processId = `${baseId} (${suffix})`;
             suffix++;
-          } while (this.processes.has(processId) || this.reservedProcessIds.has(processId));
+          } while (this.idInUse(processId));
           this.reservedProcessIds.add(processId);
         }
       } catch (error) {
@@ -2563,9 +2624,9 @@ export class BackgroundProcessManager extends EventEmitter<BackgroundProcessMana
         while (candidates.length < RUNTIME_SPAWN_NAME_CLAIM_BATCH) {
           let candidate: string;
           do {
-            candidate = `${config.displayName} (${suffix})`;
+            candidate = `${baseId} (${suffix})`;
             suffix++;
-          } while (this.processes.has(candidate) || this.reservedProcessIds.has(candidate));
+          } while (this.idInUse(candidate));
           this.reservedProcessIds.add(candidate);
           candidates.push(candidate);
         }
@@ -2587,9 +2648,9 @@ export class BackgroundProcessManager extends EventEmitter<BackgroundProcessMana
         }
         this.reservedProcessIds.delete(processId);
         do {
-          processId = `${config.displayName} (${suffix})`;
+          processId = `${baseId} (${suffix})`;
           suffix++;
-        } while (this.processes.has(processId) || this.reservedProcessIds.has(processId));
+        } while (this.idInUse(processId));
         this.reservedProcessIds.add(processId);
       }
     }
@@ -2618,7 +2679,7 @@ export class BackgroundProcessManager extends EventEmitter<BackgroundProcessMana
       sandbox: config.sandbox,
       sandboxReadPaths: config.sandboxReadPaths,
       unsetHostEnv: config.unsetHostEnv,
-      waitForProcessGroup: config.waitForProcessGroup,
+      waitForProcessGroup: watcher || config.waitForProcessGroup,
     });
 
     if (!result.success) {
@@ -2970,7 +3031,7 @@ export class BackgroundProcessManager extends EventEmitter<BackgroundProcessMana
       const monitor = proc.monitor;
       if (proc.workspaceId !== ownerWorkspaceId || monitor == null) continue;
       // Offsets only: the wake prompt carries no process output (see bashMonitorWakeReconciler).
-      const lastMatch = monitor.retainedMatches[monitor.retainedMatches.length - 1];
+      const throughOffset = pendingMatchOffset(monitor, proc.shownThroughOffset);
       snapshots.push({
         processId: proc.id,
         taskId: monitor.armMetadata.taskId,
@@ -2981,7 +3042,7 @@ export class BackgroundProcessManager extends EventEmitter<BackgroundProcessMana
         script: boundBashMonitorRegistryScript(proc.script),
         createdAt: monitor.armMetadata.createdAt,
         ...(monitor.armMetadata.exitWake != null ? { exitWake: monitor.armMetadata.exitWake } : {}),
-        ...(lastMatch != null ? { match: { throughOffset: lastMatch.matchedThroughOffset } } : {}),
+        ...(throughOffset != null ? { match: { throughOffset } } : {}),
         ...(monitor.settlementDisposition != null
           ? {
               terminal: {
@@ -2999,6 +3060,8 @@ export class BackgroundProcessManager extends EventEmitter<BackgroundProcessMana
             }
           : {}),
         retired: monitor.stopped,
+        durable: monitor.armMetadata.durable,
+        matchesCount: monitor.matchesCount,
       });
     }
     return snapshots;
@@ -3247,6 +3310,7 @@ export class BackgroundProcessManager extends EventEmitter<BackgroundProcessMana
       const shownThrough =
         proc.outputBytesRead - Buffer.byteLength(proc.incompleteLineBuffer, "utf8");
       proc.shownThroughOffset = Math.max(proc.shownThroughOffset, shownThrough);
+      this.checkpointShownMatch(proc, shownThroughOffsetBeforeRead);
     }
 
     log.debug(
@@ -3732,7 +3796,7 @@ export class BackgroundProcessManager extends EventEmitter<BackgroundProcessMana
     const verdict = judgeHolder({ pid: orphan.pid, identity: orphan.identity }, false);
     // A gone leader can leave group members running. Nothing proves they are the spawn's (the pid,
     // and so the group ID, may have been reused), so they are not signaled.
-    if (verdict.dead) return signalProcessGroup(spawned.pid, 0) === "gone" ? "settled" : "unknown";
+    if (verdict.dead) return (await groupRuns(orphan, verdict.dead)) ? "unknown" : "settled";
     if (verdict.running !== true) return "unknown";
     return (await recordStillNamesItsProcess(orphan)) ? orphan : "unknown";
   }
@@ -4135,6 +4199,11 @@ export class BackgroundProcessManager extends EventEmitter<BackgroundProcessMana
        * up on could register afterwards with no cleanup left to stop it.
        */
       failClosedAfterDrainTimeout?: boolean;
+      /**
+       * Session disposal: a durable watcher's run belongs to Xum, not to the session, and must
+       * survive it (startup recovery disposes a temporary session right after watchers restart).
+       */
+      keepWatcherRuns?: boolean;
     }
   ): Promise<void> {
     log.debug(`BackgroundProcessManager.cleanup(${workspaceId}) called`);
@@ -4150,8 +4219,9 @@ export class BackgroundProcessManager extends EventEmitter<BackgroundProcessMana
     // A migrating command registers in `processes` once its migration settles (#4805), an
     // admitted spawn once its child runs (B2).
     await this.drainPendingAdmissions(workspaceId, drainDeadline);
+    const keep = options?.keepWatcherRuns === true;
     const matching = Array.from(this.processes.values()).filter(
-      (p) => p.workspaceId === workspaceId
+      (p) => p.workspaceId === workspaceId && !(keep && p.monitor?.armMetadata.durable != null)
     );
 
     // Terminate all running processes

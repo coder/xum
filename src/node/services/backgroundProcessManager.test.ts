@@ -34,6 +34,7 @@ import {
   setSelfIdentityForTests,
 } from "@/node/utils/concurrency/processLiveness";
 import { LocalRuntime } from "@/node/runtime/LocalRuntime";
+import { psGroupMembers } from "@/node/utils/processGroup";
 import { makeTestEffectRunner } from "./di/testEffectRunner";
 import type { BackgroundHandle, Runtime } from "@/node/runtime/Runtime";
 import { spawn, spawnSync } from "node:child_process";
@@ -832,6 +833,7 @@ describe("BackgroundProcessManager", () => {
       // Armed monitor on a running process counts as active workspace monitoring.
       expect(manager.getActiveMonitorCount(testWorkspaceId)).toBe(1);
       expect(manager.getActiveMonitorCount(testWorkspaceId2)).toBe(0);
+      expect(manager.getActiveMonitorCount(testWorkspaceId, "keep-warm")).toBe(1);
 
       const eventPromise = waitForMonitorMatch(manager);
       await fs.writeFile(gate, "");
@@ -5382,6 +5384,19 @@ describe("BackgroundProcessManager", () => {
         await readExitCodeWhenWritten(result.outputDir);
 
         expect(await manager.getOrphanedBackgroundProcessBlockers(orphanWorkspaceId)).toEqual([]);
+      });
+
+      it("settles an orphan with a reaped leader only after its last child exits", async () => {
+        const pid = await startGroup(true);
+        const identity = { ...getSelfIdentity(), birth: linuxBirth(pid) };
+        const recover = () =>
+          manager.killOrphanRecord("reaped-leader", workspaceDir, { pid, identity, startTime: 0 });
+
+        expect(await recover()).toBe("unknown");
+        expect(await psGroupMembers(pid)).not.toEqual([]);
+        process.kill(-pid, "SIGKILL");
+        await waitForCondition(async () => (await psGroupMembers(pid)).length === 0);
+        expect(await recover()).toBe("settled");
       });
 
       // The official Docker image runs Xum as PID 1 with no init, so an orphaned leader stays a

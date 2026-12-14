@@ -19,6 +19,7 @@ import { makeAgentTaskIntegrationFake } from "./taskWorkspaceSeam.testUtils";
 import { createTestHistoryService } from "./testHistoryService";
 import type { WorkspaceService } from "./workspaceService";
 import { createWorkspaceServiceForTest } from "./workspaceService.testHarness";
+import { watcherRunMonitor } from "./watchers/watcherFilter";
 import {
   XumToolBridgeService,
   type BashCallBridgeGrant,
@@ -143,6 +144,34 @@ describe("WorkspaceService revokes xum tool bridge tokens", () => {
       Ok(undefined)
     );
     expect([await live(terminated), await live(kept)]).toEqual([false, true]);
+  });
+
+  test("Terminate in the banner on a durable watcher's run ends the watcher", async () => {
+    const monitor = watcherRunMonitor("FAIL", false, {
+      name: "ci",
+      script: "sleep 30",
+      context: "reset",
+      cooldownMs: 0,
+      failures: 0,
+    });
+    if ("error" in monitor) throw new Error(monitor.error);
+    const spawned = await manager.spawn(new LocalRuntime(projectPath), PARENT, "sleep 30", {
+      cwd: projectPath,
+      displayName: "ci",
+      monitor,
+    });
+    if (!spawned.success) throw new Error(spawned.error);
+    expect((await service.durableWatchers.list(PARENT)).map((watcher) => watcher.name)).toEqual([
+      "ci",
+    ]);
+
+    expect(await service.terminateBackgroundProcess(PARENT, spawned.processId)).toEqual(
+      Ok(undefined)
+    );
+    await service.durableWatchers.reconcile(PARENT);
+
+    expect(await service.durableWatchers.list(PARENT)).toEqual([]);
+    expect((await manager.list(PARENT)).filter((proc) => proc.status === "running")).toEqual([]);
   });
 
   test("archiving a workspace ends its tokens", async () => {
