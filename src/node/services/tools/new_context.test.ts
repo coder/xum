@@ -15,7 +15,6 @@ describe("new_context tool", () => {
       await tool.execute!({}, mockToolCallOptions)
     );
     expect(result).toMatchObject({ success: true, status: "scheduled" });
-    expect(TOOL_DEFINITIONS.new_context.ptcExcluded).toBeString();
   });
 
   test("refuses without a rollover receipt when automatic rollover is disabled", async () => {

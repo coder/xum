@@ -97,7 +97,6 @@ export async function summarizeContinuousCompaction(args: {
   const sessionDir = path.join(args.config.sessionsDir, args.workspaceId);
   await agentPluginHookService.ensureWorkspaceHooksForRequest({
     workspaceId: args.workspaceId,
-    sessionDir,
     journal: sharedDurableEventJournal(sessionDir),
     xumHome: args.config.rootDir,
     projectRoot: pluginContext?.projectRoot,

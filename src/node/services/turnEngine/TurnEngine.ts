@@ -223,7 +223,6 @@ export function createStreamInfo(
     lastPartTimestamp: startTime,
     toolCompletionTimestamps: new Map(),
     pendingWorkflowRunAttachments: new Map(),
-    pendingNestedCalls: new Map(),
     pendingToolExecutionStarts: new Map(),
     model: modelString,
     metadataModel,

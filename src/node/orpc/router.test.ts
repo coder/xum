@@ -429,33 +429,33 @@ describe("router config transcript mutation", () => {
 
   test("experiments.set signals onConfigChanged and the next getConfig carries the value", async () => {
     const client = createRouterClient(router(), { context: createContext() });
-    const ptc = EXPERIMENT_IDS.PROGRAMMATIC_TOOL_CALLING;
-    expect((await client.config.getConfig()).experiments[ptc]).toBe(false);
+    const memory = EXPERIMENT_IDS.MEMORY;
+    expect((await client.config.getConfig()).experiments[memory]).toBe(false);
 
     const controller = new AbortController();
     const changes = await client.config.onConfigChanged(undefined, { signal: controller.signal });
     const changed = changes.next();
-    await client.experiments.set({ experimentId: ptc, enabled: true });
+    await client.experiments.set({ experimentId: memory, enabled: true });
     expect((await changed).done).toBe(false);
     controller.abort();
 
-    expect((await client.config.getConfig()).experiments[ptc]).toBe(true);
+    expect((await client.config.getConfig()).experiments[memory]).toBe(true);
   });
 
   test("getConfig adopts experiment writes another backend made on disk", async () => {
     const context = createContext();
     const recorderEnabled = spyOn(context.perfFlightRecorder, "setEnabled");
     const client = createRouterClient(router(), { context });
-    const ptc = EXPERIMENT_IDS.PROGRAMMATIC_TOOL_CALLING;
+    const memory = EXPERIMENT_IDS.MEMORY;
     const perf = EXPERIMENT_IDS.PERF_FLIGHT_RECORDER;
-    expect((await client.config.getConfig()).experiments[ptc]).toBe(false);
+    expect((await client.config.getConfig()).experiments[memory]).toBe(false);
 
     fs.writeFileSync(
       path.join(tempDir, EXPERIMENT_OVERRIDES_FILE_NAME),
-      JSON.stringify({ version: 1, experiments: {}, overrides: { [ptc]: true, [perf]: true } })
+      JSON.stringify({ version: 1, experiments: {}, overrides: { [memory]: true, [perf]: true } })
     );
 
-    expect((await client.config.getConfig()).experiments[ptc]).toBe(true);
+    expect((await client.config.getConfig()).experiments[memory]).toBe(true);
     expect(recorderEnabled).toHaveBeenLastCalledWith(true);
   });
 

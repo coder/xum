@@ -3,7 +3,7 @@ import {
   InsufficientScopeError,
   SSEClientTransport,
   StreamableHTTPClientTransport,
-  type OAuthClientProvider,
+  type AuthProvider,
   type PriorDiscovery,
   type Transport,
 } from "@modelcontextprotocol/client";
@@ -83,7 +83,7 @@ export interface MCPHttpTransportConfig {
   headers?: Record<string, string> | undefined;
   /** Custom fetch (e.g. WWW-Authenticate capture during server tests). */
   fetch?: typeof fetch;
-  authProvider?: OAuthClientProvider;
+  authProvider?: AuthProvider;
   /**
    * Called with the sanitized scope names when the server refuses a tool call with 403
    * `insufficient_scope` (#6622). The stored tokens stay: tools that need less keep working.
@@ -353,10 +353,6 @@ function createHttpTransport(config: MCPHttpTransportConfig): Transport {
     requestInit,
     ...(config.fetch !== undefined ? { fetch: config.fetch } : {}),
     ...(config.authProvider !== undefined ? { authProvider: config.authProvider } : {}),
-    // The SDK default ("reauthorize") reaches the background provider's interactive redirect,
-    // which deletes the stored tokens and signs every tool of the server out. Throw instead, so
-    // only the refused call fails and Settings → MCP prompts a sign-in (#6622).
-    onInsufficientScope: "throw" as const,
   };
 
   // Custom headers in requestInit are merged into every request by both

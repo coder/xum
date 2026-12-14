@@ -24,9 +24,6 @@ describe("resolvePluginHookGrants", () => {
       manifestWith({ mux: { hooks: { tools: ["file_read", "bash", "file_read"] } } })
     );
     expect(grants.bridgeTools).toEqual({ allow: ["bash", "file_read"] });
-    // v1: tool grants never widen the sandbox capability surface.
-    expect(grants.vars).toBe(false);
-    expect(grants.hostEvents).toBe(false);
   });
 
   test("malformed capability requests resolve to least privilege", () => {

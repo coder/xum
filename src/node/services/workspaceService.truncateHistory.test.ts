@@ -17,10 +17,10 @@ import type { WorkspaceActivitySnapshot } from "@/common/types/workspace";
 import { createMuxMessage } from "@/common/types/message";
 import { WorkspaceGoalService } from "./workspaceGoalService";
 import { drainPendingDispatches, waitForCondition } from "./testDispatchHelpers";
-import { sandboxHostService } from "./sandbox/sandboxHostService";
 import type { BashMonitorWakeReconciler } from "./bashMonitorWakeReconciler";
 import type { ContextMutationGate } from "./contextMutationGate";
 import { BashMonitorRegistryStore } from "./bashMonitorRegistryStore";
+import { sharedDurableEventJournal } from "@/node/utils/journal/durableEventJournal";
 import {
   createCompactionAdmissionMocks,
   writePlanFile,
@@ -1465,51 +1465,53 @@ describe("WorkspaceService truncateHistory goal acknowledgment", () => {
     }
   );
 
-  test("context reset fails when the sandbox invalidation is not durable", async () => {
-    // The reset's kernel-vars invalidation is only durable once the
-    // empty-snapshot tombstone publishes; the in-memory reset-pending guard
-    // dies with the process. Reporting Ok on a failed publish would hide that
-    // a restart can resurrect the cleared (potentially sensitive) vars, so
-    // the failure must reach the caller as a partial-failure error.
+  /** Fails every delete of the saved bash outputs while `failing.on` holds; other deletes run. */
+  function failBashOutputDeletes() {
+    const realRm = fsPromises.rm;
+    const failing = { on: true };
+    const spy = spyOn(fsPromises, "rm").mockImplementation((target, options) =>
+      failing.on && String(target).endsWith(path.join("host", "bash-output"))
+        ? Promise.reject(new Error("disk is read-only"))
+        : realRm(target, options)
+    );
+    return { failing, spy };
+  }
+
+  test("context reset fails while the saved bash outputs cannot be deleted", async () => {
+    // Reporting Ok would hide that later commands can still read output
+    // from the discarded context.
     const { config, historyService, workspaceService, cleanup } = await createServices();
-    const workspaceId = "context-reset-sandbox-invalidation";
+    const workspaceId = "context-reset-bash-output-delete";
     try {
-      await config.addWorkspace("/tmp/context-reset-sandbox-project", {
+      await config.addWorkspace("/tmp/context-reset-bash-output-project", {
         id: workspaceId,
         name: workspaceId,
-        projectName: "context-reset-sandbox-project",
-        projectPath: "/tmp/context-reset-sandbox-project",
+        projectName: "context-reset-bash-output-project",
+        projectPath: "/tmp/context-reset-bash-output-project",
         runtimeConfig: { type: "local" },
       });
       await historyService.appendToHistory(
         workspaceId,
         createMuxMessage("pre-reset-user", "user", "before reset", {})
       );
-      const discardSpy = spyOn(sandboxHostService, "discardScope").mockImplementationOnce(() =>
-        Promise.reject(new Error("journal write failed"))
-      );
-
+      const { failing, spy } = failBashOutputDeletes();
       try {
         const result = await workspaceService.resetContext(workspaceId);
         expect(result.success).toBe(false);
-        expect(result.success ? "" : result.error).toContain("durably invalidated");
-        expect(result.success ? "" : result.error).toContain("journal write failed");
+        expect(result.success ? "" : result.error).toContain("disk is read-only");
 
         // A retry reaches the no-op branch (the boundary row already
-        // landed) — it must RE-ATTEMPT the pending cleanup, not report
-        // success while the invalidation is still not durable: a restart
-        // could otherwise restore pre-reset kernel vars across the boundary.
-        discardSpy.mockImplementationOnce(() => Promise.reject(new Error("journal write failed")));
+        // landed): it must RE-ATTEMPT the pending cleanup, not report
+        // success while the outputs are still on disk.
         const retry = await workspaceService.resetContext(workspaceId);
         expect(retry.success).toBe(false);
-        expect(retry.success ? "" : retry.error).toContain("durably invalidated");
+        expect(retry.success ? "" : retry.error).toContain("disk is read-only");
+        failing.on = false;
       } finally {
-        discardSpy.mockRestore();
+        spy.mockRestore();
       }
 
-      // Once cleanup succeeds, the retry settles as a clean noop (the
-      // chat-side boundary already applied; the real discard re-runs and
-      // lands durably).
+      // Once cleanup succeeds, the retry settles as a clean noop.
       expect(await workspaceService.resetContext(workspaceId)).toEqual({
         success: true,
         data: "noop",
@@ -1519,60 +1521,29 @@ describe("WorkspaceService truncateHistory goal acknowledgment", () => {
     }
   });
 
-  test("full history clear durably discards sandbox kernel state", async () => {
-    // A full /clear removes the transcript; kernel vars DERIVED from it (and
-    // restorable from the latest durable snapshot after a restart) must not
-    // stay readable through the sandbox — same invalidation boundary as
-    // resetContext. Partial truncation keeps context, so it must NOT discard.
+  test("full history clear fails while the saved bash outputs cannot be deleted", async () => {
     const { config, historyService, workspaceService, cleanup } = await createServices();
-    const workspaceId = "full-clear-sandbox-discard";
+    const workspaceId = "full-clear-bash-output-delete";
     try {
-      await config.addWorkspace("/tmp/full-clear-sandbox-project", {
+      await config.addWorkspace("/tmp/full-clear-bash-output-project", {
         id: workspaceId,
         name: workspaceId,
-        projectName: "full-clear-sandbox-project",
-        projectPath: "/tmp/full-clear-sandbox-project",
+        projectName: "full-clear-bash-output-project",
+        projectPath: "/tmp/full-clear-bash-output-project",
         runtimeConfig: { type: "local" },
       });
-      // A larger first row: 50% removes only it, keeping the truncation genuinely partial
-      // (a one-message 50% empties history and routes as a full clear).
       await historyService.appendToHistory(
         workspaceId,
-        createMuxMessage("pre-clear-user", "user", LONGER_FIRST_ROW_TEXT, {})
+        createMuxMessage("pre-clear-user", "user", "before clear", {})
       );
-      await historyService.appendToHistory(
-        workspaceId,
-        createMuxMessage("pre-clear-user-b", "user", "still here", {})
-      );
-      const discardSpy = spyOn(sandboxHostService, "discardScope").mockImplementation(() =>
-        Promise.resolve()
-      );
+      const { spy } = failBashOutputDeletes();
       try {
-        expect(await workspaceService.truncateHistory(workspaceId, 0.5)).toEqual({
-          success: true,
-          data: undefined,
-        });
-        expect(discardSpy).not.toHaveBeenCalled();
-
-        expect(await workspaceService.truncateHistory(workspaceId)).toEqual({
-          success: true,
-          data: undefined,
-        });
-        expect(discardSpy).toHaveBeenCalledTimes(1);
-
-        // Same partial-failure posture as resetContext: history IS cleared,
-        // but a non-durable invalidation must fail the operation (a restart
-        // could otherwise resurrect the cleared vars from the snapshot).
-        await historyService.appendToHistory(
-          workspaceId,
-          createMuxMessage("pre-clear-user-2", "user", "before second clear", {})
-        );
-        discardSpy.mockImplementationOnce(() => Promise.reject(new Error("journal write failed")));
+        // History IS cleared, but the operation reports the failed delete.
         const failed = await workspaceService.truncateHistory(workspaceId);
         expect(failed.success).toBe(false);
-        expect(failed.success ? "" : failed.error).toContain("durably invalidated");
+        expect(failed.success ? "" : failed.error).toContain("disk is read-only");
       } finally {
-        discardSpy.mockRestore();
+        spy.mockRestore();
       }
     } finally {
       await cleanup();
@@ -1622,6 +1593,38 @@ describe("WorkspaceService truncateHistory goal acknowledgment", () => {
         data: "reset",
       });
       expect(await logExists()).toBe(false);
+    } finally {
+      await cleanup();
+    }
+  });
+
+  test("a context reset deletes the blobs an older build's code_execution sandbox journaled", async () => {
+    const { config, historyService, workspaceService, cleanup } = await createServices();
+    const workspaceId = "context-reset-retired-blobs";
+    try {
+      await config.addWorkspace("/tmp/context-reset-retired-blobs", {
+        id: workspaceId,
+        name: workspaceId,
+        projectName: "context-reset-retired-blobs",
+        projectPath: "/tmp/context-reset-retired-blobs",
+        runtimeConfig: { type: "local" },
+      });
+      await historyService.appendToHistory(
+        workspaceId,
+        createMuxMessage("before-reset", "user", "before reset", {})
+      );
+      const journal = sharedDurableEventJournal(path.join(config.sessionsDir, workspaceId));
+      const { ref } = await journal.publishWithBlob("old vars", (blobHash, size) => ({
+        workspaceId,
+        kind: "sandbox-vars-snapshot",
+        data: { scopeKey: workspaceId, blobHash, size },
+      }));
+
+      expect(await workspaceService.resetContext(workspaceId)).toEqual({
+        success: true,
+        data: "reset",
+      });
+      expect(await journal.blobs.has(ref)).toBe(false);
     } finally {
       await cleanup();
     }

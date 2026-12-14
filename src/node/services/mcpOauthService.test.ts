@@ -12,11 +12,7 @@ import {
   probeServerForBearerChallenge,
   resolveOAuthScope,
 } from "./mcpOauthService";
-import {
-  auth,
-  type OAuthClientProvider,
-  type OAuthDiscoveryState,
-} from "@modelcontextprotocol/client";
+import { StreamableHTTPClientTransport } from "@modelcontextprotocol/client";
 import { Ok } from "@/common/types/result";
 import {
   SELF_HOSTED_CLIENT_METADATA_PATH,
@@ -58,17 +54,6 @@ describe("McpOauthService store", () => {
 
   const serverName = "test-server";
   const serverUrl = "https://example.com";
-  const authorizationServerUrl = "https://auth.example.com/";
-  const tokenEndpoint = "https://auth.example.com/token";
-  const discoveryState: OAuthDiscoveryState = {
-    authorizationServerUrl,
-    authorizationServerMetadata: {
-      issuer: authorizationServerUrl,
-      authorization_endpoint: "https://auth.example.com/authorize",
-      token_endpoint: tokenEndpoint,
-      response_types_supported: ["code"],
-    },
-  };
 
   beforeEach(async () => {
     xumHome = await fs.mkdtemp(path.join(os.tmpdir(), "mcp-oauth-home-"));
@@ -115,6 +100,32 @@ describe("McpOauthService store", () => {
       }),
       "utf-8"
     );
+  }
+
+  /**
+   * The entry of `serverUrl` as the service writes it back: seeded next to a second server,
+   * which is then signed out, so the service parses the file and rewrites it.
+   */
+  async function rewrittenEntry(input: {
+    clientInformation: MCPOAuthClientInformation;
+    tokens: MCPOAuthTokens;
+  }): Promise<MCPOAuthStoredCredentials> {
+    const other = "https://other.example.com/";
+    await fs.writeFile(
+      getStoreFilePath(xumHome),
+      JSON.stringify({
+        version: 2,
+        entries: {
+          "https://example.com/": { serverUrl, updatedAtMs: Date.now(), ...input },
+          [other]: { serverUrl: other, updatedAtMs: Date.now(), ...input },
+        },
+      }),
+      "utf-8"
+    );
+    expect(await service.logout({ serverUrl: other })).toEqual({ success: true, data: undefined });
+    const { entries } = await readStoreFile();
+    expect(Object.keys(entries)).toEqual(["https://example.com/"]);
+    return entries["https://example.com/"];
   }
 
   test("a server name that is an Object.prototype key is not a configured server (#5740)", async () => {
@@ -328,177 +339,22 @@ describe("McpOauthService store", () => {
   // these fields (it stamps `issuer` instead), but the store must keep
   // round-tripping them so downgrading Xum does not break token refresh.
   test("authorization server binding survives store round-trip", async () => {
-    const populatedStore = {
-      version: 2,
-      entries: {
-        "https://example.com/": {
-          serverUrl,
-          updatedAtMs: Date.now(),
-          clientInformation: {
-            client_id: "client-id",
-            authorization_server: "https://auth.example.com/",
-            token_endpoint: "https://auth.example.com/token",
-          },
-          tokens: {
-            access_token: "access-token",
-            token_type: "Bearer",
-            refresh_token: "refresh-token",
-            authorization_server: "https://auth.example.com/",
-            token_endpoint: "https://auth.example.com/token",
-          },
-        },
-      },
+    const binding = {
+      authorization_server: "https://auth.example.com/",
+      token_endpoint: "https://auth.example.com/token",
     };
-    await fs.writeFile(getStoreFilePath(xumHome), JSON.stringify(populatedStore), "utf-8");
-
-    const provider = await service.getAuthProviderForServer({ serverUrl });
-    expect(provider).toBeDefined();
-
-    // The SDK types no longer carry the legacy binding fields; read them via
-    // Xum's storage type, which is what the provider actually returns.
-    const tokens = (await provider!.tokens()) as MCPOAuthTokens | undefined;
-    expect(tokens?.refresh_token).toBe("refresh-token");
-    expect(tokens?.authorization_server).toBe("https://auth.example.com/");
-    expect(tokens?.token_endpoint).toBe("https://auth.example.com/token");
-
-    const clientInformation = (await provider!.clientInformation()) as
-      | MCPOAuthClientInformation
-      | undefined;
-    expect(clientInformation?.authorization_server).toBe("https://auth.example.com/");
-    expect(clientInformation?.token_endpoint).toBe("https://auth.example.com/token");
-  });
-
-  test("saveTokens stamps the legacy binding from discovery state", async () => {
-    await seedStoredCredentials({
-      clientInformation: { client_id: "client-id", issuer: authorizationServerUrl },
+    const entry = await rewrittenEntry({
+      clientInformation: { client_id: "client-id", ...binding },
       tokens: {
         access_token: "access-token",
         token_type: "Bearer",
         refresh_token: "refresh-token",
-        issuer: authorizationServerUrl,
+        ...binding,
       },
     });
-
-    const provider = await service.getAuthProviderForServer({ serverUrl });
-    expect(provider).toBeDefined();
-
-    await provider!.saveDiscoveryState?.(discoveryState);
-    await provider!.saveTokens({
-      access_token: "new-access-token",
-      token_type: "Bearer",
-      refresh_token: "new-refresh-token",
-      issuer: authorizationServerUrl,
-    });
-
-    const stored = (await readStoreFile()).entries["https://example.com/"];
-    expect(stored.tokens).toEqual({
-      access_token: "new-access-token",
-      token_type: "Bearer",
-      refresh_token: "new-refresh-token",
-      issuer: authorizationServerUrl,
-      authorization_server: authorizationServerUrl,
-      token_endpoint: tokenEndpoint,
-    });
+    expect(entry.tokens).toMatchObject({ refresh_token: "refresh-token", ...binding });
+    expect(entry.clientInformation).toMatchObject(binding);
   });
-
-  test("saveTokens preserves the legacy binding without discovery state", async () => {
-    await seedStoredCredentials({
-      clientInformation: { client_id: "client-id" },
-      tokens: {
-        access_token: "access-token",
-        token_type: "Bearer",
-        refresh_token: "refresh-token",
-        authorization_server: authorizationServerUrl,
-        token_endpoint: tokenEndpoint,
-      },
-    });
-
-    const provider = await service.getAuthProviderForServer({ serverUrl });
-    expect(provider).toBeDefined();
-
-    await provider!.saveTokens({
-      access_token: "new-access-token",
-      token_type: "Bearer",
-      refresh_token: "new-refresh-token",
-      issuer: authorizationServerUrl,
-    });
-
-    const stored = (await readStoreFile()).entries["https://example.com/"];
-    expect(stored.tokens).toEqual({
-      access_token: "new-access-token",
-      token_type: "Bearer",
-      refresh_token: "new-refresh-token",
-      issuer: authorizationServerUrl,
-      authorization_server: authorizationServerUrl,
-      token_endpoint: tokenEndpoint,
-    });
-  });
-
-  test("saveClientInformation stamps the legacy binding from discovery state", async () => {
-    await seedStoredCredentials({
-      clientInformation: { client_id: "client-id", issuer: authorizationServerUrl },
-      tokens: {
-        access_token: "access-token",
-        token_type: "Bearer",
-        refresh_token: "refresh-token",
-        issuer: authorizationServerUrl,
-      },
-    });
-
-    const provider = await service.getAuthProviderForServer({ serverUrl });
-    expect(provider).toBeDefined();
-
-    await provider!.saveDiscoveryState?.(discoveryState);
-    await provider!.saveClientInformation?.({ client_id: "new-client-id" });
-
-    const stored = (await readStoreFile()).entries["https://example.com/"];
-    expect(stored.clientInformation).toEqual({
-      client_id: "new-client-id",
-      authorization_server: authorizationServerUrl,
-      token_endpoint: tokenEndpoint,
-    });
-  });
-
-  test.each([true, false])(
-    "partial discovery preserves only an existing complete binding (existing: %s)",
-    async (hasExistingBinding) => {
-      const existingBinding = hasExistingBinding
-        ? {
-            authorization_server: authorizationServerUrl,
-            token_endpoint: tokenEndpoint,
-          }
-        : {};
-      await seedStoredCredentials({
-        clientInformation: { client_id: "client-id" },
-        tokens: {
-          access_token: "access-token",
-          token_type: "Bearer",
-          refresh_token: "refresh-token",
-          ...existingBinding,
-        },
-      });
-
-      const provider = await service.getAuthProviderForServer({ serverUrl });
-      expect(provider).toBeDefined();
-
-      await provider!.saveDiscoveryState?.({ authorizationServerUrl });
-      await provider!.saveTokens({
-        access_token: "new-access-token",
-        token_type: "Bearer",
-        refresh_token: "new-refresh-token",
-        issuer: authorizationServerUrl,
-      });
-
-      const stored = (await readStoreFile()).entries["https://example.com/"];
-      expect(stored.tokens).toEqual({
-        access_token: "new-access-token",
-        token_type: "Bearer",
-        refresh_token: "new-refresh-token",
-        issuer: authorizationServerUrl,
-        ...existingBinding,
-      });
-    }
-  );
 
   test.each([
     // Corrupted: not a parseable URL.
@@ -511,32 +367,21 @@ describe("McpOauthService store", () => {
     // Parseable non-http(s) scheme: OAuth endpoints are always http(s).
     "ftp://auth.example.com/",
   ])("invalid authorization server binding %j is dropped as a pair", async (badUrl) => {
-    const populatedStore = {
-      version: 2,
-      entries: {
-        "https://example.com/": {
-          serverUrl,
-          updatedAtMs: Date.now(),
-          clientInformation: { client_id: "client-id" },
-          tokens: {
-            access_token: "access-token",
-            token_type: "Bearer",
-            refresh_token: "refresh-token",
-            authorization_server: badUrl,
-            token_endpoint: "https://auth.example.com/token",
-          },
-        },
+    const entry = await rewrittenEntry({
+      clientInformation: { client_id: "client-id" },
+      tokens: {
+        access_token: "access-token",
+        token_type: "Bearer",
+        refresh_token: "refresh-token",
+        authorization_server: badUrl,
+        token_endpoint: "https://auth.example.com/token",
       },
-    };
-    await fs.writeFile(getStoreFilePath(xumHome), JSON.stringify(populatedStore), "utf-8");
-
-    const provider = await service.getAuthProviderForServer({ serverUrl });
-    expect(provider).toBeDefined();
-
-    const tokens = (await provider!.tokens()) as MCPOAuthTokens | undefined;
-    expect(tokens?.refresh_token).toBe("refresh-token");
-    expect(tokens?.authorization_server).toBeUndefined();
-    expect(tokens?.token_endpoint).toBeUndefined();
+    });
+    expect(entry.tokens).toEqual({
+      access_token: "access-token",
+      token_type: "Bearer",
+      refresh_token: "refresh-token",
+    });
   });
 });
 
@@ -707,6 +552,187 @@ async function withAuthServer(run: (base: string) => Promise<void>): Promise<voi
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()));
   }
+}
+
+interface RotatingAuthServer {
+  /** The MCP endpoint. */
+  serverUrl: string;
+  /** The server's origin: it is its own authorization server. */
+  issuer: string;
+  /** Each request the token endpoint received, in order. */
+  tokenRequests: Array<{ params: URLSearchParams; authorization?: string }>;
+  /** How many clients the registration endpoint registered. */
+  registrations: number;
+  /** Extra fields of every token answer. */
+  tokenFields: Record<string, unknown>;
+  /** A new grant, as a sign-in mints one. */
+  issue(): { access_token: string; refresh_token: string };
+  /** Ends the lifetime of every access token issued so far: the MCP endpoint refuses them. */
+  expireAccessTokens(): void;
+  /** Revokes every grant issued so far: its refresh is answered with invalid_grant. */
+  revokeGrants(): void;
+  /** The next refresh is answered with this OAuth error. */
+  refuseNextRefresh(error: string): void;
+  /** Holds the next request to `pathname`; `arrived` settles once the server has it. */
+  hold(pathname: "/mcp" | "/token" | "/register"): { arrived: Promise<void>; release: () => void };
+}
+
+/**
+ * A local MCP server that is its own authorization server and rotates refresh tokens as
+ * Cloudflare's workers-oauth-provider does (mcp.notion.com runs it): every refresh mints a new
+ * pair, and the grant then accepts only that newest refresh token and the one just presented.
+ * `/mcp` answers 202 to an access token that is still alive and 401 to any other request.
+ */
+async function withRotatingAuthServer(
+  run: (fixture: RotatingAuthServer) => Promise<void>,
+  options: { metadata?: boolean } = {}
+): Promise<void> {
+  interface Grant {
+    current: string;
+    previous?: string;
+    revoked: boolean;
+  }
+  const grantOfRefreshToken = new Map<string, Grant>();
+  const liveAccessTokens = new Set<string>();
+  const holds = new Map<string, Array<{ arrived: () => void; released: Promise<void> }>>();
+  const releases: Array<() => void> = [];
+  let minted = 0;
+  let refusal: string | undefined;
+  const mint = (grant: Grant, presented?: string) => {
+    minted += 1;
+    const tokens = { access_token: `at-${minted}`, refresh_token: `rt-${minted}` };
+    grant.previous = presented;
+    grant.current = tokens.refresh_token;
+    grantOfRefreshToken.set(tokens.refresh_token, grant);
+    liveAccessTokens.add(tokens.access_token);
+    return tokens;
+  };
+  const fixture: Omit<RotatingAuthServer, "serverUrl" | "issuer"> = {
+    tokenRequests: [],
+    registrations: 0,
+    tokenFields: {},
+    issue: () => mint({ current: "", revoked: false }),
+    expireAccessTokens: () => liveAccessTokens.clear(),
+    revokeGrants: () => {
+      for (const grant of grantOfRefreshToken.values()) grant.revoked = true;
+    },
+    refuseNextRefresh: (error) => {
+      refusal = error;
+    },
+    hold: (pathname) => {
+      let arrived!: () => void;
+      const arrival = new Promise<void>((resolve) => (arrived = resolve));
+      let release!: () => void;
+      const released = new Promise<void>((resolve) => (release = resolve));
+      holds.set(pathname, [...(holds.get(pathname) ?? []), { arrived, released }]);
+      releases.push(release);
+      return { arrived: arrival, release };
+    },
+  };
+  /** The OAuth error of a refresh that presents `refreshToken`, or the grant to rotate. */
+  const refreshOutcome = (refreshToken: string): Grant | string => {
+    const refused = refusal;
+    refusal = undefined;
+    if (refused !== undefined) return refused;
+    const grant = grantOfRefreshToken.get(refreshToken);
+    const accepted =
+      grant !== undefined &&
+      !grant.revoked &&
+      (refreshToken === grant.current || refreshToken === grant.previous);
+    return accepted ? grant : "invalid_grant";
+  };
+  const server = createServer((req, res) => {
+    void (async () => {
+      let body = "";
+      for await (const chunk of req) body += String(chunk);
+      const pathname = (req.url ?? "/").split("?")[0];
+      const held = holds.get(pathname)?.shift();
+      if (held !== undefined) {
+        held.arrived();
+        await held.released;
+      }
+      const answer = (status: number, value: unknown) => {
+        res.writeHead(status, { "content-type": "application/json" });
+        res.end(JSON.stringify(value));
+      };
+      const issuer = `http://${req.headers.host ?? ""}`;
+      if (pathname === "/mcp") {
+        const bearer = req.headers.authorization?.replace(/^Bearer /, "") ?? "";
+        res.statusCode = liveAccessTokens.has(bearer) ? 202 : 401;
+        res.end();
+      } else if (
+        pathname === "/.well-known/oauth-authorization-server" &&
+        options.metadata !== false
+      ) {
+        answer(200, { ...authServerMetadata(issuer), registration_endpoint: `${issuer}/register` });
+      } else if (pathname === "/register") {
+        fixture.registrations += 1;
+        answer(201, {
+          ...(JSON.parse(body) as object),
+          client_id: `registered-${fixture.registrations}`,
+        });
+      } else if (pathname === "/token") {
+        const params = new URLSearchParams(body);
+        fixture.tokenRequests.push({ params, authorization: req.headers.authorization });
+        const refreshToken = params.get("refresh_token");
+        const outcome = refreshToken === null ? undefined : refreshOutcome(refreshToken);
+        if (typeof outcome === "string") {
+          answer(400, { error: outcome });
+          return;
+        }
+        const tokens = outcome === undefined ? fixture.issue() : mint(outcome, refreshToken ?? "");
+        answer(200, { ...tokens, token_type: "Bearer", ...fixture.tokenFields });
+      } else {
+        res.statusCode = 404;
+        res.end();
+      }
+    })();
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  try {
+    const address = server.address();
+    if (!address || typeof address === "string") throw new Error("Failed to bind");
+    const issuer = `http://127.0.0.1:${address.port}`;
+    await run(Object.assign(fixture, { serverUrl: `${issuer}/mcp`, issuer }));
+  } finally {
+    // A failed test can leave a request held: let it end, so the server can close.
+    for (const release of releases) release();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+}
+
+/**
+ * A connection to `serverUrl`, opened while signed in. The returned function sends one request
+ * as the connection sends it: the SDK transport presents the stored bearer, asks Xum's provider
+ * to renew it on a 401, and then sends the request once more.
+ */
+async function connect(
+  service: McpOauthService,
+  serverUrl: string,
+  oauth?: MCPServerOAuthConfig
+): Promise<() => Promise<void>> {
+  const authProvider = await service.getAuthProviderForServer({ serverUrl, oauth });
+  if (authProvider === undefined) throw new Error("Signed out: no provider for the connection");
+  return async () => {
+    const transport = new StreamableHTTPClientTransport(new URL(serverUrl), { authProvider });
+    await transport.start();
+    try {
+      await transport.send({ jsonrpc: "2.0", method: "notifications/roots/list_changed" });
+    } finally {
+      await transport.close();
+    }
+  };
+}
+
+/** One request of a new connection to `serverUrl`. */
+async function sendRequest(
+  service: McpOauthService,
+  serverUrl: string,
+  oauth?: MCPServerOAuthConfig
+): Promise<void> {
+  await (
+    await connect(service, serverUrl, oauth)
+  )();
 }
 
 /**
@@ -1273,33 +1299,6 @@ describe("McpOauthService OAuth flows", () => {
     }
   });
 
-  test("a registered client's token endpoint auth method survives a restart", async () => {
-    const serverUrl = "https://example.com/mcp";
-    await fs.writeFile(
-      getStoreFilePath(xumHome),
-      JSON.stringify({
-        version: 2,
-        entries: {
-          [serverUrl]: {
-            serverUrl,
-            updatedAtMs: Date.now(),
-            clientInformation: {
-              client_id: "dcr-client",
-              client_secret: "dcr-secret",
-              token_endpoint_auth_method: "client_secret_post",
-            },
-            tokens: { access_token: "at", token_type: "Bearer", refresh_token: "rt" },
-          },
-        },
-      })
-    );
-    const provider = await service.getAuthProviderForServer({ serverUrl });
-    expect(await provider?.clientInformation()).toMatchObject({
-      client_id: "dcr-client",
-      token_endpoint_auth_method: "client_secret_post",
-    });
-  });
-
   test("standalone registrationUrl and authorizationServerBase merge with discovery", async () => {
     const paths: string[] = [];
     const server = createServer((req, res) => {
@@ -1533,25 +1532,6 @@ describe("McpOauthService OAuth flows", () => {
       expect(await usable(pinned("https://b.example.com"))).toBe(false);
     });
 
-    test("a background refresh that saves after the sign-out is not used for the new issuer", async () => {
-      await seed();
-      const provider = await service.getAuthProviderForServer({
-        serverUrl,
-        oauth: pinned(issuerA),
-      });
-      if (provider === undefined) throw new Error("expected a provider");
-      await service.logout({ serverUrl });
-      // The refresh of the old identity lands after the sign-out (the SDK stamps the issuer).
-      await provider.saveClientInformation?.({ client_id: "shared", issuer: issuerA } as never);
-      await provider.saveTokens({
-        access_token: "late",
-        token_type: "Bearer",
-        issuer: issuerA,
-      } as never);
-      expect(await usable(pinned(issuerA))).toBe(true);
-      expect(await usable(pinned("https://b.example.com"))).toBe(false);
-    });
-
     test("a sign-in whose probe spans a sign-out ends with it and writes nothing", async () => {
       let probing!: () => void;
       const probed = new Promise<void>((resolve) => (probing = resolve));
@@ -1658,67 +1638,6 @@ describe("McpOauthService OAuth flows", () => {
     });
   });
 
-  test("a background back-stamp of the old issuer's client never replaces a newer issuer's sign-in (#6297)", async () => {
-    await withAuthServer(async (base) => {
-      const port = new URL(base).port;
-      const serverUrl = `${base}/mcp`;
-      const issuerA = `http://127.0.0.1:${port}`;
-      const configA: MCPServerOAuthConfig = {
-        clientId: "shared",
-        discovery: { authorizationServerBase: issuerA },
-      };
-      const configB: MCPServerOAuthConfig = {
-        clientId: "shared",
-        discovery: { authorizationServerBase: `http://localhost:${port}` },
-      };
-      // Pre-upgrade credentials: a legacy binding to issuer A, no SEP-2352 stamp.
-      const legacy = { authorization_server: issuerA, token_endpoint: `${issuerA}/token` };
-      await fs.writeFile(
-        getStoreFilePath(xumHome),
-        JSON.stringify({
-          version: 2,
-          entries: {
-            [serverUrl]: {
-              serverUrl,
-              updatedAtMs: Date.now(),
-              clientInformation: { client_id: "shared", ...legacy },
-              tokens: { access_token: "at-a", token_type: "Bearer", ...legacy },
-            },
-          },
-        })
-      );
-      // Issuer A's refresh reads the unstamped client...
-      const providerA = await service.getAuthProviderForServer({ serverUrl, oauth: configA });
-      if (providerA === undefined) throw new Error("expected a provider");
-      expect((await providerA.clientInformation())?.client_id).toBe("shared");
-      // ...while a sign-in for issuer B completes.
-      spyOn(mcpConfigService, "listServers").mockResolvedValue({
-        docs: { transport: "http", url: serverUrl, disabled: true, oauth: configB },
-      });
-      const start = await service.startServerFlow({
-        projectPath,
-        serverName: "docs",
-        redirectUri: "https://x/cb",
-      });
-      if (!start.success) throw new Error(start.error);
-      const signedIn = await service.handleServerCallbackAndExchange({
-        state: start.data.flowId,
-        code: "code",
-        iss: null,
-        error: null,
-      });
-      expect(signedIn.success).toBe(true);
-      // Then the SDK back-stamps A's client and saves A's refreshed tokens.
-      await providerA.saveClientInformation?.({ client_id: "shared", issuer: issuerA } as never);
-      await providerA.saveTokens({
-        access_token: "at-a-new",
-        token_type: "Bearer",
-        issuer: issuerA,
-      } as never);
-      expect(await service.hasAuthTokens({ serverUrl, oauth: configB })).toBe(true);
-    });
-  });
-
   test("stored tokens whose granted scope lacks a plugin's base scopes read as signed out (#6141)", async () => {
     const serverUrl = "https://example.com/mcp";
     const seed = async (scope: string | undefined, requestedScope?: string) => {
@@ -1772,19 +1691,16 @@ describe("McpOauthService OAuth flows", () => {
     expect(await usable({ clientId: "c", baseScopes: ["api://app/.default"] })).toBe(true);
   });
 
-  // The SDK's auth() reads the tokens with a context before it refreshes; a transport request
-  // reads them without one (@modelcontextprotocol/client auth(), StreamableHTTP transport).
-  const authCtx: Parameters<OAuthClientProvider["tokens"]>[0] = { issuer: "https://example.com" };
-
-  test.each([
-    ["auth() read only", false],
-    ["a transport read of the newer grant in between", true],
-  ])(
-    "a refresh whose token was replaced meanwhile never overwrites the newer grant (%s) (#6141)",
-    async (_label, transportRead) => {
-      const serverUrl = "https://example.com/mcp";
-      const oauth: MCPServerOAuthConfig = { clientId: "c", baseScopes: ["read", "write"] };
-      await fs.writeFile(
+  // A connection presents the stored grant; when the server refuses it, Xum renews the grant
+  // once for every connection of that server.
+  describe("a connection whose bearer the server refuses", () => {
+    const client: MCPOAuthClientInformation = { client_id: "c" };
+    const seed = (
+      serverUrl: string,
+      clientInformation: MCPOAuthClientInformation,
+      tokens: Omit<MCPOAuthTokens, "token_type">
+    ) =>
+      fs.writeFile(
         getStoreFilePath(xumHome),
         JSON.stringify({
           version: 2,
@@ -1792,158 +1708,30 @@ describe("McpOauthService OAuth flows", () => {
             [serverUrl]: {
               serverUrl,
               updatedAtMs: Date.now(),
-              clientInformation: { client_id: "c" },
-              tokens: { access_token: "at-narrow", token_type: "Bearer", scope: "read" },
+              clientInformation,
+              tokens: { token_type: "Bearer", ...tokens },
             },
           },
         })
       );
-      // An old refresh reads the narrow token...
-      const old = await service.getAuthProviderForServer({ serverUrl });
-      if (old === undefined) throw new Error("expected a provider");
-      await old.clientInformation();
-      await old.tokens(authCtx);
-      // ...a newer write stores a wider grant for the same client...
-      const newer = await service.getAuthProviderForServer({ serverUrl });
-      if (newer === undefined) throw new Error("expected a provider");
-      await newer.clientInformation();
-      await newer.tokens(authCtx);
-      await newer.saveTokens({
-        access_token: "at-wide",
-        token_type: "Bearer",
-        scope: "read write",
-      } as never);
-      if (transportRead) await old.tokens();
-      // ...then the old refresh's answers land (with or without scope): both are dropped.
-      await old.saveTokens({ access_token: "at-narrow-2", token_type: "Bearer" } as never);
-      await old.saveTokens({
-        access_token: "at-narrow-3",
-        token_type: "Bearer",
-        scope: "read",
-      } as never);
-      const status = await service.getAuthStatus({ serverUrl, oauth });
-      expect(status.scope).toBe("read write");
-      expect(await service.hasAuthTokens({ serverUrl, oauth })).toBe(true);
-    }
-  );
-
-  // Parallel requests that all get a 401 run several auth() calls on one provider. Each call
-  // passes its own context object, so a later call's read must not rebind an earlier refresh.
-  test("an older overlapping refresh is dropped after a newer call read the replacing grant (#6537)", async () => {
-    const serverUrl = "https://example.com/mcp";
-    const oauth: MCPServerOAuthConfig = { clientId: "c", baseScopes: ["read"] };
-    await fs.writeFile(
-      getStoreFilePath(xumHome),
-      JSON.stringify({
-        version: 2,
-        entries: {
-          [serverUrl]: {
-            serverUrl,
-            updatedAtMs: Date.now(),
-            clientInformation: { client_id: "c" },
-            tokens: { access_token: "at-1", token_type: "Bearer", scope: "read" },
-          },
-        },
-      })
-    );
-    const provider = await service.getAuthProviderForServer({ serverUrl });
-    if (provider === undefined) throw new Error("expected a provider");
-    const [a, b, c] = [{ ...authCtx }, { ...authCtx }, { ...authCtx }];
-    // A and B read grant 1; B's rotating refresh stores grant 2 with a wider scope.
-    for (const ctx of [a, b]) {
-      await provider.clientInformation(ctx);
-      await provider.tokens(ctx);
-    }
-    await provider.saveTokens(
-      { access_token: "at-2", token_type: "Bearer", scope: "read write" } as never,
-      b
-    );
-    // C reads grant 2, then A's answer for grant 1 lands without scope.
-    await provider.clientInformation(c);
-    await provider.tokens(c);
-    await provider.saveTokens({ access_token: "at-1b", token_type: "Bearer" } as never, a);
-    const stored = JSON.parse(await fs.readFile(getStoreFilePath(xumHome), "utf-8")) as {
-      entries: Record<string, { tokens?: { access_token: string; scope?: string } }>;
+    const stored = async (serverUrl: string): Promise<MCPOAuthStoredCredentials | undefined> =>
+      (JSON.parse(await fs.readFile(getStoreFilePath(xumHome), "utf-8")) as StoreSnapshot).entries[
+        serverUrl
+      ];
+    const request = (serverUrl: string, oauth?: MCPServerOAuthConfig) =>
+      sendRequest(service, serverUrl, oauth);
+    /** The request fails with Xum's sign-in prompt, not the SDK's error for a refused retry. */
+    const expectSignInPrompt = async (sent: Promise<void>): Promise<void> => {
+      // eslint-disable-next-line @typescript-eslint/await-thenable -- bun-types mistype .rejects.toThrow as void
+      await expect(sent).rejects.toThrow("MCP OAuth login required");
     };
-    // A's answer is dropped: it never gets grant 2's scope.
-    expect(stored.entries[serverUrl].tokens).toMatchObject({
-      access_token: "at-2",
-      scope: "read write",
-    });
-    expect(await service.hasAuthTokens({ serverUrl, oauth })).toBe(true);
-  });
-
-  // AuthCallReads keys each auth() call's reads by the context object the SDK passes. If an SDK
-  // update passes a new object per provider call, every write falls back to the latest read and
-  // the shared-slot race comes back silently (#6537). This pins that contract with the real auth().
-  test("the SDK's auth() passes one context object to every provider call of a refresh, and a new one per call (#6537)", async () => {
-    await withAuthServer(async (base) => {
-      const serverUrl = `${base}/mcp`;
-      const seed = () =>
-        fs.writeFile(
-          getStoreFilePath(xumHome),
-          JSON.stringify({
-            version: 2,
-            entries: {
-              [serverUrl]: {
-                serverUrl,
-                updatedAtMs: Date.now(),
-                clientInformation: { client_id: "c" },
-                tokens: { access_token: "old", token_type: "Bearer", refresh_token: "rt" },
-              },
-            },
-          })
-        );
-      await seed();
-      const provider = await service.getAuthProviderForServer({ serverUrl });
-      if (provider === undefined) throw new Error("expected a provider");
-      // One refresh through the real auth(); returns the context arguments by provider method.
-      const refreshOnce = async () => {
-        await seed();
-        const contexts = new Map<string, unknown[]>();
-        const recorded = new Proxy(provider, {
-          get(target, key, receiver) {
-            const value: unknown = Reflect.get(target, key, receiver);
-            const name = String(key);
-            if (
-              typeof value !== "function" ||
-              !/^(clientInformation|tokens|saveTokens|saveClientInformation)$/.test(name)
-            )
-              return value;
-            return (...args: unknown[]) => {
-              // The context is the last argument: (ctx) for reads, (value, ctx) for writes.
-              const ctx = name.startsWith("save") ? args[1] : args[0];
-              contexts.set(name, [...(contexts.get(name) ?? []), ctx]);
-              return (value as (...a: unknown[]) => unknown).apply(target, args);
-            };
-          },
-        });
-        expect(await auth(recorded, { serverUrl })).toBe("AUTHORIZED");
-        expect(contexts.get("clientInformation")?.length).toBeGreaterThan(0);
-        expect(contexts.get("tokens")?.length).toBeGreaterThan(0);
-        expect(contexts.get("saveTokens")?.length).toBeGreaterThan(0);
-        return [...contexts.values()].flat();
-      };
-
-      const first = await refreshOnce();
-      expect(first[0]).toBeDefined();
-      expect(first.every((ctx) => ctx === first[0])).toBe(true);
-      const stored = JSON.parse(await fs.readFile(getStoreFilePath(xumHome), "utf-8")) as {
-        entries: Record<string, { tokens?: { access_token: string } }>;
-      };
-      expect(stored.entries[serverUrl].tokens?.access_token).toBe("flow-token");
-      // A context shared across calls would merge the reads of overlapping refreshes.
-      const second = await refreshOnce();
-      expect(second.every((ctx) => ctx === second[0])).toBe(true);
-      expect(second[0]).not.toBe(first[0]);
-    });
-  });
-
-  test("a grant without scope records the requested scope, and a refresh keeps it (#6141)", async () => {
-    await withAuthServer(async (base) => {
-      // withAuthServer's token endpoint omits scope.
-      const serverUrl = `${base}/mcp`;
-      const oauth: MCPServerOAuthConfig = { clientId: "c", baseScopes: ["read", "write"] };
+    /** The refresh tokens the token endpoint was sent, in order. */
+    const refreshed = (fixture: RotatingAuthServer) =>
+      fixture.tokenRequests
+        .filter((tokenRequest) => tokenRequest.params.get("grant_type") === "refresh_token")
+        .map((tokenRequest) => tokenRequest.params.get("refresh_token"));
+    /** Starts a server sign-in of a plugin server at `serverUrl`; returns its flow ID. */
+    const startSignIn = async (serverUrl: string, oauth: MCPServerOAuthConfig) => {
       spyOn(mcpConfigService, "listServers").mockResolvedValue({
         docs: { transport: "http", url: serverUrl, disabled: true, oauth },
       });
@@ -1953,57 +1741,335 @@ describe("McpOauthService OAuth flows", () => {
         redirectUri: "https://x/cb",
       });
       if (!start.success) throw new Error(start.error);
-      const result = await service.handleServerCallbackAndExchange({
-        state: start.data.flowId,
+      return start.data.flowId;
+    };
+    const signIn = async (serverUrl: string, oauth: MCPServerOAuthConfig) =>
+      service.handleServerCallbackAndExchange({
+        state: await startSignIn(serverUrl, oauth),
         code: "code",
         iss: null,
         error: null,
       });
-      expect(result.success).toBe(true);
-      expect(await service.hasAuthTokens({ serverUrl, oauth })).toBe(true);
-      // A refresh response without scope keeps the original grant (RFC 6749 §6). The SDK
-      // reads the client and the tokens before it refreshes.
-      const provider = await service.getAuthProviderForServer({ serverUrl, oauth });
-      if (provider === undefined) throw new Error("expected a provider");
-      await provider.clientInformation();
-      await provider.tokens(authCtx);
-      await provider.saveTokens({ access_token: "refreshed", token_type: "Bearer" } as never);
-      expect(await service.hasAuthTokens({ serverUrl, oauth })).toBe(true);
-      const stored = JSON.parse(await fs.readFile(getStoreFilePath(xumHome), "utf-8")) as {
-        entries: Record<string, { tokens?: { access_token: string; requested_scope?: string } }>;
-      };
-      // The refresh keeps the sign-in's recorded request (#6564).
-      expect(stored.entries[serverUrl].tokens).toMatchObject({
-        access_token: "refreshed",
-        requested_scope: "read write",
+
+    // mcp.notion.com: each workspace has its own connection, and every one of them gets a 401
+    // when the access token expires. Each refreshed on its own and Xum kept the first answer,
+    // whose refresh token the later refreshes had already superseded at the server: the next
+    // expiry signed the user out. A grant without the SDK's issuer stamp takes another path:
+    // the SDK writes the stamp back before it refreshes, and those writes raced too.
+    test.each([
+      ["an issuer-stamped grant", true],
+      ["a grant stored before issuer stamps", false],
+    ])(
+      "connections refused at once renew %s once, and it renews again at the next expiry",
+      async (_stored, stamped) => {
+        await withRotatingAuthServer(async (fixture) => {
+          const grant = fixture.issue();
+          const stamp = stamped ? { issuer: fixture.issuer } : {};
+          await seed(fixture.serverUrl, { ...client, ...stamp }, { ...grant, ...stamp });
+          fixture.expireAccessTokens();
+          await Promise.all(Array.from({ length: 4 }, () => request(fixture.serverUrl)));
+          expect(refreshed(fixture)).toEqual([grant.refresh_token]);
+
+          fixture.expireAccessTokens();
+          await request(fixture.serverUrl);
+          expect(await service.hasAuthTokens({ serverUrl: fixture.serverUrl })).toBe(true);
+        });
+      }
+    );
+
+    test("a connection refused with a bearer that another connection already renewed sends no refresh", async () => {
+      await withRotatingAuthServer(async (fixture) => {
+        const grant = fixture.issue();
+        await seed(fixture.serverUrl, client, grant);
+        fixture.expireAccessTokens();
+        // The server is slow to refuse one connection's request...
+        const refusal = fixture.hold("/mcp");
+        const slow = request(fixture.serverUrl);
+        await refusal.arrived;
+        // ...and meanwhile another connection is refused and renews the grant.
+        await request(fixture.serverUrl);
+        refusal.release();
+        await slow;
+        expect(refreshed(fixture)).toEqual([grant.refresh_token]);
       });
     });
-  });
 
-  test("the stored client stays usable for a refresh after its tokens were invalidated (#6141)", async () => {
-    const serverUrl = "https://example.com/mcp";
-    const oauth: MCPServerOAuthConfig = { clientId: "c", baseScopes: ["read"] };
-    await fs.writeFile(
-      getStoreFilePath(xumHome),
-      JSON.stringify({
-        version: 2,
-        entries: {
-          [serverUrl]: {
-            serverUrl,
-            updatedAtMs: Date.now(),
-            clientInformation: { client_id: "c" },
-            tokens: { access_token: "at", token_type: "Bearer", scope: "read" },
-          },
-        },
-      })
+    test.each([
+      ["new tokens", undefined],
+      ["invalid_grant", "invalid_grant"],
+      ["invalid_client", "invalid_client"],
+    ])(
+      "a refresh answered with %s after a sign-in replaced its grant leaves the sign-in stored (#6141)",
+      async (_answer, refusal) => {
+        await withRotatingAuthServer(async (fixture) => {
+          const oauth: MCPServerOAuthConfig = { clientId: "c" };
+          await seed(fixture.serverUrl, client, fixture.issue());
+          fixture.expireAccessTokens();
+          const refresh = fixture.hold("/token");
+          const refused = request(fixture.serverUrl, oauth);
+          await refresh.arrived;
+          expect((await signIn(fixture.serverUrl, oauth)).success).toBe(true);
+          const signedIn = await stored(fixture.serverUrl);
+          expect(signedIn?.tokens).toBeDefined();
+          if (refusal !== undefined) fixture.refuseNextRefresh(refusal);
+          refresh.release();
+          // The refused request is sent again with the sign-in's token.
+          await refused;
+          const entry = await stored(fixture.serverUrl);
+          expect(entry?.tokens).toEqual(signedIn?.tokens);
+          expect(entry?.clientInformation).toEqual(signedIn?.clientInformation);
+        });
+      }
     );
-    const provider = await service.getAuthProviderForServer({ serverUrl, oauth });
-    if (provider === undefined) throw new Error("expected a provider");
-    // invalid_grant: the SDK drops the tokens, then retries with the stored client. Without it
-    // the SDK would register a new client instead of reaching the sign-in-required path.
-    await provider.invalidateCredentials?.("tokens");
-    expect((await provider.clientInformation())?.client_id).toBe("c");
-    expect(await provider.tokens()).toBeUndefined();
+
+    test("a refresh answered with invalid_grant asks for a sign-in and keeps the client, without registering another (#6141)", async () => {
+      await withRotatingAuthServer(async (fixture) => {
+        // Tokens that cover the base scopes are gone after the refusal: the client must still
+        // serve the SDK's second attempt, or the SDK registers a new one.
+        const oauth: MCPServerOAuthConfig = { clientId: "c", baseScopes: ["read"] };
+        await seed(fixture.serverUrl, client, { ...fixture.issue(), scope: "read" });
+        fixture.revokeGrants();
+        fixture.expireAccessTokens();
+        await expectSignInPrompt(request(fixture.serverUrl, oauth));
+        const entry = await stored(fixture.serverUrl);
+        expect(entry?.tokens).toBeUndefined();
+        expect(entry?.clientInformation?.client_id).toBe("c");
+        expect(fixture.registrations).toBe(0);
+      });
+    });
+
+    test("a refresh answered with invalid_client replaces the client the server no longer knows, and asks for a sign-in", async () => {
+      await withRotatingAuthServer(async (fixture) => {
+        await seed(fixture.serverUrl, client, fixture.issue());
+        fixture.expireAccessTokens();
+        fixture.refuseNextRefresh("invalid_client");
+        await expectSignInPrompt(request(fixture.serverUrl));
+        const entry = await stored(fixture.serverUrl);
+        expect(entry?.tokens).toBeUndefined();
+        expect(entry?.clientInformation?.client_id).toBe("registered-1");
+      });
+    });
+
+    test("a refused grant that has no refresh token is dropped, and asks for a sign-in", async () => {
+      await withRotatingAuthServer(async (fixture) => {
+        await seed(fixture.serverUrl, client, { access_token: fixture.issue().access_token });
+        fixture.expireAccessTokens();
+        await expectSignInPrompt(request(fixture.serverUrl));
+        const entry = await stored(fixture.serverUrl);
+        expect(entry?.tokens).toBeUndefined();
+        expect(entry?.clientInformation?.client_id).toBe("c");
+      });
+    });
+
+    test("a connection that outlives a sign-out is asked to sign in, and stores nothing", async () => {
+      await withRotatingAuthServer(async (fixture) => {
+        await seed(fixture.serverUrl, client, fixture.issue());
+        const send = await connect(service, fixture.serverUrl);
+        await service.logout({ serverUrl: fixture.serverUrl });
+        await expectSignInPrompt(send());
+        // No refresh, and no client registered for a sign-in that nobody started.
+        expect(fixture.tokenRequests).toEqual([]);
+        expect(await stored(fixture.serverUrl)).toBeUndefined();
+      });
+    });
+
+    test("a renewal refused as invalid_client registers no client over a sign-in that completed meanwhile, and refreshes only its own grant (#6297)", async () => {
+      await withRotatingAuthServer(async (fixture) => {
+        const oauth: MCPServerOAuthConfig = { clientId: "c" };
+        const grant = fixture.issue();
+        await seed(fixture.serverUrl, client, grant);
+        fixture.expireAccessTokens();
+        // The server no longer knows the client: the SDK drops it and registers another...
+        fixture.refuseNextRefresh("invalid_client");
+        const registration = fixture.hold("/register");
+        const refused = request(fixture.serverUrl, oauth);
+        await registration.arrived;
+        // ...and while that registration is under way the user signs in again.
+        expect((await signIn(fixture.serverUrl, oauth)).success).toBe(true);
+        const signedIn = await stored(fixture.serverUrl);
+        expect(signedIn?.tokens).toBeDefined();
+        registration.release();
+        await refused;
+        const entry = await stored(fixture.serverUrl);
+        expect(entry?.clientInformation).toEqual(signedIn?.clientInformation);
+        expect(entry?.tokens).toEqual(signedIn?.tokens);
+        expect(refreshed(fixture)).toEqual([grant.refresh_token]);
+      });
+    });
+
+    test("a refresh in flight when the user signs out saves nothing (#6297)", async () => {
+      await withRotatingAuthServer(async (fixture) => {
+        await seed(fixture.serverUrl, client, fixture.issue());
+        fixture.expireAccessTokens();
+        const refresh = fixture.hold("/token");
+        const refused = request(fixture.serverUrl);
+        await refresh.arrived;
+        await service.logout({ serverUrl: fixture.serverUrl });
+        refresh.release();
+        await expectSignInPrompt(refused);
+        expect(await stored(fixture.serverUrl)).toBeUndefined();
+      });
+    });
+
+    test("a refresh answered after another client's sign-in started never stores its token next to that client (#6159)", async () => {
+      await withRotatingAuthServer(async (fixture) => {
+        await seed(fixture.serverUrl, { client_id: "client-a" }, fixture.issue());
+        fixture.expireAccessTokens();
+        const refresh = fixture.hold("/token");
+        const refused = request(fixture.serverUrl, { clientId: "client-a" });
+        await refresh.arrived;
+        // Server B (same URL, client B) starts signing in and saves client B.
+        const flowB = await startSignIn(fixture.serverUrl, { clientId: "client-b" });
+        refresh.release();
+        await expectSignInPrompt(refused);
+        const entry = await stored(fixture.serverUrl);
+        expect(entry?.clientInformation?.client_id).toBe("client-b");
+        expect(entry?.tokens).toBeUndefined();
+        await service.cancelServerFlow(flowB);
+      });
+    });
+
+    // The legacy @ai-sdk/mcp client refreshed only with these two fields next to the token, so
+    // a downgraded Xum needs every save to keep them (#3823).
+    test("a refresh stamps the legacy authorization server binding from discovery on the client and the tokens", async () => {
+      await withRotatingAuthServer(async (fixture) => {
+        await seed(fixture.serverUrl, client, fixture.issue());
+        fixture.expireAccessTokens();
+        await request(fixture.serverUrl);
+        const binding = {
+          authorization_server: `${fixture.issuer}/`,
+          token_endpoint: `${fixture.issuer}/token`,
+        };
+        const entry = await stored(fixture.serverUrl);
+        expect(entry?.clientInformation).toMatchObject(binding);
+        expect(entry?.tokens).toMatchObject(binding);
+      });
+    });
+
+    test.each([true, false])(
+      "a refresh at a server without metadata keeps only an existing complete binding (existing: %s)",
+      async (hasExistingBinding) => {
+        await withRotatingAuthServer(
+          async (fixture) => {
+            const existing = hasExistingBinding
+              ? {
+                  authorization_server: "https://auth.example.com/",
+                  token_endpoint: "https://auth.example.com/token",
+                }
+              : {};
+            const grant = fixture.issue();
+            await seed(fixture.serverUrl, client, { ...grant, ...existing });
+            fixture.expireAccessTokens();
+            await request(fixture.serverUrl);
+            const tokens = (await stored(fixture.serverUrl))?.tokens;
+            expect(tokens?.access_token).not.toBe(grant.access_token);
+            expect({
+              authorization_server: tokens?.authorization_server,
+              token_endpoint: tokens?.token_endpoint,
+            }).toEqual({
+              authorization_server: existing.authorization_server,
+              token_endpoint: existing.token_endpoint,
+            });
+          },
+          { metadata: false }
+        );
+      }
+    );
+
+    // Plugin endpoint metadata advertises no supported methods: without the stored method the
+    // SDK would send the secret as HTTP Basic.
+    test("a registered client's token endpoint auth method survives a restart", async () => {
+      await withRotatingAuthServer(async (fixture) => {
+        await seed(
+          fixture.serverUrl,
+          {
+            client_id: "dcr-client",
+            client_secret: "dcr-secret",
+            token_endpoint_auth_method: "client_secret_post",
+          },
+          fixture.issue()
+        );
+        fixture.expireAccessTokens();
+        await request(fixture.serverUrl);
+        expect(fixture.tokenRequests).toHaveLength(1);
+        expect(fixture.tokenRequests[0].params.get("client_secret")).toBe("dcr-secret");
+        expect(fixture.tokenRequests[0].authorization).toBeUndefined();
+      });
+    });
+
+    test("a grant without scope records the requested scope, and a refresh keeps it (#6141)", async () => {
+      await withRotatingAuthServer(async (fixture) => {
+        // The token endpoint omits scope, at the sign-in and at the refresh (RFC 6749 §6).
+        const oauth: MCPServerOAuthConfig = { clientId: "c", baseScopes: ["read", "write"] };
+        expect((await signIn(fixture.serverUrl, oauth)).success).toBe(true);
+        expect(await service.hasAuthTokens({ serverUrl: fixture.serverUrl, oauth })).toBe(true);
+        const signedIn = (await stored(fixture.serverUrl))?.tokens;
+        fixture.expireAccessTokens();
+        await request(fixture.serverUrl, oauth);
+        const tokens = (await stored(fixture.serverUrl))?.tokens;
+        expect(tokens?.access_token).not.toBe(signedIn?.access_token);
+        // The refresh keeps the sign-in's recorded request (#6564).
+        expect(tokens?.requested_scope).toBe("read write");
+        expect(await service.hasAuthTokens({ serverUrl: fixture.serverUrl, oauth })).toBe(true);
+      });
+    });
+
+    test("a refresh whose answer renames the granted scopes keeps the recorded request (#6564)", async () => {
+      await withRotatingAuthServer(async (fixture) => {
+        const oauth: MCPServerOAuthConfig = { clientId: "c", baseScopes: ["read", "write"] };
+        expect((await signIn(fixture.serverUrl, oauth)).success).toBe(true);
+        fixture.tokenFields = { scope: "renamed" };
+        fixture.expireAccessTokens();
+        await request(fixture.serverUrl, oauth);
+        expect((await stored(fixture.serverUrl))?.tokens?.scope).toBe("renamed");
+        // The base-scope check reads the request, so the plugin stays signed in.
+        expect(await service.hasAuthTokens({ serverUrl: fixture.serverUrl, oauth })).toBe(true);
+      });
+    });
+
+    test("a plugin secret reread for a replaced client is withheld, and parse errors are not logged (#6297)", async () => {
+      await withRotatingAuthServer(async (fixture) => {
+        await seed(fixture.serverUrl, { client_id: "provided-id" }, fixture.issue());
+        const pluginRoot = await fs.realpath(projectPath);
+        const mcpConfigPath = path.join(pluginRoot, ".mcp.json");
+        const writeEntry = (oauthText: string) =>
+          fs.writeFile(
+            mcpConfigPath,
+            `{"github": {"type": "http", "url": "${fixture.serverUrl}", "oauth": ${oauthText}}}`
+          );
+        const oauth: MCPServerOAuthConfig = {
+          clientId: "provided-id",
+          clientSecretSource: { pluginRoot, mcpConfigPath, serverName: "github" },
+        };
+        /** The client authentication of the refresh a refused request causes. */
+        const refreshAuthorization = async () => {
+          fixture.expireAccessTokens();
+          await request(fixture.serverUrl, oauth);
+          return fixture.tokenRequests.at(-1)?.authorization;
+        };
+
+        await writeEntry('{"client_id": "provided-id", "client_secret": "current-secret"}');
+        expect(await refreshAuthorization()).toBe(
+          `Basic ${Buffer.from("provided-id:current-secret").toString("base64")}`
+        );
+
+        // A plugin edit replaced the client: the refresh of the old one gets no secret at all.
+        await writeEntry('{"client_id": "replacement-id", "client_secret": "replacement-secret"}');
+        expect(await refreshAuthorization()).toBeUndefined();
+        expect(fixture.tokenRequests.at(-1)?.params.get("client_id")).toBe("provided-id");
+
+        // A malformed file: the parser would quote the unquoted secret, and no log line holds it.
+        const logged = [spyOn(log, "warn"), spyOn(log, "debug"), spyOn(log, "info")];
+        try {
+          await writeEntry('{"client_id": "provided-id", "client_secret": s3cr3tValue}');
+          expect(await refreshAuthorization()).toBeUndefined();
+          expect(logged[0]).toHaveBeenCalled();
+          expect(JSON.stringify(logged.map((spy) => spy.mock.calls))).not.toContain("s3cr3tValue");
+        } finally {
+          for (const spy of logged) spy.mockRestore();
+        }
+      });
+    });
   });
 
   /** One server sign-in whose token endpoint answers `grant`; `check` runs before the stub closes. */
@@ -2123,27 +2189,6 @@ describe("McpOauthService OAuth flows", () => {
     });
   });
 
-  test("a server-supplied requested_scope does not replace Xum's record (#6564)", async () => {
-    const oauth = { clientId: "c", baseScopes: ["read", "write"] };
-    const grant = { scope: "read write", requested_scope: "read" };
-    await signInWithGrant(grant, oauth, async (serverUrl, result) => {
-      expect(result.success).toBe(true);
-      expect(await service.hasAuthTokens({ serverUrl, oauth })).toBe(true);
-      // A refresh answer with its own requested_scope keeps the record too.
-      const provider = await service.getAuthProviderForServer({ serverUrl, oauth });
-      if (provider === undefined) throw new Error("expected a provider");
-      await provider.clientInformation();
-      await provider.tokens(authCtx);
-      await provider.saveTokens({
-        access_token: "refreshed",
-        token_type: "Bearer",
-        scope: "renamed",
-        requested_scope: "read",
-      } as never);
-      expect(await service.hasAuthTokens({ serverUrl, oauth })).toBe(true);
-    });
-  });
-
   test("a server without a provided client never uses another plugin's provided-client sign-in (#6159)", async () => {
     await withAuthServer(async (base) => {
       const serverUrl = `${base}/mcp`;
@@ -2174,51 +2219,6 @@ describe("McpOauthService OAuth flows", () => {
         expect(await service.getAuthProviderForServer({ serverUrl, oauth })).toBeUndefined();
         expect((await service.getAuthStatus({ serverUrl, oauth })).isLoggedIn).toBe(false);
       }
-    });
-  });
-
-  test("interleaved sign-ins of two clients at one URL never store client B with token A", async () => {
-    await withAuthServer(async (base) => {
-      const serverUrl = `${base}/mcp`;
-      await fs.writeFile(
-        getStoreFilePath(xumHome),
-        JSON.stringify({
-          version: 2,
-          entries: {
-            [serverUrl]: {
-              serverUrl,
-              updatedAtMs: Date.now(),
-              clientInformation: { client_id: "client-a" },
-              tokens: { access_token: "at-a", token_type: "Bearer", refresh_token: "rt-a" },
-            },
-          },
-        })
-      );
-      // Server A's refresh is under way with client A...
-      const providerA = await service.getAuthProviderForServer({
-        serverUrl,
-        oauth: { clientId: "client-a" },
-      });
-      if (providerA === undefined) throw new Error("expected a provider");
-      expect((await providerA.clientInformation())?.client_id).toBe("client-a");
-      // ...when server B (same URL, client B) starts signing in and saves client B.
-      spyOn(mcpConfigService, "listServers").mockResolvedValue({
-        b: { transport: "http", url: serverUrl, disabled: true, oauth: { clientId: "client-b" } },
-      });
-      const start = await service.startServerFlow({
-        projectPath,
-        serverName: "b",
-        redirectUri: "https://x/cb",
-      });
-      if (!start.success) throw new Error(start.error);
-      // Then A's token lands: it is dropped, never stored next to client B.
-      await providerA.saveTokens({ access_token: "at-a-new", token_type: "Bearer" } as never);
-      const store = JSON.parse(await fs.readFile(getStoreFilePath(xumHome), "utf-8")) as {
-        entries: Record<string, { clientInformation?: { client_id: string }; tokens?: unknown }>;
-      };
-      expect(store.entries[serverUrl].clientInformation?.client_id).toBe("client-b");
-      expect(JSON.stringify(store.entries[serverUrl].tokens ?? null)).not.toContain("at-a");
-      await service.cancelServerFlow(start.data.flowId);
     });
   });
 
@@ -2258,103 +2258,6 @@ describe("McpOauthService OAuth flows", () => {
     });
   });
 
-  test("a late token write after logout leaves no tokens for the next client (#6297)", async () => {
-    await withAuthServer(async (base) => {
-      const serverUrl = `${base}/mcp`;
-      await fs.writeFile(
-        getStoreFilePath(xumHome),
-        JSON.stringify({
-          version: 2,
-          entries: {
-            [serverUrl]: {
-              serverUrl,
-              updatedAtMs: Date.now(),
-              clientInformation: { client_id: "client-a" },
-              tokens: { access_token: "at-a", token_type: "Bearer", refresh_token: "rt-a" },
-            },
-          },
-        })
-      );
-      // Server A's refresh is under way with client A...
-      const providerA = await service.getAuthProviderForServer({
-        serverUrl,
-        oauth: { clientId: "client-a" },
-      });
-      if (providerA === undefined) throw new Error("expected a provider");
-      expect((await providerA.clientInformation())?.client_id).toBe("client-a");
-      // ...the user logs out (the store entry is removed), then A's token lands late.
-      await service.logout({ serverUrl });
-      await providerA.saveTokens({ access_token: "at-a-late", token_type: "Bearer" } as never);
-      // Server B (same URL, client B) then signs in and saves client B.
-      spyOn(mcpConfigService, "listServers").mockResolvedValue({
-        b: { transport: "http", url: serverUrl, disabled: true, oauth: { clientId: "client-b" } },
-      });
-      const start = await service.startServerFlow({
-        projectPath,
-        serverName: "b",
-        redirectUri: "https://x/cb",
-      });
-      if (!start.success) throw new Error(start.error);
-      const store = JSON.parse(await fs.readFile(getStoreFilePath(xumHome), "utf-8")) as {
-        entries: Record<string, { clientInformation?: { client_id: string }; tokens?: unknown }>;
-      };
-      expect(store.entries[serverUrl].clientInformation?.client_id).toBe("client-b");
-      expect(JSON.stringify(store.entries[serverUrl].tokens ?? null)).not.toContain("at-a");
-      await service.cancelServerFlow(start.data.flowId);
-    });
-  });
-
-  test("a plugin secret reread for a replaced client is withheld, and parse errors are not logged (#6297)", async () => {
-    const serverUrl = "https://example.com/mcp";
-    await fs.writeFile(
-      getStoreFilePath(xumHome),
-      JSON.stringify({
-        version: 2,
-        entries: {
-          [serverUrl]: {
-            serverUrl,
-            updatedAtMs: Date.now(),
-            clientInformation: { client_id: "provided-id" },
-            tokens: { access_token: "at", token_type: "Bearer", refresh_token: "rt" },
-          },
-        },
-      })
-    );
-    const pluginRoot = await fs.realpath(projectPath);
-    const mcpConfigPath = path.join(pluginRoot, ".mcp.json");
-    const writeEntry = (oauthText: string) =>
-      fs.writeFile(
-        mcpConfigPath,
-        `{"github": {"type": "http", "url": "${serverUrl}", "oauth": ${oauthText}}}`
-      );
-    const oauth: MCPServerOAuthConfig = {
-      clientId: "provided-id",
-      clientSecretSource: { pluginRoot, mcpConfigPath, serverName: "github" },
-    };
-    const provider = await service.getAuthProviderForServer({ serverUrl, oauth });
-    if (provider === undefined) throw new Error("expected a provider");
-
-    await writeEntry('{"client_id": "provided-id", "client_secret": "current-secret"}');
-    expect((await provider.clientInformation())?.client_secret).toBe("current-secret");
-
-    // A plugin edit replaced the client: the stale provider gets no secret at all.
-    await writeEntry('{"client_id": "replacement-id", "client_secret": "replacement-secret"}');
-    const stale = await provider.clientInformation();
-    expect(stale?.client_id).toBe("provided-id");
-    expect(stale?.client_secret).toBeUndefined();
-
-    // A malformed file: the parser would quote the unquoted secret, and no log line holds it.
-    const logged = [spyOn(log, "warn"), spyOn(log, "debug"), spyOn(log, "info")];
-    try {
-      await writeEntry('{"client_id": "provided-id", "client_secret": s3cr3tValue}');
-      expect((await provider.clientInformation())?.client_secret).toBeUndefined();
-      expect(logged[0]).toHaveBeenCalled();
-      expect(JSON.stringify(logged.map((spy) => spy.mock.calls))).not.toContain("s3cr3tValue");
-    } finally {
-      for (const spy of logged) spy.mockRestore();
-    }
-  });
-
   test("stored tokens stay bound to the client they were issued to", async () => {
     const serverUrl = "https://example.com/mcp";
     await fs.writeFile(
@@ -2375,12 +2278,9 @@ describe("McpOauthService OAuth flows", () => {
     expect(
       await service.getAuthProviderForServer({ serverUrl, oauth: { clientId: "client-b" } })
     ).toBeUndefined();
-    const provider = await service.getAuthProviderForServer({
-      serverUrl,
-      oauth: { clientId: "client-a" },
-    });
-    expect((await provider?.tokens())?.access_token).toBe("at-a");
-    expect((await provider?.clientInformation())?.client_id).toBe("client-a");
+    expect(
+      await service.getAuthProviderForServer({ serverUrl, oauth: { clientId: "client-a" } })
+    ).toBeDefined();
 
     // Status agrees with the connection: client B reads as signed out, everywhere.
     const listServers = spyOn(mcpConfigService, "listServers");
@@ -2569,7 +2469,8 @@ describe("McpOauthService OAuth flows", () => {
   }
 
   /**
-   * An MCP server (401 at /mcp) that is its own authorization server and answers discovery
+   * An MCP server (401 at /mcp, where a sign-in's access token has already expired and only a
+   * refreshed one is accepted) that is its own authorization server and answers discovery
    * with Superblink's metadata (coder/faucet, a server that wants a client ID metadata
    * document), recorded 2026-12-03 from
    * https://superblink.coderite.app/.well-known/oauth-authorization-server. Only the origin
@@ -2673,7 +2574,15 @@ describe("McpOauthService OAuth flows", () => {
           );
           return;
         }
-        res.statusCode = url.pathname === "/mcp" ? 401 : 404;
+        if (url.pathname === "/mcp") {
+          const latest = fixture.tokenRequests.at(-1)?.params.get("grant_type");
+          const alive =
+            latest === "refresh_token" ? `Bearer at-${fixture.tokenRequests.length}` : null;
+          res.statusCode = req.headers.authorization === alive ? 202 : 401;
+          res.end();
+          return;
+        }
+        res.statusCode = 404;
         res.end();
       })();
     });
@@ -2739,10 +2648,8 @@ describe("McpOauthService OAuth flows", () => {
         Object.values(store.entries).map((entry) => entry.clientInformation?.client_id)
       ).toEqual([XUM_MCP_OAUTH_CLIENT_ID]);
 
-      // A background refresh through the real auth() uses the stored document client.
-      const provider = await service.getAuthProviderForServer({ serverUrl });
-      if (provider === undefined) throw new Error("expected a provider");
-      expect(await auth(provider, { serverUrl })).toBe("AUTHORIZED");
+      // A connection the server refuses refreshes as the stored document client.
+      await sendRequest(service, serverUrl);
       expect(tokenRequests).toHaveLength(2);
       expect(tokenRequests[1].params.get("grant_type")).toBe("refresh_token");
       expect(tokenRequests[1].params.get("refresh_token")).toBe("rt-1");

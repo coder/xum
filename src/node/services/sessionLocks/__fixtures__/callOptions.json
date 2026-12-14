@@ -385,7 +385,8 @@
       {
         "lockPath": "<root:clear>/sessions/ws-record-clear/blobs.lock",
         "timeoutMs": 10000,
-        "label": "blob lock"
+        "label": "blob lock",
+        "createParentDir": false
       }
     ]
   },
@@ -406,17 +407,6 @@
     "args": [
       {
         "lockPath": "<root:artifact>/sessions/ws-record-artifact/durable-events.jsonl.lock",
-        "timeoutMs": 5000,
-        "label": "append lock"
-      }
-    ]
-  },
-  {
-    "site": "node/utils/journal/journal.ts",
-    "fn": "acquireProcessFileLock",
-    "args": [
-      {
-        "lockPath": "<root:clear>/sessions/ws-record-clear/durable-events.jsonl.lock",
         "timeoutMs": 5000,
         "label": "append lock"
       }

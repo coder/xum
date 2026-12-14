@@ -11,7 +11,7 @@ const WORKFLOW_CONTINUATION_RETRY_DELAY_MS = 1_000;
 const WORKSPACE_BUSY_IDLE_ONLY_SEND_MESSAGE = "Workspace is busy; idle-only send was skipped.";
 
 // Standalone module so WorkflowService's value import stays off workspaceService.ts,
-// whose transitive graph (hookService -> ptc -> typescript) must not enter the CLI api bundle.
+// whose transitive graph (hookService -> the QuickJS runtime) must not enter the CLI api bundle.
 type WorkflowContinuationWorkspaceService = Pick<
   WorkspaceService,
   "isWorkflowInvocationCurrent" | "getWorkflowContinuationSendOptions" | "sendMessage"

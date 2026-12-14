@@ -1,87 +1,122 @@
 import { describe, expect, test } from "bun:test";
 
 import { createMuxMessage } from "@/common/types/message";
-import { buildDisplayedMessagesForMessage } from "./displayedMessageBuilder";
+import { StreamingMessageAggregator } from "./StreamingMessageAggregator";
 
 /**
- * Reload rendering of persisted code_execution records (no streamed
- * nestedCalls on the part — e.g. old histories or truncated streams): the
- * builder reconstructs nested calls from result.toolCalls. RLM kernel-mode
- * records are compact summaries (r12) and must reconstruct without crashing.
+ * Programmatic tool calling is removed, but saved histories keep its code_execution calls in
+ * every shape an older build wrote: streamed nestedCalls, compact kernel toolCalls records,
+ * malformed records, and a call the stream never finished.
  */
-function buildToolRow(toolCalls: unknown[]) {
-  const message = createMuxMessage("m1", "assistant", "", undefined, [
-    {
-      type: "dynamic-tool",
-      toolCallId: "call-1",
-      toolName: "code_execution",
-      state: "output-available",
-      input: { code: "return 1;" },
-      output: {
-        success: true,
-        result: 1,
-        toolCalls,
-        consoleOutput: [],
-        duration_ms: 5,
+const OLD_CALLS = [
+  {
+    type: "dynamic-tool" as const,
+    toolCallId: "streamed",
+    toolName: "code_execution",
+    state: "output-available" as const,
+    input: { code: "return await xum.file_read({ path: 'a.txt' });" },
+    output: { success: true, result: "a", toolCalls: [], consoleOutput: [], duration_ms: 4 },
+    nestedCalls: [
+      {
+        toolCallId: "streamed-nested",
+        toolName: "file_read",
+        input: { path: "a.txt" },
+        output: { success: true, content: "a" },
+        state: "output-available" as const,
       },
+    ],
+  },
+  {
+    type: "dynamic-tool" as const,
+    toolCallId: "compact",
+    toolName: "code_execution",
+    state: "output-available" as const,
+    input: { code: "await xum.bash({ script: 'false' });" },
+    output: {
+      success: false,
+      error: "bash failed",
+      toolCalls: [
+        { toolName: "bash", args: { script: "false" }, ok: false, bytes: 0, duration_ms: 1 },
+        { toolName: "task_send_message", args: { task_id: "t1" }, ok: true, duration_ms: 1 },
+        null,
+        "not a record",
+        { toolName: 7 },
+      ],
     },
-  ]);
-  const displayed = buildDisplayedMessagesForMessage({
-    message,
-    hasActiveStream: false,
-    isContextBoundaryMessage: () => false,
-  });
-  const row = displayed.find((m) => m.type === "tool");
-  if (row?.type !== "tool") throw new Error("expected tool row");
-  return row;
-}
+  },
+  {
+    type: "dynamic-tool" as const,
+    toolCallId: "malformed",
+    toolName: "code_execution",
+    state: "output-available" as const,
+    input: { code: "return 1;" },
+    output: { success: true, toolCalls: "not an array" },
+  },
+  {
+    type: "dynamic-tool" as const,
+    toolCallId: "unfinished",
+    toolName: "code_execution",
+    state: "input-available" as const,
+    input: { code: "while (true) {}" },
+  },
+];
 
-describe("buildDisplayedMessagesForMessage code_execution nested-call reconstruction", () => {
-  test("RLM-off full records pass the inline result through (unchanged behavior)", () => {
-    const row = buildToolRow([
-      { toolName: "bash", args: { cmd: "ls" }, result: { output: "a b c" }, duration_ms: 3 },
-    ]);
-    expect(row.nestedCalls).toHaveLength(1);
-    expect(row.nestedCalls?.[0]?.output).toEqual({ output: "a b c" });
-    expect(row.nestedCalls?.[0]?.state).toBe("output-available");
-  });
+describe("old code_execution history rows", () => {
+  test("load into one tool row per call with the saved code, result and status", () => {
+    const aggregator = new StreamingMessageAggregator("2026-12-01T00:00:00.000Z");
+    aggregator.loadHistoricalMessages(
+      [
+        createMuxMessage("u1", "user", "Run it", { historySequence: 1, timestamp: 1 }),
+        // partial: the stream stopped before the last call finished.
+        createMuxMessage(
+          "a1",
+          "assistant",
+          "",
+          { historySequence: 2, timestamp: 2, partial: true },
+          OLD_CALLS
+        ),
+      ],
+      false
+    );
 
-  test.each([undefined, "true", 1, null])(
-    "does not hide malformed missing results without a compact ok flag: %j",
-    (ok) => {
-      const row = buildToolRow([
-        {
-          toolName: "task_send_message",
-          args: { task_id: "child", message: "Hello" },
-          ok,
-          duration_ms: 1,
-        },
-      ]);
-      expect(row.nestedCalls?.[0]?.state).toBe("output-available");
-    }
-  );
-
-  test("kernel compact records reconstruct without a synthetic output", () => {
-    const row = buildToolRow([
-      { toolName: "bash", args: { cmd: "ls" }, ok: true, bytes: 12345, duration_ms: 3 },
-      { toolName: "bash", args: { cmd: "false" }, ok: false, bytes: 0, duration_ms: 1 },
-      { toolName: "bash", args: { cmd: "rm" }, ok: false, bytes: 0, error: "boom", duration_ms: 1 },
+    const rows = aggregator.getDisplayedMessages().filter((row) => row.type === "tool");
+    expect(
+      rows.map((row) => ({
+        toolCallId: row.toolCallId,
+        toolName: row.toolName,
+        args: row.args,
+        result: row.result,
+        status: row.status,
+      }))
+    ).toEqual([
+      {
+        toolCallId: "streamed",
+        toolName: "code_execution",
+        args: OLD_CALLS[0].input,
+        result: OLD_CALLS[0].output,
+        status: "completed",
+      },
+      {
+        toolCallId: "compact",
+        toolName: "code_execution",
+        args: OLD_CALLS[1].input,
+        result: OLD_CALLS[1].output,
+        status: "failed",
+      },
+      {
+        toolCallId: "malformed",
+        toolName: "code_execution",
+        args: OLD_CALLS[2].input,
+        result: OLD_CALLS[2].output,
+        status: "completed",
+      },
+      {
+        toolCallId: "unfinished",
+        toolName: "code_execution",
+        args: OLD_CALLS[3].input,
+        result: undefined,
+        status: "interrupted",
+      },
     ]);
-    expect(row.nestedCalls).toHaveLength(3);
-    expect(row.nestedCalls?.map((call) => call.state)).toEqual([
-      "output-available",
-      "output-available",
-      "output-available",
-    ]);
-    // No fabricated output shape: a real tool result could collide with it,
-    // so failure travels out-of-band via the failed flag instead.
-    expect(row.nestedCalls?.[0]?.output).toBeUndefined();
-    expect(row.nestedCalls?.[0]?.failed).toBeUndefined();
-    expect(row.nestedCalls?.[1]?.output).toBeUndefined();
-    expect(row.nestedCalls?.[1]?.failed).toBe(true);
-    // Failure detail stays visible on reload, in the failure shape tool
-    // cards already understand.
-    expect(row.nestedCalls?.[2]?.output).toEqual({ success: false, error: "boom" });
-    expect(row.nestedCalls?.[2]?.failed).toBeUndefined();
   });
 });

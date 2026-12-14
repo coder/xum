@@ -61,13 +61,7 @@ export async function needsTodoTurnEndNudge(input: {
   readBridgedCalls?: () => Promise<BridgedCallsByBashCall>;
 }): Promise<boolean> {
   const wroteTodos =
-    input.parts.some(
-      (part) =>
-        part.type === "dynamic-tool" &&
-        (isSuccessfulTodoWrite(part) ||
-          // Programmatic tool calling runs todo_write inside code_execution.
-          part.nestedCalls?.some(isSuccessfulTodoWrite) === true)
-    ) ||
+    input.parts.some((part) => part.type === "dynamic-tool" && isSuccessfulTodoWrite(part)) ||
     (input.readBridgedCalls != null &&
       (await wroteTodosThroughBridge(input.messageId, input.parts, input.readBridgedCalls)));
   if (!wroteTodos) return false;

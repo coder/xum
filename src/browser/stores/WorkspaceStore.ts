@@ -2863,9 +2863,9 @@ export class WorkspaceStore {
       if (msg.type !== "tool") continue;
 
       collectToolCallId(msg.toolName, msg.toolCallId);
-      // Kernel-nested calls (code_execution) render inside the parent card but
-      // key their live state by their own nested ids; without collecting them
-      // the sweep would prune a nested workflow/bash card's live state mid-run.
+      // A bash row's bridged calls key their live state (a bridged workflow_run's
+      // run) by their own call ids; without collecting them the sweep would prune
+      // that state mid-run.
       for (const nested of msg.nestedCalls ?? []) {
         collectToolCallId(nested.toolName, nested.toolCallId);
       }

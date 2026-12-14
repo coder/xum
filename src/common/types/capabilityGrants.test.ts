@@ -31,8 +31,6 @@ describe("capability grants", () => {
     const narrow: CapabilityGrants = {
       version: 1,
       bridgeTools: { allow: ["file_read"] },
-      vars: false,
-      hostEvents: false,
     };
     expect(isBridgeToolGranted(narrow, "file_read")).toBe(true);
     expect(isBridgeToolGranted(narrow, "bash")).toBe(false);
@@ -47,8 +45,6 @@ describe("capability grants", () => {
     const narrow: CapabilityGrants = {
       version: 1,
       bridgeTools: { allow: ["file_read", "web_fetch"] },
-      vars: false,
-      hostEvents: false,
     };
     expect(Object.keys(applyCapabilityGrants(tools, narrow)).sort()).toEqual([
       "file_read",
