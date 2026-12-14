@@ -621,6 +621,8 @@ async function main(): Promise<number> {
   // OAuth tokens from providers.jsonc.
   const codexOauthService = new CodexOauthService(runProvidersStore, providerService);
   turnRequestBuilderBindings.codexOauthService = codexOauthService;
+  // No user can answer a question or an approval card in any workspace of this run.
+  turnRequestBuilderBindings.noInteractiveUser = true;
   // Same for Coder OAuth: coder:* models need per-request token loading/refresh.
   // Bind it to the REAL config (not the ephemeral tempDir copy): Coder rotates
   // the refresh token on every use, so persisting rotations only to tempDir

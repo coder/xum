@@ -124,7 +124,7 @@ describe("built-in agent definitions", () => {
     expect(explore?.frontmatter.tools?.remove ?? []).toContain("task_apply_git_patch");
   });
 
-  test("exec can ask the user questions at top level but not as a sub-agent", () => {
+  test("exec can ask the user questions at top level and as a sub-agent", () => {
     const exec = getBuiltInAgentDefinitions().find((pkg) => pkg.id === "exec");
     expect(exec).toBeTruthy();
     const agents = [{ tools: exec?.frontmatter.tools }];
@@ -136,6 +136,6 @@ describe("built-in agent definitions", () => {
       );
 
     expect(resolveNames(false)).toEqual(["ask_user_question"]);
-    expect(resolveNames(true)).toEqual([]);
+    expect(resolveNames(true)).toEqual(["ask_user_question"]);
   });
 });

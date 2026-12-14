@@ -90,19 +90,21 @@ describe("resolveToolPolicyForAgent", () => {
     expect(policy).toEqual([{ regex_match: ".*", action: "disable" }]);
   });
 
-  test("subagents skip require filters for hard-denied ask_user_question", () => {
-    const agents: AgentLikeForPolicy[] = [{ tools: { require: ["ask_user_question"] } }];
+  // A created workspace asks its user like any other workspace: the caller's policy, not being a
+  // sub-agent, turns the question off where no user can answer it.
+  test.each([
+    { kind: "exec-like", agents: [{ tools: { add: [".*"], remove: ["propose_plan"] } }] },
+    { kind: "plan-like", agents: [{ tools: { add: [".*"] } }] },
+  ])("a sub-agent ($kind) keeps the ask_user_question its agent enables", ({ agents }) => {
     const policy = resolveToolPolicyForAgent({
       agents,
       isSubagent: true,
       disableTaskToolsForDepth: false,
     });
 
-    expect(policy).toEqual([
-      { regex_match: ".*", action: "disable" },
-      { regex_match: "ask_user_question", action: "disable" },
-      { regex_match: "propose_plan", action: "disable" },
-      { regex_match: "agent_report", action: "enable" },
+    expect(applyToolPolicyToNames(["ask_user_question", "file_read"], policy)).toEqual([
+      "ask_user_question",
+      "file_read",
     ]);
   });
 
@@ -118,7 +120,6 @@ describe("resolveToolPolicyForAgent", () => {
       { regex_match: ".*", action: "disable" },
       { regex_match: "task", action: "enable" },
       { regex_match: "file_read", action: "enable" },
-      { regex_match: "ask_user_question", action: "disable" },
       { regex_match: "propose_plan", action: "disable" },
       { regex_match: "agent_report", action: "enable" },
     ]);
@@ -134,7 +135,6 @@ describe("resolveToolPolicyForAgent", () => {
 
     expect(policy).toEqual([
       { regex_match: ".*", action: "disable" },
-      { regex_match: "ask_user_question", action: "disable" },
       { regex_match: "propose_plan", action: "disable" },
       { regex_match: "agent_report", action: "enable" },
     ]);
@@ -155,7 +155,6 @@ describe("resolveToolPolicyForAgent", () => {
       { regex_match: "propose_plan", action: "enable" },
       { regex_match: "file_read", action: "enable" },
       { regex_match: "agent_report", action: "enable" },
-      { regex_match: "ask_user_question", action: "disable" },
       { regex_match: "propose_plan", action: "require" },
       { regex_match: "agent_report", action: "disable" },
     ]);
@@ -303,29 +302,5 @@ describe("resolveToolPolicyForAgent", () => {
       { regex_match: "file_read", action: "enable" },
       { regex_match: "bash", action: "enable" },
     ]);
-  });
-
-  test("subagent hard-deny check anchors alternation patterns as a group", () => {
-    // `ask_user_question` should not be mistaken for matching `ask_user|other` (only exact match).
-    const policy = resolveToolPolicyForAgent({
-      agents: [{ tools: { add: ["ask_user|other_tool"] } }],
-      isSubagent: true,
-      disableTaskToolsForDepth: false,
-    });
-    expect(policy).toEqual([
-      { regex_match: ".*", action: "disable" },
-      { regex_match: "ask_user|other_tool", action: "enable" },
-      { regex_match: "ask_user_question", action: "disable" },
-      { regex_match: "propose_plan", action: "disable" },
-      { regex_match: "agent_report", action: "enable" },
-    ]);
-
-    // Meanwhile an alternation that actually matches ask_user_question must drop a require on it.
-    const requiredPolicy = resolveToolPolicyForAgent({
-      agents: [{ tools: { require: ["ask_user_question"] } }],
-      isSubagent: true,
-      disableTaskToolsForDepth: false,
-    });
-    expect(requiredPolicy.some((r) => r.action === "require")).toBe(false);
   });
 });

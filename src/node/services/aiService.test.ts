@@ -18,7 +18,11 @@ import {
 import { createTestHistoryService } from "./testHistoryService";
 import { createMemoryHost } from "@/node/services/hostFiles/memoryHostFiles.testHarness";
 import { fakeRuntimeFactory } from "@/node/services/runtimeFactory/fakeRuntimeFactory.testHarness";
-import { buildRequiredToolPatterns, type ToolPolicy } from "@/common/utils/tools/toolPolicy";
+import {
+  applyToolPolicyToNames,
+  buildRequiredToolPatterns,
+  type ToolPolicy,
+} from "@/common/utils/tools/toolPolicy";
 import { HistoryService } from "./historyService";
 import { CompactionCancellation } from "./compactionCancellation";
 import { InitStateManager } from "./initStateManager";
@@ -3171,21 +3175,31 @@ describe("AIService.streamMessage compaction boundary slicing", () => {
     expect(goalIds).toEqual(["goal-dispatched", undefined]);
   });
 
-  // The sub-agent denial of ask_user_question lives in the agent policy, not the caller's.
+  // "No interactive user" belongs to the process, not to being a sub-agent: a child of an
+  // interactive process asks its user, and a headless process (xum run, xum workflow) asks no
+  // one, children included.
   it.each([
-    { kind: "root", parentWorkspaceId: undefined, expected: false },
-    { kind: "sub-agent", parentWorkspaceId: "parent-workspace", expected: true },
+    { kind: "root", parentWorkspaceId: undefined, headless: false },
+    { kind: "sub-agent", parentWorkspaceId: "parent-workspace", headless: false },
+    { kind: "headless root", parentWorkspaceId: undefined, headless: true },
+    { kind: "headless sub-agent", parentWorkspaceId: "parent-workspace", headless: true },
   ])(
-    "refuses sandbox approval cards at once only in a sub-agent ($kind)",
-    async ({ kind, parentWorkspaceId, expected }) => {
+    "a turn asks its user only in a process that has one ($kind)",
+    async ({ kind, parentWorkspaceId, headless }) => {
       using xumHome = new DisposableTempDir(`ai-service-no-interactive-user-${kind}`);
       const projectPath = path.join(xumHome.path, "project");
       await fs.mkdir(projectPath, { recursive: true });
-      const workspaceId = `workspace-no-interactive-user-${kind}`;
+      const workspaceId = `workspace-no-interactive-user-${kind.replace(" ", "-")}`;
       const metadata = createLocalWorkspaceMetadata(workspaceId, projectPath, {
         ...(parentWorkspaceId != null ? { parentWorkspaceId } : {}),
       });
       const harness = createHarness(xumHome.path, metadata);
+      if (headless) harness.service.turnRequestBuilderBindings.noInteractiveUser = true;
+      const callerPolicies: Array<ToolPolicy | undefined> = [];
+      spyOn(agentResolution, "resolveAgentForStream").mockImplementation((resolveArgs) => {
+        callerPolicies.push(resolveArgs.callerToolPolicy);
+        return Promise.resolve(resolvedAgentResultFor(metadata));
+      });
 
       const result = await harness.service.streamMessage({
         messages: [createMuxMessage("latest-user", "user", "hello")],
@@ -3195,7 +3209,14 @@ describe("AIService.streamMessage compaction boundary slicing", () => {
       });
 
       expect(result.success).toBe(true);
-      expect(harness.getToolsForModelSpy.mock.calls.at(-1)?.[1]?.noInteractiveUser).toBe(expected);
+      // An approval card waits for an answer only where someone can give it.
+      expect(harness.getToolsForModelSpy.mock.calls.at(-1)?.[1]?.noInteractiveUser).toBe(headless);
+      // Agent resolution composes the caller policy into every agent's tools: the question is
+      // off exactly where no one could answer it.
+      expect(callerPolicies).toHaveLength(1);
+      expect(applyToolPolicyToNames(["ask_user_question"], callerPolicies[0])).toEqual(
+        headless ? [] : ["ask_user_question"]
+      );
     }
   );
 

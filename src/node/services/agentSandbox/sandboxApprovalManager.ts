@@ -20,9 +20,9 @@ export class SandboxApprovalManager {
   private noUserToAnswer = false;
 
   /**
-   * For a process that no user can answer, such as the `xum run` and `xum workflow` CLIs: their
-   * agents (sub-agents and workflow agents too) get no tool policy that says so, and a request
-   * there would wait forever.
+   * For a process that no user can answer, such as the `xum run` and `xum workflow` CLIs, where a
+   * request would wait forever. Their turns already deny at once (noInteractiveUser); this also
+   * covers a request from outside a turn.
    */
   denyAllRequests(): void {
     this.noUserToAnswer = true;

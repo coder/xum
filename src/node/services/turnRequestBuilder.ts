@@ -1203,6 +1203,11 @@ export interface TurnRequestBuilderBindings extends OauthServiceBindings {
   /** The `xum tool` bridge of this process (bash-only experiment). */
   xumToolBridge?: Pick<XumToolBridgeService, "forTurn" | "available">;
   watchers?: ToolConfiguration["watchers"];
+  /**
+   * This process has no client that can answer a question or an approval card (`xum run`,
+   * `xum workflow`): every turn, children included, runs without ask_user_question.
+   */
+  noInteractiveUser?: boolean;
 }
 
 type AttemptXumToolBridge = Omit<TurnBridge, "bash"> & {
@@ -1997,7 +2002,7 @@ export class TurnRequestBuilder {
       workspaceId,
       thinkingLevel,
       reasoningMode,
-      toolPolicy,
+      toolPolicy: requestToolPolicy,
       additionalSystemContext,
       additionalSystemInstructions,
       maxOutputTokens,
@@ -2031,6 +2036,12 @@ export class TurnRequestBuilder {
       muxMetadata,
       minThinkingLevel: providedMinThinkingLevel,
     } = opts;
+    // No client of a headless process can answer a question or an approval card, in any of its
+    // workspaces: the rule rides the caller policy, so hasNoInteractiveUser reads it too.
+    const toolPolicy: ToolPolicy | undefined =
+      this.dependencies.bindings.noInteractiveUser === true
+        ? [...(requestToolPolicy ?? []), { regex_match: "ask_user_question", action: "disable" }]
+        : requestToolPolicy;
     // Both can move once, below: an Auto-routed tier model that cannot be built falls back
     // to the composer's model, and every later use of the pair follows that swap.
     let modelString = opts.modelString;
@@ -3380,7 +3391,7 @@ export class TurnRequestBuilder {
                     // The caller's policy, not the composed one: the continuation
                     // re-resolves the agent, and agent rules sent as caller rules
                     // would refuse with the caller's text.
-                    toolPolicy,
+                    toolPolicy: requestToolPolicy,
                     additionalSystemInstructions: scratchpadAdditionalSystemInstructions,
                     maxOutputTokens,
                     providerOptions: effectiveMuxProviderOptions,
@@ -3470,7 +3481,7 @@ export class TurnRequestBuilder {
       // - read: plan file is readable in all agents (useful context)
       // - write: allowed in all agents; plan agents still lock other edits to the exact plan path
       planFileOnly: agentIsPlanLike,
-      noInteractiveUser: hasNoInteractiveUser(isSubagentWorkspace, toolPolicy),
+      noInteractiveUser: hasNoInteractiveUser(toolPolicy),
       emitChatEvent: (event) => {
         // Defensive: tools should only emit events for the workspace they belong to.
         if ("workspaceId" in event && event.workspaceId !== workspaceId) {

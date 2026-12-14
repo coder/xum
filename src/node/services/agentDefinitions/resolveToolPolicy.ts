@@ -24,34 +24,12 @@ export interface ResolveToolPolicyOptions {
   disableTaskToolsForDepth: boolean;
 }
 
-// Tools that are never allowed in autonomous sub-agent flows.
-// Single source of truth: SUBAGENT_HARD_DENY is derived from this list.
-const SUBAGENT_HARD_DENIED_TOOLS = ["ask_user_question"] as const;
-
-const SUBAGENT_HARD_DENY: ToolPolicy = SUBAGENT_HARD_DENIED_TOOLS.map((tool) => ({
-  regex_match: tool,
-  action: "disable" as const,
-}));
-
 // The depth limit caps delegation, not messaging: a sub-agent at the limit still reaches its
 // creator with task_send_message, which carries its interim status.
 const DEPTH_HARD_DENY: ToolPolicy = [
   { regex_match: "task", action: "disable" },
   { regex_match: "task_(?!send_message$).*", action: "disable" },
 ];
-
-function matchesToolPattern(pattern: string, toolName: string): boolean {
-  try {
-    const regex = new RegExp(`^(?:${pattern})$`);
-    return regex.test(toolName);
-  } catch {
-    return false;
-  }
-}
-
-function matchesSubagentHardDeniedTool(pattern: string): boolean {
-  return SUBAGENT_HARD_DENIED_TOOLS.some((toolName) => matchesToolPattern(pattern, toolName));
-}
 
 /**
  * Resolves tool policy for an agent, including inherited tools from base agents.
@@ -61,7 +39,7 @@ function matchesSubagentHardDeniedTool(pattern: string): boolean {
  *    - Each layer's `tools.add` patterns (enable)
  *    - Each layer's `tools.remove` patterns (disable)
  *    - Effective `tools.require` pattern (require), where child layers override base layers
- * 2. Runtime restrictions (subagent limits, depth limits) applied last
+ * 2. Runtime restrictions (the sub-agent completion contract, depth limits) applied last
  *
  * Example: ask (base: exec)
  * - exec has add: [.*], remove: [propose_plan]
@@ -116,19 +94,14 @@ export function resolveToolPolicyForAgent(options: ResolveToolPolicyOptions): To
   }
 
   if (effectiveRequirePattern) {
-    // Subagents must not require tools that are hard-denied at runtime: a disabled
-    // required tool can collapse the entire toolset. Legacy non-plan agents may still
-    // require agent_report from the old terminal-tool contract; drop that requirement:
-    // agent_report exists only for a task with a structured-output schema, and the final
-    // assistant response completes the task.
+    // Legacy non-plan agents may still require agent_report from the old terminal-tool
+    // contract; a sub-agent drops that requirement: agent_report exists only for a task with a
+    // structured-output schema, and the final assistant response completes the task.
     const isLegacySubagentAgentReportRequire =
       isSubagent &&
       effectiveRequirePattern === "agent_report" &&
       !isPlanLikeInResolvedChain(agents);
-    if (
-      !isLegacySubagentAgentReportRequire &&
-      !(isSubagent && matchesSubagentHardDeniedTool(effectiveRequirePattern))
-    ) {
+    if (!isLegacySubagentAgentReportRequire) {
       agentPolicy.push({ regex_match: effectiveRequirePattern, action: "require" });
     }
   }
@@ -141,8 +114,6 @@ export function resolveToolPolicyForAgent(options: ResolveToolPolicyOptions): To
   }
 
   if (isSubagent) {
-    runtimePolicy.push(...SUBAGENT_HARD_DENY);
-
     const isPlanLikeSubagent = isPlanLikeInResolvedChain(agents);
     if (isPlanLikeSubagent) {
       // Plan-mode subagents must finish by proposing a plan, not by reporting.
