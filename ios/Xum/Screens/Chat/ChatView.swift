@@ -1625,6 +1625,12 @@ struct ChatView: View {
             } else {
                 store.report("No project selected")
             }
+        case .idleCleanup(let hours)?:
+            if let projectPath = workspace?.projectPath {
+                Task { await store.setIdleCleanup(hours: hours, projectPath: projectPath, typed: typed) }
+            } else {
+                store.report("No project selected")
+            }
         case .heartbeat(let minutes)?:
             Task { await store.setHeartbeat(minutes: minutes, typed: typed) }
         case .workflow(let scriptPath, let args)?:

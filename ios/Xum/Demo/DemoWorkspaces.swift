@@ -269,7 +269,10 @@ extension DemoServer {
         case "workspace/regenerateTitle": return regenerateTitle(id)
         case "workspace/preflightArchive": return exists ? .success(["kind": "ready"]) : Self.workspaceNotFound
         case "workspace/archive": return edit(id, reply: .success(["kind": "archived"])) { $0.setting("archivedAt", .string(Self.nowISO())) }
-        case "workspace/unarchive": return edit(id) { $0.setting("unarchivedAt", .string(Self.nowISO())) }
+        case "workspace/unarchive": return edit(id) { $0.setting("unarchivedAt", .string(Self.nowISO())) }case "workspace/runCleanup":
+            // The demo's fixtures have no .xum/cleanup hooks, so every cleanup skips.
+            guard exists else { return Self.workspaceNotFound }
+            return .success(["ran": false, "skipped": true])
         case "workspace/remove": return remove(id)
         case "workspace/clearQueue": return clearQueue(id)
         case "workspace/setQueuedMessageDispatchMode": return exists ? .success(false) : Self.workspaceNotFound

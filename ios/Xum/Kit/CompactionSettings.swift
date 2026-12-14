@@ -93,6 +93,16 @@ enum CompactionSettings {
     static func setIdle(_ projectPath: String, hours: Int?) -> SettingsCall {
         SettingsCall("projects/idleCompaction/set", ["projectPath": .string(projectPath),
                                                      "hours": hours.map { .number(Double(max($0, 1))) } ?? .null])
+    }/// The project's idle cleanup hours (projects.idleCleanup), the backend's
+    /// idleCleanupService setting (/idlecleanup and getIdleCleanupHours.ts).
+    static func getIdleCleanup(_ projectPath: String) -> SettingsCall {
+        SettingsCall("projects/idleCleanup/get", ["projectPath": .string(projectPath)])
+    }
+
+    /// `hours` must be at least 1 (the route's schema); nil turns idle cleanup off.
+    static func setIdleCleanup(_ projectPath: String, hours: Int?) -> SettingsCall {
+        SettingsCall("projects/idleCleanup/set", ["projectPath": .string(projectPath),
+                                                  "hours": hours.map { .number(Double(max($0, 1))) } ?? .null])
     }
 
     /// The hours a turned-on switch saves: the last valid value, else the default.

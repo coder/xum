@@ -73,6 +73,13 @@ extension DemoServer {
             guard let path = body?["projectPath"]?.string, let hours = body?["hours"], hours.isNull || (hours.double ?? 0) >= 1 else { return .badRequest }
             guard let i = state.projects.firstIndex(where: { $0.path == path }) else { return .failure(.string("Project not found: \(path)")) }
             state.projects[i].config = state.projects[i].config.setting("idleCompactionHours", orRemoving: hours)
+            return .success()case "projects/idleCleanup/get":
+            guard let path = body?["projectPath"]?.string else { return .badRequest }
+            return .ok(["hours": state.projects.first { $0.path == path }?.config["idleCleanupHours"] ?? .null])
+        case "projects/idleCleanup/set":
+            guard let path = body?["projectPath"]?.string, let hours = body?["hours"], hours.isNull || (hours.double ?? 0) >= 1 else { return .badRequest }
+            guard let i = state.projects.firstIndex(where: { $0.path == path }) else { return .failure(.string("Project not found: \(path)")) }
+            state.projects[i].config = state.projects[i].config.setting("idleCleanupHours", orRemoving: hours)
             return .success()
         case "projects/setDefaultProjectDir":
             guard let path = body?["path"] else { return .badRequest }

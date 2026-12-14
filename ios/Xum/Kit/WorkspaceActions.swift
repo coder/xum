@@ -159,6 +159,24 @@ struct WorkspaceActions {
         StopResult(json: try await callResult("workspace/stopRuntime", ["workspaceId": .string(workspaceId)]))
     }
 
+    /// WorkspaceContext.handleRunCleanup: `workspace.runCleanup {workspaceId}` runs the archived
+    /// workspace's `.xum/cleanup` hooks. `skipped` means no project in it has such a hook.
+    struct CleanupResult: Equatable {
+        var ran: Bool
+        var skipped: Bool
+        var error: String?
+
+        init(json r: JSONValue) {
+            ran = r["data"]?["ran"]?.bool == true
+            skipped = r["data"]?["skipped"]?.bool == true
+            error = r["error"]?.string
+        }
+    }
+
+    func runCleanup(_ workspaceId: String) async throws -> CleanupResult {
+        CleanupResult(json: try await callResult("workspace/runCleanup", ["workspaceId": .string(workspaceId)]))
+    }
+
     func unarchive(_ workspaceId: String) async throws {
         _ = try await call("workspace/unarchive", ["workspaceId": .string(workspaceId)])
     }

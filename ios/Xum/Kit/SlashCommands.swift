@@ -106,6 +106,7 @@ nonisolated enum SlashCommands {
         Builtin(key: "fast", description: "Toggle Fast mode (faster responses at higher cost)", appendSpace: false, supported: true),
         Builtin(key: "ultrafast", description: "Toggle Ultrafast mode (faster responses at higher cost)", appendSpace: false, supported: true),
         Builtin(key: "idle", description: "Configure idle compaction for this project. Usage: \(idleUsage)", appendSpace: false, supported: true),
+        Builtin(key: "idlecleanup", description: "Configure idle cleanup for this project. Usage: \(idleCleanupUsage)", appendSpace: false, supported: true),
         Builtin(key: "heartbeat", description: "Configure workspace heartbeats. Usage: \(heartbeatUsage)", appendSpace: false, supported: true),
         Builtin(key: "goal", description: "Create, view, or clear a workspace goal. Usage: \(goalUsage)", appendSpace: false, supported: true),
         Builtin(key: "workflow", description: "Run an explicit workflow by script path", supported: true),
@@ -113,6 +114,7 @@ nonisolated enum SlashCommands {
     ]
     static let builtinKeys = Set(builtins.map(\.key))
     static let idleUsage = "/idle <hours>|off"
+    static let idleCleanupUsage = "/idlecleanup <hours>|off"
     static let heartbeatUsage = "/heartbeat <minutes>|off"
     static let workflowUsage = "/workflow <script_path> [json_args]"
     static let goalUsage = "/goal [-b <amount>] [--turns <n>] <objective>|budget <amount>|clear"
@@ -217,6 +219,8 @@ nonisolated enum SlashCommands {
         case speedToggle(ultrafast: Bool)
         /// nil turns it off.
         case idle(hours: Int?)
+        /// nil turns it off.
+        case idleCleanup(hours: Int?)
         case heartbeat(minutes: Int?)
         case workflow(scriptPath: String, args: JSONValue)
         case debugLlmRequest
@@ -238,7 +242,7 @@ nonisolated enum SlashCommands {
     /// SIDE_CHAT_DISALLOWED_COMMAND_KEYS: a side chat shares its main chat's workspace, so it
     /// cannot start work there or change its settings.
     static let sideChatRefusedKeys: Set<String> = ["clear", "compact", "dream", "refine", "fork", "new", "side", "btw", "plan",
-                                                   "heartbeat", "idle", "fast", "ultrafast", "workflow", "goal"]
+                                                   "heartbeat", "idle", "idlecleanup", "fast", "ultrafast", "workflow", "goal"]
     static let sideChatRefusal = "Command not available in side chats. Close the side chat to return to the main chat."
 
     /// By the typed key, as the web gates invalid parses of these commands too.
@@ -361,6 +365,11 @@ nonisolated enum SlashCommands {
             // parseInt: the leading digits count.
             guard let hours = Int(arg.prefix(while: { $0.isASCII && $0.isNumber })), hours >= 1 else { return invalidArgs("idle", input: arg, usage: idleUsage) }
             return .idle(hours: hours)
+        case "idlecleanup":
+            guard let arg = args.first?.lowercased() else { return missingArgs("idlecleanup", usage: idleCleanupUsage) }
+            if ["off", "disable", "0"].contains(arg) { return .idleCleanup(hours: nil) }
+            guard let hours = Int(arg.prefix(while: { $0.isASCII && $0.isNumber })), hours >= 1 else { return invalidArgs("idlecleanup", input: arg, usage: idleCleanupUsage) }
+            return .idleCleanup(hours: hours)
         case "heartbeat":
             guard !args.isEmpty else { return missingArgs("heartbeat", usage: heartbeatUsage) }
             let input = args.joined(separator: " ")

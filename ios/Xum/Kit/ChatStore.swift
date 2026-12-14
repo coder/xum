@@ -1676,6 +1676,13 @@ reviews: [JSONValue] = [], model: String, agentId: String, thinking: ThinkingLev
             _ = try await call(c.procedure, c.body)
             return hours.map { "Idle compaction set to \($0) hours" } ?? "Idle compaction disabled"
         }
+    }/// /idlecleanup: the project's idle cleanup hours (`projects.idleCleanup.set`).
+    func setIdleCleanup(hours: Int?, projectPath: String, typed: String) async {
+        await runCommand(typed: typed) {
+            let c = CompactionSettings.setIdleCleanup(projectPath, hours: hours)
+            _ = try await call(c.procedure, c.body)
+            return hours.map { "Idle cleanup set to \($0) hours" } ?? "Idle cleanup disabled"
+        }
     }
 
     /// /heartbeat: turning it off keeps the saved interval, and the saved message is sent back

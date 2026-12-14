@@ -7,6 +7,7 @@ struct ArchivedWorkspacesView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var items: [Workspace]?
     @State private var restoring: Set<String> = []
+    @State private var cleaning: Set<String> = []
     @State private var error: String?
 
     var body: some View {
@@ -83,9 +84,13 @@ struct ArchivedWorkspacesView: View {
                     .swipeActions(edge: .trailing, allowsFullSwipe: true) {
                         Button { Task { await restore(w) } } label: { Label("Restore to sidebar", systemImage: "arrow.uturn.backward") }
                             .tint(XumColor.contentLink)
+                        Button { Task { await clean(w) } } label: { Label("Clean outputs", systemImage: "paintbrush") }
+                            .tint(XumColor.contentSecondary)
+                            .disabled(cleaning.contains(w.id))
                     }
                     .contextMenu {
                         Button { Task { await restore(w) } } label: { Label("Restore to sidebar", systemImage: "arrow.uturn.backward") }
+                        Button { Task { await clean(w) } } label: { Label("Clean generated outputs", systemImage: "paintbrush") }
                     }
                 }
             } header: {
@@ -117,6 +122,23 @@ struct ArchivedWorkspacesView: View {
             try await list.actions.unarchive(w.id)
             items?.removeAll { $0.id == w.id }
             await list.refresh()
+        } catch {
+            self.error = error.localizedDescription
+        }
+    }/// Runs the workspace's `.xum/cleanup` hooks (generated outputs such as node_modules); the
+    /// backend re-initializes them when the workspace is restored. The list itself does not change.
+    private func clean(_ w: Workspace) async {
+        guard let list = model.list, !cleaning.contains(w.id) else { return }
+        cleaning.insert(w.id)
+        defer { cleaning.remove(w.id) }
+        do {
+            let result = try await list.actions.runCleanup(w.id)
+            guard list === model.list else { return }
+            if let error = result.error {
+                self.error = error
+            } else if result.skipped {
+                self.error = "No .xum/cleanup hooks ran for this workspace"
+            }
         } catch {
             self.error = error.localizedDescription
         }
