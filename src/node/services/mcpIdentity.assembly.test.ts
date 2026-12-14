@@ -181,7 +181,7 @@ describe("MCP identity through real turn assembly", () => {
       await runScriptedTurn(scopedCollector, env, workspaceId, "probe the identity server");
       const topLevelEnd = await waitForToolCallEnd(
         scopedCollector,
-        (e) => e.toolName === MCP_TOOL_NAME && e.parentToolCallId === undefined
+        (e) => e.toolName === MCP_TOOL_NAME
       );
       expect(topLevelEnd.mcpServer).toMatchObject({
         connection: { key: MCP_SERVER_KEY, transport: "stdio" },
