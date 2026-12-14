@@ -230,13 +230,19 @@ async function setUp(
   };
 }
 
-async function endChildTurn(taskService: TaskService, messageId: string, text: string) {
+/** Ends the child's turn with `text`, or with its parts as the stream split them. */
+async function endChildTurn(
+  taskService: TaskService,
+  messageId: string,
+  text: string | readonly string[]
+) {
+  const texts = typeof text === "string" ? [text] : text;
   await streamEnd(taskService, {
     type: "stream-end",
     workspaceId: CHILD,
     messageId,
     metadata: { model: "anthropic:claude-sonnet-4-6", finishReason: "stop" },
-    parts: [{ type: "text", text }],
+    parts: texts.map((part) => ({ type: "text" as const, text: part })),
   });
   await flushTerminalAttentionDrains(taskService);
 }
@@ -401,7 +407,10 @@ describe("TaskService: a sub-agent's own background processes hold its report", 
     );
 
     /** The first nudge, answered with `answer`; returns when Xum checks the job next. */
-    async function answerFirstNudge(ctx: Awaited<ReturnType<typeof setUp>>, answer: string) {
+    async function answerFirstNudge(
+      ctx: Awaited<ReturnType<typeof setUp>>,
+      answer: string | readonly string[]
+    ) {
       ctx.running.push(job(Date.now()));
       await endChildTurn(ctx.taskService, "child-waiting", "Mutants are running; waiting.");
       await advance(BASH_ONLY_REPORT_HOLD_MS, ctx.settle);
@@ -417,8 +426,12 @@ describe("TaskService: a sub-agent's own background processes hold its report", 
       ["7 of 28 done. Still going: about 40 min left.", 40 * 60_000],
       ["Still going: 3 minutes left.", BASH_ONLY_REPORT_HOLD_MS],
       ["Still going: 240 minutes left.", BASH_ONLY_REPORT_HOLD_MAX_WAIT_MS],
-      // An answer Xum cannot read waits a cap, as before.
+      // The stream splits a reply into parts, even inside a word or a number.
+      [["Still going: 25 min", "utes left."], 25 * 60_000],
+      [["Still going: 2", "5 minutes left."], 25 * 60_000],
+      // An answer Xum cannot read waits a cap, as before; so does prose that is not the asked line.
       ["Still going, 7 of 28 done.", BASH_ONLY_REPORT_HOLD_MS],
+      ["The build has 40 minutes left in its budget.", BASH_ONLY_REPORT_HOLD_MS],
     ] as const)("an answer %p moves the next check %d ms on", async (answer, waitMs) => {
       const ctx = await setUp();
       await answerFirstNudge(ctx, answer);
@@ -533,7 +546,7 @@ describe("TaskService: a sub-agent's own background processes hold its report", 
       ctx.running.push(job(Date.now()), job(Date.now(), "Build docs"));
       await endChildTurn(ctx.taskService, "child-waiting", "Tests are running; waiting for them.");
       for (let nudge = 1; nudge <= BASH_ONLY_REPORT_HOLD_NUDGES; nudge++) {
-        ctx.burnCpu("Build docs", 60_000);
+        ctx.burnCpu("Build docs", 300_000);
         await advance(BASH_ONLY_REPORT_HOLD_MS, ctx.settle);
         expect(ctx.nudges()).toHaveLength(nudge);
         await endChildTurn(ctx.taskService, `child-still-going-${nudge}`, "Still running.");

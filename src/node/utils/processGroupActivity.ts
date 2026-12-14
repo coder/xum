@@ -188,9 +188,12 @@ export async function readJobActivity(jobs: readonly ActivityTarget[]): Promise<
 
 /**
  * The share of the time between two reads that a job's CPU time must grow by to count as work.
- * A busy job uses a whole core; a server nobody uses or a `sleep` uses next to none.
+ * Measured over 60 s on Linux (2026-12-14): a build or test run used 106% to 502%; a shell loop
+ * polling with `sleep 0.1` used 3.5% (`sleep 0.2` 1.8%), an idle vite server 0.25%, `sleep` 0%.
+ * A job between the two is asked, as a job with no signal is: an answer defers the next check by
+ * up to an hour, while a forgotten poll loop counted as work would hold the report two hours.
  */
-export const BUSY_CPU_SHARE = 0.01;
+export const BUSY_CPU_SHARE = 0.1;
 
 /**
  * The CPU time a job's group used between two reads: what its processes added, a process that

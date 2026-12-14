@@ -3956,7 +3956,9 @@ interface NudgeAsk {
  * minutes (expectedMinutesLeft) and checks again after them. Any other answer waits a cap.
  */
 const STILL_GOING_REPLY = "Still going: <N> minutes left.";
-const MINUTES_LEFT = /\b(\d{1,4})\s*min(?:ute)?s?\s+left\b/gi;
+// The asked line only: other prose about minutes ("the build has 40 minutes left in its budget")
+// is no answer.
+const MINUTES_LEFT = /\bStill going:\s*(?:about\s+|~\s*)?(\d{1,4})\s*min(?:ute)?s?\s+left\b/gi;
 
 /** The minutes a nudged child said its jobs still need (STILL_GOING_REPLY), the last it named. */
 function expectedMinutesLeft(answer: string): number | undefined {
@@ -3980,9 +3982,13 @@ function waitAfterAnswer(answer: string, nudge: number, time: HeldTime): number 
   return Math.max(BASH_ONLY_REPORT_HOLD_MS, Math.min(minutes * 60_000, latest));
 }
 
-/** The text parts of a stream end: the reply a nudged child wrote. */
+/**
+ * The reply a nudged child wrote in its turn. The stream can split one text into several
+ * adjacent parts, even inside a word ("Still going: 3 min", "utes left."), so those join as
+ * they came; a tool call or reasoning between two texts starts a new line.
+ */
 function streamEndText(event: StreamEndEvent): string {
-  return event.parts.flatMap((part) => (part.type === "text" ? [part.text] : [])).join("\n");
+  return event.parts.map((part) => (part.type === "text" ? part.text : "\n")).join("");
 }
 
 /**

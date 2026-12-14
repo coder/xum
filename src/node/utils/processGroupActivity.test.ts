@@ -76,6 +76,13 @@ describe.skipIf(process.platform === "win32")("background job activity", () => {
     expect(await worked(job, 500)).toBe(false);
   });
 
+  // A loop that polls for a file wakes five times a second and does nothing else (about 2% CPU).
+  it("a job that only polls with a short sleep does not work", async () => {
+    const job = await startJob("while [ ! -f done.flag ]; do sleep 0.2; done > poll.log 2>&1");
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    expect(await worked(job, 6_000)).toBe(false);
+  }, 15_000);
+
   it("a job whose own log grows works", async () => {
     const job = await startJob("sleep 30");
     await untilIdle(job);
@@ -145,7 +152,7 @@ describe("CPU time between two reads", () => {
           [100, 0],
           [101, 1240],
         ]),
-        read([[100, 1440]]),
+        read([[100, 2240]]),
         4_004
       )
     ).toBe(true);
