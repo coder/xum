@@ -2413,15 +2413,6 @@ export type SendAgentTaskMessageError =
   | { code: "not_active"; taskStatus: AgentTaskStatus | "unknown"; message?: string }
   | { code: "send_failed"; message: string };
 
-/** Result of a child->parent family message (RLM family messaging). */
-export interface SendParentAgentMessageResult {
-  parentWorkspaceId: string;
-}
-
-export type SendParentAgentMessageError =
-  | { code: "invalid_scope"; message: string }
-  | { code: "send_failed"; message: string };
-
 /**
  * Ancestry, not ownership: only descendants receive trusted parent→child guidance.
  * Siblings/cousins, ancestors and unrelated workspaces receive untrusted envelopes.
@@ -2538,27 +2529,11 @@ export type TreeMessageSpec =
       queueDispatchMode?: TaskMessageQueueDispatchMode;
       /** Set on the retry of a message that waited for a delegated turn (#4997). */
       awaitedDelegatedTurn?: PeerDelegatedTurnWait;
-    }
-  | {
-      relation: "parent-family";
-      senderWorkspaceId: string;
-      message: string;
-      queueDispatchMode: TaskMessageQueueDispatchMode;
-    }
-  | {
-      relation: "sibling-family";
-      senderWorkspaceId: string;
-      targetId: string;
-      message: string;
-      queueDispatchMode: TaskMessageQueueDispatchMode;
     };
 
 type TreeMessagePipelineResult =
   | SendAgentTaskMessageResult
-  | SendParentAgentMessageResult
   | (SendAgentTaskMessageResult & { relation: AgentTreeTargetRelation });
-
-type TreeMessagePipelineError = SendAgentTreeMessageError | SendParentAgentMessageError;
 
 /**
  * What a peer message's first admission established, kept while it waits for the target's
@@ -2638,13 +2613,7 @@ function createPeerSendRefusals(): PeerSendRefusals {
 
 /** The entry point named in sendTreeMessage's assertion message. */
 function treeMessageAssertionName(spec: TreeMessageSpec): string {
-  return spec.relation === "descendant"
-    ? "sendMessageToDescendantAgentTask"
-    : spec.relation === "peer"
-      ? "sendAgentTreeMessage"
-      : spec.relation === "parent-family"
-        ? "sendMessageToParentFromAgentTask"
-        : "sendMessageToSiblingAgentTask";
+  return spec.relation === "descendant" ? "sendMessageToDescendantAgentTask" : "sendAgentTreeMessage";
 }
 
 /** A peer send's request, read before the target's admission lock is taken. */
@@ -12517,175 +12486,6 @@ export class TaskService implements AgentTaskIntegration {
     });
   }
 
-  private async sendFamilyTreeMessage(
-    spec: Extract<TreeMessageSpec, { relation: "parent-family" | "sibling-family" }>,
-    message: string
-  ): Promise<Result<TreeMessagePipelineResult, TreeMessagePipelineError>> {
-    const cfg = this.config.loadConfigOrDefault();
-    const senderEntry = findWorkspaceEntry(cfg, spec.senderWorkspaceId);
-    let targetWorkspaceId: string;
-    let familyKind: "child" | "sibling";
-    let authorizingParentId: string | undefined;
-
-    if (spec.relation === "parent-family") {
-      const parentWorkspaceId = senderEntry?.workspace.parentWorkspaceId;
-      if (senderEntry == null || !parentWorkspaceId) {
-        return Err({
-          code: "invalid_scope" as const,
-          message: "task_message_parent is only available from a sub-agent task workspace.",
-        });
-      }
-      if (senderEntry.workspace.workflowTask != null) {
-        return Err({
-          code: "invalid_scope" as const,
-          message: "Workflow-owned tasks communicate through the workflow journal, not messaging.",
-        });
-      }
-      const parentEntry = findWorkspaceEntry(cfg, parentWorkspaceId);
-      if (parentEntry == null) {
-        return Err({ code: "send_failed" as const, message: "Parent workspace no longer exists." });
-      }
-      // A parent whose checkout is missing could never run the wake turn (#4824): refuse before
-      // any row is persisted, instead of failing later with runtime_not_ready.
-      // The sender is the parent's own child, so it may see the readiness error.
-      const checkoutError = await getMissingHostLocalCheckoutError(parentEntry);
-      if (checkoutError != null) {
-        return Err({
-          code: "send_failed" as const,
-          message: `Parent workspace's checkout is unavailable (${checkoutError}), so it cannot receive messages.`,
-        });
-      }
-      targetWorkspaceId = parentWorkspaceId;
-      familyKind = "child";
-    } else {
-      const index = this.buildAgentTaskIndex(cfg);
-      const sharedParentId = index.parentById.get(spec.senderWorkspaceId);
-      if (senderEntry == null || !sharedParentId) {
-        return Err({ code: "invalid_scope" as const });
-      }
-      if (findWorkspaceEntry(cfg, spec.targetId) == null) {
-        return Err({ code: "not_found" as const });
-      }
-      if (
-        spec.targetId === spec.senderWorkspaceId ||
-        index.parentById.get(spec.targetId) !== sharedParentId
-      ) {
-        return Err({ code: "invalid_scope" as const });
-      }
-      if (
-        this.isWorkflowOwnedTaskUsingIndex(index, spec.targetId) ||
-        this.isWorkflowOwnedTaskUsingIndex(index, spec.senderWorkspaceId)
-      ) {
-        return Err({ code: "invalid_scope" as const });
-      }
-      targetWorkspaceId = spec.targetId;
-      familyKind = "sibling";
-      authorizingParentId = sharedParentId;
-    }
-
-    assert(senderEntry != null, "family sender validated above");
-    const prepared = this.agentPeerMessageBroker.prepareFamilyMessage({
-      kind: familyKind,
-      senderWorkspaceId: spec.senderWorkspaceId,
-      senderTitle:
-        coerceNonEmptyString(senderEntry.workspace.title) ??
-        coerceNonEmptyString(senderEntry.workspace.name) ??
-        "sub-agent",
-      message,
-    });
-    const triggerLabel = prepared.triggerLabel;
-    if (spec.relation === "sibling-family") {
-      assert(triggerLabel != null, "sibling family message requires a trigger label");
-    }
-
-    return this.agentPeerMessageBroker.withDeliveryLock(targetWorkspaceId, async () => {
-      // A code_execution loop can call these helpers far faster than a model emits tool calls,
-      // so they share task_send_message's peer throttles (rate limits, duplicate suppression,
-      // queue cap) instead of a per-session budget that refused long conversations until
-      // restart. Checked and recorded under the target's delivery lock, which task_send_message
-      // also holds from admission through dispatch (withPeerAdmissionLock), so concurrent sends
-      // on either route cannot both pass the same slot, duplicate or queue position.
-      const throttleError = this.agentPeerMessageBroker.checkPeerAdmission(
-        spec.senderWorkspaceId,
-        targetWorkspaceId,
-        message
-      );
-      if (throttleError != null) {
-        return Err({
-          code: "send_failed" as const,
-          message:
-            throttleError.code === "rate_limited"
-              ? `Rate limited: too many messages to this target; retry in ${Math.ceil((throttleError.retryAfterMs ?? 0) / 1000)} s.`
-              : throttleError.reason,
-        });
-      }
-      // Charge the rate slot before dispatch: a delivery can persist its rows and still report
-      // failure (goal sync, acceptance observers), and charging only successes would let a
-      // loop retry at full speed while appending a payload each time.
-      this.agentPeerMessageBroker.recordPeerAttempt(spec.senderWorkspaceId, targetWorkspaceId);
-      // SECURITY: sender-controlled content and title stay in an untrusted assistant row. A fixed
-      // user-row trigger containing only server-generated IDs wakes the recipient (r21/r25), and
-      // both rows ride turn admission together so neither can land in a PREPARING window (r30).
-      // Only the persisted row is assistant text: the provider request replays it as a tool
-      // result (replayAgentMessagePayloadsAsToolResults).
-      const payloadRow = createMuxMessage(
-        prepared.payloadMessageId,
-        "assistant",
-        prepared.payloadContent,
-        {
-          timestamp: Date.now(),
-          synthetic: true,
-          uiVisible: true,
-          muxMetadata: { type: "family-message" },
-        }
-      );
-      if (spec.relation === "parent-family") {
-        const parentEntry = findWorkspaceEntry(cfg, targetWorkspaceId);
-        assert(parentEntry != null, "validated parent workspace disappeared from snapshot");
-        const wakeResult = await this.wakeParentWorkspaceWithSyntheticMessage({
-          parentWorkspaceId: targetWorkspaceId,
-          parentEntry,
-          content: prepared.triggerContent,
-          jobTaskIds: [spec.senderWorkspaceId],
-          queueDispatchMode: spec.queueDispatchMode,
-          resolveRecipientHold: true,
-          preTurnMessages: [payloadRow],
-        });
-        if (!wakeResult.success) {
-          return Err({ code: "send_failed" as const, message: wakeResult.error });
-        }
-        this.agentPeerMessageBroker.recordPeerDelivery(
-          spec.senderWorkspaceId,
-          targetWorkspaceId,
-          message
-        );
-        return Ok({ parentWorkspaceId: targetWorkspaceId });
-      }
-
-      assert(authorizingParentId != null, "validated sibling sender lost its parent in snapshot");
-      assert(triggerLabel != null, "sibling family message requires a trigger label");
-      const sendResult = await this.dispatchTrustedDescendantMessage(
-        authorizingParentId,
-        spec.targetId,
-        prepared.triggerContent,
-        this.resolveRecipientDispatchMode(spec.targetId, spec.queueDispatchMode),
-        "sibling",
-        {
-          messageLabel: triggerLabel,
-          preTurnMessages: [payloadRow],
-        }
-      );
-      if (sendResult.success) {
-        this.agentPeerMessageBroker.recordPeerDelivery(
-          spec.senderWorkspaceId,
-          targetWorkspaceId,
-          message
-        );
-      }
-      return sendResult;
-    });
-  }
-
   /**
    * Busy-time delivery for agent messages is the recipient's choice. Tool-end is the default
    * because fast delivery is what lets agents coordinate; a recipient that must not be cut into
@@ -12704,25 +12504,11 @@ export class TaskService implements AgentTaskIntegration {
   }
 
   /**
-   * task_send_message's per-target admission lock. task_message_parent/sibling share its peer
-   * throttles, so both routes must also hold one lock from admission through dispatch: with
-   * separate locks a family
-   * send admitted while a peer send was in flight passed the same rate slot, duplicate check and
-   * queue position. The broker's delivery lock is the one
-   * the family route holds; it is taken before the event lock, the family route's nesting (its
-   * sibling dispatch takes the event lock inside it).
-   * The resulting per-target FIFO is intended (#5334): a family send to a target, including
-   * task_message_parent, waits behind an in-flight task_send_message to that target, and the
-   * reverse, for as long as that send's admission and dispatch take. The wait is what lets the
-   * later send see the earlier one's rate slot, duplicate entry and queue position. The
-   * cross-route tests in taskService.peerLimitsRepro.test.ts pin it for
-   * task_message_sibling behind task_send_message: the family send must not be admitted before
-   * the peer send's delivery is recorded. task_message_parent takes the same lock.
+   * task_send_message's per-target admission lock, held from admission through dispatch so a
+   * later send to the target sees the earlier one's rate slot, duplicate entry and queue position.
    */
   private withPeerAdmissionLock<T>(targetId: string, fn: () => Promise<T>): Promise<T> {
-    return this.agentPeerMessageBroker.withDeliveryLock(targetId, () =>
-      this.workspaceEventLocks.withLock(targetId, fn)
-    );
+    return this.workspaceEventLocks.withLock(targetId, fn);
   }
 
   private sendTreeMessage(
@@ -12736,15 +12522,9 @@ export class TaskService implements AgentTaskIntegration {
       SendAgentTreeMessageError
     >
   >;
-  private sendTreeMessage(
-    spec: Extract<TreeMessageSpec, { relation: "parent-family" }>
-  ): Promise<Result<SendParentAgentMessageResult, SendParentAgentMessageError>>;
-  private sendTreeMessage(
-    spec: Extract<TreeMessageSpec, { relation: "sibling-family" }>
-  ): Promise<Result<SendAgentTaskMessageResult, SendAgentTaskMessageError>>;
   private async sendTreeMessage(
     spec: TreeMessageSpec
-  ): Promise<Result<TreeMessagePipelineResult, TreeMessagePipelineError>> {
+  ): Promise<Result<TreeMessagePipelineResult, SendAgentTreeMessageError>> {
     const message = spec.message.trim();
     const assertionName = treeMessageAssertionName(spec);
     assert(message.length > 0, `${assertionName}: message must be non-empty`);
@@ -12761,19 +12541,10 @@ export class TaskService implements AgentTaskIntegration {
     }
 
     if (message.length > TASK_FAMILY_MESSAGE_MAX_CHARS) {
-      return spec.relation === "peer"
-        ? Err({
-            code: "refused" as const,
-            reason: `Message exceeds the ${TASK_FAMILY_MESSAGE_MAX_CHARS}-character peer-message limit; send a shorter summary.`,
-          })
-        : Err({
-            code: "send_failed" as const,
-            message: `Message exceeds the ${TASK_FAMILY_MESSAGE_MAX_CHARS}-character family-message limit; send a summary instead.`,
-          });
-    }
-
-    if (spec.relation === "parent-family" || spec.relation === "sibling-family") {
-      return this.sendFamilyTreeMessage(spec, message);
+      return Err({
+        code: "refused" as const,
+        reason: `Message exceeds the ${TASK_FAMILY_MESSAGE_MAX_CHARS}-character peer-message limit; send a shorter summary.`,
+      });
     }
 
     const { senderWorkspaceId, targetId, targetRelation: relation, awaitedDelegatedTurn } = spec;
@@ -12785,12 +12556,12 @@ export class TaskService implements AgentTaskIntegration {
       relation,
       awaitedDelegatedTurn,
     };
-    // Every peer step runs inside both admission locks and none takes either again. The
-    // callback returns the step chain's promise, so the locks release when the send settles.
+    // Every peer step runs inside the admission lock and none takes it again. The callback
+    // returns the step chain's promise, so the lock releases when the send settles.
     return this.withPeerAdmissionLock(targetId, () => this.admitPeerSendUnderLock(request));
   }
 
-  /** The peer send under the target's admission locks (see withPeerAdmissionLock). */
+  /** The peer send under the target's admission lock (see withPeerAdmissionLock). */
   private async admitPeerSendUnderLock(request: PeerSendRequest): Promise<PeerSendResult> {
     const route = this.resolvePeerSendRoute(request);
     if (!route.success) {
@@ -13144,13 +12915,13 @@ export class TaskService implements AgentTaskIntegration {
     if (throttleError != null) {
       return throttleError;
     }
-    // Charge the rate slot at admission, like the family route: sendMessage can persist the
-    // payload row and still report failure, and charging only successes let a failing loop
-    // land a payload per call without limit. A retry was charged when it was first admitted.
-    // A send refused after this point (the admission probe sees a stop, an archive or a consent
-    // change, or park() refuses after a user Stop) keeps its slot too. That is intended (#5334): it matches the
-    // family route, and a refund would have to tell a clean refusal apart from a failure that
-    // already persisted rows, which is the case the charge exists for.
+    // Charge the rate slot at admission: sendMessage can persist the payload row and still
+    // report failure, and charging only successes let a failing loop land a payload per call
+    // without limit. A retry was charged when it was first admitted. A send refused after this
+    // point (the admission probe sees a stop, an archive or a consent change, or park() refuses
+    // after a user Stop) keeps its slot too. That is intended (#5334): a refund would have to
+    // tell a clean refusal apart from a failure that already persisted rows, which is the case
+    // the charge exists for.
     if (awaitedDelegatedTurn == null) {
       this.agentPeerMessageBroker.recordPeerAttempt(senderWorkspaceId, targetId);
     }
@@ -13190,8 +12961,7 @@ export class TaskService implements AgentTaskIntegration {
       relationship,
       payloadMessageId,
     };
-    // SECURITY: same assistant-row/fixed-trigger separation as the family-message paths above —
-    // sending the envelope as the message TEXT persisted it as a USER row, promoting
+    // SECURITY: sending the envelope as the message TEXT persisted it as a USER row, promoting
     // prompt-injected peer output to user-priority input in the target (user turns drive
     // bash/file tools under the target's own policy). The envelope rides as an assistant-role
     // pre-turn row instead, and the turn is triggered by a fixed-content user message with
@@ -16657,8 +16427,8 @@ export class TaskService implements AgentTaskIntegration {
       if (!parentEntry) {
         throw new Error("agent_report could not find the parent workspace");
       }
-      // Like task_message_parent (#4824): a parent whose checkout is missing could never run the
-      // wake turn, so refuse before the report row is persisted.
+      // A parent whose checkout is missing could never run the wake turn (#4824), so refuse
+      // before the report row is persisted.
       const parentCheckoutError = await getMissingHostLocalCheckoutError(parentEntry);
       if (parentCheckoutError != null) {
         throw new Error(
@@ -17005,64 +16775,6 @@ export class TaskService implements AgentTaskIntegration {
       return Err(formattedError.message);
     }
     return Ok(undefined);
-  }
-
-  /**
-   * Child -> parent family message (RLM family messaging, task_message_parent).
-   *
-   * Appends a clearly-labeled child message into the PARENT workspace's queue using
-   * the same synthetic send/queue mechanics task_send_message uses toward children.
-   * Loop safety: the message coalesces in the parent's existing queue and creates no
-   * automatic reply obligation or delivery receipt — agent_report remains the
-   * terminal/progress reporting channel.
-   */
-  async sendMessageToParentFromAgentTask(
-    childWorkspaceId: string,
-    message: string,
-    queueDispatchMode: TaskMessageQueueDispatchMode
-  ): Promise<Result<SendParentAgentMessageResult, SendParentAgentMessageError>> {
-    assert(
-      childWorkspaceId.length > 0,
-      "sendMessageToParentFromAgentTask: childWorkspaceId must be non-empty"
-    );
-    return this.sendTreeMessage({
-      relation: "parent-family",
-      senderWorkspaceId: childWorkspaceId,
-      message,
-      queueDispatchMode,
-    });
-  }
-
-  /**
-   * Sibling -> sibling family message (RLM family messaging, task_message_sibling).
-   *
-   * NUCLEAR-FAMILY SCOPING: the target must share the sender's DIRECT parent —
-   * exactly one hop up plus one hop down. Grandparents, grandchildren, uncles, and
-   * unrelated tasks are refused with invalid_scope. Restricting messaging to the
-   * nuclear family keeps the parent the coordination hub and prevents global-mailbox
-   * chaos across the task tree.
-   */
-  async sendMessageToSiblingAgentTask(
-    senderWorkspaceId: string,
-    targetTaskId: string,
-    message: string,
-    queueDispatchMode: TaskMessageQueueDispatchMode
-  ): Promise<Result<SendAgentTaskMessageResult, SendAgentTaskMessageError>> {
-    assert(
-      senderWorkspaceId.length > 0,
-      "sendMessageToSiblingAgentTask: senderWorkspaceId must be non-empty"
-    );
-    assert(
-      targetTaskId.length > 0,
-      "sendMessageToSiblingAgentTask: targetTaskId must be non-empty"
-    );
-    return this.sendTreeMessage({
-      relation: "sibling-family",
-      senderWorkspaceId,
-      targetId: targetTaskId,
-      message,
-      queueDispatchMode,
-    });
   }
 
   async requestAgentFinalReportForTimeout(

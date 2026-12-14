@@ -12,7 +12,6 @@ import {
 } from "@/constants/agentMessaging";
 import { TASK_FAMILY_MESSAGE_MAX_TITLE_CHARS } from "@/constants/taskMessages";
 import { createFamilyMessageId } from "@/node/services/utils/messageIds";
-import { MutexMap } from "@/node/utils/concurrency/mutexMap";
 
 interface AgentPeerMessageBrokerHost {
   countQueuedAgentPeerMessages(targetId: string): number;
@@ -65,8 +64,6 @@ export function parseFamilyMessageSender(
 }
 
 export class AgentPeerMessageBroker {
-  // Serialize multi-step delivery per target so concurrent senders cannot interleave admission.
-  private readonly deliveryLocks = new MutexMap<string>();
   private readonly peerMessageSendTimesByPair = new Map<string, number[]>();
   private readonly peerMessageSendTimesByTarget = new Map<string, number[]>();
   private readonly peerMessageDedupeTimes = new Map<string, number>();
@@ -207,10 +204,6 @@ export class AgentPeerMessageBroker {
     const splitsPair =
       isHighSurrogate(title.charCodeAt(max - 1)) && isLowSurrogate(title.charCodeAt(max));
     return `${title.slice(0, splitsPair ? max - 1 : max)}…`;
-  }
-
-  withDeliveryLock<T>(targetId: string, fn: () => Promise<T>): Promise<T> {
-    return this.deliveryLocks.withLock(targetId, fn);
   }
 
   private sweepPeerMessageThrottleState(now: number): void {

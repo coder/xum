@@ -9,7 +9,7 @@ import { afterEach, beforeEach, describe, expect, mock, spyOn, test } from "bun:
 import * as fsPromises from "node:fs/promises";
 import * as path from "node:path";
 import type { SendMessageError } from "@/common/types/errors";
-import { createMuxMessage, type MuxMessage } from "@/common/types/message";
+import { createMuxMessage } from "@/common/types/message";
 import { Err, Ok, type Result } from "@/common/types/result";
 import { defaultModel } from "@/common/utils/ai/models";
 import type { Config, Workspace as WorkspaceConfigEntry } from "@/node/config";
@@ -759,55 +759,6 @@ describe("TaskService.dispatchTrustedDescendantMessage", () => {
         [PARENT, 1],
       ]),
     ]);
-  });
-
-  describe("sibling sender", () => {
-    test("reawakens an inactive target without a definition read or an AI refresh", async () => {
-      const s = await setup({ taskStatus: "reported" });
-      const result = await s.taskService.sendMessageToSiblingAgentTask(
-        SIB,
-        CHILD,
-        MESSAGE,
-        "turn-end"
-      );
-      expect(result).toBe(REACTIVATED);
-      expect(s.prepare).not.toHaveBeenCalled();
-      const [params] = s.reactivations;
-      expect(Object.keys(params ?? {}).sort()).toEqual([
-        ...["ancestorWorkspaceId", "message", "preTurnMessages", "prependKeptBrief"],
-        ...["queueDispatchMode", "stopFence", "taskId"],
-      ]);
-      expect([params?.ancestorWorkspaceId, params?.queueDispatchMode]).toEqual([
-        PARENT,
-        "turn-end",
-      ]);
-      expect((params?.preTurnMessages as MuxMessage[]).map((row) => row.role)).toEqual([
-        "assistant",
-      ]);
-    });
-
-    test("a live target gets the payload row with the trigger and the recipient's hold", async () => {
-      const s = await setup({ taskStatus: "running" });
-      s.flags.accept = false;
-      const result = await s.taskService.sendMessageToSiblingAgentTask(
-        SIB,
-        CHILD,
-        MESSAGE,
-        "tool-end"
-      );
-      expect(result).toStrictEqual(Ok({ delivery: "queued", queueDispatchMode: "tool-end" }));
-      const [, message, , internal] = s.sendMessage.mock.calls[0] as unknown as [
-        string,
-        string,
-        unknown,
-        { honorRecipientHold?: boolean; preTurnMessages?: MuxMessage[] },
-      ];
-      expect(internal.honorRecipientHold).toBe(true);
-      expect(internal.preTurnMessages?.map((row) => row.role)).toEqual(["assistant"]);
-      // A labeled message keeps its label in the durable guidance.
-      expect(s.row()?.taskPendingGuidance?.map((guidance) => guidance.message)).toEqual([message]);
-      expect(s.prepare).not.toHaveBeenCalled();
-    });
   });
 
   describe("send failures", () => {
