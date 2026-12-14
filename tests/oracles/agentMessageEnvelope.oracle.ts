@@ -104,7 +104,7 @@ import {
 import { buildDisplayedMessagesForMessage } from "@/browser/utils/messages/displayedMessageBuilder";
 import {
   AgentPeerMessageBroker,
-  type PeerPathRelation,
+  type AgentMessageRouteRelation,
 } from "@/node/services/agentPeerMessageBroker";
 import { prepareMessagesForProvider } from "@/node/services/messagePipeline";
 import {
@@ -199,21 +199,24 @@ function stringsOf(value: unknown, out: string[] = []): string[] {
 /**
  * The recipient's reading of the sender, by the routing relation's meaning
  * (agentPeerMessageBroker.ts PEER_PATH_RELATIONSHIPS' JSDoc): the target is the sender's
- * ancestor, so the sender is its descendant; the target is the sender's main chat, so the
+ * ancestor, so the sender is its descendant; the target is the sender's own sub-agent, so the
+ * sender is its ancestor (its creator or above); the target is the sender's main chat, so the
  * sender is its side chat.
  */
-const RELATIONSHIP_OF: Record<PeerPathRelation, AgentMessageRelationship> = {
+const RELATIONSHIP_OF: Record<AgentMessageRouteRelation, AgentMessageRelationship> = {
   peer: "sibling",
   target_ancestor: "descendant",
+  target_descendant: "ancestor",
   target_unrelated: "unrelated",
   target_main_chat: "side_chat",
   target_side_chat: "main_chat",
   target_tagged: "tagged",
 };
-const RELATIONS = Object.keys(RELATIONSHIP_OF) as PeerPathRelation[];
+const RELATIONS = Object.keys(RELATIONSHIP_OF) as AgentMessageRouteRelation[];
 const RELATIONSHIPS: readonly AgentMessageRelationship[] = [
   "sibling",
   "descendant",
+  "ancestor",
   "unrelated",
   "main_chat",
   "side_chat",
@@ -541,7 +544,7 @@ type PlanRow =
       kind: "peer";
       sender: string;
       title: string | null;
-      relation: PeerPathRelation;
+      relation: AgentMessageRouteRelation;
       message: string;
       corruption: PeerCorruption;
     }
@@ -734,7 +737,9 @@ function toolCallPart(
 }
 
 const OTHER_RELATIONSHIP = (relationship: unknown): AgentMessageRelationship =>
-  RELATIONSHIPS[(RELATIONSHIPS.indexOf(relationship as AgentMessageRelationship) + 1) % 6];
+  RELATIONSHIPS[
+    (RELATIONSHIPS.indexOf(relationship as AgentMessageRelationship) + 1) % RELATIONSHIPS.length
+  ];
 
 /** The payload row as TaskService persists it, then damaged the way `corruption` says. */
 function corruptedPeerRow(row: MuxMessage, plan: PlanRow & { kind: "peer" }): MuxMessage {
@@ -4226,7 +4231,8 @@ oracleProperty({
           payloadId: 1,
         }),
       })),
-      ...[6, 7].map((relationship) => ({
+      // The two entries after the known relationships: "boss" and absent.
+      ...[RELATIONSHIPS.length, RELATIONSHIPS.length + 1].map((relationship) => ({
         name: `a trigger whose relationship is ${String(TRIGGER_RELATIONSHIPS[relationship])}`,
         enters: ["an unknown relationship"],
         build: (): TriggerHistory => ({
