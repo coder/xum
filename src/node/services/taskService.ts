@@ -7279,7 +7279,11 @@ export class TaskService implements AgentTaskIntegration {
   ): Promise<Omit<LostHolderChild, "command"> | null> {
     const status = this.taskRowOf(taskId)?.taskStatus;
     if (status != null && ACTIVE_AGENT_TASK_STATUSES.has(status)) {
-      const stopped = await this.stopDescendantAgentTask(workspaceId, taskId);
+      // No drain: it would launch a queued child of a lost call before it is stopped here, and
+      // recovery drains the queue once every such child is stopped.
+      const stopped = await this.stopDescendantAgentTask(workspaceId, taskId, {
+        drainQueue: false,
+      });
       if (!stopped.success) log.warn("[startup] could not stop a task", { taskId });
     }
     const after = this.taskRowOf(taskId);
@@ -14059,7 +14063,9 @@ export class TaskService implements AgentTaskIntegration {
 
   async stopDescendantAgentTask(
     ancestorWorkspaceId: string,
-    taskId: string
+    taskId: string,
+    /** False while more stops follow: a drain would launch a queued task they stop next. */
+    options: { drainQueue?: boolean } = {}
   ): Promise<Result<{ stoppedTaskIds: string[] }, string>> {
     assert(ancestorWorkspaceId.length > 0, "stopDescendantAgentTask: ancestorWorkspaceId required");
     assert(taskId.length > 0, "stopDescendantAgentTask: taskId required");
@@ -14070,7 +14076,11 @@ export class TaskService implements AgentTaskIntegration {
     // deadline the wait logs and returns, the Stop still resolves, and a send is refused as before.
     const releaseDeadlineMs = Date.now() + TASK_TERMINATION_STOP_STREAM_AGGREGATE_TIMEOUT_MS;
     const stopped = await this.withTaskTreeLifecycleLock(taskId, () =>
-      this.stopDescendantAgentTaskUnderLifecycleLock(ancestorWorkspaceId, taskId)
+      this.stopDescendantAgentTaskUnderLifecycleLock(
+        ancestorWorkspaceId,
+        taskId,
+        options.drainQueue ?? true
+      )
     );
     if (!stopped.success) return stopped;
     // Outside the lifecycle lock: nothing that drops a latch can wait behind this Stop.

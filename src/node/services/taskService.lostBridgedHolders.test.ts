@@ -82,13 +82,15 @@ async function cutHolderCall(historyService: HistoryService, sessionsDir: string
   };
   const sideLog = new BridgeCallLog({ sessionsDir });
   await sideLog.start(key, { prompt: "compare a > b" }, "bash:Start the probe");
-  await sideLog.spawned(key, { kind: "tasks", taskIds: [taskId] });
+  await sideLog.spawned(key, { kind: "tasks", taskIds: [taskId, ...(cut.alsoHeld ?? [])] });
 }
 
-/** A call the restart cut: `holder` held `taskId`, its bash command wrote stdout to `out`. */
+/** A call the restart cut: `holder` held `taskIds`, its bash command wrote stdout to `out`. */
 interface CutCall {
   holder: string;
   taskId: string;
+  /** More children the same grouped call held. */
+  alsoHeld?: readonly string[];
   tag?: string;
   out?: string;
 }
@@ -253,6 +255,27 @@ describe("the next start after a restart cut a bash-only child's holder", () => 
 
     expect((await callOf(PARENT))?.result).toBeNull();
     expect(findWorkspaceInConfig(config, CHILD)?.taskStatus).toBe("running");
+  });
+
+  // Its CLI is gone, so the queued child must not run between the stops of the call's children.
+  test("a queued child of a grouped call is stopped before the queue can launch it", async () => {
+    const queued = "child-queued";
+    const { config, taskService, sendsTo } = await restartOver(
+      [
+        child(CHILD, PARENT, { taskStatus: "running" }),
+        child(queued, PARENT, { taskStatus: "queued", taskPrompt: "Look at the build." }),
+      ],
+      [{ holder: PARENT, taskId: CHILD, alsoHeld: [queued] }]
+    );
+
+    await taskService.recoverInterruptedTasks();
+
+    // No launch was tried, and the brief stays for the re-attaching send to prepend.
+    expect(sendsTo(queued)).toHaveLength(0);
+    const row = findWorkspaceInConfig(config, queued);
+    expect(row?.taskLaunchError).toBeUndefined();
+    expect(row?.taskStatus).toBe("interrupted");
+    expect(row?.taskPrompt).toBe("Look at the build.");
   });
 
   // Stopping the held child would stop its descendant, which the other backend runs.
