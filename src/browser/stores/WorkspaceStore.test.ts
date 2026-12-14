@@ -8927,15 +8927,14 @@ describe("WorkspaceStore", () => {
           parts: [
             runningToolPart("call-bash-kept", "bash"),
             {
-              ...runningToolPart("call-code", "code_execution"),
-              // Kernel-nested calls key their live state by their own ids.
+              ...runningToolPart("call-bash-bridging", "bash"),
+              // A bash row's bridged calls key their live state by their own ids.
               nestedCalls: [
                 {
                   toolCallId: "call-nested-workflow",
                   toolName: "workflow_run",
                   state: "input-available",
                 },
-                { toolCallId: "call-nested-bash", toolName: "bash", state: "input-available" },
               ],
             },
           ],
@@ -8952,7 +8951,6 @@ describe("WorkspaceStore", () => {
           metadata: { historySequence: 2, timestamp: 2 },
         },
         bashOutputEvent(workspaceId, "call-bash-kept", "kept output"),
-        bashOutputEvent(workspaceId, "call-nested-bash", "nested output"),
         bashOutputEvent(workspaceId, "call-bash-deleted", "deleted output"),
         workflowRunAttachedEvent(workspaceId, "call-nested-workflow", run.id, 3, run),
         workflowRunAttachedEvent(workspaceId, "call-workflow-deleted", run.id, 4, run)
@@ -8965,7 +8963,6 @@ describe("WorkspaceStore", () => {
       expect(store.getBashToolLiveOutput(workspaceId, "call-bash-deleted")).toBeNull();
       expect(store.getWorkflowToolLiveRun(workspaceId, "call-workflow-deleted")).toBeNull();
       expect(store.getBashToolLiveOutput(workspaceId, "call-bash-kept")).not.toBeNull();
-      expect(store.getBashToolLiveOutput(workspaceId, "call-nested-bash")).not.toBeNull();
       expect(store.getWorkflowToolLiveRun(workspaceId, "call-nested-workflow")).toEqual({
         runId: run.id,
         run,

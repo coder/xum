@@ -8,9 +8,11 @@ import * as fsPromises from "fs/promises";
 import writeFileAtomic from "@/node/utils/writeFileAtomic";
 import {
   auth,
+  type AuthProvider,
   checkResourceAllowed,
   discoverAuthorizationServerMetadata,
   discoverOAuthServerInfo,
+  extractWWWAuthenticateParams,
   type FetchLike,
   IssuerMismatchError,
   type OAuthClientProvider,
@@ -484,44 +486,6 @@ function serverTokens(tokens: Parameters<OAuthClientProvider["saveTokens"]>[0]):
 }
 
 /**
- * What one background auth() call read before it writes: the client it refreshes with (its
- * tokens are saved only while that client is stored), the stored client record (the SDK's
- * issuer back-stamp may replace only it), and the stored grant it refreshes (see saveTokens
- * refreshedFrom). An undefined client record means nothing was read yet.
- */
-interface AuthCallRead {
-  clientId?: string;
-  readClient?: StoredClientIdentity;
-  refreshedFrom?: MCPOAuthTokens;
-}
-
-/**
- * The reads of each overlapping auth() call on one provider (#6537). Parallel requests that
- * all get a 401 run auth() at once, and one shared slot let a later call's read replace an
- * earlier call's. The SDK passes one context object to every provider call of an auth() call,
- * so the reads are keyed by it. A call without a context uses the latest read, as before.
- */
-type AuthCallContext = Parameters<OAuthClientProvider["tokens"]>[0];
-
-class AuthCallReads {
-  private readonly byCall = new WeakMap<NonNullable<AuthCallContext>, AuthCallRead>();
-  private latest: AuthCallRead = {};
-
-  record(ctx: AuthCallContext, read: AuthCallRead): void {
-    this.latest = { ...this.latest, ...read };
-    if (ctx !== undefined) this.byCall.set(ctx, { ...this.byCall.get(ctx), ...read });
-  }
-
-  of(ctx: AuthCallContext): AuthCallRead {
-    const read = ctx === undefined ? this.latest : this.byCall.get(ctx);
-    if (read !== undefined) return read;
-    // The SDK contract this relies on changed: the old shared-slot race is back (#6537).
-    log.debug("[MCP OAuth] A provider write has no read for its auth() call");
-    return this.latest;
-  }
-}
-
-/**
  * The use-time rule that decides whether stored credentials may serve a server: they belong
  * to the client and the issuer that minted them. A plugin with another provided client, or one
  * that pins another issuer (a second plugin at the same URL, an update, a remove and re-add),
@@ -608,9 +572,10 @@ function storedIssuerMatches(
  * leave a mixed record that storedClientMatches refuses, signing the new issuer out (#6297).
  * So the SDK's issuer stamps must match; a legacy unstamped record has none to compare.
  *
- * A background refresh started from one stored grant. When another write replaced that grant
- * (a new sign-in, or another refresh), the refresh answer is dropped: it would overwrite the
- * newer grant, and a scope-less answer would carry that grant's scope (#6141).
+ * A renewal refreshes one stored grant (renewGrant). When another write replaced that grant
+ * meanwhile (a new sign-in, or a refresh by a second Xum backend), the refresh answer is
+ * dropped: it would overwrite the newer grant, and a scope-less answer would carry that
+ * grant's scope (#6141).
  */
 function tokenWriteConflict(
   stored: MCPOAuthStoredCredentials | undefined,
@@ -660,6 +625,16 @@ function sameGrant(a: MCPOAuthTokens | undefined, b: MCPOAuthTokens): boolean {
   return a?.access_token === b.access_token && a.refresh_token === b.refresh_token;
 }
 
+/** A connection's request for a renewal of the stored grant (McpOauthService.renewGrant). */
+interface GrantRenewal {
+  serverUrl: string;
+  oauth: MCPServerOAuthConfig | undefined;
+  /** The bearer the connection presented; undefined when it had none. */
+  refused: string | undefined;
+  /** The SDK's context of the 401: the response, and the connection's URL and fetch. */
+  unauthorized: Parameters<NonNullable<AuthProvider["onUnauthorized"]>>[0];
+}
+
 /** The identity of a stored client record: its ID and SEP-2352 issuer stamp (null: none). */
 type StoredClientIdentity = { client_id: string; issuer?: string } | null;
 
@@ -683,8 +658,8 @@ function storedClientReplaced(
 /**
  * An interactive sign-in whose credentials were dropped must fail: the SDK's auth() would
  * otherwise return AUTHORIZED and the callback page would say "Login complete" with nothing
- * stored (#6297). Background refreshes (no flow generation) drop silently: the next request
- * reads the store and asks for a sign-in if needed.
+ * stored (#6297). A renewal (no flow generation) drops silently: renewGrant then reads the
+ * store and asks for a sign-in if needed.
  */
 function rejectDroppedFlowSave(saved: boolean, flowGeneration: number | undefined): void {
   if (!saved && flowGeneration !== undefined) throw new Error(DROPPED_SIGN_IN_ERROR);
@@ -1288,6 +1263,8 @@ export class McpOauthService {
    * headers must not grow this.
    */
   private readonly documentServeWatchers = new Set<{ url: string; served: boolean }>();
+  /** Renewals under way, by server URL and the bearer the server refused (renewGrant). */
+  private readonly renewals = new Map<string, Promise<void>>();
   private readonly telemetryService?: TelemetryService;
   /** Sends the client document probe (probeClientDocument). */
   private readonly probeStatus: PinnedHttpsStatusProbe;
@@ -1587,18 +1564,18 @@ export class McpOauthService {
   }
 
   /**
-   * Returns a provider suitable for attaching to an MCP HTTP/SSE transport.
+   * The provider of one connection (an MCP HTTP/SSE transport) to a signed-in server, or
+   * undefined when signed out. A connection only presents the stored bearer; when the server
+   * refuses it, the service renews the grant (renewGrant), never the connection on its own.
    *
-   * Critical: This must never trigger user-interactive auth in the background.
-   * Therefore we only return a provider when tokens exist and we ensure
-   * redirectToAuthorization never opens a browser.
+   * Critical: this must never trigger user-interactive auth in the background.
    */
   async getAuthProviderForServer(input: {
     serverUrl: string;
     serverName?: string;
     /** Plugin OAuth settings of this server (for token refresh). */
     oauth?: MCPServerOAuthConfig;
-  }): Promise<OAuthClientProvider | undefined> {
+  }): Promise<AuthProvider | undefined> {
     const normalizedServerUrl = normalizeServerUrlForComparison(input.serverUrl);
     if (!normalizedServerUrl) {
       return undefined;
@@ -1614,11 +1591,21 @@ export class McpOauthService {
       return undefined;
     }
 
-    return this.createBackgroundProvider({
-      serverUrl: normalizedServerUrl,
-      serverName: input.serverName,
-      oauth: input.oauth,
-    });
+    // The SDK does not say which bearer a 401 refused: it is the one this connection sent last.
+    let presented: string | undefined;
+    return {
+      token: async () => {
+        presented = (await this.readMatchingTokens(normalizedServerUrl, input.oauth))?.access_token;
+        return presented;
+      },
+      onUnauthorized: (unauthorized) =>
+        this.renewGrant({
+          serverUrl: normalizedServerUrl,
+          oauth: input.oauth,
+          refused: presented,
+          unauthorized,
+        }),
+    };
   }
 
   /**
@@ -2367,49 +2354,102 @@ export class McpOauthService {
     return storedClientMatches(creds, oauth) ? creds?.tokens : undefined;
   }
 
-  private createBackgroundProvider(input: {
+  /** The stored client when it may serve a refresh for this server (storedClientUsable). */
+  private async readUsableClient(
+    serverUrl: string,
+    oauth: MCPServerOAuthConfig | undefined
+  ): Promise<MCPOAuthClientInformation | undefined> {
+    const creds = await this.getValidStoredCredentials({ serverUrl });
+    return storedClientUsable(creds, oauth) ? creds?.clientInformation : undefined;
+  }
+
+  /**
+   * Renews the stored grant of a server that refused a connection's bearer (401), then asks for
+   * a sign-in when nothing is stored that the connection can present.
+   *
+   * Every workspace has its own connection to a server and all of them present the one stored
+   * grant, so an expired access token is refused on all of them at once. Connections refused
+   * with the same bearer share one refresh. A server that rotates refresh tokens
+   * (mcp.notion.com) keeps only the newest one: of several refreshes sent at once Xum could
+   * store an answer the server had already superseded, and the next expiry signed the user out.
+   *
+   * Known limit: a second Xum backend that shares the store (XUM_ALLOW_MULTIPLE_INSTANCES) can
+   * still refresh the same grant at the same time; there is no cross-process lock.
+   */
+  private async renewGrant(input: GrantRenewal): Promise<void> {
+    const key = JSON.stringify([input.serverUrl, input.refused]);
+    let renewal = this.renewals.get(key);
+    if (renewal === undefined) {
+      renewal = this.renewGrantOnce(input).finally(() => this.renewals.delete(key));
+      this.renewals.set(key, renewal);
+    }
+    await renewal;
+    if ((await this.readMatchingTokens(input.serverUrl, input.oauth)) === undefined) {
+      throw new Error("MCP OAuth login required");
+    }
+  }
+
+  private async renewGrantOnce(input: GrantRenewal): Promise<void> {
+    const grant = await this.readMatchingTokens(input.serverUrl, input.oauth);
+    // The refused bearer is no longer the stored one: a renewal that ended before this 401
+    // arrived, a sign-in or a sign-out replaced it.
+    if (grant === undefined || grant.access_token !== input.refused) return;
+
+    const { resourceMetadataUrl, scope } = extractWWWAuthenticateParams(
+      input.unauthorized.response
+    );
+    const result = await auth(
+      this.createRenewalProvider({ serverUrl: input.serverUrl, oauth: input.oauth, grant }),
+      {
+        serverUrl: input.unauthorized.serverUrl,
+        resourceMetadataUrl,
+        scope,
+        fetchFn: input.unauthorized.fetchFn,
+      }
+    );
+    // The grant cannot be renewed: the server needs an interactive sign-in.
+    if (result !== "AUTHORIZED") {
+      await this.invalidateStoredCredentials({
+        serverUrl: input.serverUrl,
+        scope: "tokens",
+        refreshedFrom: grant,
+      });
+    }
+  }
+
+  /**
+   * The SDK provider of one renewal. It reads, replaces and clears only `grant`, the stored
+   * grant the renewal started from: a sign-in or sign-out that lands while the refresh is under
+   * way keeps what it stored.
+   */
+  private createRenewalProvider(input: {
     serverUrl: string;
-    serverName?: string;
-    oauth?: MCPServerOAuthConfig;
+    oauth: MCPServerOAuthConfig | undefined;
+    grant: MCPOAuthTokens;
   }): OAuthClientProvider {
     let discoveryState: OAuthDiscoveryState | undefined;
-    const calls = new AuthCallReads();
-    const pluginState = pluginDiscoveryState(input.oauth);
+    let readClient: StoredClientIdentity | undefined;
 
     return {
-      tokens: async (ctx) => {
+      tokens: async () => {
         const tokens = await this.readMatchingTokens(input.serverUrl, input.oauth);
-        // Only a read with the SDK's context counts: a transport request reads without one.
-        if (ctx !== undefined) calls.record(ctx, { refreshedFrom: tokens });
-        return tokens;
+        return sameGrant(tokens, input.grant) ? tokens : undefined;
       },
-      saveTokens: async (tokens, ctx) => {
-        const read = calls.of(ctx);
+      saveTokens: async (tokens) => {
         await this.saveTokens({
           serverUrl: input.serverUrl,
           tokens: serverTokens(tokens),
           legacyBinding: deriveAuthorizationServerBinding(discoveryState),
-          clientId: read.clientId ?? input.oauth?.clientId,
-          refreshedFrom: read.refreshedFrom,
+          refreshedFrom: input.grant,
         });
       },
       saveDiscoveryState: (state) => {
         // Cache only for downgrade-compatible writes; read-back would change SDK discovery behavior.
         discoveryState = state;
       },
-      redirectToAuthorization: async () => {
-        // Avoid any user-visible side effects during background tool calls.
-        // If we end up here, the server requires interactive auth.
-        await this.invalidateStoredCredentials({
-          serverUrl: input.serverUrl,
-          scope: "tokens",
-        });
-        throw new Error("MCP OAuth login required");
-      },
-      saveCodeVerifier: () => {
-        // Background providers never start interactive flows.
-        return Promise.resolve();
-      },
+      // A renewal never opens a browser: renewGrant asks for a sign-in instead.
+      redirectToAuthorization: () => Promise.resolve(),
+      saveCodeVerifier: () => Promise.resolve(),
       codeVerifier: () => Promise.reject(new Error("PKCE verifier is not available")),
       invalidateCredentials: async (scope) => {
         // "discovery" (SDK v2) refers to cached AS metadata, which Xum does
@@ -2420,36 +2460,31 @@ export class McpOauthService {
         await this.invalidateStoredCredentials({
           serverUrl: input.serverUrl,
           scope,
+          refreshedFrom: input.grant,
         });
       },
       get redirectUrl() {
-        // Unused in background mode.
+        // Never followed: a renewal does not redirect.
         return "http://127.0.0.1/";
       },
       get clientMetadata() {
-        // Unused in background mode; must still be present for the interface.
+        // Required by the interface; a renewal never signs in with it.
         return {
           redirect_uris: ["http://127.0.0.1/"],
         };
       },
-      clientInformation: async (ctx) => {
-        const creds = await this.getValidStoredCredentials({ serverUrl: input.serverUrl });
-        const stored = storedClientUsable(creds, input.oauth)
-          ? creds?.clientInformation
-          : undefined;
-        calls.record(ctx, {
-          clientId: stored?.client_id,
-          readClient: storedClientIdentity(stored),
-        });
+      clientInformation: async () => {
+        const stored = await this.readUsableClient(input.serverUrl, input.oauth);
+        readClient = storedClientIdentity(stored);
         // Token refresh re-reads a plugin secret from its consented file.
         const plugin = stored && pluginClient(input.oauth, await readClientSecret(input.oauth));
         return stored && { ...stored, ...plugin };
       },
-      ...(pluginState !== undefined ? { discoveryState: () => Promise.resolve(pluginState) } : {}),
+      discoveryState: () => Promise.resolve(pluginDiscoveryState(input.oauth)),
       ...(input.oauth?.resource !== undefined
         ? { validateResourceURL: pluginResourceValidator(input.oauth.resource) }
         : {}),
-      saveClientInformation: async (clientInformation, ctx) => {
+      saveClientInformation: async (clientInformation) => {
         await this.saveClientInformation({
           serverUrl: input.serverUrl,
           clientInformation: persistedClientInfo(
@@ -2458,7 +2493,7 @@ export class McpOauthService {
             input.oauth
           ),
           legacyBinding: deriveAuthorizationServerBinding(discoveryState),
-          expectedStoredClient: calls.of(ctx).readClient,
+          expectedStoredClient: readClient,
         });
       },
     };
@@ -2671,11 +2706,19 @@ export class McpOauthService {
   private async invalidateStoredCredentials(input: {
     serverUrl: string;
     scope: "all" | "client" | "tokens" | "verifier";
+    /**
+     * A renewal: the stored grant it refreshes. Nothing is cleared once another write replaced
+     * that grant: the client and tokens stored now belong to a newer sign-in.
+     */
+    refreshedFrom?: MCPOAuthTokens;
   }): Promise<void> {
     await this.storeLock.withLock(this.storeFilePath, async () => {
       const store = await this.ensureStoreLoadedLocked();
       const creds = store.entries[input.serverUrl];
       if (!creds) {
+        return;
+      }
+      if (input.refreshedFrom !== undefined && !sameGrant(creds.tokens, input.refreshedFrom)) {
         return;
       }
 
@@ -2706,7 +2749,10 @@ export class McpOauthService {
     legacyBinding?: AuthorizationServerBinding;
     /** An interactive flow's sign-out generation; the save is dropped when it is stale. */
     flowGeneration?: number;
-    /** The client the tokens were issued to (the flow's or the refresh's). */
+    /**
+     * The client a sign-in's tokens were issued to. A renewal passes none: storing another
+     * client clears the grant it is pinned to (saveClientInformation).
+     */
     clientId?: string;
     /**
      * A background refresh: the stored grant it started from. The save is dropped once another

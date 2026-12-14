@@ -551,7 +551,7 @@ describe("GeneralSection", () => {
       `selecting $label from continuous=${initial.continuous} budget=${initial.budget} persists both flags only`,
       async ({ continuous, budget, label }) => {
         const unrelated = {
-          [EXPERIMENT_IDS.PROGRAMMATIC_TOOL_CALLING]: true,
+          [EXPERIMENT_IDS.ARTIFACTS]: true,
           [EXPERIMENT_IDS.MEMORY]: true,
         };
         const setup = renderGeneralSection({

@@ -20,7 +20,7 @@ import * as agentDefinitionsService from "./agentDefinitions/agentDefinitionsSer
 import { RuntimeError } from "@/node/runtime/Runtime";
 import { getLegacyModeForAgentMetadata, resolveAgentForStream } from "./agentResolution";
 import { buildStreamSystemContext } from "./turnContextAssembler";
-import { applyToolPolicyAndExperiments } from "./toolAssembly";
+import { applyToolPolicyAndGrants } from "./toolAssembly";
 import { applyToolPolicy, type ToolPolicy } from "@/common/utils/tools/toolPolicy";
 import type { Tool } from "ai";
 import { z } from "zod";
@@ -1209,13 +1209,12 @@ describe("resolveAgentForStream caller tool policy keeps the advertised tool set
 
   async function advertisedTools(params: ResolveParams): Promise<Record<string, Tool>> {
     const resolved = await resolve(params);
-    return applyToolPolicyAndExperiments({
+    return applyToolPolicyAndGrants({
       allTools: fakeTools(),
       effectiveToolPolicy: resolved.effectiveToolPolicy,
       switchableAgentToolPolicies: resolved.switchableAgents?.map((agent) => agent.toolPolicy),
       callerToolPolicy: params.callerToolPolicy,
       activeAgentId: resolved.effectiveAgentId,
-      emitNestedToolEvent: () => undefined,
     });
   }
 

@@ -1098,19 +1098,6 @@ describe("todo turn-end nudge", () => {
     },
     { type: "text", text: "Fixed." },
   ];
-  // Programmatic tool calling: todo_write runs inside code_execution.
-  const nestedTodoWriteThenReply = (): CompletedMessagePart[] => [
-    {
-      type: "dynamic-tool",
-      toolCallId: "code-1",
-      toolName: "code_execution",
-      input: { code: "" },
-      state: "output-available",
-      output: { success: true },
-      nestedCalls: [todoWrite],
-    },
-    { type: "text", text: "Fixed." },
-  ];
 
   async function writeTodos(h: AgentSessionHarness, todos: TodoItem[]): Promise<void> {
     const sessionDir = path.join(h.config.sessionsDir, workspaceId);
@@ -1118,12 +1105,9 @@ describe("todo turn-end nudge", () => {
     await fs.writeFile(getTodoFilePath(sessionDir), JSON.stringify(todos));
   }
 
-  test.each([
-    { name: "todo_write", parts: todoWriteThenReply },
-    { name: "a nested todo_write", parts: nestedTodoWriteThenReply },
-  ])("a turn with $name that leaves open items gets exactly one nudge", async (row) => {
+  test("a turn with todo_write that leaves open items gets exactly one nudge", async () => {
     // Every stream, the nudge's own included, calls todo_write and leaves the list open.
-    const { h, streams, requests } = await setup({ parts: row.parts });
+    const { h, streams, requests } = await setup({ parts: todoWriteThenReply });
     await writeTodos(h, openTodos);
 
     // The turn's own policy (a caller deny) must carry over to the nudge turn unchanged.

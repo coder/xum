@@ -42,7 +42,6 @@ const EXCLUDE_APP_SCREEN = [
 const EXCLUDE_HEAVY = [
   "AIView",
   "RightSidebar",
-  "CodeExecution",
   "Messages",
   "Task",
   "WorkflowRun",

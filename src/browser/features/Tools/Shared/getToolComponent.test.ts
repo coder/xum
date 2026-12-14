@@ -1,5 +1,8 @@
 import { describe, expect, test } from "bun:test";
 
+import { buildDisplayedMessagesForMessage } from "@/browser/utils/messages/displayedMessageBuilder";
+import { createMuxMessage } from "@/common/types/message";
+
 import { AgentReportToolCall } from "../AgentReportToolCall";
 import { GenericToolCall } from "../GenericToolCall";
 import { GoogleSearchToolCall } from "../GoogleSearchToolCall";
@@ -69,6 +72,58 @@ describe("getToolComponent", () => {
     ] as const;
     for (const [toolName, args, result] of saved) {
       expect(getToolComponent(toolName, args, result)).toBe(GenericToolCall);
+    }
+  });
+
+  test("renders saved code_execution calls generically, with or without their nested calls", () => {
+    // Programmatic tool calling is removed: its renderer and schema are gone, but old
+    // transcripts keep its calls, streamed nested calls and compact toolCalls records included.
+    const message = createMuxMessage("m1", "assistant", "", undefined, [
+      {
+        type: "dynamic-tool",
+        toolCallId: "streamed",
+        toolName: "code_execution",
+        state: "output-available",
+        input: { code: "return await xum.file_read({ path: 'a.txt' });" },
+        output: { success: true, result: "a", toolCalls: [], consoleOutput: [], duration_ms: 4 },
+        nestedCalls: [
+          {
+            toolCallId: "streamed-nested",
+            toolName: "file_read",
+            input: { path: "a.txt" },
+            output: { success: true, content: "a" },
+            state: "output-available",
+          },
+        ],
+      },
+      {
+        type: "dynamic-tool",
+        toolCallId: "compact",
+        toolName: "code_execution",
+        state: "output-available",
+        input: { code: "await xum.bash({ script: 'false' });" },
+        output: {
+          success: false,
+          error: "bash failed",
+          toolCalls: [{ toolName: "bash", args: { script: "false" }, ok: false, duration_ms: 1 }],
+        },
+      },
+      {
+        type: "dynamic-tool",
+        toolCallId: "interrupted",
+        toolName: "code_execution",
+        state: "input-available",
+        input: { code: "while (true) {}" },
+      },
+    ]);
+    const rows = buildDisplayedMessagesForMessage({
+      message,
+      hasActiveStream: false,
+      isContextBoundaryMessage: () => false,
+    }).filter((row) => row.type === "tool");
+    expect(rows.map((row) => row.toolCallId)).toEqual(["streamed", "compact", "interrupted"]);
+    for (const row of rows) {
+      expect(getToolComponent(row.toolName, row.args, row.result)).toBe(GenericToolCall);
     }
   });
 

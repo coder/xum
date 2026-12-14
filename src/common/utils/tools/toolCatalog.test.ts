@@ -649,21 +649,9 @@ describe("prepareToolSearch (post-policy gate)", () => {
     expect(Object.keys(result.tools)).not.toContain("tool_catalog_search");
   });
 
-  test("PTC enabled: deactivates, tool_catalog_search removed, MCP tools untouched", () => {
-    // Non-exclusive PTC embeds/exposes MCP tools through code_execution's
-    // bridge, bypassing activeTools scoping — deferral must deactivate.
-    const tools = baseTools();
-    tools.code_execution = fakeTool("Run JS against bridged tools");
-    const result = prepareToolSearch({ tools, mcpToolNames: MCP_NAMES, ptcEnabled: true });
-    expect(result.state).toBeUndefined();
-    expect(Object.keys(result.tools)).not.toContain("tool_catalog_search");
-    expect(Object.keys(result.tools)).toContain("code_execution");
-    expect(Object.keys(result.tools)).toContain("slack_send_message");
-  });
-
-  test("MCP tool named code_execution without PTC: defers normally", () => {
-    // An MCP server/tool pair can normalize to code_execution; without the
-    // PTC flag it is just another MCP tool and must not disable deferral.
+  test("MCP tool named code_execution defers normally", () => {
+    // An MCP server/tool pair can normalize to code_execution; it is just
+    // another MCP tool and must not disable deferral.
     const tools = baseTools();
     tools.code_execution = mcpTool("MCP tool that happens to be named code_execution");
     const result = prepareToolSearch({
@@ -769,17 +757,6 @@ describe("prepareToolSearch native mode (Anthropic prompt caching)", () => {
       });
     expect(prepare(NATIVE_TOOL_SEARCH_MIN_DEFERRED_CHARS).state?.native).toBe(true);
     expect(prepare(NATIVE_TOOL_SEARCH_MIN_DEFERRED_CHARS - 1).state).toBeUndefined();
-  });
-
-  test("PTC keeps deferral off even with prompt caching", () => {
-    const result = prepareToolSearch({
-      tools: nativeTools(),
-      mcpToolNames: MCP_NAMES,
-      promptCacheActive: true,
-      ptcEnabled: true,
-    });
-    expect(result.state).toBeUndefined();
-    expect(deferLoadingNames(result.tools)).toEqual([]);
   });
 });
 

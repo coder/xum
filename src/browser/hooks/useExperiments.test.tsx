@@ -34,7 +34,7 @@ describe("useExperiment", () => {
   });
 
   test("a saved write shows the new value without a config change signal", async () => {
-    const experimentId = EXPERIMENT_IDS.PROGRAMMATIC_TOOL_CALLING;
+    const experimentId = EXPERIMENT_IDS.MEMORY;
     let saved = false;
     const client = createTestApiClient({
       config: {

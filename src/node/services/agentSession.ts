@@ -6268,7 +6268,7 @@ export class AgentSession {
           if (isAdmissionStale() || this.coordinator.admissionBlocked || this.coordinator.closing) {
             return Err(createUnknownSendMessageError(CONTEXT_MUTATION_SEND_BLOCKED_MESSAGE));
           }
-          // Invalidate disposable/kernel state before publication. Pending carryover must
+          // Invalidate disposable state before publication. Pending carryover must
           // wait for the writer's generation fence or it still qualifies as current.
           await this.applyContextResetSideEffects({ deferCarryoverDiscard: true });
         }
@@ -7013,13 +7013,10 @@ export class AgentSession {
     await this.discardWindowState();
     if (!options?.deferCarryoverDiscard) await this.discardContextResetCarryover();
     try {
-      await discardDerivedContextState(
-        this.workspaceId,
-        path.join(this.config.sessionsDir, this.workspaceId)
-      );
+      await discardDerivedContextState(path.join(this.config.sessionsDir, this.workspaceId));
     } catch (error) {
       throw new Error(
-        `The sandbox kernel state could not be durably invalidated (${getErrorMessage(error)}). The sandbox stays unavailable and cleared variables may reappear after a restart.`,
+        `The saved bash outputs could not be deleted (${getErrorMessage(error)}). Later commands may still read output from the cleared context.`,
         { cause: error }
       );
     }

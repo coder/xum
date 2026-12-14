@@ -122,7 +122,6 @@
     "happy-dom": "21.0.4",
     "human-id": "4.2.2",
     "ignore": "^7.0.12",
-    "json-schema-to-typescript": "^15.0.4",
     "jsonc-parser": "^3.3.1",
     "lottie-react": "^2.4.2",
     "lru-cache": "^11.5.3",

@@ -368,7 +368,6 @@
       "alwaysRequireExplicitBudget": true
     },
     "experiments": {
-      "programmatic-tool-calling": false,
       "configurable-bind-url": false,
       "multi-project-workspaces": false,
       "agent-browser": false,

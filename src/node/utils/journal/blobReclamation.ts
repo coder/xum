@@ -1,8 +1,8 @@
 /**
  * Shared blob-reclamation helpers for durable-event journals (journal kit
- * companion). Consumers (sandbox vars snapshots, result handles, refinement
- * inverses) each keep their own per-journal incremental state; these helpers
- * hold the two rules every reclamation pass must share:
+ * companion). Consumers (refinement inverses, the retired-kind sweep) each
+ * keep their own per-journal incremental state; these helpers hold the two
+ * rules every reclamation pass must share:
  * - joint reference safety across event kinds (content addressing can share
  *   one payload between kinds — see canDeleteEvictedBlob), and
  * - newest-first byte-quota retention (see walkBlobQuota).
@@ -11,8 +11,12 @@
  * never be observed.
  */
 
-import type { BlobRef } from "@/common/types/durableEvent";
-import type { BlobMentions, DurableEventJournal } from "./durableEventJournal";
+import type { BlobRef, DurableEvent } from "@/common/types/durableEvent";
+import type {
+  BlobMentions,
+  DurableEventJournal,
+  DurableEventWriteOptions,
+} from "./durableEventJournal";
 
 /** One reclaimable blob payload as quota accounting sees it. */
 export interface BlobQuotaEntry {
@@ -22,7 +26,7 @@ export interface BlobQuotaEntry {
 }
 
 /** Event kinds whose blob references are governed by a byte quota. */
-export type QuotaKind = "result-handle" | "refinement";
+export type QuotaKind = "refinement";
 
 /**
  * Per-journal registry of what each quota currently RETAINS, published by
@@ -69,57 +73,25 @@ export function publishQuotaRetention(
 }
 
 /**
- * Lazily resolve the LATEST snapshot ref per scope from the journal itself
- * (one read on first use, memoized per pass). The journal — not any cached
- * pointer — is the truth under the blob lock: a stale latest-pointer could
- * authorize deleting a scope's current restore payload. `seed` lets the
- * snapshot reclaimer inject the ref it just published without a read.
- */
-export function makeSnapshotLatestResolver(
-  journal: DurableEventJournal,
-  seed?: { scopeKey: string; ref: BlobRef }
-): (scope: string) => Promise<BlobRef | null> {
-  let loaded: Promise<Map<string, BlobRef>> | null = null;
-  return async (scope: string): Promise<BlobRef | null> => {
-    if (seed?.scopeKey === scope) return seed.ref;
-    loaded ??= journal.read().then((events) => {
-      const latest = new Map<string, BlobRef>();
-      for (let i = events.length - 1; i >= 0; i--) {
-        const event = events[i];
-        if (event.kind !== "sandbox-vars-snapshot") continue;
-        if (!latest.has(event.data.scopeKey)) {
-          latest.set(event.data.scopeKey, event.data.blobHash);
-        }
-      }
-      return latest;
-    });
-    return (await loaded).get(scope) ?? null;
-  };
-}
-
-/**
  * Joint reference safety: an evicted blob may be deleted only when every
  * event kind mentioning its hash has ALSO released it —
  * - turn-envelope / hook-context mentions retain permanently: replay purity
  *   requires those payloads for the life of the session, and they are not a
  *   guest-controlled repetition vector (each hash requires an actual turn,
  *   so a guest cannot mint unbounded unique envelope-mentioned hashes);
- * - quota kinds (result-handle, refinement) release a hash once their pass
- *   no longer retains it (see publishQuotaRetention); a quota that never ran
- *   this process — or whose set predates the current blob-index epoch and so
- *   cannot know about foreign appends — retains conservatively;
- * - snapshot mentions release once the hash is no longer the LATEST snapshot
- *   of any mentioning scope (superseded payloads are pure disk growth).
+ * - the refinement quota releases a hash once its pass no longer retains it
+ *   (see publishQuotaRetention); a quota that never ran this process — or
+ *   whose set predates the current blob-index epoch and so cannot know about
+ *   foreign appends — retains conservatively;
+ * - retired kinds (RETIRED_KINDS) always release: no build reads them.
  * Callers must hold the journal blob lock and must have published their own
- * quota's retained set (or, for snapshots, guarantee candidates are
- * superseded) before calling.
+ * quota's retained set before calling.
  */
-export async function canDeleteEvictedBlob(args: {
+export function canDeleteEvictedBlob(args: {
   journal: DurableEventJournal;
   ref: BlobRef;
   mentions: BlobMentions | undefined;
-  resolveLatestSnapshot: (scope: string) => Promise<BlobRef | null>;
-}): Promise<boolean> {
+}): boolean {
   const { journal, ref, mentions } = args;
   // Candidates come from journal events, so an unindexed ref means the index
   // and the journal disagree — retain, never guess.
@@ -129,7 +101,6 @@ export async function canDeleteEvictedBlob(args: {
       case "turn-envelope":
       case "hook-context":
         return false;
-      case "result-handle":
       case "refinement": {
         const entry = quotaRetention.get(journal)?.get(kind);
         if (entry === undefined || entry.epoch !== journal.blobIndexEpoch || entry.refs.has(ref)) {
@@ -137,12 +108,9 @@ export async function canDeleteEvictedBlob(args: {
         }
         break;
       }
-      case "sandbox-vars-snapshot": {
-        for (const scope of mentions.snapshotScopes) {
-          if ((await args.resolveLatestSnapshot(scope)) === ref) return false;
-        }
+      case "result-handle":
+      case "sandbox-vars-snapshot":
         break;
-      }
       default: {
         // A future event kind without reclamation semantics must retain.
         const exhaustive: never = kind;
@@ -182,4 +150,34 @@ export function walkBlobQuota(
     }
   }
   return { retained, evictable };
+}
+
+/**
+ * Event kinds no build writes or reads: the result handles and vars
+ * snapshots of the removed code_execution sandbox. Their rows stay
+ * schema-valid so old journals read without warnings, and their blobs are
+ * pure disk use.
+ */
+const RETIRED_KINDS: ReadonlySet<DurableEvent["kind"]> = new Set([
+  "result-handle",
+  "sandbox-vars-snapshot",
+]);
+
+/**
+ * Delete every blob a retired kind mentions that no live kind still retains
+ * (canDeleteEvictedBlob decides for the live kinds). Idempotent: a blob
+ * already deleted is skipped by the delete itself.
+ */
+export async function reclaimRetiredKindBlobs(
+  journal: DurableEventJournal,
+  writeOptions?: DurableEventWriteOptions
+): Promise<void> {
+  await journal.withBlobLock(async () => {
+    const index = await journal.blobMentionIndex();
+    for (const [ref, mentions] of index) {
+      if (![...mentions.kinds].some((kind) => RETIRED_KINDS.has(kind))) continue;
+      if (!canDeleteEvictedBlob({ journal, ref, mentions })) continue;
+      await journal.deleteBlobUnderLock(ref);
+    }
+  }, writeOptions);
 }
