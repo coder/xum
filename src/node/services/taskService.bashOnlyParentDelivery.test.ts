@@ -75,21 +75,14 @@ async function markRanBashOnly(historyService: HistoryService, workspaceId: stri
 
 type SendArgs = Parameters<WorkspaceHost["sendMessage"]>;
 
-/** A message the busy parent's queue holds, by its dedupe key. */
-interface QueuedSend {
-  key: string | undefined;
-  content: string;
-  stale: (() => boolean) | undefined;
-}
-
-async function setUp(options: { parentBashOnly: boolean; parentBusy?: boolean }) {
+async function setUp(options: { parentBashOnly: boolean }) {
   const config = await createTestConfig(rootDir);
   const projectPath = path.join(rootDir, "repo");
   await saveWorkspaces(
     config,
     projectPath,
     [
-      // Local, so agent_report's parent-checkout check passes without a git repository.
+      // Local, so checkout checks pass without a git repository.
       projectWorkspace(projectPath, "parent", PARENT, { runtimeConfig: { type: "local" } }),
       projectWorkspace(projectPath, "child", CHILD, {
         runtimeConfig: { type: "local" },
@@ -102,37 +95,17 @@ async function setUp(options: { parentBashOnly: boolean; parentBusy?: boolean })
     ],
     testTaskSettings()
   );
-  // A busy parent queues what it is sent: nothing is accepted until its turn ends. Its queue keeps
-  // one entry per dedupe key, as the session's queue does, and removal by prefix empties it.
-  const parentQueue: QueuedSend[] = [];
   const sendMessage = mock(async (...args: SendArgs) => {
-    const [workspaceId, content, , internal] = args;
-    if (options.parentBusy !== true || workspaceId !== PARENT) {
-      await internal?.onAccepted?.();
-    } else if (!parentQueue.some((queued) => queued.key === internal?.queueDedupeKey)) {
-      parentQueue.push({ key: internal?.queueDedupeKey, content, stale: internal?.admissionStale });
-    }
+    await args[3]?.onAccepted?.();
     return Ok(undefined);
   });
-  const removeQueuedMessagesByDedupeKeyPrefix = mock(
-    (workspaceId: string, prefix: string): Result<number> => {
-      if (workspaceId !== PARENT) return Ok(0);
-      const kept = parentQueue.filter((queued) => queued.key?.startsWith(prefix) !== true);
-      const removed = parentQueue.length - kept.length;
-      parentQueue.splice(0, parentQueue.length, ...kept);
-      return Ok(removed);
-    }
-  );
-  const { workspaceService, resumeStream } = createWorkspaceServiceMocks({
-    sendMessage,
-    removeQueuedMessagesByDedupeKeyPrefix,
-  });
+  const { workspaceService, resumeStream } = createWorkspaceServiceMocks({ sendMessage });
   const { historyService, taskService } = createTaskServiceHarness(config, { workspaceService });
   if (options.parentBashOnly) {
     await markRanBashOnly(historyService, PARENT);
     await markRanBashOnly(historyService, CHILD);
   }
-  return { config, historyService, sendMessage, resumeStream, parentQueue, taskService };
+  return { config, historyService, sendMessage, resumeStream, taskService };
 }
 
 /** A child turn that ends with plain text reports that text (a continuation's turn included). */
@@ -198,13 +171,6 @@ async function childReportsInParentHistory(historyService: HistoryService) {
     const report = parseSubagentReportEnvelope(text);
     return report?.taskId === CHILD ? [report] : [];
   });
-}
-
-/** The child's late updates in the parent's queue, parsed. */
-function lateUpdatesIn(parentQueue: readonly QueuedSend[]) {
-  return parentQueue
-    .map((queued) => ({ queued, update: parseSubagentReportEnvelope(queued.content) }))
-    .filter(({ update }) => update?.taskId === CHILD && update.lateAfter != null);
 }
 
 function sendsTo(sendMessage: ReturnType<typeof mock<(...args: SendArgs) => unknown>>) {
@@ -299,7 +265,7 @@ function isWorkspaceTurnWake(args: SendArgs): boolean {
 }
 
 describe("TaskService delivery to a bash-only parent", () => {
-  test("a late turn that ends without agent_report does not reach a bash-only parent", async () => {
+  test("a late turn's end does not reach a bash-only parent", async () => {
     const { config, historyService, sendMessage, resumeStream, taskService } = await setUp({
       parentBashOnly: true,
     });
@@ -429,49 +395,6 @@ describe("TaskService delivery to a bash-only parent", () => {
     const late = await wakeChildFromItsMonitor(config, taskService);
 
     expect(late.prompt).toBe(MONITOR_WAKE);
-  });
-
-  test("a late agent_report reaches a busy bash-only parent as one message that outlives the turn", async () => {
-    const { config, parentQueue, taskService } = await setUp({
-      parentBashOnly: true,
-      parentBusy: true,
-    });
-    await endChildTurn(taskService, "child-final", FINAL_REPORT);
-
-    const late = await wakeChildFromItsMonitor(config, taskService);
-    await taskService.reportAgentProgress(CHILD, "late-result-call", {
-      reportMarkdown: LATE_RESULT,
-    });
-    await endChildTurn(taskService, "child-late", "Sent the new result with agent_report.", late);
-
-    // The parent's queue still holds it once the late turn has ended: the turn's end neither
-    // removes it from the queue nor makes its admission refuse it.
-    const updates = lateUpdatesIn(parentQueue);
-    expect(updates).toHaveLength(1);
-    expect(updates[0]?.update).toMatchObject({ taskId: CHILD, reportMarkdown: LATE_RESULT });
-    expect(updates[0]?.queued.stale?.()).toBe(false);
-  });
-
-  // The parent hears a late turn only through these updates, so no settlement drops them: a child
-  // that keeps calling agent_report must not pile up parent turns. The newest replaces the rest.
-  test("a busy bash-only parent's queue holds only a late turn's newest update", async () => {
-    const { config, parentQueue, taskService } = await setUp({
-      parentBashOnly: true,
-      parentBusy: true,
-    });
-    await endChildTurn(taskService, "child-final", FINAL_REPORT);
-
-    const late = await wakeChildFromItsMonitor(config, taskService);
-    for (const n of [1, 2, 3]) {
-      await taskService.reportAgentProgress(CHILD, `late-call-${n}`, {
-        reportMarkdown: `Late result ${n}`,
-      });
-    }
-    await endChildTurn(taskService, "child-late", "Sent three updates.", late);
-
-    const updates = lateUpdatesIn(parentQueue);
-    expect(updates.map(({ update }) => update?.reportMarkdown)).toEqual(["Late result 3"]);
-    expect(updates[0]?.queued.stale?.()).toBe(false);
   });
 
   test("a bash-only parent's guidance into the late turn gets the turn's reply", async () => {

@@ -27,43 +27,6 @@ export const MAX_QUEUED_PEER_MESSAGES_PER_TARGET = 10;
 export const AGENT_PEER_MESSAGE_DEDUPE_PREFIX = "agent-msg:";
 
 /**
- * Queue dedupe-key prefix for incremental `agent_report` updates queued behind a busy parent.
- * Full key: `agent-report:<child>:<toolCallId>` for a child's original run, or
- * `agent-report:<child>:<executionId>:<toolCallId>` while a reawakened child runs as a
- * workspace-turn continuation, so a terminal settlement can drop exactly the updates that
- * execution superseded (a successor execution's updates keep their own prefix).
- */
-export const AGENT_REPORT_PROGRESS_DEDUPE_PREFIX = "agent-report:";
-
-/**
- * Queue dedupe-key prefix for an `agent_report` from a turn whose end its parent does not see: a
- * silent late turn (a reported child's own monitor wake, with a bash-only parent), or a turn of a
- * reactivated child whose own background processes hold its reply:
- * `agent-report-late:<child>:<toolCallId>`. It is the parent's only news of that turn, so no
- * settlement's removal of the prefix above may match it. A newer update removes the child's
- * queued one, so at most one waits per child.
- */
-export const AGENT_REPORT_LATE_DEDUPE_PREFIX = "agent-report-late:";
-
-/** onCanceled reason for a queued late update that a newer one from the same child replaced. */
-export const AGENT_REPORT_LATE_REPLACED_REASON =
-  "Late sub-agent update replaced by a newer one from the same sub-agent.";
-
-/** Prefix matching every queued incremental update from one child (optionally one execution). */
-export function agentReportProgressDedupePrefix(
-  childWorkspaceId: string,
-  executionId?: string
-): string {
-  return executionId == null
-    ? `${AGENT_REPORT_PROGRESS_DEDUPE_PREFIX}${childWorkspaceId}:`
-    : `${AGENT_REPORT_PROGRESS_DEDUPE_PREFIX}${childWorkspaceId}:${executionId}:`;
-}
-
-/** onCanceled reason for queued incremental updates dropped by the child's terminal outcome. */
-export const AGENT_REPORT_PROGRESS_SUPERSEDED_REASON =
-  "Incremental sub-agent update superseded by the terminal report.";
-
-/**
  * Queue dedupe-key prefix for synthetic prompts that ask a child task to finish
  * (`task-recovery-prompt:<taskId>:<kind>`). Prompts queue with turn-end dispatch so they never
  * cut the child's live turn, and a terminal transition removes them by the task prefix so a

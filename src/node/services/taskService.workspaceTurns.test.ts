@@ -1287,7 +1287,7 @@ describe("TaskService", () => {
     });
   });
 
-  test("nested agent progress preserves workspace-turn correlation", async () => {
+  test("a nested agent's message to its parent preserves workspace-turn correlation", async () => {
     const hasPendingWorkspaceTurnContinuation = mock(
       (
         workspaceId: string,
@@ -1322,9 +1322,13 @@ describe("TaskService", () => {
       return cfg;
     });
 
-    await taskService.reportAgentProgress("nested-agent", "progress-call", {
-      reportMarkdown: "The nested agent found the issue.",
-    });
+    expect(
+      await taskService.sendMessageToParentFromAgentTask(
+        "nested-agent",
+        "The nested agent found the issue.",
+        "tool-end"
+      )
+    ).toEqual(Ok({ parentWorkspaceId: "childworkspace" }));
     expect(workspaceMocks.sendMessage).toHaveBeenCalledTimes(2);
     expect(workspaceMocks.sendMessage.mock.calls[1]?.[2]).toMatchObject({
       muxMetadata: correlation,
@@ -1377,7 +1381,7 @@ describe("TaskService", () => {
     });
   });
 
-  test("failed nested agent progress settles the correlated workspace turn", async () => {
+  test("a nested agent's message whose wake fails settles the correlated workspace turn", async () => {
     let sendCount = 0;
     const sendMessage = mock(
       async (...args: unknown[]): Promise<Result<void, SendMessageError>> => {
@@ -1388,7 +1392,7 @@ describe("TaskService", () => {
             | undefined;
           await internal?.onAcceptedPreStreamFailure?.({
             type: "unknown",
-            raw: "Progress wake failed",
+            raw: "Message wake failed",
           });
         }
         return Ok(undefined);
@@ -1402,9 +1406,9 @@ describe("TaskService", () => {
       const project = cfg.projects.get(path.join(rootDir, "repo"));
       assert(project, "test project must exist");
       project.workspaces.push({
-        path: path.join(rootDir, "repo", "nested-progress-failure"),
-        id: "nested-progress-failure",
-        name: "nested-progress-failure",
+        path: path.join(rootDir, "repo", "nested-message-failure"),
+        id: "nested-message-failure",
+        name: "nested-message-failure",
         createdAt: "2026-06-19T00:00:00.000Z",
         runtimeConfig: { type: "local" },
         parentWorkspaceId: "childworkspace",
@@ -1414,17 +1418,19 @@ describe("TaskService", () => {
       return cfg;
     });
 
-    await taskService.reportAgentProgress("nested-progress-failure", "progress-call", {
-      reportMarkdown: "The progress wake cannot start.",
-    });
+    await taskService.sendMessageToParentFromAgentTask(
+      "nested-message-failure",
+      "The message wake cannot start.",
+      "tool-end"
+    );
 
     expect(await workspaceTurnSnapshot(taskService, parentId)).toMatchObject({
       status: "error",
-      error: "Progress wake failed",
+      error: "Message wake failed",
     });
   });
 
-  test("canceled nested agent progress interrupts the correlated workspace turn", async () => {
+  test("a nested agent's message whose wake is canceled interrupts the correlated workspace turn", async () => {
     let sendCount = 0;
     const sendMessage = mock(
       async (...args: unknown[]): Promise<Result<void, SendMessageError>> => {
@@ -1433,7 +1439,7 @@ describe("TaskService", () => {
           const internal = args[3] as
             | { onCanceled?: (reason: string) => Promise<void> | void }
             | undefined;
-          await internal?.onCanceled?.("Progress wake was canceled");
+          await internal?.onCanceled?.("Message wake was canceled");
         }
         return Ok(undefined);
       }
@@ -1446,9 +1452,9 @@ describe("TaskService", () => {
       const project = cfg.projects.get(path.join(rootDir, "repo"));
       assert(project, "test project must exist");
       project.workspaces.push({
-        path: path.join(rootDir, "repo", "nested-progress-canceled"),
-        id: "nested-progress-canceled",
-        name: "nested-progress-canceled",
+        path: path.join(rootDir, "repo", "nested-message-canceled"),
+        id: "nested-message-canceled",
+        name: "nested-message-canceled",
         createdAt: "2026-06-19T00:00:00.000Z",
         runtimeConfig: { type: "local" },
         parentWorkspaceId: "childworkspace",
@@ -1458,79 +1464,15 @@ describe("TaskService", () => {
       return cfg;
     });
 
-    await taskService.reportAgentProgress("nested-progress-canceled", "progress-call", {
-      reportMarkdown: "The progress wake was canceled.",
-    });
+    await taskService.sendMessageToParentFromAgentTask(
+      "nested-message-canceled",
+      "The message wake was canceled.",
+      "tool-end"
+    );
 
     expect(await workspaceTurnSnapshot(taskService, parentId)).toMatchObject({
       status: "interrupted",
-      error: "Progress wake was canceled",
-    });
-  });
-
-  test("superseded nested agent progress is refused without settling the correlated workspace turn", async () => {
-    let progressInternal:
-      | {
-          admissionStale?: () => boolean;
-          onCanceled?: (reason: string) => Promise<void> | void;
-          onAcceptedPreStreamFailure?: (error: SendMessageError) => Promise<void> | void;
-        }
-      | undefined;
-    let sendCount = 0;
-    const sendMessage = mock((...args: unknown[]): Promise<Result<void, SendMessageError>> => {
-      sendCount += 1;
-      if (sendCount === 2) {
-        // Queued behind the busy parent: the session re-checks the probe at dispatch.
-        progressInternal = args[3] as typeof progressInternal;
-      }
-      return Promise.resolve(Ok(undefined));
-    });
-    const { config, parentId, taskService } = await startWorkspaceTurnForTest(rootDir, {
-      sendMessage,
-    });
-
-    await config.editConfig((cfg) => {
-      const project = cfg.projects.get(path.join(rootDir, "repo"));
-      assert(project, "test project must exist");
-      project.workspaces.push({
-        path: path.join(rootDir, "repo", "nested-progress-superseded"),
-        id: "nested-progress-superseded",
-        name: "nested-progress-superseded",
-        createdAt: "2026-06-19T00:00:00.000Z",
-        runtimeConfig: { type: "local" },
-        parentWorkspaceId: "childworkspace",
-        taskStatus: "running",
-        agentType: "explore",
-      });
-      return cfg;
-    });
-
-    await taskService.reportAgentProgress("nested-progress-superseded", "progress-call", {
-      reportMarkdown: "Partial findings.",
-    });
-    assert(progressInternal?.admissionStale, "progress sends must carry a supersession probe");
-    expect(progressInternal.admissionStale()).toBe(false);
-
-    // The grandchild's terminal report lands (handleAgentReport persists `reported` first).
-    await config.editConfig((cfg) => {
-      const project = cfg.projects.get(path.join(rootDir, "repo"));
-      assert(project, "test project must exist");
-      const nested = project.workspaces.find(
-        (workspace) => workspace.id === "nested-progress-superseded"
-      );
-      assert(nested, "nested agent must exist");
-      nested.taskStatus = "reported";
-      nested.reportedAt = "2026-06-19T00:00:01.000Z";
-      return cfg;
-    });
-    expect(progressInternal.admissionStale()).toBe(true);
-
-    // The session refuses the stale entry through these hooks; the parent's live delegated turn
-    // must survive because the terminal delivery is its next wake.
-    await progressInternal.onCanceled?.("Send refused: the caller's admission became stale");
-    await progressInternal.onAcceptedPreStreamFailure?.({ type: "unknown", raw: "stale" });
-    expect(await workspaceTurnSnapshot(taskService, parentId)).toMatchObject({
-      status: "running",
+      error: "Message wake was canceled",
     });
   });
 

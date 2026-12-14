@@ -40,6 +40,7 @@ import {
   streamEnd,
   stubStableIds,
   testTaskSettings,
+  workspaceTurnManagerFor,
   workspaceTurnManagerInternals,
 } from "@/node/services/taskService.testHarness";
 import {
@@ -1120,6 +1121,55 @@ describe("TaskService", () => {
       expect.objectContaining({ queueDispatchMode: "turn-end" }),
       // Re-applied at the enqueue point for a hold turned on during the send's awaits (#4804).
       expect.objectContaining({ honorRecipientHold: true })
+    );
+  });
+
+  test("a family message applies a hold the recipient turned on during the wake's preflight", async () => {
+    const config = await createTestConfig(rootDir);
+    const projectPath = path.join(rootDir, "repo");
+    const parentWorkspaceId = "parent-family-late-hold";
+    const childTaskId = "child-family-late-hold";
+    await saveWorkspaces(
+      config,
+      projectPath,
+      [
+        projectWorkspace(projectPath, "parent", parentWorkspaceId),
+        projectWorkspace(projectPath, "child", childTaskId, {
+          parentWorkspaceId,
+          taskStatus: "running",
+        }),
+      ],
+      testTaskSettings()
+    );
+    const { workspaceService, sendMessage } = createWorkspaceServiceMocks();
+    const { taskService, historyService } = createTaskServiceHarness(config, {
+      workspaceService,
+    });
+    simulateAcceptedFamilySends(sendMessage, historyService);
+    // The user turns the hold on while the wake awaits its workspace-turn lookup.
+    spyOn(
+      workspaceTurnManagerFor(taskService),
+      "getActiveWorkspaceTurnMuxMetadataForWorkspace"
+    ).mockImplementation(async () => {
+      await config.editConfig((cfg) => {
+        const parent = cfg.projects
+          .get(projectPath)
+          ?.workspaces.find((candidate) => candidate.id === parentWorkspaceId);
+        assert(parent, "parent workspace must exist");
+        parent.agentMessageDispatchMode = "turn-end";
+        return cfg;
+      });
+      return undefined;
+    });
+
+    expect(
+      await taskService.sendMessageToParentFromAgentTask(childTaskId, "CI is red", "tool-end")
+    ).toEqual(Ok({ parentWorkspaceId }));
+    expect(sendMessage).toHaveBeenCalledWith(
+      parentWorkspaceId,
+      expect.any(String),
+      expect.objectContaining({ queueDispatchMode: "turn-end" }),
+      expect.anything()
     );
   });
 

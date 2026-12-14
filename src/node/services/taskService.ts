@@ -81,7 +81,6 @@ import {
   SUBAGENT_FAILURE_ENVELOPE_TAG,
   parseSubagentReportEnvelope,
   subagentReportFallbackTitle,
-  subagentUpdateFallbackTitle,
 } from "@/common/utils/subagentReportEnvelope";
 import {
   BACKGROUND_WORK_WAKE_OPENINGS,
@@ -92,12 +91,8 @@ import type { AgentPeerMessageMeta } from "@/common/utils/agentMessageEnvelope";
 import type { SendMessageOptions } from "@/common/orpc/types";
 import {
   AGENT_PEER_MESSAGE_DEDUPE_PREFIX,
-  AGENT_REPORT_LATE_DEDUPE_PREFIX,
-  AGENT_REPORT_LATE_REPLACED_REASON,
-  AGENT_REPORT_PROGRESS_SUPERSEDED_REASON,
   INSTANCE_DISCOVERY_DEFAULT_LIMIT,
   INSTANCE_DISCOVERY_MAX_LIMIT,
-  agentReportProgressDedupePrefix,
   taskRecoveryPromptDedupeKey,
   taskRecoveryPromptDedupePrefix,
   TASK_RECOVERY_DIAGNOSTIC_MAX_CHARS,
@@ -569,29 +564,6 @@ function monitorWakeLateAfter(
       ? continuationAnsweredAt(latestContinuation)
       : undefined;
   return laterIsoTime(child.reportedAt, answeredAt);
-}
-
-/** The parent's row for a sub-agent's agent_report progress update (status in_progress). */
-function formatAgentProgressUpdate(
-  childWorkspaceId: string,
-  child: WorkspaceConfigEntry,
-  report: { reportMarkdown: string; title?: string; structuredOutput?: unknown },
-  lateAfter: string | undefined
-): string {
-  const agentType = coerceNonEmptyString(child.agentType) ?? "agent";
-  return formatSubagentReportUserMessage({
-    childWorkspaceId,
-    agentType,
-    title: coerceNonEmptyString(report.title) ?? subagentUpdateFallbackTitle(agentType),
-    reportMarkdown: report.reportMarkdown,
-    status: "in_progress",
-    // An update from a turn the child's own monitor started after its final report is late
-    // too, like that turn's completed report.
-    ...(lateAfter != null ? { lateAfter } : {}),
-    ...(child.taskModelString != null ? { model: child.taskModelString } : {}),
-    ...(child.taskThinkingLevel != null ? { thinkingLevel: child.taskThinkingLevel } : {}),
-    ...(report.structuredOutput !== undefined ? { structuredOutput: report.structuredOutput } : {}),
-  });
 }
 
 /** The removal after the background-process check; guardLiveWriters gates the hold (#4761). */
@@ -5548,22 +5520,6 @@ export class TaskService implements AgentTaskIntegration {
     this.notifyAttemptSettlementListeners(taskId);
     if (!parentWorkspaceId) {
       return;
-    }
-    // Every interrupted transition lands here right after the status commit. The child's queued
-    // incremental updates are superseded now: left in place as tool-end entries they would still
-    // cut the parent's active turn at its next step boundary before their admission probe refuses
-    // them. (A continuation owned by a different ancestor is cleaned by its settlement instead.)
-    const queuedProgressRemoval = this.workspaceService.removeQueuedMessagesByDedupeKeyPrefix(
-      parentWorkspaceId,
-      agentReportProgressDedupePrefix(taskId),
-      { cancelReason: AGENT_REPORT_PROGRESS_SUPERSEDED_REASON, skipCancelCallbacks: true }
-    );
-    if (!queuedProgressRemoval.success) {
-      log.warn("Failed to remove queued incremental sub-agent reports after interrupt", {
-        parentWorkspaceId,
-        childWorkspaceId: taskId,
-        error: queuedProgressRemoval.error,
-      });
     }
     this.timelineRecorder.record(parentWorkspaceId, {
       kind: "task.interrupted",
@@ -15830,11 +15786,11 @@ export class TaskService implements AgentTaskIntegration {
    * in the owner's history, but the terminal drain defers until idle and the running turn's model
    * only sees its in-memory messages. A parent blocked in a long task_await on OTHER tasks (or any
    * long tool) therefore could not act on it for many minutes. Per user request, such reports also
-   * trigger a new agent turn promptly: queue one coalesced tool-end wake, which (like an
-   * agent_report progress update) backgrounds foreground waits and ends the current turn at the
-   * next tool boundary. The wake travels the normal queue so queue-cut attribution, delegated-turn
-   * continuation and sub-agent parents behave exactly as for any other queued input; the drain
-   * then acknowledges the reports once that turn answers after them.
+   * trigger a new agent turn promptly: queue one coalesced tool-end wake, which backgrounds
+   * foreground waits and ends the current turn at the next tool boundary. The wake travels the
+   * normal queue so queue-cut attribution, delegated-turn continuation and sub-agent parents
+   * behave exactly as for any other queued input; the drain then acknowledges the reports once
+   * that turn answers after them.
    *
    * Edge-triggered and immediate: only notifications this process just enqueued while the owner
    * was streaming (fresh edges) can cut, on the first drain after their delivery. So a failed or withdrawn wake never re-cuts later
@@ -15909,7 +15865,8 @@ export class TaskService implements AgentTaskIntegration {
         // Coalesces reports that arrive before the wake dispatches into one queued turn.
         queueDedupeKey: "busy-owner-subagent-attention",
         queueDispatchMode: "tool-end",
-        // Same reason as agent_report: only the queue head's dispatch mode can cut the stream.
+        // Only the queue head's dispatch mode can cut the stream: an earlier turn-end entry at the
+        // head would hold this wake until the owner's turn ends.
         promoteAheadOfHiddenTurnEnd: true,
         settleContinuationOnSendRefusal: false,
         // Security: yield to a manual send still in preflight (invisible to the queue check
@@ -16723,252 +16680,9 @@ export class TaskService implements AgentTaskIntegration {
     );
   }
 
-  async reportAgentProgress(
-    childWorkspaceId: string,
-    toolCallId: string,
-    report: { reportMarkdown: string; title?: string; structuredOutput?: unknown }
-  ): Promise<void> {
-    assert(childWorkspaceId.length > 0, "reportAgentProgress requires childWorkspaceId");
-    assert(toolCallId.length > 0, "reportAgentProgress requires toolCallId");
-    assert(report.reportMarkdown.length > 0, "reportAgentProgress requires reportMarkdown");
-
-    await this.workspaceEventLocks.withLock(childWorkspaceId, async () => {
-      const cfg = this.config.loadConfigOrDefault();
-      const childEntry = findWorkspaceEntry(cfg, childWorkspaceId);
-      const directParentWorkspaceId = childEntry?.workspace.parentWorkspaceId;
-      if (!childEntry || !directParentWorkspaceId) {
-        throw new Error("agent_report is only available from an active sub-agent task");
-      }
-
-      const executionId = childEntry.workspace.taskExecutionId;
-      let continuationRecord: WorkspaceTurnTaskHandleRecord | null = null;
-      if (executionId != null) {
-        const active =
-          this.getWorkspaceTurnManager().getLiveWorkspaceTurnRegistration(childWorkspaceId);
-        if (active?.handleId === executionId) {
-          continuationRecord = await this.getWorkspaceTurnManager().getWorkspaceTurnRecord(
-            active.ownerWorkspaceId,
-            executionId
-          );
-        } else {
-          // Only an active record changes the checks below, so the scan reads only those files.
-          continuationRecord =
-            (
-              await this.getWorkspaceTurnManager().listAllWorkspaceTurns({
-                statuses: ["queued", "starting", "running"],
-              })
-            ).find((record) => record.handleId === executionId) ?? null;
-        }
-      }
-      const continuationActive = isActiveWorkspaceTurnTaskStatus(continuationRecord?.status);
-      if (hasCompletedAgentReport(childEntry.workspace) && !continuationActive) {
-        throw new Error("agent_report cannot send updates after the sub-agent has completed");
-      }
-      if (childEntry.workspace.taskStatus === "interrupted" && !continuationActive) {
-        throw new Error("agent_report cannot send updates from an interrupted sub-agent");
-      }
-      const activeExecution =
-        continuationActive && continuationRecord != null ? continuationRecord : null;
-      const parentWorkspaceId = activeExecution?.ownerWorkspaceId ?? directParentWorkspaceId;
-
-      if (childEntry.workspace.workflowTask != null) {
-        // Workflow-owned tasks deliver structured output through WorkflowRunner's journal/result
-        // path. Waking the parent here would background a foreground workflow wait and expose the
-        // internal schema handoff as a user-visible sub-agent update.
-        return;
-      }
-
-      const parentEntry = findWorkspaceEntry(cfg, parentWorkspaceId);
-      if (!parentEntry) {
-        throw new Error("agent_report could not find the parent workspace");
-      }
-      // Like task_message_parent (#4824): a parent whose checkout is missing could never run the
-      // wake turn, so refuse before the report row is persisted.
-      const parentCheckoutError = await getMissingHostLocalCheckoutError(parentEntry);
-      if (parentCheckoutError != null) {
-        throw new Error(
-          `agent_report cannot wake the parent: its checkout is unavailable (${parentCheckoutError})`
-        );
-      }
-
-      const reportContent = formatAgentProgressUpdate(
-        childWorkspaceId,
-        childEntry.workspace,
-        report,
-        activeExecution != null
-          ? this.getWorkspaceTurnManager().getWorkspaceTurnLateAfter(activeExecution.handleId)
-          : undefined
-      );
-      // A progress report is itself the wake-up message. Unlike terminal attention, it must be
-      // allowed through while this child is still active so review findings and other incremental
-      // results can immediately background a foreground wait or queue behind a busy parent turn.
-      // A parent waiting in a blocking `xum tool` call (bash-only) gets it the same way: the call
-      // prints only the final report.
-      const { queueDedupeKey, superseded } = this.agentReportProgressQueueing(
-        parentWorkspaceId,
-        childWorkspaceId,
-        toolCallId,
-        activeExecution
-      );
-      // A stop or settlement can land between the status checks above and here (neither shares
-      // this child's event lock), and the mirror is written at continuation acceptance, before
-      // the child's turn can call agent_report — so a probe that is already true means the run
-      // is over. Refuse now rather than wake the parent with an obsolete update.
-      if (superseded()) {
-        throw new Error("agent_report cannot send updates after the sub-agent's run has ended");
-      }
-      const wakeResult = await this.wakeParentWorkspaceWithSyntheticMessage({
-        parentWorkspaceId,
-        parentEntry,
-        content: reportContent,
-        jobTaskIds: [childWorkspaceId],
-        queueDedupeKey,
-        // Reports are agent messages too (#4737): a parent that holds agent messages until its
-        // turn ends gets this update at turn end instead of being cut at the next step.
-        resolveRecipientHold: true,
-        // Only the queue head's dispatch mode can cut the parent's stream. A child's earlier
-        // ancestor-bound peer message (turn-end by default) at the head would otherwise hold this
-        // report until the parent's turn ends — observed as 8–40 minute "delayed" updates.
-        promoteAheadOfHiddenTurnEnd: true,
-        admissionStale: superseded,
-      });
-      if (!wakeResult.success) {
-        throw new Error(`agent_report failed to wake the parent workspace: ${wakeResult.error}`);
-      }
-    });
-  }
-
   /**
-   * agentReportProgressQueueing for a turn whose end the parent does not see, or undefined for
-   * any other turn. A silent late turn's updates are all its parent ever hears of it
-   * (silentLateTurnNote), so the turn's end supersedes none of them: they keep their own key,
-   * which no settlement removes from the parent's queue. So that a child that keeps reporting
-   * cannot pile up parent turns, the newest replaces the one still queued: one waits per child at
-   * most. The same holds while the child's jobs hold its reply: the turn settles with that reply,
-   * not with the end of the turn that sent the update (HELD_REPORT_TURN_NOTE). Such an update
-   * still dies with its turn when that turn does not complete (heldTurnUpdateSuperseded).
-   */
-  private unseenTurnReportQueueing(
-    parentWorkspaceId: string,
-    childWorkspaceId: string,
-    toolCallId: string,
-    handleId: string
-  ): { queueDedupeKey: string; superseded: () => boolean } | undefined {
-    const held = this.heldWorkspaceTurnCorrelation(childWorkspaceId)?.taskHandleId === handleId;
-    if (!held && !this.getWorkspaceTurnManager().isSilentLateWorkspaceTurn(handleId)) {
-      return undefined;
-    }
-    const childLatePrefix = `${AGENT_REPORT_LATE_DEDUPE_PREFIX}${childWorkspaceId}:`;
-    this.dropQueuedLateReports(parentWorkspaceId, childLatePrefix);
-    const stopEpoch = this.getWorkspaceStopEpoch(childWorkspaceId);
-    return {
-      queueDedupeKey: `${childLatePrefix}${toolCallId}`,
-      superseded: held
-        ? () => this.heldTurnUpdateSuperseded(childWorkspaceId, handleId, stopEpoch)
-        : () => findWorkspaceEntry(this.config.loadConfigOrDefault(), childWorkspaceId) == null,
-    };
-  }
-
-  /**
-   * Whether an update the child sent while its jobs held its reply in delegated turn `handleId`
-   * is stale (agentReportProgressQueueing). The turn's completion leaves it owed to the parent.
-   * A Stop of the child since `stopEpoch`, an interrupted or failed end of the turn, or a newer
-   * turn of the child revokes it, so model-written text never starts a parent turn after the
-   * user stopped the child (Codex security review). The Stop counts on its own: a Stop of Xum's
-   * turn in the hold sends the held reply, so the turn reads as completed. It reads the execution
-   * mirror, which every settlement writes before it clears the parent's queue, synchronously: it
-   * runs in the parent's admission gates.
-   */
-  private heldTurnUpdateSuperseded(
-    childWorkspaceId: string,
-    handleId: string,
-    stopEpoch: number
-  ): boolean {
-    const child = findWorkspaceEntry(
-      this.config.loadConfigOrDefault(),
-      childWorkspaceId
-    )?.workspace;
-    return (
-      child?.taskExecutionId !== handleId ||
-      child.taskExecutionStatus === "interrupted" ||
-      child.taskExecutionStatus === "error" ||
-      this.getWorkspaceStopEpoch(childWorkspaceId) !== stopEpoch
-    );
-  }
-
-  /** Removes a child's late updates still in its parent's queue: a newer one replaces them. */
-  private dropQueuedLateReports(parentWorkspaceId: string, childLatePrefix: string): void {
-    const removal = this.workspaceService.removeQueuedMessagesByDedupeKeyPrefix(
-      parentWorkspaceId,
-      childLatePrefix,
-      { cancelReason: AGENT_REPORT_LATE_REPLACED_REASON, skipCancelCallbacks: true }
-    );
-    if (!removal.success) {
-      log.warn("Failed to replace a queued late sub-agent update", {
-        parentWorkspaceId,
-        prefix: childLatePrefix,
-        error: removal.error,
-      });
-    }
-  }
-
-  /**
-   * How an agent_report update waits in its parent's queue: its dedupe key, and the probe that
-   * refuses it once the child's run is over. The probe makes synchronous reads only: admission
-   * probes run inside the session's turn gates.
-   */
-  private agentReportProgressQueueing(
-    parentWorkspaceId: string,
-    childWorkspaceId: string,
-    toolCallId: string,
-    activeExecution: WorkspaceTurnTaskHandleRecord | null
-  ): { queueDedupeKey: string; superseded: () => boolean } {
-    const unseenTurn =
-      activeExecution != null
-        ? this.unseenTurnReportQueueing(
-            parentWorkspaceId,
-            childWorkspaceId,
-            toolCallId,
-            activeExecution.handleId
-          )
-        : undefined;
-    if (unseenTurn != null) return unseenTurn;
-    // The key is scoped to the active continuation execution (when any) so that execution's
-    // terminal settlement drops exactly the updates it superseded.
-    const dedupePrefix = agentReportProgressDedupePrefix(
-      childWorkspaceId,
-      activeExecution?.handleId
-    );
-    // Superseded once this run is over: the settlement paths persist the child's status mirror
-    // (`reported`/`interrupted`, or a terminal execution status for a continuation) BEFORE they
-    // remove queued updates, so an entry already dequeued into the parent's asynchronous
-    // PREPARING phase — invisible to that removal — is refused at admission instead of starting
-    // a stale "in progress" turn after the terminal outcome. As with peer sends, a probe-carrying
-    // send never resurrects an interrupted parent.
-    const superseded = (): boolean => {
-      const fresh = findWorkspaceEntry(this.config.loadConfigOrDefault(), childWorkspaceId);
-      if (fresh == null) {
-        return true;
-      }
-      if (activeExecution != null) {
-        // A successor generation claims the mirror only once this execution stopped being the
-        // live registration, and clearing it is part of this execution's own teardown — either
-        // way the update belongs to a finished generation.
-        return (
-          fresh.workspace.taskExecutionId !== activeExecution.handleId ||
-          !isActiveWorkspaceTurnTaskStatus(fresh.workspace.taskExecutionStatus)
-        );
-      }
-      return (
-        hasCompletedAgentReport(fresh.workspace) || fresh.workspace.taskStatus === "interrupted"
-      );
-    };
-    return { queueDedupeKey: `${dedupePrefix}${toolCallId}`, superseded };
-  }
-
-  /**
-   * Wake a parent workspace with a synthetic child-originated message. Shared by
-   * agent_report progress updates and RLM family messaging (task_message_parent).
+   * Wake a parent workspace with a synthetic child-originated message. Shared by RLM family
+   * messaging (task_message_parent) and the busy-owner sub-agent attention wake.
    * The message travels through the parent's normal send/queue mechanics, so it is
    * durably logged like any user turn, coalesces behind a busy parent stream, and
    * carries workspace-turn continuation metadata when the parent itself runs as a
@@ -16985,7 +16699,7 @@ export class TaskService implements AgentTaskIntegration {
     content: string;
     /** The sub-agent tasks whose work the wake continues (see ParentAutoResumeHint.jobTaskIds). */
     jobTaskIds: readonly string[];
-    /** Coalesces repeated wakes for the same source (e.g. one agent_report tool call). */
+    /** Coalesces repeated wakes for the same source (e.g. one busy-owner attention wake). */
     queueDedupeKey?: string;
     /** Queue ahead of hidden turn-end predecessors (see SendMessageInternalOptions). */
     promoteAheadOfHiddenTurnEnd?: boolean;
@@ -17037,9 +16751,8 @@ export class TaskService implements AgentTaskIntegration {
       );
     // When the parent itself runs as a delegated workspace turn, this wake continues that turn,
     // so a canceled/failed send normally settles the turn as failed. A wake whose source has been
-    // superseded (params.admissionStale, e.g. a sub-agent progress report outrun by the child's
-    // terminal outcome) is the exception: the parent's live turn is intact and the terminal
-    // delivery is its next wake, so refusing or dropping the stale wake must not interrupt it.
+    // superseded (params.admissionStale) is the exception: the parent's live turn is intact, so
+    // refusing or dropping the stale wake must not interrupt it.
     const settleContinuationFailure = async (
       status: "interrupted" | "error",
       message: string
@@ -17138,8 +16851,8 @@ export class TaskService implements AgentTaskIntegration {
    * Appends a clearly-labeled child message into the PARENT workspace's queue using
    * the same synthetic send/queue mechanics task_send_message uses toward children.
    * Loop safety: the message coalesces in the parent's existing queue and creates no
-   * automatic reply obligation or delivery receipt — agent_report remains the
-   * terminal/progress reporting channel.
+   * automatic reply obligation or delivery receipt — the child's final report remains the
+   * reporting channel.
    */
   async sendMessageToParentFromAgentTask(
     childWorkspaceId: string,
@@ -24925,26 +24638,6 @@ export class TaskService implements AgentTaskIntegration {
     }
     this.clearTaskRecovery(childWorkspaceId);
     await this.settleChildGoalPause(childWorkspaceId);
-    // Drop queued incremental updates synchronously with the terminal commit: while they sit at
-    // the parent's queue head as tool-end entries, the parent's stream stops at its next step
-    // boundary for them, and a dispatch refused as superseded cannot restore that cut turn.
-    // skipCancelCallbacks: a parent running as a delegated workspace turn queues each report with
-    // continuation-failure callbacks; superseding the report must not interrupt that live turn.
-    const progressParentWorkspaceId = latestEntryBeforeReport?.workspace.parentWorkspaceId;
-    if (progressParentWorkspaceId) {
-      const queuedProgressRemoval = this.workspaceService.removeQueuedMessagesByDedupeKeyPrefix(
-        progressParentWorkspaceId,
-        agentReportProgressDedupePrefix(childWorkspaceId),
-        { cancelReason: AGENT_REPORT_PROGRESS_SUPERSEDED_REASON, skipCancelCallbacks: true }
-      );
-      if (!queuedProgressRemoval.success) {
-        log.warn("Failed to remove queued incremental sub-agent reports", {
-          parentWorkspaceId: progressParentWorkspaceId,
-          childWorkspaceId,
-          error: queuedProgressRemoval.error,
-        });
-      }
-    }
     eventSpine.emit("task.reported", { workspaceId: childWorkspaceId, taskId: childWorkspaceId });
 
     await this.emitWorkspaceMetadata(childWorkspaceId);

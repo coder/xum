@@ -37,10 +37,6 @@ import {
   parseSubagentReportEnvelope,
 } from "@/common/utils/subagentReportEnvelope";
 import { WORKSPACE_TURN_TASK_TAGS } from "@/constants/workspaceTags";
-import {
-  AGENT_REPORT_PROGRESS_SUPERSEDED_REASON,
-  agentReportProgressDedupePrefix,
-} from "@/constants/agentMessaging";
 import { log } from "@/node/services/log";
 // Outside the agent loop: WorkspaceTurnManager passes the host's runtimes (nodeRuntimeFactory) to agent and skill reads.
 import { nodeRuntimeFactory } from "@/node/services/runtimeFactory/nodeRuntimeFactory";
@@ -448,8 +444,8 @@ export interface WorkspaceTurnCreateArgs {
   lateAfter?: string;
   /**
    * Internal-only, with lateAfter: the parent runs bash-only, so the late turn's end (its final
-   * text, failure or interruption) reaches the parent as nothing at all. Only the turn's
-   * agent_report calls reach it, and the child's prompt says so.
+   * text, failure or interruption) reaches the parent as nothing at all. Only the messages the
+   * child sends its creator with task_send_message reach it, and the child's prompt says so.
    */
   silentLate?: true;
 }
@@ -2718,20 +2714,10 @@ export class WorkspaceTurnManager {
     };
   }
 
-  /** The turn's lateAfter (WorkspaceTurnCreateArgs.lateAfter), or undefined when it is not late. */
-  getWorkspaceTurnLateAfter(handleId: string): string | undefined {
-    return this.lateAfterByHandleId.get(handleId);
-  }
-
   /** The owner's own message joined the turn, which now answers it: the turn is not late. */
   clearWorkspaceTurnLateAfter(handleId: string): void {
     this.lateAfterByHandleId.delete(handleId);
     this.silentLateHandleIds.delete(handleId);
-  }
-
-  /** Whether the parent hears of this late turn only through its agent_report calls. */
-  isSilentLateWorkspaceTurn(handleId: string): boolean {
-    return this.silentLateHandleIds.has(handleId);
   }
 
   private rememberLateAfter(
@@ -3146,7 +3132,8 @@ export class WorkspaceTurnManager {
   /**
    * Whether a terminal turn's result is owed to the child's direct parent: every settlement path
    * (normal settlement and history repair) asks this. A silent late turn owes nothing: its parent
-   * hears of it only through the child's agent_report (WorkspaceTurnCreateArgs.silentLate).
+   * hears of it only through the messages the child sends it with task_send_message
+   * (WorkspaceTurnCreateArgs.silentLate).
    */
   private owesDirectParentDelivery(record: WorkspaceTurnTaskHandleRecord): boolean {
     return (
@@ -3328,7 +3315,8 @@ export class WorkspaceTurnManager {
         // self-heal resettle to completed is non-suppressed and re-arms the corrected wake.
         const policy = resolveBackgroundWorkAttentionPolicy(current.attentionPolicy);
         // A silent late turn settles quietly too: its end tells its owner (the child's parent)
-        // nothing, neither a wake nor a report row. Only its agent_report calls reached the parent.
+        // nothing, neither a wake nor a report row. Only the messages the child sent its creator
+        // with task_send_message reached the parent.
         const suppressedQuietSettlement =
           workspaceTurnTerminalAttentionSuppressed(params.next) ||
           this.silentLateHandleIds.has(params.record.handleId);
@@ -3398,26 +3386,6 @@ export class WorkspaceTurnManager {
           active.ownerWorkspaceId === params.record.ownerWorkspaceId
         ) {
           this.activeWorkspaceTurnHandleByWorkspaceId.delete(params.record.workspaceId);
-        }
-        // Incremental agent_report updates from this execution were queued behind the owner's
-        // busy turn (reportAgentProgress routes them to the continuation owner). This terminal
-        // outcome supersedes them; left queued, each would later dispatch as a stale "in
-        // progress" turn. Drop them before waiters resolve so an owner whose task_await just
-        // returned cannot be cut at its next step boundary by an update it already outran.
-        // skipCancelCallbacks: when the owner itself runs as a delegated turn, each queued report
-        // carries continuation callbacks that would settle that live turn as interrupted.
-        const queuedProgressRemoval = this.workspaceService.removeQueuedMessagesByDedupeKeyPrefix(
-          params.record.ownerWorkspaceId,
-          agentReportProgressDedupePrefix(params.record.workspaceId, params.record.handleId),
-          { cancelReason: AGENT_REPORT_PROGRESS_SUPERSEDED_REASON, skipCancelCallbacks: true }
-        );
-        if (!queuedProgressRemoval.success) {
-          log.warn("Failed to remove queued incremental sub-agent reports at settlement", {
-            ownerWorkspaceId: params.record.ownerWorkspaceId,
-            childWorkspaceId: params.record.workspaceId,
-            handleId: params.record.handleId,
-            error: queuedProgressRemoval.error,
-          });
         }
         await params.releaseRecoveryLock?.();
         const foregroundWaiterWorkspaceIds = this.settleWorkspaceTurnWaiters(

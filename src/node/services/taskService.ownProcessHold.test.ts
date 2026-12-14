@@ -120,14 +120,8 @@ async function setUp(
   // Another turn of the child runs or waits to start (a peer's message), and one queued
   // continues the delegated turn (the parent's guidance).
   const runtime = { busy: false, continuing: false };
-  // The dedupe-key prefixes whose queued messages Xum removed from a workspace's queue.
-  const removedQueuePrefixes: string[] = [];
   const { workspaceService } = createWorkspaceServiceMocks({
     sendMessage,
-    removeQueuedMessagesByDedupeKeyPrefix: mock((_workspaceId: string, prefix: string) => {
-      removedQueuePrefixes.push(prefix);
-      return Ok(0);
-    }),
     hasPendingQueuedOrPreparingTurn: mock((workspaceId: string) =>
       workspaceId === CHILD ? runtime.busy : false
     ),
@@ -154,7 +148,6 @@ async function setUp(
   return {
     config,
     historyService,
-    removedQueuePrefixes,
     running,
     runtime,
     sendMessage,
@@ -587,9 +580,6 @@ describe("TaskService: a sub-agent's own background processes hold its report", 
           "tool-end"
         );
         expect(guided.success).toBe(true);
-        await ctx.taskService.reportAgentProgress(CHILD, "call-news", {
-          reportMarkdown: "Working on PINEAPPLE.",
-        });
 
         await streamError(ctx.taskService, {
           type: "error",
@@ -601,11 +591,6 @@ describe("TaskService: a sub-agent's own background processes hold its report", 
         await ctx.settle();
         expect(await turn.status()).toBe("error");
         expect(await reportsInParent(ctx.historyService)).toEqual(["READY"]);
-        // An update sent during the failed turn dies with it.
-        const update = ctx.sendMessage.mock.calls.find(
-          ([workspaceId, content]) => workspaceId === PARENT && content.includes("PINEAPPLE.")
-        );
-        expect(update?.[3]?.admissionStale?.()).toBe(true);
       });
 
       test("a wake turn that fails still sends the held answer", async () => {
@@ -697,81 +682,14 @@ describe("TaskService: a sub-agent's own background processes hold its report", 
         expect(ctx.nudges()[1][1]).toContain(`2 of ${BASH_ONLY_REPORT_HOLD_NUDGES}`);
       });
 
-      // The parent may be busy (in a blocking send), so the update waits in its queue while the
-      // held answer settles the turn; that settlement must leave it there.
-      test("an update the child sends after its held answer outlives the answer's settlement", async () => {
+      // Unlike a Stop of Xum's nudge, which sends the held reply, a Stop of the child's own turn
+      // ends the delegated turn.
+      test("a Stop of the child while its reply is held interrupts the delegated turn", async () => {
         const ctx = await setUp();
         await endChildTurn(ctx.taskService, "child-final", "READY");
         const turn = await reactivateByParent(ctx);
         ctx.running.push(job(Date.now(), "Sleep for 45 seconds"));
         await turn.end("child-answer", "PINEAPPLE");
-
-        ctx.running.length = 0;
-        await ctx.taskService.reportAgentProgress(CHILD, "call-news", {
-          reportMarkdown: "The sleep finished: SLEPT.",
-        });
-        // What Xum removed from the parent's queue before the update was queued is not at stake.
-        ctx.removedQueuePrefixes.length = 0;
-        await turn.end("child-after-wake", "SLEPT");
-        expect(await turn.status()).toBe("completed");
-        const update = ctx.sendMessage.mock.calls.find(
-          ([workspaceId, content]) => workspaceId === PARENT && content.includes("SLEPT.")
-        );
-        const key = update?.[3]?.queueDedupeKey;
-        assert(key != null, "the update must wait under a dedupe key");
-        expect(ctx.removedQueuePrefixes.filter((prefix) => key.startsWith(prefix))).toEqual([]);
-        expect(update?.[3]?.admissionStale?.()).toBe(false);
-
-        // The parent's next message starts a newer turn, which the update no longer belongs to.
-        const next = await reactivateByParent(ctx);
-        expect(next.muxMetadata.taskHandleId).not.toBe(turn.muxMetadata.taskHandleId);
-        expect(update?.[3]?.admissionStale?.()).toBe(true);
-      });
-
-      // Codex security review on #8622: a Stop of Xum's nudge sends the held reply, so the turn
-      // completes, yet the Stop still revokes what the child sent during the nudge.
-      test("a Stop during Xum's nudge revokes an update the child sent in it", async () => {
-        const ctx = await setUp();
-        await endChildTurn(ctx.taskService, "child-final", "READY");
-        const turn = await reactivateByParent(ctx);
-        ctx.running.push(job(Date.now(), "Check API reference"));
-        await turn.end("child-answer", HELD_REPLY);
-        await advance(BASH_ONLY_REPORT_HOLD_MS, ctx.settle);
-        expect(ctx.nudges()).toHaveLength(1);
-        await ctx.taskService.reportAgentProgress(CHILD, "call-news", {
-          reportMarkdown: "The API check is halfway.",
-        });
-        const update = ctx.sendMessage.mock.calls.find(
-          ([workspaceId, content]) => workspaceId === PARENT && content.includes("halfway.")
-        );
-        expect(update?.[3]?.admissionStale?.()).toBe(false);
-
-        await streamAbort(ctx.taskService, {
-          type: "stream-abort",
-          workspaceId: CHILD,
-          messageId: "child-nudged",
-          abortReason: "user",
-          metadata: {},
-        });
-        await ctx.settle();
-        expect(await turn.status()).toBe("completed");
-        expect(update?.[3]?.admissionStale?.()).toBe(true);
-      });
-
-      // Codex security review on #8622: the update outlives the turn's completion, not a Stop.
-      test("a Stop of the child revokes an update it sent while its reply was held", async () => {
-        const ctx = await setUp();
-        await endChildTurn(ctx.taskService, "child-final", "READY");
-        const turn = await reactivateByParent(ctx);
-        ctx.running.push(job(Date.now(), "Sleep for 45 seconds"));
-        await turn.end("child-answer", "PINEAPPLE");
-        await ctx.taskService.reportAgentProgress(CHILD, "call-news", {
-          reportMarkdown: "The sleep finished: SLEPT.",
-        });
-        const update = ctx.sendMessage.mock.calls.find(
-          ([workspaceId, content]) => workspaceId === PARENT && content.includes("SLEPT.")
-        );
-        expect(update?.[3]?.admissionStale?.()).toBe(false);
 
         await streamAbort(ctx.taskService, {
           type: "stream-abort",
@@ -782,7 +700,6 @@ describe("TaskService: a sub-agent's own background processes hold its report", 
         });
         await ctx.settle();
         expect(await turn.status()).toBe("interrupted");
-        expect(update?.[3]?.admissionStale?.()).toBe(true);
       });
 
       test("its nudges continue the delegated turn, and the cap after the last settles it with the held reply", async () => {
@@ -880,20 +797,12 @@ describe("TaskService: a sub-agent's own background processes hold its report", 
         expect(ctx.taskService.heldWorkspaceTurnCorrelation(CHILD)?.taskHandleId).toBe(
           turn.muxMetadata.taskHandleId
         );
-        await ctx.taskService.reportAgentProgress(CHILD, "call-news", {
-          reportMarkdown: "The API check is halfway.",
-        });
 
         await endChildTurn(ctx.taskService, "child-for-user", "Sure, I will look at the logs.");
         expect(await turn.status()).toBe("interrupted");
         expect(ctx.taskService.heldWorkspaceTurnCorrelation(CHILD)).toBeUndefined();
         await advance(BASH_ONLY_REPORT_HOLD_MS, ctx.settle);
         expect(ctx.nudges()).toHaveLength(0);
-        // The update the held turn sent dies with it.
-        const update = ctx.sendMessage.mock.calls.find(
-          ([workspaceId, content]) => workspaceId === PARENT && content.includes("halfway.")
-        );
-        expect(update?.[3]?.admissionStale?.()).toBe(true);
       });
 
       // Another delegated turn that takes the child over (registered in its place) leaves the
