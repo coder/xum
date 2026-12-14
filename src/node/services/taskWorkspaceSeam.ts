@@ -655,6 +655,12 @@ export interface TurnAdmissionHost {
    */
   getActiveTurnGeneration(workspaceId: string): symbol | undefined;
   /**
+   * The workspace's context-mutation epoch: it advances on every reset, clear, destructive
+   * replace or rollover, so text built from history before an advance names a context the
+   * conversation no longer has.
+   */
+  getContextMutationEpoch(workspaceId: string): number;
+  /**
    * Fires when an admitted turn generation ends for good (finished, preempted, or failed before
    * any stream), emitted by the owning session's coordinator transition — the authoritative
    * settlement of that turn, never inferred from an idle probe.

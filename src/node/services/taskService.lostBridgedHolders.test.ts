@@ -144,12 +144,17 @@ async function restartOver(
      * as busy, and any other is queued behind that turn. `onIdleWait` runs as that turn ends.
      */
     busyUntilIdle?: string;
-    onIdleWait?: (historyService: HistoryService) => Promise<void>;
+    onIdleWait?: (
+      historyService: HistoryService,
+      resetContext: (workspaceId: string, historyService: HistoryService) => Promise<void>
+    ) => Promise<void>;
     /**
      * The user's turn in this workspace starts and settles while the first notice to it is on
      * its way, after its restrictions were read, and it disables this policy.
      */
     turnDuringFirstNotice?: { to: string; toolPolicy: ToolPolicy };
+    /** The user resets this workspace's context while the first notice to it is on its way. */
+    resetDuringFirstNoticeTo?: string;
   } = {}
 ) {
   const config = await createTestConfig(rootDir);
@@ -191,6 +196,19 @@ async function restartOver(
     );
     for (const listener of settledListeners) listener(turn.to, Symbol("manual turn"));
   };
+  let contextEpoch = 0;
+  let resetDuringFirstNoticeTo = options.resetDuringFirstNoticeTo;
+  // WorkspaceService's context reset: a durable boundary row, then the epoch advances.
+  const resetContext = async (workspaceId: string, historyService: HistoryService) => {
+    await historyService.appendToHistory(
+      workspaceId,
+      createMuxMessage(createContextResetBoundaryMessageId(), "assistant", "", {
+        timestamp: 4_000,
+        contextBoundaryKind: CONTEXT_BOUNDARY_KINDS.RESET,
+      })
+    );
+    contextEpoch++;
+  };
   const sendMessage = mock(async (...args: SendArgs): Promise<Result<void, SendMessageError>> => {
     if (options.watchPromptOf != null) {
       const prompt = findWorkspaceInConfig(config, options.watchPromptOf)?.taskPrompt;
@@ -201,6 +219,14 @@ async function restartOver(
       turnDuringFirstNotice = undefined;
       await turnDuringNotice(turn);
       // The session's admission gates refuse a send whose probe went stale.
+      if (args[3]?.admissionStale?.() === true) {
+        return Err({ type: "unknown", raw: "The send's admission went stale." });
+      }
+    }
+    if (resetDuringFirstNoticeTo != null && args[0] === resetDuringFirstNoticeTo) {
+      resetDuringFirstNoticeTo = undefined;
+      assert(late.historyService != null);
+      await resetContext(args[0], late.historyService);
       if (args[3]?.admissionStale?.() === true) {
         return Err({ type: "unknown", raw: "The send's admission went stale." });
       }
@@ -233,11 +259,12 @@ async function restartOver(
     sendMessage,
     waitForIdleAndNoQueuedMessages,
     onWorkspaceTurnSettled,
+    getContextMutationEpoch: mock(() => contextEpoch),
   });
   const { historyService, taskService } = createTaskServiceHarness(config, { workspaceService });
   late.historyService = historyService;
   const onIdleWait = options.onIdleWait;
-  if (onIdleWait != null) idle.wait = () => onIdleWait(historyService);
+  if (onIdleWait != null) idle.wait = () => onIdleWait(historyService, resetContext);
   const reportNow = async (taskId: string) => {
     await Bun.sleep(5);
     const reportedAt = new Date().toISOString();
@@ -599,6 +626,32 @@ describe("the next start after a restart cut a bash-only child's holder", () => 
     expect(notice).not.toContain(OUT);
     expect(notice).not.toContain("compare a > b");
   });
+
+  // A reset drops the rows before it from every later request; a notice built before it would
+  // bring back the command (and its file) that only those rows hold.
+  test.each(["while the busy parent's turn runs", "while the notice is on its way"] as const)(
+    "a context reset %s leaves the holding command out of the notice",
+    async (when) => {
+      const { taskService, sendsTo, callOf } = await restartOver(
+        [child(CHILD, PARENT, { taskStatus: "interrupted" })],
+        [{ holder: PARENT, taskId: CHILD }],
+        when === "while the notice is on its way"
+          ? { resetDuringFirstNoticeTo: PARENT }
+          : {
+              busyUntilIdle: PARENT,
+              onIdleWait: (history, resetContext) => resetContext(PARENT, history),
+            }
+      );
+
+      await taskService.recoverInterruptedTasks();
+      await flushTerminalAttentionDrains(taskService);
+
+      const delivered = sendsTo(PARENT).at(-1)?.[1] ?? "";
+      expect(delivered).toContain(`--task_id ${CHILD} --wait`);
+      expect(delivered).not.toContain(OUT);
+      expect((await callOf(PARENT))?.result?.ok).toBe(false);
+    }
+  );
 
   // A woken parent re-attaches its child at once, and that send takes the child's kept prompt
   // as it is then: the child's own notice must already be in it.

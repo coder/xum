@@ -471,7 +471,12 @@ function bashCommandOf(message: MuxMessage, toolCallId: string): string | null {
 interface LostHolderNotice {
   readonly workspaceId: string;
   readonly lost: readonly LostHolder[];
-  readonly children: readonly LostHolderChild[];
+  readonly children: readonly CutChild[];
+}
+
+/** A child a notice names, and the cut call whose command the notice shows for it. */
+interface CutChild extends Omit<LostHolderChild, "command"> {
+  readonly holderCall: BridgeCallRecord;
 }
 
 /** A parent wake's send flags that make it yield to the parent's own input. */
@@ -7408,22 +7413,36 @@ export class TaskService implements AgentTaskIntegration {
   private async stopLostHolderChildren(
     workspaceId: string,
     lost: readonly LostHolder[]
-  ): Promise<LostHolderChild[]> {
+  ): Promise<CutChild[]> {
     const latestCall = new Map<string, LostHolder>();
     for (const call of lost) {
       for (const taskId of call.taskIds) latestCall.set(taskId, call);
     }
-    const commands = new Map<string, LostHolderChild["command"]>();
-    const children: LostHolderChild[] = [];
+    const children: CutChild[] = [];
     for (const [taskId, { record, workTs }] of latestCall) {
       const child = await this.stopLostHolderChild(workspaceId, taskId, workTs);
-      if (child == null) continue;
-      if (!commands.has(record.callId)) {
-        commands.set(record.callId, await this.bridgedCallCommand(workspaceId, record));
-      }
-      children.push({ ...child, command: commands.get(record.callId) ?? null });
+      if (child != null) children.push({ ...child, holderCall: record });
     }
     return children;
+  }
+
+  /**
+   * The notice's text from the workspace's history as it is now: each try reads the commands
+   * again, so a reset since the last try leaves its discarded rows out.
+   */
+  private async lostHoldersNoticeNow(
+    workspaceId: string,
+    children: readonly CutChild[]
+  ): Promise<string> {
+    const commands = new Map<string, LostHolderChild["command"]>();
+    const named: LostHolderChild[] = [];
+    for (const { holderCall, ...child } of children) {
+      if (!commands.has(holderCall.callId)) {
+        commands.set(holderCall.callId, await this.bridgedCallCommand(workspaceId, holderCall));
+      }
+      named.push({ ...child, command: commands.get(holderCall.callId) ?? null });
+    }
+    return lostHoldersNotice(named);
   }
 
   /** Stops a held child that still runs; returns it when it still owed its call an answer. */
@@ -7512,8 +7531,8 @@ export class TaskService implements AgentTaskIntegration {
     itselfCut: boolean
   ): Promise<LostHolderNoticeOutcome> {
     if (children.length === 0) return "sent";
-    const notice = lostHoldersNotice(children);
-    if (!itselfCut) return await this.sendLostHolderNotice(workspaceId, notice);
+    if (!itselfCut) return await this.sendLostHolderNotice(workspaceId, children);
+    const notice = await this.lostHoldersNoticeNow(workspaceId, children);
     await this.editWorkspaceEntry(
       workspaceId,
       (workspace) => {
@@ -7533,12 +7552,11 @@ export class TaskService implements AgentTaskIntegration {
    * to the next start.
    */
   private tellLostHoldersOnceIdle(lostNotice: LostHolderNotice): void {
-    const { workspaceId } = lostNotice;
-    const notice = lostHoldersNotice(lostNotice.children);
+    const { workspaceId, children } = lostNotice;
     const deliver = async (): Promise<void> => {
       for (let attempt = 0; attempt < LOST_HOLDER_NOTICE_IDLE_ATTEMPTS; attempt++) {
         await this.workspaceService.waitForIdleAndNoQueuedMessages(workspaceId);
-        const told = await this.sendLostHolderNotice(workspaceId, notice);
+        const told = await this.sendLostHolderNotice(workspaceId, children);
         if (told === "sent") return await this.endLostHolderCalls(lostNotice);
         if (told === "failed") return;
       }
@@ -7556,35 +7574,38 @@ export class TaskService implements AgentTaskIntegration {
 
   /**
    * Sends the notice idle-only: a notice queued behind a manual turn would run after it with the
-   * restrictions read before it. "busy" when the workspace had a turn, a queued message or a
-   * send in preflight, or when a turn settled after the restrictions were read: that turn may
-   * have changed them, so the send is stale and the notice tries again once idle.
+   * restrictions read before it. Its text and restrictions are read from history right before
+   * the send, and bound to it: a turn that settles, or a reset, clear or rollover that lands,
+   * after that read makes the send stale. "busy" then, or when the workspace had a turn, a
+   * queued message or a send in preflight: the notice tries again once idle.
    */
   private async sendLostHolderNotice(
     workspaceId: string,
-    notice: string
+    children: readonly CutChild[]
   ): Promise<LostHolderNoticeOutcome> {
     const parentEntry = findWorkspaceEntry(this.config.loadConfigOrDefault(), workspaceId);
     if (parentEntry == null) return "sent";
+    const epoch = this.workspaceService.getContextMutationEpoch(workspaceId);
     let turnSettled = false;
     const unsubscribe = this.workspaceService.onWorkspaceTurnSettled((settledWorkspaceId) => {
       if (settledWorkspaceId === workspaceId) turnSettled = true;
     });
+    const stale = () =>
+      turnSettled || this.workspaceService.getContextMutationEpoch(workspaceId) !== epoch;
     // Security: the notice starts a fresh turn, which keeps the conversation's caller
-    // restrictions as every terminal wake does, and they are bound to the turns seen so far:
-    // the session's admission gates refuse the send once another turn settled. Unreadable
-    // history throws: no wake (fail closed), so the calls stay open and the next start tries
-    // again.
-    const sent = await this.resolveTerminalWakeCallerSendRestrictions(workspaceId)
-      .then((sendRestrictions) =>
+    // restrictions as every terminal wake does; the session's admission gates refuse it once
+    // the probe goes stale. Unreadable history throws: no wake (fail closed), so the calls stay
+    // open and the next start tries again.
+    const sent = await this.lostHoldersNoticeNow(workspaceId, children)
+      .then(async (notice) =>
         this.wakeParentWorkspaceWithSyntheticMessage({
           parentWorkspaceId: workspaceId,
           parentEntry,
           content: notice,
           jobTaskIds: [],
-          sendRestrictions,
+          sendRestrictions: await this.resolveTerminalWakeCallerSendRestrictions(workspaceId),
           requireIdle: true,
-          admissionStale: () => turnSettled,
+          admissionStale: stale,
           // A refused notice must not fail the workspace's own delegated turn.
           settleContinuationOnSendRefusal: false,
         })
@@ -7592,9 +7613,7 @@ export class TaskService implements AgentTaskIntegration {
       .catch((error: unknown) => Err(getErrorMessage(error)))
       .finally(unsubscribe);
     if (sent.success) return "sent";
-    if (turnSettled || this.lostHolderNoticeMetBusyWorkspace(workspaceId, sent.error)) {
-      return "busy";
-    }
+    if (stale() || this.lostHolderNoticeMetBusyWorkspace(workspaceId, sent.error)) return "busy";
     log.warn("[startup] could not tell a workspace its sub-agents lost their holder", {
       workspaceId,
       error: sent.error,
