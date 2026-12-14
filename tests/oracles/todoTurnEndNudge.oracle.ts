@@ -573,6 +573,7 @@ const STATES = [
   "a bridged write in an interrupted bash call",
   "a nested write in a failed code_execution",
   "a nested write in an interrupted code_execution",
+  "a completed item with a blank waitingOn",
 ] as const;
 type NudgeState = (typeof STATES)[number];
 
@@ -655,6 +656,17 @@ function reached(plan: NudgePlan): (NudgeState | TextState)[] {
   if (open.some((item) => !item.waitingOn.recorded && "written" in item.waitingOn.value))
     states.push("a blank or non-string waitingOn");
   if (items.length > 0 && open.length === 0) states.push("only completed items");
+  // A completed item that would give no reason if it were open: its waitingOn is a blank string.
+  if (
+    items.some(
+      (item) =>
+        !isOpen(item) &&
+        !givesWaitReason(item) &&
+        "written" in item.waitingOn.value &&
+        typeof item.waitingOn.value.written === "string"
+    )
+  )
+    states.push("a completed item with a blank waitingOn");
   if (plan.file === "list" && plan.entries.some((entry) => entry.kind === "malformed"))
     states.push("a malformed entry");
   if (plan.file !== "list") states.push("no saved list");
@@ -1007,6 +1019,18 @@ const CONSTRUCTED: readonly Construction[] = [
       }),
     },
   ]),
+  {
+    // The list read keeps a string waitingOn beside the status; a completed item stays closed.
+    name: "a completed item with a blank waitingOn",
+    enters: ["a direct write", "a completed item with a blank waitingOn"],
+    build: (base) => ({
+      ...base,
+      bashOnly: false,
+      calls: first([call("todo_write", "succeeded")], base.calls, MAX_CALLS),
+      file: LIST,
+      entries: first([item("completed", plain(1), BLANK)], explained(base), MAX_ENTRIES),
+    }),
+  },
 ];
 
 /**
