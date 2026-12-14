@@ -114,6 +114,7 @@ import {
 } from "@/node/services/turnEngine/StepApply";
 import { TurnResources } from "@/node/services/turnEngine/TurnResources";
 import { TurnEngine, type TurnExecutionOptions } from "@/node/services/turnEngine/TurnEngine";
+import { raceWithAbortAndTimeout } from "@/node/utils/concurrency/withTimeout";
 export {
   createTurnCompletionController,
   type TurnExecutionOptions,
@@ -134,11 +135,24 @@ export interface StreamManagerOptions {
   hostClock?: HostClock;
 }
 
+/**
+ * Input that waits for a settled step (an owed bash-monitor wake) queues before the queued-input
+ * check reads the queue. An abort ends the wait: the code that aborted can hold what it needs.
+ */
+async function queueSettledStepInput(
+  request: Pick<StreamRequestConfig, "queueSettledStepInput">,
+  abortSignal: AbortSignal | undefined
+): Promise<void> {
+  const queued = request.queueSettledStepInput?.();
+  if (queued != null) await raceWithAbortAndTimeout(queued, { signal: abortSignal });
+}
+
 /** The request fields the stop conditions read, and the stop cause they record. */
 type StopWhenRequest = Pick<
   StreamRequestConfig,
   | "hasQueuedMessages"
   | "getQueuedInputStopCause"
+  | "queueSettledStepInput"
   | "stopCause"
   | "toolPolicy"
   | "onStepSettled"
@@ -530,8 +544,8 @@ export class StreamManager {
       providerRequest: this.providerRequest,
       historyService: this.historyService,
       streamTextOverride: this.streamTextOverride,
-      createStopWhenCondition: (request, stepTracker) =>
-        this.createStopWhenCondition(request, stepTracker),
+      createStopWhenCondition: (request, stepTracker, abortSignal) =>
+        this.createStopWhenCondition(request, stepTracker, abortSignal),
     });
     this.turnEventEmitter = new TurnEventEmitter(this.turnEvents, {
       // Forward to the field at call time: whitebox tests replace tokenTracker after
@@ -944,7 +958,8 @@ export class StreamManager {
 
   private createStopWhenCondition(
     request: StopWhenRequest,
-    stepTracker?: StepMessageTracker
+    stepTracker?: StepMessageTracker,
+    abortSignal?: AbortSignal
   ): Array<ReturnType<typeof stepCountIs>> {
     const requiredPatterns = buildRequiredToolPatterns(request.toolPolicy);
 
@@ -957,7 +972,8 @@ export class StreamManager {
       // The SDK evaluates stop conditions only after every sibling tool result in the
       // model's current step settles. Do not move this to individual tool-call-end events:
       // that would abort the remaining calls the model emitted in the same batch.
-      (options) => this.stopAfterSettledStep(request, stepTracker, requiredPatterns, options),
+      (options) =>
+        this.stopAfterSettledStep(request, stepTracker, requiredPatterns, options, abortSignal),
       (options) => {
         if (!hasSuccessfulRequiredToolResult(options, requiredPatterns)) return false;
         request.stopCause ??= { kind: "required-tool" };
@@ -974,7 +990,8 @@ export class StreamManager {
     request: StopWhenRequest,
     stepTracker: StepMessageTracker | undefined,
     requiredPatterns: readonly RegExp[],
-    options: StopConditionOptions
+    options: StopConditionOptions,
+    abortSignal?: AbortSignal
   ): Promise<boolean> {
     const { steps } = options;
     const step = steps.at(-1);
@@ -985,6 +1002,7 @@ export class StreamManager {
         return true;
     }
     if (hasSuccessfulRequiredToolResult(options, requiredPatterns)) return false;
+    await queueSettledStepInput(request, abortSignal);
     const queuedInput = request.getQueuedInputStopCause?.();
     if (queuedInput != null) {
       request.stopCause ??= queuedInput;
