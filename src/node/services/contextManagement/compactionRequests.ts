@@ -85,9 +85,27 @@ export function buildAutoCompactionFollowUp(params: {
   return followUp;
 }
 
+/**
+ * Inputs that continue a still-open delegated workspace turn instead of superseding it: a
+ * bash-monitor wake, and trusted guidance sent before the target's delegated turn was
+ * resolvable ("task-guidance"). A queue cut by one carries the active stream's correlation,
+ * and its dispatch inherits the open turn (inheritOpenWorkspaceTurnMetadata).
+ */
+export function inheritsOpenWorkspaceTurn(muxMetadata: unknown): boolean {
+  if (typeof muxMetadata !== "object" || muxMetadata === null) return false;
+  const type = (muxMetadata as Record<string, unknown>).type;
+  return type === "bash-monitor-wake" || type === "task-guidance";
+}
+
+/** Refusal for "task-guidance" metadata on a send TaskService.sendTrustedGuidance did not make. */
+export const TASK_GUIDANCE_METADATA_RESERVED_MESSAGE =
+  "Task guidance metadata is reserved for messages from a parent or sibling agent.";
+
 export function inheritOpenWorkspaceTurnMetadata(
   messages: readonly MuxMessage[]
 ): Extract<MuxMessageMetadata, { type: "workspace-turn-task" }> | undefined {
+  // Set while walking past a guidance trigger's own pre-turn payload rows (see below).
+  let inGuidancePayload = false;
   for (let i = messages.length - 1; i >= 0; i--) {
     const message = messages[i];
     // Model-hidden records (plan-review snapshot/resolve/reopen, workflow display rows) are
@@ -95,6 +113,17 @@ export function inheritOpenWorkspaceTurnMetadata(
     if (isModelHiddenMessage(message)) continue;
     const muxMetadata = message.metadata?.muxMetadata;
     if (message.role === "assistant") {
+      // A sibling's guidance dispatches with its child-controlled payload as synthetic
+      // assistant rows persisted right before its trigger (TaskService.dispatchFamilyMessage,
+      // preTurnMessages). They belong to that trigger, so they are part of its continuation; a
+      // payload no guidance trigger directly follows is not.
+      if (
+        inGuidancePayload &&
+        muxMetadata?.type === "family-message" &&
+        message.metadata?.synthetic === true
+      ) {
+        continue;
+      }
       if (
         muxMetadata?.type === "workspace-turn-task" &&
         message.metadata?.partial !== true &&
@@ -116,7 +145,13 @@ export function inheritOpenWorkspaceTurnMetadata(
       return undefined;
     }
     if (message.role === "user") {
-      if (muxMetadata?.type === "bash-monitor-wake") {
+      // Guidance rows are synthetic (TaskService sends them as such, and generic sends cannot
+      // carry the type): a non-synthetic one is a forged row and supersedes like a prompt.
+      if (
+        inheritsOpenWorkspaceTurn(muxMetadata) &&
+        (muxMetadata?.type !== "task-guidance" || message.metadata?.synthetic === true)
+      ) {
+        inGuidancePayload = muxMetadata?.type === "task-guidance";
         continue;
       }
       return undefined;

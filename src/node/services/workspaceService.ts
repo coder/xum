@@ -89,6 +89,7 @@ import {
 } from "@/node/services/agentSession";
 import type { QueueCutCutter } from "@/node/services/messageQueue";
 import { cancelReasonBeforeAcceptance } from "@/node/services/messageQueue";
+import { TASK_GUIDANCE_METADATA_RESERVED_MESSAGE } from "@/node/services/contextManagement/compactionRequests";
 import type { HistoryService } from "@/node/services/historyService";
 import { findOneShotJobTurnSelection } from "@/node/services/oneShotJobTurnSelection";
 import type { AIService } from "@/node/services/aiService";
@@ -327,6 +328,7 @@ import {
 } from "@/common/utils/tools/toolDefinitions";
 import { UIModeSchema, type UIMode } from "@/common/types/mode";
 import {
+  carriesMuxMetadataType,
   createMuxMessage,
   getCompactionFollowUpContent,
   isContextBudgetWarningMessage,
@@ -16041,6 +16043,14 @@ export class WorkspaceService
     ) {
       return Err({ type: "unknown", raw: ARTIFACT_INTERACTION_METADATA_RESERVED_MESSAGE });
     }
+    // "task-guidance" continues a running delegated turn that another workspace owns; only
+    // TaskService.sendTrustedGuidance may send it (a forged one would join that turn's report).
+    if (
+      internal?.taskGuidance !== true &&
+      carriesMuxMetadataType(options.muxMetadata, "task-guidance")
+    ) {
+      return Err({ type: "unknown", raw: TASK_GUIDANCE_METADATA_RESERVED_MESSAGE });
+    }
     if (isNestedCompactionFollowUp(options.muxMetadata)) {
       return Err({ type: "unknown", raw: NESTED_COMPACTION_FOLLOW_UP_MESSAGE });
     }
@@ -18909,6 +18919,10 @@ export class WorkspaceService
     // pending follow-up that recovery dispatches. Refused before anything is cleared.
     if (carriesPlanReviewMetadata(summaryMessage.metadata?.muxMetadata)) {
       return Err(PLAN_REVIEW_METADATA_RESERVED_MESSAGE);
+    }
+    // Nor may it forge trusted guidance (see sendMessageWithIds), here or as a follow-up.
+    if (carriesMuxMetadataType(summaryMessage.metadata?.muxMetadata, "task-guidance")) {
+      return Err(TASK_GUIDANCE_METADATA_RESERVED_MESSAGE);
     }
     // A pending follow-up that is itself a compaction request is refused, as sendMessage refuses
     // it (isNestedCompactionFollowUp): the strip below covers one level only.

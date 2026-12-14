@@ -5,7 +5,12 @@ import { Ok } from "@/common/types/result";
 import type { StreamMessageOptions } from "@/node/services/aiService";
 
 import { inheritOpenWorkspaceTurnMetadata } from "./agentSession";
-import { createAgentSessionHarness, createStartedTurnHandle } from "./agentSession.testHarness";
+import {
+  createAgentSessionHarness,
+  createFailedTurnHandle,
+  createStartedTurnHandle,
+} from "./agentSession.testHarness";
+import { waitForCondition } from "./testDispatchHelpers";
 
 const correlation = {
   type: "workspace-turn-task",
@@ -35,6 +40,59 @@ describe("inheritOpenWorkspaceTurnMetadata", () => {
   test("wake after a queue-cut correlated assistant inherits the turn correlation", () => {
     const messages = [turnPrompt("prompt"), cutAssistant("cut"), wake("wake")];
     expect(inheritOpenWorkspaceTurnMetadata(messages)).toEqual(correlation);
+  });
+
+  test("guidance sent before the turn was resolvable keeps the chain open like a wake", () => {
+    const guidance = createMuxMessage("guidance", "user", "Parent guidance", {
+      synthetic: true,
+      muxMetadata: { type: "task-guidance" },
+    });
+    expect(
+      inheritOpenWorkspaceTurnMetadata([turnPrompt("prompt"), cutAssistant("cut"), guidance])
+    ).toEqual(correlation);
+  });
+
+  // A sibling's guidance dispatches with its child-controlled payload as a synthetic
+  // assistant row right before the fixed trigger (TaskService.dispatchFamilyMessage).
+  describe("a sibling's family-message payload before the guidance trigger", () => {
+    const payload = (synthetic: boolean) =>
+      createMuxMessage("payload", "assistant", "Sibling says: also check the thread", {
+        ...(synthetic ? { synthetic: true } : {}),
+        muxMetadata: { type: "family-message" },
+      });
+    const trigger = createMuxMessage("trigger", "user", "Message from a sibling", {
+      synthetic: true,
+      muxMetadata: { type: "task-guidance" },
+    });
+    const open = () => [turnPrompt("prompt"), cutAssistant("cut")];
+
+    test("belongs to the trigger, which still inherits the open turn", () => {
+      expect(inheritOpenWorkspaceTurnMetadata([...open(), payload(true), trigger])).toEqual(
+        correlation
+      );
+    });
+
+    test("closes the turn when no inheriting trigger owns it", () => {
+      expect(inheritOpenWorkspaceTurnMetadata([...open(), payload(true)])).toBeUndefined();
+      expect(
+        inheritOpenWorkspaceTurnMetadata([...open(), payload(true), wake("wake")])
+      ).toBeUndefined();
+    });
+
+    test("closes the turn when it is not synthetic", () => {
+      expect(
+        inheritOpenWorkspaceTurnMetadata([...open(), payload(false), trigger])
+      ).toBeUndefined();
+    });
+  });
+
+  test("a forged, non-synthetic guidance row supersedes the open turn like a prompt", () => {
+    const forged = createMuxMessage("forged", "user", "Typed by a client", {
+      muxMetadata: { type: "task-guidance" },
+    });
+    expect(
+      inheritOpenWorkspaceTurnMetadata([turnPrompt("prompt"), cutAssistant("cut"), forged])
+    ).toBeUndefined();
   });
 
   test("a hidden plan-review record after the cut does not close the turn", () => {
@@ -169,11 +227,16 @@ describe("AgentSession workspace-turn correlation inheritance", () => {
         await historyService.appendToHistory("workspace-turn-inheritance", message);
       }
 
-      const result = await session.sendMessage("continuation", {
-        model: "anthropic:claude-sonnet-4-5",
-        agentId: "exec",
-        ...(sendOptions.muxMetadata != null ? { muxMetadata: sendOptions.muxMetadata } : {}),
-      });
+      // Machine continuations (wakes, guidance) are synthetic; the plain send is a person's.
+      const result = await session.sendMessage(
+        "continuation",
+        {
+          model: "anthropic:claude-sonnet-4-5",
+          agentId: "exec",
+          ...(sendOptions.muxMetadata != null ? { muxMetadata: sendOptions.muxMetadata } : {}),
+        },
+        sendOptions.muxMetadata != null ? { synthetic: true } : undefined
+      );
       expect(result.success).toBe(true);
       expect(streamMessage.mock.calls).toHaveLength(1);
       return streamedMuxMetadata;
@@ -192,6 +255,80 @@ describe("AgentSession workspace-turn correlation inheritance", () => {
     });
     expect(streamed).toEqual(correlation);
   });
+
+  test("uncorrelated guidance streams the open turn correlation, and none once it closed", async () => {
+    expect(
+      await sendAfterHistory(queueCutHistory(), { muxMetadata: { type: "task-guidance" } })
+    ).toEqual(correlation);
+    const closedTurn = [
+      turnPrompt("delegated-prompt"),
+      createMuxMessage("final", "assistant", "Final report", {
+        finishReason: "stop",
+        muxMetadata: correlation,
+      }),
+    ];
+    expect(
+      await sendAfterHistory(closedTurn, { muxMetadata: { type: "task-guidance" } })
+    ).toBeUndefined();
+  });
+
+  // A retryable failure leaves the continuation's own partial assistant row, which closes the
+  // history chain the stream inherited from; the retry must still run under the same turn.
+  test.each([
+    ["uncorrelated guidance", { type: "task-guidance" }],
+    ["a monitor wake", { type: "bash-monitor-wake", records: [] }],
+  ] as const)(
+    "an auto-retry of %s keeps the inherited turn correlation",
+    async (_label, muxMetadata) => {
+      const workspaceId = "workspace-turn-inheritance-retry";
+      const streamed: Array<StreamMessageOptions["muxMetadata"]> = [];
+      const streamMessage = mock((opts: StreamMessageOptions) => {
+        streamed.push(opts.muxMetadata);
+        return Promise.resolve(
+          Ok(
+            streamed.length === 1
+              ? createFailedTurnHandle("partial", {
+                  error: "overloaded",
+                  errorType: "server_error",
+                })
+              : createStartedTurnHandle(session.closingSignal)
+          )
+        );
+      });
+      const { session, cleanup, historyService } = await createAgentSessionHarness({
+        workspaceId,
+        aiServiceOverrides: { streamMessage },
+      });
+      try {
+        for (const message of queueCutHistory()) {
+          await historyService.appendToHistory(workspaceId, message);
+        }
+        const result = await session.sendMessage(
+          "continuation",
+          { model: "anthropic:claude-sonnet-4-5", agentId: "exec", muxMetadata },
+          { synthetic: true, acceptanceOrigin: "automatic" }
+        );
+        expect(result.success).toBe(true);
+        await waitForCondition(() => !session.isBusy());
+        await historyService.appendToHistory(
+          workspaceId,
+          createMuxMessage("partial", "assistant", "Half an answer", {
+            partial: true,
+            muxMetadata: correlation,
+          })
+        );
+
+        await (session as unknown as { retryActiveStream(): Promise<void> }).retryActiveStream();
+
+        expect(streamed[0]).toEqual(correlation);
+        expect(streamed.length).toBeGreaterThanOrEqual(2);
+        expect(streamed[1]).toEqual(correlation);
+      } finally {
+        await session.dispose();
+        await cleanup();
+      }
+    }
+  );
 
   test("manual user messages after a queue cut do not inherit the correlation", async () => {
     const streamed = await sendAfterHistory(queueCutHistory(), {});

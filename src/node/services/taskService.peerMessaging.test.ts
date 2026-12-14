@@ -210,6 +210,7 @@ describe("TaskService", () => {
         thinkingLevel: "medium",
         reasoningMode: undefined,
         queueDispatchMode: "turn-end",
+        muxMetadata: { type: "task-guidance" },
       },
       expect.objectContaining({
         synthetic: true,

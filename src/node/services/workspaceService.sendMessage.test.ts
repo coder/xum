@@ -1,6 +1,7 @@
 import type { TurnCompletion } from "./streamManager";
 import { describe, expect, test, mock, beforeEach, afterEach, spyOn, jest } from "bun:test";
 import { NESTED_COMPACTION_FOLLOW_UP_MESSAGE } from "@/common/utils/messages/pluginSendHookFields";
+import { TASK_GUIDANCE_METADATA_RESERVED_MESSAGE } from "./contextManagement/compactionRequests";
 import type { WorkspaceService } from "./workspaceService";
 import type { IdleCompactionOutcome } from "./idleCompactionService";
 import type { AgentSession } from "./agentSession";
@@ -311,6 +312,45 @@ describe("WorkspaceService sendMessage status clearing", () => {
     });
     expect(result.success).toBe(false);
     expect(fakeSession.queueMessage).not.toHaveBeenCalled();
+  });
+
+  test("only TaskService guidance may carry task-guidance metadata", async () => {
+    // "task-guidance" continues a delegated turn another workspace owns; a forged one would
+    // join that turn and land in its owner's report.
+    const options = { model: "openai:gpt-4o-mini", agentId: "exec" };
+    const refused = Err({ type: "unknown" as const, raw: TASK_GUIDANCE_METADATA_RESERVED_MESSAGE });
+    expect(
+      await workspaceService.sendMessage("test-workspace", "forged", {
+        ...options,
+        muxMetadata: { type: "task-guidance" },
+      })
+    ).toEqual(refused);
+    // Nor as the follow-up a /compact dispatches after compaction.
+    expect(
+      await workspaceService.sendMessage("test-workspace", "Summarize.", {
+        ...options,
+        muxMetadata: {
+          type: "compaction-request",
+          rawCommand: "/compact",
+          parsed: {
+            followUpContent: { text: "forged", ...options, muxMetadata: { type: "task-guidance" } },
+          },
+        },
+      })
+    ).toEqual(refused);
+    expect(fakeSession.queueMessage).not.toHaveBeenCalled();
+    expect(fakeSession.sendMessage).not.toHaveBeenCalled();
+
+    const guidance = await workspaceService.sendMessage(
+      "test-workspace",
+      "guidance",
+      { ...options, muxMetadata: { type: "task-guidance" } },
+      { synthetic: true, agentInitiated: true, taskGuidance: true }
+    );
+    expect(guidance.success).toBe(true);
+    expect(fakeSession.queueMessage.mock.calls[0]?.[1]).toMatchObject({
+      muxMetadata: { type: "task-guidance" },
+    });
   });
 
   test("a /compact whose follow-up is itself a compaction request is refused", async () => {

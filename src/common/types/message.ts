@@ -788,6 +788,14 @@ export type MuxMessageMetadata = MuxMessageMetadataBase &
         workspaceTurn?: WorkspaceTurnTaskCorrelation;
       }
     | {
+        // Trusted guidance (an ancestor's or sibling's message to a sub-agent) sent while the
+        // target had no resolvable delegated workspace turn. The turn can still be starting
+        // (a monitor wake reactivating the sub-agent), so, like a bash-monitor wake, this
+        // continues a delegated turn still open when it cuts or dispatches instead of
+        // superseding it (see inheritsOpenWorkspaceTurn).
+        type: "task-guidance";
+      }
+    | {
         type: "goal-pause-boundary";
         /**
          * Goal this boundary pauses. Chat-tail reconciliation ignores
@@ -1016,6 +1024,34 @@ export function isCompactionSummaryMetadata(
   metadata: MuxMessageMetadata | undefined
 ): metadata is CompactionSummaryMetadata {
   return metadata?.type === "compaction-summary";
+}
+
+/** Nesting bound for carriesMuxMetadataType; real follow-up chains are one level deep. */
+const FOLLOW_UP_CHAIN_MAX_DEPTH = 8;
+
+/**
+ * Whether client-supplied muxMetadata (send options, or a row written through
+ * workspace.replaceChatHistory) would persist a row of a reserved type: directly, as the nested
+ * follow-up of a compaction request that dispatches after compaction, or as a compaction
+ * summary's pending follow-up that recovery dispatches. Compaction recovery redispatches each
+ * nested follow-up straight through AgentSession, past the send guards, so the whole chain is
+ * inspected; a chain deeper than any real one (or a cycle) fails closed. Accepts any value:
+ * clients supply muxMetadata as an unvalidated black box.
+ */
+export function carriesMuxMetadataType(
+  muxMetadata: unknown,
+  type: MuxMessageMetadata["type"]
+): boolean {
+  let current: unknown = muxMetadata;
+  for (let depth = 0; depth <= FOLLOW_UP_CHAIN_MAX_DEPTH; depth++) {
+    if (typeof current !== "object" || current === null) return false;
+    const metadata = current as MuxMessageMetadata;
+    if (metadata.type === type) return true;
+    current = isCompactionSummaryMetadata(metadata)
+      ? metadata.pendingFollowUp?.muxMetadata
+      : getCompactionFollowUpContent(metadata)?.muxMetadata;
+  }
+  return true;
 }
 
 export interface PersistedToolModelUsage {

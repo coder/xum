@@ -649,6 +649,8 @@ describe("TaskService.dispatchTrustedDescendantMessage", () => {
       serviceTier: undefined,
       ...c.fields,
       queueDispatchMode: mode,
+      // No delegated turn is open: the guidance continues one only if it opens before dispatch.
+      muxMetadata: { type: "task-guidance" },
     });
     const guidance = s.row()?.taskPendingGuidance;
     expect(guidance).toEqual([
@@ -668,6 +670,7 @@ describe("TaskService.dispatchTrustedDescendantMessage", () => {
       agentInitiated: true,
       startStreamInBackground: true,
       queueDedupeKey: guidance?.[0]?.id,
+      taskGuidance: true,
       workspaceTurnContinuation: false,
       preTurnMessages: undefined,
     });

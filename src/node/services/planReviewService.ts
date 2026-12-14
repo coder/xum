@@ -5,9 +5,9 @@ import type { PlanReviewError } from "@/common/types/errors";
 import type { SendMessageOptions } from "@/common/orpc/types";
 import type { MuxMessage, MuxMessageMetadata } from "@/common/types/message";
 import {
+  carriesMuxMetadataType,
   createMuxMessage,
   getCompactionFollowUpContent,
-  isCompactionSummaryMetadata,
   pickPreservedSendOptions,
   pickStartupRetrySendOptions,
 } from "@/common/types/message";
@@ -141,23 +141,8 @@ export const PLAN_REVIEW_METADATA_RESERVED_MESSAGE =
  * as an unvalidated black box.
  */
 export function carriesPlanReviewMetadata(muxMetadata: unknown): boolean {
-  // Compaction recovery redispatches each nested follow-up straight through AgentSession, past
-  // this guard, so the whole follow-up chain is inspected. A chain deeper than any real one
-  // (or a cycle) fails closed: it is refused as if it carried the discriminator.
-  let current: unknown = muxMetadata;
-  for (let depth = 0; depth <= PLAN_REVIEW_FOLLOW_UP_MAX_DEPTH; depth++) {
-    if (typeof current !== "object" || current === null) return false;
-    const metadata = current as MuxMessageMetadata;
-    if (metadata.type === PLAN_REVIEW_METADATA_TYPE) return true;
-    current = isCompactionSummaryMetadata(metadata)
-      ? metadata.pendingFollowUp?.muxMetadata
-      : getCompactionFollowUpContent(metadata)?.muxMetadata;
-  }
-  return true;
+  return carriesMuxMetadataType(muxMetadata, PLAN_REVIEW_METADATA_TYPE);
 }
-
-/** Nesting bound for carriesPlanReviewMetadata; real follow-up chains are one level deep. */
-const PLAN_REVIEW_FOLLOW_UP_MAX_DEPTH = 8;
 
 function isPlanReviewRow(message: MuxMessage): boolean {
   return message.metadata?.muxMetadata?.type === PLAN_REVIEW_METADATA_TYPE;
