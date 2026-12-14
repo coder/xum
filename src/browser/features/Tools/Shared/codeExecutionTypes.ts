@@ -1,11 +1,6 @@
 import type { MCPToolCallDisplay } from "@/common/types/mcp";
 import type { WorkflowRunToolAttachment } from "@/common/orpc/schemas/message";
 
-export type {
-  CodeExecutionConsoleRecord as ConsoleRecord,
-  CodeExecutionResult,
-} from "@/common/types/codeExecution";
-
 /** Nested tool call shape from streaming aggregator */
 export interface NestedToolCall {
   toolCallId: string;

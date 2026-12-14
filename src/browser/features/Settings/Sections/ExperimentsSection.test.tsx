@@ -168,11 +168,7 @@ describe("PortableDesktopExperimentWarning", () => {
       const view = render(<ExperimentsSection />, { wrapper: ApiWrapper });
       expect(view.queryByLabelText("Toggle Continuous Compaction")).toBeNull();
       expect(view.queryByLabelText("Toggle Token-budget context windows")).toBeNull();
-      for (const name of [
-        "Programmatic Tool Calling",
-        "Agent Memory",
-        "Multi-project workspaces",
-      ]) {
+      for (const name of ["Agent Memory", "Multi-project workspaces"]) {
         expect(view.getByRole("switch", { name: `Toggle ${name}` })).toBeTruthy();
       }
       expect(experimentValues).toEqual({

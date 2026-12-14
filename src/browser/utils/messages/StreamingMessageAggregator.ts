@@ -2645,38 +2645,6 @@ export class StreamingMessageAggregator {
     const message = this.messages.get(data.messageId);
     if (!message) return;
 
-    // If this is a nested call (from PTC code_execution), add to parent's nestedCalls
-    if (data.parentToolCallId) {
-      const parentPart = message.parts.find(
-        (part): part is DynamicToolPart =>
-          part.type === "dynamic-tool" && part.toolCallId === data.parentToolCallId
-      );
-      if (!parentPart) {
-        // execute() can emit nested events before the parent part streams in.
-        // Never fall through to creating a ghost top-level row: streamManager
-        // buffers the nested record and re-emits its events (start, workflow
-        // attachment, end) right after the parent part lands.
-        return;
-      }
-      // Initialize nestedCalls array if needed
-      parentPart.nestedCalls ??= [];
-      // Buffered-merge and reconnect replays re-deliver nested starts the
-      // renderer may already have; skip duplicates like the top-level path
-      // below does.
-      if (parentPart.nestedCalls.some((nc) => nc.toolCallId === data.toolCallId)) {
-        return;
-      }
-      parentPart.nestedCalls.push({
-        toolCallId: data.toolCallId,
-        toolName: data.toolName,
-        state: "input-available",
-        input: data.args,
-        timestamp: data.timestamp,
-      });
-      this.markMessageDirty(data.messageId);
-      return;
-    }
-
     // Check if this tool call already exists to prevent duplicates
     const existingToolPart = message.parts.find(
       (part): part is DynamicToolPart =>
@@ -3073,36 +3041,6 @@ export class StreamingMessageAggregator {
 
     const message = this.messages.get(data.messageId);
     if (message) {
-      // If nested, update in parent's nestedCalls array
-      if (data.parentToolCallId) {
-        const parentIndex = message.parts.findIndex(
-          (part): part is DynamicToolPart =>
-            part.type === "dynamic-tool" && part.toolCallId === data.parentToolCallId
-        );
-        const parentPart = message.parts[parentIndex] as DynamicToolPart | undefined;
-        if (parentPart?.nestedCalls) {
-          const nestedIndex = parentPart.nestedCalls.findIndex(
-            (nc) => nc.toolCallId === data.toolCallId
-          );
-          if (nestedIndex !== -1) {
-            // Create new objects to trigger React re-render (immutable update pattern)
-            const updatedNestedCalls = parentPart.nestedCalls.map((nc, i) =>
-              i === nestedIndex
-                ? {
-                    ...nc,
-                    state: "output-available" as const,
-                    output: data.result,
-                    ...(data.mcpServer ? { mcpServer: data.mcpServer } : {}),
-                  }
-                : nc
-            );
-            message.parts[parentIndex] = { ...parentPart, nestedCalls: updatedNestedCalls };
-            this.markMessageDirty(data.messageId);
-            return;
-          }
-        }
-      }
-
       // Find the specific tool part by its ID and update it with the result.
       // We don't move it - it stays in its original temporal position.
       const toolPartIndex = message.parts.findIndex(

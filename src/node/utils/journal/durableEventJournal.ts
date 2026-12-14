@@ -8,7 +8,7 @@
  * - `blobs/<hash[0:2]>/<hash>` — content-addressed payloads
  *
  * This is the durable leg of the event spine's three-way split. New consumers
- * (turn envelopes, refinement journal, result handles) append here; the
+ * (turn envelopes, refinement journal, hook context) append here; the
  * HistoryService/chat.jsonl family intentionally stays as-is.
  */
 
@@ -47,7 +47,7 @@ const BLOB_LOCK_TIMEOUT_MS = 10_000;
 
 /**
  * Process-wide journal registry keyed by resolved session dir. Multiple
- * producers (turn envelopes, hook context, sandbox vars snapshots) append to
+ * producers (turn envelopes, hook context, refinement journal) append to
  * the same durable-events.jsonl; independent instances would each cache their
  * own next sequence number and could reuse or regress `seq`, corrupting the
  * journal's global event ordering. All live writers must obtain their journal
@@ -110,16 +110,12 @@ function createParentDirOption(options: DurableEventWriteOptions | undefined): {
 }
 
 /**
- * Which events mention a blob ref, summarized for reclamation decisions.
- * `kinds` answers "which event kinds reference this blob"; snapshot
- * reclamation is additionally per-scope, so sandbox-vars-snapshot mentions
- * also record their scopeKey. Journal rows are never removed, so mentions
- * only accumulate and plain sets (not counts) suffice.
+ * Which events mention a blob ref, summarized for reclamation decisions:
+ * "which event kinds reference this blob". Journal rows are never removed,
+ * so mentions only accumulate and a plain set (not counts) suffices.
  */
 export interface BlobMentions {
   kinds: Set<DurableEvent["kind"]>;
-  /** scopeKeys of sandbox-vars-snapshot rows mentioning the ref. */
-  snapshotScopes: Set<string>;
 }
 
 /** Matches BlobRefSchema refs anywhere inside a serialized row. */
@@ -137,13 +133,10 @@ function indexBlobMentions(index: Map<BlobRef, BlobMentions>, event: DurableEven
     const ref = match[0];
     let mentions = index.get(ref);
     if (!mentions) {
-      mentions = { kinds: new Set(), snapshotScopes: new Set() };
+      mentions = { kinds: new Set() };
       index.set(ref, mentions);
     }
     mentions.kinds.add(event.kind);
-    if (event.kind === "sandbox-vars-snapshot") {
-      mentions.snapshotScopes.add(event.data.scopeKey);
-    }
   }
 }
 

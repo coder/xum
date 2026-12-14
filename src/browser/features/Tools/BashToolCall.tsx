@@ -331,9 +331,8 @@ export const BashToolCall: React.FC<BashToolCallProps> = ({
             )}
           >
             {timeoutLabel}
-            {/* Kernel-mode nested reloads reconstruct partial results without
-                wall_duration_ms/exitCode; skip those fields instead of
-                rendering "took —" and an empty exit-code pill. */}
+            {/* A saved result can lack wall_duration_ms/exitCode; skip those
+                fields instead of rendering "took —" and an empty exit-code pill. */}
             {typeof result?.wall_duration_ms === "number" &&
               `${durationSeparator}took ${formatDuration(result.wall_duration_ms)}`}
             {!result && (

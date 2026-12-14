@@ -73,7 +73,7 @@ describe("toSkillListView", () => {
     });
   });
 
-  test("surfaces a nested { error } shape with no success flag (code_execution/PTC)", () => {
+  test("surfaces a bare { error } shape with no success flag", () => {
     expect(toSkillListView({ error: "directory unreadable" })).toEqual({
       kind: "error",
       error: "directory unreadable",

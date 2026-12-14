@@ -266,6 +266,8 @@ describe("xum CLI", () => {
         "-e",
         "rlm-mode",
         "-e",
+        "programmatic-tool-calling",
+        "-e",
         "tool-search",
         "-e",
         "workspace-heartbeats",

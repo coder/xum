@@ -11,7 +11,6 @@
 import type { LanguageModelV2Usage } from "@ai-sdk/provider";
 import type { streamText } from "ai";
 import type { Fiber, Scope } from "effect";
-import type { NestedToolCall } from "@/common/orpc/schemas/message";
 import type { MuxMetadata, PersistedToolModelUsage } from "@/common/types/message";
 import type { CompletedMessagePart, StreamAbortReason } from "@/common/types/stream";
 import type { Runtime } from "@/node/runtime/Runtime";
@@ -47,11 +46,6 @@ export interface TurnState {
   // Workflow tools can create the durable run before their stream part is stored. Keep the exact
   // attachment and apply it as soon as the matching dynamic-tool part lands.
   pendingWorkflowRunAttachments: Map<string, WorkflowRunToolAttachment>;
-  // Kernel-nested tool events can arrive before the fullStream consumer stores the parent
-  // code_execution part (same race as pendingToolExecutionStarts). Buffer the nested records
-  // by parent toolCallId and merge them when the parent part lands, so an interrupt in that
-  // window doesn't lose the nested calls (or their workflow run identity) from partial.json.
-  pendingNestedCalls: Map<string, NestedToolCall[]>;
   // execute() can begin (lock acquired in withSequentialExecution) before the fullStream
   // consumer has stored the matching dynamic-tool part. Keep the execution-start timestamp
   // and apply it as soon as the part lands.

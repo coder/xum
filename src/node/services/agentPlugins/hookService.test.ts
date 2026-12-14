@@ -103,7 +103,6 @@ async function createHarness(opts?: {
     ensure: (overrides) =>
       service.ensureWorkspaceHooks({
         workspaceId: WORKSPACE_ID,
-        sessionDir,
         journal: overrides?.journal ?? journal,
         xumHome: tmp.path,
         projectTrusted: false,
@@ -309,7 +308,6 @@ describe("AgentPluginHookService", () => {
     try {
       await service.ensureWorkspaceHooks({
         workspaceId: WORKSPACE_ID,
-        sessionDir: harness.sessionDir,
         journal: harness.journal,
         xumHome: harness.tmp.path,
         projectRoot: project,
@@ -1113,7 +1111,6 @@ describe("replay determinism with hooks active", () => {
     );
     await harness.service.ensureWorkspaceHooks({
       workspaceId: REPLAY_FIXTURE_WORKSPACE_ID,
-      sessionDir: harness.sessionDir,
       journal: fixtureCtx.journal,
       xumHome: harness.tmp.path,
       projectTrusted: false,
@@ -1237,7 +1234,6 @@ describe("AgentPluginHookService host layers", () => {
     try {
       await service.ensureWorkspaceHooks({
         workspaceId: WORKSPACE_ID,
-        sessionDir: harness.sessionDir,
         journal: harness.journal,
         xumHome: harness.tmp.path,
         projectTrusted: false,

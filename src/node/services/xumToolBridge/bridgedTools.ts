@@ -38,9 +38,8 @@ const NOT_BRIDGED: ReadonlySet<string> = new Set([
   "bash_background_list",
   "bash_background_terminate",
   "workflow_resume",
-  // Flat-mode features: programmatic tool calling, plan mode, and tool search (the bridge serves
-  // every tool, and activating one would change the turn's tool set).
-  "code_execution",
+  // Flat-mode features: plan mode and tool search (the bridge serves every tool, and activating
+  // one would change the turn's tool set).
   "propose_plan",
   "tool_catalog_search",
   // Each real mouse or keyboard action must be its own visible step the user can stop, and the

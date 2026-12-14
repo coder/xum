@@ -127,7 +127,6 @@ import {
   formatPathSkillsResultField,
   type PathSkillActivation,
 } from "@/node/services/agentSkills/pathSkillActivation";
-import { isPtcBridgedExecution } from "@/node/services/ptc/toolBridge";
 import type { GoalDefaults } from "@/constants/goals";
 import type { ProjectRef, WorkspaceMetadata } from "@/common/types/workspace";
 
@@ -370,7 +369,6 @@ export interface ToolConfiguration {
   scratchWorkspace?: boolean;
   /** Experiments inherited from parent (for subagent spawning) */
   experiments?: {
-    programmaticToolCalling?: boolean;
     tokenBudget?: boolean;
     /** Continuous compaction takes precedence over token-budget rollover (new_context). */
     continuousCompaction?: boolean;
@@ -540,18 +538,16 @@ function asSuccessfulToolResult(result: unknown): Record<string, unknown> | unde
 
 /**
  * Attach the persisted `path_skills` pointer to a successful direct file tool result
- * whose file matches a path-scoped skill. PTC-bridged calls are skipped: their results
- * go to the code_execution guest, not straight to the model.
+ * whose file matches a path-scoped skill.
  */
 function attachPathSkills(
   result: unknown,
   args: unknown,
-  options: unknown,
   activation: PathSkillActivation
 ): unknown {
   const record = asSuccessfulToolResult(result);
   const filePath = extractToolFilePath(args);
-  if (record === undefined || filePath === undefined || isPtcBridgedExecution(options)) {
+  if (record === undefined || filePath === undefined) {
     return result;
   }
   const matches = activation.takeMatches(filePath);
@@ -603,7 +599,7 @@ function wrapToolExecuteWithPathSkills(
         markReadSkillSurfaced(result, args, activation);
         return result;
       }
-      return attachPathSkills(result, args, options, activation);
+      return attachPathSkills(result, args, activation);
     } catch (error) {
       log.debug("[getToolsForModel] path skill activation failed", { error, toolName });
       return result;
@@ -709,8 +705,6 @@ function wrapBashForBashOnly(
   });
   return { ...tools, bash: modelBash };
 }
-
-export { deriveToolHookConfig } from "@/node/services/tools/withHooks";
 
 /**
  * Wrap tools with hook support.
@@ -1046,7 +1040,6 @@ async function anthropicWebTools(
   //
   // Known limitations when the native override is active:
   // - Cannot reach private/localhost URLs (Anthropic's servers can't see workspace network).
-  // - Not bridgeable in the PTC sandbox because provider-native tools have no execute().
   // - Tool hooks are skipped (no execute()), so it is used only where hooks cannot run.
   // - Only the first-party API runs it: proxies and Vertex/Bedrock reject the whole
   //   request on the unknown tool type, so those routes keep the client web_fetch.

@@ -436,7 +436,6 @@ export const ToolCallStartEventSchema = z.object({
     description:
       "When the tool's execute() began running, if it already had by the time this event was built (replay); live streams deliver it via tool-call-execution-start instead",
   }),
-  parentToolCallId: z.string().optional().meta({ description: "Set for nested PTC calls" }),
 });
 
 /**
@@ -592,7 +591,6 @@ export const ToolCallEndEventSchema = z.object({
     .optional()
     .meta({ description: "True when the provider executed the tool server-side" }),
   timestamp: z.number().meta({ description: "When tool call completed (Date.now())" }),
-  parentToolCallId: z.string().optional().meta({ description: "Set for nested PTC calls" }),
 });
 
 export const ReasoningDeltaEventSchema = z.object({

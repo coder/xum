@@ -41,7 +41,7 @@ import {
 import { StreamingTokenTracker } from "@/node/utils/main/StreamingTokenTracker";
 import { countTokens } from "@/node/utils/main/tokenizer";
 import type { MCPServerManager } from "@/node/services/mcpServerManager";
-import { ToolCallDisplayRegistry, type ExecutionScope } from "./toolCallDisplayRegistry";
+import { ToolCallDisplayRegistry } from "./toolCallDisplayRegistry";
 import type { Runtime } from "@/node/runtime/Runtime";
 import type { SessionUsageService } from "./sessionUsageService";
 import { resolveModelForMetadata } from "@/common/utils/providers/modelEntries";
@@ -63,7 +63,6 @@ import {
   metadataModelIdentity,
   TurnEventEmitter,
   TurnEvents,
-  type NestedToolEvent,
 } from "@/node/services/turnEngine/TurnEvents";
 import type { HostClock } from "@/node/utils/hostClock";
 import type {
@@ -359,7 +358,7 @@ export class StreamManager {
   private readonly usageLedger: UsageLedger;
   // Owns turn event delivery and workflow-run attachments (turnEngine/TurnEvents.ts).
   private readonly turnEvents: TurnEvents<WorkspaceStreamInfo>;
-  // Builds and emits part, stream-start and nested tool events, and replays streams.
+  // Builds and emits part and stream-start events, and replays streams.
   private readonly turnEventEmitter: TurnEventEmitter;
   // Builds each streamText call and prepares its steps (turnEngine/StepPreparation.ts).
   private readonly stepPreparation: StepPreparation;
@@ -554,8 +553,6 @@ export class StreamManager {
         setModel: (model, metadataModel) => this.tokenTracker.setModel(model, metadataModel),
         countTokens: (text) => this.tokenTracker.countTokens(text),
       },
-      toolCallDisplayRegistry: this.toolCallDisplayRegistry,
-      getStream: (id) => this.workspaceStreams.get(id),
       flushPartialWrite: (id, info) => this.flushPartialWrite(id, info),
       schedulePartialWrite: (id, info) => this.schedulePartialWrite(id, info),
       turnReplayOffAfterServerTool,
@@ -1095,11 +1092,6 @@ export class StreamManager {
     stepTracker?: StepMessageTracker
   ): Awaited<ReturnType<typeof streamText>> {
     return this.stepPreparation.createStreamResult(request, abortController, stepTracker);
-  }
-
-  /** Emit a PTC code_execution nested tool event (TurnEventEmitter.emitNestedToolEvent). */
-  emitNestedToolEvent(scope: ExecutionScope, event: NestedToolEvent): void {
-    this.turnEventEmitter.emitNestedToolEvent(scope, event);
   }
 
   private emitStreamStart(
