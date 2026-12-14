@@ -90,8 +90,7 @@ function readRequestedHookTools(extensions: Record<string, unknown> | undefined)
 /**
  * Build the one-time load script for a plugin mount:
  * 1. installs the `mux` capability namespace as a deny-by-default Proxy whose
- *    errors are catchable guest `Error`s (same "Capability denied" phrasing as
- *    ToolBridge stubs), and
+ *    errors are catchable guest `Error`s ("Capability denied"), and
  * 2. evaluates hooks.js via guest indirect eval (script completion-value
  *    semantics — "the module evaluates to an object"), keeping the hook
  *    functions alive in a guest global registry, and
