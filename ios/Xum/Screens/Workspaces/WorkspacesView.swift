@@ -285,7 +285,9 @@ struct WorkspacesView: View {
         return list.listSections.compactMap { section in
             // A filtered list is short: it shows every match, older ones included, without tiers.
             let matches = section.filterItems.filter { filter.matches($0, activeSection: list.activeSection, attention: list.attention) }
-            let items = WorkspaceTree.withoutDrawnMatches(matches, children: list.listChildren)
+            let items = WorkspaceTree.withoutDrawnMatches(matches) { rootId in
+                list.isExpanded(rootId) == true ? list.treeRows(rootId).map(\.id) : []
+            }
             guard !items.isEmpty else { return nil }
             return WorkspaceSection(id: section.id, title: section.title, projectPath: section.projectPath, items: items)
         }

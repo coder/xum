@@ -78,12 +78,21 @@ struct WorkspaceTreeTests {
         #expect(l.tree["a"] == nil && l.tree["b"] == nil)
     }
 
-    @Test func aFilterDrawsAMatchingCreatedWorkspaceOnceUnderItsMatchingCreator() {
+    @Test func aFilterDrawsAMatchingCreatedWorkspaceOnceUnderItsExpandedMatchingCreator() {
         let all = [ws("p"), ws("c", creator: "p"), ws("cc", creator: "c"), ws("q"), ws("d", creator: "q")]
         let byId = Dictionary(all.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
         let matches = ["p", "c", "cc", "d"].compactMap { byId[$0] }
+        let tree = list(all).tree
+        // The rows a root draws, as rootRow does: none while the root is collapsed.
+        func shown(collapsed: Set<String>) -> [String] {
+            WorkspaceTree.withoutDrawnMatches(matches) { rootId in
+                collapsed.contains(rootId) ? [] : WorkspaceTree.flatten(tree[rootId] ?? [], expanded: [:]).map(\.id)
+            }.map(\.id)
+        }
         // p's tree draws c and cc; q does not match, so d keeps its own row.
-        #expect(WorkspaceTree.withoutDrawnMatches(matches, children: list(all).tree).map(\.id) == ["p", "d"])
+        #expect(shown(collapsed: []) == ["p", "d"])
+        // A collapsed p draws neither: c keeps its row, and its own tree draws cc.
+        #expect(shown(collapsed: ["p"]) == ["p", "c", "d"])
     }
 
     @Test func aSubAgentFromAnOlderServerStillNestsUnderItsParent() {

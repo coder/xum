@@ -155,18 +155,12 @@ enum WorkspaceTree {
         return out
     }
 
-    /// A filtered list's rows: a created workspace that a matching row's tree already draws is left
-    /// out, so it shows once, under that row.
-    static func withoutDrawnMatches(_ matches: [Workspace], children: [String: [WorkspaceTreeNode]]) -> [Workspace] {
-        let drawn = Set(matches.flatMap { workspaceIds(children[$0.id] ?? []) })
+    /// A filtered list's rows: a created workspace that a matching row draws below it right now
+    /// (`drawnUnder`: the ids of the rows its expanded tree shows) is left out, so it shows once.
+    /// A collapsed tree draws nothing, so its matches keep their own rows.
+    static func withoutDrawnMatches(_ matches: [Workspace], drawnUnder: (String) -> [String]) -> [Workspace] {
+        let drawn = Set(matches.flatMap { drawnUnder($0.id) })
         return matches.filter { !drawn.contains($0.id) }
-    }
-
-    private static func workspaceIds(_ nodes: [WorkspaceTreeNode]) -> [String] {
-        nodes.flatMap { node -> [String] in
-            guard case .workspace(let w, let kids) = node else { return [] }
-            return [w.id] + workspaceIds(kids)
-        }
     }
 
     /// Where each created workspace (a creator and no `parentWorkspaceId`) is drawn: the id of the
