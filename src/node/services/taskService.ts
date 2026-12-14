@@ -4116,6 +4116,22 @@ interface HeldJobReads {
   readonly awaitsOthers: boolean;
 }
 
+/** Why a waiting hold takes a step: a job ended without waking the child, or the cap, with its read. */
+type OwnProcessHoldCause =
+  | { readonly kind: "ended" }
+  | { readonly kind: "cap"; readonly reads: HeldJobReads };
+
+/** What a waiting hold does now (TaskService.ownProcessHoldStep), with what that step needs. */
+type OwnProcessHoldStep =
+  | { readonly kind: "wait" | "release" | "drop" }
+  | { readonly kind: "resume"; readonly workspace: WorkspaceConfigEntry }
+  | { readonly kind: "yield"; readonly reads: HeldJobReads }
+  | {
+      readonly kind: "check";
+      readonly workspace: WorkspaceConfigEntry;
+      readonly reads: HeldJobReads;
+    };
+
 const NO_ACTIVITY: JobActivity = { cpuMsByPid: new Map(), fileBytes: new Map() };
 
 function jobKey(job: RunningExitWakeProcess): string {
@@ -22212,7 +22228,7 @@ export class TaskService implements AgentTaskIntegration {
   private holdOwesReply(
     workspace: WorkspaceConfigEntry | undefined,
     hold: OwnProcessHold
-  ): boolean {
+  ): workspace is WorkspaceConfigEntry {
     if (rowSupersedes(workspace, hold.held.turn.streamAttemptId)) return false;
     return hold.held.kind === "task-report" ? owesTaskReport(workspace) : workspace != null;
   }
@@ -22246,26 +22262,26 @@ export class TaskService implements AgentTaskIntegration {
     workspaceId: string,
     hold: Extract<OwnProcessHold, { phase: "waiting" }>,
     workspace: WorkspaceConfigEntry | undefined,
-    cause: "cap" | "ended",
-    awaitsOthers: boolean
-  ): "wait" | "resume" | "yield" | "check" | "release" | "drop" {
+    cause: OwnProcessHoldCause
+  ): OwnProcessHoldStep {
     if (
       !this.holdOwesReply(workspace, hold) ||
       this.getWorkspaceStopEpoch(workspaceId) !== hold.stopEpoch
     ) {
-      return "drop";
+      return { kind: "drop" };
     }
-    if (this.isTaskTurnBusy(workspaceId)) return "wait";
+    if (this.isTaskTurnBusy(workspaceId)) return { kind: "wait" };
     if (this.workspaceService.listRunningExitWakeProcesses(workspaceId).length === 0) {
-      return "resume";
+      return { kind: "resume", workspace };
     }
-    if (cause === "ended") return "wait";
-    if (awaitsOthers) return "yield";
+    if (cause.kind === "ended") return { kind: "wait" };
+    const { reads } = cause;
+    if (reads.awaitsOthers) return { kind: "yield", reads };
     const time = this.heldTime(workspaceId, hold);
     const spent =
       hold.nudgesSent >= BASH_ONLY_REPORT_HOLD_NUDGES ||
       (time.counting && time.heldMs >= BASH_ONLY_REPORT_HOLD_TASK_MAX_MS);
-    return spent ? "release" : "check";
+    return spent ? { kind: "release" } : { kind: "check", workspace, reads };
   }
 
   /**
@@ -22323,10 +22339,13 @@ export class TaskService implements AgentTaskIntegration {
     await this.workspaceEventLocks.withLock(workspaceId, async () => {
       const hold = this.ownProcessHolds.get(workspaceId);
       if (hold?.phase !== "waiting") return;
-      const reads = cause === "cap" ? await this.readHeldJobs(workspaceId, hold) : undefined;
+      const why: OwnProcessHoldCause =
+        cause === "cap"
+          ? { kind: "cap", reads: await this.readHeldJobs(workspaceId, hold) }
+          : { kind: "ended" };
       // A turn of the child that ended meanwhile armed the hold anew.
       if (this.ownProcessHolds.get(workspaceId) !== hold) return;
-      await this.takeOwnProcessHoldStep(workspaceId, hold, cause, reads);
+      await this.takeOwnProcessHoldStep(workspaceId, hold, why);
     });
   }
 
@@ -22343,32 +22362,31 @@ export class TaskService implements AgentTaskIntegration {
   private async takeOwnProcessHoldStep(
     workspaceId: string,
     hold: Extract<OwnProcessHold, { phase: "waiting" }>,
-    cause: "cap" | "ended",
-    reads: HeldJobReads | undefined
+    cause: OwnProcessHoldCause
   ): Promise<void> {
     const workspace = findWorkspaceEntry(this.config.loadConfigOrDefault(), workspaceId)?.workspace;
-    const awaitsOthers = reads?.awaitsOthers === true;
-    const step = this.ownProcessHoldStep(workspaceId, hold, workspace, cause, awaitsOthers);
-    if (step === "drop") return this.endOwnProcessHold(workspaceId);
-    if (step === "release") return await this.releaseHeldReport(workspaceId);
-    if (workspace == null) return;
-    if (step === "resume") {
-      const time = this.heldTime(workspaceId, hold);
-      return await this.startHeldChildTurn(workspaceId, hold, workspace, {
-        asked: [],
-        time,
-        quietMinutes: null,
-      });
-    }
-    // Only a cap reads the jobs, and only a cap yields or checks.
-    if (reads == null) return;
-    if (step === "check") return await this.checkHeldJobs(workspaceId, hold, workspace, reads);
-    if (step === "yield") {
-      this.rearmHold(workspaceId, hold, {
-        capMs: reads.now.atMs + BASH_ONLY_REPORT_HOLD_MS,
-        sample: reads.now,
-        countsTime: false,
-      });
+    const step = this.ownProcessHoldStep(workspaceId, hold, workspace, cause);
+    switch (step.kind) {
+      case "wait":
+        return;
+      case "drop":
+        return this.endOwnProcessHold(workspaceId);
+      case "release":
+        return await this.releaseHeldReport(workspaceId);
+      case "resume":
+        return await this.startHeldChildTurn(workspaceId, hold, step.workspace, {
+          asked: [],
+          time: this.heldTime(workspaceId, hold),
+          quietMinutes: null,
+        });
+      case "check":
+        return await this.checkHeldJobs(workspaceId, hold, step.workspace, step.reads);
+      case "yield":
+        return this.rearmHold(workspaceId, hold, {
+          capMs: step.reads.now.atMs + BASH_ONLY_REPORT_HOLD_MS,
+          sample: step.reads.now,
+          countsTime: false,
+        });
     }
   }
 
