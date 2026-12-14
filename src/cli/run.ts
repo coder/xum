@@ -433,8 +433,9 @@ async function main(): Promise<number> {
   if (opts.outputSchema !== undefined) {
     const parsed = await readOutputSchemaOption(opts.outputSchema, process.cwd());
     if (!parsed.success) {
+      // 1 like every other bad flag of xum run: 2 means the session --budget was exceeded.
       console.error(`Error: --output-schema: ${parsed.error}`);
-      return 2;
+      return 1;
     }
     outputSchema = parsed.data;
   }

@@ -313,11 +313,12 @@ describe("xum run --output-schema", () => {
     { kind: "invalid JSON", value: "{not json" },
     { kind: "a missing file", value: "@/nonexistent/schema.json" },
   ])(
-    "exits 2 before any model call for $kind",
+    "exits 1 before any model call for $kind",
     async (row) => {
       const result = await runXum("report", () => ["--json", "--output-schema", row.value]);
       expect(result.agentRequests).toEqual([]);
-      expect(result.exitCode).toBe(2);
+      expect(result.stderr).toContain("--output-schema");
+      expect(result.exitCode).toBe(1);
     },
     60_000
   );
