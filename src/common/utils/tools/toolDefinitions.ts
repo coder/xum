@@ -125,7 +125,7 @@ import {
 const WATCHER_MAX_EXPIRY_HOURS = 8760;
 
 // -----------------------------------------------------------------------------
-// ask_user_question (interactive questions for top-level agents)
+// ask_user_question (interactive questions)
 // -----------------------------------------------------------------------------
 
 export { AskUserQuestionQuestionSchema, AskUserQuestionToolArgsSchema };

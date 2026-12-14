@@ -104,8 +104,8 @@ How to respond:
 
 Availability:
 
-- `ask_user_question` is available to top-level agents in **Plan Mode** and **Exec Mode**.
-- Sub-agents, headless `xum run` sessions, and ACP editor prompts cannot call `ask_user_question`, since they have no way to answer it.
+- `ask_user_question` is available to agents in **Plan Mode** and **Exec Mode**, sub-agents included. A sub-agent's questions wait in its own workspace, and the agent that awaits it with `task_await` sees that it waits for your answer.
+- Headless `xum run` and `xum workflow` sessions (their sub-agents included) and ACP editor prompts cannot call `ask_user_question`, since they have no way to answer it.
 
 ## UI Features
 
