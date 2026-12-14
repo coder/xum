@@ -26,12 +26,23 @@ const SCHEMA = {
 };
 const RESULT = { answer: "forty-two" };
 const FINAL_TEXT = "Final words from the fixture.";
+// A sub-agent the run's agent spawns with its own output_schema ("delegate").
+const CHILD_BRIEF = "Child brief from the fixture.";
+const CHILD_SCHEMA = {
+  type: "object",
+  properties: { firstLine: { type: "string" } },
+  required: ["firstLine"],
+  additionalProperties: false,
+};
+const CHILD_RESULT = { firstLine: "# demo" };
 
 /**
  * "report": the first turn submits the result. "late": only the follow-up turn the run sends
- * after a turn without one does. "silent": no turn ever submits it.
+ * after a turn without one does. "silent": no turn ever submits it. "delegate": the first turn
+ * spawns a sub-agent with CHILD_SCHEMA, which submits CHILD_RESULT; then the run's agent
+ * submits RESULT.
  */
-type Script = "report" | "late" | "silent";
+type Script = "report" | "late" | "silent" | "delegate";
 
 interface ChatMessage {
   role?: string;
@@ -48,6 +59,8 @@ interface AgentRequest {
   agentReportParameters: unknown;
   system: string;
   lastUserText: string;
+  /** The newest tool result the request carries, as JSON. */
+  lastToolText: string;
 }
 
 interface RunResult {
@@ -57,6 +70,8 @@ interface RunResult {
   stderr: string;
   /** Requests that carried the agent tool set (main-turn model calls). */
   agentRequests: AgentRequest[];
+  /** The "delegate" sub-agent's requests, kept out of agentRequests. */
+  childRequests: AgentRequest[];
 }
 
 function chunk(delta: Record<string, unknown>, finishReason: string | null = null) {
@@ -104,8 +119,20 @@ async function runXum(script: Script, flags: (dir: string) => string[]): Promise
   await fs.mkdir(xumRoot, { recursive: true });
   // For a test that passes the schema as `@<file>`.
   await fs.writeFile(path.join(tmp.path, "s.json"), JSON.stringify(SCHEMA), "utf-8");
+  if (script === "delegate") {
+    // A sub-agent needs a trusted git project to get a workspace.
+    await Bun.$`git init -q && git -c user.email=t@t -c user.name=t commit -q --allow-empty -m init`
+      .cwd(repo)
+      .quiet();
+    await fs.writeFile(
+      path.join(xumRoot, "config.json"),
+      JSON.stringify({ projects: [[repo, { workspaces: [], trusted: true }]] }),
+      "utf-8"
+    );
+  }
 
   const agentRequests: AgentRequest[] = [];
+  const childRequests: AgentRequest[] = [];
   const handlerErrors: unknown[] = [];
   const fixture = http.createServer((request, response) => {
     const chunks: Buffer[] = [];
@@ -128,7 +155,33 @@ async function runXum(script: Script, flags: (dir: string) => string[]): Promise
             ?.function?.parameters,
           system: JSON.stringify(messages.filter((message) => message.role === "system")),
           lastUserText: JSON.stringify(lastUser?.content ?? ""),
+          lastToolText: JSON.stringify(
+            messages.filter((message) => message.role === "tool").at(-1)?.content ?? ""
+          ),
         };
+        if (script === "delegate") {
+          // Only a sub-agent's prompt names its creator.
+          if (agentRequest.system.includes("<creator>")) {
+            childRequests.push(agentRequest);
+            if (messages.at(-1)?.role === "tool") writeText(response, FINAL_TEXT);
+            else writeToolCall(response, "agent_report", CHILD_RESULT);
+            return;
+          }
+          agentRequests.push(agentRequest);
+          if (agentRequests.length === 1) {
+            writeToolCall(response, "task", {
+              agentId: "explore",
+              title: "Child",
+              prompt: CHILD_BRIEF,
+              output_schema: CHILD_SCHEMA,
+            });
+          } else if (agentRequests.length === 2) {
+            writeToolCall(response, "agent_report", RESULT);
+          } else {
+            writeText(response, FINAL_TEXT);
+          }
+          return;
+        }
         agentRequests.push(agentRequest);
         if (messages.at(-1)?.role === "tool") {
           writeText(response, FINAL_TEXT);
@@ -180,7 +233,14 @@ async function runXum(script: Script, flags: (dir: string) => string[]): Promise
       .split("\n")
       .filter((line) => line.startsWith("{"))
       .map((line) => JSON.parse(line) as Record<string, unknown> & { type: string });
-    return { exitCode: run.exitCode, events, stdout, stderr: run.stderr.toString(), agentRequests };
+    return {
+      exitCode: run.exitCode,
+      events,
+      stdout,
+      stderr: run.stderr.toString(),
+      agentRequests,
+      childRequests,
+    };
   } finally {
     fixture.closeAllConnections();
     await new Promise<void>((resolve) => fixture.close(() => resolve()));
@@ -261,6 +321,19 @@ describe("xum run --output-schema", () => {
     },
     60_000
   );
+
+  test("a sub-agent of the run gets its own output_schema, not the run's", async () => {
+    const result = await runXum("delegate", () => ["--json", ...schemaFlag()]);
+    const [child] = result.childRequests;
+    expect(child?.agentReportParameters).toMatchObject({
+      properties: { firstLine: { type: "string" } },
+      required: ["firstLine"],
+    });
+    // The run's agent receives the child's validated result, then submits its own.
+    expect(result.agentRequests[1]?.lastToolText).toContain("firstLine");
+    expect(runComplete(result)).toMatchObject({ result: RESULT });
+    expect(result.exitCode).toBe(0);
+  }, 120_000);
 
   test("without --output-schema the agent has no agent_report and the run has no result", async () => {
     const result = await runXum("silent", () => ["--json"]);
