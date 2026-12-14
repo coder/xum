@@ -212,7 +212,11 @@ describe("xum run --output-schema", () => {
   }, 60_000);
 
   test("--quiet prints only the result, read from an @file schema", async () => {
-    const result = await runXum("report", (dir) => ["--quiet", "--output-schema", `@${dir}/s.json`]);
+    const result = await runXum("report", (dir) => [
+      "--quiet",
+      "--output-schema",
+      `@${dir}/s.json`,
+    ]);
     expect(result.stdout.trim()).toBe(JSON.stringify(RESULT));
     expect(result.exitCode).toBe(0);
   }, 60_000);
@@ -248,11 +252,15 @@ describe("xum run --output-schema", () => {
     { kind: "a scalar root", value: JSON.stringify({ type: "string" }) },
     { kind: "invalid JSON", value: "{not json" },
     { kind: "a missing file", value: "@/nonexistent/schema.json" },
-  ])("exits 2 before any model call for $kind", async (row) => {
-    const result = await runXum("report", () => ["--json", "--output-schema", row.value]);
-    expect(result.agentRequests).toEqual([]);
-    expect(result.exitCode).toBe(2);
-  }, 60_000);
+  ])(
+    "exits 2 before any model call for $kind",
+    async (row) => {
+      const result = await runXum("report", () => ["--json", "--output-schema", row.value]);
+      expect(result.agentRequests).toEqual([]);
+      expect(result.exitCode).toBe(2);
+    },
+    60_000
+  );
 
   test("without --output-schema the agent has no agent_report and the run has no result", async () => {
     const result = await runXum("silent", () => ["--json"]);

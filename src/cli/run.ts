@@ -115,6 +115,9 @@ import {
   GOAL_CONTINUATION_IDLE_CONSUMER_NAME,
 } from "@/constants/goals";
 import { exitAfterStdoutFlush, trackStdioWrites } from "./processExit";
+import { readOutputSchemaOption, readStructuredResult } from "./runStructuredResult";
+import { agentReportToolFor } from "@/node/services/tools/agent_report";
+import { buildTaskCompletionRecoveryMessage } from "@/node/services/taskStructuredOutput";
 import type { GoalRecordV1 } from "@/common/types/goal";
 
 // Display labels for CLI help (OFF, LOW, MED, HIGH, MAX).
@@ -354,6 +357,10 @@ program
     "--keep-background-processes",
     "do not terminate background processes on exit (for CI/bench)"
   )
+  .option(
+    "--output-schema <schema>",
+    "JSON Schema (inline JSON or @file) of a structured result: the agent submits it with agent_report and the run prints it"
+  )
   .addHelpText(
     "after",
     `
@@ -367,6 +374,7 @@ Examples:
   $ xum run --budget 1.50 "Quick code review"
   $ echo "Add logging" | xum run
   $ xum run --json "List all files" | jq '.type'
+  $ xum run --quiet --output-schema @verdict.schema.json "Review the diff"
   $ xum run --mcp "memory=npx -y @modelcontextprotocol/server-memory" "Remember this"
   $ xum run --mcp "chrome=npx chrome-devtools-mcp" --mcp "fs=npx @anthropic/mcp-fs" "Take a screenshot"
 
@@ -397,6 +405,7 @@ interface CLIOptions {
   serviceTier?: ServiceTier;
   use1m?: boolean;
   keepBackgroundProcesses?: boolean;
+  outputSchema?: string;
 }
 
 const opts = program.opts<CLIOptions>();
@@ -419,6 +428,17 @@ async function main(): Promise<number> {
     log.setLevel("info");
   }
   // Default is already "warn" for CLI mode (set in log.ts)
+
+  // Checked before anything starts, so a bad schema costs no model call.
+  let outputSchema: Record<string, unknown> | undefined;
+  if (opts.outputSchema !== undefined) {
+    const parsed = await readOutputSchemaOption(opts.outputSchema, process.cwd());
+    if (!parsed.success) {
+      console.error(`Error: --output-schema: ${parsed.error}`);
+      return 2;
+    }
+    outputSchema = parsed.data;
+  }
 
   // Get message from arg or stdin
   const stdinMessage = await gatherMessageFromStdin();
@@ -682,7 +702,11 @@ async function main(): Promise<number> {
       return { success: true, exit_code };
     },
   });
-  turnRequestBuilderBindings.extraTools = { set_exit_code: setExitCodeTool };
+  turnRequestBuilderBindings.extraTools = {
+    set_exit_code: setExitCodeTool,
+    // CLI-only too: the run's result, read back from history after the run (readStructuredResult).
+    ...(outputSchema !== undefined ? { agent_report: agentReportToolFor(outputSchema) } : {}),
+  };
 
   const session = new AgentSession({
     contextManagement,
@@ -1018,12 +1042,16 @@ async function main(): Promise<number> {
     await session.waitForIdle();
   };
 
-  const sendAndAwait = async (msg: string, options: SendMessageOptions): Promise<void> => {
+  const sendAndAwait = async (
+    msg: string,
+    options: SendMessageOptions,
+    asGoalContinuation = drivesGoal
+  ): Promise<void> => {
     streamWaits.arm();
     const sendResult = await session.sendMessage(
       msg,
       options,
-      drivesGoal
+      asGoalContinuation
         ? {
             // CLI goal runs suppress the desktop kickoff dispatcher and drive
             // their own user turns, so mark them as the durable goal
@@ -1445,8 +1473,45 @@ async function main(): Promise<number> {
       goalStopReason = "session budget exceeded";
     }
 
+    // The structured result, when the run otherwise succeeded: a budget or goal stop keeps its
+    // exit code. A run whose turns ended without a valid one gets one follow-up that asks for
+    // it with the validator's diagnostic, as a sub-agent's recovery prompt does.
+    let structuredResult: unknown;
+    const goalStopped =
+      drivesGoal && (goalDriverError != null || finalGoalRecord?.status !== "complete");
+    if (outputSchema !== undefined && !budgetExceeded && !goalStopped) {
+      const readResult = () =>
+        readStructuredResult({
+          historyService,
+          workspaceId,
+          sessionDir: path.join(config.sessionsDir, workspaceId),
+          schema: outputSchema,
+        });
+      let read = await readResult();
+      if (!read.ok) {
+        await sendAndAwait(
+          buildTaskCompletionRecoveryMessage("final_response", true, {
+            reason: "error",
+            structuredOutputDiagnostic: read.diagnostic,
+          }),
+          buildSendOptions("exec"),
+          false
+        );
+        read = await readResult();
+      }
+      if (read.ok) {
+        structuredResult = read.result;
+      } else if (!budgetExceeded) {
+        throw new Error(
+          `The agent submitted no valid structured result with agent_report, also after a follow-up: ${read.diagnostic}`
+        );
+      }
+    }
+
     // Output final result for --quiet mode
-    if (quiet) {
+    if (quiet && structuredResult !== undefined) {
+      console.log(JSON.stringify(structuredResult));
+    } else if (quiet) {
       if (finalGoalRecord?.status === "complete" && finalGoalRecord.completionSummary) {
         console.log(finalGoalRecord.completionSummary);
       } else {
@@ -1468,6 +1533,12 @@ async function main(): Promise<number> {
           }
         }
       }
+    }
+
+    // Default output: the streamed final text, then the result on its own line.
+    if (structuredResult !== undefined) {
+      closeHumanLine();
+      writeHumanLineClosed(JSON.stringify(structuredResult));
     }
 
     // Compute final usage/cost summary. usageHistory includes both parent stream usage
@@ -1499,6 +1570,7 @@ async function main(): Promise<number> {
               turnsUsed: finalGoalRecord.turnsUsed,
             }
           : null,
+        ...(structuredResult !== undefined ? { result: structuredResult } : {}),
       });
     }
 

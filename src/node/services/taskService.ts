@@ -358,6 +358,7 @@ import { judgeLifecycleMarkerOwner } from "@/node/services/lifecycleMarkerOwners
 import { LegacyTodoNudgePolicyTrace, type ToolPolicy } from "@/common/utils/tools/toolPolicy";
 import { bridgeCallsByBashCall } from "@/common/utils/tools/bridgeCalls";
 import {
+  findLatestAgentReportInHistory,
   findLatestAgentReportOutcomeInParts,
   isSuccessfulToolResult,
   reportPartsOf,
@@ -24898,26 +24899,7 @@ export class TaskService implements AgentTaskIntegration {
       return null;
     }
 
-    for (let index = historyResult.data.length - 1; index >= 0; index -= 1) {
-      const message = historyResult.data[index];
-      if (message.role !== "assistant") {
-        continue;
-      }
-      // A failed newer report invalidates all older structured candidates. Recovery must
-      // produce a fresh successful report rather than scanning backward to stale metadata.
-      const parts = await reportPartsOf(
-        { messageId: message.id, parts: message.parts },
-        bridgedCalls
-      );
-      const outcome = findLatestAgentReportOutcomeInParts(parts, options);
-      if (outcome?.kind === "failure") {
-        return null;
-      }
-      if (outcome?.kind === "success") {
-        return outcome.report;
-      }
-    }
-    return null;
+    return findLatestAgentReportInHistory(historyResult.data, bridgedCalls, options);
   }
 
   private async resolveFinalAgentReportArgs(
