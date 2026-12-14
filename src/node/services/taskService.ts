@@ -12225,7 +12225,9 @@ export class TaskService implements AgentTaskIntegration {
         prependKeptBrief: true,
         queueDispatchMode,
         preTurnMessages: options?.preTurnMessages,
-        agentMessageTrigger: options?.agentMessage?.trigger,
+        ...(options?.agentMessage != null
+          ? { agentMessageTrigger: options.agentMessage.trigger }
+          : {}),
         aiRefresh: { prepared: preparedReawakenAi },
         // Read in the inactive decision's tick, as reactivateInactiveAgentTask's statusAtDecision.
         ...(target.entry.workspace.taskStatus === "reported" ? { newWork: true as const } : {}),
