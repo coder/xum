@@ -3,7 +3,8 @@
 # PATH in tool shells, so a direct `bun` call provisions dependencies on first
 # use (same node_modules/.installed sentinel the Makefile guards on) instead of
 # failing against a missing node_modules. Every other invocation, and every
-# provisioning opt-out, execs the real bun unchanged.
+# provisioning opt-out, execs the real bun unchanged; installs and other
+# dependency-mutating commands share the provisioner's install lock.
 set -euo pipefail
 
 shim_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -41,99 +42,24 @@ fi
 if [[ "${XUM_DISABLE_PROJECT_AUTOMATION:-}" == "1" ]]; then
   exec "$real_bun" "$@"
 fi
-# Dependency-mutating commands must always reach the real bun untouched.
+root="$(git rev-parse --show-toplevel 2>/dev/null || true)"
+[[ -n "$root" ]] || root="$PWD"
+provision_script="$shim_dir/provision-deps.sh"
+
+# Dependency-mutating commands must always reach the real bun untouched, but
+# under the shared install lock: racing a concurrent first-use provisioning
+# corrupts both installs (EEXIST link failures).
 for arg in "$@"; do
   case "$arg" in
     install | add | remove | update | publish)
-      exec "$real_bun" "$@"
+      status=0
+      "$provision_script" lock-exec "$root" "$real_bun" "$@" || status=$?
+      exit "$status"
       ;;
   esac
 done
 
-root="$(git rev-parse --show-toplevel 2>/dev/null || true)"
-[[ -n "$root" ]] || root="$PWD"
-package_json="$root/package.json"
-sentinel="$root/node_modules/.installed"
-lock_dir="$root/node_modules/.install.lock"
-
-needs_install() {
-  [[ -f "$package_json" ]] || return 1
-  [[ -f "$sentinel" ]] || return 0
-  # Rebuild when an input is newer than the sentinel (same rule as the Makefile).
-  [[ "$package_json" -nt "$sentinel" ]] && return 0
-  [[ -f "$root/bun.lock" && "$root/bun.lock" -nt "$sentinel" ]] && return 0
-  return 1
-}
-
-lock_acquired_at() {
-  if [[ -f "$lock_dir/acquired-at" ]]; then
-    cat "$lock_dir/acquired-at"
-  else
-    stat -f %m "$lock_dir" 2>/dev/null || stat -c %Y "$lock_dir" 2>/dev/null || echo 0
-  fi
-}
-
-lock_is_stale() {
-  local now acquired
-  now="$(date +%s)"
-  acquired="$(lock_acquired_at)"
-  (( now - acquired > 900 ))
-}
-
-release_lock() {
-  rm -rf "$lock_dir"
-}
-
-provision() {
-  local waited=0
-  while true; do
-    if ! needs_install; then
-      return 0
-    fi
-    mkdir -p "$root/node_modules" 2>/dev/null || true
-    if mkdir "$lock_dir" 2>/dev/null; then
-      date +%s > "$lock_dir/acquired-at"
-      break
-    fi
-    # Another shell holds the lock; its sentinel check exits this loop once it
-    # finishes. Take over a lock left behind by a crashed installer.
-    if lock_is_stale; then
-      echo "xum bun shim: taking over stale dependency install lock" >&2
-      rm -rf "$lock_dir"
-      continue
-    fi
-    if (( waited >= 900 )); then
-      echo "xum bun shim: timed out waiting for a concurrent dependency install; continuing without provisioning" >&2
-      return 0
-    fi
-    sleep 1
-    waited=$((waited + 1))
-  done
-
-  # The previous holder may have finished while we waited for the lock.
-  if ! needs_install; then
-    release_lock
-    return 0
-  fi
-
-  echo "Provisioning dependencies with bun install --frozen-lockfile..."
-  set +e
-  "$real_bun" install --frozen-lockfile
-  local status=$?
-  set -e
-  if (( status == 0 )); then
-    touch "$sentinel"
-  else
-    echo "xum bun shim: dependency install failed" >&2
-  fi
-  release_lock
-  return "$status"
-}
-
-if needs_install; then
-  # A failed install would fail the command anyway (no usable node_modules), so
-  # surface it instead of execing into the real bun.
-  provision || exit "$?"
-fi
+# First use: provision through the shared lock, then run the command.
+"$provision_script" provision "$root" || exit "$?"
 
 exec "$real_bun" "$@"
