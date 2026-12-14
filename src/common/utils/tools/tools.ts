@@ -366,8 +366,9 @@ export interface ToolConfiguration {
    */
   workflowAgentOutputSchema?: unknown;
   /**
-   * workflowAgentOutputSchema is a task output schema (a task output_schema or `xum run
-   * --output-schema`), not a workflow step's: it compiles on the bounded task-schema validators.
+   * workflowAgentOutputSchema is a sub-agent's task output_schema, which a model wrote, not a
+   * workflow step's or `xum run --output-schema`'s: it compiles on the bounded task-schema
+   * validators, which stop at the first error.
    */
   workflowAgentOutputSchemaFromTask?: boolean;
   /** A sub-agent (child task) workspace. */

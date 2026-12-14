@@ -22,10 +22,12 @@ export function formatJsonSchemaValidationErrors(
 
 // `addUsedSchema: false` keeps a schema's `$id` out of the shared instance, so a verdict never
 // depends on an earlier call; `ownProperties` makes an omitted `constructor` field absent instead
-// of Object's own function.
-const createAjv = () =>
+// of Object's own function. `allErrors` collects every failure, which a model-supplied schema can
+// multiply (items × required properties) into hundreds of thousands of errors, so its pool stops
+// at the first one.
+const createAjv = (allErrors: boolean) =>
   new Ajv({
-    allErrors: true,
+    allErrors,
     strict: false,
     addUsedSchema: false,
     ownProperties: true,
@@ -43,24 +45,30 @@ interface ValidatorPool {
   ajv: Ajv;
   readonly validators: Map<string, ValidateFunction>;
   readonly maxSchemas: number;
+  readonly allErrors: boolean;
 }
 
-/** Workflow schemas: compiled once per process (the host check runs on every agent_report call). */
+/**
+ * Workflow and `xum run` schemas: the user writes them. Compiled once per process (the host check
+ * runs on every agent_report call), and a failed check reports every error.
+ */
 const workflowValidators: ValidatorPool = {
-  ajv: createAjv(),
+  ajv: createAjv(true),
   validators: new Map(),
   maxSchemas: Number.POSITIVE_INFINITY,
+  allErrors: true,
 };
-/** Task output schemas: a model writes them, so their validators stay bounded. */
+/** Task output schemas: a model writes them, so their validators and their errors stay bounded. */
 const taskSchemaValidators: ValidatorPool = {
-  ajv: createAjv(),
+  ajv: createAjv(false),
   validators: new Map(),
   maxSchemas: MAX_TASK_SCHEMAS_PER_AJV_INSTANCE,
+  allErrors: false,
 };
 
 /**
- * `taskOutputSchema`: the schema is a task output schema (the task tool's output_schema, which a
- * model writes, or `xum run --output-schema`), not a workflow step's.
+ * `taskOutputSchema`: the schema is a task output schema a model wrote (the task tool's
+ * output_schema), not a workflow step's or `xum run --output-schema`'s.
  */
 export interface JsonSchemaSourceOptions {
   taskOutputSchema?: boolean;
@@ -184,7 +192,7 @@ function compileSchema(pool: ValidatorPool, schema: unknown): ValidateFunction {
     return cached;
   }
   if (pool.validators.size >= pool.maxSchemas) {
-    pool.ajv = createAjv();
+    pool.ajv = createAjv(pool.allErrors);
     pool.validators.clear();
   }
   const validate = pool.ajv.compile(schema as AnySchema);

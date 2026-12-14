@@ -198,6 +198,16 @@ describe("readStructuredResult", () => {
     expect(reads).toHaveBeenCalledTimes(1);
   });
 
+  test("names every failure of the run's own schema, which the user wrote", async () => {
+    // A model-supplied task schema stops at its first error; --output-schema's does not.
+    const read = await readFrom([reportCall("a", { answer: 1, extra: true })]);
+    expect(read.ok).toBe(false);
+    if (!read.ok) {
+      expect(read.diagnostic).toContain("$.answer");
+      expect(read.diagnostic).toContain("$.extra");
+    }
+  });
+
   test("a run without any call reports the missing result", async () => {
     const read = await readFrom([]);
     expect(read).toMatchObject({ ok: false });

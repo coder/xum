@@ -3548,7 +3548,9 @@ export class TurnRequestBuilder {
         metadata,
         allowLegacyInvalidWorkflowAgentOutputSchema
       ),
-      workflowAgentOutputSchemaFromTask: metadata.workflowTask == null,
+      // A model wrote a sub-agent's task schema; a root's comes from `xum run --output-schema`.
+      workflowAgentOutputSchemaFromTask:
+        metadata.workflowTask == null && metadata.parentWorkspaceId != null,
       recordFileState,
       recordProposedPlan,
       onConfigChanged: () => this.dependencies.providerService.notifyConfigChanged(),
