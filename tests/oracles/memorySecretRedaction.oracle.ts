@@ -3144,12 +3144,13 @@ function resolveCap(history: CapHistory): CapPlan {
 // #8356: a key's quote that its line leaves open, over a line that holds a key. Read whole, the
 // key's value takes that key's name or a cookie header's, and the value behind it stayed readable.
 // The cap falls ten characters into the secret.
-const OPEN_QUOTES_OVER_A_KEY: ReadonlyArray<{
+interface OpenQuoteOverAKey {
   name: string;
   head: readonly string[];
   shape: string;
   cap: number;
-}> = [
+}
+const OPEN_QUOTES_OVER_A_KEY: readonly OpenQuoteOverAKey[] = [
   {
     name: "a key's open quote over a JSON value that starts with a delimiter that the cap cuts",
     head: ["password=", '"'],

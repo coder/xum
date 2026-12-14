@@ -403,16 +403,27 @@ describe("redactSecretLike", () => {
       `password=:'\ncurl -H 'Cookie:''auth_token='\\n'' ${SECRET}`,
     ];
     it.each([
-      ...RAW_NOTES.flatMap((note): [string, string][] => [
-        [`${note.split("\n")[0]} in a JSON string`, asToolResult(note)],
-        [`${note.split("\n")[0]} in a JSON string escaped twice`, asToolResult(asToolResult(note))],
-      ]),
-      ["an escaped quote in a JSON string", `{"output":"api_key:\\"\\n{\\"secret\\": \\"${SECRET}\\"}"}`],
+      ...RAW_NOTES.flatMap(
+        (note): Array<[string, string]> => [
+          [`${note.split("\n")[0]} in a JSON string`, asToolResult(note)],
+          [
+            `${note.split("\n")[0]} in a JSON string escaped twice`,
+            asToolResult(asToolResult(note)),
+          ],
+        ]
+      ),
+      [
+        "an escaped quote in a JSON string",
+        `{"output":"api_key:\\"\\n{\\"secret\\": \\"${SECRET}\\"}"}`,
+      ],
       [
         "a glued quote over U+2028 and a curl cookie",
         `password=:'\u2028curl -H 'Cookie:''auth_token='\\n'' ${SECRET}`,
       ],
-      ["a glued quote over U+2028 and a JSON value", `auth_token=:"\u2028{"secret": ", ${SECRET}"}`],
+      [
+        "a glued quote over U+2028 and a JSON value",
+        `auth_token=:"\u2028{"secret": ", ${SECRET}"}`,
+      ],
       [
         "a glued quote over U+2029 and a cookie header behind a key",
         `password=:'\u2029{"output": "apiKey=:'Cookie:\\n${SECRET}"}`,
@@ -426,6 +437,15 @@ describe("redactSecretLike", () => {
     it("keeps redacting a value that only a read up to raw breaks takes", () => {
       const text = asToolResult(`auth_token: "\nx\u2028api_key: "\nauth_token=:'${SECRET}`);
       expect(runsShown(redactSecretLike(text), SECRET)).toEqual([]);
+    });
+
+    // In raw text a quote glued behind a URL's token closes on its own line, so the value reads
+    // over no raw line break, and the ordinary line between the two calls stays.
+    it("keeps the ordinary line between two URLs' tokens in raw text", () => {
+      const text = `open("https://example.com/?token=abc");\nlog("opened");\nopen("https://example.com/?token=");\n`;
+      expect(redactSecretLike(text)).toBe(
+        `open("https://example.com/?token=[redacted]");\nlog("opened");\nopen("https://example.com/?token=[redacted]`
+      );
     });
   });
 
