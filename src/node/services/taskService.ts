@@ -1152,9 +1152,9 @@ type WorkspaceTurnTriggerCorrelation = Extract<MuxMessageMetadata, { type: "work
  * A reactivation turn's flag for the payload rows stageReactivation appended before it: compacting
  * on receipt would summarize them away (WorkspaceTurnCreateArgs.followsPayloadRows).
  */
-function followsPayloadRowsField(
-  preTurnMessages: readonly MuxMessage[] | undefined
-): { followsPayloadRows?: true } {
+function followsPayloadRowsField(preTurnMessages: readonly MuxMessage[] | undefined): {
+  followsPayloadRows?: true;
+} {
   return (preTurnMessages?.length ?? 0) > 0 ? { followsPayloadRows: true } : {};
 }
 
