@@ -1,4 +1,5 @@
 import Ajv, { type AnySchema, type ErrorObject, type ValidateFunction } from "ajv";
+import { MAX_SCHEMAS_PER_AJV_INSTANCE } from "@/common/constants/jsonSchema";
 import { isObjectType, listOf, requiredPropertyNames } from "@/common/utils/tools/schemaSanitizer";
 
 export interface JsonSchemaValidationError {
@@ -22,15 +23,19 @@ export function formatJsonSchemaValidationErrors(
 // `addUsedSchema: false` keeps a schema's `$id` out of the shared instance, so a verdict never
 // depends on an earlier call; `ownProperties` makes an omitted `constructor` field absent instead
 // of Object's own function.
-const ajv = new Ajv({
-  allErrors: true,
-  strict: false,
-  addUsedSchema: false,
-  ownProperties: true,
-  // checkSchema runs the one meta-schema check and reports each error it finds; compiling a
-  // schema that passed it does not check it again.
-  validateSchema: false,
-});
+const createAjv = () =>
+  new Ajv({
+    allErrors: true,
+    strict: false,
+    addUsedSchema: false,
+    ownProperties: true,
+    // checkSchema runs the one meta-schema check and reports each error it finds; compiling a
+    // schema that passed it does not check it again.
+    validateSchema: false,
+  });
+// Ajv keeps every validator it compiled until the instance itself is dropped, so after
+// MAX_SCHEMAS_PER_AJV_INSTANCE distinct schemas the next one starts a new instance and cache.
+let ajv = createAjv();
 const validatorCache = new Map<string, ValidateFunction>();
 
 const DRAFT_07_SCHEMA_URIS = new Set([
@@ -140,6 +145,10 @@ function compileSchema(schema: unknown): ValidateFunction {
   const cached = validatorCache.get(key);
   if (cached != null) {
     return cached;
+  }
+  if (validatorCache.size >= MAX_SCHEMAS_PER_AJV_INSTANCE) {
+    ajv = createAjv();
+    validatorCache.clear();
   }
   const validate = ajv.compile(schema as AnySchema);
   validatorCache.set(key, validate);
