@@ -28,6 +28,10 @@ import {
 import { raceWithAbortAndTimeout } from "@/node/utils/concurrency/withTimeout";
 
 import { buildTaskGroupLaunches } from "@/common/utils/tools/taskGroups";
+import {
+  formatJsonSchemaValidationErrors,
+  validateJsonSchemaSubsetSchema,
+} from "@/common/utils/jsonSchemaSubset";
 import { pageTaskReportForResult } from "@/common/utils/tools/pageToolText";
 import {
   emitChatEventBestEffort,
@@ -877,6 +881,7 @@ export const createTaskTool: ToolFactory = (config: ToolConfiguration) => {
         isolation,
         desktop,
         workspace,
+        output_schema,
       } = validatedArgs;
 
       // Explicit per-launch model/thinking/speed overrides. Omitted by default so delegated work
@@ -1027,6 +1032,19 @@ export const createTaskTool: ToolFactory = (config: ToolConfiguration) => {
         throw new Error("task tool input validation failed: expected agent task args");
       }
 
+      // Before any child exists: agent_report takes this schema as its input schema, which
+      // providers and the host validator must both accept.
+      if (output_schema != null) {
+        const schemaCheck = validateJsonSchemaSubsetSchema(output_schema, {
+          requireObjectSchema: true,
+        });
+        if (!schemaCheck.success) {
+          throw new Error(
+            `task: output_schema is not a supported JSON Schema: ${formatJsonSchemaValidationErrors(schemaCheck.errors)}`
+          );
+        }
+      }
+
       const taskGroupLaunches = buildTaskGroupLaunches({ prompt, n });
       const taskGroupCount = taskGroupLaunches.length;
       const taskGroupId =
@@ -1063,6 +1081,7 @@ export const createTaskTool: ToolFactory = (config: ToolConfiguration) => {
           serviceTier: aiOverrides.serviceTier,
           ...(isolation != null ? { isolation } : {}),
           ...(desktop != null ? { desktop } : {}),
+          ...(output_schema != null ? { taskOutputSchema: output_schema } : {}),
           ...(parentRuntimeAiSettings != null ? { parentRuntimeAiSettings } : {}),
           ...bashOnlySpawnField(config),
           attentionPolicy,

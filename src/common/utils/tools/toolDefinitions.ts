@@ -346,6 +346,7 @@ function refineTaskToolAgentArgs(
     n?: number | null;
     desktop?: "shared" | "isolated" | null;
     workspace?: { mode?: "new" | "fork" | "existing" | null; workspaceId?: string | null } | null;
+    output_schema?: Record<string, unknown> | null;
   },
   ctx: z.RefinementCtx
 ): void {
@@ -375,6 +376,13 @@ function refineTaskToolAgentArgs(
         code: z.ZodIssueCode.custom,
         message: "Workspace tasks do not support n yet",
         path: ["n"],
+      });
+    }
+    if (args.output_schema != null) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: "Workspace tasks do not accept output_schema",
+        path: ["output_schema"],
       });
     }
     if ((args.workspace?.mode ?? "new") === "fork") {
@@ -464,6 +472,12 @@ const taskToolBaseShape = {
     .nullish()
     .describe(
       'Speed override; a model slug ending in "-fast" also asks for fast. Fast costs about 2x; ignored on models without it. If an endpoint rejects it, relaunch "standard". Only when the user or an invoked skill asks; default inherits Settings, then yours. Stays pinned when reawakened.'
+    ),
+  output_schema: z
+    .record(z.string(), z.unknown())
+    .nullish()
+    .describe(
+      "JSON Schema (draft-07, object root, no $ref) of a structured result you need: the child must submit a matching object with agent_report, and its report carries it as structuredOutput. Omit for a prose report."
     ),
 };
 
