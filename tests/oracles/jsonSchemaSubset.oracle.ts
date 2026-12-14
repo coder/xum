@@ -5469,6 +5469,63 @@ interface TaskSchemaUse {
   /** The schemas of the sequence the cache still served afterwards, newest first. */
   cached: number | null;
 }
+/** The first schema of the sequence a check did not apply: it refused the schema, or threw. */
+interface TaskSchemaRefusal {
+  index: number;
+  check: "task tool" | "agent_report" | "report check";
+  detail: string;
+}
+interface TaskSchemaExpectation {
+  use: TaskSchemaUse;
+  refused: TaskSchemaRefusal | null;
+}
+
+/** No task schema declares this property and each sets additionalProperties false, so a value holding it fails every one. */
+const UNDECLARED_VALUE: JsonObject = { oracle_undeclared: true };
+
+/**
+ * How the task tool's check, agent_report and the task's report check treat one admitted schema:
+ * each must apply it, so the value with an undeclared property fails each check. A refusal or a
+ * throw is recorded, not raised, so a bound that breaks a check is a verdict, not a crash.
+ */
+async function taskSchemaRefusal(
+  schema: JsonObject
+): Promise<Omit<TaskSchemaRefusal, "index"> | null> {
+  const spawn = attempt(() =>
+    validateJsonSchemaSubsetSchema(copy(schema), {
+      requireObjectSchema: true,
+      taskOutputSchema: true,
+    })
+  );
+  if ("threw" in spawn) return { check: "task tool", detail: spawn.threw };
+  if (!spawn.returned.success) return { check: "task tool", detail: encode(spawn.returned) };
+  const report = await attemptAsync(async () => {
+    const tool = createAgentReportTool({
+      workflowAgentOutputSchema: copy(schema),
+      workflowAgentOutputSchemaFromTask: true,
+      workspaceId: "oracle-workspace",
+    } as unknown as ToolConfiguration);
+    return (await tool.execute?.(copy(UNDECLARED_VALUE), {
+      toolCallId: "oracle-call",
+      messages: [],
+      context: undefined,
+    })) as unknown;
+  });
+  if ("threw" in report) return { check: "agent_report", detail: report.threw };
+  if (!isRecord(report.returned) || report.returned.success !== false)
+    return { check: "agent_report", detail: `accepted the value: ${encode(report.returned)}` };
+  const final = attempt(() =>
+    checkReportStructuredOutput(
+      { taskOutputSchema: copy(schema) },
+      { structuredOutput: copy(UNDECLARED_VALUE) },
+      false
+    )
+  );
+  if ("threw" in final) return { check: "report check", detail: final.threw };
+  if (final.returned.validationMessage == null)
+    return { check: "report check", detail: "accepted the value" };
+  return null;
+}
 
 oracleProperty({
   id: "json-schema-subset-task-schemas-bounded",
@@ -5477,7 +5534,7 @@ oracleProperty({
     "src/common/utils/jsonSchemaSubset.ts#validateJsonSchemaSubsetSchema",
   ],
   law: {
-    statement: `For every sequence of distinct task schemas the task tool admits, checked with taskOutputSchema as the task tool, agent_report and the task's report check do, the compiled validators kept alive stay at most ${TASK_SCHEMA_BOUND}: no Ajv instance compiles more than ${TASK_SCHEMA_BOUND} of them, and the cache serves at most ${TASK_SCHEMA_BOUND} of them afterwards ("bounded validators").`,
+    statement: `For every sequence of distinct task schemas the task tool admits, checked with taskOutputSchema as the task tool, agent_report and the task's report check do, the compiled validators kept alive stay at most ${TASK_SCHEMA_BOUND}: no Ajv instance compiles more than ${TASK_SCHEMA_BOUND} of them, and the cache serves at most ${TASK_SCHEMA_BOUND} of them afterwards. The restart costs no check: each of the three still applies every schema of the sequence ("bounded validators").`,
     authority: `${DECIDED_1412}. Codex security review of coder/xum#8673 (PRRT_kwDOPxxmWM7D1bFf): an unbounded cache grew RSS by 199 MB for 200 accepted schemas. Ajv keeps every validator an instance compiled for the instance's life; removeSchema frees no generated code.`,
     limits: `Live validators are read through Ajv's compile calls and the cache, not the heap: an instance holds what it compiled, and the checker reaches it through its cache. A validator a caller still holds keeps its instance alive; the checks hold none past their return. The schemas use the task tool's keywords, so the host lowering compiles no branch. Workflow schemas are the host check's law ("compiled once").`,
   },
@@ -5507,8 +5564,8 @@ oracleProperty({
   },
   resolve: resolveTaskSchemas,
   reached: taskSchemaStates,
-  // Within the bound, nothing goes past it.
-  model: (): TaskSchemaUse => ({ instance: null, cached: null }),
+  // Within the bound, nothing goes past it, and every check applies every admitted schema.
+  model: (): TaskSchemaExpectation => ({ use: { instance: null, cached: null }, refused: null }),
   driver: async (plan, observe) => {
     const prefix = `task_schema_${(taskSchemaRun += 1)}_`;
     const schemas = plan.leaves.map((_, index) => taskSchemaOf(plan, `${prefix}${index}`, index));
@@ -5527,24 +5584,16 @@ oracleProperty({
       return compile.apply(this, args);
     };
     try {
-      for (const schema of schemas) {
+      let refused: TaskSchemaRefusal | null = null;
+      for (const [index, schema] of schemas.entries()) {
         // The task tool's check at spawn, the child's agent_report call, the report check.
-        validateJsonSchemaSubsetSchema(copy(schema), {
-          requireObjectSchema: true,
-          taskOutputSchema: true,
-        });
-        const tool = createAgentReportTool({
-          workflowAgentOutputSchema: copy(schema),
-          workflowAgentOutputSchemaFromTask: true,
-          workspaceId: "oracle-workspace",
-        } as unknown as ToolConfiguration);
-        await tool.execute?.({}, { toolCallId: "oracle-call", messages: [], context: undefined });
-        checkReportStructuredOutput(
-          { taskOutputSchema: copy(schema) },
-          { structuredOutput: {} },
-          false
-        );
+        const refusal = await taskSchemaRefusal(schema);
+        if (refusal != null) {
+          refused = { index, ...refusal };
+          break;
+        }
       }
+      observe("task schema checks", refused);
       const most = Math.max(0, ...byInstance.values());
       // Newest first, until a schema compiles again: the ones before it were still cached.
       let cached = 0;
@@ -5563,17 +5612,28 @@ oracleProperty({
     }
   },
   check: (_plan, observations, expected) => {
+    const refused = observed<TaskSchemaRefusal | null>(observations, "task schema checks");
+    if (refused === undefined)
+      return violation("task schema checks", "the driver recorded no checks", "bounded validators");
     const use = observed<TaskSchemaUse>(observations, "task schema use");
     if (use === undefined)
       return violation("task schema use", "the driver recorded no use", "bounded validators");
     return (
       differs(
+        "task schema checks",
+        "bounded validators",
+        refused,
+        expected.refused,
+        "a check did not apply an admitted task schema"
+      ) ??
+      differs(
         "task schema use",
         "bounded validators",
         use,
-        expected,
+        expected.use,
         `the sequence's live validators went past ${TASK_SCHEMA_BOUND}`
-      ) ?? pass
+      ) ??
+      pass
     );
   },
   calibrations: [
@@ -5596,6 +5656,24 @@ oracleProperty({
         trace.map((observation) =>
           observation.checkpoint === "task schema use"
             ? { ...observation, value: { instance: plan.leaves.length, cached: null } }
+            : observation
+        ),
+    },
+    {
+      name: "the restarted instance cannot compile, so agent_report refuses the next schema",
+      law: "bounded validators",
+      history: { constructed: "a sequence one past the bound" },
+      corrupt: (trace) =>
+        trace.map((observation) =>
+          observation.checkpoint === "task schema checks"
+            ? {
+                ...observation,
+                value: {
+                  index: TASK_SCHEMA_BOUND,
+                  check: "agent_report",
+                  detail: "Error: Invalid workflow agent output schema for agent_report.",
+                } satisfies TaskSchemaRefusal,
+              }
             : observation
         ),
     },
