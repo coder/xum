@@ -307,21 +307,65 @@ const NOT_ONLY_MARKUP = String.raw`(?![*_~\x60>|.-]+${MARKUP_END})`;
 // An unquoted value is a shell word: quoted runs glued to it on its line are part of it
 // (`ab"<value>"`, `_'<value>'`). Each piece starts with a quote, so the scan stays linear.
 const UNQUOTED_VALUE = String.raw`[^${UNQUOTED_VALUE_END}]+(?:(?:"[^"\r\n]*"|'[^'\r\n]*')[^${UNQUOTED_VALUE_END}]*)*`;
+const KEY_VALUE_START = String.raw`(?![=])${NOT_A_MARKER}${NOT_THE_KEYS_CLOSING_QUOTE}${NOT_A_KEY}`;
 const SECRET_KEY_VALUE_PATTERN = new RegExp(
   `(${KEY_VALUE_PREFIX})` +
-    String.raw`(?![=])${NOT_A_MARKER}${NOT_THE_KEYS_CLOSING_QUOTE}${NOT_A_KEY}(?:(?:${QUOTED_VALUE}|${ESCAPED_QUOTED_VALUE})${QUOTE_GLUE}|(?:${AUTH_SCHEME}${NOT_A_KEY})?${NOT_ONLY_MARKUP}${UNQUOTED_VALUE})`,
+    String.raw`${KEY_VALUE_START}(?:(?:${QUOTED_VALUE}|${ESCAPED_QUOTED_VALUE})${QUOTE_GLUE}|(?:${AUTH_SCHEME}${NOT_A_KEY})?${NOT_ONLY_MARKUP}${UNQUOTED_VALUE})`,
   "gi"
 );
 
-/** Where the marker goes over each key pair's value in `text`, in order; the key stays. */
-function keyValueEdits(text: string, onRemoved: (removed: string) => void): Span[] {
-  const edits: Span[] = [];
-  for (const match of text.matchAll(SECRET_KEY_VALUE_PATTERN)) {
-    const at = match.index + match[1].length;
-    onRemoved(match[0].slice(match[1].length));
-    edits.push({ at, removed: match[0].length - match[1].length });
-  }
-  return edits;
+// The key pattern, with a quoted value that ends at a raw line break (or the backslash before one)
+// when the next line holds a key pair. Read whole, such a value takes that key's name, so the key
+// pattern never reads that key, and its value would stay readable (#8356): `password="` over
+// `{"password": ", <value>"}` takes `{"password`, and `password='` over `{"output":
+// "password=:'Cookie:\n<value>"}` takes the cookie header's name, which only the reader behind the
+// inner key's marker sees. The key pass reads both ways and the marker goes over both (see
+// `keyValueEdits`), so a value whose later line holds a key still goes whole (`password="<a>\n
+// api_key=x <b>"`). The body checks the next line only at a line break (the `\n` of a `\r\n` is
+// part of the break) and stops only where its end matches, so it never backtracks. It reads a run
+// of plain characters in one step.
+const LINE_BREAK_CHARS = String.raw`\r\n\u2028\u2029`;
+const BREAK_IN_VALUE = String.raw`[${LINE_BREAK_CHARS}](?!\n?[^${LINE_BREAK_CHARS}]*?${KEY_VALUE_PREFIX})`;
+const QUOTED_VALUE_TO_KEY_LINE = String.raw`(?<valueQuote>["'])(?:[^\\${LINE_BREAK_CHARS}"']+|(?!\k<valueQuote>)["']|\\[^${LINE_BREAK_CHARS}]|\\$|\\?${BREAK_IN_VALUE})*(?:\k<valueQuote>|$|(?=\\?[${LINE_BREAK_CHARS}]))`;
+const ESCAPED_QUOTED_VALUE_TO_KEY_LINE = String.raw`(?<run>\\{1,${ESCAPE_RUN_MAX}})(?<quote>["'])(?:[^\\${LINE_BREAK_CHARS}]+|${BREAK_IN_VALUE}|(?!${ESCAPED_CLOSE})\\+)*(?:${ESCAPED_CLOSE}|$|(?=[${LINE_BREAK_CHARS}]))`;
+const KEY_VALUE_TO_KEY_LINE_PATTERN = new RegExp(
+  `(${KEY_VALUE_PREFIX})` +
+    String.raw`${KEY_VALUE_START}(?:(?:${QUOTED_VALUE_TO_KEY_LINE}|${ESCAPED_QUOTED_VALUE_TO_KEY_LINE})${QUOTE_GLUE}|(?:${AUTH_SCHEME}${NOT_A_KEY})?${NOT_ONLY_MARKUP}${UNQUOTED_VALUE})`,
+  "gi"
+);
+const ANY_LINE_BREAK = new RegExp(`[${LINE_BREAK_CHARS}]`);
+
+/** Where `pattern` (a key pattern) puts the marker over each key pair's value in `text`, in order. */
+function keyValueSpans(text: string, pattern: RegExp): Span[] {
+  return Array.from(text.matchAll(pattern), (match) => ({
+    at: match.index + match[1].length,
+    removed: match[0].length - match[1].length,
+  }));
+}
+
+/**
+ * Where the marker goes over each key pair's value in `text` (`edits`; the key stays), and the key
+ * pass's outputs that the reader reads behind (`outputs`, see `readsBehindKeys`). `onRemoved` hears
+ * each value once. The key pattern reads a quoted value whole, as main's key pass read it. Where
+ * one of its values crosses a raw line break, KEY_VALUE_TO_KEY_LINE_PATTERN ends such a value
+ * before a line that holds a key: the marker goes over what either read takes, and the reader reads
+ * behind the markers of both. Elsewhere the two reads agree, and the second is not run.
+ */
+function keyValueEdits(
+  text: string,
+  onRemoved: (removed: string) => void
+): { edits: Span[]; outputs: Span[][] } {
+  const whole = keyValueSpans(text, SECRET_KEY_VALUE_PATTERN);
+  const crossesLine = (span: Span): boolean =>
+    ANY_LINE_BREAK.test(text.slice(span.at, span.at + span.removed));
+  const toKeyLines = whole.some(crossesLine)
+    ? keyValueSpans(text, KEY_VALUE_TO_KEY_LINE_PATTERN)
+    : [];
+  const read = new Set(whole.map((span) => `${span.at}:${span.removed}`));
+  const added = toKeyLines.filter((span) => !read.has(`${span.at}:${span.removed}`));
+  const edits = [...whole, ...added];
+  for (const edit of edits) onRemoved(text.slice(edit.at, edit.at + edit.removed));
+  return { edits, outputs: added.length === 0 ? [whole] : [whole, toKeyLines] };
 }
 
 // Main's key read, as main wrote it (and its `Bearer` read below): one word, one quoted run, or one run behind an auth scheme
@@ -1246,16 +1290,20 @@ function runRedactionPasses(
   // at the frame's close the header's value ends at (see `readThroughKeys`), and it also reads the
   // key pass's output, as main's reader did, for the headers whose frame the key's value changes
   // (see `readsBehindKeys`): in a JSON string, the value of `password=:'Cookie:\n<value>` stops at
-  // the escaped line break in this text, and reads through it behind `password=[redacted]'`.
-  const keyEdits = keyValueEdits(redacted, fromRegex);
+  // the escaped line break in this text, and reads through it behind `password=[redacted]'`. Where
+  // the key pass reads a value two ways (see `keyValueEdits`), the reader reads behind each.
+  const keys = keyValueEdits(redacted, fromRegex);
   const shared = readCookieHeaders(redacted, (value, header) =>
     readThroughKeys(redacted, keysFrom(redacted, value.start), value.end, header.frame)
   );
-  const reads = [...shared, ...readsBehindKeys(shared, writeMarkers(redacted, keyEdits, []))];
+  const reads = [
+    ...shared,
+    ...keys.outputs.flatMap((edits) => readsBehindKeys(shared, writeMarkers(redacted, edits, []))),
+  ];
   for (const read of reads) for (const removed of read.removed) onRemoved(removed, "reader");
   const marked = writeMarkers(
     redacted,
-    keyEdits,
+    keys.edits,
     reads.flatMap((read) => read.edits)
   );
   return { text: marked.text, artifacts: followPositions(artifacts, marked.edits) };

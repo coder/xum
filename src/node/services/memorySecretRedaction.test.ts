@@ -352,6 +352,47 @@ describe("redactSecretLike", () => {
     expect(redacted).toContain("[redacted]");
   });
 
+  // A key's quoted value that its line leaves open reads on into the next line. Read whole, it took
+  // the name of a key on that line and left the key's value readable (#8356). The value goes either
+  // way, and so does the rest of a multi-line value behind a line that holds a key.
+  describe("a key's quoted value left open above a line that holds a key", () => {
+    const SECRET = "SECRETVALUE1234567890ABCD";
+    /** The six-character runs of `secret` that `text` shows. */
+    const runsShown = (text: string, secret: string): string[] =>
+      Array.from({ length: secret.length - 5 }, (_, at) => secret.slice(at, at + 6)).filter((run) =>
+        text.includes(run)
+      );
+
+    it.each([
+      ["a JSON value that starts with a delimiter", `password="\n{"password": ", ${SECRET}"}`],
+      ["a JSON key that ends in a separator", `api_key: "\n{"password=": "${SECRET}"}`],
+      [
+        "a cookie header behind a key's value of punctuation in a JSON string",
+        `password='\n{"output": "password=:'Cookie:\\n${SECRET}"}`,
+      ],
+      [
+        "a curl cookie whose argument opens right before the header's name",
+        `token='\ncurl -H 'Cookie:''password='\\n'' ${SECRET}`,
+      ],
+      ["a CRLF line ending", `password="\r\n{"password": ", ${SECRET}"}`],
+      ["a backslash before the line break", `password="abc\\\n{"password": ", ${SECRET}"}`],
+      ["a JSON-escaped quote", `password=\\"\n{\\"password\\": \\", ${SECRET}\\"}`],
+    ])("redacts the inner value under %s", (_label, text) => {
+      const redacted = redactSecretLike(text);
+      expect(runsShown(redacted, SECRET)).toEqual([]);
+      expect(redacted).toStartWith(text.slice(0, text.search(/[:=]/) + 1));
+    });
+
+    // Codex's security review of 0a993ec56d3: ending the value at the key's line left its tail.
+    it("redacts a multi-line value whole when a later line holds a key", () => {
+      const text = `password="FIRSTSECRET1\nprefix api_key=public INNERSECRET1\nLASTSECRET12" tail`;
+      const redacted = redactSecretLike(text);
+      for (const secret of ["FIRSTSECRET1", "INNERSECRET1", "LASTSECRET12"])
+        expect(runsShown(redacted, secret)).toEqual([]);
+      expect(redacted).toBe("password=[redacted] tail");
+    });
+  });
+
   // A placeholder of dots is no value to redact, but main's key read takes it, so the guard
   // refuses it as main's does.
   it("keeps a placeholder after a key, which the guard refuses", () => {
@@ -2651,6 +2692,18 @@ describe("redactWithinCap", () => {
     expect(redactSecretLike(header)).toBe(`${header}[redacted]`);
     expect(redactSecretLike(text)).toStartWith(`${header} [redacted]\nnext`);
     expect(redactWithinCap(text, CAP, { cut: true })).toBe(header);
+  });
+
+  // The oracle's counterexample (memory-redaction-cap-shows-only-its-own-text, ORACLE_SEED=-1643441799
+  // on PR 8672's CI): the cap falls inside a cookie value below a key's quote that its line leaves
+  // open. The whole text redacted showed the value, so the window showed its first characters.
+  it("shows no part of a cookie value below an open quote that crosses the cap", () => {
+    const text = `password='\n{"output": "password=:'Cookie:\\n${"B".repeat(28)}"}\n`;
+    for (const cut of [false, true]) {
+      const shown = redactWithinCap(text, 49, { cut });
+      expect(shown).not.toContain("BBBBBB");
+      expect(shown).toStartWith("password=[redacted]");
+    }
   });
 
   // A value that redaction shortens must not let what lies past the cap into the output.
