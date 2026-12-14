@@ -119,11 +119,6 @@ async function setUp(
     }
     return read;
   };
-  // The jobs of the sub-agents the child's jobs hold, and the sub-agents that run a turn now.
-  const workerJobs = new Map<string, RunningExitWakeProcess[]>();
-  const busyWorkers = new Set<string>();
-  // The sub-agents each job's open `xum tool` calls hold, by `${workspaceId}/${processId}`.
-  const heldBy = new Map<string, string[]>();
   // WorkspaceService refuses every send to a workspace that is being archived or is archived.
   let archived = false;
   const sendMessage = mock(async (...args: Parameters<WorkspaceHost["sendMessage"]>) => {
@@ -148,21 +143,16 @@ async function setUp(
       return Ok(0);
     }),
     hasPendingQueuedOrPreparingTurn: mock((workspaceId: string) =>
-      workspaceId === CHILD ? runtime.busy : busyWorkers.has(workspaceId)
+      workspaceId === CHILD ? runtime.busy : false
     ),
     hasPendingWorkspaceTurnContinuation: mock((workspaceId: string) =>
       workspaceId === CHILD ? runtime.continuing : false
     ),
     listRunningExitWakeProcesses: mock(
-      options.listing ??
-        ((workspaceId: string) =>
-          workspaceId === CHILD ? [...running] : [...(workerJobs.get(workspaceId) ?? [])])
+      options.listing ?? ((workspaceId: string) => (workspaceId === CHILD ? [...running] : []))
     ),
     readProcessActivity: mock((processes: readonly RunningExitWakeProcess[]) =>
       Promise.resolve(processes.map((process) => activityOf(process.processId)))
-    ),
-    tasksHeldByProcess: mock(
-      (workspaceId: string, processId: string) => heldBy.get(`${workspaceId}/${processId}`) ?? []
     ),
     retireExitWakes: mock((workspaceId: string) => {
       if (workspaceId !== CHILD) return [];
@@ -184,9 +174,6 @@ async function setUp(
     removedQueuePrefixes,
     running,
     runtime,
-    workerJobs,
-    busyWorkers,
-    heldBy,
     /** The job's process used `cpuMs` more CPU time (readProcessActivity). */
     burnCpu: (processId: string, cpuMs: number) => {
       const was = activityOf(processId);
@@ -476,82 +463,54 @@ describe("TaskService: a sub-agent's own background processes hold its report", 
       expect(reports[0]).toContain("/tmp/Run tests/output.log");
     });
 
-    describe("an orchestrator whose jobs hold sub-agents (`xum tool task … > report.md &`)", () => {
-      /** Two jobs, each a bridged call that holds one worker; their logs stay empty. */
-      async function orchestrate(ctx: Awaited<ReturnType<typeof setUp>>) {
-        ctx.running.push(job(Date.now(), "worker 1"), job(Date.now(), "worker 2"));
-        ctx.heldBy.set(`${CHILD}/worker 1`, ["task-w1"]);
-        ctx.heldBy.set(`${CHILD}/worker 2`, ["task-w2"]);
-        ctx.workerJobs.set("task-w2", [job(Date.now(), "w2 suite")]);
-        await endChildTurn(ctx.taskService, "child-waiting", "Two workers are running.");
-      }
-
-      test("it gets no nudge while its workers make progress, and one once both are idle", async () => {
-        const ctx = await setUp();
-        await orchestrate(ctx);
-        for (let cap = 1; cap <= 3; cap++) {
-          // Worker 1 runs a turn; worker 2 waits on its own job, which uses CPU.
-          ctx.busyWorkers.add("task-w1");
-          ctx.burnCpu("w2 suite", 60_000);
-          await advance(BASH_ONLY_REPORT_HOLD_MS, ctx.settle);
-          expect(ctx.nudges()).toHaveLength(0);
-        }
-
-        // Both workers idle with their calls still open.
-        ctx.busyWorkers.delete("task-w1");
-        await advance(BASH_ONLY_REPORT_HOLD_MS, ctx.settle);
-        expect(ctx.nudges()).toHaveLength(1);
-        expect(ctx.nudges()[0][1]).toContain("/tmp/worker 1/output.log");
-        expect(ctx.nudges()[0][1]).toContain("/tmp/worker 2/output.log");
-      });
-
-      test("with a quiet job of its own beside a working one, the nudge names only the quiet one", async () => {
-        const ctx = await setUp();
-        ctx.running.push(job(Date.now(), "worker 1"), job(Date.now(), "sleep"));
-        ctx.heldBy.set(`${CHILD}/worker 1`, ["task-w1"]);
-        ctx.busyWorkers.add("task-w1");
-        await endChildTurn(ctx.taskService, "child-waiting", "A worker and a timer are running.");
-
-        await advance(BASH_ONLY_REPORT_HOLD_MS, ctx.settle);
-        expect(ctx.nudges()).toHaveLength(1);
-        const nudge = ctx.nudges()[0][1];
-        expect(nudge).toContain("/tmp/sleep/output.log");
-        expect(nudge).not.toContain("/tmp/worker 1/output.log");
-        expect(nudge).toContain("Your other background processes showed progress");
-      });
-
-      test("a worker that waits for a parallel slot counts as at work", async () => {
-        const ctx = await setUp();
+    // An orchestrator's `xum tool task … > report.md &` prints nothing until its worker reports.
+    // While the worker is active the report waits for it first (holdChildForNonblockingWork); a
+    // hold armed before the worker existed yields to it the same way at each cap.
+    describe("a child whose own sub-agents are active", () => {
+      /** Writes sub-agents of the child with this status, as the bridged calls created them. */
+      async function setWorkers(
+        ctx: Awaited<ReturnType<typeof setUp>>,
+        taskStatus: "running" | "interrupted"
+      ) {
         await ctx.config.editConfig((cfg) => {
           const project = [...cfg.projects.values()][0];
-          project.workspaces.push(
-            projectWorkspace(path.join(rootDir, "repo"), "w2", "task-w2", {
-              runtimeConfig: { type: "local" },
-              parentWorkspaceId: CHILD,
-              agentId: "exec",
-              taskStatus: "queued",
-            })
+          project.workspaces = project.workspaces.filter(
+            (workspace) => !workspace.id?.startsWith("worker-")
           );
+          for (const id of ["worker-1", "worker-2"]) {
+            project.workspaces.push(
+              projectWorkspace(path.join(rootDir, "repo"), id, id, {
+                runtimeConfig: { type: "local" },
+                parentWorkspaceId: CHILD,
+                agentId: "exec",
+                taskStatus,
+              })
+            );
+          }
           return cfg;
         });
-        await orchestrate(ctx);
-        ctx.busyWorkers.add("task-w1");
-        for (let cap = 1; cap <= 3; cap++) await advance(BASH_ONLY_REPORT_HOLD_MS, ctx.settle);
-        expect(ctx.nudges()).toHaveLength(0);
-      });
+      }
 
-      // The bridged call ends with its worker's report, and the worker's own holds have caps.
-      test("jobs that hold working sub-agents do not count toward the two-hour cap", async () => {
+      test("a hold armed before its workers existed asks nothing while they are active, and their time does not count", async () => {
         const ctx = await setUp();
-        await orchestrate(ctx);
-        ctx.busyWorkers.add("task-w1");
+        ctx.running.push(job(Date.now(), "worker 1 call"), job(Date.now(), "worker 2 call"));
+        // The turn ended before the bridged calls created the workers.
+        await endChildTurn(ctx.taskService, "child-waiting", "Two workers are running.");
+        await setWorkers(ctx, "running");
+
         const caps = BASH_ONLY_REPORT_HOLD_TASK_MAX_MS / BASH_ONLY_REPORT_HOLD_MS + 3;
-        for (let cap = 1; cap <= caps; cap++) {
-          ctx.burnCpu("w2 suite", 60_000);
-          await advance(BASH_ONLY_REPORT_HOLD_MS, ctx.settle);
-        }
+        for (let cap = 1; cap <= caps; cap++) await advance(BASH_ONLY_REPORT_HOLD_MS, ctx.settle);
         expect(ctx.nudges()).toHaveLength(0);
         expect(ctx.status()).toBe("running");
+
+        // Both workers stopped with their calls still open: the quiet calls are asked about, as
+        // the first nudge, since the time the workers were active did not count.
+        await setWorkers(ctx, "interrupted");
+        await advance(BASH_ONLY_REPORT_HOLD_MS, ctx.settle);
+        await advance(BASH_ONLY_REPORT_HOLD_MS, ctx.settle);
+        expect(ctx.nudges()).toHaveLength(1);
+        expect(ctx.nudges()[0][1]).toContain("/tmp/worker 1 call/output.log");
+        expect(ctx.nudges()[0][1]).toContain("This is nudge 1 of");
         expect(await reportsInParent(ctx.historyService)).toEqual([]);
       });
     });

@@ -2723,12 +2723,6 @@ function bashMonitorWakeAdmission(owner: {
   return owner.streaming ? "wait" : "idle";
 }
 
-/** What WorkspaceService uses of the `xum tool` bridge (wired after construction). */
-type XumToolBridgePort = Pick<
-  XumToolBridgeService,
-  "revokeWorkspace" | "revokeProcess" | "tasksHeldBy"
->;
-
 // eslint-disable-next-line @typescript-eslint/no-unsafe-declaration-merging
 export class WorkspaceService
   extends EventEmitter
@@ -3677,17 +3671,13 @@ export class WorkspaceService
   };
   /** Narrow overrides-cleanup surface; wired by ServiceContainer for stale plugin-key sanitization. */
   private workspaceMcpOverridesService?: WorkspaceServiceMcpOverridesPort;
-  /**
-   * Revokes `xum tool` bridge tokens on a user Stop, a banner Terminate and a workspace stop, and
-   * names the children a background job's bridged calls hold.
-   */
-  private xumToolBridge: XumToolBridgePort = {
+  /** Revokes `xum tool` bridge tokens on a user Stop, a banner Terminate and a workspace stop. */
+  private xumToolBridge: Pick<XumToolBridgeService, "revokeWorkspace" | "revokeProcess"> = {
     revokeWorkspace: () => undefined,
     revokeProcess: () => undefined,
-    tasksHeldBy: () => [],
   };
 
-  setXumToolBridge(bridge: XumToolBridgePort): void {
+  setXumToolBridge(bridge: Pick<XumToolBridgeService, "revokeWorkspace" | "revokeProcess">): void {
     this.xumToolBridge = bridge;
   }
 
@@ -11748,10 +11738,6 @@ export class WorkspaceService
     return readJobActivity(
       processes.map((process) => ({ pgid: process.pid, logPath: process.logPath }))
     );
-  }
-
-  tasksHeldByProcess(workspaceId: string, processId: string): string[] {
-    return this.xumToolBridge.tasksHeldBy(workspaceId, processId);
   }
 
   retireExitWakes(workspaceId: string): RetiredExitWake[] {

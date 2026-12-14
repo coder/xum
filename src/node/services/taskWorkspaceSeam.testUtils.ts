@@ -70,7 +70,6 @@ export function makeWorkspaceHostFake(overrides: Partial<WorkspaceHost> = {}): W
     // No signal of activity: every check of a report hold finds its jobs quiet.
     readProcessActivity: (processes) =>
       Promise.resolve(processes.map(() => ({ cpuMsByPid: new Map(), fileBytes: new Map() }))),
-    tasksHeldByProcess: () => [],
     retireExitWakes: () => [],
     hasUntrackableExternalAppOpen: () => Promise.resolve(false),
     // Keep-style behavior makes archive eligibility independent of untracked files.

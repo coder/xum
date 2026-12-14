@@ -782,8 +782,6 @@ export interface WorkspaceLifecycleHost {
   listRunningExitWakeProcesses(workspaceId: string): RunningExitWakeProcess[];
   /** What each of these processes shows now: CPU time and written files (processGroupActivity.ts). */
   readProcessActivity(processes: readonly RunningExitWakeProcess[]): Promise<JobActivity[]>;
-  /** The sub-agents that open `xum tool` calls of this background process hold (bridgedOpenWork.ts). */
-  tasksHeldByProcess(workspaceId: string, processId: string): string[];
   /**
    * Ends every exit wake of this workspace's processes, running or exited with the wake
    * undelivered, as a Stop does. Called as a sub-agent reports: a wake after its report would only

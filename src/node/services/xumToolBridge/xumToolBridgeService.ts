@@ -45,12 +45,7 @@ import {
   type StartedWork,
 } from "./bridgeCallLog";
 import { bridgedCallContext } from "./bridgedCall";
-import {
-  BRIDGED_OPEN_WORK_MAX,
-  BridgedOpenWork,
-  openWorkOf,
-  type OpenWorkTake,
-} from "./bridgedOpenWork";
+import { BRIDGED_OPEN_WORK_MAX, BridgedOpenWork, openWorkOf } from "./bridgedOpenWork";
 import {
   bridgedTool,
   bridgedToolDescription,
@@ -91,16 +86,16 @@ export class BridgeRefusal extends Error {
 /** Takes the call's slots of its workspace's open work (bridgedOpenWork.ts), or refuses it. */
 function takeOpenWork(
   openWork: BridgedOpenWork,
-  call: BridgeCall,
+  workspaceId: string,
   name: string,
   input: unknown
-): OpenWorkTake {
+): () => void {
   const slots = openWorkOf(name, input);
-  const take = openWork.take(call, slots);
-  if (take !== undefined) return take;
+  const release = openWork.take(workspaceId, slots);
+  if (release !== undefined) return release;
   throw new BridgeRefusal(
     429,
-    `bridged calls in this workspace may keep at most ${BRIDGED_OPEN_WORK_MAX} children and workflow runs open; ${openWork.openIn(call.workspaceId)} are open and this ${name} call starts ${slots}. Wait for reports, then call again.`
+    `bridged calls in this workspace may keep at most ${BRIDGED_OPEN_WORK_MAX} children and workflow runs open; ${openWork.openIn(workspaceId)} are open and this ${name} call starts ${slots}. Wait for reports, then call again.`
   );
 }
 
@@ -155,7 +150,7 @@ export const BRIDGE_OPS: Readonly<Record<string, BridgeOp>> = {
       toolName: name,
     };
     const live = liveRecord(key, parsed.value, [...call.processIds][0] ?? null);
-    const openWorkTake = takeOpenWork(openWork, call, name, parsed.value);
+    const release = takeOpenWork(openWork, call.workspaceId, name, parsed.value);
     // The slots stay taken until the tool settles: by then what it started reported or was stopped.
     try {
       if (blocks(name, parsed.value)) {
@@ -163,7 +158,6 @@ export const BRIDGE_OPS: Readonly<Record<string, BridgeOp>> = {
         call.emitLive({ ...live });
       }
       const started = async (work: StartedWork) => {
-        if (work.kind === "tasks") openWorkTake.hold(work.taskIds);
         live.work = work;
         await sideLog?.spawned(key, work);
         call.emitLive({ ...live });
@@ -198,7 +192,7 @@ export const BRIDGE_OPS: Readonly<Record<string, BridgeOp>> = {
       call.emitLive({ ...record });
       return withAttachedMedia(answer, attachedPlaces(record, taken ?? []));
     } finally {
-      openWorkTake.release();
+      release();
     }
   },
 };
@@ -438,11 +432,6 @@ export class XumToolBridgeService {
 
   revokeProcess(workspaceId: string, processId: string): void {
     this.tokens.revokeProcess(workspaceId, processId);
-  }
-
-  /** The children the open `xum tool` calls of background process `processId` hold. */
-  tasksHeldBy(workspaceId: string, processId: string): string[] {
-    return this.openWork.tasksHeldBy(workspaceId, processId);
   }
 
   async stop(): Promise<void> {

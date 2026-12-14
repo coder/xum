@@ -6,7 +6,6 @@
 import { describe, expect, test } from "bun:test";
 import { tool, type Tool } from "ai";
 import { z } from "zod";
-import { bridgedCallOf } from "./bridgedCall";
 import { BRIDGED_OPEN_WORK_MAX, BridgedOpenWork } from "./bridgedOpenWork";
 import { BashCallResultTake, type BridgeCall } from "./tokenRegistry";
 import { BRIDGE_OPS, BridgeRefusal } from "./xumToolBridgeService";
@@ -37,14 +36,11 @@ function setup() {
     task: tool({
       description: "Spawns sub-agents and waits for their reports.",
       inputSchema: z.object({ prompt: z.string(), n: z.number().nullish() }),
-      execute: async ({ prompt }, options) => {
-        await bridgedCallOf(options)?.started({ kind: "tasks", taskIds: [`task-${prompt}`] });
-        return {
-          status: "completed",
-          taskId: `task-${prompt}`,
-          reportMarkdown: await blockOn(prompt, options.abortSignal),
-        };
-      },
+      execute: async ({ prompt }, options) => ({
+        status: "completed",
+        taskId: `task-${prompt}`,
+        reportMarkdown: await blockOn(prompt, options.abortSignal),
+      }),
     }),
     workflow_run: tool({
       description: "Runs a workflow and waits for it.",
@@ -66,9 +62,7 @@ function setup() {
     workspaceId: string,
     name: string,
     input: Record<string, unknown>,
-    signal = new AbortController().signal,
-    /** The background processes the bash call that runs this call became (bindProcess). */
-    processIds = new Set<string>()
+    signal = new AbortController().signal
   ) => {
     const bridgeCall: BridgeCall = {
       workspaceId,
@@ -77,7 +71,7 @@ function setup() {
       agentId: "exec",
       turnTools: () => tools,
       revoked: new AbortController().signal,
-      processIds,
+      processIds: new Set(),
       emitLive: () => undefined,
       resultTake: new BashCallResultTake(),
     };
@@ -91,7 +85,6 @@ function setup() {
   };
   return {
     call,
-    openWork,
     /** Resolves once the named stand-in runs: its call took its slots. */
     started: (name: string) => signalFor(started, name).promise,
     /**
@@ -167,30 +160,5 @@ describe("the open work of bridged calls", () => {
 
     finish("b");
     expect(await second).toMatchObject({ isError: false });
-  });
-
-  // `xum tool task … > report.md &` prints nothing until the child reports: the report hold
-  // judges such a job by the children its open calls hold.
-  test("a background job's open calls hold the children they started, until they settle", async () => {
-    const { call, openWork, started, finish } = setup();
-    const job = new Set<string>();
-    const first = call("ws-a", "task", { prompt: "a" }, undefined, job);
-    const second = call("ws-a", "task", { prompt: "b" }, undefined, job);
-    const elsewhere = call("ws-a", "task", { prompt: "c" }, undefined, new Set(["bash_2"]));
-    await Promise.all([started("a"), started("b"), started("c")]);
-    // The command moved to the background after its calls started.
-    job.add("bash_1");
-    expect(openWork.tasksHeldBy("ws-a", "bash_1").sort()).toEqual(["task-a", "task-b"]);
-    expect(openWork.tasksHeldBy("ws-b", "bash_1")).toEqual([]);
-
-    expect(openWork.tasksHeldBy("ws-a", "bash_2")).toEqual(["task-c"]);
-
-    finish("a");
-    await first;
-    expect(openWork.tasksHeldBy("ws-a", "bash_1")).toEqual(["task-b"]);
-    for (const name of ["b", "c"]) finish(name);
-    await Promise.all([second, elsewhere]);
-    expect(openWork.tasksHeldBy("ws-a", "bash_1")).toEqual([]);
-    expect(openWork.tasksHeldBy("ws-a", "bash_2")).toEqual([]);
   });
 });

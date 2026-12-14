@@ -214,7 +214,6 @@ import {
   BASH_ONLY_REPORT_HOLD_TASK_MAX_MS,
   TOOL_TEXT_PAGE_MAX_CHARS,
 } from "@/common/constants/toolLimits";
-import { TASK_SETTINGS_LIMITS } from "@/common/config/schemas/taskSettings";
 import { showsWork, type JobActivity } from "@/node/utils/processGroupActivity";
 import { SCRATCH_PROJECT_CONFIG_KEY, SCRATCH_PROJECT_NAME } from "@/common/constants/scratch";
 import { DEFAULT_RUNTIME_CONFIG } from "@/common/constants/workspace";
@@ -3831,9 +3830,9 @@ type OwnProcessHold = OwnProcessHoldRenewal & {
   /** When this stretch of the hold began; its end adds it to the task's held time. */
   readonly startedAtMs: number;
   /**
-   * Whether a job of the child's own, one that holds no sub-agent, held it as this stretch began.
-   * Only such stretches count toward BASH_ONLY_REPORT_HOLD_TASK_MAX_MS: a job that holds a
-   * sub-agent ends with that sub-agent's report, and the sub-agent's own holds have their caps.
+   * Whether this stretch counts toward BASH_ONLY_REPORT_HOLD_TASK_MAX_MS: not while the child's
+   * sub-agents or workspace turns are active (TaskService.awaitsOtherWork), whose own holds and
+   * caps bound them.
    */
   readonly countsTime: boolean;
   /**
@@ -3942,7 +3941,7 @@ function describeRunningProcesses(
 
 /**
  * The task's held time in all (`heldMs` now), and whether the current stretch adds to it
- * (OwnProcessHold.countsTime): a hold of only jobs that hold sub-agents never reaches the cap.
+ * (OwnProcessHold.countsTime).
  */
 interface HeldTime {
   readonly heldMs: number;
@@ -4042,7 +4041,7 @@ function buildOwnProcessHoldNudgePrompt(
   const progress = [
     ...(nudge.quietMinutes != null
       ? [
-          `They showed no progress in the last ${nudge.quietMinutes} ${nudge.quietMinutes === 1 ? "minute" : "minutes"} (no CPU time, file growth or sub-agent at work).`,
+          `They showed no progress in the last ${nudge.quietMinutes} ${nudge.quietMinutes === 1 ? "minute" : "minutes"} (no CPU time, no file growth).`,
         ]
       : []),
     ...(nudge.others > 0
@@ -4103,51 +4102,35 @@ function heldChildTurn(
   };
 }
 
-/**
- * What one check read of a held job (TaskService.sampleHeldJobs): the activity of its processes
- * and of the jobs of the sub-agents it holds (a job that runs `xum tool task … > report.md &`
- * prints nothing until its child reports), and whether one of those sub-agents runs a turn now.
- */
-interface HeldJobSample extends JobActivity {
-  readonly busy: boolean;
-}
-
-/** One check's read of a hold's jobs, by job (jobKey), and when it began. */
+/** One check's read of a hold's jobs (readProcessActivity), by job (jobKey), and when it began. */
 interface HoldSample {
   readonly atMs: number;
-  readonly jobs: ReadonlyMap<string, HeldJobSample>;
+  readonly jobs: ReadonlyMap<string, JobActivity>;
 }
 
-const QUIET_JOB_SAMPLE: HeldJobSample = {
-  busy: false,
-  cpuMsByPid: new Map(),
-  fileBytes: new Map(),
-};
-const BUSY_JOB_SAMPLE: HeldJobSample = { ...QUIET_JOB_SAMPLE, busy: true };
+/** What a cap read: the hold's jobs as its interval began and now, and what else the child awaits. */
+interface HeldJobReads {
+  readonly before: HoldSample;
+  readonly now: HoldSample;
+  /** The child's sub-agents or workspace turns are active (TaskService.awaitsOtherWork). */
+  readonly awaitsOthers: boolean;
+}
+
+const NO_ACTIVITY: JobActivity = { cpuMsByPid: new Map(), fileBytes: new Map() };
 
 function jobKey(job: RunningExitWakeProcess): string {
   return `${job.processId}@${job.startTimeMs}`;
 }
 
-function mergeJobSamples(samples: readonly HeldJobSample[]): HeldJobSample {
-  return {
-    busy: samples.some((sample) => sample.busy),
-    cpuMsByPid: new Map(samples.flatMap((sample) => [...sample.cpuMsByPid])),
-    fileBytes: new Map(samples.flatMap((sample) => [...sample.fileBytes])),
-  };
-}
-
 /**
- * Whether a held job showed progress between two checks: a sub-agent it holds runs a turn, or its
- * processes or those of its sub-agents' jobs used CPU time or grew a file they write (showsWork).
- * Only what both reads saw counts, so a read that failed shows none. A job the earlier check did
- * not know started since, so Xum has not seen it quiet yet.
+ * Whether a held job showed progress between two checks: its processes used CPU time or grew a
+ * file they write (showsWork). Only what both reads saw counts, so a read that failed shows none.
+ * A job the earlier check did not know started since, so Xum has not seen it quiet yet.
  */
 function jobWorked(before: HoldSample, now: HoldSample, job: RunningExitWakeProcess): boolean {
   const was = before.jobs.get(jobKey(job));
-  const is = now.jobs.get(jobKey(job)) ?? QUIET_JOB_SAMPLE;
-  if (was == null || is.busy) return true;
-  return showsWork(was, is, now.atMs - before.atMs);
+  if (was == null) return true;
+  return showsWork(was, now.jobs.get(jobKey(job)) ?? NO_ACTIVITY, now.atMs - before.atMs);
 }
 
 /**
@@ -22039,23 +22022,27 @@ export class TaskService implements AgentTaskIntegration {
       capMs,
       sample: this.sampleHold(workspaceId, running),
       messageSinceReply: false,
+      countsTime: true,
     });
   }
 
   /**
-   * The cap asks nothing: every job worked since the last check, or the hold watched them for
-   * less than a sample window. The hold goes on from `sample`, its cap at `capMs`.
+   * The cap asks nothing: every job worked since the last check, the hold watched them for less
+   * than a sample window, or the child's sub-agents or workspace turns are active (then the next
+   * stretch does not count toward the task's held time). The hold goes on from `sample`, its cap
+   * at `capMs`.
    */
   private rearmHold(
     workspaceId: string,
     hold: Extract<OwnProcessHold, { phase: "waiting" }>,
-    running: readonly RunningExitWakeProcess[],
-    next: { capMs: number; sample: HoldSample }
+    next: { capMs: number; sample: HoldSample; countsTime: boolean }
   ): void {
+    const running = this.workspaceService.listRunningExitWakeProcesses(workspaceId);
     this.setWaitingHold(workspaceId, running, hold, {
       capMs: next.capMs,
       sample: Promise.resolve(next.sample),
       messageSinceReply: hold.messageSinceReply,
+      countsTime: next.countsTime,
     });
   }
 
@@ -22063,7 +22050,12 @@ export class TaskService implements AgentTaskIntegration {
     workspaceId: string,
     running: readonly RunningExitWakeProcess[],
     from: OwnProcessHoldRenewal,
-    next: { capMs: number; sample: Promise<HoldSample>; messageSinceReply: boolean }
+    next: {
+      capMs: number;
+      sample: Promise<HoldSample>;
+      messageSinceReply: boolean;
+      countsTime: boolean;
+    }
   ): void {
     this.endOwnProcessHold(workspaceId);
     const nowMs = nodeClock.nowMs();
@@ -22074,10 +22066,7 @@ export class TaskService implements AgentTaskIntegration {
       stopEpoch: this.getWorkspaceStopEpoch(workspaceId),
       nudgesSent: from.nudgesSent,
       startedAtMs: nowMs,
-      countsTime: running.some(
-        (process) =>
-          this.workspaceService.tasksHeldByProcess(workspaceId, process.processId).length === 0
-      ),
+      countsTime: next.countsTime,
       messageSinceReply: next.messageSinceReply,
       capAtMs: next.capMs,
       sample: next.sample,
@@ -22089,17 +22078,17 @@ export class TaskService implements AgentTaskIntegration {
     });
   }
 
-  /** Reads the hold's jobs now (sampleHeldJobs); a read that fails shows no progress. */
+  /** Reads the hold's jobs now (readProcessActivity); a read that fails shows no progress. */
   private sampleHold(
     workspaceId: string,
     running: readonly RunningExitWakeProcess[]
   ): Promise<HoldSample> {
     const atMs = nodeClock.nowMs();
-    const sampleOf = (samples: readonly HeldJobSample[]): HoldSample => ({
+    const sampleOf = (reads: readonly JobActivity[]): HoldSample => ({
       atMs,
-      jobs: new Map(running.map((job, index) => [jobKey(job), samples[index] ?? QUIET_JOB_SAMPLE])),
+      jobs: new Map(running.map((job, index) => [jobKey(job), reads[index] ?? NO_ACTIVITY])),
     });
-    return this.sampleHeldJobs(workspaceId, running, 0).then(sampleOf, (error: unknown) => {
+    return this.workspaceService.readProcessActivity(running).then(sampleOf, (error: unknown) => {
       log.warn("Could not read a held child's background processes", {
         workspaceId,
         error: getErrorMessage(error),
@@ -22109,41 +22098,24 @@ export class TaskService implements AgentTaskIntegration {
   }
 
   /**
-   * What each of the workspace's jobs shows now (HeldJobSample): its processes' activity, and for
-   * a job whose `xum tool` calls hold sub-agents, theirs, down to the deepest nesting Xum allows.
+   * Whether the child waits on its own sub-agents or workspace turns, which its report waits for
+   * first (holdChildForNonblockingWork). A hold armed before they started (a job that runs
+   * `xum tool task … > report.md &` ends the turn before its child exists) yields to them at each
+   * cap: its job prints nothing until the child reports, and the child's own holds have caps.
    */
-  private async sampleHeldJobs(
-    workspaceId: string,
-    jobs: readonly RunningExitWakeProcess[],
-    depth: number
-  ): Promise<HeldJobSample[]> {
-    const own = await this.workspaceService.readProcessActivity(jobs);
-    return await Promise.all(
-      jobs.map(async (job, index) => {
-        const held =
-          depth < TASK_SETTINGS_LIMITS.maxTaskNestingDepth.max
-            ? this.workspaceService.tasksHeldByProcess(workspaceId, job.processId)
-            : [];
-        const subAgents = await Promise.all(
-          held.map((taskId) => this.sampleHeldSubAgent(taskId, depth + 1))
-        );
-        return mergeJobSamples([{ ...QUIET_JOB_SAMPLE, ...own[index] }, ...subAgents]);
-      })
-    );
-  }
-
-  /**
-   * A sub-agent a held job holds: at work while it runs a turn or waits to start (a queued task
-   * waits for a parallel slot), else what its own jobs show.
-   */
-  private async sampleHeldSubAgent(taskId: string, depth: number): Promise<HeldJobSample> {
-    const status = findWorkspaceEntry(this.config.loadConfigOrDefault(), taskId)?.workspace
-      .taskStatus;
-    if (status === "queued" || status === "starting" || this.isTaskTurnBusy(taskId)) {
-      return BUSY_JOB_SAMPLE;
+  private async awaitsOtherWork(workspaceId: string): Promise<boolean> {
+    try {
+      if (this.listActiveDescendantAgentTaskIds(workspaceId).length > 0) return true;
+      const turns =
+        await this.getWorkspaceTurnManager().listActiveWorkspaceTurnTaskIdsForOwner(workspaceId);
+      return turns.length > 0;
+    } catch (error) {
+      log.warn("Could not read a held child's sub-agents", {
+        workspaceId,
+        error: getErrorMessage(error),
+      });
+      return false;
     }
-    const jobs = this.workspaceService.listRunningExitWakeProcesses(taskId);
-    return mergeJobSamples(await this.sampleHeldJobs(taskId, jobs, depth));
   }
 
   private endOwnProcessHold(workspaceId: string): void {
@@ -22263,18 +22235,20 @@ export class TaskService implements AgentTaskIntegration {
 
   /**
    * What a waiting hold does now: nothing yet ("wait"), the resume once its jobs ended without
-   * waking the child ("resume"), a look at the jobs that still run at the cap ("check"), the
-   * report without a turn ("release": the cap after the hold's last nudge), or its end without
-   * one ("drop": the child reported, stopped or left). A turn that streams or waits to start
-   * decides at its own end. A job that ended leaves the hold to the others still running, whose
-   * cap timer stays armed.
+   * waking the child ("resume"), at the cap nothing while the child's sub-agents or workspace
+   * turns are active ("yield", see awaitsOtherWork) or else a look at the jobs that still run
+   * ("check"), the report without a turn ("release": the cap after the hold's last nudge), or its
+   * end without one ("drop": the child reported, stopped or left). A turn that streams or waits to
+   * start decides at its own end. A job that ended leaves the hold to the others still running,
+   * whose cap timer stays armed.
    */
   private ownProcessHoldStep(
     workspaceId: string,
     hold: Extract<OwnProcessHold, { phase: "waiting" }>,
     workspace: WorkspaceConfigEntry | undefined,
-    cause: "cap" | "ended"
-  ): "wait" | "resume" | "check" | "release" | "drop" {
+    cause: "cap" | "ended",
+    awaitsOthers: boolean
+  ): "wait" | "resume" | "yield" | "check" | "release" | "drop" {
     if (
       !this.holdOwesReply(workspace, hold) ||
       this.getWorkspaceStopEpoch(workspaceId) !== hold.stopEpoch
@@ -22286,6 +22260,7 @@ export class TaskService implements AgentTaskIntegration {
       return "resume";
     }
     if (cause === "ended") return "wait";
+    if (awaitsOthers) return "yield";
     const time = this.heldTime(workspaceId, hold);
     const spent =
       hold.nudgesSent >= BASH_ONLY_REPORT_HOLD_NUDGES ||
@@ -22304,7 +22279,7 @@ export class TaskService implements AgentTaskIntegration {
     workspaceId: string,
     hold: Extract<OwnProcessHold, { phase: "waiting" }>,
     workspace: WorkspaceConfigEntry,
-    reads: { readonly before: HoldSample; readonly now: HoldSample }
+    reads: HeldJobReads
   ): Promise<void> {
     const { before, now } = reads;
     const running = this.workspaceService.listRunningExitWakeProcesses(workspaceId);
@@ -22313,11 +22288,16 @@ export class TaskService implements AgentTaskIntegration {
     const quiet = running.filter((job) => !jobWorked(before, now, job));
     const windowEndMs = before.atMs + BASH_ONLY_REPORT_HOLD_SAMPLE_MS;
     if (!last && quiet.length > 0 && now.atMs < windowEndMs) {
-      this.rearmHold(workspaceId, hold, running, { capMs: windowEndMs, sample: before });
+      this.rearmHold(workspaceId, hold, {
+        capMs: windowEndMs,
+        sample: before,
+        countsTime: true,
+      });
     } else if (!last && quiet.length === 0) {
-      this.rearmHold(workspaceId, hold, running, {
+      this.rearmHold(workspaceId, hold, {
         capMs: now.atMs + BASH_ONLY_REPORT_HOLD_MS,
         sample: now,
+        countsTime: true,
       });
     } else {
       await this.startHeldChildTurn(workspaceId, hold, workspace, {
@@ -22350,37 +22330,44 @@ export class TaskService implements AgentTaskIntegration {
     });
   }
 
-  /** What the hold's jobs showed as its interval began, and now. */
   private async readHeldJobs(
     workspaceId: string,
     hold: Extract<OwnProcessHold, { phase: "waiting" }>
-  ): Promise<{ readonly before: HoldSample; readonly now: HoldSample }> {
+  ): Promise<HeldJobReads> {
     const before = await hold.sample;
     const running = this.workspaceService.listRunningExitWakeProcesses(workspaceId);
-    return { before, now: await this.sampleHold(workspaceId, running) };
+    const now = await this.sampleHold(workspaceId, running);
+    return { before, now, awaitsOthers: await this.awaitsOtherWork(workspaceId) };
   }
 
   private async takeOwnProcessHoldStep(
     workspaceId: string,
     hold: Extract<OwnProcessHold, { phase: "waiting" }>,
     cause: "cap" | "ended",
-    reads: { readonly before: HoldSample; readonly now: HoldSample } | undefined
+    reads: HeldJobReads | undefined
   ): Promise<void> {
     const workspace = findWorkspaceEntry(this.config.loadConfigOrDefault(), workspaceId)?.workspace;
-    const step = this.ownProcessHoldStep(workspaceId, hold, workspace, cause);
-    if (step === "drop") {
-      this.endOwnProcessHold(workspaceId);
-      return;
-    }
+    const awaitsOthers = reads?.awaitsOthers === true;
+    const step = this.ownProcessHoldStep(workspaceId, hold, workspace, cause, awaitsOthers);
+    if (step === "drop") return this.endOwnProcessHold(workspaceId);
     if (step === "release") return await this.releaseHeldReport(workspaceId);
     if (workspace == null) return;
-    if (step === "check" && reads != null) {
-      await this.checkHeldJobs(workspaceId, hold, workspace, reads);
-    } else if (step === "resume") {
-      await this.startHeldChildTurn(workspaceId, hold, workspace, {
+    if (step === "resume") {
+      const time = this.heldTime(workspaceId, hold);
+      return await this.startHeldChildTurn(workspaceId, hold, workspace, {
         asked: [],
-        time: this.heldTime(workspaceId, hold),
+        time,
         quietMinutes: null,
+      });
+    }
+    // Only a cap reads the jobs, and only a cap yields or checks.
+    if (reads == null) return;
+    if (step === "check") return await this.checkHeldJobs(workspaceId, hold, workspace, reads);
+    if (step === "yield") {
+      this.rearmHold(workspaceId, hold, {
+        capMs: reads.now.atMs + BASH_ONLY_REPORT_HOLD_MS,
+        sample: reads.now,
+        countsTime: false,
       });
     }
   }
