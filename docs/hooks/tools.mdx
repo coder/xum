@@ -838,11 +838,11 @@ If a value is too large for the environment or contains a NUL byte, Xum omits it
 <details>
 <summary>task_send_message (3)</summary>
 
-| Env var                              | JSON path             | Type   | Description                                                                                                                                                    |
-| ------------------------------------ | --------------------- | ------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `XUM_TOOL_INPUT_MESSAGE`             | `message`             | string | Peer and upward sends are capped at 16384 characters.                                                                                                          |
-| `XUM_TOOL_INPUT_QUEUE_DISPATCH_MODE` | `queue_dispatch_mode` | enum   | If the target is busy: "tool-end" (default) after its next tool call, or "turn-end" after its turn. A peer's hold-until-turn-end setting overrides "tool-end". |
-| `XUM_TOOL_INPUT_TASK_ID`             | `task_id`             | string | Target workspace ID or sub-agent task ID.                                                                                                                      |
+| Env var                              | JSON path             | Type   | Description                                                                                                                                                        |
+| ------------------------------------ | --------------------- | ------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `XUM_TOOL_INPUT_MESSAGE`             | `message`             | string | At most 16384 characters.                                                                                                                                          |
+| `XUM_TOOL_INPUT_QUEUE_DISPATCH_MODE` | `queue_dispatch_mode` | enum   | If the target is busy: "tool-end" (default) after its next tool call, or "turn-end" after its turn. The target's hold-until-turn-end setting overrides "tool-end". |
+| `XUM_TOOL_INPUT_TASK_ID`             | `task_id`             | string | Target workspace ID or sub-agent task ID.                                                                                                                          |
 
 </details>
 

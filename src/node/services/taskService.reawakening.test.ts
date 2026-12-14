@@ -10,6 +10,7 @@ import { isWorkspaceArchived } from "@/common/utils/archive";
 import { formatSubagentReportEnvelope } from "@/common/utils/subagentReportEnvelope";
 import type { SendMessageError } from "@/common/types/errors";
 import { createMuxMessage, type MuxMessage, type MuxMessageMetadata } from "@/common/types/message";
+import { getAuthenticAgentPeerPayload } from "@/common/utils/agentMessageEnvelope";
 import type { WorkspaceHost } from "@/node/services/taskWorkspaceSeam";
 import assert from "node:assert";
 import * as agentDefinitionsService from "@/node/services/agentDefinitions/agentDefinitionsService";
@@ -843,7 +844,7 @@ describe("TaskService", () => {
     expect(sendMessage).toHaveBeenCalledTimes(1);
   });
 
-  test("sendAgentTreeMessage never correlates a descendant with another workspace's delegated turn", async () => {
+  test("sendAgentTreeMessage never correlates a sub-agent created before another workspace's delegated turn with it", async () => {
     const config = await createTestConfig(rootDir);
     const projectPath = path.join(rootDir, "repo");
 
@@ -856,6 +857,10 @@ describe("TaskService", () => {
         projectWorkspace(projectPath, "child-a", "child-a", {
           parentWorkspaceId: "tree-root",
           taskStatus: "running",
+          // Created by the root before owner-ws delegated its turn: its work is not that turn's
+          // (#5263). A sub-agent created during the turn continues it instead
+          // (taskService.delegatedTurnPeerDelivery.test.ts).
+          createdAt: "2026-01-01T00:00:00.000Z",
         }),
       ],
       testTaskSettings()
@@ -866,7 +871,7 @@ describe("TaskService", () => {
     // Creation-time reservation on the ROOT: the record is persisted as running BEFORE the
     // owner's requireIdle send passes admission. Correlating a peer trigger with it would let
     // that trigger's stream-end settle the owner's unaccepted handle as the delegated result.
-    // Once accepted, the turn stays owner-only (#4997): the descendant waits for it either way.
+    // Once accepted, the turn stays owner-only for this older sub-agent (#4997): it waits either way.
     // owner-ws created the root; its delegated turn there is still a reservation.
     const delegated = await startLiveWorkspaceTurn(taskService, config, {
       ownerWorkspaceId: "owner-ws",
@@ -1069,7 +1074,10 @@ describe("TaskService", () => {
     const { aiService } = createAIServiceMocks(config, {
       isStreaming: mock((workspaceId: string) => streaming && workspaceId === childTaskId),
     });
-    const { taskService } = createTaskServiceHarness(config, { workspaceService, aiService });
+    const { taskService, historyService } = createTaskServiceHarness(config, {
+      workspaceService,
+      aiService,
+    });
 
     // Two sends while the tail streams: both must arrive as task-owned turns, in send order.
     for (const message of ["First decision", "Second decision"]) {
@@ -1087,13 +1095,24 @@ describe("TaskService", () => {
     await flushTerminalAttentionDrains(taskService);
 
     expect(findWorkspaceInConfig(config, childTaskId)?.taskExecutionId).toMatch(/^wst_/);
-    const deliveries = sendMessage.mock.calls.map((call) => ({
-      text: String(call[1]),
-      type: (call[2] as { muxMetadata?: MuxMessageMetadata }).muxMetadata?.type,
-    }));
+    // Each delivery's trigger names its payload row: the reawakening appended it to history, the
+    // live send carries it with the trigger.
+    const payloadRows = [
+      ...(await collectFullHistory(historyService, childTaskId)),
+      ...sendMessage.mock.calls.flatMap(
+        (call) => (call[3] as { preTurnMessages?: MuxMessage[] } | undefined)?.preTurnMessages ?? []
+      ),
+    ];
+    const deliveries = sendMessage.mock.calls.map((call) => {
+      const payload = payloadRows.find((row) => String(call[1]).includes(row.id));
+      return {
+        text: payload == null ? undefined : getAuthenticAgentPeerPayload(payload)?.envelope.message,
+        type: (call[2] as { muxMetadata?: MuxMessageMetadata }).muxMetadata?.type,
+      };
+    });
     expect(deliveries).toHaveLength(2);
-    expect(deliveries[0].text).toContain("First decision");
-    expect(deliveries[1].text).toContain("Second decision");
+    expect(deliveries[0].text).toBe("First decision");
+    expect(deliveries[1].text).toBe("Second decision");
     expect(deliveries.map((delivery) => delivery.type)).toEqual([
       "workspace-turn-task",
       "workspace-turn-task",
@@ -1250,7 +1269,7 @@ describe("TaskService", () => {
     expect(reactivated.data.executionTaskId).toMatch(/^wst_/);
     expect(sendMessage).toHaveBeenCalledWith(
       childTaskId,
-      expect.stringContaining("Follow-up pass"),
+      expect.any(String),
       expect.any(Object),
       expect.any(Object)
     );
@@ -1310,7 +1329,7 @@ describe("TaskService", () => {
     expect(reactivated.data.executionTaskId).toMatch(/^wst_/);
   });
 
-  test("a bash-monitor wake reawakens an inactive child under a parent-owned continuation and re-admits agent_report", async () => {
+  test("a bash-monitor wake reawakens an inactive child under a parent-owned continuation", async () => {
     const config = await createTestConfig(rootDir);
     const projectPath = path.join(rootDir, "repo");
     const parentWorkspaceId = "parent-wake-reactivation";
@@ -1340,18 +1359,6 @@ describe("TaskService", () => {
         await args[3]?.onAccepted?.();
         return Ok(undefined);
       }
-    );
-
-    // Before reactivation the child is done from the parent's perspective: a late report is refused.
-    let staleReportError: unknown;
-    try {
-      await taskService.reportAgentProgress(childTaskId, "call-stale", { reportMarkdown: "late" });
-    } catch (error: unknown) {
-      staleReportError = error;
-    }
-    assert(staleReportError instanceof Error, "a report from an inactive child should be refused");
-    expect(staleReportError.message).toBe(
-      "agent_report cannot send updates after the sub-agent has completed"
     );
 
     const outcome = await taskService.reactivateInactiveAgentTaskFromBashMonitorWake(
@@ -1385,14 +1392,6 @@ describe("TaskService", () => {
       ownerWorkspaceId: parentWorkspaceId,
       turnId: execution?.turnId,
     });
-
-    // The resumed turn's reports reach the parent again.
-    await taskService.reportAgentProgress(childTaskId, "call-verdict", {
-      reportMarkdown: "Verdict: FAIL",
-    });
-    expect(sendMessage).toHaveBeenCalledTimes(1);
-    expect(sendMessage.mock.calls[0][0]).toBe(parentWorkspaceId);
-    expect(sendMessage.mock.calls[0][1]).toContain("Verdict: FAIL");
   });
 
   test("a bash-monitor wake leaves non-children, running children, and live continuations to the plain wake", async () => {
@@ -1475,7 +1474,9 @@ describe("TaskService", () => {
       return Ok(undefined);
     });
     const { workspaceService } = createWorkspaceServiceMocks({ sendMessage });
-    const { taskService } = createTaskServiceHarness(config, { workspaceService });
+    const { taskService, historyService } = createTaskServiceHarness(config, {
+      workspaceService,
+    });
 
     const result = await taskService.sendMessageToDescendantAgentTask(
       parentWorkspaceId,
@@ -1488,9 +1489,14 @@ describe("TaskService", () => {
       success: true,
       data: { delivery: "reactivated", executionTaskId: "wst_queuedreplayhandle" },
     });
-    expect(sendMessage.mock.calls[0]?.[1]).toBe(
-      "Inspect the original queued assignment.\n\nUpdated guidance from parent:\n\nAlso verify the regression tests."
+    // The kept brief comes first; the creator's text is an agent message in history.
+    const prompt = String(sendMessage.mock.calls[0]?.[1]);
+    expect(prompt).toStartWith("Inspect the original queued assignment.\n\n");
+    expect(prompt).not.toContain("Also verify the regression tests.");
+    const messages = (await collectFullHistory(historyService, childTaskId)).flatMap(
+      (row) => getAuthenticAgentPeerPayload(row)?.envelope.message ?? []
     );
+    expect(messages).toEqual(["Also verify the regression tests."]);
     expect(findWorkspaceInConfig(config, childTaskId)?.taskPrompt).toBeUndefined();
   });
 
@@ -1664,11 +1670,18 @@ describe("TaskService", () => {
       const { workspaceService } = createWorkspaceServiceMocks({
         sendMessage,
         hasPendingQueuedOrPreparingTurn: mock(() => pendingGuidance != null),
-        hasPendingWorkspaceTurnContinuation: mock(
-          (_workspaceId: string, metadata: unknown) =>
-            pendingGuidance != null &&
-            JSON.stringify(pendingGuidance[2]?.muxMetadata) === JSON.stringify(metadata)
-        ),
+        // Matches the correlation fields, as AgentSession does: an agent message's trigger
+        // carries its attribution on the correlation too.
+        hasPendingWorkspaceTurnContinuation: mock((_workspaceId: string, metadata: unknown) => {
+          const pending = pendingGuidance?.[2]?.muxMetadata as Record<string, unknown> | undefined;
+          const wanted = metadata as Record<string, unknown>;
+          return (
+            pending != null &&
+            ["type", "taskHandleId", "ownerWorkspaceId", "turnId"].every(
+              (key) => pending[key] === wanted[key]
+            )
+          );
+        }),
       });
       const { taskService, historyService } = createTaskServiceHarness(config, {
         workspaceService,
@@ -1775,9 +1788,8 @@ describe("TaskService", () => {
     }
   );
 
-  test("reactivated children can report progress while retaining their completed task status", async () => {
+  test("a reactivated child keeps its completed task status while its continuation runs", async () => {
     const config = await createTestConfig(rootDir);
-    stubStableIds(config, ["reactivatehandle", "reactivateturn"]);
     const projectPath = path.join(rootDir, "repo");
     const parentWorkspaceId = "parent-reactivated-progress";
     const childTaskId = "child-reactivated-progress";
@@ -1815,144 +1827,6 @@ describe("TaskService", () => {
     expect(reactivated.success).toBe(true);
     expect(findWorkspaceInConfig(config, childTaskId)?.taskStatus).toBe("reported");
     expect(findWorkspaceInConfig(config, childTaskId)?.taskExecutionStatus).toBe("running");
-
-    await taskService.reportAgentProgress(childTaskId, "progress-call", {
-      reportMarkdown: "The regression is in the effect cleanup path.",
-    });
-    const progressSend = sendMessage.mock.calls.find(
-      (call) =>
-        call[0] === parentWorkspaceId &&
-        typeof call[1] === "string" &&
-        call[1].includes("effect cleanup path")
-    );
-    assert(progressSend, "progress report must wake the continuation owner");
-    // Execution-scoped key: this continuation's settlement drops exactly its own queued
-    // updates, and the report may overtake hidden turn-end predecessors in the owner's queue.
-    expect(progressSend[3]).toMatchObject({
-      queueDedupeKey: `agent-report:${childTaskId}:wst_reactivatehandle:progress-call`,
-      promoteAheadOfHiddenTurnEnd: true,
-    });
-  });
-
-  test("continuation settlement drops that execution's queued progress before waiters resolve", async () => {
-    const config = await createTestConfig(rootDir);
-    stubStableIds(config, ["settlehandle", "settleturn"]);
-    const projectPath = path.join(rootDir, "repo");
-    const parentWorkspaceId = "parent-settled-progress";
-    const childTaskId = "child-settled-progress";
-    await saveWorkspaces(
-      config,
-      projectPath,
-      [
-        projectWorkspace(projectPath, "parent", parentWorkspaceId),
-        projectWorkspace(projectPath, "child", childTaskId, {
-          runtimeConfig: { type: "local" },
-          parentWorkspaceId,
-          agentId: "exec",
-          agentType: "exec",
-          taskStatus: "reported",
-          reportedAt: "2026-08-10T00:00:00.000Z",
-          title: "Mobile UI Engineer",
-        }),
-      ],
-      testTaskSettings()
-    );
-    const sendMessage = mock(async (...args: unknown[]): Promise<Result<void>> => {
-      const internal = args[3] as { onAccepted?: () => Promise<void> | void } | undefined;
-      await internal?.onAccepted?.();
-      return Ok(undefined);
-    });
-    const removeQueuedMessagesByDedupeKeyPrefix = mock((): Result<number> => Ok(1));
-    const { workspaceService } = createWorkspaceServiceMocks({
-      sendMessage,
-      removeQueuedMessagesByDedupeKeyPrefix,
-    });
-    const { taskService } = createTaskServiceHarness(config, { workspaceService });
-
-    const reactivated = await taskService.sendMessageToDescendantAgentTask(
-      parentWorkspaceId,
-      childTaskId,
-      "Implement the transcript refinements.",
-      "tool-end"
-    );
-    expect(reactivated.success).toBe(true);
-    const handleId = "wst_settlehandle";
-    const taskHandleStore = new TaskHandleStore(config);
-    const activeRecord = await taskHandleStore.getWorkspaceTurn(parentWorkspaceId, handleId);
-    assert(activeRecord, "reactivated workspace-turn record is required");
-
-    await taskService.reportAgentProgress(childTaskId, "progress-call", {
-      reportMarkdown: "Transcript rendering implemented; validating.",
-    });
-    const progressSend = sendMessage.mock.calls.find(
-      (call) => typeof call[1] === "string" && call[1].includes("Transcript rendering implemented")
-    );
-    const superseded = (progressSend?.[3] as { admissionStale?: () => boolean } | undefined)
-      ?.admissionStale;
-    assert(superseded, "progress sends must carry a supersession probe");
-    // Live execution: an entry still in PREPARING is admitted.
-    expect(superseded()).toBe(false);
-    // A successor generation that has claimed the execution mirror supersedes it as well.
-    await config.editConfig((cfg) => {
-      const workspace = cfg.projects
-        .get(projectPath)
-        ?.workspaces.find((candidate) => candidate.id === childTaskId);
-      assert(workspace, "child workspace must exist");
-      workspace.taskExecutionId = "wst_successor";
-      workspace.taskExecutionStatus = "running";
-      return cfg;
-    });
-    expect(superseded()).toBe(true);
-    await config.editConfig((cfg) => {
-      const workspace = cfg.projects
-        .get(projectPath)
-        ?.workspaces.find((candidate) => candidate.id === childTaskId);
-      assert(workspace, "child workspace must exist");
-      workspace.taskExecutionId = handleId;
-      workspace.taskExecutionStatus = "running";
-      return cfg;
-    });
-    expect(superseded()).toBe(false);
-
-    let removalsWhenWaiterResolved = -1;
-    const waiter = workspaceTurnManagerFor(taskService)
-      .waitForWorkspaceTurn(handleId, {
-        requestingWorkspaceId: parentWorkspaceId,
-        ownerWorkspaceId: parentWorkspaceId,
-        timeoutMs: 5_000,
-      })
-      .then((result) => {
-        removalsWhenWaiterResolved = removeQueuedMessagesByDedupeKeyPrefix.mock.calls.length;
-        return result;
-      });
-
-    await streamEnd(taskService, {
-      type: "stream-end",
-      workspaceId: childTaskId,
-      messageId: "reactivated-final",
-      metadata: {
-        model: "anthropic:claude-sonnet-4-6",
-        finishReason: "stop",
-        muxMetadata: workspaceTurnMuxMetadata(parentWorkspaceId, handleId, activeRecord.turnId),
-      },
-      parts: [{ type: "text", text: "Committed the transcript refinements." }],
-    });
-
-    expect(await waiter).toMatchObject({ reportMarkdown: "Committed the transcript refinements." });
-    expect(removeQueuedMessagesByDedupeKeyPrefix).toHaveBeenCalledWith(
-      parentWorkspaceId,
-      `agent-report:${childTaskId}:${handleId}:`,
-      {
-        cancelReason: "Incremental sub-agent update superseded by the terminal report.",
-        skipCancelCallbacks: true,
-      }
-    );
-    // A parent whose task_await just returned must not be cut by a now-stale update.
-    expect(removalsWhenWaiterResolved).toBe(
-      removeQueuedMessagesByDedupeKeyPrefix.mock.calls.length
-    );
-    // An update that had already left the queue for PREPARING is refused at admission instead.
-    expect(superseded()).toBe(true);
   });
 
   test("reawakened child stays active through compaction and settles from its correlated follow-up", async () => {
@@ -2282,7 +2156,7 @@ describe("TaskService", () => {
       // The reawakened turn stays accepted, so peers can still address the child.
       expect(
         workspaceTurnManagerFor(taskService).getLiveWorkspaceTurnRegistration(childTaskId)
-      ).toEqual({
+      ).toMatchObject({
         handleId: "wst_rewakehandle",
         ownerWorkspaceId: parentWorkspaceId,
         accepted: true,

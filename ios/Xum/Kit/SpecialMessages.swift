@@ -233,7 +233,7 @@ extension SpecialMessage {
         var payloadMessageId: String?
     }
 
-    static let peerRelationships: Set<String> = ["sibling", "descendant", "unrelated", "main_chat", "side_chat", "tagged"]
+    static let peerRelationships: Set<String> = ["sibling", "descendant", "ancestor", "unrelated", "main_chat", "side_chat", "tagged"]
 
     /// getValidAgentPeerMessageMeta / getValidAgentPeerTriggerMeta: corrupted attribution fails closed.
     static func peerAttribution(_ value: JSONValue?, requireType: Bool) -> PeerAttribution? {

@@ -1,17 +1,18 @@
 /**
- * Loop protection for instance-wide agent peer messaging: task_send_message sends whose target is
- * NOT the sender's descendant (siblings/cousins, ancestors, or unrelated workspaces).
- * Parent→descendant guidance is unthrottled and unaffected by these constants.
+ * Loop protection for instance-wide agent messaging: every task_send_message send except a
+ * creator's send to its own sub-agent. These bound loops between agents that do not own each
+ * other; a creator correcting its own sub-agent must not be refused (TaskService
+ * sendAgentMessageToDescendant).
  *
  * All counters live in-memory on TaskService (mirroring consecutiveAutoResumes): a restart clears
  * them, which is an accepted tradeoff — peer messages have no durable crash replay either.
  */
 
-/** Max peer/ancestor sends per sender→target pair within PEER_MESSAGE_RATE_WINDOW_MS. */
+/** Max sends per sender→target pair within PEER_MESSAGE_RATE_WINDOW_MS. */
 export const PEER_MESSAGE_RATE_LIMIT_MAX = 5;
 export const PEER_MESSAGE_RATE_WINDOW_MS = 60_000;
 
-/** Max peer/ancestor sends per target across all senders (catches many-sender flooding). */
+/** Max sends per target across all senders (catches many-sender flooding). */
 export const PEER_MESSAGE_TARGET_RATE_LIMIT_MAX = 10;
 
 /** Identical (sender, target, trimmed text) within this window is refused as a duplicate. */
@@ -26,43 +27,6 @@ export const MAX_QUEUED_PEER_MESSAGES_PER_TARGET = 10;
  * trigger's muxMetadata carries a workspace-turn correlation instead of peer attribution.
  */
 export const AGENT_PEER_MESSAGE_DEDUPE_PREFIX = "agent-msg:";
-
-/**
- * Queue dedupe-key prefix for incremental `agent_report` updates queued behind a busy parent.
- * Full key: `agent-report:<child>:<toolCallId>` for a child's original run, or
- * `agent-report:<child>:<executionId>:<toolCallId>` while a reawakened child runs as a
- * workspace-turn continuation, so a terminal settlement can drop exactly the updates that
- * execution superseded (a successor execution's updates keep their own prefix).
- */
-export const AGENT_REPORT_PROGRESS_DEDUPE_PREFIX = "agent-report:";
-
-/**
- * Queue dedupe-key prefix for an `agent_report` from a turn whose end its parent does not see: a
- * silent late turn (a reported child's own monitor wake, with a bash-only parent), or a turn of a
- * reactivated child whose own background processes hold its reply:
- * `agent-report-late:<child>:<toolCallId>`. It is the parent's only news of that turn, so no
- * settlement's removal of the prefix above may match it. A newer update removes the child's
- * queued one, so at most one waits per child.
- */
-export const AGENT_REPORT_LATE_DEDUPE_PREFIX = "agent-report-late:";
-
-/** onCanceled reason for a queued late update that a newer one from the same child replaced. */
-export const AGENT_REPORT_LATE_REPLACED_REASON =
-  "Late sub-agent update replaced by a newer one from the same sub-agent.";
-
-/** Prefix matching every queued incremental update from one child (optionally one execution). */
-export function agentReportProgressDedupePrefix(
-  childWorkspaceId: string,
-  executionId?: string
-): string {
-  return executionId == null
-    ? `${AGENT_REPORT_PROGRESS_DEDUPE_PREFIX}${childWorkspaceId}:`
-    : `${AGENT_REPORT_PROGRESS_DEDUPE_PREFIX}${childWorkspaceId}:${executionId}:`;
-}
-
-/** onCanceled reason for queued incremental updates dropped by the child's terminal outcome. */
-export const AGENT_REPORT_PROGRESS_SUPERSEDED_REASON =
-  "Incremental sub-agent update superseded by the terminal report.";
 
 /**
  * Queue dedupe-key prefix for synthetic prompts that ask a child task to finish

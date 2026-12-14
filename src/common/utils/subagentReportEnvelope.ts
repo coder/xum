@@ -23,12 +23,9 @@ export interface SubagentReportEnvelope {
 
 export const SUBAGENT_FAILURE_ENVELOPE_TAG = "<mux_subagent_failure>";
 
-// Fallback titles for untitled reports; the matcher lives here so consumers (timeline dedupe) can
-// treat them as absent titles without drifting from the builders.
-export function subagentUpdateFallbackTitle(agentType: string): string {
-  return `Subagent (${agentType}) update`;
-}
-
+// Fallback title for untitled reports; the matcher lives here so consumers (timeline dedupe) can
+// treat it as an absent title without drifting from the builder. It also matches the "update"
+// title of legacy in_progress rows, which old histories still hold.
 export function subagentReportFallbackTitle(agentType: string): string {
   return `Subagent (${agentType}) report`;
 }

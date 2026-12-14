@@ -1,18 +1,16 @@
 /**
  * Bash-only: a parent waits on its child in a blocking `xum tool task` or
- * `xum tool task_send_message --wait` call, which prints the child's final report. The child's
- * progress updates (agent_report) reach that parent as wakes, as they reach a parent in flat mode,
- * and the final report still reaches the parent once: through the call alone.
+ * `xum tool task_send_message --wait` call, which prints the child's final report. The final
+ * report reaches the parent once: through the call alone.
  */
 import * as path from "path";
 import { afterEach, beforeEach, describe, expect, mock, spyOn, test } from "bun:test";
 import type { ToolExecutionOptions } from "ai";
-import type { Config, Workspace as WorkspaceConfigEntry } from "@/node/config";
+import type { Config } from "@/node/config";
 import { Ok, type Result } from "@/common/types/result";
 import type { StreamEndEvent } from "@/common/types/stream";
 import { createMuxMessage } from "@/common/types/message";
 import { bridgedCallContext } from "@/node/services/xumToolBridge/bridgedCall";
-import { createAgentReportTool } from "@/node/services/tools/agent_report";
 import { createTaskTool } from "@/node/services/tools/task";
 import { createTaskSendMessageTool } from "@/node/services/tools/task_send_message";
 import { createTestToolConfig } from "@/node/services/tools/testHelpers";
@@ -54,7 +52,7 @@ function bridgedOptions(): ToolExecutionOptions<unknown> {
   };
 }
 
-describe("TaskService progress reports to a parent in a blocking xum tool call", () => {
+describe("TaskService final report to a parent in a blocking xum tool call", () => {
   let rootDir: string;
   beforeEach(async () => {
     rootDir = await createTaskServiceTestRoot();
@@ -63,7 +61,7 @@ describe("TaskService progress reports to a parent in a blocking xum tool call",
     await removeTaskServiceTestRoot(rootDir);
   });
 
-  async function setup(child: Partial<WorkspaceConfigEntry> = {}) {
+  async function setup() {
     const config: Config = await createTestConfig(rootDir);
     const projectPath = path.join(rootDir, "repo");
     await saveWorkspacesWithCheckouts(
@@ -76,7 +74,6 @@ describe("TaskService progress reports to a parent in a blocking xum tool call",
           parentWorkspaceId: PARENT,
           agentType: "explore",
           taskStatus: "running",
-          ...child,
         }),
       ],
       testTaskSettings()
@@ -104,12 +101,6 @@ describe("TaskService progress reports to a parent in a blocking xum tool call",
       taskService,
     });
 
-    /** The child calls `xum tool agent_report`; returns the tool's result. */
-    const agentReport = (reportMarkdown: string) =>
-      (createAgentReportTool(toolConfig(CHILD)) as unknown as ExecutableTool).execute(
-        { reportMarkdown, title: null },
-        { toolCallId: "progress-1", messages: [], context: undefined }
-      );
     /** The child's stream ends with its final report. */
     const finalReport = async (reportMarkdown: string) => {
       const partial = createMuxMessage(
@@ -138,7 +129,6 @@ describe("TaskService progress reports to a parent in a blocking xum tool call",
     return {
       taskService,
       toolConfig,
-      agentReport,
       finalReport,
       parentWakes,
       parentReportRows,
@@ -180,27 +170,18 @@ describe("TaskService progress reports to a parent in a blocking xum tool call",
   }
 
   test.each(Object.keys(blockingCalls) as Array<keyof typeof blockingCalls>)(
-    "a child's update wakes a parent in %s, and the final report reaches the call alone",
+    "a child's final report reaches a parent in %s through the call alone",
     async (callName) => {
       const ctx = await setup();
       const call = blockingCalls[callName](ctx);
       call.catch(() => undefined);
       await untilWaiting(ctx.taskService);
 
-      const result = await ctx.agentReport("Found a correctness issue.");
-
-      // The tool says the update was sent, and the parent got it.
-      expect(result).toEqual({ success: true, message: "Update sent to the parent workspace." });
-      const wakes = ctx.parentWakes();
-      expect(wakes).toHaveLength(1);
-      expect(wakes[0]).toContain("Found a correctness issue.");
-      expect(wakes[0]).toContain('"status": "in_progress"');
-
       await ctx.finalReport("Final answer: two issues.");
 
       expect(await call).toMatchObject({ reportMarkdown: "Final answer: two issues." });
       // No second copy of the final report: no report row, no report wake, no resumed stream.
-      expect(ctx.parentWakes()).toHaveLength(1);
+      expect(ctx.parentWakes()).toEqual([]);
       expect(await ctx.parentReportRows()).toEqual([]);
       expect(ctx.resumeStream).not.toHaveBeenCalledWith(
         PARENT,
@@ -209,19 +190,4 @@ describe("TaskService progress reports to a parent in a blocking xum tool call",
       );
     }
   );
-
-  test("a workflow-owned child's update still wakes no one while a blocking call waits", async () => {
-    const ctx = await setup({
-      workflowTask: { runId: "wfr_progress", stepId: "collect", outputSchema: {} },
-    });
-    const hold = ctx.taskService.holdNextAgentReport(CHILD, PARENT);
-
-    await ctx.taskService.reportAgentProgress(CHILD, "workflow-progress", {
-      reportMarkdown: "Structured workflow update submitted.",
-      structuredOutput: { claims: ["verified"] },
-    });
-    hold.release();
-
-    expect(ctx.parentWakes()).toEqual([]);
-  });
 });

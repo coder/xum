@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import assert from "@/common/utils/assert";
 import type { MuxMessage, MuxMessageMetadata } from "@/common/types/message";
 import { createMuxMessage } from "@/common/types/message";
+import { getAuthenticAgentPeerPayload } from "@/common/utils/agentMessageEnvelope";
 import type { HistoryService } from "@/node/services/historyService";
 import type { Result } from "@/common/types/result";
 import { Ok, Err } from "@/common/types/result";
@@ -443,7 +444,7 @@ export class MockAiStreamPlayer {
       return Err({ type: "unknown", raw: "Mock AI expected a user message" });
     }
 
-    const latestText = this.extractText(latest);
+    const latestText = this.extractAnsweredText(latest, messages);
 
     this.recordLastPrompt(workspaceId, messages);
     // Always update last model to avoid stale state between requests
@@ -1234,6 +1235,22 @@ export class MockAiStreamPlayer {
 
     // Clear event queue to prevent any pending events from processing
     active.eventQueue = [];
+  }
+
+  /**
+   * The text a model answers: an agent message's own text when the user row is its trigger
+   * (the trigger names its payload row, which the request replays as a tool result), else the
+   * row's text. Mock markers inside a message sent with task_send_message keep working.
+   */
+  private extractAnsweredText(latest: MuxMessage, messages: MuxMessage[]): string {
+    const text = this.extractText(latest);
+    for (let index = messages.length - 1; index >= 0; index -= 1) {
+      const row = messages[index];
+      if (row.role !== "assistant" || !text.includes(row.id)) continue;
+      const delivered = getAuthenticAgentPeerPayload(row);
+      if (delivered != null) return delivered.envelope.message;
+    }
+    return text;
   }
 
   private extractText(message: MuxMessage): string {

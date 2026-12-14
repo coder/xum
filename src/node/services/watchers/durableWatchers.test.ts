@@ -223,7 +223,7 @@ describe("bash monitor.durable", () => {
       location: { value: "remote" },
     }) as ToolConfiguration["runtime"];
     const cases: Array<[string, BashToolArgs, ToolConfiguration]> = [
-      ["sub-agent", durableArgs(), { ...config, enableAgentReport: true }],
+      ["sub-agent", durableArgs(), { ...config, isSubagent: true }],
       ["remote runtime", durableArgs(), { ...config, runtime: remote }],
       [
         "multi-project",

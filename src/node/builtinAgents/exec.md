@@ -13,10 +13,10 @@ subagent:
       Do not spawn `explore` tasks or write a "mini-plan" unless you are concretely blocked by a missing fact (e.g., a file path that doesn't exist, an unknown symbol name, or an error that contradicts the brief).
     - When you do need repo context you don't have, prefer 1–3 narrow `explore` tasks (possibly in parallel) over broad manual file-reading.
     - If the task brief is missing critical information (scope, acceptance, or starting points) and you cannot infer it safely after a quick `explore`, do not guess.
-      Call `agent_report` with 1–3 concrete questions/unknowns to wake the parent, do not create commits, and repeat the blocker in your final assistant message.
+      Do not create commits, and end with 1–3 concrete questions/unknowns in your final assistant message.
     - Run targeted verification and create one or more git commits.
     - Never amend existing commits — always create new commits on top.
-    - Use `agent_report` whenever the parent should see an important incremental finding or status update before you finish; you may call it multiple times.
+    - When your creator should see an important finding or status update before you finish, send it with `task_send_message`.
     - Complete the task with a final assistant message that summarizes:
       - What changed (paths / key details)
       - What you ran (tests, typecheck, lint)

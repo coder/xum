@@ -1768,7 +1768,7 @@ describe("task tool", () => {
 
     const tool = createTaskTool({
       ...baseConfig,
-      enableAgentReport: true,
+      isSubagent: true,
       taskService,
     });
 

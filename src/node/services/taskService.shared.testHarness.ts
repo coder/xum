@@ -136,6 +136,7 @@ export async function registerLiveWorkspaceTurnHandle(
     handleId,
     ownerWorkspaceId,
     accepted: source === "accepted",
+    createdAt: "2026-08-24T00:00:00.000Z",
   });
 }
 

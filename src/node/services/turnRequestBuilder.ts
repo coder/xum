@@ -1,5 +1,6 @@
 import { lazyFileToolSandboxGate } from "@/node/services/agentSandbox/fileToolSandbox";
 import { nodeClock, type HostClock } from "@/node/utils/hostClock";
+import { buildAgentTaskIndex, isMessagingIsolatedUsingIndex } from "@/node/services/agentTaskIndex";
 import { withExecutionScope } from "./tools/withExecutionScope";
 import { getArtifactShelfRoot } from "@/node/services/artifactShelf";
 import { usesInstallationScopedPlans } from "@/common/utils/planStorage";
@@ -1041,6 +1042,8 @@ interface SystemPromptToolset {
   statusUpdateToolAvailable: boolean;
   /** Bash-only: the common tools the bridge serves; flat turns show no `xum tool` command. */
   commonXumTools: readonly CommonXumTool[];
+  /** A sub-agent that can call task_send_message: its prompt names its creator. */
+  creatorReachable: boolean;
 }
 
 /**
@@ -1052,15 +1055,22 @@ interface SystemPromptToolset {
 function systemPromptToolsetOf(
   tools: Record<string, Tool>,
   activeToolPolicy: ToolPolicy | undefined,
-  bridged: Readonly<Record<string, Tool>> | undefined
+  bridged: Readonly<Record<string, Tool>> | undefined,
+  creatorMessagingAllowed: boolean
 ): SystemPromptToolset {
+  const commonXumTools = bridged === undefined ? [] : commonXumToolsOf(bridgedToolNames(bridged));
   return {
     memoryToolAvailable: tools.memory !== undefined,
     statusUpdateToolAvailable: statusUpdateUsable(
       tools.status_update !== undefined,
       activeToolPolicy
     ),
-    commonXumTools: bridged === undefined ? [] : commonXumToolsOf(bridgedToolNames(bridged)),
+    commonXumTools,
+    creatorReachable:
+      creatorMessagingAllowed &&
+      (bridged === undefined
+        ? toolUsable("task_send_message", tools.task_send_message !== undefined, activeToolPolicy)
+        : commonXumTools.includes("task_send_message")),
   };
 }
 
@@ -1079,12 +1089,66 @@ function expectedCommonXumTools(
   return commonXumToolsOf(applyToolPolicyToNames(registered, activeToolPolicy));
 }
 
+/**
+ * The output schema agent_report takes, if any. A pre-upgrade workflow task whose schema strict
+ * validation now rejects gets none: its final report needs no structured output.
+ */
+function agentReportOutputSchema(metadata: WorkspaceMetadata, legacyInvalid: boolean): unknown {
+  return legacyInvalid ? undefined : metadata.workflowTask?.outputSchema;
+}
+
+/**
+ * Whether a sub-agent may message its creator. A workflow-owned or best-of task's sends are
+ * refused, and so are those of a task under one, so its prompt names no creator.
+ */
+function isCreatorMessagingAllowed(
+  metadata: WorkspaceMetadata,
+  isSubagentWorkspace: boolean,
+  cfg: ReturnType<Config["loadConfigOrDefault"]>,
+  config: Pick<Config, "getLegacyTaskVariantGroup">
+): boolean {
+  if (!isSubagentWorkspace || metadata.workflowTask != null || metadata.bestOf != null) {
+    return false;
+  }
+  return (
+    metadata.parentWorkspaceId == null ||
+    !isMessagingIsolatedUsingIndex(buildAgentTaskIndex(cfg), metadata.parentWorkspaceId, (id) =>
+      config.getLegacyTaskVariantGroup(id)
+    )
+  );
+}
+
+/**
+ * Whether a sub-agent will have task_send_message, before the toolset exists, as
+ * systemPromptToolsetOf finds it after policy. A wrong guess costs only the post-policy rebuild.
+ */
+function expectedCreatorReachable(
+  creatorMessagingAllowed: boolean,
+  toolMode: ToolMode,
+  activeToolPolicy: ToolPolicy | undefined,
+  commonXumTools: readonly CommonXumTool[]
+): boolean {
+  if (!creatorMessagingAllowed) return false;
+  return toolMode === "bashOnly"
+    ? commonXumTools.includes("task_send_message")
+    : toolUsable("task_send_message", true, activeToolPolicy);
+}
+
 /** Whether a registered status_update survives the active tool policy (see above). */
 function statusUpdateUsable(
   registered: boolean,
   activeToolPolicy: ToolPolicy | undefined
 ): boolean {
-  return registered && applyToolPolicyToNames(["status_update"], activeToolPolicy).length > 0;
+  return toolUsable("status_update", registered, activeToolPolicy);
+}
+
+/** Whether a registered tool survives the active tool policy (see systemPromptToolsetOf). */
+function toolUsable(
+  name: string,
+  registered: boolean,
+  activeToolPolicy: ToolPolicy | undefined
+): boolean {
+  return registered && applyToolPolicyToNames([name], activeToolPolicy).length > 0;
 }
 
 /**
@@ -1106,7 +1170,8 @@ function sameSystemPromptToolset(a: SystemPromptToolset, b: SystemPromptToolset)
   return (
     a.memoryToolAvailable === b.memoryToolAvailable &&
     a.statusUpdateToolAvailable === b.statusUpdateToolAvailable &&
-    a.commonXumTools.join() === b.commonXumTools.join()
+    a.commonXumTools.join() === b.commonXumTools.join() &&
+    a.creatorReachable === b.creatorReachable
   );
 }
 
@@ -2968,15 +3033,33 @@ export class TurnRequestBuilder {
         statusPageAgent: toolset.statusUpdateToolAvailable,
         toolMode: promptToolMode,
         commonXumTools: toolset.commonXumTools,
+        creatorReachable: toolset.creatorReachable,
       });
 
     // Build provisional agent context before tool policy finalizes the toolset.
     // Rebuild after policy application so guidance only describes available tools.
     const buildStreamSystemContextStartedAt = this.hostClock.nowMs();
+    const creatorMessagingAllowed = isCreatorMessagingAllowed(
+      metadata,
+      isSubagentWorkspace,
+      cfg,
+      this.dependencies.config
+    );
+    const prePolicyCommonXumTools = expectedCommonXumTools(
+      toolMode,
+      effectiveToolPolicy,
+      memoryToolEligible
+    );
     const prePolicyToolset: SystemPromptToolset = {
       memoryToolAvailable: memoryToolEligible,
       statusUpdateToolAvailable: statusPageAgentActive,
-      commonXumTools: expectedCommonXumTools(toolMode, effectiveToolPolicy, memoryToolEligible),
+      commonXumTools: prePolicyCommonXumTools,
+      creatorReachable: expectedCreatorReachable(
+        creatorMessagingAllowed,
+        toolMode,
+        effectiveToolPolicy,
+        prePolicyCommonXumTools
+      ),
     };
     const prePolicyStreamSystemContext = await buildStreamSystemContextForToolset(prePolicyToolset);
     recordStartupPhaseTiming("buildStreamSystemContextMs", buildStreamSystemContextStartedAt);
@@ -3430,11 +3513,12 @@ export class TurnRequestBuilder {
       goalKickoffModel: modelString,
       statusUpdateFallbackModel: modelString,
       goalToolContext,
-      // Only child workspaces (tasks) can report to a parent.
-      enableAgentReport: Boolean(metadata.parentWorkspaceId),
+      isSubagent: Boolean(metadata.parentWorkspaceId),
       scratchWorkspace: metadata.kind === "scratch",
-      workflowAgentOutputSchema: metadata.workflowTask?.outputSchema,
-      allowLegacyInvalidWorkflowAgentOutputSchema,
+      workflowAgentOutputSchema: agentReportOutputSchema(
+        metadata,
+        allowLegacyInvalidWorkflowAgentOutputSchema
+      ),
       recordFileState,
       recordProposedPlan,
       onConfigChanged: () => this.dependencies.providerService.notifyConfigChanged(),
@@ -3700,7 +3784,8 @@ export class TurnRequestBuilder {
         const attemptToolset = systemPromptToolsetOf(
           callableTools(),
           effectiveToolPolicy,
-          bridgeTools
+          bridgeTools,
+          creatorMessagingAllowed
         );
         const canReuseSystemContext =
           options.reusePrePolicySystemContext &&
