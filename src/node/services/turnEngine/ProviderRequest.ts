@@ -75,6 +75,7 @@ export interface StreamRequestOptions {
   toolPolicy?: ToolPolicy;
   hasQueuedMessages?: (dispatchMode?: "tool-end" | "turn-end") => boolean;
   getQueuedInputStopCause?: () => QueuedInputStopCause | undefined;
+  queueSettledStepInput?: () => Promise<void>;
   headers?: Record<string, string | undefined>;
   onChunk?: StreamTextOnChunk;
   onStepMessages?: (messages: ModelMessage[]) => void;
@@ -319,6 +320,7 @@ export class ProviderRequest {
       toolPolicy,
       hasQueuedMessages,
       getQueuedInputStopCause,
+      queueSettledStepInput,
       headers,
       onChunk,
       onStepMessages,
@@ -380,6 +382,7 @@ export class ProviderRequest {
         Object.keys(streamCallSettings).length > 0 ? streamCallSettings : undefined,
       hasQueuedMessages,
       getQueuedInputStopCause,
+      queueSettledStepInput,
       onChunk,
       onStepMessages,
       onStepSettled,

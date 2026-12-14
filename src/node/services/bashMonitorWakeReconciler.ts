@@ -151,7 +151,11 @@ export interface BashMonitorWakeReconcilerRegistry extends Pick<
   ): Promise<void> | void;
 }
 
-export type BashMonitorWakeDispatchOutcome = "in-flight" | "deferred";
+/**
+ * "queued": the wake waits in its owner's queue as the successor of a turn it cut at a settled
+ * step; its acceptance comes when the queue dispatches it.
+ */
+export type BashMonitorWakeDispatchOutcome = "in-flight" | "queued" | "deferred";
 
 export interface BashMonitorWakeDispatch {
   ownerWorkspaceId: string;
@@ -223,8 +227,13 @@ interface DispatchState {
   signals: readonly DerivedSignal[];
   /** Row durable and consumption at least owed. */
   accepted: boolean;
-  /** onWake returned: the send is streaming or has exited and can no longer be withdrawn. */
+  /**
+   * onWake returned: the send is streaming or has exited and can no longer be withdrawn, or it is
+   * queued (see `queued`).
+   */
   settled: boolean;
+  /** Queued as the successor of the turn it cut (outcome "queued"); see reconcileOnce. */
+  queued?: true;
 }
 
 /** Identity a persisted wake row carries per process, see buildMetadata. */
@@ -780,6 +789,17 @@ export class BashMonitorWakeReconciler {
       if (state.dispatch?.signature === signature && !state.dispatch.controller.signal.aborted) {
         return undefined;
       }
+      // A queued wake already ended its turn's step: withdrawn for newer facts, it would leave
+      // that turn without a successor (#4065). Newer facts wake after its acceptance; only the
+      // consumption of what it names, a Stop or a discard withdraws it.
+      const outstanding = new Set(signals.map((signal) => signal.key));
+      if (
+        state.dispatch?.queued === true &&
+        !state.dispatch.controller.signal.aborted &&
+        state.dispatch.signals.every((signal) => outstanding.has(signal.key))
+      ) {
+        return undefined;
+      }
       state.dispatch?.controller.abort();
       const next: DispatchState = {
         id: randomUUID(),
@@ -806,7 +826,7 @@ export class BashMonitorWakeReconciler {
         ...newestJobStart(dispatch.signals),
       });
       if (outcome === "deferred") await this.defer(ownerWorkspaceId, dispatch);
-      else await this.settle(ownerWorkspaceId, dispatch);
+      else await this.settle(ownerWorkspaceId, dispatch, outcome === "queued");
     } catch (error) {
       await this.locks.withLock(ownerWorkspaceId, () => {
         const state = this.state(ownerWorkspaceId);
@@ -824,9 +844,14 @@ export class BashMonitorWakeReconciler {
       return Promise.resolve();
     });
   }
-  private async settle(ownerWorkspaceId: string, dispatch: DispatchState): Promise<void> {
+  private async settle(
+    ownerWorkspaceId: string,
+    dispatch: DispatchState,
+    queued: boolean
+  ): Promise<void> {
     await this.locks.withLock(ownerWorkspaceId, () => {
       dispatch.settled = true;
+      if (queued && !dispatch.accepted) dispatch.queued = true;
       this.release(ownerWorkspaceId, dispatch);
       return Promise.resolve();
     });
