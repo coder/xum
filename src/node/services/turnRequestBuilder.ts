@@ -3459,12 +3459,6 @@ export class TurnRequestBuilder {
       // Only child workspaces (tasks) can report to a parent.
       enableAgentReport: Boolean(metadata.parentWorkspaceId),
       scratchWorkspace: metadata.kind === "scratch",
-      // Workflow-owned workers are excluded: they hand results to WorkflowRunner through the
-      // journal path.
-      enableFamilyMessaging:
-        Boolean(metadata.parentWorkspaceId) &&
-        metadata.workflowTask == null &&
-        isRlmModeEnabled(isExperimentEnabled),
       workflowAgentOutputSchema: metadata.workflowTask?.outputSchema,
       allowLegacyInvalidWorkflowAgentOutputSchema,
       recordFileState,
