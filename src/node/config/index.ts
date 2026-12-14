@@ -1021,6 +1021,16 @@ function normalizeBirthStamp(
   return rest;
 }
 
+/**
+ * Load-time repairs of task-tree links: shared checkouts follow their owner's path, and legacy rows
+ * name their creator. Returns whether any row changed, so load persists the repair.
+ */
+function deriveTaskTreeLinks(projects: Map<string, ProjectConfig>): boolean {
+  const checkoutsChanged = deriveSharedTaskCheckouts(projects);
+  const creatorsChanged = backfillCreatorWorkspaceIds(projects);
+  return checkoutsChanged || creatorsChanged;
+}
+
 const HAND_EDITABLE_STRING_PROJECT_FIELDS = [
   "customInstructions",
   "codeWorkspaceSyncPath",
@@ -3155,10 +3165,7 @@ export class Config {
       configModified = true;
     }
 
-    if (deriveSharedTaskCheckouts(projectsMap)) {
-      configModified = true;
-    }
-    if (backfillCreatorWorkspaceIds(projectsMap)) {
+    if (deriveTaskTreeLinks(projectsMap)) {
       configModified = true;
     }
 

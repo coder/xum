@@ -10,6 +10,7 @@ import assert from "node:assert/strict";
 import { MutexMap } from "@/node/utils/concurrency/mutexMap";
 import { isModelHiddenMessage } from "@/common/utils/messages/modelHiddenMessages";
 import { type Config, type Workspace as WorkspaceConfigEntry } from "@/node/config";
+import { isNameableCreator, workspaceIdsOf } from "@/node/config/creatorWorkspaceIds";
 import type { AIService } from "@/node/services/aiService";
 import type { StreamManager } from "@/node/services/streamManager";
 import {
@@ -930,6 +931,47 @@ function isExemptFromUncorrelatedSupersede(event: StreamEndEvent): boolean {
   return event.metadata.agentId === "compact" || event.metadata.mode === "compact";
 }
 
+/** A row with no creator link that is not a sub-agent (config load names a sub-agent's). */
+function awaitsDelegatedCreator(row: WorkspaceConfigEntry): row is WorkspaceConfigEntry & {
+  id: string;
+} {
+  return row.id != null && row.creatorWorkspaceId == null && row.parentWorkspaceId == null;
+}
+
+/**
+ * A row with no creator link whose tags claim a creating handle and an owner that still exists.
+ * Config loading keeps tag values as written, so a hand-edited tag can be a non-string.
+ */
+function claimedDelegatedCreator(
+  row: WorkspaceConfigEntry,
+  workspaceIds: ReadonlySet<string>
+): { workspaceId: string; handleId: string; ownerId: string } | null {
+  if (!awaitsDelegatedCreator(row)) return null;
+  const handleId: unknown = row.tags?.[WORKSPACE_TURN_TASK_TAGS.handle];
+  const ownerId: unknown = row.tags?.[WORKSPACE_TURN_TASK_TAGS.ownerWorkspaceId];
+  if (typeof handleId !== "string" || !isWorkspaceTurnTaskId(handleId)) return null;
+  if (typeof ownerId !== "string" || !isNameableCreator(row, ownerId, workspaceIds)) return null;
+  return { workspaceId: row.id, handleId, ownerId };
+}
+
+/** Store each confirmed creator that still exists on a row that still has no link; returns their IDs. */
+function storeDelegatedTargetCreators(
+  config: ProjectsConfig,
+  creatorById: ReadonlyMap<string, string>
+): string[] {
+  const rows = [...config.projects.values()].flatMap((project) => project.workspaces);
+  const workspaceIds = workspaceIdsOf(rows);
+  const filledIds: string[] = [];
+  for (const row of rows) {
+    if (!awaitsDelegatedCreator(row)) continue;
+    const creatorId = creatorById.get(row.id);
+    if (!isNameableCreator(row, creatorId, workspaceIds)) continue;
+    row.creatorWorkspaceId = creatorId;
+    filledIds.push(row.id);
+  }
+  return filledIds;
+}
+
 export class WorkspaceTurnManager {
   private readonly workspaceTurnSettlementLocks = new MutexMap<string>();
   /**
@@ -1177,39 +1219,11 @@ export class WorkspaceTurnManager {
       const rows = [...this.config.loadConfigOrDefault().projects.values()].flatMap(
         (project) => project.workspaces
       );
-      const workspaceIds = new Set(rows.flatMap((row) => (row.id != null ? [row.id] : [])));
-      const creatorById = new Map<string, string>();
-      for (const row of rows) {
-        if (row.id == null || row.creatorWorkspaceId != null || row.parentWorkspaceId != null) {
-          continue;
-        }
-        // Config loading keeps tag values as written, so a hand-edited tag can be a non-string.
-        const handleId: unknown = row.tags?.[WORKSPACE_TURN_TASK_TAGS.handle];
-        const ownerId: unknown = row.tags?.[WORKSPACE_TURN_TASK_TAGS.ownerWorkspaceId];
-        if (typeof handleId !== "string" || !isWorkspaceTurnTaskId(handleId)) continue;
-        if (typeof ownerId !== "string" || ownerId === row.id || !workspaceIds.has(ownerId)) {
-          continue;
-        }
-        const record = await this.taskHandleStore
-          .getWorkspaceTurn(ownerId, handleId)
-          .catch(() => null);
-        if (record?.createdWorkspace === true && record.workspaceId === row.id) {
-          creatorById.set(row.id, ownerId);
-        }
-      }
+      const creatorById = await this.confirmDelegatedTargetCreators(rows);
       if (creatorById.size === 0) return;
-      const filledIds: string[] = [];
+      let filledIds: string[] = [];
       await this.config.editConfig((config) => {
-        filledIds.length = 0;
-        const liveRows = [...config.projects.values()].flatMap((project) => project.workspaces);
-        const liveIds = new Set(liveRows.flatMap((row) => (row.id != null ? [row.id] : [])));
-        for (const row of liveRows) {
-          const creatorId = row.id != null ? creatorById.get(row.id) : undefined;
-          if (row.id == null || creatorId == null || !liveIds.has(creatorId)) continue;
-          if (row.creatorWorkspaceId != null || row.parentWorkspaceId != null) continue;
-          row.creatorWorkspaceId = creatorId;
-          filledIds.push(row.id);
-        }
+        filledIds = storeDelegatedTargetCreators(config, creatorById);
         return config;
       });
       // Clients that already listed these rows learn their new creator now, not at the next load.
@@ -1219,6 +1233,25 @@ export class WorkspaceTurnManager {
         error: getErrorMessage(error),
       });
     }
+  }
+
+  /** Each claimed creator that the claimed handle's record confirms, by target workspace ID. */
+  private async confirmDelegatedTargetCreators(
+    rows: readonly WorkspaceConfigEntry[]
+  ): Promise<Map<string, string>> {
+    const workspaceIds = workspaceIdsOf(rows);
+    const creatorById = new Map<string, string>();
+    for (const row of rows) {
+      const claim = claimedDelegatedCreator(row, workspaceIds);
+      if (claim == null) continue;
+      const record = await this.taskHandleStore
+        .getWorkspaceTurn(claim.ownerId, claim.handleId)
+        .catch(() => null);
+      if (record?.createdWorkspace === true && record.workspaceId === claim.workspaceId) {
+        creatorById.set(claim.workspaceId, claim.ownerId);
+      }
+    }
+    return creatorById;
   }
 
   /**

@@ -1,4 +1,4 @@
-import type { ProjectConfig } from "@/common/types/project";
+import type { ProjectConfig, Workspace } from "@/common/types/project";
 
 /**
  * Load-time backfill of `creatorWorkspaceId` for rows written before the field existed. A legacy
@@ -14,27 +14,36 @@ import type { ProjectConfig } from "@/common/types/project";
  * changed, so load persists the backfill.
  */
 export function backfillCreatorWorkspaceIds(projects: Map<string, ProjectConfig>): boolean {
-  const workspaceIds = new Set<string>();
-  for (const project of projects.values()) {
-    for (const workspace of project.workspaces) {
-      if (workspace.id) workspaceIds.add(workspace.id);
-    }
-  }
-
+  const rows = [...projects.values()].flatMap((project) => project.workspaces);
+  const workspaceIds = workspaceIdsOf(rows);
   let changed = false;
-  for (const project of projects.values()) {
-    for (const workspace of project.workspaces) {
-      const stored: unknown = workspace.creatorWorkspaceId;
-      if (typeof stored === "string" && stored.length > 0) continue;
-      if (Object.hasOwn(workspace, "creatorWorkspaceId")) {
-        delete workspace.creatorWorkspaceId;
-        changed = true;
-      }
-      const creatorId = workspace.parentWorkspaceId ?? workspace.delegatedCreation?.ownerWorkspaceId;
-      if (creatorId == null || creatorId === workspace.id || !workspaceIds.has(creatorId)) continue;
-      workspace.creatorWorkspaceId = creatorId;
-      changed = true;
-    }
+  for (const row of rows) {
+    if (backfillRow(row, workspaceIds)) changed = true;
   }
   return changed;
+}
+
+/** The IDs of every row, for "does this creator still exist". */
+export function workspaceIdsOf(rows: readonly Workspace[]): Set<string> {
+  return new Set(rows.flatMap((row) => (row.id ? [row.id] : [])));
+}
+
+/** Whether `creatorId` may be stored on `row`: an existing workspace other than the row itself. */
+export function isNameableCreator(
+  row: Workspace,
+  creatorId: string | undefined,
+  workspaceIds: ReadonlySet<string>
+): creatorId is string {
+  return creatorId != null && creatorId !== row.id && workspaceIds.has(creatorId);
+}
+
+function backfillRow(row: Workspace, workspaceIds: ReadonlySet<string>): boolean {
+  const stored: unknown = row.creatorWorkspaceId;
+  if (typeof stored === "string" && stored.length > 0) return false;
+  const droppedMalformed = Object.hasOwn(row, "creatorWorkspaceId");
+  delete row.creatorWorkspaceId;
+  const creatorId = row.parentWorkspaceId ?? row.delegatedCreation?.ownerWorkspaceId;
+  if (!isNameableCreator(row, creatorId, workspaceIds)) return droppedMalformed;
+  row.creatorWorkspaceId = creatorId;
+  return true;
 }
