@@ -8,15 +8,18 @@
  * ```ts
  * needsTodoTurnEndNudge(a write, [{ "Add tests", pending }]) // → true
  * needsTodoTurnEndNudge(a write, [{ "Add tests", pending, waitingOn: "CI" }]) // → false
- * needsTodoTurnEndNudge(a write, [{ "Merge the PR (waits on CI)", pending }]) // → false
+ * needsTodoTurnEndNudge(a write, [{ "Merge the PR (WAITS on CI)", pending }]) // → false
+ * needsTodoTurnEndNudge(a write, [{ "Merge after review", pending }]) // → true
  * needsTodoTurnEndNudge(a refused todo_write, [{ "Add tests", pending }]) // → false
  * needsTodoTurnEndNudge(a bash-only reply that ran no bash call) // → false, no side-log read (open)
  * streamStartedByUserMessage({ automatic: true, synthetic: true }) // → false: a machine wake
  * ```
  *
- * Why does an open "Fix the await in fetchUser" still earn the nudge when "Wait for the deploy to
- * finish" does not? The text gives a wait reason only when it says what the item waits on: a word
- * that merely contains "wait" names work, and so do "blockedBy" and "Stop the watchers".
+ * Why does "Retry until the test passes" get no nudge while "Merge after review" gets one? The
+ * text clause is the rule the backtest measured, R8's: a text gives a wait reason when it contains
+ * one of R8's wait phrases as whole words, in any case. "until" is one; "after" counts only with
+ * one of its tails ("after the", "after ci", "after #123"), and "awaits" holds "waits" only inside
+ * a longer word.
  *
  * Three parts make the behavior. The write: a todo_write of the ending stream whose result reports
  * success, as a part of the message, as a call nested in code_execution, or, in a bash-only turn,
@@ -26,35 +29,43 @@
  * saved list: the entries of todos.json that are todo items (an object with string content and a
  * known status); any other entry is skipped, and a missing, unparsable or non-list file is no list
  * (AGENTS.md: invalid persisted state is filtered at load). The wait reason: an open item gives one
- * when its `waitingOn` is a non-blank string, or when its text says what it waits on. Absent, null,
- * blank or non-string `waitingOn` records no reason.
+ * when its `waitingOn` is a non-blank string, or when its text holds a wait phrase: a word is a
+ * run of ASCII letters, digits and underscores, a phrase's words appear in order with exactly its
+ * spacing between them, and case does not matter. Absent, null, blank or non-string `waitingOn`
+ * records no reason.
  *
  * "The nudge rule": for every ending stream and saved list, the nudge is owed exactly when the
  * stream made a write and the list has an open item that gives no wait reason. "A recorded reason
  * never nudges": for every list, dropping the open items whose `waitingOn` is non-blank leaves the
- * answer unchanged. "Wait wording": after a write, a list whose open items' text says what they
- * wait on gets no nudge, and an open item whose text names only work and records no reason gets
- * one. "An unsuccessful write is no write": dropping the stream's refused, failed and interrupted
- * todo_write calls leaves the answer unchanged. Proposed, pending the maintainer's approval: "a
- * stream without a bash call reads no side log", because such a stream has no `xum tool` call of
- * its own and the side log is the workspace's whole journal. "The user-turn gate": only a manual,
- * non-synthetic send starts a user turn, an automatic resume that is not a retry is a machine wake,
- * and a retry or a manual resume keeps the turn's origin (#7503). A broken law shows as a nudge
- * that only makes the agent restate a wait, or a stale list nobody is asked to update.
+ * answer unchanged. "An unsuccessful write is no write": dropping the stream's refused, failed and
+ * interrupted todo_write calls leaves the answer unchanged. Proposed, pending the maintainer's
+ * approval: "a stream without a bash call reads no side log", because such a stream has no `xum
+ * tool` call of its own and the side log is the workspace's whole journal. "The user-turn gate":
+ * only a manual, non-synthetic send starts a user turn, an automatic resume that is not a retry is
+ * a machine wake, and a retry or a manual resume keeps the turn's origin (#7503). A broken law
+ * shows as a nudge that only makes the agent restate a wait, or a stale list nobody is asked to
+ * update.
  *
- * The model reads labels, never the text: each fixture phrasing is labeled as waiting or as work,
- * each `waitingOn` value as a recorded reason or not, each entry shape as an item or not, each file
- * as a list or not. Histories draw flat or bash-only streams of up to four calls (a write, another
- * tool, a plain bash call or attach_file; succeeded, refused, failed or interrupted; a call may
- * share the previous code_execution or bash call, which succeeded, failed or was interrupted),
- * side-log records of an earlier message whose bash ids collide with this stream's, and a file of
- * up to five entries. The driver writes the file's bytes to a memory SessionFiles, passes a
- * side-log reader only in a bash-only turn (as AgentSession does), and records the answer for the
- * stream, the reader's calls, and the answers for the variants the relations compare.
+ * The model reads labels for each `waitingOn` value (a recorded reason or not), entry shape (an
+ * item or not) and file (a list or not). It reads an item's text with its own word splitter and
+ * R8's phrase list, never with R8's regex. The grammar builds each text from a base agents wrote,
+ * an R8 phrase or a near miss of one (inside a longer word, or a head word with another tail)
+ * placed at the start, after the first word or at the end, the punctuation around it, and a letter
+ * case; reach states hold the model's reading to how a text was built. Constructed histories make
+ * every R8 phrase one item's only reason in a list where each open item has one, and every near
+ * miss the only open item without one. Histories draw flat or bash-only streams of up to four
+ * calls (a write, another tool, a plain bash call or attach_file; succeeded, refused, failed or
+ * interrupted; a call may share the previous code_execution or bash call, which succeeded, failed
+ * or was interrupted), side-log records of an earlier message on this stream's bash ids or others,
+ * and a file of up to five entries. The driver writes the file's bytes to a memory SessionFiles,
+ * passes a side-log reader only in a bash-only turn (as AgentSession does), and records the answer
+ * for the stream, the reader's calls, and the answers for the variants the relations compare.
  *
- * Limits. The wording rule is judged on the fixture's phrasings, not on every English sentence. A
- * flat turn's bash calls are not read for bridged calls: AgentSession passes the side log only in a
- * bash-only turn. The prompt text and "at most once per user turn" are AgentSession's.
+ * Limits. The text clause is lexical, so work that holds a wait phrase reads as a wait and a wait
+ * in other words reads as work; the nudge rule's limits give the cost the backtest measured. Texts
+ * are ASCII, and inside a phrase only R8's own spacing is generated. A flat turn's bash calls are
+ * not read for bridged calls: AgentSession passes the side log only in a bash-only turn. The
+ * prompt text and "at most once per user turn" are AgentSession's.
  */
 
 import * as path from "node:path";
@@ -82,45 +93,120 @@ import { SessionFilesMemory } from "@/node/services/sessionFiles/memorySessionFi
 const DECISION =
   "Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-14 (Option C): do not nudge when every open item gives a wait reason, in its text or in the todo field waitingOn; blank or absent waitingOn records no reason";
 const BACKTEST =
-  "scripts/todo-nudge-audit.ts rule R8: on a held-out host it dropped 16 of 88 nudges and lost no nudge that closed an item";
+  "scripts/todo-nudge-audit.ts rule R8, the rule the decision adopted, so its wait phrases are the text clause: on a held-out host it dropped 16 of 88 nudges and lost no nudge that closed an item";
+const MISREADS =
+  'The text clause is lexical, so it misreads two kinds of item: work whose text holds a wait phrase reads as a wait ("Retry until the test passes", "Add a file watcher for config changes"), and a wait in words R8 lacks reads as work ("Merge after review", "Ship when the user approves"). The backtest measured that cost: on a held-out host the rule dropped 16 of 88 nudges and lost none that closed an item.';
 const GATES =
   '#6720 (191a5cfe447): the nudge needs a successful todo_write in the ending stream, also nested in code_execution: "A refused or failed call does not count." #8554 (bd85a3b51b9): a bash-only turn runs todo_write through `xum tool` in a bash call, and Xum\'s nudges read those calls from the side log';
 const USER_TURNS =
   "#7503 (adb10f53e33, send the turn-end TODO nudge only after user turns): only a message the user sent starts a user turn; machine wakes, goal continuations and compaction requests do not";
 
 // ---------------------------------------------------------------------------------------------
-// Fixtures: the phrasings and values the model labels.
+// Fixtures: R8's wait phrases, the texts agents write, and the values the model labels.
 // ---------------------------------------------------------------------------------------------
 
-/** Open-item texts that say what the item waits on, as agents write them in nudged lists. */
-const WAIT_TEXTS = [
-  "Merge the PR (waits on CI)",
-  "Implement the chosen design, waiting for your choice of Option A",
-  "Release 1.4: blocked until #123 merges",
-  "Land the stack after Codex approves",
-  "Wait for the deploy to finish, then verify",
-  "Rebase once main is green",
-  "Rerun the benchmark on resume",
-  "Close the issue after #123 lands",
-  "Clean up the worktree after it lands",
-  "Push the fix after your review",
-  "Publish the advisory: needs your go-ahead",
-  "Rename the flag per your answer",
-  "Report CI when the watcher fires",
-  "Ship after the merge queue clears",
-  "Pick the color scheme (needs the user)",
+/**
+ * R8's wait phrases, one string each, as scripts/todo-nudge-audit.ts matched them in the backtest.
+ * "after #" is "after" and the # that starts an issue or PR number ("after #123").
+ */
+const WAIT_PHRASES = [
+  "wait",
+  "waits",
+  "waiting",
+  "blocked",
+  "until",
+  "once",
+  "on resume",
+  "after the",
+  "after your",
+  "after it",
+  "after ci",
+  "after codex",
+  "after merge",
+  "after #",
+  "need your",
+  "needs your",
+  "need the user",
+  "needs the user",
+  "your go-ahead",
+  "your choice",
+  "your answer",
+  "your approval",
+  "watcher",
 ] as const;
 
-/** Open-item texts that name work and no wait, some with a wait word inside a longer word. */
-const WORK_TEXTS = [
+/**
+ * Open-item texts as agents write them (nudged lists, the brief, the review). The first
+ * WORK_BASES hold no R8 phrase; the rule reads the others as waits, the last two although they
+ * name work.
+ */
+const BASE_TEXTS = [
   "Add tests",
   "Report the result",
   "Fix the lint errors",
   "Update the docs",
-  "Fix the await in fetchUser",
-  "Drop the unused blockedBy field",
-  "Stop the watchers",
-  "Commit the change",
+  "Merge after review",
+  "Ship when the user approves",
+  "Merge the PR (waits on CI)",
+  "Implement the chosen design, waiting for your choice of Option A",
+  "Release 1.4: blocked until #123 merges",
+  "Land the stack after Codex approves",
+  "Retry until the test passes",
+  "Add a file watcher for config changes",
+] as const;
+const WORK_BASES = 6;
+
+/** What the grammar places in a base text: nothing, an R8 phrase, or a near miss of one. */
+const INSERTIONS: readonly { kind: InsertionKind; text: string }[] = [
+  { kind: "nothing", text: "" },
+  // "after #" takes the issue number that completes it.
+  ...WAIT_PHRASES.map((phrase) => ({
+    kind: "a wait phrase" as const,
+    text: phrase.endsWith("#") ? `${phrase}123` : phrase,
+  })),
+  // A phrase that a letter, digit or underscore touches, so it is not a whole word.
+  ...["awaits", "waiter", "nonce", "unblocked", "watchers", "waitForIdle", "wait_for_ci"].map(
+    (text) => ({ kind: "inside a word" as const, text })
+  ),
+  // A phrase's head word with another tail, a longer one, or none ("after #" with no number).
+  ...[
+    "after review",
+    "after merges",
+    "after them",
+    "after #",
+    "needs tests",
+    "need a review",
+    "your call",
+    "your choices",
+    "on retry",
+    "on resumes",
+  ].map((text) => ({ kind: "a head word" as const, text })),
+];
+type InsertionKind = "nothing" | "a wait phrase" | "inside a word" | "a head word";
+
+const POSITIONS = ["start", "after the first word", "end"] as const;
+/** As written (R8's phrases are lower case), Title Case, upper, lower, and alternating case. */
+const LETTER_CASES: readonly ((text: string) => string)[] = [
+  (text) => text,
+  (text) =>
+    text
+      .split(" ")
+      .map((word) => word.charAt(0).toUpperCase() + word.slice(1))
+      .join(" "),
+  (text) => text.toUpperCase(),
+  (text) => text.toLowerCase(),
+  (text) =>
+    [...text].map((char, index) => (index % 2 ? char.toUpperCase() : char.toLowerCase())).join(""),
+];
+/** The punctuation around a placed insertion. */
+const WRAPS = [
+  ["", ""],
+  ["(", ")"],
+  ["", ":"],
+  ["", ","],
+  ['"', '"'],
+  ["[", "]."],
+  ["", "'s"],
 ] as const;
 
 /** A `waitingOn` value as todos.json holds it, and whether it records a reason. */
@@ -188,10 +274,17 @@ interface EntryHistory {
   /** 0 to 5: a todo item; more: MALFORMED_ENTRIES[shape - 6]. */
   shape: number;
   status: number;
-  /** The item's text says what it waits on (WAIT_TEXTS), else it names work (WORK_TEXTS). */
-  waits: boolean;
-  text: number;
+  text: TextHistory;
   waitingOn: number;
+}
+
+/** An item's text: a base, an insertion placed at a position with punctuation, in a letter case. */
+interface TextHistory {
+  base: number;
+  insert: number;
+  position: number;
+  letterCase: number;
+  wrap: number;
 }
 
 interface NudgeHistory {
@@ -219,8 +312,13 @@ const callArb: fc.Arbitrary<CallHistory> = fc.record({
 const entryArb: fc.Arbitrary<EntryHistory> = fc.record({
   shape: fc.nat({ max: ITEM_SHAPES + MALFORMED_ENTRIES.length - 1 }),
   status: fc.nat({ max: STATUSES.length - 1 }),
-  waits: fc.boolean(),
-  text: fc.nat({ max: WAIT_TEXTS.length - 1 }),
+  text: fc.record({
+    base: fc.nat({ max: BASE_TEXTS.length - 1 }),
+    insert: fc.nat({ max: INSERTIONS.length - 1 }),
+    position: fc.nat({ max: POSITIONS.length - 1 }),
+    letterCase: fc.nat({ max: LETTER_CASES.length - 1 }),
+    wrap: fc.nat({ max: WRAPS.length - 1 }),
+  }),
   waitingOn: fc.nat({ max: WAITING_ON.length - 1 }),
 });
 const historyArb: fc.Arbitrary<NudgeHistory> = fc.record({
@@ -251,7 +349,8 @@ type PlannedEntry =
       kind: "item";
       status: Status;
       content: string;
-      textWaits: boolean;
+      /** How the grammar built `content`, which reach reads. */
+      text: TextHistory;
       waitingOn: WaitingOnValue;
     }
   | { kind: "malformed"; value: unknown };
@@ -293,16 +392,33 @@ function resolve(history: NudgeHistory): NudgePlan {
       if (entry.shape >= ITEM_SHAPES) {
         return { kind: "malformed", value: MALFORMED_ENTRIES[entry.shape - ITEM_SHAPES] };
       }
-      const texts: readonly string[] = entry.waits ? WAIT_TEXTS : WORK_TEXTS;
       return {
         kind: "item",
         status: STATUSES[entry.status],
-        content: texts[entry.text % texts.length],
-        textWaits: entry.waits,
+        content: textOf(entry.text),
+        text: entry.text,
         waitingOn: WAITING_ON[entry.waitingOn],
       };
     }),
   };
+}
+
+/** The base text with the insertion placed and wrapped, in the letter case. */
+function textOf(text: TextHistory): string {
+  const base = BASE_TEXTS[text.base];
+  const insertion = INSERTIONS[text.insert];
+  const [open, close] = WRAPS[text.wrap];
+  const wrapped = `${open}${insertion.text}${close}`;
+  const firstWord = base.indexOf(" ");
+  const placed =
+    insertion.kind === "nothing"
+      ? base
+      : POSITIONS[text.position] === "start"
+        ? `${wrapped} ${base}`
+        : POSITIONS[text.position] === "end"
+          ? `${base} ${wrapped}`
+          : `${base.slice(0, firstWord)} ${wrapped}${base.slice(firstWord)}`;
+  return LETTER_CASES[text.letterCase](placed);
 }
 
 /**
@@ -338,8 +454,61 @@ function savedItems(plan: NudgePlan): OpenItem[] {
 }
 
 const isOpen = (item: OpenItem) => item.status !== "completed";
+
+/** R8 reads a word as a run of these characters; any other character separates words. */
+const WORD_CHARS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_";
+
+/** A text's words and the separators around them: seps[k] precedes words[k], the last ends it. */
+interface Words {
+  words: string[];
+  seps: string[];
+}
+
+function wordsOf(text: string): Words {
+  const words: string[] = [];
+  const seps = [""];
+  for (const char of text) {
+    const inSeparator = seps.length > words.length;
+    if (WORD_CHARS.includes(char)) {
+      if (inSeparator) words.push(char);
+      else words[words.length - 1] += char;
+    } else if (inSeparator) seps[seps.length - 1] += char;
+    else seps.push(char);
+  }
+  if (seps.length === words.length) seps.push("");
+  return { words, seps };
+}
+
+const PHRASE_WORDS = WAIT_PHRASES.map(wordsOf);
+
+/**
+ * Whether `text` holds `phrase` as whole words: the phrase's words in order, ignoring case, with
+ * exactly the phrase's separators between them. A phrase that ends in punctuation ("after #")
+ * holds only with a word right after it.
+ */
+function holds(text: Words, phrase: Words): boolean {
+  const length = phrase.words.length;
+  const tail = phrase.seps[length];
+  return text.words.some(
+    (_, start) =>
+      start + length <= text.words.length &&
+      phrase.words.every(
+        (word, k) =>
+          text.words[start + k].toLowerCase() === word.toLowerCase() &&
+          (k === 0 || text.seps[start + k] === phrase.seps[k])
+      ) &&
+      (tail === "" || (text.seps[start + length] === tail && start + length < text.words.length))
+  );
+}
+
+/** Option C's text clause: the text contains one of R8's wait phrases as whole words, in any case. */
+function waitWording(content: string): boolean {
+  const text = wordsOf(content);
+  return PHRASE_WORDS.some((phrase) => holds(text, phrase));
+}
+
 /** Option C: an open item gives a wait reason in waitingOn or in its text. */
-const givesWaitReason = (item: OpenItem) => item.waitingOn.recorded || item.textWaits;
+const givesWaitReason = (item: OpenItem) => item.waitingOn.recorded || waitWording(item.content);
 /** A write: the stream's own todo_write whose result reports success, whatever carried it. */
 const wrote = (plan: NudgePlan) =>
   plan.calls.some((call) => call.tool === "todo_write" && call.outcome === "succeeded");
@@ -349,7 +518,6 @@ const ranBash = (plan: NudgePlan) =>
   plan.bashOnly && plan.calls.some((call) => call.carrier === "bridged");
 
 interface Expected {
-  wrote: boolean;
   nudge: boolean;
   /** Whether the check may read the side log: only a bash-only stream that ran a bash call. */
   mayReadSideLog: boolean;
@@ -358,7 +526,6 @@ interface Expected {
 function model(plan: NudgePlan): Expected {
   const unexplained = savedItems(plan).some((item) => isOpen(item) && !givesWaitReason(item));
   return {
-    wrote: wrote(plan),
     nudge: wrote(plan) && unexplained,
     mayReadSideLog: ranBash(plan),
   };
@@ -425,12 +592,51 @@ const UNSUCCESSFUL_CONTAINER = {
   Record<Exclude<ContainerOutcome, "succeeded">, NudgeState>
 >;
 
-function reached(plan: NudgePlan): NudgeState[] {
+/**
+ * The states of an open item whose base text reads as work and that records no reason, by what the
+ * grammar placed in it: a wait phrase it reads as one, or a near miss it reads as work. A
+ * construction the model reads otherwise enters none, so the constructed histories hold the model
+ * to how their texts were built. The nudge rule's histories require them; the others count them.
+ */
+const TEXT_STATES = [
+  "a placed wait phrase is the only reason",
+  "a wait phrase at the start",
+  "a wait phrase after the first word",
+  "a wait phrase at the end",
+  "a wait phrase in another case",
+  "a wait phrase next to punctuation",
+  "a near miss inside a longer word",
+  "a head word without its tail",
+] as const;
+type TextState = (typeof TEXT_STATES)[number];
+const AT_POSITION = {
+  start: "a wait phrase at the start",
+  "after the first word": "a wait phrase after the first word",
+  end: "a wait phrase at the end",
+} as const satisfies Record<(typeof POSITIONS)[number], TextState>;
+
+function textStates(item: OpenItem): TextState[] {
+  if (item.waitingOn.recorded || waitWording(BASE_TEXTS[item.text.base])) return [];
+  const insertion = INSERTIONS[item.text.insert];
+  const waits = waitWording(item.content);
+  if (insertion.kind === "inside a word") return waits ? [] : ["a near miss inside a longer word"];
+  if (insertion.kind === "a head word") return waits ? [] : ["a head word without its tail"];
+  if (insertion.kind === "nothing" || !waits) return [];
+  return [
+    "a placed wait phrase is the only reason",
+    AT_POSITION[POSITIONS[item.text.position]],
+    // R8's phrases are lower case, so a text without the phrase as written has it in another case.
+    ...(item.content.includes(insertion.text) ? [] : ["a wait phrase in another case" as const]),
+    ...(item.text.wrap === 0 ? [] : ["a wait phrase next to punctuation" as const]),
+  ];
+}
+
+function reached(plan: NudgePlan): (NudgeState | TextState)[] {
   const items = savedItems(plan);
   const open = items.filter(isOpen);
   const writes = plan.calls.filter((call) => call.tool === "todo_write");
   const succeeded = writes.filter((call) => call.outcome === "succeeded");
-  const states: NudgeState[] = [];
+  const states: (NudgeState | TextState)[] = [];
   if (writes.length === 0) states.push("no todo_write");
   for (const carrier of ["direct", "nested", "bridged"] as const) {
     if (succeeded.some((call) => call.carrier === carrier)) states.push(`a ${carrier} write`);
@@ -443,9 +649,9 @@ function reached(plan: NudgePlan): NudgeState[] {
     states.push("an earlier message's bridged write");
   if (open.some((item) => !givesWaitReason(item))) states.push("an open item without a reason");
   if (open.length > 0 && open.every(givesWaitReason)) states.push("every open item gives a reason");
-  if (open.some((item) => item.waitingOn.recorded && !item.textWaits))
+  if (open.some((item) => item.waitingOn.recorded && !waitWording(item.content)))
     states.push("a recorded reason alone");
-  if (open.some((item) => item.textWaits && !item.waitingOn.recorded))
+  if (open.some((item) => waitWording(item.content) && !item.waitingOn.recorded))
     states.push("wait wording alone");
   if (open.some((item) => !item.waitingOn.recorded && "written" in item.waitingOn.value))
     states.push("a blank or non-string waitingOn");
@@ -463,6 +669,7 @@ function reached(plan: NudgePlan): NudgeState[] {
     const state = UNSUCCESSFUL_CONTAINER[planned.carrier][outcome];
     if (!states.includes(state)) states.push(state);
   });
+  for (const state of open.flatMap(textStates)) if (!states.includes(state)) states.push(state);
   return states;
 }
 
@@ -483,13 +690,26 @@ const call = (
   joins,
   container: CONTAINER_OUTCOMES.indexOf(container),
 });
-const item = (status: Status, waits: boolean, waitingOn: number, text = 0): EntryHistory => ({
+/** BASE_TEXTS[base] as written, with nothing placed in it. */
+const plain = (base: number): TextHistory => ({
+  base,
+  insert: 0,
+  position: 0,
+  letterCase: 0,
+  wrap: 0,
+});
+const item = (status: Status, text: TextHistory, waitingOn: number): EntryHistory => ({
   shape: 0,
   status: STATUSES.indexOf(status),
-  waits,
   text,
   waitingOn,
 });
+const MERGE_AFTER_REVIEW = BASE_TEXTS.indexOf("Merge after review");
+const WHEN_THE_USER_APPROVES = BASE_TEXTS.indexOf("Ship when the user approves");
+const WAITS_ON_CI = BASE_TEXTS.indexOf("Merge the PR (waits on CI)");
+const BLOCKED_UNTIL = BASE_TEXTS.indexOf("Release 1.4: blocked until #123 merges");
+const RETRY_UNTIL = BASE_TEXTS.indexOf("Retry until the test passes");
+const FILE_WATCHER = BASE_TEXTS.indexOf("Add a file watcher for config changes");
 const NO_REASON = 0;
 const BLANK = 4;
 const RECORDED = 5;
@@ -507,13 +727,13 @@ const explained = (base: NudgeHistory) =>
     (entry) =>
       entry.shape >= ITEM_SHAPES ||
       entry.status === 2 ||
-      entry.waits ||
-      WAITING_ON[entry.waitingOn].recorded
+      WAITING_ON[entry.waitingOn].recorded ||
+      waitWording(textOf(entry.text))
   );
 
 interface Construction {
   name: string;
-  enters: readonly NudgeState[];
+  enters: readonly (NudgeState | TextState)[];
   build: (base: NudgeHistory) => NudgeHistory;
 }
 
@@ -526,7 +746,7 @@ const CONSTRUCTED: readonly Construction[] = [
       bashOnly: false,
       calls: first([call("todo_write", "succeeded")], base.calls, MAX_CALLS),
       file: LIST,
-      entries: first([item("in_progress", false, NO_REASON)], base.entries, MAX_ENTRIES),
+      entries: first([item("in_progress", plain(0), NO_REASON)], base.entries, MAX_ENTRIES),
     }),
   },
   {
@@ -541,7 +761,7 @@ const CONSTRUCTED: readonly Construction[] = [
         MAX_CALLS
       ),
       file: LIST,
-      entries: first([item("pending", false, NO_REASON, 1)], base.entries, MAX_ENTRIES),
+      entries: first([item("pending", plain(1), NO_REASON)], base.entries, MAX_ENTRIES),
     }),
   },
   {
@@ -556,7 +776,7 @@ const CONSTRUCTED: readonly Construction[] = [
         MAX_CALLS
       ),
       file: LIST,
-      entries: first([item("pending", false, NO_REASON, 2)], base.entries, MAX_ENTRIES),
+      entries: first([item("pending", plain(2), NO_REASON)], base.entries, MAX_ENTRIES),
     }),
   },
   {
@@ -573,7 +793,7 @@ const CONSTRUCTED: readonly Construction[] = [
       calls: [call("plain", "succeeded"), call("other", "succeeded")],
       earlier: [0, 1],
       file: LIST,
-      entries: first([item("pending", false, NO_REASON)], base.entries, MAX_ENTRIES),
+      entries: first([item("pending", plain(0), NO_REASON)], base.entries, MAX_ENTRIES),
     }),
   },
   {
@@ -590,7 +810,7 @@ const CONSTRUCTED: readonly Construction[] = [
       calls: [call("attach", "succeeded"), call("attach", "failed")],
       earlier: [0],
       file: LIST,
-      entries: first([item("pending", false, NO_REASON)], base.entries, MAX_ENTRIES),
+      entries: first([item("pending", plain(0), NO_REASON)], base.entries, MAX_ENTRIES),
     }),
   },
   {
@@ -607,7 +827,7 @@ const CONSTRUCTED: readonly Construction[] = [
       calls: first([call("todo_write", "succeeded")], base.calls, MAX_CALLS),
       file: LIST,
       entries: first(
-        [item("in_progress", false, RECORDED, 3), item("pending", true, NO_REASON, 0)],
+        [item("in_progress", plain(3), RECORDED), item("pending", plain(WAITS_ON_CI), NO_REASON)],
         explained(base),
         MAX_ENTRIES
       ),
@@ -621,7 +841,7 @@ const CONSTRUCTED: readonly Construction[] = [
       bashOnly: true,
       calls: first([call("todo_write", "succeeded")], base.calls, MAX_CALLS),
       file: LIST,
-      entries: first([item("pending", false, RECORDED + 1)], explained(base), MAX_ENTRIES),
+      entries: first([item("pending", plain(0), RECORDED + 1)], explained(base), MAX_ENTRIES),
     }),
   },
   {
@@ -632,7 +852,7 @@ const CONSTRUCTED: readonly Construction[] = [
       bashOnly: false,
       calls: first([call("todo_write", "succeeded")], base.calls, MAX_CALLS),
       file: LIST,
-      entries: first([item("pending", true, BLANK, 2)], explained(base), MAX_ENTRIES),
+      entries: first([item("pending", plain(BLOCKED_UNTIL), BLANK)], explained(base), MAX_ENTRIES),
     }),
   },
   {
@@ -643,7 +863,11 @@ const CONSTRUCTED: readonly Construction[] = [
       bashOnly: false,
       calls: first([call("todo_write", "succeeded", true)], base.calls, MAX_CALLS),
       file: LIST,
-      entries: first([item("pending", false, BLANK, 4)], explained(base), MAX_ENTRIES),
+      entries: first(
+        [item("pending", plain(MERGE_AFTER_REVIEW), BLANK)],
+        explained(base),
+        MAX_ENTRIES
+      ),
     }),
   },
   {
@@ -654,7 +878,11 @@ const CONSTRUCTED: readonly Construction[] = [
       bashOnly: false,
       calls: first([call("todo_write", "succeeded")], base.calls, MAX_CALLS),
       file: LIST,
-      entries: first([item("in_progress", false, NON_STRING, 5)], explained(base), MAX_ENTRIES),
+      entries: first(
+        [item("in_progress", plain(WHEN_THE_USER_APPROVES), NON_STRING)],
+        explained(base),
+        MAX_ENTRIES
+      ),
     }),
   },
   {
@@ -672,7 +900,7 @@ const CONSTRUCTED: readonly Construction[] = [
         MAX_CALLS
       ),
       file: LIST,
-      entries: first([item("pending", false, NO_REASON)], base.entries, MAX_ENTRIES),
+      entries: first([item("pending", plain(0), NO_REASON)], base.entries, MAX_ENTRIES),
     }),
   },
   {
@@ -682,7 +910,7 @@ const CONSTRUCTED: readonly Construction[] = [
       ...base,
       calls: base.calls.filter((entry) => entry.tool !== 0),
       file: LIST,
-      entries: first([item("pending", false, NO_REASON)], base.entries, MAX_ENTRIES),
+      entries: first([item("pending", plain(0), NO_REASON)], base.entries, MAX_ENTRIES),
     }),
   },
   {
@@ -693,7 +921,10 @@ const CONSTRUCTED: readonly Construction[] = [
       bashOnly: false,
       calls: first([call("todo_write", "succeeded")], base.calls, MAX_CALLS),
       file: LIST,
-      entries: [item("completed", false, NO_REASON), item("completed", true, RECORDED)],
+      entries: [
+        item("completed", plain(0), NO_REASON),
+        item("completed", plain(WAITS_ON_CI), RECORDED),
+      ],
     }),
   },
   {
@@ -705,9 +936,9 @@ const CONSTRUCTED: readonly Construction[] = [
       calls: first([call("todo_write", "succeeded")], base.calls, MAX_CALLS),
       file: LIST,
       entries: [
-        { ...item("pending", false, NO_REASON), shape: ITEM_SHAPES + 3 },
-        { ...item("pending", false, NO_REASON), shape: ITEM_SHAPES + 5 },
-        item("pending", false, NO_REASON, 6),
+        { ...item("pending", plain(0), NO_REASON), shape: ITEM_SHAPES + 3 },
+        { ...item("pending", plain(0), NO_REASON), shape: ITEM_SHAPES + 5 },
+        item("pending", plain(2), NO_REASON),
       ],
     }),
   },
@@ -720,7 +951,7 @@ const CONSTRUCTED: readonly Construction[] = [
       calls: first([call("todo_write", "succeeded")], base.calls, MAX_CALLS),
       file: LIST,
       entries: MALFORMED_ENTRIES.map((_, index) => ({
-        ...item("pending", false, NO_REASON),
+        ...item("pending", plain(0), NO_REASON),
         shape: ITEM_SHAPES + index,
       })).slice(0, MAX_ENTRIES),
     }),
@@ -732,7 +963,7 @@ const CONSTRUCTED: readonly Construction[] = [
       ...base,
       calls: first([call("todo_write", "succeeded")], base.calls, MAX_CALLS),
       file,
-      entries: first([item("pending", false, NO_REASON)], base.entries, MAX_ENTRIES),
+      entries: first([item("pending", plain(0), NO_REASON)], base.entries, MAX_ENTRIES),
     }),
   })),
   // A write whose code_execution or bash call failed or was interrupted after it: the list was
@@ -754,7 +985,7 @@ const CONSTRUCTED: readonly Construction[] = [
           MAX_CALLS
         ),
         file: LIST,
-        entries: first([item("pending", false, NO_REASON)], base.entries, MAX_ENTRIES),
+        entries: first([item("pending", plain(0), NO_REASON)], base.entries, MAX_ENTRIES),
       }),
     },
     {
@@ -773,19 +1004,124 @@ const CONSTRUCTED: readonly Construction[] = [
           MAX_CALLS
         ),
         file: LIST,
-        entries: first([item("pending", false, NO_REASON)], base.entries, MAX_ENTRIES),
+        entries: first([item("pending", plain(0), NO_REASON)], base.entries, MAX_ENTRIES),
       }),
     },
   ]),
 ];
 
-function nudgeHistories(): GeneratedHistories<NudgeHistory> {
+/**
+ * WAIT_PHRASES[phrase] in a work text; position, letter case and punctuation vary with the phrase,
+ * so the phrases of one list differ in all three and every list has each kind.
+ */
+const placedPhrase = (phrase: number): TextHistory => ({
+  base: phrase % WORK_BASES,
+  insert: 1 + phrase,
+  position: phrase % POSITIONS.length,
+  letterCase: phrase % LETTER_CASES.length,
+  wrap: phrase % WRAPS.length,
+});
+const NEAR_MISSES = INSERTIONS.flatMap((insertion, insert) =>
+  insertion.kind === "inside a word" || insertion.kind === "a head word" ? [insert] : []
+);
+const PHRASE_LISTS = WAIT_PHRASES.flatMap((_, phrase) =>
+  phrase % MAX_ENTRIES === 0
+    ? [WAIT_PHRASES.map((__, other) => other).slice(phrase, phrase + MAX_ENTRIES)]
+    : []
+);
+
+/**
+ * The wording's constructed histories: each R8 phrase as one list item's only reason, in lists
+ * whose every open item has one, so a phrase the rule misses turns that list's answer into a
+ * nudge; and each near miss as the one open item without a reason, so reading it as a wait turns
+ * the answer into none. A near miss ends its text, plainly, so "after #" has no number after it.
+ */
+const WORDING_CONSTRUCTED: readonly Construction[] = [
+  ...PHRASE_LISTS.map(
+    (phrases): Construction => ({
+      name: `the wait phrases ${phrases.map((phrase) => JSON.stringify(WAIT_PHRASES[phrase])).join(", ")} are the only reasons`,
+      enters: ["every open item gives a reason", "wait wording alone", ...TEXT_STATES.slice(0, 6)],
+      build: (base: NudgeHistory): NudgeHistory => ({
+        ...base,
+        calls: first([call("todo_write", "succeeded")], base.calls, MAX_CALLS),
+        file: LIST,
+        entries: phrases.map((phrase) => ({
+          shape: 0,
+          status: phrase % 2,
+          text: placedPhrase(phrase),
+          waitingOn: NO_REASON,
+        })),
+      }),
+    })
+  ),
+  ...NEAR_MISSES.map(
+    (insert, index): Construction => ({
+      name: `the near miss ${JSON.stringify(INSERTIONS[insert].text)} names work`,
+      enters: [
+        "an open item without a reason",
+        INSERTIONS[insert].kind === "inside a word"
+          ? "a near miss inside a longer word"
+          : "a head word without its tail",
+      ],
+      build: (base: NudgeHistory): NudgeHistory => ({
+        ...base,
+        calls: first([call("todo_write", "succeeded")], base.calls, MAX_CALLS),
+        file: LIST,
+        entries: first(
+          [
+            {
+              shape: 0,
+              status: index % 2,
+              text: {
+                base: index % WORK_BASES,
+                insert,
+                position: POSITIONS.indexOf("end"),
+                letterCase: index % LETTER_CASES.length,
+                wrap: 0,
+              },
+              waitingOn: NO_REASON,
+            },
+          ],
+          explained(base),
+          MAX_ENTRIES
+        ),
+      }),
+    })
+  ),
+];
+
+/** A direct write and one open item with this text as written: the review's witnesses. */
+const witness = (base: number): NudgeHistory => ({
+  bashOnly: false,
+  calls: [call("todo_write", "succeeded")],
+  earlier: [],
+  file: LIST,
+  entries: [item("pending", plain(base), NO_REASON)],
+});
+
+/**
+ * Every property draws the same histories. The nudge rule also runs the wording's constructed
+ * histories and the review's witnesses and requires their states; the others only count them.
+ */
+function nudgeHistories(wording = false): GeneratedHistories<NudgeHistory> {
   return {
     arbitrary: historyArb,
     runs: 100,
     fixedSeeds: [1],
-    states: STATES,
-    constructed: CONSTRUCTED,
+    states: wording ? [...STATES, ...TEXT_STATES] : STATES,
+    measured: wording ? [] : TEXT_STATES,
+    constructed: wording ? [...CONSTRUCTED, ...WORDING_CONSTRUCTED] : CONSTRUCTED,
+    fixed: wording
+      ? [
+          { name: "work that holds a wait phrase: a file watcher", history: witness(FILE_WATCHER) },
+          { name: "work that holds a wait phrase: retry until", history: witness(RETRY_UNTIL) },
+          { name: "a wait in words R8 lacks: after review", history: witness(MERGE_AFTER_REVIEW) },
+          {
+            name: "a wait in words R8 lacks: when the user approves",
+            history: witness(WHEN_THE_USER_APPROVES),
+          },
+        ]
+      : [],
   };
 }
 
@@ -1106,12 +1442,11 @@ oracleProperty({
   ],
   law: {
     statement:
-      "For every ending stream and saved todos.json, needsTodoTurnEndNudge is true exactly when the stream made a successful todo_write (a part, a call nested in code_execution, or in a bash-only turn a `xum tool` call of one of this message's bash calls, however that code_execution or bash call ended) and the saved list has an open item that gives no wait reason (no non-blank waitingOn string, and no text that says what it waits on).",
+      "For every ending stream and saved todos.json, needsTodoTurnEndNudge is true exactly when the stream made a successful todo_write (a part, a call nested in code_execution, or in a bash-only turn a `xum tool` call of one of this message's bash calls, however that code_execution or bash call ended) and the saved list has an open item that gives no wait reason: its waitingOn is not a non-blank string, and its text contains none of R8's wait phrases as whole words, in any case.",
     authority: `${DECISION}. ${BACKTEST}. ${GATES}. AGENTS.md: invalid persisted state is sanitized or filtered at load time.`,
-    limits:
-      "Text is judged on the fixture phrasings only. A flat turn's bash calls are never read for bridged calls. Entries and files outside the generated shapes (other JSON values, other malformed entries) are not generated.",
+    limits: `${MISREADS} Words are runs of ASCII letters, digits and underscores, and the texts are ASCII, so a phrase next to another letter ("äwait") is not generated. Inside a phrase only R8's own spacing is generated (single spaces, go-ahead's hyphen). A flat turn's bash calls are never read for bridged calls. Entries and files outside the generated shapes (other JSON values, other malformed entries) are not generated.`,
   },
-  histories: nudgeHistories(),
+  histories: nudgeHistories(true),
   resolve,
   reached,
   model,
@@ -1144,6 +1479,27 @@ oracleProperty({
       name: "a failed bash call's write missed",
       law: "the nudge rule",
       history: { constructed: "a bridged write in a failed bash call" },
+      corrupt: answering(CHECKPOINTS.nudge, () => false),
+    },
+    {
+      // The rule before R8's wording: an item whose text says what it waits on still nudges.
+      name: "the wording ignored",
+      law: "the nudge rule",
+      history: { constructed: "wait wording is the only reason" },
+      corrupt: answering(CHECKPOINTS.nudge, () => true),
+    },
+    {
+      // A substring match reads "awaits" as "waits".
+      name: "a wait phrase inside another word counted",
+      law: "the nudge rule",
+      history: { constructed: 'the near miss "awaits" names work' },
+      corrupt: answering(CHECKPOINTS.nudge, () => false),
+    },
+    {
+      // Reading "after" alone as a wait reads "after review" as one.
+      name: "a head word counted without its tail",
+      law: "the nudge rule",
+      history: { constructed: 'the near miss "after review" names work' },
       corrupt: answering(CHECKPOINTS.nudge, () => false),
     },
     {
@@ -1205,70 +1561,6 @@ oracleProperty({
       law: "a recorded reason never nudges",
       history: { constructed: "a recorded reason is the only one" },
       corrupt: answering(CHECKPOINTS.nudge, () => true),
-    },
-  ],
-});
-
-// ---------------------------------------------------------------------------------------------
-// "wait wording"
-// ---------------------------------------------------------------------------------------------
-
-oracleProperty({
-  id: "todo-turn-end-nudge-wait-wording",
-  owns: [
-    "src/node/services/agentNotifications/todoTurnEndNudge.ts#needsTodoTurnEndNudge",
-    "src/node/services/todos/todoStorage.ts#readTodosForSessionDir",
-    "src/common/utils/todoList.ts#todoItemGivesWaitReason",
-  ],
-  law: {
-    statement:
-      'For every ending stream with a successful todo_write, a saved list whose open items\' text says what they wait on ("waits on CI", "waiting for your choice of Option A", "blocked until #123 merges", "after Codex approves") gets no nudge, and an open item whose text names only work ("Add tests", "Report the result", "Fix the await in fetchUser") and records no reason gets one.',
-    authority: `${DECISION}. ${BACKTEST}: its WAIT_REASON wording was read from real nudged lists.`,
-    limits:
-      "Judged on the fixture phrasings, which cover the wording the backtest read; other sentences are not judged. Lists with an item of each kind are the nudge rule's.",
-  },
-  histories: nudgeHistories(),
-  resolve,
-  reached,
-  model,
-  driver: drive,
-  check: (plan, observations, expected) => {
-    const law = "wait wording";
-    if (!expected.wrote) return pass;
-    const open = savedItems(plan).filter(isOpen);
-    const owed = open.some((entry) => !entry.textWaits && !entry.waitingOn.recorded)
-      ? true
-      : open.every((entry) => entry.textWaits)
-        ? false
-        : undefined;
-    if (owed === undefined) return pass;
-    const nudge = observed(observations, CHECKPOINTS.nudge, law);
-    if ("failed" in nudge) return nudge.failed;
-    return (
-      differs(
-        CHECKPOINTS.nudge,
-        law,
-        nudge.value,
-        owed,
-        owed
-          ? "an open item that names only work got no nudge"
-          : "items that say what they wait on got a nudge"
-      ) ?? pass
-    );
-  },
-  calibrations: [
-    {
-      name: "the wording ignored",
-      law: "wait wording",
-      history: { constructed: "wait wording is the only reason" },
-      corrupt: answering(CHECKPOINTS.nudge, () => true),
-    },
-    {
-      // A substring match reads "Fix the await in fetchUser" as a wait.
-      name: "a wait word inside another word counted",
-      law: "wait wording",
-      history: { constructed: "a blank waitingOn records no reason" },
-      corrupt: answering(CHECKPOINTS.nudge, () => false),
     },
   ],
 });
