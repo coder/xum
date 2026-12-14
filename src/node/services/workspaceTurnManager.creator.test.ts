@@ -1,8 +1,9 @@
 import * as path from "path";
-import { describe, test, expect, beforeEach, afterEach } from "bun:test";
+import { describe, test, expect, beforeEach, afterEach, mock } from "bun:test";
 import * as fsPromises from "fs/promises";
 import * as os from "os";
 import type { Config } from "@/node/config";
+import type { WorkspaceHost } from "@/node/services/taskWorkspaceSeam";
 import { findWorkspaceEntry } from "@/node/services/taskUtils";
 import { InitStateManager } from "@/node/services/initStateManager";
 import { WORKSPACE_TURN_TASK_TAGS } from "@/constants/workspaceTags";
@@ -44,9 +45,13 @@ describe("the creator of a delegated target", () => {
       initStateManager: new InitStateManager(config),
     });
     const host = createWorkspaceServiceMocks({
-      create: (...args) => real.create(...args),
-      createScratch: (...args) => real.createScratch(...args),
-      clearDelegatedCreationMark: (id, handleId) => real.clearDelegatedCreationMark(id, handleId),
+      create: mock((...args: Parameters<WorkspaceHost["create"]>) => real.create(...args)),
+      createScratch: mock((...args: Parameters<WorkspaceHost["createScratch"]>) =>
+        real.createScratch(...args)
+      ),
+      clearDelegatedCreationMark: mock((id: string, handleId: string) =>
+        real.clearDelegatedCreationMark(id, handleId)
+      ),
     });
     const { taskService: manager } = createWorkspaceTurnManagerHarness(config, {
       aiService,
