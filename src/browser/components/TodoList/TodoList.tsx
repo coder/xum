@@ -96,6 +96,17 @@ function getStatusIcon(status: TodoItem["status"]): React.ReactNode {
   }
 }
 
+/** What an open item waits on, as a muted line under it; a completed item waits on nothing. */
+function WaitingOnLine(props: { todo: TodoItem; opacity: number }) {
+  const waitingOn = props.todo.status === "completed" ? null : todoItemWaitingOn(props.todo);
+  if (waitingOn === null) return null;
+  return (
+    <div data-todo-waiting-on className="text-muted truncate" style={{ opacity: props.opacity }}>
+      Waiting on {waitingOn}
+    </div>
+  );
+}
+
 /**
  * Shared TODO list component used by:
  * - TodoToolCall (in expanded tool history)
@@ -124,9 +135,6 @@ export const TodoList: React.FC<TodoListProps> = ({ todos, layout = "vertical" }
         const currentCompletedIndex = todo.status === "completed" ? completedIndex++ : undefined;
         const currentPendingIndex = todo.status === "pending" ? pendingIndex++ : undefined;
 
-        // A completed item waits on nothing. The horizontal chips stay one line tall.
-        const waitingOn =
-          todo.status === "completed" || isHorizontal ? null : todoItemWaitingOn(todo);
         const textOpacity = calculateTextOpacity(
           todo.status,
           currentCompletedIndex,
@@ -168,15 +176,8 @@ export const TodoList: React.FC<TodoListProps> = ({ todos, layout = "vertical" }
               >
                 {todo.content}
               </div>
-              {waitingOn && (
-                <div
-                  data-todo-waiting-on
-                  className="text-muted truncate"
-                  style={{ opacity: textOpacity }}
-                >
-                  Waiting on {waitingOn}
-                </div>
-              )}
+              {/* The horizontal chips stay one line tall. */}
+              {!isHorizontal && <WaitingOnLine todo={todo} opacity={textOpacity} />}
             </div>
           </div>
         );
