@@ -29,7 +29,7 @@ import { sliceMessagesForProviderFromLatestContextBoundary } from "@/common/util
 import { resolveModelForMetadata } from "@/common/utils/providers/modelEntries";
 import { buildCompactionMessageText } from "@/common/utils/compaction/compactionPrompt";
 import { getEffectiveContextLimit } from "@/common/utils/compaction/contextLimit";
-import { estimateMuxMessageTokens } from "@/common/utils/messages/keepRecentTail";
+import { estimateMuxMessageTokens } from "@/common/utils/messages/messageTokenEstimate";
 import { SUMMARIZER_INPUT_FRACTION } from "@/constants/continuousCompaction";
 import type { Config } from "@/node/config";
 import { resolveWorkspaceRootPath } from "@/node/runtime/runtimeHelpers";

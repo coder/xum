@@ -12,7 +12,7 @@ export default { ...appMeta, title: "App/CompactionSettings" };
 
 const set = fn<APIClient["experiments"]["set"]>();
 
-function setupCompactionSettings(mode: "legacy" | "defaults" | "conflict" = "legacy") {
+function setupCompactionSettings(mode: "legacy" | "defaults" = "legacy") {
   expandLeftSidebar();
   const client = setupSettingsStory({
     experiments: {
@@ -23,8 +23,6 @@ function setupCompactionSettings(mode: "legacy" | "defaults" | "conflict" = "leg
             [EXPERIMENT_IDS.TOKEN_BUDGET]: true,
           }),
       [EXPERIMENT_IDS.MEMORY]: true,
-      [EXPERIMENT_IDS.PROGRAMMATIC_TOOL_CALLING]: mode === "conflict",
-      [EXPERIMENT_IDS.RLM]: mode === "conflict",
     },
   });
   set.mockReset();
@@ -186,22 +184,5 @@ export const ExplicitSummarize: AppStory = {
     await expect(trigger).toHaveAttribute("aria-expanded", "false");
     await expectPersistedStrategy(false, false);
     await expectStrategyWrites(false, false);
-  },
-};
-
-export const TokenBudgetConflict: AppStory = {
-  render: () => <AppWithMocks setup={() => setupCompactionSettings("conflict")} />,
-  play: async ({ canvasElement }) => {
-    const trigger = await openCompactionSettings(canvasElement);
-    const canvas = within(getSettingsDialog());
-    await waitFor(() => expect(trigger).toHaveTextContent("Token Budget"));
-    const warning = canvas.getByRole("status");
-    await expect(warning).toBeVisible();
-    await expect(trigger).toHaveAttribute("aria-describedby", warning.id);
-    await selectStrategy(trigger, "Continuous");
-    await waitFor(() => expect(canvas.queryByRole("status")).toBeNull());
-    await selectStrategy(trigger, "Token Budget");
-    await expectPersistedStrategy(false, true);
-    await expect(await canvas.findByRole("status")).toBeVisible();
   },
 };

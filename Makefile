@@ -402,9 +402,6 @@ test-stories: electron-binary ## Story tests, Electron stories and agent-tagged 
 	@# Last: make stops at the first failed job, so a failed Electron job skips no other job.
 	@$(STORIES_LAUNCH) -- $(STORIES_ELECTRON_RUN) --output .e2e/stories-electron-$$(date -u +%Y%m%dT%H%M%SZ)-$$$$ $(STORIES_ARGS)
 
-rlm-eval: ## Run the RLM lever eval against a running dev-server sandbox (see scripts/rlm-eval/run.ts header)
-	@bun run scripts/rlm-eval/run.ts $(RLM_EVAL_ARGS)
-
 start: node_modules/.installed build-main build-preload build-static ## Build and start Electron app
 	@NODE_ENV=development XUM_PROFILE_REACT=$(XUM_PROFILE_REACT) bunx electron --remote-debugging-port=9222 .
 

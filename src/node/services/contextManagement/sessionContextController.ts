@@ -6,11 +6,9 @@ import type { PreparationReceipt } from "./types";
 import { TokenBudgetStrategy } from "./strategies/tokenBudget";
 import { parseWorkspaceTurnTaskCorrelation, type MuxMessageMetadata } from "@/common/types/message";
 import { eventSpine } from "../events/eventSpine";
-import { isRlmModeEnabled } from "../branchSummary";
 import {
   buildAutoCompactionFollowUp,
   inheritOpenWorkspaceTurnMetadata,
-  computeKeepRecentTailStamp,
   isCompactionRequestMetadata,
 } from "./compactionRequests";
 import type { BeforeSendInput, BeforeSendOutcome } from "./types";
@@ -64,7 +62,7 @@ export class SessionContextController {
       telemetryService: deps.telemetryService,
       emitter: host.emitter,
       onCompactionComplete: (metadata) => {
-        // RLM keep-recent floor: tail copies make the summary no longer the last row.
+        // Preserved-tail copies make the summary no longer the last row.
         // Record before notifying the session's external observer, including clearing a
         // previous continuous summary ID when a later resumeless fold has no tail.
         host.coordinator.recordCompactionSummary(
@@ -264,11 +262,8 @@ export class SessionContextController {
       isEnabled,
       isCompactionRequest: isCompactionRequestMetadata(options?.muxMetadata),
     });
-    if (
-      selection.tokenBudgetSuppressedBy === "continuous" ||
-      selection.tokenBudgetSuppressedBy === "rlm"
-    ) {
-      log.debug("Token-budget rollover yields to continuous/RLM compaction", {
+    if (selection.tokenBudgetSuppressedBy === "continuous") {
+      log.debug("Token-budget rollover yields to continuous compaction", {
         workspaceId: this.host.workspaceId,
       });
     }
@@ -520,22 +515,6 @@ export class SessionContextController {
         baseOptions: optionsForStream,
         reason: "on-send",
       });
-
-      // RLM keep-recent floor: stamp on-send auto-compaction requests with
-      // the durable tail-start sequence. No-op when RLM is off.
-      if (autoCompactionRequest.metadata.type === "compaction-request") {
-        const enabled = isRlmModeEnabled((id) => this.host.isWindowExperimentEnabled(id));
-        const stamp = await computeKeepRecentTailStamp(
-          this.deps.historyService,
-          this.host.workspaceId,
-          enabled
-        );
-        if (stamp !== undefined)
-          autoCompactionRequest.metadata = {
-            ...autoCompactionRequest.metadata,
-            keepRecentTail: stamp,
-          };
-      }
 
       return {
         kind: "compact-first",

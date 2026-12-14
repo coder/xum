@@ -13,7 +13,7 @@ export const STREAM_CANCEL_DRAIN_WINDOW_MS = 2_000;
 /**
  * Bounded drain window for usage-telemetry writes that outlived their
  * producer's deadline (r57). Removal flows (clearPendingBranchSummary before
- * session-directory deletion, cancelInFlightRefinePass) give a wedged
+ * session-directory deletion) give a wedged
  * recordUsage/recordHeadlessUsage write this long to land, then detach: a
  * write wedged in the filesystem must not hold workspace removal hostage.
  * Residual risk — a detached write completing after directory deletion — is

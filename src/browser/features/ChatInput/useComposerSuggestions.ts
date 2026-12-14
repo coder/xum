@@ -39,8 +39,6 @@ type ComposerSuggestionToken =
 interface SuggestionExperiments {
   memory: boolean;
   memoryConsolidation: boolean;
-  rlm: boolean;
-  programmaticToolCalling: boolean;
 }
 
 interface SynchronousSuggestionContext {
@@ -169,13 +167,9 @@ export function useComposerSuggestions(options: UseComposerSuggestionsOptions) {
   const chatWorkspaceId = variant === "workspace" ? workspaceId : undefined;
   const memoryEnabled = useExperimentValue(EXPERIMENT_IDS.MEMORY);
   const memoryConsolidationEnabled = useExperimentValue(EXPERIMENT_IDS.MEMORY_CONSOLIDATION);
-  const rlmEnabled = useExperimentValue(EXPERIMENT_IDS.RLM);
-  const ptcEnabled = useExperimentValue(EXPERIMENT_IDS.PROGRAMMATIC_TOOL_CALLING);
   const experiments: SuggestionExperiments = {
     memory: memoryEnabled,
     memoryConsolidation: memoryConsolidationEnabled,
-    rlm: rlmEnabled,
-    programmaticToolCalling: ptcEnabled,
   };
   // A draft transferred from a failed creation send may have resolved its
   // slash skill against the project path; honor that choice on the retry.

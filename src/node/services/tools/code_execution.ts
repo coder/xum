@@ -471,17 +471,8 @@ function capKernelConsoleOutput(result: PTCExecutionResult): void {
 /** Model-facing description options for createCodeExecutionTool. */
 export interface CodeExecutionToolOptions {
   /**
-   * RLM + PTC-exclusive posture: code_execution is the single kernel tool, so
-   * its description leads with a short preamble tying the kernel features
-   * (persistent vars, result handles + slicing, task_spawn/events) together.
-   * Only honored when a persistent mount exists — advertising kernel features
-   * without a kernel would instruct the model to use APIs that don't exist.
-   */
-  kernelFirst?: boolean;
-  /**
    * Host file loader backing mux.load (r12 bulk ingestion). Only honored in
-   * kernel mode with file_read bridged — same "never advertise a missing
-   * API" rule as kernelFirst.
+   * kernel mode with file_read bridged: never advertise a missing API.
    */
   loadFile?: KernelFileLoader;
 }
@@ -496,10 +487,9 @@ export async function createCodeExecutionTool(
   const bridgeableTools = toolBridge.getBridgeableTools();
   const state: DispatchState = { toolBridge, withMount, loadFile: options?.loadFile };
 
-  // Kernel mode = persistent mount available (RLM experiment, or the
-  // XUM_SANDBOX_PERSISTENT_MOUNTS dev override that rides the same path).
-  // Gates every model-visible kernel surface below so RLM-off requests stay
-  // byte-identical to today.
+  // Kernel mode = persistent mount available (the XUM_SANDBOX_PERSISTENT_MOUNTS
+  // dev override). Gates every model-visible kernel surface below so default
+  // requests stay byte-identical.
   const kernel = withMount !== undefined;
 
   // xum.load availability: kernel mode + a host file loader + file_read
@@ -512,9 +502,8 @@ export async function createCodeExecutionTool(
   const xumTypes = await getCachedXumTypes(bridgeableTools, { kernel, load: loadEnabled });
 
   // Persistent-kernel addendum: only advertised when this instance runs on a
-  // persistent mount (RLM mode or XUM_SANDBOX_PERSISTENT_MOUNTS). Ephemeral
-  // instances must keep today's description byte-identical so RLM-off
-  // provider requests are unchanged.
+  // persistent mount (XUM_SANDBOX_PERSISTENT_MOUNTS). Ephemeral instances keep
+  // their description byte-identical.
   const persistentKernelNotes = !kernel
     ? ""
     : `
@@ -531,27 +520,13 @@ export async function createCodeExecutionTool(
           : ""
       }`;
 
-  // Kernel-first preamble: only for the RLM + exclusive posture (see
-  // CodeExecutionToolOptions). Exclusive mode without RLM and the env-var
-  // mount override keep their current descriptions byte-identical.
-  const kernelFirstPreamble =
-    kernel && options?.kernelFirst === true
-      ? `**Kernel-first workflow:** this is your primary tool for the bridged tools listed below; call separately exposed tools (including file edits) directly. Write complete programs: batch related bridged steps of a task — every file load, transformation, and check — into a single call using loops and in-code error handling (try/catch), instead of one tool call per code_execution; split into separate calls only when a later step genuinely depends on your own review of intermediate output. Persist state in \`vars\` across calls and turns; nested results stay in the kernel (you see compact {tool, ok, bytes} summaries), and an oversized return value comes back as {handle, preview, size} — read or slice the full value at its handle in a follow-up call${
-          "task" in bridgeableTools
-            ? "; spawn sub-agents with `xum.task_spawn(...)` and collect their reports with `xum.events()`"
-            : ""
-        }.
-
-`
-      : "";
-
   // PTC is exclusive-only: bridged tools are removed from the model-visible
   // set, so "When to use" must say code_execution is the ONLY route. The old
   // supplement-era wording ("prefer for 2+ calls") implied single calls go
   // direct, so the first bash call of nearly every transcript failed with
   // "Model tried to call unavailable tool 'bash'" before the model adapted.
   const codeExecutionTool = tool({
-    description: `${kernelFirstPreamble}Execute sandboxed JavaScript to batch tools and transform outputs.
+    description: `Execute sandboxed JavaScript to batch tools and transform outputs.
 
 **When to use:** The \`xum.*\` tools below are reachable ONLY through this tool; they are not top-level tools, so calling one directly by name fails. Use this tool even for a single call (\`return xum.<tool>(args)\`), and batch multiple calls into one script, especially when later calls depend on earlier results.
 

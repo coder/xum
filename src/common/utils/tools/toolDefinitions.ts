@@ -1174,48 +1174,6 @@ export const TaskSendMessageToolResultSchema = z.discriminatedUnion("status", [
 ]);
 
 // -----------------------------------------------------------------------------
-// task_message_parent / task_message_sibling (RLM family messaging)
-// -----------------------------------------------------------------------------
-
-export const TaskMessageParentToolArgsSchema = z
-  .object({
-    message: z
-      .string()
-      .trim()
-      .min(1)
-      // Bounded: a kernel guest can synthesize huge strings cheaply; family
-      // messages land in another workspace's transcript and provider requests.
-      .max(TASK_FAMILY_MESSAGE_MAX_CHARS)
-      .describe("Message to queue for your parent workspace."),
-  })
-  .strict();
-
-export const TaskMessageParentToolResultSchema = z.discriminatedUnion("status", [
-  z.object({ status: z.literal("sent"), parentWorkspaceId: z.string() }).strict(),
-  z.object({ status: z.literal("invalid_scope"), error: z.string() }).strict(),
-  z.object({ status: z.literal("error"), error: z.string() }).strict(),
-]);
-
-export const TaskMessageSiblingToolArgsSchema = z
-  .object({
-    task_id: z
-      .string()
-      .min(1)
-      .describe("Sibling task ID; it must share your direct parent workspace."),
-    message: z
-      .string()
-      .trim()
-      .min(1)
-      // Same bound as task_message_parent (see that schema's rationale).
-      .max(TASK_FAMILY_MESSAGE_MAX_CHARS)
-      .describe("Message to deliver to the sibling task."),
-  })
-  .strict();
-
-// Sibling delivery reuses the task_send_message machinery, so the result surface is identical.
-export const TaskMessageSiblingToolResultSchema = TaskSendMessageToolResultSchema;
-
-// -----------------------------------------------------------------------------
 // task_retitle (rename a persistent descendant sub-agent)
 // -----------------------------------------------------------------------------
 export const TaskRetitleToolArgsSchema = z
@@ -3348,19 +3306,6 @@ export const TOOL_DEFINITIONS = {
       "\n\nUnrelated targets need the recipient's opt-in and local or worktree runtimes on both ends; peer sends are throttled and refused for workflow-owned or best-of endpoints (the error says why). Messaging grants no extra control. Not for bash tasks, workflow runs or workspace-turn handles.",
     schema: TaskSendMessageToolArgsSchema,
   },
-  task_message_parent: {
-    resultSchema: TaskMessageParentToolResultSchema,
-    description:
-      "Message your parent workspace; a busy parent receives it at its next tool boundary. No reply or receipt is guaranteed. " +
-      "Keep using agent_report for progress updates; your final assistant message is your final report.",
-    schema: TaskMessageParentToolArgsSchema,
-  },
-  task_message_sibling: {
-    resultSchema: TaskMessageSiblingToolResultSchema,
-    description:
-      "Message a sibling sub-agent with the same direct parent (other targets are refused); a busy sibling receives it at its next tool boundary.",
-    schema: TaskMessageSiblingToolArgsSchema,
-  },
   task_retitle: {
     resultSchema: TaskRetitleToolResultSchema,
     description:
@@ -3708,17 +3653,6 @@ export const TOOL_DEFINITIONS = {
         ),
     }),
   },
-  refinement_rollback: {
-    description:
-      "Roll back a journaled memory or skill self-edit by refinement row id, restoring the exact prior file contents. " +
-      "The rollback is journaled too (so it can be rolled back); already rolled-back rows and files changed since are refused.",
-    schema: z
-      .object({
-        id: z.string().min(1).describe("Refinement row (envelope) id"),
-        reason: z.string().min(1).describe("Why, recorded in the journal"),
-      })
-      .strict(),
-  },
   // #region NOTIFY_DOCS
   notify: {
     description:
@@ -3822,12 +3756,6 @@ export function getAvailableTools(
   modelString: string,
   options: {
     enableAgentReport?: boolean;
-    /**
-     * Whether the RLM family messaging tools (task_message_parent /
-     * task_message_sibling) are available. Only true for sub-agent sessions
-     * whose task record was stamped with the rlm experiment at spawn.
-     */
-    enableFamilyMessaging?: boolean;
     enableAnalyticsQuery?: boolean;
     enableDynamicWorkflows?: boolean;
     /** Whether the agent memory tool is available (memory experiment enabled). */
@@ -3912,7 +3840,6 @@ export function getAvailableTools(
     "task_list",
     ...whenEnabled(options.enableDynamicWorkflows, ["workflow_run", "workflow_resume"]),
     ...(enableAgentReport ? ["agent_report"] : []),
-    ...whenEnabled(options.enableFamilyMessaging, ["task_message_parent", "task_message_sibling"]),
     "set_goal",
     "get_goal",
     "complete_goal",

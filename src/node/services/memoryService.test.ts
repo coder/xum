@@ -792,7 +792,6 @@ describe("MemoryService", () => {
         "agent",
         undefined,
         undefined,
-        undefined,
         GUARDED
       );
       const created = await fixture.service.create(
@@ -6129,7 +6128,6 @@ describe("MemoryService refinement journal", () => {
         "agent",
         undefined,
         undefined,
-        undefined,
         GUARDED
       );
       const edited = await fixture.service.strReplace(
@@ -6146,7 +6144,6 @@ describe("MemoryService refinement journal", () => {
         fixture.ctx,
         "/memories/global/b.md",
         "agent",
-        undefined,
         undefined,
         undefined,
         GUARDED
@@ -6237,7 +6234,6 @@ describe("MemoryService refinement journal", () => {
         "agent",
         undefined,
         undefined,
-        undefined,
         GUARDED
       );
       expect([renamed.success, deleted.success]).toEqual([true, true]);
@@ -6265,7 +6261,6 @@ describe("MemoryService refinement journal", () => {
           fixture.ctx,
           `/memories/global/${name}`,
           "agent",
-          undefined,
           undefined,
           undefined,
           GUARDED

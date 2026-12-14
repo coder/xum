@@ -1,10 +1,5 @@
 import type { ReviewNoteDataForDisplay } from "@/common/types/message";
-import assert from "@/common/utils/assert";
-import { selectKeepRecentTailStartIndex } from "@/common/utils/messages/keepRecentTail";
 import { isModelHiddenMessage } from "@/common/utils/messages/modelHiddenMessages";
-import { isNonNegativeInteger } from "@/common/utils/numbers";
-import { RLM_KEEP_RECENT_FLOOR_TOKENS } from "@/constants/rlmCompaction";
-import type { HistoryService } from "../historyService";
 import type { SendMessageOptions, FilePart } from "@/common/orpc/types";
 import {
   pickPreservedSendOptions,
@@ -123,37 +118,6 @@ export function inheritOpenWorkspaceTurnMetadata(
     }
   }
   return undefined;
-}
-
-export async function computeKeepRecentTailStamp(
-  historyService: HistoryService,
-  workspaceId: string,
-  enabled: boolean
-): Promise<{ startHistorySequence: number } | undefined> {
-  if (!enabled) return undefined;
-  const historyResult = await historyService.getHistoryFromLatestBoundary(workspaceId);
-  if (!historyResult.success) {
-    return undefined;
-  }
-
-  // Size the tail over the rows a provider request would actually contain. Model-hidden rows
-  // (plan-review records, workflow display rows) are stripped from every request and from the
-  // preserved tail copies, yet a single plan snapshot can exceed the whole floor — charging it
-  // here would make the selector drop the entire visible tail. The selector's index points into
-  // this filtered array; the stamp below is the row's durable historySequence, which is why no
-  // index remapping is needed.
-  const messages = historyResult.data.filter((message) => !isModelHiddenMessage(message));
-  const startIndex = selectKeepRecentTailStartIndex(messages, RLM_KEEP_RECENT_FLOOR_TOKENS);
-  if (startIndex === -1) {
-    return undefined;
-  }
-
-  const startHistorySequence = messages[startIndex].metadata?.historySequence;
-  assert(
-    isNonNegativeInteger(startHistorySequence),
-    "keep-recent tail selector must only pick rows with a valid historySequence"
-  );
-  return { startHistorySequence };
 }
 
 // Type guard for compaction request metadata

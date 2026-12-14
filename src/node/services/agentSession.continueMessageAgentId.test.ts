@@ -58,8 +58,8 @@ function compactionSummaryMessage(
 }
 
 /**
- * RLM keep-recent floor: a durable compaction boundary summary followed by
- * preserved-tail copies. The startup follow-up recovery branch must locate the
+ * A durable compaction boundary summary followed by preserved-tail copies
+ * (continuous compaction, and compactions old RLM builds wrote). The startup follow-up recovery branch must locate the
  * summary through the epoch read when the last history row is a tail copy.
  */
 function rlmSummaryBoundaryMessage(pendingFollowUp: CompactionFollowUpRequest): MuxMessage {
@@ -579,8 +579,8 @@ describe("AgentSession continue-message agentId fallback", () => {
     expect(sendCount).toBe(2);
   });
 
-  // RLM keep-recent floor: post-crash recovery when the compaction summary is
-  // no longer the last history row because preserved-tail copies trail it.
+  // Post-crash recovery when the compaction summary is no longer the last
+  // history row because preserved-tail copies trail it.
   test("startup recovery dispatches the follow-up when preserved-tail copies trail the summary", async () => {
     let dispatchedMessage: string | undefined;
     const { session } = await createSession([

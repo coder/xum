@@ -63,7 +63,6 @@ import {
   Provider,
   ProvidersConfigStoreTag,
   QuickJSRuntimeFactoryTag,
-  Refine,
   SecretsStoreTag,
   Server,
   ServerAuth,
@@ -165,7 +164,6 @@ const ORPC_FIELD_TAGS: Record<
   memoryService: Memory,
   memoryMetaService: MemoryMeta,
   memoryConsolidationService: MemoryConsolidation,
-  refineService: Refine,
   sessionUsageService: SessionUsage,
   evaluationService: Evaluation,
   instructionsService: Instructions,
@@ -1286,7 +1284,7 @@ describe("ServiceContainer", () => {
 
     const effectContext = services.toORPCContext()["effect/context"];
 
-    // One instance: constructor-wired consumers (memoryService, refineService)
+    // One instance: constructor-wired consumers (memoryService)
     // and Effect-native oRPC handlers (`yield* MemoryMeta`) must share state.
     expect(Context.get(effectContext, MemoryMeta)).toBe(services.memoryMetaService);
     expect(services.runtime.get(MemoryMeta)).toBe(services.memoryMetaService);
@@ -1777,14 +1775,12 @@ describe("ServiceContainer", () => {
     const workspaceInternals = services.workspaceService as unknown as {
       terminalService?: unknown;
       desktopSessionManager?: unknown;
-      refinePassCanceller?: unknown;
       timelineRecorder?: unknown;
       worktreeArchiveSnapshotService?: unknown;
       workspaceLifecycleHooks?: unknown;
     };
     expect(workspaceInternals.terminalService).toBe(services.terminalService);
     expect(workspaceInternals.desktopSessionManager).toBe(services.desktopSessionManager);
-    expect(workspaceInternals.refinePassCanceller).toBe(services.refineService);
     expect(workspaceInternals.timelineRecorder).toBe(services.timelineService);
     expect(workspaceInternals.worktreeArchiveSnapshotService).toBe(
       services.runtime.get(WorktreeArchiveSnapshot)
