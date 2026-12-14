@@ -8840,7 +8840,12 @@ describe("AIService.streamMessage history from the agent_report progress release
     return { messages: body.messages };
   }
 
-  type WireBlock = { type?: string; id?: string; tool_use_id?: string; name?: string };
+  interface WireBlock {
+    type?: string;
+    id?: string;
+    tool_use_id?: string;
+    name?: string;
+  }
   const blocksOf = (message: unknown): WireBlock[] => {
     const content = (message as { content?: unknown }).content;
     return Array.isArray(content) ? (content as WireBlock[]) : [];
