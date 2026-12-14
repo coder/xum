@@ -869,11 +869,10 @@ describe("TOOL_DEFINITIONS", () => {
     expect(enabledTools).toContain("review_pane_update");
     expect(enabledTools).toContain("review_pane_get");
 
-    // Sub-agents pass enableReviewPane: false so they can't pin code to the
-    // user-facing parent Review pane.
-    const subAgentTools = getAvailableTools("openai:gpt-4o", { enableReviewPane: false });
-    expect(subAgentTools).not.toContain("review_pane_update");
-    expect(subAgentTools).not.toContain("review_pane_get");
+    // Scratch chats pass enableReviewPane: false: they have no repository to review.
+    const scratchTools = getAvailableTools("openai:gpt-4o", { enableReviewPane: false });
+    expect(scratchTools).not.toContain("review_pane_update");
+    expect(scratchTools).not.toContain("review_pane_get");
   });
 
   it("only includes mcp_prompt_get when enableMcpPromptGet is set", () => {
