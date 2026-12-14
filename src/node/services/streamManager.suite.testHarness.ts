@@ -148,7 +148,6 @@ export function createStreamInfoForTests(overrides: StreamInfoFixture = {}): Str
     lastPartTimestamp: now,
     toolCompletionTimestamps: new Map<string, number>(),
     pendingWorkflowRunAttachments: new Map(),
-    pendingNestedCalls: new Map(),
     pendingToolExecutionStarts: new Map<string, number>(),
     model,
     metadataModel: overrides.metadataModel ?? model,
