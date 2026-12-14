@@ -11,7 +11,7 @@
  * needsTodoTurnEndNudge(a write, [{ "Merge the PR (WAITS on CI)", pending }]) // → false
  * needsTodoTurnEndNudge(a write, [{ "Merge after review", pending }]) // → true
  * needsTodoTurnEndNudge(a refused todo_write, [{ "Add tests", pending }]) // → false
- * needsTodoTurnEndNudge(a bash-only reply that ran no bash call) // → false, no side-log read (open)
+ * needsTodoTurnEndNudge(a bash-only reply that ran no bash call) // → false, no side-log read
  * streamStartedByUserMessage({ automatic: true, synthetic: true }) // → false: a machine wake
  * ```
  *
@@ -38,13 +38,12 @@
  * stream made a write and the list has an open item that gives no wait reason. "A recorded reason
  * never nudges": for every list, dropping the open items whose `waitingOn` is non-blank leaves the
  * answer unchanged. "An unsuccessful write is no write": dropping the stream's refused, failed and
- * interrupted todo_write calls leaves the answer unchanged. Proposed, pending the maintainer's
- * approval: "a stream without a bash call reads no side log", because such a stream has no `xum
- * tool` call of its own and the side log is the workspace's whole journal. "The user-turn gate":
- * only a manual, non-synthetic send starts a user turn, an automatic resume that is not a retry is
- * a machine wake, and a retry or a manual resume keeps the turn's origin (#7503). A broken law
- * shows as a nudge that only makes the agent restate a wait, or a stale list nobody is asked to
- * update.
+ * interrupted todo_write calls leaves the answer unchanged. "A stream without a bash call reads no
+ * side log": such a stream has no `xum tool` call of its own, and the side log is the workspace's
+ * whole journal. "The user-turn gate": only a manual, non-synthetic send starts a user turn, an
+ * automatic resume that is not a retry is a machine wake, and a retry or a manual resume keeps the
+ * turn's origin (#7503). A broken law shows as a nudge that only makes the agent restate a wait, or
+ * a stale list nobody is asked to update.
  *
  * The model reads labels for each `waitingOn` value (a recorded reason or not), entry shape (an
  * item or not) and file (a list or not). It reads an item's text with its own word splitter and
@@ -136,9 +135,9 @@ const WAIT_PHRASES = [
 ] as const;
 
 /**
- * Open-item texts as agents write them (nudged lists, the brief, the review). The first
- * WORK_BASES hold no R8 phrase; the rule reads the others as waits, the last two although they
- * name work.
+ * Open-item texts as agents write them in nudged lists. The first WORK_BASES hold no R8 phrase
+ * (the last two of those wait on something, in other words). The rule reads the rest as waits,
+ * the last two although they name work.
  */
 const BASE_TEXTS = [
   "Add tests",
@@ -1090,7 +1089,7 @@ const WORDING_CONSTRUCTED: readonly Construction[] = [
   ),
 ];
 
-/** A direct write and one open item with this text as written: the review's witnesses. */
+/** A direct write and one open item with this text as written: the misreads the rule keeps. */
 const witness = (base: number): NudgeHistory => ({
   bashOnly: false,
   calls: [call("todo_write", "succeeded")],
@@ -1101,7 +1100,7 @@ const witness = (base: number): NudgeHistory => ({
 
 /**
  * Every property draws the same histories. The nudge rule also runs the wording's constructed
- * histories and the review's witnesses and requires their states; the others only count them.
+ * histories and the misreads it keeps, and requires their states; the others only count them.
  */
 function nudgeHistories(wording = false): GeneratedHistories<NudgeHistory> {
   return {
@@ -1700,7 +1699,7 @@ oracleProperty({
 });
 
 // ---------------------------------------------------------------------------------------------
-// "a stream without a bash call reads no side log" (proposed, pending the maintainer's approval)
+// "a stream without a bash call reads no side log"
 // ---------------------------------------------------------------------------------------------
 
 oracleProperty({
@@ -1714,9 +1713,9 @@ oracleProperty({
     statement:
       "For every ending stream of a bash-only turn that ran no bash call, needsTodoTurnEndNudge does not read the side log.",
     authority:
-      "Proposed, pending a decision by Thomas Kosiewski (GitHub ThomasK33): such a stream has no `xum tool` call of its own (#8554, bd85a3b51b9: a bash-only turn reaches every other tool through `xum tool`, which runs in a bash call), and reading the side log parses the workspace's whole bridge-call journal.",
+      "Decision by Thomas Kosiewski (GitHub ThomasK33), 2026-12-14 (Option B): a bash-only stream that ran no bash call does not read the side log. Such a stream has no `xum tool` call of its own (#8554, bd85a3b51b9: a bash-only turn reaches every other tool through `xum tool`, which runs in a bash call), and reading the side log parses the workspace's whole bridge-call journal.",
     limits:
-      "Proposed, not adopted: if the maintainer rejects it, this law and the guard it protects go. Counts the reader's calls, not the bytes it reads. How often a stream that ran bash reads the side log is AgentSession's (it reads it at most once per turn end); whether it must is the nudge rule's, since a bridged write is found only there.",
+      "Counts the reader's calls, not the bytes it reads. How often a stream that ran bash reads the side log is AgentSession's (it reads it at most once per turn end); whether it must is the nudge rule's, since a bridged write is found only there.",
   },
   histories: nudgeHistories(),
   resolve,
