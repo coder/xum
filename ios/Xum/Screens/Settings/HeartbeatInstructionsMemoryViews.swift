@@ -9,6 +9,7 @@ struct HeartbeatSettingsView: View {
                 SettingSwitch(title: "Let agents set up their own heartbeats",
                               detail: "Give agents a heartbeat tool to schedule recurring follow-ups.",
                               isOn: s.bool(.agentHeartbeatsEnabled)) { await s.setToggle(.agentHeartbeatsEnabled, $0) }
+                .settingsAnchor(.heartbeatTool)
             }
             Section {
                 let ms = s.config?["heartbeatDefaultIntervalMs"]?.double
@@ -20,6 +21,7 @@ struct HeartbeatSettingsView: View {
                                  keyboard: .numberPad) { draft in
                     await s.send(HeartbeatSettings.intervalCall(draft))
                 }
+                .settingsAnchor(.heartbeatInterval)
                 // HeartbeatSection.tsx:158
                 SettingTextField(title: "Default heartbeat prompt",
                                  detail: "Used when a workspace does not set its own heartbeat message.",
@@ -27,6 +29,7 @@ struct HeartbeatSettingsView: View {
                                  value: s.config?["heartbeatDefaultPrompt"]?.string ?? "", axis: .vertical) { draft in
                     await s.send(HeartbeatSettings.promptCall(draft))
                 }
+                .settingsAnchor(.heartbeatPrompt)
             } footer: {
                 SettingsFooter("From \(HeartbeatSettings.minMinutes) to \(HeartbeatSettings.maxMinutes) minutes. Leave empty for the default.")
             }
@@ -69,7 +72,7 @@ struct InstructionsSettingsView: View {
                         .disabled(saving)
                         .surfaceListRow()
                 } header: {
-                    SettingsHeader("Custom instructions")
+                    SettingsHeader("Custom instructions").settingsAnchor(.customInstructions)
                 } footer: {
                     SettingsFooter(error ?? "Appended to the system prompt of every workspace in the selected project.")
                 }
@@ -138,7 +141,7 @@ struct MemorySettingsView: View {
                     .surfaceListRow(minHeight: 60)
                 }
             } header: {
-                SettingsHeader("Global memories")
+                SettingsHeader("Global memories").settingsAnchor(.globalMemories)
             } footer: {
                 SettingsFooter("Memory files the agent shares across every project and workspace.")
             }
@@ -157,6 +160,7 @@ struct MemorySettingsView: View {
                     await s.setPreference(["memory", "dreamCostCeilingUsd"], p)
                 }
             }
+            .settingsAnchor(.dreamCost)
             // MemoryDreamEditLimitSetting.tsx:46
             let limit = mem?["dreamEditLimit"]?.int
             DreamField(title: "Dream edit limit", detail: "Most memory edits one consolidation run may make. Enter 0 or leave empty for unlimited (safety cap: 1000 edits per run).",
@@ -167,6 +171,7 @@ struct MemorySettingsView: View {
                        }) { d in
                 if let p = MemoryDreamSettings.editLimitPatch(d, saved: limit) { await s.setPreference(["memory", "dreamEditLimit"], p) }
             }
+            .settingsAnchor(.dreamEdits)
             // MemoryDreamRunTimeoutSetting.tsx:54
             let timeout = mem?["dreamRunTimeoutMinutes"]?.int
             DreamField(title: "Dream run timeout", detail: "Minutes a consolidation run may take. 0 means no timeout.",
@@ -177,6 +182,7 @@ struct MemorySettingsView: View {
                        }) { d in
                 if let p = MemoryDreamSettings.timeoutPatch(d, saved: timeout) { await s.setPreference(["memory", "dreamRunTimeoutMinutes"], p) }
             }
+            .settingsAnchor(.dreamTimeout)
         } header: { SettingsHeader("Consolidation") }
     }
 

@@ -131,6 +131,10 @@ final class AppModel {
     var splitColumns: NavigationSplitViewVisibility = .all
     /// Regular layout: the Settings page shown in the detail column while the Settings tab is open.
     var settingsPage: SettingsPage? = .serverAccess
+    /// Compact layout: the Settings tab's navigation path (pages pushed from search results).
+    var settingsPath: [SettingsPage] = []
+    /// The row a Settings search result asked for, cleared by the page scope that consumes it.
+    var settingsRowFocus: SettingsRowFocus?
     /// Regular layout never shows an empty detail once the list loads: it falls back to the top row,
     /// also when the selected workspace is gone (archived or removed elsewhere).
     var shownWorkspaceId: String? {

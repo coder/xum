@@ -80,7 +80,11 @@ struct CompactRootView: View {
             }
             .badge(model.list?.summary.badge ?? 0)
             Tab("Settings", systemImage: "gearshape", value: AppTab.settings) {
-                NavigationStack { SettingsView() }.clearsFloatingTabBar()
+                NavigationStack(path: $model.settingsPath) {
+                    SettingsView()
+                        .clearsFloatingTabBar()
+                        .navigationDestination(for: SettingsPage.self) { $0.view }
+                }
             }
             Tab(value: AppTab.search, role: .search) {
                 NavigationStack { SearchView() }.clearsFloatingTabBar()

@@ -5117,6 +5117,8 @@ export const BUILTIN_SKILL_FILES: Record<string, Record<string, string>> = {
       "",
       "Claude 4.5 and later models with Anthropic prompt caching, used directly or through a Coder instance, use Anthropic's native deferred loading: every MCP tool stays in the request, so the cached prefix is unchanged, and a search loads the matched definitions in place. Other models, including Claude through OpenRouter, GitHub Copilot, or Bedrock, get a tool list that grows as searches find tools. Each search costs an extra model round trip, so the native path defers only when the MCP tool definitions are large (roughly 8k tokens or more); smaller catalogs are sent in full, as with tool search off. On the other models, turning tool search off can be cheaper with only a few MCP tools.",
       "",
+      "On the native path Xum also defers ten rarely used built-in tools, such as `models_list`, `ask_user_question` and `set_goal`, in every chat, with or without MCP servers. The `tool_catalog_search` description names each of them, so the model knows to load one when a task needs it. Bash-only chats keep their tools. Turning tool search off sends the built-in tools in full again.",
+      "",
       "## Behavior",
       "",
       "- **Hot reload** — Config changes apply on your next message (no restart needed)",
