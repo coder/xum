@@ -1177,6 +1177,11 @@ interface AgentSessionOptions {
   /** Await durable response bookkeeping before compaction, queued input, or idle. */
   onBeforeTurnCompletion?: () => Promise<void>;
   /**
+   * Queues input that waits for a settled step of the streaming turn (WorkspaceService: an owed
+   * bash-monitor wake), so the queued-input stop continues the turn with it.
+   */
+  onSettledStep?: () => Promise<void>;
+  /**
    * Stop-cascade admission barrier and generation for this workspace (TaskService via
    * WorkspaceService). Consulted at every turn admission and by the provider-start fence; an
    * accepted turn captures the epoch at admission and must not start once it moved.
@@ -1578,6 +1583,7 @@ export class AgentSession {
   private observedTurn: { id: symbol; idle: boolean } | undefined;
   private readonly planSnapshotCaptureTimeoutMs: number;
   private readonly onBeforeTurnCompletion?: AgentSessionOptions["onBeforeTurnCompletion"];
+  private readonly onSettledStep?: AgentSessionOptions["onSettledStep"];
   // No listener cap: chat-event gets one listener from WorkspaceService, one per open onChat
   // subscription (each client showing this workspace) and one per waitForIdleAndNoQueuedMessages
   // caller (each sub-agent report deferred while this owner has queued or retrying work). Their
@@ -2067,6 +2073,7 @@ export class AgentSession {
       onTurnSettled,
       onTurnSuperseded,
       onBeforeTurnCompletion,
+      onSettledStep,
       planSnapshotCaptureTimeoutMs,
     } = options;
 
@@ -2109,6 +2116,7 @@ export class AgentSession {
     this.onTurnSettled = onTurnSettled;
     this.onTurnSuperseded = onTurnSuperseded;
     this.onBeforeTurnCompletion = onBeforeTurnCompletion;
+    this.onSettledStep = onSettledStep;
     this.planSnapshotCaptureTimeoutMs =
       planSnapshotCaptureTimeoutMs ?? PLAN_REVIEW_SNAPSHOT_CAPTURE_TIMEOUT_MS;
     assert(
@@ -7427,6 +7435,7 @@ export class AgentSession {
         strictAgentResolution: options?.strictAgentResolution,
         hasQueuedMessages: this.hasQueuedMessages.bind(this),
         getQueuedInputStopCause: this.getQueuedInputStopCause.bind(this),
+        queueSettledStepInput: this.queueSettledStepInput.bind(this),
         contextBudgetRolloverAvailable:
           this.contextController.isTokenBudgetActive(options, (id) => experiments.has(id)) &&
           this.contextController.autoCompactionThreshold(modelString) < 1,
@@ -9321,6 +9330,7 @@ export class AgentSession {
         strictAgentResolution: options?.strictAgentResolution,
         hasQueuedMessages: this.hasQueuedMessages.bind(this),
         getQueuedInputStopCause: this.getQueuedInputStopCause.bind(this),
+        queueSettledStepInput: this.queueSettledStepInput.bind(this),
         contextBudgetRolloverAvailable:
           this.contextController.isTokenBudgetActive(options) &&
           this.contextController.autoCompactionThreshold(modelString) < 1,
@@ -11508,8 +11518,8 @@ export class AgentSession {
    * During that window the session looks idle (turnPhase IDLE, no stream,
    * the original send's preflight already settled), but interruptForCompaction
    * will imminently call sendMessage directly — bypassing WorkspaceService
-   * entry accounting — so context-discarding mutations and refine publication
-   * must treat it as turn work and refuse.
+   * entry accounting — so context-discarding mutations must treat it as turn
+   * work and refuse.
    */
   hasActiveOrPendingTurnWork(): boolean {
     return this.isBusy() || this.midStreamCompactionPending;
@@ -11562,8 +11572,8 @@ export class AgentSession {
    * Block new turn admission while a context-discarding history mutation
    * (reset, full clear, destructive replace) runs (r40). Unlike
    * edit reservations this does NOT claim busy-ness — the holder requires an
-   * idle session — it refuses turn starts during the mutation's awaits
-   * (refine drain + cross-process lock, up to seconds) that would otherwise
+   * idle session — it refuses turn starts during the mutation's awaits (up
+   * to seconds) that would otherwise
    * snapshot the about-to-be-discarded transcript and stream across the
    * mutation, repopulating the cleared context with derived output.
    *
@@ -11817,6 +11827,31 @@ export class AgentSession {
     this.emitQueuedMessageChanged();
     this.notifyQueuedMessageCleared(callbacks, cancelReason);
     return true;
+  }
+
+  /**
+   * A settled step of the streaming turn, before the queued-input stop check: input that waits
+   * for the step boundary may queue now as this turn's successor. Only into a queue with nothing
+   * to dispatch, so it neither waits behind other input nor holds input behind it. Never rejects:
+   * input that did not queue waits for idle.
+   */
+  private async queueSettledStepInput(): Promise<void> {
+    if (
+      this.onSettledStep == null ||
+      this.coordinator.phase !== "streaming" ||
+      this.queueDispatchBlocked() ||
+      this.hasQueuedMessages()
+    ) {
+      return;
+    }
+    try {
+      await this.onSettledStep();
+    } catch (error: unknown) {
+      log.debug("Settled-step input failed to queue", {
+        workspaceId: this.workspaceId,
+        error: getErrorMessage(error),
+      });
+    }
   }
 
   getQueuedInputStopCause(): QueuedInputStopCause | undefined {

@@ -34,7 +34,7 @@ import { LocalRuntime } from "@/node/runtime/LocalRuntime";
 import assert from "@/common/utils/assert";
 import * as os from "os";
 import type { SendMessageOptions } from "@/common/orpc/types";
-import { createMuxMessage, type MuxMessageMetadata } from "@/common/types/message";
+import { createMuxMessage, type MuxMessage, type MuxMessageMetadata } from "@/common/types/message";
 import type { WorkspaceActivitySnapshot } from "@/common/types/workspace";
 import { WorkspaceGoalService } from "./workspaceGoalService";
 import { waitForCondition } from "./testDispatchHelpers";
@@ -139,6 +139,8 @@ describe("WorkspaceService bash monitor wake reconciler wiring", () => {
     const completions: Array<ReturnType<typeof Promise.withResolvers<TurnCompletion>>> = [];
     const launched = new EventEmitter();
     let streaming = false;
+    // How each turn ended: "superseded" continues it with a queued successor, "settled" ends it.
+    const turnEnds: Array<"settled" | "superseded"> = [];
     const harness = await createAgentSessionHarness({
       workspaceId,
       config,
@@ -146,6 +148,10 @@ describe("WorkspaceService bash monitor wake reconciler wiring", () => {
       backgroundProcessManager,
       aiEmitter,
       workspaceGoalService,
+      // As WorkspaceService.createSession wires its own sessions.
+      onSettledStep: () => service.queueBashMonitorWakeAtSettledStep(workspaceId),
+      onTurnSettled: () => turnEnds.push("settled"),
+      onTurnSuperseded: () => turnEnds.push("superseded"),
       aiServiceOverrides: {
         isStreaming: () => streaming,
         streamMessage: mock((request: Parameters<AIService["streamMessage"]>[0]) => {
@@ -244,6 +250,7 @@ describe("WorkspaceService bash monitor wake reconciler wiring", () => {
       workspaceId,
       model,
       requests,
+      turnEnds,
       launched,
       internal,
       reconciler,
@@ -410,6 +417,74 @@ describe("WorkspaceService bash monitor wake reconciler wiring", () => {
         });
       }
     );
+
+    test("a process that exits while a step runs wakes its owner once, right after that step", async () => {
+      await withRealManager(async (h, manager) => {
+        const { model } = toolStepsModel(["foreground_bash", "foreground_bash"]);
+        await h.session.sendMessage("original", { model: h.model, agentId: "exec" });
+        const result = streamWithSessionStops(h, model, {
+          foreground_bash: tool({
+            inputSchema: z.object({}),
+            execute: async () => {
+              const spawned = await spawnWithExitWake(h, manager, "exit 0", "exit-during-step");
+              assert(spawned.success, "spawn failed");
+              // The exit lands while this tool still runs, so its wake waits for the step.
+              await waitForCondition(
+                () => h.internal.pendingBashMonitorWakeIdleWaitsByOwner.has(h.workspaceId),
+                { timeoutMs: 10_000 }
+              );
+              return "foreground finished";
+            },
+          }),
+        });
+        expect(await result.steps).toHaveLength(1);
+        const next = new Promise<void>((resolve) => h.launched.once("start", resolve));
+        await h.complete("tool-calls");
+        await next;
+        // The turn goes on with the wake as its successor; it never ends on the tool result.
+        expect(h.turnEnds).toEqual(["superseded"]);
+        const rows = await historyRows(h);
+        expect(rows.map((row) => row.role)).toEqual(["user", "assistant", "user"]);
+        expect(JSON.stringify(rows[2].parts)).toContain("exited (code 0)");
+
+        await h.complete();
+        await h.internal.pendingBashMonitorWakeIdleWaitsByOwner.get(h.workspaceId);
+        await h.reconciler.reconcile(h.workspaceId);
+        expect(h.requests).toHaveLength(2);
+        expect((await historyRows(h)).filter(isWakeRow)).toHaveLength(1);
+      });
+    });
+
+    test("a process that exits during the final answer wakes its owner once, after the turn", async () => {
+      await withRealManager(async (h, manager) => {
+        const { model } = toolStepsModel([], async () => {
+          const spawned = await spawnWithExitWake(h, manager, "exit 0", "exit-during-answer");
+          assert(spawned.success, "spawn failed");
+          await waitForCondition(
+            () => h.internal.pendingBashMonitorWakeIdleWaitsByOwner.has(h.workspaceId),
+            { timeoutMs: 10_000 }
+          );
+        });
+        await h.session.sendMessage("original", { model: h.model, agentId: "exec" });
+        expect(await streamWithSessionStops(h, model, {}).text).toBe("final answer");
+        expect(h.requests).toHaveLength(1);
+        const next = new Promise<void>((resolve) => h.launched.once("start", resolve));
+        await h.complete();
+        await next;
+        expect(h.turnEnds).toEqual(["settled"]);
+        expect((await historyRows(h)).map((row) => row.role)).toEqual([
+          "user",
+          "assistant",
+          "user",
+        ]);
+
+        await h.complete();
+        await h.internal.pendingBashMonitorWakeIdleWaitsByOwner.get(h.workspaceId);
+        await h.reconciler.reconcile(h.workspaceId);
+        expect(h.requests).toHaveLength(2);
+        expect((await historyRows(h)).filter(isWakeRow)).toHaveLength(1);
+      });
+    });
 
     test.each(["a kill of its process group", "a Xum terminate"] as const)(
       "a process ended by %s wakes no one",
@@ -797,23 +872,20 @@ describe("WorkspaceService bash monitor wake reconciler wiring", () => {
     }
   });
 
-  test("the SDK answers in the original stream after repeated owed wakes are consumed", async () => {
-    const h = await createActiveWakeHarness();
-    let step = 0;
-    let offset = 0;
-    const sdkModel = new MockLanguageModelV3({
-      doStream: () => {
-        step++;
+  /**
+   * A model that calls one tool per step, in order, then answers "final answer". `beforeAnswer`
+   * runs while the answer step streams (an event during the final step).
+   */
+  function toolStepsModel(toolNames: readonly string[], beforeAnswer?: () => Promise<void>) {
+    let steps = 0;
+    const model = new MockLanguageModelV3({
+      doStream: async () => {
+        const toolName = toolNames[steps];
+        steps++;
+        if (toolName == null) await beforeAnswer?.();
         const chunks: LanguageModelV3StreamPart[] =
-          step <= 6
-            ? [
-                {
-                  type: "tool-call",
-                  toolCallId: "tool-" + step,
-                  toolName: step % 2 === 1 ? "held_tool" : "task_await",
-                  input: "{}",
-                },
-              ]
+          toolName != null
+            ? [{ type: "tool-call", toolCallId: "tool-" + steps, toolName, input: "{}" }]
             : [
                 { type: "text-start", id: "answer" },
                 { type: "text-delta", id: "answer", delta: "final answer" },
@@ -821,56 +893,174 @@ describe("WorkspaceService bash monitor wake reconciler wiring", () => {
               ];
         chunks.push({
           type: "finish",
-          finishReason: { unified: step <= 6 ? "tool-calls" : "stop", raw: undefined },
+          finishReason: { unified: toolName != null ? "tool-calls" : "stop", raw: undefined },
           usage: {
             inputTokens: { total: 1, noCache: 1, cacheRead: 0, cacheWrite: 0 },
             outputTokens: { total: 1, text: 1, reasoning: 0 },
           },
         });
-        return Promise.resolve({
+        return {
           stream: simulateReadableStream({ chunks, initialDelayInMs: null, chunkDelayInMs: null }),
-        });
+        };
       },
     });
+    return { model, steps: () => steps };
+  }
+
+  /** The SDK loop run with the stop conditions of the session's own request. */
+  function streamWithSessionStops(
+    h: {
+      historyService: HistoryService;
+      requests: Array<Parameters<AIService["streamMessage"]>[0]>;
+    },
+    model: MockLanguageModelV3,
+    tools: Parameters<typeof streamText>[0]["tools"]
+  ) {
+    const engine = new StreamManager(h.historyService) as unknown as {
+      createStopWhenCondition(
+        request: Parameters<AIService["streamMessage"]>[0]
+      ): Array<(options: { steps: unknown[] }) => boolean>;
+    };
+    return streamText({
+      model,
+      prompt: "run the monitored tasks",
+      stopWhen: engine.createStopWhenCondition(h.requests[0]),
+      tools,
+    });
+  }
+
+  async function historyRows(h: { historyService: HistoryService; workspaceId: string }) {
+    const history = await h.historyService.getHistoryFromLatestBoundary(h.workspaceId);
+    assert(history.success, "history read failed");
+    return history.data;
+  }
+
+  function isWakeRow(row: MuxMessage): boolean {
+    return row.role === "user" && row.metadata?.muxMetadata?.type === "bash-monitor-wake";
+  }
+
+  // #4065/#4114: a wake that cut a turn and was then withdrawn because the agent read the output
+  // left the turn on an unanswered tool result. Attention a step consumes must never cut the turn.
+  test("the SDK answers in the original stream when each step consumes the attention it raised", async () => {
+    const h = await createActiveWakeHarness();
+    let offset = 0;
+    const { model, steps } = toolStepsModel(Array.from({ length: 6 }, () => "task_await"));
     try {
       await h.session.sendMessage("original", { model: h.model, agentId: "exec" });
-      const engine = new StreamManager(h.historyService) as unknown as {
-        createStopWhenCondition(
-          request: Pick<Parameters<AIService["streamMessage"]>[0], "hasQueuedMessages">
-        ): Array<(options: { steps: unknown[] }) => boolean>;
-      };
-      const result = streamText({
-        model: sdkModel,
-        prompt: "run the monitored tasks",
-        stopWhen: engine.createStopWhenCondition(h.requests[0]),
-        tools: {
-          held_tool: tool({
-            inputSchema: z.object({}),
-            execute: async () => {
-              offset += 10;
-              await h.addAttention(offset);
-              expect((await h.reconciler.snapshot(h.workspaceId)).pendingWakeKinds.size).toBe(2);
-              return "foreground finished";
-            },
-          }),
-          task_await: tool({
-            inputSchema: z.object({}),
-            execute: async () => {
-              await h.consume(offset);
-              return "READY";
-            },
-          }),
-        },
+      const result = streamWithSessionStops(h, model, {
+        task_await: tool({
+          inputSchema: z.object({}),
+          execute: async () => {
+            // The awaited process matches while the read waits, and the read returns it.
+            offset += 10;
+            await h.addAttention(offset);
+            expect((await h.reconciler.snapshot(h.workspaceId)).pendingWakeKinds.size).toBe(2);
+            await h.consume(offset);
+            return "READY";
+          },
+        }),
       });
       expect(await result.text).toBe("final answer");
-      expect(step).toBe(7);
+      expect(steps()).toBe(7);
       expect(h.dispatch).toHaveBeenCalled();
       await h.complete();
       await h.internal.pendingBashMonitorWakeIdleWaitsByOwner.get(h.workspaceId);
       await h.reconciler.reconcile(h.workspaceId);
       expect(h.requests).toHaveLength(1);
-      const history = await h.historyService.getHistoryFromLatestBoundary(h.workspaceId);
-      expect(history.success && history.data.map((row) => row.role)).toEqual(["user", "assistant"]);
+      expect(h.turnEnds).toEqual(["settled"]);
+      expect((await historyRows(h)).map((row) => row.role)).toEqual(["user", "assistant"]);
+    } finally {
+      await h.finish();
+    }
+  });
+
+  test("attention owed after a step continues the turn with one wake right after its tool results", async () => {
+    const h = await createActiveWakeHarness();
+    const { model, steps } = toolStepsModel(["held_tool", "held_tool"]);
+    try {
+      await h.session.sendMessage("original", { model: h.model, agentId: "exec" });
+      const result = streamWithSessionStops(h, model, {
+        held_tool: tool({
+          inputSchema: z.object({}),
+          execute: async () => {
+            await h.addAttention(10);
+            return "foreground finished";
+          },
+        }),
+      });
+      const firstSteps = await result.steps;
+      expect(firstSteps).toHaveLength(1);
+      expect(steps()).toBe(1);
+      // A newer match while the wake waits for dispatch neither replaces nor withdraws it.
+      await h.addAttention(20);
+      const next = new Promise<void>((resolve) => h.launched.once("start", resolve));
+      await h.complete("tool-calls");
+      await next;
+      expect(h.turnEnds).toEqual(["superseded"]);
+      const rows = await historyRows(h);
+      expect(rows.map((row) => row.role)).toEqual(["user", "assistant", "user"]);
+      expect(isWakeRow(rows[2])).toBe(true);
+
+      // The newer match wakes once after the wake turn; nothing is delivered twice.
+      const third = new Promise<void>((resolve) => h.launched.once("start", resolve));
+      await h.complete();
+      await third;
+      await h.complete();
+      await h.internal.pendingBashMonitorWakeIdleWaitsByOwner.get(h.workspaceId);
+      await h.reconciler.reconcile(h.workspaceId);
+      expect(h.requests).toHaveLength(3);
+      expect((await historyRows(h)).filter(isWakeRow)).toHaveLength(2);
+      expect((await h.reconciler.snapshot(h.workspaceId)).pendingWakeKinds.size).toBe(0);
+    } finally {
+      await h.finish();
+    }
+  });
+
+  test("a wake waits for the running foreground tool: it never backgrounds or ends it", async () => {
+    const h = await createActiveWakeHarness();
+    let toolRunning = false;
+    const backgrounded: string[] = [];
+    Object.assign(h.backgroundProcessManager, {
+      getForegroundToolCallIds: () => (toolRunning ? ["foreground-bash"] : []),
+      sendToBackground: (toolCallId: string) => {
+        backgrounded.push(toolCallId);
+        return true;
+      },
+    });
+    const waitsBackgrounded: boolean[] = [];
+    h.service.setAgentTaskIntegration(
+      makeAgentTaskIntegrationFake({
+        backgroundForegroundWaitsForWorkspace: () => {
+          waitsBackgrounded.push(toolRunning);
+          return 0;
+        },
+      })
+    );
+    const { model } = toolStepsModel(["foreground_bash"]);
+    try {
+      await h.session.sendMessage("original", { model: h.model, agentId: "exec" });
+      const result = streamWithSessionStops(h, model, {
+        foreground_bash: tool({
+          inputSchema: z.object({}),
+          execute: async () => {
+            toolRunning = true;
+            await h.addAttention(10);
+            // What a foreground bash and a foreground task_await poll to move to the background.
+            expect(h.requests[0].hasQueuedMessages?.("tool-end")).toBe(false);
+            toolRunning = false;
+            return "foreground finished";
+          },
+        }),
+      });
+      const [step] = await result.steps;
+      const outputs: unknown[] = step.toolResults.map((toolResult): unknown => toolResult.output);
+      expect(outputs).toEqual(["foreground finished"]);
+      expect(backgrounded).toEqual([]);
+      expect(waitsBackgrounded).not.toContain(true);
+      const next = new Promise<void>((resolve) => h.launched.once("start", resolve));
+      await h.complete("tool-calls");
+      await next;
+      expect((await historyRows(h)).filter(isWakeRow)).toHaveLength(1);
     } finally {
       await h.finish();
     }

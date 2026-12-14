@@ -91,6 +91,7 @@ import {
 import { AppLive } from "@/node/services/di/layers/app";
 import { shutdownStep } from "@/node/services/shutdownStep";
 import { raceWithAbortAndTimeout } from "@/node/utils/concurrency/withTimeout";
+import { setRelaxedSessionFileDurability } from "@/node/services/sessionFiles/nodeSessionFiles";
 import { stopSessionTapeCaptures } from "@/node/services/sessionTapes/sessionTapeRecorder";
 import {
   SessionTapeFolderService,
@@ -465,6 +466,8 @@ export class ServiceContainer {
       run: async () => {
         await this.experimentsService.initialize();
         this.syncPerfFlightRecorder();
+        this.experimentsService.onChange(() => this.syncSessionFileDurability());
+        this.syncSessionFileDurability();
       },
     },
     // Bash commands that outlived a restart still hold the proxy URL and key: bind the saved
@@ -874,6 +877,13 @@ export class ServiceContainer {
     this.perfCaptures.setEnabled(enabled);
   }
 
+  /** Session files skip fsync while the relaxedSessionDurability experiment is on. */
+  private syncSessionFileDurability(): void {
+    setRelaxedSessionFileDurability(
+      this.experimentsService.isExperimentEnabled(EXPERIMENT_IDS.RELAXED_SESSION_DURABILITY)
+    );
+  }
+
   setProjectDirectoryPicker(picker: (initialPath?: string | null) => Promise<string | null>): void {
     this.projectService.setDirectoryPicker(picker);
   }
@@ -1044,6 +1054,8 @@ export class ServiceContainer {
     // After the processes end (a clean shutdown closes the bridge last).
     await shutdownStep("xumToolBridge.stop", () => this.xumToolBridge.stop());
     await shutdownStep("timelineService.flush", () => this.timelineService.flush());
+    // The policy is process-wide: a later container in this process starts durable.
+    shutdownStep("sessionFileDurability.reset", () => setRelaxedSessionFileDurability(false));
     // Config change listeners (MemoryService and others) never unsubscribe: close the
     // config.json watches so a torn-down container gets no more foreign-edit callbacks.
     shutdownStep("config.stopWatchingConfigFile", () => this.config.stopWatchingConfigFile());
