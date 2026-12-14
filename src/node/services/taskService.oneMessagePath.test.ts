@@ -55,8 +55,7 @@ describe("TaskService one message path", () => {
 
   async function seedTree(
     childStatus: "running" | "reported",
-    child: Record<string, unknown> = {},
-    grandchild = false
+    child: Record<string, unknown> = {}
   ) {
     const config = await createTestConfig(rootDir);
     const projectPath = path.join(rootDir, "repo");
@@ -74,17 +73,6 @@ describe("TaskService one message path", () => {
           ...(childStatus === "reported" ? { reportedAt: "2026-12-01T00:00:00.000Z" } : {}),
           ...child,
         }),
-        ...(grandchild
-          ? [
-              projectWorkspace(projectPath, "grandchild", "grandchild-ws", {
-                parentWorkspaceId: "child-ws",
-                runtimeConfig: { type: "local" },
-                agentId: "exec",
-                agentType: "exec",
-                taskStatus: "running",
-              }),
-            ]
-          : []),
       ],
       testTaskSettings()
     );
@@ -175,31 +163,6 @@ describe("TaskService one message path", () => {
     expect(sendMessage).toHaveBeenCalledTimes(sends.length);
   });
 
-  test("the trigger names the sender as the recipient's creator exactly when it is", async () => {
-    const config = await seedTree("running", {}, true);
-    const sendMessage = acceptingSendMessage();
-    const { workspaceService } = createWorkspaceServiceMocks({ sendMessage });
-    const { taskService } = createTaskServiceHarness(config, { workspaceService });
-
-    const triggers: Record<string, string> = {};
-    for (const [sender, target] of [
-      ["creator-ws", "child-ws"],
-      ["creator-ws", "grandchild-ws"],
-      ["child-ws", "creator-ws"],
-    ]) {
-      expect((await taskService.sendAgentTreeMessage(sender, target, "Status?")).success).toBe(
-        true
-      );
-      // Without the sender's id, which the trigger names too.
-      const trigger = (sendMessage.mock.calls.at(-1) as unknown as SendCall)[1];
-      triggers[`${sender}->${target}`] = trigger.replaceAll(sender, "");
-    }
-
-    expect(triggers["creator-ws->child-ws"]).toContain("creator");
-    expect(triggers["creator-ws->grandchild-ws"]).not.toContain("creator");
-    expect(triggers["child-ws->creator-ws"]).not.toContain("creator");
-  });
-
   test("a creator's message reawakens its reported sub-agent with the same agent message", async () => {
     const config = await seedTree("reported");
     const sendMessage = acceptingSendMessage();
@@ -254,7 +217,6 @@ describe("TaskService one message path", () => {
     const [targetId, text, options, internal] = sendMessage.mock.calls[0] as unknown as SendCall;
     expect(targetId).toBe("child-ws");
     expect(text).not.toContain("Check the fixtures first.");
-    expect(text.replaceAll("creator-ws", "")).toContain("creator");
     const payloadRow = internal?.preTurnMessages?.[0];
     expect(getAuthenticAgentPeerPayload(payloadRow!)?.envelope).toEqual({
       from: "creator-ws",
