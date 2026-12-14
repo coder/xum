@@ -364,7 +364,17 @@ import {
   isSuccessfulToolResult,
   reportPartsOf,
 } from "@/node/services/agentReportParts";
-import { readBridgeCalls } from "@/node/services/xumToolBridge/bridgeCallLog";
+import { BridgeCallLog, readBridgeCalls } from "@/node/services/xumToolBridge/bridgeCallLog";
+import {
+  holderCommandOf,
+  LOST_HOLDER_OUTPUT,
+  lostHoldersNotice,
+  lostHoldersOf,
+  type LostHolder,
+  type LostHolderChild,
+} from "@/node/services/xumToolBridge/lostHolders";
+import type { BridgeCallRecord } from "@/common/types/stream";
+import { isPlainObject } from "@/common/utils/isPlainObject";
 import { bashOnlySpawnRefusal } from "@/node/services/toolMode";
 import { WorkflowRunStore } from "@/node/services/workflows/WorkflowRunStore";
 import {
@@ -411,6 +421,16 @@ export class AgentReportWaitTimeoutError extends Error {
     super("Timed out waiting for agent_report");
     this.name = "AgentReportWaitTimeoutError";
   }
+}
+
+function taskTitleOf(workspace: WorkspaceConfigEntry): string {
+  return coerceNonEmptyString(workspace.title) ?? "Sub-agent";
+}
+
+/** What one workspace is told after a restart cut its children's holders (lostHolders.ts). */
+interface LostHolderNotice {
+  readonly workspaceId: string;
+  readonly children: readonly LostHolderChild[];
 }
 
 /** A child's bridged calls (bash-only), keyed by bashCallKey. */
@@ -6380,6 +6400,11 @@ export class TaskService implements AgentTaskIntegration {
     // lease, so this backend can still take such a task over by rotation; the attempt-bound CAS
     // fencing treats the other backend's execution as superseded.
     const inUseElsewhere = await this.findTasksInUseByOtherBackends(startupConfig);
+    // Before the re-drives and the queue drain below, which would run these children again.
+    const lostHolderNotices = await this.stopChildrenOfLostBridgedHolders(
+      startupStartedAt,
+      inUseElsewhere
+    );
 
     await this.recoverStaleStartingTasks(startupConfig, inUseElsewhere);
     await this.interruptStartupTasksOfInactiveWorkflows(inUseElsewhere);
@@ -6430,6 +6455,7 @@ export class TaskService implements AgentTaskIntegration {
       if (startupRecoveryCancelled(options, "running")) return;
       await this.resumeRunningTask(task.id, task, snapshot, tally);
     }
+    await this.sendLostHolderNotices(lostHolderNotices);
 
     log.info("[startup] TaskService.recoverInterruptedTasks completed", {
       totalMs: Date.now() - startupStartedAt,
@@ -7141,6 +7167,130 @@ export class TaskService implements AgentTaskIntegration {
       })
     );
     return inUse;
+  }
+
+  /**
+   * Bash-only (lostHolders.ts): the `xum tool` calls the previous process left open held children
+   * whose output nothing prints any more. Stops those children, as a call stops what it started
+   * when its CLI dies, ends the calls in their side log, and returns what each workspace is told.
+   * Never throws: startup goes on without it.
+   */
+  private async stopChildrenOfLostBridgedHolders(
+    startedAt: number,
+    inUseElsewhere: ReadonlySet<string>
+  ): Promise<LostHolderNotice[]> {
+    const notices: LostHolderNotice[] = [];
+    try {
+      const sideLog = new BridgeCallLog({ sessionsDir: this.config.sessionsDir });
+      for (const workspaceId of this.parentsOfUnsettledTasks(inUseElsewhere)) {
+        const records = await readBridgeCalls(path.join(this.config.sessionsDir, workspaceId));
+        const lost = lostHoldersOf(records, startedAt);
+        if (lost.length === 0) continue;
+        const children = await this.stopLostHolderChildren(workspaceId, lost, inUseElsewhere);
+        for (const { record } of lost) {
+          await sideLog.end(
+            { workspaceId, ...record },
+            { input: record.input, output: LOST_HOLDER_OUTPUT, ui_only: null, ok: false }
+          );
+        }
+        if (children.length > 0) notices.push({ workspaceId, children });
+      }
+    } catch (error) {
+      log.warn("[startup] could not settle the bridged calls a restart cut", {
+        error: getErrorMessage(error),
+      });
+    }
+    return notices;
+  }
+
+  /** The parents of tasks a restart can have cut from their holder: unfinished or stopped ones. */
+  private parentsOfUnsettledTasks(inUseElsewhere: ReadonlySet<string>): Set<string> {
+    const parents = new Set<string>();
+    for (const task of this.listAgentTaskWorkspaces(this.config.loadConfigOrDefault())) {
+      const parent = task.parentWorkspaceId;
+      if (task.id == null || parent == null || inUseElsewhere.has(task.id)) continue;
+      if (task.workflowTask != null || task.taskStatus === "reported") continue;
+      parents.add(parent);
+    }
+    return parents;
+  }
+
+  /** Stops each held child that still runs; the stopped ones are the notice's. */
+  private async stopLostHolderChildren(
+    workspaceId: string,
+    lost: readonly LostHolder[],
+    inUseElsewhere: ReadonlySet<string>
+  ): Promise<LostHolderChild[]> {
+    const children: LostHolderChild[] = [];
+    const seen = new Set<string>();
+    for (const { record, taskIds } of lost) {
+      const command = await this.bridgedCallCommand(workspaceId, record);
+      for (const taskId of taskIds) {
+        if (seen.has(taskId) || inUseElsewhere.has(taskId)) continue;
+        seen.add(taskId);
+        const child = await this.stopLostHolderChild(workspaceId, taskId);
+        if (child != null) children.push({ ...child, command });
+      }
+    }
+    return children;
+  }
+
+  /** Stops a held child that still runs; returns it when it ends stopped, the notice's case. */
+  private async stopLostHolderChild(
+    workspaceId: string,
+    taskId: string
+  ): Promise<Omit<LostHolderChild, "command"> | null> {
+    const status = this.taskRowOf(taskId)?.taskStatus;
+    if (status != null && ACTIVE_AGENT_TASK_STATUSES.has(status)) {
+      const stopped = await this.stopDescendantAgentTask(workspaceId, taskId);
+      if (!stopped.success) log.warn("[startup] could not stop a task", { taskId });
+    }
+    const after = this.taskRowOf(taskId);
+    return after?.taskStatus === "interrupted" ? { taskId, title: taskTitleOf(after) } : null;
+  }
+
+  private taskRowOf(taskId: string): WorkspaceConfigEntry | undefined {
+    return findWorkspaceEntry(this.config.loadConfigOrDefault(), taskId)?.workspace;
+  }
+
+  /** The bash call's command that ran the bridged call, and where its stdout went. */
+  private async bridgedCallCommand(
+    workspaceId: string,
+    record: BridgeCallRecord
+  ): Promise<LostHolderChild["command"]> {
+    let script: string | null = null;
+    await this.historyService.iterateFullHistory(workspaceId, "backward", (messages) => {
+      const message = messages.find((candidate) => candidate.id === record.messageId);
+      if (message == null) return undefined;
+      const part = message.parts.find(
+        (candidate) =>
+          candidate.type === "dynamic-tool" && candidate.toolCallId === record.parentToolCallId
+      );
+      const input = part?.type === "dynamic-tool" ? part.input : undefined;
+      script = isPlainObject(input) && typeof input.command === "string" ? input.command : null;
+      return false;
+    });
+    return script != null ? holderCommandOf(script, record.toolName) : null;
+  }
+
+  /** Each workspace's one notice: which children lost their holder, and how to re-attach them. */
+  private async sendLostHolderNotices(notices: readonly LostHolderNotice[]): Promise<void> {
+    for (const { workspaceId, children } of notices) {
+      const parentEntry = findWorkspaceEntry(this.config.loadConfigOrDefault(), workspaceId);
+      if (parentEntry == null) continue;
+      const sent = await this.wakeParentWorkspaceWithSyntheticMessage({
+        parentWorkspaceId: workspaceId,
+        parentEntry,
+        content: lostHoldersNotice(children),
+        jobTaskIds: [],
+      }).catch((error: unknown) => Err(getErrorMessage(error)));
+      if (!sent.success) {
+        log.warn("[startup] could not tell a workspace its sub-agents lost their holder", {
+          workspaceId,
+          error: sent.error,
+        });
+      }
+    }
   }
 
   /**

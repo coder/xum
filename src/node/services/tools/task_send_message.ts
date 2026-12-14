@@ -263,6 +263,33 @@ function waitingBridgedCall(args: BashOnlyTaskSendMessageToolArgs, options: unkn
   return args.wait === true ? bridgedCallOf(options) : undefined;
 }
 
+/**
+ * Bash-only: the answer to a message for your own descendant reaches you only through a call that
+ * prints it, so the shell can send it where the child's output goes. A send without `--wait` is
+ * refused unless another open `xum tool` call holds the child's output (the `task` that runs it,
+ * a waiting send). After a Xum restart no call holds any child, so the agent re-attaches first.
+ */
+async function unheldDescendantRefusal(
+  config: ToolConfiguration,
+  args: BashOnlyTaskSendMessageToolArgs,
+  options: unknown,
+  workspaceId: string
+) {
+  if (config.bashVariant !== "bashOnly" || args.wait === true) return null;
+  const bridged = bridgedCallOf(options);
+  if (bridged == null || bridged.isHeld(args.task_id)) return null;
+  const taskService = requireTaskService(config, "task_send_message");
+  if (!(await taskService.isDescendantAgentTask(workspaceId, args.task_id))) return null;
+  return {
+    status: "refused" as const,
+    taskId: args.task_id,
+    reason:
+      `No \`xum tool\` call holds the output of ${args.task_id}, so nothing would print its answer to this message. ` +
+      "Send it with --wait: the call wakes the sub-agent if it is idle, waits for its answer and prints it. " +
+      `To keep the answer where its output goes, redirect it and run the bash call with async_after_ms 0: \`xum tool task_send_message --task_id ${args.task_id} --message '<text>' --wait >> <file> 2>&1\`.`,
+  };
+}
+
 export const createTaskSendMessageTool: ToolFactory = (config: ToolConfiguration) => {
   return tool({
     description: TOOL_DEFINITIONS.task_send_message.description,
@@ -270,6 +297,10 @@ export const createTaskSendMessageTool: ToolFactory = (config: ToolConfiguration
     execute: async (args: BashOnlyTaskSendMessageToolArgs, options): Promise<unknown> => {
       const workspaceId = requireWorkspaceId(config, "task_send_message");
       const taskService = requireTaskService(config, "task_send_message");
+      const refusal = await unheldDescendantRefusal(config, args, options, workspaceId);
+      if (refusal != null) {
+        return parseToolResult(TaskSendMessageToolResultSchema, refusal, "task_send_message");
+      }
       // The default dispatch mode depends on the target's relation (ancestors default to
       // turn-end), which only the service can compute — pass the raw arg through.
       const send = () =>
