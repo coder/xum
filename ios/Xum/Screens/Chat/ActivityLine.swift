@@ -28,17 +28,29 @@ struct ActivityLineState {
 struct ActivityLine: View {
     let state: ActivityLineState
     @Binding var open: ActivityChipKind?
+    let pr: PRBadgeEntry?
     @Environment(\.horizontalSizeClass) private var sizeClass
 
     var body: some View {
         let chips = state.chips
-        if !chips.isEmpty {
-            ViewThatFits(in: .horizontal) {
-                ForEach(Array(ActivityOverflow.candidates(chips).enumerated()), id: \.offset) { _, c in
-                    line(c.shown, hidden: c.hidden)
+        if !chips.isEmpty || pr != nil {
+            HStack(spacing: ComposerMetrics.spacing) {
+                if chips.isEmpty {
+                    Spacer(minLength: 0)
+                } else {
+                    ViewThatFits(in: .horizontal) {
+                        ForEach(Array(ActivityOverflow.candidates(chips).enumerated()), id: \.offset) { _, c in
+                            line(c.shown, hidden: c.hidden)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                if let pr {
+                    PRBadgeView(entry: pr).fixedSize()
                 }
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
+            // At accessibility sizes even TODO, +N and the PR can exceed a phone's width.
+            .dynamicTypeSize(...(pr == nil ? DynamicTypeSize.accessibility5 : .xxxLarge))
         }
     }
 
