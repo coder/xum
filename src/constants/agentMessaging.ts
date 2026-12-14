@@ -36,6 +36,13 @@ export const AGENT_PEER_MESSAGE_DEDUPE_PREFIX = "agent-msg:";
  */
 export const TASK_RECOVERY_PROMPT_DEDUPE_PREFIX = "task-recovery-prompt:";
 
+/**
+ * Largest output_schema a model may pass to the task tool, in bytes of its JSON. The host
+ * compiles the schema and checks the child's result against it in its event loop, so the cap
+ * bounds both by a constant (operator decision 2026-12-14). `xum run --output-schema` has none.
+ */
+export const TASK_OUTPUT_SCHEMA_MAX_BYTES = 8 * 1024;
+
 /** Longest structured-output validator excerpt echoed into a task recovery prompt. */
 export const TASK_RECOVERY_DIAGNOSTIC_MAX_CHARS = 400;
 

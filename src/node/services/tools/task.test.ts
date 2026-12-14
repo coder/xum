@@ -23,6 +23,7 @@ import {
 import { Ok, Err } from "@/common/types/result";
 import { KNOWN_MODELS } from "@/common/constants/knownModels";
 import { TOOL_TEXT_PAGE_MAX_CHARS } from "@/common/constants/toolLimits";
+import { TASK_OUTPUT_SCHEMA_MAX_BYTES } from "@/constants/agentMessaging";
 import {
   ForegroundWaitBackgroundedError,
   TASK_CREATE_STOPPED_ERROR,
@@ -1258,6 +1259,78 @@ describe("task tool", () => {
     );
 
     expect(create).toHaveBeenCalledTimes(1);
+  });
+
+  // Operator decision 2026-12-14: a model-supplied schema is capped in bytes of JSON, so the
+  // host's compile and check of it are bounded by a constant; a tuple items list is refused too.
+  describe("output_schema size cap", () => {
+    /** An allowed schema whose JSON is exactly `bytes` long. */
+    function schemaOfBytes(bytes: number): Record<string, unknown> {
+      const shell = { type: "object", properties: { a: { type: "string", description: "" } } };
+      const padding = bytes - JSON.stringify(shell).length;
+      return {
+        type: "object",
+        properties: { a: { type: "string", description: "x".repeat(padding) } },
+      };
+    }
+
+    async function launch(outputSchema: Record<string, unknown>) {
+      using tempDir = new TestTempDir("test-task-tool-output-schema-cap");
+      const create = mock(() => spawnedChild(0));
+      const tool = createTaskTool({
+        ...createTestToolConfig(tempDir.path, { workspaceId: "parent-workspace" }),
+        taskService: { create } as unknown as TaskService,
+      });
+      const error = await rejectionOf(
+        Promise.resolve(
+          tool.execute!(
+            {
+              subagent_type: "explore",
+              prompt: "judge the change",
+              title: "Judge",
+              run_in_background: true,
+              output_schema: outputSchema,
+            },
+            mockToolCallOptions
+          )
+        )
+      );
+      return { error, created: create.mock.calls.length };
+    }
+
+    it("accepts a schema at the cap", async () => {
+      const schema = schemaOfBytes(TASK_OUTPUT_SCHEMA_MAX_BYTES);
+      expect(JSON.stringify(schema)).toHaveLength(TASK_OUTPUT_SCHEMA_MAX_BYTES);
+      expect(await launch(schema)).toEqual({ error: undefined, created: 1 });
+    });
+
+    it("refuses a schema one byte over the cap before spawning", async () => {
+      const { error, created } = await launch(schemaOfBytes(TASK_OUTPUT_SCHEMA_MAX_BYTES + 1));
+      expect((error as Error).message).toContain(String(TASK_OUTPUT_SCHEMA_MAX_BYTES));
+      expect(created).toBe(0);
+    });
+
+    it("refuses the 144 KB tuple schema from the security review before spawning", async () => {
+      const tuple = {
+        type: "object",
+        properties: {
+          t: { type: "array", items: Array.from({ length: 8000 }, () => ({ type: "string" })) },
+        },
+      };
+      expect(JSON.stringify(tuple).length).toBeGreaterThan(140_000);
+      const { error, created } = await launch(tuple);
+      expect(error).toBeInstanceOf(Error);
+      expect(created).toBe(0);
+    });
+
+    it("refuses a small tuple items list before spawning", async () => {
+      const { error, created } = await launch({
+        type: "object",
+        properties: { t: { type: "array", items: [{ type: "string" }, { type: "number" }] } },
+      });
+      expect((error as Error).message).toContain("$.properties.t.items");
+      expect(created).toBe(0);
+    });
   });
 
   it("omits the output schema from create without output_schema", async () => {
