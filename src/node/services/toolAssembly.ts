@@ -30,9 +30,7 @@ import type {
 import type { QuickJSRuntimeFactory } from "@/node/services/ptc/quickjsRuntime";
 import type { ToolBridge } from "@/node/services/ptc/toolBridge";
 import type { PTCExecutionResult } from "@/node/services/ptc/types";
-import type { SessionLocks } from "@/node/services/sessionLocks/sessionLocks";
 import { sandboxHostService, type SandboxMount } from "@/node/services/sandbox/sandboxHostService";
-import { createRefinementRollbackTool } from "@/node/services/tools/refinement_rollback";
 import type { KernelFileLoader } from "@/node/services/tools/kernelFileLoad";
 import { log } from "./log";
 import type { MCPWorkspaceStats } from "@/node/services/mcpServerManager";
@@ -126,16 +124,11 @@ export interface ApplyToolPolicyAndExperimentsOptions {
    * kernelFileLoader backs mux.load (r12 bulk ingestion) — built by the
    * caller from the workspace cwd/runtime pair the file tools use; only
    * honored in kernel mode with file_read bridged.
-   * locks take refinement_rollback's rollback and target locks (phase 4: SessionLocks).
-   * blocksGlobalWrites says, at call time, whether the agent sandbox covers this workspace, so
-   * refinement_rollback refuses to restore global memory and global skills.
    */
   sandbox?: {
     workspaceId: string;
     sessionDir: string;
     kernelFileLoader?: KernelFileLoader;
-    locks?: SessionLocks;
-    blocksGlobalWrites?: () => boolean;
   };
   /**
    * Capability grants for this assembly (registry-with-filters posture).
@@ -461,29 +454,6 @@ export async function applyToolPolicyAndExperiments(
         ...(promptGet !== undefined ? { mcp_prompt_get: promptGet } : {}),
         code_execution: codeExecutionTool,
       };
-
-      // RLM-only model surface: ID-addressed rollback of journaled harness
-      // self-modifications (refinement rows). Read inside the PTC branch by
-      // construction (RLM is nested under the PTC parent) — with the
-      // experiment off the tool never exists and provider requests stay
-      // byte-identical. The env-var mount override deliberately does NOT
-      // expose it: persistent mounts are a dev override, RLM is the opt-in.
-      if (experiments?.rlm === true && sandbox) {
-        // Policy and grants are both ceilings over the whole model-visible
-        // set; this tool is synthesized after they were applied above, so
-        // re-apply BOTH here — a least-privilege assembly (or a policy that
-        // disables the tool, e.g. a broad regex disable rule) must not gain a
-        // harness-rollback surface. Unlike code_execution in exclusive mode,
-        // rollback is never mandatory, so policy may freely remove it.
-        let rollback: Record<string, Tool> = {
-          refinement_rollback: createRefinementRollbackTool(sandbox),
-        };
-        rollback = applyPolicy(rollback);
-        if (opts.capabilityGrants) {
-          rollback = applyCapabilityGrants(rollback, opts.capabilityGrants);
-        }
-        toolsForModel = { ...toolsForModel, ...rollback };
-      }
     } catch (error) {
       // PTC fails CLOSED (r49): the experiment is exclusive-only, so silently
       // degrading to the complete flat toolset would change user-visible

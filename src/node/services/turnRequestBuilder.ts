@@ -1,5 +1,4 @@
 import {
-  agentSandboxCoversTools,
   fileToolSandboxContext,
   lazyFileToolSandboxGate,
 } from "@/node/services/agentSandbox/fileToolSandbox";
@@ -3691,8 +3690,6 @@ export class TurnRequestBuilder {
             workspaceId,
             sessionDir: path.join(this.dependencies.config.sessionsDir, workspaceId),
             kernelFileLoader,
-            locks: this.dependencies.historyService.locks,
-            blocksGlobalWrites: () => agentSandboxCoversTools(toolsForModelConfig),
           },
         });
         if (options.recordTimings) {

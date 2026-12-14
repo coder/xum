@@ -13,8 +13,6 @@ import { applyToolPolicyAndExperiments } from "./toolAssembly";
 import { buildToolsetManifest } from "./turnEnvelope";
 import { sandboxHostService } from "@/node/services/sandbox/sandboxHostService";
 import { DisposableTempDir } from "@/node/services/tempDir";
-import { appendRefinementEvent } from "@/node/services/refinement/refinementJournal";
-import { listRefinements } from "@/node/services/refinement/refinementRollback";
 import { createFileEditInsertTool } from "./tools/file_edit_insert";
 import { createFileEditReplaceStringTool } from "./tools/file_edit_replace_string";
 import { getTestDeps } from "./tools/testHelpers";
@@ -690,65 +688,6 @@ describe("persistent kernel graduation (RLM mode)", () => {
     expect(third.result).toBe("undefined");
   });
 
-  test("refinement_rollback is exposed only with rlm on (and works end-to-end)", async () => {
-    using tmp = new DisposableTempDir("tool-assembly-rlm-rollback");
-    const scopeKey = "ws-tool-assembly-rlm-rollback";
-    const sessionDir = path.join(tmp.path, "sessions", scopeKey);
-    const assemble = (experiments: {
-      programmaticToolCalling?: boolean;
-      rlm?: boolean;
-    }): Promise<Record<string, Tool>> =>
-      applyToolPolicyAndExperiments({
-        allTools: { file_read: executableTool("Read a file") },
-        effectiveToolPolicy: undefined,
-        experiments,
-        emitNestedToolEvent: () => undefined,
-        sandbox: { workspaceId: scopeKey, sessionDir },
-      });
-    try {
-      // RLM off (PTC on): no rollback surface, byte-identical to today.
-      const rlmOff = await assemble({ programmaticToolCalling: true });
-      expect(rlmOff.refinement_rollback).toBeUndefined();
-
-      // rlm flag without the PTC parent: no PTC branch, so no surface either.
-      const ptcOff = await assemble({ rlm: true });
-      expect(ptcOff.refinement_rollback).toBeUndefined();
-      expect(ptcOff.code_execution).toBeUndefined();
-
-      const rlmOn = await assemble({ programmaticToolCalling: true, rlm: true });
-      expect(rlmOn.refinement_rollback).toBeDefined();
-
-      // The wired tool rolls back a seeded skill-write row in the sandbox's
-      // session dir and reports what changed.
-      const skillFile = path.join(tmp.path, "checkout", ".mux", "skills", "s", "SKILL.md");
-      await fsPromises.mkdir(path.dirname(skillFile), { recursive: true });
-      await fsPromises.writeFile(skillFile, "body", "utf-8");
-      await appendRefinementEvent({
-        sessionDir,
-        workspaceId: scopeKey,
-        kind: "skill",
-        action: { op: "write", skillName: "s", filePath: "SKILL.md" },
-        inverse: { op: "delete-files", paths: [skillFile] },
-        evidence: { toolName: "agent_skill_write" },
-      });
-      const rows = await listRefinements(sessionDir);
-      const result = (await rlmOn.refinement_rollback.execute!(
-        { id: rows[0].id, reason: "test rollback" },
-        { toolCallId: "test-call-id", messages: [], context: undefined }
-      )) as { success: boolean; rollbackOf?: string; deleted?: string[] };
-      expect(result.success).toBe(true);
-      expect(result.rollbackOf).toBe(rows[0].id);
-      expect(result.deleted).toEqual([skillFile]);
-      const stillExists = await fsPromises.access(skillFile).then(
-        () => true,
-        () => false
-      );
-      expect(stillExists).toBe(false);
-    } finally {
-      await sandboxHostService.disposeScope(scopeKey);
-    }
-  });
-
   test("MUX_SANDBOX_PERSISTENT_MOUNTS=1 still opts in without the rlm experiment", async () => {
     using tmp = new DisposableTempDir("tool-assembly-env-mounts");
     const scopeKey = "ws-tool-assembly-env-mounts";
@@ -835,14 +774,14 @@ describe("toolset composition (PTC × RLM)", () => {
     expect(tools.code_execution.description).not.toContain("Kernel-first");
   });
 
-  test("PTC + RLM: kernel-first narrowed set + rollback + kernel-first preamble", async () => {
+  test("PTC + RLM: kernel-first narrowed set + kernel-first preamble", async () => {
     using tmp = new DisposableTempDir("compose-ptc-rlm");
     try {
       const tools = await assemble("ws-compose-ptc-rlm", tmp.path, {
         programmaticToolCalling: true,
         rlm: true,
       });
-      expect(Object.keys(tools).sort()).toEqual([...EXCLUSIVE_NAMES, "refinement_rollback"].sort());
+      expect(Object.keys(tools).sort()).toEqual(EXCLUSIVE_NAMES);
       // agent_report must stay top-level: taskService reads its args from history.
       expect(tools.agent_report).toBeDefined();
       const desc = (tools.code_execution as { description?: string }).description ?? "";
@@ -853,7 +792,7 @@ describe("toolset composition (PTC × RLM)", () => {
     }
   });
 
-  test("PTC + RLM re-applies the grants ceiling to non-bridgeable tools and refinement_rollback", async () => {
+  test("PTC + RLM re-applies the grants ceiling to non-bridgeable tools", async () => {
     using tmp = new DisposableTempDir("compose-excl-rlm-grants");
     try {
       const tools = await assemble(
@@ -868,53 +807,12 @@ describe("toolset composition (PTC × RLM)", () => {
         }
       );
       // Grants are a ceiling over the WHOLE model-visible set: non-granted
-      // interaction tools, mcp_prompt_get, and the synthesized
-      // refinement_rollback are all hidden; code_execution stays (exclusive
-      // mode's mandatory entry point — the bridge enforces grants inside).
+      // interaction tools and mcp_prompt_get are hidden; code_execution
+      // stays (exclusive mode's mandatory entry point — the bridge enforces
+      // grants inside).
       expect(Object.keys(tools).sort()).toEqual(["code_execution"]);
     } finally {
       await sandboxHostService.disposeScope("ws-compose-excl-rlm-grants");
-    }
-  });
-
-  test("tool policy disables the synthesized refinement_rollback (exact and broad rules)", async () => {
-    // refinement_rollback is synthesized AFTER the assembly-wide policy pass,
-    // so the policy ceiling must be re-applied to it — otherwise even a
-    // disable-everything policy would leave a model-facing tool that can
-    // delete/restore memory and skill files.
-    const assembleWithPolicy = (
-      scopeKey: string,
-      sessionDir: string,
-      policy: Parameters<typeof applyToolPolicyAndExperiments>[0]["effectiveToolPolicy"]
-    ) =>
-      applyToolPolicyAndExperiments({
-        allTools: compositionTools(),
-        effectiveToolPolicy: policy,
-        experiments: { programmaticToolCalling: true, rlm: true },
-        emitNestedToolEvent: () => undefined,
-        sandbox: { workspaceId: scopeKey, sessionDir },
-      });
-
-    using tmp = new DisposableTempDir("compose-rollback-policy");
-    try {
-      const exact = await assembleWithPolicy("ws-rollback-policy", tmp.path, [
-        { regex_match: "refinement_rollback", action: "disable" },
-      ]);
-      expect(exact.refinement_rollback).toBeUndefined();
-      // Only the targeted tool is removed.
-      expect(exact.code_execution).toBeDefined();
-
-      const broad = await assembleWithPolicy("ws-rollback-policy", tmp.path, [
-        { regex_match: ".*", action: "disable" },
-      ]);
-      expect(broad.refinement_rollback).toBeUndefined();
-
-      // Sanity: without a policy the tool is present (guards a silently
-      // over-broad filter that would make the disable assertions vacuous).
-      const none = await assembleWithPolicy("ws-rollback-policy", tmp.path, undefined);
-      expect(none.refinement_rollback).toBeDefined();
-    } finally {
-      await sandboxHostService.disposeScope("ws-rollback-policy");
     }
   });
 
@@ -928,9 +826,7 @@ describe("toolset composition (PTC × RLM)", () => {
       const manifest = buildToolsetManifest(tools);
       // The manifest must describe the actually-narrowed set: bridged-away
       // tools (bash/file_read) never appear, and entries come back sorted.
-      expect(manifest.map((entry) => entry.name)).toEqual(
-        [...EXCLUSIVE_NAMES, "refinement_rollback"].sort()
-      );
+      expect(manifest.map((entry) => entry.name)).toEqual(EXCLUSIVE_NAMES);
       for (const entry of manifest) {
         expect(entry.schemaHash).toMatch(/^[0-9a-f]{64}$/);
       }

@@ -3653,17 +3653,6 @@ export const TOOL_DEFINITIONS = {
         ),
     }),
   },
-  refinement_rollback: {
-    description:
-      "Roll back a journaled memory or skill self-edit by refinement row id, restoring the exact prior file contents. " +
-      "The rollback is journaled too (so it can be rolled back); already rolled-back rows and files changed since are refused.",
-    schema: z
-      .object({
-        id: z.string().min(1).describe("Refinement row (envelope) id"),
-        reason: z.string().min(1).describe("Why, recorded in the journal"),
-      })
-      .strict(),
-  },
   // #region NOTIFY_DOCS
   notify: {
     description:
