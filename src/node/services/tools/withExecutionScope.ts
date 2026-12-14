@@ -34,8 +34,7 @@ export function getExecutionScope(options: unknown): ExecutionScope | undefined 
  * Bind the assembling stream's execution scope into every tool's execute
  * options. The scope travels with the tool object, not with "the current
  * stream": a call queued by run A that only starts after run B began still
- * carries A's scope, and nested (PTC) invocations that reuse these tool
- * objects inherit it as well. The host value always wins over anything a
+ * carries A's scope. The host value always wins over anything a
  * caller placed in options. All other options are forwarded untouched; tools
  * without `execute` are returned by reference.
  */

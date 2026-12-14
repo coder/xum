@@ -62,14 +62,12 @@ const MuxToolPartBase = z.object({
 });
 
 /**
- * Schema for nested tool calls within code_execution.
+ * Schema for nested tool calls within code_execution, and for a bash call's bridged `xum tool`
+ * calls, which consumers read in the same shape (bridgeCalls.ts).
  *
- * PERSISTENCE:
- * - During live streaming: parentToolCallId on events → streamManager persists to part.nestedCalls
- * - In chat.jsonl: nestedCalls is persisted alongside result.toolCalls (for interrupted streams)
- * - On history replay: Aggregator uses persisted nestedCalls, or reconstructs from result.toolCalls
- *
- * The reconstruction from result.toolCalls provides backward compatibility for older history.
+ * No current build writes nestedCalls: builds that had programmatic tool calling saved them on
+ * code_execution parts in chat.jsonl, alongside result.toolCalls, and history readers still
+ * accept them.
  */
 export const NestedToolCallSchema = z.object({
   toolCallId: z.string(),

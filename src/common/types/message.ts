@@ -1620,9 +1620,9 @@ export type DisplayedMessage =
       workflowRun?: MuxToolPart["workflowRun"];
       /** Host-authored MCP identity frozen for this call (display only, never relabeled). */
       mcpServer?: MuxToolPart["mcpServer"];
-      // Nested tool calls for code_execution (from PTC streaming or reconstructed from result)
-      // input is optional to mirror NestedToolCallSchema: zero-arg kernel calls
-      // persist without an input key.
+      // Nested tool calls of a code_execution part, as builds that had programmatic tool calling
+      // saved them. input is optional to mirror NestedToolCallSchema: zero-arg kernel calls
+      // were persisted without an input key.
       nestedCalls?: Array<{
         toolCallId: string;
         toolName: string;

@@ -6248,7 +6248,7 @@ export class AgentSession {
           if (isAdmissionStale() || this.coordinator.admissionBlocked || this.coordinator.closing) {
             return Err(createUnknownSendMessageError(CONTEXT_MUTATION_SEND_BLOCKED_MESSAGE));
           }
-          // Invalidate disposable/kernel state before publication. Pending carryover must
+          // Invalidate disposable state before publication. Pending carryover must
           // wait for the writer's generation fence or it still qualifies as current.
           await this.applyContextResetSideEffects({ deferCarryoverDiscard: true });
         }

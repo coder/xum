@@ -12,7 +12,7 @@
  *     "request.assemble": (input) => ({ context: "..." }),
  *   })
  *
- * Asyncify constraint (see the docs in src/node/services/ptc/quickjsRuntime.ts):
+ * Asyncify constraint:
  * asyncified bridge functions cannot be called from guest continuations resumed
  * via executePendingJobs (code after `await` on a capability promise) — asyncify
  * replay corrupts results. Hook mounts therefore register NO asyncified bridge
