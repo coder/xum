@@ -176,9 +176,9 @@ export function isAgentMessageSendRow(msg: MuxMessage): boolean {
 }
 
 /**
- * A family-message payload row (task_message_parent, task_message_sibling): another agent's
- * bytes that the server writes as a synthetic assistant row, replayed to the model as a delivery
- * when its header parses.
+ * A family-message payload row, written by the removed task_message_parent and
+ * task_message_sibling tools and still read from old histories: another agent's bytes in a
+ * synthetic assistant row, replayed to the model as a delivery when its header parses.
  */
 // dry-duplicate-ok: other row-kind predicates share the shape, but each follows its own writer
 export function isFamilyMessagePayloadRow(msg: {

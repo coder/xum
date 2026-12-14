@@ -369,7 +369,6 @@
     },
     "experiments": {
       "programmatic-tool-calling": false,
-      "rlm-mode": false,
       "configurable-bind-url": false,
       "multi-project-workspaces": false,
       "agent-browser": false,

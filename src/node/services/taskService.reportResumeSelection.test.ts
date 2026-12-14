@@ -381,19 +381,6 @@ describe("a parent's resume for sub-agent work a one-shot turn started", () => {
     expect(selectionOf(parent.sendMessage.mock.calls[0]?.[2])).toEqual(ONE_SHOT);
   });
 
-  test("the child's family message wakes the parent on the one-shot selection", async () => {
-    const parent = await createParent();
-
-    const result = await parent.taskService.sendMessageToParentFromAgentTask(
-      CHILD_ID,
-      "Found a schema drift.",
-      "tool-end"
-    );
-
-    expect(result.success).toBe(true);
-    expect(selectionOf(parent.sendMessage.mock.calls[0]?.[2])).toEqual(ONE_SHOT);
-  });
-
   test("a report that cuts the parent's busy turn queues its wake on the one-shot selection", async () => {
     const liveTurn = Symbol("live-turn");
     const parent = await createParent({

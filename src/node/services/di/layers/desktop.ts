@@ -107,14 +107,12 @@ import {
   MCPServerManagerTag,
   Memory,
   MemoryConsolidation,
-  MemoryMeta,
   MenuEvent,
   Project,
   Provider,
   ProvidersConfigStoreTag,
   PTY,
   QuickJSRuntimeFactoryTag,
-  Refine,
   SecretsStoreTag,
   Server,
   ServerAuth,
@@ -161,7 +159,6 @@ import { MenuEventService } from "@/node/services/menuEventService";
 import { ProjectService } from "@/node/services/projectService";
 import { QuickJSRuntimeFactory } from "@/node/services/ptc/quickjsRuntime";
 import { PTYService } from "@/node/services/ptyService";
-import { RefineService } from "@/node/services/refinement/refineService";
 import { ServerAuthService } from "@/node/services/serverAuthService";
 import { ServerService } from "@/node/services/serverService";
 import { SessionTimingService } from "@/node/services/sessionTimingService";
@@ -490,22 +487,19 @@ export const OauthLive: Layer.Layer<
 
 /**
  * Clock-driven workers (through the runtime's `EffectRunner`) and the
- * timeline/refine pair: idle compaction → heartbeat → timeline → refine →
- * agent status. `start()`/`stop()` stay with `ServiceContainer`.
+ * timeline: idle compaction → heartbeat → timeline → agent status.
+ * `start()`/`stop()` stay with `ServiceContainer`.
  */
 export const WorkersLive: Layer.Layer<
   WorkerTags,
   never,
   | ConfigTag
   | EffectRunnerTag
-  | Experiments
   | History
   | ExtensionMetadata
   | Workspace
   | Task
   | IdleDispatcherTag
-  | Memory
-  | MemoryMeta
   | AI
   | SessionUsage
   | Tokenizer
@@ -517,7 +511,6 @@ export const WorkersLive: Layer.Layer<
     // Clock-driven workers run their lifecycle fibers through the runtime's
     // context-bound runner (unsupervised; see di/effectRunner.ts).
     const effectRunner = yield* EffectRunnerTag;
-    const experimentsService = yield* Experiments;
     const historyService = yield* History;
     const extensionMetadata = yield* ExtensionMetadata;
     const workspaceService = yield* Workspace;
@@ -544,29 +537,6 @@ export const WorkersLive: Layer.Layer<
       effectRunner
     );
     const timelineService = new TimelineService(config, historyService);
-    // /refine trajectory distillation (RLM r11). Chat emission routes through
-    // WorkspaceService so a live session renders the appended summary row
-    // immediately (the row itself is already durable in chat.jsonl).
-    const refineService = new RefineService(
-      config,
-      yield* Memory,
-      yield* MemoryMeta,
-      historyService,
-      aiService,
-      experimentsService,
-      {
-        timelineService,
-        sessionUsageService,
-        emitChatMessage: (workspaceId, message) =>
-          workspaceService.emitChatEvent(workspaceId, { ...message, type: "message" }),
-        // r40: refine row publication and apply mutations must not interleave
-        // with a concurrent turn's PREPARING snapshot or split its
-        // user/assistant pair — hold the session's turn-admission block while
-        // they land, failing closed when a turn is active.
-        acquireTurnExclusion: (workspaceId) =>
-          workspaceService.acquireIdleTurnExclusion(workspaceId),
-      }
-    );
     // AgentStatusService depends on tokenizer + window focus state; instantiate
     // after both are constructed so the small-model status loop can run with
     // accurate token budgeting and focus-aware cadence.
@@ -639,7 +609,6 @@ export const WorkersLive: Layer.Layer<
       Context.add(IdleCompaction, idleCompactionService),
       Context.add(Heartbeat, heartbeatService),
       Context.add(Timeline, timelineService),
-      Context.add(Refine, refineService),
       Context.add(AgentStatus, agentStatusService)
     );
   })
@@ -680,7 +649,6 @@ export const DesktopWiringLive: Layer.Layer<
     const idleCompactionService = yield* IdleCompaction;
     const heartbeatService = yield* Heartbeat;
     const timelineService = yield* Timeline;
-    const refineService = yield* Refine;
     const mcpOauthService = yield* McpOauth;
     const codexOauthService = yield* CodexOauth;
     const coderOauthService = yield* CoderOauth;
@@ -720,10 +688,6 @@ export const DesktopWiringLive: Layer.Layer<
       idleCompactionService.recordOutcome(workspaceId, outcome)
     );
 
-    // Removal must be able to abort + drain a running /refine pass before it
-    // deletes the session directory (post-construction wiring: RefineService
-    // is built after WorkspaceService).
-    workspaceService.setRefinePassCanceller(refineService);
     workspaceService.setTimelineRecorder(timelineService);
     taskService.setTimelineRecorder(timelineService);
     heartbeatService.setTimelineRecorder(timelineService);

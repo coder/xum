@@ -1,5 +1,4 @@
 import {
-  agentSandboxCoversTools,
   fileToolSandboxContext,
   lazyFileToolSandboxGate,
 } from "@/node/services/agentSandbox/fileToolSandbox";
@@ -87,7 +86,6 @@ import { prepareWorkspaceRequestHooks } from "./agentPlugins/requestHooks";
 import type { RequestAssemblySnapshot } from "./events/eventSpine";
 import { resolveAgentPluginsMcpContext } from "@/node/services/agentPlugins/mcpConfig";
 import type { BackgroundProcessManager } from "@/node/services/backgroundProcessManager";
-import { isRlmModeEnabled } from "@/node/services/branchSummary";
 import type { ProviderService } from "@/node/services/providerService";
 import { workspaceSecrets } from "@/node/services/utils/multiProjectSecrets";
 import { type DurableEventJournal } from "@/node/utils/journal/durableEventJournal";
@@ -1996,7 +1994,6 @@ export class TurnRequestBuilder {
     const isExperimentEnabled = (id: ExperimentId) => enabledExperiments.has(id);
     const experiments = {
       programmaticToolCalling: isExperimentEnabled(EXPERIMENT_IDS.PROGRAMMATIC_TOOL_CALLING),
-      rlm: isExperimentEnabled(EXPERIMENT_IDS.RLM),
       tokenBudget: isTokenBudgetActive(isExperimentEnabled),
       continuousCompaction: isExperimentEnabled(EXPERIMENT_IDS.CONTINUOUS_COMPACTION),
     };
@@ -2648,10 +2645,7 @@ export class TurnRequestBuilder {
     // The context the request is built from: a cleared or replaced history starts a new baseline.
     promptCacheScope.setContextEpoch(providerRequestMessages[0]?.id);
     const tokenBudgetEnabled =
-      !isCompactionRequest &&
-      sessionHistoryEnabled &&
-      !experiments.continuousCompaction &&
-      !isRlmModeEnabled(isExperimentEnabled);
+      !isCompactionRequest && sessionHistoryEnabled && !experiments.continuousCompaction;
     const legacyModeForMetadata = getLegacyModeForAgentMetadata(
       effectiveAgentId,
       effectiveMode,
@@ -3462,12 +3456,6 @@ export class TurnRequestBuilder {
       // Only child workspaces (tasks) can report to a parent.
       enableAgentReport: Boolean(metadata.parentWorkspaceId),
       scratchWorkspace: metadata.kind === "scratch",
-      // Workflow-owned workers are excluded: they hand results to WorkflowRunner through the
-      // journal path.
-      enableFamilyMessaging:
-        Boolean(metadata.parentWorkspaceId) &&
-        metadata.workflowTask == null &&
-        isRlmModeEnabled(isExperimentEnabled),
       workflowAgentOutputSchema: metadata.workflowTask?.outputSchema,
       allowLegacyInvalidWorkflowAgentOutputSchema,
       recordFileState,
@@ -3690,18 +3678,16 @@ export class TurnRequestBuilder {
           switchableAgentToolPolicies: switchableAgents?.map((agent) => agent.toolPolicy),
           callerToolPolicy: toolPolicy,
           activeAgentId: effectiveAgentId,
-          // Side chats expose granted reads directly, not an executable PTC/RLM bridge, and
+          // Side chats expose granted reads directly, not an executable PTC bridge, and
           // bash-only reaches its tools through `xum tool`.
           experiments: ptcEnabled
             ? experiments
-            : { ...experiments, programmaticToolCalling: false, rlm: false },
+            : { ...experiments, programmaticToolCalling: false },
           emitNestedToolEvent: emitNestedPtcToolEvent,
           sandbox: {
             workspaceId,
             sessionDir: path.join(this.dependencies.config.sessionsDir, workspaceId),
             kernelFileLoader,
-            locks: this.dependencies.historyService.locks,
-            blocksGlobalWrites: () => agentSandboxCoversTools(toolsForModelConfig),
           },
         });
         if (options.recordTimings) {

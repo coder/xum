@@ -1180,7 +1180,7 @@ export class WorkspaceGoalService {
       // partial assistant row (crash mid-response) stays unprocessed so the
       // fail-closed pause + crash-recovery acknowledgment gates apply.
       // Codex security P2 (PRRT_kwDOPxxmWM6cS8Bx): synthetic assistant
-      // artifacts (goal-cleared summaries, family-message payloads) are not
+      // artifacts (goal-cleared summaries, agent message payloads) are not
       // the manual turn's settled response — only a real, completed assistant
       // response proves the turn consumed the row.
       // Hidden plan-review records (a propose_plan snapshot captured mid-turn, resolve/reopen

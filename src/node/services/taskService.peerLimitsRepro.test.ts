@@ -4,28 +4,15 @@
  * that the code broke before the fix.
  *
  * Run: bun test ./src/node/services/taskService.peerLimitsRepro.test.ts
- *
- * Gates are bounded (they give up after GATE_MS and continue): the fixed code
- * changes the call sequence, and a gate that is never released must not hang.
  */
 import * as path from "path";
-import {
-  afterEach,
-  beforeEach,
-  describe,
-  expect,
-  mock,
-  setSystemTime,
-  spyOn,
-  test,
-} from "bun:test";
+import { afterEach, beforeEach, describe, expect, mock, setSystemTime, test } from "bun:test";
 import {
   MAX_QUEUED_PEER_MESSAGES_PER_TARGET,
   PEER_MESSAGE_RATE_LIMIT_MAX,
   PEER_MESSAGE_RATE_WINDOW_MS,
 } from "@/constants/agentMessaging";
-import { Err, Ok, type Result } from "@/common/types/result";
-import type { AgentPeerMessageBroker } from "@/node/services/agentPeerMessageBroker";
+import { Err, Ok } from "@/common/types/result";
 import { createUnknownSendMessageError } from "@/node/services/utils/sendMessageError";
 import {
   createTestConfig,
@@ -42,36 +29,8 @@ import {
   removeTaskServiceTestRoot,
 } from "@/node/services/taskService.shared.testHarness";
 
-const GATE_MS = 2_000;
-
-/** Wait for `signal`, but never longer than GATE_MS (see module doc). */
-async function gate(signal: Promise<void>): Promise<void> {
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  await Promise.race([
-    signal,
-    new Promise<void>((resolve) => {
-      timer = setTimeout(resolve, GATE_MS);
-    }),
-  ]);
-  clearTimeout(timer);
-}
-
-function deferred(): { promise: Promise<void>; resolve: () => void } {
-  let resolve!: () => void;
-  const promise = new Promise<void>((r) => {
-    resolve = r;
-  });
-  return { promise, resolve };
-}
-
 interface SendInternal {
   preTurnMessages?: unknown[];
-  queueDedupeKey?: string;
-}
-
-/** Whether a mocked sendMessage call carries the peer route's trigger. */
-function isPeerRouteCall(internal: SendInternal | undefined): boolean {
-  return internal?.queueDedupeKey?.startsWith("agent-msg:") === true;
 }
 
 describe("peer-message limits", () => {
@@ -131,117 +90,6 @@ describe("peer-message limits", () => {
     // Bound (agentMessaging.ts:10-11): at most PEER_MESSAGE_RATE_LIMIT_MAX payloads per pair
     // per window reach the target.
     expect(rowsLanded).toBeLessThanOrEqual(PEER_MESSAGE_RATE_LIMIT_MAX);
-  });
-
-  // The family route admitted under broker.withDeliveryLock but the peer route only under
-  // workspaceEventLocks, and the peer route charged only after its sendMessage returned. A family
-  // send admitted in that window saw the in-flight peer send's slot as free. Fixed: both routes
-  // share withPeerAdmissionLock and charge at admission.
-  test("task_send_message and task_message_sibling cannot together exceed the pair rate limit", async () => {
-    const config = await siblingTree();
-    const peerInFlight = deferred();
-    const familyAdmitted = deferred();
-    let peerCalls = 0;
-    let rowsLanded = 0;
-    const sendMessage = mock(
-      async (
-        _id: string,
-        _text: string,
-        _options: unknown,
-        internal?: SendInternal
-      ): Promise<Result<void>> => {
-        rowsLanded += internal?.preTurnMessages?.length ?? 0;
-        if (isPeerRouteCall(internal)) {
-          peerCalls++;
-          if (peerCalls === PEER_MESSAGE_RATE_LIMIT_MAX) {
-            // The last in-budget peer send is past admission, not yet charged.
-            peerInFlight.resolve();
-            await gate(familyAdmitted.promise);
-          }
-        }
-        return Ok(undefined);
-      }
-    );
-    const { workspaceService } = createWorkspaceServiceMocks({ sendMessage });
-    const { taskService } = createTaskServiceHarness(config, { workspaceService });
-    const broker = (taskService as unknown as { agentPeerMessageBroker: AgentPeerMessageBroker })
-      .agentPeerMessageBroker;
-    setSystemTime(new Date(Date.now()));
-    for (let i = 0; i < PEER_MESSAGE_RATE_LIMIT_MAX - 1; i++) {
-      expect((await taskService.sendAgentTreeMessage("sib-a", "sib-b", `peer ${i}`)).success).toBe(
-        true
-      );
-    }
-    const lastPeer = taskService.sendAgentTreeMessage("sib-a", "sib-b", "peer last");
-    await gate(peerInFlight.promise);
-    // Before the fix the in-flight peer send had not charged yet, so the next charge is the
-    // family route's, made right after its admission check.
-    const charge = spyOn(broker, "recordPeerAttempt").mockImplementation(
-      (sender: string, target: string) => {
-        charge.mockRestore();
-        broker.recordPeerAttempt(sender, target);
-        familyAdmitted.resolve();
-      }
-    );
-    const family = taskService.sendMessageToSiblingAgentTask(
-      "sib-a",
-      "sib-b",
-      "family extra",
-      "tool-end"
-    );
-    await Promise.all([lastPeer, family]);
-    // Bound (agentMessaging.ts:10-11) across both routes that share it.
-    expect(rowsLanded).toBeLessThanOrEqual(PEER_MESSAGE_RATE_LIMIT_MAX);
-  });
-
-  // Charging at admission alone closes the rate gap above; the
-  // duplicate check (and the queue cap) also needs both routes to hold one lock from admission
-  // until the delivery is recorded. A family send admitted while an identical peer send is in
-  // flight passed the duplicate check.
-  test("task_send_message and task_message_sibling cannot both deliver one duplicate", async () => {
-    const config = await siblingTree();
-    const peerInFlight = deferred();
-    const familyAdmitted = deferred();
-    let rowsLanded = 0;
-    const sendMessage = mock(
-      async (
-        _id: string,
-        _text: string,
-        _options: unknown,
-        internal?: SendInternal
-      ): Promise<Result<void>> => {
-        rowsLanded += internal?.preTurnMessages?.length ?? 0;
-        if (isPeerRouteCall(internal)) {
-          peerInFlight.resolve();
-          await gate(familyAdmitted.promise);
-        }
-        return Ok(undefined);
-      }
-    );
-    const { workspaceService } = createWorkspaceServiceMocks({ sendMessage });
-    const { taskService } = createTaskServiceHarness(config, { workspaceService });
-    const broker = (taskService as unknown as { agentPeerMessageBroker: AgentPeerMessageBroker })
-      .agentPeerMessageBroker;
-    const peer = taskService.sendAgentTreeMessage("sib-a", "sib-b", "same text");
-    await gate(peerInFlight.promise);
-    // The next admission check is the family route's.
-    const check = spyOn(broker, "checkPeerAdmission").mockImplementation(
-      (sender: string, target: string, message: string) => {
-        check.mockRestore();
-        const verdict = broker.checkPeerAdmission(sender, target, message);
-        familyAdmitted.resolve();
-        return verdict;
-      }
-    );
-    const family = taskService.sendMessageToSiblingAgentTask(
-      "sib-a",
-      "sib-b",
-      "same text",
-      "tool-end"
-    );
-    await Promise.all([peer, family]);
-    // Bound (agentMessaging.ts:17-18) across both routes.
-    expect(rowsLanded).toBe(1);
   });
 
   // flushParkedPeerSends shifted the next waiting message

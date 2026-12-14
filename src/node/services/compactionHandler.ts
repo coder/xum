@@ -51,10 +51,7 @@ import {
   sliceMessagesFromLatestCompactionBoundary,
 } from "@/common/utils/messages/compactionBoundary";
 import { extractReadFilePaths, mergeReadFilePaths } from "@/common/utils/messages/extractReadFiles";
-import {
-  estimateMuxMessageTokens,
-  getKeepRecentTailStartHistorySequence,
-} from "@/common/utils/messages/keepRecentTail";
+import { estimateMuxMessageTokens } from "@/common/utils/messages/messageTokenEstimate";
 import { createPreservedTailCopyMessageId } from "@/node/services/utils/messageIds";
 import { stripPrefixBoundReplayFromTailCopy } from "@/common/utils/compaction/tailCopyThinking";
 import { isModelHiddenMessage } from "@/common/utils/messages/modelHiddenMessages";
@@ -913,7 +910,7 @@ export class CompactionHandler {
     );
     const copies = this.buildTailCopies(params.tail).map((copy) => {
       // Continuous compaction prunes the just-finished answer too. Keep recent pages
-      // visible below the boundary while retaining RLM's usage/snapshot sanitizer.
+      // visible below the boundary while retaining the copies' usage/snapshot sanitizer.
       copy.metadata = { ...copy.metadata, uiVisible: true };
       // User Esc keeps its interrupted marker and next-send continuation sentinel.
       // Only our internal stop has an explicit durable Continue replacing it.
@@ -1165,24 +1162,10 @@ export class CompactionHandler {
       "Compaction summary must not persist stale contextProviderMetadata"
     );
 
-    // RLM keep-recent floor: sanitized tail copies re-appear verbatim AFTER
-    // the boundary so post-compaction requests see [summary, ...tail]. The
-    // boundary and every copy must land in ONE atomic history commit: the
-    // boundary write seals the previous epoch and the summarizer already
-    // excluded the stamped tail rows, so a boundary that became durable
-    // without the full tail (crash or failure mid-append) would leave the
-    // suffix permanently absent from provider context with no recovery
-    // marker. Empty when unstamped (RLM off) — that path stays untouched.
-    const preservedTailCopies = this.buildPreservedTailCopies(
-      messages,
-      compactionRequestMessageId,
-      summaryMessage.id
-    );
-
     const fingerprint = exactJson(messages);
     const persistenceResult = await this.publishPreparedBoundary(preparation, messages, {
       summaryMessage,
-      tailCopies: preservedTailCopies,
+      tailCopies: [],
       updateExisting: persistedStreamSummary !== null,
       publication,
       shouldPersist: (current, partial) =>
@@ -1217,12 +1200,6 @@ export class CompactionHandler {
     // Emit summary message to frontend (add type: "message" for discriminated union)
     this.emitChatEvent({ ...persisted, type: "message" });
 
-    // The tail copies were committed atomically with the boundary above;
-    // sequences were assigned in place, so the emitted events carry them.
-    for (const copy of persistenceResult.data.tailCopies) {
-      this.emitChatEvent({ ...copy, type: "message" });
-    }
-
     return Ok({
       completion: {
         workspaceId: this.workspaceId,
@@ -1231,62 +1208,14 @@ export class CompactionHandler {
         compactionEpoch: nextCompactionEpoch,
         previousBoundaryHistorySequence,
         compactionRequestMessageId,
-        preservedTailMessageCount: preservedTailCopies.length,
+        preservedTailMessageCount: 0,
       },
       summaryParts: persisted.parts,
       summaryContextUsage: persisted.metadata?.contextUsage,
     });
   }
 
-  /**
-   * Build sanitized copies of the keep-recent tail for re-appearance after
-   * the compaction boundary (RLM mode). The tail is derived purely from the
-   * durable stamp on the compaction-request row, so completion agrees
-   * byte-for-byte with what the summarization request excluded. Returns []
-   * when unstamped — i.e. RLM off — keeping default behavior untouched.
-   * Pure build, no I/O: the caller commits the copies atomically WITH the
-   * boundary via persistBoundaryWithTailCopies.
-   */
-  private buildPreservedTailCopies(
-    messages: MuxMessage[],
-    compactionRequestMessageId: string,
-    summaryMessageId: string
-  ): MuxMessage[] {
-    const requestIndex = messages.findIndex((message) => message.id === compactionRequestMessageId);
-    if (requestIndex === -1) {
-      return [];
-    }
-
-    const startHistorySequence = getKeepRecentTailStartHistorySequence(
-      messages[requestIndex].metadata?.muxMetadata
-    );
-    if (startHistorySequence === undefined) {
-      return [];
-    }
-
-    // Tail = rows between the stamped start and the compaction request.
-    // Older compaction-request rows (failed prior attempts) are summarization
-    // prompts, not conversation — never preserve them. Model-hidden rows
-    // (workflow display rows, plan-review records) never reach a request, so
-    // a copy would only duplicate UI state behind the boundary.
-    const tailRows = messages.slice(0, requestIndex).filter((message) => {
-      const sequence = message.metadata?.historySequence;
-      if (!isNonNegativeInteger(sequence) || sequence < startHistorySequence) {
-        return false;
-      }
-      if (message.id === summaryMessageId || isModelHiddenMessage(message)) {
-        return false;
-      }
-      return message.metadata?.muxMetadata?.type !== "compaction-request";
-    });
-    if (tailRows.length === 0) {
-      return [];
-    }
-
-    return this.buildTailCopies(tailRows);
-  }
-
-  /** Copies for regular RLM keep-tail and continuous compaction tails. */
+  /** Copies of a continuous compaction's tail. */
   private buildTailCopies(tailRows: MuxMessage[]): MuxMessage[] {
     // Preassign copy IDs for ALL tail rows before building any copy: MCP
     // snapshot rows precede the user row they expand, so a build-time map

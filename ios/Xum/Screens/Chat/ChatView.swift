@@ -1633,8 +1633,6 @@ struct ChatView: View {
             Task { await store.showLastLlmRequest() }
         case .dream?:
             Task { await store.dream() }
-        case .refine(let apply)?:
-            Task { await store.refine(apply: apply) }
         case .goal(.set)? where !inline.isEmpty:
             // #4126: the objective reaches the model as quoted text, so a skill it names never loads.
             let name = inline[0].skillName

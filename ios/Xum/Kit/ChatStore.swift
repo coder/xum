@@ -78,8 +78,6 @@ struct ChatMessage: Identifiable, Hashable, Sendable {
     var special: SpecialMessage?
     /// A local row for this send, shown until the server's row for it arrives.
     var sendingId: String?
-    /// A refine summary row's staged proposal (`muxMetadata.stagedSetHash`), which /refine apply approves.
-    var refineStagedSetHash: String?
     /// What Edit puts back in the composer; nil for a row that cannot be edited.
     var editText: String?
     /// Review notes the message carries (`muxMetadata.reviews`), shown as cards, not as its text.
@@ -987,7 +985,6 @@ final class ChatStore {
         m.answersQuestionIds = answered
         if role == .user { m.reviews = meta?["muxMetadata"]?["reviews"]?.array ?? [] }
         m.muxMetadata = meta?["muxMetadata"]
-        if muxType == "refine-summary", let hash = meta?["muxMetadata"]?["stagedSetHash"]?.string, !hash.isEmpty { m.refineStagedSetHash = hash }
         if !isCompactionRequest { m.special = SpecialMessage.classify(role: roleS, text: m.text, meta: meta) }
         if role == .assistant, let ctx = meta?["contextUsage"]?["inputTokens"]?.int { contextTokens = ctx }
         if isCompactionRequest {
@@ -1712,37 +1709,6 @@ reviews: [JSONValue] = [], model: String, agentId: String, thinking: ThinkingLev
             notice(applied == 0 ? "Memory consolidation: no changes needed" : "Memory consolidated: \(applied) change(s)")
         } catch {
             lastError = "Memory consolidation failed: \(error.localizedDescription)"
-        }
-    }
-
-    /// The staged proposal the chat shows: the newest refine summary row's hash
-    /// (findRenderedRefineProposalHash), so an approval names what the user saw.
-    var refineProposalHash: String? { rows.last { $0.refineStagedSetHash != nil }?.refineStagedSetHash }
-
-    /// /refine and /refine apply.
-    func refine(apply: Bool) async {
-        draft.setText("")
-        let hash = apply ? refineProposalHash : nil
-        if apply, hash == nil {
-            lastError = "Refine failed: no staged /refine proposal is visible in this chat; run /refine first"
-            return
-        }
-        do {
-            let r = try await call(hash != nil ? "refinements/apply" : "refinements/run",
-                                   hash.map { ["workspaceId": .string(workspaceId), "approvedProposalHash": .string($0)] } ?? ["workspaceId": .string(workspaceId)])
-            let data = r["data"]
-            let applied = (data?["applied"]?.array?.count ?? 0) + (data?["untrackedApplied"]?.int ?? 0)
-            let failed = data?["failed"]?.array?.count ?? 0
-            if data?["noOp"]?.bool == true {
-                notice(apply ? "Refine: nothing was applied" : "Refine: nothing worth distilling")
-            } else if apply {
-                let text = "Refine: \(applied) edit(s) applied\(failed > 0 ? ", \(failed) failed" : "") (see chat summary)"
-                if applied == 0, failed > 0 { lastError = text } else { notice(text) }
-            } else {
-                notice("Refine: \(data?["staged"]?.array?.count ?? 0) edit(s) staged. Approve with /refine apply")
-            }
-        } catch {
-            lastError = "Refine failed: \(error.localizedDescription)"
         }
     }
 

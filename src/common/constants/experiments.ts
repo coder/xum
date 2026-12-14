@@ -9,7 +9,6 @@ export const EXPERIMENTS_WRITE_TIMEOUT_MS = 10_000;
 
 export const EXPERIMENT_IDS = {
   PROGRAMMATIC_TOOL_CALLING: "programmatic-tool-calling",
-  RLM: "rlm-mode",
   CONFIGURABLE_BIND_URL: "configurable-bind-url",
   MULTI_PROJECT_WORKSPACES: "multi-project-workspaces",
   AGENT_BROWSER: "agent-browser",
@@ -44,6 +43,7 @@ export const PROMOTED_EXPERIMENT_IDS: ReadonlySet<string> = new Set([
   "dynamic-workflows",
   "memory-hot-set", // Retired; accepted only for CLI compatibility.
   "memory-intuition", // Retired; accepted only for CLI compatibility.
+  "rlm-mode", // Retired; accepted only for CLI compatibility.
   "timeline",
   "tool-search",
   "workspace-heartbeats",
@@ -76,7 +76,7 @@ export const EXPERIMENTS: Record<ExperimentId, ExperimentDefinition> = {
     id: EXPERIMENT_IDS.TOKEN_BUDGET,
     name: "Token-budget context windows",
     description:
-      "Start fresh context windows instead of automatic summaries, with session_history for retrieval and a /memories/session/ checkpoint. Requires Agent Memory and session_history; continuous compaction and RLM take precedence.",
+      "Start fresh context windows instead of automatic summaries, with session_history for retrieval and a /memories/session/ checkpoint. Requires Agent Memory and session_history; continuous compaction takes precedence.",
     enabledByDefault: false,
     // Configured together with Continuous Compaction in Settings → General.
     showInSettings: false,
@@ -93,17 +93,6 @@ export const EXPERIMENTS: Record<ExperimentId, ExperimentDefinition> = {
     name: "Programmatic Tool Calling",
     description:
       "Replace the standard toolset with a sandboxed code_execution tool; bridged tools are called as xum.<tool>(...) from JS",
-    enabledByDefault: false,
-    showInSettings: true,
-  },
-  // Sub-experiment of Programmatic Tool Calling (flat flag, gated on the PTC
-  // parent at call sites; Settings nests it under the PTC toggle). Without a
-  // PTC flag the option is inert: code_execution is never assembled.
-  [EXPERIMENT_IDS.RLM]: {
-    id: EXPERIMENT_IDS.RLM,
-    name: "RLM Mode",
-    description:
-      "Kernel-first exclusive toolset: code_execution becomes the primary tool, backed by a persistent sandbox kernel (vars survive across calls/turns, bulk file loads, result handles, fire-and-forget sub-agents). Requires Programmatic Tool Calling.",
     enabledByDefault: false,
     showInSettings: true,
   },
@@ -292,7 +281,6 @@ export function enabledExperimentSet(
  */
 export const EXPERIMENT_WINDOW_POLICY: Record<ExperimentId, "frozen" | "revocable" | "live"> = {
   [EXPERIMENT_IDS.PROGRAMMATIC_TOOL_CALLING]: "revocable",
-  [EXPERIMENT_IDS.RLM]: "revocable",
   [EXPERIMENT_IDS.CONFIGURABLE_BIND_URL]: "frozen",
   [EXPERIMENT_IDS.MULTI_PROJECT_WORKSPACES]: "revocable",
   [EXPERIMENT_IDS.AGENT_BROWSER]: "revocable",

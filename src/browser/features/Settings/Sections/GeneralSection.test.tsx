@@ -16,7 +16,6 @@ import {
 } from "@/browser/testUtils";
 import { flushUserPreferences, getAppConfigStore } from "@/browser/stores/AppConfigStore";
 import { applyMergePatch } from "@/common/utils/applyMergePatch";
-import { useExperiment } from "@/browser/hooks/useExperiments";
 import * as RealSelectPrimitiveModule from "@/browser/components/SelectPrimitive/SelectPrimitive";
 import * as RealTelemetryModule from "@/browser/hooks/useTelemetry";
 import { GeneralSection } from "./GeneralSection";
@@ -553,7 +552,6 @@ describe("GeneralSection", () => {
       async ({ continuous, budget, label }) => {
         const unrelated = {
           [EXPERIMENT_IDS.PROGRAMMATIC_TOOL_CALLING]: true,
-          [EXPERIMENT_IDS.RLM]: true,
           [EXPERIMENT_IDS.MEMORY]: true,
         };
         const setup = renderGeneralSection({
@@ -579,7 +577,6 @@ describe("GeneralSection", () => {
           continuous
         );
         expect(experimentOverriddenMock).toHaveBeenCalledWith(EXPERIMENT_IDS.TOKEN_BUDGET, budget);
-        expect(Boolean(setup.view.queryByRole("status"))).toBe(label === "Token Budget");
       }
     );
   }
@@ -606,64 +603,6 @@ describe("GeneralSection", () => {
       [EXPERIMENT_IDS.CONTINUOUS_COMPACTION]: false,
       [EXPERIMENT_IDS.TOKEN_BUDGET]: true,
     });
-  });
-
-  test("keeps Token Budget selectable and tracks live PTC/RLM conflicts without changing the strategy", async () => {
-    function ConflictToggles() {
-      const [ptc, setPtc] = useExperiment(EXPERIMENT_IDS.PROGRAMMATIC_TOOL_CALLING);
-      const [rlm, setRlm] = useExperiment(EXPERIMENT_IDS.RLM);
-      return (
-        <>
-          <button
-            onClick={() => {
-              setPtc(!ptc).catch(() => undefined);
-            }}
-          >
-            Toggle PTC fixture
-          </button>
-          <button
-            onClick={() => {
-              setRlm(!rlm).catch(() => undefined);
-            }}
-          >
-            Toggle RLM fixture
-          </button>
-        </>
-      );
-    }
-    const setup = renderGeneralSection({
-      children: <ConflictToggles />,
-      backendOverrides: { [EXPERIMENT_IDS.MEMORY]: true },
-    });
-    await hydrateExperiments();
-    await chooseSelectOption(setup.view, "Compaction strategy", "Token Budget");
-    const trigger = setup.view.getByRole("combobox", { name: "Compaction strategy" });
-    expect(setup.view.queryByRole("status")).toBeNull();
-    // Toggles show the backend value from the next config snapshot, so each step waits for it.
-    const toggle = async (id: ExperimentId, enabled: boolean, warns: boolean) => {
-      const name = id === EXPERIMENT_IDS.RLM ? "Toggle RLM fixture" : "Toggle PTC fixture";
-      fireEvent.click(setup.view.getByRole("button", { name }));
-      await waitFor(() => {
-        expect(getAppConfigStore().getSnapshot()?.experiments?.[id]).toBe(enabled);
-        expect(Boolean(setup.view.queryByRole("status"))).toBe(warns);
-      });
-    };
-    await toggle(EXPERIMENT_IDS.RLM, true, false);
-    await toggle(EXPERIMENT_IDS.PROGRAMMATIC_TOOL_CALLING, true, true);
-    expect(trigger.getAttribute("aria-describedby")).toBe(setup.view.getByRole("status").id);
-    await toggle(EXPERIMENT_IDS.RLM, false, false);
-    await toggle(EXPERIMENT_IDS.RLM, true, true);
-    await toggle(EXPERIMENT_IDS.PROGRAMMATIC_TOOL_CALLING, false, false);
-    expect(trigger.textContent).toBe("Token Budget");
-    await waitFor(() =>
-      expect(setup.backendOverrides).toEqual({
-        [EXPERIMENT_IDS.CONTINUOUS_COMPACTION]: false,
-        [EXPERIMENT_IDS.TOKEN_BUDGET]: true,
-        [EXPERIMENT_IDS.PROGRAMMATIC_TOOL_CALLING]: false,
-        [EXPERIMENT_IDS.RLM]: true,
-        [EXPERIMENT_IDS.MEMORY]: true,
-      })
-    );
   });
 
   test("hides Token Budget without Agent Memory and keeps the saved preference", async () => {

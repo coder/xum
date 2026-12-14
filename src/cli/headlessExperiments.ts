@@ -17,7 +17,6 @@ import { TelemetryService } from "@/node/services/telemetryService";
  */
 const HEADLESS_EXPERIMENT_IDS: readonly ExperimentId[] = [
   EXPERIMENT_IDS.PROGRAMMATIC_TOOL_CALLING,
-  EXPERIMENT_IDS.RLM,
   EXPERIMENT_IDS.BASH_ONLY,
 ];
 
@@ -56,12 +55,7 @@ export async function createHeadlessExperimentsService(
     telemetryService: new TelemetryService(rootDir),
     xumHome: rootDir,
   });
-  const enabled = new Set(experimentIds);
-  // RLM only takes effect under PTC, which Settings expresses by nesting it.
-  if (enabled.has(EXPERIMENT_IDS.RLM)) {
-    enabled.add(EXPERIMENT_IDS.PROGRAMMATIC_TOOL_CALLING);
-  }
-  for (const experimentId of enabled) {
+  for (const experimentId of new Set(experimentIds)) {
     await service.setOverride(experimentId, true);
   }
   return service;

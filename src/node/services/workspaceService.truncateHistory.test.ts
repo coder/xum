@@ -13,13 +13,6 @@ import path from "path";
 import { Err, Ok } from "@/common/types/result";
 import { HistoryService } from "./historyService";
 import type { AIService } from "./aiService";
-import { MockLanguageModelV3, simulateReadableStream } from "ai/test";
-import type { LanguageModelV3StreamPart } from "@ai-sdk/provider";
-import {
-  awaitPendingBranchSummary,
-  startAbandonedBranchSummaryInBackground,
-  type BranchSummaryAiService,
-} from "./branchSummary";
 import type { WorkspaceActivitySnapshot } from "@/common/types/workspace";
 import { createMuxMessage } from "@/common/types/message";
 import { WorkspaceGoalService } from "./workspaceGoalService";
@@ -1039,7 +1032,7 @@ describe("WorkspaceService truncateHistory goal acknowledgment", () => {
   });
 
   test("context reset discards persisted post-compaction carryover", async () => {
-    // An RLM compaction persists cumulative read-file paths / loaded skills
+    // A compaction persists cumulative read-file paths / loaded skills
     // (post-compaction.json). A reset starts a NEW context segment: without
     // discarding that state, a later turn would inject PRE-reset read paths
     // (even in a fresh session after a restart), resurrecting context the
@@ -1634,60 +1627,10 @@ describe("WorkspaceService truncateHistory goal acknowledgment", () => {
     }
   });
 
-  test("context-discarding mutations drain in-flight refine passes", async () => {
-    // A streaming refine pass distills the current transcript; reset and
-    // full clear discard it, so both must cancel + drain the pass before
-    // mutating (a late proposal would otherwise describe discarded context).
-    // Partial truncation keeps context and must NOT drain.
-    const { config, historyService, workspaceService, cleanup } = await createServices();
-    const workspaceId = "clear-drains-refine";
-    try {
-      await config.addWorkspace("/tmp/clear-drains-refine-project", {
-        id: workspaceId,
-        name: workspaceId,
-        projectName: "clear-drains-refine-project",
-        projectPath: "/tmp/clear-drains-refine-project",
-        runtimeConfig: { type: "local" },
-      });
-      // A larger first row keeps the 50% truncation genuinely partial (see the sandbox
-      // discard test above).
-      await historyService.appendToHistory(
-        workspaceId,
-        createMuxMessage("pre-clear-user", "user", LONGER_FIRST_ROW_TEXT, {})
-      );
-      await historyService.appendToHistory(
-        workspaceId,
-        createMuxMessage("pre-clear-user-b", "user", "still here", {})
-      );
-      const drained: string[] = [];
-      workspaceService.setRefinePassCanceller({
-        cancelInFlightRefinePass: (id) => {
-          drained.push(id);
-          return Promise.resolve();
-        },
-      });
-
-      expect((await workspaceService.truncateHistory(workspaceId, 0.5)).success).toBe(true);
-      expect(drained).toHaveLength(0);
-
-      expect((await workspaceService.truncateHistory(workspaceId)).success).toBe(true);
-      expect(drained).toEqual([workspaceId]);
-
-      await historyService.appendToHistory(
-        workspaceId,
-        createMuxMessage("pre-reset-user", "user", "before reset", {})
-      );
-      expect((await workspaceService.resetContext(workspaceId)).success).toBe(true);
-      expect(drained).toEqual([workspaceId, workspaceId]);
-    } finally {
-      await cleanup();
-    }
-  });
-
   test("context-discarding mutations block send admission across their awaits (r40)", async () => {
-    // SECURITY: a full clear awaits the refine drain + cross-process lock
-    // BETWEEN its busy check and the truncation. A send admitted during that
-    // window would snapshot the pre-clear transcript and stream across the
+    // SECURITY: a full clear awaits (workflow reference retirement, among
+    // others) BETWEEN its busy check and the truncation. A send admitted
+    // during that window would snapshot the pre-clear transcript and stream across the
     // clear, repopulating the cleared context — so the mutation publishes an
     // admission guard BEFORE its first await: new sends reject at the door
     // and concurrent mutations are refused.
@@ -1705,17 +1648,18 @@ describe("WorkspaceService truncateHistory goal acknowledgment", () => {
         workspaceId,
         createMuxMessage("pre-clear-user", "user", "before clear", {})
       );
-      const drainStarted = createDeferred<void>();
-      const releaseDrain = createDeferred<void>();
-      workspaceService.setRefinePassCanceller({
-        cancelInFlightRefinePass: async () => {
-          drainStarted.resolve();
-          await releaseDrain.promise;
-        },
+      const retireStarted = createDeferred<void>();
+      const releaseRetire = createDeferred<void>();
+      const internal = workspaceService as unknown as {
+        retireKernelWorkflowRunReferences(id: string): Promise<void>;
+      };
+      spyOn(internal, "retireKernelWorkflowRunReferences").mockImplementationOnce(async () => {
+        retireStarted.resolve();
+        await releaseRetire.promise;
       });
 
       const clearPromise = workspaceService.truncateHistory(workspaceId);
-      await drainStarted.promise;
+      await retireStarted.promise;
 
       // Mid-await: the guard is already published.
       const sendResult = await workspaceService.sendMessage(workspaceId, "hello", {
@@ -1736,7 +1680,7 @@ describe("WorkspaceService truncateHistory goal acknowledgment", () => {
         error: "A context reset or clear is already in progress for this workspace.",
       });
 
-      releaseDrain.resolve();
+      releaseRetire.resolve();
       expect(await clearPromise).toEqual({ success: true, data: undefined });
       // Guard released: a follow-up mutation is admitted again.
       expect(await workspaceService.resetContext(workspaceId)).toEqual({
@@ -1751,8 +1695,8 @@ describe("WorkspaceService truncateHistory goal acknowledgment", () => {
   test("full clear fails closed when a turn starts during its awaits (r40)", async () => {
     // A turn start that bypasses send admission (in-turn compaction retries
     // crossing a transient idle gap) can begin streaming while the clear sits
-    // in its refine drain/lock awaits. The busy recheck under the guard +
-    // lock must fail the mutation instead of truncating under a live stream.
+    // in its awaits. The busy recheck under the guard must fail the mutation
+    // instead of truncating under a live stream.
     let streaming = false;
     const aiService = createMockAIService({ isStreaming: mock(() => streaming) });
     const { config, historyService, workspaceService, cleanup } = await createServices(aiService);
@@ -1769,12 +1713,13 @@ describe("WorkspaceService truncateHistory goal acknowledgment", () => {
         workspaceId,
         createMuxMessage("pre-clear-user", "user", "before clear", {})
       );
-      workspaceService.setRefinePassCanceller({
-        cancelInFlightRefinePass: () => {
-          // A stream starts exactly inside the mutation's await window.
-          streaming = true;
-          return Promise.resolve();
-        },
+      const internal = workspaceService as unknown as {
+        retireKernelWorkflowRunReferences(id: string): Promise<void>;
+      };
+      spyOn(internal, "retireKernelWorkflowRunReferences").mockImplementationOnce(() => {
+        // A stream starts exactly inside the mutation's await window.
+        streaming = true;
+        return Promise.resolve();
       });
 
       const result = await workspaceService.truncateHistory(workspaceId);
@@ -1789,9 +1734,6 @@ describe("WorkspaceService truncateHistory goal acknowledgment", () => {
 
       // Once the stream ends, the clear (and its admission guard) work again.
       streaming = false;
-      workspaceService.setRefinePassCanceller({
-        cancelInFlightRefinePass: () => Promise.resolve(),
-      });
       expect(await workspaceService.truncateHistory(workspaceId)).toEqual({
         success: true,
         data: undefined,
@@ -1802,19 +1744,19 @@ describe("WorkspaceService truncateHistory goal acknowledgment", () => {
   });
 
   test("acquireIdleTurnExclusion refuses busy workspaces and blocks turn admission while held (r40)", async () => {
-    // /refine publication rides this exclusion: it must fail closed when a
-    // turn is active and, while held, refuse new turn admission so the
-    // published row cannot land inside a PREPARING snapshot window.
+    // Stale-turn recovery rides this exclusion: it must fail closed when a
+    // turn is active and, while held, refuse new turn admission so recovery
+    // cannot act inside a PREPARING snapshot window.
     let streaming = true;
     const aiService = createMockAIService({ isStreaming: mock(() => streaming) });
     const { config, workspaceService, cleanup } = await createServices(aiService);
-    const workspaceId = "refine-turn-exclusion";
+    const workspaceId = "idle-turn-exclusion";
     try {
-      await config.addWorkspace("/tmp/refine-turn-exclusion-project", {
+      await config.addWorkspace("/tmp/idle-turn-exclusion-project", {
         id: workspaceId,
         name: workspaceId,
-        projectName: "refine-turn-exclusion-project",
-        projectPath: "/tmp/refine-turn-exclusion-project",
+        projectName: "idle-turn-exclusion-project",
+        projectPath: "/tmp/idle-turn-exclusion-project",
         runtimeConfig: { type: "local" },
       });
 
@@ -1851,18 +1793,16 @@ describe("WorkspaceService truncateHistory goal acknowledgment", () => {
 
   test("acquireIdleTurnExclusion refuses while a send is in its pre-admission window (r41)", async () => {
     // Release-before-resume: a send past the entry check may have already
-    // persisted its user row while the session still looks idle. If refine
-    // published and released here, the proposal row would land after that
-    // user row and enter the send's request as a trailing foreign assistant
-    // row — the exclusion must refuse instead.
+    // persisted its user row while the session still looks idle, so the
+    // exclusion must refuse instead of treating the workspace as idle.
     const { config, historyService, workspaceService, cleanup } = await createServices();
-    const workspaceId = "refine-preflight-send";
+    const workspaceId = "exclusion-preflight-send";
     try {
-      await config.addWorkspace("/tmp/refine-preflight-project", {
+      await config.addWorkspace("/tmp/exclusion-preflight-project", {
         id: workspaceId,
         name: workspaceId,
-        projectName: "refine-preflight-project",
-        projectPath: "/tmp/refine-preflight-project",
+        projectName: "exclusion-preflight-project",
+        projectPath: "/tmp/exclusion-preflight-project",
         runtimeConfig: { type: "local" },
       });
 
@@ -1983,11 +1923,11 @@ describe("WorkspaceService truncateHistory goal acknowledgment", () => {
     }
   });
 
-  test("context mutations and refine exclusion refuse while mid-stream compaction is pending (r43)", async () => {
+  test("context mutations and the idle-turn exclusion refuse while mid-stream compaction is pending (r43)", async () => {
     // interruptForCompaction stops the original stream, waits for idle, then
     // calls AgentSession.sendMessage directly — bypassing WorkspaceService
     // entry accounting. During that window the session looks idle, so
-    // mutations and refine publication must treat pending mid-stream
+    // mutations and the idle-turn exclusion must treat pending mid-stream
     // compaction as turn work and refuse.
     const { config, workspaceService, cleanup } = await createServices();
     const workspaceId = "midstream-compaction-guard";
@@ -2023,167 +1963,6 @@ describe("WorkspaceService truncateHistory goal acknowledgment", () => {
         success: true,
         data: "noop",
       });
-    } finally {
-      await cleanup();
-    }
-  });
-
-  /**
-   * Seed a fork-shaped history and drive a background abandoned-branch
-   * summary until its row is durably appended, leaving the registration
-   * settled but unconsumed (the r43/r44 scenario: settled before the fork's
-   * first send). History ends up with 3 rows: m1, m2, summary.
-   */
-  async function seedSettledBranchSummaryRegistration(
-    historyService: HistoryService,
-    workspaceId: string
-  ): Promise<void> {
-    // Fork shape: kept rows end at the guard tail; the abandoned branch is
-    // meaty enough to clear the summarization threshold.
-    await historyService.appendToHistory(
-      workspaceId,
-      createMuxMessage("m1", "user", "original question", { timestamp: 1 })
-    );
-    await historyService.appendToHistory(
-      workspaceId,
-      createMuxMessage("m2", "assistant", "branch point answer", { timestamp: 2 })
-    );
-    const filler = "investigated the flaky test and traced the race ".repeat(200);
-    const abandonedMessages = [
-      createMuxMessage("abandoned-user", "user", `Please fix this: ${filler}`, { timestamp: 3 }),
-      createMuxMessage("abandoned-assistant", "assistant", `Findings: ${filler}`, {
-        timestamp: 4,
-      }),
-    ];
-    const summaryAiService: BranchSummaryAiService = {
-      createModelWithPinnedOptions: (modelString: string) =>
-        Promise.resolve(
-          Ok({
-            model: new MockLanguageModelV3({
-              doStream: () =>
-                Promise.resolve({
-                  stream: simulateReadableStream({
-                    chunks: [
-                      { type: "text-start", id: "t1" },
-                      { type: "text-delta", id: "t1", delta: "Abandoned: explored a race." },
-                      { type: "text-end", id: "t1" },
-                      {
-                        type: "finish",
-                        finishReason: { unified: "stop", raw: "stop" },
-                        usage: {
-                          inputTokens: { total: 10, noCache: 10, cacheRead: 0, cacheWrite: 0 },
-                          outputTokens: { total: 5, text: 5, reasoning: 0 },
-                        },
-                      } satisfies LanguageModelV3StreamPart,
-                    ] satisfies LanguageModelV3StreamPart[],
-                  }),
-                }),
-            }),
-            metadataModel: modelString,
-            effectiveModelString: modelString,
-            wireProviderName: "anthropic",
-            optionsModelString: modelString,
-            optionsProvidersConfig: {},
-            optionsMuxProviderOptions: {},
-          })
-        ) as ReturnType<BranchSummaryAiService["createModelWithPinnedOptions"]>,
-      getWorkspaceMetadata: () =>
-        Promise.resolve(Ok({ aiSettings: { model: "anthropic:claude-haiku-4-5" } })) as ReturnType<
-          BranchSummaryAiService["getWorkspaceMetadata"]
-        >,
-    };
-    await startAbandonedBranchSummaryInBackground({
-      historyService,
-      aiService: summaryAiService,
-      workspaceId,
-      abandonedMessages,
-      isExperimentEnabled: () => true,
-      guardTailMessageId: "m2",
-    });
-    // Wait for the background generation to append + settle WITHOUT
-    // consuming the registration.
-    const deadline = Date.now() + 10_000;
-    for (;;) {
-      const history = await historyService.getHistoryFromLatestBoundary(workspaceId);
-      if (history.success && history.data.length === 3) return;
-      if (Date.now() > deadline) {
-        throw new Error("branch summary row never appended");
-      }
-      await new Promise((resolve) => setTimeout(resolve, 20));
-    }
-  }
-
-  test("a full clear drops a settled-but-unconsumed branch-summary registration (r43)", async () => {
-    // A fork's summary can append and settle before the fork's first send;
-    // the registration stays consumable so that send can emit the row. A
-    // full clear deletes the row — the registration must be dropped with it,
-    // or the next send re-emits the discarded summary into the live
-    // transcript (absent from history after reload).
-    const { config, historyService, workspaceService, cleanup } = await createServices();
-    const workspaceId = "clear-drops-summary-registration";
-    try {
-      await config.addWorkspace("/tmp/clear-drops-summary-project", {
-        id: workspaceId,
-        name: workspaceId,
-        projectName: "clear-drops-summary-project",
-        projectPath: "/tmp/clear-drops-summary-project",
-        runtimeConfig: { type: "local" },
-      });
-      await seedSettledBranchSummaryRegistration(historyService, workspaceId);
-
-      expect(await workspaceService.truncateHistory(workspaceId)).toEqual({
-        success: true,
-        data: undefined,
-      });
-
-      // The registration went with the row: nothing left to re-emit.
-      expect(await awaitPendingBranchSummary(workspaceId)).toBeNull();
-      const cleared = await historyService.getHistoryFromLatestBoundary(workspaceId);
-      expect(cleared.success ? cleared.data : ["unexpected"]).toHaveLength(0);
-    } finally {
-      await cleanup();
-    }
-  });
-
-  test("a failed full clear retains the settled branch-summary registration (r44)", async () => {
-    // The registration is dropped only AFTER the truncation commits: dropping
-    // it first and then failing the write would leave the durable summary row
-    // in history with nothing left to emit it — the provider would see
-    // assistant context the user cannot see until a reload.
-    const { config, historyService, workspaceService, cleanup } = await createServices();
-    const workspaceId = "failed-clear-retains-registration";
-    try {
-      await config.addWorkspace("/tmp/failed-clear-retains-project", {
-        id: workspaceId,
-        name: workspaceId,
-        projectName: "failed-clear-retains-project",
-        projectPath: "/tmp/failed-clear-retains-project",
-        runtimeConfig: { type: "local" },
-      });
-      await seedSettledBranchSummaryRegistration(historyService, workspaceId);
-
-      const truncateSpy = spyOn(
-        historyService,
-        "clearCompactionHistoryUnderHistoryLock"
-      ).mockRejectedValueOnce(new Error("disk full"));
-      try {
-        expect(await workspaceService.truncateHistory(workspaceId)).toEqual({
-          success: false,
-          error: "disk full",
-        });
-      } finally {
-        truncateSpy.mockRestore();
-      }
-
-      // The registration survived the failed clear: the next send still
-      // consumes and emits the row, which remains in history.
-      const summary = await awaitPendingBranchSummary(workspaceId);
-      expect(summary).not.toBeNull();
-      const history = await historyService.getHistoryFromLatestBoundary(workspaceId);
-      expect(history.success).toBe(true);
-      if (history.success) {
-        expect(history.data.some((row) => row.id === summary?.id)).toBe(true);
-      }
     } finally {
       await cleanup();
     }

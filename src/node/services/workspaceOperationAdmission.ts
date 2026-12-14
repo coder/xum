@@ -1,7 +1,7 @@
 /**
  * Archive admission of the renderer-initiated operations that are not sends: bash exec,
- * attachment staging, file-completion refreshes, forks, refine applies and MCP prompt
- * discoveries.
+ * attachment staging, file-completion refreshes, forks and MCP prompt discoveries; and of
+ * held idle-turn exclusions.
  *
  * Moved out of WorkspaceService without logic changes. WorkspaceService still runs each entry
  * guard and calls acquire() in the same synchronous block, and its archive, interrupt and
@@ -54,11 +54,10 @@ export class WorkspaceOperationAdmission {
    */
   readonly fork = new PreflightCounter();
   /**
-   * Held refine turn exclusions (acquireIdleTurnExclusion), per workspace. A /refine apply
-   * writes approved skills into the checkout under it (#4965), so the archive gates count it
-   * like the other preflight counters.
+   * Held idle-turn exclusions (acquireIdleTurnExclusion), per workspace. The archive gates
+   * count them like the other preflight counters (#4965).
    */
-  readonly refine = new PreflightCounter();
+  readonly idleTurnExclusion = new PreflightCounter();
 
   constructor(private readonly deps: WorkspaceOperationAdmissionDeps) {}
 
@@ -136,7 +135,7 @@ export class WorkspaceOperationAdmission {
 
   /**
    * Labels for the counted in-flight operations (bash exec, attachment staging, file
-   * completion, fork, MCP prompt discovery, refine) that archive and interrupt gates
+   * completion, fork, MCP prompt discovery, idle-turn exclusion) that archive and interrupt gates
    * refuse on, in a fixed order so both gates report them alike.
    */
   inFlightOperationLabels(workspaceId: string): string[] {
@@ -149,7 +148,7 @@ export class WorkspaceOperationAdmission {
         this.mcpPromptDiscoveries.get(workspaceId)?.size ?? 0,
         "an MCP prompt discovery in progress",
       ],
-      [this.refine.count(workspaceId), "a refine apply or publication in progress"],
+      [this.idleTurnExclusion.count(workspaceId), "a stale turn recovery in progress"],
     ];
     return counts.filter(([count]) => count > 0).map(([, label]) => label);
   }
