@@ -3042,9 +3042,11 @@ interface MemberRecord {
 
 /**
  * Runs the members twice, each run in its own fresh world: once with each path as asked, once
- * with the absolute path the model says it names (the base folder joined with it, `..` as text,
- * Runtime.ts's "Adapters canonicalize tilde and relative paths"). Checkpoints are
- * `relative <i>` and `absolute <i>`.
+ * with each relative path spelled as the absolute path the model says it names (the base folder
+ * joined with it, `..` as text, Runtime.ts's "Adapters canonicalize tilde and relative paths").
+ * Any other path goes as asked in both runs: the law does not judge it, and the ops after it
+ * must run in the same world, so a `~` write lands in the home in both, not at `<base>/~` in one.
+ * Checkpoints are `relative <i>` and `absolute <i>`.
  */
 async function driveMembers(
   plan: MemberHistory,
@@ -3067,7 +3069,9 @@ async function driveMembers(
         for (const [index, planned] of plan.ops.entries()) {
           const text = requestText(planned.request, w);
           const target =
-            spelling === "relative" ? text : path.posix.resolve(baseFolder(plan.runtime, w), text);
+            spelling === "relative" || !isRelative(text)
+              ? text
+              : path.posix.resolve(baseFolder(plan.runtime, w), text);
           const outcome = await callMember(runtime, planned.member, target, index);
           const after = snapshot(w);
           out.push({ outcome, changes: changesBetween(before, after) });
