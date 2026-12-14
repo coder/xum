@@ -36,7 +36,9 @@ export const LOST_HOLDER_OUTPUT = {
 
 const QUOTED = /'[^']*'|"(?:[^"\\]|\\.)*"/g;
 /** A stdout redirection (`>`, `>>`, `&>`), not one of another descriptor (`2>`, `>&1`). */
-const STDOUT_REDIRECT = /(?:^|[^0-9>&])(?:&>>?|>>?)[ \t]*([^\s;&|<>()]+)/;
+const STDOUT_REDIRECT = /(?:^|[^0-9>&])(?:&>>?|>>?)[ \t]*([^\s;&|<>()]+)/g;
+/** A copy of stdout onto another descriptor (`>&2`, `1>&2`): stdout then goes where that one goes. */
+const STDOUT_DUP = /(?:^|[^0-9>&])1?>&/;
 /** A directory change: a relative file after it is not where a new bash call would write. */
 const DIRECTORY_CHANGE = /(?:^|[\s;&|(])(?:cd|pushd)(?:\s|$)/;
 const ABSOLUTE_PATH = /^["']?[/~]/;
@@ -58,13 +60,16 @@ function maskQuotes(text: string): string {
 
 /**
  * The file the command at `at` sends its stdout to, as the script writes it, or null. Only that
- * command's own redirections count: a later command's file is not the child's.
+ * command's own redirections count: a later command's file is not the child's. Null when it has
+ * more than one, or copies stdout elsewhere: the shell's last redirection wins, and which file
+ * then got the output is the shell's to tell.
  */
 function stdoutTargetAt(script: string, masked: string, at: number, end: number): string | null {
   const command = masked.slice(at, end);
-  const commandEnd = COMMAND_END.exec(command)?.index ?? command.length;
-  const match = STDOUT_REDIRECT.exec(command.slice(0, commandEnd));
-  if (match == null) return null;
+  const own = command.slice(0, COMMAND_END.exec(command)?.index ?? command.length);
+  const matches = [...own.matchAll(STDOUT_REDIRECT)];
+  const match = matches[0];
+  if (match?.[1] == null || matches.length > 1 || STDOUT_DUP.test(own)) return null;
   const targetStart = at + match.index + match[0].length - match[1].length;
   return script.slice(targetStart, targetStart + match[1].length);
 }

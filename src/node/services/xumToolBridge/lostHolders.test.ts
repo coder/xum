@@ -24,6 +24,10 @@ describe("holderCommandOf", () => {
     ["xum tool task --prompt hi 2> err.log | tee log.md", "task", null],
     ["xum tool task --prompt hi | tee out.md; echo done > status.txt", "task", null],
     ["xum tool task --prompt hi && echo done > status.txt", "task", null],
+    // The shell's last stdout redirection wins, and a copy onto stderr sends it elsewhere.
+    ["xum tool task --prompt hi > scratch.md > results.md", "task", null],
+    ["xum tool task --prompt hi > out.md >&2", "task", null],
+    ["xum tool task --prompt hi > out.md 2>&1 &", "task", "out.md"],
   ])("%j sent %s's stdout to %j", (script, toolName, target) => {
     expect(holderCommandOf(script, toolName)?.target).toEqual(target);
   });
