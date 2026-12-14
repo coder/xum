@@ -23,7 +23,6 @@ type Status = "pending" | "in_progress" | "completed";
 interface Item {
   h: string;
   s: Status;
-  /** The item says why it stays open: a non-blank waitingOn, or its text (WAIT_REASON). */
   r: boolean;
 }
 
@@ -42,26 +41,19 @@ interface StreamRow {
   session: string;
   id: string;
   ts: number;
-  /** What started the stream: a user send, the turn-end TODO nudge, or anything automatic. */
   origin: Origin;
-  /** No user row since the previous stream (a retry or resume); origin is inherited. */
   resumed: boolean;
   agentId: string | null;
   bashOnly: boolean;
   finish: string | null;
   calls: number;
   writes: number;
-  /** Successful writes whose list differs from the list before them. */
   changingWrites: number;
-  /** Calls other than todo_write after the last successful write; null without a write. */
   callsAfterLastWrite: number | null;
-  /** Tool names after the last successful write, in order; empty without a write. */
   toolsAfterLastWrite: string[];
-  /** The mid-turn TodoListReminderSource reminder fired after the last successful write. */
   reminderAfterLastWrite: boolean;
   listStart: Item[];
   listEnd: Item[];
-  /** The turn-end TODO nudge row that follows this stream, by prompt version. */
   nudgedNext: "current" | "legacy" | null;
   usage: { input: number; cached: number; output: number };
 }
@@ -132,7 +124,6 @@ interface Call {
   raw: string;
 }
 
-/** Bash-only `xum tool` calls by "<messageId>\0<bash toolCallId>", in side-log order. */
 function bridgedCalls(sessionDir: string): Map<string, Call[]> {
   const byCall = new Map<string, Json>();
   for (const row of readJsonl(join(sessionDir, "bridge-calls.jsonl"))) {
@@ -164,7 +155,6 @@ function bridgedCalls(sessionDir: string): Map<string, Call[]> {
   return byBash;
 }
 
-/** The stream's calls in order: nested (code_execution) and bridged (bash-only) calls inline. */
 function callsOf(message: Json, bridged: Map<string, Call[]>): Call[] {
   const calls: Call[] = [];
   const parts = Array.isArray(message.parts) ? message.parts : [];
@@ -315,10 +305,6 @@ function extract(sessionsDir: string, host: string): void {
   }
 }
 
-// ---------------------------------------------------------------------------------------------
-// report
-
-/** One user turn: the user-started stream and, when it was nudged, the response stream. */
 interface Turn {
   user: StreamRow;
   response: StreamRow | null;
@@ -345,14 +331,8 @@ const RULES: Record<string, Rule> = {
     wroteAndOpen(row) && (row.callsAfterLastWrite ?? 0) >= 1 && !row.reminderAfterLastWrite,
 };
 
-/** The nudge did its job: the list after the response differs from the list it nudged. */
 const nudgeChangedList = (turn: Turn) =>
   turn.response !== null && !sameList(turn.response.listEnd, turn.user.listEnd);
-/**
- * The nudge did its job: it closed an open item (completed or dropped), so fewer items are open.
- * A changed list alone is not enough: most nudged agents only reword an open item to say what it
- * waits on. Counting open items needs no item matching, so rewording cannot fake it.
- */
 const nudgeClosedItem = (turn: Turn) =>
   turn.response !== null && openCount(turn.response.listEnd) < openCount(turn.user.listEnd);
 const responseDidWork = (turn: Turn) =>
@@ -360,7 +340,6 @@ const responseDidWork = (turn: Turn) =>
 
 const pct = (part: number, whole: number) =>
   whole === 0 ? "n/a" : `${((100 * part) / whole).toFixed(1)}%`;
-/** Wilson 95% interval, in percent. */
 function wilson(part: number, whole: number): string {
   if (whole === 0) return "n/a";
   const z = 1.96;

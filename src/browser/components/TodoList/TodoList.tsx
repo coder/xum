@@ -96,7 +96,6 @@ function getStatusIcon(status: TodoItem["status"]): React.ReactNode {
   }
 }
 
-/** What an open item waits on, as a muted line under it; a completed item waits on nothing. */
 function WaitingOnLine(props: { todo: TodoItem; opacity: number }) {
   const waitingOn = props.todo.status === "completed" ? null : todoItemWaitingOn(props.todo);
   if (waitingOn === null) return null;

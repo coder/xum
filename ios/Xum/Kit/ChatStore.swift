@@ -171,7 +171,6 @@ struct QueuedMessage: Equatable, Sendable {
 struct TodoItem: Hashable, Sendable {
     var content: String
     var status: String
-    /// What an open item waits on (todo_write's `waitingOn`), trimmed; nil when it records none.
     var waitingOn: String? = nil
 }
 

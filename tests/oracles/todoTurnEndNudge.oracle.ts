@@ -159,19 +159,15 @@ const BASE_TEXTS = [
 ] as const;
 const WORK_BASES = 6;
 
-/** What the grammar places in a base text: nothing, an R8 phrase, or a near miss of one. */
 const INSERTIONS: readonly { kind: InsertionKind; text: string }[] = [
   { kind: "nothing", text: "" },
-  // "after #" takes the issue number that completes it.
   ...WAIT_PHRASES.map((phrase) => ({
     kind: "a wait phrase" as const,
     text: phrase.endsWith("#") ? `${phrase}123` : phrase,
   })),
-  // A phrase that a letter, digit or underscore touches, so it is not a whole word.
   ...["awaits", "waiter", "nonce", "unblocked", "watchers", "waitForIdle", "wait_for_ci"].map(
     (text) => ({ kind: "inside a word" as const, text })
   ),
-  // A phrase's head word with another tail, a longer one, or none ("after #" with no number).
   ...[
     "after review",
     "after merges",
@@ -188,7 +184,6 @@ const INSERTIONS: readonly { kind: InsertionKind; text: string }[] = [
 type InsertionKind = "nothing" | "a wait phrase" | "inside a word" | "a head word";
 
 const POSITIONS = ["start", "after the first word", "end"] as const;
-/** As written (R8's phrases are lower case), Title Case, upper, lower, and alternating case. */
 const LETTER_CASES: readonly ((text: string) => string)[] = [
   (text) => text,
   (text) =>
@@ -201,7 +196,6 @@ const LETTER_CASES: readonly ((text: string) => string)[] = [
   (text) =>
     [...text].map((char, index) => (index % 2 ? char.toUpperCase() : char.toLowerCase())).join(""),
 ];
-/** The punctuation around a placed insertion. */
 const WRAPS = [
   ["", ""],
   ["(", ")"],
@@ -212,7 +206,6 @@ const WRAPS = [
   ["", "'s"],
 ] as const;
 
-/** A `waitingOn` value as todos.json holds it, and whether it records a reason. */
 interface WaitingOnValue {
   /** Absent: the entry has no `waitingOn` key, as every file an older build wrote. */
   value: { absent: true } | { written: unknown };
@@ -232,7 +225,6 @@ const WAITING_ON: readonly WaitingOnValue[] = [
   { value: { written: true }, recorded: false },
 ];
 
-/** Entries of todos.json that are not todo items: a hand edit, a partial write, another build. */
 const MALFORMED_ENTRIES: readonly unknown[] = [
   null,
   "Add tests",
@@ -252,11 +244,6 @@ type Status = (typeof STATUSES)[number];
 
 const OUTCOMES = ["succeeded", "refused", "failed", "interrupted"] as const;
 type Outcome = (typeof OUTCOMES)[number];
-/**
- * todo_write; another tool (bridged in a bash-only turn); a bash call that runs no `xum tool`
- * (another nested call in an old code_execution part); an attach_file part, which a bash-only turn
- * has too.
- */
 const TOOLS = ["todo_write", "other", "plain", "attach"] as const;
 type Tool = (typeof TOOLS)[number];
 /** How a bash call ended: its bridged calls keep their own results. */
@@ -266,23 +253,18 @@ type ContainerOutcome = (typeof CONTAINER_OUTCOMES)[number];
 interface CallHistory {
   tool: number;
   outcome: number;
-  /** Flat turns: inside a code_execution part an older build saved, not a part of its own. */
   nested: boolean;
-  /** Shares the previous call's code_execution part or bash call, when it has one. */
   joins: boolean;
-  /** How the bash call this call opens ends (a flat bash call: how it ends). */
   container: number;
 }
 
 interface EntryHistory {
-  /** 0 to 5: a todo item; more: MALFORMED_ENTRIES[shape - 6]. */
   shape: number;
   status: number;
   text: TextHistory;
   waitingOn: number;
 }
 
-/** An item's text: a base, an insertion placed at a position with punctuation, in a letter case. */
 interface TextHistory {
   base: number;
   insert: number;
@@ -294,9 +276,7 @@ interface TextHistory {
 interface NudgeHistory {
   bashOnly: boolean;
   calls: CallHistory[];
-  /** Bash ids of an earlier message's successful bridged todo_writes in the side log. */
   earlier: number[];
-  /** 0 to 2: a list; 3: no file; 4: a truncated write; 5: an object around the list. */
   file: number;
   entries: EntryHistory[];
 }
@@ -410,7 +390,6 @@ function resolve(history: NudgeHistory): NudgePlan {
   };
 }
 
-/** The base text with the insertion placed and wrapped, in the letter case. */
 function textOf(text: TextHistory): string {
   const base = BASE_TEXTS[text.base];
   const insertion = INSERTIONS[text.insert];
@@ -428,11 +407,6 @@ function textOf(text: TextHistory): string {
   return LETTER_CASES[text.letterCase](placed);
 }
 
-/**
- * For each call, the call that opened its code_execution part or bash call: itself when it opens
- * one, the previous call's opener when it shares that container (it asks to, and both have the
- * same carrier), or null for a part of its own. stream() builds the containers from it.
- */
 function openers(plan: NudgePlan): (number | null)[] {
   const opened: (number | null)[] = [];
   plan.calls.forEach((planned, index) => {
@@ -465,7 +439,6 @@ const isOpen = (item: OpenItem) => item.status !== "completed";
 /** R8 reads a word as a run of these characters; any other character separates words. */
 const WORD_CHARS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_";
 
-/** A text's words and the separators around them: seps[k] precedes words[k], the last ends it. */
 interface Words {
   words: string[];
   seps: string[];
@@ -532,7 +505,6 @@ const ranBash = (plan: NudgePlan) =>
 
 interface Expected {
   nudge: boolean;
-  /** Whether the check may read the side log: only a bash-only stream that ran a bash call. */
   mayReadSideLog: boolean;
 }
 
@@ -548,7 +520,6 @@ function model(plan: NudgePlan): Expected {
 // The variants the relations compare: the same stream or list with one kind of entry removed.
 // ---------------------------------------------------------------------------------------------
 
-/** The plan with the open items that record a reason in waitingOn dropped. */
 const withoutRecordedReasons = (plan: NudgePlan): NudgePlan => ({
   ...plan,
   entries: plan.entries.filter(
@@ -556,7 +527,6 @@ const withoutRecordedReasons = (plan: NudgePlan): NudgePlan => ({
   ),
 });
 
-/** The plan with the stream's refused, failed and interrupted todo_write calls dropped. */
 const withoutUnsuccessfulWrites = (plan: NudgePlan): NudgePlan => ({
   ...plan,
   calls: plan.calls.filter((call) => call.tool !== "todo_write" || call.outcome === "succeeded"),
@@ -589,7 +559,6 @@ const STATES = [
 ] as const;
 type NudgeState = (typeof STATES)[number];
 
-/** The state of a bridged write whose bash call did not succeed. */
 const UNSUCCESSFUL_BASH = {
   failed: "a bridged write in a failed bash call",
   interrupted: "a bridged write in an interrupted bash call",
@@ -661,7 +630,6 @@ function reached(plan: NudgePlan): (NudgeState | TextState)[] {
   if (open.some((item) => !item.waitingOn.recorded && "written" in item.waitingOn.value))
     states.push("a blank or non-string waitingOn");
   if (items.length > 0 && open.length === 0) states.push("only completed items");
-  // A completed item that would give no reason if it were open: its waitingOn is a blank string.
   if (
     items.some(
       (item) =>
@@ -706,7 +674,6 @@ const call = (
   joins,
   container: CONTAINER_OUTCOMES.indexOf(container),
 });
-/** BASE_TEXTS[base] as written, with nothing placed in it. */
 const plain = (base: number): TextHistory => ({
   base,
   insert: 0,
@@ -793,7 +760,6 @@ const CONSTRUCTED: readonly Construction[] = [
     }),
   },
   {
-    // The side log's successful todo_write of an earlier message, on a bash id this stream uses.
     name: "an earlier message's write on a shared bash id",
     enters: [
       "an earlier message's bridged write",
@@ -810,7 +776,6 @@ const CONSTRUCTED: readonly Construction[] = [
     }),
   },
   {
-    // A reply that attached a screenshot and ran no bash call: no `xum tool` call can be its.
     name: "a bash-only reply without a bash call",
     enters: [
       "a bash-only stream without a bash call",
@@ -1148,7 +1113,6 @@ const toolName = (tool: Tool, carrier: Carrier): string =>
           ? "bash"
           : "file_read";
 
-/** A call's state and output as a part or a nested call records it (bridged: see records). */
 function result(outcome: Outcome): {
   state: NestedToolCall["state"];
   output?: unknown;
@@ -1170,7 +1134,6 @@ function result(outcome: Outcome): {
   }
 }
 
-/** A bridged call's side-log result: the CLI's exit signal and what the tool returned. */
 function bridgedResult(outcome: Outcome): BridgeCallRecord["result"] {
   switch (outcome) {
     case "succeeded":
@@ -1220,7 +1183,6 @@ const BRIDGING_BASH_INPUT = {
   command: "xum tool todo_write --json @todos.json && make test",
   description: "todos, then test",
 };
-/** A bash call's result as it ended: exit 0, a non-zero exit, or none after a Stop. */
 const BASH_RESULTS: Record<ContainerOutcome, Shown> = {
   succeeded: { state: "output-available", output: { success: true, output: "", exitCode: 0 } },
   failed: {
@@ -1238,7 +1200,6 @@ const BASH_RESULTS: Record<ContainerOutcome, Shown> = {
 /** A code_execution part as a build before #8671 saved it once its script returned. */
 const CODE_EXECUTION_RESULT: Shown = { state: "output-available", output: { success: true } };
 
-/** A tool part as `shown` leaves it: with its result (and the error text a failure sent), or none. */
 function toolPart(toolCallId: string, toolName: string, input: unknown, shown: Shown): ToolPart {
   const part = { type: "dynamic-tool" as const, toolCallId, toolName, input };
   return shown.state === "output-available"
@@ -1251,7 +1212,6 @@ function toolPart(toolCallId: string, toolName: string, input: unknown, shown: S
     : { ...part, state: "input-available" };
 }
 
-/** The ending message's parts and the side log's records, built fresh from the plan. */
 function stream(plan: NudgePlan): Stream {
   const parts: CompletedMessagePart[] = [];
   const records: BridgeCallRecord[] = plan.earlier.map((bash, index) =>
@@ -1309,7 +1269,6 @@ function stream(plan: NudgePlan): Stream {
   return { parts, records };
 }
 
-/** The bytes todos.json holds for the plan's file, or null for no file. */
 function fileText(plan: NudgePlan): string | null {
   const values = plan.entries.map((entry) => {
     if (entry.kind === "malformed") return entry.value;
@@ -1336,10 +1295,6 @@ type Answer = { returned: boolean } | { threw: string };
 
 const SESSIONS_DIR = "/sessions";
 
-/**
- * needsTodoTurnEndNudge for one plan, in its own session directory of `files`. `reads` counts the
- * calls of the side-log reader.
- */
 async function answer(
   plan: NudgePlan,
   files: ReturnType<typeof buildSessionFiles>,
@@ -1414,7 +1369,6 @@ function observed(
   return { value: outcome.returned };
 }
 
-/** The trace with `checkpoint`'s answer replaced. */
 const answering =
   (checkpoint: string, value: (plan: NudgePlan) => boolean) =>
   (trace: readonly Observation[], plan: NudgePlan): Observation[] =>
@@ -1516,7 +1470,6 @@ oracleProperty({
 // "a recorded reason never nudges"
 // ---------------------------------------------------------------------------------------------
 
-/** Equal answers for the stream and a variant of it: the relation laws' check. */
 function sameAnswer(observations: readonly Observation[], variant: string, law: string): Verdict {
   const nudge = observed(observations, CHECKPOINTS.nudge, law);
   if ("failed" in nudge) return nudge.failed;
@@ -1608,10 +1561,6 @@ oracleProperty({
 // "the user-turn gate"
 // ---------------------------------------------------------------------------------------------
 
-/**
- * One stream start: a sent message (manual or automatic, synthetic or visible) or a resume of
- * the current turn (manual or automatic, a retry or not, of a user turn or not).
- */
 type StreamStart =
   | { kind: "send"; automatic: boolean; synthetic: boolean }
   | { kind: "resume"; automatic: boolean; retry: boolean; previous: boolean };

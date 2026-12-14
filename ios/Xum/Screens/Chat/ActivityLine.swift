@@ -265,7 +265,6 @@ private struct TodoRows: View {
                         .textStyle(.callout)
                         .strikethrough(todo.status == "completed")
                         .foregroundStyle(todo.status == "completed" ? XumColor.contentSecondary : XumColor.contentPrimary)
-                    // The reason an open item stays open; a completed item waits on nothing.
                     if let reason = todo.waitingOn, todo.status != "completed" {
                         Text("Waiting on \(reason)").textStyle(.meta).foregroundStyle(XumColor.contentSecondary)
                     }
