@@ -76,9 +76,10 @@ describe.skipIf(process.platform === "win32")("background job activity", () => {
     expect(await worked(job, 500)).toBe(false);
   });
 
-  // A loop that polls for a file wakes five times a second and does nothing else (about 2% CPU).
+  // A loop that polls for a file twice a second does nothing else (under 1% CPU). A faster one
+  // (sleep 0.2, about 2% alone) once read over 10% in a full suite run.
   it("a job that only polls with a short sleep does not work", async () => {
-    const job = await startJob("while [ ! -f done.flag ]; do sleep 0.2; done > poll.log 2>&1");
+    const job = await startJob("while [ ! -f done.flag ]; do sleep 0.5; done > poll.log 2>&1");
     await new Promise((resolve) => setTimeout(resolve, 300));
     expect(await worked(job, 6_000)).toBe(false);
   }, 15_000);
