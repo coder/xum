@@ -55,7 +55,7 @@ Lints, type checks and tests enforce most repo rules: run them and follow their 
 
 {/* END @tanstack/oracles */}
 
-- Scope the gap check to the change. After a change to owned production code alone, run `make test-oracles ORACLE_GAPS_ARGS="--diff-base $(git merge-base origin/main HEAD)"` (it combines with `--only`): it judges only the mutants on lines changed since that commit, though its baseline still runs every oracle. After a change to an oracle file, or one that only deletes owned lines (git reports no changed line for it), run plain `make test-oracles`: a scoped run cannot see a mutant on an unchanged line that the change left unkilled. A PR that ran only the scoped run says so. CI runs no gap check: Test / Unit runs every oracle's laws (`make check-oracles`) only on a PR that changes code or build config.
+- Scope the gap check to the change: after a change to an oracle (or its drivers, models, fixtures) or to owned code, run `make test-oracles-affected`. From the diff since `git merge-base origin/main HEAD` and oracle-gaps' ownership analysis, it judges every mutant of a changed oracle (and of the owners of deleted lines), the mutants on changed lines of other owned sources, and the laws of oracles that import a changed file, each with only the owning oracles; it runs the full check itself when a change moves every run. `ORACLE_AFFECTED_ARGS=--dry-run` prints the plan. Run plain `make test-oracles` only to audit every oracle. CI runs no gap check: Test / Unit runs every oracle's laws (`make check-oracles`) only on a PR that changes code or build config.
 
 ## iOS App (ios/)
 
