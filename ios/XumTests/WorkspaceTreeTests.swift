@@ -6,8 +6,9 @@ import Testing
 struct WorkspaceTreeTests {
     private func ws(_ id: String, parent: String? = nil, task: String? = nil, exec: String? = nil, reportedAt: String? = nil,
                     run: String? = nil, workflow: String? = nil, bestOf: (group: String, index: Int, total: Int)? = nil,
-                    createdAt: String? = nil) -> Workspace {
+                    createdAt: String? = nil, creator: String? = nil) -> Workspace {
         guard case .object(var o) = workspaceJSON(id, parent: parent, createdAt: createdAt) else { fatalError() }
+        if let creator { o["creatorWorkspaceId"] = .string(creator) }
         if let task { o["taskStatus"] = .string(task) }
         if let exec { o["taskExecutionStatus"] = .string(exec) }
         if let reportedAt { o["reportedAt"] = .string(reportedAt) }
@@ -26,6 +27,62 @@ struct WorkspaceTreeTests {
 
     private func tree(_ all: [Workspace], _ activity: [String: WorkspaceActivity] = [:]) -> [String: [WorkspaceTreeNode]] {
         WorkspaceTree.build(roots: all.filter { $0.parentWorkspaceId == nil }, all: all, activity: activity)
+    }
+
+    /// The list as the store draws it: the layout's root rows, the rows a filter picks from, and the trees.
+    private func list(_ all: [Workspace], _ activity: [String: WorkspaceActivity] = [:], hideSubAgents: Bool = false)
+        -> (roots: [String], filterable: [String], tree: [String: [WorkspaceTreeNode]]) {
+        var prefs = ListPreferences()
+        prefs.ageGrouping = false
+        prefs.hideSubAgents = hideSubAgents
+        let sections = WorkspaceListLayout.sections(projects: [Project(path: "/p/app", name: "app")], workspaces: all,
+                                                    activity: activity, preferences: prefs)
+        let filterable = sections.flatMap(\.filterItems)
+        return (sections.flatMap(\.allItems).map(\.id), filterable.map(\.id),
+                WorkspaceTree.build(roots: filterable, all: all, activity: activity, hideSubAgents: hideSubAgents))
+    }
+
+    @Test func aCreatedWorkspaceNestsUnderItsCreatorWithItsOwnSubAgents() {
+        let all = [ws("p"), ws("c", creator: "p"), ws("cs", parent: "c", task: "running", creator: "c")]
+        let l = list(all)
+        #expect(l.roots == ["p"])
+        // A filter still lists it: it has every alert a top-level workspace has.
+        #expect(Set(l.filterable) == ["p", "c"])
+        guard case .workspace(let c, let kids)? = l.tree["p"]?.first, l.tree["p"]?.count == 1 else {
+            Issue.record("c is p's only child"); return
+        }
+        #expect(c.id == "c" && kids.map(\.id) == ["cs"])
+    }
+
+    @Test func anIdleCreatedWorkspaceStaysWhereAnIdleSubAgentHides() {
+        let all = [ws("p"), ws("c", creator: "p"), ws("done", parent: "p", task: "reported", creator: "p"),
+                   ws("run", parent: "p", task: "running", creator: "p")]
+        #expect(Set(list(all).tree["p"]?.map(\.id) ?? []) == ["c", "run"])
+        #expect(list(all, hideSubAgents: true).tree["p"]?.map(\.id) == ["c"])
+    }
+
+    @Test func aCreatedWorkspaceOfAnIdleSubAgentHangsOffTheNearestShownRow() {
+        let all = [ws("p"), ws("s", parent: "p", task: "reported", creator: "p"), ws("c", creator: "s")]
+        let l = list(all)
+        #expect(l.roots == ["p"])
+        #expect(l.tree["p"]?.map(\.id) == ["c"])
+    }
+
+    @Test func aCreatedWorkspaceWhoseCreatorIsGoneOrLoopsIsTopLevel() {
+        // workspace/list returns live rows only: an archived or removed creator is not in it.
+        let all = [ws("p"), ws("orphan", creator: "gone"), ws("a", creator: "b"), ws("b", creator: "a"),
+                   ws("kid", creator: "orphan")]
+        let l = list(all)
+        #expect(Set(l.roots) == ["p", "orphan", "a", "b"])
+        #expect(l.tree["orphan"]?.map(\.id) == ["kid"])
+        #expect(l.tree["a"] == nil && l.tree["b"] == nil)
+    }
+
+    @Test func aSubAgentFromAnOlderServerStillNestsUnderItsParent() {
+        let all = [ws("p"), ws("s", parent: "p", task: "running"), ws("idle", parent: "p")]
+        let l = list(all)
+        #expect(l.roots == ["p"])
+        #expect(l.tree["p"]?.map(\.id) == ["s"])
     }
 
     @Test func onlyQueuedOrWorkingChildrenShow() {

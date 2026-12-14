@@ -954,10 +954,12 @@ final class WorkspaceListStore {
         if activeById != activeSectionById { activeSectionById = activeById }
         let s = ListSummary(active: activeById.count, waiting: waitingCount, badge: inboxBadgeCount)
         if s != summary { summary = s }
-        // ui.sidebarHideSubAgents: no rows under a root; each says what its hidden ones do instead.
-        let children = preferences.hideSubAgents ? [:]
-            : WorkspaceTree.build(roots: sections.flatMap(\.allItems), all: workspaces, activity: activity,
-                                  retained: retention.headers(activity: activity))
+        // ui.sidebarHideSubAgents: no sub-agent rows under a root; each says what its hidden ones do
+        // instead. Created workspaces stay. A created workspace's own tree is built too, for the
+        // Active filter, which lists it as a row of its own.
+        let children = WorkspaceTree.build(roots: sections.flatMap(\.filterItems), all: workspaces, activity: activity,
+                                           retained: preferences.hideSubAgents ? [] : retention.headers(activity: activity),
+                                           hideSubAgents: preferences.hideSubAgents)
         hiddenSummaries = preferences.hideSubAgents ? WorkspaceTree.subAgentsSummary(workspaces, activity: activity) : [:]
         var kept = retention
         kept.update(children, activity: activity)

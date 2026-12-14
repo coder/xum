@@ -45,7 +45,8 @@ struct WorkspaceTaskGroup: Hashable, Sendable {
     var isInterrupted: Bool { runningCount == 0 && interruptedCount > 0 }
 }
 
-/// One row under a root in the Workspaces list: an active sub-agent (with its own subtree) or a group.
+/// One row under a root in the Workspaces list: an active sub-agent or a created workspace (with its
+/// own subtree), or a group.
 indirect enum WorkspaceTreeNode: Hashable, Sendable, Identifiable {
     case workspace(Workspace, children: [WorkspaceTreeNode])
     case group(WorkspaceTaskGroup)
@@ -88,16 +89,21 @@ struct WorkspaceTreeRow: Hashable, Sendable, Identifiable {
 enum WorkspaceTree {
     /// Children of each root that has any, in display order.
     /// `retained`: workflow headers to keep under their parent when its run has no task left to show
-    /// (see `WorkflowRetention`).
+    /// (see `WorkflowRetention`). `hideSubAgents` (`ui.sidebarHideSubAgents`) leaves only the
+    /// created workspaces.
     static func build(roots: [Workspace], all: [Workspace], activity: [String: WorkspaceActivity],
-                      retained: [WorkspaceTaskGroup] = []) -> [String: [WorkspaceTreeNode]] {
+                      retained: [WorkspaceTaskGroup] = [], hideSubAgents: Bool = false) -> [String: [WorkspaceTreeNode]] {
         let rows = all.filter { !$0.isSideChat && !$0.isArchived }
         let byId = Dictionary(rows.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
         var childIds: Set<String> = []
-        for w in rows { if let p = w.parentWorkspaceId { childIds.insert(p) } }
+        for w in rows { if let p = w.treeParentId { childIds.insert(p) } }
+        let nested = creatorRoots(all)
 
-        // filterVisibleAgentRows: a child shows only while it is queued or working.
-        let visible = rows.filter { $0.parentWorkspaceId != nil && isShown($0, activity[$0.id]) }
+        // filterVisibleAgentRows: a sub-agent shows only while it is queued or working. A created
+        // workspace is a full workspace, so it always shows under its creator.
+        let visible = rows.filter {
+            nested[$0.id] != nil || (!hideSubAgents && $0.parentWorkspaceId != nil && isShown($0, activity[$0.id]))
+        }
         let visibleIds = Set(visible.map(\.id))
         let rootIds = Set(roots.map(\.id))
 
@@ -106,11 +112,11 @@ enum WorkspaceTree {
         // (flattenWorkspaceTree drops orphans).
         var kids: [String: [Workspace]] = [:]
         for w in visible {
-            var parent = w.parentWorkspaceId
+            var parent = w.treeParentId
             var seen: Set<String> = [w.id]
             while let p = parent, !visibleIds.contains(p), !rootIds.contains(p) {
                 guard seen.insert(p).inserted, let up = byId[p] else { parent = nil; break }
-                parent = up.parentWorkspaceId
+                parent = up.treeParentId
             }
             if let p = parent { kids[p, default: []].append(w) }
         }
@@ -145,6 +151,39 @@ enum WorkspaceTree {
         for r in roots {
             let n = nodes(r.id, [r.id])
             if !n.isEmpty { out[r.id] = n }
+        }
+        return out
+    }
+
+    /// Where each created workspace (a creator and no `parentWorkspaceId`) is drawn: the id of the
+    /// top-level row whose tree holds it. It nests under the first created or user-made workspace up
+    /// its creator chain, through hidden sub-agents. It is top level, with no entry, when that chain
+    /// leaves the list first (an archived or removed creator) or loops back to it.
+    static func creatorRoots(_ all: [Workspace]) -> [String: String] {
+        let rows = all.filter { !$0.isSideChat && !$0.isArchived }
+        let byId = Dictionary(rows.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
+        var top: [String: String] = [:]
+        func resolve(_ w: Workspace) -> String {
+            if let t = top[w.id] { return t }
+            var anchor: Workspace?
+            var cyclic = false
+            var seen: Set<String> = [w.id]
+            var next = w.treeParentId
+            while let id = next {
+                guard seen.insert(id).inserted else { cyclic = id == w.id; break }
+                guard let up = byId[id] else { break }
+                if anchor == nil, up.parentWorkspaceId == nil { anchor = up }
+                next = up.treeParentId
+            }
+            // The anchor's chain is the rest of this one, without `w`, so the recursion ends.
+            let t = cyclic ? w.id : anchor.map(resolve) ?? w.id
+            top[w.id] = t
+            return t
+        }
+        var out: [String: String] = [:]
+        for w in rows where w.parentWorkspaceId == nil {
+            let t = resolve(w)
+            if t != w.id { out[w.id] = t }
         }
         return out
     }

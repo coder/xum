@@ -284,7 +284,7 @@ struct WorkspacesView: View {
         guard filter != .all else { return list.listSections }
         return list.listSections.compactMap { section in
             // A filtered list is short: it shows every match, older ones included, without tiers.
-            let items = section.allItems.filter { filter.matches($0, activeSection: list.activeSection, attention: list.attention) }
+            let items = section.filterItems.filter { filter.matches($0, activeSection: list.activeSection, attention: list.attention) }
             guard !items.isEmpty else { return nil }
             return WorkspaceSection(id: section.id, title: section.title, projectPath: section.projectPath, items: items)
         }
