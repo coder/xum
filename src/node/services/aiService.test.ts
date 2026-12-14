@@ -2375,6 +2375,141 @@ describe("AIService.streamMessage compaction boundary slicing", () => {
     }
   );
 
+  // A sub-agent reaches its creator with the standard task_send_message, so its prompt names the
+  // creator's workspace ID and the send that reaches it: in the tool's flat name, or as the
+  // `xum tool` command a bash-only agent runs. Roots and side chats have no creator, and an agent
+  // that cannot call task_send_message is not told to.
+  it.each([
+    { kind: "flat sub-agent", parent: true, bashOnly: false, denied: false, creator: true },
+    { kind: "bash-only sub-agent", parent: true, bashOnly: true, denied: false, creator: true },
+    {
+      kind: "sub-agent without task_send_message",
+      parent: true,
+      bashOnly: false,
+      denied: true,
+      creator: false,
+    },
+    {
+      kind: "bash-only sub-agent without it",
+      parent: true,
+      bashOnly: true,
+      denied: true,
+      creator: false,
+    },
+    { kind: "root chat", parent: false, bashOnly: false, denied: false, creator: false },
+    { kind: "bash-only root chat", parent: false, bashOnly: true, denied: false, creator: false },
+    {
+      kind: "side chat",
+      parent: false,
+      sideChat: true,
+      bashOnly: false,
+      denied: false,
+      creator: false,
+    },
+  ])("tells a sub-agent its creator workspace ($kind)", async (row) => {
+    using xumHome = new DisposableTempDir("ai-service-creator-line");
+    const metadata = createLocalWorkspaceMetadata("creator-line-child", xumHome.path, {
+      ...(row.parent ? { parentWorkspaceId: "creator-ws" } : {}),
+      ...(row.sideChat === true ? { sideChatParentWorkspaceId: "creator-ws" } : {}),
+    });
+    const stub = (description: string) =>
+      tool({
+        description,
+        inputSchema: jsonSchema({ type: "object" }),
+        execute: () => Promise.resolve(""),
+      });
+    const harness = createHarness(xumHome.path, metadata, {
+      allTools: { bash: stub("bash"), task_send_message: stub("Messages an agent.") },
+      experimentsService: await experimentsServiceWith(
+        xumHome.path,
+        row.bashOnly ? [EXPERIMENT_IDS.BASH_ONLY] : []
+      ),
+    });
+    harness.service.turnRequestBuilderBindings.xumToolBridge = NO_CALL_BRIDGE;
+    if (row.denied) {
+      const resolved = resolvedAgentResultFor(metadata);
+      nodeAssert(resolved.success);
+      spyOn(agentResolution, "resolveAgentForStream").mockResolvedValue({
+        ...resolved,
+        data: {
+          ...resolved.data,
+          effectiveToolPolicy: [{ regex_match: "task_send_message", action: "disable" }],
+        },
+      });
+    }
+    // The real prompt builder: the system prompt the provider receives is under test.
+    spyOn(turnContextAssembler, "buildStreamSystemContext").mockRestore();
+
+    const result = await harness.service.streamMessage({
+      messages: [createMuxMessage("user", "user", "hello")],
+      workspaceId: metadata.id,
+      modelString: KNOWN_MODELS.SONNET.id,
+      thinkingLevel: "off",
+    });
+
+    expect(result.success).toBe(true);
+    const call = harness.startStreamCalls[0];
+    const system = JSON.stringify([call?.system, call?.messages]);
+    expect(system.includes("<bash-only>")).toBe(row.bashOnly && !row.sideChat);
+    const creator = /<creator>(.*?)<\/creator>/.exec(system)?.[1];
+    if (!row.creator) {
+      expect(creator).toBeUndefined();
+      return;
+    }
+    expect(creator).toContain("creator-ws");
+    if (row.bashOnly) {
+      expect(creator).toContain(
+        "`xum tool task_send_message --task_id creator-ws --message <text>`"
+      );
+    } else {
+      expect(creator).toContain("task_send_message");
+      expect(creator).not.toContain("xum tool");
+    }
+  });
+
+  // agent_report submits a task's structured output, so only a task with an output schema (a
+  // workflow step) gets it; a plain sub-agent reports with its final message and messages its
+  // creator for anything earlier.
+  it.each([
+    { kind: "root chat", parent: false, schema: false },
+    { kind: "sub-agent", parent: true, schema: false },
+    { kind: "workflow step with an output schema", parent: true, schema: true },
+  ])("registers agent_report only for a task with an output schema ($kind)", async (row) => {
+    using xumHome = new DisposableTempDir("ai-service-agent-report-gate");
+    const projectPath = path.join(xumHome.path, "project");
+    await fs.mkdir(projectPath, { recursive: true });
+    const metadata = createLocalWorkspaceMetadata("agent-report-gate", projectPath, {
+      ...(row.parent ? { parentWorkspaceId: "parent-workspace" } : {}),
+      ...(row.schema
+        ? {
+            workflowTask: {
+              runId: "run-1",
+              stepId: "step-1",
+              outputSchema: {
+                type: "object",
+                properties: { answer: { type: "string" } },
+                required: ["answer"],
+                additionalProperties: false,
+              },
+            },
+          }
+        : {}),
+    });
+    const harness = createHarness(xumHome.path, metadata);
+
+    await startTestStream(harness, metadata.id);
+
+    const callArgs = harness.getToolsForModelSpy.mock.calls.at(-1);
+    if (!callArgs) throw new Error("Expected getToolsForModel to be called");
+    const tools = await realGetToolsForModel(...callArgs);
+    expect(tools.agent_report !== undefined).toBe(row.schema);
+    if (row.schema) {
+      expect(asSchema(tools.agent_report.inputSchema).jsonSchema).toMatchObject({
+        properties: { answer: { type: "string" } },
+      });
+    }
+  });
+
   // A bash-only chat's tools block must not change between turns: an agent that would run flat
   // there is refused, with an error that names it. The desktop agent adds the desktop tools,
   // which the bridge does not serve.
@@ -8660,4 +8795,137 @@ describe("per-agent prompt cache TTL", () => {
       expect(new Set(wireTtls)).toEqual(new Set([testCase.expected]));
     });
   }
+});
+
+// Upgrade from the release in which agent_report also sent progress: a sub-agent's history keeps
+// those calls (flat: dynamic-tool parts), and its parent's keeps the `in_progress` report rows.
+// A plain sub-agent no longer has agent_report, so its next request replays the old calls
+// against a tools block without that tool; every call must still reach the provider with its
+// result. The fixture rows also carry fields this release does not know.
+describe("AIService.streamMessage history from the agent_report progress release", () => {
+  afterEach(() => {
+    mock.restore();
+  });
+
+  const FIXTURES = path.join(import.meta.dir, "__fixtures__", "legacyAgentReportProgress");
+
+  /** The Anthropic Messages body the SDK sends for one stream call. */
+  async function wireBody(call: TurnExecutionOptions): Promise<{ messages: unknown[] }> {
+    let body: { messages?: unknown[] } | undefined;
+    const fetch = ((_url: unknown, init?: { body?: unknown }) => {
+      body = JSON.parse(String(init?.body)) as typeof body;
+      return Promise.resolve(new Response("{}", { status: 400 }));
+    }) as unknown as typeof globalThis.fetch;
+    await generateText({
+      model: createAnthropic({ apiKey: "k", baseURL: "http://wire.invalid/v1", fetch })(
+        "claude-opus-5-5"
+      ),
+      system: call.system,
+      messages: call.messages,
+      tools: call.tools,
+      allowSystemInMessages: true,
+      maxRetries: 0,
+    }).catch(() => undefined);
+    if (body?.messages == null) throw new Error("the provider SDK sent no request");
+    return { messages: body.messages };
+  }
+
+  type WireBlock = { type?: string; id?: string; tool_use_id?: string; name?: string };
+  const blocksOf = (message: unknown): WireBlock[] => {
+    const content = (message as { content?: unknown }).content;
+    return Array.isArray(content) ? (content as WireBlock[]) : [];
+  };
+
+  /** Streams one turn of `name`'s fixture history, read back as chat.jsonl is read. */
+  async function streamFixture(
+    xumHome: DisposableTempDir,
+    name: "child" | "parent",
+    overrides: Partial<WorkspaceMetadata>
+  ) {
+    const projectPath = path.join(xumHome.path, "project");
+    await fs.mkdir(projectPath, { recursive: true });
+    const workspaceId = `legacy-${name}`;
+    const metadata = createLocalWorkspaceMetadata(workspaceId, projectPath, overrides);
+    const { config, historyService, initStateManager, streamManager, service } =
+      createBasicAIService(xumHome.path);
+    const sessionDir = path.join(config.sessionsDir, workspaceId);
+    await fs.mkdir(sessionDir, { recursive: true });
+    await fs.copyFile(
+      path.join(FIXTURES, `${name}.chat.jsonl`),
+      path.join(sessionDir, "chat.jsonl")
+    );
+    const history = await historyService.getHistoryFromLatestBoundary(workspaceId);
+    if (!history.success) throw new Error(`fixture history did not load: ${history.error}`);
+    const startStreamCalls: TurnExecutionOptions[] = [];
+    const { getToolsForModelSpy } = stubCommonStreamMessageDependencies({
+      service,
+      streamManager,
+      config,
+      historyService,
+      initStateManager,
+      metadata,
+      startStreamCalls,
+      useRequestedModelString: true,
+      routeProvider: "anthropic",
+    });
+    // The real toolset and request pipeline: the request is what the provider receives.
+    getToolsForModelSpy.mockImplementation(realGetToolsForModel);
+    spyOn(messagePipeline, "convertMessagesForProvider").mockImplementation(
+      realConvertMessagesForProvider
+    );
+
+    const result = await service.streamMessage({
+      messages: [
+        ...history.data,
+        createMuxMessage("next-user", "user", "Keep going.", { historySequence: 99 }),
+      ],
+      workspaceId,
+      modelString: KNOWN_MODELS.OPUS.id,
+      thinkingLevel: "off",
+    });
+    expect(result.success).toBe(true);
+    const call = startStreamCalls.at(-1);
+    if (call == null) throw new Error("Expected a started stream");
+    return { call, history: history.data };
+  }
+
+  it("replays a sub-agent's progress calls with their results, without agent_report", async () => {
+    using xumHome = new DisposableTempDir("ai-service-legacy-agent-report-child");
+    const { call, history } = await streamFixture(xumHome, "child", {
+      parentWorkspaceId: "legacy-parent",
+      agentId: "explore",
+      agentType: "explore",
+    });
+
+    expect(history.map((row) => row.id)).toEqual(["user-task-brief", "assistant-progress"]);
+    expect(Object.keys(call.tools ?? {})).not.toContain("agent_report");
+    const { messages } = await wireBody(call);
+    const toolUses = messages.flatMap((message, index) =>
+      blocksOf(message)
+        .filter((block) => block.type === "tool_use")
+        .map((block) => ({ block, index }))
+    );
+    // The bash call and both progress calls, in order.
+    expect(toolUses.map(({ block }) => block.name)).toEqual([
+      "bash",
+      "agent_report",
+      "agent_report",
+    ]);
+    for (const { block, index } of toolUses) {
+      const results = blocksOf(messages[index + 1]).filter(
+        (next) => next.type === "tool_result" && next.tool_use_id === block.id
+      );
+      expect(results).toHaveLength(1);
+    }
+  });
+
+  it("replays a parent's in_progress report rows as user turns", async () => {
+    using xumHome = new DisposableTempDir("ai-service-legacy-agent-report-parent");
+    const { call } = await streamFixture(xumHome, "parent", {});
+
+    const { messages } = await wireBody(call);
+    const wire = JSON.stringify(messages);
+    expect(wire).toContain("tracing its callers next");
+    expect(wire).toContain("MessageRenderer.tsx renders every chat row.");
+  });
 });
