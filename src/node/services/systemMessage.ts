@@ -372,6 +372,18 @@ function buildCreatorSection(
 }
 
 /**
+ * The structured result the task owes: only for a turn that can call agent_report, which exists
+ * only where one was asked for. Next to <creator>, after <environment>, for the same reason.
+ */
+function buildStructuredResultSection(
+  options: BuildSystemMessageFromSourcesOptions | undefined
+): string {
+  if (options?.structuredResultRequired !== true) return "";
+  const agentReport = promptToolName(options.toolMode ?? "flat", "agent_report");
+  return `\n<structured-result>\nYour creator asked for a structured result: call ${agentReport} with it, as its input schema requires, before your final message.\n</structured-result>\n`;
+}
+
+/**
  * Build MCP servers context XML block.
  * Only included when at least one MCP server is configured.
  * Note: We only expose server names, not commands, to avoid leaking secrets.
@@ -904,6 +916,11 @@ export interface BuildSystemMessageFromSourcesOptions {
    * ancestry): its prompt names its creator.
    */
   creatorReachable?: boolean;
+  /**
+   * The turn can call agent_report (its creator asked for a structured result): its prompt
+   * says to submit the result with it before the final message.
+   */
+  structuredResultRequired?: boolean;
 }
 
 /**
@@ -996,7 +1013,9 @@ export function buildSystemMessageFromSources(
   if (!workspacePath) throw new Error("Invalid workspace path: workspacePath is required");
 
   let systemMessage =
-    buildPromptHead(metadata, workspacePath, options) + buildCreatorSection(metadata, options);
+    buildPromptHead(metadata, workspacePath, options) +
+    buildCreatorSection(metadata, options) +
+    buildStructuredResultSection(options);
 
   if (metadata.kind === "scratch") {
     systemMessage +=

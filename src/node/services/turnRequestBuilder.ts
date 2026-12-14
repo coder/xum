@@ -1045,6 +1045,11 @@ interface SystemPromptToolset {
   commonXumTools: readonly CommonXumTool[];
   /** A sub-agent that can call task_send_message: its prompt names its creator. */
   creatorReachable: boolean;
+  /**
+   * The turn can call agent_report, which exists only where a result schema was asked for (a
+   * task's resolveTaskOutputSchema, or `xum run --output-schema`): its prompt says to call it.
+   */
+  structuredResultRequired: boolean;
 }
 
 /**
@@ -1072,6 +1077,10 @@ function systemPromptToolsetOf(
       (bridged === undefined
         ? toolUsable("task_send_message", tools.task_send_message !== undefined, activeToolPolicy)
         : commonXumTools.includes("task_send_message")),
+    structuredResultRequired:
+      bridged === undefined
+        ? toolUsable("agent_report", tools.agent_report !== undefined, activeToolPolicy)
+        : bridgedToolNames(bridged).includes("agent_report"),
   };
 }
 
@@ -1172,7 +1181,8 @@ function sameSystemPromptToolset(a: SystemPromptToolset, b: SystemPromptToolset)
     a.memoryToolAvailable === b.memoryToolAvailable &&
     a.statusUpdateToolAvailable === b.statusUpdateToolAvailable &&
     a.commonXumTools.join() === b.commonXumTools.join() &&
-    a.creatorReachable === b.creatorReachable
+    a.creatorReachable === b.creatorReachable &&
+    a.structuredResultRequired === b.structuredResultRequired
   );
 }
 
@@ -3035,6 +3045,7 @@ export class TurnRequestBuilder {
         toolMode: promptToolMode,
         commonXumTools: toolset.commonXumTools,
         creatorReachable: toolset.creatorReachable,
+        structuredResultRequired: toolset.structuredResultRequired,
       });
 
     // Build provisional agent context before tool policy finalizes the toolset.
@@ -3061,6 +3072,13 @@ export class TurnRequestBuilder {
         effectiveToolPolicy,
         prePolicyCommonXumTools
       ),
+      // agent_report registers for a resolved schema, or comes as a runtime extra (xum run;
+      // side chats get no extras). A legacy-invalid workflow schema registers none: a wrong guess
+      // costs only the post-policy rebuild.
+      structuredResultRequired:
+        (resolveTaskOutputSchema(metadata) !== undefined ||
+          (!isSideChat && this.dependencies.bindings.extraTools?.agent_report !== undefined)) &&
+        toolUsable("agent_report", true, effectiveToolPolicy),
     };
     const prePolicyStreamSystemContext = await buildStreamSystemContextForToolset(prePolicyToolset);
     recordStartupPhaseTiming("buildStreamSystemContextMs", buildStreamSystemContextStartedAt);
