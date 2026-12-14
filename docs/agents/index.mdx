@@ -122,7 +122,7 @@ A name outside the core tools grants nothing, because its Xum tools do more than
 
 The rules follow Claude Code:
 
-- With `tools`, the agent gets only the granted Xum tools (within its base, Exec or Explore), and no MCP tools. A task with a structured-output schema (a workflow step's) always keeps `agent_report`, because it submits that output through it.
+- With `tools`, the agent gets only the granted Xum tools (within its base, Exec or Explore), and no MCP tools. A task with a structured-output schema (a workflow step's, or the run's `xum run --output-schema`) always keeps `agent_report`, because it submits that output through it.
 - With `disallowedTools`, the agent gets every tool of its base except the removed ones. If both are set, a tool in both lists is removed.
 - The lists restrict this agent only. If it keeps `Agent` (the task tools), it can spawn sub-agents, which get their own tools, as in Claude Code. To restrict the whole tree, also deny `Agent`, or leave it out of `tools`.
 - If no `tools` entry grants a Xum tool, Xum skips the agent with a warning. Claude Code also refuses to launch such an agent.
