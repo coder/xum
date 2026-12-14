@@ -511,11 +511,13 @@ const explained = (base: NudgeHistory) =>
       WAITING_ON[entry.waitingOn].recorded
   );
 
-const CONSTRUCTED: readonly {
+interface Construction {
   name: string;
   enters: readonly NudgeState[];
   build: (base: NudgeHistory) => NudgeHistory;
-}[] = [
+}
+
+const CONSTRUCTED: readonly Construction[] = [
   {
     name: "a direct write leaves work open",
     enters: ["a direct write", "an open item without a reason"],
@@ -735,7 +737,7 @@ const CONSTRUCTED: readonly {
   })),
   // A write whose code_execution or bash call failed or was interrupted after it: the list was
   // still written. Each history's write is the stream's only successful one.
-  ...(["failed", "interrupted"] as const).flatMap((outcome) => [
+  ...(["failed", "interrupted"] as const).flatMap((outcome): Construction[] => [
     {
       name: UNSUCCESSFUL_CONTAINER.bridged[outcome],
       enters: [
