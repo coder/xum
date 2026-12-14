@@ -18,8 +18,6 @@ enum ExperimentSettings {
                    description: "Start fresh context windows instead of automatic summaries, with session_history for retrieval and a /memories/session/ checkpoint. Requires Agent Memory and session_history; continuous compaction takes precedence."),
         Definition(id: "continuous-compaction", name: "Continuous Compaction", showInSettings: false,
                    description: "Compact older context between turns while preserving recent messages verbatim"),
-        Definition(id: "programmatic-tool-calling", name: "Programmatic Tool Calling", showInSettings: true,
-                   description: "Replace the standard toolset with a sandboxed code_execution tool; bridged tools are called as xum.<tool>(...) from JS"),
         Definition(id: "configurable-bind-url", name: "Expose API server on LAN/VPN", showInSettings: true,
                    description: "Allow Xum to listen on a non-localhost address so other devices on your LAN/VPN can connect. Anyone on your network with the auth token can access your Xum API. HTTP only; use only on trusted networks (Tailscale recommended)."),
         Definition(id: "multi-project-workspaces", name: "Multi-project workspaces", showInSettings: true,
