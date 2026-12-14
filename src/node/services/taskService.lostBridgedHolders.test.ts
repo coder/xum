@@ -13,6 +13,7 @@ import type { HistoryService } from "@/node/services/historyService";
 import {
   createTaskServiceHarness,
   createTaskServiceTestRoot,
+  flushTerminalAttentionDrains,
   removeTaskServiceTestRoot,
 } from "@/node/services/taskService.shared.testHarness";
 import {
@@ -105,6 +106,12 @@ async function restartOver(
     reportsBetweenCalls?: string;
     /** Records this workspace's kept prompt at each send. */
     watchPromptOf?: string;
+    /**
+     * This workspace runs a turn until its first idle wait: an idle-only send to it is refused
+     * as busy, and any other is queued behind that turn. `onIdleWait` runs as that turn ends.
+     */
+    busyUntilIdle?: string;
+    onIdleWait?: (historyService: HistoryService) => Promise<void>;
   } = {}
 ) {
   const config = await createTestConfig(rootDir);
@@ -129,10 +136,15 @@ async function restartOver(
   );
   let refuse = options.refuseFirstSendTo;
   const promptsAtSends: Array<{ to: string; prompt: string | undefined }> = [];
+  let busy = options.busyUntilIdle;
   const sendMessage = mock(async (...args: SendArgs): Promise<Result<void, SendMessageError>> => {
     if (options.watchPromptOf != null) {
       const prompt = findWorkspaceInConfig(config, options.watchPromptOf)?.taskPrompt;
       promptsAtSends.push({ to: args[0], prompt });
+    }
+    if (args[0] === busy && args[3]?.requireIdle === true) {
+      // WorkspaceService's refusal of an idle-only send to a busy workspace.
+      return Err({ type: "unknown", raw: "Workspace is busy; idle-only send was skipped." });
     }
     if (args[0] === refuse) {
       refuse = undefined;
@@ -141,8 +153,18 @@ async function restartOver(
     await args[3]?.onAccepted?.();
     return Ok(undefined);
   });
-  const { workspaceService } = createWorkspaceServiceMocks({ sendMessage });
+  const idle = { wait: (): Promise<void> => Promise.resolve() };
+  const waitForIdleAndNoQueuedMessages = mock(async () => {
+    await idle.wait();
+    busy = undefined;
+  });
+  const { workspaceService } = createWorkspaceServiceMocks({
+    sendMessage,
+    waitForIdleAndNoQueuedMessages,
+  });
   const { historyService, taskService } = createTaskServiceHarness(config, { workspaceService });
+  const onIdleWait = options.onIdleWait;
+  if (onIdleWait != null) idle.wait = () => onIdleWait(historyService);
   for (const [index, call] of cut.entries()) {
     if (index === 1 && options.reportsBetweenCalls != null) {
       await Bun.sleep(5);
@@ -351,6 +373,37 @@ describe("the next start after a restart cut a bash-only child's holder", () => 
     const notices = sendsTo(PARENT);
     expect(notices).toHaveLength(1);
     expect(notices[0]?.[2]).toMatchObject({ toolPolicy: policy });
+  });
+
+  // Queued behind the user's turn, the notice would run after it with the restrictions read
+  // before it: a stricter message the user sent meanwhile must hold for the notice too.
+  test("a busy parent is told once its turn ends, with the restrictions that turn set", async () => {
+    const policy = [{ regex_match: "^bash$", action: "disable" as const }];
+    const { taskService, sendsTo, callOf } = await restartOver(
+      [child(CHILD, PARENT, { taskStatus: "interrupted" })],
+      [{ holder: PARENT, taskId: CHILD }],
+      {
+        busyUntilIdle: PARENT,
+        onIdleWait: async (history) => {
+          await history.appendToHistory(
+            PARENT,
+            createMuxMessage("manual-stricter", "user", "stop using bash", {
+              timestamp: 3_000,
+              toolPolicy: policy,
+            })
+          );
+        },
+      }
+    );
+
+    await taskService.recoverInterruptedTasks();
+    expect((await callOf(PARENT))?.result).toBeNull();
+
+    await flushTerminalAttentionDrains(taskService);
+    const delivered = sendsTo(PARENT).at(-1);
+    expect(delivered?.[1]).toContain(`--task_id ${CHILD} --wait`);
+    expect(delivered?.[2]).toMatchObject({ toolPolicy: policy });
+    expect((await callOf(PARENT))?.result?.ok).toBe(false);
   });
 
   // A woken parent re-attaches its child at once, and that send takes the child's kept prompt

@@ -454,6 +454,26 @@ interface LostHolderNotice {
   readonly children: readonly LostHolderChild[];
 }
 
+/** A parent wake's send flags that make it yield to the parent's own input. */
+function wakeIdleGates(params: { yieldToPreflightSends?: boolean; requireIdle?: boolean }): {
+  yieldToPreflightSends?: true;
+  requireIdle?: true;
+} {
+  return {
+    ...(params.yieldToPreflightSends === true ? { yieldToPreflightSends: true } : {}),
+    ...(params.requireIdle === true ? { requireIdle: true } : {}),
+  };
+}
+
+/** What became of a lost-holder notice: told, the workspace was busy, or it failed. */
+type LostHolderNoticeOutcome = "sent" | "busy" | "failed";
+
+/**
+ * How often a busy workspace's notice waits for idle and tries again before it is left to the
+ * next start: a manual turn can win each idle moment.
+ */
+const LOST_HOLDER_NOTICE_IDLE_ATTEMPTS = 5;
+
 /** A child's bridged calls (bash-only), keyed by bashCallKey. */
 type BridgedCallsByBashCall = ReturnType<typeof bridgeCallsByBashCall>;
 
@@ -7320,7 +7340,6 @@ export class TaskService implements AgentTaskIntegration {
    * not delivered leaves them open for the next start.
    */
   private async sendLostHolderNotices(notices: readonly LostHolderNotice[]): Promise<void> {
-    const sideLog = new BridgeCallLog({ sessionsDir: this.config.sessionsDir });
     const cut = new Set(notices.flatMap(({ children }) => children.map((child) => child.taskId)));
     // A cut workspace's notice waits in its kept prompt, and a woken ancestor's re-attach takes
     // that prompt as it is then: keep every such notice before the first wake.
@@ -7328,47 +7347,87 @@ export class TaskService implements AgentTaskIntegration {
       ...notices.filter(({ workspaceId }) => cut.has(workspaceId)),
       ...notices.filter(({ workspaceId }) => !cut.has(workspaceId)),
     ];
-    for (const { workspaceId, lost, children } of ordered) {
-      if (!(await this.tellLostHolders(workspaceId, children, cut.has(workspaceId)))) continue;
-      for (const { record } of lost) {
-        await sideLog.end(
-          { workspaceId, ...record },
-          { input: record.input, output: LOST_HOLDER_OUTPUT, ui_only: null, ok: false }
-        );
-      }
+    for (const notice of ordered) {
+      const told = await this.tellLostHolders(notice, cut.has(notice.workspaceId));
+      if (told === "sent") await this.endLostHolderCalls(notice);
+      else if (told === "busy") this.tellLostHoldersOnceIdle(notice);
+    }
+  }
+
+  /** Ends the calls a notice named, so no later start tells the workspace again. */
+  private async endLostHolderCalls({ workspaceId, lost }: LostHolderNotice): Promise<void> {
+    const sideLog = new BridgeCallLog({ sessionsDir: this.config.sessionsDir });
+    for (const { record } of lost) {
+      await sideLog.end(
+        { workspaceId, ...record },
+        { input: record.input, output: LOST_HOLDER_OUTPUT, ui_only: null, ok: false }
+      );
     }
   }
 
   /**
-   * Tells a workspace its children lost their holder; false when the notice was not delivered.
-   * A workspace that lost its own holder must not wake for it: its answer would reach no file. Its
-   * notice waits in its kept prompt (taskPrompt), which the re-attaching send prepends.
+   * Tells a workspace its children lost their holder. A workspace that lost its own holder must
+   * not wake for it: its answer would reach no file. Its notice waits in its kept prompt
+   * (taskPrompt), which the re-attaching send prepends.
    */
   private async tellLostHolders(
-    workspaceId: string,
-    children: readonly LostHolderChild[],
+    { workspaceId, children }: LostHolderNotice,
     itselfCut: boolean
-  ): Promise<boolean> {
-    if (children.length === 0) return true;
+  ): Promise<LostHolderNoticeOutcome> {
+    if (children.length === 0) return "sent";
     const notice = lostHoldersNotice(children);
-    if (itselfCut) {
-      await this.editWorkspaceEntry(
-        workspaceId,
-        (workspace) => {
-          const kept = coerceNonEmptyString(workspace.taskPrompt);
-          workspace.taskPrompt = kept != null ? `${kept}\n\n${notice}` : notice;
-          workspace.taskPromptSendId = undefined;
-        },
-        { allowMissing: true }
-      );
-      return true;
-    }
-    return await this.sendLostHolderNotice(workspaceId, notice);
+    if (!itselfCut) return await this.sendLostHolderNotice(workspaceId, notice);
+    await this.editWorkspaceEntry(
+      workspaceId,
+      (workspace) => {
+        const kept = coerceNonEmptyString(workspace.taskPrompt);
+        workspace.taskPrompt = kept != null ? `${kept}\n\n${notice}` : notice;
+        workspace.taskPromptSendId = undefined;
+      },
+      { allowMissing: true }
+    );
+    return "sent";
   }
 
-  private async sendLostHolderNotice(workspaceId: string, notice: string): Promise<boolean> {
+  /**
+   * A busy workspace gets its notice once it is idle with nothing queued, as a terminal wake
+   * does; each try reads the caller restrictions again. Tracked with the terminal-attention
+   * drains. Its calls stay open until the notice is delivered, so a stop first leaves the notice
+   * to the next start.
+   */
+  private tellLostHoldersOnceIdle(lostNotice: LostHolderNotice): void {
+    const { workspaceId } = lostNotice;
+    const notice = lostHoldersNotice(lostNotice.children);
+    const deliver = async (): Promise<void> => {
+      for (let attempt = 0; attempt < LOST_HOLDER_NOTICE_IDLE_ATTEMPTS; attempt++) {
+        await this.workspaceService.waitForIdleAndNoQueuedMessages(workspaceId);
+        const told = await this.sendLostHolderNotice(workspaceId, notice);
+        if (told === "sent") return await this.endLostHolderCalls(lostNotice);
+        if (told === "failed") return;
+      }
+    };
+    const promise = deliver()
+      .catch((error: unknown) => {
+        log.warn("[startup] could not tell a busy workspace its sub-agents lost their holder", {
+          workspaceId,
+          error: getErrorMessage(error),
+        });
+      })
+      .finally(() => this.terminalAttention.untrackDrain(promise));
+    this.terminalAttention.trackDrain(promise);
+  }
+
+  /**
+   * Sends the notice idle-only: a notice queued behind a manual turn would run after it with the
+   * restrictions read before it. "busy" when the workspace had a turn, a queued message or a
+   * send in preflight.
+   */
+  private async sendLostHolderNotice(
+    workspaceId: string,
+    notice: string
+  ): Promise<LostHolderNoticeOutcome> {
     const parentEntry = findWorkspaceEntry(this.config.loadConfigOrDefault(), workspaceId);
-    if (parentEntry == null) return true;
+    if (parentEntry == null) return "sent";
     // Security: the notice starts a fresh turn, which keeps the conversation's caller
     // restrictions as every terminal wake does. Unreadable history throws: no wake (fail
     // closed), so the calls stay open and the next start tries again.
@@ -7380,16 +7439,24 @@ export class TaskService implements AgentTaskIntegration {
           content: notice,
           jobTaskIds: [],
           sendRestrictions,
+          requireIdle: true,
+          // A refused notice must not fail the workspace's own delegated turn.
+          settleContinuationOnSendRefusal: false,
         })
       )
       .catch((error: unknown) => Err(getErrorMessage(error)));
-    if (!sent.success) {
-      log.warn("[startup] could not tell a workspace its sub-agents lost their holder", {
-        workspaceId,
-        error: sent.error,
-      });
+    if (sent.success) return "sent";
+    if (
+      sent.error.includes(WORKSPACE_BUSY_IDLE_ONLY_SEND_MESSAGE) ||
+      this.workspaceService.isBusyForMessage(workspaceId)
+    ) {
+      return "busy";
     }
-    return sent.success;
+    log.warn("[startup] could not tell a workspace its sub-agents lost their holder", {
+      workspaceId,
+      error: sent.error,
+    });
+    return "failed";
   }
 
   /**
@@ -17148,6 +17215,8 @@ export class TaskService implements AgentTaskIntegration {
     settleContinuationOnSendRefusal?: boolean;
     /** See SendMessageInternalOptions.yieldToPreflightSends. */
     yieldToPreflightSends?: boolean;
+    /** Refuse (busy) unless the parent is idle with nothing queued or in preflight. */
+    requireIdle?: boolean;
     /** Caller restrictions restored onto the wake's turn (see resolveTerminalWakeCallerSendRestrictions). */
     sendRestrictions?: {
       toolPolicy?: ToolPolicy;
@@ -17247,7 +17316,7 @@ export class TaskService implements AgentTaskIntegration {
         ...(params.promoteAheadOfHiddenTurnEnd === true
           ? { promoteAheadOfHiddenTurnEnd: true }
           : {}),
-        ...(params.yieldToPreflightSends === true ? { yieldToPreflightSends: true } : {}),
+        ...wakeIdleGates(params),
         ...(params.admissionStale != null ? { admissionStale: params.admissionStale } : {}),
         // Caller restrictions and admission probes cannot survive a deferral into a durable
         // compaction follow-up (#4721), so such wakes skip on-send compaction.
