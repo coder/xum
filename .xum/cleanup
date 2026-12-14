@@ -1,0 +1,75 @@
+#!/usr/bin/env bash
+# Conservative cleanup of disposable generated outputs in this worktree, for
+# kept worktrees whose storage is dominated by node_modules. Deletes only
+# allow-listed, untracked, symlink-free directories inside a linked worktree;
+# every other condition is a refusal. Never runs any git state-changing
+# operation (no clean/stash/reset/prune/branch) and never touches $XUM_SCRATCH_DIR.
+set -euo pipefail
+
+root="$(git rev-parse --show-toplevel 2>/dev/null)" || {
+	echo "xum-cleanup: not inside a git repository" >&2
+	exit 1
+}
+cd "$root"
+
+# Kept worktrees are linked checkouts (.git is a file pointing at the main
+# repo's worktree metadata). Refusing plain repositories keeps the main
+# checkout's environment out of scope.
+if [[ ! -f ".git" ]]; then
+	echo "xum-cleanup: refusing: $root is not a linked git worktree" >&2
+	exit 1
+fi
+
+if [[ -n "${XUM_SCRATCH_DIR:-}" && "$root" == "${XUM_SCRATCH_DIR}" ]]; then
+	echo "xum-cleanup: refusing: refusing to run inside \$XUM_SCRATCH_DIR" >&2
+	exit 1
+fi
+
+targets=("node_modules")
+if [[ -d "vscode" ]]; then
+	targets+=("vscode/node_modules")
+fi
+
+# Every path component from the repo root down to the target must be a real
+# directory, so the rm below can never follow a symlink out of the worktree.
+has_symlink_component() {
+	local target="$1" accumulated="" component
+	while IFS= read -r component; do
+		[[ -n "$component" ]] || continue
+		accumulated="${accumulated:+$accumulated/}$component"
+		if [[ -L "$accumulated" ]]; then
+			return 0
+		fi
+	done < <(printf '%s' "$target" | tr '/' '\n')
+	return 1
+}
+
+removed=0
+for target in "${targets[@]}"; do
+	if [[ ! -e "$target" ]]; then
+		continue
+	fi
+
+	if has_symlink_component "$target"; then
+		echo "xum-cleanup: skipping $target: path contains a symlink component" >&2
+		continue
+	fi
+
+	# Untracked only: ignored paths pass directly, anything else must have no
+	# tracked files anywhere under it (an ignored directory can still hold a
+	# force-added tracked file).
+	if ! git check-ignore -q -- "$target"; then
+		echo "xum-cleanup: skipping $target: not git-ignored and not on the allow-list's safe path" >&2
+		continue
+	fi
+	if [[ -n "$(git ls-files -- "$target" | head -n 1)" ]]; then
+		echo "xum-cleanup: skipping $target: contains tracked files" >&2
+		continue
+	fi
+
+	echo "xum-cleanup: removing $target"
+	rm -rf -- "$target"
+	removed=$((removed + 1))
+done
+
+echo "xum-cleanup: done (removed $removed target(s))"

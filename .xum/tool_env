@@ -179,6 +179,13 @@ elif [[ -d "${HOME}/.xum/bin" ]]; then
 	export PATH="${HOME}/.xum/bin:${PATH}"
 fi
 
+# Lazy dependency provisioning: a direct `bun` call in a tool shell goes through
+# the repo's shim, which installs via the node_modules/.installed sentinel on
+# first use. After the pinned-bun setup, so the shim resolves the pinned bun.
+if [[ -n "${XUM_PROJECT_PATH:-}" && -d "${XUM_PROJECT_PATH}/.xum/shims" ]]; then
+	export PATH="${XUM_PROJECT_PATH}/.xum/shims:${PATH}"
+fi
+
 run_and_report() {
 	local step_name="${1:-}"
 	if [[ -z "${step_name}" ]]; then
