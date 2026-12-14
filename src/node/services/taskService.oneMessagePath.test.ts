@@ -12,6 +12,7 @@ import {
   saveWorkspacesWithCheckouts as saveWorkspaces,
   testTaskSettings,
 } from "@/node/services/taskService.testHarness";
+import { AgentPeerMessageBroker } from "@/node/services/agentPeerMessageBroker";
 import { buildAgentTaskIndex, isMessagingIsolatedUsingIndex } from "@/node/services/agentTaskIndex";
 import {
   collectFullHistory,
@@ -30,6 +31,23 @@ type SendCall = [
   { queueDispatchMode?: string; muxMetadata?: Record<string, unknown> },
   { preTurnMessages?: MuxMessage[]; honorRecipientHold?: boolean } | undefined,
 ];
+
+/**
+ * The trigger the broker writes for `sender`'s message with this payload ID, as the recipient's
+ * creator or not. Comparing with it checks which sentence TaskService asked for, not its words
+ * (the envelope oracle's L5 judges those).
+ */
+function brokerTrigger(sender: string, payloadId: string, senderIsCreator: boolean): string {
+  const prepared = new AgentPeerMessageBroker({
+    countQueuedAgentPeerMessages: () => 0,
+  }).preparePeerMessage({
+    senderWorkspaceId: sender,
+    relation: "peer",
+    senderIsCreator,
+    message: "x",
+  });
+  return prepared.trigger.replaceAll(prepared.payloadMessageId, payloadId);
+}
 
 const acceptingSendMessage = () =>
   mock(
@@ -175,29 +193,24 @@ describe("TaskService one message path", () => {
     expect(sendMessage).toHaveBeenCalledTimes(sends.length);
   });
 
-  test("the trigger names the sender as the recipient's creator exactly when it is", async () => {
+  test("the trigger is the creator's sentence exactly when the sender created the recipient", async () => {
     const config = await seedTree("running", {}, true);
     const sendMessage = acceptingSendMessage();
     const { workspaceService } = createWorkspaceServiceMocks({ sendMessage });
     const { taskService } = createTaskServiceHarness(config, { workspaceService });
 
-    const triggers: Record<string, string> = {};
-    for (const [sender, target] of [
-      ["creator-ws", "child-ws"],
-      ["creator-ws", "grandchild-ws"],
-      ["child-ws", "creator-ws"],
-    ]) {
+    for (const [sender, target, creator] of [
+      ["creator-ws", "child-ws", true],
+      ["creator-ws", "grandchild-ws", false],
+      ["child-ws", "creator-ws", false],
+    ] as const) {
       expect((await taskService.sendAgentTreeMessage(sender, target, "Status?")).success).toBe(
         true
       );
-      // Without the sender's id, which the trigger names too.
-      const trigger = (sendMessage.mock.calls.at(-1) as unknown as SendCall)[1];
-      triggers[`${sender}->${target}`] = trigger.replaceAll(sender, "");
+      const [, trigger, , internal] = sendMessage.mock.calls.at(-1) as unknown as SendCall;
+      const payloadId = internal?.preTurnMessages?.[0]?.id ?? "";
+      expect(trigger).toBe(brokerTrigger(sender, payloadId, creator));
     }
-
-    expect(triggers["creator-ws->child-ws"]).toContain("creator");
-    expect(triggers["creator-ws->grandchild-ws"]).not.toContain("creator");
-    expect(triggers["child-ws->creator-ws"]).not.toContain("creator");
   });
 
   test("a creator's message reawakens its reported sub-agent with the same agent message", async () => {
@@ -231,6 +244,18 @@ describe("TaskService one message path", () => {
     const prompts = sendMessage.mock.calls.map((call) => (call as unknown as SendCall)[1]);
     expect(prompts.length).toBeGreaterThan(0);
     for (const prompt of prompts) expect(prompt).not.toContain("Also cover the lexer.");
+    // The reawakening turn's trigger carries the attribution on its correlation, as a live
+    // send's does, so the transcript folds it into the payload card it names.
+    const payloadRowId = history.find((row) => getAuthenticAgentPeerPayload(row) != null)?.id;
+    const [, , options] = sendMessage.mock.calls.at(-1) as unknown as SendCall;
+    expect(options?.muxMetadata).toMatchObject({
+      type: "workspace-turn-task",
+      agentPeerMessageTrigger: {
+        fromWorkspaceId: "creator-ws",
+        relationship: "ancestor",
+        payloadMessageId: payloadRowId,
+      },
+    });
   });
 
   test("a restart replays a creator's pending message as the same agent message", async () => {
@@ -254,8 +279,8 @@ describe("TaskService one message path", () => {
     const [targetId, text, options, internal] = sendMessage.mock.calls[0] as unknown as SendCall;
     expect(targetId).toBe("child-ws");
     expect(text).not.toContain("Check the fixtures first.");
-    expect(text.replaceAll("creator-ws", "")).toContain("creator");
     const payloadRow = internal?.preTurnMessages?.[0];
+    expect(text).toBe(brokerTrigger("creator-ws", payloadRow?.id ?? "", true));
     expect(getAuthenticAgentPeerPayload(payloadRow!)?.envelope).toEqual({
       from: "creator-ws",
       fromTitle: "Planner",
