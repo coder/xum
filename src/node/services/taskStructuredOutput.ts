@@ -123,9 +123,7 @@ export function buildTaskCompletionRecoveryMessage(
     case "startup":
       return `This task is awaiting its ${completionLabel}. ${noExtraWorkInstruction} ${completionInstruction}`;
     case "error": {
-      const errorType = options.error?.errorType
-        ? ` (last error: ${options.error.errorType})`
-        : "";
+      const errorType = options.error?.errorType ? ` (last error: ${options.error.errorType})` : "";
       // Only the schema validator's own diagnostic is echoed to the model, bounded to one
       // line; arbitrary provider error text never enters the prompt.
       const diagnostic =

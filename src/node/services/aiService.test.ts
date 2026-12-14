@@ -2452,7 +2452,9 @@ describe("AIService.streamMessage compaction boundary slicing", () => {
     required: ["answer"],
     additionalProperties: false,
   };
-  const outputSchemaOverrides = (schema: "none" | "workflow" | "task"): Partial<WorkspaceMetadata> =>
+  const outputSchemaOverrides = (
+    schema: "none" | "workflow" | "task"
+  ): Partial<WorkspaceMetadata> =>
     schema === "workflow"
       ? { workflowTask: { runId: "run-1", stepId: "step-1", outputSchema: ANSWER_SCHEMA } }
       : schema === "task"

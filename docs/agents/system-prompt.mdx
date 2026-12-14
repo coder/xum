@@ -327,6 +327,18 @@ function buildCreatorSection(
 }
 
 /**
+ * The structured result the task owes: only for a turn that can call agent_report, which exists
+ * only where one was asked for. Next to <creator>, after <environment>, for the same reason.
+ */
+function buildStructuredResultSection(
+  options: BuildSystemMessageFromSourcesOptions | undefined
+): string {
+  if (options?.structuredResultRequired !== true) return "";
+  const agentReport = promptToolName(options.toolMode ?? "flat", "agent_report");
+  return `\n<structured-result>\nYour creator asked for a structured result: call ${agentReport} with it, as its input schema requires, before your final message.\n</structured-result>\n`;
+}
+
+/**
  * Build MCP servers context XML block.
  * Only included when at least one MCP server is configured.
  * Note: We only expose server names, not commands, to avoid leaking secrets.

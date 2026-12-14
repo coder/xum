@@ -122,7 +122,7 @@ A name outside the core tools grants nothing, because its Xum tools do more than
 
 The rules follow Claude Code:
 
-- With `tools`, the agent gets only the granted Xum tools (within its base, Exec or Explore), and no MCP tools. A task with a structured-output schema (a workflow step's) always keeps `agent_report`, because it submits that output through it.
+- With `tools`, the agent gets only the granted Xum tools (within its base, Exec or Explore), and no MCP tools. A task with a structured-output schema (a workflow step's, or one its creator passed as the `task` tool's `output_schema`) always keeps `agent_report`, because it submits that output through it.
 - With `disallowedTools`, the agent gets every tool of its base except the removed ones. If both are set, a tool in both lists is removed.
 - The lists restrict this agent only. If it keeps `Agent` (the task tools), it can spawn sub-agents, which get their own tools, as in Claude Code. To restrict the whole tree, also deny `Agent`, or leave it out of `tools`.
 - If no `tools` entry grants a Xum tool, Xum skips the agent with a warning. Claude Code also refuses to launch such an agent.
@@ -334,7 +334,7 @@ task({
 });
 ```
 
-For the normal `task` tool, the agent must have `subagent.runnable: true`. Workflow-owned agent steps may also use agents with `subagent.workflow_runnable: true`, such as the built-in Plan agent. Subagents see the body **plus** `subagent.append_prompt`. Non-plan subagents complete with their final assistant message and send interim updates to their creator with `task_send_message`; plan-like chains still complete via `propose_plan`.
+For the normal `task` tool, the agent must have `subagent.runnable: true`. Workflow-owned agent steps may also use agents with `subagent.workflow_runnable: true`, such as the built-in Plan agent. Subagents see the body **plus** `subagent.append_prompt`. Non-plan subagents complete with their final assistant message and send interim updates to their creator with `task_send_message`; plan-like chains still complete via `propose_plan`. A creator that needs a structured result passes a JSON object schema as the `task` tool's `output_schema`: the sub-agent then gets `agent_report`, whose input schema it is, and must call it before its final message. Its report carries the validated object as `structuredOutput`. A final message without a valid one is refused, and Xum asks the sub-agent again with the validator's finding. Without `output_schema`, a sub-agent has no `agent_report`.
 
 ### Run-context AI defaults
 
