@@ -635,29 +635,65 @@ function announceCreatedTasks(
 }
 
 /**
- * Records a bridged call's children as each create succeeds, so the side log and its live event
- * name each child as soon as it exists. The writes run one at a time, each naming the children
- * made by then in launch order. Each returned create settles once its child is queued for the
- * record.
+ * Records a bridged call's children, so the side log and its live event name each child as soon
+ * as its row exists (TaskCreateArgs.onPersisted), and at the latest once its create succeeds. A
+ * stop or crash before its create returns then still finds the child the call held. The writes
+ * run one at a time, each naming the children made by then in launch order.
  */
-function recordEachCreate(
-  bridged: BridgedCall,
-  creates: ReadonlyArray<Promise<Result<TaskCreateResult, string>>>
-) {
-  const taskIds: Array<string | undefined> = creates.map(() => undefined);
-  let written = Promise.resolve();
-  const recorded = creates.map(async (create, index) => {
-    const created = await create;
-    if (created.success) {
-      taskIds[index] = created.data.taskId;
-      const made = taskIds.filter((taskId) => taskId !== undefined);
-      written = written.then(() => bridged.started({ kind: "tasks", taskIds: made }));
-      // Read once every create settled; until then a failed write must not go unobserved.
-      written.catch(() => undefined);
-    }
-    return created;
-  });
-  return { recorded, written: () => written };
+class BridgedChildRecord {
+  private readonly taskIds: Array<string | undefined>;
+  private writes = Promise.resolve();
+
+  constructor(
+    readonly bridged: BridgedCall,
+    launches: number
+  ) {
+    this.taskIds = Array.from({ length: launches }, () => undefined);
+  }
+
+  /** The record of a bridged call's creates; none for a call outside the bridge. */
+  static of(bridged: BridgedCall | undefined, launches: number): BridgedChildRecord | undefined {
+    return bridged != null ? new BridgedChildRecord(bridged, launches) : undefined;
+  }
+
+  /** The create field that records the child at `index` once its row exists. */
+  static persistedField(
+    record: BridgedChildRecord | undefined,
+    index: number
+  ): { onPersisted?: (taskId: string) => Promise<void> } {
+    if (record == null) return {};
+    return {
+      onPersisted: (taskId) => {
+        record.add(index, taskId);
+        return record.writes;
+      },
+    };
+  }
+
+  /** Each create, settled once its child is queued for the record. */
+  recordEach(
+    creates: ReadonlyArray<Promise<Result<TaskCreateResult, string>>>
+  ): Array<Promise<Result<TaskCreateResult, string>>> {
+    return creates.map(async (create, index) => {
+      const created = await create;
+      if (created.success) this.add(index, created.data.taskId);
+      return created;
+    });
+  }
+
+  /** Every write queued so far; rejects when one failed. */
+  written(): Promise<void> {
+    return this.writes;
+  }
+
+  private add(index: number, taskId: string): void {
+    if (this.taskIds[index] === taskId) return;
+    this.taskIds[index] = taskId;
+    const made = this.taskIds.filter((id) => id !== undefined);
+    this.writes = this.writes.then(() => this.bridged.started({ kind: "tasks", taskIds: made }));
+    // Read once every create settled; until then a failed write must not go unobserved.
+    this.writes.catch(() => undefined);
+  }
 }
 
 /** A child's report as a bridged call prints it, waited for with no backgrounding. */
@@ -696,7 +732,8 @@ async function waitForChildReport(
  * lands meanwhile is consumed here rather than waking the parent.
  */
 async function waitForBridgedAgentReports(params: {
-  bridged: BridgedCall;
+  /** The bridged call, and its record of the children of `creates` (BridgedChildRecord.persistedField). */
+  record: BridgedChildRecord;
   config: ToolConfiguration;
   taskService: ReturnType<typeof requireTaskService>;
   workspaceId: string;
@@ -706,18 +743,17 @@ async function waitForBridgedAgentReports(params: {
   abortSignal: AbortSignal | undefined;
 }): Promise<unknown> {
   const { taskService, workspaceId } = params;
-  const { recorded, written } = recordEachCreate(params.bridged, params.creates);
+  const recorded = params.record.recordEach(params.creates);
   const reports = Promise.all(
     recorded.map(async (create) => {
       const created = await create;
-      return created.success
-        ? await waitForChildReport(
-            taskService,
-            workspaceId,
-            spawnedTaskOf(created.data),
-            params.agentId
-          )
-        : undefined;
+      if (!created.success) return undefined;
+      const task = spawnedTaskOf(created.data);
+      const report = await waitForChildReport(taskService, workspaceId, task, params.agentId);
+      // The call prints this report with the others: a message to the child now gets an answer
+      // no call prints, so the child is no longer held.
+      params.record.bridged.answered(task.taskId);
+      return report;
     })
   );
   // A failed create or a stop rejects it before the reports are read.
@@ -732,10 +768,10 @@ async function waitForBridgedAgentReports(params: {
     workspaceId,
     params.toolCallId,
     createdTasks,
-    params.bridged.bashCall
+    params.record.bridged.bashCall
   );
   const taskIds = createdTasks.map((task) => task.taskId);
-  await written();
+  await params.record.written();
   if (failures.length > 0) {
     await stopBridgedTasks(taskService, workspaceId, taskIds);
     throw failures[0];
@@ -1047,7 +1083,8 @@ export const createTaskTool: ToolFactory = (config: ToolConfiguration) => {
       // and queue order behind it) is launch order. Each create holds its locks only until its
       // child's first turn is admitted, so the children's first sends overlap. The async mapper
       // turns a synchronous throw into a rejection, so no started create is left unobserved.
-      const creates = taskGroupLaunches.map(async (launch) =>
+      const record = BridgedChildRecord.of(bridged, taskGroupLaunches.length);
+      const creates = taskGroupLaunches.map(async (launch, index) =>
         taskService.create({
           parentWorkspaceId: workspaceId,
           kind: "agent",
@@ -1067,6 +1104,7 @@ export const createTaskTool: ToolFactory = (config: ToolConfiguration) => {
           ...bashOnlySpawnField(config),
           attentionPolicy,
           abortSignal,
+          ...BridgedChildRecord.persistedField(record, index),
           bestOf:
             taskGroupId != null
               ? {
@@ -1078,9 +1116,9 @@ export const createTaskTool: ToolFactory = (config: ToolConfiguration) => {
         })
       );
 
-      if (bridged != null) {
+      if (record != null) {
         return await waitForBridgedAgentReports({
-          bridged,
+          record,
           config,
           taskService,
           workspaceId,

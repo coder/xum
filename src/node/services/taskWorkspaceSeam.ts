@@ -145,6 +145,13 @@ export interface TaskCreateArgs {
    * before it counts, forks or writes a row. A create past the gate finishes as before.
    */
   abortSignal?: AbortSignal;
+  /**
+   * Runs once the task's row is durable, before its first turn can run, and is awaited (a
+   * rejection is logged). A bridged call records the child it holds here (bash-only,
+   * lostHolders.ts): the first send's preparation takes seconds after the row is written, and a
+   * stop or crash in them must find the child in the call's side log.
+   */
+  onPersisted?: (taskId: string) => Promise<void>;
 }
 
 export function formatSubagentReportUserMessage(params: {
@@ -647,6 +654,12 @@ export interface TurnAdmissionHost {
    * know which owner must settle before its latch may drop.
    */
   getActiveTurnGeneration(workspaceId: string): symbol | undefined;
+  /**
+   * The workspace's context-mutation epoch: it advances on every reset, clear, destructive
+   * replace or rollover, so text built from history before an advance names a context the
+   * conversation no longer has.
+   */
+  getContextMutationEpoch(workspaceId: string): number;
   /**
    * Fires when an admitted turn generation ends for good (finished, preempted, or failed before
    * any stream), emitted by the owning session's coordinator transition — the authoritative
