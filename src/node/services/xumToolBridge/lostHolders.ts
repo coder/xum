@@ -43,10 +43,11 @@ const STDOUT_DUP = /(?:^|[^0-9>&])1?>&/;
 const DIRECTORY_CHANGE = /(?:^|[\s;&|(])(?:cd|pushd)(?:\s|$)/;
 const ABSOLUTE_PATH = /^["']?[/~]/;
 /**
- * Shell expansion in a file name: the script may have set the variable or changed what a glob or
- * substitution yields, so a new bash call can write elsewhere.
+ * A file name a new shell reads as the same literal text: plain characters, or one quoted span
+ * with no expansion or escape in it. Anything else (a variable the script set, a glob, a
+ * backslash escape) can name another file there, or be cut short by this parse.
  */
-const SHELL_EXPANSION = /[$`*?[{]/;
+const LITERAL_TARGET = /^(?:[\w./~+@%:,=-]+|'[^']*'|"[^"$`\\]*")$/;
 /** Where a shell command ends: a pipe (its stdout goes on), `;`, `&&`, `||`, or a lone `&`. */
 const COMMAND_END = /[|;]|&&|(?<![>&])&(?![>&])/;
 
@@ -80,15 +81,16 @@ function stdoutTargetAt(script: string, masked: string, at: number, end: number)
  * relative file names another file.
  */
 function sameFileInNewShell(target: string, scriptBefore: string): boolean {
-  if (SHELL_EXPANSION.test(target)) return false;
+  if (!LITERAL_TARGET.test(target)) return false;
   return ABSOLUTE_PATH.test(target) || !DIRECTORY_CHANGE.test(scriptBefore);
 }
 
 /**
  * The `xum tool <toolName>` command line of a bash script and the literal file its stdout went
  * to. Target null when the command redirects no stdout; when the script runs the tool more than
- * once (the call's own line is unknown) or when its file depends on the rest of the script
- * (shell expansion, a `cd`), the line is the whole script, so the reader can work the file out.
+ * once (the call's own line is unknown) or when its file is not literal text a new shell reads the
+ * same (expansion, an escape, a `cd` before it), the line is the whole script, so the reader can
+ * work the file out.
  */
 export function holderCommandOf(
   script: string,

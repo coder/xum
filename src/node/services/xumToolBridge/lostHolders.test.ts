@@ -10,6 +10,10 @@ describe("holderCommandOf", () => {
     // The script may set the variable or change what a glob yields: a new bash call can't tell.
     ['OUT=results/child.md; xum tool task --prompt hi > "$OUT" 2>&1', "task", null],
     ["xum tool task --prompt hi > out-*.md", "task", null],
+    // An escape is the shell's to read: this parse would cut the name at the escaped space.
+    ["xum tool task --prompt hi > out\\ file.md 2>&1", "task", null],
+    // Quoted, a glob is literal text.
+    ['xum tool task --prompt hi > "out-*.md"', "task", '"out-*.md"'],
     // A relative file after a `cd` is another file for the next bash call; an absolute one is not.
     ["cd results && xum tool task --prompt hi > child.md 2>&1", "task", null],
     ["cd results && xum tool task --prompt hi > /tmp/child.md 2>&1", "task", "/tmp/child.md"],
