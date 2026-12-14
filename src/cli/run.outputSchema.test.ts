@@ -26,21 +26,14 @@ const SCHEMA = {
 };
 const RESULT = { answer: "forty-two" };
 const FINAL_TEXT = "Final words from the fixture.";
-// A sub-agent the run's agent spawns with its own output_schema ("delegate").
+// A sub-agent the run's agent spawns ("delegate"): it reports in prose.
 const CHILD_BRIEF = "Child brief from the fixture.";
-const CHILD_SCHEMA = {
-  type: "object",
-  properties: { firstLine: { type: "string" } },
-  required: ["firstLine"],
-  additionalProperties: false,
-};
-const CHILD_RESULT = { firstLine: "# demo" };
+const CHILD_REPORT = "Child report: the first line is # demo.";
 
 /**
  * "report": the first turn submits the result. "late": only the follow-up turn the run sends
  * after a turn without one does. "silent": no turn ever submits it. "delegate": the first turn
- * spawns a sub-agent with CHILD_SCHEMA, which submits CHILD_RESULT; then the run's agent
- * submits RESULT.
+ * spawns a sub-agent, which reports CHILD_REPORT; then the run's agent submits RESULT.
  */
 type Script = "report" | "late" | "silent" | "delegate";
 
@@ -57,6 +50,7 @@ interface ChatRequest {
 interface AgentRequest {
   toolNames: string[];
   agentReportParameters: unknown;
+  taskParameters: unknown;
   system: string;
   lastUserText: string;
   /** The newest tool result the request carries, as JSON. */
@@ -153,6 +147,8 @@ async function runXum(script: Script, flags: (dir: string) => string[]): Promise
           toolNames,
           agentReportParameters: tools.find((tool) => tool.function?.name === "agent_report")
             ?.function?.parameters,
+          taskParameters: tools.find((tool) => tool.function?.name === "task")?.function
+            ?.parameters,
           system: JSON.stringify(messages.filter((message) => message.role === "system")),
           lastUserText: JSON.stringify(lastUser?.content ?? ""),
           lastToolText: JSON.stringify(
@@ -163,8 +159,7 @@ async function runXum(script: Script, flags: (dir: string) => string[]): Promise
           // Only a sub-agent's prompt names its creator.
           if (agentRequest.system.includes("<creator>")) {
             childRequests.push(agentRequest);
-            if (messages.at(-1)?.role === "tool") writeText(response, FINAL_TEXT);
-            else writeToolCall(response, "agent_report", CHILD_RESULT);
+            writeText(response, CHILD_REPORT);
             return;
           }
           agentRequests.push(agentRequest);
@@ -173,7 +168,6 @@ async function runXum(script: Script, flags: (dir: string) => string[]): Promise
               agentId: "explore",
               title: "Child",
               prompt: CHILD_BRIEF,
-              output_schema: CHILD_SCHEMA,
             });
           } else if (agentRequests.length === 2) {
             writeToolCall(response, "agent_report", RESULT);
@@ -323,15 +317,16 @@ describe("xum run --output-schema", () => {
     60_000
   );
 
-  test("a sub-agent of the run gets its own output_schema, not the run's", async () => {
+  // Only the user asks for a result: the task tool takes no output_schema (Decision by Thomas
+  // Kosiewski (GitHub ThomasK33), 2026-12-14, Option C), and the run's schema stays on the run.
+  test("a sub-agent of the run owes no result, and task offers no output_schema", async () => {
     const result = await runXum("delegate", () => ["--json", ...schemaFlag()]);
+    expect(result.agentRequests[0]?.taskParameters).toHaveProperty("properties.prompt");
+    expect(result.agentRequests[0]?.taskParameters).not.toHaveProperty("properties.output_schema");
     const [child] = result.childRequests;
-    expect(child?.agentReportParameters).toMatchObject({
-      properties: { firstLine: { type: "string" } },
-      required: ["firstLine"],
-    });
-    // The run's agent receives the child's validated result, then submits its own.
-    expect(result.agentRequests[1]?.lastToolText).toContain("firstLine");
+    expect(child?.toolNames).not.toContain("agent_report");
+    // The run's agent receives the child's prose report, then submits its own result.
+    expect(result.agentRequests[1]?.lastToolText).toContain(CHILD_REPORT);
     expect(runComplete(result)).toMatchObject({ result: RESULT });
     expect(result.exitCode).toBe(0);
   }, 120_000);

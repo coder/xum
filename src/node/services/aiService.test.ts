@@ -2443,9 +2443,11 @@ describe("AIService.streamMessage compaction boundary slicing", () => {
     }
   });
 
-  // agent_report submits a task's structured output, so only a task with an output schema gets
-  // it: a workflow step's, or one its creator passed as the task tool's output_schema. A plain
-  // sub-agent reports with its final message and messages its creator for anything earlier.
+  // agent_report submits a structured result, so only a workspace that owes one gets it: a workflow
+  // step (its spec's schema) or the root chat of `xum run --output-schema` (the run's, on its own
+  // row). A plain sub-agent reports with its final message and messages its creator for anything
+  // earlier. A sub-agent row that carries the run's field (an earlier build's task output_schema
+  // wrote it there) owes nothing: no model-written schema ever reaches the host's validator.
   const ANSWER_SCHEMA = {
     type: "object",
     properties: { answer: { type: "string" } },
@@ -2461,11 +2463,27 @@ describe("AIService.streamMessage compaction boundary slicing", () => {
         ? { taskOutputSchema: ANSWER_SCHEMA }
         : {};
   it.each([
-    { kind: "root chat", parent: false, schema: "none" as const },
-    { kind: "sub-agent", parent: true, schema: "none" as const },
-    { kind: "workflow step with an output schema", parent: true, schema: "workflow" as const },
-    { kind: "sub-agent spawned with output_schema", parent: true, schema: "task" as const },
-  ])("registers agent_report only for a task with an output schema ($kind)", async (row) => {
+    { kind: "root chat", parent: false, schema: "none" as const, owes: false },
+    { kind: "sub-agent", parent: true, schema: "none" as const, owes: false },
+    {
+      kind: "workflow step with an output schema",
+      parent: true,
+      schema: "workflow" as const,
+      owes: true,
+    },
+    {
+      kind: "xum run root with --output-schema",
+      parent: false,
+      schema: "task" as const,
+      owes: true,
+    },
+    {
+      kind: "sub-agent row with a task output schema",
+      parent: true,
+      schema: "task" as const,
+      owes: false,
+    },
+  ])("registers agent_report only where a result is owed ($kind)", async (row) => {
     using xumHome = new DisposableTempDir("ai-service-agent-report-gate");
     const projectPath = path.join(xumHome.path, "project");
     await fs.mkdir(projectPath, { recursive: true });
@@ -2480,29 +2498,49 @@ describe("AIService.streamMessage compaction boundary slicing", () => {
     const callArgs = harness.getToolsForModelSpy.mock.calls.at(-1);
     if (!callArgs) throw new Error("Expected getToolsForModel to be called");
     const tools = await realGetToolsForModel(...callArgs);
-    expect(tools.agent_report !== undefined).toBe(row.schema !== "none");
-    if (row.schema !== "none") {
+    expect(tools.agent_report !== undefined).toBe(row.owes);
+    if (row.owes) {
       expect(asSchema(tools.agent_report.inputSchema).jsonSchema).toMatchObject({
         properties: { answer: { type: "string" } },
       });
     }
   });
 
-  // A task whose creator asked for a structured result is told so in its system prompt, with the
-  // call that submits it (flat: the tool name; bash-only: the `xum tool` command). A task without
-  // a schema has no agent_report, so its prompt does not mention one.
+  // A workspace that owes a structured result is told so in its system prompt, with the call that
+  // submits it (flat: the tool name; bash-only: the `xum tool` command). One that owes none has
+  // no agent_report, so its prompt does not mention one.
   it.each([
-    { kind: "flat sub-agent with output_schema", schema: "task" as const, bashOnly: false },
-    { kind: "bash-only sub-agent with output_schema", schema: "task" as const, bashOnly: true },
-    { kind: "workflow step with an output schema", schema: "workflow" as const, bashOnly: false },
-    { kind: "sub-agent without a schema", schema: "none" as const, bashOnly: false },
-    { kind: "bash-only sub-agent without a schema", schema: "none" as const, bashOnly: true },
-  ])("tells a task with an output schema to submit it with agent_report ($kind)", async (row) => {
+    {
+      kind: "flat xum run root with --output-schema",
+      parent: false,
+      schema: "task" as const,
+      bashOnly: false,
+    },
+    {
+      kind: "bash-only xum run root with --output-schema",
+      parent: false,
+      schema: "task" as const,
+      bashOnly: true,
+    },
+    {
+      kind: "workflow step with an output schema",
+      parent: true,
+      schema: "workflow" as const,
+      bashOnly: false,
+    },
+    { kind: "sub-agent without a schema", parent: true, schema: "none" as const, bashOnly: false },
+    {
+      kind: "bash-only sub-agent without a schema",
+      parent: true,
+      schema: "none" as const,
+      bashOnly: true,
+    },
+  ])("tells a workspace that owes a result to submit it with agent_report ($kind)", async (row) => {
     using xumHome = new DisposableTempDir("ai-service-structured-result-line");
     const projectPath = path.join(xumHome.path, "project");
     await fs.mkdir(projectPath, { recursive: true });
     const metadata = createLocalWorkspaceMetadata("structured-result-child", projectPath, {
-      parentWorkspaceId: "creator-ws",
+      ...(row.parent ? { parentWorkspaceId: "creator-ws" } : {}),
       ...outputSchemaOverrides(row.schema),
     });
     const harness = createHarness(xumHome.path, metadata, {
