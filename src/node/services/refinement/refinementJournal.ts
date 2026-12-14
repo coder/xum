@@ -36,7 +36,6 @@ import {
 } from "@/node/utils/journal/durableEventJournal";
 import {
   canDeleteEvictedBlob,
-  makeSnapshotLatestResolver,
   publishQuotaRetention,
   walkBlobQuota,
   type BlobQuotaEntry,
@@ -226,15 +225,8 @@ export async function reclaimExcessRefinementInverseBlobs(
     // Publish BEFORE deleting so joint retention decisions (ours and other
     // quotas') always see this pass's eviction verdicts.
     publishQuotaRetention(journal, "refinement", new Set(retained.map((entry) => entry.ref)));
-    const resolveLatestSnapshot = makeSnapshotLatestResolver(journal);
     for (const ref of evictable) {
-      const deletable = await canDeleteEvictedBlob({
-        journal,
-        ref,
-        mentions: index.get(ref),
-        resolveLatestSnapshot,
-      });
-      if (!deletable) continue;
+      if (!canDeleteEvictedBlob({ journal, ref, mentions: index.get(ref) })) continue;
       await journal.deleteBlobUnderLock(ref);
     }
   }, writeOptions);

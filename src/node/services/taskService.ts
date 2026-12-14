@@ -133,7 +133,6 @@ import {
   secretsForWorkspace,
 } from "@/node/utils/projectTrust";
 import { eventSpine } from "@/node/services/events/eventSpine";
-import { sandboxHostService } from "@/node/services/sandbox/sandboxHostService";
 import {
   discoverAgentDefinitions,
   getSkipScopesAboveForKnownScope,
@@ -207,11 +206,14 @@ import {
 import { defaultModel, normalizeSelectedModel } from "@/common/utils/ai/models";
 import { EXPERIMENT_IDS } from "@/common/constants/experiments";
 import {
+  BASH_ONLY_REPORT_HOLD_MAX_WAIT_MS,
   BASH_ONLY_REPORT_HOLD_MS,
   BASH_ONLY_REPORT_HOLD_NUDGES,
+  BASH_ONLY_REPORT_HOLD_SAMPLE_MS,
   BASH_ONLY_REPORT_HOLD_TASK_MAX_MS,
   TOOL_TEXT_PAGE_MAX_CHARS,
 } from "@/common/constants/toolLimits";
+import { NO_JOB_ACTIVITY, showsWork, type JobActivity } from "@/node/utils/processGroupActivity";
 import { SCRATCH_PROJECT_CONFIG_KEY, SCRATCH_PROJECT_NAME } from "@/common/constants/scratch";
 import { DEFAULT_RUNTIME_CONFIG } from "@/common/constants/workspace";
 import {
@@ -3851,6 +3853,12 @@ type OwnProcessHold = OwnProcessHoldRenewal & {
   /** When this stretch of the hold began; its end adds it to the task's held time. */
   readonly startedAtMs: number;
   /**
+   * Whether this stretch counts toward BASH_ONLY_REPORT_HOLD_TASK_MAX_MS: not while the child's
+   * sub-agents or workspace turns are active (TaskService.awaitsOtherWork), whose own holds and
+   * caps bound them.
+   */
+  readonly countsTime: boolean;
+  /**
    * A message reached the held delegated turn after `held` was written (noteMessageInHeldTurn):
    * the turn's next reply answers it, so that reply is held in its place (renewedHold).
    */
@@ -3865,6 +3873,8 @@ type OwnProcessHold = OwnProcessHoldRenewal & {
         /** When its cap comes: a turn outside the held turn that ran then takes the step at its end. */
         readonly capAtMs: number;
         readonly cancelTimer: () => void;
+        /** What the jobs showed as this check's interval began; the cap compares them (jobWorked). */
+        readonly sample: Promise<HoldSample>;
       }
     | {
         readonly phase: "resuming";
@@ -3953,21 +3963,33 @@ function describeRunningProcesses(
 }
 
 /**
- * Why a nudge is the hold's last, the next cap releasing the report: the hold's count of nudges,
- * or the task's held time in all (`heldMs` now), which that cap will have reached.
+ * The task's held time in all (`heldMs` now), and whether the current stretch adds to it
+ * (OwnProcessHold.countsTime).
  */
-function lastNudgeReason(nudge: number, heldMs: number): "count" | "time" | null {
+interface HeldTime {
+  readonly heldMs: number;
+  readonly counting: boolean;
+}
+
+/**
+ * Why a nudge is the hold's last, the next cap releasing the report: the hold's count of nudges,
+ * or the task's held time in all, which that cap will have reached.
+ */
+function lastNudgeReason(nudge: number, time: HeldTime): "count" | "time" | null {
   if (nudge >= BASH_ONLY_REPORT_HOLD_NUDGES) return "count";
-  return heldMs + BASH_ONLY_REPORT_HOLD_MS >= BASH_ONLY_REPORT_HOLD_TASK_MAX_MS ? "time" : null;
+  return time.counting &&
+    time.heldMs + BASH_ONLY_REPORT_HOLD_MS >= BASH_ONLY_REPORT_HOLD_TASK_MAX_MS
+    ? "time"
+    : null;
 }
 
 /** How many nudges remain before a cap releases the report without the jobs. */
-function describeNudgesLeft(nudge: number, heldMs: number): string {
+function describeNudgesLeft(nudge: number, time: HeldTime): string {
   const minutes = BASH_ONLY_REPORT_HOLD_MS / 60_000;
   const maxMinutes = BASH_ONLY_REPORT_HOLD_TASK_MAX_MS / 60_000;
-  const waited = `your reports have waited ${Math.floor(heldMs / 60_000)} of at most ${maxMinutes} minutes in all`;
+  const waited = `your reports have waited ${Math.floor(time.heldMs / 60_000)} of at most ${maxMinutes} minutes in all`;
   const release = "your parent gets the report you wrote while they ran, without their result";
-  switch (lastNudgeReason(nudge, heldMs)) {
+  switch (lastNudgeReason(nudge, time)) {
     case "count":
       return `This is nudge ${nudge} of ${BASH_ONLY_REPORT_HOLD_NUDGES}, the last. If they still run in ${minutes} minutes, ${release}.`;
     case "time":
@@ -3977,58 +3999,123 @@ function describeNudgesLeft(nudge: number, heldMs: number): string {
   }
 }
 
+/** What a nudge asks about: the jobs it names, and what the check found. */
+interface NudgeAsk {
+  readonly number: number;
+  readonly time: HeldTime;
+  /** The jobs the nudge names: the quiet ones, or on the last nudge every running one. */
+  readonly asked: readonly RunningExitWakeProcess[];
+  /** Running jobs it leaves out: they showed progress. */
+  readonly others: number;
+  /** Minutes the asked jobs showed no progress, or null when the nudge is the last. */
+  readonly quietMinutes: number | null;
+}
+
 /**
- * The nudge at the cap: the child's report has waited for jobs that still run, and the child
- * decides. Ending its turn while they run keeps the report waiting, so "still going" needs no
- * tool; stopping them makes the turn's end its report, or for a reactivated child sends the
- * report it held (HELD_REPORT_TURN_NOTE).
+ * The line a nudged child ends its turn with when its jobs still need time: Xum reads the
+ * minutes (expectedMinutesLeft) and checks again after them. Any other answer waits a cap.
+ */
+const STILL_GOING_REPLY = "Still going: <N> minutes left.";
+// The asked line only: other prose about minutes ("the build has 40 minutes left in its budget")
+// is no answer.
+const MINUTES_LEFT = /\bStill going:\s*(?:about\s+|~\s*)?(\d{1,4})\s*min(?:ute)?s?\s+left\b/gi;
+
+/** The minutes a nudged child said its jobs still need (STILL_GOING_REPLY), the last it named. */
+function expectedMinutesLeft(answer: string): number | undefined {
+  const minutes = [...answer.matchAll(MINUTES_LEFT)].at(-1)?.[1];
+  return minutes == null ? undefined : Number(minutes);
+}
+
+/**
+ * How long after a held child's answer to nudge `nudge` Xum checks its jobs again: the minutes it
+ * said they still need, at least a cap and at most BASH_ONLY_REPORT_HOLD_MAX_WAIT_MS, and while
+ * the task's held time counts, no later than the last nudge it leaves. An answer Xum cannot read,
+ * and one to the last nudge, wait a cap.
+ */
+function waitAfterAnswer(answer: string, nudge: number, time: HeldTime): number {
+  const minutes = expectedMinutesLeft(answer);
+  if (minutes == null || lastNudgeReason(nudge, time) != null) return BASH_ONLY_REPORT_HOLD_MS;
+  const untilLastNudge = time.counting
+    ? BASH_ONLY_REPORT_HOLD_TASK_MAX_MS - BASH_ONLY_REPORT_HOLD_MS - time.heldMs
+    : BASH_ONLY_REPORT_HOLD_MAX_WAIT_MS;
+  const latest = Math.min(BASH_ONLY_REPORT_HOLD_MAX_WAIT_MS, untilLastNudge);
+  return Math.max(BASH_ONLY_REPORT_HOLD_MS, Math.min(minutes * 60_000, latest));
+}
+
+/**
+ * The reply a nudged child wrote in its turn. The stream can split one text into several
+ * adjacent parts, even inside a word ("Still going: 3 min", "utes left."), so those join as
+ * they came; a tool call or reasoning between two texts starts a new line.
+ */
+function streamEndText(event: StreamEndEvent): string {
+  return event.parts.map((part) => (part.type === "text" ? part.text : "\n")).join("");
+}
+
+/**
+ * The nudge at the cap: the child's report has waited for jobs that still run and showed no
+ * progress, and the child decides. Ending its turn while they run keeps the report waiting, so
+ * "still going" needs no tool; stopping them makes the turn's end its report, or for a
+ * reactivated child sends the report it held (HELD_REPORT_TURN_NOTE).
  */
 function buildOwnProcessHoldNudgePrompt(
   held: HeldReply["kind"],
-  running: readonly RunningExitWakeProcess[],
   ended: readonly RunningExitWakeProcess[],
-  nudge: { readonly number: number; readonly heldMs: number },
+  nudge: NudgeAsk,
   nowMs: number
 ): string {
   const endedSection =
     ended.length > 0
       ? `These ended without waking you:\n\n${describeEndedProcesses(ended)}\n\n`
       : "";
+  const progress = [
+    ...(nudge.quietMinutes != null
+      ? [
+          `They showed no progress in the last ${nudge.quietMinutes} ${nudge.quietMinutes === 1 ? "minute" : "minutes"} (no CPU time, no file growth).`,
+        ]
+      : []),
+    ...(nudge.others > 0
+      ? ["Your other background processes showed progress, so Xum does not ask about them."]
+      : []),
+  ];
   const minutes = BASH_ONLY_REPORT_HOLD_MS / 60_000;
+  const maxWaitMinutes = BASH_ONLY_REPORT_HOLD_MAX_WAIT_MS / 60_000;
   // On the last nudge the report waits only until the next cap, so the option says that alone.
-  const wait =
-    lastNudgeReason(nudge.number, nudge.heldMs) == null
-      ? `Your report keeps waiting, Xum wakes you when one exits, and asks you again in ${minutes} minutes.`
-      : `Your report waits at most ${minutes} minutes after this turn, and Xum wakes you if one exits by then.`;
+  const stillGoing =
+    lastNudgeReason(nudge.number, nudge.time) == null
+      ? `end your turn with \`${STILL_GOING_REPLY}\`, N the time they still need. ` +
+        `Your report keeps waiting, Xum wakes you when one exits, and checks them after N minutes (${minutes} to ${maxWaitMinutes}); it asks only if they showed no progress.`
+      : `say so in one line and end your turn. Your report waits at most ${minutes} minutes after this turn, and Xum wakes you if one exits by then.`;
   const stop =
     held === "task-report"
       ? "then write your final report. Once none of them runs, your parent gets the final message of this turn as your report."
       : "then end your turn.";
   const prompt =
     `${BACKGROUND_WORK_WAKE_OPENINGS.ownProcessHoldNudge}\n\n` +
-    `${describeRunningProcesses(running, nowMs)}\n\n${endedSection}` +
-    `${describeNudgesLeft(nudge.number, nudge.heldMs)}\n\n` +
+    `${describeRunningProcesses(nudge.asked, nowMs)}\n\n${endedSection}` +
+    (progress.length > 0 ? `${progress.join(" ")}\n\n` : "") +
+    `${describeNudgesLeft(nudge.number, nudge.time)}\n\n` +
     "Decide now, one of these:\n" +
     `- You forgot to stop them, or no longer need their result: stop each with \`kill -- -<process ID>\`, ${stop}\n` +
-    `- Their work is still going and you need its result: say so in one line and end your turn. ${wait}`;
+    `- Their work is still going and you need its result: ${stillGoing}`;
   return held === "task-report" ? prompt : `${prompt}\n\n${HELD_REPORT_TURN_NOTE}`;
 }
 
+function sameJob(a: RunningExitWakeProcess, b: RunningExitWakeProcess): boolean {
+  return a.processId === b.processId && a.startTimeMs === b.startTimeMs;
+}
+
 /**
- * Xum's turn in a held child (see TaskService.startHeldChildTurn): the hold's next nudge while
- * some of its jobs still run, else the resume that names the jobs that ended (no nudge).
+ * Xum's turn in a held child (see TaskService.startHeldChildTurn): the hold's next nudge, about
+ * `ask.asked`, while some of its jobs still run, else the resume that names the jobs that ended
+ * (no nudge).
  */
 function heldChildTurn(
   hold: Extract<OwnProcessHold, { phase: "waiting" }>,
   running: readonly RunningExitWakeProcess[],
-  times: { readonly nowMs: number; readonly heldMs: number }
+  ask: Omit<NudgeAsk, "number" | "others">,
+  nowMs: number
 ): { readonly prompt: string; readonly nudge: number | null } {
-  const ended = hold.processes.filter(
-    (job) =>
-      !running.some(
-        (process) => process.processId === job.processId && process.startTimeMs === job.startTimeMs
-      )
-  );
+  const ended = hold.processes.filter((job) => !running.some((process) => sameJob(process, job)));
   if (running.length === 0) {
     return { prompt: buildOwnProcessesEndedPrompt(hold.held.kind, ended), nudge: null };
   }
@@ -4036,13 +4123,57 @@ function heldChildTurn(
   return {
     prompt: buildOwnProcessHoldNudgePrompt(
       hold.held.kind,
-      running,
       ended,
-      { number: nudge, heldMs: times.heldMs },
-      times.nowMs
+      { ...ask, number: nudge, others: running.length - ask.asked.length },
+      nowMs
     ),
     nudge,
   };
+}
+
+/** One check's read of a hold's jobs (readProcessActivity), by job (jobKey), and when it began. */
+interface HoldSample {
+  readonly atMs: number;
+  readonly jobs: ReadonlyMap<string, JobActivity>;
+}
+
+/** What a cap read: the hold's jobs as its interval began and now, and what else the child awaits. */
+interface HeldJobReads {
+  readonly before: HoldSample;
+  readonly now: HoldSample;
+  /** The child's sub-agents or workspace turns are active (TaskService.awaitsOtherWork). */
+  readonly awaitsOthers: boolean;
+}
+
+/** Why a waiting hold takes a step: a job ended without waking the child, or the cap, with its read. */
+type OwnProcessHoldCause =
+  | { readonly kind: "ended" }
+  | { readonly kind: "cap"; readonly reads: HeldJobReads };
+
+/** What a waiting hold does now (TaskService.ownProcessHoldStep), with what that step needs. */
+type OwnProcessHoldStep =
+  | { readonly kind: "wait" | "release" | "drop" }
+  | { readonly kind: "resume"; readonly workspace: WorkspaceConfigEntry }
+  | { readonly kind: "yield"; readonly reads: HeldJobReads }
+  | {
+      readonly kind: "check";
+      readonly workspace: WorkspaceConfigEntry;
+      readonly reads: HeldJobReads;
+    };
+
+function jobKey(job: RunningExitWakeProcess): string {
+  return `${job.processId}@${job.startTimeMs}`;
+}
+
+/**
+ * Whether a held job showed progress between two checks: its processes used CPU time or grew a
+ * file they write (showsWork). Only what both reads saw counts, so a read that failed shows none.
+ * A job the earlier check did not know started since, so Xum has not seen it quiet yet.
+ */
+function jobWorked(before: HoldSample, now: HoldSample, job: RunningExitWakeProcess): boolean {
+  const was = before.jobs.get(jobKey(job));
+  if (was == null) return true;
+  return showsWork(was, now.jobs.get(jobKey(job)) ?? NO_JOB_ACTIVITY, now.atMs - before.atMs);
 }
 
 /**
@@ -4464,8 +4595,11 @@ export class TaskService implements AgentTaskIntegration {
   private readonly workspaceEventLocks = new MutexMap<string>();
   /** Each child its own processes hold since its last turn ended (see holdForOwnProcesses). */
   private readonly ownProcessHolds = new Map<string, OwnProcessHold>();
-  /** When each child last ended a turn Xum started in a hold: the next nudge is a cap after it. */
-  private readonly ownProcessHoldAnsweredAt = new Map<string, number>();
+  /**
+   * The earliest next check of each child's jobs, set when it ends a turn Xum started in a hold:
+   * a cap after it, or after the time it said its jobs still need (waitAfterAnswer).
+   */
+  private readonly ownProcessHoldNextCheckAt = new Map<string, number>();
   /** Each child task's held time in all its holds' ended stretches (BASH_ONLY_REPORT_HOLD_TASK_MAX_MS). */
   private readonly ownProcessHeldMs = new Map<string, number>();
   // Separate parent-scoped lock for deferred best-of fallback/finalization. This path can run
@@ -20288,7 +20422,7 @@ export class TaskService implements AgentTaskIntegration {
     // Likewise the goal service's per-workspace stream-accounting receipts.
     this.workspaceGoalService?.forgetStreamAccountingReceipts(workspaceId);
     this.endOwnProcessHold(workspaceId);
-    this.ownProcessHoldAnsweredAt.delete(workspaceId);
+    this.ownProcessHoldNextCheckAt.delete(workspaceId);
     this.ownProcessHeldMs.delete(workspaceId);
   }
 
@@ -21838,33 +21972,121 @@ export class TaskService implements AgentTaskIntegration {
     return "hold";
   }
 
-  /** Holds `from.held` while `running` run, its cap a cap after the latest start or answer. */
+  /**
+   * Holds `from.held` while `running` run, its cap a cap after the latest start, or at the check
+   * the child's last answer set (ownProcessHoldNextCheckAt). The cap judges the jobs by what they
+   * did since now (jobWorked).
+   */
   private armOwnProcessHold(
     workspaceId: string,
     running: readonly RunningExitWakeProcess[],
     from: OwnProcessHoldRenewal
   ): void {
-    const capMs =
-      Math.max(
-        ...running.map((process) => process.startTimeMs),
-        this.ownProcessHoldAnsweredAt.get(workspaceId) ?? 0
-      ) + BASH_ONLY_REPORT_HOLD_MS;
+    const capMs = Math.max(
+      Math.max(...running.map((process) => process.startTimeMs)) + BASH_ONLY_REPORT_HOLD_MS,
+      this.ownProcessHoldNextCheckAt.get(workspaceId) ?? 0
+    );
+    this.setWaitingHold(workspaceId, running, from, {
+      capMs,
+      sample: this.sampleHold(workspaceId, running),
+      messageSinceReply: false,
+      countsTime: true,
+    });
+  }
+
+  /**
+   * The cap asks nothing: every job worked since the last check, the hold watched them for less
+   * than a sample window, or the child's sub-agents or workspace turns are active (then the next
+   * stretch does not count toward the task's held time). The hold goes on from `sample`, its cap
+   * at `capMs`.
+   */
+  private rearmHold(
+    workspaceId: string,
+    hold: Extract<OwnProcessHold, { phase: "waiting" }>,
+    next: { capMs: number; sample: HoldSample; countsTime: boolean }
+  ): void {
+    const running = this.workspaceService.listRunningExitWakeProcesses(workspaceId);
+    // A job that ended meanwhile stays tracked: the child's next turn names it (heldChildTurn).
+    const started = running.filter((job) => !hold.processes.some((was) => sameJob(was, job)));
+    this.setWaitingHold(workspaceId, [...hold.processes, ...started], hold, {
+      capMs: next.capMs,
+      sample: Promise.resolve(next.sample),
+      messageSinceReply: hold.messageSinceReply,
+      countsTime: next.countsTime,
+    });
+  }
+
+  private setWaitingHold(
+    workspaceId: string,
+    running: readonly RunningExitWakeProcess[],
+    from: OwnProcessHoldRenewal,
+    next: {
+      capMs: number;
+      sample: Promise<HoldSample>;
+      messageSinceReply: boolean;
+      countsTime: boolean;
+    }
+  ): void {
     this.endOwnProcessHold(workspaceId);
+    const nowMs = nodeClock.nowMs();
     this.ownProcessHolds.set(workspaceId, {
       phase: "waiting",
       held: from.held,
       processes: running,
       stopEpoch: this.getWorkspaceStopEpoch(workspaceId),
       nudgesSent: from.nudgesSent,
-      startedAtMs: nodeClock.nowMs(),
-      messageSinceReply: false,
-      capAtMs: capMs,
+      startedAtMs: nowMs,
+      countsTime: next.countsTime,
+      messageSinceReply: next.messageSinceReply,
+      capAtMs: next.capMs,
+      sample: next.sample,
       cancelTimer: nodeClock.setTimer(
         () => this.resumeHeldChildLogged(workspaceId, "cap"),
-        Math.max(0, capMs - nodeClock.nowMs()),
+        Math.max(0, next.capMs - nowMs),
         { unref: true }
       ),
     });
+  }
+
+  /** Reads the hold's jobs now (readProcessActivity); a read that fails shows no progress. */
+  private sampleHold(
+    workspaceId: string,
+    running: readonly RunningExitWakeProcess[]
+  ): Promise<HoldSample> {
+    const atMs = nodeClock.nowMs();
+    const sampleOf = (reads: readonly JobActivity[]): HoldSample => ({
+      atMs,
+      jobs: new Map(running.map((job, index) => [jobKey(job), reads[index] ?? NO_JOB_ACTIVITY])),
+    });
+    const read = this.workspaceService.readProcessActivity(workspaceId, running);
+    return read.then(sampleOf, (error: unknown) => {
+      log.warn("Could not read a held child's background processes", {
+        workspaceId,
+        error: getErrorMessage(error),
+      });
+      return sampleOf([]);
+    });
+  }
+
+  /**
+   * Whether the child waits on its own sub-agents or workspace turns, which its report waits for
+   * first (holdChildForNonblockingWork). A hold armed before they started (a job that runs
+   * `xum tool task … > report.md &` ends the turn before its child exists) yields to them at each
+   * cap: its job prints nothing until the child reports, and the child's own holds have caps.
+   */
+  private async awaitsOtherWork(workspaceId: string): Promise<boolean> {
+    try {
+      if (this.listActiveDescendantAgentTaskIds(workspaceId).length > 0) return true;
+      const turns =
+        await this.getWorkspaceTurnManager().listActiveWorkspaceTurnTaskIdsForOwner(workspaceId);
+      return turns.length > 0;
+    } catch (error) {
+      log.warn("Could not read a held child's sub-agents", {
+        workspaceId,
+        error: getErrorMessage(error),
+      });
+      return false;
+    }
   }
 
   private endOwnProcessHold(workspaceId: string): void {
@@ -21875,17 +22097,25 @@ export class TaskService implements AgentTaskIntegration {
     this.ownProcessHolds.delete(workspaceId);
   }
 
-  /** The child task's held time in all its holds, the current one's stretch up to now included. */
+  /**
+   * The child task's held time in all its holds, the current one's stretch up to now included
+   * when it counts (OwnProcessHold.countsTime).
+   */
   private taskHeldMs(workspaceId: string, hold: OwnProcessHold): number {
-    return (this.ownProcessHeldMs.get(workspaceId) ?? 0) + nodeClock.nowMs() - hold.startedAtMs;
+    const stretchMs = hold.countsTime ? nodeClock.nowMs() - hold.startedAtMs : 0;
+    return (this.ownProcessHeldMs.get(workspaceId) ?? 0) + stretchMs;
+  }
+
+  private heldTime(workspaceId: string, hold: OwnProcessHold): HeldTime {
+    return { heldMs: this.taskHeldMs(workspaceId, hold), counting: hold.countsTime };
   }
 
   /**
    * A stream end of the child that decides its hold (streamEndDecidesHold) ends a first report's
-   * hold. A turn Xum started in the hold was answered now. What the hold keeps comes back
-   * (renewedHold): the hold goes on with it if the jobs still run, and a reactivated child's
-   * turn sends its held reply once they ended (holdForOwnProcesses,
-   * holdWorkspaceTurnForOwnProcesses).
+   * hold. A turn Xum started in the hold was answered now: an answer to a nudge sets when Xum
+   * checks the jobs next (waitAfterAnswer). What the hold keeps comes back (renewedHold): the
+   * hold goes on with it if the jobs still run, and a reactivated child's turn sends its held
+   * reply once they ended (holdForOwnProcesses, holdWorkspaceTurnForOwnProcesses).
    */
   private closeOwnProcessHoldAtStreamEnd(event: StreamEndEvent): OwnProcessHoldRenewal | undefined {
     const { workspaceId } = event;
@@ -21901,13 +22131,16 @@ export class TaskService implements AgentTaskIntegration {
       }
       return undefined;
     }
+    if (hold.phase === "resuming") {
+      const waitMs = hold.nudged
+        ? waitAfterAnswer(streamEndText(event), hold.nudgesSent, this.heldTime(workspaceId, hold))
+        : BASH_ONLY_REPORT_HOLD_MS;
+      this.ownProcessHoldNextCheckAt.set(workspaceId, nodeClock.nowMs() + waitMs);
+    }
     // The manager can defer this stream end to the delegated turn's next one, which then answers
     // in its place: a reactivated child's hold goes on until a stream end holds the turn anew
     // (holdWorkspaceTurnForOwnProcesses) or the turn settles (endHoldOfReleasedTurn).
     if (hold.held.kind === "task-report") this.endOwnProcessHold(workspaceId);
-    if (hold.phase === "resuming") {
-      this.ownProcessHoldAnsweredAt.set(workspaceId, nodeClock.nowMs());
-    }
     return renewedHold(hold);
   }
 
@@ -21950,7 +22183,7 @@ export class TaskService implements AgentTaskIntegration {
   private holdOwesReply(
     workspace: WorkspaceConfigEntry | undefined,
     hold: OwnProcessHold
-  ): boolean {
+  ): workspace is WorkspaceConfigEntry {
     if (rowSupersedes(workspace, hold.held.turn.streamAttemptId)) return false;
     return hold.held.kind === "task-report" ? owesTaskReport(workspace) : workspace != null;
   }
@@ -21972,33 +22205,82 @@ export class TaskService implements AgentTaskIntegration {
   }
 
   /**
-   * What a waiting hold does now: nothing yet ("wait"), a turn in the child ("resume"), the
-   * report without one ("release": the cap after the hold's last nudge), or its end without one
-   * ("drop": the child reported, stopped or left). A turn that streams or waits to start decides
-   * at its own end. A job that ended leaves the hold to the others still running, whose cap timer
-   * stays armed.
+   * What a waiting hold does now: nothing yet ("wait"), the resume once its jobs ended without
+   * waking the child ("resume"), at the cap nothing while the child's sub-agents or workspace
+   * turns are active ("yield", see awaitsOtherWork) or else a look at the jobs that still run
+   * ("check"), the report without a turn ("release": the cap after the hold's last nudge), or its
+   * end without one ("drop": the child reported, stopped or left). A turn that streams or waits to
+   * start decides at its own end. A job that ended leaves the hold to the others still running,
+   * whose cap timer stays armed.
    */
   private ownProcessHoldStep(
     workspaceId: string,
     hold: Extract<OwnProcessHold, { phase: "waiting" }>,
     workspace: WorkspaceConfigEntry | undefined,
-    cause: "cap" | "ended"
-  ): "wait" | "resume" | "release" | "drop" {
+    cause: OwnProcessHoldCause
+  ): OwnProcessHoldStep {
     if (
       !this.holdOwesReply(workspace, hold) ||
       this.getWorkspaceStopEpoch(workspaceId) !== hold.stopEpoch
     ) {
-      return "drop";
+      return { kind: "drop" };
     }
-    if (this.isTaskTurnBusy(workspaceId)) return "wait";
+    if (this.isTaskTurnBusy(workspaceId)) return { kind: "wait" };
     if (this.workspaceService.listRunningExitWakeProcesses(workspaceId).length === 0) {
-      return "resume";
+      return { kind: "resume", workspace };
     }
-    if (cause === "ended") return "wait";
+    if (cause.kind === "ended") return { kind: "wait" };
+    const { reads } = cause;
+    if (reads.awaitsOthers) return { kind: "yield", reads };
+    const time = this.heldTime(workspaceId, hold);
     const spent =
       hold.nudgesSent >= BASH_ONLY_REPORT_HOLD_NUDGES ||
-      this.taskHeldMs(workspaceId, hold) >= BASH_ONLY_REPORT_HOLD_TASK_MAX_MS;
-    return spent ? "release" : "resume";
+      (time.counting && time.heldMs >= BASH_ONLY_REPORT_HOLD_TASK_MAX_MS);
+    return spent ? { kind: "release" } : { kind: "check", workspace, reads };
+  }
+
+  /**
+   * The cap of a hold whose jobs still run: the nudge names the jobs that showed no progress since
+   * the last check (jobWorked), and the last nudge names every one, since its cap releases the
+   * report. Xum asks nothing when every job worked, its cap a cap from now, or when the hold has
+   * watched them for less than a sample window (a hold armed past its cap), its cap at the
+   * window's end (rearmHold). Called under the child's event lock.
+   */
+  private async checkHeldJobs(
+    workspaceId: string,
+    hold: Extract<OwnProcessHold, { phase: "waiting" }>,
+    workspace: WorkspaceConfigEntry,
+    reads: HeldJobReads
+  ): Promise<void> {
+    const { before, now } = reads;
+    const running = this.workspaceService.listRunningExitWakeProcesses(workspaceId);
+    const time = this.heldTime(workspaceId, hold);
+    const lastBy = lastNudgeReason(hold.nudgesSent + 1, time);
+    // Time runs out whatever the jobs show; the count is spent only by nudges about quiet jobs.
+    const due = lastBy === "time";
+    const quiet = running.filter((job) => !jobWorked(before, now, job));
+    const windowEndMs = before.atMs + BASH_ONLY_REPORT_HOLD_SAMPLE_MS;
+    if (!due && quiet.length > 0 && now.atMs < windowEndMs) {
+      this.rearmHold(workspaceId, hold, {
+        capMs: windowEndMs,
+        sample: before,
+        countsTime: true,
+      });
+    } else if (!due && quiet.length === 0) {
+      this.rearmHold(workspaceId, hold, {
+        capMs: now.atMs + BASH_ONLY_REPORT_HOLD_MS,
+        sample: now,
+        countsTime: true,
+      });
+    } else {
+      // The next cap releases the report without every job's result, so the last nudge names all.
+      const last = lastBy != null;
+      await this.startHeldChildTurn(workspaceId, hold, workspace, {
+        asked: last ? running : quiet,
+        time,
+        quietMinutes: last ? null : Math.max(1, Math.round((now.atMs - before.atMs) / 60_000)),
+      });
+    }
   }
 
   private isTaskTurnBusy(workspaceId: string): boolean {
@@ -22008,29 +22290,68 @@ export class TaskService implements AgentTaskIntegration {
     );
   }
 
-  /** Takes the step a waiting hold of the child takes now (ownProcessHoldStep). */
+  /**
+   * Takes the step a waiting hold of the child takes now (ownProcessHoldStep). A cap reads the
+   * jobs first, so the step decides on the state after the read, with no await before it acts.
+   */
   private async resumeHeldChild(workspaceId: string, cause: "cap" | "ended"): Promise<void> {
     await this.workspaceEventLocks.withLock(workspaceId, async () => {
       const hold = this.ownProcessHolds.get(workspaceId);
       if (hold?.phase !== "waiting") return;
-      const workspace = findWorkspaceEntry(
-        this.config.loadConfigOrDefault(),
-        workspaceId
-      )?.workspace;
-      const step = this.ownProcessHoldStep(workspaceId, hold, workspace, cause);
-      if (step === "drop") {
-        this.endOwnProcessHold(workspaceId);
-      } else if (step === "release") {
-        await this.releaseHeldReport(workspaceId);
-      } else if (step === "resume" && workspace != null) {
-        await this.startHeldChildTurn(workspaceId, hold, workspace);
-      }
+      const why: OwnProcessHoldCause =
+        cause === "cap"
+          ? { kind: "cap", reads: await this.readHeldJobs(workspaceId, hold) }
+          : { kind: "ended" };
+      // A turn of the child that ended meanwhile armed the hold anew.
+      if (this.ownProcessHolds.get(workspaceId) !== hold) return;
+      await this.takeOwnProcessHoldStep(workspaceId, hold, why);
     });
   }
 
+  private async readHeldJobs(
+    workspaceId: string,
+    hold: Extract<OwnProcessHold, { phase: "waiting" }>
+  ): Promise<HeldJobReads> {
+    const before = await hold.sample;
+    const running = this.workspaceService.listRunningExitWakeProcesses(workspaceId);
+    const now = await this.sampleHold(workspaceId, running);
+    return { before, now, awaitsOthers: await this.awaitsOtherWork(workspaceId) };
+  }
+
+  private async takeOwnProcessHoldStep(
+    workspaceId: string,
+    hold: Extract<OwnProcessHold, { phase: "waiting" }>,
+    cause: OwnProcessHoldCause
+  ): Promise<void> {
+    const workspace = findWorkspaceEntry(this.config.loadConfigOrDefault(), workspaceId)?.workspace;
+    const step = this.ownProcessHoldStep(workspaceId, hold, workspace, cause);
+    switch (step.kind) {
+      case "wait":
+        return;
+      case "drop":
+        return this.endOwnProcessHold(workspaceId);
+      case "release":
+        return await this.releaseHeldReport(workspaceId);
+      case "resume":
+        return await this.startHeldChildTurn(workspaceId, hold, step.workspace, {
+          asked: [],
+          time: this.heldTime(workspaceId, hold),
+          quietMinutes: null,
+        });
+      case "check":
+        return await this.checkHeldJobs(workspaceId, hold, step.workspace, step.reads);
+      case "yield":
+        return this.rearmHold(workspaceId, hold, {
+          capMs: step.reads.now.atMs + BASH_ONLY_REPORT_HOLD_MS,
+          sample: step.reads.now,
+          countsTime: false,
+        });
+    }
+  }
+
   /**
-   * Starts Xum's turn in a waiting held child: the hold's next nudge while its jobs still run,
-   * else the resume that names the jobs that ended. The hold is then `resuming`: the turn's end
+   * Starts Xum's turn in a waiting held child: the hold's next nudge, about `ask.asked`, while its
+   * jobs still run, else the resume that names the jobs that ended. The hold is then `resuming`: the turn's end
    * decides again (closeOwnProcessHoldAtStreamEnd), and a send that is refused releases the
    * report the child already wrote. The send is bound to the held turn's attempt: left to the
    * handoff, it would bind to whichever attempt holds the row then. Called under the child's
@@ -22039,15 +22360,14 @@ export class TaskService implements AgentTaskIntegration {
   private async startHeldChildTurn(
     workspaceId: string,
     hold: Extract<OwnProcessHold, { phase: "waiting" }>,
-    workspace: WorkspaceConfigEntry
+    workspace: WorkspaceConfigEntry,
+    ask: Omit<NudgeAsk, "number" | "others">
   ): Promise<void> {
     const turn = heldChildTurn(
       hold,
       this.workspaceService.listRunningExitWakeProcesses(workspaceId),
-      {
-        nowMs: nodeClock.nowMs(),
-        heldMs: this.taskHeldMs(workspaceId, hold),
-      }
+      ask,
+      nodeClock.nowMs()
     );
     const expectedAttemptId = hold.held.turn.streamAttemptId;
     const admission = this.admitTaskWorkspaceTurn(workspaceId, {
@@ -22070,6 +22390,7 @@ export class TaskService implements AgentTaskIntegration {
       nudgesSent: turn.nudge ?? hold.nudgesSent,
       nudged: turn.nudge != null,
       startedAtMs: hold.startedAtMs,
+      countsTime: hold.countsTime,
       messageSinceReply: hold.messageSinceReply,
     });
     const sent = await this.workspaceService.sendMessage(
@@ -24573,30 +24894,6 @@ export class TaskService implements AgentTaskIntegration {
       model: latestChildEntry?.workspace.taskModelString,
       thinkingLevel: latestChildEntry?.workspace.taskThinkingLevel,
     });
-
-    // Track 2 r5: surface the terminal report into the parent's persistent
-    // sandbox mount so a later code_execution eval can drain it via
-    // mux.events(). Foreground waiters (blocking mux.task / task_await)
-    // already consume the report directly, so skip the queue to avoid
-    // double-delivery. Fire-and-forget by contract: the oversized-report path
-    // acquires the scope lock (a long-running eval may hold it), and the
-    // queue is best-effort acceleration — the durable terminal wake below
-    // remains the source of truth, so failures only log.
-    if (!hadForegroundWaiters) {
-      void sandboxHostService
-        .postTaskTerminalEvent(parentWorkspaceId, {
-          taskId: childWorkspaceId,
-          status: "completed",
-          reportMarkdown: reportArgs.reportMarkdown,
-        })
-        .catch((error: unknown) => {
-          log.warn("Failed to post task terminal event to sandbox mount", {
-            parentWorkspaceId,
-            childWorkspaceId,
-            error,
-          });
-        });
-    }
 
     // Free slot and start queued tasks.
     await this.maybeStartQueuedTasks();

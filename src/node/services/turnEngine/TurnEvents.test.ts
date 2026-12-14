@@ -1,6 +1,5 @@
 import { describe, expect, spyOn, test } from "bun:test";
 
-import type { NestedToolCall } from "@/common/orpc/schemas/message";
 import type { CompletedMessagePart, WorkflowRunAttachedEvent } from "@/common/types/stream";
 import type { WorkflowRunRecord } from "@/common/types/workflow";
 import { log } from "@/node/services/log";
@@ -30,19 +29,17 @@ function streamFixture(parts: CompletedMessagePart[] = []): TurnEventsStream {
     messageId: MESSAGE_ID,
     parts,
     pendingWorkflowRunAttachments: new Map(),
-    pendingNestedCalls: new Map(),
   };
 }
 
-function toolPart(toolCallId: string, nestedCalls?: NestedToolCall[]): CompletedMessagePart {
+function toolPart(toolCallId: string): CompletedMessagePart {
   return {
     type: "dynamic-tool",
     toolCallId,
-    toolName: "code_execution",
+    toolName: "workflow_run",
     input: {},
     state: "input-available",
     timestamp: 1,
-    ...(nestedCalls != null ? { nestedCalls } : {}),
   };
 }
 
@@ -170,59 +167,6 @@ describe("TurnEvents delivery", () => {
   });
 });
 
-describe("TurnEvents emitNestedCallEvents", () => {
-  test("emits start, attachment and end per nested call under its parent", () => {
-    const { turnEvents, events } = createTurnEvents();
-    const nested: NestedToolCall[] = [
-      {
-        toolCallId: "n1",
-        toolName: "workflow_run",
-        input: { name: "x" },
-        output: { ok: true },
-        state: "output-available",
-        timestamp: 10,
-        workflowRun: { runId: "wfr_1", timestamp: 11 },
-      },
-      // Zero-argument call without a timestamp: args default to {} and the parent's time.
-      { toolCallId: "n2", toolName: "bash", state: "input-available" },
-    ];
-    turnEvents.emitNestedCallEvents(WORKSPACE_ID, MESSAGE_ID, "parent", nested, {
-      replay: true,
-      fallbackTimestamp: 7,
-    });
-    expect(
-      events.map((event) => [
-        event.type,
-        "toolCallId" in event ? event.toolCallId : null,
-        "parentToolCallId" in event ? event.parentToolCallId : null,
-        "replay" in event ? event.replay : null,
-      ])
-    ).toEqual([
-      ["tool-call-start", "n1", "parent", true],
-      ["workflow-run-attached", "n1", null, true],
-      ["tool-call-end", "n1", "parent", true],
-      ["tool-call-start", "n2", "parent", true],
-    ]);
-    expect(events[0]).toMatchObject({ args: { name: "x" }, timestamp: 10, tokens: 0 });
-    expect(events[1]).toMatchObject({ runId: "wfr_1", timestamp: 11 });
-    expect(events[2]).toMatchObject({ result: { ok: true } });
-    expect(events[3]).toMatchObject({ args: {}, timestamp: 7 });
-  });
-
-  test("live re-delivery carries no replay flag", () => {
-    const { turnEvents, events } = createTurnEvents();
-    turnEvents.emitNestedCallEvents(
-      WORKSPACE_ID,
-      MESSAGE_ID,
-      "parent",
-      [{ toolCallId: "n1", toolName: "bash", input: {}, state: "input-available", timestamp: 3 }],
-      { fallbackTimestamp: 7 }
-    );
-    expect(events).toHaveLength(1);
-    expect("replay" in events[0]).toBe(false);
-  });
-});
-
 describe("TurnEvents workflow-run attachments", () => {
   test("refuses an attachment without a matching stream", async () => {
     const { turnEvents, flushes } = createTurnEvents();
@@ -249,34 +193,6 @@ describe("TurnEvents workflow-run attachments", () => {
     expect(flushes).toHaveLength(1);
     expect(flushes[0][0]).toMatchObject({ workflowRun: attachment });
     expect(turnEvents.takePendingWorkflowRunAttachment(stream, "call-1")).toBeUndefined();
-  });
-
-  test("attaches only the run identity to a nested call, on a part or still buffered", async () => {
-    const { turnEvents, flushes } = createTurnEvents();
-    const nested = (toolCallId: string): NestedToolCall => ({
-      toolCallId,
-      toolName: "workflow_run",
-      state: "input-available",
-      timestamp: 2,
-    });
-    const stream = streamFixture([toolPart("code-1", [nested("n-on-part")])]);
-    stream.pendingNestedCalls.set("code-2", [nested("n-buffered")]);
-
-    expect(await turnEvents.attachWorkflowRunToToolCall(attachedEvent("n-on-part"), stream)).toBe(
-      true
-    );
-    expect(flushes).toHaveLength(1);
-    expect(await turnEvents.attachWorkflowRunToToolCall(attachedEvent("n-buffered"), stream)).toBe(
-      true
-    );
-    // The buffered record persists with its parent part later; no flush now.
-    expect(flushes).toHaveLength(1);
-
-    const identity = { runId: "wfr_1", timestamp: 50 };
-    const part = stream.parts[0];
-    expect(part.type === "dynamic-tool" && part.nestedCalls?.[0]?.workflowRun).toEqual(identity);
-    expect(stream.pendingNestedCalls.get("code-2")?.[0]?.workflowRun).toEqual(identity);
-    expect(stream.pendingWorkflowRunAttachments.size).toBe(0);
   });
 
   test("buffers an attachment that races its part, and hands it out once", async () => {

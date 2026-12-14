@@ -1,30 +1,26 @@
 /**
  * TurnEvents: the one owner of a StreamManager turn's event delivery (turn-engine
  * layer 4b). It holds the event sink, contains a failing async sink on the
- * fire-and-forget path, awaits stream-abort delivery, builds the re-delivered
- * nested-call event sequence, and owns workflow-run attachments: it applies an
- * attachment to its tool part or nested call, or buffers it until the part lands.
+ * fire-and-forget path, awaits stream-abort delivery, and owns workflow-run
+ * attachments: it applies an attachment to its tool part, or buffers it until the
+ * part lands.
  *
  * Shape: like PartialJournal and UsageLedger, a plain class that StreamManager
- * constructs. The buffers stay on WorkspaceStreamInfo (pendingWorkflowRunAttachments,
- * pendingNestedCalls), because whitebox fixtures hand-build stream infos; StreamManager
+ * constructs. The buffer stays on WorkspaceStreamInfo (pendingWorkflowRunAttachments),
+ * because whitebox fixtures hand-build stream infos; StreamManager
  * looks the stream up and passes it in. Generic over the stream type so the partial
  * flush it calls back into gets StreamManager's own stream info.
  *
  * TurnEventEmitter (below) builds the part and stream-start events (emitPartAsEvent,
- * emitStreamStart), records nested tool events (emitNestedToolEvent), appends parts
- * (appendPartAndEmit) and replays streams (replayStream). It is a second class so that
+ * emitStreamStart), appends parts (appendPartAndEmit) and replays streams (replayStream). It is a second class so that
  * TurnEvents keeps its small dependency set; it reads StreamManager's full stream info.
  *
  * Invariants:
  * - A non-abort event never rejects into its caller: a failing sink is logged.
- * - An attachment applies once: to its part, else to its nested call (persisting only
- *   the run identity), else to a buffered nested call, else it waits in
+ * - An attachment applies once: to its part, else it waits in
  *   pendingWorkflowRunAttachments until appendPartAndEmit takes it.
  */
 import type { LanguageModelV2Usage } from "@ai-sdk/provider";
-import type { NestedToolCall } from "@/common/orpc/schemas/message";
-import type { MCPToolCallDisplay } from "@/common/types/mcp";
 import type { MuxMetadata, MuxReasoningPart } from "@/common/types/message";
 import type {
   CompletedMessagePart,
@@ -47,10 +43,6 @@ import type {
   WorkflowRunToolAttachment,
 } from "@/node/services/turnEngine/types";
 import type { WorkspaceStreamInfo } from "@/node/services/turnEngine/turnState";
-import type {
-  ExecutionScope,
-  ToolCallDisplayRegistry,
-} from "@/node/services/toolCallDisplayRegistry";
 import { markProviderMetadataCostsIncluded } from "@/node/services/turnEngine/UsageLedger";
 import { nodeClock } from "@/node/utils/hostClock";
 export type {
@@ -63,7 +55,6 @@ export interface TurnEventsStream {
   readonly messageId: string;
   parts: CompletedMessagePart[];
   pendingWorkflowRunAttachments: Map<string, WorkflowRunToolAttachment>;
-  pendingNestedCalls: Map<string, NestedToolCall[]>;
 }
 
 export interface TurnEventsDeps<Stream extends TurnEventsStream> {
@@ -121,64 +112,6 @@ export class TurnEvents<Stream extends TurnEventsStream> {
     );
   }
 
-  /**
-   * Emit a nested call's full event sequence (start, workflow attachment, end)
-   * on behalf of its parent part. Used when the renderer could not have applied
-   * the original live events: reconnect replays, and the buffered-merge path in
-   * appendPartAndEmit where the original events raced ahead of the parent part.
-   * The aggregator dedupes re-delivered nested starts by toolCallId.
-   */
-  emitNestedCallEvents(
-    workspaceId: WorkspaceId,
-    messageId: string,
-    parentToolCallId: string,
-    nestedCalls: NestedToolCall[],
-    options: { replay?: boolean; fallbackTimestamp: number }
-  ): void {
-    const isReplay = options.replay === true;
-    for (const nested of nestedCalls) {
-      this.emitTurnEvent({
-        type: "tool-call-start",
-        workspaceId: workspaceId as string,
-        messageId,
-        ...(isReplay ? { replay: true } : {}),
-        toolCallId: nested.toolCallId,
-        toolName: nested.toolName,
-        args: nested.input ?? {},
-        tokens: 0,
-        timestamp: nested.timestamp ?? options.fallbackTimestamp,
-        parentToolCallId,
-      });
-      if (nested.workflowRun != null) {
-        this.emitTurnEvent({
-          type: "workflow-run-attached",
-          workspaceId: workspaceId as string,
-          messageId,
-          ...(isReplay ? { replay: true } : {}),
-          toolCallId: nested.toolCallId,
-          runId: nested.workflowRun.runId,
-          ...(nested.workflowRun.run != null ? { run: nested.workflowRun.run } : {}),
-          timestamp: nested.workflowRun.timestamp,
-        } satisfies WorkflowRunAttachedEvent);
-      }
-      if (nested.state === "output-available") {
-        this.emitTurnEvent({
-          type: "tool-call-end",
-          workspaceId: workspaceId as string,
-          messageId,
-          ...(isReplay ? { replay: true } : {}),
-          toolCallId: nested.toolCallId,
-          toolName: nested.toolName,
-          result: nested.output,
-          ...(nested.mcpServer ? { mcpServer: nested.mcpServer } : {}),
-          // Record time: wall clock until #7282 moves its consumers to HostClock.
-          timestamp: nodeClock.nowMs(),
-          parentToolCallId,
-        });
-      }
-    }
-  }
-
   private getWorkflowRunAttachment(event: WorkflowRunAttachedEvent): WorkflowRunToolAttachment {
     return {
       runId: event.runId,
@@ -233,18 +166,6 @@ export class TurnEvents<Stream extends TurnEventsStream> {
       (part) => part.type === "dynamic-tool" && part.toolCallId === event.toolCallId
     );
     if (partIndex === -1) {
-      // Kernel-launched workflows target a NESTED call persisted on a
-      // code_execution part (see emitNestedToolEvent), not a top-level part.
-      if (
-        await this.attachWorkflowRunToNestedCall(
-          workspaceId,
-          streamInfo,
-          event.toolCallId,
-          attachment
-        )
-      ) {
-        return true;
-      }
       (streamInfo.pendingWorkflowRunAttachments ??= new Map()).set(event.toolCallId, attachment);
       return true;
     }
@@ -262,60 +183,6 @@ export class TurnEvents<Stream extends TurnEventsStream> {
 
     await this.deps.flushPartialWrite(workspaceId, streamInfo);
     return true;
-  }
-
-  /**
-   * A nested call's persisted attachment keeps only the run identity: the full
-   * WorkflowRunRecord carries the workflow source and invocation args, which
-   * would ride into partial.json unbounded and defeat the kernel record caps
-   * that already replaced the nested args/result with markers. The frontend
-   * re-fetches the durable run by runId. (The live workflow-run-attached event
-   * still carries the full run snapshot.)
-   */
-  private static toNestedWorkflowRunAttachment(
-    attachment: WorkflowRunToolAttachment
-  ): WorkflowRunToolAttachment {
-    return { runId: attachment.runId, timestamp: attachment.timestamp };
-  }
-
-  /**
-   * Persist a workflow run attachment onto the nested call record it targets,
-   * so a kernel-launched run's identity survives reload even when kernel
-   * bounding replaced the nested args/result with a marker. The live event
-   * still reaches the frontend through the normal emit path.
-   */
-  private async attachWorkflowRunToNestedCall(
-    workspaceId: WorkspaceId,
-    streamInfo: Stream,
-    toolCallId: string,
-    attachment: WorkflowRunToolAttachment
-  ): Promise<boolean> {
-    const nestedAttachment = TurnEvents.toNestedWorkflowRunAttachment(attachment);
-    for (const part of streamInfo.parts) {
-      if (part.type !== "dynamic-tool") {
-        continue;
-      }
-      const parentPart = part as { nestedCalls?: NestedToolCall[] };
-      const nestedCalls = parentPart.nestedCalls;
-      const nestedIndex =
-        nestedCalls?.findIndex((nested) => nested.toolCallId === toolCallId) ?? -1;
-      if (nestedCalls == null || nestedIndex === -1) {
-        continue;
-      }
-      nestedCalls[nestedIndex] = { ...nestedCalls[nestedIndex], workflowRun: nestedAttachment };
-      await this.deps.flushPartialWrite(workspaceId, streamInfo);
-      return true;
-    }
-    // The nested record may still be buffered because its parent part has not
-    // landed yet; attach there so the merge in appendPartAndEmit persists it.
-    for (const buffered of streamInfo.pendingNestedCalls?.values() ?? []) {
-      const nestedIndex = buffered.findIndex((nested) => nested.toolCallId === toolCallId);
-      if (nestedIndex !== -1) {
-        buffered[nestedIndex] = { ...buffered[nestedIndex], workflowRun: nestedAttachment };
-        return true;
-      }
-    }
-    return false;
   }
 }
 
@@ -360,56 +227,11 @@ export function buildUsageDeltaEvent(opts: {
   };
 }
 
-/** A tool call that PTC code_execution made, as its kernel reports it. */
-export interface NestedToolEvent {
-  type: "tool-call-start" | "tool-call-end";
-  callId: string;
-  toolName: string;
-  args: unknown;
-  parentToolCallId: string;
-  startTime: number;
-  endTime?: number;
-  result?: unknown;
-  error?: string;
-}
-
-/**
- * Apply a nested tool event to its parent's nested-call records (on the parent part, or
- * buffered until it lands): a start adds a record, an end completes the matching one.
- */
-export function applyNestedToolEvent(
-  nestedCalls: NestedToolCall[],
-  event: NestedToolEvent,
-  args: unknown,
-  mcpServer: MCPToolCallDisplay | undefined
-): void {
-  if (event.type === "tool-call-start") {
-    nestedCalls.push({
-      toolCallId: event.callId,
-      toolName: event.toolName,
-      input: args,
-      state: "input-available",
-      timestamp: event.startTime,
-    });
-  } else if (event.type === "tool-call-end") {
-    const idx = nestedCalls.findIndex((n) => n.toolCallId === event.callId);
-    if (idx !== -1) {
-      nestedCalls[idx] = {
-        ...nestedCalls[idx],
-        output: event.result ?? (event.error ? { error: event.error } : undefined),
-        ...(mcpServer ? { mcpServer } : {}),
-        state: "output-available",
-      };
-    }
-  }
-}
-
 /** What appendPartAndEmit persists for a part, and what raced ahead of a tool part. */
 interface ToolPartArrivals {
   partToPersist: CompletedMessagePart;
   pendingAttachment?: WorkflowRunToolAttachment;
   pendingExecutionStart?: number;
-  bufferedNestedCalls?: NestedToolCall[];
 }
 
 /** A reasoning part's Anthropic signature: rows of the oldest builds hold it in `signature` alone. */
@@ -500,7 +322,7 @@ export function shouldReplayPartAfter(
   return false;
 }
 
-/** The tool-part rules of shouldReplayPartAfter (completion, attachment, nested, execute start). */
+/** The tool-part rules of shouldReplayPartAfter (completion, attachment, execute start). */
 function shouldReplayToolPartAfter(
   part: DynamicToolCompletedMessagePart,
   afterTimestamp: number,
@@ -509,19 +331,6 @@ function shouldReplayToolPartAfter(
 ): boolean {
   const workflowRunAttachedAt = part.workflowRun?.timestamp;
   if (workflowRunAttachedAt !== undefined && workflowRunAttachedAt > afterTimestamp) {
-    return true;
-  }
-
-  // Nested kernel calls carry their own activity (start or workflow
-  // attach) after the cursor even while the parent part's own
-  // timestamps are older; replay the parent so emitPartAsEvent can
-  // rebuild the nested rows.
-  const nestedCalls = (part as { nestedCalls?: NestedToolCall[] }).nestedCalls ?? [];
-  if (
-    nestedCalls.some((nested) =>
-      nestedCallChangedAfter(nested, afterTimestamp, streamInfo.toolCompletionTimestamps)
-    )
-  ) {
     return true;
   }
 
@@ -552,33 +361,9 @@ function shouldReplayToolPartAfter(
   return false;
 }
 
-/** A nested call started, got its workflow run, or completed after the cursor. */
-function nestedCallChangedAfter(
-  nested: NestedToolCall,
-  afterTimestamp: number,
-  toolCompletionTimestamps: ReadonlyMap<string, number>
-): boolean {
-  return (
-    // Legacy rows can miss the timestamp; replay defensively.
-    nested.timestamp === undefined ||
-    nested.timestamp > afterTimestamp ||
-    (nested.workflowRun != null && nested.workflowRun.timestamp > afterTimestamp) ||
-    // The nested record stores no end time, so a call that
-    // completed while the renderer was disconnected is only
-    // visible through the recorded completion timestamp.
-    // Missing entry => replay defensively; re-delivered nested
-    // events are deduped by the aggregator.
-    (nested.state === "output-available" &&
-      (toolCompletionTimestamps.get(nested.toolCallId) ?? Number.POSITIVE_INFINITY) >
-        afterTimestamp)
-  );
-}
-
-/** What TurnEventEmitter reads from StreamManager: its stream lookup, tokenizer and partial writes. */
+/** What TurnEventEmitter reads from StreamManager: its tokenizer and partial writes. */
 export interface TurnEventEmitterDeps {
   readonly tokenTracker: StreamManagerTokenTracker;
-  readonly toolCallDisplayRegistry: Pick<ToolCallDisplayRegistry, "take">;
-  readonly getStream: (workspaceId: WorkspaceId) => WorkspaceStreamInfo | undefined;
   /** Writes the stream's partial.json now (StreamManager.flushPartialWrite). */
   readonly flushPartialWrite: (
     workspaceId: WorkspaceId,
@@ -594,7 +379,7 @@ export interface TurnEventEmitterDeps {
 }
 
 /**
- * Builds and emits a turn's part, stream-start and nested tool events through TurnEvents,
+ * Builds and emits a turn's part and stream-start events through TurnEvents,
  * appends parts to the stream, and replays a running stream to a reconnecting subscriber.
  */
 export class TurnEventEmitter {
@@ -650,7 +435,7 @@ export class TurnEventEmitter {
     }
   }
 
-  /** The tool-part branch of emitPartAsEvent: start, attachment, nested calls, then end. */
+  /** The tool-part branch of emitPartAsEvent: start, attachment, then end. */
   private async emitToolPartAsEvent(
     workspaceId: WorkspaceId,
     messageId: string,
@@ -690,18 +475,6 @@ export class TurnEventEmitter {
       } satisfies WorkflowRunAttachedEvent);
     }
 
-    // Replays rebuild renderer state from persisted parts, but nested kernel
-    // calls (and their workflow run identities) live on the parent part and
-    // are only ever live-emitted by emitNestedToolEvent; without re-emitting
-    // them here a reconnect rebuilds the code_execution card without its
-    // nested rows. Live appends never carry nestedCalls (buffered nested
-    // records merge after this emit), so this only fires on replay in practice.
-    const nestedCalls = (part as { nestedCalls?: NestedToolCall[] }).nestedCalls ?? [];
-    this.turnEvents.emitNestedCallEvents(workspaceId, messageId, part.toolCallId, nestedCalls, {
-      replay: isReplay,
-      fallbackTimestamp: timestamp,
-    });
-
     // If tool has output, emit completion
     if (part.state === "output-available") {
       this.turnEvents.emitTurnEvent({
@@ -720,8 +493,8 @@ export class TurnEventEmitter {
   }
 
   /**
-   * Take what raced ahead of a tool part (a workflow-run attachment, the execute() start,
-   * buffered nested calls) and fold it into the part that appendPartAndEmit persists.
+   * Take what raced ahead of a tool part (a workflow-run attachment, the execute() start)
+   * and fold it into the part that appendPartAndEmit persists.
    */
   private takeToolPartArrivals(
     streamInfo: WorkspaceStreamInfo,
@@ -737,29 +510,17 @@ export class TurnEventEmitter {
     if (pendingExecutionStart !== undefined) {
       streamInfo.pendingToolExecutionStarts.delete(part.toolCallId);
     }
-    // Nested kernel events may have arrived (and been buffered) in the same
-    // race window; merge them so they persist with the parent part. Their
-    // live events already reached the frontend at emission time.
-    const bufferedNestedCalls = streamInfo.pendingNestedCalls?.get(part.toolCallId);
-    if (bufferedNestedCalls !== undefined) {
-      streamInfo.pendingNestedCalls.delete(part.toolCallId);
-    }
     let partToPersist: CompletedMessagePart = part;
-    if (
-      pendingAttachment != null ||
-      pendingExecutionStart !== undefined ||
-      bufferedNestedCalls !== undefined
-    ) {
+    if (pendingAttachment != null || pendingExecutionStart !== undefined) {
       partToPersist = {
         ...part,
         ...(pendingAttachment != null ? { workflowRun: pendingAttachment } : {}),
         ...(pendingExecutionStart !== undefined
           ? { executionStartedAt: pendingExecutionStart }
           : {}),
-        ...(bufferedNestedCalls !== undefined ? { nestedCalls: bufferedNestedCalls } : {}),
       };
     }
-    return { partToPersist, pendingAttachment, pendingExecutionStart, bufferedNestedCalls };
+    return { partToPersist, pendingAttachment, pendingExecutionStart };
   }
 
   async appendPartAndEmit(
@@ -781,8 +542,7 @@ export class TurnEventEmitter {
         part.type === "dynamic-tool"
           ? this.takeToolPartArrivals(streamInfo, part)
           : { partToPersist: part };
-      const { partToPersist, pendingAttachment, pendingExecutionStart, bufferedNestedCalls } =
-        arrivals;
+      const { partToPersist, pendingAttachment, pendingExecutionStart } = arrivals;
       streamInfo.parts.push(partToPersist);
       if (part.type === "reasoning") this.deps.turnReplayOffAfterServerTool(streamInfo);
       if (pendingExecutionStart !== undefined && part.type === "dynamic-tool") {
@@ -793,24 +553,6 @@ export class TurnEventEmitter {
           toolCallId: part.toolCallId,
           timestamp: pendingExecutionStart,
         } satisfies ToolCallExecutionStartEvent);
-      }
-      if (bufferedNestedCalls !== undefined && part.type === "dynamic-tool") {
-        if (pendingAttachment == null) {
-          // Buffered nested calls can carry a workflow run identity that must
-          // survive an interrupt; don't wait for the debounced write.
-          await this.deps.flushPartialWrite(workspaceId, streamInfo);
-        }
-        // The original nested events raced ahead of the parent part, so the
-        // renderer dropped them (it refuses parented events with no parent
-        // row); re-deliver them now that the parent start has been emitted.
-        this.turnEvents.emitNestedCallEvents(
-          workspaceId,
-          streamInfo.messageId,
-          part.toolCallId,
-          bufferedNestedCalls,
-          // Record time: wall clock until #7282 moves its consumers to HostClock.
-          { fallbackTimestamp: part.timestamp ?? nodeClock.nowMs() }
-        );
       }
       if (pendingAttachment != null && part.type === "dynamic-tool") {
         await this.deps.flushPartialWrite(workspaceId, streamInfo);
@@ -824,110 +566,6 @@ export class TurnEventEmitter {
         void this.deps.schedulePartialWrite(workspaceId, streamInfo);
       }
     }
-  }
-
-  /**
-   * Persist a nested tool event on its parent part, or buffer it until the part lands.
-   * Also records a nested completion time for incremental replay.
-   */
-  private recordNestedToolEvent(
-    workspaceId: string,
-    streamInfo: WorkspaceStreamInfo,
-    event: NestedToolEvent,
-    args: unknown,
-    mcpServer: MCPToolCallDisplay | undefined
-  ): void {
-    if (event.type === "tool-call-end") {
-      // Nested records never store an end time, so incremental replay needs
-      // this to notice a nested call that completed while the renderer was
-      // disconnected (same mechanism as top-level tool completions).
-      streamInfo.toolCompletionTimestamps.set(
-        event.callId,
-        // Record time: wall clock until #7282 moves its consumers to HostClock.
-        event.endTime ?? nodeClock.nowMs()
-      );
-    }
-    const parentPartIndex = streamInfo.parts.findIndex(
-      (p): p is CompletedMessagePart & { type: "dynamic-tool"; toolCallId: string } =>
-        p.type === "dynamic-tool" && "toolCallId" in p && p.toolCallId === event.parentToolCallId
-    );
-
-    if (parentPartIndex !== -1) {
-      const parentPart = streamInfo.parts[parentPartIndex] as { nestedCalls?: NestedToolCall[] };
-      const nestedCalls = parentPart.nestedCalls ?? [];
-
-      applyNestedToolEvent(nestedCalls, event, args, mcpServer);
-
-      parentPart.nestedCalls = nestedCalls;
-
-      // Schedule partial write so nested calls survive crashes
-      void this.deps.schedulePartialWrite(workspaceId as WorkspaceId, streamInfo);
-    } else {
-      // execute() can win the race against the fullStream consumer (same window as
-      // pendingToolExecutionStarts): buffer the nested record and merge it when the
-      // parent part lands, instead of silently dropping it from persistence.
-      const pendingNestedCalls = streamInfo.pendingNestedCalls;
-      const buffered = pendingNestedCalls.get(event.parentToolCallId) ?? [];
-      applyNestedToolEvent(buffered, event, args, mcpServer);
-      pendingNestedCalls.set(event.parentToolCallId, buffered);
-    }
-  }
-
-  /**
-   * Emit nested tool events from PTC code_execution.
-   * These are forwarded to the frontend via the same event channel as regular tool events.
-   * The parentToolCallId field identifies which code_execution call spawned this nested call.
-   *
-   * Also persists nested calls to streamInfo.parts so they survive interruption/reload.
-   */
-  emitNestedToolEvent(scope: ExecutionScope, event: NestedToolEvent): void {
-    const { workspaceId, messageId } = scope;
-    // Kernel guests can call capabilities with zero arguments. JSON.stringify
-    // drops an `args: undefined` key, and the wire schema requires args on
-    // tool-call-start, so an unnormalized event would fail oRPC output
-    // validation and kill every live onChat subscription. Normalize to {} —
-    // the same shape a provider zero-arg tool call carries.
-    const args = event.args === undefined ? {} : event.args;
-
-    // Persist nested calls to streamInfo.parts for crash/interrupt resilience.
-    // A stale producer may still emit, but must never consume another turn's branding.
-    const streamInfo = this.deps.getStream(workspaceId as WorkspaceId);
-    const mcpServer =
-      event.type === "tool-call-end" && streamInfo?.executionScope === scope
-        ? this.deps.toolCallDisplayRegistry.take(scope, event.callId)
-        : undefined;
-    if (streamInfo) {
-      this.recordNestedToolEvent(workspaceId, streamInfo, event, args, mcpServer);
-    }
-
-    // Emit to frontend
-    if (event.type === "tool-call-start") {
-      this.turnEvents.emitTurnEvent({
-        type: "tool-call-start",
-        workspaceId,
-        messageId,
-        toolCallId: event.callId,
-        toolName: event.toolName,
-        args,
-        tokens: 0, // Nested calls don't count toward stream tokens
-        timestamp: event.startTime,
-        parentToolCallId: event.parentToolCallId,
-      });
-    } else if (event.type === "tool-call-end") {
-      this.turnEvents.emitTurnEvent({
-        type: "tool-call-end",
-        workspaceId,
-        messageId,
-        toolCallId: event.callId,
-        toolName: event.toolName,
-        result: event.result ?? (event.error ? { error: event.error } : undefined),
-        ...(mcpServer ? { mcpServer } : {}),
-        // eslint-disable-next-line @typescript-eslint/no-non-null-assertion -- legacy site from before the ban; remove when touching this line
-        timestamp: event.endTime!,
-        parentToolCallId: event.parentToolCallId,
-      });
-    }
-    // Console events are not streamed (appear in final result only)
   }
 
   emitStreamStart(

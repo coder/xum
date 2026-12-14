@@ -9,7 +9,6 @@ import type { ReactNode } from "react";
 import { BackgroundBashProvider } from "@/browser/contexts/BackgroundBashContext";
 import { ThemeProvider } from "@/browser/contexts/ThemeContext";
 import { StreamingMessageAggregator } from "@/browser/utils/messages/StreamingMessageAggregator";
-import { NestedToolRenderer } from "@/browser/features/Tools/Shared/NestedToolRenderer";
 import { MAX_TOOL_PAYLOAD_JSON_DEPTH } from "@/constants/json";
 import { createMuxMessage, type DisplayedMessage, type MuxMessage } from "@/common/types/message";
 import {
@@ -89,7 +88,7 @@ function replayToolRows(): Map<string, ToolRow> {
     },
     {
       type: "dynamic-tool",
-      toolCallId: "ptc",
+      toolCallId: "old-code-execution",
       toolName: "code_execution",
       state: "output-available",
       input: { code: "await mux.bash({ script: 'cat huge.json' })" },
@@ -163,44 +162,19 @@ describe("ToolMessage with depth-rejected persisted payloads", () => {
     await expectGenericPlaceholderCard(renderTool(plan!), "propose_plan");
   });
 
-  test("keeps a healthy code_execution card and isolates a rejected nested call", async () => {
-    const ptc = replayToolRows().get("ptc");
-    const nested = ptc?.nestedCalls ?? [];
-    expect(nested.map((call) => call.output === TOOL_PAYLOAD_DEPTH_REJECTION)).toEqual([
-      true,
-      false,
-    ]);
+  test("bounds an old code_execution row's nested calls and shows the row on the generic card", async () => {
+    // code_execution is removed, so its saved rows render on the generic card; a nested
+    // payload past the depth bound is still replaced, while its healthy sibling is kept.
+    const row = replayToolRows().get("old-code-execution");
+    expect(
+      (row?.nestedCalls ?? []).map((call) => call.output === TOOL_PAYLOAD_DEPTH_REJECTION)
+    ).toEqual([true, false]);
 
-    // The parent card renders (its own output is healthy).
-    const view = renderTool(ptc!);
-    expect(view.container.textContent).not.toBe("");
-    cleanup();
-
-    const rejected = render(
-      <Providers>
-        <NestedToolRenderer
-          toolName={nested[0].toolName}
-          input={nested[0].input}
-          output={nested[0].output}
-          status="completed"
-        />
-      </Providers>
-    );
-    await expectGenericPlaceholderCard(rejected, "bash");
-    cleanup();
-
-    // Its healthy sibling keeps the specialized bash card (script in the header).
-    const healthy = render(
-      <Providers>
-        <NestedToolRenderer
-          toolName={nested[1].toolName}
-          input={nested[1].input}
-          output={nested[1].output}
-          status="completed"
-        />
-      </Providers>
-    );
-    expect(healthy.container.textContent).toContain("echo nested");
+    const view = renderTool(row!);
+    fireEvent.click(view.getByText("code_execution"));
+    await waitFor(() => {
+      expect(view.container.textContent).toContain("Arguments");
+    });
   });
 
   test("ordinary results keep their specialized cards", () => {

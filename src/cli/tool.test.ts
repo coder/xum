@@ -12,7 +12,7 @@ import { sanitizeMCPToolsForOpenAI } from "@/common/utils/tools/schemaSanitizer"
 import { createMCPClient, type MCPClientHandle } from "@/node/services/mcpClient";
 import { wrapMCPTools } from "@/node/services/mcpServerManager";
 import { DisposableTempDir } from "@/node/services/tempDir";
-import { applyToolPolicyAndExperiments } from "@/node/services/toolAssembly";
+import { applyToolPolicyAndGrants } from "@/node/services/toolAssembly";
 import { createBashTool } from "@/node/services/tools/bash";
 import { createTestToolConfig } from "@/node/services/tools/testHelpers";
 import { createTodoReadTool, createTodoWriteTool } from "@/node/services/tools/todo";
@@ -137,13 +137,12 @@ beforeAll(async () => {
   );
   // As `xum run` disables todo_write: the turn still advertises it, as a stub that refuses.
   const policy = [{ regex_match: "denied", action: "disable" as const }];
-  const assembled = await applyToolPolicyAndExperiments({
-    allTools: { denied: paged },
+  const assembled = applyToolPolicyAndGrants({
+    allTools: { denied: paged, paged },
     effectiveToolPolicy: policy,
     switchableAgentToolPolicies: [[]],
     callerToolPolicy: policy,
     activeAgentId: "exec",
-    emitNestedToolEvent: () => undefined,
   });
   const turnTools: Record<string, Tool> = {
     ...assembled,

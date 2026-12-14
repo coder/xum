@@ -804,59 +804,18 @@ struct PRBadgeStoreTests {
     }
 }
 
-/// Where the badges sit in the chat bar's fold (#8568/#8574): they fold into the ⋯ menu before
-/// the bell, so a workspace PR never displaces the bar's controls. A side chat has no ⋯ menu and
-/// shows no badges.
 struct PRBadgeFoldTests {
-    @Test func fullRoomShowsTheBadgesBesideTheControls() {
-        let fold = ChatTopBarFolding.fold(forRoom: 380, hasPRBadge: true, hasStackBadge: true)
-        #expect(fold.showsPRBadge)
+    @Test func aWideBarKeepsTheStackBesideTheControls() {
+        let fold = ChatTopBarFolding.fold(forRoom: 330, hasStackBadge: true)
         #expect(fold.showsStackBadge)
-        #expect(fold.showsBell)
-        #expect(fold.showsInfo)
-        #expect(fold.showsTitle)
+        #expect(fold.showsBell && fold.showsInfo && fold.showsTitle)
     }
 
-    @Test func onTheDuoCoverTheBadgesFoldBeforeTheBell() {
-        // About 266 pt of room with no Live Activity: the badges give way first.
-        let fold = ChatTopBarFolding.fold(forRoom: 266, hasPRBadge: true, hasStackBadge: true)
-        #expect(!fold.showsPRBadge)
+    @Test(arguments: [266, 213])
+    func onTheDuoCoverTheStackFoldsBeforeControls(room: CGFloat) {
+        let fold = ChatTopBarFolding.fold(forRoom: room, hasStackBadge: true)
         #expect(!fold.showsStackBadge)
-        #expect(fold.showsBell)
-        #expect(fold.showsInfo)
-        #expect(fold.showsTitle)
-        // With no badge data the bar folds exactly as before the badges existed.
-        let bare = ChatTopBarFolding.fold(forRoom: 266)
-        #expect(bare.showsBell)
-        #expect(bare.showsInfo)
-        #expect(bare.showsTitle)
-    }
-
-    @Test func oneLiveActivityStillCollapsesTheBellAfterTheBadges() {
-        let fold = ChatTopBarFolding.fold(forRoom: 213, hasPRBadge: true, hasStackBadge: true)
-        #expect(!fold.showsPRBadge)
-        #expect(!fold.showsStackBadge)
-        #expect(!fold.showsBell)
-        #expect(fold.showsInfo)
-        #expect(fold.showsTitle)
-    }
-
-    @Test func onlyTheStackBadgeFoldsWhenItIsTheTightest() {
-        // Room enough for the PR badge but not for both: the stack badge folds alone.
-        let fold = ChatTopBarFolding.fold(forRoom: 330, hasPRBadge: true, hasStackBadge: true)
-        #expect(fold.showsPRBadge)
-        #expect(!fold.showsStackBadge)
-        #expect(fold.showsBell)
-        #expect(fold.showsInfo)
-        #expect(fold.showsTitle)
-    }
-
-    @Test func aFiveDigitPRNumberNeedsMoreRoomThanAFourDigitOne() {
-        // The 7.5 pt a fifth digit adds is exactly the window where the fold differs.
-        let four = ChatTopBarFolding.fold(forRoom: 310, hasPRBadge: true, prNumberDigits: 4)
-        #expect(four.showsPRBadge)
-        let five = ChatTopBarFolding.fold(forRoom: 310, hasPRBadge: true, prNumberDigits: 5)
-        #expect(!five.showsPRBadge)
+        #expect(fold == ChatTopBarFolding.fold(forRoom: room))
     }
 }
 

@@ -1639,9 +1639,8 @@ export function buildCoreSources(p: BuildSourcesParams): Array<() => CommandActi
         },
       });
       // Truncation failures — including partial ones where history was
-      // deleted but durable cleanup (e.g. sandbox kernel invalidation)
-      // failed — must surface instead of silently resolving as success
-      // (mirrors the Reset Context action above).
+      // deleted but durable cleanup failed — must surface instead of
+      // silently resolving as success (mirrors the Reset Context action above).
       const runTruncate = async (percentage: number) => {
         assertTranscriptMutationAllowed();
         const result = await p.api?.workspace.truncateHistory({ workspaceId: id, percentage });

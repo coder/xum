@@ -24,7 +24,6 @@ const bashOnlyTurn: ToolModeInput = {
   planLike: false,
   desktop: false,
   bashAllowed: true,
-  ptcEnabled: false,
 };
 
 const local = (description: string): Tool =>
@@ -34,8 +33,6 @@ describe("resolveToolMode", () => {
   it("runs bash-only when every condition holds, on local and worktree runtimes", () => {
     expect(resolveToolMode(bashOnlyTurn)).toBe("bashOnly");
     expect(resolveToolMode({ ...bashOnlyTurn, runtimeType: "local" })).toBe("bashOnly");
-    // Bash-only and PTC are exclusive: bash-only wins.
-    expect(resolveToolMode({ ...bashOnlyTurn, ptcEnabled: true })).toBe("bashOnly");
   });
 
   it("falls back to the mode the turn has with the experiment off when a condition fails", () => {
@@ -54,12 +51,11 @@ describe("resolveToolMode", () => {
     ];
     for (const miss of misses) {
       expect(resolveToolMode({ ...bashOnlyTurn, ...miss })).toBe("flat");
-      expect(resolveToolMode({ ...bashOnlyTurn, ...miss, ptcEnabled: true })).toBe("ptc");
     }
   });
 
   it("gives side chats flat tools and XUM_DISABLE_AGENT_TOOLS no tools, whatever else holds", () => {
-    expect(resolveToolMode({ ...bashOnlyTurn, sideChat: true, ptcEnabled: true })).toBe("flat");
+    expect(resolveToolMode({ ...bashOnlyTurn, sideChat: true })).toBe("flat");
     expect(resolveToolMode({ ...bashOnlyTurn, agentToolsDisabled: true, sideChat: true })).toBe(
       "none"
     );
@@ -131,7 +127,6 @@ describe("resolveTurnToolMode", () => {
       isSubagentWorkspace: false,
       effectiveToolPolicy: undefined,
       callerToolPolicy: undefined,
-      ptcEnabled: false,
       ...overrides,
     });
 

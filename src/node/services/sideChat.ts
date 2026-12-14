@@ -133,8 +133,6 @@ export const SIDE_CHAT_TOOL_GRANTS: CapabilityGrants = {
       "task_send_message",
     ],
   },
-  vars: false,
-  hostEvents: false,
 };
 
 export function sideChatCapabilityGrants(

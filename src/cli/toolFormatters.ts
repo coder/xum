@@ -203,18 +203,6 @@ function formatAgentSkillReadStart(_toolName: string, args: unknown): string | n
   return `📚 ${chalk.cyan(skillArgs.name)}`;
 }
 
-function formatCodeExecutionStart(_toolName: string, args: unknown): string | null {
-  const codeArgs = args as { code?: string };
-  if (!codeArgs?.code) return null;
-
-  // Show first line or truncated preview of code
-  const firstLine = codeArgs.code.split("\n")[0];
-  const maxLen = 60;
-  const preview = firstLine.length > maxLen ? firstLine.slice(0, maxLen) + "…" : firstLine;
-
-  return `🧮 ${chalk.yellow(preview)}`;
-}
-
 // ============================================================================
 // Tool End Formatters
 // ============================================================================
@@ -376,26 +364,6 @@ function formatWebFetchEnd(_toolName: string, _args: unknown, result: unknown): 
   return null;
 }
 
-function formatCodeExecutionEnd(_toolName: string, _args: unknown, result: unknown): string | null {
-  if (result === undefined || result === null) return null;
-
-  // Code execution results can be complex - show truncated summary
-  const resultStr = typeof result === "string" ? result : renderUnknown(result);
-  const lines = resultStr.split("\n");
-  const maxLines = 10;
-  const truncated = lines.length > maxLines;
-  const displayLines = truncated ? lines.slice(0, maxLines) : lines;
-
-  let output = chalk.green("✓");
-  if (displayLines.join("").trim()) {
-    output += "\n" + indent(chalk.dim(displayLines.join("\n")));
-    if (truncated) {
-      output += "\n" + indent(chalk.dim(`... ${lines.length - maxLines} more lines`));
-    }
-  }
-  return output;
-}
-
 /** Simple success/error marker for inline tools that don't need detailed result formatting */
 function formatSimpleSuccessEnd(_toolName: string, _args: unknown, result: unknown): string | null {
   // Check for error results
@@ -440,11 +408,6 @@ const toolFormatters: Record<string, ToolFormatterBinding> = {
   set_exit_code: { start: formatSetExitCodeStart, end: formatSimpleSuccessEnd },
   agent_skill_read: { start: formatAgentSkillReadStart, end: formatSimpleSuccessEnd },
   agent_skill_read_file: { start: formatAgentSkillReadStart, end: formatSimpleSuccessEnd },
-  code_execution: {
-    start: formatCodeExecutionStart,
-    end: formatCodeExecutionEnd,
-    multilineResult: true,
-  },
 };
 
 /**

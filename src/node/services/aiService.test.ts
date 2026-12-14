@@ -639,12 +639,8 @@ describe("AIService side-chat tool ceiling", () => {
           const metadata = createLocalWorkspaceMetadata("tool-ceiling", testHistory.tempDir, {
             ...(sideChat ? { sideChatParentWorkspaceId: "main-workspace" } : {}),
           });
-          const experimentsService = await experimentsServiceWith(testHistory.tempDir, [
-            EXPERIMENT_IDS.PROGRAMMATIC_TOOL_CALLING,
-          ]);
           const harness = createBasicAIService(testHistory.tempDir, {
             historyService: testHistory.historyService,
-            experimentsService,
           });
           const read = mock(() => Promise.resolve({ contents: "local file contents" }));
           const mutate = mock(() => Promise.resolve({ changed: true }));
@@ -694,7 +690,6 @@ describe("AIService side-chat tool ceiling", () => {
             task_list: mutatingTool,
             task_send_message: mutatingTool,
             extra_mutation: mutatingTool,
-            code_execution: mutatingTool,
           };
           const listServers = mock(() => Promise.resolve({}));
           const getToolsForWorkspace = mock(() =>
@@ -732,7 +727,6 @@ describe("AIService side-chat tool ceiling", () => {
                 ...ctx.tools,
                 hook_mutation: mutatingTool,
                 web_search: nativeTool,
-                ...(sideChat ? { code_execution: mutatingTool } : {}),
               };
             },
             { workspaceId: metadata.id }
@@ -771,8 +765,6 @@ describe("AIService side-chat tool ceiling", () => {
               expect(started.toolSearchState).toBeUndefined();
               expect(buildRequiredToolPatterns(started.toolPolicy)).toHaveLength(0);
             } else {
-              expect(tools.code_execution).toBeDefined();
-              expect(tools.code_execution).not.toBe(mutatingTool);
               expect(tools.bash).toBeDefined();
               expect(tools.hook_mutation).toBeDefined();
               expect(tools.native_search).toBeDefined();
@@ -782,7 +774,6 @@ describe("AIService side-chat tool ceiling", () => {
           if (sideChat) {
             expect(listServers).not.toHaveBeenCalled();
             expect(getToolsForWorkspace).not.toHaveBeenCalled();
-            expect(beforeHook.every((names) => !names.includes("code_execution"))).toBe(true);
             for (const name of ["file_read", "task_list", "task_send_message"]) {
               const execute = started.tools?.[name]?.execute;
               if (!execute) throw new Error(`Expected granted built-in tool: ${name}`);
@@ -792,7 +783,6 @@ describe("AIService side-chat tool ceiling", () => {
             expect(read).toHaveBeenCalledTimes(3);
           } else {
             expect(getToolsForWorkspace).toHaveBeenCalledTimes(1);
-            expect(beforeHook.every((names) => names.includes("code_execution"))).toBe(true);
           }
           expect(mutate).not.toHaveBeenCalled();
           const history = await harness.historyService.getHistoryFromLatestBoundary(metadata.id);
@@ -1011,7 +1001,7 @@ const ARTIFACT_OFF: ToolPolicy = [{ regex_match: "artifact", action: "disable" }
 describe("AIService layout turn-end nudge", () => {
   afterEach(() => mock.restore());
 
-  async function setup(artifactsOn = true, ptc = false) {
+  async function setup(artifactsOn = true) {
     const testHistory = await createTestHistoryService();
     const projectPath = path.join(testHistory.tempDir, "project");
     await fs.mkdir(projectPath, { recursive: true });
@@ -1027,7 +1017,6 @@ describe("AIService layout turn-end nudge", () => {
     });
     const experimentsService = await experimentsServiceWith(testHistory.tempDir, [
       ...(artifactsOn ? [EXPERIMENT_IDS.ARTIFACTS] : []),
-      ...(ptc ? [EXPERIMENT_IDS.PROGRAMMATIC_TOOL_CALLING] : []),
     ]);
     const harness = createBasicAIService(testHistory.tempDir, {
       historyService: testHistory.historyService,
@@ -1041,7 +1030,7 @@ describe("AIService layout turn-end nudge", () => {
       metadata,
       startStreamCalls,
       allTools: {
-        // An executable tool, as the real one: Programmatic Tool Calling can bridge it.
+        // An executable tool, as the real one.
         artifact: tool({
           description: "publish",
           inputSchema: jsonSchema({ type: "object" }),
@@ -1172,35 +1161,6 @@ describe("AIService layout turn-end nudge", () => {
       removeHook();
       // Without the hook the next turn sends the tool, and the page that stayed due is audited.
       expect(await nudge(undefined, await startTurn())).toBe(LAYOUT_TURN_END_NUDGE);
-    } finally {
-      removeHook();
-      await testHistory.cleanup();
-    }
-  });
-
-  it("audits after a turn that reaches artifact through Programmatic Tool Calling", async () => {
-    const { testHistory, audit, nudge, sentToolNames } = await setup(true, true);
-    try {
-      audit.mockResolvedValue(true);
-      // The request carries code_execution only: the agent publishes with xum.artifact(...).
-      expect(sentToolNames()).toEqual(["code_execution"]);
-      expect(await nudge()).toBe(LAYOUT_TURN_END_NUDGE);
-    } finally {
-      await testHistory.cleanup();
-    }
-  });
-
-  it("does not audit after a PTC turn whose request lost code_execution", async () => {
-    const { testHistory, audit, nudge, startTurn, workspaceId } = await setup(true, true);
-    const removeHook = eventSpine.useBefore("request.assemble", (ctx) => {
-      if (ctx.workspaceId !== workspaceId) return;
-      const { code_execution: _dropped, ...rest } = ctx.tools;
-      ctx.tools = rest;
-    });
-    try {
-      audit.mockResolvedValue(true);
-      expect(await nudge(undefined, await startTurn())).toBeNull();
-      expect(audit).not.toHaveBeenCalled();
     } finally {
       removeHook();
       await testHistory.cleanup();
@@ -1845,9 +1805,7 @@ describe("AIService.streamMessage compaction boundary slicing", () => {
         resolveAgentDefinitionCaches.push(resolveArgs.agentDefinitionCache),
     });
     if (options?.postPolicyTools) {
-      spyOn(toolAssembly, "applyToolPolicyAndExperiments").mockResolvedValue(
-        options.postPolicyTools
-      );
+      spyOn(toolAssembly, "applyToolPolicyAndGrants").mockReturnValue(options.postPolicyTools);
     }
 
     return {
@@ -4389,8 +4347,7 @@ describe("AIService.streamMessage compaction boundary slicing", () => {
     modelString: string,
     toolSearch: boolean,
     muxProviderOptions?: MuxProviderOptions,
-    routeProvider?: ProviderName,
-    ptc?: { activeAgentDeniesCodeExecution?: boolean }
+    routeProvider?: ProviderName
   ) {
     using xumHome = new DisposableTempDir("ai-tool-search-cache");
     const metadata = createLocalWorkspaceMetadata("tool-search-cache", xumHome.path);
@@ -4399,28 +4356,11 @@ describe("AIService.streamMessage compaction boundary slicing", () => {
     const mcpTools: Record<string, Tool> = {
       tracker_list_issues: { ...stubTool, description: NATIVE_DEFERRAL_DESCRIPTION },
     };
-    let experimentsService: ExperimentsService | undefined;
-    if (ptc) {
-      experimentsService = new ExperimentsService({
-        telemetryService: new TelemetryService(xumHome.path),
-        xumHome: xumHome.path,
-      });
-      spyOn(experimentsService, "isExperimentEnabled").mockImplementation(
-        (id) => id === EXPERIMENT_IDS.PROGRAMMATIC_TOOL_CALLING
-      );
-    }
     const harness = createHarness(xumHome.path, metadata, {
       useRequestedModelString: true,
       routeProvider,
-      experimentsService,
     });
     if (!toolSearch) await harness.config.updateToolSearchEnabled(false);
-    if (ptc?.activeAgentDeniesCodeExecution) {
-      const agent = resolvedAgentResultFor(metadata);
-      if (!agent.success) throw new Error("Expected resolved agent");
-      agent.data.effectiveToolPolicy = [{ regex_match: "code_execution", action: "disable" }];
-      spyOn(agentResolution, "resolveAgentForStream").mockResolvedValue(agent);
-    }
     // Mirror getToolsForModel: the search tool exists only with a tool-search runtime.
     harness.getToolsForModelSpy.mockImplementation((_model, config) =>
       Promise.resolve({
@@ -4521,21 +4461,6 @@ describe("AIService.streamMessage compaction boundary slicing", () => {
     expect(on.state?.deferredToolNames.has("tracker_list_issues")).toBe(true);
     expect(on.toolNames).toContain("tool_catalog_search");
     expect(on.deferLoadingNames).toEqual([]);
-  });
-
-  // #7028: a policy that denies code_execution stops PTC, so the MCP tools are
-  // flat again and tool search must defer them as it does without PTC.
-  it("defers MCP tools when a policy turns PTC off", async () => {
-    const withPtc = await startToolSearchStream("openai:gpt-5.2", true, undefined, undefined, {});
-    expect(withPtc.toolNames).toContain("code_execution");
-    expect(withPtc.toolNames).not.toContain("tool_catalog_search");
-
-    const denied = await startToolSearchStream("openai:gpt-5.2", true, undefined, undefined, {
-      activeAgentDeniesCodeExecution: true,
-    });
-    expect(denied.toolNames).not.toContain("code_execution");
-    expect(denied.toolNames).toContain("tool_catalog_search");
-    expect(denied.state?.deferredToolNames.has("tracker_list_issues")).toBe(true);
   });
 
   it("disables tool-search deferral when the user setting is off", async () => {
