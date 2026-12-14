@@ -496,23 +496,6 @@ build-static: ## Copy static assets to dist
 	@cp static/splash.html dist/splash.html
 	@# Not public/service-worker.js: build-renderer's Vite copy is stamped with the build (#6867).
 	@find public -mindepth 1 -maxdepth 1 ! -name service-worker.js -exec cp -r {} dist/ \;
-	@# Copy TypeScript lib files for PTC runtime type validation (es5 through es2023).
-	@# electron-builder ignores .d.ts files by default and this cannot be overridden:
-	@# https://github.com/electron-userland/electron-builder/issues/5064
-	@# Workaround: rename to .d.ts.txt extension to bypass the filter.
-	@mkdir -p dist/typescript-lib
-	@for f in node_modules/typescript/lib/lib.es5.d.ts \
-	          node_modules/typescript/lib/lib.es2015*.d.ts \
-	          node_modules/typescript/lib/lib.es2016*.d.ts \
-	          node_modules/typescript/lib/lib.es2017*.d.ts \
-	          node_modules/typescript/lib/lib.es2018*.d.ts \
-	          node_modules/typescript/lib/lib.es2019*.d.ts \
-	          node_modules/typescript/lib/lib.es2020*.d.ts \
-	          node_modules/typescript/lib/lib.es2021*.d.ts \
-	          node_modules/typescript/lib/lib.es2022*.d.ts \
-	          node_modules/typescript/lib/lib.es2023*.d.ts; do \
-		cp "$$f" "dist/typescript-lib/$$(basename $$f).txt"; \
-	done
 
 build-docker-runtime: build-main build-renderer build-static dist/runtime/server-bundle.js dist/runtime/tokenizer.worker.js dist/runtime/mcpIconDecode.js dist/runtime/analyticsWorker.js dist/runtime/historyIndexWorker.js dist/static/.copied ## Build Docker runtime artifacts
 
@@ -529,7 +512,6 @@ verify-docker-runtime-artifacts: build-docker-runtime ## Verify required Docker 
 	@test -f dist/runtime/historyIndexWorker.js
 	@test -f dist/workers/staticRowTree.worker.js
 	@test -f dist/static/splash.html
-	@test -f dist/typescript-lib/lib.es2023.d.ts.txt
 
 # Bundle server runtime for Docker image to reduce runtime dependencies/image size.
 # Depend on build-main explicitly because dist/cli/server.js is emitted as a side effect.
