@@ -115,6 +115,7 @@ import { TASK_FAMILY_MESSAGE_MAX_CHARS } from "@/constants/taskMessages";
 import {
   INSTANCE_DISCOVERY_DEFAULT_LIMIT,
   INSTANCE_DISCOVERY_MAX_LIMIT,
+  TASK_OUTPUT_SCHEMA_MAX_BYTES,
 } from "@/constants/agentMessaging";
 import {
   AskUserQuestionQuestionSchema,
@@ -468,7 +469,7 @@ const taskToolBaseShape = {
     .record(z.string(), z.unknown())
     .nullish()
     .describe(
-      "JSON Schema (draft-07, object root; only type, properties, required, additionalProperties, items, enum, const, min/max bounds) of a structured result you need: the child must submit a matching object with agent_report, and its report carries it as structuredOutput. Omit for a prose report."
+      `JSON Schema (draft-07, object root, at most ${TASK_OUTPUT_SCHEMA_MAX_BYTES / 1024} KiB; only type, properties, required, additionalProperties, one items schema, enum, const, min/max bounds) of a structured result you need: the child must submit a matching object with agent_report, and its report carries it as structuredOutput. Omit for a prose report.`
     ),
 };
 

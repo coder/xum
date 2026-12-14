@@ -26,6 +26,7 @@ import {
   type TaskCreateResult,
 } from "@/node/services/taskService";
 import { raceWithAbortAndTimeout } from "@/node/utils/concurrency/withTimeout";
+import { TASK_OUTPUT_SCHEMA_MAX_BYTES } from "@/constants/agentMessaging";
 
 import { buildTaskGroupLaunches } from "@/common/utils/tools/taskGroups";
 import {
@@ -866,14 +867,15 @@ const MODEL_SCHEMA_KEYWORDS = new Set([
   "$comment",
 ]);
 
-/** The path of the first keyword outside MODEL_SCHEMA_KEYWORDS in a schema, if any. */
+/**
+ * The path of the first keyword outside MODEL_SCHEMA_KEYWORDS in a schema, or of an items list
+ * (a tuple, one schema per position, whose compile cost grows with the list), if any.
+ */
 function unsupportedKeywordPath(schema: unknown, path: string): string | undefined {
-  if (Array.isArray(schema)) {
-    return firstFound(schema.map((item, index): [unknown, string] => [item, `${path}[${index}]`]));
-  }
   if (schema == null || typeof schema !== "object") return undefined;
   const unsupported = Object.keys(schema).find((key) => !MODEL_SCHEMA_KEYWORDS.has(key));
   if (unsupported != null) return `${path}.${unsupported}`;
+  if (Array.isArray((schema as { items?: unknown }).items)) return `${path}.items`;
   return firstFound(
     Object.entries(schema).flatMap(([key, value]) => subschemasOf(key, value, `${path}.${key}`))
   );
@@ -899,25 +901,32 @@ function firstFound(entries: Array<[unknown, string]>): string | undefined {
 }
 
 /**
- * The create field for a task's output_schema. agent_report takes the schema as its input
- * schema, which providers and the host validator must both accept, so one they reject fails
- * the call. A model picks it, so it may use only MODEL_SCHEMA_KEYWORDS: the host checks the
- * child's result against it in the event loop.
+ * The create field for a task's output_schema. A model picks it, and the host compiles it and
+ * checks the child's result against it in the event loop, so it is capped in size and may use
+ * only MODEL_SCHEMA_KEYWORDS: both checks run before the schema ever reaches Ajv. agent_report
+ * then takes it as its input schema, which providers and the host validator must both accept,
+ * so one they reject fails the call too.
  */
 function taskOutputSchemaField(outputSchema: Record<string, unknown> | null | undefined): {
   taskOutputSchema?: Record<string, unknown>;
 } {
   if (outputSchema == null) return {};
-  const schemaCheck = validateJsonSchemaSubsetSchema(outputSchema, { requireObjectSchema: true });
-  if (!schemaCheck.success) {
+  const bytes = Buffer.byteLength(JSON.stringify(outputSchema), "utf8");
+  if (bytes > TASK_OUTPUT_SCHEMA_MAX_BYTES) {
     throw new Error(
-      `task: output_schema is not a supported JSON Schema: ${formatJsonSchemaValidationErrors(schemaCheck.errors)}`
+      `task: output_schema is ${bytes} bytes of JSON; a model-supplied schema may have at most ${TASK_OUTPUT_SCHEMA_MAX_BYTES}`
     );
   }
   const unsupportedPath = unsupportedKeywordPath(outputSchema, "$");
   if (unsupportedPath != null) {
     throw new Error(
-      `task: output_schema may use only type, properties, required, additionalProperties, items, enum, const, min/max bounds and annotations: ${unsupportedPath}`
+      `task: output_schema may use only type, properties, required, additionalProperties, items (one schema, not a list), enum, const, min/max bounds and annotations: ${unsupportedPath}`
+    );
+  }
+  const schemaCheck = validateJsonSchemaSubsetSchema(outputSchema, { requireObjectSchema: true });
+  if (!schemaCheck.success) {
+    throw new Error(
+      `task: output_schema is not a supported JSON Schema: ${formatJsonSchemaValidationErrors(schemaCheck.errors)}`
     );
   }
   return { taskOutputSchema: outputSchema };
