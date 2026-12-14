@@ -122,7 +122,7 @@ A name outside the core tools grants nothing, because its Xum tools do more than
 
 The rules follow Claude Code:
 
-- With `tools`, the agent gets only the granted Xum tools (within its base, Exec or Explore), and no MCP tools. Xum always keeps `agent_report`, because every sub-agent reports through it.
+- With `tools`, the agent gets only the granted Xum tools (within its base, Exec or Explore), and no MCP tools. A task with a structured-output schema (a workflow step's) always keeps `agent_report`, because it submits that output through it.
 - With `disallowedTools`, the agent gets every tool of its base except the removed ones. If both are set, a tool in both lists is removed.
 - The lists restrict this agent only. If it keeps `Agent` (the task tools), it can spawn sub-agents, which get their own tools, as in Claude Code. To restrict the whole tree, also deny `Agent`, or leave it out of `tools`.
 - If no `tools` entry grants a Xum tool, Xum skips the agent with a warning. Claude Code also refuses to launch such an agent.
@@ -264,14 +264,14 @@ Later rules win, so a child's `remove` can drop something the base enabled, and 
 
 These rules are applied last and cannot be overridden by frontmatter:
 
-| Condition                           | Effect                                                                           |
-| ----------------------------------- | -------------------------------------------------------------------------------- |
-| Subagent workspace                  | `ask_user_question` is disabled.                                                 |
-| Subagent + plan-like chain          | `propose_plan` is required, `agent_report` is disabled.                          |
-| Subagent + non-plan chain           | `agent_report` is available for incremental updates, `propose_plan` is disabled. |
-| Task depth ≥ Max Task Nesting Depth | `task` and `task_.*` are disabled.                                               |
-| Plan agent calling `task`           | Only `agentId: "explore"` may be spawned.                                        |
-| Plan agent editing files            | `file_edit_*` is restricted to the plan file path.                               |
+| Condition                           | Effect                                                                                   |
+| ----------------------------------- | ---------------------------------------------------------------------------------------- |
+| Subagent workspace                  | `ask_user_question` is disabled.                                                         |
+| Subagent + plan-like chain          | `propose_plan` is required, `agent_report` is disabled.                                  |
+| Subagent + non-plan chain           | `propose_plan` is disabled. A task with a structured-output schema keeps `agent_report`. |
+| Task depth ≥ Max Task Nesting Depth | `task` and `task_.*` are disabled.                                                       |
+| Plan agent calling `task`           | Only `agentId: "explore"` may be spawned.                                                |
+| Plan agent editing files            | `file_edit_*` is restricted to the plan file path.                                       |
 
 A chain is "plan-like" when the resolved tool policy enables `propose_plan`.
 

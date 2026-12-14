@@ -1790,9 +1790,12 @@ export const WorkflowResumeToolResultSchema = z
   .strict();
 
 // -----------------------------------------------------------------------------
-// agent_report (explicit subagent -> parent report)
+// agent_report (a task's structured output)
 // -----------------------------------------------------------------------------
 
+// The arguments of the progress calls an older release made (agent_report once also sent
+// updates to the parent); history keeps them. The live tool's input schema is the task's
+// structured-output schema (createAgentReportTool).
 export const AgentReportInlineToolArgsSchema = z
   .object({
     reportMarkdown: z.string().min(1),
@@ -3417,8 +3420,8 @@ export const TOOL_DEFINITIONS = {
   agent_report: {
     ptcExcluded: "Must be top-level for taskService to read args from history",
     description:
-      "Send an incremental update to your parent workspace and wake it, as often as needed, when it should see important progress or a finding before you finish. " +
-      "Not for the final result: your final assistant message completes the task.",
+      "Submit this task's structured output, shaped as the input schema requires. " +
+      "Xum attaches your newest successful call to your final report; the call messages no one, and your final assistant message still completes the task.",
     schema: AgentReportToolArgsSchema,
   },
   timeline_event: {
@@ -3821,6 +3824,7 @@ function whenEnabled(enabled: boolean | undefined, toolNames: string[]): string[
 export function getAvailableTools(
   modelString: string,
   options: {
+    /** Whether agent_report is available (a task with a structured-output schema). */
     enableAgentReport?: boolean;
     /**
      * Whether the RLM family messaging tools (task_message_parent /
@@ -3856,7 +3860,6 @@ export function getAvailableTools(
   } = {}
 ): string[] {
   const [provider] = modelString.split(":");
-  const enableAgentReport = options.enableAgentReport ?? true;
   const enableAnalyticsQuery = options.enableAnalyticsQuery ?? true;
   const enableReviewPane = options.enableReviewPane ?? true;
   const enableGitPatches = options.enableGitPatches ?? true;
@@ -3911,7 +3914,7 @@ export function getAvailableTools(
     "task_workspace_lifecycle",
     "task_list",
     ...whenEnabled(options.enableDynamicWorkflows, ["workflow_run", "workflow_resume"]),
-    ...(enableAgentReport ? ["agent_report"] : []),
+    ...whenEnabled(options.enableAgentReport, ["agent_report"]),
     ...whenEnabled(options.enableFamilyMessaging, ["task_message_parent", "task_message_sibling"]),
     "set_goal",
     "get_goal",

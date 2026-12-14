@@ -3794,7 +3794,7 @@ describe.skipIf(process.platform === "win32")("bash-only calls", () => {
     it("tells a sub-agent that its report waits for the process", async () => {
       await using env = setup("test-bash-only-wait-advice-subagent");
       env.config.noInteractiveUser = true;
-      env.config.enableAgentReport = true;
+      env.config.isSubagent = true;
 
       const result = expectBackground(await env.run(bashOnlyView("sleep 30", asyncAfterMs)));
 

@@ -504,6 +504,7 @@ export function extractToolInstructionsFromSources(
     ...getToolAvailabilityOptions({
       workspaceId: metadata.id,
       parentWorkspaceId: metadata.parentWorkspaceId,
+      hasOutputSchema: metadata.workflowTask?.outputSchema != null,
     }),
     agentInstructions,
   });

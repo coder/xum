@@ -362,12 +362,13 @@ export interface ToolConfiguration {
    * check these plus the live goal status at execution time (#5247).
    */
   goalToolContext?: GoalToolContext;
-  /** Optional JSON Schema subset required by a workflow-spawned task report. */
+  /**
+   * The JSON Schema subset of this task's structured output (a workflow step's). Only a task
+   * with one gets agent_report, whose input schema it is.
+   */
   workflowAgentOutputSchema?: unknown;
-  /** Allow pre-upgrade workflow child tasks with schemas now rejected by strict validation. */
-  allowLegacyInvalidWorkflowAgentOutputSchema?: boolean;
-  /** Enable agent_report tool (only valid for child task workspaces) */
-  enableAgentReport?: boolean;
+  /** A sub-agent (child task) workspace. */
+  isSubagent?: boolean;
   /** A scratch chat (no repository). */
   scratchWorkspace?: boolean;
   /**
@@ -1131,7 +1132,7 @@ function toolAllowlistOptions(
   config: ToolConfiguration
 ): NonNullable<Parameters<typeof getAvailableTools>[1]> {
   return {
-    enableAgentReport: config.enableAgentReport,
+    enableAgentReport: config.workflowAgentOutputSchema != null,
     enableFamilyMessaging: config.enableFamilyMessaging,
     enableAnalyticsQuery: Boolean(config.analyticsService),
     enableDynamicWorkflows: Boolean(config.workflowService),
@@ -1144,10 +1145,9 @@ function toolAllowlistOptions(
     enableStatusUpdate: isStatusUpdateEnabled(config),
     enableToolSearch: Boolean(config.toolSearchRuntime),
     enableMcpPromptGet: Boolean(config.mcpPromptRuntime),
-    // Sub-agents (enableAgentReport is set iff the workspace has a parentWorkspaceId) do not get
-    // the parent's Review pane, which keeps the toolset in sync with the system prompt, and
-    // scratch chats have no repository to review.
-    enableReviewPane: !config.enableAgentReport && !config.scratchWorkspace,
+    // Sub-agents do not get the parent's Review pane, which keeps the toolset in sync with the
+    // system prompt, and scratch chats have no repository to review.
+    enableReviewPane: !config.isSubagent && !config.scratchWorkspace,
     // Scratch sub-agents share the chat's folder and never produce patches.
     enableGitPatches: !config.scratchWorkspace,
   };
@@ -1218,8 +1218,7 @@ export async function getToolsForModel(
   };
 
   // HeartbeatService intentionally skips child task workspaces.
-  const shouldExposeHeartbeatTool =
-    config.workspaceHeartbeatService != null && !config.enableAgentReport;
+  const shouldExposeHeartbeatTool = config.workspaceHeartbeatService != null && !config.isSubagent;
 
   // Non-runtime tools execute immediately (no init wait needed)
   // Note: Tool availability is controlled by agent tool policy (allowlist), not mode checks here.
@@ -1267,7 +1266,9 @@ export async function getToolsForModel(
           workflow_resume: createWorkflowResumeTool(config),
         }
       : {}),
-    ...(config.enableAgentReport ? { agent_report: createAgentReportTool(config) } : {}),
+    ...(config.workflowAgentOutputSchema != null
+      ? { agent_report: createAgentReportTool(config) }
+      : {}),
     // RLM family messaging: children talk back to their parent and coordinate with
     // same-parent siblings. Absent unless the child was spawned under the rlm experiment.
     ...(config.enableFamilyMessaging

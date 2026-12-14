@@ -3456,8 +3456,7 @@ export class TurnRequestBuilder {
       goalKickoffModel: modelString,
       statusUpdateFallbackModel: modelString,
       goalToolContext,
-      // Only child workspaces (tasks) can report to a parent.
-      enableAgentReport: Boolean(metadata.parentWorkspaceId),
+      isSubagent: Boolean(metadata.parentWorkspaceId),
       scratchWorkspace: metadata.kind === "scratch",
       // Workflow-owned workers are excluded: they hand results to WorkflowRunner through the
       // journal path.
@@ -3465,8 +3464,11 @@ export class TurnRequestBuilder {
         Boolean(metadata.parentWorkspaceId) &&
         metadata.workflowTask == null &&
         isRlmModeEnabled(isExperimentEnabled),
-      workflowAgentOutputSchema: metadata.workflowTask?.outputSchema,
-      allowLegacyInvalidWorkflowAgentOutputSchema,
+      // A pre-upgrade workflow task whose schema strict validation now rejects gets no
+      // agent_report: its final report needs no structured output.
+      workflowAgentOutputSchema: allowLegacyInvalidWorkflowAgentOutputSchema
+        ? undefined
+        : metadata.workflowTask?.outputSchema,
       recordFileState,
       recordProposedPlan,
       onConfigChanged: () => this.dependencies.providerService.notifyConfigChanged(),
