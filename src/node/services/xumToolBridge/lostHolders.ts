@@ -7,13 +7,17 @@
  * re-attach each, so that its output goes where it went before.
  */
 import type { BridgeCallRecord } from "@/common/types/stream";
+import { judgeHolder, type HolderEvidence } from "@/node/utils/concurrency/processLiveness";
 import type { BridgeCallForRecovery } from "./bridgeCallLog";
 
 /** An open call of a previous process that held children. */
 export interface LostHolder {
   readonly record: BridgeCallRecord;
   readonly taskIds: readonly string[];
-  /** When the call first recorded its children: a report before that answered an earlier call. */
+  /**
+   * When the call recorded its children, or a waiting send delivered its message: a report before
+   * that answered an earlier call.
+   */
   readonly workTs: number;
 }
 
@@ -27,14 +31,34 @@ export function lostHoldersOf(
   calls: readonly BridgeCallForRecovery[],
   startedAt: number
 ): LostHolder[] {
-  return calls.flatMap(({ record, facts }) =>
+  return calls.flatMap(({ record, facts }) => {
+    const work = record.work;
+    if (work?.kind !== "tasks" || !cutByRestart(record, facts, startedAt)) return [];
+    const workTs = facts.deliveredTs ?? facts.workTs ?? record.ts;
+    return [{ record, taskIds: work.taskIds, workTs }];
+  });
+}
+
+/** Whether a call is one a previous process of this build left open when it ended. */
+function cutByRestart(
+  record: BridgeCallRecord,
+  facts: BridgeCallForRecovery["facts"],
+  startedAt: number
+): boolean {
+  return (
     record.result == null &&
-    record.work?.kind === "tasks" &&
     record.ts < startedAt &&
-    facts.holdsAcrossRestart
-      ? [{ record, taskIds: record.work.taskIds, workTs: facts.workTs ?? record.ts }]
-      : []
+    facts.holdsAcrossRestart &&
+    !heldByLiveProcess(facts.holderProcess)
   );
+}
+
+/**
+ * Whether the Xum process that ran the call still runs: another backend on this root, whose call
+ * is live whatever its age. Unknown evidence counts as live, so the call stays open.
+ */
+function heldByLiveProcess(holder: HolderEvidence | null): boolean {
+  return holder != null && !judgeHolder(holder, false).dead;
 }
 
 /** The end row of a lost call: it failed, and its children were stopped. */
@@ -128,6 +152,7 @@ export interface LostHolderChild {
 }
 
 const LINE_PREVIEW_CHARS = 200;
+const TITLE_PREVIEW_CHARS = 80;
 
 const RESUME_MESSAGE =
   "Xum restarted and stopped you. Continue your task and finish with your report.";
@@ -146,7 +171,8 @@ function codeSpan(text: string): string {
 
 function reattachLine(child: LostHolderChild): string {
   const send = `xum tool task_send_message --task_id ${child.taskId} --wait --message '${RESUME_MESSAGE}'`;
-  const name = `- ${child.taskId} (${child.title.replace(/\s+/g, " ")})`;
+  // Security: the title is a model's tool input, so it is shown as quoted data, never as prose.
+  const name = `- ${child.taskId} (title ${codeSpan(child.title.slice(0, TITLE_PREVIEW_CHARS))})`;
   const target = child.command?.target;
   if (target != null) return `${name}: ${codeSpan(`${send} >> ${target} 2>&1`)}`;
   const ran =

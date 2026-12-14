@@ -21,6 +21,11 @@ import { log } from "@/node/services/log";
 import { nodeSessionFiles } from "@/node/services/sessionFiles/nodeSessionFiles";
 import { nodeSessionLocks } from "@/node/services/sessionLocks/nodeSessionLocks";
 import { Journal } from "@/node/utils/journal/journal";
+import {
+  getSelfIdentity,
+  parseProcessIdentity,
+  type HolderEvidence,
+} from "@/node/utils/concurrency/processLiveness";
 
 export const BRIDGE_CALL_LOG_FILE = "bridge-calls.jsonl";
 const REWRITE_LOCK_TIMEOUT_MS = 5_000;
@@ -52,8 +57,17 @@ const BridgeCallRowSchema = z.discriminatedUnion("kind", [
      * good, and its children ran on and reported as wakes.
      */
     holdsAcrossRestart: z.literal(true).optional(),
+    /**
+     * The Xum process that ran the call: while it lives (another backend on this root), the call
+     * is not cut, whatever its age.
+     */
+    holderProcess: z
+      .object({ pid: z.number().int(), identity: z.record(z.string(), z.unknown()) })
+      .optional(),
   }),
   z.object({ ...RowBase, kind: z.literal("spawned"), work: StartedWorkSchema }),
+  /** A waiting send's message reached its child; what the child reported before answered earlier. */
+  z.object({ ...RowBase, kind: z.literal("delivered") }),
   z.object({
     ...RowBase,
     kind: z.literal("end"),
@@ -89,8 +103,15 @@ function journalOf(sessionDir: string): Journal<BridgeCallRow> {
 }
 
 type RowBody =
-  | { kind: "start"; input: unknown; processId: string | null; holdsAcrossRestart?: true }
+  | {
+      kind: "start";
+      input: unknown;
+      processId: string | null;
+      holdsAcrossRestart?: true;
+      holderProcess?: { pid: number; identity: Record<string, unknown> };
+    }
   | { kind: "spawned"; work: StartedWork }
+  | { kind: "delivered" }
   | { kind: "end"; input: unknown; output: unknown; ui_only: unknown; ok: boolean };
 
 /**
@@ -122,7 +143,7 @@ function storedPayload(value: unknown): { value: unknown; saved: boolean } {
 
 /** The row body with each payload bounded; a result that could not be saved ends as failed. */
 function storedBody(body: RowBody): RowBody {
-  if (body.kind === "spawned") return body;
+  if (body.kind === "spawned" || body.kind === "delivered") return body;
   const input = storedPayload(body.input);
   if (body.kind === "start") return { ...body, input: input.value };
   const output = storedPayload(body.output);
@@ -151,7 +172,18 @@ export class BridgeCallLog {
   }
 
   async start(key: BridgeCallKey, input: unknown, processId: string | null): Promise<void> {
-    await this.append(key, { kind: "start", input, processId, holdsAcrossRestart: true });
+    await this.append(key, {
+      kind: "start",
+      input,
+      processId,
+      holdsAcrossRestart: true,
+      holderProcess: { pid: process.pid, identity: { ...getSelfIdentity() } },
+    });
+  }
+
+  /** A waiting send's message reached its child (BridgeCallRecoveryFacts.deliveredTs). */
+  async delivered(key: BridgeCallKey): Promise<void> {
+    await this.append(key, { kind: "delivered" });
   }
 
   async spawned(key: BridgeCallKey, work: StartedWork): Promise<void> {
@@ -201,8 +233,12 @@ export class BridgeCallLog {
 export interface BridgeCallRecoveryFacts {
   /** Its start row says a restart that cut it leaves it open for the next start (start row). */
   holdsAcrossRestart: boolean;
+  /** The process that ran it, when its start row names one. */
+  holderProcess: HolderEvidence | null;
   /** When the call first recorded its work (its first spawned row); null before that. */
   workTs: number | null;
+  /** When a waiting send delivered its message (its delivered row); null before that. */
+  deliveredTs: number | null;
 }
 
 /** A call's record and its recovery facts. */
@@ -224,12 +260,16 @@ export async function readBridgeCallsForRecovery(
   for (const row of await journalOf(sessionDir).read()) {
     let call = calls.get(row.callId);
     if (call === undefined) {
-      call = { record: newRecord(row), facts: { holdsAcrossRestart: false, workTs: null } };
+      call = { record: newRecord(row), facts: newFacts() };
       calls.set(row.callId, call);
     }
     applyRow(call, row);
   }
   return [...calls.values()];
+}
+
+function newFacts(): BridgeCallRecoveryFacts {
+  return { holdsAcrossRestart: false, holderProcess: null, workTs: null, deliveredTs: null };
 }
 
 function newRecord(row: BridgeCallRow): BridgeCallRecord {
@@ -246,14 +286,25 @@ function newRecord(row: BridgeCallRow): BridgeCallRecord {
   };
 }
 
+function holderEvidenceOf(
+  holder: { pid: number; identity: Record<string, unknown> } | undefined
+): HolderEvidence | null {
+  return holder != null
+    ? { pid: holder.pid, identity: parseProcessIdentity(holder.identity) }
+    : null;
+}
+
 function applyRow({ record, facts }: BridgeCallForRecovery, row: BridgeCallRow): void {
   if (row.kind === "start") {
     record.input = row.input;
     record.processId = row.processId;
     facts.holdsAcrossRestart = row.holdsAcrossRestart === true;
+    facts.holderProcess = holderEvidenceOf(row.holderProcess);
   } else if (row.kind === "spawned") {
     record.work = row.work;
     facts.workTs ??= row.ts;
+  } else if (row.kind === "delivered") {
+    facts.deliveredTs ??= row.ts;
   } else {
     record.input = row.input;
     record.result = { output: row.output, ui_only: row.ui_only, ok: row.ok, ts: row.ts };

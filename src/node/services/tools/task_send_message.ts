@@ -119,7 +119,6 @@ async function waitForBridgedAnswer(params: {
 }): Promise<unknown> {
   const { config, workspaceId, taskId, turn } = params;
   const taskService = requireTaskService(config, "task_send_message");
-  await params.bridged.started({ kind: "tasks", taskIds: [taskId] });
   const turnWait = turn != null ? waitForOwnedTurn(config, workspaceId, turn) : null;
   // A turn answers alone: a report that landed between the hold and the send answers the
   // previous message, not this one.
@@ -182,10 +181,14 @@ async function sendBridged(params: {
   // Every exit releases the hold (a second release does nothing): one left in place would take
   // the child's next report from the parent for good.
   try {
+    // Recorded before the send: the reactivation it starts persists its turn and prepares it
+    // for seconds, and a stop or crash then must find the child this call holds.
+    await params.bridged.started({ kind: "tasks", taskIds: [taskId] });
     const result = await params.send();
     if (!result.success || result.data.relation !== "target_descendant") {
       return { kind: "sent", result };
     }
+    await params.bridged.delivered?.();
     const value = await waitForBridgedAnswer({
       bridged: params.bridged,
       config,

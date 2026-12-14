@@ -484,6 +484,37 @@ describe("bridged task_send_message", () => {
     expect(waitForWorkspaceTurn).not.toHaveBeenCalled();
   });
 
+  // The send can reactivate the child, whose turn is then persisted and prepared for seconds: a
+  // stop or crash in them must find the child in the call's side log, and a report before the
+  // delivery answered an earlier message (lostHolders.ts).
+  it("records the child before the send, and the delivery after it", async () => {
+    const { tool, report, order } = setup({ descendant: true });
+    const options = {
+      toolCallId: "xumtool-1",
+      messages: [],
+      abortSignal: new AbortController().signal,
+      context: bridgedCallContext({
+        isHeld: () => false,
+        answered: () => undefined,
+        bashCall: BASH_CALL,
+        started: () => {
+          order.push("record");
+          return Promise.resolve();
+        },
+        delivered: () => {
+          order.push("delivered");
+          return Promise.resolve();
+        },
+      }),
+    };
+
+    const call = tool.execute({ task_id: "child-1", message: "go on", wait: true }, options);
+    report.resolve({ reportMarkdown: "next report" });
+    await call;
+
+    expect(order).toEqual(["hold", "snapshot", "record", "send", "delivered", "snapshot"]);
+  });
+
   // A reported child's turn publishes no report: only the turn's result answers the send.
   it("to a reported descendant, returns the result of the turn the send starts", async () => {
     const { tool, turn, released, waitForWorkspaceTurn } = setup({

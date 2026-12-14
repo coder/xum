@@ -24,6 +24,11 @@ export interface BridgedCall {
   readonly isHeld: (taskId: string) => boolean;
   /** The call has this child's answer: it no longer holds the child, though it may still run. */
   readonly answered: (taskId: string) => void;
+  /**
+   * A waiting send's message reached the child it recorded with `started`: a report before this
+   * answered an earlier message (lostHolders.ts). Absent outside the bridge's side log.
+   */
+  readonly delivered?: () => Promise<void>;
   /** The bash call that runs this call: the transcript row its timeline entries link to. */
   readonly bashCall: BridgedBashCall;
 }

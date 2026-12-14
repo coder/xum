@@ -177,6 +177,9 @@ export const BRIDGE_OPS: Readonly<Record<string, BridgeOp>> = {
         toolCallId: key.callId,
         context: bridgedCallContext({
           started,
+          delivered: async () => {
+            await sideLog?.delivered(key);
+          },
           isHeld: (taskId) => holders.isHeld(taskId),
           answered: holds.drop,
           bashCall: { messageId: key.messageId, toolCallId: key.parentToolCallId },

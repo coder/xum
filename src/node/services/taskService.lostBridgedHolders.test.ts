@@ -29,6 +29,7 @@ import {
 } from "@/node/services/taskService.testHarness";
 import type { WorkspaceHost } from "@/node/services/taskWorkspaceSeam";
 import { workspaceUseLeasesFor } from "@/node/services/workspaceUseLeases";
+import { getSelfIdentity, linuxBirth } from "@/node/utils/concurrency/processLiveness";
 import { createContextResetBoundaryMessageId } from "@/node/services/utils/messageIds";
 import {
   BRIDGE_CALL_LOG_FILE,
@@ -96,18 +97,42 @@ async function cutHolderCall(
   };
   const sideLog = new BridgeCallLog({ sessionsDir });
   await sideLog.start(key, { prompt: "compare a > b" }, "bash:Start the probe");
-  if (cut.reportsBeforeWork === true) await reportNow(taskId);
   await sideLog.spawned(key, { kind: "tasks", taskIds: [taskId, ...(cut.alsoHeld ?? [])] });
-  if (cut.olderBuild === true) await asOlderBuildRows(sessionsDir, holder, key.callId);
+  if (cut.deliversAfterReport === true) {
+    await reportNow(taskId);
+    await sideLog.delivered(key);
+  }
+  const startRow = startRowOf(cut);
+  if (startRow != null) await editStartRow(sessionsDir, holder, key.callId, startRow);
 }
 
-/** The call's start row as a build before this one wrote it: without holdsAcrossRestart. */
-async function asOlderBuildRows(sessionsDir: string, holder: string, callId: string) {
+/** How a cut call's start row differs from one this process writes. */
+function startRowOf(cut: CutCall): ((row: Record<string, unknown>) => void) | null {
+  if (cut.olderBuild === true) {
+    // A build before this one wrote neither field.
+    return (row) => {
+      delete row.holdsAcrossRestart;
+      delete row.holderProcess;
+    };
+  }
+  const pid = cut.runByLiveProcess;
+  if (pid == null) return null;
+  return (row) => {
+    row.holderProcess = { pid, identity: { ...getSelfIdentity(), birth: linuxBirth(pid) } };
+  };
+}
+
+async function editStartRow(
+  sessionsDir: string,
+  holder: string,
+  callId: string,
+  edit: (row: Record<string, unknown>) => void
+) {
   const file = path.join(sessionsDir, holder, BRIDGE_CALL_LOG_FILE);
   const rows = (await fs.readFile(file, "utf8")).split("\n").filter((line) => line.length > 0);
   const rewritten = rows.map((line) => {
     const row = JSON.parse(line) as Record<string, unknown>;
-    if (row.callId === callId) delete row.holdsAcrossRestart;
+    if (row.callId === callId && row.kind === "start") edit(row);
     return JSON.stringify(row);
   });
   await fs.writeFile(file, `${rewritten.join("\n")}\n`);
@@ -123,8 +148,10 @@ interface CutCall {
   out?: string;
   /** Written by a build before this one, whose start rows carry no holdsAcrossRestart. */
   olderBuild?: boolean;
-  /** The child reports after the call started and before the call recorded it. */
-  reportsBeforeWork?: boolean;
+  /** A waiting send: the child reports after the send recorded it and before the delivery. */
+  deliversAfterReport?: boolean;
+  /** Another Xum process on this root, still running, ran the call. */
+  runByLiveProcess?: number;
 }
 
 /** The previous process's state, and a TaskService that starts over it. */
@@ -360,13 +387,13 @@ describe("the next start after a restart cut a bash-only child's holder", () => 
     }
   );
 
-  // A waiting send records its child once the message is delivered; the child's earlier task
-  // can report between the send's start and that delivery, and the send then waits on the
-  // follow-up the delivery starts.
+  // A waiting send records its child before it sends; the child's earlier task can report
+  // before the message is delivered, and the send then waits on the follow-up the delivery
+  // starts.
   test("a child whose report landed before the waiting send delivered its message is named", async () => {
     const { taskService, sendsTo } = await restartOver(
       [child(CHILD, PARENT, { taskStatus: "reported" })],
-      [{ holder: PARENT, taskId: CHILD, reportsBeforeWork: true }]
+      [{ holder: PARENT, taskId: CHILD, deliversAfterReport: true }]
     );
 
     await taskService.recoverInterruptedTasks();
@@ -428,6 +455,25 @@ describe("the next start after a restart cut a bash-only child's holder", () => 
     expect(sendsTo(oldReported)).toHaveLength(0);
     expect((await callOf(PARENT, "old"))?.result).toBeNull();
     expect((await callOf(PARENT, "new"))?.result?.ok).toBe(false);
+  });
+
+  // Two backends on one root: the other one's call is live, though it began before this start.
+  test("a call another running Xum process holds stays open, and its child runs on", async () => {
+    const otherBackend = Bun.spawn(["sleep", "30"]);
+    try {
+      const { config, taskService, sendsTo, callOf } = await restartOver(
+        [child(CHILD, PARENT, { taskStatus: "queued", taskPrompt: "Look at the build." })],
+        [{ holder: PARENT, taskId: CHILD, runByLiveProcess: otherBackend.pid }]
+      );
+
+      await taskService.recoverInterruptedTasks();
+
+      expect(sendsTo(PARENT)).toHaveLength(0);
+      expect((await callOf(PARENT))?.result).toBeNull();
+      expect(findWorkspaceInConfig(config, CHILD)?.taskStatus).not.toBe("interrupted");
+    } finally {
+      otherBackend.kill();
+    }
   });
 
   test("a workspace whose side log can't be read leaves the next workspace's notice", async () => {
