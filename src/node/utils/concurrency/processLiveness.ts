@@ -18,10 +18,10 @@
  *   "indeterminate", or refuses.
  * Serialized across backends: config.json edits (editConfig CAS), history appends (the history
  * write lock), and the crossProcessLock/fileLock kits (including the workspace-turn live-owner
- * locks and refine-apply.lock). Per process: streams, Stop, owned attempts and settlement
- * ledgers, send/rename/remove/busy guards, and delegated-turn reservations, so peer admission and
- * instance discovery honor another backend's delegated turn only as a courtesy (the airtight
- * version needs a cross-process admission registry, #4476).
+ * locks). Per process: streams, Stop, owned attempts and settlement ledgers, send/rename/remove/
+ * busy guards, and delegated-turn reservations, so peer admission and instance discovery honor
+ * another backend's delegated turn only as a courtesy (the airtight version needs a cross-process
+ * admission registry, #4476).
  * A structural mutation (rename, remove, an archive that deletes the checkout, snapshot restore,
  * worktree deletion) refuses while another backend has a turn or terminal lease or a host-local
  * background process in the workspace (#4476, workspaceUseLeases.ts).

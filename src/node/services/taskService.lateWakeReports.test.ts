@@ -35,7 +35,6 @@ import { createTestToolConfig, mockToolCallOptions } from "@/node/services/tools
 
 const PARENT = "parent-late-wake";
 const CHILD = "child-late-wake";
-const SIBLING = "sibling-late-wake";
 const FINAL_REPORT = "Verdict: PASS. Watching the deploy log in the background.";
 const LATE_REPORT = "The deploy log monitor matched: build 42 finished.";
 const LATER_REPORT = "The deploy log monitor exited: build 43 failed.";
@@ -65,13 +64,6 @@ async function setUp() {
         agentType: "explore",
         taskStatus: "running",
         title: "Deploy Watcher",
-      }),
-      projectWorkspace(projectPath, "sibling", SIBLING, {
-        runtimeConfig: { type: "local" },
-        parentWorkspaceId: PARENT,
-        agentId: "explore",
-        agentType: "explore",
-        taskStatus: "running",
       }),
     ],
     testTaskSettings()
@@ -308,26 +300,6 @@ describe("TaskService late monitor-wake reports", () => {
     const reports = await childReportsInParentHistory(historyService);
     expect(reports.map((report) => report.reportMarkdown)).toEqual([FINAL_REPORT, LATE_REPORT]);
     expect(reports[1]).not.toHaveProperty("lateAfter");
-  });
-
-  test("a sibling's message into the late turn leaves the turn's reports late", async () => {
-    const { config, historyService, taskService } = await setUp();
-
-    await endChildTurn(taskService, "child-final", FINAL_REPORT);
-    const finalReportedAt = reportedAtOfChild(config);
-    const continuation = await wakeChildFromItsMonitor(config, taskService);
-    const sent = await taskService.sendMessageToSiblingAgentTask(
-      SIBLING,
-      CHILD,
-      "Did build 42 pass?",
-      "tool-end"
-    );
-    assert(sent.success, "the sibling's message must reach the child");
-    await endChildTurn(taskService, "child-reply", LATE_REPORT, continuation);
-
-    // The sibling asked, not the parent: the parent still gets a report it did not ask for.
-    const reports = await childReportsInParentHistory(historyService);
-    expect(reports[1]).toMatchObject({ reportMarkdown: LATE_REPORT, lateAfter: finalReportedAt });
   });
 
   test("a parent's follow-up message reawakens the child and its reply is not late", async () => {

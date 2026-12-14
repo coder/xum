@@ -14,7 +14,7 @@
 import { IMAGE_TOKEN_ESTIMATE } from "@/common/constants/contextBudget";
 import type { MuxMessage } from "@/common/types/message";
 import { isMediaPart } from "@/common/utils/attachments/toolAttachmentParts";
-import { RLM_COMPACTION_CHARS_PER_TOKEN } from "@/constants/rlmCompaction";
+import { COMPACTION_CHARS_PER_TOKEN } from "@/constants/compaction";
 
 /** Counts one row's tokens; the trim recounts every row it changes. */
 export type CountCompactionRowTokens = (row: MuxMessage) => number | Promise<number>;
@@ -90,5 +90,5 @@ export function projectRowForSizing(row: MuxMessage): CompactionRowSizingInput {
 export function estimateCompactionRowTokens(row: MuxMessage): number {
   const { projected, mediaParts } = projectRowForSizing(row);
   const chars = JSON.stringify(projected).length;
-  return Math.ceil(chars / RLM_COMPACTION_CHARS_PER_TOKEN) + mediaParts * IMAGE_TOKEN_ESTIMATE;
+  return Math.ceil(chars / COMPACTION_CHARS_PER_TOKEN) + mediaParts * IMAGE_TOKEN_ESTIMATE;
 }

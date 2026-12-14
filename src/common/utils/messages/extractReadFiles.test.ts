@@ -1,7 +1,7 @@
 import { describe, expect, it } from "bun:test";
 
 import type { MuxMessage } from "@/common/types/message";
-import { MAX_POST_COMPACTION_READ_FILES } from "@/constants/rlmCompaction";
+import { MAX_POST_COMPACTION_READ_FILES } from "@/constants/compaction";
 
 import { extractReadFilePaths, mergeReadFilePaths } from "./extractReadFiles";
 

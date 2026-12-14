@@ -328,7 +328,8 @@ export const MuxMessageSchema = z.object({
       contextBudgetRejected: z.literal(true).optional(),
       contextBudgetRejectedMessage: ContextBudgetRejectedMessageSchema.optional().catch(undefined),
       requestPreludeMessageIds: z.array(z.string()).optional(),
-      // RLM keep-recent floor: sanitized post-boundary copy of a pre-compaction row.
+      // Sanitized post-boundary copy of a pre-compaction row (continuous compaction; old RLM
+      // compactions wrote them too, hence the name).
       rlmPreservedTailCopy: z.boolean().optional(),
       transcriptAnchor: TranscriptAnchorSchema.optional().catch(undefined),
 

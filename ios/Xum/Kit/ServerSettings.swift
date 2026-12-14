@@ -163,7 +163,6 @@ enum Experiment {
     static let continuousCompaction = "continuous-compaction"
     static let tokenBudget = "tokenBudget"
     static let programmaticToolCalling = "programmatic-tool-calling"
-    static let rlm = "rlm-mode"
     static let autoModelRouting = "auto-model-routing"
     static let artifacts = "artifacts"
     static let configurableBindURL = "configurable-bind-url"

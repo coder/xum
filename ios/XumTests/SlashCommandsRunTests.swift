@@ -31,8 +31,6 @@ struct SlashCommandsRunTests {
         #expect(parse("/workflow ./w.js do it") == .invalid(SlashCommands.workflowFreeformArgs))
         #expect(parse("/debug-llm-request") == .debugLlmRequest)
         #expect(parse("/dream") == .dream)
-        #expect(parse("/refine apply") == .refine(apply: true))
-        #expect(parse("/refine aply") == .invalid("Unknown command: /refine aply"))
         // Still web-only.
         #expect(parse("/vim") == .unavailable("/vim is not available in the iOS app."))
     }
@@ -59,7 +57,7 @@ struct SlashCommandsRunTests {
     /// SIDE_CHAT_DISALLOWED_COMMAND_KEYS: a side chat cannot start work or change its workspace,
     /// invalid parses included; model picks, one-shots and skills still run there.
     @Test func aSideChatRefusesTheWebsWorkspaceCommands() {
-        for text in ["/clear", "/compact", "/fork x", "/new", "/side", "/btw now", "/plan", "/heartbeat 30", "/idle 2", "/workflow ./w.js", "/goal x", "/dream", "/refine"] {
+        for text in ["/clear", "/compact", "/fork x", "/new", "/side", "/btw now", "/plan", "/heartbeat 30", "/idle 2", "/workflow ./w.js", "/goal x", "/dream"] {
             #expect(SlashCommands.refusedInSideChat(text), "\(text)")
         }
         for text in ["/model sonnet", "/sonnet hi", "/debug-llm-request", "/code-review", "hello /fork"] {
@@ -74,7 +72,6 @@ struct SlashCommandsRunTests {
         #expect(!shown([]).contains("command:dream"))
         #expect(!shown(["memory"]).contains("command:dream"))
         #expect(shown(["memory", "memory-consolidation"]).contains("command:dream"))
-        #expect(shown(["rlm-mode", "programmatic-tool-calling"]).contains("command:refine"))
         let fork = SlashCommands.suggestions("/fo", skills: [], plugins: []).first
         #expect(fork?.id == "command:fork")
         #expect(fork?.available == true)
@@ -156,23 +153,6 @@ struct SlashCommandsRunTests {
         server.failures["memory/consolidate"] = APIError.rejected("busy")
         await s.dream()
         #expect(s.lastError == "Memory consolidation failed: busy")
-    }
-
-    @Test func refineApplyApprovesTheProposalTheChatShows() async {
-        let server = FakeServer()
-        server.answers["refinements/apply"] = ["success": true, "data": ["applied": ["a", "b"], "failed": ["c"]]]
-        let s = store(server)
-        await s.refine(apply: true)
-        #expect(server.bodies("refinements/apply").isEmpty)
-        #expect(s.lastError == "Refine failed: no staged /refine proposal is visible in this chat; run /refine first")
-        for (id, hash) in [("r1", "old"), ("r2", "new")] {
-            s.apply(["type": "message", "id": .string(id), "role": "assistant", "parts": [["type": "text", "text": "Staged"]],
-                     "metadata": ["historySequence": 1, "muxMetadata": ["type": "refine-summary", "stagedSetHash": .string(hash)]]])
-        }
-        s.apply(["type": "message", "id": "u", "role": "user", "parts": [["type": "text", "text": "later"]], "metadata": ["historySequence": 3]])
-        await s.refine(apply: true)
-        #expect(server.bodies("refinements/apply") == [["workspaceId": "ws", "approvedProposalHash": "new"]])
-        #expect(s.commandNotice?.text == "Refine: 2 edit(s) applied, 1 failed (see chat summary)")
     }
 
     @Test func planAndLastRequestOpenTheirSheets() async {

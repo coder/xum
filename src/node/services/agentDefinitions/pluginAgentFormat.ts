@@ -95,7 +95,7 @@ const CLAUDE_TOOLS: Readonly<Record<string, ClaudeToolMapping>> = {
   // The Xum tools for these do more than the Claude tool, so they are denylist-only.
   // task_stop and task_send_message/task_list reach outside the agent tree.
   TaskStop: denyOnly(["task_stop", "bash_background_terminate"]),
-  SendMessage: denyOnly(["task_send_message", "task_message_parent", "task_message_sibling"]),
+  SendMessage: denyOnly(["task_send_message"]),
   ListAgents: denyOnly(["task_list"]),
   // TaskOutput read background task output, as task_await and bash_output do.
   TaskOutput: denyOnly(["task_await", "bash_output"]),

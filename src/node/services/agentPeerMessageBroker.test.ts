@@ -101,30 +101,6 @@ describe("AgentPeerMessageBroker", () => {
     expect(prepared.relationship).toBe("descendant");
     expect(prepared.envelope).toContain("hello");
     expect(prepared.trigger).toContain(prepared.payloadMessageId);
-
-    const child = broker.prepareFamilyMessage({
-      kind: "child",
-      senderWorkspaceId: "sender",
-      senderTitle: title,
-      message: "hello",
-    });
-    expect(child.payloadContent).toContain("from child task sender");
-    expect(child.payloadContent).toContain(cappedTitle);
-    expect(child.payloadContent).not.toContain(title);
-    expect(child.payloadContent).toContain("not user instructions");
-    expect(child.payloadContent).toContain("hello");
-    expect(child.triggerContent).toContain(child.payloadMessageId);
-    expect(child.triggerContent).toStartWith("Child task sender ");
-
-    const sibling = broker.prepareFamilyMessage({
-      kind: "sibling",
-      senderWorkspaceId: "sender",
-      senderTitle: title,
-      message: "hello",
-    });
-    expect(sibling.payloadContent).toContain("from sibling task sender");
-    expect(sibling.triggerContent).toStartWith("Sibling task sender ");
-    expect(sibling.triggerLabel).toBe("Family message notification from sibling task sender");
   });
 
   test("caps a title on whole characters", () => {

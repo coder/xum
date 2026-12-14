@@ -1,6 +1,6 @@
 import type { ComponentType } from "react";
 import { expect, waitFor, within } from "storybook/test";
-import { PIXEL_DISABLED, lightweightMeta } from "@/browser/stories/meta.js";
+import { lightweightMeta } from "@/browser/stories/meta.js";
 import { EXPERIMENT_IDS } from "@/common/constants/experiments";
 import type { Meta, StoryObj } from "@storybook/react-vite";
 import { AutoModelRoutingGroup } from "./AutoModelRoutingExperimentConfig.js";
@@ -70,30 +70,6 @@ export const MemorySettingsEnabled: Story = {
     await expect(await canvas.findByLabelText("Dream edit limit")).toHaveValue("8");
     // The run timeout shows the default 5 minutes until the user saves another.
     await expect(await canvas.findByLabelText("Dream run timeout")).toHaveValue("5");
-  },
-};
-
-// Play only: MemorySettingsEnabled already snapshots the nested sub-experiment panel at laptop
-// width, and dropping this duplicate keeps the Pixel budget flat for ConfigureButtonsPhoneWidth.
-export const ExperimentsToggleOn: Story = {
-  parameters: { pixel: PIXEL_DISABLED },
-  render: () => (
-    <SettingsSectionStory
-      setup={() =>
-        setupSettingsStory({
-          experiments: { [EXPERIMENT_IDS.PROGRAMMATIC_TOOL_CALLING]: true },
-        })
-      }
-    >
-      <ExperimentsSection />
-    </SettingsSectionStory>
-  ),
-  play: async ({ canvasElement }) => {
-    const canvas = within(canvasElement);
-
-    // With PTC enabled, the RLM Mode sub-experiment renders in the nested
-    // panel under the parent row.
-    await canvas.findByLabelText("Toggle RLM Mode");
   },
 };
 

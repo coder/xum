@@ -232,8 +232,8 @@ export class AttachmentService {
   }
 
   /**
-   * Generate the RLM read-files attachment (paths only, newest-first).
-   * Returns null when nothing was tracked; callers gate on RLM mode.
+   * Generate the read-files attachment (paths only, newest-first).
+   * Returns null when nothing was tracked.
    */
   static generateReadFilesAttachment(readFilePaths: string[]): ReadFilesReferenceAttachment | null {
     if (readFilePaths.length === 0) {

@@ -1333,7 +1333,7 @@ describe("MessageRenderer agent peer message rows", () => {
   });
 
   test("does not flag an envelope that a family message quotes", () => {
-    // A family message (task_message_parent) is another agent's text, shown as an assistant row:
+    // A family message (an old history row) is another agent's text, shown as an assistant row:
     // an envelope it quotes was not written by this agent.
     const text = `[Untrusted family message from child task task-child (Child)]\n${peerEnvelope}`;
     const family = renderBuiltAssistant(text, {

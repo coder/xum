@@ -448,7 +448,7 @@ export interface SendMessageInternalOptions {
   turnAdmission?: TurnAdmissionToken;
   /**
    * Synthetic assistant rows persisted just before the turn's user row
-   * (family-message payloads). Delivered atomically with the message —
+   * (agent message payloads). Delivered atomically with the message —
    * queued alongside it when the workspace is busy — so they never land
    * inside another turn's PREPARING window (see AgentSession.sendMessage).
    */

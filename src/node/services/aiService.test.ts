@@ -641,7 +641,6 @@ describe("AIService side-chat tool ceiling", () => {
           });
           const experimentsService = await experimentsServiceWith(testHistory.tempDir, [
             EXPERIMENT_IDS.PROGRAMMATIC_TOOL_CALLING,
-            EXPERIMENT_IDS.RLM,
           ]);
           const harness = createBasicAIService(testHistory.tempDir, {
             historyService: testHistory.historyService,
@@ -3249,29 +3248,6 @@ describe("AIService.streamMessage compaction boundary slicing", () => {
       expect(new Set(toolNameLists).size).toBe(1);
     }
   );
-
-  it("gates a sub-agent's family messaging on the experiments service", async () => {
-    using xumHome = new DisposableTempDir("ai-service-child-family-messaging");
-    const projectPath = path.join(xumHome.path, "project");
-    await fs.mkdir(projectPath, { recursive: true });
-
-    const workspaceId = "workspace-child-family-messaging";
-    const metadata = createLocalWorkspaceMetadata(workspaceId, projectPath, {
-      parentWorkspaceId: "parent-workspace",
-    });
-    const experimentsService = new ExperimentsService({
-      telemetryService: new TelemetryService(xumHome.path),
-      xumHome: xumHome.path,
-    });
-    spyOn(experimentsService, "isExperimentEnabled").mockImplementation(
-      (id) => id === EXPERIMENT_IDS.RLM || id === EXPERIMENT_IDS.PROGRAMMATIC_TOOL_CALLING
-    );
-    const harness = createHarness(xumHome.path, metadata, { experimentsService });
-
-    await startTestStream(harness, workspaceId);
-
-    expect(getToolConfigFromHarness(harness).enableFamilyMessaging).toBe(true);
-  });
 
   it("builds path-skill activation from the turn's skills and current context window", async () => {
     using xumHome = new DisposableTempDir("ai-service-path-skills");

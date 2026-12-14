@@ -60,8 +60,6 @@ function useCompactionStrategy() {
     EXPERIMENT_IDS.CONTINUOUS_COMPACTION
   );
   const [tokenBudget, setTokenBudget] = useExperiment(EXPERIMENT_IDS.TOKEN_BUDGET);
-  const ptc = useExperimentValue(EXPERIMENT_IDS.PROGRAMMATIC_TOOL_CALLING);
-  const rlm = useExperimentValue(EXPERIMENT_IDS.RLM);
   // Token Budget keeps its checkpoint in agent memory, so it is offered only with Agent Memory on.
   const memory = useExperimentValue(EXPERIMENT_IDS.MEMORY);
   const strategy = resolveCompactionStrategy(continuousCompaction, tokenBudget, memory);
@@ -82,7 +80,6 @@ function useCompactionStrategy() {
   return {
     strategy,
     strategies: COMPACTION_STRATEGIES.filter((s) => memory || s.value !== "token-budget"),
-    tokenBudgetInactive: strategy === "token-budget" && ptc && rlm,
     choose,
   };
 }
@@ -135,28 +132,14 @@ export function CompactionStrategySetting() {
 
   return (
     <>
-      <SettingRow
-        id="compaction-strategy"
-        hint={
-          compaction.tokenBudgetInactive ? (
-            <div id="token-budget-inactive" role="status" className="text-warning mt-2 text-xs">
-              Token Budget is saved but inactive while Programmatic Tool Calling and RLM Mode are
-              both enabled. Disable either in Experiments to use it.
-            </div>
-          ) : null
-        }
-      >
+      <SettingRow id="compaction-strategy">
         <Select
           value={compaction.strategy}
           onValueChange={compaction.choose}
           open={reselect.open}
           onOpenChange={reselect.onOpenChange}
         >
-          <SelectTrigger
-            aria-label="Compaction strategy"
-            aria-describedby={compaction.tokenBudgetInactive ? "token-budget-inactive" : undefined}
-            className={SETTING_SELECT_TRIGGER_CLASS}
-          >
+          <SelectTrigger aria-label="Compaction strategy" className={SETTING_SELECT_TRIGGER_CLASS}>
             <SelectValue />
           </SelectTrigger>
           <SelectContent>
