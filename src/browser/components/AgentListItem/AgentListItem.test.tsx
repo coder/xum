@@ -1,7 +1,7 @@
 import "../../../../tests/ui/dom";
 
 import { afterEach, beforeEach, describe, expect, mock, spyOn, test } from "bun:test";
-import { cleanup, render, within } from "@testing-library/react";
+import { act, cleanup, render, within } from "@testing-library/react";
 import type { ReactNode } from "react";
 import { installDom } from "../../../../tests/ui/dom";
 import { APIContext } from "@/browser/contexts/API";
@@ -1166,13 +1166,17 @@ describe("AgentListItem", () => {
       link: { parentWorkspaceId: "creator", creatorWorkspaceId: "creator" },
       keeps: false,
     },
-  ])("nested under its creator, $kind Archive and the heartbeat icon", ({ link, keeps }) => {
+  ])("nested under its creator, $kind Archive and the heartbeat icon", async ({ link, keeps }) => {
     mockRowMenuOpen = true;
     const onArchiveWorkspace = mock(() => Promise.resolve());
     const { row } = renderWorkspaceItem({
       metadata: { ...createHeartbeatMetadata(), ...link },
       rowRenderMeta: SUBAGENT_ROW_META,
       onArchiveWorkspace,
+    });
+    // The open menu positions itself asynchronously.
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0));
     });
 
     expect(within(row).queryByTestId("heartbeat-icon") != null).toBe(keeps);

@@ -1,5 +1,6 @@
 import { getTaskGroupMemberDepth } from "@/browser/components/sidebarItemLayout";
 import {
+  getCreatorWorkspaceId,
   isSidebarSubAgentRunning,
   isWorkspaceDelegatedActivityActive,
   type AgentRowRenderMeta,
@@ -207,17 +208,16 @@ export function computeSidebarTaskGroups(params: {
   hasActiveBashMonitor?: (workspaceId: string) => boolean;
   isWorkspaceLiveActive?: (workspaceId: string) => boolean;
 }): SidebarTaskGroupsResult {
-  const childrenByParentId = new Map<string, FrontendWorkspaceMetadata[]>();
+  // A member's created workspaces nest under it, sub-agents and task(kind: "workspace")
+  // targets alike, so either makes it a subtree.
+  const creatorIds = new Set<string>();
   for (const workspace of params.allRows) {
-    const parentId = workspace.parentWorkspaceId;
-    if (!parentId) {
-      continue;
+    const creatorId = getCreatorWorkspaceId(workspace);
+    if (creatorId != null) {
+      creatorIds.add(creatorId);
     }
-    const children = childrenByParentId.get(parentId) ?? [];
-    children.push(workspace);
-    childrenByParentId.set(parentId, children);
   }
-  const hasChildren = (workspaceId: string) => childrenByParentId.has(workspaceId);
+  const hasChildren = (workspaceId: string) => creatorIds.has(workspaceId);
 
   const descriptorsByStorageKey = new Map<string, GroupDescriptor>();
   const allMembersByStorageKey = new Map<string, FrontendWorkspaceMetadata[]>();

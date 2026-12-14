@@ -9,102 +9,128 @@ interface WorkspaceGroupConfig {
   id: string;
 }
 
+/**
+ * The workspace that created this one, which the sidebar nests it under
+ * (CREATOR_WORKSPACE_ID_DESCRIPTION). The backend names a sub-agent's creator only while its
+ * parent row exists, so a sub-agent without the link names its parent here: a parent that is
+ * gone then reads as a creator that is not listed.
+ */
+export function getCreatorWorkspaceId(
+  workspace: Pick<FrontendWorkspaceMetadata, "creatorWorkspaceId" | "parentWorkspaceId">
+): string | undefined {
+  return workspace.creatorWorkspaceId ?? workspace.parentWorkspaceId;
+}
+
+/**
+ * IDs of the workspaces on a creator cycle. Each workspace names at most one creator, so a walk
+ * that reaches a workspace still on its own path has closed a cycle.
+ */
+function findCreatorCycleMembers(
+  byId: ReadonlyMap<string, FrontendWorkspaceMetadata>
+): Set<string> {
+  const onCycle = new Set<string>();
+  const walked = new Set<string>();
+  for (const start of byId.values()) {
+    const path: string[] = [];
+    let current: FrontendWorkspaceMetadata | undefined = start;
+    while (current != null && !walked.has(current.id)) {
+      walked.add(current.id);
+      path.push(current.id);
+      const creatorId = getCreatorWorkspaceId(current);
+      current = creatorId != null ? byId.get(creatorId) : undefined;
+    }
+    const cycleStart = current != null ? path.indexOf(current.id) : -1;
+    for (const id of cycleStart >= 0 ? path.slice(cycleStart) : []) {
+      onCycle.add(id);
+    }
+  }
+  return onCycle;
+}
+
+/**
+ * Where each listed workspace sits in the sidebar tree: the ID of the creator it nests under, or
+ * undefined at top level. A workspace nests under its creator when that creator is listed and
+ * placed. Without one, a sub-agent is dropped (no entry), so hundreds of old sub-agents of
+ * archived creators stay hidden; any other workspace renders at top level. A creator cycle counts
+ * as no creator.
+ */
+function placeInCreatorTree(
+  workspaces: readonly FrontendWorkspaceMetadata[]
+): Map<string, string | undefined> {
+  const byId = new Map(workspaces.map((workspace) => [workspace.id, workspace] as const));
+  const onCycle = findCreatorCycleMembers(byId);
+  const creatorById = new Map<string, string | undefined>();
+  const dropped = new Set<string>();
+
+  // Returns whether the workspace is placed. Recursion follows creators that are not on a cycle,
+  // so it ends at a top-level row, a dropped one or a cycle member.
+  const place = (workspace: FrontendWorkspaceMetadata): boolean => {
+    if (creatorById.has(workspace.id)) return true;
+    if (dropped.has(workspace.id)) return false;
+    const creatorId = onCycle.has(workspace.id) ? undefined : getCreatorWorkspaceId(workspace);
+    const creator = creatorId != null ? byId.get(creatorId) : undefined;
+    if (creator != null && place(creator)) {
+      creatorById.set(workspace.id, creator.id);
+      return true;
+    }
+    if (workspace.parentWorkspaceId != null) {
+      dropped.add(workspace.id);
+      return false;
+    }
+    creatorById.set(workspace.id, undefined);
+    return true;
+  };
+
+  for (const workspace of workspaces) {
+    place(workspace);
+  }
+  return creatorById;
+}
+
+/** Each workspace directly under its creator, input order kept for roots and siblings. */
 function flattenWorkspaceTree(
   workspaces: FrontendWorkspaceMetadata[]
 ): FrontendWorkspaceMetadata[] {
-  if (workspaces.length === 0) return [];
-
-  const byId = new Map<string, FrontendWorkspaceMetadata>();
-  for (const workspace of workspaces) {
-    byId.set(workspace.id, workspace);
-  }
-
-  const childrenByParent = new Map<string, FrontendWorkspaceMetadata[]>();
+  const creatorById = placeInCreatorTree(workspaces);
+  const childrenByCreator = new Map<string, FrontendWorkspaceMetadata[]>();
   const roots: FrontendWorkspaceMetadata[] = [];
-
-  // Preserve input order for both roots and siblings by iterating in-order.
-  // Active sub-workspaces only render when their full parent chain is active.
   for (const workspace of workspaces) {
-    const parentId = workspace.parentWorkspaceId;
-    if (parentId == null) {
+    if (!creatorById.has(workspace.id)) continue;
+    const creatorId = creatorById.get(workspace.id);
+    if (creatorId == null) {
       roots.push(workspace);
       continue;
     }
-
-    if (!byId.has(parentId)) {
-      continue;
-    }
-
-    const children = childrenByParent.get(parentId) ?? [];
+    const children = childrenByCreator.get(creatorId) ?? [];
     children.push(workspace);
-    childrenByParent.set(parentId, children);
+    childrenByCreator.set(creatorId, children);
   }
 
   const result: FrontendWorkspaceMetadata[] = [];
-  const visited = new Set<string>();
   const stack = roots.slice().reverse();
-
   while (stack.length > 0) {
     const workspace = stack.pop();
     assert(workspace != null, "flattenWorkspaceTree: stack entries must exist while traversing");
-
-    if (visited.has(workspace.id)) {
-      continue;
-    }
-    visited.add(workspace.id);
     result.push(workspace);
-
-    const children = childrenByParent.get(workspace.id);
-    if (!children) {
-      continue;
-    }
-
+    const children = childrenByCreator.get(workspace.id) ?? [];
     for (let index = children.length - 1; index >= 0; index -= 1) {
       stack.push(children[index]);
     }
   }
-
-  for (const workspace of workspaces) {
-    if (visited.has(workspace.id)) {
-      continue;
-    }
-
-    assert(
-      workspace.parentWorkspaceId != null,
-      "flattenWorkspaceTree: unvisited root workspaces should have been traversed"
-    );
-    // Intentionally drop orphaned/cyclic descendants instead of promoting them to roots.
-  }
-
   return result;
 }
 
 export function computeWorkspaceDepthMap(
   workspaces: FrontendWorkspaceMetadata[]
 ): Record<string, number> {
-  const byId = new Map<string, FrontendWorkspaceMetadata>();
-  for (const workspace of workspaces) {
-    byId.set(workspace.id, workspace);
-  }
-
+  const creatorById = placeInCreatorTree(workspaces);
   const depths = new Map<string, number>();
-  const visiting = new Set<string>();
 
   const computeDepth = (workspaceId: string): number => {
     const existing = depths.get(workspaceId);
     if (existing !== undefined) return existing;
-
-    if (visiting.has(workspaceId)) {
-      // Cycle detected - treat as root.
-      return 0;
-    }
-
-    visiting.add(workspaceId);
-    const workspace = byId.get(workspaceId);
-    const parentId = workspace?.parentWorkspaceId;
-    const depth = parentId && byId.has(parentId) ? Math.min(computeDepth(parentId) + 1, 32) : 0;
-    visiting.delete(workspaceId);
-
+    const creatorId = creatorById.get(workspaceId);
+    const depth = creatorId != null ? Math.min(computeDepth(creatorId) + 1, 32) : 0;
     depths.set(workspaceId, depth);
     return depth;
   };
@@ -112,7 +138,6 @@ export function computeWorkspaceDepthMap(
   for (const workspace of workspaces) {
     computeDepth(workspace.id);
   }
-
   return Object.fromEntries(depths);
 }
 
@@ -649,6 +674,8 @@ export function filterVisibleAgentRows(
 
     visiting.add(workspace.id);
 
+    // Only sub-agents hide while inactive: a workspace with a creator and no parent is a full
+    // workspace and always shows.
     const parentId = workspace.parentWorkspaceId;
     if (!parentId) {
       visiting.delete(workspace.id);
@@ -690,9 +717,7 @@ export function computeAgentRowRenderMeta(
   options: DelegatedActivityOptions = {}
 ): Map<string, AgentRowRenderMeta> {
   const visibleRows = filterVisibleAgentRows(flattenedWorkspaces, expandedParentIds, options);
-  const workspaceById = new Map(
-    flattenedWorkspaces.map((workspace) => [workspace.id, workspace] as const)
-  );
+  const creatorById = placeInCreatorTree(flattenedWorkspaces);
   const visibleWorkspaceIds = new Set(visibleRows.map((workspace) => workspace.id));
   const visibleChildrenByParent = new Map<string, FrontendWorkspaceMetadata[]>();
   const visibleWorkspaceById = new Map<string, FrontendWorkspaceMetadata>();
@@ -701,15 +726,10 @@ export function computeAgentRowRenderMeta(
   for (const workspace of visibleRows) {
     visibleWorkspaceById.set(workspace.id, workspace);
 
-    let parentId = workspace.parentWorkspaceId;
-    const visitedParentIds = new Set<string>();
+    // Inactive sub-agents are hidden, so a row hangs under its nearest visible creator.
+    let parentId = creatorById.get(workspace.id);
     while (parentId != null && !visibleWorkspaceIds.has(parentId)) {
-      if (visitedParentIds.has(parentId)) {
-        parentId = undefined;
-        break;
-      }
-      visitedParentIds.add(parentId);
-      parentId = workspaceById.get(parentId)?.parentWorkspaceId;
+      parentId = creatorById.get(parentId);
     }
     if (parentId == null) {
       continue;
@@ -1039,7 +1059,7 @@ export function buildSortedWorkspacesByProject(
     sortWorkspaceRows(metadataList, workspaceRecency);
   }
 
-  // Ensure child workspaces appear directly below their parents.
+  // Ensure created workspaces appear directly below their creators.
   for (const [projectPath, metadataList] of result) {
     result.set(projectPath, flattenWorkspaceTree(metadataList));
   }
@@ -1090,7 +1110,7 @@ export function findMostRecentlyCreatedWorkspace(
  * bucket order and a cross-primary pinned reorder would visually snap back.
  * Pinned roots float to the top in global pinnedAt order (matching every other
  * pinned block); unpinned rows keep their collected relative order (stable
- * sort), and the tree flatten restores sub-agent adjacency under parents.
+ * sort), and the tree flatten restores adjacency under creators.
  *
  * Shared by the sidebar renderer and pinned-reorder block resolution so drag
  * targets always match what is on screen.
@@ -1149,9 +1169,9 @@ export function findNextNonEmptyTier(
 /**
  * Partition workspaces into age-based buckets.
  *
- * Parent/child hierarchy is preserved across tiers: if a workspace has a parent
- * present in the same list, it inherits the parent's tier. This keeps sub-agent
- * rows colocated with their parent instead of splitting them across recent/old
+ * The creator tree is preserved across tiers: a workspace nested under its
+ * creator inherits the creator's tier. This keeps created rows (sub-agents
+ * included) colocated with their creator instead of splitting them across recent/old
  * buckets based on each child row's individual recency.
  *
  * Workspaces older than the first threshold remain in old-age tiers, even when
@@ -1168,10 +1188,10 @@ export function partitionWorkspacesByAge(
   const now = Date.now();
   const thresholdMs = AGE_THRESHOLDS_DAYS.map((d) => d * DAY_MS);
   const byId = new Map(workspaces.map((workspace) => [workspace.id, workspace] as const));
+  const creatorById = placeInCreatorTree(workspaces);
 
   // Tier index: -1 => recent, 0..N-1 => age buckets.
   const tierByWorkspaceId = new Map<string, number>();
-  const visiting = new Set<string>();
 
   const classifyByOwnRecency = (workspace: FrontendWorkspaceMetadata): number => {
     // Pinned chats never age out into the collapsed "Older than N days" buckets;
@@ -1202,20 +1222,10 @@ export function partitionWorkspacesByAge(
       return cachedTier;
     }
 
-    if (visiting.has(workspace.id)) {
-      // Defensive cycle handling: fall back to direct age classification.
-      const fallbackTier = classifyByOwnRecency(workspace);
-      tierByWorkspaceId.set(workspace.id, fallbackTier);
-      return fallbackTier;
-    }
+    const creatorId = creatorById.get(workspace.id);
+    const creator = creatorId != null ? byId.get(creatorId) : undefined;
+    const tierIndex = creator ? resolveTierIndex(creator) : classifyByOwnRecency(workspace);
 
-    visiting.add(workspace.id);
-
-    const parentId = workspace.parentWorkspaceId;
-    const parent = parentId ? byId.get(parentId) : undefined;
-    const tierIndex = parent ? resolveTierIndex(parent) : classifyByOwnRecency(workspace);
-
-    visiting.delete(workspace.id);
     tierByWorkspaceId.set(workspace.id, tierIndex);
     return tierIndex;
   };
@@ -1273,7 +1283,7 @@ export function partitionWorkspacesBySection(
     bySectionId.set(section.id, []);
   }
 
-  // Build workspace lookup for parent resolution
+  // Build workspace lookup for creator resolution
   const byId = new Map<string, FrontendWorkspaceMetadata>();
   for (const workspace of workspaces) {
     byId.set(workspace.id, workspace);
@@ -1296,25 +1306,28 @@ export function partitionWorkspacesBySection(
 /**
  * Resolve the effective sub-project section ID for a workspace, matching how
  * the sidebar renders it: honor the workspace's own `subProjectPath` if the
- * section still exists, otherwise inherit from the parent workspace (sub-agent
- * children created via the task tool do not set `subProjectPath` themselves).
+ * section still exists, otherwise inherit from its creator, whose subtree it
+ * renders in (sub-agent children created via the task tool do not set
+ * `subProjectPath` themselves).
  *
  * Exported so keybind/command handlers can stay in sync with the renderer
- * without re-implementing the parent walk.
+ * without re-implementing the creator walk.
  */
 export function resolveEffectiveSectionId(
   workspace: FrontendWorkspaceMetadata,
   byId: ReadonlyMap<string, FrontendWorkspaceMetadata>,
   sectionIds: ReadonlySet<string>
 ): string | undefined {
-  if (workspace.subProjectPath && sectionIds.has(workspace.subProjectPath)) {
-    return workspace.subProjectPath;
-  }
-  if (workspace.parentWorkspaceId) {
-    const parent = byId.get(workspace.parentWorkspaceId);
-    if (parent) {
-      return resolveEffectiveSectionId(parent, byId, sectionIds);
+  // A creator cycle ends the walk: such rows render at top level.
+  const walked = new Set<string>();
+  let current: FrontendWorkspaceMetadata | undefined = workspace;
+  while (current != null && !walked.has(current.id)) {
+    if (current.subProjectPath && sectionIds.has(current.subProjectPath)) {
+      return current.subProjectPath;
     }
+    walked.add(current.id);
+    const creatorId = getCreatorWorkspaceId(current);
+    current = creatorId != null ? byId.get(creatorId) : undefined;
   }
   return undefined;
 }
