@@ -583,9 +583,10 @@ async function main() {
     .sort();
   const changedFiles = changedFilesSince(commit);
   if (args.planJson) {
-    process.stdout.write(
-      JSON.stringify(await computePlan(args, commit, sources, oracles, changedFiles))
-    );
+    const plan = JSON.stringify(await computePlan(args, commit, sources, oracles, changedFiles));
+    // process.exit drops what the pipe to the parent has not taken yet (146 KB of a plan), so
+    // the planner returns once the write is done.
+    await new Promise((resolve) => process.stdout.write(plan, resolve));
     return 0;
   }
   log(`base ${commit.slice(0, 12)} (${args.base}), ${changedFiles.length} changed files`);
