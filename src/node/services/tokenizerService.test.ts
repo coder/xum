@@ -547,29 +547,6 @@ describe("TokenizerService", () => {
       persistSpy.mockRestore();
     });
 
-    test("withholds the Review pane when parentWorkspaceId is provided", async () => {
-      const messages = [createMuxMessage("msg1", "user", "Hello")];
-      const mockResult = {
-        consumers: [{ name: "User", tokens: 1, percentage: 100 }],
-        totalTokens: 1,
-        model: "gpt-4",
-        tokenizerName: "cl100k",
-        usageHistory: [],
-      };
-
-      const statsSpy = spyOn(statsUtils, "calculateTokenStats").mockResolvedValue(mockResult);
-
-      await service.calculateStats("child-workspace", messages, "gpt-4", null, "parent-workspace");
-
-      expect(statsSpy).toHaveBeenCalledWith(messages, "gpt-4", null, {
-        enableAgentReport: false,
-        enableReviewPane: false,
-        enableGitPatches: true,
-      });
-
-      statsSpy.mockRestore();
-    });
-
     test("skips persisting stale token stats cache when calculations overlap", async () => {
       const messagesV1 = [
         createMuxMessage("msg1", "user", "Hello", { historySequence: 1 }),
@@ -735,7 +712,7 @@ describe("calculateWorkspaceStats persisted cache (real services)", () => {
       counted,
       model,
       providersConfig,
-      getToolAvailabilityOptions({ workspaceId: WS, parentWorkspaceId: parentWorkspaceId ?? null })
+      getToolAvailabilityOptions({ workspaceId: WS })
     );
     return stats;
   }
@@ -973,13 +950,6 @@ describe("calculateWorkspaceStats persisted cache (real services)", () => {
       name: "a providers-config change",
       change: () => {
         providersConfig = OTHER_CONFIG;
-        return Promise.resolve();
-      },
-    },
-    {
-      name: "a parent change",
-      change: () => {
-        parentWorkspaceId = "parent-ws";
         return Promise.resolve();
       },
     },

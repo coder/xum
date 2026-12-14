@@ -524,7 +524,6 @@ export function extractToolInstructionsFromSources(
     // parse cache does not key enableGitPatches.
     ...getToolAvailabilityOptions({
       workspaceId: metadata.id,
-      parentWorkspaceId: metadata.parentWorkspaceId,
       hasOutputSchema: metadata.workflowTask?.outputSchema != null,
     }),
     agentInstructions,

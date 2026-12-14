@@ -8,14 +8,13 @@ import { getToolAvailabilityOptions } from "@/common/utils/tools/toolAvailabilit
 
 /**
  * The tools the workspace's config row gets, so tool-definition accounting matches the
- * request: no review-pane tools for a child, no review-pane or git-patch tools in a scratch chat.
+ * request: no review-pane or git-patch tools in a scratch chat.
  * findWorkspace has no workflow output schema, so a workflow step's agent_report is not counted.
  */
 function toolAvailabilityFor(workspaceId: string) {
   const workspace = defaultConfig.findWorkspace(workspaceId);
   return getToolAvailabilityOptions({
     workspaceId,
-    parentWorkspaceId: workspace?.parentWorkspaceId,
     scratchWorkspace: workspace?.kind === "scratch",
   });
 }
