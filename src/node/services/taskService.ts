@@ -2662,19 +2662,6 @@ interface PeerSendRoute extends PeerSendRequest {
   readonly refusals: PeerSendRefusals;
 }
 
-/**
- * Whether a peer send may continue the root target's delegated turn that `ownerWorkspaceId`
- * started: the owner may, and so may a descendant of the target, whose work is the target's own
- * (a sub-agent's message to its creator, which agent_report progress used to carry). Any other
- * sender's message waits for the turn (#4997).
- */
-function continuesDelegatedTurn(
-  route: Pick<PeerSendRequest, "senderWorkspaceId" | "relation">,
-  ownerWorkspaceId: string
-): boolean {
-  return route.relation === "target_ancestor" || ownerWorkspaceId === route.senderWorkspaceId;
-}
-
 /** Both endpoints of a peer send with their ancestors, each endpoint first. */
 interface PeerSendChains {
   readonly targetChainIds: string[];
@@ -13072,7 +13059,7 @@ export class TaskService implements AgentTaskIntegration {
     attempt: PeerSendAttempt,
     prepared: PeerSendEnvelope
   ): Promise<PeerSendResult> {
-    const { targetId, awaitedDelegatedTurn, targetIsAgentTask } = admission;
+    const { senderWorkspaceId, targetId, awaitedDelegatedTurn, targetIsAgentTask } = admission;
     const resolvedTurnMuxMetadata =
       awaitedDelegatedTurn == null
         ? await this.getWorkspaceTurnManager().getActiveWorkspaceTurnMuxMetadataForWorkspace(
@@ -13080,14 +13067,12 @@ export class TaskService implements AgentTaskIntegration {
             { requireAcceptedRegistration: true }
           )
         : undefined;
-    // Only its owner or a descendant of the root continues a root's delegated turn (#4997):
-    // any other sender's message waits for it, so it never needs the correlation, and must not
-    // carry it if the turn settles before the admission gates look again. Reawakened agent-task
-    // children are continued by any peer.
+    // Only its owner continues a root's delegated turn (#4997): a non-owner's message waits for
+    // it, so it never needs the correlation, and must not carry it if the turn settles before
+    // the admission gates look again. Reawakened agent-task children are continued
+    // by any peer.
     const workspaceTurnMuxMetadata =
-      targetIsAgentTask ||
-      (resolvedTurnMuxMetadata != null &&
-        continuesDelegatedTurn(admission, resolvedTurnMuxMetadata.ownerWorkspaceId))
+      targetIsAgentTask || resolvedTurnMuxMetadata?.ownerWorkspaceId === senderWorkspaceId
         ? resolvedTurnMuxMetadata
         : undefined;
     attempt.delegatedTurnCorrelation = workspaceTurnMuxMetadata;
@@ -13645,10 +13630,7 @@ export class TaskService implements AgentTaskIntegration {
   ): PeerSendRefusal | null {
     const { refusals } = route;
     // A retry never joins a delegated turn, not even one its own sender started meanwhile.
-    if (
-      !continuesDelegatedTurn(route, live.ownerWorkspaceId) ||
-      route.awaitedDelegatedTurn != null
-    ) {
+    if (live.ownerWorkspaceId !== route.senderWorkspaceId || route.awaitedDelegatedTurn != null) {
       return refusals.awaitDelegatedTurn;
     }
     if (!live.accepted) return refusals.delegatedRootStarting;
