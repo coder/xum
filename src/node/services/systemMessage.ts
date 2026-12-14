@@ -367,7 +367,7 @@ function buildCreatorSection(
 ): string {
   const creatorId = metadata.parentWorkspaceId;
   if (creatorId == null || metadata.workflowTask != null) return "";
-  if (options?.taskSendMessageAvailable !== true) return "";
+  if (options?.creatorReachable !== true) return "";
   const send = CREATOR_SEND[options.toolMode ?? "flat"](creatorId);
   return `\n<creator>\nYour creator workspace: ${creatorId}. Send it interim status, findings and questions with ${send}.\n</creator>\n`;
 }
@@ -899,8 +899,11 @@ export interface BuildSystemMessageFromSourcesOptions {
   toolMode?: PromptToolMode;
   /** Bash-only: the common tools the bridge serves, whose commands the prompt shows. */
   commonXumTools?: readonly CommonXumTool[];
-  /** The agent can call task_send_message (flat: in its toolset; bash-only: the bridge serves it). */
-  taskSendMessageAvailable?: boolean;
+  /**
+   * A sub-agent that can call task_send_message (flat: in its toolset; bash-only: the bridge
+   * serves it): its prompt names its creator.
+   */
+  creatorReachable?: boolean;
 }
 
 /**

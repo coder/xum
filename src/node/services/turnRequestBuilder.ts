@@ -1057,8 +1057,8 @@ interface SystemPromptToolset {
   statusUpdateToolAvailable: boolean;
   /** Bash-only: the common tools the bridge serves; flat turns show no `xum tool` command. */
   commonXumTools: readonly CommonXumTool[];
-  /** The agent can call task_send_message, so a sub-agent's prompt names its creator. */
-  taskSendMessageAvailable: boolean;
+  /** A sub-agent that can call task_send_message: its prompt names its creator. */
+  creatorReachable: boolean;
 }
 
 /**
@@ -1070,7 +1070,8 @@ interface SystemPromptToolset {
 function systemPromptToolsetOf(
   tools: Record<string, Tool>,
   activeToolPolicy: ToolPolicy | undefined,
-  bridged: Readonly<Record<string, Tool>> | undefined
+  bridged: Readonly<Record<string, Tool>> | undefined,
+  isSubagent: boolean
 ): SystemPromptToolset {
   const commonXumTools = bridged === undefined ? [] : commonXumToolsOf(bridgedToolNames(bridged));
   return {
@@ -1080,10 +1081,11 @@ function systemPromptToolsetOf(
       activeToolPolicy
     ),
     commonXumTools,
-    taskSendMessageAvailable:
-      bridged === undefined
+    creatorReachable:
+      isSubagent &&
+      (bridged === undefined
         ? toolUsable("task_send_message", tools.task_send_message !== undefined, activeToolPolicy)
-        : commonXumTools.includes("task_send_message"),
+        : commonXumTools.includes("task_send_message")),
   };
 }
 
@@ -1111,14 +1113,16 @@ function agentReportOutputSchema(metadata: WorkspaceMetadata, legacyInvalid: boo
 }
 
 /**
- * Whether the turn will have task_send_message, before the toolset exists, as
+ * Whether a sub-agent will have task_send_message, before the toolset exists, as
  * systemPromptToolsetOf finds it after policy. A wrong guess costs only the post-policy rebuild.
  */
-function expectedTaskSendMessage(
+function expectedCreatorReachable(
+  isSubagent: boolean,
   toolMode: ToolMode,
   activeToolPolicy: ToolPolicy | undefined,
   commonXumTools: readonly CommonXumTool[]
 ): boolean {
+  if (!isSubagent) return false;
   return toolMode === "bashOnly"
     ? commonXumTools.includes("task_send_message")
     : toolUsable("task_send_message", true, activeToolPolicy);
@@ -1161,7 +1165,7 @@ function sameSystemPromptToolset(a: SystemPromptToolset, b: SystemPromptToolset)
     a.memoryToolAvailable === b.memoryToolAvailable &&
     a.statusUpdateToolAvailable === b.statusUpdateToolAvailable &&
     a.commonXumTools.join() === b.commonXumTools.join() &&
-    a.taskSendMessageAvailable === b.taskSendMessageAvailable
+    a.creatorReachable === b.creatorReachable
   );
 }
 
@@ -3031,7 +3035,7 @@ export class TurnRequestBuilder {
         statusPageAgent: toolset.statusUpdateToolAvailable,
         toolMode: promptToolMode,
         commonXumTools: toolset.commonXumTools,
-        taskSendMessageAvailable: toolset.taskSendMessageAvailable,
+        creatorReachable: toolset.creatorReachable,
       });
 
     // Build provisional agent context before tool policy finalizes the toolset.
@@ -3046,7 +3050,8 @@ export class TurnRequestBuilder {
       memoryToolAvailable: memoryToolEligible,
       statusUpdateToolAvailable: statusPageAgentActive,
       commonXumTools: prePolicyCommonXumTools,
-      taskSendMessageAvailable: expectedTaskSendMessage(
+      creatorReachable: expectedCreatorReachable(
+        isSubagentWorkspace,
         toolMode,
         effectiveToolPolicy,
         prePolicyCommonXumTools
@@ -3811,7 +3816,8 @@ export class TurnRequestBuilder {
         const attemptToolset = systemPromptToolsetOf(
           callableTools(),
           effectiveToolPolicy,
-          bridgeTools
+          bridgeTools,
+          isSubagentWorkspace
         );
         const canReuseSystemContext =
           options.reusePrePolicySystemContext &&

@@ -167,7 +167,8 @@ async function measure(toolMode: ToolMode) {
     runtimeFactory: nodeRuntimeFactory,
     toolMode,
     commonXumTools: bridged === undefined ? [] : commonXumToolsOf(Object.keys(bridged)),
-    taskSendMessageAvailable:
+    // A checkout from before the creator line ignores it.
+    creatorReachable:
       bridged === undefined ? "task_send_message" in modelTools : "task_send_message" in bridged,
   });
   const perTool = await Promise.all(

@@ -22307,7 +22307,7 @@ export class TaskService implements AgentTaskIntegration {
    * deferring early return in handleStreamEnd, for both a stream with a final report (called before
    * publication) and one without. Mirrors the top-level loop (AgentSession): eligible only while the
    * task is running (no pending required report), no termination pause is owed and the goal needs
-   * no acknowledgment; agent_report stays a progress update. First match wins:
+   * no acknowledgment; an interim message to the parent does not end the loop. First match wins:
    * - active goal, the ended turn was a tool-free goal_continuation for it that stopped -> implicit
    *   complete_goal, then the normal path (its final text is the report);
    * - active goal otherwise -> one continuation turn (any final prose is not published);

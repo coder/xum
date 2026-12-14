@@ -1121,8 +1121,8 @@ export interface BuildStreamSystemContextOptions {
   toolMode?: PromptToolMode;
   /** Bash-only: the common tools the bridge serves, whose commands the prompt shows. */
   commonXumTools?: readonly CommonXumTool[];
-  /** The agent can call task_send_message: a sub-agent's prompt then names its creator. */
-  taskSendMessageAvailable?: boolean;
+  /** A sub-agent that can call task_send_message: its prompt names its creator. */
+  creatorReachable?: boolean;
 }
 
 /** Result of system context assembly. */
@@ -1634,7 +1634,7 @@ export async function buildStreamSystemContext(
       memory,
       toolMode,
       commonXumTools: opts.commonXumTools,
-      taskSendMessageAvailable: opts.taskSendMessageAvailable,
+      creatorReachable: opts.creatorReachable,
     }
   );
   const systemMessage = built.systemMessage;
