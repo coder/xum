@@ -6,7 +6,10 @@ describe("holderCommandOf", () => {
   test.each([
     // A `>` inside a quoted argument is not a redirection.
     ['xum tool task --json \'{"prompt":"a > b"}\' > /tmp/out.md 2>&1 &', "task", "/tmp/out.md"],
-    ['cd x && xum tool task --prompt hi >> "$DIR/out file.md" 2>&1', "task", '"$DIR/out file.md"'],
+    ['xum tool task --prompt hi >> "$DIR/out file.md" 2>&1', "task", '"$DIR/out file.md"'],
+    // A relative file after a `cd` is another file for the next bash call; an absolute one is not.
+    ["cd results && xum tool task --prompt hi > child.md 2>&1", "task", null],
+    ["cd results && xum tool task --prompt hi > /tmp/child.md 2>&1", "task", "/tmp/child.md"],
     [
       "xum tool task_send_message --task_id c --wait &> answer.md &",
       "task_send_message",

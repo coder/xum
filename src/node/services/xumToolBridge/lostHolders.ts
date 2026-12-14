@@ -37,6 +37,9 @@ export const LOST_HOLDER_OUTPUT = {
 const QUOTED = /'[^']*'|"(?:[^"\\]|\\.)*"/g;
 /** A stdout redirection (`>`, `>>`, `&>`), not one of another descriptor (`2>`, `>&1`). */
 const STDOUT_REDIRECT = /(?:^|[^0-9>&])(?:&>>?|>>?)[ \t]*([^\s;&|<>()]+)/;
+/** A directory change: a relative file after it is not where a new bash call would write. */
+const DIRECTORY_CHANGE = /(?:^|[\s;&|(])(?:cd|pushd)(?:\s|$)/;
+const ABSOLUTE_PATH = /^["']?[/~]/;
 /** Where a shell command ends: a pipe (its stdout goes on), `;`, `&&`, `||`, or a lone `&`. */
 const COMMAND_END = /[|;]|&&|(?<![>&])&(?![>&])/;
 
@@ -58,7 +61,10 @@ function stdoutTargetAt(script: string, masked: string, at: number, end: number)
   const match = STDOUT_REDIRECT.exec(command.slice(0, commandEnd));
   if (match == null) return null;
   const targetStart = at + match.index + match[0].length - match[1].length;
-  return script.slice(targetStart, targetStart + match[1].length);
+  const target = script.slice(targetStart, targetStart + match[1].length);
+  // Each bash call starts in the workspace: after a `cd`, a relative file names another file.
+  const moved = DIRECTORY_CHANGE.test(masked.slice(0, at));
+  return moved && !ABSOLUTE_PATH.test(target) ? null : target;
 }
 
 /**
