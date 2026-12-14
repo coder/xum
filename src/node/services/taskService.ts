@@ -21668,7 +21668,9 @@ export class TaskService implements AgentTaskIntegration {
     next: { capMs: number; sample: HoldSample; countsTime: boolean }
   ): void {
     const running = this.workspaceService.listRunningExitWakeProcesses(workspaceId);
-    this.setWaitingHold(workspaceId, running, hold, {
+    // A job that ended meanwhile stays tracked: the child's next turn names it (heldChildTurn).
+    const started = running.filter((job) => !hold.processes.some((was) => sameJob(was, job)));
+    this.setWaitingHold(workspaceId, [...hold.processes, ...started], hold, {
       capMs: next.capMs,
       sample: Promise.resolve(next.sample),
       messageSinceReply: hold.messageSinceReply,

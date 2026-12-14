@@ -539,6 +539,27 @@ describe("TaskService: a sub-agent's own background processes hold its report", 
       expect(await reportsInParent(ctx.historyService)).toEqual([]);
     }
 
+    // A check that asks nothing keeps the jobs that ended meanwhile: the child's next turn names
+    // them with the rest.
+    test("a job that ended before a check that asked nothing is named when the last one ends", async () => {
+      const ctx = await setUp();
+      ctx.running.push(job(Date.now(), "lint"), job(Date.now(), "test"));
+      await endChildTurn(ctx.taskService, "child-waiting", "Lint and tests are running.");
+      ctx.running.splice(0, 1);
+      ctx.taskService.noteExitWakeEndedWithoutWake(CHILD);
+      await ctx.settle();
+      ctx.burnCpu("test", 300_000);
+      await advance(BASH_ONLY_REPORT_HOLD_MS, ctx.settle);
+      expect(ctx.nudges()).toHaveLength(0);
+
+      ctx.running.length = 0;
+      ctx.taskService.noteExitWakeEndedWithoutWake(CHILD);
+      await ctx.settle();
+      expect(ctx.resumes()).toHaveLength(1);
+      expect(ctx.resumes()[0][1]).toContain("/tmp/lint/output.log");
+      expect(ctx.resumes()[0][1]).toContain("/tmp/test/output.log");
+    });
+
     // The cap after the last nudge releases the report without any job's result, so that nudge
     // names a job that showed progress too; the nudges before it ask only about the quiet one.
     test("the last nudge by count names every job, the ones before it only the quiet one", async () => {
