@@ -47,6 +47,22 @@ function findCreatorCycleMembers(
   return onCycle;
 }
 
+/** The listed creator of each workspace, without the links of a creator cycle: an acyclic graph. */
+function mapListedCreators(
+  byId: ReadonlyMap<string, FrontendWorkspaceMetadata>
+): Map<string, FrontendWorkspaceMetadata> {
+  const onCycle = findCreatorCycleMembers(byId);
+  const creators = new Map<string, FrontendWorkspaceMetadata>();
+  for (const workspace of byId.values()) {
+    const creatorId = getCreatorWorkspaceId(workspace);
+    const creator = creatorId != null ? byId.get(creatorId) : undefined;
+    if (creator != null && !onCycle.has(workspace.id)) {
+      creators.set(workspace.id, creator);
+    }
+  }
+  return creators;
+}
+
 /**
  * Where each listed workspace sits in the sidebar tree: the ID of the creator it nests under, or
  * undefined at top level. A workspace nests under its creator when that creator is listed and
@@ -57,18 +73,18 @@ function findCreatorCycleMembers(
 function placeInCreatorTree(
   workspaces: readonly FrontendWorkspaceMetadata[]
 ): Map<string, string | undefined> {
-  const byId = new Map(workspaces.map((workspace) => [workspace.id, workspace] as const));
-  const onCycle = findCreatorCycleMembers(byId);
+  const listedCreators = mapListedCreators(
+    new Map(workspaces.map((workspace) => [workspace.id, workspace] as const))
+  );
   const creatorById = new Map<string, string | undefined>();
   const dropped = new Set<string>();
 
-  // Returns whether the workspace is placed. Recursion follows creators that are not on a cycle,
-  // so it ends at a top-level row, a dropped one or a cycle member.
+  // Returns whether the workspace is placed. The creator links are acyclic, so the recursion ends
+  // at a top-level row or a dropped one.
   const place = (workspace: FrontendWorkspaceMetadata): boolean => {
     if (creatorById.has(workspace.id)) return true;
     if (dropped.has(workspace.id)) return false;
-    const creatorId = onCycle.has(workspace.id) ? undefined : getCreatorWorkspaceId(workspace);
-    const creator = creatorId != null ? byId.get(creatorId) : undefined;
+    const creator = listedCreators.get(workspace.id);
     if (creator != null && place(creator)) {
       creatorById.set(workspace.id, creator.id);
       return true;
