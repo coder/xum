@@ -21,6 +21,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import path from "node:path";
 import ts from "typescript";
+import { isTestSupportPath } from "./lib/testSupportPaths.mjs";
 
 /**
  * Case-insensitive phrases that declare a comment's subject exists for tests.
@@ -103,22 +104,8 @@ function scriptKind(file: string): ts.ScriptKind {
 export function isProductionSource(relPath: string): boolean {
   // Shipped JavaScript counts too (builtin skill workflows, the workflow runtime stdlib).
   if (!relPath.startsWith("src/") || !SOURCE_EXTENSION.test(relPath)) return false;
-  const segments = relPath.split("/");
-  const base = segments[segments.length - 1];
-  const dirs = segments.slice(0, -1);
-  // Test and support directories, including Storybook mocks under src/browser/stories/.
-  const supportDirs = ["__tests__", "__mocks__", "test", "tests", "testing", "mocks", "stories"];
-  if (dirs.some((dir) => supportDirs.includes(dir))) return false;
-  // foo.test.ts, foo.spec.ts, foo.testHarness.ts, foo.testUtils.ts, foo.testChild.ts,
-  // foo.test-fixture.ts, foo.stories.tsx, foo.generated.ts.
-  if (/\.(?:test|spec)[\w-]*\.[cm]?[jt]sx?$/.test(base)) return false;
-  if (/\.(?:stories|generated)\.[cm]?[jt]sx?$/.test(base)) return false;
-  // testUtils.ts, testHelpers.ts, testRemoteRuntime.ts, test-isolation.d.ts.
-  if (/^test(?:[A-Z_.-])/.test(base)) return false;
-  // refinementTestHelpers.ts, fileLockTestHelpers.ts, workspaceStoreTestOverlay.ts,
-  // GoogleSearchToolCall.fixtures.ts, DesktopBridgeServer.nodeFixture.ts.
-  if (/Test(?:Helpers?|Harness|Utils|Fixtures?|Overlay|Child)\b/.test(base)) return false;
-  if (/\.(?:\w*[fF]ixtures?)\.[cm]?[jt]sx?$/.test(base)) return false;
+  if (isTestSupportPath(relPath)) return false;
+  if (/\.generated\.[cm]?[jt]sx?$/.test(relPath)) return false;
   // Generated at build time (see Makefile's version target).
   if (relPath === "src/version.ts") return false;
   return true;
