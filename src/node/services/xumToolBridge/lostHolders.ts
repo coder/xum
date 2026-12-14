@@ -40,6 +40,11 @@ const STDOUT_REDIRECT = /(?:^|[^0-9>&])(?:&>>?|>>?)[ \t]*([^\s;&|<>()]+)/;
 /** A directory change: a relative file after it is not where a new bash call would write. */
 const DIRECTORY_CHANGE = /(?:^|[\s;&|(])(?:cd|pushd)(?:\s|$)/;
 const ABSOLUTE_PATH = /^["']?[/~]/;
+/**
+ * Shell expansion in a file name: the script may have set the variable or changed what a glob or
+ * substitution yields, so a new bash call can write elsewhere.
+ */
+const SHELL_EXPANSION = /[$`*?[{]/;
 /** Where a shell command ends: a pipe (its stdout goes on), `;`, `&&`, `||`, or a lone `&`. */
 const COMMAND_END = /[|;]|&&|(?<![>&])&(?![>&])/;
 
@@ -61,16 +66,24 @@ function stdoutTargetAt(script: string, masked: string, at: number, end: number)
   const match = STDOUT_REDIRECT.exec(command.slice(0, commandEnd));
   if (match == null) return null;
   const targetStart = at + match.index + match[0].length - match[1].length;
-  const target = script.slice(targetStart, targetStart + match[1].length);
-  // Each bash call starts in the workspace: after a `cd`, a relative file names another file.
-  const moved = DIRECTORY_CHANGE.test(masked.slice(0, at));
-  return moved && !ABSOLUTE_PATH.test(target) ? null : target;
+  return script.slice(targetStart, targetStart + match[1].length);
 }
 
 /**
- * The `xum tool <toolName>` command line of a bash script and the file its stdout went to, as
- * written (the next shell expands it again); target null when the command redirects no stdout,
- * or when the script runs that tool more than once, so the call's own line is unknown.
+ * Whether a new bash call names the same file with this text. Each bash call starts in the
+ * workspace with a fresh shell: a variable the script set is unset there, and after a `cd` a
+ * relative file names another file.
+ */
+function sameFileInNewShell(target: string, scriptBefore: string): boolean {
+  if (SHELL_EXPANSION.test(target)) return false;
+  return ABSOLUTE_PATH.test(target) || !DIRECTORY_CHANGE.test(scriptBefore);
+}
+
+/**
+ * The `xum tool <toolName>` command line of a bash script and the literal file its stdout went
+ * to. Target null when the command redirects no stdout; when the script runs the tool more than
+ * once (the call's own line is unknown) or when its file depends on the rest of the script
+ * (shell expansion, a `cd`), the line is the whole script, so the reader can work the file out.
  */
 export function holderCommandOf(
   script: string,
@@ -84,10 +97,11 @@ export function holderCommandOf(
   const lineStart = masked.lastIndexOf("\n", at) + 1;
   const lineEnd = masked.indexOf("\n", at);
   const end = lineEnd < 0 ? masked.length : lineEnd;
-  return {
-    line: script.slice(lineStart, end).trim(),
-    target: stdoutTargetAt(script, masked, at, end),
-  };
+  const target = stdoutTargetAt(script, masked, at, end);
+  if (target != null && !sameFileInNewShell(target, masked.slice(0, at))) {
+    return { line: script.trim(), target: null };
+  }
+  return { line: script.slice(lineStart, end).trim(), target };
 }
 
 /** A child that lost its holder, as the notice names it. */

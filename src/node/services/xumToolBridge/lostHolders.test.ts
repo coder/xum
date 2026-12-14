@@ -6,7 +6,10 @@ describe("holderCommandOf", () => {
   test.each([
     // A `>` inside a quoted argument is not a redirection.
     ['xum tool task --json \'{"prompt":"a > b"}\' > /tmp/out.md 2>&1 &', "task", "/tmp/out.md"],
-    ['xum tool task --prompt hi >> "$DIR/out file.md" 2>&1', "task", '"$DIR/out file.md"'],
+    ['xum tool task --prompt hi >> "/tmp/out file.md" 2>&1', "task", '"/tmp/out file.md"'],
+    // The script may set the variable or change what a glob yields: a new bash call can't tell.
+    ['OUT=results/child.md; xum tool task --prompt hi > "$OUT" 2>&1', "task", null],
+    ["xum tool task --prompt hi > out-*.md", "task", null],
     // A relative file after a `cd` is another file for the next bash call; an absolute one is not.
     ["cd results && xum tool task --prompt hi > child.md 2>&1", "task", null],
     ["cd results && xum tool task --prompt hi > /tmp/child.md 2>&1", "task", "/tmp/child.md"],
@@ -27,6 +30,14 @@ describe("holderCommandOf", () => {
 
   test("finds no command for another tool's name prefix", () => {
     expect(holderCommandOf("xum tool task_send_message --task_id c > a.md", "task")).toBeNull();
+  });
+
+  // A fresh shell has neither the variable nor the directory: the reader needs what set them.
+  test.each([
+    'OUT=results/child.md\nxum tool task --prompt hi > "$OUT" 2>&1 &',
+    "cd results\nxum tool task --prompt hi > child.md 2>&1 &",
+  ])("names the whole script when its file depends on the rest of it: %j", (script) => {
+    expect(holderCommandOf(script, "task")).toEqual({ line: script, target: null });
   });
 
   // Every call of one bash call names the same script: which line was this call's is unknown.
