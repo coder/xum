@@ -149,6 +149,27 @@ describe("the sidebar tree follows the creator", () => {
     expect(bySectionId.get(section)?.map((row) => row.id)).toEqual(["root", "target"]);
   });
 
+  it("keeps a workspace created by an idle sub-agent in its root's age tier", () => {
+    const now = Date.now();
+    const rows = [
+      workspace("root"),
+      subAgent("finished", "root", { taskStatus: "reported", reportedAt: "2026-12-01T00:00:00Z" }),
+      created("target", "finished"),
+      created("pinned", "finished", { pinnedAt: "2026-12-01T00:00:00Z" }),
+    ];
+    const recency = { root: now, finished: now, target: now - 10 * DAY_MS, pinned: now - 40 * DAY_MS };
+
+    // The sidebar tiers the rows it shows; the idle sub-agent is not one of them.
+    const shown = filterVisibleAgentRows(rows);
+    const { recent } = partitionWorkspacesByAge(shown, recency, rows);
+    expect(recent.map((row) => row.id)).toEqual(["root", "target", "pinned"]);
+    // A pinned row never ages out, even under an old creator.
+    const old = { ...recency, root: now - 40 * DAY_MS, finished: now - 40 * DAY_MS };
+    expect(partitionWorkspacesByAge(shown, old, rows).recent.map((row) => row.id)).toEqual([
+      "pinned",
+    ]);
+  });
+
   it("drops an orphaned sub-agent but keeps a created workspace without a listed creator", () => {
     const rows = [
       workspace("creator"),
