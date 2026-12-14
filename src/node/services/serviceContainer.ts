@@ -165,9 +165,11 @@ import {
   Workspace,
   WorkspaceGoal,
   WorkspaceMcpOverrides,
+  TurnRequestBuilderBindingsTag,
   WorkspaceTurnManagerTag,
   type AppTags,
 } from "@/node/services/di/tags";
+import { sandboxApprovalManager } from "@/node/services/agentSandbox/sandboxApprovalManager";
 
 /**
  * A startup step of `ServiceContainer.initializeCore()` did not settle within
@@ -938,6 +940,16 @@ export class ServiceContainer {
       }
     }
     return blockers;
+  }
+
+  /**
+   * For a process that no client can answer, such as the in-process server `xum acp` starts when
+   * no Xum runs: every turn, children included, runs without ask_user_question, and a sandbox
+   * approval request is denied at once instead of waiting forever.
+   */
+  disableInteractiveUser(): void {
+    this.runtime.get(TurnRequestBuilderBindingsTag).noInteractiveUser = true;
+    sandboxApprovalManager.denyAllRequests();
   }
 
   /**

@@ -155,6 +155,9 @@ async function connectToInProcessServer(requestedAuthToken?: string): Promise<Se
   const authToken = requestedAuthToken ?? crypto.randomUUID();
   const stores = createConfigStores();
   const serviceContainer = new ServiceContainer(stores);
+  // No desktop or mobile client attaches to this server: nobody can answer a question or an
+  // approval card in any of its workspaces, sub-agents included.
+  serviceContainer.disableInteractiveUser();
 
   let inProcessServer: InProcessOrpcServer | undefined;
 
