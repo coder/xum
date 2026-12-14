@@ -144,7 +144,11 @@ describe("the sidebar tree follows the creator", () => {
     // The sidebar sections the rows it shows; the idle sub-agent is not one of them.
     const shown = filterVisibleAgentRows(rows);
     expect(shown.map((row) => row.id)).toEqual(["root", "target"]);
-    const { unsectioned, bySectionId } = partitionWorkspacesBySection(shown, [{ id: section }], rows);
+    const { unsectioned, bySectionId } = partitionWorkspacesBySection(
+      shown,
+      [{ id: section }],
+      rows
+    );
     expect(unsectioned).toEqual([]);
     expect(bySectionId.get(section)?.map((row) => row.id)).toEqual(["root", "target"]);
   });
@@ -157,7 +161,12 @@ describe("the sidebar tree follows the creator", () => {
       created("target", "finished"),
       created("pinned", "finished", { pinnedAt: "2026-12-01T00:00:00Z" }),
     ];
-    const recency = { root: now, finished: now, target: now - 10 * DAY_MS, pinned: now - 40 * DAY_MS };
+    const recency = {
+      root: now,
+      finished: now,
+      target: now - 10 * DAY_MS,
+      pinned: now - 40 * DAY_MS,
+    };
 
     // The sidebar tiers the rows it shows; the idle sub-agent is not one of them.
     const shown = filterVisibleAgentRows(rows);

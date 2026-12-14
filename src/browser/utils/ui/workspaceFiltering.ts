@@ -1223,7 +1223,9 @@ export function findNextNonEmptyTier(
  */
 export function partitionWorkspacesByAge(
   workspaces: FrontendWorkspaceMetadata[],
-  workspaceRecency: Record<string, number>
+  workspaceRecency: Record<string, number>,
+  // The rows the creator walk may pass through, as in partitionWorkspacesBySection.
+  creatorGraph: readonly FrontendWorkspaceMetadata[] = workspaces
 ): AgePartitionResult {
   if (workspaces.length === 0) {
     return { recent: [], buckets: AGE_THRESHOLDS_DAYS.map(() => []) };
@@ -1231,8 +1233,8 @@ export function partitionWorkspacesByAge(
 
   const now = Date.now();
   const thresholdMs = AGE_THRESHOLDS_DAYS.map((d) => d * DAY_MS);
-  const byId = new Map(workspaces.map((workspace) => [workspace.id, workspace] as const));
-  const creatorById = placeInCreatorTree(workspaces);
+  const byId = new Map(creatorGraph.map((workspace) => [workspace.id, workspace] as const));
+  const creatorById = placeInCreatorTree(creatorGraph);
 
   // Tier index: -1 => recent, 0..N-1 => age buckets.
   const tierByWorkspaceId = new Map<string, number>();
@@ -1266,7 +1268,8 @@ export function partitionWorkspacesByAge(
       return cachedTier;
     }
 
-    const creatorId = creatorById.get(workspace.id);
+    // A pinned row never ages out, even under an older creator.
+    const creatorId = isWorkspacePinned(workspace) ? undefined : creatorById.get(workspace.id);
     const creator = creatorId != null ? byId.get(creatorId) : undefined;
     const tierIndex = creator ? resolveTierIndex(creator) : classifyByOwnRecency(workspace);
 
@@ -1316,7 +1319,10 @@ interface SectionPartitionResult {
  */
 export function partitionWorkspacesBySection(
   workspaces: FrontendWorkspaceMetadata[],
-  sections: WorkspaceGroupConfig[]
+  sections: WorkspaceGroupConfig[],
+  // The rows the creator walk may pass through. Callers that partition only the shown rows pass
+  // the full list: a hidden sub-agent creator still carries its row's section.
+  creatorGraph: readonly FrontendWorkspaceMetadata[] = workspaces
 ): SectionPartitionResult {
   const sectionIds = new Set(sections.map((s) => s.id));
   const unsectioned: FrontendWorkspaceMetadata[] = [];
@@ -1329,7 +1335,7 @@ export function partitionWorkspacesBySection(
 
   // Build workspace lookup for creator resolution
   const byId = new Map<string, FrontendWorkspaceMetadata>();
-  for (const workspace of workspaces) {
+  for (const workspace of creatorGraph) {
     byId.set(workspace.id, workspace);
   }
 
