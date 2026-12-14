@@ -125,7 +125,6 @@ function startToolCall(
     args: Record<string, unknown>;
     tokens?: number;
     timestamp?: number;
-    parentToolCallId?: string;
   }
 ): void {
   aggregator.handleToolCallStart({
@@ -137,7 +136,6 @@ function startToolCall(
     args: options.args,
     tokens: options.tokens ?? 0,
     timestamp: options.timestamp ?? Date.now(),
-    parentToolCallId: options.parentToolCallId,
   });
 }
 
@@ -150,7 +148,6 @@ function endToolCall(
     result: unknown;
     mcpServer?: MCPToolCallDisplay;
     timestamp?: number;
-    parentToolCallId?: string;
     replay?: boolean;
   }
 ): void {
@@ -163,26 +160,8 @@ function endToolCall(
     result: options.result,
     mcpServer: options.mcpServer,
     timestamp: options.timestamp ?? Date.now(),
-    parentToolCallId: options.parentToolCallId,
     replay: options.replay,
   });
-}
-
-function startParentTool(aggregator: StreamingMessageAggregator, code = "test"): void {
-  startTestStream(aggregator, { messageId: "msg-1" });
-  startToolCall(aggregator, {
-    toolCallId: "parent-tool-1",
-    toolName: "code_execution",
-    args: { code },
-    tokens: 10,
-    timestamp: 1000,
-  });
-}
-
-function parentToolMessage(aggregator: StreamingMessageAggregator) {
-  return aggregator
-    .getDisplayedMessages()
-    .find((m) => m.type === "tool" && m.toolCallId === "parent-tool-1");
 }
 
 function runTestTool(
@@ -4387,203 +4366,32 @@ describe("StreamingMessageAggregator", () => {
     });
   });
 
-  describe("nested tool calls (PTC code_execution)", () => {
-    test("adds nested call to parent tool part on tool-call-start with parentToolCallId", () => {
-      const aggregator = createTestAggregator();
-      startParentTool(aggregator, "mux.file_read({ filePath: 'test.txt' })");
-      startToolCall(aggregator, {
-        toolCallId: "nested-tool-1",
-        toolName: "file_read",
-        args: { filePath: "test.txt" },
-        timestamp: 1100,
-        parentToolCallId: "parent-tool-1",
-      });
-
-      const toolMsg = parentToolMessage(aggregator);
-      expect(toolMsg).toBeDefined();
-      if (toolMsg?.type === "tool") {
-        expect(toolMsg.nestedCalls).toHaveLength(1);
-        expect(toolMsg.nestedCalls![0]).toEqual({
-          toolCallId: "nested-tool-1",
-          toolName: "file_read",
-          state: "input-available",
-          input: { filePath: "test.txt" },
-          timestamp: 1100,
-        });
-      }
+  test("retains host-authored MCP display metadata from live completion", () => {
+    const aggregator = createTestAggregator();
+    startTestStream(aggregator, { messageId: "msg-1" });
+    const mcpServer = {
+      connection: { key: "configured", transport: "stdio" as const },
+      identity: { name: "display-server", version: "1" },
+      source: "response" as const,
+    };
+    startToolCall(aggregator, {
+      toolCallId: "mcp-call",
+      toolName: "mcp__configured__search",
+      args: {},
+      timestamp: 1100,
     });
-
-    test("drops nested starts whose parent part has not streamed in (no ghost top-level row)", () => {
-      const aggregator = createTestAggregator();
-      startTestStream(aggregator, { messageId: "msg-1" });
-      // No parent tool part exists yet; streamManager re-emits the nested
-      // events after the parent lands, so the early event must be dropped.
-      startToolCall(aggregator, {
-        toolCallId: "nested-early-1",
-        toolName: "workflow_run",
-        args: {},
-        timestamp: 1100,
-        parentToolCallId: "parent-tool-1",
-      });
-
-      expect(
-        aggregator
-          .getDisplayedMessages()
-          .some((m) => m.type === "tool" && m.toolCallId === "nested-early-1")
-      ).toBe(false);
+    endToolCall(aggregator, {
+      toolCallId: "mcp-call",
+      toolName: "mcp__configured__search",
+      result: { content: [{ type: "text", text: "answer" }] },
+      timestamp: 1200,
+      mcpServer,
     });
-
-    test("skips duplicate nested starts (reconnect replays re-emit them with the parent part)", () => {
-      const aggregator = createTestAggregator();
-      startParentTool(aggregator);
-      for (let i = 0; i < 2; i++) {
-        startToolCall(aggregator, {
-          toolCallId: "nested-tool-1",
-          toolName: "workflow_run",
-          args: { script_path: "wf.js" },
-          timestamp: 1100,
-          parentToolCallId: "parent-tool-1",
-        });
-      }
-
-      const toolMsg = parentToolMessage(aggregator);
-      if (toolMsg?.type !== "tool") {
-        throw new Error("Expected parent tool message");
-      }
-      expect(toolMsg.nestedCalls).toHaveLength(1);
-    });
-
-    test.each([undefined, "parent-tool-1"])(
-      "retains host-authored MCP display metadata from live completion (parent: %s)",
-      (parentToolCallId) => {
-        const aggregator = createTestAggregator();
-        startParentTool(aggregator);
-        const mcpServer = {
-          connection: { key: "configured", transport: "stdio" as const },
-          identity: { name: "display-server", version: "1" },
-          source: "response" as const,
-        };
-        startToolCall(aggregator, {
-          toolCallId: "mcp-call",
-          toolName: "mcp__configured__search",
-          args: {},
-          timestamp: 1100,
-          parentToolCallId,
-        });
-        endToolCall(aggregator, {
-          toolCallId: "mcp-call",
-          toolName: "mcp__configured__search",
-          result: { content: [{ type: "text", text: "answer" }] },
-          timestamp: 1200,
-          parentToolCallId,
-          mcpServer,
-        });
-        const parts = aggregator.getAllMessages().flatMap((message) => message.parts);
-        const parent = parts.find(
-          (part) => part.type === "dynamic-tool" && part.toolCallId === "parent-tool-1"
-        );
-        const call =
-          parentToolCallId && parent?.type === "dynamic-tool"
-            ? parent.nestedCalls?.find((nested) => nested.toolCallId === "mcp-call")
-            : parts.find((part) => part.type === "dynamic-tool" && part.toolCallId === "mcp-call");
-        expect(call).toMatchObject({ mcpServer });
-      }
-    );
-
-    test("updates nested call with output on tool-call-end with parentToolCallId", () => {
-      const aggregator = createTestAggregator();
-      startParentTool(aggregator);
-      startToolCall(aggregator, {
-        toolCallId: "nested-tool-1",
-        toolName: "file_read",
-        args: { filePath: "test.txt" },
-        timestamp: 1100,
-        parentToolCallId: "parent-tool-1",
-      });
-      endToolCall(aggregator, {
-        toolCallId: "nested-tool-1",
-        toolName: "file_read",
-        result: { success: true, content: "file content" },
-        timestamp: 1200,
-        parentToolCallId: "parent-tool-1",
-      });
-
-      const toolMsg = parentToolMessage(aggregator);
-      if (toolMsg?.type === "tool") {
-        expect(toolMsg.nestedCalls).toHaveLength(1);
-        expect(toolMsg.nestedCalls![0].state).toBe("output-available");
-        expect(toolMsg.nestedCalls![0].output).toEqual({
-          success: true,
-          content: "file content",
-        });
-      }
-    });
-
-    test("handles multiple nested calls in sequence", () => {
-      const aggregator = createTestAggregator();
-      startParentTool(aggregator, "multi-tool code");
-
-      for (const nested of [
-        {
-          toolCallId: "nested-1",
-          toolName: "file_read",
-          args: { filePath: "a.txt" },
-          result: { success: true, content: "content A" },
-          start: 1100,
-          end: 1150,
-        },
-        {
-          toolCallId: "nested-2",
-          toolName: "bash",
-          args: { script: "echo hello" },
-          result: { success: true, output: "hello" },
-          start: 1200,
-          end: 1250,
-        },
-      ]) {
-        startToolCall(aggregator, {
-          toolCallId: nested.toolCallId,
-          toolName: nested.toolName,
-          args: nested.args,
-          timestamp: nested.start,
-          parentToolCallId: "parent-tool-1",
-        });
-        endToolCall(aggregator, {
-          toolCallId: nested.toolCallId,
-          toolName: nested.toolName,
-          result: nested.result,
-          timestamp: nested.end,
-          parentToolCallId: "parent-tool-1",
-        });
-      }
-
-      const toolMsg = parentToolMessage(aggregator);
-      if (toolMsg?.type === "tool") {
-        expect(toolMsg.nestedCalls).toHaveLength(2);
-        expect(toolMsg.nestedCalls![0].toolName).toBe("file_read");
-        expect(toolMsg.nestedCalls![0].state).toBe("output-available");
-        expect(toolMsg.nestedCalls![1].toolName).toBe("bash");
-        expect(toolMsg.nestedCalls![1].state).toBe("output-available");
-      }
-    });
-
-    test("nested call end is ignored if nested call not found in parent", () => {
-      const aggregator = createTestAggregator();
-      startParentTool(aggregator);
-      endToolCall(aggregator, {
-        toolCallId: "unknown-nested",
-        toolName: "file_read",
-        result: { success: true },
-        timestamp: 1100,
-        parentToolCallId: "parent-tool-1",
-      });
-
-      const toolMsg = parentToolMessage(aggregator);
-      expect(toolMsg).toBeDefined();
-      if (toolMsg?.type === "tool") {
-        expect(toolMsg.nestedCalls ?? []).toHaveLength(0);
-      }
-    });
+    const call = aggregator
+      .getAllMessages()
+      .flatMap((message) => message.parts)
+      .find((part) => part.type === "dynamic-tool" && part.toolCallId === "mcp-call");
+    expect(call).toMatchObject({ mcpServer });
   });
 
   describe("abort reason tracking", () => {
