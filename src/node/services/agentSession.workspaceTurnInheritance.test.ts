@@ -37,6 +37,16 @@ describe("inheritOpenWorkspaceTurnMetadata", () => {
     expect(inheritOpenWorkspaceTurnMetadata(messages)).toEqual(correlation);
   });
 
+  test("guidance sent before the turn was resolvable keeps the chain open like a wake", () => {
+    const guidance = createMuxMessage("guidance", "user", "Parent guidance", {
+      synthetic: true,
+      muxMetadata: { type: "task-guidance" },
+    });
+    expect(
+      inheritOpenWorkspaceTurnMetadata([turnPrompt("prompt"), cutAssistant("cut"), guidance])
+    ).toEqual(correlation);
+  });
+
   test("a hidden plan-review record after the cut does not close the turn", () => {
     // Resolving a review thread appends a synthetic user row as the history tail; it is UI
     // state, not a human turn, so the wake must still reach the correlated assistant.
@@ -191,6 +201,22 @@ describe("AgentSession workspace-turn correlation inheritance", () => {
       muxMetadata: { type: "bash-monitor-wake", records: [] },
     });
     expect(streamed).toEqual(correlation);
+  });
+
+  test("uncorrelated guidance streams the open turn correlation, and none once it closed", async () => {
+    expect(
+      await sendAfterHistory(queueCutHistory(), { muxMetadata: { type: "task-guidance" } })
+    ).toEqual(correlation);
+    const closedTurn = [
+      turnPrompt("delegated-prompt"),
+      createMuxMessage("final", "assistant", "Final report", {
+        finishReason: "stop",
+        muxMetadata: correlation,
+      }),
+    ];
+    expect(
+      await sendAfterHistory(closedTurn, { muxMetadata: { type: "task-guidance" } })
+    ).toBeUndefined();
   });
 
   test("manual user messages after a queue cut do not inherit the correlation", async () => {

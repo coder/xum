@@ -10,6 +10,7 @@ import { isRlmModeEnabled } from "../branchSummary";
 import {
   buildAutoCompactionFollowUp,
   inheritOpenWorkspaceTurnMetadata,
+  inheritsOpenWorkspaceTurn,
   computeKeepRecentTailStamp,
   isCompactionRequestMetadata,
 } from "./compactionRequests";
@@ -465,14 +466,14 @@ export class SessionContextController {
         filename: part.filename,
       }));
 
-      // A monitor-wake continuation of an open delegated turn is about to be
+      // A monitor-wake (or uncorrelated guidance) continuation of an open delegated turn is about to be
       // consumed by compaction; capture the correlation from pre-compaction
       // history now, because the correlated queue-cut assistant will be
       // hidden behind the new boundary when the follow-up dispatches.
       let inheritedWorkspaceTurnMetadata:
         | Extract<MuxMessageMetadata, { type: "workspace-turn-task" }>
         | undefined;
-      if (input.muxMetadata?.type === "bash-monitor-wake") {
+      if (inheritsOpenWorkspaceTurn(input.muxMetadata)) {
         // Reactivated continuations carry a fresh identity that older history must not replace.
         const explicitCorrelation = parseWorkspaceTurnTaskCorrelation(input.muxMetadata);
         if (explicitCorrelation != null) {

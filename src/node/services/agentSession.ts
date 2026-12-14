@@ -282,6 +282,7 @@ import {
 } from "./retryUserMessage";
 import {
   inheritOpenWorkspaceTurnMetadata,
+  inheritsOpenWorkspaceTurn,
   computeKeepRecentTailStamp,
   isCompactionRequestMetadata,
   type CompactionRequestMetadata,
@@ -454,7 +455,8 @@ function createPluginSiblingNoteResolver(
 
 // Wake continuations must retain their delegated turn correlation through candidate preparation.
 // An explicit correlation (a workspace-turn-task row, or a wake row that reactivated an inactive
-// sub-agent under a fresh continuation) wins; a plain wake inherits the still-open turn from history.
+// sub-agent under a fresh continuation) wins; a plain wake, or guidance sent before the delegated
+// turn was resolvable, inherits the still-open turn from history.
 function resolveStreamMuxMetadata(
   options: MuxMessageMetadata | undefined,
   retry: MuxMessageMetadata | undefined,
@@ -465,9 +467,7 @@ function resolveStreamMuxMetadata(
   if (explicit != null) {
     return { type: "workspace-turn-task", ...explicit };
   }
-  return retry?.type === "bash-monitor-wake"
-    ? inheritOpenWorkspaceTurnMetadata(messages)
-    : undefined;
+  return inheritsOpenWorkspaceTurn(retry) ? inheritOpenWorkspaceTurnMetadata(messages) : undefined;
 }
 
 function manualSendPreservesGoalActivation(
@@ -11927,9 +11927,10 @@ export class AgentSession {
     return {
       kind: "queued-input",
       entryId: candidate.entryId,
-      // Monitor wakes acquire this execution correlation when they dispatch.
+      // Monitor wakes and uncorrelated guidance acquire this execution correlation when they
+      // dispatch, so their cut continues the running delegated turn.
       muxMetadata: structuredClone(
-        this.messageQueue.isNextEntryBashMonitorWake()
+        inheritsOpenWorkspaceTurn(candidate.muxMetadata)
           ? (this.activeStreamContext?.workspaceTurnMetadata ?? candidate.muxMetadata)
           : candidate.muxMetadata
       ),
@@ -12117,19 +12118,19 @@ export class AgentSession {
   /**
    * Whether a bash-monitor-wake continuation is pending dispatch: the next
    * queued entry is a wake, or a dequeued wake is mid-dispatch (dequeue →
-   * stream start). Wake sends are the only input that inherits an open
-   * delegated workspace turn's correlation, so TaskService uses this — not
+   * stream start). Wakes and uncorrelated trusted guidance ("task-guidance")
+   * are the only inputs that inherit an open delegated workspace turn's
+   * correlation (inheritsOpenWorkspaceTurn), so TaskService uses this — not
    * generic queued/preparing state — to decide whether a correlated
    * "tool-calls" queue cut will be continued rather than superseded. Once the
    * wake's stream starts, TaskService matches the active stream's inherited
    * correlation instead (see hasSameTurnWakeContinuation).
    */
   hasPendingBashMonitorWakeContinuation(): boolean {
-    if (this.messageQueue.isNextEntryBashMonitorWake()) {
-      return true;
-    }
-    const dispatching = this.dispatchingQueuedEntryMuxMetadata as MuxMessageMetadata | undefined;
-    return dispatching?.type === "bash-monitor-wake";
+    return (
+      inheritsOpenWorkspaceTurn(this.messageQueue.getNextQueueCutCandidate()?.muxMetadata) ||
+      inheritsOpenWorkspaceTurn(this.dispatchingQueuedEntryMuxMetadata)
+    );
   }
 
   /**

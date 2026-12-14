@@ -85,6 +85,18 @@ export function buildAutoCompactionFollowUp(params: {
   return followUp;
 }
 
+/**
+ * Inputs that continue a still-open delegated workspace turn instead of superseding it: a
+ * bash-monitor wake, and trusted guidance sent before the target's delegated turn was
+ * resolvable ("task-guidance"). A queue cut by one carries the active stream's correlation,
+ * and its dispatch inherits the open turn (inheritOpenWorkspaceTurnMetadata).
+ */
+export function inheritsOpenWorkspaceTurn(muxMetadata: unknown): boolean {
+  if (typeof muxMetadata !== "object" || muxMetadata === null) return false;
+  const type = (muxMetadata as Record<string, unknown>).type;
+  return type === "bash-monitor-wake" || type === "task-guidance";
+}
+
 export function inheritOpenWorkspaceTurnMetadata(
   messages: readonly MuxMessage[]
 ): Extract<MuxMessageMetadata, { type: "workspace-turn-task" }> | undefined {
@@ -116,7 +128,7 @@ export function inheritOpenWorkspaceTurnMetadata(
       return undefined;
     }
     if (message.role === "user") {
-      if (muxMetadata?.type === "bash-monitor-wake") {
+      if (inheritsOpenWorkspaceTurn(muxMetadata)) {
         continue;
       }
       return undefined;

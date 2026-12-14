@@ -788,6 +788,14 @@ export type MuxMessageMetadata = MuxMessageMetadataBase &
         workspaceTurn?: WorkspaceTurnTaskCorrelation;
       }
     | {
+        // Trusted guidance (an ancestor's or sibling's message to a sub-agent) sent while the
+        // target had no resolvable delegated workspace turn. The turn can still be starting
+        // (a monitor wake reactivating the sub-agent), so, like a bash-monitor wake, this
+        // continues a delegated turn still open when it cuts or dispatches instead of
+        // superseding it (see inheritsOpenWorkspaceTurn).
+        type: "task-guidance";
+      }
+    | {
         type: "goal-pause-boundary";
         /**
          * Goal this boundary pauses. Chat-tail reconciliation ignores

@@ -12199,7 +12199,11 @@ export class TaskService implements AgentTaskIntegration {
       {
         ...buildActiveTaskAiSendOptions(entry.workspace, activeAgentId, activeAiSettings),
         queueDispatchMode,
-        ...(workspaceTurnMuxMetadata != null ? { muxMetadata: workspaceTurnMuxMetadata } : {}),
+        // Without a resolvable turn the child can still be starting one (a monitor wake
+        // reactivating it while the parent reacts to the same event): "task-guidance" makes the
+        // guidance continue a delegated turn still open when it cuts or dispatches, like a wake,
+        // instead of superseding it with a "New input took over" failure in the owner.
+        muxMetadata: workspaceTurnMuxMetadata ?? { type: "task-guidance" },
       },
       {
         ...guidance,
